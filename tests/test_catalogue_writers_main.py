@@ -176,9 +176,10 @@ LOCK_INSIDE_MAIN = {"tools/refresh_sec_edgar.py"}
 # import ...`, a relative `from . import catalog` in core/ and a plain `import catalog` anywhere - not an
 # importlib call or a transitive caller. Those are the early warning. THE GUARD is connect_path refusing an
 # unlocked write to the build after T0, which test_the_library_writer_premise RUNS.
+# core/apply_stage0b.py and core/build_registry.py left this set in B34: they refuse BEFORE and after T0 and no
+# longer import the library at all (tests/test_legacy_seeders_refuse.py).
 LIBRARY_WRITERS = {
-    "core/catalog.py": {"core/apply_stage0b.py", "core/build_registry.py", "jobs/ingest_eurostat.py",
-                        "jobs/ingest_sec_edgar.py", "jobs/run_connector.py"},
+    "core/catalog.py": {"jobs/ingest_eurostat.py", "jobs/ingest_sec_edgar.py", "jobs/run_connector.py"},
 }
 
 
