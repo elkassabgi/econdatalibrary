@@ -9,8 +9,8 @@ import os
 import sqlite3
 import sys
 
-try:                                   # imported as core.catalog (jobs/) or as plain `catalog` from core/ (apply_stage0b,
-    from core.titles import clean_title  # build_registry) - one rule for title line breaks either way
+try:                                   # imported as core.catalog (jobs/) or as plain `catalog` with core/ first on
+    from core.titles import clean_title  # the path - one rule for title line breaks either way
 except ImportError:
     from titles import clean_title
 
