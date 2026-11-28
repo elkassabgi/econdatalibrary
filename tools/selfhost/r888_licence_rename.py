@@ -26,21 +26,25 @@ carries only a keep-set member is never edited (R908 rule 2); a SUBALL-only row 
 THE RULE (the rule is reviewed, not the names). Nothing is ever substituted inside an old id, name, url or
 attribution (R908 rules 1, 3); every proposed value already exists in the catalogue as a FORM that non-class rows use,
 so the renamed rows are not a pattern (design review H2):
-  (R) RE-POINT: an existing NON-class referenced row with the same flags (reservable, commercial_ok,
-      attribution_required, no_modify), the same non-empty url and the same derived properties is the target; no new
-      row is made.
+  (R) RE-POINT: an existing NON-class referenced row with EQUAL flags (reservable, commercial_ok,
+      attribution_required, no_modify), the same non-empty url and the same derived properties, present so on EVERY
+      side of the old row, is the target; no new row is made. Never a looser target: a re-point that drops
+      no_modify would drop NO DERIVATIVES from the served source (coordinator; a test pins it).
   (N) NEW ROW, a copy of the old row's flags and url on ITS OWN side (L2) with:
-      name = the name of a non-class referenced row with the same flags and derived properties and either the same
-             url or the same licence FAMILY (a fixed vocabulary read from url, then id, then name: CC codes and
-             versions, CC0, ODbL, ODC-BY, PDDL, OGL, Etalab, NLOD) - the most used such name, then the first;
+      name = the name of a non-class referenced row with the same derived SHARE-ALIKE and either the same url or the
+             same licence FAMILY (a fixed vocabulary read from url, then id, then name: CC codes and versions, CC0,
+             ODbL, ODC-BY, PDDL, OGL, Etalab, NLOD) - the most used such name, then the first. Flags are not part of
+             the name test (code review M1): the worker prints NC and ND from the copied flags, not from the name;
       id   = "<S>-<suffix>": S = the referencing source id; suffix = a suffix that non-class rows of the convention
              "<their own referencing source id>-<suffix>" use with the same flags and derived properties - the most
-             used, then the first. When S itself carries a CANDIDATE member, the stem is the url host's registrable
+             used, then the first (the site shows the raw id as a label, gen_site.py:467-468, so the suffix keeps
+             the flag signature). When S itself carries a CANDIDATE member, the stem is the url host's registrable
              label, and only if a non-class row already has the shape "<its url host label>-<suffix>".
   DERIVED PROPERTIES (design review H1): every property the serving code reads from the licence name or id must be
   EQUAL on the old and new values. Today: SHARE-ALIKE, api/worker/src/series.ts:134-137 (copied verbatim below; a
-  test pins it to the TS source). A CC family must agree with the flags (NC with commercial_ok = 0, ND with
-  no_modify = 1, SA with the derived SHARE-ALIKE).
+  test pins it to the TS source). A CC family must not be contradicted (code review M1): a SHARE-ALIKE that differs
+  from the family, or a flag LOOSER than it (an NC licence with commercial_ok, an ND licence without no_modify), is
+  a licence defect - the row is held. A flag TIGHTER than the family is allowed (R86/R95) and noted privately.
   CHECKS on every proposed value, at --list AND again at --apply on the values read from the file (M2): the id matches
   ID_RX; neither id nor name carries a CANDIDATE member in any sense; the id equals (case-folded) no existing licence
   id on any side, no other proposal, and no id the code already knows (gen_site.py LICENSE_LABEL and
@@ -55,12 +59,18 @@ MODES
              over series (no paged walk, L4); a scan over --max-rows-read stops the run (self-metering, L3). Code
              coupling: every tracked blob at HEAD (B32's reader) for the old ids. Writes ONE private file under
              PRIVATE_DIR (open 'x'; .rgignore/.ignore placed beside it so ripgrep-based agent searches skip it, M6)
-             and prints its path and sha256.
-  --apply    needs --file and --approve "approve <sha12>" (the first 12 hex of the file's sha256; the full file is
-             re-hashed). REFUSES on: a sha mismatch; the table or cost section not equal to the one re-rendered from
-             the file's JSON (M2); this tool's or B32's blob sha at HEAD differing from the file's (HEAD, the copy and
-             the D1 snapshots are RECORDED, not bound - M1); a tracked file outside catalog/site/ and tests/ that
-             still names an old id (M8: no override; B34 (1) removes the literal first); any value check. Then:
+             and prints its path and sha256. When NO class row gets a proposal it writes NO file and ends
+             NOTHING-TO-RENAME (exit 3, code review H1): there is nothing to approve.
+  --apply    needs --file, --approve "approve <sha12>" (the first 12 hex of the file's sha256; the full file is
+             re-hashed) and --db (code review M3: the local half runs on every run; --d1 alone is refused).
+             REFUSES, before any write, on: a sha mismatch; the table or cost section not equal to the one re-rendered
+             from the file's JSON (M2); a file with no proposal (NOTHING-TO-RENAME); --d1 after the CUTOVER flag;
+             this tool's or B32's blob sha at HEAD differing from the file's (HEAD, the copy and the D1 snapshots are
+             RECORDED, not bound - M1); a tracked file outside catalog/site/ and tests/ that still names an old id
+             (M8: no override; B34 (1) removes the literal first); any value check on any side. PLANNING (code
+             review M2, M4, M5): the local side and every D1 database the file names are read FIRST, with ONE gate
+             from the LOCAL source list; an old row is HELD ON EVERY SIDE when on any side a referencing source is
+             not listed, it no longer carries an edit member, its live row differs from the file's, or it is absent.
              (1) LOCAL first (L1): --db a proof copy under PROOF_ROOTS, or --live (the build, the writers held as at
              S4, core.catalog_path.writer_lock() taken). Sidecars refused before BEGIN (B32 resolve_target);
              journal_mode=DELETE, locking_mode=NORMAL, secure_delete=ON, temp_store=MEMORY read back; BEGIN IMMEDIATE;
@@ -70,23 +80,32 @@ MODES
              series by the PRIMARY-KEY PREFIX ['<S>:', '<S>;') AND license_id = old (M3) with its row count checked
              against the GROUP BY; then ONE DISTINCT read decides every old-row DELETE (no old-id row left, B32 verify
              N10); COMMIT. No VACUUM: S4d step 3 (B32 --vacuum) follows (H1, R2274).
-             (2) then D1 with --d1 (refused after the CUTOVER flag): per database the schema check, the licence and
-             source reads and ONE GROUP BY; per entry INSERT OR IGNORE ... SELECT from D1's own old row and a read-back
-             by primary key that must equal the expected row (L2); the source row by primary key; the series in
-             keyset CHUNKS inside the prefix ['<S>:', '<S>;') with license_id = old in every predicate (no source_id
-             predicate, M3); the FIRST chunk's rows_read and changes are checked against their bound before any
-             other (R492); then ONE `GROUP BY license_id` decides every old-row DELETE by primary key. Idempotent: an
-             entry whose old row is gone and whose new row is present is "already applied"; a half-done run leaves
-             D1 on the old ids for the rest until the re-run (before S9).
+             (2) then D1 with --d1, ONLY when the local half's checks passed (code review M2): per database, from
+             the side read in the planning (no second scan), per entry INSERT OR IGNORE ... SELECT from D1's own old
+             row and a read-back by primary key that must equal the expected row (L2); the source row by primary
+             key; the series in keyset CHUNKS inside the prefix ['<S>:', '<S>;') with license_id = old in every
+             predicate (no source_id predicate, M3), the rows moved per entry checked against the GROUP BY count
+             (L7); the FIRST chunk's rows_read and changes are checked against their bound (4 * CHUNK + slack + 2 *
+             the source's rows on other ids, L1) before any other (R492); then ONE `GROUP BY license_id` (held to
+             --max-rows-read, L10) decides every old-row DELETE by primary key. Idempotent: an entry whose old row is
+             gone and whose new row is present is "already applied"; a half-done run leaves D1 on the old ids for the
+             rest until the re-run (before S9).
+             VERDICT: PASS / FAIL over every check, the DONE-WHEN checks included ("no referenced licence row carries
+             an edit member", per side: a HELD row fails it, H1) - only when a rename of the list is in place on some
+             side after the run; otherwise NOTHING-TO-RENAME (exit 3), never PASS.
   --list --dry  builds and checks the list in memory, prints the same YES/NO lines, writes NO file.
-  --receipt  read-only YES/NO: local (--db); D1 (--d1, one GROUP BY license_id per database); live reads (--http)
-             of /v1/sources, /v1/catalog?source=<S>, one /v1/series/<id>.metadata.json, <S>.html and catalog.html,
-             each cache-busted (or --plain, for the after-TTL read users get), classified in process; aggregated
-             over sources, never naming one (L12).
+  --receipt  read-only YES/NO, at least one of: local (--db); D1 (--d1, needs --db for the keep set - M5; one GROUP
+             BY license_id per database, EVERY database); live reads (--http) of /v1/sources, /v1/catalog?source=<S>,
+             one /v1/series/<id>.metadata.json, <S>.html and catalog.html, each cache-busted (or --plain, for the
+             after-TTL read users get), decoded, un-escaped and case-folded in process (L2), HELD rows included in the
+             old-value check; aggregated over sources, never naming one (L12). No side named = refused (H1).
   --site-regen  from the approved file: `catalog/gen_site.py --only <S>` per renamed source and ONE `--hub-rows`,
-             their output captured in process and discarded (gen_site prints old -> new labels, M7); YES/NO.
-  --dispose  after the receipts: deletes the private file (same --approve) and checks its absence, YES/NO (M3, R1492
-             rule 4).
+             their output kept from the console (gen_site prints old -> new labels, M7) - on a failure in a PRIVATE
+             log beside the private file (L8); YES/NO.
+  --dispose  after the receipts: deletes the private file (same --approve) and any private gen_site log, and checks
+             their absence, YES/NO (M3, R1492 rule 4). It does not check that the receipts passed (L6: the order is
+             the coordinator's).
+  EXIT CODES: 0 PASS, 1 FAIL, 2 REFUSED / error, 3 NOTHING-TO-RENAME.
 
 Run from the repo root:  python tools/selfhost/r888_licence_rename.py --list --db <copy> [--d1]
 """
@@ -96,6 +115,7 @@ import argparse
 import collections
 import contextlib
 import hashlib
+import html
 import json
 import os
 import pathlib
@@ -130,13 +150,13 @@ FLAG_COLS = ("reservable", "commercial_ok", "attribution_required", "no_modify")
 D1_DATABASES = tuple(d1_remote.DATABASES)
 CHUNK = 5000                       # series rows re-pointed per D1 statement
 MAX_ROWS_READ = 40_000_000         # per whole-table scan of series (econ-catalog measured 21,633,894; L3)
-FIRST_CHUNK_READ_BOUND = 4 * CHUNK + 1000
+FIRST_CHUNK_SLACK = 1000          # the first chunk's bound: 4 * CHUNK + this + 2 * the source's rows on OTHER ids (L1)
 API_ORIGIN = "https://econdl-api.elkassabgi.workers.dev"
 SITE_ORIGIN = "https://econdatalibrary.com"
 ID_RX = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 SKIP_CODE_PREFIXES = ("catalog/site/", "tests/")     # regenerated by --site-regen / not a writer (M8)
 MARK = {"table": "=== TABLE ===", "cost": "=== COST ===", "json": "=== JSON ===", "end": "=== END ==="}
-OK, FAIL, ERR = 0, 1, 2
+OK, FAIL, ERR, NOTHING = 0, 1, 2, 3    # NOTHING: "NOTHING-TO-RENAME", never a PASS (code review H1)
 
 Refused = b32.Refused
 say, yn = b32.say, b32.yn
@@ -205,12 +225,26 @@ def family(row: dict):
     return None
 
 
-def family_conflict(fam, row: dict) -> bool:
+def family_parts(fam, row: dict) -> dict:
+    """How a row's flags and derived SHARE-ALIKE relate to its CC family (code review M1). Flags may be TIGHTER than
+    the licence (R86/R95: flags only tighten; the worker prints NON-COMMERCIAL and NO DERIVATIVES from the flags,
+    series.ts:123 and :140) - allowed, noted privately. A flag LOOSER than the family (an NC licence with
+    commercial_ok, an ND licence without no_modify) or a SHARE-ALIKE that differs from the family is a licence
+    defect for the owner - the row is held."""
+    out = {"sa_mismatch": False, "looser": False, "tighter": False}
     if not fam or fam[0] != "cc":
-        return False
+        return out
     code = set(fam[1].split("-"))
-    return (("nc" in code) != (row.get("commercial_ok") == 0) or ("nd" in code) != bool(row.get("no_modify"))
-            or ("sa" in code) != share_alike(row.get("name"), row.get("license_id")))
+    nc_flag, nd_flag = row.get("commercial_ok") == 0, bool(row.get("no_modify"))
+    out["sa_mismatch"] = ("sa" in code) != share_alike(row.get("name"), row.get("license_id"))
+    out["looser"] = ("nc" in code and not nc_flag) or ("nd" in code and not nd_flag)
+    out["tighter"] = ("nc" not in code and nc_flag) or ("nd" not in code and nd_flag)
+    return out
+
+
+def family_conflict(fam, row: dict) -> bool:
+    p = family_parts(fam, row)
+    return p["sa_mismatch"] or p["looser"]
 
 
 def host_label(url) -> str | None:
@@ -377,8 +411,14 @@ def _meta(r: dict, k: str) -> int:
     return int((r.get("meta") or {}).get(k) or 0)
 
 
+def token_name() -> str:
+    """The token core.d1_remote.query will use (L5): D1_READ_TOKEN after the CUTOVER flag (reads only), else
+    CLOUDFLARE_API_TOKEN."""
+    return "D1_READ_TOKEN" if cutover.is_cut_over() else "CLOUDFLARE_API_TOKEN"
+
+
 def token_present() -> bool:
-    return bool(os.environ.get("CLOUDFLARE_API_TOKEN", "").strip())
+    return bool(os.environ.get(token_name(), "").strip())
 
 
 def d1_side(db: str, max_rows_read: int) -> dict:
@@ -462,13 +502,20 @@ def propose(S, old: dict, others: list, srcs: dict, cand, taken: set, code_ids: 
     if family_conflict(fam, old):
         return {"mode": None, "why": "the old row's licence family contradicts its flags"}
     for e in sorted(others, key=lambda r: r["license_id"]):
+        # a re-point needs EQUAL flags: never a target that is looser (or tighter) on any flag - a re-point to a
+        # row without no_modify would drop NO DERIVATIVES from the served source (coordinator, code review M4)
         if old.get("url") and all(e.get(c) == old.get(c) for c in FLAG_COLS + ("url",)) and signature(e) == sig:
             if check_value(e["license_id"], e.get("name") or "", old, cand, taken, code_ids, "repoint", e) is None:
                 return {"mode": "repoint", "new_id": e["license_id"], "new_name": e.get("name")}
+    # the NAME: a name that non-class rows of the same licence use - the same url or the same family - with the
+    # same SHARE-ALIKE as the worker derives it. Flags do not belong in the name test (code review M1): the worker
+    # prints NC and ND from the copied flags, only SHARE-ALIKE comes from the name.
+    sa = share_alike(old.get("name"), old.get("license_id"))
     names = collections.Counter()
     for e in others:
-        if signature(e) == sig and e.get("name") and \
-                ((old.get("url") and e.get("url") == old.get("url")) or (fam is not None and family(e) == fam)):
+        if not e.get("name") or share_alike(e.get("name"), e.get("license_id")) != sa:
+            continue
+        if (old.get("url") and e.get("url") == old.get("url")) or (fam is not None and family(e) == fam):
             names[e["name"]] += 1
     name = next((n for n, _ in sorted(names.items(), key=lambda kv: (-kv[1], kv[0])) if not cand.cell(n)), None)
     if name is None:
@@ -558,6 +605,16 @@ def parse(text: str) -> dict:
     return data
 
 
+def has_proposal(data: dict) -> bool:
+    return any(e.get("mode") for e in data.get("entries") or [])
+
+
+def nothing(name: str, why: str) -> int:
+    """H1: a run that renames nothing has its own verdict, never PASS (exit code NOTHING, not 0)."""
+    say(f"{name} NOTHING-TO-RENAME: {why}")
+    return NOTHING
+
+
 def sha256_file(path: str) -> str:
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
@@ -597,7 +654,8 @@ def _place_ignores() -> None:
 
 
 def backblaze_excludes_private() -> bool | None:
-    """YES/NO whether Backblaze's config names an exclusion for PRIVATE_DIR (None = could not read it)."""
+    """YES/NO whether Backblaze's config MENTIONS the private folder's name (None = could not read it). A mention is
+    not proof of an exclusion - an include rule mentions it too (L4) - so the line says "mentions" only."""
     try:
         with open(r"C:\ProgramData\Backblaze\bzdata\bzinfo.xml", encoding="utf-8", errors="replace") as f:
             txt = f.read().lower()
@@ -645,7 +703,13 @@ def do_list(db: str, with_d1: bool, max_rows_read: int, dry: bool = False) -> in
     say(f"a tracked file outside catalog/site/ and tests/ names an old id (--apply refuses until B34's code PR "
         f"removes it): {yn(named)}")
     bz = backblaze_excludes_private()
-    say(f"Backblaze names an exclusion for the private folder: {'UNREADABLE' if bz is None else yn(bz)}")
+    say(f"Backblaze's config mentions the private folder (an exclusion is NOT proven by this): "
+        f"{'UNREADABLE' if bz is None else yn(bz)}")
+    if not has_proposal(data):
+        say("LIST NOTHING-TO-RENAME: no class row gets a proposal - NO file was written (there is nothing to "
+            "approve; the HELD rows are owner item 40)")
+        say(f"list wall time: {time.time() - t0:.1f} s")
+        return NOTHING
     text = compose(data)
     parse(text)                                            # the file must parse and re-render before it is written
     if dry:
@@ -688,11 +752,20 @@ def build_list(sides: dict, cand, edit, keep) -> dict:
         others_paths = [p for p in cpaths.get(old_id, []) if p.startswith(SKIP_CODE_PREFIXES)]
         if others_paths:
             notes.append("named also in generated pages or tests: " + ", ".join(others_paths))
+        if family_parts(family(base_row), base_row)["tighter"]:
+            notes.append("a flag is tighter than the licence family (allowed: flags only tighten, R86/R95)")
         srcset = sorted({s for k in rows for s in cl["refs"][k].get(old_id, {})}, key=lambda s: (s is None, s or ""))
         for S in srcset:
             pr = propose(S, base_row, cl["others"], srcs, cand, taken, code_ids)
             if pr["mode"] is not None and any(signature(r) != signature(base_row) for r in rows.values()):
                 pr = {"mode": None, "why": "the sides' old rows differ in flags or derived properties"}
+            if pr["mode"] == "repoint":
+                for k, r in rows.items():          # the target must be on EVERY side of the row, equal in flags+url
+                    t = sides[k]["lic"].get(pr["new_id"])
+                    if t is None or any(t.get(c) != r.get(c) for c in FLAG_COLS + ("url",)) \
+                            or signature(t) != signature(r):
+                        pr = {"mode": None, "why": "the re-point target is not on every side with equal flags and url"}
+                        break
             if pr["mode"] == "new":
                 taken.add(pr["new_id"].casefold())
             sd = {k: dict(cl["refs"][k][old_id][S]) for k in rows if S in cl["refs"][k].get(old_id, {})}
@@ -721,24 +794,30 @@ def build_list(sides: dict, cand, edit, keep) -> dict:
 
 
 # --------------------------------------------------------------------------------------------------- --apply
-def recheck_entries(data: dict, sides: dict, cand, edit) -> None:
-    """M2: every value check again, on the values read from the file, against the sides as they are now."""
+def recheck_entries(data: dict, sides: dict, cand, exclude=frozenset()) -> None:
+    """Design M2: every value check again, on the values read from the file, against EVERY side as it is now - per
+    side, with that side's own old row and its own re-point target (code review M4). An entry held on some side
+    (`exclude`) is applied nowhere and is not checked. Any failure refuses before a write."""
     code_ids = code_known_ids()
     taken = {lid.casefold() for v in sides.values() for lid in v["lic"]}
     news = [e["new_id"].casefold() for e in data["entries"] if e["mode"] == "new"]
     if len(news) != len(set(news)):
         raise Refused("two entries of the file propose the same new id")
     for e in data["entries"]:
-        if e["mode"] is None:
+        if e["mode"] is None or e["old_id"] in exclude:
             continue
-        old = e["old_rows"].get("local") or e["old_rows"][sorted(e["old_rows"])[0]]
-        target = None
-        if e["mode"] == "repoint":
-            target = next((v["lic"][e["new_id"]] for v in sides.values() if e["new_id"] in v["lic"]), None)
         own = {e["new_id"].casefold()} if any(e["new_id"] in v["lic"] for v in sides.values()) else set()
-        why = check_value(e["new_id"], e["new_name"], old, cand, taken - own, code_ids, e["mode"], target)
-        if why is not None:
-            raise Refused("an entry of the approved file fails a value check now - make a new list")
+        for k in sorted(set(e["sides"]) & set(sides)):
+            old = e["old_rows"].get(k)
+            if old is None:
+                raise Refused("an entry of the approved file has no old row for one of its sides - make a new list")
+            target = sides[k]["lic"].get(e["new_id"]) if e["mode"] == "repoint" else None
+            if check_value(e["new_id"], e["new_name"], old, cand, taken - own, code_ids, e["mode"], target) \
+                    is not None:
+                raise Refused("an entry of the approved file fails a value check now - make a new list")
+            if e["mode"] == "new" and e["new_id"] in sides[k]["lic"] and \
+                    sides[k]["lic"][e["new_id"]] != _expected_row(old, e["new_id"], e["new_name"]):
+                raise Refused("a new id exists on a side with other values (a collision) - nothing is applied")
 
 
 def _expected_row(old: dict, new_id: str, new_name: str) -> dict:
@@ -756,14 +835,20 @@ def _state(e: dict, side: str, lic: dict, refs: dict) -> str:
     return "absent"
 
 
-def _plan_side(data: dict, side: str, lic: dict, refs: dict, edit) -> tuple:
-    """(entries to apply on this side, held old ids, YES/NO facts) - M1: a class row whose live referencing set has
-    a source the file does not list is held whole; a listed row that no longer carries an edit member is skipped."""
+FACTS = ("done", "absent", "held", "no_longer_member", "changed", "unlisted")
+
+
+def _plan_side(data: dict, side: str, lic: dict, refs: dict, edit, exclude=frozenset()) -> tuple:
+    """(entries to apply on this side, old ids to HOLD ON EVERY SIDE, YES/NO facts). An old row is held when a live
+    referencing source is not listed (design M1), when it no longer carries an edit member (R908 rule 2), when the
+    live old row differs from the file's (code review M4: its copy or re-point was chosen for other values), or
+    when it is absent for a reason other than a finished rename. `exclude` = old ids another side holds (code
+    review M2): skipped here too."""
     by_old = collections.defaultdict(list)
     for e in data["entries"]:
         if e["mode"] and side in e["sides"]:
             by_old[e["old_id"]].append(e)
-    todo, held, facts = [], set(), {"done": False, "absent": False, "held": False, "no_longer_member": False}
+    todo, hold, facts = [], set(), {k: False for k in FACTS}
     for old, es in sorted(by_old.items()):
         st = {_state(e, side, lic, refs) for e in es}
         if st == {"done"}:
@@ -771,26 +856,34 @@ def _plan_side(data: dict, side: str, lic: dict, refs: dict, edit) -> tuple:
             continue
         if "absent" in st:
             facts["absent"] = True
+            hold.add(old)
+            continue
+        if old in exclude:
             continue
         if not carries(edit, lic[old]):
             facts["no_longer_member"] = True
+            hold.add(old)
             continue
-        live = {s for s in refs.get(old, {})}
-        if live - {e["source"] for e in es}:
-            held.add(old)
+        if any(lic[old] != e["old_rows"].get(side) for e in es):
+            facts["changed"] = True
+            hold.add(old)
+            continue
+        if set(refs.get(old, {})) - {e["source"] for e in es}:
             facts["held"] = True
+            hold.add(old)
             continue
         todo.append((old, es))
-    unlisted = any(lid not in by_old and lid in refs and carries(edit, row) for lid, row in lic.items())
-    facts["unlisted"] = unlisted
-    return todo, held, facts
+    listed = {e["old_id"] for e in data["entries"]}            # HELD-by-the-rule rows are listed, not "unlisted"
+    facts["unlisted"] = any(lid not in listed and lid in refs and carries(edit, row) for lid, row in lic.items())
+    return todo, hold, facts
 
 
-def apply_local(p: str, data: dict, cand, edit) -> list:
-    """The local half, in ONE transaction (module docstring). Returns receipt checks."""
+def apply_local(p: str, data: dict, cand, edit, exclude=frozenset()) -> tuple:
+    """The local half, in ONE transaction (module docstring). `exclude` = old ids some side holds (code review M2).
+    Returns (a rename of the list is in place here after the run, old ids newly held inside the transaction,
+    facts) - the caller holds those on D1 too."""
     con = catalog_path.connect_path(p, write=True, timeout=30.0)
     con.isolation_level = None
-    checks = []
     try:
         for pragma, want in (("journal_mode=DELETE", "delete"), ("locking_mode=NORMAL", "normal"),
                              ("secure_delete=ON", 1)):
@@ -807,8 +900,8 @@ def apply_local(p: str, data: dict, cand, edit) -> list:
         try:
             side = local_side(con)
             refs = references(side)
-            todo, _held, facts = _plan_side(data, "local", side["lic"], refs, edit)
-            recheck_entries(data, {"local": side}, cand, edit)
+            todo, hold, facts = _plan_side(data, "local", side["lic"], refs, edit, exclude)
+            recheck_entries(data, {"local": side}, cand, set(exclude) | hold)
             cols = ", ".join(LIC_COLS[2:])
             for old, es in todo:
                 for e in es:
@@ -849,29 +942,37 @@ def apply_local(p: str, data: dict, cand, edit) -> list:
             if not ok:
                 with contextlib.suppress(Exception):
                     con.execute("ROLLBACK")
-        say(f"local rename transaction committed: PASS ({time.time() - t_tx:.1f} s, BEGIN IMMEDIATE to COMMIT)")
-        info = [f"local: an entry was already applied (re-run): {yn(facts['done'])}",
-                f"local: a class row is HELD (a referencing source the file does not list; old row kept): "
-                f"{yn(facts['held'])}",
-                f"local: a listed row no longer carries an edit member (skipped, R908 rule 2): "
-                f"{yn(facts['no_longer_member'])}",
-                f"local: a class row is NOT on the approved list (owner item 40): {yn(facts['unlisted'])}"]
-        checks.append(("local: no listed old id is absent for a reason other than a finished rename",
-                       not facts["absent"]))
+        say(f"local transaction committed; it changed a row: {yn(bool(todo))} ({time.time() - t_tx:.1f} s, "
+            f"BEGIN IMMEDIATE to COMMIT)")
     finally:
         con.close()
-    return checks + [("(info) " + x, True) for x in info]
+    return bool(todo) or facts["done"], hold - set(exclude), facts
 
 
-def apply_d1(db: str, data: dict, max_rows_read: int) -> list:
-    side = d1_side(db, max_rows_read)
-    say(f"D1 whole-table scan of series before the apply: rows_read {side['rows_read']:,} (one database)")
-    _t, cand, edit, _keep = edit_gates([s for s, _l in side["srcrefs"] if isinstance(s, str)])
+def fact_lines(side: str, f: dict) -> list:
+    """Receipt lines from one side's facts: one real check (absent) and the reasons a row was held (info)."""
+    return [(f"{side}: no listed old id is absent for a reason other than a finished rename", not f["absent"]),
+            (f"(info) {side}: an entry was already applied (re-run): {yn(f['done'])}", True),
+            (f"(info) {side}: a class row is HELD - a referencing source the file does not list (old row kept on "
+             f"every side): {yn(f['held'])}", True),
+            (f"(info) {side}: a listed row no longer carries an edit member (skipped on every side, R908 rule 2): "
+             f"{yn(f['no_longer_member'])}", True),
+            (f"(info) {side}: a listed old row changed since the list (held on every side, code review M4): "
+             f"{yn(f['changed'])}", True),
+            (f"(info) {side}: a class row is NOT on the approved list (owner item 40): {yn(f['unlisted'])}", True)]
+
+
+def apply_d1(db: str, data: dict, side: dict, cand, edit, exclude, max_rows_read: int) -> tuple:
+    """The D1 half on one database, from the side read before the local half (no second scan). `cand` / `edit`
+    come from the LOCAL source list (code review M5, R1492 rule 2); `exclude` = old ids some side holds (M2).
+    Returns (checks, done-when checks, a rename of the list is in place here after the run)."""
     refs = references(side)
-    todo, _held, facts = _plan_side(data, db, side["lic"], refs, edit)
-    recheck_entries(data, {db: side}, cand, edit)
+    todo, hold, _facts = _plan_side(data, db, side["lic"], refs, edit, exclude)
+    if hold - set(exclude):
+        raise Refused("D1 holds a row the planning did not - the sides moved during the run; re-run")
+    recheck_entries(data, {db: side}, cand, set(exclude))
     cols = ", ".join(LIC_COLS)
-    first = True
+    first, miscount = True, False
     for old, es in todo:
         for e in es:
             S, new = e["source"], e["new_id"]
@@ -888,7 +989,11 @@ def apply_d1(db: str, data: dict, max_rows_read: int) -> list:
                 d1q(db, "UPDATE source SET license_id = ? WHERE source_id = ? AND license_id = ?", [new, S, old])
             if not (isinstance(S, str) and S):
                 continue
-            cur, op = S + ":", ">="
+            # L1: the first SELECT walks the prefix from '<S>:' and passes over the source's rows on OTHER ids (on a
+            # re-run: the rows already moved), so its bound grows with them - still far below a whole-table scan
+            other = sum(n for s2, l2, n in side["groups"] if s2 == S and l2 != old)
+            bound = 4 * CHUNK + FIRST_CHUNK_SLACK + 2 * other
+            cur, op, moved = S + ":", ">=", 0
             while True:
                 r = d1q(db, f"SELECT MAX(series_id) AS b FROM (SELECT series_id FROM series WHERE series_id {op} ? "
                             f"AND series_id < ? AND license_id = ? ORDER BY series_id LIMIT ?)",
@@ -899,16 +1004,22 @@ def apply_d1(db: str, data: dict, max_rows_read: int) -> list:
                     break
                 u = d1q(db, f"UPDATE series SET license_id = ? WHERE series_id {op} ? AND series_id <= ? "
                             f"AND license_id = ?", [new, cur, b, old])
+                moved += _meta(u, "changes")
                 if first:
                     rr = _meta(r, "rows_read") + _meta(u, "rows_read")
-                    within = rr <= FIRST_CHUNK_READ_BOUND and _meta(u, "changes") <= CHUNK
+                    within = rr <= bound and _meta(u, "changes") <= CHUNK
                     say(f"D1 first chunk measured: rows_read and changes within their bound: {yn(within)}")
                     if not within:
                         raise Refused("the first chunk cost more than its bound - stopped before any other (R492)")
                     first = False
                 cur, op = b, ">"
+            if moved != refs[old][S]["series"]:            # L7: the count the GROUP BY gave for (S, old)
+                miscount = True
     g = d1q(db, "SELECT license_id, COUNT(*) AS n FROM series GROUP BY license_id")
     say(f"D1 whole-table scan of series after the re-points: rows_read {_meta(g, 'rows_read'):,} (one database)")
+    if _meta(g, "rows_read") > max_rows_read:                # L10: held to the same meter as every other scan
+        raise Refused("a whole-table scan of series read more rows than --max-rows-read allows - stopping before "
+                      "the deletes (a re-run finishes them, L3)")
     left = {r.get("license_id") for r in g.get("results") or []} | \
         {r.get("license_id") for r in d1q(db, "SELECT license_id FROM source").get("results") or []}
     still, bad_delete = False, False
@@ -918,12 +1029,14 @@ def apply_d1(db: str, data: dict, max_rows_read: int) -> list:
             continue
         if _meta(d1q(db, "DELETE FROM license WHERE license_id = ?", [old]), "changes") != 1:
             bad_delete = True
-    return [("D1: no listed old id is still referenced after its re-points", not still),
-            ("D1: every old-id licence delete removed exactly one row", not bad_delete),
-            (f"D1: no listed old id is absent for a reason other than a finished rename", not facts["absent"]),
-            (f"(info) D1: an entry was already applied (re-run): {yn(facts['done'])}", True),
-            (f"(info) D1: a class row is HELD (an unlisted referencing source): {yn(facts['held'])}", True),
-            (f"(info) D1: a class row is NOT on the approved list: {yn(facts['unlisted'])}", True)]
+    lic = _lic_rows([tuple(r.get(c) for c in LIC_COLS) for r in
+                     d1q(db, f"SELECT {', '.join(LIC_COLS)} FROM license").get("results") or []])
+    referenced_class = any(lid in left and carries(edit, row) for lid, row in lic.items())
+    return ([(f"{db}: no listed old id is still referenced after its re-points", not still),
+             (f"{db}: every old-id licence delete removed exactly one row", not bad_delete),
+             (f"{db}: every series re-point moved exactly the rows the GROUP BY counted (L7)", not miscount)],
+            [(f"DONE-WHEN {db}: no referenced licence row carries an edit member", not referenced_class)],
+            bool(todo) or _facts["done"])
 
 
 def _resolve_apply_target(db: str, live: bool) -> str:
@@ -948,45 +1061,87 @@ def preflight(data: dict) -> None:
 
 
 def do_apply(path: str, approve: str, db: str, live: bool, with_d1: bool, max_rows_read: int) -> int:
+    """Order (code review M2, M3, M5): every refusal that needs no write first; then EVERY side is read and planned
+    together, so an old row held on one side is held on all; the local half; the D1 half only when the local
+    half's own checks pass. The verdict is PASS / FAIL only when a rename of the list is in place on some side
+    after the run; otherwise NOTHING-TO-RENAME (H1)."""
     t0 = time.time()
     _p, _sha, data = check_approval(path, approve)
     say("the owner's approval matches the file's sha256 and the table is the one its JSON renders: YES")
-    preflight(data)
-    checks = []
-    if db:
-        p = _resolve_apply_target(db, live)
-        lock = catalog_path.writer_lock() if live else contextlib.nullcontext()
-        with lock:
-            if live and catalog_path._held is None:                         # noqa: SLF001
-                raise Refused("the writer lock is not held")
-            con = catalog_path.connect_path(p, write=False)
-            try:
-                hosted = [r[0] for r in con.execute("SELECT source_id FROM source") if isinstance(r[0], str)]
-            finally:
-                con.close()
-            _t, cand, edit, keep = edit_gates(hosted)
-            if b32.set_hash(keep) != data.get("keep_hash"):
-                say("(info) the keep set differs from the list's: every listed row is re-checked against it")
-            checks += apply_local(p, data, cand, edit)
-            checks += local_receipt(p, data, cand, edit, connect=lambda q: catalog_path.connect_path(q, write=False))
+    if not has_proposal(data):
+        return nothing("APPLY", "the approved file has no proposal - nothing was changed")
+    if not db:
+        raise Refused("--apply needs --db: the local half runs first on every run, a finished one re-runs as "
+                      "'already applied' (L1, R908 rule 4, code review M3) - nothing was changed")
     if with_d1:
         if cutover.is_cut_over():
-            raise Refused("after the CUTOVER flag D1 is frozen - the D1 half cannot run (item 40 after T0)")
+            raise Refused("after the CUTOVER flag D1 is frozen - the D1 half cannot run (item 40 after T0); nothing "
+                          "was changed")
         say(f"D1 token present in this process's environment (value never printed): {yn(token_present())}")
         if not token_present():
-            raise Refused("--d1 needs CLOUDFLARE_API_TOKEN in the environment (M5); never a key file (R1685)")
-        for dbn in D1_DATABASES:
-            if not any(dbn in e["sides"] for e in data["entries"] if e["mode"]):
-                continue
-            checks += apply_d1(dbn, data, max_rows_read)
+            raise Refused(f"--d1 needs {token_name()} in the environment (M5); never a key file (R1685)")
+    preflight(data)
+    p = _resolve_apply_target(db, live)
+    d1s = [dbn for dbn in D1_DATABASES if with_d1 and any(dbn in e["sides"] for e in data["entries"] if e["mode"])]
+    checks, done_when, applied, facts = [], [], {}, {}
+    lock = catalog_path.writer_lock() if live else contextlib.nullcontext()
+    with lock:
+        if live and catalog_path._held is None:                             # noqa: SLF001
+            raise Refused("the writer lock is not held")
+        con = catalog_path.connect_path(p, write=False)
+        try:
+            hosted = [r[0] for r in con.execute("SELECT source_id FROM source") if isinstance(r[0], str)]
+            pre = {"local": local_side(con)}
+        finally:
+            con.close()
+        _t, cand, edit, keep = edit_gates(hosted)       # ONE gate for every side, from the LOCAL list (M5, R1492)
+        if b32.set_hash(keep) != data.get("keep_hash"):
+            say("(info) the keep set differs from the list's: every listed row is re-checked against it")
+        for dbn in d1s:
+            pre[dbn] = d1_side(dbn, max_rows_read)
+            say(f"D1 whole-table scan of series before the apply: rows_read {pre[dbn]['rows_read']:,} (one database)")
+        exclude = set()
+        for k, v in pre.items():                        # M2: a row held on ANY side is held on EVERY side
+            _todo, hold, facts[k] = _plan_side(data, k, v["lic"], references(v), edit)
+            exclude |= hold
+        recheck_entries(data, pre, cand, exclude)       # every side, before any write
+        applied["local"], hold_tx, f_tx = apply_local(p, data, cand, edit, exclude)
+        exclude |= hold_tx
+        facts["local"] = {k: facts["local"][k] or f_tx[k] for k in FACTS}
+        lr, lw = local_receipt(p, data, cand, edit, connect=lambda q: catalog_path.connect_path(q, write=False),
+                               exclude=exclude)
+        checks += lr
+        done_when += lw
+    if d1s:
+        if not all(g for _t2, g in checks):
+            checks.append(("D1: the D1 half starts only after the local half's checks pass - it was NOT started "
+                           "(code review M2)", False))
+        else:
+            for dbn in d1s:
+                c, w, applied[dbn] = apply_d1(dbn, data, pre[dbn], cand, edit, exclude, max_rows_read)
+                checks += c
+                done_when += w
+    for k in pre:
+        checks += fact_lines(k, facts[k])
+    checks.append((f"(info) the file has rows HELD by the rule (no proposal; owner item 40): "
+                   f"{yn(any(e['mode'] is None for e in data['entries']))}", True))
+    checks.append((f"(info) a listed row is held on every side this run (M2): {yn(bool(exclude))}", True))
     say(f"apply wall time: {time.time() - t0:.1f} s")
-    return _finish("APPLY", checks)
+    return _finish("APPLY", checks + done_when, renamed=any(applied.values()))
 
 
-def _finish(name: str, checks) -> int:
+def _finish(name: str, checks, renamed: bool = True) -> int:
+    """PASS / FAIL over the real checks - only when something of the list is renamed; else NOTHING-TO-RENAME (H1:
+    a run that renamed nothing never prints PASS, and its exit code is not 0)."""
     real = [(t, g) for t, g in checks if not t.startswith("(info) ")]
     info = [t[len("(info) "):] for t, _g in checks if t.startswith("(info) ")]
-    return b32._receipt(name, real, info=info, not_covered=NOT_COVERED)                 # noqa: SLF001
+    if renamed:
+        return b32._receipt(name, real, info=info, not_covered=NOT_COVERED)             # noqa: SLF001
+    for text, good in real:
+        say(f"  {'PASS' if good else 'FAIL'}  {text}")
+    for text in info:
+        say(f"  INFO  {text}")
+    return nothing(name, "no rename of the list is in place on any side after this run")
 
 
 NOT_COVERED = ("the residue of the old cells: secure_delete=ON zeroes them in the pages this transaction writes; "
@@ -997,24 +1152,27 @@ NOT_COVERED = ("the residue of the old cells: secure_delete=ON zeroes them in th
 
 
 # ------------------------------------------------------------------------------------------------- --receipt
-def local_receipt(p: str, data: dict, cand, edit, connect=None) -> list:
+def local_receipt(p: str, data: dict, cand, edit, connect=None, exclude=frozenset()) -> tuple:
+    """(checks of the renames themselves, DONE-WHEN checks). `exclude` = old ids held this run (apply only): their
+    rows are expected to stay, and the DONE-WHEN check then FAILS for them (H1)."""
     con = connect(p) if connect else open_copy_ro(p)
     try:
         side = local_side(con)
     finally:
         con.close()
     refs = references(side)
-    olds = {e["old_id"] for e in data["entries"] if e["mode"] and "local" in e["sides"]}
-    news = {e["new_id"] for e in data["entries"] if e["mode"] and "local" in e["sides"]}
+    mine = [e for e in data["entries"] if e["mode"] and "local" in e["sides"] and e["old_id"] not in exclude]
+    olds, news = {e["old_id"] for e in mine}, {e["new_id"] for e in mine}
     referenced_class = any(lid in refs and carries(edit, row) for lid, row in side["lic"].items())
     dangling = bool({l for l in refs if l is not None} - set(side["lic"]))
-    return [("local: no old id of the list is left (row or reference)", not (olds & (set(side["lic"]) | set(refs)))),
-            ("local: every new or target row of the list is present and referenced",
-             all(n in side["lic"] and n in refs for n in news)),
-            ("local: no dangling licence reference", not dangling),
-            (f"(info) local: a referenced licence row still carries an edit member (HELD rows or rows not on the "
-             f"list): {yn(referenced_class)}", True),
-            ("local: no -journal / -wal beside the file", not any(os.path.lexists(p + s) for s in b32.SIDE))]
+    return ([("local: no old id of the list is left (row or reference)",
+              not (olds & (set(side["lic"]) | set(refs)))),
+             ("local: every new or target row of the list is present and referenced",
+              all(n in side["lic"] and n in refs for n in news)),
+             ("local: no dangling licence reference", not dangling),
+             ("local: no -journal / -wal beside the file", not any(os.path.lexists(p + s) for s in b32.SIDE))],
+            [("DONE-WHEN local: no referenced licence row carries an edit member (HELD rows and rows not on the list "
+              "fail it)", not referenced_class)])
 
 
 def _get(url: str) -> bytes | None:
@@ -1026,7 +1184,40 @@ def _get(url: str) -> bytes | None:
         return None
 
 
+def body_text(b: bytes) -> str:
+    """A served body as the user reads it (L2): UTF-8, JSON string values un-escaped, HTML entities un-escaped,
+    case-folded (Unicode, not ASCII-only)."""
+    t = b.decode("utf-8", "replace")
+    parts = []
+
+    def walk(x):
+        if isinstance(x, str):
+            parts.append(x)
+        elif isinstance(x, dict):
+            for k, v in x.items():
+                walk(k)
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    try:
+        walk(json.loads(t))
+    except ValueError:
+        pass
+    return html.unescape("\n".join([t] + parts)).casefold()
+
+
+def _shows_id(text: str, lid) -> bool:
+    return isinstance(lid, str) and bool(lid) and b32.names_token(text.encode("utf-8"), lid.casefold().encode("utf-8"))
+
+
+def _shows_name(text: str, name) -> bool:
+    return isinstance(name, str) and bool(name.strip()) and name.casefold() in text
+
+
 def http_receipt(data: dict, db: str, plain: bool, getter=_get) -> list:
+    """Live reads, classified in process. The old id / old name check covers EVERY entry, HELD ones included (the
+    done-when is about every class row, H1); the new-licence check covers the renamed ones."""
     nonce = "" if plain else secrets.token_hex(6)
     q = (lambda u: u) if plain else (lambda u: u + ("&" if "?" in u else "?") + "b35=" + nonce)
     con = open_copy_ro(db) if db else None
@@ -1035,7 +1226,7 @@ def http_receipt(data: dict, db: str, plain: bool, getter=_get) -> list:
     for k in pages:
         unmeasured |= pages[k] is None
     for e in data["entries"]:
-        if not e["mode"] or not isinstance(e["source"], str):
+        if not isinstance(e["source"], str) or not e["source"]:
             continue
         S = e["source"]
         bodies = [pages["sources"], pages["hub"],
@@ -1047,51 +1238,57 @@ def http_receipt(data: dict, db: str, plain: bool, getter=_get) -> list:
             if sid:
                 bodies.append(getter(q(f"{API_ORIGIN}/v1/series/{urllib.parse.quote(sid[0], safe='')}"
                                        f".metadata.json")))
-        for b in bodies:
-            if b is None:
+        texts = [None if b is None else body_text(b) for b in bodies]
+        for t in texts:
+            if t is None:
                 unmeasured = True
-                continue
-            low = b.lower()
-            if b32.names_token(low, e["old_id"].lower().encode()) or \
-                    (e["old_name"] and e["old_name"].lower().encode() in low):
+            elif _shows_id(t, e["old_id"]) or _shows_name(t, e["old_name"]):
                 old_seen = True
-        page = bodies[3]
-        if page is not None and not b32.names_token(page.lower(), e["new_id"].lower().encode()) and \
-                (e["new_name"] or "").lower().encode() not in page.lower():
-            new_missing = True
-        if page is not None and b32.names_token(page.lower(), e["new_id"].lower().encode()) and \
-                (e["new_name"] or "").lower().encode() not in page.lower():
-            label_raw = True
+        page = texts[3]
+        if e["mode"] and page is not None:
+            if not _shows_id(page, e["new_id"]) and not _shows_name(page, e["new_name"]):
+                new_missing = True
+            if _shows_id(page, e["new_id"]) and not _shows_name(page, e["new_name"]):
+                label_raw = True
     if con is not None:
         con.close()
-    return [("live: no served body or site page shows an old id or old name of the list", not old_seen),
+    return [("live: no served body or site page shows an old id or old name of the list (HELD rows included)",
+             not old_seen),
             ("live: every renamed source's page shows its new licence", not new_missing),
             ("live: every read could be measured (HTTP 200)", not unmeasured),
             (f"(info) live: a renamed source's page shows the raw new id rather than a human label: {yn(label_raw)}",
              True)]
 
 
-def d1_receipt(data: dict, max_rows_read: int) -> list:
+def d1_receipt(data: dict, max_rows_read: int, edit) -> list:
+    """Every D1 database (the done-when is on every side, H1), one GROUP BY each; `edit` from the LOCAL list (M5)."""
     out = []
     for dbn in D1_DATABASES:
-        if not any(dbn in e["sides"] for e in data["entries"] if e["mode"]):
-            continue
         g = d1q(dbn, "SELECT license_id, COUNT(*) AS n FROM series GROUP BY license_id")
         say(f"D1 whole-table scan of series (receipt): rows_read {_meta(g, 'rows_read'):,} (one database)")
         if _meta(g, "rows_read") > max_rows_read:
             raise Refused("a whole-table scan of series read more rows than --max-rows-read allows (L3)")
-        ids = {r.get("license_id") for r in d1q(dbn, "SELECT license_id FROM license").get("results") or []}
+        lic = _lic_rows([tuple(r.get(c) for c in LIC_COLS) for r in
+                         d1q(dbn, f"SELECT {', '.join(LIC_COLS)} FROM license").get("results") or []])
         refd = {r.get("license_id") for r in g.get("results") or []} | \
             {r.get("license_id") for r in d1q(dbn, "SELECT license_id FROM source").get("results") or []}
         olds = {e["old_id"] for e in data["entries"] if e["mode"] and dbn in e["sides"]}
         news = {e["new_id"] for e in data["entries"] if e["mode"] and dbn in e["sides"]}
-        out += [("D1: no old id of the list is left (row or reference)", not (olds & (ids | refd))),
-                ("D1: every new or target row of the list is present and referenced", news <= (ids & refd))]
+        out += [(f"{dbn}: no old id of the list is left (row or reference)", not (olds & (set(lic) | refd))),
+                (f"{dbn}: every new or target row of the list is present and referenced", news <= (set(lic) & refd)),
+                (f"DONE-WHEN {dbn}: no referenced licence row carries an edit member",
+                 not any(lid in refd and carries(edit, row) for lid, row in lic.items()))]
     return out
 
 
 def do_receipt(path: str, approve: str, db: str, with_d1: bool, http: bool, plain: bool, max_rows_read: int) -> int:
     _p, _sha, data = check_approval(path, approve)
+    if not has_proposal(data):
+        return nothing("RECEIPT", "the approved file has no proposal")
+    if not (db or with_d1 or http):
+        raise Refused("--receipt needs --db, --d1 and/or --http: a receipt that measures nothing is not a PASS (H1)")
+    if with_d1 and not db:
+        raise Refused("--receipt --d1 needs --db: the keep set comes from the LOCAL source list (code review M5)")
     checks = []
     if db:
         con = open_copy_ro(db)
@@ -1099,40 +1296,64 @@ def do_receipt(path: str, approve: str, db: str, with_d1: bool, http: bool, plai
             hosted = [r[0] for r in con.execute("SELECT source_id FROM source") if isinstance(r[0], str)]
         finally:
             con.close()
-        _t, cand, edit, _k = edit_gates(hosted)
-        checks += local_receipt(db, data, cand, edit)
-    if with_d1:
-        if not token_present():
-            raise Refused("--d1 needs CLOUDFLARE_API_TOKEN in the environment (M5)")
-        checks += d1_receipt(data, max_rows_read)
+        _t, _cand, edit, _k = edit_gates(hosted)
+        lr, lw = local_receipt(db, data, _cand, edit)
+        checks += lr + lw
+        if with_d1:
+            say(f"D1 token present in this process's environment (value never printed): {yn(token_present())}")
+            if not token_present():
+                raise Refused(f"--d1 needs {token_name()} in the environment (M5, L5)")
+            checks += d1_receipt(data, max_rows_read, edit)
     if http:
         checks += http_receipt(data, db, plain)
     return _finish("RECEIPT", checks)
 
 
 # -------------------------------------------------------------------------------------- --site-regen, --dispose
+SITE_LOG_PREFIX = "site_regen_"
+
+
 def _run_gen_site(args) -> bool:
+    """gen_site's output never reaches the console (it prints old -> new labels, M7). On a failure it is kept in a
+    PRIVATE log beside the private file, so the failure can be diagnosed (L8); --dispose removes it."""
     r = subprocess.run([sys.executable, os.path.join(ROOT, "catalog", "gen_site.py"), *args], cwd=ROOT,
-                       capture_output=True)          # output discarded in process: it prints old -> new labels (M7)
+                       capture_output=True)
+    if r.returncode != 0:
+        _place_ignores()
+        q = os.path.join(PRIVATE_DIR, time.strftime(SITE_LOG_PREFIX + "%Y%m%dT%H%M%SZ_", time.gmtime())
+                         + secrets.token_hex(3) + ".log")
+        with open(q, "xb") as f:
+            f.write(b"args: " + " ".join(args).encode("utf-8") + b"\n--- stdout\n" + r.stdout
+                    + b"\n--- stderr\n" + r.stderr)
+        say(f"gen_site failed; its output is kept privately in: {q}")
     return r.returncode == 0
 
 
 def do_site_regen(path: str, approve: str, runner=_run_gen_site) -> int:
     _p, _sha, data = check_approval(path, approve)
+    if not has_proposal(data):
+        return nothing("SITE-REGEN", "the approved file has no proposal")
     srcs = sorted({e["source"] for e in data["entries"] if e["mode"] and isinstance(e["source"], str)})
     ok = all(runner(["--only", s]) for s in srcs)
     ok = ok and (not srcs or runner(["--hub-rows", ",".join(srcs)]))
     return b32._receipt("SITE-REGEN", [("every renamed source page and the hub rows were regenerated "  # noqa: SLF001
-                                        "(output discarded)", ok)],
+                                        "(output kept from the console)", ok)],
                         info=["the Pages deploy is the owner's Pages:Edit step (owner item 39); then --receipt --http"])
 
 
 def do_dispose(path: str, approve: str) -> int:
     p, _sha, _data = check_approval(path, approve)
     os.remove(p)
+    logs = [os.path.join(PRIVATE_DIR, n) for n in os.listdir(PRIVATE_DIR) if n.startswith(SITE_LOG_PREFIX)]
+    for q in logs:
+        os.remove(q)
     gone = not os.path.lexists(p)
-    return b32._receipt("DISPOSE", [("the private file is absent after the delete", gone)],             # noqa: SLF001
-                        info=["Backblaze versions of it fall under owner item 37"])
+    logs_gone = not any(n.startswith(SITE_LOG_PREFIX) for n in os.listdir(PRIVATE_DIR))
+    return b32._receipt("DISPOSE", [("the private file is absent after the delete", gone),           # noqa: SLF001
+                                    ("no private gen_site log is left (L8)", logs_gone)],
+                        info=["Backblaze versions of it fall under owner item 37",
+                              "the order (every receipt PASS first) is the coordinator's: this tool does not check it "
+                              "(L6)"])
 
 
 # ------------------------------------------------------------------------------------------------------- main
@@ -1157,8 +1378,6 @@ def main(argv=None) -> int:
         if a.list:
             return do_list(a.db, a.d1, a.max_rows_read, a.dry)
         if a.apply:
-            if not a.db and not a.d1:
-                raise Refused("--apply needs --db (the local half) and/or --d1")
             return do_apply(a.file, a.approve, a.db, a.live, a.d1, a.max_rows_read)
         if a.receipt:
             return do_receipt(a.file, a.approve, a.db, a.d1, a.http, a.plain, a.max_rows_read)

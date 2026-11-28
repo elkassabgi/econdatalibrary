@@ -23,7 +23,7 @@ FAKE = {"qqfakegate_alpha", "qqzzfakegateb"}            # the "members" (artific
 KEPT = {"qqfakekept_c"}                                  # a member the keep set keeps (R908 rule 2)
 SA_URL = "https://creativecommons.org/licenses/by-sa/4.0/"
 
-LIC = [
+BASE_LIC = [
     # the class: referenced, carries an EDIT member in id and name
     ("qqfakegate_alpha-terms", "qqfakegate_alpha CC-BY-SA-4.0 terms", 1, 1, 1, 0, SA_URL),
     ("qqzzfakegateb-lic", "qqzzfakegateb cc-by-sa-4.0", 1, 1, 1, 0, "https://data.examplepub.org/terms"),
@@ -36,21 +36,35 @@ LIC = [
     # unreferenced and member-carrying: B32's class, not B35's
     ("qqfakegate_alpha-old", "old", 1, 1, 1, 0, "https://x.example.org/"),
 ]
-SRC = [("hostedx", "Hosted X", None, "qqfakegate_alpha-terms", "attr", None),
-       ("qqzzfakegateb_data", "B data", None, "qqzzfakegateb-lic", "attr", None),
-       ("srcone", "Source one", None, "srcone-attrib-sa", "attr", None),
-       ("srctwo", "Source two", None, "cc-by-4.0", "attr", None),
-       ("srcthree", "Source three", None, "qqfakekept_c-licence", "attr", None)]
+BASE_SRC = [("hostedx", "Hosted X", None, "qqfakegate_alpha-terms", "attr", None),
+            ("qqzzfakegateb_data", "B data", None, "qqzzfakegateb-lic", "attr", None),
+            ("srcone", "Source one", None, "srcone-attrib-sa", "attr", None),
+            ("srctwo", "Source two", None, "cc-by-4.0", "attr", None),
+            ("srcthree", "Source three", None, "qqfakekept_c-licence", "attr", None)]
 
 
 def _ser(sid, src, lic):
     return (sid, src, "t", "A", None, None, None, lic, None, None, None, "{}")
 
 
-SER = ([_ser(f"hostedx:{i:03d}", "hostedx", "qqfakegate_alpha-terms") for i in range(7)]
-       + [_ser("qqzzfakegateb_data:1", "qqzzfakegateb_data", "qqzzfakegateb-lic"),
-          _ser("srcone:1", "srcone", "srcone-attrib-sa"), _ser("srctwo:1", "srctwo", "cc-by-4.0"),
-          _ser("srcthree:1", "srcthree", "qqfakekept_c-licence")])
+BASE_SER = ([_ser(f"hostedx:{i:03d}", "hostedx", "qqfakegate_alpha-terms") for i in range(7)]
+            + [_ser("qqzzfakegateb_data:1", "qqzzfakegateb_data", "qqzzfakegateb-lic"),
+               _ser("srcone:1", "srcone", "srcone-attrib-sa"), _ser("srctwo:1", "srctwo", "cc-by-4.0"),
+               _ser("srcthree:1", "srcthree", "qqfakekept_c-licence")])
+# The default fixture: BASE plus a '<url host label>-<suffix>' row, so EVERY class row gets a proposal (the second
+# class row's source id carries a member, so its stem is its url host label). An apply on it can then PASS; the
+# BASE set (one row HELD by the rule) shows the DONE-WHEN check failing (code review H1).
+HOST_ROW = ("otherpub-attrib-sa", "Creative Commons Attribution-ShareAlike 4.0 International", 1, 1, 1, 0,
+            "https://www.otherpub.org/terms")
+LIC = BASE_LIC + [HOST_ROW]
+SRC = BASE_SRC + [("srcfour", "Four", None, "otherpub-attrib-sa", "a", None)]
+SER = BASE_SER + [_ser("srcfour:1", "srcfour", "otherpub-attrib-sa")]
+
+
+def base_db(path):
+    if os.path.exists(path):
+        os.remove(path)
+    make_db(path, lic=BASE_LIC, src=BASE_SRC, ser=BASE_SER)
 
 
 def make_db(path, lic=LIC, src=SRC, ser=SER):
@@ -154,6 +168,53 @@ def test_family_reads_only_the_vocabulary():
     assert R.family_conflict(R.family(nc_flags_wrong), nc_flags_wrong)
 
 
+def test_a_flag_tighter_than_the_family_is_allowed_a_looser_one_is_not():
+    """Code review M1: R86/R95 let flags be tighter than the licence; the worker prints NC / ND from the flags."""
+    by = {"url": "https://creativecommons.org/licenses/by/4.0/", "name": "CC BY 4.0", "license_id": "x",
+          "commercial_ok": 1, "no_modify": 0}
+    assert not R.family_conflict(R.family(by), by)
+    for tighter in ({"no_modify": 1}, {"commercial_ok": 0}, {"no_modify": 1, "commercial_ok": 0}):
+        row = dict(by, **tighter)
+        assert not R.family_conflict(R.family(row), row) and R.family_parts(R.family(row), row)["tighter"]
+    nd = dict(by, url="https://creativecommons.org/licenses/by-nd/4.0/")
+    nc = dict(by, url="https://creativecommons.org/licenses/by-nc/4.0/")
+    assert R.family_conflict(R.family(nd), nd) and R.family_conflict(R.family(nc), nc)          # looser: held
+    sa_name_lost = dict(by, url=SA_URL)                         # a BY-SA licence whose name the worker reads as not SA
+    assert R.family_conflict(R.family(sa_name_lost), sa_name_lost)
+
+
+def test_never_repoint_to_a_looser_licence(env):
+    """Coordinator: a re-point never drops a restriction. The old row carries no_modify = 1; a non-class row with the
+    same url and family but no_modify = 0 is NOT a re-point target (and no other value check lets it through)."""
+    lic = [r if r[0] != "srcone-attrib-sa" else r[:6] + (SA_URL,) for r in LIC]
+    lic = [r if r[0] != "qqfakegate_alpha-terms" else r[:5] + (1, SA_URL) for r in lic]
+    os.remove(env["db"])
+    make_db(env["db"], lic=lic)
+    _rc, _o, path, _s = do_list(env)
+    x = next(e for e in entries(path) if e["source"] == "hostedx")
+    assert x["mode"] != "repoint"
+    old = {"license_id": "o", "name": "n CC-BY-SA-4.0", "reservable": 1, "commercial_ok": 0,
+           "attribution_required": 1, "no_modify": 1, "url": SA_URL}
+    same = dict(old, license_id="t")                            # the control: an equal target IS accepted
+    assert R.check_value("t", "n CC-BY-SA-4.0", old, T.Gate(FAKE), set(), set(), "repoint", same) is None
+    for looser in ({"no_modify": 0}, {"commercial_ok": 1}, {"reservable": 0}):
+        target = dict(old, license_id="t", **looser)
+        assert R.check_value("t", "n CC-BY-SA-4.0", old, T.Gate(FAKE), set(), set(), "repoint", target) is not None
+
+
+def test_a_name_is_borrowed_across_flags_but_an_id_suffix_is_not(env):
+    """Code review M1: with no_modify = 1 under a BY-SA licence (tighter: allowed) the row is no longer held by a
+    'family conflict' and a family name exists - it is held only because no id of its flag signature exists."""
+    lic = [r if r[0] != "qqfakegate_alpha-terms" else r[:5] + (1, SA_URL) for r in LIC]
+    os.remove(env["db"])
+    make_db(env["db"], lic=lic)
+    _rc, _o, path, _s = do_list(env)
+    x = next(e for e in entries(path) if e["source"] == "hostedx")
+    notes = " ".join(x["notes"])
+    assert x["mode"] is None and "no conventional member-free id shape" in notes
+    assert "tighter than the licence family" in notes and "contradicts" not in notes and "no member-free name" not in notes
+
+
 # ------------------------------------------------------------------------------------------------------ --list
 def test_list_prints_only_yes_no_the_path_and_the_sha(env):
     rc, out, path, sha = do_list(env)
@@ -169,6 +230,7 @@ def test_list_prints_only_yes_no_the_path_and_the_sha(env):
 
 
 def test_the_rule_reuses_existing_forms_and_holds_what_it_cannot_name(env):
+    base_db(env["db"])                                          # no '<host label>-<suffix>' row: the second is HELD
     _rc, _o, path, _s = do_list(env)
     es = {e["source"]: e for e in entries(path)}
     assert set(es) == {"hostedx", "qqzzfakegateb_data"}          # kept-only and unreferenced rows are not the class
@@ -181,14 +243,9 @@ def test_the_rule_reuses_existing_forms_and_holds_what_it_cannot_name(env):
 
 
 def test_a_url_host_stem_only_when_that_shape_already_exists(env):
-    lic = LIC + [("otherpub-attrib-sa", "Creative Commons Attribution-ShareAlike 4.0 International", 1, 1, 1, 0,
-                  "https://www.otherpub.org/terms")]
-    src = SRC + [("srcfour", "Four", None, "otherpub-attrib-sa", "a", None)]
-    os.remove(env["db"])
-    make_db(env["db"], lic=lic, src=src, ser=SER + [_ser("srcfour:1", "srcfour", "otherpub-attrib-sa")])
-    _rc, _o, path, _s = do_list(env)
+    _rc, _o, path, _s = do_list(env)                             # the default fixture carries HOST_ROW
     b = next(e for e in entries(path) if e["source"] == "qqzzfakegateb_data")
-    assert (b["mode"], b["new_id"]) == ("new", "examplepub-attrib-sa")
+    assert (b["mode"], b["new_id"]) == ("new", "examplepub-attrib-sa")     # without HOST_ROW: HELD (test above)
 
 
 def test_repoint_to_an_existing_row_with_the_same_url_and_flags(env):
@@ -209,13 +266,18 @@ def test_no_proposal_when_a_check_fails(env, monkeypatch, change):
         lic[0] = lic[0][:6] + ("https://creativecommons.org/licenses/by-nc-sa/4.0/",)
     elif change == "sharealike":       # the old name does not fire the worker's SA rule: no SA name may replace it
         lic[0] = (lic[0][0], "qqfakegate_alpha terms") + lic[0][2:]
-    else:                              # the only conventional name carries a member
+    else:                              # every conventional name carries a member (then nothing gets a proposal)
         lic[2] = (lic[2][0], "Creative Commons Attribution-ShareAlike 4.0 qqfakegate_alpha") + lic[2][2:]
+        lic[-1] = (lic[-1][0], "Creative Commons Attribution-ShareAlike 4.0 qqfakegate_alpha") + lic[-1][2:]
     os.remove(env["db"])
     make_db(env["db"], lic=lic)
-    _rc, out, path, _s = do_list(env)
-    x = next(e for e in entries(path) if e["source"] == "hostedx")
-    assert x["mode"] is None and "a class row gets no proposal (HELD for the owner): YES" in out
+    rc, out, path, _s = do_list(env)
+    assert "a class row gets no proposal (HELD for the owner): YES" in out
+    if change == "member":
+        assert rc == R.NOTHING and path is None and "LIST NOTHING-TO-RENAME" in out
+    else:
+        x = next(e for e in entries(path) if e["source"] == "hostedx")
+        assert rc == 0 and x["mode"] is None
 
 
 def test_list_refuses_the_live_build_and_e(env):
@@ -266,7 +328,12 @@ def test_apply_local_renames_repoints_and_leaves_no_old_row(env, monkeypatch):
     assert new[1] == "Creative Commons Attribution-ShareAlike 4.0 International" and new[2:] == (1, 1, 1, 0, SA_URL)
     assert rows(tgt, "SELECT DISTINCT license_id FROM series WHERE source_id='hostedx'") == [("hostedx-attrib-sa",)]
     assert rows(tgt, "SELECT license_id FROM source WHERE source_id='hostedx'") == [("hostedx-attrib-sa",)]
-    assert "qqzzfakegateb-lic" in lic and "qqfakekept_c-licence" in lic and "qqfakegate_alpha-old" in lic
+    assert "qqzzfakegateb-lic" not in lic and lic["examplepub-attrib-sa"][2:] == \
+        (1, 1, 1, 0, "https://data.examplepub.org/terms")                # the url host stem, its own old url
+    assert rows(tgt, "SELECT DISTINCT license_id FROM series WHERE source_id='qqzzfakegateb_data'") == \
+        [("examplepub-attrib-sa",)]
+    assert "qqfakekept_c-licence" in lic and "qqfakegate_alpha-old" in lic     # kept-only, unreferenced: untouched
+    assert "PASS  DONE-WHEN local: no referenced licence row carries an edit member" in out
     assert not os.path.exists(tgt + "-journal")
     rc2, out2 = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])   # idempotent re-run
     assert rc2 == 0 and "an entry was already applied (re-run): YES" in out2
@@ -329,9 +396,11 @@ def test_apply_holds_a_row_with_an_unlisted_referencing_source(env):
     c.close()
     rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
     assert rc == 1 and "APPLY FAIL" in out                         # the done-when is not met: the old row stays
-    assert "is HELD (a referencing source the file does not list; old row kept): YES" in out
+    assert "a referencing source the file does not list (old row kept on every side): YES" in out
+    assert "FAIL  DONE-WHEN local" in out
     assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
     assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='hostedx-attrib-sa'") == [(0,)]
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='examplepub-attrib-sa'") == [(1,)]   # the other
 
 
 def test_apply_rolls_back_when_a_series_lies_outside_its_source_prefix(env):
@@ -424,11 +493,13 @@ def test_list_and_apply_on_a_fake_d1_bind_every_id(env, d1, monkeypatch):
         assert not T.Gate(FAKE | KEPT).cell(s) and "hostedx" not in s, "an id reached a SQL text"
     assert not any("source_id = ?" in s and s.startswith("UPDATE series") for s in fake.sql)        # M3
     n = len(fake.sql)
-    rc2, out2 = run(["--apply", "--file", path, "--approve", approve(sha), "--d1"])                  # re-run
-    assert rc2 == 0 and "D1: an entry was already applied (re-run): YES" in out2
+    rc2, out2 = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])     # re-run (M3)
+    assert rc2 == 0 and "APPLY PASS" in out2 and "econ-catalog: an entry was already applied (re-run): YES" in out2
+    assert "local: an entry was already applied (re-run): YES" in out2
     assert not any(s.startswith(("UPDATE", "INSERT", "DELETE")) for s in fake.sql[n:])
     rc3, out3 = run(["--receipt", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
     assert rc3 == 0 and "RECEIPT PASS" in out3 and not leaks(out3)
+    assert "PASS  DONE-WHEN econ-catalog-climate" in out3            # the receipt covers EVERY database (H1)
 
 
 def test_d1_first_chunk_over_its_bound_stops_everything_else(env, d1, monkeypatch):
@@ -436,7 +507,7 @@ def test_d1_first_chunk_over_its_bound_stops_everything_else(env, d1, monkeypatc
     monkeypatch.setattr(R, "CHUNK", 3)
     _rc, _o, path, sha = do_list(env, ["--d1"])
     fake.big_first_chunk = True
-    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--d1"])
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", proof_copy(env), "--d1"])
     assert rc == 2 and "R492" in out
     assert rows(f1, "SELECT COUNT(*) FROM series WHERE license_id='hostedx-attrib-sa'") == [(3,)]  # one chunk only
 
@@ -461,15 +532,19 @@ def test_d1_needs_the_token_and_refuses_after_the_flag(env, d1, monkeypatch):
 def test_http_receipt_classifies_bodies_in_process(env):
     _rc, _o, path, sha = do_list(env)
     data = R.parse(open(path, encoding="utf-8").read())
-    stale = {"x": b'{"license_id": "qqfakegate_alpha-terms"}'}
-    fresh = {"x": b'{"license": "hostedx-attrib-sa"}'}
-    old = R.http_receipt(data, env["db"], False, getter=lambda u: stale["x"])
-    new = R.http_receipt(data, env["db"], False, getter=lambda u: fresh["x"])
+    key = "live: no served body or site page shows an old id or old name of the list (HELD rows included)"
+    stale = b'{"license_id": "qqfakegate_alpha-terms"}'
+    fresh = b'{"license": "hostedx-attrib-sa", "l2": "examplepub-attrib-sa"}'
+    json_escaped = b'{"name": "qqfakegate\\u005falpha CC-BY-SA-4.0 terms", "l": "hostedx-attrib-sa"}'   # L2
+    html_escaped = b"<td>QQFAKEGATE_ALPHA CC&#45;BY&#x2d;SA-4.0 terms</td>"                                # L2
+    old = R.http_receipt(data, env["db"], False, getter=lambda u: stale)
+    new = R.http_receipt(data, env["db"], False, getter=lambda u: fresh)
     cut = R.http_receipt(data, env["db"], True, getter=lambda u: None)
-    assert dict(old)["live: no served body or site page shows an old id or old name of the list"] is False
-    assert dict(new)["live: no served body or site page shows an old id or old name of the list"] is True
+    assert dict(old)[key] is False and dict(new)[key] is True
     assert dict(new)["live: every renamed source's page shows its new licence"] is True
     assert dict(cut)["live: every read could be measured (HTTP 200)"] is False
+    for body in (json_escaped, html_escaped):
+        assert dict(R.http_receipt(data, env["db"], False, getter=lambda u, b=body: b))[key] is False
 
 
 def test_site_regen_runs_gen_site_per_renamed_source_and_discards_its_output(env):
@@ -478,7 +553,23 @@ def test_site_regen_runs_gen_site_per_renamed_source_and_discards_its_output(env
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         rc = R.do_site_regen(path, approve(sha), runner=lambda a: calls.append(a) or True)
-    assert rc == 0 and calls == [["--only", "hostedx"], ["--hub-rows", "hostedx"]] and not leaks(buf.getvalue())
+    assert rc == 0 and not leaks(buf.getvalue())
+    assert calls == [["--only", "hostedx"], ["--only", "qqzzfakegateb_data"], ["--hub-rows", "hostedx,qqzzfakegateb_data"]]
+
+
+def test_a_failed_gen_site_keeps_its_output_privately_and_dispose_removes_it(env, monkeypatch):
+    """L8: the output of a failed gen_site run goes to a private log (never the console); --dispose removes it."""
+    _rc, _o, path, sha = do_list(env)
+
+    class Done:
+        returncode, stdout, stderr = 1, b"qqfakegate_alpha-terms -> hostedx-attrib-sa", b"Traceback"
+    monkeypatch.setattr(R.subprocess, "run", lambda *a, **k: Done())
+    rc, out = run(["--site-regen", "--file", path, "--approve", approve(sha)])
+    logs = [n for n in os.listdir(env["priv"]) if n.startswith(R.SITE_LOG_PREFIX)]
+    assert rc == 1 and "SITE-REGEN FAIL" in out and not leaks(out) and len(logs) == 1
+    rc2, out2 = run(["--dispose", "--file", path, "--approve", approve(sha)])
+    assert rc2 == 0 and "DISPOSE PASS" in out2
+    assert not [n for n in os.listdir(env["priv"]) if n.startswith(R.SITE_LOG_PREFIX)]
 
 
 def test_dispose_removes_the_private_file(env):
@@ -508,3 +599,222 @@ def test_dry_list_writes_nothing(env):
     rc, out = run(["--list", "--db", env["db"], "--dry"])
     assert rc == 0 and "NO file was written" in out and not leaks(out)
     assert not os.path.exists(env["priv"]) or os.listdir(env["priv"]) == []
+
+
+# ------------------------------------------------------------- the code review's findings (H1, M1-M5, mutants)
+def write_private(e, data) -> tuple:
+    """A file in the private folder made from `data` by the tool's own compose(), and its sha256."""
+    os.makedirs(e["priv"], exist_ok=True)
+    p = e["priv"] / "crafted.txt"
+    p.write_bytes(R.compose(data).encode("utf-8"))
+    return str(p), hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def test_h1_an_all_held_list_is_nothing_to_rename_and_never_pass(env, monkeypatch):
+    """Code review rv1 / H1: no proposal -> --list writes no file; a file with no proposal -> --apply, --receipt and
+    --site-regen end NOTHING-TO-RENAME (exit 3), never PASS, and change nothing."""
+    monkeypatch.setattr(R, "code_known_ids", lambda: {"hostedx-attrib-sa", "examplepub-attrib-sa"})
+    rc, out, path, _s = do_list(env)
+    assert rc == R.NOTHING and path is None and "LIST NOTHING-TO-RENAME" in out and "PASS" not in out
+    assert not os.path.exists(env["priv"]) and not leaks(out)
+    monkeypatch.setattr(R, "code_known_ids", lambda: {"cc-by-4.0"})
+    _rc, _o, good, _s2 = do_list(env)
+    data = R.parse(open(good, encoding="utf-8").read())
+    for e in data["entries"]:
+        e["mode"], e["new_id"], e["new_name"] = None, None, None
+    p, sha = write_private(env, data)
+    tgt = proof_copy(env)
+    before = rows(tgt, "SELECT * FROM license ORDER BY 1")
+    for argv in (["--apply", "--db", tgt], ["--receipt", "--db", tgt], ["--site-regen"]):
+        rc2, out2 = run(argv[:1] + ["--file", p, "--approve", approve(sha)] + argv[1:])
+        assert rc2 == R.NOTHING and "NOTHING-TO-RENAME" in out2 and " PASS" not in out2, argv[0]
+    assert rows(tgt, "SELECT * FROM license ORDER BY 1") == before
+
+
+def test_h1_an_apply_that_renames_nothing_is_nothing_to_rename(env, monkeypatch):
+    """H1: every listed row is skipped at apply time (no longer an edit member) -> nothing is renamed -> the verdict
+    is NOTHING-TO-RENAME, not PASS, even though no check fails."""
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    monkeypatch.setattr(R, "edit_gates", lambda hosted: (T.Gate(FAKE | KEPT), T.Gate(FAKE | KEPT),
+                                                         T.Gate({"qqnotamember"}), set(KEPT)))
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == R.NOTHING and "APPLY NOTHING-TO-RENAME" in out and "APPLY PASS" not in out
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
+
+
+def test_h1_the_done_when_fails_while_a_held_row_remains(env):
+    """H1: with one row HELD by the rule (BASE fixture) the other row is renamed, and the DONE-WHEN check FAILS on
+    the apply and on the receipt - the HELD row still references a member-carrying licence."""
+    base_db(env["db"])
+    _rc, _o, path, sha = do_list(env)
+    tgt = str(env["proof"] / "target.db")
+    base_db(tgt)
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == 1 and "APPLY FAIL" in out and "FAIL  DONE-WHEN local" in out
+    assert "the file has rows HELD by the rule (no proposal; owner item 40): YES" in out
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='hostedx-attrib-sa'") == [(1,)]
+    rc2, out2 = run(["--receipt", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc2 == 1 and "RECEIPT FAIL" in out2 and "FAIL  DONE-WHEN local" in out2
+
+
+def test_h1_a_receipt_with_no_side_is_refused(env):
+    """Code review rv4: a receipt that measures nothing is refused, never all([]) = PASS."""
+    _rc, _o, path, sha = do_list(env)
+    rc, out = run(["--receipt", "--file", path, "--approve", approve(sha)])
+    assert rc == 2 and "RECEIPT PASS" not in out
+
+
+def test_m3_apply_d1_without_the_local_half_is_refused(env, d1, monkeypatch):
+    """Code review rv2 / M3: --apply --d1 with no --db is refused before any write."""
+    fake, f1, _f2 = d1
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    n = len(fake.sql)
+    rc, _out = run(["--apply", "--file", path, "--approve", approve(sha), "--d1"])
+    assert rc == 2 and fake.sql[n:] == []
+    assert rows(f1, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
+    rc2, _o2 = run(["--receipt", "--file", path, "--approve", approve(sha), "--d1"])          # M5: --d1 needs --db
+    assert rc2 == 2
+
+
+def test_m4_a_repoint_after_the_old_row_was_tightened_is_held(env):
+    """Code review rv3 / M4: the list proposes a RE-POINT; after the list the old row is TIGHTENED (no_modify 0 -> 1).
+    The apply holds that row (its live row differs from the file's) - the served source keeps NO DERIVATIVES."""
+    lic = [r if r[0] != "srcone-attrib-sa" else r[:6] + (SA_URL,) for r in LIC]
+    os.remove(env["db"])
+    make_db(env["db"], lic=lic)
+    _rc, _o, path, sha = do_list(env)
+    assert next(e for e in entries(path) if e["source"] == "hostedx")["mode"] == "repoint"
+    tgt = str(env["proof"] / "target.db")
+    make_db(tgt, lic=lic)
+    c = sqlite3.connect(tgt)
+    c.execute("UPDATE license SET no_modify = 1 WHERE license_id = 'qqfakegate_alpha-terms'")
+    c.commit()
+    c.close()
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    served = rows(tgt, "SELECT l.no_modify FROM source s JOIN license l ON l.license_id = s.license_id "
+                       "WHERE s.source_id = 'hostedx'")
+    assert served == [(1,)] and rc == 1 and "changed since the list (held on every side, code review M4): YES" in out
+
+
+def test_m2_a_row_held_on_d1_is_held_locally_too(env, d1, monkeypatch):
+    """Code review M2: a referencing source the file does not list appears on D1 only -> the row is held on EVERY
+    side (local keeps it too), the other row is renamed on both, and the done-when fails."""
+    fake, f1, _f2 = d1
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    c = sqlite3.connect(f1)
+    c.execute("INSERT INTO series VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", _ser("newsrc:1", "newsrc", "qqfakegate_alpha-terms"))
+    c.commit()
+    c.close()
+    tgt = proof_copy(env)
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
+    assert rc == 1 and not leaks(out)
+    for db in (tgt, f1):
+        assert rows(db, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
+        assert rows(db, "SELECT COUNT(*) FROM license WHERE license_id='hostedx-attrib-sa'") == [(0,)]
+        assert rows(db, "SELECT COUNT(*) FROM license WHERE license_id='examplepub-attrib-sa'") == [(1,)]
+    assert "econ-catalog: a class row is HELD - a referencing source the file does not list" in out
+
+
+def test_m2_the_d1_half_does_not_start_after_a_local_check_fails(env, d1):
+    """Code review M2: a local check fails (a dangling licence reference) -> the D1 half is NOT started."""
+    fake, f1, _f2 = d1
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    tgt = proof_copy(env)
+    c = sqlite3.connect(tgt)
+    c.execute("INSERT INTO series VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", _ser("srcx:1", "srcx", "nolicence-row"))
+    c.commit()
+    c.close()
+    n = len(fake.sql)
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
+    assert rc == 1 and "it was NOT started" in out
+    assert not any(s.startswith(("UPDATE", "INSERT", "DELETE")) for s in fake.sql[n:])
+    assert rows(f1, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
+
+
+def test_m5_every_side_uses_one_gate_from_the_local_source_list(env, d1, monkeypatch):
+    """Code review M5: the keep set comes from the LOCAL source list - a D1-only source row never feeds the gate."""
+    fake, f1, _f2 = d1
+    c = sqlite3.connect(f1)
+    c.execute("INSERT INTO source VALUES (?,?,?,?,?,?)", ("d1onlysrc", "D", None, "cc-by-4.0", "a", None))
+    c.commit()
+    c.close()
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    calls, real = [], R.edit_gates
+    monkeypatch.setattr(R, "edit_gates", lambda hosted: (calls.append(sorted(hosted)), real(hosted))[1])
+    tgt = proof_copy(env)
+    rc, _out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
+    local = sorted(r[0] for r in rows(tgt, "SELECT source_id FROM source"))
+    assert rc == 0 and calls and all(c2 == local for c2 in calls) and "d1onlysrc" not in local
+
+
+def test_m03_the_apply_binds_the_table_to_the_json(env):
+    """Mutant m03: a file whose JSON was edited but whose table was not is refused even when approved by ITS sha. The
+    edit is one every value check accepts (a member-free SHARE-ALIKE name), so only the table binding stops it."""
+    _rc, _o, path, _sha = do_list(env)
+    text = open(path, encoding="utf-8").read()
+    data = R.parse(text)
+    assert data["entries"][0]["source"] == "hostedx"
+    data["entries"][0]["new_name"] = "CC-BY-SA-4.0 International"
+    assert R.share_alike(data["entries"][0]["new_name"], None)
+    bad = text.split(R.MARK["json"])[0] + R.MARK["json"] + "\n" + \
+        json.dumps(data, sort_keys=True, indent=1, ensure_ascii=False) + "\n" + R.MARK["end"] + "\n"
+    p = env["priv"] / "edited.txt"
+    p.write_bytes(bad.encode("utf-8"))
+    tgt = proof_copy(env)
+    before = rows(tgt, "SELECT * FROM license ORDER BY 1")
+    rc, out = run(["--apply", "--file", str(p), "--approve", approve(hashlib.sha256(p.read_bytes()).hexdigest()),
+                   "--db", tgt])
+    assert rc == 2 and "edited" in out and rows(tgt, "SELECT * FROM license ORDER BY 1") == before
+
+
+def test_m14_a_row_no_longer_a_member_is_skipped_on_every_side(env, monkeypatch):
+    """Mutant m14 (R908 rule 2 at apply): one listed row no longer carries an edit member -> it is skipped (its old
+    row and references stay); the other row is renamed; the done-when holds -> PASS."""
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    monkeypatch.setattr(R, "edit_gates", lambda hosted: (T.Gate(FAKE | KEPT), T.Gate(FAKE | KEPT),
+                                                         T.Gate({"qqzzfakegateb"}), set(KEPT)))
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == 0 and "APPLY PASS" in out
+    assert "no longer carries an edit member (skipped on every side, R908 rule 2): YES" in out
+    assert rows(tgt, "SELECT DISTINCT license_id FROM series WHERE source_id='hostedx'") == [("qqfakegate_alpha-terms",)]
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='examplepub-attrib-sa'") == [(1,)]
+
+
+def test_m16_the_apply_rechecks_every_value_before_a_write(env, monkeypatch):
+    """Mutant m16 (design M2): a proposed id that became code-known after the list refuses the apply, unchanged."""
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    before = rows(tgt, "SELECT * FROM license ORDER BY 1")
+    monkeypatch.setattr(R, "code_known_ids", lambda: {"cc-by-4.0", "srcone-attrib-sa", "hostedx-attrib-sa"})
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == 2 and "value check" in out and rows(tgt, "SELECT * FROM license ORDER BY 1") == before
+
+
+def test_m09_d1_keeps_an_old_row_that_is_still_referenced(env, d1, monkeypatch):
+    """Mutants m09 / L7: a D1 series outside its source's prefix keeps the old id -> the GROUP BY gate keeps the old
+    row (no dangling reference), the per-entry count check and the done-when FAIL."""
+    fake, f1, _f2 = d1
+    monkeypatch.setattr(R, "CHUNK", 3)
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    c = sqlite3.connect(f1)
+    c.execute("INSERT INTO series VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", _ser("zz:odd", "hostedx", "qqfakegate_alpha-terms"))
+    c.commit()
+    c.close()
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", proof_copy(env), "--d1"])
+    assert rc == 1 and "FAIL  econ-catalog: no listed old id is still referenced after its re-points" in out
+    assert "FAIL  econ-catalog: every series re-point moved exactly the rows the GROUP BY counted (L7)" in out
+    assert rows(f1, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
+
+
+def test_m15_apply_d1_after_the_flag_is_refused_before_any_write(env, d1):
+    """Mutant m15: after the CUTOVER flag --apply --d1 is refused before the local half and before any D1 call."""
+    fake, f1, _f2 = d1
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    tgt = proof_copy(env)
+    before = rows(tgt, "SELECT * FROM license ORDER BY 1")
+    (env["tmp"] / "CUTOVER").write_text("")
+    n = len(fake.sql)
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
+    assert rc == 2 and "CUTOVER" in out and fake.sql[n:] == [] and rows(tgt, "SELECT * FROM license ORDER BY 1") == before
