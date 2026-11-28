@@ -574,10 +574,15 @@ def live(env, monkeypatch):
     # S4's holds (verify N5): two FAKE guard jobs, each with a fresh .PAUSED, and no process running either script
     monkeypatch.setattr(T, "guard_jobs", lambda: [("fakejob_one", "ingest_fakejob_one.py"),
                                                    ("fakejob_two", "fakejob_two_lane.py")])
-    monkeypatch.setattr(T, "running_cmdlines", lambda: ["python other_thing.py"])
+    monkeypatch.setattr(T, "running_cmdlines", lambda: [(os.getpid(), "python.exe", "python -m pytest"),
+                                                        (1, "python.exe", "python other_thing.py")])
     for n in ("fakejob_one", "fakejob_two"):
         (env["live"] / "logs" / f"{n}.PAUSED").write_text("")
     return str(build)
+
+
+def _procs(*extra):
+    return lambda: [(os.getpid(), "python.exe", "python -m pytest")] + list(extra)
 
 
 def test_live_needs_the_writers_held(env, live):
@@ -591,24 +596,46 @@ def test_live_needs_the_writers_held(env, live):
     assert a and b and rc == 0
 
 
+def _refused_quiet(argv) -> bool:
+    """Refused, and no FAKE job name in the output (review r5 F6: a name can carry a member)."""
+    rc, out = run(argv)
+    return rc == 2 and "REFUSED" in out and no_fake_job_name(out)
+
+
 def test_live_needs_s4s_holds_not_only_s1s(env, live, monkeypatch):
-    """Verify N5: STOP_DISPATCH and local_heavy.DONE are set at S1; --live also needs every guard job held."""
+    """Verify N5: STOP_DISPATCH and local_heavy.DONE are set at S1; a --live mode that WRITES also needs a fresh
+    .PAUSED for every guard job, and every --live mode needs no job's script running (review r5 F1-F6)."""
     logs = env["live"] / "logs"
+    vac = ["--vacuum", "--live", "--db", live, "--tmpdir", tmpd(env, "s4")]
+    swp = ["--sweep", "--live", "--db", live, "--licence-only", "--workers", "1"]
     os.remove(logs / "fakejob_two.PAUSED")
-    missing = _refused(["--sweep", "--live", "--db", live])
+    missing = _refused_quiet(vac)
+    sweep_ok = "REFUSED" not in run(swp)[1]                         # read-only: no .PAUSED part (S10b)
     (logs / "fakejob_two.DONE").write_text("")                      # a retired job needs no .PAUSED
-    done_ok = plan(env, db=live, live=True)[0] == 0
-    old = time.time() - 3 * 3600
-    os.utime(logs / "fakejob_one.PAUSED", (old, old))               # older than the guard's 120 minutes
-    stale = _refused(["--sweep", "--live", "--db", live])
+    done_ok = run(vac)[0] == 0
+    old = time.time() - 75 * 60
+    os.utime(logs / "fakejob_one.PAUSED", (old, old))               # 75 min: the 60-minute renewal stopped
+    stale = _refused_quiet(vac)
+    old_sweep_ok = "REFUSED" not in run(swp)[1]                     # the S10b state: read-only is accepted
+    young = time.time() - 65 * 60
+    os.utime(logs / "fakejob_one.PAUSED", (young, young))           # 65 min: inside the bound
+    young_ok = run(vac)[0] == 0
     (logs / "fakejob_one.PAUSED").write_text("")
-    monkeypatch.setattr(T, "running_cmdlines", lambda: ["C:\\py\\python.exe -u jobs/ingest_fakejob_one.py"])
-    running = _refused(["--sweep", "--live", "--db", live])
-    monkeypatch.setattr(T, "running_cmdlines", lambda: [])
+    job_proc = (2, "python.exe", "C:\\py\\python.exe -u jobs/INGEST_fakejob_one.py")   # the guard's -like is case-blind
+    monkeypatch.setattr(T, "running_cmdlines", _procs(job_proc))
+    running = _refused_quiet(swp)
+    monkeypatch.setattr(T, "running_cmdlines", lambda: [(1, "python.exe", "python other_thing.py")])
+    no_self = _refused_quiet(swp)                                   # the listing's positive control
+    monkeypatch.setattr(T, "running_cmdlines", _procs((3, "python.exe", None)))
+    unreadable_cmd = _refused_quiet(swp)
+    monkeypatch.setattr(T, "running_cmdlines", lambda: None)
+    no_list = _refused_quiet(swp)
+    monkeypatch.setattr(T, "running_cmdlines", _procs())
     monkeypatch.setattr(T, "guard_jobs", lambda: [])
-    unreadable = _refused(["--sweep", "--live", "--db", live])
-    rc, out = run(["--sweep", "--live", "--db", live])
-    assert missing and done_ok and stale and running and unreadable and no_fake_job_name(out)
+    unreadable = _refused_quiet(swp)
+    ok = [missing, sweep_ok, done_ok, stale, young_ok, old_sweep_ok, running, no_self, unreadable_cmd, no_list,
+          unreadable]
+    assert all(ok)
 
 
 def no_fake_job_name(text: str) -> bool:
@@ -616,8 +643,23 @@ def no_fake_job_name(text: str) -> bool:
 
 
 def test_guard_jobs_are_read_from_the_versioned_guard_copy():
-    jobs = dict(T.guard_jobs())
-    assert len(jobs) >= 2 and all(m.endswith(".py") for m in jobs.values())
+    """Bools only: the real job names never reach an assertion report (review r5 F2 - a name can carry a member)."""
+    jobs = T.guard_jobs()
+    ok = [len(jobs) >= 2, all(m.endswith(".py") for _n, m in jobs)]
+    assert all(ok)
+
+
+def test_a_guard_entry_the_parser_misses_empties_the_list(tmp_path, monkeypatch):
+    """Review r5 F5: one '@{' entry in another form - the whole list is 'cannot tell', never a shorter list."""
+    g = tmp_path / "tools" / "machine"
+    g.mkdir(parents=True)
+    body = ("$jobs = @(\n  @{ n = 'fakejob_one'; match = 'ingest_fakejob_one.py' },\n"
+            "  # @{ n = 'commented'; match = 'x.py' }\n  @{ n = 'fakejob_two'; match = 'fakejob_two_lane.py' }\n)\n")
+    (g / "RELAUNCH_GUARD.ps1.workstation-copy").write_text(body)
+    monkeypatch.setattr(T, "ROOT", str(tmp_path))
+    whole = len(T.guard_jobs()) == 2
+    (g / "RELAUNCH_GUARD.ps1.workstation-copy").write_text(body + '  @{ n = "fakejob_three"; match = "f3.py" }\n')
+    assert whole and T.guard_jobs() == []
 
 
 def test_live_apply_and_vacuum_take_the_writer_lock(env, live, monkeypatch):
@@ -757,6 +799,33 @@ def test_k1n_counts_today_s_gate_only_and_reports_former_members_as_info(env, mo
     assert all(ok)
 
 
+def test_k1n_and_sqlite_master_take_plain_substrings_as_info(env, monkeypatch):
+    """Review r5 F7/F9: a member only inside a longer word (SUBALL for a short member, SUB5 + SUBALL for a long
+    one) is not a bounded sense - K1N reads NO with the INFO line YES, and sqlite_master reads INFO, not FAIL."""
+    monkeypatch.setattr(T, "code_named", lambda ids: ({i for i in ids if i.startswith("named-")}, "0" * 40))
+    g = T.Gate(FAKE)
+    ok = [g.cell("named-xqqxy") == {"SUBALL"}, g.cell("named-zfakegate_alphaz") == {"SUBALL", "SUB5"}]
+    for k, lid in (("short", "named-xqqxy"), ("long", "named-zfakegate_alphaz")):
+        db = os.path.join(env["proof"], f"plain_{k}.db")
+        make_db(db, licences=LICENCES + [(lid, "x", 1, 0, 1, 0, None)])
+        _rc, sw = run(["--sweep", "--db", db, "--workers", "1", "--licence-only"])
+        _rc2, pl, _st, _tok = plan(env, db=db)
+        ok += ["K1N HELD        an unreferenced row a tracked file names that carries a member: NO" in sw,
+               "carrying a member of today's gate (K1N; KEPT; B34's code PR first): NO" in pl,
+               "carrying only a former member or a plain-substring hit (KEPT, INFO): YES" in pl]
+    db = os.path.join(env["proof"], "plain_sm.db")
+    make_db(db)
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE notes (v TEXT CHECK (v <> 'zfakegate_alphaz'))")
+    c.commit()
+    c.close()
+    _rc, sm = run(["--sweep", "--db", db, "--workers", "1", "--licence-only"])
+    ok += ["carries a member in a bounded sense: NO" in sm,
+           "only as a plain substring (a member inside a longer word): YES" in sm,
+           not any(ln.startswith("SWEEP FAIL") and "sqlite_master" in ln for ln in sm.splitlines())]
+    assert all(ok)
+
+
 def test_sep5b_partial_concatenation_is_a_sense_and_never_reaches_the_backup(env, monkeypatch):
     """N2: a 3-part member written with only SOME separators dropped (aa_bbb_cc as aabbb-cc) fires SEP5B, so such
     an unreferenced row is deleted as a member row and is never written to the backup."""
@@ -814,17 +883,21 @@ def _tables(db):
         c.close()
 
 
-def test_a_hot_journal_is_named_do_not_delete_and_recover_rolls_it_back(env, tmp_path):
+def test_a_hot_journal_is_named_do_not_delete_and_recover_rolls_it_back(env, tmp_path, monkeypatch):
     """N3: a writer killed mid-transaction leaves a HOT journal. Every mode refuses and says DO NOT DELETE; --recover
-    rolls it back (the file's rows are the pre-transaction ones again) and quick_check is ok."""
+    rolls it back (the file's rows are the pre-transaction ones again) and quick_check is ok. --recover is bound to
+    HEAD like every mode (review r5 I1)."""
     before = licence_ids(env["db"])
     killed, spilled = _killed_writer(tmp_path, env["db"])
     hot = cp.journal_is_hot(env["db"] + "-journal")
     refusals = [run([m, "--db", env["db"]] + x) for m, x in (("--sweep", ["--licence-only"]), ("--residue", []),
                                                              ("--plan", ["--state", env["fresh"]("state")]))]
+    with monkeypatch.context() as m:
+        m.setattr(T, "tree_clean", lambda paths=T.HEAD_INPUTS: False)
+        unbound = run(["--recover", "--db", env["db"]])[0] == 2 and cp.journal_is_hot(env["db"] + "-journal")
     rc2, out2 = run(["--recover", "--db", env["db"]])
     tables, names = _tables(env["db"])
-    ok = [killed, spilled, hot, all(rc == 2 and "DO NOT DELETE" in out for rc, out in refusals),
+    ok = [killed, spilled, hot, all(rc == 2 and "DO NOT DELETE" in out for rc, out in refusals), unbound,
           rc2 == 0, "RECOVER PASS" in out2, not cp.journal_is_hot(env["db"] + "-journal"),
           licence_ids(env["db"]) == before, "junk" not in tables, not any(n.endswith(" changed") for n in names)]
     assert all(ok)
@@ -861,6 +934,8 @@ def test_a_member_in_a_table_name_is_a_fail_and_the_name_is_withheld(env):
     c = sqlite3.connect(db)
     c.execute("CREATE TABLE zzq_beta_extra (v TEXT)")
     c.execute("INSERT INTO zzq_beta_extra VALUES ('plain text')")
+    c.execute("ALTER TABLE license ADD COLUMN qqx_note TEXT")         # review r5 F8: the licence columns line
+    c.execute("UPDATE license SET qqx_note = 'about qqx' WHERE license_id = 'lic-hosted'")
     c.commit()
     c.close()
     rc, out = run(["--sweep", "--db", db, "--workers", "1"])
@@ -870,6 +945,21 @@ def test_a_member_in_a_table_name_is_a_fail_and_the_name_is_withheld(env):
           "[name withheld]" in out, no_fake_member(out),
           "a table/index/trigger name or its SQL carries a member in a bounded sense: NO" in out0,
           not any(ln.startswith("SWEEP FAIL") and "sqlite_master" in ln for ln in out0.splitlines())]
+    assert all(ok)
+
+
+def test_a_non_text_reference_is_refused_without_its_names(env):
+    """Review r5 F8: the refusal for a non-text license_id value names no table or column."""
+    db = os.path.join(env["proof"], "nontext.db")
+    make_db(db)
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE zzq_beta_refs (license_id)")
+    c.execute("INSERT INTO zzq_beta_refs VALUES (5)")
+    c.commit()
+    c.close()
+    rc, out = run(["--sweep", "--db", db, "--licence-only"])
+    rc2, out2, _st, _tok = plan(env, db=db)
+    ok = [rc == 2, "REFUSED" in out, no_fake_member(out), rc2 == 2, no_fake_member(out2)]
     assert all(ok)
 
 

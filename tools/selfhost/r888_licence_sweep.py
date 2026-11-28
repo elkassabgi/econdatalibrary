@@ -42,7 +42,8 @@ MODES (all need --db; every mode refuses a path the rules under PATHS do not acc
              processes; per shard rows read == COUNT(*); the file's identity and change counter must not move.
                K1A FAIL  an unreferenced licence row that no tracked file names (after --apply there is none)
                K1N HELD  an unreferenced row a tracked file names that carries a member of TODAY's gate in a bounded
-                         sense (B34's code PR; plan (v4)); a former member only, or a plain substring: --plan INFO
+                         sense (B34's code PR; plan (v4)); a former member only, or only a plain substring (SUBALL,
+                         SUB5): --plan INFO. sqlite_master: a bounded sense is FAIL-class, a plain substring INFO
                K2  FAIL  rows of a deny-listed source: a source_id equal to a member (also re-spelled), or a series
                          key prefix that is a member and not a committed SERIES_CARVEOUTS code
                K2C HELD  series keys under a member that ARE committed carve-outs (served by design)
@@ -87,11 +88,14 @@ WITHOUT --live: the real path must be under PROOF_ROOTS, must not be the build (
 checkout or E:\\econ_live, and the CUTOVER flag must be absent. WITH --live (the named step S4d, before S5 and S7c,
 so BEFORE the flag; also S10b): the path must be the build itself, this tool must run from the production checkout,
 the writers must be held AS AT S4, not only S1 (verify N5): logs\\STOP_DISPATCH and logs\\local_heavy.DONE present,
-logs\\local_heavy.lock and logs\\statcan_writer.lock absent, a fresh logs\\<job>.PAUSED (younger than the guard's
-120 minutes less 5) for every job of the guard's list (read from tools/machine/RELAUNCH_GUARD.ps1.workstation-copy)
-that has no logs\\<job>.DONE, and no running python process whose command line holds a job's script (an unreadable
-list or process table refuses; job names are never printed). --apply/--vacuum/--recover take
-core.catalog_path.writer_lock() themselves (it works before the flag; write_session() takes no lock before T0).
+logs\\local_heavy.lock and logs\\statcan_writer.lock absent, no running python process whose command line holds the
+script of a job of the guard's list (read from tools/machine/RELAUNCH_GUARD.ps1.workstation-copy; a list not parsed
+whole, a process table that cannot be listed, that lacks this process or has an unreadable command line refuses), and
+for the modes that write (--apply, --vacuum, --recover) a fresh logs\\<job>.PAUSED (younger than 70 minutes: B21
+renews them every 60; the guard drops one at 120) for every job without a logs\\<job>.DONE - the read-only modes
+skip that part, so S10b's sweep runs after the guard and B21 are stopped (review r5 F1). Job names are never
+printed. --apply/--vacuum/--recover take core.catalog_path.writer_lock() themselves (it works before the flag;
+write_session() takes no lock before T0).
 
 Run from the repo root:  python tools/selfhost/r888_licence_sweep.py --plan --db <path> --state <new file>
 """
@@ -154,6 +158,7 @@ _DASHES = frozenset("\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0
 _SEPS_RX = re.compile(r"[-_. ]")
 _WORD = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 _ALNUM = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
+PLAIN = frozenset({"SUBALL", "SUB5"})           # the plain-substring senses; all others are BOUNDED (review r5 F7)
 SENSES = ("EXACT", "KEY", "TOKEN", "LOOSE", "SUB5", "SEPN", "CONCAT", "SEP5B", "SUBALL")
 
 
@@ -529,39 +534,59 @@ def _flag_present() -> bool:
 
 
 PAUSE_MAX_MIN = 120                             # RELAUNCH_GUARD.ps1 ignores and removes an older .PAUSED
+PAUSE_FRESH_MIN = 70                            # B21 renews every .PAUSED each 60 min: older = the renewal stopped
+_JOB_RX = re.compile(r"@\{\s*n\s*=\s*'([^']+)'\s*;\s*match\s*=\s*'([^']+)'")
 
 
 def guard_jobs() -> list:
     """[(name, script match)] of the guard's tracked jobs, read from the versioned workstation copy of
-    RELAUNCH_GUARD.ps1 in this checkout (comment lines skipped). Empty = cannot tell (the caller refuses)."""
+    RELAUNCH_GUARD.ps1 in this checkout (comment lines skipped). Empty = cannot tell (the caller refuses): also when
+    an '@{' entry is not in the one form parsed here (review r5 F5 - a job the parser misses is never held)."""
     try:
         with open(os.path.join(ROOT, *GUARD_COPY.split("/")), encoding="utf-8-sig") as f:
             text = "\n".join(ln for ln in f.read().splitlines() if not ln.lstrip().startswith("#"))
     except OSError:
         return []
-    return re.findall(r"@\{\s*n\s*=\s*'([^']+)'\s*;\s*match\s*=\s*'([^']+)'", text)
+    jobs = _JOB_RX.findall(text)
+    return jobs if len(jobs) == text.count("@{") else []
+
+
+_PS_LIST = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter "
+            "\"Name='python.exe' OR Name='pythonw.exe' OR Name='powershell.exe' OR Name='pwsh.exe'\" | "
+            "ForEach-Object { [string]$_.ProcessId + [char]9 + $_.Name + [char]9 + $_.CommandLine }")
 
 
 def running_cmdlines():
-    """Command lines of every running python process (Windows; in memory only, never printed), or None when they
-    cannot be listed."""
+    """[(pid, image name, command line or None)] of every running python and PowerShell process (Windows; in
+    memory only, never printed), or None when they cannot be listed (off Windows too)."""
     if os.name != "nt":
         return None
     try:
-        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                            "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
-                            "ForEach-Object { $_.CommandLine }"], capture_output=True, timeout=120)
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _PS_LIST],
+                           capture_output=True, timeout=120)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0:
         return None
-    return r.stdout.decode("utf-8", "replace").splitlines()
+    out = []
+    for ln in r.stdout.decode("utf-8", "replace").splitlines():
+        if not ln.strip():
+            continue
+        parts = ln.split("\t", 2)
+        if len(parts) != 3 or not parts[0].strip().isdigit():
+            return None
+        out.append((int(parts[0]), parts[1].strip().lower(), parts[2].strip() or None))
+    return out
 
 
-def held_writers_problems() -> list:
+def held_writers_problems(writes: bool = True) -> list:
     """S4's state, not only S1's (verify N5): STOP_DISPATCH and local_heavy.DONE (S1), no heavy-pass or statcan
-    writer lock, a FRESH logs/<job>.PAUSED (younger than the guard's 120-minute limit) for every guard job that has
-    no logs/<job>.DONE, and no python process running any guard job's script."""
+    writer lock, no python process running any guard job's script (the process list must hold THIS process - a
+    positive control - and every command line must be readable: review r5 F4), and - for the modes that WRITE
+    (--apply, --vacuum, --recover) - a fresh logs/<job>.PAUSED (younger than PAUSE_FRESH_MIN) for every guard job
+    without a logs/<job>.DONE. The read-only modes skip the .PAUSED part (review r5 F1: at S10b the guard and B21
+    are stopped and the files age): their file identity + change-counter checks make a concurrent write a hard
+    FAIL, never a pass. Job names are never printed (a name can carry a member)."""
     logs = os.path.join(catalog_path.LIVE_STORE_ROOT, "logs")
     probs = []
     for name in ("STOP_DISPATCH", "local_heavy.DONE"):
@@ -572,10 +597,10 @@ def held_writers_problems() -> list:
             probs.append(f"logs\\{name} is present (a writer is running)")
     jobs = guard_jobs()
     if not jobs:
-        probs.append("the guard's job list could not be read - S4's holds cannot be checked")
-    now = time.time()
+        probs.append("the guard's job list could not be read whole - S4's holds cannot be checked")
+    now, oldest = time.time(), None
     for i, (n, _match) in enumerate(jobs, 1):
-        if os.path.exists(os.path.join(logs, f"{n}.DONE")):
+        if not writes or os.path.exists(os.path.join(logs, f"{n}.DONE")):
             continue
         pf = os.path.join(logs, f"{n}.PAUSED")
         try:
@@ -583,14 +608,24 @@ def held_writers_problems() -> list:
         except OSError:
             probs.append(f"guard job {i}: its .PAUSED is absent (S4 holds every guard job)")   # names never printed
             continue
-        if age >= PAUSE_MAX_MIN - 5:
-            probs.append(f"guard job {i}: its .PAUSED is {age:.0f} min old - the guard ignores it at "
-                         f"{PAUSE_MAX_MIN} (renew it)")
-    cmds = running_cmdlines()
-    if cmds is None and os.name == "nt":
+        oldest = age if oldest is None else max(oldest, age)
+        if age >= PAUSE_FRESH_MIN:
+            probs.append(f"guard job {i}: its .PAUSED is {age:.0f} min old (>= {PAUSE_FRESH_MIN}: the 60-minute "
+                         f"renewal has stopped; the guard removes it at {PAUSE_MAX_MIN}) - renew every .PAUSED")
+    if oldest is not None:
+        say(f"S4 holds: the oldest guard-job .PAUSED is {oldest:.0f} min old; the guard removes it at "
+            f"{PAUSE_MAX_MIN} ({PAUSE_MAX_MIN - oldest:.0f} min left)")
+    procs = running_cmdlines()
+    if procs is None:
         probs.append("the running processes could not be listed - S4's receipt cannot be checked")
-    for i, (n, match) in enumerate(jobs, 1):
-        if cmds and any(match in c for c in cmds):
+        procs = []
+    elif not any(pid == os.getpid() and c for pid, _n, c in procs):
+        probs.append("this process is not in the process list (the listing's positive control failed)")
+    if any(c is None for _p, _n, c in procs):
+        probs.append("a python or PowerShell command line cannot be read (run elevated) - S4's receipt cannot be "
+                     "checked")
+    for i, (_n, match) in enumerate(jobs, 1):
+        if any(c and img in ("python.exe", "pythonw.exe") and match.lower() in c.lower() for _p, img, c in procs):
             probs.append(f"guard job {i}: a process of it is running (S4 stops every crawler and the lane)")
     return probs
 
@@ -610,9 +645,10 @@ HOT_JOURNAL = ("HOT JOURNAL beside the database: a writer (or this tool's delete
                "Then re-run the step that died (verify N3)")
 
 
-def resolve_target(db: str, live: bool, allow_hot: bool = False) -> str:
+def resolve_target(db: str, live: bool, allow_hot: bool = False, writes: bool = True) -> str:
     """The real path of the database to open, or Refused. The rules are in the module docstring. `allow_hot` is
-    --recover's: a HOT rollback journal is then accepted (and only that sidecar)."""
+    --recover's: a HOT rollback journal is then accepted (and only that sidecar). `writes`: the mode writes, so the
+    --live .PAUSED holds apply (review r5 F1)."""
     if not db:
         raise Refused("--db is required and must name a file")
     if db.startswith(("\\\\", "//")):
@@ -651,7 +687,7 @@ def resolve_target(db: str, live: bool, allow_hot: bool = False) -> str:
             raise Refused("--live names only the build itself (core.catalog_path.BUILD_PATH)")
         if not _samefile(ROOT, catalog_path.LIVE_STORE_ROOT):
             raise Refused("--live runs only from the production checkout (so the gate is ITS denylist.ts)")
-        probs = held_writers_problems()
+        probs = held_writers_problems(writes)
         if probs:
             raise Refused("--live needs the writers held: " + "; ".join(probs))
         return p
@@ -822,7 +858,8 @@ def licence_state(con) -> dict:
             if v is None:
                 continue
             if typ != "text":
-                raise Refused(f"{t}.{c} holds a non-text value - review needed")
+                raise Refused("a license_id reference column holds a non-text value - review needed (its table "
+                              "and column names are withheld: a schema name can carry a member - review r5 F8)")
             seen.add(v)
         by_table[(t, c)] = seen
         exact |= seen
@@ -842,10 +879,11 @@ def selection(con, gate: Gate, wide: Gate, with_code: bool = True, st=None) -> d
       delete    unref - named: DELETED by --apply (with or without a member, review rev 6.6 M3)
       del_mem   delete rows that carry a member of `wide`: deleted, never written to a file
       del_clean delete rows that carry none: written to the sealed backup before the delete
-      sub_only  del_mem rows whose every hit is a plain substring (SUBALL only) - YES/NO (code review L9)
-      named_mem named rows that carry a member of TODAY's gate in a bounded sense (any sense but SUBALL): KEPT and
-                reported for B34's code PR (K1N). Not `wide` (verify N1): a former member that is hosted, served or
-                cleared today is named by live code of hosted sources, and K1N would read YES for ever
+      sub_only  del_mem rows whose every hit is a plain substring (SUBALL/SUB5 only) - YES/NO (code review L9)
+      named_mem named rows that carry a member of TODAY's gate in a bounded sense (any sense but the PLAIN ones,
+                SUBALL and SUB5 - review r5 F7): KEPT and reported for B34's code PR (K1N). Not `wide` (verify
+                N1): a former member that is hosted, served or cleared today is named by live code of hosted
+                sources, and K1N would read YES for ever
       named_old named rows that carry only a former member, or today's only as a plain substring (INFO)
       held      v6: REFERENCED rows that carry a member of today's gate (licence rows hosted sources use)"""
     st = licence_state(con) if st is None else st
@@ -857,12 +895,12 @@ def selection(con, gate: Gate, wide: Gate, with_code: bool = True, st=None) -> d
         hits = set().union(*(wide.cell(v) for v in texts)) if texts else set()
         if hits:
             wide_carry.add(r[li])
-            if hits == {"SUBALL"}:
+            if hits <= PLAIN:
                 sub_only.add(r[li])
         ghits = set().union(*(gate.cell(v) for v in texts)) if texts else set()
         if ghits:
             gate_carry.add(r[li])
-            if ghits - {"SUBALL"}:
+            if ghits - PLAIN:
                 gate_strong.add(r[li])
     named, head = (code_named(unref) if with_code else (set(), ""))
     delete = unref - named
@@ -1171,20 +1209,30 @@ def do_recover(p: str, live: bool) -> int:
     checks that catalog_path's catalogue IS this file first. A proof copy: one read-write open and one read, the same
     mechanism. Then: the journal is no longer hot, no -wal/-shm, and quick_check = ok. Prints PASS/FAIL only."""
     t0 = time.time()
+    _check_inputs()                                   # bound to HEAD like every other mode (review r5 I1)
     j = p + "-journal"
     hot = catalog_path.journal_is_hot(j)
     say(f"a HOT journal was beside the file: {yn(hot)}")
-    if live:
-        if not _samefile(catalog_path.catalog_path(), p):
-            raise Refused("core.catalog_path's catalogue is not this file - writer_lock() would recover another one")
-        with catalog_path.writer_lock():              # _recover_hot_journal runs on entry
-            pass
-    elif hot:
-        con = catalog_path.connect_path(p, write=True, timeout=30.0)
-        try:
-            con.execute("SELECT count(*) FROM sqlite_master").fetchone()   # the first read rolls the journal back
-        finally:
-            con.close()
+    try:
+        if live:
+            if not _samefile(catalog_path.catalog_path(), p):
+                raise Refused("core.catalog_path's catalogue is not this file - writer_lock() would recover another "
+                              "one")
+            with catalog_path.writer_lock():              # _recover_hot_journal runs on entry
+                pass
+        elif hot:
+            con = catalog_path.connect_path(p, write=True, timeout=30.0)
+            try:
+                con.execute("SELECT count(*) FROM sqlite_master").fetchone()   # the first read rolls it back
+            finally:
+                con.close()
+    except Refused:
+        raise
+    except Exception as e:  # noqa: BLE001 - the type only (L7), and the next step
+        say(f"RECOVER FAIL: the recovery raised {type(e).__name__} (message withheld, R888). Another process may hold "
+            "the writer lock, or write the file without it. DO NOT DELETE, MOVE OR COPY THE -journal FILE; find and "
+            "stop that process, then run --recover again (ask the coordinator)")
+        return ERR
     still = catalog_path.journal_is_hot(j)
     side = [s for s in ("-wal", "-shm") if os.path.lexists(p + s)]
     con = connect_ro(p)
@@ -1826,7 +1874,7 @@ def do_sweep(p: str, workers: int, compare_state: str = "", allow_free: bool = F
             for v in r:
                 if isinstance(v, str):
                     sm_senses |= gate.cell(v)
-        sm_strong, sm_sub = bool(sm_senses - {"SUBALL"}), sm_senses == {"SUBALL"}
+        sm_strong, sm_sub = bool(sm_senses - PLAIN), bool(sm_senses) and sm_senses <= PLAIN   # review r5 F7
         con.execute("COMMIT")
     finally:
         con.close()
@@ -1862,7 +1910,7 @@ def do_sweep(p: str, workers: int, compare_state: str = "", allow_free: bool = F
         + ("  (--licence-only: license, source, sqlite_master)" if licence_only else ""))
     say(f"-- sqlite_master  FAIL-class  a table/index/trigger name or its SQL carries a member in a bounded "
         f"sense: {yn(sm_strong)}")
-    say(f"   sqlite_master  INFO        only as a plain substring (a short member inside a word): {yn(sm_sub)}")
+    say(f"   sqlite_master  INFO        only as a plain substring (a member inside a longer word): {yn(sm_sub)}")
     if sm_strong:
         fail.append("sqlite_master")                    # verify N6
     say("-- license (row count withheld: a before/after difference would be a count of rows removed)")
@@ -1873,7 +1921,7 @@ def do_sweep(p: str, workers: int, compare_state: str = "", allow_free: bool = F
     say(f"   K3  HELD (v6)   referenced by a source row and carrying a member:  {yn(k3s)}")
     say(f"   K3  HELD (v6)   referenced by series rows only, carrying a member: {yn(k3ser)}")
     say(f"   K6  FAIL-class  a license_id reference names no licence row (dangling): {yn(st['dangling'])}")
-    say(f"   columns that carry a member: {', '.join(sorted(lic_cols_hit)) or '-'}")
+    say(f"   columns that carry a member: {', '.join(nm(x) for x in sorted(lic_cols_hit)) or '-'}")   # r5 F8
     say(f"   planted control (in-memory licence rows through the same classifier): {'PASS' if lic_ctl else 'FAIL'}")
     say(f"   natural control (a hosted source id fires in the licence table): {yn(nat_lic)}")
     if compare_state:
@@ -1986,7 +2034,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     mode = next(x for x in ("plan", "apply", "vacuum", "sweep", "residue", "recover") if getattr(a, x))
     try:
-        p = resolve_target(a.db, a.live, allow_hot=(mode == "recover"))
+        p = resolve_target(a.db, a.live, allow_hot=(mode == "recover"), writes=mode in ("apply", "vacuum", "recover"))
         say(f"B32 r888_licence_sweep  tool blob {tool_sha()[:12]}  mode {mode}{'  LIVE' if a.live else ''}  start "
             f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}")
         if mode == "plan":
