@@ -15,7 +15,7 @@ import os
 import yaml
 
 from . import config
-from .calendars import BUSINESS_CALENDARS
+from .calendars import BUSINESS_CALENDARS, daily_data_clock
 from .strategies.base import Unit
 
 VALID_STRATEGIES = {
@@ -141,19 +141,24 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             problems.append(f"{sid}: csv_grain must be one of {sorted(CSV_GRAINS)}, "
                             f"got {e.get('csv_grain')!r}")
         if "business_calendar" in e:
-            # business_calendar: <name> declares the publisher's holiday calendar; health._business_age_days then
-            # leaves its holidays out of the source's daily data clock (updater/calendars.py, 2026-11-27: ofr read
-            # RED-DATA on Thanksgiving's next day holding OFR's own newest obs). It makes the gate more lenient, so
-            # it is narrow: a known name only (a typo must not read as weekends-only while the registry claims a
-            # calendar), and on a cadence: daily source only - the one cadence aged in business days, so on any
-            # other the declaration would be read by nothing (R202).
+            # business_calendar: <name> declares the publisher's calendar; calendars.closed_test(name) then decides
+            # which days health._business_age_days leaves out of the source's daily data clock (updater/calendars.py:
+            # us_federal_reserve also leaves out its holidays - 2026-11-27, ofr read RED-DATA on Thanksgiving's next
+            # day holding OFR's own newest obs; every_day leaves out nothing, not even Saturday and Sunday -
+            # 2026-11-28, defillama). A declaration moves the verdict in EITHER direction, so it is narrow: a known
+            # name only (a typo must not read as weekends-only while the registry claims a calendar; the fallback is
+            # stricter for one name and more lenient for the other, so this refusal is the guard), and only on an
+            # entry whose DATA clock is daily (calendars.daily_data_clock: data_cadence if declared, else cadence) -
+            # the one clock aged with a closed-day rule, so on any other the declaration would be read by nothing
+            # (R202). dst (cadence daily, data_cadence monthly) has a monthly clock and may not declare one.
             bc = e.get("business_calendar")
             if not isinstance(bc, str) or bc not in BUSINESS_CALENDARS:
                 problems.append(f"{sid}: business_calendar must be one of {sorted(BUSINESS_CALENDARS)}, "
                                 f"got {bc!r}")
-            if e.get("cadence") != "daily":
-                problems.append(f"{sid}: business_calendar is read only for cadence: daily, got cadence "
-                                f"{e.get('cadence')!r}")
+            if not daily_data_clock(e):
+                problems.append(f"{sid}: business_calendar is read only for a daily data clock (data_cadence, "
+                                f"else cadence, daily), got cadence {e.get('cadence')!r} and data_cadence "
+                                f"{e.get('data_cadence')!r}")
         if "csv_merge_served" in e and not isinstance(e.get("csv_merge_served"), bool):
             # csv_merge_served: true merges each CSV upload with the served object (R1136). A typo
             # like "yes" must not silently switch it off - the derive reads `is True`.
