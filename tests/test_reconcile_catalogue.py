@@ -1352,9 +1352,10 @@ def test_t19_the_writer_map_names_exactly_the_catalogue_writers():
 
 def test_t19_the_store_only_writer_is_mapped_none_none():
     """#340's tools/stat_estonia_grain_repair.py is in t19's set only through write_session(), which its --apply takes
-    as the store writer lock: it merges a stat_estonia subject parquet and writes NO catalogue row. So its row is
-    parser none, grain none, no receipt pattern. A catalogue open added to the tool fails this; then the row is
-    reviewed again."""
+    as the store writer lock: it merges a stat_estonia subject parquet and writes NO catalogue row (after T0 the lock
+    itself may open the build read-write once, to roll back a hot journal; that writes no row). So its row is parser
+    none, grain none, no receipt pattern. A catalogue open added to the tool itself fails this (direct calls only: a
+    call into another cataloguing module is not seen); then the row is reviewed again."""
     import ast  # noqa: PLC0415
     import re  # noqa: PLC0415
     rows = {w["writer"]: w for w in rc.read_tsv(os.path.join(rc.LISTS_DIR, "writers.tsv"),
@@ -1372,6 +1373,8 @@ def test_t19_the_store_only_writer_is_mapped_none_none():
 # Every call in the tool that can write a file, by the function it sits in, and where that function's target is
 # confined. A NEW write site fails test_t19_reconcile_is_elsewhere_in_the_statcan_inventory until it is reviewed
 # against the statcan region (tests/test_statcan_selfhost_lane.py STATCAN_REGION_WRITERS, kind "elsewhere").
+# What it sees: direct calls, by name (file, sqlite, catalogue and store write primitives). Not seen: a write
+# through an alias, getattr, or a helper in another module (review 2026-11-28, ledger R2351).
 _RC_WRITE_SITES = {
     "write_json": {"open:w", "os.replace"},                 # a path under --out (its callers, checked below)
     "guard_out": {"os.makedirs"},                           # --out itself, after the guard
@@ -1384,12 +1387,21 @@ _RC_WRITE_SITES = {
     "cmd_c7_candidates": {"open:w"},                        # <out>/c7_candidates.tsv
     "_catalogue_rw": {"connect_path:write"},                # the build (apply) or the pre-T0 rehearse copy
 }
+# Every write CALL counted, not only the kinds per function: a second os.replace in cmd_copy or write_json leaves the
+# kind sets above unchanged, so the pin also asserts the number of write calls (13 at the reviewed head).
+_RC_WRITE_CALLS = 13
 _FILE_WRITERS = {"os.replace", "os.rename", "os.remove", "os.unlink", "os.makedirs", "os.mkdir", "os.link",
                  "os.symlink", "shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.copytree", "shutil.move",
                  "shutil.rmtree"}
+# The STORE write primitives (the call names of test_C7's _WRITES in tests/test_statcan_selfhost_lane.py): a call to
+# any of them, by its last name part (blob.write_table_atomic, merge.merge_and_write, pq.write_table ...), is a write
+# site too. The reviewed inventory holds none, so a store write added to the tool fails the "elsewhere" pin.
+_STORE_WRITERS = {"merge_and_write", "merge_and_write_bounded", "write_table_atomic", "commit_local_file",
+                  "write_bytes_atomic", "publish_file", "delete_store_object", "backup_store_object", "put_atomic",
+                  "put_file", "put_gzip_file", "write_table", "ParquetWriter"}
 
 
-def _rc_write_sites(tree):
+def _rc_write_sites(tree, calls=None):
     import ast  # noqa: PLC0415
     sites = {}
 
@@ -1406,6 +1418,8 @@ def _rc_write_sites(tree):
                 kind = None
                 if f in _FILE_WRITERS or f.endswith((".write_text", ".write_bytes")):
                     kind = f
+                elif f.rsplit(".", 1)[-1] in _STORE_WRITERS:
+                    kind = f"store:{f}"
                 elif f == "open":
                     mode = ch.args[1] if len(ch.args) > 1 else next((k.value for k in ch.keywords if k.arg == "mode"),
                                                                      None)
@@ -1421,6 +1435,8 @@ def _rc_write_sites(tree):
                     kind = "connect_path:write"
                 if kind:
                     sites.setdefault(where or "<module>", set()).add(kind)
+                    if calls is not None:
+                        calls.append((where or "<module>", kind))
             visit(ch, where)
     visit(tree, "")
     return sites
@@ -1459,7 +1475,9 @@ def test_t19_reconcile_is_elsewhere_in_the_statcan_inventory(env):
     assert rc.guard_catalogue(None, for_apply=True) == cp.BUILD_PATH
     # the inventory: every write site, and every write_json call writes under --out (or the plan beside it)
     tree = ast.parse(src)
-    assert _rc_write_sites(tree) == _RC_WRITE_SITES
+    calls = []
+    assert _rc_write_sites(tree, calls) == _RC_WRITE_SITES
+    assert len(calls) == _RC_WRITE_CALLS, calls
     for n in ast.walk(tree):
         if isinstance(n, ast.Call) and ast.unparse(n.func) == "write_json":
             a0 = n.args[0]

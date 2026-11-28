@@ -822,8 +822,8 @@ class Allow:
         self.gate = {g.lower() for g in gate if g}
         self.sources = {s for s in sources if s and s.lower() not in self.gate}
         self.licence_refs = set(licence_refs)
-        # a gated id not glued to a letter or digit: 'ilo' does not match 'ilostat', 'imf_fsi' does not match
-        # 'imf_fsire' (R112), but 'x_<gated>', '<gated>_v2' and '<gated>:key' all match (R888: when in doubt, the
+        # a gated id not glued to a letter or digit: 'aaa' does not match 'aaabbb', 'aaa_bbb' does not match
+        # 'aaa_bbbc' (R112), but 'x_<gated>', '<gated>_v2' and '<gated>:key' all match (R888: when in doubt, the
         # text is withheld), case-insensitive
         self._rx = re.compile("|".join(r"(?<![a-z0-9])" + re.escape(g) + r"(?![a-z0-9])"
                                        for g in sorted(self.gate)), re.I) if self.gate else None

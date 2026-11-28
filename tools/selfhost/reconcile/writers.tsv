@@ -59,7 +59,7 @@ tools/refresh_flowgrain_dates.py	none	source	logs/refresh_flowgrain_dates_<sourc
 tools/refresh_sec_edgar.py	none	none		no receipt found in its code
 tools/rekey_fao_series.py	none	none		no receipt found in its code
 tools/repull_file.py	none	none		no receipt found in its code
-tools/stat_estonia_grain_repair.py	none	none		writes NO catalogue row: --apply takes write_session() only as the store writer lock (stat_estonia_grain_repair.py:49, 536) and merges one stat_estonia subject parquet (:585); no catalogue connection; its receipts name store rows - a run of it is not a catalogue run
+tools/stat_estonia_grain_repair.py	none	none		writes NO catalogue row: --apply takes write_session() only as the store writer lock (stat_estonia_grain_repair.py:49, 536; after T0 the lock's _recover_hot_journal opens the build read-write once to roll back a hot journal - no row) and merges one stat_estonia subject parquet (:585); the tool opens no catalogue connection itself; its receipts name store rows, and its ids.txt names the table's catalogue id as the derive step's input (:500-502, 614-616), not a catalogue change - a run of it is not a catalogue run
 tools/statcan_new_cubes.py	none	source	its run folder (receipts per cube)	statcan_new_cubes.py:37-45; statcan is C2 anyway
 tools/sync_source_rows_d1_to_local.py	sync_rows	ids	logs/sync_rows_<source>_<UTC>.json	sync_source_rows_d1_to_local.py:285-293 (missing, differing, before_after, null_over_local)
 tools/title_bea_from_api.py	none	none		no receipt found in its code
