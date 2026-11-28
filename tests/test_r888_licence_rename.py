@@ -1,0 +1,510 @@
+"""B35 (tools/selfhost/r888_licence_rename.py): the rename list and its apply, on FAKE members only (R888: a test never
+holds a real member; the gate, its history and the keep set are monkeypatched), on throwaway catalogues and on a FAKE
+D1 (a local SQLite file behind a stand-in for core.d1_remote.query). Nothing here reaches D1, R2 or the network."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import sqlite3
+
+import pytest
+
+from core import catalog as core_catalog
+from core import catalog_path as cp
+from core import cutover
+from core import d1_remote
+from tools.selfhost import r888_licence_rename as R
+from tools.selfhost import r888_licence_sweep as T
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FAKE = {"qqfakegate_alpha", "qqzzfakegateb"}            # the "members" (artificial strings)
+KEPT = {"qqfakekept_c"}                                  # a member the keep set keeps (R908 rule 2)
+SA_URL = "https://creativecommons.org/licenses/by-sa/4.0/"
+
+LIC = [
+    # the class: referenced, carries an EDIT member in id and name
+    ("qqfakegate_alpha-terms", "qqfakegate_alpha CC-BY-SA-4.0 terms", 1, 1, 1, 0, SA_URL),
+    ("qqzzfakegateb-lic", "qqzzfakegateb cc-by-sa-4.0", 1, 1, 1, 0, "https://data.examplepub.org/terms"),
+    # non-class conventions: '<source>-<suffix>' with the same flags and SHARE-ALIKE, a family name
+    ("srcone-attrib-sa", "Creative Commons Attribution-ShareAlike 4.0 International", 1, 1, 1, 0,
+     SA_URL + "legalcode"),
+    ("cc-by-4.0", "CC BY 4.0", 1, 1, 1, 0, "https://creativecommons.org/licenses/by/4.0/"),
+    # carries only a KEPT member: never edited
+    ("qqfakekept_c-licence", "qqfakekept_c terms", 1, 1, 1, 0, "https://kept.example.org/"),
+    # unreferenced and member-carrying: B32's class, not B35's
+    ("qqfakegate_alpha-old", "old", 1, 1, 1, 0, "https://x.example.org/"),
+]
+SRC = [("hostedx", "Hosted X", None, "qqfakegate_alpha-terms", "attr", None),
+       ("qqzzfakegateb_data", "B data", None, "qqzzfakegateb-lic", "attr", None),
+       ("srcone", "Source one", None, "srcone-attrib-sa", "attr", None),
+       ("srctwo", "Source two", None, "cc-by-4.0", "attr", None),
+       ("srcthree", "Source three", None, "qqfakekept_c-licence", "attr", None)]
+
+
+def _ser(sid, src, lic):
+    return (sid, src, "t", "A", None, None, None, lic, None, None, None, "{}")
+
+
+SER = ([_ser(f"hostedx:{i:03d}", "hostedx", "qqfakegate_alpha-terms") for i in range(7)]
+       + [_ser("qqzzfakegateb_data:1", "qqzzfakegateb_data", "qqzzfakegateb-lic"),
+          _ser("srcone:1", "srcone", "srcone-attrib-sa"), _ser("srctwo:1", "srctwo", "cc-by-4.0"),
+          _ser("srcthree:1", "srcthree", "qqfakekept_c-licence")])
+
+
+def make_db(path, lic=LIC, src=SRC, ser=SER):
+    c = sqlite3.connect(str(path))
+    c.executescript(core_catalog.SCHEMA)
+    c.executemany("INSERT INTO license VALUES (?,?,?,?,?,?,?)", lic)
+    c.executemany("INSERT INTO source VALUES (?,?,?,?,?,?)", src)
+    c.executemany("INSERT INTO series VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", ser)
+    c.commit()
+    c.close()
+
+
+def rows(db, sql, params=()):
+    c = sqlite3.connect(str(db))
+    try:
+        return c.execute(sql, params).fetchall()
+    finally:
+        c.close()
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    proof, priv = tmp_path / "proof", tmp_path / "private"
+    proof.mkdir()
+    monkeypatch.setattr(R, "PRIVATE_DIR", str(priv))
+    monkeypatch.setattr(R, "PROOF_ROOTS", (str(proof),))
+    monkeypatch.setattr(R, "READ_COPIES", ())
+    monkeypatch.setattr(T, "LIVE_AREAS", (str(tmp_path / "econ_live"),))
+    live = tmp_path / "live"
+    (live / "data").mkdir(parents=True)
+    monkeypatch.setattr(cp, "LIVE_STORE_ROOT", str(live))
+    monkeypatch.setattr(cp, "BUILD_PATH", str(live / "data" / "build.db"))
+    monkeypatch.setattr(cp, "CHECKOUT_PATH", str(live / "data" / "build.db"))
+    monkeypatch.setattr(cp, "LOCK_PATH", str(tmp_path / "econ_live" / "state" / "writer.lock"))
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
+    cand, edit = T.Gate(FAKE | KEPT), T.Gate(FAKE)
+    monkeypatch.setattr(R, "edit_gates", lambda hosted: (T.Gate(FAKE | KEPT), cand, edit, set(KEPT)))
+    monkeypatch.setattr(R, "tool_shas", lambda: {"b35": "5" * 40, "b32": "3" * 40})
+    monkeypatch.setattr(R, "inputs_clean", lambda: True)
+    monkeypatch.setattr(R, "code_paths", lambda ids: {i: [] for i in ids})
+    monkeypatch.setattr(R, "code_known_ids", lambda: {"cc-by-4.0", "srcone-attrib-sa"})
+    monkeypatch.setattr(R, "backblaze_excludes_private", lambda: False)
+    monkeypatch.setattr(T, "head_sha", lambda: "0" * 40)
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+    db = proof / "copy.db"
+    make_db(db)
+    return {"tmp": tmp_path, "proof": proof, "priv": priv, "db": str(db), "live": live}
+
+
+def run(argv):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = R.main(argv)
+    return rc, buf.getvalue()
+
+
+def leaks(text: str) -> bool:
+    """True when the output names a fake member, a class licence id, or a source the class selects (a pointer)."""
+    low = text.lower()
+    return (any(T.Gate(FAKE | KEPT).cell(line) for line in text.splitlines())
+            or any(x in low for x in ("hostedx", "examplepub", "-terms", "attrib-sa")))
+
+
+def do_list(e, extra=()):
+    rc, out = run(["--list", "--db", e["db"]] + list(extra))
+    path = next((x.split(": ", 1)[1] for x in out.splitlines() if x.startswith("private file: ")), None)
+    sha = next((x.split(": ", 1)[1] for x in out.splitlines() if x.startswith("sha256: ")), None)
+    return rc, out, path, sha
+
+
+def entries(path):
+    with open(path, encoding="utf-8") as f:
+        return R.parse(f.read())["entries"]
+
+
+def approve(sha):
+    return f"approve {sha[:12]}"
+
+
+# ------------------------------------------------------------------------------------------- derived properties
+def test_share_alike_is_the_workers_rule_verbatim():
+    with open(os.path.join(ROOT, "api", "worker", "src", "series.ts"), encoding="utf-8") as f:
+        ts = f.read()
+    assert 'const lname = String(L.name || L.id || "").toLowerCase();' in ts
+    assert "if (/(^|[-_])sa([-_.]|\\d|$)/.test(lname) || lname.includes(\"sharealike\")) {" in ts
+    assert R.SA_RX.pattern == r"(^|[-_])sa([-_.]|\d|$)"
+    assert R.share_alike("CC-BY-SA-4.0", None) and R.share_alike("Creative Commons Attribution-ShareAlike 4.0", None)
+    assert not R.share_alike("CC BY-SA 4.0", None)      # the worker's own quirk, which is why names are not invented
+    assert R.share_alike("", "x_sa1") and not R.share_alike("usa data", None)
+
+
+def test_family_reads_only_the_vocabulary():
+    assert R.family({"url": SA_URL}) == ("cc", "by-sa", "4.0", False)
+    assert R.family({"license_id": "zz-cc-by-nc-sa-3.0-igo"}) == ("cc", "by-nc-sa", "3.0", True)
+    assert R.family({"name": "Creative Commons Attribution-NonCommercial 4.0 International"}) == \
+        ("cc", "by-nc", "4.0", False)
+    assert R.family({"name": "Open Government Licence v3.0"}) == ("ogl",)
+    assert R.family({"name": "our own terms"}) is None
+    nc_flags_wrong = {"url": "https://creativecommons.org/licenses/by-nc/4.0/", "commercial_ok": 1, "no_modify": 0,
+                      "name": "x", "license_id": "y"}
+    assert R.family_conflict(R.family(nc_flags_wrong), nc_flags_wrong)
+
+
+# ------------------------------------------------------------------------------------------------------ --list
+def test_list_prints_only_yes_no_the_path_and_the_sha(env):
+    rc, out, path, sha = do_list(env)
+    assert rc == 0 and path and sha and not leaks(out)
+    with open(path, "rb") as f:
+        assert hashlib.sha256(f.read()).hexdigest() == sha
+    assert os.path.dirname(os.path.normcase(os.path.realpath(path))) == R._norm(str(env["priv"]))
+    assert sorted(os.listdir(env["priv"])) == sorted([".ignore", ".rgignore", os.path.basename(path)])
+    tags = re.compile(r"\b(B3[245]|R\d+|M\d|L\d|H\d|SUB5|SEP5B)\b")
+    for x in out.splitlines():
+        if not x.startswith(("private file: ", "sha256: ", "list wall time")) and "rows_read" not in x:
+            assert not re.search(r"\d", tags.sub("", x)), "a console line carries a number (a count?)"
+
+
+def test_the_rule_reuses_existing_forms_and_holds_what_it_cannot_name(env):
+    _rc, _o, path, _s = do_list(env)
+    es = {e["source"]: e for e in entries(path)}
+    assert set(es) == {"hostedx", "qqzzfakegateb_data"}          # kept-only and unreferenced rows are not the class
+    x = es["hostedx"]
+    assert (x["mode"], x["new_id"], x["new_name"]) == \
+        ("new", "hostedx-attrib-sa", "Creative Commons Attribution-ShareAlike 4.0 International")
+    assert R.share_alike(x["new_name"], x["new_id"]) == R.share_alike(x["old_name"], x["old_id"])
+    assert es["qqzzfakegateb_data"]["mode"] is None                # its source id carries a member: no shape exists
+    assert x["sides"] == {"local": {"series": 7, "source": True}}
+
+
+def test_a_url_host_stem_only_when_that_shape_already_exists(env):
+    lic = LIC + [("otherpub-attrib-sa", "Creative Commons Attribution-ShareAlike 4.0 International", 1, 1, 1, 0,
+                  "https://www.otherpub.org/terms")]
+    src = SRC + [("srcfour", "Four", None, "otherpub-attrib-sa", "a", None)]
+    os.remove(env["db"])
+    make_db(env["db"], lic=lic, src=src, ser=SER + [_ser("srcfour:1", "srcfour", "otherpub-attrib-sa")])
+    _rc, _o, path, _s = do_list(env)
+    b = next(e for e in entries(path) if e["source"] == "qqzzfakegateb_data")
+    assert (b["mode"], b["new_id"]) == ("new", "examplepub-attrib-sa")
+
+
+def test_repoint_to_an_existing_row_with_the_same_url_and_flags(env):
+    lic = [r if r[0] != "srcone-attrib-sa" else r[:6] + (SA_URL,) for r in LIC]
+    os.remove(env["db"])
+    make_db(env["db"], lic=lic)
+    _rc, _o, path, _s = do_list(env)
+    x = next(e for e in entries(path) if e["source"] == "hostedx")
+    assert (x["mode"], x["new_id"]) == ("repoint", "srcone-attrib-sa")
+
+
+@pytest.mark.parametrize("change", ["collision", "flags", "sharealike", "member"])
+def test_no_proposal_when_a_check_fails(env, monkeypatch, change):
+    lic = list(LIC)
+    if change == "collision":
+        monkeypatch.setattr(R, "code_known_ids", lambda: {"hostedx-attrib-sa"})
+    elif change == "flags":            # an NC url with commercial use allowed: the family contradicts the flags
+        lic[0] = lic[0][:6] + ("https://creativecommons.org/licenses/by-nc-sa/4.0/",)
+    elif change == "sharealike":       # the old name does not fire the worker's SA rule: no SA name may replace it
+        lic[0] = (lic[0][0], "qqfakegate_alpha terms") + lic[0][2:]
+    else:                              # the only conventional name carries a member
+        lic[2] = (lic[2][0], "Creative Commons Attribution-ShareAlike 4.0 qqfakegate_alpha") + lic[2][2:]
+    os.remove(env["db"])
+    make_db(env["db"], lic=lic)
+    _rc, out, path, _s = do_list(env)
+    x = next(e for e in entries(path) if e["source"] == "hostedx")
+    assert x["mode"] is None and "a class row gets no proposal (HELD for the owner): YES" in out
+
+
+def test_list_refuses_the_live_build_and_e(env):
+    make_db(env["live"] / "data" / "build.db")
+    rc, out = run(["--list", "--db", str(env["live"] / "data" / "build.db")])
+    rc2, _ = run(["--list", "--db", str(env["tmp"] / "elsewhere.db")])
+    assert rc == 2 and "R1940" in out and rc2 == 2
+
+
+def test_the_file_is_written_once_and_its_sections_are_bound(env):
+    _rc, _o, path, sha = do_list(env)
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    data = R.parse(text)
+    data["entries"][0]["new_name"] = "CC BY 4.0"                      # the JSON edited, the table not
+    bad = text.split(R.MARK["json"])[0] + R.MARK["json"] + "\n" + json.dumps(data, sort_keys=True, indent=1) + \
+        "\n" + R.MARK["end"] + "\n"
+    with pytest.raises(R.Refused):
+        R.parse(bad)
+    with pytest.raises(R.Refused):
+        R.parse(text.replace("Creative Commons", "Creative  Commons", 1))     # the table edited
+
+
+# ------------------------------------------------------------------------------------------- --apply (local)
+def proof_copy(e, name="target.db"):
+    p = e["proof"] / name
+    make_db(p)
+    return str(p)
+
+
+def test_apply_local_renames_repoints_and_leaves_no_old_row(env, monkeypatch):
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    seen = []
+    real = R.catalog_path.connect_path
+
+    def spy(p, **kw):
+        con = real(p, **kw)
+        if kw.get("write"):
+            seen.append(con)
+        return con
+    monkeypatch.setattr(R.catalog_path, "connect_path", spy)
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == 0 and "APPLY PASS" in out and not leaks(out)
+    lic = {r[0]: r for r in rows(tgt, "SELECT * FROM license")}
+    assert "qqfakegate_alpha-terms" not in lic                          # no old-id row left (B32 verify N10)
+    new = lic["hostedx-attrib-sa"]
+    assert new[1] == "Creative Commons Attribution-ShareAlike 4.0 International" and new[2:] == (1, 1, 1, 0, SA_URL)
+    assert rows(tgt, "SELECT DISTINCT license_id FROM series WHERE source_id='hostedx'") == [("hostedx-attrib-sa",)]
+    assert rows(tgt, "SELECT license_id FROM source WHERE source_id='hostedx'") == [("hostedx-attrib-sa",)]
+    assert "qqzzfakegateb-lic" in lic and "qqfakekept_c-licence" in lic and "qqfakegate_alpha-old" in lic
+    assert not os.path.exists(tgt + "-journal")
+    rc2, out2 = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])   # idempotent re-run
+    assert rc2 == 0 and "an entry was already applied (re-run): YES" in out2
+
+
+def test_apply_asserts_secure_delete_before_its_writes(env, monkeypatch):
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    log = []
+    real = R.catalog_path.connect_path
+
+    class Spy:
+        def __init__(self, con):
+            self.con, self.isolation_level = con, None
+
+        def execute(self, sql, params=()):
+            log.append(sql.split()[0].upper() + " " + (sql.split()[1] if len(sql.split()) > 1 else ""))
+            return self.con.execute(sql, params)
+
+        def close(self):
+            self.con.close()
+
+        def __setattr__(self, k, v):
+            if k == "isolation_level" and "con" in self.__dict__:
+                self.con.isolation_level = v
+            object.__setattr__(self, k, v)
+    monkeypatch.setattr(R.catalog_path, "connect_path",
+                        lambda p, **kw: Spy(real(p, **kw)) if kw.get("write") else real(p, **kw))
+    rc, _out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    first_write = next(i for i, x in enumerate(log) if x.split()[0] in ("INSERT", "UPDATE", "DELETE"))
+    assert rc == 0 and "PRAGMA secure_delete=ON" in log[:first_write] and "BEGIN IMMEDIATE" in log[:first_write]
+
+
+def test_apply_refusals(env, monkeypatch):
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    before = rows(tgt, "SELECT * FROM license ORDER BY 1")
+    assert run(["--apply", "--file", path, "--approve", "approve 000000000000", "--db", tgt])[0] == 2
+    assert run(["--apply", "--file", path, "--approve", "yes", "--db", tgt])[0] == 2
+    monkeypatch.setattr(R, "tool_shas", lambda: {"b35": "6" * 40, "b32": "3" * 40})
+    assert run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])[0] == 2
+    monkeypatch.setattr(R, "tool_shas", lambda: {"b35": "5" * 40, "b32": "3" * 40})
+    monkeypatch.setattr(R, "code_paths", lambda ids: {i: ["tools/_cat_fake.py"] for i in ids})   # a writer names it
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == 2 and "no override" in out and not leaks(out)
+    monkeypatch.setattr(R, "code_paths", lambda ids: {i: ["catalog/site/x.html", "tests/test_x.py"] for i in ids})
+    assert run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])[0] == 0
+    assert before != rows(tgt, "SELECT * FROM license ORDER BY 1")
+    other = env["tmp"] / "notproof.db"
+    make_db(other)
+    assert run(["--apply", "--file", path, "--approve", approve(sha), "--db", str(other)])[0] == 2
+
+
+def test_apply_holds_a_row_with_an_unlisted_referencing_source(env):
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    c = sqlite3.connect(tgt)
+    c.execute("INSERT INTO series VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", _ser("newsrc:1", "newsrc", "qqfakegate_alpha-terms"))
+    c.commit()
+    c.close()
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == 1 and "APPLY FAIL" in out                         # the done-when is not met: the old row stays
+    assert "is HELD (a referencing source the file does not list; old row kept): YES" in out
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='hostedx-attrib-sa'") == [(0,)]
+
+
+def test_apply_rolls_back_when_a_series_lies_outside_its_source_prefix(env):
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    c = sqlite3.connect(tgt)
+    c.execute("INSERT INTO series VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", _ser("zz:odd", "hostedx", "qqfakegate_alpha-terms"))
+    c.commit()
+    c.close()
+    before = rows(tgt, "SELECT * FROM license ORDER BY 1")
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == 2 and before == rows(tgt, "SELECT * FROM license ORDER BY 1") and not leaks(out)
+    assert rows(tgt, "SELECT COUNT(*) FROM series WHERE license_id='hostedx-attrib-sa'") == [(0,)]
+
+
+def test_live_apply_takes_the_writer_lock(env, monkeypatch):
+    _rc, _o, path, sha = do_list(env)
+    build = env["live"] / "data" / "build.db"
+    make_db(build)
+    monkeypatch.setattr(T, "ROOT", str(env["live"]))
+    monkeypatch.setattr(T, "held_writers_problems", lambda: [])
+    seen = []
+    real = cp.writer_lock
+
+    @contextlib.contextmanager
+    def spy():
+        with real():
+            seen.append(cp._held is not None)
+            yield
+    monkeypatch.setattr(cp, "writer_lock", spy)
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", str(build), "--live"])
+    assert rc == 0 and seen == [True]
+    assert run(["--apply", "--file", path, "--approve", approve(sha), "--db", str(build)])[0] == 2   # no --live
+
+
+# ---------------------------------------------------------------------------------------------- the fake D1
+class FakeD1:
+    """core.d1_remote.query over local SQLite files, one per database: bound parameters only; it records every
+    SQL text so a test can prove no id was ever put in one."""
+
+    def __init__(self, files):
+        self.files, self.sql, self.fail, self.big_first_chunk = files, [], None, False
+
+    def __call__(self, database, sql, params=None, *, timeout=120):
+        if self.fail:
+            raise RuntimeError(f"D1 {database}: HTTP 400 b'{self.fail}'")
+        self.sql.append(sql)
+        c = sqlite3.connect(self.files[database])
+        c.row_factory = sqlite3.Row
+        try:
+            cur = c.execute(sql, params or [])
+            res = [dict(r) for r in cur.fetchall()] if cur.description else []
+            changes = c.total_changes
+            c.commit()
+        finally:
+            c.close()
+        scan = "GROUP BY" in sql.upper()
+        rr = 10 ** 7 if scan else len(res) + changes
+        if self.big_first_chunk and sql.startswith("UPDATE series"):
+            rr = 10 ** 6
+        return {"results": res, "meta": {"rows_read": rr, "changes": changes, "rows_written": changes}}
+
+
+@pytest.fixture
+def d1(env, monkeypatch):
+    f1, f2 = env["tmp"] / "d1a.db", env["tmp"] / "d1b.db"
+    make_db(f1)
+    make_db(f2, lic=[r for r in LIC if r[0] in ("srcone-attrib-sa", "cc-by-4.0")], src=SRC[2:4], ser=SER[8:10])
+    fake = FakeD1({"econ-catalog": str(f1), "econ-catalog-climate": str(f2)})
+    monkeypatch.setattr(d1_remote, "query", fake)
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "test-not-a-token")
+    return fake, str(f1), str(f2)
+
+
+def test_list_and_apply_on_a_fake_d1_bind_every_id(env, d1, monkeypatch):
+    fake, f1, _f2 = d1
+    monkeypatch.setattr(R, "CHUNK", 3)                                    # 7 series -> 3 chunks
+    rc, out, path, sha = do_list(env, ["--d1"])
+    assert rc == 0 and not leaks(out) and "rows_read 10,000,000" in out
+    x = next(e for e in entries(path) if e["source"] == "hostedx")
+    assert set(x["sides"]) == {"local", "econ-catalog"}
+    tgt = proof_copy(env)
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
+    assert rc == 0 and "APPLY PASS" in out and not leaks(out)
+    assert "D1 first chunk measured: rows_read and changes within their bound: YES" in out
+    assert rows(f1, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(0,)]
+    assert rows(f1, "SELECT DISTINCT license_id FROM series WHERE source_id='hostedx'") == [("hostedx-attrib-sa",)]
+    assert rows(f1, "SELECT license_id FROM source WHERE source_id='hostedx'") == [("hostedx-attrib-sa",)]
+    for s in fake.sql:
+        assert not T.Gate(FAKE | KEPT).cell(s) and "hostedx" not in s, "an id reached a SQL text"
+    assert not any("source_id = ?" in s and s.startswith("UPDATE series") for s in fake.sql)        # M3
+    n = len(fake.sql)
+    rc2, out2 = run(["--apply", "--file", path, "--approve", approve(sha), "--d1"])                  # re-run
+    assert rc2 == 0 and "D1: an entry was already applied (re-run): YES" in out2
+    assert not any(s.startswith(("UPDATE", "INSERT", "DELETE")) for s in fake.sql[n:])
+    rc3, out3 = run(["--receipt", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
+    assert rc3 == 0 and "RECEIPT PASS" in out3 and not leaks(out3)
+
+
+def test_d1_first_chunk_over_its_bound_stops_everything_else(env, d1, monkeypatch):
+    fake, f1, _f2 = d1
+    monkeypatch.setattr(R, "CHUNK", 3)
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    fake.big_first_chunk = True
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--d1"])
+    assert rc == 2 and "R492" in out
+    assert rows(f1, "SELECT COUNT(*) FROM series WHERE license_id='hostedx-attrib-sa'") == [(3,)]  # one chunk only
+
+
+def test_a_d1_error_body_is_withheld(env, d1):
+    fake, _f1, _f2 = d1
+    fake.fail = "error near qqfakegate_alpha-terms"
+    rc, out, _p, _s = do_list(env, ["--d1"])
+    assert rc == 2 and "withheld" in out and not leaks(out)
+
+
+def test_d1_needs_the_token_and_refuses_after_the_flag(env, d1, monkeypatch):
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN")
+    rc, out, _p, _s = do_list(env, ["--d1"])
+    assert rc == 2 and "token present in this process's environment (value never printed): NO" in out
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "test-not-a-token")
+    (env["tmp"] / "CUTOVER").write_text("")
+    assert run(["--list", "--db", env["db"], "--d1"])[0] == 2
+
+
+# ------------------------------------------------------------------------------- receipt, site, dispose, output
+def test_http_receipt_classifies_bodies_in_process(env):
+    _rc, _o, path, sha = do_list(env)
+    data = R.parse(open(path, encoding="utf-8").read())
+    stale = {"x": b'{"license_id": "qqfakegate_alpha-terms"}'}
+    fresh = {"x": b'{"license": "hostedx-attrib-sa"}'}
+    old = R.http_receipt(data, env["db"], False, getter=lambda u: stale["x"])
+    new = R.http_receipt(data, env["db"], False, getter=lambda u: fresh["x"])
+    cut = R.http_receipt(data, env["db"], True, getter=lambda u: None)
+    assert dict(old)["live: no served body or site page shows an old id or old name of the list"] is False
+    assert dict(new)["live: no served body or site page shows an old id or old name of the list"] is True
+    assert dict(new)["live: every renamed source's page shows its new licence"] is True
+    assert dict(cut)["live: every read could be measured (HTTP 200)"] is False
+
+
+def test_site_regen_runs_gen_site_per_renamed_source_and_discards_its_output(env):
+    _rc, _o, path, sha = do_list(env)
+    calls = []
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = R.do_site_regen(path, approve(sha), runner=lambda a: calls.append(a) or True)
+    assert rc == 0 and calls == [["--only", "hostedx"], ["--hub-rows", "hostedx"]] and not leaks(buf.getvalue())
+
+
+def test_dispose_removes_the_private_file(env):
+    _rc, _o, path, sha = do_list(env)
+    rc, out = run(["--dispose", "--file", path, "--approve", approve(sha)])
+    assert rc == 0 and not os.path.exists(path) and "DISPOSE PASS" in out
+    assert run(["--dispose", "--file", path, "--approve", approve(sha)])[0] == 2
+
+
+def test_the_private_file_must_be_in_the_private_folder(env):
+    _rc, _o, path, sha = do_list(env)
+    other = env["proof"] / "moved.txt"
+    other.write_bytes(open(path, "rb").read())
+    assert run(["--dispose", "--file", str(other), "--approve", approve(sha)])[0] == 2
+
+
+def test_an_exception_prints_its_type_and_lines_only(capsys):
+    try:
+        raise KeyError("qqfakegate_alpha-terms")
+    except KeyError as e:
+        R._hook(type(e), e, e.__traceback__)
+    out = capsys.readouterr().out
+    assert "KeyError" in out and "qqfakegate_alpha" not in out
+
+
+def test_dry_list_writes_nothing(env):
+    rc, out = run(["--list", "--db", env["db"], "--dry"])
+    assert rc == 0 and "NO file was written" in out and not leaks(out)
+    assert not os.path.exists(env["priv"]) or os.listdir(env["priv"]) == []

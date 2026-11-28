@@ -154,6 +154,7 @@ EXPECTED_WRITERS = {
     "core/backfill_coverage.py", "pipeline/title_bea.py", "tools/apply_series_names.py",
     "tools/refresh_flowgrain_dates.py",                                            # joined 2026-11-17 (t0_ready)
     "tools/selfhost/r888_licence_sweep.py",                                        # joined 2026-11-28 (B32)
+    "tools/selfhost/r888_licence_rename.py",                                       # joined 2026-11-28 (B35)
 }
 
 # Writers whose entry must NOT hold the lock for the whole run, each with the premise that makes it safe pinned
@@ -167,7 +168,12 @@ EXPECTED_WRITERS = {
 # around exactly those writes, before and after T0; its other modes only read (mode=ro), and its proof-copy
 # writes are refused after T0 (resolve_target). A lock around main() would make that writer_lock() call fail
 # ("already held") after T0. Premise pinned by test_the_b32_lock_inside_main_premise below.
-LOCK_INSIDE_MAIN = {"tools/refresh_sec_edgar.py", "tools/selfhost/r888_licence_sweep.py"}
+# tools/selfhost/r888_licence_rename.py (B35): the same premise as B32 - its live write (--apply --live, S4d part 2,
+# before the flag) takes catalog_path.writer_lock() itself around exactly that write; --list and --receipt only read a
+# COPY (mode=ro&immutable=1); a proof-copy --apply is refused after T0 (B32's resolve_target). Pinned by
+# test_the_b35_lock_inside_main_premise below.
+LOCK_INSIDE_MAIN = {"tools/refresh_sec_edgar.py", "tools/selfhost/r888_licence_sweep.py",
+                    "tools/selfhost/r888_licence_rename.py"}
 
 
 # LIBRARY writers: a module (no __main__ block, no script body) whose FUNCTION opens the catalogue for write for
@@ -676,7 +682,8 @@ def test_the_lock_inside_main_premise(t0, monkeypatch):
     without the lock is refused (the open itself refuses), and the daily refresh writes under the lock it
     waited for (tests/test_refresh_sec_edgar_selfhost.py::test_after_t0_a_refresh_commits_everything_under_the_lock
     runs that path end to end)."""
-    assert LOCK_INSIDE_MAIN == {"tools/refresh_sec_edgar.py", "tools/selfhost/r888_licence_sweep.py"}, \
+    assert LOCK_INSIDE_MAIN == {"tools/refresh_sec_edgar.py", "tools/selfhost/r888_licence_sweep.py",
+                                "tools/selfhost/r888_licence_rename.py"}, \
         "a new exemption needs its own premise test"
     assert LOCK_INSIDE_MAIN <= {r for r, _p, _b in WRITERS}
     _r, path, _b = next(w for w in WRITERS if w[0] == "tools/refresh_sec_edgar.py")
@@ -706,3 +713,16 @@ def test_the_b32_lock_inside_main_premise(t0, monkeypatch):
     src = _repo_walk.read_code(path)
     assert src.count("lock = catalog_path.writer_lock() if live else contextlib.nullcontext()") == 2, \
         "--apply and --vacuum no longer take the writer lock around their live writes"
+
+
+def test_the_b35_lock_inside_main_premise(t0, monkeypatch):
+    """B35's premise, the same as B32's: a write to the build without the lock is refused by the open itself, and
+    the tool's one live write road (--apply --live) takes writer_lock() around its write (RUN end to end by
+    tests/test_r888_licence_rename.py::test_live_apply_takes_the_writer_lock); --list and --receipt open only a
+    COPY read-only, and a proof-copy --apply is refused after T0 (B32's resolve_target)."""
+    _r, path, _b = next(w for w in WRITERS if w[0] == "tools/selfhost/r888_licence_rename.py")
+    with pytest.raises(cutover.CutoverRefused, match="single-writer lock"):
+        cp.connect_path(cp.BUILD_PATH, write=True)
+    src = _repo_walk.read_code(path)
+    assert src.count("lock = catalog_path.writer_lock() if live else contextlib.nullcontext()") == 1, \
+        "--apply no longer takes the writer lock around its live write"
