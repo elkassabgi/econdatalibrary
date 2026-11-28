@@ -662,6 +662,45 @@ def test_a_guard_entry_the_parser_misses_empties_the_list(tmp_path, monkeypatch)
     assert whole and T.guard_jobs() == []
 
 
+def _fake_run(stdout: bytes):
+    return lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=stdout, stderr=b"")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the CIM process listing runs on Windows only (off Windows it is None)")
+def test_the_real_listing_parser(monkeypatch):
+    """Review r6 G1: running_cmdlines()'s own parser - an empty command line is None (unreadable: the hold refuses),
+    a line not in pid<TAB>image<TAB>cmdline form voids the whole listing (a multi-line command line too), blank
+    lines are skipped."""
+    monkeypatch.setattr(T.subprocess, "run", _fake_run(b"123\tpython.exe\tpython a.py\r\n\r\n77\tPython.exe\t\r\n"))
+    a = T.running_cmdlines() == [(123, "python.exe", "python a.py"), (77, "python.exe", None)]
+    monkeypatch.setattr(T.subprocess, "run", _fake_run(b"123\tpython.exe\tpython a.py\r\n"
+                                                       b"9\tpowershell.exe\tpowershell -Command a\r\nb\r\n"))
+    b = T.running_cmdlines() is None
+    monkeypatch.setattr(T.subprocess, "run", _fake_run(b"x\tpython.exe\tpython a.py\r\n"))
+    c = T.running_cmdlines() is None
+    monkeypatch.setattr(T.subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=1, stdout=b"",
+                                                                                   stderr=b""))
+    d = T.running_cmdlines() is None
+    assert all([a, b, c, d])
+
+
+def test_a_recovery_exception_prints_the_next_step_and_no_message(env, monkeypatch):
+    """Review r6 G2 (the verifier's test): the recovery raises with a FAKE member in its message; the output names
+    neither, says DO NOT DELETE, returns 2, and the journal is left where it was, still hot."""
+    j = env["db"] + "-journal"
+    with open(j, "wb") as f:
+        f.write(cp.JOURNAL_MAGIC + b"\x00" * 504)                 # hot by catalog_path's test; never opened here
+
+    def boom(*a, **k):
+        raise RuntimeError("cannot open zzq_beta data")
+    monkeypatch.setattr(cp, "connect_path", boom)
+    rc, out = run(["--recover", "--db", env["db"]])
+    ok = [rc == 2, "RECOVER FAIL" in out, "DO NOT DELETE" in out, no_fake_member(out), os.path.exists(j),
+          cp.journal_is_hot(j)]
+    os.remove(j)
+    assert all(ok)
+
+
 def test_live_apply_and_vacuum_take_the_writer_lock(env, live, monkeypatch):
     seen = []
     real = cp.writer_lock
