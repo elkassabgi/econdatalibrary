@@ -352,7 +352,7 @@ def test_live_apply_takes_the_writer_lock(env, monkeypatch):
     build = env["live"] / "data" / "build.db"
     make_db(build)
     monkeypatch.setattr(T, "ROOT", str(env["live"]))
-    monkeypatch.setattr(T, "held_writers_problems", lambda: [])
+    monkeypatch.setattr(T, "held_writers_problems", lambda *a, **k: [])
     seen = []
     real = cp.writer_lock
 

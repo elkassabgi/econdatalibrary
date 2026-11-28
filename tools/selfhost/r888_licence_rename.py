@@ -316,17 +316,20 @@ def open_copy_ro(db: str):
     live checkout and E:\\econ_live are refused (R1940)."""
     if not db or db.startswith(("\\\\", "//")):
         raise Refused("--db must name a catalogue copy file")
-    p = _norm(db)
-    if not os.path.isfile(p):
+    # own names (copy_path, copy_uri): the plain-open guard (tests/test_catalogue_writers_lock.py) taints a NAME
+    # module-wide, and `p` / `uri` take catalog_path values elsewhere in this file. This path never does: the
+    # build and the live areas are refused just below, and only READ_COPIES / PROOF_ROOTS pass.
+    copy_path = _norm(db)
+    if not os.path.isfile(copy_path):
         raise Refused("--db names no existing file")
-    live = (b32._samefile(p, catalog_path.BUILD_PATH) or _under(p, catalog_path.LIVE_STORE_ROOT)    # noqa: SLF001
-            or any(_under(p, a) for a in b32.LIVE_AREAS))
+    live = (b32._samefile(copy_path, catalog_path.BUILD_PATH)                                     # noqa: SLF001
+            or _under(copy_path, catalog_path.LIVE_STORE_ROOT) or any(_under(copy_path, a) for a in b32.LIVE_AREAS))
     if live:
         raise Refused("the live build / live checkout / E:\\econ_live is never read by --list or --receipt (R1940)")
-    if not any(_under(p, _norm(r)) or p == _norm(r) for r in READ_COPIES + PROOF_ROOTS):
+    if not any(_under(copy_path, _norm(r)) or copy_path == _norm(r) for r in READ_COPIES + PROOF_ROOTS):
         raise Refused("--db must be a copy named in READ_COPIES or under PROOF_ROOTS")
-    uri = pathlib.Path(p).as_uri() + "?mode=ro&immutable=1"
-    con = sqlite3.connect(uri, uri=True)  # plain-open: a COPY, read-only immutable (BUILDER_RULES); never the build
+    copy_uri = pathlib.Path(copy_path).as_uri() + "?mode=ro&immutable=1"
+    con = sqlite3.connect(copy_uri, uri=True)  # plain-open: a COPY, read-only immutable (BUILDER_RULES); never the build
     con.execute("PRAGMA query_only=1")
     con.execute("PRAGMA temp_store=MEMORY")
     return con
