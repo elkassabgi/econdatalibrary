@@ -28,9 +28,9 @@ ROWS = [
     ("fao_qcl:FAO_QCL:4.15", "fao_qcl"),
     ("unesco_dem:DEM:CR.1.AFG.2020", "unesco_dem"),
     ("unesco_dem:DEM:ROFST.2.BRA.2019", "unesco_dem"),
-    ("who_gho:GHO:WHOSIS_1.AFG", "who_gho"),
-    ("who_gho:GHO:MDG_2.BRA.F", "who_gho"),
-    ("who_gho:OTHER:NOPE.X", "who_gho"),
+    ("who_zz:GHO:WHOSIS_1.AFG", "who_zz"),
+    ("who_zz:GHO:MDG_2.BRA.F", "who_zz"),
+    ("who_zz:OTHER:NOPE.X", "who_zz"),
     ("elsewhere:E:Z.Z", "elsewhere"),
 ]
 
@@ -92,7 +92,7 @@ READERS = [
     ("_faostat", lambda: _faostat._catalog_ids("fao_qcl"), {"FAO_QCL:4.15"}),
     ("unesco_dem ids", lambda: unesco_dem._catalog_ids("unesco_dem"), {"DEM:CR.1.AFG.2020", "DEM:ROFST.2.BRA.2019"}),
     ("unesco_dem indicators", lambda: unesco_dem._published_indicators("unesco_dem"), {"CR.1", "ROFST.2"}),
-    ("_who_base", lambda: set(_who_base._published_indicators("who_gho", "GHO")), {"WHOSIS_1", "MDG_2"}),
+    ("_who_base", lambda: set(_who_base._published_indicators("who_zz", "GHO")), {"WHOSIS_1", "MDG_2"}),
 ]
 IDS = [r[0] for r in READERS]
 
