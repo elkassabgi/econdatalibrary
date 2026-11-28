@@ -15,7 +15,7 @@ Pinned here:
      a negative control (the declaration removed -> the old false RED) and a real lag that still goes RED;
   4. no change without the declaration: the function equals the pre-change implementation over a grid, and
      cnb (daily, no declaration) reads the same verdict as before on 2026-11-27;
-  5. the registry: a known name only, only on a daily source, each declaration with a MEASURED comment.
+  5. the registry: a known name only, only on a daily data clock, each declaration with a MEASURED comment.
 """
 from __future__ import annotations
 
@@ -245,7 +245,9 @@ def test_the_row_and_the_table_say_which_calendar_the_clock_applied(monkeypatch,
     assert (rows["cnb"]["newest_obs_age_d"], rows["cnb"]["data_clock_age_d"]) == (3.4, 3.4)
     assert rows["fhfa"]["business_calendar"] is None
     assert rows["fhfa"]["data_clock_age_d"] == round(rows["fhfa"]["newest_obs_age_d"], 1) == 57.4
-    assert all(r.get("business_calendar") in (None, FED) for r in rep["sources"])
+    # every row's calendar is its registry declaration (every_day: defillama, tests/test_health_data_clock_cadence.py)
+    assert {r["source"]: r["business_calendar"] for r in rep["sources"] if r.get("business_calendar")} == \
+        {"ofr": FED, "nyfed": FED, "defillama": calendars.EVERY_DAY}
     # the table: the mark on ofr's line, and on no other line
     monkeypatch.setattr(health, "assess", lambda *a, **k: rep)
     monkeypatch.setattr(config, "STATE_DIR", str(tmp_path))
@@ -344,14 +346,16 @@ def test_validate_accepts_the_known_calendar_on_a_daily_source():
     assert _cal_problems(_reg()) == []
 
 
-@pytest.mark.parametrize("bad", ["us_federal", "US_FEDERAL_RESERVE", "", None, True, ["us_federal_reserve"]])
+@pytest.mark.parametrize("bad", ["us_federal", "US_FEDERAL_RESERVE", "", None, True, ["us_federal_reserve"],
+                                 "EVERY_DAY", "everyday", "every-day"])
 def test_validate_refuses_an_unknown_calendar(bad):
     assert _cal_problems(_reg(business_calendar=bad))
 
 
 @pytest.mark.parametrize("cadence", ["weekly", "monthly", "irregular"])
 def test_validate_refuses_a_calendar_nothing_would_read(cadence):
-    """Only a daily source is aged in business days, so the declaration would be read by nothing (R202)."""
+    """Only a DAILY DATA CLOCK (data_cadence, else cadence) is aged with a closed-day rule, so on any other the
+    declaration would be read by nothing (R202). The data_cadence directions: tests/test_health_data_clock_cadence.py."""
     assert _cal_problems(_reg(business_calendar=FED, cadence=cadence))
 
 
@@ -371,14 +375,16 @@ def _declarations():
     return out
 
 
-def test_the_registry_declares_it_for_ofr_and_nyfed_only_each_measured():
+def test_the_registry_declares_it_for_ofr_nyfed_and_defillama_only_each_measured():
+    """us_federal_reserve on ofr and nyfed (this file); every_day on defillama (tests/test_health_data_clock_cadence.py)."""
+    expected = {"ofr": FED, "nyfed": FED, "defillama": calendars.EVERY_DAY}
     reg = {e["source_id"]: e for e in registry.load().get("sources", [])}
     declared = {sid: e["business_calendar"] for sid, e in reg.items() if "business_calendar" in e}
-    assert declared == {"ofr": FED, "nyfed": FED}
+    assert declared == expected
     decl = _declarations()
-    assert sorted(s for s, _, _ in decl) == ["nyfed", "ofr"]
+    assert sorted(s for s, _, _ in decl) == sorted(expected)
     for sid, raw, above in decl:
-        assert raw == FED, (sid, raw)
+        assert raw == expected[sid], (sid, raw)
         assert "MEASURED" in above, f"{sid}: business_calendar without a MEASURED comment above it"
     probs = registry.validate(registry.load(), expected_count=config.EXPECTED_SOURCE_COUNT)
     assert [p for p in probs if "business_calendar" in p] == []
