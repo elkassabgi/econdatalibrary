@@ -1350,6 +1350,168 @@ def test_t19_the_writer_map_names_exactly_the_catalogue_writers():
     assert listed == found, (sorted(found - listed), sorted(listed - found))
 
 
+def test_t19_the_store_only_writer_is_mapped_none_none():
+    """#340's tools/stat_estonia_grain_repair.py is in t19's set only through write_session(), which its --apply takes
+    as the store writer lock: it merges a stat_estonia subject parquet and writes NO catalogue row. So its row is
+    parser none, grain none, no receipt pattern. A catalogue open added to the tool fails this; then the row is
+    reviewed again."""
+    import ast  # noqa: PLC0415
+    import re  # noqa: PLC0415
+    rows = {w["writer"]: w for w in rc.read_tsv(os.path.join(rc.LISTS_DIR, "writers.tsv"),
+                                                 ("writer", "parser", "grain", "evidence"))}
+    w = rows["tools/stat_estonia_grain_repair.py"]
+    assert (w["parser"], w["grain"], w["receipt_pattern"]) == ("none", "none", ""), w
+    tree = ast.parse(open(os.path.join(ROOT, "tools", "stat_estonia_grain_repair.py"), encoding="utf-8").read())
+    called = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    imported = {a.name for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+    assert "catalog_path.write_session" in called                       # positive control: the one t19 match
+    assert not {c for c in called if re.search(r"connect|sqlite3|writer_lock|write_session_for_process", c)}, called
+    assert not imported & {"sqlite3", "catalog"}, imported
+
+
+# Every call in the tool that can write a file, by the function it sits in, and where that function's target is
+# confined. A NEW write site fails test_t19_reconcile_is_elsewhere_in_the_statcan_inventory until it is reviewed
+# against the statcan region (tests/test_statcan_selfhost_lane.py STATCAN_REGION_WRITERS, kind "elsewhere").
+_RC_WRITE_SITES = {
+    "write_json": {"open:w", "os.replace"},                 # a path under --out (its callers, checked below)
+    "guard_out": {"os.makedirs"},                           # --out itself, after the guard
+    "Budget.__init__": {"sqlite3.connect"},                 # <out>/budget.sqlite
+    "_snap_connect": {"sqlite3.connect"},                   # <out>/d1_<db>.sqlite
+    "Out.__init__": {"sqlite3.connect"},                    # <out>/classify.sqlite
+    "summarise": {"sqlite3.connect", "open:w"},             # <out>/classify.sqlite, <out>/summary.md
+    "cmd_classify": {"open:w"},                             # <out>/plan.json.sha256
+    "cmd_copy": {"open:wb", "os.replace"},                  # --to: plain_copy_problem; refuses after T0
+    "cmd_c7_candidates": {"open:w"},                        # <out>/c7_candidates.tsv
+    "_catalogue_rw": {"connect_path:write"},                # the build (apply) or the pre-T0 rehearse copy
+}
+_FILE_WRITERS = {"os.replace", "os.rename", "os.remove", "os.unlink", "os.makedirs", "os.mkdir", "os.link",
+                 "os.symlink", "shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.copytree", "shutil.move",
+                 "shutil.rmtree"}
+
+
+def _rc_write_sites(tree):
+    import ast  # noqa: PLC0415
+    sites = {}
+
+    def visit(node, where):
+        for ch in ast.iter_child_nodes(node):
+            if isinstance(ch, ast.ClassDef):
+                visit(ch, ch.name)
+                continue
+            if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(ch, f"{where}.{ch.name}" if where and not where.startswith("<") else ch.name)
+                continue
+            if isinstance(ch, ast.Call):
+                f = ast.unparse(ch.func)
+                kind = None
+                if f in _FILE_WRITERS or f.endswith((".write_text", ".write_bytes")):
+                    kind = f
+                elif f == "open":
+                    mode = ch.args[1] if len(ch.args) > 1 else next((k.value for k in ch.keywords if k.arg == "mode"),
+                                                                     None)
+                    m = mode.value if isinstance(mode, ast.Constant) else ("?" if mode is not None else "r")
+                    kind = f"open:{m}" if set(m) & set("wax+?") else None
+                elif f == "sqlite3.connect":
+                    a0 = ch.args[0] if ch.args else None
+                    ro = (isinstance(a0, ast.Constant) and a0.value == ":memory:") or (
+                        isinstance(a0, ast.Call) and ast.unparse(a0.func) == "ro_uri")
+                    kind = None if ro else f
+                elif f.endswith("connect_path") and any(k.arg == "write" and not (
+                        isinstance(k.value, ast.Constant) and k.value.value is False) for k in ch.keywords):
+                    kind = "connect_path:write"
+                if kind:
+                    sites.setdefault(where or "<module>", set()).add(kind)
+            visit(ch, where)
+    visit(tree, "")
+    return sites
+
+
+def test_t19_reconcile_is_elsewhere_in_the_statcan_inventory(env):
+    """test_C7 (tests/test_statcan_selfhost_lane.py) lists this tool because a caveat string names statcan and
+    write_json / cmd_copy call os.replace. Its TRUE kind is "elsewhere": it writes catalogue rows (apply, under the
+    catalogue writer lock), its --out files and a pre-T0 plain copy - never statcan's store. NOT "refuses" (apply runs
+    only AFTER T0, though the file asks is_cut_over() many times), NOT "lock" (it never takes statcan_writer)."""
+    import ast  # noqa: PLC0415
+    import ntpath  # noqa: PLC0415
+    tmp, _fake = env
+    lane = open(os.path.join(ROOT, "tests", "test_statcan_selfhost_lane.py"), encoding="utf-8").read()
+    node = next(n for n in ast.parse(lane).body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+                and n.targets[0].id == "STATCAN_REGION_WRITERS")
+    assert ast.literal_eval(node.value)["tools/selfhost/reconcile_catalogue.py"][0] == "elsewhere"
+    src = open(rc.__file__, encoding="utf-8").read()
+    assert "statcan_writer" not in src                                  # not "lock"
+    # the evidence, by behaviour: statcan's store (the E: checkout's clean_full/statcan, the blob store under
+    # econ_live) is refused as --out and as a copy target, before T0 and after it; a plain path is taken (control)
+    store = ntpath.join(cp.LIVE_STORE_ROOT, "data", "clean_full", "statcan", "x.parquet")
+    blobs = str(tmp / "econ_live" / "blobs" / "statcan" / "x.csv")
+    for phase in ("before T0", "after T0"):
+        for p in (store, blobs):
+            with pytest.raises(rc.Refused, match="must be on"):
+                rc.guard_out(p)
+            assert rc.plain_copy_problem(p), (phase, p)
+        assert rc.guard_out(str(tmp / "out")) == str(tmp / "out")
+        assert rc.plain_copy_problem(str(tmp / "copy.db")) is None
+        if phase == "before T0":
+            # not "refuses": the step that writes the build is refused BEFORE T0 and runs after it
+            with pytest.raises(rc.Refused, match="after the CUTOVER flag"):
+                rc.guard_catalogue(None, for_apply=True)
+            set_t0()
+    assert rc.guard_catalogue(None, for_apply=True) == cp.BUILD_PATH
+    # the inventory: every write site, and every write_json call writes under --out (or the plan beside it)
+    tree = ast.parse(src)
+    assert _rc_write_sites(tree) == _RC_WRITE_SITES
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and ast.unparse(n.func) == "write_json":
+            a0 = n.args[0]
+            ok = (isinstance(a0, ast.Name) and a0.id == "plan_path") or (
+                isinstance(a0, ast.Call) and ast.unparse(a0.func) == "os.path.join"
+                and isinstance(a0.args[0], ast.Name) and a0.args[0].id in ("out", "out_dir"))
+            assert ok, ast.unparse(n)
+
+
+def test_t15_apply_refuses_when_the_build_changed_after_the_plan_a_lane_row(env, capsys):
+    """B24 open question (merge-queue review Q3): after S13 the statcan lane writes catalogue rows inside its serve
+    session. An apply of a plan made BEFORE such a write is refused before any write - the build's sha256 is taken
+    again under the writer lock - even when the lane's row is not one the plan writes. A NEW classify then applies,
+    and the lane's value stays (control)."""
+    tmp, fake = env
+    lane_id = "statcan:10100001"
+    extra, reh = _t0_build(tmp, fake, [srow("c1src:1", unit="old"), srow(lane_id), srow("a:1")],
+                           [srow("c1src:1", unit="new"), srow(lane_id), srow("a:1")])
+    _c1(tmp, [("c1src", "unit")])
+
+    def plan(name, snap):
+        out = tmp / name
+        assert rc.main(["classify", "--out", str(out), "--snapshot-dir", str(snap), "--c1",
+                        str(tmp / "c1.tsv"), *extra]) == 0
+        return ["apply", "--out", str(tmp / f"ap_{name}"), "--plan", str(out / "plan.json"), "--plan-sha",
+                open(str(out / "plan.json.sha256")).read().strip(), "--fts-measure", str(reh), "--sample-every", "0.01"]
+
+    def read(col, sid):
+        con = sqlite3.connect(cp.BUILD_PATH)
+        try:
+            return con.execute(f"SELECT {col} FROM series WHERE series_id=?", (sid,)).fetchone()[0]
+        finally:
+            con.close()
+
+    old = plan("cls1", tmp / "snap")
+    with cp.writer_lock():                                   # the lane's serve session writes its own row
+        con = cp.connect_path(cp.BUILD_PATH, write=True)
+        con.execute("UPDATE series SET end_date='2026-10-31' WHERE series_id=?", (lane_id,))
+        con.commit()
+        con.close()
+    capsys.readouterr()
+    with cp.writer_lock():
+        assert rc.main(old) == 2
+    assert "the build changed since the plan was made" in capsys.readouterr().out
+    assert read("unit", "c1src:1") == "old" and read("end_date", lane_id) == "2026-10-31"   # nothing written
+    snapshot(fake, cp.BUILD_PATH, tmp / "snap2")             # a new classify needs a D1 read bound to this build
+    new = plan("cls2", tmp / "snap2")
+    with cp.writer_lock():
+        assert rc.main(new) == 0
+    assert read("unit", "c1src:1") == "new" and read("end_date", lane_id) == "2026-10-31"   # the lane's value kept
+
+
 def test_t19_the_shipped_lists_parse():
     assert rc.load_c1(os.path.join(rc.LISTS_DIR, "c1_columns.tsv")) <= {("sec_edgar", "series", c)
                                                                         for c in ("start_date", "end_date", "title")}
