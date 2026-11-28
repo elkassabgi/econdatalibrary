@@ -85,9 +85,48 @@ def _fake_csv(monkeypatch):
     monkeypatch.delenv("AQUEDUCT_DERIVE_BUDGET_MIN", raising=False)
 
 
-def _heartbeats_alive():
-    return [t for t in threading.enumerate()
-            if getattr(getattr(t, "_target", None), "__name__", "") == "_heartbeat" and t.is_alive()]
+def _heartbeat_threads():
+    """The live threads in the WHOLE PROCESS whose target is a function named `_heartbeat` (derive's heartbeat is
+    the only thread target of that name in this repo). Thread.run() deletes `_target` when the target returns, so
+    a thread counts here only while its target is still running."""
+    return {t for t in threading.enumerate()
+            if getattr(getattr(t, "_target", None), "__name__", "") == "_heartbeat" and t.is_alive()}
+
+
+def _heartbeats_started_since(before, wait_s=5.0):
+    """The heartbeat threads that are NOT in the snapshot `before` and are still alive, after a poll of up to
+    `wait_s` seconds for them to exit.
+
+    WHY A SNAPSHOT AND NOT A COUNT (CI flake, main push run 46194183584 on 65823576f, 2026-11-28: `assert 0 == 1`).
+    derive_and_put SETS its heartbeat's stop event in a `finally` but does not join the thread, and the test before
+    the normal-run test returns without a wait. The only 1 -> 0 the code allows is a heartbeat from an EARLIER test
+    that was told to stop but had not yet exited when `before` was counted, and that exited during the test - most
+    likely the previous test's, delayed by CI load (inferred from the code; not observed in the log). A count can
+    also hide a real leak: an old thread that exits while a new one stays reads 1 == 1. Thread OBJECTS compared
+    with the snapshot see only the threads started after it. The poll lets a stopped heartbeat finish its exit under
+    load; a heartbeat that nobody stopped leaves its loop only when the event is set, so it is still alive at the
+    bound and the test fails."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        new = _heartbeat_threads() - before
+        if not new or time.monotonic() >= deadline:
+            return new
+        time.sleep(0.02)
+
+
+class _SeesHeartbeat(_Blob):
+    """A POSITIVE control for the two heartbeat tests: put_atomic runs while the phase is live and records the
+    heartbeats started since `before`. Without it, a call that started no heartbeat that these helpers can see (a
+    renamed target, a refactor) would pass both tests vacuously."""
+
+    def __init__(self, before, **kw):
+        super().__init__(**kw)
+        self.before, self.seen = before, set()
+
+    def put_atomic(self, key, body, **kw):
+        with self.lock:
+            self.seen |= _heartbeat_threads() - self.before
+        super().put_atomic(key, body, **kw)
 
 
 def test_the_pool_path_ends_at_the_fence_not_behind_a_wedged_put(monkeypatch, alarm):
@@ -158,12 +197,14 @@ def test_after_a_trip_the_queued_ids_do_not_run_in_the_background(monkeypatch, a
 
 def test_the_heartbeat_stops_with_the_phase(monkeypatch, alarm):
     monkeypatch.setenv("AQUEDUCT_DERIVE_WORKERS", "4")
-    before = len(_heartbeats_alive())
+    before = _heartbeat_threads()
+    blob = _SeesHeartbeat(before, wedge={"wedged"})
     alarm(0.5)
     with pytest.raises(orchestrate.UnitTimeout):
-        derive.derive_and_put(["zz:wedged", "zz:b", "zz:c"], _Blob(wedge={"wedged"}), budget_min=0)
-    time.sleep(0.3)
-    assert len(_heartbeats_alive()) == before, "derive's heartbeat outlived the tripped phase"
+        derive.derive_and_put(["zz:wedged", "zz:b", "zz:c"], blob, budget_min=0)
+    assert blob.seen, "no heartbeat was running during the phase - the check below would pass vacuously"
+    left = _heartbeats_started_since(before)
+    assert not left, f"derive's heartbeat outlived the tripped phase: {left}"
 
 
 def test_a_put_that_finished_before_the_fence_is_reported_as_put(monkeypatch, alarm):
@@ -184,10 +225,12 @@ def test_negative_control_without_a_fence_everything_is_derived(monkeypatch):
 
 def test_the_heartbeat_stops_after_a_normal_run_too(monkeypatch):
     monkeypatch.setenv("AQUEDUCT_DERIVE_WORKERS", "4")
-    before = len(_heartbeats_alive())
-    derive.derive_and_put(["zz:a", "zz:b"], _Blob(), budget_min=0)
-    time.sleep(0.3)
-    assert len(_heartbeats_alive()) == before
+    before = _heartbeat_threads()
+    blob = _SeesHeartbeat(before)
+    derive.derive_and_put(["zz:a", "zz:b"], blob, budget_min=0)
+    assert blob.seen, "no heartbeat was running during the run - the check below would pass vacuously"
+    left = _heartbeats_started_since(before)
+    assert not left, f"derive's heartbeat outlived a normal run: {left}"
 
 
 # ---- review R1254: the alarm inside wait(), and the alarm in DuckDB's clothes ----------------------------------------
