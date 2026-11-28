@@ -26,21 +26,39 @@ EXIT_REFUSED = 3
 _CHILD = r"""
 import os, runpy, sys
 seen = []
-WATCH = (".db", ".sqlite", "sources.yaml", "catalog.json", "_provider.json", ".output", "planted_result.json")
+how, target = sys.argv[1], sys.argv[2]
+def _n(p):
+    return os.path.normcase(os.path.abspath(p))
+# What the interpreter itself opens to load the seeder is not the seeder's doing: files under the interpreter's
+# prefixes, the seeder's own .py, the core/ package's __init__.py, compiled caches, and the import system's listing
+# of sys.path entries and of core/. EVERY other open (read or write) and every other directory listing is recorded.
+ROOT = os.getcwd() if how == "module" else os.path.dirname(os.path.dirname(target))
+PREFIXES = tuple({_n(p) + os.sep for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)})
+OWN = {_n(os.path.join(ROOT, *target.split(".")) + ".py") if how == "module" else _n(target),
+       _n(os.path.join(ROOT, "core", "__init__.py"))}
+LISTED_OK = {_n(p or ".") for p in sys.path} | {_n(ROOT), _n(os.path.join(ROOT, "core"))}
+def _ours(p):
+    q = _n(p)
+    return q in OWN or q.startswith(PREFIXES) or q.endswith(".pyc") or (os.sep + "__pycache__" + os.sep) in q
 def hook(event, args):
-    if event == "open" and args:
-        path, mode = str(args[0]), args[1]
+    if event == "open" and args and isinstance(args[0], (str, bytes, os.PathLike)):
+        path, mode = os.fsdecode(args[0]), args[1]
         flags = args[2] if len(args) > 2 else 0
         writing = (isinstance(mode, str) and any(c in mode for c in "wax+")) or \
                   (isinstance(flags, int) and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND))
-        if writing or path.endswith(WATCH):
+        if writing or not _ours(path):
             seen.append("open " + ("write " if writing else "read ") + os.path.basename(path))
+    elif event in ("os.listdir", "os.scandir", "glob.glob", "os.walk"):
+        p = args[0] if args else "."
+        p = os.fsdecode(p) if isinstance(p, (str, bytes, os.PathLike)) else "."
+        if _n(p or ".") not in LISTED_OK and not _ours(p or "."):
+            seen.append(event + " " + os.path.basename(_n(p or ".")))
     elif event == "sqlite3.connect":
         seen.append("sqlite3.connect")
-    elif event in ("os.mkdir", "os.remove", "os.rename", "shutil.rmtree", "os.replace"):
+    elif event in ("os.mkdir", "os.remove", "os.rename", "shutil.rmtree", "os.replace", "os.rmdir", "os.truncate",
+                   "shutil.copyfile", "shutil.move"):
         seen.append(event)
 sys.addaudithook(hook)
-how, target = sys.argv[1], sys.argv[2]
 sys.argv = [target] + sys.argv[3:]
 code = None
 try:
@@ -102,8 +120,13 @@ def test_the_child_hook_can_fail(tmp_path):
     db = tmp_path / "zz_catalog.db"
     seed = tmp_path / "sources.yaml"
     seed.write_text("licenses: {}\n", encoding="utf-8")
-    bad.write_text("import sqlite3, sys\n"
+    other = tmp_path / "registry.yaml"                           # a name no suffix list would think of
+    other.write_text("sources: []\n", encoding="utf-8")
+    (tmp_path / "data_dir").mkdir()
+    bad.write_text("import os, sqlite3, sys\n"
                    f"open({str(seed)!r}, encoding='utf-8').read()\n"
+                   f"open({str(other)!r}, encoding='utf-8').read()\n"
+                   f"os.listdir({str(tmp_path / 'data_dir')!r})\n"
                    f"c = sqlite3.connect({str(db)!r}); c.close()\n"
                    f"open({str(tmp_path / 'side.txt')!r}, 'w').close()\n"
                    "sys.exit(3)\n", encoding="utf-8")
@@ -112,6 +135,8 @@ def test_the_child_hook_can_fail(tmp_path):
     out = r.stdout.splitlines()
     assert out[-1] == "EXIT 3"
     assert "TOUCH open read sources.yaml" in out, out           # a seed file READ before refusing is caught
+    assert "TOUCH open read registry.yaml" in out, out          # ... and ANY other file read
+    assert "TOUCH os.listdir data_dir" in out, out              # a directory listing is caught
     assert "TOUCH sqlite3.connect" in out, out                  # a catalogue connect is caught
     assert "TOUCH open write side.txt" in out, out              # any file written is caught
 
@@ -134,7 +159,16 @@ def test_main_returns_the_refusal_code_and_says_why(rel, capsys):
 
 _WRITE_SQL = ("insert into", "insert or replace into", "insert or ignore into", "delete from", "update ", "replace into",
               "create table", "drop table")
-_FORBIDDEN_IMPORTS = {"sqlite3", "catalog", "core.catalog", "core.catalog_path", "catalog_path", "yaml", "shutil"}
+# An ALLOW-list, not a deny-list: a retired seeder needs nothing beyond these, and any other import (sqlite3, the
+# catalogue library, yaml, pathlib, importlib, subprocess, shutil, ...) is a road back to a write.
+_ALLOWED_IMPORTS = {"__future__", "json", "os", "sys"}
+# method names that write whatever object they are called on (str.replace is NOT here: discover() uses it)
+_WRITE_ATTRS = {"write_text", "write_bytes", "touch", "mkdir", "makedirs", "unlink", "rmdir", "symlink_to",
+                "hardlink_to", "executemany", "execute", "executescript", "commit", "dump", "truncate", "writelines"}
+# os.<name> calls that write, start a process or open a raw descriptor
+_OS_WRITES = {"open", "system", "popen", "link", "symlink", "replace", "rename", "renames", "remove", "unlink",
+              "rmdir", "removedirs", "mkdir", "makedirs", "truncate", "write", "chmod", "utime", "startfile"}
+_DYNAMIC = {"__import__", "exec", "eval", "compile", "importlib.import_module", "getattr"}
 
 
 def _write_path_problems(src: str) -> list[str]:
@@ -151,11 +185,10 @@ def _write_path_problems(src: str) -> list[str]:
         if isinstance(n, ast.Constant) and id(n) in docs:
             continue
         if isinstance(n, ast.Import):
-            bad += [f"import {a.name}" for a in n.names if a.name in _FORBIDDEN_IMPORTS]
+            bad += [f"import {a.name}" for a in n.names if a.name not in _ALLOWED_IMPORTS]
         elif isinstance(n, ast.ImportFrom):
             mod = ("." * n.level) + (n.module or "")
-            if mod in _FORBIDDEN_IMPORTS or any(f"{mod}.{a.name}".lstrip(".") in _FORBIDDEN_IMPORTS or
-                                                a.name in _FORBIDDEN_IMPORTS for a in n.names):
+            if n.level or mod not in _ALLOWED_IMPORTS:
                 bad.append(f"from {mod} import ...")
         elif isinstance(n, ast.Constant) and isinstance(n.value, str):
             low = " ".join(n.value.lower().split())
@@ -164,12 +197,16 @@ def _write_path_problems(src: str) -> list[str]:
                                                                                      or "table" in low)]
         elif isinstance(n, ast.Call):
             f = ast.unparse(n.func)
-            if f in ("os.replace", "os.rename", "os.remove", "os.makedirs", "json.dump") or f.endswith(".executemany") \
-                    or f.endswith(".execute") or f.endswith(".commit"):
+            last = f.rsplit(".", 1)[-1]
+            if last in _WRITE_ATTRS or (f.startswith("os.") and last in _OS_WRITES):
                 bad.append(f"call {f}")
-            if f == "open" and len(n.args) > 1 and isinstance(n.args[1], ast.Constant) \
-                    and any(c in str(n.args[1].value) for c in "wax+"):
-                bad.append("open for write")
+            if f in _DYNAMIC or last in ("import_module", "spec_from_file_location", "run_path", "run_module"):
+                bad.append(f"dynamic {f}")
+            if last == "open" and not f.startswith("os."):
+                mode = n.args[1] if len(n.args) > 1 else next((k.value for k in n.keywords if k.arg == "mode"), None)
+                if mode is not None and not (isinstance(mode, ast.Constant) and isinstance(mode.value, str)
+                                             and not any(c in mode.value for c in "wax+")):
+                    bad.append("open for write (or with a mode that is not a read-only constant)")
     return bad
 
 
@@ -196,8 +233,23 @@ def test_the_write_path_ratchet_can_fail():
                     "rows = 'INSERT OR REPLACE INTO license(license_id) VALUES(?)'\n",
                     "def f(p):\n    open(p, 'w').write('x')\n",
                     "import os\nos.replace('a', 'b')\n",
-                    "import json\njson.dump({}, open('x.json', 'w'))\n"):
+                    "import json\njson.dump({}, open('x.json', 'w'))\n",
+                    "def f(p):\n    open(p, mode='w').close()\n",                 # keyword mode (review F1)
+                    "def f(p, m):\n    open(p, m).close()\n",                        # a mode nobody can read
+                    "import pathlib\n",
+                    "def f(p):\n    p.write_text('x')\n",                            # pathlib-shaped write
+                    "def f(p):\n    p.touch()\n",
+                    "import importlib\n",
+                    "def f():\n    return __import__('sqlite3')\n",                 # dynamic import
+                    "def f(m):\n    return m.import_module('sqlite3')\n",
+                    "def f(s):\n    exec(s)\n",
+                    "import os\nos.open('x', 1)\n",
+                    "import os\nos.system('x')\n",
+                    "from . import catalog\n"):
         assert _write_path_problems(planted), planted
+    # reading stays allowed: discover() opens catalog.json read-only
+    assert _write_path_problems("import json\ndef f(p):\n    return json.load(open(p, encoding='utf-8'))\n") == []
+    assert _write_path_problems("def f(p):\n    return open(p, 'rb').read()\n") == []
     # a docstring may say what the seeder used to run; the same words as a plain string are a write path
     assert _write_path_problems('"""retired: it ran `DELETE FROM license` once"""\nimport sys\n') == []
     assert _write_path_problems('import sys\nQ = "DELETE FROM license"\n')

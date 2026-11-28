@@ -8,8 +8,9 @@ every row written since. "Never run" holds for good, not only until T0.
 
 What is left: main() refuses with a clear message and a non-zero exit, and it touches nothing first - no file,
 no catalogue, no sidecar. The seeding table is gone; licence rows change only through a reviewed tool that
-names the rows it writes. discover() is kept because it only READS (catalog/catalog.json and
-configs/sources.yaml) and tests/test_public_text_guard.py pins one of its rules; nothing calls it at run time.
+names the rows it writes. discover() is kept because it only READS - it lists data/clean_full/, reads
+catalog/catalog.json and merges a parsed sources.yaml mapping that its caller passes in - and
+tests/test_public_text_guard.py pins one of its rules; nothing calls it at run time.
 
 Run: python core/build_registry.py   ->  refused, exit status 3.
 """
@@ -19,7 +20,6 @@ import json, os, sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CLEAN = os.path.join(ROOT, "data", "clean_full")
 CATJSON = os.path.join(ROOT, "catalog", "catalog.json")
-SRCYAML = os.path.join(ROOT, "configs", "sources.yaml")
 
 EXIT_REFUSED = 3
 REFUSAL = (
