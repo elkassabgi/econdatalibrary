@@ -1868,6 +1868,11 @@ STATCAN_REGION_WRITERS = {
     "updater/strategies/fetchers/istat.py": ("elsewhere", "istat's store"),
     "updater/strategies/fetchers/noaa.py": ("elsewhere", "noaa's store"),
     "tools/delist_source_rows.py": ("elsewhere", "catalogue and D1 rows only; touches no stored object (its header)"),
+    "tools/selfhost/reconcile_catalogue.py": ("elsewhere", "catalogue rows only, inside write_session() for the whole "
+                                              "apply (S11, after T0: so not 'refuses'); else its --out files and a "
+                                              "pre-T0 plain F: copy; never statcan's store (pinned by tests/"
+                                              "test_reconcile_catalogue.py::test_t19_reconcile_is_elsewhere_in_the_"
+                                              "statcan_inventory)"),
     "tools/retire_source.py": ("reserved", "owner-reserved archive-first retirement"),
 }
 _WRITES = re.compile(r"\b(merge_and_write|merge_and_write_bounded|write_table_atomic|commit_local_file|"
