@@ -8,6 +8,8 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -872,23 +874,38 @@ def test_n1_a_failed_check_is_never_reported_as_nothing_to_rename(env):
     assert rows(tgt, "SELECT * FROM license ORDER BY 1") == before
 
 
-def test_n2_a_renamed_row_that_still_carries_a_member_is_fail_not_partial(env):
-    """Re-review N2: PARTIAL only when every class row left is one the run did NOT try to rename. A class row whose
-    URL carries a member is renamed in id and name, but its url is never changed (R908 rule 3): the NEW row still
-    carries the member, so the DONE-WHEN fails for a row the run did rename -> FAIL, not PARTIAL."""
-    lic = [r if r[0] != "qqfakegate_alpha-terms" else r[:6] + ("https://qqfakegate_alpha.example.org/terms",)
-           for r in LIC]
+def test_n2_p4_a_row_whose_url_carries_a_member_gets_no_proposal(env):
+    """Re-review N2 + P4: the url is never changed (R908 rule 3), so a renamed copy would keep the member and its
+    apply could only FAIL. Now the row gets NO proposal (HELD: the owner's licence decision) and the other row is
+    renamed (PARTIAL). A file that still proposes it (an older tool, a hand edit with its own approval) is refused
+    by the apply's value recheck before any write. A KEPT member in the url is a served value: not held (R908 rule 2)."""
+    url = "https://qqfakegate_alpha.example.org/terms"
+    lic = [r if r[0] != "qqfakegate_alpha-terms" else r[:6] + (url,) for r in LIC]
     os.remove(env["db"])
     make_db(env["db"], lic=lic)
     _rc, _o, path, sha = do_list(env)
-    x = next(e for e in entries(path) if e["source"] == "hostedx")
-    assert x["mode"] == "new" and "the url carries a member" in " ".join(x["notes"])
+    data = R.parse(open(path, encoding="utf-8").read())
+    x = next(e for e in data["entries"] if e["source"] == "hostedx")
+    assert x["mode"] is None and "the url carries a member and is never changed" in " ".join(x["notes"])
     tgt = str(env["proof"] / "target.db")
     make_db(tgt, lic=lic)
     rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
-    assert rc == R.FAIL and "APPLY FAIL" in out and "FAIL  DONE-WHEN local" in out and not leaks(out)
-    assert "APPLY PARTIAL" not in out
-    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='hostedx-attrib-sa'") == [(1,)]
+    assert rc == R.PARTIAL and "APPLY PARTIAL" in out and not leaks(out)
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
+    x["mode"], x["new_id"], x["new_name"] = ("new", "hostedx-attrib-sa",
+                                             "Creative Commons Attribution-ShareAlike 4.0 International")
+    p, sha2 = write_private(env, data)
+    tgt2 = str(env["proof"] / "target2.db")
+    make_db(tgt2, lic=lic)
+    before = rows(tgt2, "SELECT * FROM license ORDER BY 1")
+    rc2, out2 = run(["--apply", "--file", p, "--approve", approve(sha2), "--db", tgt2])
+    assert rc2 == R.ERR and "value check" in out2 and rows(tgt2, "SELECT * FROM license ORDER BY 1") == before
+    kept = [r if r[0] != "qqfakegate_alpha-terms" else r[:6] + ("https://qqfakekept_c.example.org/terms",)
+            for r in LIC]
+    os.remove(env["db"])
+    make_db(env["db"], lic=kept)
+    _rc3, _o3, path3, _s3 = do_list(env)
+    assert next(e for e in entries(path3) if e["source"] == "hostedx")["mode"] == "new"
 
 
 def test_n3_dispose_removes_every_private_list_and_names_never_collide(env):
@@ -900,7 +917,7 @@ def test_n3_dispose_removes_every_private_list_and_names_never_collide(env):
     assert rc1 == rc2 == 0 and p1 and p2 and p1 != p2
     assert flag + "NO" in out1 and flag + "YES" in out2 and not leaks(out2)
     rc, out = run(["--dispose", "--file", p2, "--approve", approve(s2)])
-    assert rc == 0 and "DISPOSE PASS" in out and "PASS  no other private rename list is left" in out
+    assert rc == 0 and "DISPOSE PASS" in out and "PASS  no OLDER private rename list is left" in out
     assert not [n for n in os.listdir(env["priv"]) if n.startswith(R.LIST_PREFIX)]
 
 
@@ -966,3 +983,298 @@ def test_n6_a_json_string_inside_a_page_is_decoded(env):
     assert dict(R.http_receipt(data, env["db"], False, getter=lambda u: hub))[DONE_LIVE] is False
     plain = b"<html><p>nothing old here</p></html>"
     assert dict(R.http_receipt(data, env["db"], False, getter=lambda u: plain))[DONE_LIVE] is True
+
+
+# ------------------------------------------------------------------ the stage-4 re-review's findings (P1-P7)
+# P1: the exit code a REAL process gives. The driver re-applies the env fixture's patches in a child process (fake
+# members only) and injects one fault; the test reads the process's own exit status, not main()'s return value.
+DRIVER = r'''
+import json, os, sqlite3, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+sys.path.insert(0, cfg["root"])
+from core import catalog_path as cp
+from core import cutover
+from tools.selfhost import r888_licence_rename as R
+from tools.selfhost import r888_licence_sweep as T
+FAKE, KEPT = set(cfg["fake"]), set(cfg["kept"])
+R.PRIVATE_DIR, R.PROOF_ROOTS, R.READ_COPIES = cfg["priv"], (cfg["proof"],), ()
+T.LIVE_AREAS = (cfg["econ_live"],)
+cp.LIVE_STORE_ROOT = cfg["live"]
+cp.BUILD_PATH = cp.CHECKOUT_PATH = os.path.join(cfg["live"], "data", "build.db")
+cp.LOCK_PATH = os.path.join(cfg["econ_live"], "state", "writer.lock")
+cutover.FLAG_PATH = cfg["flag"]
+cand, edit = T.Gate(FAKE | KEPT), T.Gate(FAKE)
+R.edit_gates = lambda hosted: (T.Gate(FAKE | KEPT), cand, edit, set(KEPT))
+R.tool_shas = lambda: {"b35": "5" * 40, "b32": "3" * 40}
+R.inputs_clean = lambda: True
+R.code_paths = lambda ids: {i: [] for i in ids}
+R.code_known_ids = lambda: {"cc-by-4.0", "srcone-attrib-sa"}
+R.backblaze_excludes_private = lambda: False
+T.head_sha = lambda: "0" * 40
+os.environ.pop("CLOUDFLARE_API_TOKEN", None)
+fault = cfg["fault"]
+if fault == "locked":                       # the planning read, before any write
+    def locked(_con):
+        raise sqlite3.OperationalError("database is locked near qqfakegate_alpha-terms")
+    R.local_side = locked
+elif fault == "after_commit":               # just after the local COMMIT, outside every inner catch
+    real_say = R.say
+    def say(text):
+        real_say(text)
+        if text.startswith("local transaction committed"):
+            raise OSError("disk gone near qqfakegate_alpha-terms")
+    R.say = say
+elif fault in ("ctrl_c", "ctrl_c_twice"):   # Ctrl-C inside the transaction, after its first writes
+    n = {"k": 0}
+    real_exp = R._expected_row
+    def expected(*a):
+        n["k"] += 1
+        if n["k"] == 2:
+            raise KeyboardInterrupt
+        return real_exp(*a)
+    R._expected_row = expected
+    if fault == "ctrl_c_twice":             # a second Ctrl-C inside the ROLLBACK, and no close(): a hot journal
+        real_connect = cp.connect_path
+        held = []
+        class Con:
+            def __init__(self, con):
+                self.__dict__["con"] = con
+            def execute(self, sql, params=()):
+                if sql == "ROLLBACK":
+                    raise KeyboardInterrupt
+                return self.con.execute(sql, params)
+            def close(self):
+                held.append(self.con)
+            def __getattr__(self, k):
+                return getattr(self.con, k)
+            def __setattr__(self, k, v):
+                setattr(self.con, k, v)
+        cp.connect_path = lambda p, **kw: Con(real_connect(p, **kw)) if kw.get("write") else real_connect(p, **kw)
+sys.exit(R.main(cfg["argv"]))
+'''
+
+
+def run_child(e, argv, fault):
+    cfg = {"root": ROOT, "fake": sorted(FAKE), "kept": sorted(KEPT), "priv": str(e["priv"]),
+           "proof": str(e["proof"]), "econ_live": str(e["tmp"] / "econ_live"), "live": str(e["live"]),
+           "flag": str(e["tmp"] / "CUTOVER"), "fault": fault, "argv": argv}
+    drv, cf = e["tmp"] / "b35_driver.py", e["tmp"] / "b35_driver.json"
+    drv.write_text(DRIVER, encoding="utf-8")
+    cf.write_text(json.dumps(cfg), encoding="utf-8")
+    envv = {k: v for k, v in os.environ.items() if k != "CLOUDFLARE_API_TOKEN"}
+    envv["PYTHONDONTWRITEBYTECODE"] = "1"
+    r = subprocess.run([sys.executable, str(drv), str(cf)], cwd=ROOT, capture_output=True, timeout=300, env=envv)
+    return r.returncode, r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
+
+
+@pytest.mark.parametrize("fault, want, changed", [("locked", R.ERR, False), ("ctrl_c", R.ERR, False),
+                                                  ("after_commit", R.FAIL, True), ("ctrl_c_twice", R.FAIL, False)])
+def test_p1_every_stop_gets_the_exit_code_of_what_it_changed(env, fault, want, changed):
+    """Re-review P1 (its rv13) and stage-5 plan review 2, in a real process: an error before any write, or a Ctrl-C
+    inside the transaction (rolled back), is exit 2 with "Nothing was changed"; an error just after the COMMIT is exit
+    1 with "COMMITTED"; a second Ctrl-C inside the ROLLBACK (a hot -journal left) is exit 1 naming B32 --recover -
+    the rows are still unchanged (SQLite rolls the journal back on the next open)."""
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    before = rows(tgt, "SELECT * FROM license ORDER BY 1")
+    code, out = run_child(env, ["--apply", "--file", path, "--approve", approve(sha), "--db", tgt], fault)
+    assert code == want, (code, out[-2000:])
+    assert not leaks(out) and "Traceback" not in out
+    if want == R.ERR:
+        assert "Nothing was changed" in out and "COMMITTED" not in out
+    if changed:
+        assert "APPLY FAIL: the run stopped" in out and "The local half is COMMITTED" in out
+        assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(0,)]
+    else:
+        assert rows(tgt, "SELECT * FROM license ORDER BY 1") == before
+    if fault == "ctrl_c_twice":
+        assert "B32 --recover" in out and "Nothing was changed" not in out
+    if fault == "ctrl_c":
+        assert not os.path.exists(tgt + "-journal")
+
+
+def test_p1_a_refusal_after_a_change_is_fail_not_refused(env, monkeypatch):
+    """Re-review P1: a Refused that reaches main() after the run's first change is FAIL (exit 1), never exit 2."""
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    real = R.apply_local
+
+    def then_refuse(*a, **k):
+        real(*a, **k)
+        raise R.Refused("a refusal after the commit")
+    monkeypatch.setattr(R, "apply_local", then_refuse)
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == R.FAIL and "The local half is COMMITTED" in out and "\nREFUSED" not in "\n" + out
+
+
+def test_p2_a_listed_row_whose_source_was_withdrawn_is_not_a_fail(env):
+    """Re-review P2 (its rv8): between the list and S4d one listed row's source is withdrawn (item 16 / B31) and B32's
+    step (1) deletes the then unreferenced licence row. Its exposure is gone: the apply renames the other row and
+    passes; the receipt agrees. test_n1 keeps the FAIL when the source still has rows."""
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    c = sqlite3.connect(tgt)
+    c.execute("DELETE FROM series WHERE source_id = 'hostedx'")
+    c.execute("DELETE FROM source WHERE source_id = 'hostedx'")
+    c.execute("DELETE FROM license WHERE license_id = 'qqfakegate_alpha-terms'")
+    c.commit()
+    c.close()
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == R.OK and "APPLY PASS" in out and not leaks(out)
+    assert "withdrawn since the list; skipped here, and a row with no source left is held on every side " \
+           "(re-review P2): YES" in out
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='examplepub-attrib-sa'") == [(1,)]
+    rc2, out2 = run(["--receipt", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc2 == R.OK and "RECEIPT PASS" in out2
+
+
+def test_p2_a_withdrawn_source_whose_prefix_still_references_the_row_is_held_not_gone(env):
+    """Stage-5 plan review 4: the source row and its series are gone, but a series under its prefix with a NULL
+    source_id still references the old row. That is not "gone": it is a reference the file does not list - held (M1),
+    and the gone line says NO."""
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    c = sqlite3.connect(tgt)
+    c.execute("DELETE FROM series WHERE source_id = 'hostedx'")
+    c.execute("DELETE FROM source WHERE source_id = 'hostedx'")
+    c.execute("INSERT INTO series VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", _ser("hostedx:zz", None, "qqfakegate_alpha-terms"))
+    c.commit()
+    c.close()
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == R.PARTIAL and not leaks(out)
+    assert "a referencing source the file does not list (old row kept on every side): YES" in out
+    assert "(re-review P2): NO" in out
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
+
+
+def test_p2_a_withdrawal_that_reached_one_side_only_refuses_unless_item_16_says_so(env, d1):
+    """Stage-5 plan review 5: the source is withdrawn locally but still has rows on D1. Under item 16 = 'delete before
+    T0' that means B31 did not reach D1 - the apply refuses before any write, the receipt FAILs. With
+    --withdrawals-local-only ('leave D1 frozen') the row is held on every side and the rest is renamed: PARTIAL."""
+    fake, f1, _f2 = d1
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    tgt = proof_copy(env)
+    c = sqlite3.connect(tgt)
+    c.execute("DELETE FROM series WHERE source_id = 'hostedx'")
+    c.execute("DELETE FROM source WHERE source_id = 'hostedx'")
+    c.execute("DELETE FROM license WHERE license_id = 'qqfakegate_alpha-terms'")
+    c.commit()
+    c.close()
+    before_l, before_d = rows(tgt, "SELECT * FROM license ORDER BY 1"), rows(f1, "SELECT * FROM license ORDER BY 1")
+    n = len(fake.sql)
+    argv = ["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"]
+    rc, out = run(argv)
+    assert rc == R.ERR and "--withdrawals-local-only" in out and not leaks(out)
+    assert not any(s.startswith(("UPDATE", "INSERT", "DELETE")) for s in fake.sql[n:])
+    assert rows(tgt, "SELECT * FROM license ORDER BY 1") == before_l and rows(f1, "SELECT * FROM license ORDER BY 1") == before_d
+    rc2, out2 = run(argv + ["--withdrawals-local-only"])
+    assert rc2 == R.PARTIAL and not leaks(out2)
+    assert rows(f1, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
+    assert rows(f1, "SELECT COUNT(*) FROM license WHERE license_id='examplepub-attrib-sa'") == [(1,)]
+    rec = ["--receipt", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"]
+    assert run(rec)[0] == R.FAIL
+    assert run(rec + ["--withdrawals-local-only"])[0] == R.PARTIAL
+
+
+def test_p3_a_receipt_reads_every_side_the_file_names(env, d1):
+    """Re-review P3 (its rv9): the apply held a row because of a D1-only source and ended PARTIAL; a receipt that
+    does not read D1 is refused (it cannot see that hold), and --http needs --db."""
+    _fake, f1, _f2 = d1
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    c = sqlite3.connect(f1)
+    c.execute("INSERT INTO series VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", _ser("newsrc:1", "newsrc", "qqfakegate_alpha-terms"))
+    c.commit()
+    c.close()
+    tgt = proof_copy(env)
+    assert run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])[0] == R.PARTIAL
+    rc, out = run(["--receipt", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == R.ERR and "--receipt needs --d1" in out
+    rc2, out2 = run(["--receipt", "--file", path, "--approve", approve(sha), "--http"])
+    assert rc2 == R.ERR and "--receipt needs --db" in out2
+    rc3, out3 = run(["--receipt", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
+    assert rc3 == R.PARTIAL and "RECEIPT PARTIAL" in out3 and not leaks(out3)
+
+
+@pytest.mark.parametrize("label", ["UK Open Government Licence v3.0",
+                                   "Norwegian Licence for Open Government Data (NLOD) 2.0",
+                                   "U.S. Government Work (public domain)"])
+def test_p5_gen_sites_canonical_labels_are_licence_words(label):
+    """Re-review P5 (its rv12): gen_site's own labels for OGL, NLOD and US public domain; a publisher word still fails."""
+    assert R.licence_words_only(label) and not R.licence_words_only("Examplepub " + label)
+
+
+def test_p6_an_escaped_id_after_a_stray_quote_is_still_decoded():
+    """Re-review P6 (its rv11): one unbalanced quote earlier in the page no longer shifts the literal pairing."""
+    lit = b'<script>const IDX=[{"license":"qqfakeg\\u0061te_alpha-terms"}];</script>'
+    assert R._shows_id(R.body_text(b"<p>a b</p>" + lit), "qqfakegate_alpha-terms")              # the control
+    assert R._shows_id(R.body_text(b'<p>a 5" b</p>' + lit), "qqfakegate_alpha-terms")
+    assert R._shows_id(R.body_text(b'<p>"a" 5" "b"</p>' + lit), "qqfakegate_alpha-terms")
+
+
+def test_p7_dispose_keeps_a_newer_list_and_never_deletes_a_foreign_file(env):
+    """Re-review P7 and stage-5 plan review 9: --dispose of the OLDER list keeps the NEWER one (it waits for its own
+    approval) and says so; an older list of another format (the B35 header, a name stamp) is deleted; a
+    rename_list_* file that is not a B35 list is never deleted and FAILs with what to do."""
+    _rc, _o, p1, s1 = do_list(env)
+    _rc, _o, p2, _s2 = do_list(env)
+    old_fmt = env["priv"] / "rename_list_20200101T000000Z_abcdef.txt"
+    old_fmt.write_text(R.HEADER.split("\n", 1)[0] + "\nan older format\n", encoding="utf-8")
+    rc, out = run(["--dispose", "--file", p1, "--approve", approve(s1)])
+    assert rc == 0 and "DISPOSE PASS" in out and not leaks(out)
+    assert "a NEWER rename list (written after the approved one, not approved) was kept for its own approval and " \
+           "--dispose: YES" in out
+    assert not os.path.exists(p1) and os.path.exists(p2) and not old_fmt.exists()
+    foreign = env["priv"] / "rename_list_notes.txt"
+    foreign.write_text("not a list", encoding="utf-8")
+    _rc, _o, p3, s3 = do_list(env)
+    rc2, out2 = run(["--dispose", "--file", p3, "--approve", approve(s3)])
+    assert rc2 == R.FAIL and "the owner checks it, then removes it by hand" in out2 and foreign.exists()
+    assert not os.path.exists(p3) and not os.path.exists(p2)          # p2 is older than p3: deleted
+
+
+def test_m10_a_d1_collision_at_the_insert_is_caught_by_the_read_back(env, d1, monkeypatch):
+    """Mutant m10: a colliding new row appears on D1 between the planning read and the INSERT OR IGNORE (a race the
+    pre-write recheck cannot see). The read-back refuses: FAIL after the local commit, saying so."""
+    fake, f1, _f2 = d1
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    done = []
+
+    def racing(database, sql, params=None, *, timeout=120):
+        if sql.startswith("INSERT OR IGNORE") and not done:
+            done.append(1)
+            c = sqlite3.connect(f1)
+            c.execute("INSERT INTO license VALUES (?,?,?,?,?,?,?)", (params[0], "zz other", 1, 1, 1, 0, SA_URL))
+            c.commit()
+            c.close()
+        return fake(database, sql, params, timeout=timeout)
+    monkeypatch.setattr(d1_remote, "query", racing)
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", proof_copy(env), "--d1"])
+    assert rc == R.FAIL and "does not read back as expected" in out and "The local half is COMMITTED" in out
+    assert not leaks(out)
+    assert rows(f1, "SELECT COUNT(*) FROM series WHERE license_id='qqfakegate_alpha-terms'") == [(7,)]
+
+
+def test_m45_a_local_receipt_failure_after_the_commit_is_fail_and_says_so(env, monkeypatch):
+    """Mutant m45: the local receipt raises after the COMMIT -> the INNER catch makes it a FAIL line that says the
+    local half is committed (not main()'s backstop)."""
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+
+    def broken(*a, **k):
+        raise OSError("disk gone near qqfakegate_alpha-terms")
+    monkeypatch.setattr(R, "local_receipt", broken)
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == R.FAIL and "the local receipt after the commit stopped (OSError" in out
+    assert "The local half is COMMITTED" in out and "APPLY FAIL: the run stopped" not in out and not leaks(out)
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(0,)]
+
+
+def test_m52_a_receipt_with_nothing_renamed_is_nothing_to_rename(env, monkeypatch):
+    """Mutant m52: no listed row carries an edit member any more and nothing was applied - the receipt is
+    NOTHING-TO-RENAME (exit 3), never PASS."""
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    monkeypatch.setattr(R, "edit_gates", lambda hosted: (T.Gate(FAKE | KEPT), T.Gate(FAKE | KEPT),
+                                                         T.Gate({"qqnotamember"}), set(KEPT)))
+    rc, out = run(["--receipt", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == R.NOTHING and "RECEIPT NOTHING-TO-RENAME" in out and "RECEIPT PASS" not in out
