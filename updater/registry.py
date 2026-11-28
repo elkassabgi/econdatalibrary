@@ -11,10 +11,12 @@ source with no runnable adapter is a RUN FAILURE in the orchestrator, not a skip
 """
 from __future__ import annotations
 import os
+import re
 
 import yaml
 
 from . import config
+from .calendars import BUSINESS_CALENDARS, daily_data_clock
 from .strategies.base import Unit
 
 VALID_STRATEGIES = {
@@ -139,6 +141,25 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             # remedy on a flow-grain source writes 0 objects and leaves the debt standing).
             problems.append(f"{sid}: csv_grain must be one of {sorted(CSV_GRAINS)}, "
                             f"got {e.get('csv_grain')!r}")
+        if "business_calendar" in e:
+            # business_calendar: <name> declares the publisher's calendar; calendars.closed_test(name) then decides
+            # which days health._business_age_days leaves out of the source's daily data clock (updater/calendars.py:
+            # us_federal_reserve also leaves out its holidays - 2026-11-27, ofr read RED-DATA on Thanksgiving's next
+            # day holding OFR's own newest obs; every_day leaves out nothing, not even Saturday and Sunday -
+            # 2026-11-28, defillama). A declaration moves the verdict in EITHER direction, so it is narrow: a known
+            # name only (a typo must not read as weekends-only while the registry claims a calendar; the fallback is
+            # stricter for one name and more lenient for the other, so this refusal is the guard), and only on an
+            # entry whose DATA clock is daily (calendars.daily_data_clock: data_cadence if declared, else cadence) -
+            # the one clock aged with a closed-day rule, so on any other the declaration would be read by nothing
+            # (R202). dst (cadence daily, data_cadence monthly) has a monthly clock and may not declare one.
+            bc = e.get("business_calendar")
+            if not isinstance(bc, str) or bc not in BUSINESS_CALENDARS:
+                problems.append(f"{sid}: business_calendar must be one of {sorted(BUSINESS_CALENDARS)}, "
+                                f"got {bc!r}")
+            if not daily_data_clock(e):
+                problems.append(f"{sid}: business_calendar is read only for a daily data clock (data_cadence, "
+                                f"else cadence, daily), got cadence {e.get('cadence')!r} and data_cadence "
+                                f"{e.get('data_cadence')!r}")
         if "csv_merge_served" in e and not isinstance(e.get("csv_merge_served"), bool):
             # csv_merge_served: true merges each CSV upload with the served object (R1136). A typo
             # like "yes" must not silently switch it off - the derive reads `is True`.
@@ -221,6 +242,18 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             # second writer back on the served objects.
             problems.append(f"{sid}: served_by must be one of {sorted(SERVED_BY)}, "
                             f"got {e.get('served_by')!r}")
+        if "lane_post_t0" in e:
+            # `lane_post_t0: jobs/<module>.py` names the lane that serves a `served_by: lane` source AFTER T0 (statcan:
+            # jobs/statcan_selfhost_lane.py, T0 item B3). The SHAPE only: one problem here refuses every source (R347),
+            # so a fact about one job file must not gate the fleet - that the file exists and is post-T0 ready is
+            # t0_ready's statcan-lane check, and tests/test_statcan_selfhost_lane.py (design review C9).
+            lp = e.get("lane_post_t0")
+            if e.get("served_by") != "lane":
+                problems.append(f"{sid}: lane_post_t0 needs served_by: lane")
+            if not isinstance(lp, str) or not re.fullmatch(r"jobs/[a-z0-9_]+\.py", lp):
+                problems.append(f"{sid}: lane_post_t0 must be a 'jobs/<name>.py' path, got {lp!r}")
+            elif lp == "jobs/statcan_lane.py":
+                problems.append(f"{sid}: lane_post_t0 is the PRE-T0 lane jobs/statcan_lane.py, which refuses after T0")
         if "rotating" in e:
             # `rotating: true` declares a budget ROTATOR whose passes end `partial` by design and so never
             # stamp a success (R231): the public "late" rule (core/freshness_vocab.py) judges it on its
