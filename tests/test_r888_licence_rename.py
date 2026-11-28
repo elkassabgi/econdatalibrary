@@ -395,7 +395,8 @@ def test_apply_holds_a_row_with_an_unlisted_referencing_source(env):
     c.commit()
     c.close()
     rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
-    assert rc == 1 and "APPLY FAIL" in out                         # the done-when is not met: the old row stays
+    # the done-when is not met (the old row stays) ONLY for the row the run held: PARTIAL, not FAIL (re-review N2)
+    assert rc == R.PARTIAL and "APPLY PARTIAL" in out
     assert "a referencing source the file does not list (old row kept on every side): YES" in out
     assert "FAIL  DONE-WHEN local" in out
     assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
@@ -508,7 +509,8 @@ def test_d1_first_chunk_over_its_bound_stops_everything_else(env, d1, monkeypatc
     _rc, _o, path, sha = do_list(env, ["--d1"])
     fake.big_first_chunk = True
     rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", proof_copy(env), "--d1"])
-    assert rc == 2 and "R492" in out
+    # the local half had committed: FAIL that says so, not REFUSED (re-review N4)
+    assert rc == R.FAIL and "R492" in out and "The local half is COMMITTED" in out and not leaks(out)
     assert rows(f1, "SELECT COUNT(*) FROM series WHERE license_id='hostedx-attrib-sa'") == [(3,)]  # one chunk only
 
 
@@ -529,10 +531,14 @@ def test_d1_needs_the_token_and_refuses_after_the_flag(env, d1, monkeypatch):
 
 
 # ------------------------------------------------------------------------------- receipt, site, dispose, output
+DONE_LIVE = "DONE-WHEN live: no served body or site page shows an old id or old name of the list (HELD rows included)"
+
+
 def test_http_receipt_classifies_bodies_in_process(env):
     _rc, _o, path, sha = do_list(env)
     data = R.parse(open(path, encoding="utf-8").read())
-    key = "live: no served body or site page shows an old id or old name of the list (HELD rows included)"
+    key = DONE_LIVE
+    core = "live: no served body or site page shows an old id or old name of an entry the apply renamed"
     stale = b'{"license_id": "qqfakegate_alpha-terms"}'
     fresh = b'{"license": "hostedx-attrib-sa", "l2": "examplepub-attrib-sa"}'
     json_escaped = b'{"name": "qqfakegate\\u005falpha CC-BY-SA-4.0 terms", "l": "hostedx-attrib-sa"}'   # L2
@@ -541,6 +547,10 @@ def test_http_receipt_classifies_bodies_in_process(env):
     new = R.http_receipt(data, env["db"], False, getter=lambda u: fresh)
     cut = R.http_receipt(data, env["db"], True, getter=lambda u: None)
     assert dict(old)[key] is False and dict(new)[key] is True
+    assert dict(old)[core] is False and dict(new)[core] is True        # every class row has a proposal here
+    held = R.http_receipt(data, env["db"], False, getter=lambda u: stale,
+                          exclude={"qqfakegate_alpha-terms"})            # held this run: DONE-WHEN only (N2)
+    assert dict(held)[core] is True and dict(held)[key] is False
     assert dict(new)["live: every renamed source's page shows its new licence"] is True
     assert dict(cut)["live: every read could be measured (HTTP 200)"] is False
     for body in (json_escaped, html_escaped):
@@ -615,7 +625,8 @@ def test_h1_an_all_held_list_is_nothing_to_rename_and_never_pass(env, monkeypatc
     --site-regen end NOTHING-TO-RENAME (exit 3), never PASS, and change nothing."""
     monkeypatch.setattr(R, "code_known_ids", lambda: {"hostedx-attrib-sa", "examplepub-attrib-sa"})
     rc, out, path, _s = do_list(env)
-    assert rc == R.NOTHING and path is None and "LIST NOTHING-TO-RENAME" in out and "PASS" not in out
+    # "LIST PASS", not "PASS": the B32 matcher self-test prints its own PASS lines (CI run 46182611577)
+    assert rc == R.NOTHING and path is None and "LIST NOTHING-TO-RENAME" in out and "LIST PASS" not in out
     assert not os.path.exists(env["priv"]) and not leaks(out)
     monkeypatch.setattr(R, "code_known_ids", lambda: {"cc-by-4.0"})
     _rc, _o, good, _s2 = do_list(env)
@@ -645,17 +656,19 @@ def test_h1_an_apply_that_renames_nothing_is_nothing_to_rename(env, monkeypatch)
 
 def test_h1_the_done_when_fails_while_a_held_row_remains(env):
     """H1: with one row HELD by the rule (BASE fixture) the other row is renamed, and the DONE-WHEN check FAILS on
-    the apply and on the receipt - the HELD row still references a member-carrying licence."""
+    the apply and on the receipt - the HELD row still references a member-carrying licence. Re-review N2: that is
+    PARTIAL (exit 4), not FAIL, because the only class row left is one the run did not try to rename."""
     base_db(env["db"])
     _rc, _o, path, sha = do_list(env)
     tgt = str(env["proof"] / "target.db")
     base_db(tgt)
     rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
-    assert rc == 1 and "APPLY FAIL" in out and "FAIL  DONE-WHEN local" in out
+    assert rc == R.PARTIAL and "APPLY PARTIAL" in out and "FAIL  DONE-WHEN local" in out and not leaks(out)
+    assert "APPLY PASS" not in out and "APPLY FAIL" not in out
     assert "the file has rows HELD by the rule (no proposal; owner item 40): YES" in out
     assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='hostedx-attrib-sa'") == [(1,)]
     rc2, out2 = run(["--receipt", "--file", path, "--approve", approve(sha), "--db", tgt])
-    assert rc2 == 1 and "RECEIPT FAIL" in out2 and "FAIL  DONE-WHEN local" in out2
+    assert rc2 == R.PARTIAL and "RECEIPT PARTIAL" in out2 and "FAIL  DONE-WHEN local" in out2
 
 
 def test_h1_a_receipt_with_no_side_is_refused(env):
@@ -694,7 +707,8 @@ def test_m4_a_repoint_after_the_old_row_was_tightened_is_held(env):
     rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
     served = rows(tgt, "SELECT l.no_modify FROM source s JOIN license l ON l.license_id = s.license_id "
                        "WHERE s.source_id = 'hostedx'")
-    assert served == [(1,)] and rc == 1 and "changed since the list (held on every side, code review M4): YES" in out
+    assert served == [(1,)] and "changed since the list (held on every side, code review M4): YES" in out
+    assert rc == R.PARTIAL                       # the other row is renamed; only the held one is left (N2)
 
 
 def test_m2_a_row_held_on_d1_is_held_locally_too(env, d1, monkeypatch):
@@ -708,7 +722,7 @@ def test_m2_a_row_held_on_d1_is_held_locally_too(env, d1, monkeypatch):
     c.close()
     tgt = proof_copy(env)
     rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
-    assert rc == 1 and not leaks(out)
+    assert rc == R.PARTIAL and not leaks(out)               # only the row held on every side is left (N2)
     for db in (tgt, f1):
         assert rows(db, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
         assert rows(db, "SELECT COUNT(*) FROM license WHERE license_id='hostedx-attrib-sa'") == [(0,)]
@@ -818,3 +832,137 @@ def test_m15_apply_d1_after_the_flag_is_refused_before_any_write(env, d1):
     n = len(fake.sql)
     rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
     assert rc == 2 and "CUTOVER" in out and fake.sql[n:] == [] and rows(tgt, "SELECT * FROM license ORDER BY 1") == before
+
+
+# ------------------------------------------------------------------ the stage-3 re-review's findings (N1-N6)
+@pytest.mark.parametrize("core, done, renamed, explained, want", [
+    (False, True, False, True, R.FAIL), (False, False, False, True, R.FAIL), (False, True, True, True, R.FAIL),
+    (True, False, False, True, R.NOTHING), (True, True, False, True, R.NOTHING), (True, False, False, False, R.NOTHING),
+    (True, True, True, False, R.OK), (True, False, True, True, R.PARTIAL), (True, False, True, False, R.FAIL)])
+def test_n1_n2_the_verdict_table(core, done, renamed, explained, want, capsys):
+    """Re-review N1 and N2, _finish alone: a failed core check is FAIL whatever else is true; NOTHING-TO-RENAME
+    only when every core check passed; PARTIAL only when a rename is in place and the class rows left are explained."""
+    checks = [("local: a core check", core), ("DONE-WHEN local: the done-when", done), ("(info) a note: NO", True)]
+    assert R._finish("APPLY", checks, renamed=renamed, explained=explained) == want
+    word = {R.OK: "APPLY PASS", R.FAIL: "APPLY FAIL", R.NOTHING: "APPLY NOTHING-TO-RENAME",
+            R.PARTIAL: "APPLY PARTIAL"}[want]
+    out = capsys.readouterr().out
+    assert word in out and sum(w in out for w in ("APPLY PASS", "APPLY FAIL", "NOTHING-TO-RENAME", "APPLY PARTIAL")) == 1
+
+
+def test_n1_a_failed_check_is_never_reported_as_nothing_to_rename(env):
+    """Re-review N1 (its rv5): every listed old row is ABSENT on the target (renamed away by someone else, not by this
+    list). Nothing is renamed, but the tool's own check FAILS: the verdict is FAIL (exit 1), never NOTHING (exit 3)."""
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    c = sqlite3.connect(tgt)
+    for i, old in enumerate(("qqfakegate_alpha-terms", "qqzzfakegateb-lic")):
+        new = f"zzother{i}"
+        c.execute("INSERT INTO license SELECT ?, name, reservable, commercial_ok, attribution_required, no_modify, url "
+                  "FROM license WHERE license_id = ?", (new, old))
+        for t in ("series", "source"):
+            c.execute(f"UPDATE {t} SET license_id = ? WHERE license_id = ?", (new, old))
+        c.execute("DELETE FROM license WHERE license_id = ?", (old,))
+    c.commit()
+    c.close()
+    before = rows(tgt, "SELECT * FROM license ORDER BY 1")
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == R.FAIL and "APPLY FAIL" in out and "NOTHING-TO-RENAME" not in out and not leaks(out)
+    assert "FAIL  local: no listed old id is absent for a reason other than a finished rename" in out
+    assert rows(tgt, "SELECT * FROM license ORDER BY 1") == before
+
+
+def test_n2_a_renamed_row_that_still_carries_a_member_is_fail_not_partial(env):
+    """Re-review N2: PARTIAL only when every class row left is one the run did NOT try to rename. A class row whose
+    URL carries a member is renamed in id and name, but its url is never changed (R908 rule 3): the NEW row still
+    carries the member, so the DONE-WHEN fails for a row the run did rename -> FAIL, not PARTIAL."""
+    lic = [r if r[0] != "qqfakegate_alpha-terms" else r[:6] + ("https://qqfakegate_alpha.example.org/terms",)
+           for r in LIC]
+    os.remove(env["db"])
+    make_db(env["db"], lic=lic)
+    _rc, _o, path, sha = do_list(env)
+    x = next(e for e in entries(path) if e["source"] == "hostedx")
+    assert x["mode"] == "new" and "the url carries a member" in " ".join(x["notes"])
+    tgt = str(env["proof"] / "target.db")
+    make_db(tgt, lic=lic)
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == R.FAIL and "APPLY FAIL" in out and "FAIL  DONE-WHEN local" in out and not leaks(out)
+    assert "APPLY PARTIAL" not in out
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='hostedx-attrib-sa'") == [(1,)]
+
+
+def test_n3_dispose_removes_every_private_list_and_names_never_collide(env):
+    """Re-review N3 (its rv6, without the sleep): two --list runs in the same second get two names (a random tail),
+    the second says an older list is there, and --dispose of the approved one leaves NO rename list (R1492 rule 4)."""
+    rc1, out1, p1, _s1 = do_list(env)
+    rc2, out2, p2, s2 = do_list(env)
+    flag = "an older private rename list is in the private folder (--dispose removes every one): "
+    assert rc1 == rc2 == 0 and p1 and p2 and p1 != p2
+    assert flag + "NO" in out1 and flag + "YES" in out2 and not leaks(out2)
+    rc, out = run(["--dispose", "--file", p2, "--approve", approve(s2)])
+    assert rc == 0 and "DISPOSE PASS" in out and "PASS  no other private rename list is left" in out
+    assert not [n for n in os.listdir(env["priv"]) if n.startswith(R.LIST_PREFIX)]
+
+
+def test_n4_a_d1_failure_after_the_local_commit_is_fail_and_says_so(env, d1, monkeypatch):
+    """Re-review N4 (its rv7): the D1 half fails on its first series UPDATE, AFTER the local half committed. The run
+    is FAIL (exit 1) and says the local half is committed - never REFUSED (exit 2, 'nothing was changed')."""
+    fake, f1, _f2 = d1
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+
+    def flaky(database, sql, params=None, *, timeout=120):
+        if sql.startswith("UPDATE series"):
+            raise OSError("network down near qqfakegate_alpha-terms")
+        return fake(database, sql, params, timeout=timeout)
+    monkeypatch.setattr(d1_remote, "query", flaky)
+    tgt = proof_copy(env)
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
+    assert rc == R.FAIL and "APPLY FAIL" in out and "The local half is COMMITTED" in out and not leaks(out)
+    assert "REFUSED" not in out
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(0,)]
+    assert rows(f1, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(1,)]
+
+
+def test_n5_a_proposed_name_or_id_never_spells_another_or_a_looser_licence():
+    """Re-review N5: the NEW row is checked against its own copied flags and the old row's family."""
+    old = {"license_id": "o", "name": "n CC-BY-SA-4.0", "reservable": 1, "commercial_ok": 1,
+           "attribution_required": 1, "no_modify": 0, "url": "https://data.example.org/terms"}
+    g = T.Gate(FAKE)
+    good = "Creative Commons Attribution-ShareAlike 4.0 International"
+
+    def chk(nid, name):
+        return R.check_value(nid, name, old, g, set(), set(), "new", None)
+    assert chk("x-attrib-sa", good) is None                                                   # the control
+    assert "contradict" in chk("x-attrib-sa", "Creative Commons Attribution-NonCommercial-ShareAlike 4.0")  # NC name
+    assert "contradict" in chk("x-cc-by-nc-sa-4.0", good)                                    # the id spells NC
+    assert "another licence family" in chk("x-attrib-sa", "CC-BY-SA-3.0")                    # another version
+    assert R.licence_words_only(good) and R.licence_words_only("Open Government Licence v3.0")
+    assert not R.licence_words_only("Otherpub " + good) and not R.licence_words_only("")
+
+
+def test_n5_a_family_name_with_a_publisher_word_is_never_borrowed(env):
+    """Re-review N5: the most used family-matched name carries a publisher's word - it is not borrowed by FAMILY; the
+    licence-words-only name is (without the rule the publisher's name would win, 2 uses to 1)."""
+    pub = "Otherpub Creative Commons Attribution-ShareAlike 4.0"
+    lic = [r if r[0] != "otherpub-attrib-sa" else (r[0], pub) + r[2:] for r in LIC] + \
+        [("otherpubb-attrib-sa", pub, 1, 1, 1, 0, "https://www.otherpubb.org/terms")]
+    os.remove(env["db"])
+    make_db(env["db"], lic=lic, src=SRC + [("srcfive", "Five", None, "otherpubb-attrib-sa", "a", None)],
+            ser=SER + [_ser("srcfive:1", "srcfive", "otherpubb-attrib-sa")])
+    _rc, _o, path, _s = do_list(env)
+    es = entries(path)
+    assert all(e["new_name"] != pub for e in es)
+    x = next(e for e in es if e["source"] == "hostedx")
+    assert (x["mode"], x["new_name"]) == ("new", "Creative Commons Attribution-ShareAlike 4.0 International")
+
+
+def test_n6_a_json_string_inside_a_page_is_decoded(env):
+    """Re-review N6: the hub page keeps JSON escapes inside its `const IDX=` script; an old id written there with an
+    escape is still found (it was not before: the page is not JSON and HTML-unescaping leaves the escapes)."""
+    _rc, _o, path, _sha = do_list(env)
+    data = R.parse(open(path, encoding="utf-8").read())
+    hub = b'<html><script>const IDX=[{"l":"qqfakegate\\u005falpha-terms","n":"x \\"y\\""}];</script></html>'
+    assert "qqfakegate_alpha-terms" in R.body_text(hub) and 'x "y"' in R.body_text(hub)
+    assert dict(R.http_receipt(data, env["db"], False, getter=lambda u: hub))[DONE_LIVE] is False
+    plain = b"<html><p>nothing old here</p></html>"
+    assert dict(R.http_receipt(data, env["db"], False, getter=lambda u: plain))[DONE_LIVE] is True
