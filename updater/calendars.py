@@ -1,17 +1,34 @@
-"""Publisher holiday calendars for the daily data clock (updater/health.py _business_age_days).
+"""Publisher calendars for the daily data clock (updater/health.py _business_age_days).
 
-A daily source's newest observation is aged in BUSINESS days: Saturday and Sunday do not count, for every
-`cadence: daily` source (health.py, since 2026-07-13). A source may also DECLARE its publisher's holiday
-calendar in the registry, `business_calendar: <name>`; that calendar's holidays then do not count either.
-No declaration means weekends only, exactly as before. An unknown name also means weekends only (the strict
-direction: a typo can never make the gate more lenient), and registry.validate refuses it.
+A source with a DAILY data clock - its lateness cadence, `data_cadence` if declared, else `cadence`, is daily
+(`daily_data_clock` below) - has its newest observation aged in BUSINESS days: Saturday and Sunday do not
+count (health.py, since 2026-07-13). A source may also DECLARE its publisher's calendar in the registry,
+`business_calendar: <name>`, and `closed_test(name)` then says which days do not count:
+  * `us_federal_reserve` - weekends AND the Federal Reserve Banks' weekday holidays (below);
+  * `every_day`          - NO day: a publisher that dates observations seven days a week (defillama). Its
+    newest observation is aged in calendar days, so a weekend no longer buys it two days of silence.
+No declaration means weekends only, exactly as before. An unknown name ALSO means weekends only - the
+pre-calendar arithmetic, never a third behaviour - and registry.validate refuses it loudly; that refusal is the
+guard. The fallback is not "the strict direction" for every name: a typo of `us_federal_reserve` falls back to
+the stricter clock, a typo of `every_day` to the more lenient one, which is why the refusal, not the fallback,
+is what keeps a misspelt declaration out of production.
+
+WHY every_day (2026-11-28). defillama is `cadence: daily` with no data_cadence, so its 3-day clock deducted
+Sat/Sun although DeFiLlama dates a point for every calendar day: on the 7 weekend gates of 2026-11-07..11-28
+its newest obs was the gate's own date 7 of 7 times (business-day publishers on the same gates: 0 of 56).
+Holding Thursday's point, it read 2.25 business days on Monday 06Z - OK - where the calendar age is 4.25.
+
+WHY daily_data_clock (2026-11-28). The business-day switch read `cadence` while the clock it feeds reads
+`data_cadence or cadence` (health.data_clock_days). dst is `cadence: daily, data_cadence: monthly`: its 84-day
+monthly clock was compared with a BUSINESS-day age, so it went RED-DATA at ~116-118 calendar days, not 84.
 
 WHY (2026-11-27). Thursday 2026-11-26 was Thanksgiving. ofr held the Office of Financial Research's own
 newest observation (2026-11-24), but the 06Z gate on Friday 2026-11-27 counted the holiday as a business day:
 obs 11-24 at 09:30Z scored 3.4 business days, over the 3-day daily clock, so ofr read RED-DATA. The same false
 red comes back on Mon 2026-12-28 (Christmas, Fri 12-25) and Mon 2027-01-04 (New Year, Fri 01-01).
 
-ONE CALENDAR, `us_federal_reserve`: the weekdays on which the Federal Reserve Banks are closed.
+THE ONE HOLIDAY CALENDAR, `us_federal_reserve` (the other name, `every_day`, has no holidays and opens the
+weekends): the weekdays on which the Federal Reserve Banks are closed.
   * the eleven legal public holidays of 5 U.S.C. 6103(a): New Year's Day (Jan 1), Birthday of Martin Luther
     King Jr. (3rd Monday of January), Washington's Birthday (3rd Monday of February), Memorial Day (last
     Monday of May), Juneteenth (Jun 19, from 2021), Independence Day (Jul 4), Labor Day (1st Monday of
@@ -49,6 +66,7 @@ from functools import lru_cache
 
 # The registry values `business_calendar` may take. registry.validate refuses any other value.
 US_FEDERAL_RESERVE = "us_federal_reserve"
+EVERY_DAY = "every_day"
 
 
 def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
@@ -98,17 +116,55 @@ def us_federal_reserve(year: int) -> frozenset:
     return frozenset(out)
 
 
-CALENDARS = {US_FEDERAL_RESERVE: us_federal_reserve}
+def _no_holidays(year: int) -> frozenset:
+    """every_day: the publisher closes on no weekday either."""
+    return frozenset()
+
+
+CALENDARS = {US_FEDERAL_RESERVE: us_federal_reserve, EVERY_DAY: _no_holidays}
 BUSINESS_CALENDARS = frozenset(CALENDARS)
+# Calendars under which Saturday and Sunday are publishing days (not deducted from the age).
+WEEKENDS_OPEN = frozenset({EVERY_DAY})
+
+
+def _known(name) -> bool:
+    return isinstance(name, str) and name in CALENDARS
 
 
 def holiday_test(name):
-    """A function date -> bool (True on a holiday of calendar `name`), or None for no calendar.
+    """A function date -> bool (True on a WEEKDAY holiday of calendar `name`), or None for no calendar.
 
-    None also for an unknown or non-string name: the caller then counts weekends only, which is the strict
-    direction (an unrecognised declaration cannot make the gate more lenient). registry.validate refuses
-    such a name, so this is the fallback, not the guard."""
-    rule = CALENDARS.get(name) if isinstance(name, str) else None
-    if rule is None:
+    None also for an unknown or non-string name: the caller then counts weekends only (the pre-calendar
+    arithmetic). registry.validate refuses such a name, so this is the fallback, not the guard. Weekends are
+    not this function's business: closed_test() is the whole closed-day rule."""
+    if not _known(name):
         return None
+    rule = CALENDARS[name]
     return lambda d: d in rule(d.year)
+
+
+def weekends_open(name) -> bool:
+    """True when calendar `name` publishes on Saturday and Sunday (every_day). False for every other value,
+    unknown and non-string ones included (they fall back to weekends only)."""
+    return _known(name) and name in WEEKENDS_OPEN
+
+
+def closed_test(name):
+    """THE closed-day rule of the data clock: a function date -> bool, True on a day the publisher of calendar
+    `name` does not publish, so the day is not counted in the newest observation's age.
+
+    None / unknown / non-string: Saturday and Sunday. us_federal_reserve: Saturday, Sunday and its weekday
+    holidays. every_day: no day at all."""
+    hol = holiday_test(name)
+    weekends = not weekends_open(name)
+    if hol is None:
+        return lambda d: d.weekday() >= 5
+    return lambda d: (weekends and d.weekday() >= 5) or hol(d)
+
+
+def daily_data_clock(entry) -> bool:
+    """True when registry `entry` has a DAILY data clock: its lateness cadence (`data_cadence` if declared, else
+    `cadence`, default monthly - the same expression as health.data_clock_days) is daily. The ONE predicate for
+    "this source's age is counted with a closed-day rule": health.assess reads it for the age and for the
+    calendar it shows, registry.validate for where a business_calendar may be declared."""
+    return (entry.get("data_cadence") or entry.get("cadence", "monthly")) == "daily"

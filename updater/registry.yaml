@@ -1249,6 +1249,16 @@ sources:
     its parquet idempotently — a plain re-run already refreshes catalog/overview/chains/tvl correctly; gate is implicit-newest-day,
     no date param exists.
   cadence: daily
+  # MEASURED 2026-11-28 (branch fix/gate-dst-defillama): DeFiLlama dates a point for every calendar day,
+  # weekends included (the fetcher dates each point from the publisher's own epoch, defillama.py:206). On
+  # the 7 weekend gates of the updater-daily runs 2026-11-07..11-28 (runs 42373313368, 42482427448,
+  # 43564329027, 43683546155, 44873516533, 44991912787, 46114644401) defillama's newest_obs was the gate's
+  # own date 7 of 7 times (Sat 11-07 -> 11-07, Sun 11-08 -> 11-08, ... Sat 11-28 -> 11-28); the 8 business-
+  # day publishers on the same gates (bcrp boc cnb fed_board frankfurter nyfed ofr riksbank) 0 of 56. With
+  # weekends deducted, Thursday's point read 2.25 business days at Monday 06Z (OK) where it is 4.25 calendar
+  # days old. NOT measured: the publisher's API (no request was made). Rule: updater/calendars.py; pinned by
+  # tests/test_health_business_calendar.py and tests/test_health_data_clock_cadence.py.
+  business_calendar: every_day
   refresh_cost: medium
   out_dir: defillama
   review: true
