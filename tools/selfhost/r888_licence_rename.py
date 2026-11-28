@@ -103,9 +103,13 @@ MODES
              rest until the re-run (before S9).
              A stop AFTER the run's first change (from just before a local COMMIT that changes rows, or the first D1
              write) is never a refusal: the run ends FAIL and its line says what is changed ("The local half is
-             COMMITTED", "may be COMMITTED", "D1 may be partly done") - re-run --apply (idempotent) before S9
-             (re-review N4, P1). An error before that, or inside the rolled-back transaction, ends exit 2 - unless a
-             -journal is left beside the target (an interrupted ROLLBACK): then FAIL, run B32 --recover first.
+             COMMITTED", "may be COMMITTED", "D1 may be partly done") and ends "re-run --apply (idempotent) before
+             S9" (re-review N4, P1). A stop after the local half when THIS run changed nothing (a re-run) says that an
+             earlier run may have left the rename partly done, and ends the same way (stage-5 F1). An error before
+             that, or inside a transaction that rolled back, ends exit 2 - unless THIS run's transaction did not end
+             (its ROLLBACK was cut off) and a -journal is left beside the target: then FAIL, run B32 --recover first.
+             A -journal of ANOTHER writer (this run's BEGIN IMMEDIATE never succeeded) is not this run's: exit 2
+             (stage-5 F2).
              VERDICT (_finish): see VERDICTS below.
   --list --dry  builds and checks the list in memory, prints the same YES/NO lines, writes NO file.
   --receipt  read-only YES/NO over EVERY side the file's proposals name (re-review P3: a receipt that reads fewer
@@ -135,10 +139,11 @@ MODES
     FAIL               exit 1  any core check fails - whatever else is true (re-review N1: NOTHING never hides a
                                FAIL), or a DONE-WHEN check fails for a row this run DID try to rename; or the run
                                STOPPED (an error, Ctrl-C or a refusal) after its first change - its line says what is
-                               changed (re-review P1); or it stopped inside the rolled-back transaction and left a
-                               -journal (run B32 --recover first).
+                               changed (re-review P1); or it stopped inside ITS OWN transaction, the ROLLBACK was
+                               cut off and a -journal is left (run B32 --recover first).
     REFUSED / ERROR    exit 2  a refusal or ANY error (Ctrl-C included) before the run's first change, or inside a
-                               transaction that rolled back cleanly: nothing was changed (re-review N4, P1).
+                               transaction that rolled back cleanly: nothing was changed (re-review N4, P1) - also
+                               when ANOTHER writer's -journal is beside the target (stage-5 F2).
     NOTHING-TO-RENAME  exit 3  every core check passes and no rename of the list is in place on any side (the rule
                                found nothing, or every listed row was held): nothing to do; owner item 40.
     PARTIAL            exit 4  a rename is in place, every core check passes, and the DONE-WHEN fails ONLY for rows
@@ -148,11 +153,12 @@ MODES
   --site-regen and --dispose end 0, 1, 2 (or 3: no proposal).
   How S4d reads an --apply: 0 = this step passed; 4 = passed for what was renamed, the held rows go to owner item 40
   (the receipt after it also ends 4, and reads the same sides: --db and --d1); 3 = nothing to rename, nothing changed
-  (owner item 40); 2 = nothing changed: read the REFUSED / ERROR line, fix the cause, re-run; 1 = read the output: a
-  line "APPLY FAIL: the run stopped (...) after it changed something" or "... stopped (...). The local half is
-  COMMITTED" = the run was cut off after a change - re-run --apply (idempotent) before S9; a line naming a -journal =
-  run B32 --recover, then re-run; otherwise a CHECK failed - the abort path, and the (info) line "this run committed a
-  local change: YES/NO; it sent a D1 write: YES/NO" says what that run left changed.
+  (owner item 40); 2 = nothing changed: read the REFUSED / ERROR line, fix the cause, re-run; 1 = read the FAIL lines
+  in this order (stage-5 F1): (a) a line naming a -journal = run B32 --recover on the same target first, then re-run
+  --apply; (b) else ANY line that says "re-run --apply" = the run stopped part-way (it, or an earlier run, may have
+  left a side partly done) - re-run --apply (idempotent) before S9, then read the re-run's own verdict; (c) otherwise
+  a CHECK failed - the abort path, and the (info) line "this run committed a local change: YES/NO; it sent a D1
+  write: YES/NO" says what that run left changed. Only (a) and (b) lines carry the text "re-run --apply".
 
 Run from the repo root:  python tools/selfhost/r888_licence_rename.py --list --db <copy> [--d1]
 """
@@ -1089,6 +1095,7 @@ def apply_local(p: str, data: dict, cand, edit, exclude=frozenset()) -> tuple:
             raise Refused("secure_delete / temp_store do not read back 1 / MEMORY")
         t_tx = time.time()
         con.execute("BEGIN IMMEDIATE")
+        _RUN["tx_open"] = True        # stage-5 F2: from here a -journal beside the target is THIS run's (hot_journal)
         ok = False
         try:
             side = local_side(con)
@@ -1132,6 +1139,7 @@ def apply_local(p: str, data: dict, cand, edit, exclude=frozenset()) -> tuple:
             if todo:                   # re-review P1: from here a stop is "may be COMMITTED", never "nothing changed"
                 _RUN["local"] = "maybe"
             con.execute("COMMIT")
+            _RUN["tx_open"] = False
             if todo:
                 _RUN["local"] = "done"
             ok = True
@@ -1139,6 +1147,7 @@ def apply_local(p: str, data: dict, cand, edit, exclude=frozenset()) -> tuple:
             if not ok:
                 with contextlib.suppress(Exception):
                     con.execute("ROLLBACK")
+                    _RUN["tx_open"] = False       # only a ROLLBACK that RETURNED ends it (a cut-off one leaves it set)
         say(f"local transaction committed; it changed a row: {yn(bool(todo))} ({time.time() - t_tx:.1f} s, "
             f"BEGIN IMMEDIATE to COMMIT)")
     finally:
@@ -1480,8 +1489,11 @@ def after_commit(what: str, e: BaseException) -> tuple:
     why = str(e) if isinstance(e, Refused) else f"{type(e).__name__}; its message is withheld (R888)"
     state = changed_text()          # re-review P1: what this run really changed, not an assumed sentence
     if not state:
-        return (f"{what} stopped ({why}). This run had changed nothing before it stopped (no row was left to "
-                f"change) - re-run --apply (idempotent) before S9", False)
+        # stage-5 F1 (its rv2): a re-run whose first D1 statement is a read can stop here while D1 series still carry
+        # the old id - so never "no row was left to change"
+        return (f"{what} stopped ({why}). This run sent no write before it stopped, but an earlier run may have left "
+                f"the rename partly done (D1 series may still carry an old id) - this is NOT 'nothing was changed': "
+                f"re-run --apply (idempotent) before S9", False)
     return (f"{what} stopped ({why}). {state} - this is NOT 'nothing was changed': re-run --apply (idempotent) "
             f"before S9 (re-review N4)", False)
 
@@ -1495,11 +1507,18 @@ def _get(url: str) -> bytes | None:
         return None
 
 
-# A double-quoted JSON / JS string literal, as a LOOKAHEAD (re-review P6): a candidate literal starts at EVERY double
-# quote, so one unbalanced quote earlier in the page no longer shifts the pairing of every later literal. Each scan
-# stops at the next unescaped quote or line end, so the cost stays linear; a mis-paired candidate can only ADD text
-# (a false "old value seen" fails closed). Only candidates that hold a backslash are decoded.
-_JS_STR = re.compile(r'(?="([^"\\\r\n]*(?:\\.[^"\\\r\n]*)*)")')
+# A double-quoted JSON / JS string literal, as a LOOKAHEAD (re-review P6): a candidate literal starts at every double
+# quote that has no backslash before it, so one unbalanced quote earlier in the page no longer shifts the pairing of
+# every later literal; a mis-paired candidate can only ADD text (a false "old value seen" fails closed). Only
+# candidates that hold a backslash are decoded. Stage-5 F3: a candidate never starts at an ESCAPED quote (the
+# `(?<!\\)`): one that did scanned to the end of the enclosing literal, so a literal with many escaped quotes cost
+# O(n^2) (its 38.9 KB double-encoded case took 11.53 s). It loses nothing: such a candidate's text is part of its
+# enclosing literal, which is decoded from its own opening quote (an opening quote never follows a backslash). Every
+# start is now an unescaped quote and its scan stops at the next unescaped quote or line end, so the scans do not
+# overlap. MEASURED 2026-11-28 on the stage-5 reviewer's pages (one machine): the 38.9 KB literal 0.031 s and 201,491
+# chars (stage 5: 12.19 s, 504.4M), a 660.9 KB one 0.246 s; the 4.24 MB IDX line 1.16 s, the same chars as the
+# 48543a188 pairing regex. tests/test_r888_licence_rename.py test_f3 pins the decoded size (linear in the page).
+_JS_STR = re.compile(r'(?<!\\)(?="([^"\\\r\n]*(?:\\.[^"\\\r\n]*)*)")')
 
 
 def body_text(b: bytes) -> str:
@@ -1815,10 +1834,12 @@ def main(argv=None) -> int:
 
 
 def hot_journal() -> bool:
-    """Stage-5 plan review 2: an interrupted ROLLBACK (a second Ctrl-C) or a kill before close() leaves a -journal
-    beside the apply target. resolve_target refuses sidecars before BEGIN, so one found now is this run's."""
+    """Stage-5 plan review 2: an interrupted ROLLBACK (a second Ctrl-C) leaves a -journal beside the apply target.
+    Stage-5 F2 (its rv3): resolve_target refuses sidecars before BEGIN, but ANOTHER writer can open a transaction
+    after it - its live -journal is not this run's. So a journal counts only while THIS run's transaction is open:
+    its BEGIN IMMEDIATE succeeded and neither its COMMIT nor its ROLLBACK returned (apply_local's "tx_open")."""
     t = _RUN.get("target")
-    return bool(t) and any(os.path.lexists(t + s) for s in b32.SIDE)
+    return bool(t) and bool(_RUN.get("tx_open")) and any(os.path.lexists(t + s) for s in b32.SIDE)
 
 
 def stopped_with_journal(why: str) -> int:

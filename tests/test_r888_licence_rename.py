@@ -1278,3 +1278,354 @@ def test_m52_a_receipt_with_nothing_renamed_is_nothing_to_rename(env, monkeypatc
                                                          T.Gate({"qqnotamember"}), set(KEPT)))
     rc, out = run(["--receipt", "--file", path, "--approve", approve(sha), "--db", tgt])
     assert rc == R.NOTHING and "RECEIPT NOTHING-TO-RENAME" in out and "RECEIPT PASS" not in out
+
+
+# ----------------------------------------------- the stage-5 verdict: its killing tests (k06-k20) and F1-F4
+# k06, k16a, k17b and k20 are the stage-5 reviewer's (review_code/test_review_b35_s5k.py), unchanged in substance:
+# each kills one stage-4 / stage-5 survivor (m06, m16a, m17, n20).
+SRC_Y = SRC + [("hostedy", "Hosted Y", None, "qqfakegate_alpha-terms", "attr", None)]
+
+
+def test_k06_a_prefix_series_of_another_listed_source_refuses_the_commit(env):
+    """m06 alone: two LISTED sources share one class row, and a series under hostedx's prefix carries
+    source_id = hostedy. hostedx's prefix re-point moves it; only the prefix COUNT check sees that, because both
+    sources are listed (no M1 hold) and nothing is left referencing the old row afterwards (m18 cannot fire)."""
+    ser = SER + [_ser("hostedy:1", "hostedy", "qqfakegate_alpha-terms"),
+                 _ser("hostedx:zz", "hostedy", "qqfakegate_alpha-terms")]
+    os.remove(env["db"])
+    make_db(env["db"], src=SRC_Y, ser=ser)
+    _rc, _o, path, sha = do_list(env)
+    es = [e for e in entries(path) if e["old_id"] == "qqfakegate_alpha-terms"]
+    assert {e["source"] for e in es} == {"hostedx", "hostedy"} and all(e["mode"] for e in es)   # the control
+    tgt = str(env["proof"] / "t6.db")
+    make_db(tgt, src=SRC_Y, ser=ser)
+    before = rows(tgt, "SELECT series_id, license_id FROM series ORDER BY 1")
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rows(tgt, "SELECT series_id, license_id FROM series ORDER BY 1") == before
+    assert rc == R.ERR and "did not move exactly the rows the GROUP BY counted" in out and not leaks(out), rc
+
+
+def test_k16a_a_value_check_that_fails_only_on_d1_refuses_before_the_local_write(env, d1):
+    """m16a alone: the proposed new id exists on D1 only, with other values, before the apply. The pre-write recheck
+    over EVERY side refuses with nothing changed; the in-transaction recheck reads the local side only, so without
+    the pre-write one the local half commits and the D1 half then refuses (FAIL, one side renamed)."""
+    _fake, f1, _f2 = d1
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    new = next(e for e in entries(path) if e["source"] == "hostedx")["new_id"]
+    c = sqlite3.connect(f1)
+    c.execute("INSERT INTO license VALUES (?,?,?,?,?,?,?)", (new, "zz other", 1, 1, 1, 0, SA_URL))
+    c.commit()
+    c.close()
+    tgt = proof_copy(env)
+    before = rows(tgt, "SELECT * FROM license ORDER BY 1")
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
+    assert rows(tgt, "SELECT * FROM license ORDER BY 1") == before
+    assert rc == R.ERR and not leaks(out), rc
+
+
+def test_k17b_a_hand_edit_that_drops_share_alike_on_a_row_whose_url_names_no_licence(env):
+    """m17 alone: the qqzz class row's url (data.examplepub.org/terms) spells no licence family, so for a hand-edited
+    name and id with no family and no 'sa' no family check runs at all; only the SHARE-ALIKE equality can refuse it
+    (the stage-5 reviewer's k17, on hostedx, is masked by the url's CC family check)."""
+    _rc, _o, path, _sha = do_list(env)
+    data = R.parse(open(path, encoding="utf-8").read())
+    x = next(e for e in data["entries"] if e["old_id"] == "qqzzfakegateb-lic")
+    assert x["mode"] == "new"                                                   # the control
+    x["new_id"], x["new_name"] = "examplepub-terms", "Examplepub terms"
+    p, sha2 = write_private(env, data)
+    tgt = proof_copy(env)
+    before = rows(tgt, "SELECT * FROM license ORDER BY 1")
+    rc, out = run(["--apply", "--file", p, "--approve", approve(sha2), "--db", tgt])
+    assert rows(tgt, "SELECT * FROM license ORDER BY 1") == before
+    assert rc == R.ERR and "value check" in out, rc
+
+
+def test_k20_one_of_two_listed_sources_of_a_row_withdrawn_renames_the_other_and_the_receipt_passes(env):
+    """n20 (the local receipt's live-source filter) and the apply's PARTLY-gone branch: one class row is shared by two
+    listed sources; one is withdrawn after the list. The row is not held (one source is still live), so only the live
+    filter keeps the withdrawn entry's never-created new id out of the receipt."""
+    ser = SER + [_ser("hostedy:1", "hostedy", "qqfakegate_alpha-terms")]
+    os.remove(env["db"])
+    make_db(env["db"], src=SRC_Y, ser=ser)
+    _rc, _o, path, sha = do_list(env)
+    es = [e for e in entries(path) if e["old_id"] == "qqfakegate_alpha-terms"]
+    assert {e["source"] for e in es} == {"hostedx", "hostedy"} and all(e["mode"] for e in es)   # the control
+    tgt = str(env["proof"] / "t20.db")
+    make_db(tgt, src=SRC_Y, ser=ser)
+    _withdraw(tgt, "hostedy")
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == R.OK and "withdrawn since the list; skipped here" in out and "(re-review P2): YES" in out, rc
+    assert rows(tgt, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(0,)]
+    rc2, _out2 = run(["--receipt", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc2 == R.OK, rc2
+
+
+def _withdraw(db, source):
+    c = sqlite3.connect(db)
+    c.execute("DELETE FROM series WHERE source_id = ?", (source,))
+    c.execute("DELETE FROM source WHERE source_id = ?", (source,))
+    c.commit()
+    c.close()
+
+
+def _d1_failing(fake, rule):
+    """The fake D1, raising a transient error on every statement `rule(sql, params)` selects."""
+    def q(database, sql, params=None, *, timeout=120):
+        if rule(sql, params or []):
+            raise OSError("transient near qqfakegate_alpha-terms")
+        return fake(database, sql, params, timeout=timeout)
+    return q
+
+
+def _fail_lines(out):
+    return [ln for ln in out.splitlines() if ln.lstrip().startswith(("FAIL ", "APPLY FAIL"))]
+
+
+def test_f1_a_rerun_whose_d1_half_fails_after_a_write_says_re_run(env, d1, monkeypatch):
+    """Stage-5 F1 (its rv1) and F4 (n01, the marker on the FIRST D1 write): run 1 commits the local half and fails on
+    D1; run 2 is the re-run - the local half is already applied (this run commits nothing) and D1 fails again after
+    its first write. Its line says D1 may be partly done and "re-run --apply" (S4d's rule (b)), never the abort path."""
+    fake, _f1, _f2 = d1
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    tgt = proof_copy(env)
+    monkeypatch.setattr(d1_remote, "query", _d1_failing(fake, lambda s, p: s.startswith("UPDATE series")))
+    argv = ["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"]
+    rc1, out1 = run(argv)
+    assert rc1 == R.FAIL and "The local half is COMMITTED" in out1
+    rc2, out2 = run(argv)
+    assert rc2 == R.FAIL and any("re-run --apply" in ln for ln in _fail_lines(out2)), _fail_lines(out2)
+    assert "D1 may be partly done (a D1 write was sent)" in out2
+    assert "this run committed a local change: NO; it sent a D1 write: YES" in out2 and not leaks(out2)
+
+
+def test_f1_a_rerun_whose_first_d1_statement_is_a_read_never_says_no_row_was_left(env, d1, monkeypatch):
+    """Stage-5 F1 (its rv2): hostedx is a RE-POINT. Run 1 re-points its SOURCE row on D1, then fails on its series.
+    Run 2: local is applied, the D1 source row is re-pointed already, so the entry's first D1 statement is a READ, and
+    it fails. D1 series still carry the old id: the line must not say "no row was left to change"."""
+    fake, f1, f2 = d1
+    lic = [r if r[0] != "srcone-attrib-sa" else r[:6] + (SA_URL,) for r in LIC]
+    for p, kw in ((env["db"], {}), (f1, {}),
+                  (f2, {"lic": [r for r in lic if r[0] in ("srcone-attrib-sa", "cc-by-4.0")], "src": SRC[2:4],
+                        "ser": SER[8:10]})):
+        os.remove(p)
+        make_db(p, **({"lic": lic} | kw))
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    x = next(e for e in entries(path) if e["source"] == "hostedx")
+    assert (x["mode"], x["new_id"]) == ("repoint", "srcone-attrib-sa")      # the control: the fixture is a re-point
+    tgt = str(env["proof"] / "t2.db")
+    make_db(tgt, lic=lic)
+    argv = ["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"]
+    monkeypatch.setattr(d1_remote, "query", _d1_failing(fake, lambda s, p: s.startswith("UPDATE series")
+                                                        and p and p[0] == "srcone-attrib-sa"))
+    rc1, out1 = run(argv)
+    assert rc1 == R.FAIL and "The local half is COMMITTED" in out1
+    assert rows(f1, "SELECT license_id FROM source WHERE source_id='hostedx'") == [("srcone-attrib-sa",)]
+    monkeypatch.setattr(d1_remote, "query", _d1_failing(fake, lambda s, p: s.startswith("SELECT MAX(series_id)")
+                                                        and len(p) > 2 and p[2] == "qqfakegate_alpha-terms"))
+    rc2, out2 = run(argv)
+    assert rc2 == R.FAIL
+    assert rows(f1, "SELECT COUNT(*) FROM series WHERE license_id='qqfakegate_alpha-terms'")[0][0] > 0   # the control
+    assert "no row was left to change" not in out2
+    assert "This run sent no write before it stopped, but an earlier run may have left the rename partly done" in out2
+    assert any("re-run --apply" in ln for ln in _fail_lines(out2)) and "it sent a D1 write: NO" in out2
+    assert not leaks(out2)
+
+
+def test_f1_only_the_lines_of_a_stopped_run_say_re_run_apply():
+    """Stage-5 F1: S4d reads exit 1 by the text "re-run --apply" (module docstring, "How S4d reads an --apply"), so
+    that text may appear only in the lines of a run that stopped part-way, never in a CHECK's text (the abort path)."""
+    import ast
+    with open(os.path.join(ROOT, *R.TOOL_REL.split("/")), encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    found = set()
+    for stmt in tree.body[1:]:                                 # body[0] is the module docstring
+        texts = [n.value for n in ast.walk(stmt) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+        if any("re-run --apply" in t for t in texts):
+            found.add(stmt.name if hasattr(stmt, "name") else stmt.targets[0].id)
+    assert found == {"RERUN", "after_commit", "stopped_with_journal"}, found
+    assert "re-run --apply" in R.RERUN["APPLY"] and not any("re-run --apply" in v for k, v in R.RERUN.items()
+                                                            if k != "APPLY")
+
+
+def test_f2_another_writers_journal_is_exit_2_never_recover(env, monkeypatch):
+    """Stage-5 F2 (its rv3): another connection takes a write transaction (its live -journal) AFTER resolve_target and
+    before the apply's BEGIN IMMEDIATE. The apply changes nothing (BEGIN IMMEDIATE times out): exit 2, "Nothing was
+    changed" - not "run B32 --recover", which is for THIS run's cut-off ROLLBACK (test_p1 [ctrl_c_twice])."""
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    before = rows(tgt, "SELECT * FROM license ORDER BY 1")
+    held, real, real_connect = [], R._resolve_apply_target, cp.connect_path
+
+    def resolve_then_block(db, live):
+        p = real(db, live)
+        c = sqlite3.connect(p, timeout=0, isolation_level=None)
+        c.execute("PRAGMA journal_mode=DELETE")
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("CREATE TABLE zz_block(x)")
+        held.append(c)
+        return p
+    monkeypatch.setattr(R, "_resolve_apply_target", resolve_then_block)
+    monkeypatch.setattr(cp, "connect_path", lambda p, *, write, timeout=60.0, **kw:          # a short busy wait
+                        real_connect(p, write=write, timeout=min(timeout, 1.0), **kw))
+    try:
+        rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+        journal = os.path.exists(tgt + "-journal")
+    finally:
+        for c in held:
+            c.execute("ROLLBACK")
+            c.close()
+    assert journal                                          # the control: the other writer's journal was there
+    assert rc == R.ERR and "Nothing was changed" in out and "B32 --recover" not in out and not leaks(out), rc
+    assert rows(tgt, "SELECT * FROM license ORDER BY 1") == before
+
+
+def test_f3_a_literal_with_many_escaped_quotes_is_decoded_in_linear_size():
+    """Stage-5 F3 (its out_s5_jsbench.txt): a candidate literal never starts at an ESCAPED quote. ONE double-encoded
+    JSON literal with 2,000 inner keys (a ~39 KB page) gave 504.4M decoded chars and 11.53 s with the stage-5
+    lookahead; the decoded text must stay a small multiple of the page, and the enclosing literal is still decoded."""
+    inner = json.dumps({"rows": [{"k": f"v{i}"} for i in range(2000)]})
+    page = ("<html><script>const D=" + json.dumps(inner) + ";</script></html>").encode("utf-8")
+    text = R.body_text(page)
+    assert '"k": "v1999"' in text                     # the control: decoded (the raw page has \"k\": \"v1999\")
+    assert len(text) < 20 * len(page), len(text)
+
+
+class _FailAt:
+    """A write connection whose execute() raises at one SQL text (stage-5 F4); everything else passes through."""
+
+    def __init__(self, con, at):
+        self.__dict__["con"], self.__dict__["at"] = con, at
+
+    def execute(self, sql, params=()):
+        if sql == self.at:
+            raise sqlite3.OperationalError("disk I/O error near qqfakegate_alpha-terms")
+        return self.con.execute(sql, params)
+
+    def __getattr__(self, k):
+        return getattr(self.con, k)
+
+    def __setattr__(self, k, v):
+        setattr(self.con, k, v)
+
+
+def test_f4_a_commit_that_fails_is_may_be_committed_never_nothing_changed(env, monkeypatch):
+    """Stage-5 F4 (n02): the local COMMIT itself fails. The run cannot know whether it landed, so it is FAIL with
+    "may be COMMITTED" and "re-run --apply" - never exit 2 "Nothing was changed"."""
+    _rc, _o, path, sha = do_list(env)
+    tgt = proof_copy(env)
+    before = rows(tgt, "SELECT * FROM license ORDER BY 1")
+    real = cp.connect_path
+    monkeypatch.setattr(cp, "connect_path", lambda p, **kw: _FailAt(real(p, **kw), "COMMIT") if kw.get("write")
+                        else real(p, **kw))
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt])
+    assert rc == R.FAIL and "The local half may be COMMITTED" in out and "re-run --apply" in out, rc
+    assert "Nothing was changed" not in out and not leaks(out)
+    assert rows(tgt, "SELECT * FROM license ORDER BY 1") == before       # this COMMIT never ran: rolled back
+    assert not os.path.exists(tgt + "-journal")
+
+
+def test_f4_list_removes_its_part_written_file_and_says_when_it_cannot(env, monkeypatch):
+    """Stage-5 F4 (n09): a stop during --list's write removes the part-written list (it holds members in clear): exit
+    2, no file left. When that removal fails too, the run is exit 1 and says the owner removes the file by hand."""
+    real_remove = os.remove
+
+    def cut(_fd):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(R.os, "fsync", cut)
+    rc, out = run(["--list", "--db", env["db"]])
+    assert rc == R.ERR and "Nothing was changed" in out and not leaks(out), rc
+    assert not [n for n in os.listdir(env["priv"]) if n.startswith(R.LIST_PREFIX)]
+
+    def no_list_remove(p, *a, **k):
+        if os.path.basename(str(p)).startswith(R.LIST_PREFIX):
+            raise PermissionError("held")
+        return real_remove(p, *a, **k)
+    monkeypatch.setattr(R.os, "remove", no_list_remove)
+    rc2, out2 = run(["--list", "--db", env["db"]])
+    left = [n for n in os.listdir(env["priv"]) if n.startswith(R.LIST_PREFIX)]
+    monkeypatch.setattr(R.os, "remove", real_remove)
+    assert rc2 == R.FAIL and "could not be removed" in out2 and "the owner removes that file by hand" in out2, rc2
+    assert len(left) == 1 and not leaks(out2)
+
+
+def test_f4_a_stop_inside_dispose_after_a_delete_is_fail_and_a_rerun_finishes(env, monkeypatch):
+    """Stage-5 F4 (n29): --dispose stops (Ctrl-C) after it deleted the older list and before the approved file: FAIL
+    "may be deleted already", "re-run --dispose"; the approved file is still there, so the re-run finishes."""
+    _rc, _o, p1, _s1 = do_list(env)
+    _rc, _o, p2, s2 = do_list(env)                     # p2 is the approved one; p1 is older and goes first
+    real_remove, n = os.remove, {"k": 0}
+
+    def remove(p, *a, **k):
+        n["k"] += 1
+        if n["k"] == 2:
+            raise KeyboardInterrupt
+        return real_remove(p, *a, **k)
+    monkeypatch.setattr(R.os, "remove", remove)
+    rc, out = run(["--dispose", "--file", p2, "--approve", approve(s2)])
+    monkeypatch.setattr(R.os, "remove", real_remove)
+    assert rc == R.FAIL and "may be deleted already" in out and "re-run --dispose" in out and not leaks(out), rc
+    assert not os.path.exists(p1) and os.path.exists(p2)
+    rc2, out2 = run(["--dispose", "--file", p2, "--approve", approve(s2)])
+    assert rc2 == R.OK and "DISPOSE PASS" in out2 and not os.path.exists(p2)
+
+
+def test_f4_a_stop_inside_site_regen_after_its_first_page_is_fail(env, monkeypatch):
+    """Stage-5 F4 (n30): --site-regen stops (Ctrl-C) after its first gen_site run: FAIL "may be partly regenerated",
+    "re-run --site-regen" - never exit 2."""
+    _rc, _o, path, sha = do_list(env)
+    n = {"k": 0}
+
+    class Done:
+        returncode, stdout, stderr = 0, b"", b""
+
+    def gen_site(*a, **k):
+        n["k"] += 1
+        if n["k"] == 2:
+            raise KeyboardInterrupt
+        return Done()
+    monkeypatch.setattr(R.subprocess, "run", gen_site)
+    rc, out = run(["--site-regen", "--file", path, "--approve", approve(sha)])
+    assert rc == R.FAIL and "may be partly regenerated" in out and "re-run --site-regen" in out and not leaks(out), rc
+    assert n["k"] == 2
+
+
+def test_f4_http_receipt_reads_no_page_of_a_withdrawn_source(env):
+    """Stage-5 F4 (n22): a source with no row left locally (P2 "gone") gets no page of its own read - only the shared
+    pages - and an old value on those counts for the DONE-WHEN line only, not the core check."""
+    _rc, _o, path, _sha = do_list(env)
+    data = R.parse(open(path, encoding="utf-8").read())
+    stale = b'{"license_id": "qqfakegate_alpha-terms"}'
+    core = "live: no served body or site page shows an old id or old name of an entry the apply renamed"
+    urls = []
+
+    def getter(u):
+        urls.append(u)
+        return stale if ("/catalog.html" in u or "/v1/sources" in u) else b"{}"
+    res = dict(R.http_receipt(data, env["db"], False, getter=getter, gone=frozenset({"hostedx"})))
+    assert not any("hostedx" in u for u in urls)
+    assert any("qqzzfakegateb_data" in u for u in urls)             # the control: a live source's pages are read
+    assert res[core] is True and res[DONE_LIVE] is False
+
+
+def test_f4_a_d1_receipt_leaves_out_an_entry_whose_source_left_d1(env, d1):
+    """Stage-5 F4 (n21, side_checks' live-source filter): k20 on D1. One class row is shared by two listed sources;
+    one is withdrawn on EVERY side after the list (no split withdrawal). The D1 receipt must not ask for the withdrawn
+    entry's new id, which no run created."""
+    _fake, f1, _f2 = d1
+    ser = SER + [_ser("hostedy:1", "hostedy", "qqfakegate_alpha-terms")]
+    for p in (env["db"], f1):
+        os.remove(p)
+        make_db(p, src=SRC_Y, ser=ser)
+    _rc, _o, path, sha = do_list(env, ["--d1"])
+    es = [e for e in entries(path) if e["old_id"] == "qqfakegate_alpha-terms"]
+    assert {e["source"] for e in es} == {"hostedx", "hostedy"}                                  # the control
+    assert all(e["mode"] and "econ-catalog" in e["sides"] for e in es)
+    tgt = str(env["proof"] / "t21.db")
+    make_db(tgt, src=SRC_Y, ser=ser)
+    for p in (tgt, f1):
+        _withdraw(p, "hostedy")
+    rc, out = run(["--apply", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
+    assert rc == R.OK and not leaks(out), rc
+    assert rows(f1, "SELECT COUNT(*) FROM license WHERE license_id='qqfakegate_alpha-terms'") == [(0,)]
+    rc2, out2 = run(["--receipt", "--file", path, "--approve", approve(sha), "--db", tgt, "--d1"])
+    assert rc2 == R.OK and "RECEIPT PASS" in out2, rc2
