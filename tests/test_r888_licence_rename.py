@@ -1490,6 +1490,23 @@ def test_f3_a_literal_with_many_escaped_quotes_is_decoded_in_linear_size():
     assert len(text) < 20 * len(page), len(text)
 
 
+def test_f7_the_stated_limit_a_single_quoted_js_literal_is_not_decoded_a_json_dumps_literal_is():
+    """Stage-6 F7: the limit the comment above _JS_STR states. The SAME text with the SAME \\u escapes: written as
+    json.dumps writes it (double-quoted) it is decoded and the old name is seen; written as a single-quoted JS
+    literal whose only double quotes are escaped it is NOT decoded (no candidate starts at an escaped quote). gen_site
+    writes data into its script blocks only through json.dumps, so today's pages hold only the first shape. If the
+    second half fails because that shape is now decoded, correct the comment above _JS_STR, then this test."""
+    old = "Old été"                                   # a non-ASCII old name: json.dumps writes \u escapes
+    dumped = json.dumps('He said "' + old + '" today')        # "He said \"Old été\" today"
+    single = "'" + dumped[1:-1] + "'"                         # 'He said \"Old été\" today'
+    assert "\\u00e9" in dumped and '\\"' in single and old not in single     # the control: the escapes are there
+
+    def page(lit):
+        return ("<html><script>var s = " + lit + '; var t = "x";</script></html>').encode("utf-8")
+    assert R._shows_name(R.body_text(page(dumped)), old)           # the json.dumps shape IS decoded
+    assert not R._shows_name(R.body_text(page(single)), old)       # the stated limit: this shape is NOT decoded
+
+
 class _FailAt:
     """A write connection whose execute() raises at one SQL text (stage-5 F4); everything else passes through."""
 

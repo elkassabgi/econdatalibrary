@@ -1512,8 +1512,14 @@ def _get(url: str) -> bytes | None:
 # every later literal; a mis-paired candidate can only ADD text (a false "old value seen" fails closed). Only
 # candidates that hold a backslash are decoded. Stage-5 F3: a candidate never starts at an ESCAPED quote (the
 # `(?<!\\)`): one that did scanned to the end of the enclosing literal, so a literal with many escaped quotes cost
-# O(n^2) (its 38.9 KB double-encoded case took 11.53 s). It loses nothing: such a candidate's text is part of its
-# enclosing literal, which is decoded from its own opening quote (an opening quote never follows a backslash). Every
+# O(n^2) (its 38.9 KB double-encoded case took 11.53 s). For a DOUBLE-quoted literal it loses nothing: such a
+# candidate's text is part of its enclosing literal, which is decoded from its own opening quote (an opening quote
+# never follows a backslash). It DOES lose one shape (stage-6 F7): a SINGLE-quoted JS literal whose only double quotes
+# are escaped, e.g. 'He said \"Old été\" today' - no candidate starts inside it, so its \u escapes are not
+# decoded and an old value written that way is NOT seen (fail-open; 48543a188 and 0bd019ebb decoded it). Today's
+# pages cannot hold that shape: catalog/gen_site.py writes data into its script blocks only through json.dumps
+# (double-quoted) and its inline script blocks hold no Python interpolation (stage-6 reviewer, by reading). A change
+# that writes single-quoted data literals must first extend this decode. test_f7 pins the limit both ways. Every
 # start is now an unescaped quote and its scan stops at the next unescaped quote or line end, so the scans do not
 # overlap. MEASURED 2026-11-28 on the stage-5 reviewer's pages (one machine): the 38.9 KB literal 0.031 s and 201,491
 # chars (stage 5: 12.19 s, 504.4M), a 660.9 KB one 0.246 s; the 4.24 MB IDX line 1.16 s, the same chars as the
