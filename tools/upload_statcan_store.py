@@ -82,7 +82,7 @@ def main() -> int:
     print(f"[{_utc()}] local store: {len(files):,} cubes, {total/1e9:.2f} GB -> r2://{BUCKET}/{PREFIX}", flush=True)
     preflight(files, a.sample)
 
-    c = r2_util.client()
+    c = r2_util.client(write=True)        # it uploads; a read client takes R2_READ_*, which cannot PUT
     # what is already there (resume): one listing, not 8,207 HEADs
     remote = {}
     tok = None
