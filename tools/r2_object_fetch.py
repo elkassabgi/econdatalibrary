@@ -35,9 +35,10 @@ operation):
   2. On the real boto3 client it registers, FIRST and on both 'before-call.*.*' and 'before-call.s3', a
      botocore hook that refuses every operation but GetObject. botocore emits before-call before the request
      is signed or sent, so a refused call never leaves the machine.
-CREDENTIALS: core.r2_util.client(write=False), as the other reviewed read tools. NOTE: r2_util.creds(
-write=False) falls back to the WRITE pair for any read field that is absent, so the key pair may be
-write-capable; the safety claim rests on the two operation locks, not on which pair is loaded. This file
+CREDENTIALS: the READ-ONLY key only, core.r2_util.client(write=False, require_read_key=True). Without
+R2_READ_ACCESS_KEY_ID / R2_READ_SECRET_ACCESS_KEY it REFUSES (exit 2, the missing NAMES printed); it no
+longer falls back to the write pair (2026-11-29, after the owner created the read-only key). The two
+operation locks above stay as the second layer. This file
 never reads a key file, and never prints a credential, the endpoint or an exception's message (only a
 code, r2_object_census.error_code). After T0 it refuses before the credentials load (core.cutover).
 
@@ -65,7 +66,7 @@ if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
 from tools.r2_object_census import (  # noqa: E402
-    Refused, WriteRefused, _under, error_code, http_status, iso_utc, read_lines, tsv_line, id_to_key,
+    ReadKeyMissing, Refused, WriteRefused, _under, error_code, http_status, iso_utc, read_lines, tsv_line, id_to_key,
 )
 
 HARD_MAX_OBJECTS = 25
@@ -122,7 +123,7 @@ def open_client():
     from core import r2_util                            # noqa: PLC0415
     from core.cutover import refuse_if_cut_over          # noqa: PLC0415
     refuse_if_cut_over("tools/r2_object_fetch.py (a GET of the frozen cloud copy)")
-    return GetOnlyClient(r2_util.client(write=False))
+    return GetOnlyClient(r2_util.client(write=False, require_read_key=True))
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -337,6 +338,9 @@ def main(argv=None, *, client_factory=open_client, dest_guard=check_dest) -> int
         print(f"REFUSED: {e}")
         return EXIT_CAP
     except (Refused, WriteRefused) as e:
+        print(f"REFUSED: {e}")
+        return EXIT_REFUSED
+    except ReadKeyMissing as e:                          # its message names variable NAMES only
         print(f"REFUSED: {e}")
         return EXIT_REFUSED
     except Exception as e:                               # noqa: BLE001 - a code only, never the message

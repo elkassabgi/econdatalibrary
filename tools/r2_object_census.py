@@ -28,8 +28,10 @@ READ-ONLY BY CONSTRUCTION, two locks:
   tests/test_r2_object_census.py plants put, delete and copy through both locks and checks no request is
   signed.
 
-CREDENTIALS. Loaded exactly as the other reviewed read tools load them: core.r2_util.client(write=False)
-(the same call tools/clear_csv_desktop_owed.py makes). This file never reads a key file itself, and never
+CREDENTIALS. The READ-ONLY key only: core.r2_util.client(write=False, require_read_key=True). If
+R2_READ_ACCESS_KEY_ID / R2_READ_SECRET_ACCESS_KEY are not set the tool REFUSES (exit 2, the missing NAMES
+printed); it never falls back to the write key (2026-11-29, after the owner created the read-only key). The
+two locks above stay as the second layer. This file never reads a key file itself, and never
 prints, logs or writes a credential or the endpoint. Every exception is reduced to a CODE before it is
 shown - botocore's connection and timeout errors carry the endpoint URL in their message, so str(error) is
 never printed (ledger K2). After T0 the tool refuses before loading the credentials (core.cutover), and
@@ -63,6 +65,8 @@ import tempfile
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
+
+from core.r2_util import ReadKeyMissing  # noqa: E402  (no side effect: nothing is loaded until a call)
 
 DEFAULT_MAX_OPS = 2000
 PAGE_KEYS = 1000
@@ -179,7 +183,7 @@ def open_client():
     from core import r2_util                            # noqa: PLC0415
     from core.cutover import refuse_if_cut_over          # noqa: PLC0415
     refuse_if_cut_over("tools/r2_object_census.py (a census of the frozen cloud copy)")
-    return ReadOnlyClient(r2_util.client(write=False))
+    return ReadOnlyClient(r2_util.client(write=False, require_read_key=True))
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -458,6 +462,9 @@ def main(argv=None, *, client_factory=open_client, out_guard=check_out_path) -> 
         print(f"VOID: {e}")
         return e.exit_code
     except WriteRefused as e:
+        print(f"REFUSED: {e}")
+        return EXIT_REFUSED
+    except ReadKeyMissing as e:                          # its message names variable NAMES only
         print(f"REFUSED: {e}")
         return EXIT_REFUSED
     except Exception as e:                               # noqa: BLE001 - a code only, never the message
