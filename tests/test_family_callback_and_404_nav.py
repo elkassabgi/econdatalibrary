@@ -244,7 +244,12 @@ async function runPage(sc) {
     Image: class { set src(v) {} },
     fetch: (url) => {
       fetches.push(String(url));
-      const me = /\/v1\/(auth\/)?me(\?|$)/.test(String(url));
+      // Mirror the live hf API: /v1/auth/me is the profile route; /v1/me does not exist (404).
+      // The old fake answered 200 with a name for BOTH, so the portal chip passed here while it
+      // read "Account" on the live site for every signed-in user (2026-11-29).
+      const u = String(url);
+      if (/\/v1\/me(\?|$)/.test(u)) return Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({ error: 'Not found' }) });
+      const me = /\/v1\/auth\/me(\?|$)/.test(u);
       return Promise.resolve({ ok: true, json: () => Promise.resolve(me ? { name: sc.meName || null } : {}) });
     },
   });
@@ -483,3 +488,19 @@ def test_portal_404_paint_is_the_index_paint_verbatim():
         j = s.index("\n  });\n", s.index("    paint();\n", i)) + len("\n  });\n")
         return s[i:j]
     assert paint(PORTAL_404) == paint(PORTAL_INDEX)
+
+
+def test_every_portal_page_reads_the_name_from_v1_auth_me():
+    # The hf API has no /v1/me (it answers 404); the profile route is /v1/auth/me, and its
+    # family-token branch carries `name` and `email` at the top level. A page that calls the
+    # wrong route falls back to the label "Account" for every signed-in user.
+    pages = sorted((REPO / "portal").glob("*.html"))
+    assert len(pages) >= 4, pages
+    wrong = [p.name for p in pages if "api.hfdatalibrary.com/v1/me" in p.read_text(encoding="utf-8")]
+    assert not wrong, f"these portal pages call the non-existent /v1/me: {wrong}"
+    chip = [p.name for p in pages if "ekd-chip" in p.read_text(encoding="utf-8")]
+    assert {"index.html", "about.html", "ask.html", "404.html"} <= set(chip), chip
+    for name in chip:
+        s = (REPO / "portal" / name).read_text(encoding="utf-8")
+        assert "fetch('https://api.hfdatalibrary.com/v1/auth/me'" in s, name
+        assert "(me && (me.name || me.email)) || 'Account'" in s, name
