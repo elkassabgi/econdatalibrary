@@ -215,7 +215,8 @@ def test_control_before_t0_the_real_client_loads_read_credentials(tmp_path, monk
         meta = _Meta()
     monkeypatch.setattr(r2_util, "client", lambda **kw: loaded.append(kw) or _Client())
     assert isinstance(C.open_client(), C.ReadOnlyClient)
-    assert loaded == [{"write": False}, "hook", "hook"]          # read creds, then the two before-call locks
+    # the READ-ONLY key (no fallback), then the two before-call locks
+    assert loaded == [{"write": False, "require_read_key": True}, "hook", "hook"]
 
 
 def _wire_recorders(raw):
@@ -231,21 +232,24 @@ def _wire_recorders(raw):
 
 def test_open_client_is_the_read_client_behind_both_locks(tmp_path, monkeypatch):
     """THE PRODUCTION PATH (AR-399 D1): the real open_client() over the real r2_util.client(), with only the
-    credentials faked. r2_util.creds(write=False) falls back to the WRITE keys when the read keys are absent,
-    so the client the tool holds can be write-capable and the two locks are the barrier - test them here."""
+    ENVIRONMENT faked (both key pairs present, dummy values). The client must sign with the READ pair, and the
+    two locks stay the second layer - test both here."""
     from core import cutover, r2_util
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "NO_CUTOVER"))
     asked = []
 
-    def fake_creds(write=False):
-        asked.append(write)
-        return {"endpoint": "https://example.invalid", "key": "test", "secret": "test",
-                "mode": "write" if write else "read"}
-    monkeypatch.setattr(r2_util, "creds", fake_creds)
+    def fake_env():
+        asked.append(1)
+        return {"R2_WRITE_ENDPOINT": "https://example.invalid", "R2_WRITE_ACCESS_KEY_ID": "wkeyid",
+                "R2_WRITE_SECRET_ACCESS_KEY": "wsecret", "R2_READ_ACCESS_KEY_ID": "rkeyid",
+                "R2_READ_SECRET_ACCESS_KEY": "rsecret"}
+    monkeypatch.setattr(r2_util, "load_env", fake_env)
     ro = C.open_client()
     assert isinstance(ro, C.ReadOnlyClient)
-    assert asked == [False]                                      # the READ credentials were asked for
+    assert asked == [1]                                          # the environment was read once
     raw = ro._client
+    frozen = raw._request_signer._credentials.get_frozen_credentials()
+    assert (frozen.access_key, frozen.secret_key) == ("rkeyid", "rsecret")   # the READ pair signs, never "wkeyid"
     signed = _wire_recorders(raw)
     for op, kw in [("put_object", {"Bucket": "b", "Key": "k", "Body": b"x"}),
                    ("get_object", {"Bucket": "b", "Key": "k"}),
@@ -258,6 +262,25 @@ def test_open_client_is_the_read_client_behind_both_locks(tmp_path, monkeypatch)
     with pytest.raises(_Sent):                                   # control: a HEAD is signed and would be sent
         ro.head_object(Bucket="b", Key="k")
     assert signed[:1] == ["HeadObject"]
+
+
+def test_without_the_read_key_it_refuses_and_never_takes_the_write_key(tmp_path, monkeypatch, capsys):
+    """2026-11-29: only the WRITE pair set -> REFUSED (exit 2, names printed), no client built, no fallback."""
+    from core import cutover, r2_util
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "NO_CUTOVER"))
+    monkeypatch.setattr(r2_util, "load_env", lambda: {
+        "R2_WRITE_ENDPOINT": "https://example.invalid", "R2_WRITE_ACCESS_KEY_ID": "wkeyid",
+        "R2_WRITE_SECRET_ACCESS_KEY": "wsecret"})
+    built = []
+    monkeypatch.setattr(r2_util, "_boto3_client", lambda *a, **k: built.append(a) or None)
+    with pytest.raises(r2_util.ReadKeyMissing):
+        C.open_client()
+    keys = tmp_path / "keys.txt"
+    keys.write_text("series/a.csv\n")
+    rc = C.main(["head", "--bucket", "b", "--keys-file", str(keys), "--out", str(tmp_path / "h.tsv")])
+    out = capsys.readouterr().out
+    assert rc == C.EXIT_REFUSED and built == []
+    assert "R2_READ_ACCESS_KEY_ID" in out and "wsecret" not in out and "wkeyid" not in out
 
 
 def test_the_hook_runs_before_any_other_before_call_responder(tmp_path, monkeypatch):
@@ -477,7 +500,7 @@ def test_a_planted_endpoint_in_a_list_failure_or_client_build_is_reduced(tmp_pat
     assert rc == C.EXIT_REFUSED and "cloudflarestorage" not in printed and "FAILED: RuntimeError" in printed
 
 
-_OWN = {"Refused", "VoidListing", "WriteRefused"}
+_OWN = {"Refused", "VoidListing", "WriteRefused", "ReadKeyMissing"}   # ReadKeyMissing: core.r2_util, names only
 
 
 def _message_leaks(src):

@@ -1,10 +1,13 @@
 """Shared R2 (S3-compatible) client + helpers for the cutover scripts.
 
-Reads credentials from the gitignored .env. Prefers WRITE keys (R2_WRITE_*) and
-falls back to READ keys (R2_READ_*). Never prints secrets. A client is only built
-when real creds are present; placeholder values (e.g. '...') are treated as absent
-so a dry-run works with nothing configured and the real run fails loudly if asked
-to write without write creds.
+Reads credentials from the gitignored .env (real environment variables win). write=True takes the
+WRITE pair (R2_WRITE_*) or nothing. write=False takes EACH field from R2_READ_* when it is real and
+otherwise from R2_WRITE_* - per field, so a missing read name silently yields the write key (or a
+mix), while creds() still says mode "read". A tool that must hold ONLY the read-only key asks for
+client(write=False, require_read_key=True) (read_key_creds()): no fallback, it refuses instead.
+Never prints secrets. A client is only built when real creds are present; placeholder values
+(e.g. '...') are treated as absent so a dry-run works with nothing configured and the real run
+fails loudly if asked to write without write creds.
 """
 from __future__ import annotations
 
@@ -103,8 +106,48 @@ def creds(write: bool = False) -> dict | None:
     return None
 
 
-def client(write: bool = False, pool: int | None = None):
-    """Build a boto3 S3 client for R2, or raise a clear error if creds are missing."""
+READ_KEY_NAMES = ("R2_READ_ACCESS_KEY_ID", "R2_READ_SECRET_ACCESS_KEY")
+
+
+class ReadKeyMissing(RuntimeError):
+    """require_read_key=True and the read-only key pair is not usable. The message names variable NAMES
+    only, never a value."""
+
+
+def read_key_creds() -> dict:
+    """{endpoint, key, secret, mode="read-key"} from the READ-ONLY key pair, or raise ReadKeyMissing.
+
+    NO FALLBACK: the access key id and the secret come only from R2_READ_ACCESS_KEY_ID and
+    R2_READ_SECRET_ACCESS_KEY (real values, not placeholders; a real environment variable wins over
+    .env, as in load_env). Only the endpoint may come from R2_WRITE_ENDPOINT: it is the account URL,
+    not a credential. A read key id equal to the write key id is refused too - that is the write key
+    pasted into the read slot. The comparison is in-process; no value is printed or returned to the
+    caller's output. It catches ONLY that paste: a key with a different id is not thereby proven
+    read-only - only R2 refusing a PUT made with it shows that, and only at that moment."""
+    e = load_env()
+    missing = [k for k in READ_KEY_NAMES if not _real(e.get(k))]
+    if missing:
+        raise ReadKeyMissing(f"R2 read-only key not set: {missing} (names only) in {ENV} or the environment; "
+                             "require_read_key=True does not fall back to the write key")
+    ak, sk = _real(e.get(READ_KEY_NAMES[0])), _real(e.get(READ_KEY_NAMES[1]))
+    if ak == _real(e.get("R2_WRITE_ACCESS_KEY_ID")):
+        raise ReadKeyMissing("R2_READ_ACCESS_KEY_ID equals R2_WRITE_ACCESS_KEY_ID: the read slot holds the "
+                             "write key - refused")
+    ep = _real(e.get("R2_READ_ENDPOINT")) or _real(e.get("R2_WRITE_ENDPOINT"))
+    if not ep:
+        raise ReadKeyMissing("neither R2_READ_ENDPOINT nor R2_WRITE_ENDPOINT is set (names only)")
+    return {"endpoint": ep, "key": ak, "secret": sk, "mode": "read-key"}
+
+
+def client(write: bool = False, pool: int | None = None, *, require_read_key: bool = False):
+    """Build a boto3 S3 client for R2, or raise a clear error if creds are missing.
+
+    require_read_key=True: the read-only key pair or ReadKeyMissing (read_key_creds), never the
+    write key. It cannot be combined with write=True."""
+    if require_read_key:
+        if write:
+            raise ValueError("require_read_key=True with write=True: a read-only key cannot write")
+        return guard_client(_boto3_client(read_key_creds(), pool), reads_after_t0=False)
     c = creds(write=write)
     if c is None:
         raise RuntimeError(

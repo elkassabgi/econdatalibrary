@@ -142,14 +142,17 @@ def test_open_client_is_the_read_client_behind_both_locks(tmp_path, monkeypatch)
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "NO_CUTOVER"))
     asked = []
 
-    def fake_creds(write=False):
-        asked.append(write)
-        return {"endpoint": "https://example.invalid", "key": "test", "secret": "test",
-                "mode": "write" if write else "read"}
-    monkeypatch.setattr(r2_util, "creds", fake_creds)
+    def fake_env():
+        asked.append(1)
+        return {"R2_WRITE_ENDPOINT": "https://example.invalid", "R2_WRITE_ACCESS_KEY_ID": "wkeyid",
+                "R2_WRITE_SECRET_ACCESS_KEY": "wsecret", "R2_READ_ACCESS_KEY_ID": "rkeyid",
+                "R2_READ_SECRET_ACCESS_KEY": "rsecret"}
+    monkeypatch.setattr(r2_util, "load_env", fake_env)
     ro = F.open_client()
-    assert isinstance(ro, F.GetOnlyClient) and asked == [False]
+    assert isinstance(ro, F.GetOnlyClient) and asked == [1]
     raw = ro._client
+    frozen = raw._request_signer._credentials.get_frozen_credentials()
+    assert (frozen.access_key, frozen.secret_key) == ("rkeyid", "rsecret")   # the READ pair signs, never "wkeyid"
     signed = _wire_recorders(raw)
     for op, kw in WRITES:
         with pytest.raises(F.WriteRefused):
@@ -160,6 +163,24 @@ def test_open_client_is_the_read_client_behind_both_locks(tmp_path, monkeypatch)
     with pytest.raises(_Sent):                          # control: a GET is signed and would be sent
         ro.get_object(Bucket="b", Key=KEY_PLAIN)
     assert signed == ["GetObject"]
+
+
+def test_without_the_read_key_it_refuses_and_never_takes_the_write_key(tmp_path, monkeypatch, capsys):
+    """2026-11-29: only the WRITE pair set -> REFUSED (exit 2, names printed), no client built, no fallback."""
+    from core import cutover, r2_util
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "NO_CUTOVER"))
+    monkeypatch.setattr(r2_util, "load_env", lambda: {
+        "R2_WRITE_ENDPOINT": "https://example.invalid", "R2_WRITE_ACCESS_KEY_ID": "wkeyid",
+        "R2_WRITE_SECRET_ACCESS_KEY": "wsecret"})
+    built = []
+    monkeypatch.setattr(r2_util, "_boto3_client", lambda *a, **k: built.append(a) or None)
+    with pytest.raises(r2_util.ReadKeyMissing):
+        F.open_client()
+    rc = F.main(["--bucket", "b", "--ids-file", _ids(tmp_path, [ID_PLAIN]), "--dest", str(tmp_path / "o")],
+                dest_guard=lambda p: p)
+    out = capsys.readouterr().out
+    assert rc == F.EXIT_REFUSED and built == []
+    assert "R2_READ_ACCESS_KEY_ID" in out and "wsecret" not in out and "wkeyid" not in out
 
 
 def test_the_hook_runs_before_another_before_call_responder(tmp_path, monkeypatch):
@@ -487,7 +508,7 @@ def test_a_gzip_bomb_is_bounded(monkeypatch):
     assert F._gunzip_bounded(_gz(b"a" * 50), 100) == b"a" * 50                  # control
 
 
-_OWN = {"Refused", "WriteRefused", "_OverCap", "_RowFail"}
+_OWN = {"Refused", "WriteRefused", "_OverCap", "_RowFail", "ReadKeyMissing"}   # ReadKeyMissing: names only
 
 
 def _message_leaks(src):
