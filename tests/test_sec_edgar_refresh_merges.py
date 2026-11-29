@@ -107,5 +107,5 @@ def test_the_r2_client_exists_for_dry_runs_too():
     nothing to compare against and would have reported every company as new."""
     from tools import refresh_sec_edgar as R
     src = inspect.getsource(R.main)
-    i_client, i_apply = src.index("client = r2_util.client()"), src.index("if a.apply:")
+    i_client, i_apply = src.index("client = r2_util.client("), src.index("if a.apply:")
     assert i_client < i_apply, "the R2 client is still gated behind --apply"

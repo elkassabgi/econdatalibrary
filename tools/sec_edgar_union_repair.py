@@ -142,7 +142,7 @@ def main() -> int:
 
     import duckdb
     from core import r2_util
-    s3 = r2_util.client()
+    s3 = r2_util.client(write=bool(a.apply))       # --apply COPYs and PUTs; a read client could not
     con = duckdb.connect()
     print(f"MODE: {'APPLY' if a.apply else 'REPORT ONLY'}   {len(names)} company(ies)\n")
     ok = 0

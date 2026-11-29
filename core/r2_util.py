@@ -1,7 +1,10 @@
 """Shared R2 (S3-compatible) client + helpers for the cutover scripts.
 
-Reads credentials from the gitignored .env. Prefers WRITE keys (R2_WRITE_*) and
-falls back to READ keys (R2_READ_*). Never prints secrets. A client is only built
+Reads credentials from the gitignored .env. client(write=True) uses the WRITE keys
+(R2_WRITE_*) only. client() / client(write=False) takes the READ keys (R2_READ_*) FIRST and
+falls back to the WRITE keys only when a read value is absent - so where a read-only key is
+set, a read client cannot PUT, COPY or DELETE: every R2 write must ask for write=True
+(tests/test_r2_writers_use_write_client.py). Never prints secrets. A client is only built
 when real creds are present; placeholder values (e.g. '...') are treated as absent
 so a dry-run works with nothing configured and the real run fails loudly if asked
 to write without write creds.

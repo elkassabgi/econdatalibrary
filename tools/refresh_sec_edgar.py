@@ -1298,7 +1298,9 @@ def main():
     client = None
     try:
         from core import r2_util
-        client = r2_util.client()
+        # a dry run only reads (read key); --apply PUTs below, so it needs the write key: a read client
+        # takes R2_READ_* first, and that key cannot PUT
+        client = r2_util.client(write=bool(a.apply))
     except Exception as e:                                    # noqa: BLE001
         if a.apply:
             raise
