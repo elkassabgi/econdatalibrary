@@ -84,8 +84,9 @@ def _save_cursor(blob, after: str) -> None:
     if not cutover.is_cut_over():                     # after T0: the local file below only (R2 is frozen)
         try:
             from core import r2_util
-            r2_util.client().put_object(Bucket=BUCKET, Key=BOOKMARK, Body=body,
-                                        ContentType="application/json")
+            # write=True: a read client takes R2_READ_* first, and that key cannot PUT (R2 answers 403)
+            r2_util.client(write=True).put_object(Bucket=BUCKET, Key=BOOKMARK, Body=body,
+                                                  ContentType="application/json")
             wrote.append("r2")
         except Exception as e:                                        # noqa: BLE001
             print(f"  (bookmark: R2 write failed, {type(e).__name__}) ", flush=True)

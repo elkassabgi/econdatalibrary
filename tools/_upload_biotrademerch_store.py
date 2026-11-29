@@ -30,7 +30,7 @@ def main() -> int:
     local = os.path.abspath(LOCAL)
     size = os.path.getsize(local)
     print(f"[{time.strftime('%H:%M:%SZ', time.gmtime())}] uploading {size:,} bytes -> r2://{BUCKET}/{KEY}", flush=True)
-    c = r2_util.client()
+    c = r2_util.client(write=True)   # it uploads; a read client takes R2_READ_*, which cannot PUT
     cfg = TransferConfig(multipart_threshold=64 * 1024 * 1024,
                          multipart_chunksize=64 * 1024 * 1024,
                          max_concurrency=4)
