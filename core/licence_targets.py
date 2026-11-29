@@ -12,7 +12,7 @@ WHAT to remove. This module owns WHERE, so the answer changes in one place at T0
       must first put anything removed after T0 on the edge denylist (plan, step 6 fallback). skip_d1() says so.
 
 Every key is re-checked against the caller's terminated prefixes before it is removed (the R112/R129 trap:
-'imf_fsi' must never sweep 'imf_fsi_direct'), whichever backend holds it.
+'imf_x' must never sweep 'imf_x_direct'), whichever backend holds it.
 """
 from __future__ import annotations
 

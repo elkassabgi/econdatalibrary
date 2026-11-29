@@ -22,6 +22,7 @@ from collections import Counter
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
 from . import config, registry
+from .calendars import closed_test, daily_data_clock, holiday_test, weekends_open
 from .state import StateStore
 from .strategies.base import CADENCE_DAYS, NON_FAILURE_NOTES, PROBE_NOTE
 
@@ -108,13 +109,23 @@ def _age_days(iso, now):
     return max(0.0, age)
 
 
-def _business_age_days(iso, now) -> "float | None":
-    """Age counted in BUSINESS days (Mon-Fri) — for daily-cadence market/FX
-    sources that legitimately publish nothing on weekends. A Friday observation
+def _business_age_days(iso, now, calendar=None) -> "float | None":
+    """Age counted in BUSINESS days (Mon-Fri) — for market/FX sources with a daily
+    data clock that legitimately publish nothing on weekends. A Friday observation
     checked Monday 08:45 UTC is 3.04 calendar days old but only ~1 business day
     old; the calendar version red-flagged every live FX source every Monday
     morning (observed 2026-07-13: cnb + frankfurter, succ_age 0d, gate failure).
-    Weekend days between the observation and now simply don't count."""
+    Weekend days between the observation and now simply don't count.
+
+    `calendar` is the source's registry `business_calendar` (updater/calendars.py), and
+    calendars.closed_test(calendar) is the whole rule for which days do not count.
+    us_federal_reserve: that publisher's holidays do not count either, exactly as a Saturday
+    does not (ofr read RED-DATA on 2026-11-27 holding OFR's own newest obs (11-24) because
+    Thanksgiving 11-26 counted as a business day, 3.4 > 3). every_day: NO day is deducted -
+    the publisher dates observations seven days a week (defillama), so the result is the
+    calendar age. None, or a name calendars.py does not know, means weekends only: the
+    pre-2026-11-27 arithmetic, pinned against a verbatim copy of it by
+    tests/test_health_business_calendar.py."""
     cal = _age_days(iso, now)
     if cal is None:
         return None
@@ -125,10 +136,12 @@ def _business_age_days(iso, now) -> "float | None":
         obs = datetime.fromisoformat(s)
     except Exception:
         return cal
-    weekend = 0.0
+    _closed = closed_test(calendar)   # Sat/Sun, plus a declared calendar's holidays; nothing for every_day
+
+    weekend = 0.0   # whole and partial days the publisher is closed: Sat/Sun, plus declared holidays
     d = obs.date()
     while d < now.date():
-        if d.weekday() >= 5:  # whole Sat/Sun days between obs and now
+        if _closed(d):  # whole Sat/Sun (and declared holiday) days between obs and now
             weekend += 1.0
         d += timedelta(days=1)
     # ...and the PARTIAL day we are standing in. The loop stops at now.date(), so the
@@ -139,7 +152,8 @@ def _business_age_days(iso, now) -> "float | None":
     # newest observation (both verified 2026-07-22 by direct query). Deducting today's
     # elapsed fraction makes weekend ages land on whole days, so a source that is level
     # with upstream stays quiet Sat/Sun and only goes RED once a business day passes it by.
-    if now.weekday() >= 5:
+    # A declared holiday today is treated the same way.
+    if _closed(now.date()):
         weekend += (now - datetime.combine(now.date(), dtime(0), tzinfo=now.tzinfo)).total_seconds() / 86400.0
     # Round before returning: cal and weekend are both fractions of a day, so their
     # difference lands on values like 3.0000000000000004 at some times of day but 3.0 at
@@ -1181,6 +1195,22 @@ def data_clock_days(entry) -> float:
     return data_days
 
 
+def data_clock_age(entry, newest_obs, now) -> "float | None":
+    """The age of `newest_obs` at `now` that assess() compares with data_clock_days(entry).
+
+    A DAILY data clock (calendars.daily_data_clock: data_cadence if declared, else cadence, is daily) counts
+    business days - Sat/Sun and any declared `business_calendar` holidays left out, nothing left out for
+    `every_day`; every other clock counts calendar days, because data_clock_days counts calendar days.
+
+    KEYED ON THE LATENESS CADENCE, NOT ON `cadence` (2026-11-28). data_clock_days has read `data_cadence or
+    cadence` since dst's check cadence went monthly -> daily (2026-08-02, R233), but this switch kept reading
+    `cadence`, so dst's MONTHLY 84-day clock was compared with a BUSINESS-day age and fired at ~116-118
+    calendar days. registry.validate allows a business_calendar on exactly the entries this reads it for."""
+    if daily_data_clock(entry):
+        return _business_age_days(newest_obs, now, entry.get("business_calendar"))
+    return _age_days(newest_obs, now)
+
+
 def observed_values(units, cursors) -> list:
     """The values the recency signal reads: every non-empty per-series cursor, then every unit's last_obs_date."""
     obs_vals = [v for v in cursors.values() if v]
@@ -1371,10 +1401,14 @@ def assess(store=None) -> dict:
         # recency() is that call; newest_observed() is the same read for the scheduler's re-check.
         frontier, newest_obs = recency(e, obs_vals, now)
         obs_age = _age_days(newest_obs, now)
-        # staleness is judged in BUSINESS days for daily sources (FX/market feeds
-        # publish nothing Sat/Sun — calendar age red-flagged every Monday morning);
-        # calendar days for everything else. Display keeps calendar obs_age.
-        eff_obs_age = _business_age_days(newest_obs, now) if cadence == "daily" else obs_age
+        # staleness is judged in BUSINESS days for a source whose DATA CLOCK is daily (FX/market
+        # feeds publish nothing Sat/Sun — calendar age red-flagged every Monday morning);
+        # calendar days for everything else. Display keeps calendar obs_age. See data_clock_age.
+        eff_obs_age = data_clock_age(e, newest_obs, now)
+        # The calendar the data clock APPLIED (None when none was): shown in the row and the table, so an
+        # OK that holds only because a holiday was deducted is never silent (review of PR #339, finding 5).
+        bcal = (e.get("business_calendar")
+                if daily_data_clock(e) and holiday_test(e.get("business_calendar")) is not None else None)
 
         # Discontinued series: individual series with no new obs in >2 years. These are
         # INFORMATIONAL only (old currencies like ATS/BEF/ECU, retired indicators) — a
@@ -1700,6 +1734,11 @@ def assess(store=None) -> dict:
             # does it reach". Equal for the ~70% of units that publish no forward data.
             "frontier_obs": frontier,
             "newest_obs_age_d": round(obs_age, 1) if obs_age is not None else None,
+            # The age the DATA CLOCK judged (data_clock_age): business days (weekends and any declared holidays
+            # left out) for a daily DATA clock, calendar days for every_day and for every other clock - and the
+            # declared calendar it applied, if any.
+            "data_clock_age_d": round(eff_obs_age, 2) if eff_obs_age is not None else None,
+            "business_calendar": bcal,
             # Surfaced so an OK that depends on an upstream claim is never silent —
             # a reader can see WHICH claim is holding the source green, and when it
             # was last checked.
@@ -1733,6 +1772,7 @@ def assess(store=None) -> dict:
             "run_location": "unknown", "health": "ATTENTION",
             "last_success_age_d": None, "last_attempt_age_d": None,
             "newest_obs": None, "frontier_obs": None, "newest_obs_age_d": None,
+            "data_clock_age_d": None, "business_calendar": None,
             "upstream_verified": None, "n_series_tracked": 0, "n_discontinued": 0,
             "discontinued_series": [],
             "attention": [
@@ -1943,6 +1983,11 @@ def main():
         note = ""
         _rf = [x for x in (r.get("repeat_failure") or []) if x["list"] == "stuck"]
         stuck_mark = f"STUCKx{max(x['runs'] for x in _rf)} " if _rf else ""
+        if r.get("business_calendar") and r.get("data_clock_age_d") is not None:
+            # obs_age is calendar days; say which calendar the verdict used, and the age it judged: business
+            # days (bd), or calendar days (cd) under a calendar that publishes on weekends (every_day)
+            _unit = "cd" if weekends_open(r["business_calendar"]) else "bd"
+            stuck_mark += f"bcal={r['business_calendar']}:{r['data_clock_age_d']:.1f}{_unit} "
         if r["attention"]:
             note = "attn=" + ",".join(r["attention"])
         elif r["n_discontinued"]:

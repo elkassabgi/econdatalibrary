@@ -1249,6 +1249,16 @@ sources:
     its parquet idempotently — a plain re-run already refreshes catalog/overview/chains/tvl correctly; gate is implicit-newest-day,
     no date param exists.
   cadence: daily
+  # MEASURED 2026-11-28 (branch fix/gate-dst-defillama): DeFiLlama dates a point for every calendar day,
+  # weekends included (the fetcher dates each point from the publisher's own epoch, defillama.py:206). On
+  # the 7 weekend gates of the updater-daily runs 2026-11-07..11-28 (runs 42373313368, 42482427448,
+  # 43564329027, 43683546155, 44873516533, 44991912787, 46114644401) defillama's newest_obs was the gate's
+  # own date 7 of 7 times (Sat 11-07 -> 11-07, Sun 11-08 -> 11-08, ... Sat 11-28 -> 11-28); the 8 business-
+  # day publishers on the same gates (bcrp boc cnb fed_board frankfurter nyfed ofr riksbank) 0 of 56. With
+  # weekends deducted, Thursday's point read 2.25 business days at Monday 06Z (OK) where it is 4.25 calendar
+  # days old. NOT measured: the publisher's API (no request was made). Rule: updater/calendars.py; pinned by
+  # tests/test_health_business_calendar.py and tests/test_health_data_clock_cadence.py.
+  business_calendar: every_day
   refresh_cost: medium
   out_dir: defillama
   review: true
@@ -3615,6 +3625,13 @@ sources:
   strategy_reason: Fetched via the St. Louis Fed API, which exposes a server-side observation_start date filter; derive it from each series'
     stored max(obs_date) and pull only the tail.
   cadence: daily
+  # MEASURED 2026-11-27 (branch fix/health-business-day-holidays): the New York Fed's SOFR, OBFR and TGCR
+  # (the rates this fetcher reads from FRED) carry no value on exactly the 85 weekdays 2018-04-03..2026-11-24
+  # that the us_federal_reserve rule names, and a value on every other weekday: 0 misses in each direction.
+  # Instrument: OFR's fnyr dataset, which republishes these rates (API dump of 2026-11-27). NOT measured: the
+  # SOFR averages and index series this fetcher also reads. Rule and evidence: updater/calendars.py; pinned
+  # by tests/test_health_business_calendar.py.
+  business_calendar: us_federal_reserve
   refresh_cost: fast
   out_dir: nyfed
   review: true
@@ -3764,6 +3781,14 @@ sources:
   strategy_reason: OFR v1/series/dataset endpoint accepts a server-side &mindate=YYYY-MM-DD date filter, so fetch only obs
     newer than stored max(obs_date) per dataset and merge/de-dup.
   cadence: daily
+  # MEASURED 2026-11-27 (branch fix/health-business-day-holidays): OFR's daily data follow the Federal
+  # Reserve Banks' holidays. In the OFR API dumps of 2026-11-27 (datasets fnyr + repo, 194 daily series),
+  # the weekdays 2016-03-01..2026-11-24 with no value in any series are exactly the 104 weekdays that the
+  # us_federal_reserve rule names: 0 misses in each direction. A Saturday holiday closes no Friday: all 7
+  # such Fridays carry values (effective fed funds and OBFR at least). Without this the 2026-11-27 gate
+  # read ofr RED-DATA while it held OFR's own newest obs (11-24; Thanksgiving 11-26 counted as a business
+  # day). Rule and evidence: updater/calendars.py; pinned by tests/test_health_business_calendar.py.
+  business_calendar: us_federal_reserve
   refresh_cost: fast
   out_dir: ofr
   review: true
@@ -4712,6 +4737,10 @@ sources:
   # retry drain must not write them too (lane design review 2026-09-23, finding 3). Adding this key
   # does NOT change the source count (R347: no EXPECTED_SOURCE_COUNT bump).
   served_by: lane
+  # THE LANE AFTER T0 (T0 item B3, 2026-11-28): jobs/statcan_lane.py refuses once econ is cut over, and this module
+  # serves statcan from the self-hosted store instead (it refuses BEFORE T0). Read by tools/selfhost/t0_ready.py
+  # (statcan-lane) and tools/guard_heartbeat.py. A field add: no EXPECTED_SOURCE_COUNT bump (R347).
+  lane_post_t0: jobs/statcan_selfhost_lane.py
   cadence: weekly
   refresh_cost: giant
   out_dir: statcan

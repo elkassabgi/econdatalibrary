@@ -919,7 +919,7 @@ def _mixed_catalogue(path):
         ("statcanX", "statcan"),
         ("statcan:12100147#1", "ons"),          # RX23: a statcan-shaped id under ANOTHER source_id
         ("ons:x", "ons"),
-        ("fred:GDP", "fred"),
+        ("zzsrc:GDP", "zzsrc"),
     ])
     con.commit()
     con.close()
