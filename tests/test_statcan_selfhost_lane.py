@@ -1854,7 +1854,6 @@ STATCAN_REGION_WRITERS = {
     "tools/catalog_statcan_tables.py": ("refuses", "writes the catalogue, never the store; refuses its cloud steps after T0"),
     "tools/series_census.py": ("refuses", "writes _aqueduct/stats.json, never statcan's region"),
     "tools/refresh_served_facts.py": ("refuses", "writes site facts, never statcan's region"),
-    "core/apply_stage0b.py": ("refuses", "a catalogue stage, never statcan's store"),
     "updater/orchestrate.py": ("refuses", "served_by: lane keeps its CSV phase and retry drain off statcan"),
     "catalog/gen_site.py": ("elsewhere", "writes catalog/site pages"),
     "tools/guard_heartbeat.py": ("elsewhere", "writes the beat key and its own status"),
