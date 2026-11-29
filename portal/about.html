@@ -414,7 +414,7 @@ addEventListener("load", function () {
       if (!EKD.isLoggedIn()) return;
       EKD.getAccessToken().then(function (tok) {
         if (!tok) return null;
-        return fetch('https://api.hfdatalibrary.com/v1/me',
+        return fetch('https://api.hfdatalibrary.com/v1/auth/me',
                      { headers: { Authorization: 'Bearer ' + tok } })
           .then(function (r) { return r.ok ? r.json() : null; });
       }).then(function (me) {
