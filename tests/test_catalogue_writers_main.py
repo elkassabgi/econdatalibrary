@@ -50,6 +50,9 @@ ARGS = {
     "tools/delist_timeless_tables.py": {"write": ["--apply"], "dry": []},
     "tools/apply_series_names.py": {"write": ["--apply"], "dry": ["--measure"]},
     "tools/refresh_flowgrain_dates.py": {"write": ["--source", "zz", "--apply"], "dry": ["--source", "zz", "--dry-run"]},
+    "tools/selfhost/reconcile_catalogue.py": {"write": ["apply", "--out", "o", "--plan", "p", "--plan-sha", "s",
+                                                        "--fts-measure", "m"],
+                                              "dry": ["classify", "--out", "o", "--snapshot-dir", "d"]},
 }
 
 
@@ -153,6 +156,7 @@ EXPECTED_WRITERS = {
     "tools/delist_timeless_tables.py",                                             # joined 2026-11-17 (t0_ready)
     "core/backfill_coverage.py", "pipeline/title_bea.py", "tools/apply_series_names.py",
     "tools/refresh_flowgrain_dates.py",                                            # joined 2026-11-17 (t0_ready)
+    "tools/selfhost/reconcile_catalogue.py",                                       # joined 2026-11-28 (T0 B24)
     "tools/selfhost/r888_licence_sweep.py",                                        # joined 2026-11-28 (B32)
     "tools/selfhost/r888_licence_rename.py",                                       # joined 2026-11-28 (B35)
 }
@@ -188,9 +192,10 @@ LOCK_INSIDE_MAIN = {"tools/refresh_sec_edgar.py", "tools/selfhost/r888_licence_s
 # import ...`, a relative `from . import catalog` in core/ and a plain `import catalog` anywhere - not an
 # importlib call or a transitive caller. Those are the early warning. THE GUARD is connect_path refusing an
 # unlocked write to the build after T0, which test_the_library_writer_premise RUNS.
+# core/apply_stage0b.py and core/build_registry.py left this set in B34: they refuse BEFORE and after T0 and no
+# longer import the library at all (tests/test_legacy_seeders_refuse.py).
 LIBRARY_WRITERS = {
-    "core/catalog.py": {"core/apply_stage0b.py", "core/build_registry.py", "jobs/ingest_eurostat.py",
-                        "jobs/ingest_sec_edgar.py", "jobs/run_connector.py"},
+    "core/catalog.py": {"jobs/ingest_eurostat.py", "jobs/ingest_sec_edgar.py", "jobs/run_connector.py"},
 }
 
 

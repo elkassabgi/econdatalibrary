@@ -30,7 +30,7 @@ EXCLUDED = {
     "coingecko-display-only",   # dropped per storage critic
     "altme-attrib",             # Alternative.me -- dropped with CoinGecko
     "vendor-no-redist",         # Alpha Vantage, Finnhub, Tiingo, Polygon, Alpaca, ...
-    "cc-by-nc",                 # WHO GHO, Yale EPI
+    "cc-by-nc",                 # WHO, Yale EPI
     "proprietary",              # LBMA/ICE metals, Baltic Dry, FINRA TRACE, MSRB EMMA
 }
 
