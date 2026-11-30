@@ -214,9 +214,16 @@ def test_the_tick_asks_the_tested_decision_and_the_fixed_age_rule_is_gone():
     assert "if ($wedge.Wedged) {" in branch
     # the tick feeds the decision the SIDE FILE, not the lock (review W1: the live-tick tests that would
     # catch a swap are Windows-only and skip on CI, so pin the wiring as text here)
-    read_dl = body.index("if (Test-Path $deadlineFile) { $dlLine = Get-Content $deadlineFile -First 1 }")
-    assert ifdue < read_dl < call
-    assert body.count("$dlLine = Get-Content") == 1
+    # Statements only (a commented-out read must not count), and adjacent: nothing may reassign $dlLine
+    # between the side-file read and the call (review C1 of #362).
+    stmts = [ln.strip() for ln in body[ifdue:floor].splitlines()
+             if ln.strip() and not ln.strip().startswith("#")]
+    i = stmts.index("$dlLine = $null")
+    assert stmts[i + 1:i + 3] == [
+        "if (Test-Path $deadlineFile) { $dlLine = Get-Content $deadlineFile -First 1 }",
+        "$wedge = Test-LockWedged -NowUtc ([DateTime]::UtcNow) `",
+    ]
+    assert "$deadlineFile = Join-Path $logDir 'local_heavy.deadline'" in body
     # statements only: the comment above the check still tells the history of the old rule
     code = "\n".join(ln for ln in body[ifdue:floor].splitlines() if not ln.strip().startswith("#"))
     for forbidden in ("$lockAgeH", "-gt 8)", "274 min", "Remove-Item", "Release-LocalHeavyLock", "Stop-Process"):
