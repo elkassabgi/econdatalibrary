@@ -33,10 +33,13 @@ tool prints passes through _redact() first, so even an exception message that qu
 "***". Masking it in the job log (::add-mask::) is done by the workflow, not here: the mask command
 itself would put the key on stdout. A missing secret is exit 2 with an owner-step message, never a pass.
 
-R2 ACCESS. core.r2_util.client(write=False), wrapped in tools.r2_object_fetch.GetOnlyClient: every S3
-operation but GetObject is refused before it is signed or sent. In CI the read client falls back to the
-R2_WRITE_* pair (the only pair stored as secrets), so the read-only claim rests on that lock, not on the
-key pair. Refuses after T0 (core.cutover) before credentials load. At most HARD_MAX_IDS ids per run.
+R2 ACCESS. The READ-ONLY key only: core.r2_util.client(write=False, require_read_key=True), wrapped in
+tools.r2_object_fetch.GetOnlyClient. Two locks: the key itself (R2 refuses a write made with it), and the
+GET-only wrapper (every S3 operation but GetObject is refused before it is signed or sent). If
+R2_READ_ACCESS_KEY_ID or R2_READ_SECRET_ACCESS_KEY is not set, the tool refuses with exit 2 and names the
+missing variables. It never falls back to the write key. The workflow passes the two R2_READ_* secrets and
+R2_WRITE_ENDPOINT (the account URL, not a credential). Refuses after T0 (core.cutover) before credentials
+load. At most HARD_MAX_IDS ids per run.
 
 Hermetic tests: tests/test_served_receipt.py (fake HTTP layer and fake S3; no network).
 """
@@ -231,7 +234,8 @@ def check_forward(get: HttpGet, base: str) -> None:
 
 
 def open_r2():
-    """The GET-only R2 client. Refuses after T0 before credentials load."""
+    """The GET-only R2 client on the READ-ONLY key. Refuses after T0 before credentials load, and refuses
+    (never falls back to the write key) when the read key is not set."""
     from core import r2_util                            # noqa: PLC0415
     from core.cutover import CutoverRefused, refuse_if_cut_over   # noqa: PLC0415
     from tools.r2_object_fetch import GetOnlyClient      # noqa: PLC0415
@@ -239,9 +243,11 @@ def open_r2():
         refuse_if_cut_over("tools/served_receipt.py (a GET of the cloud copy)")
     except CutoverRefused as e:
         raise Refused(f"{e}; after T0 this receipt needs a successor that compares with the origin store") from None
-    if r2_util.creds(write=False) is None:
-        raise Refused("R2 read credentials are not set (the workflow passes the R2_* repo secrets)")
-    return GetOnlyClient(r2_util.client(write=False))
+    try:
+        s3 = r2_util.client(write=False, require_read_key=True)
+    except r2_util.ReadKeyMissing as e:                 # its message names variable NAMES only, never a value
+        raise Refused(f"{e} (the workflow passes the R2_READ_* repo secrets)") from None
+    return GetOnlyClient(s3)
 
 
 def parse_ids(text: str | None) -> list[str]:

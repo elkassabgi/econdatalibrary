@@ -222,12 +222,29 @@ def test_newest_date_reads_the_obs_date_column_and_wide_sources_are_na():
     assert R.newest_date(R.data_lines(b"country,year,gdp\nUS,2020,1\n")) == "n/a"
 
 
-def test_the_production_r2_client_is_get_only(monkeypatch):
-    """open_r2 over the real r2_util path, credentials faked: anything but GetObject is refused."""
+# Dummy values only. load_env is replaced, so no .env is read; the real read_key_creds and _boto3_client run.
+_EP = "https://r2.invalid"
+_WRITE_PAIR = {"R2_WRITE_ENDPOINT": _EP, "R2_WRITE_ACCESS_KEY_ID": "wkeyid", "R2_WRITE_SECRET_ACCESS_KEY": "wsecret"}
+_READ_PAIR = {"R2_READ_ACCESS_KEY_ID": "rkeyid", "R2_READ_SECRET_ACCESS_KEY": "rsecret"}
+
+
+@pytest.fixture
+def r2env(monkeypatch):
     from core import r2_util
+    holder = {}
+    monkeypatch.setattr(r2_util, "load_env", lambda: dict(holder))
+    return holder
+
+
+def _signing_pair(get_only):
+    f = get_only._client._request_signer._credentials.get_frozen_credentials()
+    return f.access_key, f.secret_key
+
+
+def test_the_production_r2_client_is_get_only(r2env):
+    """open_r2 over the real r2_util path (env faked): anything but GetObject is refused."""
     from tools.r2_object_census import WriteRefused
-    monkeypatch.setattr(r2_util, "creds", lambda write=False: {"endpoint": "https://r2.invalid", "key": "k",
-                                                              "secret": "s", "mode": "read"})
+    r2env.update({"R2_WRITE_ENDPOINT": _EP}, **_READ_PAIR)
     c = R.open_r2()
     with pytest.raises(WriteRefused):
         c.put_object(Bucket=R.BUCKET, Key="series/x.csv", Body=b"")
@@ -235,6 +252,42 @@ def test_the_production_r2_client_is_get_only(monkeypatch):
         c.delete_object(Bucket=R.BUCKET, Key="series/x.csv")
 
 
-def test_missing_r2_credentials_refuse_clearly():
-    with pytest.raises(R.Refused, match="R2 read credentials are not set"):
+@pytest.mark.parametrize("with_write_pair", [False, True])
+def test_the_read_only_key_signs_never_the_write_key(r2env, with_write_pair):
+    """The CI env (endpoint + read pair) and the desktop env (both pairs): the READ pair signs in both."""
+    if with_write_pair:
+        r2env.update(_WRITE_PAIR)
+    r2env.update({"R2_WRITE_ENDPOINT": _EP}, **_READ_PAIR)
+    assert _signing_pair(R.open_r2()) == ("rkeyid", "rsecret")
+
+
+@pytest.mark.parametrize("present", [(), ("R2_READ_ACCESS_KEY_ID",), ("R2_READ_SECRET_ACCESS_KEY",)])
+def test_only_the_write_key_refuses_and_builds_no_client(r2env, monkeypatch, present):
+    """The old CI env (write pair only), or one read name missing: refuse with the NAMES, build no client,
+    never fall back to the write key and never mix the two pairs."""
+    from core import r2_util
+    built = []
+    monkeypatch.setattr(r2_util, "_boto3_client", lambda *a, **k: built.append(a))
+    r2env.update(_WRITE_PAIR, **{k: _READ_PAIR[k] for k in present})
+    with pytest.raises(R.Refused, match="R2 read-only key not set") as ei:
         R.open_r2()
+    assert built == []
+    msg = str(ei.value)
+    for value in ("wkeyid", "wsecret", "rkeyid", "rsecret"):
+        assert value not in msg, "the refusal names variables, never a value"
+
+
+def test_missing_r2_credentials_refuse_clearly(r2env):
+    with pytest.raises(R.Refused, match="R2 read-only key not set"):
+        R.open_r2()
+
+
+def test_a_read_key_refusal_through_main_is_exit_2(r2env, capsys):
+    """End to end through main with the production factory: no read key -> exit 2 (refused), not a pass."""
+    r2env.update(_WRITE_PAIR)
+    rc = R.main(["--ids", ID_A, "--base", BASE], get=FakeHttp({ID_A: (CSV_A, {})}),
+                environ={R.KEY_ENV: PLANTED_KEY})
+    out, err = capsys.readouterr()
+    assert rc == R.EXIT_REFUSED and "R2_READ_ACCESS_KEY_ID" in err
+    assert "wkeyid" not in out + err and "wsecret" not in out + err
+    _no_key(out, err)
