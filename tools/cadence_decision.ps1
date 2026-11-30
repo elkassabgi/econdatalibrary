@@ -294,3 +294,98 @@ function Get-BackupWindowHold {
     }
     return $o
 }
+
+# --- THE WEDGED ALARM: a live lock past the pass's OWN hard stop (tick side of run_local_heavy.ps1 -IfDue) ---------
+#
+# WHY NOT A FIXED AGE. The alarm used to fire at any lock older than 8 h, on the claim that no legitimate pass runs
+# longer ("run budget <= 274 min"). That claim is stale: AQUEDUCT_RUN_BUDGET_MIN defaults to 2880, the clamp gives a
+# pass the whole time until the next cloud writer, and the 2026-11-29 pass held the lock 13:43Z -> 11-30 01:23Z
+# (~11.7 h, budget ~682 min), ended by its own hard stop (rc 124), and the tick printed WEDGED every 5 minutes for
+# hours. An alarm that cries wolf hides the real wedge it exists for (R446).
+#
+# THE RULE. The pass writes local_heavy.deadline = "<lock pid>,<lock start ticks>,<hard stop, ISO 8601 UTC>" when it
+# derives its hard stop. The watchdog loop kills the updater at that instant; after it only the tail runs (killed-unit
+# recorder, push-state - slowest of 118 measured was 18.7 min - progress probe, release). So the lock is WEDGED only
+# when now > hard stop + $WedgedMarginMin. The side file counts only when its pid and start ticks equal the lock's
+# own first line: a file left by an earlier pass (or a reused pid) names a different identity and is ignored.
+#
+# THE FALLBACK, when there is no valid side file: the old rule, lock age > $WedgedFallbackHours (8). With this
+# runner a pass writes the side file right after pull-state (slowest measured pull 36.1 min), so a live lock that is
+# 8 h old with no deadline is itself abnormal - a pass stuck in pull-state, or one that could not write the file.
+# The only legitimate case is a pass started by an OLDER copy of the runner, before the file existed: that pass may
+# raise the old false alarm once. The other candidate, 2880 + grace (~48 h), was rejected: it would hide a wedge in
+# pull-state for two days, which is the silence R446 is about.
+#
+# THE CEILING ON A DEADLINE (review of this change, F1/F2). A deadline is trusted only when it is at most
+# $WedgedDeadlineMaxHours (24) after the lock was written; otherwise the fallback applies. Why 24: a CLAMPED pass
+# (the scheduled pass before T0) ends before the next cloud state writer, and updater-daily writes every day at
+# 06:00Z, so its hard stop is always less than 24 h after its lock. An UNCLAMPED pass (-SkipCiCheck, or after T0)
+# has hard stop = start + 2880 + 10 min, about 48 h: trusting that would make the R446 case - a 19 h livelock - silent
+# for two days. Such a deadline (and a corrupt one, e.g. year 9999) is set aside, so the 8 h fallback holds. Known
+# cost: an unclamped pass that legitimately runs past 8 h is still reported as WEDGED, as it was before this change.
+$script:WedgedMarginMin        = 30
+$script:WedgedFallbackHours    = 8
+$script:WedgedDeadlineMaxHours = 24
+
+function Test-LockWedged {
+    <#
+      .SYNOPSIS
+      Is a LIVE local_heavy lock wedged? A pure function: the caller reads the files and the clock.
+
+      LockLine is the lock's first line ("<pid>,<start ticks>"); DeadlineLine is local_heavy.deadline's first line
+      or $null. Returns Wedged, Basis ('deadline' or 'fallback'), DeadlineUtc (when the side file is valid) and Why.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][DateTime] $NowUtc,
+        [Parameter(Mandatory = $true)][DateTime] $LockWriteUtc,
+        [AllowNull()][AllowEmptyString()][string] $LockLine,
+        [AllowNull()][AllowEmptyString()][string] $DeadlineLine,
+        [double] $MarginMin = $script:WedgedMarginMin,
+        [double] $FallbackHours = $script:WedgedFallbackHours,
+        [double] $DeadlineMaxHours = $script:WedgedDeadlineMaxHours
+    )
+    foreach ($n in 'NowUtc', 'LockWriteUtc') {
+        $v = Get-Variable -Name $n -ValueOnly
+        if ($v.Kind -eq [DateTimeKind]::Local) { $v = $v.ToUniversalTime() }
+        elseif ($v.Kind -eq [DateTimeKind]::Unspecified) { $v = [DateTime]::SpecifyKind($v, [DateTimeKind]::Utc) }
+        Set-Variable -Name $n -Value $v
+    }
+    $o = [pscustomobject]@{ Wedged = $false; Basis = 'fallback'; DeadlineUtc = $null; Why = '' }
+    $deadline = $null
+    $whyNo = 'no deadline file'
+    if (-not [string]::IsNullOrWhiteSpace($DeadlineLine)) {
+        $p = $DeadlineLine.Trim() -split ','
+        $lockId = ([string]$LockLine).Trim()
+        if ($p.Count -ne 3) { $whyNo = 'deadline file unreadable' }
+        elseif ([string]::IsNullOrEmpty($lockId) -or (($p[0] + ',' + $p[1]) -ne $lockId)) {
+            $whyNo = 'deadline file belongs to another pass'
+        } else {
+            try {
+                $d = [DateTime]::Parse($p[2], [Globalization.CultureInfo]::InvariantCulture,
+                                       [Globalization.DateTimeStyles]::RoundtripKind)
+                if ($d.Kind -eq [DateTimeKind]::Unspecified) { $d = [DateTime]::SpecifyKind($d, [DateTimeKind]::Utc) }
+                $deadline = $d.ToUniversalTime()
+            } catch { $whyNo = 'deadline file unreadable' }
+            if ($null -ne $deadline -and ($deadline - $LockWriteUtc).TotalHours -gt $DeadlineMaxHours) {
+                $whyNo = ('deadline file names a hard stop more than ' + $DeadlineMaxHours + ' h after the lock ' +
+                          '(an unclamped pass, or a bad value)')
+                $deadline = $null
+            }
+        }
+    }
+    if ($null -ne $deadline) {
+        $o.Basis = 'deadline'
+        $o.DeadlineUtc = $deadline
+        $past = ($NowUtc - $deadline).TotalMinutes
+        $o.Wedged = ($past -gt $MarginMin)
+        $o.Why = ("its own hard stop was " + $deadline.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) +
+                  "Z; it is now " + [math]::Round($past, 1) + " min past it (allowed: " + $MarginMin +
+                  " min for the recorder, push-state and release)")
+        return $o
+    }
+    $ageH = ($NowUtc - $LockWriteUtc).TotalHours
+    $o.Wedged = ($ageH -gt $FallbackHours)
+    $o.Why = ($whyNo + " for this lock, so the fallback applies: held " + [math]::Round($ageH, 1) +
+              " h (allowed: " + $FallbackHours + " h; a pass of this runner records its hard stop right after pull-state)")
+    return $o
+}

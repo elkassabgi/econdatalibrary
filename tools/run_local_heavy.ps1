@@ -109,6 +109,9 @@ $noProgFile = Join-Path $logDir 'local_heavy.last_noprogress'
 . (Join-Path $PSScriptRoot 'pass_priority.ps1')
 
 $lockFile = Join-Path $logDir 'local_heavy.lock'
+# The pass's hard stop, for the WEDGED alarm below: "<lock pid>,<lock start ticks>,<hard stop UTC>". A SIDE
+# file, so the lock's own format (other tools and tests read the lock) does not change.
+$deadlineFile = Join-Path $logDir 'local_heavy.deadline'
 
 if ($IfDue) {
     # Already running? The guard fires every 5 minutes and a real pass takes hours.
@@ -136,21 +139,33 @@ if ($IfDue) {
             }
         } catch { }
         if (-not $stale) {
-            # A LIVE LOCK IS NOT AUTOMATICALLY A HEALTHY ONE. A pass clamps itself to the
-            # next CI window (<= ~274 min) and the per-source cap is 360 min, so NO
-            # legitimate run can hold this lock for many hours. On 2026-08-23 a manual
+            # A LIVE LOCK IS NOT AUTOMATICALLY A HEALTHY ONE. On 2026-08-23 a manual
             # `-Only <giant> -Force` run livelocked and held it for NINETEEN HOURS: the guard
             # stood down every 5 minutes, silently, and the whole local route - statcan,
             # census, oecd, bea, eia - did not run at all. Nothing anywhere reported it,
             # because updater/health.py's route_silence needs THREE DAYS and its own
             # docstring says a short outage on a ~20h cadence is invisible by construction.
             # So say it here, loudly, where the lock actually is (ledger R446).
-            $lockAgeH = ((Get-Date) - (Get-Item $lockFile).LastWriteTime).TotalHours
-            if ($lockAgeH -gt 8) {
-                Say ('WEDGED: local_heavy lock held by pid ' + $lockPid + ' for ' +
-                     [math]::Round($lockAgeH,1) + ' h - longer than any legitimate pass ' +
-                     '(run budget <= 274 min, per-source cap 360 min). The local route is ' +
-                     'NOT updating. Investigate that pid, then delete ' + $lockFile)
+            #
+            # MEASURED AGAINST THE PASS'S OWN HARD STOP, NOT A FIXED AGE. The old rule (lock
+            # older than 8 h, "run budget <= 274 min") was stale: the budget defaults to 2880
+            # and is clamped to the time until the next cloud writer, so the 2026-11-29 pass
+            # legitimately held the lock ~11.7 h and this line cried WEDGED for hours. The
+            # rule, its margin and its fallback are Test-LockWedged in cadence_decision.ps1.
+            try {
+                $dlLine = $null
+                if (Test-Path $deadlineFile) { $dlLine = Get-Content $deadlineFile -First 1 }
+                $wedge = Test-LockWedged -NowUtc ([DateTime]::UtcNow) `
+                             -LockWriteUtc (Get-Item $lockFile).LastWriteTimeUtc `
+                             -LockLine ($lockParts -join ',') -DeadlineLine $dlLine
+                if ($wedge.Wedged) {
+                    Say ('WEDGED: local_heavy lock held by pid ' + $lockPid + ' - ' + $wedge.Why +
+                         '. The local route is NOT updating. Investigate that pid, then delete ' +
+                         $lockFile + ' and ' + $deadlineFile)
+                }
+            } catch {
+                Say ('WEDGED CHECK FAILED for the live lock of pid ' + $lockPid + ': ' +
+                     $_.Exception.Message)
             }
             exit 0
         }
@@ -512,12 +527,22 @@ try {
 
 function Release-LocalHeavyLock {
     # Only if it is still OURS. An aborting run must not free the lock of whoever owns it now.
-    if (-not (Test-Path $script:lockFile)) { return }
+    $mine = $false
+    if (Test-Path $script:lockFile) {
+        try {
+            $p = (Get-Content $script:lockFile -First 1) -split ','
+            if ([int]$p[0] -eq $PID) { $mine = $true }
+        } catch { }
+    }
+    if ($mine) { Remove-Item $script:lockFile -ErrorAction SilentlyContinue }
+    # The hard-stop side file goes too, AFTER the lock (a tick never sees this lock without its deadline), and
+    # only if it is OURS. It is removed even when the lock is already gone, so no stale file is left behind.
     try {
-        $p = (Get-Content $script:lockFile -First 1) -split ','
-        if ([int]$p[0] -ne $PID) { return }
-    } catch { return }
-    Remove-Item $script:lockFile -ErrorAction SilentlyContinue
+        if (Test-Path $script:deadlineFile) {
+            $d = (Get-Content $script:deadlineFile -First 1) -split ','
+            if ($d[0] -eq $PID.ToString()) { Remove-Item $script:deadlineFile -ErrorAction SilentlyContinue }
+        }
+    } catch { }
 }
 
 # ASK THE GATE AGAIN, NOW THAT THE LOCK IS HELD (review AR-470 H1). The first answer was read before the lock; in
@@ -618,6 +643,17 @@ $graceMin = 10
 $hardDeadlineUtc = [DateTime]::UtcNow.AddMinutes([int]$env:AQUEDUCT_RUN_BUDGET_MIN + $graceMin)
 if ($null -ne $postHardStopUtc) { $hardDeadlineUtc = $postHardStopUtc }
 Say ("hard stop at " + $hardDeadlineUtc.ToString('yyyy-MM-dd HH:mm:ss') + "Z")
+# RECORD THE HARD STOP FOR THE WEDGED ALARM (the -IfDue tick, Test-LockWedged): bound to this lock by its pid and
+# start ticks. No ToUniversalTime here: the watchdog below compares UtcNow with this value as it is, and so does
+# the reader (a value without a zone is read as UTC). A failed write only costs the alarm its precision: the tick
+# then uses the conservative fallback.
+try {
+    Set-Content -Path $deadlineFile -Encoding ascii `
+        -Value ($lockText + ',' + $hardDeadlineUtc.ToString('o', [Globalization.CultureInfo]::InvariantCulture))
+} catch {
+    Say ("WARNING: could not write " + $deadlineFile + " (" + $_.Exception.Message + "); the WEDGED alarm " +
+         "falls back to the lock age for this pass")
+}
 # Captured for the killed-unit recorder below: the elapsed it attributes is measured from the
 # moment the updater is launched, matching the log the parser reads.
 $updaterStart = [DateTime]::UtcNow
