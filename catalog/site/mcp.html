@@ -8,7 +8,7 @@
 <meta name="twitter:image" content="https://econdatalibrary.com/assets/og-image.png">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
 <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
-<meta name="description" content="Connect the ElkassabgiData MCP server to Claude, Cursor, Gemini CLI, or ChatGPT: ask in plain English, and your AI finds the exact economic series and downloads it with citations. Step-by-step setup for every client.">
+<meta name="description" content="Connect the ElkassabgiData MCP server to Claude, Claude Code, Cursor, Antigravity CLI, or ChatGPT: ask in plain English, and your AI finds the exact economic series and downloads it with citations. Step-by-step setup for every client.">
 <link rel="canonical" href="https://econdatalibrary.com/mcp">
 <style>
 :root{--navy-light:#243044;--navy:#1a2332;--gold:#d4a843;--g50:#f9fafb;--g100:#f3f4f6;--g200:#e5e7eb;--g300:#d1d5db;--g500:#6b7280;--g600:#4b5563;--g700:#374151;--g800:#1f2937;--blue:#2563eb;--blue-light:#3b82f6;--max-width:1200px;--radius:8px;--serif:Georgia,"Times New Roman",serif;--sans:"Inter",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:"JetBrains Mono","Fira Code",Consolas,monospace}
@@ -87,7 +87,7 @@ footer p{margin-bottom:0}
 .nav{box-shadow:0 2px 8px rgba(0,0,0,.15)}
 .nav-links{display:flex;gap:.1rem;align-items:center;white-space:nowrap}
 .nav-links a{color:rgba(255,255,255,.8);text-decoration:none;padding:.5rem .75rem;
-border-radius:6px;font-size:.875rem;font-weight:500;transition:all .15s;white-space:nowrap;margin-left:0}
+border-radius:6px;font-size:.875rem;font-weight:500;transition:all .15s;white-space:nowrap;margin-left:0;line-height:normal}
 .nav-links a:hover,.nav-links a.active{color:#fff;background:rgba(255,255,255,.1)}
 .status-bar{background:var(--g50);border-bottom:1px solid var(--g200);font-size:.8rem;
 color:var(--g500);min-height:32px;line-height:32px}
@@ -432,7 +432,7 @@ document.querySelectorAll('.cfg-copy').forEach(function (btn) {
     var bar = document.getElementById('keyhint');
     if (bar) {
       bar.className = 'keybar signed';
-      bar.innerHTML = '<strong>Signed in.</strong> Your real API key is already filled into every snippet below. Just copy and paste.';
+      bar.innerHTML = '<strong>Signed in.</strong> Your real API key is already filled into every snippet below &mdash; treat it like a password. Just copy and paste.';
     }
   }
   var key = null;
