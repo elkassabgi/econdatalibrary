@@ -158,12 +158,13 @@ def test_a_running_pass_is_untouched():
     body = _runner()
     assert body.count("Get-BackupWindowHold -NowUtc") == 1, "the runner must ask the window exactly once"
     ifdue = body.index("if ($IfDue) {")
+    wedged_check = body.index("$wedge = Test-LockWedged -NowUtc")     # tests/test_wedged_deadline.py pins the rule
     live_lock_exit = body.index("exit 0", body.index("WEDGED: local_heavy lock held by pid"))
     floor = body.index("$script:SinceLastHours -lt $MinHours")
     call = body.index("Get-BackupWindowHold -NowUtc")
     start = body.index('Say "local heavy updater starting')
     take_lock = body.index("[System.IO.FileMode]::CreateNew")
-    assert ifdue < live_lock_exit < floor < call < start < take_lock
+    assert ifdue < wedged_check < live_lock_exit < floor < call < start < take_lock
     held = body[call:start]
     for forbidden in ("Stop-Process", "Release-LocalHeavyLock", "--pull-state", "--push-state", "Remove-Item"):
         assert forbidden not in held, forbidden
