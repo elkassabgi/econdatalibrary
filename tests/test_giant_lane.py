@@ -24,8 +24,15 @@ from updater import orchestrate, registry, config  # noqa: E402
 from updater.state import StateStore, now_utc  # noqa: E402
 
 # usda (2026-11-19, PR #300): a rollout hold until its first supervised -Only run; exit text in the registry.
-SKIP = {"unctad_tradefoodprocbycat", "unctad_tradefoodcatbyproc", "usda"}
-LAST = {"unctad_biotrademerch"}
+# unctad_biotrademerch (2026-11-30): `last` -> `skip`; no turn ever finished (killed 2026-11-29 at the hard stop
+# after 527.8 min) and the publisher's token is still 10003|2026-07-15T11:40:26, the one its store holds. Exit text in the registry.
+SKIP = {"unctad_tradefoodprocbycat", "unctad_tradefoodcatbyproc", "usda", "unctad_biotrademerch"}
+# No real source is `last` today. The `last` rule keeps its tests through a SYNTHETIC entry (_LAST_ENTRY) fed to
+# the production functions; LAST pins that the real registry declares none, so a new `last` entry must be added here.
+LAST: set = set()
+_LAST_ENTRY = {"source_id": "giant_last_x", "strategy": "bulk_snapshot_if_changed", "cadence": "weekly",
+               "run_location": "local", "desktop_lane": "last",
+               "desktop_lane_exit": "Owner: the project owner. Remove when a turn finishes."}
 
 
 def _reg():
@@ -96,16 +103,35 @@ def _run(tmp_path, monkeypatch, capsys, sources, scheduled):
 
 
 def test_a_skip_unit_is_never_admitted_in_a_scheduled_pass(tmp_path, monkeypatch, capsys):
-    srcs = sorted(SKIP) + ["eia", "unctad_biotrademerch"]
+    srcs = sorted(SKIP) + ["eia"]
     admitted, out = _run(tmp_path, monkeypatch, capsys, srcs, scheduled=True)
     assert not SKIP & set(admitted), admitted
-    assert {"eia", "unctad_biotrademerch"} <= set(admitted), admitted   # 'last' is attempted, not skipped
+    assert "eia" in admitted, admitted                                  # control: an unflagged unit is attempted
     for s in SKIP:
         assert f"GIANT SKIP (ATTENTION) {s}/_all" in out, out[-3000:]
         assert re.search(rf"GIANT SKIP \(ATTENTION\) {s}/_all .*No current route can finish it.*Exit: Owner", out)
     assert re.search(r"GIANT SKIP \(ATTENTION\), not attempted in this scheduled pass: "
-                     r"unctad_tradefoodcatbyproc, unctad_tradefoodprocbycat", out), out[-3000:]
+                     r"unctad_biotrademerch, unctad_tradefoodcatbyproc, unctad_tradefoodprocbycat, usda ", out), \
+        out[-3000:]
     assert "WARNING GIANT SKIP" not in out
+
+
+def test_biotrademerch_is_skipped_in_a_scheduled_pass_and_run_on_request(tmp_path, monkeypatch, capsys):
+    """2026-11-30: the nightly pass (--scheduled) must not admit unctad_biotrademerch; -Only (no --scheduled)
+    still does. Its exit text names both halves of the condition: a new release AND a route that can finish."""
+    sid = "unctad_biotrademerch"
+    admitted, out = _run(tmp_path, monkeypatch, capsys, [sid, "eia"], scheduled=True)
+    assert sid not in admitted and "eia" in admitted, admitted
+    m = re.search(rf"GIANT SKIP \(ATTENTION\) {sid}/_all .*Exit: (.*)", out)
+    assert m, out[-3000:]
+    ex = m.group(1)
+    # the release is keyed on the FULL token: a re-issue may keep the bare version (_unctad.py, AR-411)
+    assert "10003|2026-07-15T11:40:26" in ex and "PUBLISHER MOVED" in ex, ex
+    assert "manual campaign" in ex and "windowed and streaming fetcher" in ex, ex
+    admitted, out = _run(tmp_path, monkeypatch, capsys, [sid], scheduled=False)
+    assert admitted == [sid], admitted
+    assert "GIANT SKIP" not in out
+    assert _reg()[sid].get("window_stop") is None, "skip and window_stop are refused together (registry.validate)"
 
 
 def test_no_sources_is_a_scheduled_pass(tmp_path, monkeypatch, capsys):
@@ -148,13 +174,22 @@ def test_the_ps1_marks_only_the_scheduled_pass():
 
 def test_a_last_unit_sorts_after_every_band():
     units = {u.source_id: u for u in registry.all_units()}
-    pick = [units[s] for s in ("unctad_biotrademerch", "eia", "oecd", "unctad_oceantrade")]
-    costs = {"unctad_biotrademerch": 1.0, "eia": 5000.0, "oecd": 30000.0, "unctad_oceantrade": 3000.0}
-    # biotrademerch is the cheapest AND the stalest, and still goes last
-    stale = {"unctad_biotrademerch": 0, "eia": 1, "oecd": 2, "unctad_oceantrade": 3}
+    last = registry.to_units(_LAST_ENTRY)[0]
+    assert last.config["desktop_lane"] == "last"
+    # a 'last' unit is still ADMITTED by a scheduled pass (only 'skip' is refused there)
+    assert orchestrate._giant_lane_skip(last, None, True) is False
+    assert orchestrate._giant_lane_skip(registry.to_units(dict(_LAST_ENTRY, desktop_lane="skip"))[0], None, True)
+    pick = [last] + [units[s] for s in ("eia", "oecd", "unctad_oceantrade")]
+    costs = {"giant_last_x": 1.0, "eia": 5000.0, "oecd": 30000.0, "unctad_oceantrade": 3000.0}
+    # the 'last' unit is the cheapest AND the stalest, and still goes last
+    stale = {"giant_last_x": 0, "eia": 1, "oecd": 2, "unctad_oceantrade": 3}
     order = orchestrate.order_units(pick, costs, lambda u: stale[u.source_id])
-    assert [u.source_id for u in order][-1] == "unctad_biotrademerch"
+    assert [u.source_id for u in order][-1] == "giant_last_x"
     assert [u.source_id for u in order][0] == "unctad_oceantrade"     # the rest keep the cost-band rule
+    # control: without the flag the same unit sorts first (cheap band, stalest)
+    plain = registry.to_units({k: v for k, v in _LAST_ENTRY.items() if not k.startswith("desktop_lane")})[0]
+    order = orchestrate.order_units([plain] + pick[1:], costs, lambda u: stale[u.source_id])
+    assert [u.source_id for u in order][0] == "giant_last_x"
 
 
 # ------------------------------------------------------------------------------------ health + digest
@@ -171,8 +206,9 @@ def test_health_never_counts_a_skip_unit_green(tmp_path):
     for s in SKIP:
         assert rows[s]["health"] not in ("OK", "ROTATING"), rows[s]
         assert rows[s]["attention"][0].startswith("GIANT SKIP (registry desktop_lane: skip)"), rows[s]
-    for s in LAST:
-        assert not any("GIANT SKIP" in a for a in rows[s]["attention"]), rows[s]
+    # the one rule health and the digest share: a 'last' entry is attempted, so it is never held
+    assert health.giant_skip_held(_LAST_ENTRY) is False and health.giant_skip_held(dict(_LAST_ENTRY,
+                                                                                        desktop_lane="skip"))
     assert any(f"{s}" in g for s in SKIP for g in health.gate_failures(
         {"sources": [dict(rows[s], run_location="cloud") for s in SKIP]}))
 
@@ -182,11 +218,13 @@ def test_the_digest_labels_them():
     from updater.health import giant_skip_held
     now = dt.datetime(2026, 11, 10, tzinfo=dt.timezone.utc)
     rows = [("unctad_tradefoodprocbycat", "ok", None, "2026-11-01T00:00:00+00:00", None, None)]
-    out = send_digest.giant_lane_lines(registry.load()["sources"], rows, now, giant_skip_held)
+    out = send_digest.giant_lane_lines(registry.load()["sources"] + [_LAST_ENTRY], rows, now, giant_skip_held)
     text = "\n".join(out)
     assert re.search(r"GIANT SKIP \(ATTENTION\)\s+unctad_tradefoodprocbycat\s+last success\s+9\.0d ago", text)
     assert re.search(r"GIANT SKIP \(ATTENTION\)\s+unctad_tradefoodcatbyproc\s+never succeeded", text)
-    assert re.search(r"ordered LAST\s+unctad_biotrademerch", text)
+    assert re.search(r"GIANT SKIP \(ATTENTION\)\s+unctad_biotrademerch\s+never succeeded", text)
+    assert re.search(r"ordered LAST\s+giant_last_x", text)
+    assert not re.search(r"ordered LAST\s+unctad_biotrademerch", text)
     assert send_digest.giant_lane_lines([], rows, now, giant_skip_held) == []
 
 
@@ -214,8 +252,7 @@ def test_the_coverage_audit_counts_skip_units_as_on_paper_only():
     for s in SKIP:
         assert s not in sched and s not in why, why.get(s)
         assert "desktop_lane: skip" in a.scheduled_sources.stranded[s]
-    assert "unctad_biotrademerch" in sched, "a 'last' unit is still attempted, so still scheduled"
-    assert "unctad_oceantrade" in sched
+    assert "unctad_oceantrade" in sched, "control: an unflagged local giant is still scheduled"
 
 
 # ------------------------------------------------------------------------------------ the digest's WIRING (B1)
@@ -257,11 +294,11 @@ def test_both_digest_bodies_carry_the_giant_skip_lines(tmp_path, monkeypatch, ca
     body, page = sent["body"], H.unescape(sent["html"])
     for s in sorted(SKIP):
         assert re.search(rf"GIANT SKIP \(ATTENTION\)\s+{s}\s", body), "not in the TEXT body: " + s
-    assert re.search(r"ordered LAST\s+unctad_biotrademerch", body)
+    assert not re.search(r"ordered LAST\s+unctad_biotrademerch", body)
     assert "<b>giant units</b>" in page, "the HTML notes carry no giant-units section"
     for s in sorted(SKIP):
         assert re.search(rf"GIANT SKIP \(ATTENTION\)\s+{s}\s", page), "not in the HTML body: " + s
-    assert re.search(r"ordered LAST\s+unctad_biotrademerch", page)
+    assert not re.search(r"ordered LAST\s+unctad_biotrademerch", page)
 
 
 # ------------------------------------------------------------------------------------ the leftover drain (B2)

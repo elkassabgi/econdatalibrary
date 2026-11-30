@@ -7324,15 +7324,27 @@ sources:
   # runner; it updates from the workstation, where the memory exists.
   run_location: local
   out_dir: unctad_biotrademerch
-  # desktop_lane: last (2026-11-10, review AR-467): ordered after every other unit of a pass, NOT skipped. Its
-  # fetcher is make(ds, source) - the windowless whole-release update, no Deadline (R683) - and the desktop
-  # runner hard-stopped passes with it in flight on 2026-10-08 and 2026-11-09 (censored lower bounds of 187 and
-  # 214 min, R684). Unlike the food pair it is still making durable progress: 10,036 spill chunks were written
-  # during the 2026-11-09 pass. Ordered last it keeps walking on idle tails without taking any other unit's turn.
-  desktop_lane: last
+  # desktop_lane: skip (2026-11-30; was `last` from 2026-11-10, review AR-467): the SCHEDULED desktop pass does
+  # not attempt this unit and says so. A MITIGATION, not the fix (R683 rule 3). Its fetcher is make(ds, source) -
+  # the windowless whole-release update, no Deadline - and NO turn has ever finished: the updater has never
+  # recorded a success for it. Turns, from the desktop run logs: 2026-08-30 transient_fail after 516 s (R2
+  # ResponseStreamingError, 17.32 of 18.83 GB read); killed 2026-09-10 (6,082 s), 2026-10-08 (11,223 s),
+  # 2026-11-09 (12,837 s) and 2026-11-29 (31,665 s = 527.8 min, killed_external at the pass's hard stop, after
+  # its 682-min budget). Ordered `last` it still reached a long pass and ran to the hard stop. The 11-09 pass
+  # wrote 10,036 spill chunks (the reason it was `last`, not `skip`), but no turn has completed the walk. The
+  # publisher's release token is still 10003|2026-07-15T11:40:26 (reportMetadata GET 2026-11-30T01:29:52Z), and
+  # the 2026-11-30 investigation found it is the token the 2026-08-15 both-measure store was built from, so a
+  # turn re-walks a release the store already holds; with no stored vintage (no success) the change check cannot
+  # say so. After the 11-29 kill the admission reserve is 527.8 min and decays by about 7.3 min a day
+  # ((527.8-90)/60), so a long pass would admit it again within days. run_local_heavy.ps1 -Only still runs it
+  # (no --scheduled), and release_watch (PHASE1_UNITS) keeps probing the token.
+  desktop_lane: skip
   desktop_lane_exit: >-
-    Owner: the project owner. Remove when this unit finishes one turn inside a pass (its spill walk complete and its
-    release assembled and merged), or when its update gains a window or Deadline that bounds a turn.
+    Owner: the project owner. Remove when BOTH hold: (1) the release token moved from 10003|2026-07-15T11:40:26
+    (the release watch prints PUBLISHER MOVED; a re-issue may keep version 10003), and (2) a route can finish a
+    turn - a supervised manual campaign with clear time for the whole walk and its assembly (-SkipCiCheck or T0
+    removes the pass clamp), or a windowed and streaming fetcher (a Deadline or window_stop plus a streamed
+    assembly; window_stop needs this flag removed in the same change).
   review: true
 - source_id: unctad_criticalmineralstradebypart
   # GIANT #8 (2026-08-09, #70): 109,956,508 obs / 8,589,597 series; depth-2 DOT-prefix
