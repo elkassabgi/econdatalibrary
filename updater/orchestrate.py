@@ -237,9 +237,10 @@ def _giant_lane_skip(unit, sources, scheduled) -> bool:
     killed again - about one lost pass per giant every 1-2 weeks. The flag stops that for the units MEASURED
     as unable to finish (review AR-467): unctad_tradefoodprocbycat and unctad_tradefoodcatbyproc run
     make(ds, source)'s windowless whole-release update with no Deadline, and their kills (10-03, 10-11, 11-06)
-    wrote no spill chunk, so each turn is a lost pass with zero progress. unctad_biotrademerch is NOT skipped:
-    it still makes durable progress, so it is `desktop_lane: last` (order_units sorts it after every unit).
-    Each flagged entry carries desktop_lane_exit (owner + exit condition; registry.validate refuses it absent).
+    wrote no spill chunk, so each turn is a lost pass with zero progress. unctad_biotrademerch was `desktop_lane:
+    last` from 2026-11-10 and is `skip` since 2026-11-30: no turn ever finished (killed again 2026-11-29 at the
+    hard stop after 527.8 min) and the publisher's release is still the one its store holds (its registry entry
+    has the evidence). Each flagged entry carries desktop_lane_exit (owner + exit condition; registry.validate refuses it absent).
 
     THE SCHEDULED PASS IS NAMED BY THE CALLER, not inferred from --source: run_local_heavy.ps1 passes every
     routed source as --source on its nightly pass too, so "an explicit --source" cannot tell that pass from
