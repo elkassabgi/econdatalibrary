@@ -455,6 +455,14 @@ document.querySelectorAll('.cfg-copy').forEach(function (btn) {
   }
   if (get('ekd_rt')) familyKey();
 
+  // An explicit sign-out writes ekd_signed_out (account page, sso.js honours it) and
+  // gives EKD.logout() only 2.5 s, so a refresh token can outlive the sign-out. Never
+  // revive it here: that would say "Signed in." to somebody who signed out.
+  function signedOut() {
+    try { if (sessionStorage.getItem('ekd_signed_out')) return true; } catch (e) {}
+    return !!get('ekd_signed_out');
+  }
+
   // Family pop-up sign-in (ElkassabgiData account): there is no edl_key and no
   // hfd_session, only the SDK's refresh token. Ask the SDK for a short-lived token
   // for this origin and exchange it at api.hfdatalibrary.com/v1/auth/api-key, which
@@ -462,13 +470,22 @@ document.querySelectorAll('.cfg-copy').forEach(function (btn) {
   // key is shown, NOT stored: edl_key stays what sso.js and the account page write.
   // Loaded only for a visitor who holds a refresh token, so anonymous views cost nothing.
   function familyKey() {
+    if (signedOut()) return;
+    // EKD.__ready means "script evaluated", NOT "initialised": init() is what sets the
+    // clientId, and without it getAccessToken() refreshes with client_origin null and
+    // gets a 400 (review 2026-12-01). So: load the script only if absent, and call
+    // init() unless the SDK already has a clientId — as download.html/account.html do.
+    if (window.EKD && window.EKD.getAccessToken) { run(); return; }
     var s = document.createElement('script');
     s.src = 'https://accounts.elkassabgidata.com/sdk/ekd-sso.js';
-    s.onload = function () {
+    s.onload = run;
+    document.head.appendChild(s);
+  }
+  function run() {
       try {
         if (!window.EKD || !window.EKD.getAccessToken) return;
-        // Same init download.html uses: clientId = location.origin, callback /auth/callback.
-        if (!window.EKD.__ready) window.EKD.init();
+        // clientId = location.origin, callback /auth/callback (registered for econ).
+        if (!window.EKD.clientId) window.EKD.init();
         Promise.resolve(window.EKD.getAccessToken()).then(function (at) {
           if (!at) return;
           return fetch('https://api.hfdatalibrary.com/v1/auth/api-key', { headers: { 'Authorization': 'Bearer ' + at } })
@@ -482,8 +499,6 @@ document.querySelectorAll('.cfg-copy').forEach(function (btn) {
             .then(function (j) { if (j && typeof j.api_key === 'string' && j.api_key) fill(j.api_key); });
         }).catch(function () {});
       } catch (e) { /* a missing key must never break the page */ }
-    };
-    document.head.appendChild(s);
   }
 })();
 </script>
