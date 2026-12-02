@@ -76,7 +76,20 @@ SOURCE = "ecb"
 # largest consumer after ssb, and 24% of the whole-run budget for one source. Unbounded work
 # (a per-file dataflow walk), not a memory problem. Without a deadline the whole-run budget
 # cannot bound it, because orchestrate only checks that BETWEEN units.
-BUDGET_MIN = float(os.environ.get("AQUEDUCT_ECB_BUDGET_MIN", "35"))
+#
+# 30, NOT 35 (2026-12-02). The budget is checked BETWEEN files, so the real ceiling is the
+# budget PLUS the file in flight when it runs out (R286: cap - budget must exceed the longest
+# single unit). One file can cost CONNECT_RETRIES x DATA_TIMEOUT (4 x 300 s) of HTTP alone.
+# At 35 the margin to the orchestrator's 45-minute kill was 10 minutes, and it was used up:
+# daily slot 46587190830 (12-01) took 2,667 s, and slot 46821513409 (12-02) was KILLED at
+# 2,700 s ("exceeded its 45-minute hard limit", transient_fail, gate RED-SLA). A kill skips
+# finalize(), so the run reports no series_cursors and the files it merged get no CSV derive.
+# 30 leaves 15 minutes; with no retry after the budget (see _http_get's `stop`), the tail is
+# one HTTP attempt plus one merge.
+BUDGET_MIN = float(os.environ.get("AQUEDUCT_ECB_BUDGET_MIN", "30"))
+# A sub-unit slower than this prints one line naming it and its phases, so the next overrun
+# names its file instead of leaving 45 minutes of [mem] lines (the 12-02 log has nothing else).
+SLOW_FILE_S = 120.0
 UA = "Econ-Fin Data Library admin@hfdatalibrary.com"
 BASE = "https://data-api.ecb.europa.eu/service"
 STRUCT_MIME = "application/vnd.sdmx.structure+xml;version=2.1"
@@ -114,17 +127,25 @@ _dsd_cache: dict[str, list[str]] = {}
 # --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
-def _http_get(url: str, accept: str | None = None, timeout: int = DATA_TIMEOUT) -> bytes:
+def _http_get(url: str, accept: str | None = None, timeout: int = DATA_TIMEOUT,
+              stop=None) -> bytes:
     """GET into memory, decompressing transport gzip/deflate.
 
     Raises urllib.error.HTTPError for 400/404 (so callers can treat as 'no data').
     Raises TransientError after exhausting retries on timeout/5xx/429/network drops.
+
+    `stop` (optional, anything with .spent()): once it is spent, no NEW retry attempt starts -
+    the failure is raised as TransientError at once. The first attempt always runs. Without
+    this, a file that starts just before the source budget runs out can keep retrying for
+    CONNECT_RETRIES x DATA_TIMEOUT past it, into the orchestrator's 45-minute kill.
     """
     headers = {"User-Agent": UA, "Accept-Encoding": "gzip, deflate"}
     if accept:
         headers["Accept"] = accept
     last = None
     for attempt in range(CONNECT_RETRIES):
+        if attempt > 0 and stop is not None and stop.spent():
+            raise TransientError(f"ecb GET {url}: {last}; budget spent, not retried")
         try:
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -528,7 +549,22 @@ def update(unit, since) -> Result:
     maxd = None
     cursors: dict[str, str] = {}
 
+    # Slow-file report: the file in flight and when it started. Closed at the top of the next
+    # iteration and after the loop, so every `continue` path below is covered without a
+    # re-indent. A file still in flight when the orchestrator kills the unit prints nothing;
+    # that file is the one the rotation bookmark (_rotation.json) names.
+    cur = {"fn": None, "t0": 0.0, "get_s": 0.0}
+
+    def _close_file():
+        if cur["fn"] is not None:
+            took = time.monotonic() - cur["t0"]
+            if took > SLOW_FILE_S:
+                print(f"[ecb] slow sub-unit {cur['fn']}: {took:.0f}s "
+                      f"(http {cur['get_s']:.0f}s)", flush=True)
+            cur["fn"] = None
+
     for fn in pfiles:
+        _close_file()
         if dl.spent():
             # Announced, not silent — and recorded as DEFERRED, not transient (R303).
             # Nothing failed here and nothing was attempted; counting these as failures made
@@ -543,6 +579,7 @@ def update(unit, since) -> Result:
         # because the orchestrator's per-source cap KILLS a source rather than breaking its
         # loop and an end-of-function save would be lost on that kill (R273).
         save_rotation(out_dir, fn)
+        cur.update(fn=fn, t0=time.monotonic(), get_s=0.0)
         path = os.path.join(out_dir, fn)
         stem = fn[:-len(".parquet")]
         before = blob.row_count(path)
@@ -599,9 +636,11 @@ def update(unit, since) -> Result:
 
         url = _data_url(flow, path_key, start, end)
 
-        # Fetch the delta window.
+        # Fetch the delta window. `stop=dl`: once the budget is spent, a failed attempt is not
+        # retried (the file is booked transient and taken again next tick).
+        t_get = time.monotonic()
         try:
-            raw = _http_get(url, timeout=DATA_TIMEOUT)
+            raw = _http_get(url, timeout=DATA_TIMEOUT, stop=dl)
         except urllib.error.HTTPError as e:
             if e.code in (400, 404):
                 # No data in this newer window — a quiet tail. (An ECB 400/404 on a
@@ -616,6 +655,8 @@ def update(unit, since) -> Result:
             tally.transient_unit(f"{flow}: {str(e)[-60:]}")
             total += before
             continue
+        finally:
+            cur["get_s"] = time.monotonic() - t_get
 
         keys, dates, vals, freqs, n_body, n_null_vals = _parse_csv(raw)
 
@@ -692,6 +733,7 @@ def update(unit, since) -> Result:
             if maxd is None or md > maxd:
                 maxd = md
 
+    _close_file()
     # A perfectly healthy run can have nearly every file return "nothing newer", so
     # only a TRULY wholesale all-empty/404 window should trip the structural floor.
     return finalize(tally, total, maxd, source=SOURCE, series_cursors=cursors,
