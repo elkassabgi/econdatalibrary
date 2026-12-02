@@ -51,7 +51,7 @@ def test_spent_budget_stops_retries_after_the_first_attempt(monkeypatch):
     assert calls["n"] == 1, f"a spent budget must allow only the first attempt, got {calls['n']}"
     msg = str(ei.value)
     assert "TimeoutError" in msg, "the error must still name what failed"
-    assert "budget spent" in msg, "the error must say why it was not retried"
+    assert ecb.BUDGET_CUT in msg, "the error must say why it was not retried"
 
 
 def test_unspent_budget_still_retries_in_full(monkeypatch):
@@ -63,7 +63,7 @@ def test_unspent_budget_still_retries_in_full(monkeypatch):
         with pytest.raises(TransientError) as ei:
             ecb._http_get("https://example.invalid/x", stop=stop)
         assert calls["n"] == ecb.CONNECT_RETRIES, (stop, calls["n"])
-        assert "budget spent" not in str(ei.value)
+        assert ecb.BUDGET_CUT not in str(ei.value)
 
 
 def test_budget_spent_mid_retry_stops_at_that_point(monkeypatch):
@@ -102,6 +102,64 @@ def test_default_budget_leaves_room_for_the_file_in_flight(monkeypatch):
         assert 45.0 - mod.BUDGET_MIN >= 15.0
     finally:
         importlib.reload(ecb)
+
+
+def test_dsd_structure_get_stops_retrying_after_the_budget(monkeypatch):
+    """C1 of the review: the DSD GET in _dim_order (reached through _build_path_key) must not
+    retry past the budget either. It reads the running update()'s Deadline via _RUN_STOP."""
+    calls = {"n": 0}
+    monkeypatch.setattr(ecb.urllib.request, "urlopen", _failing_urlopen(calls))
+    monkeypatch.setattr(ecb.time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(ecb, "_RUN_STOP", _Stop(True))
+    monkeypatch.setattr(ecb, "_dsd_cache", {})
+    flow = {"dsd": "TEST_DSD_X", "dsd_agency": "ECB", "dsd_version": "1.0"}
+    with pytest.raises(TransientError):
+        ecb._dim_order(flow)
+    assert calls["n"] == 1
+
+    # control: no running Deadline -> full retries
+    calls["n"] = 0
+    monkeypatch.setattr(ecb, "_RUN_STOP", None)
+    with pytest.raises(TransientError):
+        ecb._dim_order(flow)
+    assert calls["n"] == ecb.CONNECT_RETRIES
+
+
+def test_rewinding_the_bookmark_one_file_makes_the_next_pass_start_at_the_cut_file():
+    """C2 of the review: the cut file must lead the NEXT pass, not come back a cycle later.
+    update() saves pfiles[i - 1] (pfiles already rotated); rotate_after must then start at
+    pfiles[i], for every position including i == 0."""
+    from updater.strategies.fetchers._common import rotate_after
+    base = [f"F{k:02d}.parquet" for k in range(7)]
+    for start in range(len(base)):
+        pfiles = rotate_after(base, base[start - 1])      # this pass's rotated order
+        for i, fn in enumerate(pfiles):
+            assert rotate_after(base, pfiles[i - 1])[0] == fn, (start, i)
+            # and the old behaviour (bookmark = the cut file) does NOT start there
+            assert rotate_after(base, fn)[0] != fn
+
+
+def test_update_rewinds_only_on_a_budget_cut_and_prints_late_starts():
+    """Wiring checks on update()'s source (the loop needs R2 and the network to run)."""
+    import inspect
+    src = inspect.getsource(ecb.update)
+    assert src.count("_rewind_if_cut(e, i)") == 2          # path-key build + data GET
+    assert "_rewind_bookmark(out_dir, pfiles, i, err)" in src
+    assert "late sub-unit start" in src
+    assert "_RUN_STOP = dl" in src and "_RUN_STOP = None" in src
+
+
+def test_rewind_bookmark_saves_the_previous_file_only_on_a_budget_cut(monkeypatch):
+    saved = []
+    monkeypatch.setattr(ecb, "save_rotation", lambda d, fn: saved.append((d, fn)))
+    pf = ["A.parquet", "B.parquet", "C.parquet"]
+    ecb._rewind_bookmark("d", pf, 1, TransientError(f"x; {ecb.BUDGET_CUT}"))
+    ecb._rewind_bookmark("d", pf, 0, TransientError(f"x; {ecb.BUDGET_CUT}"))
+    assert saved == [("d", "A.parquet"), ("d", "C.parquet")]
+    saved.clear()
+    ecb._rewind_bookmark("d", pf, 1, TransientError("ecb GET u: TimeoutError"))  # ordinary failure
+    ecb._rewind_bookmark("d", ["A.parquet"], 0, TransientError(ecb.BUDGET_CUT))   # single file
+    assert saved == []
 
 
 def test_the_data_get_in_update_passes_the_deadline():

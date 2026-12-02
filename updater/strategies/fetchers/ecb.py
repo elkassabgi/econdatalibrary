@@ -84,12 +84,20 @@ SOURCE = "ecb"
 # daily slot 46587190830 (12-01) took 2,667 s, and slot 46821513409 (12-02) was KILLED at
 # 2,700 s ("exceeded its 45-minute hard limit", transient_fail, gate RED-SLA). A kill skips
 # finalize(), so the run reports no series_cursors and the files it merged get no CSV derive.
-# 30 leaves 15 minutes; with no retry after the budget (see _http_get's `stop`), the tail is
-# one HTTP attempt plus one merge.
+# 30 leaves 15 minutes when the unit gets the full 45-minute window (a late turn can get less:
+# the orchestrator arms min(45, remaining run / 2)). After the budget no new retry starts, in
+# the data GET or the DSD structure GET (see _http_get's `stop`). What is STILL unbounded for
+# the file in flight: one attempt of each GET (the 300 s / 120 s timeouts are per socket
+# operation, so a slow trickle read has no total limit), the full-object R2 read in
+# _file_max_and_keys (local copies up to ~58 MB), and the merge. Not measured per phase yet;
+# the slow-file and late-start lines below exist to measure it.
 BUDGET_MIN = float(os.environ.get("AQUEDUCT_ECB_BUDGET_MIN", "30"))
-# A sub-unit slower than this prints one line naming it and its phases, so the next overrun
-# names its file instead of leaving 45 minutes of [mem] lines (the 12-02 log has nothing else).
+# A sub-unit slower than this prints one line naming it, when it ends.
 SLOW_FILE_S = 120.0
+# A sub-unit that starts this close to the end of the budget prints its name when it STARTS, so
+# a unit killed by the orchestrator still names its file in flight (the 12-02 log has only
+# [mem] lines for the 45 minutes).
+LATE_START_MIN = 5.0
 UA = "Econ-Fin Data Library admin@hfdatalibrary.com"
 BASE = "https://data-api.ecb.europa.eu/service"
 STRUCT_MIME = "application/vnd.sdmx.structure+xml;version=2.1"
@@ -122,6 +130,11 @@ SPLIT_DIM_BY_FLOW = {
 
 # Caches (per process run).
 _dsd_cache: dict[str, list[str]] = {}
+# The running update()'s Deadline, so the DSD structure GET in _dim_order (reached through
+# _build_path_key / _split_position) also starts no retry after the budget. None outside update().
+_RUN_STOP = None
+# Ends the TransientError text when a retry was skipped for the budget. update() keys on it.
+BUDGET_CUT = "not retried after budget"
 
 
 # --------------------------------------------------------------------------- #
@@ -145,7 +158,7 @@ def _http_get(url: str, accept: str | None = None, timeout: int = DATA_TIMEOUT,
     last = None
     for attempt in range(CONNECT_RETRIES):
         if attempt > 0 and stop is not None and stop.spent():
-            raise TransientError(f"ecb GET {url}: {last}; budget spent, not retried")
+            raise TransientError(f"ecb GET {url}: {last}; {BUDGET_CUT}")
         try:
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -203,7 +216,7 @@ def _dim_order(flow: dict) -> list[str] | None:
     for u in (f"{BASE}/datastructure/{agency}/{dsd}/{ver}?references=none",
               f"{BASE}/datastructure/{agency}/{dsd}?references=none"):
         try:
-            root = ET.fromstring(_http_get(u, STRUCT_MIME, STRUCT_TIMEOUT))
+            root = ET.fromstring(_http_get(u, STRUCT_MIME, STRUCT_TIMEOUT, stop=_RUN_STOP))
             break
         except urllib.error.HTTPError:
             continue
@@ -528,7 +541,7 @@ def update(unit, since) -> Result:
         raise DefinitiveError(f"no ecb parquet files under {out_dir}")
 
     # RESUME PAST THE LAST FILE WORKED ON. blob.list_parquets returns sorted names, so
-    # without this the 35-minute budget re-walks the same alphabetical PREFIX every run and
+    # without this the budget re-walks the same alphabetical PREFIX every run and
     # the rest is deferred forever while the note reassuringly said "taken next tick" (the
     # finalize wording then; it now says "not reached in this pass", which promises nothing).
     #
@@ -545,14 +558,17 @@ def update(unit, since) -> Result:
 
     tally = Tally()
     dl = Deadline(minutes=BUDGET_MIN)
+    global _RUN_STOP
+    _RUN_STOP = dl      # the DSD structure GET in _dim_order also stops retrying after it
     total = 0
     maxd = None
     cursors: dict[str, str] = {}
 
     # Slow-file report: the file in flight and when it started. Closed at the top of the next
     # iteration and after the loop, so every `continue` path below is covered without a
-    # re-indent. A file still in flight when the orchestrator kills the unit prints nothing;
-    # that file is the one the rotation bookmark (_rotation.json) names.
+    # re-indent. A file still in flight when the orchestrator kills the unit prints nothing
+    # here; the late-start line below names it. `http` counts the data GET only (not the DSD
+    # structure GET, the R2 reads or the merge).
     cur = {"fn": None, "t0": 0.0, "get_s": 0.0}
 
     def _close_file():
@@ -563,7 +579,10 @@ def update(unit, since) -> Result:
                       f"(http {cur['get_s']:.0f}s)", flush=True)
             cur["fn"] = None
 
-    for fn in pfiles:
+    def _rewind_if_cut(err, i):
+        _rewind_bookmark(out_dir, pfiles, i, err)
+
+    for i, fn in enumerate(pfiles):
         _close_file()
         if dl.spent():
             # Announced, not silent — and recorded as DEFERRED, not transient (R303).
@@ -580,6 +599,10 @@ def update(unit, since) -> Result:
         # loop and an end-of-function save would be lost on that kill (R273).
         save_rotation(out_dir, fn)
         cur.update(fn=fn, t0=time.monotonic(), get_s=0.0)
+        # A file that STARTS in the last LATE_START_MIN of the budget prints its name first, so
+        # if the orchestrator's 45-minute alarm kills the unit, the CI log names the file in flight.
+        if dl.elapsed_min() >= BUDGET_MIN - LATE_START_MIN:
+            print(f"[ecb] late sub-unit start {fn} at {dl.elapsed_min():.1f} min", flush=True)
         path = os.path.join(out_dir, fn)
         stem = fn[:-len(".parquet")]
         before = blob.row_count(path)
@@ -632,12 +655,14 @@ def update(unit, since) -> Result:
             # (key build / HTTP status / fetch transient) and unlabelled they are one string.
             tally.transient_unit(f"{flow}: path-key build failed — {str(e)[-60:]}")
             total += before
+            _rewind_if_cut(e, i)
             continue
 
         url = _data_url(flow, path_key, start, end)
 
         # Fetch the delta window. `stop=dl`: once the budget is spent, a failed attempt is not
-        # retried (the file is booked transient and taken again next tick).
+        # retried. The file is booked transient, and _rewind_if_cut moves the bookmark back one
+        # file so its next pass (whenever ecb is due again) starts with this one.
         t_get = time.monotonic()
         try:
             raw = _http_get(url, timeout=DATA_TIMEOUT, stop=dl)
@@ -654,6 +679,7 @@ def update(unit, since) -> Result:
         except TransientError as e:
             tally.transient_unit(f"{flow}: {str(e)[-60:]}")
             total += before
+            _rewind_if_cut(e, i)
             continue
         finally:
             cur["get_s"] = time.monotonic() - t_get
@@ -734,7 +760,18 @@ def update(unit, since) -> Result:
                 maxd = md
 
     _close_file()
+    _RUN_STOP = None
     # A perfectly healthy run can have nearly every file return "nothing newer", so
     # only a TRULY wholesale all-empty/404 window should trip the structural floor.
     return finalize(tally, total, maxd, source=SOURCE, series_cursors=cursors,
                     empty_window_floor=len(pfiles) - 1)
+
+
+def _rewind_bookmark(out_dir: str, pfiles: list, i: int, err) -> None:
+    """After a budget cut (err ends with BUDGET_CUT), point the rotation bookmark at the file
+    BEFORE pfiles[i]. update() stamped pfiles[i] before its work, and its next pass starts AFTER
+    the bookmark, so without this the cut file would come back only a full cycle later.
+    pfiles is already rotated, so pfiles[-1] is the right 'before' when i == 0. Every later file
+    of the pass is deferred (the budget is spent), so no later save overwrites this one."""
+    if BUDGET_CUT in str(err) and len(pfiles) > 1:
+        save_rotation(out_dir, pfiles[i - 1])

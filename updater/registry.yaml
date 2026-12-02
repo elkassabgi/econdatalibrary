@@ -1368,7 +1368,7 @@ sources:
 - source_id: ecb
   live: true
   # rotating — DECLARED 2026-10-20 (owner decision on the public "late" status; core/freshness_vocab.py).
-  # A 35-minute pass reaches part of the 540 files and books the rest as deferred, so every pass ends
+  # A budgeted pass (35 min until 2026-12-02, 30 since; fetchers/ecb.py BUDGET_MIN) reaches part of the 540 files and books the rest as deferred, so every pass ends
   # `partial` and none stamps a success (R231): last_success has been 2026-07-16 since then. MEASURED on
   # the state.db runs 2026-09-20..10-19: 49 passes, 45 of them "N sub-unit(s) attempted, none failed"
   # (45..382 of 540), 4 with 1-2 files failing (2/68, 2/30, 1/134). The "late" rule therefore judges ecb on
