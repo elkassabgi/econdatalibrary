@@ -771,7 +771,13 @@ def _rewind_bookmark(out_dir: str, pfiles: list, i: int, err) -> None:
     """After a budget cut (err ends with BUDGET_CUT), point the rotation bookmark at the file
     BEFORE pfiles[i]. update() stamped pfiles[i] before its work, and its next pass starts AFTER
     the bookmark, so without this the cut file would come back only a full cycle later.
-    pfiles is already rotated, so pfiles[-1] is the right 'before' when i == 0. Every later file
-    of the pass is deferred (the budget is spent), so no later save overwrites this one."""
-    if BUDGET_CUT in str(err) and len(pfiles) > 1:
+    Every later file of the pass is deferred (the budget is spent), so no later save overwrites
+    this one.
+
+    NEVER when i == 0 (review 2 of PR #365, F1). A file cut while LEADING its pass started at
+    minute 0 and still ran out the budget (each attempt about 10 min or more: a slow body that
+    then truncates). Rewinding it would make it lead every later pass the same way, attempt
+    only itself and defer everything else, for ever (the R313/R784 pin). Without the rewind the
+    bookmark stays on it and the rotation moves on."""
+    if BUDGET_CUT in str(err) and i > 0 and len(pfiles) > 1:
         save_rotation(out_dir, pfiles[i - 1])
