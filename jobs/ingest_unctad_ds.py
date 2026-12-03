@@ -833,10 +833,48 @@ class UnsupportedLayout(RuntimeError):
     whether that is fatal (ingest) or a structural unit-failure (fetcher)."""
 
 
+# KEY DIMENSIONS THE DEFAULT LAYOUT LEAVES OFF ITS AXES (R814/R817). For these datasets the
+# fact table varies along a dimension that is on no axis, so an axis-only $select projects it
+# away and two rows land on one (series_key, obs_date) - the pull_rows guard below refuses
+# that. The publisher DECLARES the dimension in the dataset's $metadata `Fact` <Key>
+# (measured 2026-09-06: Year, Flow, ProcessFoodCategory, Economy for both). Flow has two codes,
+# 01 Imports and 02 Exports.
+#
+# AN EXPLICIT LIST, NOT A RULE. A fleet-wide "declared key minus time" rule would change the
+# key of every dataset whose declared key names a single-code dimension (27 of 29 candidates
+# collapse nothing, R823) - a re-grain of 27 healthy sources for no gain - and the naive form
+# raised UnsupportedLayout on five live ones (R816). So only datasets measured to collapse
+# are listed. `name` is the dimension table the titler and dim_rows read labels from.
+#
+# The extras are APPENDED after the axis dims, so every other dataset's key is unchanged and
+# these two read <axis dims>.<Flow>.M<measure> (e.g. "A01.012.01.M6046").
+_UNAXED_KEY_DIMS: dict[str, list[dict]] = {
+    "US.TradeFoodProcCat_Cat_RCA": [{"field": "Flow", "name": "Flows"}],
+    "US.TradeFoodProcCat_Proc_RCA": [{"field": "Flow", "name": "Flows"}],
+}
+
+
+def key_dims(meta: dict) -> list[dict]:
+    """The key dimensions in key order: the layout's non-time axis dims, then any
+    `_UNAXED_KEY_DIMS` extras for this dataset. Each item has at least `field` and `name`.
+    dataset_layout and the titler both read it. NOT the chunker: facts_csv_chunked builds its
+    own axis-only list to split requests, which is correct there (an extra needs no split of its
+    own - Flow was already in every response, only one column is added to the $select)."""
+    defaults = meta["defaults"]
+    dims = [d for axe in ("rowAxe", "colAxe", "pageAxe") for d in defaults.get(axe) or []]
+    axis = [d for d in dims
+            if not (bool(d.get("isTime")) or d.get("field", "").lower() in ("year", "period"))]
+    have = {d.get("field") for d in axis}
+    extras = [dict(x) for x in _UNAXED_KEY_DIMS.get(meta.get("name") or "", [])
+              if x["field"] not in have]
+    return axis + extras
+
+
 def dataset_layout(meta: dict):
     """(kfields, tfield, is_year, period_axis, measures) from reportMetadata.
 
-    Non-time dims in (rowAxe, colAxe, pageAxe) order form the series key; the single
+    Non-time dims in (rowAxe, colAxe, pageAxe) order, then any `_UNAXED_KEY_DIMS` extras
+    for the dataset (see key_dims), form the series key; the single
     time axis is the observation axis. isTime is authoritative when SET — but
     PERIOD-CODED axes (growth-rate datasets) report isTime FALSE while still being
     the time axis (measured: US.TradeMerchGR's colAxe is name=Periods, field=Year,
@@ -856,7 +894,7 @@ def dataset_layout(meta: dict):
                 or d.get("field", "").lower() in ("year", "period"))
 
     time_dims = [d for d in dims if _is_time(d)]
-    key_dims = [d for d in dims if not _is_time(d)]
+    kdims = key_dims(meta)
     if len(time_dims) != 1:
         raise UnsupportedLayout(f"{meta.get('name')}: {len(time_dims)} time dims")
     tdim = time_dims[0]
@@ -867,7 +905,7 @@ def dataset_layout(meta: dict):
             measures.append(base["code"])
     if not measures:
         raise UnsupportedLayout(f"{meta.get('name')}: no magnitude-1 measures")
-    return ([d["field"] for d in key_dims], tdim["field"],
+    return ([d["field"] for d in kdims], tdim["field"],
             bool(tdim.get("isTime")) and tdim["field"].lower() == "year",
             not tdim.get("isTime"), measures)
 

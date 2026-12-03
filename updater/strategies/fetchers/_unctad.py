@@ -103,6 +103,30 @@ def make(ds: str, source: str, window: bool = False):
             tally.structural_unit(f"{ds}: 200 but zero parseable observations")
             return finalize(tally, before, None, source=source, merged_rows=0)
 
+        # A CHANGED KEY SHAPE IS A RE-KEY, NEVER A MERGE (R22). The windowed update below has had
+        # this check; this path had none, so a key change (adding a dimension to a dataset's key,
+        # e.g. Flow for the two TradeFoodProcCat RCA datasets) would merge new 4-part keys beside the
+        # old 3-part ones - nothing collides, the store grows, never-shrink passes, the run books ok
+        # and stamps the release, and the mixed store stays for ever. Refused here; the operator
+        # replaces the store in a clean re-pull (this path writes no <store>.keyshape.json, so after
+        # the replace the shape is read from the new file's footer).
+        #
+        # SUBSET, NOT EQUALITY (review VERDICT_CODE F1). Without a sidecar, _store_shape reads only
+        # the footer min/max - two keys per row group - so it can UNDER-report the part counts of a
+        # store whose codes sometimes contain a dot ("020100.01.M7110" beside "030000.M7110": footer
+        # [3], every key [2, 3]). Strict equality would then refuse an unchanged store for ever, and
+        # no re-pull could clear it. A re-key changes the shape of EVERY key, so it shows up as a
+        # stored part count the release no longer has: refuse only when the store's counts are not
+        # all present in the release.
+        if before > 0:
+            shape_new = sorted({_key_parts(k) for k in rows_k})
+            shape_store = _store_shape(path)
+            if shape_store is not None and not set(shape_store) <= set(shape_new):
+                tally.structural_unit(
+                    f"{ds}: the release's keys have {shape_new} part(s), the store's {shape_store} - a "
+                    f"changed key shape is an operator re-key (R22 clean re-pull), REFUSED, nothing merged")
+                return finalize(tally, before, None, source=source, merged_rows=0)
+
         tbl = pa.table({"series_key": pa.array(rows_k, pa.string()),
                         "obs_date": pa.array(rows_d, pa.date32()),
                         "value": pa.array(rows_v, pa.float64())})
