@@ -140,8 +140,10 @@ def titles_for(source_id: str, ds: str):
     meta = iu.report_metadata(ds)
     ver = meta.get("version")
     kfields, _tf, _isy, _pax, _measures = iu.dataset_layout(meta)
-    dims = [d for axe in ("rowAxe", "colAxe", "pageAxe") for d in (meta["defaults"].get(axe) or [])]
-    by_field = {d.get("field"): d for d in dims}
+    # key_dims is the SAME ordering dataset_layout built the keys from, including any dimension
+    # the layout leaves off its axes (_UNAXED_KEY_DIMS, e.g. Flow -> table "Flows"), so an extra
+    # key segment gets its own label table instead of none.
+    by_field = {d.get("field"): d for d in iu.key_dims(meta)}
     tables = [by_field.get(f, {}).get("name") for f in kfields]
     labels = [(_dim_labels(ds, ver, t) if t else {}) for t in tables]
 
