@@ -857,7 +857,9 @@ _UNAXED_KEY_DIMS: dict[str, list[dict]] = {
 def key_dims(meta: dict) -> list[dict]:
     """The key dimensions in key order: the layout's non-time axis dims, then any
     `_UNAXED_KEY_DIMS` extras for this dataset. Each item has at least `field` and `name`.
-    THE one ordering - dataset_layout and the titler both read it, so they cannot drift."""
+    dataset_layout and the titler both read it. NOT the chunker: facts_csv_chunked builds its
+    own axis-only list to split requests, which is correct there (an extra needs no split of its
+    own - Flow was already in every response, only one column is added to the $select)."""
     defaults = meta["defaults"]
     dims = [d for axe in ("rowAxe", "colAxe", "pageAxe") for d in defaults.get(axe) or []]
     axis = [d for d in dims

@@ -32,10 +32,12 @@ CAT = _meta("US.TradeFoodProcCat_Cat_RCA",
             [{"name": "ProcessFoodCategories", "field": "ProcessFoodCategory"}],
             [{"name": "Years", "field": "Year", "isTime": True}],
             [{"name": "Economies", "field": "Economy"}])
+# The real Proc layout has the same axes as Cat (review VERDICT_PLAN F8): ProcessFoodCategory on
+# the row axis, Economy on the page axis.
 PROC = _meta("US.TradeFoodProcCat_Proc_RCA",
-             [{"name": "Economies", "field": "Economy"}],
+             [{"name": "ProcessFoodCategories", "field": "ProcessFoodCategory"}],
              [{"name": "Years", "field": "Year", "isTime": True}],
-             [{"name": "ProcessFoodCategories", "field": "ProcessFoodCategory"}])
+             [{"name": "Economies", "field": "Economy"}])
 CONTROL = _meta("US.Cpi_A",
                 [{"name": "CpiItems", "field": "CpiItem"}],
                 [{"name": "Years", "field": "Year", "isTime": True}],
@@ -44,7 +46,7 @@ CONTROL = _meta("US.Cpi_A",
 
 def test_flow_is_appended_after_the_axis_dims_for_both_listed_datasets():
     assert ing.dataset_layout(CAT)[0] == ["ProcessFoodCategory", "Economy", "Flow"]
-    assert ing.dataset_layout(PROC)[0] == ["Economy", "ProcessFoodCategory", "Flow"]
+    assert ing.dataset_layout(PROC)[0] == ["ProcessFoodCategory", "Economy", "Flow"]
 
 
 def test_an_unlisted_dataset_keeps_its_axis_only_key():
@@ -99,6 +101,56 @@ def test_pull_rows_selects_flow_and_both_flows_survive_as_distinct_series(monkey
         assert "does not identify a row" in str(e)
     else:
         raise AssertionError("an axis-only key over two flows must be refused")
+
+
+def _run_plain_update(monkeypatch, tmp_path, new_keys, store_shape):
+    """Drive the real NON-windowed _unctad update with a fake job; returns (merged?, outcome)."""
+    import datetime as dt
+    from updater import blob, config, merge
+    from updater.strategies.fetchers import _unctad as u
+
+    class _Job:
+        UnsupportedLayout = ing.UnsupportedLayout
+
+        def creds(self):
+            return "cid", "key"
+
+        def report_metadata(self, ds):
+            return {"name": ds, "version": "1", "lastUpdated": "x"}
+
+        def pull_rows(self, ds, cid, key, meta):
+            d = dt.date(1995, 12, 31)
+            return list(new_keys), [d] * len(new_keys), [1.0] * len(new_keys)
+
+    merged = []
+    monkeypatch.setattr(u, "_job", lambda: _Job())
+    monkeypatch.setattr(config, "source_dir", lambda s: str(tmp_path))
+    monkeypatch.setattr(blob, "row_count", lambda p: 100)
+    monkeypatch.setattr(u, "_store_shape", lambda p: store_shape)
+    monkeypatch.setattr(merge, "merge_and_write", lambda *a, **k: merged.append(1))
+    _cv, update = u.make("US.TradeFoodProcCat_Cat_RCA", "unctad_tradefoodproccatcatrca")
+    try:
+        out = update(None, None)
+    except Exception as e:                                   # finalize raises on a structural unit
+        out = e
+    return bool(merged), out
+
+
+def test_the_plain_update_REFUSES_a_changed_key_shape(monkeypatch, tmp_path):
+    """Review F1: without this, the first nightly run after the key change merges 4-part keys beside
+    the stored 3-part ones, books ok and stamps the release - a mixed store for ever."""
+    merged, out = _run_plain_update(monkeypatch, tmp_path,
+                                    ["A01.012.01.M6046", "A01.012.02.M6046"], [3])
+    assert not merged
+    assert "operator re-key" in str(getattr(out, "note", "") or out), out
+
+
+def test_the_plain_update_still_merges_when_the_shape_matches(monkeypatch, tmp_path):
+    """Negative control: same shape as the store -> the merge runs (the check must not block
+    ordinary releases)."""
+    merged, _out = _run_plain_update(monkeypatch, tmp_path,
+                                     ["A01.012.01.M6046", "A01.012.02.M6046"], [4])
+    assert merged
 
 
 def test_the_titler_reads_the_same_ordering():

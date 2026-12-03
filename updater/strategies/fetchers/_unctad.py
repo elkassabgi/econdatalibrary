@@ -103,6 +103,21 @@ def make(ds: str, source: str, window: bool = False):
             tally.structural_unit(f"{ds}: 200 but zero parseable observations")
             return finalize(tally, before, None, source=source, merged_rows=0)
 
+        # A CHANGED KEY SHAPE IS A RE-KEY, NEVER A MERGE (R22). The windowed update below has had
+        # this check; this path had none, so a key change (adding a dimension to a dataset's key,
+        # e.g. Flow for the two TradeFoodProcCat RCA datasets) would merge new 4-part keys beside the
+        # old 3-part ones - nothing collides, the store grows, never-shrink passes, the run books ok
+        # and stamps the release, and the mixed store stays for ever. Refused here; the operator
+        # replaces the store in a clean re-pull, which also re-seeds <store>.keyshape.json.
+        if before > 0:
+            shape_new = sorted({_key_parts(k) for k in rows_k})
+            shape_store = _store_shape(path)
+            if shape_store is not None and shape_new != shape_store:
+                tally.structural_unit(
+                    f"{ds}: the release's keys have {shape_new} part(s), the store's {shape_store} - a "
+                    f"changed key shape is an operator re-key (R22 clean re-pull), REFUSED, nothing merged")
+                return finalize(tally, before, None, source=source, merged_rows=0)
+
         tbl = pa.table({"series_key": pa.array(rows_k, pa.string()),
                         "obs_date": pa.array(rows_d, pa.date32()),
                         "value": pa.array(rows_v, pa.float64())})
