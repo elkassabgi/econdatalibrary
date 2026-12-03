@@ -271,13 +271,22 @@ def _uncovered(dataset: str, missing: set, fetched_keys) -> tuple[set, set]:
 # T20900 is not one of them; control T10101 returns 2,400 rows and a bogus table answers a DIFFERENT 201
 # ("Invalid TableName"). The empty answer was booked transient on every pass (24 runs since 2026-10-13),
 # so bea could never read ok. A group whose table is absent from BEA's LIVE list is now a named skip:
-# stored rows kept, not an attempt, re-checked every pass (if BEA lists it again it is fetched again).
+# stored rows kept, not an attempt, visited for this rotation cycle and asked again in the NEXT cycle (if
+# BEA lists it again it is fetched again). BEA's own text says "check BEA's release schedule", so this may
+# be a hold rather than a removal: nothing calls the table discontinued.
 _TABLE_DATASETS = ("NIPA", "NIUnderlyingDetail", "FixedAssets")
 _LIVE_LIST_MIN = 50          # a list shorter than this is not believed (fail closed: stay transient)
+# The list is believed only when it names at least this share of the dataset's STORED tables (review
+# VERDICT F1): if BEA renamed the id field, _pk falls back to the first string (the Description), the
+# 252 descriptions pass the length guard, and every listed table would read as unlisted - silently
+# skipping real failures every cycle. A real list names nearly every stored table.
+_LIVE_LIST_COVERAGE = 0.90
 
 
-def _live_tables(ig, dataset: str, cache: dict):
-    """BEA's CURRENT TableName list for one dataset, or None when it cannot be told. Cached per pass."""
+def _live_tables(ig, dataset: str, cache: dict, stored: "set[str] | None" = None):
+    """BEA's CURRENT TableName list for one dataset, or None when it cannot be told. Cached per pass.
+    `stored`: the dataset's stored table names (upper-case); the list must contain at least
+    _LIVE_LIST_COVERAGE of them, else it is not believed."""
     if dataset in cache:
         return cache[dataset]
     names = None
@@ -294,18 +303,23 @@ def _live_tables(ig, dataset: str, cache: dict):
             if isinstance(pv, list):
                 got = {str(k).upper() for k in ig._keys(pv)}
                 names = got if len(got) >= _LIVE_LIST_MIN else None
+                if names is not None and stored:
+                    if len(stored & names) < _LIVE_LIST_COVERAGE * len(stored):
+                        names = None
     except Exception:                                        # noqa: BLE001 - cannot tell = None
         names = None
     cache[dataset] = names
     return names
 
 
-def _unlisted(ig, rel: str, cache: dict) -> bool:
-    """True only when BEA's live list was read and does NOT contain this group's table."""
+def _unlisted(ig, rel: str, cache: dict, units=()) -> bool:
+    """True only when BEA's live list was read, is believed, and does NOT contain this group's table."""
     dataset, fname = rel.split("/")[0], rel.split("/")[-1]
     if dataset not in _TABLE_DATASETS:
         return False
-    names = _live_tables(ig, dataset, cache)
+    stored = {u.split("/")[-1][:-len(".parquet")].upper() for u in units
+              if u.split("/")[0] == dataset and u.endswith(".parquet")}
+    names = _live_tables(ig, dataset, cache, stored or None)
     return names is not None and fname[:-len(".parquet")].upper() not in names
 
 
@@ -412,9 +426,9 @@ def update(unit, since) -> Result:
             total += prof["rows"]
             cycle.visit(rel, failed=True)
             continue
-        if tbl.num_rows == 0 and _unlisted(ig, rel, live_lists):
+        if tbl.num_rows == 0 and _unlisted(ig, rel, live_lists, units):
             # BEA has taken this table off its own list (see _live_tables): not an attempt, not a
-            # failure, stored rows kept; checked again next pass.
+            # failure, stored rows kept; asked again in the next rotation cycle.
             unlisted.append(rel)
             total += prof["rows"]
             cycle.visit(rel)
@@ -486,7 +500,7 @@ def update(unit, since) -> Result:
               f"re-pull", flush=True)
     if unlisted:
         print(f"[{SOURCE}] {len(unlisted)} group(s) skipped: BEA's live table list no longer names "
-              f"them and they answered no data (stored rows kept, checked again next pass): "
+              f"them and they answered no data (stored rows kept, asked again next cycle): "
               f"{unlisted[:5]}", flush=True)
     tf = _tree_frontier(out_dir)
     # The all-empty heuristic is OFF (floor above the attempts, as ssb/treasury do): a group that

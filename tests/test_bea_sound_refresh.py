@@ -53,7 +53,7 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(ig, "load_manifest", lambda: {"param_values": {}})
     # BEA's live table list: "cannot tell" by default, so no test reaches the network and the
     # empty-answer rule stays exactly as it was; the unlisted-table tests set their own list.
-    monkeypatch.setattr(bea, "_live_tables", lambda ig_, ds, cache: None)
+    monkeypatch.setattr(bea, "_live_tables", lambda ig_, ds, cache, stored=None: None)
     y = THIS_YEAR - 1
     # a NIPA table with an EXACT duplicate row (the review measured 54 such files)
     _write(str(tmp_path / "NIPA" / "T10101.parquet"),
@@ -160,7 +160,7 @@ def test_an_empty_answer_for_a_table_BEA_no_longer_lists_is_a_named_skip(store, 
     d, calls, y = store
     monkeypatch.setattr(ig, "fetch_table_freq", lambda *a, **k: ([], [], []))
     monkeypatch.setattr(bea, "_live_tables",
-                        lambda ig_, ds, cache: {f"T{i:05d}" for i in range(60)} if ds == "NIPA" else None)
+                        lambda ig_, ds, cache, stored=None: {f"T{i:05d}" for i in range(60)} if ds == "NIPA" else None)
     before = _rows(str(d / "NIPA" / "T10101.parquet"))
     res = bea.update(None, None)
     assert "0 rows" not in (res.error or "")
@@ -177,48 +177,66 @@ def test_an_empty_answer_for_a_table_BEA_still_lists_stays_a_failure(store, monk
     d, calls, y = store
     monkeypatch.setattr(ig, "fetch_table_freq", lambda *a, **k: ([], [], []))
     monkeypatch.setattr(bea, "_live_tables",
-                        lambda ig_, ds, cache: {"T10101"} | {f"T{i:05d}" for i in range(60)})
+                        lambda ig_, ds, cache, stored=None: {"T10101"} | {f"T{i:05d}" for i in range(60)})
     res = bea.update(None, None)
     assert res.status == "partial" and "0 rows" in (res.error or "")
 
 
-def test_a_short_or_unreadable_live_list_is_not_believed():
-    """Fail closed: a list under _LIVE_LIST_MIN, or a call that fails, answers None (cannot tell)."""
+def _fake_ig(entries):
+    """A fake ingester whose GetParameterValues answers `entries` (None = the call raises)."""
     class _R:
         status_code = 200
 
-        def __init__(self, n):
-            self.n = n
-
         def json(self):
-            return {"BEAAPI": {"Results": {"ParamValue": [{"Key": f"T{i}"} for i in range(self.n)]}}}
+            return {"BEAAPI": {"Results": {"ParamValue": entries}}}
 
     class _S:
-        def __init__(self, n):
-            self.n = n
-
         def get(self, *a, **k):
-            if self.n is None:
+            if entries is None:
                 raise OSError("down")
-            return _R(self.n)
+            return _R()
 
     class _IG:
         API, KEY = "u", "k"
         _keys = staticmethod(ig._keys)
 
-        def __init__(self, n):
-            self.n = n
-
         def _rate_limit_acquire(self):
             pass
 
         def _session(self):
-            return _S(self.n)
+            return _S()
+    return _IG()
 
-    assert bea._live_tables(_IG(10), "NIPA", {}) is None
-    assert bea._live_tables(_IG(None), "NIPA", {}) is None
-    assert len(bea._live_tables(_IG(60), "NIPA", {})) == 60
-    assert bea._unlisted(_IG(60), "Regional/CAGDP2.parquet", {}) is False   # not a table dataset
+
+# BEA's REAL shape for GetParameterValues(NIPA, TableName): {"TableName": ..., "Description": ...}
+_REAL = [{"TableName": f"T{i:05d}", "Description": f"Table {i}. Something"} for i in range(60)]
+_STORED = {f"T{i:05d}" for i in range(20)}
+
+
+def test_the_real_list_shape_is_read_and_believed():
+    names = bea._live_tables(_fake_ig(_REAL), "NIPA", {}, _STORED)
+    assert names is not None and "T00005" in names and len(names) == 60
+    # a stored table absent from the real list reads as unlisted; a listed one does not
+    units = [f"NIPA/{t}.parquet" for t in sorted(_STORED)] + ["NIPA/T20900.parquet"]
+    assert bea._unlisted(_fake_ig(_REAL), "NIPA/T20900.parquet", {}, units) is True
+    assert bea._unlisted(_fake_ig(_REAL), "NIPA/T00005.parquet", {}, units) is False
+
+
+def test_a_renamed_id_field_is_NOT_believed(monkeypatch):
+    """Review VERDICT F1: if BEA renamed TableName, _pk falls back to the first string value (the
+    Description); the list still passes the length guard but names none of our stored tables. It
+    must answer None (cannot tell), or every listed table would be skipped silently."""
+    renamed = [{"Description": f"Table {i}. Something", "Id": f"T{i:05d}"} for i in range(60)]
+    assert bea._live_tables(_fake_ig(renamed), "NIPA", {}, _STORED) is None
+    units = [f"NIPA/{t}.parquet" for t in sorted(_STORED)]
+    assert bea._unlisted(_fake_ig(renamed), "NIPA/T00005.parquet", {}, units) is False
+
+
+def test_a_short_or_unreadable_live_list_is_not_believed():
+    """Fail closed: a list under _LIVE_LIST_MIN, or a call that fails, answers None (cannot tell)."""
+    assert bea._live_tables(_fake_ig(_REAL[:10]), "NIPA", {}) is None
+    assert bea._live_tables(_fake_ig(None), "NIPA", {}) is None
+    assert bea._unlisted(_fake_ig(_REAL), "Regional/CAGDP2.parquet", {}) is False   # not a table dataset
 
 
 def test_a_strict_call_failure_keeps_the_group_owed(store, monkeypatch):
