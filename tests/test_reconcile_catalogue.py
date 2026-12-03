@@ -1370,6 +1370,24 @@ def test_t19_the_store_only_writer_is_mapped_none_none():
     assert not imported & {"sqlite3", "catalog"}, imported
 
 
+def test_t19_the_hagstofa_rekey_tool_is_mapped_none_none():
+    """#368's tools/rekey_hagstofa_tables.py is in t19's set only through write_session(), which its --apply takes
+    after T0 as the store writer lock around one hagstofa db parquet and _labels.json: it writes NO catalogue row.
+    Same pin as the stat_estonia twin above: a catalogue open added to the tool itself fails this."""
+    import ast  # noqa: PLC0415
+    import re  # noqa: PLC0415
+    rows = {w["writer"]: w for w in rc.read_tsv(os.path.join(rc.LISTS_DIR, "writers.tsv"),
+                                                 ("writer", "parser", "grain", "evidence"))}
+    w = rows["tools/rekey_hagstofa_tables.py"]
+    assert (w["parser"], w["grain"], w["receipt_pattern"]) == ("none", "none", ""), w
+    tree = ast.parse(open(os.path.join(ROOT, "tools", "rekey_hagstofa_tables.py"), encoding="utf-8").read())
+    called = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    imported = {a.name for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+    assert "catalog_path.write_session" in called                       # positive control: the one t19 match
+    assert not {c for c in called if re.search(r"connect|sqlite3|writer_lock|write_session_for_process", c)}, called
+    assert not imported & {"sqlite3", "catalog"}, imported
+
+
 # Every call in the tool that can write a file, by the function it sits in, and where that function's target is
 # confined. A NEW write site fails test_t19_reconcile_is_elsewhere_in_the_statcan_inventory until it is reviewed
 # against the statcan region (tests/test_statcan_selfhost_lane.py STATCAN_REGION_WRITERS, kind "elsewhere").

@@ -138,6 +138,8 @@ class FakeS3:
         self.puts.append((Key, kw.get("IfMatch"), self.tag(self.obj[Key]) if Key in self.obj else None))
         if "IfMatch" not in kw and "IfNoneMatch" not in kw:
             raise AssertionError(f"an unconditional PUT reached the store of record: {Key}")
+        if Key in getattr(self, "raise_put", {}):
+            raise self.raise_put.pop(Key)
         if self.fail_put.get(Key, 0) > 0:
             self.fail_put[Key] -= 1
             raise _err("PreconditionFailed", 412, "PutObject")
@@ -646,6 +648,106 @@ def test_a_failed_restore_stops_loudly_and_names_the_backup(world):
     s3.put_object = put
     rc, out = _apply(world, r)
     assert rc == T.DEFECT and "could NOT be restored" in out and "_backup/hagstofa_rekey/" in out, out
+
+
+@pytest.mark.parametrize("exc", [_err("InternalError", 500, "PutObject"), ConnectionError("dropped")])
+def test_any_error_on_the_labels_put_restores_the_parquet(world, exc):
+    """Review 3, finding 2: a NON-412 error left the parquet re-keyed and _labels.json old, with no restore."""
+    s3 = world.plant()
+    _rc, _o, r = world.dry()
+    s3.raise_put = {LAB_KEY: exc}
+    rc, out = _apply(world, r)
+    assert rc == T.DEFECT and "the parquet was restored" in out, out
+    assert s3.obj[PQ_KEY] == world.before[PQ_KEY] and s3.obj[LAB_KEY] == world.before[LAB_KEY]
+    assert world.receipt()["labels_error"].startswith(type(exc).__name__)
+
+
+def test_the_in_flight_receipt_is_written_before_the_first_put(world):
+    s3 = world.plant()
+    _rc, _o, r = world.dry()
+    seen = {}
+
+    def look(fake, key):
+        if key == PQ_KEY and "r" not in seen:
+            seen["r"] = world.receipt()
+    s3.before_put = look
+    assert _apply(world, r)[0] == T.OK
+    assert seen["r"]["result"].startswith("IN FLIGHT") and seen["r"]["backup_parquet_key"].startswith("_backup/")
+
+
+def _killed_between_puts(world):
+    """The process dies on the labels PUT (a BaseException, as a kill is not an error the tool can handle)."""
+    s3 = world.plant()
+    _rc, _o, r = world.dry()
+    s3.raise_put = {LAB_KEY: KeyboardInterrupt()}
+    with pytest.raises(KeyboardInterrupt):
+        _apply(world, r)
+    assert s3.obj[PQ_KEY] != world.before[PQ_KEY] and s3.obj[LAB_KEY] == world.before[LAB_KEY]
+    return s3, str(sorted(p for p in (world.tmp / "out").glob("*.json") if not p.name.endswith(".keys.json"))[-1])
+
+
+def test_restore_undoes_a_run_killed_between_the_puts(world):
+    s3, rp = _killed_between_puts(world)
+    world.clients.clear()
+    rc, out = world.run(Pub(new_vars()), "--restore", rp)
+    assert rc == T.OK and "RESTORED" in out, out
+    assert s3.obj[PQ_KEY] == world.before[PQ_KEY]
+    assert json.loads(s3.obj[LAB_KEY]) == json.loads(world.before[LAB_KEY])
+    assert world.clients and set(world.clients) == {(True, False)}
+
+
+def test_restore_refuses_when_another_writer_wrote_since(world):
+    s3, rp = _killed_between_puts(world)
+    landed = _pq(stored_rows()[3:])
+    s3.obj[PQ_KEY] = landed
+    rc, out = world.run(Pub(new_vars()), "--restore", rp)
+    assert rc == T.REFUSED and "not exactly this run's write" in out and s3.obj[PQ_KEY] == landed
+
+
+def test_a_value_change_on_a_matched_series_refuses_unless_named(world):
+    """Review 3, minor M2: a re-based index reads SAME by label - the values must be the owner's decision."""
+    class Rebased(Pub):
+        def post(self, sess, url, body):
+            resp = super().post(sess, url, body)
+            resp["value"] = [v * 2 for v in resp["value"]]
+            return resp
+    world.plant()
+    rc, out, r = world.dry(Rebased(new_vars()))
+    assert rc == T.REFUSED and r["identity"] == "SAME" and r["values_on_shared_dates"]["differ"] == 114, out
+    assert "--allow-value-change" in out
+    assert _apply(world, r, pub=Rebased(new_vars()))[0] == T.REFUSED
+    rc, out = _apply(world, r, "--allow-value-change", TABLE, pub=Rebased(new_vars()))
+    assert rc == T.OK, out
+
+
+# ==== where --apply may run (review 3, findings 3 and 4) ============================================================
+def test_a_store_root_that_is_the_data_root_is_refused(world):
+    d = world.tmp / "mirror" / "data" / "clean_full"
+    _files(d)
+    rc, out = world.run(Pub(new_vars()), "--table", TABLE, "--store-root", str(d))
+    assert rc == T.REFUSED and "is for a COPY" in out, out
+
+
+def test_a_store_root_under_the_live_checkout_is_refused(world):
+    live = world.tmp / "econfindatalibrary"
+    world.mp.setattr(catalog_path, "LIVE_STORE_ROOT", str(live))
+    d = live / "data" / "clean_full"
+    _files(d)
+    before = (d / "hagstofa" / f"{DB}.parquet").read_bytes()
+    rc, out = world.run(Pub(new_vars()), "--table", TABLE, "--store-root", str(d), "--apply",
+                        "--expect-receipt-sha256", "x", "--expect-removed", "0")
+    assert rc == T.REFUSED and "live checkout" in out, out
+    assert (d / "hagstofa" / f"{DB}.parquet").read_bytes() == before
+
+
+def test_a_pre_t0_apply_whose_data_root_is_in_the_live_checkout_is_refused(world):
+    s3 = world.plant()
+    _rc, _o, r = world.dry()
+    world.mp.setattr(catalog_path, "LIVE_STORE_ROOT", str(world.tmp / "mirror"))      # DATA_ROOT lies under it
+    world.clients.clear()
+    rc, out = _apply(world, r)
+    assert rc == T.REFUSED and "run --apply only from an F: clone" in out, out
+    assert s3.obj == world.before and world.clients == []
 
 
 # ==== backends (R1670) ===============================================================================================

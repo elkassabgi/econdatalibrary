@@ -34,8 +34,11 @@ PER TABLE (the fetcher's own functions; nothing re-implemented):
           unless --allow-lost names the table (the owner's decision, per table); old only must equal --expect-removed;
           the receipt's sha256 must equal --expect-receipt-sha256 (the dry run the owner read); the release must hold
           one key scheme (H._second_key_scheme); the file after the write must hold 0 duplicate (series_key,
-          obs_date). The write itself is merge.merge_and_write(mode="overwrite") with min_ratio set exactly to the
-          measured (old - target + fetched) rows, so the never-shrink guard still means something.
+          obs_date). A matched series whose value differs on any shared date (a re-based index, a revision) refuses
+          unless --allow-value-change names the table (the receipt lists up to 5 such values). The write itself is
+          merge.merge_and_write(mode="overwrite") with min_ratio set to the measured (old - target + fetched) rows.
+          That guard only re-checks the row count of merge's OWN re-GET of the file (it refuses if the file it reads
+          then is not the measured one); the guard against another writer is the conditional PUT below.
 
 --apply, WRITE ORDER (pre-T0: R2 is the store of record and CI updater runs write the same objects):
   1. tools/ci_writer_gate.py must exit 0 CLEAR (answer and time in the receipt);
@@ -47,7 +50,7 @@ PER TABLE (the fetcher's own functions; nothing re-implemented):
      lost update;
   6. _labels.json: the table's entry WRITTEN from the release metadata (F9; never cleared), put_if with ITS OWN ETag
      (K6). On 412: re-GET it, merge only this table's entry into that copy, put_if with the new ETag. If that fails
-     too: RECOVERY - the parquet is restored from the bytes backed up in 3, put_if against the ETag this tool's own
+     too, or ANY error is raised in this step (a 500, a network drop, an unreadable re-GET): RECOVERY - the parquet is restored from the bytes backed up in 3, put_if against the ETag this tool's own
      PUT returned, and the run STOPS (exit 3). If the restore is refused as well, it stops LOUDLY (exit 3): the
      parquet holds the re-key while _labels.json does not - restore by hand from the _backup/ key.
      _rotation.json and _withdrawn.json are never touched;
@@ -56,7 +59,23 @@ PER TABLE (the fetcher's own functions; nothing re-implemented):
      scheme; _labels.json holds the new entry and every other entry unchanged. Then the local mirror is updated.
 After T0 the store is the local live checkout: the same steps inside core.catalog_path.write_session(), a
 conditional write by md5 on the file, the backup beside the store (R2 refuses). --store-root DIR runs the same steps
-on a clean_full-shaped local copy (AQUEDUCT_BACKEND=local only), for rehearsal on a pin.
+on a clean_full-shaped local copy (AQUEDUCT_BACKEND=local only), for rehearsal on a pin; it is REFUSED when DIR is
+config.DATA_ROOT or lies under catalog_path.LIVE_STORE_ROOT (E:\\research\\econfindatalibrary) - a copy, never the
+store (review 3, finding 3).
+
+WHERE TO RUN --apply (review 3, finding 4). Before T0 --apply mirrors the R2 bytes into config.DATA_ROOT after the
+read-back. Run it ONLY from an F: clone at the merged commit, with the default DATA_ROOT inside that clone; never set
+AQUEDUCT_DATA_ROOT to E:. The tool REFUSES a pre-T0 --apply whose config.DATA_ROOT lies under LIVE_STORE_ROOT.
+
+IF THE PROCESS IS KILLED BETWEEN THE TWO PUTs (the one window code cannot close). The receipt is written BEFORE the
+first PUT with result "IN FLIGHT" and the two backup keys. Then:
+  1. AQUEDUCT_BACKEND=r2 python tools/rekey_hagstofa_tables.py --restore <that receipt .json>
+     It runs the gate, reads the parquet and refuses unless the file is EXACTLY this run's write (the table's rows
+     hash to the receipt's release_rows_sha256 AND every other row to its other_rows_sha256 - so no other writer has
+     written since). Then it puts the _backup/hagstofa_rekey/<stamp>/<db>.parquet bytes back with put_if, and sets
+     this table's _labels.json entry back to the backed-up one (put_if, the other entries kept).
+  2. If it refuses because another writer wrote since: do NOT restore. Run a dry run and read it: the table is either
+     the release (re-run --apply to write the labels entry) or mixed again (a new dry run, a new owner's yes).
 
 --verify RECEIPT (read-only, read key): the REVERT CHECK after the next updater pass (F2: the updater writes with an
 unconditional put_atomic, and _save_sidecars rewrites whole sidecars). It refuses unless the table holds ONE key
@@ -521,6 +540,10 @@ def refusals(rec: dict, table: str, a) -> list[str]:
     if rec["history"]["lost_history"] and a.allow_history_loss != table:
         why.append(f"history floor: the release starts {rec['history']['release_min']}, the store "
                    f"{rec['history']['stored_min']} (--allow-history-loss {table})")
+    vd = rec["values_on_shared_dates"]["differ"]
+    if vd and a.allow_value_change != table:
+        why.append(f"values: {vd} matched (series, date) pair(s) carry another value in the release (a re-based index "
+                   f"or a revision, examples in the receipt) - the owner's decision (--allow-value-change {table})")
     if not rec["stored_labels_entry"] and (rec["groups"]["old_only"] or rec["rekeyed_pairs"]
                                            or rec["groups"]["matched_by_key_no_label"] < rec["stored_series"]):
         why.append("no stored _labels.json entry for this table, and stored keys the release does not have: no "
@@ -728,11 +751,11 @@ def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
             _write_json(rp, rec)
             return REFUSED
         # 3. archive-first, each copy proved to be the measured version
+        rec["backup_parquet_key"] = f"_backup/hagstofa_rekey/{stamp}/{db}.parquet"
+        rec["backup_labels_key"] = f"_backup/hagstofa_rekey/{stamp}/{H.LABELS_FILE}"
         try:
-            rec["backup_parquet"] = store.backup(keys["parquet"], pq_etag,
-                                                 f"_backup/hagstofa_rekey/{stamp}/{db}.parquet")
-            rec["backup_labels"] = store.backup(keys["labels"], lab_etag,
-                                                f"_backup/hagstofa_rekey/{stamp}/{H.LABELS_FILE}")
+            rec["backup_parquet"] = store.backup(keys["parquet"], pq_etag, rec["backup_parquet_key"])
+            rec["backup_labels"] = store.backup(keys["labels"], lab_etag, rec["backup_labels_key"])
         except Refused as e:
             rec["result"] = f"refused: {e}"
             _say(f"REFUSED {table}: {e}")
@@ -743,6 +766,10 @@ def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
         n_old = rec["rows_before"]
         n_new = rec["rows_after"]
         min_ratio = (n_new - 0.5) / n_old
+        # the receipt BEFORE the first PUT: a kill between the two PUTs leaves it, with both backup keys, for --restore
+        rec["result"] = ("IN FLIGHT: written before the parquet PUT; if no later result replaced it, the process ended "
+                         "between the PUTs - run --restore with this receipt")
+        _write_json(rp, rec)
         _AFTER_WRITE.update(path=rp, rec=rec)
         try:
             n, _md = merge.merge_and_write(keys["parquet"], work["final"], mode="overwrite", dedup_keys=H.DEDUP,
@@ -761,18 +788,32 @@ def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
             return REFUSED
         rec["etag_parquet_after_put"] = cond.new_etag
         # 6. the sidecar, then recovery if it cannot land
-        new_lab_etag, labels_written = write_labels(store, keys["labels"], lab_etag, work["labels_all"], prefix,
-                                                    work["new_labels"], rec)
+        # ANY failure in this step - two refused conditional PUTs, a 500, a network drop, an unreadable re-GET - is
+        # "the sidecar could not land" (review 3, finding 2): the same restore runs.
+        try:
+            new_lab_etag, labels_written = write_labels(store, keys["labels"], lab_etag, work["labels_all"], prefix,
+                                                        work["new_labels"], rec)
+            lab_error = None
+        except Exception as e:                                         # noqa: BLE001 - every error restores
+            new_lab_etag, labels_written = None, None
+            lab_error = f"{type(e).__name__}: {str(e)[:200]}"
+            rec["labels_error"] = lab_error
         if new_lab_etag is None:
-            restored = store.put_if(keys["parquet"], pq_body, cond.new_etag)
-            rec["recovery"] = {"parquet_restored_etag": restored, "at": _utc()}
+            try:
+                restored = store.put_if(keys["parquet"], pq_body, cond.new_etag)
+                restore_error = None
+            except Exception as e:                                     # noqa: BLE001 - reported, never hidden
+                restored, restore_error = None, f"{type(e).__name__}: {str(e)[:200]}"
+            rec["recovery"] = {"parquet_restored_etag": restored, "error": restore_error, "at": _utc()}
+            cause = lab_error or "two conditional PUTs refused"
             if restored is None:
-                rec["result"] = ("STOP: _labels.json could not be written and the parquet could NOT be restored "
-                                 "(another writer). The parquet holds the re-key, _labels.json the old map. Restore "
-                                 f"by hand from {rec['backup_parquet']}")
+                rec["result"] = (f"STOP: _labels.json could not be written ({cause}) and the parquet could NOT be "
+                                 f"restored ({restore_error or 'another writer'}). The parquet holds the re-key, "
+                                 f"_labels.json the old map. Restore by hand from {rec['backup_parquet']} (--restore "
+                                 f"{rp})")
             else:
-                rec["result"] = ("STOP: _labels.json could not be written (two conditional PUTs refused); the parquet "
-                                 "was restored from the measured bytes - the store is as before")
+                rec["result"] = (f"STOP: _labels.json could not be written ({cause}); the parquet was restored from "
+                                 f"the measured bytes - the store is as before")
             _say(f"{table}: {rec['result']}")
             _write_json(rp, rec)
             _AFTER_WRITE.clear()
@@ -803,6 +844,65 @@ def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
              f"{SOURCE} --only <ids file holding {rec['catalog_id']}>; byte-compare the served object")
         _say(f"NEXT 2: after the next updater pass, the revert check: python tools/rekey_hagstofa_tables.py "
              f"--verify {rp}")
+    return OK
+
+
+def restore(a, store) -> int:
+    """--restore RECEIPT: undo a run that ended between its two PUTs (see the header). Refuses unless the parquet is
+    EXACTLY that run's write; then puts the backed-up parquet back and this table's backed-up _labels.json entry,
+    each conditionally."""
+    with open(a.restore, encoding="utf-8") as fh:
+        rec = json.load(fh)
+    db, prefix = rec["table"].split("/", 1)[0], rec["prefix"]
+    keys = keys_for(db)
+    live = isinstance(store, FileStore) and store.live
+    with (catalog_path.write_session() if live else contextlib.nullcontext()):
+        if isinstance(store, R2Store):
+            g = _gate_entry()
+            _say(f"CI writer gate: exit {g['exit']}: {g['answer']}")
+            if g["exit"] != 0:
+                _say("REFUSED: the CI writer gate is not CLEAR. Nothing was written.")
+                return REFUSED
+        body, etag = store.read(keys["parquet"])
+        if body is None:
+            _say(f"REFUSED: {keys['parquet']} is absent")
+            return REFUSED
+        tbl = read_parquet(body)
+        mask = target_mask(tbl, prefix)
+        mine = rows_digest(tbl.filter(mask)) == (rec["release_rows"], rec["release_rows_sha256"])
+        rest = rows_digest(tbl.filter(pc.invert(mask))) == (rec["other_rows"], rec["other_rows_sha256"])
+        if not (mine and rest):
+            _say(f"REFUSED: the parquet is not exactly this run's write (table rows {'match' if mine else 'DIFFER'}, "
+                 f"other rows {'match' if rest else 'DIFFER'}): another writer wrote since, or the PUT never "
+                 f"landed. Nothing was written - run a dry run and read it")
+            return REFUSED
+        old, old_etag = store.read(rec["backup_parquet_key"])
+        if old is None or old_etag != rec["etag_parquet_at_measure"]:
+            _say(f"REFUSED: backup {rec['backup_parquet_key']} is absent or not the measured version")
+            return REFUSED
+        blab, _be = store.read(rec["backup_labels_key"])
+        if blab is None:
+            _say(f"REFUSED: backup {rec['backup_labels_key']} is absent")
+            return REFUSED
+        if store.put_if(keys["parquet"], old, etag) is None:
+            _say("REFUSED: the parquet changed during the restore; nothing was written")
+            return REFUSED
+        _say(f"RESTORED {keys['parquet']} from {rec['backup_parquet_key']}")
+        entry = json.loads(blab.decode("utf-8")).get(prefix)
+        cur, cur_etag = store.read(keys["labels"])
+        d = json.loads(cur.decode("utf-8")) if cur else {}
+        if d.get(prefix) == entry:
+            _say("_labels.json already holds the backed-up entry for this table")
+            return OK
+        if entry is None:
+            d.pop(prefix, None)
+        else:
+            d[prefix] = entry
+        if store.put_if(keys["labels"], json.dumps(d, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+                        cur_etag) is None:
+            _say("DEFECT: the parquet is restored but _labels.json changed during the restore - run --restore again")
+            return DEFECT
+        _say("RESTORED this table's _labels.json entry from the backup (other entries kept)")
     return OK
 
 
@@ -857,33 +957,60 @@ def _parser() -> argparse.ArgumentParser:
                     help="--apply: the owner's yes to a LOST identity, naming THIS table")
     ap.add_argument("--allow-history-loss", default=None, metavar="DB/PATH.px",
                     help="--apply: the owner's yes to a release that starts later than the store, naming THIS table")
+    ap.add_argument("--allow-value-change", default=None, metavar="DB/PATH.px",
+                    help="--apply: the owner's yes to matched series whose values differ, naming THIS table")
     ap.add_argument("--verify", default=None, metavar="RECEIPT.json", help="the revert check after the next pass")
+    ap.add_argument("--restore", default=None, metavar="RECEIPT.json",
+                    help="undo a run killed between its two PUTs (the IN FLIGHT receipt; see the header)")
     ap.add_argument("--store-root", default=None, help="a clean_full-shaped local copy (AQUEDUCT_BACKEND=local only)")
     ap.add_argument("--out-dir", default=DEFAULT_OUT)
     ap.add_argument("--rate", type=float, default=1.0, help=f"seconds between requests (>= {MIN_RATE})")
     return ap
 
 
+def _under(path: str, root: str) -> bool:
+    """True when `path` is `root` or lies under it (real paths, case-folded on Windows)."""
+    p = os.path.normcase(os.path.realpath(path))
+    r = os.path.normcase(os.path.realpath(root))
+    try:
+        return os.path.commonpath([p, r]) == r
+    except ValueError:                                                 # another drive
+        return False
+
+
 def _stores(a, backend: str):
-    """(read store, write store or None), or raise Refused. ONLY --apply builds a write-capable store (K3)."""
+    """(read store, write store or None), or raise Refused. ONLY --apply / --restore build a write-capable store
+    (K3)."""
+    writing = bool(a.apply or a.restore)
     if a.store_root:
+        # a COPY, never the store: not config.DATA_ROOT, nothing under the live checkout (review 3, finding 3) - a
+        # FileStore(live=False) takes no lock and no T0 guard
+        if (_under(a.store_root, config.DATA_ROOT) or _under(config.DATA_ROOT, a.store_root)
+                or _under(a.store_root, catalog_path.LIVE_STORE_ROOT)):
+            raise Refused(f"--store-root {a.store_root} is config.DATA_ROOT or lies under the live checkout "
+                          f"{catalog_path.LIVE_STORE_ROOT}: --store-root is for a COPY (a pin); the store itself is "
+                          f"written only through R2 (before T0) or the write session (after T0)")
         fs = FileStore(os.path.abspath(a.store_root), live=False)
-        return fs, (fs if a.apply else None)
+        return fs, (fs if writing else None)
     if cutover.is_cut_over():
         if backend == "r2":
             raise Refused("after T0 the R2 copy is frozen; the store is the local live checkout "
                           "(AQUEDUCT_BACKEND=selfhost)")
         fs = FileStore(config.DATA_ROOT, live=True)
-        if a.apply:
+        if writing:
             try:
                 blob.refuse_unless_live_checkout(WHAT)
             except cutover.CutoverRefused as e:
                 raise Refused(str(e)) from None
-        return fs, (fs if a.apply else None)
+        return fs, (fs if writing else None)
     if backend != "r2":
         raise Refused(f"before T0 the store of record is R2: AQUEDUCT_BACKEND=r2 is needed (it is {backend!r}), or "
                       f"--store-root for a local copy")
-    if a.apply:
+    if writing:
+        if _under(config.DATA_ROOT, catalog_path.LIVE_STORE_ROOT):
+            # the pre-T0 local mirror would be written into the future live store, uncoordinated (review 3, 4)
+            raise Refused(f"config.DATA_ROOT {config.DATA_ROOT} lies under the live checkout "
+                          f"{catalog_path.LIVE_STORE_ROOT}: run --apply only from an F: clone, with its own DATA_ROOT")
         return None, R2Store(write=True)
     return R2Store(write=False), None
 
@@ -900,6 +1027,16 @@ def main(argv=None, session=None) -> int:
     if a.store_root and backend != "local":
         _say(f"REFUSED: --store-root needs AQUEDUCT_BACKEND=local (it is {backend!r}). Nothing was written.")
         return REFUSED
+    if a.restore:
+        if a.apply or a.table or a.verify:
+            _say("REFUSED: --restore takes no --table, --apply or --verify")
+            return REFUSED
+        try:
+            store_read, store = _stores(a, backend)
+        except Exception as e:                                         # noqa: BLE001 - names only, never a value
+            _say(f"REFUSED: {type(e).__name__}: {e}. Nothing was written.")
+            return REFUSED
+        return restore(a, store)
     if a.verify:
         if a.apply or a.table:
             _say("REFUSED: --verify takes no --table and no --apply")
@@ -925,7 +1062,8 @@ def main(argv=None, session=None) -> int:
         _say("REFUSED: --apply needs --expect-receipt-sha256 and --expect-removed from the dry run the owner read. "
              "Nothing was written.")
         return REFUSED
-    for flag, val in (("--allow-lost", a.allow_lost), ("--allow-history-loss", a.allow_history_loss)):
+    for flag, val in (("--allow-lost", a.allow_lost), ("--allow-history-loss", a.allow_history_loss),
+                      ("--allow-value-change", a.allow_value_change)):
         if val is not None and val not in a.table:
             _say(f"REFUSED: {flag} names {val!r}, which is not the table of this run")
             return REFUSED
