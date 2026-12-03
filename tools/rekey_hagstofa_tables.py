@@ -32,7 +32,13 @@ PER TABLE (the fetcher's own functions; nothing re-implemented):
           NO FALLBACK (K6): with no stored _labels.json entry and any stored key the release does not have, the table
           is refused - a label rule from the served copy would need its own review.
   IDENTITY (F5, K6) from the groups: SAME (old only 0, new only 0), SUPERSET (old only 0, new only > 0), LOST (old
-          only > 0). The catalogue title against the release title is printed as supporting text only.
+          only > 0). The catalogue title against the release title is printed as supporting text only. lost_kind
+          says whether a LOST is UNPROVEN (every old-only key lacks a stored label, e.g. a labels entry that already
+          names the release's codes) or LABEL ABSENT FROM RELEASE (a stored label the release does not carry).
+  ROWS    (receipt v2, review of #370) SAME is per series, so rows are checked too: a stored row of a MATCHED series on
+          a date the release lacks, or 0 values compared at all, refuses unless --allow-history-loss names the table
+          (the history floor below is the special case of such rows before the release's first date); a duplicate
+          (series_key, obs_date) among the table's stored rows refuses with no flag (the measure would fold it).
   FLOORS  (F3) new min period > stored min period refuses unless --allow-history-loss names the table; LOST refuses
           unless --allow-lost names the table (the owner's decision, per table); old only must equal --expect-removed;
           the receipt's sha256 must equal --expect-receipt-sha256 (the dry run the owner read); the release must hold
@@ -131,7 +137,7 @@ from updater.strategies.fetchers import hagstofa as H                  # noqa: E
 SOURCE = H.SOURCE
 WHAT = "tools/rekey_hagstofa_tables.py --apply"
 OK, FETCH_FAILED, REFUSED, DEFECT = 0, 1, 2, 3
-RECEIPT_VERSION = 1
+RECEIPT_VERSION = 2
 DEFAULT_OUT = os.path.join(ROOT, "logs", "rekey_hagstofa")
 GATE = os.path.join(ROOT, "tools", "ci_writer_gate.py")
 GATE_TIMEOUT_S = 600
@@ -403,11 +409,33 @@ def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None
     release key by label, and the stored copy of that SAME release key has no known label. That copy is matched to
     itself onto the already-taken target ("by_key_shared") only when `agree(key)` says EVERY stored row of it is in
     the release under that key with an equal value (an empty copy does not agree); otherwise it stays old-only (no
-    evidence is not a match). Without `agree` it is never matched (the old behaviour)."""
+    evidence is not a match). Without `agree` it is never matched (the old behaviour).
+
+    NAME-scheme mix (review of #370, finding 2; SJA04903): when the store holds keys under the release's own dimension
+    NAMES beside keys under other names, the release-named keys are left out of the dimension map. Otherwise their
+    names (already the release's) map to themselves while the old names map onto the same release names by label,
+    and map_dimensions drops both as ambiguous (dim_map {} -> every series old-only). A release name then keeps its
+    identity mapping only where no other stored name maps onto it, so those release-named copies have no stored label
+    under the map and reach the same by-key / `agree` rule as a value-code mix. With no mix, nothing changes.
+
+    "unlabelled_old" is the set of stored keys with no label signature (a code or dimension the stored entry does not
+    name): an old-only key in it is UNPROVEN, not shown lost; an old-only key outside it has a label the release
+    lacks."""
+    rel_names = set(new_map)
+    named = {k: set(H._key_codes(k, prefix)) for k in old_keys}
+    as_release = {k for k, ns in named.items() if ns and ns == rel_names}
+    mixed_names = bool(as_release) and len(as_release) < len(named)
     old_dims = set()
-    for k in old_keys:
-        old_dims |= set(H._key_codes(k, prefix))
+    for k, ns in named.items():
+        if not (mixed_names and k in as_release):
+            old_dims |= ns
     dim_map = map_dimensions(old_dims, old_map or {}, new_map) if old_map else {}
+    if old_map and mixed_names:
+        # a release name keeps its identity mapping only where no OTHER stored name maps onto it (no mix -> as before)
+        for k in as_release:
+            for d in named[k]:
+                if d not in dim_map and d not in dim_map.values():
+                    dim_map[d] = d
     osig = {k: (_sig(k, prefix, old_map, dim_map) if old_map else None) for k in old_keys}
     nsig = {k: _sig(k, prefix, new_map, None) for k in new_keys}
     by_o, by_n = defaultdict(list), defaultdict(list)
@@ -437,7 +465,8 @@ def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None
     relabelled = sum(1 for k, s in osig.items() if s is not None and k in new_keys and pairs.get(k) != k)
     return {"pairs": pairs, "by_label": by_label, "by_key": by_key, "by_key_shared": by_key_shared,
             "old_only": set(old_keys) - set(pairs),
-            "new_only": set(new_keys) - taken, "relabelled_same_key": relabelled, "dim_map": dim_map}
+            "new_only": set(new_keys) - taken, "relabelled_same_key": relabelled, "dim_map": dim_map,
+            "unlabelled_old": {k for k, s in osig.items() if s is None}, "name_mix": mixed_names}
 
 
 def _catalog_title(cat_body: bytes | None, db: str, path: str):
@@ -479,7 +508,9 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
     m = match_series(st_keys, nw_keys, prefix, old_map, got["labels"], agree=agree)
     shared = equal = 0
     examples = []
+    unmatched_rows, unmatched_pairs, unmatched_examples = 0, 0, []
     for ok_, nk in sorted(m["pairs"].items()):
+        miss = 0
         for d, ov in stored[ok_].items():
             if d in fresh[nk]:
                 shared += 1
@@ -488,7 +519,20 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
                     equal += 1
                 elif len(examples) < 5:
                     examples.append([ok_, nk, d.isoformat(), ov, nv])
+            else:
+                # P11: a stored row of a MATCHED series on a date the release lacks - the write drops it
+                miss += 1
+                if len(unmatched_examples) < 5:
+                    unmatched_examples.append([ok_, nk, d.isoformat(), ov])
+        if miss:
+            unmatched_rows += miss
+            unmatched_pairs += 1
     old_only_rows = sum(len(stored[k]) for k in m["old_only"])
+    unlabelled_old_only = m["old_only"] & m["unlabelled_old"]
+
+    def _positional(k):
+        cs = H._key_codes(k, prefix)
+        return bool(cs) and all(c.isdigit() for c in cs.values())
     st_dates = target.column("obs_date").to_pylist()
     st_min = min(st_dates).isoformat() if st_dates else None
     nw_min = min(d for _k, d, _v in got["rows"]).isoformat()
@@ -522,6 +566,19 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
         "old_only_rows": old_only_rows,
         "old_only_sample": sorted(m["old_only"])[:SAMPLE], "new_only_sample": sorted(m["new_only"])[:SAMPLE],
         "old_only_sha256": hashlib.sha256("\n".join(sorted(m["old_only"])).encode("utf-8")).hexdigest(),
+        # LOST is UNPROVEN (not shown lost) when every old-only key has no stored label signature - e.g. a mixed
+        # store whose labels entry already names the release's codes; LOST with old_only_labelled > 0 is a label
+        # the release does not carry
+        "old_only_unlabelled": len(unlabelled_old_only),
+        "old_only_labelled": len(m["old_only"]) - len(unlabelled_old_only),
+        "old_only_all_positional": bool(m["old_only"]) and all(_positional(k) for k in m["old_only"]),
+        "lost_kind": (None if not m["old_only"] else
+                      "UNPROVEN (no stored label for any old-only key)" if not (m["old_only"] - unlabelled_old_only)
+                      else "LABEL ABSENT FROM RELEASE"),
+        "name_scheme_mix": m["name_mix"],
+        "matched_unmatched_rows": {"rows": unmatched_rows, "pairs": unmatched_pairs,
+                                   "examples": unmatched_examples},
+        "stored_dup": dup_pairs(target),
         "rekeyed_pairs": sum(1 for a, b in m["pairs"].items() if a != b),
         "values_on_shared_dates": {"compared": shared, "equal": equal, "differ": shared - equal,
                                    "examples": examples},
@@ -568,6 +625,20 @@ def refusals(rec: dict, table: str, a) -> list[str]:
     if rec["history"]["lost_history"] and a.allow_history_loss != table:
         why.append(f"history floor: the release starts {rec['history']['release_min']}, the store "
                    f"{rec['history']['stored_min']} (--allow-history-loss {table})")
+    # P11: SAME is per series. Rows of a MATCHED series on dates the release lacks leave serving too - the same owner
+    # decision as the history floor (which is the special case "before the release's first date"), so the same flag
+    # answers it; the receipt the owner read (sha-bound) carries the count and examples.
+    um = rec["matched_unmatched_rows"]
+    if um["rows"] and a.allow_history_loss != table:
+        why.append(f"rows: {um['rows']} stored row(s) of {um['pairs']} matched series are on dates the release does "
+                   f"not carry and would leave serving (examples in the receipt) - the owner's decision "
+                   f"(--allow-history-loss {table})")
+    if rec["stored_rows"] and rec["values_on_shared_dates"]["compared"] == 0 and a.allow_history_loss != table:
+        why.append(f"values: 0 stored (series, date) pairs were compared with the release - no value evidence that "
+                   f"the release carries the stored data (--allow-history-loss {table})")
+    if rec["stored_dup"]:
+        why.append(f"{rec['stored_dup']} duplicate (series_key, obs_date) among the table's STORED rows: the measure "
+                   f"would fold them and compare one value only - repair the store first (no flag)")
     vd = rec["values_on_shared_dates"]["differ"]
     if vd and a.allow_value_change != table:
         why.append(f"values: {vd} matched (series, date) pair(s) carry another value in the release (a re-based index "
@@ -780,6 +851,12 @@ def print_receipt(rec: dict) -> None:
     _say(f"{rec['table']}: history stored from {rec['history']['stored_min']}, release from "
          f"{rec['history']['release_min']}; db file {rec['rows_before']:,} -> {rec['rows_after']:,} rows; "
          f"duplicates after {rec['dup_after']}")
+    um = rec["matched_unmatched_rows"]
+    _say(f"{rec['table']}: matched series' stored rows on dates the release lacks {um['rows']:,} (in {um['pairs']:,} "
+         f"series); stored duplicates {rec['stored_dup']}; name-scheme mix {rec['name_scheme_mix']}")
+    if rec["lost_kind"]:
+        _say(f"{rec['table']}: LOST kind {rec['lost_kind']}: old only labelled {rec['old_only_labelled']:,}, "
+             f"unlabelled {rec['old_only_unlabelled']:,}, all positional codes {rec['old_only_all_positional']}")
     _say(f"{rec['table']}: title (supporting text only) catalogue {rec['title_catalogue']!r} / release "
          f"{rec['title_release']!r}")
     for s in rec["old_only_sample"][:5]:
@@ -832,7 +909,9 @@ def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
                  f"--apply --expect-receipt-sha256 {rec['receipt_sha256']} --expect-removed "
                  f"{rec['groups']['old_only']}"
                  + (f" --allow-lost {table}" if rec["identity"] == "LOST" else "")
-                 + (f" --allow-history-loss {table}" if rec["history"]["lost_history"] else ""))
+                 + (f" --allow-history-loss {table}" if (rec["history"]["lost_history"]
+                                                         or rec["matched_unmatched_rows"]["rows"]
+                                                         or not rec["values_on_shared_dates"]["compared"]) else ""))
             return OK
         rec["mode"] = "apply"
         if why:
@@ -1072,7 +1151,8 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--allow-lost", default=None, metavar="DB/PATH.px",
                     help="--apply: the owner's yes to a LOST identity, naming THIS table")
     ap.add_argument("--allow-history-loss", default=None, metavar="DB/PATH.px",
-                    help="--apply: the owner's yes to a release that starts later than the store, naming THIS table")
+                    help="--apply: the owner's yes to stored rows of matched series leaving serving (a release that "
+                         "starts later than the store, dates it lacks, or nothing compared), naming THIS table")
     ap.add_argument("--allow-value-change", default=None, metavar="DB/PATH.px",
                     help="--apply: the owner's yes to matched series whose values differ, naming THIS table")
     ap.add_argument("--verify", default=None, metavar="RECEIPT.json", help="the revert check after the next pass")

@@ -393,6 +393,9 @@ def test_an_old_only_series_is_lost_and_refused_without_the_owners_flag(world):
     rc, out, r = world.dry()
     assert rc == T.REFUSED and r["identity"] == "LOST" and r["groups"]["old_only"] == 3, out
     assert "the owner's decision" in out
+    # receipt v2: a stored LABEL the release does not carry - a real loss, not an unproven one
+    assert r["lost_kind"] == "LABEL ABSENT FROM RELEASE" and r["old_only_labelled"] == 3, r["lost_kind"]
+    assert r["old_only_unlabelled"] == 0 and r["old_only_all_positional"] is True
     rc, out = _apply(world, r)
     assert rc == T.REFUSED and "identity LOST" in out
     assert world.s3.obj == world.before
@@ -1038,6 +1041,9 @@ def test_a_mixed_store_whose_labels_name_the_new_codes_is_lost_unproven(world):
     assert r["identity"] == "LOST" and r["groups"]["old_only"] == 6 and r["groups"]["matched_by_label"] == 6
     assert all(":Kyn=" in k and k.split(":Kyn=")[1][0].isdigit() for k in r["old_only_sample"]), r["old_only_sample"]
     assert rc == T.REFUSED, out
+    # receipt v2: this LOST is marked UNPROVEN, so it is not handed to the owner as content loss
+    assert r["lost_kind"].startswith("UNPROVEN") and r["old_only_unlabelled"] == 6 and r["old_only_labelled"] == 0
+    assert r["old_only_all_positional"] is True and "LOST kind UNPROVEN" in out
 
 
 def test_match_series_onto_a_taken_target_needs_agree():
@@ -1050,3 +1056,82 @@ def test_match_series_onto_a_taken_target_needs_agree():
     assert m["old_only"] == set() and m["by_key_shared"] == 1 and m["by_key"] == 0
     m = T.match_series(old, new, PRE, om, nm, agree=lambda k: False)
     assert m["old_only"] == {f"{PRE}:Kyn=Alls"} and m["by_key_shared"] == 0
+
+
+# ==== receipt v2: rows, stored duplicates, a dimension-NAME mix (review of #370) ======================================
+def test_p11_matched_series_whose_stored_rows_the_release_lacks_refuse(world):
+    """P11: every stored row is mid-year (06-30) and +7; the release is on year-ends. By label every series matches
+    (SAME), 0 values are compared, and before v2 the write replaced every stored value with no refusal."""
+    rows = [(f"{PRE}:Kyn={k}:Eining={e}", dt.date(int(y), 6, 30), val(y, OLD_KYN[k], OLD_EIN[e]) + 7)
+            for y in OLD_YEARS[1:] for k in OLD_KYN for e in OLD_EIN]
+    world.plant(rows=stored_rows()[-3:] + rows)                         # keep the two control tables' rows only
+    rc, out, r = world.dry()
+    assert r["identity"] == "SAME" and r["values_on_shared_dates"]["compared"] == 0, r["groups"]
+    assert r["matched_unmatched_rows"]["rows"] == 6 * 18 and r["matched_unmatched_rows"]["pairs"] == 6
+    assert rc == T.REFUSED, out
+    assert "rows: 108 stored row(s) of 6 matched series" in out, out
+    assert "values: 0 stored (series, date) pairs were compared" in out, out
+    assert "--allow-history-loss" in out
+    rc, out = _apply(world, r)
+    assert rc == T.REFUSED and world.s3.obj == world.before
+    rc, out = _apply(world, r, "--allow-history-loss", TABLE)
+    assert rc == T.OK, out
+
+
+def test_p8_one_interior_stored_row_the_release_lacks_refuses(world):
+    extra = [(f"{PRE}:Kyn=0:Eining=0", dt.date(2010, 6, 30), 1.25)]
+    world.plant(rows=stored_rows(extra_old=extra))
+    rc, out, r = world.dry()
+    assert r["identity"] == "SAME" and r["values_on_shared_dates"]["compared"] == 6 * 19
+    assert r["matched_unmatched_rows"]["rows"] == 1 and r["matched_unmatched_rows"]["pairs"] == 1
+    assert r["matched_unmatched_rows"]["examples"][0][2] == "2010-06-30"
+    assert rc == T.REFUSED and "rows: 1 stored row(s) of 1 matched series" in out, out
+
+
+def test_a_stored_duplicate_in_the_table_refuses_with_no_flag(world):
+    """P4: a duplicate (key, date) in the stored table would be folded - one value compared, the other never seen."""
+    dup = [(f"{PRE}:Kyn=0:Eining=0", END(2010), 999.0)]                 # 2010 also stored with the right value
+    world.plant(rows=stored_rows(extra_old=dup))
+    rc, out, r = world.dry()
+    assert r["stored_dup"] == 1 and rc == T.REFUSED, out
+    assert "duplicate (series_key, obs_date) among the table's STORED rows" in out
+    rc, out = _apply(world, r, "--allow-lost", TABLE, "--allow-history-loss", TABLE, "--allow-value-change", TABLE)
+    assert rc == T.REFUSED and world.s3.obj == world.before, out
+
+
+def _renamed_pub():
+    vs = new_vars()
+    vs[0] = dict(vs[0], code="Sex")
+    return Pub(vs)
+
+
+def _stray(value=val):
+    """One stored key already under the release's NAMES (Sex/Eining) and codes, 2023-2026 - SJA04903's shape."""
+    return [(f"{PRE}:Sex=Alls:Eining=Gini", END(y), value(y, "Total", "Gini")) for y in MIX_YEARS]
+
+
+def test_a_dimension_name_mix_maps_and_matches_the_stray_by_its_rows(world):
+    world.plant(rows=stored_rows(extra_old=_stray()))
+    rc, out, r = world.dry(_renamed_pub())
+    assert r["name_scheme_mix"] is True and r["dimension_map"] == {"Eining": "Eining", "Kyn": "Sex"}, r
+    assert r["groups"]["old_only"] == 0 and r["identity"] == "SAME", (r["groups"], r["old_only_sample"])
+    assert r["groups"]["matched_by_label"] == 6 and r["groups"]["matched_by_key_onto_label_target"] == 1
+    assert rc == T.OK, out
+
+
+def test_a_dimension_name_mix_stray_whose_values_differ_stays_lost(world):
+    """Negative control: the stray is matched only when every row of it agrees with the release."""
+    world.plant(rows=stored_rows(extra_old=_stray(value=lambda y, kl, el: val(y, kl, el) + 1.0)))
+    rc, out, r = world.dry(_renamed_pub())
+    assert r["dimension_map"] == {"Eining": "Eining", "Kyn": "Sex"} and r["groups"]["matched_by_label"] == 6
+    assert r["groups"]["old_only"] == 1 and r["identity"] == "LOST", r["groups"]
+    assert r["old_only_sample"] == [f"{PRE}:Sex=Alls:Eining=Gini"] and rc == T.REFUSED, out
+
+
+def test_no_name_mix_keeps_the_old_dimension_map():
+    """Control: every stored key under one name set -> no mix, map_dimensions exactly as before."""
+    old = {f"{PRE}:Kyn=0:Eining=0", f"{PRE}:Kyn=1:Eining=0"}
+    m = T.match_series(old, {f"{PRE}:Sex=Alls:Eining=Gini", f"{PRE}:Sex=Karlar:Eining=Gini"}, PRE,
+                       {"Kyn": {"0": "Total", "1": "Males"}, "Eining": {"0": "Gini"}},
+                       {"Sex": {"Alls": "Total", "Karlar": "Males"}, "Eining": {"Gini": "Gini"}})
+    assert m["name_mix"] is False and m["dim_map"] == {"Kyn": "Sex", "Eining": "Eining"} and not m["old_only"]
