@@ -393,6 +393,9 @@ def test_an_old_only_series_is_lost_and_refused_without_the_owners_flag(world):
     rc, out, r = world.dry()
     assert rc == T.REFUSED and r["identity"] == "LOST" and r["groups"]["old_only"] == 3, out
     assert "the owner's decision" in out
+    # receipt v2: a stored LABEL the release does not carry - a real loss, not an unproven one
+    assert r["lost_kind"].startswith("NOT IN RELEASE") and r["old_only_causes"] == {"label_not_in_release": 3}, r
+    assert r["old_only_all_positional"] is True, "positional codes alone do not tell real loss from unproven"
     rc, out = _apply(world, r)
     assert rc == T.REFUSED and "identity LOST" in out
     assert world.s3.obj == world.before
@@ -1038,6 +1041,10 @@ def test_a_mixed_store_whose_labels_name_the_new_codes_is_lost_unproven(world):
     assert r["identity"] == "LOST" and r["groups"]["old_only"] == 6 and r["groups"]["matched_by_label"] == 6
     assert all(":Kyn=" in k and k.split(":Kyn=")[1][0].isdigit() for k in r["old_only_sample"]), r["old_only_sample"]
     assert rc == T.REFUSED, out
+    # receipt v2: this LOST is marked UNPROVEN, so it is not handed to the owner as content loss
+    assert r["lost_kind"] == "UNPROVEN (the stored labels entry does not name these codes)", r["lost_kind"]
+    assert r["old_only_causes"] == {"code_not_in_stored_entry": 6}, r["old_only_causes"]
+    assert r["old_only_all_positional"] is True and "LOST kind UNPROVEN" in out
 
 
 def test_match_series_onto_a_taken_target_needs_agree():
@@ -1050,3 +1057,178 @@ def test_match_series_onto_a_taken_target_needs_agree():
     assert m["old_only"] == set() and m["by_key_shared"] == 1 and m["by_key"] == 0
     m = T.match_series(old, new, PRE, om, nm, agree=lambda k: False)
     assert m["old_only"] == {f"{PRE}:Kyn=Alls"} and m["by_key_shared"] == 0
+
+
+# ==== receipt v2: rows, stored duplicates, a dimension-NAME mix (review of #370) ======================================
+def test_p11_matched_series_whose_stored_rows_the_release_lacks_refuse(world):
+    """P11: every stored row is mid-year (06-30) and +7; the release is on year-ends. By label every series matches
+    (SAME), 0 values are compared, and before v2 the write replaced every stored value with no refusal."""
+    rows = [(f"{PRE}:Kyn={k}:Eining={e}", dt.date(int(y), 6, 30), val(y, OLD_KYN[k], OLD_EIN[e]) + 7)
+            for y in OLD_YEARS[1:] for k in OLD_KYN for e in OLD_EIN]
+    world.plant(rows=stored_rows()[-3:] + rows)                         # keep the two control tables' rows only
+    rc, out, r = world.dry()
+    assert rc == T.REFUSED, out                                        # behaviour first (AR-371 N5)
+    assert "rows: 108 stored row(s) of 6 matched series" in out, out
+    assert "values: 6 series matched, but 0 stored (series, date) pairs were compared" in out, out
+    assert f"--allow-row-loss {TABLE}" in out
+    assert r["identity"] == "SAME" and r["values_on_shared_dates"]["compared"] == 0, r["groups"]
+    assert r["matched_unmatched_rows"]["rows"] == 6 * 18 and r["matched_unmatched_rows"]["pairs"] == 6
+    assert r["matched_unmatched_rows"]["before_release_start"] == 0
+    rc, out = _apply(world, r)
+    assert rc == T.REFUSED and world.s3.obj == world.before
+    rc, out = _apply(world, r, "--allow-history-loss", TABLE)          # the history flag does NOT answer it (S2)
+    assert rc == T.REFUSED and "--allow-row-loss" in out and world.s3.obj == world.before, out
+    rc, out = _apply(world, r, "--allow-row-loss", TABLE)
+    assert rc == T.OK, out
+
+
+def test_rows_before_the_release_start_are_the_history_floors_not_row_loss(world):
+    world.plant()
+    late = [str(y) for y in range(2006, 2027)]
+    rc, out, r = world.dry(Pub(new_vars(years=late)))
+    assert rc == T.REFUSED and "history floor" in out and "--allow-row-loss" not in out, out
+    assert r["matched_unmatched_rows"]["rows"] == 0 and r["matched_unmatched_rows"]["before_release_start"] == 12
+
+
+def test_all_lost_is_not_also_a_row_loss_refusal(world):
+    """AR-371 S2: with no matched series, compared == 0 is LOST's business, not a row-loss flag's."""
+    world.plant(labels=labels_doc(kyn=NEW_KYN, ein=NEW_EIN))           # labels name codes the store does not hold
+    rc, out, r = world.dry()
+    assert rc == T.REFUSED and "identity LOST" in out and "--allow-row-loss" not in out, out
+
+
+def test_p8_one_interior_stored_row_the_release_lacks_refuses(world):
+    extra = [(f"{PRE}:Kyn=0:Eining=0", dt.date(2010, 6, 30), 1.25)]
+    world.plant(rows=stored_rows(extra_old=extra))
+    rc, out, r = world.dry()
+    assert rc == T.REFUSED and "rows: 1 stored row(s) of 1 matched series" in out, out
+    assert r["identity"] == "SAME" and r["values_on_shared_dates"]["compared"] == 6 * 19
+    assert r["matched_unmatched_rows"]["rows"] == 1 and r["matched_unmatched_rows"]["pairs"] == 1
+    assert r["matched_unmatched_rows"]["examples"][0][2] == "2010-06-30"
+
+
+def test_a_stored_duplicate_in_the_table_refuses_with_no_flag(world):
+    """P4: a duplicate (key, date) in the stored table would be folded - one value compared, the other never seen."""
+    dup = [(f"{PRE}:Kyn=0:Eining=0", END(2010), 999.0)]                 # 2010 also stored with the right value
+    world.plant(rows=stored_rows(extra_old=dup))
+    rc, out, r = world.dry()
+    assert rc == T.REFUSED and "duplicate (series_key, obs_date) among the table's STORED rows" in out, out
+    assert r["stored_dup"] == 1
+    rc, out = _apply(world, r, "--allow-lost", TABLE, "--allow-history-loss", TABLE, "--allow-row-loss", TABLE,
+                     "--allow-value-change", TABLE)
+    assert rc == T.REFUSED and "STORED rows" in out and world.s3.obj == world.before, out
+
+
+def _renamed_pub():
+    vs = new_vars()
+    vs[0] = dict(vs[0], code="Sex")
+    return Pub(vs)
+
+
+def _stray(value=val):
+    """One stored key already under the release's NAMES (Sex/Eining) and codes, 2023-2026 - SJA04903's shape."""
+    return [(f"{PRE}:Sex=Alls:Eining=Gini", END(y), value(y, "Total", "Gini")) for y in MIX_YEARS]
+
+
+def test_a_dimension_name_mix_maps_and_matches_the_stray_by_its_rows(world):
+    world.plant(rows=stored_rows(extra_old=_stray()))
+    rc, out, r = world.dry(_renamed_pub())
+    assert r["name_scheme_mix"] is True and r["dimension_map"] == {"Eining": "Eining", "Kyn": "Sex"}, r
+    assert r["groups"]["old_only"] == 0 and r["identity"] == "SAME", (r["groups"], r["old_only_sample"])
+    assert r["groups"]["matched_by_label"] == 6 and r["groups"]["matched_by_key_onto_label_target"] == 1
+    assert rc == T.OK, out
+
+
+def test_a_dimension_name_mix_stray_whose_values_differ_stays_lost(world):
+    """Negative control: the stray is matched only when every row of it agrees with the release."""
+    world.plant(rows=stored_rows(extra_old=_stray(value=lambda y, kl, el: val(y, kl, el) + 1.0)))
+    rc, out, r = world.dry(_renamed_pub())
+    assert r["dimension_map"] == {"Eining": "Eining", "Kyn": "Sex"} and r["groups"]["matched_by_label"] == 6
+    assert r["groups"]["old_only"] == 1 and r["identity"] == "LOST", r["groups"]
+    assert r["old_only_sample"] == [f"{PRE}:Sex=Alls:Eining=Gini"] and rc == T.REFUSED, out
+
+
+def test_no_name_mix_keeps_the_old_dimension_map():
+    """Control: every stored key under one name set -> no mix, map_dimensions exactly as before."""
+    old = {f"{PRE}:Kyn=0:Eining=0", f"{PRE}:Kyn=1:Eining=0"}
+    m = T.match_series(old, {f"{PRE}:Sex=Alls:Eining=Gini", f"{PRE}:Sex=Karlar:Eining=Gini"}, PRE,
+                       {"Kyn": {"0": "Total", "1": "Males"}, "Eining": {"0": "Gini"}},
+                       {"Sex": {"Alls": "Total", "Karlar": "Males"}, "Eining": {"Gini": "Gini"}})
+    assert m["name_mix"] is False and m["dim_map"] == {"Kyn": "Sex", "Eining": "Eining"} and not m["old_only"]
+
+
+# ---- lost_kind from the CAUSE of each old-only key (AR-371 B1, S1, N3) -----------------------------------------------
+def _causes(old, new, om, nm, agree=None):
+    m = T.match_series(set(old), set(new), PRE, om, nm, agree=agree)
+    return m["old_only_causes"], T.lost_kind(m["old_only_causes"])
+
+
+def test_lost_kind_a_dropped_dimension_is_not_in_release_not_unproven():
+    """B1: every stored code is labelled; the release drops Eining. Real content loss - never UNPROVEN."""
+    old = [f"{PRE}:Kyn=0:Eining=0", f"{PRE}:Kyn=0:Eining=1"]
+    c, k = _causes(old, [f"{PRE}:Kyn=Alls"], {"Kyn": {"0": "Total"}, "Eining": {"0": "Gini", "1": "S80/S20"}},
+                   {"Kyn": {"Alls": "Total"}})
+    assert c == {"dimension_not_in_release": 2} and k.startswith("NOT IN RELEASE"), (c, k)
+
+
+def test_lost_kind_a_label_held_twice_in_the_release_is_ambiguous_not_absent():
+    """S1: 'Total' is in the release twice - present, not absent."""
+    c, k = _causes([f"{PRE}:Kyn=0"], [f"{PRE}:Kyn=Alls", f"{PRE}:Kyn=Alls2"], {"Kyn": {"0": "Total"}},
+                   {"Kyn": {"Alls": "Total", "Alls2": "Total"}})
+    assert c == {"ambiguous_label": 1} and k.startswith("AMBIGUOUS"), (c, k)
+
+
+def test_lost_kind_a_dimension_mapping_collision_is_ambiguous_not_absent():
+    """Same arity on both sides; Kyn and Ein both overlap Sex by label -> both dropped -> ambiguity, not absence."""
+    old = [f"{PRE}:Kyn=0:Ein=0"]
+    c, k = _causes(old, [f"{PRE}:Sex=Alls:Unit=G"], {"Kyn": {"0": "Total"}, "Ein": {"0": "Total"}},
+                   {"Sex": {"Alls": "Total"}, "Unit": {"G": "Gini"}})
+    assert c == {"ambiguous_dimension": 1} and k.startswith("AMBIGUOUS"), (c, k)
+
+
+def test_lost_kind_a_dropped_dimension_with_its_own_total_is_not_in_release():
+    """AR-371 re-review case 1 (the hagstofa shape): Eining has a 'Total' code that collides with Kyn by label."""
+    old = [f"{PRE}:Kyn={a}:Eining={b}" for a in ("0", "1") for b in ("0", "1", "2")]
+    c, k = _causes(old, [f"{PRE}:Kyn=Alls", f"{PRE}:Kyn=Karlar"],
+                   {"Kyn": {"0": "Total", "1": "Males"}, "Eining": {"0": "Total", "1": "Gini", "2": "S80/S20"}},
+                   {"Kyn": {"Alls": "Total", "Karlar": "Males"}})
+    assert c == {"dimension_not_in_release": 6} and k.startswith("NOT IN RELEASE"), (c, k)
+
+
+def test_lost_kind_an_entry_naming_no_stored_code_of_a_dropped_dimension_is_not_unproven():
+    """Case 4: the entry names Eining but not these codes - the release still has no Eining at all."""
+    c, k = _causes([f"{PRE}:Kyn=0:Eining=7"], [f"{PRE}:Kyn=Alls"], {"Kyn": {"0": "Total"}, "Eining": {"0": "Gini"}},
+                   {"Kyn": {"Alls": "Total"}})
+    assert c == {"dimension_not_in_release": 1} and k.startswith("NOT IN RELEASE"), (c, k)
+
+
+def test_lost_kind_a_release_that_adds_a_dimension_is_not_called_absent():
+    """Case 6: every stored label is in the release; the release adds Aldur - the stored series may be its total."""
+    c, k = _causes([f"{PRE}:Kyn=0"], [f"{PRE}:Kyn=Alls:Aldur=A", f"{PRE}:Kyn=Alls:Aldur=B"], {"Kyn": {"0": "Total"}},
+                   {"Kyn": {"Alls": "Total"}, "Aldur": {"A": "Total", "B": "0-15"}})
+    assert c == {"release_adds_dimension": 1} and k.startswith("AMBIGUOUS"), (c, k)
+
+
+def test_lost_kind_a_name_mix_copy_whose_rows_disagree_is_not_in_release():
+    """Case 7: the entry names the release dimension (Sex) too; the stray copy failed agree() -> rows disagree."""
+    old = [f"{PRE}:Kyn=0", f"{PRE}:Sex=Alls"]
+    c, k = _causes(old, [f"{PRE}:Sex=Alls"], {"Kyn": {"0": "Total"}, "Sex": {"Alls": "Total"}},
+                   {"Sex": {"Alls": "Total"}}, agree=lambda key: False)
+    assert c == {"copy_rows_disagree": 1} and k.startswith("NOT IN RELEASE"), (c, k)
+
+
+def test_lost_kind_no_labels_entry_says_so():
+    c, k = _causes([f"{PRE}:Kyn=0"], [f"{PRE}:Kyn=Alls"], None, {"Kyn": {"Alls": "Total"}})
+    assert c == {"no_labels_entry": 1} and k == "UNPROVEN (no stored labels entry for this table)", (c, k)
+
+
+def test_lost_kind_a_stored_copy_whose_rows_disagree_is_not_in_release():
+    c, k = _causes([f"{PRE}:Kyn=0", f"{PRE}:Kyn=Alls"], [f"{PRE}:Kyn=Alls"], {"Kyn": {"0": "Total"}},
+                   {"Kyn": {"Alls": "Total"}}, agree=lambda key: False)
+    assert c == {"copy_rows_disagree": 1} and k.startswith("NOT IN RELEASE"), (c, k)
+
+
+def test_lost_kind_any_shown_loss_outranks_unproven():
+    assert T.lost_kind({"code_not_in_stored_entry": 5, "label_not_in_release": 1}).startswith("NOT IN RELEASE")
+    assert T.lost_kind({"code_not_in_stored_entry": 5, "ambiguous_label": 1}).startswith("AMBIGUOUS")
+    assert T.lost_kind({}) is None
