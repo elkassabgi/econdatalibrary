@@ -469,12 +469,21 @@ def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None
     def cause(k):
         # WHY an old-only key has no counterpart - from the cause, never from the shared None sentinel (AR-371 B1)
         s = osig[k]
+        if not old_map:
+            return "no_labels_entry"
+        if s is None and k in new_keys and k in taken:
+            return "copy_rows_disagree"                  # the release's own key, it reached agree() and failed
+        # the dimension NAME set before any label (AR-371 re-review): more dimensions than the release has means one
+        # is not in it - certain, whatever the labels say (a dropped dimension's own 'Total' collides by label);
+        # fewer means the release ADDS a dimension - the series may be its total, not shown lost
+        codes = H._key_codes(k, prefix)
+        if len(codes) > len(new_map):
+            return "dimension_not_in_release"
+        if len(codes) < len(new_map):
+            return "release_adds_dimension"
         if s is None:
-            if not old_map:
-                return "no_labels_entry"
-            codes = H._key_codes(k, prefix)
             if any((old_map.get(d) or {}).get(c) is None for d, c in codes.items()):
-                return "code_not_in_stored_entry" if k not in new_keys or k not in taken else "copy_rows_disagree"
+                return "code_not_in_stored_entry"
             # every code labelled, a dimension has no release mapping: absent only when its labels overlap NO release
             # dimension; an overlap that map_dimensions dropped as a tie/collision is ambiguity, not absence
             for d in codes:
@@ -505,8 +514,9 @@ def lost_kind(causes: dict) -> str | None:
         return None
     if any(causes.get(c) for c in _SHOWN_LOST):
         return "NOT IN RELEASE (a label, dimension or stored rows the release does not carry)"
-    if causes.get("ambiguous_label") or causes.get("ambiguous_dimension"):
-        return "AMBIGUOUS (a label signature or a dimension mapping held by more than one series/dimension)"
+    if causes.get("ambiguous_label") or causes.get("ambiguous_dimension") or causes.get("release_adds_dimension"):
+        return ("AMBIGUOUS (a label signature or dimension mapping held twice, or a dimension the release adds - "
+                "not shown lost)")
     if causes.get("no_labels_entry"):
         return "UNPROVEN (no stored labels entry for this table)"
     return "UNPROVEN (the stored labels entry does not name these codes)"

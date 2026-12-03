@@ -1179,9 +1179,42 @@ def test_lost_kind_a_label_held_twice_in_the_release_is_ambiguous_not_absent():
 
 
 def test_lost_kind_a_dimension_mapping_collision_is_ambiguous_not_absent():
-    old = [f"{PRE}:Kyn=0:Kyn2=0"]
-    c, k = _causes(old, [f"{PRE}:Sex=Alls"], {"Kyn": {"0": "Total"}, "Kyn2": {"0": "Total"}}, {"Sex": {"Alls": "Total"}})
+    """Same arity on both sides; Kyn and Ein both overlap Sex by label -> both dropped -> ambiguity, not absence."""
+    old = [f"{PRE}:Kyn=0:Ein=0"]
+    c, k = _causes(old, [f"{PRE}:Sex=Alls:Unit=G"], {"Kyn": {"0": "Total"}, "Ein": {"0": "Total"}},
+                   {"Sex": {"Alls": "Total"}, "Unit": {"G": "Gini"}})
     assert c == {"ambiguous_dimension": 1} and k.startswith("AMBIGUOUS"), (c, k)
+
+
+def test_lost_kind_a_dropped_dimension_with_its_own_total_is_not_in_release():
+    """AR-371 re-review case 1 (the hagstofa shape): Eining has a 'Total' code that collides with Kyn by label."""
+    old = [f"{PRE}:Kyn={a}:Eining={b}" for a in ("0", "1") for b in ("0", "1", "2")]
+    c, k = _causes(old, [f"{PRE}:Kyn=Alls", f"{PRE}:Kyn=Karlar"],
+                   {"Kyn": {"0": "Total", "1": "Males"}, "Eining": {"0": "Total", "1": "Gini", "2": "S80/S20"}},
+                   {"Kyn": {"Alls": "Total", "Karlar": "Males"}})
+    assert c == {"dimension_not_in_release": 6} and k.startswith("NOT IN RELEASE"), (c, k)
+
+
+def test_lost_kind_an_entry_naming_no_stored_code_of_a_dropped_dimension_is_not_unproven():
+    """Case 4: the entry names Eining but not these codes - the release still has no Eining at all."""
+    c, k = _causes([f"{PRE}:Kyn=0:Eining=7"], [f"{PRE}:Kyn=Alls"], {"Kyn": {"0": "Total"}, "Eining": {"0": "Gini"}},
+                   {"Kyn": {"Alls": "Total"}})
+    assert c == {"dimension_not_in_release": 1} and k.startswith("NOT IN RELEASE"), (c, k)
+
+
+def test_lost_kind_a_release_that_adds_a_dimension_is_not_called_absent():
+    """Case 6: every stored label is in the release; the release adds Aldur - the stored series may be its total."""
+    c, k = _causes([f"{PRE}:Kyn=0"], [f"{PRE}:Kyn=Alls:Aldur=A", f"{PRE}:Kyn=Alls:Aldur=B"], {"Kyn": {"0": "Total"}},
+                   {"Kyn": {"Alls": "Total"}, "Aldur": {"A": "Total", "B": "0-15"}})
+    assert c == {"release_adds_dimension": 1} and k.startswith("AMBIGUOUS"), (c, k)
+
+
+def test_lost_kind_a_name_mix_copy_whose_rows_disagree_is_not_in_release():
+    """Case 7: the entry names the release dimension (Sex) too; the stray copy failed agree() -> rows disagree."""
+    old = [f"{PRE}:Kyn=0", f"{PRE}:Sex=Alls"]
+    c, k = _causes(old, [f"{PRE}:Sex=Alls"], {"Kyn": {"0": "Total"}, "Sex": {"Alls": "Total"}},
+                   {"Sex": {"Alls": "Total"}}, agree=lambda key: False)
+    assert c == {"copy_rows_disagree": 1} and k.startswith("NOT IN RELEASE"), (c, k)
 
 
 def test_lost_kind_no_labels_entry_says_so():
