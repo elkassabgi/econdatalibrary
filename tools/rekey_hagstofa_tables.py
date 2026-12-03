@@ -24,6 +24,9 @@ PER TABLE (the fetcher's own functions; nothing re-implemented):
           signature = its sorted (new dimension, label) pairs; signatures unique on both sides pair. Groups:
             matched by label   (key unchanged or re-keyed) - values compared on shared dates (R314);
             matched by key     only where the stored label is unknown (the fetcher's own collision rule);
+            matched by key onto a label target: a MIXED-scheme store's second copy of a series (the release's own
+                               key, label unknown) whose label twin already took that key - ONLY when every stored
+                               row of the copy is in the release with an equal value; else it is old only;
             old only           stored series with no counterpart - they LEAVE serving;
             new only           series the release adds.
           NO FALLBACK (K6): with no stored _labels.json entry and any stored key the release does not have, the table
@@ -390,9 +393,17 @@ def map_dimensions(old_dims: set, old_map: dict, new_map: dict) -> dict:
     return {d: nd for d, nd in out.items() if len(hits[nd]) == 1}
 
 
-def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None, new_map: dict) -> dict:
-    """The F4 groups. Returns {"pairs": {old key: new key}, "by_label": n, "by_key": n, "old_only": set, "new_only":
-    set, "relabelled_same_key": n, "dim_map": {...}}."""
+def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None, new_map: dict,
+                 agree=None) -> dict:
+    """The F4 groups. Returns {"pairs": {old key: new key}, "by_label": n, "by_key": n, "by_key_shared": n,
+    "old_only": set, "new_only": set, "relabelled_same_key": n, "dim_map": {...}}.
+
+    MIXED-scheme store (step-4 review, finding 1): after a re-code the daily pass merges the release's keys beside
+    the positional ones without re-seeding _labels.json, so one series is stored twice - its old key pairs with the
+    release key by label, and the stored copy of that SAME release key has no known label. That copy is matched to
+    itself onto the already-taken target ("by_key_shared") only when `agree(key)` says EVERY stored row of it is in
+    the release under that key with an equal value (an empty copy does not agree); otherwise it stays old-only (no
+    evidence is not a match). Without `agree` it is never matched (the old behaviour)."""
     old_dims = set()
     for k in old_keys:
         old_dims |= set(H._key_codes(k, prefix))
@@ -412,15 +423,20 @@ def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None
             pairs[ks[0]] = by_n[s][0]
             by_label += 1
     taken = set(pairs.values())
-    by_key = 0
+    by_key = by_key_shared = 0
     for k, s in osig.items():
         # the fetcher's own collision rule, ONLY where the stored label is unknown
-        if s is None and k not in pairs and k in new_keys and k not in taken:
-            pairs[k] = k
-            taken.add(k)
-            by_key += 1
+        if s is None and k not in pairs and k in new_keys:
+            if k not in taken:
+                pairs[k] = k
+                taken.add(k)
+                by_key += 1
+            elif agree is not None and agree(k):
+                pairs[k] = k                    # a second stored copy of a series already paired by label
+                by_key_shared += 1
     relabelled = sum(1 for k, s in osig.items() if s is not None and k in new_keys and pairs.get(k) != k)
-    return {"pairs": pairs, "by_label": by_label, "by_key": by_key, "old_only": set(old_keys) - set(pairs),
+    return {"pairs": pairs, "by_label": by_label, "by_key": by_key, "by_key_shared": by_key_shared,
+            "old_only": set(old_keys) - set(pairs),
             "new_only": set(new_keys) - taken, "relabelled_same_key": relabelled, "dim_map": dim_map}
 
 
@@ -449,7 +465,6 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
     new_tbl = release_table(got["rows"])
     st_keys = set(target.column("series_key").to_pylist())
     nw_keys = set(new_tbl.column("series_key").to_pylist())
-    m = match_series(st_keys, nw_keys, prefix, old_map, got["labels"])
     stored = defaultdict(dict)
     for k, d, v in zip(target.column("series_key").to_pylist(), target.column("obs_date").to_pylist(),
                        target.column("value").to_pylist()):
@@ -457,6 +472,11 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
     fresh = defaultdict(dict)
     for k, d, v in got["rows"]:
         fresh[k][d] = v
+
+    def agree(k):
+        # EVERY stored row of k is in the release under k with an equal value: dropping this copy loses nothing
+        return bool(stored[k]) and all(d in fresh[k] and H._same(v, fresh[k][d]) for d, v in stored[k].items())
+    m = match_series(st_keys, nw_keys, prefix, old_map, got["labels"], agree=agree)
     shared = equal = 0
     examples = []
     for ok_, nk in sorted(m["pairs"].items()):
@@ -495,6 +515,7 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
         "stored_schemes": dict(sorted(st_schemes.items())), "stored_labels_entry": old_map is not None,
         "other_rows": n_other, "other_rows_sha256": other_sha,
         "groups": {"matched_by_label": m["by_label"], "matched_by_key_no_label": m["by_key"],
+                   "matched_by_key_onto_label_target": m["by_key_shared"],
                    "old_only": len(m["old_only"]), "new_only": len(m["new_only"]),
                    "same_key_different_label": m["relabelled_same_key"]},
         "dimension_map": m["dim_map"],
@@ -751,7 +772,8 @@ def print_receipt(rec: dict) -> None:
     _say(f"{rec['table']}: stored rows {rec['stored_rows']:,}, series {rec['stored_series']:,}, schemes "
          f"{rec['stored_schemes']}; labels entry {'yes' if rec['stored_labels_entry'] else 'NO'}")
     _say(f"{rec['table']}: IDENTITY {rec['identity']} | matched by label {g['matched_by_label']:,} (re-keyed "
-         f"{rec['rekeyed_pairs']:,}), by key with no label {g['matched_by_key_no_label']:,}, OLD ONLY {g['old_only']:,} "
+         f"{rec['rekeyed_pairs']:,}), by key with no label {g['matched_by_key_no_label']:,} (+ "
+         f"{g.get('matched_by_key_onto_label_target', 0):,} mixed-scheme copies), OLD ONLY {g['old_only']:,} "
          f"({rec['old_only_rows']:,} rows), new only {g['new_only']:,}, same key + different label "
          f"{g['same_key_different_label']:,} | values on shared dates {rec['values_on_shared_dates']['compared']:,}, "
          f"differ {rec['values_on_shared_dates']['differ']:,}")
