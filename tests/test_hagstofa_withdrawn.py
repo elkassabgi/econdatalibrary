@@ -243,9 +243,17 @@ def test_a_recent_verdict_is_reused_without_searching_and_an_old_one_is_rechecke
     assert _fetch(sess) == ([], "quiet") and len(sess.asked) > 2, "a month-old verdict is re-verified"
     moved = "Atvinnuvegir/fyrirtaeki/2_skraningar/FYR02103.px"
     sess = _Sess()
-    sess._hagstofa_withdrawn = {moved: {"verdict": "moved", "to": ["x"], "date": today.isoformat()}}
+    sess._hagstofa_withdrawn = {moved: {"verdict": "moved", "to": ["x"], "date": today.isoformat(),
+                                        "rule": H.MOVED_RULE, "identity": "same: title"}}
     assert _fetch(sess, "fyrirtaeki/2_skraningar/FYR02103.px") == ([], "structural")
     assert len(sess.asked) == 2
+    # VERDICT F8: a "moved" verdict cached under the OLD rule (no identity check) is re-checked now, not trusted
+    # for up to 30 days - LIF01131 was cached so on 2026-12-02
+    sess = _Sess()
+    sess._hagstofa_withdrawn = {moved: {"verdict": "moved", "to": ["x"], "date": today.isoformat()}}
+    assert _fetch(sess, "fyrirtaeki/2_skraningar/FYR02103.px") == ([], "structural")
+    assert len(sess.asked) > 2, "an old-rule moved verdict is searched again"
+    assert sess._hagstofa_withdrawn[moved]["rule"] == H.MOVED_RULE
 
 
 def test_a_never_stored_table_that_400s_is_absent_without_searching():
@@ -254,6 +262,9 @@ def test_a_never_stored_table_that_400s_is_absent_without_searching():
 
 
 def test_update_persists_the_verdict_and_the_next_run_does_not_search(tmp_path, monkeypatch):
+    # SJA04901 is on the shipped FROZEN list since 2026-12-03 (PLAN_v2 3(b)); this test is about the verdict
+    # cache, so the list is emptied here (tests/test_hagstofa_frozen.py covers the frozen path)
+    monkeypatch.setattr(H, "FROZEN", {})
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
     monkeypatch.setattr(H.config, "source_dir", lambda s: str(tmp_path))
     monkeypatch.setattr(H, "_load_catalog", lambda: [{"db": "Atvinnuvegir", "path": "sjavarutvegur/utf/SJA04901.px",

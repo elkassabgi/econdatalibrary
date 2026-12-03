@@ -49,6 +49,7 @@ import datetime as dt
 import importlib.util
 import json
 import os
+import re
 import time
 from collections import Counter, defaultdict
 
@@ -63,6 +64,10 @@ from ._common import (Deadline, Tally, finalize, load_rotation, parse_retry_afte
 # Imported, not read from a file at run time: an unreadable list must stop the fetcher, never let a
 # quarantined table through (fail closed, review AR-379).
 from ._hagstofa_quarantine import QUARANTINE
+# The reviewed FROZEN list (PLAN_v2 3(b), VERDICT 2 K5): imported and checked HERE, so an inadmissible entry (a
+# quarantined table, an unadmitted reason, no evidence) stops the fetcher from loading - fail closed.
+from ._hagstofa_frozen import FROZEN, check_admission
+check_admission(FROZEN, QUARANTINE)
 
 import sys
 # The shared value-first PxWeb time-axis resolver lives in this repo's core/ package
@@ -89,6 +94,12 @@ TRAIL_YEARS = 5        # trailing-window fallback when a boundary is corrupt/far
 LABELS_FILE = "_labels.json"          # {table prefix: {dimension: {code: label}}} (R1124)
 WITHDRAWN_FILE = "_withdrawn.json"
 WITHDRAWN_RECHECK_DAYS = 30
+# THE RULE A CACHED "moved" VERDICT WAS MADE UNDER (VERDICT F8). Rule 2 (2026-12-03) checks the identity of the
+# table found elsewhere (title with its year range stripped, else the dimension names) before calling it MOVED; a
+# leaf that names a different table there is "leaf reused?". A cached "moved" entry with another (or no) rule is
+# not fresh: it is re-checked on the next pass instead of being trusted for up to 30 days (LIF01131 was cached
+# under rule 1 on 2026-12-02).
+MOVED_RULE = 2
 
 # THE PASS MUST END INSIDE ITS BUDGET (2026-10-19). 10 of the 12 runs from 2026-10-02 to 10-16 were
 # killed by the orchestrator's 45-minute limit although the budget below is 30 minutes. Measured from
@@ -659,6 +670,16 @@ def _table_tree(sess, base=None, dl=None):
     n_list = 0
     print(f"[{SOURCE}] table-tree search of {base} started", flush=True)
     tree: dict = {}
+    # The ENGLISH listing's title of every table, by '<db>/<path>' - what _missing_verdict compares with the
+    # catalogue's English title before it calls a table MOVED (rule 2). The Icelandic titles are not kept: they
+    # never equal an English catalogue title, and an unknown title is decided by the dimension names or fails closed.
+    texts = getattr(sess, "_hagstofa_tree_texts", None)
+    if texts is None:
+        texts = {}
+        try:
+            sess._hagstofa_tree_texts = texts
+        except AttributeError:
+            pass
     root = _listing(sess, f"{base}/")
     ok = root is not None
     queue = [(item.get("dbid"), "") for item in (root or []) if isinstance(item, dict) and item.get("dbid")]
@@ -684,6 +705,8 @@ def _table_tree(sess, base=None, dl=None):
             child = f"{folder}/{it['id']}".lstrip("/")
             if it.get("type") == "t":
                 tree.setdefault(it["id"], []).append(f"{db}/{child}")
+                if base == BASE and isinstance(it.get("text"), str):
+                    texts[f"{db}/{child}"] = it["text"]
             elif it.get("type") == "l":
                 queue.append((db, child))
     result = tree if ok else None
@@ -888,6 +911,71 @@ def _fetch_table(sess, db, path, prefix, since_date, dl=None):
     return _fetch_with_meta(sess, url, meta, path, prefix, since_date)
 
 
+_YEAR_RE = re.compile(r"(?<!\d)(?:1[89]|20)\d{2}(?!\d)")
+_MONTH_RE = re.compile(r"\b(?:january|february|march|april|may|june|july|august|september|october|november|"
+                       r"december)\b")
+
+
+def _norm_title(title) -> str:
+    """A table title with its period range stripped, for the identity check (VERDICT F8: the range changes with
+    every release - 'Gini ... 2004-2022' and 'Gini ... 2004-2026' are one table; 'January 2010 - October 2026'
+    becomes '... November 2026'). Lower case, years and English month names removed, every run of non-word
+    characters one space. '' when there is no title."""
+    if not isinstance(title, str) or not title.strip():
+        return ""
+    s = _MONTH_RE.sub(" ", _YEAR_RE.sub(" ", title.lower()))
+    return " ".join(re.sub(r"[\W_]+", " ", s).split())
+
+
+def _moved_identity(sess, me: str, elsewhere: list) -> str:
+    """Is the table found at another path the STORED table? (rule 2, VERDICT F8 / step-2 brief: LIF01131's leaf
+    was re-used for another table). 'same: ...' or 'differs: ...' or 'unknown: ...'; only 'same' is MOVED.
+
+    1. The title: the catalogue's English title (update() puts it on the session as _hagstofa_ident) against the
+       English tree listing's title of each candidate, both through _norm_title. Decides when both are known.
+    2. Else the dimension names: the stored dominant key scheme against the non-time variable codes of the first
+       candidate's English metadata (one GET). A failed GET is 'unknown' (a budget cut is re-raised).
+    3. Else 'unknown'. Either way the table stays structural - this only decides the words and that a person
+       must look ("leaf reused?") before anything follows it."""
+    ctx = (getattr(sess, "_hagstofa_ident", None) or {}).get(me) or {}
+    texts = getattr(sess, "_hagstofa_tree_texts", None) or {}
+    old_raw = ctx.get("title")
+    old_t = _norm_title(old_raw)
+    if old_t:
+        known = [(p, texts[p]) for p in elsewhere if _norm_title(texts.get(p))]
+        if known:
+            for p, t in known:
+                if _norm_title(t) == old_t:
+                    return f"same: title {t!r} at {p}"
+            p, t = known[0]
+            return f"differs: catalogue title {old_raw!r}, live title {t!r} at {p}"
+    dims = ctx.get("dims")
+    if dims:
+        p = elsewhere[0]
+        try:
+            meta = _get_meta(sess, f"{BASE}/{p}/")
+        except BudgetCut:
+            raise
+        except (TransientError, DefinitiveError) as e:
+            return f"unknown: metadata of {p} could not be read ({str(e)[:80]})"
+        _pause(sess)
+        variables = (meta or {}).get("variables") if isinstance(meta, dict) else None
+        if variables:
+            tvar = _time_var(variables)
+            now = sorted(v.get("code", "") for v in variables if tvar is None or v.get("code") != tvar.get("code"))
+            if sorted(dims) == now:
+                return f"same: dimension names {now} at {p}"
+            return f"differs: stored dimension names {sorted(dims)}, live {now} at {p}"
+    return "unknown: no title and no dimension names to compare"
+
+
+def _moved_words(identity) -> str:
+    """'MOVED' only when the identity check said 'same'; otherwise the reader is told a person must look."""
+    if isinstance(identity, str) and identity.startswith("same"):
+        return "MOVED"
+    return f"MOVED? leaf reused? ({identity or 'identity not checked'})"
+
+
 def _missing_verdict(sess, db, path, since_date, dl=None):
     """A STORED table that answers 400/404 on BOTH language sites: moved, withdrawn, or unknown -
     decided by a search of BOTH WHOLE TREES (reviews R1108, R1112).
@@ -904,12 +992,15 @@ def _missing_verdict(sess, db, path, since_date, dl=None):
     try:
         fresh = (isinstance(seen, dict) and seen.get("verdict") in ("withdrawn", "moved") and
                  (dt.date.today() - dt.date.fromisoformat(seen["date"])).days < WITHDRAWN_RECHECK_DAYS)
+        # a "moved" verdict made under an older rule is re-checked now, not trusted for up to 30 days (F8)
+        if fresh and seen["verdict"] == "moved" and seen.get("rule") != MOVED_RULE:
+            fresh = False
     except (KeyError, TypeError, ValueError):
         fresh = False
     if fresh:
         if seen["verdict"] == "moved":
-            print(f"[hagstofa] {path}: MOVED to {', '.join(seen.get('to') or [])} (verified "
-                  f"{seen['date']}) - a re-key, not followed automatically", flush=True)
+            print(f"[hagstofa] {path}: {_moved_words(seen.get('identity'))} to {', '.join(seen.get('to') or [])} "
+                  f"(verified {seen['date']}) - a re-key, not followed automatically", flush=True)
             return [], "structural"
         return [], "quiet"
     cache = getattr(sess, "_hagstofa_trees", None) or {}
@@ -942,17 +1033,28 @@ def _missing_verdict(sess, db, path, since_date, dl=None):
     elsewhere = sorted(set(listed))
     today = dt.date.today().isoformat()
     if elsewhere:
-        print(f"[hagstofa] {path}: MOVED by the publisher to {', '.join(elsewhere)} - "
+        identity = _moved_identity(sess, me, elsewhere)
+        print(f"[hagstofa] {path}: {_moved_words(identity)} by the publisher to {', '.join(elsewhere)} - "
               f"following it re-keys its series (the path is in the key); not followed "
               f"automatically", flush=True)
         if verdicts is not None:
-            verdicts[me] = {"verdict": "moved", "to": elsewhere, "date": today}
+            verdicts[me] = {"verdict": "moved", "to": elsewhere, "date": today, "rule": MOVED_RULE,
+                            "identity": identity}
         return [], "structural"
     print(f"[hagstofa] {path}: withdrawn by the publisher (HTTP 400/404 on both language sites and "
           f"absent from both table trees); stored data to {since_date} kept frozen", flush=True)
     if verdicts is not None:
         verdicts[me] = {"verdict": "withdrawn", "date": today}
     return [], "quiet"
+
+
+def _release_labels(variables, tvar) -> dict:
+    """{dimension: {code: label}} of one release's NON-TIME variables - the _labels.json entry format (R1124).
+    ONE definition: the fetcher's label check and tools/rekey_hagstofa_tables.py (which writes a re-keyed table's
+    entry, VERDICT F9) both use it, so the two can never write different maps for the same metadata."""
+    return {v.get("code", ""): dict(zip((str(c) for c in v.get("values") or []),
+                                        (str(x) for x in v.get("valueTexts") or [])))
+            for v in variables if v.get("code") != tvar.get("code")}
 
 
 def _fetch_with_meta(sess, url, meta, path, prefix, since_date):
@@ -993,9 +1095,7 @@ def _fetch_with_meta(sess, url, meta, path, prefix, since_date):
     # THE RELEASE'S LABELS, for update()'s identity check (review R1124): {dimension: {code: label}}.
     labels = getattr(sess, "_hagstofa_labels", None)
     if labels is not None:
-        labels[prefix] = {v.get("code", ""): dict(zip((str(c) for c in v.get("values") or []),
-                                                     (str(x) for x in v.get("valueTexts") or [])))
-                          for v in variables if v.get("code") != tvar.get("code")}
+        labels[prefix] = _release_labels(variables, tvar)
 
     time_codes = _newer_time_codes(tvar, since_date)
     if since_date is not None and not time_codes:
@@ -1071,9 +1171,16 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
                                                               boundary=db_boundary[db], all_keys=db_keys[db],
                                                               codes=db_codes[db])
 
+    # THE FROZEN LIST AT RUN TIME (VERDICT 2 K5). An entry whose stored rows hold a second key scheme is refused:
+    # booked structural and named, never frozen - a mixed table is re-keyed, it is not parked to reach `ok`.
+    frozen_ok, frozen_refused = _frozen_admitted(db_codes)
+    for pref, why in sorted(frozen_refused.items()):
+        print(f"[{SOURCE}] {pref}: {why}", flush=True)
+
     sess = _session()
     sess._hagstofa_dl = dl           # every request and retry wait is cut to the budget left
     sess._hagstofa_stats = {}
+    sess._hagstofa_ident = {}        # the table being fetched: its catalogue title + stored dimension names (F8)
     wpath = os.path.join(out_dir, WITHDRAWN_FILE)
     try:
         raw = blob.read_bytes(wpath)
@@ -1168,6 +1275,25 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
             tpath = t["path"]
             prefix = _table_prefix(db, tpath)
             since_date = tmax.get(prefix)  # None -> first landing (full fetch)
+
+            # FROZEN (PLAN_v2 3(b)): not fetched. It STAYS in the work order and the bookmark moves past it like
+            # any finished table, so a bookmark that names a frozen table still resumes right after it (K5: removed
+            # from `work`, it would restart the rotation at the top once).
+            if prefix in frozen_refused:
+                why = f"{tpath}: {frozen_refused[prefix]}"
+                tally.structural_unit(why)
+                refused.add(prefix)
+                last_done, first = _work_key((db, t)), False
+                continue
+            if prefix in frozen_ok:
+                print(f"[{SOURCE}] {tpath}: frozen: {frozen_ok[prefix][:300]}", flush=True)
+                tally.empty_unit(tpath)          # visited: nothing is owed, nothing failed
+                last_done, first = _work_key((db, t)), False
+                continue
+            stored = db_schemes.get(db, {}).get(prefix) or {}
+            sess._hagstofa_ident = {f"{db}/{tpath}": {
+                "title": t.get("text"),
+                "dims": list(max(stored.items(), key=lambda x: x[1])[0]) if stored else None}}
 
             try:
                 rows, outcome = _fetch_table(sess, db, tpath, prefix, since_date, dl=dl)
@@ -1410,12 +1536,15 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
         print(f"[{SOURCE}] {db}: {processed} of {len(seg)} table(s) in {fetch_s:.0f} s, merge {merge_s:.1f} s"
               f"{f', bookmark after {last_done}' if last_done else ''}", flush=True)
         if stop is not None:
-            # Every table not reached is DEFERRED (not attempted, not failed), here and in later dbs.
-            for _d, rest in seg[cut_at:] + work[j:]:
+            # Every table not reached is DEFERRED (not attempted, not failed), here and in later dbs - except a
+            # FROZEN one: nothing is owed for it, so it is never in the deferred count (K5).
+            not_reached = [(_d, rest) for _d, rest in seg[cut_at:] + work[j:]
+                           if _table_prefix(_d, rest["path"]) not in frozen_ok]
+            for _d, rest in not_reached:
                 tally.deferred_unit(f"{_d}/{rest['path']}")
             print(f"[{SOURCE}] {_STOP_WORDS[stop]} stop after "
                   f"{dl.elapsed_min():.1f} min of a {dl.budget_min:.1f}-min budget: "
-                  f"{len(seg) - cut_at + len(work) - j} table(s) not reached in this pass, "
+                  f"{len(not_reached)} table(s) not reached in this pass, "
                   f"{tally.deferred} deferred in all", flush=True)
             break
         i = j
@@ -1478,6 +1607,25 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
             res.status = "partial"
         res.error = _with_held(res.error or "", held)
     return res
+
+
+def _frozen_admitted(db_codes: dict, frozen: dict | None = None) -> tuple[dict, dict]:
+    """The run-time half of the FROZEN admission rule (K5; the import-time half is _hagstofa_frozen.
+    check_admission). Returns ({prefix: "reason: evidence"} admitted, {prefix: why} refused). An entry whose
+    STORED rows hold more than one key scheme (_second_key_scheme over the profile update() read) is refused: a
+    frozen table is never held, so freezing a mixed table would hide it from the exit test instead of repairing
+    it. `frozen` overrides FROZEN in tests."""
+    frozen = FROZEN if frozen is None else frozen
+    ok, refused = {}, {}
+    for pref, (reason, evidence) in frozen.items():
+        db = pref.split(":")[1] if pref.count(":") >= 2 else ""
+        why = _second_key_scheme(db_codes.get(db, {}).get(pref))
+        if why:
+            refused[pref] = (f"FROZEN entry refused ({reason}): its stored rows hold {why} - a mixed table is "
+                             f"re-keyed, never frozen (K5); not fetched, booked structural until the entry is resolved")
+        else:
+            ok[pref] = f"{reason}: {evidence}"
+    return ok, refused
 
 
 _REFUSED_HERE = "refused in this pass"

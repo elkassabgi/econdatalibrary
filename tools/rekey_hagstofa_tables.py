@@ -1,0 +1,1107 @@
+#!/usr/bin/env python3
+"""hagstofa RE-KEY of ONE stored table: replace its rows with the publisher's current release, keyed exactly as the
+fetcher keys them, after a person has read what it removes (hagstofa PLAN_v2 section 3(c); reviews VERDICT F2-F10
+and VERDICT 2 K3, K6, M6).
+
+WHY. A table whose publisher renamed its variables or re-coded its values cannot be merged by the fetcher: the new
+keys never collide with the stored ones, so a merge would serve two id systems in one table (RESTRUCTURED / CODES
+SHIFTED, R1119-R1153), and a table already holding two schemes is held from its CSV (_guard_changed). The repair is a
+clean re-pull at table grain (R22): every stored row of the table goes (archive-first), the release lands in full.
+
+ONE TABLE PER --apply. Without --apply it is a DRY RUN: it reads the store with the READ-ONLY R2 key
+(core.r2_util.client(write=False, require_read_key=True) - no write-capable client exists in a dry run, K3) and
+writes only a receipt under --out-dir.
+
+PER TABLE (the fetcher's own functions; nothing re-implemented):
+  FETCH   GET the metadata (H._get_meta). Cells per period = the product of the non-time value counts. The whole cube
+          in ONE POST when it fits H.MAX_CELLS, else chunked by time codes with every non-time value in each chunk;
+          refused only when one period alone is over MAX_CELLS (F10). Parsed with H.parse_jsonstat2, so the keys are
+          exactly what the updater's tail query merges later.
+  SELECT  the stored rows of the table by the fetcher's own H._table_of(key) == prefix, never a string prefix (F2).
+  MATCH   (F4) every stored series against the release BY LABEL: old side {dimension: {code: label}} from the
+          stored _labels.json entry of the table, new side from the release metadata (H._release_labels). A
+          dimension keeps its name, or maps to the ONE new dimension whose labels overlap its labels most. A series'
+          signature = its sorted (new dimension, label) pairs; signatures unique on both sides pair. Groups:
+            matched by label   (key unchanged or re-keyed) - values compared on shared dates (R314);
+            matched by key     only where the stored label is unknown (the fetcher's own collision rule);
+            old only           stored series with no counterpart - they LEAVE serving;
+            new only           series the release adds.
+          NO FALLBACK (K6): with no stored _labels.json entry and any stored key the release does not have, the table
+          is refused - a label rule from the served copy would need its own review.
+  IDENTITY (F5, K6) from the groups: SAME (old only 0, new only 0), SUPERSET (old only 0, new only > 0), LOST (old
+          only > 0). The catalogue title against the release title is printed as supporting text only.
+  FLOORS  (F3) new min period > stored min period refuses unless --allow-history-loss names the table; LOST refuses
+          unless --allow-lost names the table (the owner's decision, per table); old only must equal --expect-removed;
+          the receipt's sha256 must equal --expect-receipt-sha256 (the dry run the owner read); the release must hold
+          one key scheme (H._second_key_scheme); the file after the write must hold 0 duplicate (series_key,
+          obs_date). A matched series whose value differs on any shared date (a re-based index, a revision) refuses
+          unless --allow-value-change names the table (the receipt lists up to 5 such values). The write itself is
+          merge.merge_and_write(mode="overwrite") with min_ratio set to the measured (old - target + fetched) rows.
+          That guard only re-checks the row count of merge's OWN re-GET of the file (it refuses if the file it reads
+          then is not the measured one); the guard against another writer is the conditional PUT below.
+
+--apply, WRITE ORDER (pre-T0: R2 is the store of record and CI updater runs write the same objects):
+  1. tools/ci_writer_gate.py must exit 0 CLEAR (answer and time in the receipt);
+  2. the ETag of the db parquet AND of _labels.json are read BEFORE the measure; each body is checked md5 == ETag;
+  3. archive-first: both objects are copied to _backup/hagstofa_rekey/<stamp>/ and each copy is proved to be the
+     measured version (its ETag equals the one read in 2) - before any PUT;
+  4. the gate runs AGAIN inside the PUT, seconds before it (M6; both times in the receipt);
+  5. the parquet: ONE R2Blob.put_if(if_match=<its ETag>) - another writer since the measure is a refusal, never a
+     lost update;
+  6. _labels.json: the table's entry WRITTEN from the release metadata (F9; never cleared), put_if with ITS OWN ETag
+     (K6). On 412: re-GET it, merge only this table's entry into that copy, put_if with the new ETag. If that fails
+     too, or ANY error is raised in this step (a 500, a network drop, an unreadable re-GET): RECOVERY - the parquet is restored from the bytes backed up in 3, put_if against the ETag this tool's own
+     PUT returned, and the run STOPS (exit 3). If the restore is refused as well, it stops LOUDLY (exit 3): the
+     parquet holds the re-key while _labels.json does not - restore by hand from the _backup/ key.
+     _rotation.json and _withdrawn.json are never touched;
+  7. read-backs: the parquet's md5 equals the ETag the PUT returned; ALL rows outside the target table are the same
+     multiset (count + sha256) as before; the table's rows are exactly the release's rows; 0 duplicates; one key
+     scheme; _labels.json holds the new entry and every other entry unchanged. Then the local mirror is updated.
+After T0 the store is the local live checkout: the same steps inside core.catalog_path.write_session(), a
+conditional write by md5 on the file, the backup beside the store (R2 refuses). --store-root DIR runs the same steps
+on a clean_full-shaped local copy (AQUEDUCT_BACKEND=local only), for rehearsal on a pin; it is REFUSED when DIR is
+config.DATA_ROOT or lies under catalog_path.LIVE_STORE_ROOT (E:\\research\\econfindatalibrary) - a copy, never the
+store (review 3, finding 3).
+
+WHERE TO RUN --apply (review 3, finding 4). Before T0 --apply mirrors the R2 bytes into config.DATA_ROOT after the
+read-back. Run it ONLY from an F: clone at the merged commit, with the default DATA_ROOT inside that clone; never set
+AQUEDUCT_DATA_ROOT to E:. The tool REFUSES a pre-T0 --apply whose config.DATA_ROOT lies under LIVE_STORE_ROOT.
+
+IF THE PROCESS IS KILLED BETWEEN THE TWO PUTs (the one window code cannot close). The receipt is written BEFORE the
+first PUT with result "IN FLIGHT" and the two backup keys. Then:
+  1. AQUEDUCT_BACKEND=r2 python tools/rekey_hagstofa_tables.py --restore <that receipt .json>
+     It runs the gate, reads the parquet and refuses unless the file is EXACTLY this run's write (the table's rows
+     hash to the receipt's release_rows_sha256 AND every other row to its other_rows_sha256 - so no other writer has
+     written since). Then it puts the _backup/hagstofa_rekey/<stamp>/<db>.parquet bytes back with put_if, and sets
+     this table's _labels.json entry back to the backed-up one (put_if, the other entries kept).
+  2. If it refuses because another writer wrote since: do NOT restore. Run a dry run and read it: the table is either
+     the release (re-run --apply to write the labels entry) or mixed again (a new dry run, a new owner's yes).
+
+--verify RECEIPT (read-only, read key): the REVERT CHECK after the next updater pass (F2: the updater writes with an
+unconditional put_atomic, and _save_sidecars rewrites whole sidecars). It refuses unless the table holds ONE key
+scheme, none of the keys the re-key removed, and the _labels.json entry the re-key wrote.
+
+THE SERVED CSV IS NOT WRITTEN HERE: the tool prints the next step (core.derive_csv --only, with the R383 gate).
+
+  python tools/rekey_hagstofa_tables.py --table Samfelag/launogtekjur/3_tekjur/2_tekjur_silc/LIF01110.px
+  AQUEDUCT_BACKEND=r2 python tools/rekey_hagstofa_tables.py --table <db/path.px> --apply \\
+      --expect-receipt-sha256 <sha> --expect-removed 0
+  python tools/rekey_hagstofa_tables.py --verify logs/rekey_hagstofa/<stamp>_<leaf>.json
+
+Exit: 0 done, 1 a fetch failed (nothing written), 2 refused (nothing written by this tool), 3 a check failed after
+a write, or a recovery ran.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+import shutil
+import sys
+import time
+from collections import defaultdict
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import pyarrow as pa                                                   # noqa: E402
+import pyarrow.compute as pc                                           # noqa: E402
+import pyarrow.parquet as pq                                           # noqa: E402
+
+from core import catalog_path, cutover                                 # noqa: E402
+from updater import blob, config, merge                                # noqa: E402
+from updater.errors import DefinitiveError, TransientError             # noqa: E402
+from updater.strategies.fetchers import hagstofa as H                  # noqa: E402
+
+SOURCE = H.SOURCE
+WHAT = "tools/rekey_hagstofa_tables.py --apply"
+OK, FETCH_FAILED, REFUSED, DEFECT = 0, 1, 2, 3
+RECEIPT_VERSION = 1
+DEFAULT_OUT = os.path.join(ROOT, "logs", "rekey_hagstofa")
+GATE = os.path.join(ROOT, "tools", "ci_writer_gate.py")
+GATE_TIMEOUT_S = 600
+MIN_RATE = 0.25
+SAMPLE = 20                     # keys named in a receipt per group (the full lists go to the .keys.json file)
+EXPECTATIONS = ("--expect-receipt-sha256", "--expect-removed")   # supplied by the owner after the dry run
+COLUMNS = ["series_key", "obs_date", "value"]
+_AFTER_WRITE: dict = {}         # set before the first PUT, cleared when the receipt is written
+
+
+def _utc() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _say(msg: str) -> None:
+    print(f"[rekey] {msg}", flush=True)
+
+
+class FetchFailed(Exception):
+    """A metadata GET or a data POST failed: nothing of the table is used."""
+
+
+class Refused(Exception):
+    """A condition the tool refuses on before anything is written."""
+
+
+class GateBlocked(Refused):
+    """The CI writer gate was not CLEAR just before the PUT: nothing was written."""
+
+
+def _md5(b: bytes) -> str:
+    return hashlib.md5(b).hexdigest()                                  # noqa: S324 - the R2 single-part ETag
+
+
+# --------------------------------------------------------------------------------------------------------- #
+# The stores: R2 (pre-T0 store of record), or files (after T0 the live store; or a --store-root copy).
+# Every store reads (bytes, etag) with the body PROVED to be the etag's version, and writes only conditionally.
+# --------------------------------------------------------------------------------------------------------- #
+class R2Store:
+    """R2 through updater.blob.R2Blob. write=False builds the READ-ONLY key client (require_read_key=True): a dry run
+    and --verify hold no write-capable client (K3). write=True only for --apply."""
+
+    kind = "r2"
+
+    def __init__(self, write: bool):
+        from core import r2_util                                       # noqa: PLC0415
+        self.write = write
+        self.blob = blob.R2Blob(write=write)
+        self.blob._client = (r2_util.client(write=True) if write
+                             else r2_util.client(write=False, require_read_key=True))
+        self.mode = "write key (--apply)" if write else "read-only key (require_read_key=True)"
+
+    def read(self, key: str):
+        etag = self.blob.etag(key)
+        if etag is None:
+            return None, None
+        body = self.blob.get(key)
+        if body is None or _md5(body) != etag.strip('"'):
+            raise Refused(f"{key}: the body read is not the version whose ETag was read ({etag}) - another writer, "
+                          f"or a multipart object; nothing can be proved, run again")
+        return body, etag.strip('"')
+
+    def put_if(self, key: str, data: bytes, etag: str):
+        if not self.write:
+            raise RuntimeError("a read-only store cannot write")      # never reached: a dry run builds no writer
+        return self.blob.put_if(key, data, if_match=etag)
+
+    def backup(self, key: str, etag: str, backup_key: str) -> str:
+        path = os.path.join(config.DATA_ROOT, *key.split("/")[1:])     # .../data/clean_full/hagstofa/<x>
+        where = blob.backup_store_object(path, backup_key)
+        got = self.blob.etag(backup_key)
+        if (got or "").strip('"') != etag:
+            raise Refused(f"backup {backup_key} holds ETag {got}, not the measured {etag}: the object moved after the "
+                          f"measure; nothing was written")
+        return where
+
+
+class FileStore:
+    """A clean_full-shaped root on disk. After T0 it is the live store (writes inside write_session, checked by
+    blob._refuse_store_change_without_the_lock); with --store-root it is a copy. The conditional write compares the
+    md5 of the file now with the expected ETag, then replaces it atomically."""
+
+    kind = "files"
+
+    def __init__(self, clean_full_root: str, live: bool):
+        self.root, self.live = clean_full_root, live
+        self.mode = "live store after T0 (write session)" if live else f"local copy {clean_full_root}"
+
+    def path(self, key: str) -> str:
+        return os.path.join(os.path.dirname(self.root), *key.split("/"))
+
+    def read(self, key: str):
+        p = self.path(key)
+        if not os.path.exists(p):
+            return None, None
+        with open(p, "rb") as fh:
+            body = fh.read()
+        return body, _md5(body)
+
+    def put_if(self, key: str, data: bytes, etag: str):
+        if self.live:
+            blob._refuse_store_change_without_the_lock(f"a re-key write of {key}")
+        cur, cur_etag = self.read(key)
+        if cur is None or cur_etag != etag:
+            return None
+        blob.LocalBlob().put_atomic(self.path(key), data)
+        return _md5(data)
+
+    def backup(self, key: str, etag: str, backup_key: str) -> str:
+        if self.live:
+            blob._refuse_store_change_without_the_lock(f"a backup of {key}")
+        dst = os.path.join(os.path.dirname(self.root), *backup_key.split("/"))
+        if os.path.exists(dst):
+            raise Refused(f"backup {dst} already exists - never overwritten")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(self.path(key), dst)
+        with open(dst, "rb") as fh:
+            if _md5(fh.read()) != etag:
+                raise Refused(f"backup {dst} is not the measured version {etag}: the file moved; nothing was written")
+        return dst
+
+
+def keys_for(db: str) -> dict:
+    return {"parquet": f"clean_full/{SOURCE}/{db}.parquet", "labels": f"clean_full/{SOURCE}/{H.LABELS_FILE}",
+            "catalog": f"clean_full/{SOURCE}/_catalog.json"}
+
+
+# --------------------------------------------------------------------------------------------------------- #
+# Fetch the release.
+# --------------------------------------------------------------------------------------------------------- #
+def fetch_release(sess, db: str, path: str, prefix: str, rate: float, max_cells: int) -> dict:
+    url = f"{H.BASE}/{db}/{path}/"
+    try:
+        meta = H._get_meta(sess, url)
+    except TransientError as e:
+        raise FetchFailed(f"metadata GET failed: {e}") from None
+    time.sleep(rate)
+    variables = meta.get("variables") if isinstance(meta, dict) else None
+    if not variables:
+        raise FetchFailed("metadata GET answered no table (400/404) or no variables")
+    tvar = H._time_var(variables)
+    if tvar is None:
+        raise FetchFailed("the table has no time dimension")
+    codes = [str(c) for c in tvar.get("values") or []]
+    if not codes:
+        raise FetchFailed("the time dimension has no values")
+    per_period = 1
+    for v in variables:
+        if v is not tvar:
+            per_period *= max(len(v.get("values") or []), 1)
+    if per_period > max_cells:
+        raise Refused(f"one period alone is {per_period:,} cells, over MAX_CELLS {max_cells:,}: it cannot be fetched "
+                      f"at full detail in one request (F10)")
+    per_post = max(1, max_cells // per_period)
+    chunks = [codes[i:i + per_post] for i in range(0, len(codes), per_post)]
+    meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
+    rows: list = []
+    for i, chunk in enumerate(chunks):
+        query = [{"code": v.get("code", ""),
+                  "selection": {"filter": "item", "values": chunk if v is tvar else list(v.get("values"))}}
+                 for v in variables if v is tvar or v.get("values")]
+        try:
+            resp = H._post_data(sess, url, {"query": query, "response": {"format": "json-stat2"}})
+        except TransientError as e:
+            raise FetchFailed(f"data POST {i + 1} of {len(chunks)} failed: {e}") from None
+        time.sleep(rate)
+        if not isinstance(resp, dict):
+            raise FetchFailed(f"data POST {i + 1} of {len(chunks)} rejected (400/403)")
+        rows.extend(H.parse_jsonstat2(resp, prefix, meta_time_code))
+    if not rows:
+        raise FetchFailed(f"{len(chunks)} data POST(s) parsed 0 rows")
+    seen: dict = defaultdict(int)
+    kept = []
+    for k, d, v in rows:
+        if isinstance(d, dt.datetime):
+            d = d.date()
+        seen[(k, d)] += 1
+        if seen[(k, d)] == 1:
+            kept.append((k, d, v))
+    return {"rows": kept, "dup_fetched": sum(n - 1 for n in seen.values()), "labels": H._release_labels(variables, tvar),
+            "title": meta.get("title"), "time_variable": tvar.get("code"), "periods": len(codes),
+            "cells_per_period": per_period, "cells_whole": per_period * len(codes), "posts": len(chunks),
+            "max_cells": max_cells}
+
+
+# --------------------------------------------------------------------------------------------------------- #
+# The store side and the measure.
+# --------------------------------------------------------------------------------------------------------- #
+def read_parquet(body: bytes):
+    t = pq.read_table(io.BytesIO(body))
+    if t.column_names != COLUMNS:
+        raise Refused(f"the stored parquet's columns are {t.column_names}, not {COLUMNS}: refused, not guessed")
+    return t
+
+
+def target_mask(tbl, prefix: str):
+    """Rows of the table, by the fetcher's own _table_of (never a raw string prefix)."""
+    keys = tbl.column("series_key")
+    mine = [k for k in pc.unique(keys).to_pylist() if k is not None and H._table_of(k) == prefix]
+    return pc.fill_null(pc.is_in(keys, value_set=pa.array(mine, pa.string())), False)
+
+
+def rows_digest(tbl) -> tuple[int, str]:
+    """(rows, sha256) of a multiset of (series_key, obs_date, value) rows: order-free, value bits exact (repr)."""
+    if tbl.num_rows == 0:
+        return 0, hashlib.sha256(b"").hexdigest()
+    t = tbl.select(COLUMNS)
+    t = t.take(pc.sort_indices(t, sort_keys=[("series_key", "ascending"), ("obs_date", "ascending"),
+                                             ("value", "ascending")]))
+    h = hashlib.sha256()
+    for k, d, v in zip(t.column("series_key").to_pylist(), pc.cast(t.column("obs_date"), pa.int32()).to_pylist(),
+                       t.column("value").to_pylist()):
+        h.update(f"{k}\x1f{d}\x1f{v!r}\n".encode("utf-8"))
+    return t.num_rows, h.hexdigest()
+
+
+def dup_pairs(tbl) -> int:
+    if tbl.num_rows == 0:
+        return 0
+    g = tbl.group_by(["series_key", "obs_date"]).aggregate([([], "count_all")])
+    return tbl.num_rows - g.num_rows
+
+
+def release_table(rows) -> "pa.Table":
+    return pa.table({"series_key": pa.array([r[0] for r in rows], pa.string()),
+                     "obs_date": pa.array([r[1] for r in rows], pa.date32()),
+                     "value": pa.array([r[2] for r in rows], pa.float64())})
+
+
+def _sig(key: str, prefix: str, labels: dict, dim_map: dict | None):
+    """A series' label signature: sorted (dimension, label) pairs, the dimension renamed by dim_map (old side).
+    None when any (dimension, code) has no label - the series cannot be matched by label."""
+    out = []
+    for dim, code in H._key_codes(key, prefix).items():
+        lab = (labels.get(dim) or {}).get(code)
+        nd = dim if dim_map is None else dim_map.get(dim)
+        if lab is None or nd is None:
+            return None
+        out.append((nd, lab))
+    return tuple(sorted(out)) if out else None
+
+
+def map_dimensions(old_dims: set, old_map: dict, new_map: dict) -> dict:
+    """{old dimension: new dimension}: the same name when the release still has it, else the ONE new dimension
+    whose labels overlap this dimension's labels most (a tie or no overlap leaves it unmapped). Two old dimensions
+    mapped to one new dimension are both unmapped (ambiguous)."""
+    out = {}
+    for d in sorted(old_dims):
+        if d in new_map:
+            out[d] = d
+            continue
+        olabs = set((old_map.get(d) or {}).values())
+        scores = sorted(((len(olabs & set(nl.values())), nd) for nd, nl in new_map.items()), reverse=True)
+        if scores and scores[0][0] > 0 and (len(scores) == 1 or scores[1][0] < scores[0][0]):
+            out[d] = scores[0][1]
+    hits = defaultdict(list)
+    for d, nd in out.items():
+        hits[nd].append(d)
+    return {d: nd for d, nd in out.items() if len(hits[nd]) == 1}
+
+
+def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None, new_map: dict) -> dict:
+    """The F4 groups. Returns {"pairs": {old key: new key}, "by_label": n, "by_key": n, "old_only": set, "new_only":
+    set, "relabelled_same_key": n, "dim_map": {...}}."""
+    old_dims = set()
+    for k in old_keys:
+        old_dims |= set(H._key_codes(k, prefix))
+    dim_map = map_dimensions(old_dims, old_map or {}, new_map) if old_map else {}
+    osig = {k: (_sig(k, prefix, old_map, dim_map) if old_map else None) for k in old_keys}
+    nsig = {k: _sig(k, prefix, new_map, None) for k in new_keys}
+    by_o, by_n = defaultdict(list), defaultdict(list)
+    for k, s in osig.items():
+        if s is not None:
+            by_o[s].append(k)
+    for k, s in nsig.items():
+        if s is not None:
+            by_n[s].append(k)
+    pairs, by_label = {}, 0
+    for s, ks in by_o.items():
+        if len(ks) == 1 and len(by_n.get(s, ())) == 1:
+            pairs[ks[0]] = by_n[s][0]
+            by_label += 1
+    taken = set(pairs.values())
+    by_key = 0
+    for k, s in osig.items():
+        # the fetcher's own collision rule, ONLY where the stored label is unknown
+        if s is None and k not in pairs and k in new_keys and k not in taken:
+            pairs[k] = k
+            taken.add(k)
+            by_key += 1
+    relabelled = sum(1 for k, s in osig.items() if s is not None and k in new_keys and pairs.get(k) != k)
+    return {"pairs": pairs, "by_label": by_label, "by_key": by_key, "old_only": set(old_keys) - set(pairs),
+            "new_only": set(new_keys) - taken, "relabelled_same_key": relabelled, "dim_map": dim_map}
+
+
+def _catalog_title(cat_body: bytes | None, db: str, path: str):
+    if not cat_body:
+        return None
+    try:
+        for t in json.loads(cat_body.decode("utf-8")):
+            if t.get("db") == db and t.get("path") == path:
+                return t.get("text")
+    except (ValueError, AttributeError, TypeError):
+        return None
+    return None
+
+
+def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, labels_body: bytes | None,
+            catalog_body: bytes | None) -> tuple[dict, dict]:
+    """(receipt, work) - work holds the tables the write needs."""
+    tbl = read_parquet(parquet_body)
+    mask = target_mask(tbl, prefix)
+    target, other = tbl.filter(mask), tbl.filter(pc.invert(mask))
+    labels_all = json.loads(labels_body.decode("utf-8")) if labels_body else {}
+    if not isinstance(labels_all, dict):
+        raise Refused("_labels.json is not a JSON object")
+    old_map = labels_all.get(prefix) or None
+    new_tbl = release_table(got["rows"])
+    st_keys = set(target.column("series_key").to_pylist())
+    nw_keys = set(new_tbl.column("series_key").to_pylist())
+    m = match_series(st_keys, nw_keys, prefix, old_map, got["labels"])
+    stored = defaultdict(dict)
+    for k, d, v in zip(target.column("series_key").to_pylist(), target.column("obs_date").to_pylist(),
+                       target.column("value").to_pylist()):
+        stored[k][d] = v
+    fresh = defaultdict(dict)
+    for k, d, v in got["rows"]:
+        fresh[k][d] = v
+    shared = equal = 0
+    examples = []
+    for ok_, nk in sorted(m["pairs"].items()):
+        for d, ov in stored[ok_].items():
+            if d in fresh[nk]:
+                shared += 1
+                nv = fresh[nk][d]
+                if H._same(ov, nv):
+                    equal += 1
+                elif len(examples) < 5:
+                    examples.append([ok_, nk, d.isoformat(), ov, nv])
+    old_only_rows = sum(len(stored[k]) for k in m["old_only"])
+    st_dates = target.column("obs_date").to_pylist()
+    st_min = min(st_dates).isoformat() if st_dates else None
+    nw_min = min(d for _k, d, _v in got["rows"]).isoformat()
+    verdict = "LOST" if m["old_only"] else ("SAME" if not m["new_only"] else "SUPERSET")
+    n_other, other_sha = rows_digest(other)
+    n_target, target_sha = rows_digest(target)
+    n_new, new_sha = rows_digest(new_tbl)
+    final = pa.concat_tables([other, new_tbl])
+    new_scheme_why = H._second_key_scheme(H._scheme_profile(((k, d) for k, d, _v in got["rows"]), prefix))
+    st_schemes = defaultdict(int)
+    for k in st_keys:
+        st_schemes["/".join(H._key_scheme(k, prefix))] += 1
+    cat_title = _catalog_title(catalog_body, db, path)
+    body = {
+        "receipt_version": RECEIPT_VERSION, "table": f"{db}/{path}", "prefix": prefix,
+        "catalog_id": f"{SOURCE}:{prefix}", "parquet_key": keys_for(db)["parquet"],
+        "release": {k: got[k] for k in ("time_variable", "periods", "cells_per_period", "cells_whole", "posts",
+                                        "max_cells", "dup_fetched")},
+        "release_rows": n_new, "release_rows_sha256": new_sha, "release_series": len(nw_keys),
+        "release_labels_sha256": hashlib.sha256(json.dumps(got["labels"], sort_keys=True, ensure_ascii=False)
+                                                .encode("utf-8")).hexdigest(),
+        "release_second_scheme": new_scheme_why,
+        "stored_rows": n_target, "stored_rows_sha256": target_sha, "stored_series": len(st_keys),
+        "stored_schemes": dict(sorted(st_schemes.items())), "stored_labels_entry": old_map is not None,
+        "other_rows": n_other, "other_rows_sha256": other_sha,
+        "groups": {"matched_by_label": m["by_label"], "matched_by_key_no_label": m["by_key"],
+                   "old_only": len(m["old_only"]), "new_only": len(m["new_only"]),
+                   "same_key_different_label": m["relabelled_same_key"]},
+        "dimension_map": m["dim_map"],
+        "old_only_rows": old_only_rows,
+        "old_only_sample": sorted(m["old_only"])[:SAMPLE], "new_only_sample": sorted(m["new_only"])[:SAMPLE],
+        "old_only_sha256": hashlib.sha256("\n".join(sorted(m["old_only"])).encode("utf-8")).hexdigest(),
+        "rekeyed_pairs": sum(1 for a, b in m["pairs"].items() if a != b),
+        "values_on_shared_dates": {"compared": shared, "equal": equal, "differ": shared - equal,
+                                   "examples": examples},
+        "identity": verdict,
+        "history": {"stored_min": st_min, "release_min": nw_min, "lost_history": bool(st_min and nw_min > st_min)},
+        "rows_before": tbl.num_rows, "rows_after": final.num_rows, "dup_after": dup_pairs(final),
+        "title_catalogue": cat_title, "title_release": got.get("title"),
+        "title_same_after_year_strip": (H._norm_title(cat_title) == H._norm_title(got.get("title"))
+                                        if cat_title and got.get("title") else None),
+    }
+    body["receipt_sha256"] = receipt_sha(body)
+    work = {"final": final, "other": (n_other, other_sha), "new": (n_new, new_sha), "new_keys": nw_keys,
+            "old_only": m["old_only"], "removed_keys": st_keys - nw_keys, "labels_all": labels_all,
+            "new_labels": got["labels"], "release_rows": got["rows"]}
+    return body, work
+
+
+def receipt_sha(body: dict) -> str:
+    """The sha256 the owner's yes is bound to: every measured field, nothing about time, ETags or gates."""
+    b = {k: v for k, v in body.items() if k != "receipt_sha256"}
+    return hashlib.sha256(json.dumps(b, sort_keys=True, ensure_ascii=False, default=str,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def refusals(rec: dict, table: str, a) -> list[str]:
+    """Why --apply must not write. ONE line per condition; the expectations are the owner's (EXPECTATIONS)."""
+    why = []
+    if a.expect_receipt_sha256 is None:
+        why.append("--expect-receipt-sha256 is required (the dry run's receipt the owner read)")
+    elif a.expect_receipt_sha256 != rec["receipt_sha256"]:
+        why.append(f"--expect-receipt-sha256 {a.expect_receipt_sha256} != the receipt measured now "
+                   f"{rec['receipt_sha256']} (the store or the release changed since the dry run)")
+    if a.expect_removed is None:
+        why.append("--expect-removed N is required (N = the dry run's old-only series)")
+    elif a.expect_removed != rec["groups"]["old_only"]:
+        why.append(f"--expect-removed {a.expect_removed} != the {rec['groups']['old_only']} old-only series measured "
+                   f"now")
+    if rec["stored_rows"] == 0:
+        why.append("the store holds no row of this table: nothing to re-key (a new table lands through the fetcher)")
+    if rec["identity"] == "LOST" and a.allow_lost != table:
+        why.append(f"identity LOST: {rec['groups']['old_only']} stored series ({rec['old_only_rows']} rows) have no "
+                   f"counterpart in the release and would leave serving - the owner's decision, per table "
+                   f"(--allow-lost {table})")
+    if rec["history"]["lost_history"] and a.allow_history_loss != table:
+        why.append(f"history floor: the release starts {rec['history']['release_min']}, the store "
+                   f"{rec['history']['stored_min']} (--allow-history-loss {table})")
+    vd = rec["values_on_shared_dates"]["differ"]
+    if vd and a.allow_value_change != table:
+        why.append(f"values: {vd} matched (series, date) pair(s) carry another value in the release (a re-based index "
+                   f"or a revision, examples in the receipt) - the owner's decision (--allow-value-change {table})")
+    if not rec["stored_labels_entry"] and (rec["groups"]["old_only"] or rec["rekeyed_pairs"]
+                                           or rec["groups"]["matched_by_key_no_label"] < rec["stored_series"]):
+        why.append("no stored _labels.json entry for this table, and stored keys the release does not have: no "
+                   "label match is possible and no fallback is reviewed (K6)")
+    if rec["release"]["dup_fetched"]:
+        why.append(f"{rec['release']['dup_fetched']} repeated (series_key, obs_date) in the release")
+    if rec["dup_after"]:
+        why.append(f"{rec['dup_after']} duplicate (series_key, obs_date) in the file after the write")
+    if rec["release_second_scheme"]:
+        why.append(f"the release itself holds {rec['release_second_scheme']}")
+    return why
+
+
+# --------------------------------------------------------------------------------------------------------- #
+# The CI writer gate (before T0, R2 store of record).
+# --------------------------------------------------------------------------------------------------------- #
+def _ci_writer_gate() -> tuple[int | None, str]:
+    """(exit code, last line) of tools/ci_writer_gate.py: 0 CLEAR, 3 BLOCKED, 2 cannot tell; None = did not run."""
+    import subprocess                                                  # noqa: PLC0415
+    try:
+        p = subprocess.run([sys.executable, GATE], cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=GATE_TIMEOUT_S)
+    except Exception as e:                                             # noqa: BLE001 - cannot tell is not clear
+        return None, f"{type(e).__name__}: {str(e)[:200]}"
+    lines = [ln for ln in (p.stdout or "").splitlines() if ln.strip()]
+    return p.returncode, (lines[-1] if lines else (p.stderr or "").strip()[-200:])
+
+
+def _gate_entry() -> dict:
+    rc, answer = _ci_writer_gate()
+    return {"exit": rc, "answer": answer, "at": _utc()}
+
+
+class _CondPut:
+    """merge_and_write's blob handle: GET from the store; the ONE PUT is the store's conditional write against the
+    ETag read before the measure, with the CI writer gate run again IMMEDIATELY before it (M6)."""
+
+    def __init__(self, store, etag: str, gate_fn, rec: dict):
+        self.store, self.etag, self.gate_fn, self.rec, self.new_etag = store, etag, gate_fn, rec, None
+
+    def get(self, key):
+        body, _e = self.store.read(key)
+        return body
+
+    def put_atomic(self, key, data, **kw):
+        if self.gate_fn is not None:
+            g = self.gate_fn()
+            self.rec["ci_writer_gate_before_put"] = g
+            if g["exit"] != 0:
+                raise GateBlocked(f"the CI writer gate is not CLEAR just before the PUT ({g['answer']})")
+        self.rec["put_at"] = _utc()
+        new = self.store.put_if(key, data, self.etag)
+        if new is None:
+            raise Refused(f"{key}: the object changed after it was measured (ETag {self.etag}); the conditional "
+                          f"PUT was refused, nothing was written")
+        self.new_etag = new
+
+
+def write_labels(store, key: str, etag: str, labels_all: dict, prefix: str, new_labels: dict, rec: dict):
+    """_labels.json with this table's entry WRITTEN (F9), conditional on ITS OWN ETag (K6). On a refusal: re-GET,
+    merge only this entry, try once more. Returns (new etag or None, the dict that was written or None)."""
+    def body(d):
+        return json.dumps(d, sort_keys=True, ensure_ascii=False).encode("utf-8")   # the fetcher's own format
+    d = dict(labels_all)
+    d[prefix] = new_labels
+    new = store.put_if(key, body(d), etag)
+    rec["labels_put"] = [{"if_match": etag, "result": new}]
+    if new is not None:
+        return new, d
+    try:
+        cur, cur_etag = store.read(key)
+        d2 = json.loads(cur.decode("utf-8")) if cur else {}
+    except (Refused, ValueError, UnicodeDecodeError) as e:
+        rec["labels_put"].append({"if_match": None, "result": None, "reread_failed": str(e)[:200]})
+        return None, None
+    if not isinstance(d2, dict):
+        rec["labels_put"].append({"if_match": cur_etag, "result": None, "reread_failed": "not a JSON object"})
+        return None, None
+    d2[prefix] = new_labels
+    new = store.put_if(key, body(d2), cur_etag) if cur_etag else None
+    rec["labels_put"].append({"if_match": cur_etag, "result": new})
+    return (new, d2) if new is not None else (None, None)
+
+
+def read_back(store, keys: dict, prefix: str, work: dict, put_etag: str, labels_written: dict) -> list[str]:
+    bad = []
+    body, etag = store.read(keys["parquet"])
+    if body is None or etag != put_etag:
+        return [f"parquet read-back: ETag {etag} is not the one the PUT returned ({put_etag})"]
+    tbl = read_parquet(body)
+    mask = target_mask(tbl, prefix)
+    other, target = tbl.filter(pc.invert(mask)), tbl.filter(mask)
+    if rows_digest(other) != work["other"]:
+        bad.append(f"rows OUTSIDE the table changed: {rows_digest(other)} != {work['other']}")
+    if rows_digest(target) != work["new"]:
+        bad.append(f"the table's rows are not the release's rows: {rows_digest(target)} != {work['new']}")
+    if dup_pairs(tbl):
+        bad.append(f"{dup_pairs(tbl)} duplicate (series_key, obs_date) after the write")
+    prof = H._scheme_profile(zip(target.column("series_key").to_pylist(), target.column("obs_date").to_pylist()),
+                             prefix)
+    why = H._second_key_scheme(prof)
+    if why:
+        bad.append(f"the table holds {why} after the write")
+    lab, _le = store.read(keys["labels"])
+    got = json.loads(lab.decode("utf-8")) if lab else {}
+    if got.get(prefix) != work["new_labels"]:
+        bad.append("_labels.json read-back: the table's entry is not the release's labels")
+    if labels_written is not None and {k: v for k, v in got.items() if k != prefix} != \
+            {k: v for k, v in labels_written.items() if k != prefix}:
+        bad.append("_labels.json read-back: another table's entry differs from what was written")
+    return bad
+
+
+# --------------------------------------------------------------------------------------------------------- #
+def _write_json(path: str, obj) -> str:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=1, sort_keys=True, default=str, ensure_ascii=False)
+    return path
+
+
+def _receipt_paths(out_dir: str, stamp: str, leaf: str) -> tuple[str, str]:
+    return os.path.join(out_dir, f"{stamp}_{leaf}.json"), os.path.join(out_dir, f"{stamp}_{leaf}.keys.json")
+
+
+def print_receipt(rec: dict) -> None:
+    g = rec["groups"]
+    _say(f"{rec['table']}: release {rec['release']['periods']} period(s) x {rec['release']['cells_per_period']:,} "
+         f"cells = {rec['release']['cells_whole']:,} (MAX_CELLS {rec['release']['max_cells']:,}) in "
+         f"{rec['release']['posts']} POST(s); rows {rec['release_rows']:,}, series {rec['release_series']:,}")
+    _say(f"{rec['table']}: stored rows {rec['stored_rows']:,}, series {rec['stored_series']:,}, schemes "
+         f"{rec['stored_schemes']}; labels entry {'yes' if rec['stored_labels_entry'] else 'NO'}")
+    _say(f"{rec['table']}: IDENTITY {rec['identity']} | matched by label {g['matched_by_label']:,} (re-keyed "
+         f"{rec['rekeyed_pairs']:,}), by key with no label {g['matched_by_key_no_label']:,}, OLD ONLY {g['old_only']:,} "
+         f"({rec['old_only_rows']:,} rows), new only {g['new_only']:,}, same key + different label "
+         f"{g['same_key_different_label']:,} | values on shared dates {rec['values_on_shared_dates']['compared']:,}, "
+         f"differ {rec['values_on_shared_dates']['differ']:,}")
+    _say(f"{rec['table']}: history stored from {rec['history']['stored_min']}, release from "
+         f"{rec['history']['release_min']}; db file {rec['rows_before']:,} -> {rec['rows_after']:,} rows; "
+         f"duplicates after {rec['dup_after']}")
+    _say(f"{rec['table']}: title (supporting text only) catalogue {rec['title_catalogue']!r} / release "
+         f"{rec['title_release']!r}")
+    for s in rec["old_only_sample"][:5]:
+        _say(f"{rec['table']}: old only {s}")
+    _say(f"{rec['table']}: RECEIPT sha256 {rec['receipt_sha256']}")
+
+
+def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
+    db, path = table.split("/", 1)
+    prefix = H._table_prefix(db, path)
+    leaf = path.rsplit("/", 1)[-1]
+    keys = keys_for(db)
+    rp, kp = _receipt_paths(a.out_dir, stamp, leaf)
+    try:
+        got = fetch_release(sess, db, path, prefix, a.rate, H.MAX_CELLS)
+    except FetchFailed as e:
+        _say(f"FETCH FAILED {table}: {e} - nothing of the table is used")
+        return FETCH_FAILED
+    except Refused as e:
+        _say(f"REFUSED {table}: {e}")
+        return REFUSED
+    live = store_write is not None and isinstance(store_write, FileStore) and store_write.live
+    session = catalog_path.write_session() if live else contextlib.nullcontext()
+    with session:
+        store = store_write or store_read
+        # ETags read BEFORE the measure (F2, K6): each object's own
+        pq_body, pq_etag = store.read(keys["parquet"])
+        if pq_body is None:
+            _say(f"REFUSED {table}: {keys['parquet']} is absent from the store")
+            return REFUSED
+        lab_body, lab_etag = store.read(keys["labels"])
+        cat_body, _ce = store.read(keys["catalog"])
+        rec, work = measure(db, path, prefix, got, pq_body, lab_body, cat_body)
+        rec.update(measured_utc=_utc(), store=store.mode, etag_parquet_at_measure=pq_etag,
+                   etag_labels_at_measure=lab_etag, ci_writer_gate_at_start=a._gate0, cut_over=cutover.is_cut_over())
+        print_receipt(rec)
+        why = refusals(rec, table, a)
+        rec["apply_refusals"] = why
+        _write_json(kp, {"removed_keys": sorted(work["removed_keys"]), "old_only": sorted(work["old_only"]),
+                         "release_keys": sorted(work["new_keys"]), "release_labels": work["new_labels"]})
+        if not a.apply:
+            rec["mode"] = "dry-run"
+            blocking = [w for w in why if not w.startswith(EXPECTATIONS)]
+            for w in blocking:
+                _say(f"{table}: --apply would be REFUSED: {w}")
+            _say(f"receipt {_write_json(rp, rec)}")
+            if blocking:
+                return REFUSED
+            _say(f"{table}: apply with: AQUEDUCT_BACKEND=r2 python tools/rekey_hagstofa_tables.py --table {table} "
+                 f"--apply --expect-receipt-sha256 {rec['receipt_sha256']} --expect-removed "
+                 f"{rec['groups']['old_only']}"
+                 + (f" --allow-lost {table}" if rec["identity"] == "LOST" else "")
+                 + (f" --allow-history-loss {table}" if rec["history"]["lost_history"] else ""))
+            return OK
+        rec["mode"] = "apply"
+        if why:
+            for w in why:
+                _say(f"REFUSED {table}: {w}")
+            rec["result"] = "refused"
+            _say(f"receipt {_write_json(rp, rec)} - nothing was written")
+            return REFUSED
+        if lab_etag is None:
+            rec["result"] = "refused: _labels.json is absent, so its entry cannot be written conditionally"
+            _say(f"REFUSED {table}: {rec['result']}")
+            _write_json(rp, rec)
+            return REFUSED
+        # 3. archive-first, each copy proved to be the measured version
+        rec["backup_parquet_key"] = f"_backup/hagstofa_rekey/{stamp}/{db}.parquet"
+        rec["backup_labels_key"] = f"_backup/hagstofa_rekey/{stamp}/{H.LABELS_FILE}"
+        try:
+            rec["backup_parquet"] = store.backup(keys["parquet"], pq_etag, rec["backup_parquet_key"])
+            rec["backup_labels"] = store.backup(keys["labels"], lab_etag, rec["backup_labels_key"])
+        except Refused as e:
+            rec["result"] = f"refused: {e}"
+            _say(f"REFUSED {table}: {e}")
+            _write_json(rp, rec)
+            return REFUSED
+        gate_fn = _gate_entry if a._gate0 is not None else None
+        cond = _CondPut(store, pq_etag, gate_fn, rec)
+        n_old = rec["rows_before"]
+        n_new = rec["rows_after"]
+        min_ratio = (n_new - 0.5) / n_old
+        # the receipt BEFORE the first PUT: a kill between the two PUTs leaves it, with both backup keys, for --restore
+        rec["result"] = ("IN FLIGHT: written before the parquet PUT; if no later result replaced it, the process ended "
+                         "between the PUTs - run --restore with this receipt")
+        _write_json(rp, rec)
+        _AFTER_WRITE.update(path=rp, rec=rec)
+        try:
+            n, _md = merge.merge_and_write(keys["parquet"], work["final"], mode="overwrite", dedup_keys=H.DEDUP,
+                                           min_ratio=min_ratio, blob=cond)
+        except Refused as e:
+            _AFTER_WRITE.clear()
+            rec["result"] = f"refused: {e}"
+            _say(f"REFUSED {table}: {e}")
+            _write_json(rp, rec)
+            return REFUSED
+        except DefinitiveError as e:
+            _AFTER_WRITE.clear()
+            rec["result"] = f"merge refused: {e}"
+            _say(f"REFUSED {table}: the never-shrink guard refused ({str(e)[:200]}); nothing was written")
+            _write_json(rp, rec)
+            return REFUSED
+        rec["etag_parquet_after_put"] = cond.new_etag
+        # 6. the sidecar, then recovery if it cannot land
+        # ANY failure in this step - two refused conditional PUTs, a 500, a network drop, an unreadable re-GET - is
+        # "the sidecar could not land" (review 3, finding 2): the same restore runs.
+        try:
+            new_lab_etag, labels_written = write_labels(store, keys["labels"], lab_etag, work["labels_all"], prefix,
+                                                        work["new_labels"], rec)
+            lab_error = None
+        except Exception as e:                                         # noqa: BLE001 - every error restores
+            new_lab_etag, labels_written = None, None
+            lab_error = f"{type(e).__name__}: {str(e)[:200]}"
+            rec["labels_error"] = lab_error
+        if new_lab_etag is None:
+            try:
+                restored = store.put_if(keys["parquet"], pq_body, cond.new_etag)
+                restore_error = None
+            except Exception as e:                                     # noqa: BLE001 - reported, never hidden
+                restored, restore_error = None, f"{type(e).__name__}: {str(e)[:200]}"
+            rec["recovery"] = {"parquet_restored_etag": restored, "error": restore_error, "at": _utc()}
+            cause = lab_error or "two conditional PUTs refused"
+            if restored is None:
+                rec["result"] = (f"STOP: _labels.json could not be written ({cause}) and the parquet could NOT be "
+                                 f"restored ({restore_error or 'another writer'}). The parquet holds the re-key, "
+                                 f"_labels.json the old map. Restore by hand from {rec['backup_parquet']} (--restore "
+                                 f"{rp})")
+            else:
+                rec["result"] = (f"STOP: _labels.json could not be written ({cause}); the parquet was restored from "
+                                 f"the measured bytes - the store is as before")
+            _say(f"{table}: {rec['result']}")
+            _write_json(rp, rec)
+            _AFTER_WRITE.clear()
+            return DEFECT
+        rec["etag_labels_after_put"] = new_lab_etag
+        problems = read_back(store, keys, prefix, work, cond.new_etag, labels_written)
+        rec["read_back_problems"] = problems
+        if problems:
+            for p in problems:
+                _say(f"READ-BACK FAILED {table}: {p}")
+            rec["result"] = "read-back failed"
+            _write_json(rp, rec)
+            _AFTER_WRITE.clear()
+            return DEFECT
+        if isinstance(store, R2Store):
+            # the local mirror holds the bytes R2 holds (as blob.write_table_atomic does)
+            body, _e = store.read(keys["parquet"])
+            lab, _l = store.read(keys["labels"])
+            blob.LocalBlob().put_atomic(os.path.join(config.DATA_ROOT, SOURCE, f"{db}.parquet"), body)
+            blob.LocalBlob().put_atomic(os.path.join(config.DATA_ROOT, SOURCE, H.LABELS_FILE), lab)
+            rec["local_mirror"] = os.path.join(config.DATA_ROOT, SOURCE)
+        rec["result"] = "re-keyed and read back"
+        rec["rows_written"] = n
+        _say(f"{table}: RE-KEYED; db file {n_old:,} -> {n:,} rows; rows outside the table unchanged "
+             f"({work['other'][0]:,}); 0 duplicates; labels entry written. receipt {_write_json(rp, rec)}")
+        _AFTER_WRITE.clear()
+        _say(f"NEXT 1 (not done here): derive the served CSV with the R383 gate: python -m core.derive_csv --source "
+             f"{SOURCE} --only <ids file holding {rec['catalog_id']}>; byte-compare the served object")
+        _say(f"NEXT 2: after the next updater pass, the revert check: python tools/rekey_hagstofa_tables.py "
+             f"--verify {rp}")
+    return OK
+
+
+def restore(a, store) -> int:
+    """--restore RECEIPT: undo a run that ended between its two PUTs (see the header). Refuses unless the parquet is
+    EXACTLY that run's write; then puts the backed-up parquet back and this table's backed-up _labels.json entry,
+    each conditionally."""
+    with open(a.restore, encoding="utf-8") as fh:
+        rec = json.load(fh)
+    db, prefix = rec["table"].split("/", 1)[0], rec["prefix"]
+    keys = keys_for(db)
+    live = isinstance(store, FileStore) and store.live
+    with (catalog_path.write_session() if live else contextlib.nullcontext()):
+        if isinstance(store, R2Store):
+            g = _gate_entry()
+            _say(f"CI writer gate: exit {g['exit']}: {g['answer']}")
+            if g["exit"] != 0:
+                _say("REFUSED: the CI writer gate is not CLEAR. Nothing was written.")
+                return REFUSED
+        body, etag = store.read(keys["parquet"])
+        if body is None:
+            _say(f"REFUSED: {keys['parquet']} is absent")
+            return REFUSED
+        tbl = read_parquet(body)
+        mask = target_mask(tbl, prefix)
+        mine = rows_digest(tbl.filter(mask)) == (rec["release_rows"], rec["release_rows_sha256"])
+        rest = rows_digest(tbl.filter(pc.invert(mask))) == (rec["other_rows"], rec["other_rows_sha256"])
+        if not (mine and rest):
+            _say(f"REFUSED: the parquet is not exactly this run's write (table rows {'match' if mine else 'DIFFER'}, "
+                 f"other rows {'match' if rest else 'DIFFER'}): another writer wrote since, or the PUT never "
+                 f"landed. Nothing was written - run a dry run and read it")
+            return REFUSED
+        old, old_etag = store.read(rec["backup_parquet_key"])
+        if old is None or old_etag != rec["etag_parquet_at_measure"]:
+            _say(f"REFUSED: backup {rec['backup_parquet_key']} is absent or not the measured version")
+            return REFUSED
+        blab, _be = store.read(rec["backup_labels_key"])
+        if blab is None:
+            _say(f"REFUSED: backup {rec['backup_labels_key']} is absent")
+            return REFUSED
+        if store.put_if(keys["parquet"], old, etag) is None:
+            _say("REFUSED: the parquet changed during the restore; nothing was written")
+            return REFUSED
+        _say(f"RESTORED {keys['parquet']} from {rec['backup_parquet_key']}")
+        entry = json.loads(blab.decode("utf-8")).get(prefix)
+        cur, cur_etag = store.read(keys["labels"])
+        d = json.loads(cur.decode("utf-8")) if cur else {}
+        if d.get(prefix) == entry:
+            _say("_labels.json already holds the backed-up entry for this table")
+            return OK
+        if entry is None:
+            d.pop(prefix, None)
+        else:
+            d[prefix] = entry
+        if store.put_if(keys["labels"], json.dumps(d, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+                        cur_etag) is None:
+            _say("DEFECT: the parquet is restored but _labels.json changed during the restore - run --restore again")
+            return DEFECT
+        _say("RESTORED this table's _labels.json entry from the backup (other entries kept)")
+    return OK
+
+
+def verify(a, store) -> int:
+    """The revert check after the next updater pass (read-only)."""
+    with open(a.verify, encoding="utf-8") as fh:
+        rec = json.load(fh)
+    kp = a.verify[:-len(".json")] + ".keys.json"
+    with open(kp, encoding="utf-8") as fh:
+        ks = json.load(fh)
+    db = rec["table"].split("/", 1)[0]
+    prefix = rec["prefix"]
+    keys = keys_for(db)
+    body, etag = store.read(keys["parquet"])
+    if body is None:
+        _say(f"VERIFY FAILED: {keys['parquet']} absent")
+        return DEFECT
+    tbl = read_parquet(body)
+    target = tbl.filter(target_mask(tbl, prefix))
+    have = set(target.column("series_key").to_pylist())
+    back = sorted(have & set(ks["removed_keys"]))
+    prof = H._scheme_profile(zip(target.column("series_key").to_pylist(), target.column("obs_date").to_pylist()),
+                             prefix)
+    two = H._second_key_scheme(prof)
+    lab, _le = store.read(keys["labels"])
+    entry = (json.loads(lab.decode("utf-8")) if lab else {}).get(prefix)
+    bad = []
+    if back:
+        bad.append(f"{len(back)} removed key(s) are back (e.g. {back[0]}) - the updater reverted the re-key")
+    if two:
+        bad.append(f"the table holds {two}")
+    if not entry:
+        bad.append("the table's _labels.json entry is gone")
+    elif entry != ks["release_labels"]:
+        bad.append("the table's _labels.json entry differs from the one the re-key wrote (a later release may have "
+                   "re-seeded it - read it)")
+    _say(f"VERIFY {rec['table']} (parquet ETag {etag}): {len(have):,} series, removed keys back {len(back)}, "
+         f"schemes {'two: ' + two if two else 'one'}, labels entry {'present' if entry else 'ABSENT'}")
+    for b in bad:
+        _say(f"VERIFY FAILED {rec['table']}: {b}")
+    return DEFECT if bad else OK
+
+
+# --------------------------------------------------------------------------------------------------------- #
+def _parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0], allow_abbrev=False)
+    ap.add_argument("--table", nargs="+", metavar="DB/PATH.px", help="e.g. Samfelag/launogtekjur/.../LIF01110.px")
+    ap.add_argument("--apply", action="store_true", help="re-key ONE table (default: a dry run)")
+    ap.add_argument("--expect-receipt-sha256", default=None, help="--apply: the dry run's receipt sha256")
+    ap.add_argument("--expect-removed", type=int, default=None, help="--apply: the dry run's old-only series")
+    ap.add_argument("--allow-lost", default=None, metavar="DB/PATH.px",
+                    help="--apply: the owner's yes to a LOST identity, naming THIS table")
+    ap.add_argument("--allow-history-loss", default=None, metavar="DB/PATH.px",
+                    help="--apply: the owner's yes to a release that starts later than the store, naming THIS table")
+    ap.add_argument("--allow-value-change", default=None, metavar="DB/PATH.px",
+                    help="--apply: the owner's yes to matched series whose values differ, naming THIS table")
+    ap.add_argument("--verify", default=None, metavar="RECEIPT.json", help="the revert check after the next pass")
+    ap.add_argument("--restore", default=None, metavar="RECEIPT.json",
+                    help="undo a run killed between its two PUTs (the IN FLIGHT receipt; see the header)")
+    ap.add_argument("--store-root", default=None, help="a clean_full-shaped local copy (AQUEDUCT_BACKEND=local only)")
+    ap.add_argument("--out-dir", default=DEFAULT_OUT)
+    ap.add_argument("--rate", type=float, default=1.0, help=f"seconds between requests (>= {MIN_RATE})")
+    return ap
+
+
+def _under(path: str, root: str) -> bool:
+    """True when `path` is `root` or lies under it (real paths, case-folded on Windows)."""
+    p = os.path.normcase(os.path.realpath(path))
+    r = os.path.normcase(os.path.realpath(root))
+    try:
+        return os.path.commonpath([p, r]) == r
+    except ValueError:                                                 # another drive
+        return False
+
+
+def _stores(a, backend: str):
+    """(read store, write store or None), or raise Refused. ONLY --apply / --restore build a write-capable store
+    (K3)."""
+    writing = bool(a.apply or a.restore)
+    if a.store_root:
+        # a COPY, never the store: not config.DATA_ROOT, nothing under the live checkout (review 3, finding 3) - a
+        # FileStore(live=False) takes no lock and no T0 guard
+        if (_under(a.store_root, config.DATA_ROOT) or _under(config.DATA_ROOT, a.store_root)
+                or _under(a.store_root, catalog_path.LIVE_STORE_ROOT)):
+            raise Refused(f"--store-root {a.store_root} is config.DATA_ROOT or lies under the live checkout "
+                          f"{catalog_path.LIVE_STORE_ROOT}: --store-root is for a COPY (a pin); the store itself is "
+                          f"written only through R2 (before T0) or the write session (after T0)")
+        fs = FileStore(os.path.abspath(a.store_root), live=False)
+        return fs, (fs if writing else None)
+    if cutover.is_cut_over():
+        if backend == "r2":
+            raise Refused("after T0 the R2 copy is frozen; the store is the local live checkout "
+                          "(AQUEDUCT_BACKEND=selfhost)")
+        fs = FileStore(config.DATA_ROOT, live=True)
+        if writing:
+            try:
+                blob.refuse_unless_live_checkout(WHAT)
+            except cutover.CutoverRefused as e:
+                raise Refused(str(e)) from None
+        return fs, (fs if writing else None)
+    if backend != "r2":
+        raise Refused(f"before T0 the store of record is R2: AQUEDUCT_BACKEND=r2 is needed (it is {backend!r}), or "
+                      f"--store-root for a local copy")
+    if writing:
+        if _under(config.DATA_ROOT, catalog_path.LIVE_STORE_ROOT):
+            # the pre-T0 local mirror would be written into the future live store, uncoordinated (review 3, 4)
+            raise Refused(f"config.DATA_ROOT {config.DATA_ROOT} lies under the live checkout "
+                          f"{catalog_path.LIVE_STORE_ROOT}: run --apply only from an F: clone, with its own DATA_ROOT")
+        return None, R2Store(write=True)
+    return R2Store(write=False), None
+
+
+def main(argv=None, session=None) -> int:
+    try:
+        sys.stdout.reconfigure(errors="backslashreplace")
+    except Exception:                                                  # noqa: BLE001
+        pass
+    a = _parser().parse_args(argv)
+    a.rate = max(a.rate, MIN_RATE)
+    a._gate0 = None
+    backend = os.environ.get("AQUEDUCT_BACKEND", "local").strip().lower()
+    if a.store_root and backend != "local":
+        _say(f"REFUSED: --store-root needs AQUEDUCT_BACKEND=local (it is {backend!r}). Nothing was written.")
+        return REFUSED
+    if a.restore:
+        if a.apply or a.table or a.verify:
+            _say("REFUSED: --restore takes no --table, --apply or --verify")
+            return REFUSED
+        try:
+            store_read, store = _stores(a, backend)
+        except Exception as e:                                         # noqa: BLE001 - names only, never a value
+            _say(f"REFUSED: {type(e).__name__}: {e}. Nothing was written.")
+            return REFUSED
+        return restore(a, store)
+    if a.verify:
+        if a.apply or a.table:
+            _say("REFUSED: --verify takes no --table and no --apply")
+            return REFUSED
+        try:
+            store, _w = _stores(a, backend)
+        except Exception as e:                                         # noqa: BLE001 - names only, never a value
+            _say(f"REFUSED: {type(e).__name__}: {e}")
+            return REFUSED
+        return verify(a, store)
+    if not a.table:
+        _say("REFUSED: give --table DB/PATH.px (or --verify RECEIPT)")
+        return REFUSED
+    bad = [t for t in a.table if t.count("/") < 1 or not t.endswith(".px") or t.split("/", 1)[0] not in
+           ("Atvinnuvegir", "Efnahagur", "Ibuar", "Samfelag", "Umhverfi")]
+    if bad:
+        _say(f"REFUSED: not a hagstofa '<db>/<path>.px' table: {bad}")
+        return REFUSED
+    if a.apply and len(a.table) != 1:
+        _say(f"REFUSED: --apply takes ONE table per invocation ({len(a.table)} given). Nothing was written.")
+        return REFUSED
+    if a.apply and (a.expect_receipt_sha256 is None or a.expect_removed is None):
+        _say("REFUSED: --apply needs --expect-receipt-sha256 and --expect-removed from the dry run the owner read. "
+             "Nothing was written.")
+        return REFUSED
+    for flag, val in (("--allow-lost", a.allow_lost), ("--allow-history-loss", a.allow_history_loss),
+                      ("--allow-value-change", a.allow_value_change)):
+        if val is not None and val not in a.table:
+            _say(f"REFUSED: {flag} names {val!r}, which is not the table of this run")
+            return REFUSED
+    try:
+        store_read, store_write = _stores(a, backend)
+    except Exception as e:                                             # noqa: BLE001 - ReadKeyMissing names only
+        _say(f"REFUSED: {type(e).__name__}: {e}. Nothing was written.")
+        return REFUSED
+    _say(f"{'APPLY' if a.apply else 'DRY RUN (nothing is written to the store)'} at {_utc()}; store "
+         f"{(store_write or store_read).mode}; cut over (T0) {cutover.is_cut_over()}; MAX_CELLS {H.MAX_CELLS:,}")
+    if a.apply and isinstance(store_write, R2Store):
+        a._gate0 = _gate_entry()
+        _say(f"CI writer gate (tools/ci_writer_gate.py): exit {a._gate0['exit']}: {a._gate0['answer']}")
+        if a._gate0["exit"] != 0:
+            _say("REFUSED: the CI writer gate is not CLEAR (exit 0). Nothing was written; run again when it is CLEAR.")
+            return REFUSED
+    if session is None:
+        session = H._session()
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    worst = OK
+    try:
+        for t in a.table:
+            worst = max(worst, run_table(a, t, store_read, store_write, session, stamp))
+    except BaseException as e:
+        pending = dict(_AFTER_WRITE)
+        _AFTER_WRITE.clear()
+        if pending:
+            pending["rec"]["result"] = f"crashed during or after the write: {type(e).__name__}: {str(e)[:300]}"
+            _write_json(pending["path"], pending["rec"])
+            _say(f"CRASHED during or after the write - THE STORE MAY HAVE CHANGED. Receipt {pending['path']}. "
+                 f"Measure the table again (a dry run) before anything else.")
+            raise
+        if isinstance(e, Refused):
+            _say(f"REFUSED: {e}")
+            return REFUSED
+        raise
+    return worst
+
+
+if __name__ == "__main__":
+    sys.exit(main())
