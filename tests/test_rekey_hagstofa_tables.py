@@ -262,6 +262,7 @@ def test_dry_run_builds_only_the_read_only_key_client_and_measures_same(world):
     assert s3.puts == [] and s3.copies == [] and s3.obj == world.before, "a dry run writes nothing"
     assert world.gates == [], "a dry run does not need the gate"
     assert r["identity"] == "SAME" and r["groups"] == {"matched_by_label": 6, "matched_by_key_no_label": 0,
+                                                       "matched_by_key_onto_label_target": 0,
                                                        "old_only": 0, "new_only": 0,
                                                        "same_key_different_label": 0}, r["groups"]
     assert r["rekeyed_pairs"] == 6 and r["values_on_shared_dates"] == {"compared": 6 * 19, "equal": 6 * 19,
@@ -967,3 +968,85 @@ def test_rows_digest_is_order_free_and_value_exact():
     c = pa.table({"series_key": ["a", "b"], "obs_date": pa.array([END(2020), END(2021)], pa.date32()),
                   "value": [1.0, 2.0000000000000004]})
     assert T.rows_digest(a) == T.rows_digest(b) and T.rows_digest(a) != T.rows_digest(c)
+
+
+# ==== a MIXED-scheme store (review of step 4, finding 1) =============================================================
+# After a re-code the daily pass merges the release's new-scheme keys beside the stored positional ones, and it does
+# NOT re-seed _labels.json from that merge (the new keys miss the boundary check, R1130) - so the store holds BOTH
+# schemes for the same series while the labels entry still names the OLD codes. The old key then pairs with the
+# release key by label, and the stored copy of that same release key (label unknown) used to be refused its by-key
+# match because the target was 'taken': a series the release still has was reported old-only -> a false LOST.
+MIX_YEARS = [str(y) for y in range(2023, 2027)]
+
+
+def _mixed_rows(years=MIX_YEARS, value=val):
+    return [(f"{PRE}:Kyn={k}:Eining={e}", END(y), value(y, NEW_KYN[k], NEW_EIN[e]))
+            for y in years for k in NEW_KYN for e in NEW_EIN]
+
+
+def test_a_mixed_store_new_scheme_key_the_release_has_is_not_old_only(world):
+    world.plant(rows=stored_rows(extra_old=_mixed_rows()))                  # labels: the OLD entry (realistic)
+    rc, out, r = world.dry()
+    assert r["groups"]["old_only"] == 0 and r["identity"] == "SAME", (r["groups"], r["old_only_sample"])
+    assert r["groups"]["matched_by_label"] == 6 and r["groups"]["matched_by_key_onto_label_target"] == 6, r["groups"]
+    assert r["values_on_shared_dates"]["differ"] == 0 and r["values_on_shared_dates"]["compared"] == 6 * 19 + 6 * 4
+    assert rc == T.OK, out
+
+
+def test_a_mixed_store_applies_and_leaves_one_scheme(world):
+    world.plant(rows=stored_rows(extra_old=_mixed_rows()))
+    _rc, _o, r = world.dry()
+    rc, out = _apply(world, r)
+    assert rc == T.OK, out
+    got = _rows_of(world.s3.obj[PQ_KEY], lambda k: H._table_of(k) == PRE)
+    assert {k for k, _d, _v in got} == {f"{PRE}:Kyn={k}:Eining={e}" for k in NEW_KYN for e in NEW_EIN}
+    assert len(got) == 6 * 23, "the release's rows, no duplicate (series_key, obs_date)"
+
+
+def test_a_mixed_store_key_whose_values_differ_stays_old_only(world):
+    """Negative control: the shared-target match needs the stored values to AGREE with the release's."""
+    world.plant(rows=stored_rows(extra_old=_mixed_rows(value=lambda y, kl, el: val(y, kl, el) + 1.0)))
+    rc, out, r = world.dry()
+    assert r["groups"]["old_only"] == 6 and r["identity"] == "LOST", r["groups"]
+    assert r["groups"]["matched_by_key_onto_label_target"] == 0
+    assert rc == T.REFUSED, out
+
+
+def test_a_mixed_store_key_with_no_shared_date_stays_old_only(world):
+    """Negative control: nothing compared is no evidence - a stored key with no date the release has stays old-only."""
+    world.plant(rows=stored_rows(extra_old=_mixed_rows(years=["2031"])))
+    rc, out, r = world.dry()
+    assert r["groups"]["old_only"] == 6 and r["identity"] == "LOST", r["groups"]
+    assert rc == T.REFUSED, out
+
+
+def test_a_mixed_store_key_with_a_row_the_release_lacks_stays_old_only(world):
+    """Negative control: every stored row of the copy must be in the release - one extra date (equal elsewhere)
+    would be dropped by the write, so the copy is not matched."""
+    world.plant(rows=stored_rows(extra_old=_mixed_rows(years=MIX_YEARS + ["2031"])))
+    rc, out, r = world.dry()
+    assert r["groups"]["old_only"] == 6 and r["groups"]["matched_by_key_onto_label_target"] == 0, r["groups"]
+    assert r["identity"] == "LOST" and rc == T.REFUSED, out
+
+
+def test_a_mixed_store_whose_labels_name_the_new_codes_is_lost_unproven(world):
+    """The other mixed state (a later checked pass re-seeded _labels.json with the NEW codes): the positional keys'
+    labels are gone, so they cannot be matched and are old-only - none of them is a key the release has. This is
+    the conservative answer (unproven, not shown lost); the owner reads it from the receipt."""
+    world.plant(rows=stored_rows(extra_old=_mixed_rows()), labels=labels_doc(kyn=NEW_KYN, ein=NEW_EIN))
+    rc, out, r = world.dry()
+    assert r["identity"] == "LOST" and r["groups"]["old_only"] == 6 and r["groups"]["matched_by_label"] == 6
+    assert all(":Kyn=" in k and k.split(":Kyn=")[1][0].isdigit() for k in r["old_only_sample"]), r["old_only_sample"]
+    assert rc == T.REFUSED, out
+
+
+def test_match_series_onto_a_taken_target_needs_agree():
+    old = {f"{PRE}:Kyn=0", f"{PRE}:Kyn=Alls"}
+    new = {f"{PRE}:Kyn=Alls"}
+    om, nm = {"Kyn": {"0": "Total"}}, {"Kyn": {"Alls": "Total"}}
+    m = T.match_series(old, new, PRE, om, nm)
+    assert m["old_only"] == {f"{PRE}:Kyn=Alls"} and m["by_key_shared"] == 0, "no agree callable: never shared"
+    m = T.match_series(old, new, PRE, om, nm, agree=lambda k: True)
+    assert m["old_only"] == set() and m["by_key_shared"] == 1 and m["by_key"] == 0
+    m = T.match_series(old, new, PRE, om, nm, agree=lambda k: False)
+    assert m["old_only"] == {f"{PRE}:Kyn=Alls"} and m["by_key_shared"] == 0
