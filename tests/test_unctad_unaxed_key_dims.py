@@ -153,6 +153,83 @@ def test_the_plain_update_still_merges_when_the_shape_matches(monkeypatch, tmp_p
     assert merged
 
 
+def test_the_footer_path_does_not_refuse_an_unchanged_store_with_dotted_codes(monkeypatch, tmp_path):
+    """Review VERDICT_CODE F1, through the REAL _store_shape footer reader: a store whose codes
+    sometimes contain a dot has footer shape [3] while its keys are [2, 3]. An unchanged release of
+    the same keys must merge, not be refused as a re-key."""
+    import datetime as dt
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from updater import config, merge
+    from updater.strategies.fetchers import _unctad as u
+
+    keys = ["020100.01.M7110", "030000.M7110", "090100.01.M7110"]
+    pq.write_table(pa.table({"series_key": keys,
+                             "obs_date": pa.array([dt.date(2000, 12, 31)] * 3, pa.date32()),
+                             "value": [1.0, 2.0, 3.0]}), tmp_path / "unctad_x.parquet")
+    assert u._store_shape(str(tmp_path / "unctad_x.parquet")) == [3]   # footer misses the 2-part key
+
+    class _Job:
+        UnsupportedLayout = ing.UnsupportedLayout
+
+        def creds(self):
+            return "c", "k"
+
+        def report_metadata(self, ds):
+            return {"name": ds, "version": "1", "lastUpdated": "x"}
+
+        def pull_rows(self, ds, c, k, m):
+            return list(keys), [dt.date(2001, 12, 31)] * 3, [1.0] * 3
+
+    merged = []
+    monkeypatch.setattr(u, "_job", lambda: _Job())
+    monkeypatch.setattr(config, "source_dir", lambda s: str(tmp_path))
+    monkeypatch.setattr(merge, "merge_and_write", lambda *a, **k: merged.append(1))
+    _cv, update = u.make("US.X", "unctad_x")
+    try:
+        update(None, None)
+    except Exception:                                        # later steps may fail on the fake; irrelevant
+        pass
+    assert merged, "an unchanged store with dotted codes must not be refused as a re-key"
+
+
+def test_the_footer_path_still_refuses_a_real_re_key(monkeypatch, tmp_path):
+    """Negative control through the same real footer reader: a 3-part store and a 4-part release."""
+    import datetime as dt
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from updater import config, merge
+    from updater.strategies.fetchers import _unctad as u
+
+    pq.write_table(pa.table({"series_key": ["A01.012.M6046", "A02.012.M6046"],
+                             "obs_date": pa.array([dt.date(2000, 12, 31)] * 2, pa.date32()),
+                             "value": [1.0, 2.0]}), tmp_path / "unctad_y.parquet")
+
+    class _Job:
+        UnsupportedLayout = ing.UnsupportedLayout
+
+        def creds(self):
+            return "c", "k"
+
+        def report_metadata(self, ds):
+            return {"name": ds, "version": "1", "lastUpdated": "x"}
+
+        def pull_rows(self, ds, c, k, m):
+            return ["A01.012.01.M6046", "A01.012.02.M6046"], [dt.date(2001, 12, 31)] * 2, [1.0, 2.0]
+
+    merged = []
+    monkeypatch.setattr(u, "_job", lambda: _Job())
+    monkeypatch.setattr(config, "source_dir", lambda s: str(tmp_path))
+    monkeypatch.setattr(merge, "merge_and_write", lambda *a, **k: merged.append(1))
+    _cv, update = u.make("US.Y", "unctad_y")
+    try:
+        out = update(None, None)
+    except Exception as e:
+        out = e
+    assert not merged
+    assert "operator re-key" in str(getattr(out, "note", "") or out), out
+
+
 def test_the_titler_reads_the_same_ordering():
     """tools/title_unctad_from_api.titles_for maps each key field to a label table through
     key_dims; Flow must map to its own table, not to None."""
