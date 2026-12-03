@@ -842,6 +842,117 @@ def test_a_store_root_needs_the_local_backend(world):
     assert rc == T.REFUSED and "needs AQUEDUCT_BACKEND=local" in out
 
 
+# ==== C1 (review 3b): an ambiguous labels write - R2 committed it, the client saw an error ============================
+def _commit_then_raise(s3, key, times=1, after=None):
+    """The PUT reaches the store (R2 commits) and the client still sees an error - a timeout after the commit on
+    botocore's last retry. `times` such PUTs; then `after` (an exception raised WITHOUT committing), if given."""
+    real = s3.put_object
+    box = {"left": times}
+
+    def put(Bucket, Key, Body, **kw):
+        if Key == key and box["left"] > 0:
+            box["left"] -= 1
+            real(Bucket=Bucket, Key=Key, Body=Body, **kw)
+            raise _err("RequestTimeout", 500, "PutObject")
+        if Key == key and after is not None:
+            s3.puts.append((Key, kw.get("IfMatch"), None))
+            raise after
+        return real(Bucket=Bucket, Key=Key, Body=Body, **kw)
+    s3.put_object = put
+
+
+@pytest.mark.parametrize("times", [1, 2])        # 2: the put-back PUT also commits, then errors
+def test_p2_a_labels_put_that_committed_then_errored_is_put_back_and_read_back(world, times):
+    """Reviewer probe P2: before C1 the run said "the store is as before" while _labels.json held the NEW map."""
+    s3 = world.plant()
+    _rc, _o, r = world.dry()
+    _commit_then_raise(s3, LAB_KEY, times=times)
+    rc, out = _apply(world, r)
+    assert rc == T.DEFECT and "the store is as before" in out, out
+    assert s3.obj[PQ_KEY] == world.before[PQ_KEY]
+    assert json.loads(s3.obj[LAB_KEY]) == json.loads(world.before[LAB_KEY])
+    rec = world.receipt()["recovery"]
+    assert rec["parquet_read_back_is_the_measured_bytes"] is True
+    assert rec["labels_entry_read_back_is_the_backup"] is True
+    assert [s["step"] for s in rec["labels_steps"]] == ["read", "put", "read"]
+
+
+def test_p2_when_the_entry_cannot_be_put_back_it_stops_naming_both_backups_and_the_manual_step(world):
+    s3 = world.plant()
+    _rc, _o, r = world.dry()
+    _commit_then_raise(s3, LAB_KEY, after=_err("InternalError", 500, "PutObject"))
+    rc, out = _apply(world, r)
+    assert rc == T.DEFECT, out
+    assert "store is as before" not in out and "run --restore again" not in out.replace("NOT run --restore again", "")
+    rec = world.receipt()
+    assert rec["backup_parquet_key"] in out and rec["backup_labels_key"] in out and "by hand" in out, out
+    assert rec["recovery"]["labels_entry_read_back_is_the_backup"] is False
+    assert s3.obj[PQ_KEY] == world.before[PQ_KEY]
+    assert json.loads(s3.obj[LAB_KEY])[PRE] == {"Kyn": NEW_KYN, "Eining": NEW_EIN}     # the state the text names
+
+
+def test_a_parquet_restore_that_committed_then_errored_is_proved_by_its_read_back(world):
+    s3 = world.plant()
+    _rc, _o, r = world.dry()
+    s3.fail_put[LAB_KEY] = 2
+    real = s3.put_object
+
+    def put(Bucket, Key, Body, **kw):
+        res = real(Bucket=Bucket, Key=Key, Body=Body, **kw)
+        if Key == PQ_KEY and len([p for p in s3.puts if p[0] == PQ_KEY]) == 2:
+            raise _err("RequestTimeout", 500, "PutObject")               # the restore PUT committed
+        return res
+    s3.put_object = put
+    rc, out = _apply(world, r)
+    assert rc == T.DEFECT and "the store is as before" in out, out
+    assert s3.obj[PQ_KEY] == world.before[PQ_KEY] and s3.obj[LAB_KEY] == world.before[LAB_KEY]
+
+
+def _entry_differs_from_the_backup(world, s3):
+    s3.obj[LAB_KEY] = json.dumps({**json.loads(world.before[LAB_KEY]), PRE: {"Kyn": NEW_KYN}},
+                                 sort_keys=True).encode("utf-8")
+
+
+def test_restore_puts_back_an_entry_whose_put_committed_then_errored(world):
+    s3, rp = _killed_between_puts(world)
+    _entry_differs_from_the_backup(world, s3)
+    _commit_then_raise(s3, LAB_KEY)
+    rc, out = world.run(Pub(new_vars()), "--restore", rp)
+    assert rc == T.OK and "the store is as before" in out, out
+    assert s3.obj[PQ_KEY] == world.before[PQ_KEY]
+    assert json.loads(s3.obj[LAB_KEY]) == json.loads(world.before[LAB_KEY])
+
+
+def test_restore_whose_parquet_put_committed_then_errored_is_proved_by_its_read_back(world):
+    s3, rp = _killed_between_puts(world)
+    _commit_then_raise(s3, PQ_KEY)
+    rc, out = world.run(Pub(new_vars()), "--restore", rp)
+    assert rc == T.OK and "the store is as before" in out, out
+    assert s3.obj[PQ_KEY] == world.before[PQ_KEY]
+    assert json.loads(s3.obj[LAB_KEY]) == json.loads(world.before[LAB_KEY])
+
+
+def test_restore_that_cannot_prove_the_entry_names_the_manual_step_not_restore_again(world):
+    s3, rp = _killed_between_puts(world)
+    _entry_differs_from_the_backup(world, s3)
+    real = s3.put_object
+
+    def put(Bucket, Key, Body, **kw):
+        if Key == LAB_KEY:
+            raise _err("InternalError", 500, "PutObject")
+        return real(Bucket=Bucket, Key=Key, Body=Body, **kw)
+    s3.put_object = put
+    rc, out = world.run(Pub(new_vars()), "--restore", rp)
+    with open(rp, encoding="utf-8") as fh:
+        rec = json.load(fh)
+    assert rc == T.DEFECT and "store is as before" not in out, out
+    assert "run --restore again" not in out.replace("NOT run --restore again", "") and "by hand" in out, out
+    assert rec["backup_parquet_key"] in out and rec["backup_labels_key"] in out, out
+    # and the text is right: a second --restore refuses
+    rc2, out2 = world.run(Pub(new_vars()), "--restore", rp)
+    assert rc2 == T.REFUSED and "not exactly this run's write" in out2, out2
+
+
 # ==== units ==========================================================================================================
 def test_target_mask_uses_table_of_not_a_string_prefix():
     t = pa.table({"series_key": [f"{PRE}:Kyn=0", f"{TRICK}:Kyn=0", f"{CTRL}:Kyn=0", None],

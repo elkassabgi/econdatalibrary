@@ -51,8 +51,13 @@ PER TABLE (the fetcher's own functions; nothing re-implemented):
   6. _labels.json: the table's entry WRITTEN from the release metadata (F9; never cleared), put_if with ITS OWN ETag
      (K6). On 412: re-GET it, merge only this table's entry into that copy, put_if with the new ETag. If that fails
      too, or ANY error is raised in this step (a 500, a network drop, an unreadable re-GET): RECOVERY - the parquet is restored from the bytes backed up in 3, put_if against the ETag this tool's own
-     PUT returned, and the run STOPS (exit 3). If the restore is refused as well, it stops LOUDLY (exit 3): the
-     parquet holds the re-key while _labels.json does not - restore by hand from the _backup/ key.
+     PUT returned, and the run STOPS (exit 3). If the restore is refused as well, it stops LOUDLY (exit 3), saying
+     what the parquet and this table's _labels.json entry hold - restore by hand from the _backup/ keys.
+     A failed labels PUT may still have COMMITTED (a timeout after the commit - review 3b, C1). So after the parquet
+     restore the tool re-reads _labels.json and, if this table's entry is not the backed-up one, puts the backed-up
+     entry back (put_if on the ETag it read, other entries kept). It says "the store is as before" ONLY when a
+     read-back shows the parquet is the measured bytes AND the entry is the backed-up one; otherwise it STOPS naming
+     both backup keys and the by-hand step (not --restore, which refuses once the parquet is not this run's write).
      _rotation.json and _withdrawn.json are never touched;
   7. read-backs: the parquet's md5 equals the ETag the PUT returned; ALL rows outside the target table are the same
      multiset (count + sha256) as before; the table's rows are exactly the release's rows; 0 duplicates; one key
@@ -73,7 +78,9 @@ first PUT with result "IN FLIGHT" and the two backup keys. Then:
      It runs the gate, reads the parquet and refuses unless the file is EXACTLY this run's write (the table's rows
      hash to the receipt's release_rows_sha256 AND every other row to its other_rows_sha256 - so no other writer has
      written since). Then it puts the _backup/hagstofa_rekey/<stamp>/<db>.parquet bytes back with put_if, and sets
-     this table's _labels.json entry back to the backed-up one (put_if, the other entries kept).
+     this table's _labels.json entry back to the backed-up one (put_if, the other entries kept). Both are proved by
+     a read-back (C1); if the entry cannot be proved it stops (exit 3) with the by-hand step, NOT "run --restore
+     again" - a second --restore refuses, because the parquet is no longer this run's write.
   2. If it refuses because another writer wrote since: do NOT restore. Run a dry run and read it: the table is either
      the release (re-run --apply to write the labels entry) or mixed again (a new dry run, a new owner's yes).
 
@@ -628,6 +635,73 @@ def write_labels(store, key: str, etag: str, labels_all: dict, prefix: str, new_
     return (new, d2) if new is not None else (None, None)
 
 
+def _holds(store, key: str, body: bytes) -> bool:
+    """True only when a read of `key` returns exactly `body`. A read error is "not proved", never "yes"."""
+    try:
+        cur, _e = store.read(key)
+    except Exception:                                                  # noqa: BLE001 - unproved is not restored
+        return False
+    return cur == body
+
+
+def put_labels_entry_back(store, key: str, prefix: str, entry, log: list) -> bool:
+    """After a restore (review 3b, C1): make this table's _labels.json entry the backed-up `entry` again (None = the
+    backup had no entry) and PROVE it by a read-back. A labels PUT can commit while the client sees an error (a
+    timeout after the commit), so "the PUT failed" never means "_labels.json is unchanged". Each attempt reads the
+    file, stops if the entry already matches, else merges ONLY this entry onto what it read and PUTs it conditional
+    on that read's ETag; at most two PUTs, and the answer always comes from a final read. Every step goes to `log`."""
+    for attempt in range(3):
+        try:
+            cur, cur_etag = store.read(key)
+            d = json.loads(cur.decode("utf-8")) if cur else {}
+        except Exception as e:                                         # noqa: BLE001 - reported, never hidden
+            log.append({"step": "read", "error": f"{type(e).__name__}: {str(e)[:200]}"})
+            return False
+        if not isinstance(d, dict):
+            log.append({"step": "read", "error": "not a JSON object"})
+            return False
+        if d.get(prefix) == entry and (entry is not None or prefix not in d):
+            log.append({"step": "read", "etag": cur_etag, "entry_is_the_backup": True})
+            return True
+        log.append({"step": "read", "etag": cur_etag, "entry_is_the_backup": False})
+        if attempt == 2 or cur_etag is None:
+            return False
+        if entry is None:
+            d.pop(prefix, None)
+        else:
+            d[prefix] = entry
+        try:
+            new, err = store.put_if(key, json.dumps(d, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+                                    cur_etag), None
+        except Exception as e:                                         # noqa: BLE001 - the next read decides
+            new, err = None, f"{type(e).__name__}: {str(e)[:200]}"
+        log.append({"step": "put", "if_match": cur_etag, "result": new, "error": err})
+    return False
+
+
+def _labels_entry_now(store, key: str, prefix: str, work: dict) -> str:
+    """What this table's _labels.json entry holds now, read (for a STOP message that must not guess)."""
+    cur, _e = store.read(key)
+    d = json.loads(cur.decode("utf-8")) if cur else {}
+    if prefix not in d:
+        return "absent"
+    if d[prefix] == work["new_labels"]:
+        return "the release's NEW map"
+    if d[prefix] == work["labels_all"].get(prefix):
+        return "the measured OLD map"
+    return "neither the old nor the new map"
+
+
+def manual_labels_step(rec: dict, keys: dict, prefix: str) -> str:
+    """The by-hand step when the tool cannot prove the labels entry is back (C1). --restore cannot do it once the
+    parquet is no longer this run's write, so the text never sends the operator there."""
+    return (f"by hand: read the entry {prefix!r} from {rec['backup_labels_key']} (absent there = remove it), put it "
+            f"into {keys['labels']} in place of the current entry for {prefix!r}, keep every other table's entry, "
+            f"PUT with If-Match on the ETag you read, then read it back. The parquet backup is "
+            f"{rec['backup_parquet_key']}. Do NOT run --restore again: it refuses once the parquet is not this run's "
+            f"write")
+
+
 def read_back(store, keys: dict, prefix: str, work: dict, put_etag: str, labels_written: dict) -> list[str]:
     bad = []
     body, etag = store.read(keys["parquet"])
@@ -804,16 +878,33 @@ def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
                 restore_error = None
             except Exception as e:                                     # noqa: BLE001 - reported, never hidden
                 restored, restore_error = None, f"{type(e).__name__}: {str(e)[:200]}"
-            rec["recovery"] = {"parquet_restored_etag": restored, "error": restore_error, "at": _utc()}
+            # C1: "as before" only from a read-back of BOTH objects. The labels PUT may have committed although the
+            # client saw an error, so the backed-up entry is put back (conditionally) when the file differs from it.
+            pq_back = _holds(store, keys["parquet"], pq_body)
+            lab_log: list = []
+            lab_back = (put_labels_entry_back(store, keys["labels"], prefix, work["labels_all"].get(prefix), lab_log)
+                        if pq_back else None)          # parquet still re-keyed: leave the labels as they are
+            rec["recovery"] = {"parquet_restored_etag": restored, "error": restore_error, "at": _utc(),
+                               "parquet_read_back_is_the_measured_bytes": pq_back,
+                               "labels_entry_read_back_is_the_backup": lab_back, "labels_steps": lab_log}
             cause = lab_error or "two conditional PUTs refused"
-            if restored is None:
+            if not pq_back:
+                try:
+                    lab_now = _labels_entry_now(store, keys["labels"], prefix, work)
+                except Exception as e:                                 # noqa: BLE001 - reported, never hidden
+                    lab_now = f"unreadable ({type(e).__name__})"
                 rec["result"] = (f"STOP: _labels.json could not be written ({cause}) and the parquet could NOT be "
-                                 f"restored ({restore_error or 'another writer'}). The parquet holds the re-key, "
-                                 f"_labels.json the old map. Restore by hand from {rec['backup_parquet']} (--restore "
-                                 f"{rp})")
-            else:
+                                 f"restored ({restore_error or 'another writer'}). The parquet is not the measured "
+                                 f"bytes; this table's _labels.json entry is {lab_now}. Restore by hand from "
+                                 f"{rec['backup_parquet_key']} and {rec['backup_labels_key']} (--restore {rp})")
+            elif lab_back:
                 rec["result"] = (f"STOP: _labels.json could not be written ({cause}); the parquet was restored from "
-                                 f"the measured bytes - the store is as before")
+                                 f"the measured bytes and this table's _labels.json entry is the backed-up one (both "
+                                 f"read back) - the store is as before")
+            else:
+                rec["result"] = (f"STOP: _labels.json could not be written ({cause}); the parquet was restored (read "
+                                 f"back) but this table's _labels.json entry could NOT be proved to be the backed-up "
+                                 f"one. " + manual_labels_step(rec, keys, prefix))
             _say(f"{table}: {rec['result']}")
             _write_json(rp, rec)
             _AFTER_WRITE.clear()
@@ -884,25 +975,28 @@ def restore(a, store) -> int:
         if blab is None:
             _say(f"REFUSED: backup {rec['backup_labels_key']} is absent")
             return REFUSED
-        if store.put_if(keys["parquet"], old, etag) is None:
-            _say("REFUSED: the parquet changed during the restore; nothing was written")
-            return REFUSED
-        _say(f"RESTORED {keys['parquet']} from {rec['backup_parquet_key']}")
-        entry = json.loads(blab.decode("utf-8")).get(prefix)
-        cur, cur_etag = store.read(keys["labels"])
-        d = json.loads(cur.decode("utf-8")) if cur else {}
-        if d.get(prefix) == entry:
-            _say("_labels.json already holds the backed-up entry for this table")
-            return OK
-        if entry is None:
-            d.pop(prefix, None)
-        else:
-            d[prefix] = entry
-        if store.put_if(keys["labels"], json.dumps(d, sort_keys=True, ensure_ascii=False).encode("utf-8"),
-                        cur_etag) is None:
-            _say("DEFECT: the parquet is restored but _labels.json changed during the restore - run --restore again")
+        try:
+            put, put_err = store.put_if(keys["parquet"], old, etag), None
+        except Exception as e:                                         # noqa: BLE001 - the read-back decides
+            put, put_err = None, f"{type(e).__name__}: {str(e)[:200]}"
+        if not _holds(store, keys["parquet"], old):
+            if put is None and put_err is None:
+                _say("REFUSED: the parquet changed during the restore; nothing was written")
+                return REFUSED
+            _say(f"DEFECT: the parquet PUT answered {put_err or put} but a read-back does not show the backed-up "
+                 f"bytes. _labels.json was not touched. Backups: {rec['backup_parquet_key']} and "
+                 f"{rec['backup_labels_key']}. Run a dry run and read the store before anything else")
             return DEFECT
-        _say("RESTORED this table's _labels.json entry from the backup (other entries kept)")
+        _say(f"RESTORED {keys['parquet']} from {rec['backup_parquet_key']} (read back)")
+        # C1: the entry is proved by a read-back, whatever the PUT answered
+        entry = json.loads(blab.decode("utf-8")).get(prefix)
+        steps: list = []
+        if not put_labels_entry_back(store, keys["labels"], prefix, entry, steps):
+            _say(f"DEFECT: the parquet is restored (read back) but this table's _labels.json entry could NOT be proved "
+                 f"to be the backed-up one (steps: {steps}). " + manual_labels_step(rec, keys, prefix))
+            return DEFECT
+        _say("this table's _labels.json entry is the backed-up one (read back; other entries kept) - the store is "
+             "as before")
     return OK
 
 
