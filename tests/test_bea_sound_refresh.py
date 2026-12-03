@@ -51,6 +51,9 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(bea.config, "source_dir", lambda s: str(tmp_path))
     monkeypatch.setattr(bea, "api_key", lambda name: "test-key-not-real")
     monkeypatch.setattr(ig, "load_manifest", lambda: {"param_values": {}})
+    # BEA's live table list: "cannot tell" by default, so no test reaches the network and the
+    # empty-answer rule stays exactly as it was; the unlisted-table tests set their own list.
+    monkeypatch.setattr(bea, "_live_tables", lambda ig_, ds, cache: None)
     y = THIS_YEAR - 1
     # a NIPA table with an EXACT duplicate row (the review measured 54 such files)
     _write(str(tmp_path / "NIPA" / "T10101.parquet"),
@@ -148,6 +151,74 @@ def test_an_empty_answer_for_a_window_inside_the_data_is_a_failure(store, monkey
     res = bea.update(None, None)
     assert res.status == "partial" and "0 rows" in (res.error or "")
     assert "NIPA/T10101.parquet" in bea.RotationCycle(str(d), ["NIPA/T10101.parquet"]).unvisited()
+
+
+def test_an_empty_answer_for_a_table_BEA_no_longer_lists_is_a_named_skip(store, monkeypatch, capsys):
+    """NIPA T20900 (2026-12-03): BEA answers 201 'not currently available' for every frequency and
+    its live TableName list does not name the table. That is not a transient failure to retry for
+    ever: skipped, stored rows kept, named in the log, and the group is not left owed."""
+    d, calls, y = store
+    monkeypatch.setattr(ig, "fetch_table_freq", lambda *a, **k: ([], [], []))
+    monkeypatch.setattr(bea, "_live_tables",
+                        lambda ig_, ds, cache: {f"T{i:05d}" for i in range(60)} if ds == "NIPA" else None)
+    before = _rows(str(d / "NIPA" / "T10101.parquet"))
+    res = bea.update(None, None)
+    assert "0 rows" not in (res.error or "")
+    assert "T10101" not in (res.error or "")
+    assert _rows(str(d / "NIPA" / "T10101.parquet")) == before
+    # every other group refreshed cleanly, so the pass completes its cycle and is NOT partial
+    # (before the fix this exact pass was partial with "0 rows ... although the store holds")
+    assert res.status != "partial", (res.status, res.error)
+    assert "no longer names" in capsys.readouterr().out
+
+
+def test_an_empty_answer_for_a_table_BEA_still_lists_stays_a_failure(store, monkeypatch):
+    """Negative control: the table IS on BEA's live list -> the empty answer is still a failure."""
+    d, calls, y = store
+    monkeypatch.setattr(ig, "fetch_table_freq", lambda *a, **k: ([], [], []))
+    monkeypatch.setattr(bea, "_live_tables",
+                        lambda ig_, ds, cache: {"T10101"} | {f"T{i:05d}" for i in range(60)})
+    res = bea.update(None, None)
+    assert res.status == "partial" and "0 rows" in (res.error or "")
+
+
+def test_a_short_or_unreadable_live_list_is_not_believed():
+    """Fail closed: a list under _LIVE_LIST_MIN, or a call that fails, answers None (cannot tell)."""
+    class _R:
+        status_code = 200
+
+        def __init__(self, n):
+            self.n = n
+
+        def json(self):
+            return {"BEAAPI": {"Results": {"ParamValue": [{"Key": f"T{i}"} for i in range(self.n)]}}}
+
+    class _S:
+        def __init__(self, n):
+            self.n = n
+
+        def get(self, *a, **k):
+            if self.n is None:
+                raise OSError("down")
+            return _R(self.n)
+
+    class _IG:
+        API, KEY = "u", "k"
+        _keys = staticmethod(ig._keys)
+
+        def __init__(self, n):
+            self.n = n
+
+        def _rate_limit_acquire(self):
+            pass
+
+        def _session(self):
+            return _S(self.n)
+
+    assert bea._live_tables(_IG(10), "NIPA", {}) is None
+    assert bea._live_tables(_IG(None), "NIPA", {}) is None
+    assert len(bea._live_tables(_IG(60), "NIPA", {})) == 60
+    assert bea._unlisted(_IG(60), "Regional/CAGDP2.parquet", {}) is False   # not a table dataset
 
 
 def test_a_strict_call_failure_keeps_the_group_owed(store, monkeypatch):
