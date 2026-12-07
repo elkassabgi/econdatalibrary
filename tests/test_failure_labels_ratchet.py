@@ -53,7 +53,9 @@ METHODS = {"transient_unit", "structural_unit"}
 # 23 -> 22: dst names the subject whose merge was refused (same branch, review R1297).
 # 22 -> 20: pip names the poverty line and the reason for a transient or structural sub-unit
 # (fix/pip-transient-label; six runs had read "1/2 sub-unit(s) transient-failed" with no name).
-BUDGET = 20
+# 20 -> 19: 2026-12-07, frankfurter names the date window and the reason of a transient range request
+# (fix/frankfurter-no-fetch-no-debt; the run of 2026-12-07 read "1/1 sub-unit(s) transient-failed" with no cause).
+BUDGET = 19
 
 
 class _Counter(ast.NodeVisitor):

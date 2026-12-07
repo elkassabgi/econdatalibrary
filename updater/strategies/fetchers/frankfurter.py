@@ -98,8 +98,10 @@ def update(unit, since) -> Result:
         url = f"{API}/{cursor.isoformat()}..{chunk_end.isoformat()}"
         try:
             payload = _get_json(session, url)
-        except TransientError:
-            tally.transient_unit()
+        except TransientError as e:
+            # name the window and keep the reason (HTTP status, timeout, non-JSON body): a bare
+            # count left the 2026-12-07 failure with no recorded cause
+            tally.transient_unit(f"{cursor.isoformat()}..{chunk_end.isoformat()}: {e}")
             cursor = chunk_end + dt.timedelta(days=1)
             time.sleep(0.5)
             continue
@@ -137,7 +139,13 @@ def update(unit, since) -> Result:
 
     last_db = last.isoformat() if last else None
     if not keys:
-        return finalize(tally, blob.row_count(path), last_db, source=SOURCE)
+        # No row was fetched, so this pass does not call merge_and_write and the store file is not
+        # written. Say so: merged_rows=0 tells the orchestrator that this pass merged nothing. Without
+        # it a transient failure here reads as "merged, series unknown" and books a full_rederive_owed
+        # row that only a desktop campaign clears (daily run of 2026-12-07). The status is unchanged:
+        # a transient failure still ends `partial`. The path below that does merge reports a cursor
+        # for every currency it fetched, so that pass derives its own CSVs.
+        return finalize(tally, blob.row_count(path), last_db, source=SOURCE, merged_rows=0)
 
     new_table = pa.table({
         "series_key": pa.array(keys, pa.string()),
