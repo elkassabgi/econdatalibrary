@@ -255,17 +255,21 @@ def _env(**kw):
 OLD = row(5, "2026-11-11T09:00:00Z", title="cron 0 3 * * *")
 
 
-def _decide(env, rows, jobs=None, reads=None, old=True):
+def _decide(env, rows, jobs=None, reads=None, old=True, sleeps=None, calls=None):
+    """sleeps / calls: lists that collect every pause the guard takes and every listing read it makes."""
     seq = list(reads) if reads is not None else None
 
     def lister(_wf):
+        if calls is not None:
+            calls.append(1)
         if seq is not None:
             got = seq.pop(0) if seq else []
             if isinstance(got, Exception):
                 raise got
             return got + ([OLD] if old and got else [])
         return list(rows) + ([OLD] if old else [])
-    return sc.decide(env, lister, (lambda _r: jobs) if not callable(jobs) else jobs, sleep=lambda _s: None)
+    return sc.decide(env, lister, (lambda _r: jobs) if not callable(jobs) else jobs,
+                     sleep=(lambda _s: None) if sleeps is None else sleeps.append)
 
 
 OWN_CRON = row(100, "2026-11-12T09:30:00Z", title="cron 0 3 * * *")
@@ -366,6 +370,108 @@ def test_guard_env_wiring_in_both_workflows():
 def test_guard_rereads_until_own_run_is_listed():
     real, _ = _decide(_env(), None, PULLED, reads=[[], [DISP], [OWN_CRON, DISP]])
     assert real is False
+
+
+# The run-name race (run 48055296698, 2026-12-08): GitHub lists a new run under the workflow's name and applies
+# `run-name:` a little later. The guard read its own run 10 s after it was created, saw 'updater-heavy', and
+# failed closed; the slot then waited hours for its late cron.
+SLOT_ENV = dict(SLOT_EVENT="workflow_dispatch", SLOT_INPUT="heavy-03Z-2026-11-12", SLOT_SCHEDULE="")
+OWN_DISP = row(100, "2026-11-12T03:00:47Z", event="workflow_dispatch", title="slot heavy-03Z-2026-11-12",
+               status="in_progress", conclusion="")
+BARE = "updater-heavy"                       # the title GitHub shows before run-name is applied
+
+
+def _bare(r):
+    return dict(r, displayTitle=BARE)
+
+
+@pytest.mark.parametrize("env,own,earlier,want", [
+    (SLOT_ENV, OWN_DISP, [], True),          # a slot dispatch, nothing earlier: real
+    (SLOT_ENV, OWN_DISP, [DISP], False),     # a second slot dispatch of a settled slot: no-op
+    ({}, OWN_CRON, [], True),                # the cron's own run, no dispatch before it: real
+    ({}, OWN_CRON, [DISP], False),           # the late cron of a settled slot: no-op
+])
+def test_guard_rereads_while_its_own_title_names_no_slot(env, own, earlier, want):
+    # bare title on read 1, the run's own title on read 2 -> the normal decision, after ONE pause
+    sleeps, calls = [], []
+    real, why = _decide(_env(**env), None, PULLED, sleeps=sleeps, calls=calls,
+                        reads=[[_bare(own)] + earlier, [own] + earlier])
+    assert real is want and "heavy-03Z-2026-11-12" in why
+    assert sleeps == [sc.READ_PAUSE_S] and len(calls) == 2
+    # the title may come on the LAST read of the budget, and not one read later
+    n = sc.TITLE_READS
+    assert _decide(_env(**env), None, PULLED, reads=[[_bare(own)] + earlier] * (n - 1) + [[own] + earlier])[0] is want
+    with pytest.raises(sc.FailClosed, match="names no slot"):
+        _decide(_env(**env), None, PULLED, reads=[[_bare(own)] + earlier] * n + [[own] + earlier])
+
+
+def test_guard_decides_from_the_read_that_titled_its_run():
+    # the earlier-run scan uses the rows of the read that carries the title, never the rows of an untitled read
+    assert _decide(_env(), None, PULLED, reads=[[_bare(OWN_CRON)], [OWN_CRON, DISP]])[0] is False
+    assert _decide(_env(), None, PULLED, reads=[[_bare(OWN_CRON), DISP], [OWN_CRON]])[0] is True
+
+
+@pytest.mark.parametrize("env,own", [(SLOT_ENV, OWN_DISP), ({}, OWN_CRON)])
+def test_guard_title_that_never_names_a_slot_fails_closed_after_its_budget(env, own):
+    # the budget is bounded and spent in full: 6 reads, 5 pauses of 10 s, then closed; the text gives the lag data
+    sleeps, calls = [], []
+    with pytest.raises(sc.FailClosed, match=r"own title 'updater-heavy' names no slot after 6 reads"):
+        _decide(_env(**env), [_bare(own), DISP], PULLED, sleeps=sleeps, calls=calls)
+    assert len(calls) == sc.TITLE_READS == 6 and sleeps == [10.0] * 5
+    # worst case with gh's 60 s timeout on every read: well under the guard job's 600 s
+    assert 60 * len(calls) + sum(sleeps) <= 450
+
+
+@pytest.mark.parametrize("case", ["later_reads_raise", "last_read_raises", "last_read_lacks_own",
+                                  "last_read_only_own"])
+def test_guard_untitled_then_unreadable_fails_closed(case):
+    """After a read that held this run untitled, no later doubt may end in a decision (review C1)."""
+    first = [_bare(OWN_CRON), DISP, OLD]
+    n = sc.TITLE_READS
+    reads, match = {
+        "later_reads_raise": ([first] + [RuntimeError("gh 502")] * 9, "names no slot after 6 reads.*gh 502"),
+        "last_read_raises": ([first] * (n - 1) + [RuntimeError("gh 502"), [OWN_CRON, DISP, OLD]],
+                             "names no slot after 6 reads.*gh 502"),
+        "last_read_lacks_own": ([first] * (n - 1) + [[DISP, OLD]] * 9, "not in the listing after 6 reads"),
+        # titled at last, but the listing does not reach back past the slot's cron: the reach test still runs
+        "last_read_only_own": ([first, [OWN_CRON]], "holds no run created before the slot's cron"),
+    }[case]
+    calls = []
+    with pytest.raises(sc.FailClosed, match=match):
+        _decide(_env(), None, PULLED, reads=reads, old=False, calls=calls)
+    assert len(calls) == (2 if case == "last_read_only_own" else n)
+
+
+def test_guard_title_wait_does_not_change_the_other_budgets():
+    # (c) a titled run is decided on the first read, with no pause
+    sleeps, calls = [], []
+    assert _decide(_env(), [OWN_CRON, DISP], PULLED, sleeps=sleeps, calls=calls)[0] is False
+    assert sleeps == [] and len(calls) == 1
+    # a run that is never listed keeps the LISTING_READS budget (the longer title budget is not lent to it)
+    for reads in ([[DISP]] * 9, [[]] * 9, [RuntimeError("gh 502")] * 9):
+        sleeps, calls = [], []
+        with pytest.raises(sc.FailClosed, match="not in the listing"):
+            _decide(_env(), None, PULLED, reads=reads, sleeps=sleeps, calls=calls)
+        assert len(calls) == sc.LISTING_READS and sleeps == [sc.READ_PAUSE_S] * (sc.LISTING_READS - 1)
+    # a failed read between an untitled read and the titled one is one read of the same budget
+    real, _ = _decide(_env(), None, PULLED,
+                      reads=[[dict(OWN_CRON, displayTitle=BARE), DISP], RuntimeError("gh 502"), [OWN_CRON, DISP]])
+    assert real is False
+    # a run listed untitled and then gone from the listing fails closed inside the title budget
+    sleeps, calls = [], []
+    with pytest.raises(sc.FailClosed, match="not in the listing"):
+        _decide(_env(), None, PULLED, reads=[[dict(OWN_CRON, displayTitle=BARE), DISP]] + [[DISP]] * 9,
+                sleeps=sleeps, calls=calls)
+    assert len(calls) == sc.TITLE_READS
+    # a title that names a slot is never waited on, whatever slot it names (what the guard then decides for a
+    # title that disagrees with SLOT_INPUT is not pinned here: a follow-up may refuse it)
+    sleeps, calls = [], []
+    other = dict(OWN_DISP, displayTitle="slot heavy-12Z-2026-11-12")
+    try:
+        _decide(_env(**SLOT_ENV), [other], PULLED, sleeps=sleeps, calls=calls)
+    except sc.FailClosed:
+        pass
+    assert sleeps == [] and len(calls) == 1
 
 
 def test_guard_dispatch_without_slot_is_real_without_reading():

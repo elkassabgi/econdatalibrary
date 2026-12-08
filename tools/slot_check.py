@@ -17,7 +17,10 @@ Exit 1 (and no `real` output) = fail closed.
                                                    title, so it must not be treated as the slot's run)
     a slot dispatch or a scheduled run          -> list this workflow's runs (up to LISTING_READS reads) until THIS
                                                    run is in the listing (the positive control: an empty or stale
-                                                   listing is never read as "no earlier run", R1660); then every
+                                                   listing is never read as "no earlier run", R1660) and its title
+                                                   names a slot (up to TITLE_READS reads: GitHub applies `run-name:`
+                                                   a little after it lists the run; the title stays the only
+                                                   source of the slot, and no title = fail closed); then every
                                                    EARLIER run of the same slot (by databaseId) must be completed
                                                    (workflow-level concurrency: an earlier one cannot still be
                                                    running while this one holds the group - if one is, the listing
@@ -39,7 +42,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_writer_gate as g  # noqa: E402
 
 LISTING_LIMIT = 100          # >= 50 (AR-470 H3); a slot's runs are all created within one day of its cron
-LISTING_READS = 3
+LISTING_READS = 3            # reads while this run is not in the listing, or the read fails
+TITLE_READS = 6              # reads while this run is listed under a title that names no slot (run-name not applied
+                             # yet): 5 pauses = 50 s, 30 s more than LISTING_READS; then fail closed
 READ_PAUSE_S = 10.0
 FIELDS = "databaseId,displayTitle,createdAt,status,conclusion,event"
 
@@ -95,24 +100,40 @@ def decide(env: dict, list_runs=gh_list, fetch_jobs=g._gh_jobs, sleep=time.sleep
     except ValueError:
         raise FailClosed("GITHUB_RUN_ID is not a number") from None
 
-    rows, own, last_err = [], None, ""
-    for i in range(LISTING_READS):
-        if i:
+    # THE LISTING IS READ AGAIN WHILE IT CANNOT ANSWER, in two cases with one budget each:
+    #   - this run is not in it (or the read failed): up to LISTING_READS reads in all;
+    #   - this run is in it but its title names no slot: up to TITLE_READS reads in all. GitHub lists a new run
+    #     under the workflow's name first and applies `run-name:` a little later (run 48055296698, 2026-12-08: read
+    #     10 s after the run was created, the title was still 'updater-heavy'). Only a title that names NO slot is
+    #     read again; a title that names a slot is never read again, whatever it says.
+    # After the budget every doubt fails closed, as before. The slot still comes from the title alone (never from
+    # SLOT_INPUT / SLOT_SCHEDULE: the gate and the dispatcher credit a run by its title). `rows`, `own` and `me`
+    # leave the loop together, from the ONE read that titled this run; the reach test and the earlier-run scan
+    # below run on those rows (R1663, R1866).
+    rows, own, me, last_err, untitled, reads = [], None, None, "", False, 0
+    while True:
+        if reads:
             sleep(READ_PAUSE_S)
+        reads += 1
         try:
             rows = list(list_runs(wf))          # a failed read is retried inside the same budget (F1)
         except Exception as e:  # noqa: BLE001
             rows, last_err = [], f"{type(e).__name__}: {str(e)[:160]}"
-            continue
-        own = next((r for r in rows if r.get("databaseId") == own_id), None)
-        if own is not None:
+        else:
+            own = next((r for r in rows if r.get("databaseId") == own_id), None)
+            me = g.run_slot(wf, own) if own is not None else None
+            if me is not None:
+                break
+            untitled = untitled or own is not None
+        if reads >= (TITLE_READS if untitled else LISTING_READS):
             break
+    err = "; last error " + last_err if last_err else ""
     if own is None:
-        raise FailClosed(f"run {own_id} is not in the listing after {LISTING_READS} reads (R1660: an empty or "
-                         f"stale listing is not 'no earlier run'){'; last error ' + last_err if last_err else ''}")
-    me = g.run_slot(wf, own)
+        raise FailClosed(f"run {own_id} is not in the listing after {reads} reads (R1660: an empty or "
+                         f"stale listing is not 'no earlier run'){err}")
     if me is None:
-        raise FailClosed(f"this run's own title {own.get('displayTitle')!r} names no slot (run-name not applied?)")
+        raise FailClosed(f"this run's own title {own.get('displayTitle')!r} names no slot after {reads} reads "
+                         f"(run-name not applied?){err}")
     cron = me[0]
     # THE LISTING MUST REACH BACK PAST THE SLOT'S CRON, AT ANY LENGTH (review AR-470 round 2, F1). Every run of a
     # slot is created at or after its cron, so a listing that holds a run created BEFORE the cron holds every
