@@ -48,11 +48,11 @@
 
 **Why this strategy** (registry `strategy_reason`):
 
-> One API body carries the whole dataset and annual editions restate history in place, so the honest change signal is a content hash of the body (the endpoint exposes no reliable HTTP validators) and the correct write is a full snapshot overwrite with a never-shrink guard.
+> One workbook carries the whole dataset and annual editions restate history in place, so the honest change signal is a content hash of the workbook (the static site's Last-Modified is its build time, not a data signal) and the correct write is a full snapshot overwrite with never-shrink, key-containment and bounded-withdrawal guards.
 
 **Adapter contract** (registry `adapter`):
 
-- `vintage_signal`: sha1 of GET https://efotw.org/api/v1/ftw_get_all_data — moves only when Fraser revises the published dataset.
+- `vintage_signal`: workbook URL discovered from https://efotw.org/dataset/ plus the sha1 of the workbook body — moves when Fraser publishes a new edition or revises the published file.
 
 **Fetcher module**: [`updater/strategies/fetchers/efw.py`](../../updater/strategies/fetchers/efw.py)
 
@@ -64,18 +64,50 @@ S1 fetcher — Economic Freedom of the World (Fraser Institute; annual, 165 juri
 PERMISSION: written grant on file (DATABASE_LICENSES_VERBATIM.md, 2026-08-10): NC
 re-host, attribution, link-back to efotw.org, ANNUAL refresh cadence. This fetcher
 honours that cadence: registry polls irregular/annual, and each poll touches only
-the one published API the dataset page itself loads.
+the publisher's own dataset page and the ONE workbook that page publishes.
+
+SOURCE (changed 2026-12-09). efotw.org was rebuilt on 2026-12-07 as static pages and
+the JSON API this fetcher read (https://efotw.org/api/v1/ftw_get_all_data) now answers
+404 with an HTML "Page not found" page - econ daily run 48240498885 gated efw, and the
+digest called that 404 "returned 200 but parsed 0 rows" because the structural call
+carried no label. The site publishes the data as one workbook, linked from
+https://efotw.org/dataset/ (schema.org Dataset JSON-LD, distribution[].contentUrl;
+2026 edition EFW_2026_For_Researchers.xlsx). The workbook URL carries the edition year,
+so it is DISCOVERED from the dataset page each run; ingest_efw.FALLBACK_XLSX_URL is used
+only when the page answers but lists none. Parsing and the column map live in
+jobs/ingest_efw.py (build_table_xlsx; only the "EFW Ratings" sheet is read).
 
 Store: clean_full/efw/efw.parquet [series_key, obs_date, value], series_key
-"<ISO3>:<measure>" (13 measures/jurisdiction), obs_date Dec-31. Built by
-jobs/ingest_efw.py (probe-verified endpoint, 58,486 obs / 2,145 series, 1970..2023).
+"<ISO3>:<measure>" (13 measures/jurisdiction), obs_date Dec-31 - the SAME keys and grain
+as the API era (2,145 series). API-era store: 58,486 obs, 1970..2023. 2026 workbook:
+61,888 obs, 1970..2024. Values are stored as published, UNROUNDED: the API gave the area
+scores at 2 dp, the workbook full floats.
 
-VINTAGE: the endpoint serves the ENTIRE dataset as one JSON body with no useful
-HTTP validators to rely on, so the vintage is a content hash of the body. The GET
-is 2.8 MB — cheap at the registry's cadence — and a hash only moves when Fraser
-actually revises data, which is exactly the bulk_snapshot_if_changed contract.
-OVERWRITE, NOT MERGE: annual editions restate history in place (same reason as
-fed_board's overwrite note); never-shrink is enforced by comparing row counts.
+VINTAGE: "<workbook url>#sha1:<body hash>", computed from the bytes update() parses (the
+probe's download is reused by update() in the same process). This module does not set
+STAMP_PROBE, so the orchestrator stores finalize()'s "date-tail" placeholder and the unit
+is fetched at every due tick (base.py, R1154) - that is why the runbook shows "date-tail".
+
+OVERWRITE, NOT MERGE: annual editions restate history in place (the 2026 edition revised
+most of the 58,459 (key, date) points both editions hold - see the PR), so the store is
+replaced by the newest edition; merging two editions would splice two vintages into one
+series. Guards before the write, each a STRUCTURAL break that keeps the stored data:
+  * never-shrink: no fewer rows than the store;
+  * key containment: EVERY stored series_key is in the new snapshot (no id disappears);
+  * newest year >= the stored newest year;
+  * (key, date) points the publisher withdrew: at most DROP_FLOOR of the stored points.
+    Some are expected - the 2026 edition withdrew 27 (IRQ 2000-2002, KGZ 2000, SRB
+    2000-2001 on index/rank/quartile/area1/area1_rank). They are dropped deliberately and
+    NAMED in the run note, never silently.
+The write goes through blob.write_table_atomic: the old raw pq.write_table wrote only the
+runner's scratch copy, so under AQUEDUCT_BACKEND=r2 the store object was never published
+(the 2026-10 footer_diff lists efw as "local_only").
+
+ERROR CLASSES (every structural call is labelled with its real cause)
+  network error / timeout, HTTP 429 or 5xx (page or workbook)   -> transient (retry)
+  any other non-200 (404, 403, 410 ...), a body that is not an
+  xlsx (an HTML error page), a workbook missing the sheet or a
+  mapped header (0 or >1 matches), 0 rows, any guard above       -> structural (data kept)
 ```
 
 </details>

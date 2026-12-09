@@ -10168,18 +10168,24 @@ sources:
   # run_location: DEFAULT (cloud) on purpose — efotw.org served plain python+UA
   # from this box; if the first CI run 403s (Cloudflare, whr's class), move to
   # run_location: local citing the run id, not preemptively.
+  # SOURCE CHANGED 2026-12-09: efotw.org was rebuilt 2026-12-07 and the JSON API
+  # above answers 404 (daily run 48240498885 gated efw). The fetcher now reads the
+  # one workbook the dataset page https://efotw.org/dataset/ publishes (JSON-LD
+  # contentUrl, e.g. EFW_2026_For_Researchers.xlsx), sheet "EFW Ratings", same 13
+  # measures and keys. Registry text edit only - no source added or removed (R347).
   live: true
   scripts:
   - jobs/ingest_efw.py
   strategy: bulk_snapshot_if_changed
   strategy_reason: >-
-    One API body carries the whole dataset and annual editions restate history
-    in place, so the honest change signal is a content hash of the body (the
-    endpoint exposes no reliable HTTP validators) and the correct write is a
-    full snapshot overwrite with a never-shrink guard.
+    One workbook carries the whole dataset and annual editions restate history
+    in place, so the honest change signal is a content hash of the workbook (the
+    static site's Last-Modified is its build time, not a data signal) and the
+    correct write is a full snapshot overwrite with never-shrink, key-containment
+    and bounded-withdrawal guards.
   cadence: irregular
   # data_cadence: the EFW report is ANNUAL (each autumn); irregular polling just
-  # watches the 2.8 MB body cheaply between editions, honouring the grant's
+  # watches the ~4.4 MB workbook between editions, honouring the grant's
   # annual-refresh scope.
   data_cadence: annual
   refresh_cost: fast
@@ -10187,8 +10193,9 @@ sources:
   review: true
   adapter:
     vintage_signal: >-
-      sha1 of GET https://efotw.org/api/v1/ftw_get_all_data — moves only when
-      Fraser revises the published dataset.
+      workbook URL discovered from https://efotw.org/dataset/ plus the sha1 of
+      the workbook body — moves when Fraser publishes a new edition or revises
+      the published file.
     key_env: none
     confidence: high
 - source_id: whr
