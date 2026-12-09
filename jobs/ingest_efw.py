@@ -79,8 +79,9 @@ import requests
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATASET_PAGE = "https://efotw.org/dataset/"
 # The last workbook URL the dataset page listed (2026-12-09). Used ONLY when the page answers
-# 200 but lists no workbook, so a page re-layout does not stop the source while the file is up.
-# When the next edition renames the file and the page lists it, discovery wins.
+# 200 and lists NO .xlsx at all (a page re-layout), and the run note then says so. When the page
+# lists workbooks but none is a single choice, that is a structural break naming them - never
+# this fallback, which would read last year's edition behind a green run.
 FALLBACK_XLSX_URL = "https://efotw.org/downloads/EFW_2026_For_Researchers.xlsx"
 PUBLISHER_HOST = "efotw.org"
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
@@ -144,13 +145,11 @@ def _edition_year(url: str) -> int:
     return int(m[-1][0] + m[-1][1]) if m else -1
 
 
-def discover_xlsx_url(page_html: str, base: str = DATASET_PAGE) -> str | None:
-    """The workbook URL the dataset page publishes, or None when the page lists none.
+def xlsx_candidates(page_html: str, base: str = DATASET_PAGE) -> list[str]:
+    """Every workbook URL the dataset page lists on the publisher's host, sorted.
 
     Reads the schema.org Dataset JSON-LD first (distribution[].contentUrl), then any
-    .xlsx link on the page. Only files on the publisher's own host count. When the page
-    lists more than one workbook, the newest edition (the largest year in the file name)
-    wins; a tie between distinct files is refused (None), not guessed.
+    .xlsx link on the page. Only https files on efotw.org count.
     """
     found: set[str] = set()
     for block in _LDJSON.findall(page_html or ""):
@@ -174,11 +173,30 @@ def discover_xlsx_url(page_html: str, base: str = DATASET_PAGE) -> str | None:
     found = {u for u in found
              if (urlparse(u).hostname or "").lower() in (PUBLISHER_HOST, "www." + PUBLISHER_HOST)
              and urlparse(u).scheme == "https"}
-    if not found:
+    return sorted(found)
+
+
+def choose_xlsx(candidates) -> str | None:
+    """The one workbook to read from `candidates`, or None when no single choice exists.
+
+    A file whose name says "Researchers" (the research dataset) is preferred over any
+    other workbook; among those, the newest edition (largest year in the file name) wins.
+    A tie between distinct files is refused (None), never guessed - the caller books it
+    as a structural break naming the candidates.
+    """
+    cands = sorted(set(candidates or ()))
+    if not cands:
         return None
-    best = max(_edition_year(u) for u in found)
-    top = sorted(u for u in found if _edition_year(u) == best)
+    pref = [u for u in cands if "researchers" in os.path.basename(urlparse(u).path).casefold()]
+    pool = pref or cands
+    best = max(_edition_year(u) for u in pool)
+    top = [u for u in pool if _edition_year(u) == best]
     return top[0] if len(top) == 1 else None
+
+
+def discover_xlsx_url(page_html: str, base: str = DATASET_PAGE) -> str | None:
+    """The workbook URL the dataset page publishes, or None (none listed, or no single choice)."""
+    return choose_xlsx(xlsx_candidates(page_html, base))
 
 
 def is_xlsx(body: bytes) -> bool:
@@ -296,7 +314,11 @@ def build_table_xlsx(body: bytes):
 def fetch() -> tuple[str, bytes]:
     page = requests.get(DATASET_PAGE, headers=UA, timeout=120)
     page.raise_for_status()
-    url = discover_xlsx_url(page.text) or FALLBACK_XLSX_URL
+    cands = xlsx_candidates(page.text)
+    url = choose_xlsx(cands) if cands else FALLBACK_XLSX_URL
+    if not url:
+        raise LayoutError(f"{DATASET_PAGE} lists {len(cands)} workbooks and none is a single "
+                          f"choice: {cands}")
     r = requests.get(url, headers=UA, timeout=300)
     r.raise_for_status()
     if not is_xlsx(r.content):

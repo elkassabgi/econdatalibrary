@@ -204,8 +204,67 @@ def test_fallback_url_when_the_page_lists_no_workbook(store, monkeypatch):
             return _Resp(200, b"<html>no links</html>")
         return _Resp(200, body)
     monkeypatch.setattr(efw.requests, "get", fake_get)
-    assert efw.update(None, None).status == "ok"
+    res = efw.update(None, None)
+    assert res.status == "ok"
     assert seen[-1] == ing.FALLBACK_XLSX_URL
+    assert "fallback" in res.error and ing.FALLBACK_XLSX_URL in res.error   # said, not silent
+
+
+def test_a_tie_between_listed_workbooks_is_structural_not_the_fallback(store, monkeypatch):
+    seen = []
+    page = ('<a href="https://efotw.org/downloads/EFW_2027_For_Researchers.xlsx">a</a>'
+            '<a href="https://efotw.org/downloads/EFW_2027_Researchers_Panel.xlsx">b</a>')
+
+    def fake_get(url, headers=None, timeout=None):
+        seen.append(url)
+        if url == ing.DATASET_PAGE:
+            return _Resp(200, page.encode())
+        return _Resp(200, make_xlsx())
+    monkeypatch.setattr(efw.requests, "get", fake_get)
+    with pytest.raises(DefinitiveError, match="EFW_2027_Researchers_Panel"):
+        efw.update(None, None)
+    assert seen == [ing.DATASET_PAGE]          # the fallback (last edition) was NOT read
+
+
+def test_researchers_file_is_preferred_before_the_year():
+    page = ('<a href="https://efotw.org/downloads/EFW_2027_Panel.xlsx">p</a>'
+            '<a href="https://efotw.org/downloads/EFW_2027_For_Researchers.xlsx">r</a>')
+    assert ing.discover_xlsx_url(page) == "https://efotw.org/downloads/EFW_2027_For_Researchers.xlsx"
+    assert ing.choose_xlsx(["https://efotw.org/downloads/A_2027.xlsx",
+                            "https://efotw.org/downloads/B_2027.xlsx"]) is None
+
+
+def test_repeated_jurisdiction_year_is_a_layout_error():
+    rows = [_row(2024, "AAA", "Aland", 7.0), _row(2024, "AAA", "Aland", 7.1)]
+    with pytest.raises(ing.LayoutError, match="appears twice"):
+        ing.build_table_xlsx(make_xlsx(rows=rows))
+
+
+def test_absent_store_is_a_first_write_and_says_so(store, monkeypatch):
+    serve(monkeypatch)
+    res = efw.update(None, None)
+    assert res.status == "ok" and "no overwrite guard applied" in res.error and "absent" in res.error
+
+
+def test_unreadable_store_is_transient_and_keeps_the_store(store, monkeypatch):
+    _seed(store, [("AAA:index", dt.date(2000, 12, 31), 1.0)])
+    before = store.read_bytes()
+
+    def boom(*a, **k):
+        raise OSError("footer read failed")
+    monkeypatch.setattr(efw.blob, "read_table", boom)
+    serve(monkeypatch)
+    res = efw.update(None, None)
+    assert res.status == "partial" and "cannot be read" in res.error
+    assert store.read_bytes() == before
+
+
+def test_skipped_cells_are_counted_in_the_note(store, monkeypatch):
+    rows = [_row(2024, "AAA", "Aland", 7.0), _row(2024, "BBB", "Borduria", 5.0)]
+    rows[1][14] = "n.a.x"                       # non-numeric text in a mapped column
+    serve(monkeypatch, workbook=make_xlsx(rows=rows))
+    res = efw.update(None, None)
+    assert res.status == "ok" and "1 workbook cell(s)/row(s) skipped" in res.error
 
 
 def test_html_404_for_the_workbook_is_structural_and_says_404(store, monkeypatch):

@@ -38,15 +38,27 @@ series. Guards before the write, each a STRUCTURAL break that keeps the stored d
     Some are expected - the 2026 edition withdrew 27 (IRQ 2000-2002, KGZ 2000, SRB
     2000-2001 on index/rank/quartile/area1/area1_rank). They are dropped deliberately and
     NAMED in the run note, never silently.
+The guards need a stored snapshot to compare with, so the store is classified EXPLICITLY
+first: ABSENT (blob.exists is False) -> first write, no guard applies, and the note says so;
+PRESENT and readable -> every guard runs; PRESENT but UNREADABLE (exists, but the read
+raises) -> transient, nothing written. blob.row_count is not used for this: it returns 0
+both for an absent object and for a failed footer read, which would skip every guard.
 The write goes through blob.write_table_atomic: the old raw pq.write_table wrote only the
-runner's scratch copy, so under AQUEDUCT_BACKEND=r2 the store object was never published
-(the 2026-10 footer_diff lists efw as "local_only").
+runner's scratch path, so under AQUEDUCT_BACKEND=r2 the object never reached R2 (the
+2026-10 footer_diff lists efw as "local_only"). That is about R2 only; it says nothing
+about the self-hosted store, which held efw (2,145/2,145 in the 2026-09-06 store audit).
+
+DISCOVERY: the page's efotw.org .xlsx links are the candidates. A "Researchers" file is
+preferred, then the newest edition year. No candidate at all -> FALLBACK_XLSX_URL, named in
+the note. Candidates but no single choice (a tie) -> structural, naming the candidates.
 
 ERROR CLASSES (every structural call is labelled with its real cause)
-  network error / timeout, HTTP 429 or 5xx (page or workbook)   -> transient (retry)
+  network error / timeout, HTTP 429 or 5xx (page or workbook),
+  a stored snapshot that exists but cannot be read              -> transient (retry)
   any other non-200 (404, 403, 410 ...), a body that is not an
-  xlsx (an HTML error page), a workbook missing the sheet or a
-  mapped header (0 or >1 matches), 0 rows, any guard above       -> structural (data kept)
+  xlsx (an HTML error page), no single workbook among several,
+  a workbook missing the sheet or a mapped header (0 or >1
+  matches), a repeated (ISO, year) row, 0 rows, any guard above  -> structural (data kept)
 """
 from __future__ import annotations
 
@@ -95,16 +107,25 @@ def _get(url: str, timeout: int):
     return r
 
 
-def _download() -> tuple[str, bytes]:
-    """(workbook url, workbook bytes) or raises _Transient / _Structural."""
+def _download() -> tuple[str, bytes, list]:
+    """(workbook url, workbook bytes, notes) or raises _Transient / _Structural."""
     ing = _ingest()
     page = _get(ing.DATASET_PAGE, timeout=120)
-    url = ing.discover_xlsx_url(page.text) or ing.FALLBACK_XLSX_URL
+    cands = ing.xlsx_candidates(page.text)
+    notes = []
+    if not cands:
+        url = ing.FALLBACK_XLSX_URL
+        notes.append(f"{ing.DATASET_PAGE} lists no efotw.org workbook; read the fallback {url}")
+    else:
+        url = ing.choose_xlsx(cands)
+        if not url:
+            raise _Structural(f"{ing.DATASET_PAGE} lists {len(cands)} workbooks and none is a single "
+                              f"choice (Researchers file, newest year): {cands}")
     r = _get(url, timeout=300)
     if not ing.is_xlsx(r.content):
         raise _Structural(f"{url}: body is not an xlsx (no zip magic; "
                           f"Content-Type {r.headers.get('Content-Type')!r}, {len(r.content)} bytes)")
-    return url, r.content
+    return url, r.content, notes
 
 
 def _token(url: str, body: bytes) -> str:
@@ -114,35 +135,62 @@ def _token(url: str, body: bytes) -> str:
 def current_vintage(unit):
     _PROBED.clear()
     try:
-        url, body = _download()
+        dl = _download()
     except (_Transient, _Structural):
         return None                   # undeterminable -> update() runs and names the cause
-    _PROBED["dl"] = (url, body)
-    return _token(url, body)
+    _PROBED["dl"] = dl
+    return _token(dl[0], dl[1])
+
+
+def _with_notes(res: Result, notes: list) -> Result:
+    if notes:
+        res.error = "; ".join([res.error] + notes if res.error else notes)
+    return res
 
 
 def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "efw.parquet")
-    before = blob.row_count(path)
     tally = Tally()
 
+    # The stored snapshot, classified EXPLICITLY (not via blob.row_count, which reads 0 for an
+    # absent object AND for a failed footer read - the latter would skip every guard).
     try:
-        url, body = _PROBED.pop("dl", None) or _download()
+        present = blob.exists(path)
+    except Exception as e:                                      # noqa: BLE001 - store probe failed
+        tally.transient_unit(f"{path}: store existence check failed: {type(e).__name__}: {e}")
+        return finalize(tally, None, None, source=SOURCE)
+    old = None
+    if present:
+        try:
+            old = blob.read_table(path, columns=["series_key", "obs_date", "value"])
+        except Exception as e:                                  # noqa: BLE001 - UNREADABLE, keep it
+            tally.transient_unit(f"{path}: stored snapshot exists but cannot be read "
+                                 f"({type(e).__name__}: {e}); nothing written")
+            return finalize(tally, None, None, source=SOURCE)
+    before = old.num_rows if old is not None else 0
+
+    try:
+        dl = _PROBED.pop("dl", None) or _download()
     except _Transient as e:
         tally.transient_unit(str(e))
         return finalize(tally, before, None, source=SOURCE)
     except _Structural as e:
         tally.structural_unit(str(e))
         return finalize(tally, before, None, source=SOURCE)
+    url, body, notes = dl
+    notes = list(notes)
 
     ing = _ingest()
     try:
-        tbl, _countries, _labels, _skipped = ing.build_table_xlsx(body)
+        tbl, _countries, _labels, skipped = ing.build_table_xlsx(body)
     except ing.LayoutError as e:
         tally.structural_unit(f"{url}: {e}")
         return finalize(tally, before, None, source=SOURCE)
+    if skipped:
+        notes.append(f"{skipped} workbook cell(s)/row(s) skipped as non-numeric or without a "
+                     f"valid year/ISO3")
     if tbl.num_rows == 0:
         tally.structural_unit(f"{url}: workbook parsed to 0 rows")
         return finalize(tally, before, None, source=SOURCE)
@@ -152,14 +200,11 @@ def update(unit, since) -> Result:
         tally.structural_unit(f"{url}: {tbl.num_rows} rows < {before} stored (never-shrink)")
         return finalize(tally, before, None, source=SOURCE)
 
-    old = None
-    if before:
-        try:
-            old = blob.read_table(path, columns=["series_key", "obs_date", "value"])
-        except FileNotFoundError:
-            old = None
     dropped: list = []
-    if old is not None and old.num_rows:
+    if old is None or old.num_rows == 0:
+        notes.append("no stored snapshot to compare with (store "
+                      f"{'empty' if old is not None else 'absent'}): first write, no overwrite guard applied")
+    else:
         okeys = old.column("series_key").to_pylist()
         odates = old.column("obs_date").to_pylist()
         nkeys = tbl.column("series_key").to_pylist()
@@ -182,7 +227,7 @@ def update(unit, since) -> Result:
         if old.sort_by([("series_key", "ascending"), ("obs_date", "ascending")]).equals(
                 tbl.sort_by([("series_key", "ascending"), ("obs_date", "ascending")])):
             tally.empty_unit(url)     # the store already holds exactly this snapshot
-            return finalize(tally, before, None, source=SOURCE, merged_rows=0)
+            return _with_notes(finalize(tally, before, None, source=SOURCE, merged_rows=0), notes)
 
     blob.write_table_atomic(path, tbl)
     if tbl.num_rows > before:
@@ -199,6 +244,6 @@ def update(unit, since) -> Result:
     if dropped:
         names = ", ".join(f"{k}@{d}" for k, d in dropped[:_NAMED_DROPS])
         more = f" (+{len(dropped) - _NAMED_DROPS} more)" if len(dropped) > _NAMED_DROPS else ""
-        res.error = (f"{res.error or ''}; {len(dropped)} stored (key, date) point(s) withdrawn by the "
-                     f"publisher's new edition and dropped by the overwrite: {names}{more}")
-    return res
+        notes.insert(0, f"{len(dropped)} stored (key, date) point(s) withdrawn by the publisher's "
+                        f"new edition and dropped by the overwrite: {names}{more}")
+    return _with_notes(res, notes)
