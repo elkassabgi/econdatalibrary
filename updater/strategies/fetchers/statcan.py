@@ -64,6 +64,7 @@ import csv
 import datetime as dt
 import json
 import os
+import re
 import time
 import uuid
 import zipfile
@@ -368,50 +369,154 @@ def _remove_quietly(p):
         pass
 
 
+# THE RESUME (2026-12-09). www150 cut the 2,167,822,588-byte zip of cube 12100176 at 1,077,151,783 ..
+# 1,080,703,975 bytes on every try (requests ChunkedEncodingError, "Connection broken: IncompleteRead"): 6 lane
+# attempts x 5 tries, each from byte 0, and the cube stayed in owed.failing. The host honours byte ranges (probe:
+# 206, Content-Range bytes 1100000000-1100001023/2167822588). So a broken 200 body is continued with Range + If-Range
+# INSIDE ONE CALL - never across calls: dest is unique per call and no sidecar is kept, so a later pass can never
+# resume from an older release. A connection that gains bytes does not spend `tries`; it spends one of RESUME_MAX
+# instead, and a call makes at most tries + RESUME_MAX connections, so a host that hands out a few bytes per
+# request (or a cut 200 to every resume) cannot keep it busy for ever.
+RESUME_MAX = 32
+# What a cut body raises from iter_content. ChunkedEncodingError and ContentDecodingError are not ConnectionErrors
+# (R1703). NOT OSError: a failed write to dest (a full disk) is this machine, not the transport, and must not be
+# retried as a cut.
+_CUT = (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
+        requests.exceptions.ContentDecodingError)
+_CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
+
+
+def _identity(h) -> bool:
+    return (h.get("Content-Encoding") or "identity").strip().lower() == "identity"
+
+
+def _resume_ref(r):
+    """What resuming 200 `r` needs - {total, if_range, etag, last_modified} - or None when it cannot be resumed
+    safely: no `Accept-Ranges: bytes`, no Content-Length (no total to check against), a Content-Encoding (ranges
+    address the encoded bytes), or no validator. If-Range takes a STRONG ETag only (a weak one cannot be used
+    there), else Last-Modified."""
+    h = r.headers
+    want = (h.get("Content-Length") or "").strip()
+    if "bytes" not in (h.get("Accept-Ranges") or "").lower() or not want.isdigit() or not _identity(h):
+        return None
+    etag = h.get("ETag")
+    etag = etag if etag and not etag.startswith("W/") else None
+    lm = h.get("Last-Modified")
+    if not (etag or lm):
+        return None
+    return {"total": int(want), "if_range": etag or lm, "etag": etag, "last_modified": lm}
+
+
+def _resume_refusal(r, ref, at):
+    """None when 206 `r` continues the file `ref` describes from byte `at` (the size of dest on disk); else why
+    not. The 206's own validators are compared too: a proxy that ignores If-Range would otherwise splice two
+    releases into one file."""
+    h = r.headers
+    cr = (h.get("Content-Range") or "").strip()
+    m = _CONTENT_RANGE.fullmatch(cr)
+    if not m:
+        return f"Content-Range {cr!r} is not 'bytes <start>-<end>/<total>'"
+    s, e, t = (int(x) for x in m.groups())
+    if s != at or t != ref["total"] or e != t - 1:
+        return f"Content-Range {cr!r} does not continue byte {at:,} of {ref['total']:,}"
+    n = (h.get("Content-Length") or "").strip()
+    if n and n != str(t - s):
+        return f"Content-Length {n!r} is not {t - s:,}"
+    if not _identity(h):
+        return f"Content-Encoding {h.get('Content-Encoding')!r}"
+    if ref["etag"] and h.get("ETag") and h.get("ETag") != ref["etag"]:
+        return f"ETag {h.get('ETag')!r} is not {ref['etag']!r}"
+    if ref["last_modified"] and h.get("Last-Modified") and h.get("Last-Modified") != ref["last_modified"]:
+        return f"Last-Modified {h.get('Last-Modified')!r} is not {ref['last_modified']!r}"
+    return None
+
+
 def _download(url, dest, tries=5, meta=None):
     """Stream `url` to `dest`. TransientError on timeout / network / any status in TRANSIENT_HTTP after `tries`,
     and on a body shorter or longer than its Content-Length (a truncated transfer must never reach the
     parser as if it were the table). DefinitiveError at once on any other non-200. Both carry `.http_status`
-    when the host answered with a status. `meta` (a dict, optional) receives the 200 response's Last-Modified,
-    server and cf-ray, for the count-gate log line."""
-    for a in range(tries):
+    when the host answered with a status. `meta` (a dict, optional) receives the Last-Modified, server and cf-ray
+    of the 200 whose bytes are in dest (a 206 never overwrites them), for the count-gate log line.
+
+    A 200 body that breaks or ends short is RESUMED (see RESUME_MAX): `Range: bytes=<size on disk>-` with If-Range,
+    appended to dest. Only a 206 that continues exactly this file is appended (_resume_refusal); a refused 206 or a
+    416 spends a try and the next one starts from byte 0. A 200 to a resume means the file changed: dest is
+    rewritten from byte 0 and that 200 becomes the reference. A 200 that _resume_ref cannot resume is retried from
+    byte 0, as before."""
+    fails = resumes = got = 0
+    want = ref = None                # Content-Length and resume reference of the 200 whose bytes are in dest
+    for _ in range(tries + RESUME_MAX + 1):
+        resuming = ref is not None and got > 0
+        headers = {"User-Agent": UA["User-Agent"], "Accept-Encoding": "identity"}
+        if resuming:
+            headers.update({"Range": f"bytes={got}-", "If-Range": ref["if_range"]})
+        start, err, why = got, None, None
         try:
-            with requests.get(url, headers={"User-Agent": UA["User-Agent"]}, timeout=900,
-                              stream=True) as r:
-                if r.status_code != 200:
+            with requests.get(url, headers=headers, timeout=900, stream=True) as r:
+                if resuming and r.status_code == 206:
+                    why = _resume_refusal(r, ref, os.path.getsize(dest))
+                elif resuming and r.status_code == 416:
+                    why = "HTTP 416 (the file changed or shrank)"
+                elif r.status_code == 200:
+                    if resuming:
+                        print(f"    statcan zip {url}: HTTP 200 to a resume at byte {got:,} - the file changed; "
+                              f"starting again from byte 0", flush=True)
+                    if meta is not None:
+                        h = r.headers
+                        meta.update(last_modified=h.get("Last-Modified"), server=h.get("server"),
+                                    cf_ray=h.get("cf-ray"))
+                    want, ref, got, start = r.headers.get("Content-Length"), _resume_ref(r), 0, 0
+                else:
                     transient = r.status_code in TRANSIENT_HTTP
-                    hdr = _log_refusal(f"zip {url}", r, a, tries, transient, _stream_head(r))
+                    hdr = _log_refusal(f"zip {url}", r, fails, tries, transient, _stream_head(r))
                     if not transient:
                         raise _http_error(DefinitiveError, f"statcan zip {url} HTTP {r.status_code} ({hdr})",
                                           r.status_code)
-                    if a == tries - 1:
+                    fails += 1
+                    if fails >= tries:
                         raise _http_error(TransientError, f"statcan zip {url} HTTP {r.status_code} ({hdr})",
                                           r.status_code)
-                    time.sleep(min(2 ** a, 30))
+                    time.sleep(min(2 ** (fails - 1), 30))
                     continue
-                if meta is not None:
-                    h = r.headers
-                    meta.update(last_modified=h.get("Last-Modified"), server=h.get("server"),
-                                cf_ray=h.get("cf-ray"))
-                want = r.headers.get("Content-Length")
-                got = 0
-                with open(dest, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=1 << 20):
-                        if chunk:
-                            f.write(chunk)
-                            got += len(chunk)
-            if want is not None and want.isdigit() and int(want) != got:
-                if a == tries - 1:
-                    raise TransientError(f"statcan zip {url}: {got:,} of {int(want):,} bytes arrived")
-                time.sleep(min(2 ** a, 30))
-                continue
+                if why is None:
+                    with open(dest, "ab" if got else "wb") as f:
+                        for chunk in r.iter_content(chunk_size=1 << 20):
+                            if chunk:
+                                f.write(chunk)
+                                got += len(chunk)
+        except _CUT as e:
+            err = e
+        if why is not None:
+            # NOTHING WAS APPENDED. The next try asks for the whole file, which rewrites dest from byte 0.
+            print(f"    statcan zip {url}: refused a resume at byte {got:,} - {why}; starting again from byte 0",
+                  flush=True)
+            ref, got = None, 0
+            fails += 1
+            if fails >= tries:
+                raise TransientError(f"statcan zip {url}: refused a resume - {why}")
+            time.sleep(min(2 ** (fails - 1), 30))
+            continue
+        known = want is not None and want.isdigit()
+        if err is None and (not known or int(want) == got):
             return got
-        except (requests.Timeout, requests.ConnectionError,
-                requests.exceptions.ChunkedEncodingError) as e:
-            if a == tries - 1:
-                raise TransientError(f"statcan zip {url}: {type(e).__name__}: {e}") from e
-            time.sleep(min(2 ** a, 30))
-    raise TransientError(f"statcan zip {url}: no attempt succeeded")      # unreachable
+        cut = f"{type(err).__name__}: {err}" if err is not None else f"{got:,} of {int(want):,} bytes arrived"
+        if ref is not None and start < got < ref["total"]:
+            resumes += 1
+            if resumes > RESUME_MAX:
+                raise TransientError(f"statcan zip {url}: {cut} - still short after {RESUME_MAX} resumes")
+            print(f"    statcan zip {url}: {got:,} of {ref['total']:,} bytes, then {cut} - resuming at byte "
+                  f"{got:,} (resume {resumes}/{RESUME_MAX})", flush=True)
+            time.sleep(min(resumes, 30))
+            continue
+        if ref is None or got >= ref["total"]:
+            got = 0                                  # not resumable (or too long): the next try starts over
+        fails += 1
+        if fails >= tries:
+            if err is not None:
+                raise TransientError(f"statcan zip {url}: {cut}") from err
+            raise TransientError(f"statcan zip {url}: {cut}")
+        time.sleep(min(2 ** (fails - 1), 30))
+    raise TransientError(f"statcan zip {url}: no complete body after {tries + RESUME_MAX + 1} connections")
 
 
 def _cube_counts(pid):
