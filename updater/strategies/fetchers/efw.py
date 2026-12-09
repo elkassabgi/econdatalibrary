@@ -23,8 +23,9 @@ as the API era (2,145 series). API-era store: 58,486 obs, 1970..2023. 2026 workb
 scores at 2 dp, the workbook full floats.
 
 VINTAGE: "<workbook url>#sha1:<body hash>", computed from the bytes update() parses (the
-probe's download is reused by update() in the same process). This module does not set
-STAMP_PROBE, so the orchestrator stores finalize()'s "date-tail" placeholder and the unit
+probe's download is reused by update() in the same process). This module does NOT opt in
+to the pre-run probe stamp (base.py's opt-in flag; tests/test_probe_stamp_optin.py pins that
+no fetcher names it), so the orchestrator stores finalize()'s "date-tail" placeholder and the unit
 is fetched at every due tick (base.py, R1154) - that is why the runbook shows "date-tail".
 
 OVERWRITE, NOT MERGE: annual editions restate history in place (the 2026 edition revised
