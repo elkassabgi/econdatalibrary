@@ -219,7 +219,7 @@ def test_a_refused_206_on_the_last_try_is_transient_and_nothing_was_appended(bad
     dest = str(tmp_path / "z.zip")
     net.script += [_full(cut=5000), _part(5000, **BAD_206[bad])]
     with pytest.raises(TransientError, match="refused a resume"):
-        sc._download(URL, dest, tries=1)
+        sc._download(URL, dest, tries=2)                 # try 1: the cut 200; try 2: the refused 206
     assert os.path.getsize(dest) == 5000
 
 
@@ -230,7 +230,7 @@ def test_a_416_on_a_resume_restarts_from_zero_and_is_never_definitive(net, tmp_p
     assert "Range" not in net.seen[2]
     net.script += [_full(cut=5000), _Resp(416, b"", {"server": "cloudflare"})]
     with pytest.raises(TransientError) as ei:
-        sc._download(URL, str(tmp_path / "y.zip"), tries=1)
+        sc._download(URL, str(tmp_path / "y.zip"), tries=2)  # try 1: the cut 200; try 2: the 416
     assert not isinstance(ei.value, DefinitiveError)
 
 
@@ -243,10 +243,11 @@ def test_a_definitive_status_on_the_first_request_is_unchanged(net, tmp_path):
 
 def test_zero_progress_breaks_end_in_a_transient_error_after_the_tries(net, tmp_path):
     dest = str(tmp_path / "z.zip")
-    net.script += [_full(cut=5000)] + [_part(5000, cut=0) for _ in range(5)]
+    # the cut 200 spends try 1; each 206 that gains nothing spends one more
+    net.script += [_full(cut=5000)] + [_part(5000, cut=0) for _ in range(4)]
     with pytest.raises(TransientError, match="ChunkedEncodingError"):
         sc._download(URL, dest)
-    assert len(net.seen) == 6 and not net.script
+    assert len(net.seen) == 5 and not net.script
 
 
 def test_progress_resumes_are_capped_even_when_each_gains_a_byte(net, tmp_path, monkeypatch):
@@ -255,16 +256,27 @@ def test_progress_resumes_are_capped_even_when_each_gains_a_byte(net, tmp_path, 
     net.script += [_full(cut=1)] + [_part(k, cut=1) for k in range(1, 30)]
     with pytest.raises(TransientError, match="resume"):
         sc._download(URL, dest)
-    assert len(net.seen) == 5, "the first 200 plus RESUME_MAX resumes, then it stops"
+    assert len(net.seen) == 6, "the first 200, RESUME_MAX free resumes, and the one over the cap"
 
 
-def test_a_host_that_answers_every_resume_with_a_cut_200_is_bounded(net, tmp_path, monkeypatch):
-    monkeypatch.setattr(sc, "RESUME_MAX", 6)
+def test_a_host_that_answers_every_resume_with_a_cut_200_costs_at_most_tries_whole_bodies(net, tmp_path):
+    # review of PR #374, finding 2: a 200 to a resume is a RESTART and spends a try. Charged to RESUME_MAX it cost
+    # 33 whole bodies at the default (~35 GB for 12100176); the old code cost `tries`. Default RESUME_MAX, no patch.
     dest = str(tmp_path / "z.zip")
     net.script += [_full(cut=3000) for _ in range(40)]
-    with pytest.raises(TransientError):
+    with pytest.raises(TransientError, match="ChunkedEncodingError"):
         sc._download(URL, dest)
-    assert len(net.seen) <= 5 + 6
+    assert len(net.seen) == 5, "every connection was a whole-body 200: one try each"
+    assert all("Range" in h for h in net.seen[1:]), "each one was asked as a resume"
+
+
+def test_a_body_longer_than_its_content_length_starts_over_and_is_not_resumed_past_the_end(net, tmp_path):
+    dest = str(tmp_path / "z.zip")
+    long = _full()
+    long.iter_content = lambda chunk_size=1: iter([BODY, b"extra"])
+    net.script += [long, _full()]
+    assert sc._download(URL, dest) == len(BODY) and _read(dest) == BODY
+    assert "Range" not in net.seen[1], "no `bytes=10245-` request for a 10,240-byte file"
 
 
 def test_a_short_body_without_an_exception_is_resumed_too(net, tmp_path):

@@ -374,9 +374,14 @@ def _remove_quietly(p):
 # attempts x 5 tries, each from byte 0, and the cube stayed in owed.failing. The host honours byte ranges (probe:
 # 206, Content-Range bytes 1100000000-1100001023/2167822588). So a broken 200 body is continued with Range + If-Range
 # INSIDE ONE CALL - never across calls: dest is unique per call and no sidecar is kept, so a later pass can never
-# resume from an older release. A connection that gains bytes does not spend `tries`; it spends one of RESUME_MAX
-# instead, and a call makes at most tries + RESUME_MAX connections, so a host that hands out a few bytes per
-# request (or a cut 200 to every resume) cannot keep it busy for ever.
+# resume from an older release. ONLY A 206 THAT GAINS BYTES IS FREE: it spends one of RESUME_MAX, not one of `tries`.
+# Every whole-body 200 that does not complete spends a try - the first one, and a 200 that answers a resume (a
+# restart: the file changed, or the host advertises ranges and ignores them). So a host that answers every resume
+# with a cut 200 costs at most `tries` whole bodies, as before this change (review of PR #374, finding 2: charged to
+# RESUME_MAX it was 33 x ~1.08 GB for 12100176), and a call makes at most tries + RESUME_MAX connections.
+# "RESUMABLE" IS NOT "ANY CUT SIZE": iter_content reads 1 MiB chunks and urllib3 drops the chunk in flight when the
+# connection breaks, so a connection cut less than 1 MiB past its start puts no new byte on disk. Such a host gains
+# nothing per connection and ends TransientError after `tries`. www150 cuts ~1.08 GB per connection.
 RESUME_MAX = 32
 # What a cut body raises from iter_content. ChunkedEncodingError and ContentDecodingError are not ConnectionErrors
 # (R1703). NOT OSError: a failed write to dest (a full disk) is this machine, not the transport, and must not be
@@ -442,7 +447,8 @@ def _download(url, dest, tries=5, meta=None):
     appended to dest. Only a 206 that continues exactly this file is appended (_resume_refusal); a refused 206 or a
     416 spends a try and the next one starts from byte 0. A 200 to a resume means the file changed: dest is
     rewritten from byte 0 and that 200 becomes the reference. A 200 that _resume_ref cannot resume is retried from
-    byte 0, as before."""
+    byte 0, as before. Every 200 that does not complete spends a try; only an appended 206 that gains bytes does
+    not."""
     fails = resumes = got = 0
     want = ref = None                # Content-Length and resume reference of the 200 whose bytes are in dest
     for _ in range(tries + RESUME_MAX + 1):
@@ -450,11 +456,12 @@ def _download(url, dest, tries=5, meta=None):
         headers = {"User-Agent": UA["User-Agent"], "Accept-Encoding": "identity"}
         if resuming:
             headers.update({"Range": f"bytes={got}-", "If-Range": ref["if_range"]})
-        start, err, why = got, None, None
+        start, err, why, appended = got, None, None, False
         try:
             with requests.get(url, headers=headers, timeout=900, stream=True) as r:
                 if resuming and r.status_code == 206:
                     why = _resume_refusal(r, ref, os.path.getsize(dest))
+                    appended = why is None
                 elif resuming and r.status_code == 416:
                     why = "HTTP 416 (the file changed or shrank)"
                 elif r.status_code == 200:
@@ -500,22 +507,27 @@ def _download(url, dest, tries=5, meta=None):
         if err is None and (not known or int(want) == got):
             return got
         cut = f"{type(err).__name__}: {err}" if err is not None else f"{got:,} of {int(want):,} bytes arrived"
-        if ref is not None and start < got < ref["total"]:
+        can_resume = ref is not None and 0 < got < ref["total"]
+        if not can_resume:
+            # Not resumable, or LONGER than the 200's Content-Length: without this the next request would ask
+            # `bytes=<past the end>-` of a file it must start over.
+            got = 0
+        if appended and start < got:                 # an appended 206 that gained bytes: free, but capped
             resumes += 1
             if resumes > RESUME_MAX:
                 raise TransientError(f"statcan zip {url}: {cut} - still short after {RESUME_MAX} resumes")
+            pause = min(resumes, 30)
+        else:                                        # a 200 (first, or a restart) that did not complete
+            fails += 1
+            if fails >= tries:
+                if err is not None:
+                    raise TransientError(f"statcan zip {url}: {cut}") from err
+                raise TransientError(f"statcan zip {url}: {cut}")
+            pause = min(2 ** (fails - 1), 30)
+        if can_resume:
             print(f"    statcan zip {url}: {got:,} of {ref['total']:,} bytes, then {cut} - resuming at byte "
-                  f"{got:,} (resume {resumes}/{RESUME_MAX})", flush=True)
-            time.sleep(min(resumes, 30))
-            continue
-        if ref is None or got >= ref["total"]:
-            got = 0                                  # not resumable (or too long): the next try starts over
-        fails += 1
-        if fails >= tries:
-            if err is not None:
-                raise TransientError(f"statcan zip {url}: {cut}") from err
-            raise TransientError(f"statcan zip {url}: {cut}")
-        time.sleep(min(2 ** (fails - 1), 30))
+                  f"{got:,} (resume {resumes}/{RESUME_MAX}, try {fails}/{tries})", flush=True)
+        time.sleep(pause)
     raise TransientError(f"statcan zip {url}: no complete body after {tries + RESUME_MAX + 1} connections")
 
 
