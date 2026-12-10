@@ -49,6 +49,12 @@ always preserved by merge (never shrink).
 Only the SUBJECT parquet files already on disk are processed (each is its own unit
 of merge); within each, EVERY table that maps to that subject is attempted. The
 date tail keeps this cheap: a current table pulls 0 new periods.
+
+BUDGET (2026-12-10): a pass stops itself after SCB_BUDGET_MIN (default 28) minutes,
+checked before each subject and each table, merges the subject in flight, books every
+table it did not reach as deferred_unit (-> partial), and a later pass resumes from the
+subject/table bookmarks. A RotationCycle over subjects makes the pass that completes
+the catalogue read ok/no_change. See BUDGET_MIN_DEFAULT for the headroom arithmetic.
 """
 from __future__ import annotations
 import datetime as dt
@@ -63,7 +69,8 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import Tally, _max_by_key, finalize
+from ._common import (Deadline, RotationCycle, Tally, _max_by_key, finalize, load_rotation,
+                      rotate_after, save_rotation)
 
 import sys
 # The shared value-first PxWeb time-axis resolver lives in this repo's core/ package
@@ -86,6 +93,31 @@ MAX_CELLS = 100_000        # SCB hard limit 150K; 100K safe ceiling (matches ing
 MAX_ATTEMPTS = 4
 GET_TIMEOUT = 60
 POST_TIMEOUT = 120
+
+# WALL-CLOCK BUDGET, checked BEFORE each subject and BEFORE each table's metadata GET (2026-12-10).
+# The orchestrator KILLS a unit at AQUEDUCT_UNIT_TIMEOUT_MIN (default 45 min); before this scb had no
+# bound of its own. Run 48484050416 (slot daily-06Z-2026-12-10) was killed at 2,700 s with nothing
+# merged for the subject in flight; the last full pass (43564329027, 2026-11-14, no POSTs at all)
+# took 2,265 s over 2,741 catalogue tables, so a month with new periods does not fit in 45 min.
+#
+# HEADROOM, not budget, is the number that matters (R286): the clock is read between tables, so the
+# real ceiling is budget + the work after the last read. Worst case after a read that says "not
+# spent", from this module's constants:
+#   _get_meta   4 x GET_TIMEOUT 60 s + backoff 1+2+4 s        = 247 s
+#   _post_data  4 x POST_TIMEOUT 120 s + backoff 1+2+4 s      = 487 s
+#   2 x RATE                                                  =   0.4 s     -> one table ~734 s (12.2 min)
+#   + the subject frontier read before its first table: 25.5 s for AM (7,259,064 rows, measured on the
+#     desktop mirror 2026-12-10, the largest subject)
+#   + the subject merge after the stop: 20.9 s for AM (merge_and_write on a local copy, same day)
+#   ~ 780 s = 13.0 min. Budget 28 -> headroom 45 - 28 = 17 min > 13.0 min.
+# requests' timeout is per socket read, not per request, so a body that trickles bytes can exceed
+# even this bound; nothing short of a per-request wall clock can close that, and none exists here.
+# A full pass needs ~38 min, so one cycle takes two passes (RotationCycle below).
+BUDGET_MIN_DEFAULT = 28.0
+# Per-table resume INSIDE a subject the budget cut part-way: "<SUBJ>|<table path>" = the last table
+# whose rows were MERGED (saved after the merge, never before - R287/R243). Without it a subject too
+# large for one budget would restart at its head every pass and never complete its cycle visit.
+_TBL_ROTATION = "_rotation_table.json"
 
 
 # --------------------------------------------------------------------------- #
@@ -568,23 +600,84 @@ def update(unit, since) -> Result:
     n_subunits = 0                        # total tables attempted (for empty_window_floor)
     ceiling = _frontier_ceiling()         # reject implausible far-future obs_dates
 
+    # BUDGET + ROTATION + CYCLE (2026-12-10; see BUDGET_MIN_DEFAULT for the headroom arithmetic).
+    #  * Deadline: read before each subject and before each table's metadata GET. A stop BREAKS the
+    #    table loop and still reaches the subject merge below, so no fetched row is discarded (R243).
+    #  * Unreached tables -> tally.deferred_unit (R303/R306): the pass is `partial`, never no_change,
+    #    and the vintage does not advance (R311).
+    #  * RotationCycle over SUBJECTS (19 units, not 2,741 tables - its state is rewritten on every
+    #    begin/visit): `ok`/`no_change` means every subject was visited since the last ok (statfin
+    #    R1096). Without it no 28-minute pass covers the catalogue, so scb would read `partial` on every
+    #    pass for ever and last_success would never move. A subject that fails twice in a row is
+    #    quarantined by the helper, so one always-failing table cannot hold the cycle open (R313/R1111).
+    #  * The subject bookmark (_rotation.json) and the table bookmark (_TBL_ROTATION) are written AFTER
+    #    the subject merge (R287: they ASSERT "rows of every table up to here are merged"), once per
+    #    subject, never only at the end (R273). A kill mid-subject loses that subject's fetched rows but
+    #    not the bookmark's truth: stored_max did not move, so the date tail fetches them again.
+    budget_min = float(os.environ.get("SCB_BUDGET_MIN", str(BUDGET_MIN_DEFAULT)))
+    dl = Deadline(minutes=budget_min)
+    budget_min = getattr(dl, "budget_min", budget_min)           # effective (AQUEDUCT override aware)
+    units = [s for s in subj_files if by_subject.get(s)]
     for subj in subj_files:
-        path = os.path.join(out_dir, f"{subj}.parquet")
-        before = blob.row_count(path)
-        frontiers = _table_frontiers(path)               # table path -> stored max date
-        tables = by_subject.get(subj, [])
-        if not tables:
+        if not by_subject.get(subj):
             # Subject parquet exists but no catalog tables map to it — leave it alone,
             # keep its rows in the total.
-            total += before
+            total += blob.row_count(os.path.join(out_dir, f"{subj}.parquet"))
+    subj_bookmark = load_rotation(out_dir)
+    order = rotate_after(units, subj_bookmark)
+    tbl_raw = load_rotation(out_dir, _TBL_ROTATION)
+    tbl_subj, _, tbl_after = tbl_raw.partition("|")
+    if tbl_subj in units and tbl_after:
+        # A subject cut part-way last pass resumes FIRST, at the table after the last merged one.
+        order = [tbl_subj] + [s for s in order if s != tbl_subj]
+    else:
+        tbl_subj, tbl_after = "", ""
+    cycle = RotationCycle(out_dir, units)
+    prev_subj = subj_bookmark          # the subject bookmark to restore if a subject is cut part-way
+    stopped = False
+
+    for si, subj in enumerate(order):
+        path = os.path.join(out_dir, f"{subj}.parquet")
+        if cycle.done(subj):
+            # Visited this cycle: no work owed. Its rows still count toward the reported total.
+            total += blob.row_count(path)
             continue
+        if dl.spent():
+            stopped = True
+            for rest in order[si:]:
+                if not cycle.done(rest):
+                    tally.deferred_unit(f"{rest} ({len(by_subject[rest])} tables)")
+                total += blob.row_count(os.path.join(out_dir, f"{rest}.parquet"))
+            break
+        tables = by_subject[subj]
+        if subj == tbl_subj:
+            names = [t.get("path") for t in tables]
+            if tbl_after in names:
+                tables = tables[names.index(tbl_after) + 1:]     # the head up to it is merged already
+        cycle.begin(subj)                       # a raise or kill inside it counts as a failed attempt
+        fails_before = cycle.failures(tally)
+        before = blob.row_count(path)
+        frontiers = _table_frontiers(path)               # table path -> stored max date
+        cut = False
+        last_merged_tbl = ""
 
         new_keys: list[str] = []
         new_dates: list[dt.date] = []
         new_vals: list[float] = []
 
-        for tinfo in tables:
+        for ti, tinfo in enumerate(tables):
             tpath = tinfo["path"]
+            if dl.spent():
+                cut = stopped = True
+                left = len(tables) - ti
+                print(f"[{SOURCE}] budget of {budget_min:g} min spent after {dl.elapsed_min():.1f} min "
+                      f"- stopped inside {subj} before {tpath}; {left} table(s) of it and the "
+                      f"subject(s) not yet visited this cycle are deferred", flush=True)
+                tally.deferred_unit(f"{subj}: {left} table(s) from {tpath}")
+                for _ in range(left - 1):
+                    tally.deferred_unit()
+                break
+            last_merged_tbl = tpath
             n_subunits += 1
             if tpath in _REGRAIN_QUARANTINE:
                 # See _REGRAIN_QUARANTINE above. Fetching these now would DUPLICATE, not repair.
@@ -738,6 +831,34 @@ def update(unit, since) -> Result:
                     maxd = md_d
         else:
             total += before
+
+        # BOOKMARKS AND CYCLE, written only now that this subject's rows are merged (R287/R273).
+        failed = cycle.failures(tally) > fails_before
+        if cut and not failed:
+            # Cut by the budget part-way, nothing failed: no verdict (release, as ssb does), and the
+            # a later pass resumes INSIDE this subject after the last merged table. The subject
+            # bookmark is wound back to the one before it so the rotation does not skip it (R311).
+            if last_merged_tbl:
+                save_rotation(out_dir, f"{subj}|{last_merged_tbl}", _TBL_ROTATION)
+            if prev_subj:
+                save_rotation(out_dir, prev_subj)
+            cycle.release(subj)
+        else:
+            # Whole subject walked (or a failure inside it: then it stays owed and is walked again
+            # from its head on a later pass, so the failed table is not skipped behind a table bookmark).
+            cycle.visit(subj, failed=failed)
+            if subj == tbl_subj:
+                save_rotation(out_dir, "", _TBL_ROTATION)
+            save_rotation(out_dir, subj)
+            prev_subj = subj
+        if stopped:
+            for rest in order[si + 1:]:
+                if not cycle.done(rest):
+                    tally.deferred_unit(f"{rest} ({len(by_subject[rest])} tables)")
+                total += blob.row_count(os.path.join(out_dir, f"{rest}.parquet"))
+            break
+
+    cycle.close_if_complete(tally)
 
     # last_obs reports the REAL frontier even on a no_change run: when nothing newer was
     # fetched (maxd is None) fall back to the max of the per-table on-disk cursors so the
