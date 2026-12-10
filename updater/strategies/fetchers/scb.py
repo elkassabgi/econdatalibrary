@@ -52,7 +52,7 @@ date tail keeps this cheap: a current table pulls 0 new periods.
 
 BUDGET (2026-12-10): a pass stops itself after SCB_BUDGET_MIN (default 28) minutes,
 checked before each subject and each table, merges the subject in flight, books every
-table it did not reach as deferred_unit (-> partial), and resumes next pass from the
+table it did not reach as deferred_unit (-> partial), and a later pass resumes from the
 subject/table bookmarks. A RotationCycle over subjects makes the pass that completes
 the catalogue read ok/no_change. See BUDGET_MIN_DEFAULT for the headroom arithmetic.
 """
@@ -836,7 +836,7 @@ def update(unit, since) -> Result:
         failed = cycle.failures(tally) > fails_before
         if cut and not failed:
             # Cut by the budget part-way, nothing failed: no verdict (release, as ssb does), and the
-            # next pass resumes INSIDE this subject after the last merged table. The subject
+            # a later pass resumes INSIDE this subject after the last merged table. The subject
             # bookmark is wound back to the one before it so the rotation does not skip it (R311).
             if last_merged_tbl:
                 save_rotation(out_dir, f"{subj}|{last_merged_tbl}", _TBL_ROTATION)
@@ -845,7 +845,7 @@ def update(unit, since) -> Result:
             cycle.release(subj)
         else:
             # Whole subject walked (or a failure inside it: then it stays owed and is walked again
-            # from its head next pass, so the failed table is not skipped behind a table bookmark).
+            # from its head on a later pass, so the failed table is not skipped behind a table bookmark).
             cycle.visit(subj, failed=failed)
             if subj == tbl_subj:
                 save_rotation(out_dir, "", _TBL_ROTATION)
