@@ -15,6 +15,43 @@ First run backfills from 1991 (CNB's published history).
 HONEST-STATUS: timeouts/5xx/429 -> TransientError per year (run partial). A
 200 whose body yields zero parseable rows for a NON-current year that should
 have data -> structural. Current-year-only quiet window -> earned no_change.
+
+FALLBACK TO THE PUBLISHER'S API HOST (2026-12-14). www.cnb.cz stopped answering
+on 2026-12-12 (connection refused / no answer from three vantage points) while
+the same publisher's api.cnb.cz answered. When - and only when - the year.txt
+request for a year ends in a CONNECTION-LEVEL failure (requests.Timeout or
+requests.ConnectionError on the last attempt), the same year is read from
+    GET https://api.cnb.cz/cnbapi/exrates/daily-year?year=YYYY
+(the one endpoint used; its shape is read from the host's own OpenAPI document,
+https://api.cnb.cz/cnbapi/api-docs: {"rates":[{"currencyCode","amount",
+"validFor","rate"}]}). obs_date = validFor, value = rate / amount, the same
+per-1-unit rule as year.txt. An HTTP status from www (4xx/5xx/429) or a body
+that does not parse keeps the old behaviour: no fallback.
+
+The fallback is narrower than the primary path, on purpose:
+  * it only ADDS dates after the stored max obs_date. The revision look-back
+    (re-writing held dates) stays with year.txt;
+  * it FAILS CLOSED on an overlap canary: the API's year of the stored max
+    obs_date must hold that date, and every stored row of that date must be in
+    the API rows with an EQUAL value. A missing date, a different value, a body
+    without a `rates` list, one malformed row, a row of another year, or zero
+    rows for a year the store already has rows in: nothing from the API is
+    written and the year counts transient (so both hosts failing = transient,
+    as before);
+  * with no stored rows there is nothing to check against, so it is not used;
+  * a currency the API has and the store has never held is merged as year.txt
+    would merge it, and is COUNTED AND NAMED in the result message (R278);
+  * every run that used it says so in the result message (also a no_change
+    run), so a run on the fallback is visible in the digest.
+Not used: exrates/daily?date= (it answers the PREVIOUS fixing for a weekend, a
+holiday and today before the fixing) and fxrates/* (a different list).
+
+COST WITH www DOWN. The primary keeps its 5 attempts and its 180 s read
+timeout, and gets an explicit CONNECT timeout (CONNECT_TIMEOUT_S). Before it,
+a host that drops packets cost the operating system's own connect give-up per
+attempt (the 690 s unit of 2026-12-12/13 was one year x 5 attempts + 15 s of
+sleeps). After one year has failed at connection level, later years in the
+same run get ONE attempt at www, not the ladder again.
 """
 from __future__ import annotations
 import datetime as dt
@@ -33,19 +70,44 @@ from ._common import Tally, finalize, revision_since
 SOURCE = "cnb"
 FILE = "cnb.parquet"
 BASE = "https://www.cnb.cz/en/financial_markets/foreign_exchange_market/exchange_rate_fixing/year.txt"
+API_YEAR = "https://api.cnb.cz/cnbapi/exrates/daily-year"
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 DEDUP = ("series_key", "obs_date")
 EARLIEST_YEAR = 1991
 
+WWW_TRIES = 5              # unchanged
+WWW_READ_TIMEOUT_S = 180   # unchanged
+CONNECT_TIMEOUT_S = 10     # new: a healthy host connects in well under a second
+API_TRIES = 2
+API_READ_TIMEOUT_S = 60
+# The sentence a run on the fallback carries in its result message. It holds no "; ", no bracket and
+# no "(+N rows)", so no reader of the note in updater/health.py takes it for something else
+# (tests/test_cnb_api_fallback.py pins that).
+FALLBACK_SENTENCE = "api.cnb.cz fallback used - www.cnb.cz did not answer"
 
-def _fetch_year(session, year, tries=5) -> str:
+_CCY = re.compile(r"[A-Z]{3}$")
+
+
+class WwwNoAnswer(TransientError):
+    """The last www.cnb.cz attempt for a year ended at connection level (no HTTP answer)."""
+
+
+class ApiFallbackFailed(TransientError):
+    """api.cnb.cz could not supply a year the fallback may trust. `reason` is a short fixed word."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"api.cnb.cz fallback failed ({reason}) {detail}".strip())
+        self.reason = reason
+
+
+def _fetch_year(session, year, tries=WWW_TRIES) -> str:
     url = f"{BASE}?year={year}"
     for a in range(tries):
         try:
-            r = session.get(url, headers=UA, timeout=180)
+            r = session.get(url, headers=UA, timeout=(CONNECT_TIMEOUT_S, WWW_READ_TIMEOUT_S))
         except (requests.Timeout, requests.ConnectionError) as e:
             if a == tries - 1:
-                raise TransientError(f"cnb {year}: {e}")
+                raise WwwNoAnswer(f"cnb {year}: {e}")
             time.sleep(min(2 ** a, 30)); continue
         if r.status_code == 200:
             return r.text
@@ -103,6 +165,65 @@ def _parse_year(text: str) -> list[tuple[str, dt.date, float]]:
     return rows
 
 
+def _fetch_year_api(session, year, tries=API_TRIES):
+    """The parsed JSON body of the API's daily-year answer for `year`. Raises ApiFallbackFailed."""
+    for a in range(tries):
+        try:
+            r = session.get(API_YEAR, params={"year": int(year)}, headers=UA,
+                            timeout=(CONNECT_TIMEOUT_S, API_READ_TIMEOUT_S))
+        except (requests.Timeout, requests.ConnectionError) as e:
+            if a == tries - 1:
+                raise ApiFallbackFailed("no answer", str(e)[:200])
+            time.sleep(1); continue
+        if r.status_code == 200:
+            try:
+                return r.json()
+            except ValueError:
+                raise ApiFallbackFailed("body is not JSON")
+        if r.status_code in (429, 500, 502, 503, 504) and a < tries - 1:
+            time.sleep(1); continue
+        raise ApiFallbackFailed(f"HTTP {r.status_code}")
+    raise ApiFallbackFailed("no answer")
+
+
+def _parse_year_api(payload, year) -> list[tuple[str, dt.date, float]]:
+    """Rows of one daily-year answer, in year.txt's terms. STRICT: a body without a `rates` list, or
+    ONE row that is not {currencyCode: 3 capitals, amount: integer > 0, validFor: a date of `year`,
+    rate: number > 0}, fails the whole year. A parser that drops what it does not understand would
+    turn a changed API into quiet missing rows (R419)."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("rates"), list):
+        raise ApiFallbackFailed("no rates list")
+    rows: list[tuple[str, dt.date, float]] = []
+    seen = set()
+    for rec in payload["rates"]:
+        try:
+            ccy, amount, rate = rec["currencyCode"], rec["amount"], rec["rate"]
+            obs_date = dt.date.fromisoformat(rec["validFor"])
+        except (KeyError, TypeError, ValueError):
+            raise ApiFallbackFailed("malformed row")
+        if (not isinstance(ccy, str) or not _CCY.match(ccy)
+                or isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0
+                or isinstance(rate, bool) or not isinstance(rate, (int, float))
+                or not rate > 0 or rate != rate or rate == float("inf")):
+            raise ApiFallbackFailed("malformed row")
+        if obs_date.year != int(year):
+            raise ApiFallbackFailed("row of another year")
+        key = f"CNB_FX:{ccy}_CZK"
+        if (key, obs_date) in seen:
+            raise ApiFallbackFailed("duplicate row")
+        seen.add((key, obs_date))
+        rows.append((key, obs_date, float(rate) / amount))
+    return rows
+
+
+def _canary_ok(api_rows, stored_at_last: dict, last: dt.date) -> bool:
+    """Every stored row of the stored max obs_date is in the API rows with an EQUAL value."""
+    at_last = {k: v for k, d, v in api_rows if d == last}
+    if not stored_at_last or not at_last:
+        return False
+    return all(k in at_last and at_last[k] == v for k, v in stored_at_last.items())
+
+
 def _unit_last(path) -> dt.date | None:
     if not blob.exists(path):
         return None
@@ -112,6 +233,16 @@ def _unit_last(path) -> dt.date | None:
     import pyarrow.compute as pc
     d = pc.max(t.column("obs_date")).as_py()
     return d if isinstance(d, dt.date) else None
+
+
+def _stored_view(path, last: dt.date):
+    """({series_key: value} of the stored rows dated `last`, the set of every stored series_key).
+    Read only when the fallback is needed."""
+    t = blob.read_table(path)
+    import pyarrow.compute as pc
+    keys = set(pc.unique(t.column("series_key")).to_pylist())
+    at = t.filter(pc.equal(t.column("obs_date"), pa.scalar(last, pa.date32())))
+    return dict(zip(at.column("series_key").to_pylist(), at.column("value").to_pylist())), keys
 
 
 def update(unit, since) -> Result:
@@ -136,11 +267,57 @@ def update(unit, since) -> Result:
     tally = Tally()
     keys, dates, vals = [], [], []
     session = requests.Session()
+    www_down = False          # one year already failed at connection level in this run
+    api_cache: dict = {}      # year -> parsed API rows
+    fb = {"years": [], "rows": 0, "canary": None, "stored": None, "new_keys": set()}
+
+    def api_rows_for(y):
+        if y not in api_cache:
+            api_cache[y] = _parse_year_api(_fetch_year_api(session, y), y)
+        return api_cache[y]
+
+    def fallback_rows(year):
+        """API rows of `year` dated after the stored max. Raises ApiFallbackFailed."""
+        if last is None:
+            raise ApiFallbackFailed("no stored rows to check against")
+        if fb["stored"] is None:
+            fb["stored"] = _stored_view(path, last)
+        stored_at_last, _all_keys = fb["stored"]
+        if fb["canary"] is None:
+            # the overlap canary, once per run, on the API's year of the stored max obs_date
+            fb["canary"] = _canary_ok(api_rows_for(last.year), stored_at_last, last)
+        if not fb["canary"]:
+            raise ApiFallbackFailed("overlap check failed")
+        rows = api_rows_for(year)
+        if not rows and year <= last.year:
+            raise ApiFallbackFailed("zero rows")
+        return [(k, d, v) for k, d, v in rows if d > last]
+
     for year in years:
         try:
-            text = _fetch_year(session, year)
-        except TransientError:
-            tally.transient_unit()
+            text = _fetch_year(session, year, tries=1 if www_down else WWW_TRIES)
+        except WwwNoAnswer:
+            www_down = True
+            try:
+                rows = fallback_rows(year)
+            except ApiFallbackFailed as e:
+                tally.transient_unit(f"{year}: www.cnb.cz did not answer and the api.cnb.cz fallback "
+                                     f"failed - {e.reason}")
+                time.sleep(0.5)
+                continue
+            fb["years"].append(year)
+            fb["rows"] += len(rows)
+            fb["new_keys"] |= {k for k, _, _ in rows} - fb["stored"][1]
+            for k, d, v in rows:
+                keys.append(k); dates.append(d); vals.append(v)
+            if rows:
+                tally.added_unit(len(rows))
+            else:
+                tally.empty_unit()
+            time.sleep(0.3)
+            continue
+        except TransientError as e:
+            tally.transient_unit(f"{year}: {str(e)[:120].replace(',', ' ').replace('[', '(').replace(']', ')')}")
             time.sleep(0.5)
             continue
         rows = _parse_year(text)
@@ -149,7 +326,7 @@ def update(unit, since) -> Result:
             # broke (structural); an empty current-year early January is possible
             # but CNB publishes from Jan 2, so treat current-year-empty as empty.
             if year < today.year and len((text or "").strip()) > 200:
-                tally.structural_unit()
+                tally.structural_unit(f"{year}")
             else:
                 tally.empty_unit()
             time.sleep(0.3)
@@ -169,7 +346,7 @@ def update(unit, since) -> Result:
 
     last_db = last.isoformat() if last else None
     if not keys:
-        return finalize(tally, blob.row_count(path), last_db, source=SOURCE)
+        return _announce(finalize(tally, blob.row_count(path), last_db, source=SOURCE), fb)
 
     new_table = pa.table({
         "series_key": pa.array(keys, pa.string()),
@@ -183,4 +360,17 @@ def update(unit, since) -> Result:
         iso = d.isoformat()
         if k not in cur or iso > cur[k]:
             cur[k] = iso
-    return finalize(tally, n, maxd or last_db, source=SOURCE, series_cursors=cur)
+    return _announce(finalize(tally, n, maxd or last_db, source=SOURCE, series_cursors=cur), fb)
+
+
+def _announce(res: Result, fb: dict) -> Result:
+    """Name the fallback in the result message of every run that USED it (R419, R344)."""
+    if not fb["years"]:
+        return res
+    note = (f"{FALLBACK_SENTENCE} - year {' '.join(str(y) for y in fb['years'])} - "
+            f"{fb['rows']} row(s) after the stored max taken from the API")
+    if fb["new_keys"]:
+        names = " ".join(sorted(fb["new_keys"])[:10])
+        note += f" - {len(fb['new_keys'])} series new to the store - {names}"
+    res.error = f"{res.error}; {note}" if res.error else note
+    return res
