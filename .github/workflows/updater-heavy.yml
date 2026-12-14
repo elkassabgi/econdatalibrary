@@ -185,7 +185,37 @@ jobs:
           # merge_and_write holds one file live at once. Leaving it here would dispatch a
           # job that orchestrate._wrong_location skips, i.e. a green run that did nothing
           # (R35/R50). It updates on the workstation via tools/run_local_heavy.ps1.
-          ALL='["un_wpp","bundesbank","imf_gfsbs_direct","imf_gfscofog_direct","imf_gfssfcp_direct","imf_gfssoef_direct","imf_gfssoo_direct","imf_gfsssuc_direct","imf_pip_direct","imf_dip_direct","imf_mfsdc_direct","imf_mfsma_direct","imf_mfsofc_direct","imf_mfsfmp_direct","imf_mfsir_direct","imf_bopagg_direct","imf_psbs_direct","imf_ctot_direct","imf_sdg_direct","imf_namain_direct","imf_icsd_direct","imf_fd_direct","imf_hpd_direct","imf_gslgrghts_direct","imf_gslepm_direct","imf_gssdo_direct","imf_gsatf_direct","imf_gsli_direct","imf_er_direct","imf_eer_direct","imf_ls_direct","imf_pi_direct","imf_piwca_direct","imf_qgfs_direct"]'
+          # unctad_ictgoods ADDED 2026-12-14, LAST in the list so that its long leg cannot delay the other 34.
+          # A DATED MEASUREMENT, not a property of the source (R284). UNCTAD release 10003 of US.IctGoods was
+          # seen on 2026-12-14 (publisher metadata: version 10003, lastUpdated 2026-12-04; 10002 before). The
+          # cloud daily run 49163264052 (2026-12-13) began the full re-pull and was cut at its 45-minute unit
+          # limit (2,700 s, booked partial): measure M5058 alone took 1,761 s to walk (1,664 chunks) and
+          # measure M0100 was cut about 15 minutes in. A full pull is ABOUT 60 MIN - INFERRED: M0100 has not
+          # walked to the end on this release. Earlier full pulls in the daily took 2,062-2,733 s (a 2,700 s
+          # partial on 2026-08-27; 2,229 s on 2026-09-29), so the 45-minute limit was always marginal. Nothing
+          # survives between cloud runs (the chunk spill is local disk) and a partial leaves the last success
+          # where it was, so the unit is due again on every pass. On this workflow the unit limit is 180 min.
+          # NOT MEASURED: the M0100 chunk count, the merge time and the memory on release 10003, and whether
+          # a merge that CHANGES rows ends ok (the one saved full pull, 2026-09-29, was no_change on release
+          # 10002). Memory: process peak 12,241 MB in the shared daily of 2026-09-29 (up from 9,689 MB during
+          # this unit; the 15 s sampler showed 10,226 MB at most, so it can miss about 2 GB); the parse of one
+          # measure added 2,073 MB on 2026-12-13; the peak on a clean runner is INFERRED at 8-12 GB of 16 GB.
+          # A GREEN LEG IS NOT THE RECEIPT. partial is not in the fail list of the run step, and a timeout, a
+          # gateway error or wrong keys are all booked partial (updater/strategies/fetchers/_unctad.py). The
+          # receipt is the summary line ok or no_change for unctad_ictgoods/_all, its took / peak_rss line
+          # with no "hard limit FIRED" line before it, two "chunk walk complete" lines, and no push-state
+          # ABORT line.
+          # STOP RULE: take the member out again THE SAME DAY (one revert) if its first real leg is killed
+          # (exit 137 or 143, or the runner is lost), or ends partial at the 180-minute limit, or ends partial
+          # because the CSV phase demoted it. The unit then stays due, and every heavy cron (2 a day) would
+          # repeat a 60-minute pull in the shared group while the daily still loses 45 minutes. One lost
+          # state push is NOT a stop: the next leg retries.
+          # KNOWN COST KEPT: the source stays live: true, so the daily still probes it. At the next UNCTAD
+          # release the daily may reach it before a heavy leg does and lose 45 minutes once or twice. On a
+          # day with no release this leg is one probe: the 34 legs of run 49202073025 took 1.4-2.6 min each.
+          # EXIT: remove the member when a chunk spill survives between runs, or when the source gets
+          # another route (the desktop, or an exclusion on the daily side).
+          ALL='["un_wpp","bundesbank","imf_gfsbs_direct","imf_gfscofog_direct","imf_gfssfcp_direct","imf_gfssoef_direct","imf_gfssoo_direct","imf_gfsssuc_direct","imf_pip_direct","imf_dip_direct","imf_mfsdc_direct","imf_mfsma_direct","imf_mfsofc_direct","imf_mfsfmp_direct","imf_mfsir_direct","imf_bopagg_direct","imf_psbs_direct","imf_ctot_direct","imf_sdg_direct","imf_namain_direct","imf_icsd_direct","imf_fd_direct","imf_hpd_direct","imf_gslgrghts_direct","imf_gslepm_direct","imf_gssdo_direct","imf_gsatf_direct","imf_gsli_direct","imf_er_direct","imf_eer_direct","imf_ls_direct","imf_pi_direct","imf_piwca_direct","imf_qgfs_direct","unctad_ictgoods"]'
           REQ='${{ inputs.source }}'
           if [ -z "$REQ" ]; then
             echo "sources=$ALL" >> "$GITHUB_OUTPUT"
@@ -306,6 +336,18 @@ jobs:
 
       - name: Run ${{ matrix.source }} (isolated runner)
         id: run_updater
+        env:
+          # UNCTADstat data API keys, for the unctad_ictgoods leg ONLY (added 2026-12-14, with that member of
+          # the matrix list in the setup job). They are on this ONE step and not in the job env, so no other
+          # step (pip install, npm ci) and no other leg receives them: every other leg gets an empty string.
+          # They are the two repository secrets updater-daily.yml already passes for this source (registry
+          # key_env); nothing is created or changed. An empty or missing value does not pass silently:
+          # jobs/ingest_unctad_ds.creds() raises SystemExit, the fetcher does not catch it, the process ends
+          # non-zero and the leg is RED. A WRONG value is different: a 401 on every retry is an ordinary
+          # exception, the fetcher books partial, and the leg is green with nothing merged (see the receipt
+          # lines at the list).
+          UNCTAD_CLIENT_ID: ${{ matrix.source == 'unctad_ictgoods' && secrets.UNCTAD_CLIENT_ID || '' }}
+          UNCTAD_API_KEY: ${{ matrix.source == 'unctad_ictgoods' && secrets.UNCTAD_API_KEY || '' }}
         run: |
           set -o pipefail
           echo "noop=false" >> "$GITHUB_OUTPUT"
