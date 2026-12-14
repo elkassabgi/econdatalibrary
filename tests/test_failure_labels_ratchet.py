@@ -55,7 +55,9 @@ METHODS = {"transient_unit", "structural_unit"}
 # (fix/pip-transient-label; six runs had read "1/2 sub-unit(s) transient-failed" with no name).
 # 20 -> 19: 2026-12-07, frankfurter names the date window and the reason of a transient range request
 # (fix/frankfurter-no-fetch-no-debt; the run of 2026-12-07 read "1/1 sub-unit(s) transient-failed" with no cause).
-BUDGET = 19
+# 19 -> 17: 2026-12-14, cnb names the year and the reason of a transient or structural year request
+# (fix/cnb-api-fallback; the runs of 2026-12-12/13 read "1/1 sub-unit(s) transient-failed" with no cause).
+BUDGET = 17
 
 
 class _Counter(ast.NodeVisitor):
