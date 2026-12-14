@@ -17,7 +17,14 @@ THE RULES PINNED HERE (each test names what goes red without its rule):
   * an API 200 with zero rows, no `rates` list or one malformed row is a failure, never `empty`;
   * a run that used the fallback says so in its message, also a no_change run, and no reader of the
     note in updater/health.py takes the sentence for a deferral or for progress;
-  * after one connection-level failure the next year gets one www attempt, not the ladder again.
+  * after one connection-level failure the next year gets one www attempt, not the ladder again;
+  * a body that breaks off (short body, broken chunk, bad encoding, a stall or reset in the body) is an
+    ANSWER: from www it is retried, then transient for the year, the API is never called and www is not
+    marked as down; from the API it is retried, then the fallback fails closed with the fixed reason
+    "body read failed". The header step and the body step are separate (stream=True), because a stall in
+    a body and a refused connection are the same exception class (follow-up of 2026-12-14). Pinned with
+    the fake wire AND on real 127.0.0.1 sockets;
+  * the fallback sentence holds updater/notes.FALLBACK_USED_NOTE, the words the daily mail looks for.
 
 The API values are the publisher's own, recorded from api.cnb.cz on 2026-12-14 (five of the thirty
 currencies, 2026-12-08 .. 2026-12-11). The year.txt text is built from the same figures in the
@@ -28,8 +35,12 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import os
+import socket
 import sys
+import threading
+import time as real_time
 import types
 
 import pyarrow as pa
@@ -75,15 +86,39 @@ def _api_payload(days):
 
 
 class _Resp:
-    def __init__(self, status, text="", payload=None):
+    """A stream=True response as requests gives it: the status is there, the body is read by .content
+    (and by .text / .json(), which go through .content). `body_error`: what that read raises."""
+
+    def __init__(self, status, text="", payload=None, body_error=None):
         self.status_code = status
-        self.text = text
+        self._text = text
         self._payload = payload
+        self._body_error = body_error
+        self.closed = False
+
+    @property
+    def content(self):
+        if self._body_error is not None:
+            raise self._body_error
+        return self._text.encode("utf-8")
+
+    @property
+    def text(self):
+        return self.content.decode("utf-8")
 
     def json(self):
+        self.content
         if self._payload is None:
             raise ValueError("not json")
         return self._payload
+
+    def close(self):
+        self.closed = True
+
+
+def body(err):
+    """A wire answer: the host answers 200 and reading the BODY raises `err`."""
+    return ("body", err)
 
 
 def _year_of(url, params):
@@ -94,9 +129,12 @@ def _year_of(url, params):
 def env(tmp_path, monkeypatch):
     """A local cnb store holding 2026-12-08 .. 2026-12-10, and a fake wire.
 
-    `wire.www`: "ok" (year.txt answers), "down" (ConnectionError), "timeout" (ConnectTimeout) or an int
-    HTTP status. `wire.api`: a function year -> payload | int status | Exception; default = the recorded
-    figures for 2026 and {"rates": []} for any other year."""
+    `wire.www`: "ok" (year.txt answers), "down" (ConnectionError), "timeout" (ConnectTimeout), an int
+    HTTP status, an Exception (raised by session.get: no answer), body(err) (200, then the body read
+    raises err), or a function year -> one of those (one answer per call). `wire.api`: a function
+    year -> payload | int status | Exception (raised by session.get) | body(err); default = the recorded
+    figures for 2026 and {"rates": []} for any other year. Every request must be made with stream=True
+    and every response must be closed (`wire.resps`)."""
     monkeypatch.setenv("AQUEDUCT_BACKEND", "local")
     root = str(tmp_path / "store")
     monkeypatch.setattr(config, "source_dir", lambda sid: os.path.join(root, sid))
@@ -113,29 +151,41 @@ def env(tmp_path, monkeypatch):
                              "value": pa.array(vs, pa.float64())}), path)
 
     w = types.SimpleNamespace(www="ok", api=None, calls=[], sleeps=[], merges=0, path=path,
-                              www_days=dict(DAYS), api_days=dict(DAYS))
+                              www_days=dict(DAYS), api_days=dict(DAYS), resps=[])
     w.api = lambda year: _api_payload(w.api_days) if year == 2026 else {"rates": []}
 
+    def answer(**kw):
+        w.resps.append(_Resp(**kw))
+        return w.resps[-1]
+
     class FakeSession:
-        def get(self, url, headers=None, timeout=None, params=None):
+        def get(self, url, headers=None, timeout=None, params=None, stream=None):
             host = "api" if url.startswith(C.API_YEAR) else "www"
             assert host == "api" or url.startswith(C.BASE + "?year="), url
+            assert stream is True, "the body must be read in its own step (stream=True)"
             year = _year_of(url, params)
             w.calls.append((host, year, timeout))
             if host == "www":
-                if w.www == "down":
+                mode = w.www(year) if callable(w.www) else w.www     # a function: one answer per call
+                if isinstance(mode, Exception):
+                    raise mode
+                if mode == "down":
                     raise requests.ConnectionError("Connection refused")
-                if w.www == "timeout":
+                if mode == "timeout":
                     raise requests.ConnectTimeout("connect timed out")
-                if isinstance(w.www, int):
-                    return _Resp(w.www)
-                return _Resp(200, text=_year_txt(w.www_days) if year == 2026 else "Date|1 AUD\n")
+                if isinstance(mode, int):
+                    return answer(status=mode)
+                if isinstance(mode, tuple):
+                    return answer(status=200, body_error=mode[1])
+                return answer(status=200, text=_year_txt(w.www_days) if year == 2026 else "Date|1 AUD\n")
             ans = w.api(year)
             if isinstance(ans, Exception):
                 raise ans
             if isinstance(ans, int):
-                return _Resp(ans)
-            return _Resp(200, payload=ans)
+                return answer(status=ans)
+            if isinstance(ans, tuple):
+                return answer(status=200, body_error=ans[1])
+            return answer(status=200, payload=ans)
 
     real_merge = merge.merge_and_write
 
@@ -457,3 +507,310 @@ def test_only_the_pinned_api_endpoint(env):
     api = [c for c in env.calls if c[0] == "api"]
     assert api[0] == ("api", 2026, (C.CONNECT_TIMEOUT_S, C.API_READ_TIMEOUT_S))
     assert len(api) == len({c[1] for c in api})                  # one request per year, no per-date loop
+
+
+# ---------------------------------------------------------------- a body that breaks off is an ANSWER
+# The four things a body read raises (measured on local sockets by the review of 2026-12-14, and again by
+# the socket tests below). A stall in the middle of a body is a plain requests.ConnectionError: by class it
+# is the same as "connection refused", so only the PHASE (session.get or the body read) tells them apart.
+BODY_ERRORS = [requests.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead"),
+               requests.exceptions.ContentDecodingError("failed to decode it"),
+               requests.ConnectionError("Read timed out."),
+               requests.ReadTimeout("read timed out")]
+_BODY_IDS = ["chunked", "decoding", "stall", "timeout"]
+
+
+def test_the_body_read_classes_and_why_class_alone_cannot_decide():
+    assert [type(e) for e in BODY_ERRORS] == [requests.exceptions.ChunkedEncodingError,
+                                              requests.exceptions.ContentDecodingError,
+                                              requests.ConnectionError, requests.ReadTimeout]
+    assert all(isinstance(e, C.BODY_READ_ERRORS) for e in BODY_ERRORS)
+    no_answer = (requests.Timeout, requests.ConnectionError)                 # what session.get() is caught for
+    assert [isinstance(e, no_answer) for e in BODY_ERRORS] == [False, False, True, True]
+    # the signal of a failed body read is no TransientError: no handler of the fallback's classes takes it
+    assert not issubclass(C._BodyReadFailed, (C.TransientError, requests.RequestException))
+
+
+@pytest.mark.parametrize("err", BODY_ERRORS, ids=_BODY_IDS)
+def test_api_body_read_error_is_retried_then_fails_closed(env, err):
+    """www gives no answer; every API answer breaks off in the body."""
+    env.www = "down"
+    env.api = lambda year: body(err)
+    sha = _sha(env.path)
+    res = C.update(None, None)
+    api_2026 = [c for c in env.calls if c[0] == "api" and c[1] == 2026]
+    assert len(api_2026) == C.API_TRIES == 2                     # the same retry count as its other transport errors
+    assert res.status == "partial", res.error
+    assert "2026: www.cnb.cz did not answer and the api.cnb.cz fallback failed - body read failed" in res.error
+    assert C.FALLBACK_SENTENCE not in res.error                  # it was tried, it was not USED
+    assert type(err).__name__ not in res.error and str(err) not in res.error    # a short fixed reason word
+    assert _sha(env.path) == sha and env.merges == 0
+    assert res.last_obs_date == LAST.isoformat()
+    assert env.resps and all(r.closed for r in env.resps)
+
+
+@pytest.mark.parametrize("err", BODY_ERRORS, ids=_BODY_IDS)
+def test_api_body_read_error_once_then_the_retry_supplies_the_year(env, err):
+    """The other half of the pair: the same error on the FIRST API attempt only - the retry is used."""
+    env.www = "down"
+    good, seen = env.api, []
+
+    def once(year):
+        seen.append(year)
+        return body(err) if len(seen) == 1 else good(year)
+
+    env.api = once
+    res = C.update(None, None)
+    assert res.status == "ok", res.error
+    assert [c[1] for c in env.calls if c[0] == "api"] == [2026, 2026]
+    assert C.FALLBACK_SENTENCE in res.error and "+5 new rows" in res.error
+    assert {k: v for k, v in _store(env.path).items() if k[1] == NEW} == _expected_new()
+    assert all(r.closed for r in env.resps)
+
+
+@pytest.mark.parametrize("err", BODY_ERRORS, ids=_BODY_IDS)
+def test_www_body_read_error_does_not_open_the_fallback(env, err):
+    """www ANSWERED and the body broke off: transient for the year after the full ladder, and the API is
+    never called - although it would answer (the default `env.api` holds the new fixing)."""
+    env.www = body(err)
+    sha = _sha(env.path)
+    res = C.update(None, None)
+    www_2026 = [c for c in env.calls if c[0] == "www" and c[1] == 2026]
+    assert "api" not in _hosts(env)
+    assert len(www_2026) == 5 == C.WWW_TRIES
+    assert all(c[2] == (C.CONNECT_TIMEOUT_S, 180) for c in www_2026)
+    assert [s for s in env.sleeps if s in (1, 2, 4, 8)][:4] == [1, 2, 4, 8]        # the primary's own ladder
+    assert res.status == "partial", res.error
+    assert "transient-failed" in res.error and "2026: cnb 2026: body read failed" in res.error
+    assert C.FALLBACK_SENTENCE not in res.error and "api.cnb.cz" not in res.error
+    assert _sha(env.path) == sha and env.merges == 0
+    assert len(env.resps) == 5 and all(r.closed for r in env.resps)
+
+    # CONTROL, the same store, the same API and the SAME exception object: raised by session.get() (no
+    # answer at all) it DOES open the fallback - for the two classes that session.get() is caught for.
+    if isinstance(err, (requests.Timeout, requests.ConnectionError)):
+        env.www, env.calls = err, []
+        res2 = C.update(None, None)
+        assert "api" in _hosts(env) and res2.status == "ok" and C.FALLBACK_SENTENCE in res2.error
+
+
+@pytest.mark.parametrize("err", BODY_ERRORS, ids=_BODY_IDS)
+def test_www_body_read_error_once_then_year_txt_answers(env, err):
+    seen = []
+
+    def once(year):
+        seen.append(year)
+        return body(err) if len(seen) == 1 else "ok"
+
+    env.www = once
+    res = C.update(None, None)
+    assert res.status == "ok", res.error
+    assert _hosts(env) == ["www", "www"]
+    assert C.FALLBACK_SENTENCE not in res.error
+    assert {k: v for k, v in _store(env.path).items() if k[1] == NEW} == _expected_new()
+    assert all(r.closed for r in env.resps)
+
+
+def test_www_body_read_error_does_not_mark_www_as_down(env):
+    """Two years, both answered with a broken body: the SECOND year still gets the whole ladder (5 attempts).
+    Only a year that got no answer shortens the next year to one attempt."""
+    env.www = body(BODY_ERRORS[2])
+    unit = types.SimpleNamespace(config={"revision_lookback_days": 400})     # anchor in 2025 -> two years
+    res = C.update(unit, None)
+    assert [c[1] for c in env.calls if c[0] == "www"] == [2025] * 5 + [2026] * 5
+    assert "api" not in _hosts(env) and res.status == "partial"
+    assert "2/2 sub-unit(s) transient-failed" in res.error
+
+
+def test_www_body_read_error_after_a_connection_failure_still_no_fallback_for_that_year(env):
+    """Year one: no answer -> the API. Year two: www answers and the body breaks off -> transient for that
+    year, ONE www attempt (the ladder was already spent in this run), and no API row of that year is used."""
+    env.api_days[dt.date(2025, 12, 31)] = dict(DAYS[LAST])
+    full = env.api
+    env.api = lambda year: ({"rates": [r for r in _api_payload(env.api_days)["rates"]
+                                       if r["validFor"].startswith(str(year))]} if year in (2025, 2026) else full(year))
+    env.www = lambda year: "down" if year == 2025 else body(BODY_ERRORS[0])
+    unit = types.SimpleNamespace(config={"revision_lookback_days": 400})     # anchor in 2025 -> two years
+    res = C.update(unit, None)
+    assert [c[1] for c in env.calls if c[0] == "www"] == [2025] * 5 + [2026]
+    # the API was asked for 2025 (the year www did not answer) and for 2026 ONLY as the canary's year of the
+    # stored max; no 2026 row from the API is written
+    assert res.status == "partial", res.error
+    assert "2026: cnb 2026: body read failed" in res.error
+    assert C.FALLBACK_SENTENCE in res.error and "year 2025 -" in res.error and "year 2025 2026" not in res.error
+    assert not any(k[1] == NEW for k in _store(env.path))
+
+
+# ---------------------------------------------------------------- the same rules on REAL sockets
+# A fake that raises where the author expects proves the handler, not the place: these run the two fetch
+# functions with a real requests.Session against 127.0.0.1 listeners that send raw bytes.
+_HDR = b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+_STALL_S = 3.0
+_READ_TIMEOUT_S = 0.4
+
+
+def _truncated(c):
+    c.sendall(_HDR + b"Content-Length: 1000\r\n\r\n" + b"x" * 100)
+
+
+def _stall_in_body(c):
+    c.sendall(_HDR + b"Content-Length: 1000\r\n\r\n" + b"x" * 100)
+    real_time.sleep(_STALL_S)
+
+
+def _broken_chunk(c):
+    c.sendall(_HDR + b"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nZZ\r\n")
+
+
+def _bad_gzip(c):
+    c.sendall(_HDR + b"Content-Encoding: gzip\r\nContent-Length: 20\r\n\r\n" + b"notgzipnotgzipnotgzi")
+
+
+def _stall_before_header(c):
+    real_time.sleep(_STALL_S)
+
+
+def _clean(payload: bytes):
+    def send(c):
+        c.sendall(_HDR + b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+    return send
+
+
+BODY_FAULTS = [_truncated, _stall_in_body, _broken_chunk, _bad_gzip]
+_FAULT_IDS = ["truncated", "stall in body", "broken chunk", "bad gzip"]
+
+
+@pytest.fixture
+def wire(monkeypatch):
+    """start(handler) -> (base url, hits): a 127.0.0.1 listener that runs `handler(connection)` once per
+    connection, after it read the request. `closed_port()` -> a base url nothing listens on."""
+    socks = []
+
+    def start(handler):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        s.listen(8)
+        socks.append(s)
+        hits = []
+
+        def one(c):
+            try:
+                c.settimeout(5)
+                c.recv(65536)
+                handler(c)
+            except OSError:
+                pass
+            finally:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+
+        def loop():
+            while True:
+                try:
+                    c, _ = s.accept()
+                except OSError:
+                    return
+                hits.append(1)
+                threading.Thread(target=one, args=(c,), daemon=True).start()
+
+        threading.Thread(target=loop, daemon=True).start()
+        return f"http://127.0.0.1:{s.getsockname()[1]}", hits
+
+    def closed_port():
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return f"http://127.0.0.1:{port}"
+
+    monkeypatch.setattr(C, "time", types.SimpleNamespace(sleep=lambda s: None))      # no retry sleeps
+    monkeypatch.setattr(C, "CONNECT_TIMEOUT_S", 3)
+    monkeypatch.setattr(C, "WWW_READ_TIMEOUT_S", _READ_TIMEOUT_S)
+    monkeypatch.setattr(C, "API_READ_TIMEOUT_S", _READ_TIMEOUT_S)
+    yield types.SimpleNamespace(start=start, closed_port=closed_port)
+    for s in socks:
+        s.close()
+
+
+def _session():
+    s = requests.Session()
+    s.trust_env = False                      # no proxy from the environment between the test and 127.0.0.1
+    return s
+
+
+@pytest.mark.parametrize("fault", BODY_FAULTS, ids=_FAULT_IDS)
+def test_socket_www_broken_body_is_transient_and_never_no_answer(wire, monkeypatch, fault):
+    base, hits = wire.start(fault)
+    monkeypatch.setattr(C, "BASE", base + "/year.txt")
+    with pytest.raises(C.TransientError) as ei:
+        C._fetch_year(_session(), 2026, tries=2)
+    assert not isinstance(ei.value, C.WwwNoAnswer), "a body-read error must not open the fallback"
+    assert str(ei.value) == "cnb 2026: body read failed"
+    assert len(hits) == 2                                        # retried on the ladder
+
+
+@pytest.mark.parametrize("how", ["refused", "stall before header"])
+def test_socket_www_no_answer_is_still_no_answer(wire, monkeypatch, how):
+    """CONTROL of the test above: with no status line at all the same function still raises WwwNoAnswer."""
+    base = wire.closed_port() if how == "refused" else wire.start(_stall_before_header)[0]
+    monkeypatch.setattr(C, "BASE", base + "/year.txt")
+    with pytest.raises(C.WwwNoAnswer):
+        C._fetch_year(_session(), 2026, tries=2)
+
+
+def test_socket_www_clean_body_is_returned(wire, monkeypatch):
+    text = _year_txt(DAYS)
+    base, hits = wire.start(_clean(text.encode("utf-8")))
+    monkeypatch.setattr(C, "BASE", base + "/year.txt")
+    got = C._fetch_year(_session(), 2026, tries=2)
+    assert got == text and len(hits) == 1
+    assert len(C._parse_year(got)) == 20
+
+
+@pytest.mark.parametrize("fault", BODY_FAULTS, ids=_FAULT_IDS)
+def test_socket_api_broken_body_fails_closed_with_the_fixed_reason(wire, monkeypatch, fault):
+    base, hits = wire.start(fault)
+    monkeypatch.setattr(C, "API_YEAR", base + "/daily-year")
+    with pytest.raises(C.ApiFallbackFailed) as ei:
+        C._fetch_year_api(_session(), 2026)
+    assert ei.value.reason == "body read failed" and str(ei.value) == "api.cnb.cz fallback failed (body read failed)"
+    assert len(hits) == C.API_TRIES == 2
+
+
+@pytest.mark.parametrize("how", ["refused", "stall before header"])
+def test_socket_api_no_answer_keeps_its_own_reason(wire, monkeypatch, how):
+    base = wire.closed_port() if how == "refused" else wire.start(_stall_before_header)[0]
+    monkeypatch.setattr(C, "API_YEAR", base + "/daily-year")
+    with pytest.raises(C.ApiFallbackFailed) as ei:
+        C._fetch_year_api(_session(), 2026)
+    assert ei.value.reason == "no answer"
+
+
+def test_socket_api_clean_json_and_non_json(wire, monkeypatch):
+    payload = _api_payload(DAYS)
+    base, hits = wire.start(_clean(json.dumps(payload).encode("utf-8")))
+    monkeypatch.setattr(C, "API_YEAR", base + "/daily-year")
+    assert C._fetch_year_api(_session(), 2026) == payload and len(hits) == 1
+    base, _ = wire.start(_clean(b"hello"))
+    monkeypatch.setattr(C, "API_YEAR", base + "/daily-year")
+    with pytest.raises(C.ApiFallbackFailed) as ei:
+        C._fetch_year_api(_session(), 2026)
+    assert ei.value.reason == "body is not JSON"
+
+
+# ---------------------------------------------------------------- the sentence holds the words the mail looks for
+def test_the_fallback_sentence_holds_the_shared_marker_and_its_words_are_unchanged(env):
+    from updater import notes
+    assert notes.FALLBACK_USED_NOTE == "fallback used"
+    assert notes.FALLBACK_USED_NOTE in C.FALLBACK_SENTENCE
+    assert C.FALLBACK_SENTENCE == "api.cnb.cz fallback used - www.cnb.cz did not answer"   # PR #377's words
+    env.www = "down"
+    used = C.update(None, None).error                            # the REAL message of a run on the fallback
+    assert sum(notes.FALLBACK_USED_NOTE in seg for seg in used.split("; ")) == 1
+    env.api = lambda year: 500
+    tried = C.update(None, None).error                           # tried and failed: not "used"
+    env.www, env.calls = "ok", []
+    primary = C.update(None, None).error                         # the primary route
+    assert notes.FALLBACK_USED_NOTE not in tried and notes.FALLBACK_USED_NOTE not in primary

@@ -42,9 +42,28 @@ The fallback is narrower than the primary path, on purpose:
   * a currency the API has and the store has never held is merged as year.txt
     would merge it, and is COUNTED AND NAMED in the result message (R278);
   * every run that used it says so in the result message (also a no_change
-    run), so a run on the fallback is visible in the digest.
+    run). The sentence holds notes.FALLBACK_USED_NOTE. It is in the run log
+    line of the unit, in the stored result message and in the run's row of
+    the `runs` table. The daily mail has a section "ran on a fallback route"
+    (send_digest.fallback_route_lines): it lists a unit, whatever its status,
+    when the NEWEST recorded run of that unit holds the words, with that
+    run's own time. It shows the last recorded run, which is the run of this
+    mail only when that time says so.
 Not used: exrates/daily?date= (it answers the PREVIOUS fixing for a weekend, a
 holiday and today before the fixing) and fxrates/* (a different list).
+
+A BODY THAT BREAKS OFF IS AN ANSWER, NOT "no HTTP answer". Both requests are
+made with stream=True, so the status line and headers come back from
+session.get() and the body is read in a second step (_read_body). What
+session.get() raises (Timeout, ConnectionError) keeps its meaning: no answer.
+What the body read raises (a body shorter than its length, a broken chunk, a
+body that does not decode, a stall or a reset in the middle of the body) is a
+body-read error: from www it is retried on the same ladder and then counts
+transient for the year with NO fallback and without marking www as down; from
+the API it is retried like the API's other transport errors and then fails
+the fallback closed ("body read failed"). Before 2026-12-14 the two phases
+were one call: a stall in the middle of a www body opened the fallback, and a
+broken body left update() as an unexpected error (unit transient_fail).
 
 COST WITH www DOWN. The primary keeps its 5 attempts and its 180 s read
 timeout, and gets an explicit CONNECT timeout (CONNECT_TIMEOUT_S). Before it,
@@ -64,6 +83,7 @@ import requests
 
 from ... import config, blob, merge
 from ...errors import TransientError
+from ...notes import FALLBACK_USED_NOTE
 from ..base import Result
 from ._common import Tally, finalize, revision_since
 
@@ -82,14 +102,34 @@ API_TRIES = 2
 API_READ_TIMEOUT_S = 60
 # The sentence a run on the fallback carries in its result message. It holds no "; ", no bracket and
 # no "(+N rows)", so no reader of the note in updater/health.py takes it for something else
-# (tests/test_cnb_api_fallback.py pins that).
-FALLBACK_SENTENCE = "api.cnb.cz fallback used - www.cnb.cz did not answer"
+# (tests/test_cnb_api_fallback.py pins that). The words "fallback used" are notes.FALLBACK_USED_NOTE,
+# which the daily mail looks for (send_digest.fallback_route_lines); the sentence's words are unchanged.
+FALLBACK_SENTENCE = f"api.cnb.cz {FALLBACK_USED_NOTE} - www.cnb.cz did not answer"
+# What reading the body of a stream=True response raises when the body breaks off, does not decode, stalls
+# or is reset (measured on local sockets, review of 2026-12-14). In THAT step all four mean: the host
+# answered and the body failed. The same ConnectionError / Timeout from session.get() mean: no answer.
+BODY_READ_ERRORS = (requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError,
+                    requests.ConnectionError, requests.Timeout)
 
 _CCY = re.compile(r"[A-Z]{3}$")
 
 
 class WwwNoAnswer(TransientError):
     """The last www.cnb.cz attempt for a year ended at connection level (no HTTP answer)."""
+
+
+class _BodyReadFailed(Exception):
+    """The host answered and reading the body failed. It never leaves the two fetch functions. It is not a
+    TransientError on purpose: no handler of WwwNoAnswer or ApiFallbackFailed can take it (R353)."""
+
+
+def _read_body(r) -> None:
+    """Read the whole body of a stream=True response (requests keeps it for .text / .json()). The caller
+    closes the response. Raises _BodyReadFailed."""
+    try:
+        r.content
+    except BODY_READ_ERRORS as e:
+        raise _BodyReadFailed(type(e).__name__)
 
 
 class ApiFallbackFailed(TransientError):
@@ -104,18 +144,28 @@ def _fetch_year(session, year, tries=WWW_TRIES) -> str:
     url = f"{BASE}?year={year}"
     for a in range(tries):
         try:
-            r = session.get(url, headers=UA, timeout=(CONNECT_TIMEOUT_S, WWW_READ_TIMEOUT_S))
+            r = session.get(url, headers=UA, timeout=(CONNECT_TIMEOUT_S, WWW_READ_TIMEOUT_S), stream=True)
         except (requests.Timeout, requests.ConnectionError) as e:
             if a == tries - 1:
                 raise WwwNoAnswer(f"cnb {year}: {e}")
             time.sleep(min(2 ** a, 30)); continue
-        if r.status_code == 200:
-            return r.text
-        if r.status_code in (429, 500, 502, 503, 504):
-            if a == tries - 1:
-                raise TransientError(f"cnb {year} HTTP {r.status_code}")
-            time.sleep(min(2 ** a, 30)); continue
-        raise TransientError(f"cnb {year} HTTP {r.status_code}")
+        try:
+            if r.status_code == 200:
+                try:
+                    _read_body(r)
+                except _BodyReadFailed:
+                    # www ANSWERED: never WwwNoAnswer, so never the fallback and never "www is down"
+                    if a == tries - 1:
+                        raise TransientError(f"cnb {year}: body read failed")
+                    time.sleep(min(2 ** a, 30)); continue
+                return r.text
+            if r.status_code in (429, 500, 502, 503, 504):
+                if a == tries - 1:
+                    raise TransientError(f"cnb {year} HTTP {r.status_code}")
+                time.sleep(min(2 ** a, 30)); continue
+            raise TransientError(f"cnb {year} HTTP {r.status_code}")
+        finally:
+            r.close()
     raise TransientError(f"cnb {year}: retry budget exhausted")
 
 
@@ -170,19 +220,28 @@ def _fetch_year_api(session, year, tries=API_TRIES):
     for a in range(tries):
         try:
             r = session.get(API_YEAR, params={"year": int(year)}, headers=UA,
-                            timeout=(CONNECT_TIMEOUT_S, API_READ_TIMEOUT_S))
+                            timeout=(CONNECT_TIMEOUT_S, API_READ_TIMEOUT_S), stream=True)
         except (requests.Timeout, requests.ConnectionError) as e:
             if a == tries - 1:
                 raise ApiFallbackFailed("no answer", str(e)[:200])
             time.sleep(1); continue
-        if r.status_code == 200:
-            try:
-                return r.json()
-            except ValueError:
-                raise ApiFallbackFailed("body is not JSON")
-        if r.status_code in (429, 500, 502, 503, 504) and a < tries - 1:
-            time.sleep(1); continue
-        raise ApiFallbackFailed(f"HTTP {r.status_code}")
+        try:
+            if r.status_code == 200:
+                try:
+                    _read_body(r)
+                except _BodyReadFailed:
+                    if a == tries - 1:
+                        raise ApiFallbackFailed("body read failed")
+                    time.sleep(1); continue
+                try:
+                    return r.json()
+                except ValueError:
+                    raise ApiFallbackFailed("body is not JSON")
+            if r.status_code in (429, 500, 502, 503, 504) and a < tries - 1:
+                time.sleep(1); continue
+            raise ApiFallbackFailed(f"HTTP {r.status_code}")
+        finally:
+            r.close()
     raise ApiFallbackFailed("no answer")
 
 

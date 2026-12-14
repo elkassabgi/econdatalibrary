@@ -41,6 +41,7 @@ SECTIONS = [
     ("not_saved", "that the record of the run was not saved (the state push did not succeed)"),
     ("_stuck", "the stuck-run alarm: the same failure run after run (health.repeat_failures)"),
     ("_release", "the release watch: publisher releases against the store's token (updater/release_watch.py)"),
+    ("_fbroute", "the ok units whose last recorded message says they ran on a fallback route (updater/fallback_marks.py)"),
 ]
 
 
