@@ -707,6 +707,43 @@ def launcher_watchdog_lines(beat, now) -> list:
     return out + [""]
 
 
+FALLBACK_ROUTE_HEAD = ("  ran on a fallback route - the NEWEST RECORDED pass of each unit below says so. The time is "
+                       "that pass's own (UTC): it is a pass of this mail's run only if that time is inside this run.")
+# runs rows that record no pass of the unit's fetcher: orchestrate writes `locked` when another run holds the
+# unit's lease and `window_stopped` when a window ended with all work deferred; `running` is health's other
+# neutral status (_STUCK_NEUTRAL_STATUSES). Such a row says nothing about the route of the last pass.
+FALLBACK_NOT_A_PASS = ("locked", "window_stopped", "running")
+
+
+def fallback_route_lines(runs, shown, mark) -> list:
+    """The units whose NEWEST `runs` row holds `mark` (notes.FALLBACK_USED_NOTE) in its note. [] when there is
+    none: no heading, no line.
+
+    WHY: an `ok` row of the mail shows id, status and data-through date only, so a unit that ended ok on a
+    fallback route looked the same as one on the primary route (R344, R419; the cnb review of 2026-12-14).
+    WHY THE RUNS TABLE AND NOT unit_state: a probe-matched pass moves unit_state.last_attempt_utc and leaves
+    last_error as it was (orchestrate: "vintage probe matched stored"), so that pair would print an OLD
+    message under a NEW time (R147, R23). A runs row holds one pass: its own time, status and note. Only the
+    newest PASS row of a unit counts, so after a later pass without the words (a pass on the primary route, a
+    probe match, a failure) the unit leaves the section. A row that is no pass (FALLBACK_NOT_A_PASS: the unit
+    was leased by another run, or its window stopped before any work) is not read: after it the unit stays
+    in the section with the time of its last pass. Any status is listed: a `partial` row under "Needs
+    attention" cuts its message before the sentence. This changes no status, count, subject or gate.
+    `runs`: health.read_runs rows, ordered by (ts_utc, id). `shown`: the (source_id, unit_id)
+    pairs the mail reports on, so a unit that unit_state no longer has leaves no line behind."""
+    newest = {}
+    for r in runs:
+        if r.get("status") not in FALLBACK_NOT_A_PASS:
+            newest[(r["source_id"], r["unit_id"])] = r
+    out = []
+    for (sid, uid), r in sorted(newest.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+        seg = next((s for s in str(r.get("note") or "").split("; ") if mark and mark in s), None)
+        if seg is not None and (sid, uid) in shown:
+            unit = sid if uid in (None, "", "_all") else f"{sid}/{uid}"
+            out.append(f"     {unit:20} {str(r.get('status')):10} recorded {r.get('ts_utc')}  {seg[:150]}")
+    return [FALLBACK_ROUTE_HEAD] + out + [""] if out else []
+
+
 def is_late(cadence: str, ts, now) -> bool:
     """True when `ts` is older than the source's cadence allows.
 
@@ -860,6 +897,21 @@ def main() -> None:
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
     bad = [r for r in rows if r[1] not in ("ok", "no_change", "partial", "transient_fail")]
+    # FALLBACK ROUTES: computed once, rendered in both bodies. Empty when no unit's newest run says it. Its own
+    # read-only read of the runs history; an unreadable history is SAID, never an empty section.
+    try:
+        from updater.health import read_runs_readonly as _read_runs  # noqa: PLC0415
+        from updater.notes import FALLBACK_USED_NOTE                  # noqa: PLC0415
+        _fc = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)      # the units unit_state still has
+        try:
+            _pairs = {(s, u) for s, u in _fc.execute("SELECT source_id, unit_id FROM unit_state")}
+        finally:
+            _fc.close()
+        _ids = {r[0] for r in rows}
+        _fbroute = fallback_route_lines(_read_runs(STATE), {p for p in _pairs if p[0] in _ids}, FALLBACK_USED_NOTE)
+    except Exception as _fe:                                          # noqa: BLE001
+        _fbroute = [f"  fallback routes: could not be read ({type(_fe).__name__}) - whether a unit ran on a "
+                    f"fallback route is unknown this morning", ""]
 
     # NOT IN THE LIVE TIER -> CANNOT IMPROVE. updater-daily.yml sets AQUEDUCT_LIVE_ONLY=1 and
     # orchestrate.py:1536 honours it, so a non-live source is never executed by the daily run and
@@ -1017,6 +1069,8 @@ def main() -> None:
     # LAUNCHER WATCHDOG (2026-11-12): the same beat, its GAVE-UP / CANNOT TELL / stale-look / pinned-hash lines
     _lwatch = launcher_watchdog_lines(_beat, dt.datetime.now(dt.timezone.utc))
     lines += _lwatch
+    if _fbroute:
+        lines += _fbroute
     for r in ok:
         # A "data through" frontier far in the future is a legitimate projection
         # horizon (e.g. official multi-year forecasts that
@@ -1102,6 +1156,8 @@ def main() -> None:
                             + "\n".join(
                                 f"<b style='color:{amber};'>{esc(l.rstrip())}</b>" if "BACKLOG (ATTENTION)" in l
                                 else esc(l.rstrip()) for l in _csvq if l.strip()) + "</pre>")
+    if _fbroute:                                # the same lines as the text body
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _fbroute if l.strip()))
 
     progress_html = ""
     if progress:

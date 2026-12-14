@@ -8,3 +8,13 @@ One constant per marker, imported by both sides (R142's marker rule)."""
 # health-read home (its booking or its unmapped-keys record failed). Written by orchestrate.run_once (review
 # AR-477 r5 F1/F3); send_digest.kind_of files it as UNHOMED, before SUBSET.
 UNHOMED_NOTE = "csv debt has NO HOME"
+
+# A result-message segment that holds these words says: this pass of the unit took rows from a FALLBACK route,
+# not from the primary one. A fallback that answers well ends `ok`, and an ok row of the mail shows no message,
+# so the route was invisible (R344, R419). A fetcher with a fallback route builds its sentence from this
+# constant and puts it in the message of EVERY pass that used the fallback (first: fetchers/cnb.py,
+# FALLBACK_SENTENCE). send_digest.fallback_route_lines lists the units whose NEWEST recorded pass holds it.
+# It changes no status and no gate. Keep the segment free of "; ", brackets and "(+N rows)". The words are
+# matched as a substring of any "; " segment of a run note: a sentence that says a fallback FAILED or was NOT
+# used must not contain them (cnb's failure sentence says "fallback failed").
+FALLBACK_USED_NOTE = "fallback used"
