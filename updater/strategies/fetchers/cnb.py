@@ -46,9 +46,10 @@ The fallback is narrower than the primary path, on purpose:
     line of the unit, in the stored result message and in the run's row of
     the `runs` table. The daily mail has a section "ran on a fallback route"
     (send_digest.fallback_route_lines): it lists a unit, whatever its status,
-    when the NEWEST recorded run of that unit holds the words, with that
-    run's own time. It shows the last recorded run, which is the run of this
-    mail only when that time says so.
+    when the NEWEST recorded pass of that unit holds the words, with that
+    pass's own time (a row that is no pass, e.g. `locked`, is not read). It
+    shows the last recorded pass, which is a pass of this mail's run only
+    when that time says so.
 Not used: exrates/daily?date= (it answers the PREVIOUS fixing for a weekend, a
 holiday and today before the fixing) and fxrates/* (a different list).
 

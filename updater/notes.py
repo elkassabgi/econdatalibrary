@@ -13,6 +13,8 @@ UNHOMED_NOTE = "csv debt has NO HOME"
 # not from the primary one. A fallback that answers well ends `ok`, and an ok row of the mail shows no message,
 # so the route was invisible (R344, R419). A fetcher with a fallback route builds its sentence from this
 # constant and puts it in the message of EVERY pass that used the fallback (first: fetchers/cnb.py,
-# FALLBACK_SENTENCE). send_digest.fallback_route_lines lists the units whose NEWEST recorded run holds it.
-# It changes no status and no gate. Keep the segment free of "; ", brackets and "(+N rows)".
+# FALLBACK_SENTENCE). send_digest.fallback_route_lines lists the units whose NEWEST recorded pass holds it.
+# It changes no status and no gate. Keep the segment free of "; ", brackets and "(+N rows)". The words are
+# matched as a substring of any "; " segment of a run note: a sentence that says a fallback FAILED or was NOT
+# used must not contain them (cnb's failure sentence says "fallback failed").
 FALLBACK_USED_NOTE = "fallback used"

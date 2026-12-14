@@ -12,6 +12,8 @@ THE RULES PINNED HERE:
     words (the primary route, a probe match, a failure) takes the unit out of the section, so an old
     message never stands under a new time (R147, R23; orchestrate's probe-matched branch moves
     unit_state.last_attempt_utc and keeps last_error);
+  * a later row that is no pass (`locked`, `window_stopped`, `running`) does NOT take the unit out: the
+    line stays, with the time of the pass on the fallback;
   * nothing matches -> no heading, no line, in neither body;
   * the section changes nothing else: subject, counts, the gate's verdicts and every other byte of both
     bodies are the same with and without it;
@@ -40,7 +42,8 @@ USED = f"+30 new rows; {SENTENCE} - year 2026 - 30 row(s) after the stored max t
 QUIET = f"no new rows; {SENTENCE} - year 2026 - 0 row(s) after the stored max taken from the API"
 T1, T2, T3 = "2026-12-12T06:10:00+00:00", "2026-12-13T06:10:00+00:00", "2026-12-14T06:10:00+00:00"
 PROBE_MATCH = "vintage probe matched stored (etag-1)"            # the note orchestrate writes for a probe match
-SHOWN = {"cnb", "bls", "other"}
+CNB = {("cnb", "_all")}                                          # the (source_id, unit_id) pairs of unit_state
+SHOWN = CNB | {("bls", "_all"), ("other", "flow_a"), ("other", "flow_b")}
 
 
 def _run(ts, sid="cnb", status="ok", note=USED, uid="_all", rid=None):
@@ -58,7 +61,7 @@ def test_a_unit_whose_newest_run_says_it_is_listed_with_that_runs_own_time():
     assert lines[1].split()[:4] == ["cnb", "ok", "recorded", T2]
     assert lines[1].endswith(USED.split("; ")[1])                # the segment that holds the words, not "+30 new rows"
     # the heading cannot be read as "today's run": it says stored state, and how to tell
-    assert "NEWEST RECORDED run" in sd.FALLBACK_ROUTE_HEAD
+    assert "NEWEST RECORDED pass" in sd.FALLBACK_ROUTE_HEAD
     assert "only if that time is inside this run" in sd.FALLBACK_ROUTE_HEAD
 
 
@@ -82,6 +85,33 @@ def test_an_older_run_on_the_fallback_is_not_shown_under_a_newer_run(later, why)
     assert _lines([later, _run(T2)]) != [], "control: the same two rows in the other order of time ARE listed"
 
 
+@pytest.mark.parametrize("status, note", [
+    ("locked", "locked: held by orch-1 until 2026-12-14T08:00:00+00:00"),
+    ("window_stopped", "window stop, no durable progress, all work deferred (streak 1): x"),
+    ("running", None),
+])
+def test_a_row_that_is_no_pass_does_not_take_the_unit_out_of_the_section(status, note):
+    """Review N1: the cloud pass meets the workstation's lease and writes a `locked` row. No pass ran since the
+    one on the fallback, so the line stays - with the time of the FALLBACK run (T2), never of the later row."""
+    lines = _lines([_run(T2), _run(T3, status=status, note=note)])
+    assert len(lines) == 3 and lines[1].split()[:4] == ["cnb", "ok", "recorded", T2] and T3 not in lines[1]
+    # the pair: a later row that IS a pass, on the primary route, takes the unit out (also after such a row)
+    assert _lines([_run(T2), _run(T3, status=status, note=note), _run(T3, note="+30 new rows")]) == []
+    # and a no-pass row alone, or after a primary-route pass, lists nothing
+    assert _lines([_run(T3, status=status, note=note)]) == []
+    assert _lines([_run(T2, note="+30 new rows"), _run(T3, status=status, note=note)]) == []
+
+
+def test_the_no_pass_statuses_are_the_ones_the_orchestrator_and_the_gate_use():
+    assert set(health._STUCK_NEUTRAL_STATUSES) <= set(sd.FALLBACK_NOT_A_PASS)
+    src = open(os.path.join(ROOT, "updater", "orchestrate.py"), encoding="utf-8").read()
+    for status in ("locked", "window_stopped"):
+        assert status in sd.FALLBACK_NOT_A_PASS and f'unit.unit_id, "{status}"' in src, status
+    # every status that is a result of a pass is read
+    for status in health._STUCK_SUCCESS_STATUSES + health._STUCK_FAIL_STATUSES:
+        assert status not in sd.FALLBACK_NOT_A_PASS, status
+
+
 def test_the_order_of_the_rows_decides_not_the_text_of_the_time():
     """health.read_runs orders by (ts_utc, id); the last row of a unit in that order is its newest."""
     lines = _lines([_run(T2, rid=1, note="+30 new rows"), _run(T2, rid=2)])
@@ -96,6 +126,7 @@ def test_the_order_of_the_rows_decides_not_the_text_of_the_time():
     ([_run(T2, status="partial", note="1/1 sub-unit(s) transient-failed; will retry [2026: www.cnb.cz did not "
            "answer and the api.cnb.cz fallback failed - no answer]")], "the fallback was tried, not used"),
     ([_run(T2, sid="left_the_registry")], "a source the mail does not report on"),
+    ([_run(T2, uid="a_unit_cnb_no_longer_has")], "a unit that unit_state no longer has (review defect d)"),
     ([_run(T2, note=USED.replace("fallback used", "fallback  used"))], "not the words"),
     ([], "no runs at all"),
 ], ids=lambda v: v if isinstance(v, str) else "")
@@ -193,7 +224,7 @@ def test_the_mail_lists_it_in_both_bodies_and_changes_nothing_else(tmp_path, mon
     assert marked["subject"] == plain["subject"]
 
     # the text body: the section, once, with the time of the run that says it (T3, not T1)
-    section = sd.fallback_route_lines([_run(T3)], {"cnb"}, MARK)
+    section = sd.fallback_route_lines([_run(T3)], CNB, MARK)
     assert len(section) == 3 and T3 in section[1] and SENTENCE in section[1]
     block = "".join(l + "\n" for l in section)
     assert marked["body"].count(block) == 1 and T1 not in marked["body"]
@@ -224,12 +255,54 @@ def test_a_partial_unit_on_the_fallback_is_listed_and_its_attention_row_and_the_
     _set_newest_cnb_note(tmp_path, both)                         # the same run: one year failed, one used the fallback
     _gate(tmp_path, monkeypatch, capsys)
     marked = _send(tmp_path, monkeypatch, capsys)
-    section = sd.fallback_route_lines([_run(T3, status="partial", note=both)], {"cnb"}, MARK)
+    section = sd.fallback_route_lines([_run(T3, status="partial", note=both)], CNB, MARK)
     block = "".join(l + "\n" for l in section)
     assert marked["subject"] == plain["subject"]
     assert marked["body"].replace(block, "") == plain["body"], "the attention row and the counts are as they were"
     assert _without_note_div(marked["html"], _html_block(section)) == plain["html"]
     assert section[1].split()[:2] == ["cnb", "partial"]
+
+
+def test_a_green_morning_stays_green_with_the_section(tmp_path, monkeypatch, capsys):
+    """Review D09: every other mail test here sends a FAILED run, where `healthy` is False before and after.
+    This one is a successful run with ok rows only: the main verdict must not move when the section has a line."""
+    _write_state(tmp_path, [c for c in CASES if c[0] == "bls"] + [("cnb", "ok", 1, "+30 new rows", 1, None)])
+    _add_run(tmp_path, T3, "ok", "+30 new rows")
+    _gate(tmp_path, monkeypatch, capsys)
+    plain = _send(tmp_path, monkeypatch, capsys, "success")
+    _set_newest_cnb_note(tmp_path, USED)
+    _gate(tmp_path, monkeypatch, capsys)
+    marked = _send(tmp_path, monkeypatch, capsys, "success")
+    assert sd.FALLBACK_ROUTE_HEAD in marked["body"] and sd.FALLBACK_ROUTE_HEAD not in plain["body"]
+    assert plain["subject"] == "econdatalibrary daily: OK — 2 sources current" == marked["subject"]
+    for sent in (plain, marked):
+        assert "All systems normal" in sent["html"] and "Needs attention" not in sent["html"]
+    section = sd.fallback_route_lines([_run(T3)], CNB, MARK)
+    assert marked["body"].replace("".join(l + "\n" for l in section), "") == plain["body"]
+    assert _without_note_div(marked["html"], _html_block(section)) == plain["html"]
+
+
+def test_the_mail_drops_a_line_of_a_unit_that_unit_state_no_longer_has(tmp_path, monkeypatch, capsys):
+    _write_state(tmp_path, MAIL_CASES)
+    con = _db(tmp_path)
+    con.execute("INSERT INTO runs(ts_utc,source_id,unit_id,status,obs,dur_s,note) VALUES(?,?,?,?,?,?,?)",
+                (T3, "cnb", "an_old_unit", "ok", 0, 1.0, USED))
+    con.commit()
+    con.close()
+    _gate(tmp_path, monkeypatch, capsys)
+    sent = _send(tmp_path, monkeypatch, capsys)
+    assert "NEWEST RECORDED" not in sent["body"] + sent["html"] and "an_old_unit" not in sent["body"]
+
+
+def test_the_mail_keeps_the_line_after_a_locked_row_with_the_time_of_the_fallback_run(tmp_path, monkeypatch, capsys):
+    _write_state(tmp_path, MAIL_CASES)
+    _add_run(tmp_path, T1, "ok", USED)                           # the last PASS: on the fallback
+    _add_run(tmp_path, T3, "locked", "locked: held by orch-1 until 2026-12-14T08:00:00+00:00")
+    _gate(tmp_path, monkeypatch, capsys)
+    sent = _send(tmp_path, monkeypatch, capsys)
+    section = sd.fallback_route_lines([_run(T1)], CNB, MARK)
+    assert "".join(l + "\n" for l in section) in sent["body"] and _html_block(section) in sent["html"]
+    assert f"recorded {T3}" not in sent["body"] and f"recorded {T3}" not in sent["html"]
 
 
 def test_a_note_with_html_characters_is_escaped_in_the_html_body(tmp_path, monkeypatch, capsys):

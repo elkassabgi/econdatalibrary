@@ -707,8 +707,12 @@ def launcher_watchdog_lines(beat, now) -> list:
     return out + [""]
 
 
-FALLBACK_ROUTE_HEAD = ("  ran on a fallback route - the NEWEST RECORDED run of each unit below says so. The time is "
-                       "that run's own (UTC): it is the run of this mail only if that time is inside this run.")
+FALLBACK_ROUTE_HEAD = ("  ran on a fallback route - the NEWEST RECORDED pass of each unit below says so. The time is "
+                       "that pass's own (UTC): it is a pass of this mail's run only if that time is inside this run.")
+# runs rows that record no pass of the unit's fetcher: orchestrate writes `locked` when another run holds the
+# unit's lease and `window_stopped` when a window ended with all work deferred; `running` is health's other
+# neutral status (_STUCK_NEUTRAL_STATUSES). Such a row says nothing about the route of the last pass.
+FALLBACK_NOT_A_PASS = ("locked", "window_stopped", "running")
 
 
 def fallback_route_lines(runs, shown, mark) -> list:
@@ -720,17 +724,21 @@ def fallback_route_lines(runs, shown, mark) -> list:
     WHY THE RUNS TABLE AND NOT unit_state: a probe-matched pass moves unit_state.last_attempt_utc and leaves
     last_error as it was (orchestrate: "vintage probe matched stored"), so that pair would print an OLD
     message under a NEW time (R147, R23). A runs row holds one pass: its own time, status and note. Only the
-    newest row of a unit counts, so after a later pass without the words (a pass on the primary route, a
-    probe match, a failure) the unit leaves the section. Any status is listed: a `partial` row under "Needs
+    newest PASS row of a unit counts, so after a later pass without the words (a pass on the primary route, a
+    probe match, a failure) the unit leaves the section. A row that is no pass (FALLBACK_NOT_A_PASS: the unit
+    was leased by another run, or its window stopped before any work) is not read: after it the unit stays
+    in the section with the time of its last pass. Any status is listed: a `partial` row under "Needs
     attention" cuts its message before the sentence. This changes no status, count, subject or gate.
-    `runs`: health.read_runs rows, ordered by (ts_utc, id). `shown`: the source ids the mail reports on."""
+    `runs`: health.read_runs rows, ordered by (ts_utc, id). `shown`: the (source_id, unit_id)
+    pairs the mail reports on, so a unit that unit_state no longer has leaves no line behind."""
     newest = {}
     for r in runs:
-        newest[(r["source_id"], r["unit_id"])] = r
+        if r.get("status") not in FALLBACK_NOT_A_PASS:
+            newest[(r["source_id"], r["unit_id"])] = r
     out = []
     for (sid, uid), r in sorted(newest.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
         seg = next((s for s in str(r.get("note") or "").split("; ") if mark and mark in s), None)
-        if seg is not None and sid in shown:
+        if seg is not None and (sid, uid) in shown:
             unit = sid if uid in (None, "", "_all") else f"{sid}/{uid}"
             out.append(f"     {unit:20} {str(r.get('status')):10} recorded {r.get('ts_utc')}  {seg[:150]}")
     return [FALLBACK_ROUTE_HEAD] + out + [""] if out else []
@@ -894,7 +902,13 @@ def main() -> None:
     try:
         from updater.health import read_runs_readonly as _read_runs  # noqa: PLC0415
         from updater.notes import FALLBACK_USED_NOTE                  # noqa: PLC0415
-        _fbroute = fallback_route_lines(_read_runs(STATE), {r[0] for r in rows}, FALLBACK_USED_NOTE)
+        _fc = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)      # the units unit_state still has
+        try:
+            _pairs = {(s, u) for s, u in _fc.execute("SELECT source_id, unit_id FROM unit_state")}
+        finally:
+            _fc.close()
+        _ids = {r[0] for r in rows}
+        _fbroute = fallback_route_lines(_read_runs(STATE), {p for p in _pairs if p[0] in _ids}, FALLBACK_USED_NOTE)
     except Exception as _fe:                                          # noqa: BLE001
         _fbroute = [f"  fallback routes: could not be read ({type(_fe).__name__}) - whether a unit ran on a "
                     f"fallback route is unknown this morning", ""]
