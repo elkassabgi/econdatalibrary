@@ -185,36 +185,75 @@ jobs:
           # merge_and_write holds one file live at once. Leaving it here would dispatch a
           # job that orchestrate._wrong_location skips, i.e. a green run that did nothing
           # (R35/R50). It updates on the workstation via tools/run_local_heavy.ps1.
-          # unctad_ictgoods ADDED 2026-12-14, LAST in the list so that its long leg cannot delay the other 34.
+          # unctad_ictgoods ADDED 2026-12-14, LAST in the list so that its long leg cannot delay the other 34
+          # (on a full-matrix run; every leg still shares the one aqueduct-updater group with updater-daily).
           # A DATED MEASUREMENT, not a property of the source (R284). UNCTAD release 10003 of US.IctGoods was
           # seen on 2026-12-14 (publisher metadata: version 10003, lastUpdated 2026-12-04; 10002 before). The
           # cloud daily run 49163264052 (2026-12-13) began the full re-pull and was cut at its 45-minute unit
           # limit (2,700 s, booked partial): measure M5058 alone took 1,761 s to walk (1,664 chunks) and
-          # measure M0100 was cut about 15 minutes in. A full pull is ABOUT 60 MIN - INFERRED: M0100 has not
-          # walked to the end on this release. Earlier full pulls in the daily took 2,062-2,733 s (a 2,700 s
+          # measure M0100 was cut about 15 minutes in. (Before the proof leg this comment INFERRED a full pull
+          # of about 60 min; see MEASURED below.) Earlier full pulls in the daily took 2,062-2,733 s (a 2,700 s
           # partial on 2026-08-27; 2,229 s on 2026-09-29), so the 45-minute limit was always marginal. Nothing
           # survives between cloud runs (the chunk spill is local disk) and a partial leaves the last success
-          # where it was, so the unit is due again on every pass. On this workflow the unit limit is 180 min.
-          # NOT MEASURED: the M0100 chunk count, the merge time and the memory on release 10003, and whether
-          # a merge that CHANGES rows ends ok (the one saved full pull, 2026-09-29, was no_change on release
-          # 10002). Memory: process peak 12,241 MB in the shared daily of 2026-09-29 (up from 9,689 MB during
-          # this unit; the 15 s sampler showed 10,226 MB at most, so it can miss about 2 GB); the parse of one
-          # measure added 2,073 MB on 2026-12-13; the peak on a clean runner is INFERRED at 8-12 GB of 16 GB.
-          # A GREEN LEG IS NOT THE RECEIPT. partial is not in the fail list of the run step, and a timeout, a
+          # where it was, so the unit is due again on every pass.
+          # THE TIME LIMITS OF A LEG (corrected 2026-12-14, ledger R2590: when it was merged this comment said
+          # that the unit limit on this workflow is 180 min, and that was false). The job env sets
+          # AQUEDUCT_UNIT_TIMEOUT_MIN 180 and AQUEDUCT_RUN_BUDGET_MIN 240; the 180 is an upper cap only.
+          # updater/orchestrate.py _unit_window_min() arms a SIGALRM window of
+          # min(unit timeout, half of what is left of the run budget), and it is computed twice: once for
+          # the change probe and again for the update (pull and merge). So each of the two windows is AT
+          # MOST 120 min at the start of a leg, less half of the minutes the run has used by then. A cut
+          # shows in ONE OF TWO ways. If the fetcher catches the timeout (in the chunk walk), the log has a
+          # "hard limit FIRED" line, the unit is booked partial and the leg is GREEN. If the timeout leaves
+          # the fetcher (for example in the merge), there is no FIRED line: the log has a
+          # "TIMEOUT unctad_ictgoods/_all" line, the summary word is timeout and the leg is RED.
+          # The line "per-unit hard timeout ARMED at <N> min" is printed once per run, for the probe window,
+          # as a whole number; the update window is
+          # not printed. The CSV phase comes after the update and has its own limits: a derive budget of
+          # min(45, minutes left) (soft: past it the remaining ids are DEFERRED, not failed) and a hard fence
+          # of min(60, minutes left + 2). These are not the only bounds: the fetcher also ends its network
+          # phase before the run budget ends (updater/strategies/fetchers/_unctad.py).
+          # MEASURED 2026-12-14, heavy run 49275769045: one unforced leg on release 10003, read in its log.
+          # A DATED MEASUREMENT of that release, not a property of the source (R284): measure again at each
+          # release. It REPLACES what this comment held before the leg as inferred or as not measured: a
+          # full pull of about 60 min; the M0100 chunk count; the merge time; the memory on release 10003;
+          # whether a merge that changes rows ends ok; a peak of 8-12 GB on a clean runner; a sampler that
+          # misses about 2 GB.
+          #   - status ok after a merge that changed rows; state push ok; the unit took 4,667 s (77.8 min).
+          #   - both measures walked 1,664 chunks (M5058, then M0100), 0 reused from the spill.
+          #   - probe, pull and merge: about 41.5 min in all; the log reads "ARMED at 120 min", and no
+          #     "hard limit FIRED" line.
+          #   - CSV phase: 2,167 s = about 36.1 min of the 45-minute derive budget (4,586 ids, 0 failed).
+          #     This is the tighter time margin. Past 45 min the remaining ids are deferred, not failed.
+          #   - memory: process peak_rss 14,083 MB on a runner with 15,983 MB of RAM (and 3,071 MB of swap).
+          #     The 15 s sampler showed 11,004 MB at most: it missed about 3 GB. Read peak_rss, not the sampler.
+          #   - older memory figures, kept as a dated record: process peak 12,241 MB in the shared daily of
+          #     2026-09-29 (up from 9,689 MB during this unit; the sampler showed 10,226 MB at most); the
+          #     parse of one measure added 2,073 MB on 2026-12-13.
+          # THE MEMORY HEADROOM IS THIN: about 1.9 GB of RAM on this release. A larger release can end in a
+          # kill (see STOP RULE and EXIT).
+          # A GREEN LEG IS NOT THE RECEIPT. partial is not in the fail list of the run step, and a timeout
+          # during the walk, a
           # gateway error or wrong keys are all booked partial (updater/strategies/fetchers/_unctad.py). The
           # receipt is the summary line ok or no_change for unctad_ictgoods/_all, its took / peak_rss line
           # with no "hard limit FIRED" line before it, two "chunk walk complete" lines, and no push-state
           # ABORT line.
           # STOP RULE: take the member out again THE SAME DAY (one revert) if its first real leg is killed
-          # (exit 137 or 143, or the runner is lost), or ends partial at the 180-minute limit, or ends partial
+          # (exit 137 or 143, or the runner is lost), or is cut by the armed window (at most 120 min,
+          # see above; not the 180 of the env): partial after a "hard limit FIRED" line, or the summary word
+          # timeout after a "TIMEOUT unctad_ictgoods/_all" line (a red leg), or ends partial
           # because the CSV phase demoted it. The unit then stays due, and every heavy cron (2 a day) would
-          # repeat a 60-minute pull in the shared group while the daily still loses 45 minutes. One lost
+          # repeat the pull (the measured leg took 78 min in all) in the shared group while the daily still
+          # loses 45 minutes. One lost
           # state push is NOT a stop: the next leg retries.
           # KNOWN COST KEPT: the source stays live: true, so the daily still probes it. At the next UNCTAD
           # release the daily may reach it before a heavy leg does and lose 45 minutes once or twice. On a
           # day with no release this leg is one probe: the 34 legs of run 49202073025 took 1.4-2.6 min each.
           # EXIT: remove the member when a chunk spill survives between runs, or when the source gets
           # another route (the desktop, or an exclusion on the daily side).
+          # EXIT, MEMORY (added 2026-12-14 after the proof leg): the headroom is thin (14,083 MB of 16 GB), so
+          # BEFORE a larger release of this dataset the member leaves this matrix for another route, or for a
+          # merge that does not hold all rows. Do not wait for the kill.
           ALL='["un_wpp","bundesbank","imf_gfsbs_direct","imf_gfscofog_direct","imf_gfssfcp_direct","imf_gfssoef_direct","imf_gfssoo_direct","imf_gfsssuc_direct","imf_pip_direct","imf_dip_direct","imf_mfsdc_direct","imf_mfsma_direct","imf_mfsofc_direct","imf_mfsfmp_direct","imf_mfsir_direct","imf_bopagg_direct","imf_psbs_direct","imf_ctot_direct","imf_sdg_direct","imf_namain_direct","imf_icsd_direct","imf_fd_direct","imf_hpd_direct","imf_gslgrghts_direct","imf_gslepm_direct","imf_gssdo_direct","imf_gsatf_direct","imf_gsli_direct","imf_er_direct","imf_eer_direct","imf_ls_direct","imf_pi_direct","imf_piwca_direct","imf_qgfs_direct","unctad_ictgoods"]'
           REQ='${{ inputs.source }}'
           if [ -z "$REQ" ]; then
@@ -262,6 +301,9 @@ jobs:
       # was 23 min but PIP's exceeds 45, and a kill here just wastes the dedicated slot.
       # 180 keeps a hung unit bounded far below the 240-min budget + 300-min job ceiling,
       # with teardown headroom (the R66b rule: bound INSIDE with room to push state).
+      # (2026-12-14, ledger R2590: 180 is an UPPER CAP only. updater/orchestrate.py _unit_window_min() arms
+      # min(180, half of what is left of the run budget), so with the budget of 240 a window is at most
+      # 120 min at the start of a leg: the half-budget clamp binds first.)
       #
       # (2026-08-16: an imts-only 260/270 override lived here for ONE run — it proved the
       # 180-min SIGALRM was not imts's binding constraint: with 260 available it OOM-died
