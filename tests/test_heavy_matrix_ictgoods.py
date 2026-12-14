@@ -38,9 +38,10 @@ RUN_STEP_ID = "run_updater"
 # tools/audit_schedule_coverage.py, tools/status_where_and_proven.py, catalog/gen_site.py), here anchored to a
 # whole line of the script; test_the_registry_reader_sees_the_same_list holds the two readings together.
 ALL_RE = re.compile(r"\s*ALL='(\[[^']*\])'\s*")
-# Ways to pass secrets without naming them, or by an index this test would have to resolve: refused anywhere.
-BLANKET_RES = (re.compile(r"tojson\s*\(\s*secrets\s*\)", re.I), re.compile(r"secrets\s*\[", re.I),
-               re.compile(r"secrets\s*:\s*inherit", re.I))
+# The word `secrets` in any use that is not `secrets.<PLAIN_NAME>`: toJSON(secrets), toJSON(secrets.*),
+# `${{ secrets }}`, secrets['X'], `secrets: inherit`. Such a use passes keys without naming them (or by an index
+# this test would have to resolve), so it is refused anywhere in the file outside comment lines.
+UNNAMED_SECRETS_RE = re.compile(r"(?<![\w.-])secrets\b(?!\.[A-Za-z_][A-Za-z0-9_]*(?![\w.*\[(]))", re.I)
 # A reference to one of the UNCTAD secrets in any spelling GitHub accepts (names are case-insensitive):
 # secrets.UNCTAD_X, secrets['UNCTAD_X'], secrets["UNCTAD_X"].
 SECRET_REF_RE = re.compile(r"secrets\s*(?:\.\s*|\[\s*['\"])\s*(unctad_[a-z0-9_]*)", re.I)
@@ -108,8 +109,9 @@ def unctad_touches(wf: dict) -> list:
     for path, value in leaves(wf):
         key = path[-1] if path else ""
         text = value if isinstance(value, str) else ""
-        if (isinstance(key, str) and "UNCTAD_" in key.upper()) or SECRET_REF_RE.search(text) \
-                or any(r.search(text) for r in BLANKET_RES):
+        code = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+        if (isinstance(key, str) and ("UNCTAD_" in key.upper() or key.lower() == "secrets")) \
+                or SECRET_REF_RE.search(text) or UNNAMED_SECRETS_RE.search(code):
             out.append((path, value))
     return out
 
@@ -177,11 +179,16 @@ def problems_raw_text(text: str) -> list:
     want = sorted(f"{name}: {wanted_expr(name)}" for name in SECRETS)
     if sorted(" ".join(r.split()) for r in refs) != want:
         out.append(f"the lines that reference an UNCTAD secret must be exactly {want}, found {refs}")
-    for r in BLANKET_RES:
-        hit = [ln.strip() for ln in lines if r.search(ln)]
-        if hit:
-            out.append(f"secrets are passed without their names ({r.pattern}): {hit}")
+    hit = [ln.strip() for ln in lines if UNNAMED_SECRETS_RE.search(ln)]
+    if hit:
+        out.append(f"`secrets` is used in a form that is not secrets.<NAME>: {hit}")
     return out
+
+
+def problems_one_leg_at_a_time(wf: dict) -> list:
+    """LAST_WHY rests on this: the legs of the heavy job run one at a time."""
+    got = wf["jobs"]["heavy"]["strategy"].get("max-parallel")
+    return [] if got == 1 and got is not True else [f"the heavy job's max-parallel must be 1, found {got!r}"]
 
 
 def secret_names(wf: dict) -> set:
@@ -228,6 +235,7 @@ def test_member_is_in_the_heavy_matrix_exactly_once(heavy):
 
 def test_member_is_the_last_of_the_heavy_matrix(heavy):
     assert problems_member_last(heavy) == []
+    assert problems_one_leg_at_a_time(heavy) == []
 
 
 def test_unctad_secrets_are_on_the_updater_step_and_conditional_on_the_member(heavy):
@@ -238,7 +246,9 @@ def test_no_unctad_key_or_secret_anywhere_else_in_the_heavy_workflow(heavy, heav
     assert problems_secrets_elsewhere(heavy) == []
     # the instrument sees the two real references (a walk that found nothing would pass the line above)
     assert len(unctad_touches(heavy)) == 2
-    assert set(heavy["jobs"]) == {"guard", "setup", "heavy"}
+    assert set(heavy["jobs"]) == {"guard", "setup", "heavy"}, (
+        "updater-heavy.yml has a job this test does not know. The walk above already covers every job; add the "
+        "new job's name here once you have checked that it needs no UNCTAD key.")
     for job_name, job in heavy["jobs"].items():
         assert not [k for k in (job.get("env") or {}) if "UNCTAD" in str(k).upper()], job_name
     assert not [k for k in (heavy.get("env") or {}) if "UNCTAD" in str(k).upper()]
@@ -358,6 +368,28 @@ def m_all_secrets_on_another_step(wf):
     other["env"] = {"EVERYTHING": "${{ toJSON(secrets) }}"}
 
 
+def m_all_secrets_star_on_another_step(wf):
+    other = [s for s in wf["jobs"]["heavy"]["steps"] if s.get("id") == "pull_state"][0]
+    other["env"] = {"EVERYTHING": "${{ toJSON(secrets.*) }}"}
+
+
+def m_secrets_object_as_env(wf):
+    other = [s for s in wf["jobs"]["heavy"]["steps"] if s.get("id") == "pull_state"][0]
+    other["env"] = "${{ secrets }}"
+
+
+def m_secrets_inherit(wf):
+    wf["jobs"]["heavy"]["secrets"] = "inherit"
+
+
+def m_max_parallel_2(wf):
+    wf["jobs"]["heavy"]["strategy"]["max-parallel"] = 2
+
+
+def m_max_parallel_gone(wf):
+    del wf["jobs"]["heavy"]["strategy"]["max-parallel"]
+
+
 def m_a_third_unctad_secret(wf):
     _run_env(wf)["UNCTAD_OTHER"] = "${{ matrix.source == '" + MEMBER + "' && secrets.UNCTAD_OTHER || '' }}"
 
@@ -383,6 +415,11 @@ MUTANTS = [
     (m_all_secrets_on_another_step, problems_secrets_elsewhere),
     (m_a_third_unctad_secret, problems_secrets_elsewhere),
     (m_a_third_unctad_secret, problems_step_secrets),
+    (m_all_secrets_star_on_another_step, problems_secrets_elsewhere),
+    (m_secrets_object_as_env, problems_secrets_elsewhere),
+    (m_secrets_inherit, problems_secrets_elsewhere),
+    (m_max_parallel_2, problems_one_leg_at_a_time),
+    (m_max_parallel_gone, problems_one_leg_at_a_time),
 ]
 
 
@@ -416,7 +453,19 @@ def test_moving_the_member_keeps_the_membership_check_clean_and_names_the_remedy
     m_member_not_last(wf)
     assert problems_member(wf) == []
     (msg,) = problems_member_last(wf)
-    assert "put a new member BEFORE it" in msg and "'imf_qgfs_direct'" in msg
+    was_second_last = matrix_members(heavy)[-2]
+    assert "put a new member BEFORE it" in msg and repr(was_second_last) in msg
+
+
+def test_a_new_member_put_before_the_member_passes(heavy):
+    """The remedy the failure text gives must itself pass: a new member placed before unctad_ictgoods."""
+    wf = copy.deepcopy(heavy)
+    _edit_list(wf, lambda m: m.insert(m.index(MEMBER), "member_added_by_this_test"))
+    assert "member_added_by_this_test" in matrix_members(wf) and len(matrix_members(wf)) == len(matrix_members(heavy)) + 1
+    assert problems_member(wf) == [] and problems_member_last(wf) == []
+    m_member_not_last(wf)
+    (msg,) = problems_member_last(wf)
+    assert repr("member_added_by_this_test") in msg
 
 
 RAW_MUTANTS = [
@@ -434,6 +483,10 @@ RAW_MUTANTS = [
                                         "      AQUEDUCT_BACKEND: r2\n      ALL_OF_THEM: ${{ toJSON(secrets) }}\n")),
     ("index form", lambda t: t.replace("      AQUEDUCT_BACKEND: r2\n",
                                        "      AQUEDUCT_BACKEND: r2\n      X: ${{ secrets['UNCTAD_API_KEY'] }}\n")),
+    ("all secrets star", lambda t: t.replace("      AQUEDUCT_BACKEND: r2\n",
+                                             "      AQUEDUCT_BACKEND: r2\n      E: ${{ toJSON(secrets.*) }}\n")),
+    ("secrets object", lambda t: t.replace("        id: pull_state\n",
+                                           "        id: pull_state\n        env: ${{ secrets }}\n")),
     ("inherit", lambda t: t.replace("    timeout-minutes: 300\n", "    timeout-minutes: 300\n    secrets: inherit\n")),
 ]
 

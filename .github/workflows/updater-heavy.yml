@@ -202,9 +202,13 @@ jobs:
           # updater/orchestrate.py _unit_window_min() arms a SIGALRM window of
           # min(unit timeout, half of what is left of the run budget), and it is computed twice: once for
           # the change probe and again for the update (pull and merge). So each of the two windows is AT
-          # MOST 120 min at the start of a leg, less half of the minutes the run has used by then. A window
-          # that cuts the unit prints a "hard limit FIRED" line. The line "per-unit hard timeout ARMED at
-          # <N> min" is printed once per run, for the probe window, as a whole number; the update window is
+          # MOST 120 min at the start of a leg, less half of the minutes the run has used by then. A cut
+          # shows in ONE OF TWO ways. If the fetcher catches the timeout (in the chunk walk), the log has a
+          # "hard limit FIRED" line, the unit is booked partial and the leg is GREEN. If the timeout leaves
+          # the fetcher (for example in the merge), there is no FIRED line: the log has a
+          # "TIMEOUT unctad_ictgoods/_all" line, the summary word is timeout and the leg is RED.
+          # The line "per-unit hard timeout ARMED at <N> min" is printed once per run, for the probe window,
+          # as a whole number; the update window is
           # not printed. The CSV phase comes after the update and has its own limits: a derive budget of
           # min(45, minutes left) (soft: past it the remaining ids are DEFERRED, not failed) and a hard fence
           # of min(60, minutes left + 2). These are not the only bounds: the fetcher also ends its network
@@ -228,14 +232,16 @@ jobs:
           #     parse of one measure added 2,073 MB on 2026-12-13.
           # THE MEMORY HEADROOM IS THIN: about 1.9 GB of RAM on this release. A larger release can end in a
           # kill (see STOP RULE and EXIT).
-          # A GREEN LEG IS NOT THE RECEIPT. partial is not in the fail list of the run step, and a timeout, a
+          # A GREEN LEG IS NOT THE RECEIPT. partial is not in the fail list of the run step, and a timeout
+          # during the walk, a
           # gateway error or wrong keys are all booked partial (updater/strategies/fetchers/_unctad.py). The
           # receipt is the summary line ok or no_change for unctad_ictgoods/_all, its took / peak_rss line
           # with no "hard limit FIRED" line before it, two "chunk walk complete" lines, and no push-state
           # ABORT line.
           # STOP RULE: take the member out again THE SAME DAY (one revert) if its first real leg is killed
-          # (exit 137 or 143, or the runner is lost), or ends partial after a "hard limit FIRED" line (the
-          # armed window: at most 120 min, see above; not the 180 of the env), or ends partial
+          # (exit 137 or 143, or the runner is lost), or is cut by the armed window (at most 120 min,
+          # see above; not the 180 of the env): partial after a "hard limit FIRED" line, or the summary word
+          # timeout after a "TIMEOUT unctad_ictgoods/_all" line (a red leg), or ends partial
           # because the CSV phase demoted it. The unit then stays due, and every heavy cron (2 a day) would
           # repeat the pull (the measured leg took 78 min in all) in the shared group while the daily still
           # loses 45 minutes. One lost
