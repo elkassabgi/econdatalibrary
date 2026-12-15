@@ -566,8 +566,12 @@ def dispatch_shadow(sched: dict, runs: dict | None, now: dt.datetime, heartbeat:
             flags.append(f"dispatcher heartbeat {'unreadable' if hb is None else _iso(hb)} is older than "
                          f"{int(DISPATCH_HEARTBEAT_STALE.total_seconds() // 60)} min")
         # L-c (AR-470 round 2): line 2 is the dispatcher's process-check field. "unreadable" means it blocks every
-        # dispatch (fail safe) because a powershell command line cannot be read - V2 is stalled while the loop lives.
-        # A heartbeat with no line 2 is from a dispatcher before this field; an unparsable one is flagged.
+        # dispatch (fail safe) because a powershell command line cannot be read and that process is young or of
+        # unknown age, or has a child process - V2 is stalled while the loop lives. "waived" means it DISPATCHES
+        # past unreadable powershells that are all old and childless: said in the dispatcher text, not a flag
+        # (nothing is stalled). A value this reader does not know is FLAGGED: a new word for a block must never
+        # read as "fine". A heartbeat with no line 2 is from a dispatcher before this field; an unparsable one is
+        # flagged.
         if second:
             try:
                 field = json.loads(second)
@@ -580,8 +584,14 @@ def dispatch_shadow(sched: dict, runs: dict | None, now: dt.datetime, heartbeat:
                 flags.append(f"dispatcher BLOCKED since {field.get('unreadable_since')}: its process check cannot read "
                              f"{field.get('unreadable_procs')} powershell command line(s), so it dispatches no slot "
                              f"(fail safe); {field.get('blocked_looks')} blocked look(s), last {field.get('last_seen_utc')}")
+            elif field.get("process_check") == "waived":
+                disp += (f" (process check: WAIVER of {field.get('waived_procs')} unreadable powershell older than "
+                         f"{field.get('older_than_min')} min, since {field.get('waived_since')})")
             elif field.get("process_check") == "unknown":
                 flags.append("dispatcher state file unreadable: it dispatches nothing until a person fixes it")
+            elif field.get("process_check") not in ("clear", "not_checked_yet"):
+                flags.append(f"dispatcher heartbeat: process_check is {str(field.get('process_check'))[:40]!r}, a "
+                             f"value this alarm does not know - it may be a block")
     except FileNotFoundError:
         disp = "not installed (no heartbeat file)"
     except Exception as e:  # noqa: BLE001

@@ -20,7 +20,8 @@ ONE LOOK (the loop looks once a minute; `--once` is one look):
   - THE ORDER, under the critical-section lock shared with `manual` (one dispatcher at a time):
       1. write the marker (logs/econ_dispatch.marker; the gate blocks for 10 min after it);
       2. logs/local_heavy.lock absent;            (run_local_heavy.ps1 takes that lock atomically, THEN re-asks
-      3. no run_local_heavy.ps1 process;           the gate: of the two orders, one side always backs off)
+      3. no run_local_heavy.ps1 process, and no    the gate: of the two orders, one side always backs off)
+         powershell with an unreadable command line that cannot be waived (rule L-c);
       4. both writers' listings, read through the gate's read_unfiltered / read_sched (an empty listing is
          re-read and, still empty, means "do not dispatch", R1660), show NO unfinished run (queued, pending,
          in progress, waiting): R81/R291 - never dispatch while a run is pending;
@@ -40,6 +41,15 @@ local_heavy.lock (derive_csv_bulk --clear-owed-only, clear_csv_desktop_owed, cle
 prune_series_cursors) are NOT seen here at all. Some of them ask the gate (which blocks on the marker) before they
 start; others ask nothing. A dispatch can therefore land inside such a lane's pull..push - the state CAS (R5) is
 then the only guard, as for any cloud run today. Run those lanes only while this dispatcher is stopped (STOP file).
+The process check (step 3) is the only guard against a pass this program cannot see through the lock or the
+marker: a -SkipCiCheck pass before its lock, a pass run from ANOTHER checkout (its lock and marker are its own),
+and a live pass whose lock file is gone. A pass that is typed INSIDE an open interactive powershell runs in that
+window's process, whose command line never names the script (measured 2026-12-15): such a pass was never seen
+by the pattern match. The waiver of rule L-c gives up three more things: such a typed pass in an old ELEVATED
+window with -SkipCiCheck, in the instants that window has no child process (before the waiver that window
+blocked everything); a clock stepped FORWARD by more than UNREADABLE_BLOCKS_FOR, which makes a young process
+read old; and an elevated pass of another checkout, or one whose lock is gone, that is older than the limit, at
+an instant with no child process.
 
 FILES (under --root/logs): econ_dispatch.log, econ_dispatch.state.json, econ_dispatch.heartbeat,
 econ_dispatch.marker, econ_dispatch.cs.lock (critical section), econ_dispatch.loop.lock (one loop per root).
@@ -52,10 +62,27 @@ INSTALL HARDENING (AR-470 round 2, low findings L-a, L-b, L-c):
        checkout still derives its lock and its gate from its own checkout, and the live guard script
        (RELAUNCH_GUARD.ps1, machine-local, not in git) starts run_local_heavy.ps1 from THIS checkout. In
        production that is E:\\research\\econfindatalibrary; a clone anywhere else is refused (root_problems()).
-  L-c  a powershell whose command line cannot be read still blocks every dispatch (fail safe: it may be a
-       run_local_heavy.ps1). The block is no longer silent: a LOUD log line at most once per LOUD_EVERY, the
-       state field "process_check", and the same field on line 2 of the heartbeat, which the slot alarm's
-       shadow (tools/scheduler_stall.py dispatch_shadow) reads and flags.
+  L-c  a powershell whose command line cannot be read (elevated, or another log-on session) may be a
+       run_local_heavy.ps1, so it BLOCKS every dispatch (fail safe) - unless it can be WAIVED. It is waived only
+       when BOTH hold in one process listing: it is at least UNREADABLE_BLOCKS_FOR old (a pass takes its lock or
+       exits long before that age; the numbers are at the constant), AND it has no child process other than
+       conhost.exe (a pass at work always has a python child: the gate, the pull, the updater, the push; an
+       idle window has none). A young one, one whose age or children cannot be measured, and one with any
+       other child block as before. A READABLE run_local_heavy.ps1 blocks at any age and wins over every
+       waiver. Until 2026-12 every unreadable powershell blocked with no way out, and a window left open
+       stopped every dispatch for days.
+       Nothing here is silent: the state field "process_check" ("unreadable" = blocked, "waived" = dispatching
+       past the listed processes, "clear") with each process's pid, creation time and age; the same field on
+       line 2 of the heartbeat, which the slot alarm's shadow (tools/scheduler_stall.py dispatch_shadow) reads;
+       a LOUD log line when a block or a waiver starts and at most once per LOUD_EVERY after; and every
+       DISPATCHED line made under a waiver names the waived pids.
+       WHAT THE WAIVER GIVES UP: (1) a pass typed INSIDE an old elevated window with -SkipCiCheck, in the
+       instants that window has no child process (between two python calls, before its lock). The same pass
+       in a window whose command line CAN be read was never seen. `powershell -File ...` starts a NEW
+       process, which is young and blocks. (2) A clock that is stepped FORWARD by more than
+       UNREADABLE_BLOCKS_FOR makes a young process read old; this cannot be detected. A clock stepped back
+       gives a negative age, which blocks. (3) A pass of ANOTHER checkout, or one whose lock is gone, that is
+       elevated, older than the limit and at an instant with no child process.
   The loop also holds a named mutex (Local\\EconSlotDispatchLoop_<root>) besides the loop lock: one copy per
   root in a log-on session. Launcher draft (NOT installed): tools/machine/EconSlotDispatch.cmd.draft.
 TEST GUARDS (copied from the hfdatalibrary daily dispatch starter): without --gh the REAL gh is used, so
@@ -86,6 +113,22 @@ GH_TIMEOUT_S = 60
 LOCAL_PASS_SCRIPT = "run_local_heavy.ps1"
 _IS_WINDOWS = os.name == "nt"              # the process check is a CIM query (tests patch this, not os.name)
 LOUD_EVERY = dt.timedelta(minutes=60)     # L-c: the "process check unreadable" line repeats at most this often
+# L-c: a powershell with an unreadable command line blocks a dispatch while it is YOUNGER than this (age = now -
+# Win32_Process.CreationDate of the same row, both in UTC, both read by the one powershell call). The value is a
+# JUDGEMENT, not a derived limit: the code gives NO hard bound for the time a run_local_heavy.ps1 can live before
+# it takes logs/local_heavy.lock or exits (its source lister and its core.cutover call have no timeout). What is
+# known:
+#   - the bounded part: before the lock a pass makes two gate calls, each at most gate_call_ceiling_s() (every gh
+#     call at its 60 s timeout, every empty listing re-read, one jobs read per titled run) = 2 x 2,416 s =
+#     80.5 min;
+#   - measured 2026-12-15 on 617 pass logs (logs/local_heavy_20261112-* to 20261215-*): at most 81 s from the
+#     first log line to the last line before the lock (the 31 passes that took it), at most 410 s to the exit
+#     of a tick that stopped before the lock. A pass that hung and was killed before the lock writes no later
+#     line, so the logs are a lower bound for hung passes.
+# 180 min is 2.2 x the bounded part. tests/test_slot_dispatch.py fails if this is set below 180 min, or if the
+# gate's own bounds grow until it is less than 2 x the bounded part.
+UNREADABLE_BLOCKS_FOR = dt.timedelta(minutes=180)
+WAIVER_CHILD_NAMES = frozenset({"conhost.exe"})   # L-c: the only child an idle powershell window has
 GUARD_SCRIPT = "RELAUNCH_GUARD.ps1"         # L-b: the machine-local script that starts run_local_heavy.ps1
 MUTEX_PREFIX = "Local\\EconSlotDispatchLoop_"
 # L-b: how tools/run_local_heavy.ps1 derives its lock and its gate from its OWN checkout. If one of these lines
@@ -238,41 +281,175 @@ class FileLock:
             self.fh = None
 
 
-# The process check. A run_local_heavy.ps1 between its first gate read and taking the lock is visible ONLY as a
-# process (the runner reads the gate long before it takes the lock), so this check is what covers that gap. The
-# checker is itself a powershell whose command line contains the pattern, so it excludes its own $PID (R1859).
-# It prints TWO counts, "<matched> <unreadable>": powershells whose command line names the pattern, and
-# powershells whose CommandLine reads NULL (elevated, or another session). The dispatcher treats an unreadable one
-# as PRESENT (AR-470 round 1: it may be the pass) and says so loudly (L-c), instead of folding both into one count.
+# The process check. A run_local_heavy.ps1 is visible as a process for its whole life, and for these passes the
+# process is the ONLY thing this program can see:
+#   - a pass started with -SkipCiCheck, before it takes its lock (it reads no gate, so the marker does not stop
+#     it; a pass that reads the gate reads it AGAIN after it takes the lock, and the marker stops that one);
+#   - a pass started from ANOTHER checkout, for its whole life (its lock and its marker are that checkout's own);
+#   - a live pass whose lock file is gone.
+# The checker is itself a powershell, so its own row is never counted as a pass (R1859); the pattern goes in
+# through the environment, not the command line.
+# It lists EVERY process once and prints one line per powershell/pwsh row,
+#     P <pid> <age s|?> <created UTC|?> <R|U> <M|-> <S|->
+# (R = the command line can be read, U = it reads NULL: elevated, or another session; M = it names the pattern;
+# S = the checker's own row), then for each U row one line per process whose parent is that pid,
+#     C <parent pid> <pid> <age s|?> <name>
+# and a last line "END <P rows> <all rows>". The age is now - CreationDate of the SAME row, both in UTC, in whole
+# seconds ("?" = no CreationDate). Python decides (parse_process_rows, split_unreadable), so every rule has a
+# test that needs no elevated process. A CIM error stops the call (exit 1): it never prints a short listing.
+# POSITIVE CONTROL (R2321): the checker's own row must be in the listing, exactly once, with a command line and
+# a creation time. It is always running, so a listing without it is a broken listing, never "nothing runs".
+# WHAT THE WAIVER OF AN UNREADABLE ROW GIVES UP (rule L-c in the header has the full text): a pass typed inside
+# an old elevated window with -SkipCiCheck, in the instants it has no child process; a clock stepped forward by
+# more than UNREADABLE_BLOCKS_FOR; and, because this check is also the guard for passes of other checkouts, an
+# elevated one of those that is older than the limit, at an instant with no child process.
 _PS_CHECK = (
-    "$all = @(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe' OR Name='pwsh.exe'\" | "
-    "Where-Object { $_.ProcessId -ne $PID }); "
-    "$u = @($all | Where-Object { $null -eq $_.CommandLine }).Count; "
-    "$m = @($all | Where-Object { $null -ne $_.CommandLine -and "
-    "$_.CommandLine -match [regex]::Escape($env:ECON_DISPATCH_PATTERN) }).Count; "
-    "Write-Output \"$m $u\""
+    "$ErrorActionPreference = 'Stop'; "
+    "$now = [DateTime]::UtcNow; "
+    "$raw = @(Get-CimInstance Win32_Process -ErrorAction Stop); "
+    "function Age($p) { if ($null -eq $p.CreationDate) { '?' } else { [string][long][math]::Floor("
+    "($now - $p.CreationDate.ToUniversalTime()).TotalSeconds) } }; "
+    "$ps = @($raw | Where-Object { $_.Name -eq 'powershell.exe' -or $_.Name -eq 'pwsh.exe' }); "
+    "$out = @(); "
+    "foreach ($p in $ps) { "
+    "$c = '?'; if ($null -ne $p.CreationDate) { "
+    "$c = $p.CreationDate.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }; "
+    "$k = 'U'; $m = '-'; "
+    "if ($null -ne $p.CommandLine) { $k = 'R'; "
+    "if ($p.CommandLine -match [regex]::Escape($env:ECON_DISPATCH_PATTERN)) { $m = 'M' } }; "
+    "$s = '-'; if ($p.ProcessId -eq $PID) { $s = 'S' }; "
+    "$out += ('P ' + $p.ProcessId + ' ' + (Age $p) + ' ' + $c + ' ' + $k + ' ' + $m + ' ' + $s); "
+    "if ($k -eq 'U') { foreach ($ch in @($raw | Where-Object { $_.ParentProcessId -eq $p.ProcessId })) { "
+    "$n = ([string]$ch.Name -replace '[^A-Za-z0-9._-]', '_'); if (-not $n) { $n = '?' }; "
+    "$out += ('C ' + $p.ProcessId + ' ' + $ch.ProcessId + ' ' + (Age $ch) + ' ' + $n) } } }; "
+    "$out += ('END ' + $ps.Count + ' ' + $raw.Count); "
+    "Write-Output ($out -join [char]10)"
 )
+_ROW_P = re.compile(r"^P (\d+) (-?\d+|\?) (\?|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) ([RU]) ([M-]) ([S-])$")
+_ROW_C = re.compile(r"^C (\d+) (\d+) (-?\d+|\?) ([A-Za-z0-9._?-]+)$")
+_ROW_END = re.compile(r"^END (\d+) (\d+)$")
 
 
-def local_pass_probe(pattern: str = LOCAL_PASS_SCRIPT, timeout: int = 60) -> tuple:
-    """(matched, unreadable): powershells running `pattern`, and powershells whose command line cannot be read.
-    Anything that cannot be measured raises (fail closed: the dispatcher then sends nothing)."""
+def _age(tok: str) -> int | None:
+    """Whole seconds, or None when the age is not measured: no CreationDate, or a creation time after now."""
+    return None if tok == "?" or int(tok) < 0 else int(tok)
+
+
+def parse_process_rows(text: str) -> list:
+    """The rows _PS_CHECK printed, one dict per powershell: pid, age_s, created_utc, readable, matched, self and
+    children (pid, age_s, name of each process whose parent is an unreadable row). Raises ValueError on anything
+    it cannot read as a complete listing: no output, no END line (cut short), a line in another shape, a pid
+    twice, a count that differs from the END line, or a failed positive control."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    end = _ROW_END.match(lines[-1]) if lines else None
+    if end is None:
+        raise ValueError("no END line: the listing is empty or cut short")
+    rows, by_pid = [], {}
+    for ln in lines[:-1]:
+        p = _ROW_P.match(ln)
+        if p:
+            r = {"pid": int(p.group(1)), "age_s": _age(p.group(2)),
+                 "created_utc": None if p.group(3) == "?" else p.group(3), "readable": p.group(4) == "R",
+                 "matched": p.group(5) == "M", "self": p.group(6) == "S", "children": []}
+            if r["pid"] in by_pid or (r["matched"] and not r["readable"]):
+                raise ValueError(f"a row the check cannot use: {ln[:80]!r}")
+            rows.append(r)
+            by_pid[r["pid"]] = r
+            continue
+        c = _ROW_C.match(ln)
+        parent = by_pid.get(int(c.group(1))) if c else None
+        if parent is None or parent["readable"]:
+            raise ValueError(f"a line the check cannot read: {ln[:80]!r}")
+        parent["children"].append({"pid": int(c.group(2)), "age_s": _age(c.group(3)), "name": c.group(4)})
+    if len(rows) != int(end.group(1)) or int(end.group(2)) < len(rows):
+        raise ValueError(f"{len(rows)} powershell row(s) read, the END line says {end.group(1)} of {end.group(2)}")
+    own = [r for r in rows if r["self"]]
+    if len(own) != 1 or not own[0]["readable"] or own[0]["age_s"] is None or own[0]["created_utc"] is None:
+        raise ValueError(f"positive control (R2321): the checker's own process is in the listing {len(own)} time(s)"
+                         f", or without a command line or a creation time - the listing cannot be trusted")
+    return rows
+
+
+def process_rows(pattern: str = LOCAL_PASS_SCRIPT, timeout: int = 60) -> list:
+    """Run the process check and return parse_process_rows() of its answer. Anything that cannot be measured
+    raises (fail closed: the dispatcher then sends nothing)."""
     if not _IS_WINDOWS:
         raise RuntimeError("the process check needs Windows")
     env = dict(os.environ, ECON_DISPATCH_PATTERN=pattern)
     out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_CHECK], capture_output=True,
                          text=True, timeout=timeout, env=env)
-    txt = out.stdout.strip().splitlines()
-    parts = txt[-1].split() if txt else []
-    if out.returncode != 0 or len(parts) != 2 or not all(x.isdigit() for x in parts):
+    if out.returncode != 0:
         raise RuntimeError(f"process check failed (exit {out.returncode}): {out.stderr.strip()[:160]}")
-    return int(parts[0]), int(parts[1])
+    try:
+        return parse_process_rows(out.stdout)
+    except ValueError as e:
+        raise RuntimeError(f"process check failed: {e}") from None
+
+
+def local_pass_probe(pattern: str = LOCAL_PASS_SCRIPT, timeout: int = 60) -> tuple:
+    """(matched, unreadable): the count of other powershells whose command line names `pattern`, and one dict
+    (pid, age_s, created_utc, children) per other powershell whose command line cannot be read. `children` holds
+    the name of every process whose parent is that pid and that was not created before it (a pid can be used
+    again: a process older than its "parent" is not its child; a child with no creation time counts)."""
+    matched, unreadable = 0, []
+    for r in process_rows(pattern, timeout):
+        if r["self"]:
+            continue
+        if r["readable"]:
+            matched += 1 if r["matched"] else 0
+            continue
+        kids = [c["name"] for c in r["children"]
+                if c["age_s"] is None or r["age_s"] is None or c["age_s"] <= r["age_s"]]
+        unreadable.append({"pid": r["pid"], "age_s": r["age_s"], "created_utc": r["created_utc"], "children": kids})
+    return matched, unreadable
+
+
+def split_unreadable(unreadable, limit: dt.timedelta | None = None) -> tuple:
+    """(blocking, waived) of the probe's unreadable powershells (rule L-c). One is WAIVED only when its age is
+    measured and at least `limit` (UNREADABLE_BLOCKS_FOR; at exactly the limit it is waived, one second below it
+    blocks) AND its children are listed and none is anything but conhost.exe. Everything else blocks, with the
+    reason in "why": younger, an age that is not a whole non-negative number, children that are not listed, any
+    other child. A bare count (the older probe form) carries nothing to measure: each of them blocks."""
+    limit_s = (UNREADABLE_BLOCKS_FOR if limit is None else limit).total_seconds()
+    if isinstance(unreadable, int) and not isinstance(unreadable, bool):
+        unreadable = [{} for _ in range(unreadable)]
+    blocking, waived = [], []
+    for p in unreadable:
+        p = p if isinstance(p, dict) else {}
+        age, kids = p.get("age_s"), p.get("children")
+        rec = {"pid": p.get("pid"), "created_utc": p.get("created_utc"), "age_s": age}
+        if not isinstance(age, int) or isinstance(age, bool) or age < 0:
+            rec["age_s"], why = None, "its age cannot be measured"
+        elif age < limit_s:
+            why = f"it is younger than {int(limit_s // 60)} min"
+        elif not isinstance(kids, list) or not all(isinstance(k, str) for k in kids):
+            why = "its child processes cannot be listed"
+        else:
+            other = sorted({k for k in kids if k.lower() not in WAIVER_CHILD_NAMES})
+            why = f"it has a child process ({', '.join(other[:3])})" if other else None
+        if why:
+            blocking.append({**rec, "why": why})
+        else:
+            waived.append(rec)
+    return blocking, waived
+
+
+def gate_call_ceiling_s() -> float:
+    """The longest one tools/ci_writer_gate.py call can take when every gh call runs to its timeout, from the
+    gate's own constants: per writer an unfiltered and a scheduled listing, each re-read while empty; one workflow
+    list; and one jobs read per completed titled run (settled_runs reads the runs whose slot is at most 2 days
+    old; 3 days of crons are counted here, each with its cron run and at most MAX_DISPATCHES slot dispatches).
+    A pass makes two such calls before it takes its lock. This is the BOUNDED part of its life before the lock."""
+    gh_s = g._gh_json.__defaults__[0]
+    listings = 2 * len(g.WRITERS) * (gh_s + g.SCHED_EMPTY_RETRIES * (gh_s + g.SCHED_RETRY_PAUSE_S)) + gh_s
+    crons = 3 * sum(len(h) for h in g.WRITERS.values())
+    return listings + crons * (1 + MAX_DISPATCHES) * g._gh_jobs.__defaults__[0]
 
 
 def local_pass_running(pattern: str = LOCAL_PASS_SCRIPT, timeout: int = 60) -> bool:
-    """True when a run_local_heavy.ps1 or an unreadable powershell runs (both block a dispatch)."""
-    m, u = local_pass_probe(pattern, timeout)
-    return m + u > 0
+    """True when a run_local_heavy.ps1 runs, or an unreadable powershell that blocks (see split_unreadable)."""
+    m, unreadable = local_pass_probe(pattern, timeout)
+    return m > 0 or bool(split_unreadable(unreadable)[0])
 
 
 # ------------------------------------------------------------------ gh
@@ -435,8 +612,27 @@ class Dispatcher:
             s["process_check"] = rec
         self.save_state(s)
 
-    def process_unreadable(self, key: str, n: int):
-        """L-c: n powershell command lines cannot be read. Fail safe (no dispatch), but loud and recorded."""
+    @staticmethod
+    def _procs_text(procs) -> str:
+        """For a log line: pid 123 (created 2026-12-12T22:37:55Z, 3541 min old): why; pid ? (age not measured)."""
+        out = []
+        for p in procs:
+            age = p.get("age_s")
+            out.append(f"pid {'?' if p.get('pid') is None else p['pid']} "
+                       + ("(age not measured)" if age is None
+                          else f"(created {p.get('created_utc') or '?'}, {int(age // 60)} min old)")
+                       + (f": {p['why']}" if p.get("why") else ""))
+        return "; ".join(out) or "none"
+
+    def process_unreadable(self, key: str, blocking, waivable=()):
+        """L-c: the command line of some powershells cannot be read, and `blocking` of them cannot be waived
+        (split_unreadable: young, an age that is not measured, or a child process). Fail safe (no dispatch), loud
+        and recorded. `waivable` are the other unreadable ones: counted, and waived only when nothing blocks. A
+        bare count means that many blocking ones with nothing measured (the older call form)."""
+        if isinstance(blocking, int):
+            blocking = split_unreadable(blocking)[0]
+        n = len(blocking) + len(waivable)
+        limit_min = int(UNREADABLE_BLOCKS_FOR.total_seconds() // 60)
         now = self.now()
         s = self.load_state()
         pc = s.get("process_check") if isinstance(s.get("process_check"), dict) else {}
@@ -446,26 +642,61 @@ class Dispatcher:
         last_loud = g._parse(pc["last_loud_utc"]) if was and pc.get("last_loud_utc") else None
         loud = last_loud is None or now - last_loud >= LOUD_EVERY
         self._set_process_check({"state": "unreadable", "unreadable_since": since, "last_seen_utc": _iso(now),
-                                 "unreadable_procs": int(n), "blocked_looks": looks,
+                                 "unreadable_procs": n, "blocking_procs": len(blocking), "blocked_looks": looks,
+                                 "blocking": list(blocking),
                                  "last_loud_utc": _iso(now) if loud else pc.get("last_loud_utc")})
         if loud:
             self.log(f"LOUD: {key}: NO DISPATCH - the process check cannot read the command line of {n} powershell "
-                     f"process(es) (elevated, or another log-on session), so it cannot rule out a "
-                     f"{LOCAL_PASS_SCRIPT}. Fail safe: nothing is dispatched while this lasts and the crons serve the "
-                     f"slots. V2 IS STALLED since {since} ({looks} blocked look(s)). Find them with: Get-CimInstance "
+                     f"process(es) (elevated, or another log-on session), and {len(blocking)} of them cannot be "
+                     f"waived: {self._procs_text(blocking)}. It cannot rule out a {LOCAL_PASS_SCRIPT}. Fail safe: "
+                     f"nothing is dispatched while this lasts and the crons serve the slots. V2 IS STALLED since "
+                     f"{since} ({looks} blocked look(s)). An unreadable powershell is waived only when it is at "
+                     f"least {limit_min} min old and has no child process but conhost.exe. Find them with: "
+                     f"Get-CimInstance "
                      f"Win32_Process -Filter \"Name='powershell.exe' OR Name='pwsh.exe'\" | Where-Object "
                      f"{{ $null -eq $_.CommandLine }}. This line repeats at most once per "
                      f"{int(LOUD_EVERY.total_seconds() // 60)} min; the heartbeat carries the state on line 2.")
         elif self.echo:
-            self.log(f"{key}: no dispatch: {n} unreadable powershell command line(s) (blocked since {since})")
+            self.log(f"{key}: no dispatch: {len(blocking)} unreadable powershell command line(s) that cannot be "
+                     f"waived (blocked since {since})")
+
+    def process_waived(self, key: str, waived):
+        """L-c: every unreadable powershell is at least UNREADABLE_BLOCKS_FOR old and has no child but conhost.exe.
+        No block. Never silent: the state and the heartbeat list each one (pid, creation time, age), one log line
+        when the waiver starts and at most one per LOUD_EVERY after."""
+        limit_min = int(UNREADABLE_BLOCKS_FOR.total_seconds() // 60)
+        now = self.now()
+        s = self.load_state()
+        pc = s.get("process_check") if isinstance(s.get("process_check"), dict) else {}
+        was = pc.get("state") == "waived"
+        if pc.get("state") == "unreadable":
+            self.log(f"process check no longer blocks (blocked since {pc.get('unreadable_since')}, "
+                     f"{pc.get('blocked_looks')} blocked look(s)): every unreadable powershell can now be waived")
+        since = pc.get("waived_since") if was else _iso(now)
+        last_loud = g._parse(pc["last_loud_utc"]) if was and pc.get("last_loud_utc") else None
+        loud = last_loud is None or now - last_loud >= LOUD_EVERY
+        self._set_process_check({"state": "waived", "waived_since": since, "last_seen_utc": _iso(now),
+                                 "waived_procs": len(waived), "older_than_min": limit_min, "waived": list(waived),
+                                 "last_loud_utc": _iso(now) if loud else pc.get("last_loud_utc")})
+        if loud:
+            self.log(f"LOUD: {key}: WAIVER - {len(waived)} powershell process(es) whose command line cannot be read "
+                     f"(elevated, or another log-on session) do not block: {self._procs_text(waived)}. Each is at "
+                     f"least {limit_min} min old and has no child process but conhost.exe, so it is not a "
+                     f"{LOCAL_PASS_SCRIPT} at work (waived since {since}). NOT SEEN: a pass typed INSIDE such a "
+                     f"window with -SkipCiCheck, in the instants it has no child process. Close the window(s) to "
+                     f"end this line; it repeats at most once per {int(LOUD_EVERY.total_seconds() // 60)} min and "
+                     f"the heartbeat carries the state on line 2.")
 
     def process_readable(self):
-        """L-c: the process check read every command line. Clear a recorded block, and say it ended."""
+        """L-c: the process check read every command line. Clear a recorded block or waiver, and say it ended."""
         s = self.load_state()
         pc = s.get("process_check") if isinstance(s.get("process_check"), dict) else {}
         if pc.get("state") == "unreadable":
             self.log(f"process check readable again (blocked since {pc.get('unreadable_since')}, "
                      f"{pc.get('blocked_looks')} blocked look(s)); dispatching can resume")
+        elif pc.get("state") == "waived":
+            self.log(f"process check readable again: the waiver of {pc.get('waived_procs')} unreadable "
+                     f"powershell(s) (since {pc.get('waived_since')}) has ended, none is left")
         self._set_process_check({"state": "clear", "checked_utc": _iso(self.now())})
 
     # -- readings
@@ -634,16 +865,20 @@ class Dispatcher:
             self.trace.append("process")
             try:
                 matched, unreadable = self._pass_probe()                      # 3
+                blocking, waived = split_unreadable(unreadable)
             except Exception as e:  # noqa: BLE001
                 self.log(f"{key}: the local-pass process check failed ({e}); not now")
                 return 1
-            if matched:
+            if matched:                          # a readable pass blocks at any age and wins over every waiver
                 self.log(f"{key}: a run_local_heavy.ps1 process is running; not now")
                 return 0
-            if unreadable:                       # L-c: fail safe, but loud, recorded and in the heartbeat
-                self.process_unreadable(key, unreadable)
+            if blocking:                         # L-c: fail safe, but loud, recorded and in the heartbeat
+                self.process_unreadable(key, blocking, waived)
                 return 0
-            self.process_readable()
+            if waived:                           # L-c: old and childless; loud, recorded, in the heartbeat
+                self.process_waived(key, waived)
+            else:
+                self.process_readable()
             self.trace.append("listings")
             runs, sched, _notes, why_not = self.read_listings()                # 4
             if why_not:
@@ -686,9 +921,13 @@ class Dispatcher:
             self.save_state(state)
             if not ok:
                 self.log(f"DISPATCH CALL FAILED for {wf} {inputs}: {said}. Not sent again until a listing shows "
-                         f"what happened; the cron is the fallback")
+                         f"what happened; the cron is the fallback"
+                         + (f"; UNDER A WAIVER of {len(waived)} unreadable powershell(s): "
+                            f"{self._procs_text(waived)}" if waived else ""))
                 return 1
-            self.log(f"DISPATCHED {wf} {inputs} (gh returned 0; both listings showed no unfinished run)")
+            self.log(f"DISPATCHED {wf} {inputs} (gh returned 0; both listings showed no unfinished run)"
+                     + (f"; UNDER A WAIVER of {len(waived)} unreadable powershell(s): {self._procs_text(waived)}"
+                        if waived else ""))
             self._wait_listed(wf, inputs)
             return 0
         finally:
