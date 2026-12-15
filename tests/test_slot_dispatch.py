@@ -875,18 +875,91 @@ def test_cli_refuses_bad_values(argv, tmp_path):
 
 @pytest.mark.skipif(os.name != "nt", reason="the process check is a Windows CIM query")
 def test_process_check_sees_a_planted_process_and_a_clean_zero():
-    """R1859: the checker's own command line contains the pattern; it must exclude itself, and see a real one."""
+    """R1859: the checker is itself a powershell; it must not count itself, and it must see a real one. R2321: its
+    own row is the positive control. And the age it reports for a process planted seconds ago is seconds."""
     pat = f"zz_{uuid.uuid4().hex[:10]}.ps1"
     m0, u0 = ed.local_pass_probe(pat)
-    assert m0 == 0 and u0 >= 0                 # unreadable ones (elevated) are counted apart, never as a match
+    assert m0 == 0 and isinstance(u0, list)    # unreadable ones (elevated) are listed apart, never as a match
+    own = [r for r in ed.process_rows(pat) if r["self"]]
+    assert len(own) == 1 and own[0]["readable"] and not own[0]["matched"]      # the own-row control, on a real listing
+    assert 0 <= own[0]["age_s"] <= 120 and own[0]["created_utc"]
     p = subprocess.Popen(["powershell", "-NoProfile", "-Command", f"Start-Sleep 25 # {pat}"])
     try:
         time.sleep(3)
         assert ed.local_pass_probe(pat)[0] == 1
         assert ed.local_pass_running(pat) is True
+        planted = [r for r in ed.process_rows(pat) if r["matched"]]
+        assert [r["pid"] for r in planted] == [p.pid] and planted[0]["readable"] and not planted[0]["self"]
+        assert 0 <= planted[0]["age_s"] <= 120 and planted[0]["created_utc"]
     finally:
         p.kill()
         p.wait()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the process check is a Windows CIM query")
+@pytest.mark.parametrize("broken", ["class_renamed", "no_powershell_row"])
+def test_process_check_refuses_a_failed_or_an_empty_listing(monkeypatch, broken):
+    """R2321 (a), review of 2026-12-15 (F1): a listing that FAILED, and one that came back EMPTY, both used to print
+    a well-formed "0 0" with exit 0 = "no pass, nothing unreadable". The real PowerShell, two broken listings."""
+    assert ed.process_rows("zz_none.ps1")                     # control: the unbroken text reads rows on this machine
+    if broken == "class_renamed":                             # Get-CimInstance fails ("Invalid class")
+        bad = ed._PS_CHECK.replace("Win32_Process", "Win32_NoSuchClassZz")
+    else:                                                     # the listing works and holds no powershell row at all
+        bad = ed._PS_CHECK.replace("'powershell.exe'", "'zz-none.exe'").replace("'pwsh.exe'", "'zz-none2.exe'")
+    assert bad != ed._PS_CHECK
+    monkeypatch.setattr(ed, "_PS_CHECK", bad)
+    with pytest.raises(RuntimeError, match="process check failed"):
+        ed.local_pass_probe("zz_none.ps1")
+    with pytest.raises(RuntimeError, match="process check failed"):
+        ed.local_pass_running("zz_none.ps1")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the process check is a Windows CIM query")
+def test_process_check_reports_the_real_child_of_an_unreadable_powershell(monkeypatch):
+    """The PowerShell half of the child rule, on a REAL process tree (review of 2026-12-15, B1): a planted
+    powershell with a python child. No test can start an elevated process, so in this test only the snippet is
+    told to read the planted pid as unreadable - the same way the broken-listing tests replace text. A snippet
+    that prints no child line, renames the child, mis-dates it, or reads every powershell as readable fails here."""
+    pat = f"zz_{uuid.uuid4().hex[:10]}.ps1"
+    child_name = os.path.basename(sys.executable).lower()
+    p = subprocess.Popen(["powershell", "-NoProfile", "-Command",
+                          f"& '{sys.executable}' -c 'import time; time.sleep(40)'"])
+    kids = []
+    try:
+        time.sleep(3)
+        assert p.pid not in [u["pid"] for u in ed.local_pass_probe(pat)[1]]      # control: readable, so not listed
+        readable_rule = "if ($null -ne $p.CommandLine) { $k = 'R'; "
+        assert ed._PS_CHECK.count(readable_rule) == 1
+        monkeypatch.setattr(ed, "_PS_CHECK", ed._PS_CHECK.replace(
+            readable_rule, f"if ($null -ne $p.CommandLine -and $p.ProcessId -ne {p.pid}) {{ $k = 'R'; "))
+        mine = []
+        for _ in range(20):                       # the child appears a moment after its parent
+            mine = [u for u in ed.local_pass_probe(pat)[1] if u["pid"] == p.pid]
+            if mine and child_name in [c.lower() for c in mine[0]["children"]]:
+                break
+            time.sleep(1)
+        assert len(mine) == 1 and 0 <= mine[0]["age_s"] <= 120 and mine[0]["created_utc"], mine
+        assert child_name in [c.lower() for c in mine[0]["children"]], mine
+        kids = [c for r in ed.process_rows(pat) if r["pid"] == p.pid for c in r["children"]]
+        assert any(c["name"].lower() == child_name and c["age_s"] is not None
+                   and 0 <= c["age_s"] <= mine[0]["age_s"] + 1 for c in kids), kids
+        # past the limit it still BLOCKS, because of that child
+        blocking, waived = ed.split_unreadable([dict(mine[0], age_s=10 * LIMIT_S)])
+        assert waived == [] and len(blocking) == 1
+        why = blocking[0]["why"].lower()
+        assert why.startswith("it has a child process (") and child_name in why
+    finally:
+        subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True, timeout=30)
+        p.wait(timeout=30)
+        for c in kids:                            # no test may leave a process behind
+            for _ in range(20):
+                out = subprocess.run(["tasklist", "/FI", f"PID eq {c['pid']}", "/NH"], capture_output=True, text=True,
+                                     timeout=30).stdout
+                if str(c["pid"]) not in out:
+                    break
+                time.sleep(0.5)
+            else:
+                raise AssertionError(f"the planted child {c['pid']} is still running")
 
 
 # ------------------------------------------------------------------ scheduler_stall shadow
@@ -1006,11 +1079,21 @@ def test_process_check_text_pins_self_exclusion_null_rule_and_pattern():
     assert ed.LOCAL_PASS_SCRIPT == "run_local_heavy.ps1"
     assert ed.local_pass_running.__defaults__[0] == "run_local_heavy.ps1"
     assert ed.local_pass_probe.__defaults__[0] == "run_local_heavy.ps1"
-    assert "$_.ProcessId -ne $PID" in ed._PS_CHECK                    # R1859
-    assert "$null -eq $_.CommandLine }).Count" in ed._PS_CHECK        # an unreadable command line is COUNTED (L-c)
-    assert "$null -ne $_.CommandLine -and" in ed._PS_CHECK            # ... separately from a matched one
-    assert 'Write-Output \\"$m $u\\"' in ed._PS_CHECK or 'Write-Output "$m $u"' in ed._PS_CHECK
-    assert "powershell.exe" in ed._PS_CHECK and "pwsh.exe" in ed._PS_CHECK
+    assert ed.process_rows.__defaults__[0] == "run_local_heavy.ps1"
+    assert "if ($p.ProcessId -eq $PID) { $s = 'S' }" in ed._PS_CHECK   # R1859, R2321: the own row is MARKED
+    assert "$k = 'U'; $m = '-'; if ($null -ne $p.CommandLine) { $k = 'R'; " in ed._PS_CHECK    # NULL = unreadable (L-c)
+    assert "if ($p.CommandLine -match [regex]::Escape($env:ECON_DISPATCH_PATTERN)) { $m = 'M' }" in ed._PS_CHECK
+    assert "$_.Name -eq 'powershell.exe' -or $_.Name -eq 'pwsh.exe'" in ed._PS_CHECK
+    # a CIM error stops the call; it never prints a short listing (R2321)
+    assert ed._PS_CHECK.startswith("$ErrorActionPreference = 'Stop'; ")
+    assert "$raw = @(Get-CimInstance Win32_Process -ErrorAction Stop); " in ed._PS_CHECK
+    # the age: now - CreationDate of the SAME row, both in UTC, read in this one call; '?' when there is no date
+    assert "$now = [DateTime]::UtcNow" in ed._PS_CHECK and "if ($null -eq $p.CreationDate) { '?' }" in ed._PS_CHECK
+    assert "($now - $p.CreationDate.ToUniversalTime()).TotalSeconds" in ed._PS_CHECK
+    # the children of an unreadable row come from the same listing, and the END line closes it
+    assert "if ($k -eq 'U') { foreach ($ch in @($raw | Where-Object { $_.ParentProcessId -eq $p.ProcessId }))" \
+        in ed._PS_CHECK
+    assert ed._PS_CHECK.endswith("$out += ('END ' + $ps.Count + ' ' + $raw.Count); Write-Output ($out -join [char]10)")
 
 
 def _lock_region():
@@ -1369,8 +1452,33 @@ class _Out:
         self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
 
 
-@pytest.mark.parametrize("out", [_Out(1, "0 0\n", "cim failed"), _Out(0, "5\n"), _Out(0, "x 0\n"), _Out(0, "")],
-                         ids=["returncode_1", "one_field", "non_digit", "empty_stdout"])
+OWN_ROW = "P 100 3 2026-11-12T03:01:57Z R - S"          # the checker's own row: the positive control (R2321)
+UNREAD = "P 77 5 2026-11-12T03:01:55Z U - -"
+
+
+def _listing(*lines, total=500, own=OWN_ROW):
+    """What _PS_CHECK prints: the own row, the given rows, and the END line with the right P count."""
+    rows = [own, *lines] if own else list(lines)
+    return "\n".join(rows + [f"END {sum(1 for ln in rows if ln.startswith('P '))} {total}"]) + "\n"
+
+
+@pytest.mark.parametrize("out", [
+    _Out(1, _listing(), "cim failed"), _Out(0, ""), _Out(0, "0 0\n"), _Out(0, "5\n"), _Out(0, OWN_ROW + "\n"),
+    _Out(0, "END 0 0\n"), _Out(0, _listing("P 55 9 2026-11-12T03:01:51Z R - -", own=None)),
+    _Out(0, _listing(OWN_ROW.replace("P 100", "P 101"))), _Out(0, _listing(own="P 100 3 2026-11-12T03:01:57Z U - S")),
+    _Out(0, _listing(own="P 100 ? ? R - S")), _Out(0, _listing(own="P 100 -4 2026-11-12T03:02:04Z R - S")),
+    _Out(0, OWN_ROW + "\nEND 2 500\n"), _Out(0, OWN_ROW + "\nEND 1 0\n"), _Out(0, _listing("garbage here")),
+    _Out(0, _listing("P 77 x 2026-11-12T03:01:55Z U - -")), _Out(0, _listing("P 77 5 yesterday U - -")),
+    _Out(0, _listing(UNREAD, UNREAD)), _Out(0, _listing("C 77 78 5 python.exe")),
+    _Out(0, _listing("P 77 5 2026-11-12T03:01:55Z R - -", "C 77 78 5 python.exe")),
+    _Out(0, _listing(UNREAD, "C 77 78 x python.exe")), _Out(0, _listing(UNREAD, "C 77 78 5")),
+    _Out(0, _listing("P 77 5 2026-11-12T03:01:55Z U M -")), _Out(0, _listing() + UNREAD + "\n")],
+    ids=["returncode_1", "empty_stdout", "old_two_count_form", "one_field", "no_end_line_cut_short",
+         "empty_listing", "own_row_not_listed", "own_row_listed_twice", "own_row_without_a_command_line",
+         "own_row_without_a_creation_time", "own_row_created_after_now", "fewer_rows_than_the_end_line",
+         "more_rows_than_all_processes", "a_line_in_no_known_shape", "age_not_a_number", "creation_time_not_a_time",
+         "one_pid_twice", "child_of_no_listed_row", "child_under_a_readable_row", "child_age_not_a_number",
+         "child_without_a_name", "unreadable_yet_matched", "a_row_after_the_end_line"])
 def test_probe_raises_on_output_it_cannot_measure(monkeypatch, out):
     """An answer the probe cannot read must raise, never read as (0, 0) = "no pass running" (R503 class)."""
     monkeypatch.setattr(ed, "_IS_WINDOWS", True)
@@ -1387,10 +1495,29 @@ def test_probe_raises_on_output_it_cannot_measure(monkeypatch, out):
     assert calls and calls[0][0] == "powershell"
 
 
-def test_probe_control_reads_two_counts(monkeypatch):
+def test_probe_control_reads_the_rows_the_ages_and_the_children(monkeypatch):
     monkeypatch.setattr(ed, "_IS_WINDOWS", True)
-    monkeypatch.setattr(ed.subprocess, "run", lambda *a, **k: _Out(0, "noise\n1 2\n"))
-    assert ed.local_pass_probe() == (1, 2)
+    monkeypatch.setattr(ed.subprocess, "run", lambda *a, **k: _Out(0, _listing()))
+    assert ed.local_pass_probe() == (0, [])                  # the own row alone: nothing matched, nothing unreadable
+    text = _listing(
+        "P 200 40 2026-11-12T03:01:20Z R M -",               # a readable pass
+        "P 201 7 2026-11-12T03:01:53Z R - -",                # a readable powershell that is not a pass
+        "P 300 90000 2026-11-11T02:02:00Z U - -",            # unreadable, 25 h old
+        "C 300 301 90000 conhost.exe", "C 300 302 60 python.exe", "C 300 303 ? cmd.exe",
+        "C 300 304 90001 old_orphan.exe",                    # created BEFORE pid 300: a re-used pid, not its child
+        "P 400 ? ? U - -",                                   # no CreationDate: the age is NOT measured
+        "P 401 -5 2026-11-12T03:02:05Z U - -",               # created after now: the age is NOT measured
+        "C 401 402 3 conhost.exe")
+    monkeypatch.setattr(ed.subprocess, "run", lambda *a, **k: _Out(0, text))
+    assert ed.local_pass_probe() == (1, [
+        {"pid": 300, "age_s": 90000, "created_utc": "2026-11-11T02:02:00Z",
+         "children": ["conhost.exe", "python.exe", "cmd.exe"]},
+        {"pid": 400, "age_s": None, "created_utc": None, "children": []},
+        {"pid": 401, "age_s": None, "created_utc": "2026-11-12T03:02:05Z", "children": ["conhost.exe"]}])
+    # the own row is never a pass, even when its command line names the pattern (R1859)
+    monkeypatch.setattr(ed.subprocess, "run",
+                        lambda *a, **k: _Out(0, _listing(own="P 100 3 2026-11-12T03:01:57Z R M S")))
+    assert ed.local_pass_probe() == (0, [])
 
 
 def test_probe_that_raises_means_no_dispatch_and_a_log_line(tmp_path, monkeypatch):
@@ -1418,3 +1545,366 @@ def test_probe_off_windows_raises_never_reads_as_idle(monkeypatch):
     monkeypatch.setattr(ed, "_IS_WINDOWS", False)
     with pytest.raises(RuntimeError, match="needs Windows"):
         ed.local_pass_probe()
+
+
+# ------------------------------------------------------------------ L-c, the waiver (2026-12-15): an unreadable
+# powershell blocks unless it is at least UNREADABLE_BLOCKS_FOR old AND has no child process but conhost.exe.
+# Every rule is driven with forced probe answers: no test needs an elevated process.
+LIMIT_S = int(ed.UNREADABLE_BLOCKS_FOR.total_seconds())
+LIMIT_MIN = LIMIT_S // 60
+IDLE = ("conhost.exe",)
+
+
+def U(pid, age, children=IDLE, created="2026-11-10T00:00:00Z"):
+    """One unreadable powershell, as local_pass_probe reports it."""
+    return {"pid": pid, "age_s": age, "created_utc": created,
+            "children": list(children) if isinstance(children, tuple) else children}
+
+
+def _log(d):
+    try:
+        return open(d.paths["log"], encoding="utf-8").read()
+    except FileNotFoundError:
+        return ""
+
+
+def _hb2(d):
+    import json as _json
+    d.heartbeat()
+    return _json.loads(open(d.paths["heartbeat"], encoding="utf-8").read().splitlines()[1])
+
+
+def _manual_at(tmp_path, probe, minutes, sent):
+    """A manual dispatch at NOW + minutes with a fresh listing: it reaches the process check on every call."""
+    gh = FakeGh(*_hist())
+    d = _probe_disp(tmp_path, gh, probe, now=NOW + dt.timedelta(minutes=minutes))
+    rc = d.manual(D, {"source": "ecb"}, wait_min=0)
+    sent.extend(gh.sent)
+    return d, rc
+
+
+def test_lc_limit_is_at_least_180_min_and_twice_the_bounded_life_before_the_lock():
+    """The limit is a judgement above the BOUNDED part of a pass's life before its lock: two gate calls."""
+    assert ed.UNREADABLE_BLOCKS_FOR >= dt.timedelta(minutes=180)
+    ceiling = ed.gate_call_ceiling_s()
+    gh_s, writers, crons = 60, len(g.WRITERS), sum(len(h) for h in g.WRITERS.values())
+    assert g._gh_json.__defaults__[0] == gh_s and g._gh_jobs.__defaults__[0] == gh_s
+    assert ceiling == (2 * writers * (gh_s + g.SCHED_EMPTY_RETRIES * (gh_s + g.SCHED_RETRY_PAUSE_S)) + gh_s
+                       + 3 * crons * (1 + ed.MAX_DISPATCHES) * gh_s)
+    assert ceiling > 796                               # the gate's own stated ceiling leaves the jobs reads out
+    assert LIMIT_S >= 2 * (2 * ceiling)                # two gate calls before the lock, and a factor of 2
+    # the runner still makes exactly two gate calls before its lock, and never sleeps there
+    src = open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig").read()
+    before_lock = src[:src.index("# >>> LOCK-THEN-REREAD")]
+    assert before_lock.count("& $pythonExe $gate") == 2 and "Start-Sleep" not in before_lock
+    assert ed.WAIVER_CHILD_NAMES == frozenset({"conhost.exe"})
+
+
+def test_lc_split_boundary_is_pinned_on_both_sides():
+    blocking, waived = ed.split_unreadable([U(1, LIMIT_S - 1), U(2, LIMIT_S), U(3, LIMIT_S + 1)])
+    assert [p["pid"] for p in blocking] == [1] and [p["pid"] for p in waived] == [2, 3]
+    assert blocking[0]["why"] == f"it is younger than {LIMIT_MIN} min"
+    assert waived[0] == {"pid": 2, "created_utc": "2026-11-10T00:00:00Z", "age_s": LIMIT_S}
+    # the limit is the constant unless one is given
+    b, w = ed.split_unreadable([U(1, 59), U(2, 60)], dt.timedelta(minutes=1))
+    assert [p["pid"] for p in b] == [1] and [p["pid"] for p in w] == [2]
+    assert ed.split_unreadable([]) == ([], []) and ed.split_unreadable(0) == ([], [])
+    b, w = ed.split_unreadable(2)                      # the older probe form: a bare count, nothing measured
+    assert len(b) == 2 and w == [] and all(p["why"] == "its age cannot be measured" for p in b)
+
+
+def test_lc_young_unreadable_powershell_blocks(tmp_path):
+    gh = FakeGh(*_hist())
+    d = _probe_disp(tmp_path, gh, lambda: (0, [U(4242, LIMIT_S - 1)]))
+    assert d.look() == 0 and gh.sent == []
+    assert d.trace == ["marker", "lock", "process"] and not os.path.exists(d.paths["marker"])
+    pc = d.load_state()["process_check"]
+    assert pc["state"] == "unreadable" and pc["unreadable_procs"] == 1 and pc["blocking_procs"] == 1
+    assert pc["blocked_looks"] == 1 and pc["unreadable_since"] == iso(NOW)
+    assert pc["blocking"] == [{"pid": 4242, "created_utc": "2026-11-10T00:00:00Z", "age_s": LIMIT_S - 1,
+                              "why": f"it is younger than {LIMIT_MIN} min"}]
+    loud = _loud_lines(d)
+    assert len(loud) == 1 and "NO DISPATCH" in loud[0] and "V2 IS STALLED" in loud[0]
+    assert f"pid 4242 (created 2026-11-10T00:00:00Z, {(LIMIT_S - 1) // 60} min old)" in loud[0]
+    assert _hb2(d)["process_check"] == "unreadable"
+
+
+def test_lc_old_childless_unreadable_powershell_is_waived_and_recorded(tmp_path, monkeypatch):
+    monkeypatch.setattr(ed, "LIST_WAIT_S", 0)
+    gh = FakeGh(*_hist())
+    procs = [U(45388, LIMIT_S, created="2026-11-11T00:02:00Z"), U(64420, 3 * LIMIT_S, children=())]
+    d = _probe_disp(tmp_path, gh, lambda: (0, procs))
+    assert d.look() == 0
+    assert gh.sent == [(H, {"slot": SLOT03})]                     # exactly at the limit: waived
+    assert d.trace == ["marker", "lock", "process", "listings", "marker", "dispatch"]
+    pc = d.load_state()["process_check"]
+    assert pc["state"] == "waived" and pc["waived_procs"] == 2 and pc["waived_since"] == iso(NOW)
+    assert pc["older_than_min"] == LIMIT_MIN and pc["last_seen_utc"] == iso(NOW)
+    assert pc["waived"] == [{"pid": 45388, "created_utc": "2026-11-11T00:02:00Z", "age_s": LIMIT_S},
+                            {"pid": 64420, "created_utc": "2026-11-10T00:00:00Z", "age_s": 3 * LIMIT_S}]
+    loud = _loud_lines(d)
+    assert len(loud) == 1 and "WAIVER - 2 powershell process(es)" in loud[0]
+    for text in (f"pid 45388 (created 2026-11-11T00:02:00Z, {LIMIT_MIN} min old)",
+                 f"pid 64420 (created 2026-11-10T00:00:00Z, {3 * LIMIT_MIN} min old)"):
+        assert text in loud[0]
+    log = _log(d)
+    assert "STALLED" not in log and "NO DISPATCH" not in log      # a waiver never reads as a block
+    sent_line = [ln for ln in log.splitlines() if " DISPATCHED " in ln]
+    assert len(sent_line) == 1 and "UNDER A WAIVER of 2 unreadable powershell(s)" in sent_line[0]
+    assert "pid 45388" in sent_line[0] and "pid 64420" in sent_line[0]
+    f = _hb2(d)                                                    # heartbeat line 2 lists each waived process
+    assert f["process_check"] == "waived" and f["waived_since"] == iso(NOW) and f["waived"] == pc["waived"]
+
+
+def test_lc_a_dispatch_with_nothing_unreadable_names_no_waiver(tmp_path, monkeypatch):
+    monkeypatch.setattr(ed, "LIST_WAIT_S", 0)
+    gh = FakeGh(*_hist())
+    d = _probe_disp(tmp_path, gh, lambda: (0, []))
+    d.look()
+    assert gh.sent == [(H, {"slot": SLOT03})] and "WAIVER" not in _log(d)
+    assert d.load_state()["process_check"]["state"] == "clear"
+
+
+def test_lc_waiver_line_is_loud_at_most_once_per_loud_every_and_every_dispatch_names_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(ed, "LIST_WAIT_S", 0)
+    sent = []
+    probe = lambda: (0, [U(45388, LIMIT_S + 7)])  # noqa: E731
+    d, _rc = _manual_at(tmp_path, probe, 0, sent)
+    assert len(sent) == 1 and len(_loud_lines(d)) == 1             # one line when the waiver starts
+    for minutes in (15, 30, 59):                                   # inside the hour: no second loud line
+        _manual_at(tmp_path, probe, minutes, sent)
+    assert len(sent) == 4 and len(_loud_lines(d)) == 1
+    assert d.load_state()["process_check"]["waived_since"] == iso(NOW)
+    assert d.load_state()["process_check"]["last_seen_utc"] == iso(NOW + dt.timedelta(minutes=59))
+    _manual_at(tmp_path, probe, 75, sent)
+    assert len(sent) == 5 and len(_loud_lines(d)) == 2
+    named = [ln for ln in _log(d).splitlines() if " DISPATCHED " in ln]
+    assert len(named) == 5 and all("UNDER A WAIVER of 1" in ln and "pid 45388" in ln for ln in named)
+
+
+def test_lc_young_and_old_unreadable_together_block(tmp_path):
+    gh = FakeGh(*_hist())
+    d = _probe_disp(tmp_path, gh, lambda: (0, [U(45388, 5 * LIMIT_S), U(777, 30)]))
+    assert d.look() == 0 and gh.sent == [] and not os.path.exists(d.paths["marker"])
+    pc = d.load_state()["process_check"]
+    assert pc["state"] == "unreadable" and pc["unreadable_procs"] == 2 and pc["blocking_procs"] == 1
+    assert [p["pid"] for p in pc["blocking"]] == [777]
+    assert "WAIVER" not in _log(d) and "NO DISPATCH" in _log(d)
+
+
+@pytest.mark.parametrize("age", [None, -1, -10 ** 6, "99999", True, float(10 ** 6), [10 ** 6]],
+                         ids=["none", "minus_one", "far_future_creation", "a_string", "a_bool", "a_float", "a_list"])
+def test_lc_unreadable_powershell_of_unmeasurable_age_blocks(tmp_path, age):
+    gh = FakeGh(*_hist())
+    d = _probe_disp(tmp_path, gh, lambda: (0, [U(4242, age, children=())]))
+    assert d.look() == 0 and gh.sent == [] and not os.path.exists(d.paths["marker"])
+    pc = d.load_state()["process_check"]
+    assert pc["state"] == "unreadable" and pc["blocking"][0]["why"] == "its age cannot be measured"
+    assert pc["blocking"][0]["age_s"] is None and "age not measured" in _loud_lines(d)[0]
+
+
+@pytest.mark.parametrize("entry", [{}, {"pid": 5}, "45388", None, 7, ("pid", 10 ** 6)],
+                         ids=["empty_dict", "pid_only", "a_string", "none", "a_number", "a_tuple"])
+def test_lc_an_unreadable_entry_the_probe_did_not_describe_blocks(tmp_path, entry):
+    gh = FakeGh(*_hist())
+    d = _probe_disp(tmp_path, gh, lambda: (0, [U(1, 10 * LIMIT_S), entry]))
+    assert d.look() == 0 and gh.sent == []
+    assert d.load_state()["process_check"]["blocking_procs"] == 1
+
+
+@pytest.mark.parametrize("answer", [(0, None), (0, 1.5), (0,), None, (0, [], [])],
+                         ids=["no_list", "a_float", "one_field", "none", "three_fields"])
+def test_lc_a_probe_answer_in_another_shape_means_no_dispatch(tmp_path, answer):
+    gh = FakeGh(*_hist())
+    d = _probe_disp(tmp_path, gh, lambda: answer)
+    assert d.look() == 1 and gh.sent == [] and not os.path.exists(d.paths["marker"])
+    assert "process check failed" in _log(d)
+
+
+@pytest.mark.parametrize("children,why", [
+    (["python.exe"], "it has a child process (python.exe)"),
+    (["conhost.exe", "python.exe"], "it has a child process (python.exe)"),
+    (["conhost.exe", "powershell.exe", "cmd.exe"], "it has a child process (cmd.exe, powershell.exe)"),
+    (["?"], "it has a child process (?)"),
+    (["conhost.exe.bak"], "it has a child process (conhost.exe.bak)"),
+    (None, "its child processes cannot be listed"),
+    ("conhost.exe", "its child processes cannot be listed"),
+    (["conhost.exe", 5], "its child processes cannot be listed"),
+], ids=["python", "conhost_and_python", "three", "unnamed", "a_longer_name", "not_listed", "a_string", "a_number"])
+def test_lc_old_unreadable_powershell_with_a_child_or_unlisted_children_blocks(tmp_path, children, why):
+    gh = FakeGh(*_hist())
+    d = _probe_disp(tmp_path, gh, lambda: (0, [U(45388, 10 * LIMIT_S, children=children)]))
+    assert d.look() == 0 and gh.sent == [] and not os.path.exists(d.paths["marker"])
+    pc = d.load_state()["process_check"]
+    assert pc["state"] == "unreadable" and pc["blocking"][0]["why"] == why
+    assert "NO DISPATCH" in _loud_lines(d)[0] and why in _loud_lines(d)[0]
+
+
+def test_lc_missing_children_key_blocks_and_conhost_alone_in_any_case_is_waived():
+    old = {"pid": 9, "age_s": 10 * LIMIT_S, "created_utc": None}
+    assert [p["why"] for p in ed.split_unreadable([old])[0]] == ["its child processes cannot be listed"]
+    for kids in ([], ["conhost.exe"], ["CONHOST.EXE"], ["conhost.exe", "Conhost.exe"]):
+        assert ed.split_unreadable([dict(old, children=kids)]) == ([], [{"pid": 9, "created_utc": None,
+                                                                         "age_s": 10 * LIMIT_S}]), kids
+
+
+@pytest.mark.parametrize("unreadable", [[], [U(45388, 10 ** 8)], [U(1, 5)], 3],
+                         ids=["alone", "with_a_waivable_one", "with_a_young_one", "with_a_bare_count"])
+@pytest.mark.parametrize("matched", [1, 2])
+def test_lc_readable_pass_blocks_at_any_age_and_wins_over_every_waiver(tmp_path, matched, unreadable):
+    gh = FakeGh(*_hist())
+    d = _probe_disp(tmp_path, gh, lambda: (matched, unreadable))
+    assert d.look() == 0 and gh.sent == [] and not os.path.exists(d.paths["marker"])
+    assert "a run_local_heavy.ps1 process is running; not now" in _log(d)
+    assert _loud_lines(d) == [] and "process_check" not in d.load_state()
+
+
+def test_lc_state_moves_between_unreadable_waived_and_clear_with_the_heartbeat(tmp_path, monkeypatch):
+    monkeypatch.setattr(ed, "LIST_WAIT_S", 0)
+    sent = []
+    at = lambda m: iso(NOW + dt.timedelta(minutes=m))  # noqa: E731
+    # 1. a young one: blocked
+    d = _probe_disp(tmp_path, FakeGh(*_hist()), lambda: (0, [U(45388, LIMIT_S - 60)]))
+    d.look()
+    f = _hb2(d)
+    assert f["process_check"] == "unreadable" and f["unreadable_since"] == iso(NOW) and f["blocked_looks"] == 1
+    # 2. one minute later it is at the limit: the block ends, a waiver starts and is loud at once
+    gh = FakeGh(*_hist())
+    d = _probe_disp(tmp_path, gh, lambda: (0, [U(45388, LIMIT_S)]), now=NOW + dt.timedelta(minutes=1))
+    d.look()
+    assert gh.sent == [(H, {"slot": SLOT03})]
+    f = _hb2(d)
+    assert f["process_check"] == "waived" and f["waived_since"] == at(1) and f["waived_procs"] == 1
+    assert "unreadable_since" not in f and "blocked_looks" not in f
+    assert f"process check no longer blocks (blocked since {iso(NOW)}, 1 blocked look(s))" in _log(d)
+    assert [("NO DISPATCH" in ln, "WAIVER" in ln) for ln in _loud_lines(d)] == [(True, False), (False, True)]
+    # 3. a second, young one appears: blocked again, loud at once (a new block), the marker of that try removed
+    d, rc = _manual_at(tmp_path, lambda: (0, [U(45388, LIMIT_S + 660), U(999, 3)]), 12, sent)
+    assert rc == 3 and sent == [] and not os.path.exists(d.paths["marker"])
+    f = _hb2(d)
+    assert f["process_check"] == "unreadable" and f["unreadable_since"] == at(12) and f["blocking_procs"] == 1
+    assert "waived_since" not in f and len(_loud_lines(d)) == 3 and "pid 999" in _loud_lines(d)[2]
+    # 4. it is gone: waived again (a new waiver: its own start time, loud at once)
+    d, rc = _manual_at(tmp_path, lambda: (0, [U(45388, LIMIT_S + 780)]), 14, sent)
+    assert rc == 0 and len(sent) == 1
+    f = _hb2(d)
+    assert f["process_check"] == "waived" and f["waived_since"] == at(14) and len(_loud_lines(d)) == 4
+    # 5. the last unreadable one is gone: clear, and the log says the waiver ended
+    d, rc = _manual_at(tmp_path, lambda: (0, []), 30, sent)
+    assert rc == 0 and len(sent) == 2
+    assert _hb2(d) == {"process_check": "clear", "checked_utc": at(30)}
+    assert f"the waiver of 1 unreadable powershell(s) (since {at(14)}) has ended" in _log(d)
+    assert len(_loud_lines(d)) == 4
+    # 6. and a block that ends with nothing unreadable left still says "readable again"
+    _manual_at(tmp_path, lambda: (0, 1), 45, sent)
+    d, rc = _manual_at(tmp_path, lambda: (0, []), 46, sent)
+    assert rc == 0 and f"process check readable again (blocked since {at(45)}, 1 blocked look(s))" in _log(d)
+
+
+def test_lc_manual_dispatch_takes_the_same_path(tmp_path, monkeypatch):
+    """Rule M: `manual` blocks on a young unreadable powershell and is waived past an old childless one."""
+    monkeypatch.setattr(ed, "LIST_WAIT_S", 0)
+    sent = []
+    d, rc = _manual_at(tmp_path, lambda: (0, [U(7, LIMIT_S - 1)]), 0, sent)
+    assert rc == 3 and sent == [] and d.load_state()["process_check"]["state"] == "unreadable"
+    d, rc = _manual_at(tmp_path, lambda: (0, [U(7, LIMIT_S, children=["python.exe"])]), 1, sent)
+    assert rc == 3 and sent == []
+    d, rc = _manual_at(tmp_path, lambda: (1, [U(7, LIMIT_S)]), 2, sent)
+    assert rc == 3 and sent == []
+    d, rc = _manual_at(tmp_path, lambda: (0, [U(7, LIMIT_S)]), 3, sent)
+    assert rc == 0 and sent == [(D, {"source": "ecb"})]
+    assert d.load_state()["process_check"]["state"] == "waived"
+    assert "DISPATCHED updater-daily.yml {'source': 'ecb'}" in _log(d) and "UNDER A WAIVER of 1" in _log(d)
+
+
+def test_lc_dry_run_under_a_waiver_sends_nothing_and_writes_no_state(tmp_path):
+    os.makedirs(tmp_path / "logs", exist_ok=True)
+    gh = FakeGh(*_hist())
+    d = ed.Dispatcher(str(tmp_path), gh, now=lambda: NOW, sleep=lambda _s: None, dry_run=True,
+                      lock_present=lambda: False, pass_probe=lambda: (0, [U(45388, LIMIT_S)]))
+    assert d.look() == 0 and gh.sent == [] and not os.path.exists(d.paths["state"])
+    assert "WAIVER" in _log(d) and "DRY RUN: would dispatch" in _log(d)
+
+
+def _real_probe_look(tmp_path, monkeypatch, text):
+    """A look with the REAL probe (parse and all), its PowerShell answer replaced by `text`."""
+    monkeypatch.setattr(ed, "_IS_WINDOWS", True)
+    monkeypatch.setattr(ed, "LIST_WAIT_S", 0)
+    real_run = ed.subprocess.run
+
+    def fake_run(argv, *a, **k):
+        if argv and argv[0] == "powershell":
+            return _Out(0, text)
+        return real_run(argv, *a, **k)
+    monkeypatch.setattr(ed.subprocess, "run", fake_run)
+    gh = FakeGh(*_hist())
+    os.makedirs(tmp_path / "logs", exist_ok=True)
+    d = ed.Dispatcher(str(tmp_path), gh, now=lambda: NOW, sleep=lambda _s: None, lock_present=lambda: False)
+    assert d._pass_probe is ed.local_pass_probe
+    return d, gh, d.look()
+
+
+def test_lc_real_probe_waives_two_old_idle_windows_end_to_end(tmp_path, monkeypatch):
+    """The shape measured on 2026-12-15: two unreadable windows, days old, one conhost child each."""
+    text = _listing(f"P 45388 {LIMIT_S + 5} 2026-11-11T00:02:00Z U - -", "C 45388 45400 200000 conhost.exe",
+                    "P 64420 150000 2026-11-10T09:22:00Z U - -", "C 64420 64424 149999 conhost.exe",
+                    "P 31416 300000 2026-11-08T15:42:00Z R - -")
+    d, gh, rc = _real_probe_look(tmp_path, monkeypatch, text)
+    assert rc == 0 and gh.sent == [(H, {"slot": SLOT03})]
+    pc = d.load_state()["process_check"]
+    assert pc["state"] == "waived" and [p["pid"] for p in pc["waived"]] == [45388, 64420]
+    assert pc["waived"][1] == {"pid": 64420, "created_utc": "2026-11-10T09:22:00Z", "age_s": 150000}
+
+
+@pytest.mark.parametrize("rows,why", [
+    ((f"P 45388 {LIMIT_S - 1} 2026-11-12T00:02:01Z U - -", "C 45388 45400 5 conhost.exe"), "younger"),
+    (("P 45388 150000 2026-11-10T09:22:00Z U - -", "C 45388 45400 9 conhost.exe", "C 45388 45401 2 python.exe"),
+     "it has a child process (python.exe)"),
+    (("P 45388 150000 2026-11-10T09:22:00Z U - -", "C 45388 45401 ? python.exe"),
+     "it has a child process (python.exe)"),
+    (("P 45388 ? ? U - -",), "its age cannot be measured"),
+    (("P 45388 -30 2026-11-12T03:02:30Z U - -",), "its age cannot be measured"),
+], ids=["young", "a_python_child", "a_child_without_a_creation_time", "no_creation_time", "created_after_now"])
+def test_lc_real_probe_blocks_end_to_end(tmp_path, monkeypatch, rows, why):
+    d, gh, rc = _real_probe_look(tmp_path, monkeypatch, _listing(*rows))
+    assert rc == 0 and gh.sent == [] and not os.path.exists(d.paths["marker"])
+    pc = d.load_state()["process_check"]
+    assert pc["state"] == "unreadable" and why in pc["blocking"][0]["why"]
+
+
+def test_lc_real_probe_a_process_older_than_its_parent_pid_is_not_a_child(tmp_path, monkeypatch):
+    """A pid can be used again: the process whose ParentProcessId is 45388 but that was created BEFORE 45388 is
+    not its child. One created in the same second is."""
+    old = "P 45388 150000 2026-11-10T09:22:00Z U - -"
+    d, gh, _rc = _real_probe_look(tmp_path, monkeypatch, _listing(old, "C 45388 45401 150001 python.exe"))
+    assert gh.sent == [(H, {"slot": SLOT03})]
+    d2, gh2, _rc = _real_probe_look(tmp_path / "b", monkeypatch, _listing(old, "C 45388 45401 150000 python.exe"))
+    assert gh2.sent == [] and d2.load_state()["process_check"]["state"] == "unreadable"
+
+
+def test_lc_shadow_reads_a_waiver_as_not_blocked_and_flags_a_value_it_does_not_know(tmp_path, monkeypatch):
+    import scheduler_stall as ss
+    monkeypatch.setattr(ed, "LIST_WAIT_S", 0)
+    d = _probe_disp(tmp_path, FakeGh(*_hist()), lambda: (0, [U(45388, LIMIT_S + 60)]))
+    d.look()
+    d.heartbeat()                                                  # end to end: the dispatcher's own file
+    sched = {D: [row(10, "2026-11-11T12:00:00Z", title="cron 0 6 * * *")], H: _hist()[1]}
+    now = NOW + dt.timedelta(minutes=1)
+    out = ss.dispatch_shadow(sched, None, now, heartbeat=d.paths["heartbeat"])
+    assert out["flags"] == [], out                                 # a waiver is NOT a block
+    assert f"WAIVER of 1 unreadable powershell older than {LIMIT_MIN} min, since {iso(NOW)}" in out["dispatcher"]
+    assert "UNREADABLE" not in out["dispatcher"] and "BLOCKED" not in str(out)
+    hb = tmp_path / "hb"
+    fresh = iso(now - dt.timedelta(minutes=1))
+    for value in ("clear", "not_checked_yet"):                     # control: the two quiet values stay quiet
+        hb.write_text(fresh + '\n{"process_check": "' + value + '"}\n', encoding="utf-8")
+        assert ss.dispatch_shadow(sched, None, now, heartbeat=str(hb))["flags"] == [], value
+    hb.write_text(fresh + '\n{"process_check": "unreadable", "unreadable_since": "2026-11-12T01:00:00Z"}\n',
+                  encoding="utf-8")                                # a block is still flagged
+    assert any("BLOCKED since 2026-11-12T01:00:00Z" in f
+               for f in ss.dispatch_shadow(sched, None, now, heartbeat=str(hb))["flags"])
+    for line2 in ('{"process_check": "ignored_old"}', '{"process_check": "blocked_by_child"}', '{"process_check": 7}',
+                  '{"process_check": null}', '{"other": 1}'):      # a word this reader does not know: FLAGGED
+        hb.write_text(fresh + "\n" + line2 + "\n", encoding="utf-8")
+        flags = ss.dispatch_shadow(sched, None, now, heartbeat=str(hb))["flags"]
+        assert len(flags) == 1 and "a value this alarm does not know" in flags[0], (line2, flags)
