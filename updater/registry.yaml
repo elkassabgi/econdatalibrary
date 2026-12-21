@@ -2304,17 +2304,35 @@ sources:
       (all zstd). Common schema: series_key, obs_date(date32, Dec-31), value(float64). Each written by save() with a single
       pq.write_table (non-atomic).'
 - source_id: ggdc
+  # upstream_verified - RE-MEASURED 2026-12-21 (was checked 2026-07-28, which lapsed after
+  # 2027-01-24). Coordinator decision D2, 2026-11-24: refresh from the same PWT page read as
+  # penn_world_table's claim; Maddison read separately because this claim also rests on it.
   upstream_verified:
     latest_obs: '2023-12-31'
-    checked: '2026-07-28'
+    checked: '2026-12-21'
     method: >-
-      Both pinned panels are the publishers' CURRENT releases, confirmed on their own
-      pages: Penn World Table 11.0 "Published on October 7, 2025" (rug.nl/ggdc/
-      productivity/pwt) and Maddison Project Database 2023, which "covers 169
-      countries and the period up to 2022" with no later release listed. Our newest
-      observation matches PWT 11.0's coverage. These are static whole-panel releases
-      re-estimated between versions, so age since the last observation says nothing
-      about whether we are behind — only the version does.
+      Two publisher reads, both on GGDC's own host. (1) GET
+      https://www.rug.nl/ggdc/productivity/pwt/ at 2026-12-21T02:17:48Z, HTTP 200, no redirect,
+      47,717 bytes, body sha256 16e85062eeebe1388245bf9c32149facb5fc5cf6c69d09944a85d038988f13db:
+      "PWT version 11.0 ... covering 185 countries between 1950 and 2023" and "Published on
+      October 7, 2025, PWT 11.0 constitutes a major update from PWT 10.01"; no later version is
+      named. (2) GET https://www.rug.nl/ggdc/historicaldevelopment/maddison/ at
+      2026-12-21T02:24:05Z, HTTP 200, no redirect, 36,922 bytes, body sha256
+      028b43c87d0498b6ef75c5635daa29818034e39874e88cf8facb3a5e1b8bb432: its "Latest Maddison
+      Project Release" link is /maddison/releases/maddison-project-database-2023 (page "Last
+      modified: 18 September 2024"); no later edition is linked. MPD 2023 "covers 169 countries
+      and the period up to 2022" (its release page, read 2026-07-28, not re-read).
+      Edition to period: our pinned panels are PWT 11.0 (Dataverse datafile 554105, prefix
+      PWT11:) and MPD 2023 (datafile 421302, prefix MADDISON23:), country-years dated Dec-31, so
+      PWT's last year 2023 is our newest 2023-12-31. The production gate of run 50620828408
+      (2026-12-20) reads newest 2023-12-31.
+      Positive controls on the same bodies: the PWT page names DOI 10.34894/FABVLR, the dataset
+      of datafile 554105; the Maddison page links the 2023 release we hold.
+      Mechanism: the fetcher pins both datafile ids, so a PWT 12 or a new MPD edition needs a
+      fetcher change; nothing re-reads these pages automatically yet. The coordinator re-reads
+      them on 2026-12-29; withdraw this claim the day either names a newer edition.
+      Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z): that is the re-probe
+      date.
   live: true
   scripts:
   - jobs/ingest_ggdc.py
@@ -3938,6 +3956,34 @@ sources:
     - single file data/clean_full/oxcgrt/oxcgrt.parquet, columns series_key/obs_date/value, series_key='OXCGRT:<indicator>:<iso3>'.
       Written via streaming pq.ParquetWriter flushing every BATCH=1,000,000 obs. Plus two log/err text files in the dir.
 - source_id: penn_world_table
+  # upstream_verified - MEASURED 2026-12-21 for the annual data-clock cliff (2023-12-31 + 1,095 d =
+  # RED-DATA after 2026-12-30T00:00Z). Coordinator decision D2, 2026-11-24; report
+  # F:/work/econ_finish/annual_cliff_20261124/REPORT_final.md sections 5.2 and 6.
+  upstream_verified:
+    latest_obs: '2023-12-31'
+    checked: '2026-12-21'
+    method: >-
+      Publisher read: GET https://www.rug.nl/ggdc/productivity/pwt/ at 2026-12-21T02:17:48Z,
+      HTTP 200, no redirect, 47,717 bytes, body sha256
+      16e85062eeebe1388245bf9c32149facb5fc5cf6c69d09944a85d038988f13db. The page says "PWT version
+      11.0 is a database with information on relative levels of income, output, input and
+      productivity, covering 185 countries between 1950 and 2023" and "Published on October 7,
+      2025, PWT 11.0 constitutes a major update from PWT 10.01". No later version is named.
+      Edition to period: our store is PWT 11.0 (pwt110.xlsx, Dataverse datafile 554105,
+      penn_world_table.py:40-43), annual values dated Dec-31, so the publisher's last year 2023 is
+      our 2023-12-31. Our last pass was 2026-07-27T05:40:57Z, after the October 2025 release, and
+      the production gate of run 50620828408 (2026-12-20) reads newest 2023-12-31.
+      Positive control on the same body: it names DOI 10.34894/FABVLR, the dataset of the
+      datafile our fetcher pins, so the parse finds the edition we hold.
+      Coverage: 7,163 catalogued series, 7,163 store series, 0 published ids that no code
+      refreshes (count only; the review's id join failed on the key form, rv_coverage.out).
+      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
+      no early re-check, so a new PWT release is NOT seen by itself. The fetcher also pins
+      datafile 554105, so a PWT 12 needs a fetcher change first. Nothing re-reads this page
+      automatically yet. The coordinator re-reads it on 2026-12-29; withdraw this claim the day
+      PWT names a newer version.
+      Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z): that is the re-probe
+      date, one day before the next regular annual tick (about 2027-06-20).
   live: true
   scripts:
   - jobs/ingest_penn_world_table.py
@@ -9728,6 +9774,37 @@ sources:
   # #19 (2026-08-08): 4,504 of 5,440 ids (82.8%) auto-update from RP (its own
   # still-live domain); tail = dropped seed-treatment/mineral-oil ITEMS — no
   # successors, frozen.
+  # upstream_verified - MEASURED 2026-12-21 for the annual data-clock cliff (2024-01-01 + 1,095 d =
+  # RED-DATA after 2026-12-31T00:00Z). Coordinator decision D2, 2026-11-24; report
+  # F:/work/econ_finish/annual_cliff_20261124/REPORT_final.md sections 5.2 and 6.
+  upstream_verified:
+    latest_obs: '2024-01-01'
+    checked: '2026-12-21'
+    method: >-
+      Publisher read: GET https://bulks-faostat.fao.org/production/datasets_E.json at
+      2026-12-21T02:17:46Z, HTTP 200, no redirect, 107,273 bytes, body sha256
+      dbc3752cc0f20fb92488d4068625bf115fe9429fcba175fbad3f2d300b9cc038, Last-Modified
+      2026-12-15T16:35:17Z. It reports "DateUpdate": "2026-07-30T00:00:00", FileSize 743KB for
+      dataset RP, the only dataset this source reads. Our last pass of RP here was
+      2026-08-09T07:52:42Z, after that DateUpdate, so the RP file has not changed since we parsed
+      it, and its newest year is the one we hold.
+      Edition to period: FAO's Year is stamped period-START (_faostat.py:185), so FAO's year 2024
+      is our 2024-01-01. The production gate of run 50620828408 (2026-12-20) reads newest
+      2024-01-01.
+      Positive control on the same body: 69 datasets, newest DateUpdates 2026-12-14 (EA) and
+      2026-12-15 (ESB), so the index is current and the parse reads live dates.
+      What this cannot see: the test is one-sided (no DateUpdate was stored at fetch time), and
+      the premise that DateUpdate moves on every FAO republish (_faostat.py:76) is not verified.
+      Coverage: the reader is restrict_to_published, so this covers our published ids only;
+      938 of 5,440 published ids are a frozen tail (dropped items, no successor) that no code
+      refreshes (rv_coverage.out, 2026-11-24).
+      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
+      no early re-check, so a new FAO release is NOT fetched by itself. Nothing re-reads the
+      index automatically yet. The coordinator re-reads it on 2026-12-29; when RP's DateUpdate
+      moves, withdraw this claim and force a single-source run (the fetcher follows FileLocation).
+      Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z): that is the re-probe
+      date, before the next regular annual tick (about 2027-07-03). RP's next update on last
+      year's timing is about 2027-07-30, after the lapse.
   live: true
   scripts:
   - updater/strategies/fetchers/fao_rp.py
@@ -9758,6 +9835,41 @@ sources:
   # #19 (2026-08-08): FIRST RE-KEY of the approved restructure — 403 series moved
   # 6109->6224 / 6183->6225 (value-verified identical, LC->Standard LC); 1,506 of
   # 2,468 ids (61.0%) now auto-update from IC. Redenominated/dropped tail frozen.
+  # upstream_verified - MEASURED 2026-12-21 for the annual data-clock cliff (2024-01-01 + 1,095 d =
+  # RED-DATA after 2026-12-31T00:00Z). Coordinator decision D2, 2026-11-24 (CONDITIONAL: admitted
+  # only with the dated re-probe below); report
+  # F:/work/econ_finish/annual_cliff_20261124/REPORT_final.md sections 5.2 and 6.
+  upstream_verified:
+    latest_obs: '2024-01-01'
+    checked: '2026-12-21'
+    method: >-
+      Publisher read: GET https://bulks-faostat.fao.org/production/datasets_E.json at
+      2026-12-21T02:17:46Z, HTTP 200, no redirect, 107,273 bytes, body sha256
+      dbc3752cc0f20fb92488d4068625bf115fe9429fcba175fbad3f2d300b9cc038, Last-Modified
+      2026-12-15T16:35:17Z. It reports "DateUpdate": "2026-04-17T00:00:00", FileSize 657KB for
+      dataset IC, the only dataset this source reads. Our last pass here was
+      2026-08-15T21:54:04Z, after that DateUpdate, so the IC file has not changed since we parsed
+      it, and its newest year is the one we hold.
+      Edition to period: FAO's Year is stamped period-START (_faostat.py:185), so FAO's year 2024
+      is our 2024-01-01. The production gate of run 50620828408 (2026-12-20) reads newest
+      2024-01-01.
+      Positive control on the same body: 69 datasets, newest DateUpdates 2026-12-14 (EA) and
+      2026-12-15 (ESB), so the index is current and the parse reads live dates.
+      What this cannot see: the test is one-sided (no DateUpdate was stored at fetch time), and
+      the premise that DateUpdate moves on every FAO republish (_faostat.py:76) is not verified.
+      Coverage: the reader is restrict_to_published, so this covers our published ids only;
+      961 of 2,468 published ids are a frozen tail (redenominated and dropped elements) that no
+      code refreshes (rv_coverage.out, 2026-11-24).
+      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
+      no early re-check, so a new FAO release is NOT fetched by itself. Nothing re-reads the
+      index automatically yet. The coordinator re-reads it on 2026-12-29.
+      DATED RE-PROBE (the condition of this claim): IC was last updated 2026-04-17, so its next
+      update on last year's timing is about 2027-04-17, inside this claim's life. Re-read the
+      FAO index on or before 2027-04-10. If IC's DateUpdate has moved, withdraw this claim and
+      force a single-source run (the fetcher follows FileLocation). If it has not moved, write
+      that read's time, sha256 and DateUpdate here and move checked to its date.
+      Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z), before the next
+      regular annual tick (about 2027-07-10).
   live: true
   scripts:
   - updater/strategies/fetchers/fao_ic.py
@@ -9993,6 +10105,37 @@ sources:
 - source_id: fao_ep
   # #19 (2026-08-08): CLEAN repair — 512 of 519 ids (98.7%) auto-update from RP
   # (which absorbed the old per-area/per-capita pesticide indicators).
+  # upstream_verified - MEASURED 2026-12-21 for the annual data-clock cliff (2024-01-01 + 1,095 d =
+  # RED-DATA after 2026-12-31T00:00Z). Coordinator decision D2, 2026-11-24; report
+  # F:/work/econ_finish/annual_cliff_20261124/REPORT_final.md sections 5.2 and 6.
+  upstream_verified:
+    latest_obs: '2024-01-01'
+    checked: '2026-12-21'
+    method: >-
+      Publisher read: GET https://bulks-faostat.fao.org/production/datasets_E.json at
+      2026-12-21T02:17:46Z, HTTP 200, no redirect, 107,273 bytes, body sha256
+      dbc3752cc0f20fb92488d4068625bf115fe9429fcba175fbad3f2d300b9cc038, Last-Modified
+      2026-12-15T16:35:17Z. It reports "DateUpdate": "2026-07-30T00:00:00", FileSize 743KB for
+      dataset RP, which serves this source. Our last pass here was 2026-08-09T07:19:40Z, after
+      that DateUpdate, so the RP file has not changed since we parsed it, and its newest year is
+      the one we hold.
+      Edition to period: FAO's Year is stamped period-START (_faostat.py:185), so FAO's year 2024
+      is our 2024-01-01. The production gate of run 50620828408 (2026-12-20) reads newest
+      2024-01-01.
+      Positive control on the same body: 69 datasets, newest DateUpdates 2026-12-14 (EA) and
+      2026-12-15 (ESB), so the index is current and the parse reads live dates.
+      What this cannot see: the test is one-sided (no DateUpdate was stored at fetch time), and
+      the premise that DateUpdate moves on every FAO republish (_faostat.py:76) is not verified.
+      Coverage: the reader is restrict_to_published, so this covers our published ids only;
+      7 of 519 published ids are a frozen tail that no code refreshes (rv_coverage.out,
+      2026-11-24).
+      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
+      no early re-check, so a new FAO release is NOT fetched by itself. Nothing re-reads the
+      index automatically yet. The coordinator re-reads it on 2026-12-29; when RP's DateUpdate
+      moves, withdraw this claim and force a single-source run (the fetcher follows FileLocation).
+      Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z): that is the re-probe
+      date, before the next regular annual tick (about 2027-07-03). RP's next update on last
+      year's timing is about 2027-07-30, after the lapse.
   live: true
   scripts:
   - updater/strategies/fetchers/fao_ep.py
@@ -10298,6 +10441,33 @@ sources:
     key_env: none
     confidence: high
 - source_id: who_hwf
+  # upstream_verified - MEASURED 2026-12-16 for the annual data-clock cliff (2024-01-01 + 1,095 d =
+  # RED-DATA after 2026-12-31T00:00Z). Coordinator decision D2, 2026-11-24: admitted only because
+  # the 12-16 run again ended at newest 2024-01-01; report
+  # F:/work/econ_finish/annual_cliff_20261124/REPORT_final.md sections 3, 5.2 and 6.
+  upstream_verified:
+    latest_obs: '2024-01-01'
+    checked: '2026-12-16'
+    method: >-
+      Publisher fact from OUR OWN full fetch, not from a metadata page: updater-daily run
+      49697487285 (commit 8bd913336) fetched every catalogued indicator whole from WHO's Global
+      Health Observatory API, with no TimeDim filter. Its log reads "2026-12-16T02:05:20Z
+      [who_hwf] merging 54,320 obs / 4,421 series from 26/26 indicators", then "ok
+      who_hwf/_all" (took 112 s), and its health gate reads "OK who_hwf ... 2024-01-01".
+      Edition to period: WHO's TimeDim is a year stamped period-START (_who_base.py:27-28), so
+      WHO's newest numeric year 2024 is our 2024-01-01. The 2026-11-20 run and the 2026-08-02
+      migration pull gave the same 54,320 obs.
+      Positive control: 26 of 26 indicators answered and 4,421 series = the 4,421 catalogued ids,
+      so the fetch reached every published id.
+      What this cannot see: rows with a null NumericValue (who_hwf reads no text values) and a
+      TimeDim that is not an integer year.
+      Coverage: 4,421 of 4,421 published ids are refreshed by the fetch; 0 frozen
+      (rv_coverage.out, 2026-11-24).
+      Mechanism: the check cadence is monthly, so a new WHO year is fetched by the next due run
+      (the next regular check is about 2027-01-10T06:54Z, run 49850848631) and then moves our
+      newest observation past latest_obs; the false-green window is bounded at about 25 days.
+      Lapses to ATTENTION 180 days after checked (after 2027-06-14T00:00Z): re-measure from that
+      month's run and move checked.
   live: true
   scripts:
   - updater/strategies/fetchers/who_hwf.py
