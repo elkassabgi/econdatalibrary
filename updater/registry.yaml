@@ -9791,8 +9791,11 @@ sources:
       Edition to period: FAO's Year is stamped period-START (_faostat.py:185), so FAO's year 2024
       is our 2024-01-01. The production gate of run 50620828408 (2026-12-20) reads newest
       2024-01-01.
-      Positive control on the same body: 69 datasets, newest DateUpdates 2026-12-14 (EA) and
-      2026-12-15 (ESB), so the index is current and the parse reads live dates.
+      Positive control on the same body: 69 datasets; the five newest DateUpdates are 2026-11-23
+      (SUA, TCLI), 2026-12-14 (EA), 2026-12-15 (ESB) and 2027-02-28 (SDGB), so the index is current
+      and the parse reads live stamps. SDGB's stamp is a FUTURE date on a file that changed since
+      the 2026-11-24 read (4,612 KB to 4,655 KB), so DateUpdate is FAO's index stamp, not a file
+      modification time.
       What this cannot see: the test is one-sided (no DateUpdate was stored at fetch time), and
       the premise that DateUpdate moves on every FAO republish (_faostat.py:76) is not verified.
       Coverage: the reader is restrict_to_published, so this covers our published ids only;
@@ -9853,8 +9856,11 @@ sources:
       Edition to period: FAO's Year is stamped period-START (_faostat.py:185), so FAO's year 2024
       is our 2024-01-01. The production gate of run 50620828408 (2026-12-20) reads newest
       2024-01-01.
-      Positive control on the same body: 69 datasets, newest DateUpdates 2026-12-14 (EA) and
-      2026-12-15 (ESB), so the index is current and the parse reads live dates.
+      Positive control on the same body: 69 datasets; the five newest DateUpdates are 2026-11-23
+      (SUA, TCLI), 2026-12-14 (EA), 2026-12-15 (ESB) and 2027-02-28 (SDGB), so the index is current
+      and the parse reads live stamps. SDGB's stamp is a FUTURE date on a file that changed since
+      the 2026-11-24 read (4,612 KB to 4,655 KB), so DateUpdate is FAO's index stamp, not a file
+      modification time.
       What this cannot see: the test is one-sided (no DateUpdate was stored at fetch time), and
       the premise that DateUpdate moves on every FAO republish (_faostat.py:76) is not verified.
       Coverage: the reader is restrict_to_published, so this covers our published ids only;
@@ -10122,8 +10128,11 @@ sources:
       Edition to period: FAO's Year is stamped period-START (_faostat.py:185), so FAO's year 2024
       is our 2024-01-01. The production gate of run 50620828408 (2026-12-20) reads newest
       2024-01-01.
-      Positive control on the same body: 69 datasets, newest DateUpdates 2026-12-14 (EA) and
-      2026-12-15 (ESB), so the index is current and the parse reads live dates.
+      Positive control on the same body: 69 datasets; the five newest DateUpdates are 2026-11-23
+      (SUA, TCLI), 2026-12-14 (EA), 2026-12-15 (ESB) and 2027-02-28 (SDGB), so the index is current
+      and the parse reads live stamps. SDGB's stamp is a FUTURE date on a file that changed since
+      the 2026-11-24 read (4,612 KB to 4,655 KB), so DateUpdate is FAO's index stamp, not a file
+      modification time.
       What this cannot see: the test is one-sided (no DateUpdate was stored at fetch time), and
       the premise that DateUpdate moves on every FAO republish (_faostat.py:76) is not verified.
       Coverage: the reader is restrict_to_published, so this covers our published ids only;
@@ -10464,7 +10473,8 @@ sources:
       Coverage: 4,421 of 4,421 published ids are refreshed by the fetch; 0 frozen
       (rv_coverage.out, 2026-11-24).
       Mechanism: the check cadence is monthly, so a new WHO year is fetched by the next due run
-      (the next regular check is about 2027-01-10T06:54Z, run 49850848631) and then moves our
+      (the next regular check is about 2027-01-10T06:54Z, as printed by the NOT DUE line of the
+      2026-12-16T16:54Z daily run) and then moves our
       newest observation past latest_obs; the false-green window is bounded at about 25 days.
       Lapses to ATTENTION 180 days after checked (after 2027-06-14T00:00Z): re-measure from that
       month's run and move checked.
