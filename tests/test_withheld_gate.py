@@ -33,7 +33,8 @@ EXEMPT = {
     "BROWSE_SOURCE": "kept for callers/tests wanting the un-scoped shape; no handler prepares it",
     "BROWSE_SOURCE_COUNT_CACHED": "source_counts; the handler subtracts withheldPresentCountSql's count",
     "BROWSE_SOURCE_COUNT": "the live fallback count; the handler subtracts withheldPresentCountSql's count",
-    "BROWSE_ALL_COUNT": "whole-table COUNT kept in its measured form; the handler subtracts (finding 3)",
+    "BROWSE_ALL_COUNT_CACHED": "source_counts; the handler subtracts withheldPresentCountSql's count (finding 3)",
+    "SERVED_CARVEOUT_SOURCES": "a list of source ids, names no series",
     "SERIES_IDS_FOR_SOURCE": "kept for callers/tests; no handler prepares it",
     "LAST_UPDATES": "unit grain (state tables), no series id",
     "UNIT_STATE_FOR_SOURCE": "unit grain",
@@ -79,8 +80,12 @@ SCOPED_ARG = re.compile(r"^(src|source)\s*,\s*(whSrc|forSource\(withheld,\s*(src
 
 def test_handlers_pass_the_withheld_ids_to_every_aware_builder():
     calls = 0
+    # ONE named exception: browseAllCounts counts each carve-out source WITH its withheld rows, because its caller
+    # subtracts every withheld id (whAll) from the whole total. Passing them there too would subtract them twice.
+    counts_fn = _fn_body(_code(os.path.join(SRC, "catalog.ts")), "browseAllCounts")
+    assert counts_fn.count("browseSourceVisibleCountSql(src)") == 1 and counts_fn.count("Sql(") == 1, counts_fn
     for f in ("catalog.ts", "bundle.ts"):
-        code = _code(os.path.join(SRC, f))
+        code = _code(os.path.join(SRC, f)).replace(counts_fn, "")
         for name in AWARE:
             for m in re.finditer(rf"\b{name}\(([^()]*(?:\([^()]*\)[^()]*)*)\)", code):
                 args = " ".join(m.group(1).split())
