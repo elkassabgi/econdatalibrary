@@ -14,7 +14,8 @@ import {
   searchFtsSql, searchFtsCountSql, searchIdPrefixSql, searchIdPrefixCountSql, searchBareCodeSql,
   searchFtsCountCappedSql, searchFtsSourceSql, searchFtsSourceCountSql, searchLikeSourceSql, searchLikeSourceCountSql,
   browseSourceSql, browseSourceVisibleCountSql, hasCarveouts, withheldPresentCountSql,
-  BROWSE_SOURCE_COUNT, BROWSE_SOURCE_COUNT_CACHED, browseAllSql, BROWSE_ALL_COUNT,
+  BROWSE_SOURCE_COUNT, BROWSE_SOURCE_COUNT_CACHED, browseAllSql, BROWSE_ALL_COUNT, BROWSE_ALL_COUNT_CACHED,
+  SERVED_CARVEOUT_SOURCES,
 } from "./sql.ts";
 import { type Withheld, WITHHELD_ID_RE, forSource, isSourceClosed, isWithheld } from "./withheld.ts";
 import {
@@ -91,6 +92,29 @@ export function presentCount(db: D1Database, ids: readonly string[], w: Withheld
     m.set(k, p);
   }
   return p;
+}
+
+/** Visible rows per database for a browse with no q and no source, [CATALOG, CATALOG_CLIMATE], withheld rows still
+ *  counted. From source_counts (one row per source) plus a PK-range count for each served carve-out source. Both
+ *  SUMs must answer: a missing or empty table falls back to the whole-table COUNT for both databases. */
+async function browseAllCounts(env: Env): Promise<[number, number]> {
+  const cached = (db: D1Database) =>
+    db.prepare(BROWSE_ALL_COUNT_CACHED).first<{ n: number | null }>().then((r) => r?.n ?? null, () => null);
+  const [p, s] = await Promise.all([cached(env.CATALOG), cached(env.CATALOG_CLIMATE)]);
+  if (p === null || s === null) {
+    const [cp, cs] = await Promise.all([
+      env.CATALOG.prepare(BROWSE_ALL_COUNT).first<CountRow>(),
+      env.CATALOG_CLIMATE.prepare(BROWSE_ALL_COUNT).first<CountRow>(),
+    ]);
+    return [cp?.n ?? 0, cs?.n ?? 0];
+  }
+  const out: [number, number] = [p, s];
+  await Promise.all(SERVED_CARVEOUT_SOURCES.map(async (src) => {
+    const db = dbFor(env, src);
+    const c = await db.prepare(browseSourceVisibleCountSql(src)).bind(src + ":", src + ";").first<CountRow>();
+    out[db === env.CATALOG ? 0 : 1] += c?.n ?? 0;
+  }));
+  return out;
 }
 
 /** A malformed MATCH expression rewritten as plain FTS5 terms: every run of letters/digits, double-quoted,
@@ -438,14 +462,11 @@ export async function handleCatalog(url: URL, env: Env, withheld: Withheld): Pro
     const merged = [...(p.results ?? []), ...(sh.results ?? [])]
       .sort((a, b) => (a.series_id < b.series_id ? -1 : a.series_id > b.series_id ? 1 : 0));
     results = merged.slice(offset, offset + limit);
-    const [cp, cs] = await Promise.all([
-      env.CATALOG.prepare(BROWSE_ALL_COUNT).first<CountRow>(),
-      env.CATALOG_CLIMATE.prepare(BROWSE_ALL_COUNT).first<CountRow>(),
-    ]);
-    // the whole-table COUNT keeps its measured form; the withheld rows each database holds are subtracted
+    const [np, ns] = await browseAllCounts(env);
+    // these counts include withheld rows: the ones each database holds are subtracted
     const [wp, ws] = await Promise.all([presentCount(env.CATALOG, whAll, withheld, "CATALOG"),
                                         presentCount(env.CATALOG_CLIMATE, whAll, withheld, "CATALOG_CLIMATE")]);
-    total = Math.max(0, (cp?.n ?? 0) - wp) + Math.max(0, (cs?.n ?? 0) - ws);
+    total = Math.max(0, np - wp) + Math.max(0, ns - ws);
   }
 
   const mapped = results.map((r) => {

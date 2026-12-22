@@ -337,7 +337,21 @@ SELECT series_id, source_id, title, frequency, unit, geography,
 FROM series ${where} ORDER BY series_id LIMIT ? OFFSET ?`;
 }
 
-/** Whole-table COUNT. It is NOT given the withheld exclusion (AR-339 Part 2 finding 3): the handler subtracts
+/** The carve-out sources a user can reach at all. Their source_counts row counts carved series too, so the
+ *  browse-all total leaves them out of the SUM and counts each one with browseSourceVisibleCountSql. */
+export const SERVED_CARVEOUT_SOURCES: readonly string[] =
+  Object.keys(SERIES_CARVEOUTS).filter((s) => !NON_REDISTRIBUTABLE.has(s) && hasCarveouts(s)).sort();
+
+/** The browse-all total from source_counts: one row read per source. BROWSE_ALL_COUNT below reads EVERY row of
+ *  `series`, twice (2026-12-21: 21.6M rows read per run on the primary, 6.3M on the climate shard), and the
+ *  edge cache keys on the URL, so each distinct offset of an unfiltered /v1/catalog paid it again. NULL when the
+ *  table holds no row: the caller falls back to the live COUNT, as /v1/stats does. */
+export const BROWSE_ALL_COUNT_CACHED = (() => {
+  const out = [...new Set([...NON_REDISTRIBUTABLE, ...SERVED_CARVEOUT_SOURCES])];
+  return `SELECT SUM(n) AS n FROM source_counts${out.length ? ` WHERE source_id NOT IN (${out.map((s) => `'${s}'`).join(",")})` : ""}`;
+})();
+
+/** FALLBACK ONLY (source_counts missing or empty). Whole-table COUNT. It is NOT given the withheld exclusion (AR-339 Part 2 finding 3): the handler subtracts
  *  withheldPresentCountSql's count instead, so this statement stays the one the cost incidents measured. */
 export const BROWSE_ALL_COUNT = `SELECT COUNT(*) AS n FROM series ${EXCL_BARE_WHERE}`;
 
