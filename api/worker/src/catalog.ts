@@ -14,7 +14,8 @@ import {
   searchFtsSql, searchFtsCountSql, searchIdPrefixSql, searchIdPrefixCountSql, searchBareCodeSql,
   searchFtsCountCappedSql, searchFtsSourceSql, searchFtsSourceCountSql, searchLikeSourceSql, searchLikeSourceCountSql,
   browseSourceSql, browseSourceVisibleCountSql, hasCarveouts, withheldPresentCountSql,
-  BROWSE_SOURCE_COUNT, BROWSE_SOURCE_COUNT_CACHED, browseAllSql, BROWSE_ALL_COUNT,
+  BROWSE_SOURCE_COUNT, BROWSE_SOURCE_COUNT_CACHED, browseAllSql, BROWSE_ALL_COUNT_CACHED,
+  SERVED_CARVEOUT_SOURCES,
 } from "./sql.ts";
 import { type Withheld, WITHHELD_ID_RE, forSource, isSourceClosed, isWithheld } from "./withheld.ts";
 import {
@@ -91,6 +92,26 @@ export function presentCount(db: D1Database, ids: readonly string[], w: Withheld
     m.set(k, p);
   }
   return p;
+}
+
+/** Visible rows per database for a browse with no q and no source, [CATALOG, CATALOG_CLIMATE], withheld rows still
+ *  counted. From source_counts (one row per source) plus a PK-range count for each served carve-out source. null
+ *  when either database gives no total: the caller answers 503, never a whole-table COUNT and never a guess. */
+async function browseAllCounts(env: Env): Promise<[number, number] | null> {
+  try {
+    const [p, s, ...carved] = await Promise.all([
+      env.CATALOG.prepare(BROWSE_ALL_COUNT_CACHED).first<{ n: number | null }>(),
+      env.CATALOG_CLIMATE.prepare(BROWSE_ALL_COUNT_CACHED).first<{ n: number | null }>(),
+      ...SERVED_CARVEOUT_SOURCES.map((src) => dbFor(env, src).prepare(browseSourceVisibleCountSql(src))
+        .bind(src + ":", src + ";").first<{ n: number | null }>()),
+    ]);
+    if (p?.n == null || s?.n == null || carved.some((x) => x?.n == null)) return null;
+    const out: [number, number] = [p.n, s.n];
+    SERVED_CARVEOUT_SOURCES.forEach((src, i) => { out[dbFor(env, src) === env.CATALOG ? 0 : 1] += carved[i]!.n!; });
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 /** A malformed MATCH expression rewritten as plain FTS5 terms: every run of letters/digits, double-quoted,
@@ -438,14 +459,19 @@ export async function handleCatalog(url: URL, env: Env, withheld: Withheld): Pro
     const merged = [...(p.results ?? []), ...(sh.results ?? [])]
       .sort((a, b) => (a.series_id < b.series_id ? -1 : a.series_id > b.series_id ? 1 : 0));
     results = merged.slice(offset, offset + limit);
-    const [cp, cs] = await Promise.all([
-      env.CATALOG.prepare(BROWSE_ALL_COUNT).first<CountRow>(),
-      env.CATALOG_CLIMATE.prepare(BROWSE_ALL_COUNT).first<CountRow>(),
-    ]);
-    // the whole-table COUNT keeps its measured form; the withheld rows each database holds are subtracted
+    const counts = await browseAllCounts(env);
+    if (counts === null) {
+      return json({
+        error: "catalog_unavailable",
+        detail: "The catalogue total could not be read. This is a temporary backend condition, NOT a statement " +
+                "that the catalogue is empty. Try again shortly.",
+      }, 503);
+    }
+    const [np, ns] = counts;
+    // these counts include withheld rows: the ones each database holds are subtracted
     const [wp, ws] = await Promise.all([presentCount(env.CATALOG, whAll, withheld, "CATALOG"),
                                         presentCount(env.CATALOG_CLIMATE, whAll, withheld, "CATALOG_CLIMATE")]);
-    total = Math.max(0, (cp?.n ?? 0) - wp) + Math.max(0, (cs?.n ?? 0) - ws);
+    total = Math.max(0, np - wp) + Math.max(0, ns - ws);
   }
 
   const mapped = results.map((r) => {

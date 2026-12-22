@@ -327,19 +327,31 @@ export function hasCarveouts(source: string): boolean {
 export const BROWSE_SOURCE_COUNT_CACHED = `SELECT n FROM source_counts WHERE source_id = ?`;
 export const BROWSE_SOURCE_COUNT = `SELECT COUNT(*) AS n FROM series WHERE source_id = ?`;
 
-/** Browse all series (no q, no source). Withheld ids excluded in the SQL. */
+/** Browse all series (no q, no source). Withheld ids excluded in the SQL. `series_id > ''` is true for every row;
+ *  it makes every SQLite version walk the primary-key index in order and stop at LIMIT (3.50.4 plans the form
+ *  without it as a full scan plus a sort; test/browseAllCount.test.ts pins the plan). */
 export function browseAllSql(withheld: readonly string[] = []): string {
   const w = withheldExcl(withheld);
-  const where = EXCL_BARE_WHERE ? `${EXCL_BARE_WHERE}${w}` : (w ? `WHERE 1=1${w}` : "");
+  const where = `${EXCL_BARE_WHERE || "WHERE 1=1"}${w} AND series_id > ''`;
   return `
 SELECT series_id, source_id, title, frequency, unit, geography,
        license_id, start_date, end_date, metadata
 FROM series ${where} ORDER BY series_id LIMIT ? OFFSET ?`;
 }
 
-/** Whole-table COUNT. It is NOT given the withheld exclusion (AR-339 Part 2 finding 3): the handler subtracts
- *  withheldPresentCountSql's count instead, so this statement stays the one the cost incidents measured. */
-export const BROWSE_ALL_COUNT = `SELECT COUNT(*) AS n FROM series ${EXCL_BARE_WHERE}`;
+/** The carve-out sources a user can reach at all. Their source_counts row counts carved series too, so the
+ *  browse-all total leaves them out of the SUM and counts each one with browseSourceVisibleCountSql. */
+export const SERVED_CARVEOUT_SOURCES: readonly string[] =
+  Object.keys(SERIES_CARVEOUTS).filter((s) => !NON_REDISTRIBUTABLE.has(s) && hasCarveouts(s)).sort();
+
+/** The browse-all total from source_counts: one row read per source. It replaced a COUNT(*) over every row of
+ *  `series` in both databases, paid again for each distinct offset (the edge cache keys on the URL). There is NO
+ *  whole-table fallback: when this fails or is NULL the handler answers 503, because the likeliest failure is an
+ *  overloaded database and a full count is the one thing that must not be sent to it. */
+export const BROWSE_ALL_COUNT_CACHED = (() => {
+  const out = [...new Set([...NON_REDISTRIBUTABLE, ...SERVED_CARVEOUT_SOURCES])];
+  return `SELECT SUM(n) AS n FROM source_counts${out.length ? ` WHERE source_id NOT IN (${out.map((s) => `'${s}'`).join(",")})` : ""}`;
+})();
 
 /** Every series id of one source (for /v1/bundle?source=). Mirrors _bundle.bundle. */
 /** Every series id of a source, MINUS its series-level carve-outs.

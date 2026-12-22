@@ -41,7 +41,8 @@ const SEED = `
 const SHARD = `
   CREATE TABLE series (series_id TEXT PRIMARY KEY, source_id TEXT, title TEXT, frequency TEXT, unit TEXT,
     geography TEXT, category TEXT, license_id TEXT, start_date TEXT, end_date TEXT, last_updated TEXT, metadata TEXT);
-  CREATE TABLE source_counts (source_id TEXT PRIMARY KEY, n INTEGER)`;
+  CREATE TABLE source_counts (source_id TEXT PRIMARY KEY, n INTEGER);
+  INSERT INTO source_counts VALUES ('noaa', 0)`;   // a counted zero: an EMPTY table is "no total" and answers 503
 /** The search index, as production has it, for the test that searches every global path: built from `series`. */
 const FTS_FROM_SERIES = `
   CREATE VIRTUAL TABLE series_fts USING fts5(series_id UNINDEXED, title, geography);
