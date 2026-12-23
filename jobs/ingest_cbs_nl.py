@@ -1198,7 +1198,7 @@ _L_SURVEY_2017 = frozenset(n + x for x in ("NED", "ENG") for n in (
     "86392", "86393", "86394", "86398"))
 _L_TWO_YEARS = re.compile(r"(\d{4}) ?[/-] ?'?(?:\d\d)?\d\d\Z")
 # The running year: "2026 januari-juli", next month "2026 januari-augustus". ONE mark for all of them: with the label as the mark
-# the series would get another name every month.
+# the series would get another name every month. The date is the LAST day of the period, so that a user sees how far it goes.
 YEAR_TO_DATE = "year-to-date"
 _L_UNTIL_QUARTER = re.compile(r"(?:t/m|tot en met) (?:q([1-4])|([1-4])e kwartaal)\Z", re.I)          # 85005NED: "2026 t/m Q2"
 _L_PART = re.compile(rf"\b{_XM}\b|kwartaal|quarter|week|half|helft|month|maand|\bq[1-4]\b|t/m|tot en met", re.I)
@@ -1221,7 +1221,7 @@ def _label_period(code: str, title, table_id: str = "") -> tuple[dt.date | None,
         if s and int(s.group(1)) == cy and int(s.group(2)) == (cy + 1) % 100:
             return None                                                           # an ordinary school year
         if s and table_id in _L_THREE_YEARS and int(s.group(1)) == cy and int(s.group(2)) == (cy + 2) % 100:
-            return (dt.date(cy + 2, 12, 31), "3y")
+            return (dt.date(cy + 2, 12, 31), "3y-ending")     # not "3y": that mark has the FIRST day of its years
         if s:
             return (None, UNDATED + code.upper())
         return _x_period(code, t) if _X_SCHOOL.match(t) else None                 # 84553NED: two school years
@@ -1253,10 +1253,11 @@ def _label_period(code: str, title, table_id: str = "") -> tuple[dt.date | None,
         s = _X_MONTH_SPAN.match(rest)                              # 85430NED: "2026 januari-juli"
         if s:
             a, b = _X_MONTHS[s.group(1).lower()], _X_MONTHS[s.group(2).lower()]
-            return _x_period(code, t) if a != 1 else None if b == 12 else (dt.date(cy, 1, 1), YEAR_TO_DATE)
+            return _x_period(code, t) if a != 1 else None if b == 12 else \
+                (dt.date(cy, b + 1, 1) - dt.timedelta(days=1), YEAR_TO_DATE)
         n = _X_MONTHS.get(rest.lower())                            # such a table in its first month: "2027 januari"
         if n and n != 12:                                          # 83582NED: "2010 december" ends on 31 December, as stored
-            return (dt.date(cy, n, 1), YEAR_TO_DATE if n == 1 else _slug(rest))
+            return (dt.date(cy, 1, 31), YEAR_TO_DATE) if n == 1 else (dt.date(cy, n, 1), _slug(rest))
     # THE GUARD. 31 December may not stand for a label that ends before it, so a part of the year that nothing above can read
     # has no date. A label whose last month is December is no such part.
     if code[:4] in t and _L_PART.search(t):

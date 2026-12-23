@@ -49,57 +49,6 @@ cbs_nl:7313MTSR	yyyyX0.. codes dated +2 years; end wrong: our dates 1993-09-30 t
 cbs_nl:80339ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2008-07-31 to 2011-07-31, CBS labels 2006-12-01 to 2009-12-31
 cbs_nl:80396ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2002-07-31 to 2018-07-31, CBS labels 1999-09-24 to 2016-09-30
 cbs_nl:CDIENST1	yyyyX0.. codes dated +2 years; end wrong: our dates 1984-12-01 to 1998-07-31, CBS labels 1984-12-01 to 1996-12-31
-cbs_nl:07223ENG	CBS's label names another period than the code: whole range wrong: our dates 1993-12-31 to 2002-12-31, right 1993-01-01 to 2002-01-01
-cbs_nl:37237	CBS's label names another period than the code: end wrong: our dates 1996-01-01 to 2018-12-31, right 1996-01-01 to 2018-06-01
-cbs_nl:37333	CBS's label names another period than the code: end wrong: our dates 1996-01-01 to 2018-12-31, right 1996-01-01 to 2018-06-01
-cbs_nl:70017	CBS's label names another period than the code: end wrong: our dates 2002-01-01 to 2022-12-31, right 2002-01-01 to 2022-10-01
-cbs_nl:70017eng	CBS's label names another period than the code: end wrong: our dates 2002-01-01 to 2022-12-31, right 2002-01-01 to 2022-10-01
-cbs_nl:80006eng	CBS's label names another period than the code: whole range wrong: our dates 1997-07-31 to 2010-07-31, right 1996-07-31 to 2009-07-31
-cbs_nl:80232ned	CBS's label names another period than the code: whole range wrong: our dates 2006-12-31 to 2010-12-31, right 2006-01-01 to 2010-01-01
-cbs_nl:81260ned	CBS's label names another period than the code: end wrong: our dates 2008-01-01 to 2022-12-31, right 2008-01-01 to 2022-08-01
-cbs_nl:81261ned	CBS's label names another period than the code: end wrong: our dates 2008-01-01 to 2022-12-31, right 2008-01-01 to 2022-08-01
-cbs_nl:81262ned	CBS's label names another period than the code: end wrong: our dates 2008-01-01 to 2022-12-31, right 2008-01-01 to 2022-08-01
-cbs_nl:81263ned	CBS's label names another period than the code: end wrong: our dates 2008-01-01 to 2022-12-31, right 2008-01-01 to 2022-08-01
-cbs_nl:81298ned	CBS's label names another period than the code: end wrong: our dates 2008-01-01 to 2022-12-31, right 2008-01-01 to 2022-08-01
-cbs_nl:81482ned	CBS's label names another period than the code: end wrong: our dates 1995-01-01 to 2010-12-31, right 1995-01-01 to 2012-12-31
-cbs_nl:81560NED	CBS's label names another period than the code: whole range wrong: our dates 2001-12-31 to 2015-12-31, right 2001-09-28 to 2015-09-25
-cbs_nl:81569NED	CBS's label names another period than the code: whole range wrong: our dates 2001-12-31 to 2015-12-31, right 2001-09-28 to 2015-09-25
-cbs_nl:81571NED	CBS's label names another period than the code: whole range wrong: our dates 2002-12-31 to 2015-12-31, right 2001-09-28 to 2014-09-26
-cbs_nl:81574NED	CBS's label names another period than the code: whole range wrong: our dates 2002-12-31 to 2015-12-31, right 2001-09-28 to 2014-09-26
-cbs_nl:82306NED	CBS's label names another period than the code: whole range wrong: our dates 1999-12-31 to 2014-12-31, right 1999-09-24 to 2014-09-26
-cbs_nl:82307NED	CBS's label names another period than the code: whole range wrong: our dates 2006-12-31 to 2014-12-31, right 2006-09-29 to 2014-09-26
-cbs_nl:82967NED	CBS's label names another period than the code: whole range wrong: our dates 2015-01-01 to 2017-07-01, right 2015-03-31 to 2017-12-31
-cbs_nl:82968NED	CBS's label names another period than the code: whole range wrong: our dates 2015-01-01 to 2020-07-01, right 2015-03-31 to 2020-12-31
-cbs_nl:82969NED	CBS's label names another period than the code: whole range wrong: our dates 2015-01-01 to 2020-07-01, right 2015-03-31 to 2020-12-31
-cbs_nl:83028NED	CBS's label names another period than the code: end wrong: our dates 2002-01-01 to 2022-12-31, right 2002-01-01 to 2022-10-01
-cbs_nl:83926ENG	CBS's label names another period than the code: end wrong: our dates 2012-01-01 to 2022-12-31, right 2012-01-01 to 2022-10-01
-cbs_nl:83926NED	CBS's label names another period than the code: end wrong: our dates 2012-01-01 to 2022-12-31, right 2012-01-01 to 2022-10-01
-cbs_nl:84137NED	CBS's label names another period than the code: whole range wrong: our dates 2015-01-01 to 2020-07-01, right 2015-06-30 to 2020-12-31
-cbs_nl:84553NED	CBS's label names another period than the code: whole range wrong: our dates 2009-07-31 to 2021-07-31, right 2010-07-31 to 2022-07-31
-cbs_nl:84754NED	CBS's label names another period than the code: whole range wrong: our dates 2011-07-31 to 2021-07-31, right 2012-07-31 to 2022-07-31
-cbs_nl:85094NED	CBS's label names another period than the code: whole range wrong: our dates 2021-01-01 to 2026-01-01, right 2021-06-30 to 2026-06-30
-cbs_nl:85095NED	CBS's label names another period than the code: whole range wrong: our dates 2021-01-01 to 2026-01-01, right 2021-06-30 to 2026-06-30
-cbs_nl:85102NED	CBS's label names another period than the code: whole range wrong: our dates 2021-01-01 to 2026-01-01, right 2021-06-30 to 2026-06-30
-cbs_nl:85427ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-10-01
-cbs_nl:85427NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-10-01
-cbs_nl:85428ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-09-01
-cbs_nl:85428NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-09-01
-cbs_nl:85429ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-09-01
-cbs_nl:85429NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-09-01
-cbs_nl:85430NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-01
-cbs_nl:85431NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-01
-cbs_nl:85432NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-01
-cbs_nl:85433NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-01
-cbs_nl:85519NED	CBS's label names another period than the code: whole range wrong: our dates 2012-07-31 to 2025-07-31, right 2013-07-31 to 2026-07-31
-cbs_nl:85566NED	CBS's label names another period than the code: whole range wrong: our dates 2011-07-31 to 2025-07-31, right 2012-07-31 to 2026-07-31
-cbs_nl:85680ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-01
-cbs_nl:85680NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-01
-cbs_nl:85681ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-01
-cbs_nl:85681NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-01
-cbs_nl:85682ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-01
-cbs_nl:85682NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-01
-cbs_nl:85683ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-01
-cbs_nl:85683NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-01
 cbs_nl:37436	a year that names a group was read as the date: our dates 1996-12-31 to 2004-12-31
 cbs_nl:70772ned	a year that names a group was read as the date: our dates 2000-12-31 to 2002-12-31
 cbs_nl:70844ned	a year that names a group was read as the date: our dates 2001-12-31 to 2003-12-31
@@ -129,9 +78,28 @@ cbs_nl:84317NED	a year that names a group was read as the date: our dates 2011-0
 cbs_nl:84318NED	a year that names a group was read as the date: our dates 2011-07-31 to 2017-07-31
 cbs_nl:84319NED	a year that names a group was read as the date: our dates 2011-07-31 to 2017-07-31
 cbs_nl:85534NED	a year that names a group was read as the date: our dates 2009-07-31 to 2019-07-31
+cbs_nl:07223ENG	CBS's label names another period than the code: whole range wrong: our dates 1993-12-31 to 2002-12-31, right 1993-01-01 to 2002-01-01
+cbs_nl:37237	CBS's label names another period than the code: end wrong: our dates 1996-01-01 to 2018-12-31, right 1996-01-01 to 2018-06-30
+cbs_nl:37333	CBS's label names another period than the code: end wrong: our dates 1996-01-01 to 2018-12-31, right 1996-01-01 to 2018-06-30
 cbs_nl:37763	CBS's label names another period than the code: whole range wrong: our dates 1993-07-31 to 1998-07-31, right 1994-12-31 to 1999-12-31
+cbs_nl:70017	CBS's label names another period than the code: end wrong: our dates 2002-01-01 to 2022-12-31, right 2002-01-01 to 2022-10-31
+cbs_nl:70017eng	CBS's label names another period than the code: end wrong: our dates 2002-01-01 to 2022-12-31, right 2002-01-01 to 2022-10-31
 cbs_nl:71206ned	CBS's label names another period than the code: whole range wrong: our dates 1996-07-31 to 1996-07-31, right: no date (a label of two years)
+cbs_nl:80006eng	CBS's label names another period than the code: whole range wrong: our dates 1997-07-31 to 2010-07-31, right 1996-07-31 to 2009-07-31
 cbs_nl:80029ned	CBS's label names another period than the code: whole range wrong: our dates 2003-12-31 to 2011-12-31, right: no date (a label of two years)
+cbs_nl:80232ned	CBS's label names another period than the code: whole range wrong: our dates 2006-12-31 to 2010-12-31, right 2006-01-01 to 2010-01-01
+cbs_nl:81260ned	CBS's label names another period than the code: end wrong: our dates 2008-01-01 to 2022-12-31, right 2008-01-01 to 2022-08-31
+cbs_nl:81261ned	CBS's label names another period than the code: end wrong: our dates 2008-01-01 to 2022-12-31, right 2008-01-01 to 2022-08-31
+cbs_nl:81262ned	CBS's label names another period than the code: end wrong: our dates 2008-01-01 to 2022-12-31, right 2008-01-01 to 2022-08-31
+cbs_nl:81263ned	CBS's label names another period than the code: end wrong: our dates 2008-01-01 to 2022-12-31, right 2008-01-01 to 2022-08-31
+cbs_nl:81298ned	CBS's label names another period than the code: end wrong: our dates 2008-01-01 to 2022-12-31, right 2008-01-01 to 2022-08-31
+cbs_nl:81482ned	CBS's label names another period than the code: end wrong: our dates 1995-01-01 to 2010-12-31, right 1995-01-01 to 2012-12-31
+cbs_nl:81560NED	CBS's label names another period than the code: whole range wrong: our dates 2001-12-31 to 2015-12-31, right 2001-09-28 to 2015-09-25
+cbs_nl:81569NED	CBS's label names another period than the code: whole range wrong: our dates 2001-12-31 to 2015-12-31, right 2001-09-28 to 2015-09-25
+cbs_nl:81571NED	CBS's label names another period than the code: whole range wrong: our dates 2002-12-31 to 2015-12-31, right 2001-09-28 to 2014-09-26
+cbs_nl:81574NED	CBS's label names another period than the code: whole range wrong: our dates 2002-12-31 to 2015-12-31, right 2001-09-28 to 2014-09-26
+cbs_nl:82306NED	CBS's label names another period than the code: whole range wrong: our dates 1999-12-31 to 2014-12-31, right 1999-09-24 to 2014-09-26
+cbs_nl:82307NED	CBS's label names another period than the code: whole range wrong: our dates 2006-12-31 to 2014-12-31, right 2006-09-29 to 2014-09-26
 cbs_nl:82557ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
 cbs_nl:82558ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
 cbs_nl:82559ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
@@ -142,4 +110,36 @@ cbs_nl:82868ENG	CBS's label names another period than the code: end wrong: our d
 cbs_nl:82869ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
 cbs_nl:82869NED	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
 cbs_nl:82870ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
+cbs_nl:82967NED	CBS's label names another period than the code: whole range wrong: our dates 2015-01-01 to 2017-07-01, right 2015-03-31 to 2017-12-31
+cbs_nl:82968NED	CBS's label names another period than the code: whole range wrong: our dates 2015-01-01 to 2020-07-01, right 2015-03-31 to 2020-12-31
+cbs_nl:82969NED	CBS's label names another period than the code: whole range wrong: our dates 2015-01-01 to 2020-07-01, right 2015-03-31 to 2020-12-31
+cbs_nl:83028NED	CBS's label names another period than the code: end wrong: our dates 2002-01-01 to 2022-12-31, right 2002-01-01 to 2022-10-31
+cbs_nl:83926ENG	CBS's label names another period than the code: end wrong: our dates 2012-01-01 to 2022-12-31, right 2012-01-01 to 2022-10-31
+cbs_nl:83926NED	CBS's label names another period than the code: end wrong: our dates 2012-01-01 to 2022-12-31, right 2012-01-01 to 2022-10-31
+cbs_nl:84137NED	CBS's label names another period than the code: whole range wrong: our dates 2015-01-01 to 2020-07-01, right 2015-06-30 to 2020-12-31
+cbs_nl:84553NED	CBS's label names another period than the code: whole range wrong: our dates 2009-07-31 to 2021-07-31, right 2010-07-31 to 2022-07-31
+cbs_nl:84754NED	CBS's label names another period than the code: whole range wrong: our dates 2011-07-31 to 2021-07-31, right 2012-07-31 to 2022-07-31
 cbs_nl:85005NED	CBS's label names another period than the code: end wrong: our dates 2019-12-31 to 2026-12-31, right 2019-12-31 to 2026-06-30
+cbs_nl:85094NED	CBS's label names another period than the code: whole range wrong: our dates 2021-01-01 to 2026-01-01, right 2021-06-30 to 2026-06-30
+cbs_nl:85095NED	CBS's label names another period than the code: whole range wrong: our dates 2021-01-01 to 2026-01-01, right 2021-06-30 to 2026-06-30
+cbs_nl:85102NED	CBS's label names another period than the code: whole range wrong: our dates 2021-01-01 to 2026-01-01, right 2021-06-30 to 2026-06-30
+cbs_nl:85427ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-10-31
+cbs_nl:85427NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-10-31
+cbs_nl:85428ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-09-30
+cbs_nl:85428NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-09-30
+cbs_nl:85429ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-09-30
+cbs_nl:85429NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-09-30
+cbs_nl:85430NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-31
+cbs_nl:85431NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-31
+cbs_nl:85432NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-31
+cbs_nl:85433NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-31
+cbs_nl:85519NED	CBS's label names another period than the code: whole range wrong: our dates 2012-07-31 to 2025-07-31, right 2013-07-31 to 2026-07-31
+cbs_nl:85566NED	CBS's label names another period than the code: whole range wrong: our dates 2011-07-31 to 2025-07-31, right 2012-07-31 to 2026-07-31
+cbs_nl:85680ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-31
+cbs_nl:85680NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-31
+cbs_nl:85681ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-31
+cbs_nl:85681NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-31
+cbs_nl:85682ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-31
+cbs_nl:85682NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-31
+cbs_nl:85683ENG	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-31
+cbs_nl:85683NED	CBS's label names another period than the code: end wrong: our dates 2015-01-01 to 2026-12-31, right 2015-01-01 to 2026-07-31

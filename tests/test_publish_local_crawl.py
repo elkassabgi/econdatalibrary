@@ -272,7 +272,7 @@ def test_made_up_dates_are_refused_whatever_the_reasons_say(w, tmp_path, monkeyp
     monkeypatch.setattr(p, "MADE_UP_LIST", str(f))
     why = tmp_path / "r.json"
     why.write_text(json.dumps({"cbs_nl": {"T1": {"allow": {x: 99 for x in p.REASONS}, "why": "a test of the refusal"}}}))
-    w.catalogue("T1", "T2")
+    w.catalogue("T1", "T2", "Z"), w.served("Z", BASE)                # one served object: an empty listing stops the run
     w.local("T1", OLD_X)
     w.local("T2", OLD_X)                      # the same dates in a table that is not listed: school years
     assert w.run("--apply", "--reasons", str(why)) == 1
@@ -288,7 +288,7 @@ def test_marked_rows_or_an_older_rule_do_not_clear_a_listed_table(w, tmp_path, m
     f = tmp_path / "list.json"
     f.write_text(json.dumps({"rule": "2026-12-23", "tables": {"T1": "X codes"}}))
     monkeypatch.setattr(p, "MADE_UP_LIST", str(f))
-    w.catalogue("T1")
+    w.catalogue("T1", "Z"), w.served("Z", BASE)
     mixed = w.local("T1", OLD_X + NEW_X)
     assert w.run("--apply") == 1 and w.last("T1")["state"] == "REFUSED"
     by_rule(mixed, "2026-09-01")
@@ -370,14 +370,18 @@ def test_a_csv_that_was_not_replaced_yet_is_still_compared_without_the_period(w,
 YTD = "a:period_span=year-to-date:T"
 
 
-def running(year, value, *more):
-    return [("a:T", D(y, 12, 31), float(y)) for y in range(2020, year)] + [(YTD, D(year, 1, 1), value), *more]
+def running(year, value, month=7):
+    return [("a:T", D(y, 12, 31), float(y)) for y in range(2020, year)] + [(YTD, D(year, month, 28), value)]
 
 
 def test_the_running_year_changes_every_month_and_ends(w):
     w.catalogue("T"), w.served("T", running(2022, 7.0))
-    w.local("T", running(2022, 8.0))
-    assert w.run("--apply") == 0 and w.last("T")["versus_parquet"]["year_to_date"] == {"lost_rows": 0, "changed_values": 1}
+    w.local("T", running(2022, 7.5))                                 # CBS revised the same months
+    assert w.run("--apply") == 0
+    assert w.last("T")["versus_parquet"]["year_to_date"] == {"lost_rows": 0, "ended": 0, "changed_values": 1}
+    w.local("T", running(2022, 8.0, month=8))
+    assert w.run("--apply") == 0
+    assert w.last("T")["versus_parquet"]["year_to_date"] == {"lost_rows": 1, "ended": 1, "changed_values": 0}
     w.local("T", running(2023, 1.0))                                 # 2022 is whole now, and 2023 began
     assert w.run("--apply") == 0 and w.last("T")["versus_parquet"]["year_to_date"]["lost_rows"] == 1
 
@@ -386,6 +390,21 @@ def test_a_running_year_that_disappears_without_its_year_is_a_loss(w):
     w.catalogue("T"), w.served("T", running(2022, 7.0))
     w.local("T", running(2022, 7.0)[:-1])
     assert w.run("--apply") == 1 and w.last("T")["why"] == ["lost_rows: 1"]
+    w.local("T", running(2022, 7.0)[:-1] + [("b:T", D(2022, 12, 31), 1.0)])
+    assert w.run("--apply") == 1 and w.last("T")["why"] == ["lost_rows: 1"], "a row of another series does not replace it"
+
+
+def test_a_csv_that_was_already_equal_is_known_by_its_receipt(listed, tmp_path):
+    """Nothing was written, so its metadata say nothing, and after T0 there is no parquet to ask."""
+    store = Store()
+    pub = p.Publisher(type("A", (), {"source": "cbs_nl"})(), store, str(tmp_path), str(tmp_path), {}, "s", True)
+    store.seed(pub.csv_key("T1"), csv_of(NEW_X), enc="gzip")
+    obj = store.list_meta("series/")[pub.csv_key("T1")]
+    assert pub.csv_rule("T1", obj, None, "2026-12-23") == ""
+    pub.proved = {"T1": {"csv_etag": obj["etag"], "facts": {"date_rule": "2026-12-23"}}}
+    assert pub.csv_rule("T1", obj, None, "2026-12-23") == "2026-12-23"
+    pub.proved["T1"]["csv_etag"] = "another object"
+    assert pub.csv_rule("T1", obj, None, "2026-12-23") == ""
 
 
 def test_the_dates_of_a_repaired_table_reach_the_catalogue_although_it_is_named_as_a_defect(tmp_path, monkeypatch):
@@ -492,7 +511,7 @@ def test_temporary_files_of_the_csv_step_stay_in_the_work_folder(w, monkeypatch)
 
 
 def test_a_period_without_a_date_is_published_only_with_its_mark(w):
-    w.catalogue("U1", "U2")
+    w.catalogue("U1", "U2", "Z"), w.served("Z", BASE)
     w.local("U1", BASE + [("a:period_undated=2000X011:T1", None, 5.0)])
     w.local("U2", BASE + [("a", None, 5.0)])
     assert w.run("--apply") == 1
@@ -889,6 +908,15 @@ def test_the_run_waits_while_the_workstation_is_busy(w, monkeypatch, tmp_path, c
     monkeypatch.setattr(p.time, "sleep", nap)
     assert w.run("--apply") == 0 and len(naps) == 3 and w.last("T")["state"] == "PUBLISHED"
     assert "waiting: " in capsys.readouterr().out
+
+
+def test_a_source_that_got_no_time_did_not_have_its_turn(rnd):
+    """Else the source that used the whole limit would be first again in every run."""
+    rnd.catalogue("T")
+    rnd.local("T", MORE), rnd.served("T", BASE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00")
+    assert rnd.round("--max-hours", "0") == 3 and "worked_utc" not in rnd.status() and rnd.store.log == []
+    assert rnd.round() == 0 and rnd.status()["worked_utc"]
 
 
 def test_the_stop_file_ends_the_first_md5_pass(rnd, monkeypatch):

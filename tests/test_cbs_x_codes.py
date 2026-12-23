@@ -97,10 +97,11 @@ def test_no_x_code_is_ever_dated_by_its_shape():
     ("2015HJ02", "31 december 2015", D(2015, 12, 31), "day"),                         # 82967NED: was 1 July
     ("2015KW01", "31 maart 2015", D(2015, 3, 31), "day"),
     ("2002JJ00", "28 september 2001 tot 27 september 2002", D(2001, 9, 28), "span"),  # 81571NED
-    ("2026JJ00", "2026 januari-juli*", D(2026, 1, 1), "year-to-date"),                # 85430NED: was a day in the future
-    ("2026JJ00", "2026 januari-augustus*", D(2026, 1, 1), "year-to-date"),            # next month: the same series
-    ("2022JJ00", "2022 January-October", D(2022, 1, 1), "year-to-date"),              # 70017eng
-    ("2027JJ00", "2027 januari", D(2027, 1, 1), "year-to-date"),                      # such a table in its first month
+    ("2026JJ00", "2026 januari-juli*", D(2026, 7, 31), "year-to-date"),                # 85430NED: was a day in the future
+    ("2026JJ00", "2026 januari-augustus*", D(2026, 8, 31), "year-to-date"),            # next month: the same series
+    ("2022JJ00", "2022 January-October", D(2022, 10, 31), "year-to-date"),            # 70017eng
+    ("2028JJ00", "2028 januari-februari", D(2028, 2, 29), "year-to-date"),
+    ("2027JJ00", "2027 januari", D(2027, 1, 31), "year-to-date"),                      # such a table in its first month
     ("2027JJ00", "2027 mei", D(2027, 5, 1), "mei"),
     ("2026JJ00", "2026 t/m Q2", D(2026, 6, 30), "year-to-date"),                      # 85005NED: CBS's text says 30 June
     ("2026JJ00", "2026 t/m 3e kwartaal", D(2026, 9, 30), "year-to-date"),
@@ -140,8 +141,8 @@ def test_the_one_table_where_the_code_is_wrong():
 
 
 @pytest.mark.parametrize("table,code,title,want", [
-    ("37763", "1992SJ00", "1992/'94", (D(1994, 12, 31), "3y")),                       # CBS: averages of three years
-    ("37763", "1997SJ00", "1997/'99", (D(1999, 12, 31), "3y")),
+    ("37763", "1992SJ00", "1992/'94", (D(1994, 12, 31), "3y-ending")),                       # CBS: averages of three years
+    ("37763", "1997SJ00", "1997/'99", (D(1999, 12, 31), "3y-ending")),
     ("82291NED", "2017JJ00", "2017/2018", (D(2018, 3, 31), None)),                    # CBS: the survey ended in March 2018
     ("86398ENG", "2017JJ00", "2017/2018", (D(2018, 3, 31), None)),
     ("82291NED", "2013JJ00", "2013", (D(2013, 12, 31), None))])

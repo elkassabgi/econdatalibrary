@@ -263,25 +263,29 @@ def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = F
         "coalesce(sum(greatest(coalesce(ne,0) - coalesce(oe,0) - greatest(n-o,0), 0)),0), "
         f"coalesce(sum(greatest(o-n,0)) FILTER (contains(k, '{YEAR_TO_DATE}')),0), "
         f"coalesce(sum(gone) FILTER (contains(k, '{YEAR_TO_DATE}')),0) FROM pairs").fetchone()
+    # the rows of the running year that ended, as far as the SAME series (its key without that mark) got other rows for them
+    ended = con.execute(
+        "SELECT coalesce(sum(least(y, came_in)), 0) FROM (SELECT "
+        f"coalesce(sum(greatest(o-n,0)) FILTER (contains(k, '{YEAR_TO_DATE}')), 0) y, sum(greatest(n-o,0)) came_in FROM pairs "
+        f"GROUP BY ltrim(replace(replace(k, ':{YEAR_TO_DATE}', ''), '{YEAR_TO_DATE}', ''), ':'))").fetchone()[0]
     k = con.execute("SELECT count(*) FILTER (n=0), count(*) FILTER (o=0) FROM "
                     "(SELECT k, sum(o) o, sum(n) n FROM pairs GROUP BY k)").fetchone()
     con.execute("DROP TABLE pairs")
     old_rows, new_rows, lost, added, gone, came, emptied, y_lost, y_gone = (int(x) for x in r)
     return {"old_rows": old_rows, "new_rows": new_rows, "lost_rows": lost, "new_rows_added": added,
             "changed_values": gone - lost, "became_empty": emptied, "keys_gone": int(k[0]), "keys_new": int(k[1]),
-            "year_to_date": {"lost_rows": y_lost, "changed_values": y_gone - y_lost},
+            "year_to_date": {"lost_rows": y_lost, "ended": int(ended), "changed_values": y_gone - y_lost},
             "same": gone == 0 and came == 0}
 
 
 def counted(c: dict) -> tuple:
     """(lost rows, changed values) of one comparison that a person must judge. A repaired table is judged by its comparison
-    without the period (re_dated). In every other one the rows of the running year are left out: their value is another one
-    each month, and they end when the year is complete - but they may only end when at least as many rows came."""
+    without the period (re_dated). In every other one the rows of the running year are left out: their value and their date
+    are others each month, and they end when the year is complete - but a row only ends when its series got another one."""
     if "re_dated" in c:
         return c["re_dated"]["lost_rows"], c["re_dated"]["changed_values"]
     y = c["year_to_date"]
-    ended = y["lost_rows"] if y["lost_rows"] <= c["new_rows_added"] else 0
-    return c["lost_rows"] - ended, c["changed_values"] - y["changed_values"]
+    return c["lost_rows"] - y["ended"], c["changed_values"] - y["changed_values"]
 
 
 def change_limit(old_rows: int) -> float:
@@ -379,6 +383,7 @@ class Publisher:
         self.made_up = load_made_up() if a.source == "cbs_nl" else {}
         self.ours: dict = {}                                          # {key: etag} of this tool's last writes (main)
         self.stamps: dict | None = None
+        self.proved: dict = {}                                        # settled() of the receipts (main)
 
     def pq_key(self, tid: str) -> str:
         return f"clean_full/{self.source}/{tid}.parquet"
@@ -416,10 +421,14 @@ class Publisher:
             c["re_dated"] = re_dated(con, old, snap, tid, old_csv=old_csv)
         return c
 
-    def csv_rule(self, key: str, old_csv: dict, old_pq: dict | None, pq_rule: str) -> str:
-        """The date rule of the served CSV: written in its metadata by this tool; else that of a served parquet that is
-        not newer, because a CSV is made after its parquet."""
-        said = ((self.store.head_meta(key) or {}).get("Metadata") or {}).get(CSV_RULE_KEY, "")
+    def csv_rule(self, tid: str, old_csv: dict, old_pq: dict | None, pq_rule: str) -> str:
+        """The date rule of the served CSV: written in its metadata by this tool; or in the receipt that proved this very
+        object (it was already equal, so it was not written); else that of a served parquet that is not newer, because a
+        CSV is made after its parquet."""
+        said = ((self.store.head_meta(self.csv_key(tid)) or {}).get("Metadata") or {}).get(CSV_RULE_KEY, "")
+        r = self.proved.get(tid)
+        if not said and r and r.get("csv_etag") == old_csv["etag"]:
+            said = (r.get("facts") or {}).get("date_rule") or ""
         return said or (pq_rule if old_pq and old_csv["modified"] >= old_pq["modified"] else "")
 
     def newer_than_ours(self, key: str, obj: dict, src_mtime: float) -> bool:
@@ -529,7 +538,7 @@ class Publisher:
                 p = os.path.join(box, "old.csv.gz")
                 self.store.download(ck, p, old_csv["etag"])
                 out["versus_csv"] = self.versus(con, p, snap, tid, old_csv=True,
-                                                old_rule=self.csv_rule(ck, old_csv, old_pq, pq_rule))
+                                                old_rule=self.csv_rule(tid, old_csv, old_pq, pq_rule))
                 versus.append(out["versus_csv"])
                 os.remove(p)
             facts["served_is_newer"] = [k for k, obj, same in (
@@ -959,7 +968,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             print(f"{a.source}: nothing to do: " + (f"switched off: {off}" if off else
                   f"no crawl round ended since the last publish round (crawl {crawled}, done {status.get('round_done')})"))
             return 0
-        status["worked_utc"] = status["running_since"] = status["measured_utc"]        # end_round empties the second
+        status["running_since"] = status["measured_utc"]              # end_round empties it
         write_json(status_path, status)
         own = os.path.join(work, "reasons.json")
         a.reasons = a.reasons or (own if os.path.exists(own) else None)
@@ -999,7 +1008,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             want |= {ln.strip() for ln in fh if ln.strip()}
     past = read_receipts(pub.receipts)
     done, open_ = settled(past), unfinished(past)
-    pub.ours = last_writes(past)
+    pub.ours, pub.proved = last_writes(past), done
     dates = os.path.join(work, "dates.tsv")
     write_dates(dates, past)
     unlisted = sorted(set(good) - listed)
@@ -1009,7 +1018,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
     digests = Digests(os.path.join(work, "md5.json"))
     titles = titles_of(a.source, folder) if a.round else {}
     eligible = set(good) & (listed | want if a.new_tables else set(good) if a.round else listed) - set(never)
-    stop, ended = os.path.join(a.work, "STOP"), None
+    stop, ended, worked = os.path.join(a.work, "STOP"), None, False
     for tid in sorted(eligible, key=lambda t: (good[t]["size"], t)):
         if want and tid not in want:
             continue
@@ -1026,6 +1035,10 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
         ended = wait_until_free(until, stop)
         if ended:
             break
+        if a.round and not worked:                                    # only now it had its turn: there was time left for it
+            worked = True
+            status["worked_utc"] = now_utc().isoformat(timespec="seconds")
+            write_json(status_path, status)
         md5, multi = digests.of(tid, os.path.join(folder, f"{tid}.parquet"))
         if a.round and r and r["state"] == "REFUSED" and r.get("seen") == pub.fingerprint(tid, md5, served):
             kept[tid] = "; ".join(r["why"])
