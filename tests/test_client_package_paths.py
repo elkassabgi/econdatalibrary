@@ -62,16 +62,33 @@ def test_the_pattern_sees_a_drive_path_and_not_an_address():
         assert not DRIVE.search(miss), miss
 
 
+INTERNAL = re.compile(r"workstation|\bA?R-?\d{3,4}\b|relay aggregator|the relay\b|\bAhmed\b|\bledger\b", re.I)
+
+
+def test_the_package_code_holds_no_internal_note():
+    """Notes to ourselves (rule and review numbers, names, a phrase that a mass replacement damaged) are for the repository."""
+    for hit in ("(R1199: x)", "review AR-490", "the the relay aggregator x", "stays with Ahmed", "Workstation"):
+        assert INTERNAL.search(hit), hit
+    for miss in ("AR1 model", "CUUR0000SA0", "GDPR", "R squared", "relayed"):
+        assert not INTERNAL.search(miss), miss
+    names = [n for n in os.listdir(os.path.join(CLIENT, "econdl")) if n.endswith(".py")]
+    assert "_catalog.py" in names
+    for n in names + ["../README.md"]:
+        with open(os.path.join(CLIENT, "econdl", n), encoding="utf-8") as fh:
+            found = [f"{n}:{i}: {line.strip()[:100]}" for i, line in enumerate(fh, 1) if INTERNAL.search(line)]
+        assert not found, found
+
+
 def test_the_built_package_holds_no_drive_path(tmp_path):
     src = _copy(tmp_path)
-    assert (src / "econdl_workstation.py").exists(), "the file that must stay out is there to be left out"
+    assert (src / "econdl_checkout.py").exists(), "the file that must stay out is there to be left out"
     for part in ("lib", "src"):
         out = tmp_path / "out"
         if not out.exists():
             _build(src, out)
         seen, bad = _with_drive_path(out / part)
         assert any(s.endswith("econdl/_catalog.py") for s in seen), seen
-        assert not any("econdl_workstation" in s for s in seen), seen
+        assert not any("econdl_checkout" in s for s in seen), seen
         assert bad == [], part
 
 
@@ -100,10 +117,27 @@ def test_the_package_without_a_checkout_has_no_cutover_and_names_the_api(tmp_pat
     assert r.returncode == 0, r.stderr[-2000:]
 
 
-def test_a_workstation_file_that_cannot_be_read_is_an_error(tmp_path):
+def test_a_checkout_without_the_file_is_an_error(tmp_path):
+    """With no such file the rule would be off without a word, and a tool could read another catalogue."""
+    lib = tmp_path / "clients" / "python"
+    shutil.copytree(os.path.join(CLIENT, "econdl"), lib / "econdl", ignore=shutil.ignore_patterns("__pycache__"))
+    (tmp_path / "core").mkdir()
+
+    def run():
+        return subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import econdl", str(lib)],
+                              cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert run().returncode == 0, "control: not a checkout"
+    (tmp_path / "core" / "cutover.py").write_text("", encoding="utf-8")
+    r = run()
+    assert r.returncode != 0 and "econdl_checkout.py is missing" in r.stderr
+    shutil.copy(os.path.join(CLIENT, "econdl_checkout.py"), lib)
+    assert run().returncode == 0, run().stderr[-2000:]
+
+
+def test_a_file_that_cannot_be_read_is_an_error(tmp_path):
     lib = tmp_path / "site"
     shutil.copytree(os.path.join(CLIENT, "econdl"), lib / "econdl", ignore=shutil.ignore_patterns("__pycache__"))
-    (lib / "econdl_workstation.py").write_text("CUTOVER_FLAG = 'x'\n", encoding="utf-8")       # BUILD_DB is missing
+    (lib / "econdl_checkout.py").write_text("CUTOVER_FLAG = 'x'\n", encoding="utf-8")       # BUILD_DB is missing
     r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import econdl", str(lib)],
                        cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert r.returncode != 0 and "BUILD_DB" in r.stderr

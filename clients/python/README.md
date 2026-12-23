@@ -87,13 +87,13 @@ Some tables have no time axis. Such a row has an empty `obs_date` (`NaT` or `Non
 
 - The long frame keeps it.
 - `fetch(..., wide=True)` leaves it out, because the index is the date. It warns with the number and the series ids, and lists them on `df.attrs["econdl_undated"]`.
-- A request for a time window (`date_from` or `date_to`) leaves it out.
+- A request for a time window leaves it out: `econdl._http.HttpClient(api).fetch_series_csv(series_id, date_from=..., date_to=...)` is the one method that has a window. `bundle()`, `pull()` and `fetch()` have none.
 
 ## Changes
 
 **0.1.2**
 
-- Rows without a date: `wide=True` now warns when it leaves them out, and `date_from` and `date_to` treat them the same way.
+- Rows without a date: `wide=True` now warns when it leaves them out, and `HttpClient.fetch_series_csv` treats them the same way for `date_from` and for `date_to`.
 - The package holds no path of the library's own machine.
 - `bundle(source=..., api=...)`: the API lists a source of up to 10,000 series. For a larger one the error now says what to
   do: choose the series you need and pass `series_ids=[...]`. Without `api=` nothing changes.
