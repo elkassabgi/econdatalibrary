@@ -41,7 +41,7 @@ publishes under different dimension codes, an open re-key question. who_hwf was 
 here. who_sdg is 18,902/28,160 because `SDGAIRBOD` returns @odata.count 0 at WHO (9,258 keys).
 Rows WHO no longer serves are KEPT — merge never shrinks — and the empty-indicator gap is
 reported every run rather than silently dropped. SDGAIRBODA (which we also publish) does serve,
-so SDGAIRBOD looks superseded; that is a lead to confirm with WHO, not a fact to act on here.
+but it is age-standardized: another measure, not a successor. More: the docstring of who_sdg.py.
 
 TEXT-VALUE SWITCH (per source, opt-in, empty by default). A row is kept when NumericValue is
 non-null (it always wins). When NumericValue is null, the row is kept ONLY if its IndicatorCode
