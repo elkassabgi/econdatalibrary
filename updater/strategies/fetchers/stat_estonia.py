@@ -384,7 +384,7 @@ def _get_meta(sess, url):
                     raise TransientError(f"{SOURCE} GET {url[-60:]}: {last}")
                 time.sleep(min(2 ** a, 20) + random.uniform(0, 0.8)); continue
         if r.status_code in (400, 404):
-            return None  # table removed from the tree / not available -> empty
+            return None  # table removed from the tree / not available: update() decides by what we hold
         if r.status_code in (429, 500, 502, 503, 504):
             last = f"HTTP {r.status_code}"
             if a == MAX_ATTEMPTS - 1:
@@ -418,7 +418,7 @@ def _post_data(sess, url, body):
                     raise TransientError(f"{SOURCE} POST {url[-60:]}: {last}")
                 time.sleep(min(2 ** a, 20) + random.uniform(0, 0.8)); continue
         if r.status_code in (400, 403):
-            return None  # query rejected (e.g. selection no longer valid) -> empty
+            return None  # query rejected (e.g. selection no longer valid): update() decides
         if r.status_code in (429, 500, 502, 503, 504):
             last = f"HTTP {r.status_code}"
             if a == MAX_ATTEMPTS - 1:
@@ -1244,7 +1244,8 @@ def update(unit, since) -> Result:
                 time.sleep(RATE)
                 continue
             if not meta or not isinstance(meta, dict) or not meta.get("variables"):
-                tally.empty_unit(tpath)    # 404/400 or no variables -> legitimately empty
+                tally.missing_unit(SOURCE, tpath, "HTTP 400 or 404, or metadata without variables",
+                                   held=prefix in stored)
                 time.sleep(RATE)
                 continue
 
@@ -1326,7 +1327,7 @@ def update(unit, since) -> Result:
                 time.sleep(RATE)
                 continue
             if outcome == "rejected":
-                tally.empty_unit(tpath)    # 400/403 query rejected -> empty
+                tally.missing_unit(SOURCE, tpath, "query refused (HTTP 400 or 403)", held=prefix in stored)
                 print(f"[{SOURCE}] {tpath}: request chunk {len(resps) + 1} of {len(plan['queries'])} "
                       f"rejected (400/403) - nothing of the table merged", flush=True)
                 if is_rev:

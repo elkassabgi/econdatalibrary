@@ -205,3 +205,29 @@ def test_ssb(here, monkeypatch):
     assert "Aa0: HTTP 400 or 404 for its metadata" in res.error
     assert "Aa1: HTTP 400 or 404 for its newer periods" in res.error
     assert "Aa2" not in res.error and "Aa3" not in res.error, "nothing of them is stored"
+
+
+# The PxWeb sources. Two tables are held: one has no metadata any more, one refuses the query. A third was never stored.
+META = {"variables": [{"code": "C", "values": ["x"]}, {"code": "Tid", "values": ["2000", "2001"], "time": True}]}
+
+
+def _names(res, gone, refused, new):
+    assert res.status == "partial", res.error
+    assert f"{gone}: HTTP 400 or 404" in res.error, res.error
+    assert f"{refused}: " in res.error and "2/" in res.error, res.error
+    assert new not in res.error, "nothing of it is stored"
+
+
+def test_stat_estonia(here, monkeypatch):
+    from updater.strategies.fetchers import stat_estonia as m
+    d = here(m)
+    paths = ["subj/GONE.PX", "subj/REFUSED.PX", "subj/NEW.PX"]
+    (d / "_catalog.json").write_text(json.dumps([{"path": p} for p in paths]), encoding="utf-8")
+    _store(d / "subj.parquet", [m._table_prefix(p) + ":C=x" for p in paths[:2]])
+    monkeypatch.setattr(m, "_ingester", lambda: types.SimpleNamespace(BASE="https://x", parse_jsonstat2=None))
+    monkeypatch.setattr(m, "_get_meta", lambda sess, url: META if "REFUSED" in url else None)
+    monkeypatch.setattr(m, "_plan_table", lambda ing, variables, stored_max, **kw: {
+        "tcode": "Tid", "queries": [[{"q": 1}]], "dates": None, "n_new": 1, "n_boundary": 0, "n_rev": 0,
+        "grain": "full", "per_period": 1, "d1": False, "tail_grain_changed": False})
+    monkeypatch.setattr(m, "_post_data", lambda sess, url, body: None)
+    _names(m.update(UNIT, None), *paths)
