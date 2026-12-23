@@ -17,8 +17,8 @@ Run: python jobs/ingest_insee_bdm.py [--dry]
          keeps the frequency that INSEE states for each series in _frequencies.json beside the data. It asks for
          the keys of the series only (no observations), one request for each flow, and writes no parquet file.
          It writes only after the switch to the own server (core/cutover.py) and from the live checkout: a list that is
-         made before goes to a store that is not copied by name. It holds the writer lock while it runs, so start it
-         when no update runs. With --dry it writes nothing and runs at any time.
+         made before goes to a store that is not copied by name. It takes the writer lock for the write at the end only, and
+         waits for it up to 30 minutes. With --dry it writes nothing and runs at any time.
 """
 from __future__ import annotations
 import datetime as dt, os, re, sys, time
@@ -144,6 +144,7 @@ def ingest_flow(flow_id, dry):
 
 
 KEYS_PAUSE = 2.5     # seconds between two requests for keys
+LOCK_TRIES, LOCK_PAUSE = 31, 60     # an update can hold the writer lock when the answers are ready
 
 
 def keep_stated_frequencies(dry) -> int:
@@ -153,19 +154,36 @@ def keep_stated_frequencies(dry) -> int:
       * "no IDBANK": the answer has series, but in a structure of the IMF or the OECD, without an IDBANK (CGD and
         STES_COLLECT on 2026-12-23);
       * "no records": 404 without the words that mean a withdrawn flow."""
-    from core import catalog_path, cutover
+    from core import cutover
     from updater import blob, config
     out_dir = config.source_dir("insee_bdm")
-    log(f"backend {os.environ.get('AQUEDUCT_BACKEND', 'local')}, list {out_dir}")
+    backend = os.environ.get("AQUEDUCT_BACKEND", "local").strip().lower()
+    log(f"backend {backend}, list {out_dir}")
     if dry:
         log("--dry: nothing is written")
         return _ask_for_frequencies(out_dir, dry)
     if not cutover.is_cut_over():
         log("REFUSED: the switch to the own server is not done on this machine. Run it after that; --dry works now.")
         return 2
+    if backend == "r2":
+        log("REFUSED: AQUEDUCT_BACKEND is r2, and nothing writes there after the switch.")
+        return 2
     blob.refuse_unless_live_checkout("ingest_insee_bdm --frequencies")
-    with catalog_path.write_session():
-        return _ask_for_frequencies(out_dir, dry)
+    return _ask_for_frequencies(out_dir, dry)
+
+
+def _write_under_the_lock(write):
+    """Call ``write`` with the writer lock. The lock itself never waits, and an update can hold it: try again."""
+    from core import catalog_path, cutover
+    for n in range(1, LOCK_TRIES + 1):
+        try:
+            with catalog_path.write_session():
+                return write()
+        except cutover.CutoverRefused as e:
+            if n == LOCK_TRIES:
+                raise
+            log(f"  try {n} of {LOCK_TRIES}: {e}")
+            time.sleep(LOCK_PAUSE)
 
 
 def _ask_for_frequencies(out_dir, dry) -> int:
@@ -222,7 +240,9 @@ def _ask_for_frequencies(out_dir, dry) -> int:
     for kind, fids in not_ours.items(): log(f"  {len(fids)} flows with {kind}, not stored by us: {' '.join(fids)}")
     for m in missing: log(f"  NOT KEPT {m}")
     if stated and not dry:
-        log(str(F.keep_frequencies(out_dir, stated, differ)))
+        # keep_frequencies reads the list again, now under the lock: what an update added in the meantime stays.
+        # Only when every flow answered can this run end an old disagreement.
+        log(str(_write_under_the_lock(lambda: F.keep_frequencies(out_dir, stated, differ, settle=not missing))))
     return 1 if missing or differ or not stated else 0
 
 

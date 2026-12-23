@@ -91,9 +91,22 @@ def test_two_letters_for_one_series_leave_none(store):
     F.add_stated(stated, differ, [("1", "A"), ("3", "T"), ("4", "S")])
     assert differ == {"1": {"M", "A"}}
     k = F.keep_frequencies(str(store), stated, differ)
-    assert (k.added, k.changed, k.taken_out) == (2, 0, 1)
-    assert kept(store) == {"2": "A", "3": "T", "4": "S"}
+    assert (k.added, k.changed, k.two_letters, k.unknown) == (2, 1, 1, [])
+    assert kept(store) == {"1": "A/M", "2": "A", "3": "T", "4": "S"}
+    assert "A/M" not in F.FREQUENCY_WORDS
     assert "1 (A/M)" in F.differ_text(differ)
+
+
+def test_a_later_run_that_hears_one_flow_does_not_end_the_disagreement(store):
+    F.keep_frequencies(str(store), {"1": "M"}, {"1": {"M", "A"}})
+    k = F.keep_frequencies(str(store), {"1": "M", "2": "T"})
+    assert (k.added, k.changed, k.two_letters) == (1, 0, 1)
+    assert kept(store) == {"1": "A/M", "2": "T"}
+    F.keep_frequencies(str(store), {"1": "T"})
+    assert kept(store)["1"] == "A/M/T"
+    # A run that heard every flow, and they agree now, puts the letter back.
+    assert F.keep_frequencies(str(store), {"1": "M"}, settle=True).two_letters == 0
+    assert kept(store) == {"1": "M", "2": "T"}
 
 
 def test_nothing_is_written_when_nothing_changed(store, monkeypatch):
@@ -148,7 +161,7 @@ def test_an_update_names_a_series_with_two_letters(store, monkeypatch, capsys):
     monkeypatch.setattr(F, "_get_xml", lambda sess, url: message(
         ("1", "M" if "F1" in url else "A", {"2024-01": "1"}), ("2", "T", {"2024-Q1": "7"})))
     F.update(None, None)
-    assert kept(store) == {"2": "T"}
+    assert kept(store) == {"1": "A/M", "2": "T"}
     assert "1 series with two different letters" in capsys.readouterr().out
 
 
@@ -161,11 +174,13 @@ def test_an_update_is_not_broken_by_a_bad_list(store, monkeypatch, capsys):
     assert "NOT kept this run" in capsys.readouterr().out
 
 
-def answers(monkeypatch, by_flow):
+def answers(monkeypatch, by_flow, seen=None):
     asked = []
 
     def get(sess, url):
         asked.append(url)
+        if seen is not None:
+            seen.append("asked")
         a = by_flow[url.split("/data/")[1].split("?")[0]]
         if isinstance(a, Exception):
             raise a
@@ -176,13 +191,60 @@ def answers(monkeypatch, by_flow):
 
 
 def test_the_job_asks_for_keys_only_and_writes_no_parquet(store, monkeypatch, after_the_switch, capsys):
-    asked = answers(monkeypatch, {"A1": message(("1", "M", {})), "B1": message(("2", "A", {}))})
+    asked = answers(monkeypatch, {"A1": message(("1", "M", {})), "B1": message(("2", "A", {}))}, after_the_switch)
     assert job.keep_stated_frequencies(dry=False) == 0
     assert asked == [f"{job.BASE}/data/{f}?detail=serieskeysonly" for f in ("A1", "B1")]
     assert kept(store) == {"1": "M", "2": "A"}
     assert [p.name for p in store.iterdir()] == [F.FREQUENCIES]
-    assert after_the_switch == ["live checkout", "lock", "released"]
+    assert after_the_switch == ["live checkout", "asked", "asked", "lock", "released"]
     assert f"backend local, list {store}" in capsys.readouterr().out
+
+
+def test_the_job_waits_for_a_busy_lock_and_keeps_what_an_update_wrote(store, monkeypatch, after_the_switch):
+    """The list is read under the lock: an update that held it has changed the list after INSEE was asked."""
+    F.keep_frequencies(str(store), {"8": "A"})
+    answers(monkeypatch, {"A1": message(("1", "M", {}))})
+    free, tries = catalog_path.write_session, []
+
+    def busy_twice():
+        tries.append(1)
+        if len(tries) < 3:
+            F.keep_frequencies(str(store), {"8": "S", "9": "T"})          # the update that holds the lock
+            raise cutover.CutoverRefused("another process holds the catalogue writer lock")
+        return free()
+    monkeypatch.setattr(catalog_path, "write_session", busy_twice)
+    assert job.keep_stated_frequencies(dry=False) == 0
+    assert len(tries) == 3 and kept(store) == {"1": "M", "8": "S", "9": "T"}
+
+
+def test_the_list_is_read_and_written_while_the_lock_is_held(store, monkeypatch, after_the_switch):
+    answers(monkeypatch, {"A1": message(("1", "M", {}))}, after_the_switch)
+    for name in ("read_bytes", "write_bytes_atomic"):
+        real = getattr(blob, name)
+        monkeypatch.setattr(blob, name, lambda *a, name=name, real=real: (after_the_switch.append(name), real(*a))[1])
+    assert job.keep_stated_frequencies(dry=False) == 0
+    assert after_the_switch == ["live checkout", "asked", "lock", "read_bytes", "write_bytes_atomic", "released"]
+
+
+def test_the_job_gives_up_when_the_lock_stays_busy(store, monkeypatch, after_the_switch):
+    answers(monkeypatch, {"A1": message(("1", "M", {}))})
+    tries = []
+
+    def busy():
+        tries.append(1)
+        raise cutover.CutoverRefused("busy")
+    monkeypatch.setattr(catalog_path, "write_session", busy)
+    with pytest.raises(cutover.CutoverRefused):
+        job.keep_stated_frequencies(dry=False)
+    assert len(tries) == job.LOCK_TRIES and list(store.iterdir()) == []
+
+
+def test_the_job_refuses_the_old_store_at_the_start(store, monkeypatch, after_the_switch, capsys):
+    monkeypatch.setenv("AQUEDUCT_BACKEND", " R2 ")
+    asked = answers(monkeypatch, {"A1": message(("1", "M", {}))})
+    assert job.keep_stated_frequencies(dry=False) == 2
+    assert asked == [] and after_the_switch == []
+    assert "REFUSED: AQUEDUCT_BACKEND is r2" in capsys.readouterr().out
 
 
 def test_the_job_refuses_before_the_switch_and_asks_nothing(store, monkeypatch, capsys):
@@ -228,5 +290,12 @@ def test_a_flow_that_holds_none_of_our_series_is_counted_and_is_no_failure(store
 def test_the_job_keeps_no_letter_when_two_flows_do_not_agree(store, monkeypatch, after_the_switch, capsys):
     answers(monkeypatch, {"A1": message(("1", "M", {}), ("2", "T", {})), "B1": message(("1", "A", {}))})
     assert job.keep_stated_frequencies(dry=False) == 1
-    assert kept(store) == {"2": "T"}
+    assert kept(store) == {"1": "A/M", "2": "T"}
     assert "1 (A/M)" in capsys.readouterr().out
+    # One flow does not answer: the other one alone cannot end the disagreement. Both answer and agree: it ends.
+    answers(monkeypatch, {"A1": message(("1", "M", {})), "B1": TransientError("HTTP 503")})
+    assert job.keep_stated_frequencies(dry=False) == 1
+    assert kept(store)["1"] == "A/M"
+    answers(monkeypatch, {"A1": message(("1", "M", {})), "B1": message(("1", "M", {}))})
+    assert job.keep_stated_frequencies(dry=False) == 0
+    assert kept(store)["1"] == "M"

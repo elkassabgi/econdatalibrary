@@ -242,38 +242,41 @@ class Kept(NamedTuple):
     is_new: bool             # there was no list before
     added: int
     changed: int
-    taken_out: int           # were in the list, and INSEE now states two letters
+    two_letters: int         # series in the list for which INSEE states two letters ("A/M")
     unknown: list            # letters that are not in FREQUENCY_WORDS
 
     def __str__(self):
         return (f"{FREQUENCIES}{' (NEW LIST: there was none)' if self.is_new else ''}: {self.total:,} series; "
-                f"{self.added:,} added, {self.changed:,} changed, {self.taken_out:,} taken out"
+                f"{self.added:,} added, {self.changed:,} changed; {self.two_letters:,} with two letters"
                 + (f"; letters that are not in INSEE's code list: {self.unknown}" if self.unknown else ""))
 
 
-def keep_frequencies(out_dir, stated: dict[str, str], differ=()) -> Kept:
+def keep_frequencies(out_dir, stated: dict[str, str], differ: dict[str, set] | None = None, *, settle=False) -> Kept:
     """Add ``stated`` to the list beside the data; a series that is not in it keeps its entry. A series in ``differ``
-    gets no letter, and loses the one that it had: nobody can say which is right.
+    gets no letter but all that were stated ("A/M"), which is not in FREQUENCY_WORDS: nobody can say which is right.
+    Such an entry stays when a later run hears only one of the flows. Only a run that heard all of them (``settle``)
+    may put one letter in its place.
     A list that cannot be read raises: writing over it would turn a complete list into a short one."""
     path = os.path.join(out_dir, FREQUENCIES)
     raw = blob.read_bytes(path)
     kept = {} if raw is None else json.loads(raw.decode("utf-8"))
     if not isinstance(kept, dict):
         raise ValueError(f"{FREQUENCIES} is not a list of series")
-    good = {k: v for k, v in stated.items() if k not in differ}
-    added = sum(k not in kept for k in good)
-    changed = sum(k in kept and kept[k] != v for k, v in good.items())
-    gone = [k for k in differ if k in kept]
-    if added or changed or gone:
-        kept.update(good)
-        for k in gone:
-            del kept[k]
+    differ, new = differ or {}, {}
+    for k, v in stated.items():
+        before = set(kept[k].split("/")) if "/" in kept.get(k, "") and not settle else set()
+        new[k] = "/".join(sorted({v} | differ.get(k, set()) | before))
+    added = sum(k not in kept for k in new)
+    changed = sum(k in kept and kept[k] != v for k, v in new.items())
+    if added or changed:
+        kept.update(new)
         blob.write_bytes_atomic(path, json.dumps(kept, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-    return Kept(len(kept), raw is None, added, changed, len(gone), sorted(set(good.values()) - set(FREQUENCY_WORDS)))
+    return Kept(len(kept), raw is None, added, changed, sum("/" in v for v in kept.values()),
+                sorted({v for v in new.values() if "/" not in v} - set(FREQUENCY_WORDS)))
 
 
 def differ_text(differ: dict[str, set]) -> str:
-    return (f"{len(differ):,} series with two different letters, none kept:"
+    return (f"{len(differ):,} series with two different letters, no single one kept:"
             + _named([f"{k} ({'/'.join(sorted(v))})" for k, v in sorted(differ.items())]))
 
 
