@@ -31,6 +31,11 @@ HONEST-STATUS: manifest unreachable -> TransientError (partial, retried, data ke
 per-dataset download or parse failure -> transient_unit for that dataset only, so one bad zip
 cannot stop the other 28. A dataset that downloads but writes ZERO rows -> structural_unit with
 its last_updated NOT recorded, so a parser break resurfaces on a later pass instead of being sealed in.
+
+A STAMP IS DONE ONLY AFTER THE CSV STEP (_csv_pending.py, 2026-12-23). It was noted when the file was published, so a
+pass that died before its CSV step left old CSVs that nobody owed. Until that step is finished each pass now reads the
+dataset's series again from its file, without a download. A list cut at CURSOR_CAP stays a debt: cursor_cap_hit makes
+the orchestrator book a full re-derive.
 """
 from __future__ import annotations
 import hashlib
@@ -40,7 +45,8 @@ import os
 from ... import blob, config
 from ...errors import TransientError
 from ..base import Result
-from ._common import CURSOR_CAP, Deadline, Tally, finalize, merge_cursors
+from ._common import CURSOR_CAP, Deadline, Tally, merge_cursors
+from ._csv_pending import CsvPending, csvs_wait
 from jobs import ingest_eia as ig     # manifest + the production downloader and parser
 
 SOURCE = "eia"
@@ -77,6 +83,8 @@ def _manifest():
 
 def current_vintage(unit):
     """Hash of every dataset's own last_updated stamp. One small manifest fetch."""
+    if csvs_wait(config.source_dir(SOURCE), SOURCE):
+        return None                                          # replaced files still wait for their CSVs
     ds = _manifest()
     if not ds:
         return None
@@ -115,7 +123,11 @@ def update(unit, since) -> Result:
     if not ds:
         raise TransientError("eia: bulk manifest unreachable")
 
+    def path_of(key):
+        return os.path.join(out_dir, _safe(key) + ".parquet")
     sidecar = _load(out_dir)
+    pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar), path_of)
+    pending.begin()
     tally = Tally()
     published = 0
     unchanged = 0
@@ -126,9 +138,9 @@ def update(unit, since) -> Result:
         meta = ds[key] or {}
         stamp = meta.get("last_updated") or ""
         safe = _safe(key)
-        data_path = os.path.join(out_dir, safe + ".parquet")
+        data_path = path_of(key)
 
-        if stamp and sidecar.get(key) == stamp and blob.exists(data_path):
+        if stamp and pending.held(key) == stamp and blob.exists(data_path):
             unchanged += 1
             continue
         if dl.spent():
@@ -145,6 +157,7 @@ def update(unit, since) -> Result:
             if not ig.download(url, zip_path):
                 tally.transient_unit(key)
                 continue
+            pending.forget([key])                            # write_dataset writes over the file in place
             stats = ig.write_dataset(key, zip_path)
         except Exception:                                    # noqa: BLE001
             tally.transient_unit(key)
@@ -172,18 +185,23 @@ def update(unit, since) -> Result:
         merge_cursors(cursors, data_path, key_col="series_id")   # EIA keys on series_id
         published += n_rows
         tally.added_unit(n_rows, key)
-        if stamp:
-            sidecar[key] = stamp                             # record ONLY after publishing
+        pending.replaced(key, stamp)                         # ONLY after publishing
+        pending.save()                                       # now: a pass that dies later need not download it again
 
+    for key in sorted(pending.owed):
+        merge_cursors(cursors, path_of(key), key_col="series_id")
+        tally.revised_unit(key)
     if unchanged:
         print(f"[eia] {unchanged}/{len(ds)} dataset(s) unchanged by manifest last_updated — "
               f"skipped", flush=True)
-    if len(cursors) >= CURSOR_CAP:
+    cap_hit = len(cursors) >= CURSOR_CAP
+    if cap_hit:
         print(f"[eia] cursor set hit the {CURSOR_CAP:,} cap — further changed series are not "
-              f"individually reported", flush=True)
-    _save(out_dir, sidecar)
+              f"individually reported; cursor_cap_hit is set, so the orchestrator books a full re-derive debt",
+              flush=True)
     if published == 0:
         published = sum(blob.row_count(os.path.join(out_dir, f))
                         for f in blob.list_parquets(out_dir))
-    return finalize(tally, published, since or None, source=SOURCE,
-                    series_cursors=cursors or None)
+    res = pending.result(tally, published, since or None, series_cursors=cursors or None)
+    res.cursor_cap_hit = cap_hit
+    return res
