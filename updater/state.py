@@ -267,10 +267,16 @@ class StateStore:
             if isinstance(error, dict):
                 return error.get(s) or error.get(str(s))
             return error
+        # THE AGE IS THE AGE OF THE DEBT (2026-12-23). A queued id booked again KEEPS its first enqueued_utc. The
+        # upsert used to reset it, so a source whose ids are deferred again on every pass always read young: the
+        # CSV-RETRY BACKLOG signal and the digest could not see it, and the age of a debt from its FIRST booking could
+        # not be measured. A row leaves by being cleared; a booking after that starts a new age. A NULL stamp (a
+        # legacy row) still gets the time of the new booking, as before.
         self.db.executemany(
             "INSERT INTO csv_retry_queue(series_id,source_id,enqueued_utc,attempts,last_error) "
             "VALUES(?,?,?,1,?) "
-            "ON CONFLICT(series_id) DO UPDATE SET enqueued_utc=excluded.enqueued_utc, "
+            "ON CONFLICT(series_id) DO UPDATE SET "
+            "enqueued_utc=COALESCE(csv_retry_queue.enqueued_utc, excluded.enqueued_utc), "
             "attempts=csv_retry_queue.attempts+1, last_error=excluded.last_error",
             [(s, source_id, now_utc(), _err(s)) for s in series_ids])
         self.db.commit()
@@ -313,7 +319,7 @@ class StateStore:
 
     def note_csv_retry_refailed(self, reasons: dict):
         """A queued id the drain TRIED and that failed again: attempts + 1, and its own reason when it has one.
-        enqueued_utc is kept (the debt keeps its age); enqueue_csv_retry would reset it."""
+        enqueued_utc is kept (the debt keeps its age), as enqueue_csv_retry keeps it."""
         self.db.executemany(
             "UPDATE csv_retry_queue SET attempts=attempts+1, last_error=COALESCE(?, last_error) "
             "WHERE series_id=?",

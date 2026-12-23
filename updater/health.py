@@ -54,7 +54,7 @@ STALE_SERIES_DAYS = 730
 # CSV-RETRY BACKLOG (2026-11-17): a source whose OLDEST csv_retry_queue row is more than this many days old is
 # held at ATTENTION. Until then nothing read the queue: on the state copy of 2026-11-14 it held 848,541 ids in 20
 # sources, the oldest from 2026-08-23, and every one of those sources could read OK. A held id is a served CSV
-# that lags the store. NOT in the CI gate yet (gate_failures skips a row this signal alone holds): on that copy
+# that nobody has shown to be current (it MAY lag the store: tools/clear_proven_csv_retries.py clears the proven ones). NOT in the CI gate yet (gate_failures skips a row this signal alone holds): on that copy
 # 18 of the 20 sources were past 7 days, and a gate that is red every day is not read.
 CSV_RETRY_BACKLOG_DAYS = 7.0
 
@@ -466,7 +466,7 @@ def csv_retry_backlog_of(entry, now) -> "dict | None":
     elif unreadable:
         oldest += f" (enqueued time unreadable: {str(lo)[:32]})"
     return {"ids": n, "oldest_days": None if age is None else round(age, 1), "unstamped": nul,
-            "text": f"CSV-RETRY BACKLOG: {n:,} ids, {oldest} - served CSVs lag the store"}
+            "text": f"CSV-RETRY BACKLOG: {n:,} ids, {oldest} - served CSVs may lag the store"}
 
 
 # =============================================================================================== STUCK-RUN ALARM
