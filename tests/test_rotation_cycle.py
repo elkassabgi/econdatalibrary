@@ -431,7 +431,11 @@ def test_stat_latvia_a_group_whose_merge_raises_every_pass_does_not_freeze_the_o
 # the rest: a partial source is due on every run, and a known fault must not cost a sweep each time
 # --------------------------------------------------------------------------- #
 def _one_pass(tmp_path, bad=("b",), units=("a", "b", "c"), days=25.2):
-    """One pass that merges at its end. Returns the units that it asked."""
+    return _pass(tmp_path, bad, units, days)[0]
+
+
+def _pass(tmp_path, bad=("b",), units=("a", "b", "c"), days=25.2):
+    """One pass that merges at its end. Returns the units that it asked, and its result."""
     cyc, t, asked = C.RotationCycle(str(tmp_path), units, sweep_days=days), C.Tally(), []
     for u in units:
         if cyc.done(u):
@@ -440,8 +444,20 @@ def _one_pass(tmp_path, bad=("b",), units=("a", "b", "c"), days=25.2):
         asked.append(u)
         t.transient_unit(u) if u in bad else t.added_unit(1)
     cyc.step(None, t)
+    res = C.finalize(t, 1, None, source="src", empty_window_floor=cyc.floor(t))
     cyc.settle(t)
-    return asked
+    return asked, res
+
+
+def _days_ago(days):
+    return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _the_rest_began(tmp_path, days):
+    p = tmp_path / C.RotationCycle.FILE
+    d = json.loads(p.read_text())
+    assert d["resting_since"], d
+    p.write_text(json.dumps({**d, "resting_since": _days_ago(days)}))
 
 
 def test_after_a_close_over_a_quarantined_unit_only_the_owed_unit_is_asked(tmp_path):
@@ -464,14 +480,90 @@ def test_the_rest_keeps_its_first_date(tmp_path):
     assert json.loads(p.read_text())["resting_since"] == first
 
 
-def test_a_new_unit_is_asked_during_the_rest_and_a_recovery_ends_it(tmp_path):
+def test_a_new_unit_is_asked_during_the_rest(tmp_path):
     for _ in range(2):
         _one_pass(tmp_path)
     assert _one_pass(tmp_path, units=("a", "b", "c", "new")) == ["b", "new"]
-    assert _one_pass(tmp_path, bad=()) == ["b"]
+
+
+@pytest.mark.parametrize("days", [0, 6.9])
+def test_a_recovery_ends_a_young_rest_in_ok(tmp_path, days):
+    """a and c were asked less than a week ago: no second sweep."""
+    for _ in range(2):
+        _one_pass(tmp_path)
+    _the_rest_began(tmp_path, days)
+    asked, res = _pass(tmp_path, bad=())
+    assert asked == ["b"] and res.status == "ok", res.error
     saved = json.loads((tmp_path / C.RotationCycle.FILE).read_text())
     assert saved["visited"] == [] and "resting_since" not in saved, saved
     assert _one_pass(tmp_path, bad=()) == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("days", [7.1, 20])
+def test_a_recovery_after_a_week_is_not_ok_before_every_unit_was_asked(tmp_path, days):
+    """An `ok` starts the cadence. For an annual source it hid what a and c published since for most of a year."""
+    from updater.health import _is_clean_deferral_note
+    for _ in range(2):
+        _one_pass(tmp_path)
+    _the_rest_began(tmp_path, days)
+    asked, res = _pass(tmp_path, bad=())
+    assert asked == ["b"] and res.status == "partial", res.error
+    assert "1 sub-unit(s) attempted, none failed; 2 deferred by budget" in res.error and "[a, c]" in res.error
+    assert _is_clean_deferral_note(res.error) and "rest note" not in res.error
+    saved = json.loads((tmp_path / C.RotationCycle.FILE).read_text())
+    assert saved["visited"] == [] and not {"resting_since", "closed_over_quarantined"} & set(saved), saved
+    asked, res = _pass(tmp_path, bad=())
+    assert asked == ["a", "b", "c"] and res.status == "ok", res.error
+
+
+def test_a_lost_unit_that_leaves_the_list_ends_the_rest_in_the_same_way(tmp_path):
+    for _ in range(2):
+        _one_pass(tmp_path)
+    _the_rest_began(tmp_path, 20)
+    asked, res = _pass(tmp_path, units=("a", "c"))
+    assert asked == [] and res.status == "partial" and "[a, c]" in res.error, res.error
+    assert _pass(tmp_path, units=("a", "c"))[1].status == "ok"
+
+
+def test_every_pass_of_a_rest_says_so(tmp_path):
+    until = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=25.2)).date().isoformat()
+    says = f"; rest note: 2 units not asked until {until}"
+    assert "rest note" not in _pass(tmp_path)[1].error, "b failed once: no rest yet"
+    assert _pass(tmp_path)[1].error.endswith(says), "the pass that begins the rest"
+    assert _pass(tmp_path)[1].error.endswith(says)
+    _the_rest_began(tmp_path, 20)
+    until = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=5.2)).date().isoformat()
+    err = _pass(tmp_path)[1].error
+    assert err.endswith(f"; rest note: 2 units not asked until {until}") and "1/1 sub-unit(s)" in err, err
+    assert "rest note" not in _pass(tmp_path, bad=())[1].error
+    assert "rest note" not in (_pass(tmp_path, days=None)[1].error or "")
+
+
+def test_a_rest_that_began_at_the_load_keeps_its_date(tmp_path):
+    """A pass that dies twice inside b: the next load closes the cycle, and a save after that kept no date."""
+    cyc = C.RotationCycle(str(tmp_path), ["a", "b"], sweep_days=25.2)
+    cyc.failing = {"b": 1}
+    cyc.visit("a")
+    cyc.begin("b")
+    cyc = C.RotationCycle(str(tmp_path), ["a", "b"], sweep_days=25.2)
+    cyc.begin("b")
+    cyc.visit("b", failed=True)
+    saved = json.loads((tmp_path / C.RotationCycle.FILE).read_text())
+    assert saved["resting_since"] and saved["visited"] == ["a"], saved
+
+
+def test_stat_latvia_a_recovery_after_a_week_owes_every_group(monkeypatch, tmp_path):
+    """The fetchers that close the cycle themselves (ssb, scb, stat_latvia, stat_slovenia)."""
+    for _ in range(2):
+        _wire(monkeypatch, tmp_path, allow=99, failing={"EMP"})
+        res = sl.update(None, None)
+    assert "rest note: 2 units not asked until" in res.error, res.error
+    _the_rest_began(tmp_path, 20)
+    seen = _wire(monkeypatch, tmp_path, allow=99)
+    res = sl.update(None, None)
+    assert set(seen) == {"EMP"} and res.status == "partial" and "OSP_PUB_POP" in res.error, res.error
+    seen = _wire(monkeypatch, tmp_path, allow=99)
+    assert sl.update(None, None).status == "ok" and set(seen) == {"EMP", "POP", "WAG"}
 
 
 def test_a_rest_with_a_bad_date_is_no_rest():

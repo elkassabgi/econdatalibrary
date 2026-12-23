@@ -24,6 +24,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 from . import config, registry
 from .calendars import closed_test, daily_data_clock, holiday_test, weekends_open
 from .state import StateStore
+from .notes import REST_NOTE
 from .strategies.base import CADENCE_DAYS, NON_FAILURE_NOTES, PROBE_NOTE
 
 # A source is RED once it is this many cadence-periods past its last success / newest obs.
@@ -479,7 +480,9 @@ def csv_retry_backlog_of(entry, now) -> "dict | None":
 # success clears an alarm at once and there is no memory between days (R277: a digest is not a queue of ghosts).
 #   SUCCESS      ok, no_change, or a partial that is not all-failed (a clean deferral partial is a success)
 #   NON-SUCCESS  transient_fail, definitive_fail, killed_external, or a partial whose first "(a)/(b) sub-unit(s)
-#                transient-failed | returned 200 but parsed 0 | REFUSED" has a == b, searched in the FULL note
+#                transient-failed | returned 200 but parsed 0 | REFUSED" has a == b, searched in the FULL note.
+#                NOT when the note holds a rest note (notes.REST_NOTE): such a pass asks ONLY what is lost, so
+#                "1/1 failed" is one lost table, not a dead source. Rule S names that table.
 #   NEUTRAL      window_stopped, running, and a transient_fail that reports "(+N rows)" with N > 0: a capped or
 #                hard-limited pass that merged rows is PROGRESSING, not stuck. Replayed over 60 days of runs,
 #                eurostat (capped, +3-17M rows a pass) turned this alarm on and off 4 times without it.
@@ -618,6 +621,8 @@ def _stuck_ts(s):
 
 
 def _stuck_all_failed(note) -> bool:
+    if any(seg.startswith(REST_NOTE) for seg in str(note).split("; ")):
+        return False
     m = _STUCK_ALL_FAILED.search(note)
     return bool(m) and m.group(1) == m.group(2)
 
