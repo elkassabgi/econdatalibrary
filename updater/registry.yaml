@@ -9683,11 +9683,9 @@ sources:
       7,764 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GCE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass.
       The store also carries projections to 2050-01-01 (7,153 of 7,713 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 624 observed cursors, all
       older than 730 d, against 7,764 series). They are excluded from the recency signal, and without this claim
@@ -9743,11 +9741,9 @@ sources:
       6,536 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GLE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GLE starts a pass.
       The store also carries projections to 2050-01-01 (5,911 of 6,210 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 606 observed cursors, all
       older than 730 d, against 6,536 series). They are excluded from the recency signal, and without this claim
@@ -9801,10 +9797,10 @@ sources:
       Coverage: the reader is restrict_to_published, so this covers our published ids only;
       938 of 5,440 published ids are a frozen tail (dropped items, no successor) that no code
       refreshes (rv_coverage.out, 2026-11-24).
-      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
-      no early re-check, so a new FAO release is NOT fetched by itself. Nothing re-reads the
-      index automatically yet. The coordinator re-reads it on 2026-12-29; when RP's DateUpdate
-      moves, withdraw this claim and force a single-source run (the fetcher follows FileLocation).
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for RP starts a pass.
+      When it does, withdraw this claim.
       Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z): that is the re-probe
       date, before the next regular annual tick (about 2027-07-03). RP's next update on last
       year's timing is about 2027-07-30, after the lapse.
@@ -9866,14 +9862,11 @@ sources:
       Coverage: the reader is restrict_to_published, so this covers our published ids only;
       961 of 2,468 published ids are a frozen tail (redenominated and dropped elements) that no
       code refreshes (rv_coverage.out, 2026-11-24).
-      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
-      no early re-check, so a new FAO release is NOT fetched by itself. Nothing re-reads the
-      index automatically yet. The coordinator re-reads it on 2026-12-29.
-      DATED RE-PROBE (the condition of this claim): IC was last updated 2026-04-17, so its next
-      update on last year's timing is about 2027-04-17, inside this claim's life. Re-read the
-      FAO index on or before 2027-04-10. If IC's DateUpdate has moved, withdraw this claim and
-      force a single-source run (the fetcher follows FileLocation). If it has not moved, write
-      that read's time, sha256 and DateUpdate here and move checked to its date.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for IC starts a pass.
+      IC was last updated 2026-04-17, so its next update on last year's timing is about 2027-04-17,
+      inside this claim's life: the weekly look should find it. When it does, withdraw this claim.
       Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z), before the next
       regular annual tick (about 2027-07-10).
   live: true
@@ -9936,11 +9929,9 @@ sources:
       2,935 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GCE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass.
       The store also carries projections to 2050-01-01 (2,608 of 2,900 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 340 observed cursors, all
       older than 730 d, against 2,935 series). They are excluded from the recency signal, and without this claim
@@ -9994,11 +9985,9 @@ sources:
       3,986 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GN moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GN starts a pass.
       This source has no forward-dated values (0 on the 2026-10-10 state copy), so without this
       claim the data clock fires at the 2026-12-31 gate (2024-01-01 + 1,095 d).
       Lapses to ATTENTION 180 days after checked (after 2027-05-25T00:00Z), and stops applying the
@@ -10081,11 +10070,9 @@ sources:
       2,955 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GT moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GT starts a pass.
       The store also carries projections to 2050-01-01 (2,198 of 2,857 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 767 observed cursors, all
       older than 730 d, against 2,955 series). They are excluded from the recency signal, and without this claim
@@ -10138,10 +10125,10 @@ sources:
       Coverage: the reader is restrict_to_published, so this covers our published ids only;
       7 of 519 published ids are a frozen tail that no code refreshes (rv_coverage.out,
       2026-11-24).
-      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
-      no early re-check, so a new FAO release is NOT fetched by itself. Nothing re-reads the
-      index automatically yet. The coordinator re-reads it on 2026-12-29; when RP's DateUpdate
-      moves, withdraw this claim and force a single-source run (the fetcher follows FileLocation).
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for RP starts a pass.
+      When it does, withdraw this claim.
       Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z): that is the re-probe
       date, before the next regular annual tick (about 2027-07-03). RP's next update on last
       year's timing is about 2027-07-30, after the lapse.
@@ -10193,11 +10180,9 @@ sources:
       1,484 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GCE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass.
       The store also carries projections to 2050-01-01 (1,394 of 1,485 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 91 observed cursors, all
       older than 730 d, against 1,484 series). They are excluded from the recency signal, and without this claim
@@ -10245,11 +10230,9 @@ sources:
       325 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GCE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass.
       The store also carries projections to 2050-01-01 (311 of 324 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 19 observed cursors, all
       older than 730 d, against 325 series). They are excluded from the recency signal, and without this claim
