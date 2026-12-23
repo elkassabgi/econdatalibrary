@@ -265,5 +265,5 @@ test("one budget holds for every form of a search: what the statements may read 
 test("matchSmall and words", () => {
   assert.deepEqual(words("Québec, CPI-U 16+"), ["quebec", "cpi", "u", "16"]);
   const rows = BLS.map(([series_id, title, geography]) => ({ series_id, title, geography }));
-  assert.deepEqual(matchSmall(rows, "%"), ["tiny:LNS14000000"], "no word characters: the text itself");
+  assert.deepEqual(matchSmall(rows, "%").map((r) => r.series_id), ["tiny:LNS14000000"], "no word characters: the text itself");
 });
