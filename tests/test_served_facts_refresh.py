@@ -236,9 +236,9 @@ MAIN_INDEX_CLAIMS = [
     "<p>Everything in the library is real, downloadable data — if we can’t host a source, we don’t list it.</p>",
     "<!-- ── Every source is fully hosted ── -->",
     '<h2 class="section-title">Every source, fully hosted</h2>',
-    "<p>Every dataset here is served from our store as citation-headed CSV, over the free REST API, and in "
-    "snapshot-pinned bundles — with license and attribution attached to every series. Licensed for re-hosting, "
-    "with Python and R clients ready to go.</p>",
+    "<p>Every dataset here is served from our store as citation-headed CSV, over the free REST API, and "
+    "listed in bundle manifests — with license and attribution attached to every series. Licensed for re-hosting, "
+    "with <a href=\"api.html#clients\">Python and R examples</a>.</p>",
     "If a source's license doesn't permit re-hosting, we simply don't list it — no dead-end pages, no teasers. "
     "The moment a publisher grants permission, its data appears here as a full download.</p>",
     "sources — all real, all downloadable</h3>",
