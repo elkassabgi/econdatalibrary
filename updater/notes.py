@@ -18,3 +18,9 @@ UNHOMED_NOTE = "csv debt has NO HOME"
 # matched as a substring of any "; " segment of a run note: a sentence that says a fallback FAILED or was NOT
 # used must not contain them (cnb's failure sentence says "fallback failed").
 FALLBACK_USED_NOTE = "fallback used"
+
+# A segment that starts with this says: the source owes only things that it cannot get, and its other units rest -
+# "rest note: N units not asked until DATE" (fetchers/_common.py RotationCycle, "THE REST"). Written on EVERY pass of
+# the rest, the one that begins it included. It is no failure (base.NON_FAILURE_NOTES); health's rule U does not
+# read such a pass as all-failed; send_digest.rest_lines prints it in the mail. Keep it free of "; ".
+REST_NOTE = "rest note:"

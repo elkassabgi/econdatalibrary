@@ -32,7 +32,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import DefinitiveError
 from ..base import Result
-from ._common import SWEEP_DAYS, HeldKeys, RotationCycle, Tally, finalize
+from ._common import SWEEP_DAYS, HeldKeys, RotationCycle, Tally, finalize, transient_text
 from ._vintage import UA
 
 SOURCE = "edgar_jrc"
@@ -261,8 +261,14 @@ def update(unit, since) -> Result:
         # apparent 3.36M->195k shrink. Upstream is HEALTHY (all 17 files HTTP 200,
         # parsed fine). We do NOT weaken the guard and do NOT fake success — surface
         # as 'partial' (existing data left untouched) per the DefinitiveError contract.
+        # The cycle is settled here too. The refusal is the same on every pass, so without this a gas that EDGAR
+        # does not give was never counted as failed twice, and each run asked all 17 files again. The note names
+        # that gas and the rest beside the refusal.
+        cycle.settle(tally)
         return Result(status="partial", obs=before, last_obs_date=None, new_vintage=None,
-                      error=f"BLOCKER (never-shrink guard): {e}")
+                      error=f"BLOCKER (never-shrink guard): {e}"
+                            + (f"; {transient_text(tally)}" if tally.transient else "")
+                            + (f"; {tally.rest}" if tally.rest else ""))
 
     # Re-base the tally's 'added' to the real net-new row count from the merge so
     # the status reflects actual additions (not gross parsed rows, which dedup away).

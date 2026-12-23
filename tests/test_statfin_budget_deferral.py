@@ -148,6 +148,27 @@ def test_a_quarantined_subject_that_recovers_leaves_quarantine(monkeypatch, tmp_
     assert cyc["failing"] == {}, cyc
 
 
+def test_a_recovery_after_a_week_of_rest_owes_every_subject(monkeypatch, tmp_path):
+    """The pass asked kbar only. `ok` would make aaa and ton wait the cadence on top of the rest."""
+    for _ in range(3):
+        _wire(monkeypatch, tmp_path, allow=99, flaky={"kbar/11a.px"})
+        res = sf.update(None, None)
+        assert ("rest note: 2 units not asked until 20" in res.error) == (_ > 0), res.error
+    path = os.path.join(str(tmp_path), sf.CYCLE_FILE)
+    cyc = json.load(open(path, encoding="utf-8"))
+    began = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({**cyc, "resting_since": began}, f)
+    visited = _wire(monkeypatch, tmp_path, allow=99)
+    res = sf.update(None, None)
+    assert _subjects(visited) == {"kbar"} and res.status == "partial", res.error
+    assert "aaa (2 tables)" in res.error and "ton (2 tables)" in res.error and "kbar (" not in res.error
+    cyc = json.load(open(path, encoding="utf-8"))
+    assert cyc["visited"] == [] and "resting_since" not in cyc, cyc
+    visited = _wire(monkeypatch, tmp_path, allow=99)
+    assert sf.update(None, None).status == "ok" and _subjects(visited) == set(SUBJECTS)
+
+
 def test_the_deferral_names_only_subjects_unvisited_this_cycle(monkeypatch, tmp_path):
     _wire(monkeypatch, tmp_path, allow=1)
     sf.update(None, None)                                  # visits aaa

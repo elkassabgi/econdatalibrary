@@ -66,7 +66,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (SWEEP_DAYS, Deadline, Tally, finalize, load_rotation, rest_left,
+from ._common import (SWEEP_DAYS, YOUNG_REST_DAYS, Deadline, Tally, finalize, load_rotation, rest_left, rest_text,
                       retry_after_seconds, rotate_after, sane_since, save_rotation)
 
 import sys
@@ -702,6 +702,7 @@ def update(unit, since) -> Result:
         cycle = {k: v for k, v in cycle.items() if k not in ("resting_since", "visited")}
     visited = set(cycle.get("visited") or []) & set(subjects)
     resumed = bool(visited)                      # this pass leaves these subjects out
+    rested = set(visited) if resting else set()  # not asked since the rest began
     fl = cycle.get("failing")
     failing = ({s: n for s, n in fl.items() if s in set(subjects) and isinstance(n, int)}
                if isinstance(fl, dict) else {})
@@ -846,7 +847,18 @@ def update(unit, since) -> Result:
     quarantined = {s for s, n in failing.items() if n >= QUARANTINE_AFTER}
     # every failure here is booked inside a subject, so a failed non-quarantined subject is
     # unvisited and holds the cycle open by itself
-    if not (set(subjects) - visited - quarantined):
+    if (rested and not (set(subjects) - visited)
+            and not rest_left(cycle["resting_since"], YOUNG_REST_DAYS)):
+        # The last lost subject came back, and this pass asked it only. An `ok` would make every other subject wait
+        # the whole cadence more: this pass is partial, the rest is over, every subject is owed (RotationCycle.wake).
+        for s in subjects:
+            if s in rested:
+                tally.deferred_unit(f"{s} ({len(by_subject[s])} tables)")
+        print(f"[{SOURCE}] nothing is lost any more, but {len(rested)} subject(s) were not asked since "
+              f"{cycle['resting_since']}: this pass is partial and every subject is owed", flush=True)
+        _save_cycle(out_dir, set(), {k: v for k, v in cycle.items()
+                                     if k not in ("resting_since", "closed_over_quarantined")}, failing)
+    elif not (set(subjects) - visited - quarantined):
         # every subject visited since the last complete cycle: this pass may say `ok`. NOT on a
         # pass with a failed table: that pass is `partial`/red anyway, and resetting here would
         # start a fresh ~5-run cycle when one clean pass would have closed this one (review AR-119)
@@ -865,7 +877,11 @@ def update(unit, since) -> Result:
                   f"every pass and keeping the source partial; every other subject is refreshed after "
                   f"{SWEEP_DAYS:g} days from {done.get('resting_since')}",
                   flush=True)
+            if after:
+                tally.rest = rest_text(len(after), done["resting_since"], SWEEP_DAYS)
         _save_cycle(out_dir, after, done, failing)
+    elif resting and visited:
+        tally.rest = rest_text(len(visited), cycle["resting_since"], SWEEP_DAYS)
 
     last_obs = global_max.isoformat() if global_max else (since or None)
     # Sub-units == tables; contract floor is (#subunits - 1). Active-but-quiet tables are
@@ -873,8 +889,9 @@ def update(unit, since) -> Result:
     # where EVERY table returned empty AND none added.
     #
     n_subunits = sum(len(v) for v in by_subject.values())
-    # A pass that left subjects out (visited earlier in the cycle, or the budget) cannot see such an outage at
-    # all: its few tables can all be missing on a day when StatFin is well (as in stat_slovenia).
-    floor = tally.attempted + 1 if (resumed or stopped_early) else max(n_subunits - 1, 1)
+    # A pass that asks only what an earlier pass left cannot see such an outage at all: its few tables can all be
+    # missing on a day when StatFin is well (as in stat_slovenia). A pass that BEGINS a cycle and that the budget
+    # stopped can: more than 10 tables, all empty, is an outage, and it must stop the pass (finalize's own number).
+    floor = tally.attempted + 1 if resumed else 10 if stopped_early else max(n_subunits - 1, 1)
     return finalize(tally, total_rows, last_obs, source=SOURCE,
                     series_cursors=cursors, empty_window_floor=floor)

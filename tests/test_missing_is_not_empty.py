@@ -424,6 +424,53 @@ def test_damodaran_asks_only_the_missing_workbook_again(here, monkeypatch):
     assert _passes(m, asked) == [["a", "b", "c"], ["a"], ["a"]]
 
 
+def test_edgar_jrc_a_refused_merge_does_not_ask_every_file_on_each_run(here, monkeypatch):
+    """The refusal returns early. The pass must settle its cycle there too, and name the missing file."""
+    from updater.strategies.fetchers import edgar_jrc as m
+    d, asked = here(m), []
+    _store(d / "edgar_jrc.parquet", ["EDGAR:G1:USA"])
+    monkeypatch.setattr(m, "DATASETS", [(g, f"{g}.zip", "http://x/") for g in ("G1", "G2", "G3")])
+    monkeypatch.setattr(m, "_parse_zip", lambda data, gas: ([f"EDGAR:{gas}:USA"], [dt.date(2024, 12, 31)], [2.0]))
+    monkeypatch.setattr(m.requests, "get", lambda url, **k: asked.append(url[-6:-4]) or (
+        _answer(404) if "G1" in url else _answer(200, b"PK" + b"x" * 2000)))
+
+    def _refuse(*a, **k):
+        raise DefinitiveError("refusing shrink")
+    monkeypatch.setattr(m.merge, "merge_and_write", _refuse)
+    res = m.update(UNIT, None)
+    assert res.status == "partial" and res.error.startswith("BLOCKER"), res.error
+    assert "1/3 sub-unit(s) transient-failed; will retry [G1: " in res.error, res.error
+    assert _passes(m, asked) == [["G1"]] * 3
+
+
+def test_damodaran_a_new_edition_during_a_rest_does_not_wait_a_year(here, monkeypatch):
+    """An ANNUAL source. a is lost, the new edition of b and c comes out, and a comes back 20 days into the rest."""
+    from updater.strategies.fetchers import damodaran as m
+    d, asked, lost, edition = here(m), [], ["/a."], [2026]
+    _store(d / "damodaran.parquet", ["DAMODARAN:a:x:US"])
+    monkeypatch.setattr(m, "_ingest_mod", lambda: types.SimpleNamespace(
+        ANNUAL_DATASETS=[(n, f"http://x/{n}.xlsx", "country") for n in ("a", "b", "c")],
+        parse_dataset=lambda data, ds, url, sheets: (
+            [f"DAMODARAN:{ds}:x:US"], [dt.date(edition[0], 1, 1)], [2.0])))
+    monkeypatch.setattr(m.requests, "get", lambda url, **k: asked.append(url[9]) or (
+        _answer(404) if any(x in url for x in lost) else _answer(200, b"x" * 2000)))
+    assert _passes(m, asked, 2) == [["a", "b", "c"], ["a"]]
+    f = d / "_cycle.json"
+    began = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    f.write_text(json.dumps({**json.loads(f.read_text()), "resting_since": began}))
+    lost.clear()
+    edition[0] = 2027
+    asked.clear()
+    res = m.update(UNIT, None)
+    assert asked == ["a"] and res.status == "partial" and "2 deferred by budget" in res.error, res.error
+    asked.clear()
+    res = m.update(UNIT, None)
+    assert asked == ["a", "b", "c"] and res.status == "ok", res.error
+    t = pq.read_table(d / "damodaran.parquet")
+    assert ("DAMODARAN:b:x:US", dt.date(2027, 1, 1)) in set(
+        zip(t["series_key"].to_pylist(), t["obs_date"].to_pylist()))
+
+
 def test_ggdc_asks_only_the_missing_workbook_again(here, monkeypatch):
     from updater.strategies.fetchers import ggdc as m
     d, asked = here(m), []
@@ -578,6 +625,25 @@ def test_statfin_a_second_pass_of_only_missing_tables_is_no_outage(here, monkeyp
     assert m.update(UNIT, None).status == "partial", "the budget stopped it after aaa: one empty table is no outage"
     monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(99))
     assert _passes(m, asked) == [paths[1:]] * 3
+
+
+@pytest.mark.parametrize("n", [10, 11])
+def test_statfin_a_first_part_of_a_cycle_where_everything_is_missing(here, monkeypatch, n):
+    """The budget stops the pass after aaa. More than 10 tables, all missing, and nothing skipped: an outage."""
+    from updater.strategies.fetchers import statfin as m
+    d = here(m)
+    paths = [f"aaa/{i}a.px" for i in range(n)] + ["bbb/12a.px"]
+    _store(d / "aaa.parquet", [f"aaa:{i}a.px:C=x" for i in range(n)])
+    _store(d / "bbb.parquet", ["bbb:12a.px:C=x"])
+    monkeypatch.setattr(m, "_session", lambda: None)
+    monkeypatch.setattr(m, "_crawl_catalog", lambda sess: [{"path": p} for p in paths])
+    monkeypatch.setattr(m, "_query_table", lambda sess, path, since: ([], "missing"))
+    monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(1))
+    if n > 10:
+        with pytest.raises(DefinitiveError, match="all 11 attempted"):
+            m.update(UNIT, None)
+    else:
+        assert m.update(UNIT, None).status == "partial"
 
 
 # ---- a cloud runner has no _catalog.json: a table that left the publisher's list is asked all the same ----------------

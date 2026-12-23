@@ -23,6 +23,7 @@ import os
 import re
 import time
 
+from ...notes import REST_NOTE
 from ..base import Result
 from ...errors import DefinitiveError
 from . import _ended_tables
@@ -343,6 +344,8 @@ class Tally:
         # gate that asks about failures sees it. `ended_ids`: the same, but a person wrote it in _ended_tables.
         self.missing = 0
         self.ended_ids: list = []
+        # "rest note: N units not asked until DATE" (rest_text), set by the cycle. finalize adds it to a partial.
+        self.rest = ""
 
     def added_unit(self, n: int, label=None):
         self.attempted += 1
@@ -483,6 +486,12 @@ def _named(ids, cap: int = 20, char_budget: int = 1200) -> str:
     return f" [{', '.join(kept)}{extra}]"
 
 
+def transient_text(tally) -> str:
+    """The failure sentence of a partial pass. health.py reads its count and its names."""
+    return (f"{tally.transient}/{tally.attempted} sub-unit(s) transient-failed; will retry"
+            + _named(tally.transient_ids))
+
+
 def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
              empty_window_floor=10, merged_rows=None):
     """Turn a Tally into an honest Result (or raise DefinitiveError). See module docstring.
@@ -506,11 +515,11 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
             f"{source}: all {tally.attempted} attempted sub-units returned empty/404 over a large "
             f"window — likely a structural break, not a quiet period; existing data kept"
             + _named(tally.transient_ids))
+    rest = f"; {tally.rest}" if tally.rest else ""
     if tally.transient:
         return Result(status="partial", obs=total_rows, last_obs_date=last_obs,
                       new_vintage="date-tail", series_cursors=series_cursors, merged_rows=merged_rows,
-                      error=f"{tally.transient}/{tally.attempted} sub-unit(s) transient-failed; will retry"
-                            + _named(tally.transient_ids))
+                      error=transient_text(tally) + rest)
     if tally.deferred:
         # NOTHING FAILED — the budget simply stopped the sweep. Still `partial`, because the tick
         # did not cover everything and must not stamp a full-coverage vintage; the change is that
@@ -528,7 +537,7 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
                       new_vintage="date-tail", series_cursors=series_cursors, merged_rows=merged_rows,
                       error=(f"{tally.attempted} sub-unit(s) attempted, none failed; "
                              f"{tally.deferred} deferred by budget, not reached in this pass"
-                             + _named(tally.deferred_ids)))
+                             + _named(tally.deferred_ids) + rest))
     status = "ok" if (tally.added > 0 or tally.revised > 0) else "no_change"
     note = f"+{tally.added} new rows" if tally.added else "no new rows"
     if tally.revised:
@@ -854,6 +863,8 @@ def rotate_after(items: list, bookmark: str, key=None) -> list:
 SWEEP_DAYS = 25.2
 """How long a source that owes only known failures leaves its other units alone: the monthly clock of
 base.cadence_due (28 days x 0.9). See RotationCycle, "THE REST"."""
+YOUNG_REST_DAYS = 7
+"""A rest younger than this may end in `ok`: its other units were asked this short a time ago."""
 
 
 def rest_left(since, sweep_days) -> bool:
@@ -867,6 +878,16 @@ def rest_left(since, sweep_days) -> bool:
     except (ValueError, TypeError):
         return False
     return 0 <= age < sweep_days * 86400
+
+
+def rest_text(n: int, since, sweep_days) -> str:
+    """The rest note (notes.REST_NOTE). `since`: the ISO start of the rest."""
+    end = _dt.datetime.fromisoformat(str(since).replace("Z", "+00:00")) + _dt.timedelta(days=sweep_days)
+    return f"{REST_NOTE} {n} units not asked until {end.date().isoformat()}"
+
+
+def _utc_z() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class RotationCycle:
@@ -890,8 +911,14 @@ class RotationCycle:
     is gone at the publisher, its unit fails on every pass, is quarantined, and the cycle closes over it. Without
     a rest a full sweep then started on every run, to find the same missing table again. With `sweep_days`, a close
     over quarantined units leaves the other units visited for that many days: only the owed units are asked. After
-    that every unit is owed again. A source that recovers reads `ok` and waits its cadence, so a unit is at most
-    `sweep_days` + the cadence old (50.4 days for a monthly source; its data clock is 84 days).
+    that every unit is owed again.
+
+    THE END OF A REST BY A RECOVERY. When the last lost unit comes back, the pass asked that unit only. An `ok` would
+    make the source wait its whole cadence, and for an ANNUAL source that hides a new edition of all other units for
+    most of a year. So wake() books the units that rested as deferred: the pass is partial, the rest is over, every
+    unit is owed, and the pass that asks them all may read `ok`. Only a rest younger than YOUNG_REST_DAYS ends in
+    `ok` at once. So each other unit was asked at most YOUNG_REST_DAYS before an `ok`, never `sweep_days` before it.
+    Every pass of a rest says so in its note (rest_text), and the mail prints it.
 
     A FETCHER THAT MERGES ONCE, AT ITS END, must not record a unit before its rows are stored. It calls step(unit,
     tally) before each unit, step(None, tally) after the loop, and settle(tally) after finalize. If the merge or
@@ -974,18 +1001,46 @@ class RotationCycle:
             print(f"[rotation-cycle] closing the cycle the last pass could not close: every unit but "
                   f"{sorted(q)[:5]} (quarantined) was visited", flush=True)
             self._close(q)
+        self._rested = set(self.visited) if self.resting else set()      # not asked since the rest began
         # Units that this pass will not ask: it does not cover the source, so "everything came back
         # empty" says nothing about the publisher (see floor()).
         self.resumed = bool(self.visited)
 
     def _close(self, q) -> None:
         """Reset the cycle. Over quarantined units, and with `sweep_days`, begin the rest instead."""
-        now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now = _utc_z()
         rest = bool(q and self.sweep_days)
         self.visited = set(self.units) - q if rest else set()
         self.resting = rest
-        self._save(self.visited, completed_utc=now, closed_over_quarantined=sorted(q) or None,
-                   resting_since=now if rest else None)
+        self._prev["resting_since"] = now if rest else None  # a later save of this pass keeps the date
+        self._save(self.visited, completed_utc=now, closed_over_quarantined=sorted(q) or None)
+
+    def _end(self, tally) -> None:
+        """What this pass must SAY about the rest, before finalize: wake(), or the rest note."""
+        if self.wake(tally) or not (self.sweep_days and self.visited):
+            return
+        owed, failed = set(self.unvisited()), self.failures(tally)
+        if self.resting:
+            if owed or failed:
+                tally.rest = rest_text(len(self.visited), self._prev["resting_since"], self.sweep_days)
+        elif owed and not (owed - self.quarantined()) and (self._failed_now or not failed):
+            tally.rest = rest_text(len(self.visited), _utc_z(), self.sweep_days)      # close_if_complete begins it
+
+    def wake(self, tally) -> bool:
+        """A clean, complete pass during a rest of YOUNG_REST_DAYS or more: book the units that rested as deferred,
+        end the rest, owe every unit. See "THE END OF A REST BY A RECOVERY"."""
+        since = self._prev.get("resting_since")
+        if (not (self.resting and self._rested) or self.unvisited() or self.failures(tally)
+                or rest_left(since, YOUNG_REST_DAYS)):
+            return False
+        for u in self.units:
+            if u in self._rested:
+                tally.deferred_unit(u)
+        print(f"[rotation-cycle] {self.path}: nothing is lost any more, but {len(self._rested)} unit(s) were not "
+              f"asked since {since}: this pass is partial and every unit is owed", flush=True)
+        self.visited, self._rested, self.resting = set(), set(), False
+        self._prev["resting_since"] = self._prev["closed_over_quarantined"] = None
+        return True
 
     def floor(self, tally, default: int = 10) -> int:
         """finalize's empty_window_floor. A pass that asks only what is left can find every one of its units
@@ -1055,11 +1110,14 @@ class RotationCycle:
 
     def step(self, unit, tally) -> None:
         """For a fetcher that merges once, at its end: the work on `unit` starts, and the unit before it is
-        finished. step(None, tally) finishes the last one. Nothing is saved before settle()."""
+        finished. step(None, tally) finishes the last one, and says what the pass owes (_end). Nothing is saved
+        before settle()."""
         if self._open is not None:
             u, before = self._open
             self._mark(u, self.failures(tally) > before)
         self._open = None if unit is None else (unit, self.failures(tally))
+        if unit is None:
+            self._end(tally)
 
     def settle(self, tally) -> None:
         """The one save of such a fetcher, after its merge and its finalize."""
@@ -1100,7 +1158,14 @@ class RotationCycle:
         EXCEPT a QUARANTINED unit (failed on QUARANTINE_AFTER consecutive attempts): it neither holds
         the cycle open nor blocks the reset with its own failure - otherwise it freezes every other
         unit for good (R1111). The pass still tallies its failure, so the source stays partial (or
-        red, for a structural failure), and the reset says which units it closed over."""
+        red, for a structural failure), and the reset says which units it closed over.
+
+        Call it BEFORE finalize: it books the deferrals of wake() and sets the rest note."""
+        rested = self.resting
+        self._end(tally)
+        if rested and not self.resting:
+            self._save(self.visited)
+            return True
         q = self.quarantined()
         if set(self.unvisited()) - q:
             return False                     # includes every non-quarantined unit that failed now

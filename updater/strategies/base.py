@@ -13,6 +13,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
+from ..notes import REST_NOTE
+
 # A NON-FAILURE tail a fetcher may join onto its result error ("; not hosted note: ..."): tables
 # the publisher lists but serves no data for, named for the reader. health._deferral_only strips it
 # like a 'csv coverage note:' tail, so it never turns a pure deferral pass into ATTENTION (R1121).
@@ -23,7 +25,7 @@ ROTATION_NOTE = "rotation note:"
 # held rows per table (stat_estonia, R1830's shape). A refusal or a defect is NEVER only in this note:
 # the fetcher also books it transient, which keeps the source in ATTENTION.
 MERGE_NOTE = "merge note:"
-NON_FAILURE_NOTES = ("csv coverage note:", NOT_HOSTED_NOTE, ROTATION_NOTE, MERGE_NOTE,
+NON_FAILURE_NOTES = ("csv coverage note:", NOT_HOSTED_NOTE, ROTATION_NOTE, MERGE_NOTE, REST_NOTE,
                      "probe note:")      # = PROBE_NOTE (defined with the probe stamp, below)
 
 # nominal days between upstream updates per cadence (0.9 slack applied in cadence_due)
