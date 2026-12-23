@@ -37,7 +37,8 @@ The bundle's `datapackage.json` is a [Frictionless](https://frictionlessdata.io/
 
 | call | returns | does |
 |---|---|---|
-| `econdl.search(query, limit=20)` | list of catalog rows (dicts) | FTS5 search over the series catalog |
+| `econdl.search(query, limit=20, source=None)` | list of catalog rows (dicts) | finds series. Without a local catalogue the public API answers; no key is needed |
+| `econdl.fetch("worldbank", "NY.GDP.MKTP.CD", geo=["DEU", "FRA"])` | tidy `DataFrame` | the series of one source that match. Without a local catalogue they come from the public API, with your own key |
 | `econdl.bundle(series_ids=[...], out=...)` | tidy `DataFrame` `[series_id, source, obs_date, value]` | writes `datapackage.json` lockfile + one native-parquet resource per source + a `.zip` |
 | `econdl.bundle(source="bls", out=...)` | tidy `DataFrame` | bundles every catalog series of one source the client can resolve. With `api=`, only a source of up to 10,000 series: for a larger one the API refuses, so pass the ids you need as `series_ids=[...]` |
 | `econdl.pull(datapackage)` | tidy `DataFrame` | reproduces the pinned snapshot, verifying `sha256` |
@@ -125,7 +126,11 @@ The same tree is also emitted as `mystudy.zip`.
 pip install -e clients/python        # editable, from this repo
 ```
 
-The package itself holds no catalogue and no data. Without a local copy, use `bundle(series_ids=[...], api=...)`: it reads from the public API. `search()` and `fetch()` need a local catalogue.
+The package itself holds no catalogue and no data. Without a local copy, `search()` and `fetch()` use the public API by themselves, and `bundle(series_ids=[...], api=...)` when you name it.
+
+Searching needs no key. Downloads need your own free key from https://econdatalibrary.com: set `ECONDL_API_KEY`, or pass `api_key=` to `fetch()`.
+One `fetch()` downloads at most 200 series; `max_series=` allows more. When the service is busy or you ask too often, the client waits as long as the
+service says (at most a minute), tries once more, and then tells you when to ask again.
 
 Dependencies are `pandas` + `pyarrow` only.
 
@@ -134,6 +139,8 @@ Dependencies are `pandas` + `pyarrow` only.
 The client reads the local registry and store by default; override with env vars:
 
 - `ECONDL_CATALOG` — path to `catalog.db` (default: the repo's `data/catalog.db`)
+- `ECONDL_API` — address of the API for `search()` and `fetch()` when there is no local catalogue (default: the public API); `api=` always wins
+- `ECONDL_API_KEY` — your key for downloads
 - `ECONDL_DATA` — path to the at-rest store (default: the repo's `data/clean_full`)
 
 ## Note on coverage
@@ -149,6 +156,12 @@ Some tables have no time axis. Such a row has an empty `obs_date` (`NaT` or `Non
 - A request for a time window leaves it out: `econdl._http.HttpClient(api).fetch_series_csv(series_id, date_from=..., date_to=...)` is the one method that has a window. `bundle()`, `pull()` and `fetch()` have none.
 
 ## Changes
+
+**Next version**
+
+- `search()` and `fetch()` work after a plain install: without a local catalogue they use the public API.
+- `search(source=...)` limits a search to one source.
+- An answer 429 or 503 is tried once more after the time that the service names, and is then a plain sentence.
 
 **0.2.0**
 
