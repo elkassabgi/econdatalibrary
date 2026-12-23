@@ -1,0 +1,7 @@
+{
+  "_about": "Copy, set the folders, and give it to make_package.py. code and python are inside the package. Other keys and their defaults: DEFAULTS in origin_service.py.",
+  "root": "X:/origin",
+  "state_dir": "C:/ProgramData/EkdEconOrigin",
+  "blobs": "X:/blobs",
+  "node": "C:/Program Files/nodejs/node.exe"
+}
