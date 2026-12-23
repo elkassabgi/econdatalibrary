@@ -384,6 +384,25 @@ def test_eia_a_replacement_that_fails_leaves_the_old_file(eia, monkeypatch, faul
     assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y"])
 
 
+def test_eia_after_a_hard_kill_the_whole_file_is_put_back(eia, monkeypatch):
+    """The process ended inside write_dataset: .old is the good file, the data file is a part of the new one."""
+    _eia_settled(eia, {"A.x": 1, "A.y": 1})
+    with open(eia.path("A"), "rb") as f:
+        old = f.read()
+    os.replace(eia.path("A"), eia.path("A") + ".old")
+    with open(eia.path("A"), "wb") as f:
+        f.write(b"half")
+    with open(os.path.join(eia.dir, "_manifest_updated.json"), "w", encoding="utf-8") as f:
+        json.dump({"A": "1", eia.mod.CSV_DONE: {}}, f)
+    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
+    with monkeypatch.context() as m:
+        m.setattr(eia.mod.ig, "write_dataset", lambda key, _zip: (_ for _ in ()).throw(OSError("planted")))
+        assert eia.run()[0] == "partial"
+    with open(eia.path("A"), "rb") as f:
+        assert f.read() == old
+    assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y"])
+
+
 @pytest.mark.parametrize("fault", ["comparison", "old file"])
 def test_eia_without_a_comparison_every_series_is_reported(eia, monkeypatch, fault):
     _eia_settled(eia, {"A.x": 1, "A.y": 1})

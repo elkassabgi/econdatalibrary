@@ -303,6 +303,9 @@ def update(unit, since) -> Result:
         stamp = meta.get("last_updated") or ""
         safe = _safe(key)
         data_path = path_of(key)
+        old_path = data_path + ".old"
+        if os.path.exists(old_path) and key not in pending.parts and key not in sidecar.get(CSV_DONE, {}):
+            _put_back(old_path, data_path)                   # a pass was killed while it wrote: its file is only a part
 
         if stamp and pending.held(key) == stamp and blob.exists(data_path):
             unchanged += 1
@@ -317,7 +320,7 @@ def update(unit, since) -> Result:
             continue
 
         zip_path = os.path.join(ig.RAW, safe + ".zip")
-        old_path, aside, stats = data_path + ".old", False, None
+        aside, stats = False, None
         info = None                                          # None: every series of the dataset is reported
         try:
             if not ig.download(url, zip_path):
