@@ -84,6 +84,9 @@ def _fv_classes() -> dict:
 # "series-level for every served source" would delete the very warning this field exists to
 # give. Do not infer grain from row count: statcan (20), oecd (28) and bls (9) are small
 # PER-SERIES catalogues, and wid's 2,465,197 rows are series too.
+# api/worker/src/datesNote.ts, the same text (this shim answers as the worker does before T0)
+_DATES_NOTE = "start_date and end_date come from the catalogue. The data file can hold newer data."
+
 _CATALOG_COVERAGE = (
     "mixed grain: some sources are catalogued per series, others per table or flow — "
     "absence from this catalogue does not mean a series is unavailable"
@@ -466,6 +469,7 @@ class Handler(BaseHTTPRequestHandler):
             "category": row.get("category"),
             "start_date": row.get("start_date"),
             "end_date": row.get("end_date"),
+            "dates_note": _DATES_NOTE,
             # license block present only when the license ROW exists (mirrors the
             # Worker's licenseBlock(licRow)).
             "license": ({
@@ -619,6 +623,7 @@ class Handler(BaseHTTPRequestHandler):
         out = {
             "total": total, "limit": limit, "offset": offset,
             "catalog_coverage": _CATALOG_COVERAGE,
+            "dates_note": _DATES_NOTE,
             "results": results,
         }
         if lang != "en":

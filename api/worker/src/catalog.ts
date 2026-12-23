@@ -10,6 +10,7 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, CatalogResultRow, CountRow } from "./types.ts";
+import { datesNote } from "./datesNote.ts";
 import {
   searchFtsSql, searchFtsCountSql, searchIdPrefixSql, searchIdPrefixCountSql, searchBareCodeSql,
   searchFtsCountCappedSql, searchFtsSourceSql, searchFtsSourceCountSql, searchLikeSourceSql, searchLikeSourceCountSql,
@@ -516,6 +517,7 @@ export async function handleCatalog(url: URL, env: Env, withheld: Withheld): Pro
     limit,
     offset,
     catalog_coverage: COVERAGE,
+    ...datesNote(env),
     results: visible,
   };
   if (lowerBound) body.total_is_lower_bound = true;

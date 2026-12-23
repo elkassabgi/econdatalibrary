@@ -130,6 +130,10 @@ the ratio). All three are 400 `unsupported_filter`. The full object remains avai
 }
 ```
 
+**`dates_note`** (since 2026-12-23): `metadata.json` and `/v1/catalog` (once for each answer, not for each row) say that
+`start_date` and `end_date` come from the catalogue and that the data file can hold newer data. The self-hosted origin does
+not send it: there each pass keeps the dates equal to the files (`api/worker/src/datesNote.ts`).
+
 **The redistribution gate runs FIRST on this route (added 2026-09-17).** A gated series — a
 denylisted source, or a series-level third-party carve-out — returns **451** with
 `{"error":"not_redistributable","series_id":<the id requested>,"detail":...}`, exactly as `.csv` does
