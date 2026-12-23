@@ -41,6 +41,7 @@ SECTIONS = [
     ("not_saved", "that the record of the run was not saved (the state push did not succeed)"),
     ("_stuck", "the stuck-run alarm: the same failure run after run (health.repeat_failures)"),
     ("_release", "the release watch: publisher releases against the store's token (updater/release_watch.py)"),
+    ("_ended", "the CSV debts that a registry csv_ended claim excuses (still owed, holding no verdict)"),
     ("_fbroute", "the units, of any status, whose newest pass row of the runs table holds notes.FALLBACK_USED_NOTE"),
 ]
 

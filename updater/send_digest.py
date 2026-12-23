@@ -480,6 +480,25 @@ def read_csv_retry_queue(state_path: str):
         con.close()
 
 
+def csv_ended_section(health_path, now, entries) -> list:
+    """The CSV debts that a registry csv_ended claim excuses, from the verdict of this run's health check. When
+    that verdict cannot be used and the registry holds such a claim, the section says so."""
+    _judged, _made, why = gate_rotating(health_path, now)
+    if why is None:
+        try:
+            from updater.health import csv_ended_lines                    # noqa: PLC0415
+            with open(health_path, encoding="utf-8") as f:
+                lines = csv_ended_lines(_json.load(f)["sources"])
+            return lines + [""] if lines else []
+        except Exception as e:                                            # noqa: BLE001
+            why = f"the excused rows could not be read ({type(e).__name__})"
+    ids = [str(c.get("series_id")) for e in entries or [] for c in e.get("csv_ended") or [] if isinstance(c, dict)]
+    if not ids:
+        return []
+    return [f"  csv debts excused because the publisher ended the part: UNKNOWN this morning - {why}. "
+            f"Claims in the registry: {', '.join(sorted(ids))}", ""]
+
+
 def csv_retry_lines(groups, now, backlog_of, days) -> list:
     """Text lines for the CSV RETRY QUEUE section: the fleet total, each source's count and oldest age (oldest
     first), the health gate's BACKLOG mark (`backlog_of` is health.csv_retry_backlog_of and `days` its
@@ -894,6 +913,10 @@ def main() -> None:
         _csvq = [f"  csv retry queue: could not be read ({type(_qe).__name__}) - its size and age are unknown "
                  f"this morning; " + CSV_RETRY_DRAIN_NOT_RECORDED, ""]
 
+    # CSV DEBTS THAT A csv_ended CLAIM EXCUSES: computed once, rendered in both bodies.
+    _ended = csv_ended_section(os.path.join(os.path.dirname(STATE), "health.json"),
+                               dt.datetime.now(dt.timezone.utc), _entries)
+
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
     bad = [r for r in rows if r[1] not in ("ok", "no_change", "partial", "transient_fail")]
@@ -1060,6 +1083,8 @@ def main() -> None:
         lines.append("")
     lines += _giant
     lines += _csvq
+    if _ended:                                  # the text body
+        lines += _ended
     # PUBLISHER NOTICES (2026-11-05): what the workstation's watcher found that is ending or changing.
     _notices = notices_lines(_beat, dt.datetime.now(dt.timezone.utc))
     lines += _notices
@@ -1151,6 +1176,8 @@ def main() -> None:
         notes_html += _note("<b>giant units</b><br>" + "<br>".join(
             f"<b style='color:{amber};'>{esc(l.strip())}</b>" if "ATTENTION" in l else esc(l.strip())
             for l in _giant if l.strip()))
+    if _ended:                                  # the HTML body
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _ended if l.strip()))
     if _csvq:
         notes_html += _note("<b>csv retry queue</b><pre style='margin:4px 0 0;font-size:11.5px;white-space:pre-wrap;'>"
                             + "\n".join(

@@ -7,10 +7,11 @@ row. The claim (registry `csv_ended`) names the exact id, the date and the measu
 from __future__ import annotations
 
 import datetime as dt
+import json
 
 import pytest
 
-from updater import health, registry
+from updater import health, registry, send_digest
 from updater.state import StateStore
 
 SID = "zzsrc"
@@ -51,7 +52,53 @@ def assess(tmp_path, monkeypatch):
 def test_a_live_claim_carries_the_ended_part_and_shows_it(assess):
     row = assess(_entry(csv_ended=_claim(_iso(1))), [(ENDED, None, ZERO)])
     assert row["health"] == "OK", row["attention"]
-    assert row["csv_ended"] == [ENDED], "an excused id is never silent"
+    assert row["csv_ended"] == [{"series_id": ENDED, "checked": _iso(1)}]
+
+
+def test_the_health_output_prints_the_excused_id(monkeypatch, tmp_path, capsys):
+    """The gate step prints it, also when the gate is green."""
+    row = {"source": SID, "health": "OK", "csv_ended": [{"series_id": ENDED, "checked": "2026-12-23"}]}
+    lines = health.csv_ended_lines([row, {"source": "zzother", "csv_ended": []}])
+    assert len(lines) == 2 and "still booked as owed" in lines[0]
+    assert ENDED in lines[1] and "2026-12-23" in lines[1] and "2027-06-21" in lines[1]
+    assert health.csv_ended_lines([{"source": SID, "csv_ended": []}, {"source": "zzother"}]) == []
+
+
+def test_main_calls_it_in_the_gate_mode(monkeypatch, tmp_path, capsys):
+    row = {"source": SID, "health": "OK", "cadence": "monthly", "attention": [], "n_discontinued": 0,
+           "last_success_age_d": 1, "newest_obs_age_d": 3, "last_attempt_age_d": 1, "newest_obs": "2026-12-01",
+           "csv_ended": [{"series_id": ENDED, "checked": "2026-12-23"}]}
+    monkeypatch.setattr(health, "assess", lambda: {"generated_utc": "now", "summary": {}, "sources": [row]})
+    monkeypatch.setattr(health.config, "ensure_dirs", lambda: None)
+    monkeypatch.setattr(health.config, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(health, "unjudged_live", lambda r: [])
+    monkeypatch.setattr(health, "route_silence", lambda r: [])
+    monkeypatch.setattr(health, "gate_failures", lambda r: [])
+    monkeypatch.setattr("sys.argv", ["health", "--fail-past-2x-sla"])
+    with pytest.raises(SystemExit) as stop:
+        health.main()
+    assert stop.value.code == 0
+    assert ENDED in capsys.readouterr().out
+
+
+def _verdict(tmp_path, now, made, ended):
+    p = tmp_path / "health.json"
+    p.write_text(json.dumps({"generated_utc": made.isoformat(), "sources": [
+        {"source": SID, "health": "OK", "csv_ended": ended}]}), encoding="utf-8")
+    return str(p)
+
+
+def test_the_mail_shows_the_excused_id_and_says_when_it_cannot(tmp_path):
+    now = dt.datetime.now(dt.timezone.utc)
+    entries = [_entry(csv_ended=_claim("2026-12-23"))]
+    fresh = _verdict(tmp_path, now, now, [{"series_id": ENDED, "checked": "2026-12-23"}])
+    assert any(ENDED in l and "lapses after" in l for l in send_digest.csv_ended_section(fresh, now, entries))
+    none = _verdict(tmp_path, now, now, [])
+    assert send_digest.csv_ended_section(none, now, entries) == [], "nothing is owed, so nothing is excused"
+    old = _verdict(tmp_path, now, now - dt.timedelta(days=2), [])
+    said = " ".join(send_digest.csv_ended_section(old, now, entries))
+    assert "UNKNOWN" in said and ENDED in said
+    assert send_digest.csv_ended_section(str(tmp_path / "absent.json"), now, [_entry()]) == []
 
 
 @pytest.mark.parametrize("entry, debts", [
