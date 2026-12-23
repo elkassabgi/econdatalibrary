@@ -57,7 +57,10 @@ test("maddison is cited as the version that is served", () => {
 });
 
 test("no release number is written by hand: the updater takes a new BACI release by itself", () => {
-  assert.doesNotMatch(table.cepii_baci.citation, /V20\d{4}/);
+  const page = read("site/cepii_baci.html");
+  for (const t of [table.cepii_baci.citation, table.cepii_baci.attribution!, page]) {
+    assert.doesNotMatch(t, /V20\d{4}|Last update/);
+  }
 });
 
 test("no page and no list keeps a wrong FAO dataset name", () => {
