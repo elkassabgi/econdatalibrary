@@ -63,6 +63,13 @@ class Imf:
         ((_unit, status),) = self.rig.run(strategy=s)
         return status, {i.split(":", 1)[1] for i in self.rig.derived}
 
+    def turn_before_the_change_report(self):
+        """One pass as run_once did it before 2026-12-23: nobody compares the merge with the report, so the fetcher's own
+        status stands. Only that step is taken out; the fetcher, the merge and the CSV step are the real ones."""
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(orchestrate, "_settle_changed_set", lambda unit, res: set())
+            return self.turn()
+
     def store(self):
         t = pq.read_table(self.path).to_pydict()
         return dict(zip(zip(t["series_key"], t["obs_date"]), t["value"]))
@@ -126,9 +133,13 @@ def test_1c_control_the_unmeasured_pass_books_every_series_for_one_new_period(im
 
 
 def test_1d_control_the_unmeasured_pass_loses_a_revision_that_adds_no_row(imf):
+    """The defect, and beside it the same kind of revision with orchestrate._settle_changed_set in place."""
     imf.measured = False
     imf.data[(A, D1)] = 2.0
-    assert imf.turn() == ("no_change", set()) and imf.store()[(A, D1)] == 2.0
+    assert imf.turn_before_the_change_report() == ("no_change", set()), "the defect: stored, never derived"
+    assert imf.store()[(A, D1)] == 2.0
+    imf.data[(A, D1)] = 3.0
+    assert imf.turn() == ("ok", {A}) and imf.store()[(A, D1)] == 3.0
 
 
 # ---- 2. what does not change the store, and the change that must not be merged ----------------------------------
@@ -264,9 +275,16 @@ def test_4_after_an_ok_unmeasured_pass_nothing_is_owed(old):
 
 def test_4b_after_an_unmeasured_revision_that_nothing_derived_every_key_is_owed_once(old):
     old.data[(A, D1)] = 2.0
-    assert old.turn() == ("no_change", set()), "the old code: stored, never derived"
+    assert old.turn_before_the_change_report() == ("no_change", set()), "the old code: stored, never derived"
     old.measured = True
     assert old.turn() == ("ok", {A, B, C})
+    assert old.turn() == ("no_change", set())
+
+
+def test_4b2_after_an_unmeasured_revision_whose_csv_was_made_nothing_is_owed(old):
+    old.data[(A, D1)] = 2.0
+    assert old.turn() == ("ok", {A}), "orchestrate._settle_changed_set made the CSV"
+    old.measured = True
     assert old.turn() == ("no_change", set())
 
 

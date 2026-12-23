@@ -480,6 +480,17 @@ def read_csv_retry_queue(state_path: str):
         con.close()
 
 
+def no_data_lines(rows, now, live=()) -> list:
+    """One line for each source with public series that have no stored row (updater/health.no_data_hold_of). Its unit can
+    be ok, and it can be not live: no other section of the mail would name it. `rows` are main()'s; [4] is last_error."""
+    from updater.health import no_data_hold_of                            # noqa: PLC0415
+    held = sorted((r[0], h["text"]) for r in rows if (h := no_data_hold_of(r[4], now)))
+    if not held:
+        return []
+    return [f"  CATALOGUED WITHOUT DATA (ATTENTION): {len(held)} source(s) that a person must look at"] + [
+        f"     {sid}{'' if sid in live else ' (not live)'}: {text}" for sid, text in held] + [""]
+
+
 def csv_retry_lines(groups, now, backlog_of, days) -> list:
     """Text lines for the CSV RETRY QUEUE section: the fleet total, each source's count and oldest age (oldest
     first), the health gate's BACKLOG mark (`backlog_of` is health.csv_retry_backlog_of and `days` its
@@ -885,6 +896,12 @@ def main() -> None:
             _stuck = ["Stuck: the same failure run after run - UNKNOWN",
                       f"  stuck alarm: could not be read ({type(_ste).__name__}) - repeat failures are unknown "
                       f"this morning"]
+    # CATALOGUED WITHOUT DATA: computed once, rendered in both bodies; empty when no unit says it.
+    try:
+        _nodata = no_data_lines(rows, dt.datetime.now(dt.timezone.utc),
+                                {e["source_id"] for e in (_entries or []) if e.get("live")})
+    except Exception as _nde:                                         # noqa: BLE001
+        _nodata = [f"  catalogued without data: could not be read ({type(_nde).__name__})", ""]
     # CSV RETRY QUEUE: computed once, rendered in both bodies. An unreadable queue is SAID, never an empty section.
     try:
         from updater.health import CSV_RETRY_BACKLOG_DAYS, csv_retry_backlog_of  # noqa: PLC0415
@@ -1059,6 +1076,7 @@ def main() -> None:
         lines += _gpub
         lines.append("")
     lines += _giant
+    lines += _nodata
     lines += _csvq
     # PUBLISHER NOTICES (2026-11-05): what the workstation's watcher found that is ending or changing.
     _notices = notices_lines(_beat, dt.datetime.now(dt.timezone.utc))
@@ -1151,6 +1169,8 @@ def main() -> None:
         notes_html += _note("<b>giant units</b><br>" + "<br>".join(
             f"<b style='color:{amber};'>{esc(l.strip())}</b>" if "ATTENTION" in l else esc(l.strip())
             for l in _giant if l.strip()))
+    if _nodata:                                 # the same lines as the text body
+        notes_html += _note("<br>".join(f"<b style='color:{amber};'>{esc(l.strip())}</b>" for l in _nodata if l.strip()))
     if _csvq:
         notes_html += _note("<b>csv retry queue</b><pre style='margin:4px 0 0;font-size:11.5px;white-space:pre-wrap;'>"
                             + "\n".join(
