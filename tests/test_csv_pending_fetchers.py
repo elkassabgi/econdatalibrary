@@ -259,3 +259,100 @@ def test_fed_board_a_broken_release_does_not_take_the_csvs_of_the_others(fed):
     assert fed.run() == ("partial", ["A", "B"], ["fed_board:A:x", "fed_board:A:y"])
     with pytest.raises(DefinitiveError, match="0 observations"):
         fed.mod.update(None, None)
+
+
+# ---- ilostat -----------------------------------------------------------------------------------------------------
+class _Ilo(_Rig):
+    """published: {indicator: last.update}. `budget`: how many indicators one pass may start."""
+    source, budget = "ilostat", 99
+
+    def wire(self):
+        from updater.strategies.fetchers import ilostat
+        self.mod, ig, rig = ilostat, ilostat.ig, self
+
+        class Budget:
+            def __init__(self, minutes):
+                self.left = rig.budget
+
+            def spent(self):
+                self.left -= 1
+                return self.left < 0
+
+        def process_one(ds):
+            iid = ds["id"]
+            self.down.append(iid)
+            _write(self.path(iid), "series_key", [f"{iid}|x"])
+            return iid, 2, 1, 2, "ok", "2020-01-01", "2021-01-01", 10, 0.1
+        self.mp.setattr(ilostat, "Deadline", Budget)
+        self.mp.setattr(ig, "download_toc", lambda: None)
+        self.mp.setattr(ig, "read_toc", lambda: [
+            {"id": k, "last.update": v, "n.records": 2} for k, v in self.published.items()])
+        self.mp.setattr(ig, "process_one", process_one)
+        self.published = {k: "1" for k in "ABCDE"}
+
+    def bookmark(self):
+        return self.file("_rotation.json")["after"]
+
+
+@pytest.fixture
+def ilo(tmp_path, monkeypatch):
+    yield from _rig(_Ilo, tmp_path, monkeypatch)
+
+
+def _ilo_ids(names):
+    return [f"ilostat:{k}" for k in names]
+
+
+def test_ilostat_a_quiet_pass_settles_the_stamps(ilo):
+    assert ilo.run() == ("ok", list("ABCDE"), _ilo_ids("ABCDE"))
+    assert ilo.file("_toc_vintages.json") == {}
+    assert ilo.run() == ("no_change", [], [])
+    assert ilo.file("_toc_vintages.json") == {k: "1" for k in "ABCDE"} and ilo.mod.current_vintage(None)
+
+
+def test_ilostat_a_new_runner_downloads_the_owed_indicators_first(ilo):
+    ilo.run()
+    ilo.published.update(B="2", C="2")
+    assert ilo.dies() == ["B", "C"] and ilo.bookmark() == "C" and ilo.mod.current_vintage(None) is None
+    ilo.another_runner()
+    ilo.published.update(A="2", D="2")
+    ilo.budget = 3
+    assert ilo.run() == ("partial", ["B", "C", "D"], _ilo_ids("BCD"))
+    assert ilo.bookmark() == "D", "D is the next one in turn; B and C were out of turn"
+    assert ilo.run() == ("ok", ["A"], ["ilostat:A"])
+
+
+def test_ilostat_an_owed_indicator_moves_no_bookmark_and_waits_its_turn_after_the_budget(ilo):
+    ilo.run()
+    ilo.published.update(B="2", C="2")
+    ilo.dies()
+    ilo.another_runner()
+    ilo.budget = 1
+    assert ilo.run() == ("partial", ["B"], ["ilostat:B"]) and ilo.bookmark() == "C"
+    assert "C" not in ilo.file("_toc_vintages.json") and ilo.pending() == ["B"]
+    assert ilo.run() == ("ok", ["C"], ["ilostat:C"])
+
+
+def test_ilostat_on_the_same_machine_the_owed_ones_are_reported_from_the_files(ilo):
+    ilo.dies()
+    assert ilo.run() == ("ok", [], _ilo_ids("ABCDE"))
+    assert ilo.state.get_unit("ilostat", "_all")["last_obs_date"] == "2021-01-01"
+
+
+def test_ilostat_a_pass_killed_in_the_middle_leaves_the_names_of_what_it_published(ilo, monkeypatch):
+    ilo.run()
+    ilo.run()
+    ilo.published = {k: "2" for k in "ABCDE"}
+    real = ilo.mod.blob.publish_file
+
+    def publish(path):
+        if path.endswith("C.parquet"):
+            raise KeyboardInterrupt
+        return real(path)
+    with monkeypatch.context() as m:
+        m.setattr(ilo.mod.blob, "publish_file", publish)
+        with pytest.raises(KeyboardInterrupt):
+            ilo.mod.update(None, None)
+    assert ilo.pending() == ["A", "B"] and ilo.bookmark() == "C"
+    ilo.another_runner()
+    assert ilo.run() == ("ok", list("ABDEC"), _ilo_ids("ABCDE"))
