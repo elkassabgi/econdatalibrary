@@ -12,6 +12,8 @@ Behaviour lives in _faostat.py; the map is read from _faostat_maps/fao_ic.json.
 from . import _faostat as _f
 
 SOURCE = "fao_ic"
+# Its probe is read about once a week between the annual passes (strategies/base.py RELEASE_CHECK).
+RELEASE_CHECK = True
 
 
 def current_vintage(unit):
