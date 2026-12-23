@@ -18,7 +18,9 @@ THE 2026 EDITION (published 2026-09-22, years 2009..2024) HAS ANOTHER SHAPE AND 
   * the HISTORY IS RE-ESTIMATED: of the same-name points about 4,500 are equal and about 61,000 differ. The
     direction of every indicator is the same (correlation over countries in 2022: 0.63 to 1.00, all positive). So
     the new edition must replace every year, never be appended to the old one - and an OLD edition must never be
-    fetched after it: the merge lets the last file win. There is therefore no fallback to an older file.
+    fetched after it: the merge lets the last file win. There is therefore no fallback to an older file: when IEP's
+    upload list cannot be read the pass is `partial` and fetches nothing, and a file that ends before the store does
+    is refused.
 
 A NAME THIS MODULE DOES NOT KNOW REFUSES THE PASS (ValueError -> structural; the store keeps its data): a country
 that is missing, a country that is new, an indicator that is missing, or a repeated (series, year). An unknown
@@ -30,7 +32,7 @@ import io
 import re
 from datetime import date
 
-from ._iep import newest_release, probe_vintage, run_update
+from ._iep import probe_newest, update_newest
 
 SOURCE = "ppi"
 PINNED = "https://www.economicsandpeace.org/wp-content/uploads/2026/09/PPI-Public-Release-Data-2026.xlsx"
@@ -149,13 +151,9 @@ def parse(xlsx_bytes):
     return keys, dates, vals
 
 
-def _urls():
-    return [newest_release(EDITION, PINNED)]
-
-
 def current_vintage(unit):
-    return probe_vintage(_urls())
+    return probe_newest(EDITION, PINNED)
 
 
 def update(unit, since):
-    return run_update(SOURCE, _urls(), parse)
+    return update_newest(SOURCE, EDITION, PINNED, parse)

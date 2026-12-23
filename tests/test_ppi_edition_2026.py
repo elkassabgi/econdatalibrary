@@ -18,7 +18,7 @@ import pyarrow.parquet as pq  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from updater.errors import DefinitiveError  # noqa: E402
+from updater.errors import DefinitiveError, TransientError  # noqa: E402
 from updater.strategies.fetchers import _iep, ppi  # noqa: E402
 
 NEW = "https://www.economicsandpeace.org/wp-content/uploads/2026/09/PPI-Public-Release-Data-2026.xlsx"
@@ -200,20 +200,47 @@ def test_an_unreadable_new_edition_changes_nothing_and_never_falls_back_to_the_o
     (_media(NEW, NEXT), NEXT),
     (_media(NEXT, NEW), NEXT),
     (_media(OLD), NEW),
-    (Resp(status=503), NEW),
-    (Resp(js={"code": "rest_error"}), NEW),
-    (Resp(js=None), NEW),
-    (_iep.requests.ConnectionError("down"), NEW),
-    (Resp(js=[{"date": "2027", "source_url": NEXT.replace("www.economicsandpeace.org", "example.org")}]), NEW),
-    (Resp(js=[{"date": "2027", "source_url": NEXT.replace("PPI-", "GPI-")}, None, {"source_url": 5}]), NEW),
+    (Resp(js=[{"date": "2027", "source_url": NEXT.replace("www.economicsandpeace.org", "example.org")},
+              {"date": "2027", "source_url": NEXT.replace("PPI-", "GPI-")}, None, {"source_url": 5},
+              {"date": "2025", "source_url": OLD}]), NEW),
     (Resp(js=[{"date": "2026-11-01", "source_url": NEW.replace(".xlsx", "-1.xlsx")},
               {"date": "2026-09-22", "source_url": NEW}]), NEW.replace(".xlsx", "-1.xlsx")),
-], ids=["newer", "newer-first", "only-old", "503", "not-a-list", "not-json", "down", "other-host", "other-index",
-        "re-upload"])
+], ids=["newer", "newer-first", "only-old", "foreign-entries", "re-upload"])
 def test_newest_release(net, answer, want):
     plan, _, _ = net
     plan[_iep.MEDIA_LIST] = answer
     assert _iep.newest_release(ppi.EDITION, ppi.PINNED) == want
+
+
+UNREAD = {"403-block-page": Resp(status=403), "503": Resp(status=503), "not-a-list": Resp(js={"code": "rest_error"}),
+          "not-json": Resp(js=None), "down": _iep.requests.ConnectionError("down"), "empty": Resp(js=[]),
+          "other-index-only": Resp(js=[{"date": "2027", "source_url": NEXT.replace("PPI-", "GPI-")}])}
+
+
+@pytest.mark.parametrize("answer", UNREAD.values(), ids=UNREAD)
+def test_an_unread_list_fetches_no_file_and_leaves_the_newer_edition_in_the_store(net, answer):
+    plan, calls, path = net
+    row = ("PPI:PPI_Overall_Score:Turkey", dt.date(2025, 12, 31), 3.0)         # a 2027 edition was taken before
+    _seed(path, [row])
+    plan[_iep.MEDIA_LIST] = answer
+    with pytest.raises(TransientError):
+        _iep.newest_release(ppi.EDITION, ppi.PINNED)
+    assert ppi.current_vintage(None) is None
+    res = ppi.update(None, None)
+    assert res.status == "partial" and "upload list" in res.error
+    assert set(calls) == {_iep.MEDIA_LIST}, "the pinned file was asked for"
+    assert _store(path) == {(row[0], row[1]): row[2]}
+
+
+def test_a_file_that_ends_before_the_store_is_an_older_edition_and_is_refused(net):
+    plan, _, path = net
+    row = ("PPI:PPI_Overall_Score:Turkey", dt.date(2025, 12, 31), 3.0)
+    _seed(path, [row])
+    plan[_iep.MEDIA_LIST] = _media(OLD, NEW)                    # the list lost its 2027 entry
+    plan[NEW] = Resp(content=_book(_rows()))                    # ends 2024
+    with pytest.raises(DefinitiveError, match="older edition"):
+        ppi.update(None, None)
+    assert _store(path) == {(row[0], row[1]): row[2]}
 
 
 def test_the_probe_reads_the_newest_edition_not_the_pinned_one(net):

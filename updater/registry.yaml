@@ -2542,7 +2542,7 @@ sources:
     vintage_signal: HEAD ETag/Last-Modified of the newest PPI edition in IEP's own upload list (_iep.newest_release).
     since_param: n/a
     out_paths_note: single file data/clean_full/ppi/ppi.parquet (series_key PPI:<indicator>:<country_name>; 2026 edition = 33 published indicators x 163 countries x 2009-2024 = 86,064 obs, the whole history re-estimated).
-    rate_note: No key; UA header set; one GET of the upload list, then one file. No fallback to an older edition (its values would replace the newer ones).
+    rate_note: No key; UA header set; one GET of the upload list, then one file. No fallback to an older edition (its values would replace the newer ones). A list that cannot be read = partial and nothing is fetched; if IEP's site blocks the list, do not work around it - look the edition up by hand on economicsandpeace.org.
     key_env: none
     confidence: high
     open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). A new edition is found in the upload list; an edition with other names refuses until ppi.py maps them.'
