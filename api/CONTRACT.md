@@ -130,6 +130,11 @@ the ratio). All three are 400 `unsupported_filter`. The full object remains avai
 }
 ```
 
+**`value_marks` (optional).** Present only for sources whose publisher prints a mark in place of a
+number (`statcan`, `usda`, `ilostat`): `{"note": "...", "marks": [{"mark": "x", "meaning": "..."}],
+"definitions_url": "..."}`. The CSV leaves those rows out, and its form does not change. The data is
+`catalog/value_marks.json`; the source pages print the same text.
+
 **The redistribution gate runs FIRST on this route (added 2026-09-17).** A gated series — a
 denylisted source, or a series-level third-party carve-out — returns **451** with
 `{"error":"not_redistributable","series_id":<the id requested>,"detail":...}`, exactly as `.csv` does

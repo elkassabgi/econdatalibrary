@@ -323,6 +323,22 @@ FREQ_ISO = {
 
 TODAY = date.today().isoformat()
 
+# Sources whose publisher prints a mark in place of a number. The CSV leaves those rows out, so the
+# source page must say it (api/worker/src/valueMarks.ts puts the same text into metadata.json).
+with open(os.path.join(HERE, "value_marks.json"), encoding="utf-8") as _fh:
+    VALUE_MARKS = json.load(_fh)
+
+
+def value_marks_html(sid):
+    """The "Publisher's marks" section of a source page, or "" for a source not in the file."""
+    vm = VALUE_MARKS.get(sid)
+    if not vm:
+        return ""
+    rows = "".join(f"<dt>{esc(m['mark'])}</dt><dd>{esc(m['meaning'])}</dd>" for m in vm["marks"])
+    return (f'<h2>Publisher’s marks</h2>\n<p>{esc(vm["note"])}</p>\n<dl class="kv">{rows}</dl>\n'
+            f'<p>Marks and meanings are the publisher’s own: '
+            f'<a href="{esc(vm["definitions_url"])}">definitions</a>.</p>')
+
 # Dates beyond this are treated as data sentinels (9999-12-31, year 6016, ...) and excluded
 # from temporalCoverage so we never publish corrupt coverage.
 #
@@ -3210,6 +3226,9 @@ def render_dataset_page(rec):
             f'<div class="metric"><div class="mlabel">{esc(k)}</div>'
             f'<div class="mval">{v}</div></div>' for k, v in cov_rows)
         body.append(f'<div class="metrics">{cards}</div>')
+
+    if rec["reservable"] and not nys and value_marks_html(rec["id"]):
+        body.append(value_marks_html(rec["id"]))
 
     body.append("<h2>Licensing &amp; provenance</h2>")
     body.append(f'<dl class="kv">{kv(lic_rows)}</dl>')
