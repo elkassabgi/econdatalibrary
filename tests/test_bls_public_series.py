@@ -176,6 +176,39 @@ def test_an_unreadable_catalogue_stops_the_pass_before_a_merge(settled, monkeypa
     assert settled.store(CPI, N) is None
 
 
+def test_a_catalogue_without_a_bls_row_stops_the_pass_and_keeps_the_debt(bls, tmp_path, monkeypatch):
+    bls.down = {"cu"}
+    bls.turn()                                               # CPI and CORE stay owed
+    with open(bls.mark, encoding="utf-8") as fh:
+        before = fh.read()
+    bls.down = set()
+    root = tmp_path / "empty_catalogue"
+    os.makedirs(root / "data")
+    con = sqlite3.connect(root / "data" / "catalog.db")
+    con.execute("CREATE TABLE series (series_id TEXT PRIMARY KEY, source_id TEXT)")
+    con.execute("INSERT INTO series VALUES ('blsx:NO', 'blsx')")
+    con.commit()
+    con.close()
+    with monkeypatch.context() as m:
+        m.setattr(B, "public_keys", C.public_keys)           # the real one
+        m.setattr(config, "ROOT", str(root))
+        with pytest.raises(TransientError, match="no series of this source"):
+            B.update(None, None)
+    with open(bls.mark, encoding="utf-8") as fh:
+        assert fh.read() == before
+    assert {CPI, CORE} <= bls.turn()[1], "the debt is paid when the catalogue is there again"
+
+
+def test_an_owed_id_that_left_the_catalogue_is_named(bls, monkeypatch, capsys):
+    bls.down = {"cu"}
+    bls.turn()
+    bls.down = set()
+    monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC - {CORE})
+    assert CPI in bls.turn()[1]
+    said = [x for x in capsys.readouterr().out.splitlines() if "no longer in the catalogue" in x]
+    assert len(said) == 1 and CORE in said[0] and CPI not in said[0]
+
+
 def test_a_table_id_is_refused_until_the_code_can_read_it(settled, monkeypatch):
     monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {"table:ca#CAU00"})
     with pytest.raises(DefinitiveError, match="table:ca#CAU00"):

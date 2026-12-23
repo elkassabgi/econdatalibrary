@@ -648,6 +648,10 @@ def update(unit, since) -> Result:
     # cannot settle an absent mark: 1 only says "a store exists", and a store without a mark owes every public series.
     _owes, _keys, _ = mark.debt(1)
     owed = set(public) if _keys is ALL else set(_keys) & public
+    left = [] if _keys is ALL else sorted(set(_keys) - public)
+    if left:                                  # its CSV has no public address any more, so nothing can pay it
+        print(f"[{SOURCE}] WARNING: {len(left):,} owed id(s) are no longer in the catalogue and are not owed any "
+              f"more: {', '.join(left[:50])}" + (f", +{len(left) - 50:,} more" if len(left) > 50 else ""), flush=True)
     public_last: dict[str, str] = {}   # {public series read in this pass: its newest date}
     unnamed = 0                        # series merged in this pass that have no catalogue row, so no CSV
 
