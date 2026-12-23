@@ -375,20 +375,25 @@ class Tally:
         if label:
             self.transient_ids.append(str(label))
 
-    def missing_unit(self, source, name, answer, held) -> None:
+    def missing_unit(self, source, name, answer, held, refused=False) -> None:
         """The publisher did not give `name`: a 404, a 403, another bad status or an empty body (`answer` says which).
 
         `held`: do we hold rows of it? No: an empty sub-unit, as before. Yes: it is NOT "no data" - the pass is partial
         and names it, the stored rows stay, and the other sub-units go on. Structural would be wrong: finalize raises on
         it, and one lost table would stop a whole source. Yes, and a person wrote it in _ended_tables: no error; it is
-        not counted as attempted; the note of the pass counts it and the log names it."""
+        not counted as attempted; the note of the pass counts it and the log names it.
+
+        `refused`: the publisher still lists it (its metadata came) and refused the data query. That is not an ended
+        thing, so _ended_tables does not excuse it."""
+        listed = None if refused else _ended_tables.state(source, name)
         if not held:
             self.empty_unit(f"{name}: {answer}, nothing stored")
-        elif name in _ended_tables.ENDED.get(source, {}):
+        elif listed == "ended":
             self.ended_ids.append(str(name))
         else:
             self.missing += 1
-            self.transient_unit(f"{name}: {answer}, stored rows kept")
+            self.transient_unit(f"{name}: {answer}, stored rows kept"
+                                + (", its _ended_tables entry is old: look again" if listed else ""))
 
     def structural_unit(self, label=None):
         self.attempted += 1

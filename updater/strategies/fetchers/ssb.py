@@ -953,7 +953,7 @@ def update(unit, since) -> Result:
             if not resp:
                 # 400/404 for periods that SSB's own metadata lists. A 403 stays as _post_data
                 # decided: printed and counted there, not a failure.
-                tally.missing_unit(SOURCE, tid, "HTTP 400 or 404 for its newer periods",
+                tally.missing_unit(SOURCE, tid, "HTTP 400 or 404 for its newer periods", refused=True,
                                    held=tid in per_max and tid not in getattr(sess, "forbidden", ()))
                 time.sleep(RATE)
                 continue

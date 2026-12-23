@@ -746,7 +746,7 @@ def update(unit, since) -> Result:
                 # 400/404 on the POST (oversized or invalid query) for periods that the
                 # table's own metadata lists; existing data untouched.
                 tally.missing_unit(SOURCE, tpath, "query refused (HTTP 400 or 404) or an empty answer",
-                                   held=stored_max is not None)
+                                   held=stored_max is not None, refused=True)
                 continue
 
             meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)

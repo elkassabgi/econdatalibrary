@@ -513,7 +513,7 @@ def update(unit, since) -> Result:
                 continue
             if st in ("missing", "refused"):
                 tally.missing_unit(SOURCE, pref, "HTTP 400 or 404 for its metadata" if st == "missing"
-                                   else "query refused (HTTP 400 or 403)", held=True)
+                                   else "query refused (HTTP 400 or 403)", held=True, refused=st == "refused")
                 continue
 
             # st == "data": accumulate this table's NEW rows (dedup within the group).

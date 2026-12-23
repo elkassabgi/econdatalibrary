@@ -51,8 +51,13 @@ def here(monkeypatch, tmp_path):
 @pytest.fixture
 def ended(monkeypatch):
     """Write one name into the list of ended things, as a person does."""
-    def go(source, name):
-        monkeypatch.setitem(_ended_tables.ENDED, source, {name: ("2026-12-23", "seen by a person on the page")})
+    def go(source, *names, again=30):
+        """`again`: look again this many days from today."""
+        day = dt.date.today()
+        entry = ((day - dt.timedelta(days=60)).isoformat(), "seen by a person on the page of the publisher",
+                 (day + dt.timedelta(days=again)).isoformat())
+        _ended_tables.check({source: dict.fromkeys(names, entry)})
+        monkeypatch.setitem(_ended_tables.ENDED, source, dict.fromkeys(names, entry))
     return go
 
 
@@ -86,6 +91,24 @@ def test_an_ended_table_is_no_error_and_the_note_counts_it(ended, capsys):
     assert "csv_derive failed" in (res.error + "; csv_derive failed 3/36")[:72], "the mail shows about 72 characters"
 
 
+def test_the_list_does_not_excuse_a_refused_query(ended):
+    """The metadata came, so the table is there. Its newer periods are what we do not get."""
+    ended("src", "TAB1")
+    t = Tally()
+    t.missing_unit("src", "TAB1", "query refused", held=True, refused=True)
+    res = finalize(t, 10, None, source="src")
+    assert res.status == "partial" and "TAB1: query refused" in res.error and not t.ended_ids
+
+
+def test_an_entry_excuses_nothing_from_its_date_on(ended):
+    for again, excused in ((1, True), (0, False), (-5, False)):
+        ended("src", "TAB1", again=again)
+        t = Tally()
+        t.missing_unit("src", "TAB1", "HTTP 404", held=True)
+        assert bool(t.ended_ids) is excused, again
+        assert excused or "TAB1: HTTP 404, stored rows kept, its _ended_tables entry is old" in t.transient_ids[0]
+
+
 def test_a_whole_publisher_that_answers_404_is_still_a_stop():
     """The old guard: more than ten sub-units and every one empty or missing."""
     t = Tally()
@@ -96,8 +119,11 @@ def test_a_whole_publisher_that_answers_404_is_still_a_stop():
         finalize(t, 10, None, source="src")
 
 
-@pytest.mark.parametrize("entry", [("2026-12-23", "gone"), ("23 Dec 2026", "x" * 60), ("2999-01-01", "x" * 60), "x"])
-def test_an_ended_entry_without_a_date_or_evidence_is_refused(entry):
+@pytest.mark.parametrize("entry", [
+    ("2026-12-23", "gone", "2027-12-23"), ("23 Dec 2026", "x" * 60, "2027-12-23"),
+    ("2999-01-01", "x" * 60, "2999-06-01"), "x", ("2026-12-23", "x" * 60), ("2026-12-23", "x" * 60, "2028-12-23"),
+    ("2026-12-23", "x" * 60, "2026-12-23"), ("2026-12-23", "x" * 60, "never")])
+def test_an_ended_entry_without_dates_or_evidence_is_refused(entry):
     with pytest.raises(ValueError, match="TAB1"):
         _ended_tables.check({"src": {"TAB1": entry}})
 
@@ -203,7 +229,7 @@ def test_rba(here, monkeypatch, fault, says):
     assert set(pq.read_table(d / m.PARQUET).column("series_key").to_pylist()) == {"SA", "SB"}
 
 
-def test_ssb(here, monkeypatch):
+def test_ssb(here, monkeypatch, ended):
     from updater.strategies.fetchers import ssb as m
     d = here(m)
     _store(d / "grp_Aa.parquet", ["SSB:Aa0:x", "SSB:Aa1:x"])
@@ -217,59 +243,79 @@ def test_ssb(here, monkeypatch):
     assert "Aa0: HTTP 400 or 404 for its metadata" in res.error
     assert "Aa1: HTTP 400 or 404 for its newer periods" in res.error
     assert "Aa2" not in res.error and "Aa3" not in res.error, "nothing of them is stored"
+    ended("ssb", "Aa0", "Aa1")
+    res = m.update(UNIT, None)
+    assert "Aa1: " in res.error and "Aa0" not in res.error, "a refused query is never an ended table"
 
 
 # The PxWeb sources. Two tables are held: one has no metadata any more, one refuses the query. A third was never stored.
+# Where the source stops when every table of a whole pass is empty, a fourth (BUSY) times out, so the pass is not that.
 META = {"variables": [{"code": "C", "values": ["x"]}, {"code": "Tid", "values": ["2000", "2001"], "time": True}]}
 
 
-def _names(res, gone, refused, new):
+def _meta_of(m, refused):
+    """The faked metadata: only the refused table has some, and BUSY times out."""
+    def go(sess, where):
+        if "BUSY" in where:
+            raise m.TransientError("pretend it timed out")
+        return {"title": "t", **META} if refused in where else None
+    return go
+
+
+def _names(m, ended, store, gone, refused, new):
+    """`store`: the source's directory. The list of ended tables excuses `gone`, and never `refused`."""
+    res = m.update(UNIT, None)
     assert res.status == "partial", res.error
     assert f"{gone}: HTTP 400 or 404" in res.error, res.error
-    assert f"{refused}: " in res.error and "2/" in res.error, res.error
+    assert f"{refused}: " in res.error and res.error.count("stored rows kept") == 2, res.error
     assert new not in res.error, "nothing of it is stored"
+    ended(m.SOURCE, gone, refused)
+    for f in store.glob("_*cycle.json"):
+        f.unlink()
+    res = m.update(UNIT, None)
+    assert res.status == "partial" and f"{refused}: " in res.error and f"{gone}: " not in res.error, res.error
 
 
-def test_stat_estonia(here, monkeypatch):
+def test_stat_estonia(here, monkeypatch, ended):
     from updater.strategies.fetchers import stat_estonia as m
     d = here(m)
     paths = ["subj/GONE.PX", "subj/REFUSED.PX", "subj/NEW.PX"]
-    (d / "_catalog.json").write_text(json.dumps([{"path": p} for p in paths]), encoding="utf-8")
+    (d / "_catalog.json").write_text(json.dumps([{"path": p} for p in [*paths, "subj/BUSY.PX"]]), encoding="utf-8")
     _store(d / "subj.parquet", [m._table_prefix(p) + ":C=x" for p in paths[:2]])
     monkeypatch.setattr(m, "_ingester", lambda: types.SimpleNamespace(BASE="https://x", parse_jsonstat2=None))
-    monkeypatch.setattr(m, "_get_meta", lambda sess, url: META if "REFUSED" in url else None)
+    monkeypatch.setattr(m, "_get_meta", _meta_of(m, "REFUSED"))
     monkeypatch.setattr(m, "_plan_table", lambda ing, variables, stored_max, **kw: {
         "tcode": "Tid", "queries": [[{"q": 1}]], "dates": None, "n_new": 1, "n_boundary": 0, "n_rev": 0,
         "grain": "full", "per_period": 1, "d1": False, "tail_grain_changed": False})
     monkeypatch.setattr(m, "_post_data", lambda sess, url, body: None)
-    _names(m.update(UNIT, None), *paths)
+    _names(m, ended, d, *paths)
 
 
-def test_stat_slovenia(here, monkeypatch):
+def test_stat_slovenia(here, monkeypatch, ended):
     from updater.strategies.fetchers import stat_slovenia as m
     d = here(m)
     monkeypatch.setattr(m, "_out_dir", lambda: str(d))
     ids = ["AAA01S", "AAA02S", "AAA03S"]
-    (d / "_catalog.json").write_text(json.dumps([{"id": f"{t}.px"} for t in ids]), encoding="utf-8")
+    (d / "_catalog.json").write_text(json.dumps([{"id": f"{t}.px"} for t in [*ids, "AAABUSY"]]), encoding="utf-8")
     _store(d / "AAA.parquet", [f"SI:{t}:C=x" for t in ids[:2]])
-    monkeypatch.setattr(m, "_get_meta", lambda sess, tid: {"title": "t", **META} if "02S" in tid else None)
+    monkeypatch.setattr(m, "_get_meta", _meta_of(m, "02S"))
     monkeypatch.setattr(m, "_post_query", lambda sess, tid, body: None)
-    _names(m.update(UNIT, None), *ids)
+    _names(m, ended, d, *ids)
 
 
-def test_statfin(here, monkeypatch):
+def test_statfin(here, monkeypatch, ended):
     from updater.strategies.fetchers import statfin as m
     d = here(m)
     paths = ["aaa/11a.px", "aaa/11b.px", "aaa/11c.px"]
     _store(d / "aaa.parquet", [p.replace("/", ":") + ":C=x" for p in paths[:2]])
     monkeypatch.setattr(m, "_session", lambda: None)
-    monkeypatch.setattr(m, "_crawl_catalog", lambda sess: [{"path": p} for p in paths])
-    monkeypatch.setattr(m, "_get_meta", lambda sess, path: META if "11b" in path else None)
+    monkeypatch.setattr(m, "_crawl_catalog", lambda sess: [{"path": p} for p in [*paths, "aaa/BUSY.px"]])
+    monkeypatch.setattr(m, "_get_meta", _meta_of(m, "11b"))
     monkeypatch.setattr(m, "_post_data", lambda sess, path, body: m._NO_DATA)
-    _names(m.update(UNIT, None), *paths)
+    _names(m, ended, d, *paths)
 
 
-def test_stat_latvia(here, monkeypatch):
+def test_stat_latvia(here, monkeypatch, ended):
     from updater.strategies.fetchers import stat_latvia as m
     d = here(m)
     tables = [{"db": "OSP_PUB", "path": f"EMP/T{i}.px"} for i in (1, 2, 3)]
@@ -278,10 +324,10 @@ def test_stat_latvia(here, monkeypatch):
     _store(d / m._group_filename("OSP_PUB", "EMP/T1.px"), [p + ":C=x" for p in prefixes[:2]])
     monkeypatch.setattr(m, "_get", lambda sess, url: META if "T2.px" in url else None)
     monkeypatch.setattr(m, "_post", lambda sess, url, body: None)
-    _names(m.update(UNIT, None), *prefixes)
+    _names(m, ended, d, *prefixes)
 
 
-def test_scb(here, monkeypatch):
+def test_scb(here, monkeypatch, ended):
     from updater.strategies.fetchers import scb as m
     d = here(m)
     paths = ["AM/T1", "AM/T2", "AM/T3"]
@@ -289,7 +335,7 @@ def test_scb(here, monkeypatch):
     _store(d / "AM.parquet", [p.replace("/", ":") + ":C=x" for p in paths[:2]])
     monkeypatch.setattr(m, "_get_meta", lambda sess, url: (META, False) if url.endswith("T2/") else (None, True))
     monkeypatch.setattr(m, "_post_data", lambda sess, url, body: (None, True))
-    _names(m.update(UNIT, None), *paths)
+    _names(m, ended, d, *paths)
 
 
 @pytest.mark.parametrize("fault,says", [(None, "HTTP 400 or 404"), ({"value": []}, "0 rows")])

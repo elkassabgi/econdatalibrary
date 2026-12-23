@@ -805,7 +805,8 @@ def update(unit, since) -> Result:
                 # 400/403 for periods that the table's own metadata lists. For a table that we
                 # hold these are new periods that we did not get, so it is not "current".
                 if stored_max is not None:
-                    tally.missing_unit(SOURCE, tid_clean, "HTTP 400 or 403 for its newer periods", held=True)
+                    tally.missing_unit(SOURCE, tid_clean, "HTTP 400 or 403 for its newer periods", held=True,
+                                       refused=True)
                 else:
                     current += 1
                 continue

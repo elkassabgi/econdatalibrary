@@ -1327,7 +1327,8 @@ def update(unit, since) -> Result:
                 time.sleep(RATE)
                 continue
             if outcome == "rejected":
-                tally.missing_unit(SOURCE, tpath, "query refused (HTTP 400 or 403)", held=prefix in stored)
+                tally.missing_unit(SOURCE, tpath, "query refused (HTTP 400 or 403)", held=prefix in stored,
+                                   refused=True)
                 print(f"[{SOURCE}] {tpath}: request chunk {len(resps) + 1} of {len(plan['queries'])} "
                       f"rejected (400/403) - nothing of the table merged", flush=True)
                 if is_rev:

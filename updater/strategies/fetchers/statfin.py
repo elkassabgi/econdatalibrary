@@ -775,7 +775,7 @@ def update(unit, since) -> Result:
             if outcome in ("missing", "refused"):
                 tally.missing_unit(SOURCE, tpath, "HTTP 400 or 404, or metadata without variables"
                                    if outcome == "missing" else "query refused (HTTP 400, 403 or 404)",
-                                   held=pref in frontier)
+                                   held=pref in frontier, refused=outcome == "refused")
                 continue
 
             # outcome == 'data': rows parsed from a real 200 body (data flowed). All parsed
