@@ -17,6 +17,12 @@ Rate: the CKAN endpoint is shared and rate-limited; the ingester's proven pacing
 requests, 60s sleep on 429) is reused via its get_json, and this fetcher stays SERIAL (R40b — never
 exceed what the server tolerates; parallelism here would just draw 429s).
 
+ONE VALUE PER DATE (2026-12-23): for the packages in ingest_idb.TOTAL_ROW_PACKAGES only the national total row is
+kept. A stored file from before that rule holds the total and its parts under one key, so its first new fetch
+REPLACES the file; every later one merges as usual. The sidecar entry says which rule wrote a file: SCHEME is
+part of it, so each such resource is fetched again once. A series-date without exactly one total is written with
+its reason to _refused_totals.json, never published.
+
 HONEST-STATUS: manifest failure -> TransientError. A per-resource fetch failure -> transient_unit.
 A resource over the row cap, or one that yields no date+value pattern -> empty_unit (its vintage
 still advances; a real change moves last_modified and we re-examine). Cursors emitted (R41).
@@ -43,7 +49,11 @@ SOURCE = "idb"
 DEDUP = ("series_key", "obs_date")
 SIDECAR = "_bulk_vintages.json"     # {resource_id: last_modified}
 PKG_PAGE = 100
-MAX_PER_RUN = 40                    # bound a run; backlog drains over ticks
+# bound a run; backlog drains over ticks. The variable is for the one desktop pass that fetches all files again.
+MAX_PER_RUN = int(os.environ.get("AQUEDUCT_IDB_MAX_PER_RUN") or 40)
+SCHEME = "|national-totals-1"       # after the last_modified of a resource whose file holds only totals
+REFUSED = "_refused_totals.json"    # {resource_id: {"<series_key>": {"<date>": reason}}}
+MAX_LOST = 0.03                     # of the stored series-dates, when the first new fetch replaces the file
 
 
 def _manifest(raise_transient: bool):
@@ -86,8 +96,12 @@ def current_vintage(unit) -> str | None:
     return f"idb:{h.hexdigest()[:16]}"
 
 
-def _load_sidecar(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
+def _pairs(tbl) -> set:
+    return set(zip(tbl.column("series_key").to_pylist(), tbl.column("obs_date").to_pylist()))
+
+
+def _load_sidecar(out_dir, name=SIDECAR) -> dict:
+    raw = blob.read_bytes(os.path.join(out_dir, name))
     if not raw:
         return {}
     try:
@@ -96,8 +110,8 @@ def _load_sidecar(out_dir) -> dict:
         return {}
 
 
-def _save_sidecar(out_dir, data) -> None:
-    blob.write_bytes_atomic(os.path.join(out_dir, SIDECAR),
+def _save_sidecar(out_dir, data, name=SIDECAR) -> None:
+    blob.write_bytes_atomic(os.path.join(out_dir, name),
                             json.dumps(data, sort_keys=True).encode("utf-8"))
 
 
@@ -107,13 +121,14 @@ def update(unit, since) -> Result:
 
     resources = _manifest(raise_transient=True)
     sidecar = _load_sidecar(out_dir)
+    refused_by = _load_sidecar(out_dir, REFUSED)
 
     todo = []
     for slug, res in resources:
         rid = res.get("id", "")
         if not rid:
             continue
-        lm = str(res.get("last_modified") or "")
+        lm = str(res.get("last_modified") or "") + (SCHEME if slug in ig.TOTAL_ROW_PACKAGES else "")
         path = os.path.join(out_dir, f"{slug}__{rid[:8]}.parquet")
         if sidecar.get(rid) == lm and blob.exists(path):
             continue
@@ -163,9 +178,27 @@ def update(unit, since) -> Result:
             tally.transient_unit(f"{slug}/{rid[:8]}: 0 of {total} rows fetched")
             continue
 
+        n_rows = len(rows)
+        if slug in ig.TOTAL_ROW_PACKAGES:
+            if n_rows < total:
+                # A short read could lack a total and look like the publisher's own gap.
+                tally.transient_unit(f"{slug}/{rid[:8]}: {n_rows} of {total} rows fetched")
+                continue
+            rows, refused = ig.national_totals(rows, fields)
+            at = {}
+            for ind, ctry, year, why in refused:
+                d = ig.parse_date(year)
+                if d is not None:
+                    at.setdefault("IDB:" + ":".join(x for x in (slug, ind, ctry) if x), {})[d.isoformat()] = why
+            refused_by.pop(rid, None)
+            if at:
+                refused_by[rid] = at
+                print(f"[idb] {rid[:8]}: {len(refused)} series-date(s) in {len(at)} series have no single national "
+                      f"total and are not published", flush=True)
         keys, dates, vals = ig.rows_to_long(rows, slug, rname, fields)
         if not vals:
-            tally.empty_unit(f"{slug}/{rid[:8]}: no date+value pattern in {len(rows)} rows")
+            tally.empty_unit(f"{slug}/{rid[:8]}: no date+value pattern in {n_rows} rows"
+                             + ("" if len(rows) == n_rows else " (no national total)"))
             sidecar[rid] = lm
             continue
 
@@ -176,8 +209,23 @@ def update(unit, since) -> Result:
         })
         path = os.path.join(out_dir, f"{slug}__{rid[:8]}.parquet")
         before = blob.row_count(path) if blob.exists(path) else 0
+        mode, ratio = "merge", 0.97
+        if slug in ig.TOTAL_ROW_PACKAGES and before and not str(sidecar.get(rid) or "").endswith(SCHEME):
+            # The stored rows mix the total with its parts: replace them. The row count falls by design, so the
+            # guard counts series-dates: each stored one must be in the new file, or refused with a reason.
+            stored = _pairs(blob.read_table(path, columns=["series_key", "obs_date"]))
+            named = {(k, d) for k, ds in refused_by.get(rid, {}).items() for d in ds}
+            lost = sum(1 for k, d in stored - _pairs(tbl) if (k, d.isoformat()) not in named)
+            if lost > MAX_LOST * len(stored):
+                tally.transient_unit(f"{slug}/{rid[:8]}: {lost} of {len(stored)} stored series-dates are not in the "
+                                     f"publisher's file and have no reason; the stored file stays")
+                continue
+            if lost:
+                print(f"[idb] {rid[:8]}: {lost} of {len(stored)} stored series-dates are no longer published",
+                      flush=True)
+            mode, ratio, before = "overwrite", 0.0, 0
         try:
-            n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+            n, md = merge.merge_and_write(path, tbl, mode=mode, dedup_keys=DEDUP, min_ratio=ratio)
         except DefinitiveError as e:
             tally.transient_unit(f"{slug}/{rid[:8]}: merge guard — {str(e)[-60:]}")
             continue
@@ -192,6 +240,7 @@ def update(unit, since) -> Result:
         sidecar[rid] = lm                 # advance ONLY after a clean publish
 
     _save_sidecar(out_dir, sidecar)
+    _save_sidecar(out_dir, refused_by, REFUSED)
 
     # KEEP THE TRUE MERGE COUNT BEFORE SUBSTITUTING. `published` is rows merged this run; the
     # fallback below replaces it with the whole store so a quiet run still reports the source's
