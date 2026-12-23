@@ -35,6 +35,7 @@ from typing import Any
 import pandas as pd
 
 from ._resolve import ResolveError
+from ._timestd import tag_rows
 
 
 class HttpResolveError(ResolveError):
@@ -325,7 +326,7 @@ class HttpClient:
             out = out[out["obs_date"].notna()]
             if out.empty:
                 raise HttpResolveError(f"{series_id}: {no_dated}", status=200, error="resolver_empty")
-        return out.sort_values(["series_id", "obs_date"]).reset_index(drop=True)
+        return tag_rows(out.sort_values(["series_id", "obs_date"]).reset_index(drop=True), series_id)
 
     # ---- /v1/series/{id}.metadata.json ------------------------------------
     def fetch_metadata(self, series_id: str) -> dict:

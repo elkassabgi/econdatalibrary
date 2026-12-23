@@ -54,32 +54,41 @@ opt-in: no other call changes, and `obs_date` and `value` stay as they are.
 
 ```python
 t = econdl.time_standard(df)                  # adds period_start, period_end, frequency and the reason columns
-wide = econdl.join_periods(df)                # one row per period, one column per series
+wide = econdl.join_periods(df)                # one row per period, one column per series (source:series_id)
 ```
 
+- `period_start` and `period_end` are the first and the last day of the period, both inside it.
 - A period that is not known stays empty, and `time_reason` says why. It is never guessed.
-- `time_basis` says where the answer comes from: `declared` (the source's loader has a known rule), `user`
-  (you stated the rule) or `dates` (read from the dates of the series alone).
-- Dates alone cannot show a school year or a moving average over several years. `join_periods` therefore
-  refuses the basis `dates` unless you pass `basis=("declared", "user", "dates")`.
-- State a rule when you know it from the publisher:
+- `time_basis` says where the answer comes from:
+  - `declared`: the publisher states the frequency of this series, and the client has a reviewed rule for the place
+    of the date in the period;
+  - `user`: you stated the rule or the frequency;
+  - `inferred`: the frequency was read from the gaps between the dates. It can be wrong. For example, a quarterly
+    series with first quarters only looks annual. The client warns, and `join_periods` refuses these periods unless
+    you pass `basis=("declared", "user", "inferred")`.
+- State what you know from the publisher:
 
 ```python
 from econdl import TimeRule
-econdl.join_periods(df, rules={
-    "un_wpp": TimeRule("annual", "within"),   # stored as 1 July: use the calendar year that contains it
-    "rba": TimeRule("annual", "end"),         # stored as 30 June: the year that ends on that day
-})
+econdl.join_periods(df,
+    frequencies={"CUUR0000SA0": "M"},                         # this series is monthly
+    rules={"un_wpp": TimeRule("annual", "within"),            # stored as 1 July: the calendar year that contains it
+           "rba:FISCAL_SERIES": TimeRule("annual", "end")})   # stored as 30 June: the year that ends on that day
 ```
 
-- For a CSV that you downloaded, pass the id you asked for: `time_standard(df, catalog_id="cbs_nl:37450")`. The
-  rows of many tables carry only the key inside the table, so the client cannot see the table without it.
+- A rule for a source is used only for the series whose dates fit it. A rule for one series is stronger.
+- A frame from `bundle()`, `pull()` or `fetch()` knows the id you asked for. For a CSV that you read yourself, or
+  after your own `concat`, pass it: `time_standard(df, catalog_id="cbs_nl:37450")`. The rows of many tables carry
+  only the key inside the table, so the table cannot be seen without it.
 - A reason that starts with `no_valid_period` means that `obs_date` itself is not the time of the observation:
-  the table is known to have wrong dates, or the key holds another year, or the key holds the month. No rule turns
-  such a row into a period. Use the publisher's own table for these.
-- `future` marks a projection (the period starts after today).
+  the table is known to have wrong dates (the reason shows the date of that list), or the key holds another year, a
+  span of years, or the month. No rule turns such a row into a period. Use the publisher's own table for these.
+- `future` marks a projection (the period starts after today), and `not_ended` a period that is not complete yet.
 - The join refuses different frequencies, different calendars (a fiscal and a calendar year) and two values for
-  one period. It fills and averages nothing.
+  one period. It fills and averages nothing. It names every series that it leaves out, in a warning and in
+  `.attrs["econdl_time_dropped"]`.
+- A row holds the values of a period, not the values that were known in it. Publishers release later and revise, so
+  a test of a trading or forecasting rule on this frame looks ahead.
 
 The R client has the same functions: `edl_time_standard()` and `edl_join_periods()`.
 
@@ -127,6 +136,12 @@ Some tables have no time axis. Such a row has an empty `obs_date` (`NaT` or `Non
 - A request for a time window leaves it out: `econdl._http.HttpClient(api).fetch_series_csv(series_id, date_from=..., date_to=...)` is the one method that has a window. `bundle()`, `pull()` and `fetch()` have none.
 
 ## Changes
+
+**0.2.0**
+
+- New, opt-in: `time_standard()` adds the first and last day of the period and the frequency, and `join_periods()`
+  joins series by period. See "Match data from different sources by period". `obs_date`, `value` and the results of
+  all other functions stay as they are.
 
 **0.1.2**
 

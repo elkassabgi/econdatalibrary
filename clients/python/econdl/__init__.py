@@ -31,7 +31,7 @@ from ._proxy import is_proxied, reservable_state
 from ._resolve import ResolveError, supported_sources
 from ._timestd import TimeRule, TimeStandardError, join_periods, time_standard
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 __all__ = [
     "search",

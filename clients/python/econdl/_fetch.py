@@ -30,6 +30,7 @@ import pandas as pd
 
 from . import _catalog, _proxy, _resolve
 from ._resolve import ResolveError, _CANON
+from ._timestd import merge_tags, tag_rows
 
 
 def _as_list(v) -> list[str] | None:
@@ -206,7 +207,7 @@ def fetch(
             unresolved.append((sid, str(e)))
             continue
         if res.tidy_ok:
-            parts.append(_resolve.native_to_tidy(res, table))
+            parts.append(tag_rows(_resolve.native_to_tidy(res, table), sid))
         else:
             # relational/wide source with no canonical value column: it resolved
             # (the rows exist) but has no place in a tidy cross-section frame.
@@ -248,6 +249,7 @@ def fetch(
         if parts
         else pd.DataFrame(columns=_CANON)
     )
+    merge_tags(tidy, parts)
     tidy.attrs["econdl_matched_ids"] = list(matched)
     tidy.attrs["econdl_resolved_ids"] = resolved
     tidy.attrs["econdl_unresolved"] = [sid for sid, _ in unresolved]

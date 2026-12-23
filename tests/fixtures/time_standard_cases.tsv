@@ -1,0 +1,99 @@
+# Cases for the time columns of the Python client and of the R client. The expected answers are written by hand from the rule, not from either program.
+# dates: YYYY-MM-DD, or YYYY-MM-DD/N<unit> = N dates from there, unit y h q m w d; a month end stays a month end. ~ = missing.
+# rule: name=frequency,stamp. known: name=code. as_of is 2026-12-23. In the last seven columns "|" separates different values, in the order of the rows.
+# start, end: first period_start and last period_end. n: rows with a period. - = empty.
+case	source	series_id	catalog_id	rule	known	dates	frequency	stamp	basis	reason	start	end	n
+the publisher states annual, year end	eurostat	freq=A:geo=DE				2019-12-31/3y	annual	end	declared	-	2019-01-01	2021-12-31	3
+the publisher states annual, year start	ilostat	ilostat:X:DEU:SEX_T:::	ilostat:X_A			2018-01-01/3y	annual	start	declared	-	2018-01-01	2020-12-31	3
+the source is read from the id	-	ilostat:X_A:DEU				2018-01-01	annual	start	declared	-	2018-01-01	2018-12-31	1
+ilostat without the id of the indicator	ilostat	ilostat:X:DEU:SEX_T:::				2018-01-01/3y	annual	start	inferred	-	2018-01-01	2020-12-31	3
+one year is enough when stated	ecb	EXR.A.USD				2020-12-31	annual	end	declared	-	2020-01-01	2020-12-31	1
+five-yearly values of a stated year	ecb	EXR.A.USD				2000-12-31 2005-12-31	annual	end	declared	-	2000-01-01	2005-12-31	2
+quarterly with first quarters only	eurostat	freq=Q:geo=DE				2018-01-01/3y	quarterly	start	declared	-	2018-01-01	2020-03-31	3
+quarterly with last quarters only	imf_bop_direct	BOP:A_NFA_T.ABW.Q..X.BPM6.USD				2018-12-31/3y	quarterly	end	declared	-	2018-10-01	2020-12-31	3
+monthly with every third month	eurostat	freq=M:geo=DE				2020-01-01/5q	monthly	start	declared	-	2020-01-01	2021-01-31	5
+half-years	imf_pip_direct	PIP:A.US.S1.ABW.S.P_USD.S1				2017-06-30/4h	half-yearly	end	declared	-	2017-01-01	2018-12-31	4
+the place of the frequency is not there	imf_pip_direct	PIP:ABW				2017-06-30/4h	half-yearly	end	inferred	-	2017-01-01	2018-12-31	4
+short daily series with 31 December	ecb	EXR.D.USD.EUR.SP00.A				2019-12-30 2019-12-31 2020-01-02	daily	date	declared	-	2019-12-30	2020-01-02	3
+31 December beside other dates, not stated	oecd	DEU.X				2019-12-30 2019-12-31 2020-01-02	-	-	-	31_december_can_be_a_year_or_a_day	-	-	0
+irregular days with one 31 December	insee_bdm	001				2008-03-05 2008-07-01 2008-12-31 2009-02-03 2009-04-05 2009-11-11	-	-	-	31_december_can_be_a_year_or_a_day	-	-	0
+ISO week that starts on 31 December	eurostat	freq=W:geo=DE				2018-12-17/4w	weekly	start	declared	-	2018-12-17	2019-01-13	4
+stated week with another first day	eurostat	freq=W:geo=DE				2018-12-18/4w	weekly	-	declared	week_first_day_not_known	-	-	0
+stated week with a wrong step	eurostat	freq=W:geo=DE				2018-12-17 2018-12-25	-	-	-	frequency_conflict	-	-	0
+weeks that end on Sunday	abs	1.2.W				2025-12-07/5w	weekly	end	declared	-	2025-12-01	2026-01-04	5
+weeks of a source that is not known	nosuch	A				2025-12-01/5w	weekly	-	inferred	week_first_day_not_known	-	-	0
+a week is missing	nosuch	A				2025-01-06/4w 2025-02-17	-	-	-	mixed_frequency	-	-	0
+stated annual but 1 January	eurostat	freq=A:geo=DE				2018-01-01/3y	-	-	-	date_does_not_fit_the_declared_rule	-	-	0
+stated quarterly but month 2	eurostat	freq=Q:geo=DE				2018-02-01/3q	-	-	-	frequency_conflict	-	-	0
+stated quarterly with a year among the rows	eurostat	freq=Q:geo=DE				2018-01-01/4q 2018-12-31	-	-	-	date_does_not_fit_the_declared_rule	-	-	0
+stated start of month but month end	imf_commodity	IMF_COMMODITY:M.W00.PGOLD.IX				2018-01-31/4m	-	-	-	date_does_not_fit_the_declared_rule	-	-	0
+code that the client does not read	ecb	EXR.N.USD				2018-01-01/4m	-	-	-	frequency_code_not_read	-	-	0
+two indicators with different frequency	ilostat	ilostat:X_A:DEU	ilostat:X_M			2018-01-01/4y	-	-	-	frequency_code_not_read	-	-	0
+data set with one frequency, annual	unctad_gdptotal	0000.M4033				2019-12-31/2y	annual	end	declared	-	2019-01-01	2020-12-31	2
+data set with one frequency, monthly	unctad_ucpim	IN0001.24.M4024				2020-01-01/3m	monthly	start	declared	-	2020-01-01	2020-03-31	3
+abs quarter	abs	1.10001.10.50.Q				2020-03-31/4q	quarterly	end	declared	-	2020-01-01	2020-12-31	4
+abs year can be a financial year	abs	1.10001.10.50.A				2018-12-31/4y	-	-	-	year_can_be_a_financial_year	-	-	0
+abs year from an interval code	abs	1.10001.10.50.A				2018-07-01/4y	-	-	-	year_can_be_a_financial_year	-	-	0
+abs interval stored on its start	abs	1.10001.10.50.Q				2018-07-01/4q	-	-	-	date_does_not_fit_the_declared_rule	-	-	0
+abs financial year by a rule for the series	abs	1.10001.10.50.A		1.10001.10.50.A=annual,end		2018-06-30/3y	annual	end	user	-	2017-07-01	2020-06-30	3
+bls months, frequency read from the dates	bls	CUUR0000SA0				2019-01-01/24m	monthly	start	inferred	-	2019-01-01	2020-12-31	24
+bls months and a yearly average	bls	CUUR0000SA0				2019-01-01/12m 2019-12-31	-	-	-	31_december_can_be_a_year_or_a_day	-	-	0
+bls months and a yearly average, user states M	bls	CUUR0000SA0			CUUR0000SA0=M	2019-01-01/12m 2019-12-31	monthly|-	start|-	user|-	-|date_does_not_fit_the_declared_rule	2019-01-01	2019-12-31	12
+two years before months	oecd	DEU.X				2018-01-01 2019-01-01 2020-01-01/6m	-	-	-	mixed_frequency	-	-	0
+annual start, inferred	nosuch	A				2015-01-01/6y	annual	start	inferred	-	2015-01-01	2020-12-31	6
+annual end, inferred	nosuch	A				2015-12-31/6y	annual	end	inferred	-	2015-01-01	2020-12-31	6
+half-year start, inferred	nosuch	A				2019-01-01/8h	half-yearly	start	inferred	-	2019-01-01	2022-12-31	8
+half-year end, inferred	nosuch	A				2019-06-30/8h	half-yearly	end	inferred	-	2019-01-01	2022-12-31	8
+quarter start, inferred	nosuch	A				2019-04-01/8q	quarterly	start	inferred	-	2019-04-01	2021-03-31	8
+quarter end, inferred	nosuch	A				2019-03-31/8q	quarterly	end	inferred	-	2019-01-01	2020-12-31	8
+month end in a leap year, inferred	nosuch	A				2020-02-29/14m	monthly	end	inferred	-	2020-02-01	2021-03-31	14
+daily, inferred	nosuch	A				2024-12-02/5d 2024-12-09/5d 2024-12-16/5d	daily	date	inferred	-	2024-12-02	2024-12-20	15
+a month is missing, not stated	nosuch	A				2020-01-01/5m 2020-07-01/3m	-	-	-	mixed_frequency	-	-	0
+a year is missing, not stated	nosuch	A				2000-12-31/5y 2007-12-31/4y	annual	end	inferred	-	2000-01-01	2010-12-31	9
+years to June	nosuch	A				2015-06-30/6y	-	-	-	not_a_calendar_period	-	-	0
+middle of the year	nosuch	A				2015-07-01/6y	-	-	-	not_a_calendar_period	-	-	0
+last month of the quarter	nosuch	A				2019-03-01/8q	-	-	-	not_a_calendar_period	-	-	0
+two dates	nosuch	A				2015-12-31/2y	-	-	-	too_few_dates	-	-	0
+four irregular dates	nosuch	A				2020-01-01 2020-02-07 2020-03-05 2020-04-09	-	-	-	too_few_dates	-	-	0
+five irregular dates	nosuch	A				2020-01-01 2020-02-07 2020-03-05 2020-04-09 2020-07-01	-	-	-	irregular	-	-	0
+every five years	nosuch	A				2000-12-31 2005-12-31 2010-12-31 2015-12-31	-	-	-	step_of_60_months	-	-	0
+quarters and then months	nosuch	A				2010-01-01/8q 2012-01-01/12m	-	-	-	mixed_frequency	-	-	0
+year 1 and year 1500	nosuch	A				0001-12-31/5y	annual	end	inferred	-	0001-01-01	0005-12-31	5
+two rows on one date	nosuch	A				2020-01-01/7m 2020-07-01	-	-	-	same_date_more_than_once	-	-	0
+publisher codes are not years	ecb	EXR.A.USD				2019-12-31/2y 9998-12-31 9999-12-31	annual|-	end|-	declared|-	-|not_a_real_year	2019-01-01	2020-12-31	2
+missing and unreadable dates	ecb	EXR.A.USD				2019-12-31 ~ 2020-1-5 20200105 2020-02-30 soon 0000-12-31	annual|-	end|-	declared|-	-|no_date|unreadable_date	2019-01-01	2019-12-31	1
+school years share the label	cso	cso:X				2010-12-31/11y	annual	-	inferred	school_year_has_the_same_date	-	-	0
+months of a source with school years	cso	cso:X				2020-01-01/12m	monthly	start	inferred	-	2020-01-01	2020-12-31	12
+school years, the user states the calendar year	cso	cso:X		cso:X=annual,within		2010-12-31/3y	annual	within	user	-	2010-01-01	2012-12-31	3
+rule of the user for a fiscal year	rba	F		rba=A,end		2015-06-30/6y	annual	end	user	-	2014-07-01	2020-06-30	6
+rule for a source does not touch monthly series	rba	M		rba=A,end		2015-01-31/12m	-	-	-	source_rule_does_not_fit_the_dates	-	-	0
+rule for a source needs three dates	rba	F		rba=A,end		2015-06-30/2y	-	-	-	source_rule_does_not_fit_the_dates	-	-	0
+rule for a source and finer dates in the period	rba	F		rba=A,within		2015-01-01/12m	-	-	-	source_rule_does_not_fit_the_dates	-	-	0
+rule for a source that is too fine	rba	F		rba=Q,start		2015-01-01/5y	-	-	-	source_rule_does_not_fit_the_dates	-	-	0
+rule for a source does not touch double dates	rba	F		rba=A,end		2015-06-30/6y 2016-06-30	-	-	-	same_date_more_than_once	-	-	0
+rule for the series wins from the source rule	rba	F		rba=A,start rba:F=A,within		2015-07-01/2y	annual	within	user	-	2015-01-01	2016-12-31	2
+rule for the series that gives one year twice	x	X		X=annual,within		2020-03-01 2020-09-01	-	-	-	stated_rule_gives_periods_that_overlap	-	-	0
+rule for the series that does not fit	x	X		X=annual,start		2015-06-30/6y	-	-	-	date_does_not_fit_the_stated_rule	-	-	0
+rule against the frequency of the publisher	ecb	EXR.M.USD		EXR.M.USD=annual,start		2015-01-01/3y	-	-	-	frequency_conflict	-	-	0
+the user states the frequency	x	X			X=Q	2020-04-01	quarterly	start	user	-	2020-04-01	2020-06-30	1
+the user states another frequency than the publisher	ecb	EXR.M.USD			EXR.M.USD=Q	2020-04-01	-	-	-	frequency_conflict	-	-	0
+the user states a frequency that does not fit	x	X			X=Q	2020-01-01/12m	-	-	-	not_a_calendar_period	-	-	0
+average over five years, also with a rule	unctad_gdptotal	X|SPAN=5Y		unctad_gdptotal=annual,end X|SPAN=5Y=annual,end		2010-12-31/5y	-	-	-	no_valid_period_several_years_or_part_of_a_year	-	-	0
+cbs period over three years	cbs_nl	a:period_span=G3:v	cbs_nl:00000ned	a:period_span=G3:v=annual,within		2010-12-31/5y	-	-	-	no_valid_period_several_years_or_part_of_a_year	-	-	0
+cbs period without a date	cbs_nl	a:period_undated=X000:v	cbs_nl:00000ned	a:period_undated=X000:v=annual,within		2010-12-31/5y	-	-	-	no_valid_period_publisher_gives_no_date	-	-	0
+cbs table on the list	cbs_nl	Geslacht=1:c	cbs_nl:85071NED	Geslacht=1:c=annual,within		1990-07-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
+cbs table on the list, part of a year on 31 December	cbs_nl	Geslacht=1:c	cbs_nl:07223ENG			1990-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
+cbs table with wrong annual codes too	cbs_nl	Geslacht=1:c	cbs_nl:81574NED			1990-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
+cbs table with some wrong rows	cbs_nl	Geslacht=1:c	cbs_nl:70895ned			1995-12-31/3y 1998-07-31	annual|-	end|-	inferred|-	-|no_valid_period_known_wrong_date (list of 2026-12-23)	1995-01-01	1997-12-31	3
+cbs table without a fault	cbs_nl	Geslacht=1:c	cbs_nl:00000ned			1990-12-31/5y	annual	end	inferred	-	1990-01-01	1994-12-31	5
+cbs row without its table, also with a rule	cbs_nl	Geslacht=1:c		cbs_nl=annual,end		1990-12-31/5y	-	-	-	no_valid_period_table_not_named	-	-	0
+cbs id of a table as the key	-	cbs_nl:00000ned:k=1:c				1990-12-31/5y	annual	end	inferred	-	1990-01-01	1994-12-31	5
+the source column is empty and the id tells it	-	Geslacht=1:c	cbs_nl:85071NED			1990-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
+hagstofa table on the list	hagstofa	ICE:Ibuar:MAN02007.px:Kyn=0				2000-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
+hagstofa table on the list, no source	-	ICE:Ibuar:MAN02007.px:Kyn=0				2000-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
+scb table on the list	scb	AA:AA0003:AA0003B:MotFlyktLanBAS:Kon=1				2000-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
+another year in the key	x	T:Ár=1998:Kyn=0		x=annual,end		2100-12-31	-	-	-	no_valid_period_other_year_in_the_key	-	-	0
+the same year in the key	x	T:Ár=1998:Kyn=0			T:Ár=1998:Kyn=0=A	1998-12-31	annual	end	user	-	1998-01-01	1998-12-31	1
+the month in the key	x	T:Mánuður=3:Kyn=0				2000-12-31/5y	-	-	-	no_valid_period_part_of_the_year_in_the_key	-	-	0
+the month in the key and monthly dates	x	T:MONTH=3				2020-01-01/12m	monthly	start	inferred	-	2020-01-01	2020-12-31	12
+projections stay	imf_world_direct	WORLD:G001.A.X				2025-12-31/4y	annual	end	declared	-	2025-01-01	2028-12-31	4

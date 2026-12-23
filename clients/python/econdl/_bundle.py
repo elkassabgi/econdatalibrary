@@ -29,6 +29,7 @@ import pyarrow.parquet as pq
 
 from . import _catalog, _proxy, _resolve
 from ._resolve import ResolveError
+from ._timestd import merge_tags, tag_rows
 
 SCHEMA_VERSION = "1.0"
 _PROFILE = "tabular-data-package"
@@ -287,7 +288,7 @@ def bundle(
                 by_source.setdefault(res.source, []).append(table)
                 source_meta[res.source] = {"key_col": res.key_col, "tidy_ok": res.tidy_ok}
                 if res.tidy_ok:
-                    tidy_parts.append(_resolve.native_to_tidy(res, table))
+                    tidy_parts.append(tag_rows(_resolve.native_to_tidy(res, table), sid))
                 else:
                     native_only_ids.append(sid)  # shipped native-verbatim, not in the tidy frame
                 resolved_ids.append(sid)
@@ -303,6 +304,7 @@ def bundle(
         .reset_index(drop=True)
         if tidy_parts else pd.DataFrame(columns=_resolve._CANON)
     )
+    merge_tags(tidy, tidy_parts)
     if native_only_ids:
         tidy.attrs["econdl_native_only"] = sorted(native_only_ids)
         warnings.warn(
@@ -603,10 +605,12 @@ def pull(
             if not r.get("econdl:tidy", True):
                 continue
             table = pq.read_table(path)
-            parts.append(_native_table_to_tidy(r["name"], table, r.get("econdl:key_col")))
+            parts.append(tag_rows(_native_table_to_tidy(r["name"], table, r.get("econdl:key_col")),
+                                  r.get("econdl:series_ids", [])))
         tidy = (pd.concat(parts, ignore_index=True) if parts
                 else pd.DataFrame(columns=_resolve._CANON))
         tidy = tidy.sort_values(["source", "series_id", "obs_date"]).reset_index(drop=True)
+        merge_tags(tidy, parts)
         _warn_proxied()
         if proxied:
             tidy.attrs["econdl_proxied"] = proxied
@@ -643,7 +647,7 @@ def pull(
                 res = _resolve.resolve(sid, root=data_root)
                 table = _resolve.read_native(res)
                 if res.tidy_ok:
-                    parts.append(_resolve.native_to_tidy(res, table))
+                    parts.append(tag_rows(_resolve.native_to_tidy(res, table), sid))
                 else:
                     native_only.append(sid)  # refreshed + verified, but not tidy-able
             satisfied.append(sid)
@@ -671,6 +675,7 @@ def pull(
     tidy = (pd.concat(parts, ignore_index=True) if parts
             else pd.DataFrame(columns=_resolve._CANON))
     tidy = tidy.sort_values(["source", "series_id", "obs_date"]).reset_index(drop=True)
+    merge_tags(tidy, parts)
     tidy.attrs["econdl_satisfied"] = satisfied
     tidy.attrs["econdl_missing"] = [m[0] for m in missing]
     tidy.attrs["econdl_native_only"] = native_only

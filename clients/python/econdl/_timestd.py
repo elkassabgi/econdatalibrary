@@ -7,11 +7,12 @@ row. :func:`time_standard` adds the first and last day of the period; :func:`joi
 A period that is not known stays empty and ``time_reason`` says why. The answer is per SERIES, never per source.
 ``time_basis`` says where it comes from:
 
-``declared``  the source's loader was read and its rule is in ``_timerules``, or the caller gave the frequency
-``user``      the caller stated the rule
-``dates``     read from the dates of the series alone. Dates cannot show every fact (a school year and a
-              moving three-year average can have the same dates as a calendar year), so
-              :func:`join_periods` does not use this basis unless the caller asks for it.
+``declared``  the publisher states the frequency of this series (in its key, or for the whole data set) and the
+              place of the date in the period is in the reviewed table ``_timerules``; the dates fit both
+``user``      the caller stated the rule or the frequency
+``inferred``  the frequency was read from the gaps between the dates. Dates cannot show every fact (a quarterly
+              series with first quarters only looks annual; a school year and a moving three-year average can have
+              the dates of a calendar year), so :func:`join_periods` refuses this basis unless the caller asks for it.
 
 A reason that starts with ``no_valid_period`` is stronger than "not known": the stored date itself is wrong, or it
 is only a part of the time of the observation. No rule of the caller turns it into a period.
@@ -24,14 +25,18 @@ import re
 import warnings
 from calendar import monthrange
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Iterable, Mapping
 
 import pandas as pd
 
-from ._timerules import (DECLARED, END, KEY_MONTH, KEY_QUARTER, KEY_YEAR, SHARED_YEAR_END, START, WRONG_DATES,
+from ._timerules import (DECLARED, END, FINANCIAL_YEARS, ID_FREQUENCY, KEY_FREQUENCY, KEY_MONTH, KEY_QUARTER,
+                         KEY_YEAR, SHARED_YEAR_END, SOURCE_FREQUENCY, START, WRONG_DATES, WRONG_DATES_AS_OF,
                          YEAR_END_SUB_START)
 
-TIME_COLUMNS = ["period_start", "period_end", "frequency", "time_stamp", "time_basis", "time_reason", "future"]
+TIME_COLUMNS = ["period_start", "period_end", "frequency", "time_stamp", "time_basis", "time_reason", "future",
+                "not_ended"]
+BASES = ("declared", "user", "inferred")
 
 MONTHS = {"monthly": 1, "quarterly": 3, "half-yearly": 6, "annual": 12}
 _BY_MONTHS = {v: k for k, v in MONTHS.items()}
@@ -42,6 +47,9 @@ _ALIASES = {"D": "daily", "B": "daily", "W": "weekly", "M": "monthly", "Q": "qua
 _MAX_YEAR = 2200
 _DAY = dt.timedelta(days=1)
 _SOURCES = frozenset(DECLARED) | frozenset(WRONG_DATES)
+_WRONG = {s: {name.lower(): rows for name, rows in t.items()} for s, t in WRONG_DATES.items()}
+_WRONG_ANY = {name: rows for t in _WRONG.values() for name, rows in t.items()}
+_KNOWN_WRONG = f"no_valid_period_known_wrong_date (list of {WRONG_DATES_AS_OF})"
 
 
 class TimeStandardError(ValueError):
@@ -81,6 +89,10 @@ def _add_months(d: dt.date, n: int) -> dt.date:
     return dt.date(m // 12, m % 12 + 1, 1)
 
 
+def _is_month_end(d: dt.date) -> bool:
+    return d.day == monthrange(d.year, d.month)[1]
+
+
 def _span(d: dt.date, freq: str, stamp: str) -> tuple[dt.date, dt.date] | None:
     """(first day, last day) of the period, or None when the label does not fit the stamp."""
     if freq == "daily":
@@ -96,28 +108,76 @@ def _span(d: dt.date, freq: str, stamp: str) -> tuple[dt.date, dt.date] | None:
             return None
         first = d
     else:
-        if d.day != monthrange(d.year, d.month)[1]:
+        if not _is_month_end(d):
             return None
         first = _add_months(d.replace(day=1), 1 - u)
     return first, _add_months(first, u) - _DAY
 
 
-# --- stored dates that are wrong ---------------------------------------------------------------------------
+# --- the catalogue id of a downloaded row ------------------------------------------------------------------
+
+_TAG = "econdl_row_tables"
+_TAGGED = ("cbs_nl", "ilostat")             # their rows do not name the table / do not state the frequency
+
+
+class _RowTables(dict):
+    """{series_id of a row: the catalogue ids it was downloaded under}. pandas deep-copies ``attrs`` in every
+    operation; this map never changes after it is made, so a copy is the map itself."""
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+def tag_rows(part: pd.DataFrame, catalog_ids) -> pd.DataFrame:
+    """Keep the catalogue id(s) that a downloaded part was asked for, where the rows alone do not say enough."""
+    ids = tuple(s for s in ([catalog_ids] if isinstance(catalog_ids, str) else catalog_ids)
+                if s.split(":", 1)[0] in _TAGGED)
+    if ids:
+        part.attrs[_TAG] = _RowTables(dict.fromkeys(part["series_id"].unique(), ids))
+    return part
+
+
+def merge_tags(tidy: pd.DataFrame, parts: Iterable[pd.DataFrame]) -> pd.DataFrame:
+    """Put the tags of the parts on the frame made of them (pandas drops them when the parts differ)."""
+    seen: dict = {}
+    for p in parts:
+        for row, ids in p.attrs.get(_TAG, {}).items():
+            seen[row] = tuple(dict.fromkeys(seen.get(row, ()) + ids))
+    tidy.attrs.pop(_TAG, None)
+    if seen:
+        tidy.attrs[_TAG] = _RowTables(seen)
+    return tidy
+
+
+# --- what the key says -------------------------------------------------------------------------------------
 
 _CBS_TABLE = re.compile(r"\d{4,5}[A-Za-z]*(:|$)")
 _YEAR_VALUE = re.compile(r"(\d{4})([MQKHW\-]?\d{1,2})?", re.I)
+_ID_SUFFIX = re.compile(r"_([A-Z])$")
 
 
-def _known_wrong(source: str | None, series_id: str, catalog_id: str | None) -> str:
-    """"all", "07-31", "table?" (a row of 31 July is not safe: the table is not named) or ""."""
-    path = f":{series_id}:{catalog_id or ''}:"
-    lists = [WRONG_DATES[source]] if source in WRONG_DATES else [] if source else list(WRONG_DATES.values())
-    for tables in lists:
-        for name, rows in tables.items():
-            if f":{name}:" in path:
-                return rows
-    key = series_id[len("cbs_nl:"):] if series_id.startswith("cbs_nl:") else series_id
-    if source == "cbs_nl" and not catalog_id and not _CBS_TABLE.match(key):
+@lru_cache(maxsize=64)
+def _id_pieces(catalog_ids: tuple) -> frozenset:
+    return frozenset(p for c in catalog_ids for p in c.lower().split(":"))
+
+
+@lru_cache(maxsize=64)
+def _id_codes(source: str, ids: tuple) -> frozenset:
+    """The frequency letter at the end of the indicator: ilostat:CPI_NCYR_COI_RT_M#x -> M."""
+    stems = (c.removeprefix(f"{source}:").split(":", 1)[0].split("#", 1)[0] for c in ids)
+    return frozenset(m.group(1) for m in map(_ID_SUFFIX.search, stems) if m)
+
+
+def _known_wrong(source: str | None, series_id: str, catalog_ids: tuple) -> str:
+    """"all", "07-31", "table?" (the table is not named, so no date is safe) or "".
+
+    Two tables can use one row id (a Dutch table and its English twin). Then the worst answer holds for both."""
+    names = _WRONG.get(source, {}) if source else _WRONG_ANY
+    if names:
+        found = {names[p] for p in _id_pieces(catalog_ids).union(series_id.lower().split(":")) if p in names}
+        if found:
+            return "all" if "all" in found else "07-31"
+    if source == "cbs_nl" and not catalog_ids and not _CBS_TABLE.match(series_id.removeprefix("cbs_nl:")):
         return "table?"
     return ""
 
@@ -142,7 +202,38 @@ def _key_axes(series_id: str) -> tuple[set[int], str]:
     return years, part
 
 
+def _stated(source: str | None, series_id: str, catalog_ids: tuple) -> str | None:
+    """The frequency that the publisher states for this series: a word, "?" when it cannot be used, or None."""
+    if source in SOURCE_FREQUENCY:
+        return SOURCE_FREQUENCY[source]
+    codes = set()
+    if source in ID_FREQUENCY:
+        codes = _id_codes(source, (series_id,)) | _id_codes(source, catalog_ids)
+    elif source in KEY_FREQUENCY:
+        place = KEY_FREQUENCY[source]
+        text = series_id.removeprefix(f"{source}:")
+        if place == "freq":
+            codes = {p[5:].strip().upper() for p in text.split(":") if p[:5].lower() == "freq="}
+        else:
+            parts = re.split(r"[:.]", text)
+            if -len(parts) <= place < len(parts) and re.fullmatch("[A-Z]", parts[place]):
+                codes = {parts[place]}
+    if not codes:
+        return None
+    words = {_ALIASES.get(c, "?") for c in codes}
+    return words.pop() if len(words) == 1 else "?"
+
+
 # --- one series --------------------------------------------------------------------------------------------
+
+def _month_index(dates: list[dt.date]) -> list[int]:
+    return [d.year * 12 + d.month - 1 for d in dates]
+
+
+def _looks_daily(gaps: list[int]) -> bool:
+    n = len(gaps)
+    return n >= 5 and sorted(gaps)[n // 2] == 1 and sum(g <= 5 for g in gaps) >= 0.9 * n
+
 
 def _has_run(gaps: list[int], unit: int) -> bool:
     """Three or more equal gaps in a row that are longer than the unit: part of the series is coarser."""
@@ -155,123 +246,168 @@ def _has_run(gaps: list[int], unit: int) -> bool:
     return False
 
 
-def _months_shape(dates: list[dt.date], stamp: str, known: str | None):
-    """Frequency of labels that are all month starts, or all month ends -> (frequency, reason)."""
-    idx = [d.year * 12 + d.month - 1 for d in dates]
-    # Work with the FIRST month of the period, so that starts and ends use the same positions.
-    if known:
-        u = MONTHS[known]
-    else:
-        if len(idx) < 3:
-            return None, "too_few_dates"
-        gaps = [b - a for a, b in zip(idx, idx[1:])]
-        u = min(gaps)
-        if u not in _BY_MONTHS:
-            return None, f"step_of_{u}_months"
-        if gaps.count(u) < (2 if u == 12 else 3):
-            return None, "too_few_dates"
-        if _has_run(gaps, u):
-            return None, "mixed_frequency"
-    if any((i - idx[0]) % u for i in idx):
-        return None, "frequency_conflict" if known else "irregular"
-    first = idx[0] if stamp == "start" else idx[0] + 1 - u
-    if first % u:
-        # A year from July or to June, a quarter from March: a fiscal period, a survey month or a mid-point.
-        return None, "not_a_calendar_period"
-    return _BY_MONTHS[u], ""
+def _week_stamp(dates: list[dt.date], family: str | None) -> str | None:
+    if family in (YEAR_END_SUB_START, START, SHARED_YEAR_END) and dates[0].weekday() == 0:
+        return "start"
+    if family == END and dates[0].weekday() == 6:
+        return "end"
+    return None
 
 
-def _classify(dates: list[dt.date], family: str | None, known: str | None) -> dict:
-    """dates: sorted, distinct -> {date: (frequency, stamp, basis, reason)}."""
+def _check(dates: list[dt.date], family: str | None, freq: str, basis: str) -> dict:
+    """The frequency is stated. Every date must fit it, or the series gets no period."""
     def all_of(freq, stamp, basis, reason, ds=dates):
         return {d: (freq, stamp, basis, reason) for d in ds}
 
-    basis = "declared" if known or family else "dates"
-    gaps = [(b - a).days for a, b in zip(dates, dates[1:])]
-    n = len(gaps)
-
-    # Days and weeks first: a daily series also holds month starts and 31 December.
-    if known == "daily" or (not known and n >= 5 and sorted(gaps)[n // 2] == 1
-                            and sum(g <= 5 for g in gaps) >= 0.9 * n):
-        if not known and _has_run([7 if g >= 7 else 1 for g in gaps], 1):
-            return all_of(None, None, None, "mixed_frequency")
-        return all_of("daily", "date", basis if known else "dates", "")
-    if known == "weekly" or (not known and n >= 3 and min(gaps) == 7 and all(g % 7 == 0 for g in gaps)
-                             and gaps.count(7) >= 3):
-        if any(g % 7 for g in gaps):
+    if freq == "daily":
+        return all_of("daily", "date", basis, "")
+    if freq == "weekly":
+        if any((b - a).days % 7 for a, b in zip(dates, dates[1:])):
             return all_of(None, None, None, "frequency_conflict")
-        day = dates[0].weekday()
-        if family in (YEAR_END_SUB_START, START, SHARED_YEAR_END) and day == 0:
-            return all_of("weekly", "start", "declared", "")
-        if family == END and day == 6:
-            return all_of("weekly", "end", "declared", "")
-        return all_of("weekly", None, basis if known else "dates", "week_first_day_not_known")
-
+        stamp = _week_stamp(dates, family)
+        return all_of("weekly", stamp, basis, "" if stamp else "week_first_day_not_known")
     out: dict = {}
-    rest = dates
-    # Under these loaders 31 December can only be a year, also when the series holds months too.
     if family in (YEAR_END_SUB_START, SHARED_YEAR_END):
-        years = [d for d in dates if (d.month, d.day) == (12, 31)]
-        rest = [d for d in dates if (d.month, d.day) != (12, 31)]
-        if years and known not in (None, "annual"):
-            return all_of(None, None, None, "frequency_conflict")
-        if family == SHARED_YEAR_END:
-            out.update(all_of("annual", None, "declared", "school_year_has_the_same_date", years))
-        elif len(years) >= 2 and min(b.year - a.year for a, b in zip(years, years[1:])) > 1:
-            out.update(all_of("annual", None, "declared", "years_with_gaps", years))
-        else:
-            out.update(all_of("annual", "end", "declared", "", years))
-        if not rest:
-            return out
-
-    def put(freq, stamp, reason):
-        out.update(all_of(freq, stamp, basis if freq else None, reason, rest))
-        return out
-
-    if all(d.day == 1 for d in rest):
+        year_end = [d for d in dates if (d.month, d.day) == (12, 31)]
+        if freq == "annual":
+            if len(year_end) != len(dates):
+                return all_of(None, None, None, "date_does_not_fit_the_declared_rule")
+            if family == SHARED_YEAR_END:
+                return all_of("annual", None, basis, "school_year_has_the_same_date")
+            return all_of("annual", "end", basis, "")
+        if year_end and basis == "user":
+            # The caller stated months; a yearly average in the same series (bls) is not one of them.
+            out = all_of(None, None, None, "date_does_not_fit_the_declared_rule", year_end)
+            dates = [d for d in dates if d not in out]
+            if not dates:
+                return out
         stamp = "start"
-    elif all(d.day == monthrange(d.year, d.month)[1] for d in rest):
+    elif family:
+        stamp = "start" if family == START else "end"
+    elif all(d.day == 1 for d in dates):
+        stamp = "start"
+    elif all(map(_is_month_end, dates)):
         stamp = "end"
     else:
-        return put(None, None, "frequency_conflict" if known else "too_few_dates" if n < 5 else "irregular")
-    if (family == END and stamp == "start") or (family in (START, YEAR_END_SUB_START, SHARED_YEAR_END)
-                                                and stamp == "end"):
-        return put(None, None, "date_does_not_fit_the_declared_rule")
-    if known == "annual" and family in (YEAR_END_SUB_START, SHARED_YEAR_END):
-        return put(None, None, "date_does_not_fit_the_declared_rule")
-    freq, reason = _months_shape(rest, stamp, known)
-    if freq == "annual" and family in (YEAR_END_SUB_START, SHARED_YEAR_END):
-        return put(None, None, "date_does_not_fit_the_declared_rule")   # 1 January is never a year here
-    return put(freq, stamp if freq else None, reason)
+        return all_of(None, None, None, "frequency_conflict")
+    if not all(d.day == 1 if stamp == "start" else _is_month_end(d) for d in dates):
+        reason = "date_does_not_fit_the_declared_rule"
+    elif any((i if stamp == "start" else i + 1) % MONTHS[freq] for i in _month_index(dates)):
+        reason = "frequency_conflict" if family else "not_a_calendar_period"
+    else:
+        reason = ""
+    out.update(all_of(None, None, None, reason, dates) if reason else all_of(freq, stamp, basis, "", dates))
+    return out
+
+
+def _infer(dates: list[dt.date], family: str | None) -> dict:
+    """The frequency is not stated: read it from the gaps. The basis is "inferred", and a doubt gives no period."""
+    def all_of(freq, stamp, reason):
+        return {d: (freq, stamp, "inferred" if freq else None, reason) for d in dates}
+
+    gaps = [(b - a).days for a, b in zip(dates, dates[1:])]
+    if _looks_daily(gaps):
+        if _has_run([7 if g >= 7 else 1 for g in gaps], 1):
+            return all_of(None, None, "mixed_frequency")
+        return all_of("daily", "date", "")
+    if gaps.count(7) >= 3 and all(g % 7 == 0 for g in gaps):
+        if any(g != 7 for g in gaps):
+            return all_of(None, None, "mixed_frequency")
+        stamp = _week_stamp(dates, family)
+        return all_of("weekly", stamp, "" if stamp else "week_first_day_not_known")
+
+    year_end = sum((d.month, d.day) == (12, 31) for d in dates)
+    ends_year = family in (YEAR_END_SUB_START, SHARED_YEAR_END)
+    if ends_year and year_end:
+        # With other dates beside it, 31 December can be a year, a day or the Monday of a week.
+        if year_end != len(dates):
+            return all_of(None, None, "31_december_can_be_a_year_or_a_day")
+        if family == SHARED_YEAR_END:
+            return all_of("annual", None, "school_year_has_the_same_date")
+    if all(d.day == 1 for d in dates):
+        stamp = "start"
+    elif all(map(_is_month_end, dates)):
+        stamp = "end"
+    else:
+        return all_of(None, None, "too_few_dates" if len(dates) < 5 else "irregular")
+    if (family == END and stamp == "start") or (family == START and stamp == "end") or (
+            ends_year and stamp == "end" and not year_end):
+        return all_of(None, None, "date_does_not_fit_the_declared_rule")
+    idx = _month_index(dates)
+    if len(idx) < 3:
+        return all_of(None, None, "too_few_dates")
+    gaps = [b - a for a, b in zip(idx, idx[1:])]
+    u = min(gaps)
+    if u not in _BY_MONTHS:
+        return all_of(None, None, f"step_of_{u}_months")
+    if gaps.count(u) < (2 if u == 12 else 3):
+        return all_of(None, None, "too_few_dates")
+    if _has_run(gaps, u) or (u < 12 and any(g != u for g in gaps)):
+        return all_of(None, None, "mixed_frequency")
+    if any(g % u for g in gaps):
+        return all_of(None, None, "irregular")
+    if (idx[0] if stamp == "start" else idx[0] + 1) % u:
+        # A year from July or to June, a quarter from March: a fiscal period, a survey month or a mid-point.
+        return all_of(None, None, "not_a_calendar_period")
+    if ends_year and u == 12 and stamp == "start":
+        return all_of(None, None, "date_does_not_fit_the_declared_rule")
+    return all_of(_BY_MONTHS[u], stamp, "")
+
+
+def _source_rule_fits(dates: list[dt.date], rule: TimeRule) -> bool:
+    """A rule for a whole source must agree with the gaps of each series: the smallest step is one period."""
+    if rule.frequency == "daily":
+        return _looks_daily([(b - a).days for a, b in zip(dates, dates[1:])])
+    if rule.frequency == "weekly":
+        unit = 7
+        at = [d.toordinal() - (d.weekday() if rule.stamp == "within" else 0) for d in dates]
+    else:
+        unit = MONTHS[rule.frequency]
+        at = [i // unit * unit if rule.stamp == "within" else i for i in _month_index(dates)]
+    gaps = [b - a for a, b in zip(at, at[1:])]
+    return gaps.count(unit) >= 2 and all(g and g % unit == 0 for g in gaps)
+
+
+_DATE_TEXT = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})([T ].*)?", re.S)
+
+
+def _is_missing(v) -> bool:
+    return v is None or v is pd.NaT or v is pd.NA or (isinstance(v, float) and math.isnan(v))
 
 
 def _to_date(v):
     """A date, None (missing) or False (unreadable). Never through a nanosecond timestamp: year 1 occurs."""
-    if v is None or v is pd.NaT or (isinstance(v, float) and math.isnan(v)):
+    if _is_missing(v):
         return None
     if isinstance(v, dt.datetime):
         return v.date()
     if isinstance(v, dt.date):
         return v
+    m = _DATE_TEXT.fullmatch(str(v))
     try:
-        return dt.date.fromisoformat(str(v)[:10])
+        return dt.date.fromisoformat(m.group(1)) if m else False
     except ValueError:
         return False
 
 
-def _series(raw: list, source: str | None, series_id: str, rule: TimeRule | None, known: str | None,
-            as_of: dt.date, catalog_id: str | None = None) -> list[tuple]:
+def _series(raw: list, source: str | None, series_id: str, rule: TimeRule | None, own_rule: bool,
+            known: str | None, as_of: dt.date, catalog_ids: tuple = ()) -> list[tuple]:
+    """``own_rule``: the caller stated the rule for this series, not for its source or its table."""
     ds = [_to_date(v) for v in raw]
-    wrong = _known_wrong(source, series_id, catalog_id)
+    wrong = _known_wrong(source, series_id, catalog_ids)
     key_years, key_part = _key_axes(series_id)
+    key = f":{series_id}"
 
     def bad(d: dt.date) -> str:
         """Why the stored date is not a period. It comes before every rule, also a rule of the caller."""
-        july = (d.month, d.day) == (7, 31)
-        if wrong == "all" or (wrong == "07-31" and july):
-            return "no_valid_period_known_wrong_date"
-        if wrong == "table?" and july:
+        if wrong == "all" or (wrong == "07-31" and (d.month, d.day) == (7, 31)):
+            return _KNOWN_WRONG
+        if wrong == "table?":
             return "no_valid_period_table_not_named"
+        if ":period_undated=" in key:
+            return "no_valid_period_publisher_gives_no_date"
+        if "|SPAN=" in key or ":period_span=" in key:
+            return "no_valid_period_several_years_or_part_of_a_year"
         if key_years and d.year not in key_years:
             return "no_valid_period_other_year_in_the_key"
         return ""
@@ -279,28 +415,46 @@ def _series(raw: list, source: str | None, series_id: str, rule: TimeRule | None
     why = {d: bad(d) for d in set(ds) if d}
     ok = [d for d in ds if d and d.year < _MAX_YEAR and not why[d]]
     uniq = sorted(set(ok))
-    family = DECLARED.get(source or "")
-    if rule:
+    stated = _stated(source, series_id, catalog_ids)
+
+    def none(reason):
+        return {d: (None, None, None, reason) for d in uniq}
+
+    said = rule.frequency if rule else known
+    if stated == "?":
+        table = none("frequency_code_not_read")
+    elif stated and said and stated != said:
+        table = none("frequency_conflict")
+    elif rule:
         table = {d: (rule.frequency, rule.stamp, "user", "") for d in uniq}
+        if not own_rule and len(uniq) != len(ok):
+            table = none("same_date_more_than_once")
+        elif not own_rule and not stated and not _source_rule_fits(uniq, rule):
+            table = none("source_rule_does_not_fit_the_dates")
+        else:
+            spans = [_span(d, rule.frequency, rule.stamp) for d in uniq]
+            if None not in spans and any(b[0] <= a[1] for a, b in zip(spans, spans[1:])):
+                table = none("stated_rule_gives_periods_that_overlap")
     elif len(uniq) != len(ok):
-        table = {d: (None, None, None, "same_date_more_than_once") for d in uniq}
-    elif "|SPAN=" in series_id:
-        table = {d: (None, None, None, "average_over_several_years") for d in uniq}
+        table = none("same_date_more_than_once")
+    elif stated == "annual" and source in FINANCIAL_YEARS:
+        table = none("year_can_be_a_financial_year")
+    elif not uniq:
+        table = {}
+    elif stated or known:
+        table = _check(uniq, DECLARED.get(source), stated or known, "declared" if stated else "user")
     else:
-        table = _classify(uniq, family, known)
+        table = _infer(uniq, DECLARED.get(source))
+
+    longer = {"month": ("quarterly", "half-yearly", "annual"), "quarter": ("half-yearly", "annual")}
     out = []
     for d in ds:
-        if not d:
-            out.append((None, None, None, None, None, "no_date" if d is None else "unreadable_date", None))
-            continue
-        if d.year >= _MAX_YEAR:
-            out.append((None, None, None, None, None, "not_a_real_year", None))
-            continue
-        if why[d]:
-            out.append((None, None, None, None, None, why[d], None))
+        reason = ("no_date" if d is None else "unreadable_date" if d is False else
+                  "not_a_real_year" if d.year >= _MAX_YEAR else why[d])
+        if reason:
+            out.append((None, None, None, None, None, reason, None, None))
             continue
         freq, stamp, basis, reason = table[d]
-        longer = {"month": ("quarterly", "half-yearly", "annual"), "quarter": ("half-yearly", "annual")}
         if freq in longer.get(key_part, ()):
             freq = stamp = basis = None
             reason = "no_valid_period_part_of_the_year_in_the_key"
@@ -311,11 +465,39 @@ def _series(raw: list, source: str | None, series_id: str, rule: TimeRule | None
                 freq = stamp = basis = None
                 reason = "date_does_not_fit_the_stated_rule"
         first, last = span or (None, None)
-        out.append((first, last, freq, stamp, basis, reason, (first or d) > as_of))
+        out.append((first, last, freq, stamp, basis, reason, (first or d) > as_of, last >= as_of if last else None))
     return out
 
 
 # --- public ------------------------------------------------------------------------------------------------
+
+def _group(tidy: pd.DataFrame, catalog_id) -> dict:
+    """{name: (source, series_id, catalogue ids, row numbers)}. The same inner key in two sources is two series."""
+    ids = tidy["series_id"].tolist()
+    src = tidy["source"].tolist() if "source" in tidy.columns else [None] * len(ids)
+    tags = tidy.attrs.get(_TAG, {})
+    rows: dict = {}
+    for i, (sid, s) in enumerate(zip(ids, src)):
+        rows.setdefault((None if _is_missing(s) or not str(s).strip() else str(s).strip(), sid), []).append(i)
+    out: dict = {}
+    for (source, sid), ix in rows.items():
+        text = str(sid)
+        cid = catalog_id if isinstance(catalog_id, str) else (catalog_id or {}).get(sid)
+        cids = (cid,) if cid else tuple(tags.get(sid, ()))
+        if source is None:
+            first = text.split(":", 1)[0]
+            source = first if first in _SOURCES else cids[0].split(":", 1)[0] if cids else None
+        elif not cid:
+            cids = tuple(c for c in cids if c.split(":", 1)[0] == source)
+        # The name holds the source; a served key often does not.
+        name = text if source is None or text.startswith(f"{source}:") else f"{source}:{text}"
+        out.setdefault(name, (source, sid, cids, []))[3].extend(ix)
+    return out
+
+
+def _some(names: list, n: int) -> str:
+    return ", ".join(names[:n]) + (f" and {len(names) - n} more" if len(names) > n else "")
+
 
 def time_standard(tidy: pd.DataFrame, *, rules: Mapping[str, TimeRule] | None = None,
                   frequencies: Mapping[str, str] | None = None, as_of: dt.date | None = None,
@@ -326,21 +508,24 @@ def time_standard(tidy: pd.DataFrame, *, rules: Mapping[str, TimeRule] | None = 
     ----------
     tidy        : a frame with ``series_id`` and ``obs_date`` (and ``source``, when present), as ``pull()``,
                   ``fetch()`` or a downloaded CSV give it.
-    rules       : {series_id or source: TimeRule}. A series_id is stronger than a source.
+    rules       : {series_id or source: TimeRule}. A series_id is stronger than a source. A rule for a source is
+                  used only for the series whose dates fit it.
     frequencies : {series_id: "A"/"S"/"Q"/"M"/"W"/"D" or the full word}, when you know it from the publisher.
-    as_of       : the day that ``future`` is measured against (today when absent).
+    as_of       : the day that ``future`` and ``not_ended`` are measured against (today when absent).
     catalog_id  : the id you downloaded, such as ``"cbs_nl:85071NED"``: one text for the whole frame, or
-                  {series_id: id}. Pass it for a downloaded CSV: in many tables the rows carry only the key INSIDE
-                  the table, and then neither the source nor a table with known wrong dates can be seen.
+                  {series_id: id}. A frame from ``bundle()``, ``pull()`` or ``fetch()`` knows it already. Pass it
+                  for a CSV that you read yourself, or after your own ``concat`` of frames: in many tables the rows
+                  carry only the key INSIDE the table, and then the table cannot be seen.
 
     Added columns
     -------------
     period_start, period_end : first and LAST day of the period (dates), empty when not known
     frequency                : daily, weekly, monthly, quarterly, half-yearly or annual, empty when not known
     time_stamp               : where obs_date sits in the period: start, end, within, or date (daily)
-    time_basis               : declared, user or dates (see the module text)
+    time_basis               : declared, user or inferred (see the module text)
     time_reason              : why the period is empty; "" when it is not
     future                   : the period starts after ``as_of``: a projection, not an observation
+    not_ended                : the period ends on ``as_of`` or later: the value can be incomplete
     """
     missing = {"series_id", "obs_date"} - set(tidy.columns)
     if missing:
@@ -355,28 +540,35 @@ def time_standard(tidy: pd.DataFrame, *, rules: Mapping[str, TimeRule] | None = 
     known = {k: _freq_word(v) for k, v in (frequencies or {}).items()}
     today = as_of or dt.date.today()
 
-    ids = tidy["series_id"].tolist()
     raw = tidy["obs_date"].tolist()
-    src = tidy["source"].tolist() if "source" in tidy.columns else [None] * len(ids)
-    where: dict = {}
-    for i, sid in enumerate(ids):
-        where.setdefault(sid, []).append(i)
-    rows: list = [None] * len(ids)
-    for sid, ix in where.items():
-        text = str(sid)
-        cid = catalog_id if isinstance(catalog_id, str) else (catalog_id or {}).get(sid)
-        first_part = text.split(":", 1)[0]
-        source = src[ix[0]] or (cid.split(":", 1)[0] if cid else first_part if first_part in _SOURCES else None)
-        rule = rules.get(sid) or rules.get(cid) or rules.get(source or first_part)
-        got = _series([raw[i] for i in ix], source, text, rule, known.get(sid), today, cid)
+    rows: list = [None] * len(raw)
+    no_source, inferred = [], []
+    for name, (source, sid, cids, ix) in _group(tidy, catalog_id).items():
+        own = rules.get(sid) or rules.get(name)
+        rule = own or (rules.get(cids[0]) if len(cids) == 1 else None) or rules.get(
+            source or str(sid).split(":", 1)[0])
+        got = _series([raw[i] for i in ix], source, str(sid), rule, own is not None,
+                      known.get(sid) or known.get(name), today, cids)
+        if source is None:
+            no_source.append(name)
+        if any(r[4] == "inferred" for r in got):
+            inferred.append(name)
         for i, r in zip(ix, got):
             rows[i] = r
     out = tidy.copy()
     for j, c in enumerate(TIME_COLUMNS):
         out[c] = pd.Series([r[j] for r in rows], index=out.index, dtype=object)
     out.attrs.update(tidy.attrs)
-    if rules:
-        out.attrs["econdl_time_rules"] = {k: f"{r.frequency}, {r.stamp}" for k, r in rules.items()}
+    if rules or known:
+        out.attrs["econdl_time_rules"] = {**{k: f"{f} (frequency only)" for k, f in known.items()},
+                                          **{k: f"{r.frequency}, {r.stamp}" for k, r in rules.items()}}
+    if no_source:
+        warnings.warn(f"econdl.time_standard: the source of {len(no_source)} series is not known, so tables with known "
+                      f"wrong dates cannot be seen. Pass catalog_id= or a source column: {_some(no_source, 5)}",
+                      stacklevel=2)
+    if inferred:
+        warnings.warn(f"econdl.time_standard: the frequency of {len(inferred)} series was read from the gaps between "
+                      f"the dates (time_basis 'inferred') and can be wrong: {_some(inferred, 5)}", stacklevel=2)
     return out
 
 
@@ -391,7 +583,7 @@ def _phase(first: dt.date, freq: str):
 
 def join_periods(tidy: pd.DataFrame, *, frequency: str | None = None, basis: Iterable[str] = ("declared", "user"),
                  on_unknown: str = "raise", rules: Mapping[str, TimeRule] | None = None,
-                 frequencies: Mapping[str, str] | None = None,
+                 frequencies: Mapping[str, str] | None = None, as_of: dt.date | None = None,
                  catalog_id: str | Mapping[str, str] | None = None) -> pd.DataFrame:
     """One row per PERIOD and one column per series. The join uses the period, never the equal date.
 
@@ -402,67 +594,97 @@ def join_periods(tidy: pd.DataFrame, *, frequency: str | None = None, basis: Ite
     calendars (a fiscal and a calendar year), or when a series has two values for one period. Nothing is
     filled, averaged or moved.
 
-    basis      : which answers to accept. Add ``"dates"`` to accept periods read from the dates alone.
-    on_unknown : ``"raise"``, or ``"drop"`` to leave out the rows with no accepted period. What was left out is
-                 in ``.attrs["econdl_time_dropped"]`` and in a warning.
+    The columns are ``period_start``, ``period_end``, ``frequency``, ``future``, ``not_ended`` and one column per
+    series, named ``source:series_id``.
+
+    A row holds the values OF a period, not the values that were known IN it: publishers release later and revise.
+    A test of a trading or forecasting rule on this frame therefore looks ahead.
+
+    basis      : which answers to accept. Add ``"inferred"`` to accept a frequency read from the dates.
+    frequency  : keep the series of this frequency. The others are left out with a warning.
+    on_unknown : ``"raise"``, or ``"drop"`` to leave out the rows with no accepted period, with a warning.
+
+    Every series that is left out, whole or in part, is in ``.attrs["econdl_time_dropped"]`` with its reason and its
+    number of rows; the rules that were used are in ``.attrs["econdl_time_rules"]``.
     """
     if on_unknown not in ("raise", "drop"):
         raise ValueError("on_unknown must be 'raise' or 'drop'")
     if "value" not in tidy.columns:
         raise ValueError("join_periods needs the column value")
-    t = tidy if set(TIME_COLUMNS) <= set(tidy.columns) else time_standard(
-        tidy, rules=rules, frequencies=frequencies, catalog_id=catalog_id)
     accept = {basis} if isinstance(basis, str) else set(basis)
-    bad_basis = accept - {"declared", "user", "dates"}
-    if bad_basis:
-        raise ValueError(f"unknown basis {sorted(bad_basis)}")
-
+    if accept - set(BASES):
+        raise ValueError(f"unknown basis {sorted(accept - set(BASES))}; use {', '.join(BASES)}")
     want = _freq_word(frequency) if frequency else None
-    good, dropped = {}, {}
-    cols = zip(t["series_id"], t["period_start"], t["period_end"], t["frequency"], t["time_basis"],
-               t["time_reason"], t["value"])
-    for sid, first, last, freq, bas, reason, value in cols:
-        if first is None or bas not in accept:
-            why = reason or "period_read_from_dates_only"
-            dropped.setdefault(sid, {}).setdefault(why, 0)
-            dropped[sid][why] += 1
-        elif want is None or freq == want:
-            good.setdefault(sid, []).append((first, last, freq, value))
-        else:
-            good.setdefault(sid, [])
-    if dropped:
-        text = "; ".join(f"{s}: " + ", ".join(f"{w} ({n} rows)" for w, n in r.items())
-                         for s, r in list(dropped.items())[:5])
-        text = f"{len(dropped)} series have rows with no accepted period: {text}"
-        if on_unknown == "raise":
-            raise TimeStandardError(text + ". State a rule with rules=, accept basis 'dates', or use "
-                                           "on_unknown='drop'.")
-        warnings.warn("econdl.join_periods left out rows: " + text, stacklevel=2)
+    if set(TIME_COLUMNS) <= set(tidy.columns):
+        if rules or frequencies or catalog_id or as_of:
+            raise ValueError("the frame already has the time columns, so rules, frequencies, catalog_id and as_of "
+                             "would change nothing; pass them to time_standard, or remove these columns")
+        t = tidy
+    else:
+        t = time_standard(tidy, rules=rules, frequencies=frequencies, as_of=as_of, catalog_id=catalog_id)
 
-    freqs = sorted({r[2] for rows in good.values() for r in rows})
+    names: list = [None] * len(t)
+    for name, (_source, _sid, _cids, ix) in _group(t, catalog_id).items():
+        for i in ix:
+            names[i] = name
+    good, dropped, other = {}, {}, {}
+
+    def drop(where, sid, why):
+        where.setdefault(sid, {}).setdefault(why, 0)
+        where[sid][why] += 1
+
+    cols = zip(names, t["period_start"], t["period_end"], t["frequency"], t["time_basis"], t["time_reason"],
+               t["future"], t["not_ended"], t["value"])
+    flags: dict = {}
+    for sid, first, last, freq, bas, reason, future, not_ended, value in cols:
+        if _is_missing(first) or bas not in accept:
+            drop(dropped, sid, reason or f"basis_{bas}_not_accepted")
+        elif want and freq != want:
+            drop(other, sid, f"frequency_is_{freq}")
+        else:
+            period = (first, last, freq)
+            good.setdefault(sid, []).append((period, value))
+            f = flags.setdefault(period, [False, False])
+            f[0], f[1] = f[0] or bool(future), f[1] or bool(not_ended)
+
+    def text(where):
+        return _some([f"{s}: " + ", ".join(f"{w} ({k} rows)" for w, k in r.items()) for s, r in where.items()], 20)
+
+    if dropped:
+        msg = f"{len(dropped)} series have rows with no accepted period: {text(dropped)}"
+        if on_unknown == "raise":
+            raise TimeStandardError(msg + ". State a rule with rules= or a frequency with frequencies=, accept basis "
+                                          "'inferred', or use on_unknown='drop'.")
+        warnings.warn("econdl.join_periods left out rows: " + msg, stacklevel=2)
+    if other:
+        warnings.warn(f"econdl.join_periods left out {len(other)} series that are not {want}: {text(other)}",
+                      stacklevel=2)
+
+    freqs = sorted({p[2] for rows in good.values() for p, _v in rows})
     if len(freqs) > 1:
         raise TimeStandardError(f"the series have different frequencies ({', '.join(freqs)}); choose one with "
                                 f"frequency=")
     phases: dict = {}
     for sid, rows in good.items():
-        for first, _last, freq, _v in rows:
-            phases.setdefault(_phase(first, freq), sid)
+        for p, _v in rows:
+            phases.setdefault(_phase(p[0], p[2]), sid)
     if len(phases) > 1:
         raise TimeStandardError("the series use different calendars, so their periods overlap but are not equal: "
-                                + ", ".join(map(str, phases.values())))
+                                + ", ".join(phases.values()))
     table: dict = {}
     for sid, rows in good.items():
-        for first, last, freq, value in rows:
-            row = table.setdefault((first, last, freq), {})
+        for p, value in rows:
+            row = table.setdefault(p, {})
             if sid in row:
-                raise TimeStandardError(f"{sid} has two values for the period {first} to {last}")
+                raise TimeStandardError(f"{sid} has two values for the period {p[0]} to {p[1]}")
             row[sid] = value
-    names = [s for s in good if good[s]]
     keys = sorted(table)
     out = pd.DataFrame({"period_start": [k[0] for k in keys], "period_end": [k[1] for k in keys],
-                        "frequency": [k[2] for k in keys],
-                        **{s: [table[k].get(s, float("nan")) for k in keys] for s in names}})
-    out.attrs.update(t.attrs)
-    if dropped:
-        out.attrs["econdl_time_dropped"] = dropped
+                        "frequency": [k[2] for k in keys], "future": [flags[k][0] for k in keys],
+                        "not_ended": [flags[k][1] for k in keys],
+                        **{s: [table[k].get(s, float("nan")) for k in keys] for s in good}})
+    out.attrs.update({k: v for k, v in t.attrs.items() if k != _TAG})
+    if dropped or other:
+        out.attrs["econdl_time_dropped"] = {s: {**dropped.get(s, {}), **other.get(s, {})}
+                                            for s in dict.fromkeys([*dropped, *other])}
     return out
