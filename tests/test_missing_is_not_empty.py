@@ -132,6 +132,12 @@ def test_the_list_in_the_code_is_admissible():
     _ended_tables.check(_ended_tables.ENDED)
 
 
+def test_no_two_sources_look_again_on_the_same_day():
+    days = {s: {e[2] for e in names.values()} for s, names in _ended_tables.ENDED.items()}
+    every = [d for ds in days.values() for d in ds]
+    assert len(every) == len(set(every)), days
+
+
 def test_held_keys_reads_the_first_parts_of_the_stored_keys(tmp_path):
     held = HeldKeys(str(_store(tmp_path / "s.parquet", ["A:x:1", "A:y:1"])), 2)
     assert "A:x" in held and "A:z" not in held

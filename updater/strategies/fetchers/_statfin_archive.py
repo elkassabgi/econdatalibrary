@@ -10,6 +10,8 @@ no longer listed); it is then added here.
 """
 from __future__ import annotations
 
+import datetime as _dt
+
 # {address in StatFin = our id: address in StatFin_Passiivi}
 MOVED: dict[str, str] = {
     "ashi/12dd.px": "ashi/statfin_pas_12dd.px",
@@ -84,3 +86,25 @@ MOVED: dict[str, str] = {
 
 # {our id: (YYYY-MM-DD, evidence)}: a person looked at the values that differ and accepts the archive's values.
 ACCEPTED: dict[str, tuple[str, str]] = {}
+
+
+def check(accepted: dict) -> None:
+    """Raise ValueError and name each entry of ACCEPTED that is no moved table, or that has no real date or no
+    evidence. Called at import: an entry lets values of the archive replace ours, so a bare name must not do it."""
+    bad = []
+    for name, entry in accepted.items():
+        try:
+            looked, evidence = entry
+            if name not in MOVED:
+                bad.append(f"{name}: not in MOVED")
+            if _dt.date.fromisoformat(looked) > _dt.date.today():
+                bad.append(f"{name}: the date {looked} is in the future")
+            if len(evidence.strip()) < 40:
+                bad.append(f"{name}: say what was compared, and where")
+        except (TypeError, ValueError, AttributeError):
+            bad.append(f"{name}: the entry must be (YYYY-MM-DD, evidence)")
+    if bad:
+        raise ValueError("list of accepted archive values refused: " + "; ".join(bad))
+
+
+check(ACCEPTED)

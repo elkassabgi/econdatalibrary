@@ -6,6 +6,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from updater.strategies.fetchers import _statfin_archive
 from updater.strategies.fetchers import statfin as sf
 
 OLD, NEW = "aaa/11a.px", "aaa/statfin_pas_11a.px"
@@ -93,6 +94,21 @@ def test_a_person_can_accept_the_values_of_the_archive(wired, monkeypatch):
     monkeypatch.setattr(sf, "ACCEPTED", {OLD: ("2026-12-23", "a person compared the revised year with the page")})
     res, rows = wired([1.0, 1.5, 2.1, 2.5])
     assert res.status == "ok" and rows[(_key("2"), DAYS[0])] == 2.1 and len(rows) == 4
+
+
+@pytest.mark.parametrize("entry", [("2026-12-23", "ok"), ("23 Dec 2026", "x" * 60), ("2999-01-01", "x" * 60),
+                                   ("2026-12-23",), "x", True, None])
+def test_an_accepted_table_without_date_or_evidence_is_refused(entry):
+    name = next(iter(_statfin_archive.MOVED))
+    with pytest.raises(ValueError, match=name):
+        _statfin_archive.check({name: entry})
+
+
+def test_an_accepted_table_must_be_a_moved_one():
+    good = ("2026-12-23", "a person compared the revised year with the page of the archive")
+    _statfin_archive.check({next(iter(_statfin_archive.MOVED)): good})
+    with pytest.raises(ValueError, match="not in MOVED"):
+        _statfin_archive.check({"aaa/99z.px": good})
 
 
 def test_a_series_that_is_not_ours_stops_the_write(wired):
