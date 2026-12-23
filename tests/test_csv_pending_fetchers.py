@@ -356,3 +356,75 @@ def test_ilostat_a_pass_killed_in_the_middle_leaves_the_names_of_what_it_publish
     assert ilo.pending() == ["A", "B"] and ilo.bookmark() == "C"
     ilo.another_runner()
     assert ilo.run() == ("ok", list("ABDEC"), _ilo_ids("ABCDE"))
+
+
+# ---- noaa --------------------------------------------------------------------------------------------------------
+class _Noaa(_Rig):
+    """published: {dataset: (validator, observations; 0: the archive melts to nothing)}"""
+    source = "noaa"
+
+    def wire(self):
+        from updater.strategies.fetchers import noaa
+        self.mod = noaa
+        self.mp.setattr(noaa.J, "OUT", self.dir)
+        self.mp.setattr(noaa.J, "DATASETS", {k: {"archive": k} for k in ("gsom", "gsoy")})
+        self.mp.setattr(noaa.J, "load_station_meta", lambda: {"s": 1})
+        self.mp.setattr(noaa, "_validator", lambda _sess, url: self.published[url][0])
+
+        def stream(ds, _sess, _meta, tally):
+            self.down.append(ds)
+            n = self.published[ds][1]
+            if n:
+                _write(self.path(f"{ds}__US"), "series_key", ["k"])
+                tally.added_unit(n, ds)
+            else:
+                tally.structural_unit(f"{ds}: archive downloaded but melted 0 observations")
+            return n, 1
+        self.mp.setattr(noaa, "_stream_dataset", stream)
+        self.mp.setattr(orchestrate, "_catalog_series_count", lambda s: 5)
+        self.published = {"gsom": ("v1", 7), "gsoy": ("v1", 3)}
+
+    def debts(self):
+        return [r["source_id"] for r in self.state.full_rederives_owed()]
+
+
+@pytest.fixture
+def noaa(tmp_path, monkeypatch):
+    yield from _rig(_Noaa, tmp_path, monkeypatch)
+
+
+def test_noaa_a_quiet_pass_notes_the_validator_after_the_debt_is_booked(noaa):
+    assert noaa.run() == ("partial", ["gsom", "gsoy"], []) and noaa.debts() == ["noaa"]
+    assert noaa.file("_archive_vintage.json") == {}
+    assert noaa.run() == ("no_change", [], [])
+    noted = noaa.file("_archive_vintage.json")
+    assert noted["validator"] == noaa.mod.current_vintage(None) and (noted["rows"], noted["objects"]) == (10, 2)
+
+
+@pytest.mark.parametrize("probe_fails", [False, True])
+def test_noaa_a_killed_pass_books_its_debt_without_a_second_download(noaa, probe_fails):
+    noaa.dies()
+    assert noaa.debts() == [] and noaa.mod.current_vintage(None) is None
+    if probe_fails:
+        noaa.published["gsoy"] = (None, 3)
+    assert noaa.run() == ("partial", [], []) and noaa.debts() == ["noaa"]
+
+
+def test_noaa_the_repeated_result_says_that_rows_were_stored(noaa):
+    """Without it, _no_store_write_proven can read "nothing written since the last turn" and book no debt."""
+    noaa.dies()
+    res = noaa.mod.update(None, None)
+    assert (res.obs, res.merged_rows, res.series_cursors) == (10, 10, None)
+
+
+def test_noaa_a_newer_archive_is_downloaded_although_the_older_one_is_owed(noaa):
+    noaa.dies()
+    noaa.published["gsom"] = ("v2", 8)
+    assert noaa.run() == ("partial", ["gsom", "gsoy"], [])
+
+
+def test_noaa_a_broken_archive_is_downloaded_again_and_the_other_one_is_a_debt(noaa):
+    noaa.published["gsoy"] = ("v1", 0)
+    assert noaa.run() == ("partial", ["gsom", "gsoy"], []) and noaa.debts() == ["noaa"]
+    assert "melted 0" in noaa.state.get_unit("noaa", "_all")["last_error"]
+    assert noaa.run()[1] == ["gsom", "gsoy"] and noaa.file("_archive_vintage.json") == {}
