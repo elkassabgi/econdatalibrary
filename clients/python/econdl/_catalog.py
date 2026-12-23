@@ -10,6 +10,7 @@ SQLite, so the same SQL runs unchanged.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import sqlite3
 from typing import Any
@@ -20,16 +21,27 @@ _THIS = os.path.dirname(os.path.abspath(__file__))
 _DEFAULT_DB = os.path.normpath(os.path.join(_THIS, "..", "..", "..", "data", "catalog.db"))
 
 
-# The econ WORKSTATION after its self-hosting cutover (docs/ECON_SELF_HOSTING_PLAN.md): one catalogue, the
-# build. This published client cannot import the repo's core package, so the two paths are repeated here;
-# tests/test_catalog_path.py pins them equal to core.cutover.FLAG_PATH and core.catalog_path.BUILD_PATH.
-# On any other machine the flag does not exist and nothing below changes behaviour.
-_CUTOVER_FLAG = r"C:\ProgramData\econ\CUTOVER"
-_BUILD_DB = r"E:\research\econfindatalibrary\data\catalog.db"
+def _workstation() -> tuple[str | None, str | None]:
+    """(cutover flag, build catalogue) of the library's own machine: from the file econdl_workstation.py BESIDE this
+    package, which only a checkout of the repository has. The installed package does not hold it, so there both are
+    None and nothing below refuses or redirects. Read by its place, not by its name, so no other module of that name
+    counts; a file that is there and cannot be read is an error, never "no rule"."""
+    path = os.path.join(os.path.dirname(_THIS), "econdl_workstation.py")
+    if not os.path.lexists(path):
+        return None, None
+    spec = importlib.util.spec_from_file_location("econdl_workstation", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.CUTOVER_FLAG, module.BUILD_DB
+
+
+_CUTOVER_FLAG, _BUILD_DB = _workstation()
 
 
 def _cut_over() -> bool:
     """core.cutover.is_cut_over's rule: the flag exists, OR its state cannot be read (fail closed)."""
+    if _CUTOVER_FLAG is None:            # not a checkout of the repository: there is no cutover
+        return False
     try:
         os.stat(_CUTOVER_FLAG)
     except (FileNotFoundError, NotADirectoryError):
@@ -60,7 +72,8 @@ def connect(db: str | None = None) -> sqlite3.Connection:
     if not os.path.exists(path):
         raise FileNotFoundError(
             f"catalog registry not found at {path!r}. "
-            "Set $ECONDL_CATALOG or pass db=... to point at catalog.db."
+            "Set $ECONDL_CATALOG or pass db=... to point at catalog.db. Without a local catalog, call "
+            "bundle(series_ids=[...], api=...), which reads from the public API."
         )
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     # Source/series text was ingested as UTF-8; decode loosely so a stray byte

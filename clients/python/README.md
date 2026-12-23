@@ -66,6 +66,8 @@ The same tree is also emitted as `mystudy.zip`.
 pip install -e clients/python        # editable, from this repo
 ```
 
+The package itself holds no catalogue and no data. Without a local copy, use `bundle(series_ids=[...], api=...)`: it reads from the public API. `search()` and `fetch()` need a local catalogue.
+
 Dependencies are `pandas` + `pyarrow` only.
 
 ## Configuration
@@ -79,10 +81,20 @@ The client reads the local registry and store by default; override with env vars
 
 The at-rest store is mid-migration (ARCHITECTURE.md §7): not every one of the ~299 sources has been normalised to a uniform physical layout yet, so the client resolves a growing subset (`econdl.supported_sources()`). Sources without a resolver raise a clear error at `bundle()` time — they are **never silently dropped**. Adding a source is a single declarative entry in `econdl/_resolve.py`; the public API does not change.
 
+## Rows without a date
+
+Some tables have no time axis. Such a row has an empty `obs_date` (`NaT` or `None`).
+
+- The long frame keeps it.
+- `fetch(..., wide=True)` leaves it out, because the index is the date. It warns with the number and the series ids, and lists them on `df.attrs["econdl_undated"]`.
+- A request for a time window (`date_from` or `date_to`) leaves it out.
+
 ## Changes
 
 **0.1.2**
 
+- Rows without a date: `wide=True` now warns when it leaves them out, and `date_from` and `date_to` treat them the same way.
+- The package holds no path of the library's own machine.
 - `bundle(source=..., api=...)`: the API lists a source of up to 10,000 series. For a larger one the error now says what to
   do: choose the series you need and pass `series_ids=[...]`. Without `api=` nothing changes.
 - The documentation of `search()` says where the local search and the API's search can differ.

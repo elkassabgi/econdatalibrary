@@ -266,12 +266,21 @@ class HttpClient:
         (a ResolveError), so bundle()/pull() treat an HTTP miss exactly like a
         local-resolve miss. Returns a frame guaranteed to have >=1 row (the
         server only emits 200 with rows).
+
+        A row without a date has obs_date NaT. It is in no time window: with
+        date_from or date_to it is left out, without them it is kept.
         """
+        window = bool(date_from or date_to)
+        no_dated = ("no row of this series has a date in the window you asked for; a row without a date is in no "
+                    "window, so ask without date_from and date_to to see the whole series")
         path = f"/v1/series/{urllib.parse.quote(series_id, safe='')}.csv"
         params = {"format": fmt, "from": date_from, "to": date_to}
         status, body, _ctype, hdrs = self._get_full(path, params)
         if status != 200:
-            raise self._decode_error(status, body, f"{series_id}")
+            e = self._decode_error(status, body, f"{series_id}")
+            if window and e.error == "resolver_empty":
+                raise HttpResolveError(f"{e} -- {no_dated}", status=e.status, error=e.error, payload=e.payload)
+            raise e
         try:
             df = parse_series_csv(body, content_length=hdrs.get("content-length"),
                                   citation_omitted="x-econdl-citation-omitted" in hdrs)
@@ -312,6 +321,10 @@ class HttpClient:
             "obs_date": pd.to_datetime(df["obs_date"]).dt.date,
             "value": pd.to_numeric(df["value"], errors="coerce"),
         })
+        if window:
+            out = out[out["obs_date"].notna()]
+            if out.empty:
+                raise HttpResolveError(f"{series_id}: {no_dated}", status=200, error="resolver_empty")
         return out.sort_values(["series_id", "obs_date"]).reset_index(drop=True)
 
     # ---- /v1/series/{id}.metadata.json ------------------------------------
