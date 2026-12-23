@@ -160,6 +160,38 @@ BIG_REPULL_MAX_ROWS = 750_000_000
 BIG_DONE_FILE = "_repull_big_done.json"   # {tid: {"upstream_modified", "noted"}} - when the lane last took it
 
 
+ROUND_FILE = "_round.json"               # when every table of CBS's list had its turn (tools/publish_local_crawl.py --round)
+TITLES_FILE = "_titles.json"             # CBS's own titles; tools/catalog_table_grain.py lists a new table with them
+REPLACE_TRIES, REPLACE_WAIT_S = 60, 2.0
+
+
+def replace_file(tmp: str, dst: str) -> None:
+    """os.replace that waits for a reader. On Windows it fails while another process has `dst` open: the publish tool
+    copies a finished table and reads _modified.json, and the guard beat reads small files. Up to two minutes, then the
+    error stands."""
+    for left in range(REPLACE_TRIES - 1, -1, -1):
+        try:
+            os.replace(tmp, dst)
+            return
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(REPLACE_WAIT_S)
+
+
+def end_of_round(out_dir: str, tables: list, started_utc: str) -> None:
+    """Written BEFORE the big lane, which can take days, and atomically: a killed pass leaves the marker of the round before."""
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    titles = {t["Identifier"]: str(t.get("Title") or t.get("ShortTitle") or "").strip()
+              for t in tables if t.get("Identifier")}
+    for name, doc in ((TITLES_FILE, {k: v for k, v in titles.items() if v}),
+                      (ROUND_FILE, {"started_utc": started_utc, "ended_utc": now, "tables": len(titles)})):
+        p = os.path.join(out_dir, name)
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False)
+        replace_file(p + ".tmp", p)
+
+
 def _mod_path(out_dir: str) -> str:
     return os.path.join(out_dir, MODIFIED_FILE)
 
@@ -188,7 +220,7 @@ def record_modified(out_dir: str, table_id: str, modified: str) -> None:
     tmp = _mod_path(out_dir) + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(m, f, indent=0, sort_keys=True)
-    os.replace(tmp, _mod_path(out_dir))
+    replace_file(tmp, _mod_path(out_dir))
 
 
 def note_deferred_repull(out_dir: str, table_id: str, modified: str, rows: int) -> None:
@@ -207,7 +239,7 @@ def note_deferred_repull(out_dir: str, table_id: str, modified: str, rows: int) 
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, indent=1, sort_keys=True)
-    os.replace(tmp, p)
+    replace_file(tmp, p)
 
 
 def _note_vintage(out_dir: str, fname: str, table_id: str, modified: str, extra: dict) -> None:
@@ -221,7 +253,7 @@ def _note_vintage(out_dir: str, fname: str, table_id: str, modified: str, extra:
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, indent=1, sort_keys=True)
-    os.replace(tmp, p)
+    replace_file(tmp, p)
 
 
 def load_accepts(out_dir: str) -> dict:
@@ -240,7 +272,7 @@ def _write_accepts(out_dir: str, d: dict) -> None:
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, indent=1, sort_keys=True)
-    os.replace(tmp, p)
+    replace_file(tmp, p)
 
 
 def load_repull_requests(out_dir: str) -> dict:
@@ -259,7 +291,7 @@ def _write_repull_requests(out_dir: str, d: dict) -> None:
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, indent=1, sort_keys=True)
-    os.replace(tmp, p)
+    replace_file(tmp, p)
 
 
 def record_repull_requests(out_dir: str, tids, reason: str) -> None:
@@ -374,7 +406,7 @@ def _bump_counter(out_dir: str, fname: str, table_id: str) -> int:
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, indent=1, sort_keys=True)
-    os.replace(tmp, p)
+    replace_file(tmp, p)
     return d[table_id]
 
 
@@ -398,7 +430,7 @@ def _reset_counter(out_dir: str, fname: str, table_id: str) -> None:
         tmp = p + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, indent=1, sort_keys=True)
-        os.replace(tmp, p)
+        replace_file(tmp, p)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -466,7 +498,7 @@ def _clear_vintage(out_dir: str, fname: str, table_id: str) -> None:
         tmp = p + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, indent=1, sort_keys=True)
-        os.replace(tmp, p)
+        replace_file(tmp, p)
 
 
 def sweep_markers(out_dir: str, catalogue_ids) -> None:
@@ -656,7 +688,7 @@ def begin_repull(out_dir: str, table_id: str, modified: str) -> None:
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"target": modified, "pid": os.getpid(), "pid_started": _own_start_time(),   # the owner (R598/R600)
                    "started": dt.datetime.now().isoformat(timespec="seconds")}, f)
-    os.replace(tmp, _repull_marker(out_dir, table_id))
+    replace_file(tmp, _repull_marker(out_dir, table_id))
 
 
 def end_repull(out_dir: str, table_id: str) -> None:
@@ -2295,7 +2327,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             _note_vintage(out_dir, REFUSED_FILE, table_id, modified,
                           {"served_rows": old_n, "repull_rows": new_n, "floor": REPLACE_FLOOR})
             return 0
-    os.replace(tmp_path, out_path)
+    replace_file(tmp_path, out_path)
     for i in range(parts):
         os.remove(part_path(i))
     if os.path.exists(ckpt_path):
@@ -2378,11 +2410,13 @@ def main():
         log("accept recorded; the guard's crawler will act on it - not starting a second crawler (R600)")
         return
     registry_summary(OUT)
+    started_utc = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     log("Fetching CBS Netherlands table catalog...")
     tables = get_catalog()
     log(f"Found {len(tables)} tables in catalog")
     manifest_n = len(load_modified(OUT))
-    if tables and (FORCE_SWEEP or manifest_n == 0 or len(tables) >= 0.9 * manifest_n):
+    whole_list = bool(tables) and len(tables) >= 0.9 * manifest_n
+    if tables and (FORCE_SWEEP or manifest_n == 0 or whole_list):
         sweep_markers(OUT, {t.get("Identifier", "") for t in tables})
     elif tables:
         log(f"  catalogue listing has {len(tables)} tables vs {manifest_n} held - partial listing, marker sweep skipped (R600)")
@@ -2404,6 +2438,9 @@ def main():
             continue
         total += ingest_table(tid, title, OUT, tbl.get("Modified") or "")
         time.sleep(0.3)
+
+    if whole_list and not only_ids:
+        end_of_round(OUT, tables, started_utc)
 
     # AFTER the ordinary tables, so they are never held up by more than one big table (see the constants).
     # With --only this still runs, over the named tables only: naming a big table must be able to take it.

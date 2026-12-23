@@ -51,6 +51,10 @@ class Store:
             f.write(self.o[key]["b"])
         return hashlib.md5(self.o[key]["b"]).hexdigest()
 
+    def delete(self, key):
+        self.log.append(("delete", key))
+        del self.o[key]
+
     def copy_if(self, key, dst, if_match):
         assert self.o[key]["etag"] == if_match.strip('"')
         self.log.append(("copy", dst))
@@ -564,10 +568,179 @@ def test_rollback_restores_both_and_leaves_a_later_write_alone(w):
     assert w.run("--rollback", "T") == 0 and w.store.o[w.ck("T")]["b"] == ours, "a dry run restores nothing"
     assert w.run("--rollback", "T", "--apply") == 0
     assert {k: w.store.o[k]["b"] for k in old} == old and w.store.o[w.ck("T")]["enc"] == "gzip"
-    assert w.run("--apply") == 0 and w.store.o[w.ck("T")]["b"] == ours, "a rolled-back table is due again"
+    assert w.run("--apply") == 0 and w.store.o[w.ck("T")]["b"] != ours, "a rolled-back table waits until it is named"
+    assert w.run("--apply", "--only", "T") == 0 and w.store.o[w.ck("T")]["b"] == ours
     w.store.seed(w.pk("T"), b"later")
     w.run("--rollback", "T", "--apply")
     assert w.store.o[w.pk("T")]["b"] == b"later"
+
+
+# ---------------------------------------------------------------- the round of the desktop pass
+
+@pytest.fixture
+def rnd(w, tmp_path, monkeypatch):
+    """w with a finished crawl round, the ENABLED file, titles and a catalogue that the real catalogue step can write."""
+    from tools import catalog_table_grain as g
+
+    def crawl_ended(utc, **titles):
+        (w.data / "cbs_nl").mkdir(parents=True, exist_ok=True)
+        (w.data / "cbs_nl" / "_round.json").write_text(json.dumps({"ended_utc": utc}))
+        (w.data / "cbs_nl" / "_titles.json").write_text(json.dumps(titles))
+
+    def catalogue(*tids):
+        db = tmp_path / "catalog.db"
+        con = sqlite3.connect(db)
+        con.executescript(
+            "CREATE TABLE license (license_id TEXT); INSERT INTO license VALUES ('cc-by-4.0');"
+            "CREATE TABLE series (series_id TEXT PRIMARY KEY, source_id, title, frequency, unit, geography, category, "
+            "license_id, start_date, end_date, last_updated, metadata);"
+            "CREATE VIRTUAL TABLE series_fts USING fts5(series_id UNINDEXED, title, geography);")
+        con.executemany("INSERT INTO series (series_id, source_id, title) VALUES (?, 'cbs_nl', 'x')", [(f"cbs_nl:{t}",) for t in tids])
+        con.commit()
+        con.close()
+        monkeypatch.setenv("ECONDL_CATALOG", str(db))
+
+    def rows():
+        con = sqlite3.connect(tmp_path / "catalog.db")
+        try:
+            return {r[0]: r[1:] for r in con.execute("SELECT series_id, title, start_date, end_date FROM series")}
+        finally:
+            con.close()
+    w.crawl_ended, w.catalogue, w.rows = crawl_ended, catalogue, rows
+    w.status = lambda: json.loads((w.work / "cbs_nl" / "status.json").read_text())
+    w.round = lambda *a: w.run("--round", "--apply", *a)
+    w.work.mkdir(parents=True, exist_ok=True)
+    (w.work / "ENABLED").write_text("")
+    monkeypatch.setattr(g, "STORE", str(w.data))
+    monkeypatch.setattr(g, "_served_tables", lambda s: {
+        k[len("series/cbs_nl%3A"):-4] for k in w.store.o if k.startswith("series/cbs_nl%3A")})
+    return w
+
+
+def test_a_round_publishes_and_lists_a_new_table_without_a_hand(rnd):
+    rnd.catalogue("T")
+    rnd.local("T", BASE), rnd.served("T", BASE)
+    rnd.local("NEW1", MORE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00", NEW1="A new table of CBS")
+    assert rnd.round() == 0
+    assert rnd.pk("NEW1") in rnd.store.o and rnd.ck("NEW1") in rnd.store.o
+    assert rnd.rows()["cbs_nl:NEW1"] == ("A new table of CBS", "2020-01-01", "2021-01-01")
+    s = rnd.status()
+    assert s["new"] == {"published": 1, "refused": {}, "waiting": 0} and s["round_done"] == "2026-12-23T10:00:00+00:00"
+    assert (rnd.work / "cbs_nl" / "catalogue_owed.txt").read_text().split() == ["cbs_nl:NEW1"]
+    assert s["catalogue_owed"] == 1, "the public catalogue is a step of its own, and it is reported"
+
+
+def test_a_new_table_that_is_bad_or_without_a_title_is_not_public(rnd):
+    rnd.catalogue("T")
+    rnd.local("T", BASE), rnd.served("T", BASE)
+    rnd.local("EMPTY", [("a", D(2020, 1, 1), None)] * 3), rnd.local("NAMELESS", MORE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00", EMPTY="An empty table")
+    assert rnd.round() == 0, "a refusal waits for a person; it is no error of the run"
+    s = rnd.status()
+    assert s["new"]["published"] == 0 and s["new"]["waiting"] == 1 and list(s["new"]["refused"]) == ["EMPTY"]
+    assert set(rnd.rows()) == {"cbs_nl:T"} and not [k for k in rnd.store.o if "EMPTY" in k or "NAMELESS" in k]
+
+
+def test_tables_without_any_served_file_go_first(rnd):
+    rnd.catalogue("A", "B")
+    rnd.local("A", MORE), rnd.served("A", BASE)
+    rnd.local("B", MORE * 50), rnd.served("B", MORE * 50, no_parquet=True)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00")
+    assert rnd.round("--max-tables", "1") == 3
+    assert rnd.last("B")["state"] == "PUBLISHED" and "round_done" not in rnd.status()
+
+
+def test_a_round_is_done_once_and_a_failure_is_tried_again(rnd):
+    rnd.catalogue("T")
+    rnd.local("T", MORE), rnd.served("T", BASE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00")
+    rnd.store.fail[rnd.pk("T")] = "before"
+    assert rnd.round() == 1 and "round_done" not in rnd.status() and rnd.status()["half_done"] == ["T"]
+    assert rnd.round() == 0 and rnd.last("T")["state"] == "PUBLISHED" and rnd.status()["half_done"] == []
+    rnd.local("T", MORE + [("d", D(2022, 1, 1), 1.0)])
+    n = len(rnd.store.log)
+    assert rnd.round() == 0 and len(rnd.store.log) == n, "no crawl round ended since"
+    rnd.crawl_ended("2026-12-24T10:00:00+00:00")
+    assert rnd.round() == 0 and len(rnd.store.log) > n
+
+
+def test_a_refusal_is_remembered_until_something_changes(rnd, monkeypatch):
+    rnd.catalogue("T")
+    rnd.local("T", BASE[1:]), rnd.served("T", BASE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00")
+    assert rnd.round() == 0 and list(rnd.status()["refused"]) == ["T"]
+    calls, real = [], rnd.store.download
+    monkeypatch.setattr(rnd.store, "download", lambda *a, **k: (calls.append(a), real(*a, **k))[1])
+    rnd.crawl_ended("2026-12-24T10:00:00+00:00")
+    assert rnd.round() == 0 and calls == [] and list(rnd.status()["refused"]) == ["T"], "still reported, not compared again"
+    (rnd.work / "cbs_nl" / "reasons.json").write_text(json.dumps(
+        {"cbs_nl": {"T": {"allow": {"lost_rows": 1}, "why": "CBS withdrew this row itself"}}}))
+    rnd.crawl_ended("2026-12-25T10:00:00+00:00")
+    assert rnd.round() == 0 and calls and rnd.last("T")["state"] == "PUBLISHED" and rnd.status()["refused"] == {}
+
+
+def test_a_round_does_nothing_without_the_ENABLED_file(rnd):
+    rnd.catalogue("T")
+    rnd.local("T", MORE), rnd.served("T", BASE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00")
+    (rnd.work / "ENABLED").unlink()
+    assert rnd.round() == 0 and rnd.store.log == [] and rnd.status()["off"] is True
+
+
+def test_old_backups_go_away_only_when_the_table_is_proved(rnd, monkeypatch):
+    rnd.catalogue("T", "U")
+    for t in ("T", "U"):
+        rnd.local(t, MORE), rnd.served(t, BASE)
+    rnd.store.seed("_backup/other/x", b"not ours")
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00")
+    assert rnd.round() == 0
+    with open(rnd.work / "cbs_nl" / "receipts.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"utc": "2026-12-23T11:00:00+00:00", "table": "U", "source": "cbs_nl", "state": "FAILED"}) + "\n")
+        f.write(json.dumps({"utc": "2026-12-23T11:00:00+00:00", "table": "U", "source": "cbs_nl", "state": "ROLLED_BACK"}) + "\n")
+    late = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=p.KEEP_BACKUPS_DAYS + 1)
+    monkeypatch.setattr(p, "now_utc", lambda: late)
+    rnd.store.log.clear()
+    rnd.crawl_ended("2027-02-23T10:00:00+00:00")
+    assert rnd.round() == 0
+    gone = [k for op, k in rnd.store.log if op == "delete"]
+    assert len(gone) == 2 and all(k.startswith("_backup/publish_cbs_nl/") and "T." in k for k in gone)
+    assert "_backup/other/x" in rnd.store.o and rnd.status()["backups_removed"] == 2
+    assert rnd.run("--rollback", "T", "--apply") == 1, "said, not a crash"
+
+
+def test_all_sources_run_one_after_the_other_and_one_fault_does_not_stop_the_next(w, monkeypatch):
+    seen, real = [], p.main
+
+    def one(argv, store=None):
+        src = argv[argv.index("--source") + 1]
+        if src == "all":
+            return real(argv, store=store)
+        seen.append(src)
+        if len(seen) == 1:
+            raise SystemExit("REFUSING")
+        return 0
+    monkeypatch.setattr(p, "main", one)
+    assert p.main(["--source", "all", "--round"]) == 1 and seen == list(p.SOURCES)
+
+
+def test_the_mail_says_what_was_published_and_what_waits(rnd):
+    from tools import guard_heartbeat as gh
+    from updater import send_digest as sd
+    now = dt.datetime.now(dt.timezone.utc)
+    rnd.catalogue("T")
+    rnd.local("T", BASE[1:]), rnd.served("T", BASE)
+    rnd.local("NEW1", MORE), rnd.local("EMPTY", [("a", D(2020, 1, 1), None)])
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00", NEW1="A title", EMPTY="Another title")
+    assert rnd.round() == 0
+    beat = json.loads(json.dumps({"local_publish": gh._local_publish_beat(str(rnd.work))}))
+    text = "\n".join(sd.local_publish_lines(beat, now))
+    assert "cbs_nl new tables: published 1, waiting 0, refused 1 - ATTENTION EMPTY: EMPTY" in text
+    assert "ATTENTION 2 table(s) wait for a person" in text and "T: lost_rows: 1" in text
+    assert "1 row(s) wait for the public catalogue" in text
+    assert "gus_dbw publish round: ATTENTION it never ran" in text
+    assert "not checked for" in "\n".join(sd.local_publish_lines(beat, now + dt.timedelta(days=3)))
+    assert "UNKNOWN" in sd.local_publish_lines({"utc": "x"}, now)[0] and sd.local_publish_lines({"unreadable": "x"}, now) == []
 
 
 # ---------------------------------------------------------------- the lock and the limits

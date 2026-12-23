@@ -416,6 +416,57 @@ def gus_dbw_beat_lines(beat, now: dt.datetime) -> list:
         return [GUS_DBW_UNKNOWN.format(why="the workstation has no gus_dbw store directory")]
     return gus_dbw_summary_lines(g, now)
 
+LOCAL_PUBLISH_OLD_H = 48.0     # the desktop pass is due about once a day
+
+
+def local_publish_lines(beat, now: dt.datetime) -> list:
+    """What tools/publish_local_crawl.py --round sent of the locally crawled sources, and what waits for a person. From the
+    workstation's beat only. An unreadable beat is already said by gus_dbw_beat_lines, so it gives no second line."""
+    if not isinstance(beat, dict) or "unreadable" in beat:
+        return []
+    doc, out = beat.get("local_publish"), []
+    if not isinstance(doc, dict):
+        return ["     local publish: ATTENTION UNKNOWN - the workstation beat carries no publish status"]
+    for src, s in sorted(doc.items()):
+        head = f"     {src} publish round: "
+        if not isinstance(s, dict) or "unreadable" in s:
+            out.append(head + "ATTENTION the status could not be read: " + str(s)[:120])
+            continue
+        if s.get("absent"):
+            out.append(head + "ATTENTION it never ran on the workstation")
+            continue
+        if s.get("off"):
+            out.append(head + "ATTENTION switched off (no ENABLED file)")
+            continue
+        try:
+            age = _age_h(s["measured_utc"], now)
+        except (KeyError, TypeError, ValueError):
+            out.append(head + "ATTENTION the status has no readable time")
+            continue
+        old = f" ATTENTION not checked for {age:.0f} h;" if age > LOCAL_PUBLISH_OLD_H else ""
+        if not s.get("stamp"):
+            out.append(head + (old or " ").strip() + " no crawl round to publish yet")
+            continue
+        out.append(head.rstrip() + old + f" last run {s['stamp']}: {s.get('published', 0):,} published, "
+                   f"{s.get('current', 0):,} already current" + (f"; not finished: {s['ended_early']}" if s.get("ended_early") else ""))
+        new = s.get("new") or {}
+        why = "; ".join(f"{t}: {w}" for t, w in (new.get("refused") or {}).items())
+        out.append(f"     {src} new tables: published {new.get('published', 0)}, waiting {new.get('waiting', 0)}, refused "
+                   f"{new.get('refused_n', 0)}" + (f" - ATTENTION {why}" if why else ""))
+        if s.get("refused_n"):
+            out.append(f"     {src}: ATTENTION {s['refused_n']} table(s) wait for a person: "
+                       + "; ".join(f"{t}: {w}" for t, w in s["refused"].items()))
+        if s.get("held_n"):
+            out.append(f"     {src}: {s['held_n']} table(s) could not be taken this time: " + ", ".join(s["held"]))
+        for key, text in (("failed", "table(s) failed"), ("half_done", "table(s) with an upload that is not proved"),
+                          ("steps_failed", "step(s) failed")):
+            if s.get(key):
+                out.append(f"     {src}: ATTENTION {len(s[key])} {text}: " + ", ".join(map(str, s[key][:10])))
+        if s.get("catalogue_owed"):
+            out.append(f"     {src}: ATTENTION {s['catalogue_owed']} row(s) wait for the public catalogue (D1 sync)")
+    return out
+
+
 GUARD_BEAT_KEY = "_aqueduct/guard_heartbeat.json"
 NOTICES_RUN_LATE_H = 30.0     # the runner is due once a day from 09:00 UTC; a day plus retries is late
 
@@ -870,6 +921,7 @@ def main() -> None:
                          "data", "clean_full", "gus_dbw"), dt.datetime.now(dt.timezone.utc))
     else:
         _gpub = gus_dbw_beat_lines(_beat, dt.datetime.now(dt.timezone.utc))
+    _gpub = list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
     # GIANT UNITS: computed once, rendered in both bodies (same reason as fp). An unreadable rule is SAID, never a
     # silently empty section: a desktop_lane: skip store does not refresh on the scheduled pass.
     try:
@@ -1080,7 +1132,7 @@ def main() -> None:
             lines += _gpub
             lines.append("")
     elif _gpub:
-        lines.append("  gus_dbw (from the workstation beat; this runner has no first-pass store):")
+        lines.append("  gus_dbw and cbs_nl (from the workstation beat; this runner has no first-pass store):")
         lines += _gpub
         lines.append("")
     lines += _giant
@@ -1169,7 +1221,7 @@ def main() -> None:
                  else f"{esc(l.strip())}<br>") for l in _gpub))
     elif _gpub:
         notes_html += _note(
-            "<b>gus_dbw</b> — from the workstation beat (this runner has no first-pass store):<br>" + "".join(
+            "<b>gus_dbw and cbs_nl</b> — from the workstation beat (this runner has no first-pass store):<br>" + "".join(
                 (f"<b style='color:{amber};'>{esc(l.strip())}</b><br>" if "ATTENTION" in l
                  else f"{esc(l.strip())}<br>") for l in _gpub))
     if _giant:

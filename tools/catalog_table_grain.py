@@ -56,6 +56,18 @@ SOURCES = {
 }
 
 
+def titles_of(source: str, folder: str | None = None) -> dict:
+    """{table: the publisher's title}. A crawler's own _titles.json (cbs_nl writes it from CBS's list in every round) is
+    newer than the map under data/, which was made once by hand."""
+    titles = {}
+    for p in (os.path.join(ROOT, (SOURCES[source][1] or "").replace("/", os.sep)),
+              os.path.join(folder or os.path.join(STORE, source), "_titles.json")):
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as fh:
+                titles.update(json.load(fh))
+    return titles
+
+
 def _tables(source: str):
     """(table_id, abs_path) for every REAL table file of this source."""
     root = os.path.join(STORE, source)
@@ -163,12 +175,12 @@ def refresh_dates(con, sources, path: str, apply: bool) -> int:
     return 0
 
 
-def main() -> int:
+def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("sources", nargs="+", choices=sorted(SOURCES))
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--dates-from", help="only refresh the dates of the tables in this file; no table is added")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
 
     con = catalog_path.connect(write=True, timeout=180)
     con.execute("PRAGMA busy_timeout=180000")
@@ -186,13 +198,9 @@ def main() -> int:
             print(f"  {src}: licence {lic!r} has NO row in the license table — record its "
                   f"terms before cataloguing. Refusing.")
             return 2
-        titles = {}
-        if title_file:
-            p = os.path.join(ROOT, title_file.replace("/", os.sep))
-            if os.path.exists(p):
-                titles = json.load(open(p, encoding="utf-8"))
-            else:
-                print(f"  {src}: title map {title_file} missing — ids will be their own titles.")
+        titles = titles_of(src)
+        if title_file and not titles:
+            print(f"  {src}: title map {title_file} missing — ids will be their own titles.")
 
         tables = _tables(src)
         existing = {r[0] for r in con.execute(

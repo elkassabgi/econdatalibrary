@@ -257,6 +257,59 @@ def test_the_repull_flag_refuses_a_table_that_is_not_held(tmp_path, monkeypatch)
     assert mod.load_repull_requests(d) == {}, "nothing may be recorded when any id is refused"
 
 
+def _crawl(tmp_path, monkeypatch, tables, argv=(), held=()):
+    d, order = str(tmp_path), []
+    for t in held:
+        mod.record_modified(d, t, STAMP)
+    monkeypatch.setattr(mod, "OUT", d)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mod, "get_catalog", lambda: tables)
+    monkeypatch.setattr(mod, "ingest_table", lambda tid, *a, **k: order.append(tid) or 0)
+
+    def big(out, tabs):
+        order.append("big lane" + (" after the marker" if (tmp_path / "_round.json").exists() else ""))
+    monkeypatch.setattr(mod, "pick_big_repull", big)
+    monkeypatch.setattr("sys.argv", ["ingest_cbs_nl.py", *argv])
+    mod.main()
+    return order
+
+
+def test_a_finished_round_is_marked_before_the_big_lane(tmp_path, monkeypatch):
+    import json
+    tables = [{"Identifier": "A1", "Title": " Een tabel "}, {"Identifier": "B1", "ShortTitle": "Kort"}, {"Identifier": "C1"}]
+    assert _crawl(tmp_path, monkeypatch, tables) == ["A1", "B1", "C1", "big lane after the marker"]
+    r = json.loads((tmp_path / "_round.json").read_text())
+    assert r["tables"] == 3 and r["started_utc"] <= r["ended_utc"] and r["ended_utc"].endswith("+00:00")
+    assert json.loads((tmp_path / "_titles.json").read_text(encoding="utf-8")) == {"A1": "Een tabel", "B1": "Kort"}
+
+
+def test_a_partial_run_marks_no_round(tmp_path, monkeypatch):
+    tables = [{"Identifier": "A1", "Title": "x"}]
+    _crawl(tmp_path, monkeypatch, tables, argv=["--only", "A1"])
+    _crawl(tmp_path, monkeypatch, tables, held=[f"H{i}" for i in range(20)])       # a listing that broke off
+    _crawl(tmp_path, monkeypatch, [])
+    assert not (tmp_path / "_round.json").exists()
+
+
+def test_replace_waits_for_a_reader_and_then_gives_up(tmp_path, monkeypatch):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_text("new"), b.write_text("old")
+    fails, real, waits = [3], mod.os.replace, []
+
+    def replace(x, y):
+        if fails[0]:
+            fails[0] -= 1
+            raise PermissionError("in use")
+        real(x, y)
+    monkeypatch.setattr(mod.os, "replace", replace)
+    monkeypatch.setattr(mod.time, "sleep", waits.append)
+    mod.replace_file(str(a), str(b))
+    assert b.read_text() == "new" and len(waits) == 3
+    fails[0] = 10 ** 6
+    with pytest.raises(PermissionError):
+        mod.replace_file(str(b), str(a))
+
+
 def test_the_repull_flag_does_not_swallow_a_later_flag(tmp_path, monkeypatch):
     d = str(tmp_path)
     mod.record_modified(d, "7042mc", STAMP)

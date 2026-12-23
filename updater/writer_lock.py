@@ -46,6 +46,7 @@ def hold_local_crawl(sources, what: str) -> None:
 
 
 LOCAL_CRAWLS = ("cbs_nl", "gus_dbw")       # equal to updater.orchestrate.FIRSTPASS_DIRS (a test pins it)
+LOCAL_PUBLISH_WORK = r"F:\work\publish_local_crawl"           # receipts and status.json of tools/publish_local_crawl.py
 
 
 def lock_path(name: str) -> str:
