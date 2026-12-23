@@ -2865,6 +2865,20 @@ SOURCE_EMBEDS = {
 }
 
 
+def source_citation(rec):
+    """The citation a source page shows: the producer's own when the catalogue holds one, else the same facts
+    in the same order - the required credit line word for word (or the source's name), its address, and this
+    library. Until 2026-12-23 a page with no stored citation showed none (142 of 334 pages)."""
+    stored = rec.get("citation_long") or rec.get("citation_short")
+    if stored:
+        return stored
+    lead = " ".join((rec.get("attribution") or rec.get("name") or "").split()).rstrip(".")
+    if not lead:
+        return ""
+    home = f" Retrieved from {rec['homepage']}." if rec.get("homepage") else ""
+    return f"{lead}.{home} Compiled and redistributed by the Elkassabgi Data Library."
+
+
 def render_dataset_page(rec):
     # Honesty transform for GATED sources: the baked metadata sentence
     # "Compiled and redistributed by the Elkassabgi Data Library." is true only
@@ -3068,10 +3082,14 @@ def render_dataset_page(rec):
     body.append(f'<dl class="kv">{kv(lic_rows)}</dl>')
 
     # How to cite — producer FIRST, library second (Task#5).
-    if rec["citation_long"] or rec["citation_short"]:
-        cite = rec["citation_long"] or rec["citation_short"]
+    # A source with nothing to download here gets no composed citation: there is no file of ours to cite.
+    has_stored = bool(rec["citation_long"] or rec["citation_short"])
+    cite = source_citation(rec) if has_stored or (rec["reservable"] and not nys) else ""
+    if cite:
         body.append("<h2>How to cite</h2>")
         body.append(f'<div class="citation-block"><p>{esc(cite)}</p></div>')
+        body.append('<p class="proc">Add the series id and the date of your download. Publishers revise their data, '
+                    'so keep the file that you used.</p>')
         if rec["description_processing"]:
             body.append(f'<p class="proc"><b>Processing:</b> {esc(rec["description_processing"])}</p>')
 
