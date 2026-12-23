@@ -14,7 +14,7 @@ import pytest
 pq = pytest.importorskip("pyarrow.parquet")
 
 from tests.test_rekey_hagstofa_tables import (  # noqa: F401 - `world` is a fixture
-    CTRL, LAB_KEY, OLD_EIN, OLD_YEARS, PQ_KEY, PRE, TABLE, END, H, Pub, T, _apply, _lost_world, _rows_of,
+    CTRL, LAB_KEY, NEW_EIN, NEW_KYN, OLD_EIN, OLD_YEARS, PQ_KEY, PRE, TABLE, END, H, Pub, T, _apply, _lost_world, _rows_of,
     labels_doc, new_vars, stored_rows, world)
 
 ENDED = PRE[:-3] + "-ended.px"
@@ -73,6 +73,34 @@ def test_a_table_with_no_labels_entry_is_never_kept_as_ended(world):
     assert rc == T.REFUSED and "nobody can say what the codes" in out, out
     rc, out = _apply(world, r, "--keep-ended", TABLE)
     assert rc == T.REFUSED and world.s3.obj == world.before
+
+
+def test_ended_series_with_a_code_the_entry_does_not_name_are_refused(world):
+    """The entry exists and names Eining 0 and 1. The three old series of Eining=2 have no readable meaning."""
+    extra = [(f"{PRE}:Kyn={k}:Eining=2", END(y), 5.0) for y in OLD_YEARS for k in "012"]
+    world.plant(rows=stored_rows(extra_old=extra), labels=labels_doc())
+    rc, out, r = _dry(world)
+    assert r["ended"]["labels_entry"] and r["ended"]["series"] == 3
+    assert r["ended"]["series_with_a_code_the_entry_does_not_name"] == 3
+    assert rc == T.REFUSED and "3 of 3 ended series have a code" in out and "Eining=2" in out, out
+    rc, out = _apply(world, r, "--keep-ended", TABLE)
+    assert rc == T.REFUSED and world.s3.obj == world.before
+
+
+def test_a_matched_series_with_a_code_the_entry_does_not_name_is_counted_too(world):
+    """Kyn=Alls is matched by its key and the release starts later, so its old rows would be kept as ended."""
+    world.plant(rows=stored_rows(kyn=NEW_KYN, ein=NEW_EIN),
+                labels=labels_doc(kyn={k: v for k, v in NEW_KYN.items() if k != "Alls"}, ein=NEW_EIN))
+    rc, out, r = _dry(world, pub=Pub(new_vars(years=[str(y) for y in range(2015, 2027)])))
+    assert r["groups"]["old_only"] == 0 and r["ended"]["series"] == 6, r["groups"]
+    assert r["ended"]["series_with_a_code_the_entry_does_not_name"] == 2
+    assert rc == T.REFUSED and "2 of 6 ended series have a code" in out, out
+
+
+def test_named_series_are_not_counted(world):
+    _lost_world(world)
+    rc, out, r = _dry(world)
+    assert rc == T.OK and r["ended"]["series_with_a_code_the_entry_does_not_name"] == 0, out
 
 
 def test_a_second_reshape_takes_the_next_free_ended_id(world):
