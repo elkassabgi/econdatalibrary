@@ -162,6 +162,68 @@ def _collect_changed(t, keys, same_as_next, n_existing, out):
             out[s] = d
 
 
+# DID A MERGE REPLACE A STORED VALUE? (2026-12-23) Counted for the orchestrator, for every merge, whatever the caller
+# asked for. About 100 fetchers judge a pass by the ROWS it added; a publisher that only corrects numbers adds none, so
+# the pass read "no_change", the CSV step did not run and users kept the old value (ledger R1125, for all of them).
+REVISED_KEYS_CAP = 50_000
+_REVISED = {"rows": 0, "keys": {}, "all_named": True}
+
+
+def begin_revised_report() -> None:
+    """Start of one unit's run (orchestrate.run_once)."""
+    _REVISED.update(rows=0, keys={}, all_named=True)
+
+
+def revised_report() -> dict:
+    """{"rows": stored rows whose value a merge replaced, "keys": {series: None}, "all_named": are they all there}"""
+    return dict(_REVISED, keys=dict(_REVISED["keys"]))
+
+
+def _note_revised(t, keys, same_as_next, n_existing) -> None:
+    """Count the stored rows of the sorted table `t` that lose to a new row with another value (_same_vals, the
+    comparison of the changed-key report). Memory follows the number of re-fetched rows, not the size of the store.
+    A table without a `value` column is compared on every column that is not a key. A fault here must not stop a
+    merge; it counts as a revision, because a CSV made again is harmless and a CSV left old is not."""
+    if not n_existing or t.num_rows < 2:
+        return
+    try:
+        n = t.num_rows
+        sarn = pc.cast(same_as_next.combine_chunks() if hasattr(same_as_next, "combine_chunks") else same_as_next,
+                       pa.bool_())
+        is_new = pc.greater_equal(t.column("__i").combine_chunks(), pa.scalar(n_existing, pa.int64()))
+        old = pc.indices_nonzero(pc.and_(sarn, pc.and_(pc.invert(is_new.slice(0, n - 1)), is_new.slice(1, n - 1))))
+        if not len(old):
+            return
+        # the winner is the LAST row of the run: the row after `old`, or later where the new data repeats a key
+        win = pc.add(pc.cast(old, pa.int64()), pa.scalar(1, pa.int64()))
+        more = pa.concat_arrays([sarn, pa.array([False], pa.bool_())])      # does the run go on after this row?
+        step = pc.take(more, win)
+        while pc.any(step).as_py():
+            win = pc.add(win, pc.cast(step, pa.int64()))
+            step = pc.take(more, win)
+        cols = ["value"] if "value" in t.column_names else [c for c in t.column_names if c != "__i" and c not in keys]
+        differs = None
+        for c in cols:
+            col = t.column(c).combine_chunks()
+            d = pc.invert(_same_vals(pc.take(col, old), pc.take(col, win)))
+            differs = d if differs is None else pc.or_(differs, d)
+        if differs is None:
+            return
+        hit = pc.filter(old, differs)
+        if not len(hit):
+            return
+        _REVISED["rows"] += len(hit)
+        for k in pc.unique(pc.take(t.column(keys[0]).combine_chunks(), hit)).to_pylist():
+            if k not in _REVISED["keys"] and len(_REVISED["keys"]) >= REVISED_KEYS_CAP:
+                _REVISED["all_named"] = False
+                break
+            _REVISED["keys"][k] = None
+    except Exception as e:                                               # noqa: BLE001
+        print(f"[merge] the revised values could not be counted ({e!r}) - counted as a revision", flush=True)
+        _REVISED["rows"] += 1
+        _REVISED["all_named"] = False
+
+
 def _dedup(table, keys, _changed_out=None, _n_existing=0):
     keys = [k for k in keys if k in table.column_names]
     if not keys or table.num_rows == 0:
@@ -252,6 +314,7 @@ def _keep_last_sorted(t, keys, _changed_out=None, _n_existing=0):
         # itself is about to filter on — one pass, no second sort, and (crucially) no
         # possibility of the report and the dedup disagreeing about what a run is.
         _collect_changed(t, keys, same_as_next, _n_existing, _changed_out)
+    _note_revised(t, keys, same_as_next, _n_existing)
     return t.filter(keep).drop_columns(["__i"])
 
 

@@ -32,6 +32,7 @@ from .strategies import get as get_strategy
 from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
 from .strategies.fetchers import implemented as fetcher_implemented
 from .strategies.fetchers._common import begin_cursor_report, cursors_dropped, sane_since
+from .merge import begin_revised_report, revised_report
 from .errors import TransientError, DefinitiveError
 from core.csv_limit import FETCH_FIELD_LIMIT as _FETCH_FIELD_LIMIT
 from core.csv_limit import field_size_limit as _csv_field_size_limit
@@ -4224,6 +4225,25 @@ def _catalog_ids_for(source_id: str, changed_keys):
         con.close()
 
 
+def _revised_is_a_change(unit, res) -> None:
+    """A pass that added no row but REPLACED stored values is "ok", not "no_change": only then does the CSV step run
+    (_should_derive_csvs). merge.py counted the replaced values in every merge of this unit.
+
+    A Result with changed_keys is left alone: its fetcher compares values itself (PR 391). The set to derive is the
+    revised series alone when the fetcher's own cursors hold every one of them (the same key form, nothing cut);
+    otherwise everything the fetcher reported. Without any cursors the existing no-cursors rule books the debt."""
+    rep = revised_report()
+    if res.status != "no_change" or not rep["rows"] or getattr(res, "changed_keys", None) is not None:
+        return
+    cur = res.series_cursors or {}
+    if rep["all_named"] and rep["keys"] and all(k in cur for k in rep["keys"]):
+        res.changed_keys = {k: cur[k] for k in rep["keys"]}
+    res.status = "ok"
+    res.error = f"{rep['rows']:,} stored value(s) revised without a new row" + (f"; {res.error}" if res.error else "")
+    print(f"[orchestrator] {unit.key}: {rep['rows']:,} stored value(s) revised without a new row - the CSVs of "
+          f"{len(res.changed_keys) if res.changed_keys else len(cur):,} series are made again", flush=True)
+
+
 def run_once(sources=None, strategies=None, cadences=None, force=False, dry=False,
              store=None, blob=None, scheduled=False):
     store = store or StateStore()
@@ -4708,7 +4728,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # what a first run passes.
             with _unit_deadline(unit.key, _unit_window_min()), _csv_field_size_limit(FETCH_CSV_FIELD_LIMIT):
                 begin_cursor_report()
+                begin_revised_report()
                 res = strat.run(unit, since=sane_since((us or {}).get("last_obs_date")))
+            _revised_is_a_change(unit, res)
             # A CAP THAT DROPPED A KEY IS NEVER SILENT (_common._CURSORS_DROPPED): the debt is booked below, where
             # cursor_cap_hit is read. Not when the Result names its changed set: then the cursors are freshness only.
             if cursors_dropped() and getattr(res, "changed_keys", None) is None:

@@ -1,0 +1,164 @@
+"""A pass that only corrects stored values makes the CSVs of the corrected series (2026-12-23).
+
+About 100 fetchers call a pass "no_change" when it added no row. A revised GDP number adds no row: the store had it,
+the CSV step did not run, and the user kept the old number. merge.py now counts every replaced value, and the
+orchestrator turns such a pass into "ok". Real run_once, real merges (in memory and bounded), real local store.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import random
+
+import pytest
+
+pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
+
+from tests.test_drain_retry_on_no_change import SRC, _Strategy, rig  # noqa: E402,F401 - rig is a fixture
+from updater import config, merge, orchestrate  # noqa: E402
+from updater.strategies.fetchers import _common as C  # noqa: E402
+
+D1, D2 = dt.date(2026, 6, 30), dt.date(2026, 9, 30)
+BASE = [("A", D1, 1.0), ("A", D2, 2.0), ("B", D1, 3.0), ("C", D1, None), ("D", D1, float("nan"))]
+
+
+def _tbl(rows):
+    return pa.table({"series_key": pa.array([r[0] for r in rows], pa.string()),
+                     "obs_date": pa.array([r[1] for r in rows], pa.date32()),
+                     "value": pa.array([r[2] for r in rows], pa.float64())})
+
+
+def _mem(path, new):
+    return merge.merge_and_write(path, new)
+
+
+def _bounded(path, new):
+    return merge.merge_and_write_bounded(path, new, in_memory_max_bytes=0, in_memory_max_new_rows=0, batch_rows=2)
+
+
+CASES = {
+    "the same data again": (BASE, 0, set()),
+    "one value revised": ([("A", D1, 1.5)], 1, {"A"}),
+    "the last digit": ([("B", D1, 3.0000000000000004)], 1, {"B"}),
+    "a value where there was none": ([("C", D1, 7.0)], 1, {"C"}),
+    "a value withdrawn": ([("B", D1, None)], 1, {"B"}),
+    "a new period only": ([("A", dt.date(2026, 12, 31), 9.0)], 0, set()),
+    "two series, one unchanged row": ([("A", D1, 8.0), ("A", D2, 2.0), ("B", D1, 8.0)], 2, {"A", "B"}),
+    "the new data repeats a key, the last one wins and is new": ([("A", D1, 1.0), ("A", D1, 6.0)], 1, {"A"}),
+    "the new data repeats a key, the last one is the stored value": ([("A", D1, 6.0), ("A", D1, 1.0)], 0, set()),
+}
+
+
+@pytest.mark.parametrize("how", [_mem, _bounded], ids=["in memory", "bounded"])
+@pytest.mark.parametrize("name", CASES)
+def test_1_the_merge_counts_replaced_values_and_only_them(tmp_path, name, how):
+    p = str(tmp_path / "s.parquet")
+    _mem(p, _tbl(BASE))
+    merge.begin_revised_report()
+    how(p, _tbl(CASES[name][0]))
+    rep = merge.revised_report()
+    assert (rep["rows"], set(rep["keys"]), rep["all_named"]) == (CASES[name][1], CASES[name][2], True)
+
+
+def test_1_a_first_publish_revises_nothing(tmp_path):
+    merge.begin_revised_report()
+    _mem(str(tmp_path / "s.parquet"), _tbl(BASE + BASE))
+    assert merge.revised_report()["rows"] == 0
+
+
+def test_1_random_tables_against_a_plain_dict(tmp_path):
+    rnd = random.Random(20261223)
+    for i in range(60):
+        def rows(n):
+            return [(rnd.choice("ABCDE"), dt.date(2026, 1, rnd.randint(1, 4)), rnd.choice([None, 1.0, 2.0, 3.0]))
+                    for _ in range(n)]
+        old, new = rows(rnd.randint(1, 15)), rows(rnd.randint(1, 15))
+        p = str(tmp_path / f"r{i}.parquet")
+        _mem(p, _tbl(old))
+        before, after = {r[:2]: r[2] for r in old}, {r[:2]: r[2] for r in new}
+        want = {k for k in after if k in before and before[k] != after[k]}
+        merge.begin_revised_report()
+        (_mem if i % 2 else _bounded)(p, _tbl(new))
+        rep = merge.revised_report()
+        assert (rep["rows"], set(rep["keys"])) == (len(want), {k[0] for k in want}), (old, new)
+
+
+def test_1_a_table_without_a_value_column_compares_the_other_columns(tmp_path):
+    p = str(tmp_path / "w.parquet")
+
+    def wide(x):
+        return pa.table({"id": ["a", "b"], "open": [1.0, 2.0], "close": [3.0, x]})
+    merge.merge_and_write(p, wide(4.0), dedup_keys=("id",))
+    merge.begin_revised_report()
+    merge.merge_and_write(p, wide(4.0), dedup_keys=("id",))
+    assert merge.revised_report()["rows"] == 0
+    merge.merge_and_write(p, wide(5.0), dedup_keys=("id",))
+    assert set(merge.revised_report()["keys"]) == {"b"}
+
+
+def test_1_a_fault_in_the_count_does_not_stop_the_merge_and_counts_as_a_revision(tmp_path, monkeypatch):
+    p = str(tmp_path / "s.parquet")
+    _mem(p, _tbl(BASE))
+    merge.begin_revised_report()
+    monkeypatch.setattr(merge, "_same_vals", lambda a, b: (_ for _ in ()).throw(RuntimeError("planted")))
+    _mem(p, _tbl([("A", D1, 1.5)]))
+    assert pq.read_table(p).num_rows == len(BASE)
+    assert merge.revised_report()["rows"] == 1 and not merge.revised_report()["all_named"]
+
+
+# ---- the whole pass ---------------------------------------------------------------------------------------------
+
+class Src:
+    """A fetcher of the common shape: merge, count added rows, report a cursor for every series it read."""
+
+    def __init__(self, rig, mp):  # noqa: F811
+        self.rig, self.cursors = rig, True
+        self.path = os.path.join(config.source_dir(SRC), "x.parquet")
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        mp.setattr(orchestrate, "_map_changed", lambda s, ch, merge_measured: ([f"{s}:{k}" for k in ch], []))
+
+    def turn(self, rows, cap=C.CURSOR_CAP):
+        def update(unit, since=None):
+            before = pq.read_table(self.path).num_rows if os.path.exists(self.path) else 0
+            n, last = merge.merge_and_write(self.path, _tbl(rows))
+            tally = C.Tally()
+            tally.added_unit(max(0, n - before))
+            return C.finalize(tally, n, last, source=SRC, merged_rows=len(rows),
+                              series_cursors=C.cursors_from_table(_tbl(rows), cap=cap) if self.cursors else None)
+        self.rig.derived.clear()
+        s = _Strategy(vintage="v2")
+        s.run = update
+        ((_u, status),) = self.rig.run(strategy=s)
+        return status, {i.split(":", 1)[1] for i in self.rig.derived}
+
+
+@pytest.fixture
+def src(rig, monkeypatch):  # noqa: F811
+    x = Src(rig, monkeypatch)
+    assert x.turn(BASE) == ("ok", {"A", "B", "C", "D"})
+    assert x.turn(BASE) == ("no_change", set()), "the same data again is no change and makes nothing"
+    return x
+
+
+def _row(src):
+    return src.rig.state.db.execute("SELECT last_error FROM unit_state WHERE source_id=?", (SRC,)).fetchone()[0]
+
+
+def test_2_a_revision_makes_the_csv_of_the_revised_series_only(src):
+    rows = [("A", D1, 1.25)] + BASE[1:]
+    assert src.turn(rows) == ("ok", {"A"})
+    assert "1 stored value(s) revised without a new row" in _row(src)
+    assert src.turn(rows) == ("no_change", set()), "the count does not leak into the next pass"
+
+
+def test_2_a_cut_cursor_report_hands_over_what_it_has_and_books_the_rest(src):
+    rows = BASE[:2] + [("B", D1, 9.0)] + BASE[3:]
+    assert src.turn(rows, cap=1) == ("ok", {"A"}), "B is not in the report, so the narrow set may not be used"
+    assert SRC in {r["source_id"] for r in src.rig.state.full_rederives_owed()}
+
+
+def test_2_a_revision_without_any_cursor_is_owed_and_not_quiet(src):
+    src.cursors = False
+    assert src.turn([("B", D1, 9.0)])[0] == "partial"
+    assert SRC in {r["source_id"] for r in src.rig.state.full_rederives_owed()}
