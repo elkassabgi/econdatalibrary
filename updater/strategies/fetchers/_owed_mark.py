@@ -18,6 +18,8 @@ FORMS (key `form`):
              `rest` (optional; None = every key): owed keys that this Result could NOT carry, because their part of the
              store was not read. When the hand-over is settled, exactly these stay owed. Code older than 2026-12-23
              does not know `rest` and drops it: before a return to such code, write the recovery mark (see load).
+             Code from before PR 391 does not read the mark at all: a return that far loses each open debt, so let a
+             pass settle the mark first ({}), or make the CSVs of the keys that it names by hand.
   `unread` (optional, any form): {part of the source, or key: {"since": first pass that could not pay it, "why": reason}}.
              For the reader; no debt is ever settled by it.
 Too much is handed over in doubt, never too little: a CSV derived again from the same store is identical.
@@ -131,12 +133,24 @@ class OwedMark:
             return f"state not readable ({type(e).__name__})"
         return rows[0] if len(rows) == 1 else (None if not rows else f"{len(rows)} units")
 
-    def debt(self, store_rows: int):
+    def debt(self, store_rows):
         """(owes, keys, mark): what earlier passes still owe, and the mark to restore if this pass publishes nothing.
-        `keys` is a set of store keys or ALL. A debt found to be settled is written down at once."""
+        `keys` is a set of store keys or ALL. A debt found to be settled is written down at once.
+
+        `store_rows`: the NUMBER of rows that the store holds, or a function that counts them (insee_bdm: many files); it
+        is called only if no mark exists. Anything else is refused, whatever the mark says: it would never equal the
+        recorded count, so beside a store without a mark it would owe every key and raise nothing."""
+        def number(n):
+            if isinstance(n, bool) or not isinstance(n, int):
+                raise TypeError(f"{self.source}: debt() takes the number of stored rows, or a function that gives it, "
+                                f"got {type(n).__name__}")
+            return n
+        if not callable(store_rows):
+            number(store_rows)
         m = self.load()
         row = self._unit_row()
         if m is None:
+            store_rows = number(store_rows() if callable(store_rows) else store_rows)
             if not store_rows:
                 return False, set(), {}
             if isinstance(row, tuple) and row[0] == "ok" and row[1] == store_rows and not _lost(row[2]):
