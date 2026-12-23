@@ -424,14 +424,14 @@ def main() -> int:
                     help="override the R383/R530 mirror preflight - ONLY for sources "
                          "whose run_location is local (their local store IS the truth); "
                          "for a cloud source this rewrites served CSVs to a stale vintage")
+    ap.add_argument("--proof", default=None,
+                    help="--clear-owed-only asks for the proof file of a complete run (core/csv_proof.py) that began "
+                         "after the booking: name it here when the campaign ran under another ECONDL_ROOT "
+                         "(default: logs/csv_complete_<source>.json)")
     ap.add_argument("--clear-owed-only", action="store_true",
                     help="run ONLY the durable full_rederive_owed clear (pull->clear->push) "
                          "for --source and exit - for finishing a campaign whose stamp was "
-                         "deferred by a live heavy pass, AFTER verifying the campaign. It needs the "
-                         "proof file of a complete run (core/csv_proof.py) that began after the booking")
-    ap.add_argument("--proof", default=None,
-                    help="with --clear-owed-only: the proof file, when the campaign ran under another "
-                         "ECONDL_ROOT (default: logs/csv_complete_<source>.json)")
+                         "deferred by a live heavy pass, AFTER verifying the campaign")
     ap.add_argument("--after-desktop-derive", action="store_true",
                     help="with --clear-owed-only, for a registry `csv_misses: desktop_owed` source: "
                          "confirm its unmapped keys were re-derived with the source's own desktop tool")
