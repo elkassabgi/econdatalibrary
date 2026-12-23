@@ -172,3 +172,20 @@ def test_un_wpp(here, monkeypatch, fault, says):
     res = m.update(UNIT, None)
     assert res.status == "partial" and "a: " in res.error and says in res.error
     assert (d / "b.parquet").exists(), "the other file is merged"
+
+
+@pytest.mark.parametrize("fault,says", [(_answer(404), "HTTP 404"), (_answer(200, b"<html>"), "0 rows")])
+def test_rba(here, monkeypatch, fault, says):
+    from updater.strategies.fetchers import rba as m
+    d = here(m)
+    a, b, c = (f"/statistics/tables/csv/{n}.csv" for n in "abc")
+    _store(d / m.PARQUET, ["SA"])
+    m._save_sidecar(str(d), {a: "Mon, 01 Dec 2025 00:00:00 GMT"})
+    page = "".join(f'<a href="{x}">' for x in (a, b, c)).encode()
+    good = ("\n" * 10 + "Series ID,SB\n01-Nov-2026,2.0\n").encode()
+    monkeypatch.setattr(m.requests.Session, "get", lambda self, url, **k: (
+        fault if url.endswith((a, c)) else _answer(200, good if url.endswith(b) else page)))
+    res = m.update(UNIT, None)
+    assert res.status == "partial" and a in res.error and says in res.error
+    assert c not in res.error, "the file c never gave a row"
+    assert set(pq.read_table(d / m.PARQUET).column("series_key").to_pylist()) == {"SA", "SB"}
