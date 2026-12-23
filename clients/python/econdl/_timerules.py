@@ -113,8 +113,8 @@ OTHER_YEAR_TABLES: dict[str, dict[str, str]] = {
 TWELVE_MONTH_TABLES: dict[str, str] = {"eurostat": "^prc_hicp_mv12"}
 # Yearly rows whose value covers several years: averages and sums of three or five years, long-term averages, and
 # shares of persons over two to four years. The titles of the publisher say so. A percentage change against an earlier
-# year (tipsex10) is not in the list: its value belongs to its own year. hlth_cd_ypyll is not in it either: its values
-# for a country of one region move from year to year as those of the yearly table of countries do.
+# year (tipsex10) is not in the list: its value belongs to its own year. hlth_cd_ypyll is not in it either: Eurostat's
+# notes on the causes of death (hlth_cdeath) say that it was "changed from 3-year average to annual data".
 SEVERAL_YEAR_TABLES: dict[str, str] = {
     "eurostat": "^hlth_cd_y(cdr[2fmt]|inf[or]|nr[fmt]|perro|perrto|ro|sdr[12])$|^ilc_lvhl36$|^tepsr_wc230$"
                 "|^tips(bp|un)10$|^proj_25r(aasfr|alexp|dbal)$|^env_wat_ltaa$|^ten00001$|^ilc_li51$|^ilc_di30[bc]$",

@@ -71,8 +71,11 @@ wide = econdl.join_periods(df)                # one row per period, one column p
   yearly row gets no period and the reason `year_can_be_a_financial_year`, `..._school_year` or `..._farm_year`. These are:
   Australia (`abs`), the yearly rows of the direct IMF sources, GDP and GNI of UNCTAD,
   UNESCO, `istat`, the education and crop tables of `eurostat`, and the livestock tables of FAO. When you know that the
-  year is a calendar year, say it: `rules={"imf_fm_direct:FM:DEU.A.X": TimeRule("annual", "end")}`. A rule for a whole
-  source is your statement about all its series. The client cannot know every special year, so read the publisher's notes.
+  year is a calendar year, say it. One rule for a whole source: `rules={"imf_er_direct": TimeRule("annual", "end")}`. It is
+  your statement about all its series, and a quarterly or monthly series of that source in the same frame is then refused.
+  One rule for one series: `rules={"imf_fm_direct:FM:DEU.A.X": TimeRule("annual", "end")}`. When `join_periods` stops for
+  such a series, its error text shows the rule to copy. The client cannot know every special year, so read the
+  publisher's notes.
 - State what you know from the publisher:
 
 ```python

@@ -24,6 +24,7 @@ is only a part of the time of the observation. No rule of the caller turns it in
 from __future__ import annotations
 
 import datetime as dt
+import json
 import math
 import re
 import warnings
@@ -635,6 +636,24 @@ def time_standard(tidy: pd.DataFrame, *, rules: Mapping[str, TimeRule] | None = 
     return out
 
 
+def _rule_line(dropped: dict, guessed: dict, mixed: set) -> str:
+    """One rule that the reader can copy, for the first series that a rule can help; "" when none can. It is a statement
+    of the reader about the publisher, so the text says what to check first. ``mixed``: sources with other series in
+    the frame; a rule for the whole source would meet those too."""
+    for name, why in dropped.items():
+        source = name.split(":", 1)[0]
+        if any(w.startswith("year_can_be_a_") for w in why):
+            key = source if source in OTHER_YEARS and source not in mixed else name
+            check, rule = "uses the calendar year", ("annual", "start" if DECLARED.get(source) == START else "end")
+        elif name in guessed and guessed[name][1] in ("start", "end"):
+            key, check, rule = name, "gives this frequency", guessed[name]
+        else:
+            continue
+        key = json.dumps(key, ensure_ascii=False)
+        return f'\nIf the publisher {check}, say it: rules={{{key}: TimeRule("{rule[0]}", "{rule[1]}")}}'
+    return ""
+
+
 def _phase(first: dt.date, freq: str):
     """What must be equal for two series to share a calendar."""
     if freq == "daily":
@@ -690,7 +709,7 @@ def join_periods(tidy: pd.DataFrame, *, frequency: str | None = None, basis: Ite
     for name, (_source, _sid, _cids, ix) in _group(t, catalog_id).items():
         for i in ix:
             names[i] = name
-    good, dropped, other = {}, {}, {}
+    good, dropped, other, guessed = {}, {}, {}, {}
 
     def drop(where, sid, why):
         where.setdefault(sid, {}).setdefault(why, 0)
@@ -699,8 +718,10 @@ def join_periods(tidy: pd.DataFrame, *, frequency: str | None = None, basis: Ite
     cols = zip(names, t["period_start"], t["period_end"], t["frequency"], t["time_basis"], t["time_reason"],
                t["future"], t["not_ended"], t["value"])
     flags: dict = {}
-    for sid, first, last, freq, bas, reason, future, not_ended, value in cols:
+    for (sid, first, last, freq, bas, reason, future, not_ended, value), stamp in zip(cols, t["time_stamp"]):
         if _is_missing(first) or bas not in accept:
+            if bas == "inferred":
+                guessed[sid] = (freq, stamp)
             drop(dropped, sid, reason or f"basis_{bas}_not_accepted")
         elif want and freq != want:
             drop(other, sid, f"frequency_is_{freq}")
@@ -717,7 +738,8 @@ def join_periods(tidy: pd.DataFrame, *, frequency: str | None = None, basis: Ite
         msg = f"{len(dropped)} series have rows with no accepted period: {text(dropped)}"
         if on_unknown == "raise":
             raise TimeStandardError(msg + ". State a rule with rules= or a frequency with frequencies=, accept basis "
-                                          "'inferred', or use on_unknown='drop'.")
+                                          "'inferred', or use on_unknown='drop'."
+                                    + _rule_line(dropped, guessed, {s.split(":", 1)[0] for s in (*good, *other)}))
         warnings.warn("econdl.join_periods left out rows: " + msg, stacklevel=2)
     if other:
         warnings.warn(f"econdl.join_periods left out {len(other)} series that are not {want}: {text(other)}",

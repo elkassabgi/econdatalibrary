@@ -77,6 +77,22 @@ refuses(edl_join_periods(rbind(a, u[names(a)])), "basis_inferred_not_accepted (4
 stopifnot(nrow(suppressWarnings(edl_join_periods(rbind(a, u[names(a)]), basis = c("declared", "inferred")))) == 4)
 d <- warns(edl_join_periods(rbind(a, u[names(a)]), on_unknown = "drop"), "nosuch:Z")
 stopifnot(attr(d, "edl_time_dropped")$series == "nosuch:Z", attr(d, "edl_time_dropped")$rows == 4)
+# The error shows a rule to copy, and the rule works as it stands.
+told <- function(...) {
+  m <- tryCatch({ suppressWarnings(edl_join_periods(...)); "no error" }, error = conditionMessage)
+  if (grepl("say it: rules = ", m, fixed = TRUE)) sub("\n.*$", "", sub("^.*say it: rules = ", "", m)) else m
+}
+imf <- f("ER:USA.A", y(2010, 2020), source = "imf_er_direct"); line <- told(imf)
+stopifnot(line == 'list("imf_er_direct" = c("annual", "end"))',
+          nrow(edl_join_periods(imf, rules = eval(parse(text = line)))) == 11,
+          told(f("FAO_QA:1", y(2010, 2020, "-01-01"), source = "fao_qa")) == 'list("fao_qa" = c("annual", "start"))',
+          told(rbind(imf, f("ER:USA.Q", c("2019-03-31", "2019-06-30"), source = "imf_er_direct"))) ==
+            'list("imf_er_direct:ER:USA.A" = c("annual", "end"))',
+          told(f("freq=A:geo=DE", y(2010, 2020), source = "eurostat"),
+               catalog_id = c("freq=A:geo=DE" = "eurostat:educ_uoe_enra02")) ==
+            'list("eurostat:freq=A:geo=DE" = c("annual", "end"))',
+          told(u) == 'list("nosuch:Z" = c("annual", "end"))',
+          !grepl("say it", told(f("FAO_PP:1", y(2010, 2020, "-01-01"), source = "fao_pp"))))
 # One inner key in two sources stays two series.
 two <- rbind(f("A.1", y(2010, 2012), source = "unctad_merchantfleet"), f("A.1", y(2013, 2015), source = "unctad_biotrademerch"))
 stopifnot(c("unctad_merchantfleet:A.1", "unctad_biotrademerch:A.1") %in% names(edl_join_periods(two)))

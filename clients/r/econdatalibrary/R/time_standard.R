@@ -471,6 +471,27 @@ edl_time_standard <- function(df, rules = list(), frequencies = character(0), as
   df
 }
 
+# One rule that the reader can copy, for the first series that a rule can help; "" when none can. It is a statement of
+# the reader about the publisher, so the text says what to check first.
+.edl_rule_line <- function(bad, df, name, why) {
+  for (s in unique(bad$series)) {
+    src <- sub(":.*$", "", s); at <- which(name == s & nzchar(why))
+    if (any(startsWith(why[at], "year_can_be_a_"))) {
+      # A rule for the whole source would also meet its series of another frequency.
+      mixed <- any(sub(":.*$", "", name[!nzchar(why) | startsWith(why, "frequency_is_")]) == src)
+      key <- if (src %in% names(.EDL_OTHER_YEARS) && !mixed) src else s
+      check <- "uses the calendar year"; rule <- c("annual", if (.edl_family(src) == "start") "start" else "end")
+    } else {
+      at <- at[df$time_basis[at] %in% "inferred" & df$time_stamp[at] %in% c("start", "end")]
+      if (!length(at)) next
+      key <- s; check <- "gives this frequency"; rule <- c(df$frequency[at[1]], df$time_stamp[at[1]])
+    }
+    return(paste0("\nIf the publisher ", check, ", say it: rules = list(", encodeString(key, quote = "\""), " = c(\"",
+                  rule[1], "\", \"", rule[2], "\"))"))
+  }
+  ""
+}
+
 #' Join series on the period, not on equal dates.
 #'
 #' An annual series stored as 1 January and one stored as 31 December meet in the same row. The function stops
@@ -511,8 +532,11 @@ edl_join_periods <- function(df, frequency = NULL, basis = c("declared", "user")
   text <- function(d) .edl_some(paste0(d$series, ": ", d$reason, " (", d$rows, " rows)"), 20)
   bad <- count(nzchar(why) & !other)
   if (!is.null(bad)) {
+    # R prints only the first 1000 bytes of an error, so the list of the series comes last.
+    if (on_unknown == "raise") stop("econdatalibrary: rows with no accepted period. State a rule with rules= or a ",
+      "frequency with frequencies=, accept basis \"inferred\", or use on_unknown = \"drop\".",
+      .edl_rule_line(bad, df, name, why), "\nThe rows: ", text(bad))
     msg <- paste0("econdatalibrary: rows with no accepted period: ", text(bad))
-    if (on_unknown == "raise") stop(msg)
     warning(msg, call. = FALSE)
   }
   left <- count(other)

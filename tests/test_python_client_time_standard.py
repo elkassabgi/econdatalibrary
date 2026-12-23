@@ -156,6 +156,28 @@ def test_the_join_refuses_an_inferred_period_and_says_which_series():
     assert k.attrs["econdl_time_dropped"] == {"nosuch:Y": {"basis_inferred_not_accepted": 11}}
 
 
+def test_the_error_of_the_join_shows_a_rule_to_copy():
+    def told(df, **kw):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with pytest.raises(TimeStandardError) as e:
+                join_periods(df, **kw)
+        return str(e.value).partition("say it: rules=")[2]
+    ends, a = years(2010, 2020), "ER:USA.A"
+    imf, line = frame(a, ends, "imf_er_direct"), '{"imf_er_direct": TimeRule("annual", "end")}'
+    assert told(imf) == line
+    assert len(join_periods(imf, rules=eval(line))) == 11                      # the line works as it stands
+    assert told(frame("FAO_QA:1", years(2010, 2020, 1, 1), "fao_qa")) == '{"fao_qa": TimeRule("annual", "start")}'
+    # another frequency of the same source: a rule for the whole source would refuse that series
+    line = '{"imf_er_direct:ER:USA.A": TimeRule("annual", "end")}'
+    assert told(pd.concat([imf, frame("ER:USA.Q", steps(D(2019, 3, 31), 8, "q"), "imf_er_direct")])) == line
+    school = {"freq=A:geo=DE": "eurostat:educ_uoe_enra02"}                     # one table of a source, never all of them
+    line = '{"eurostat:freq=A:geo=DE": TimeRule("annual", "end")}'
+    assert told(frame("freq=A:geo=DE", ends, "eurostat"), catalog_id=school) == line
+    assert told(frame("Y", years(2010, 2020, 1, 1), "nosuch")) == '{"nosuch:Y": TimeRule("annual", "start")}'
+    assert told(frame("FAO_PP:1", years(2010, 2020, 1, 1), "fao_pp")) == ""     # no rule can help
+
+
 def test_a_series_of_another_frequency_is_left_out_with_its_name():
     a, m = frame("EXR.A.USD", years(2010, 2020), "ecb"), frame("EXR.M.USD", steps(D(2019, 1, 1), 24, "m"), "ecb")
     with pytest.raises(TimeStandardError, match="different frequencies"):
