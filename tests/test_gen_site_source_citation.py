@@ -101,6 +101,16 @@ def test_the_table_prints_no_note_of_our_own(G):
     assert ours.search("Source: Statistics Sweden (recommended, not required for CC0 open data)"), "control"
 
 
+def test_ggdc_names_both_databases_and_both_maddison_versions(G):
+    rec = _rec(G, "ggdc")
+    assert rec["name"].endswith("Maddison Project Database and Penn World Table")
+    for t in ("version 2020. Bolt, Jutta and Jan Luiten van Zanden (2020)", "version 2023: Bolt, Jutta and Jan Luiten van Zanden (2024)",
+              "Feenstra, Robert C."):
+        assert t in rec["citation_long"], t
+    for prefix in ("PWT10", "PWT11", "MADDISON is", "MADDISON23"):      # docs/runbook/ggdc.md
+        assert prefix in rec["citation_note"], prefix
+
+
 def test_the_authors_that_the_publishers_name_are_there(G):
     for sid, author in {"vdem": "Coppedge", "cepii_gravity": "Conte", "efw": "Gwartney", "pwt": "Feenstra",
                         "penn_world_table": "Feenstra", "ggdc": "Bolt", "gapminder": "free material"}.items():

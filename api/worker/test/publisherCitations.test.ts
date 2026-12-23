@@ -61,6 +61,11 @@ test("maddison is cited as the version that is served", () => {
   assert.match(table.maddison.citation!, /version 2020\. Bolt, Jutta and Jan Luiten van Zanden \(2020\)/);
 });
 
+test("ggdc holds two Maddison versions, and its citation names both", () => {
+  assert.match(table.ggdc.citation!, /version 2020\. Bolt/);
+  assert.match(table.ggdc.citation!, /version 2023: Bolt/);
+});
+
 test("BACI: the date that CEPII states, with the day it was read, and no release number", () => {
   // The licence asks for the date of the last update. That our file is that release is not proven.
   const said = "last update stated by CEPII: January 30, 2026 (read on December 23, 2026)";
