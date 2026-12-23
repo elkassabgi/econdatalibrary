@@ -181,10 +181,11 @@ $cmds = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.C
 foreach ($c in $cmds) {
     $name = $c.GetCommandName()
     $t = $c.Extent.Text
-    if ($t -match '\$noProgFile' -or $t -match '\$stampFile') {
+    if ($t -match '\$noProgFile' -or $t -match '\$stampFile' -or $t -match '\$emptyFile') {
         "CMD|" + $name + "|" + (Conds $c) + "|" + (Flat $t)
     }
-    if ($name -in @('Test-WindowShouldHold', 'Test-NoProgressShouldStamp', 'Get-StampAgeHours')) {
+    if ($name -in @('Test-WindowShouldHold', 'Test-NoProgressShouldStamp', 'Get-StampAgeHours',
+                    'Test-EmptyPassShouldStamp', 'Get-EmptyPassHold')) {
         $els = $c.CommandElements
         $pairs = @()
         for ($i = 1; $i -lt $els.Count; $i++) {
@@ -211,7 +212,8 @@ foreach ($f in $ifs) {
 $assigns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)
 foreach ($a in $assigns) {
     $l = $a.Left.Extent.Text
-    if ($l -in @('$noProg', '$hold', '$noProgFile', '$stampFile', '$script:NoProgressAgeHours')) {
+    if ($l -in @('$noProg', '$hold', '$noProgFile', '$stampFile', '$script:NoProgressAgeHours',
+                 '$emptyFile', '$empty')) {
         "ASSIGN|" + $l + "|" + (Conds $a) + "|" + (Flat $a.Right.Extent.Text)
     }
 }
@@ -224,6 +226,8 @@ HOLD_ARGS = {"UntilCronMin": "$untilCron", "WantBlockMin": "$WantBlockMin", "Sin
 NOPROG_ARGS = {"PushRc": "$pushRc", "Crashed": "$crashed", "HardStopped": "($hardStopped -or $rc -eq 124)",
                "Manual": "([bool]$Only -or [bool]$Force)", "PulledState": "(-not $selfHosted)",
                "Advanced": "$advanced"}
+
+EMPTY_ARGS = {"Manual": "([bool]$Only -or [bool]$Force)", "Advanced": "$advanced"}
 
 
 def _runner_probe(tmp_path, path=RUNNER):
@@ -304,6 +308,28 @@ def _runner_violations(tmp_path, path=RUNNER):
     got = one_call("Test-NoProgressShouldStamp")
     if got != NOPROG_ARGS:
         v.append(f"Test-NoProgressShouldStamp arguments {got} != {NOPROG_ARGS}")
+    # --- after T0 (P7): the empty-pass stamp, its one writer, and the one hold that reads it ---
+    ef, em = one("$emptyFile"), one("$empty")
+    if ef and ef[2] != "Join-Path $logDir 'local_heavy.last_empty'":
+        v.append(f"$emptyFile must be logs/local_heavy.last_empty: {ef}")
+    if em and (em[1] != "$selfHosted" or not em[2].startswith("Test-EmptyPassShouldStamp ")):
+        v.append(f"$empty must come from Test-EmptyPassShouldStamp, only after T0: {em}")
+    got = one_call("Test-EmptyPassShouldStamp")
+    if got != EMPTY_ARGS:
+        v.append(f"Test-EmptyPassShouldStamp arguments {got} != {EMPTY_ARGS}")
+    ewriters = [c for c in cmds if c[0] in WRITERS and "$emptyFile" in c[2]]
+    if (len(ewriters) != 1 or ewriters[0][1] != "$selfHosted && $empty.Stamp"
+            or "-Value ((Get-Date).ToUniversalTime().ToString('o'))" not in ewriters[0][2]):
+        v.append(f"exactly one write of $emptyFile, in UTC, after T0 and under $empty.Stamp: {ewriters}")
+    got = one_call("Get-EmptyPassHold")
+    if got != {"Path": "$emptyFile", "BackoffH": "$NoProgressBackoffH"}:
+        v.append(f"Get-EmptyPassHold arguments {got}")
+    body = open(path, encoding="utf-8-sig").read().replace("\r\n", "\n")
+    stmts = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    line = "if ((Get-EmptyPassHold -Path $emptyFile -BackoffH $NoProgressBackoffH).Hold) { exit 0 }"
+    age_line = "$script:NoProgressAgeHours = Get-StampAgeHours -Path $noProgFile"
+    if stmts.count(line) != 1 or stmts[stmts.index(line) - 1] != age_line:
+        v.append("the empty-pass hold must leave the tick, right after the stamp age is read under $IfDue")
     return v
 
 
@@ -333,6 +359,15 @@ MUTANTS = {
     "Q stamp in local time": ("Set-Content -Path $noProgFile -Value ((Get-Date).ToUniversalTime().ToString('o'))",
                               "Set-Content -Path $noProgFile -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))",
                               "UTC round-trip"),
+    "E1 empty-pass stamp before T0 too": ("if ($selfHosted) {\n    $empty = Test", "if ($true) {\n    $empty = Test",
+                                          "only after T0"),
+    "E2 empty-pass stamp without its test": ("if ($empty.Stamp) {", "if ($true) {", "exactly one write of $emptyFile"),
+    "E3 the hold is not obeyed": ("-BackoffH $NoProgressBackoffH).Hold) { exit 0 }",
+                                  "-BackoffH $NoProgressBackoffH).Hold) { }", "must leave the tick"),
+    "E4 the hold reads the other stamp": ("Get-EmptyPassHold -Path $emptyFile", "Get-EmptyPassHold -Path $noProgFile",
+                                          "Get-EmptyPassHold arguments"),
+    "E5 a manual pass counts": ("Test-EmptyPassShouldStamp -Manual ([bool]$Only -or [bool]$Force)",
+                                "Test-EmptyPassShouldStamp -Manual $false", "Test-EmptyPassShouldStamp arguments"),
     "W unconditional write": ("if ($noProg.Stamp) {", "if ($true) {", "directly under"),
 }
 

@@ -98,6 +98,23 @@ Check 'HARD STOP rc 124, advanced 0 -> no stamp'       (NoProg 0 $false $true  $
 Check 'manual -Only/-Force, advanced 0 -> no stamp'    (NoProg 0 $false $false $true  $true 0)     'False'
 Check 'no state pull (after T0), advanced 0 -> no stamp' (NoProg 0 $false $false $false $false 0) 'False'
 
+# AFTER T0 (P7): which passes make the next scheduled pass wait. Everything that showed no progress, except a manual pass.
+function Empty($manual, $adv) { (Test-EmptyPassShouldStamp -Manual $manual -Advanced $adv).Stamp }
+Check 'after T0: advanced 0 -> wait'              (Empty $false 0)     'True'
+Check 'after T0: advanced unknown -> wait'        (Empty $false $null) 'True'
+Check 'after T0: advanced 3 -> no wait'           (Empty $false 3)     'False'
+Check 'after T0: manual, advanced 0 -> no wait'   (Empty $true 0)      'False'
+Check 'after T0: manual, unknown -> no wait'      (Empty $true $null)  'False'
+
+# The step lines of the updater log (Test-LockWedged reads their age through local_heavy.step).
+$openL = '[orchestrator] >>> bea/nipa (strategy=full, cadence=daily)'
+$doneL = '[orchestrator] <<< bea/nipa took 24,480s'
+Check 'step: the last of two'                     (Get-LastStepLine @('x', $openL, 'y', $doneL, 'z')) $doneL
+Check 'step: a skip line is not a step'           (Get-LastStepLine @('[orchestrator] NOT DUE bea/nipa', 'x')) ''
+Check 'step: text inside a line is not a step'    (Get-LastStepLine @("note $openL")) ''
+Check 'step: an empty log has none'               (Get-LastStepLine $null) ''
+Check 'step: one line, not a list'                (Get-LastStepLine $openL) $openL
+
 # Reading the stamp. Planted files in a scratch directory; $Now is fixed so the ages are exact.
 $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ('d3_' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmpDir | Out-Null
@@ -106,6 +123,15 @@ try {
                              [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
     $f = Join-Path $tmpDir 'local_heavy.last_noprogress'
     Check 'missing stamp file -> no age'   ($null -eq (Get-StampAgeHours -Path $f -Now $now)) 'True'
+    $e = Join-Path $tmpDir 'local_heavy.last_empty'
+    Check 'after T0: no empty-pass stamp -> start'     (Get-EmptyPassHold -Path $e -BackoffH 8 -Now $now).Hold 'False'
+    foreach ($c in @(@(0, 'True'), @(7.9, 'True'), @(8, 'False'), @(30, 'False'), @(-1, 'False'))) {
+        Set-Content -Path $e -Value $now.AddHours(-$c[0]).ToString('o') -Encoding ascii
+        Check ('after T0: empty pass ' + $c[0] + ' h ago -> hold ' + $c[1]) `
+              (Get-EmptyPassHold -Path $e -BackoffH 8 -Now $now).Hold $c[1]
+    }
+    Set-Content -Path $e -Value 'garbage' -Encoding ascii
+    Check 'after T0: unreadable stamp -> start'        (Get-EmptyPassHold -Path $e -BackoffH 8 -Now $now).Hold 'False'
     Set-Content -Path $f -Value $now.AddHours(-2).ToString('o') -Encoding ascii
     Check 'stamp written 2 h ago -> 2 h'   ([math]::Round((Get-StampAgeHours -Path $f -Now $now), 6)) '2'
     Set-Content -Path $f -Value $now.AddHours(-9).ToString('o') -Encoding ascii
