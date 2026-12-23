@@ -973,10 +973,16 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                     if checkpoint_every and _is_unit_timeout(e):
                         _checkpoint(n_done - 1, "unit timeout")
                         raise
-                    # not judged = not merged: the flow is tried again
+                    # Not judged = not merged, and the vintage stays: the flow is tried again. It must end HERE. The
+                    # `transient` branch is above, and further down a flow without a table counts as quiet, takes
+                    # the new vintage, and the release is never fetched.
                     print(f"[{source}] {fid}: the stored keys could not be read ({type(e).__name__}: "
                           f"{str(e)[:120]}); not merged", flush=True)
-                    table, status = None, "transient"
+                    tally.transient_unit(f"{fid}: stored keys not read: {type(e).__name__}")
+                    flow_st.update(status="transient_fail")
+                    state[fid] = flow_st
+                    _pause()
+                    continue
             if status == "structural":
                 why = table.get("why") if isinstance(table, dict) else None
                 tally.structural_unit(f"{fid}: {why or 'fetch_flow reported structural'}")

@@ -234,6 +234,8 @@ def test_stored_keys_that_cannot_be_read_stop_the_merge_of_that_flow_only(tmp_pa
                            fetch_flow=lambda fid, meta, since, sess: (_tbl("freq=A:geo=FR"), "ok"))
     assert res.status == "partial" and not (tmp_path / "EF_X.parquet").exists()
     assert (tmp_path / "OK_1.parquet").exists() and (tmp_path / "OK_2.parquet").exists()
+    row = _giant.load_state(str(tmp_path))["ef_x"]
+    assert row["status"] == "transient_fail" and "vintage" not in row, "with the new vintage it is never fetched again"
 
 
 def test_eurostat_asks_for_the_guard(monkeypatch):
