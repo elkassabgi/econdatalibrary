@@ -94,15 +94,19 @@ the marker; `content-length` → compare the bytes received. A short read (fewer
 survives to the client. The gzip passthrough stays edge-negotiated (see above): a client that
 wants the stored bytes with their length sends `Accept-Encoding: gzip`; a passthrough that
 arrives WITHOUT `content-length` (an intermediary inflated it) carries no completeness line and
-is unverifiable - every reference client refuses it. What each client actually sends differs,
+is unverifiable - the Python and R clients refuse it, the MCP server shows it as not proved. What each client actually sends differs,
 and callers should know which they are using: the Python client sets `Accept-Encoding: gzip`
 itself and decodes the body; the R client sets nothing, because httr hands the request to
 libcurl with `CURLOPT_ACCEPT_ENCODING` empty, which advertises every encoding that libcurl
 build supports (gzip and deflate always, br and zstd on newer builds) and decodes the body
 before R sees a byte - so an R caller can legitimately receive a re-coded passthrough, and the
-refusal above is the check that catches it. The MCP server does not read large passthroughs at
-all: it refuses any passthrough above 4 MiB stored, or one with no `content-length`, and asks
-for a date window instead, because reading one whole would exceed its isolate's memory limit.
+refusal above is the check that catches it. The MCP server (since 1.2.0)
+reads every body as a stream and holds only some first and last rows, at most 10,000 series ids and its
+counters, up to 64 MB of text or 40 s per call; above that it answers with the first rows and says that
+the read is incomplete. It is the one client that does not refuse a passthrough with no `content-length`:
+it shows the rows as "NOT PROVED COMPLETE", leaves out a last line without a line end, and
+judges only the rows received, because it cannot choose
+how the edge codes the answer between two workers, and a refusal would then block every large series.
 
 **Filter refusals (400 `unsupported_filter`).** Server-side filtering is refused up front for a
 stored object above 114 MB (4 GiB / 37.5, the fleet's largest measured compression ratio: above
@@ -395,6 +399,6 @@ the citation header of 2026-07-09 broke the Python client for 55 days because no
 |---|---|---|
 | Python client `econdl` (0.1.1) | `clients/python/econdl/_http.py` (`parse_series_csv`, `_decode_body`, `_read_body`) | `tests/test_python_client_csv_parse.py` (citation form, bare form, gzip passthrough, marker rule, mid-id `#`, empty body, short read / cut gzip) |
 | R client `econdatalibrary` | `clients/r/econdatalibrary/R/client.R` (`edl_series`) | read-only review (no R runtime on the build box) - strips `#`-leading lines, marker rule keyed on content-length / `x-econdl-citation-omitted` |
-| MCP server | `mcp/src/index.ts` (`get_econ_series`, requests `raw=1`) | `npx tsc --noEmit` (one pre-existing SDK type clash, unrelated); strips `#`-leading lines, marker rule |
+| MCP server | `mcp/src/tools.ts` (`readSeries`: `get_econ_series` and `check_econ_series_values`, request `raw=1`) and `mcp/src/csvscan.ts` | `npm test --prefix mcp`, `npm run typecheck --prefix mcp`; strips `#`-leading lines, marker rule |
 | Worker itself | `api/worker/src/series.ts`, `csvStream.ts` | `node --test api/worker/test/csvStream.test.ts`; local e2e against `wrangler dev --local` (launch config `econ-api-local-test`) |
 | Pipelines quoting the header text | the citation header says `pandas pd.read_csv(url, comment="#")` | keep that sentence true whenever the header or the completeness line changes |
