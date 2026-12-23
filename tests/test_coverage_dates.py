@@ -257,6 +257,35 @@ def test_the_source_with_its_own_refresher_and_an_unknown_id_are_left_alone(tmp_
     assert _dates(db) == {"sec_edgar:A": OLD, "zz:A": OLD}
 
 
+CBS = ("37117", "37129", "37137emi", "37169ewl", "03722GLD", "37282", "37450", "60046ned", "60046eng", "80004ned",
+       "81976NED", "37488", "37488eng", "37448")
+
+
+def test_a_named_id_is_refused_inside_all_limits_and_its_neighbour_is_not(tmp_path):
+    """L2: 37448's next publish gives 2027-07-31, which is less than 400 days ahead, so only the name stops it."""
+    a, b, new = "cbs_nl:37448", "cbs_nl:37449", ("1999-12-31", "2027-07-31")
+    old = ("1999-12-31", "2025-09-01")
+    assert cd.refusal(new, old, TODAY) is None
+    db = _catalogue(tmp_path / "c.db", {a: old, b: old})
+    r = cd.write({a: new, b: new}, db, TODAY)
+    assert r["refused"] == [(a, old, new, cd.NAMED)] and _dates(db) == {a: old, b: new}
+    assert cd.write({a: old}, db, TODAY)["refused"], "named and equal is still open"
+
+
+def test_the_shared_list_holds_the_cbs_names_with_a_reason():
+    named = cd.named_defects()
+    assert {s for s in named if s.startswith("cbs_nl:")} >= {f"cbs_nl:{t}" for t in CBS} and all(named.values())
+    assert not any(s.startswith("#") or "\t" in s for s in named)
+
+
+def test_no_list_no_write(tmp_path, monkeypatch):
+    monkeypatch.setattr(cd, "NAMED_FILE", str(tmp_path / "absent.txt"))
+    db = _catalogue(tmp_path / "c.db", {"zz:A": OLD})
+    with pytest.raises(FileNotFoundError):
+        cd.write({"zz:A": ("2000-01-01", "2026-06-30")}, db, TODAY)
+    assert _dates(db)["zz:A"] == OLD
+
+
 # ---- the real T0 -----------------------------------------------------------------------------------------------
 
 @pytest.fixture

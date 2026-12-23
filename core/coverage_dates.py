@@ -23,8 +23,9 @@ a later CSV of it is accepted. updater/health.py and the mail show the count for
   * a date that is not YYYY-MM-DD; a CSV with no obs_date column, with no dated value, or that cannot be read;
   * a CSV with the publisher's time axis inside its series keys (TIME_IN_KEY). Time cannot be part of a key, so its
     obs_date was read from another axis (R724: year of birth, year of reception). Judged by key shape, for the whole
-    source, not by a list of tables. IT DOES NOT SEE a wrong date with a clean key: the X000 periods of cbs_nl and the
-    false year 1900 of hagstofa.
+    source. stat_estonia, stat_latvia, stat_slovenia and bfs have no shape here yet;
+  * an id named in tools/flowgrain_known_store_defects.txt: a wrong date with a clean key, which no shape shows (the
+    X0 period codes of cbs_nl). A name is refused also when the dates agree, so the mail keeps saying that it is open.
 Left alone: the sources of core.sync_state_d1.DATA_THROUGH_FROM_D1 (sec_edgar); their own refresher writes the dates.
 
 NOT COVERED: a CSV written outside a pass (tools/derive_csv_bulk.py, core/derive_csv.py's own main,
@@ -51,6 +52,7 @@ if ROOT not in sys.path:
 
 from core import catalog_path, cutover  # noqa: E402
 
+NAMED_FILE = os.path.join(ROOT, "tools", "flowgrain_known_store_defects.txt")
 FAR_DAYS = 400
 LAST_DATE = "2200-01-01"
 BOOK_EVERY = 25
@@ -61,6 +63,7 @@ TIME_IN_KEY = {"scb": r"(^|:)Tid=", "ssb": r"(^|:)Tid=", "dst": r"(^|:)Tid=", "h
 NO_COLUMN, NO_VALUE, UNREADABLE = "no obs_date column", "no dated value", "the CSV could not be read"
 KEY_SHAPE, NOT_ISO = "the time axis is inside the series keys", "a date is not YYYY-MM-DD"
 FAR, EARLY = f"the new end is more than {FAR_DAYS} days after today", "the new start is before 1500"
+NAMED = "named in tools/flowgrain_known_store_defects.txt"
 TOO_LATE = f"the new end is after {LAST_DATE}"
 _EMPTY = ["", "nan", "NaN"]
 _ISO = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -153,6 +156,14 @@ def book(at_least: int = 1) -> bool:
     return True
 
 
+def named_defects() -> dict:
+    """{series_id: reason} of the shared list. A missing file raises: the dates then stay owed, never written unguarded.
+    tools/refresh_flowgrain_dates.py and the cataloguers read the same file."""
+    with open(NAMED_FILE, encoding="utf-8") as fh:
+        rows = [ln.rstrip("\r\n").partition("\t") for ln in fh if ln.strip() and not ln.startswith("#")]
+    return {sid.strip(): why.strip() for sid, _tab, why in rows}
+
+
 def refusal(new: tuple, old: tuple, today: dt.date) -> "str | None":
     """Why (start, end) must not be written over `old`, else None."""
     far = (today + dt.timedelta(days=FAR_DAYS)).isoformat()
@@ -172,7 +183,7 @@ def write(spans: dict, db_path: str, today: "dt.date | None" = None) -> dict:
     from core.sync_state_d1 import DATA_THROUGH_FROM_D1                  # noqa: PLC0415
     today = today or dt.datetime.now(dt.timezone.utc).date()
     out = {"written": 0, "same": 0, "no_row": 0, "end_moved_back": 0, "refused": []}
-    todo = []
+    todo, named = [], named_defects()
     with catalog_path.write_session():
         con = catalog_path.connect_path(db_path, write=True, timeout=60.0)
         try:
@@ -182,6 +193,8 @@ def write(spans: dict, db_path: str, today: "dt.date | None" = None) -> dict:
                 row = con.execute("SELECT start_date, end_date FROM series WHERE series_id=?", (sid,)).fetchone()
                 if row is None:
                     out["no_row"] += 1
+                elif sid in named:
+                    out["refused"].append((sid, tuple(row), tuple(new), NAMED))
                 elif tuple(row) == tuple(new):
                     out["same"] += 1
                 else:
