@@ -184,3 +184,78 @@ def test_eia_a_broken_dataset_does_not_take_the_csvs_of_the_others(eia):
     assert eia.run() == ("partial", ["A", "B"], ["eia:A.x", "eia:A.y"])
     with pytest.raises(DefinitiveError, match="0 rows"):                 # nothing pending any more: it is raised
         eia.mod.update(None, None)
+
+
+# ---- fed_board ---------------------------------------------------------------------------------------------------
+class _Fed(_Rig):
+    """published: {release: (content hash, series; none: it parses to nothing)}. `down`: the releases ingested."""
+    source = "fed_board"
+
+    def wire(self):
+        from updater.strategies.fetchers import fed_board
+        self.mod, ig = fed_board, fed_board.ig
+
+        def fetch_hash(rel):
+            p = self.tmp / f"{rel}.zip"
+            p.write_bytes(b"zip")
+            return str(p), self.published[rel][0]
+
+        def ingest(rel, _zip):
+            self.down.append(rel)
+            keys = self.published[rel][1]
+            if keys:
+                _write(self.path(rel), "series_key", keys)
+            return {"n_obs": 2 * len(keys)}
+        self.mp.setattr(ig, "OUT", self.dir)
+        self.mp.setattr(ig, "ingest_release", ingest)
+        self.mp.setattr(fed_board, "_releases", lambda: sorted(self.published))
+        self.mp.setattr(fed_board, "_fetch_hash", fetch_hash)
+        self.published = {"A": ("h1", ["x", "y"]), "B": ("h1", ["x"])}
+
+
+@pytest.fixture
+def fed(tmp_path, monkeypatch):
+    yield from _rig(_Fed, tmp_path, monkeypatch)
+
+
+def test_fed_board_a_quiet_pass_settles_the_hashes(fed):
+    assert fed.run() == ("ok", ["A", "B"], ["fed_board:A:x", "fed_board:A:y", "fed_board:B:x"])
+    assert fed.file("_release_hashes.json") == {}
+    assert fed.run() == ("no_change", [], [])
+    assert fed.file("_release_hashes.json") == {"A": "h1", "B": "h1"} and fed.mod.current_vintage(None)
+
+
+@pytest.mark.parametrize("new_runner,ingested", [(True, ["A"]), (False, [])])
+def test_fed_board_a_killed_pass_gets_its_csvs(fed, new_runner, ingested):
+    fed.run()
+    fed.published["A"] = ("h2", ["x", "y"])
+    assert fed.dies() == ["A"] and fed.mod.current_vintage(None) is None
+    if new_runner:
+        fed.another_runner()
+    assert fed.run() == ("ok", ingested, ["fed_board:A:x", "fed_board:A:y"])
+    assert fed.run() == ("no_change", [], [])
+    assert fed.file("_release_hashes.json") == {"A": "h2", "B": "h1"}
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_fed_board_a_failed_csv_step_in_the_cloud(fed, monkeypatch, held):
+    """While csv_misses_from holds the routing, failed ids go to csv_retry_queue, which a later runner cannot pay: the
+    release is ingested again. Without the hold each id is a desktop debt, and that is its home."""
+    monkeypatch.setenv("AQUEDUCT_RUN_LOCATION", "cloud")
+    if held:
+        fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+        fed.state.db.execute("UPDATE csv_retry_queue SET enqueued_utc='2026-01-01T00:00:00+00:00'")
+        fed.state.db.commit()
+    fed.csv_fails = RuntimeError("planted")
+    assert fed.run()[:2] == ("partial", ["A", "B"])
+    assert bool(fed.state.csv_desktop_owed("fed_board")) is not held
+    fed.csv_fails = None
+    fed.another_runner()
+    assert fed.run()[1] == (["A", "B"] if held else [])
+
+
+def test_fed_board_a_broken_release_does_not_take_the_csvs_of_the_others(fed):
+    fed.published["B"] = ("h1", [])
+    assert fed.run() == ("partial", ["A", "B"], ["fed_board:A:x", "fed_board:A:y"])
+    with pytest.raises(DefinitiveError, match="0 observations"):
+        fed.mod.update(None, None)
