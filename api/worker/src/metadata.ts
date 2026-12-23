@@ -16,6 +16,7 @@
 
 import type { Env, SeriesRow, SourceRow, LicenseRow, LastUpdateRow } from "./types.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } from "./sql.ts";
+import { valueMarks } from "./valueMarks.ts";
 import { json, notFound, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
 
 interface SeriesMeta {
@@ -79,6 +80,10 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
     last_updated: lastUpdated,
     csv_url: `/v1/series/${encodeURIComponent(seriesId)}.csv`,
   };
+
+  // Publisher's marks in place of a number: the CSV leaves those rows out, so say so here.
+  const marks = valueMarks(source);
+  if (marks) out.value_marks = marks;
 
   // Human-context fields (CONTRACT.md v1.1 pin, byte-for-byte with the dev shim).
   // Prefer the series-tier metadata pass (Task #5) keys verbatim when present;

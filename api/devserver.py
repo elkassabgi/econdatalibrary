@@ -51,6 +51,7 @@ from econdl._resolve import ResolveError  # noqa: E402
 
 if _REPO not in sys.path:
     sys.path.insert(1, _REPO)
+_VALUE_MARKS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "catalog")
 from core import freshness_vocab as _fv  # noqa: E402  - the vocabulary rule the worker mirrors
 
 _FV_CLASSES = None
@@ -483,6 +484,12 @@ class Handler(BaseHTTPRequestHandler):
             "last_updated": last_updated,  # series row, else unit_state _all; never faked
             "csv_url": _csv_url(series_id),
         }
+
+        # Publisher's marks in place of a number (worker: src/valueMarks.ts, same data).
+        with open(os.path.join(_VALUE_MARKS_DIR, "value_marks.json"), encoding="utf-8") as fh:
+            marks = json.load(fh).get(source)
+        if marks:
+            meta["value_marks"] = marks
 
         # Human-context fields. Prefer the series-tier metadata pass (Task #5)
         # keys verbatim when present; ELSE fall back to the catalog's existing
