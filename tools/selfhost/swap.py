@@ -4,6 +4,7 @@ instance on its copy, health-check, flip the router, stop the old one").
     python tools/selfhost/swap.py --work <folder> --catalogue <build> --state <router state.json>
                                   [--router http://127.0.0.1:8787]
     python tools/selfhost/swap.py --work <folder> --state <state.json> --stop <target> [--force]
+    ... --service      the origin service (tools/selfhost/service) starts and stops the instances, not this program
 
 Each swap is ONE GENERATION: <work>/gen-<target>-<UTC stamp>/ holding the catalogue copies (persist/), a
 FROZEN copy of the worker (code/: `git archive` of the committed HEAD plus its node_modules - wrangler dev
@@ -34,7 +35,14 @@ and the instance's log. Steps, each one refusing rather than guessing:
      gen dir, then `router.py --flip <old>`.
 Anything that fails before the flip stops the idle instance, removes its generation and leaves the router
 alone: the active instance never stops serving because of a bad build.
-Recorded in <work>/instances.json (atomic replace): pid, creation time, generation, commit, instance id.
+Recorded in <work>/instances.json (atomic replace): pid, creation time, generation, commit, instance id, and
+"check": the number of sources and the sample series that the health check of this swap measured. The origin service
+holds the generation to those numbers for as long as it serves.
+
+--service: the origin service runs under its own account, so this program can neither end its instances nor leave one
+behind that outlives the session. The build, the health check, the flip and the drain stay here. The start is asked
+for in <work>/service_request.json and answered in <work>/service_answer.json; the service stops the old instance
+itself after the flip, and a failed swap takes its request back.
 
 THE SECRET: each generation's frozen worker holds a COPY of api/worker/.dev.vars (the origin secret), so
 rotating the secret means: change .dev.vars, then swap (the new generation starts with it) and give the edge
@@ -111,7 +119,20 @@ def save_instances(work: str, d: dict) -> None:
         json.dump(d, fh, indent=1)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, p)
+    _replace(tmp, p)
+
+
+def _replace(tmp: str, path: str) -> None:
+    """os.replace, tried again for 2 s: on Windows a program that reads `path` (the origin service does, every few
+    seconds) blocks it for a moment."""
+    for attempt in range(100):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 99:
+                raise
+            time.sleep(0.02)
 
 
 @contextlib.contextmanager
@@ -435,6 +456,12 @@ def stop(pid: int, created_at: float | None) -> dict:
                       + (f"; STILL ALIVE: {still}" if still else "")}
 
 
+def _from(candidates: list, sid: str | None, most: int = 10) -> list:
+    """The sample that answered and the ones after it; [] when none of this copy answered."""
+    at = next((i for i, c in enumerate(candidates) if c[0] == sid), None)
+    return [] if at is None else [list(c) for c in candidates[at:at + most]]
+
+
 def _get(base: str, path: str, secret: str, timeout: float = 30.0) -> tuple[int, dict, bytes]:
     u = urllib.parse.urlsplit(base)
     c = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
@@ -571,19 +598,80 @@ def prune(work: str, keep: list[str]) -> tuple[list[str], list[str]]:
     return removed, errors
 
 
+# ---- the origin service (--service) --------------------------------------------------------------------------
+SERVICE_REQUEST, SERVICE_ANSWER, SERVICE_STATUS = "service_request.json", "service_answer.json", "service_status.json"
+
+
+def _write_json(path: str, d: dict) -> None:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(d, fh, indent=1)
+    _replace(tmp, path)
+
+
+def service_is_up(work: str, max_age: float = 300.0) -> None:
+    """Refuses unless the service wrote UP a short time ago: asked before the build, which takes minutes."""
+    try:
+        with open(os.path.join(work, SERVICE_STATUS), encoding="utf-8") as fh:
+            d = json.load(fh)
+        at = _dt.datetime.strptime(d["utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=_dt.timezone.utc)
+        age = (_dt.datetime.now(_dt.timezone.utc) - at).total_seconds()
+    except (OSError, ValueError, KeyError) as e:
+        raise SwapRefused(f"--service: the origin service has no readable status ({type(e).__name__})") from None
+    if d.get("state") != "UP" or age > max_age:
+        raise SwapRefused(f"--service: the origin service is {d.get('state')!r}, {age:.0f} s ago")
+
+
+def ask_service(work: str, target: str, record: dict, timeout: float) -> dict:
+    """Asks the service to start `record`. Returns its {"pid", "created"}; raises SwapRefused."""
+    rid = _secrets.token_hex(8)
+    _write_json(os.path.join(work, SERVICE_REQUEST), {"id": rid, "target": target, "record": record})
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        try:
+            with open(os.path.join(work, SERVICE_ANSWER), encoding="utf-8") as fh:
+                a = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if a.get("id") == rid:
+            if not a.get("ok"):
+                raise SwapRefused(f"the origin service did not start the new instance: {a.get('error')}")
+            return a
+    raise SwapRefused(f"the origin service gave no answer in {timeout:.0f} s")
+
+
+def take_request_back(work: str) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(os.path.join(work, SERVICE_REQUEST))
+
+
+def release_service(work: str, port: int, timeout: float = 90.0) -> bool:
+    """Takes the request back and waits until nothing listens on `port`: the service then stops the instance that is
+    neither active nor asked for. True when the port is free."""
+    take_request_back(work)
+    deadline = time.monotonic() + timeout
+    while port_held(port):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.5)
+    return True
+
+
 # ---- the swap ---------------------------------------------------------------------------------------------
 def swap(*, catalogue: str, state_path: str, router_url: str, work: str, worker_dir: str = WORKER_DIR,
          command=wrangler_command, freeze=freeze_worker, slots: dict | None = None, health_timeout: float = 300.0,
-         drain_timeout: float = 3600.0, lock_wait: float = 1800.0, space_check: bool = True, log=print) -> dict:
+         drain_timeout: float = 3600.0, lock_wait: float = 1800.0, space_check: bool = True, log=print,
+         service: bool = False) -> dict:
     # two locks: the work folder AND the router state file (two --work folders on one router - R1186 f7)
     state_dir = os.path.dirname(os.path.abspath(state_path))
     with swap_lock(work), swap_lock(state_dir, os.path.abspath(state_path) + ".swaplock"):
         return _swap(catalogue, state_path, router_url, work, worker_dir, command, freeze, slots, health_timeout,
-                     drain_timeout, lock_wait, space_check, log)
+                     drain_timeout, lock_wait, space_check, log, service)
 
 
 def _swap(catalogue, state_path, router_url, work, worker_dir, command, freeze, slots, health_timeout,
-          drain_timeout, lock_wait, space_check, log) -> dict:
+          drain_timeout, lock_wait, space_check, log, service=False) -> dict:
     with open(state_path, encoding="utf-8") as fh:
         st = json.load(fh)
     active = st["active"]
@@ -600,6 +688,8 @@ def _swap(catalogue, state_path, router_url, work, worker_dir, command, freeze, 
     if port_in_use(idle_port):
         raise SwapRefused(f"the idle port {idle_port} ({idle}) already answers ({port_holder(idle_port)}): an "
                           "instance nobody accounted for - stop it first")
+    if service:
+        service_is_up(work)
     if space_check:
         check_space(work, catalogue, worker_dir)
     secret = read_secret(worker_dir)
@@ -612,7 +702,7 @@ def _swap(catalogue, state_path, router_url, work, worker_dir, command, freeze, 
     instance = _secrets.token_hex(16)
     instances = load_instances(work)
     previous = instances.get(idle)                       # the record a failure must put back (R1186 f3)
-    proc = None
+    proc, asked = None, False
     try:
         os.makedirs(gen)
         counts = build_copies(catalogue, copies_dir, lock_wait=lock_wait, state_db=state_db_path())
@@ -626,19 +716,31 @@ def _swap(catalogue, state_path, router_url, work, worker_dir, command, freeze, 
         if port_in_use(idle_port):                        # checked again: the build took minutes (R1180 f1)
             raise SwapRefused(f"the idle port {idle_port} was taken while the copies were built "
                               f"({port_holder(idle_port)})")
-        proc = start(command(idle_port, persist, instance), code, os.path.join(gen, "instance.log"))
-        instances[idle] = {"pid": proc.pid, "created": created(proc.pid), "gen": gen, "port": idle_port,
-                           "started_utc": stamp, "commit": sha, "instance": instance,
-                           "catalogue": os.path.abspath(catalogue), "counts": counts, "state": "starting"}
+        if not service:
+            proc = start(command(idle_port, persist, instance), code, os.path.join(gen, "instance.log"))
+        rec = {"pid": proc.pid if proc else None, "created": created(proc.pid) if proc else None, "gen": gen,
+               "port": idle_port, "started_utc": stamp, "commit": sha, "instance": instance,
+               "catalogue": os.path.abspath(catalogue), "counts": counts, "state": "starting"}
+        if service:
+            asked = True
+            a = ask_service(work, idle, rec, 2 * health_timeout + 60)
+            rec.update({"pid": a["pid"], "created": a["created"], "started_by": "origin_service"})
+        instances[idle] = rec
         save_instances(work, instances)
         checked = health(idle_url, secret, ids, proc, health_timeout, instance)
         log(f"{idle} healthy: {json.dumps(checked)}")
+        # written BEFORE the flip: the service reads it as soon as this target is active
+        rec["check"] = {"sources": checked["sources"],
+                        "candidates": {k: _from(ids[k], checked.get(k)) for k in ("primary", "climate")}}
+        save_instances(work, instances)
         router.flip(state_path, idle)
     except BaseException:
         if proc is not None:
             log(stop(proc.pid, created(proc.pid))["detail"])
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=30)
+        if asked and not release_service(work, idle_port):
+            log(f"the origin service still runs the refused instance on port {idle_port}")
         err = _remove_tree(gen) if os.path.exists(gen) else None
         if err:
             log(f"could not remove the failed generation: {err}")
@@ -668,6 +770,7 @@ def _swap(catalogue, state_path, router_url, work, worker_dir, command, freeze, 
 
 
 def _after_flip(result, instances, work, active, idle, st, router_url, drain_timeout, how_to_stop, log) -> None:
+    take_request_back(work)                               # it is the active one now; a later flip may retire it
     instances[idle]["state"] = "active"
     old = instances.get(active)
     if old:
@@ -688,7 +791,12 @@ def _after_flip(result, instances, work, active, idle, st, router_url, drain_tim
             drained, result["drain_error"] = False, str(e)
             log(f"FLIPPED to {idle}, but the drain of {active} could not be watched: {e}; {active} LEFT RUNNING")
         if drained:
-            stopped = stop(old["pid"], old.get("created"))
+            if old.get("started_by") == "origin_service":  # another account: only the service can end it
+                gone = release_service(work, port_of(st["targets"][active]))
+                stopped = {"stopped": gone, "detail": "the origin service stopped it" if gone
+                           else "the origin service has not stopped it yet"}
+            else:
+                stopped = stop(old["pid"], old.get("created"))
             result["stop"] = stopped["detail"]
             old["state"] = "stopped" if stopped["stopped"] else "stop-failed"
             result["old_stopped"] = stopped["stopped"]
@@ -739,6 +847,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lock-wait", type=float, default=1800.0, help="after T0: how long to wait for the writer lock")
     ap.add_argument("--stop", metavar="TARGET", help="stop a recorded, non-active instance (drained first)")
     ap.add_argument("--force", action="store_true", help="with --stop: do not wait for the drain")
+    ap.add_argument("--service", action="store_true",
+                    help="the origin service starts the new instance and stops the old one")
     a = ap.parse_args(argv)
     try:
         if a.stop:
@@ -747,7 +857,8 @@ def main(argv: list[str] | None = None) -> int:
         if not a.catalogue:
             ap.error("--catalogue is required for a swap")
         out = swap(catalogue=a.catalogue, state_path=a.state, router_url=a.router, work=a.work,
-                   health_timeout=a.health_timeout, drain_timeout=a.drain_timeout, lock_wait=a.lock_wait)
+                   health_timeout=a.health_timeout, drain_timeout=a.drain_timeout, lock_wait=a.lock_wait,
+                   service=a.service)
         print(json.dumps(out, indent=1))
         # 0: flipped and the old one stopped (or there was none); 3: FLIPPED, the old one still runs
         return 0 if out["old_stopped"] or "stop_with" not in out else 3
