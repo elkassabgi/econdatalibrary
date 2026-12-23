@@ -1,0 +1,211 @@
+"""updater/backup_state.py: the nightly backup in the daily mail (T0 plan B43). Each test plants the fault that the row must
+name. The backup tool is a stand-in that prints the form of `backup_restore.py status --json`."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from updater import backup_state as bs  # noqa: E402
+
+UTC = dt.timezone.utc
+NOW = dt.datetime(2027, 1, 5, 20, 5, tzinfo=UTC)                      # 14:05 Chicago: the night of the 4th is due
+SET = "2027-01-05T05:31:00+00:00"                                     # 23:31 Chicago on the 4th
+PRIVATE = "Q:\\private_place\\sets"
+
+
+def status(**kw):
+    return {"ok": True, "newest_utc": SET, "good": 5, "damaged": 0, "last_run": {"utc": SET, "result": "OK"}, "alarms": [], **kw}
+
+
+def alarm(*codes, **kw):
+    return status(ok=False, alarms=list(codes), **kw)
+
+
+def record(**kw):
+    return {"night": "2027-01-04", "started": "2027-01-05T05:30:00Z", "ended": "2027-01-05T05:44:00Z", "exit": 0, "result": "OK",
+            "last_good_utc": "2027-01-05T05:44:00Z", "seconds": 840, "bytes": 18 * (1 << 30), "reason": None, **kw}
+
+
+@pytest.fixture
+def look(tmp_path, monkeypatch):
+    """look(status, record or None or raw text, now) -> (rows, line)"""
+    def run(st, rec, now=NOW):
+        path = tmp_path / bs.RECORD
+        if rec is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(rec if isinstance(rec, str) else json.dumps(rec))
+        monkeypatch.setattr(bs, "ask", lambda: st)
+        return bs.check(now, str(tmp_path))
+    return run
+
+
+def red(result) -> str:
+    """The detail of the one red row."""
+    rows, line = result
+    assert len(rows) == 1 and rows[0][:3] == (bs.NAME, "RED", None) and "ATTENTION" in line
+    return rows[0][3]
+
+
+def test_a_good_night_is_one_calm_line(look):
+    rows, line = look(status(), record())
+    assert rows == [] and "ATTENTION" not in line
+    assert "1 night old" in line and "OK, 18.0 GB, 14 min" in line
+    assert "checked when it was made; the files are there with their size" in line and "verified" not in line
+
+
+def test_a_set_older_than_one_night_is_red_with_its_age_in_nights(look):
+    old = "2027-01-02T05:31:00+00:00"                                 # the night of the 1st
+    text = red(look(alarm("last_run_not_ok", "too_old", newest_utc=old),
+                    record(result="SKIPPED", exit=3, reason="a pass ran until 01:20")))
+    assert text.startswith("newest good set: 4 nights old (must be 1)")
+    assert "SKIPPED, a pass ran until 01:20" in text and len(text) <= 200, "the mail shows 200 characters"
+    two = red(look(status(newest_utc="2027-01-04T05:31:00+00:00"), None))
+    assert two.startswith("newest good set: 2 nights old"), "red by the nights, also when the tool's limit in hours is not reached"
+
+
+def test_no_set_at_all(look):
+    text = red(look(alarm("last_run_not_ok", "too_old", newest_utc=None, good=0, last_run=None), None))
+    assert "age not known; there is no good set" in text and "too old" not in text
+
+
+@pytest.mark.parametrize("code,word", [
+    ("too_old", "too old"), ("damaged", "a set is damaged"), ("future", "in the future"), ("last_run_not_ok", "made no backup"),
+    ("not_removed", "use the disk"), ("not_configured", "is not set"), ("unreadable", "cannot be read"),
+])
+def test_each_alarm_of_the_tool_is_red_and_has_words(look, code, word):
+    assert word in red(look(alarm(code, newest_utc=None if code in ("not_configured", "unreadable") else SET), record()))
+
+
+def test_every_code_of_the_tool_has_words():
+    assert set(bs.CODES) == {"too_old", "damaged", "future", "last_run_not_ok", "not_removed", "not_configured", "unreadable"}
+
+
+def test_an_unknown_code_is_red_and_is_not_printed(look):
+    text = red(look(alarm(PRIVATE), record()))
+    assert "does not know" in text and "private_place" not in text
+    assert "does not know" in red(look(alarm({"a": 1}), record()))
+
+
+@pytest.mark.parametrize("rec,word", [
+    (record(night="2027-01-03"), "no run in the night of 2027-01-04; the last one was in the night of 2027-01-03"),
+    (record(result="FAILED", exit=1, reason="a check did not hold"), "FAILED, a check did not hold"),
+    (record(result="ENDED", exit=None, reason=None), "ENDED, no reason was written"),
+    (record(result="SKIPPED", started=None, reason="a pass ran"), "SKIPPED, a pass ran"),
+    (record(result="weird"), "an unknown result"),
+    (record(result=None, ended=None), "has no end"),
+    (record(result=None, started=None), "has no end"),
+    (record(night="2027-01-05"), "finds no good set of it"),
+])
+def test_a_good_answer_of_the_tool_and_another_record_do_not_agree(look, rec, word):
+    text = red(look(status(), rec))
+    assert word in text and "the two do not agree" in text
+
+
+@pytest.mark.parametrize("rec,word", [("{broken", "cannot be read"), (record(night="yesterday"), "names no night")])
+def test_a_record_that_cannot_be_used_is_red(look, rec, word):
+    assert word in red(look(status(), rec))
+
+
+def test_a_record_that_says_ok_does_not_hide_an_old_set(look):
+    text = red(look(alarm("too_old", newest_utc="2027-01-04T05:31:00+00:00"), record()))
+    assert "2 nights old" in text and "finds no good set of it" in text
+
+
+def test_the_tool_does_not_answer(look):
+    text = red(look({"unreadable": "no answer in 120 s"}, record()))
+    assert "age not known" in text and "no answer in 120 s" in text
+    assert "no record" in red(look({"unreadable": "x"}, None))
+
+
+def test_right_after_the_switch_a_fresh_set_without_a_record_is_calm_for_one_day(look):
+    by_hand = status(newest_utc="2027-01-05T16:00:00+00:00")          # 10:00 Chicago on the 5th
+    rows, line = look(by_hand, None)
+    assert rows == [] and "0 nights old" in line and "First nightly backup: this night" in line
+    assert look(by_hand, None, NOW + dt.timedelta(days=1))[0] == [], "1 night old"
+    assert "no record" in red(look(by_hand, None, NOW + dt.timedelta(days=2)))
+
+
+def test_a_run_of_tonight_does_not_make_last_night_red(look):
+    now = dt.datetime(2027, 1, 6, 5, 50, tzinfo=UTC)                  # 23:50 Chicago on the 5th
+    running = record(night="2027-01-05", started="2027-01-06T05:30:00Z", ended=None, result=None)
+    rows, line = look(status(), running, now)
+    assert rows == [] and "A backup runs now" in line
+    assert "has no end" in red(look(status(), running, now + dt.timedelta(hours=3)))
+
+
+@pytest.mark.parametrize("utc,night", [
+    ("2027-01-05T05:30:00", "2027-01-04"), ("2027-01-05T07:20:00", "2027-01-04"), ("2027-01-05T08:59:00", "2027-01-04"),
+    ("2027-01-05T09:00:00", "2027-01-05"), ("2027-07-06T04:30:00", "2027-07-05"), ("2027-07-06T06:20:00", "2027-07-05"),
+])
+def test_a_night_has_the_date_of_its_evening_in_both_seasons(utc, night):
+    assert str(bs.night_of(dt.datetime.fromisoformat(utc).replace(tzinfo=UTC))) == night
+
+
+def test_the_clock_is_the_one_of_the_guard_beat():
+    import guard_heartbeat as gh
+    t = dt.datetime(2027, 1, 1, tzinfo=UTC)
+    for _ in range(366 * 24):
+        assert bs.chicago(t) == gh._chicago(t), t
+        t += dt.timedelta(hours=1)
+
+
+def test_no_folder_and_no_name_of_a_set_can_reach_the_mail(look):
+    for bad in (PRIVATE, "see set-20270105T053100Z-nightly", "/mnt/private_place", bs.SETTING):
+        out = str(look(alarm("damaged", bad), record(result="FAILED", exit=1, reason=f"it failed at {bad}")))
+        assert "private_place" not in out and "set-2027" not in out and bs.SETTING not in out and "in the log" in out
+
+
+def test_a_fault_of_this_program_is_a_red_row(monkeypatch, tmp_path):
+    monkeypatch.setattr(bs, "ask", lambda: 1 / 0)
+    assert "ZeroDivisionError" in red(bs.check(NOW, str(tmp_path)))
+
+
+# ------------------------------------------------------------------ the question to the tool
+@pytest.fixture
+def tool(tmp_path, monkeypatch):
+    monkeypatch.setattr(bs, "_setting", lambda: PRIVATE)
+
+    def run(body, limit_s=60):
+        path = tmp_path / "tool.py"
+        path.write_text("import json, os, sys, time\n" + body)
+        return bs.ask(str(path), limit_s)
+    return run
+
+
+def test_the_answer_is_read_and_the_setting_is_handed_over(tool):
+    doc = tool(f"assert sys.argv[1:] == ['status', '--json'] and os.environ['{bs.SETTING}'] == {PRIVATE!r}\n"
+               f"print('a line before')\nprint(json.dumps({status()!r}))")
+    assert doc == status()
+    assert tool(f"print(json.dumps({alarm('damaged')!r}))\nsys.exit(1)")["alarms"] == ["damaged"]
+    assert tool(f"print(json.dumps({alarm('not_configured')!r}))\nsys.exit(2)")["alarms"] == ["not_configured"]
+
+
+@pytest.mark.parametrize("body,word", [
+    ("raise RuntimeError(os.environ['ECON_BACKUP_ROOT'])", "no usable answer (exit 1)"),
+    ("pass", "no usable answer (exit 0)"),
+    ("print('ALARM: ' + os.environ['ECON_BACKUP_ROOT'])", "no usable answer"),
+    ("print('[1]')", "another form"),
+    ("print(json.dumps({'ok': 'yes', 'alarms': []}))", "another form"),
+    ("print(json.dumps({'ok': True, 'alarms': []})); sys.exit(1)", "contradicts itself"),
+    ("print(json.dumps({'ok': True, 'alarms': ['damaged']}))", "contradicts itself"),
+    ("print(json.dumps({'ok': False, 'alarms': []})); sys.exit(1)", "contradicts itself"),
+])
+def test_an_answer_that_cannot_be_used_is_never_good(tool, body, word):
+    out = tool(body)
+    assert word in out["unreadable"] and "private_place" not in str(out)
+
+
+def test_a_tool_that_hangs_is_ended(tool):
+    assert "no answer in 2 s" in tool("time.sleep(60)", limit_s=2)["unreadable"]
+
+
+def test_a_tool_that_is_not_there_is_said(tmp_path):
+    assert "no usable answer" in bs.ask(str(tmp_path / "absent.py"))["unreadable"]

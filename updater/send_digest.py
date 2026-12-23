@@ -863,6 +863,19 @@ def baci_attention_rows(selfhost) -> list:
     return [("cepii_baci", "TEXTS", None, " ".join(str(cepii_baci_texts_problem).split()))]
 
 
+def backup_check(selfhost, now) -> tuple:
+    """AFTER T0: (the row of the FIRST list for the nightly backup or [], its line in the section on the workstation), from
+    updater/backup_state.py (T0 plan B43). ([], None) before T0. Never raises."""
+    if selfhost is None:
+        return [], None
+    try:
+        from updater import backup_state                              # noqa: PLC0415
+        return backup_state.check(now)
+    except Exception as e:                                            # noqa: BLE001
+        return ([("nightly backup", "RED", None, f"its state could not be read ({type(e).__name__})")],
+                "  ATTENTION Nightly backup: red, see the first list")
+
+
 def selfhost_lines(selfhost, beat, now) -> list:
     """The section on the workstation's passes and checks (updater/desktop_passes.py), or [] before T0. Never raises:
     a section that cannot be built is SAID."""
@@ -968,6 +981,9 @@ def main(selfhost=None):
     _beat = read_guard_beat()
     # AFTER T0: how this machine's two passes and its checks ended. Computed once, rendered in both bodies.
     _machine = selfhost_lines(selfhost, _beat, dt.datetime.now(dt.timezone.utc))
+    backup_rows, _backup_line = backup_check(selfhost, dt.datetime.now(dt.timezone.utc))
+    if _backup_line:
+        _machine[-1:-1] = [_backup_line]                              # before the empty line that ends the section
     # gus_dbw's owed publishes + guard refusals: computed once, rendered in both bodies (same reason as fp).
     # The digest is sent from CI, where data/ is absent (R1938): there the lines come from the beat.
     if any(r[0] == "gus_dbw" for r in fp):
@@ -1058,8 +1074,8 @@ def main(selfhost=None):
         bad = [r for r in bad if r[0] in _live_ids]
 
     # a pass that did not run, or a check that did not answer, is never "OK" (after T0 nothing else would say it)
-    baci_rows = baci_attention_rows(selfhost)
-    healthy = (run_status.lower() == "success" and not bad and state_err is None and not baci_rows
+    own_rows = backup_rows + baci_attention_rows(selfhost)
+    healthy = (run_status.lower() == "success" and not bad and state_err is None and not own_rows
                and not any("ATTENTION" in l for l in _machine))
 
     feed = "https://econdl-api.elkassabgi.workers.dev/v1/last-updates"
@@ -1126,8 +1142,8 @@ def main(selfhost=None):
     # (after T0 only). Its sources count as "need attention"; its own row does not.
     gate_rows = gate_attention_rows(selfhost, os.path.join(os.path.dirname(STATE), "health.json"), _now,
                                     {r[0] for r in attention + bad})
-    n_attention = len(attention) + max(0, len(gate_rows) - 1) + len(baci_rows)
-    gate_rows = gate_rows + baci_rows           # one block of rows in both bodies: what no source's last run says
+    n_attention = len(attention) + max(0, len(gate_rows) - 1) + len(own_rows)
+    gate_rows = gate_rows + own_rows           # one block of rows in both bodies: what no source's last run says
     # COMPUTED ONCE, rendered in BOTH bodies (state_not_saved_note above holds the rule).
     not_saved = state_not_saved_note(os.environ.get("PULL_STATE_OUTCOME"), os.environ.get("PUSH_STATE_OUTCOME"),
                                      os.environ.get("PUSH_STATE_REFUSED"))

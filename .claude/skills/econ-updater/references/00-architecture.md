@@ -64,6 +64,8 @@ small pass and at 14:00 at the latest, without the writer lock (state.db is open
   each failing source, because `selfhost-watch.yml` prints a red gate only as a note.
 - The day is stamped only after a mail service confirmed the mail. Records: `logs/daily_gate.last.json`, `logs/daily_gate_*.log`.
 - `selfhost-watch.yml` (GitHub) is an off-machine reader of the guard beat.
+- The nightly backup: `updater/backup_state.py` asks `backup_restore.py status --json` and reads `logs/nightly_backup.last.json`.
+  A set that is 2 nights old, a fault, or two answers that do not agree is a red row in the first list. No folder name is printed.
 - The CSV freshness probe takes its ids from the catalogue copy that users see, not from the live catalogue.
 
 ## Workflows inventory (`E:/research/econfindatalibrary/.github/workflows/`)

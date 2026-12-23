@@ -22,6 +22,7 @@ import guard_heartbeat as gh  # noqa: E402
 import served_generation as sg  # noqa: E402
 from core import cutover, r2_util, status_mail  # noqa: E402
 from updater import blob, health  # noqa: E402
+from updater import backup_state as bs  # noqa: E402
 from updater import desktop_passes as dp  # noqa: E402
 import updater.send_digest as sd  # noqa: E402
 from updater.state import StateStore  # noqa: E402
@@ -101,7 +102,8 @@ def test_the_full_mail_hands_the_checks_to_the_report(mail, monkeypatch):
 
 
 # ------------------------------------------------------------------ the report after T0
-def _report(tmp_path, monkeypatch, selfhost, beat, baci=None):
+def _report(tmp_path, monkeypatch, selfhost, beat, baci=None, backup=([], "  Nightly backup: calm")):
+    monkeypatch.setattr(bs, "check", lambda now, logs=None: backup)          # tests/test_backup_state.py tests the real one
     now = dt.datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     store = StateStore(str(tmp_path / "state.db"))
     store.upsert_unit("ecb", "_all", strategy="x", status="ok", last_obs_date=now[:10], last_attempt_utc=now,
@@ -209,6 +211,29 @@ def test_the_baci_texts_are_in_the_first_list_of_both_bodies(flag, monkeypatch):
     for body in _first_lists(out):
         assert "the texts for V1 are not written yet" in body
     assert "1 need attention" in out["s"] and "All systems normal" not in out["h"]
+
+
+def test_the_backup_is_in_the_first_list_of_both_bodies_when_it_is_red(flag, monkeypatch):
+    red = ([(bs.NAME, "RED", None, "newest good set: 3 nights old (must be 1)")],
+           "  ATTENTION Nightly backup: red, see the first list")
+    out = _report(flag, monkeypatch, _doc("ok"), {"utc": "x"}, backup=red)
+    for body in _first_lists(out):
+        assert "nightly backup" in body and "3 nights old" in body
+    assert "1 need attention" in out["s"] and "All systems normal" not in out["h"]
+    assert "red, see the first list" in out["t"] and "red, see the first list" in out["h"]
+
+
+def test_a_good_backup_has_one_calm_line_and_no_row(flag, monkeypatch):
+    out = _report(flag, monkeypatch, _doc("ok"), {"utc": "x"})
+    assert "Nightly backup: calm" in out["t"] and "Nightly backup: calm" in out["h"]
+    assert _first_lists(out) == ("", "")
+
+
+def test_a_backup_check_that_breaks_is_red_and_before_t0_it_is_not_asked(monkeypatch):
+    monkeypatch.setattr(bs, "check", lambda now, logs=None: 1 / 0)
+    rows, line = sd.backup_check(DOC, dt.datetime.now(UTC))
+    assert rows[0][1] == "RED" and "ZeroDivisionError" in rows[0][3] and "ATTENTION" in line
+    assert sd.backup_check(None, dt.datetime.now(UTC)) == ([], None)
 
 
 def test_the_baci_row_is_empty_only_when_all_is_right(monkeypatch):

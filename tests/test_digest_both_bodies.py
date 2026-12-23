@@ -42,7 +42,7 @@ SECTIONS = [
     ("_stuck", "the stuck-run alarm: the same failure run after run (health.repeat_failures)"),
     ("_release", "the release watch: publisher releases against the store's token (updater/release_watch.py)"),
     ("_machine", "the workstation after T0: the passes, the shown catalogue and the checks (updater/desktop_passes.py)"),
-    ("gate_rows", "after T0, at the top of the first list: a red or silent health gate, and cepii_baci's texts"),
+    ("gate_rows", "after T0, at the top of the first list: a red or silent health gate, the nightly backup, cepii_baci's texts"),
     ("_fbroute", "the units, of any status, whose newest pass row of the runs table holds notes.FALLBACK_USED_NOTE"),
 ]
 
