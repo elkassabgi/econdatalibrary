@@ -188,6 +188,17 @@ def test_2_unknown_counts_as_a_debt(src, monkeypatch, name):
     assert src.owed() == {SRC}
 
 
+@pytest.mark.parametrize("key,debt", [("Z", {SRC}), ("M", set())], ids=["public", "no catalogue id"])
+def test_2_an_uncut_report_that_lacks_a_named_public_series_is_owed_when_not_all_are_named(src, monkeypatch, key, debt):
+    src.cap, real_cursors = 100, C.cursors_from_table
+    monkeypatch.setattr(C, "cursors_from_table", lambda *a, **k: {x: d for x, d in real_cursors(*a, **k).items() if x != key})
+    real = merge.change_report
+    monkeypatch.setattr(orchestrate, "change_report", lambda: {**real(), "all_named": False})
+    status, made = src.turn(_with(key, NEXT))
+    assert status == "ok" and made == CAT, "the named one gets its CSV now"
+    assert src.owed() == debt, "nothing was dropped, but the report is proven incomplete only for a public series"
+
+
 def test_2_many_changed_store_keys_of_one_reported_table_owe_nothing(src, monkeypatch):
     src.grain = lambda k: "B" if k.startswith("t") else k
     monkeypatch.setattr(orchestrate, "CURSOR_CAP", 2)

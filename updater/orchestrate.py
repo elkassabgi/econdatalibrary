@@ -4230,13 +4230,15 @@ def _settle_changed_set(unit, res) -> set:
     the status is judged. Returns the series keys that this function added to series_cursors: they are for the CSV
     step only and are not written as freshness.
 
-    1. No row added but stored values replaced: "no_change" becomes "ok", or the CSV step does not run.
+    1. No row added but stored values replaced: "no_change" becomes "ok", or the CSV step does not run. If every
+       changed series is named, the pass makes exactly the CSVs of those with a catalogue id.
     2. A changed series that the cursors do not hold (cut by the cap, or never reported) and that has a catalogue id
        is added, so its CSV is made in this pass.
-    3. A full re-derive is owed only if keys were dropped AND the changed public ones cannot all be added: more than
-       CURSOR_CAP of them, or it cannot be told which they are (not all named, no merge of this process, the
-       catalogue unreadable, or the fetcher's keys have another form than the store's). A dropped key that was only
-       read again, or that has no catalogue id, owes nothing.
+    3. A full re-derive is owed if the changed public series cannot all be added: more than CURSOR_CAP of them, the
+       catalogue is unreadable, or not all are named and a named one was missing from the report. If keys were
+       dropped, also when it cannot be told which they are (not all named, no merge of this process, or the fetcher's
+       keys have another form than the store's). A dropped key that was only read again, or that has no catalogue
+       id, owes nothing.
 
     A Result with changed_keys is left alone: its fetcher names its changed set itself. An ok pass without any cursor
     is left to the no-cursors rule. NOT covered: a run that dies between a merge and its CSV step."""
@@ -4244,29 +4246,40 @@ def _settle_changed_set(unit, res) -> set:
         return set()
     rep, dropped, late = change_report(), cursors_dropped(), set()
     cur = dict(res.series_cursors or {})
-    if res.status == "no_change":
+    quiet = res.status == "no_change"
+    if quiet:
         if not rep["revised_rows"]:
             return set()                                 # nothing was written that a CSV does not hold
         res.status = "ok"
         what = f"{rep['revised_rows']:,} stored value(s) revised without a new row"
         res.error = what + (f"; {res.error}" if res.error else "")
         print(f"[orchestrator] {unit.key}: {what}", flush=True)
-        if rep["all_named"] and rep["revised"] and all(k in cur for k in rep["revised"]):
-            res.changed_keys = {k: cur[k] for k in rep["revised"]}       # exactly these; the others did not change
-            return set()
     if not cur:
         return set()
     why = None
-    missing = sorted(k for k in rep["revised"] | rep["added"] if k not in cur)
+    changed = rep["revised"] | rep["added"]
+    missing = sorted(k for k in changed if k not in cur)
+    exact = quiet and rep["all_named"]                   # the cursors only say what was read; the merges say what moved
+    ask = sorted(changed) if exact else missing
     mapped, new_ids = [], set()
-    if missing:
+    if ask:
         try:
-            ids, unmapped = _map_changed(unit.source_id, missing, True)
+            ids, unmapped = _map_changed(unit.source_id, ask, True)
             unmapped = set(unmapped)
+            if unit.source_id == "ecb" and getattr(_catalog_ids_for, "ecb_unreadable", None):
+                raise OSError("store files that could not be read")
+            cur_ids = set(_map_changed(unit.source_id, sorted(k for k in cur if k is not None), True)[0]) \
+                if ids or exact else set()
+            # A changed key without a catalogue id that the report lacks can be a reported one in another form
+            # (a prefix): then the whole report is made, as before.
+            if exact and cur_ids and len(ids) <= CURSOR_CAP and all(k in cur for k in unmapped):
+                res.changed_keys = {k: cur.get(k) for k in ask if k not in unmapped}
+                print(f"[orchestrator] {unit.key}: {len(res.changed_keys):,} revised series have a catalogue id - only "
+                      f"their CSVs are made, not those of all {len(cur):,} reported series", flush=True)
+                return set()
             mapped = [k for k in missing if k not in unmapped]
             # ids, not keys: at table grain thousands of store keys are one id, often one that a cursor names already
-            new_ids = set(ids) - set(_map_changed(unit.source_id, sorted(k for k in cur if k is not None), True)[0]) \
-                if ids else set()
+            new_ids = set(ids) - cur_ids
         except Exception as e:                           # noqa: BLE001 - unknown counts as yes
             why = f"the catalogue could not be asked ({type(e).__name__})"
     late = set() if not new_ids else set(mapped if len(new_ids) <= CURSOR_CAP else mapped[:CURSOR_CAP])
@@ -4276,16 +4289,19 @@ def _settle_changed_set(unit, res) -> set:
               f"the fetcher's report - added to the CSV step", flush=True)
     if len(new_ids) > CURSOR_CAP:
         why = f"{len(new_ids):,} catalogue ids with a change"
+    elif why is None and not rep["all_named"]:
+        if dropped:
+            why = "too many changed series to name"
+        elif new_ids:                                    # the report is proven incomplete, and the rest is not known
+            why = f"too many changed series to name, and {len(new_ids):,} catalogue id(s) of the named ones were missing"
+        else:
+            print(f"[orchestrator] {unit.key}: too many changed series to name them all; every named one with a "
+                  f"catalogue id is in the fetcher's report, which was not cut - it is used as it is", flush=True)
     elif why is None and dropped:
         if not rep["merges"]:
             why = "no merge was measured"
-        elif not rep["all_named"]:
-            why = "too many changed series to name"
         elif not mapped and not any(k in cur for k in rep["seen"]):
             why = "the reported keys have another form than the store keys"
-    elif not rep["all_named"]:
-        print(f"[orchestrator] {unit.key}: too many changed series to compare with the fetcher's report, which was not "
-              f"cut - the report is used as it is", flush=True)
     if why:
         res.cursor_cap_hit = True
         print(f"[orchestrator] {unit.key}: changed series are missing from the report ({dropped:,} keys dropped by "

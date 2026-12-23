@@ -196,8 +196,31 @@ def test_2_a_revision_makes_the_csv_of_the_revised_series_only(src):
 
 def test_2_a_revised_series_that_the_cap_cut_is_made_too(src):
     rows = BASE[:2] + [("B", D1, 9.0)] + BASE[3:]
-    assert src.turn(rows, cap=1) == ("ok", {"A", "B"})
+    assert src.turn(rows, cap=1) == ("ok", {"B"}), "A is in the report, but it did not change"
     assert not src.rig.state.full_rederives_owed()
+
+
+def _map_only(monkeypatch, ids, form=lambda k: k):
+    monkeypatch.setattr(orchestrate, "_map_changed", lambda s, ch, merge_measured: (
+        [f"{s}:{form(k)}" for k in ch if form(k) in ids], [k for k in ch if form(k) not in ids]))
+
+
+def test_2_a_revised_series_without_a_catalogue_id_makes_nothing(src, monkeypatch):
+    _map_only(monkeypatch, {"A", "C"})
+    rows = [("A", D1, 1.25), BASE[1], ("B", D1, 9.0)] + BASE[3:]
+    assert src.turn(rows) == ("ok", {"A"})
+    rows[2] = ("B", D1, 10.0)
+    assert src.turn(rows) == ("ok", set()), "only B moved, and B has no CSV"
+    assert not src.rig.state.full_rederives_owed()
+
+
+def test_2_a_report_in_another_key_form_is_made_whole(src, monkeypatch):
+    """The store holds 'B', the fetcher reports 'T/B' and the catalogue knows 'T/B': the names of the merge do not fit."""
+    _map_only(monkeypatch, {"T/A", "T/B", "T/C", "T/D"})
+    real = C.cursors_from_table
+    monkeypatch.setattr(C, "cursors_from_table", lambda *a, **k: {"T/" + x: d for x, d in real(*a, **k).items()})
+    rows = BASE[:2] + [("B", D1, 9.0)] + BASE[3:]
+    assert src.turn(rows) == ("ok", {"T/A", "T/B", "T/C", "T/D"})
 
 
 def test_2_a_revision_without_any_cursor_is_owed_and_not_quiet(src):
