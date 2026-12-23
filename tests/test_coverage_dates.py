@@ -80,6 +80,18 @@ def test_an_empty_value_is_no_observation():
     assert cd.span(b"obs_date\n2020-01-01\n2021-01-01\n") == ("2020-01-01", "2021-01-01", None), "no value column"
 
 
+@pytest.mark.parametrize("sid, column, other", [
+    ("treasury:debt_to_penny:debt_held_public_amt", "debt_held_public_amt", "tot_pub_debt_out_amt"),
+    ("treasury:avg_interest_rates:marketable:treasury_bills", "avg_interest_rate_amt", "src_line_nbr"),
+    ("census:marts:44X72:SM:sa", "cell_value", "sa")])
+def test_the_value_column_of_a_wide_csv_is_known(sid, column, other):
+    """tot_pub_debt_out_amt has values from 1993, debt_held_public_amt only from 1997, and both serve the same table."""
+    body = f"obs_date,{other},{column}\n1993-04-01,5,\n1997-09-30,5,1\n2026-12-21,5,2\n2026-12-22,5,null\n".encode()
+    assert cd.span(body, None, sid) == ("1997-09-30", "2026-12-21", None)
+    cd.note(sid, body)
+    assert cd._noted[sid] == ("1997-09-30", "2026-12-21", None), "the pass gives the id"
+
+
 @pytest.mark.parametrize("body, why", [
     (b"a,b\n1,2\n", cd.NO_COLUMN), (b"series_id,obs_date,value\n", cd.NO_VALUE),
     (b"series_id,obs_date,value\nA,2020-01-01,\n", cd.NO_VALUE)])

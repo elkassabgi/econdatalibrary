@@ -65,7 +65,10 @@ KEY_SHAPE, NOT_ISO = "the time axis is inside the series keys", "a date is not Y
 FAR, EARLY = f"the new end is more than {FAR_DAYS} days after today", "the new start is before 1500"
 NAMED = "named in tools/flowgrain_known_store_defects.txt"
 TOO_LATE = f"the new end is after {LAST_DATE}"
-_EMPTY = ["", "nan", "NaN"]
+_EMPTY = ["", "nan", "NaN", "null"]
+# The value column of a CSV: the first of these that it has; else the column that the id names last
+# (treasury:debt_to_penny:<column> serves the whole table, and debt_held_public_amt is empty before 1997).
+MEASURES = ("value", "cell_value", "avg_interest_rate_amt")
 _ISO = re.compile(r"\d{4}-\d{2}-\d{2}")
 _lock = threading.Lock()
 _noted: dict = {}                     # series_id -> (start, end, why not or None), not yet in the state
@@ -82,9 +85,9 @@ def bind(store) -> None:
     _store = store
 
 
-def span(body: bytes, time_in_key: "str | None" = None) -> tuple:
+def span(body: bytes, time_in_key: "str | None" = None, series_id: str = "") -> tuple:
     """(first obs_date, last obs_date, None) over the rows that have a value, of a CSV gzipped or not; or
-    (None, None, reason). A CSV with no `value` column counts every dated row."""
+    (None, None, reason). A CSV with no value column (MEASURES, or the last part of the id) counts every dated row."""
     import pyarrow as pa                                                 # noqa: PLC0415
     import pyarrow.compute as pc                                         # noqa: PLC0415
     import pyarrow.csv as pacsv                                          # noqa: PLC0415
@@ -95,7 +98,8 @@ def span(body: bytes, time_in_key: "str | None" = None) -> tuple:
     if "obs_date" not in head:
         return None, None, NO_COLUMN
     key = next((c for c in ("series_key", "series_id") if c in head), None) if time_in_key else None
-    cols = ["obs_date"] + [c for c in ("value", key) if c in head]
+    measure = next((c for c in (*MEASURES, series_id.rsplit(":", 1)[-1]) if c in head and c != "obs_date"), None)
+    cols = ["obs_date"] + [c for c in (measure, key) if c in head]
     reader = pacsv.open_csv(
         pa.input_stream(io.BytesIO(body), compression="gzip" if gz else None),
         parse_options=pacsv.ParseOptions(newlines_in_values=True),
@@ -106,8 +110,8 @@ def span(body: bytes, time_in_key: "str | None" = None) -> tuple:
         if key and pc.any(pc.match_substring_regex(batch.column(cols.index(key)), time_in_key)).as_py():
             return None, None, KEY_SHAPE
         dates = batch.column(0)
-        if "value" in cols:
-            dates = dates.filter(pc.is_valid(batch.column(cols.index("value"))))
+        if measure:
+            dates = dates.filter(pc.is_valid(batch.column(cols.index(measure))))
         m = pc.min_max(dates).as_py()
         if m["min"] is not None:
             lo = m["min"] if lo is None or m["min"] < lo else lo
@@ -123,7 +127,7 @@ def note(series_id: str, body: bytes) -> None:
     """Remember the dates of a CSV that is now served. Never raises: a date must not fail a good publish."""
     sid = str(series_id)
     try:
-        s = span(body, TIME_IN_KEY.get(sid.split(":", 1)[0]))
+        s = span(body, TIME_IN_KEY.get(sid.split(":", 1)[0]), sid)
     except Exception as e:                                               # noqa: BLE001
         if _is_fence(e):
             raise
