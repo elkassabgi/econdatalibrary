@@ -57,7 +57,9 @@ METHODS = {"transient_unit", "structural_unit"}
 # (fix/frankfurter-no-fetch-no-debt; the run of 2026-12-07 read "1/1 sub-unit(s) transient-failed" with no cause).
 # 19 -> 17: 2026-12-14, cnb names the year and the reason of a transient or structural year request
 # (fix/cnb-api-fallback; the runs of 2026-12-12/13 read "1/1 sub-unit(s) transient-failed" with no cause).
-BUDGET = 17
+# 17 -> 14: 2026-12-23, three in-loop transient calls name their sub-unit: the gas of edgar_jrc, the
+# endpoint and year of unhcr, the indicator and page of worldbank_wdi (fix/missing-is-not-empty).
+BUDGET = 14
 
 
 class _Counter(ast.NodeVisitor):
