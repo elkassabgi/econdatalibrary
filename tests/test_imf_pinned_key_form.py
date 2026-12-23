@@ -319,6 +319,21 @@ def test_a_damaged_record_stops_before_the_pull(imf, monkeypatch):
         (imf["path"].parent / f).unlink()
 
 
+def test_the_recovery_that_the_error_names_does_not_hide_a_tag(imf):
+    """The person does what the text says, word for word."""
+    imf["xml"] = doc(ser(METHODOLOGY="GFSM14"), ser("ITA"))
+    assert run().status == "ok"
+    d = imf["path"].parent
+    for f in (key_hold.TAGS, key_hold.HOLD):
+        (d / f).write_text("[1")
+        with pytest.raises(DefinitiveError) as e:
+            run()
+        (d / f).write_text(re.search(r"write (.+?) to it through blob", str(e.value)).group(1))
+        res = run()
+        assert res.status == "partial" and f"(e.g. {ALB}: no tag -> METHODOLOGY=GFSM14)" in res.error, f
+    assert json.loads((d / key_hold.HOLD).read_text())["seen"] == 1, "{} in the hold file is no hold, so it is a new one"
+
+
 def after(monkeypatch, days):
     later = key_hold._now() + dt.timedelta(days=days)
     monkeypatch.setattr(key_hold, "_now", lambda: later)

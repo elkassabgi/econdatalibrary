@@ -68,9 +68,11 @@ class KeyHold:
         except (ValueError, UnicodeDecodeError):
             m = None
         if not isinstance(m, dict):
+            # never {} for the tags: that is "no record", and then a changed methodology passes without a word
+            text, means = (('{"tags": {}}', "the next pull reports every stored series that has a tag")
+                           if path == self.tags_path else ("{}", "no hold"))
             raise DefinitiveError(f"{self.source}: {os.path.basename(path)} is damaged; existing data kept, nothing "
-                                  f"pulled. RECOVERY (a person): write {{}} to it through blob. For the hold that means "
-                                  f"no hold; for the tags it means that the next pull reports every tag again.")
+                                  f"pulled. RECOVERY (a person): write {text} to it through blob; it means: {means}.")
         return m
 
     def _save(self, path: str, m: dict) -> bool:
