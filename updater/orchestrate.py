@@ -2632,9 +2632,11 @@ def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, sk
     left of the source's PER-PASS cap after its earlier turns, so its rounds never take more than _CSV_RETRY_CAP
     ids of one source in one pass (tests/test_drain_retry_on_no_change.py::test_the_per_pass_cap_holds).
     Returns {queued, attempted, cleared, still_queued, held_back, tried, untried} for the caller's line: `tried` the
-    ids the derive actually reached, `untried` the ids of this call it did not reach and did not hold back."""
+    ids the derive actually reached, `untried` the ids of this call it did not reach and did not hold back;
+    `cleared_ids` the ids this in-loop call took off the queue (run_once must not queue them again: _without_drained;
+    the chunked leftover drain does not report them, nothing queues after it)."""
     _summary = {"queued": 0, "attempted": 0, "cleared": 0, "still_queued": 0, "held_back": 0, "tried": [],
-                "untried": 0}
+                "untried": 0, "cleared_ids": []}
     # A STORE REGION UNDER REBUILD IS NOT DERIVED FROM (usda, 2026-11-19). jobs/ingest_usda.py holds the
     # `usda_writer` lock while it rebuilds and swaps cubes; a drain in ANOTHER process would derive CSVs from the
     # cube about to be replaced and clear their queued ids. Skipped, the ids stay queued for the next pass. The
@@ -2718,8 +2720,24 @@ def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, sk
         _summary.update(attempted=len(_retry_ids), cleared=len(_cleared),
                         still_queued=_still,
                         tried=list(_reached),
+                        cleared_ids=[str(s) for s in _cleared],
                         untried=max(0, len(_retry_rows) - len(_reached) - _summary["held_back"]))
     return _summary
+
+
+def _without_drained(ids, summary) -> list:
+    """`ids` minus the ids this pass's in-loop drain already took off the queue (`cleared_ids` of its summary).
+
+    WHY (2026-12-23, run 51341499501). run_once drains the queue AFTER the fresh derive, and queues that derive's
+    budget-deferred ids AFTER the drain. A queued id that the fresh derive also deferred was therefore derived by the
+    drain, cleared, and queued again a moment later: insee_bdm held 31,856 ids, "cleared 20,000", and ended the pass
+    at 38,436 - its whole deferred set. The drain reads the store this pass has just merged, so what it derived is
+    current; queueing it again books a debt that does not exist.
+    An id the drain moved to csv_desktop_owed is in `cleared_ids` too: it has its home there. A drain that did not run
+    (a fence trip in the fresh phase) reports nothing, and one that stopped early reports only what it booked, so
+    every other id is queued as before."""
+    drained = set((summary or {}).get("cleared_ids") or []) if isinstance(summary, dict) else set()
+    return [s for s in ids if str(s) not in drained] if drained else list(ids)
 
 
 def _drain_derive_and_book(unit, blob, store, _retry_ids, _budget) -> tuple:
@@ -4869,8 +4887,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 # The drain shares the fence's verdict: if the fresh-path csv
                 # phase already blew its time fence, retrying OLD queued ids in
                 # the same exhausted window is exactly the overrun being fenced.
+                _drained = None
                 if not _csv_fence_tripped:
-                    _drain_csv_retry_queue(unit, blob, store)
+                    _drained = _drain_csv_retry_queue(unit, blob, store)
                 # A `csv_misses: desktop_owed` id still in csv_failed or csv_deferred here is one whose
                 # csv_desktop_owed booking FAILED (derive failure, crash, fence trip or budget deferral). It
                 # goes only to csv_retry_queue, which cannot drain on r2 and which health reads only as a backlog
@@ -4884,8 +4903,14 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                     _unhomed = True
                 if unit.source_id in _UNHOMED_SOURCES:
                     _unhomed = True
-                if csv_deferred:
-                    store.enqueue_csv_retry(unit.source_id, csv_deferred,
+                # NOT the ids the drain above has just derived from this same store (_without_drained).
+                _still_deferred = _without_drained(csv_deferred, _drained)
+                if len(_still_deferred) < len(csv_deferred):
+                    print(f"[orchestrator] {unit.source_id}: {len(csv_deferred) - len(_still_deferred):,} of "
+                          f"{len(csv_deferred):,} budget-deferred id(s) were derived by this pass's retry drain - "
+                          f"not queued again", flush=True)
+                if _still_deferred:
+                    store.enqueue_csv_retry(unit.source_id, _still_deferred,
                                             "derive budget spent — deferred, not failed")
                 if csv_err and csv_err.startswith("csv coverage note:") and not csv_failed:
                     # Coverage, not coherence: every mapped (= served) changed id was

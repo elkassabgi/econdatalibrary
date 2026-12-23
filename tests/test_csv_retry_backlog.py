@@ -8,7 +8,7 @@ were not reached in 13 passes.
 
 WHAT THESE TESTS HOLD:
   (1) health: a source whose oldest queued row is MORE than 7 days old carries "CSV-RETRY BACKLOG: n ids, oldest d
-      days - served CSVs lag the store" and is held at ATTENTION, never OK or ROTATING; at 7 days or less, nothing;
+      days - served CSVs may lag the store" and is held at ATTENTION, never OK or ROTATING; at 7 days or less, nothing;
       an unstamped row counts (its age cannot be shown young); a row held by the backlog ALONE is not in
       gate_failures (yet), and a row that is ATTENTION for another reason still is;
   (2) the digest: a csv retry queue section with the fleet total, each source's count and oldest age, the BACKLOG
@@ -75,9 +75,9 @@ def test_the_rule_is_more_than_seven_days_not_seven():
     assert of((3, _iso(now - dt.timedelta(days=6, hours=23)), 0), now) is None
     b = of((3, _iso(now - dt.timedelta(days=7, seconds=1)), 0), now)
     assert b and b["ids"] == 3 and b["oldest_days"] == 7.0
-    assert b["text"] == "CSV-RETRY BACKLOG: 3 ids, oldest 7 days - served CSVs lag the store"
+    assert b["text"] == "CSV-RETRY BACKLOG: 3 ids, oldest 7 days - served CSVs may lag the store"
     b = of((68_983, "2026-08-24T00:19:56+00:00", 0), now)
-    assert b["text"] == "CSV-RETRY BACKLOG: 68,983 ids, oldest 85 days - served CSVs lag the store"
+    assert b["text"] == "CSV-RETRY BACKLOG: 68,983 ids, oldest 85 days - served CSVs may lag the store"
     assert of(None, now) is None and of((0, None, 0), now) is None
 
 
@@ -104,7 +104,7 @@ def test_assess_flags_past_seven_days_and_holds_attention():
     st.db.commit()
     row = _row(st)
     assert row["health"] == "ATTENTION"
-    assert row["attention"][0] == "CSV-RETRY BACKLOG: 4 ids, oldest 7 days - served CSVs lag the store"
+    assert row["attention"][0] == "CSV-RETRY BACKLOG: 4 ids, oldest 7 days - served CSVs may lag the store"
     assert row["csv_retry_backlog"] == {"ids": 4, "oldest_days": 7.0, "unstamped": 0}
     assert row["csv_retry_backlog_hold"] is True
     st.clear_csv_retries([f"{SRC}:S{i:04d}" for i in range(4)])
@@ -199,8 +199,8 @@ def test_the_digest_section_lines():
               "imf_imts_direct": (1_470, _iso(now - dt.timedelta(days=3)), 0), "gone": (0, None, 0)}
     lines = sd.csv_retry_lines(groups, now, health.csv_retry_backlog_of, health.CSV_RETRY_BACKLOG_DAYS)
     text = "\n".join(lines)
-    assert "70,453 ids in 2 source(s), oldest current enqueue 85 days" in lines[0]
-    assert "an id queued again restarts its time" in lines[0], "review AR-285 F5: say what the age measures"
+    assert "70,453 ids in 2 source(s), oldest enqueue 85 days" in lines[0]
+    assert "counted from the first booking" in lines[0], "review AR-285 F5: say what the age measures"
     assert "1 past the health check's 7-day BACKLOG mark" in lines[0]
     usda = next(l for l in lines if "usda" in l)
     imts = next(l for l in lines if "imf_imts_direct" in l)
@@ -252,7 +252,7 @@ def test_both_digest_bodies_carry_the_queue_section(tmp_path, monkeypatch, capsy
     rows = [(f"usda:S{i}", "usda", old) for i in range(3)] + [("wid:S0", "wid", new)]
     sent = _digest(tmp_path, monkeypatch, capsys, rows)
     for name, body in (("TEXT", sent["body"]), ("HTML", H.unescape(sent["html"]))):
-        assert "4 ids in 2 source(s), oldest current enqueue 40 days" in body, name
+        assert "4 ids in 2 source(s), oldest enqueue 40 days" in body, name
         assert re.search(r"usda\s+3 ids\s+oldest enqueue\s+40\.0d\s+BACKLOG \(ATTENTION\)", body), name
         assert re.search(r"wid\s+1 ids\s+oldest enqueue\s+1\.0d", body), name
         assert "NOT RECORDED" in body, name
