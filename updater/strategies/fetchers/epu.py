@@ -13,13 +13,14 @@ the panel refreshes, so its tag is a faithful cheap signal for the whole source.
 
 HONEST-STATUS CONTRACT (Tally + finalize): each workbook URL is a sub-unit.
   added_unit(n)    rows merged for the workbook (n>0 new, n==0 nothing new)
-  empty_unit()     only a workbook in KNOWN_UNPARSEABLE
+  empty_unit()     only a workbook in NOT_READ, which the unit's note names on every pass
   structural_unit()a 200 with a real body that parsed 0 rows (schema/format break)
   transient_unit() no workbook came back, whatever the reason: timeout, 5xx, 429, network, and also a 403, a 404
                    or a tiny body. Until 2026-12-23 a 404 counted as empty, so nine dead addresses of 23 were
                    never named by any run. A dead address does not heal by a retry, but 'partial' is the right
                    status for it: the other workbooks are merged and their CSVs are made, the unit is not green,
-                   and the note names the address.
+                   and the note names the address. Also a workbook without a column that KEEP_NAMES asks for: a
+                   structural error would stop the CSVs of all the other workbooks after their merge.
 finalize() returns 'ok'/'no_change' only when nothing transient/structural-failed, and 'partial' on any transient.
 """
 from __future__ import annotations
@@ -42,14 +43,17 @@ DEDUP = ("series_key", "obs_date")
 # ~30 countries) carries an ETag/Last-Modified and is republished on each panel refresh.
 VINTAGE_URL = "https://www.policyuncertainty.com/media/All_Country_Data.xlsx"
 
-# Workbooks whose layout the ingester's GENERIC Year/Month parser has NEVER read
-# (they ship a single "Date" column as M/YYYY strings or datetimes, not Year+Month):
-# EPU_KOR and EPU_NLD. Their data is absent from the published baseline and these
-# return 200-with-a-real-body that parses 0 rows on EVERY run — a long-standing
-# parser gap, NOT a fresh schema break. Treating them as structural would make this
-# otherwise-healthy S1 source DefinitiveError forever, so they count as empty (a
-# workbook this ingester can't capture). Any OTHER 200-but-0-rows IS structural.
-KNOWN_UNPARSEABLE = {"EPU_KOR", "EPU_NLD"}
+# Workbooks that the ingester's Year/Month parser has NEVER read: each holds one date column in place of Year and
+# Month, so every run gets a real body and 0 rows. Nothing of them is published. Structural would stop this healthy
+# source for ever, so they count as empty, and the note of every pass says why (both files read 2026-12-23). Any OTHER
+# 200-but-0-rows IS structural.
+NOT_READ = {
+    # 371 of its 373 months are equal to EPU:epu:Korea of All_Country_Data, which goes on to today.
+    "EPU_KOR": "dates as M/YYYY text; an old copy, to 2021-01, of the Korea index that All_Country_Data gives us",
+    # EBO (all policy uncertainty in Dutch newspapers) and EBO-NL (domestic only); no other workbook has them.
+    "EPU_NLD": "dates as day numbers in a column without a name; two Dutch indexes, 2003-03 to 2020-12, that we do "
+               "not have",
+}
 
 
 def _ingest():
@@ -106,14 +110,18 @@ def update(unit, since) -> Result:
                 break  # asking again does not change a 404
 
         if data is None:
-            tally.transient_unit(f"{label}: no workbook at {url} ({why})")
+            # the reason first: the daily mail cuts this text after about 72 characters
+            tally.transient_unit(f"{label}: {why}, no workbook at {url}")
             continue
 
         try:
             k, d, v = job.parse_workbook(label, data, code)
+        except job.MissingColumn as e:
+            tally.transient_unit(f"{label}: {e}")
+            continue
         except Exception as e:  # noqa: BLE001
             # a 200 with a real body we could not parse
-            if label in KNOWN_UNPARSEABLE:
+            if label in NOT_READ:
                 tally.empty_unit(f"{label}: known-unparseable layout, body did not parse")
             else:
                 # fresh schema/format break
@@ -122,7 +130,7 @@ def update(unit, since) -> Result:
 
         if not v:
             # 200, non-trivial body, but parsed 0 rows
-            if label in KNOWN_UNPARSEABLE:
+            if label in NOT_READ:
                 # long-standing layout this parser can't read
                 tally.empty_unit(f"{label}: known-unparseable layout, 0 rows")
             else:
@@ -165,4 +173,8 @@ def update(unit, since) -> Result:
     # empty count (workbooks that parsed but added nothing new) keeps that guard from
     # mis-firing on a healthy quiet month while leaving transient/structural intact.
     tally.empty = 0
-    return finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))
+    not_read = [x.split(":")[0] for x in tally.empty_ids if x.split(":")[0] in NOT_READ]
+    res = finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))
+    if not_read:
+        res.error = f"{res.error}; workbooks not read: " + " | ".join(f"{x} ({NOT_READ[x]})" for x in not_read)
+    return res

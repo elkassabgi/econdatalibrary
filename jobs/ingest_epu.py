@@ -63,6 +63,10 @@ EPU_SOURCES = [
 KEEP_NAMES = {"EPU_EUR": ("european_news_index", "spain_news_index")}
 
 
+class MissingColumn(ValueError):
+    """A workbook without a column that KEEP_NAMES asks for."""
+
+
 def log(m):
     print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
 
@@ -165,7 +169,7 @@ def parse_workbook(label: str, data: bytes, code: str) -> tuple[list, list, list
     got = {x.split(":")[1] for x in k}
     missing = [n for n in names if n not in got]
     if missing:
-        raise ValueError(f"{label}: column(s) {', '.join(missing)} not in the workbook")
+        raise MissingColumn(f"column(s) {' and '.join(missing)} not in the workbook")
     keep = [i for i, x in enumerate(k) if x.split(":")[1] in names]
     return [k[i] for i in keep], [d[i] for i in keep], [v[i] for i in keep]
 

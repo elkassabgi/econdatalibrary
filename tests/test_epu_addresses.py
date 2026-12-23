@@ -11,6 +11,7 @@ import openpyxl
 import pyarrow.parquet as pq
 import pytest
 
+from updater.errors import DefinitiveError
 from updater.strategies.fetchers import epu
 
 JOB = epu._ingest()
@@ -28,10 +29,23 @@ def _book(header, rows=((2026, 10), (2026, 11))):
     return buf.getvalue()
 
 
+def _dated(name, dates):
+    """The layout of the Korea and the Netherlands workbooks: one date column, no Year and no Month."""
+    wb = openpyxl.Workbook()
+    wb.active.append([name, "Some Index"])
+    for i, d in enumerate(dates):
+        wb.active.append([d, 100.0 + i])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 EUR = ["European_News_Index", "Germany_News_Index", "Italy_News_Index", "UK_News_Index", "France_News_Index",
        "Spain_News_Index"]
 BODIES = {URLS["EPU_global"]: _book(["GEPU_current", "France", "US"]), URLS["EPU_EUR"]: _book(EUR),
-          URLS["EPU_US"]: _book(["News_Based_Policy_Uncert_Index"])}
+          URLS["EPU_US"]: _book(["News_Based_Policy_Uncert_Index"]),
+          URLS["EPU_KOR"]: _dated("Date", ["11/2020", "12/2020", "1/2021"]),
+          URLS["EPU_NLD"]: _dated(None, [dt.datetime(2020, m, 1) for m in (10, 11, 12)])}
 
 
 @pytest.fixture
@@ -67,6 +81,25 @@ def test_one_dead_address_is_named_and_the_others_are_merged(run, status, body):
     assert "EPU_US" in res.error and URLS["EPU_US"] in res.error and str(status) in res.error, res.error
     assert "EPU:epu:US" in keys and res.series_cursors, "the good workbooks are merged and reported for their CSVs"
     assert asked.count(URLS["EPU_US"]) == 1, "a 404 is not asked again"
+    assert f"EPU_US: HTTP {status}" in res.error[:72], "the daily mail shows about 72 characters"
+
+
+def test_a_renamed_column_of_the_europe_workbook_is_partial_and_the_others_get_their_csvs(run):
+    res, keys, _asked = run({URLS["EPU_EUR"]: (200, _book([*EUR[:5], "Spain_Index"]))})
+    assert res.status == "partial" and "EPU_EUR: column(s) spain_news_index not in the workbook" in res.error
+    assert "EPU:epu:US" in res.series_cursors and not any(k.endswith(":EUR") for k in keys)
+
+
+def test_another_workbook_that_gives_no_rows_is_still_a_stop(run):
+    with pytest.raises(DefinitiveError, match="EPU_JPN"):
+        run({URLS["EPU_JPN"]: (200, _dated("Date", ["1/2020", "2/2020", "3/2020"]))})
+
+
+def test_the_two_workbooks_that_we_cannot_read_are_named_on_every_pass(run):
+    for _ in range(2):
+        res, _keys, _asked = run()
+        assert res.status in ("ok", "no_change")
+        assert "EPU_KOR (" in res.error and "EPU_NLD (" in res.error, res.error
 
 
 def test_a_dead_address_stays_an_error_in_a_month_without_new_rows(run):

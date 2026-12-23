@@ -1742,9 +1742,9 @@ sources:
       scheduled run re-downloads all workbooks and overwrites epu.parquet, capturing newly appended months. Per-(series_key,date)
       dedup already exists via the `seen` set, so re-pull is safe; only the overwrite needs enabling.'
     keys_or_blockers:
-    - No API key. User-Agent set; fetch does 3 attempts with 3s*attempt backoff, 60s timeout, treats 403/404 as fatal-skip
-      for that URL. policyuncertainty.com asset URLs occasionally change/redirect; a dead URL silently drops that country
-      (logged '-> not found'). License is 'free for academic use' only (NOT a reservable/commercial class) — relevant for
+    - No API key. User-Agent set; the job does 3 attempts with 3s*attempt backoff, 60s timeout. policyuncertainty.com asset
+      URLs occasionally change/redirect; a dead URL stops the job before it writes, and makes the updater's unit partial
+      with the address in its note. License is 'free for academic use' only (NOT a reservable/commercial class) — relevant for
       publishing.
     storage_layout:
     - 'Single Parquet: data/clean_full/epu/epu.parquet, columns series_key (EPU:{clean_colname}:{code}; All_Country file uses

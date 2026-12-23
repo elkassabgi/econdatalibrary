@@ -53,7 +53,7 @@
 - `vintage_signal`: HEAD Last-Modified/Content-Length per workbook on the ~22 hard-coded policyuncertainty.com /media/*.xlsx URLs (poll to decide whether to re-pull); since output is a single combined file, simplest robust approach is to re-pull all workbooks on the monthly cadence and overwrite.
 - `since_param`: n/a (full Year/Month workbook re-published; no since param)
 - `out_paths_note`: Single file: data/clean_full/epu/epu.parquet (series_key EPU:{clean_colname}:{code}; All_Country uses EPU:epu:{country}, 1st-of-month). No raw cache, no per-country files. Side logs _epu_log.txt/_err.txt.
-- `rate_note`: No API key. fetch = 3 attempts, 3s*attempt backoff, 60s timeout; 403/404 fatal-skip per URL. policyuncertainty.com asset URLs occasionally change/redirect -> a dead URL silently drops that country.
+- `rate_note`: No API key. fetch = 3 attempts, 3s*attempt backoff, 60s timeout. policyuncertainty.com asset URLs occasionally change; a dead URL makes the unit partial and the note names it.
 
 **Fetcher module**: [`updater/strategies/fetchers/epu.py`](../../updater/strategies/fetchers/epu.py)
 
