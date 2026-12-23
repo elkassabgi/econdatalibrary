@@ -63,8 +63,9 @@ def main() -> int:
         raise SystemExit(f"local mirror missing at {store} — pull from R2 first; a derive "
                          f"from nothing is indistinguishable from one with nothing to do")
 
-    owed = set() if a.dry_run else _catalogued()
-    started = csv_proof.begin()
+    if not a.dry_run:
+        started, owed = csv_proof.begin(), _catalogued()
+        files = csv_proof.checked([store], a.bucket, os.path.dirname(config.source_dir(SOURCE)))
     q = duckdb.connect()
     q.execute("PRAGMA threads=6")
     cur = q.execute(f"""
@@ -134,7 +135,10 @@ def main() -> int:
           + (f", put {n_put:,}, errors {errors}" if csv_out else " (no upload)"))
     if a.dry_run:
         return 0
-    return csv_proof.finish(SOURCE, "tools/derive_pip_tables.py", started, owed, written) or (1 if errors else 0)
+    moved = csv_proof.moved(files, a.bucket)
+    short = csv_proof.finish(SOURCE, "tools/derive_pip_tables.py", started, owed, written,
+                             whole=files is not None and not moved)
+    return 1 if short or moved or errors else 0
 
 
 if __name__ == "__main__":

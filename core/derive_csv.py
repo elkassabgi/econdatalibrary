@@ -861,6 +861,8 @@ _MULTIPART_PARTS = (8 * 1024 * 1024, 64 * 1024 * 1024)
 
 ONLY_PIN_FLAG = "--pinned-data-root-proven"
 
+ONLY_ALL = "all"          # --only all: every catalogued id of the named sources, each file compared like a list's
+
 SAFE_ONLY_PROCEDURE = (
     "copy each id's parquet from R2 into a NEW empty folder (clean_full/<src>/<file> -> <folder>/<src>/<file>; "
     "md5 of the copy == R2's ETag), set ECONDL_DATA to that folder, then run the same --only derive again")
@@ -1039,6 +1041,7 @@ class _OnlyProof:
         self.bucket, self.s3 = bucket, s3
         self.files_by_id = files_by_id                               # sid -> [path]
         self.recs = recs                                   # path -> (key, size, mtime_ns, etag, md5)
+        self.vouched = False                               # True: not every CSV is shown to come from a compared file
         self.rehashed: set = set()                         # files whose bytes were re-hashed at a re-check
 
     def recheck(self, sid: str) -> None:
@@ -1222,6 +1225,7 @@ def _only_r2_gate(a, rows, store) -> tuple:
     if pinned is not None and not differs:
         print(f"\n{ONLY_PIN_FLAG}: publishing the uncompared file(s) from the pinned ECONDL_DATA, as you "
               f"vouched.", flush=True)
+        proof.vouched = True
         return kept, proof
     print(f"\nDeriving now could publish a vintage R2 does not hold (R383/R548). {SAFE_ONLY_PROCEDURE}."
           + ("" if differs else f" If R2 cannot be asked from here and you proved the pinned copy by other "
@@ -1291,7 +1295,8 @@ def main() -> None:
                          "checkout's data/clean_full mirror, and holds every selected file.")
     ap.add_argument("--only", metavar="PATH",
                     help="file of catalog series ids, one per line (lines starting with # are comments); derive "
-                         "ONLY these. For a targeted REBUILD, where --skip-existing would skip "
+                         "ONLY these. The word 'all' in place of a file: every catalogued id of --source - the run "
+                         "that proves a full re-derive debt paid. For a targeted REBUILD, where --skip-existing would skip "
                          "every key and --skip-newer-than would walk the whole source to reach a "
                          "handful. Written 2026-09-01 for the 68 eurostat flows whose served CSV "
                          "was built from a local mirror that had fallen behind R2, so the CSV "
@@ -1337,6 +1342,8 @@ def main() -> None:
     # selected ids resolve to is compared byte-for-byte with R2's object of the same key. This sample
     # reads data/clean_full whatever ECONDL_DATA says and picks its files by a fixed seed, so it could
     # neither clear nor condemn the handful of files an --only run publishes (AR-327).
+    if not a.dry_run:
+        started = csv_proof.begin()                          # BEFORE the check: a pass can publish and book after it
     if a.only and not a.dry_run:
         print("[preflight] --only: the whole-source sample is not run; every selected id's file is "
               "compared with R2's object before anything is written", flush=True)
@@ -1356,7 +1363,10 @@ def main() -> None:
     src_of = dict(rows)                                      # every catalogued id in scope, before any cut
     owed = set(src_of)                                       # what this run must write, or it is not complete
 
-    if a.only:
+    if a.only == ONLY_ALL:
+        if not a.source or a.limit:
+            raise SystemExit(f"REFUSING: --only {ONLY_ALL} means every catalogued id of each --source, without --limit")
+    elif a.only:
         rows = _apply_only(rows, a.only)
         owed = _only_ids(a.only)
 
@@ -1432,7 +1442,6 @@ def main() -> None:
     # at ~10 concurrent PUTs (tools/_derive_bea_bulk.py measured it).
     from updater import blob as _blob                                  # noqa: PLC0415
     store = _blob.csv_store(a.bucket, pool=(a.workers + 4) if a.workers > 8 else None)
-    started = csv_proof.begin()
     written, left_alone = set(), set()
 
     if a.shard:
@@ -1450,6 +1459,7 @@ def main() -> None:
         owed = {s for s in owed if zlib.crc32(s.encode()) % _n == _i}
         print(f"shard {_i}/{_n}: {len(rows):,} of {before:,} series", flush=True)
 
+    proof = None
     if a.only:
         rows, proof = _only_r2_gate(a, rows, store)
         if proof is not None:
@@ -1473,7 +1483,9 @@ def main() -> None:
         # SINCE the campaign started is done; anything older still carries pre-restatement data.
         # Same single listing pass as --skip-existing, one extra comparison.
         cutoff = dt.datetime.fromisoformat(a.skip_newer_than.replace("Z", "+00:00"))
-        started = cutoff.astimezone(dt.timezone.utc).isoformat(timespec="seconds")   # the campaign began then
+        started = csv_proof.began_at(cutoff, started)
+        if proof is not None and csv_proof.replaced_since(((p, r[2]) for p, r in proof.recs.items()), cutoff):
+            proof.vouched = True
         listing_prefix = f"{a.prefix}/"
         if a.source and len(a.source) == 1:
             listing_prefix = f"{a.prefix}/{urllib.parse.quote(a.source[0] + ':', safe='')}"
@@ -1591,7 +1603,8 @@ def main() -> None:
     all_of = {}
     for sid, src in src_of.items():
         all_of.setdefault(src, set()).add(sid)
-    part = bool(a.limit or a.shard or a.allow_stale_mirror)
+    # A proof needs EVERY file compared, and only the --only check does that: a run without --only looks at a sample.
+    part = bool(a.limit or a.shard or not a.only or (proof is not None and proof.vouched))
     short = [src for src, ids in sorted(by_src.items()) if csv_proof.finish(
         src, "core.derive_csv", started, ids, written, left_alone, whole=not part and ids >= all_of.get(src, {None}))]
     if put_failed:

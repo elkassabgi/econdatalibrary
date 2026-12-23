@@ -65,6 +65,7 @@ def core_run(pre_t0, monkeypatch):
     monkeypatch.setattr(dc, "_catalog_ids", lambda limit, source: [("zz:a", "zz"), ("zz:b", "zz")])
     monkeypatch.setattr(dc, "_series_csv_bytes", lambda sid: BODY)
     monkeypatch.setattr(dc, "_mirror_behind_store", lambda sources, sample=0: [])
+    monkeypatch.setattr(dc, "_only_r2_gate", lambda a, rows, store: (rows, None))     # tests/test_derive_only_r2_check.py
 
     def go(store, *extra, seen=None):
         _route(monkeypatch, store, seen)
@@ -107,17 +108,17 @@ EARLY, NOW = "2026-08-31T00:00:00+00:00", "2026-09-03T00:00:00+00:00"
 def test_a_complete_run_leaves_the_proof_and_a_later_one_replaces_it(core_run, monkeypatch, workers):
     from updater import state
     monkeypatch.setattr(state, "now_utc", lambda: NOW)
-    core_run(Store(), "--workers", workers)
+    core_run(Store(), "--only", "all", "--workers", workers)
     assert csv_proof.started_of("zz") == NOW and csv_proof.started_of("other") is None
     monkeypatch.setattr(dc, "_series_csv_bytes", lambda sid: BODY if sid == "zz:a" else 1 / 0)
     with pytest.raises(SystemExit, match="NOT COMPLETE"):
-        core_run(Store(), "--workers", workers)
+        core_run(Store(), "--only", "all", "--workers", workers)
     assert csv_proof.started_of("zz") is None, "the proof of the earlier run does not speak for this one"
 
 
-@pytest.mark.parametrize("part", [("--limit", "1"), ("--shard", "0/2"), ("--allow-stale-mirror",), ("--skip-existing",)])
-def test_a_part_of_the_source_leaves_no_proof(core_run, monkeypatch, part):
-    monkeypatch.setattr(dc, "_catalog_ids", lambda limit, source: [("zz:a", "zz"), ("zz:b", "zz")][:limit])
+@pytest.mark.parametrize("part", [(), ("--allow-stale-mirror",), ("--only", "all", "--shard", "0/1"),
+                                  ("--only", "all", "--skip-existing")])
+def test_a_part_of_the_source_or_a_sample_of_the_files_leaves_no_proof(core_run, part):
     core_run(Store(held={"series/zz%3Aa.csv": dt.datetime(2026, 9, 2, tzinfo=UTC)}), *part)
     assert csv_proof.started_of("zz") is None
 
@@ -125,8 +126,36 @@ def test_a_part_of_the_source_leaves_no_proof(core_run, monkeypatch, part):
 def test_a_campaign_that_goes_on_counts_from_its_first_start(core_run):
     """--skip-newer-than leaves alone what the same campaign wrote: the proof then starts at the cutoff, not now."""
     held = {"series/zz%3Aa.csv": dt.datetime(2026, 9, 2, tzinfo=UTC)}
-    core_run(Store(held=held), "--skip-newer-than", "2026-08-31T02:00:00+02:00")
+    core_run(Store(held=held), "--only", "all", "--skip-newer-than", "2026-08-31T02:00:00+02:00")
     assert csv_proof.started_of("zz") == EARLY
+
+
+def test_a_cutoff_in_the_future_is_refused(core_run):
+    """It skips nothing, and the proof would pay a debt that is booked during the run."""
+    store = Store()
+    with pytest.raises(SystemExit, match="later than now"):
+        core_run(store, "--only", "all", "--skip-newer-than", "2999-01-01T00:00:00Z")
+    assert store.put == {} and csv_proof.started_of("zz") is None
+
+
+def test_the_run_starts_before_it_looks_at_the_store(core_run, monkeypatch):
+    """A pass can publish and book between the check and the first read."""
+    from updater import state
+    clock = [NOW]
+    monkeypatch.setattr(state, "now_utc", lambda: clock[0])
+    monkeypatch.setattr(dc, "_only_r2_gate", lambda a, rows, store: clock.__setitem__(0, "2026-09-04") or (rows, None))
+    core_run(Store(), "--only", "all")
+    assert csv_proof.started_of("zz") == NOW
+    seen = []
+    monkeypatch.setattr(csv_proof, "begin", lambda: seen.append("begin") or NOW)
+    monkeypatch.setattr(dc, "_mirror_behind_store", lambda sources, sample=0: seen.append("check") or [])
+    core_run(Store())
+    assert seen == ["begin", "check"]
+
+
+def test_only_all_needs_a_source_and_no_limit(core_run, monkeypatch):
+    with pytest.raises(SystemExit, match="REFUSING: --only all"):
+        core_run(Store(), "--only", "all", "--limit", "1")
 
 
 def test_skip_existing_lists_the_store(core_run):
@@ -229,6 +258,7 @@ def test_the_mirror_check_stops_at_t0(tmp_path, monkeypatch, capsys):
 def _bulk(name, tmp_path, monkeypatch):
     m = importlib.import_module(f"tools.{name}")
     monkeypatch.setattr(m, "ROOT", str(tmp_path))                  # its DuckDB spill folder lives under ROOT
+    monkeypatch.setattr(csv_proof, "checked", lambda paths, *a, **k: {})        # tests/test_csv_proof.py
     return m
 
 
@@ -284,6 +314,40 @@ def test_usda_is_complete_only_when_each_catalogued_table_is_written(pre_t0, mon
     if fault:
         with open(csv_proof.missing_path("usda"), encoding="utf-8") as f:
             assert f.read() == "usda:A|B|D\n"
+
+
+def test_usda_stops_when_the_store_does_not_answer(pre_t0, monkeypatch, capsys):
+    """Each failed upload takes minutes of tries, and there are 69,704. One success sets the count to 0."""
+    m = _bulk("derive_usda_bulk", pre_t0, monkeypatch)
+    ids = [f"usda:A|B|{i:02d}" for i in range(20)]
+    monkeypatch.setattr(m, "_files", lambda: ["unused.parquet"])
+    monkeypatch.setattr(m, "_catalogued", lambda: set(ids))
+    monkeypatch.setattr(m, "_stream", lambda q, files: iter([(i, [("k", "2024-01-01", 1.0)]) for i in ids]))
+    tried = []
+
+    def put(store, key, body):
+        tried.append(key)
+        if len(tried) != 4:
+            raise dc._PutFailed("planted")
+    monkeypatch.setattr(dc, "_put_with_backoff", put)
+    _route(monkeypatch, Store())
+    monkeypatch.setattr(sys, "argv", ["x", "--bucket", "econ-data", "--verify", "0"])
+    assert m.main() == 1 and len(tried) == 4 + m.MAX_FAILED_IN_A_ROW
+    with open(csv_proof.missing_path("usda"), encoding="utf-8") as f:
+        assert len(f.read().split("\n")) == 20, "19 ids and the end of the last line"
+
+
+@pytest.mark.parametrize("files", ["not stored", "moved"])
+def test_usda_makes_no_proof_from_files_that_are_not_the_stored_ones(pre_t0, monkeypatch, files):
+    m = _bulk("derive_usda_bulk", pre_t0, monkeypatch)
+    monkeypatch.setattr(m, "_files", lambda: ["unused.parquet"])
+    monkeypatch.setattr(m, "_catalogued", lambda: {"usda:A|B|C"})
+    monkeypatch.setattr(m, "_stream", lambda q, f: iter([("usda:A|B|C", [("k", "2024-01-01", 1.0)])]))
+    monkeypatch.setattr(csv_proof, "checked", lambda *a, **k: None if files == "not stored" else {})
+    monkeypatch.setattr(csv_proof, "moved", lambda *a: ["x.parquet"] if files == "moved" else [])
+    _route(monkeypatch, Store())
+    monkeypatch.setattr(sys, "argv", ["x", "--bucket", "econ-data", "--verify", "0"])
+    assert m.main() == (1 if files == "moved" else 0) and csv_proof.started_of("usda") is None
 
 
 def test_usda_refuses_another_prefix(pre_t0, monkeypatch):

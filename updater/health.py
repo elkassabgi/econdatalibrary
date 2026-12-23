@@ -1645,8 +1645,8 @@ def assess(store=None) -> dict:
             if "--clear-owed-only" in _remedy:
                 _remedy += (f". The clear asks for the proof file of a run that wrote EVERY catalogued CSV of {sid} and "
                             f"began after this row was booked. A list of some ids makes none; a whole campaign of that "
-                            f"tool, or `python -m core.derive_csv --bucket econ-data --source {sid}` over all catalogued "
-                            f"ids, does (an object that the store already holds is compared, not sent)")
+                            f"tool, or `python -m core.derive_csv --bucket econ-data --source {sid} --only all`, does (an "
+                            f"object that the store already holds is compared, not sent)")
             attention = [
                 f"full re-derive OWED since {str(owe.get('noted_utc') or '?')[:10]} "
                 f"(store vintage {owe.get('vintage') or '?'}): served CSVs predate the "

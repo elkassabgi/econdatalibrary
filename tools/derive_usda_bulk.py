@@ -48,6 +48,9 @@ sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 SRC = "usda"
 
 
+MAX_FAILED_IN_A_ROW = 5
+
+
 def _files():
     return sorted(f.replace(os.sep, "/")
                   for f in glob.glob(os.path.join(ROOT, "data", "clean_full", SRC,
@@ -163,8 +166,9 @@ def main() -> int:
     from updater import writer_lock                                      # noqa: PLC0415
     writer_lock.hold("usda_writer", "tools/derive_usda_bulk.py (a writing run)")
     started, written = csv_proof.begin(), set()
+    checked = csv_proof.checked(files, a.bucket, os.path.join(ROOT, "data", "clean_full"))
     q = duckdb.connect(); q.execute("PRAGMA memory_limit='6GB'")
-    put = skipped = 0
+    put = skipped = in_a_row = 0
     for cid, rows in _stream(q, files):
         if cid not in cat:
             skipped += 1                      # a table the catalogue does not offer
@@ -174,13 +178,21 @@ def main() -> int:
             _put_with_backoff(store, key, _csv_bytes(rows))
         except _PutFailed as e:
             print(f"   PUT FAILED {cid}: {str(e)[:160]}", flush=True)
+            in_a_row += 1
+            if in_a_row == MAX_FAILED_IN_A_ROW:                         # each one took minutes of tries
+                print(f"STOPPED: {in_a_row} uploads in a row failed, so the store does not answer", flush=True)
+                break
             continue
+        in_a_row = 0
         written.add(cid)
         put += 1
         if put % 5000 == 0:
             print(f"   put {put:,}", flush=True)
     print(f"done: put {put:,} table CSVs; {skipped:,} store tables have no catalogue row")
-    return csv_proof.finish(SRC, "tools/derive_usda_bulk.py", started, cat, written)
+    moved = csv_proof.moved(checked, a.bucket)
+    short = csv_proof.finish(SRC, "tools/derive_usda_bulk.py", started, cat, written,
+                             whole=checked is not None and not moved)
+    return 1 if short or moved else 0
 
 
 if __name__ == "__main__":

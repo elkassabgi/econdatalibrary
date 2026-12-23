@@ -59,6 +59,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "no_flag" / "CUTOVER"))
     from tools import derive_pip_tables
     monkeypatch.setattr(derive_pip_tables, "_catalogued", lambda: {PIP_ID})
+    monkeypatch.setattr(csv_proof, "checked", lambda paths, *a, **k: {})        # tests/test_csv_proof.py
     return tmp_path
 
 
@@ -136,3 +137,12 @@ def test_pip_is_complete_only_when_each_catalogued_table_is_written(env, monkeyp
     assert rc == 1 and len(put) == 1 and csv_proof.started_of("imf_pip_direct") is None
     with open(csv_proof.missing_path("imf_pip_direct"), encoding="utf-8") as f:
         assert f.read() == "imf_pip_direct:PIP:X.Y.Z\n"
+
+
+@pytest.mark.parametrize("files", ["not stored", "moved"])
+def test_pip_makes_no_proof_from_a_file_that_is_not_the_stored_one(env, monkeypatch, files):
+    monkeypatch.setattr(csv_proof, "checked", lambda *a, **k: None if files == "not stored" else {})
+    monkeypatch.setattr(csv_proof, "moved", lambda *a: ["x.parquet"] if files == "moved" else [])
+    rc, put = _pip(env, monkeypatch, "--bucket", "econ-data")
+    assert rc == (1 if files == "moved" else 0) and len(put) == 1
+    assert csv_proof.started_of("imf_pip_direct") is None

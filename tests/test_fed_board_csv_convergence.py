@@ -1019,7 +1019,7 @@ def test_ar462_uncatalogued_streamed_keys_are_kept_as_evidence(tmp_path, monkeyp
     import core.derive_csv as cdc
     monkeypatch.setattr(cdc, "_mirror_behind_store", lambda sources, sample=0: [])
     reg = tmp_path / "registry.yaml"
-    reg.write_text("- source_id: zzfb\n  csv_misses: desktop_owed\n  csv_bulk: qualify_with_shard\n", encoding="utf-8")
+    reg.write_text("- source_id: zzfb\n  run_location: local\n  csv_misses: desktop_owed\n  csv_bulk: qualify_with_shard\n", encoding="utf-8")
     monkeypatch.setattr(config, "REGISTRY", str(reg))
     monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr(config, "STATE_DB", str(tmp_path / "state" / "state.db"))
@@ -1042,7 +1042,7 @@ def test_ar462_uncatalogued_streamed_keys_are_kept_as_evidence(tmp_path, monkeyp
     store = Store()
     monkeypatch.setattr(blob_mod, "R2Blob", lambda *a, **k: store)
     monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", "--source", "zzfb", "--bucket", "econ-data",
-                                      "--verify", "0", "--qualify-with-shard", "--only-catalogued",
+                                      "--verify", "0", "--qualify-with-shard", "--only-catalogued", "--allow-stale-mirror",
                                       "--failed-keys-file", str(tmp_path / "failed.tsv")])
     assert dcb.main() in (0, None)
     assert len(store.put) == 1, "only the catalogued key is written"

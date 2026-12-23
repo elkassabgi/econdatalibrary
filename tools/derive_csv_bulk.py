@@ -553,7 +553,7 @@ def main() -> int:
         if not _proved:
             print(f"REFUSING to clear {a.source}: {a.proof or csv_proof.proof_path(a.source)} does not show a run that "
                   f"wrote every catalogued CSV. A list of some ids makes no proof. A whole campaign of this tool, or "
-                  f"python -m core.derive_csv --bucket econ-data --source {a.source} over ALL catalogued ids, makes it "
+                  f"python -m core.derive_csv --bucket econ-data --source {a.source} --only all, makes it "
                   f"(an object that the store already holds is compared, not sent).")
             return 2
         return 0 if _durable_clear(a.source, booked_before=_proved, **_clear_kw) else 1
@@ -627,6 +627,9 @@ def main() -> int:
               f"named entry does not own. Decide which product you mean and address it by the "
               f"id whose out_dir IS that directory.")
         return 2
+
+    # Before the store check: what a pass publishes and books after this moment is not paid by this run.
+    _started = None if a.dry_run else csv_proof.begin()
 
     # THE R383/R530 MIRROR PREFLIGHT — ported here the day its absence was re-committed.
     # This tool derives from the LOCAL tree; for a CLOUD source (run_location: cloud) R2
@@ -838,7 +841,16 @@ def main() -> int:
             print(f"REFUSING: the catalogue could not be read ({type(_e).__name__}: {str(_e)[:80]}), so nobody could "
                   f"say which CSVs this campaign must write.")
             return 2
-        _started = csv_proof.begin()
+        # EVERY file that the stream reads, not the sample of the preflight. --allow-stale-mirror says that the local
+        # store is the truth: only the registry's run_location: local makes that a proof.
+        _local = _ent.get("run_location") == "local"
+        if a.allow_stale_mirror and not _local:
+            print(f"NO PROOF WILL BE MADE, so no debt is cleared: --allow-stale-mirror, and {a.source} is not "
+                  f"run_location: local", flush=True)
+            _files = None
+        else:
+            _files = csv_proof.checked(paths, a.bucket, os.path.join(ROOT, "data", "clean_full"),
+                                       local=a.allow_stale_mirror)
         if a.skip_existing or a.skip_newer_than:
             lp = csv_key_prefix(a.prefix, a.source)
             import datetime as _dt
@@ -847,7 +859,9 @@ def main() -> int:
                 cutoff = _dt.datetime.fromisoformat(a.skip_newer_than.replace("Z", "+00:00"))
                 if cutoff.tzinfo is None:
                     cutoff = cutoff.replace(tzinfo=_dt.timezone.utc)
-                _started = cutoff.astimezone(_dt.timezone.utc).isoformat(timespec="seconds")  # it began then
+                _started = csv_proof.began_at(cutoff, _started)
+                if csv_proof.replaced_since(((p, v[1]) for p, v in (_files or {}).items()), cutoff):
+                    _files = None
             for key, modified in _retry(lambda: store.list_modified(lp), "LIST"):
                 if cutoff is not None:
                     # RESUME semantics (ported from core/derive_csv.py's
@@ -931,6 +945,7 @@ def main() -> int:
 
     seen = 0
     uncat = 0
+    _in_store = set()                # a dry run: the ids that the store has rows for
     # EVERY key this campaign streamed (derived, or counted uncatalogued: no served CSV), for an exempt source's
     # stamp: it clears an unmapped-keys row only when the row's keys are all here (AR-461 F4).
     _streamed = set() if _exempt else None
@@ -955,6 +970,8 @@ def main() -> int:
             uncat += 1
             continue
         body = None
+        if a.dry_run:
+            _in_store.update(ids)
         for sid in ids:
             key = csv_key(a.prefix, a.source, sid[len(a.source) + 1:])
             if noaa_ca is not None and sid in noaa_ca:
@@ -1000,9 +1017,24 @@ def main() -> int:
           f"skipped {counts['skip']:,}, errors {counts['err']:,}")
     if failed_log is not None:
         failed_log.close()
+    if a.dry_run:
+        # An id without a row cannot be written, so it keeps the debt: say it before the campaign, not after its hours.
+        try:
+            _con = _open_catalogue_ro()
+            _none = sorted({r[0] for r in _con.execute("select series_id from series where source_id=?", (a.source,))}
+                           - _in_store)
+            _con.close()
+            print(f"{len(_none):,} catalogued id(s) have no row in the store and would keep a debt"
+                  + "".join(f"\n   NO ROW {i}" for i in _none[:20]), flush=True)
+        except Exception as _e:                              # noqa: BLE001 - a rehearsal; the real run refuses
+            print(f"the catalogued ids without a store row are NOT KNOWN: the catalogue could not be read "
+                  f"({type(_e).__name__})", flush=True)
+        return 1 if _ca_missed else 0
+    _moved = csv_proof.moved(_files, a.bucket)
     # A new source has no catalogued id yet: its CSVs are made first, nothing is owed and nothing is proved.
-    _short = 0 if a.dry_run or not owed else csv_proof.finish(
-        a.source, "tools/derive_csv_bulk.py", _started, owed, written, left_alone, whole=a.prefix == "series")
+    _short = bool(_moved) or bool(owed and csv_proof.finish(
+        a.source, "tools/derive_csv_bulk.py", _started, owed, written, left_alone,
+        whole=a.prefix == "series" and _files is not None and not _moved))
     # CLEAR THE FULL-REDERIVE DEBT — only on a campaign that PROVABLY TOUCHED the stale
     # population (R529, both conditions from the review that FAILED the first cut):
     #   * zero errors AND put > 0 — a stream that rewrote nothing certifies nothing;
@@ -1030,11 +1062,11 @@ def main() -> int:
     if (not a.dry_run and counts["err"] == 0 and counts["put"] > 0
             and not a.skip_existing and not _cutoff_predates_debt and not _ca_missed):
         try:
-            if owed and not _short:
+            if csv_proof.started_of(a.source) == _started:
                 _durable_clear(a.source, booked_before=_started,
                                **({"refuse_unmapped": True, "streamed_keys": _streamed} if _exempt else {}))
             else:
-                print("full_rederive_owed NOT cleared: this run did not write every catalogued CSV", flush=True)
+                print("full_rederive_owed NOT cleared: this run made no proof (see above)", flush=True)
         except Exception as e:                               # noqa: BLE001
             print(f"WARNING: durable clear of full_rederive_owed for {a.source} raised "
                   f"{e!r} — the debt stands; after verifying the campaign, run "

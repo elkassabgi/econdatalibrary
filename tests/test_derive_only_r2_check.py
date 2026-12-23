@@ -423,6 +423,31 @@ def test_only_a_list_of_the_whole_source_makes_the_proof(rig):
         (rig.tmp / "ids.txt").write_text(ids, encoding="utf-8")
         rig.run()
         assert bool(csv_proof.started_of("zz")) is proof, ids
+    os.remove(csv_proof.proof_path("zz"))
+    rig.ids = "all"
+    rig.run()
+    assert csv_proof.started_of("zz") and len(rig.store.put) == 3
+
+
+def test_a_file_that_came_after_the_cutoff_makes_no_proof(rig):
+    """What the campaign wrote before can be from an older file."""
+    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
+    rig.resolved["zz:c"] = str(rig.local)
+    rig.ids = "all"
+    for day, proof in ((3, False), (1, True)):
+        t = dt.datetime(2026, 9, day, tzinfo=UTC).timestamp()
+        os.utime(rig.local, (t, t))
+        rig.run("--skip-newer-than", "2026-09-02T00:00:00Z")
+        assert bool(csv_proof.started_of("zz")) is proof, day
+
+
+def test_a_file_that_nobody_compared_makes_no_proof(rig):
+    """The operator can vouch for it to write, not to pay a debt."""
+    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}, error=ConnectionError("planted")))
+    rig.resolved["zz:c"] = str(rig.local)
+    rig.ids = "all"
+    rig.run(dc.ONLY_PIN_FLAG)
+    assert len(rig.store.put) == 3 and csv_proof.started_of("zz") is None
 
 
 def test_a_selection_where_nothing_resolves_is_refused(rig):

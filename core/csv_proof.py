@@ -1,14 +1,16 @@
 """The proof that one run wrote every catalogued CSV of a source again.
 
-A `full_rederive_owed` row owes every CSV of its source and names none of them, so three things together pay it: each
-catalogued id was WRITTEN (an object that exists proves nothing), none is missing, and the row was booked before the run
-read the store. The tools that write CSVs count this and leave the proof file; `tools/derive_csv_bulk.py
---clear-owed-only` asks for it, and compares its start with the row that it pulled.
+A `full_rederive_owed` row owes every CSV of its source and names none of them, so four things together pay it: each
+catalogued id was WRITTEN (an object that exists proves nothing), none is missing, the row was booked before the run
+looked at the store, and every file that the run read is the STORED file (a sample is no proof). The tools that write
+CSVs check this and leave the proof file; `tools/derive_csv_bulk.py --clear-owed-only` asks for it, and compares its
+start with the row that it pulled.
 
 "Written" = the upload call returned. It compares first and does not send bytes that the store already holds.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 
@@ -25,18 +27,97 @@ def missing_path(source: str) -> str:
 
 
 def begin() -> str:
-    """The start of the run (state.now_utc). Call it BEFORE the run reads the first store file: a row that is booked
-    later owes changes that this run did not see."""
+    """The start of the run (state.now_utc). Call it BEFORE the run compares or reads the first store file: a row that
+    is booked later owes changes that this run did not see."""
     from updater import state                                          # noqa: PLC0415
-    return state.now_utc()
+    now = state.now_utc()
+    print(f"started {now}: this run can pay only a debt that was booked before", flush=True)
+    return now
 
 
-def finish(source: str, tool: str, started: str, owed, written, skipped=(), whole: bool = True) -> int:
+def began_at(cutoff: dt.datetime, started: str) -> str:
+    """The start of a campaign that goes on (--skip-newer-than): its cutoff. One in the future skips nothing, and its
+    proof would pay debts that are not booked yet."""
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=dt.timezone.utc)
+    began = cutoff.astimezone(dt.timezone.utc).isoformat(timespec="seconds")
+    if began > started:
+        raise SystemExit(f"REFUSING: --skip-newer-than {began} is later than now ({started})")
+    return began
+
+
+def replaced_since(times, cutoff: dt.datetime) -> bool:
+    """times: (path, st_mtime_ns). A campaign that goes on counts the CSVs that it wrote after the cutoff. When a file is
+    younger than that, they can come from an older file than the one that is compared now."""
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=dt.timezone.utc)
+    young = [p for p, ns in times if ns >= cutoff.timestamp() * 1e9]
+    if young:
+        print(f"NO PROOF WILL BE MADE, so no debt is cleared: {len(young):,} store file(s) came after the cutoff, e.g. "
+              f"{os.path.basename(young[0])}. Start the campaign again without --skip-newer-than.", flush=True)
+    return bool(young)
+
+
+def checked(paths, bucket: str, data_root: str, local: bool = False) -> "dict | None":
+    """{path: its version} when EVERY file is the stored one, else None: the run can write, but it leaves no proof.
+
+    Each file is read once and compared with R2's object of the same key (core.derive_csv._compare_one). After T0, and
+    with `local` (the registry says run_location: local, and the operator said --allow-stale-mirror), the local file IS
+    the store: its size and time are its version."""
+    from core import cutover, derive_csv, r2_util                      # noqa: PLC0415
+    paths, got, bad = list(paths), {}, []
+    try:
+        local = local or cutover.is_cut_over()
+        s3 = None if local else r2_util.client()
+        for p in paths:
+            if local:
+                got[p] = (os.stat(p).st_size, os.stat(p).st_mtime_ns, None, None)
+                continue
+            c = derive_csv._compare_one(s3, bucket, p, data_root)
+            if c["verdict"] == "equal":
+                key, size, mtime, etag, _md5 = c["rec"]
+                got[p] = (size, mtime, key, etag)
+            else:
+                bad.append(f"{c['verdict']}: {c['local']}; R2 {c['r2']}")
+    except Exception as e:                                             # noqa: BLE001 - said below, and no proof is made
+        bad.append(f"not compared ({type(e).__name__}: {str(e)[:100]})")
+    if paths and not bad:
+        print(f"store files: all {len(got):,} are the stored ones", flush=True)
+        return got
+    print(f"NO PROOF WILL BE MADE, so no debt is cleared: {len(paths) - len(got):,} of {len(paths):,} store files are "
+          f"not shown to be the stored ones", flush=True)
+    for b in bad[:20]:
+        print(f"    {b}", flush=True)
+    return None
+
+
+def moved(got: "dict | None", bucket: str) -> list:
+    """The files of checked() that a pass replaced during the run, here or on R2."""
+    from core import r2_util                                           # noqa: PLC0415
+    s3, out = None, []
+    for p, (size, mtime, key, etag) in (got or {}).items():
+        try:
+            same = (os.stat(p).st_size, os.stat(p).st_mtime_ns) == (size, mtime)
+            if same and key:
+                s3 = s3 or r2_util.client()
+                same = str(s3.head_object(Bucket=bucket, Key=key).get("ETag") or "").strip('"') == etag
+        except Exception:                                              # noqa: BLE001 - not shown to be the same
+            same = False
+        if not same:
+            out.append(p)
+    if out:
+        print(f"NOT COMPLETE: {', '.join(os.path.basename(p) for p in out[:20])} changed during the run. The CSVs that "
+              f"were written from the older file can be OLDER THAN THE STORE: write them again.", flush=True)
+    return out
+
+
+def finish(source: str, tool: str, started: str, owed, written, skipped=(), whole: bool = False) -> int:
     """Compare the ids that were owed with the ids that were written. 1: some are missing, and a file names them.
 
     skipped: ids that the operator told the run to leave alone (--skip-existing). They are not missing, but nothing is
-    proved about them. whole: `owed` holds every catalogued id of the source. Only a whole run without a missing or
-    skipped id leaves the proof file; any other whole run removes the one of an earlier run."""
+    proved about them. whole: `owed` holds every catalogued id of the source, and each file that the run read
+    is the stored one. Only a whole run without a missing or skipped id leaves the proof file. Any other run removes an
+    earlier one: it wrote CSVs that the earlier run does not speak for."""
     from updater import state                                          # noqa: PLC0415
     owed, written = set(owed), set(written)
     left = owed - written
@@ -44,7 +125,8 @@ def finish(source: str, tool: str, started: str, owed, written, skipped=(), whol
     print(f"count {source}: owed {len(owed):,}, written {len(owed) - len(left):,}, left alone as told "
           f"{len(left) - len(missing):,}, not written {len(missing):,}", flush=True)
     os.makedirs(PROOF_DIR, exist_ok=True)
-    if whole and os.path.exists(proof_path(source)):
+    proved = bool(whole and owed and not left)
+    if not proved and os.path.exists(proof_path(source)):
         os.remove(proof_path(source))
     if missing or not owed:
         with open(missing_path(source), "w", encoding="utf-8") as f:
@@ -52,13 +134,15 @@ def finish(source: str, tool: str, started: str, owed, written, skipped=(), whol
         print(f"NOT COMPLETE: {source} keeps its debt. The ids are in {missing_path(source)}, e.g. {missing[:3]}",
               flush=True)
         return 1
-    if whole and not left:
+    if proved:
         tmp = f"{proof_path(source)}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"source": source, "tool": tool, "started": started, "finished": state.now_utc(),
                        "owed": len(owed), "written": len(owed)}, f)
         os.replace(tmp, proof_path(source))
-        print(f"every catalogued CSV of {source} is written: {proof_path(source)}", flush=True)
+        if os.path.exists(missing_path(source)):
+            os.remove(missing_path(source))                            # of an earlier run; a list does not remove it
+        print(f"every catalogued CSV of {source} is written from the stored files: {proof_path(source)}", flush=True)
     return 0
 
 
