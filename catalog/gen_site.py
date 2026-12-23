@@ -1590,14 +1590,15 @@ PAUSED = {sid: m["paused"] for sid, m in REG_META.items() if m["paused"]}
 
 def load_publisher_citations(path=None):
     """{source_id: entry}: the citation each publisher asks for, with the page it was read on.
-    An entry without a citation or without that page is refused: a citation is read, never remembered."""
+    An entry without that page, or with nothing to say, is refused: a citation is read, never remembered."""
     path = path or os.path.join(HERE, "publisher_citations.json")
     with open(path, encoding="utf-8") as f:
         table = json.load(f)["sources"]
     for sid, e in table.items():
-        bad = [k for k in ("citation", "read_url", "read_on") if not e.get(k)]
-        if bad or set(e) - {"citation", "name", "attribution", "terms_url", "note", "read_url", "read_on", "last_update"}:
-            raise ValueError(f"publisher_citations.json: {sid}: missing {bad} or unknown key")
+        bad = [k for k in ("read_url", "read_on") if not e.get(k)]
+        says = {k for k in e if e[k]} & {"citation", "name", "attribution", "note"}
+        if bad or not says or set(e) - {"citation", "name", "attribution", "terms_url", "note", "read_url", "read_on", "last_update"}:
+            raise ValueError(f"publisher_citations.json: {sid}: missing {bad}, nothing to say, or unknown key")
         # The date of the last update that the publisher states is in ONE place, `last_update`.
         for k in ("citation", "attribution"):
             if "{last_update}" in e.get(k, ""):
@@ -1606,6 +1607,66 @@ def load_publisher_citations(path=None):
 
 
 PUBLISHER_CITATIONS = load_publisher_citations()
+
+LIBRARY_CLAUSE = "Compiled and redistributed by the Elkassabgi Data Library."
+FAO_NOTE = ('FAO asks for two dates in this citation: the year of its last update, after "FAO.", and the day of your '
+            'download, before the address ("Accessed on 5 March 2027").')
+
+# Words in a stored citation that describe our own work, not the publisher's data. Each is removed or said
+# plainly; the catalogue text itself is a separate, reviewed write.
+_CITATION_CLEANUPS = [
+    (re.compile(r"International Monetary Fund(?:\s+[-—]|,)\s+(?=International Monetary Fund\b)"), ""),
+    (re.compile(r"\s*\((?:IMF, )?direct(?: from api\.imf\.org)?\)"), ""),
+    (re.compile(r";\s*direct from api\.imf\.org(?=\))"), ""),
+    (re.compile(r", one of the four flows the former MFS dataset was split into"), ""),
+    (re.compile(r"Retrieved directly from the IMF SDMX API \(api\.imf\.org\)\."),
+     "Retrieved from https://www.imf.org/en/data."),
+    (re.compile(r"RETRIEVED VIA Our World In Data's republication of the CPI \((https://[^\s)]+)\), not from "
+                r"transparency\.org directly\. TI's CPI datasets are CC BY 4\.0 and OWID's republication is CC BY 4\.0\."),
+     r"Retrieved from the copy of Our World in Data (\1). Licence: CC BY 4.0."),
+    (re.compile(r"Redistributed by the Elkassabgi Data Library under written permission granted \d{4}-\d\d-\d\d; "
+                r"non-commercial use, attribution required\."),
+     "Non-commercial use, attribution required. " + LIBRARY_CLAUSE),
+]
+
+
+def public_citation(text):
+    """A stored citation without the words that describe our own work (_CITATION_CLEANUPS)."""
+    for rx, new in _CITATION_CLEANUPS:
+        text = rx.sub(new, text)
+    return text
+
+
+def fao_dataset(name):
+    """The dataset part of an FAOSTAT source name, "<dataset> (domain XX)", from its three stored forms; else None."""
+    m = re.search(r"\(FAO\)\s+—\s+FAOSTAT, (.+)$", name) or re.match(r"FAOSTAT -- (.+), Food and Agriculture ", name)
+    if m:
+        return m.group(1)
+    m = re.match(r"FAOSTAT \(Food and Agriculture [^)]*\) - domain (\w+)(?: \((.+)\))?$", name)
+    return (f"{m.group(2)} (domain {m.group(1)})" if m.group(2) else f"domain {m.group(1)}") if m else None
+
+
+def source_citation(rec, stored=None):
+    """The citation of a source that has data to download here, producer first:
+    1. FAOSTAT and UNCTADstat: the form those publishers ask for, with the name of the dataset. One credit line
+       is shared by up to 97 UNCTAD sources, so without the dataset a reader cannot tell what was used;
+    2. the stored citation, without the words about our own work;
+    3. the required credit line word for word (or the name of the source), its address, and this library.
+    Until 2026-12-23 a page with no stored citation showed none (129 of 321 pages)."""
+    home = f" Retrieved from {rec['homepage']}." if rec.get("homepage") else ""
+    if rec["id"].startswith("fao_") and fao_dataset(rec["name"]):
+        return (f"FAO. FAOSTAT: {fao_dataset(rec['name'])}. {rec.get('homepage') or 'https://www.fao.org/faostat/en/'} "
+                f"Licence: CC-BY-4.0. {LIBRARY_CLAUSE}")
+    if rec["id"].startswith("unctad_") and rec.get("subtitle"):
+        code = re.search(r"/dataviewer/(US\.\w+)$", rec.get("homepage") or "")
+        # a subtitle can run on into its first series ("... annual (2015=100) - All food (Growth rate ...")
+        dataset = re.sub(r"(\(2015=100\)| - Annual) - .*$", r"\1", rec["subtitle"].split("; ")[0]).rstrip("….")
+        dataset += f" ({code.group(1)})" if code else ""
+        return f"United Nations Trade and Development Data Hub (UNCTADstat). {dataset}.{home} {LIBRARY_CLAUSE}"
+    if stored:
+        return public_citation(stored)
+    lead = " ".join((rec.get("attribution") or rec.get("name") or "").split()).rstrip(".")
+    return f"{lead}.{home} {LIBRARY_CLAUSE}" if lead else None
 
 
 def load_discontinued(path=None):
@@ -2178,6 +2239,8 @@ def build_record(sid, src, lic, roll, side, s5=None):
     # What the publisher asks for wins over the stored text (catalog/publisher_citations.json).
     own = PUBLISHER_CITATIONS.get(sid) or {}
     src = dict(src, **{k: own[k] for k in ("name", "attribution", "terms_url") if own.get(k)})
+    if src.get("attribution"):
+        src["attribution"] = public_citation(src["attribution"])
     license_id = src.get("license_id")
     lrow = lic.get(license_id, {})
     # TWO independent gates, and the page needs both. `license.reservable` says the LICENCE
@@ -2273,6 +2336,11 @@ def build_record(sid, src, lic, roll, side, s5=None):
         "citation_long": own.get("citation") or s5.get("citation_long"),
         "citation_note": own.get("note"),
     }
+    # A source with nothing to download here gets no composed citation: there is no file of ours to cite.
+    if not own.get("citation") and reservable and not rec["not_yet_served"]:
+        rec["citation_long"] = source_citation(rec, rec["citation_long"] or rec["citation_short"])
+        if sid.startswith("fao_") and not rec["citation_note"]:
+            rec["citation_note"] = FAO_NOTE
     return rec
 
 
@@ -3145,6 +3213,9 @@ def render_dataset_page(rec):
         body.append(f'<div class="citation-block"><p>{esc(cite)}</p></div>')
         if rec.get("citation_note"):
             body.append(f'<p class="proc">{esc(rec["citation_note"])}</p>')
+        if rec["reservable"] and not nys:
+            body.append('<p class="proc">Cite the publisher and this library. Add the series id and the date of your '
+                        'download. Publishers revise their data, so keep the file that you used.</p>')
         if rec["description_processing"]:
             body.append(f'<p class="proc"><b>Processing:</b> {esc(rec["description_processing"])}</p>')
 

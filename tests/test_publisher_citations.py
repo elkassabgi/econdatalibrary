@@ -30,7 +30,9 @@ def _rec(G, sid):
 def test_the_table_wins_over_the_stored_text(G):
     for sid, e in G.PUBLISHER_CITATIONS.items():
         rec = _rec(G, sid)
-        assert rec["citation_long"] == e["citation"]
+        if e.get("citation"):
+            assert rec["citation_long"] == e["citation"]
+        assert rec["citation_note"] == e.get("note")
         assert rec["name"] == e.get("name", "Old name")
         assert rec["attribution"] == e.get("attribution", "Old credit")
         assert rec["terms_url"] == e.get("terms_url", "https://example.org/terms")

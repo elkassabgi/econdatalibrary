@@ -13,7 +13,7 @@ const read = (p: string) => readFileSync(new URL(`../../../catalog/${p}`, import
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#x27;");
 const count = (hay: string, needle: string) => hay.split(needle).length - 1;
 
-interface Entry { citation: string; name?: string; attribution?: string; terms_url?: string; note?: string; last_update?: string; read_url: string; read_on: string }
+interface Entry { citation?: string; name?: string; attribution?: string; terms_url?: string; note?: string; last_update?: string; read_url: string; read_on: string }
 const table: Record<string, Entry> = JSON.parse(read("publisher_citations.json")).sources;
 for (const e of Object.values(table)) for (const k of ["citation", "attribution"] as const) { // as load_publisher_citations()
   if (e[k]?.includes("{last_update}")) e[k] = e[k]!.replace("{last_update}", e.last_update!);
@@ -22,6 +22,7 @@ for (const e of Object.values(table)) for (const k of ["citation", "attribution"
 /** What is wrong with a page for this entry; empty when the page says what the table says. */
 function faults(html: string, e: Entry): string[] {
   const out: string[] = [];
+  if (!e.citation) return ["the table holds no citation"];
   const block = `<div class="citation-block"><p>${esc(e.citation)}</p></div>\n` + (e.note ? `<p class="proc">${esc(e.note)}</p>\n` : "");
   if (count(html, block) !== 1) out.push("citation block");
   const blocks = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
@@ -39,6 +40,7 @@ test("each entry names the page where it was read", () => {
   for (const [sid, e] of Object.entries(table)) {
     assert.match(e.read_url, /^https:\/\//, sid);
     assert.match(e.read_on, /^\d{4}-\d{2}-\d{2}$/, sid);
+    assert.ok(e.citation || e.attribution || e.note, sid);
   }
 });
 
@@ -56,14 +58,14 @@ test("control: a page with the old text is reported", () => {
 test("maddison is cited as the version that is served", () => {
   // jobs/ingest_maddison.py reads mpd2020.xlsx: 2011 US$, years to 2018.
   assert.match(readFileSync(new URL("../../../jobs/ingest_maddison.py", import.meta.url), "utf8"), /maddison\/data\/mpd2020\.xlsx/);
-  assert.match(table.maddison.citation, /version 2020\. Bolt, Jutta and Jan Luiten van Zanden \(2020\)/);
+  assert.match(table.maddison.citation!, /version 2020\. Bolt, Jutta and Jan Luiten van Zanden \(2020\)/);
 });
 
 test("BACI: the date that CEPII states, with the day it was read, and no release number", () => {
   // The licence asks for the date of the last update. That our file is that release is not proven.
   const said = "last update stated by CEPII: January 30, 2026 (read on December 23, 2026)";
   const page = read("site/cepii_baci.html");
-  for (const t of [table.cepii_baci.citation, table.cepii_baci.attribution!, page]) {
+  for (const t of [table.cepii_baci.citation!, table.cepii_baci.attribution!, page]) {
     assert.ok(t.includes(said));
     assert.doesNotMatch(t, /V20\d{4}|\b20\d{4} version|2026-01-22|\{last_update/);
   }
