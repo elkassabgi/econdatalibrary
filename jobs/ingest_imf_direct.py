@@ -74,6 +74,55 @@ NON_IDENTITY = {
     "DECIMALS_DISPLAYED", "COMMON_REFERENCE_PERIOD", "DERIVATION_TYPE",
 }
 
+# THE KEY SLOTS ARE PINNED PER SOURCE (ledger R1725). They used to be the union of the attributes
+# a pull happened to carry. On 2026-10-28 IMF put an optional attribute, METHODOLOGY="GFSM14", on
+# ONE of GFS_SOO's 715,824 series. The union grew by one name, so all 343,507 keys got one more
+# slot, every October row went to a key that no catalogue id reaches, and the run was green.
+# A slot is part of a public id: it changes by a re-key, never because a pull carries a new name.
+KEY_DIMS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "imf_direct_key_dims.json")
+# More split series than this share means a real new dimension: a person decides, not this code.
+KEY_SPLIT_MAX = 0.01
+# What the last pull() saw about the key form; _imf_direct.run reads it after the pull.
+KEY_REPORT: dict = {}
+
+
+class KeyFormRefused(RuntimeError):
+    """The pull cannot be keyed safely. Nothing was written."""
+
+
+def pinned_key_dims(source_id: str, flow: str = "") -> "list[str] | None":
+    """The committed key slots of a source, or None for one that has no pin (a first ingest)."""
+    with open(KEY_DIMS_FILE, encoding="utf-8") as fh:
+        e = json.load(fh).get(source_id)
+    if e is None:
+        return None
+    dims = e.get("key_dims") if isinstance(e, dict) else None
+    if not dims or len(set(dims)) != len(dims) or not all(isinstance(d, str) and d for d in dims):
+        raise KeyFormRefused(f"{source_id}: bad pin in {os.path.basename(KEY_DIMS_FILE)}")
+    return list(dims)
+
+
+def base_key(flow: str, attrib: dict, dims: list) -> str:
+    return f"{flow}:" + ".".join((attrib.get(d) or "").replace(".", "_") for d in dims)
+
+
+def unpinned_tag(attrib: dict, dims: list) -> tuple:
+    """((name, value), ...) of the attributes that carry a value, are not publication metadata and
+    have no slot in the key. () for an ordinary series."""
+    return tuple(sorted((a, v) for a, v in attrib.items()
+                        if v and a not in NON_IDENTITY and a not in dims))
+
+
+def qualified_key(base: str, tag: tuple) -> str:
+    """The key of a variant that may not use the present key: `<base>~METHODOLOGY=GFSM14`. No
+    ingested key held '~' before, so it can never be mistaken for a present id."""
+    return base + "".join(f"~{a}={v.replace('.', '_')}" for a, v in tag)
+
+
+def _has_value(el) -> bool:
+    return any(o.tag.split("}")[-1] == "Obs" and o.attrib.get("OBS_VALUE") not in (None, "", "NaN")
+               for o in el)
+
 
 def http_get(url: str) -> bytes:
     last = None
@@ -249,6 +298,7 @@ def pull(flow: str, agency: str, source_id: str, out_path: str | None = None,
     refused (see the completeness gate below). Pass 0 on a first ingest, when there
     is nothing published to compare against.
     """
+    KEY_REPORT.clear()
     url = f"{BASE}/data/{agency},{flow}/all"
     print(f"[imf_direct] GET {url}", flush=True)
     try:
@@ -390,6 +440,14 @@ def _pull_sliced(flow: str, agency: str, source_id: str, out_path, min_obs: int,
                 continue
         print(f"[imf_direct] slice {i + 1}/{len(windows)} {a}-{b}", flush=True)
         n = _pull_streamed(url, flow, agency, source_id, part, 0)
+        if KEY_REPORT.get("split"):
+            # Which variant keeps the present key is decided over the WHOLE flow. A slice sees only
+            # its own years, so two slices could decide differently and mix two series.
+            if os.path.exists(part):
+                os.remove(part)                              # a resumed pull must not reuse it
+            raise KeyFormRefused(f"{flow}: a period slice holds two or more variants of one key "
+                                 f"({', '.join(KEY_REPORT.get('split_examples') or [])}); a sliced "
+                                 f"pull cannot decide which one keeps the present key")
         if not n:
             empty += 1
             continue
@@ -430,13 +488,20 @@ def _pull_streamed(url: str, flow: str, agency: str, source_id: str,
     n_bytes = http_get_to_file(url, xml_tmp)
     print(f"[imf_direct] {n_bytes:,} bytes streamed to disk", flush=True)
 
-    # PASS 1 - identity dims only. Attributes are read and the element dropped, so a
+    # PASS 1 - the key form only. Attributes are read and the element dropped, so a
     # multi-GB document costs a few MB of memory here.
+    pinned = pinned_key_dims(source_id, flow)
     n_series = 0
-    dimset: set = set()
+    seen: dict = {}                                          # attribute -> series that carry it
+    tagged: dict = {}                                        # present key -> tags of its variants WITH data
     for el in iter_series(xml_tmp):
-        dimset |= set(el.attrib)
         n_series += 1
+        for a in el.attrib:
+            seen[a] = seen.get(a, 0) + 1
+        if pinned is not None:
+            t = unpinned_tag(el.attrib, pinned)
+            if t and _has_value(el):
+                tagged.setdefault(base_key(flow, el.attrib, pinned), set()).add(t)
     if not n_series:
         # A 200 that parsed no series is a STRUCTURAL signal, not an empty dataset —
         # report it rather than writing an empty file over good data.
@@ -448,12 +513,52 @@ def _pull_streamed(url: str, flow: str, agency: str, source_id: str,
             pass
         return 0
 
-    # Identity dimensions = whatever this flow actually declares, minus the
-    # publication-metadata ones. Order is sorted for stability: IMF may reorder
-    # attributes between releases and the key must not move when they do.
-    dims = sorted(dimset - NON_IDENTITY)
-    print(f"[imf_direct] {n_series:,} series; identity dims: {', '.join(dims)}",
+    # The key slots are the PINNED ones (KEY_DIMS_FILE). Without a pin - a first ingest only - they
+    # are what the flow declares, minus the publication metadata, sorted so that a reorder by IMF
+    # does not move the key.
+    dims = pinned if pinned is not None else sorted(set(seen) - NON_IDENTITY)
+    print(f"[imf_direct] {n_series:,} series; identity dims: {', '.join(dims)}"
+          + ("" if pinned is not None else "  (NO PIN: add this source to imf_direct_key_dims.json)"),
           flush=True)
+    KEY_REPORT["dims"] = list(dims)
+    if pinned is not None:
+        extra = {a: c for a, c in sorted(seen.items()) if a not in NON_IDENTITY and a not in pinned}
+        absent = [d for d in pinned if d not in seen]
+        for a, c in extra.items():
+            print(f"[imf_direct] {flow}: excluded attribute {a} ({c:,} of {n_series:,} series) - it has "
+                  f"no slot in the pinned key", flush=True)
+        if absent:
+            print(f"[imf_direct] {flow}: pinned slot(s) {', '.join(absent)} absent from this pull - "
+                  f"kept as empty slots", flush=True)
+        renamed = [a for a, c in extra.items() if c * 2 >= n_series]
+        if absent and renamed:
+            raise KeyFormRefused(f"{flow}: pinned slot(s) {', '.join(absent)} are gone and "
+                                 f"{', '.join(renamed)} is new on most series - this looks like a "
+                                 f"rename, which needs a person")
+        # ONE PRESENT KEY, TWO OR MORE VARIANTS. Only the variants that carry data count. The variant
+        # without a tag is the series we always had, so it keeps the present key; each tagged one is
+        # stored under its own qualified key. If no variant is untagged, nobody can say which one the
+        # present id means: all are qualified, the present key gets no row, and run() goes partial.
+        if tagged:
+            for el in iter_series(xml_tmp):
+                b = base_key(flow, el.attrib, pinned)
+                if b in tagged and not unpinned_tag(el.attrib, pinned) and _has_value(el):
+                    tagged[b].add(())
+        split = {b for b, ts in tagged.items() if len(ts) > 1}
+        KEY_REPORT["excluded"] = {**(KEY_REPORT.get("excluded") or {}), **extra}
+        if split:
+            KEY_REPORT["split"] = len(split)
+            KEY_REPORT["split_examples"] = sorted(split)[:3]
+            KEY_REPORT["split_no_owner"] = sum(1 for b in split if () not in tagged[b])
+            print(f"[imf_direct] {flow}: {len(split):,} present key(s) have two or more variants "
+                  f"({KEY_REPORT['split_no_owner']:,} without an untagged one), e.g. "
+                  f"{', '.join(KEY_REPORT['split_examples'])}", flush=True)
+            if len(split) > KEY_SPLIT_MAX * n_series:
+                raise KeyFormRefused(f"{flow}: {len(split):,} of {n_series:,} series would split on "
+                                     f"{', '.join(extra)} - a real new dimension, which needs a re-key "
+                                     f"by a person")
+    else:
+        split = set()
 
     # RECORD THE KEY ORDER. The key is positional and this order is the ONLY thing that says
     # which part means what. It cannot be recovered from the DSD afterwards: the order here is
@@ -502,8 +607,9 @@ def _pull_streamed(url: str, flow: str, agency: str, source_id: str,
     # broken down, and harmless once it is.
     n_empty = n_badval = n_baddate = 0
     for s in iter_series(xml_tmp):        # PASS 2 - observations, same streaming guarantee
-        key = f"{flow}:" + ".".join((s.attrib.get(d) or "").replace(".", "_")
-                                    for d in dims)
+        key = base_key(flow, s.attrib, dims)
+        if key in split:
+            key = qualified_key(key, unpinned_tag(s.attrib, dims))
         for o in s:
             if o.tag.split("}")[-1] != "Obs":
                 continue

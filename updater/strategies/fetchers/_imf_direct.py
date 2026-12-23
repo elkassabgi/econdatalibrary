@@ -24,6 +24,7 @@ first-hand auto-updating data alongside them instead.
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 import urllib.error
 import urllib.request
@@ -32,7 +33,7 @@ import xml.etree.ElementTree as ET
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from ... import blob, config, merge
+from ... import blob, config, key_form, merge
 from ...errors import TransientError
 from ..base import Result
 from ._common import Tally, finalize
@@ -105,6 +106,7 @@ def run(flow: str, agency: str, source_id: str) -> Result:
         # append. That is harmless to the store - every slice is a full-history read and
         # the merge dedups (series_key, obs_date) with the newer value winning - but an
         # older slice may miss the newest month until the next pull.
+        ing.KEY_REPORT.clear()
         n = ing.pull(flow, agency, source_id, out_path=stage,
                      min_obs=before // 2, resume_token=ver)
     except urllib.error.HTTPError as e:
@@ -114,6 +116,11 @@ def run(flow: str, agency: str, source_id: str) -> Result:
             tally.structural_unit(f"{flow} HTTP {e.code}")
             return finalize(tally, before, _max_date(path), source=source_id)
         raise TransientError(f"{flow}: HTTP {e.code}") from e
+    except ing.KeyFormRefused as e:
+        # Not a retry: the same pull gives the same answer until a person decides. Nothing was
+        # written, the stored rows stay.
+        tally.structural_unit(f"KEY FORM {e}")
+        return finalize(tally, before, _max_date(path), source=source_id)
     except Exception as e:                                   # noqa: BLE001
         raise TransientError(f"{flow}: {e!r}") from e
 
@@ -148,7 +155,39 @@ def run(flow: str, agency: str, source_id: str) -> Result:
         pass
 
     mx = pc.max(tbl.column("obs_date")).as_py()
-    return finalize(tally, tbl.num_rows, mx, source=source_id, series_cursors=cursors)
+    res = finalize(tally, tbl.num_rows, mx, source=source_id, series_cursors=cursors)
+    return _with_key_form(res, _key_form_faults(flow, source_id, cursors, fresh))
+
+
+def _key_form_faults(flow: str, source_id: str, stored_keys, fresh) -> list:
+    """What is wrong with this source's KEYS after the merge, in words; [] when nothing is.
+
+    The run of 2026-10-28 wrote 343,507 keys that no catalogue id reaches and said `ok` (R1725).
+    Row counts and dates cannot show that. So each run compares the keys it pulled with the keys it
+    did not: a stored key that this pull left out, while the pull has the same series under another
+    form, is a series whose readers stopped getting data."""
+    faults = []
+    rep = ing.KEY_REPORT
+    twins = key_form.stale_twins(stored_keys, pc.unique(fresh.column("series_key")).to_pylist(),
+                                 ing.pinned_key_dims(source_id, flow))
+    if twins:
+        old, new = min(twins.items())
+        faults.append(f"{len(twins):,} stored key(s) stopped getting data because the same series now "
+                      f"arrives under another key form (e.g. {old} -> {new})")
+    if rep.get("split"):
+        faults.append(f"{rep['split']:,} key(s) have two or more variants, {rep.get('split_no_owner', 0):,} "
+                      f"of them without one that keeps the present id (e.g. {rep['split_examples'][0]})")
+    for f in faults:
+        print(f"[imf_direct] KEY FORM FAULT {source_id}: {f}", flush=True)
+    return faults
+
+
+def _with_key_form(res: Result, faults: list) -> Result:
+    """`partial` with the fault first. The rows and the cursors stand: only the claim `ok` does not."""
+    if not faults:
+        return res
+    return dataclasses.replace(res, status="partial",
+                               error="KEY FORM: " + "; ".join(faults) + (f"; {res.error}" if res.error else ""))
 
 
 def _carry_dims_sidecar(stage: str, path: str) -> bool:
