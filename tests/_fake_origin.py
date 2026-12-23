@@ -8,7 +8,8 @@ hold a request in flight. It also answers /v1/withheld and one CSV row per serie
 its persist dir on EVERY request (absent = ok), for tests/test_origin_service.py:
     empty: CSV rows without values   open: no secret asked   die: the process ends   hang: no answer
     fewer: one source only           noclimate: a broken climate file                nolist: /v1/withheld fails
-    withheld: the first primary sample is on the withheld list
+    withheld: the first primary sample is on the withheld list          leak: it is on the list and answers all the same
+    newempty: CSV rows without values for an id with ":new"              stale: /v1/last-updates gives an old time
 
     python tests/_fake_origin.py <port> <persist> <slots json> --instance <id> [--child <pidfile>]
         [--unmarked] [--die] [--garbage] [--gate <source or series id>,...] [--other-instance-on-metadata]
@@ -84,10 +85,17 @@ def main():
                                         "port": port})
             if self.path == "/v1/withheld":
                 return self._send(500, {}) if mode == "nolist" else self._send(
-                    200, {"version": 1, "ids": {first_id(): {}} if mode == "withheld" else {}})
+                    200, {"version": 1, "ids": {first_id(): {}} if mode in ("withheld", "leak") else {}})
+            if self.path == "/v1/last-updates":
+                c = db("CATALOG")
+                rows = c.execute("SELECT source_id, MAX(last_success_utc) FROM unit_state GROUP BY source_id").fetchall()
+                c.close()
+                return self._send(200, {"datasets": [{"source": s, "last_updated": "2020-01-01T00:00:00Z" if mode == "stale"
+                                                      else t} for s, t in rows]})
             if self.path.startswith("/v1/series/") and self.path.endswith(".csv"):
                 sid = self.path[len("/v1/series/"):-len(".csv")]
-                body = f"# note\nseries_id,obs_date,value\n{sid},2020-01-01,{'' if mode == 'empty' else 1.5}\n".encode()
+                value = "" if mode == "empty" or mode == "newempty" and ":new" in sid else 1.5
+                body = f"# note\nseries_id,obs_date,value\n{sid},2020-01-01,{value}\n".encode()
                 self.send_response(200)
                 for k, v in (("content-type", "text/csv"), ("content-length", str(len(body))), ("x-econ-origin", "1"),
                              ("x-econ-instance", instance)):
