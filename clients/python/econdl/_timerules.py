@@ -98,21 +98,27 @@ SOURCE_FREQUENCY: dict[str, str] = {
 #   school      UNESCO: the year in which the school year ends. istat: its school and university tables have no mark.
 #   farm        FAO: "Livestock numbers have been grouped in 12-month periods ending 30 September", and meat and milk
 #               of some countries end in May, June or September. Crops (fao_qp) have the calendar year of the harvest.
-# In these three the annual value is made from the months of the calendar year.
-CALENDAR_YEARS = frozenset(["imf_cpi_direct", "imf_er_direct", "imf_eer_direct"])
 OTHER_YEARS: dict[str, str] = {
-    **{s: "financial" for s in DECLARED if s.startswith("imf_") and s.endswith("_direct") and s not in CALENDAR_YEARS},
+    **{s: "financial" for s in DECLARED if s.startswith("imf_") and s.endswith("_direct")},
     **dict.fromkeys("abs unctad_gdptotal unctad_gdpcomponent unctad_gni".split(), "financial"),
     **dict.fromkeys("istat unesco_natmon unesco_sdg".split(), "school"),
     **dict.fromkeys("fao_qa fao_qcl fao_ql".split(), "farm"),
 }
 # The same for single tables, by the name of the table in the catalogue id.
 OTHER_YEAR_TABLES: dict[str, dict[str, str]] = {
-    "eurostat": {"school": "educ_|^hrst_fl_te|^hlth_rs_grd|^tps00217$",
-                 "farm": "^apro_c|^org_crop|^tag00(027|094|103|120)$"},
+    "eurostat": {"school": "educ_|^hrst_fl_te|^hlth_rs_grd|^tps00217$|^med_ps2[2-6]$",
+                 "farm": "^(enp[es]_)?apro_c|^org_crop|^med_ag2$|^tag00(025|027|047|049|051|053|093|094|103|120)$"},
 }
 # Monthly rows whose value covers the twelve months that end there: the month is not the period.
 TWELVE_MONTH_TABLES: dict[str, str] = {"eurostat": "^prc_hicp_mv12"}
+# Yearly rows whose value covers several years: averages and sums of three or five years, long-term averages, and
+# shares of persons over two to four years. The titles of the publisher say so. A percentage change against an earlier
+# year (tipsex10) is not in the list: its value belongs to its own year. hlth_cd_ypyll is not in it either: its values
+# for a country of one region move from year to year as those of the yearly table of countries do.
+SEVERAL_YEAR_TABLES: dict[str, str] = {
+    "eurostat": "^hlth_cd_y(cdr[2fmt]|inf[or]|nr[fmt]|perro|perrto|ro|sdr[12])$|^ilc_lvhl36$|^tepsr_wc230$"
+                "|^tips(bp|un)10$|^proj_25r(aasfr|alexp|dbal)$|^env_wat_ltaa$|^ten00001$|^ilc_li51$|^ilc_di30[bc]$",
+}
 # The row does not state the period.
 PERIOD_NOT_STATED = frozenset(["fao_et", "fao_pp"])
 

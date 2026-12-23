@@ -96,12 +96,12 @@ another year in the key	x	T:Ár=1998:Kyn=0		x=annual,end		2100-12-31	-	-	-	no_va
 the same year in the key	x	T:Ár=1998:Kyn=0			T:Ár=1998:Kyn=0=A	1998-12-31	annual	end	user	-	1998-01-01	1998-12-31	1
 the month in the key	x	T:Mánuður=3:Kyn=0				2000-12-31/5y	-	-	-	no_valid_period_part_of_the_year_in_the_key	-	-	0
 the month in the key and monthly dates	x	T:MONTH=3				2020-01-01/12m	monthly	start	inferred	-	2020-01-01	2020-12-31	12
-projections stay	imf_cpi_direct	CPI:_T.USA.A..CPI..SRP_IX				2025-12-31/4y	annual	end	declared	-	2025-01-01	2028-12-31	4
+projections stay	eurostat	freq=A:geo=DE	eurostat:nama_10_gdp			2025-12-31/4y	annual	end	declared	-	2025-01-01	2028-12-31	4
 IMF year can be a fiscal year	imf_fm_direct	FM:IND.A.X				2018-12-31/4y	-	-	-	year_can_be_a_financial_year	-	-	0
 IMF year, the place of the frequency is not there	imf_pip_direct	PIP:ABW				2018-12-31/4y	-	-	-	year_can_be_a_financial_year	-	-	0
 IMF year with a rule for the series	imf_fm_direct	FM:DEU.A.X		FM:DEU.A.X=annual,end		2018-12-31/3y	annual	end	user	-	2018-01-01	2020-12-31	3
 IMF year with only the frequency from the user	imf_fm_direct	FM:DEU.A.X			FM:DEU.A.X=A	2018-12-31/3y	-	-	-	year_can_be_a_financial_year	-	-	0
-IMF prices: the year is made from its months	imf_cpi_direct	CPI:_T.USA.A..CPI..SRP_IX				2018-12-31/3y	annual	end	declared	-	2018-01-01	2020-12-31	3
+IMF prices: no text of the publisher says which year	imf_cpi_direct	CPI:_T.USA.A..CPI..SRP_IX				2018-12-31/3y	-	-	-	year_can_be_a_financial_year	-	-	0
 national accounts can have a fiscal year	unctad_gdptotal	0000.M4033				2019-12-31/2y	-	-	-	year_can_be_a_financial_year	-	-	0
 UNESCO school year	unesco_sdg	A:DEU				2018-01-01/3y	-	-	-	year_can_be_a_school_year	-	-	0
 eurostat school table	eurostat	freq=A:geo=DE	eurostat:educ_uoe_enra02			2018-12-31/3y	-	-	-	year_can_be_a_school_year	-	-	0
@@ -110,6 +110,23 @@ eurostat crop table	eurostat	freq=A:geo=DE	eurostat:apro_cbs_cer			2018-12-31/3y
 eurostat year without its table	eurostat	freq=A:geo=DE				2018-12-31/3y	-	-	-	table_not_named_year_can_be_another_year	-	-	0
 eurostat id of a table as the key	-	eurostat:nama_10_gdp:freq=A:geo=DE				2018-12-31/3y	annual	end	declared	-	2018-01-01	2020-12-31	3
 eurostat month that covers twelve months	eurostat	freq=M:geo=DE	eurostat:prc_hicp_mv12r	freq=M:geo=DE=monthly,start		2020-01-01/5m	-	-	-	no_valid_period_value_covers_twelve_months	-	-	0
+eurostat value that covers several years: tipsbp10	eurostat	freq=A:geo=DE	eurostat:tipsbp10			2018-12-31/3y	-	-	-	no_valid_period_value_covers_several_years	-	-	0
+eurostat value that covers several years: hlth_cd_ysdr1	eurostat	freq=A:geo=DE	eurostat:hlth_cd_ysdr1			2018-12-31/3y	-	-	-	no_valid_period_value_covers_several_years	-	-	0
+eurostat value that covers several years: ilc_lvhl36	eurostat	freq=A:geo=DE	eurostat:ilc_lvhl36			2018-12-31/3y	-	-	-	no_valid_period_value_covers_several_years	-	-	0
+eurostat value that covers several years: tepsr_wc230	eurostat	freq=A:geo=DE	eurostat:tepsr_wc230			2018-12-31/3y	-	-	-	no_valid_period_value_covers_several_years	-	-	0
+eurostat value that covers several years: proj_25ralexp	eurostat	freq=A:geo=DE	eurostat:proj_25ralexp			2018-12-31/3y	-	-	-	no_valid_period_value_covers_several_years	-	-	0
+eurostat value that covers several years: ten00001	eurostat	freq=A:geo=DE	eurostat:ten00001			2018-12-31/3y	-	-	-	no_valid_period_value_covers_several_years	-	-	0
+eurostat value that covers several years: ilc_li51	eurostat	freq=A:geo=DE	eurostat:ilc_li51			2018-12-31/3y	-	-	-	no_valid_period_value_covers_several_years	-	-	0
+eurostat value that covers several years: ilc_di30c	eurostat	freq=A:geo=DE	eurostat:ilc_di30c			2018-12-31/3y	-	-	-	no_valid_period_value_covers_several_years	-	-	0
+eurostat 3-year average, also with a rule	eurostat	freq=A:geo=DE	eurostat:tipsun10	freq=A:geo=DE=annual,end		2018-12-31/3y	-	-	-	no_valid_period_value_covers_several_years	-	-	0
+eurostat regional table of single years	eurostat	freq=A:geo=EE00	eurostat:hlth_cd_ypyll			2018-12-31/3y	annual	end	declared	-	2018-01-01	2020-12-31	3
+eurostat change against an earlier year	eurostat	freq=A:geo=DE	eurostat:tipsex10			2018-12-31/3y	annual	end	declared	-	2018-01-01	2020-12-31	3
+eurostat crop table enpe_apro_cpnh1	eurostat	freq=A:geo=DE	eurostat:enpe_apro_cpnh1			2018-12-31/3y	-	-	-	year_can_be_a_farm_year	-	-	0
+eurostat crop table enps_apro_cpnh1	eurostat	freq=A:geo=DE	eurostat:enps_apro_cpnh1			2018-12-31/3y	-	-	-	year_can_be_a_farm_year	-	-	0
+eurostat crop table med_ag2	eurostat	freq=A:geo=DE	eurostat:med_ag2			2018-12-31/3y	-	-	-	year_can_be_a_farm_year	-	-	0
+eurostat crop table tag00103	eurostat	freq=A:geo=DE	eurostat:tag00103			2018-12-31/3y	-	-	-	year_can_be_a_farm_year	-	-	0
+eurostat crop table tag00047	eurostat	freq=A:geo=DE	eurostat:tag00047			2018-12-31/3y	-	-	-	year_can_be_a_farm_year	-	-	0
+eurostat school table med_ps22	eurostat	freq=A:geo=DE	eurostat:med_ps22			2018-12-31/3y	-	-	-	year_can_be_a_school_year	-	-	0
 istat school tables have no mark	istat	freq=A:geo=IT				2018-12-31/3y	-	-	-	year_can_be_a_school_year	-	-	0
 istat month	istat	freq=M:geo=IT				2020-01-01/3m	monthly	start	declared	-	2020-01-01	2020-03-31	3
 FAO livestock year ends in September	fao_qa	FAO_QA:1.2.3				2018-01-01/3y	-	-	-	year_can_be_a_farm_year	-	-	0

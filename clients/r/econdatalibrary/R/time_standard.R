@@ -50,16 +50,19 @@
 rm(.edl_rest)
 # The publisher's year can be another year than January to December, and neither the key nor the label says which. The
 # reasons for each source stand in _timerules.py (OTHER_YEARS and the tables below it); a test compares the two.
-.EDL_CALENDAR_YEARS <- c("imf_cpi_direct", "imf_er_direct", "imf_eer_direct")
 .EDL_OTHER_YEARS <- c(abs = "financial", unctad_gdptotal = "financial", unctad_gdpcomponent = "financial",
   unctad_gni = "financial", istat = "school", unesco_natmon = "school", unesco_sdg = "school", fao_qa = "farm",
   fao_qcl = "farm", fao_ql = "farm")
-.EDL_OTHER_YEARS[setdiff(grep("^imf_.*_direct$", .EDL_FAMILY$end, value = TRUE), .EDL_CALENDAR_YEARS)] <- "financial"
+.EDL_OTHER_YEARS[grep("^imf_.*_direct$", .EDL_FAMILY$end, value = TRUE)] <- "financial"
 .EDL_OTHER_YEAR_TABLES <- list(eurostat = c(
-  school = "educ_|^hrst_fl_te|^hlth_rs_grd|^tps00217$",
-  farm = "^apro_c|^org_crop|^tag00(027|094|103|120)$"))
+  school = "educ_|^hrst_fl_te|^hlth_rs_grd|^tps00217$|^med_ps2[2-6]$",
+  farm = "^(enp[es]_)?apro_c|^org_crop|^med_ag2$|^tag00(025|027|047|049|051|053|093|094|103|120)$"))
 # Monthly rows whose value covers the twelve months that end there: the month is not the period.
 .EDL_TWELVE_MONTH_TABLES <- c(eurostat = "^prc_hicp_mv12")
+# Yearly rows whose value covers several years.
+.EDL_SEVERAL_YEAR_TABLES <- c(eurostat = paste0(
+  "^hlth_cd_y(cdr[2fmt]|inf[or]|nr[fmt]|perro|perrto|ro|sdr[12])$|^ilc_lvhl36$|^tepsr_wc230$",
+  "|^tips(bp|un)10$|^proj_25r(aasfr|alexp|dbal)$|^env_wat_ltaa$|^ten00001$|^ilc_li51$|^ilc_di30[bc]$"))
 # The row does not state the period.
 .EDL_PERIOD_NOT_STATED <- c("fao_et", "fao_pp")
 
@@ -398,6 +401,9 @@ edl_time_standard <- function(df, rules = list(), frequencies = character(0), as
     if (grepl(":period_undated=", key, fixed = TRUE)) why[] <- "no_valid_period_publisher_gives_no_date"
     if (src %in% names(.EDL_TWELVE_MONTH_TABLES) && grepl(.EDL_TWELVE_MONTH_TABLES[[src]], .edl_table_name(src, s, cid)))
       why[] <- "no_valid_period_value_covers_twelve_months"
+    if (src %in% names(.EDL_SEVERAL_YEAR_TABLES) &&
+        grepl(.EDL_SEVERAL_YEAR_TABLES[[src]], .edl_table_name(src, s, cid)))
+      why[] <- "no_valid_period_value_covers_several_years"
     if (src %in% .EDL_PERIOD_NOT_STATED) why[] <- "no_valid_period_row_does_not_state_the_period"
     if (wrong == "table?") why[] <- "no_valid_period_table_not_named"
     if (wrong == "all") why[] <- wrong_text

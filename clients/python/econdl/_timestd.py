@@ -36,7 +36,7 @@ import pandas as pd
 
 from ._timerules import (DECLARED, END, ID_FREQUENCY, KEY_FREQUENCY, KEY_MONTH, KEY_QUARTER, KEY_YEAR,
                          OTHER_YEAR_TABLES, OTHER_YEARS, PERIOD_NOT_STATED, SHARED_YEAR_END, SOURCE_FREQUENCY, START,
-                         TWELVE_MONTH_TABLES, YEAR_END_SUB_START)
+                         SEVERAL_YEAR_TABLES, TWELVE_MONTH_TABLES, YEAR_END_SUB_START)
 from ._wrongdates import DATE_RULE, WRONG_DATES
 
 TIME_COLUMNS = ["period_start", "period_end", "frequency", "time_stamp", "time_basis", "time_reason", "future",
@@ -444,8 +444,9 @@ def _series(raw: list, source: str | None, series_id: str, rule: TimeRule | None
     ds = [_to_date(v) for v in raw]
     catalog_ids, id_facts = _split_ids(catalog_ids)
     wrong = _known_wrong(source, series_id, id_facts)
-    twelve = source in TWELVE_MONTH_TABLES and any(
-        re.search(TWELVE_MONTH_TABLES[source], t) for t in _table_names(source, catalog_ids or (series_id,)))
+    tables = _table_names(source, catalog_ids or (series_id,)) if source in SEVERAL_YEAR_TABLES else frozenset()
+    twelve = any(re.search(TWELVE_MONTH_TABLES[source], t) for t in tables)
+    several = any(re.search(SEVERAL_YEAR_TABLES[source], t) for t in tables)
     other_year = _other_year(source, series_id, catalog_ids)
     key_years, key_part = _key_axes(series_id)
     key = f":{series_id}"
@@ -462,6 +463,8 @@ def _series(raw: list, source: str | None, series_id: str, rule: TimeRule | None
             return "no_valid_period_row_does_not_state_the_period"
         if twelve:
             return "no_valid_period_value_covers_twelve_months"
+        if several:
+            return "no_valid_period_value_covers_several_years"
         if ":period_undated=" in key:
             return "no_valid_period_publisher_gives_no_date"
         if "|SPAN=" in key or ":period_span=" in key:

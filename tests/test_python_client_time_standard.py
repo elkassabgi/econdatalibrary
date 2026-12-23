@@ -318,7 +318,7 @@ def test_the_rule_table_is_consistent():
     shared = {s for s, f in rules_py.DECLARED.items() if f == rules_py.SHARED_YEAR_END}
     assert set(rules_py.DECLARED) - frequency - shared == {"oecd", "insee_bdm", "bls"}
     imf = {s for s in rules_py.DECLARED if s.startswith("imf_") and s.endswith("_direct")}
-    assert rules_py.CALENDAR_YEARS < imf and imf - rules_py.CALENDAR_YEARS <= set(rules_py.OTHER_YEARS)
+    assert imf and imf <= set(rules_py.OTHER_YEARS)
     assert set(rules_py.OTHER_YEARS) | rules_py.PERIOD_NOT_STATED <= set(rules_py.DECLARED)
     assert not rules_py.PERIOD_NOT_STATED & frequency
 
@@ -368,11 +368,13 @@ def test_the_r_client_has_the_same_rule_table():
 
     def names(name):
         return re.findall(r'"(\w+)"', block(name, ")\n"))
-    assert frozenset(names(".EDL_CALENDAR_YEARS")) == rules_py.CALENDAR_YEARS
     assert frozenset(names(".EDL_PERIOD_NOT_STATED")) == rules_py.PERIOD_NOT_STATED
     other = dict(re.findall(r'(\w+) = "(\w+)"', block(".EDL_OTHER_YEARS", ")\n")))
-    other.update({s: "financial" for s in family if re.fullmatch("imf_.*_direct", s) and s not in rules_py.CALENDAR_YEARS})
+    other.update({s: "financial" for s in family if re.fullmatch("imf_.*_direct", s)})
     assert other == rules_py.OTHER_YEARS
     tables = dict(re.findall(r'(\w+) = "([^"]*)"', block(".EDL_OTHER_YEAR_TABLES", "))\n")))
     assert tables == rules_py.OTHER_YEAR_TABLES["eurostat"]
     assert dict(re.findall(r'(\w+) = "([^"]*)"', block(".EDL_TWELVE_MONTH_TABLES", ")\n"))) == rules_py.TWELVE_MONTH_TABLES
+    several = "".join(re.findall(r'"([^"]*)"', block(".EDL_SEVERAL_YEAR_TABLES", "))\n")))
+    assert {"eurostat": several} == rules_py.SEVERAL_YEAR_TABLES
+    assert set(rules_py.TWELVE_MONTH_TABLES) == set(rules_py.SEVERAL_YEAR_TABLES)      # one lookup serves both

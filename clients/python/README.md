@@ -69,7 +69,7 @@ wide = econdl.join_periods(df)                # one row per period, one column p
 - `declared` is about the frequency and about the place of the date. It does not prove that the publisher's year runs from
   January to December. Where the client knows that some series of a source have a financial, a school or a farm year, a
   yearly row gets no period and the reason `year_can_be_a_financial_year`, `..._school_year` or `..._farm_year`. These are:
-  Australia (`abs`), the yearly rows of the direct IMF sources except prices and exchange rates, GDP and GNI of UNCTAD,
+  Australia (`abs`), the yearly rows of the direct IMF sources, GDP and GNI of UNCTAD,
   UNESCO, `istat`, the education and crop tables of `eurostat`, and the livestock tables of FAO. When you know that the
   year is a calendar year, say it: `rules={"imf_fm_direct:FM:DEU.A.X": TimeRule("annual", "end")}`. A rule for a whole
   source is your statement about all its series. The client cannot know every special year, so read the publisher's notes.
@@ -89,7 +89,8 @@ econdl.join_periods(df,
   only the key inside the table, so the table cannot be seen without it.
 - A reason that starts with `no_valid_period` means that `obs_date` itself is not the time of the observation, or that
   the row does not say what its time is: the table is known to have wrong dates (the reason shows the version of that
-  list), or the key holds another year, a span of years, a part of a year, or the month. No rule turns such a row into a
+  list), or the key holds another year, a span of years, a part of a year, or the month, or the table holds averages
+  over twelve months or over several years. No rule turns such a row into a
   period. Use the publisher's own table for these. A repaired table is accepted when its download says that it was
   repaired; you need no new client for that. A file or a bundle that you downloaded before the repair stays refused.
 - `future` marks a projection (the period starts after today), and `not_ended` a period that is not complete yet.
