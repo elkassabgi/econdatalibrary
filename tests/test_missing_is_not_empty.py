@@ -267,3 +267,14 @@ def test_stat_latvia(here, monkeypatch):
     monkeypatch.setattr(m, "_get", lambda sess, url: META if "T2.px" in url else None)
     monkeypatch.setattr(m, "_post", lambda sess, url, body: None)
     _names(m.update(UNIT, None), *prefixes)
+
+
+def test_scb(here, monkeypatch):
+    from updater.strategies.fetchers import scb as m
+    d = here(m)
+    paths = ["AM/T1", "AM/T2", "AM/T3"]
+    (d / "_catalog.json").write_text(json.dumps([{"path": p} for p in paths]), encoding="utf-8")
+    _store(d / "AM.parquet", [p.replace("/", ":") + ":C=x" for p in paths[:2]])
+    monkeypatch.setattr(m, "_get_meta", lambda sess, url: (META, False) if url.endswith("T2/") else (None, True))
+    monkeypatch.setattr(m, "_post_data", lambda sess, url, body: (None, True))
+    _names(m.update(UNIT, None), *paths)
