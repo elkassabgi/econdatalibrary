@@ -187,8 +187,9 @@ def _rewrite(a, store, q, sets, owed) -> int:
     from core.derive_csv import _put_with_backoff, _series_csv_bytes    # noqa: PLC0415
     from econdl import _resolve                                         # noqa: PLC0415
     from updater import blob as _blob                                   # noqa: PLC0415
+    from core import csv_proof                                          # noqa: PLC0415
     from updater.state import now_utc                                   # noqa: PLC0415
-    started = now_utc()
+    started = csv_proof.begin()
     if os.path.exists(_heavy_lock()):
         print("REFUSING: local_heavy.lock is present - a heavy pass may replace these files")
         return 2
@@ -247,11 +248,10 @@ def _rewrite(a, store, q, sets, owed) -> int:
 
     if stop.is_set():
         print("STOPPED: a heavy pass started. It can replace the files that this run reads.")
-    missing = sorted(owed - written)
+    missing, left = sorted(owed - written), os.path.join(ROOT, "logs", "eia_csv_not_written.txt")
     print(f"done: owed {len(owed):,}, written {len(written):,}, not written {len(missing):,}. Of the written ones "
           f"{_blob.SKIPPED_IDENTICAL[0] - same0:,} were compared and are the same bytes, so not uploaded.", flush=True)
     if missing:
-        left = os.path.join(ROOT, "logs", "eia_csv_not_written.txt")
         os.makedirs(os.path.dirname(left), exist_ok=True)
         with open(left, "w", encoding="utf-8") as f:
             f.write("\n".join(missing) + "\n")
@@ -266,6 +266,8 @@ def _rewrite(a, store, q, sets, owed) -> int:
     if a.ids_file:
         print("Every id of the list is written. The full_rederive_owed row owes the whole source, so it stands.")
         return 0
+    if os.path.exists(left):
+        os.remove(left)                                                 # of an earlier run
     os.makedirs(os.path.dirname(_receipt_path()), exist_ok=True)
     with open(_receipt_path(), "w", encoding="utf-8") as f:
         json.dump({"started": started, "finished": now_utc(), "owed": len(owed), "written": len(written)}, f)
@@ -333,11 +335,14 @@ def main() -> int:
                   DEPTH.get(c.split(":", 1)[1].split(".")[0], 99)}
         pool = sorted(cat - legacy)
         sample = random.Random(20260808).sample(pool, min(a.verify, len(pool)))
-        bad = 0
+        bad = compared = 0
         for i, sid in enumerate(sample, 1):
             native = sid.split(":", 1)[1]
             # route to the dataset file exactly like the resolver: longest filename prefix
             cand = [(n, p, d) for (n, p, d) in sets if native == n or native.startswith(n + ".")]
+            if not cand:
+                print(f"   NO ROW {sid}: not compared")
+                continue
             n, p, d = max(cand, key=lambda t: len(t[0]))
             rows = q.execute(f"""
                 select series_id, obs_date, value from read_parquet(?)
@@ -346,13 +351,15 @@ def main() -> int:
             if not rows:
                 print(f"   NO ROW {sid}: not compared")
                 continue
+            compared += 1
             if _csv_bytes(rows) != _series_csv_bytes(sid):
                 bad += 1
                 print(f"   MISMATCH {sid}")
             if i % 10 == 0:
                 print(f"   verified {i}/{len(sample)}", flush=True)
-        print(f"verify: {len(sample) - bad}/{len(sample)} byte-identical to the resolver")
-        if bad:
+        print(f"verify: {compared - bad}/{compared} byte-identical to the resolver; {len(sample) - compared} of the "
+              f"sample have no row and were not compared")
+        if bad or not compared:
             print("REFUSING to write — this path does not reproduce what users download.")
             return 1
 

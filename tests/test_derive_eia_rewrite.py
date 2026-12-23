@@ -209,6 +209,27 @@ def test_a_run_beside_another_writer_is_refused(rig):
     assert rig.put == {} and rig.owed()
 
 
+def test_the_check_before_the_write_counts_only_what_it_compared(rig, capsys):
+    """An id without a row was counted as byte-identical, and an id of no dataset file stopped the tool."""
+    rig.mp.setattr(derive_csv, "_series_csv_bytes", lambda sid: tool._csv_bytes([("PET.B.x.D", dt.date(2024, 1, 1), 1.0)]))
+    rig.ids = {"eia:PET.B", "eia:PET.GONE", "eia:NONE.X"}
+    assert rig.run("--rewrite", "--dry-run", "--verify", "9") == 0
+    assert "verify: 1/1 byte-identical to the resolver; 2 of the sample" in capsys.readouterr().out
+    rig.ids = {"eia:PET.GONE"}
+    assert rig.run("--rewrite", "--verify", "9") == 1 and rig.put == {}
+
+
+def test_a_complete_rewrite_removes_the_list_of_the_missing_ids(rig):
+    left = rig.tmp / "logs" / "eia_csv_not_written.txt"
+    rig.fails.add(rig.key("eia:PET.A"))
+    assert rig.run("--rewrite") == 1 and left.exists()
+    rig.fails.clear()
+    ids = rig.tmp / "ids.txt"
+    ids.write_text("eia:PET.B\n", encoding="utf-8")
+    assert rig.run("--ids-file", str(ids)) == 0 and left.exists(), "a list does not speak for the whole source"
+    assert rig.run("--rewrite") == 0 and not left.exists()
+
+
 def test_another_prefix_is_refused(rig):
     assert rig.run("--rewrite", "--prefix", "series/x") == 2 and rig.put == {} and rig.owed()
 

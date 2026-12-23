@@ -380,6 +380,42 @@ def test_eia_nothing_is_replaced_while_another_process_writes_the_csvs(eia, monk
     assert left["region_locked"]["pid"] == os.getppid() and eia.made == []
 
 
+def test_eia_the_retry_queue_takes_the_lock(eia):
+    """A look is not enough: the tool could start while the queue makes CSVs."""
+    left = orchestrate._drain_csv_retry_queue(types.SimpleNamespace(source_id="eia"), object(), eia.state)
+    assert "region_locked" not in left and writer_lock.owner("eia_writer")["pid"] == os.getpid()
+
+
+def test_eia_the_retry_queue_that_loses_the_race_for_the_lock_leaves_the_ids(eia, monkeypatch):
+    def lost(name, what):
+        raise SystemExit("planted")
+    monkeypatch.setattr(writer_lock, "hold", lost)
+    eia.state.enqueue_csv_retry("eia", ["eia:A.x"], "planted")
+    left = orchestrate._drain_csv_retry_queue(types.SimpleNamespace(source_id="eia"), object(), eia.state)
+    assert left["region_locked"]["what"] == "planted" and eia.made == []
+    assert [r["series_id"] for r in eia.state.csv_retries("eia")] == ["eia:A.x"]
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_eia_a_run_by_hand_leaves_no_old_file(eia, monkeypatch, finished):
+    """It drops the marks, so the next pass would take a left .old for the whole file and put it over the new one."""
+    _eia_settled(eia, {"A.x": 1, "A.y": 1})
+    old = eia.path("A") + ".old"
+    with open(eia.path("A"), "rb") as f:
+        whole = f.read()
+    with open(old, "wb") as f:
+        f.write(b"older" if finished else whole)
+    if not finished:
+        with open(eia.path("A"), "wb") as f:
+            f.write(b"half")
+        with open(os.path.join(eia.dir, "_manifest_updated.json"), "w", encoding="utf-8") as f:
+            json.dump({"A": "1", eia.mod.CSV_DONE: {}}, f)
+    eia.mod.replaced_by_hand("A")
+    assert not os.path.exists(old)
+    with open(eia.path("A"), "rb") as f:
+        assert f.read() == whole
+
+
 @pytest.mark.parametrize("fault", ["breaks", "0 rows"])
 def test_eia_a_replacement_that_fails_leaves_the_old_file(eia, monkeypatch, fault):
     _eia_settled(eia, {"A.x": 1, "A.y": 1})

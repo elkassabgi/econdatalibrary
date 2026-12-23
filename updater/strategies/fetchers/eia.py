@@ -203,7 +203,14 @@ def replaced_by_hand(key) -> None:
     """jobs/ingest_eia.py calls this before it writes a dataset: no CSV step follows such a run."""
     out_dir = config.source_dir(SOURCE)
     sidecar = _load(out_dir)
-    _csvs_unknown(key, CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar)).load())
+    pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar)).load()
+    data_path = os.path.join(out_dir, _safe(key) + ".parquet")
+    if os.path.exists(data_path + ".old"):                   # without the marks a later pass would put it back
+        if key in pending.parts or key in sidecar.get(CSV_DONE, {}):
+            os.remove(data_path + ".old")                    # its delete failed; if it fails again, this run stops here
+        else:
+            os.replace(data_path + ".old", data_path)        # a killed pass: this one is the whole file
+    _csvs_unknown(key, pending)
 
 
 def _put_back(old_path, data_path) -> None:
