@@ -365,8 +365,9 @@ const utc = (ms: number) => `${new Date(ms).toISOString().slice(0, 16).replace("
 /** `last` = this mail reaches MAX_MAILS_DAY: it says that silence after it means nothing. */
 export function mailText(kind: MailKind | "blind", s: { since: number; failures: string[] }, now: number, last = false):
     { subject: string; text: string } {
-  const limit = `This is the last mail for up to 24 hours: the limit is ${MAX_MAILS_DAY} mails a day. The service goes up and down. ` +
-                "Until then no mail comes, also when it stops again: look at the service itself.";
+  const limit = `This is the last mail for up to 24 hours: the limit is ${MAX_MAILS_DAY} mails a day. ` +
+                "Only a mail that says that the watch cannot keep its record can still come. " +
+                "Silence does not mean that the service works: look at the service itself.";
   const list = s.failures.map((f) => `  - ${f}`).join("\n");
   const checked = "Checked every 10 minutes: one catalogue answer, one CSV with numbers, the date of the newest update.";
   if (kind === "recovered") {

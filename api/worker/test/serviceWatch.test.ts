@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import worker from "../src/index.ts";
 import {
   BLIND_HOUR, DAILY_SOURCES, MAX_MAILS_DAY, SAMPLE_SERIES, WATCH_CRON, WATCH_KEY, type WatchState, decide, freshState,
-  judgeCsv, judgeDate, parseState, sent,
+  judgeCsv, judgeDate, mailText, parseState, sent,
 } from "../src/serviceWatch.ts";
 import { resetWithheldCache } from "../src/withheld.ts";
 
@@ -375,6 +375,12 @@ test("the last mail of a day says that it is the last, and no other mail does", 
   assert.deepEqual(g.r.mails.map((m) => /last mail for up to 24 hours/.test(m.text)), [false, false, false, false, false, true]);
   assert.equal(subjects(g).at(-1), "working again", "the kind that would mislead most");
   assert.ok(!/The next mail comes/.test(g.r.mails[5].text));
+  for (const kind of ["down", "still_down", "recovered"] as const) {
+    const say = (last: boolean) => mailText(kind, { since: T0, failures: ["csv: x"] }, T0, last).text;
+    assert.match(say(true), /last mail for up to 24 hours/, kind);
+    assert.doesNotMatch(say(true), /The next mail comes/, kind);
+    assert.doesNotMatch(say(false), /last mail for up to 24 hours/, `control: ${kind}`);
+  }
 });
 
 test("the same cron event delivered twice counts once", async () => {
