@@ -62,8 +62,8 @@ function Test-NoProgressShouldStamp {
         * a manual proof pass   - -Only / -Force covers what the operator chose, not the route
                                   (the 10-27 census proof advanced nothing and would otherwise
                                   hold every short window for 8 h);
-        * no state pull         - after T0 there is no cloud writer and no window to hold; the back-off of
-                                  that time is Test-EmptyPassShouldStamp and Get-EmptyPassHold below;
+        * no state pull         - after T0 there is no cloud writer and no window to hold; the pass
+                                  records of that time are in desktop_pass_plan.ps1;
         * advanced unknown      - an unreadable probe is not evidence of anything.
     #>
     param(
@@ -86,104 +86,15 @@ function Test-NoProgressShouldStamp {
     return [pscustomobject]@{ Stamp = $true; Why = "a pushed pass that advanced nothing" }
 }
 
-function Test-EmptyPassShouldStamp {
-    <#
-      .SYNOPSIS
-      AFTER T0: should this pass write local_heavy.last_empty, so that the next scheduled pass waits?
-
-      Before T0 the cloud windows and the state pull slowed an empty pass down. After T0 nothing does: a pass that
-      writes no cadence stamp is due again at the next guard tick, 5 minutes later. So here EVERY scheduled pass that
-      did not show progress stamps: advanced nothing, or the probe could not be read, also after a crash or a hard
-      stop. That is wider than Test-NoProgressShouldStamp on purpose. A pass that advanced something never stamps,
-      whatever its exit code: starting again brings it further, and it CLEARS the stamp, so the count starts again.
-      A manual -Only/-Force pass says nothing about the route: it neither stamps nor clears.
-
-      A PASS THAT OPENED NO UNIT ASKED NO PUBLISHER, so it is not an empty pass. With an error exit (the writer lock was
-      held to the end of the wait, a crash at the start) it writes nothing: the next tick tries again, and the count and
-      the wait of earlier passes stay as they are. With exit 0 nothing was due: Kind 'idle', a wait of the first step,
-      and the count stays. $Opened = $null (the log could not be read) counts as a pass that opened units.
-
-      Count is the number of empty passes in a row, this one included; $Before is the number in the stamp now.
-    #>
-    param(
-        [bool] $Manual,
-        [AllowNull()][object] $Advanced,
-        [AllowNull()][object] $Opened,
-        [int] $Rc,
-        [int] $Before
-    )
-    $o = [pscustomobject]@{ Stamp = $false; Clear = $false; Count = $Before; Kind = 'empty'; Why = '' }
-    if ($Manual) { $o.Why = "a manual -Only/-Force pass"; return $o }
-    if ($null -ne $Advanced -and -not (Test-PassAdvancedNothing $Advanced)) {
-        $o.Clear = $true; $o.Count = 0; $o.Why = "$Advanced unit(s) advanced"
-        return $o
-    }
-    if ($null -ne $Opened -and [int]$Opened -eq 0) {
-        if ($Rc -ne 0) { $o.Why = "the updater stopped with code $Rc before it opened a unit"; return $o }
-        $o.Stamp = $true; $o.Kind = 'idle'; $o.Why = "no unit was due"
-        return $o
-    }
-    $o.Stamp = $true
-    $o.Count = $Before + 1
-    if ($null -eq $Advanced) { $o.Why = "the progress probe could not be read" } else { $o.Why = "the pass advanced nothing" }
-    return $o
-}
-
-function Get-EmptyPassWaitHours {
-    <#
-      .SYNOPSIS
-      The wait after an empty pass: 0.5 h, 1, 2, 4, then 8 h ($MaxHours) - doubled with each empty pass in a row.
-
-      One fixed wait of 8 h made one publisher outage of an hour cost a third of the day.
-    #>
-    param([int] $Count, [string] $Kind, [double] $MaxHours)
-    if ($Kind -eq 'idle' -or $Count -le 1) { return [math]::Min($MaxHours, 0.5) }
-    return [math]::Min($MaxHours, 0.5 * [math]::Pow(2, [math]::Min($Count, 10) - 1))
-}
-
-function Get-EmptyPassRecord {
-    <#
-      .SYNOPSIS
-      What local_heavy.last_empty says. Line 1 the UTC time, line 2 the empty passes in a row, line 3 the kind.
-
-      No file: count 0. A file without a readable count (the first form had line 1 only) counts as one empty pass.
-    #>
-    param([string] $Path)
-    $o = [pscustomobject]@{ Count = 0; Kind = 'empty' }
-    if (-not $Path -or -not (Test-Path $Path)) { return $o }
-    $o.Count = 1
-    try {
-        $lines = @(Get-Content $Path -TotalCount 3 -ErrorAction Stop)
-        if ($lines.Count -ge 2 -and "$($lines[1])".Trim() -match '^\d{1,6}$') { $o.Count = [int]"$($lines[1])".Trim() }
-        if ($lines.Count -ge 3 -and "$($lines[2])".Trim() -eq 'idle') { $o.Kind = 'idle' }
-    } catch { }
-    return $o
-}
-
 function Get-OpenedUnitCount {
     <#
       .SYNOPSIS
       How many units the updater opened ("[orchestrator] >>> ..."), read from its log; $null when it cannot be read.
+      A "(csv retry drain)" line opens no unit: no publisher was asked for new data (condition L2 of the T0 review).
     #>
     param([string] $Path)
     if (-not $Path -or -not (Test-Path $Path)) { return $null }
-    try { return @(@(Get-Content $Path -ErrorAction Stop) -match '^\[orchestrator\] >>> ').Count } catch { return $null }
-}
-
-function Get-EmptyPassHold {
-    <#
-      .SYNOPSIS
-      Is the last empty pass (local_heavy.last_empty) younger than its wait (Get-EmptyPassWaitHours, at most $BackoffH
-      hours)? Then a scheduled pass waits.
-
-      A missing, unreadable or future-dated stamp does not hold (Get-StampAgeHours): the cost of that is one empty pass.
-      The file is written only after T0, so this never holds a pass before it.
-    #>
-    param([string] $Path, [double] $BackoffH, [AllowNull()][object] $Now)
-    $age = Get-StampAgeHours -Path $Path -Now $Now
-    $rec = Get-EmptyPassRecord -Path $Path
-    $wait = Get-EmptyPassWaitHours -Count $rec.Count -Kind $rec.Kind -MaxHours $BackoffH
-    return [pscustomobject]@{ Hold = ($null -ne $age -and [double]$age -lt $wait); AgeHours = $age; WaitHours = $wait }
+    try { return @(@(Get-Content $Path -ErrorAction Stop) -match '^\[orchestrator\] >>> ' -notmatch '\(csv retry drain\)').Count } catch { return $null }
 }
 
 function Get-LastStepLine {

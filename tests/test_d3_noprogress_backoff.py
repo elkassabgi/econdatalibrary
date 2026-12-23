@@ -181,11 +181,11 @@ $cmds = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.C
 foreach ($c in $cmds) {
     $name = $c.GetCommandName()
     $t = $c.Extent.Text
-    if ($t -match '\$noProgFile' -or $t -match '\$stampFile' -or $t -match '\$emptyFile') {
+    if ($t -match '\$noProgFile' -or $t -match '\$stampFile') {
         "CMD|" + $name + "|" + (Conds $c) + "|" + (Flat $t)
     }
     if ($name -in @('Test-WindowShouldHold', 'Test-NoProgressShouldStamp', 'Get-StampAgeHours',
-                    'Test-EmptyPassShouldStamp', 'Get-EmptyPassHold')) {
+                    'Get-PassPlan', 'Complete-PassRecord')) {
         $els = $c.CommandElements
         $pairs = @()
         for ($i = 1; $i -lt $els.Count; $i++) {
@@ -213,7 +213,7 @@ $assigns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Languag
 foreach ($a in $assigns) {
     $l = $a.Left.Extent.Text
     if ($l -in @('$noProg', '$hold', '$noProgFile', '$stampFile', '$script:NoProgressAgeHours',
-                 '$emptyFile', '$empty', '$opened', '$before')) {
+                 '$opened')) {
         "ASSIGN|" + $l + "|" + (Conds $a) + "|" + (Flat $a.Right.Extent.Text)
     }
 }
@@ -227,8 +227,11 @@ NOPROG_ARGS = {"PushRc": "$pushRc", "Crashed": "$crashed", "HardStopped": "($har
                "Manual": "([bool]$Only -or [bool]$Force)", "PulledState": "(-not $selfHosted)",
                "Advanced": "$advanced"}
 
-EMPTY_ARGS = {"Manual": "([bool]$Only -or [bool]$Force)", "Advanced": "$advanced", "Opened": "$opened",
-              "Rc": "$rc", "Before": "$before.Count"}
+PASS_ARGS = {"Record": "$passRec", "Units": "$passUnits", "Settings": "$passSettings", "Kind": "$passKind", "Rc": "$rc",
+             "OpenSource": "$passWatch.Open", "Opened": "$opened", "Advanced": "$advanced", "PeakGb": "$passWatch.PeakGb",
+             "NowUtc": "([DateTime]::UtcNow)"}
+PLAN_ARGS = {"NowUtc": "([DateTime]::UtcNow)", "Settings": "$passSettings", "Small": "$passRecs['small']",
+             "Second": "$passRecs['second']", "Big": "$passRecs['big']", "Manual": "([bool]$Only)"}
 
 
 def _runner_probe(tmp_path, path=RUNNER):
@@ -309,36 +312,14 @@ def _runner_violations(tmp_path, path=RUNNER):
     got = one_call("Test-NoProgressShouldStamp")
     if got != NOPROG_ARGS:
         v.append(f"Test-NoProgressShouldStamp arguments {got} != {NOPROG_ARGS}")
-    # --- after T0 (P7): the empty-pass stamp, its one writer, and the one hold that reads it ---
-    ef, em = one("$emptyFile"), one("$empty")
-    if ef and ef[2] != "Join-Path $logDir 'local_heavy.last_empty'":
-        v.append(f"$emptyFile must be logs/local_heavy.last_empty: {ef}")
-    if em and (em[1] != "$selfHosted" or not em[2].startswith("Test-EmptyPassShouldStamp ")):
-        v.append(f"$empty must come from Test-EmptyPassShouldStamp, only after T0: {em}")
-    got = one_call("Test-EmptyPassShouldStamp")
-    if got != EMPTY_ARGS:
-        v.append(f"Test-EmptyPassShouldStamp arguments {got} != {EMPTY_ARGS}")
-    ewriters = [c for c in cmds if c[0] in WRITERS and "$emptyFile" in c[2]]
-    if (len(ewriters) != 1 or ewriters[0][1] != "$selfHosted && $empty.Stamp"
-            or "-Value @((Get-Date).ToUniversalTime().ToString('o'), $empty.Count, $empty.Kind)" not in ewriters[0][2]):
-        v.append(f"exactly one write of $emptyFile, in UTC, after T0 and under $empty.Stamp: {ewriters}")
-    for left, want in (("$opened", "Get-OpenedUnitCount -Path $updaterLog"),
-                       ("$before", "Get-EmptyPassRecord -Path $emptyFile")):
-        a = one(left)
-        if a and (a[1] != "$selfHosted" or a[2] != want):
-            v.append(f"{left} must be `{want}`, only after T0: {a}")
-    clears = [c for c in cmds if c[0] == "Remove-Item" and "$emptyFile" in c[2]]
-    if len(clears) != 1 or "$empty.Clear -and" not in clears[0][1]:
-        v.append(f"the empty-pass stamp is cleared once, by a pass that advanced something: {clears}")
-    got = one_call("Get-EmptyPassHold")
-    if got != {"Path": "$emptyFile", "BackoffH": "$NoProgressBackoffH"}:
-        v.append(f"Get-EmptyPassHold arguments {got}")
-    body = open(path, encoding="utf-8-sig").read().replace("\r\n", "\n")
-    stmts = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    line = "if ((Get-EmptyPassHold -Path $emptyFile -BackoffH $NoProgressBackoffH).Hold) { exit 0 }"
-    age_line = "$script:NoProgressAgeHours = Get-StampAgeHours -Path $noProgFile"
-    if stmts.count(line) != 1 or stmts[stmts.index(line) - 1] != age_line:
-        v.append("the empty-pass hold must leave the tick, right after the stamp age is read under $IfDue")
+    # --- after T0 (B39): the plan of the passes and the record of their end take what the runner knows ---
+    for name, want in (("Complete-PassRecord", PASS_ARGS), ("Get-PassPlan", PLAN_ARGS)):
+        got = one_call(name)
+        if got != want:
+            v.append(f"{name} arguments {got} != {want}")
+    a = one("$opened")
+    if a and (a[1] != "$inPass" or a[2] != "Get-OpenedUnitCount -Path $updaterLog"):
+        v.append(f"$opened must be counted from the log, only in a pass: {a}")
     return v
 
 
@@ -368,18 +349,10 @@ MUTANTS = {
     "Q stamp in local time": ("Set-Content -Path $noProgFile -Value ((Get-Date).ToUniversalTime().ToString('o'))",
                               "Set-Content -Path $noProgFile -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))",
                               "UTC round-trip"),
-    "E1 empty-pass stamp before T0 too": ("if ($selfHosted) {\n    $opened = Get", "if ($true) {\n    $opened = Get",
-                                          "only after T0"),
-    "E2 empty-pass stamp without its test": ("if ($empty.Stamp) {", "if ($true) {", "exactly one write of $emptyFile"),
-    "E3 the hold is not obeyed": ("-BackoffH $NoProgressBackoffH).Hold) { exit 0 }",
-                                  "-BackoffH $NoProgressBackoffH).Hold) { }", "must leave the tick"),
-    "E4 the hold reads the other stamp": ("Get-EmptyPassHold -Path $emptyFile", "Get-EmptyPassHold -Path $noProgFile",
-                                          "Get-EmptyPassHold arguments"),
-    "E5 a manual pass counts": ("Test-EmptyPassShouldStamp -Manual ([bool]$Only -or [bool]$Force)",
-                                "Test-EmptyPassShouldStamp -Manual $false", "Test-EmptyPassShouldStamp arguments"),
-    "E6 no count of opened units": ("-Opened $opened", "-Opened $null", "Test-EmptyPassShouldStamp arguments"),
-    "E7 the count is not kept": ("-Before $before.Count", "-Before 0", "Test-EmptyPassShouldStamp arguments"),
-    "E8 the wait is not reset": ("if ($empty.Clear -and (Test-Path $emptyFile))", "if ($false)", "is cleared once"),
+    "P1 the kind of the end is not handed over": ("-Kind $passKind -Rc $rc", "-Kind '' -Rc $rc", "Complete-PassRecord arguments"),
+    "P2 progress is not handed over": ("-Opened $opened -Advanced $advanced -PeakGb", "-Opened $opened -Advanced 1 -PeakGb",
+                                       "Complete-PassRecord arguments"),
+    "P3 every start is manual": ("-Manual ([bool]$Only)\n", "-Manual $true\n", "Get-PassPlan arguments"),
     "W unconditional write": ("if ($noProg.Stamp) {", "if ($true) {", "directly under"),
 }
 

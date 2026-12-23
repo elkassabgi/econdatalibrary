@@ -336,8 +336,11 @@ def _sandbox_pass(tmp_path, engine, extra):
         f = repo / rel
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(body, encoding="ascii")
-    for src in (RUNNER, CADENCE, HELPER):
+    for src in (RUNNER, CADENCE, HELPER, os.path.join(ROOT, "tools", "desktop_pass_plan.ps1")):
         shutil.copy(src, repo / "tools")              # the REAL runner and its helpers, byte for byte
+    (repo / "configs").mkdir()
+    shutil.copy(os.path.join(ROOT, "configs", "desktop_passes.json"), repo / "configs")
+    extra = ["-Only", "abs", *extra]                  # a manual run after T0: no hour of the day decides
     out = tmp_path / "prio.jsonl"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AQUEDUCT_", "PYTHON"))}
     env["PRIO_OUT"] = str(out)

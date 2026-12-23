@@ -372,7 +372,7 @@ def test_the_margin_and_fallback_are_named_constants():
 def _layout(base):
     tools = base / "tools"
     tools.mkdir(parents=True)
-    for name in ("run_local_heavy.ps1", "pass_priority.ps1", "cadence_decision.ps1"):
+    for name in ("run_local_heavy.ps1", "pass_priority.ps1", "cadence_decision.ps1", "desktop_pass_plan.ps1"):
         shutil.copyfile(os.path.join(ROOT, "tools", name), tools / name)
     (tools / "_list_local_sources.py").write_text("", encoding="ascii")
     (base / "logs").mkdir()

@@ -101,16 +101,19 @@ $stampFile = Join-Path $logDir 'local_heavy.last_success'
 # D3: written only by a pushed whole-route pass that advanced nothing (Test-NoProgressShouldStamp). It never
 # moves the 20-hour clock above; it only lets the window choice below hold short windows for a while.
 $noProgFile = Join-Path $logDir 'local_heavy.last_noprogress'
-# AFTER T0 ONLY: written by a scheduled pass that advanced nothing, with the number of such passes in a row. There is no
-# cloud window to hold then, so without it such a pass would start again on the next guard tick, every 5 minutes, and ask
-# each publisher again each time. tools/guard_heartbeat.py reads it too: two in a row are a fault somebody must see.
-$emptyFile = Join-Path $logDir 'local_heavy.last_empty'
+# AFTER T0 ONLY (T0 plan B39): the small pass, turn 2 and the big pass. One record for each, logs/desktop_pass_<pass>.last.json;
+# the updater's own lists, desktop_pass_units.json; and "no pass is due before", desktop_pass.next.
+$passFile = Join-Path $repo 'configs\desktop_passes.json'
+$passUnitsFile = Join-Path $logDir 'desktop_pass_units.json'
+$passQuietFile = Join-Path $logDir 'desktop_pass.next'
 # The decisions this runner takes are pure functions in cadence_decision.ps1, tested against real PowerShell
 # (tools/test_cadence_decision.ps1). Loaded here, before the first decision that uses one.
 . (Join-Path $PSScriptRoot 'cadence_decision.ps1')
 # Enter-PassPriority / Exit-PassPriority: lower this runner's class only around the lines that start a heavy
 # child, so the child inherits it at creation (tools/pass_priority.ps1 says why that, and not the child).
 . (Join-Path $PSScriptRoot 'pass_priority.ps1')
+# After T0: which pass is due, until when, and what its end means (tools/desktop_pass_plan.ps1).
+. (Join-Path $PSScriptRoot 'desktop_pass_plan.ps1')
 
 $lockFile = Join-Path $logDir 'local_heavy.lock'
 # The pass's hard stop, for the WEDGED alarm below: "<lock pid>,<lock start ticks>,<hard stop UTC>". A SIDE
@@ -191,6 +194,9 @@ if ($IfDue) {
         # permanently, so fall through and take it over.
     }
 
+    # After T0 the last tick wrote until when no pass is due: leave without a word, 5-minute tick after tick.
+    if (Test-PassQuiet -Path $passQuietFile -SettingsPath $passFile -NowUtc ([DateTime]::UtcNow)) { exit 0 }
+
     # Ran recently enough? Stamp is written ONLY after a pass that actually executed, so an
     # abort on a busy CI does not push the next attempt 20 hours out.
     #
@@ -198,7 +204,8 @@ if ($IfDue) {
     # below, because the cadence alone decided when passes ran and it locked onto the busiest hour of the day
     # (R1037): the stamp is written at the END of a pass, so a pass clamped short re-anchors the next one.
     $script:SinceLastHours = 9999
-    if (Test-Path $stampFile) {
+    # After T0 (the launcher has written $passQuietFile) the clock of the pass records decides, and not this floor.
+    if ((Test-Path $stampFile) -and -not (Test-Path $passQuietFile)) {
         try {
             $last = [DateTime]::Parse((Get-Content $stampFile -First 1),
                                       [Globalization.CultureInfo]::InvariantCulture,
@@ -212,11 +219,6 @@ if ($IfDue) {
     # D3: how long since the last pushed pass that advanced nothing. Read only here, under -IfDue, so a manual
     # invocation is never held by it. $null (missing, unreadable or future-dated) means no back-off.
     $script:NoProgressAgeHours = Get-StampAgeHours -Path $noProgFile
-    # After T0: the last scheduled pass advanced nothing, so wait: 30 minutes, doubled with each empty pass in a row, at
-    # most $NoProgressBackoffH hours. Quiet, like the floor above: that pass said in its own log how long. A manual run
-    # is never held.
-    if ((Get-EmptyPassHold -Path $emptyFile -BackoffH $NoProgressBackoffH).Hold) { exit 0 }
-
     # THE NIGHTLY BACKUP WINDOW (owner, 2026-11-12): a pass that is due between 02:00 and 06:00 America/Chicago
     # waits and starts on the first tick from 06:00. Asked HERE, after the live-lock check above, so a tick that
     # finds a pass running has already left and a running pass is never touched; and before this runner takes
@@ -252,15 +254,80 @@ $lister = Join-Path $repo 'tools\_list_local_sources.py'
 # PINNED INTERPRETER, same value and reason as RELAUNCH_GUARD.ps1: bare "python"
 # resolves through PATH and can land on a 3.11 with no pyyaml (measured 2026-08-23),
 # or on the WindowsApps store shim.
-$pythonExe = "C:\Users\aelkassabgi\AppData\Local\Programs\Python\Python314\python.exe"
+# The path is in configs/desktop_passes.json, the one file with the paths and hours of a computer.
+try { $passSettings = Get-PassSettings -Path $passFile } catch {
+    Say ("FATAL: " + $_.Exception.Message)
+    exit 1
+}
+$pythonExe = $passSettings.python
 if (-not (Test-Path $pythonExe)) { $pythonExe = 'python' }
+
+# --- AFTER T0 (econ self-hosted, docs/ECON_SELF_HOSTING_PLAN.md): no cloud state writer exists, state.db is
+# --- local (no pull, no push), the store is the self-hosted one (AQUEDUCT_BACKEND=selfhost), and the updater
+# --- holds the single-writer lock for its whole run. Asked of core.cutover - the ONE rule, which counts an
+# --- unreadable flag as cut over - never re-derived here. An answer that is not 0 or 1 stops the pass.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    $cutOut = (& $pythonExe -c "import sys; sys.path.insert(0, r'$repo'); from core import cutover; print(int(cutover.is_cut_over()))" 2>&1 | Out-String).Trim()
+    $cutRc = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+if ($cutRc -ne 0 -or ($cutOut -ne '0' -and $cutOut -ne '1')) {
+    Say ("ABORT: cannot tell whether econ is past T0 (exit " + $cutRc + ": " + ($cutOut -replace '\s+', ' ') + ")")
+    exit 2
+}
+$selfHosted = ($cutOut -eq '1')
+if ($selfHosted) { Say "after T0: self-hosted - no CI gate, no state pull/push, store = the self-hosted one" }
+
+# --- AFTER T0: WHICH PASS (tools/desktop_pass_plan.ps1, T0 plan section (h)) ---
+$passName = ''; $passDay = ''; $passEnd = $null; $passRecs = @{}
+if ($selfHosted) {
+    foreach ($p in 'small', 'second', 'big') {
+        $passRecs[$p] = Get-PassRecord -Path (Join-Path $logDir ('desktop_pass_' + $p + '.last.json'))
+    }
+    $passPlan = Get-PassPlan -NowUtc ([DateTime]::UtcNow) -Settings $passSettings -Small $passRecs['small'] `
+                    -Second $passRecs['second'] -Big $passRecs['big'] -Manual ([bool]$Only)
+    $passName = $passPlan.Pass; $passDay = $passPlan.Day; $passEnd = $passPlan.EndUtc
+    if (-not $WhatIf) { Save-PassQuiet -Path $passQuietFile -UntilUtc ([DateTime]::UtcNow) }
+    Say ("after T0: " + $passPlan.Why)
+}
+if ($passName -eq 'none') {
+    if (-not $WhatIf) { Save-PassQuiet -Path $passQuietFile -UntilUtc $passPlan.NextUtc }
+    exit 0
+}
+$inPass = ($passName -eq 'small' -or $passName -eq 'second' -or $passName -eq 'big')
+if ($inPass -and -not $WhatIf) {
+    # THE CATALOGUE SWAP FIRST: a night whose swap is still owed is done before the first big pass of the day (at most 1 h).
+    if ($passName -eq 'big') {
+        $swapWait = Get-PassSwapWait -NowUtc ([DateTime]::UtcNow) -Day $passDay -Big $passRecs['big'] `
+                        -SwapPath (Join-Path $logDir 'catalogue_swap.last.json') `
+                        -HoldPath (Join-Path $logDir 'catalogue_swap.HOLD') -WaitPath (Join-Path $logDir 'desktop_pass_big.wait')
+        if ($swapWait.Wait) {
+            Say ("the big pass waits: " + $swapWait.Why)
+            Save-PassQuiet -Path $passQuietFile -UntilUtc ([DateTime]::UtcNow.AddMinutes(10))
+            exit 0
+        }
+    }
+    # MEMORY: another load of this computer (the hf update) keeps what it has. This pass waits, and stops nothing.
+    $passMem = Get-PassMemoryWait -FreeGb (Get-PassFreeGb) -Settings $passSettings -Pass $passName
+    Say ("memory: " + $passMem.Why)
+    if ($passMem.Wait) {
+        Say "the pass waits for memory; asked again in 15 min"
+        Save-PassQuiet -Path $passQuietFile -UntilUtc ([DateTime]::UtcNow.AddMinutes(15))
+        exit 0
+    }
+}
 # 2>&1 ON A NATIVE COMMAND UNDER $ErrorActionPreference = 'Stop' TERMINATES Windows PowerShell 5.1
 # as soon as the child writes one line to stderr (measured 2026-09-15: RemoteException), so a
 # crashing lister never reached the FATAL branch below. Relax the preference for this call only.
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 try {
-    $routed = (& $pythonExe $lister 2>&1 | Out-String).Trim()
+    if ($inPass) { $routed = (& $pythonExe $lister --pass $passName 2>&1 | Out-String).Trim() }
+    elseif ($passName -eq 'manual') { $routed = (& $pythonExe $lister --pass any 2>&1 | Out-String).Trim() }
+    else { $routed = (& $pythonExe $lister 2>&1 | Out-String).Trim() }
     $listerRc = $LASTEXITCODE
 } finally {
     $ErrorActionPreference = $prevEap
@@ -291,6 +358,15 @@ if ($Only) {
     }
     $targets = @($Only)
 }
+# A source whose unit was stopped today is left out for the rest of the day; turn 2 leaves out those of the small pass too.
+if ($inPass) {
+    $passOut = @()
+    foreach ($p in @($passName, 'small')) {
+        if ($passRecs[$p].day -eq $passDay -and ($p -eq $passName -or $passName -eq 'second')) { $passOut += @($passRecs[$p].stopped) }
+    }
+    if ($passOut.Count) { Say ("left out, stopped earlier today: " + ($passOut -join ', ')) }
+    $targets = @($targets | Where-Object { $passOut -notcontains $_ })
+}
 Say ("this run will process " + $targets.Count + " source(s): " + ($targets -join ', '))
 
 if ($WhatIf) {
@@ -298,24 +374,13 @@ if ($WhatIf) {
     exit 0
 }
 
-# --- AFTER T0 (econ self-hosted, docs/ECON_SELF_HOSTING_PLAN.md): no cloud state writer exists, state.db is
-# --- local (no pull, no push), the store is the self-hosted one (AQUEDUCT_BACKEND=selfhost), and the updater
-# --- holds the single-writer lock for its whole run. Asked of core.cutover - the ONE rule, which counts an
-# --- unreadable flag as cut over - never re-derived here. An answer that is not 0 or 1 stops the pass.
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-try {
-    $cutOut = (& $pythonExe -c "import sys; sys.path.insert(0, r'$repo'); from core import cutover; print(int(cutover.is_cut_over()))" 2>&1 | Out-String).Trim()
-    $cutRc = $LASTEXITCODE
-} finally {
-    $ErrorActionPreference = $prevEap
+if ($inPass -and $targets.Count -eq 0) {
+    Say "every source of this pass was stopped today: the pass is over for the day"
+    $passRecs[$passName].day = $passDay
+    $passRecs[$passName].done = $true
+    Save-PassRecord -Path (Join-Path $logDir ('desktop_pass_' + $passName + '.last.json')) -Record $passRecs[$passName]
+    exit 0
 }
-if ($cutRc -ne 0 -or ($cutOut -ne '0' -and $cutOut -ne '1')) {
-    Say ("ABORT: cannot tell whether econ is past T0 (exit " + $cutRc + ": " + ($cutOut -replace '\s+', ' ') + ")")
-    exit 2
-}
-$selfHosted = ($cutOut -eq '1')
-if ($selfHosted) { Say "after T0: self-hosted - no CI gate, no state pull/push, store = the self-hosted one" }
 
 # --- DO NOT RACE CI. Both writers compare-and-swap on the state ETag, so an overlap makes
 # --- one of them lose its entire run (push_state exits 2, "another writer won"). Ledger R5.
@@ -373,6 +438,12 @@ $env:PYTHONUNBUFFERED = '1'
 # 1,222 flows in CI purely because of its 35-minute budget. Raise both, loudly.
 if (-not $env:AQUEDUCT_BUDGET_MIN_OVERRIDE) { $env:AQUEDUCT_BUDGET_MIN_OVERRIDE = '360' }
 if (-not $env:AQUEDUCT_RUN_BUDGET_MIN)      { $env:AQUEDUCT_RUN_BUDGET_MIN      = '2880' }
+if ($inPass) {
+    # The small pass and turn 2 keep each source's own budget: 6 h for one source would cost the others their day (C6).
+    if ($passName -ne 'big') { $env:AQUEDUCT_BUDGET_MIN_OVERRIDE = '' }
+    # The updater stops opening units 10 min before the hard end of the pass, which the watchdog below keeps.
+    $env:AQUEDUCT_RUN_BUDGET_MIN = "$([math]::Max(1, [int][math]::Floor(($passEnd - [DateTime]::UtcNow).TotalMinutes) - 10))"
+}
 
 # THE CI CHECK ABOVE IS A CHECK AT ONE INSTANT; THE BUDGET IS 48 HOURS. Those two facts
 # together are the bug this block fixes. "CI idle - safe to proceed" is true when it is
@@ -649,6 +720,7 @@ foreach ($t in $targets) { $srcArgs += '--source'; $srcArgs += $t }
 # stop and wrote no progress (review AR-467). -Only <sid> still attempts such a source (no --scheduled), under
 # the same clamp and hard stop as this pass, so it is not a route that can finish one.
 if (-not $Only) { $srcArgs += '--scheduled'; Say 'SCHEDULED pass: registry desktop_lane: skip sources are not attempted (orchestrator prints GIANT SKIP)' }
+if ($inPass) { $srcArgs += '--desktop-pass'; $srcArgs += $passName; $srcArgs += '--pass-day'; $srcArgs += $passDay }
 if ($Force) { $srcArgs += '--force'; Say 'FORCE: cadence gate overridden (manual proof)' }
 Say ("running updater for " + $targets.Count + " source(s) ...")
 
@@ -670,6 +742,7 @@ $graceMin = 10
 # is its block-derived instant (AR-405 G2); otherwise (-SkipCiCheck, after T0) budget + grace as before.
 $hardDeadlineUtc = [DateTime]::UtcNow.AddMinutes([int]$env:AQUEDUCT_RUN_BUDGET_MIN + $graceMin)
 if ($null -ne $postHardStopUtc) { $hardDeadlineUtc = $postHardStopUtc }
+if ($inPass) { $hardDeadlineUtc = $passEnd }
 Say ("hard stop at " + $hardDeadlineUtc.ToString('yyyy-MM-dd HH:mm:ss') + "Z")
 # RECORD THE HARD STOP FOR THE WEDGED ALARM (the -IfDue tick, Test-LockWedged): bound to this lock by its pid and
 # start ticks. No ToUniversalTime here: the watchdog below compares UtcNow with this value as it is, and so does
@@ -733,6 +806,12 @@ $snapRaw = ( & $pythonExe (Join-Path $PSScriptRoot 'unit_progress_probe.py') --s
 # (R634). It is kept because it states the intent, not because it can fire.
 # (cadence_decision.ps1, which defines Read-ProbeNumber, is dot-sourced near the top.)
 $snapshotOk = ($null -ne (Read-ProbeNumber $snapRaw))
+if ($inPass) {
+    # Written BEFORE the updater starts: after a power cut this record has a start and no end, and the next tick goes on.
+    $passRec = Start-PassRecord -Before $passRecs[$passName] -Day $passDay -NowUtc ([DateTime]::UtcNow) -EndUtc $passEnd
+    $passRecFile = Join-Path $logDir ('desktop_pass_' + $passName + '.last.json')
+    try { Save-PassRecord -Path $passRecFile -Record $passRec } catch { Say ("WARNING: could not write " + $passRecFile + " (" + $_.Exception.Message + ")") }
+}
 # The updater is created while this runner is at -Priority, so it and every process it starts inherit that
 # class; the runner then returns to its own class for the watchdog loop below, which must not be starved
 # past the hard stop.
@@ -757,8 +836,24 @@ try {
     Set-Content -Path $stepFile -Encoding ascii `
         -Value ($lockText + ',' + $updaterStart.ToString('o', [Globalization.CultureInfo]::InvariantCulture))
 } catch { Say ("WARNING: could not write " + $stepFile + " (" + $_.Exception.Message + ")") }
+$passKind = ''
+$passWatch = New-PassWatch -NowUtc $updaterStart -NoStepMinutes ([double]$passSettings.stop_unit.no_step_minutes)
 while (-not $proc.HasExited) {
+    if ($inPass) {
+        # C6: a unit without a step for too long, or an updater that takes too much memory, is stopped here; the next guard
+        # tick starts a new updater for the others.
+        Update-PassWatch -Watch $passWatch -Path $updaterLog -NowUtc ([DateTime]::UtcNow)
+        Update-PassMemory -Watch $passWatch -RootPid $proc.Id -NowUtc ([DateTime]::UtcNow)
+        $passVerdict = Get-PassWatchVerdict -Watch $passWatch -NowUtc ([DateTime]::UtcNow) `
+                           -MaxGb ([double]$passSettings.memory.max_pass.$passName)
+        if ($passVerdict.Kind -ne '') {
+            $passKind = $passVerdict.Kind
+            Say ("STOPPING THE UPDATER in unit " + $passWatch.Open + ": " + $passVerdict.Why)
+            $hardDeadlineUtc = [DateTime]::MinValue
+        }
+    }
     if ([DateTime]::UtcNow -gt $hardDeadlineUtc) {
+        if ($passKind -eq '') { $passKind = 'end' }
         Say ("HARD STOP: the updater passed its " + $env:AQUEDUCT_RUN_BUDGET_MIN +
              "-min budget and its overrun allowance and is still running. Terminating so " +
              "push-state happens BEFORE the CI window (R448). Data is safe - stores are " +
@@ -913,9 +1008,9 @@ if ($decision.Stamp) {
     Set-Content -Path $stampFile -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding ascii
     Say ("cadence stamped - state committed (" + $decision.Why + ")")
 } else {
-    # After T0 the next start depends on the empty-pass wait: the empty-pass line below says it, so say it once.
+    # After T0 the next start depends on the record of the pass: the line below says it, so say it once.
     if ($selfHosted) {
-        Say ("cadence NOT stamped: " + $decision.Why + ". The empty-pass line below says when the next pass may start")
+        Say ("cadence NOT stamped: " + $decision.Why + ". The pass line below says when the next pass may start")
     } else {
         Say ("cadence NOT stamped: " + $decision.Why + " - this pass is due again on the next guard tick")
     }
@@ -932,30 +1027,17 @@ if ($noProg.Stamp) {
 } else {
     Say ("no-progress stamp not written: " + $noProg.Why)
 }
-if ($selfHosted) {
+if ($inPass) {
+    # what the updater wrote after the last look of the watchdog
+    do { $passAt = $passWatch.Offset; Update-PassWatch -Watch $passWatch -Path $updaterLog -NowUtc ([DateTime]::UtcNow) } while ($passWatch.Offset -gt $passAt)
     $opened = Get-OpenedUnitCount -Path $updaterLog
-    $before = Get-EmptyPassRecord -Path $emptyFile
-    $empty = Test-EmptyPassShouldStamp -Manual ([bool]$Only -or [bool]$Force) -Advanced $advanced -Opened $opened `
-                 -Rc $rc -Before $before.Count
-    if ($empty.Stamp) {
-        $waitH = Get-EmptyPassWaitHours -Count $empty.Count -Kind $empty.Kind -MaxHours $NoProgressBackoffH
-        try {
-            Set-Content -Path $emptyFile -Encoding ascii -ErrorAction Stop `
-                -Value @((Get-Date).ToUniversalTime().ToString('o'), $empty.Count, $empty.Kind)
-            Say ("empty-pass stamp written (" + $empty.Why + "; empty passes in a row: " + $empty.Count +
-                 "): the next scheduled pass waits " + $waitH + " h; a manual run does not wait")
-        } catch {
-            Say ("WARNING: could not write " + $emptyFile + " (" + $_.Exception.Message + "); a pass is due again on " +
-                 "the next guard tick")
-        }
-    } else {
-        if ($empty.Clear -and (Test-Path $emptyFile)) { Remove-Item $emptyFile -ErrorAction SilentlyContinue }
-        if ($decision.Stamp) { Say ("empty-pass stamp not written: " + $empty.Why) }
-        else {
-            Say ("empty-pass stamp not written: " + $empty.Why + ". A scheduled pass is due on the next guard tick, " +
-                 "or after the wait of an earlier empty pass")
-        }
-    }
+    $passUnits = Get-PassUnits -Path $passUnitsFile -Day $passDay -Pass $passName
+    $passRec = Complete-PassRecord -Record $passRec -Units $passUnits -Settings $passSettings -Kind $passKind -Rc $rc `
+                   -OpenSource $passWatch.Open -Opened $opened -Advanced $advanced -PeakGb $passWatch.PeakGb -NowUtc ([DateTime]::UtcNow)
+    try { Save-PassRecord -Path $passRecFile -Record $passRec } catch { Say ("WARNING: could not write " + $passRecFile + " (" + $_.Exception.Message + ")") }
+    Say ("the " + $passName + " pass of " + $passDay + ": " + $passRec.why + "; done for the day: " + $passRec.done + "; good: " + $passRec.good +
+         "; units opened " + $opened + ", advanced " + $advanced + ", peak memory " + $passWatch.PeakGb + " GB; not reached: " +
+         (@($passRec.not_reached) -join ', '))
 }
 if (Test-Path $progressSnap) { Remove-Item $progressSnap -ErrorAction SilentlyContinue }
 Release-LocalHeavyLock

@@ -98,30 +98,6 @@ Check 'HARD STOP rc 124, advanced 0 -> no stamp'       (NoProg 0 $false $true  $
 Check 'manual -Only/-Force, advanced 0 -> no stamp'    (NoProg 0 $false $false $true  $true 0)     'False'
 Check 'no state pull (after T0), advanced 0 -> no stamp' (NoProg 0 $false $false $false $false 0) 'False'
 
-# AFTER T0 (P7): which passes make the next scheduled pass wait. Everything that showed no progress, except a manual pass.
-function Empty($manual, $adv) { (Test-EmptyPassShouldStamp -Manual $manual -Advanced $adv -Opened 5 -Rc 0 -Before 0).Stamp }
-function EmptyFull($adv, $opened, $rc, $before) {
-    $r = Test-EmptyPassShouldStamp -Manual $false -Advanced $adv -Opened $opened -Rc $rc -Before $before
-    return ('' + $r.Stamp + ' ' + $r.Clear + ' ' + $r.Count + ' ' + $r.Kind)
-}
-Check 'empty pass: the first'                          (EmptyFull 0 5 0 0)        'True False 1 empty'
-Check 'empty pass: the third'                          (EmptyFull 0 5 1 2)        'True False 3 empty'
-Check 'empty pass: a hard stop counts'                 (EmptyFull 0 1 124 0)      'True False 1 empty'
-Check 'empty pass: progress sets the count to zero'    (EmptyFull 4 5 1 3)        'False True 0 empty'
-Check 'no unit opened, exit 1 (lock held) -> nothing'  (EmptyFull 0 0 1 2)        'False False 2 empty'
-Check 'no unit opened, probe unknown, crash -> nothing' (EmptyFull $null 0 3 0)   'False False 0 empty'
-Check 'no unit opened, exit 0 -> nothing was due'      (EmptyFull 0 0 0 2)        'True False 2 idle'
-Check 'log unreadable -> counts as an empty pass'      (EmptyFull 0 $null 1 1)    'True False 2 empty'
-foreach ($c in @(@(0, 0.5), @(1, 0.5), @(2, 1), @(3, 2), @(4, 4), @(5, 8), @(6, 8), @(900, 8))) {
-    Check ('the wait after ' + $c[0] + ' empty passes') (Get-EmptyPassWaitHours -Count $c[0] -Kind 'empty' -MaxHours 8) ([string]$c[1])
-}
-Check 'the wait when nothing was due'                  (Get-EmptyPassWaitHours -Count 5 -Kind 'idle' -MaxHours 8) '0.5'
-Check 'after T0: advanced 0 -> wait'              (Empty $false 0)     'True'
-Check 'after T0: advanced unknown -> wait'        (Empty $false $null) 'True'
-Check 'after T0: advanced 3 -> no wait'           (Empty $false 3)     'False'
-Check 'after T0: manual, advanced 0 -> no wait'   (Empty $true 0)      'False'
-Check 'after T0: manual, unknown -> no wait'      (Empty $true $null)  'False'
-
 # The step lines of the updater log (Test-LockWedged reads their age through local_heavy.step).
 $openL = '[orchestrator] >>> bea/nipa (strategy=full, cadence=daily)'
 $doneL = '[orchestrator] <<< bea/nipa took 24,480s'
@@ -139,27 +115,16 @@ try {
                              [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
     $f = Join-Path $tmpDir 'local_heavy.last_noprogress'
     Check 'missing stamp file -> no age'   ($null -eq (Get-StampAgeHours -Path $f -Now $now)) 'True'
-    $e = Join-Path $tmpDir 'local_heavy.last_empty'
-    Check 'after T0: no empty-pass stamp -> start'     (Get-EmptyPassHold -Path $e -BackoffH 8 -Now $now).Hold 'False'
-    Check 'no stamp -> no empty pass' (Get-EmptyPassRecord -Path $e).Count '0'
-    foreach ($c in @(@(0, 5, 'empty', 'True'), @(7.9, 5, 'empty', 'True'), @(8, 5, 'empty', 'False'), @(30, 9, 'empty', 'False'),
-                     @(-1, 5, 'empty', 'False'), @(0.4, 1, 'empty', 'True'), @(0.6, 1, 'empty', 'False'),
-                     @(0.9, 2, 'empty', 'True'), @(1.1, 2, 'empty', 'False'), @(0.4, 5, 'idle', 'True'),
-                     @(0.6, 5, 'idle', 'False'))) {
-        Set-Content -Path $e -Value @($now.AddHours(-$c[0]).ToString('o'), $c[1], $c[2]) -Encoding ascii
-        Check ('after T0: pass ' + $c[1] + ' (' + $c[2] + ') ' + $c[0] + ' h ago -> hold ' + $c[3]) `
-              (Get-EmptyPassHold -Path $e -BackoffH 8 -Now $now).Hold $c[3]
-    }
-    Set-Content -Path $e -Value $now.ToString('o') -Encoding ascii
-    Check 'a stamp of the first form is one empty pass' (Get-EmptyPassRecord -Path $e).Count '1'
     $u = Join-Path $tmpDir 'updater.log'
     Check 'no updater log -> opened unknown'           ($null -eq (Get-OpenedUnitCount -Path $u)) 'True'
     Set-Content -Path $u -Value @('refused: another process holds the catalogue writer lock') -Encoding ascii
     Check 'one line, no unit'                          (Get-OpenedUnitCount -Path $u) '0'
     Set-Content -Path $u -Value @($openL, 'x', $doneL, ('note ' + $openL), $openL) -Encoding ascii
     Check 'two units opened'                           (Get-OpenedUnitCount -Path $u) '2'
-    Set-Content -Path $e -Value 'garbage' -Encoding ascii
-    Check 'after T0: unreadable stamp -> start'        (Get-EmptyPassHold -Path $e -BackoffH 8 -Now $now).Hold 'False'
+    Set-Content -Path $u -Value @($openL, '[orchestrator] >>> bea/nipa (csv retry drain)', $doneL) -Encoding ascii
+    Check 'L2: the csv retry drain opens no unit'      (Get-OpenedUnitCount -Path $u) '1'
+    Set-Content -Path $u -Value @('[orchestrator] >>> bea/nipa (csv retry drain)') -Encoding ascii
+    Check 'L2: only a drain -> no unit'                (Get-OpenedUnitCount -Path $u) '0'
     Set-Content -Path $f -Value $now.AddHours(-2).ToString('o') -Encoding ascii
     Check 'stamp written 2 h ago -> 2 h'   ([math]::Round((Get-StampAgeHours -Path $f -Now $now), 6)) '2'
     Set-Content -Path $f -Value $now.AddHours(-9).ToString('o') -Encoding ascii
