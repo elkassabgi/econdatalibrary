@@ -15,7 +15,8 @@
 // `metadata` whole must keep the key.
 //
 // WHAT A MARKED ID GETS: 404 {"error":"no_published_values"} on .csv, before the stored object is read, and an entry
-// in `econdl:unresolved` of a bundle that names it. Its metadata.json and its catalogue row stay: the series exists.
+// in `econdl:unresolved` of a bundle that names it. Its metadata.json and its catalogue row stay, because the series
+// exists; metadata.json then has the sentence in `no_published_values`, and null for the dates and csv_url.
 // ---------------------------------------------------------------------------
 
 import type { SeriesRow } from "./types.ts";

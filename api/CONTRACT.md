@@ -47,8 +47,9 @@ Query params:
 Status contract: **200** with ≥1 row; **404** `{"error":"not_found",...}` if the id is not in the catalog;
 **404** `{"error":"no_published_values","series_id":...,"detail":...}` if the publisher shows no number for any
 period of the series (`"BEA withholds all values of this series"` or `"BEA shows no number for this series"`; a
-retry changes nothing, `metadata.json` still answers 200, and a bundle that names the id lists it under
-`econdl:unresolved` with a reason starting `no_published_values:`);
+retry changes nothing; `metadata.json` still answers 200, with that sentence in `no_published_values` and `null` for
+`start_date`, `end_date` and `csv_url`; a bundle that names the id lists it under `econdl:unresolved` with a reason
+starting `no_published_values:`);
 **501** `{"error":"not_migrated","source":"<src>","detail":...}` if the source has no
 resolver yet (loud, actionable); **502** `{"error":"resolver_empty",...}` if the id
 resolves to a file but zero rows (refuse to emit an empty series silently); **502**

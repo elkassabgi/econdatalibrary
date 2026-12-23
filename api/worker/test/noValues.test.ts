@@ -55,8 +55,8 @@ test("a marked id: 404 before the object is read; its neighbours are served", { 
       INSERT INTO license VALUES ('pd', 'Public domain', 1, 1, 0, 0, NULL);
       CREATE TABLE unit_state (source_id TEXT, unit_id TEXT, last_success_utc TEXT, status TEXT, last_obs_date TEXT)`);
     for (const [id, metadata] of ROWS) {
-      await env.CATALOG.prepare("INSERT INTO series (series_id, source_id, title, license_id, last_updated, metadata) " +
-        "VALUES (?, 'bea', 't', 'pd', '2026-01-01', ?)").bind(id, metadata).run();
+      await env.CATALOG.prepare("INSERT INTO series (series_id, source_id, title, license_id, start_date, end_date, last_updated, metadata) " +
+        "VALUES (?, 'bea', 't', 'pd', '2001-12-31', '2020-12-31', '2026-01-01', ?)").bind(id, metadata).run();
     }
   });
   const w = await start(ORIGIN_CONFIG, { ORIGIN_SECRET: "no-values-test",
@@ -82,7 +82,10 @@ test("a marked id: 404 before the object is read; its neighbours are served", { 
     }
     const m = await w.fetch(`/v1/series/${encodeURIComponent(id)}.metadata.json`, secret);
     assert.equal(m.status, 200, "the series itself stays");
-    assert.ok(!(await m.text()).includes("no_values\":\""), "the mark is not a field of the answer");
+    const meta = await m.json() as Record<string, unknown>;
+    assert.equal(meta.no_published_values, detail ?? undefined, "said there too, and the field is absent for the others");
+    assert.deepEqual([meta.start_date, meta.end_date, meta.csv_url], detail !== null ? [null, null, null]
+      : ["2001-12-31", "2020-12-31", `/v1/series/${encodeURIComponent(id)}.csv`]);
   }
   const unknown = await w.fetch("/v1/series/bea%3AT1%3A99.csv", secret);
   assert.equal(((await unknown.json()) as { error: string }).error, "not_found", "an unknown id keeps its own code");
