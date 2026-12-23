@@ -41,7 +41,7 @@ class Stub {
         bool stops = how == "hang" || how == "crash", held = how == "held";
         var tried = held ? src.Take(1).ToList() : stops ? src.TakeWhile(s => s != "bb").Concat(new[] { "bb" }).ToList() : src;
         if (k > 0) File.WriteAllText(Path.Combine("logs", "desktop_pass_units.json"), "{\"since\":\"" + a[d + 1] + "\",\"daily\":[\"aa\"],\"days\":{\"" + a[d + 1] +
-            "\":{\"" + a[k + 1] + "\":{\"due\":" + Q(src) + ",\"attempted\":" + Q(tried) + ",\"complete\":" + (stops ? "false" : "true") + ",\"held\":" + (held ? "true" : "false") + "}}}}");
+            "\":{\"" + a[k + 1] + "\":{\"due\":" + Q(src) + ",\"attempted\":" + Q(tried) + ",\"complete\":" + (stops ? "false" : "true") + ",\"held\":" + (held ? "true" : "false") + ",\"written\":\"" + DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") + "\"}}}}");
         foreach (string s in tried) {
             Console.WriteLine("[orchestrator] >>> " + s + "/_all (strategy=full, cadence=daily)"); Console.Out.Flush();
             if (s == "bb" && how == "hang") Thread.Sleep(600000);
@@ -166,11 +166,17 @@ if (-not $Case -or $Case -eq 'turn2') {
     Check 'turn 2 goes first, without a stopped source' ($upd[0] -match 'updater.run --source aa --scheduled --desktop-pass second ') 'True'
     Invoke-Launcher $r 'ok' '1' @()
     Check 'then the big pass goes on'                   (($upd[0] -match '--desktop-pass big ') -and (Rec $r 'big').starts -eq 2) 'True'
+}
+if (-not $Case -or $Case -eq 'held') {
     $r = New-Place 'held' 15
     [IO.File]::WriteAllText((Join-Path $r 'logs\catalogue_swap.HOLD'), 'x')
     [IO.File]::WriteAllText((Join-Path $r 'logs\desktop_pass_small.last.json'), ('{"day":"' + $day + '","done":true}'))
     Invoke-Launcher $r 'held' '1' @()
     Check 'a held big pass is not done'                 (Say-Rec (Rec $r 'big')) ($day + ' done=False end=clock good=True stopped= starts=1')
+    # Q1: the next big process dies before it writes its lists
+    Start-Sleep -Seconds 2
+    Invoke-Launcher $r 'refused' '0' @()
+    Check 'Q1: a big pass that dies at its start waits'  ((Say-Rec (Rec $r 'big')) + ' ' + ($null -ne (Rec $r 'big').not_before)) ($day + ' done=False end=failed good=False stopped= starts=2 True')
     $r = New-Place 'late' 15
     [IO.File]::WriteAllText((Join-Path $r 'logs\catalogue_swap.HOLD'), 'x')
     Invoke-Launcher $r 'ok' '1' @()

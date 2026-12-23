@@ -1031,7 +1031,7 @@ if ($inPass) {
     # what the updater wrote after the last look of the watchdog
     do { $passAt = $passWatch.Offset; Update-PassWatch -Watch $passWatch -Path $updaterLog -NowUtc ([DateTime]::UtcNow) } while ($passWatch.Offset -gt $passAt)
     $opened = Get-OpenedUnitCount -Path $updaterLog
-    $passUnits = Get-PassUnits -Path $passUnitsFile -Day $passDay -Pass $passName
+    $passUnits = Get-PassUnits -Path $passUnitsFile -Day $passDay -Pass $passName -SinceUtc $passRec.started
     $passRec = Complete-PassRecord -Record $passRec -Units $passUnits -Settings $passSettings -Kind $passKind -Rc $rc `
                    -OpenSource $passWatch.Open -Opened $opened -Advanced $advanced -PeakGb $passWatch.PeakGb -NowUtc ([DateTime]::UtcNow)
     try { Save-PassRecord -Path $passRecFile -Record $passRec } catch { Say ("WARNING: could not write " + $passRecFile + " (" + $_.Exception.Message + ")") }

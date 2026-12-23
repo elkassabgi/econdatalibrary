@@ -43,6 +43,8 @@ const M = [
   ['the wait does not grow', '0.5 * [math]::Pow(2, [math]::Min([int]$r.empty, 4) - 1)', '0.5'],
   ['a cut is not seen', '{ $r.cuts = [int]$Before.cuts + 1 }', '{ }'],
   ['the daily sources left over are lost', "@($j.daily) -contains $_", '$false'],
+  ['Q1 the lists of an earlier process count', '$null -ne $since -and $wrote -ge $since)', '$null -ne $since)'],
+  ['Q1 the lists of this process do not count', '$wrote -ge $since)', '$wrote -gt $since)'],
   ['the quiet file holds for ever', '$NowUtc -ge $until -or', '$false -or'],
   ['swap: HOLD is not read', 'if (Test-Path $HoldPath) { return $o }', ''],
   ['swap: an older night counts', '$j.done -eq $true -and [string]', '$j.done -eq $true -or [string]'],

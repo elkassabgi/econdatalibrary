@@ -170,7 +170,7 @@ def step_limit_min(worst_s: "float | None", measured_here: bool, settings: dict)
 
 # ---- what the passes did: logs/desktop_pass_units.json ---------------------------------------------------------------
 # {"since": day, "daily": [ids], "days": {day: {pass: {"due", "attempted", "ended", "finished", "refused": [ids],
-#  "complete": bool, "held": bool}}}}. Written by the updater only (it holds the writer lock), read by the launcher, the
+#  "complete": bool, "held": bool, "written": UTC time of the last write}}}}. Written by the updater only (it holds the writer lock), read by the launcher, the
 # order of the next day and the heartbeat. attempted = the unit was opened; ended = the orchestrator got a result, good or
 # bad; finished = ok or no_change; refused = the start gate said that the time left is too short.
 
@@ -249,6 +249,8 @@ class PassBook:
         self.save()
 
     def save(self) -> None:
+        # the launcher believes complete and held only when they were written after it started this process
+        self.rec["written"] = dt.datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         tmp = f"{self.path}.{os.getpid()}.tmp"
         try:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)

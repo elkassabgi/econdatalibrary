@@ -241,6 +241,7 @@ def test_the_small_pass_daily_first_and_its_book(tmp_path, monkeypatch, capsys, 
         assert re.search(rf"STEP LIMIT {sid}/_all \d+\n.*>>> {sid}/_all", out), sid
     rec = json.loads(units_file.read_text())["days"]["2026-12-28"]["small"]
     assert sorted(rec["due"]) == sorted(rec["finished"]) == sorted(order) and rec["complete"] and not rec["held"]
+    assert P.parse_utc(rec["written"]) is not None, "the launcher compares it with the start of the process (review Q1)"
 
 
 def test_a_new_process_of_the_same_day_does_not_repeat(tmp_path, monkeypatch, capsys, units_file):

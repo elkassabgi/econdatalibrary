@@ -122,10 +122,19 @@ Check 'half a record is no record: the pass is due' (Plan "$d 06:00" (Get-PassRe
 
 # --- the units file
 $u = Join-Path $tmp 'u.json'
-[System.IO.File]::WriteAllText($u, '{"daily":["boc","ecb"],"days":{"2026-12-23":{"small":{"due":["boc","ecb","abs"],"attempted":["ecb"],"complete":true,"held":false}}}}')
-$x = Get-PassUnits -Path $u -Day $d -Pass 'small'
+[System.IO.File]::WriteAllText($u, '{"daily":["boc","ecb"],"days":{"2026-12-23":{"small":{"due":["boc","ecb","abs"],"attempted":["ecb"],"complete":true,"held":false,"written":"2026-12-23T18:00:00Z"}}}}')
+$x = Get-PassUnits -Path $u -Day $d -Pass 'small' -SinceUtc '2026-12-23T18:00:00Z'
 Check 'due, later, not reached' ("" + $x.Complete + ' ' + $x.Due + ' ' + ($x.Later -join ',') + ' ' + ($x.NotReached -join ',')) 'True 3 boc abs'
 Check 'another day: not known, not complete' ("" + (Get-PassUnits -Path $u -Day '2026-12-22' -Pass 'small').Complete + (Get-PassUnits -Path $u -Day '2026-12-22' -Pass 'small').Known) 'FalseFalse'
+
+# Q1: after turn 2 a new big process dies before it writes its lists; the file still says "complete, held" of the one before
+[System.IO.File]::WriteAllText($u, '{"daily":[],"days":{"2026-12-23":{"big":{"due":["x","y"],"attempted":["x"],"complete":true,"held":true,"written":"2026-12-23T23:55:00Z"}}}}')
+$x = Get-PassUnits -Path $u -Day $d -Pass 'big' -SinceUtc '2026-12-23T23:00:00Z'
+Check 'units of this process count' ("" + $x.Complete + $x.Held) 'TrueTrue'
+$x = Get-PassUnits -Path $u -Day $d -Pass 'big' -SinceUtc '2026-12-24T00:30:00Z'
+Check 'units of the process before do not; its lists stay' ("" + $x.Complete + $x.Held + ' ' + ($x.NotReached -join ',')) 'FalseFalse y'
+Check 'a big pass that dies at its start after turn 2 waits, with the reason (Q1)' (Say-End (End-Of $x '' 1 '' 0 0)) 'False failed False 0 [] 2026-12-23T15:30:00Z'
+Check 'no start time: nothing is believed' ("" + (Get-PassUnits -Path $u -Day $d -Pass 'big').Complete) 'False'
 
 # --- the watch over the updater's log
 $log = Join-Path $tmp 'up.log'

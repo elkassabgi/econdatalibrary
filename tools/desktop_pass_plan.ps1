@@ -426,16 +426,23 @@ function Get-PassUnits {
       What the updater wrote about this pass (updater/pass_plan.py, logs/desktop_pass_units.json): Known; Complete (it
       went through its whole list); Held (it opened no more units because of turn 2); Due; NotReached; Later (small pass
       only: the daily sources that it did not reach. Turn 2 takes them, so they are not in NotReached).
+
+      ONLY OF THIS PROCESS. The file is written by each updater process of the pass at its start and at each step. When its
+      time is before $SinceUtc, the start of this updater, the present one ended before it wrote its lists: Complete and
+      Held are then those of the process before it, and say nothing about this one.
     #>
-    param([string] $Path, [string] $Day, [string] $Pass)
+    param([string] $Path, [string] $Day, [string] $Pass, [AllowNull()][object] $SinceUtc)
     $o = [pscustomobject]@{ Known = $false; Complete = $false; Held = $false; Due = 0; NotReached = @(); Later = @() }
     try { $j = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json } catch { return $o }
     if ($null -eq $j.days -or $null -eq $j.days.$Day) { return $o }
     $p = $j.days.$Day.$Pass
     if ($null -eq $p) { return $o }
     $o.Known = $true
-    $o.Complete = ($p.complete -eq $true)
-    $o.Held = ($p.held -eq $true)
+    $wrote = ConvertTo-PassUtc $p.written
+    $since = ConvertTo-PassUtc $SinceUtc
+    $mine = ($null -ne $wrote -and $null -ne $since -and $wrote -ge $since)
+    $o.Complete = ($mine -and $p.complete -eq $true)
+    $o.Held = ($mine -and $p.held -eq $true)
     $due = @($p.due | Where-Object { $_ })
     $tried = @($p.attempted | Where-Object { $_ })
     $o.Due = $due.Count
