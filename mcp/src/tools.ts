@@ -173,9 +173,10 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     }
     if (!r.ok) return relayError(r, "search_econ_series", r.status >= 500 ? narrower : "");
     const d = await jsonCapped<{ total?: number; total_is_lower_bound?: boolean; results?: Array<Record<string, any>> }>(r);
-    if (!d) return fail("search_econ_series: the answer could not be read. Ask for fewer results.");
+    // without a list of results nothing is known: that must not read as "no series"
+    if (!Array.isArray(d?.results)) return fail("search_econ_series: the answer could not be read. Ask for fewer results.");
     const today = todayUtc();
-    const list = d.results ?? [];
+    const list = d.results;
     let future = false;
     const lines = list.map((x) => {
       const what = [x.frequency, x.geography, x.unit].filter(Boolean).join(", ");
