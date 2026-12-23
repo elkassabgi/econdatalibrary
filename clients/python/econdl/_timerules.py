@@ -3,10 +3,10 @@
 A period is ``declared`` only when BOTH facts are known for the series:
 
 1. where in the period ``obs_date`` sits (``DECLARED``), and
-2. the frequency, stated by the publisher in the key (``KEY_FREQUENCY``, ``ID_FREQUENCY``) or true for the whole
-   data set (``SOURCE_FREQUENCY``).
+2. the frequency, stated by the publisher in the key (``KEY_FREQUENCY``, ``ID_FREQUENCY``, ``SERIES_FREQUENCY``) or
+   true for the whole data set (``SOURCE_FREQUENCY``).
 
-A source for which only the first fact is known (oecd, insee_bdm, bls) gives ``inferred`` periods, because the
+A source for which only the first fact is known (insee_bdm, bls) gives ``inferred`` periods, because the
 frequency is then read from the gaps between the dates.
 
 Families (the first fact)
@@ -78,6 +78,22 @@ KEY_FREQUENCY: dict[str, object] = {
 }
 # The rows of ilostat do not state it, but the id of the indicator does: CPI_NCYR_COI_RT_M.
 ID_FREQUENCY = frozenset(["ilostat"])
+# The rows and the catalogue id do not state it, but the publisher's own key does: OECD's key of the first group starts
+# with "Q.", and the third part of the others is "M" (_OECD_TEMPLATES in _resolve.py). Matched on the whole id: an id
+# that is not here has no stated frequency.
+SERIES_FREQUENCY: dict[str, dict[str, str]] = {
+    "oecd": {
+        "Q": """
+            GDP_GROWTH_QOQ:AUS GDP_GROWTH_QOQ:CAN GDP_GROWTH_QOQ:CHE GDP_GROWTH_QOQ:DEU GDP_GROWTH_QOQ:ESP
+            GDP_GROWTH_QOQ:FRA GDP_GROWTH_QOQ:GBR GDP_GROWTH_QOQ:ITA GDP_GROWTH_QOQ:JPN GDP_GROWTH_QOQ:KOR
+            GDP_GROWTH_QOQ:MEX GDP_GROWTH_QOQ:NLD GDP_GROWTH_QOQ:OECD GDP_GROWTH_QOQ:SWE GDP_GROWTH_QOQ:USA
+            GDP_GROWTH_YOY:AUS GDP_GROWTH_YOY:CAN GDP_GROWTH_YOY:DEU GDP_GROWTH_YOY:ESP GDP_GROWTH_YOY:FRA
+            GDP_GROWTH_YOY:GBR GDP_GROWTH_YOY:ITA GDP_GROWTH_YOY:JPN GDP_GROWTH_YOY:KOR GDP_GROWTH_YOY:OECD
+            GDP_GROWTH_YOY:USA
+        """,
+        "M": "CPI_YOY:GBR CPI_YOY:USA",
+    },
+}
 
 # The whole data set has one frequency: the name of the UNCTAD report says it, and the loaders of fao_* and unesco_*
 # read a year and nothing else.

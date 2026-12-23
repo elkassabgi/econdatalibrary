@@ -334,15 +334,26 @@ def test_nothing_changes_for_a_caller_who_does_not_ask():
 
 def test_the_rule_table_is_consistent():
     assert sum(len(n.split()) for n in rules_py._FAMILIES.values()) == len(rules_py.DECLARED)
-    frequency = set(rules_py.KEY_FREQUENCY) | set(rules_py.SOURCE_FREQUENCY) | set(rules_py.ID_FREQUENCY)
+    frequency = (set(rules_py.KEY_FREQUENCY) | set(rules_py.SOURCE_FREQUENCY) | set(rules_py.ID_FREQUENCY)
+                 | set(rules_py.SERIES_FREQUENCY))
     assert frequency <= set(rules_py.DECLARED)
     # Only these known loaders have no stated frequency. Their periods stay "inferred".
     shared = {s for s, f in rules_py.DECLARED.items() if f == rules_py.SHARED_YEAR_END}
-    assert set(rules_py.DECLARED) - frequency - shared == {"oecd", "insee_bdm", "bls"}
+    assert set(rules_py.DECLARED) - frequency - shared == {"insee_bdm", "bls"}
     imf = {s for s in rules_py.DECLARED if s.startswith("imf_") and s.endswith("_direct")}
     assert imf and imf <= set(rules_py.OTHER_YEARS)
     assert set(rules_py.OTHER_YEARS) | rules_py.PERIOD_NOT_STATED <= set(rules_py.DECLARED)
     assert not rules_py.PERIOD_NOT_STATED & frequency
+
+
+def test_the_listed_frequency_is_the_one_in_the_key_of_the_oecd():
+    from econdl._resolve import _OECD_TEMPLATES
+    listed = {i: code for code, ids in rules_py.SERIES_FREQUENCY["oecd"].items() for i in ids.split()}
+    assert len(listed) == sum(len(ids.split()) for ids in rules_py.SERIES_FREQUENCY["oecd"].values()) == 28
+    for series, code in listed.items():
+        indicator, area = series.split(":")
+        parts = _OECD_TEMPLATES[indicator][1].format(geo=area).split(".")
+        assert [p for p in parts if p in ("A", "S", "Q", "M")] == [code], series
 
 
 def test_the_clients_read_the_list_of_wrong_tables_and_no_copy_of_it():
@@ -387,6 +398,10 @@ def test_the_r_client_has_the_same_rule_table():
         freq.update(dict.fromkeys(re.findall(r'"(\w+)"', names), word))
     assert freq == rules_py.SOURCE_FREQUENCY
     assert rules_py.ID_FREQUENCY == {re.search(r'\.EDL_ID_FREQUENCY <- "(\w+)"', r).group(1)}
+
+    series = {s: {c: v.split() for c, v in re.findall(r'(\w) = "([^"]*)"', body)}
+              for s, body in re.findall(r'(\w+) = c\((.*?)\)', block(".EDL_SERIES_FREQUENCY"), re.S)}
+    assert series == {s: {c: v.split() for c, v in d.items()} for s, d in rules_py.SERIES_FREQUENCY.items()}
 
     def names(name):
         return re.findall(r'"(\w+)"', block(name, ")\n"))

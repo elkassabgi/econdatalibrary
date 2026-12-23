@@ -142,3 +142,9 @@ cbs repaired table, rule of the user for the table	cbs_nl	Geslacht=1:c	cbs_nl:70
 cbs running year in a repaired table	cbs_nl	Geslacht=1:period_span=year-to-date:c	cbs_nl:85430NED@2026-12-23b			2026-07-31	-	-	-	no_valid_period_several_years_or_part_of_a_year	-	-	0
 cbs three years, dated on the last day	cbs_nl	Geslacht=1:period_span=3y-ending:c	cbs_nl:37763@2026-12-23b			1994-12-31/3y	-	-	-	no_valid_period_several_years_or_part_of_a_year	-	-	0
 cbs repaired table with a survey round between years	cbs_nl	Geslacht=1:c	cbs_nl:82291NED@2026-12-23b			2018-03-31 2020-12-31/3y	-	-	-	irregular	-	-	0
+oecd quarters, the id is in the list	oecd	oecd:GDP_GROWTH_QOQ:DEU				2020-01-01/4q	quarterly	start	declared	-	2020-01-01	2020-12-31	4
+oecd, one quarter is enough	-	oecd:GDP_GROWTH_YOY:OECD				2020-04-01	quarterly	start	declared	-	2020-04-01	2020-06-30	1
+oecd months, the row has the key of the OECD	oecd	USA.M.N.CPI.PA._T.N.GY	oecd:CPI_YOY:USA			2020-01-01/3m	monthly	start	declared	-	2020-01-01	2020-03-31	3
+oecd, an area that is not in the list	oecd	oecd:GDP_GROWTH_YOY:CHE				2020-01-01/4q	quarterly	start	inferred	-	2020-01-01	2020-12-31	4
+oecd, longer than an id in the list	oecd	oecd:CPI_YOY:USAX				2020-01-01	-	-	-	too_few_dates	-	-	0
+oecd quarters and one 31 December	oecd	oecd:GDP_GROWTH_QOQ:DEU				2020-01-01/4q 2020-12-31	-	-	-	date_does_not_fit_the_declared_rule	-	-	0

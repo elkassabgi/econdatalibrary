@@ -39,6 +39,20 @@
 .EDL_KEY_FREQUENCY[.edl_rest] <- "2"
 # The rows of ilostat do not state it, but the id of the indicator does: CPI_NCYR_COI_RT_M.
 .EDL_ID_FREQUENCY <- "ilostat"
+# The rows and the catalogue id do not state it, but the publisher's own key does. Matched on the whole id: an id that
+# is not here has no stated frequency.
+.EDL_SERIES_FREQUENCY <- list(
+  oecd = c(
+    Q = "
+      GDP_GROWTH_QOQ:AUS GDP_GROWTH_QOQ:CAN GDP_GROWTH_QOQ:CHE GDP_GROWTH_QOQ:DEU GDP_GROWTH_QOQ:ESP
+      GDP_GROWTH_QOQ:FRA GDP_GROWTH_QOQ:GBR GDP_GROWTH_QOQ:ITA GDP_GROWTH_QOQ:JPN GDP_GROWTH_QOQ:KOR
+      GDP_GROWTH_QOQ:MEX GDP_GROWTH_QOQ:NLD GDP_GROWTH_QOQ:OECD GDP_GROWTH_QOQ:SWE GDP_GROWTH_QOQ:USA
+      GDP_GROWTH_YOY:AUS GDP_GROWTH_YOY:CAN GDP_GROWTH_YOY:DEU GDP_GROWTH_YOY:ESP GDP_GROWTH_YOY:FRA
+      GDP_GROWTH_YOY:GBR GDP_GROWTH_YOY:ITA GDP_GROWTH_YOY:JPN GDP_GROWTH_YOY:KOR GDP_GROWTH_YOY:OECD
+      GDP_GROWTH_YOY:USA",
+    M = "CPI_YOY:GBR CPI_YOY:USA")
+)
+.EDL_SERIES_FREQUENCY <- lapply(.EDL_SERIES_FREQUENCY, function(x) strsplit(trimws(x), "[[:space:]]+"))
 # The whole data set has one frequency.
 .edl_rest <- setdiff(grep("^(unctad|fao|unesco)_", unlist(.EDL_FAMILY), value = TRUE), c("fao_et", "fao_pp"))
 .EDL_SOURCE_FREQUENCY <- stats::setNames(rep("annual", length(.edl_rest)), .edl_rest)
@@ -153,6 +167,10 @@ rm(.edl_rest)
       stem <- sub("[:#].*$", "", .edl_strip(x, source))
       if (grepl("_[A-Z]$", stem, perl = TRUE)) codes <- c(codes, substring(stem, nchar(stem)))
     }
+  } else if (source %in% names(.EDL_SERIES_FREQUENCY)) {
+    ids <- vapply(c(sid, cid), .edl_strip, "", source = source)
+    listed <- vapply(.EDL_SERIES_FREQUENCY[[source]], function(x) any(ids %in% x), logical(1))
+    codes <- names(listed)[listed]
   } else if (source %in% names(.EDL_KEY_FREQUENCY)) {
     place <- .EDL_KEY_FREQUENCY[[source]]
     x <- .edl_strip(sid, source)

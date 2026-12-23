@@ -36,8 +36,8 @@ from typing import Iterable, Mapping
 import pandas as pd
 
 from ._timerules import (DECLARED, END, ID_FREQUENCY, KEY_FREQUENCY, KEY_MONTH, KEY_QUARTER, KEY_YEAR,
-                         OTHER_YEAR_TABLES, OTHER_YEARS, PERIOD_NOT_STATED, SHARED_YEAR_END, SOURCE_FREQUENCY, START,
-                         SEVERAL_YEAR_TABLES, TWELVE_MONTH_TABLES, YEAR_END_SUB_START)
+                         OTHER_YEAR_TABLES, OTHER_YEARS, PERIOD_NOT_STATED, SERIES_FREQUENCY, SHARED_YEAR_END,
+                         SOURCE_FREQUENCY, START, SEVERAL_YEAR_TABLES, TWELVE_MONTH_TABLES, YEAR_END_SUB_START)
 from ._wrongdates import DATE_RULE, WRONG_DATES
 
 TIME_COLUMNS = ["period_start", "period_end", "frequency", "time_stamp", "time_basis", "time_reason", "future",
@@ -258,6 +258,9 @@ def _stated(source: str | None, series_id: str, catalog_ids: tuple) -> str | Non
     codes = set()
     if source in ID_FREQUENCY:
         codes = _id_codes(source, (series_id,)) | _id_codes(source, catalog_ids)
+    elif source in SERIES_FREQUENCY:
+        ids = {c.removeprefix(f"{source}:") for c in (series_id, *catalog_ids)}
+        codes = {code for code, listed in SERIES_FREQUENCY[source].items() if not ids.isdisjoint(listed.split())}
     elif source in KEY_FREQUENCY:
         place = KEY_FREQUENCY[source]
         text = series_id.removeprefix(f"{source}:")
