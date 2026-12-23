@@ -516,6 +516,28 @@ def test_a_recovery_after_a_week_is_not_ok_before_every_unit_was_asked(tmp_path,
     assert asked == ["a", "b", "c"] and res.status == "ok", res.error
 
 
+def test_every_annual_source_with_a_cycle_ends_no_rest_in_ok():
+    """An `ok` of an annual source waits most of a year, so its cycle has young_days=0. No other one has it."""
+    import re
+    import yaml
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "updater", "registry.yaml"), encoding="utf-8") as f:
+        doc = yaml.safe_load(f)
+    entries = doc if isinstance(doc, list) else doc["sources"]
+    annual, zero = set(), set()
+    for e in entries:
+        path = os.path.join(root, "updater", "strategies", "fetchers", f"{e['source_id']}.py")
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            calls = re.findall(r"= RotationCycle\([^\n]*(?:\n[^\n]*young_days[^\n]*)?", f.read())
+        if calls and e.get("cadence") == "annual":
+            annual.add(e["source_id"])
+        if any("young_days=0" in c for c in calls):
+            zero.add(e["source_id"])
+    assert annual == zero == {"damodaran", "edgar_jrc", "unhcr"}, (annual, zero)
+
+
 def test_a_lost_unit_that_leaves_the_list_ends_the_rest_in_the_same_way(tmp_path):
     for _ in range(2):
         _one_pass(tmp_path)

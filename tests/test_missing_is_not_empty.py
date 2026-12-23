@@ -452,8 +452,9 @@ def test_edgar_jrc_a_refused_merge_visits_nothing_and_stays_visible(here, monkey
         assert asked == ["G1", "G2", "G3"] and not (d / "_cycle.json").exists()
 
 
-def test_damodaran_a_new_edition_during_a_rest_does_not_wait_a_year(here, monkeypatch):
-    """An ANNUAL source. a is lost, the new edition of b and c comes out, and a comes back 20 days into the rest."""
+@pytest.mark.parametrize("days", [0, 3, 20])
+def test_damodaran_a_new_edition_during_a_rest_does_not_wait_a_year(here, monkeypatch, days):
+    """An ANNUAL source. a is lost, the new edition of b and c comes out, and a comes back, early or late in the rest."""
     from updater.strategies.fetchers import damodaran as m
     d, asked, lost, edition = here(m), [], ["/a."], [2026]
     _store(d / "damodaran.parquet", ["DAMODARAN:a:x:US"])
@@ -465,7 +466,7 @@ def test_damodaran_a_new_edition_during_a_rest_does_not_wait_a_year(here, monkey
         _answer(404) if any(x in url for x in lost) else _answer(200, b"x" * 2000)))
     assert _passes(m, asked, 2) == [["a", "b", "c"], ["a"]]
     f = d / "_cycle.json"
-    began = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    began = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     f.write_text(json.dumps({**json.loads(f.read_text()), "resting_since": began}))
     lost.clear()
     edition[0] = 2027

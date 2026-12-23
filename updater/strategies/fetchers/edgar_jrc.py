@@ -216,7 +216,8 @@ def update(unit, since) -> Result:
     held = HeldKeys(path, 2)
 
     # One missing file keeps the source partial and due on every run: ask that file, not all of them.
-    cycle = RotationCycle(out_dir, [gas for gas, _f, _b in DATASETS], sweep_days=SWEEP_DAYS)
+    cycle = RotationCycle(out_dir, [gas for gas, _f, _b in DATASETS], sweep_days=SWEEP_DAYS,
+                          young_days=0)      # annual: no `ok` before every unit was asked again
     all_keys, all_dates, all_vals = [], [], []
     for gas, filename, base_url in DATASETS:
         if cycle.done(gas):

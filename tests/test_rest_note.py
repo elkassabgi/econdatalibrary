@@ -7,7 +7,7 @@ import pytest
 
 import updater.send_digest as sd
 from updater import health
-from updater.notes import REST_NOTE
+from updater.notes import FALLBACK_USED_NOTE, REST_NOTE
 from updater.strategies.base import NON_FAILURE_NOTES
 
 from test_digest_fallback_route import (MAIL_CASES, T1, T2, T3, _add_run, _gate, _html_block, _run, _send,
@@ -65,6 +65,22 @@ def test_a_later_row_that_says_nothing_of_the_rest_leaves_the_line(status):
 def test_a_later_pass_without_the_note_takes_the_line_out(later):
     assert _lines([_run(T2, status="partial", note=NOTE), later]) == []
     assert _lines([_run(T2, status="partial", note=NOTE)], shown=set()) == []
+
+
+@pytest.mark.parametrize("broken, said, other", [
+    ("rest_lines", "resting sources: could not be read (RuntimeError)", sd.FALLBACK_ROUTE_HEAD),
+    ("fallback_route_lines", "fallback routes: could not be read (RuntimeError)", sd.REST_HEAD)])
+def test_a_fault_of_one_section_leaves_the_other_in_the_mail(tmp_path, monkeypatch, capsys, broken, said, other):
+    _write_state(tmp_path, MAIL_CASES)
+    _add_run(tmp_path, T3, "partial", f"{LOST}; {FALLBACK_USED_NOTE} for one file; {REST}")
+    _gate(tmp_path, monkeypatch, capsys)
+
+    def fault(*a):
+        raise RuntimeError("x")
+    monkeypatch.setattr(sd, broken, fault)
+    sent = _send(tmp_path, monkeypatch, capsys)
+    assert said in sent["body"] and said in sent["html"]
+    assert other in sent["body"], "the other section stands"
 
 
 def test_the_mail_prints_it_in_both_bodies_and_changes_nothing_else(tmp_path, monkeypatch, capsys):
