@@ -9,6 +9,12 @@ clean_full/insee_bdm/<FLOW_ID>.parquet. Each file holds that flow's full long ta
   dataflow : the flow id (constant within a file)
 The natural identity within a flow is (idbank, obs_date) — that is the dedup key.
 
+INSEE states the frequency of each series (attribute FREQ of <Series>), and obs_date alone cannot give it
+back: "2024-01" and "2024-Q1" are both 1 January. The rows keep their four columns; FREQ goes, in INSEE's
+own letters, to the file _frequencies.json beside them ({"<idbank>": "M", ...}). This run adds what the tail
+answers state. A series that ended before the tail is not in those answers: the complete list comes from
+`python jobs/ingest_insee_bdm.py --frequencies`, one short request for each flow.
+
 Incremental (sdmx_delta / date-tail). Each on-disk dataflow file is a SUB-UNIT:
   - read the file's max(obs_date) and request ONLY the year-tail from upstream via the
     SDMX 2.1 query  GET /data/<FLOW_ID>?startPeriod=<year-of-max>
@@ -43,6 +49,7 @@ HONEST-STATUS CONTRACT (Tally + finalize):
 """
 from __future__ import annotations
 import datetime as dt
+import json
 import os
 import re
 import time
@@ -65,6 +72,9 @@ DEDUP = ("idbank", "obs_date")
 TIMEOUT = 120
 MAX_ATTEMPTS = 4
 RATE = 0.3  # polite pause between flows
+FREQUENCIES = "_frequencies.json"
+# INSEE's code list CL_PERIODICITE, read 2026-12-23: A annual, S half-yearly, T quarterly, B two-monthly, M monthly.
+FREQUENCY_CODES = frozenset("ASTBM")
 
 # SDMX message roots that mean "this is a valid data document" (possibly with 0 Obs).
 _SDMX_DATA_ROOTS = {"StructureSpecificData", "GenericData", "Data", "MessageGroup"}
@@ -210,6 +220,36 @@ def _parse_obs(root, flow_id):
 
 
 # --------------------------------------------------------------------------- #
+# the frequency that INSEE states for each series
+# --------------------------------------------------------------------------- #
+def _series_frequencies(root) -> dict[str, str]:
+    """{idbank: FREQ} of every <Series> that states both, with or without observations."""
+    out = {}
+    for elem in root.iter():
+        if _local(elem.tag) == "Series":
+            idbank, freq = elem.get("IDBANK", ""), elem.get("FREQ", "")
+            if idbank and freq:
+                out[idbank] = freq
+    return out
+
+
+def keep_frequencies(out_dir, stated: dict[str, str]) -> tuple[int, int, list[str]]:
+    """Add ``stated`` to the list beside the data; a series that is not in it keeps its entry.
+    Returns (series in the list, series added or changed, codes that are not in INSEE's code list).
+    A list that cannot be read raises: writing over it would turn a complete list into a short one."""
+    path = os.path.join(out_dir, FREQUENCIES)
+    raw = blob.read_bytes(path)
+    kept = {} if raw is None else json.loads(raw.decode("utf-8"))
+    if not isinstance(kept, dict):
+        raise ValueError(f"{FREQUENCIES} is not a list of series")
+    changed = sum(kept.get(k) != v for k, v in stated.items())
+    if changed:
+        kept.update(stated)
+        blob.write_bytes_atomic(path, json.dumps(kept, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return len(kept), changed, sorted(set(stated.values()) - FREQUENCY_CODES)
+
+
+# --------------------------------------------------------------------------- #
 # contract entry point
 # --------------------------------------------------------------------------- #
 def update(unit, since) -> Result:
@@ -240,6 +280,7 @@ def update(unit, since) -> Result:
     # spending an hour proving it is worst, and where continuing to hammer a rate limit is
     # actively harmful.
     streak = TransientStreak()
+    stated: dict[str, str] = {}    # IDBANK -> INSEE's FREQ, from every answer of this run
 
     for fn in pfiles:
         flow_id = fn[:-len(".parquet")]
@@ -330,6 +371,7 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
             continue
 
+        stated.update(_series_frequencies(root))
         idbanks, dates, values, n_series = _parse_obs(root, flow_id)
 
         if not idbanks:
@@ -380,6 +422,16 @@ def update(unit, since) -> Result:
     if maxd is None:
         # Fully-quiet run (no flow merged): report the max on-disk boundary as last_obs.
         maxd = frontier
+
+    # The rows are safe by now. A failure here loses no data and the next run states the same again, so it is
+    # printed and does not change the status of the run.
+    if stated:
+        try:
+            n_list, n_new, unknown = keep_frequencies(out_dir, stated)
+            print(f"[insee_bdm] {FREQUENCIES}: {n_list:,} series, {n_new:,} added or changed"
+                  + (f"; codes that are not in INSEE's list: {unknown}" if unknown else ""), flush=True)
+        except Exception as e:
+            print(f"[insee_bdm] {FREQUENCIES} NOT kept this run: {type(e).__name__}: {str(e)[:120]}", flush=True)
 
     # empty_window_floor = (#sub-units) - 1, per the contract: only a near-total
     # all-empty window trips the wholesale-break floor; precise structural breaks are

@@ -13,6 +13,9 @@ License: Licence Ouverte / Open Licence 2.0 — commercial redistribution OK.
 Attribution: Source: INSEE BDM (Licence Ouverte 2.0) www.insee.fr
 
 Run: python jobs/ingest_insee_bdm.py [--dry]
+     python jobs/ingest_insee_bdm.py --frequencies [--dry]
+         keeps the frequency that INSEE states for each series in _frequencies.json beside the data. It asks for
+         the keys of the series only (no observations), one request for each flow, and writes no parquet file.
 """
 from __future__ import annotations
 import datetime as dt, os, re, sys, time
@@ -137,8 +140,53 @@ def ingest_flow(flow_id, dry):
     log(f"  {flow_id}: {n:,} obs / {n_series} series"); return n
 
 
+KEYS_PAUSE = 2.5     # seconds between two requests for keys
+
+
+def keep_stated_frequencies(dry) -> int:
+    """Returns 0 when every flow answered. The flows that did not are named, and what the others state is kept."""
+    from updater import config
+    from updater.errors import DefinitiveError, TransientError
+    from updater.strategies.fetchers import insee_bdm as F
+
+    flows = get_dataflows()
+    if not flows:
+        log("no list of dataflows: nothing asked, nothing written"); return 1
+    stated, missing, differ = {}, [], 0
+    streak = F.TransientStreak()
+    with requests.Session() as sess:
+        for i, (fid, _) in enumerate(flows, 1):
+            if streak.tripped:
+                missing.append(f"{fid}: not asked, INSEE is refusing"); continue
+            time.sleep(KEYS_PAUSE)
+            try:
+                root = F._get_xml(sess, f"{BASE}/data/{fid}?detail=serieskeysonly")
+            except TransientError as e:
+                streak.fail(); missing.append(f"{fid}: {str(e)[-80:]}"); continue
+            except DefinitiveError as e:
+                missing.append(f"{fid}: {str(e)[-80:]}"); continue
+            streak.ok()
+            if isinstance(root, tuple):
+                missing.append(f"{fid}: {root[0]} {root[1][:60]}"); continue
+            got = F._series_frequencies(root)
+            if not got:
+                missing.append(f"{fid}: the answer states no frequency"); continue
+            differ += sum(stated.get(k, v) != v for k, v in got.items())
+            stated.update(got)
+            log(f"[{i}/{len(flows)}] {fid}: {len(got):,} series")
+    codes = {c: sum(v == c for v in stated.values()) for c in sorted(set(stated.values()))}
+    log(f"{len(stated):,} series state a frequency: {codes}; {differ} with two different ones")
+    for m in missing: log(f"  NOT KEPT {m}")
+    if stated and not dry:
+        n, changed, unknown = F.keep_frequencies(config.source_dir(F.SOURCE), stated)
+        log(f"{F.FREQUENCIES}: {n:,} series, {changed:,} added or changed; codes not in INSEE's list: {unknown}")
+    return 1 if missing or differ or not stated else 0
+
+
 def main():
     dry = "--dry" in sys.argv
+    if "--frequencies" in sys.argv:
+        return keep_stated_frequencies(dry)
     os.makedirs(OUT, exist_ok=True)
     log("Enumerating BDM dataflows via categorisation...")
     flows = get_dataflows()
@@ -152,4 +200,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
