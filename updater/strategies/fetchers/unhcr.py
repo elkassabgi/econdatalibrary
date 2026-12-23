@@ -98,7 +98,7 @@ def _fetch_endpoint_year(sess, endpoint, year, keys, dates, vals) -> int | None:
     """Paginate one endpoint+year; append rows; return the count, or None when the first page is a bad status.
     Transient errors propagate, and a list of pages that breaks off is one of them."""
     added = 0
-    page = 1
+    page = max_pages = 1
     while True:
         url = (f"{BASE}/{endpoint}/?limit={PAGE}&page={page}"
                f"&coo_all=true&coa_all=true&year={year}")
@@ -108,6 +108,8 @@ def _fetch_endpoint_year(sess, endpoint, year, keys, dates, vals) -> int | None:
                 raise TransientError(f"page {page} did not come")
             return None
         if not data.get("items"):
+            if page > 1:                                  # the page before said that this one exists
+                raise TransientError(f"page {page} of {max_pages} came without rows")
             break
         for it in data["items"]:
             try:

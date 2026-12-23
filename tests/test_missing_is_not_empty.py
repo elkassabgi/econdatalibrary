@@ -162,7 +162,7 @@ def test_edgar_jrc_a_page_of_the_server_with_status_200_is_an_outage(here, monke
     page = b"<!DOCTYPE html>This service is temporarily unavailable" + b" " * 2000
     monkeypatch.setattr(m.requests, "get", lambda url, **k: _answer(200, page))
     res = m.update(UNIT, None)
-    assert res.status == "partial" and "G1: fetch failed" in res.error, "no schema break: the source must not raise"
+    assert res.status == "partial" and "G1: 200, not a ZIP" in res.error, "no schema break: the source must not raise"
     assert pq.read_metadata(d / "edgar_jrc.parquet").num_rows == 2
 
 
@@ -357,16 +357,18 @@ def test_worldbank_wdi(here, monkeypatch):
     d = here(m)
     path = _store(d / "s.parquet", ["WDI:GONE:FRA", "WDI:QUIET:FRA"])
     good = [{"pages": 2}, [{"value": 3.0, "countryiso3code": "FRA", "date": "2024"}]]
+    cut = [{"pages": 2}, [{"value": 4.0, "countryiso3code": "FRA", "date": "2024"}]]
     says = [{"message": [{"id": "175", "value": "The indicator was not found."}]}]
     answers = {("GONE", 1): says, ("NEW", 1): None, ("QUIET", 1): [{"pages": 1}, []], ("GOOD", 1): good,
-               ("GOOD", 2): None}
+               ("GOOD", 2): None, ("CUT", 1): cut, ("CUT", 2): [{"pages": 2}, []]}
     monkeypatch.setattr(m, "_get_json", lambda url, params: answers[url.rsplit("/", 1)[1], params["page"]])
     t, keys, dates, vals = Tally(), [], [], []
-    for code in ("GONE", "NEW", "QUIET", "GOOD"):
+    for code in ("GONE", "NEW", "QUIET", "GOOD", "CUT"):
         m._fetch_indicator(code, "2020:2026", {}, t, keys, dates, vals, HeldKeys(str(path), 2))
-    assert [x.split(":")[0] for x in t.transient_ids] == ["GONE", "GOOD"], t.transient_ids
+    assert [x.split(":")[0] for x in t.transient_ids] == ["GONE", "GOOD", "CUT"], t.transient_ids
+    assert t.transient_ids[2] == "CUT: page 2 of 2 came without rows" and not t.added
     assert t.missing == 1 and t.empty == 2, "NEW is not stored; QUIET has a data part without rows"
-    assert keys == ["WDI:GOOD:FRA"], "the page that came is kept"
+    assert keys == ["WDI:GOOD:FRA", "WDI:CUT:FRA"], "the page that came is kept"
 
 
 @pytest.mark.parametrize("fault,says", [(None, "HTTP 400 or 404"), ({"items": []}, "without rows")])
@@ -618,3 +620,15 @@ def test_statfin_asks_a_held_table_and_a_held_subject_that_left_the_list(here, m
     (d / "_cycle.json").unlink()
     res = m.update(UNIT, None)
     assert res.status == "ok" and "2 ended by the publisher" in res.error, res.error
+
+
+def test_unhcr_a_later_page_without_rows_is_not_the_end(here, monkeypatch):
+    from updater.strategies.fetchers import unhcr as m
+    here(m)
+    row = {"year": 2025, "coo_iso": "FRA", "coa_iso": "DEU", "refugees": 5}
+    pages = {1: {"items": [row], "maxPages": 3}, 2: {"items": [], "maxPages": 3}}
+    monkeypatch.setattr(m, "_get_json", lambda sess, url: pages[int(url.split("&page=")[1].split("&")[0])])
+    with pytest.raises(m.TransientError, match="page 2 of 3 came without rows"):
+        m._fetch_endpoint_year(None, "population", 2025, [], [], [])
+    pages[1]["maxPages"] = 1
+    assert m._fetch_endpoint_year(None, "population", 2025, [], [], []) == 1

@@ -190,7 +190,7 @@ def _fetch_indicator(code: str, date_param: str, iso2to3: dict, tally: Tally,
     answer without a data part (400, 404, or the API's own "indicator was not found") is
     missing when the store holds `WDI:{code}` (`held`).
     """
-    page = 1
+    page = pages = 1
     n_added = 0
     saw_any_row = False
     while True:
@@ -207,6 +207,9 @@ def _fetch_indicator(code: str, date_param: str, iso2to3: dict, tally: Tally,
                                    held=f"WDI:{code}" in held)
             return
         if not j[1]:
+            if page > 1:                                  # the page before said that this one exists
+                tally.transient_unit(f"{code}: page {page} of {pages} came without rows")
+                return
             break
         rows = j[1]
         for x in rows:

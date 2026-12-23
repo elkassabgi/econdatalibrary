@@ -82,23 +82,23 @@ def current_vintage(unit) -> str | None:
 
 
 def _fetch(url: str):
-    """Return (bytes, kind) where kind in {'ok','transient','missing'}.
-    'missing' = a 403 or a 404. A 200 body that is short, or that is not a ZIP, is transient: on
+    """Return (bytes, kind): kind is 'ok', 'missing' (a 403 or a 404), or the words that say what came instead.
+    Everything but the first two is transient. So is a 200 body that is short, or that is not a ZIP: on
     2026-12-23 the JRC server answered every address with 200 and the page "This service is
     temporarily unavailable". Read as data that is 17 files without rows, a false schema break."""
     try:
         r = requests.get(url, headers=UA, timeout=300, allow_redirects=True)
-    except (requests.Timeout, requests.ConnectionError):
-        return None, "transient"
+    except (requests.Timeout, requests.ConnectionError) as e:
+        return None, type(e).__name__
     if r.status_code == 200:
-        if len(r.content) > 1000 and r.content[:2] == b"PK":
-            return r.content, "ok"
-        return None, "transient"
-    if r.status_code in (429, 500, 502, 503, 504):
-        return None, "transient"
+        if r.content[:2] != b"PK":
+            return None, "200, not a ZIP"
+        if len(r.content) <= 1000:
+            return None, f"200, a ZIP of {len(r.content)} bytes"
+        return r.content, "ok"
     if r.status_code in (403, 404):
         return None, "missing"
-    return None, "transient"
+    return None, f"HTTP {r.status_code}"
 
 
 def _parse_totals_sheet(xlsx_bytes: bytes, gas: str):
@@ -223,11 +223,11 @@ def update(unit, since) -> Result:
             continue
         cycle.step(gas, tally)
         data, kind = _fetch(base_url + filename)
-        if kind == "transient":
-            tally.transient_unit(f"{gas}: fetch failed")
-            continue
         if kind == "missing":
             tally.missing_unit(SOURCE, gas, f"HTTP 403 or 404 at {base_url + filename}", held=f"EDGAR:{gas}" in held)
+            continue
+        if kind != "ok":
+            tally.transient_unit(f"{gas}: {kind}")
             continue
         k, d, v = _parse_zip(data, gas)
         if not v:
