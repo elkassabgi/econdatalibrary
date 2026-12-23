@@ -4,7 +4,6 @@ ONS publishes such versions: regional-gdp-by-year 2 -> 3 has the same 4,416 keys
 The passes here are real run_once passes over a store in tmp_path; only the download, the catalogue lookup and the CSV
 upload are replaced."""
 import datetime as dt
-import inspect
 import json
 import os
 import sys
@@ -18,7 +17,7 @@ sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 from updater import config, derive, orchestrate  # noqa: E402
 from updater.errors import TransientError  # noqa: E402
 from updater.state import StateStore  # noqa: E402
-from updater.strategies.fetchers import ons_uk  # noqa: E402
+from updater.strategies.fetchers import _csv_pending, ons_uk  # noqa: E402
 
 
 class _Rig:
@@ -116,28 +115,34 @@ def test_a_pass_that_dies_before_its_csv_step_owes_the_csv(rig):
     assert rig.done()["a"] == "2"
 
 
-def test_a_crashed_csv_step_does_not_settle_the_version(rig):
+def test_a_csv_step_that_queued_nothing_does_not_settle_the_version(rig, monkeypatch):
+    """The step dies before it knows the catalogue ids, so csv_retry_queue holds nothing."""
     rig.run()
-    rig.published["a"], rig.derive_crashes = ("2", [1.0, 2.5]), True
-    assert rig.run()[0] == "partial"
+    rig.published["a"] = ("2", [1.0, 2.5])
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, "_catalog_ids_for", lambda s, ks: (_ for _ in ()).throw(OSError("planted")))
+        assert rig.run()[0] == "partial"
     assert ons_uk.current_vintage(None) is None
     # A pass that cannot read the ONS catalogue overwrites the note of the crash. The debt must survive that too.
-    rig.derive_crashes, rig.catalogue_down = False, True
+    rig.catalogue_down = True
     assert rig.run()[0] == "transient_fail"
     rig.catalogue_down = False
     assert rig.done()["a"] == "1"
     assert rig.reported() == ["a"]
 
 
+def test_a_crash_that_queued_its_ids_settles_the_version(rig):
+    """The workstation keeps the file, so csv_retry_queue pays: no second report."""
+    rig.run()
+    rig.published["a"], rig.derive_crashes = ("2", [1.0, 2.5]), True
+    assert rig.run()[0] == "partial"
+    assert [r["series_id"] for r in rig.state.csv_retries("ons_uk")] == ["ons_uk:a"]
+    assert ons_uk.current_vintage(None)
+
+
 def test_a_damaged_pending_file_is_not_read_as_nothing_pending(rig):
-    with open(os.path.join(rig.dir, ons_uk.PENDING), "w", encoding="utf-8") as f:
+    with open(os.path.join(rig.dir, _csv_pending.FILE), "w", encoding="utf-8") as f:
         f.write("{not json")
     assert ons_uk.current_vintage(None) is None
     with pytest.raises(TransientError, match="not readable"):
         ons_uk.update(None, None)
-
-
-def test_the_words_of_a_lost_csv_step_are_those_of_the_orchestrator():
-    fence, crash = ons_uk.LOST_NOTES
-    assert fence == orchestrate._CSV_FENCE_MARK
-    assert inspect.getsource(orchestrate._derive_changed_csvs).count(crash) > 1
