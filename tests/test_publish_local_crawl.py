@@ -172,8 +172,11 @@ def test_apply_replaces_both_objects_with_a_backup_and_a_receipt(w):
     assert w.store.o[r["backup"][w.pk("T")]]["b"] == old_pq and w.store.o[r["backup"][w.ck("T")]]["b"] == old_csv
     kinds = [k for k, _ in w.store.log]
     assert kinds == ["copy", "copy", "put", "put"], "both backups before the first write"
-    dates = list((w.work / "cbs_nl").glob("dates_*.tsv"))[0].read_text()
-    assert dates == "cbs_nl:T\t2020-01-01\t2021-01-01\n"
+    dates = w.work / "cbs_nl" / "dates.tsv"
+    assert dates.read_text() == "cbs_nl:T\t2020-01-01\t2021-01-01\n"
+    dates.unlink()
+    w.run("--quick")
+    assert dates.read_text() == "cbs_nl:T\t2020-01-01\t2021-01-01\n", "a killed run: the next one makes the file again"
     w.store.log.clear()
     assert w.run("--apply") == 0 and w.store.log == [], "a second run has nothing to do"
 
@@ -244,7 +247,7 @@ def test_a_table_of_empty_cells_is_never_published_whatever_the_reasons_say(w, n
     assert w.last("T")["state"] == "REFUSED" and "EMPTY" in w.last("T")["why"][0] and w.store.log == []
 
 
-OLD_X = [("a", D(2018, 7, 31), 1.0), ("a", D(2019, 7, 31), 2.0)]                    # '2016X000' "2016 - 2018" by the old rule
+OLD_X = [("a:T1", D(2018, 7, 31), 1.0), ("a:T1", D(2019, 7, 31), 2.0)]                    # '2016X000' "2016 - 2018" by the old rule
 NEW_X = [("a:period_span=3y:T1", D(2016, 1, 1), 1.0), ("a:period_span=3y:T1", D(2017, 1, 1), 2.0)]
 
 
@@ -282,6 +285,104 @@ def test_marked_rows_or_an_older_rule_do_not_clear_a_listed_table(w, tmp_path, m
     assert w.run("--apply") == 1 and w.last("T1")["state"] == "REFUSED"
     by_rule(mixed, "2026-09-01")
     assert w.run("--apply") == 1 and w.last("T1")["state"] == "REFUSED"
+
+
+@pytest.fixture
+def listed(tmp_path, monkeypatch):
+    f = tmp_path / "list.json"
+    f.write_text(json.dumps({"rule": "2026-12-23", "tables": {"T1": "a test"}}))
+    monkeypatch.setattr(p, "MADE_UP_LIST", str(f))
+
+
+def test_a_repaired_table_needs_no_permission_when_every_value_is_still_there(w, listed):
+    w.catalogue("T1")
+    w.served("T1", [("a", D(2018, 7, 31), 1.0), ("T1:V", D(2009, 7, 31), 5.0), ("b:W", D(2009, 7, 31), 6.0)])
+    by_rule(w.local("T1", [("a:period_span=3y", D(2016, 1, 1), 1.0), ("Startjaar=2008SJ00:period_undated=no-time-axis:V", None, 5.0),
+                           ("b:Bouwjaar=2008:W", D(2020, 12, 31), 6.0), ("b:Bouwjaar=-1995:W", D(2020, 12, 31), 9.0)]),
+            "2026-12-23")
+    assert w.run("--apply") == 0
+    r = w.last("T1")
+    assert r["state"] == "PUBLISHED" and r["versus_parquet"]["lost_rows"] == 3 and \
+        r["versus_parquet"]["re_dated"] == {"lost_rows": 0, "changed_values": 0}
+
+
+def test_a_repaired_table_that_loses_a_row_is_refused(w, listed):
+    w.catalogue("T1"), w.served("T1", OLD_X)
+    by_rule(w.local("T1", NEW_X[:1]), "2026-12-23")
+    assert w.run("--apply") == 1 and w.last("T1")["why"] == ["lost_rows: 1"]
+
+
+def test_the_group_of_another_code_is_not_taken_out_of_the_key(w, listed):
+    """BrugklastypeStartjaar=T001166 is an ordinary dimension: a value that moves to another group is a lost row."""
+    w.catalogue("T1"), w.served("T1", [("BrugklastypeStartjaar=T001166:V", D(2009, 7, 31), 5.0)])
+    by_rule(w.local("T1", [("BrugklastypeStartjaar=A043849:Startjaar=2008SJ00:V", D(2020, 12, 31), 5.0)]), "2026-12-23")
+    assert w.run("--apply") == 1 and w.last("T1")["why"] == ["lost_rows: 1"]
+
+
+def test_a_table_without_any_date_gives_empty_dates(w, listed, tmp_path):
+    from tools import catalog_table_grain as c
+    w.catalogue("T1"), w.served("T1", [("T1:V", D(2009, 7, 31), 5.0)])
+    by_rule(w.local("T1", [("Startjaar=2008SJ00:period_undated=no-time-axis:V", None, 5.0)]), "2026-12-23")
+    assert w.run("--apply") == 0
+    f = w.work / "cbs_nl" / "dates.tsv"
+    assert f.read_text() == "cbs_nl:T1\t\t\n"
+    con = sqlite3.connect(tmp_path / "catalog.db")
+    c.refresh_dates(con, {"cbs_nl"}, str(f), True)
+    assert con.execute("SELECT start_date, end_date FROM series").fetchall() == [(None, None)]
+    for bad in ("cbs_nl:T1\t\t2020-01-01\n", "cbs_nl:T1\t2020-01-01\t\n"):
+        f.write_text(bad)
+        with pytest.raises(SystemExit):
+            c.refresh_dates(con, {"cbs_nl"}, str(f), True)
+    con.close()
+
+
+# ---------------------------------------------------------------- the older table, and too many changes
+
+def test_a_served_object_that_is_newer_than_the_local_file_is_not_replaced(w):
+    revised = [BASE[0], BASE[1], ("a", D(2021, 1, 1), 99.0), BASE[3]]
+    w.served("T", BASE), w.catalogue("T")
+    w.local("T", revised, age=(dt.datetime.now(dt.timezone.utc) - OLD).total_seconds() + 86400)
+    assert w.run("--apply") == 1 and w.last("T")["why"] == ["served_is_newer: 1"] and w.store.log == []
+
+
+def test_CONTROL_our_own_last_upload_may_be_newer_than_the_next_local_file(w, monkeypatch):
+    w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+    assert w.run("--apply") == 0
+    for k in (w.pk("T"), w.ck("T")):
+        w.store.o[k]["t"] = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)
+    w.local("T", MORE + [("d", D(2022, 1, 1), 1.0)])
+    assert w.run("--apply") == 0 and len(w.csv_lines("T")) == 8
+
+
+@pytest.mark.parametrize("changed,rc", [(150, 0), (250, 1)])
+def test_too_large_a_share_of_changed_values_waits_for_a_person(w, changed, rc, tmp_path):
+    old = [(f"k{i}", D(2020, 1, 1), float(i)) for i in range(1000)]
+    w.served("T", old), w.catalogue("T")
+    w.local("T", [(k, d, v + 0.5 if i < changed else v) for i, (k, d, v) in enumerate(old)])
+    assert w.run("--apply") == rc
+    if rc:
+        assert w.last("T")["why"] == ["changed_values: 250"]
+        f = tmp_path / "why.json"
+        f.write_text(json.dumps({"cbs_nl": {"T": {"allow": {"changed_values": 250}, "why": "CBS moved the base year"}}}))
+        assert w.run("--apply", "--reasons", str(f)) == 0
+
+
+def test_the_receipt_holds_the_publishers_stamp(w):
+    f = w.local("T", MORE)
+    w.served("T", BASE), w.catalogue("T")
+    (f.parent / "_modified.json").write_text('{"T": "2026-12-01T02:00:00"}')
+    w.run("--apply")
+    assert w.last("T")["publisher_stamp"] == "2026-12-01T02:00:00"
+
+
+def test_temporary_files_of_the_csv_step_stay_in_the_work_folder(w, monkeypatch):
+    import tempfile
+    from core import derive_csv
+    seen, real = [], derive_csv._series_csv_bytes
+    monkeypatch.setattr(derive_csv, "_series_csv_bytes", lambda sid: (seen.append(tempfile.gettempdir()), real(sid))[1])
+    before = tempfile.tempdir
+    w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+    assert w.run("--apply") == 0 and seen and seen[0].startswith(str(w.work)) and tempfile.tempdir == before
 
 
 def test_a_period_without_a_date_is_published_only_with_its_mark(w):

@@ -89,6 +89,14 @@ test("rowPasses handles a row without a third column", () => {
   assert.equal(rowPasses("k,2019-12-31", { from: "2020-01-01", to: null, geo: null }, s), false);
 });
 
+test("a row without a date is in no date window, and in every request without one", () => {
+  const s = newStats();
+  const row = "k:period_undated=2000X011,,1.5";
+  assert.equal(rowPasses(row, { from: "2020-01-01", to: null, geo: null }, s), false);
+  assert.equal(rowPasses(row, { from: null, to: "2020-01-01", geo: null }, s), false);
+  assert.equal(rowPasses(row, NONE, s), true);
+});
+
 test("VerifiedGunzip inflates chunk by chunk and verifies CRC32 + ISIZE, for any chunking", async () => {
   const rows = DATA.slice(CSV_HEADER.length + 1).repeat(2000);
   const text = CSV_HEADER + "\n" + rows;

@@ -12,9 +12,12 @@ WHAT ONE TABLE GOES THROUGH. Each step is safe to repeat; a killed run is starte
   2 snapshot   a private copy + md5; the source file must be unchanged by the copy.
   3 compare    with the served parquet AND the served CSV: rows, keys, dates, values, empty values. Copies are counted
                (cbs_nl's (series_key, obs_date) is not unique, R573) and NULL equals NULL (R595).
-  4 refuse     lost rows, values that became empty, a table with no values, impossible dates. A person can allow a named
-               reason for a named table up to a stated number (--reasons). Two refusals cannot be allowed: an empty
-               table, and one with made-up dates (made_up_dates) until the crawler has taken it again.
+  4 refuse     lost rows, values that became empty, a table with no values, impossible dates, a served object that is
+               newer than the local file (and is not this tool's last upload), and more than MAX_CHANGED changed values. A
+               person can allow a named reason for a named table up to a stated number (--reasons). Two refusals cannot
+               be allowed: an empty table, and one with made-up dates (made_up_dates) until the crawler has taken it
+               again. A table of that list, taken again, has other keys and dates: it is judged by a comparison
+               that leaves the period out (re_dated).
   5 CSV        made from the snapshot, then compared with the snapshot, before anything is written.
   6 back up    server-side copy of both old objects, only while they hold the version that was compared; proved by HEAD.
   7 upload     ONE conditional PUT each: If-Match the compared version, or If-None-Match for a new object.
@@ -30,8 +33,9 @@ tools/derive_one.py for these sources. Only sources in FIRSTPASS_DIRS are accept
 AFTER T0 the local parquet IS the served store: there is no parquet to upload, steps 6-8 apply to the CSV in the
 self-hosted store, and the run must be started from the live checkout (updater.blob enforces it).
 
-NOT DONE HERE: the catalogue. dates.tsv lists the first and last date of every published table for
-`tools/catalog_table_grain.py --dates-from`. A table that is not catalogued is reported, and published only when it is
+NOT DONE HERE: the catalogue. <work>/<source>/dates.tsv lists the first and last date of every published table for
+`tools/catalog_table_grain.py --dates-from` (both empty: the table has no dated row). It is made from the receipts at the
+start and the end of every run, so a killed run loses nothing. A table that is not catalogued is reported, and published only when it is
 named with --new-tables; catalog_table_grain then lists it, and refuses one that has no served file.
 
   python tools/publish_local_crawl.py --source cbs_nl --quick                   # what differs (listing + local md5)
@@ -50,6 +54,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 import urllib.parse
 import uuid
@@ -73,7 +78,13 @@ MAX_CONSECUTIVE_FAILURES = 3
 COLUMNS = ["series_key", "obs_date", "value"]
 _ID = re.compile(r"[A-Za-z0-9_\-]+\Z")
 MADE_UP_LIST = os.path.join(ROOT, "tools", "cbs_x_code_tables.json")
-REASONS = ("lost_rows", "more_empty", "null_keys_or_dates", "mostly_empty", "impossible_dates")
+REASONS = ("lost_rows", "more_empty", "null_keys_or_dates", "mostly_empty", "impossible_dates",
+           "served_is_newer", "changed_values")
+# A table where a larger share of the served values has another value now waits for a person: a parser fault, a shifted
+# period and a rebased index all look like that. PROVISIONAL: no local file could be read on 2026-12-23. Every dry run prints
+# the measured shares ("changed share"); set the limit from those of the first full dry run.
+MAX_CHANGED = 0.20
+MIN_CHANGED = 100                   # ... and at least this many values: in a table of 20 rows a normal revision is 20%
 
 
 class Hold(Exception):
@@ -226,6 +237,23 @@ def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = F
             "same": gone == 0 and came == 0}
 
 
+def re_dated(con, old: str, new: str, tid: str, *, old_csv: bool = False) -> dict:
+    """compare() without the period: the date, the marks period_span and period_undated, and the year of a group
+    (Startjaar=2008SJ00, Bouwjaar=-1995) that the new key holds are left out. For a table whose dates and keys were
+    repaired, where a comparison by key and date finds every old row "lost"."""
+    group = ("(^|:)[A-Za-z]*(bouwjaar|yearofconstruction|huwelijksjaar|immigratie|startjaar|geboorte)[A-Za-z]*"
+             "=-?[0-9]{4}([A-Z]{2}[0-9]{2})?")
+    bare = f"regexp_replace(regexp_replace(k, ':period_(span|undated)=[^:]*', '', 'g'), '{group}', '', 'gi')"
+    bare = f"ltrim(CASE WHEN starts_with({bare}, '{tid}:') THEN substr({bare}, {len(tid) + 2}) ELSE {bare} END, ':')"
+    lost, gone = con.execute(
+        "SELECT coalesce(sum(greatest(o - n, 0)), 0), coalesce(sum(gone), 0) FROM ("
+        "SELECT b, sum(o) o, sum(n) n, sum(greatest(o - n, 0)) gone FROM (SELECT b, v, sum(o) o, sum(n) n FROM ("
+        f"SELECT {bare} b, v, 1 o, 0 n FROM ({_relation(old, old_csv)}) WHERE k IS NOT NULL UNION ALL "
+        f"SELECT {bare} b, v, 0 o, 1 n FROM ({_relation(new, False)}) WHERE k IS NOT NULL) GROUP BY b, v) GROUP BY b)"
+    ).fetchone()
+    return {"lost_rows": int(lost), "changed_values": int(gone) - int(lost)}
+
+
 def judge(facts: dict, versus: list, allow: dict) -> list:
     """The refusals that stand, as text. `versus`: the comparisons with what is served. `allow`: {reason: max number}."""
     if facts["rows"] == 0 or facts["values"] == 0:
@@ -236,7 +264,11 @@ def judge(facts: dict, versus: list, allow: dict) -> list:
              "mostly_empty": facts["rows"] - facts["values"] if facts["values"] < MOSTLY_EMPTY * facts["rows"] else 0,
              "impossible_dates": sum(1 for x in (facts["start"], facts["end"])
                                      if x and not YEARS[0] <= int(x.lstrip("-").split("-")[0]) <= YEARS[1]),
-             "lost_rows": max([c["lost_rows"] for c in versus], default=0),
+             # a repaired table is judged by its comparison without the period (re_dated)
+             "lost_rows": max([c.get("re_dated", c)["lost_rows"] for c in versus], default=0),
+             "served_is_newer": 1 if facts.get("served_is_newer") else 0,
+             "changed_values": max([n for c in versus for n in [c.get("re_dated", c)["changed_values"]]
+                                    if n >= max(MIN_CHANGED, MAX_CHANGED * c["old_rows"])], default=0),
              "more_empty": max([c["became_empty"] for c in versus], default=0)}
     return [f"{k}: {n:,}" + (f" (allowed up to {allow[k]:,})" if k in allow else "")
             for k, n in found.items() if n > allow.get(k, 0)]
@@ -294,6 +326,7 @@ class Publisher:
         self.tmp = os.path.join(work, "tmp")
         self.receipts = os.path.join(work, "receipts.jsonl")
         self.made_up = load_made_up() if a.source == "cbs_nl" else {}
+        self.ours: dict = {}                                          # {key: etag} of this tool's last writes (main)
 
     def pq_key(self, tid: str) -> str:
         return f"clean_full/{self.source}/{tid}.parquet"
@@ -310,6 +343,24 @@ class Publisher:
             os.fsync(f.fileno())
         return rec
 
+    def publisher_stamp(self, tid: str) -> str | None:
+        """The publisher's own date of the version that the crawler holds (cbs_nl: Modified in _modified.json)."""
+        try:
+            with open(os.path.join(self.folder, "_modified.json"), encoding="utf-8") as fh:
+                return json.load(fh).get(tid)
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    def versus(self, con, old: str, snap: str, tid: str, *, old_csv: bool = False) -> dict:
+        c = compare(con, old, snap, old_csv=old_csv)
+        if self.source == "cbs_nl" and tid in self.made_up["tables"] and (c["lost_rows"] or c["changed_values"]):
+            c["re_dated"] = re_dated(con, old, snap, tid, old_csv=old_csv)
+        return c
+
+    def newer_than_ours(self, key: str, obj: dict, src_mtime: float) -> bool:
+        """The served object was written after the local file, by somebody else: it may hold a later version."""
+        return obj["modified"].timestamp() > src_mtime and self.ours.get(key) != obj["etag"]
+
     # -- steps
     def make_csv(self, tid: str, snap_root: str, rows: int, out: str) -> dict:
         """The CSV users get, made by core.derive_csv from the snapshot (after T0: from the live file, whose md5
@@ -318,6 +369,9 @@ class Publisher:
         from core import r2_util                                      # noqa: PLC0415
         sid = f"{self.source}:{tid}"
         saved = {k: os.environ.get(k) for k in ("ECONDL_DATA", "ECONDL_DUCKDB_TMP")}
+        # the plain CSV of a large table is a temporary file of derive_csv: here, not on the system disk
+        saved_tmp, tempfile.tempdir = tempfile.tempdir, os.path.join(self.tmp, "derive")
+        os.makedirs(tempfile.tempdir, exist_ok=True)
         try:
             if not self.cut:
                 os.environ["ECONDL_DATA"] = snap_root
@@ -335,6 +389,7 @@ class Publisher:
                         h.update(chunk)
                 meta = {r2_util.PLAIN_MD5_KEY: h.hexdigest()}
         finally:
+            tempfile.tempdir = saved_tmp
             for k, v in saved.items():
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         meta.update(bytes=str(os.path.getsize(out)), rows=str(rows))  # tools/derive_one.py reads these two
@@ -382,6 +437,7 @@ class Publisher:
         con = spill = None
         t0 = time.time()
         try:
+            stamp, src_mtime = self.publisher_stamp(tid), os.stat(src).st_mtime      # before the copy: never too new
             md5, rows = snapshot(src, snap)
             if rows > MAX_ROWS:
                 raise Hold(f"{rows:,} rows is over the {MAX_ROWS:,}-row one-CSV ceiling")
@@ -390,22 +446,25 @@ class Publisher:
             con, spill = _duck(self.tmp, self.a.mem_gb, self.a.threads)
             facts = describe(con, snap)
             facts["made_up_dates"] = made_up_dates(snap, self.source, tid, self.made_up)
-            out = {"md5": md5, "bytes": os.path.getsize(snap), "facts": facts}
+            out = {"md5": md5, "bytes": os.path.getsize(snap), "facts": facts, "publisher_stamp": stamp}
             versus = []
             pq_same = self.cut or bool(old_pq and old_pq["etag"] == md5)
             if old_pq and not pq_same:
                 p = os.path.join(box, "old.parquet")
                 self.store.download(pk, p, old_pq["etag"])
-                out["versus_parquet"] = compare(con, p, snap)
+                out["versus_parquet"] = self.versus(con, p, snap, tid)
                 versus.append(out["versus_parquet"])
                 pq_same = out["versus_parquet"]["same"]               # other bytes, the same rows: no upload
                 os.remove(p)
             if old_csv:
                 p = os.path.join(box, "old.csv.gz")
                 self.store.download(ck, p, old_csv["etag"])
-                out["versus_csv"] = compare(con, p, snap, old_csv=True)
+                out["versus_csv"] = self.versus(con, p, snap, tid, old_csv=True)
                 versus.append(out["versus_csv"])
                 os.remove(p)
+            facts["served_is_newer"] = [k for k, obj, same in (
+                (pk, old_pq, pq_same), (ck, old_csv, bool(old_csv) and out["versus_csv"]["same"]))
+                if obj and not same and self.newer_than_ours(k, obj, src_mtime)]
             refusals = judge(facts, versus, self.reasons.get(tid, {}))
             if refusals:
                 return self.receipt(tid, "REFUSED", why=refusals, **out)
@@ -532,6 +591,29 @@ def settled(receipts: list) -> dict:
     return out
 
 
+def last_writes(receipts: list) -> dict:
+    """{key: etag} that this tool last wrote, from the WRITING records."""
+    out = {}
+    for r in receipts:
+        if r["state"] == "WRITING":
+            base = f"{r['source']}:{r['table']}"
+            if r.get("parquet"):
+                out[f"clean_full/{r['source']}/{r['table']}.parquet"] = r["md5"]
+            if r.get("csv"):
+                out["series/" + urllib.parse.quote(base, safe="") + ".csv"] = r["csv_md5"]
+    return out
+
+
+def write_dates(path: str, receipts: list) -> int:
+    """dates.tsv: every table whose last receipt proves what is served. Empty dates = the table has no dated row."""
+    rows = [(f"{r['source']}:{t}", r["facts"].get("start") or "", r["facts"].get("end") or "")
+            for t, r in sorted(settled(receipts).items()) if r.get("facts")]
+    with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as fh:
+        fh.writelines("\t".join(x) + "\n" for x in rows)
+    os.replace(path + ".tmp", path)
+    return len(rows)
+
+
 def unfinished(receipts: list) -> set:
     """Tables whose last line is a write that nobody read back (a killed run) or a failure."""
     return {t for t, r in {r["table"]: r for r in receipts}.items() if r["state"] in ("WRITING", "FAILED")}
@@ -629,6 +711,9 @@ def main(argv=None, *, store=None) -> int:
             want |= {ln.strip() for ln in fh if ln.strip()}
     past = read_receipts(pub.receipts)
     done, open_ = settled(past), unfinished(past)
+    pub.ours = last_writes(past)
+    dates = os.path.join(work, "dates.tsv")
+    write_dates(dates, past)
     unlisted = sorted(set(good) - listed)
     no_file = sorted(listed - set(good) - {t for t, _w in held})
     todo, counts = [], {}
@@ -659,7 +744,7 @@ def main(argv=None, *, store=None) -> int:
         return 0
 
     deadline, stop = time.time() + a.max_hours * 3600, os.path.join(a.work, "STOP")
-    states, dates, gb, bad_run = {}, [], 0.0, 0
+    states, shares, gb, bad_run = {}, [], 0.0, 0
     ended = None
     for i, (tid, c) in enumerate(todo):
         ended = wait_for_heavy(deadline, stop)
@@ -676,8 +761,9 @@ def main(argv=None, *, store=None) -> int:
             r = pub.run_table(tid, served)
             st, line = r["state"], "; ".join(r.get("why", []))
             bad_run = 0
-            if st in ("PUBLISHED", "CURRENT") and r["facts"]["start"]:
-                dates.append((tid, r["facts"]["start"], r["facts"]["end"]))
+            seen = [r[k].get("re_dated", r[k])["changed_values"] / max(r[k]["old_rows"], 1)
+                    for k in ("versus_parquet", "versus_csv") if k in r]
+            shares += [max(seen)] if seen else []
         except Hold as e:
             st, line = "HELD", str(e)
             pub.receipt(tid, st, why=[line])
@@ -693,9 +779,12 @@ def main(argv=None, *, store=None) -> int:
         if bad_run >= MAX_CONSECUTIVE_FAILURES:
             ended = f"{bad_run} tables failed one after the other"
             break
-    if dates:
-        with open(os.path.join(work, f"dates_{stamp}.tsv"), "w", encoding="utf-8", newline="\n") as fh:
-            fh.writelines(f"{a.source}:{t}\t{s}\t{e}\n" for t, s, e in dates)
+    print(f"dates of {write_dates(dates, read_receipts(pub.receipts)):,} published tables: {dates}")
+    if shares:
+        shares.sort()
+        print(f"changed share of {len(shares):,} compared tables: "
+              + ", ".join(f"p{q} {shares[min(len(shares) - 1, q * len(shares) // 100)]:.4f}" for q in (50, 90, 95, 99, 100))
+              + f"; over the limit of {MAX_CHANGED}: {sum(s > MAX_CHANGED for s in shares)}")
     print(f"DONE {states} of {len(todo)}" + (f"; ENDED EARLY: {ended}" if ended else ""))
     # 3 = the run is good but not complete (a budget, the stop file): start the same command again
     return 1 if states.get("FAILED") or states.get("REFUSED") or missing else 3 if ended else 0

@@ -124,8 +124,9 @@ DEFECTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flowgrain_kn
 
 
 def refresh_dates(con, sources, path: str, apply: bool) -> int:
-    """Set start_date/end_date of catalogued tables from the dates_<stamp>.tsv of tools/publish_local_crawl.py, which
-    holds the dates of files it published and read back. Rows are INSERT OR IGNORE below, so a table's public dates
+    """Set start_date/end_date of catalogued tables from the dates.tsv of tools/publish_local_crawl.py, which
+    holds the dates of files it published and read back. Two empty dates mean that no row of the table has a date: both
+    become NULL, so that a wrong old range does not stay public. Rows are INSERT OR IGNORE below, so a table's public dates
     otherwise stay those of the day it was listed. Prints the ids for `core/sync_catalog_d1.py --ids-file`.
 
     No date is written for an id of tools/flowgrain_known_store_defects.txt: its stored range is itself wrong. Take a
@@ -138,12 +139,14 @@ def refresh_dates(con, sources, path: str, apply: bool) -> int:
             if not ln.strip():
                 continue
             sid, lo, hi = ln.rstrip("\n").split("\t")
+            none = lo == hi == ""
             if sid.split(":", 1)[0] not in sources or lo > hi \
-                    or not all(re.fullmatch(r"\d{4}-\d\d-\d\d", x) for x in (lo, hi)):
+                    or not (none or all(re.fullmatch(r"\d{4}-\d\d-\d\d", x) for x in (lo, hi))):
                 raise SystemExit(f"--dates-from: bad line {ln!r}; nothing written")
             if sid in named:
                 print(f"  {sid}: REFUSED {lo}..{hi}: named in {os.path.basename(DEFECTS)}")
                 continue
+            lo, hi = (None, None) if none else (lo, hi)
             row = con.execute("SELECT start_date, end_date FROM series WHERE series_id=?", (sid,)).fetchone()
             if row is None:
                 print(f"  {sid}: not catalogued")
