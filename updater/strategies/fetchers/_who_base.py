@@ -239,11 +239,12 @@ def run(source_id: str, prefix: str, budget_env: str = "WHO_BASE_BUDGET_MIN",
             continue
         rows = (d or {}).get("value") or []
         if not rows:
-            # WHO lists the indicator but serves no rows for it (e.g. SDGAIRBOD). Recorded and
-            # REPORTED, never silently dropped — our existing rows for it stay, because merge
-            # never shrinks.
+            # WHO lists the indicator but serves no rows for it (e.g. SDGAIRBOD), or answers
+            # 400/404. We publish series of every indicator in this loop, so it is never "no
+            # data": named, partial, and our existing rows stay, because merge never shrinks.
             empty_at_who.append(code)
-            tally.empty_unit(code)
+            tally.missing_unit(source_id, code, "HTTP 400 or 404 at WHO" if d is None
+                               else "WHO answers with 0 rows", held=True)
             time.sleep(RATE)
             continue
         n = 0

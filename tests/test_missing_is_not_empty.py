@@ -278,3 +278,17 @@ def test_scb(here, monkeypatch):
     monkeypatch.setattr(m, "_get_meta", lambda sess, url: (META, False) if url.endswith("T2/") else (None, True))
     monkeypatch.setattr(m, "_post_data", lambda sess, url, body: (None, True))
     _names(m.update(UNIT, None), *paths)
+
+
+@pytest.mark.parametrize("fault,says", [(None, "HTTP 400 or 404"), ({"value": []}, "0 rows")])
+def test_who(here, monkeypatch, ended, fault, says):
+    from updater.strategies.fetchers import _who_base as m
+    here(m)
+    monkeypatch.setattr(m, "_published_indicators", lambda source_id, prefix: ["GONE", "GOOD"])
+    good = {"value": [{"IndicatorCode": "GOOD", "SpatialDim": "FRA", "TimeDim": 2024, "NumericValue": 3.0}]}
+    monkeypatch.setattr(m, "_get", lambda url: good if url.endswith("GOOD") else fault)
+    res = m.run("who_sdg", "WHO_SDG")
+    assert res.status == "partial" and "GONE: " in res.error and says in res.error
+    ended("who_sdg", "GONE")
+    res = m.run("who_sdg", "WHO_SDG")
+    assert res.status in ("ok", "no_change") and "1 ended by the publisher" in res.error, "a person looked"
