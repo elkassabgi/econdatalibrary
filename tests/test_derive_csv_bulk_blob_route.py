@@ -279,10 +279,28 @@ def test_a_file_that_is_not_the_stored_one_makes_no_proof(run, capsys):
     assert "NO PROOF WILL BE MADE" in capsys.readouterr().out
 
 
-def test_a_store_file_that_is_only_on_r2_makes_no_proof(run, capsys):
-    run.r2.extra = ["clean_full/zzsrc/_live/t.parquet"]
-    assert run(Store()) == 0 and run.cleared == []
-    assert "only on R2: clean_full/zzsrc/_live/t.parquet" in capsys.readouterr().out
+LIVE_HALF = "clean_full/zzsrc/_live/t.parquet"
+
+
+@pytest.mark.parametrize("option", [(), ("--allow-stale-mirror",), (csv_proof.MISSING_OK, "clean_full/zzsrc")])
+def test_a_store_file_that_is_only_on_r2_refuses_the_campaign(run, capsys, option):
+    """The CSVs would lack its rows. Only its full name permits it."""
+    run.registry.write_text("- source_id: zzsrc\n  run_location: local\n", encoding="utf-8")
+    run.r2.extra = [LIVE_HALF]
+    store = Store()
+    with pytest.raises(SystemExit) as e:
+        run(store, *option)
+    assert e.value.code == 2 and store.put == {} and LIVE_HALF in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("option", [(), ("--allow-stale-mirror",)])
+def test_a_named_file_is_permitted_and_makes_no_proof(run, capsys, option):
+    run.registry.write_text("- source_id: zzsrc\n  run_location: local\n", encoding="utf-8")
+    run.r2.extra = [LIVE_HALF]
+    store = Store()
+    assert run(store, csv_proof.MISSING_OK, LIVE_HALF, *option) == 0
+    assert len(store.put) == 2 and run.cleared == []
+    assert f"PERMITTED by {csv_proof.MISSING_OK} {LIVE_HALF}" in capsys.readouterr().out
 
 
 def test_a_run_that_is_killed_leaves_no_older_proof(run, monkeypatch):

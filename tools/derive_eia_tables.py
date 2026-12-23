@@ -407,6 +407,7 @@ def main() -> int:
     print(f"resume: {len(existing):,} eia objects already in the CSV store (skipped)", flush=True)
 
     from core import csv_proof                                          # noqa: PLC0415
+    csv_proof.refuse_missing([SRC], a.bucket, os.path.dirname(STORE))
     csv_proof.forget(SRC)
     put = skipped = resumed = 0
     for name, path, depth in sets:

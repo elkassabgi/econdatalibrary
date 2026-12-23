@@ -49,6 +49,7 @@ def main() -> int:
     ap.add_argument("--bucket")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--threads", type=int, default=16)
+    csv_proof.add_missing_ok(ap)
     a = ap.parse_args()
     if not a.dry_run and not a.bucket:
         print("REFUSING: pass --bucket to write (or --dry-run): without it nothing is written")
@@ -65,7 +66,9 @@ def main() -> int:
 
     if not a.dry_run:
         started, owed = csv_proof.begin(), _catalogued()
-        files = csv_proof.checked([store], a.bucket, os.path.dirname(config.source_dir(SOURCE)))
+        root = os.path.dirname(config.source_dir(SOURCE))
+        csv_proof.refuse_missing([SOURCE], a.bucket, root, a.missing_here_ok)
+        files = csv_proof.checked([store], a.bucket, root)
         csv_proof.forget(SOURCE)
     q = duckdb.connect()
     q.execute("PRAGMA threads=6")

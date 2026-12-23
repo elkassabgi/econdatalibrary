@@ -81,6 +81,47 @@ def test_a_local_file_that_was_not_read_must_be_equal_too(two):
     assert csv_proof.checked(paths[:1], "b", root) is None
 
 
+KEY_C = "clean_full/zz/C.parquet"
+
+
+def test_a_file_that_is_missing_here_ends_the_run_unless_it_is_named(two, capsys):
+    _paths, etags, root = two
+    assert csv_proof.refuse_missing(["zz"], "b", root) == []
+    etags["clean_full/zz/B.parquet"] = "0" * 32
+    assert csv_proof.refuse_missing(["zz"], "b", root) == [], "here, but not equal: the rule of each tool"
+    etags[KEY_C] = etags["clean_full/zz/D.parquet"] = "0" * 32
+    for permitted in ([], [KEY_C], ["clean_full/zz"], ["all"]):
+        with pytest.raises(SystemExit) as e:
+            csv_proof.refuse_missing(["zz"], "b", root, permitted)
+        assert e.value.code == 2
+    assert "clean_full/zz/D.parquet" in capsys.readouterr().out
+    both = [KEY_C, "clean_full/zz/D.parquet"]
+    assert csv_proof.refuse_missing(["zz"], "b", root, both) == both
+    assert capsys.readouterr().out.count("PERMITTED") == 2
+
+
+@pytest.mark.parametrize("state", ["today", "after T0"])
+def test_a_missing_file_ends_the_run_only_before_t0(two, tmp_path, monkeypatch, state):
+    _paths, etags, root = two
+    etags[KEY_C] = "0" * 32
+    if state == "after T0":
+        (tmp_path / "CUTOVER").write_text("t0")
+        monkeypatch.setattr(r2_util, "client", lambda *a, **k: pytest.fail("R2 was asked"))
+        assert csv_proof.refuse_missing(["zz"], "b", root) == []
+    else:
+        with pytest.raises(SystemExit):
+            csv_proof.refuse_missing(["zz"], "b", root)
+
+
+def test_a_listing_that_fails_ends_the_run(two, monkeypatch):
+    def none(*a, **k):
+        raise RuntimeError("planted")
+    monkeypatch.setattr(r2_util, "client", none)
+    with pytest.raises(SystemExit) as e:
+        csv_proof.refuse_missing(["zz"], "b", two[2])
+    assert e.value.code == 2
+
+
 @pytest.mark.parametrize("fault", ["error", "empty"])
 def test_a_listing_that_shows_nothing_makes_no_proof(two, monkeypatch, fault):
     paths, _etags, root = two

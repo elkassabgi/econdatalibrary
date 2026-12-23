@@ -60,6 +60,7 @@ def env(tmp_path, monkeypatch):
     from tools import derive_pip_tables
     monkeypatch.setattr(derive_pip_tables, "_catalogued", lambda: {PIP_ID})
     monkeypatch.setattr(csv_proof, "checked", lambda paths, *a, **k: {})        # tests/test_csv_proof.py
+    monkeypatch.setattr(csv_proof, "refuse_missing", lambda *a, **k: [])
     return tmp_path
 
 
@@ -146,6 +147,19 @@ def test_pip_makes_no_proof_from_a_file_that_is_not_the_stored_one(env, monkeypa
     rc, put = _pip(env, monkeypatch, "--bucket", "econ-data")
     assert rc == (1 if files == "moved" else 0) and len(put) == 1
     assert csv_proof.started_of("imf_pip_direct") is None
+
+
+def test_pip_refuses_when_a_store_file_is_only_on_r2(env, monkeypatch):
+    asked, put = [], []
+
+    def refuse(names, bucket, root, permitted):
+        asked.append((names, permitted))
+        raise SystemExit(2)
+    monkeypatch.setattr(csv_proof, "refuse_missing", refuse)
+    monkeypatch.setattr(Store, "put_atomic", lambda self, key, data, plain=False: put.append(key))
+    with pytest.raises(SystemExit):
+        _pip(env, monkeypatch, "--bucket", "econ-data", csv_proof.MISSING_OK, "k")
+    assert put == [] and asked == [(["imf_pip_direct"], ["k"])]
 
 
 def test_pip_a_run_that_is_killed_leaves_no_older_proof(env, monkeypatch):

@@ -1287,6 +1287,7 @@ def main() -> None:
                     help="derive even if the local parquet mirror is BEHIND R2. Only for a "
                          "deliberate rebuild from an older vintage — see the guard below. Skips the "
                          "whole-source SAMPLE only; it does not skip the exact --only check.")
+    csv_proof.add_missing_ok(ap)
     ap.add_argument(ONLY_PIN_FLAG, dest="pinned_data_root_proven", action="store_true",
                     help="with --only: you have pinned ECONDL_DATA to a folder whose files you proved equal "
                          "to R2's objects by other means, and accept publishing a file the exact check COULD "
@@ -1437,6 +1438,12 @@ def main() -> None:
         # _put_with_backoff stores series CSVs only (series/<id>.csv, gzip through the shared helper); any other
         # prefix made every series read "unresolvable" (R1211) - refused here, before any work
         ap.error(f"--prefix must be {DEFAULT_PREFIX!r} for a real run (the CSV store's served key space)")
+    if not a.only or a.only == ONLY_ALL:
+        # Whole sources. A list of ids is not refused for a file that perhaps none of them reads: the gate below
+        # compares each file that they do read. The daily pass does not come here (updater/derive.py has its own path).
+        from econdl import _resolve                                    # noqa: PLC0415
+        csv_proof.refuse_missing({src for _sid, src in rows}, a.bucket,
+                                 os.path.abspath(_resolve.default_data_root()), a.missing_here_ok)
     # PLAN STEP 1: the CSV store - R2 before T0, the self-hosted blob store after it (never LocalBlob,
     # R1200). Its R2 client's pool is sized to the workers: botocore's default of 10 caps any worker count
     # at ~10 concurrent PUTs (tools/_derive_bea_bulk.py measured it).

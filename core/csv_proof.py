@@ -16,6 +16,7 @@ import os
 
 ROOT = os.environ.get("ECONDL_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROOF_DIR = os.path.join(ROOT, "logs")
+MISSING_OK = "--missing-here-ok"
 
 
 def proof_path(source: str) -> str:
@@ -64,7 +65,8 @@ def replaced_since(times, cutoff: dt.datetime) -> bool:
 
 
 def _never_read(name: str, rel: str) -> bool:
-    """Store files of the folder `name` that no reader of its CSVs opens (econdl._resolve, the derive tools)."""
+    """Store files of the folder `name` that give no row to a catalogued CSV. Most are never opened (econdl._resolve, the
+    derive tools). The generic resolver does open vdem's vparty.parquet when it is here, but no key of it is catalogued."""
     from tools.catalog_complete import SOURCE_FILE_EXCLUSIONS          # noqa: PLC0415
     from tools.catalog_eia_tables import SKIP                          # noqa: PLC0415
     named = {"wid": ("wid.parquet",),                                  # superseded by the files per country
@@ -72,6 +74,55 @@ def _never_read(name: str, rel: str) -> bool:
              "eia": tuple(f"{n}.parquet" for n in SKIP)}
     return (rel.endswith("__series.parquet") or rel in (*SOURCE_FILE_EXCLUSIONS.get(name, ()), *named.get(name, ()))
             or (name == "eia" and rel.startswith("_meta/")))
+
+
+def _on_r2(s3, bucket: str, names, data_root: str):
+    """(key, is it a store file that a reader opens, its path on this desktop) for each R2 object of these folders."""
+    root = os.path.abspath(data_root)
+    for name in sorted(names):
+        for top, base in (("clean_full", root), ("clean_grouped", os.path.join(os.path.dirname(root), "clean_grouped"))):
+            prefix = f"{top}/{name}/"
+            for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+                for key in (o["Key"] for o in page.get("Contents", ())):
+                    rel = key[len(prefix):]
+                    read = key.endswith((".parquet", "/_split_map.json")) and not _never_read(name, rel)
+                    yield key, read, os.path.join(base, name, *rel.split("/"))
+
+
+def refuse_missing(names, bucket: str, data_root: str, permitted=()) -> list:
+    """Call it before a run that writes the CSVs of whole sources. A store file that is on R2 and not on this desktop ends
+    the run (exit 2): a CSV without its rows must never go out. A listing that fails ends it too.
+
+    permitted: the keys that the operator named with --missing-here-ok, one by one. They are returned, and such a run
+    makes no proof. After T0 the local files are the store, R2 is not asked, and nothing can be missing here."""
+    from core import cutover, r2_util                                  # noqa: PLC0415
+    if cutover.is_cut_over():
+        return []
+    try:
+        gone = [k for k, read, here in _on_r2(r2_util.client(), bucket, names, data_root)
+                if read and not os.path.exists(here)]
+    except Exception as e:                                             # noqa: BLE001
+        print(f"REFUSING: the store files on R2 could not be listed ({type(e).__name__}: {str(e)[:100]}), so nobody can say "
+              f"that this desktop holds them all", flush=True)
+        raise SystemExit(2) from e
+    named = [k for k in gone if k in permitted]
+    for k in named:
+        print(f"PERMITTED by {MISSING_OK} {k}: it is on R2 and not here. The CSVs can lack its rows, and this run makes no "
+              f"proof.", flush=True)
+    rest = [k for k in gone if k not in permitted]
+    if rest:
+        print(f"REFUSING: {len(rest):,} store file(s) are on R2 and not on this desktop. A CSV would lack their rows. Copy "
+              f"them here first, or name a file that no CSV needs with {MISSING_OK} <key>:", flush=True)
+        for k in rest[:50]:
+            print(f"    {k}", flush=True)
+        raise SystemExit(2)
+    return named
+
+
+def add_missing_ok(ap) -> None:
+    ap.add_argument(MISSING_OK, action="append", default=[], metavar="R2_KEY",
+                    help="permit ONE store file that is on R2 and not here, by its full key (repeat it for another one). "
+                         "Without it the run is refused; with it the run makes no proof")
 
 
 def unseen(paths, bucket: str, data_root: str, sources=()) -> list:
@@ -88,21 +139,14 @@ def unseen(paths, bucket: str, data_root: str, sources=()) -> list:
         s3 = r2_util.client()
         have = {derive_csv._store_key_for(p, data_root) for p in paths} - {None}
         listed = set()
-        for name in sorted({k.split("/")[1] for k in have} | set(sources)):
-            for top in ("clean_full", "clean_grouped"):
-                prefix = f"{top}/{name}/"
-                for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-                    for key in (o["Key"] for o in page.get("Contents", ())):
-                        rel = key[len(prefix):]
-                        listed.add(key)
-                        if key in have or not key.endswith((".parquet", "/_split_map.json")) or _never_read(name, rel):
-                            continue
-                        here = os.path.join(os.path.dirname(os.path.abspath(data_root)), top, name, *rel.split("/")) \
-                            if top == "clean_grouped" else os.path.join(data_root, name, *rel.split("/"))
-                        if not os.path.exists(here):
-                            bad.append(f"only on R2: {key}")
-                        elif (c := derive_csv._compare_one(s3, bucket, here, data_root))["verdict"] != "equal":
-                            bad.append(f"not read, and {c['verdict']}: {key}")
+        for key, read, here in _on_r2(s3, bucket, {k.split("/")[1] for k in have} | set(sources), data_root):
+            listed.add(key)
+            if key in have or not read:
+                continue
+            if not os.path.exists(here):
+                bad.append(f"only on R2: {key}")
+            elif (c := derive_csv._compare_one(s3, bucket, here, data_root))["verdict"] != "equal":
+                bad.append(f"not read, and {c['verdict']}: {key}")
         bad += [f"compared, but not in the R2 listing: {k}" for k in sorted(have - listed)]
     except Exception as e:                                             # noqa: BLE001 - not listed is not proved
         bad.append(f"the R2 files could not be listed ({type(e).__name__}: {str(e)[:100]})")

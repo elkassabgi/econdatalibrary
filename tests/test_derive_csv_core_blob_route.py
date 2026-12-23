@@ -66,6 +66,7 @@ def core_run(pre_t0, monkeypatch):
     monkeypatch.setattr(dc, "_series_csv_bytes", lambda sid: BODY)
     monkeypatch.setattr(dc, "_mirror_behind_store", lambda sources, sample=0: [])
     monkeypatch.setattr(dc, "_only_r2_gate", lambda a, rows, store: (rows, None))     # tests/test_derive_only_r2_check.py
+    monkeypatch.setattr(csv_proof, "refuse_missing", lambda *a, **k: [])      # the same file
 
     def go(store, *extra, seen=None):
         _route(monkeypatch, store, seen)
@@ -291,6 +292,7 @@ def _bulk(name, tmp_path, monkeypatch):
     m = importlib.import_module(f"tools.{name}")
     monkeypatch.setattr(m, "ROOT", str(tmp_path))                  # its DuckDB spill folder lives under ROOT
     monkeypatch.setattr(csv_proof, "checked", lambda paths, *a, **k: {})        # tests/test_csv_proof.py
+    monkeypatch.setattr(csv_proof, "refuse_missing", lambda *a, **k: [])
     return m
 
 
@@ -364,6 +366,25 @@ def test_usda_a_run_that_is_killed_leaves_no_older_proof(pre_t0, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         m.main()
     assert csv_proof.started_of("usda") is None
+
+
+def test_usda_refuses_when_a_store_file_is_only_on_r2(pre_t0, monkeypatch):
+    m = _bulk("derive_usda_bulk", pre_t0, monkeypatch)
+    monkeypatch.setattr(m, "_files", lambda: ["unused.parquet"])
+    monkeypatch.setattr(m, "_catalogued", lambda: {"usda:A|B|C"})
+    monkeypatch.setattr(m, "_stream", lambda q, files: iter([("usda:A|B|C", [("k", "2024-01-01", 1.0)])]))
+    asked = []
+
+    def refuse(names, bucket, root, permitted):
+        asked.append((names, permitted))
+        raise SystemExit(2)
+    monkeypatch.setattr(csv_proof, "refuse_missing", refuse)
+    store = Store()
+    _route(monkeypatch, store)
+    monkeypatch.setattr(sys, "argv", ["x", "--bucket", "econ-data", "--verify", "0", csv_proof.MISSING_OK, "k"])
+    with pytest.raises(SystemExit):
+        m.main()
+    assert store.put == {} and asked == [(["usda"], ["k"])]
 
 
 def test_usda_stops_when_the_store_does_not_answer(pre_t0, monkeypatch, capsys):

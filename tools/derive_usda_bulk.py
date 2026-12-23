@@ -99,10 +99,12 @@ def _stream(q, files):
 
 
 def main() -> int:
+    from core import csv_proof                                           # noqa: PLC0415
     ap = argparse.ArgumentParser()
     ap.add_argument("--bucket")
     ap.add_argument("--prefix", default="series")
     ap.add_argument("--dry-run", action="store_true")
+    csv_proof.add_missing_ok(ap)
     ap.add_argument("--verify", type=int, default=40,
                     help="byte-compare this many RANDOM tables against the resolver FIRST; "
                          "refuse to write unless every one matches")
@@ -152,7 +154,6 @@ def main() -> int:
         print("pass --bucket to write")
         return 2
 
-    from core import csv_proof
     from core.derive_csv import _put_with_backoff, _PutFailed
     from updater import blob as _blob
     import urllib.parse
@@ -166,6 +167,7 @@ def main() -> int:
     from updater import writer_lock                                      # noqa: PLC0415
     writer_lock.hold("usda_writer", "tools/derive_usda_bulk.py (a writing run)")
     started, written = csv_proof.begin(), set()
+    csv_proof.refuse_missing([SRC], a.bucket, os.path.join(ROOT, "data", "clean_full"), a.missing_here_ok)
     checked = csv_proof.checked(files, a.bucket, os.path.join(ROOT, "data", "clean_full"))
     csv_proof.forget(SRC)
     q = duckdb.connect(); q.execute("PRAGMA memory_limit='6GB'")

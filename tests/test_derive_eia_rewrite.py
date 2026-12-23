@@ -52,6 +52,7 @@ class Rig:
             {p: self.version[os.path.basename(p)[:-8]] for p in paths}, list(self.not_stored)))
         self.only_on_r2 = []
         mp.setattr(csv_proof, "unseen", lambda paths, bucket, root: list(self.only_on_r2))
+        mp.setattr(csv_proof, "refuse_missing", self.refuse)
         self.on_put = lambda key: None
 
         def put(_store, key, body):
@@ -77,6 +78,10 @@ class Rig:
 
     def now(self, t):
         self.mp.setattr(state_mod, "now_utc", lambda: t)
+
+    def refuse(self, names, bucket, root):
+        if self.only_on_r2:
+            raise SystemExit(2)
 
     @staticmethod
     def key(cid):
@@ -191,6 +196,10 @@ def test_a_store_file_that_is_only_on_r2_is_refused(rig, capsys):
     rig.only_on_r2 = ["only on R2: clean_full/eia/NEW.parquet"]
     assert rig.run("--rewrite") == 2 and rig.put == {} and rig.owed()
     assert "clean_full/eia/NEW.parquet" in capsys.readouterr().out
+    rig.mp.setattr(blob, "csv_store", lambda bucket=None, **k: types.SimpleNamespace(list_keys=lambda prefix: []))
+    with pytest.raises(SystemExit):
+        rig.run()
+    assert rig.put == {}
 
 
 @pytest.mark.parametrize("verdict", ["equal", "differs", "unproven"])

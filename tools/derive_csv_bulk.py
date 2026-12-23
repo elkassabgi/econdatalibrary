@@ -424,6 +424,7 @@ def main() -> int:
                     help="override the R383/R530 mirror preflight - ONLY for sources "
                          "whose run_location is local (their local store IS the truth); "
                          "for a cloud source this rewrites served CSVs to a stale vintage")
+    csv_proof.add_missing_ok(ap)
     ap.add_argument("--proof", default=None,
                     help="--clear-owed-only asks for the proof file of a complete run (core/csv_proof.py) that began "
                          "after the booking: name it here when the campaign ran under another ECONDL_ROOT "
@@ -656,6 +657,9 @@ def main() -> int:
                   f"if local is genuinely authoritative for this source "
                   f"(run_location: local).")
             return 2
+    # Also with --allow-stale-mirror: a file that is not here gives no rows, whoever owns the store.
+    _absent = [] if a.dry_run or not a.bucket else csv_proof.refuse_missing(
+        [os.path.basename(src_dir)], a.bucket, os.path.join(ROOT, "data", "clean_full"), a.missing_here_ok)
     paths = sorted(os.path.join(dp, f)
                    for dp, _dn, fs in os.walk(src_dir) for f in fs
                    if f.endswith(".parquet") and not f.endswith("__series.parquet"))
@@ -852,6 +856,8 @@ def main() -> int:
         else:
             _files = csv_proof.checked(paths, a.bucket, os.path.join(ROOT, "data", "clean_full"),
                                        local=a.allow_stale_mirror)
+            if _absent:
+                _files = None
         if a.skip_existing or a.skip_newer_than:
             lp = csv_key_prefix(a.prefix, a.source)
             import datetime as _dt

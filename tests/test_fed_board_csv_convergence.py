@@ -1018,6 +1018,7 @@ def test_ar462_uncatalogued_streamed_keys_are_kept_as_evidence(tmp_path, monkeyp
     monkeypatch.setattr(dcb, "ROOT", str(root))
     import core.derive_csv as cdc
     monkeypatch.setattr(cdc, "_mirror_behind_store", lambda sources, sample=0: [])
+    monkeypatch.setattr(dcb.csv_proof, "refuse_missing", lambda *a, **k: [])
     reg = tmp_path / "registry.yaml"
     reg.write_text("- source_id: zzfb\n  run_location: local\n  csv_misses: desktop_owed\n  csv_bulk: qualify_with_shard\n", encoding="utf-8")
     monkeypatch.setattr(config, "REGISTRY", str(reg))

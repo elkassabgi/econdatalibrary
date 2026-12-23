@@ -329,6 +329,7 @@ def test_a_whole_source_run_is_unchanged(rig, monkeypatch):
     """No --only: the 64-file sample runs as before and the exact check does not."""
     monkeypatch.setattr(dc, "_only_files_differ_from_r2",
                         lambda *a, **k: pytest.fail("the exact check ran on a whole-source run"))
+    rig.set_s3(FakeS3({KEY: _single(b"another vintage")}))          # listed only: is each file of R2 here?
     with pytest.raises(SystemExit, match="NOT COMPLETE"):           # zz:c does not resolve
         rig.run(only=False)
     assert rig.sampled == [["zz"]]
@@ -409,16 +410,44 @@ def test_an_unresolvable_id_is_dropped_so_a_late_file_is_not_published_unchecked
     assert "zz:c: does not resolve here" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("ids", ["all", "a list"])
-def test_a_live_half_that_is_only_on_r2_makes_no_proof(rig, capsys, ids):
+LIVE_HALF = "clean_full/zz/_live/A.parquet"
+
+
+@pytest.mark.parametrize("how", ["--only all", "without --only", "without --only, a part"])
+def test_a_live_half_that_is_only_on_r2_refuses_a_whole_source(rig, capsys, how):
     """econdl then reads the base file alone, so the CSV lacks the newest rows and each local file is equal."""
-    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes()), "clean_full/zz/_live/A.parquet": _single(b"NEW ROWS")}))
+    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes()), LIVE_HALF: _single(b"NEW ROWS")}))
     rig.resolved["zz:c"] = str(rig.local)
-    if ids == "all":
-        rig.ids = "all"
+    rig.ids = "all"
+    with pytest.raises(SystemExit) as e:
+        rig.run(*(["--shard", "0/1"] if "part" in how else []), only=how == "--only all")
+    assert e.value.code == 2 and rig.store.put == {}
+    assert LIVE_HALF in capsys.readouterr().out
+    rig.run(csv_proof.MISSING_OK, LIVE_HALF, only=how == "--only all")
+    assert len(rig.store.put) == 3 and csv_proof.started_of("zz") is None
+    assert "PERMITTED by" in capsys.readouterr().out
+
+
+def test_a_list_of_ids_is_not_refused_for_a_file_that_is_only_on_r2(rig):
+    """The remedies of the health report are lists, and perhaps no id of the list reads that file."""
+    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes()), LIVE_HALF: _single(b"NEW ROWS")}))
     rig.run()
-    assert csv_proof.started_of("zz") is None
-    assert ("only on R2: clean_full/zz/_live/A.parquet" in capsys.readouterr().out) is (ids == "all")
+    assert list(rig.store.put) == ["series/zz%3Aa.csv"] and csv_proof.started_of("zz") is None
+
+
+def test_after_t0_a_whole_source_is_not_compared_with_the_files_on_r2(rig, monkeypatch):
+    """The local files are the store then: a file that is only in the old cloud copy is not missing."""
+    from core import cutover
+    flag = rig.tmp / "CUTOVER"
+    flag.write_text("t0")
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(flag))
+    st = _Selfhost()
+    monkeypatch.setattr(blob, "csv_store", lambda *a, **k: st)
+    monkeypatch.setattr(r2_util, "client", lambda *a, **k: pytest.fail("R2 asked after T0"))
+    rig.resolved["zz:c"] = str(rig.local)
+    rig.ids = "all"
+    rig.run()
+    assert len(st.put) == 3
 
 
 def test_a_list_is_complete_only_when_each_of_its_ids_is_written(rig):
