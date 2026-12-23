@@ -4367,6 +4367,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         _punits = pass_plan.read_units()
         units = pass_plan.order_for_pass(units, pass_plan.missed_last_time(_punits, desktop_pass, _pday))
         _here_ids = pass_plan.measured_here(_punits)
+        _worst = store.worst_finished_run()
         _book = pass_plan.PassBook(desktop_pass, _pday, pass_plan.daily_ids(_reg_by_id.values()))
 
         def _pass_due(unit, announce=False):
@@ -4641,7 +4642,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             _book.opened(unit.source_id)
             _is_here = (unit.config or {}).get("run_location") == "local" or unit.source_id in _here_ids
             # read by the launcher's watchdog (tools/desktop_pass_plan.ps1, Update-PassWatch)
-            print(f"[orchestrator] STEP LIMIT {unit.key} {pass_plan.step_limit_min(_est_s, _is_here, _pset):.0f}", flush=True)
+            print(f"[orchestrator] STEP LIMIT {unit.key} "
+                  f"{pass_plan.step_limit_min(_worst.get(unit.source_id), _is_here, _pset):.0f}", flush=True)
         print(f"[orchestrator] >>> {unit.key} (strategy={unit.strategy}, "
               f"cadence={unit.cadence})", flush=True)
         _drain_block.add((unit.source_id, unit.key))      # lifted below only by an earned no_change

@@ -1038,6 +1038,7 @@ if ($inPass) {
     Say ("the " + $passName + " pass of " + $passDay + ": " + $passRec.why + "; done for the day: " + $passRec.done + "; good: " + $passRec.good +
          "; units opened " + $opened + ", advanced " + $advanced + ", peak memory " + $passWatch.PeakGb + " GB; not reached: " +
          (@($passRec.not_reached) -join ', '))
+    Say ("peak memory in GB while each source was open, one look a minute: " + (Get-PassPeakText -Watch $passWatch))
 }
 if (Test-Path $progressSnap) { Remove-Item $progressSnap -ErrorAction SilentlyContinue }
 Release-LocalHeavyLock

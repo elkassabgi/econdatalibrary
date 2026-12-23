@@ -158,8 +158,9 @@ def opens_until(pass_name: str, started: dt.datetime, day: str, settings: dict) 
 
 def step_limit_min(worst_s: "float | None", measured_here: bool, settings: dict) -> float:
     """Minutes that a unit may take without a step before the watchdog stops it: no_step_minutes, or times_worst_run x its
-    worst recorded run if that is longer. A worst run of about 45 min that this computer did not measure is the stop of
-    the cloud and not a run time (D2), and a source without a record has no time at all: at least unmeasured_minutes."""
+    worst recorded run if that is longer (StateStore.worst_finished_run: a killed run is not a run time). A worst run of about
+    45 min that this computer did not measure is the stop of the cloud and not a run time (D2), and a source without a record
+    has no time at all: at least unmeasured_minutes."""
     s = settings["stop_unit"]
     limit = max(float(s["no_step_minutes"]), float(s["times_worst_run"]) * (worst_s or 0.0) / 60.0)
     if not measured_here and (worst_s is None or worst_s / 60.0 >= float(s["cloud_cut_minutes"])):
@@ -173,10 +174,10 @@ def step_limit_min(worst_s: "float | None", measured_here: bool, settings: dict)
 # order of the next day and the heartbeat. attempted = the unit was opened; ended = the orchestrator got a result, good or
 # bad; finished = ok or no_change; refused = the start gate said that the time left is too short.
 
-def read_units(path: str = UNITS_FILE) -> dict:
+def read_units(path: "str | None" = None) -> dict:
     """The file; an empty one when it is not there. A damaged file is an empty one too, with "damaged": true."""
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(path or UNITS_FILE, encoding="utf-8") as fh:
             d = json.load(fh)
         if isinstance(d, dict) and isinstance(d.get("days"), dict):
             return d
@@ -192,9 +193,9 @@ class PassBook:
 
     LISTS = ("due", "attempted", "ended", "finished", "refused")
 
-    def __init__(self, pass_name: str, day: str, daily, path: str = UNITS_FILE):
-        self.path = path
-        self.all = read_units(path)
+    def __init__(self, pass_name: str, day: str, daily, path: "str | None" = None):
+        self.path = path or UNITS_FILE
+        self.all = read_units(self.path)
         self.all.pop("damaged", None)
         self.all["since"] = self.all.get("since") or day
         self.all["daily"] = sorted(daily)

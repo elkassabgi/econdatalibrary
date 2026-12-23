@@ -183,6 +183,10 @@ foreach ($c in @(@('an hour that is none', '"end": "14:00"', '"end": "25:00"'), 
     $got = 'accepted'; try { $null = Get-PassSettings -Path $p } catch { $got = 'refused' }
     Check ('settings refused: ' + $c[0]) $got 'refused'
 }
+# the highest memory of each source (the proof of C14 reads it)
+$pk = New-PassWatch -NowUtc ([DateTime]::UtcNow) -NoStepMinutes 90
+foreach ($x in @(@('aa', 1.5), @('aa', 3.25), @('aa', 2), @('', 9), @('bb', 4), @('cc', $null))) { $pk.Open = $x[0]; $pk.TreeGb = $x[1]; Add-PassUnitPeak -Watch $pk }
+Check 'peak memory of each source'                   (Get-PassPeakText -Watch $pk) 'bb 4, aa 3.25'
 # THE CATALOGUE SWAP (T0 plan (i)3): the first big pass of the day waits for the night before, one hour at the most
 $sw = Join-Path $tmp 'swap.json'; $ho = Join-Path $tmp 'swap.HOLD'; $wa = Join-Path $tmp 'big.wait'
 $t0 = [DateTime]::SpecifyKind([DateTime]'2026-12-28T20:00:00', [DateTimeKind]::Utc)

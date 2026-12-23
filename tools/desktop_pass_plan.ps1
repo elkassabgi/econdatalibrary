@@ -327,7 +327,7 @@ function Get-PassTreeGb {
 function New-PassWatch {
     param([DateTime] $NowUtc, [double] $NoStepMinutes)
     return [pscustomobject]@{ Offset = [long]0; Rest = ''; Open = ''; Limit = $NoStepMinutes; Default = $NoStepMinutes
-        NextLimit = @{}; LastStepUtc = $NowUtc; Opened = 0; Readable = $true; PeakGb = $null; TreeAt = [DateTime]::MinValue; TreeGb = $null }
+        NextLimit = @{}; LastStepUtc = $NowUtc; Opened = 0; Readable = $true; PeakGb = $null; TreeAt = [DateTime]::MinValue; TreeGb = $null; UnitPeaks = @{} }
 }
 
 function Update-PassWatch {
@@ -383,6 +383,22 @@ function Update-PassMemory {
     $Watch.TreeAt = $NowUtc
     $Watch.TreeGb = Get-PassTreeGb -RootPid $RootPid
     if ($null -ne $Watch.TreeGb -and ($null -eq $Watch.PeakGb -or $Watch.TreeGb -gt $Watch.PeakGb)) { $Watch.PeakGb = $Watch.TreeGb }
+    Add-PassUnitPeak -Watch $Watch
+}
+
+function Add-PassUnitPeak {
+    # the highest reading while each source was open; a source that was open between two looks only has none
+    param([object] $Watch)
+    if ($Watch.Open -eq '' -or $null -eq $Watch.TreeGb) { return }
+    if (-not $Watch.UnitPeaks.ContainsKey($Watch.Open) -or $Watch.TreeGb -gt $Watch.UnitPeaks[$Watch.Open]) { $Watch.UnitPeaks[$Watch.Open] = $Watch.TreeGb }
+}
+
+function Get-PassPeakText {
+    # "source GB, source GB", the highest first
+    param([object] $Watch)
+    $c = [Globalization.CultureInfo]::InvariantCulture
+    return (@($Watch.UnitPeaks.GetEnumerator() | Sort-Object -Property @{ Expression = 'Value'; Descending = $true }, Name |
+              ForEach-Object { $_.Name + ' ' + ([double]$_.Value).ToString('0.##', $c) }) -join ', ')
 }
 
 function Get-PassWatchVerdict {
