@@ -93,7 +93,8 @@ def _write(path, col, keys):
 
 # ---- eia ---------------------------------------------------------------------------------------------------------
 class _Eia(_Rig):
-    """published: {dataset: (stamp, series ids; none: the zip holds no row)}"""
+    """published: {dataset: (stamp, series; none: the zip holds no row)}. The series are {id: value or [(year, value)]},
+    or a list of ids, whose value is then the stamp: a new stamp revises them all and adds no date."""
     source = "eia"
 
     def wire(self):
@@ -106,16 +107,33 @@ class _Eia(_Rig):
         self.mp.setattr(ig, "download", lambda url, dest: self.down.append(url) or True)
 
         def write_dataset(key, _zip):
-            keys = self.published[key][1]
-            if keys:
-                _write(self.path(key), "series_id", keys)
+            stamp, series = self.published[key]
+            series = series if isinstance(series, dict) else dict.fromkeys(series, float(stamp))
+            rows = [(k, y, v) for k, vs in series.items()
+                    for y, v in (vs if isinstance(vs, list) else [(2020, vs), (2021, vs)])]
+            if rows:
+                self.write(self.path(key), rows)
             elif os.path.exists(self.path(key)):
                 os.remove(self.path(key))
-            return {"n_obs": 2 * len(keys)}
+            return {"n_obs": len(rows)}
         self.mp.setattr(ig, "write_dataset", write_dataset)
         self.mp.setattr(orchestrate, "_catalogue_ro", self.catalogue)
         self.published = {"A": ("1", ["A.x", "A.y"]), "B": ("1", ["B.x"])}
         self.ids = ["A.x", "A.y", "B.x"]
+
+    @staticmethod
+    def write(path, rows):
+        """rows: (series, year, value)"""
+        pq.write_table(pa.table({
+            "series_id": [k for k, _y, _v in rows], "obs_date": pa.array([dt.date(y, 1, 1) for _k, y, _v in rows]),
+            "value": [float(v) for _k, _y, v in rows], "period": [str(y) for _k, y, _v in rows],
+            "freq": pa.array([None] * len(rows), pa.string())}), path)
+
+    def stamps(self):
+        """The finished stamps; each one that the code itself noted has its CSV_DONE entry."""
+        s = self.file("_manifest_updated.json")
+        assert s.pop(self.mod.CSV_DONE, {}) == s
+        return s
 
     def catalogue(self):
         con = sqlite3.connect(":memory:")
@@ -135,9 +153,9 @@ def eia(tmp_path, monkeypatch):
 
 def test_eia_a_quiet_pass_settles_the_stamps(eia):
     assert eia.run() == ("ok", ["A", "B"], ["eia:A.x", "eia:A.y", "eia:B.x"])
-    assert eia.file("_manifest_updated.json") == {}
+    assert eia.stamps() == {}
     assert eia.run() == ("no_change", [], [])
-    assert eia.file("_manifest_updated.json") == {"A": "1", "B": "1"} and eia.pending() == []
+    assert eia.stamps() == {"A": "1", "B": "1"} and eia.pending() == []
     assert eia.run() == ("no_change", [], [])
 
 
@@ -149,7 +167,7 @@ def test_eia_a_killed_pass_is_reported_from_the_file(eia):
     assert eia.run() == ("ok", [], ["eia:A.x", "eia:A.y"])
     assert eia.mod.current_vintage(None)
     assert eia.run() == ("no_change", [], [])
-    assert eia.file("_manifest_updated.json")["A"] == "2"
+    assert eia.stamps()["A"] == "2"
 
 
 def test_eia_a_pass_killed_in_the_middle_does_not_download_its_first_part_again(eia, monkeypatch):
@@ -223,7 +241,7 @@ def test_eia_a_dataset_without_a_catalogue_id_is_no_debt(eia):
     eia.ids = ["B.x"]
     eia.published = {"A": ("1", ["A.x", "A.y"])}
     assert eia.run() == ("ok", ["A"], []) and eia.debts() == []
-    assert eia.run() == ("no_change", [], []) and eia.file("_manifest_updated.json") == {"A": "1"}
+    assert eia.run() == ("no_change", [], []) and eia.stamps() == {"A": "1"}
 
 
 @pytest.mark.parametrize("fault", ["no series read", "no eia id"])
@@ -250,6 +268,105 @@ def test_eia_a_broken_dataset_does_not_take_the_csvs_of_the_others(eia):
     assert eia.run() == ("partial", ["A", "B"], ["eia:A.x", "eia:A.y"])
     with pytest.raises(DefinitiveError, match="0 rows"):                 # nothing pending any more: it is raised
         eia.mod.update(None, None)
+
+
+def _eia_settled(eia, series, ids=None):
+    """Dataset A is stored with these series, and its CSV step is finished."""
+    eia.published = {"A": ("1", series)}
+    eia.ids = ids or list(series)
+    eia.run()
+    assert eia.run() == ("no_change", [], []) and eia.stamps() == {"A": "1"}
+
+
+def test_eia_only_the_series_with_a_changed_value_are_reported(eia):
+    """The dates stay the same. The value of A.y at its FIRST date is revised."""
+    _eia_settled(eia, {"A.x": 1, "A.y": [(2020, 1), (2021, 1)]})
+    eia.published["A"] = ("2", {"A.x": 1, "A.y": [(2020, 7), (2021, 1)]})
+    assert eia.run() == ("ok", ["A"], ["eia:A.y"]) and eia.debts() == []
+    assert eia.run() == ("no_change", [], []) and eia.stamps() == {"A": "2"}
+    eia.published["A"] = ("3", eia.published["A"][1])
+    assert eia.run() == ("ok", ["A"], []) and eia.debts() == [], "a new stamp on the same values owes no CSV"
+    assert sorted(os.listdir(eia.dir)) == ["A.parquet", "_csv_pending.json", "_manifest_updated.json", "_meta"]
+
+
+def test_eia_a_large_dataset_with_few_changes_is_no_debt(eia, monkeypatch):
+    monkeypatch.setattr(eia.mod, "CURSOR_CAP", 1)
+    eia.published = {"A": ("1", {"A.x": 1, "A.y": 1})}
+    eia.ids = ["A.x", "A.y"]
+    eia.run()
+    assert eia.debts() == ["eia"], "the first pass does not know which CSVs are old"
+    eia.state.clear_full_rederive_owed("eia")
+    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
+    assert eia.run() == ("ok", ["A"], ["eia:A.y"]) and eia.debts() == []
+
+
+def test_eia_a_removed_series_changes_the_table_that_held_it(eia):
+    """A.t loses a member; A.gone has no row left, so no CSV can be made for it. The date is the newest of the table."""
+    _eia_settled(eia, {"A.t.1": 1, "A.t.2": [(2010, 1)], "A.gone": 1, "A.x": 1}, ["A.t", "A.gone", "A.x"])
+    eia.published["A"] = ("2", {"A.t.1": 1, "A.x": 1})
+    res = eia.mod.update(None, None)
+    assert res.changed_keys == {"A.t": "2021-01-01"} and "catalogue id" not in (res.error or "")
+
+
+def test_eia_the_date_of_a_table_is_that_of_its_newest_series(eia):
+    _eia_settled(eia, {"A.t.1": 1, "A.t.2": [(2010, 1)]}, ["A.t"])
+    eia.published["A"] = ("2", {"A.t.1": 1, "A.t.2": [(2010, 5)]})
+    assert eia.mod.update(None, None).changed_keys == {"A.t": "2021-01-01"}
+
+
+def test_eia_a_stamp_of_before_the_comparison_does_not_count_as_finished(eia):
+    """Its CSVs can be older than its file: the stamp was noted when the file was published."""
+    _eia_settled(eia, {"A.x": 1, "A.y": 1})
+    with open(os.path.join(eia.dir, "_manifest_updated.json"), "w", encoding="utf-8") as f:
+        json.dump({"A": "1"}, f)
+    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
+    assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y"])
+
+
+def test_eia_a_pass_killed_after_the_publish_is_not_called_unchanged(eia, monkeypatch):
+    """The stored file is the new one and nothing says so. Compared with itself it would show no change."""
+    _eia_settled(eia, {"A.x": 1, "A.y": 1})
+    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
+    with monkeypatch.context() as m:
+        m.setattr(eia.mod.blob, "publish_file", lambda p: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            eia.mod.update(None, None)
+    assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y"])
+
+
+def test_eia_a_dataset_replaced_twice_reports_both_changes(eia):
+    _eia_settled(eia, {"A.x": 1, "A.y": 1, "A.z": 1})
+    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2, "A.z": 1})
+    eia.dies()
+    eia.published["A"] = ("3", {"A.x": 3, "A.y": 2, "A.z": 1})
+    eia.dies()
+    assert eia.run() == ("ok", [], ["eia:A.x", "eia:A.y"])
+
+
+@pytest.mark.parametrize("fault", ["comparison", "old file"])
+def test_eia_without_a_comparison_every_series_is_reported(eia, monkeypatch, fault):
+    _eia_settled(eia, {"A.x": 1, "A.y": 1})
+    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
+    if fault == "comparison":
+        monkeypatch.setattr(eia.mod, "_differs", lambda o, n: (_ for _ in ()).throw(OSError("planted")))
+    else:
+        eia.another_runner()
+    assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y"])
+
+
+@pytest.mark.parametrize("old, new, differs", [
+    ([("s", 2020, 1), ("s", 2021, 2)], [("s", 2021, 2), ("s", 2020, 1)], False),         # only the order
+    ([("s", 2020, 1), ("s", 2020, 1)], [("s", 2020, 1)], True),                          # a row that was there twice
+    ([("s", 2020, 1), ("s", 2020, 1)], [("s", 2020, 2), ("s", 2020, 2)], True),          # twins, both revised
+    ([("s", 2020, 1), ("s", 2021, 2)], [("s", 2020, 2), ("s", 2021, 1)], True),          # two values exchanged
+    ([("t", 2020, 1)], [("s", 2020, 1), ("t", 2020, 1)], True),                          # new
+    ([("s", 2020, 1), ("t", 2020, 1)], [("t", 2020, 1)], True),                          # removed
+])
+def test_eia_the_comparison_counts_rows(eia, old, new, differs):
+    paths = [str(eia.tmp / n) for n in ("old.parquet", "new.parquet")]
+    for p, rows in zip(paths, (old, new)):
+        eia.write(p, rows)
+    assert eia.mod._differs(*paths) == ({"s"} if differs else set())
 
 
 # ---- fed_board ---------------------------------------------------------------------------------------------------

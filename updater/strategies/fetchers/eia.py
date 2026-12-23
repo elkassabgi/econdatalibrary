@@ -40,7 +40,15 @@ THE CHANGED LIST NAMES CATALOGUE IDS (2026-12-23). A download has a catalogue id
 of them tables, for about 3.8 million series. The list held series and was cut at CURSOR_CAP before anything was matched,
 so a dataset of many series and few tables lost its tail. Now the series are matched first (_changed_ids) and only a
 matched list that is still too long is cut. That cut is a debt: cursor_cap_hit makes the orchestrator book a full
-re-derive. PET alone has 93,159 ids (registry.yaml, catalog_scope), so each new PET file books it.
+re-derive.
+
+ONLY THE SERIES THAT CHANGED (2026-12-23). Each new file restates the whole history, and PET alone has 93,159 ids
+(registry.yaml, catalog_scope), so each new PET file booked that debt. Now the file before it is kept until the new one
+is written, and the two are compared series by series (_differs): a revised, a new and a removed row each count, also
+when the last date stays the same. The comparison is used only when the CSVs are known to follow the old file
+(CSV_DONE in the sidecar). In every other case - first pass with this code, a pass that died during the replacement, an
+old file that is not the stored one, a comparison that failed - all series of the dataset are reported, as before.
+jobs/ingest_eia.py run by hand replaces the files without this record: delete the sidecar after such a run.
 """
 from __future__ import annotations
 import hashlib
@@ -52,6 +60,7 @@ from ... import blob, config
 from ...errors import TransientError
 from ..base import Result
 from ._common import CURSOR_CAP, Deadline, Tally, cursors_from_parquet
+from . import _csv_pending
 from ._csv_pending import CsvPending, csvs_wait
 from jobs import ingest_eia as ig     # manifest + the production downloader and parser
 
@@ -77,6 +86,9 @@ SOURCE = "eia"
 # decision (WU-6 family) — this declaration alone changes nothing on disk.
 DEDUP = ("series_id", "obs_date", "period")
 SIDECAR = "_manifest_updated.json"
+# In the sidecar: {dataset: the stamp whose CSV step is finished}. A sidecar of before 2026-12-23 does not have it: its
+# stamps were noted when the file was published, not after the CSVs.
+CSV_DONE = "_csv_done"
 BUDGET_MIN = 25
 
 
@@ -119,37 +131,112 @@ def _safe(key: str) -> str:
     return key.replace("/", "_").replace(":", "_")
 
 
-def _changed_ids(paths) -> tuple:
-    """({catalogue id without 'eia:': newest date}, reason why that is not the complete list or '', series that no
-    catalogue id serves) for the series in these store files.
-
-    A series belongs to EVERY id that is the series itself or a dot-prefix of it: the rule of econdl._resolve._resolve_eia,
-    so the ids are those whose CSV reads the series. The first element is None when the catalogue holds no eia id."""
+def _served() -> set:
+    """The catalogue's eia ids, without 'eia:'."""
     from ... import orchestrate                              # noqa: PLC0415 - it imports the fetchers
+    con = orchestrate._catalogue_ro()
     try:
-        con = orchestrate._catalogue_ro()
-        try:
-            served = {r[0][len(SOURCE) + 1:] for r in con.execute(
-                "SELECT series_id FROM series WHERE series_id >= ? AND series_id < ?", (f"{SOURCE}:", f"{SOURCE};"))}
-        finally:
-            con.close()
-    except sqlite3.Error as e:
-        raise TransientError(f"eia: the catalogue cannot be read ({e!r}), so the changed CSVs have no names; the stored "
-                             f"datasets stay pending") from e
-    if not served:
-        return None, "the catalogue holds no eia id", 0
+        return {r[0][len(SOURCE) + 1:] for r in con.execute(
+            "SELECT series_id FROM series WHERE series_id >= ? AND series_id < ?", (f"{SOURCE}:", f"{SOURCE};"))}
+    finally:
+        con.close()
+
+
+def _ids_of(path, served, changed=None) -> tuple:
+    """({catalogue id without 'eia:': newest date in this file}, series that no id serves) for the series `changed`, or
+    for all series of the file. (None, 0): the file cannot be read.
+
+    A series belongs to EVERY id that is the series itself or a dot-prefix of it: the rule of
+    econdl._resolve._resolve_eia, so the ids are those whose CSV reads the series. The date is the newest of ALL series
+    of the id. A removed series counts for the ids that still have other rows here."""
+    from ... import orchestrate                              # noqa: PLC0415
+    series = cursors_from_parquet(path, key_col="series_id", cap=0)         # EIA keys on series_id; 0 = not cut
+    if not series:                                           # {} is also its answer for a file that it cannot read
+        return None, 0
+    newest, hit, unserved = {}, set(), 0
+    for key, last in series.items():
+        ids = orchestrate._dot_table_ids(key, served)
+        for i in ids:
+            if last > newest.get(i, ""):
+                newest[i] = last
+        if changed is None or key in changed:
+            unserved += not ids
+            hit.update(ids)
+    for key in (changed or set()) - series.keys():
+        hit.update(orchestrate._dot_table_ids(key, served))
+    return {i: newest[i] for i in hit if i in newest}, unserved
+
+
+def _differs(old_path, new_path) -> set:
+    """The series whose rows are not the same in the two files, a series of only one of them included.
+
+    Per series: the number of rows and the sum of a 64-bit hash of each row, so the order of the rows does not matter, a
+    row that is there twice counts twice (EBA has such rows, see DEDUP), and memory follows the number of series, not of
+    rows. A change that leaves both equal is possible, at about 1 in 2^64 for a changed series."""
+    import duckdb                                            # noqa: PLC0415
+    one = ("SELECT series_id, count(*) AS n, sum(hash(obs_date, value, period, freq)) AS h FROM read_parquet(?) "
+           "GROUP BY series_id")
+    con = duckdb.connect()
+    try:
+        con.execute("SET memory_limit='6GB'")
+        con.execute("SET threads=8")
+        con.execute("SET temp_directory=''")                 # no spill: above the limit it fails, and all is reported
+        return {r[0] for r in con.execute(
+            f"SELECT coalesce(a.series_id, b.series_id) FROM ({one}) a FULL JOIN ({one}) b ON a.series_id = b.series_id "
+            "WHERE a.n IS DISTINCT FROM b.n OR a.h IS DISTINCT FROM b.h", [old_path, new_path]).fetchall()}
+    finally:
+        con.close()
+
+
+def _owed_before(key, pending, sidecar) -> "dict | None":
+    """{catalogue id: date} whose CSVs do not follow the stored file of this dataset. None: not known."""
+    if key in pending.parts:
+        info = pending.parts[key][1]
+        return None if info is None else info["ids"]
+    done = sidecar.get(CSV_DONE, {})
+    return {} if key in done and done[key] == sidecar.get(key) else None
+
+
+def _compared(key, old_path, new_path, owed) -> "dict | None":
+    """{"ids": the changed catalogue ids and those in `owed`, "unserved": number}, or None: report every series."""
+    try:
+        served, changed = _served(), _differs(old_path, new_path)
+        ids, unserved = _ids_of(new_path, served, changed)
+        if not served or ids is None:
+            return None
+    except Exception as e:                                   # noqa: BLE001 - too much is reported, never too little
+        print(f"[eia] {key}: the old and the new file are not compared ({e!r}); all its series are reported", flush=True)
+        return None
+    print(f"[eia] {key}: {len(changed):,} series changed, {len(ids):,} catalogue ids", flush=True)
+    return {"ids": {**owed, **ids}, "unserved": unserved}
+
+
+def _changed_ids(parts, path_of) -> tuple:
+    """({catalogue id without 'eia:': newest date}, reason why that is not the complete list or '', changed series that
+    no catalogue id serves) for the pending parts. The first element is None when the catalogue holds no eia id."""
     ids: dict = {}
-    unread, unserved = [], 0
-    for path in paths:
-        series = cursors_from_parquet(path, key_col="series_id", cap=0)     # EIA keys on series_id; 0 = not cut
-        if not series:                                       # {} is also its answer for a file that it cannot read
-            unread.append(os.path.basename(path))
-        for key, last in series.items():
-            hit = orchestrate._dot_table_ids(key, served)
-            unserved += not hit
-            for i in hit:
-                if last > ids.get(i, ""):
-                    ids[i] = last
+    served, unread, unserved = None, [], 0
+    for part in sorted(parts):
+        info = parts[part][1]
+        if info is None:
+            if served is None:
+                try:
+                    served = _served()
+                except sqlite3.Error as e:
+                    raise TransientError(f"eia: the catalogue cannot be read ({e!r}), so the changed CSVs have no "
+                                         f"names; the stored datasets stay pending") from e
+                if not served:
+                    return None, "the catalogue holds no eia id", 0
+            got, n = _ids_of(path_of(part), served)
+            if got is None:
+                unread.append(os.path.basename(path_of(part)))
+                continue
+        else:
+            got, n = info["ids"], info["unserved"]
+        unserved += n
+        for i, last in got.items():
+            if last > ids.get(i, ""):
+                ids[i] = last
     if unread:
         return ids, f"no series read from {', '.join(unread)}", unserved
     if len(ids) > CURSOR_CAP:
@@ -172,7 +259,13 @@ def update(unit, since) -> Result:
         return os.path.join(out_dir, _safe(key) + ".parquet")
     sidecar = _load(out_dir)
     pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar), path_of)
-    pending.begin()
+
+    def settle(parts):
+        stamps = {k: v for k, (v, _info) in parts.items()}
+        sidecar.update(stamps)
+        sidecar.setdefault(CSV_DONE, {}).update(stamps)
+        _save(out_dir, sidecar)
+    pending.begin(settle)
     tally = Tally()
     published = 0
     unchanged = 0
@@ -197,20 +290,33 @@ def update(unit, since) -> Result:
             continue
 
         zip_path = os.path.join(ig.RAW, safe + ".zip")
+        old_path, info = data_path + ".old", None            # info None: every series of the dataset is reported
         try:
             if not ig.download(url, zip_path):
                 tally.transient_unit(key)
                 continue
-            pending.forget([key])                            # write_dataset writes over the file in place
+            owed = _owed_before(key, pending, sidecar)
+            if owed is not None and not _csv_pending.not_the_stored_file(data_path):
+                os.replace(data_path, old_path)
+            else:
+                owed = None
+            # From here to pending.save() the CSVs of this dataset are not known to follow its file. Written down FIRST:
+            # a pass that dies in between leaves a file that a later comparison would call unchanged.
+            pending.forget([key])
+            if sidecar.get(CSV_DONE, {}).pop(key, None) is not None:
+                _save(out_dir, sidecar)
             stats = ig.write_dataset(key, zip_path)
+            if owed is not None and os.path.exists(data_path):
+                info = _compared(key, old_path, data_path, owed)
         except Exception:                                    # noqa: BLE001
             tally.transient_unit(key)
             continue
         finally:
-            try:
-                os.remove(zip_path)                          # never let a stale zip satisfy a later run
-            except OSError:
-                pass
+            for p in (zip_path, old_path):                   # never let a stale zip satisfy a later run
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
         # write_dataset returns n_obs / n_series / n_categories — READ from its actual return,
         # not guessed. A wrong key here is not cosmetic: n_rows 0 means tally.added stays 0,
@@ -228,7 +334,7 @@ def update(unit, since) -> Result:
                 blob.publish_file(p)
         published += n_rows
         tally.added_unit(n_rows, key)
-        pending.replaced(key, stamp)                         # ONLY after publishing
+        pending.replaced(key, stamp, info)                   # ONLY after publishing
         pending.save()                                       # now: a pass that dies later need not download it again
 
     for key in sorted(pending.owed):
@@ -236,7 +342,7 @@ def update(unit, since) -> Result:
     if unchanged:
         print(f"[eia] {unchanged}/{len(ds)} dataset(s) unchanged by manifest last_updated — "
               f"skipped", flush=True)
-    ids, cut, unserved = _changed_ids([path_of(k) for k in sorted(pending.parts)]) if pending.parts else ({}, "", 0)
+    ids, cut, unserved = _changed_ids(pending.parts, path_of) if pending.parts else ({}, "", 0)
     if cut:
         print(f"[eia] the list of changed CSVs is not complete: {cut}; cursor_cap_hit is set, so the orchestrator "
               f"books a full re-derive debt", flush=True)
@@ -248,6 +354,6 @@ def update(unit, since) -> Result:
     if pending.parts and not cut:
         res.changed_keys = ids                               # complete; {} = no CSV reads any of these series
     notes = [res.error, cut and f"CSV list not complete: {cut}",
-             unserved and f"csv coverage note: {unserved:,} changed series have no catalogue id"]   # base.NON_FAILURE_NOTES
+             unserved and f"csv coverage note: {unserved:,} changed series have no catalogue id"]   # NON_FAILURE_NOTES
     res.error = "; ".join(x for x in notes if x) or None
     return res
