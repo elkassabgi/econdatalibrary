@@ -430,8 +430,8 @@ def test_damodaran_asks_only_the_missing_workbook_again(here, monkeypatch):
     assert _passes(m, asked) == [["a", "b", "c"], ["a"], ["a"]]
 
 
-def test_edgar_jrc_a_refused_merge_does_not_ask_every_file_on_each_run(here, monkeypatch):
-    """The refusal returns early. The pass must settle its cycle there too, and name the missing file."""
+def test_edgar_jrc_a_refused_merge_visits_nothing_and_stays_visible(here, monkeypatch):
+    """No row was stored, so every file is asked on each run, and each note has the refusal and the missing file."""
     from updater.strategies.fetchers import edgar_jrc as m
     d, asked = here(m), []
     _store(d / "edgar_jrc.parquet", ["EDGAR:G1:USA"])
@@ -443,10 +443,13 @@ def test_edgar_jrc_a_refused_merge_does_not_ask_every_file_on_each_run(here, mon
     def _refuse(*a, **k):
         raise DefinitiveError("refusing shrink")
     monkeypatch.setattr(m.merge, "merge_and_write", _refuse)
-    res = m.update(UNIT, None)
-    assert res.status == "partial" and res.error.startswith("BLOCKER"), res.error
-    assert "1/3 sub-unit(s) transient-failed; will retry [G1: " in res.error, res.error
-    assert _passes(m, asked) == [["G1"]] * 3
+    for _ in range(3):
+        asked.clear()
+        res = m.update(UNIT, None)
+        assert res.status == "partial" and res.error.startswith("BLOCKER"), res.error
+        assert "1/3 sub-unit(s) transient-failed; will retry [G1: " in res.error, res.error
+        assert "rest note" not in res.error, "nothing rests"
+        assert asked == ["G1", "G2", "G3"] and not (d / "_cycle.json").exists()
 
 
 def test_damodaran_a_new_edition_during_a_rest_does_not_wait_a_year(here, monkeypatch):
