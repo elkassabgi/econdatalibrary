@@ -32,7 +32,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import DefinitiveError
 from ..base import Result
-from ._common import HeldKeys, Tally, finalize
+from ._common import SWEEP_DAYS, HeldKeys, RotationCycle, Tally, finalize
 from ._vintage import UA
 
 SOURCE = "edgar_jrc"
@@ -215,8 +215,13 @@ def update(unit, since) -> Result:
     tally = Tally()
     held = HeldKeys(path, 2)
 
+    # One missing file keeps the source partial and due on every run: ask that file, not all of them.
+    cycle = RotationCycle(out_dir, [gas for gas, _f, _b in DATASETS], sweep_days=SWEEP_DAYS)
     all_keys, all_dates, all_vals = [], [], []
     for gas, filename, base_url in DATASETS:
+        if cycle.done(gas):
+            continue
+        cycle.step(gas, tally)
         data, kind = _fetch(base_url + filename)
         if kind == "transient":
             tally.transient_unit(f"{gas}: fetch failed")
@@ -231,10 +236,13 @@ def update(unit, since) -> Result:
         all_keys.extend(k); all_dates.extend(d); all_vals.extend(v)
         tally.added_unit(len(v))     # rows parsed from this gas (added counted post-merge below)
 
+    cycle.step(None, tally)
     # No good data parsed from any file -> let finalize decide (transient -> partial;
     # all-missing over a large window -> DefinitiveError; structural -> DefinitiveError).
     if not all_vals:
-        return finalize(tally, before, None, source=SOURCE)
+        res = finalize(tally, before, None, source=SOURCE, empty_window_floor=cycle.floor(tally))
+        cycle.settle(tally)
+        return res
 
     tbl = pa.table({
         "series_key": pa.array(all_keys, pa.string()),
@@ -260,4 +268,7 @@ def update(unit, since) -> Result:
     # the status reflects actual additions (not gross parsed rows, which dedup away).
     net_new = max(0, n - before)
     tally.added = net_new
-    return finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))
+    res = finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl),
+                   empty_window_floor=cycle.floor(tally))
+    cycle.settle(tally)                      # after the merge: a visited gas is a stored one
+    return res

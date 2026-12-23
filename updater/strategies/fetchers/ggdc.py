@@ -34,7 +34,7 @@ import requests
 
 from ... import config, blob, merge
 from ..base import Result
-from ._common import Tally, finalize
+from ._common import RotationCycle, Tally, finalize
 from ._vintage import http_vintage, UA
 
 SOURCE = "ggdc"
@@ -199,9 +199,16 @@ def update(unit, since) -> Result:
     last_obs = None
     cursors: dict = {}
 
+    # One missing workbook keeps the source partial and due on every run: ask that one, not all four. 6.3 days is
+    # this source's own cadence (irregular: 7 days x 0.9), so the others are looked at as often as when it is well.
+    cycle = RotationCycle(out_dir, [c[0] for c in components], sweep_days=6.3)
     for fname, url, sheets, prefix, id_cols, min_year in components:
         path = os.path.join(out_dir, fname)
         before = blob.row_count(path)
+        if cycle.done(fname):
+            total_rows += before
+            continue
+        cycle.step(fname, tally)
 
         data, outcome = _fetch(url)
         if outcome == "transient":
@@ -243,4 +250,7 @@ def update(unit, since) -> Result:
         _series_maxes(keys, dates, cursors)
 
     cursors_iso = {k: v.isoformat() for k, v in cursors.items()}
-    return finalize(tally, total_rows, last_obs, source=SOURCE, series_cursors=cursors_iso)
+    cycle.step(None, tally)
+    res = finalize(tally, total_rows, last_obs, source=SOURCE, series_cursors=cursors_iso)
+    cycle.settle(tally)
+    return res

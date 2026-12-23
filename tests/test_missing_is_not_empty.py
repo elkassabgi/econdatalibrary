@@ -338,3 +338,140 @@ def test_unhcr(here, monkeypatch, fault, says):
     assert res.status == "partial" and f"population {year - 1}: " in res.error and says in res.error
     assert "idmc" not in res.error, "nothing of idmc is stored"
     assert pq.read_metadata(d / m.PARQUET).num_rows == 2
+
+
+# ---- a known fault must not cost a full sweep on every run -----------------------------------------------------------
+
+def _passes(m, asked, n=3):
+    """What each of n passes asked. Every pass is partial and names the fault."""
+    out = []
+    for _ in range(n):
+        asked.clear()
+        res = m() if callable(m) else m.update(UNIT, None)
+        assert res.status == "partial", res.error
+        out.append(sorted(set(asked)))
+    return out
+
+
+def test_edgar_jrc_asks_only_the_missing_file_again(here, monkeypatch):
+    from updater.strategies.fetchers import edgar_jrc as m
+    d, asked = here(m), []
+    _store(d / "edgar_jrc.parquet", ["EDGAR:G1:USA"])
+    monkeypatch.setattr(m, "DATASETS", [(g, f"{g}.zip", "http://x/") for g in ("G1", "G2", "G3")])
+    monkeypatch.setattr(m, "_parse_zip", lambda data, gas: ([f"EDGAR:{gas}:USA"], [dt.date(2024, 12, 31)], [2.0]))
+    monkeypatch.setattr(m.requests, "get", lambda url, **k: asked.append(url[-6:-4]) or (
+        _answer(404) if "G1" in url else _answer(200, b"PK" + b"x" * 2000)))
+    assert _passes(m, asked) == [["G1", "G2", "G3"], ["G1"], ["G1"]]
+
+
+def test_damodaran_asks_only_the_missing_workbook_again(here, monkeypatch):
+    from updater.strategies.fetchers import damodaran as m
+    d, asked = here(m), []
+    _store(d / "damodaran.parquet", ["DAMODARAN:a:x:US"])
+    monkeypatch.setattr(m, "_ingest_mod", lambda: types.SimpleNamespace(
+        ANNUAL_DATASETS=[(n, f"http://x/{n}.xlsx", "country") for n in ("a", "b", "c")],
+        parse_dataset=lambda data, ds, url, sheets: ([f"DAMODARAN:{ds}:x:US"], [dt.date(2026, 1, 1)], [2.0])))
+    monkeypatch.setattr(m.requests, "get", lambda url, **k: asked.append(url[9]) or (
+        _answer(404) if "/a." in url else _answer(200, b"x" * 2000)))
+    assert _passes(m, asked) == [["a", "b", "c"], ["a"], ["a"]]
+
+
+def test_ggdc_asks_only_the_missing_workbook_again(here, monkeypatch):
+    from updater.strategies.fetchers import ggdc as m
+    d, asked = here(m), []
+    _store(d / "pwt10.parquet", ["PWT10:USA:rgdpe"])
+    monkeypatch.setattr(m, "_ingest_mod", lambda: types.SimpleNamespace(
+        PWT_URL="http://x/10", PWT11_URL="http://x/11", MADDISON_URL="http://x/20", MAD23_URL="http://x/23",
+        PWT_ID_COLS=set()))
+    monkeypatch.setattr(m, "_parse_panel", lambda data, sheets, prefix, *a: (
+        [f"{prefix}:USA:x"], [dt.date(2023, 12, 31)], [2.0]))
+    monkeypatch.setattr(m.requests, "get", lambda url, **k: asked.append(url[-2:]) or (
+        _answer(404) if url.endswith("/10") else _answer(200, b"x" * 20_000)))
+    assert _passes(m, asked) == [["10", "11", "20", "23"], ["10"], ["10"]]
+    assert m.update(UNIT, None).obs == 4, "the files that were not asked still count"
+
+
+def test_who_asks_only_the_emptied_indicator_again(here, monkeypatch):
+    from updater.strategies.fetchers import _who_base as m
+    here(m)
+    asked = []
+    monkeypatch.setattr(m, "_published_indicators", lambda source_id, prefix: ["GONE", "GOOD", "WELL"])
+
+    def _get(url):
+        code = url.rsplit("/", 1)[1]
+        asked.append(code)
+        return {"value": [] if code == "GONE" else [
+            {"IndicatorCode": code, "SpatialDim": "FRA", "TimeDim": 2024, "NumericValue": 3.0}]}
+    monkeypatch.setattr(m, "_get", _get)
+    assert _passes(lambda: m.run("who_sdg", "WHO_SDG"), asked) == [["GONE", "GOOD", "WELL"], ["GONE"], ["GONE"]]
+
+
+def _deadline(allow):
+    """Lets `allow` units start in one pass."""
+    left = [allow]
+
+    def spent():
+        left[0] -= 1
+        return left[0] < 0
+    return lambda minutes=None: types.SimpleNamespace(spent=spent, elapsed_min=lambda: 30.0, budget_min=30.0)
+
+
+def test_worldbank_wdi_passes_share_one_cycle(here, monkeypatch):
+    """A pass that the budget stopped read ok. Now the passes complete one sweep, and then ask only what is gone."""
+    from updater.strategies.fetchers import worldbank_wdi as m
+    d, asked = here(m), []
+    _store(d / "worldbank_wdi.parquet", ["WDI:GONE:FRA"])
+    monkeypatch.setattr(m, "_country_map", lambda: {})
+    monkeypatch.setattr(m, "_list_indicators", lambda: ["A", "B", "C", "GONE"])
+    monkeypatch.setattr(m, "_window", lambda path, since: (2020, 2026))
+
+    def _get(url, params):
+        code = url.rsplit("/", 1)[1]
+        asked.append(code)
+        return None if code == "GONE" else [{"pages": 1}, [{"value": 3.0, "countryiso3code": "FRA", "date": "2024"}]]
+    monkeypatch.setattr(m, "_get_json", _get)
+    monkeypatch.setattr(m, "Deadline", _deadline(2))
+    res = m.update(UNIT, None)
+    assert asked == ["A", "B"] and res.status == "partial" and "2 deferred by budget" in res.error, res.error
+    monkeypatch.setattr(m, "Deadline", _deadline(99))
+    assert _passes(m, asked) == [["C", "GONE"], ["GONE"], ["GONE"]]
+    assert set(pq.read_table(d / "worldbank_wdi.parquet").column("series_key").to_pylist()) == {
+        "WDI:A:FRA", "WDI:B:FRA", "WDI:C:FRA", "WDI:GONE:FRA"}
+
+
+def test_worldbank_wdi_a_merge_that_raises_leaves_every_indicator_owed(here, monkeypatch):
+    from updater.strategies.fetchers import worldbank_wdi as m
+    here(m)
+    asked = []
+    monkeypatch.setattr(m, "_country_map", lambda: {})
+    monkeypatch.setattr(m, "_list_indicators", lambda: ["A", "B"])
+    monkeypatch.setattr(m, "_get_json", lambda url, params: asked.append(url.rsplit("/", 1)[1]) or [
+        {"pages": 1}, [{"value": 3.0, "countryiso3code": "FRA", "date": "2024"}]])
+
+    def _refuse(*a, **k):
+        raise DefinitiveError("pretend the guard refused")
+    for _ in range(2):
+        asked.clear()
+        with monkeypatch.context() as mp, pytest.raises(DefinitiveError):
+            mp.setattr(m.merge, "merge_and_write", _refuse)
+            m.update(UNIT, None)
+        assert sorted(asked) == ["A", "B"], "nothing was stored, so nothing is done"
+
+
+def test_unhcr_passes_share_one_cycle(here, monkeypatch):
+    from updater.strategies.fetchers import unhcr as m
+    d, asked = here(m), []
+    year = dt.date.today().year
+    monkeypatch.setattr(m, "ENDPOINTS", ("population", "idmc"))
+    monkeypatch.setattr(m, "LOOKBACK_YEARS", 0)
+    _store(d / m.PARQUET, ["population:refugees:FRA:DEU"], [dt.date(year - 1, 12, 31)])
+
+    def _get(sess, url):
+        what = f"{url.split('/')[-2]} {url.rsplit('=', 1)[1]}"
+        asked.append(what)
+        return None if what == f"population {year - 1}" else {"items": [], "maxPages": 1}
+    monkeypatch.setattr(m, "_get_json", _get)
+    monkeypatch.setattr(m, "Deadline", _deadline(3))
+    gone = f"population {year - 1}"
+    assert _passes(m, asked) == [sorted([gone, f"population {year}", f"idmc {year - 1}"]),
+                                 sorted([gone, f"idmc {year}"]), [gone]]

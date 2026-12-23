@@ -25,7 +25,7 @@ import requests
 
 from ... import config, blob, merge
 from ..base import Result
-from ._common import HeldKeys, Tally, finalize
+from ._common import SWEEP_DAYS, HeldKeys, RotationCycle, Tally, finalize
 from ._vintage import http_vintage, UA
 
 SOURCE = "damodaran"
@@ -140,8 +140,13 @@ def update(unit, since) -> Result:
 
     ing = _ingest_mod()
 
+    # One missing workbook keeps the source partial and due on every run: ask that one, not all of them.
+    cycle = RotationCycle(out_dir, [e[0] for e in ing.ANNUAL_DATASETS], sweep_days=SWEEP_DAYS)
     all_keys, all_dates, all_vals = [], [], []
     for entry in ing.ANNUAL_DATASETS:
+        if cycle.done(entry[0]):
+            continue
+        cycle.step(entry[0], tally)
         if len(entry) == 4:
             dataset, url, _entity_type, specific_sheets = entry
         else:
@@ -173,9 +178,12 @@ def update(unit, since) -> Result:
             # 200 with a real (>500B) body but 0 rows parsed -> structural break.
             tally.structural_unit(f"{dataset}: real body parsed 0 rows")
 
+    cycle.step(None, tally)
     # If nothing parsed (all transient, or guards not yet tripped), don't write.
     if not all_vals:
-        return finalize(tally, before, None, source=SOURCE)
+        res = finalize(tally, before, None, source=SOURCE, empty_window_floor=cycle.floor(tally))
+        cycle.settle(tally)
+        return res
 
     tbl = pa.table({
         "series_key": pa.array(all_keys, pa.string()),
@@ -229,4 +237,7 @@ def update(unit, since) -> Result:
         tally.added += new_rows
     else:
         tally.empty += 1
-    return finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(all_keys, all_dates))
+    res = finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(all_keys, all_dates),
+                   empty_window_floor=cycle.floor(tally))
+    cycle.settle(tally)                      # after the merge: a visited workbook is a stored one
+    return res

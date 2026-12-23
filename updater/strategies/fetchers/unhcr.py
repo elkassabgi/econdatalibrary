@@ -25,7 +25,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after,
+from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, load_rotation, rotate_after,
                       save_rotation)
 
 SOURCE = "unhcr"
@@ -179,7 +179,11 @@ def update(unit, since) -> Result:
     budget_min = float(os.environ.get("UNHCR_BUDGET_MIN", "30"))
     dl = Deadline(minutes=budget_min)
     grid = [(e, y) for e in ENDPOINTS for y in years]
-    order = rotate_after(grid, load_rotation(out_dir), key=lambda t: f"{t[0]}:{t[1]}")
+    # The passes share one cycle: a pass that the budget stopped books the rest as deferred (it read `ok` and
+    # waited a year), and a year that we hold and that UNHCR does not give costs one request, not the grid.
+    cycle = RotationCycle(out_dir, [f"{e}:{y}" for e, y in grid], sweep_days=SWEEP_DAYS)
+    order = [t for t in rotate_after(grid, load_rotation(out_dir), key=lambda t: f"{t[0]}:{t[1]}")
+             if not cycle.done(f"{t[0]}:{t[1]}")]
     stopped_early = False
     last_task = ""
     done_tasks = 0
@@ -194,6 +198,7 @@ def update(unit, since) -> Result:
             break
         done_tasks += 1
         last_task = f"{endpoint}:{yr}"
+        cycle.step(last_task, tally)
         try:
             n = _fetch_endpoint_year(sess, endpoint, yr, keys, dates, vals)
         except TransientError as e:
@@ -209,6 +214,9 @@ def update(unit, since) -> Result:
                                held=(endpoint, yr) in held)
         time.sleep(RATE)
 
+    cycle.step(None, tally)
+    if stopped_early:
+        cycle.defer_unvisited(tally, skip_failed=True)
     if last_task:
         save_rotation(out_dir, last_task)
 
@@ -230,8 +238,10 @@ def update(unit, since) -> Result:
     # The floor must be measured against the endpoint-years this tick ATTEMPTED; against the
     # whole grid a bounded pass would read as a wholesale outage every time.
     floor = (done_tasks + 1) if stopped_early else (len(ENDPOINTS) * max(1, len(years)) + 1)
-    return finalize(tally, total, last_obs, source=SOURCE, series_cursors=cursors,
-                    empty_window_floor=max(floor, 1))
+    res = finalize(tally, total, last_obs, source=SOURCE, series_cursors=cursors,
+                   empty_window_floor=max(floor, 1))
+    cycle.settle(tally)                      # after the merge: a visited year is a stored one
+    return res
 
 
 def _series_maxes(tbl):
