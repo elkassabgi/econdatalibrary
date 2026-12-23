@@ -791,8 +791,39 @@ def test_a_round_is_refused_when_it_reads_one_catalogue_and_would_write_another(
             mp.setattr(obj, name, str(tmp_path / "other"))
             with pytest.raises(SystemExit, match=f"reads the {what}"):
                 rnd.round()
+        assert f"reads the {what}" in rnd.status()["off"], "the mail shows the reason"
     assert rnd.store.log == []
-    assert rnd.round() == 0 and rnd.store.log
+    assert rnd.round() == 0 and rnd.store.log and rnd.status()["off"] == ""
+
+
+class KilledInTheStep(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("fault", [ValueError, KilledInTheStep])
+def test_no_id_is_lost_when_the_step_ends_before_its_record_is_written(rnd, monkeypatch, fault):
+    """The rows are in the catalogue, and catalogue_owed.txt does not have them yet."""
+    rnd.catalogue("T")
+    rnd.local("T", MORE), rnd.served("T", BASE), rnd.local("NEW1", MORE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00", NEW1="A title")
+    real, reads, owed = p.catalogue_rows, [], rnd.work / "cbs_nl" / "catalogue_owed.txt"
+
+    def second_fails(source):
+        reads.append(source)
+        if len(reads) == 2:
+            raise fault("planted")
+        return real(source)
+    monkeypatch.setattr(p, "catalogue_rows", second_fails)
+    if fault is ValueError:
+        assert rnd.round() == 1 and "ValueError" in rnd.status()["steps_failed"][0]
+    else:
+        with pytest.raises(KilledInTheStep):
+            rnd.round()
+    assert "cbs_nl:NEW1" in rnd.rows() and rnd.rows()["cbs_nl:T"][1:] == ("2020-01-01", "2021-01-01") and not owed.exists()
+    n = len(rnd.store.log)
+    assert rnd.round() == 0 and len(rnd.store.log) == n, "nothing is sent again"
+    assert owed.read_text().split() == ["cbs_nl:NEW1", "cbs_nl:T"] and rnd.status()["not_in_search"] == ["cbs_nl:NEW1"]
+    assert not (rnd.work / "cbs_nl" / ("dates.tsv" + p.BEFORE)).exists()
 
 
 def test_a_catalogue_step_that_fails_half_way_is_said_recorded_and_done_again(rnd, monkeypatch, capsys):

@@ -437,7 +437,7 @@ def local_publish_lines(beat, now: dt.datetime) -> list:
             out.append(head + "ATTENTION it never ran on the workstation")
             continue
         if s.get("off"):
-            out.append(head + f"ATTENTION switched off: {str(s['off'])[:120]}")
+            out.append(head + f"ATTENTION switched off: {str(s['off'])[:300]}")
             continue
         try:
             age = _age_h(s["measured_utc"], now)

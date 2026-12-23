@@ -755,6 +755,9 @@ def titles_of(source: str, folder: str) -> dict:
     return g.titles_of(source, folder)
 
 
+BEFORE = ".before.json"                         # dates.tsv + this: the catalogue rows before a step whose record is not written yet
+
+
 def one_catalogue(data: str) -> None:
     """Refuse a round whose catalogue step would write another catalogue than the ids are read from, or list the tables of
     another folder. $ECONDL_CATALOG moves only the reading; the writers have one path (core/catalog_path)."""
@@ -774,21 +777,35 @@ def fault(e: BaseException) -> str:
         tb = tb.tb_next
     at = f" at {os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}" if tb else ""
     ours = isinstance(e, (Failed, FileNotFoundError, cutover.CutoverRefused, SystemExit)) or type(e).__module__ == "sqlite3"
-    return f"{type(e).__name__}{at}" + (f": {str(e)[:300]}" if ours else "")
+    first = f", after {fault(e.__context__)}" if e.__context__ else ""          # a second fault does not hide the first
+    return f"{type(e).__name__}{at}" + (f": {str(e)[:300]}" if ours else "") + first
+
+
+def catalogue_rows(source: str) -> dict:
+    """{series id: [start date, end date]} of the catalogue that the writers change."""
+    from core import catalog_path                                     # noqa: PLC0415
+    con = catalog_path.connect()
+    try:
+        return {r[0]: [r[1], r[2]] for r in
+                con.execute("SELECT series_id, start_date, end_date FROM series WHERE source_id=?", (source,))}
+    finally:
+        con.close()
 
 
 def catalogue_step(source: str, dates: str, owed: str | None, not_these: set, new: list) -> None:
     """List every published table that has no catalogue row, and refresh the dates. The new ids are added to `new`, and the
     ids of all changed rows to `owed` (None after T0: the local catalogue is then the public one), also when the step fails
-    half way: tools/selfhost/reconcile/writers.tsv names `owed` as the record of this tool's rows. `not_these`: tables that a
-    person took out or forbade; a file of them can still be served, and the listing would bring them back."""
+    half way: tools/selfhost/reconcile/writers.tsv names `owed` as the record of this tool's rows. The rows as they were stand
+    in a file until `owed` is written: after a kill or a failed second read, the next round compares with that file, so no id
+    is lost. `not_these`: tables that a person took out or forbade; a file of them can still be served, and the listing would
+    bring them back."""
     from core import catalog_path                                     # noqa: PLC0415
-    from core.derive_csv import _catalog_ids                          # noqa: PLC0415
     from tools import catalog_table_grain as g                        # noqa: PLC0415
-    before = {sid for sid, _s in _catalog_ids(None, [source])}
-    changed = dates + ".ids"
-    if os.path.exists(changed):
-        os.remove(changed)
+    kept = dates + BEFORE
+    if not os.path.exists(kept):
+        write_json(kept, catalogue_rows(source))
+    with open(kept, encoding="utf-8") as fh:                          # one that cannot be read raises: nothing is written
+        before = json.load(fh)
     skip = dates + ".not_listed"
     with open(skip, "w", encoding="utf-8", newline="\n") as fh:
         fh.writelines(t + "\n" for t in sorted(not_these))
@@ -797,12 +814,14 @@ def catalogue_step(source: str, dates: str, owed: str | None, not_these: set, ne
             if g.main([source, "--apply", "--exclude-from", skip]) or g.main([source, "--dates-from", dates, "--apply"]):
                 raise Failed("the catalogue step refused")
     finally:
-        new += sorted({sid for sid, _s in _catalog_ids(None, [source])} - before)
+        after = catalogue_rows(source)
+        new += sorted(set(after) - set(before))
         if owed:
-            ids = set(new) | read_ids(changed) | read_ids(owed)
+            ids = {s for s, row in after.items() if before.get(s) != row} | read_ids(owed)
             with open(owed + ".tmp", "w", encoding="utf-8", newline="\n") as fh:
                 fh.writelines(s + "\n" for s in sorted(ids))
             os.replace(owed + ".tmp", owed)
+        os.remove(kept)
 
 
 def read_ids(path: str | None) -> set:
@@ -993,7 +1012,12 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
                   f"no crawl round ended since the last publish round (crawl {crawled}, done {status.get('round_done')})"))
             return 0
         if a.apply:
-            one_catalogue(a.data)                                     # before the first upload
+            try:
+                one_catalogue(a.data)                                 # before the first upload
+            except (Exception, SystemExit) as e:                      # noqa: BLE001
+                status["off"] = str(e) if isinstance(e, SystemExit) else fault(e)      # the mail shows it
+                write_json(status_path, status)
+                raise
         status["running_since"] = status["measured_utc"]              # end_round empties it
         write_json(status_path, status)
         own = os.path.join(work, "reasons.json")
@@ -1156,8 +1180,8 @@ def end_round(pub, a, status: dict, status_path: str, crawled: str, result: dict
     if a.apply:
         proved = settled(past)
         try:
-            # a step that failed last time is done again, also when nothing new was sent since
-            if sent or status.get("steps_failed") or any(t in proved for t in unlisted):
+            # a step that failed or was killed last time is done again, also when nothing new was sent since
+            if sent or status.get("steps_failed") or os.path.exists(dates + BEFORE) or any(t in proved for t in unlisted):
                 catalogue_step(a.source, dates, owed, not_these, listed_now)
         except (Exception, SystemExit) as e:                          # noqa: BLE001
             steps.append(f"catalogue: {fault(e)}")
