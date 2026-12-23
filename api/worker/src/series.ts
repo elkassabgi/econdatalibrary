@@ -47,7 +47,7 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow, SourceRow, LicenseRow } from "./types.ts";
-import { headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
+import { etrNote, headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE } from "./sql.ts";
 import {
   csv, csvStream, csvPassthrough, json, notFound, notMigrated, dataUnavailable, resolverEmpty,
@@ -159,7 +159,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
     // education, ethnicity and survey. Those rows are different populations, not duplicates, and
     // nothing in the CSV separates them. Said out loud until the key is repaired, because the
     // alternative is delivering it as if it were clean.
-    headerRows("Caveat", source === "idb" ? IDB_CAVEAT : null) +
+    headerRows("Caveat", source === "idb" ? IDB_CAVEAT : source === "etr" ? etrNote(seriesId) : null) +
     row("Homepage", src?.homepage) +
     row("Terms", src?.terms_url) +
     row("Cite as", citation) +
