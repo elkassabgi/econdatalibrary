@@ -142,3 +142,19 @@ def test_damodaran(here, monkeypatch):
     assert res.status == "partial" and "a: HTTP 404, 4 bytes, no workbook at http://x/a.xlsx" in res.error
     assert "c.xlsx" not in res.error, "nothing of c is stored"
     assert pq.read_metadata(d / "damodaran.parquet").num_rows == 3
+
+
+def test_ggdc(here, monkeypatch):
+    from updater.strategies.fetchers import ggdc as m
+    d = here(m)
+    _store(d / "pwt10.parquet", ["PWT10:USA:rgdpe"])
+    monkeypatch.setattr(m, "_ingest_mod", lambda: types.SimpleNamespace(
+        PWT_URL="http://x/10", PWT11_URL="http://x/11", MADDISON_URL="http://x/20", MAD23_URL="http://x/23",
+        PWT_ID_COLS=set()))
+    monkeypatch.setattr(m, "_parse_panel", lambda *a: (["PWT11:USA:rgdpe"], [dt.date(2023, 12, 31)], [2.0]))
+    monkeypatch.setattr(m.requests, "get",
+                        lambda url, **k: _answer(200, b"x" * 20_000) if url.endswith("/11") else _answer(404))
+    res = m.update(UNIT, None)
+    assert res.status == "partial" and "pwt10.parquet: HTTP 404, 0 bytes, no workbook at http://x/10" in res.error
+    assert "maddison" not in res.error, "nothing of it is stored"
+    assert (d / "pwt11.parquet").exists() and pq.read_metadata(d / "pwt10.parquet").num_rows == 1
