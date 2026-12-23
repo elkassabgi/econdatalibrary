@@ -310,10 +310,115 @@ def test_an_owed_id_that_left_the_catalogue_is_named(bls, monkeypatch, capsys):
     assert len(said) == 1 and CORE in said[0] and CPI not in said[0]
 
 
-def test_a_table_id_is_refused_until_the_code_can_read_it(settled, monkeypatch):
-    monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {"table:ca#CAU00"})
-    with pytest.raises(DefinitiveError, match="table:ca#CAU00"):
+@pytest.mark.parametrize("odd", ["table:cax", "table:ca#", "table:CA", "group:ca"])
+def test_an_id_of_an_unknown_form_stops_the_pass_before_a_read(settled, monkeypatch, odd):
+    monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {odd})
+    settled.publish("cu", {(CPI, 2026, 11): 336.04})
+    settled.reads.clear()
+    with pytest.raises(DefinitiveError, match=odd):
         B.update(None, None)
+    assert settled.reads == [] and settled.store(CPI, N) is None
+
+
+# ---- bls, table ids ------------------------------------------------------------------------------------------
+
+HEAD_0, HEAD_9, OTHER_CU = "table:ca#CAUR0000", "table:ca#CAUR9999", "table:cu:other"
+TABLES = PUBLIC | {HEAD_0, HEAD_9, OTHER_CU}
+
+
+@pytest.fixture
+def tables(bls, monkeypatch):
+    monkeypatch.setattr(B, "public_keys", lambda s: set(TABLES))
+    bls.data.update({("CAUR9999001", 2026, m): 7.0 for m in (9, 10)})
+    bls.ver["ca"] += 1
+    assert bls.turn() == ("ok", TABLES), "every public id once"
+    assert bls.turn() == ("no_change", set())
+    return bls
+
+
+def test_the_flag_holds_table_rows_back_until_the_resolver_knows_them():
+    assert B.TABLE_IDS is False
+
+
+def test_a_changed_series_names_its_table_and_no_other(tables):
+    tables.publish("ca", {("CAUR0000003", 2026, 11): 2.0})
+    assert tables.turn() == ("ok", {HEAD_0})
+    assert tables.turn() == ("no_change", set())
+
+
+def test_a_revision_in_a_table_makes_its_csv(tables):
+    tables.publish("ca", {("CAUR9999001", 2026, 9): 8.0})
+    assert tables.turn() == ("ok", {HEAD_9})
+
+
+def test_a_series_outside_every_table_names_nothing(tables):
+    tables.publish("ca", {("CAUR5555001", 2026, 11): 2.0})
+    assert tables.turn()[1] == set()
+    assert tables.store("CAUR5555001", N) == 2.0, "positive control: it was merged"
+
+
+def test_a_series_and_the_table_of_its_averages_are_both_named(tables):
+    tables.publish("cu", {(CPI, 2026, 11): 336.04})
+    assert tables.turn() == ("ok", {CPI, OTHER_CU}), "CORE did not change"
+
+
+def test_the_same_table_values_again_make_nothing(tables):
+    tables.publish("ca", {})
+    assert tables.turn() == ("no_change", set())
+    assert tables.reads == ["ca"]
+
+
+def test_a_lost_csv_step_of_a_table_is_repaired(tables, monkeypatch):
+    tables.publish("ca", {("CAUR0000003", 2026, 11): 2.0})
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, "_derive_changed_csvs", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("planted")))
+        assert tables.turn()[1] == set()
+    assert tables.turn()[1] == {HEAD_0}
+    assert tables.turn() == ("no_change", set())
+
+
+def test_a_table_without_a_row_stays_in_sight_and_is_paid_when_a_row_comes(bls, monkeypatch):
+    monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {HEAD_0, "table:ca#CAUZ"})
+    assert bls.turn() == ("ok", PUBLIC | {HEAD_0})
+    assert bls.turn() == ("no_change", set()) and bls.reads == []
+    assert "[1 public series: table:ca#CAUZ since" in _last_error(bls)
+    bls.publish("ca", {("CAUZ0000001", 2026, 11): 1.0})
+    bls.ver["ce"] += 1
+    bls.odd = {"ce": "X\t2026\tM10\t-\t\n"}                     # another survey stops the pass after the merge
+    assert bls.turn()[1] == set() and "unread" not in _mark(bls)
+    bls.odd = {}
+    assert bls.turn() == ("ok", {"table:ca#CAUZ"})
+    assert bls.turn() == ("no_change", set())
+
+
+def test_a_table_survey_with_a_series_of_another_survey_is_not_merged(tables):
+    tables.publish("ca", {("CAUR0000003", 2026, 11): 2.0})
+    tables.odd = {"ca": "CAUR0000003\t2026\tM11\t2.0\t\nNWUR0000001\t2026\tM11\t3.0\t\n"}
+    assert tables.turn() == ("partial", set())
+    assert "1 series do not begin with ca (first: NWUR0000001) - not merged" in _last_error(tables)
+    assert tables.store("CAUR0000003", N) is None
+    tables.odd = {}
+    assert tables.turn() == ("ok", {HEAD_0})
+
+
+def test_many_single_series_use_the_merge_report_with_the_same_answer(settled, monkeypatch):
+    monkeypatch.setattr(B, "COMPARE_MAX", 1)
+    monkeypatch.setattr(B, "_public_rows", lambda *a: pytest.fail("cu has 2 public series: no dict comparison"))
+    settled.publish("cu", {(CORE, 2026, 9): 1.5})
+    assert settled.turn() == ("ok", {CORE})
+
+
+@pytest.mark.parametrize("text", [False, True])
+def test_newest_dates_of_every_id_form(tmp_path, text):
+    p = str(tmp_path / "ca.parquet")
+    days = ["2026-01-01", "2026-03-01", "2026-02-01"]
+    pq.write_table(pa.table({"series_id": ["CAA1", "CAA2", "CAB1"], "obs_date": pa.array(
+        days if text else [dt.date.fromisoformat(d) for d in days], pa.string() if text else pa.date32())}), p)
+    assert B._newest_dates(p, {"CAA1", "CAZZ", "table:ca", "table:ca:other", "table:ca#CAA", "table:ca#CAB1",
+                               "table:ca#CAX"}) == {
+        "CAA1": days[0], "table:ca": days[1], "table:ca:other": days[1], "table:ca#CAA": days[1],
+        "table:ca#CAB1": days[2]}
+    assert B._newest_dates(str(tmp_path / "absent.parquet"), set()) == {}, "nothing asked, nothing read"
 
 
 def test_public_keys_reads_the_catalogue_and_fails_closed(tmp_path, monkeypatch):
