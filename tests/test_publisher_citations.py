@@ -22,7 +22,8 @@ def G():
 
 
 def _rec(G, sid):
-    src = {"name": "Old name", "license_id": "x", "homepage": "https://example.org", "attribution": "Old credit"}
+    src = {"name": "Old name", "license_id": "x", "homepage": "https://example.org", "attribution": "Old credit",
+           "terms_url": "https://example.org/terms"}
     return G.build_record(sid, src, LIC, {"n_series": 5}, {}, dict(STORED))
 
 
@@ -32,6 +33,7 @@ def test_the_table_wins_over_the_stored_text(G):
         assert rec["citation_long"] == e["citation"]
         assert rec["name"] == e.get("name", "Old name")
         assert rec["attribution"] == e.get("attribution", "Old credit")
+        assert rec["terms_url"] == e.get("terms_url", "https://example.org/terms")
 
 
 def test_the_page_prints_citation_and_note(G):

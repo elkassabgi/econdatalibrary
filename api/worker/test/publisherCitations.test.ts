@@ -13,7 +13,7 @@ const read = (p: string) => readFileSync(new URL(`../../../catalog/${p}`, import
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#x27;");
 const count = (hay: string, needle: string) => hay.split(needle).length - 1;
 
-interface Entry { citation: string; name?: string; attribution?: string; note?: string; read_url: string; read_on: string }
+interface Entry { citation: string; name?: string; attribution?: string; terms_url?: string; note?: string; read_url: string; read_on: string }
 const table: Record<string, Entry> = JSON.parse(read("publisher_citations.json")).sources;
 
 /** What is wrong with a page for this entry; empty when the page says what the table says. */
@@ -27,6 +27,7 @@ function faults(html: string, e: Entry): string[] {
   if (e.name && (count(html, `<h1>${esc(e.name)}</h1>`) !== 1 || blocks[0].name !== e.name)) out.push("name");
   if (e.attribution && (blocks[0].creditText !== e.attribution
       || count(html, `<dt>Required attribution</dt><dd>${esc(e.attribution)}</dd>`) !== 1)) out.push("attribution");
+  if (e.terms_url && count(html, `<dt>Provider terms</dt><dd><a href="${esc(e.terms_url)}">`) !== 1) out.push("terms");
   return out;
 }
 
@@ -45,7 +46,7 @@ test("the seven pages that were wrong on the live site print the publisher's cit
 });
 
 test("control: a page with the old text is reported", () => {
-  const old = read("site/maddison.html").split("version 2020").join("2023");
+  const old = read("site/maddison.html").split("version 2020").join("2023");   // the terms link is a separate line and stays
   assert.deepEqual(faults(old, table.maddison), ["citation block", "structured citation", "attribution"]);
 });
 
@@ -53,6 +54,10 @@ test("maddison is cited as the version that is served", () => {
   // jobs/ingest_maddison.py reads mpd2020.xlsx: 2011 US$, years to 2018.
   assert.match(readFileSync(new URL("../../../jobs/ingest_maddison.py", import.meta.url), "utf8"), /maddison\/data\/mpd2020\.xlsx/);
   assert.match(table.maddison.citation, /version 2020\. Bolt, Jutta and Jan Luiten van Zanden \(2020\)/);
+});
+
+test("no release number is written by hand: the updater takes a new BACI release by itself", () => {
+  assert.doesNotMatch(table.cepii_baci.citation, /V20\d{4}/);
 });
 
 test("no page and no list keeps a wrong FAO dataset name", () => {

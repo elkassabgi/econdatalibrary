@@ -1571,7 +1571,7 @@ def load_publisher_citations(path=None):
         table = json.load(f)["sources"]
     for sid, e in table.items():
         bad = [k for k in ("citation", "read_url", "read_on") if not e.get(k)]
-        if bad or set(e) - {"citation", "name", "attribution", "note", "read_url", "read_on"}:
+        if bad or set(e) - {"citation", "name", "attribution", "terms_url", "note", "read_url", "read_on"}:
             raise ValueError(f"publisher_citations.json: {sid}: missing {bad} or unknown key")
     return table
 
@@ -2125,7 +2125,7 @@ def build_record(sid, src, lic, roll, side, s5=None):
         src = dict(src, name=_collapse_repeated_name_suffix(src["name"]))
     # What the publisher asks for wins over the stored text (catalog/publisher_citations.json).
     own = PUBLISHER_CITATIONS.get(sid) or {}
-    src = dict(src, **{k: own[k] for k in ("name", "attribution") if own.get(k)})
+    src = dict(src, **{k: own[k] for k in ("name", "attribution", "terms_url") if own.get(k)})
     license_id = src.get("license_id")
     lrow = lic.get(license_id, {})
     # TWO independent gates, and the page needs both. `license.reservable` says the LICENCE

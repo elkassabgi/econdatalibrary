@@ -1,8 +1,8 @@
 {
-  "_about": "What the publisher asks people to cite, read on the publisher's own page (read_url, read_on). An entry here wins over the text stored in the catalogue. Keys: citation (required), name and attribution (only where the stored text is wrong), note (one line under the citation). Never write a citation from memory: a page that cannot be opened gets no entry.",
+  "_about": "What the publisher asks people to cite, read on the publisher's own page (read_url, read_on). An entry here wins over the text stored in the catalogue. Keys: citation (required), name, attribution and terms_url (only where the stored text is wrong), note (one line under the citation). Never write a citation from memory: a page that cannot be opened gets no entry.",
   "sources": {
     "cepii_baci": {
-      "citation": "Gaulier, G. and Zignago, S. (2010) BACI: International Trade Database at the Product-Level. The 1994-2007 Version. CEPII Working Paper, N°2010-23. Data: CEPII, BACI V202601, Licence Ouverte / Open Licence 2.0 (Etalab), summed over the HS6 products to country-pair totals by the Elkassabgi Data Library.",
+      "citation": "Gaulier, G. and Zignago, S. (2010) BACI: International Trade Database at the Product-Level. The 1994-2007 Version. CEPII Working Paper, N°2010-23. Data: CEPII, BACI, Licence Ouverte / Open Licence 2.0 (Etalab), summed over the HS6 products to country-pair totals by the Elkassabgi Data Library.",
       "read_url": "https://www.cepii.fr/CEPII/en/bdd_modele/bdd_modele_item.asp?id=37",
       "read_on": "2026-12-23"
     },
@@ -10,7 +10,7 @@
       "name": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Crop Residues (domain GA)",
       "attribution": "FAO. FAOSTAT: Emissions — Agriculture, Crop Residues. Licence: CC BY 4.0.",
       "citation": "FAO. FAOSTAT: Emissions — Agriculture: Crop Residues (domain GA). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library.",
-      "note": "FAO asks for two dates in this citation: the year of its last update, after \"FAO.\", and the day of your download, before the address (\"Accessed on 5 March 2027\"). FAO has closed this dataset; it now publishes these measures in \"Climate Change: Agrifood systems emissions: Emissions from Crops\".",
+      "note": "FAO asks for two dates in this citation: the year of its last update, after \"FAO.\", and the day of your download, before the address (\"Accessed on 5 March 2027\"). FAO has closed this dataset. It publishes a part of these measures in \"Climate Change: Agrifood systems emissions: Emissions from Crops\"; the others, such as the implied emission factors, it no longer publishes.",
       "read_url": "https://www.fao.org/contact-us/terms/db-terms-of-use/en/",
       "read_on": "2026-12-23"
     },
@@ -18,7 +18,7 @@
       "name": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Burning — Crop Residues (domain GB)",
       "attribution": "FAO. FAOSTAT: Emissions — Agriculture, Burning — Crop Residues. Licence: CC BY 4.0.",
       "citation": "FAO. FAOSTAT: Emissions — Agriculture: Burning — Crop Residues (domain GB). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library.",
-      "note": "FAO asks for two dates in this citation: the year of its last update, after \"FAO.\", and the day of your download, before the address (\"Accessed on 5 March 2027\"). FAO has closed this dataset; it now publishes these measures in \"Climate Change: Agrifood systems emissions: Emissions from Crops\".",
+      "note": "FAO asks for two dates in this citation: the year of its last update, after \"FAO.\", and the day of your download, before the address (\"Accessed on 5 March 2027\"). FAO has closed this dataset. It publishes a part of these measures in \"Climate Change: Agrifood systems emissions: Emissions from Crops\"; the others, such as the implied emission factors, it no longer publishes.",
       "read_url": "https://www.fao.org/contact-us/terms/db-terms-of-use/en/",
       "read_on": "2026-12-23"
     },
@@ -26,7 +26,7 @@
       "name": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Enteric Fermentation (domain GE)",
       "attribution": "FAO. FAOSTAT: Emissions — Agriculture, Enteric Fermentation. Licence: CC BY 4.0.",
       "citation": "FAO. FAOSTAT: Emissions — Agriculture: Enteric Fermentation (domain GE). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library.",
-      "note": "FAO asks for two dates in this citation: the year of its last update, after \"FAO.\", and the day of your download, before the address (\"Accessed on 5 March 2027\"). FAO has closed this dataset; it now publishes these measures in \"Climate Change: Agrifood systems emissions: Emissions from Livestock\".",
+      "note": "FAO asks for two dates in this citation: the year of its last update, after \"FAO.\", and the day of your download, before the address (\"Accessed on 5 March 2027\"). FAO has closed this dataset. It publishes a part of these measures in \"Climate Change: Agrifood systems emissions: Emissions from Livestock\"; the others, such as the implied emission factors, it no longer publishes.",
       "read_url": "https://www.fao.org/contact-us/terms/db-terms-of-use/en/",
       "read_on": "2026-12-23"
     },
@@ -51,7 +51,8 @@
       "citation": "Maddison Project Database, version 2020. Bolt, Jutta and Jan Luiten van Zanden (2020), \"Maddison style estimates of the evolution of the world economy. A new 2020 update\". Retrieved from https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020. Compiled and redistributed by the Elkassabgi Data Library.",
       "note": "This is the 2020 version, with years to 2018; the publisher also has a 2023 version. If you show the data in a graph, or use fewer than 12 countries, the publisher asks you to cite the original papers too. The source sheet of its database lists them.",
       "read_url": "https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020",
-      "read_on": "2026-12-23"
+      "read_on": "2026-12-23",
+      "terms_url": "https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020"
     }
   }
 }
