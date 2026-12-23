@@ -128,8 +128,33 @@ def test_after_the_replacement_a_new_fetch_merges(world):
     assert world["read"]() == [(KEY, dt.date(2019, 12, 31), 74.0), (KEY, D20, 75.0), (KEY, D21, 76.0)]
 
 
+def test_a_series_the_publisher_no_longer_has_is_named(world):
+    world["store"](MIXED + [(f"IDB:{SLUG}:lexp:ARG", D20, 77.0)])
+    F.update(None, None)
+    assert {k for k, _, _ in world["read"]()} == {KEY}
+    said = json.loads((world["dir"] / F.REFUSED).read_text(encoding="utf-8"))[RID]
+    assert said[f"IDB:{SLUG}:lexp:ARG"] == {"all": "no longer published"}
+
+
+def test_the_totals_file_gives_only_the_indicators_with_no_file_of_their_own(world, monkeypatch):
+    """Both files give the same public id, and their values differ (another date of reading)."""
+    monkeypatch.setattr(F.ig, "TOTALS_FILE", RID)
+    monkeypatch.setattr(F.ig, "TOTALS_FILE_ONLY", frozenset({"tasa_industria"}))
+    world["rows"] = [_row(2020, 75.1), _row(2020, 0.2, indicator="tasa_industria")]
+    other = f"IDB:{SLUG}:tasa_industria:BRA"
+    world["store"]([(KEY, D20, 75.1), (KEY, D21, 76.1), (other, D20, 0.2)])
+    F.update(None, None)
+    assert world["read"]() == [(other, D20, 0.2)]
+    assert not json.loads((world["dir"] / F.REFUSED).read_text(encoding="utf-8")), "served elsewhere, not refused"
+
+
+def test_the_list_for_the_totals_file():
+    assert len(ig.TOTALS_FILE_ONLY) == 47 and "tasa_industria" in ig.TOTALS_FILE_ONLY
+    assert "lexp" not in ig.TOTALS_FILE_ONLY
+
+
 def test_a_stored_date_that_is_gone_without_a_reason_keeps_the_stored_file(world):
-    old = MIXED + [(f"IDB:{SLUG}:lexp:ARG", D20, 77.0)]
+    old = MIXED + [(KEY, dt.date(2019, 12, 31), 77.0)]
     world["store"](old)
     res = F.update(None, None)
     assert world["read"]() == sorted(old)

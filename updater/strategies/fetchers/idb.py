@@ -184,7 +184,8 @@ def update(unit, since) -> Result:
                 # A short read could lack a total and look like the publisher's own gap.
                 tally.transient_unit(f"{slug}/{rid[:8]}: {n_rows} of {total} rows fetched")
                 continue
-            rows, refused = ig.national_totals(rows, fields)
+            only = ig.TOTALS_FILE_ONLY if rid == ig.TOTALS_FILE else None
+            rows, refused = ig.national_totals(rows, fields, only)
             at = {}
             for ind, ctry, year, why in refused:
                 d = ig.parse_date(year)
@@ -212,11 +213,21 @@ def update(unit, since) -> Result:
         mode, ratio = "merge", 0.97
         if slug in ig.TOTAL_ROW_PACKAGES and before and not str(sidecar.get(rid) or "").endswith(SCHEME):
             # The stored rows mix the total with its parts: replace them. The row count falls by design, so the
-            # guard counts series-dates: each stored one must be in the new file, or refused with a reason.
+            # guard counts series-dates: each stored one must be in the new file, or refused with a reason. The
+            # publisher's file was read whole (checked above), so a series that is not in it at all is no longer
+            # published (census indicators of some countries): it is named, and its id has to be withheld.
             stored = _pairs(blob.read_table(path, columns=["series_key", "obs_date"]))
+            if only is not None:            # the other indicators are served from their own files
+                stored = {(k, d) for k, d in stored if k.split(":")[2] in only}
             named = {(k, d) for k, ds in refused_by.get(rid, {}).items() for d in ds}
+            gone = {k for k, _d in stored} - set(keys) - {k for k, _d in named}
+            for k in gone:
+                refused_by.setdefault(rid, {})[k] = {"all": "no longer published"}
+            if gone:
+                print(f"[idb] {rid[:8]}: {len(gone)} stored series are no longer published", flush=True)
+            stored = {(k, d) for k, d in stored if k not in gone}
             lost = sum(1 for k, d in stored - _pairs(tbl) if (k, d.isoformat()) not in named)
-            if lost > MAX_LOST * len(stored):
+            if lost > MAX_LOST * len(stored) or (gone and not stored):
                 tally.transient_unit(f"{slug}/{rid[:8]}: {lost} of {len(stored)} stored series-dates are not in the "
                                      f"publisher's file and have no reason; the stored file stays")
                 continue
