@@ -1563,6 +1563,22 @@ REG_META = load_registry_meta()
 PAUSED = {sid: m["paused"] for sid, m in REG_META.items() if m["paused"]}
 
 
+def load_publisher_citations(path=None):
+    """{source_id: entry}: the citation each publisher asks for, with the page it was read on.
+    An entry without a citation or without that page is refused: a citation is read, never remembered."""
+    path = path or os.path.join(HERE, "publisher_citations.json")
+    with open(path, encoding="utf-8") as f:
+        table = json.load(f)["sources"]
+    for sid, e in table.items():
+        bad = [k for k in ("citation", "read_url", "read_on") if not e.get(k)]
+        if bad or set(e) - {"citation", "name", "attribution", "note", "read_url", "read_on"}:
+            raise ValueError(f"publisher_citations.json: {sid}: missing {bad} or unknown key")
+    return table
+
+
+PUBLISHER_CITATIONS = load_publisher_citations()
+
+
 def load_discontinued(path=None):
     """{source_id: entry} from updater/discontinued.yaml - archival copies, served frozen (see discontinued_rows).
 
@@ -2107,6 +2123,9 @@ def build_record(sid, src, lic, roll, side, s5=None):
     s5 = s5 or {}
     if src.get("name"):
         src = dict(src, name=_collapse_repeated_name_suffix(src["name"]))
+    # What the publisher asks for wins over the stored text (catalog/publisher_citations.json).
+    own = PUBLISHER_CITATIONS.get(sid) or {}
+    src = dict(src, **{k: own[k] for k in ("name", "attribution") if own.get(k)})
     license_id = src.get("license_id")
     lrow = lic.get(license_id, {})
     # TWO independent gates, and the page needs both. `license.reservable` says the LICENCE
@@ -2201,7 +2220,8 @@ def build_record(sid, src, lic, roll, side, s5=None):
         "description_key": s5.get("description_key") or [],
         "description_processing": s5.get("description_processing"),
         "citation_short": s5.get("citation_short"),
-        "citation_long": s5.get("citation_long"),
+        "citation_long": own.get("citation") or s5.get("citation_long"),
+        "citation_note": own.get("note"),
     }
     return rec
 
@@ -2254,7 +2274,7 @@ def jsonld_creator(rec):
     WAS WRONG: `creator = {"name": rec["name"]}` on all 203 pages, but `rec["name"]`
     is the whole producer-plus-dataset string, so fao_ge published a creator
     organisation literally named "Food and Agriculture Organization of the United
-    Nations (FAO) — FAOSTAT, Emissions — Agriculture: Energy Use (domain GE)".
+    Nations (FAO) — FAOSTAT, Emissions — Agriculture: ... (domain GE)".
     WHY IT MATTERED: Dataset Search reads `creator` as the producer and groups /
     attributes datasets by it; a per-dataset "organisation" name groups nothing.
     split_name() already isolates the producer segment for the <title> work, and
@@ -3072,6 +3092,8 @@ def render_dataset_page(rec):
         cite = rec["citation_long"] or rec["citation_short"]
         body.append("<h2>How to cite</h2>")
         body.append(f'<div class="citation-block"><p>{esc(cite)}</p></div>')
+        if rec.get("citation_note"):
+            body.append(f'<p class="proc">{esc(rec["citation_note"])}</p>')
         if rec["description_processing"]:
             body.append(f'<p class="proc"><b>Processing:</b> {esc(rec["description_processing"])}</p>')
 
