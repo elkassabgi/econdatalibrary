@@ -8,7 +8,7 @@ Each refusal has its own planted fault, and the clean plan beside it clears, so 
   (e) store object republished / resized / new / missing, before the proof or after the pull: the source stands;
   (f) evidence that is incomplete, for another mirror or source, or from a stopped run: the source stands;
   (g) changed derive code: the source stands; (h) the writer guards, a failed pull and a failed push;
-  (j) the key-liveness file: absent, wrong, or without the id; imf_gfssoo_direct never;
+  (j) the key-liveness file: absent, wrong, or without the id; imf_gfssoo_direct and imf_pip_direct never;
   (k) the rows and the state are saved and read back before the delete, and --restore puts them back;
   (l) the instrument, on a flow whose key form moved and on a changed dimension value.
 """
@@ -34,10 +34,11 @@ from tools.derive_csv_bulk import csv_key  # noqa: E402
 from updater import config  # noqa: E402
 from updater.state import StateStore  # noqa: E402
 
-S1, S2 = "imf_pip_direct", "unctad_rca"
+S1, S2 = "imf_bop_direct", "unctad_rca"
 SHA = "a" * 40
 INSTRUMENT = L.instrument_sha256()
-CONTROL = {"source": "imf_gfssoo_direct", "instrument_sha256": INSTRUMENT, "asked": 275760, "asked_live": 0}
+CONTROL = {"source": "imf_gfssoo_direct", "instrument_sha256": INSTRUMENT, "asked": L.CONTROL_IDS[0],
+           "asked_sha256": L.CONTROL_IDS[1], "asked_live": 0}
 T0 = dt.datetime(2026, 12, 3, 13, 0, 0, tzinfo=dt.timezone.utc)
 T1 = T0 + dt.timedelta(hours=2)
 
@@ -367,6 +368,19 @@ def test_h_the_writer_guards(rig, monkeypatch, answers, code, calls):
     assert rig.calls == calls and rig.queue() == ALL
 
 
+def test_h1_the_second_guard_is_asked_after_the_copy(rig, monkeypatch):
+    """C2: the copy of a large state takes time, so only the delete and the push may follow the last writer check."""
+    before, seen = _rows(), []
+
+    def guard(window_min=None):
+        seen.append(os.path.exists(str(rig.out) + ".rows.jsonl"))
+        return len(seen) == 1
+    monkeypatch.setattr(T, "guards_ok", guard)
+    assert rig.run("--apply") == T.EXIT_GUARD and seen == [False, True]
+    assert len(T.read_saved(str(rig.out) + ".rows.jsonl")) == 3 and os.path.exists(str(rig.out) + ".state_before.db")
+    assert _rows() == before and rig.calls == ["--pull-state"]
+
+
 def test_h2_a_failed_pull_and_a_failed_push(rig):
     rig.rc["--pull-state"] = 1
     assert rig.run("--apply") == T.EXIT_PULL and rig.queue() == ALL
@@ -410,7 +424,10 @@ def test_j_an_id_whose_key_the_publisher_does_not_have_stands(rig):
 @pytest.mark.parametrize("over, why", [
     ({"source": S2}, "is about"), ({"instrument_sha256": "0"}, "another version"), ({"control": None}, "no control"),
     ({"control": {**CONTROL, "asked_live": 1}}, "no control"), ({"control": {**CONTROL, "asked": 0}}, "no control"),
-    ({"control": {**CONTROL, "source": S1}}, "no control"), ({"form_same": False}, "another key form"),
+    ({"control": {**CONTROL, "asked": 1, "asked_sha256": L.ids_sha256(["imf_gfssoo_direct:x"])}}, "no control"),
+    ({"control": {**CONTROL, "asked_sha256": "0" * 64}}, "no control"),
+    ({"control": {k: v for k, v in CONTROL.items() if k != "asked_sha256"}}, "no control"),
+    ({"control": {**CONTROL, "source": S2}}, "no control"), ({"form_same": False}, "another key form"),
     ({"form_same": None}, "another key form"), ({"fetched_utc": T0.isoformat()}, "not newer"),
     ({"fetched_utc": ""}, "not newer"), ({"sha256": "0"}, "does not match"), ({"live_ids": 3}, "not complete")])
 def test_j2_a_liveness_file_that_proves_nothing_refuses(rig, over, why, capsys):
@@ -427,14 +444,14 @@ def test_j3_no_liveness_file_refuses(rig, capsys):
     assert rig.queue() == ALL - {f"{S2}:X"}
 
 
-def test_j4_soo_is_refused_by_name_with_perfect_evidence(rig, capsys):
-    soo = "imf_gfssoo_direct"
+@pytest.mark.parametrize("soo, why", [("imf_gfssoo_direct", "R1725"), ("imf_pip_direct", "its ids are tables")])
+def test_j4_soo_and_pip_are_refused_by_name_with_perfect_evidence(rig, capsys, soo, why):
     rig.source(soo, [f"{soo}:A"])
     st = StateStore()
     st.enqueue_csv_retry(soo, [f"{soo}:A"], "e")
     st.db.close()
     assert rig.run("--apply") == T.EXIT_STAND
-    assert "R1725" in capsys.readouterr().out and f"{soo}:A" in rig.queue()
+    assert why in capsys.readouterr().out and f"{soo}:A" in rig.queue()
 
 
 def _rows():
@@ -528,7 +545,13 @@ def _instrument(tmp, source, dims, series, asked, control=None):
 S = {"COUNTRY": "MNG", "SECTOR": "S13", "SCALE": "0"}
 
 
-def test_l_a_moved_key_form_gives_zero_and_a_changed_value_is_not_live(tmp_path):
+@pytest.fixture
+def one_control_id(monkeypatch):
+    """The control of these small flows is the one id MNG.S13."""
+    monkeypatch.setattr(L, "CONTROL_IDS", (1, L.ids_sha256([f"{SOO}:FL:MNG.S13"])))
+
+
+def test_l_a_moved_key_form_gives_zero_and_a_changed_value_is_not_live(tmp_path, one_control_id):
     # soo: the store's record has METHODOLOGY; the old ids do not; the publisher still has the series
     rc, soo, res = _instrument(tmp_path, SOO, ["COUNTRY", "METHODOLOGY", "SECTOR"], [S], ["MNG.S13"])
     assert rc == 0 and (res["asked"], res["asked_live"], res["form_same"]) == (1, 0, False)
@@ -542,7 +565,7 @@ def test_l_a_moved_key_form_gives_zero_and_a_changed_value_is_not_live(tmp_path)
     assert T.load_liveness(BOP, str(out), T0) == set(out.read_text().split()), "the clear tool takes the real file"
 
 
-def test_l2_the_instrument_refuses_without_a_control_that_found_zero(tmp_path):
+def test_l2_the_instrument_refuses_without_a_control_that_found_zero(tmp_path, one_control_id):
     one = ["COUNTRY", "SECTOR"]
     assert _instrument(tmp_path, BOP, one, [S], ["MNG.S13"])[0] == 2
     rc, soo, res = _instrument(tmp_path, SOO, one, [S], ["MNG.S13"])
@@ -551,14 +574,26 @@ def test_l2_the_instrument_refuses_without_a_control_that_found_zero(tmp_path):
     assert _instrument(tmp_path, SOO, one, [], ["MNG.S13"])[0] == 2, "an empty reply is not an answer"
 
 
-def test_l3_pip_is_read_at_its_table_grain(tmp_path):
-    _rc, soo, _res = _instrument(tmp_path, SOO, ["COUNTRY", "METHODOLOGY"], [S], ["MNG"])
-    dims = ["A1", "A2", "A3", "COUNTRY", "FREQUENCY", "INDICATOR", "SECTOR"]
-    s = dict(zip(dims, ("A", "ZWE", "S1", "ABW", "A", "P_F3", "S13")))
-    rc, out, _r = _instrument(tmp_path, S1, dims, [s, {**s, "A2": "USA"}], ["ABW.A.P_F3"],
-                              control=str(soo) + ".result.json")
-    assert rc == 0 and out.read_text().split() == [f"{S1}:FL:ABW.A.P_F3"]
+def test_l3_the_control_asks_for_exactly_the_ids_of_the_comparison(tmp_path, one_control_id):
+    dims = ["COUNTRY", "METHODOLOGY", "SECTOR"]
+    for asked in (["x"], ["MNG.S13", "x"]):
+        assert _instrument(tmp_path, SOO, dims, [S], asked)[0] == 2, "an invented id is 0 live too and proves nothing"
+    rc, soo, res = _instrument(tmp_path, SOO, dims, [S], ["MNG.S13"])
+    assert rc == 0 and (res["asked"], res["asked_sha256"]) == L.CONTROL_IDS
+    bad = tmp_path / "bad.json"
+    now = [{**S, "METHODOLOGY": ""}]
+    for over in ({"asked": 2}, {"asked_sha256": L.ids_sha256([f"{SOO}:x"])}, {"asked_sha256": None}):
+        bad.write_text(json.dumps({**res, **over}))
+        assert _instrument(tmp_path, BOP, dims, now, ["MNG..S13"], control=bad)[0] == 2
+    bad.write_text(json.dumps(res))
+    assert _instrument(tmp_path, BOP, dims, now, ["MNG..S13"], control=bad)[0] == 0, "the true control is accepted"
 
+
+def test_l4_a_source_with_table_ids_is_not_checked(tmp_path):
+    """C1: a pip table can hold old 7-part and new 8-part keys while its 3-part id is live at the publisher."""
+    assert "imf_pip_direct" not in L.SOURCES and "imf_pip_direct" in T.NEVER
+    with pytest.raises(SystemExit):
+        _instrument(tmp_path, "imf_pip_direct", ["A", "B"], [S], ["ABW.A.P_F3"])
 
 def test_i_the_client_reads_metadata_only(rig):
     c = T._ReadMetaClient(rig.s3)

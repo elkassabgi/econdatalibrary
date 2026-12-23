@@ -27,7 +27,8 @@ THE PROOF, per source. Any failure makes the WHOLE source stand; the other sourc
   3. the store has not changed: R2's listing under the manifest's prefix holds exactly the manifest's objects, each
      with the same ETag and size. One republished, new or missing object refuses the source;
   3a. the liveness file is whole, is about this source, was fetched after the last comparison ended, saw the same key
-     dimensions as the store's, and carries a control run on imf_gfssoo_direct that found 0 live ids.
+     dimensions as the store's, and carries a control run on imf_gfssoo_direct that asked for exactly the ids of its
+     comparison and found 0 live.
 Then per id:
   4. the id's LATEST verdict (by the result's utc_end) is IDENTICAL. A DIFFERENT id that was rewritten counts only
      through its later read-back; one with no later IDENTICAL stands;
@@ -38,10 +39,11 @@ Every id's verdict goes to --out.
 
 WITH --apply (the lifecycle of tools/clear_fed_board_z1_retries.py): refused after T0; refused while
 logs/local_heavy.lock exists UNDER THE ROOT THAT HOLDS THE STATE (updater.config.ROOT) or while a writer may start
-inside the window; pull-state; ONLY rows of csv_retry_queue with the exact id AND that source_id are deleted; step 3 is repeated after the pull and a source that
-moved is dropped; the writer guard is asked again; the pulled state is copied to <out>.state_before.db and all columns
-of every row to delete go to <out>.rows.jsonl, which is read back and compared BEFORE the delete; one push
-(compare-and-swap). ONE pull and ONE push for the whole plan. Without --apply nothing is pulled, cleared or pushed.
+inside the window; pull-state; step 3 is repeated after the pull and a source that moved is dropped; the pulled state is
+copied to <out>.state_before.db and all columns of every row to delete go to <out>.rows.jsonl, which is read back and
+compared; THEN the writer guard is asked again, because the copy of a large state takes time; ONLY rows of
+csv_retry_queue with the exact id AND that source_id are deleted; one push (compare-and-swap).
+ONE pull and ONE push for the whole plan. Without --apply nothing is pulled, cleared or pushed.
 
 READ-ONLY ON R2: HeadObject and ListObjectsV2, nothing else (_ReadMetaClient refuses the rest). The client comes from
 core.r2_util.client(write=False), in-process; no key file is read here and no credential is printed.
@@ -73,7 +75,8 @@ for _p in (ROOT, os.path.join(ROOT, "clients", "python")):
 BUCKET = "econ-data"
 EXIT_OK, EXIT_STAND, EXIT_REFUSED, EXIT_GUARD, EXIT_PULL, EXIT_MOVED, EXIT_PUSH, EXIT_SAVE = 0, 1, 2, 3, 4, 5, 6, 7
 CONTROL_SOURCE = "imf_gfssoo_direct"
-NEVER = {CONTROL_SOURCE: "its catalogue ids find store keys of a dead form (ledger R1725); repair the keys first"}
+NEVER = {CONTROL_SOURCE: "its catalogue ids find store keys of a dead form (ledger R1725); repair the keys first",
+         "imf_pip_direct": "its ids are tables; a table can hold old and new key forms and no check here sees it"}
 HEAD_WORKERS = 16
 DERIVE_CODE = ("core", "clients/python/econdl")      # the code an owed_compare run pins, too
 _CLEAN = "d41d8cd98f00"                              # md5 of an empty `git diff HEAD`, as the runs record it
@@ -187,8 +190,9 @@ def load_liveness(source: str, path: str, after) -> set:
     for bad, why in (
             (res.get("source") != source, f"is about {res.get('source')!r}"),
             (res.get("instrument_sha256") != me, "was made by another version of the instrument"),
-            (c.get("source") != CONTROL_SOURCE or c.get("instrument_sha256") != me or not c.get("asked")
-             or c.get("asked_live") != 0, f"has no control run that found 0 live ids on {CONTROL_SOURCE}"),
+            (c.get("source") != CONTROL_SOURCE or c.get("instrument_sha256") != me
+             or (c.get("asked"), c.get("asked_sha256")) != L.CONTROL_IDS or c.get("asked_live") != 0,
+             f"has no control run that found 0 live of the {L.CONTROL_IDS[0]:,} ids of {CONTROL_SOURCE}"),
             (res.get("form_same") is not True, "saw another key form at the publisher than the store has"),
             (got is None or got <= after, "is not newer than the comparison"),
             (L.file_sha256(path) != res.get("sha256"), "does not match its result")):
@@ -456,9 +460,6 @@ def main(argv=None, s3=None, state_runner=None) -> int:
         print("every clearable source moved; nothing cleared, nothing pushed")
         return EXIT_MOVED
     from tools.derive_csv_bulk import CLEAR_WINDOW_MIN                    # noqa: PLC0415
-    if not guards_ok(CLEAR_WINDOW_MIN // 2):
-        print("REFUSED before the clear: a writer may start inside the push window. Nothing cleared.")
-        return EXIT_GUARD
     from updater.state import StateStore                                 # noqa: PLC0415
     st = StateStore()
     cleared = 0
@@ -471,6 +472,9 @@ def main(argv=None, s3=None, state_runner=None) -> int:
                 print(f"REFUSED: the rows or the state could not be saved ({type(e).__name__}: {e}). Nothing deleted.")
                 return EXIT_SAVE
             print(f"saved {len(going):,} row(s) to {out}.rows.jsonl and the state to {out}.state_before.db", flush=True)
+            if not guards_ok(CLEAR_WINDOW_MIN // 2):         # AFTER the copy: only the delete and the push follow
+                print("REFUSED before the clear: a writer may start inside the push window. Nothing deleted.")
+                return EXIT_GUARD
         for source, (_prefix, _want, proven) in judged.items():
             queued = [r["series_id"] for r in st.csv_retries(source)]
             rows = [s for s in queued if s in proven]
