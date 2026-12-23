@@ -363,6 +363,20 @@ test("a service that goes up and down sends at most the day's limit, and what is
   assert.equal(s.told, "down", `the last word is true (${last})`);
 });
 
+test("the last mail of a day says that it is the last, and no other mail does", async () => {
+  const g = rig();
+  let t = T0;
+  for (let i = 0; i < 60; i++, t += 10 * MIN) {                    // 30 minutes down, 30 minutes up
+    g.setFresh(t);
+    g.r.csv = i % 6 < 3 ? null : GOOD_CSV;
+    await tick(g, t);
+  }
+  assert.equal(g.r.mails.length, MAX_MAILS_DAY);
+  assert.deepEqual(g.r.mails.map((m) => /last mail for up to 24 hours/.test(m.text)), [false, false, false, false, false, true]);
+  assert.equal(subjects(g).at(-1), "working again", "the kind that would mislead most");
+  assert.ok(!/The next mail comes/.test(g.r.mails[5].text));
+});
+
 test("the same cron event delivered twice counts once", async () => {
   const g = rig();
   g.setFresh(T0);

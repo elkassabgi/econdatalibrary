@@ -362,13 +362,16 @@ export async function runChecks(env: Env, ctx: ExecutionContext, now: number): P
 
 const utc = (ms: number) => `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 
-export function mailText(kind: MailKind | "blind", s: { since: number; failures: string[] }, now: number):
+/** `last` = this mail reaches MAX_MAILS_DAY: it says that silence after it means nothing. */
+export function mailText(kind: MailKind | "blind", s: { since: number; failures: string[] }, now: number, last = false):
     { subject: string; text: string } {
+  const limit = `This is the last mail for up to 24 hours: the limit is ${MAX_MAILS_DAY} mails a day. The service goes up and down. ` +
+                "Until then no mail comes, also when it stops again: look at the service itself.";
   const list = s.failures.map((f) => `  - ${f}`).join("\n");
   const checked = "Checked every 10 minutes: one catalogue answer, one CSV with numbers, the date of the newest update.";
   if (kind === "recovered") {
     return { subject: "Econ data service: working again",
-             text: `The econ data service works again since ${utc(s.since)}.\n\n${checked}\n` };
+             text: `The econ data service works again since ${utc(s.since)}.\n\n${last ? `${limit}\n\n` : ""}${checked}\n` };
   }
   if (kind === "blind") {
     return { subject: list ? "Econ data service: not working, and the watch cannot keep its record"
@@ -382,7 +385,7 @@ export function mailText(kind: MailKind | "blind", s: { since: number; failures:
   return { subject: `Econ data service: ${still ? "still not working" : "not working"}`,
            text: `The econ data service ${still ? "still does" : "does"} not give correct answers. ` +
                  `First failure: ${utc(s.since)}.\n\nThese checks fail:\n${list || "  - (none in this tick)"}\n\n` +
-                 `The next mail comes when it works again, or after one day.\n\n${checked}\n` };
+                 `${last ? limit : "The next mail comes when it works again, or after one day."}\n\n${checked}\n` };
 }
 
 /** Send through the EMAIL binding. An error names only the binding's own code: its text can hold the address. A
@@ -428,7 +431,7 @@ export async function runServiceWatch(env: Env, ctx: ExecutionContext, now: numb
     if (mail) {
       let after: WatchState;
       try {
-        await send(env, mailText(mail, next, now));
+        await send(env, mailText(mail, next, now, next.mailAt.length >= MAX_MAILS_DAY));
         after = sent(next, now);
       } catch (e) {
         problems.push(clean(e));
