@@ -191,7 +191,7 @@ def test_a_stored_series_whose_methodology_changes_is_never_ok(imf, was, then):
     imf["xml"] = doc(ser(METHODOLOGY=then, obs=(("2024", "2"), ("2025", "3"))), ser("ITA"))
     res = run()
     old, new = ("METHODOLOGY=" + was if was else "no tag"), ("METHODOLOGY=" + then if then else "no tag")
-    assert res.status == "partial" and res.error.startswith("KEY FORM 20")
+    assert res.status == "partial" and res.error.startswith("KEY FORM HOLD since 20")
     assert f"1 stored series changed an attribute that is not in the key (e.g. {ALB}: {old} -> {new})" in res.error
     assert res.series_cursors[ALB] == "2025-12-31" and rows(imf["path"])[(ALB, 2025)] == 3.0, "the data is merged"
     tags, hold = files(imf)
@@ -248,7 +248,7 @@ def faulty(imf, monkeypatch):
 def test_a_held_pass_says_the_fault_again_and_sends_no_request(faulty):
     for _ in range(3):
         res = run()
-        assert res.status == "partial" and "on hold until" in res.error and "GFSM14" in res.error
+        assert res.status == "partial" and "no request to IMF before" in res.error and "GFSM14" in res.error
         assert res.changed_keys == {} and res.merged_rows == 0 and res.obs == 0, "nothing for the CSV step to do"
     assert faulty["pulls"] == []
 
@@ -285,7 +285,9 @@ def test_the_hold_ends(faulty, monkeypatch, ends):
     monkeypatch.setattr(M, "_flow_version", lambda flow: "12.0.0")
     h = key_hold.KeyHold(str(faulty["path"].parent), SOO)
     if ends == "accept":
-        h.accept()
+        with pytest.raises(DefinitiveError, match="read it again"):
+            h.accept("2026-01-01T00:00:00+00:00")
+        h.accept(h.hold()["utc"])
         assert h.tags() == {ALB: ["METHODOLOGY=GFSM14"]}
     elif ends == "new pin":
         monkeypatch.setattr(ing, "pin_signature", lambda sid: "other")
@@ -304,7 +306,7 @@ def test_a_refused_pull_is_held_too(imf, monkeypatch):
     with pytest.raises(DefinitiveError, match="new dimension"):
         run()
     monkeypatch.setattr(ing, "pull", lambda *a, **k: pytest.fail("pulled again"))
-    with pytest.raises(DefinitiveError, match="on hold until.*new dimension"):
+    with pytest.raises(DefinitiveError, match="no request to IMF before.*new dimension"):
         run()
 
 
@@ -317,14 +319,94 @@ def test_a_damaged_record_stops_before_the_pull(imf, monkeypatch):
         (imf["path"].parent / f).unlink()
 
 
-def test_the_accept_tool(faulty, monkeypatch):
+def after(monkeypatch, days):
+    later = key_hold._now() + dt.timedelta(days=days)
+    monkeypatch.setattr(key_hold, "_now", lambda: later)
+
+
+def test_a_merged_fault_is_said_again_with_its_first_date(faulty, monkeypatch):
+    first = files(faulty)[1]["utc"]
+    monkeypatch.setattr(M, "_flow_version", lambda flow: "12.0.0")
+    after(monkeypatch, 31)
+    res = run()
+    hold = files(faulty)[1]
+    assert faulty["pulls"] == [1] and (hold["first"], hold["seen"]) == (first, 2) and hold["utc"] > first
+    assert res.error.startswith(f"KEY FORM HOLD since {first} (seen 2x, last {hold['utc']}; no request to IMF before ")
+
+
+def test_a_second_refusal_ends_the_requests(imf, monkeypatch):
+    run()
+    imf["xml"] = doc(*[ser(c, VALUATION=v) for c in ("ALB", "ITA") for v in ("M", "N")])
+    pulls, real = [], ing.pull
+    monkeypatch.setattr(ing, "pull", lambda *a, **k: pulls.append(1) or real(*a, **k))
+    for days, n, words in ((0, 1, "no request to IMF before"), (31, 2, "no more requests to IMF"), (400, 2, "no more requests to IMF")):
+        after(monkeypatch, days)
+        with pytest.raises(DefinitiveError, match=words):
+            run()
+        assert len(pulls) == n, "one more pull after the first refusal, then a person must act"
+    assert files(imf)[1]["until"] is None and files(imf)[1]["seen"] == 2
+
+
+def test_a_hold_is_not_longer_than_the_cadence():
+    from updater import registry
+    from updater.strategies.base import CADENCE_DAYS
+    assert key_hold.hold_days("imf_eer_direct", False) == pytest.approx(6.3), "weekly"
+    cad = {e["source_id"]: e.get("cadence") for e in registry.load()["sources"]}
+    with open(ing.KEY_DIMS_FILE, encoding="utf-8") as fh:
+        for sid in json.load(fh):
+            if not sid.startswith("_"):
+                assert key_hold.hold_days(sid, False) <= min(30, CADENCE_DAYS.get(cad.get(sid), 7)), sid
+                assert key_hold.hold_days(sid, True) == 30, sid
+
+
+def test_the_version_probe_is_held_too(faulty, monkeypatch):
+    from updater.strategies.fetchers import imf_gfssoo_direct as mod
+    assert mod.current_vintage(None) is None, "the fixture fails the test when the probe asks IMF"
+    h = key_hold.KeyHold(str(faulty["path"].parent), SOO)
+    h.accept(h.hold()["utc"])
+    monkeypatch.setattr(M, "_flow_version", lambda flow: "12.0.0")
+    assert mod.current_vintage(None) == "GFS_SOO:12.0.0"
+
+
+def test_health_and_the_mail_name_a_hold_of_a_source_that_is_not_live(tmp_path):
+    from updater import health, send_digest
+    from updater.state import StateStore
+    sid, now = "imf_eer_direct", dt.datetime.now(dt.timezone.utc)
+    h = key_hold.KeyHold(str(tmp_path), sid)
+    first = (now - dt.timedelta(days=10)).isoformat(timespec="seconds")
+    err = h.note({**h.place("pin", "1 stored series changed (e.g. EER:A.B)"), "first": first})
+    st = StateStore(path=str(tmp_path / "s.db"))
+    iso = now.isoformat(timespec="seconds")
+    st.upsert_source(sid, status="ok", last_success_utc=iso, last_attempt_utc=iso)
+    st.upsert_unit(sid, "_all", status="partial", last_obs_date=iso[:10], last_attempt_utc=iso, last_success_utc=iso,
+                   last_error="hand-over ab12: " + err)
+    row = next(r for r in health.assess(store=st)["sources"] if r["source"] == sid)
+    st.close()
+    assert (row["health"], row["live"], row["key_form_hold"]["since"]) == ("ATTENTION", False, first)
+    said = row["attention"][0]
+    assert said.startswith(f"KEY FORM HOLD since {first[:10]} (10 days): 1 stored series changed (e.g. EER:A.B)"), said
+    assert f"--source {sid} --accept " in said
+    rows = [(sid, "partial", None, None, err, iso), ("cnb", "ok", None, None, err, iso)]
+    lines = send_digest.key_form_lines(rows, now, {"cnb"})
+    assert "1 source(s)" in lines[0] and said in lines[1] and f"{sid} (not live): " in lines[1]
+    assert send_digest.key_form_lines(rows[1:], now) == ["  key form holds: none", ""], "an ok source has no hold"
+
+
+def test_the_accept_tool(store, monkeypatch):
     from tools import key_form_hold as tool
     from tools import prune_series_cursors as psc
+    h = key_hold.KeyHold(os.path.dirname(store.p), SOO)
+    utc = h.place("pin", "a tag changed", pending={ALB: ["METHODOLOGY=GFSM14"]})["utc"]
+    accept = ["--source", SOO, "--accept", utc]
+    assert tool.main(["--source", SOO]) == 0 and h.hold(), "without --accept it only reads"
+    assert tool.main([*accept[:3], "2026-01-01T00:00:00+00:00"]) == 1 and h.hold(), "another hold than the one read"
     monkeypatch.setattr(psc, "runs_in_flight", lambda: ["busy"])
-    assert tool.main(["--source", SOO]) == 0 and files(faulty)[1], "without --accept it only reads"
-    assert tool.main(["--source", SOO, "--accept"]) == 1 and files(faulty)[1]
+    assert tool.main(accept) == 1 and h.hold()
     monkeypatch.setattr(psc, "runs_in_flight", lambda: [])
-    assert tool.main(["--source", SOO, "--accept"]) == 0 and files(faulty)[1] == {}
+    with monkeypatch.context() as m:
+        m.setenv("AQUEDUCT_BACKEND", "local" if os.environ.get("AQUEDUCT_BACKEND") == "r2" else "r2")
+        assert tool.main(["--source", SOO]) == 1, "the store that users do not get says nothing about the hold"
+    assert tool.main(accept) == 0 and h.hold() == {} and h.tags() == {ALB: ["METHODOLOGY=GFSM14"]}
 
 
 # ---- the run-time guard ---------------------------------------------------------------------------------
@@ -377,7 +459,7 @@ def test_a_measured_source_says_the_key_form_after_its_token_and_owes_its_keys_w
     imf["xml"] = doc(ser(METHODOLOGY="GFSM14", obs=(("2025", "2"),)))
     res = run(*gfsbs, measured=True)
     new = "GFS_BS:ALB.A.G1.G1_T.GFSM14.S13.XDC"
-    assert res.status == "partial" and re.match(r"hand-over \S+: KEY FORM 20", res.error), res.error
+    assert res.status == "partial" and re.match(r"hand-over \S+: KEY FORM HOLD since 20", res.error), res.error
     assert res.changed_keys == {new: "2025-12-31"}
     monkeypatch.setattr(ing, "pull", lambda *a, **k: pytest.fail("a held pass pulled"))
 
@@ -391,7 +473,7 @@ def test_a_measured_source_says_the_key_form_after_its_token_and_owes_its_keys_w
     recorded("an older error")                                 # the CSV step of that pass was never recorded
     again = run(*gfsbs, measured=True)
     assert again.status == "partial" and again.changed_keys == {new: "2025-12-31"}
-    assert re.match(r"hand-over \S+: KEY FORM .* on hold until", again.error)
+    assert re.match(r"hand-over \S+: KEY FORM HOLD since .* no request to IMF before", again.error)
     recorded(again.error)
     assert run(*gfsbs, measured=True).changed_keys == {}, "recorded: nothing is owed"
 
@@ -474,6 +556,21 @@ def test_fold_refuses(tmp_path, extra_rows, why):
     put(tmp_path / "m.parquet", MIXED + extra_rows)
     with pytest.raises(foldtool.Refused, match=why):
         foldtool.fold(pq.read_table(tmp_path / "m.parquet"), PINS, RETIRED)
+
+
+def test_a_fold_after_a_pull_with_the_pin_is_refused(imf, tmp_path):
+    """The last date is the same, and only the value is newer: the key record is what says so."""
+    put(imf["path"], MIXED)
+    side = imf["path"].parent / f"{SOO}.parquet.dims.json"
+    side.write_text(json.dumps({"key_dims": RETIRED}))
+    imf["xml"] = doc(ser("ALB", METHODOLOGY="GFSM14", obs=(("2024", "99"), ("2025", "3"))),
+                     ser("ITA", obs=(("2024", "5"),)), ser("NEW", obs=(("2025", "8"),)))
+    run()
+    january = rows(imf["path"])
+    assert january[(ALB, 2024)] == 99.0 and json.loads(side.read_text())["key_dims"] == PINS
+    rep = tmp_path / "r.json"
+    assert foldtool.main(["--source", SOO, "--report", str(rep)]) == 1
+    assert "later pull" in json.loads(rep.read_text())["refused"] and rows(imf["path"]) == january
 
 
 class FakeR2:
@@ -581,6 +678,61 @@ def test_apply_merges_backs_up_records_and_can_run_again(store):
     assert h.tags() == {O.format("ALB"): ["METHODOLOGY=GFSM14"]}, "October's tags are the first record"
     assert len(store.backups()) == 1
     assert store.do("--apply", store.rep) == 0 and store.rows() == AFTER, "a second run changes nothing"
+
+
+def rewrite(store, keyed, dims):
+    from updater import blob
+    put(store.p + ".x", keyed)
+    blob.write_table_atomic(store.p, pq.read_table(store.p + ".x"))
+    blob.write_bytes_atomic(store.p + ".dims.json", json.dumps({"key_dims": dims}).encode())
+
+
+def test_apply_refuses_a_late_fold_also_with_the_report_of_the_refused_dry_run(store):
+    keyed = [(k, y, 99 if (k, y) == (ALB, 2024) else v) for k, y, v in MIXED]
+    rewrite(store, keyed, PINS)
+    now = store.rows()
+    assert store.do("--report", store.rep) == 1
+    with open(store.rep, encoding="utf-8") as fh:
+        rv = json.load(fh)
+    assert rv.pop("refused")
+    for edited in (False, True):                                    # also when a person takes the word out
+        if edited:
+            with open(store.rep, "w", encoding="utf-8") as fh:
+                json.dump(rv, fh)
+        assert store.do("--apply", store.rep) == 1 and store.rows() == now and not store.backups()
+
+
+def test_apply_refuses_when_only_the_key_record_moved(store):
+    rewrite(store, MIXED, PINS)
+    assert store.do("--apply", store.rep) == 1 and store.rows() == store.before
+
+
+def test_a_public_key_that_ends_later_than_its_copy_needs_a_person(store):
+    rewrite(store, MIXED + [(O.format("ITA"), 2026, 9)], RETIRED)
+    assert store.do("--report", store.rep) == 1
+    assert store.do("--report", store.rep, "--later-public", "2") == 1, "the exact number, not a yes to anything"
+    assert store.do("--report", store.rep, "--later-public", "1") == 0
+    assert store.do("--apply", store.rep) == 0
+    assert store.rows() == {**AFTER, (O.format("ITA"), 2026): 9.0}, "the later row stays"
+
+
+def test_a_dry_run_on_the_folded_store_is_no_late_fold(store):
+    assert store.do("--apply", store.rep) == 0 and store.do("--report", store.rep + "2") == 0
+
+
+def test_an_update_that_starts_during_the_backup_stops_the_merge(store, monkeypatch):
+    from tools import prune_series_cursors as psc
+    asked = []
+    monkeypatch.setattr(psc, "runs_in_flight", lambda: asked.append(1) or (["busy"] if len(asked) > 1 else []))
+    assert store.do("--apply", store.rep) == 1 and store.rows() == store.before and len(asked) == 2
+
+
+def test_a_report_without_a_key_record_is_refused(store):
+    with open(store.rep, encoding="utf-8") as fh:
+        rv = json.load(fh)
+    with open(store.rep, "w", encoding="utf-8") as fh:
+        json.dump({**rv, "sidecar_in": None}, fh)
+    assert store.do("--apply", store.rep) == 1 and store.do("--restore", store.rep) == 1 and not store.backups()
 
 
 @pytest.mark.parametrize("stop", ["merge", "sidecar", "tags"])
@@ -735,6 +887,7 @@ def test_the_cursor_tool_end_to_end(tmp_path, monkeypatch):
     db = str(tmp_path / "state.db")
     st = StateStore(path=db)
     st.put_series_cursors(SOO, {k: "2025-12-31" for k, _, _ in MIXED})
+    st.upsert_unit(SOO, "_all", status="partial", obs_count=10)
     st.close()
     put(tmp_path / f"{SOO}.parquet", [(k, y, v) for (k, y), v in AFTER.items()])
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
@@ -746,6 +899,7 @@ def test_the_cursor_tool_end_to_end(tmp_path, monkeypatch):
     assert psc.main() == 0
     st = StateStore(path=db)
     assert set(st.series_cursors(SOO)) == {O.format(c) for c in ("ALB", "ITA", "OLD")}
+    assert [u["obs_count"] for u in st.units_for_source(SOO)] == [6], "/v1/last-updates shows the public rows"
     st.close()
 
 

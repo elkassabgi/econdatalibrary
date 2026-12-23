@@ -10,7 +10,7 @@ FLOW, AGENCY, SOURCE = "APDREO", "IMF.APD", "imf_apdreo_direct"
 
 
 def current_vintage(unit):
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def update(unit, us):

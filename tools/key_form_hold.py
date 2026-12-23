@@ -8,7 +8,10 @@ reads the fault here and decides:
     only ends the hold, and the next pull finds the same fault again.
 
     python tools/key_form_hold.py --source imf_gfssoo_direct              # read only
-    python tools/key_form_hold.py --source imf_gfssoo_direct --accept
+    python tools/key_form_hold.py --source imf_gfssoo_direct --accept 2027-01-18T03:00:00+00:00
+
+--accept takes the time of the hold (`utc`) that you read. Both forms refuse the store that users do not get: before T0 set
+AQUEDUCT_BACKEND=r2, after T0 do not.
 """
 from __future__ import annotations
 
@@ -24,10 +27,19 @@ sys.path.insert(0, ROOT)
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--source", required=True)
-    ap.add_argument("--accept", action="store_true")
+    ap.add_argument("--accept", metavar="UTC", help="the `utc` of the hold that you read")
     a = ap.parse_args(argv)
+    from tools.fold_imf_key_form import Refused, refuse_unless_live, refuse_wrong_backend  # noqa: PLC0415
     from updater import config                                         # noqa: PLC0415
+    from updater.errors import DefinitiveError                         # noqa: PLC0415
     from updater.strategies.fetchers._key_hold import KeyHold          # noqa: PLC0415
+    try:
+        refuse_wrong_backend()
+        if a.accept:
+            refuse_unless_live()
+    except Refused as e:
+        print(f"REFUSED: {e}")
+        return 1
     out_dir = config.source_dir(a.source)
     hold = KeyHold(out_dir, a.source)
     m = hold.hold()
@@ -36,15 +48,12 @@ def main(argv=None) -> int:
     if not a.accept or not m:
         return 0
     from core import catalog_path                                      # noqa: PLC0415
-    from tools.prune_series_cursors import runs_in_flight              # noqa: PLC0415
-    from updater import blob                                           # noqa: PLC0415
-    busy = runs_in_flight()
-    if busy:
-        print(f"REFUSED: an update runs: {busy}")
+    try:
+        with catalog_path.write_session():
+            hold.accept(a.accept)
+    except DefinitiveError as e:
+        print(f"REFUSED: {e}")
         return 1
-    blob.refuse_unless_live_checkout("key_form_hold --accept")
-    with catalog_path.write_session():
-        hold.accept()
     print("ACCEPTED: the hold is gone; the next pass that is due pulls again")
     return 0
 

@@ -10,8 +10,14 @@ THE HOLD (`_key_form_hold.json`). A key-form fault does not go away by a retry: 
 until a person decides. But `partial` never moves last_success_utc, so after the cadence ends the source is due at
 EVERY pass (strategies/base.Strategy.is_due), and each of them would pull the whole flow from IMF again (4.9 GB for
 GFS_SOO). So a pass that finds such a fault writes a hold. While it stands, a pass says the fault again and sends no
-request. The hold ends when a person accepts it (tools/key_form_hold.py), when the pin changes, when the fold tool
-has run, or after HOLD_DAYS. A hold that cannot be saved is printed; the only harm is one more pull.
+request. The hold ends when a person accepts it (tools/key_form_hold.py), when the pin changes, or when the fold tool
+has run. Without a person:
+  * the pull was MERGED (a changed tag, a key under another form): the hold lasts one cadence of the source, at most
+    HOLD_DAYS. A weekly source goes on at its normal pace; a quarterly or annual one pulls each HOLD_DAYS;
+  * the pull was REFUSED (nothing merged): HOLD_DAYS, then ONE more pull, and after a second refusal no pull at all.
+The first date stays over every renewal. The error of each pass starts with the note below, updater/health.py reads it
+back (key_form_hold_of), holds the source at ATTENTION and gives it its own line in the gate output and in the mail,
+also when the source is not live. A hold that cannot be saved is printed; the only harm is one more pull.
 
 Both are written through blob, because they belong to the store and a CI runner keeps no files.
 """
@@ -22,16 +28,25 @@ import json
 import os
 import sqlite3
 
-from ... import blob, config
+from ... import blob, config, registry
 from ...errors import DefinitiveError, TransientError
+from ..base import CADENCE_DAYS
 from ._owed_mark import LOST_NOTES
 
 HOLD, TAGS = "_key_form_hold.json", "_key_tags.json"
-HOLD_DAYS = 30                 # CHOSEN: a year has at most about 12 such pulls, and a change at IMF is seen within a month
+HOLD_DAYS = 30                 # CHOSEN: the longest hold, whatever the cadence
 
 
 def _now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
+
+
+def hold_days(source: str, refused: bool) -> float:
+    """How long this hold lasts. 0.9 of the cadence, as base.cadence_due counts it: the pull at the normal time runs."""
+    if refused:
+        return HOLD_DAYS
+    cad = next((e.get("cadence") for e in registry.load().get("sources", []) if e["source_id"] == source), None)
+    return min(HOLD_DAYS, CADENCE_DAYS.get(cad, 7) * 0.9)
 
 
 class KeyHold:
@@ -85,20 +100,32 @@ class KeyHold:
         m = self.hold()
         if not m or m.get("pin") != pin:
             return None
+        if m.get("until", "") is None:
+            return m                                             # refused two times: a person ends it
         try:
             until = dt.datetime.fromisoformat(m["until"])
         except (KeyError, TypeError, ValueError):
             return None
         return m if _now() < until else None
 
-    def place(self, pin: str, text: str, *, refused: bool = False, pending: "dict | None" = None) -> str:
-        """Save the hold and return its time, which the pass must put in its error (see recorded)."""
-        now = _now()
+    def place(self, pin: str, text: str, *, refused: bool = False, pending: "dict | None" = None) -> dict:
+        """Save the hold and return it. The pass must put note() of it in its error (see recorded and health.py)."""
+        now, old = _now(), self.hold()
+        if old.get("pin") != pin:
+            old = {}                                             # another pin is another case
+        again = refused and old.get("refused")
+        until = None if again else (now + dt.timedelta(days=hold_days(self.source, refused))).isoformat(timespec="seconds")
         utc = now.isoformat(timespec="seconds")
-        self._save(self.hold_path, {
-            "source": self.source, "pin": pin, "refused": refused, "text": text, "pending_tags": pending or {},
-            "utc": utc, "until": (now + dt.timedelta(days=HOLD_DAYS)).isoformat(timespec="seconds")})
-        return utc
+        m = {"source": self.source, "pin": pin, "refused": refused, "text": text, "pending_tags": pending or {},
+             "utc": utc, "first": old.get("first") or utc, "seen": int(old.get("seen") or 0) + 1, "until": until}
+        self._save(self.hold_path, m)
+        return m
+
+    def note(self, m: dict) -> str:
+        """The words for the error of a pass. updater/health.key_form_hold_of reads this form back (a test pins it)."""
+        end = f"no request to IMF before {m['until']}" if m["until"] else "no more requests to IMF"
+        return (f"KEY FORM HOLD since {m['first']} (seen {m['seen']}x, last {m['utc']}; {end}; to end it read the fault, "
+                f"then python tools/key_form_hold.py --source {self.source} --accept {m['utc']}): {m['text']}")
 
     def recorded(self, m: dict) -> bool:
         """Did the orchestrator record the pass that placed this hold, AFTER its CSV step? The error of such a pass
@@ -120,12 +147,15 @@ class KeyHold:
     def clear(self) -> bool:
         return True if not self.hold() else self._save(self.hold_path, {})
 
-    def accept(self) -> dict:
+    def accept(self, utc: str) -> dict:
         """A person accepts the fault: the new tags become the record, then the hold goes. In this order: a stop
-        between the two leaves the hold, and a second accept does the same work again."""
+        between the two leaves the hold, and a second accept does the same work again. `utc` is the time of the hold that
+        the person read: a newer fault is not accepted unread."""
         m = self.hold()
         if not m:
             return {}
+        if m.get("utc") != utc:
+            raise DefinitiveError(f"{self.source}: the hold is of {m.get('utc')}, not {utc}: read it again")
         if m.get("pending_tags"):
             if not self.save_tags({**(self.tags() or {}), **m["pending_tags"]}):
                 raise TransientError(f"{self.source}: the tags could not be saved - the hold stays")

@@ -70,10 +70,13 @@ def _flow_version(flow: str) -> "str | None":
     return None
 
 
-def vintage(flow: str) -> "str | None":
+def vintage(flow: str, source_id: str) -> "str | None":
     """Never raises: an undeterminable vintage must not fail the run (update() still
-    does the real work and reports honestly)."""
+    does the real work and reports honestly). A source on a key-form hold sends nothing to IMF, not even this
+    probe; None means that the strategy calls run(), which says the hold."""
     try:
+        if KeyHold(config.source_dir(source_id), source_id).active(ing.pin_signature(source_id)):
+            return None
         v = _flow_version(flow)
     except Exception:                                        # noqa: BLE001
         return None
@@ -200,9 +203,7 @@ def run(flow: str, agency: str, source_id: str, measured: bool = False) -> Resul
     except ing.KeyFormRefused as e:
         # Not a retry: the same pull gives the same answer until a person decides. Nothing was
         # written, the stored rows stay, and the next passes do not ask IMF again (_key_hold.py).
-        hold.place(pin, str(e), refused=True)
-        tally.structural_unit(f"KEY FORM {e}")
-        return finalize(tally, before, _max_date(path), source=source_id)
+        raise DefinitiveError(f"{source_id}: {hold.note(hold.place(pin, str(e), refused=True))}") from e
     except Exception as e:                                   # noqa: BLE001
         raise TransientError(f"{flow}: {e!r}") from e
 
@@ -223,8 +224,7 @@ def run(flow: str, agency: str, source_id: str, measured: bool = False) -> Resul
             try:
                 _refuse_moved_dims(flow, source_id, fresh, stage, path)
             except DefinitiveError as e:
-                hold.place(pin, str(e), refused=True)      # the next pull would be refused too: do not send it
-                raise
+                raise DefinitiveError(f"{source_id}: {hold.note(hold.place(pin, str(e), refused=True))}") from e
         n_rows, changed = _measured_merge(path, fresh, mark, prior, owed_keys)
     else:
         n_rows, _ = merge.merge_and_write(path, fresh, mode="merge", dedup_keys=DEDUP)
@@ -272,8 +272,8 @@ def _held_pass(hold: KeyHold, held: dict, path: str, measured: bool) -> Result:
     """The same fault again, without a request to IMF. No row was merged, so no CSV can have gone stale - unless the
     pass that placed the hold died before its CSV step was recorded: then the keys
     are handed over again. A measured source knows its debt from the owed mark; the others hand over every key."""
-    text = f"KEY FORM {held['utc']} on hold until {held['until']}, not pulled: {held['text']}"
-    print(f"[imf_direct] {hold.source}: {text}", flush=True)
+    text = hold.note(held)
+    print(f"[imf_direct] {hold.source}: not pulled: {text}", flush=True)
     if held.get("refused"):
         raise DefinitiveError(f"{hold.source}: {text}")
     if measured:
@@ -392,7 +392,7 @@ def _with_key_form(res: Result, hold: KeyHold, pin: str, record, now, changes: d
         return dataclasses.replace(res, error=err or None)
     text = "; ".join(faults)
     return dataclasses.replace(res, status="partial", error="; ".join(
-        x for x in (f"KEY FORM {hold.place(pin, text, pending=changes)}: {text}", err) if x))
+        x for x in (hold.note(hold.place(pin, text, pending=changes)), err) if x))
 
 
 def _carry_dims_sidecar(stage: str, path: str) -> bool:

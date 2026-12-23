@@ -77,6 +77,17 @@ def keep_set(source: str) -> set:
                      f"cursors being pruned, which is the thing under suspicion.")
 
 
+def public_rows(source: str) -> int:
+    """Rows of the store without the copy under the retired key form: what a pass reports as obs_count."""
+    from updater import blob, key_form
+    from jobs import ingest_imf_direct as ing
+    import pyarrow.compute as pc
+    ks = blob.read_table(os.path.join(config.source_dir(source), f"{source}.parquet"), columns=["series_key"])
+    n = pc.value_counts(ks.column("series_key").combine_chunks()).to_pylist()
+    copies = key_form.split_retired([x["values"] for x in n], *ing.key_forms(source))[1]
+    return sum(x["counts"] for x in n if x["values"] not in copies)
+
+
 def retired_form(source: str) -> bool:
     """Has this source a retired key form (jobs/imf_direct_key_dims.json)?"""
     from jobs import ingest_imf_direct as ing
@@ -206,6 +217,11 @@ def main() -> int:
     for k in sorted(kept)[:5]:
         print(f"    {k}")
 
+    # /v1/last-updates shows unit_state.obs_count, and that number counts the copy until the source has a good pass
+    rows = public_rows(a.source) if retired_form(a.source) else None
+    if rows is not None:
+        print(f"  unit_state.obs_count will be {rows:,}: the public rows, without the copy")
+
     if not a.apply:
         print("\n--dry run: nothing written. Re-run with --apply.")
         return 0
@@ -218,6 +234,8 @@ def main() -> int:
         con = store.db
         con.executemany("DELETE FROM series_cursor WHERE source_id=? AND series_key=?",
                         [(a.source, k) for k in doomed])
+        if rows is not None:
+            con.execute("UPDATE unit_state SET obs_count=? WHERE source_id=?", (rows, a.source))
         con.commit()
         after = store.series_cursors(a.source)
         print(f"\n  deleted; {a.source} now holds {len(after):,} cursor(s)")

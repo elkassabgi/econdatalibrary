@@ -7,6 +7,12 @@ remove them is a separate decision of the owner. They are then a copy, named in 
 (`retired_key_dims`), and updater/key_form.split_retired keeps them out of the cursors, the counts, the catalogue and
 the CSV files.
 
+NOT AFTER A PULL WITH THE PIN. "The longer key is the newer pull" is true only until a pull writes the public keys again.
+After that the copy is the OLD one, and a fold would put October values over January values. So the tool refuses when
+the key record beside the store already names the pinned slots, when there is no record, or when a public key ends later
+than its copy. A few public keys can end later because the publisher withdrew their last period: read them, then give
+their exact number with --later-public.
+
 THE RULE IS THE MERGE'S OWN RULE. Where both forms hold a (series, date), the newer pull (the longer key) wins, as in
 each normal merge. A date that only the older pull holds stays. The replaced values are counted, and the old file is
 backed up first.
@@ -49,7 +55,7 @@ from jobs import ingest_imf_direct as ing                              # noqa: E
 from updater import key_form                                           # noqa: E402
 
 COLUMNS = ["series_key", "obs_date", "value"]
-NOT_COMPARED = ("utc", "store", "sidecar_in")           # in a report, but not a measurement of the fold
+NOT_COMPARED = ("utc", "store", "sidecar_in", "later_public_accepted")    # in a report, not measured by the fold
 
 
 class Refused(RuntimeError):
@@ -144,6 +150,8 @@ def fold(tbl: pa.Table, pins: list, retired: list, temp_dir: str | None = None):
                                                  "ANTI JOIN n USING (k, d)"),
             "newest_date_old_form": str(one("SELECT max(d) FROM o")),
             "newest_date_public": str(one("SELECT max(d) FROM f")),
+            "keys_public_later_than_copy": one("SELECT count(*) FROM (SELECT k, max(d) a FROM o GROUP BY k) x JOIN "
+                                               "(SELECT k, max(d) b FROM n GROUP BY k) y USING (k) WHERE a > b"),
             "keys_newer_last_date": one("SELECT count(*) FROM (SELECT k, max(d) a FROM o GROUP BY k) x JOIN "
                                         "(SELECT k, max(d) b FROM n GROUP BY k) y USING (k) WHERE b > a"),
         }
@@ -190,6 +198,23 @@ def measure(source: str, tbl: pa.Table, pins: list, retired: list, temp: str | N
     rep.update(source=source, pins=pins, retired=retired, digest_in=digest(tbl), digest_out=digest(out),
                changed_ids_sha256=hashlib.sha256("\n".join(changed).encode()).hexdigest())
     return out, add, rep, changed
+
+
+def refuse_late(rep: dict, record: "str | None", accepted: int) -> None:
+    """Refused unless the copy is newer than the public rows: else the fold would undo a later pull."""
+    if rep["digest_in"] == rep["digest_out"]:
+        return                                                         # folded already: there is nothing to put over
+    try:
+        dims = json.loads(record)["key_dims"] if record is not None else None
+    except (ValueError, KeyError, TypeError):
+        dims = None
+    if dims != rep["retired"]:
+        raise Refused(f"the key record beside the store names {dims}, not the retired slots. With the pinned slots there, a "
+                      f"later pull wrote the public keys AFTER the copy: the fold would put old values over newer ones")
+    if rep["keys_public_later_than_copy"] != accepted:
+        raise Refused(f"{rep['keys_public_later_than_copy']:,} public key(s) end later than their copy (accepted: "
+                      f"{accepted:,}). If a later pull wrote them, the copy is old. If the publisher withdrew the last "
+                      f"period of each, give the exact number with --later-public")
 
 
 # ---- the store ------------------------------------------------------------------------------------------------
@@ -253,6 +278,10 @@ def apply(source: str, path: str, rv: dict, pins: list, retired: list, temp: str
     diff = sorted(k for k in {*rep, *rv} - set(NOT_COMPARED) if rep.get(k) != rv.get(k))
     if diff:
         raise Refused("not the reviewed numbers: " + ", ".join(f"{k} {rv.get(k)!r} -> {rep.get(k)!r}" for k in diff))
+    side = blob.read_bytes(path + ".dims.json")
+    if side is None or side.decode("utf-8") != rv["sidecar_in"]:
+        raise Refused("the key record is not the reviewed one")
+    refuse_late(rep, rv["sidecar_in"], rv.get("later_public_accepted") or 0)
     raw = _read_backup(rv)
     if raw is None:
         print("backup " + blob.backup_store_object(path, backup_key(rv)))
@@ -262,6 +291,7 @@ def apply(source: str, path: str, rv: dict, pins: list, retired: list, temp: str
     print(f"backup {backup_key(rv)} read back: equal to the store (sha256 {have[:16]})")
     if digest(blob.read_table(path)) != have:
         raise Refused("the store changed during this run")
+    refuse_busy()                                                      # the backup and the digests take minutes
     merge.merge_and_write(path, add, mode="merge", dedup_keys=("series_key", "obs_date"))
     back = blob.read_table(path)
     if digest(back) != rv["digest_out"]:
@@ -290,30 +320,38 @@ def restore(source: str, path: str, rv: dict) -> int:
         if digest(blob.read_table(path)) != rv["digest_in"]:
             print("READ-BACK DIFFERS after the restore. Look before any other step.")
             return 2
-    if rv.get("sidecar_in") is not None:
-        blob.write_bytes_atomic(path + ".dims.json", rv["sidecar_in"].encode("utf-8"))
+    blob.write_bytes_atomic(path + ".dims.json", rv["sidecar_in"].encode("utf-8"))
     print(f"RESTORED: the store holds the rows from before the fold (sha256 {rv['digest_in'][:16]}). The CSV files "
           f"made after the fold must be made again.")
     return 0
 
 
+def refuse_busy() -> None:
+    from tools.prune_series_cursors import runs_in_flight              # noqa: PLC0415
+    busy = runs_in_flight()
+    if busy:
+        raise Refused(f"the store is not idle: {busy}")
+
+
+def refuse_wrong_backend() -> None:
+    from core import cutover                                           # noqa: PLC0415
+    r2 = os.environ.get("AQUEDUCT_BACKEND", "local").strip().lower() == "r2"
+    if r2 == cutover.is_cut_over():
+        raise Refused("before T0 users get the R2 store: set AQUEDUCT_BACKEND=r2" if not r2 else
+                      "after T0 the store is local: AQUEDUCT_BACKEND must not be r2")
+
+
 def refuse_unless_live() -> None:
     """--apply and --restore change what users get: only from the live checkout, only on the store that is served, and
     never beside an update."""
-    from core import catalog_path, cutover                             # noqa: PLC0415
-    from tools.prune_series_cursors import runs_in_flight              # noqa: PLC0415
+    from core import catalog_path                                      # noqa: PLC0415
     from updater import blob, config                                   # noqa: PLC0415
     live = os.path.normcase(os.path.realpath(catalog_path.LIVE_STORE_ROOT))
     for name, p in (("this code", ROOT), ("ECONDL_ROOT", config.ROOT)):
         if os.path.normcase(os.path.realpath(p)) != live:
             raise Refused(f"{name} is {p}, not the live checkout {catalog_path.LIVE_STORE_ROOT}")
-    r2 = os.environ.get("AQUEDUCT_BACKEND", "local").strip().lower() == "r2"
-    if r2 == cutover.is_cut_over():
-        raise Refused("before T0 users get the R2 store: set AQUEDUCT_BACKEND=r2" if not r2 else
-                      "after T0 the store is local: AQUEDUCT_BACKEND must not be r2")
-    busy = runs_in_flight()
-    if busy:
-        raise Refused(f"the store is not idle: {busy}")
+    refuse_wrong_backend()
+    refuse_busy()
     blob.refuse_unless_live_checkout("fold_imf_key_form")
 
 
@@ -327,6 +365,8 @@ def _reviewed(path: str, source: str, pins: list, retired: list) -> dict:
         rv = json.load(fh)
     if (rv.get("source"), rv.get("pins"), rv.get("retired")) != (source, pins, retired):
         raise Refused(f"{path} is a report for {rv.get('source')} with other key slots")
+    if not rv.get("sidecar_in"):
+        raise Refused(f"{path} has no key record (made with --in?): --restore could not put it back. Measure the store")
     if not rv.get("digest_in") or not rv.get("digest_out") or not all((rv.get("checks") or {"": False}).values()):
         raise Refused(f"{path} is not the report of a clean dry run")
     return rv
@@ -340,6 +380,8 @@ def main(argv=None) -> int:
     ap.add_argument("--changed-ids", help="write the catalogue ids whose rows change, one per line (dry run)")
     ap.add_argument("--report", help="write the numbers here; the reviewer reads this file")
     ap.add_argument("--temp", help="spill folder for DuckDB")
+    ap.add_argument("--later-public", type=int, default=0, metavar="N",
+                    help="dry run: exactly N public keys end later than their copy, and a person has read why")
     do = ap.add_mutually_exclusive_group()
     do.add_argument("--apply", metavar="REVIEWED.json", help="back up and publish; the report of the reviewed dry run")
     do.add_argument("--restore", metavar="REVIEWED.json", help="put the backup of that fold back")
@@ -374,7 +416,14 @@ def main(argv=None) -> int:
         else:
             tbl, side = blob.read_table(path), blob.read_bytes(path + ".dims.json")
         out, _, rep, changed = measure(a.source, tbl, pins, retired, a.temp)
-        rep.update(store=path, sidecar_in=None if side is None else side.decode("utf-8"))
+        rep.update(store=path, sidecar_in=None if side is None else side.decode("utf-8"),
+                   later_public_accepted=a.later_public)
+        if not a.infile:
+            try:
+                refuse_late(rep, rep["sidecar_in"], a.later_public)
+            except Refused as e:
+                _dump(a.report, {**rep, "refused": str(e)})            # the numbers stay readable; --apply asks again
+                raise
         _dump(a.report, rep)
         print(json.dumps(rep, indent=1))
         if a.changed_ids:
