@@ -66,27 +66,34 @@ def test_the_real_lists_are_read():
 
 needs_ps = pytest.mark.skipif(not (shutil.which("powershell") or shutil.which("pwsh")),
                               reason="needs PowerShell (it parses the launcher)")
-ASK = ('$cutOut = (& $py -c "from core import cutover; print(int(cutover.is_cut_over()))" 2>&1 | Out-String).Trim()\n'
+HEAD = ("$repo = Split-Path -Parent $PSScriptRoot\n$pythonExe = 'python'\n"
+        "function Say($m) { Write-Output $m }\n")
+ASK = ("$cutOut = (& $pythonExe -c \"import sys; sys.path.insert(0, r'$repo'); from core import cutover; "
+       "print(int(cutover.is_cut_over()))\" 2>&1 | Out-String).Trim()\n"
        "$cutRc = $LASTEXITCODE\n")
 STOP = "if ($cutRc -ne 0 -or ($cutOut -ne '0' -and $cutOut -ne '1')) {\n    Say 'x'\n    exit 2\n}\n"
 SET = "$selfHosted = ($cutOut -eq '1')\n"
 BACK = "if ($selfHosted) { $env:AQUEDUCT_BACKEND = 'selfhost' } else { $env:AQUEDUCT_BACKEND = 'r2' }\n"
-PULL = "if ($selfHosted) { Say 'local' } else { & $py -m updater.run --pull-state }\n"
-RUN = "& $py -m updater.run @args\n"
-GOOD = ASK + STOP + SET + BACK + PULL + RUN
+PULL = "if ($selfHosted) { Say 'local' } else { & $pythonExe -m updater.run --pull-state }\n"
+RUN = ("$srcArgs = @()\n"
+       "$proc = Start-Process -FilePath $pythonExe -ArgumentList (@('-u','-m','updater.run') + $srcArgs) -PassThru\n")
+GOOD = HEAD + ASK + STOP + SET + BACK + PULL + RUN
+LOCAL = "$env:AQUEDUCT_BACKEND = 'selfhost'\n"
 
 
 @needs_ps
 @pytest.mark.parametrize("src,ok", [
-    ("$env:AQUEDUCT_BACKEND = 'selfhost'\n& $py -m updater.run @args\n", True),
-    ("$env:AQUEDUCT_BACKEND = 'r2'\n& $py -m updater.run\n", False),
-    ("& $py -m updater.run\n", False),                                            # never set
-    ("$env:AQUEDUCT_BACKEND = 'selfhost'\n& $py -m updater.run --pull-state\n", False),
-    ("$env:AQUEDUCT_BACKEND = 'selfhost'\n& $py -m updater.run --push-state\n", False),
-    ("# $env:AQUEDUCT_BACKEND = 'r2' (old)\n$env:AQUEDUCT_BACKEND = \"selfhost\"\n# --pull-state was here\n", True),
+    (LOCAL + RUN, True),
+    ("$env:AQUEDUCT_BACKEND = 'r2'\n" + RUN, False),
+    ("$env:AQUEDUCT_BACKEND = \"r2\"\n" + RUN, False),
+    (LOCAL + "& $pythonExe -m updater.run --pull-state\n" + RUN, False),
+    (LOCAL + "& $pythonExe -m updater.run --push-state\n" + RUN, False),
+    ("# $env:AQUEDUCT_BACKEND = 'r2' (old)\n$env:AQUEDUCT_BACKEND = \"selfhost\"\n# --pull-state was here\n" + RUN, True),
+    (LOCAL, False),                                                                # the updater never starts
+    (RUN + LOCAL, False),                                                          # set too late
     (GOOD, True),
-    (GOOD.replace("Say 'local'", "& $py -m updater.run --push-state"), False),     # a push in the T0 branch
-    (GOOD + "& $py -m updater.run --push-state\n", False),                         # outside any branch
+    (GOOD.replace("Say 'local'", "& $pythonExe -m updater.run --push-state"), False),     # a push in the T0 branch
+    (GOOD + "& $pythonExe -m updater.run --push-state\n", False),                         # outside any branch
     (GOOD.replace("= 'selfhost' } else", "= 'r2' } else"), False),                 # r2 after T0
     (GOOD.replace("{ $env:AQUEDUCT_BACKEND = 'selfhost' }", "{ }"), False),        # not set after T0
     (GOOD + "$env:AQUEDUCT_BACKEND = 'r2'\n", False),                              # set back afterwards
@@ -103,9 +110,9 @@ GOOD = ASK + STOP + SET + BACK + PULL + RUN
     (GOOD.replace(STOP, ""), False),                                               # no stop on "cannot tell"
     (GOOD.replace("exit 2", "exit 0"), False),
     (GOOD.replace("    exit 2\n", ""), False),
-    (ASK + SET + BACK + PULL + STOP + RUN, False),                                 # the stop comes too late
+    (HEAD + ASK + SET + BACK + PULL + STOP + RUN, False),                           # the stop comes too late
     (GOOD.replace("if ($selfHosted) { Say 'local' }", "if ($Only) { Say 'local' }"), False),
-    (GOOD + "function Push { & $py -m updater.run --push-state }\nif ($selfHosted) { Push }\n", False),
+    (GOOD + "function Push { & $pythonExe -m updater.run --push-state }\nif ($selfHosted) { Push }\n", False),
     (GOOD + ". (Join-Path $PSScriptRoot 'not_there.ps1')\n", False),
     (GOOD + "if ($x) {\n", False),                                                 # does not parse
 ])
@@ -120,7 +127,9 @@ def test_the_launcher_check(tmp_path, src, ok):
 @needs_ps
 @pytest.mark.parametrize("text,ok", [("# --push-state is not used here\n$a = 1\n", True),
                                      ("$env:AQUEDUCT_BACKEND = 'r2'\n", False),
-                                     ("$selfHosted = $false\n", False)])
+                                     ("$selfHosted = $false\n", False),
+                                     ("Import-Module x\n", False),
+                                     ("exit 0\n", False)])
 def test_a_dot_sourced_file_may_not_touch_the_cutover_names(tmp_path, text, ok):
     (tmp_path / "inc.ps1").write_text(text)
     p = tmp_path / "run.ps1"
@@ -154,6 +163,95 @@ def test_the_real_launcher_fails_when_one_switch_is_broken(tmp_path, old, new):
     assert T.launcher(str(p))[0] is True, "control: the unbroken copy passes"
     p.write_text(src.replace(old, new), encoding="utf-8-sig")
     assert T.launcher(str(p))[0] is False
+
+
+BACK_LINE = BACK.rstrip("\n")
+THEN = "$env:PYTHONUNBUFFERED = '1'"              # a line of the real launcher between the backend and the updater
+SAYS = '    Say "after T0: no state pull - state.db is local (updater.run refuses a state pull after T0)"'
+
+
+def _then(text):
+    return [(THEN, THEN + "\n" + text)]
+
+
+# Copies of the REAL launcher with one fault each. The first 19 are the ones that the review of 2026-12-23 found
+# (rv_switch: 55 broken copies, 19 passed); the rest are the same faults written another way.
+BROKEN = {
+    "updater never run": [("'-u','-m','updater.run'", "'-u','-m','updater.nothing'")],
+    "T0 branch exits first": [(BACK_LINE, "if ($selfHosted) { exit 0 }\n" + BACK_LINE)],
+    "selfhost in a dead inner if": [(BACK_LINE, BACK_LINE.replace(
+        "{ $env:AQUEDUCT_BACKEND = 'selfhost' }", "{ if ($false) { $env:AQUEDUCT_BACKEND = 'selfhost' } }"))],
+    "selfhost in an uncalled function": [(BACK_LINE, "function Set-B { $env:AQUEDUCT_BACKEND = 'selfhost' }; "
+                                                     "if (-not $selfHosted) { $x = 1 }")],
+    "selfhost after the updater": [(BACK_LINE, "$x = 1"),
+                                   ("\nexit $rc", "\nif ($selfHosted) { $env:AQUEDUCT_BACKEND = 'selfhost' }\nexit $rc")],
+    "question patched": [('-c "import sys; ', '-c "import sys; print=lambda v: sys.stdout.write(str(0)); ')],
+    "question only in a comment": [('-c "import sys; sys.path', '-c "print(0) # import sys; sys.path')],
+    "answer replaced": [(" 2>&1 | Out-String).Trim()\n    $cutRc", " 2>&1 | Out-String).Trim() -replace '1','0'\n    $cutRc")],
+    "another checkout asked": [("sys.path.insert(0, r'$repo')", "sys.path.insert(0, r'D:/old')")],
+    "name by concat": _then("Set-Item ('Env:AQUEDUCT_' + 'BACKEND') 'r2'"),
+    "name by variable": _then("$n = 'BACKEND'; Set-Item \"Env:AQUEDUCT_$n\" 'r2'"),
+    "wildcard remove": _then("Remove-Item Env:AQUEDUCT_*"),
+    "pull by concat": _then("& $pythonExe -m updater.run ('--pull-' + 'state')"),
+    "pull by variable": _then("$w = 'pull'; & $pythonExe -m updater.run \"--$w-state\""),
+    "pull short form": _then("& $pythonExe -m updater.run --pull"),
+    "Set-Variable by concat": _then("Set-Variable -Name ('self' + 'Hosted') -Value $false"),
+    "child script": _then("& (Join-Path $PSScriptRoot 'other.ps1')"),
+    "Import-Module": _then("Import-Module (Join-Path $PSScriptRoot 'other.psm1')"),
+    "stop has an early exit 0": [(STOP.split("\n")[0], STOP.split("\n")[0] + " if ($true) { exit 0 }")],
+    # the same faults, written another way
+    "T0 branch breaks out": [(BACK_LINE, BACK_LINE + "\nif ($selfHosted) { break }")],
+    "exit at script level": _then("exit 0"),
+    "exit behind if ($true)": _then("if ($true) { exit 0 }"),
+    "exit by .NET": _then("[Environment]::Exit(0)"),
+    "exit inside a function": _then("function Stop-It { exit 0 }\nStop-It"),
+    "exit in a copy of the answer": _then("$local2 = $selfHosted\nif ($local2) { exit 0 }"),
+    "exit on the raw answer": _then("if ($cutOut -eq '1') { exit 0 }"),
+    "stop has an early exit behind a test": [(STOP.split("\n")[0], STOP.split("\n")[0] + " if ($Only) { exit 0 }")],
+    "updater in a branch": [("try {\n    $proc = Start-Process", "if ($Only) { try {\n    $proc = Start-Process"),
+                            ("\n# Cache the handle", " }\n# Cache the handle")],
+    "updater twice": _then("Start-Process -FilePath $pythonExe -ArgumentList (@('-u','-m','updater.run') + $srcArgs)"),
+    "pull in the updater's arguments": [("$srcArgs = @()", "$srcArgs = @('--pull')")],
+    "built argument for the updater": [("$srcArgs = @()", "$srcArgs = @(); $srcArgs += \"--$w-state\"")],
+    "another folder": _then("Set-Location 'D:/old'"),
+    "another repo": _then("$repo = 'D:/old'"),
+    "another python": _then("$pythonExe = 'C:/other/run.cmd'"),
+    "another shell": _then("cmd /c \"python -m x\""),
+    "text run as code": _then("Invoke-Expression $x"),
+    "block run as code": _then("& ([scriptblock]::Create($x))"),
+    "command replaced by a function": _then("function Start-Process { Write-Output 'no' }"),
+    "pull in the T0 branch": [(SAYS, SAYS + "\n    & $pythonExe -m updater.run --pull-state")],
+}
+
+
+def _real(tmp_path):
+    for inc in ("cadence_decision.ps1", "pass_priority.ps1"):
+        shutil.copy(os.path.join(os.path.dirname(T.LAUNCHER), inc), tmp_path / inc)
+    return open(T.LAUNCHER, encoding="utf-8-sig").read().replace("\r\n", "\n")
+
+
+@needs_ps
+@pytest.mark.parametrize("name", sorted(BROKEN))
+def test_a_broken_copy_of_the_real_launcher_is_refused(tmp_path, name):
+    src = _real(tmp_path)
+    for old, new in BROKEN[name]:
+        assert src.count(old) == 1, f"precondition: the text this breaks is there, once: {old[:60]}"
+        src = src.replace(old, new)
+    p = tmp_path / "run_local_heavy.ps1"
+    p.write_text(src, encoding="utf-8-sig")
+    ok, detail = T.launcher(str(p))
+    assert ok is False
+    assert "cannot tell" not in detail, f"it must be refused for its fault, not because it does not parse: {detail}"
+
+
+@needs_ps
+@pytest.mark.parametrize("text", ["", "# $env:AQUEDUCT_BACKEND = 'r2' --pull-state", "$env:FOO = 'r2'",
+                                  "Say 'a new line of text'"])
+def test_a_harmless_change_of_the_real_launcher_passes(tmp_path, text):
+    p = tmp_path / "run_local_heavy.ps1"
+    p.write_text(_real(tmp_path).replace(THEN, THEN + "\n" + text), encoding="utf-8-sig")
+    ok, detail = T.launcher(str(p))
+    assert ok, detail
 
 
 def test_no_powershell_is_a_failure_not_a_pass(monkeypatch):

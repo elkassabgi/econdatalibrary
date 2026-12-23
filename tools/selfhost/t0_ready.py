@@ -17,6 +17,7 @@ Each check is mechanical and names what fails:
                      Read from the script's structure by PowerShell's own parser (launcher_probe.ps1, which runs
                      none of it): its pre-T0 road may stay, but only in the else of `if ($selfHosted)`, and
                      $selfHosted must come from core.cutover, once, behind the "not 0 or 1 stops the pass" test
+                     and the updater must start once, always, after the backend is set; an unknown command fails
   preflight          updater/run.py's own post-T0 preflight passes from THIS checkout, run as if cut over
   ci-writers         updater-daily, updater-heavy and sec-edgar-daily are disabled on GitHub (gh workflow list)
   ci-drained         and none of their runs is still queued, pending, waiting or in progress (gh run list):
@@ -147,15 +148,45 @@ def ratchets(root: str = ROOT) -> tuple[bool, str]:
 
 
 LAUNCHER_PROBE = os.path.join(ROOT, "tools", "selfhost", "launcher_probe.ps1")
-CUT_ASSIGN = "Equals ($cutOut -eq '1')"
-CUT_QUESTION = "from core import cutover; print(int(cutover.is_cut_over()))"
+# What each of these variables may be set to, whole text, in order. A launcher that says it another way is refused
+# until somebody has read it and changed this list.
+LAUNCHER_SETS = {
+    "repo": ["Equals Split-Path -Parent $PSScriptRoot"],
+    "cutOut": ["Equals (& $pythonExe -c \"import sys; sys.path.insert(0, r'$repo'); from core import cutover; "
+               "print(int(cutover.is_cut_over()))\" 2>&1 | Out-String).Trim()"],
+    "cutRc": ["Equals $LASTEXITCODE"],
+    "selfHosted": ["Equals ($cutOut -eq '1')"],
+}
+PYTHON_EXE = r"""Equals (["'])(?:[A-Za-z]:\\[^"'$]*\\)?python(?:\.exe)?\1"""
+UPDATER_ARGS = {"Equals @()", "PlusEquals '--source'", "PlusEquals $t", "PlusEquals '--scheduled'",
+                "PlusEquals '--force'"}
+UPDATER_START = "Start-Process -FilePath $pythonExe -ArgumentList (@('-u','-m','updater.run') + $srcArgs)"
+# The only ways the launcher may start python itself; UPDATER_START is the one that runs the pass.
+PYTHON_CALLS = (r"& \$pythonExe (?:-m updater\.run --pu(?:ll|sh)-state|\$lister|\$gate(?: --until-block)?"
+                r"|\(Join-Path \$(?:PSScriptRoot '|repo 'tools\\)\w+\.py'\)(?: [^;|&()@]*)?)(?: 2>&1| 2>\$null)?")
+# Commands that cannot change the backend, load other code or start another program, except taskkill (it stops the
+# updater) - and .Name is a method call. Anything else is refused by name.
+KNOWN_COMMANDS = {
+    "add-content", "get-content", "get-date", "get-item", "get-process", "join-path", "new-item", "out-null",
+    "out-string", "remove-item", "select-object", "set-content", "set-location", "split-path", "start-process",
+    "start-sleep", "taskkill", "test-path", "where-object", "write-output",
+    ".addminutes", ".dispose", ".getbytes", ".getcurrentprocess", ".open", ".parse", ".refresh", ".round",
+    ".tostring", ".touniversaltime", ".trim", ".tryparse", ".write"}
+IN_AN_INCLUDE = (r"AQUEDUCT_BACKEND|--pu(?:ll|sh)|selfHosted|cutOut|cutRc|srcArgs|pythonExe|\benv:"
+                 r"|Import-Module|Invoke-Expression|\biex\b|(?<![\w-])exit(?![\w-])|updater\.run")
 
 
 def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
     """Does the launcher run self-hosted WHEN THE FLAG IS SET? Until 2026-12 this looked for the words 'r2' and
     --pull-state anywhere in the code, so it failed on a launcher that already switches by core.cutover, before
-    AND after T0 (T0 plan item B1). It now reads the structure: what is left for the T0 case must be selfhost
-    and free of state pulls and pushes. Everything this cannot understand is a FAIL, never a pass."""
+    AND after T0 (T0 plan item B1). It now reads the structure: for the T0 case the backend must be set to selfhost
+    where it is always reached, before the one start of the updater, with no state pull or push, no early way out
+    and no command that is not on the list above. Everything this cannot understand is a FAIL, never a pass.
+
+    What it does NOT see: what the scripts and tools the launcher calls do inside; a listed command whose target is
+    a variable built from pieces ('en' + 'v:...'); an early exit behind a condition that has nothing to do with the
+    cutover (the launcher has several, all wanted). After the flag updater/run.py refuses a wrong backend and any
+    pull or push (exit 2), so those do no harm to the data; a pass that never starts is seen only in its log."""
     for shell in ("powershell", "pwsh"):
         try:
             r = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
@@ -172,34 +203,44 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
     if rows[0] != ["PARSE_ERRORS", "0"]:
         return False, f"cannot tell: the launcher does not parse ({'|'.join(rows[0])})"
 
-    def of(kind):
-        return [x[1:] for x in rows if x[0] == kind]
+    def of(kind, fields):                   # the last field is free text and may hold "|"
+        return [x[1:fields] + ["|".join(x[fields:])] for x in rows if x[0] == kind]
 
-    problems = [f"line {x[0]}: not understood: {'|'.join(x[1:])[:80]}" for x in of("OTHER")]
-    gated = False
-    for branch, line, value in ((b[0], b[1], "|".join(b[2:])) for b in of("BACKEND")):
-        gated |= branch != "ANY"
-        if branch != "CLOUD" and value.lower() != "selfhost":
+    backends, flags = of("BACKEND", 4), of("FLAG", 3)
+    calls, exits = of("CALL", 5), of("EXIT", 4)
+    problems = [f"line {line}: not understood: {text[:80]}" for line, text in of("OTHER", 2)]
+    assigned = {}
+    for name, line, text in of("ASSIGN", 3):
+        assigned.setdefault(name, []).append((int(line), text))
+
+    # the one start of the updater, always reached
+    starts = [(int(line), place) for _, place, line, _, text in calls
+              if text == UPDATER_START or text.startswith(UPDATER_START + " ")]
+    if [place for _, place in starts] != ["TOP"]:
+        problems.append(f"the updater is not started exactly once where it is always reached: {starts}")
+    start = min([line for line, _ in starts], default=0)
+    for line, text in assigned.get("srcArgs", []):
+        if text not in UPDATER_ARGS:
+            problems.append(f"line {line}: the updater gets an argument this does not know: {text[:80]}")
+    for branch, place, line, text in exits:
+        if int(line) <= start and (branch == "T0" or place == "TOP") or place == "FUNC" and text.startswith("exit"):
+            problems.append(f"line {line}: '{text}' can end the pass before the updater runs")
+
+    # the backend
+    for branch, _, line, value in backends:
+        if branch != "CLOUD" and value != "selfhost":
             problems.append(f"line {line}: AQUEDUCT_BACKEND set to {value!r} after T0")
-    if not any(b[0] != "CLOUD" and "|".join(b[2:]).lower() == "selfhost" for b in of("BACKEND")):
-        problems.append("AQUEDUCT_BACKEND is never set to 'selfhost' for the T0 case")
-    for branch, line, flag in of("FLAG"):
-        gated |= branch != "ANY"
+    if not any((branch, place) in (("T0", "DIRECT"), ("ANY", "TOP")) and value == "selfhost" and int(line) < start
+               for branch, place, line, value in backends):
+        problems.append("AQUEDUCT_BACKEND is not set to 'selfhost' for the T0 case, always, before the updater starts")
+    for branch, line, flag in flags:
         if branch != "CLOUD":
             problems.append(f"line {line}: runs {flag} after T0")
-    if gated:                               # the pass rests on $selfHosted, so $selfHosted must be the one rule
-        def assigned(name):
-            return [(int(x[1]), "|".join(x[2:])) for x in of("ASSIGN") if x[0] == name]
-        cut, out, rc = assigned("selfHosted"), assigned("cutOut"), assigned("cutRc")
-        stops = [int(x[0]) for x in of("STOP") if x[1] == "True"]
-        first = min(int(x[1]) for x in of("BACKEND") + of("FLAG"))
-        if [c[1] for c in cut] != [CUT_ASSIGN]:
-            problems.append(f"$selfHosted is not set exactly once from the cutover answer: {cut}")
-        elif len(out) != 1 or CUT_QUESTION not in out[0][1] or [x[1] for x in rc] != ["Equals $LASTEXITCODE"]:
-            problems.append("the cutover answer does not come, once, from core.cutover.is_cut_over()")
-        elif len(stops) != 1 or not out[0][0] < rc[0][0] < stops[0] < cut[0][0] < first:
-            problems.append("an answer that is not 0 or 1 does not stop the pass before the answer is used")
-    for line, text in ((x[0], "|".join(x[1:])) for x in of("INCLUDE")):
+
+    # the commands
+    known = set(KNOWN_COMMANDS)
+    funcs = {name.lower() for _, name in of("FUNC", 2)}
+    for line, text in of("INCLUDE", 2):
         # a dot-sourced file runs in this script's scope: it may not touch any of these names
         m = re.fullmatch(r"\. \(Join-Path \$PSScriptRoot '([\w.]+)'\)", text)
         try:
@@ -207,10 +248,42 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
         except (AttributeError, OSError):
             problems.append(f"line {line}: cannot read the dot-sourced file: {text[:80]}")
             continue
-        code = "\n".join(l for l in inc.splitlines() if not l.lstrip().startswith("#"))
-        hit = re.search(r"AQUEDUCT_BACKEND|--pu(?:ll|sh)-state|selfHosted|cutOut|cutRc", code, re.I)
+        code = re.sub(r"<#.*?#>", "", inc, flags=re.S)
+        code = "\n".join(l for l in code.splitlines() if not l.lstrip().startswith("#"))
+        funcs |= {n.lower() for n in re.findall(r"^\s*function\s+([\w-]+)", code, re.M | re.I)}
+        hit = re.search(IN_AN_INCLUDE, code, re.I)
         if hit:
             problems.append(f"line {line}: the dot-sourced {m.group(1)} mentions {hit.group(0)}")
+    if funcs & known:
+        problems.append(f"a function takes the name of a command: {sorted(funcs & known)}")
+    question = LAUNCHER_SETS["cutOut"][0][len("Equals ("):-len(" | Out-String).Trim()")]
+    for _, _, line, name, text in calls:
+        if name:
+            ok = name.lower() in known | funcs
+            if name.lower() == "start-process":
+                ok = text == UPDATER_START or text.startswith(UPDATER_START + " ")
+            elif name.lower() == "set-location":
+                ok = text == "Set-Location $repo"
+        else:
+            ok = text == question or re.fullmatch(PYTHON_CALLS, text)
+        if not ok:
+            problems.append(f"line {line}: a command this does not know: {text[:80]}")
+    for line, text in assigned.get("pythonExe", []):
+        if not re.fullmatch(PYTHON_EXE, text):
+            problems.append(f"line {line}: $pythonExe is not python: {text[:80]}")
+
+    gated = any(branch != "ANY" for branch, *_ in backends + flags)
+    if gated:                               # the pass rests on $selfHosted, so $selfHosted must be the one rule
+        for name, want in LAUNCHER_SETS.items():
+            got = assigned.get(name, [])
+            if [text for _, text in got] != want:
+                problems.append(f"${name} is not set once, to the text this knows: {got}"[:200])
+        stops = [int(line) for line, good in of("STOP", 2) if good == "True"]
+        first = min(int(x[-2]) for x in backends + flags)
+        order = [assigned.get(n, [(0, "")])[0][0] for n in ("repo", "cutOut", "cutRc")] + stops[:1] + [
+            assigned.get("selfHosted", [(0, "")])[0][0], first]
+        if len(stops) != 1 or any(a >= b for a, b in zip(order, order[1:])):
+            problems.append("an answer that is not 0 or 1 does not stop the pass before the answer is used")
     return not problems, "; ".join(problems) or (
         "self-hosted once the flag is set (by core.cutover)" if gated else "self-hosted")
 
