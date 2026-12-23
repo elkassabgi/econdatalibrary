@@ -180,12 +180,14 @@ def _faults(status: dict, rec, now: dt.datetime) -> tuple:
     elif result is None:
         if started is None or (now - started).total_seconds() > RUN_MAX_H * 3600:
             out.append(f"the run of the night of {night} has no end")
-    elif result != "OK" and night > due:
+    elif result in RESULTS and result != "OK" and night > due:
         pass                      # tonight, and the runner can still start: judged when the night is over; the set's age holds
     elif result != "OK":
         word = result if result in RESULTS else "an unknown result"
         out.append(f"the run of the night of {night}: {word}, {_reason(rec)}")
-    elif "unreadable" not in status and (newest is None or night_of(newest) < night):
+    elif "unreadable" in status or "folder_unreadable" in status["alarms"] or "not_configured" in status["alarms"]:
+        pass                      # nobody looked at the sets: said above, and not the same as "no good set"
+    elif newest is None or night_of(newest) < night:
         out.append(f"the runner says OK for the night of {night}, and the tool finds no good set of it")
     if status.get("ok") is True and out:
         out.append("the tool says good, the two do not agree")

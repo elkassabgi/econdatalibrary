@@ -78,7 +78,11 @@ def test_no_set_at_all(look):
 
 def test_a_folder_that_cannot_be_read_is_not_called_empty(look):
     text = red(look(alarm("folder_unreadable", newest_utc=None, good=None, damaged=None, last_run=None), record()))
-    assert "cannot be read" in text and "no good set;" not in text and "there is no good set" not in text
+    assert text == "newest good set: age not known; the backup folder cannot be read"
+    text = red(look(alarm("not_configured", newest_utc=None, good=None, damaged=None, last_run=None), record()))
+    assert "is not set" in text and "finds no good set" not in text
+    gone = red(look(alarm("no_set", newest_utc=None, good=0), record()))
+    assert "finds no good set of it" in gone, "the tool looked, and the set of the record is not there"
 
 
 @pytest.mark.parametrize("code,word", [
@@ -113,6 +117,8 @@ def test_tonight_is_judged_when_the_night_is_over(look, result, reason):
     rows, line = look(status(), tonight, now)
     assert rows == [] and "The set of this night is not made yet" in line and "1 night old" in line
     assert result in red(look(status(), tonight, now + dt.timedelta(hours=10))), "the next day it is final"
+    for unknown in ("Q:", ["SKIPPED"], 0):                           # only the known words wait for the end of the night
+        assert "an unknown result" in red(look(status(), {**tonight, "result": unknown}, now))
     assert "2 nights old" in red(look(status(newest_utc="2027-01-04T05:31:00+00:00"), tonight, now)), "it hides no old set"
 
 
@@ -161,7 +167,7 @@ def test_without_a_record_only_a_set_of_the_same_day_is_calm(look):
     assert rows == [] and "0 nights old" in line and "First nightly backup: this night" in line
     # the plan (S13) quotes these two texts
     assert red(look(by_hand, None, NOW + dt.timedelta(days=1))) == \
-        "newest good set: 1 night old; the nightly runner has written no record; the tool says good, the two do not agree"
+        "newest good set: 1 night old; the nightly runner has written no record"
     late = alarm("too_old", newest_utc=by_hand["newest_utc"])         # 52 h old: over the tool's limit too
     assert red(look(late, None, NOW + dt.timedelta(days=2))) == \
         "newest good set: 2 nights old (must be 1); the nightly runner has written no record"
