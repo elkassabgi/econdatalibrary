@@ -16,6 +16,9 @@ Run: python jobs/ingest_insee_bdm.py [--dry]
      python jobs/ingest_insee_bdm.py --frequencies [--dry]
          keeps the frequency that INSEE states for each series in _frequencies.json beside the data. It asks for
          the keys of the series only (no observations), one request for each flow, and writes no parquet file.
+         It writes only after the switch to the own server (core/cutover.py) and from the live checkout: a list that is
+         made before goes to a store that is not copied by name. It holds the writer lock while it runs, so start it
+         when no update runs. With --dry it writes nothing and runs at any time.
 """
 from __future__ import annotations
 import datetime as dt, os, re, sys, time
@@ -144,15 +147,44 @@ KEYS_PAUSE = 2.5     # seconds between two requests for keys
 
 
 def keep_stated_frequencies(dry) -> int:
-    """Returns 0 when every flow answered. The flows that did not are named, and what the others state is kept."""
-    from updater import config
+    """Returns 0 when every flow answered and no series has two letters. What went wrong is named, the rest is kept.
+
+    Two kinds of flow hold none of our series and are only counted, unless we store a file for them:
+      * "no IDBANK": the answer has series, but in a structure of the IMF or the OECD, without an IDBANK (CGD and
+        STES_COLLECT on 2026-12-23);
+      * "no records": 404 without the words that mean a withdrawn flow."""
+    from core import catalog_path, cutover
+    from updater import blob, config
+    out_dir = config.source_dir("insee_bdm")
+    log(f"backend {os.environ.get('AQUEDUCT_BACKEND', 'local')}, list {out_dir}")
+    if dry:
+        log("--dry: nothing is written")
+        return _ask_for_frequencies(out_dir, dry)
+    if not cutover.is_cut_over():
+        log("REFUSED: the switch to the own server is not done on this machine. Run it after that; --dry works now.")
+        return 2
+    blob.refuse_unless_live_checkout("ingest_insee_bdm --frequencies")
+    with catalog_path.write_session():
+        return _ask_for_frequencies(out_dir, dry)
+
+
+def _ask_for_frequencies(out_dir, dry) -> int:
+    from updater import blob
     from updater.errors import DefinitiveError, TransientError
     from updater.strategies.fetchers import insee_bdm as F
 
     flows = get_dataflows()
     if not flows:
         log("no list of dataflows: nothing asked, nothing written"); return 1
-    stated, missing, differ = {}, [], 0
+    stated, differ, missing = {}, {}, []
+    not_ours = {"no IDBANK": [], "no records": []}
+
+    def none_of_ours(fid, kind):
+        if blob.exists(os.path.join(out_dir, f"{fid}.parquet")):
+            missing.append(f"{fid}: {kind}, but we store this flow")
+        else:
+            not_ours[kind].append(fid)
+
     streak = F.TransientStreak()
     with requests.Session() as sess:
         for i, (fid, _) in enumerate(flows, 1):
@@ -167,19 +199,30 @@ def keep_stated_frequencies(dry) -> int:
                 missing.append(f"{fid}: {str(e)[-80:]}"); continue
             streak.ok()
             if isinstance(root, tuple):
-                missing.append(f"{fid}: {root[0]} {root[1][:60]}"); continue
-            got = F._series_frequencies(root)
-            if not got:
-                missing.append(f"{fid}: the answer states no frequency"); continue
-            differ += sum(stated.get(k, v) != v for k, v in got.items())
-            stated.update(got)
-            log(f"[{i}/{len(flows)}] {fid}: {len(got):,} series")
-    codes = {c: sum(v == c for v in stated.values()) for c in sorted(set(stated.values()))}
-    log(f"{len(stated):,} series state a frequency: {codes}; {differ} with two different ones")
+                if root[0] == "NOT_FOUND" and not F._is_withdrawal_404(root[1]):
+                    none_of_ours(fid, "no records")
+                else:
+                    missing.append(f"{fid}: {root[0]} {root[1][:60]}")
+                continue
+            pairs = F._series_frequencies(root)
+            if not pairs:
+                none_of_ours(fid, "no IDBANK"); continue
+            silent = sum(not freq for _, freq in pairs)
+            if silent:
+                missing.append(f"{fid}: {silent:,} of {len(pairs):,} series state no frequency")
+            F.add_stated(stated, differ, pairs)
+            log(f"[{i}/{len(flows)}] {fid}: {len(pairs):,} series")
+    count = {}
+    for k, v in stated.items():
+        if k not in differ:
+            word = F.FREQUENCY_WORDS.get(v, f"unknown letter {v}")
+            count[word] = count.get(word, 0) + 1
+    log(f"{len(stated):,} series state a frequency: {count}")
+    if differ: log(f"  {F.differ_text(differ)}")
+    for kind, fids in not_ours.items(): log(f"  {len(fids)} flows with {kind}, not stored by us: {' '.join(fids)}")
     for m in missing: log(f"  NOT KEPT {m}")
     if stated and not dry:
-        n, changed, unknown = F.keep_frequencies(config.source_dir(F.SOURCE), stated)
-        log(f"{F.FREQUENCIES}: {n:,} series, {changed:,} added or changed; codes not in INSEE's list: {unknown}")
+        log(str(F.keep_frequencies(out_dir, stated, differ)))
     return 1 if missing or differ or not stated else 0
 
 
