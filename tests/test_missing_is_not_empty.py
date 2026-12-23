@@ -158,3 +158,17 @@ def test_ggdc(here, monkeypatch):
     assert res.status == "partial" and "pwt10.parquet: HTTP 404, 0 bytes, no workbook at http://x/10" in res.error
     assert "maddison" not in res.error, "nothing of it is stored"
     assert (d / "pwt11.parquet").exists() and pq.read_metadata(d / "pwt10.parquet").num_rows == 1
+
+
+@pytest.mark.parametrize("fault,says", [(_answer(404), "HTTP 404 at http://x/a"), (_answer(200, b"-"), "0 rows")])
+def test_un_wpp(here, monkeypatch, fault, says):
+    from updater.strategies.fetchers import un_wpp as m
+    d = here(m)
+    _store(d / "a.parquet", ["WPP:a:1"])
+    monkeypatch.setattr(m, "_targets", lambda: [(n, f"http://x/{n}", f"{n}.parquet") for n in ("a", "b")])
+    monkeypatch.setattr(m.ig, "parse_wpp_csv", lambda content, label: (
+        ([], [], []) if content == b"-" else ([f"WPP:{label}:1"], [dt.date(2026, 1, 1)], [2.0])))
+    monkeypatch.setattr(m.requests, "get", lambda url, **k: fault if url.endswith("/a") else _answer(200, b"good"))
+    res = m.update(UNIT, None)
+    assert res.status == "partial" and "a: " in res.error and says in res.error
+    assert (d / "b.parquet").exists(), "the other file is merged"
