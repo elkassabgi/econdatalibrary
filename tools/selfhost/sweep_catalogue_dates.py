@@ -68,7 +68,7 @@ def _index(root: str) -> sqlite3.Connection:
     wal = p + "-wal"                                         # immutable=1 does not see a write-ahead log
     quiet = not os.path.exists(wal) or os.path.getsize(wal) == 0
     return sqlite3.connect(f"file:{p}?mode=ro{'&immutable=1' if quiet else ''}", uri=True, timeout=60,
-                           check_same_thread=False)
+                           check_same_thread=False)  # plain-open: the blob store's index.db, mode=ro
 
 
 def _stamp(root: str) -> list:
@@ -186,7 +186,7 @@ def _batch(known: dict) -> tuple:
 
 def _dates_db(folder: str, renew: bool = False) -> sqlite3.Connection:
     os.makedirs(folder, exist_ok=True)
-    con = sqlite3.connect(os.path.join(folder, "dates.db"))
+    con = sqlite3.connect(os.path.join(folder, "dates.db"))  # plain-open: this tool's own memory under --out
     con.execute("CREATE TABLE IF NOT EXISTS code(sha256 TEXT NOT NULL)")
     was, now = con.execute("SELECT sha256 FROM code").fetchone(), _code()
     if was and was[0] != now:
