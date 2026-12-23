@@ -81,6 +81,10 @@ CREATE TABLE IF NOT EXISTS full_rederive_owed(
   source_id TEXT PRIMARY KEY, vintage TEXT, noted_utc TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS csv_desktop_owed(
   series_id TEXT PRIMARY KEY, source_id TEXT, noted_utc TEXT, rows INTEGER, reason TEXT);
+-- Dates of a published CSV that could not be written to the catalogue row (core/coverage_dates.py). The next
+-- flush writes them and clears the row.
+CREATE TABLE IF NOT EXISTS coverage_owed(
+  series_id TEXT PRIMARY KEY, start_date TEXT, end_date TEXT, noted_utc TEXT);
 -- A fetcher's record that a pass's CSV outcome is in THIS state (Result.build_receipt; review AR-477
 -- F3/F4). run_once writes it after every booking of an ok or partial pass, so it reaches a later run
 -- only together with those bookings: a state that is thrown away loses it too. fhfa compares it with
@@ -329,6 +333,23 @@ class StateStore:
     def clear_csv_retries(self, series_ids):
         self.db.executemany("DELETE FROM csv_retry_queue WHERE series_id=?",
                             [(s,) for s in series_ids])
+        self.db.commit()
+
+    # ---- catalogue dates that a flush could not write (core/coverage_dates.py) ----
+    def coverage_owed(self) -> dict:
+        """{series_id: (start_date, end_date)}"""
+        return {sid: (lo, hi) for sid, lo, hi in self.db.execute(
+            "SELECT series_id, start_date, end_date FROM coverage_owed")}
+
+    def note_coverage_owed(self, spans: dict):
+        self.db.executemany(
+            "INSERT INTO coverage_owed(series_id,start_date,end_date,noted_utc) VALUES(?,?,?,?) "
+            "ON CONFLICT(series_id) DO UPDATE SET start_date=excluded.start_date, end_date=excluded.end_date, "
+            "noted_utc=excluded.noted_utc", [(s, lo, hi, now_utc()) for s, (lo, hi) in spans.items()])
+        self.db.commit()
+
+    def clear_coverage_owed(self, series_ids):
+        self.db.executemany("DELETE FROM coverage_owed WHERE series_id=?", [(s,) for s in series_ids])
         self.db.commit()
 
     # ---- leases (prevent double-runs) ----

@@ -405,6 +405,15 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
                    for p in resolved_paths(_resolve.resolve(sid)))
 
     fence = _fence_exc()
+    from core import coverage_dates                                    # noqa: PLC0415
+    _dates_on = coverage_dates.active()                                # after T0 only; see that module
+
+    def _publish(sid, body) -> bool:
+        """PUT the CSV, then remember its first and last date for the catalogue row (core/coverage_dates.py)."""
+        ok = _put_with_retry(_blob(), r2_key(sid), body)
+        if ok and _dates_on:
+            coverage_dates.note(sid, body)
+        return ok
 
     def _one_flow(sid):
         # FLOW PATH: ceiling first (a footer read), then the SORTED STREAMING derive —
@@ -447,7 +456,7 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
                 os.remove(tmp)
             except OSError:
                 pass
-        return ((sid, "ok", None, n) if _put_with_retry(_blob(), r2_key(sid), body)
+        return ((sid, "ok", None, n) if _publish(sid, body)
                 else (sid, "fail", "PUT exhausted", n))
 
     merge_sources = _merge_served_sources()
@@ -486,7 +495,7 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
                 if n_kept:
                     with lock:
                         kept[sid] = n_kept
-        return ((sid, "ok", None, None) if _put_with_retry(_blob(), r2_key(sid), body)
+        return ((sid, "ok", None, None) if _publish(sid, body)
                 else (sid, "fail", "PUT exhausted", None))
 
     put_ids: list[str] = []          # WHICH ids were PUT: a fence trip must never book one of these as not derived
