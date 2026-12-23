@@ -261,6 +261,38 @@ def test_usda_bulk_writes_through_the_csv_store(pre_t0, monkeypatch):
     assert list(store.put) == ["series/usda%3ACENSUS%7CSTATE%7CHOGS.csv"]
 
 
+@pytest.mark.parametrize("fault", [None, "no row", "PUT"])
+def test_usda_is_complete_only_when_each_catalogued_table_is_written(pre_t0, monkeypatch, fault):
+    """It counted what it wrote and ended with exit 0, whatever the catalogue holds."""
+    m = _bulk("derive_usda_bulk", pre_t0, monkeypatch)
+    monkeypatch.setattr(m, "_files", lambda: ["unused.parquet"])
+    monkeypatch.setattr(m, "_catalogued", lambda: {"usda:A|B|C", "usda:A|B|D"})
+    monkeypatch.setattr(m, "_stream", lambda q, files: iter([(i, [("k", "2024-01-01", 1.0)]) for i in (
+        ["usda:A|B|C"] if fault == "no row" else ["usda:A|B|D", "usda:A|B|C"])]))
+
+    def put(store, key, body):
+        if fault == "PUT" and "D" in key.split("%7C")[-1]:
+            raise dc._PutFailed("planted")
+        store.put_atomic(key, body)
+    monkeypatch.setattr(dc, "_put_with_backoff", put)
+    store = Store()
+    _route(monkeypatch, store)
+    monkeypatch.setattr(sys, "argv", ["x", "--bucket", "econ-data", "--verify", "0"])
+    assert m.main() == (1 if fault else 0)
+    assert "series/usda%3AA%7CB%7CC.csv" in store.put, "the others are written"
+    assert bool(csv_proof.started_of("usda")) is not bool(fault)
+    if fault:
+        with open(csv_proof.missing_path("usda"), encoding="utf-8") as f:
+            assert f.read() == "usda:A|B|D\n"
+
+
+def test_usda_refuses_another_prefix(pre_t0, monkeypatch):
+    m = _bulk("derive_usda_bulk", pre_t0, monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["x", "--bucket", "econ-data", "--prefix", "series/x"])
+    monkeypatch.setattr(m, "_files", lambda: pytest.fail("refused before any work"))
+    assert m.main() == 2
+
+
 @pytest.mark.parametrize("name", ["derive_eia_tables", "derive_usda_bulk"])
 def test_the_bulk_tools_take_their_store_from_csv_store(pre_t0, monkeypatch, name):
     """R1211: building R2Blob() directly survived the route tests (which fake R2Blob itself). csv_store is the
