@@ -39,7 +39,12 @@
     "_about": "minutes = how long the backup of T0 item B7 takes, measured. null = not measured: the big pass ends at big.end. A number: it ends at starts - minutes - margin_minutes.",
     "starts": "02:00",
     "minutes": null,
-    "margin_minutes": 30
+    "margin_minutes": 30,
+    "_nightly": "The nightly run (tools/selfhost/run_nightly_backup.ps1): it starts from first_start to last_start, the tool must be ready by end_by, and at 'starts' it is ended. swap_lock: the lock of tools/selfhost/swap.py in the work folder of the origin; no start while a swap holds it.",
+    "first_start": "23:30",
+    "last_start": "01:20",
+    "end_by": "01:50",
+    "swap_lock": "F:\\econ_origin\\work\\swap.lock"
   },
   "stop_unit": {
     "_about": "A unit without a step for no_step_minutes, or times_worst_run x its worst recorded run if that is longer, is stopped. A source with no record, or with a worst run of cloud_cut_minutes or more that was not measured on this computer: at least unmeasured_minutes (D2: about 45 min is the stop of the cloud, not a run time).",

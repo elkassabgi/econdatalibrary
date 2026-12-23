@@ -1,0 +1,151 @@
+# tools/selfhost/run_nightly_backup.ps1 from start to end, in a folder of its own, against a stand-in for python.exe (a
+# small C# program that plays backup_restore.py). It starts no Python and reads no data. About 2 minutes.
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\selfhost\test_nightly_backup.ps1 [-Runner <file>] [-FirstOnly: end at the first wrong one]
+param([string] $Runner = (Join-Path $PSScriptRoot 'run_nightly_backup.ps1'), [switch] $FirstOnly)
+$ErrorActionPreference = 'Stop'
+$script:bad = 0; $script:n = 0
+function Check([string]$what, $got, $want) {
+    $script:n++
+    if ("$got" -cne "$want") { $script:bad++; Write-Output ('WRONG | ' + $what + ' | got: ' + $got + ' | wanted: ' + $want); if ($FirstOnly) { exit 1 } }
+    else { Write-Output ('ok    | ' + $what) }
+}
+$base = Join-Path ([IO.Path]::GetTempPath()) ('nightly_backup_' + [guid]::NewGuid().ToString('N'))
+foreach ($d in 'r\tools\selfhost', 'r\configs', 'r\logs', 'sets') { New-Item -ItemType Directory -Path (Join-Path $base $d) -Force | Out-Null }
+$r = Join-Path $base 'r'; $logs = Join-Path $r 'logs'; $sets = Join-Path $base 'sets'; $calls = Join-Path $base 'calls.txt'
+$stub = Join-Path $base 'python.exe'
+Add-Type -OutputAssembly $stub -OutputType ConsoleApplication -TypeDefinition @'
+using System; using System.IO; using System.Threading;
+class Stub {
+    static int Main(string[] a) {
+        string root = Environment.GetEnvironmentVariable("ECON_BACKUP_ROOT"), how = Environment.GetEnvironmentVariable("STUB_HOW");
+        File.AppendAllText(Environment.GetEnvironmentVariable("STUB_CALLS"), string.Join(" ", a, 3, a.Length - 3) + "|" + (root != null) + "\r\n");
+        if (root == null) return 9;
+        Console.WriteLine("a text with a secret place");
+        if (how == "hang") Thread.Sleep(600000);
+        if (how == "slow") Thread.Sleep(4000);
+        int rc = how == "refused" ? 2 : how == "skipped" ? 3 : how == "failed" || how == "notremoved" ? 1 : how == "crash" ? 77 : 0;
+        string word = rc == 0 || how == "notremoved" ? "OK" : rc == 3 ? "SKIPPED" : "FAILED";
+        if (rc != 2 && rc != 77) File.AppendAllText(Path.Combine(root, "backup_log.jsonl"), "{\"utc\": \"" + Environment.GetEnvironmentVariable("STUB_UTC") +
+            "\", \"kind\": \"nightly\", \"live\": true, \"result\": \"" + word + "\"" + (word == "OK" ? ", \"bytes\": 123, \"seconds\": 4.5" : ", \"why\": \"X:\\\\secret\"") + "}\n");
+        return rc;
+    }
+}
+'@
+$env:STUB_CALLS = $calls
+. (Join-Path $PSScriptRoot '..\desktop_pass_plan.ps1')          # ConvertTo-PassUtc
+Copy-Item $Runner (Join-Path $r 'tools\selfhost\run_nightly_backup.ps1')
+Copy-Item (Join-Path $PSScriptRoot '..\desktop_pass_plan.ps1') (Join-Path $r 'tools')
+$swapLock = Join-Path $base 'swap.lock'; $flag = Join-Path $base 'flag'
+$s = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\configs\desktop_passes.json')) | ConvertFrom-Json
+$s.python = $stub; $s.backup.swap_lock = $swapLock
+[IO.File]::WriteAllText((Join-Path $r 'configs\desktop_passes.json'), (ConvertTo-Json $s -Depth 6))
+$recFile = Join-Path $logs 'nightly_backup.last.json'; $logFile = Join-Path $sets 'backup_log.jsonl'
+
+function Clear-All { Remove-Item (Join-Path $logs '*') -Force -ErrorAction SilentlyContinue; Remove-Item $logFile, $calls, $swapLock -Force -ErrorAction SilentlyContinue }
+function Args-Of([string]$at) {
+    return @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $r 'tools\selfhost\run_nightly_backup.ps1'),
+             '-IfDue', '-FlagPath', $flag, '-Folder', $sets, '-NowUtc', $at)
+}
+function Tick([string]$at, [string]$how) {
+    $env:STUB_HOW = $how; $env:STUB_UTC = $at
+    $ErrorActionPreference = 'Continue'
+    $a = Args-Of $at
+    $script:said = (& powershell @a 2>&1 | Out-String).Trim()
+    $ErrorActionPreference = 'Stop'
+}
+function Rec { try { return ([IO.File]::ReadAllText($recFile) | ConvertFrom-Json) } catch { return $null } }
+function Say-Rec { $x = Rec; if ($null -eq $x) { return 'none' }; return ('' + $x.night + ' ' + $x.result + ' ' + $x.reason + ' exit=' + $x.exit + ' open=' + ($null -eq $x.ended)) }
+function Starts { if (Test-Path $calls) { return @([IO.File]::ReadAllLines($calls)).Count }; return 0 }
+# winter: 23:30 Chicago of the 28th is 05:30Z of the 29th
+$T2330 = '2026-12-29T05:30:30Z'; $T0050 = '2026-12-29T06:50:00Z'; $T0125 = '2026-12-29T07:25:00Z'
+
+try {
+    Clear-All; Tick $T2330 'ok'
+    Check 'before T0 nothing'                                ((Say-Rec) + ' ' + (Starts)) 'none 0'
+    [IO.File]::WriteAllText($flag, 'x')
+    Tick '2026-12-29T05:20:00Z' 'ok'
+    Check 'before 23:30 nothing'                             ((Say-Rec) + ' ' + (Starts)) 'none 0'
+    Tick $T0125 'ok'
+    Check 'after 01:20 nothing'                              ((Say-Rec) + ' ' + (Starts)) 'none 0'
+    Tick $T2330 'ok'
+    Check 'a normal night'                                   ((Say-Rec) + ' ' + (Starts) + ' [' + $said + ']') '2026-12-28 OK good exit=0 open=False 1 []'
+    Check 'the command line and the folder'                  ([IO.File]::ReadAllText($calls).Trim()) 'backup --live --kind nightly --end-by 01:50|True'
+    Check 'size, minutes, last good'                         ('' + (Rec).bytes + ' ' + (Rec).seconds + ' ' + ("$((Rec).last_good_utc)" -eq "$((Rec).ended)")) '123 4.5 True'
+    Tick $T0050 'ok'
+    Check 'one time each night, also after midnight'         (Starts) '1'
+    Tick '2026-12-30T05:31:00Z' 'failed'
+    Check 'the next night: it failed, the last good stays'   ((Say-Rec) + ' ' + (Starts) + ' ' + ("$((Rec).last_good_utc)" -ne '' -and "$((Rec).last_good_utc)" -ne "$((Rec).ended)")) '2026-12-29 FAILED tool_failed exit=1 open=False 2 True'
+    Check 'no word of the tool and no folder in the record'  ([IO.File]::ReadAllText($recFile) -match 'secret|sets|\\|/') 'False'
+    foreach ($c in @(@('refused', 'REFUSED tool_refused exit=2'), @('skipped', 'SKIPPED tool_skipped exit=3'), @('crash', 'FAILED tool_crashed exit=77'), @('notremoved', 'FAILED old_sets_not_removed exit=1'))) {
+        Clear-All; Tick $T0050 $c[0]
+        Check ('the tool: ' + $c[0])                         (Say-Rec) ('2026-12-28 ' + $c[1] + ' open=False')
+        Tick '2026-12-29T07:00:00Z' 'ok'
+        Check ('no second try after: ' + $c[0])              (Starts) '1'
+    }
+    Check 'the good set of old_sets_not_removed counts'      ("$((Rec).last_good_utc)" -ne '') 'True'
+
+    # never beside a pass or a swap; a lock file that nobody holds proves nothing
+    Clear-All
+    $me = Get-Process -Id $PID
+    [IO.File]::WriteAllText((Join-Path $logs 'local_heavy.lock'), ('' + $PID + ',' + $me.StartTime.ToUniversalTime().Ticks))
+    Tick $T2330 'ok'
+    Check 'a pass runs: no start, said'                      ((Say-Rec) + ' ' + (Starts) + ' [' + (Rec).started + ']') '2026-12-28 SKIPPED busy exit= open=False 0 []'
+    [IO.File]::WriteAllText((Join-Path $logs 'local_heavy.lock'), ('' + $PID + ',1'))
+    [IO.File]::WriteAllText($swapLock, '')
+    $fs = [IO.File]::Open($swapLock, 'Open', 'ReadWrite', 'ReadWrite'); $fs.Lock(0, 1)
+    Tick $T0050 'ok'
+    Check 'the pass is over, a swap runs: no start'          ((Say-Rec) + ' ' + (Starts)) '2026-12-28 SKIPPED busy exit= open=False 0'
+    $fs.Unlock(0, 1); $fs.Dispose()
+    Tick '2026-12-29T07:15:00Z' 'ok'
+    Check 'both files are there, nobody holds them: start'   ((Say-Rec) + ' ' + (Starts)) '2026-12-28 OK good exit=0 open=False 1'
+
+    # by hand in this night: taken over, not made again; the line of the night before does not count
+    Clear-All
+    [IO.File]::WriteAllText($logFile, '{"utc": "2026-12-29T05:05:00+00:00", "kind": "nightly", "live": true, "result": "OK", "bytes": 9, "seconds": 1}' + "`n")
+    Tick $T2330 'ok'
+    Check 'made by hand at 23:05: no second one'             ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).bytes) '2026-12-28 OK by_hand exit=0 open=False 0 9'
+    Clear-All
+    [IO.File]::WriteAllText($logFile, '{"utc": "2026-12-28T05:40:00+00:00", "kind": "nightly", "live": true, "result": "OK"}' + "`n" + '{"utc": "2026-12-29T05:31:00+00:00", "kind": "pinned", "live": true, "result": "OK"}' + "`n")
+    Tick $T0050 'ok'
+    Check 'the line of last night and a pinned set do not count' (Starts) '1'
+
+    # cut by a power failure: again in the same night, and said when there is no time left
+    foreach ($c in @(@($T0050, 'OK good exit=0', 1), @($T0125, 'ENDED cut exit=', 0))) {
+        Clear-All
+        [IO.File]::WriteAllText($recFile, '{"night": "2026-12-28", "started": "2026-12-29T05:31:00Z", "ended": null, "exit": null, "result": null, "last_good_utc": "2026-12-28T06:00:00Z", "reason": null}')
+        [IO.File]::WriteAllText((Join-Path $logs 'nightly_backup.pid'), ('' + $PID + ',1'))
+        Tick $c[0] 'ok'
+        Check ('cut, next look at ' + $c[0])                 ((Say-Rec) + ' ' + (Starts)) ('2026-12-28 ' + $c[1] + ' open=False ' + $c[2])
+    }
+    # two starts at the same minute: one run
+    Clear-All; $env:STUB_HOW = 'slow'; $env:STUB_UTC = $T2330
+    $two = @(1..2 | ForEach-Object { Start-Process powershell -ArgumentList (Args-Of $T2330) -PassThru -WindowStyle Hidden })
+    $two | ForEach-Object { $_.WaitForExit() }
+    Check 'two starts at the same minute: one run, one line' ('' + (Starts) + ' ' + @([IO.File]::ReadAllLines($logFile)).Count + ' ' + (Say-Rec)) '1 1 2026-12-28 OK good exit=0 open=False'
+
+    # the end at 02:00. A test cannot wait from 01:20, so its copy of the settings has a later last_start
+    Clear-All
+    $s.backup.last_start = '02:00'
+    [IO.File]::WriteAllText((Join-Path $r 'configs\desktop_passes.json'), (ConvertTo-Json $s -Depth 6))
+    Tick '2026-12-29T07:59:45Z' 'hang'
+    $left = @(Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $stub }).Count
+    $late = ((ConvertTo-PassUtc (Rec).ended) - (ConvertTo-PassUtc '2026-12-29T08:00:00Z')).TotalSeconds
+    Check 'ended from outside at 02:00, no process is left'  ((Say-Rec) + ' ' + $left + ' ' + ($late -ge 0 -and $late -lt 45)) '2026-12-28 ENDED time_limit exit= open=False 0 True'
+
+    # a stop by a person
+    Clear-All; [IO.File]::WriteAllText((Join-Path $logs 'nightly_backup.STOP'), 'x')
+    Tick $T2330 'ok'
+    Check 'STOP holds it'                                    ((Say-Rec) + ' ' + (Starts)) 'none 0'
+    # summer time: 23:30 Chicago is 04:30Z
+    Clear-All; Tick '2027-07-02T04:25:00Z' 'ok'
+    Check 'summer: 23:25 is too early'                       (Starts) '0'
+    Tick '2027-07-02T04:31:00Z' 'ok'
+    Check 'summer: 23:31 is the night of the 1st'            ((Rec).night + ' ' + (Starts)) '2027-07-01 1'
+} finally {
+    Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $stub } | Stop-Process -Force
+    Start-Sleep -Milliseconds 300
+    Remove-Item -Recurse -Force $base -ErrorAction SilentlyContinue
+}
+Write-Output ("" + ($script:n - $script:bad) + " of " + $script:n + " as wanted")
+if ($script:bad) { exit 1 }
+exit 0
