@@ -27,6 +27,7 @@ from updater.strategies.base import Result  # noqa: E402
 from updater.strategies.fetchers import _common as C  # noqa: E402
 
 D = "2026-10-01"
+N = "2026-11-01"
 
 
 # ---- 1. the cap functions count what they drop ------------------------------------------------------------------

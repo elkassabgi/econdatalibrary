@@ -544,7 +544,8 @@ def cursors_dropped() -> int:
 
 def public_keys(source_id: str) -> set:
     """The store keys of a source whose catalogue id is exactly '<source>:<store key>': its ids without the prefix.
-    A catalogue that cannot be read RAISES: an empty set would read as "nothing is public" and no CSV would be made."""
+    A catalogue that cannot be read RAISES, and so does one without a row of the source: an empty set would read as
+    "nothing is public", so no CSV would be made and a debt of an earlier pass would be cleared."""
     from core import catalog_path                                         # noqa: PLC0415 - the one resolver
     from ... import config as _config                                     # noqa: PLC0415
     from ...errors import TransientError                                  # noqa: PLC0415
@@ -552,7 +553,7 @@ def public_keys(source_id: str) -> set:
     try:
         con = catalog_path.connect_path(catalog_path.under(_config.ROOT), write=False)
         try:
-            return {r[0][len(lo):] for r in con.execute(
+            keys = {r[0][len(lo):] for r in con.execute(
                 "SELECT series_id FROM series WHERE series_id >= ? AND series_id < ?", (lo, hi))}
         finally:
             con.close()
@@ -560,6 +561,10 @@ def public_keys(source_id: str) -> set:
         raise                                                             # a wrong checkout after T0: not transient
     except Exception as e:                                                # noqa: BLE001
         raise TransientError(f"{source_id}: catalogue unreadable, the public series are unknown: {e!r}") from e
+    if not keys:
+        raise TransientError(f"{source_id}: the catalogue holds no series of this source, so the public series are "
+                             f"unknown; nothing fetched, existing data and debts kept")
+    return keys
 
 
 def _max_by_key(tbl, key_col="series_key", date_col="obs_date") -> "dict[str, str]":
