@@ -42,7 +42,7 @@ import requests
 
 from ... import config, blob, merge
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after, save_rotation,
+from ._common import (Deadline, HeldKeys, Tally, finalize, load_rotation, rotate_after, save_rotation,
                       sane_since)
 from ._vintage import UA
 
@@ -180,13 +180,15 @@ def _window(path: str, since) -> tuple[int, int]:
 
 
 def _fetch_indicator(code: str, date_param: str, iso2to3: dict, tally: Tally,
-                     keys: list, dates: list, vals: list) -> None:
+                     keys: list, dates: list, vals: list, held=()) -> None:
     """Paginate one indicator over the date window; append parsed obs and tally the sub-unit.
 
     series_key = 'WDI:{code}:{code3}', code3 = countryiso3code if present else the 2->3 map.
     A row whose code can't be resolved AND whose value is null is skipped silently (those are
     null-valued aggregate placeholders the API pads windows with). A transient page failure
-    flags the indicator transient; a fully parsed but data-empty window flags it empty.
+    flags the indicator transient; a fully parsed but data-empty window flags it empty. An
+    answer without a data part (400, 404, or the API's own "indicator was not found") is
+    missing when the store holds `WDI:{code}` (`held`).
     """
     page = 1
     n_added = 0
@@ -195,9 +197,16 @@ def _fetch_indicator(code: str, date_param: str, iso2to3: dict, tally: Tally,
         j = _get_json(f"{BASE}/country/all/indicator/{code}",
                       {"format": "json", "date": date_param, "per_page": PER_PAGE, "page": page})
         if j == "transient":
-            tally.transient_unit()
+            tally.transient_unit(f"{code}: page {page} did not come")
             return
-        if not isinstance(j, list) or len(j) < 2 or not j[1]:
+        if not isinstance(j, list) or len(j) < 2:
+            if page > 1:                                  # the first pages came: not "missing"
+                tally.transient_unit(f"{code}: page {page} has no data part")
+            else:
+                tally.missing_unit(SOURCE, code, "HTTP 400 or 404, or an answer without a data part",
+                                   held=f"WDI:{code}" in held)
+            return
+        if not j[1]:
             break
         rows = j[1]
         for x in rows:
@@ -319,6 +328,7 @@ def update(unit, since) -> Result:
     dl = Deadline(minutes=BUDGET_MIN)
     order = rotate_after(list(indicators), load_rotation(out_dir))
     keys, dates, vals = [], [], []
+    held = HeldKeys(path, 2)
     t0 = time.monotonic()
     done = 0
     capped = False
@@ -327,7 +337,7 @@ def update(unit, since) -> Result:
         if dl.spent():
             capped = True
             break
-        _fetch_indicator(code, date_param, iso2to3, tally, keys, dates, vals)
+        _fetch_indicator(code, date_param, iso2to3, tally, keys, dates, vals, held)
         last_code = code
         # Written per sub-unit, not once at the end. The orchestrator's 45-minute cap
         # KILLS a source rather than breaking its loop, so an end-of-function save is

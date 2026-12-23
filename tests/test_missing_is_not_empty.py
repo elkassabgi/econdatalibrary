@@ -292,3 +292,20 @@ def test_who(here, monkeypatch, ended, fault, says):
     ended("who_sdg", "GONE")
     res = m.run("who_sdg", "WHO_SDG")
     assert res.status in ("ok", "no_change") and "1 ended by the publisher" in res.error, "a person looked"
+
+
+def test_worldbank_wdi(here, monkeypatch):
+    from updater.strategies.fetchers import worldbank_wdi as m
+    d = here(m)
+    path = _store(d / "s.parquet", ["WDI:GONE:FRA", "WDI:QUIET:FRA"])
+    good = [{"pages": 2}, [{"value": 3.0, "countryiso3code": "FRA", "date": "2024"}]]
+    says = [{"message": [{"id": "175", "value": "The indicator was not found."}]}]
+    answers = {("GONE", 1): says, ("NEW", 1): None, ("QUIET", 1): [{"pages": 1}, []], ("GOOD", 1): good,
+               ("GOOD", 2): None}
+    monkeypatch.setattr(m, "_get_json", lambda url, params: answers[url.rsplit("/", 1)[1], params["page"]])
+    t, keys, dates, vals = Tally(), [], [], []
+    for code in ("GONE", "NEW", "QUIET", "GOOD"):
+        m._fetch_indicator(code, "2020:2026", {}, t, keys, dates, vals, HeldKeys(str(path), 2))
+    assert [x.split(":")[0] for x in t.transient_ids] == ["GONE", "GOOD"], t.transient_ids
+    assert t.missing == 1 and t.empty == 2, "NEW is not stored; QUIET has a data part without rows"
+    assert keys == ["WDI:GOOD:FRA"], "the page that came is kept"
