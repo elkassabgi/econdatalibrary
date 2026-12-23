@@ -40,7 +40,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
-from . import _catalog
+from . import _bls_ids, _catalog
 
 _THIS = os.path.dirname(os.path.abspath(__file__))
 _DEFAULT_DATA = os.path.normpath(os.path.join(_THIS, "..", "..", "..", "data", "clean_full"))
@@ -81,6 +81,9 @@ class Resolution:
     # id from key_col, so leaving it on the raw key silently produced the unqualified id and
     # the byte-parity check failed on exactly that.
     row_id_from: tuple = ()
+    # bls only: which rows of the selected WHOLE series are served, and under which id ("main" | "other" | "table",
+    # _bls_ids.apply_period_rule). The CSV has no period column, so the choice is made before the bytes are.
+    period_rule: str = ""
 
 
 # --------------------------------------------------------------------------- #
@@ -88,13 +91,26 @@ class Resolution:
 # --------------------------------------------------------------------------- #
 
 def _resolve_bls(series_id: str, root: str) -> Resolution:
-    # catalog: bls:CUUR0000SA0   native file: cu.parquet   key_col: series_id
-    bls_id = series_id.split(":", 1)[1]
-    stem = bls_id[:2].lower()
+    # catalog: bls:CUUR0000SA0          native file: cu.parquet   one series, its main period only
+    #          bls:table:nw             nw.parquet, every series
+    #          bls:table:ca#CAU         ca.parquet, the series whose id starts with CAU
+    #          bls:table:cu:other       cu.parquet, the averages that the single series leave out
+    # The id grammar and the period rule live in _bls_ids.
+    native = series_id.split(":", 1)[1]
+    col = ds.field("series_id")
+    if native.startswith(_bls_ids.TABLE):
+        try:
+            stem, head, other = _bls_ids.parse_table(native)
+        except ValueError as e:
+            raise ResolveError(f"{series_id}: {e}") from e
+        pred = pc.starts_with(col, head) if head else pc.is_valid(col)
+        rule = "other" if other else "table"
+    else:
+        stem, pred, rule = native[:2].lower(), pc.equal(col, native), "main"
     path = os.path.join(root, "bls", f"{stem}.parquet")
     if not os.path.exists(path):
         raise ResolveError(f"{series_id}: expected BLS file {path!r} not found")
-    return Resolution(series_id, "bls", path, "series_id", pc.equal(ds.field("series_id"), bls_id))
+    return Resolution(series_id, "bls", path, "series_id", pred, period_rule=rule)
 
 
 def _resolve_wdi(series_id: str, root: str) -> Resolution:
@@ -1896,6 +1912,13 @@ def read_native(res: Resolution) -> pa.Table:
             "-- the series id resolves to a file but no observations. Refusing to emit "
             "an empty series silently."
         )
+    if res.period_rule:
+        try:
+            table = _bls_ids.apply_period_rule(table, res.period_rule)
+        except ValueError as e:
+            raise ResolveError(f"{res.series_id}: {e}") from e
+        if table.num_rows == 0:
+            raise ResolveError(f"{res.series_id}: no row left after the period rule {res.period_rule!r}")
     if res.row_id_from:
         # TABLE GRAIN: the catalog id names a table, and each row needs an id of its own.
         # Build `<key_col>|NAME=value` for each named column, matching byte-for-byte what the

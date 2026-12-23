@@ -103,7 +103,7 @@ def _series_csv_to_file_sorted(series_id: str, out_path: str) -> int:
     import shutil as _shutil                                         # noqa: PLC0415
     import tempfile as _tf                                           # noqa: PLC0415
     res = _resolve.resolve(series_id)
-    if res.dedup_on or res.stamp_id or not res.tidy_ok:
+    if res.dedup_on or res.stamp_id or not res.tidy_ok or getattr(res, "period_rule", ""):
         raise ValueError(f"{series_id}: not eligible for sorted streaming")
     # ENFORCED, NOT ONLY SAID (review R1131). The SQL below keeps every non-null key and drops the
     # resolver's predicate. For anything but the whole-file predicate that serves the WRONG rows
@@ -214,6 +214,8 @@ def _series_csv_to_file(series_id: str, out_path: str) -> int:
         raise ValueError(f"{series_id}: dedup_on set; cannot stream (needs the whole table)")
     if res.stamp_id:
         raise ValueError(f"{series_id}: stamp_id set; cannot stream (identity is per-file)")
+    if getattr(res, "period_rule", ""):
+        raise ValueError(f"{series_id}: period_rule set; cannot stream (the rule needs whole series)")
     # Written already-GZIPPED. _put_with_backoff compresses in memory, which would undo
     # the whole point of streaming; mtime=0 and the default level keep the bytes identical
     # to gzip.compress(csv, mtime=0), which verify_source_served byte-compares against.

@@ -336,8 +336,11 @@ def tables(bls, monkeypatch):
     return bls
 
 
-def test_the_flag_holds_table_rows_back_until_the_resolver_knows_them():
-    assert B.TABLE_IDS is False
+def test_the_flag_and_the_resolver_know_table_ids_together(bls):
+    from econdl import _resolve
+    assert B.TABLE_IDS is True
+    got = _resolve.resolve("bls:" + HEAD_0, os.path.dirname(bls.dir)).parquet_path
+    assert os.path.normcase(os.path.abspath(got)) == os.path.normcase(os.path.abspath(bls.file("ca")))
 
 
 def test_a_changed_series_names_its_table_and_no_other(tables):

@@ -1,0 +1,75 @@
+{
+ "_about": [
+  "The public grain of each bls survey (tools/bls_publish.py). A person changes this file; a tool never does: the grain is part of the public ids.",
+  "decided=false: not public yet. Set it to true after tools/bls_count.py has shown the size. table needs prefix: 0 = one file, n = one file for each first n characters of the id.",
+  "single (table surveys only): the series whose id starts with one of these heads are single series too; the tables stay complete. It needs note, which users read in the titles of the tables.",
+  "la: series if it has at most 150000 series. If it has more: grain table, the prefix that the count proposes, single = LAUST, LASST, LAUMT, LASMT, note = states and metropolitan areas also have their own series.",
+  "Never change grain or prefix after a survey is public: ids would disappear. Survey names are from memory of BLS's list where they are not null: check them against https://download.bls.gov/pub/time.series/overview.txt before decided=true."
+ ],
+ "surveys": {
+  "cu": {
+   "decided": false,
+   "grain": "series",
+   "name": "Consumer Price Index - All Urban Consumers"
+  },
+  "cw": {
+   "decided": false,
+   "grain": "series",
+   "name": "Consumer Price Index - Urban Wage Earners and Clerical Workers"
+  },
+  "wp": {
+   "decided": false,
+   "grain": "series",
+   "name": "Producer Price Index - Commodities"
+  },
+  "ce": {
+   "decided": false,
+   "grain": "series",
+   "name": "Employment, Hours, and Earnings - National"
+  },
+  "ln": {
+   "decided": false,
+   "grain": "series",
+   "name": "Labor Force Statistics from the Current Population Survey"
+  },
+  "jt": {
+   "decided": false,
+   "grain": "series",
+   "name": "Job Openings and Labor Turnover Survey"
+  },
+  "pr": {
+   "decided": false,
+   "grain": "series",
+   "name": "Major Sector Productivity and Costs"
+  },
+  "la": {
+   "decided": false,
+   "grain": "series",
+   "name": "Local Area Unemployment Statistics"
+  },
+  "ch": {
+   "decided": false,
+   "grain": "table",
+   "name": null,
+   "prefix": null
+  },
+  "cb": {
+   "decided": false,
+   "grain": "table",
+   "name": null,
+   "prefix": null
+  },
+  "ca": {
+   "decided": false,
+   "grain": "table",
+   "name": null,
+   "prefix": null
+  },
+  "nw": {
+   "decided": false,
+   "grain": "table",
+   "name": null,
+   "prefix": null
+  }
+ }
+}

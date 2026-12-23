@@ -569,8 +569,8 @@ def _parse_tail(raw_paths: list[str], schema: pa.Schema | None):
 # stored series makes EVERY public id that serves it stale: PublicKeys.of. In a survey that has a table id, or more
 # than COMPARE_MAX public ids, the merge itself reports the changed series: every stored row counts there, and
 # comparing all of them as Python dicts would not fit in memory.
-TABLE_IDS = False                    # True only together with a resolver that knows table ids: tools/bls_publish.py holds
-#                                      table rows back until then
+TABLE_IDS = True                     # True only together with a resolver that knows table ids: tools/bls_publish.py holds
+#                                      table rows back until then (test_bls_public_series.py asks the resolver)
 COMPARE_MAX = 1_000                  # CHOSEN, not measured
 
 

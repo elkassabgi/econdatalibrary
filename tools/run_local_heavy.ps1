@@ -800,6 +800,7 @@ if ($hardStopped) {
     }
 }
 
+$crashedPass = [bool]$hardStopped       # no extra work after a pass that had to be killed at its hard stop
 # Push state even on a non-zero exit: the updater is built to fail one source while having
 # honestly refreshed the others, and discarding that is the opposite of the honest-status
 # contract. push_state's compare-and-swap is what makes this safe - it cannot overwrite a
@@ -815,6 +816,25 @@ if ($selfHosted) {
     if ($pushRc -ne 0) {
         Say ("push-state FAILED (" + $pushRc + ") - state NOT committed")
     }
+}
+
+# NEW bls SERIES BECOME PUBLIC HERE (tools/bls_publish.py sync), after T0 only: the updater makes the CSVs of CHANGED
+# public series, but no fetcher adds a row for a NEW one. It reads only surveys whose store file changed, so a pass
+# without bls news costs one stat per file. Its exit code never touches this pass's own result: 1 = a survey failed
+# (tried again at a later pass), 3 = a survey of the store is not decided in tools/bls_grain.json. Both are said loudly.
+if ($selfHosted -and -not $crashedPass) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'            # as for the recorder: 2>&1 under Stop ends PS 5.1 on a stderr line
+    $prio = Enter-PassPriority $Priority
+    try {
+        $blsOut = & $pythonExe (Join-Path $PSScriptRoot 'bls_publish.py') sync --apply 2>&1
+        $blsRc = $LASTEXITCODE
+    } finally {
+        Exit-PassPriority $prio
+        $ErrorActionPreference = $prevEap
+    }
+    foreach ($ln in @($blsOut)) { Say ("  bls_publish: " + $ln) }
+    if ($blsRc -ne 0) { Say ("BLS PUBLISH NEEDS ATTENTION (exit " + $blsRc + "): new bls series are not all public") }
 }
 
 # Stamp the cadence clock ONLY IF THE RUN'S WORK WAS RECORDED. "Genuinely ran" is not the
