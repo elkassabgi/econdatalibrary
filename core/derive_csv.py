@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from . import r2_util  # noqa: E402
 
 from . import catalog_path  # noqa: E402 - the one catalogue resolver
+from . import csv_proof  # noqa: E402
 
 ROOT = r2_util.ROOT
 CATALOG = catalog_path.under(ROOT)
@@ -807,16 +808,8 @@ def _mirror_behind_store(sources, sample: int = 0):
     return out
 
 
-def _apply_only(rows, path):
-    """Restrict the work list to the ids named in ``path`` (one per line, # comments).
-
-    Two failure shapes this must not have, both of which would report a tidy success:
-
-      * a requested id that is NOT in the catalogue is NAMED, not silently dropped — the run
-        would otherwise derive a smaller set than the operator believes they selected;
-      * a selection of zero EXITS NONZERO rather than completing instantly with nothing done,
-        which is what a mistyped path or a stale id list looks like.
-    """
+def _only_ids(path) -> set:
+    """The ids of an --only file: one per line, lines that start with # are comments."""
     want = set()
     with open(path, encoding="utf-8") as fh:
         for ln in fh:
@@ -830,6 +823,20 @@ def _apply_only(rows, path):
             ln = ln.strip()
             if ln:
                 want.add(ln)
+    return want
+
+
+def _apply_only(rows, path):
+    """Restrict the work list to the ids named in ``path`` (one per line, # comments).
+
+    Two failure shapes this must not have, both of which would report a tidy success:
+
+      * a requested id that is NOT in the catalogue is NAMED, not silently dropped — the run
+        would otherwise derive a smaller set than the operator believes they selected;
+      * a selection of zero EXITS NONZERO rather than completing instantly with nothing done,
+        which is what a mistyped path or a stale id list looks like.
+    """
+    want = _only_ids(path)
     before = len(rows)
     kept = [r for r in rows if r[0] in want]
     missing = want - {r[0] for r in kept}
@@ -1346,9 +1353,12 @@ def main() -> None:
 
     rows = _catalog_ids(a.limit, a.source)
     print(f"{len(rows):,} catalog series to derive")
+    src_of = dict(rows)                                      # every catalogued id in scope, before any cut
+    owed = set(src_of)                                       # what this run must write, or it is not complete
 
     if a.only:
         rows = _apply_only(rows, a.only)
+        owed = _only_ids(a.only)
 
     if a.dry_run:
         ok = miss = 0
@@ -1422,6 +1432,8 @@ def main() -> None:
     # at ~10 concurrent PUTs (tools/_derive_bea_bulk.py measured it).
     from updater import blob as _blob                                  # noqa: PLC0415
     store = _blob.csv_store(a.bucket, pool=(a.workers + 4) if a.workers > 8 else None)
+    started = csv_proof.begin()
+    written, left_alone = set(), set()
 
     if a.shard:
         try:
@@ -1435,6 +1447,7 @@ def main() -> None:
         # order the catalogue returned. Hash the id, not the index.
         import zlib                                                  # noqa: PLC0415
         rows = [r for r in rows if zlib.crc32(r[0].encode()) % _n == _i]
+        owed = {s for s in owed if zlib.crc32(s.encode()) % _n == _i}
         print(f"shard {_i}/{_n}: {len(rows):,} of {before:,} series", flush=True)
 
     if a.only:
@@ -1460,6 +1473,7 @@ def main() -> None:
         # SINCE the campaign started is done; anything older still carries pre-restatement data.
         # Same single listing pass as --skip-existing, one extra comparison.
         cutoff = dt.datetime.fromisoformat(a.skip_newer_than.replace("Z", "+00:00"))
+        started = cutoff.astimezone(dt.timezone.utc).isoformat(timespec="seconds")   # the campaign began then
         listing_prefix = f"{a.prefix}/"
         if a.source and len(a.source) == 1:
             listing_prefix = f"{a.prefix}/{urllib.parse.quote(a.source[0] + ':', safe='')}"
@@ -1495,6 +1509,7 @@ def main() -> None:
         key = f"{a.prefix}/{urllib.parse.quote(sid, safe='')}.csv"
         if key in existing:
             skip += 1
+            (written if a.skip_newer_than else left_alone).add(sid)
             continue
         todo.append((sid, src, key))
     print(f"to derive: {len(todo):,}  (already present: {skip:,})", flush=True)
@@ -1526,6 +1541,7 @@ def main() -> None:
                     with lock:
                         if kind == "put":
                             up += 1
+                            written.add(sid)
                         elif kind == "put_failed":
                             put_failed += 1
                             print(f"  PUT FAILED {sid}: {err}", flush=True)
@@ -1554,6 +1570,7 @@ def main() -> None:
                 print(f"  unresolvable {sid}: {str(e)[:80]}")
                 continue
             up += 1
+            written.add(sid)
             if up % 500 == 0:
                 print(f"  derived+put {up:,} (skip {skip:,}, miss {miss:,})...", flush=True)
 
@@ -1567,9 +1584,21 @@ def main() -> None:
     if ident:
         print(f"      {ident:,} upload(s) avoided - R2 already held those exact bytes "
               "(class-A operations that were not made)")
+    # THE COUNT, for each source: an id that did not resolve was dropped or printed, and the run ended with exit 0.
+    by_src = {}
+    for sid in owed:
+        by_src.setdefault(src_of.get(sid) or sid.split(":", 1)[0], set()).add(sid)
+    all_of = {}
+    for sid, src in src_of.items():
+        all_of.setdefault(src, set()).add(sid)
+    part = bool(a.limit or a.shard or a.allow_stale_mirror)
+    short = [src for src, ids in sorted(by_src.items()) if csv_proof.finish(
+        src, "core.derive_csv", started, ids, written, left_alone, whole=not part and ids >= all_of.get(src, {None}))]
     if put_failed:
         # an upload failure fails the run: the store did not take what was derived (R1211)
         raise SystemExit(f"{put_failed:,} derived CSV(s) could not be written to the store - re-run them")
+    if short:
+        raise SystemExit(f"NOT COMPLETE: some CSVs of {', '.join(short)} were not written")
 
 
 if __name__ == "__main__":

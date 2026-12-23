@@ -13,7 +13,7 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from core import derive_csv as dc  # noqa: E402
+from core import csv_proof, derive_csv as dc  # noqa: E402
 from updater import blob  # noqa: E402
 
 UTC = dt.timezone.utc
@@ -98,6 +98,35 @@ def test_a_wide_worker_pool_reaches_the_store_client(core_run):
     seen.clear()
     core_run(Store(), seen=seen)
     assert seen == [{}], "the default worker count keeps botocore's default pool"
+
+
+EARLY, NOW = "2026-08-31T00:00:00+00:00", "2026-09-03T00:00:00+00:00"
+
+
+@pytest.mark.parametrize("workers", ["1", "4"])
+def test_a_complete_run_leaves_the_proof_and_a_later_one_replaces_it(core_run, monkeypatch, workers):
+    from updater import state
+    monkeypatch.setattr(state, "now_utc", lambda: NOW)
+    core_run(Store(), "--workers", workers)
+    assert csv_proof.started_of("zz") == NOW and csv_proof.started_of("other") is None
+    monkeypatch.setattr(dc, "_series_csv_bytes", lambda sid: BODY if sid == "zz:a" else 1 / 0)
+    with pytest.raises(SystemExit, match="NOT COMPLETE"):
+        core_run(Store(), "--workers", workers)
+    assert csv_proof.started_of("zz") is None, "the proof of the earlier run does not speak for this one"
+
+
+@pytest.mark.parametrize("part", [("--limit", "1"), ("--shard", "0/2"), ("--allow-stale-mirror",), ("--skip-existing",)])
+def test_a_part_of_the_source_leaves_no_proof(core_run, monkeypatch, part):
+    monkeypatch.setattr(dc, "_catalog_ids", lambda limit, source: [("zz:a", "zz"), ("zz:b", "zz")][:limit])
+    core_run(Store(held={"series/zz%3Aa.csv": dt.datetime(2026, 9, 2, tzinfo=UTC)}), *part)
+    assert csv_proof.started_of("zz") is None
+
+
+def test_a_campaign_that_goes_on_counts_from_its_first_start(core_run):
+    """--skip-newer-than leaves alone what the same campaign wrote: the proof then starts at the cutoff, not now."""
+    held = {"series/zz%3Aa.csv": dt.datetime(2026, 9, 2, tzinfo=UTC)}
+    core_run(Store(held=held), "--skip-newer-than", "2026-08-31T02:00:00+02:00")
+    assert csv_proof.started_of("zz") == EARLY
 
 
 def test_skip_existing_lists_the_store(core_run):

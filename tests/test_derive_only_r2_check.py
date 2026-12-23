@@ -19,7 +19,7 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from core import derive_csv as dc  # noqa: E402
+from core import csv_proof, derive_csv as dc  # noqa: E402
 from core import r2_util  # noqa: E402
 from updater import blob  # noqa: E402
 
@@ -323,12 +323,14 @@ def test_a_whole_source_run_is_unchanged(rig, monkeypatch):
     """No --only: the 64-file sample runs as before and the exact check does not."""
     monkeypatch.setattr(dc, "_only_files_differ_from_r2",
                         lambda *a, **k: pytest.fail("the exact check ran on a whole-source run"))
-    rig.run(only=False)
+    with pytest.raises(SystemExit, match="NOT COMPLETE"):           # zz:c does not resolve
+        rig.run(only=False)
     assert rig.sampled == [["zz"]]
     assert sorted(rig.store.put) == ["series/zz%3Aa.csv", "series/zz%3Ab.csv"], "zz:c does not resolve"
     rig.sampled.clear()
     rig.store.put.clear()
-    rig.run("--allow-stale-mirror", only=False)
+    with pytest.raises(SystemExit, match="NOT COMPLETE"):
+        rig.run("--allow-stale-mirror", only=False)
     assert rig.sampled == [], "--allow-stale-mirror still skips the sample on a whole-source run"
     assert len(rig.store.put) == 2
 
@@ -395,9 +397,32 @@ def test_an_unresolvable_id_is_dropped_so_a_late_file_is_not_published_unchecked
         rig.resolved["zz:c"] = str(rig.local)                       # the file appears after the check
         return out
     monkeypatch.setattr(dc, "_only_files_differ_from_r2", check_then_appear)
-    rig.run()
+    with pytest.raises(SystemExit, match="NOT COMPLETE"):
+        rig.run()
     assert list(rig.store.put) == ["series/zz%3Aa.csv"]
     assert "zz:c: does not resolve here" in capsys.readouterr().out
+
+
+def test_a_list_is_complete_only_when_each_of_its_ids_is_written(rig):
+    """An id that does not resolve is dropped before the derive, and the run ended with exit 0."""
+    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
+    for ids, missing in (("zz:a\nzz:c\n", "zz:c\n"), ("zz:a\nzz:typo\n", "zz:typo\n")):
+        (rig.tmp / "ids.txt").write_text(ids, encoding="utf-8")
+        with pytest.raises(SystemExit) as e:
+            rig.run()
+        assert e.value.code not in (0, 2, None) and list(rig.store.put) == ["series/zz%3Aa.csv"]
+        with open(csv_proof.missing_path("zz"), encoding="utf-8") as f:
+            assert f.read() == missing
+        assert csv_proof.started_of("zz") is None
+
+
+def test_only_a_list_of_the_whole_source_makes_the_proof(rig):
+    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
+    rig.resolved["zz:c"] = str(rig.local)
+    for ids, proof in (("zz:a\nzz:b\n", False), ("zz:a\nzz:b\nzz:c\n", True)):
+        (rig.tmp / "ids.txt").write_text(ids, encoding="utf-8")
+        rig.run()
+        assert bool(csv_proof.started_of("zz")) is proof, ids
 
 
 def test_a_selection_where_nothing_resolves_is_refused(rig):
