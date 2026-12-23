@@ -170,8 +170,8 @@ unit,geography,license_id,start_date,end_date}]}`. FTS5 first. With `source=`, a
 10,000 catalogue rows is matched on its own rows: whole words first, then parts of words. A larger one is asked through
 the full-text index; when the words are common in the whole catalogue its own rows are read (up to 50,000 rows; exact), or, for
 a larger source, the part of the index where that source sits (total "at least"). When that finds nothing, a source of up to
-400,000 rows is read for parts of words; in a larger one a search that finds nothing answers `total: 0` with a `note`: parts
-of words were not looked for. One search reads at most 500,000 catalogue rows, whatever its form
+400,000 rows is read for parts of words; in a larger one a `note` says that parts of words were not
+looked for, and a total above zero is "at least". One search reads at most 500,000 catalogue rows, whatever its form
 (`SEARCH_ROW_BUDGET`, api/worker/src/scopedSearch.ts).
 A search can be refused with a 400 that says why, never with an empty 200: `search_too_broad` (the words are too common
 to be looked up completely, and nothing was found in the part that was read), `offset_too_deep` (past the matches

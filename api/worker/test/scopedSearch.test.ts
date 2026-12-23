@@ -161,8 +161,11 @@ test("a large source: complete answers stay exact; a code and a word's beginning
 test("a source above PARTS_SOURCE_MAX is not read row by row: prefix and code are tried, and a note names what was not", async () => {
   PRIMARY.exec(`UPDATE source_counts SET n = ${PARTS_SOURCE_MAX + 1} WHERE source_id = 'large'`);
   try {
-    assert.equal((await ask("source=large&q=W0000")).body.total, 100, "a code's beginning");
-    assert.equal((await ask("source=large&q=" + encodeURIComponent("rural zinn"))).body.total, BIG_HITS);
+    const c = await ask("source=large&q=W0000");
+    assert.deepEqual([c.body.total, c.body.total_is_lower_bound], [100, true], "a code's beginning");
+    const p = await ask("source=large&q=" + encodeURIComponent("rural zinn"));
+    assert.deepEqual([p.body.total, p.body.total_is_lower_bound], [BIG_HITS, true], "a word's beginning, never as complete");
+    assert.match(p.body.note!, /parts of words/);
     const r = await ask("source=large&q=ealth");
     assert.equal(r.body.total, 0);
     assert.match(r.body.note!, /parts of words/);

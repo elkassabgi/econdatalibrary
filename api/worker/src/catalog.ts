@@ -323,23 +323,24 @@ async function scopedSearch(db: D1Database, src: string, q: string, whSrc: reado
     return page(ids, ended);
   }
 
+  // From here on parts of words are not looked for, so nothing below is a complete answer: "at least", and the note.
+  const note = "Whole words, the beginning of a code and the beginning of the last word were looked for. This source is " +
+    "too large to look for parts of words.";
   const idq = idPrefixQuery(q.toLowerCase().startsWith(lo) ? q : lo + q.trim(), new Set([src]));
   if (idq && budget.take(offset + limit + ID_PREFIX_COUNT_CAP + 1)) {
     const res = await db.prepare(searchIdPrefixSql(src, whSrc)).bind(idq.lo, idq.hi, limit, offset).all<CatalogResultRow>();
     const c = await db.prepare(searchIdPrefixCountSql(src, whSrc)).bind(idq.lo, idq.hi, ID_PREFIX_COUNT_CAP + 1).first<CountRow>();
     const n = c?.n ?? 0;
-    if (n) return { results: res.results ?? [], total: Math.min(n, ID_PREFIX_COUNT_CAP), lowerBound: n > ID_PREFIX_COUNT_CAP };
+    if (n) return { results: res.results ?? [], total: Math.min(n, ID_PREFIX_COUNT_CAP), lowerBound: true, note };
   }
   const prefix = syntax ? null : ftsPrefixQuery(q);
   if (prefix) {
     const p = await whole(prefix);
-    if (p.ids.length) return page(p.ids, p.complete);
+    if (p.ids.length) return { ...await page(p.ids, p.complete), lowerBound: true, note };
     f = { ids: [], complete: f.complete && p.complete };
   }
   if (!f.complete) throw tooBroad();
-  return { results: [], total: 0, lowerBound: false,
-           note: "Whole words, the beginning of a code and the beginning of the last word were looked for. This source " +
-                 "is too large to look for parts of words." };
+  return { results: [], total: 0, lowerBound: false, note };
 }
 
 export async function handleCatalog(url: URL, env: Env, withheld: Withheld): Promise<Response> {
