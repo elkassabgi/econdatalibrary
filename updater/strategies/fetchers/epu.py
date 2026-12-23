@@ -45,15 +45,13 @@ VINTAGE_URL = "https://www.policyuncertainty.com/media/All_Country_Data.xlsx"
 
 # Workbooks that the ingester's Year/Month parser has NEVER read: each holds one date column in place of Year and
 # Month, so every run gets a real body and 0 rows. Nothing of them is published. Structural would stop this healthy
-# source for ever, so they count as empty, and the note of every pass says why (both files read 2026-12-23). Any OTHER
-# 200-but-0-rows IS structural.
-NOT_READ = {
-    # 371 of its 373 months are equal to EPU:epu:Korea of All_Country_Data, which goes on to today.
-    "EPU_KOR": "dates as M/YYYY text; an old copy, to 2021-01, of the Korea index that All_Country_Data gives us",
-    # EBO (all policy uncertainty in Dutch newspapers) and EBO-NL (domestic only); no other workbook has them.
-    "EPU_NLD": "dates as day numbers in a column without a name; two Dutch indexes, 2003-03 to 2020-12, that we do "
-               "not have",
-}
+# source for ever, so they count as empty, and the note of every pass names them. Any OTHER 200-but-0-rows IS
+# structural. The two files, read 2026-12-23:
+#   EPU_KOR  dates as M/YYYY text. An old copy, to 2021-01, of the Korea index that All_Country_Data gives us and that
+#            goes on to today: 371 of its 373 months are equal.
+#   EPU_NLD  dates as day numbers in a column without a name. Two Dutch indexes, 2003-03 to 2020-12, that we do not
+#            have: EBO (all policy uncertainty in Dutch newspapers) and EBO-NL (domestic only).
+NOT_READ = {"EPU_KOR", "EPU_NLD"}
 
 
 def _ingest():
@@ -176,5 +174,7 @@ def update(unit, since) -> Result:
     not_read = [x.split(":")[0] for x in tally.empty_ids if x.split(":")[0] in NOT_READ]
     res = finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))
     if not_read:
-        res.error = f"{res.error}; workbooks not read: " + " | ".join(f"{x} ({NOT_READ[x]})" for x in not_read)
+        # Names only: the reason of a failed CSV phase is added after this text, and the daily mail shows about 72
+        # characters of the whole.
+        res.error = f"{res.error}; not read: {', '.join(not_read)}"
     return res

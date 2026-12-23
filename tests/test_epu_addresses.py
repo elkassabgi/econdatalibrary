@@ -99,7 +99,9 @@ def test_the_two_workbooks_that_we_cannot_read_are_named_on_every_pass(run):
     for _ in range(2):
         res, _keys, _asked = run()
         assert res.status in ("ok", "no_change")
-        assert "EPU_KOR (" in res.error and "EPU_NLD (" in res.error, res.error
+        assert res.error.endswith("; not read: EPU_KOR, EPU_NLD"), res.error
+        assert "csv_derive failed" in (res.error + "; csv_derive failed 3/36 series")[:72], \
+            "the mail shows about 72 characters, and the reason of a failed CSV phase comes after this text"
 
 
 def test_a_dead_address_stays_an_error_in_a_month_without_new_rows(run):
