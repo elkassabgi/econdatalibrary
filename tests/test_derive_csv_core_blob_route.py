@@ -143,6 +143,25 @@ def test_a_run_that_is_killed_leaves_no_older_proof(core_run):
     assert csv_proof.started_of("zz") is None
 
 
+def test_a_run_over_eia_takes_the_receipt_of_its_own_tool(core_run, pre_t0, monkeypatch):
+    """tools/derive_eia_tables.py --clear-only trusts it, and this run writes CSVs of the same source."""
+    from tools import derive_eia_tables
+    from updater import writer_lock
+    monkeypatch.setattr(writer_lock, "LOCK_DIR", str(pre_t0 / "locks"))
+    os.makedirs(csv_proof.PROOF_DIR, exist_ok=True)
+
+    def receipt():
+        with open(derive_eia_tables._receipt_path(), "w", encoding="utf-8") as f:
+            json.dump({"started": NOW, "owed": 1, "written": 1}, f)
+    receipt()
+    core_run(Store())
+    assert os.path.exists(derive_eia_tables._receipt_path()), "another source"
+    monkeypatch.setattr(dc, "_catalog_ids", lambda limit, source: [("eia:A.x", "eia")])
+    core_run(Store(), "--source", "eia")
+    assert not os.path.exists(derive_eia_tables._receipt_path())
+    assert derive_eia_tables._clear() == 2
+
+
 def test_a_cutoff_in_the_future_is_refused(core_run):
     """It skips nothing, and the proof would pay a debt that is booked during the run."""
     store = Store()

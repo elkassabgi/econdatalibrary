@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 
-from core import derive_csv  # noqa: E402
+from core import csv_proof, derive_csv  # noqa: E402
 from tools import derive_csv_bulk, derive_eia_tables as tool  # noqa: E402
 from updater import blob, config, health, writer_lock  # noqa: E402
 from updater import state as state_mod  # noqa: E402
@@ -43,6 +43,7 @@ class Rig:
         self.ids = set(IDS)
         mp.setattr(tool, "ROOT", str(tmp))
         mp.setattr(writer_lock, "LOCK_DIR", str(tmp / "logs"))
+        mp.setattr(csv_proof, "PROOF_DIR", str(tmp / "logs"))
         mp.setattr(tool, "STORE", str(store))
         mp.setenv("ECONDL_DATA", str(store.parent))
         mp.setattr(tool, "_catalogued", lambda: set(self.ids))
@@ -139,6 +140,21 @@ def test_a_failed_run_takes_the_receipt_of_the_run_before_it(rig):
     rig.fails = {rig.key("eia:PET.B")}
     assert rig.run("--rewrite") == 1
     assert rig.run("--clear-only") == 2 and rig.owed()
+
+
+@pytest.mark.parametrize("later", ["--ids-file", "without an option"])
+def test_a_later_run_that_writes_csvs_takes_the_receipt(rig, later):
+    """Its file changed during the run, so a CSV can be older than the store: the older receipt does not speak for it."""
+    assert rig.run("--rewrite", "--no-clear") == 0 and os.path.exists(tool._receipt_path())
+    ids = rig.tmp / "ids.txt"
+    ids.write_text("eia:PET.A\n", encoding="utf-8")
+    rig.on_put = lambda key: rig.version.update(PET="v2")
+    if later == "--ids-file":
+        assert rig.run("--ids-file", str(ids)) == 1 and rig.put
+    else:
+        rig.mp.setattr(blob, "csv_store", lambda bucket=None, **k: types.SimpleNamespace(list_keys=lambda prefix: []))
+        assert rig.run() == 0 and rig.put
+    assert rig.run("--clear-only") == 2 and rig.owed() and rig.calls == []
 
 
 def test_the_clear_can_be_repeated_from_the_receipt(rig, monkeypatch):

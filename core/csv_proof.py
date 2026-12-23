@@ -26,6 +26,11 @@ def missing_path(source: str) -> str:
     return os.path.join(PROOF_DIR, f"csv_not_written_{source}.txt")
 
 
+def eia_receipt_path() -> str:
+    """The proof of tools/derive_eia_tables.py, which has its own form and its own --clear-only."""
+    return os.path.join(PROOF_DIR, "eia_rewrite_receipt.json")
+
+
 def begin() -> str:
     """The start of the run (state.now_utc). Call it BEFORE the run compares or reads the first store file: a row that
     is booked later owes changes that this run did not see."""
@@ -114,8 +119,9 @@ def moved(got: "dict | None", bucket: str) -> list:
 def forget(source: str) -> None:
     """Call it just before the first upload. From here on the proof of an earlier run does not speak for the CSVs, and a
     run that is killed never reaches finish()."""
-    if os.path.exists(proof_path(source)):
-        os.remove(proof_path(source))
+    for p in [proof_path(source)] + ([eia_receipt_path()] if source == "eia" else []):
+        if os.path.exists(p):
+            os.remove(p)
 
 
 def finish(source: str, tool: str, started: str, owed, written, skipped=(), whole: bool = False) -> int:

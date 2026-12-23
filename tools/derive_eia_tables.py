@@ -116,7 +116,8 @@ def _dataset_files():
 
 
 def _receipt_path() -> str:
-    return os.path.join(ROOT, "logs", "eia_rewrite_receipt.json")
+    from core import csv_proof                                          # noqa: PLC0415
+    return csv_proof.eia_receipt_path()
 
 
 def _stored_versions(paths, bucket) -> tuple:
@@ -207,8 +208,7 @@ def _rewrite(a, store, q, sets, owed) -> int:
         print("\n".join(f"    {b}" for b in bad))
         return 2
 
-    if not a.ids_file and os.path.exists(_receipt_path()):
-        os.remove(_receipt_path())                                      # it speaks for an earlier run
+    csv_proof.forget(SRC)                                               # it speaks for an earlier run
     written, same0 = set(), _blob.SKIPPED_IDENTICAL[0]
     lock, room, stop = threading.Lock(), threading.BoundedSemaphore(4 * a.workers), threading.Event()
     in_a_row, why = [0], []
@@ -405,6 +405,8 @@ def main() -> int:
     existing: set = set(store.list_keys(listing_prefix))
     print(f"resume: {len(existing):,} eia objects already in the CSV store (skipped)", flush=True)
 
+    from core import csv_proof                                          # noqa: PLC0415
+    csv_proof.forget(SRC)
     put = skipped = resumed = 0
     for name, path, depth in sets:
         print(f" {name} (depth {depth})", flush=True)
