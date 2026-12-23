@@ -231,3 +231,15 @@ def test_stat_estonia(here, monkeypatch):
         "grain": "full", "per_period": 1, "d1": False, "tail_grain_changed": False})
     monkeypatch.setattr(m, "_post_data", lambda sess, url, body: None)
     _names(m.update(UNIT, None), *paths)
+
+
+def test_stat_slovenia(here, monkeypatch):
+    from updater.strategies.fetchers import stat_slovenia as m
+    d = here(m)
+    monkeypatch.setattr(m, "_out_dir", lambda: str(d))
+    ids = ["AAA01S", "AAA02S", "AAA03S"]
+    (d / "_catalog.json").write_text(json.dumps([{"id": f"{t}.px"} for t in ids]), encoding="utf-8")
+    _store(d / "AAA.parquet", [f"SI:{t}:C=x" for t in ids[:2]])
+    monkeypatch.setattr(m, "_get_meta", lambda sess, tid: {"title": "t", **META} if "02S" in tid else None)
+    monkeypatch.setattr(m, "_post_query", lambda sess, tid, body: None)
+    _names(m.update(UNIT, None), *ids)

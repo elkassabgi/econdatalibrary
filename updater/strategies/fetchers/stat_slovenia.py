@@ -714,8 +714,9 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if meta is None:
-                # 400/404 — table retired / unavailable. Legitimately empty for this run.
-                tally.empty_unit()
+                # 400/404 — table retired / unavailable.
+                tally.missing_unit(SOURCE, tid_clean, "HTTP 400 or 404 for its metadata",
+                                   held=tid_clean in tbl_max)
                 continue
             if not isinstance(meta, dict) or "variables" not in meta or not meta.get("variables"):
                 # 200 but the expected PxWeb metadata structure is gone -> structural break.
@@ -801,10 +802,12 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if resp is None:
-                # 400/403 — the value selection was rejected / matched nothing. The table
-                # metadata was 200 (alive); this is a legitimately-empty selection window,
-                # not an outage. Confirmed sub-unit, not an outage-feeding empty.
-                current += 1
+                # 400/403 for periods that the table's own metadata lists. For a table that we
+                # hold these are new periods that we did not get, so it is not "current".
+                if stored_max is not None:
+                    tally.missing_unit(SOURCE, tid_clean, "HTTP 400 or 403 for its newer periods", held=True)
+                else:
+                    current += 1
                 continue
 
             prefix = f"SI:{tid_clean}"
