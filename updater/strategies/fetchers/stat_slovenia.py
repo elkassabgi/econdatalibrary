@@ -568,6 +568,13 @@ def update(unit, since) -> Result:
     by_group: dict = defaultdict(list)
     for tid in table_ids:
         by_group[_group_of(tid)].append(tid)
+    # WHAT WE HOLD IS ASKED TOO, not only what SURS lists (2026-12-23). On a cloud runner there is no _catalog.json,
+    # so the list is SURS's own of today: a table that left it was never asked and stood still in silence. Here a
+    # group that left the list with all its tables; in the loop, the single tables.
+    subset = bool(only or limit)                 # the live test's small run asks what it was told, no more
+    if not subset:
+        for name in blob.list_parquets(out_dir):
+            by_group.setdefault(name[:-len(".parquet")], [])
 
     sess = _session()
     tally = Tally()
@@ -682,13 +689,19 @@ def update(unit, since) -> Result:
         before = blob.row_count(path)
         total_rows += before
         tbl_max = _table_max_by_group(path)   # one read per group file
+        listed = {tid.replace(".px", "") for tid in by_group[grp]}
+        unlisted = [] if subset else sorted(set(tbl_max) - listed)
+        if unlisted:
+            print(f"[{SOURCE}] {grp}: {len(unlisted)} table(s) held and not in SURS's list, asked too: "
+                  f"{', '.join(unlisted)}", flush=True)
+        group_tables = by_group[grp] + [f"{t}.px" for t in unlisted]
         print(f"[{SOURCE}] group {_gi}/{len(_groups)} (offset {_start}) {grp}: "
               f"{len(by_group[grp]):,} table(s), {before:,} row(s) on disk, "
               f"{time.time()-_t0:,.0f}s elapsed", flush=True)
 
         # seed cursors from the on-disk frontier so untouched tables still report real
         # freshness (clamped past the projection horizon — see _FRESH_HORIZON).
-        for tid in by_group[grp]:
+        for tid in group_tables:
             tid_clean = tid.replace(".px", "")
             md = tbl_max.get(tid_clean)
             if _sane(md):
@@ -701,7 +714,7 @@ def update(unit, since) -> Result:
         grp_vals: list = []
         seen: set = set()
 
-        for tid in by_group[grp]:
+        for tid in group_tables:
             tid_clean = tid.replace(".px", "")
             try:
                 meta = _get_meta(sess, tid)

@@ -651,6 +651,12 @@ def update(unit, since) -> Result:
         if not _safe_segment(subj):
             continue
         by_subject[subj].append(t)
+    # WHAT WE HOLD IS ASKED TOO, not only what StatFin lists (2026-12-23). On a cloud runner there is no
+    # _catalog.json, so the list is StatFin's own of today: a table that left it was never asked and stood still in
+    # silence. Here a subject that left the list with all its tables; in the loop, the single tables.
+    for name in blob.list_parquets(out_dir):
+        if _safe_segment(name[:-len(".parquet")]):
+            by_subject.setdefault(name[:-len(".parquet")], [])
 
     tally = Tally()
     total_rows = 0
@@ -731,6 +737,12 @@ def update(unit, since) -> Result:
         path = os.path.join(out_dir, f"{subj}.parquet")
         before = blob.row_count(path)
         frontier = _table_frontier(out_dir, subj)
+        listed = {":".join(t.get("path", "").split("/")[:2]) for t in subj_tables}
+        unlisted = [p.replace(":", "/", 1) for p in sorted(set(frontier) - listed)]
+        if unlisted:
+            print(f"[{SOURCE}] {subj}: {len(unlisted)} table(s) held and not in StatFin's list, asked too: "
+                  f"{', '.join(unlisted)}", flush=True)
+            subj_tables = subj_tables + [{"path": p} for p in unlisted]
 
         # Seed cursors from the on-disk frontier so an untouched table still reports its
         # real freshness (a frozen table can't hide behind the unit-level max). A corrupt

@@ -576,3 +576,45 @@ def test_statfin_a_second_pass_of_only_missing_tables_is_no_outage(here, monkeyp
     assert m.update(UNIT, None).status == "partial", "the budget stopped it after aaa: one empty table is no outage"
     monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(99))
     assert _passes(m, asked) == [paths[1:]] * 3
+
+
+# ---- a cloud runner has no _catalog.json: a table that left the publisher's list is asked all the same ----------------
+
+def test_stat_slovenia_asks_a_held_table_and_a_held_group_that_left_the_list(here, monkeypatch, ended):
+    from updater.strategies.fetchers import stat_slovenia as m
+    d = here(m)
+    monkeypatch.setattr(m, "_out_dir", lambda: str(d))
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: ["AAA01S.px"])
+    _store(d / "AAA.parquet", ["SI:AAA01S:C=x", "SI:AAA02S:C=x"])
+    _store(d / "ZZZ.parquet", ["SI:ZZZ01S:C=x"])
+    asked = []
+    monkeypatch.setattr(m, "_get_meta", lambda sess, tid: asked.append(tid) or ({
+        "title": "t", "variables": [{"code": "C", "values": ["x"]}, {"code": "Tid", "values": ["2000"], "time": True}]}
+        if tid == "AAA01S.px" else None))
+    res = m.update(UNIT, None)
+    assert asked == ["AAA01S.px", "AAA02S.px", "ZZZ01S.px"]
+    assert res.status == "partial" and "AAA02S: HTTP 400 or 404" in res.error and "ZZZ01S: " in res.error, res.error
+    assert res.obs == 3
+    ended("stat_slovenia", "AAA02S", "ZZZ01S")
+    (d / "_cycle.json").unlink()
+    res = m.update(UNIT, None)
+    assert res.status == "no_change" and "2 ended by the publisher" in res.error, res.error
+
+
+def test_statfin_asks_a_held_table_and_a_held_subject_that_left_the_list(here, monkeypatch, ended):
+    from updater.strategies.fetchers import statfin as m
+    d = here(m)
+    _store(d / "aaa.parquet", ["aaa:11a.px:C=x", "aaa:11b.px:C=x"])
+    _store(d / "zzz.parquet", ["zzz:11z.px:C=x"])
+    monkeypatch.setattr(m, "_session", lambda: None)
+    monkeypatch.setattr(m, "_crawl_catalog", lambda sess: [{"path": "aaa/11a.px"}])
+    asked = []
+    monkeypatch.setattr(m, "_query_table", lambda sess, path, since: asked.append(path) or (
+        ([("aaa:11a.px:C=x", dt.date(2001, 12, 31), 1.0)], "data") if path == "aaa/11a.px" else ([], "missing")))
+    res = m.update(UNIT, None)
+    assert asked == ["aaa/11a.px", "aaa/11b.px", "zzz/11z.px"]
+    assert res.status == "partial" and "aaa/11b.px: HTTP 400" in res.error and "zzz/11z.px: " in res.error, res.error
+    ended("statfin", "aaa/11b.px", "zzz/11z.px")
+    (d / "_cycle.json").unlink()
+    res = m.update(UNIT, None)
+    assert res.status == "ok" and "2 ended by the publisher" in res.error, res.error
