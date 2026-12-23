@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 from core import catalog_path as cp  # noqa: E402
 from core import coverage_dates as cd  # noqa: E402
 from core import cutover  # noqa: E402
-from updater import orchestrate  # noqa: E402
+from updater import derive, orchestrate  # noqa: E402
 from updater.state import StateStore  # noqa: E402
 from updater.strategies.base import Result  # noqa: E402
 from test_drain_retry_on_no_change import SRC, _ids, _Strategy, rig  # noqa: E402,F401 - rig is a fixture
@@ -33,8 +33,10 @@ OLD = ("2000-01-01", "2024-12-31")
 @pytest.fixture(autouse=True)
 def _nothing_noted():
     cd._noted.clear()
+    cd.bind(None)
     yield
     cd._noted.clear()
+    cd.bind(None)
 
 
 def _catalogue(path, rows):
@@ -68,22 +70,37 @@ def live(rig, tmp_path, monkeypatch):  # noqa: F811
 
 def test_span_is_the_first_and_last_date_in_any_row_order_gzipped_or_not():
     body = b"series_id,obs_date,value\nA,2020-01-01,1\nA,2026-11-30,2\nA,1999-05-01,3\n"
-    assert cd.span(body) == ("1999-05-01", "2026-11-30") == cd.span(gzip.compress(body, mtime=0))
+    assert cd.span(body) == ("1999-05-01", "2026-11-30", None) == cd.span(gzip.compress(body, mtime=0))
 
 
-def test_span_reads_a_table_with_the_date_in_another_column_and_quoted_line_breaks():
-    body = b'geo,note,obs_date,value\nX,"a, b\nc",2021-01-01,1\nY,,,2\nX,z,2022-01-01,\n'
-    assert cd.span(body) == ("2021-01-01", "2022-01-01")
+def test_an_empty_value_is_no_observation():
+    body = (b'geo,note,obs_date,value\nV,z,1950-01-01,\nX,"a, b\nc",2021-01-01,1\nY,,,2\nX,z,2022-01-01,0\n'
+            b"X,z,2023-01-01,\nX,z,2024-01-01,nan\nX,z,2025-01-01,NaN\n")
+    assert cd.span(body) == ("2021-01-01", "2022-01-01", None), "the empty first and last periods are not data"
+    assert cd.span(b"obs_date\n2020-01-01\n2021-01-01\n") == ("2020-01-01", "2021-01-01", None), "no value column"
 
 
-def test_span_is_none_without_the_column_or_without_a_row():
-    assert cd.span(b"a,b\n1,2\n") is None
-    assert cd.span(b"series_id,obs_date,value\n") is None
+@pytest.mark.parametrize("body, why", [
+    (b"a,b\n1,2\n", cd.NO_COLUMN), (b"series_id,obs_date,value\n", cd.NO_VALUE),
+    (b"series_id,obs_date,value\nA,2020-01-01,\n", cd.NO_VALUE)])
+def test_span_says_why_it_gives_no_dates(body, why):
+    assert cd.span(body) == (None, None, why)
+
+
+@pytest.mark.parametrize("sid, key, bad", [
+    ("scb:T", "BE:Adopterade:Kon=1:Tid=2004", True), ("scb:T", "Tid=2004:Kon=1", True),
+    ("scb:T", "BE:Adopterade:AltTid=2004", False), ("scb:T", "BE:Adopterade:Kon=1", False),
+    ("hagstofa:T", "ICE:MAN02007.px:\u00c1r=1998", True), ("statfin:T", "mkan:11ti.px:timeperiod_y=2025", True),
+    ("cso:T", "CSO:A:TLIST(A1)=1991", True), ("zz:T", "A:Tid=2004", False)])
+def test_the_time_axis_inside_a_key_is_seen_by_its_shape(sid, key, bad):
+    """K4: one bad row among good ones is enough, and the rule belongs to the source, not to a list of tables."""
+    cd.note(sid, f"series_key,obs_date,value\nX,2020-01-01,1\n{key},1911-12-31,1\n".encode())
+    assert cd._noted[sid] == ((None, None, cd.KEY_SHAPE) if bad else ("1911-12-31", "2020-01-01", None))
 
 
 def test_a_body_that_cannot_be_read_never_fails_the_publish(capsys):
     cd.note("zz:A", b"")
-    assert cd._noted == {} and "could not be read" in capsys.readouterr().out
+    assert cd._noted == {"zz:A": (None, None, cd.UNREADABLE)} and "could not be read" in capsys.readouterr().out
 
 
 # ---- a whole pass ----------------------------------------------------------------------------------------------
@@ -125,17 +142,91 @@ def test_a_catalogue_that_cannot_be_written_owes_the_dates_and_the_next_pass_pay
     assert set(_dates(good).values()) == {("2026-01-01", "2026-01-01")} and live.state.coverage_owed() == {}
 
 
-def test_a_newer_csv_wins_over_an_owed_date(tmp_path, monkeypatch):
-    monkeypatch.setattr(cd, "active", lambda: True)
-    db = _catalogue(tmp_path / "c.db", {"zz:A": OLD})
-    st = StateStore(str(tmp_path / "state.db"))
-    try:
-        st.note_coverage_owed({"zz:A": ("2000-01-01", "2025-06-30")})
-        cd.note("zz:A", b"obs_date\n2000-01-01\n2026-06-30\n")
-        cd.flush(st, db)
-        assert _dates(db)["zz:A"] == ("2000-01-01", "2026-06-30") and st.coverage_owed() == {}
-    finally:
-        st.close()
+class _Killed(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("in_the_loop", [False, True])
+def test_a_pass_killed_before_the_flush_keeps_its_dates(live, monkeypatch, in_the_loop):
+    """K1: the retry rows are gone when the pass dies, so only the state still knows that the dates are owed."""
+    def die(store, db_path, what=""):
+        if what == (f"{SRC}/_all" if in_the_loop else "csv retry drain"):
+            raise _Killed()
+    live.seed(SRC, _ids(3))
+    with monkeypatch.context() as m:
+        m.setattr(cd, "flush", die)
+        with pytest.raises(_Killed):
+            live.run(strategy=_Strategy(vintage="v2", result=Result(status="partial", obs=1, changed_keys={}))
+                     if in_the_loop else None)
+    assert live.queue() == {} and set(_dates(live.db).values()) == {OLD}
+    cd._noted.clear()                                              # the process is gone
+    live.run()
+    assert len(live.blob.keys) == 3, "the next pass derives nothing again"
+    assert set(_dates(live.db).values()) == {("2026-01-01", "2026-01-01")} and live.state.coverage_owed() == {}
+
+
+def test_a_kill_inside_one_derive_loses_less_than_one_batch(live, monkeypatch):
+    monkeypatch.setattr(cd, "BOOK_EVERY", 2)
+    real, seen = cd.note, []
+
+    def note(sid, body):
+        seen.append(sid)
+        if len(seen) == 4:
+            raise _Killed()
+        real(sid, body)
+    monkeypatch.setattr(cd, "note", note)
+    cd.bind(live.state)
+    with pytest.raises(_Killed):
+        derive.derive_and_put(_ids(5), live.blob)
+    assert len(live.state.coverage_owed()) == 2
+
+
+def test_a_state_that_cannot_be_written_keeps_the_dates_in_memory(live, monkeypatch, capsys):
+    real = live.state.book_coverage
+
+    def no(*a):
+        raise sqlite3.OperationalError("locked")
+    monkeypatch.setattr(live.state, "book_coverage", no)
+    cd.bind(live.state)
+    cd.note(_ids(1)[0], b"obs_date\n2026-01-01\n")
+    cd.flush(live.state, live.db)
+    assert "could not be booked" in capsys.readouterr().out and _dates(live.db)[_ids(1)[0]] == OLD
+    monkeypatch.setattr(live.state, "book_coverage", real)
+    cd.flush(live.state, live.db)
+    assert _dates(live.db)[_ids(1)[0]] == ("2026-01-01", "2026-01-01") and cd._noted == {}
+
+
+def test_a_newer_csv_wins_over_an_owed_date(live):
+    a = _ids(1)[0]
+    live.state.book_coverage({a: ("2000-01-01", "2025-06-30")}, {})
+    cd.note(a, b"obs_date\n2000-01-01\n2026-06-30\n")
+    cd.flush(live.state, live.db)
+    assert _dates(live.db)[a] == ("2000-01-01", "2026-06-30") and live.state.coverage_owed() == {}
+
+
+def test_a_refused_id_is_kept_counted_and_released(live, capsys):
+    """K2: a refusal has a reader (health, the mail) and ends when a later CSV is accepted."""
+    from updater import health
+    from updater import send_digest as sd
+    a, b, c = _ids(3)
+    live.state.book_coverage({b: ("2000-01-01", "2025-06-30")}, {})
+    cd.note(a, b"obs_date\n2000-01-01\n2070-01-01\n")
+    cd.note(b, b"x\n1\n")                                          # the newest CSV of b has no date: nothing is owed
+    cd.note(c, b"obs_date\n2000-01-01\n2023-12-31\n")
+    cd.flush(live.state, live.db)
+    assert "(1 with an EARLIER end)" in capsys.readouterr().out
+    assert _dates(live.db) == {a: OLD, b: OLD, c: ("2000-01-01", "2023-12-31")}
+    assert live.state.coverage_refused_counts() == {SRC: {cd.FAR: 1, cd.NO_COLUMN: 1}}
+    assert live.state.coverage_owed() == {}
+    text = "2 series keep their old dates in the catalogue: "
+    lines = sd.coverage_lines(live.state.path)
+    assert lines[0] == "  catalogue dates: 0 owed, 2 refused in 1 source(s)" and SRC in lines[1] and text in lines[1]
+    row = next(r for r in health.assess(live.state)["sources"] if r["source"] == SRC)
+    assert any(text in n for n in row["attention"])
+    for s in (a, b):
+        cd.note(s, b"obs_date\n2000-01-01\n2026-06-30\n")
+    cd.flush(live.state, live.db)
+    assert live.state.coverage_refused_counts() == {} and _dates(live.db)[a][1] == "2026-06-30"
 
 
 # ---- what is not written ---------------------------------------------------------------------------------------
@@ -147,6 +238,8 @@ def test_a_newer_csv_wins_over_an_owed_date(tmp_path, monkeypatch):
     (OLD, ("0001-01-01", "2026-12-31"), True),
     (("0001-01-01", "2018-12-31"), ("0001-01-01", "2022-12-31"), False),       # an old history is not frozen
     (OLD, ("2000", "2026"), True),
+    (("2000-01-01", "2150-12-31"), ("2000-01-01", "9999-12-31"), True),        # but not without a limit
+    (("2000-01-01", "9999-12-31"), ("2001-01-01", "9999-12-31"), False),       # an end that is already stored
     ((None, None), ("2000-01-01", "2026-12-31"), False),
     ((None, None), ("2000-01-01", "9999-12-31"), True),
 ])
@@ -162,15 +255,6 @@ def test_the_source_with_its_own_refresher_and_an_unknown_id_are_left_alone(tmp_
     r = cd.write({"sec_edgar:A": ("2000-01-01", "2026-01-01"), "zz:NEW": OLD, "zz:A": OLD}, db, TODAY)
     assert (r["written"], r["no_row"], r["same"]) == (0, 1, 1)
     assert _dates(db) == {"sec_edgar:A": OLD, "zz:A": OLD}
-
-
-def test_a_table_with_a_known_wrong_time_axis_keeps_its_dates(tmp_path):
-    bad = "scb:BE:BE0101:BE0101K:Adopterade"
-    assert bad in cd.known_defects() and not any(s.startswith("#") for s in cd.known_defects())
-    db = _catalogue(tmp_path / "c.db", {bad: OLD, "scb:OTHER": OLD})
-    new = ("1911-12-31", "2025-12-31")
-    assert cd.write({bad: new, "scb:OTHER": new}, db, TODAY)["written"] == 1
-    assert _dates(db) == {bad: OLD, "scb:OTHER": new}
 
 
 # ---- the real T0 -----------------------------------------------------------------------------------------------

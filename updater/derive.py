@@ -506,6 +506,8 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
             if status == "ok":
                 put += 1
                 put_ids.append(sid)
+                if _dates_on:
+                    coverage_dates.book(coverage_dates.BOOK_EVERY)   # a killed pass keeps them
                 if put % 500 == 0:
                     print(f"  derived+put {put:,} CSVs (failed {len(failed):,})...",
                           flush=True)
@@ -593,11 +595,19 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
         with lock:
             trip.derive_partial = {"put_ids": list(put_ids), "failed": list(failed),
                                    "failed_reasons": dict(failed_reasons), "deferred_large": dict(large)}
+        if _dates_on:
+            try:
+                coverage_dates.book()
+            except fence:
+                pass                                   # still in memory: the flush after the unit books them
         print(f"  derive stopped by the orchestrator's fence: {len(put_ids):,} of {len(ids):,} id(s) PUT before it; "
               f"the rest are NOT derived (running PUTs finish in the background, unbooked)", flush=True)
         raise
     finally:
         _hb_stop.set()                # the heartbeat must not outlive the phase (R1246 finding 4)
+
+    if _dates_on:
+        coverage_dates.book()          # before the caller clears a retry row of what was PUT
 
     if deferred:
         # Disclosed, never silent: a capped derive that said nothing would read as full

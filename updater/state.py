@@ -81,10 +81,12 @@ CREATE TABLE IF NOT EXISTS full_rederive_owed(
   source_id TEXT PRIMARY KEY, vintage TEXT, noted_utc TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS csv_desktop_owed(
   series_id TEXT PRIMARY KEY, source_id TEXT, noted_utc TEXT, rows INTEGER, reason TEXT);
--- Dates of a published CSV that could not be written to the catalogue row (core/coverage_dates.py). The next
--- flush writes them and clears the row.
+-- Dates of a published CSV that are not yet in its catalogue row (core/coverage_dates.py). A flush writes them and
+-- clears the row. coverage_refused: the ids whose dates must not be written, with the reason.
 CREATE TABLE IF NOT EXISTS coverage_owed(
   series_id TEXT PRIMARY KEY, start_date TEXT, end_date TEXT, noted_utc TEXT);
+CREATE TABLE IF NOT EXISTS coverage_refused(
+  series_id TEXT PRIMARY KEY, source_id TEXT, reason TEXT, noted_utc TEXT);
 -- A fetcher's record that a pass's CSV outcome is in THIS state (Result.build_receipt; review AR-477
 -- F3/F4). run_once writes it after every booking of an ok or partial pass, so it reaches a later run
 -- only together with those bookings: a state that is thrown away loses it too. fhfa compares it with
@@ -335,22 +337,51 @@ class StateStore:
                             [(s,) for s in series_ids])
         self.db.commit()
 
-    # ---- catalogue dates that a flush could not write (core/coverage_dates.py) ----
+    # ---- catalogue dates of published CSVs (core/coverage_dates.py) ----
     def coverage_owed(self) -> dict:
-        """{series_id: (start_date, end_date)}"""
+        """{series_id: (start_date, end_date)} still to be written to the catalogue."""
         return {sid: (lo, hi) for sid, lo, hi in self.db.execute(
             "SELECT series_id, start_date, end_date FROM coverage_owed")}
 
-    def note_coverage_owed(self, spans: dict):
-        self.db.executemany(
-            "INSERT INTO coverage_owed(series_id,start_date,end_date,noted_utc) VALUES(?,?,?,?) "
-            "ON CONFLICT(series_id) DO UPDATE SET start_date=excluded.start_date, end_date=excluded.end_date, "
-            "noted_utc=excluded.noted_utc", [(s, lo, hi, now_utc()) for s, (lo, hi) in spans.items()])
-        self.db.commit()
+    def book_coverage(self, spans: dict, refused: dict):
+        """In one transaction: owe {series_id: (start, end)}, and keep {series_id: reason} as refused. The newest CSV
+        of an id decides, so a refused id owes nothing any more."""
+        now = now_utc()
+        try:
+            self.db.executemany(
+                "INSERT INTO coverage_owed(series_id,start_date,end_date,noted_utc) VALUES(?,?,?,?) "
+                "ON CONFLICT(series_id) DO UPDATE SET start_date=excluded.start_date, end_date=excluded.end_date, "
+                "noted_utc=excluded.noted_utc", [(s, lo, hi, now) for s, (lo, hi) in spans.items()])
+            self._coverage_refuse(refused, now)
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
 
-    def clear_coverage_owed(self, series_ids):
-        self.db.executemany("DELETE FROM coverage_owed WHERE series_id=?", [(s,) for s in series_ids])
-        self.db.commit()
+    def settle_coverage(self, series_ids, refused: dict):
+        """After a catalogue write: these ids owe nothing; those in `refused` are kept with their reason, and the
+        others are no longer refused."""
+        try:
+            self.db.executemany("DELETE FROM coverage_refused WHERE series_id=?", [(s,) for s in series_ids])
+            self.db.executemany("DELETE FROM coverage_owed WHERE series_id=?", [(s,) for s in series_ids])
+            self._coverage_refuse(refused, now_utc())
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def _coverage_refuse(self, refused: dict, now: str):
+        self.db.executemany("DELETE FROM coverage_owed WHERE series_id=?", [(s,) for s in refused])
+        self.db.executemany("INSERT OR REPLACE INTO coverage_refused(series_id,source_id,reason,noted_utc) "
+                            "VALUES(?,?,?,?)", [(s, s.split(":", 1)[0], why, now) for s, why in refused.items()])
+
+    def coverage_refused_counts(self) -> dict:
+        """{source_id: {reason: ids}}"""
+        out: dict = {}
+        for source, why, n in self.db.execute(
+                "SELECT source_id, reason, COUNT(*) FROM coverage_refused GROUP BY source_id, reason"):
+            out.setdefault(source, {})[why] = n
+        return out
 
     # ---- leases (prevent double-runs) ----
     def claim_lease(self, key, owner, ttl_s=3600) -> bool:
