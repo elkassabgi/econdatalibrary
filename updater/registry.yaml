@@ -2566,8 +2566,8 @@ sources:
   adapter:
     vintage_signal: HEAD ETag/Last-Modified of the newest ETR edition in IEP's own upload list (_iep.newest_release).
     since_param: n/a
-    out_paths_note: single file data/clean_full/etr/etr.parquet (series_key ETR:<indicator>:<country_name>; 2025 edition = 5 indicators x 172 countries x 2019-2024 = 5,160 obs; 35 more countries keep their one value of the 2024 edition; subnational rows are left out).
-    rate_note: No key; UA header set; one GET of the upload list, then one file. No fallback to an older edition (its values would replace the newer ones).
+    out_paths_note: single file data/clean_full/etr/etr.parquet (series_key ETR:<indicator>:<country_name>; 2025 edition = 5 indicators x 172 countries x 2019-2024 = 5,160 obs; 35 more countries keep their one value of the 2024 edition, marked "2024 edition, ended" for users by etrNote in api/worker/src/seriesHeader.ts; subnational rows are left out).
+    rate_note: No key; UA header set; one GET of the upload list, then one file. No fallback to an older edition (its values would replace the newer ones). A list that cannot be read = partial and nothing is fetched; if IEP's site blocks the list, do not work around it - look the edition up by hand on economicsandpeace.org.
     key_env: none
     confidence: high
     open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). A new edition is found in the upload list; an edition with other names refuses until etr.py maps them.'

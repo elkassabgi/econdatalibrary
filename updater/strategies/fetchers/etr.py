@@ -13,11 +13,13 @@ THE 2025 EDITION (published 2026-07-23, years 2019..2024) HAS ANOTHER SHAPE AND 
   * 8 country names and 3 indicator names differ (COUNTRY_NAMES, INDICATOR_NAMES) and are mapped to our published
     names. "Demographic Presssure" (three s) is IEP's spelling;
   * it has 172 of our 207 countries. The other 35 (small states and territories) keep the one value that the 2024
-    edition gave, which we date 2024;
+    edition gave, which we date 2024. The two editions are not comparable, so every etr series says it to the user:
+    etrNote in api/worker/src/seriesHeader.ts (CSV header and metadata). A new edition with another set of countries
+    changes that list too (tests/test_etr_edition_2025.py compares them);
   * the scores are RE-ESTIMATED with another method: for the 164 same-name countries the mean absolute
     difference from the old value is 0.3 (overall) to 1.0 (natural events) on a scale of 1 to 5. No year of the
     new file reproduces the old values. So the new edition must replace, and an OLD edition must never be fetched
-    after it (the merge lets the last file win): there is no fallback to an older file.
+    after it (the merge lets the last file win): there is no fallback to an older file (_iep.update_newest).
 
 A NAME THIS MODULE DOES NOT KNOW REFUSES THE PASS (ValueError -> structural; the store keeps its data): a country
 that is missing, a country that is new, an indicator that is missing, or a repeated (series, year). An unknown
@@ -29,7 +31,7 @@ import io
 import re
 from datetime import date
 
-from ._iep import newest_release, probe_vintage, run_update
+from ._iep import probe_newest, update_newest
 
 SOURCE = "etr"
 PINNED = "https://www.economicsandpeace.org/wp-content/uploads/2026/07/ETR-2025-Public-Release-Data.xlsx"
@@ -136,13 +138,9 @@ def parse(xlsx_bytes):
     return keys, dates, vals
 
 
-def _urls():
-    return [newest_release(EDITION, PINNED)]
-
-
 def current_vintage(unit):
-    return probe_vintage(_urls())
+    return probe_newest(EDITION, PINNED)
 
 
 def update(unit, since):
-    return run_update(SOURCE, _urls(), parse)
+    return update_newest(SOURCE, EDITION, PINNED, parse)

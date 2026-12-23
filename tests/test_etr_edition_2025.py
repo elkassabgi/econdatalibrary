@@ -163,6 +163,25 @@ def test_a_refused_edition_changes_nothing(net):
     assert _store(path) == {(row[0], row[1]): row[2]} and OLD not in calls
 
 
+def test_an_unread_list_fetches_no_file_and_changes_nothing(net):
+    plan, calls, path = net
+    row = ("ETR:Overall_Score:Niger", dt.date(2024, 12, 31), 3.7)
+    _seed(path, [row])
+    plan[_iep.MEDIA_LIST] = Resp(status=403)
+    assert etr.current_vintage(None) is None
+    assert etr.update(None, None).status == "partial"
+    assert set(calls) == {_iep.MEDIA_LIST} and _store(path) == {(row[0], row[1]): row[2]}
+
+
+def test_the_users_note_names_exactly_the_countries_that_the_edition_lacks():
+    import re
+    with open(os.path.join(ROOT, "api", "worker", "src", "seriesHeader.ts"), encoding="utf-8") as f:
+        block = re.search(r"ETR_2024_EDITION_ONLY[^=]*= new Set\(\[(.*?)\]\)", f.read(), re.S).group(1)
+    ended = re.findall(r'"([^"]+)"', block)
+    assert len(ended) == len(set(ended)) == 35                  # 207 published countries - 172 in the edition
+    assert not set(ended) & etr.COUNTRIES
+
+
 def test_the_newest_edition_is_found_in_the_upload_list(net):
     plan, _, _ = net
     assert _iep.newest_release(etr.EDITION, etr.PINNED) == NEW
