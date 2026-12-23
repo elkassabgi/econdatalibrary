@@ -169,6 +169,16 @@ def test_a_withheld_id_in_the_starved_text_is_not_named(tmp_path):
     assert "aa" not in none and "zz" not in none and none.count("(not named)") == 3, "closed: nothing is named"
 
 
+def test_sources_that_never_finish_are_named_and_a_withheld_one_is_counted(tmp_path):
+    def text(ids):
+        return "\n".join(dp.section({dp.BEAT_NEVER_FINISH: ids}, [part("ok")], NOW, split, logs=str(tmp_path)))
+    assert dp.BEAT_NEVER_FINISH == "desktop_pass_never_finish", "tools/guard_heartbeat.py writes this name"
+    out = text(["bb", "hid_x", "aa"])
+    assert "ATTENTION sources stopped before the end in 3 runs one after the other: 3 (aa, bb and 1 not named)" in out
+    assert "hid_x" not in out
+    assert "one after the other" not in text([])
+
+
 def test_the_second_turn_has_a_line_only_when_it_is_on_record(tmp_path):
     def lines():
         return dp.section({}, [part("ok")], NOW, split, logs=str(tmp_path))

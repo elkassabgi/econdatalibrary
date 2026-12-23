@@ -34,6 +34,7 @@ BEAT_PROBLEM = "desktop_pass_{}_problem"             # beat: text or null, one p
 BEAT_STARVED = "desktop_pass_starved_problem"        # beat: daily sources 2 days without a try, or without a finished run
 BEAT_UNFINISHED = "desktop_pass_big_unfinished"      # beat: ids of big sources not finished after 3 nights
 BEAT_REFUSED = "desktop_pass_big_refused"            # beat: ids of big sources the start gate refused for 3 nights (D5)
+BEAT_NEVER_FINISH = "desktop_pass_never_finish"      # beat: ids whose last 3 runs were all cut before they ended
 MAX_IDS = 8
 
 # THE CATALOGUE THAT USERS SEE (T0 plan B42, section (i)8). Two files of other programs, and one beat field:
@@ -223,6 +224,9 @@ def section(beat, parts, now, split, logs: str | None = None) -> list:
         out.insert(1, pass_line("second", second, now, split))
     if beat.get(BEAT_STARVED):
         out.append(f"  ATTENTION daily sources without an update: {_starved_text(beat[BEAT_STARVED], split)}")
+    if beat.get(BEAT_NEVER_FINISH):
+        out.append("  ATTENTION sources stopped before the end in 3 runs one after the other: "
+                   + _ids(beat[BEAT_NEVER_FINISH], split))
     if beat.get(BEAT_UNFINISHED):
         out.append(f"  ATTENTION large sources not finished after 3 nights: {_ids(beat[BEAT_UNFINISHED], split)}")
     if beat.get(BEAT_REFUSED):
