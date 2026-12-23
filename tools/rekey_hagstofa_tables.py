@@ -432,8 +432,9 @@ def map_dimensions(old_dims: set, old_map: dict, new_map: dict) -> dict:
     return {d: nd for d, nd in out.items() if len(hits[nd]) == 1}
 
 
-# --by-values: a stored series needs this many DIFFERENT values before its rows can name a release series. A short
-# or flat series (all zeros) sits in many release series by chance.
+# --by-values: a stored series needs this many dates and this many DIFFERENT values before its rows can name a release
+# series. A short or flat series (all zeros) sits in many release series by chance.
+MIN_DATES = 10
 MIN_DISTINCT_VALUES = 5
 
 
@@ -442,8 +443,9 @@ def value_pairs(old_only: set, free: set, stored: dict, fresh: dict) -> dict:
 
     The proof is containment, not likeness: EVERY stored row (date and value) is in the release series, exactly one
     free release series holds them all, and no other stored series points at it. So a pair can never drop a stored
-    row, whatever the two series are called. A revised value, a tie or a series with fewer than MIN_DISTINCT_VALUES
-    different values gives no pair: the series stays old-only."""
+    row, whatever the two series are called. A revised value, a tie or a series with fewer than MIN_DATES dates
+    or MIN_DISTINCT_VALUES different values gives no pair: the series stays old-only. The NAME is a second question:
+    when the true series left the release, another one can hold the same rows. code_mapping() judges that."""
     at = defaultdict(set)
     for k in free:
         for d, v in fresh[k].items():
@@ -451,7 +453,7 @@ def value_pairs(old_only: set, free: set, stored: dict, fresh: dict) -> dict:
     found = {}
     for k in old_only:
         rows = stored[k]
-        if len(set(rows.values())) < MIN_DISTINCT_VALUES:
+        if len(rows) < MIN_DATES or len(set(rows.values())) < MIN_DISTINCT_VALUES:
             continue
         cand = None
         for d, v in rows.items():
@@ -465,6 +467,51 @@ def value_pairs(old_only: set, free: set, stored: dict, fresh: dict) -> dict:
     for n in found.values():
         times[n] += 1
     return {k: n for k, n in found.items() if times[n] == 1}
+
+
+def code_mapping(value: dict, named: dict, prefix: str) -> tuple[dict | None, str | None]:
+    """(mapping, None) when ONE mapping of the codes explains every match of the table, else (None, why).
+
+    `value`: the pairs found by rows; `named`: the pairs found by label. mapping = {old dimension: {"to": new
+    dimension, "codes": {old code: new code}}}. Each old dimension must go to a new dimension of its own, and each old
+    code to one new code, in ALL pairs of the table that use the same dimensions; and no two old codes to one new
+    code. A dimension name that both sides have keeps its name. One contradiction means that at least one pair joins
+    two different series, and the rows cannot say which: then no value pair of the table counts."""
+    vp = [(H._key_codes(o, prefix), H._key_codes(n, prefix)) for o, n in sorted(value.items())]
+    olds, news = {frozenset(o) for o, _n in vp}, {frozenset(n) for _o, n in vp}
+    if len(olds) != 1 or len(news) != 1:
+        return None, "the matched series do not all have the same dimensions"
+    old_dims, new_dims = sorted(next(iter(olds))), sorted(next(iter(news)))
+    if len(old_dims) != len(new_dims):
+        return None, f"{len(old_dims)} stored dimension(s) against {len(new_dims)} in the release"
+    everything = vp + [(o, n) for o, n in ((H._key_codes(a, prefix), H._key_codes(b, prefix))
+                                           for a, b in sorted(named.items()))
+                       if sorted(o) == old_dims and sorted(n) == new_dims]
+
+    def codes(o, n):
+        """{old code: new code} of dimension o read as dimension n, or None when it is not one mapping."""
+        to = {}
+        for a, b in everything:
+            if to.setdefault(a[o], b[n]) != b[n]:
+                return None
+        return to if len(set(to.values())) == len(to) else None
+    allowed = {o: [o] if o in new_dims else [n for n in new_dims if n not in old_dims] for o in old_dims}
+    fits = {o: {n: c for n in allowed[o] if (c := codes(o, n)) is not None} for o in old_dims}
+
+    def assign(todo, used):
+        if not todo:
+            return {}
+        o = todo[0]
+        for n in sorted(fits[o]):
+            if n not in used:
+                rest = assign(todo[1:], used | {n})
+                if rest is not None:
+                    return {o: {"to": n, "codes": dict(sorted(fits[o][n].items()))}, **rest}
+        return None
+    got = assign(sorted(old_dims, key=lambda o: len(fits[o])), frozenset())
+    if got is None:
+        return None, "the matches contradict each other: no single mapping of the codes explains all of them"
+    return dict(sorted(got.items())), None
 
 
 def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None, new_map: dict,
@@ -516,6 +563,7 @@ def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None
         if len(ks) == 1 and len(by_n.get(s, ())) == 1:
             pairs[ks[0]] = by_n[s][0]
             by_label += 1
+    labelled = dict(pairs)
     taken = set(pairs.values())
     by_key = by_key_shared = 0
     for k, s in osig.items():
@@ -531,6 +579,12 @@ def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None
     relabelled = sum(1 for k, s in osig.items() if s is not None and k in new_keys and pairs.get(k) != k)
     old_only = set(old_keys) - set(pairs)
     by_value = by_values(old_only, set(new_keys) - taken) if by_values is not None else {}      # --by-values
+    value_info = {"found": len(by_value), "pairs": {}, "mapping": None, "refused": None}
+    if by_value:
+        value_info["mapping"], value_info["refused"] = code_mapping(by_value, labelled, prefix)
+        if value_info["refused"]:
+            by_value = {}
+        value_info["pairs"] = dict(sorted(by_value.items()))
     pairs.update(by_value)
     taken |= set(by_value.values())
     old_only -= set(by_value)
@@ -568,7 +622,7 @@ def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None
     for k in old_only:
         causes[cause(k)] += 1
     return {"pairs": pairs, "by_label": by_label, "by_key": by_key, "by_key_shared": by_key_shared,
-            "by_value": len(by_value), "old_only": old_only,
+            "by_value": len(by_value), "value_info": value_info, "old_only": old_only,
             "new_only": set(new_keys) - taken, "relabelled_same_key": relabelled, "dim_map": dim_map,
             "old_only_causes": dict(sorted(causes.items())), "name_mix": mixed_names}
 
@@ -732,6 +786,7 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
     }
     if by_values:                         # only then, as below
         body["groups"]["matched_by_value"] = m["by_value"]
+        body["by_values"] = m["value_info"]        # every pair, the one code mapping, or why all were refused
     if keep_ended:                        # only then: a receipt without the flag keeps its form and its sha256
         body["ended"] = ended_info
         body["other_rows_after"], body["other_rows_after_sha256"] = rows_digest(other)
@@ -766,6 +821,9 @@ def refusals(rec: dict, table: str, a) -> list[str]:
     if rec["stored_rows"] == 0:
         why.append("the store holds no row of this table: nothing to re-key (a new table lands through the fetcher)")
     kept = bool(rec.get("ended"))          # --keep-ended: every series below stays, complete, under the ended id
+    if a.keep_ended and rec["prefix"] in H.QUARANTINE:
+        why.append(f"--keep-ended: this table is on the quarantine list ({H.QUARANTINE[rec['prefix']][:160]}): its "
+                   f"stored rows are known to be damaged and must not get a public id that no guard knows")
     if a.keep_ended and not kept:
         why.append("--keep-ended: the release carries every stored row, so there is nothing to keep as ended - run "
                    "again without the flag")
@@ -1011,6 +1069,10 @@ def print_receipt(rec: dict) -> None:
     _say(f"{rec['table']}: history stored from {rec['history']['stored_min']}, release from "
          f"{rec['history']['release_min']}; db file {rec['rows_before']:,} -> {rec['rows_after']:,} rows; "
          f"duplicates after {rec['dup_after']}")
+    bv = rec.get("by_values")
+    if bv:
+        _say(f"{rec['table']}: by value: {bv['found']:,} found, {len(bv['pairs']):,} counted (each pair is in the "
+             f"receipt)" + (f"; ALL REFUSED: {bv['refused']}" if bv["refused"] else ""))
     um = rec["matched_unmatched_rows"]
     _say(f"{rec['table']}: matched series' stored rows on dates the release lacks {um['rows']:,} inside/after its span "
          f"(in {um['pairs']:,} series) + {um['before_release_start']:,} before its first date; stored duplicates "
@@ -1337,8 +1399,8 @@ def _parser() -> argparse.ArgumentParser:
                     help="--apply: the owner's yes to matched series whose values differ, naming THIS table")
     ap.add_argument("--by-values", default=None, metavar="DB/PATH.px",
                     help="dry run and --apply: also match a stored series that labels cannot match, when all its rows "
-                         f"(at least {MIN_DISTINCT_VALUES} different values) are in exactly one free release series, "
-                         "naming THIS table")
+                         f"(at least {MIN_DATES} dates and {MIN_DISTINCT_VALUES} different values) are in exactly "
+                         "one free release series and one code mapping explains all matches, naming THIS table")
     ap.add_argument("--keep-ended", default=None, metavar="DB/PATH.px",
                     help="dry run and --apply: keep the stored series the release does not carry in full, unchanged, "
                          "under the id '<leaf>-ended.px', naming THIS table")

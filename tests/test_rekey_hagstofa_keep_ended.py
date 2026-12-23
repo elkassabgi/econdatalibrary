@@ -187,15 +187,87 @@ def _series(*values):
 
 
 def test_a_value_pair_needs_every_row_and_one_candidate_on_both_sides():
-    s = _series(1.0, 2.0, 3.0, 4.0, 5.0)
-    more = _series(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+    ten = [float(i) for i in range(1, 11)]
+    s, more = _series(*ten), _series(*ten, 11.0)
     vp = lambda old, new: T.value_pairs(set(old), set(new), old, new)  # noqa: E731
     assert vp({"o": s}, {"n": more, "x": _series(9.0, 9.0)}) == {"o": "n"}
-    assert vp({"o": s}, {"n": _series(1.0, 2.0, 3.0, 4.0, 5.1)}) == {}, "one revised value is no proof"
-    assert vp({"o": s}, {"n": _series(1.0, 2.0, 3.0, 4.0)}) == {}, "one missing row is no proof"
+    assert vp({"o": s}, {"n": _series(*ten[:-1], 10.1)}) == {}, "one revised value is no proof"
+    assert vp({"o": s}, {"n": _series(*ten[:-1])}) == {}, "one missing row is no proof"
     assert vp({"o": s}, {"n": more, "m": s}) == {}, "two release series hold the rows"
     assert vp({"o": s, "p": s}, {"n": more}) == {}, "two stored series want one release series"
-    assert vp({"o": _series(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)}, {"n": _series(*[0.0] * 9)}) == {}, "a flat series"
+    assert vp({"o": _series(*[0.0] * 12)}, {"n": _series(*[0.0] * 15)}) == {}, "a flat series"
+    assert vp({"o": _series(*ten[:-1])}, {"n": more}) == {}, "nine dates are too few"
+
+
+def _k(prefix="P.px", **codes):
+    return ":".join([prefix] + [f"{d}={c}" for d, c in codes.items()])
+
+
+def test_one_mapping_of_the_codes_must_explain_all_matches():
+    good = {_k(Kyn="0", Ein="0"): _k(Sex="Alls", Unit="Gini"), _k(Kyn="1", Ein="0"): _k(Sex="Karlar", Unit="Gini"),
+            _k(Kyn="0", Ein="1"): _k(Sex="Alls", Unit="S80")}
+    m, why = T.code_mapping(good, {}, "P.px")
+    assert why is None and m == {"Ein": {"to": "Unit", "codes": {"0": "Gini", "1": "S80"}},
+                                 "Kyn": {"to": "Sex", "codes": {"0": "Alls", "1": "Karlar"}}}
+    # men, unit 1: its true series left the release and the women's one holds the same rows
+    m, why = T.code_mapping({**good, _k(Kyn="1", Ein="1"): _k(Sex="Konur", Unit="S80")}, {}, "P.px")
+    assert m is None and "contradict" in why
+    # two old codes on one new code
+    m, why = T.code_mapping({_k(Kyn="0"): _k(Sex="Alls"), _k(Kyn="1"): _k(Sex="Alls")}, {}, "P.px")
+    assert m is None
+
+
+def test_the_matches_by_label_are_part_of_the_group():
+    value = {_k(Kyn="1", Ein="1"): _k(Kyn="Konur", Ein="S80")}
+    label = {_k(Kyn="1", Ein="0"): _k(Kyn="Karlar", Ein="Gini")}
+    assert T.code_mapping(value, label, "P.px")[0] is None, "label says 1 = Karlar, the rows say 1 = Konur"
+    same = {_k(Kyn="1", Ein="0"): _k(Kyn="1", Ein="Gini")}
+    assert T.code_mapping(value, same, "P.px")[0] is None, "a label match that keeps its code counts too"
+    assert T.code_mapping(value, {}, "P.px")[1] is None
+
+
+def test_a_dimension_name_that_both_sides_have_keeps_its_meaning():
+    crossed = {_k(Kyn="0", Ein="0"): _k(Kyn="Gini", Ein="Alls"), _k(Kyn="1", Ein="0"): _k(Kyn="Gini", Ein="Karlar")}
+    assert T.code_mapping(crossed, {}, "P.px")[0] is None
+
+
+def test_other_dimensions_give_no_match():
+    m, why = T.code_mapping({_k(Kyn="0", Ein="0"): _k(Sex="Alls")}, {}, "P.px")
+    assert m is None and "2 stored dimension(s) against 1" in why
+
+
+def test_one_contradiction_refuses_every_value_match_of_the_table(world, monkeypatch):
+    world.plant(labels=labels_doc(entry=False))
+    real = T.value_pairs
+
+    def crossed(old_only, free, stored, fresh):
+        got = real(old_only, free, stored, fresh)
+        a, b = sorted(got)[:2]
+        got[a], got[b] = got[b], got[a]
+        return got
+    monkeypatch.setattr(T, "value_pairs", crossed)
+    rc, out = world.run(Pub(new_vars()), "--table", TABLE, "--by-values", TABLE)
+    r = world.receipt()
+    assert rc == T.REFUSED and "ALL REFUSED" in out
+    assert r["groups"]["matched_by_value"] == 0 and r["groups"]["old_only"] == 6
+    assert r["by_values"]["found"] == 6 and r["by_values"]["pairs"] == {}
+
+
+def test_the_receipt_holds_every_pair_and_the_mapping(world):
+    world.plant(labels=labels_doc(entry=False))
+    world.run(Pub(new_vars()), "--table", TABLE, "--by-values", TABLE)
+    bv = world.receipt()["by_values"]
+    assert len(bv["pairs"]) == 6 and bv["pairs"][f"{PRE}:Kyn=1:Eining=0"] == f"{PRE}:Kyn=Karlar:Eining=Gini"
+    assert bv["mapping"]["Kyn"] == {"to": "Kyn", "codes": {"0": "Alls", "1": "Karlar", "2": "Konur"}}
+
+
+def test_a_quarantined_table_is_never_kept_as_ended(world, monkeypatch):
+    _lost_world(world)
+    monkeypatch.setattr(H, "QUARANTINE", {PRE: "OFFSET 9 of 9 at code -1 (test)"})
+    rc, out, r = _dry(world)
+    assert rc == T.REFUSED and "on the quarantine list" in out and "OFFSET 9 of 9" in out
+    rc, out = _apply(world, r, "--keep-ended", TABLE)
+    assert rc != T.OK and world.s3.obj[PQ_KEY] == world.before[PQ_KEY]
 
 
 def test_the_values_flag_and_the_ended_flag_work_together(world):
