@@ -61,7 +61,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import Deadline, RotationCycle, Tally, finalize, sane_since
+from ._common import SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, sane_since
 
 import sys
 # The shared value-first PxWeb time-axis resolver lives in this repo's core/ package
@@ -643,7 +643,7 @@ def update(unit, since) -> Result:
     # group(s)", 71 left; 09-19: after 102, 44 left) would read ok and wait its cadence - hidden
     # until now only because two
     # mis-flagged tables kept the source partial (review AR-125; NUMBERS budget-stop survey).
-    cycle = RotationCycle(out_dir, _groups)
+    cycle = RotationCycle(out_dir, _groups, sweep_days=SWEEP_DAYS)
 
     for _gi, grp in enumerate(_groups, 1):
         path = _group_path(out_dir, grp)

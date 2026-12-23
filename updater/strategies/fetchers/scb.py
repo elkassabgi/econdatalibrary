@@ -69,7 +69,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (Deadline, RotationCycle, Tally, _max_by_key, finalize, load_rotation,
+from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, _max_by_key, finalize, load_rotation,
                       rotate_after, save_rotation)
 
 import sys
@@ -630,7 +630,7 @@ def update(unit, since) -> Result:
         order = [tbl_subj] + [s for s in order if s != tbl_subj]
     else:
         tbl_subj, tbl_after = "", ""
-    cycle = RotationCycle(out_dir, units)
+    cycle = RotationCycle(out_dir, units, sweep_days=SWEEP_DAYS)
     prev_subj = subj_bookmark          # the subject bookmark to restore if a subject is cut part-way
     stopped = False
 

@@ -62,7 +62,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (Deadline, RotationCycle, Tally, finalize, load_rotation, rotate_after,
+from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, load_rotation, rotate_after,
                       sane_since, save_rotation)
 
 import sys
@@ -435,7 +435,7 @@ def update(unit, since) -> Result:
     # `ok` = EVERY group visited since the last ok (RotationCycle, R303). Measured: the 2026-09-18
     # run stopped after 11 of 17 groups ("6 of 17 group(s) deferred") and reported ok, so those 6
     # waited the monthly cadence (25.2 days) for their turn.
-    cycle = RotationCycle(out_dir, groups)
+    cycle = RotationCycle(out_dir, groups, sweep_days=SWEEP_DAYS)
 
     for fname in groups:
         if cycle.done(fname):

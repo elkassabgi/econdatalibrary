@@ -66,8 +66,8 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, retry_after_seconds,
-                      rotate_after, sane_since, save_rotation)
+from ._common import (SWEEP_DAYS, Deadline, Tally, finalize, load_rotation, rest_left,
+                      retry_after_seconds, rotate_after, sane_since, save_rotation)
 
 import sys
 # The shared value-first PxWeb time-axis resolver lives in this repo's core/ package
@@ -614,6 +614,8 @@ def _load_cycle(out_dir) -> dict:
 # on every pass (the source stays partial and names it), but it no longer holds the cycle open.
 # Without it, one subject that breaks for good was never visited, the cycle never closed, and every
 # other subject was skipped for ever (review R1111; the shared RotationCycle has the same rule).
+# After such a close the other subjects REST for SWEEP_DAYS: a partial source is due on every run, and a
+# table that is gone for good must not cost a full sweep each time (RotationCycle, "THE REST").
 QUARANTINE_AFTER = 2
 
 
@@ -688,6 +690,10 @@ def update(unit, since) -> Result:
     # the cycle - about 5 runs, ~2.5 days. That pass is `ok`, last_success moves, and the next
     # cycle starts 25.2 days later. Worst subject age: ~28 days, not ~125.
     cycle = _load_cycle(out_dir)
+    resting = rest_left(cycle.get("resting_since"), SWEEP_DAYS)
+    if cycle.get("resting_since") and not resting:
+        print(f"[{SOURCE}] the rest is over, every subject is owed again", flush=True)
+        cycle = {k: v for k, v in cycle.items() if k not in ("resting_since", "visited")}
     visited = set(cycle.get("visited") or []) & set(subjects)
     fl = cycle.get("failing")
     failing = ({s: n for s, n in fl.items() if s in set(subjects) and isinstance(n, int)}
@@ -834,13 +840,19 @@ def update(unit, since) -> Result:
         # - EXCEPT a quarantined subject, which would otherwise freeze the rest for good (R1111).
         # A non-quarantined subject that failed now is unvisited, so it holds the cycle open.
         done = {"completed_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        after = set()
         if quarantined:
+            after = set(subjects) - quarantined
+            # a rest that already runs keeps its first dates, or it would never end
+            done = ({k: cycle[k] for k in ("completed_utc", "resting_since") if k in cycle} if resting
+                    else {**done, "resting_since": done["completed_utc"]})
             done["closed_over_quarantined"] = sorted(quarantined)
             print(f"[{SOURCE}] cycle closed over {len(quarantined)} subject(s) that failed "
                   f"{QUARANTINE_AFTER}+ passes in a row: {sorted(quarantined)[:5]} - still attempted "
-                  f"every pass and keeping the source partial; every other subject is refreshed again",
+                  f"every pass and keeping the source partial; every other subject is refreshed after "
+                  f"{SWEEP_DAYS:g} days from {done.get('resting_since')}",
                   flush=True)
-        _save_cycle(out_dir, set(), done, failing)
+        _save_cycle(out_dir, after, done, failing)
 
     last_obs = global_max.isoformat() if global_max else (since or None)
     # Sub-units == tables; contract floor is (#subunits - 1). Active-but-quiet tables are

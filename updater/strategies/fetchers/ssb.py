@@ -66,7 +66,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (Deadline, RotationCycle, Tally, finalize, load_rotation, parse_retry_after_s,
+from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, load_rotation, parse_retry_after_s,
                       retry_after_seconds, rotate_after, save_rotation)
 
 import sys
@@ -811,7 +811,7 @@ def update(unit, since) -> Result:
     # and had never succeeded - in the daily gate's failure list permanently ("979 sub-unit(s)
     # attempted, none failed; 168 deferred", 2026-09-19). Now only groups not yet worked THIS
     # CYCLE are owed, and the pass that completes the cycle reads ok.
-    cycle = RotationCycle(out_dir, pfiles)
+    cycle = RotationCycle(out_dir, pfiles, sweep_days=SWEEP_DAYS)
     cut_group = None               # a group the budget stopped part-way: owed, and booked per table
 
     def _on_request_failure(e, tid, where, fn):

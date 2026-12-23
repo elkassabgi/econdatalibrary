@@ -121,10 +121,21 @@ def test_one_subject_failing_on_every_pass_does_not_freeze_the_others(monkeypatc
         res = sf.update(None, None)
         asked.append(sorted(_subjects(visited)))
         assert res.status == "partial" and "kbar" in (res.error or ""), "the failure stays loud"
-    assert asked == [["aaa", "kbar", "ton"], ["kbar"], ["aaa", "kbar", "ton"], ["aaa", "kbar", "ton"]], asked
+    assert asked == [["aaa", "kbar", "ton"], ["kbar"], ["kbar"], ["kbar"]], asked
     assert "cycle closed over 1 subject(s)" in capsys.readouterr().out
     cyc = json.load(open(os.path.join(str(tmp_path), sf.CYCLE_FILE), encoding="utf-8"))
     assert cyc["closed_over_quarantined"] == ["kbar"] and cyc["failing"]["kbar"] >= sf.QUARANTINE_AFTER
+    # a known fault does not cost a sweep on every run; after SWEEP_DAYS every subject is asked again
+    first = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for since, want in ((first, {"kbar"}), ("2020-01-01T00:00:00Z", set(SUBJECTS))):
+        assert cyc["resting_since"], cyc
+        with open(os.path.join(str(tmp_path), sf.CYCLE_FILE), "w", encoding="utf-8") as f:
+            json.dump({**cyc, "resting_since": since}, f)
+        visited = _wire(monkeypatch, tmp_path, allow=99, flaky={"kbar/11a.px"})
+        sf.update(None, None)
+        assert _subjects(visited) == want, since
+        cyc = json.load(open(os.path.join(str(tmp_path), sf.CYCLE_FILE), encoding="utf-8"))
+        assert since == "2020-01-01T00:00:00Z" or cyc["resting_since"] == first, "the rest keeps its first date"
 
 
 def test_a_quarantined_subject_that_recovers_leaves_quarantine(monkeypatch, tmp_path):

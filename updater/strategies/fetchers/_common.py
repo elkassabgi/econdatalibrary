@@ -846,6 +846,24 @@ def rotate_after(items: list, bookmark: str, key=None) -> list:
     return items
 
 
+SWEEP_DAYS = 25.2
+"""How long a source that owes only known failures leaves its other units alone: the monthly clock of
+base.cadence_due (28 days x 0.9). See RotationCycle, "THE REST"."""
+
+
+def rest_left(since, sweep_days) -> bool:
+    """Did the rest that began at `since` (ISO, UTC) not end yet? No `since`, a text that is not a date, a date in
+    the future and no `sweep_days` all mean no: then every unit is asked."""
+    if not since or not sweep_days:
+        return False
+    try:
+        at = _dt.datetime.fromisoformat(str(since).replace("Z", "+00:00"))
+        age = (_dt.datetime.now(_dt.timezone.utc) - at).total_seconds()
+    except (ValueError, TypeError):
+        return False
+    return 0 <= age < sweep_days * 86400
+
+
 class RotationCycle:
     """`ok` must mean "every sub-unit was visited since the last ok" - never "the budget stopped
     this pass somewhere" (R303; statfin R1096, 2026-09-23).
@@ -862,6 +880,17 @@ class RotationCycle:
       - a unit that has NEVER succeeded takes the PARTIAL_RETRY_DAYS path: one pass per ~6.5 days
         (hagstofa ran 09-11 and 09-18, stat_slovenia 09-12 and 09-19). Its FIRST cycle therefore
         takes ~6.5 days per pass; after that first ok it is on the fast branch above.
+
+    THE REST (`sweep_days`, 2026-12-23). A source that is partial is due on every run. When a table that we hold
+    is gone at the publisher, its unit fails on every pass, is quarantined, and the cycle closes over it. Without
+    a rest a full sweep then started on every run, to find the same missing table again. With `sweep_days`, a close
+    over quarantined units leaves the other units visited for that many days: only the owed units are asked. After
+    that every unit is owed again. A source that recovers reads `ok` and waits its cadence, so a unit is at most
+    `sweep_days` + the cadence old (50.4 days for a monthly source; its data clock is 84 days).
+
+    A FETCHER THAT MERGES ONCE, AT ITS END, must not record a unit before its rows are stored. It calls step(unit,
+    tally) before each unit, step(None, tally) after the loop, and settle(tally) after finalize. If the merge or
+    finalize raises, nothing is saved and every unit of the pass stays owed.
 
     A UNIT IS VISITED ONLY WHEN ITS WORK FINISHED WITHOUT FAILURE (review R1103, P2): marked at the
     start, a group whose tables all failed transiently counted as done, the source's next pass closed the
@@ -894,8 +923,10 @@ class RotationCycle:
     # Not 1: a single transient failure must not reset a cycle one clean retry would close (AR-119).
     QUARANTINE_AFTER = 2
 
-    def __init__(self, out_dir, units):
+    def __init__(self, out_dir, units, sweep_days=None):
         from ... import blob as _blob
+        self.sweep_days = sweep_days
+        self._open = None                                    # (unit, failures before it), see step()
         self._blob, self.out_dir, self.units = _blob, out_dir, list(units)
         self.path = os.path.join(out_dir, self.FILE)
         prev = {}
@@ -905,6 +936,12 @@ class RotationCycle:
         except Exception:                                    # noqa: BLE001
             prev = {}
         self._prev = prev if isinstance(prev, dict) else {}
+        self.resting = rest_left(self._prev.get("resting_since"), sweep_days)
+        if self._prev.pop("resting_since", None) and not self.resting:
+            print(f"[rotation-cycle] {self.path}: the rest is over, every unit is owed again", flush=True)
+            self._prev["visited"] = []
+        elif self.resting:
+            self._prev["resting_since"] = prev["resting_since"]
         got = self._prev.get("visited")
         self.visited = (set(got) if isinstance(got, list) else set()) & set(self.units)
         fl = self._prev.get("failing")
@@ -928,12 +965,27 @@ class RotationCycle:
         # already visited, that pass would have closed the cycle - close it now, or a unit that raises
         # on every pass keeps the rest skipped for ever even after quarantine.
         q = self.quarantined()
-        if q and self.visited and not (set(self.unvisited()) - q):
+        if q and self.visited and not self.resting and not (set(self.unvisited()) - q):
             print(f"[rotation-cycle] closing the cycle the last pass could not close: every unit but "
                   f"{sorted(q)[:5]} (quarantined) was visited", flush=True)
-            self.visited = set()
-            self._save(set(), completed_utc=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                       closed_over_quarantined=sorted(q))
+            self._close(q)
+        # Units that this pass will not ask: it does not cover the source, so "everything came back
+        # empty" says nothing about the publisher (see floor()).
+        self.resumed = bool(self.visited)
+
+    def _close(self, q) -> None:
+        """Reset the cycle. Over quarantined units, and with `sweep_days`, begin the rest instead."""
+        now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rest = bool(q and self.sweep_days)
+        self.visited = set(self.units) - q if rest else set()
+        self.resting = rest
+        self._save(self.visited, completed_utc=now, closed_over_quarantined=sorted(q) or None,
+                   resting_since=now if rest else None)
+
+    def floor(self, tally, default: int = 10) -> int:
+        """finalize's empty_window_floor. A pass that asks only what is left can find every one of its units
+        missing on a day when the publisher is healthy, so it never trips the all-empty stop."""
+        return tally.attempted + 1 if self.resumed else default
 
     def begin(self, unit) -> None:
         """Mark `unit` in flight before its work starts (see __init__ for why)."""
@@ -951,8 +1003,9 @@ class RotationCycle:
     def _save(self, visited, **extra):
         d = {k: v for k, v in self._prev.items() if k not in ("visited", "failing", "in_flight")}
         d.update(extra)
-        if d.get("closed_over_quarantined") is None:
-            d.pop("closed_over_quarantined", None)       # a clean close clears it (AR-127 P4)
+        for k in ("closed_over_quarantined", "resting_since"):
+            if d.get(k) is None:
+                d.pop(k, None)                           # a clean close clears it (AR-127 P4)
         d["visited"] = sorted(visited)
         d["failing"] = dict(sorted(self.failing.items()))
         d["in_flight"] = self.in_flight
@@ -982,16 +1035,31 @@ class RotationCycle:
         its run of consecutive failures grows (see QUARANTINE_AFTER)."""
         if unit == self.in_flight:
             self.in_flight = None
+        self._mark(unit, failed)
+        self._save(self.visited)
+
+    def _mark(self, unit, failed) -> None:
         if failed:
             self.visited.discard(unit)
             if unit not in self._failed_now:                 # one count per pass
                 self._failed_now.add(unit)
                 self.failing[unit] = self.failing.get(unit, 0) + 1
+        else:
+            self.failing.pop(unit, None)
+            self.visited.add(unit)
+
+    def step(self, unit, tally) -> None:
+        """For a fetcher that merges once, at its end: the work on `unit` starts, and the unit before it is
+        finished. step(None, tally) finishes the last one. Nothing is saved before settle()."""
+        if self._open is not None:
+            u, before = self._open
+            self._mark(u, self.failures(tally) > before)
+        self._open = None if unit is None else (unit, self.failures(tally))
+
+    def settle(self, tally) -> None:
+        """The one save of such a fetcher, after its merge and its finalize."""
+        if not self.close_if_complete(tally):
             self._save(self.visited)
-            return
-        self.failing.pop(unit, None)
-        self.visited.add(unit)
-        self._save(self.visited)
 
     def forget(self, units) -> None:
         """Un-visit `units` whose work turned out to be void - a wholesale outage judged only after the
@@ -1012,8 +1080,9 @@ class RotationCycle:
         group) then booked deferrals on the pass that completed the cycle, so it never read ok."""
         return unit in self.visited
 
-    def defer_unvisited(self, tally, label=str) -> int:
-        owed = self.unvisited()
+    def defer_unvisited(self, tally, label=str, skip_failed: bool = False) -> int:
+        """`skip_failed`: leave out the units that failed in this pass. They were reached."""
+        owed = [u for u in self.unvisited() if not (skip_failed and u in self._failed_now)]
         for u in owed:
             tally.deferred_unit(label(u))
         return len(owed)
@@ -1032,14 +1101,17 @@ class RotationCycle:
             return False                     # includes every non-quarantined unit that failed now
         if (tally.transient or tally.structural) and not self._failed_now:
             return False                                     # a failure no unit owned: do not guess
-        extra = {"completed_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                 "closed_over_quarantined": sorted(q) or None}
+        if q and self.resting:
+            # Only the owed units were asked. The rest keeps its first date, or it would never end.
+            self._save(self.visited, closed_over_quarantined=sorted(q))
+            return True
         if q:
+            after = f"after {self.sweep_days:g} days" if self.sweep_days else "again"
             print(f"[rotation-cycle] cycle closed over {len(q)} unit(s) that failed "
                   f"{self.QUARANTINE_AFTER}+ passes in a row: {sorted(q)[:5]} - they are still attempted "
-                  f"every pass and keep the source partial or red; every other unit is refreshed again",
+                  f"every pass and keep the source partial or red; every other unit is refreshed {after}",
                   flush=True)
-        self._save(set(), **extra)
+        self._close(q)
         return True
 
 
