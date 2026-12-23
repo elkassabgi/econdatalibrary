@@ -2524,23 +2524,14 @@ sources:
     storage_layout:
     - 'single parquet data/clean_full/gti/gti.parquet; schema series_key, obs_date, value.'
 - source_id: ppi
-  upstream_verified:
-    latest_obs: '2022-12-31'
-    checked: '2026-07-29'
-    method: >-
-      Downloaded IEP's own PPI-Public-Release-Data-2023.xlsx on 2026-07-29 (1,066,392
-      bytes) and read its sheet list: Overview, 2022, 2021, ... 2010. The newest year
-      IEP publishes is 2022 and our newest observation is 2022-12-31, so we hold the
-      complete public release. The edition is named for its publication year, not its
-      data year, which is why "2023" in the filename sits above a 2022 data tail.
-      CAVEAT worth re-probing at expiry: the fetcher's URL is HARDCODED to this one
-      file, so a future IEP edition would not be discovered — this declaration is the
-      reminder to look, not a claim that looking is unnecessary.
+  # No upstream_verified claim. The claim of 2026-07-29 ("the newest year IEP publishes is 2022, so we hold the
+  # complete public release") became false on 2026-09-22, when IEP published the 2026 edition (years 2009-2024) at
+  # a new URL that the fixed URL could not show. Read 2026-12-23: 3,800,168 bytes, 163 countries, 36 indicators.
   live: true
   scripts:
   - updater/strategies/fetchers/ppi.py
   strategy: overwrite_if_changed
-  strategy_reason: Tiny annual full table; per-year-sheet IEP xlsx re-published each edition; overwrite atomically gated on the xlsx vintage.
+  strategy_reason: Tiny full table; IEP xlsx re-published each edition with a re-estimated history; overwrite atomically gated on the xlsx vintage.
   cadence: annual
   refresh_cost: fast
   out_dir: ppi
@@ -2548,13 +2539,13 @@ sources:
   license: CC-BY-NC-SA-4.0
   attribution: Institute for Economics & Peace (IEP), Positive Peace Index
   adapter:
-    vintage_signal: HEAD ETag/Last-Modified of the IEP PPI public-release xlsx (URLS[0]).
+    vintage_signal: HEAD ETag/Last-Modified of the newest PPI edition in IEP's own upload list (_iep.newest_release).
     since_param: n/a
-    out_paths_note: single file data/clean_full/ppi/ppi.parquet (series_key PPI:<indicator>:<country_name>, no ISO3 in source; ~75.3k obs, 33 indicators x 163 countries x 2009-2022).
-    rate_note: No key; UA header set; URL(s) tried in order, first parsing >0 rows wins.
+    out_paths_note: single file data/clean_full/ppi/ppi.parquet (series_key PPI:<indicator>:<country_name>; 2026 edition = 33 published indicators x 163 countries x 2009-2024 = 86,064 obs, the whole history re-estimated).
+    rate_note: No key; UA header set; one GET of the upload list, then one file. No fallback to an older edition (its values would replace the newer ones).
     key_env: none
     confidence: high
-    open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). Each edition ships a new versioned URL; prepend it to URLS when it appears.'
+    open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). A new edition is found in the upload list; an edition with other names refuses until ppi.py maps them.'
   matrix:
     refresh_mechanism:
     - overwrite-single-file

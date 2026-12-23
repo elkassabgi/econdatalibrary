@@ -14,6 +14,7 @@ the giants).
 """
 from __future__ import annotations
 import os
+import re
 
 import pyarrow as pa
 import requests
@@ -43,6 +44,35 @@ def probe_vintage(urls):
         if v:
             return v
     return None
+
+
+MEDIA_LIST = ("https://www.economicsandpeace.org/wp-json/wp/v2/media?search=Public+Release&per_page=50"
+              "&orderby=date&_fields=date,source_url")
+_UPLOADS = "https://www.economicsandpeace.org/wp-content/uploads/"
+
+
+def newest_release(pattern: str, pinned: str) -> str:
+    """The URL of the newest edition: from IEP's own list of uploads, or `pinned` when the list cannot be read or
+    has nothing newer. Every IEP edition has a new URL, so a fixed URL never shows a release (ppi and etr stayed on
+    their 2023 and 2024 editions that way until 2026-12).
+
+    pattern: a regex for the FILE NAME whose group 1 is the edition year. The answer is never an older edition than
+    `pinned`, and never a URL outside IEP's upload folder. Of two files of one edition, the later upload."""
+    pin_year = int(re.fullmatch(pattern, pinned.rsplit("/", 1)[1]).group(1))
+    try:
+        r = requests.get(MEDIA_LIST, headers=UA, timeout=60)
+        items = r.json() if r.status_code == 200 else []
+    except (requests.RequestException, ValueError):
+        items = []
+    found = []
+    for x in items if isinstance(items, list) else []:
+        url = x.get("source_url") if isinstance(x, dict) else None
+        if not isinstance(url, str) or not url.startswith(_UPLOADS):
+            continue
+        m = re.fullmatch(pattern, url.rsplit("/", 1)[1])
+        if m and int(m.group(1)) >= pin_year:
+            found.append((int(m.group(1)), str(x.get("date") or ""), url))
+    return max(found)[2] if found else pinned
 
 
 def _series_maxes(tbl):
@@ -88,7 +118,7 @@ def run_update(source: str, urls, parse_fn) -> Result:
             k, d, v = parse_fn(r.content)
         except Exception as e:  # noqa: BLE001
             # 200 with a body we couldn't parse -> schema break
-            tally.structural_unit(f"{url[-58:]}: unparseable body — {type(e).__name__}")
+            tally.structural_unit(f"{url[-58:]}: unparseable body — {type(e).__name__}: {str(e)[:300]}")
             continue
         if v:
             keys, dates, vals = k, d, v
