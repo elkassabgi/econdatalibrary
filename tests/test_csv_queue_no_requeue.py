@@ -27,7 +27,8 @@ def two_phase(rig, monkeypatch):  # noqa: F811
     derives every id it is given except `rig.fail`. Both go through run_once's real call sites."""
     real = derive.derive_and_put
     calls = []
-    monkeypatch.setattr(orchestrate, "_map_changed", lambda s, changed, merge_measured: ([f"{s}:{k}" for k in changed], []))
+    monkeypatch.setattr(orchestrate, "_map_changed",
+                        lambda s, changed, merge_measured: ([f"{s}:{k}" for k in changed], []))
 
     def run(queued, fresh, reach, cap=None):
         rig.seed(SRC, queued, when=OLD)
@@ -57,7 +58,7 @@ def test_a_drained_id_is_not_queued_again(rig, two_phase, capsys):  # noqa: F811
         in capsys.readouterr().out
 
 
-def test_an_id_past_the_cap_or_refailed_stays_queued_with_its_age(rig, two_phase):  # noqa: F811
+def test_an_id_past_the_cap_or_refailed_stays_queued_with_its_age(rig, two_phase, capsys):  # noqa: F811
     ids = _ids(10)
     rig.fail = {ids[6]}
     two_phase(queued=ids[6:], fresh=ids, reach=4, cap=2)                # the drain takes 6 (fails) and 7 (derived)
@@ -65,6 +66,7 @@ def test_an_id_past_the_cap_or_refailed_stays_queued_with_its_age(rig, two_phase
     assert set(q) == set(ids[4:]) - {ids[7]}
     assert {s: q[s]["enqueued_utc"] == OLD for s in q} == {s: s in ids[6:] for s in q}, \
         "an id queued before keeps its first booking; a new one is stamped now"
+    assert "1 of 6 budget-deferred id(s) were derived" in capsys.readouterr().out, "cleared, not attempted"
 
 
 def test_with_no_deferral_nothing_changes(rig, two_phase, capsys):  # noqa: F811
