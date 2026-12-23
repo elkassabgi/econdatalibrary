@@ -141,6 +141,14 @@ HEAD_FLOWS = tuple(sorted(set(CATALOGUED_KEYS) - CEASED_FLOWS))
 #      never RETURNS is unbounded by construction — the run budget cannot see it.
 BUDGET_MIN = float(os.environ.get("AQUEDUCT_ABS_BUDGET_MIN", "35"))
 
+# A PUBLISHER THAT ANSWERS NOTHING IS NOT ASKED 1,222 TIMES (2026-12-23). The ABS took its services offline
+# until 2027-01-04 (its own notice; the API answers 503). Each fetch then spends its whole retry budget, about
+# 50 s: daily run 51341499501 made 45 fetches, 45 failed, and the pass took 2,415 s of the run's 290 minutes,
+# every day of the outage. So when the FIRST `OUTAGE_AFTER` fetches of a pass all fail, the pass stops asking.
+# One answered fetch switches this off for the pass. The status is not changed: the failures are still
+# transient sub-units and the flows not asked are deferred, so the pass is `partial` and stays in the gate.
+OUTAGE_AFTER = 8
+
 
 def _flow_max_obs(path: str):
     """Max obs_date already on disk for a flow's parquet (a datetime.date) or None."""
@@ -235,6 +243,7 @@ def update(unit, since) -> Result:
     changed: dict[str, str | None] | None = {}
     dl = Deadline(minutes=BUDGET_MIN)
     deferred = 0
+    answered = unanswered = 0               # fetches of this pass (OUTAGE_AFTER)
 
     # ROTATE THE STARTING POINT, OR THE BUDGET STARVES THE TAIL FOREVER.
     # blob.list_parquets returns SORTED names, so a fixed budget over a fixed order works
@@ -281,10 +290,12 @@ def update(unit, since) -> Result:
         # (budget 35 min)"). The unit vintage is still NOT advanced and the remainder drains
         # on the next tick, so nothing is silently skipped. Without this a single source can
         # consume the whole 300-minute job and every runner byte.
-        if dl.spent():
+        outage = answered == 0 and unanswered >= OUTAGE_AFTER
+        if outage or dl.spent():
             if fn in owed_this_cycle:          # attempted earlier this cycle: not owed
                 deferred += 1
-                tally.deferred_unit(f"{flow} deferred (budget {BUDGET_MIN:.0f} min)")
+                why = "the publisher answers nothing" if outage else f"budget {BUDGET_MIN:.0f} min"
+                tally.deferred_unit(f"{flow} deferred ({why})")
             total += before
             continue
         if not in_head:
@@ -315,7 +326,9 @@ def update(unit, since) -> Result:
         # --- fetch ONLY the date-tail (one sub-unit per flow), reusing collect() ---
         try:
             keys, dates, vals = ing.collect(sess, flow, "all", params=params)
+            answered += 1
         except Exception as exc:  # noqa: BLE001
+            unanswered += 1
             # collect() exhausts its 5x retry budget on the ABS mid-body drops / 5xx /
             # timeouts and re-raises (requests.* or urllib3 ProtocolError). Leave this
             # flow's existing data untouched, record transient, keep going. -> 'partial'.
@@ -443,7 +456,9 @@ def update(unit, since) -> Result:
                   f"point (check the budget, not the rotation)") if head_ran else
                  "NO flow was attempted at all — the bookmark is unchanged, so the source's next "
                  "pass retries this same point (check the budget, not the rotation)")
-        print(f"[abs] BUDGET {BUDGET_MIN:.0f} min spent after {dl.elapsed_min():.1f} min — "
+        stop = (f"NO ANSWER from the ABS to the first {unanswered} fetches, stopped"
+                if answered == 0 and unanswered >= OUTAGE_AFTER else f"BUDGET {BUDGET_MIN:.0f} min spent")
+        print(f"[abs] {stop} after {dl.elapsed_min():.1f} min — "
               f"{deferred}/{len(pfiles)} flow(s) still owed this cycle; {where} "
               f"(run reports partial, vintage not advanced)", flush=True)
     # The head's cost, every pass, so a real run log measures it on the runner (the probe that set
