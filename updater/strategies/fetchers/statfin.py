@@ -549,18 +549,18 @@ def _query_table(sess, path, since_date):
 
     Returns (rows, outcome) where outcome is one of:
       'data'        rows parsed (>=0) from a real 200 json-stat2 body
-      'empty'       table legitimately empty/current (no meta, no time var, 400/404,
-                    or a tiny non-time cube)
+      'empty'       table legitimately empty/current (no time var, or a tiny non-time cube)
+      'missing'     no metadata: 400/404, or a body without variables
+      'refused'     400/403/404 for the query, though the metadata lists the periods
+                    (the caller decides on both by what we hold of the table)
       'structural'  a 200 with a real json-stat2 envelope but 0 parseable rows on a
                     table that previously HAD data (since_date is not None)
     Raises TransientError on timeout/5xx/429/network (caller -> partial)."""
     meta = _get_meta(sess, path)
     time.sleep(RATE)
-    if not meta or not isinstance(meta, dict):
-        return [], "empty"
-    variables = meta.get("variables", [])
+    variables = meta.get("variables", []) if isinstance(meta, dict) else []
     if not variables:
-        return [], "empty"
+        return [], "missing"
 
     body, time_present = _build_query(variables, since_date)
     if not time_present:
@@ -572,8 +572,7 @@ def _query_table(sess, path, since_date):
     resp = _post_data(sess, path, body)
     time.sleep(RATE)
     if resp is None or resp is _NO_DATA:
-        # 400/403/404 on the restricted selection -> nothing for this tail.
-        return [], "empty"
+        return [], "refused"
 
     meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
     rows = parse_jsonstat2(resp, path, meta_time_code)
@@ -764,6 +763,11 @@ def update(unit, since) -> Result:
                 continue
             if outcome == "empty":
                 tally.empty_unit()
+                continue
+            if outcome in ("missing", "refused"):
+                tally.missing_unit(SOURCE, tpath, "HTTP 400 or 404, or metadata without variables"
+                                   if outcome == "missing" else "query refused (HTTP 400, 403 or 404)",
+                                   held=pref in frontier)
                 continue
 
             # outcome == 'data': rows parsed from a real 200 body (data flowed). All parsed

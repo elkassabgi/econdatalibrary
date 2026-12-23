@@ -243,3 +243,15 @@ def test_stat_slovenia(here, monkeypatch):
     monkeypatch.setattr(m, "_get_meta", lambda sess, tid: {"title": "t", **META} if "02S" in tid else None)
     monkeypatch.setattr(m, "_post_query", lambda sess, tid, body: None)
     _names(m.update(UNIT, None), *ids)
+
+
+def test_statfin(here, monkeypatch):
+    from updater.strategies.fetchers import statfin as m
+    d = here(m)
+    paths = ["aaa/11a.px", "aaa/11b.px", "aaa/11c.px"]
+    _store(d / "aaa.parquet", [p.replace("/", ":") + ":C=x" for p in paths[:2]])
+    monkeypatch.setattr(m, "_session", lambda: None)
+    monkeypatch.setattr(m, "_crawl_catalog", lambda sess: [{"path": p} for p in paths])
+    monkeypatch.setattr(m, "_get_meta", lambda sess, path: META if "11b" in path else None)
+    monkeypatch.setattr(m, "_post_data", lambda sess, path, body: m._NO_DATA)
+    _names(m.update(UNIT, None), *paths)
