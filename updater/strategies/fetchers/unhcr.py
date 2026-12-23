@@ -82,15 +82,32 @@ def _stored_max_year(path) -> int | None:
     return min(md.year, dt.date.today().year)
 
 
-def _fetch_endpoint_year(sess, endpoint, year, keys, dates, vals) -> int:
-    """Paginate one endpoint+year; append rows; return count. Transient errors propagate."""
+def _held_endpoint_years(path) -> set:
+    """{(endpoint, year)} of the stored rows. The key is `endpoint:field:coo:coa`."""
+    out = set()
+    if blob.exists(path):
+        for b in blob.iter_batches(path, columns=["series_key", "obs_date"]):
+            t = pa.table({"k": b.column(0), "y": pc.year(b.column(1))})
+            for y in pc.unique(t.column("y")).to_pylist():
+                ks = pc.unique(t.filter(pc.equal(t.column("y"), y)).column("k")).to_pylist() if y is not None else []
+                out |= {(k.split(":")[0], y) for k in ks if k}
+    return out
+
+
+def _fetch_endpoint_year(sess, endpoint, year, keys, dates, vals) -> int | None:
+    """Paginate one endpoint+year; append rows; return the count, or None when the first page is a bad status.
+    Transient errors propagate, and a list of pages that breaks off is one of them."""
     added = 0
     page = 1
     while True:
         url = (f"{BASE}/{endpoint}/?limit={PAGE}&page={page}"
                f"&coo_all=true&coa_all=true&year={year}")
         data = _get_json(sess, url)
-        if not data or not data.get("items"):
+        if data is None:
+            if page > 1:
+                raise TransientError(f"page {page} did not come")
+            return None
+        if not data.get("items"):
             break
         for it in data["items"]:
             try:
@@ -146,6 +163,7 @@ def update(unit, since) -> Result:
     years = list(range(start_year, this_year + 1))
 
     tally = Tally()
+    held = None
     keys, dates, vals = [], [], []
 
     # BOUND BELOW THE ORCHESTRATOR'S 45-MINUTE CAP, AND ROTATE.
@@ -178,14 +196,17 @@ def update(unit, since) -> Result:
         last_task = f"{endpoint}:{yr}"
         try:
             n = _fetch_endpoint_year(sess, endpoint, yr, keys, dates, vals)
-        except TransientError:
-            tally.transient_unit()
+        except TransientError as e:
+            tally.transient_unit(f"{endpoint} {yr}: {str(e)[:120]}")
             time.sleep(RATE)
             continue
-        if n > 0:
+        if n:
             tally.added_unit(n)
         else:
-            tally.empty_unit()
+            if held is None:
+                held = _held_endpoint_years(path)
+            tally.missing_unit(SOURCE, f"{endpoint} {yr}", "HTTP 400 or 404" if n is None else "an answer without rows",
+                               held=(endpoint, yr) in held)
         time.sleep(RATE)
 
     if last_task:

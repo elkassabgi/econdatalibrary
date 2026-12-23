@@ -309,3 +309,20 @@ def test_worldbank_wdi(here, monkeypatch):
     assert [x.split(":")[0] for x in t.transient_ids] == ["GONE", "GOOD"], t.transient_ids
     assert t.missing == 1 and t.empty == 2, "NEW is not stored; QUIET has a data part without rows"
     assert keys == ["WDI:GOOD:FRA"], "the page that came is kept"
+
+
+@pytest.mark.parametrize("fault,says", [(None, "HTTP 400 or 404"), ({"items": []}, "without rows")])
+def test_unhcr(here, monkeypatch, fault, says):
+    from updater.strategies.fetchers import unhcr as m
+    d = here(m)
+    year = dt.date.today().year
+    monkeypatch.setattr(m, "ENDPOINTS", ("population", "idmc"))
+    monkeypatch.setattr(m, "LOOKBACK_YEARS", 0)
+    _store(d / m.PARQUET, ["population:refugees:FRA:DEU"], [dt.date(year - 1, 12, 31)])
+    good = {"items": [{"year": year, "coo_iso": "FRA", "coa_iso": "DEU", "refugees": 5}], "maxPages": 1}
+    monkeypatch.setattr(m, "_get_json", lambda sess, url: (
+        good if "population" in url and f"year={year}" in url else fault))
+    res = m.update(UNIT, None)
+    assert res.status == "partial" and f"population {year - 1}: " in res.error and says in res.error
+    assert "idmc" not in res.error, "nothing of idmc is stored"
+    assert pq.read_metadata(d / m.PARQUET).num_rows == 2
