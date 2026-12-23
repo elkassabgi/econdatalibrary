@@ -51,10 +51,6 @@ class Store:
             f.write(self.o[key]["b"])
         return hashlib.md5(self.o[key]["b"]).hexdigest()
 
-    def delete(self, key):
-        self.log.append(("delete", key))
-        del self.o[key]
-
     def copy_if(self, key, dst, if_match):
         assert self.o[key]["etag"] == if_match.strip('"')
         self.log.append(("copy", dst))
@@ -628,7 +624,12 @@ def test_a_round_publishes_and_lists_a_new_table_without_a_hand(rnd):
     s = rnd.status()
     assert s["new"] == {"published": 1, "refused": {}, "waiting": 0} and s["round_done"] == "2026-12-23T10:00:00+00:00"
     assert (rnd.work / "cbs_nl" / "catalogue_owed.txt").read_text().split() == ["cbs_nl:NEW1"]
-    assert s["catalogue_owed"] == 1, "the public catalogue is a step of its own, and it is reported"
+    assert s["catalogue_owed"] == 1 and s["not_in_search"] == ["cbs_nl:NEW1"], "the public search is not written; it is said"
+    rnd.crawl_ended("2026-12-24T10:00:00+00:00", NEW1="A new table of CBS")
+    assert rnd.round() == 0 and rnd.status()["not_in_search"] == ["cbs_nl:NEW1"], "said until somebody sends the row"
+    (rnd.work / "cbs_nl" / "catalogue_owed.txt").write_text("")
+    rnd.crawl_ended("2026-12-25T10:00:00+00:00", NEW1="A new table of CBS")
+    assert rnd.round() == 0 and rnd.status()["not_in_search"] == []
 
 
 def test_a_new_table_that_is_bad_or_without_a_title_is_not_public(rnd):
@@ -688,25 +689,20 @@ def test_a_round_does_nothing_without_the_ENABLED_file(rnd):
     assert rnd.round() == 0 and rnd.store.log == [] and rnd.status()["off"] is True
 
 
-def test_old_backups_go_away_only_when_the_table_is_proved(rnd, monkeypatch):
-    rnd.catalogue("T", "U")
-    for t in ("T", "U"):
-        rnd.local(t, MORE), rnd.served(t, BASE)
-    rnd.store.seed("_backup/other/x", b"not ours")
+def test_a_round_deletes_nothing_and_says_how_large_the_backups_are(rnd, monkeypatch):
+    rnd.catalogue("T")
+    rnd.local("T", MORE), rnd.served("T", BASE)
     rnd.crawl_ended("2026-12-23T10:00:00+00:00")
     assert rnd.round() == 0
-    with open(rnd.work / "cbs_nl" / "receipts.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps({"utc": "2026-12-23T11:00:00+00:00", "table": "U", "source": "cbs_nl", "state": "FAILED"}) + "\n")
-        f.write(json.dumps({"utc": "2026-12-23T11:00:00+00:00", "table": "U", "source": "cbs_nl", "state": "ROLLED_BACK"}) + "\n")
-    late = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=p.KEEP_BACKUPS_DAYS + 1)
+    held = {k: v for k, v in rnd.store.o.items() if k.startswith("_backup/")}
+    assert rnd.status()["backups"] == {"objects": 2, "bytes": sum(len(v["b"]) for v in held.values())}
+    late = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=3650)
     monkeypatch.setattr(p, "now_utc", lambda: late)
-    rnd.store.log.clear()
-    rnd.crawl_ended("2027-02-23T10:00:00+00:00")
-    assert rnd.round() == 0
-    gone = [k for op, k in rnd.store.log if op == "delete"]
-    assert len(gone) == 2 and all(k.startswith("_backup/publish_cbs_nl/") and "T." in k for k in gone)
-    assert "_backup/other/x" in rnd.store.o and rnd.status()["backups_removed"] == 2
-    assert rnd.run("--rollback", "T", "--apply") == 1, "said, not a crash"
+    rnd.crawl_ended("2036-12-23T10:00:00+00:00")
+    assert rnd.round() == 0 and set(held) <= set(rnd.store.o) and rnd.status()["backups"]["objects"] == 2
+    with open(p.__file__, encoding="utf-8") as fh:
+        src = fh.read()
+    assert "store.delete" not in src and "sync_catalog_d1.py" not in src
 
 
 def test_all_sources_run_one_after_the_other_and_one_fault_does_not_stop_the_next(w, monkeypatch):
@@ -737,7 +733,8 @@ def test_the_mail_says_what_was_published_and_what_waits(rnd):
     text = "\n".join(sd.local_publish_lines(beat, now))
     assert "cbs_nl new tables: published 1, waiting 0, refused 1 - ATTENTION EMPTY: EMPTY" in text
     assert "ATTENTION 2 table(s) wait for a person" in text and "T: lost_rows: 1" in text
-    assert "1 row(s) wait for the public catalogue" in text
+    assert "1 new table(s) are stored but NOT visible to users yet: no search, no download" in text
+    assert "0 backup object(s), 0.0 GB" in text
     assert "gus_dbw publish round: ATTENTION it never ran" in text
     assert "not checked for" in "\n".join(sd.local_publish_lines(beat, now + dt.timedelta(days=3)))
     assert "UNKNOWN" in sd.local_publish_lines({"utc": "x"}, now)[0] and sd.local_publish_lines({"unreadable": "x"}, now) == []

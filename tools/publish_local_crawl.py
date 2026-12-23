@@ -38,10 +38,11 @@ until <work>/ENABLED exists. A source is taken when its crawler finished a round
 Tables that were never public come first, NEW ones too, with the same checks and only with a title from the publisher; then
 the catalogue step lists them (catalogue_step). A refusal is remembered (fingerprint) and waits for a person, who allows it in
 <work>/<source>/reasons.json or not; it is not an error of the run. A table that was rolled back waits until it is named with
---only. <work>/<source>/status.json goes to the daily mail through tools/guard_heartbeat.py. Backups older than
-KEEP_BACKUPS_DAYS go away when a later receipt proves the table. The PUBLIC catalogue (D1) gets the new rows only with
---sync-d1: that sync is switched off in the workflows by a decision of the owner (R542). Without it the ids wait in
-catalogue_owed.txt, and the mail says how many.
+--only. <work>/<source>/status.json goes to the daily mail through tools/guard_heartbeat.py. NOTHING IS EVER DELETED: the
+mail says how many backups there are and their size. The PUBLIC catalogue (D1) is not written: its sync is switched off by a
+decision of the owner (R542, R1602). The API answers 404 for an id that D1 does not hold (api/worker/src/series.ts, step 1),
+so until T0 a NEW table is stored and in the local catalogue, but no user can find or download it. The ids wait in
+catalogue_owed.txt, and the mail says how many tables wait.
 
 WITHOUT --round the catalogue is not touched. <work>/<source>/dates.tsv lists the first and last date of every published table for
 `tools/catalog_table_grain.py --dates-from` (both empty: the table has no dated row). It is made from the receipts at the
@@ -63,7 +64,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -80,9 +80,7 @@ from updater import writer_lock  # noqa: E402
 
 LIVE_DATA = r"E:\research\econfindatalibrary\data\clean_full"
 DEFAULT_WORK = writer_lock.LOCAL_PUBLISH_WORK
-KEEP_BACKUPS_DAYS = 30
 JUDGE = "2026-12-23"                # change it with judge(), compare() or re_dated(): remembered refusals are then judged again
-MAX_SYNC_IDS = 2000                 # --sync-d1: one full read of the D1 search index per 500 new titles
 SETTLE_S = 600                      # a file younger than this may still be replaced by the crawler's next step
 SMALL_ROWS = 2_000_000              # up to here the CSV is made in memory, as core.derive_csv makes it
 MAX_OBJECT = 5 * 1024 ** 3          # one conditional PUT
@@ -554,27 +552,6 @@ class Publisher:
                        {"area": tid[len("area_"):], "md5": md5, "stamp": self.stamp,
                         "published_utc": now_utc().isoformat(timespec="seconds")})
 
-    def prune_backups(self, past: list) -> int:
-        """Delete this tool's own backups that are older than KEEP_BACKUPS_DAYS. Only keys that a receipt names, only
-        below this source's backup folder, and only of a table whose last receipt proves what is served."""
-        log = os.path.join(self.work, "pruned.jsonl")
-        gone = {r["key"] for r in read_receipts(log)}
-        good, limit = settled(past), (now_utc() - dt.timedelta(days=KEEP_BACKUPS_DAYS)).isoformat(timespec="seconds")
-        n = 0
-        for r in past:
-            if r["state"] != "WRITING" or r["utc"] >= limit or r["table"] not in good:
-                continue
-            for key in (r.get("backup") or {}).values():
-                if key in gone or not key.startswith(f"_backup/publish_{self.source}/"):
-                    continue
-                if self.store.etag(key) is not None:                  # after T0 an older backup stands in R2, not here
-                    self.store.delete(key)
-                gone.add(key)
-                with open(log, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps({"utc": now_utc().isoformat(timespec="seconds"), "table": r["table"], "key": key}) + "\n")
-                n += 1
-        return n
-
     def rollback(self, tid: str) -> int:
         """Put back what the last write of EACH object replaced, only while the served object is still that write's. (A
         run killed between the two objects and completed by the next leaves them in two records.)"""
@@ -728,34 +705,18 @@ def catalogue_step(source: str, dates: str, owed: str | None) -> list:
             raise Failed("the catalogue step refused")
     new = sorted({sid for sid, _s in _catalog_ids(None, [source])} - before)
     if owed:
-        ids = set(new)
-        for f in (changed, owed):
-            if os.path.exists(f):
-                with open(f, encoding="utf-8") as fh:
-                    ids |= {ln.strip() for ln in fh if ln.strip()}
+        ids = set(new) | read_ids(changed) | read_ids(owed)
         with open(owed + ".tmp", "w", encoding="utf-8", newline="\n") as fh:
             fh.writelines(s + "\n" for s in sorted(ids))
         os.replace(owed + ".tmp", owed)
     return new
 
 
-def count_lines(path: str) -> int:
-    if not os.path.exists(path):
-        return 0
+def read_ids(path: str | None) -> set:
+    if not path or not os.path.exists(path):
+        return set()
     with open(path, encoding="utf-8") as fh:
-        return sum(1 for ln in fh if ln.strip())
-
-
-def sync_d1(owed: str) -> str:
-    """Send the owed rows to the public catalogue with the repository's own tool, which empties the file when it is done."""
-    n = count_lines(owed)
-    if not n:
-        return "nothing to send"
-    if n > MAX_SYNC_IDS:
-        return f"NOT SENT: {n} rows are over the limit of {MAX_SYNC_IDS} for an automatic run"
-    rc = subprocess.run([sys.executable, "-B", os.path.join(ROOT, "core", "sync_catalog_d1.py"), "--ids-file", owed],
-                        cwd=ROOT, timeout=3600).returncode
-    return f"{n} rows sent" if rc == 0 else f"FAILED: sync_catalog_d1 ended with {rc}"
+        return {ln.strip() for ln in fh if ln.strip()}
 
 
 class Digests:
@@ -830,7 +791,6 @@ def main(argv=None, *, store=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--source", required=True, choices=sorted(SOURCES) + ["all"])
     ap.add_argument("--round", action="store_true", help="the desktop pass's run: see THE ROUND above")
-    ap.add_argument("--sync-d1", action="store_true", help="with --round: also send the new catalogue rows to D1")
     ap.add_argument("--apply", action="store_true", help="publish; without it only --work and the lock are written")
     ap.add_argument("--quick", action="store_true", help="listing and local md5 only: no download, no comparison")
     ap.add_argument("--only", default="", help="comma-separated table ids")
@@ -1007,12 +967,12 @@ def main(argv=None, *, store=None) -> int:
 
 def end_round(pub, a, status: dict, status_path: str, crawled: str, result: dict, kept: dict, unlisted: list, dates: str,
               owed: str | None, ended: str | None) -> int:
-    """The catalogue step, the old backups and status.json. 0 = the round is complete (refusals wait for a person, they are no
+    """The catalogue step and status.json. 0 = the round is complete (refusals wait for a person, they are no
     error), 3 = ended early, 1 = a table or a step failed. Only a complete round is not started again."""
     refused = {**kept, **{t: line for t, (st, line) in result.items() if st == "REFUSED"}}
     failed = [t for t, (st, _l) in result.items() if st == "FAILED"]
     sent = [t for t, (st, _l) in result.items() if st == "PUBLISHED"]
-    steps, listed_now, pruned = [], [], 0
+    steps, listed_now, backups = [], [], None
     past = read_receipts(pub.receipts)
     if a.apply:
         proved = settled(past)
@@ -1021,18 +981,11 @@ def end_round(pub, a, status: dict, status_path: str, crawled: str, result: dict
                 listed_now = catalogue_step(a.source, dates, owed)
         except (Exception, SystemExit) as e:                          # noqa: BLE001
             steps.append(f"catalogue: {type(e).__name__}")
-        if a.sync_d1 and owed:
-            try:
-                said = sync_d1(owed)
-            except Exception as e:                                    # noqa: BLE001
-                said = f"FAILED: {type(e).__name__}"
-            print(f"  public catalogue: {said}")
-            if said.startswith(("FAILED", "NOT SENT")):
-                steps.append(f"public catalogue: {said}")
-        try:
-            pruned = pub.prune_backups(past)
-        except Exception as e:                                        # noqa: BLE001
-            steps.append(f"old backups: {type(e).__name__}")
+    try:
+        held = pub.store.list_meta(f"_backup/publish_{a.source}/")
+        backups = {"objects": len(held), "bytes": sum(o["size"] for o in held.values())}
+    except Exception as e:                                            # noqa: BLE001 - a number for the mail, no step of the round
+        print(f"  the backups could not be counted: {type(e).__name__}")
     new_ok = {s.split(":", 1)[1] for s in listed_now}
     new_no = {t: refused[t] for t in unlisted if t in refused}
     status.update(
@@ -1040,8 +993,10 @@ def end_round(pub, a, status: dict, status_path: str, crawled: str, result: dict
         published=len(sent), current=sum(st == "CURRENT" for st, _l in result.values()), failed=sorted(failed),
         held={t: line for t, (st, line) in result.items() if st == "HELD"}, refused=refused,
         new={"published": len(new_ok), "refused": new_no, "waiting": len(set(unlisted) - new_ok - set(new_no))},
-        half_done=sorted(unfinished(past)), steps_failed=steps, backups_removed=pruned,
-        catalogue_owed=count_lines(owed) if owed else 0)
+        half_done=sorted(unfinished(past)), steps_failed=steps, backups=backups,
+        # new tables that the public search does not know yet; whoever sends the rows empties the owed file
+        not_in_search=sorted((set(status.get("not_in_search") or []) | set(listed_now)) & read_ids(owed)),
+        catalogue_owed=len(read_ids(owed)))
     bad = bool(failed or steps)
     if a.apply and not ended and not bad:
         status["round_done"] = crawled

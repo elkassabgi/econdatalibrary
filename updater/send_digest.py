@@ -462,8 +462,12 @@ def local_publish_lines(beat, now: dt.datetime) -> list:
                           ("steps_failed", "step(s) failed")):
             if s.get(key):
                 out.append(f"     {src}: ATTENTION {len(s[key])} {text}: " + ", ".join(map(str, s[key][:10])))
-        if s.get("catalogue_owed"):
-            out.append(f"     {src}: ATTENTION {s['catalogue_owed']} row(s) wait for the public catalogue (D1 sync)")
+        if s.get("not_in_search_n"):
+            out.append(f"     {src}: {s['not_in_search_n']} new table(s) are stored but NOT visible to users yet: no search, "
+                       f"no download (the D1 catalogue is frozen until T0)")
+        b = s.get("backups")
+        out.append(f"     {src}: " + (f"{b['objects']:,} backup object(s), {b['bytes'] / 1e9:.1f} GB" if isinstance(b, dict)
+                                       else "the backups could not be counted"))
     return out
 
 

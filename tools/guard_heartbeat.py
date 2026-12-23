@@ -450,6 +450,7 @@ def _local_publish_beat(work: "str | None" = None) -> dict:
             for k in ("refused", "held"):                    # the mail names ten; the file on this machine has them all
                 s[k + "_n"] = len(s.get(k) or {})
                 s[k] = {t: str(w)[:120] for t, w in list((s.get(k) or {}).items())[:10]}
+            s["not_in_search_n"] = len(s.pop("not_in_search", None) or [])
             new = s.get("new") or {}
             new["refused_n"] = len(new.get("refused") or {})
             new["refused"] = {t: str(w)[:120] for t, w in list((new.get("refused") or {}).items())[:10]}
