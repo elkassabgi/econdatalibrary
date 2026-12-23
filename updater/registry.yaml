@@ -2556,7 +2556,7 @@ sources:
   scripts:
   - updater/strategies/fetchers/etr.py
   strategy: overwrite_if_changed
-  strategy_reason: Tiny single-cross-section IEP xlsx re-published each edition; overwrite atomically gated on the xlsx vintage; reporting year read from the release URL.
+  strategy_reason: Small IEP xlsx re-published each edition with a re-estimated history; overwrite atomically gated on the xlsx vintage; the year is read from the file.
   cadence: annual
   refresh_cost: fast
   out_dir: etr
@@ -2564,13 +2564,13 @@ sources:
   license: CC-BY-NC-SA-4.0
   attribution: Institute for Economics & Peace (IEP), Ecological Threat Report
   adapter:
-    vintage_signal: HEAD ETag/Last-Modified of the IEP ETR public-release xlsx (URLS[0]).
+    vintage_signal: HEAD ETag/Last-Modified of the newest ETR edition in IEP's own upload list (_iep.newest_release).
     since_param: n/a
-    out_paths_note: single file data/clean_full/etr/etr.parquet (series_key ETR:<indicator>:<country_name>, no ISO3/year in source; 1,035 obs, 5 indicators x 207 countries, year from URL).
-    rate_note: No key; UA header set; URL(s) tried in order, first parsing >0 rows wins.
+    out_paths_note: single file data/clean_full/etr/etr.parquet (series_key ETR:<indicator>:<country_name>; 2025 edition = 5 indicators x 172 countries x 2019-2024 = 5,160 obs; 35 more countries keep their one value of the 2024 edition; subnational rows are left out).
+    rate_note: No key; UA header set; one GET of the upload list, then one file. No fallback to an older edition (its values would replace the newer ones).
     key_env: none
     confidence: high
-    open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). Each edition ships a new versioned URL; prepend it to URLS when it appears.'
+    open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). A new edition is found in the upload list; an edition with other names refuses until etr.py maps them.'
   matrix:
     refresh_mechanism:
     - overwrite-single-file

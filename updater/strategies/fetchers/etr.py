@@ -4,91 +4,145 @@ CC BY-NC-SA 4.0 (Institute for Economics & Peace; granted to the Elkassabgi Data
 Library for non-commercial re-hosting 2026-07-06). Single grouped parquet
 clean_full/etr/etr.parquet, schema (series_key, obs_date, value),
 series_key = "ETR:<indicator>:<country_name>" (annual, Dec-31).
+Higher score = greater ecological threat, for every indicator (also the one IEP now calls "Food Security").
 
-Workbook layout (verified against ETR-2024-Public-Release-Data.xlsx): an
-'Overview' sheet (licence text only) plus a 'Data' sheet holding a single
-latest-year cross-section. The real header is a few rows down; columns are
-Country | Overall Score | Food Insecurity | Impact of Natural Events |
-Demographic Pressure | Water Risk. There is NO ISO3 column and NO year column in
-the sheet, so the id is the country name and the reporting YEAR is taken from the
-release URL (e.g. ETR-2024 -> 2024). Higher score = greater ecological threat.
+THE 2025 EDITION (published 2026-07-23, years 2019..2024) HAS ANOTHER SHAPE AND OTHER NAMES than the 2024 edition
+(one value per country, with no year in the file), from which our ids were built. Compared on 2026-12-23:
+  * shape: one long sheet 'ETR' with the columns geocode, sub_geocode, country, geoname, indicator, year, value.
+    A national row has sub_geocode == geocode. The 93,750 subnational rows are left out: we publish countries;
+  * 8 country names and 3 indicator names differ (COUNTRY_NAMES, INDICATOR_NAMES) and are mapped to our published
+    names. "Demographic Presssure" (three s) is IEP's spelling;
+  * it has 172 of our 207 countries. The other 35 (small states and territories) keep the one value that the 2024
+    edition gave, which we date 2024;
+  * the scores are RE-ESTIMATED with another method: for the 164 same-name countries the mean absolute
+    difference from the old value is 0.3 (overall) to 1.0 (natural events) on a scale of 1 to 5. No year of the
+    new file reproduces the old values. So the new edition must replace, and an OLD edition must never be fetched
+    after it (the merge lets the last file win): there is no fallback to an older file.
+
+A NAME THIS MODULE DOES NOT KNOW REFUSES THE PASS (ValueError -> structural; the store keeps its data): a country
+that is missing, a country that is new, an indicator that is missing, or a repeated (series, year). An unknown
+indicator is left out with a printed line.
 """
 from __future__ import annotations
+import html
 import io
 import re
 from datetime import date
 
-from ._iep import probe_vintage, run_update
+from ._iep import newest_release, probe_vintage, run_update
 
 SOURCE = "etr"
-URLS = [
-    "https://www.economicsandpeace.org/wp-content/uploads/2025/08/ETR-2024-Public-Release-Data.xlsx",
-]
+PINNED = "https://www.economicsandpeace.org/wp-content/uploads/2026/07/ETR-2025-Public-Release-Data.xlsx"
+EDITION = r"ETR-(20\d{2})-Public-Release-Data(?:-\d+)?\.xlsx"
+
+# publisher's name in the 2025 edition -> the name in our published ids
+COUNTRY_NAMES = {
+    "Bosnia & Herzegovina": "Bosnia and Herzegovina",
+    "Congo - Brazzaville": "Republic of the Congo",
+    "Congo - Kinshasa": "Democratic Republic of the Congo",
+    "Côte d’Ivoire": "Côte d'Ivoire",
+    "Myanmar (Burma)": "Myanmar",
+    "Palestinian Territories": "Palestine",
+    "Trinidad & Tobago": "Trinidad and Tobago",
+    "Turkey": "Türkiye",
+}
+INDICATOR_NAMES = {
+    "ETR_Score": "Overall_Score",
+    "Food_Security": "Food_Insecurity",
+    "Demographic_Presssure": "Demographic_Pressure",
+}
+INDICATORS = frozenset(("Overall_Score", "Food_Insecurity", "Impact_of_Natural_Events", "Demographic_Pressure",
+                        "Water_Risk"))
+# the 172 countries of the 2025 edition, under our published names
+COUNTRIES = frozenset("""
+Afghanistan|Albania|Algeria|Angola|Argentina|Armenia|Australia|Austria|Azerbaijan|Bahamas|Bahrain|Bangladesh|Belarus
+Belgium|Belize|Benin|Bhutan|Bolivia|Bosnia and Herzegovina|Botswana|Brazil|Brunei|Bulgaria|Burkina Faso|Burundi
+Cambodia|Cameroon|Canada|Central African Republic|Chad|Chile|China|Colombia|Comoros|Costa Rica|Croatia|Cuba|Cyprus
+Czechia|Côte d'Ivoire|Democratic Republic of the Congo|Denmark|Djibouti|Dominican Republic|Ecuador|Egypt|El Salvador
+Equatorial Guinea|Eritrea|Estonia|Eswatini|Ethiopia|Fiji|Finland|France|Gabon|Gambia|Georgia|Germany|Ghana|Greece
+Guatemala|Guinea|Guinea-Bissau|Guyana|Haiti|Honduras|Hungary|Iceland|India|Indonesia|Iran|Iraq|Ireland|Israel|Italy
+Jamaica|Japan|Jordan|Kazakhstan|Kenya|Kosovo|Kuwait|Kyrgyzstan|Laos|Latvia|Lebanon|Lesotho|Liberia|Libya|Lithuania
+Luxembourg|Madagascar|Malawi|Malaysia|Mali|Mauritania|Mauritius|Mexico|Moldova|Mongolia|Montenegro|Morocco
+Mozambique|Myanmar|Namibia|Nepal|Netherlands|New Zealand|Nicaragua|Niger|Nigeria|North Korea|North Macedonia|Norway
+Oman|Pakistan|Palestine|Panama|Papua New Guinea|Paraguay|Peru|Philippines|Poland|Portugal|Qatar
+Republic of the Congo|Romania|Russia|Rwanda|Saudi Arabia|Senegal|Serbia|Sierra Leone|Singapore|Slovakia|Slovenia
+Solomon Islands|Somalia|South Africa|South Korea|South Sudan|Spain|Sri Lanka|Sudan|Suriname|Sweden|Switzerland|Syria
+Taiwan|Tajikistan|Tanzania|Thailand|Timor-Leste|Togo|Trinidad and Tobago|Tunisia|Turkmenistan|Türkiye|Uganda|Ukraine
+United Arab Emirates|United Kingdom|United States|Uruguay|Uzbekistan|Vanuatu|Venezuela|Vietnam|Yemen|Zambia|Zimbabwe
+""".strip().replace("\n", "|").split("|"))
 
 
-def _report_year() -> int:
-    """Reporting year of the current ETR edition, read from the release URL
-    (the ETR workbook itself carries no year column). Falls back to 2024."""
-    m = re.search(r"ETR[-_](20\d{2})", URLS[0])
-    return int(m.group(1)) if m else 2024
-
-
-def _slug(header):
-    return re.sub(r"[^A-Za-z0-9]+", "_", str(header).strip()).strip("_")
+def _slug(text):
+    return re.sub(r"[^A-Za-z0-9]+", "_", str(text).strip()).strip("_")
 
 
 def parse(xlsx_bytes):
-    """IEP ETR 'Data' sheet (single cross-section) -> (keys, dates, vals)."""
+    """The national rows of the 'ETR' sheet (2025 edition) -> (keys, dates, vals) under our published names."""
     import openpyxl
-    obs = date(_report_year(), 12, 31)
-
-    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True, read_only=True)
-    ws = wb["Data"] if "Data" in wb.sheetnames else wb.worksheets[0]
-    grid = [list(r) for r in ws.iter_rows(values_only=True)]
-
-    header_idx = country_col = None
-    for i, row in enumerate(grid):
-        for j, cell in enumerate(row):
-            if isinstance(cell, str) and cell.strip().lower() == "country":
-                header_idx, country_col = i, j
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=True, data_only=True)
+    try:
+        if "ETR" not in wb.sheetnames:
+            raise ValueError(f"ETR: no 'ETR' sheet; sheets are {wb.sheetnames[:20]}")
+        rows = wb["ETR"].iter_rows(values_only=True)
+        want = ("geocode", "sub_geocode", "country", "indicator", "year", "value")
+        cols = None
+        for n, row in enumerate(rows):
+            names = [str(c).strip().lower() if c is not None else "" for c in row]
+            if all(w in names for w in want):
+                cols = [names.index(w) for w in want]
                 break
-        if header_idx is not None:
-            break
-    if header_idx is None:
-        raise ValueError("ETR: could not find header row containing a 'Country' column")
+            if n > 50:
+                break
+        if cols is None:
+            raise ValueError(f"ETR: no header row with the columns {want}")
 
-    header = grid[header_idx]
-    indicator_cols = [
-        (j, str(header[j]).strip())
-        for j in range(country_col + 1, len(header))
-        if header[j] is not None and str(header[j]).strip() != ""
-    ]
-
-    keys, dates, vals = [], [], []
-    for row in grid[header_idx + 1:]:
-        if country_col >= len(row):
-            continue
-        country = row[country_col]
-        if country is None or str(country).strip() == "":
-            continue
-        cid = str(country).strip()
-        for j, hdr in indicator_cols:
-            if j >= len(row):
+        keys, dates, vals = [], [], []
+        seen, countries, indicators, left_out = set(), set(), set(), {}
+        for row in rows:
+            geo, sub, country, name, year, v = (row[c] if c < len(row) else None for c in cols)
+            if geo is None or geo != sub:
+                continue                                    # a subnational row
+            if country is None or year is None or name is None:
                 continue
-            v = row[j]
             if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
                 continue
-            keys.append(f"ETR:{_slug(hdr)}:{cid}")
-            dates.append(obs)
+            ind = _slug(html.unescape(str(name)))
+            ind = INDICATOR_NAMES.get(ind, ind)
+            if ind not in INDICATORS:
+                left_out[ind] = left_out.get(ind, 0) + 1
+                continue
+            country = html.unescape(str(country)).strip()
+            country = COUNTRY_NAMES.get(country, country)
+            key, day = f"ETR:{ind}:{country}", date(int(year), 12, 31)
+            if (key, day) in seen:
+                raise ValueError(f"ETR: {key} {day} is in the file twice")
+            seen.add((key, day))
+            countries.add(country)
+            indicators.add(ind)
+            keys.append(key)
+            dates.append(day)
             vals.append(float(v))
+    finally:
+        wb.close()
 
-    wb.close()
+    problems = [f"{what}: {sorted(names)[:8]}" for what, names in (
+        ("countries not in the file", COUNTRIES - countries),
+        ("countries not known", countries - COUNTRIES),
+        ("indicators not in the file", INDICATORS - indicators)) if names]
+    if problems:
+        raise ValueError("ETR: the edition's names changed; map them first. " + "; ".join(problems))
+    if left_out:
+        print(f"[etr] left out, no catalogue row yet: {left_out}", flush=True)
     return keys, dates, vals
 
 
+def _urls():
+    return [newest_release(EDITION, PINNED)]
+
+
 def current_vintage(unit):
-    return probe_vintage(URLS)
+    return probe_vintage(_urls())
 
 
 def update(unit, since):
-    return run_update(SOURCE, URLS, parse)
+    return run_update(SOURCE, _urls(), parse)
