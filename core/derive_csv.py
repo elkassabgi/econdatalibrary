@@ -1155,12 +1155,34 @@ def _only_files_differ_from_r2(rows, bucket: str, s3=None) -> tuple:
     return problems, kept, proof
 
 
+def _local_versions(rows, bucket: str) -> _OnlyProof:
+    """After T0 the local file IS the store: the size and time of every file that a selected id reads, noted before the
+    first CSV. recheck() then compares them before each PUT, and main() once more after the last one.
+
+    What it can miss, as csv_proof.checked() does after T0: other bytes with the same size and the same time (a copy that
+    keeps the time). Our own writers replace a file by a new one, which has a new time."""
+    from econdl import _resolve                                      # noqa: PLC0415
+    data_root = os.path.abspath(_resolve.default_data_root())
+    proof = _OnlyProof(bucket, None, {}, {})
+    for sid, _src in rows:
+        try:
+            files = _read_set(sid, _resolve.resolve(sid), data_root)
+            for f in files:
+                if f not in proof.recs:
+                    st = os.stat(f)
+                    proof.recs[f] = (None, st.st_size, st.st_mtime_ns, None, None)
+        except Exception:                                            # noqa: BLE001 - the derive names it
+            continue
+        proof.files_by_id[sid] = files
+    return proof
+
+
 def _only_r2_gate(a, rows, store) -> tuple:
     """Refuse an --only run that would publish from a file that is not R2's object (exit 2, nothing PUT).
 
     Runs before any listing or PUT and returns (rows to derive, proof) - the proof re-checks each id just
     before its PUT. After T0 there is no R2 copy to differ from (the self-hosted store is the published
-    store), and the check says so.
+    store), and the check says so; the proof then holds the size and time of each local file.
 
     --pinned-data-root-proven (the operator vouches for ECONDL_DATA) overrides ONLY what could not be
     compared - a HEAD error, no client, no ETag, an unreadable object - and never a DIFFERENCE: a copy that
@@ -1171,7 +1193,7 @@ def _only_r2_gate(a, rows, store) -> tuple:
     if cutover.is_cut_over():
         print("[only-check] after T0 the self-hosted store is the published store: nothing to compare "
               "with R2", flush=True)
-        return rows, None
+        return rows, _local_versions(rows, a.bucket)
     pinned = None
     if a.pinned_data_root_proven:
         from econdl import _resolve                                  # noqa: PLC0415
@@ -1605,8 +1627,11 @@ def main() -> None:
     all_of = {}
     for sid, src in src_of.items():
         all_of.setdefault(src, set()).add(sid)
+    # AFTER THE LAST PUT, once for each file: recheck() sees a change before an id's own PUT, not one after it.
+    moved = csv_proof.moved({f: (size, mtime, key if etag else None, etag)
+                             for f, (key, size, mtime, etag, _md5) in proof.recs.items()}, a.bucket) if proof else []
     # A proof needs EVERY file compared, and only the --only check does that: a run without --only looks at a sample.
-    part = bool(a.limit or a.shard or not a.only or (proof is not None and proof.vouched))
+    part = bool(a.limit or a.shard or not a.only or moved or (proof is not None and proof.vouched))
     short = [src for src, ids in sorted(by_src.items()) if csv_proof.finish(
         src, "core.derive_csv", started, ids, written, left_alone, whole=not part and ids >= all_of.get(src, {None}))]
     if put_failed:
@@ -1614,6 +1639,8 @@ def main() -> None:
         raise SystemExit(f"{put_failed:,} derived CSV(s) could not be written to the store - re-run them")
     if short:
         raise SystemExit(f"NOT COMPLETE: some CSVs of {', '.join(short)} were not written")
+    if moved:
+        raise SystemExit(f"NOT COMPLETE: {len(moved):,} store file(s) changed during the run - write their CSVs again")
 
 
 if __name__ == "__main__":

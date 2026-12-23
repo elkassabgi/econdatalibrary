@@ -364,6 +364,74 @@ def test_after_t0_nothing_is_compared_with_r2(rig, monkeypatch, capsys):
     assert "after T0" in capsys.readouterr().out
 
 
+@pytest.fixture(params=["today", "after T0"])
+def whole(rig, monkeypatch, request):
+    """A run over the whole source, in both states: (rig, the CSV store)."""
+    rig.resolved["zz:c"] = str(rig.local)
+    rig.ids = "all"
+    if request.param == "today":
+        rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
+        return rig, rig.store
+    from core import cutover
+    flag = rig.tmp / "CUTOVER"
+    flag.write_text("t0")
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(flag))
+    st = _Selfhost()
+    st.list_modified = lambda prefix: []
+    monkeypatch.setattr(blob, "csv_store", lambda *a, **k: st)
+    monkeypatch.setattr(r2_util, "client", lambda *a, **k: pytest.fail("R2 asked after T0"))
+    return rig, st
+
+
+def test_store_files_that_stay_the_same_make_the_proof(whole):
+    rig, st = whole
+    rig.run()
+    assert len(st.put) == 3 and csv_proof.started_of("zz")
+
+
+@pytest.mark.parametrize("after,written", [(1, 1), (3, 3)], ids=["after the first CSV", "after the last CSV"])
+def test_a_store_file_that_changes_during_the_run_makes_no_proof(whole, capsys, after, written):
+    """The CSVs that were written before the change can be older than the store."""
+    rig, st = whole
+    real = st.put_atomic
+
+    def put(key, data, plain=False):
+        real(key, data)
+        if len(st.put) == after:
+            rig.local.write_bytes(b"A LATER PASS" * 300)
+    st.put_atomic = put
+    with pytest.raises(SystemExit) as e:
+        rig.run()
+    assert e.value.code not in (0, 2, None) and len(st.put) == written
+    assert csv_proof.started_of("zz") is None and "A.parquet changed during the run" in capsys.readouterr().out
+
+
+def test_an_r2_object_that_changes_after_the_last_csv_makes_no_proof(rig, capsys):
+    """Before T0 a cloud pass replaces the R2 object only: the local file stays the same."""
+    rig.resolved["zz:c"] = str(rig.local)
+    rig.ids = "all"
+    s3 = rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
+    real = rig.store.put_atomic
+
+    def put(key, data, plain=False):
+        real(key, data)
+        if len(rig.store.put) == 3:
+            s3.objects[KEY] = _single(b"A LATER PASS")
+    rig.store.put_atomic = put
+    with pytest.raises(SystemExit, match="changed during the run"):
+        rig.run()
+    assert len(rig.store.put) == 3 and csv_proof.started_of("zz") is None
+
+
+def test_a_store_file_younger_than_the_cutoff_makes_no_proof_in_both_states(whole):
+    rig, _st = whole
+    for day, proof in ((3, False), (1, True)):
+        t = dt.datetime(2026, 9, day, tzinfo=UTC).timestamp()
+        os.utime(rig.local, (t, t))
+        rig.run("--skip-newer-than", "2026-09-02T00:00:00Z")
+        assert bool(csv_proof.started_of("zz")) is proof, day
+
+
 def test_a_self_hosted_probe_before_t0_is_still_checked(rig, monkeypatch):
     """AQUEDUCT_BACKEND=selfhost before T0 writes the CSVs to the self-hosted store, but R2 is still the
     parquet authority - the check must run (review finding 8)."""
@@ -380,7 +448,7 @@ def test_ids_sharing_a_file_are_compared_once_and_each_is_named(rig, capsys):
     s3 = rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
     rig.run()
     # the check HEADs the shared file once; each id's PUT then re-checks it once (finding 2)
-    assert s3.asked == [("econ-data", KEY)] * 3, "one check HEAD per file, then one re-check per PUT"
+    assert s3.asked == [("econ-data", KEY)] * 4, "one HEAD per file, one per PUT, one per file after the last PUT"
     assert sorted(rig.store.put) == ["series/zz%3Aa.csv", "series/zz%3Ab.csv"]
     out = capsys.readouterr().out
     assert "[only-check] zz:a:" in out and "[only-check] zz:b:" in out
