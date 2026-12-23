@@ -635,7 +635,12 @@ def test_status_is_an_alarm_when_a_night_was_skipped(live, monkeypatch):
     assert any("older than" in s for s in said)
 
 
-CODES = {"too_old", "damaged", "future", "last_run_not_ok", "not_removed", "not_configured", "unreadable"}
+CODES = {"no_set", "too_old", "damaged", "future", "last_run_not_ok", "not_removed", "not_configured",
+         "folder_unreadable", "log_unreadable"}
+
+
+def nothing_read(code):
+    return {"ok": False, "newest_utc": None, "good": None, "damaged": None, "last_run": None, "alarms": [code]}
 
 
 def test_status_json_is_one_line_with_the_same_verdict_as_status(live, monkeypatch, capsys):
@@ -643,11 +648,7 @@ def test_status_json_is_one_line_with_the_same_verdict_as_status(live, monkeypat
     monkeypatch.setenv(br.ROOT_SETTING, root)
 
     def ask(*more):
-        said = []
-        try:
-            plain = 0 if br.status(root, 30, said.append) else 1
-        except OSError:
-            plain = 1
+        plain = 0 if br.status(root, 30, lambda *_: None) else 1
         capsys.readouterr()
         code = br.main(["status", "--json", *more])
         out = capsys.readouterr().out
@@ -656,8 +657,10 @@ def test_status_json_is_one_line_with_the_same_verdict_as_status(live, monkeypat
         assert list(got) == ["ok", "newest_utc", "good", "damaged", "last_run", "alarms"]
         assert set(got["alarms"]) <= CODES and got["ok"] is (code == 0) and (more or code == plain)
         return code, got
+    assert ask()[1] == nothing_read("folder_unreadable"), "the folder is not there: no number is given"
+    os.makedirs(root)
     assert ask()[1] == {"ok": False, "newest_utc": None, "good": 0, "damaged": 0, "last_run": None,
-                        "alarms": ["last_run_not_ok", "too_old", "unreadable"]}, "the folder is not there"
+                        "alarms": ["last_run_not_ok", "no_set"]}, "the folder was read and is empty"
     s = night(live)
     code, got = ask()
     assert code == 0 and got["alarms"] == [] and got["good"] == 1 and got["last_run"]["result"] == "OK"
@@ -673,7 +676,7 @@ def test_status_json_is_one_line_with_the_same_verdict_as_status(live, monkeypat
     assert ask()[1]["alarms"] == ["damaged", "future"]
     monkeypatch.setenv(br.ROOT_SETTING, "")
     assert br.main(["status", "--json"]) == 2
-    assert json.loads(capsys.readouterr().out)["alarms"] == ["not_configured"]
+    assert json.loads(capsys.readouterr().out) == nothing_read("not_configured")
 
 
 def test_status_json_never_names_a_folder_a_set_or_a_path(live, monkeypatch, capsys):
@@ -698,18 +701,20 @@ def test_status_json_never_names_a_folder_a_set_or_a_path(live, monkeypatch, cap
     line = json.loads(good_log.splitlines()[-1])
     for bad, code in (({"not_removed": [f"set-{word}: PermissionError"]}, "not_removed"),
                       ({"result": "FAILED", "why": f"no file at {root}"}, "last_run_not_ok"),
-                      ({"result": word}, "unreadable"), ({"utc": word}, "unreadable"), ({"live": word, "utc": 5}, "unreadable")):
+                      ({"result": word}, "log_unreadable"), ({"utc": word}, "log_unreadable"),
+                      ({"live": word, "utc": 5}, "log_unreadable")):
         pathlib.Path(root, br.LOG).write_text(json.dumps({**line, **bad}) + "\n")
         check(1, code)
     pathlib.Path(root, br.LOG).write_text(good_log + '{"' + word)
-    assert check(1, "unreadable", "last_run_not_ok")["last_run"] is None
+    got = check(1, "log_unreadable")
+    assert got["last_run"] is None and got["alarms"] == ["log_unreadable"] and got["good"] == 1
     pathlib.Path(root, br.LOG).write_text(good_log)
     m = pathlib.Path(planted_set(root, ago(1)), br.MANIFEST)
     good = json.loads(m.read_text())
     for bad in ({"started_utc": word}, {"tool": word}, {"files": word}, {"files": [{"name": word, "bytes": 1}]}, {"live": word}):
         m.write_text(json.dumps({**good, **bad}))
         assert check(1, "damaged")["damaged"] == 1
-    for value, code, alarm in ((root + "-not-there", 1, "unreadable"), (word, 2, "not_configured")):
+    for value, code, alarm in ((root + "-not-there", 1, "folder_unreadable"), (word, 2, "not_configured")):
         monkeypatch.setenv(br.ROOT_SETTING, value)
         check(code, alarm)
     monkeypatch.setenv(br.ROOT_SETTING, root)
@@ -717,7 +722,25 @@ def test_status_json_never_names_a_folder_a_set_or_a_path(live, monkeypatch, cap
     def broken(_root):
         raise RuntimeError(f"cannot read {root}")
     monkeypatch.setattr(br, "survey", broken)
-    check(1, "unreadable")
+    assert check(1) == nothing_read("folder_unreadable")
+
+
+@pytest.mark.parametrize("swallowed", [False, True])
+def test_a_stop_in_a_long_statement_is_raised_even_when_the_statement_ends_normally(monkeypatch, swallowed):
+    """quick_check can give the interrupt back as text, so the statement does not raise."""
+    monkeypatch.setattr(br, "TICK_OPS", 10)
+    con = sqlite3.connect(":memory:")
+
+    def tick():
+        raise br.Skipped("no time")
+    with pytest.raises(br.Skipped, match="no time"):
+        with br.ticking(con, tick):
+            try:
+                con.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<9999) SELECT sum(i) FROM n")
+            except sqlite3.OperationalError:
+                if not swallowed:
+                    raise
+    con.close()
 
 
 def test_a_half_written_log_line_is_an_alarm_and_does_not_spoil_the_next(live):
@@ -725,7 +748,7 @@ def test_a_half_written_log_line_is_an_alarm_and_does_not_spoil_the_next(live):
     night(live)
     with open(os.path.join(root, br.LOG), "a", encoding="utf-8") as fh:
         fh.write('{"utc": "2026')
-    assert br.status(root, 30, said.append) is False and any("did not make a backup" in s for s in said)
+    assert br.status(root, 30, said.append) is False and any("the log cannot be read" in s for s in said)
     night(live)
     assert last_line(root)["result"] == "OK" and br.status(root, 30, said.append) is True
 

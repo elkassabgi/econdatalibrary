@@ -30,8 +30,9 @@ pinned set) look at nothing else. A run without --live makes a set of the kind '
 set never takes the place of a good one; status names it.
 
 status --json prints one line for another program: ok, newest_utc, good, damaged, last_run {utc, result} and alarms.
-It never holds a folder, a set name or a path. The alarm codes are fixed: too_old (also: there is no set), damaged,
-future, last_run_not_ok, not_removed, not_configured, unreadable. The exit codes are those of status.
+It never holds a folder, a set name or a path. What was not read is null, not 0. The alarm codes are fixed: no_set,
+too_old, damaged, future, last_run_not_ok, not_removed, not_configured, folder_unreadable, log_unreadable. The exit
+codes are those of status.
 
 RULE FOR BlobStore.gc(). A set holds the blob index, not the content files. gc() removes a content file that no key names
 any more, after 24 hours by default. Nothing runs gc() today. Before anyone does, its grace must be longer than the age
@@ -223,7 +224,8 @@ def table_counts(con: sqlite3.Connection) -> dict[str, int]:
 @contextlib.contextmanager
 def ticking(con: sqlite3.Connection, tick):
     """Look at the clock and the disk during a long statement (a count, quick_check). sqlite3 swallows an exception
-    of its progress handler and reports 'interrupted', so the real reason is raised here."""
+    of its progress handler and reports 'interrupted', so the real reason is raised here. quick_check can give the
+    interrupt back as a row of text and end normally: that is a stop too."""
     stop: list[BaseException] = []
 
     def look() -> int:
@@ -236,6 +238,8 @@ def ticking(con: sqlite3.Connection, tick):
     con.set_progress_handler(look, TICK_OPS)
     try:
         yield
+        if stop:
+            raise stop[0]
     except sqlite3.OperationalError:
         if stop:
             raise stop[0] from None
@@ -657,13 +661,15 @@ def last_live_line(root: str) -> dict | None:
 
 def examine(root: str, max_age_hours: float) -> tuple[dict, list[tuple[str, str]], str]:
     """(the public facts of `status --json`, the alarms as (code, text for this machine), the newest set's name). The
-    facts hold numbers, times and fixed words only - never a set name, a folder or a path."""
-    good, bad, last, newest, name, alarms = [], {}, None, None, "", []
+    facts hold numbers, times and fixed words only - never a set name, a folder or a path. What was not read is null
+    and gives only its own code: a 0 or a second alarm would be a claim that nobody measured."""
     try:
         good, bad = survey(root)
     except OSError as e:
-        alarms.append(("unreadable", f"the backup folder cannot be read ({type(e).__name__})"))
-    alarms += [("damaged", f"the set {d} is damaged: {why}") for d, why in bad.items()]
+        text = f"the backup folder cannot be read ({type(e).__name__})"
+        return not_measured("folder_unreadable"), [("folder_unreadable", text)], ""
+    last, newest, name = None, None, ""
+    alarms = [("damaged", f"the set {d} is damaged: {why}") for d, why in bad.items()]
     if good:
         name, newest = os.path.basename(good[0]), utc_time(read_manifest(good[0])["started_utc"])
         age = (utcnow() - newest).total_seconds() / 3600
@@ -672,20 +678,25 @@ def examine(root: str, max_age_hours: float) -> tuple[dict, list[tuple[str, str]
         elif not age <= max_age_hours:
             alarms.append(("too_old", f"the newest set is older than {max_age_hours:.0f} h"))
     else:
-        alarms.append(("too_old", "there is no complete backup set of the live service"))
+        alarms.append(("no_set", "there is no complete backup set of the live service"))
     try:
         last = last_live_line(root)
+        if not last or last["result"] != "OK":
+            alarms.append(("last_run_not_ok", "the last run did not make a backup"))
+        elif last.get("not_removed"):
+            alarms.append(("not_removed", "expired sets could not be removed and still use the disk: "
+                                          f"{last['not_removed']}"))
     except (OSError, ValueError) as e:
-        alarms.append(("unreadable", f"the log cannot be read ({type(e).__name__})"))
-    if not last or last["result"] != "OK":
-        alarms.append(("last_run_not_ok", "the last run did not make a backup"))
-    elif last.get("not_removed"):
-        alarms.append(("not_removed", f"expired sets could not be removed and still use the disk: {last['not_removed']}"))
+        alarms.append(("log_unreadable", f"the log cannot be read, so the last run is not known ({type(e).__name__})"))
     facts = {"ok": not alarms, "newest_utc": newest.isoformat(timespec="seconds") if newest else None,
              "good": len(good), "damaged": len(bad),
              "last_run": {"utc": last["utc"], "result": last["result"]} if last else None,
              "alarms": sorted({code for code, _text in alarms})}
     return facts, alarms, name
+
+
+def not_measured(code: str) -> dict:
+    return {"ok": False, "newest_utc": None, "good": None, "damaged": None, "last_run": None, "alarms": [code]}
 
 
 def status(root: str, max_age_hours: float, log=print) -> bool:
@@ -703,21 +714,17 @@ def status(root: str, max_age_hours: float, log=print) -> bool:
 def status_json(max_age_hours: float) -> int:
     """One JSON line on standard output and nothing else, whatever goes wrong. An error gives a code, not its text:
     the text of an error can hold a path."""
-    facts, code = {"ok": False, "newest_utc": None, "good": 0, "damaged": 0, "last_run": None, "alarms": []}, 1
     try:
         root = backup_root()
     except Refused:
-        root = None
+        print(json.dumps(not_measured("not_configured")), flush=True)
+        return 2
     try:
-        if root is None:
-            facts["alarms"], code = ["not_configured"], 2
-        else:
-            facts, _alarms, _name = examine(root, max_age_hours)
-            code = 0 if facts["ok"] else 1
-    except Exception:                                  # noqa: BLE001 - the reader needs a line, not a traceback
-        facts["alarms"] = ["unreadable"]
+        facts, _alarms, _name = examine(root, max_age_hours)
+    except Exception:                                    # noqa: BLE001 - the reader needs a line, not a traceback
+        facts = not_measured("folder_unreadable")
     print(json.dumps(facts), flush=True)
-    return code
+    return 0 if facts["ok"] else 1
 
 
 # ---- restore ---------------------------------------------------------------------------------------------
