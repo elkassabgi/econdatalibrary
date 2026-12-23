@@ -518,7 +518,7 @@ def _desktop_verdicts(records, now, settings=None, units=None) -> dict:
     """The fields of the beat about the passes, from their records and the updater's own lists (updater/pass_plan.py). All
     empty before T0: updater-daily's health gate reads the route then (updater/health.py route_silence)."""
     out = {"desktop_pass_small_problem": None, "desktop_pass_big_problem": None, "desktop_pass_starved_problem": None,
-           "desktop_pass_big_unfinished": [], "desktop_pass_big_refused": []}
+           "desktop_pass_never_finish": [], "desktop_pass_big_unfinished": [], "desktop_pass_big_refused": []}
     from core import cutover                                 # noqa: PLC0415
     if not cutover.is_cut_over():
         return out
@@ -537,19 +537,22 @@ def _desktop_verdicts(records, now, settings=None, units=None) -> dict:
             out["desktop_pass_starved_problem"] = (f"{len(bad)} daily source(s) without a finished run on "
                                                    f"{settings['starved_days']} days in a row: "
                                                    + ", ".join(f"{s} ({why})" for s, why in sorted(bad.items())))
+    out["desktop_pass_never_finish"] = pass_plan.never_finish(units, now, settings)
     late = pass_plan.big_late(units, now, settings)
     out["desktop_pass_big_unfinished"], out["desktop_pass_big_refused"] = late["unfinished"], late["refused"]
     return out
 
 
 def _desktop_pass_problem(body, now) -> "str | None":
-    """Why the desktop passes are NOT healthy, or None, from the fields of a beat: the lock (a pass that hangs) and the three
-    verdicts of _desktop_verdicts. Nothing to judge before T0."""
+    """Why the desktop passes are NOT healthy, or None, from the fields of a beat: the lock (a pass that hangs), the three
+    verdicts of _desktop_verdicts and the sources that never finish. Nothing to judge before T0."""
     from core import cutover                                 # noqa: PLC0415
     if not cutover.is_cut_over():
         return None
     why = [body[k] for k in ("desktop_pass_small_problem", "desktop_pass_big_problem", "desktop_pass_starved_problem")
            if body.get(k)]
+    if body.get("desktop_pass_never_finish"):
+        why.append("stopped before the end in each of the last runs: " + ", ".join(body["desktop_pass_never_finish"]))
     rec = body.get("desktop_pass")
     if not isinstance(rec, dict) or "unreadable" in rec:
         why.append(f"the pass's own files cannot be read ({(rec or {}).get('unreadable') if isinstance(rec, dict) else rec})")

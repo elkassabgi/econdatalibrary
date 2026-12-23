@@ -307,6 +307,25 @@ def big_late(units: dict, now: dt.datetime, settings: dict) -> dict:
     return {"unfinished": sorted(late), "refused": sorted(refused)}
 
 
+def never_finish(units: dict, now: dt.datetime, settings: dict) -> list:
+    """The sources, daily or not, whose last stopped_runs runs were all opened and cut before they ended: by the watchdog, by
+    the hard end of the pass or by a crash. Such a source is tried again and again and never gets through.
+
+    A run that ended by itself, good or bad, breaks the row. A run that the pass did not open does not count. The unit that
+    was opened last in a pass of today is left out until that pass is complete: it may be open now."""
+    n, today, runs = int(settings["stopped_runs"]), day_of(now, settings), {}
+    for day in sorted(units.get("days") or {}):
+        for name in PASSES:
+            p = units["days"][day].get(name) or {}
+            tried = p.get("attempted") or []
+            for s in tried:
+                if s in (p.get("ended") or []):
+                    runs.setdefault(s, []).append(True)
+                elif day != today or p.get("complete") or s != tried[-1]:
+                    runs.setdefault(s, []).append(False)
+    return sorted(s for s, r in runs.items() if len(r) >= n and not any(r[-n:]))
+
+
 def measured_here(units: dict) -> set:
     """The sources with a finished run in this file, i.e. on this computer."""
     return {s for d in (units.get("days") or {}).values() for p in d.values() for s in p.get("finished") or []}

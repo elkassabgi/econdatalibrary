@@ -139,6 +139,27 @@ def test_a_big_source_that_is_late_or_refused_is_named():
     assert P.big_late({"days": {}, "since": None}, noon, S) == {"unfinished": [], "refused": []}
 
 
+def test_a_source_that_is_stopped_three_times_is_named_daily_or_not():
+    def runs(*rows, **last):
+        days = {f"2026-12-{20 + i}": {"small": {"attempted": ["m", "z"], "ended": ["z"] + (["m"] if ok else []), "complete": True}}
+                for i, ok in enumerate(rows)}
+        days[max(days)]["small"].update(last)
+        return {"since": "2026-12-20", "daily": ["z"], "days": days}
+    later, same_day = at("2026-12-29 12:00"), at("2026-12-22 09:00")
+    assert P.never_finish(runs(True, False, False, False), later, S) == ["m"]
+    assert P.never_finish(runs(False, False), later, S) == [], "two are not three"
+    assert P.never_finish(runs(False, False, True), later, S) == [], "the last one ended"
+    assert P.never_finish(runs(False, True, False, False), later, S) == [], "not one after the other"
+    gap = runs(False, False, False)
+    gap["days"]["2026-12-28"] = {"small": {"due": ["m"], "attempted": ["z"], "ended": ["z"], "complete": True}}
+    assert P.never_finish(gap, later, S) == ["m"], "a pass that did not open it says nothing"
+    open_now = runs(False, False, False, attempted=["z", "m"], complete=False)
+    assert P.never_finish(open_now, same_day, S) == [], "it may be open now"
+    assert P.never_finish(open_now, later, S) == ["m"], "the hard end cut it"
+    assert P.never_finish(runs(False, False, False, complete=False), same_day, S) == ["m"], "another unit was opened after it"
+    assert P.never_finish({"days": {}}, later, S) == []
+
+
 # ---- who is in which pass --------------------------------------------------------------------------------------------
 def test_every_entry_of_the_registry_is_in_one_pass_or_has_a_reason():
     entries = registry.load()["sources"]
@@ -290,6 +311,9 @@ FAULTS = {
                                       lambda M: M.step_limit_min(45 * 60, False, S) == 180),
     "the big pass goes on over turn 2": ('return at if started < at else None', 'return None',
                                          lambda M: M.opens_until("big", at("2026-12-28 15:00"), "2026-12-28", S) == at("2026-12-28 18:00")),
+    "an end does not break the row": ('runs.setdefault(s, []).append(True)', 'pass',
+                                      lambda M: M.never_finish({"days": {f"2026-12-2{i}": {"small": {"attempted": ["m"], "ended": ["m"] * (i == 2), "complete": True}}
+                                                                         for i in range(4)}}, at("2026-12-29 12:00"), S) == []),
     "a refused source is not named": ('all(s in (r.get("refused") or [])', 'all(False and s in (r.get("refused") or [])',
                                       lambda M: M.big_late(_days({}, big={"due": ["y"], "refused": ["y"]}), at("2026-12-29 12:00"), S)["refused"] == ["y"]),
 }

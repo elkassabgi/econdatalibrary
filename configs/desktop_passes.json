@@ -55,25 +55,26 @@
     "max_pass": {"small": 50, "second": 50, "big": 170}
   },
   "starved_days": 2,
+  "stopped_runs": 3,
   "exceptions": {
     "unctad_tradefoodprocbycat": {
       "reason": "desktop_lane: skip in the registry; it needs ONE supervised run (run_local_heavy.ps1 -Only) that finishes, with its time written down, then the big pass",
-      "who": "condition C13 of the T0 review, to be confirmed by the coordinator",
+      "who": "condition C13 of the T0 review; confirmed by the coordinator until the supervised run gives a measured time",
       "date": "2026-12-23"
     },
     "unctad_tradefoodcatbyproc": {
       "reason": "desktop_lane: skip in the registry; it needs ONE supervised run (run_local_heavy.ps1 -Only) that finishes, with its time written down, then the big pass",
-      "who": "condition C13 of the T0 review, to be confirmed by the coordinator",
+      "who": "condition C13 of the T0 review; confirmed by the coordinator until the supervised run gives a measured time",
       "date": "2026-12-23"
     },
     "unctad_biotrademerch": {
       "reason": "desktop_lane: skip in the registry; it was stopped after 527.8 min; it needs ONE supervised run (run_local_heavy.ps1 -Only) that finishes, with its time written down, then the big pass",
-      "who": "condition C13 of the T0 review, to be confirmed by the coordinator",
+      "who": "condition C13 of the T0 review; confirmed by the coordinator until the supervised run gives a measured time",
       "date": "2026-12-23"
     },
     "usda": {
       "reason": "desktop_lane: skip in the registry, a rollout hold (PR 300, PR 303); it needs its first supervised run (run_local_heavy.ps1 -Only), then the big pass",
-      "who": "condition C13 of the T0 review, to be confirmed by the coordinator",
+      "who": "condition C13 of the T0 review; confirmed by the coordinator until the supervised run gives a measured time",
       "date": "2026-12-23"
     }
   }
