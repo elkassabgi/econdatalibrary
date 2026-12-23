@@ -66,15 +66,13 @@ def test_no_stored_row_is_lost_when_the_release_starts_later(world):
     assert _of(world, ENDED) == _as_ended(old)
 
 
-def test_a_table_with_no_labels_entry_keeps_every_series(world):
+def test_a_table_with_no_labels_entry_is_never_kept_as_ended(world):
+    """Its old codes have no meaning that anybody can read (8 of the re-shaped tables)."""
     world.plant(labels=labels_doc(entry=False))
     rc, out, r = _dry(world)
-    assert rc == T.OK, out
-    old = _of(world, PRE)
+    assert rc == T.REFUSED and "nobody can say what the codes" in out, out
     rc, out = _apply(world, r, "--keep-ended", TABLE)
-    assert rc == T.OK, out
-    assert _of(world, ENDED) == _as_ended(old)
-    assert ENDED not in json.loads(world.s3.obj[LAB_KEY])
+    assert rc == T.REFUSED and world.s3.obj == world.before
 
 
 def test_a_second_reshape_takes_the_next_free_ended_id(world):
@@ -273,7 +271,9 @@ def test_a_quarantined_table_is_never_kept_as_ended(world, monkeypatch):
 def test_the_values_flag_and_the_ended_flag_work_together(world):
     """What the rows prove goes to the new series; only the rest is kept as ended."""
     extra = [(f"{PRE}:Kyn=0:Eining=2", END(y), 5.0) for y in OLD_YEARS]
-    world.plant(rows=stored_rows(extra_old=extra), labels=labels_doc(entry=False))
+    # a labels entry whose names for Kyn are not the release's: no match by label, but the old codes can be read
+    lab = labels_doc(kyn={"0": "Both", "1": "Men", "2": "Women"}, ein=dict(OLD_EIN, **{"2": "P90/P10"}))
+    world.plant(rows=stored_rows(extra_old=extra), labels=lab)
     rc, out = world.run(Pub(new_vars()), "--table", TABLE, "--by-values", TABLE, "--keep-ended", TABLE)
     r = world.receipt()
     assert rc == T.OK, out
