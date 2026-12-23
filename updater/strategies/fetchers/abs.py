@@ -144,10 +144,30 @@ BUDGET_MIN = float(os.environ.get("AQUEDUCT_ABS_BUDGET_MIN", "35"))
 # A PUBLISHER THAT ANSWERS NOTHING IS NOT ASKED 1,222 TIMES (2026-12-23). The ABS took its services offline
 # until 2027-01-04 (its own notice; the API answers 503). Each fetch then spends its whole retry budget, about
 # 50 s: daily run 51341499501 made 45 fetches, 45 failed, and the pass took 2,415 s of the run's 290 minutes,
-# every day of the outage. So when the FIRST `OUTAGE_AFTER` fetches of a pass all fail, the pass stops asking.
+# every day of the outage. So when the FIRST `OUTAGE_AFTER` fetches of a pass all fail, the pass waits
+# `OUTAGE_WAIT_MIN` minutes and asks ONE light question (_answers). No answer: the pass stops asking. An answer:
+# the pass goes on and counts again from zero. The wait is there because eight failures are only about 7 minutes,
+# and a short fault must not end a pass: a `partial` unit can wait days for its next one (review A1 of PR 389).
 # One answered fetch switches this off for the pass. The status is not changed: the failures are still
 # transient sub-units and the flows not asked are deferred, so the pass is `partial` and stays in the gate.
 OUTAGE_AFTER = 8
+OUTAGE_WAIT_MIN = 10.0
+
+
+def _answers(sess) -> bool:
+    """One GET for the last value of one catalogued series: does the data service answer? 404 is an answer.
+    No retry, and the wait for a first byte is short: this is the question that ends a pass."""
+    flow = HEAD_FLOWS[0]
+    url = f"{ing.BASE}/data/{flow}/{sorted(CATALOGUED_KEYS[flow])[0]}"
+    try:
+        r = sess.get(url, params={"format": "csvfile", "lastNObservations": 1}, stream=True, timeout=(15, 60))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[abs] probe: {type(exc).__name__} - {str(exc)[:160]}", flush=True)
+        return False
+    code = r.status_code
+    r.close()
+    print(f"[abs] probe: HTTP {code}", flush=True)
+    return code in (200, 404)
 
 
 def _flow_max_obs(path: str):
@@ -244,6 +264,7 @@ def update(unit, since) -> Result:
     dl = Deadline(minutes=BUDGET_MIN)
     deferred = 0
     answered = unanswered = 0               # fetches of this pass (OUTAGE_AFTER)
+    outage = False                          # the publisher answered nothing, also not the probe after the wait
 
     # ROTATE THE STARTING POINT, OR THE BUDGET STARVES THE TAIL FOREVER.
     # blob.list_parquets returns SORTED names, so a fixed budget over a fixed order works
@@ -290,7 +311,12 @@ def update(unit, since) -> Result:
         # (budget 35 min)"). The unit vintage is still NOT advanced and the remainder drains
         # on the next tick, so nothing is silently skipped. Without this a single source can
         # consume the whole 300-minute job and every runner byte.
-        outage = answered == 0 and unanswered >= OUTAGE_AFTER
+        if not outage and answered == 0 and unanswered >= OUTAGE_AFTER and not dl.spent():
+            wait = min(OUTAGE_WAIT_MIN * 60.0, max(0.0, dl.budget - dl.elapsed_min() * 60.0))
+            print(f"[abs] no answer to the first {unanswered} fetches; one probe after {wait / 60:.1f} min", flush=True)
+            time.sleep(wait)
+            outage = not _answers(sess)
+            unanswered = unanswered if outage else 0
         if outage or dl.spent():
             if fn in owed_this_cycle:          # attempted earlier this cycle: not owed
                 deferred += 1
@@ -456,8 +482,8 @@ def update(unit, since) -> Result:
                   f"point (check the budget, not the rotation)") if head_ran else
                  "NO flow was attempted at all — the bookmark is unchanged, so the source's next "
                  "pass retries this same point (check the budget, not the rotation)")
-        stop = (f"NO ANSWER from the ABS to the first {unanswered} fetches, stopped"
-                if answered == 0 and unanswered >= OUTAGE_AFTER else f"BUDGET {BUDGET_MIN:.0f} min spent")
+        stop = (f"NO ANSWER from the ABS to {unanswered} fetches and to the probe after the wait, stopped"
+                if outage else f"BUDGET {BUDGET_MIN:.0f} min spent")
         print(f"[abs] {stop} after {dl.elapsed_min():.1f} min — "
               f"{deferred}/{len(pfiles)} flow(s) still owed this cycle; {where} "
               f"(run reports partial, vintage not advanced)", flush=True)
