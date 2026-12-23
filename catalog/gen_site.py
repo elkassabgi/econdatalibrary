@@ -1611,6 +1611,10 @@ PUBLISHER_CITATIONS = load_publisher_citations()
 LIBRARY_CLAUSE = "Compiled and redistributed by the Elkassabgi Data Library."
 FAO_NOTE = ('FAO asks for two dates in this citation: the year of its last update, after "FAO.", and the day of your '
             'download, before the address ("Accessed on 5 March 2027").')
+# FAO closed these datasets; the FAO dataset that feeds them now (updater/strategies/fetchers/_faostat_maps/*.json). The
+# notes of ga, gb, ge and qp are in publisher_citations.json; the ended ones are in updater/discontinued.yaml.
+FAO_MOVED = {"fao_ep": "Pesticides Use", "fao_gr": "Emissions from Crops", "fao_gy": "Emissions from Crops",
+             "fao_qa": "Crops and livestock products", "fao_ql": "Crops and livestock products"}
 
 # Words in a stored citation that describe our own work, not the publisher's data. Each is removed or said
 # plainly; the catalogue text itself is a separate, reviewed write.
@@ -2342,7 +2346,9 @@ def build_record(sid, src, lic, roll, side, s5=None):
     if not own.get("citation") and reservable and not rec["not_yet_served"]:
         rec["citation_long"] = source_citation(rec, rec["citation_long"] or rec["citation_short"])
         if sid.startswith("fao_") and not rec["citation_note"]:
-            rec["citation_note"] = FAO_NOTE
+            rec["citation_note"] = FAO_NOTE + (
+                f' FAO has closed this dataset. New values come from its dataset "{FAO_MOVED[sid]}"; a series that FAO no '
+                'longer publishes stops at its last value.' if sid in FAO_MOVED else "")
     return rec
 
 

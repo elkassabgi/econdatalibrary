@@ -85,6 +85,14 @@ def test_a_faostat_citation_has_the_form_that_fao_asks_for(G, name, want):
     assert "the year of its last update" in rec["citation_note"]
 
 
+def test_a_closed_fao_dataset_says_which_one_feeds_it(G):
+    name = "FAOSTAT (Food and Agriculture Organization of the United Nations) - domain QL (Livestock primary)"
+    assert 'from its dataset "Crops and livestock products"' in _rec(G, "fao_ql", name=name)["citation_note"]
+    assert "closed" not in _rec(G, "fao_et", name=name)["citation_note"], "control"
+    for sid in G.FAO_MOVED:
+        assert sid not in G.DISCONTINUED and sid not in G.PUBLISHER_CITATIONS, sid
+
+
 def test_the_oa_citation_does_not_say_cc_by_4(G):
     rec = _rec(G, "fao_oa", name="FAOSTAT (Food and Agriculture Organization of the United Nations) - domain OA (Annual population)",
                homepage="https://www.fao.org/faostat/en/")
