@@ -135,27 +135,45 @@ def _served_tables(source: str):
 DEFECTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flowgrain_known_store_defects.txt")
 
 
+MADE_UP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cbs_x_code_tables.json")
+
+
+def named_defects() -> set:
+    """The ids of DEFECTS. A missing file raises: nothing is written unguarded."""
+    with open(DEFECTS, encoding="utf-8") as fh:
+        return {ln.split("\t", 1)[0].strip() for ln in fh if ln.strip() and not ln.startswith("#")}
+
+
+def is_repaired(sid: str, rule: str | None) -> bool:
+    """Was this table of MADE_UP published from a file of the date rule that repairs it? Then the reason why it stands in
+    DEFECTS is gone, and its dates are right before a person takes the name off."""
+    with open(MADE_UP, encoding="utf-8") as fh:
+        doc = json.load(fh)
+    src, _, tid = sid.partition(":")
+    return src == "cbs_nl" and tid in doc["tables"] and (rule or "") >= doc["rule"]
+
+
 def refresh_dates(con, sources, path: str, apply: bool) -> int:
     """Set start_date/end_date of catalogued tables from the dates.tsv of tools/publish_local_crawl.py, which
     holds the dates of files it published and read back. Two empty dates mean that no row of the table has a date: both
     become NULL, so that a wrong old range does not stay public. Rows are INSERT OR IGNORE below, so a table's public dates
     otherwise stay those of the day it was listed. Prints the ids for `core/sync_catalog_d1.py --ids-file`.
 
-    No date is written for an id of tools/flowgrain_known_store_defects.txt: its stored range is itself wrong. Take a
-    name off that list only after its table was crawled again and published."""
-    with open(DEFECTS, encoding="utf-8") as fh:                       # a missing file raises: nothing is written unguarded
-        named = {ln.split("\t", 1)[0].strip() for ln in fh if ln.strip() and not ln.startswith("#")}
+    No date is written for an id of tools/flowgrain_known_store_defects.txt: its stored range is itself wrong - unless the
+    fourth column says that the published file was made by the date rule that repairs it (is_repaired). Take a name off that
+    list only after its table was crawled again and published."""
+    named = named_defects()
     changed = []
     with open(path, encoding="utf-8") as fh:
         for ln in fh:
             if not ln.strip():
                 continue
-            sid, lo, hi = ln.rstrip("\n").split("\t")
+            sid, lo, hi, *rule = ln.rstrip("\n").split("\t")
             none = lo == hi == ""
             if sid.split(":", 1)[0] not in sources or lo > hi \
-                    or not (none or all(re.fullmatch(r"\d{4}-\d\d-\d\d", x) for x in (lo, hi))):
+                    or len(rule) > 1 or not (none or all(re.fullmatch(r"\d{4}-\d\d-\d\d", x) for x in (lo, hi))):
                 raise SystemExit(f"--dates-from: bad line {ln!r}; nothing written")
-            if sid in named:
+            if sid in named and not is_repaired(sid, rule[0] if rule else None):
                 print(f"  {sid}: REFUSED {lo}..{hi}: named in {os.path.basename(DEFECTS)}")
                 continue
             lo, hi = (None, None) if none else (lo, hi)
@@ -180,6 +198,7 @@ def main(argv=None) -> int:
     ap.add_argument("sources", nargs="+", choices=sorted(SOURCES))
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--dates-from", help="only refresh the dates of the tables in this file; no table is added")
+    ap.add_argument("--exclude-from", help="a file with one table id per line that is not listed, although a file is served")
     a = ap.parse_args(argv)
 
     con = catalog_path.connect(write=True, timeout=180)
@@ -190,6 +209,10 @@ def main(argv=None) -> int:
         finally:
             con.close()
     total_new = 0
+    barred = set()
+    if a.exclude_from:                                                # a missing file raises: nothing is listed unguarded
+        with open(a.exclude_from, encoding="utf-8") as fh:
+            barred = {ln.strip() for ln in fh if ln.strip()}
 
     for src in a.sources:
         lic, title_file = SOURCES[src]
@@ -211,6 +234,9 @@ def main(argv=None) -> int:
             sid = f"{src}:{tid}"
             if sid in existing:
                 skipped += 1
+                continue
+            if tid in barred:
+                print(f"  {sid}: NOT listed: a person took it out or forbade it")
                 continue
             # THE SIZE CEILING IS THE DERIVE'S OWN, IMPORTED (R469, R658). Two cbs_nl
             # tables are deliberately not listed by the worker - 37824 at 1,886,692,500 rows

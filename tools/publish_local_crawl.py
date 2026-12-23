@@ -41,8 +41,20 @@ the catalogue step lists them (catalogue_step). A refusal is remembered (fingerp
 --only. <work>/<source>/status.json goes to the daily mail through tools/guard_heartbeat.py. NOTHING IS EVER DELETED: the
 mail says how many backups there are and their size. The PUBLIC catalogue (D1) is not written: its sync is switched off by a
 decision of the owner (R542, R1602). The API answers 404 for an id that D1 does not hold (api/worker/src/series.ts, step 1),
-so until T0 a NEW table is stored and in the local catalogue, but no user can find or download it. The ids wait in
-catalogue_owed.txt, and the mail says how many tables wait.
+so until T0 a NEW table is stored and in the local catalogue, but no user can find or download it, and a corrected date stays
+the old one in public. The ids wait in catalogue_owed.txt, and the mail says how many tables wait.
+
+BEFORE THE FIRST UPLOAD a person does three things; until then --apply refuses, and a round says why in the mail:
+  * the limit of changed values: take it from a full dry run, set MAX_CHANGED and LIMIT_MEASURED here, by a reviewed commit;
+  * <work>/<source>/never_publish.txt: one table and the reason per line (an empty file = none). Such a table is never
+    uploaded and never listed in the catalogue, by nobody. A missing file stops the uploads: it could be a lost one;
+  * <work>/ENABLED.
+A table that was in the catalogue and is not there now was taken out by somebody: it is not new, it waits for a person.
+
+TIME. --max-hours is for the whole run, all sources together, waiting included. Between two tables, and between two files of
+the first md5 pass, the run looks at the clock and the STOP file, and waits while the heavy pass runs, QUIET_PYTHON exists,
+or it is 02:00 to 06:00 in Chicago (the nightly backup). A run that hangs is ended by HANG_GRACE_S after its limit: a
+killed run is completed by the next one.
 
 WITHOUT --round the catalogue is not touched. <work>/<source>/dates.tsv lists the first and last date of every published table for
 `tools/catalog_table_grain.py --dates-from` (both empty: the table has no dated row). It is made from the receipts at the
@@ -58,6 +70,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import faulthandler
 import gzip
 import hashlib
 import json
@@ -80,7 +93,7 @@ from updater import writer_lock  # noqa: E402
 
 LIVE_DATA = r"E:\research\econfindatalibrary\data\clean_full"
 DEFAULT_WORK = writer_lock.LOCAL_PUBLISH_WORK
-JUDGE = "2026-12-23"                # change it with judge(), compare() or re_dated(): remembered refusals are then judged again
+JUDGE = "2026-12-23b"               # change it with judge(), compare() or re_dated(): remembered refusals are then judged again
 SETTLE_S = 600                      # a file younger than this may still be replaced by the crawler's next step
 SMALL_ROWS = 2_000_000              # up to here the CSV is made in memory, as core.derive_csv makes it
 MAX_OBJECT = 5 * 1024 ** 3          # one conditional PUT
@@ -94,9 +107,16 @@ REASONS = ("lost_rows", "more_empty", "null_keys_or_dates", "mostly_empty", "imp
            "served_is_newer", "changed_values")
 # A table where a larger share of the served values has another value now waits for a person: a parser fault, a shifted
 # period and a rebased index all look like that. PROVISIONAL: no local file could be read on 2026-12-23. Every dry run prints
-# the measured shares ("changed share"); set the limit from those of the first full dry run.
+# the measured shares ("changed share"); set the limits from those of the first full dry run.
 MAX_CHANGED = 0.20
-MIN_CHANGED = 100                   # ... and at least this many values: in a table of 20 rows a normal revision is 20%
+MIN_CHANGED = 100                   # a small table may change more: up to this many values,
+SMALL_SHARE = 0.50                  # ... but never more than this share (see change_limit)
+LIMIT_MEASURED = ""                 # the date and the output file of that dry run. While it is empty, --apply is refused
+YEAR_TO_DATE = "period_span=year-to-date"     # jobs/ingest_cbs_nl.py YEAR_TO_DATE: the running year, another value every month
+CSV_RULE_KEY = "date-rule"          # the crawler's date rule in the metadata of the CSV that users get
+QUIET_FILE = r"F:\work\econ_finish\QUIET_PYTHON"             # its presence asks every program of this workstation to wait
+BACKUP_HOURS = (2, 6)               # America/Chicago; tools/cadence_decision.ps1 Get-BackupWindowHold has the same window
+HANG_GRACE_S = 2 * 3600             # a run is ended by force this long after its time limit
 
 
 class Hold(Exception):
@@ -225,7 +245,8 @@ def load_made_up(path: str | None = None) -> dict:
 
 def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = False) -> dict:
     """What a user of `old` loses, gains or sees changed when `new` replaces it. Every number counts COPIES.
-    Rows without a key are left out of both sides when either side is a CSV: the CSV never carried them."""
+    Rows without a key are left out of both sides when either side is a CSV: the CSV never carried them. year_to_date: the
+    part of lost_rows and changed_values that is in rows of the running year (see counted)."""
     where = " WHERE k IS NOT NULL" if (old_csv or new_csv) else ""
     con.execute("DROP TABLE IF EXISTS pairs")
     con.execute(
@@ -239,14 +260,34 @@ def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = F
         "SELECT coalesce(sum(o),0), coalesce(sum(n),0), coalesce(sum(greatest(o-n,0)),0), "
         "coalesce(sum(greatest(n-o,0)),0), coalesce(sum(gone),0), coalesce(sum(came),0), "
         # more empty copies than the added rows explain: a value that a user had is empty now
-        "coalesce(sum(greatest(coalesce(ne,0) - coalesce(oe,0) - greatest(n-o,0), 0)),0) FROM pairs").fetchone()
+        "coalesce(sum(greatest(coalesce(ne,0) - coalesce(oe,0) - greatest(n-o,0), 0)),0), "
+        f"coalesce(sum(greatest(o-n,0)) FILTER (contains(k, '{YEAR_TO_DATE}')),0), "
+        f"coalesce(sum(gone) FILTER (contains(k, '{YEAR_TO_DATE}')),0) FROM pairs").fetchone()
     k = con.execute("SELECT count(*) FILTER (n=0), count(*) FILTER (o=0) FROM "
                     "(SELECT k, sum(o) o, sum(n) n FROM pairs GROUP BY k)").fetchone()
     con.execute("DROP TABLE pairs")
-    old_rows, new_rows, lost, added, gone, came, emptied = (int(x) for x in r)
+    old_rows, new_rows, lost, added, gone, came, emptied, y_lost, y_gone = (int(x) for x in r)
     return {"old_rows": old_rows, "new_rows": new_rows, "lost_rows": lost, "new_rows_added": added,
             "changed_values": gone - lost, "became_empty": emptied, "keys_gone": int(k[0]), "keys_new": int(k[1]),
+            "year_to_date": {"lost_rows": y_lost, "changed_values": y_gone - y_lost},
             "same": gone == 0 and came == 0}
+
+
+def counted(c: dict) -> tuple:
+    """(lost rows, changed values) of one comparison that a person must judge. A repaired table is judged by its comparison
+    without the period (re_dated). In every other one the rows of the running year are left out: their value is another one
+    each month, and they end when the year is complete - but they may only end when at least as many rows came."""
+    if "re_dated" in c:
+        return c["re_dated"]["lost_rows"], c["re_dated"]["changed_values"]
+    y = c["year_to_date"]
+    ended = y["lost_rows"] if y["lost_rows"] <= c["new_rows_added"] else 0
+    return c["lost_rows"] - ended, c["changed_values"] - y["changed_values"]
+
+
+def change_limit(old_rows: int) -> float:
+    """How many values may change without a person: 20% of a table of 500 rows or more, 100 values
+    of one of 200 to 500 rows, half of a smaller one."""
+    return max(MAX_CHANGED * old_rows, min(MIN_CHANGED, SMALL_SHARE * old_rows))
 
 
 def re_dated(con, old: str, new: str, tid: str, *, old_csv: bool = False) -> dict:
@@ -276,11 +317,9 @@ def judge(facts: dict, versus: list, allow: dict) -> list:
              "mostly_empty": facts["rows"] - facts["values"] if facts["values"] < MOSTLY_EMPTY * facts["rows"] else 0,
              "impossible_dates": sum(1 for x in (facts["start"], facts["end"])
                                      if x and not YEARS[0] <= int(x.lstrip("-").split("-")[0]) <= YEARS[1]),
-             # a repaired table is judged by its comparison without the period (re_dated)
-             "lost_rows": max([c.get("re_dated", c)["lost_rows"] for c in versus], default=0),
+             "lost_rows": max([counted(c)[0] for c in versus], default=0),
              "served_is_newer": 1 if facts.get("served_is_newer") else 0,
-             "changed_values": max([n for c in versus for n in [c.get("re_dated", c)["changed_values"]]
-                                    if n >= max(MIN_CHANGED, MAX_CHANGED * c["old_rows"])], default=0),
+             "changed_values": max([counted(c)[1] for c in versus if counted(c)[1] > change_limit(c["old_rows"])], default=0),
              "more_empty": max([c["became_empty"] for c in versus], default=0)}
     return [f"{k}: {n:,}" + (f" (allowed up to {allow[k]:,})" if k in allow else "")
             for k, n in found.items() if n > allow.get(k, 0)]
@@ -364,14 +403,24 @@ class Publisher:
 
     def fingerprint(self, tid: str, md5: str, served: dict) -> list:
         """What a refusal was made from. While it is the same, the answer is the same."""
-        return [JUDGE, md5, *[(served.get(k) or {}).get("etag") for k in (self.pq_key(tid), self.csv_key(tid))],
+        return [f"{JUDGE}/{MAX_CHANGED}/{MIN_CHANGED}/{SMALL_SHARE}", md5,
+                *[(served.get(k) or {}).get("etag") for k in (self.pq_key(tid), self.csv_key(tid))],
                 self.reasons.get(tid, {}), self.made_up["rule"] if tid in self.made_up.get("tables", {}) else None]
 
-    def versus(self, con, old: str, snap: str, tid: str, *, old_csv: bool = False) -> dict:
+    def versus(self, con, old: str, snap: str, tid: str, *, old_rule: str, old_csv: bool = False) -> dict:
+        """compare(), and re_dated() ONLY while the served object still is one of the old date rule: later, a shift of
+        dates in a listed table is a fault like in every other table."""
         c = compare(con, old, snap, old_csv=old_csv)
-        if self.source == "cbs_nl" and tid in self.made_up["tables"] and (c["lost_rows"] or c["changed_values"]):
+        if self.source == "cbs_nl" and tid in self.made_up["tables"] and old_rule < self.made_up["rule"] \
+                and (c["lost_rows"] or c["changed_values"]):
             c["re_dated"] = re_dated(con, old, snap, tid, old_csv=old_csv)
         return c
+
+    def csv_rule(self, key: str, old_csv: dict, old_pq: dict | None, pq_rule: str) -> str:
+        """The date rule of the served CSV: written in its metadata by this tool; else that of a served parquet that is
+        not newer, because a CSV is made after its parquet."""
+        said = ((self.store.head_meta(key) or {}).get("Metadata") or {}).get(CSV_RULE_KEY, "")
+        return said or (pq_rule if old_pq and old_csv["modified"] >= old_pq["modified"] else "")
 
     def newer_than_ours(self, key: str, obj: dict, src_mtime: float) -> bool:
         """The served object was written after the local file, by somebody else: it may hold a later version."""
@@ -462,6 +511,7 @@ class Publisher:
             con, spill = _duck(self.tmp, self.a.mem_gb, self.a.threads)
             facts = describe(con, snap)
             facts["made_up_dates"] = made_up_dates(snap, self.source, tid, self.made_up)
+            facts["date_rule"] = pq_rule = file_rule(snap)
             out = {"md5": md5, "bytes": os.path.getsize(snap), "facts": facts, "publisher_stamp": stamp}
             if facts["made_up_dates"]:                                # no permission exists: compare nothing
                 return self.receipt(tid, "REFUSED", why=judge(facts, [], {}), seen=self.fingerprint(tid, md5, served), **out)
@@ -470,14 +520,16 @@ class Publisher:
             if old_pq and not pq_same:
                 p = os.path.join(box, "old.parquet")
                 self.store.download(pk, p, old_pq["etag"])
-                out["versus_parquet"] = self.versus(con, p, snap, tid)
+                pq_rule = file_rule(p)
+                out["versus_parquet"] = self.versus(con, p, snap, tid, old_rule=pq_rule)
                 versus.append(out["versus_parquet"])
                 pq_same = out["versus_parquet"]["same"]               # other bytes, the same rows: no upload
                 os.remove(p)
             if old_csv:
                 p = os.path.join(box, "old.csv.gz")
                 self.store.download(ck, p, old_csv["etag"])
-                out["versus_csv"] = self.versus(con, p, snap, tid, old_csv=True)
+                out["versus_csv"] = self.versus(con, p, snap, tid, old_csv=True,
+                                                old_rule=self.csv_rule(ck, old_csv, old_pq, pq_rule))
                 versus.append(out["versus_csv"])
                 os.remove(p)
             facts["served_is_newer"] = [k for k, obj, same in (
@@ -494,6 +546,8 @@ class Publisher:
             new_csv = os.path.join(box, "new.csv.gz")
             if not csv_same:
                 meta = self.make_csv(tid, box, rows, new_csv)
+                if facts["date_rule"]:
+                    meta[CSV_RULE_KEY] = facts["date_rule"]
                 if not compare(con, snap, new_csv, new_csv=True)["same"]:
                     raise Hold("the CSV that was made does not hold the parquet's rows")
                 out["csv_bytes"] = os.path.getsize(new_csv)
@@ -627,8 +681,10 @@ def last_writes(receipts: list) -> dict:
 
 
 def write_dates(path: str, receipts: list) -> int:
-    """dates.tsv: every table whose last receipt proves what is served. Empty dates = the table has no dated row."""
-    rows = [(f"{r['source']}:{t}", r["facts"].get("start") or "", r["facts"].get("end") or "")
+    """dates.tsv: every table whose last receipt proves what is served. Empty dates = the table has no dated row. A fourth
+    column names the crawler's date rule, when the published file has one."""
+    rows = [(f"{r['source']}:{t}", r["facts"].get("start") or "", r["facts"].get("end") or "",
+             *filter(None, [r["facts"].get("date_rule")]))
             for t, r in sorted(settled(receipts).items()) if r.get("facts")]
     with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as fh:
         fh.writelines("\t".join(x) + "\n" for x in rows)
@@ -690,9 +746,10 @@ def titles_of(source: str, folder: str) -> dict:
     return g.titles_of(source, folder)
 
 
-def catalogue_step(source: str, dates: str, owed: str | None) -> list:
+def catalogue_step(source: str, dates: str, owed: str | None, not_these: set) -> list:
     """List every published table that has no catalogue row, and refresh the dates. Returns the new ids. The ids of all
-    changed rows are added to `owed` (None after T0: the local catalogue is then the public one)."""
+    changed rows are added to `owed` (None after T0: the local catalogue is then the public one). `not_these`: tables that a
+    person took out or forbade; a file of them can still be served, and the listing would bring them back."""
     from core import catalog_path                                     # noqa: PLC0415
     from core.derive_csv import _catalog_ids                          # noqa: PLC0415
     from tools import catalog_table_grain as g                        # noqa: PLC0415
@@ -700,8 +757,11 @@ def catalogue_step(source: str, dates: str, owed: str | None) -> list:
     changed = dates + ".ids"
     if os.path.exists(changed):
         os.remove(changed)
+    skip = dates + ".not_listed"
+    with open(skip, "w", encoding="utf-8", newline="\n") as fh:
+        fh.writelines(t + "\n" for t in sorted(not_these))
     with catalog_path.write_session():
-        if g.main([source, "--apply"]) or g.main([source, "--dates-from", dates, "--apply"]):
+        if g.main([source, "--apply", "--exclude-from", skip]) or g.main([source, "--dates-from", dates, "--apply"]):
             raise Failed("the catalogue step refused")
     new = sorted({sid for sid, _s in _catalog_ids(None, [source])} - before)
     if owed:
@@ -719,12 +779,40 @@ def read_ids(path: str | None) -> set:
         return {ln.strip() for ln in fh if ln.strip()}
 
 
+def read_never(path: str) -> dict | None:
+    """{table: reason} from never_publish.txt, which a person fills; None when there is no such file. A line that cannot be
+    read stops the run: skipped, it would let the table through."""
+    if not os.path.exists(path):
+        return None
+    out = {}
+    with open(path, encoding="utf-8-sig") as fh:
+        for n, ln in enumerate(fh, 1):
+            ln = ln.strip()
+            if ln and not ln.startswith("#"):
+                tid, _, why = ln.replace("\t", " ").partition(" ")
+                if not _ID.match(tid) or not why.strip():
+                    raise SystemExit(f"REFUSING: {path} line {n}: needs a table id, a space and a reason")
+                out[tid] = why.strip()
+    return out
+
+
+def switched_off(a, work: str) -> str:
+    """Why nothing may be uploaded, or ''."""
+    if a.round and not os.path.exists(os.path.join(a.work, "ENABLED")):
+        return "no ENABLED file"
+    if not LIMIT_MEASURED:
+        return "the limit of changed values is not measured (LIMIT_MEASURED)"
+    if not os.path.exists(os.path.join(work, "never_publish.txt")):
+        return f"no never_publish.txt for {a.source} (an empty file = no such table)"
+    return ""
+
+
 class Digests:
     """The local md5 of every table, read again only when the file's size or time changed: a round comes every day, and the
     folder holds more than a hundred GB."""
 
     def __init__(self, path: str):
-        self.path, self.old, self.new = path, read_json(path), {}
+        self.path, self.old, self.new, self.read = path, read_json(path), {}, 0
 
     def of(self, tid: str, path: str) -> tuple:
         from core.derive_csv import _local_digests                    # noqa: PLC0415
@@ -733,6 +821,10 @@ class Digests:
         if not (r and r[:2] == [st.st_size, st.st_mtime_ns]):
             _size, md5, multi = _local_digests(path)
             r = [st.st_size, st.st_mtime_ns, md5, sorted(multi.values())]
+            self.read += 1
+            if self.read % 200 == 0:                                  # the first pass takes hours: keep what is known
+                self.new[tid] = r
+                self.save()
         self.new[tid] = r
         return r[2], r[3]
 
@@ -755,38 +847,64 @@ def classify(tid: str, md5: str, multi: list, pq_obj: dict | None, csv_obj: dict
     return "SAME" if csv_obj["modified"] >= pq_obj["modified"] else "CSV_OLDER"
 
 
-def wait_for_heavy(deadline: float, stop: str) -> str | None:
-    """Wait while the workstation's heavy pass runs. Returns why the run must end, or None to go on."""
-    said = False
+def in_backup_window(now: dt.datetime) -> bool:
+    """Is it 02:00 to 06:00 in Chicago? Windows has no time zone files for Python, so the rule of the USA stands here:
+    summer time from the second Sunday of March 08:00 UTC to the first Sunday of November 07:00 UTC."""
+    def sunday(month: int, nth: int, hour: int) -> dt.datetime:
+        first = dt.datetime(now.year, month, 1, hour, tzinfo=dt.timezone.utc)
+        return first + dt.timedelta(days=(6 - first.weekday()) % 7 + 7 * (nth - 1))
+    summer = sunday(3, 2, 8) <= now < sunday(11, 1, 7)
+    return BACKUP_HOURS[0] <= (now - dt.timedelta(hours=5 if summer else 6)).hour < BACKUP_HOURS[1]
+
+
+def busy() -> str:
+    """What this run must wait for, or ''."""
+    for path in (os.path.join(writer_lock.LIVE_LOGS, "local_heavy.lock"), QUIET_FILE):
+        if os.path.exists(path):
+            return f"{os.path.basename(path)} exists"
+    return "the nightly backup window" if in_backup_window(now_utc()) else ""
+
+
+def hang_limit(seconds: float) -> None:
+    """End this process after `seconds`, whatever it does then; the stacks go to stderr. Nothing has to be cleaned: a
+    killed run is completed by the next one, and a lock whose owner is gone is free."""
+    faulthandler.dump_traceback_later(seconds, exit=True, file=sys.__stderr__)
+
+
+def wait_until_free(deadline: float, stop: str) -> str | None:
+    """Wait while the workstation is busy. Returns why the run must end, or None to go on."""
+    said = ""
     while True:
         if os.path.exists(stop):
             return f"the stop file {stop} exists"
         if time.time() >= deadline:
             return "the time budget is used"
-        if not os.path.exists(os.path.join(writer_lock.LIVE_LOGS, "local_heavy.lock")):
+        why = busy()
+        if not why:
             return None
-        if not said:
-            print("waiting: local_heavy.lock exists", flush=True)
-            said = True
+        if why != said:
+            print(f"waiting: {why}", flush=True)
+            said = why
         time.sleep(30)
 
 
 FIRST = ("NEW", "NO_CSV", "NO_PARQUET")          # a user cannot get these at all, so they go before a revision
 
 
-def run_all(argv: list, store) -> int:
-    """One source after the other. A source that cannot run does not stop the next one."""
+def run_all(argv: list, store, work: str, until: float) -> int:
+    """One source after the other inside ONE time limit; first the one that worked the longest time ago, so that a large
+    source cannot take the whole time of every run. A source that cannot run does not stop the next one."""
     codes = []
-    for src in SOURCES:
+    for src in sorted(SOURCES, key=lambda s: read_json(os.path.join(work, s, "status.json")).get("worked_utc") or ""):
         try:
-            codes.append(main([src if x == "all" else x for x in argv], store=store))
+            codes.append(main([*argv, "--source", src], store=store, until=until))         # the last --source counts
         except (Exception, SystemExit) as e:                          # noqa: BLE001
             print(f"{src}: NOT RUN: {type(e).__name__} {e if isinstance(e, SystemExit) else ''}", flush=True)
             codes.append(1)
     return 1 if 1 in codes else 3 if 3 in codes else 0
 
 
-def main(argv=None, *, store=None) -> int:
+def main(argv=None, *, store=None, until: float | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--source", required=True, choices=sorted(SOURCES) + ["all"])
@@ -813,10 +931,13 @@ def main(argv=None, *, store=None) -> int:
         raise SystemExit("--new-tables needs the tables by name (--only or --ids-file)")
     if a.round and (a.quick or a.only or a.ids_file or a.rollback):
         raise SystemExit("--round takes every table; name tables without it")
+    if until is None:
+        until = time.time() + a.max_hours * 3600
+        hang_limit(a.max_hours * 3600 + HANG_GRACE_S)
     if a.source == "all":
         if not a.round:
             raise SystemExit("--source all is for --round")
-        return run_all(argv, store)
+        return run_all(argv, store, a.work, until)
     from updater.orchestrate import FIRSTPASS_DIRS                    # noqa: PLC0415
     if a.source not in FIRSTPASS_DIRS:
         raise SystemExit(f"{a.source} is not deferred by the updater (FIRSTPASS_DIRS), so another writer may have it")
@@ -826,15 +947,20 @@ def main(argv=None, *, store=None) -> int:
     cut = cutover.is_cut_over()
     status_path, owed = os.path.join(work, "status.json"), os.path.join(work, "catalogue_owed.txt")
     status = read_json(status_path)
+    off = switched_off(a, work) if a.apply and not a.rollback else ""
+    if off and not a.round:
+        raise SystemExit(f"REFUSING --apply: {off}")
+    never = read_never(os.path.join(work, "never_publish.txt")) or {}
     if a.round:
         crawled = round_stamp(a.source, folder)
-        status.update(measured_utc=now_utc().isoformat(timespec="seconds"), crawl_round=crawled,
-                      off=a.apply and not os.path.exists(os.path.join(a.work, "ENABLED")))
+        status.update(measured_utc=now_utc().isoformat(timespec="seconds"), crawl_round=crawled, off=off)
         if status["off"] or not crawled or crawled <= (status.get("round_done") or ""):
             write_json(status_path, status)
-            print(f"{a.source}: nothing to do: " + ("switched off (no ENABLED file in --work)" if status["off"] else
+            print(f"{a.source}: nothing to do: " + (f"switched off: {off}" if off else
                   f"no crawl round ended since the last publish round (crawl {crawled}, done {status.get('round_done')})"))
             return 0
+        status["worked_utc"] = status["running_since"] = status["measured_utc"]        # end_round empties the second
+        write_json(status_path, status)
         own = os.path.join(work, "reasons.json")
         a.reasons = a.reasons or (own if os.path.exists(own) else None)
     try:
@@ -856,6 +982,13 @@ def main(argv=None, *, store=None) -> int:
     good, held = inventory(folder, a.source)
     from core.derive_csv import _catalog_ids                          # noqa: PLC0415
     listed = {sid.split(":", 1)[1] for sid, _s in _catalog_ids(None, [a.source])}
+    seen_path = os.path.join(work, "was_listed.txt")
+    was_listed = read_ids(seen_path)
+    if not listed <= was_listed:
+        with open(seen_path + ".tmp", "w", encoding="utf-8", newline="\n") as fh:
+            fh.writelines(t + "\n" for t in sorted(listed | was_listed))
+        os.replace(seen_path + ".tmp", seen_path)
+    taken_out = was_listed - listed
     served = {} if cut else dict(store.list_meta(f"clean_full/{a.source}/"))
     served.update(store.list_meta("series/" + urllib.parse.quote(f"{a.source}:", safe="")))
     if not listed or not served:
@@ -875,9 +1008,13 @@ def main(argv=None, *, store=None) -> int:
     last = {r["table"]: r for r in past}
     digests = Digests(os.path.join(work, "md5.json"))
     titles = titles_of(a.source, folder) if a.round else {}
-    eligible = set(good) & (listed | want if a.new_tables else set(good) if a.round else listed)
+    eligible = set(good) & (listed | want if a.new_tables else set(good) if a.round else listed) - set(never)
+    stop, ended = os.path.join(a.work, "STOP"), None
     for tid in sorted(eligible, key=lambda t: (good[t]["size"], t)):
         if want and tid not in want:
+            continue
+        if tid in taken_out and tid not in want:
+            kept[tid] = "it was taken out of the catalogue: put it in never_publish.txt, or list it again (catalog_table_grain.py)"
             continue
         if a.round and tid not in listed and not titles.get(tid):
             waiting[tid] = "the publisher's title is not known yet"
@@ -886,6 +1023,9 @@ def main(argv=None, *, store=None) -> int:
         if r and r["state"] == "ROLLED_BACK" and tid not in want:
             kept[tid] = "it was rolled back: publish it by name (--only)"
             continue
+        ended = wait_until_free(until, stop)
+        if ended:
+            break
         md5, multi = digests.of(tid, os.path.join(folder, f"{tid}.parquet"))
         if a.round and r and r["state"] == "REFUSED" and r.get("seen") == pub.fingerprint(tid, md5, served):
             kept[tid] = "; ".join(r["why"])
@@ -913,13 +1053,11 @@ def main(argv=None, *, store=None) -> int:
     if kept:
         print(f"  {len(kept)} tables wait for a person: {dict(list(kept.items())[:5])}")
     if a.quick:
-        return 0
+        return 3 if ended else 0
 
-    deadline, stop = time.time() + a.max_hours * 3600, os.path.join(a.work, "STOP")
     states, shares, gb, bad_run, result = {}, [], 0.0, 0, {}
-    ended = None
     for i, (tid, c) in enumerate(todo):
-        ended = wait_for_heavy(deadline, stop)
+        ended = ended or wait_until_free(until, stop)
         if ended is None and a.max_tables and i >= a.max_tables:
             ended = "--max-tables is reached"
         if ended is None and i and gb + good[tid]["size"] / 1e9 > a.max_gb:
@@ -933,7 +1071,7 @@ def main(argv=None, *, store=None) -> int:
             r = pub.run_table(tid, served)
             st, line = r["state"], "; ".join(r.get("why", []))
             bad_run = 0
-            seen = [r[k].get("re_dated", r[k])["changed_values"] / max(r[k]["old_rows"], 1)
+            seen = [counted(r[k])[1] / max(r[k]["old_rows"], 1)
                     for k in ("versus_parquet", "versus_csv") if k in r]
             shares += [max(seen)] if seen else []
         except Hold as e:
@@ -960,13 +1098,15 @@ def main(argv=None, *, store=None) -> int:
               + f"; over the limit of {MAX_CHANGED}: {sum(s > MAX_CHANGED for s in shares)}")
     print(f"DONE {states} of {len(todo)}" + (f"; ENDED EARLY: {ended}" if ended else ""))
     if a.round:
-        return end_round(pub, a, status, status_path, crawled, result, kept, unlisted, dates, None if cut else owed, ended)
+        status["never"] = len(never)
+        return end_round(pub, a, status, status_path, crawled, result, kept, [t for t in unlisted if t not in never], dates,
+                         None if cut else owed, ended, set(never) | (taken_out - set(result)))
     # 3 = the run is good but not complete (a budget, the stop file): start the same command again
     return 1 if states.get("FAILED") or states.get("REFUSED") or missing else 3 if ended else 0
 
 
 def end_round(pub, a, status: dict, status_path: str, crawled: str, result: dict, kept: dict, unlisted: list, dates: str,
-              owed: str | None, ended: str | None) -> int:
+              owed: str | None, ended: str | None, not_these: set) -> int:
     """The catalogue step and status.json. 0 = the round is complete (refusals wait for a person, they are no
     error), 3 = ended early, 1 = a table or a step failed. Only a complete round is not started again."""
     refused = {**kept, **{t: line for t, (st, line) in result.items() if st == "REFUSED"}}
@@ -978,7 +1118,7 @@ def end_round(pub, a, status: dict, status_path: str, crawled: str, result: dict
         proved = settled(past)
         try:
             if sent or any(t in proved for t in unlisted):
-                listed_now = catalogue_step(a.source, dates, owed)
+                listed_now = catalogue_step(a.source, dates, owed, not_these)
         except (Exception, SystemExit) as e:                          # noqa: BLE001
             steps.append(f"catalogue: {type(e).__name__}")
     try:
@@ -988,20 +1128,24 @@ def end_round(pub, a, status: dict, status_path: str, crawled: str, result: dict
         print(f"  the backups could not be counted: {type(e).__name__}")
     new_ok = {s.split(":", 1)[1] for s in listed_now}
     new_no = {t: refused[t] for t in unlisted if t in refused}
+    from tools import catalog_table_grain as g                        # noqa: PLC0415
+    rules = {f"{a.source}:{t}": (r.get("facts") or {}).get("date_rule") for t, r in settled(past).items()}
     status.update(
-        measured_utc=now_utc().isoformat(timespec="seconds"), stamp=pub.stamp, apply=a.apply, ended_early=ended,
+        measured_utc=now_utc().isoformat(timespec="seconds"), running_since=None, stamp=pub.stamp, apply=a.apply, ended_early=ended,
         published=len(sent), current=sum(st == "CURRENT" for st, _l in result.values()), failed=sorted(failed),
         held={t: line for t, (st, line) in result.items() if st == "HELD"}, refused=refused,
         new={"published": len(new_ok), "refused": new_no, "waiting": len(set(unlisted) - new_ok - set(new_no))},
         half_done=sorted(unfinished(past)), steps_failed=steps, backups=backups,
         # new tables that the public search does not know yet; whoever sends the rows empties the owed file
         not_in_search=sorted((set(status.get("not_in_search") or []) | set(listed_now)) & read_ids(owed)),
-        catalogue_owed=len(read_ids(owed)))
+        catalogue_owed=len(read_ids(owed)), cut_over=owed is None,
+        # repaired and published, but still named as a store defect: a person takes the name off, by a commit
+        names_to_clear=sorted(s for s in g.named_defects() if g.is_repaired(s, rules.get(s))))
     bad = bool(failed or steps)
     if a.apply and not ended and not bad:
         status["round_done"] = crawled
     write_json(status_path, status)
-    print(f"  new tables: published {len(new_ok)}, waiting {status['new']['waiting']}, refused {len(new_no)}")
+    print(f"  new tables: stored {len(new_ok)}, waiting {status['new']['waiting']}, refused {len(new_no)}")
     return 1 if bad else 3 if ended else 0
 
 

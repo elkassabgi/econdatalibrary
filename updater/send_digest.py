@@ -417,6 +417,7 @@ def gus_dbw_beat_lines(beat, now: dt.datetime) -> list:
     return gus_dbw_summary_lines(g, now)
 
 LOCAL_PUBLISH_OLD_H = 48.0     # the desktop pass is due about once a day
+LOCAL_PUBLISH_RUN_H = 9.0      # longer than its limit (6 h) and the time after which a hanging run is ended (2 h)
 
 
 def local_publish_lines(beat, now: dt.datetime) -> list:
@@ -436,7 +437,7 @@ def local_publish_lines(beat, now: dt.datetime) -> list:
             out.append(head + "ATTENTION it never ran on the workstation")
             continue
         if s.get("off"):
-            out.append(head + "ATTENTION switched off (no ENABLED file)")
+            out.append(head + f"ATTENTION switched off: {str(s['off'])[:120]}")
             continue
         try:
             age = _age_h(s["measured_utc"], now)
@@ -444,6 +445,8 @@ def local_publish_lines(beat, now: dt.datetime) -> list:
             out.append(head + "ATTENTION the status has no readable time")
             continue
         old = f" ATTENTION not checked for {age:.0f} h;" if age > LOCAL_PUBLISH_OLD_H else ""
+        if s.get("running_since") and age > LOCAL_PUBLISH_RUN_H:       # end_round empties it; a killed run does not
+            old += f" ATTENTION the run of {s['running_since']} did not end;"
         if not s.get("stamp"):
             out.append(head + (old or " ").strip() + " no crawl round to publish yet")
             continue
@@ -451,7 +454,7 @@ def local_publish_lines(beat, now: dt.datetime) -> list:
                    f"{s.get('current', 0):,} already current" + (f"; not finished: {s['ended_early']}" if s.get("ended_early") else ""))
         new = s.get("new") or {}
         why = "; ".join(f"{t}: {w}" for t, w in (new.get("refused") or {}).items())
-        out.append(f"     {src} new tables: published {new.get('published', 0)}, waiting {new.get('waiting', 0)}, refused "
+        out.append(f"     {src} new tables: stored {new.get('published', 0)}, waiting {new.get('waiting', 0)}, refused "
                    f"{new.get('refused_n', 0)}" + (f" - ATTENTION {why}" if why else ""))
         if s.get("refused_n"):
             out.append(f"     {src}: ATTENTION {s['refused_n']} table(s) wait for a person: "
@@ -465,6 +468,17 @@ def local_publish_lines(beat, now: dt.datetime) -> list:
         if s.get("not_in_search_n"):
             out.append(f"     {src}: {s['not_in_search_n']} new table(s) are stored but NOT visible to users yet: no search, "
                        f"no download (the D1 catalogue is frozen until T0)")
+        dates_wait = int(s.get("catalogue_owed") or 0) - int(s.get("not_in_search_n") or 0)
+        if dates_wait > 0:
+            out.append(f"     {src}: {dates_wait} table(s) have corrected dates that users do NOT see yet: the public catalogue "
+                       f"still shows the old ones (the D1 catalogue is frozen until T0)")
+        if s.get("cut_over") and new.get("published"):
+            out.append(f"     {src}: users see the new tables and dates after the next nightly swap of the catalogue")
+        if s.get("names_to_clear_n"):
+            out.append(f"     {src}: {s['names_to_clear_n']} repaired table(s) are still named in "
+                       f"tools/flowgrain_known_store_defects.txt: take the names off")
+        if s.get("never"):
+            out.append(f"     {src}: {s['never']} table(s) on the never-publish list")
         b = s.get("backups")
         out.append(f"     {src}: " + (f"{b['objects']:,} backup object(s), {b['bytes'] / 1e9:.1f} GB" if isinstance(b, dict)
                                        else "the backups could not be counted"))

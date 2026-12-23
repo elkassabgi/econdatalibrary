@@ -97,8 +97,19 @@ def test_no_x_code_is_ever_dated_by_its_shape():
     ("2015HJ02", "31 december 2015", D(2015, 12, 31), "day"),                         # 82967NED: was 1 July
     ("2015KW01", "31 maart 2015", D(2015, 3, 31), "day"),
     ("2002JJ00", "28 september 2001 tot 27 september 2002", D(2001, 9, 28), "span"),  # 81571NED
-    ("2026JJ00", "2026 januari-juli*", D(2026, 1, 1), "januari-juli"),                # 85430NED: was a day in the future
-    ("2022JJ00", "2022 January-October", D(2022, 1, 1), "january-october"),           # 70017eng
+    ("2026JJ00", "2026 januari-juli*", D(2026, 1, 1), "year-to-date"),                # 85430NED: was a day in the future
+    ("2026JJ00", "2026 januari-augustus*", D(2026, 1, 1), "year-to-date"),            # next month: the same series
+    ("2022JJ00", "2022 January-October", D(2022, 1, 1), "year-to-date"),              # 70017eng
+    ("2027JJ00", "2027 januari", D(2027, 1, 1), "year-to-date"),                      # such a table in its first month
+    ("2027JJ00", "2027 mei", D(2027, 5, 1), "mei"),
+    ("2026JJ00", "2026 t/m Q2", D(2026, 6, 30), "year-to-date"),                      # 85005NED: CBS's text says 30 June
+    ("2026JJ00", "2026 t/m 3e kwartaal", D(2026, 9, 30), "year-to-date"),
+    ("2026JJ00", "2026 1e halfjaar", None, "undated:2026JJ00"),                       # the guard: ends before 31 December
+    ("2026JJ00", "2026 januari en februari", None, "undated:2026JJ00"),
+    ("2026JJ00", "2026 t/m week 40", None, "undated:2026JJ00"),
+    ("1995SJ00", "1995/'04", None, "undated:1995SJ00"),                               # 71206ned: was 31 July 1996
+    ("2003JJ00", "2003/'04", None, "undated:2003JJ00"),                               # 80029ned
+    ("2017JJ00", "2017/2018", None, "undated:2017JJ00"),                              # a table without a text about it
     ("1996SJ00", "1995/'96", D(1996, 7, 31), None),                                   # 80006eng: the code is the END year
     ("2008SJ00", "2008/'09 naar 2009/'10", D(2010, 7, 31), None),                     # 84553NED: two school years
 ])
@@ -112,7 +123,9 @@ def test_a_label_that_names_another_period_than_the_code_decides(code, title, da
     ("1839JJ00", "1939", D(1839, 12, 31)),                                            # 71554eng: a typing error of CBS
     ("1994JJ00", "2015", D(1994, 12, 31)), ("2019KW01", "20189 1e kwartaal", D(2019, 1, 1)),
     ("2001JJ00", "2001 na revisie", D(2001, 12, 31)), ("1995JJ00", "1995 januari-1995 december", D(1995, 12, 31)),
-    ("2003JJ00", "2003 januari-december", D(2003, 12, 31)), ("2017JJ00", "2017/2018", D(2017, 12, 31)),
+    ("2003JJ00", "2003 januari-december", D(2003, 12, 31)), ("2010JJ00", "2010 december", D(2010, 12, 31)),
+    ("2026JJ00", "2026 t/m Q4", D(2026, 12, 31)), ("1980JJ00", "1980-I", D(1980, 12, 31)),
+    ("1997JJ00", "1997 jaargem. /jaartotaal", D(1997, 12, 31)),
     ("2022JJ00", "2022*", D(2022, 12, 31)), ("2022JJ00", None, D(2022, 12, 31)),
 ])
 def test_CONTROL_every_other_label_leaves_the_code_alone(code, title, date):
@@ -124,6 +137,18 @@ def test_the_one_table_where_the_code_is_wrong():
         table_id = "81482ned"
     assert m.resolve_period("2010JJ00", T({"2010JJ00": "2012"})) == (D(2012, 12, 31), None)
     assert m.resolve_period("2010JJ00", {"2010JJ00": "2012"}) == (D(2010, 12, 31), None)
+
+
+@pytest.mark.parametrize("table,code,title,want", [
+    ("37763", "1992SJ00", "1992/'94", (D(1994, 12, 31), "3y")),                       # CBS: averages of three years
+    ("37763", "1997SJ00", "1997/'99", (D(1999, 12, 31), "3y")),
+    ("82291NED", "2017JJ00", "2017/2018", (D(2018, 3, 31), None)),                    # CBS: the survey ended in March 2018
+    ("86398ENG", "2017JJ00", "2017/2018", (D(2018, 3, 31), None)),
+    ("82291NED", "2013JJ00", "2013", (D(2013, 12, 31), None))])
+def test_a_label_of_two_years_has_a_date_only_where_CBS_states_the_period(table, code, title, want):
+    class T(dict):
+        table_id = table
+    assert m.resolve_period(code, T({code: title})) == want
 
 
 def test_one_kind_of_period_is_one_series_whatever_code_CBS_gave_it():

@@ -129,3 +129,17 @@ cbs_nl:84317NED	a year that names a group was read as the date: our dates 2011-0
 cbs_nl:84318NED	a year that names a group was read as the date: our dates 2011-07-31 to 2017-07-31
 cbs_nl:84319NED	a year that names a group was read as the date: our dates 2011-07-31 to 2017-07-31
 cbs_nl:85534NED	a year that names a group was read as the date: our dates 2009-07-31 to 2019-07-31
+cbs_nl:37763	CBS's label names another period than the code: whole range wrong: our dates 1993-07-31 to 1998-07-31, right 1994-12-31 to 1999-12-31
+cbs_nl:71206ned	CBS's label names another period than the code: whole range wrong: our dates 1996-07-31 to 1996-07-31, right: no date (a label of two years)
+cbs_nl:80029ned	CBS's label names another period than the code: whole range wrong: our dates 2003-12-31 to 2011-12-31, right: no date (a label of two years)
+cbs_nl:82557ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
+cbs_nl:82558ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
+cbs_nl:82559ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
+cbs_nl:82803ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
+cbs_nl:82866ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
+cbs_nl:82867ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
+cbs_nl:82868ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
+cbs_nl:82869ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
+cbs_nl:82869NED	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
+cbs_nl:82870ENG	CBS's label names another period than the code: end wrong: our dates 2013-12-31 to 2017-12-31, right 2013-12-31 to 2018-03-31
+cbs_nl:85005NED	CBS's label names another period than the code: end wrong: our dates 2019-12-31 to 2026-12-31, right 2019-12-31 to 2026-06-30

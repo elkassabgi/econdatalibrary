@@ -22,6 +22,7 @@ from updater import writer_lock  # noqa: E402
 
 D = dt.date
 OLD = dt.datetime(2026, 8, 24, tzinfo=dt.timezone.utc)
+IN_BACKUP_WINDOW = p.in_backup_window           # the fixture replaces it: these tests run at any hour
 
 
 class Store:
@@ -142,6 +143,13 @@ def w(tmp_path, monkeypatch):
             return gzip.decompress(self.store.o[self.ck(tid)]["b"]).decode().splitlines()
     monkeypatch.setattr(p.shutil, "disk_usage", lambda _p: type("U", (), {"free": 10 ** 12})())
     monkeypatch.setattr(p.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(p, "in_backup_window", lambda _now: False)
+    monkeypatch.setattr(p, "QUIET_FILE", str(tmp_path / "QUIET_PYTHON"))
+    monkeypatch.setattr(p, "hang_limit", lambda _s: None)
+    monkeypatch.setattr(p, "LIMIT_MEASURED", "a test")
+    for src in p.SOURCES:
+        (tmp_path / "work" / src).mkdir(parents=True)
+        (tmp_path / "work" / src / "never_publish.txt").write_text("")
     yield W()
     writer_lock.release("publish_cbs_nl")
     writer_lock.release("publish_gus_dbw")
@@ -325,15 +333,87 @@ def test_a_table_without_any_date_gives_empty_dates(w, listed, tmp_path):
     by_rule(w.local("T1", [("Startjaar=2008SJ00:period_undated=no-time-axis:V", None, 5.0)]), "2026-12-23")
     assert w.run("--apply") == 0
     f = w.work / "cbs_nl" / "dates.tsv"
-    assert f.read_text() == "cbs_nl:T1\t\t\n"
+    assert f.read_text() == "cbs_nl:T1\t\t\t2026-12-23\n"
     con = sqlite3.connect(tmp_path / "catalog.db")
     c.refresh_dates(con, {"cbs_nl"}, str(f), True)
     assert con.execute("SELECT start_date, end_date FROM series").fetchall() == [(None, None)]
-    for bad in ("cbs_nl:T1\t\t2020-01-01\n", "cbs_nl:T1\t2020-01-01\t\n"):
+    for bad in ("cbs_nl:T1\t\t2020-01-01\n", "cbs_nl:T1\t2020-01-01\t\n", "cbs_nl:T1\t\t\tx\ty\n"):
         f.write_text(bad)
         with pytest.raises(SystemExit):
             c.refresh_dates(con, {"cbs_nl"}, str(f), True)
     con.close()
+
+
+def test_a_repaired_table_is_judged_like_any_other_once_the_new_dates_are_served(w, listed):
+    """N3: a later shift of dates in a listed table must not pass unseen."""
+    w.catalogue("T1"), w.served("T1", OLD_X)
+    by_rule(w.local("T1", NEW_X), "2026-12-23")
+    assert w.run("--apply") == 0 and "re_dated" in w.last("T1")["versus_csv"]
+    assert w.store.o[w.ck("T1")]["md"][p.CSV_RULE_KEY] == "2026-12-23"
+    shifted = [(k, d.replace(year=d.year + 1), v) for k, d, v in NEW_X]
+    by_rule(w.local("T1", shifted), "2026-12-23")
+    assert w.run("--apply") == 1
+    r = w.last("T1")
+    assert "re_dated" not in r["versus_parquet"] and "re_dated" not in r["versus_csv"] and r["why"][0].startswith("lost_rows")
+
+
+def test_a_csv_that_was_not_replaced_yet_is_still_compared_without_the_period(w, listed):
+    """A run killed between the two uploads: the parquet has the new dates, the CSV the old ones."""
+    w.catalogue("T1")
+    f = w.local("T1", NEW_X)
+    by_rule(f, "2026-12-23")
+    w.store.seed(w.ck("T1"), csv_of(OLD_X), enc="gzip")
+    w.store.seed(w.pk("T1"), f.read_bytes(), t=OLD + dt.timedelta(days=1))
+    assert w.run("--apply") == 0 and w.last("T1")["state"] == "PUBLISHED"
+
+
+YTD = "a:period_span=year-to-date:T"
+
+
+def running(year, value, *more):
+    return [("a:T", D(y, 12, 31), float(y)) for y in range(2020, year)] + [(YTD, D(year, 1, 1), value), *more]
+
+
+def test_the_running_year_changes_every_month_and_ends(w):
+    w.catalogue("T"), w.served("T", running(2022, 7.0))
+    w.local("T", running(2022, 8.0))
+    assert w.run("--apply") == 0 and w.last("T")["versus_parquet"]["year_to_date"] == {"lost_rows": 0, "changed_values": 1}
+    w.local("T", running(2023, 1.0))                                 # 2022 is whole now, and 2023 began
+    assert w.run("--apply") == 0 and w.last("T")["versus_parquet"]["year_to_date"]["lost_rows"] == 1
+
+
+def test_a_running_year_that_disappears_without_its_year_is_a_loss(w):
+    w.catalogue("T"), w.served("T", running(2022, 7.0))
+    w.local("T", running(2022, 7.0)[:-1])
+    assert w.run("--apply") == 1 and w.last("T")["why"] == ["lost_rows: 1"]
+
+
+def test_the_dates_of_a_repaired_table_reach_the_catalogue_although_it_is_named_as_a_defect(tmp_path, monkeypatch):
+    from tools import catalog_table_grain as c
+    (tmp_path / "defects.txt").write_text("# why\ncbs_nl:T1\ta reason\ncbs_nl:T2\tanother defect\n")
+    (tmp_path / "made.json").write_text(json.dumps({"rule": "2026-12-23b", "tables": {"T1": "x"}}))
+    monkeypatch.setattr(c, "DEFECTS", str(tmp_path / "defects.txt"))
+    monkeypatch.setattr(c, "MADE_UP", str(tmp_path / "made.json"))
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE series (series_id TEXT PRIMARY KEY, start_date TEXT, end_date TEXT)")
+    con.executemany("INSERT INTO series VALUES (?, '1900-01-01', '1901-01-01')", [("cbs_nl:T1",), ("cbs_nl:T2",)])
+    f = tmp_path / "dates.tsv"
+
+    def dates(rule):
+        f.write_text("".join(f"cbs_nl:{t}\t2001-01-01\t2002-01-01{rule}\n" for t in ("T1", "T2")))
+        c.refresh_dates(con, {"cbs_nl"}, str(f), True)
+        return [r[0] for r in con.execute("SELECT start_date FROM series ORDER BY series_id")]
+    assert dates("") == ["1900-01-01"] * 2
+    assert dates("\t2026-12-23") == ["1900-01-01"] * 2, "the rule before the repair"
+    assert dates("\t2026-12-23b") == ["2001-01-01", "1900-01-01"], "the other defect is not a matter of the date rule"
+
+
+def test_every_defect_of_cbs_nl_is_one_that_the_date_rule_repairs():
+    from tools import catalog_table_grain as c
+    from jobs import ingest_cbs_nl as m
+    named = {s for s in c.named_defects() if s.startswith("cbs_nl:")}
+    assert named and {s for s in named if not c.is_repaired(s, m.DATE_RULE)} == set()
+    assert not c.is_repaired(sorted(named)[0], "") and p.load_made_up()["rule"] == m.DATE_RULE
 
 
 # ---------------------------------------------------------------- the older table, and too many changes
@@ -367,6 +447,32 @@ def test_too_large_a_share_of_changed_values_waits_for_a_person(w, changed, rc, 
         assert w.run("--apply", "--reasons", str(f)) == 0
 
 
+@pytest.mark.parametrize("rows,changed,rc", [(90, 45, 0), (90, 46, 1), (90, 90, 1), (300, 100, 0), (300, 101, 1), (4, 1, 0)])
+def test_a_small_table_has_a_limit_too(w, rows, changed, rc):
+    old = [(f"k{i:04}", D(2020, 1, 1), float(i)) for i in range(rows)]
+    w.served("T", old), w.catalogue("T")
+    w.local("T", [(k, d, v + 0.5 if i < changed else v) for i, (k, d, v) in enumerate(old)])
+    assert w.run("--apply") == rc
+
+
+def test_nothing_is_uploaded_before_the_limit_is_measured_and_the_list_of_a_person_exists(w, monkeypatch):
+    w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+    monkeypatch.setattr(p, "LIMIT_MEASURED", "")
+    with pytest.raises(SystemExit, match="not measured"):
+        w.run("--apply")
+    assert w.run() == 0, "a dry run is how it is measured"
+    monkeypatch.setattr(p, "LIMIT_MEASURED", "a test")
+    (w.work / "cbs_nl" / "never_publish.txt").unlink()
+    with pytest.raises(SystemExit, match="never_publish"):
+        w.run("--apply")
+    assert w.store.log == []
+
+
+def test_the_shipped_limit_is_not_measured_yet():
+    """Change this test in the commit that sets the limit: LIMIT_MEASURED names the dry run and its output."""
+    assert p.LIMIT_MEASURED == ""
+
+
 def test_the_receipt_holds_the_publishers_stamp(w):
     f = w.local("T", MORE)
     w.served("T", BASE), w.catalogue("T")
@@ -397,7 +503,7 @@ def test_a_period_without_a_date_is_published_only_with_its_mark(w):
 def test_the_shipped_list_is_whole_and_an_empty_one_stops_the_run(tmp_path):
     t = p.load_made_up()["tables"]
     assert {"07223ENG", "81560NED", "82967NED", "80006eng", "84553NED", "82926NED", "37436",
-            "85071NED", "37450", "85011NED", "82810NED", "82811NED", "81976NED", "80066ned", "80066eng", "60046ned",
+            "85005NED", "71206ned", "37763", "80029ned", "82291NED", "86398ENG", "85071NED", "37450", "85011NED", "82810NED", "82811NED", "81976NED", "80066ned", "80066eng", "60046ned",
             "60046eng", "37117", "80004ned", "70895ned", "70895ENG"} <= set(t)
     f = tmp_path / "e.json"
     f.write_text('{"tables": {}}')
@@ -605,7 +711,6 @@ def rnd(w, tmp_path, monkeypatch):
     w.crawl_ended, w.catalogue, w.rows = crawl_ended, catalogue, rows
     w.status = lambda: json.loads((w.work / "cbs_nl" / "status.json").read_text())
     w.round = lambda *a: w.run("--round", "--apply", *a)
-    w.work.mkdir(parents=True, exist_ok=True)
     (w.work / "ENABLED").write_text("")
     monkeypatch.setattr(g, "STORE", str(w.data))
     monkeypatch.setattr(g, "_served_tables", lambda s: {
@@ -686,7 +791,37 @@ def test_a_round_does_nothing_without_the_ENABLED_file(rnd):
     rnd.local("T", MORE), rnd.served("T", BASE)
     rnd.crawl_ended("2026-12-23T10:00:00+00:00")
     (rnd.work / "ENABLED").unlink()
-    assert rnd.round() == 0 and rnd.store.log == [] and rnd.status()["off"] is True
+    assert rnd.round() == 0 and rnd.store.log == [] and rnd.status()["off"] == "no ENABLED file"
+
+
+def test_a_forbidden_table_is_never_uploaded_and_never_listed(rnd):
+    rnd.catalogue("T")
+    rnd.local("T", BASE), rnd.served("T", BASE)
+    rnd.local("BAD", MORE), rnd.local("NEW1", MORE)
+    rnd.store.seed(rnd.ck("BAD"), csv_of(BASE), enc="gzip")           # a file of it is still served
+    (rnd.work / "cbs_nl" / "never_publish.txt").write_text("# by the owner\nBAD the owner forbade it\n")
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00", BAD="A title", NEW1="A title")
+    assert rnd.round() == 0 and set(rnd.rows()) == {"cbs_nl:T", "cbs_nl:NEW1"} and rnd.pk("BAD") not in rnd.store.o
+    assert rnd.status()["never"] == 1 and rnd.status()["new"] == {"published": 1, "refused": {}, "waiting": 0}
+    assert rnd.run("--apply", "--only", "BAD", "--new-tables") == 1 and rnd.pk("BAD") not in rnd.store.o
+    (rnd.work / "cbs_nl" / "never_publish.txt").write_text("BAD\n")
+    with pytest.raises(SystemExit, match="line 1"):
+        rnd.round()
+
+
+def test_a_table_that_somebody_took_out_of_the_catalogue_is_not_new(rnd, tmp_path):
+    rnd.catalogue("T", "OUT")
+    rnd.local("T", BASE), rnd.served("T", BASE), rnd.local("OUT", BASE), rnd.served("OUT", BASE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00", OUT="A title")
+    assert rnd.round() == 0
+    con = sqlite3.connect(tmp_path / "catalog.db")
+    con.execute("DELETE FROM series WHERE series_id='cbs_nl:OUT'")
+    con.commit(), con.close()
+    rnd.local("OUT", MORE), rnd.local("T", MORE)
+    rnd.crawl_ended("2026-12-24T10:00:00+00:00", OUT="A title")
+    n = len([x for x in rnd.store.log if "OUT" in x[1]])
+    assert rnd.round() == 0 and len([x for x in rnd.store.log if "OUT" in x[1]]) == n
+    assert set(rnd.rows()) == {"cbs_nl:T"} and "taken out" in rnd.status()["refused"]["OUT"]
 
 
 def test_a_round_deletes_nothing_and_says_how_large_the_backups_are(rnd, monkeypatch):
@@ -705,19 +840,83 @@ def test_a_round_deletes_nothing_and_says_how_large_the_backups_are(rnd, monkeyp
     assert "store.delete" not in src and "sync_catalog_d1.py" not in src
 
 
-def test_all_sources_run_one_after_the_other_and_one_fault_does_not_stop_the_next(w, monkeypatch):
-    seen, real = [], p.main
+@pytest.mark.parametrize("form", [["--source", "all"], ["--source=all"]])
+def test_all_sources_run_inside_one_time_limit_and_one_fault_does_not_stop_the_next(w, monkeypatch, form):
+    seen, ends, real = [], set(), p.main
 
-    def one(argv, store=None):
-        src = argv[argv.index("--source") + 1]
-        if src == "all":
-            return real(argv, store=store)
-        seen.append(src)
+    def one(argv, store=None, until=None):
+        seen.append(argv[-1])
+        ends.add(until)
         if len(seen) == 1:
             raise SystemExit("REFUSING")
         return 0
     monkeypatch.setattr(p, "main", one)
-    assert p.main(["--source", "all", "--round"]) == 1 and seen == list(p.SOURCES)
+    args = [*form, "--round", "--work", str(w.work), "--max-hours", "1"]
+    assert real(args) == 1 and seen == list(p.SOURCES) and len(ends) == 1 and abs(ends.pop() - time.time() - 3600) < 60
+    (w.work / "cbs_nl" / "status.json").write_text('{"worked_utc": "2026-12-23T10:00:00+00:00"}')
+    seen.clear()
+    assert real(args) == 1 and seen == ["gus_dbw", "cbs_nl"], "first the one that waited longest"
+
+
+# ---------------------------------------------------------------- when it waits, and when it ends
+
+@pytest.mark.parametrize("utc,inside", [
+    ("2026-12-23T07:59", False), ("2026-12-23T08:00", True), ("2026-12-23T11:59", True), ("2026-12-23T12:00", False),
+    ("2026-07-01T06:59", False), ("2026-07-01T07:00", True), ("2026-07-01T10:59", True), ("2026-07-01T11:00", False),
+    ("2026-03-08T07:30", False), ("2026-03-08T08:30", True), ("2026-03-08T11:00", False),      # 02:00 becomes 03:00
+    ("2026-11-01T06:30", False), ("2026-11-01T07:30", False), ("2026-11-01T08:00", True)])
+def test_the_backup_window_is_02_to_06_in_Chicago(utc, inside):
+    assert IN_BACKUP_WINDOW(dt.datetime.fromisoformat(utc + ":00+00:00")) is inside
+
+
+@pytest.mark.parametrize("what", ["lock", "quiet", "backup"])
+def test_the_run_waits_while_the_workstation_is_busy(w, monkeypatch, tmp_path, capsys, what):
+    w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+    f = tmp_path / "local_heavy.lock" if what == "lock" else tmp_path / "QUIET_PYTHON"
+    if what == "backup":
+        monkeypatch.setattr(p, "in_backup_window", lambda _n: f.exists())
+        monkeypatch.setattr(p, "QUIET_FILE", str(tmp_path / "other"))
+    if what == "lock":
+        monkeypatch.setattr(writer_lock, "LIVE_LOGS", str(tmp_path))
+    f.write_text("")
+    naps = []
+
+    def nap(_s):
+        assert w.store.log == []
+        naps.append(1)
+        if len(naps) == 3:
+            f.unlink()
+    monkeypatch.setattr(p.time, "sleep", nap)
+    assert w.run("--apply") == 0 and len(naps) == 3 and w.last("T")["state"] == "PUBLISHED"
+    assert "waiting: " in capsys.readouterr().out
+
+
+def test_the_stop_file_ends_the_first_md5_pass(rnd, monkeypatch):
+    rnd.catalogue("A", "B")
+    for t in "AB":
+        rnd.local(t, MORE), rnd.served(t, BASE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00")
+    real = p.Digests.of
+
+    def of(self, tid, path):
+        (rnd.work / "STOP").write_text("")
+        assert tid == "A", "it read on"
+        return real(self, tid, path)
+    monkeypatch.setattr(p.Digests, "of", of)
+    assert rnd.round() == 3 and rnd.store.log == []
+    s = rnd.status()
+    assert "stop file" in s["ended_early"] and "round_done" not in s and s["running_since"] is None
+    (rnd.work / "STOP").unlink()
+    monkeypatch.setattr(p.Digests, "of", real)
+    assert rnd.round() == 0 and rnd.last("B")["state"] == "PUBLISHED"
+
+
+def test_a_run_that_hangs_is_ended_from_inside(tmp_path):
+    import subprocess
+    code = f"import sys, time; sys.path.insert(0, {ROOT!r}); from tools import publish_local_crawl as p; p.hang_limit(1); time.sleep(60)"
+    t0 = time.time()
+    r = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=55)
+    assert r.returncode != 0 and "Timeout" in r.stderr and time.time() - t0 < 50
 
 
 def test_the_mail_says_what_was_published_and_what_waits(rnd):
@@ -731,10 +930,20 @@ def test_the_mail_says_what_was_published_and_what_waits(rnd):
     assert rnd.round() == 0
     beat = json.loads(json.dumps({"local_publish": gh._local_publish_beat(str(rnd.work))}))
     text = "\n".join(sd.local_publish_lines(beat, now))
-    assert "cbs_nl new tables: published 1, waiting 0, refused 1 - ATTENTION EMPTY: EMPTY" in text
+    assert "cbs_nl new tables: stored 1, waiting 0, refused 1 - ATTENTION EMPTY: EMPTY" in text
     assert "ATTENTION 2 table(s) wait for a person" in text and "T: lost_rows: 1" in text
     assert "1 new table(s) are stored but NOT visible to users yet: no search, no download" in text
     assert "0 backup object(s), 0.0 GB" in text
+    assert "corrected dates" not in text and "did not end" not in text
+    s = beat["local_publish"]["cbs_nl"]
+    more = {"local_publish": {"cbs_nl": {**s, "catalogue_owed": 118, "names_to_clear_n": 5, "never": 2, "cut_over": True,
+                                         "running_since": "2026-12-23T10:00:00+00:00"}}}
+    text = "\n".join(sd.local_publish_lines(more, now + dt.timedelta(hours=10)))
+    assert "117 table(s) have corrected dates that users do NOT see yet" in text and "did not end" in text
+    assert "5 repaired table(s) are still named" in text and "2 table(s) on the never-publish list" in text
+    assert "after the next nightly swap" in text
+    off = {"local_publish": {"cbs_nl": {**s, "off": "no ENABLED file"}}}
+    assert "switched off: no ENABLED file" in sd.local_publish_lines(off, now)[0]
     assert "gus_dbw publish round: ATTENTION it never ran" in text
     assert "not checked for" in "\n".join(sd.local_publish_lines(beat, now + dt.timedelta(days=3)))
     assert "UNKNOWN" in sd.local_publish_lines({"utc": "x"}, now)[0] and sd.local_publish_lines({"unreadable": "x"}, now) == []

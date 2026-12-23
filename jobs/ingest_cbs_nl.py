@@ -132,7 +132,7 @@ SCHEMA_FAIL_FILE = "_schema_failures.json"   # the same count for /DataPropertie
 # WHICH RULE GAVE THE DATES AND KEYS of a half finished table. It goes into every checkpoint. A checkpoint of another rule is
 # used only when the change does not touch that table (_rule_touches): otherwise one file would hold rows of two rules.
 # Change this text whenever a change here gives any period another date, or a row another key.
-DATE_RULE = "2026-12-23"
+DATE_RULE = "2026-12-23b"            # b: parts of a year have one mark (YEAR_TO_DATE); two-year labels; 85005NED
 
 # A revised table is re-pulled automatically only up to this size. Set from the MEASURED
 # distribution of the 329 tables CBS had revised on 2026-08-24, not from a round number:
@@ -1188,6 +1188,20 @@ _L_DAY = re.compile(rf"(?:(\d{{4}})[,.]? (?:[a-z]+ )?(\d{{1,2}}) {_XM}|(\d{{1,2}
 _L_SCHOOL = re.compile(r"(\d{4})/'(\d\d)\Z")
 # The one table where the label is right and the code is wrong: CBS's TableInfos.Period says "1995/1997 - 2007/2009, 2012*".
 _L_CODE_IS_WRONG = {("81482ned", "2010JJ00"): 2012}
+# A LABEL OF TWO YEARS HAS NO SINGLE DATE ("1995/'04" in 71206ned, "2003/'04" in 80029ned), unless CBS's own text states the period;
+# then the date is the period's last day. Read at CBS 2026-12-23:
+#   37763   "driejaarsgemiddelden", period "1992/1994 - 1997/1999": averages of three whole years
+#   Omnibus survey, 16 tables in Dutch and English, "2017/2018": October and November 2017, January to March 2018
+_L_THREE_YEARS = frozenset({"37763"})
+_L_SURVEY_2017 = frozenset(n + x for x in ("NED", "ENG") for n in (
+    "82291", "82292", "82293", "82557", "82558", "82559", "82803", "82866", "82867", "82868", "82869", "82870",
+    "86392", "86393", "86394", "86398"))
+_L_TWO_YEARS = re.compile(r"(\d{4}) ?[/-] ?'?(?:\d\d)?\d\d\Z")
+# The running year: "2026 januari-juli", next month "2026 januari-augustus". ONE mark for all of them: with the label as the mark
+# the series would get another name every month.
+YEAR_TO_DATE = "year-to-date"
+_L_UNTIL_QUARTER = re.compile(r"(?:t/m|tot en met) (?:q([1-4])|([1-4])e kwartaal)\Z", re.I)          # 85005NED: "2026 t/m Q2"
+_L_PART = re.compile(rf"\b{_XM}\b|kwartaal|quarter|week|half|helft|month|maand|\bq[1-4]\b|t/m|tot en met", re.I)
 
 
 @functools.lru_cache(maxsize=65536)
@@ -1204,6 +1218,12 @@ def _label_period(code: str, title, table_id: str = "") -> tuple[dt.date | None,
         s = _L_SCHOOL.match(t)
         if s and int(s.group(1)) == cy - 1 and int(s.group(2)) == cy % 100:       # 80006eng: the code holds the END year
             return (dt.date(cy, 7, 31), None)
+        if s and int(s.group(1)) == cy and int(s.group(2)) == (cy + 1) % 100:
+            return None                                                           # an ordinary school year
+        if s and table_id in _L_THREE_YEARS and int(s.group(1)) == cy and int(s.group(2)) == (cy + 2) % 100:
+            return (dt.date(cy + 2, 12, 31), "3y")
+        if s:
+            return (None, UNDATED + code.upper())
         return _x_period(code, t) if _X_SCHOOL.match(t) else None                 # 84553NED: two school years
     s = _L_DAY.match(t)
     if s:
@@ -1219,10 +1239,30 @@ def _label_period(code: str, title, table_id: str = "") -> tuple[dt.date | None,
     s = _X_DAY_SPAN.match(t)                                       # 81571NED: "28 september 2001 tot 27 september 2002"
     if s:
         return _x_period(code, t) if int(s.group(6)) == cy else None
+    s = _L_TWO_YEARS.match(t)
+    if s and int(s.group(1)) == cy:
+        if table_id in _L_SURVEY_2017 and t == "2017/2018":
+            return (dt.date(2018, 3, 31), None)
+        return (None, UNDATED + code.upper())
     if t[:4] == code[:4] and t[4:5] in (" ", ","):
-        s = _X_MONTH_SPAN.match(t[4:].lstrip(", "))                # 85430NED: "2026 januari-juli"
-        if s and (_X_MONTHS[s.group(1).lower()], _X_MONTHS[s.group(2).lower()]) != (1, 12):
-            return _x_period(code, t)
+        rest = t[4:].lstrip(", ")
+        s = _L_UNTIL_QUARTER.match(rest)                           # CBS on 85005NED: "tot en met Q2 ... is dat 30 juni"
+        if s:
+            q = int(s.group(1) or s.group(2))
+            return None if q == 4 else (dt.date(cy, 3 * q, 31 if q == 1 else 30), YEAR_TO_DATE)
+        s = _X_MONTH_SPAN.match(rest)                              # 85430NED: "2026 januari-juli"
+        if s:
+            a, b = _X_MONTHS[s.group(1).lower()], _X_MONTHS[s.group(2).lower()]
+            return _x_period(code, t) if a != 1 else None if b == 12 else (dt.date(cy, 1, 1), YEAR_TO_DATE)
+        n = _X_MONTHS.get(rest.lower())                            # such a table in its first month: "2027 januari"
+        if n and n != 12:                                          # 83582NED: "2010 december" ends on 31 December, as stored
+            return (dt.date(cy, n, 1), YEAR_TO_DATE if n == 1 else _slug(rest))
+    # THE GUARD. 31 December may not stand for a label that ends before it, so a part of the year that nothing above can read
+    # has no date. A label whose last month is December is no such part.
+    if code[:4] in t and _L_PART.search(t):
+        months = re.findall(rf"\b{_XM}\b", t, re.I)
+        if not months or _X_MONTHS[months[-1].lower()] != 12:
+            return (None, UNDATED + code.upper())
     return None
 
 
@@ -1790,9 +1830,9 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     # Identify period and value columns. CBS publishes this itself in /DataProperties, and
     # its answer beats the name heuristic: the TimeDimension is named 'Perioden' in 49 of
     # these tables, 'Periods' in 8 and 'Period' in 1, and 8 have none at all.
-    def metadata_failed(what) -> int:
+    def metadata_failed(what, counter=SCHEMA_FAIL_FILE) -> int:
         """Conclude nothing: no stamp, no closed request. The marker and the checkpoint stay, so the next pass goes on."""
-        k = _bump_counter(out_dir, SCHEMA_FAIL_FILE, table_id)
+        k = _bump_counter(out_dir, counter, table_id)
         log(f"  {table_id}: {what} could not be read ({k} consecutive) - nothing is concluded, retried next pass")
         if k >= TITLE_FAIL_LIMIT:
             mark_broken(out_dir, table_id, 0, f"{what} failed {k} consecutive passes")
@@ -1896,7 +1936,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             if ck.get("rule") != DATE_RULE:
                 touched = class_year or _rule_touches(period_titles, table_id)
                 if period_titles.failed:
-                    return metadata_failed("the period labels")
+                    # its own counter: the one of the schema was set back to zero above, so it never reached the limit
+                    return metadata_failed("the period labels", TITLE_FAIL_FILE)
                 if touched:
                     log(f"  {table_id}: the checkpoint is of date rule {ck.get('rule')!r}, now {DATE_RULE!r} - the table "
                         f"starts again, or one file would hold dates of two rules")
