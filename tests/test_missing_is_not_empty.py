@@ -121,11 +121,23 @@ def test_edgar_jrc(here, monkeypatch):
     _store(d / "edgar_jrc.parquet", ["EDGAR:G1:USA", "EDGAR:G2:USA"])
     monkeypatch.setattr(m, "DATASETS", [(g, f"{g}.zip", "http://x/") for g in ("G1", "G2", "G3")])
     monkeypatch.setattr(m, "_parse_zip", lambda data, gas: ([f"EDGAR:{gas}:USA"], [dt.date(2024, 12, 31)], [2.0]))
-    monkeypatch.setattr(m.requests, "get", lambda url, **k: _answer(200, b"x" * 2000) if "G2" in url else _answer(404))
+    monkeypatch.setattr(m.requests, "get", lambda url, **k: _answer(200, b"PK" + b"x" * 2000) if "G2" in url else _answer(404))
     res = m.update(UNIT, None)
     assert res.status == "partial" and "G1: HTTP 403 or 404 at http://x/G1.zip" in res.error
     assert "G3" not in res.error, "nothing of G3 is stored"
     assert pq.read_metadata(d / "edgar_jrc.parquet").num_rows == 3, "G2 is merged, and the row of G1 stays"
+
+
+def test_edgar_jrc_a_page_of_the_server_with_status_200_is_an_outage(here, monkeypatch):
+    from updater.strategies.fetchers import edgar_jrc as m
+    d = here(m)
+    _store(d / "edgar_jrc.parquet", ["EDGAR:G1:USA", "EDGAR:G2:USA"])
+    monkeypatch.setattr(m, "DATASETS", [(g, f"{g}.zip", "http://x/") for g in ("G1", "G2")])
+    page = b"<!DOCTYPE html>This service is temporarily unavailable" + b" " * 2000
+    monkeypatch.setattr(m.requests, "get", lambda url, **k: _answer(200, page))
+    res = m.update(UNIT, None)
+    assert res.status == "partial" and "G1: fetch failed" in res.error, "no schema break: the source must not raise"
+    assert pq.read_metadata(d / "edgar_jrc.parquet").num_rows == 2
 
 
 def test_damodaran(here, monkeypatch):
