@@ -918,11 +918,12 @@ def main() -> None:
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
     bad = [r for r in rows if r[1] not in ("ok", "no_change", "partial", "transient_fail")]
-    # FALLBACK ROUTES: computed once, rendered in both bodies. Empty when no unit's newest run says it. Its own
-    # read-only read of the runs history; an unreadable history is SAID, never an empty section.
+    # FALLBACK ROUTES and RESTING SOURCES: computed once, rendered in both bodies. Empty when no unit's newest run says
+    # it. One read-only read of the runs history for both; an unreadable history is SAID, never an empty section. Each
+    # section has its own try: a fault of one does not take the other out of the mail.
+    _hist, _shown, _hist_err = [], set(), None
     try:
         from updater.health import read_runs_readonly as _read_runs  # noqa: PLC0415
-        from updater.notes import FALLBACK_USED_NOTE, REST_NOTE       # noqa: PLC0415
         _fc = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)      # the units unit_state still has
         try:
             _pairs = {(s, u) for s, u in _fc.execute("SELECT source_id, unit_id FROM unit_state")}
@@ -930,10 +931,22 @@ def main() -> None:
             _fc.close()
         _ids = {r[0] for r in rows}
         _shown, _hist = {p for p in _pairs if p[0] in _ids}, _read_runs(STATE)
-        _fbroute = fallback_route_lines(_hist, _shown, FALLBACK_USED_NOTE)
+    except Exception as _he:                                          # noqa: BLE001
+        _hist_err = _he
+    try:
+        if _hist_err:
+            raise _hist_err
+        from updater.notes import REST_NOTE                           # noqa: PLC0415
         _rest = rest_lines(_hist, _shown, REST_NOTE)
+    except Exception as _re_:                                         # noqa: BLE001
+        _rest = [f"  resting sources: could not be read ({type(_re_).__name__}) - whether a source rests is "
+                 f"unknown this morning", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
+        from updater.notes import FALLBACK_USED_NOTE                  # noqa: PLC0415
+        _fbroute = fallback_route_lines(_hist, _shown, FALLBACK_USED_NOTE)
     except Exception as _fe:                                          # noqa: BLE001
-        _rest = [f"  resting sources: could not be read ({type(_fe).__name__})", ""]
         _fbroute = [f"  fallback routes: could not be read ({type(_fe).__name__}) - whether a unit ran on a "
                     f"fallback route is unknown this morning", ""]
 

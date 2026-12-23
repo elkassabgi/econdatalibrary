@@ -141,7 +141,8 @@ def update(unit, since) -> Result:
     ing = _ingest_mod()
 
     # One missing workbook keeps the source partial and due on every run: ask that one, not all of them.
-    cycle = RotationCycle(out_dir, [e[0] for e in ing.ANNUAL_DATASETS], sweep_days=SWEEP_DAYS)
+    cycle = RotationCycle(out_dir, [e[0] for e in ing.ANNUAL_DATASETS], sweep_days=SWEEP_DAYS,
+                          young_days=0)      # annual: no `ok` before every unit was asked again
     all_keys, all_dates, all_vals = [], [], []
     for entry in ing.ANNUAL_DATASETS:
         if cycle.done(entry[0]):

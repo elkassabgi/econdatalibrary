@@ -864,7 +864,8 @@ SWEEP_DAYS = 25.2
 """How long a source that owes only known failures leaves its other units alone: the monthly clock of
 base.cadence_due (28 days x 0.9). See RotationCycle, "THE REST"."""
 YOUNG_REST_DAYS = 7
-"""A rest younger than this may end in `ok`: its other units were asked this short a time ago."""
+"""A rest younger than this may end in `ok`: its other units were asked this short a time ago. An ANNUAL source gives
+its cycle young_days=0: there no rest ends in `ok` (tests/test_rotation_cycle.py checks it against the registry)."""
 
 
 def rest_left(since, sweep_days) -> bool:
@@ -916,8 +917,9 @@ class RotationCycle:
     THE END OF A REST BY A RECOVERY. When the last lost unit comes back, the pass asked that unit only. An `ok` would
     make the source wait its whole cadence, and for an ANNUAL source that hides a new edition of all other units for
     most of a year. So wake() books the units that rested as deferred: the pass is partial, the rest is over, every
-    unit is owed, and the pass that asks them all may read `ok`. Only a rest younger than YOUNG_REST_DAYS ends in
-    `ok` at once. So each other unit was asked at most YOUNG_REST_DAYS before an `ok`, never `sweep_days` before it.
+    unit is owed, and the pass that asks them all may read `ok`. Only a rest younger than `young_days` ends in `ok` at
+    once. So each other unit was asked at most `young_days` before an `ok`, never `sweep_days` before it. An annual
+    source gives 0: a new edition can come out in those days too, and its `ok` waits most of a year.
     Every pass of a rest says so in its note (rest_text), and the mail prints it.
 
     A FETCHER THAT MERGES ONCE, AT ITS END, must not record a unit before its rows are stored. It calls step(unit,
@@ -955,9 +957,9 @@ class RotationCycle:
     # Not 1: a single transient failure must not reset a cycle one clean retry would close (AR-119).
     QUARANTINE_AFTER = 2
 
-    def __init__(self, out_dir, units, sweep_days=None):
+    def __init__(self, out_dir, units, sweep_days=None, young_days=YOUNG_REST_DAYS):
         from ... import blob as _blob
-        self.sweep_days = sweep_days
+        self.sweep_days, self.young_days = sweep_days, young_days
         self._open = None                                    # (unit, failures before it), see step()
         self._blob, self.out_dir, self.units = _blob, out_dir, list(units)
         self.path = os.path.join(out_dir, self.FILE)
@@ -1027,11 +1029,11 @@ class RotationCycle:
             tally.rest = rest_text(len(self.visited), _utc_z(), self.sweep_days)      # close_if_complete begins it
 
     def wake(self, tally) -> bool:
-        """A clean, complete pass during a rest of YOUNG_REST_DAYS or more: book the units that rested as deferred,
+        """A clean, complete pass during a rest of `young_days` or more: book the units that rested as deferred,
         end the rest, owe every unit. See "THE END OF A REST BY A RECOVERY"."""
         since = self._prev.get("resting_since")
         if (not (self.resting and self._rested) or self.unvisited() or self.failures(tally)
-                or rest_left(since, YOUNG_REST_DAYS)):
+                or rest_left(since, self.young_days)):
             return False
         for u in self.units:
             if u in self._rested:

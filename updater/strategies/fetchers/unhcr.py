@@ -183,7 +183,8 @@ def update(unit, since) -> Result:
     grid = [(e, y) for e in ENDPOINTS for y in years]
     # The passes share one cycle: a pass that the budget stopped books the rest as deferred (it read `ok` and
     # waited a year), and a year that we hold and that UNHCR does not give costs one request, not the grid.
-    cycle = RotationCycle(out_dir, [f"{e}:{y}" for e, y in grid], sweep_days=SWEEP_DAYS)
+    cycle = RotationCycle(out_dir, [f"{e}:{y}" for e, y in grid], sweep_days=SWEEP_DAYS,
+                          young_days=0)      # annual: no `ok` before every unit was asked again
     order = [t for t in rotate_after(grid, load_rotation(out_dir), key=lambda t: f"{t[0]}:{t[1]}")
              if not cycle.done(f"{t[0]}:{t[1]}")]
     stopped_early = False
