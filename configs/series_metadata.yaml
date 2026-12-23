@@ -7,6 +7,7 @@
 #   description_key:        list of bulleted caveats a researcher MUST know.
 #   description_processing: what the Elkassabgi Data Library did to the raw source.
 #   citation_short / citation_long: PRODUCER FIRST, library "compiled by" second.
+#   managed_by:             a program that writes this source's texts itself; the builder skips the source.
 #
 # Rule: never invent a caveat. Omit description_key for a source with no known
 # material caveat; the builder still derives a producer-first citation from the
@@ -208,3 +209,8 @@ sources:
   maddison:
     citation_short: "Groningen Growth and Development Centre (GGDC), University of Groningen — Maddison Project Database."
     citation_long: "Maddison Project Database, version 2020. Bolt, Jutta and Jan Luiten van Zanden (2020), \"Maddison style estimates of the evolution of the world economy. A new 2020 update\". Retrieved from https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020. Compiled and redistributed by the Elkassabgi Data Library."
+
+  # The texts of cepii_baci name the release in the store and the date that CEPII states for it, so the program that loads
+  # the data writes them. core/build_series_metadata.py leaves this source alone.
+  cepii_baci:
+    managed_by: tools/catalog_cepii_baci.py
