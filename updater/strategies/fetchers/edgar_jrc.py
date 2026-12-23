@@ -261,14 +261,13 @@ def update(unit, since) -> Result:
         # apparent 3.36M->195k shrink. Upstream is HEALTHY (all 17 files HTTP 200,
         # parsed fine). We do NOT weaken the guard and do NOT fake success — surface
         # as 'partial' (existing data left untouched) per the DefinitiveError contract.
-        # The cycle is settled here too. The refusal is the same on every pass, so without this a gas that EDGAR
-        # does not give was never counted as failed twice, and each run asked all 17 files again. The note names
-        # that gas and the rest beside the refusal.
-        cycle.settle(tally)
+        # The cycle is NOT settled: no row of this pass was stored, so no gas was visited. Every run asks these files
+        # again and shows the refusal; the note names a lost file beside it. (A rest is told only when one is already
+        # in the cycle file: this pass begins none.)
         return Result(status="partial", obs=before, last_obs_date=None, new_vintage=None,
                       error=f"BLOCKER (never-shrink guard): {e}"
                             + (f"; {transient_text(tally)}" if tally.transient else "")
-                            + (f"; {tally.rest}" if tally.rest else ""))
+                            + (f"; {tally.rest}" if tally.rest and cycle.resting else ""))
 
     # Re-base the tally's 'added' to the real net-new row count from the merge so
     # the status reflects actual additions (not gross parsed rows, which dedup away).
