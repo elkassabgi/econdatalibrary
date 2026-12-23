@@ -15,7 +15,7 @@ Run: python jobs/ingest_cbs_nl.py
      python jobs/ingest_cbs_nl.py --only 83439NED,37230NED
 """
 from __future__ import annotations
-import datetime as dt, json, os, re, sys, time, unicodedata, urllib.parse
+import datetime as dt, functools, json, os, re, sys, time, unicodedata, urllib.parse
 import pyarrow as pa, pyarrow.parquet as pq
 import requests
 
@@ -127,6 +127,12 @@ FORCE_SWEEP = False                     # --force-sweep: run the marker sweep on
 PROBE_FAIL_FILE = "_probe_failures.json"
 TITLE_FAIL_FILE = "_title_failures.json"
 TITLE_FAIL_LIMIT = 5      # consecutive title-fetch failures before the table is recorded upstream-broken (R623)
+SCHEMA_FAIL_FILE = "_schema_failures.json"   # the same count for /DataProperties and /TableInfos
+
+# WHICH RULE GAVE THE DATES AND KEYS of a half finished table. It goes into every checkpoint. A checkpoint of another rule is
+# used only when the change does not touch that table (_rule_touches): otherwise one file would hold rows of two rules.
+# Change this text whenever a change here gives any period another date, or a row another key.
+DATE_RULE = "2026-12-23"
 
 # A revised table is re-pulled automatically only up to this size. Set from the MEASURED
 # distribution of the 329 tables CBS had revised on 2026-08-24, not from a round number:
@@ -1002,7 +1008,7 @@ _XM = "(" + "|".join(sorted(_X_MONTHS, key=len, reverse=True)) + ")"
 _XQ = r"([1-4])(?:e|st|nd|rd|th)"
 _X_SCHOOL = re.compile(r"""(\d{4})/['"]\d\d ?(?:-|naar|tot|to) ?(\d{4})/['"]\d\d\Z""")   # 71893ned types one " for '
 _X_SCHOOL_BY = re.compile(r"(\d{4})/'\d\d (\D+)\Z")
-_X_YEARS = re.compile("(\\d{4}) ?(?:[-/\u2013]| tot | t/m | to ) ?(\\d{4})\\Z")
+_X_YEARS = re.compile("(\\d{4})( tot | ?(?:[-/\u2013]|t/m|to) ?)(\\d{4})\\Z")
 _X_DAYS = re.compile(rf"(\d{{4}}) (\d{{1,2}}) {_XM} ?- ?(?:(\d{{4}}) )?(\d{{1,2}}) {_XM}\Z", re.I)
 _X_MONTHS_RANGE = re.compile(rf"(\d{{4}}) {_XM}\.? ?[-/] ?(\d{{4}}) {_XM}\.?\Z", re.I)
 _X_DAY_SPAN = re.compile(rf"(\d{{1,2}}) {_XM} (\d{{4}}) (?:tot|t/m|-) (\d{{1,2}}) {_XM} (\d{{4}})\Z", re.I)
@@ -1024,7 +1030,7 @@ _X_PART = re.compile(rf"\b{_XM}\b|kwartaal|quarter|week|halfjaar|half.year", re.
 
 # A year that says WHO or WHAT is counted, not WHEN: CBS declares it a plain Dimension, and the table has no TimeDimension.
 # 82926NED, "Startjaar" beside "4 jaar na startjaar": a figure measured in 2020 was dated 2017-07-31 (census 2026-12-23,
-# 29 held tables). Such a row is kept with no date, and the year stays in the key.
+# 29 held tables). The year stays in the key, and the date is the one that CBS states for the whole table (stated_period), or empty.
 _CLASS_YEAR = re.compile(r"bouwjaar|yearofconstruction|huwelijksjaar|immigratie|startjaar|geboorte", re.I)
 
 
@@ -1062,8 +1068,11 @@ def _x_period(code: str, title) -> tuple[dt.date | None, str | None]:
     if m:
         return dated(day(int(m.group(1)) + 1, 7, 31), _slug(m.group(2)))
     m = _X_YEARS.match(t)
-    if m and int(m.group(2)) > int(m.group(1)):
-        return dated(day(int(m.group(1)), 1, 1), f"{int(m.group(2)) - int(m.group(1))}y")
+    if m and int(m.group(3)) > int(m.group(1)):
+        # The mark is the number of years, first and last included: "2016 - 2018" is 3. Only "1861 tot 1866" (up to; the next
+        # one starts in 1866; 37450) is 5.
+        n = int(m.group(3)) - int(m.group(1)) + (m.group(2) != " tot ")
+        return dated(day(int(m.group(1)), 1, 1), f"{n}y")
     m = _X_DAYS.match(t)
     if m:
         y, m1, m2 = int(m.group(1)), _X_MONTHS[m.group(3).lower()], _X_MONTHS[m.group(6).lower()]
@@ -1083,7 +1092,7 @@ def _x_period(code: str, title) -> tuple[dt.date | None, str | None]:
         return (a, "span") if a and b and b > a else none
     m = _X_OF_YEARS.match(t)                                      # 7219WEER: "Januari 1931/1960", a normal of 30 years
     if m and int(m.group(3)) > int(m.group(2)) + 1:
-        return dated(day(int(m.group(2)), 1, 1), f"{_slug(m.group(1))}-{int(m.group(3)) - int(m.group(2))}y")
+        return dated(day(int(m.group(2)), 1, 1), f"{_slug(m.group(1))}-{int(m.group(3)) - int(m.group(2)) + 1}y")
     m = _X_NUMERIC_DAY.match(t)                                   # 7258BAAN: "31-12-1999 nv, herzien"
     if m and int(m.group(3)) == cy:
         return dated(day(cy, int(m.group(2)), int(m.group(1))), _slug(m.group(4) or "") or "day")
@@ -1133,6 +1142,82 @@ def _x_period(code: str, title) -> tuple[dt.date | None, str | None]:
         return "" if n == 0 else f" {-n}y earlier" if n < 0 else f" {n}y later"
     tag = _slug(re.sub(r"\b\d{4}\b", other_year, rest))
     return dated(day(cy, 12, 31), tag) if re.search(r"[a-z]", tag) else none     # the year, by another definition
+
+
+# ---- Annual, half-year, quarter and school-year codes whose label names ANOTHER period than the code does. ----
+# Census of all 5,283 tables, 2026-12-23. "1993JJ00" = "January 1st 1993" was stored as 31 December 1993, "2026JJ00" = "2026
+# januari-juli" as 31 December 2026, "1996SJ00" = "1995/'96" as July 1997. The label decides, but ONLY in these shapes and only
+# when it names the code's own year. In every other disagreement the code is right: "1839JJ00" = "1939" stands between 1838 and
+# 1840, in a table where 1939 has its own code (12 such typing errors of CBS in 10 tables). Months, weeks and days have no such case,
+# so they never ask for the labels.
+_L_CODE = re.compile(r"(\d{4})(JJ|HJ|KW|SJ)\d\d\Z", re.I)
+_L_DAY = re.compile(rf"(?:(\d{{4}})[,.]? (?:[a-z]+ )?(\d{{1,2}}) {_XM}|(\d{{1,2}}) {_XM} (\d{{4}})|{_XM} (\d{{1,2}})(?:st|nd|rd|th),? (\d{{4}}))\Z",
+                    re.I)
+_L_SCHOOL = re.compile(r"(\d{4})/'(\d\d)\Z")
+# The one table where the label is right and the code is wrong: CBS's TableInfos.Period says "1995/1997 - 2007/2009, 2012*".
+_L_CODE_IS_WRONG = {("81482ned", "2010JJ00"): 2012}
+
+
+@functools.lru_cache(maxsize=65536)
+def _label_period(code: str, title, table_id: str = "") -> tuple[dt.date | None, str | None] | None:
+    """(date, tag) when CBS's label must replace the reading of an ordinary code; None when the code stands."""
+    m = _L_CODE.match(code)
+    if not m or not title or not _year_ok(int(m.group(1))):
+        return None
+    if (table_id, code) in _L_CODE_IS_WRONG:
+        return (dt.date(_L_CODE_IS_WRONG[(table_id, code)], 12, 31), None)
+    cy, fam = int(m.group(1)), m.group(2).upper()
+    t = " ".join(str(title).replace("*", " ").split())
+    if fam == "SJ":
+        s = _L_SCHOOL.match(t)
+        if s and int(s.group(1)) == cy - 1 and int(s.group(2)) == cy % 100:       # 80006eng: the code holds the END year
+            return (dt.date(cy, 7, 31), None)
+        return _x_period(code, t) if _X_SCHOOL.match(t) else None                 # 84553NED: two school years
+    s = _L_DAY.match(t)
+    if s:
+        y, mo, d = next(g for g in (s.group(1, 3, 2), s.group(6, 5, 4), s.group(9, 7, 8)) if g[0])
+        if int(y) != cy:
+            return None
+        try:
+            return (dt.date(cy, _X_MONTHS[mo.lower()], int(d)), "day")
+        except ValueError:
+            return (None, UNDATED + code.upper())
+    if fam != "JJ":
+        return None
+    s = _X_DAY_SPAN.match(t)                                       # 81571NED: "28 september 2001 tot 27 september 2002"
+    if s:
+        return _x_period(code, t) if int(s.group(6)) == cy else None
+    if t[:4] == code[:4] and t[4:5] in (" ", ","):
+        s = _X_MONTH_SPAN.match(t[4:].lstrip(", "))                # 85430NED: "2026 januari-juli"
+        if s and (_X_MONTHS[s.group(1).lower()], _X_MONTHS[s.group(2).lower()]) != (1, 12):
+            return _x_period(code, t)
+    return None
+
+
+def _all_titles(titles) -> dict:
+    """CBS's whole code list of this table, from a TitleMap or a plain dict."""
+    if hasattr(titles, "codes"):
+        titles.codes()
+        return titles._map or {}
+    return dict(titles or {})
+
+
+def _holds_x_codes(titles) -> bool:
+    """Does CBS use X codes in this table too? 80066ned calls "2012 - 2014" 2012X000 and "2014 - 2016" 2014XX00: one series."""
+    got = getattr(titles, "_has_x", None)
+    if got is None:
+        got = any(_X_CODE.match(k) and _year_ok(int(k[:4])) for k in _all_titles(titles))
+        try:
+            titles._has_x = got
+        except AttributeError:
+            pass
+    return got
+
+
+def _rule_touches(titles, table_id: str = "") -> bool:
+    """Does DATE_RULE read any period of this table in another way than the rule before it did?"""
+    return any((_X_CODE.match(k) and _year_ok(int(k[:4]))) or _label_period(k, t, table_id) is not None
+               for k, t in _all_titles(titles).items())
 
 
 _SPAN_G = ("G2", "G3", "G4", "G5")
@@ -1284,6 +1369,14 @@ def resolve_period(code: str, titles: dict | None) -> tuple[dt.date | None, str 
         d, tag = _x_period(c, t)
         _discard("X-no-date-kept" if d is None else "X-dated-from-title", c)
         return (d, tag)
+    if titles is not None and _L_CODE.match(c):
+        t = titles.get(c)
+        if t is None and getattr(titles, "failed", False):
+            return (None, None)               # as above: without the labels nobody knows whether the code can be trusted
+        got = _label_period(c, t, getattr(titles, "table_id", ""))
+        if got is not None:
+            _discard("label-replaces-code:" + c[4:6].upper(), c)
+            return got
     tag = span_tag(c)
     if tag or (c.isdigit() and len(c) in (5, 6)):
         t = (titles or {}).get(c)
@@ -1294,28 +1387,20 @@ def resolve_period(code: str, titles: dict | None) -> tuple[dt.date | None, str 
         if d is None:
             _discard("unreadable-title:" + str(t)[:40], c)
             return (None, None)
+        if tag and tag.startswith("XX") and _X_YEARS.match(" ".join(str(t).replace("*", " ").split())) and _holds_x_codes(titles):
+            d, tag = _x_period(c, t)          # the same kind of period must be the same series, whatever code CBS gave it
         if tag:
             _discard("span-dated-from-title:" + tag, c)
         return (d, tag)
-    d, tag = parse_cbs_period_ex(c)
-    # FREE POPULATION COUNT, no extra request. Some annual codes carry a POINT title -
-    # 07223ENG titles '1993JJ00' "January 1st 1993" while the code is dated 31 December, the
-    # catalogue-wide annual convention. That is a convention question, not a defect, and it
-    # should be decided on the whole population rather than on the ten codes that happened to
-    # be looked at (R621). So it is counted whenever the title map is ALREADY in hand for
-    # this table, and never fetched for the purpose.
-    if d is not None and len(c) >= 6 and c[4:6].upper() == "JJ" and getattr(titles, "fetched", False):
-        t = titles.get(c) if titles is not None else None
-        if t and _T_MONTH.search(str(t).strip().rstrip("*").strip()):
-            _discard("annual-code-with-point-title", c)
-    return (d, tag)
+    return parse_cbs_period_ex(c)
 
 
 class TitleMap:
     """CBS's Key -> Title map for one table, fetched ONCE and only if a code needs it.
 
-    Two jobs, and the second is the important one. It is lazy, so a table whose codes all
-    carry their own meaning (the overwhelming majority) pays no metadata request at all. And
+    Two jobs, and the second is the important one. It is lazy, so a table of months, weeks or days
+    pays no metadata request; one with annual, half-year, quarter or school-year codes pays one,
+    because CBS's label can contradict such a code (_label_period). And
     it REMEMBERS a failed fetch, so the caller can tell "CBS says this code has no title"
     apart from "we never got the titles" - which are the same thing to resolve_period and
     opposite things to the crawl: the first is a code to drop, the second is a table to retry
@@ -1442,19 +1527,45 @@ def coerce_topic(v, col: str):
     return None
 
 
+class MetadataFailed(Exception):
+    """A metadata request had no usable answer: nothing may be concluded about the table."""
+
+
+def stated_period(table_id: str) -> dt.date | None:
+    """The one period CBS states for the WHOLE table in TableInfos.Period, when it is exact; None when it is not.
+
+    For a table without a time axis (_CLASS_YEAR). "Per 1 januari 2003" (70772ned) is that day, "2004" (37436) is the year. A
+    list or a range ("2008, 2010, 2012", "1995-2007") only repeats the group years, so it gives no date."""
+    data = get_json(f"{BASE}/{table_id}/TableInfos?$format=json")
+    rows = data.get("value") if isinstance(data, dict) else None
+    if not rows or not isinstance(rows[0], dict):
+        raise MetadataFailed("TableInfos")
+    t = re.sub(r"\Aper ", "", " ".join(str(rows[0].get("Period") or "").replace("*", " ").split()), flags=re.I)
+    if re.fullmatch(r"\d{4}", t):
+        return dt.date(int(t), 12, 31) if _year_ok(int(t)) else None
+    m = re.fullmatch(rf"(?:(\d{{1,2}}) )?{_XM} (\d{{4}})", t, re.I)
+    if not m or not _year_ok(int(m.group(3))):
+        return None
+    try:
+        return dt.date(int(m.group(3)), _X_MONTHS[m.group(2).lower()], int(m.group(1) or 1))
+    except ValueError:
+        return None
+
+
 def get_table_schema(table_id: str) -> dict | None:
     """CBS's own column schema for a table, from /DataProperties.
 
     Returns {"period_col": <TimeDimension or None>, "topics": {name: datatype},
              "dims": [names]} - the publisher's classification, which is authoritative where
     the old name-pattern heuristic was a guess. `Type` is one of TimeDimension, Dimension,
-    GeoDimension, Topic (the measures) and TopicGroup (a heading, not a column)."""
+    GeoDimension, Topic (the measures) and TopicGroup (a heading, not a column).
+
+    No answer is NOT "no schema": without it a year that names a group would be read as the time
+    axis again, and the crawl would then record CBS's stamp and close the request."""
     data = get_json(f"{BASE}/{table_id}/DataProperties?$format=json")
-    if not data:
-        return None
     props = data.get("value", []) if isinstance(data, dict) else data
     if not isinstance(props, list) or not props:
-        return None
+        raise MetadataFailed("DataProperties")
     period_col, topics, dims = None, {}, []
     for p in props:
         if not isinstance(p, dict):
@@ -1647,7 +1758,19 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     # Identify period and value columns. CBS publishes this itself in /DataProperties, and
     # its answer beats the name heuristic: the TimeDimension is named 'Perioden' in 49 of
     # these tables, 'Periods' in 8 and 'Period' in 1, and 8 have none at all.
-    tschema = get_table_schema(table_id)
+    def metadata_failed(what) -> int:
+        """Conclude nothing: no stamp, no closed request. The marker and the checkpoint stay, so the next pass goes on."""
+        k = _bump_counter(out_dir, SCHEMA_FAIL_FILE, table_id)
+        log(f"  {table_id}: {what} could not be read ({k} consecutive) - nothing is concluded, retried next pass")
+        if k >= TITLE_FAIL_LIMIT:
+            mark_broken(out_dir, table_id, 0, f"{what} failed {k} consecutive passes")
+            if os.path.exists(out_path) and repull_in_flight(out_dir, table_id):
+                end_repull(out_dir, table_id)
+        return 0
+    try:
+        tschema = get_table_schema(table_id)
+    except MetadataFailed as e:
+        return metadata_failed(e)
     topics = tschema["topics"] if tschema else None
     if tschema:
         # CBS's TimeDimension wins outright. Where it declares none, the search is confined to
@@ -1691,8 +1814,14 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                  "odata.type", "odata.id"}
     if period_col:
         skip_cols.add(period_col)
-    # only when CBS's own schema was read and names no TimeDimension: a failed schema request must not take dates away
     class_year = bool(tschema and not tschema.get("period_col") and _CLASS_YEAR.search(period_col))
+    table_date = None                          # a table without a time axis: the one date CBS states for all of it, or none
+    if class_year:
+        try:
+            table_date = stated_period(table_id)
+        except MetadataFailed as e:
+            return metadata_failed(e)
+    _reset_counter(out_dir, SCHEMA_FAIL_FILE, table_id)
 
     # Try to detect value column(s): all float/int columns that aren't period/dim
     # In CBS TypedDataSet the main value is often just an unnamed column or one numeric col
@@ -1732,6 +1861,14 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         try:
             with open(ckpt_path) as f:
                 ck = json.load(f)
+            if ck.get("rule") != DATE_RULE:
+                touched = class_year or _rule_touches(period_titles, table_id)
+                if period_titles.failed:
+                    return metadata_failed("the period labels")
+                if touched:
+                    log(f"  {table_id}: the checkpoint is of date rule {ck.get('rule')!r}, now {DATE_RULE!r} - the table "
+                        f"starts again, or one file would hold dates of two rules")
+                    raise ValueError("date rule")
             # Validate every part is a READABLE parquet, not just present —
             # a reboot can leave the in-progress part truncated/0-byte.
             for i in range(int(ck.get("parts", 0))):
@@ -1811,7 +1948,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         skip = 0
         last_ckpt_skip = 0
         with open(ckpt_path, "w") as f:
-            json.dump({"skip": 0, "parts": parts, "written": written, "pidx": pidx,
+            json.dump({"rule": DATE_RULE, "skip": 0, "parts": parts, "written": written, "pidx": pidx,
                        "part_val": partitions[pidx] if pidx < len(partitions) else None}, f)
     while pidx < len(partitions):
         part_val = partitions[pidx]
@@ -1865,7 +2002,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         for row in rows:
             period_raw = row.get(period_col or "Perioden", "")
             if class_year:
-                d, span_tag = None, UNDATED + "no-time-axis"
+                d, span_tag = table_date, None if table_date else UNDATED + "no-time-axis"
             else:
                 d, span_tag = resolve_period(str(period_raw).strip(), period_titles)
             undated = span_tag[len(UNDATED):] if d is None and (span_tag or "").startswith(UNDATED) else None
@@ -1967,9 +2104,9 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             written += len(all_vals)
             all_keys, all_dates, all_vals = [], [], []
             with open(ckpt_path, "w") as f:
-                json.dump({"skip": skip, "parts": parts, "written": written, "pidx": pidx}, f)
+                json.dump({"rule": DATE_RULE, "skip": skip, "parts": parts, "written": written, "pidx": pidx}, f)
             last_ckpt_skip = skip
-            log(f"    {table_id}: flushed {written:,} obs (part {parts}, skip={skip:,})")
+            log(f"    {table_id}: flushed {written:,} obs (part {parts}, skip={skip:,}), date rule {DATE_RULE}")
         elif rows_since_ckpt >= FLUSH_ROWS:
             # BUFFER EMPTY after a whole FLUSH_ROWS block. Say so, loudly. This is the
             # signature of every silent-loss bug this ingester has had — unparsed period
@@ -1985,7 +2122,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             # buffer empty (sparse stretch) but many source rows scanned — persist
             # the skip offset so a reboot doesn't re-scan them (no part to write).
             with open(ckpt_path, "w") as f:
-                json.dump({"skip": skip, "parts": parts, "written": written, "pidx": pidx}, f)
+                json.dump({"rule": DATE_RULE, "skip": skip, "parts": parts, "written": written, "pidx": pidx}, f)
             last_ckpt_skip = skip
         if len(rows) < PAGE:
             # short page = end of THIS partition, not necessarily the table
@@ -2020,7 +2157,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         #     resume-by-value protection added for R626 was absent on exactly the path that
         #     produces most checkpoints.
         with open(ckpt_path, "w") as f:
-            json.dump({"skip": skip, "parts": parts, "written": written, "pidx": pidx,
+            json.dump({"rule": DATE_RULE, "skip": skip, "parts": parts, "written": written, "pidx": pidx,
                        "part_val": partitions[pidx] if pidx < len(partitions) else None}, f)
         log(f"  WARNING {table_id}: fetch failed at skip={skip:,}; "
             f"{written:,} obs checkpointed for resume next run")
@@ -2090,7 +2227,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         return 0
 
     # Concatenate part files into the final parquet (memory-bounded, one part at a time)
-    writer = pq.ParquetWriter(tmp_path, schema, compression="zstd")
+    # The file says which rule dated it: tools/publish_local_crawl.py refuses the older files of tables that had wrong dates.
+    writer = pq.ParquetWriter(tmp_path, schema.with_metadata({"cbs_date_rule": DATE_RULE}), compression="zstd")
     for i in range(parts):
         writer.write_table(pq.read_table(part_path(i)))
     writer.close()

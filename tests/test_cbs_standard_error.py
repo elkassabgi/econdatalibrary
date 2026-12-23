@@ -99,8 +99,10 @@ class _NoTitlesAllowed:
 
 def test_an_ordinary_code_never_costs_a_title_request():
     """The shape check exists so the standard-error rule does not fetch titles for the ~5,000
-    tables that have no standard error. Only '0000X000' may consult them."""
-    for code in ("1981JJ00", "2022MM01", "2022KW03", "2000SJ00", "19990924", "2022"):
+    tables that have no standard error. Since 2026-12-23 annual, half-year, quarter and school-year
+    codes do ask for them, once per table: CBS's label can name another period than such a code
+    ("1993JJ00" = "January 1st 1993"). Months, weeks, days and plain years never do."""
+    for code in ("2022MM01", "1998W105", "19990924", "2022"):
         mod.resolve_period(code, _NoTitlesAllowed())
 
 

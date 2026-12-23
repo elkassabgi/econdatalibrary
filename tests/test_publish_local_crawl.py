@@ -245,12 +245,19 @@ def test_a_table_of_empty_cells_is_never_published_whatever_the_reasons_say(w, n
 
 
 OLD_X = [("a", D(2018, 7, 31), 1.0), ("a", D(2019, 7, 31), 2.0)]                    # '2016X000' "2016 - 2018" by the old rule
-NEW_X = [("a:period_span=2y:T1", D(2016, 1, 1), 1.0), ("a:period_span=2y:T1", D(2017, 1, 1), 2.0)]
+NEW_X = [("a:period_span=3y:T1", D(2016, 1, 1), 1.0), ("a:period_span=3y:T1", D(2017, 1, 1), 2.0)]
+
+
+def by_rule(path, rule):
+    """The same file, as a crawler of this date rule writes it."""
+    t = pq.read_table(path)
+    pq.write_table(t.replace_schema_metadata({"cbs_date_rule": rule}), path)
+    os.utime(path, (time.time() - 3600,) * 2)
 
 
 def test_made_up_dates_are_refused_whatever_the_reasons_say(w, tmp_path, monkeypatch):
     f = tmp_path / "list.json"
-    f.write_text(json.dumps({"tables": {"T1": ["2y"]}}))
+    f.write_text(json.dumps({"rule": "2026-12-23", "tables": {"T1": "X codes"}}))
     monkeypatch.setattr(p, "MADE_UP_LIST", str(f))
     why = tmp_path / "r.json"
     why.write_text(json.dumps({"cbs_nl": {"T1": {"allow": {x: 99 for x in p.REASONS}, "why": "a test of the refusal"}}}))
@@ -258,19 +265,22 @@ def test_made_up_dates_are_refused_whatever_the_reasons_say(w, tmp_path, monkeyp
     w.local("T1", OLD_X)
     w.local("T2", OLD_X)                      # the same dates in a table that is not listed: school years
     assert w.run("--apply", "--reasons", str(why)) == 1
-    assert w.last("T1")["state"] == "REFUSED" and "MADE_UP_DATES: about 2 rows" in w.last("T1")["why"][0]
+    assert w.last("T1")["state"] == "REFUSED" and "MADE_UP_DATES: made before date rule 2026-12-23" in w.last("T1")["why"][0]
     assert w.last("T2")["state"] == "PUBLISHED"
     assert not [k for _op, k in w.store.log if "T1" in k]
-    w.local("T1", NEW_X)                      # the table after a new pull
+    by_rule(w.local("T1", NEW_X), "2026-12-23")                      # the table after a new pull
     assert w.run("--apply", "--only", "T1") == 0 and w.last("T1")["state"] == "PUBLISHED"
 
 
-def test_another_span_mark_does_not_clear_a_listed_table(w, tmp_path, monkeypatch):
+def test_marked_rows_or_an_older_rule_do_not_clear_a_listed_table(w, tmp_path, monkeypatch):
+    """A crawl that started by the old rule and ended by the new one holds rows of both."""
     f = tmp_path / "list.json"
-    f.write_text(json.dumps({"tables": {"T1": ["week-0"]}}))
+    f.write_text(json.dumps({"rule": "2026-12-23", "tables": {"T1": "X codes"}}))
     monkeypatch.setattr(p, "MADE_UP_LIST", str(f))
     w.catalogue("T1")
-    w.local("T1", OLD_X + [("a:period_span=G2:T1", D(2016, 1, 1), 1.0)])
+    mixed = w.local("T1", OLD_X + NEW_X)
+    assert w.run("--apply") == 1 and w.last("T1")["state"] == "REFUSED"
+    by_rule(mixed, "2026-09-01")
     assert w.run("--apply") == 1 and w.last("T1")["state"] == "REFUSED"
 
 
@@ -284,8 +294,9 @@ def test_a_period_without_a_date_is_published_only_with_its_mark(w):
 
 
 def test_the_shipped_list_is_whole_and_an_empty_one_stops_the_run(tmp_path):
-    t = p.load_made_up()
-    assert {"85071NED", "37450", "85011NED", "82810NED", "82811NED", "81976NED", "80066ned", "80066eng", "60046ned",
+    t = p.load_made_up()["tables"]
+    assert {"07223ENG", "81560NED", "82967NED", "80006eng", "84553NED", "82926NED", "37436",
+            "85071NED", "37450", "85011NED", "82810NED", "82811NED", "81976NED", "80066ned", "80066eng", "60046ned",
             "60046eng", "37117", "80004ned", "70895ned", "70895ENG"} <= set(t)
     f = tmp_path / "e.json"
     f.write_text('{"tables": {}}')

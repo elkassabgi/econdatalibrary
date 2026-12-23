@@ -174,27 +174,28 @@ def describe(con, path: str) -> dict:
     return dict(zip(("rows", "null_keys", "null_dates", "values", "start", "end"), r))
 
 
-def made_up_dates(con, path: str, source: str, tid: str, listed: dict) -> int:
-    """Rows that may carry a date nobody published, or 0. Until 2026-12-23 the crawler wrote CBS's codes <year>X0nn as
-    year + 2, 31 July ('1861 tot 1866' as 1863-07-31). The new parser writes each of those periods as its own series
-    with a mark in the key, so a table of the checked list (tools/cbs_x_code_tables.json, made from CBS's own code
-    lists) without one of ITS marks still is the old parser's file. A date alone proves nothing: 31 July is right for
-    school years, and is an ordinary day in a weekly table."""
-    marks = listed.get(tid) if source == "cbs_nl" else None
-    if not marks:
-        return 0
-    keys = f"SELECT k, d FROM ({_relation(path, False)})"
-    has = " OR ".join(["contains(k, ':period_undated=')"] + [f"contains(k, ':period_span={m}:')" for m in marks])
-    if con.execute(f"SELECT count(*) FROM ({keys}) WHERE {has}").fetchone()[0]:
-        return 0
-    return max(1, con.execute(f"SELECT count(*) FROM ({keys}) WHERE month(d) = 7 AND day(d) = 31").fetchone()[0])
+def file_rule(path: str) -> str:
+    """The date rule that the crawler wrote into the file ('' = a file from before 2026-12-23)."""
+    import pyarrow.parquet as pq                                      # noqa: PLC0415
+    return ((pq.read_metadata(path).metadata or {}).get(b"cbs_date_rule") or b"").decode("ascii", "replace")
+
+
+def made_up_dates(path: str, source: str, tid: str, listed: dict) -> str:
+    """Why this file may hold dates that nobody published, or ''. Until 2026-12-23 the crawler wrote CBS's codes
+    <year>X0nn as year + 2, 31 July ('1861 tot 1866' as 1863-07-31), 'January 1st 1993' as 31 December 1993, and a year
+    of birth as the date. The tables are in tools/cbs_x_code_tables.json, made from CBS's own code lists. The FILE says
+    by which rule it was made; its rows cannot, because one marked row does not prove the others."""
+    why = listed["tables"].get(tid) if source == "cbs_nl" else None
+    if not why or file_rule(path) >= listed["rule"]:
+        return ""
+    return f"made before date rule {listed['rule']}: {why}"
 
 
 def load_made_up(path: str | None = None) -> dict:
-    """{table: [marks]}. A missing or empty list stops the run: without it such a table would pass unseen."""
+    """{"rule", "tables": {table: why}}. A missing or empty list stops the run: without it such a table would pass unseen."""
     with open(path or MADE_UP_LIST, encoding="utf-8") as fh:
-        t = json.load(fh)["tables"]
-    if not t or not all(isinstance(v, list) and v for v in t.values()):
+        t = json.load(fh)
+    if not t.get("rule") or not t.get("tables") or not all(isinstance(v, str) and v for v in t["tables"].values()):
         raise SystemExit("REFUSING: the list of tables with made-up dates is empty or damaged")
     return t
 
@@ -230,8 +231,7 @@ def judge(facts: dict, versus: list, allow: dict) -> list:
     if facts["rows"] == 0 or facts["values"] == 0:
         return [f"EMPTY: {facts['rows']:,} rows, {facts['values']:,} values - never published"]
     if facts.get("made_up_dates"):
-        return [f"MADE_UP_DATES: about {facts['made_up_dates']:,} rows - not published until the crawler takes the table "
-                "again (--repull)"]
+        return [f"MADE_UP_DATES: {facts['made_up_dates']} - not published until the crawler takes the table again (--repull)"]
     found = {"null_keys_or_dates": facts["null_keys"] + facts["null_dates"],
              "mostly_empty": facts["rows"] - facts["values"] if facts["values"] < MOSTLY_EMPTY * facts["rows"] else 0,
              "impossible_dates": sum(1 for x in (facts["start"], facts["end"])
@@ -389,7 +389,7 @@ class Publisher:
             old_pq, old_csv = (None if self.cut else served.get(pk)), served.get(ck)
             con, spill = _duck(self.tmp, self.a.mem_gb, self.a.threads)
             facts = describe(con, snap)
-            facts["made_up_dates"] = made_up_dates(con, snap, self.source, tid, self.made_up)
+            facts["made_up_dates"] = made_up_dates(snap, self.source, tid, self.made_up)
             out = {"md5": md5, "bytes": os.path.getsize(snap), "facts": facts}
             versus = []
             pq_same = self.cut or bool(old_pq and old_pq["etag"] == md5)
