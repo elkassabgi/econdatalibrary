@@ -21,25 +21,28 @@ _THIS = os.path.dirname(os.path.abspath(__file__))
 _DEFAULT_DB = os.path.normpath(os.path.join(_THIS, "..", "..", "..", "data", "catalog.db"))
 
 
-def _workstation() -> tuple[str | None, str | None]:
-    """(cutover flag, build catalogue) of the library's own machine: from the file econdl_workstation.py BESIDE this
-    package, which only a checkout of the repository has. The installed package does not hold it, so there both are
-    None and nothing below refuses or redirects. Read by its place, not by its name, so no other module of that name
-    counts; a file that is there and cannot be read is an error, never "no rule"."""
-    path = os.path.join(os.path.dirname(_THIS), "econdl_workstation.py")
+def _checkout_rule() -> tuple[str | None, str | None]:
+    """(flag file, catalogue) that a checkout of the library's repository must follow: from econdl_checkout.py BESIDE this
+    package. The installed package does not hold that file, so there both are None and nothing below refuses or
+    redirects. Read by its place, not by its name, so no other module of that name counts. In a checkout a file that is
+    missing or cannot be read is an error, never "no rule"."""
+    path = os.path.join(os.path.dirname(_THIS), "econdl_checkout.py")
     if not os.path.lexists(path):
+        if os.path.lexists(os.path.join(_THIS, "..", "..", "..", "core", "cutover.py")):
+            raise RuntimeError(f"refused: this is a checkout of the library's repository and {path} is missing, so "
+                               "econdl cannot know which catalogue is the right one. Restore the file.")
         return None, None
-    spec = importlib.util.spec_from_file_location("econdl_workstation", path)
+    spec = importlib.util.spec_from_file_location("econdl_checkout", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.CUTOVER_FLAG, module.BUILD_DB
 
 
-_CUTOVER_FLAG, _BUILD_DB = _workstation()
+_CUTOVER_FLAG, _BUILD_DB = _checkout_rule()
 
 
 def _cut_over() -> bool:
-    """core.cutover.is_cut_over's rule: the flag exists, OR its state cannot be read (fail closed)."""
+    """The flag exists, OR its state cannot be read (fail closed)."""
     if _CUTOVER_FLAG is None:            # not a checkout of the repository: there is no cutover
         return False
     try:
@@ -54,10 +57,8 @@ def _cut_over() -> bool:
 def default_db() -> str:
     """Path to the bundled local registry, overridable via $ECONDL_CATALOG.
 
-    On the econ workstation after its cutover the catalogue is the build and nothing else - the same
-    answer core.catalog_path gives (R1199: the two resolvers disagreed from a worktree): the default is
-    the build, and an $ECONDL_CATALOG override naming any other file is refused (review R1194 - in-repo
-    users such as core/derive_csv.py read through this default)."""
+    In a checkout of the library's repository whose flag file is set, the catalogue is the one that
+    econdl_checkout.py names and nothing else: an $ECONDL_CATALOG that names any other file is refused."""
     override = os.environ.get("ECONDL_CATALOG")
     if not _cut_over():
         return override or _DEFAULT_DB

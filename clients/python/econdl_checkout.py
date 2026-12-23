@@ -1,4 +1,4 @@
-"""The two paths of the library's own machine for econdl/_catalog.py. This file is in the repository, NOT in the package
+"""The two paths of the library's own workstation for econdl/_catalog.py. This file is in the repository, NOT in the package
 (pyproject.toml names only the folder econdl; tests/test_client_package_paths.py proves it on the built package).
 
 After the econ self-hosting cutover (docs/ECON_SELF_HOSTING_PLAN.md) there is one catalogue, the build. The updater

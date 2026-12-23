@@ -383,7 +383,7 @@ EXEMPT_FILES = {
     # (updater/run.py _selfhost_preflight).
     "clients/python/econdl/_catalog.py",
     # the two paths that econdl/_catalog.py reads in a checkout; it opens nothing (premise pinned below)
-    "clients/python/econdl_workstation.py",
+    "clients/python/econdl_checkout.py",
 }
 
 
@@ -426,9 +426,9 @@ def test_the_exempt_client_opens_read_only_and_the_preflight_checks_it(tmp_path)
     body = pre[:pre.index("\ndef ")]
     assert "econdl_db = econdl_catalog.default_db()" in body and "econdl_db, BUILD_PATH" in body
     import ast
-    ws = ast.parse(open(os.path.join(ROOT, "clients", "python", "econdl_workstation.py"), encoding="utf-8").read())
+    ws = ast.parse(open(os.path.join(ROOT, "clients", "python", "econdl_checkout.py"), encoding="utf-8").read())
     assert [type(n).__name__ for n in ws.body] == ["Expr", "Assign", "Assign"], "it only names two paths"
-    assert EXEMPT_FILES == {"clients/python/econdl/_catalog.py", "clients/python/econdl_workstation.py"}, \
+    assert EXEMPT_FILES == {"clients/python/econdl/_catalog.py", "clients/python/econdl_checkout.py"}, \
         "a new exemption needs its own premise test"
 
 
@@ -438,9 +438,9 @@ def test_the_exempt_client_answers_only_the_build_after_t0(tmp_path, monkeypatch
     sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
     from econdl import _catalog
     # the DEFAULTS, from the sources (tests/conftest.py moves the attributes of both, R1230)
-    client = open(os.path.join(ROOT, "clients", "python", "econdl_workstation.py"), encoding="utf-8").read()
+    client = open(os.path.join(ROOT, "clients", "python", "econdl_checkout.py"), encoding="utf-8").read()
     core_src = open(cutover.__file__, encoding="utf-8").read() + open(cp.__file__, encoding="utf-8").read()
-    assert _catalog._workstation() == (r"C:\ProgramData\econ\CUTOVER",
+    assert _catalog._checkout_rule() == (r"C:\ProgramData\econ\CUTOVER",
                                        r"E:\research\econfindatalibrary\data\catalog.db"), \
         "econdl from this checkout reads that file"
     assert 'CUTOVER_FLAG = r"C:\\ProgramData\\econ\\CUTOVER"' in client and \

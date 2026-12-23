@@ -265,7 +265,7 @@ def _resolve_worldbank(series_id: str, root: str) -> Resolution:
     # every derive failed ("csv_derive failed 684/684 series") in the same run whose
     # fetcher reported +31,445 new rows. It passed locally only because 692 legacy
     # files still sit on this disk, which is what hid it. The store is what the
-    # RESOLVER opens, not what the fetcher writes (ledger R241).
+    # RESOLVER opens, not what the fetcher writes.
     consolidated = os.path.join(root, "worldbank", "worldbank.parquet")
     if os.path.exists(consolidated):
         return Resolution(
@@ -472,8 +472,8 @@ def _resolve_fhfa(series_id: str, root: str) -> Resolution:
     #
     #   fhfa:<dataset>:<series_key>          the general form — one branch per store file
     #   fhfa:<flavor>:<freq>:<place_id>      legacy, hpi_master only. Still PARSED here, but its
-    #                                        61 catalogue rows were retired on 2026-11-16 (review
-    #                                        AR-490), so the API answers 404 for these ids: the
+    #                                        61 catalogue rows were retired on 2026-11-16, so
+    #                                        the API answers 404 for these ids: the
     #                                        series is served under the general form.
     #
     # The general form exists because the legacy one cannot NAME most of the source. It
@@ -664,7 +664,7 @@ def _resolve_ecb(series_id: str, root: str) -> Resolution:
 # substituted to give an exact-match native key. Composite: split id, re-join into the
 # full dotted SDMX key via the indicator's template.
 # MODULE LEVEL (2026-10-29) so the updater's changed-flow mapper (orchestrate._oecd_index) imports
-# this table instead of retyping it (R191/R192): a changed flow file claims exactly the catalogued ids
+# this table instead of retyping it: a changed flow file claims exactly the catalogued ids
 # this resolver serves from it. The content is unchanged.
 _OECD_TEMPLATES = {
     "GDP_GROWTH_QOQ": (
@@ -1730,9 +1730,9 @@ def _resolve_generic_long(series_id: str, root: str) -> Resolution:
     # emit the same series TWICE with contradictory values — measured on wid:WID:npopulf402:...
     # 2026-08-07: served CSV 75 rows / 75 distinct dates (coherent, built from the shards),
     # resolver 151 rows / 76 distinct dates. That double-count nearly drove a 2.4M-object
-    # "repair" that would have corrupted every served wid CSV (ledger R384), and it makes the
+    # "repair" that would have corrupted every served wid CSV, and it makes the
     # freshness probe cry STALE 8/8 on a source whose served bytes are right. Removing the
-    # monolith object itself is a data deletion and stays with Ahmed; skipping it HERE changes
+    # monolith object itself is a data deletion and a decision of its own; skipping it HERE changes
     # only what this reader reads.
     #
     # DELIBERATELY NOT A GENERIC "<src>/<src>.parquet beside shards" RULE. Measured across the
@@ -1866,7 +1866,7 @@ def resolve(series_id: str, root: str | None = None) -> Resolution:
         r.tidy_ok = False
     # FREEZE AND FORWARD, applied here for the same reason the three lines above are:
     # sixty-odd resolvers each build their own path, and a rule that lives in sixty places
-    # has already begun to drift (R469). A source with no `_live` directory is untouched.
+    # has already begun to drift. A source with no `_live` directory is untouched.
     r.parquet_path = with_live_half(r.parquet_path)
     return r
 
