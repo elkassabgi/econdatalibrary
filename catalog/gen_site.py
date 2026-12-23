@@ -1655,8 +1655,10 @@ def source_citation(rec, stored=None):
     Until 2026-12-23 a page with no stored citation showed none (129 of 321 pages)."""
     home = f" Retrieved from {rec['homepage']}." if rec.get("homepage") else ""
     if rec["id"].startswith("fao_") and fao_dataset(rec["name"]):
+        # FAO's page of dataset OA states another licence version (CC BY 3.0 IGO), so 4.0 is not written there
+        licence = "" if rec["id"] == "fao_oa" else "Licence: CC-BY-4.0. "
         return (f"FAO. FAOSTAT: {fao_dataset(rec['name'])}. {rec.get('homepage') or 'https://www.fao.org/faostat/en/'} "
-                f"Licence: CC-BY-4.0. {LIBRARY_CLAUSE}")
+                f"{licence}{LIBRARY_CLAUSE}")
     if rec["id"].startswith("unctad_") and rec.get("subtitle"):
         code = re.search(r"/dataviewer/(US\.\w+)$", rec.get("homepage") or "")
         # a subtitle can run on into its first series ("... annual (2015=100) - All food (Growth rate ...")

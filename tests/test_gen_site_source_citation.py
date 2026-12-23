@@ -85,6 +85,12 @@ def test_a_faostat_citation_has_the_form_that_fao_asks_for(G, name, want):
     assert "the year of its last update" in rec["citation_note"]
 
 
+def test_the_oa_citation_does_not_say_cc_by_4(G):
+    rec = _rec(G, "fao_oa", name="FAOSTAT (Food and Agriculture Organization of the United Nations) - domain OA (Annual population)",
+               homepage="https://www.fao.org/faostat/en/")
+    assert rec["citation_long"] == f"FAO. FAOSTAT: Annual population (domain OA). https://www.fao.org/faostat/en/ {LIB}"
+
+
 def test_missing_facts_are_left_out_not_invented(G):
     assert _rec(G, homepage=None, attribution=None)["citation_long"] == f"Statistics Netherlands (CBS). {LIB}"
 
