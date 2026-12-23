@@ -20,9 +20,11 @@ pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
 
 from tests.test_drain_retry_on_no_change import _Strategy, rig  # noqa: E402,F401 - rig is a fixture
-from updater import config, orchestrate  # noqa: E402
+from updater import config, orchestrate, registry  # noqa: E402
 from updater.errors import DefinitiveError, TransientError  # noqa: E402
+from updater.strategies.base import Result  # noqa: E402
 from updater.strategies.fetchers import _common as C  # noqa: E402
+from updater.strategies.fetchers import _owed_mark as O  # noqa: E402
 from updater.strategies.fetchers import bls as B  # noqa: E402
 
 N = "2026-11-01"
@@ -141,9 +143,9 @@ def test_an_owed_series_survives_an_outage_of_its_survey(bls):
     bls.down = {"cu"}
     status, made = bls.turn()
     assert (status, made) == ("partial", {JOBS})
-    assert bls.form() == "owed"
+    assert bls.form() == "handed"
     bls.down = set()
-    assert {CPI, CORE} <= bls.turn()[1]
+    assert bls.turn() == ("ok", {CPI, CORE}), "the series that was delivered is not made again"
     assert bls.turn() == ("no_change", set())
 
 
@@ -162,11 +164,39 @@ def test_a_kill_after_the_merge_owes_every_public_series(settled, monkeypatch):
     assert settled.turn()[1] == PUBLIC
 
 
-def test_a_catalogued_series_without_any_row_does_not_stay_owed(bls, monkeypatch, capsys):
-    monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {"CUUR0000GONE"})
-    assert bls.turn() == ("ok", PUBLIC)
-    assert "CUUR0000GONE" in capsys.readouterr().out
-    assert bls.turn() == ("no_change", set())
+GONE = "CUUR0000GONE"
+
+
+@pytest.fixture
+def rowless(bls, monkeypatch):
+    monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {GONE})
+    assert bls.turn() == ("partial", PUBLIC), "the others are delivered"
+    for _ in range(2):
+        assert bls.turn() == ("partial", set())
+        assert bls.reads == [], "it stays in sight, and no survey is downloaded for it"
+        assert f"1 public CSV(s) stay OWED: {GONE} since" in _last_error(bls)
+    return bls
+
+
+def test_a_catalogued_series_without_any_row_is_paid_when_its_row_comes(rowless):
+    rowless.publish("ce", {(JOBS, 2026, 11): 1.0})
+    assert rowless.turn() == ("partial", {JOBS}), "the other series go on"
+    rowless.publish("cu", {(GONE, 2026, 11): 5.0})
+    assert rowless.turn() == ("ok", {GONE})
+    assert rowless.turn() == ("no_change", set()) and _mark(rowless) == {}
+
+
+@pytest.mark.parametrize("closed", [GONE, "cu"])
+def test_a_catalogued_series_without_any_row_leaves_when_a_person_closes_it(rowless, monkeypatch, capsys, closed):
+    monkeypatch.setattr(B, "_closed_debts", lambda: {closed: "BLS ended this series"})
+    capsys.readouterr()
+    assert rowless.turn() == ("no_change", set())
+    assert "BLS ended this series" in capsys.readouterr().out and _mark(rowless) == {}
+
+
+def test_a_catalogued_series_without_any_row_leaves_with_its_catalogue_row(rowless, monkeypatch):
+    monkeypatch.setattr(B, "public_keys", lambda s: set(PUBLIC))
+    assert rowless.turn() == ("no_change", set()) and _mark(rowless) == {}
 
 
 def test_an_unreadable_catalogue_stops_the_pass_before_a_merge(settled, monkeypatch):
@@ -226,3 +256,87 @@ def test_public_keys_reads_the_catalogue_and_fails_closed(tmp_path, monkeypatch)
     con.commit()
     con.close()
     assert C.public_keys("bls") == {CPI}
+
+
+# ---- what could not be paid stays owed, alone and in sight ----------------------------------------------------------
+
+CA = "CAUR0000003"
+
+
+def _last_error(b):
+    return b.rig.state.get_unit("bls", "_all")["last_error"]
+
+
+def _mark(b):
+    with open(b.mark, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def test_one_survey_down_does_not_make_the_delivered_ones_again(bls, monkeypatch):
+    monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {CA})
+    monkeypatch.setattr(O, "_utc", lambda: "2026-01-05T00:00:00Z")
+    bls.down = {"cu"}
+    assert bls.turn() == ("partial", {JOBS, CA})
+    assert _mark(bls)["rest"] == [CPI, CORE]
+    monkeypatch.setattr(O, "_utc", lambda: "2026-02-09T00:00:00Z")
+    for _ in range(2):
+        assert bls.turn() == ("partial", set()), "still down: nothing is derived twice"
+        assert bls.reads == ["cu"]
+    assert "2 public CSV(s) stay OWED: cu since 2026-01-05" in _last_error(bls)
+    assert "planted outage" in _last_error(bls), "the reason is there"
+    bls.down = set()
+    assert bls.turn() == ("ok", {CPI, CORE})
+    assert "unread" not in _mark(bls)
+    assert bls.turn() == ("no_change", set()) and _mark(bls) == {}
+
+
+def test_a_lost_csv_step_owes_both_parts_again(bls, monkeypatch):
+    bls.down = {"cu"}
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, "_derive_changed_csvs", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("planted")))
+        assert bls.turn()[1] == set()
+    bls.down = set()
+    assert bls.turn() == ("ok", PUBLIC)
+
+
+def test_a_survey_without_a_tail_file_pays_from_the_store(bls, monkeypatch):
+    real = B._survey_vintage
+    monkeypatch.setattr(B, "_survey_vintage",
+                        lambda s, sv, r=None: (None, [], False, False) if sv == "ce" else real(s, sv, r))
+    assert bls.turn() == ("ok", PUBLIC)
+    assert "ce" not in bls.reads
+    assert bls.turn() == ("no_change", set()) and _mark(bls) == {}, "the mark is settled"
+
+
+def test_a_survey_without_a_stored_file_stays_owed_until_a_person_closes_it(bls, monkeypatch):
+    monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {"JTS000000000000000JOL"})
+    assert bls.turn() == ("partial", PUBLIC)
+    for _ in range(2):
+        assert bls.turn() == ("partial", set())
+        assert "1 public CSV(s) stay OWED: jt since" in _last_error(bls) and "no stored file" in _last_error(bls)
+    monkeypatch.setattr(B, "_closed_debts", lambda: {"jt": "BLS ended this survey"})
+    assert bls.turn() == ("no_change", set()) and _mark(bls) == {}
+
+
+def test_the_closed_debts_come_from_the_registry_and_need_a_reason(monkeypatch):
+    entry = {"source_id": "bls", "strategy": "bulk_snapshot_if_changed", "cadence": "weekly"}
+    good = {"jt": "BLS ended this survey"}
+
+    def problems(closed):
+        found = registry.validate({"sources": [{**entry, "csv_debt_closed": closed}]})
+        return [p for p in found if "csv_debt_closed" in p]
+    assert problems(good) == []
+    for bad in ({}, None, ["jt"], {"jt": ""}, {"jt": None}, {"jt": "x"}):
+        assert problems(bad), bad
+    monkeypatch.setattr(registry, "load", lambda: {"sources": [{**entry, "csv_debt_closed": good}]})
+    assert B._closed_debts() == good
+
+
+@pytest.mark.parametrize("rest,owes", [(["a"], {"a"}), (None, O.ALL)])
+def test_a_settled_hand_over_leaves_the_rest_on_the_disk(tmp_path, monkeypatch, rest, owes):
+    monkeypatch.setattr(config, "STATE_DB", str(tmp_path / "absent.db"))       # settled: no orchestrator
+    m = O.OwedMark(str(tmp_path), "bls")
+    m.hand_over(Result(status="ok"), {"b"}, O.ALL if rest is None else set(rest))
+    assert O.OwedMark(str(tmp_path), "bls").debt(1)[:2] == (True, owes)
+    again = O.OwedMark(str(tmp_path), "bls")
+    assert again.load()["form"] == "owed" and again.debt(1)[:2] == (True, owes), "a kill before the merge loses nothing"
