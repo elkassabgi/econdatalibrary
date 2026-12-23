@@ -79,6 +79,15 @@ The client reads the local registry and store by default; override with env vars
 
 The at-rest store is mid-migration (ARCHITECTURE.md §7): not every one of the ~299 sources has been normalised to a uniform physical layout yet, so the client resolves a growing subset (`econdl.supported_sources()`). Sources without a resolver raise a clear error at `bundle()` time — they are **never silently dropped**. Adding a source is a single declarative entry in `econdl/_resolve.py`; the public API does not change.
 
+## Changes
+
+**0.1.2**
+
+- `bundle(source=..., api=...)`: the API lists a source of up to 10,000 series. For a larger one the error now says what to
+  do: choose the series you need and pass `series_ids=[...]`. Without `api=` nothing changes.
+- The documentation of `search()` says where the local search and the API's search can differ.
+- The list of sources that the client reads from a local store is brought up to date with the library.
+
 ## End-to-end demo
 
 ```bash
