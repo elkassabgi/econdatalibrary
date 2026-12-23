@@ -27,14 +27,19 @@ UA   = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 BASE = "https://www.policyuncertainty.com"
 
 # (series_label, url, country_code_for_key)
+# EVERY ADDRESS WAS OPENED ON 2026-12-23. Nine of the 23 addresses before that answered 404, and no published series ever
+# came from them. US and Europe have a workbook at another address. Germany, France, Italy and the global index are in
+# All_Country_Data with equal values in every month, so they need no workbook of their own. The publisher's pages name no
+# file for South Africa, Switzerland or "Emerging Markets". A 404 is an error now: put no address here that you have not
+# opened.
 EPU_SOURCES = [
     # Global
     ("EPU_global", f"{BASE}/media/All_Country_Data.xlsx", "GLOBAL"),
     # US (longest history)
-    ("EPU_US",     f"{BASE}/media/US_Historical_EPU_Data.xlsx", "USA"),
+    ("EPU_US",     f"{BASE}/media/US_Policy_Uncertainty_Data.xlsx", "USA"),
     # Europe
     ("EPU_UK",     f"{BASE}/media/UK_Policy_Uncertainty_Data.xlsx", "GBR"),
-    ("EPU_EUR",    f"{BASE}/media/Western_Europe_Policy_Uncertainty_Data.xlsx", "EUR"),
+    ("EPU_EUR",    f"{BASE}/media/Europe_Policy_Uncertainty_Data.xlsx", "EUR"),
     # Asia
     ("EPU_CHN",    f"{BASE}/media/China_Policy_Uncertainty_Data.xlsx", "CHN"),
     ("EPU_JPN",    f"{BASE}/media/Japan_Policy_Uncertainty_Data.xlsx", "JPN"),
@@ -45,21 +50,17 @@ EPU_SOURCES = [
     ("EPU_MEX",    f"{BASE}/media/Mexico_Policy_Uncertainty_Data.xlsx", "MEX"),
     ("EPU_CAN",    f"{BASE}/media/Canada_Policy_Uncertainty_Data.xlsx", "CAN"),
     # Europe (more)
-    ("EPU_DEU",    f"{BASE}/media/Germany_Policy_Uncertainty_Data.xlsx", "DEU"),
-    ("EPU_FRA",    f"{BASE}/media/France_Policy_Uncertainty_Data.xlsx", "FRA"),
-    ("EPU_ITA",    f"{BASE}/media/Italy_Policy_Uncertainty_Data.xlsx", "ITA"),
     ("EPU_ESP",    f"{BASE}/media/Spain_Policy_Uncertainty_Data.xlsx", "ESP"),
     ("EPU_RUS",    f"{BASE}/media/Russia_Policy_Uncertainty_Data.xlsx", "RUS"),
     # Other major economies
     ("EPU_AUS",    f"{BASE}/media/Australia_Policy_Uncertainty_Data.xlsx", "AUS"),
-    ("EPU_ZAF",    f"{BASE}/media/South_Africa_Policy_Uncertainty_Data.xlsx", "ZAF"),
     ("EPU_SWE",    f"{BASE}/media/Sweden_Policy_Uncertainty_Data.xlsx", "SWE"),
     ("EPU_NLD",    f"{BASE}/media/Netherlands_Policy_Uncertainty_Data.xlsx", "NLD"),
-    ("EPU_CHE",    f"{BASE}/media/Switzerland_Policy_Uncertainty_Data.xlsx", "CHE"),
-    # Subindex / thematic
-    ("EPU_EMERG",  f"{BASE}/media/Emerging_Markets_Policy_Uncertainty_Data.xlsx", "EMERG"),
-    ("EPU_G7",     f"{BASE}/media/Global_EPU_Data.xlsx", "G7"),
 ]
+
+# The Europe workbook repeats four country columns of All_Country_Data. Take only the two that are not there: the European
+# index, and the Spain index of Baker, Bloom and Davis (All_Country's Spain is the index of another team).
+KEEP_NAMES = {"EPU_EUR": ("european_news_index", "spain_news_index")}
 
 
 def log(m):
@@ -153,6 +154,22 @@ def parse_epu_xlsx(data: bytes, code: str) -> tuple[list, list, list]:
     return keys, dates, vals
 
 
+def parse_workbook(label: str, data: bytes, code: str) -> tuple[list, list, list]:
+    """One workbook of EPU_SOURCES -> (keys, dates, values), without the columns that KEEP_NAMES leaves out."""
+    if label == "EPU_global":
+        return parse_all_country_xlsx(data)
+    k, d, v = parse_epu_xlsx(data, code)
+    names = KEEP_NAMES.get(label)
+    if names is None:
+        return k, d, v
+    got = {x.split(":")[1] for x in k}
+    missing = [n for n in names if n not in got]
+    if missing:
+        raise ValueError(f"{label}: column(s) {', '.join(missing)} not in the workbook")
+    keep = [i for i, x in enumerate(k) if x.split(":")[1] in names]
+    return [k[i] for i in keep], [d[i] for i in keep], [v[i] for i in keep]
+
+
 def parse_all_country_xlsx(data: bytes) -> tuple[list, list, list]:
     """Parse the All_Country_Data.xlsx which has multiple country columns."""
     wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
@@ -230,13 +247,9 @@ def main():
         log(f"  {label} ({code})...")
         data = fetch(url)
         if not data:
-            log(f"    -> not found")
-            continue
+            raise SystemExit(f"{label}: no workbook at {url} - nothing written")
 
-        if label == "EPU_global":
-            k, d, v = parse_all_country_xlsx(data)
-        else:
-            k, d, v = parse_epu_xlsx(data, code)
+        k, d, v = parse_workbook(label, data, code)
 
         new = 0
         for ki, di, vi in zip(k, d, v):

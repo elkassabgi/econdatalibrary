@@ -3,7 +3,7 @@
 Public (free for academic use). Single grouped parquet clean_full/epu/epu.parquet,
 schema (series_key, obs_date, value). Each policyuncertainty.com workbook is
 republished as a FULL Year/Month history (back-revisions included, no since param),
-and ~22 workbooks feed one combined file — so we re-fetch every workbook and MERGE
+and 16 workbooks feed one combined file — so we re-fetch every workbook and MERGE
 (dedup series_key+obs_date, new wins on revision, never-shrink). The parse logic is
 reused verbatim from jobs/ingest_epu.py (do not re-discover the workbook list/format).
 
@@ -13,13 +13,14 @@ the panel refreshes, so its tag is a faithful cheap signal for the whole source.
 
 HONEST-STATUS CONTRACT (Tally + finalize): each workbook URL is a sub-unit.
   added_unit(n)    rows merged for the workbook (n>0 new, n==0 nothing new)
-  empty_unit()     a 403/404 workbook (a country file can legitimately move/retire —
-                   the ingester already treats these as fatal-skip-per-URL)
+  empty_unit()     only a workbook in KNOWN_UNPARSEABLE
   structural_unit()a 200 with a real body that parsed 0 rows (schema/format break)
-  transient_unit() timeout/5xx/429/network on the workbook (retried by a later pass)
-finalize() returns 'ok'/'no_change' only when nothing transient/structural-failed;
-'partial' on any transient; and raises DefinitiveError if the WHOLE set came back
-empty/404 (a wholesale outage, not a quiet month).
+  transient_unit() no workbook came back, whatever the reason: timeout, 5xx, 429, network, and also a 403, a 404
+                   or a tiny body. Until 2026-12-23 a 404 counted as empty, so nine dead addresses of 23 were
+                   never named by any run. A dead address does not heal by a retry, but 'partial' is the right
+                   status for it: the other workbooks are merged and their CSVs are made, the unit is not green,
+                   and the note names the address.
+finalize() returns 'ok'/'no_change' only when nothing transient/structural-failed, and 'partial' on any transient.
 """
 from __future__ import annotations
 import datetime as dt
@@ -89,42 +90,27 @@ def update(unit, since) -> Result:
     keys, dates, vals, seen = [], [], [], set()
 
     for label, url, code in job.EPU_SOURCES:
-        # Per-workbook fetch: distinguish 403/404 (empty/retired) from
-        # timeout/5xx/network (transient) without laundering either into success.
-        data = None
-        transient = False
+        # No workbook is never "no data" (see the module docstring): `why` names what came back.
+        data, why = None, ""
         for attempt in range(3):
             try:
                 r = requests.get(url, headers=UA, timeout=60, allow_redirects=True)
-            except (requests.Timeout, requests.ConnectionError):
-                transient = True
+            except (requests.Timeout, requests.ConnectionError) as e:
+                why = type(e).__name__
                 continue
             if r.status_code == 200 and len(r.content) > 1000:
                 data = r.content
-                transient = False
                 break
-            if r.status_code in (403, 404):
-                transient = False
-                break  # workbook genuinely gone — empty sub-unit
-            if r.status_code in (429, 500, 502, 503, 504):
-                transient = True
-                continue
-            # any other non-200 -> treat as empty (no body to parse)
-            transient = False
-            break
+            why = f"HTTP {r.status_code}, {len(r.content)} bytes"
+            if r.status_code not in (429, 500, 502, 503, 504):
+                break  # asking again does not change a 404
 
         if data is None:
-            if transient:
-                tally.transient_unit(f"{label}: fetch failed (transient)")
-            else:
-                tally.empty_unit(f"{label}: non-200, no body to parse")
+            tally.transient_unit(f"{label}: no workbook at {url} ({why})")
             continue
 
         try:
-            if label == "EPU_global":
-                k, d, v = job.parse_all_country_xlsx(data)
-            else:
-                k, d, v = job.parse_epu_xlsx(data, code)
+            k, d, v = job.parse_workbook(label, data, code)
         except Exception as e:  # noqa: BLE001
             # a 200 with a real body we could not parse
             if label in KNOWN_UNPARSEABLE:
