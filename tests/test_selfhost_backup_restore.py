@@ -86,6 +86,11 @@ def make(r, **kw):
     return br.backup(root=r["root"], log=lambda *_: None, **kw)
 
 
+def night(r, **kw):
+    """A backup of the (planted) live service: the only kind that counts as a night. `r` is the `live` fixture."""
+    return make(r, sources=br.live_sources(), live=True, writers_stopped=True, **kw)
+
+
 def rows(path, sql):
     c = sqlite3.connect(f"file:{pathlib.Path(path).as_posix()}?mode=ro&immutable=1", uri=True)
     try:
@@ -480,51 +485,267 @@ def test_a_licence_removal_after_the_backup_is_reported_before_anything_is_serve
     assert br.main([*args, "--into", str(rig["tmp"] / "r2")]) == 4
     out = capsys.readouterr().out
     assert "DO NOT SERVE" in out and "planted_b" not in out, "a removed source is never named"
-    log.unlink()
-    assert br._removals_since(s, br.read_manifest(s), str(log)) == "NOT CHECKED", "a lost log is no clean answer"
+
+
+@pytest.mark.parametrize("set_has_log", [True, False])
+@pytest.mark.parametrize("given", ["no path", "a path that is not there"])
+def test_an_unanswered_licence_question_is_never_a_clean_restore(rig, capsys, set_has_log, given):
+    log = rig["tmp"] / "removals.jsonl"
+    log.write_text('{"source": "planted_a"}\n')
+    s = make(rig, sources=sources(rig, **({"removal_log": str(log)} if set_has_log else {})))
+    args = ["restore", "--set", s, "--min-free-gb", "0", "--into", str(rig["tmp"] / "r")]
+    if given != "no path":
+        args += ["--removal-log", str(rig["tmp"] / "wrong.jsonl")]
+    assert br.main(args) == 4
+    out = capsys.readouterr().out
+    assert "removals after this backup: NOT CHECKED" in out and "DO NOT SERVE" in out
+
+
+def test_two_restores_never_share_or_clean_a_folder(rig, monkeypatch):
+    s, into = make(rig), rig["tmp"] / "restored"
+    kw = dict(set_dir=s, into=str(into), min_free=FREE, log=lambda *_: None)
+    real, second = br.copy_hashed, []
+
+    def copy(src, dst, tick):
+        if not second:                                   # the first restore has the folder and no file in it yet
+            second.append(1)
+            with monkeypatch.context() as m:             # the moment both saw an empty folder
+                m.setattr(br.os, "listdir", lambda p: [])
+                with pytest.raises(br.Refused, match="another restore"):
+                    br.restore(**kw)
+        return real(src, dst, tick)
+    monkeypatch.setattr(br, "copy_hashed", copy)
+    br.restore(**kw)
+    assert (into / br.CATALOGUE).exists() and (into / br.RESTORED).exists() and not (into / br.RESTORING).exists()
 
 
 # ---- retention and status ------------------------------------------------------------------------------------
+def planted_set(root, when, kind="nightly", live=True):
+    d = pathlib.Path(root) / f"set-{when:%Y%m%dT%H%M%SZ}-{kind}"
+    d.mkdir(parents=True)
+    for n in (br.CATALOGUE, br.STATE, br.INDEX):
+        (d / n).write_bytes(b"x" * 100)
+    (d / br.MANIFEST).write_text(json.dumps({"tool": br.TOOL, "live": live, "started_utc": when.isoformat(), "files": [
+        {"name": n, "bytes": 100} for n in (br.CATALOGUE, br.STATE, br.INDEX)]}))
+    return str(d)
+
+
+DAY = dt.datetime(2026, 1, 18, 6, tzinfo=dt.timezone.utc)                 # a Sunday
+
+
+def ago(days):
+    return DAY - dt.timedelta(days=days)
+
+
 def test_retention_keeps_seven_nights_four_weeks_and_every_pinned_set(tmp_path):
-    day = dt.datetime(2026, 12, 20, 6, tzinfo=dt.timezone.utc)            # a Sunday
-    names = [(day - dt.timedelta(days=n), "nightly") for n in range(60)] + [(day - dt.timedelta(days=300), "pinned")]
-    for when, kind in names:
-        d = tmp_path / f"set-{when:%Y%m%dT%H%M%SZ}-{kind}"
-        d.mkdir()
-        (d / br.MANIFEST).write_text(json.dumps({"tool": br.TOOL, "files": [
-            {"name": n} for n in (br.CATALOGUE, br.STATE, br.INDEX)]}))
-    gone = br.expired(str(tmp_path))
-    kept = sorted({os.path.basename(s) for s in br.sets(str(tmp_path))} - {os.path.basename(g) for g in gone})
-    days = [day - dt.timedelta(days=n) for n in (0, 1, 2, 3, 4, 5, 6, 7, 14, 21, 28)]
-    assert kept == sorted([f"set-{d:%Y%m%dT%H%M%SZ}-nightly" for d in days]
-                          + [f"set-{day - dt.timedelta(days=300):%Y%m%dT%H%M%SZ}-pinned"])
+    every = {n: planted_set(tmp_path, ago(n)) for n in range(60)}
+    pinned = planted_set(tmp_path, ago(300), "pinned")
+    kept = set(br.sets(str(tmp_path))) - set(br.expired(str(tmp_path)))
+    assert kept == {every[n] for n in (0, 1, 2, 3, 4, 5, 6, 7, 14, 21, 28)} | {pinned}
 
 
-def test_an_expired_set_goes_but_a_file_the_tool_did_not_make_stays(rig, monkeypatch):
+def test_a_copy_made_without_live_never_counts_as_a_night(live):
+    nights = [planted_set(live["root"], ago(n)) for n in range(7)]
+    s = make(live, kind="nightly")                       # no --live
+    assert s.endswith("-copy") and br.expired(live["root"]) == [] and br.sets(live["root"]) == nights
+    assert br.last_live_line(live["root"]) is None, "its log line says nothing about the nights"
+    forged = planted_set(live["root"], ago(20), "nightly", live=False)
+    assert forged not in br.sets(live["root"]), "the manifest decides, not only the name"
+
+
+@pytest.mark.parametrize("damage", ["cut", "missing", "no manifest"])
+def test_a_damaged_set_is_no_set_and_an_alarm(live, damage):
+    root, said = live["root"], []
+    night(live)
+    sets = [planted_set(root, ago(n)) for n in range(8)]
+    assert br.status(root, 30, said.append) is True
+    victim = pathlib.Path(sets[3], br.MANIFEST if damage == "no manifest" else br.CATALOGUE)
+    if damage == "cut":
+        victim.write_bytes(b"x")
+    else:
+        victim.unlink()
+    assert sets[3] not in br.sets(root) and br.expired(root) == [], "it takes no place of a good set"
+    assert br.status(root, 30, said.append) is False
+    assert any("ALARM" in s and os.path.basename(sets[3]) in s for s in said)
+
+
+def test_an_expired_set_goes_but_a_file_the_tool_did_not_make_stays(live, monkeypatch):
     monkeypatch.setattr(br, "KEEP_NIGHTLY", 1)
     monkeypatch.setattr(br, "KEEP_WEEKLY", 0)
-    first = pathlib.Path(make(rig))
-    (first / "mine.txt").write_text("keep")
-    old = first.rename(first.with_name("set-20260101T000000Z-nightly"))
-    new = make(rig)
-    assert os.listdir(old) == ["mine.txt"] and br.sets(rig["root"]) == [new]
+    old, other = planted_set(live["root"], ago(1)), planted_set(live["root"], ago(2))
+    pathlib.Path(old, "mine.txt").write_text("keep")
+    new = night(live)
+    assert os.listdir(old + br.EXPIRED) == ["mine.txt"] and br.sets(live["root"]) == [new]
+    assert not os.path.exists(other + br.EXPIRED) and not os.path.exists(old)
+    assert br.status(live["root"], 30, lambda *_: None) is True, "a file of someone else is no failure"
 
 
-def test_status_is_an_alarm_when_a_night_was_skipped(rig, monkeypatch):
-    said = []
-    assert br.status(rig["root"], 30, said.append) is False
-    make(rig)
-    assert br.status(rig["root"], 30, said.append) is True
+def test_a_removal_that_was_cut_is_visible_and_the_next_run_ends_it(live, monkeypatch):
+    monkeypatch.setattr(br, "KEEP_NIGHTLY", 1)
+    monkeypatch.setattr(br, "KEEP_WEEKLY", 0)
+    old, said = planted_set(live["root"], ago(1)), []
+    real = br._forget
+
+    def held(path):
+        if path.endswith(br.STATE):
+            raise PermissionError("planted: another program holds the file")
+        real(path)
+    with monkeypatch.context() as m:
+        m.setattr(br, "_forget", held)
+        with pytest.raises(br.Failed, match="is good, but expired sets could not be removed"):
+            night(live)
+    line = last_line(live["root"])
+    assert line["result"] == "OK" and "PermissionError" in line["not_removed"][0]
+    assert br.status(live["root"], 30, said.append) is False and any("could not be removed" in s for s in said)
+    left = pathlib.Path(old + br.EXPIRED)
+    assert (left / br.STATE).exists() and (left / br.MANIFEST).exists() and not (left / br.CATALOGUE).exists()
+    night(live)
+    assert not left.exists() and br.status(live["root"], 30, said.append) is True
+
+
+def test_a_clock_that_was_ahead_never_drops_the_new_set_and_is_an_alarm(live):
+    ahead, said = br.utcnow() + dt.timedelta(days=1), []
+    for n in range(11):
+        planted_set(live["root"], ahead + dt.timedelta(days=8 * n))
+    new = night(live)
+    assert os.path.isdir(new)
+    assert br.status(live["root"], 30, said.append) is False and any("from the future" in s for s in said)
+
+
+def test_two_sets_in_one_second_get_two_names(live):
+    assert len({night(live) for _ in range(3)}) == 3
+
+
+def test_status_is_an_alarm_when_a_night_was_skipped(live, monkeypatch):
+    root, said = live["root"], []
+    assert br.status(root, 30, said.append) is False
+    night(live)
+    assert br.status(root, 30, said.append) is True
     with monkeypatch.context() as m:
         m.setattr(br, "free_bytes", lambda p: 0)
         with pytest.raises(br.Skipped):
-            make(rig, min_free=1)
-    assert br.status(rig["root"], 30, said.append) is False
-    make(rig)
+            night(live, min_free=1)
+    make(live)                                           # a copy made by hand does not hide the skipped night
+    assert br.status(root, 30, said.append) is False
+    night(live)
+    assert br.status(root, 30, said.append) is True
     later = br.utcnow() + dt.timedelta(hours=31)
     monkeypatch.setattr(br, "utcnow", lambda: later)
-    assert br.status(rig["root"], 30, said.append) is False
+    assert br.status(root, 30, said.append) is False
     assert any("older than" in s for s in said)
+
+
+CODES = {"too_old", "damaged", "future", "last_run_not_ok", "not_removed", "not_configured", "unreadable"}
+
+
+def test_status_json_is_one_line_with_the_same_verdict_as_status(live, monkeypatch, capsys):
+    root = live["root"]
+    monkeypatch.setenv(br.ROOT_SETTING, root)
+
+    def ask(*more):
+        said = []
+        try:
+            plain = 0 if br.status(root, 30, said.append) else 1
+        except OSError:
+            plain = 1
+        capsys.readouterr()
+        code = br.main(["status", "--json", *more])
+        out = capsys.readouterr().out
+        assert out.count("\n") == 1 and out.endswith("\n")
+        got = json.loads(out)
+        assert list(got) == ["ok", "newest_utc", "good", "damaged", "last_run", "alarms"]
+        assert set(got["alarms"]) <= CODES and got["ok"] is (code == 0) and (more or code == plain)
+        return code, got
+    assert ask()[1] == {"ok": False, "newest_utc": None, "good": 0, "damaged": 0, "last_run": None,
+                        "alarms": ["last_run_not_ok", "too_old", "unreadable"]}, "the folder is not there"
+    s = night(live)
+    code, got = ask()
+    assert code == 0 and got["alarms"] == [] and got["good"] == 1 and got["last_run"]["result"] == "OK"
+    assert got["newest_utc"] == br.read_manifest(s)["started_utc"]
+    with monkeypatch.context() as m:
+        later = br.utcnow() + dt.timedelta(hours=31)
+        m.setattr(br, "utcnow", lambda: later)
+        assert ask()[1]["alarms"] == ["too_old"] and ask("--max-age-hours", "40")[0] == 0
+    os.remove(os.path.join(planted_set(root, ago(3)), br.STATE))
+    code, got = ask()
+    assert code == 1 and got["alarms"] == ["damaged"] and (got["good"], got["damaged"]) == (1, 1)
+    planted_set(root, br.utcnow() + dt.timedelta(days=2))
+    assert ask()[1]["alarms"] == ["damaged", "future"]
+    monkeypatch.setenv(br.ROOT_SETTING, "")
+    assert br.main(["status", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["alarms"] == ["not_configured"]
+
+
+def test_status_json_never_names_a_folder_a_set_or_a_path(live, monkeypatch, capsys):
+    """The word is planted in every input that status reads: the setting, the folder, the log, a manifest, an error."""
+    word = "secretfolder"
+    root = str(live["tmp"] / word)
+    live["root"] = root
+    night(live)
+    good_log = pathlib.Path(root, br.LOG).read_text()
+
+    def check(code, *alarms):
+        capsys.readouterr()
+        assert br.main(["status", "--json"]) == code
+        cap = capsys.readouterr()
+        assert word not in (cap.out + cap.err).lower() and "set-" not in cap.out, cap
+        assert "/" not in cap.out and "\\" not in cap.out and cap.out.count("\n") == 1
+        got = json.loads(cap.out)
+        assert set(alarms) <= set(got["alarms"]) <= CODES
+        return got
+    monkeypatch.setenv(br.ROOT_SETTING, root)
+    check(0)
+    line = json.loads(good_log.splitlines()[-1])
+    for bad, code in (({"not_removed": [f"set-{word}: PermissionError"]}, "not_removed"),
+                      ({"result": "FAILED", "why": f"no file at {root}"}, "last_run_not_ok"),
+                      ({"result": word}, "unreadable"), ({"utc": word}, "unreadable"), ({"live": word, "utc": 5}, "unreadable")):
+        pathlib.Path(root, br.LOG).write_text(json.dumps({**line, **bad}) + "\n")
+        check(1, code)
+    pathlib.Path(root, br.LOG).write_text(good_log + '{"' + word)
+    assert check(1, "unreadable", "last_run_not_ok")["last_run"] is None
+    pathlib.Path(root, br.LOG).write_text(good_log)
+    m = pathlib.Path(planted_set(root, ago(1)), br.MANIFEST)
+    good = json.loads(m.read_text())
+    for bad in ({"started_utc": word}, {"tool": word}, {"files": word}, {"files": [{"name": word, "bytes": 1}]}, {"live": word}):
+        m.write_text(json.dumps({**good, **bad}))
+        assert check(1, "damaged")["damaged"] == 1
+    for value, code, alarm in ((root + "-not-there", 1, "unreadable"), (word, 2, "not_configured")):
+        monkeypatch.setenv(br.ROOT_SETTING, value)
+        check(code, alarm)
+    monkeypatch.setenv(br.ROOT_SETTING, root)
+
+    def broken(_root):
+        raise RuntimeError(f"cannot read {root}")
+    monkeypatch.setattr(br, "survey", broken)
+    check(1, "unreadable")
+
+
+def test_a_half_written_log_line_is_an_alarm_and_does_not_spoil_the_next(live):
+    root, said = live["root"], []
+    night(live)
+    with open(os.path.join(root, br.LOG), "a", encoding="utf-8") as fh:
+        fh.write('{"utc": "2026')
+    assert br.status(root, 30, said.append) is False and any("did not make a backup" in s for s in said)
+    night(live)
+    assert last_line(root)["result"] == "OK" and br.status(root, 30, said.append) is True
+
+
+def test_the_clock_and_the_disk_are_looked_at_during_a_count_and_quick_check(rig, monkeypatch):
+    monkeypatch.setattr(br, "TICK_OPS", 5)
+
+    def stop():
+        raise br.Skipped("planted")
+    con = sqlite3.connect(rig["catalogue"])
+    try:
+        with pytest.raises(br.Skipped, match="planted"):
+            br.snapshot(con, str(rig["tmp"] / "out.sqlite"), stop)
+        assert not (rig["tmp"] / "out.sqlite").exists(), "stopped in the count, before the copy"
+        counts = br.table_counts(con)
+    finally:
+        con.close()
+    with pytest.raises(br.Skipped, match="planted"):
+        br.check_database(rig["catalogue"], counts, stop)
+    br.check_database(rig["catalogue"], counts)
 
 
 @pytest.mark.parametrize("value", [None, "", "  ", "backups"])
@@ -542,7 +763,8 @@ def test_without_the_setting_nothing_starts(rig, monkeypatch, capsys, value):
     assert sorted(os.listdir(rig["tmp"])) == ["service"]
 
 
-def test_the_command_line_says_what_happened(rig, capsys, monkeypatch):
+def test_the_command_line_says_what_happened(live, capsys, monkeypatch):
+    rig = live
     monkeypatch.setenv(br.ROOT_SETTING, rig["root"])
     base = ["backup", "--min-free-gb", "0"]
     assert br.main(base) == 2 and "REFUSED: give --catalogue" in capsys.readouterr().out
@@ -550,4 +772,6 @@ def test_the_command_line_says_what_happened(rig, capsys, monkeypatch):
     good = [*base, "--catalogue", rig["catalogue"], "--state", rig["state"], "--index", rig["index"]]
     assert br.main([*good, "--min-free-gb", "1e9"]) == 3 and "SKIPPED: low disk" in capsys.readouterr().out
     assert br.main(good) == 0 and "OK " in capsys.readouterr().out
+    assert br.main(["status"]) == 1, "a copy is no night"
+    assert br.main([*base, "--live"]) == 2 and br.main([*base, "--live", "--writers-stopped"]) == 0
     assert br.main(["status"]) == 0

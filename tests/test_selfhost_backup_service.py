@@ -143,6 +143,8 @@ def test_the_whole_road_on_the_command_line(pair, capsys):
     assert br.main(good) == 0 and "PROVEN" in capsys.readouterr().out
     change(pair["restored"]["catalogue"], "UPDATE series SET frequency = 'D' WHERE series_id = ?", "abs:CPI:1")
     assert br.main(good) == 1 and "FAILED: NOT PROVEN" in capsys.readouterr().out
+    (pair["tmp"] / "restored" / br.RESTORED).unlink()
+    assert br.main(good) == 2 and "not a complete restore" in capsys.readouterr().out
 
 
 def test_the_proof_opens_the_blob_index_read_only(pair):

@@ -23,7 +23,19 @@ HOW IT STAYS CONSISTENT WHILE THE SERVICE RUNS
 SAFE STOPS. Low disk space, the end time and any error stop the run; only the folder this run made is removed.
 A folder is named set-... only when it is complete. Each run adds one line (OK, SKIPPED or FAILED) to
 <root>/backup_log.jsonl. Exit codes: 0 good, 1 failed, 2 refused, 3 skipped (a skipped night is an alarm),
-4 restored but licence removals must be re-applied.
+4 restored, but licence removals after the backup are pending or were not checked: do not serve it yet.
+
+WHICH SETS COUNT. Only a set made with --live is a night: status and the retention (7 nights, then 4 weeks, and each
+pinned set) look at nothing else. A run without --live makes a set of the kind 'copy'; a person removes it. A damaged
+set never takes the place of a good one; status names it.
+
+status --json prints one line for another program: ok, newest_utc, good, damaged, last_run {utc, result} and alarms.
+It never holds a folder, a set name or a path. The alarm codes are fixed: too_old (also: there is no set), damaged,
+future, last_run_not_ok, not_removed, not_configured, unreadable. The exit codes are those of status.
+
+RULE FOR BlobStore.gc(). A set holds the blob index, not the content files. gc() removes a content file that no key names
+any more, after 24 hours by default. Nothing runs gc() today. Before anyone does, its grace must be longer than the age
+of the OLDEST kept set (pinned ones too), or old sets name files that are gone.
 
 WHERE THE SETS GO is private to the machine and is NOT in this public code: the environment variable
 ECON_BACKUP_ROOT names <root>. It has no default; backup and status stop with a message when it is not set.
@@ -73,8 +85,11 @@ GB = 1 << 30
 STEP_PAGES = 16_384                          # 64 MB of 4 KB pages between two looks at the disk and the clock
 KEEP_NIGHTLY, KEEP_WEEKLY = 7, 4
 SIDECARS = ("_lane_state.json", "_lane_progress.json", "_catalogue_debt.json")
-SET_NAME = re.compile(r"^set-(\d{8}T\d{6}Z)-(nightly|pinned)$")
-PARTIAL = ".partial"
+SET_NAME = re.compile(r"^set-(\d{8}T\d{6}Z)-(nightly|pinned|copy)$")
+PARTIAL, EXPIRED = ".partial", ".expired"
+LOG, RESTORED, RESTORING = "backup_log.jsonl", "RESTORED.json", "RESTORE_RUNNING"
+CLEAN = "none since the backup"
+TICK_OPS = 100_000                           # SQLite steps between two looks during a count or a quick_check
 MANIFEST = "manifest.json"
 CATALOGUE, STATE, INDEX = "catalogue.sqlite", "state.sqlite", "blob_index.sqlite"
 # Backup + checks, MB of source per second, all steps together. Only used to refuse a run that cannot end in time.
@@ -205,13 +220,38 @@ def table_counts(con: sqlite3.Connection) -> dict[str, int]:
     return {n: con.execute('SELECT COUNT(*) FROM "%s"' % n.replace('"', '""')).fetchone()[0] for n in sorted(names)}
 
 
+@contextlib.contextmanager
+def ticking(con: sqlite3.Connection, tick):
+    """Look at the clock and the disk during a long statement (a count, quick_check). sqlite3 swallows an exception
+    of its progress handler and reports 'interrupted', so the real reason is raised here."""
+    stop: list[BaseException] = []
+
+    def look() -> int:
+        try:
+            tick()
+        except BaseException as e:                       # noqa: BLE001 - raised again below
+            stop.append(e)
+            return 1
+        return 0
+    con.set_progress_handler(look, TICK_OPS)
+    try:
+        yield
+    except sqlite3.OperationalError:
+        if stop:
+            raise stop[0] from None
+        raise
+    finally:
+        con.set_progress_handler(None, 0)
+
+
 def snapshot(src: sqlite3.Connection, dst_path: str, tick) -> dict[str, int]:
     """Copy one database through the backup API and return the source's row counts, both from ONE read
     transaction: a writer that commits meanwhile changes neither."""
     src.isolation_level = None
     src.execute("BEGIN")
     try:
-        counts = table_counts(src)                       # the first read fixes the snapshot
+        with ticking(src, tick):
+            counts = table_counts(src)                   # the first read fixes the snapshot
         if not counts:
             raise Failed(f"{os.path.basename(dst_path)}: the source has no table")
         dst = sqlite3.connect(dst_path)  # plain-open: a new file of this backup, never the catalogue
@@ -232,21 +272,22 @@ def snapshot(src: sqlite3.Connection, dst_path: str, tick) -> dict[str, int]:
     return counts
 
 
-def check_database(path: str, counts: dict[str, int] | None) -> None:
+def check_database(path: str, counts: dict[str, int], tick=lambda: None) -> None:
     """quick_check, and the row counts of the source. Read-only and immutable: leaves no side file."""
     name = os.path.basename(path)
     con = sqlite3.connect(_immutable(path), uri=True)  # plain-open: a finished backup or restored copy, read-only
     try:
         try:
-            qc = con.execute("PRAGMA quick_check(1)").fetchone()[0]
-            got = table_counts(con) if qc == "ok" else {}
+            with ticking(con, tick):
+                qc = con.execute("PRAGMA quick_check(1)").fetchone()[0]
+                got = table_counts(con) if qc == "ok" else {}
         except sqlite3.DatabaseError as e:
             raise Failed(f"{name}: SQLite cannot read it ({e})") from None
     finally:
         con.close()
     if qc != "ok":
         raise Failed(f"{name}: quick_check does not say ok")
-    if counts is not None and got != counts:
+    if got != counts:
         bad = sorted(t for t in got.keys() | counts.keys() if got.get(t) != counts.get(t))
         raise Failed(f"{name}: row counts differ from the source in table(s) {bad}")
 
@@ -343,14 +384,16 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
             raise Refused(f"{role}: no file at {path}")
     os.makedirs(root, exist_ok=True)
     started = time.monotonic()
-    stamp = utcnow().strftime("%Y%m%dT%H%M%SZ")
-    final = os.path.join(root, f"set-{stamp}-{kind}")
-    partial = final + PARTIAL
+    kind = kind if live else "copy"                       # never counts as a night of the live service
+    final = partial = ""
     made = False
-    outcome = {"utc": utcnow().isoformat(timespec="seconds"), "kind": kind}
+    outcome = {"utc": utcnow().isoformat(timespec="seconds"), "kind": kind, "live": live}
     try:
         with swap.swap_lock(root, os.path.join(root, "backup.lock")):          # one backup at a time
             remove_stale_partials(root, log)
+            remove_expired(root, [], log)                 # what an earlier run left; a failure is told at the end
+            final = os.path.join(root, f"set-{free_stamp(root)}-{kind}")
+            partial = final + PARTIAL
             plain = _plain_files(sources, parquets)
             need = sum(_db_bytes(p) for _r, _n, p in dbs) + sum(os.path.getsize(p) for _n, p in plain)
             free = free_bytes(root)
@@ -402,7 +445,7 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
                     t0 = time.monotonic()
                     p = os.path.join(partial, f["name"])
                     tick()
-                    check_database(p, f["counts"])
+                    check_database(p, f["counts"], tick)
                     f["bytes"], f["sha256"] = os.path.getsize(p), sha256_file(p, tick)
                     f["check_s"] = round(time.monotonic() - t0, 1)
                     log(f"checked {f['name']} in {f['check_s']} s")
@@ -415,9 +458,11 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
             made = False
             outcome.update(result="OK", set=os.path.basename(final), bytes=total, seconds=round(seconds, 1))
             log(f"OK {final}: {total / GB:.2f} GB in {seconds:.0f} s (sources read for {locked:.0f} s)")
-            for old in expired(root):
-                remove_set(old)
-                log(f"removed the expired set {os.path.basename(old)}")
+            not_removed = remove_expired(root, expired(root, keep=final), log)
+            if not_removed:
+                outcome["not_removed"] = not_removed
+                raise Failed(f"the backup {os.path.basename(final)} is good, but expired sets could not be removed and "
+                             f"still use the disk (the next run tries again): {not_removed}")
         return final
     except swap.SwapRefused:
         outcome.update(result="SKIPPED", why="another backup is running")
@@ -429,8 +474,7 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
     finally:
         if made:
             remove_made(partial)
-        with open(os.path.join(root, "backup_log.jsonl"), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(outcome) + "\n")
+        append_log(root, outcome)
 
 
 def _plain_files(sources: dict, parquets: bool) -> list[tuple[str, str]]:
@@ -448,6 +492,27 @@ def _plain_files(sources: dict, parquets: bool) -> list[tuple[str, str]]:
     elif parquets:
         raise Refused("--statcan-parquets needs the statcan folder")
     return out
+
+
+def append_log(root: str, line: dict) -> None:
+    """One JSON line. A line that a killed run left half written is closed first, so it cannot spoil this one."""
+    with open(os.path.join(root, LOG), "a+b") as fh:
+        torn = False
+        if fh.seek(0, os.SEEK_END):
+            fh.seek(-1, os.SEEK_END)
+            torn = fh.read(1) != b"\n"
+        fh.write((b"\n" if torn else b"") + json.dumps(line).encode() + b"\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def free_stamp(root: str) -> str:
+    """This second, when no folder of the tool has it yet; else the next free one."""
+    while True:
+        stamp = utcnow().strftime("%Y%m%dT%H%M%SZ")
+        if not any(d.startswith(f"set-{stamp}-") for d in os.listdir(root)):
+            return stamp
+        time.sleep(0.2)
 
 
 def remove_stale_partials(root: str, log=print) -> None:
@@ -474,23 +539,53 @@ def read_manifest(folder: str) -> dict:
     return m
 
 
-def sets(root: str) -> list[str]:
-    """The complete sets, newest first."""
-    out = []
+def fault(folder: str) -> str | None:
+    """Why this folder is not a good set of the live service (None = good): the manifest, and each file it names is
+    there with its size. The sha256 is compared by restore, not here: that reads every byte."""
+    try:
+        m = read_manifest(folder)
+        if m.get("live") is not True:
+            return "it is not a backup of the live service"
+        for f in m["files"]:
+            p = os.path.join(folder, *f["name"].split("/"))
+            if not os.path.isfile(p):
+                return f"{f['name']} is missing"
+            if os.path.getsize(p) != f["bytes"]:
+                return f"{f['name']} has the wrong size"
+        utc_time(m["started_utc"])
+    except (Refused, OSError, KeyError, TypeError, ValueError, AttributeError) as e:
+        return f"{type(e).__name__}: the manifest or a file cannot be read"
+    return None
+
+
+def survey(root: str) -> tuple[list[str], dict[str, str]]:
+    """(the good sets of the live service, newest first; {damaged set: why}). A set made without --live is a 'copy':
+    it is never counted, never removed and never an answer to 'is there a backup'."""
+    good, bad = [], {}
     for d in sorted(os.listdir(root), reverse=True):
-        if SET_NAME.match(d):
-            with contextlib.suppress(Refused):
-                read_manifest(os.path.join(root, d))
-                out.append(os.path.join(root, d))
-    return out
+        m = SET_NAME.match(d)
+        if m and m.group(2) != "copy":
+            why = fault(os.path.join(root, d))
+            if why:
+                bad[d] = why
+            else:
+                good.append(os.path.join(root, d))
+    return good, bad
 
 
-def expired(root: str) -> list[str]:
+def sets(root: str) -> list[str]:
+    return survey(root)[0]
+
+
+def expired(root: str, keep: str | None = None) -> list[str]:
     """Nightly sets past the newest KEEP_NIGHTLY, except the newest of each of the KEEP_WEEKLY ISO weeks before
-    them. A pinned set (S7c) never expires here."""
+    them. A pinned set (S7c) and `keep` (the set of this run: a clock that was ahead can make it look old) never
+    expire here. A damaged set takes no place of a good one and is left for a person (status is an ALARM)."""
     nightly = [s for s in sets(root) if s.endswith("-nightly")]
     weeks, drop = set(), []
     for s in nightly[KEEP_NIGHTLY:]:
+        if s == keep:
+            continue
         day = dt.datetime.strptime(SET_NAME.match(os.path.basename(s)).group(1), "%Y%m%dT%H%M%SZ")
         week = day.isocalendar()[:2]
         if week in weeks or len(weeks) >= KEEP_WEEKLY:
@@ -500,41 +595,129 @@ def expired(root: str) -> list[str]:
     return drop
 
 
-def remove_set(folder: str) -> None:
-    """Remove the files the manifest names, then the manifest and the empty folders. Any other file stays, and so
-    does its folder: this tool did not make it. The manifest goes first, so a half removed set is no set."""
-    names = [f["name"] for f in read_manifest(folder)["files"]]
-    os.remove(os.path.join(folder, MANIFEST))
-    for n in names:
-        _forget(os.path.join(folder, n))
-    for d in (os.path.join(folder, "files"), folder):
-        with contextlib.suppress(OSError):
-            os.rmdir(d)
+def remove_expired(root: str, drop: list[str], log=print) -> list[str]:
+    """Remove the sets in `drop`, and finish each removal that an earlier run could not end. Returns the failures.
+
+    The set is renamed to <set>.expired BEFORE the first delete: a run that is killed, or a file that another program
+    holds, leaves a folder that the next run knows. The manifest goes last, because it names what may be deleted: a
+    file that it does not name was not made by this tool; it stays, and so does its folder."""
+    failed = []
+    for s in drop:
+        try:
+            os.rename(s, s + EXPIRED)
+            log(f"removing the expired set {os.path.basename(s)}")
+        except OSError as e:
+            failed.append(f"{os.path.basename(s)}: {type(e).__name__}")
+    for d in sorted(os.listdir(root)):
+        if not (d.endswith(EXPIRED) and SET_NAME.match(d[:-len(EXPIRED)])):
+            continue
+        folder = os.path.join(root, d)
+        try:
+            if os.path.exists(os.path.join(folder, MANIFEST)):
+                for f in read_manifest(folder)["files"]:
+                    _forget(os.path.join(folder, *f["name"].split("/")))
+                os.remove(os.path.join(folder, MANIFEST))
+            for sub in (os.path.join(folder, "files"), folder):
+                with contextlib.suppress(OSError):       # not empty (a file of someone else), or gone already
+                    os.rmdir(sub)
+        except (OSError, Refused) as e:
+            failed.append(f"{d}: {type(e).__name__}")
+    return failed
+
+
+def utc_time(text) -> dt.datetime:
+    """A stored time as an aware UTC time; ValueError for anything else."""
+    if not isinstance(text, str):
+        raise ValueError("not a time")
+    when = dt.datetime.fromisoformat(text)
+    if when.tzinfo is None:
+        raise ValueError("a time without a zone")
+    return when.astimezone(dt.timezone.utc)
+
+
+def last_live_line(root: str) -> dict | None:
+    """The log line of the last --live run (a copy made by hand says nothing about the nights). None: there is none.
+    ValueError: a line that cannot be read, so the last run is not known to be good."""
+    try:
+        with open(os.path.join(root, LOG), encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except FileNotFoundError:
+        return None
+    for text in reversed(lines):
+        try:
+            line = json.loads(text)
+            if line["live"]:
+                if line["result"] not in ("OK", "SKIPPED", "FAILED"):
+                    raise ValueError("no such result")
+                return {**line, "utc": utc_time(line["utc"]).isoformat(timespec="seconds")}
+        except (ValueError, KeyError, TypeError):
+            raise ValueError("the last line of the log is damaged") from None
+    return None
+
+
+def examine(root: str, max_age_hours: float) -> tuple[dict, list[tuple[str, str]], str]:
+    """(the public facts of `status --json`, the alarms as (code, text for this machine), the newest set's name). The
+    facts hold numbers, times and fixed words only - never a set name, a folder or a path."""
+    good, bad, last, newest, name, alarms = [], {}, None, None, "", []
+    try:
+        good, bad = survey(root)
+    except OSError as e:
+        alarms.append(("unreadable", f"the backup folder cannot be read ({type(e).__name__})"))
+    alarms += [("damaged", f"the set {d} is damaged: {why}") for d, why in bad.items()]
+    if good:
+        name, newest = os.path.basename(good[0]), utc_time(read_manifest(good[0])["started_utc"])
+        age = (utcnow() - newest).total_seconds() / 3600
+        if age < 0:
+            alarms.append(("future", "the newest set is from the future: a clock was or is wrong, its age is not known"))
+        elif not age <= max_age_hours:
+            alarms.append(("too_old", f"the newest set is older than {max_age_hours:.0f} h"))
+    else:
+        alarms.append(("too_old", "there is no complete backup set of the live service"))
+    try:
+        last = last_live_line(root)
+    except (OSError, ValueError) as e:
+        alarms.append(("unreadable", f"the log cannot be read ({type(e).__name__})"))
+    if not last or last["result"] != "OK":
+        alarms.append(("last_run_not_ok", "the last run did not make a backup"))
+    elif last.get("not_removed"):
+        alarms.append(("not_removed", f"expired sets could not be removed and still use the disk: {last['not_removed']}"))
+    facts = {"ok": not alarms, "newest_utc": newest.isoformat(timespec="seconds") if newest else None,
+             "good": len(good), "damaged": len(bad),
+             "last_run": {"utc": last["utc"], "result": last["result"]} if last else None,
+             "alarms": sorted({code for code, _text in alarms})}
+    return facts, alarms, name
 
 
 def status(root: str, max_age_hours: float, log=print) -> bool:
-    """True when the newest set is young enough and the last run ended OK."""
-    good = sets(root) if os.path.isdir(root) else []
-    last = None
-    with contextlib.suppress(FileNotFoundError):
-        with open(os.path.join(root, "backup_log.jsonl"), encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
-        last = json.loads(lines[-1]) if lines else None
-    if last:
-        log(f"last run {last['utc']}: {last['result']} {last.get('why', '')}".rstrip())
-    if not good:
-        log("ALARM: there is no complete backup set")
-        return False
-    when = dt.datetime.fromisoformat(read_manifest(good[0])["started_utc"])
-    age = (utcnow() - when).total_seconds() / 3600
-    log(f"newest complete set: {os.path.basename(good[0])}, {age:.1f} h old; {len(good)} set(s)")
-    if age > max_age_hours:
-        log(f"ALARM: the newest set is older than {max_age_hours:.0f} h")
-        return False
-    if not last or last["result"] != "OK":
-        log("ALARM: the last run did not make a backup")
-        return False
-    return True
+    """True when the newest set is good and young enough, no set is damaged and the last run ended OK."""
+    facts, alarms, name = examine(root, max_age_hours)
+    if facts["last_run"]:
+        log(f"last run {facts['last_run']['utc']}: {facts['last_run']['result']}")
+    if facts["newest_utc"]:
+        log(f"newest complete set: {name}, started {facts['newest_utc']}; {facts['good']} set(s)")
+    for _code, text in alarms:
+        log(f"ALARM: {text}")
+    return facts["ok"]
+
+
+def status_json(max_age_hours: float) -> int:
+    """One JSON line on standard output and nothing else, whatever goes wrong. An error gives a code, not its text:
+    the text of an error can hold a path."""
+    facts, code = {"ok": False, "newest_utc": None, "good": 0, "damaged": 0, "last_run": None, "alarms": []}, 1
+    try:
+        root = backup_root()
+    except Refused:
+        root = None
+    try:
+        if root is None:
+            facts["alarms"], code = ["not_configured"], 2
+        else:
+            facts, _alarms, _name = examine(root, max_age_hours)
+            code = 0 if facts["ok"] else 1
+    except Exception:                                  # noqa: BLE001 - the reader needs a line, not a traceback
+        facts["alarms"] = ["unreadable"]
+    print(json.dumps(facts), flush=True)
+    return code
 
 
 # ---- restore ---------------------------------------------------------------------------------------------
@@ -558,6 +741,16 @@ def restore(*, set_dir: str, into: str, removal_log: str | None = None, min_free
     t0 = time.monotonic()
     existed = os.path.isdir(into)
     os.makedirs(into, exist_ok=True)
+    # The right to clean this folder up: one restore can make this file, and only while the folder is empty. It
+    # goes when the restore is complete, so a folder that still has it was cut off.
+    running = os.path.join(into, RESTORING)
+    try:
+        open(running, "x").close()
+    except FileExistsError:
+        raise Refused(f"another restore uses {into}, or one was cut off there") from None
+    if os.listdir(into) != [RESTORING]:
+        os.remove(running)
+        raise Refused(f"{into} is not an empty folder: a restore never writes over anything")
 
     def tick() -> None:
         if free_bytes(into) < min_free:
@@ -575,13 +768,14 @@ def restore(*, set_dir: str, into: str, removal_log: str | None = None, min_free
             if sha256_file(dst, tick) != sha:
                 raise Failed(f"{f['name']}: the restored file reads back differently: check the disk")
             if "counts" in f:
-                check_database(dst, f["counts"])
+                check_database(dst, f["counts"], tick)
             log(f"restored {f['name']}")
         removals = _removals_since(set_dir, m, removal_log)
-        write_json(os.path.join(into, "RESTORED.json"), {
+        write_json(os.path.join(into, RESTORED), {
             "tool": TOOL, "set": os.path.abspath(set_dir), "backup_started_utc": m["started_utc"],
             "restored_utc": utcnow().isoformat(timespec="seconds"), "seconds": round(time.monotonic() - t0, 1),
             "licence_removals": removals})
+        os.remove(running)
     except BaseException:
         remove_made(into)
         if existed:
@@ -589,24 +783,25 @@ def restore(*, set_dir: str, into: str, removal_log: str | None = None, min_free
         raise
     log(f"OK restored {m['bytes'] / GB:.2f} GB into {into} in {time.monotonic() - t0:.0f} s")
     log(f"licence removals after this backup: {removals}")
-    if removals != "none since the backup":
+    if removals != CLEAN:
         log("DO NOT SERVE this restore before each line that the live licence-removal log has and "
             f"files/{licence_targets.REMOVAL_LOG} does not have is applied again: the backup still holds that data")
+    if removals == "NOT CHECKED":
+        log("The live log was not given or is not there, so nobody knows whether something was removed. A person must "
+            "find that out first (the log does not exist before the first removal after the cutover)")
     return removals
 
 
 def _removals_since(set_dir: str, m: dict, current: str | None) -> str:
-    if current is None:
+    """A log that is not there is never a clean answer: the path can be wrong and the disk can be lost."""
+    if current is None or not os.path.isfile(current):
         return "NOT CHECKED"
     old = b""
     if any(f["name"] == f"files/{licence_targets.REMOVAL_LOG}" for f in m["files"]):
         with open(os.path.join(set_dir, "files", licence_targets.REMOVAL_LOG), "rb") as fh:
             old = fh.read()
-    if not os.path.exists(current):
-        # a log that was there at the backup and is gone now cannot answer the question
-        return "NOT CHECKED" if old else "none since the backup"
     with open_shared(current) as fh:
-        return "none since the backup" if fh.read() == old else "PENDING"
+        return CLEAN if fh.read() == old else "PENDING"
 
 
 # ---- the proof -------------------------------------------------------------------------------------------
@@ -794,7 +989,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("backup")
-    b.add_argument("--kind", choices=("nightly", "pinned"), default="nightly", help="pinned (S7c) never expires")
+    b.add_argument("--kind", choices=("nightly", "pinned"), default="nightly", help="with --live: pinned (S7c) never expires")
     b.add_argument("--live", action="store_true", help="back up this machine's live service, under the writer lock")
     b.add_argument("--writers-stopped", action="store_true", help="before the cutover only: the old writers are stopped")
     for n in ("catalogue", "state", "index", "statcan", "removal-log"):
@@ -806,6 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--rate-mb-s", type=float, default=DEFAULT_RATE_MB_S)
     s = sub.add_parser("status")
     s.add_argument("--max-age-hours", type=float, default=30.0)
+    s.add_argument("--json", action="store_true", help="one JSON line without any folder, set name or path")
     r = sub.add_parser("restore")
     r.add_argument("--set", required=True)
     r.add_argument("--into", required=True)
@@ -843,10 +1039,14 @@ def main(argv: list[str] | None = None) -> int:
                    rate_mb_s=a.rate_mb_s, parquets=a.statcan_parquets)
             return 0
         if a.cmd == "status":
+            if a.json:
+                return status_json(a.max_age_hours)
             return 0 if status(backup_root(), a.max_age_hours) else 1
         if a.cmd == "restore":
             got = restore(set_dir=a.set, into=a.into, removal_log=a.removal_log, min_free=int(a.min_free_gb * GB))
-            return 4 if got == "PENDING" else 0
+            return 0 if got == CLEAN else 4
+        if not os.path.isfile(os.path.join(a.restored, RESTORED)) or os.path.exists(os.path.join(a.restored, RESTORING)):
+            raise Refused(f"{a.restored} is not a complete restore: {RESTORED} is missing, or the restore was cut off")
         given = {k: getattr(a, k) for k in ("catalogue", "state", "index") if getattr(a, k)}
         if a.live and given:
             raise Refused("--live uses the live places only: do not give a path with it")
