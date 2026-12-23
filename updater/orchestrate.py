@@ -1111,7 +1111,7 @@ def _release_check(strat, unit, us, store, now, started: int, dry: bool) -> bool
     It never ends the run: every error is caught, printed, and the regular schedule decides. "same" stamps
     last_attempt_utc and nothing else: that is the time we last looked. It is no success (last_success_utc stays, so
     the regular annual pass still downloads) and no runs row (no work was done). "unknown" stamps nothing: we did not
-    see the publisher's release, so the next pass looks again."""
+    see the publisher's release, so a later pass looks again."""
     try:
         with _unit_deadline(unit.key + " (release check)", _unit_window_min()):
             verdict, text = strat.release_check(unit, us, now)
