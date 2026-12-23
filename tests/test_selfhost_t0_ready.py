@@ -158,7 +158,7 @@ def test_the_real_launcher_is_self_hosted_once_the_flag_is_set():
 def test_the_real_launcher_fails_when_one_switch_is_broken(tmp_path, old, new):
     src = open(T.LAUNCHER, encoding="utf-8-sig").read().replace("\r\n", "\n")
     assert src.count(old) == 1, "precondition: the line this test breaks is there, once"
-    for inc in ("cadence_decision.ps1", "pass_priority.ps1"):
+    for inc in ("cadence_decision.ps1", "pass_priority.ps1", "desktop_pass_plan.ps1"):
         shutil.copy(os.path.join(os.path.dirname(T.LAUNCHER), inc), tmp_path / inc)
     p = tmp_path / "run_local_heavy.ps1"
     p.write_text(src, encoding="utf-8-sig")
@@ -227,7 +227,7 @@ BROKEN = {
 
 
 def _real(tmp_path):
-    for inc in ("cadence_decision.ps1", "pass_priority.ps1"):
+    for inc in ("cadence_decision.ps1", "pass_priority.ps1", "desktop_pass_plan.ps1"):
         shutil.copy(os.path.join(os.path.dirname(T.LAUNCHER), inc), tmp_path / inc)
     return open(T.LAUNCHER, encoding="utf-8-sig").read().replace("\r\n", "\n")
 
@@ -898,18 +898,27 @@ def test_the_schedule_check_asks_what_the_launcher_asks():
     """Its list is the launcher's own lister, called the same way; a lister that fails is never an empty list."""
     src = open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig").read()
     assert "$lister = Join-Path $repo 'tools\\_list_local_sources.py'" in src
-    assert "(& $pythonExe $lister 2>&1 | Out-String)" in src and T.LAUNCHER_LISTS == ((),)
-    got = T._launcher_sources(ROOT)
-    assert len(got) == 1 and "eia" in got[0] and "ecb" not in got[0]
+    assert "(& $pythonExe $lister --pass $passName 2>&1 | Out-String)" in src
+    assert T.LAUNCHER_LISTS == (("--pass", "small"), ("--pass", "big"))
+    small, big = T._launcher_sources(ROOT)
+    assert "eia" in small and "ecb" in small and "oecd" in big and not set(small) & set(big)
     with pytest.raises(RuntimeError, match="exited 1"):
         T._launcher_sources(ROOT, run=lambda *a, **k: types.SimpleNamespace(returncode=1, stdout="", stderr="boom"))
     assert "unctad_ictgoods" in T._heavy_matrix(ROOT)
 
 
-def test_until_b39_the_schedule_check_is_red_on_the_real_registry():
-    """The receipt can fail: with the launcher of today it names the cloud's sources. B39 turns this round."""
-    ok, why = T.post_t0_schedule()
-    assert not ok and "have no scheduler after T0" in why and "run_daily_gate.ps1" in why, why
+def test_on_the_real_registry_every_source_has_one_pass_a_lane_or_a_written_exception(tmp_path):
+    """B39: 245 small, 18 big, the lane, and the 4 exceptions of configs/desktop_passes.json. The control takes one away."""
+    kw = _schedule_tree(tmp_path)
+    kw["guard_copy"] = str(tmp_path / "with_lane.ps1")
+    real = open(os.path.join(ROOT, "tools", "machine", "RELAUNCH_GUARD.ps1.post-t0-copy"), encoding="utf-8-sig").read()
+    (tmp_path / "with_lane.ps1").write_text(real + "\n" + _GATE_GUARD, encoding="utf-8")
+    passes = T._launcher_sources(ROOT)
+    assert [len(p) for p in passes] == [245, 18]
+    ok, why = T.post_t0_schedule(passes=passes, heavy=T._heavy_matrix(ROOT), **kw)
+    assert ok, why
+    ok, why = T.post_t0_schedule(passes=[passes[0], passes[1][1:]], heavy=T._heavy_matrix(ROOT), **kw)
+    assert not ok and f"no scheduler after T0: {passes[1][0]}" in why, why
     names = [n for n, _ in T.CHECKS]
     assert "post-t0-schedule" in names and "post-t0-keys" in names
 

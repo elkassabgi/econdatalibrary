@@ -423,13 +423,13 @@ def _sec_edgar_problem(rec, now) -> "str | None":
     return None
 
 
-# THE DESKTOP PASS AFTER T0 (tools/run_local_heavy.ps1; T0 plan B36, review round 4, M2). It is then the only updater of
-# most sources, and its log lines are read by nobody. Read from the files it writes itself; the lock is only read.
-DESKTOP_PASS_FILES = {k: os.path.join(ROOT, "logs", "local_heavy." + v)
-                      for k, v in (("ok", "last_success"), ("empty", "last_empty"), ("lock", "lock"), ("step", "step"))}
-DESKTOP_PASS_OK_MAX_H = 30.0       # the 20 h floor, the 4 h backup window, and room for one late tick or retry
+# THE DESKTOP PASSES AFTER T0 (tools/run_local_heavy.ps1; T0 plan B36 and B39). They are then the only updater of most
+# sources, and their log lines are read by nobody. Read from the files they write themselves; the lock is only read.
+LOGS = os.path.join(ROOT, "logs")
+DESKTOP_PASS_FILES = {k: os.path.join(LOGS, "local_heavy." + k) for k in ("lock", "step")}
+DESKTOP_PASS_RECORDS = {k: os.path.join(LOGS, f"desktop_pass_{k}.last.json") for k in ("small", "second", "big")}
+DESKTOP_PASS_UNITS = os.path.join(LOGS, "desktop_pass_units.json")
 DESKTOP_PASS_STEP_MAX_H = 8.0      # Test-LockWedged's own limit (tools/cadence_decision.ps1)
-DESKTOP_PASS_EMPTY_MAX = 2         # empty passes in a row that make it a fault
 
 
 def _pass_file(name: str) -> "list | None":
@@ -451,18 +451,10 @@ def _utc_or_none(v):
 
 
 def _desktop_pass_beat(now=None) -> dict:
-    """{last_ok_utc, hours_since_ok, empty_passes, running, lock_utc, step_utc}. running is None when the lock cannot be
-    judged. {"unreadable": ...} when a file is there and cannot be read."""
-    now = now or dt.datetime.now(dt.timezone.utc)
+    """{running, lock_utc, step_utc} of the pass that holds the lock. running is None when the lock cannot be judged.
+    {"unreadable": ...} when a file is there and cannot be read."""
     try:
-        ok = _utc_or_none((_pass_file("ok") or [None])[0])
-        empty = _pass_file("empty")
-        count = 0
-        if empty is not None:
-            count = int(empty[1]) if len(empty) > 1 and empty[1].isdigit() else 1
-        out = {"last_ok_utc": ok.isoformat() if ok else None,
-               "hours_since_ok": round((now - ok).total_seconds() / 3600, 1) if ok else None,
-               "empty_passes": count, "running": False, "lock_utc": None, "step_utc": None}
+        out = {"running": False, "lock_utc": None, "step_utc": None}
         lock = _pass_file("lock")
         if lock is None:
             return out
@@ -489,28 +481,80 @@ def _desktop_pass_beat(now=None) -> dict:
         return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
 
 
-def _desktop_pass_problem(rec, now) -> "str | None":
-    """Why the desktop pass is NOT healthy, or None. Nothing to judge before T0: updater-daily's health gate reads the
-    route then (updater/health.py route_silence)."""
+def _desktop_records() -> dict:
+    """{"small", "second", "big"}: the record of the last pass of each kind (tools/desktop_pass_plan.ps1), None when it never
+    ran, {"unreadable": ...} when the file cannot be read."""
+    out = {}
+    for name, path in DESKTOP_PASS_RECORDS.items():
+        try:
+            with open(path, encoding="utf-8-sig") as fh:
+                rec = json.load(fh)
+            out[name] = rec if isinstance(rec, dict) else {"unreadable": "not a record"}
+        except FileNotFoundError:
+            out[name] = None
+        except Exception as e:                               # noqa: BLE001
+            out[name] = {"unreadable": f"{type(e).__name__}: {e}"[:200]}
+    return out
+
+
+def _one_pass_problem(name, rec, now, since, red_hours) -> "str | None":
+    """Why the small or the big pass is late, or None. Its last GOOD end must be younger than red_hours: a pass that advanced
+    something, also when the clock ended it (D3), or one with nothing due (D1). Before the first good one the time runs from
+    `since`, the first day that the updater wrote down."""
+    if isinstance(rec, dict) and "unreadable" in rec:
+        return f"the record of the {name} pass cannot be read ({rec['unreadable']})"
+    rec = rec or {}
+    ok = _utc_or_none(rec.get("last_ok_ended"))
+    at = ok or since
+    if at is not None and (now - at).total_seconds() <= red_hours * 3600:
+        return None
+    last = f"; the last one: day {rec.get('day')}, {rec.get('end') or 'no end'}, {rec.get('why')}" if rec.get("day") else ""
+    if ok is None:
+        return f"there is no good {name} pass on record{last}"
+    return f"the last good {name} pass ended {(now - ok).total_seconds() / 3600:.0f} h ago (allowed: {red_hours} h){last}"
+
+
+def _desktop_verdicts(records, now, settings=None, units=None) -> dict:
+    """The fields of the beat about the passes, from their records and the updater's own lists (updater/pass_plan.py). All
+    empty before T0: updater-daily's health gate reads the route then (updater/health.py route_silence)."""
+    out = {"desktop_pass_small_problem": None, "desktop_pass_big_problem": None, "desktop_pass_starved_problem": None,
+           "desktop_pass_big_unfinished": [], "desktop_pass_big_refused": []}
+    from core import cutover                                 # noqa: PLC0415
+    if not cutover.is_cut_over():
+        return out
+    from updater import pass_plan                            # noqa: PLC0415
+    settings = settings or pass_plan.load_settings()
+    units = pass_plan.read_units(DESKTOP_PASS_UNITS) if units is None else units
+    since = pass_plan.clock(units["since"], "00:00", settings) if units.get("since") else None
+    for name in ("small", "big"):
+        out[f"desktop_pass_{name}_problem"] = _one_pass_problem(name, records.get(name), now, since,
+                                                                settings[name]["red_hours"])
+    if units.get("damaged"):
+        out["desktop_pass_starved_problem"] = "logs/desktop_pass_units.json cannot be read: no daily source can be judged"
+    else:
+        bad = pass_plan.starved(units, now, settings)
+        if bad:
+            out["desktop_pass_starved_problem"] = (f"{len(bad)} daily source(s) without a finished run on "
+                                                   f"{settings['starved_days']} days in a row: "
+                                                   + ", ".join(f"{s} ({why})" for s, why in sorted(bad.items())))
+    late = pass_plan.big_late(units, now, settings)
+    out["desktop_pass_big_unfinished"], out["desktop_pass_big_refused"] = late["unfinished"], late["refused"]
+    return out
+
+
+def _desktop_pass_problem(body, now) -> "str | None":
+    """Why the desktop passes are NOT healthy, or None, from the fields of a beat: the lock (a pass that hangs) and the three
+    verdicts of _desktop_verdicts. Nothing to judge before T0."""
     from core import cutover                                 # noqa: PLC0415
     if not cutover.is_cut_over():
         return None
+    why = [body[k] for k in ("desktop_pass_small_problem", "desktop_pass_big_problem", "desktop_pass_starved_problem")
+           if body.get(k)]
+    rec = body.get("desktop_pass")
     if not isinstance(rec, dict) or "unreadable" in rec:
-        return f"the pass's own files cannot be read ({(rec or {}).get('unreadable') if isinstance(rec, dict) else rec})"
-    why = []
-    n = rec.get("empty_passes") or 0
-    if n >= DESKTOP_PASS_EMPTY_MAX:
-        why.append(f"{n} passes in a row advanced nothing")
-    ok, taken = _utc_or_none(rec.get("last_ok_utc")), _utc_or_none(rec.get("lock_utc"))
-    # A pass that runs is judged up to its START: a long pass is not late, but a chain of passes that each stop at once
-    # nearly always shows one running, so "one is running" alone must not silence this.
-    upto = taken if rec.get("running") and taken else now
-    if ok is None:
-        why.append("there is no record of a pass that advanced something (logs/local_heavy.last_success)")
-    elif (upto - ok).total_seconds() > DESKTOP_PASS_OK_MAX_H * 3600:
-        why.append(f"the last pass that advanced something ended {(now - ok).total_seconds() / 3600:.0f} h ago "
-                   f"(allowed: {DESKTOP_PASS_OK_MAX_H:.0f} h, up to the start of a running pass)")
-    limit = DESKTOP_PASS_STEP_MAX_H * 3600
+        why.append(f"the pass's own files cannot be read ({(rec or {}).get('unreadable') if isinstance(rec, dict) else rec})")
+        return "; ".join(why)
+    taken, limit = _utc_or_none(rec.get("lock_utc")), DESKTOP_PASS_STEP_MAX_H * 3600
     if rec.get("running") and taken and (now - taken).total_seconds() > limit:
         step = _utc_or_none(rec.get("step_utc"))
         if step is None or (now - step).total_seconds() > limit:
@@ -756,10 +800,12 @@ def publish(stall_check: bool = False) -> int:
     body["sec_edgar_local"] = sec
     # judged here as well as in check(): the public route carries only this verdict, never the record
     body["sec_edgar_local_problem"] = _sec_edgar_problem(sec, dt.datetime.now(dt.timezone.utc))
-    pas = _desktop_pass_beat()
-    body["desktop_pass"] = pas
+    body["desktop_pass"] = _desktop_pass_beat()
+    body["desktop_passes"] = _desktop_records()
     try:
-        body["desktop_pass_problem"] = _desktop_pass_problem(pas, dt.datetime.now(dt.timezone.utc))
+        _now = dt.datetime.now(dt.timezone.utc)
+        body.update(_desktop_verdicts(body["desktop_passes"], _now))
+        body["desktop_pass_problem"] = _desktop_pass_problem(body, _now)
     except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
         body["desktop_pass_problem"] = f"could not judge the desktop pass: {type(e).__name__}: {e}"[:300]
     try:
@@ -878,8 +924,11 @@ def check(max_age_min: float, local: bool = False) -> int:
         print("  NOTE: this beat predates the sec_edgar local run (no `sec_edgar_local` field) - the "
               "workstation's checkout of tools/guard_heartbeat.py is older, so that run is UNMONITORED until it is "
               "updated.")
-    pass_bad = (_desktop_pass_problem(body["desktop_pass"], dt.datetime.now(dt.timezone.utc))
+    pass_bad = (_desktop_pass_problem(body, dt.datetime.now(dt.timezone.utc))
                 if "desktop_pass" in body else None)
+    if body.get("desktop_pass_big_unfinished"):
+        print(f"  NOTE: big sources due and not finished on 3 nights: {', '.join(body['desktop_pass_big_unfinished'])}; refused "
+              f"by the start gate each night: {', '.join(body.get('desktop_pass_big_refused') or []) or 'none'}")
     if pass_bad:
         print(f"DESKTOP PASS: {pass_bad}")
         print("  After T0 tools/run_local_heavy.ps1 (the guard loop) is the updater of every source without a lane or "

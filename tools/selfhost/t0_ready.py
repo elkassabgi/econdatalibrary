@@ -165,12 +165,14 @@ LAUNCHER_SETS = {
     "cutRc": ["Equals $LASTEXITCODE"],
     "selfHosted": ["Equals ($cutOut -eq '1')"],
 }
-PYTHON_EXE = r"""Equals (["'])(?:[A-Za-z]:\\[^"'$]*\\)?python(?:\.exe)?\1"""
+# $passSettings.python: configs/desktop_passes.json, which Get-PassSettings refuses when it is not a full path of a python.exe
+PYTHON_EXE = r"""Equals (?:(["'])(?:[A-Za-z]:\\[^"'$]*\\)?python(?:\.exe)?\1|\$passSettings\.python)"""
 UPDATER_ARGS = {"Equals @()", "PlusEquals '--source'", "PlusEquals $t", "PlusEquals '--scheduled'",
-                "PlusEquals '--force'"}
+                "PlusEquals '--force'", "PlusEquals '--desktop-pass'", "PlusEquals $passName", "PlusEquals '--pass-day'",
+                "PlusEquals $passDay"}
 UPDATER_START = "Start-Process -FilePath $pythonExe -ArgumentList (@('-u','-m','updater.run') + $srcArgs)"
 # The only ways the launcher may start python itself; UPDATER_START is the one that runs the pass.
-PYTHON_CALLS = (r"& \$pythonExe (?:-m updater\.run --pu(?:ll|sh)-state|\$lister|\$gate(?: --until-block)?"
+PYTHON_CALLS = (r"& \$pythonExe (?:-m updater\.run --pu(?:ll|sh)-state|\$lister(?: --pass (?:\$passName|any))?|\$gate(?: --until-block)?"
                 r"|\(Join-Path \$(?:PSScriptRoot '|repo 'tools\\)\w+\.py'\)(?: [^;|&()@]*)?)(?: 2>&1| 2>\$null)?")
 # Commands that cannot change the backend, load other code or start another program, except taskkill (it stops the
 # updater) - and .Name is a method call. Anything else is refused by name.
@@ -178,7 +180,7 @@ KNOWN_COMMANDS = {
     "add-content", "get-content", "get-date", "get-item", "get-process", "join-path", "new-item", "out-null",
     "out-string", "remove-item", "select-object", "set-content", "set-location", "split-path", "start-process",
     "start-sleep", "taskkill", "test-path", "where-object", "write-output",
-    ".addminutes", ".dispose", ".getbytes", ".getcurrentprocess", ".open", ".parse", ".refresh", ".round",
+    ".addminutes", ".dispose", ".floor", ".getbytes", ".getcurrentprocess", ".max", ".open", ".parse", ".refresh", ".round",
     ".tostring", ".touniversaltime", ".trim", ".tryparse", ".write"}
 IN_AN_INCLUDE = (r"AQUEDUCT_BACKEND|--pu(?:ll|sh)|selfHosted|cutOut|cutRc|srcArgs|pythonExe|\benv:"
                  r"|Import-Module|Invoke-Expression|\biex\b|(?<![\w-])exit(?![\w-])|updater\.run")
@@ -321,6 +323,7 @@ LAUNCHER_REVIEWED = {
     "run_local_heavy.ps1": "ffe57acff5a45e170340e723790e7ee9732108faa88e0a92bc29d8d880457e0b",
     "cadence_decision.ps1": "cb067adbf72a07521be356c10d0353953446f9f3ba11fa5c067d8bf1aabbbff2",
     "pass_priority.ps1": "a162790ce7689d73f17f2d0cfb7e9a3372f29ccfc0bcbd7f28df190fc8d5664e",
+    "desktop_pass_plan.ps1": "NOT REVIEWED YET (B39)",
 }
 
 
@@ -823,8 +826,10 @@ def sec_edgar_runner(guard_path: str = GUARD, root: str = ROOT) -> tuple[bool, s
 # EVERY SOURCE KEEPS AN UPDATER AFTER T0 (T0 item B39; review round 4, N1). T0 disables updater-daily and updater-heavy,
 # and the launcher asks tools/_list_local_sources.py for its sources: until B39 that is run_location: local only, so all
 # the others would stop without a word. This check asks the SAME lister the launcher asks, with the same arguments.
-LAUNCHER_LISTS = ((),)             # the lister's arguments, one tuple per pass the launcher starts after T0 (B39 changes it)
-# A source that needs no scheduler: id -> the reason and who decided it. A decision, never a way to make this pass.
+# "second" (turn 2) takes some sources of the small pass again on the same day, so it is not a second scheduler.
+LAUNCHER_LISTS = (("--pass", "small"), ("--pass", "big"))    # the lister's arguments, one tuple per pass after T0
+# A source that needs no scheduler: id -> the reason and who decided it. A decision, never a way to make this pass. With the
+# real registry the written exceptions of configs/desktop_passes.json are added (each with a reason, who and a date).
 POST_T0_NO_SCHEDULE: dict = {}
 # B39's runner of the daily mail (updater/send_digest.py) and the health gate (updater.health), on the guard loop -IfDue
 DAILY_GATE_RUNNER = "tools/selfhost/run_daily_gate.ps1"
@@ -858,15 +863,18 @@ def _names(ids) -> str:
 
 def post_t0_schedule(registry_sources=None, root: str = ROOT, passes=None, heavy=None,
                      guard_copy: str | None = None) -> tuple[bool, str]:
+    written = {}
     if registry_sources is None:
         sys.path.insert(0, ROOT)
-        from updater import registry
+        from updater import pass_plan, registry
         registry_sources = registry.load().get("sources", [])
+        written = pass_plan.exceptions(pass_plan.load_settings())
     entries = {e["source_id"]: e for e in registry_sources}
     passes = _launcher_sources(root) if passes is None else passes
     heavy = _heavy_matrix(root) if heavy is None else heavy
     guard_copy = guard_copy or os.path.join(root, "tools", "machine", "RELAUNCH_GUARD.ps1.post-t0-copy")
     code = _guard_code(open(guard_copy, encoding="utf-8-sig").read())
+    none = {**POST_T0_NO_SCHEDULE, **written}
     ways: dict = {}
     for i, ids in enumerate(passes):
         for s in ids:
@@ -879,13 +887,13 @@ def post_t0_schedule(registry_sources=None, root: str = ROOT, passes=None, heavy
             ways.setdefault(s, []).append(e["lane_post_t0"])
     need = {s for s, e in entries.items() if e.get("live") is True} | set(heavy)
     problems = []
-    lost = need - set(ways) - set(POST_T0_NO_SCHEDULE)
+    lost = need - set(ways) - set(none)
     if lost:
         problems.append(f"{len(lost)} of {len(need)} source(s) have no scheduler after T0: {_names(lost)}")
     twice = {s for s, w in ways.items() if len(w) > 1}
     if twice:
         problems.append(f"{len(twice)} source(s) have more than one scheduler after T0: {_names(twice)}")
-    bad = {s for s, why in POST_T0_NO_SCHEDULE.items() if s in ways or s not in need or not str(why).strip()}
+    bad = {s for s, why in none.items() if s in ways or s not in need or not str(why).strip()}
     if bad:
         problems.append(f"written exceptions that are not true, or have no reason: {_names(bad)}")
     name = DAILY_GATE_RUNNER.rsplit("/", 1)[-1]
@@ -894,7 +902,7 @@ def post_t0_schedule(registry_sources=None, root: str = ROOT, passes=None, heavy
     elif name not in code or "'-IfDue'" not in code.split(name, 1)[-1]:
         problems.append(f"the prepared post-T0 guard does not start {name} -IfDue: no daily mail and no health gate")
     return not problems, "; ".join(problems) or (f"{len(need)} source(s), each with one scheduler or a written "
-                                                 f"exception ({len(POST_T0_NO_SCHEDULE)}); the daily mail and gate too")
+                                                 f"exception ({len(none)}); the daily mail and gate too")
 
 
 # The names the post-T0 runs read. Until T0 GitHub holds a second copy of some of them as secrets, and a run on this
