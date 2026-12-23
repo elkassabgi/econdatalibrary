@@ -628,6 +628,20 @@ def service_is_up(work: str, max_age: float = 300.0) -> dict:
     return d
 
 
+def no_service_runs(work: str, max_age: float = 300.0) -> None:
+    """For a swap WITHOUT --service: refuses while the origin service writes its status, in any state. Such a swap would
+    skip the comparison of the licence block lists. No status file, or an old one, means that no service runs."""
+    path = os.path.join(work, SERVICE_STATUS)
+    try:
+        age = time.time() - os.path.getmtime(path)
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise SwapRefused(f"{path} cannot be looked at ({type(e).__name__}): is the origin service running?") from None
+    if age <= max_age:
+        raise SwapRefused(f"the origin service runs (it wrote its status {age:.0f} s ago): use --service")
+
+
 def blocked_ids(worker_dir: str) -> set[str]:
     """Every id that a worker's licence block list holds: the sources, and "<source>:<code>" for its carve-outs. Raises
     SwapRefused when the file cannot be read: a list that is not readable is not an empty list."""
@@ -762,6 +776,8 @@ def _swap(catalogue, state_path, router_url, work, worker_dir, command, freeze, 
         status = service_is_up(work)
         note_program(work, status, worker_dir)            # first: a refusal below must not hide it
         package_covers(status, worker_dir)
+    else:
+        no_service_runs(work)
     if space_check:
         check_space(work, catalogue, worker_dir)
     secret = read_secret(worker_dir)

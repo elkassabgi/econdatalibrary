@@ -539,6 +539,28 @@ def test_a_swap_asks_the_service_only_when_it_is_up(rig):
     assert router.poll() is None
 
 
+def test_a_swap_without_the_service_is_refused_while_the_service_runs(rig):
+    r = rig()
+    p = r.service()
+    kids = r.wait("UP")["children"]
+    before = sorted(d for d in os.listdir(r.work) if d.startswith("gen-"))
+    with pytest.raises(swap.SwapRefused, match="use --service"):
+        _real_swap(r, service=False, freeze=lambda *_: pytest.fail("it was built"))
+    assert sorted(d for d in os.listdir(r.work) if d.startswith("gen-")) == before
+    assert r.status()["children"] == kids
+    _kill_tree(p.pid)
+    p.wait()
+    path = os.path.join(r.work, "service_status.json")
+    for state in ("UP", "DEGRADED", "HOLD"):             # each state: the service is there
+        _write(path, {"utc": osv.utc(time.time()), "state": state})
+        with pytest.raises(swap.SwapRefused, match="use --service"):
+            swap.no_service_runs(r.work)
+    os.utime(path, (time.time() - 301,) * 2)
+    swap.no_service_runs(r.work)                         # an old status: the service is gone
+    os.remove(path)
+    swap.no_service_runs(r.work)                         # and before the first install
+
+
 def test_an_instance_of_a_session_is_served_then_replaced(rig):
     """A session started green and flipped. Its process ends (a log-off): the service starts green itself."""
     r = rig()

@@ -48,9 +48,8 @@ Remove: `boot_task.ps1 -Do Remove`, then `grant_access.ps1 -Do Revoke`.
 
 - **State:** `<root>\work\service_status.json`, or `origin_service.py status` (exit 0 = UP, fresh, nothing to look at).
   `attention` says what a person must look at.
-- **Swap:** `swap.py ... --service`. The service starts the new instance and stops the old one. Without `--service` nothing
-  compares the block lists, and the instance belongs to the session that ran the swap; the service cannot end it when
-  it hangs.
+- **Swap:** `swap.py ... --service`. The service starts the new instance and stops the old one. Without `--service` the
+  swap is refused while the service runs: nothing would compare the block lists.
 - **Back to the last generation:** `router.py --state <state.json> --flip <other>`. The service starts it. Users get errors
   for the time of that start.
 - **Change the secret:** in this order, users get errors from the first step to the last.

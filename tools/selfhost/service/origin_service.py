@@ -21,8 +21,9 @@ IT DOES NOT BUILD A CATALOGUE COPY. It starts the generation that work/instances
 target of the router state file. `swap.py --service` builds a new one and asks this program to start it
 (work/service_request.json, answered in work/service_answer.json): then this program owns the instance from its
 first second, may stop it, and it outlives the session that ran the swap. After the flip this program stops the
-old instance when the router shows nothing in flight on it. A swap without --service still works; the instance
-then belongs to that session, and is started again from here when the session ends.
+old instance when the router shows nothing in flight on it. A swap without --service is refused while
+this program writes its status. An instance that a session started before that is served, and is started again from here
+when the session ends.
 
 HEALTH is not "the process lives". Every check_every_s, through the router, also while it waits for something:
   - a request WITHOUT the secret must get the origin's 403 (an answer with data is a door fault -> HOLD);
