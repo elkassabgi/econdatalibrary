@@ -223,6 +223,12 @@
     } catch (e) { /* a diagnostic must never break the page */ }
   }
   function bounce() {
+    // The auth server returns to origin + path only, so the query is kept here and put back in step 1.
+    // Until 2026-12-23 it was lost: a link to download.html?source=ecb opened an empty search.
+    try {
+      if (location.search) sessionStorage.setItem('edl_sso_query', JSON.stringify([location.pathname, location.search]));
+      else sessionStorage.removeItem('edl_sso_query');
+    } catch (e) {}
     location.replace(API + '/v1/auth/sso?return=' + encodeURIComponent(location.origin + location.pathname));
   }
 
@@ -252,7 +258,13 @@
     // Tell page scripts (account.html) this page load IS the check's return trip,
     // so they don't immediately bounce again.
     window.__edl_ssoJustChecked = true;
-    history.replaceState({}, document.title, location.pathname + location.search);
+    var back = location.search;
+    try {
+      var kept = JSON.parse(sessionStorage.getItem('edl_sso_query') || 'null');
+      sessionStorage.removeItem('edl_sso_query');
+      if (!back && kept && kept[0] === location.pathname && /^\?/.test(kept[1])) back = kept[1];
+    } catch (e) {}
+    history.replaceState({}, document.title, location.pathname + back);
     onReady(updateUI); onReady(backfillName); onReady(showNote);
     return;
   }

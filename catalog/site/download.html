@@ -115,6 +115,16 @@ background:#1a2332;padding:1rem;box-shadow:0 10px 15px rgba(0,0,0,.1),0 4px 6px 
 
 
 .table-wrap{overflow-x:auto;max-width:100%;margin-bottom:1.5rem}
+/* Phone: the Download button was the fifth column, outside the screen (table 509px in a 380px view). Each
+   result is stacked instead: title, years, license, button. */
+@media (max-width:640px){
+#tbl thead,#tbl tbody{display:block}
+#tbl thead th:not(:first-child){display:none}
+#tbl tbody tr{display:grid;grid-template-columns:30px minmax(0,1fr);border-bottom:1px solid var(--g100);padding:.5rem 0}
+#tbl tbody td{border-bottom:0;padding:.15rem .4rem}
+#tbl tbody td:first-child{grid-row:1/span 4}
+#tbl tbody td:not(:first-child){grid-column:2;overflow-wrap:anywhere}
+}
 
 .nav .signin{background:var(--gold,#d4a843);color:var(--navy,#1a2332)!important;
 padding:.4rem .875rem;border-radius:6px;font-size:.85rem;font-weight:600;
