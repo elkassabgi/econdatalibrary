@@ -199,8 +199,8 @@ def test_a_row_that_came_in_a_pass_that_another_survey_stopped_is_still_paid(row
     rowless.publish("cu", {(GONE, 2026, 11): 5.0})
     rowless.ver["ce"] += 1
     rowless.odd = {"ce": "X\t2026\tM10\t-\t\n"}             # a body without one usable row: finalize raises at the end
-    status, made = rowless.turn()
-    assert status not in ("ok", "no_change", "partial") and made == set()
+    assert rowless.turn() == ("partial", set()), "run_once books a raised structural break as partial, without a CSV step"
+    assert "structural break" in _last_error(rowless) and rowless.form() == O.OWED, "it was raised: nothing was handed over"
     assert rowless.store(GONE, N) == 5.0, "positive control: the row was merged before the stop"
     assert GONE in _mark(rowless)["keys"] and "unread" not in _mark(rowless)
     rowless.odd = {}
@@ -307,7 +307,7 @@ def test_an_owed_id_that_left_the_catalogue_is_named(bls, monkeypatch, capsys):
     monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC - {CORE})
     assert CPI in bls.turn()[1]
     said = [x for x in capsys.readouterr().out.splitlines() if "no longer in the catalogue" in x]
-    assert len(said) == 1 and CORE in said[0] and CPI not in said[0]
+    assert len(said) == 1 and said[0].rsplit(": ", 1)[1] == CORE, "CORE alone (its id begins with the id of CPI)"
 
 
 @pytest.mark.parametrize("odd", ["table:cax", "table:ca#", "table:CA", "group:ca"])
