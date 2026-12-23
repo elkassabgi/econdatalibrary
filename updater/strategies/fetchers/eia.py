@@ -48,7 +48,7 @@ is written, and the two are compared series by series (_differs): a revised, a n
 when the last date stays the same. The comparison is used only when the CSVs are known to follow the old file
 (CSV_DONE in the sidecar). In every other case - first pass with this code, a pass that died during the replacement, an
 old file that is not the stored one, a comparison that failed - all series of the dataset are reported, as before.
-jobs/ingest_eia.py run by hand replaces the files without this record: delete the sidecar after such a run.
+jobs/ingest_eia.py run by hand replaces files too, and calls replaced_by_hand first.
 """
 from __future__ import annotations
 import hashlib
@@ -164,6 +164,9 @@ def _ids_of(path, served, changed=None) -> tuple:
             hit.update(ids)
     for key in (changed or set()) - series.keys():
         hit.update(orchestrate._dot_table_ids(key, served))
+    if hit - newest.keys():
+        print(f"[eia] {os.path.basename(path)}: {len(hit - newest.keys()):,} catalogue ids have no row any more; their "
+              f"CSVs stay as they are", flush=True)
     return {i: newest[i] for i in hit if i in newest}, unserved
 
 
@@ -186,6 +189,30 @@ def _differs(old_path, new_path) -> set:
             "WHERE a.n IS DISTINCT FROM b.n OR a.h IS DISTINCT FROM b.h", [old_path, new_path]).fetchall()}
     finally:
         con.close()
+
+
+def _csvs_unknown(key, pending) -> None:
+    """Before the file of a dataset is replaced: from here on its CSVs are not known to follow its file. A pass that
+    dies in between leaves a file that a later comparison would call unchanged, so this is stored FIRST."""
+    pending.forget([key])
+    if pending.versions.get(CSV_DONE, {}).pop(key, None) is not None:
+        pending.save_versions()
+
+
+def replaced_by_hand(key) -> None:
+    """jobs/ingest_eia.py calls this before it writes a dataset: no CSV step follows such a run."""
+    out_dir = config.source_dir(SOURCE)
+    sidecar = _load(out_dir)
+    _csvs_unknown(key, CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar)).load())
+
+
+def _put_back(old_path, data_path) -> None:
+    """The new file could not be written: the store keeps the old one."""
+    try:
+        os.replace(old_path, data_path)
+    except OSError as e:
+        print(f"[eia] {os.path.basename(data_path)}: the old file could not be put back ({e!r}); it is in {old_path}",
+              flush=True)
 
 
 def _owed_before(key, pending, sidecar) -> "dict | None":
@@ -290,21 +317,19 @@ def update(unit, since) -> Result:
             continue
 
         zip_path = os.path.join(ig.RAW, safe + ".zip")
-        old_path, info = data_path + ".old", None            # info None: every series of the dataset is reported
+        old_path, aside, stats = data_path + ".old", False, None
+        info = None                                          # None: every series of the dataset is reported
         try:
             if not ig.download(url, zip_path):
                 tally.transient_unit(key)
                 continue
             owed = _owed_before(key, pending, sidecar)
-            if owed is not None and not _csv_pending.not_the_stored_file(data_path):
-                os.replace(data_path, old_path)
-            else:
+            if owed is not None and _csv_pending.not_the_stored_file(data_path):
                 owed = None
-            # From here to pending.save() the CSVs of this dataset are not known to follow its file. Written down FIRST:
-            # a pass that dies in between leaves a file that a later comparison would call unchanged.
-            pending.forget([key])
-            if sidecar.get(CSV_DONE, {}).pop(key, None) is not None:
-                _save(out_dir, sidecar)
+            _csvs_unknown(key, pending)
+            if os.path.exists(data_path):
+                os.replace(data_path, old_path)
+                aside = True
             stats = ig.write_dataset(key, zip_path)
             if owed is not None and os.path.exists(data_path):
                 info = _compared(key, old_path, data_path, owed)
@@ -312,7 +337,10 @@ def update(unit, since) -> Result:
             tally.transient_unit(key)
             continue
         finally:
-            for p in (zip_path, old_path):                   # never let a stale zip satisfy a later run
+            written = bool((stats or {}).get("n_obs"))
+            if aside and not written:
+                _put_back(old_path, data_path)
+            for p in (zip_path, old_path) if written else (zip_path,):     # no stale zip may satisfy a later run
                 try:
                     os.remove(p)
                 except OSError:
@@ -324,7 +352,7 @@ def update(unit, since) -> Result:
         # so a dataset would publish 119,105 rows and its CSVs would never be derived. That is
         # R174 arriving from a different direction, and the first smoke run hit it exactly.
         n_rows = int((stats or {}).get("n_obs") or 0)
-        if not n_rows and not os.path.exists(data_path):
+        if not n_rows:
             # Downloaded fine, wrote nothing — a real break. Stamp NOT recorded.
             tally.structural_unit(f"{key}: bulk zip parsed to 0 rows")
             continue

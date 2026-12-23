@@ -102,11 +102,12 @@ class _Eia(_Rig):
         self.mod, ig = eia, eia.ig
         self.mp.setattr(ig, "RAW", str(self.tmp / "raw"))
         self.mp.setattr(ig, "META", os.path.join(self.dir, "_meta"))
+        self.mp.setattr(ig, "OUT", self.dir)
         self.mp.setattr(ig, "fetch_manifest", lambda: {
             k: {"last_updated": s, "accessURL": k} for k, (s, _v) in self.published.items()})
         self.mp.setattr(ig, "download", lambda url, dest: self.down.append(url) or True)
 
-        def write_dataset(key, _zip):
+        def write_dataset(key, _zip, probe=False):
             stamp, series = self.published[key]
             series = series if isinstance(series, dict) else dict.fromkeys(series, float(stamp))
             rows = [(k, y, v) for k, vs in series.items()
@@ -115,7 +116,8 @@ class _Eia(_Rig):
                 self.write(self.path(key), rows)
             elif os.path.exists(self.path(key)):
                 os.remove(self.path(key))
-            return {"n_obs": len(rows)}
+            return {"n_obs": len(rows), "n_series": len(series), "n_categories": 0, "start": None, "end": None,
+                    "bad_date": 0, "bad_val": 0, "freqs": {}}
         self.mp.setattr(ig, "write_dataset", write_dataset)
         self.mp.setattr(orchestrate, "_catalogue_ro", self.catalogue)
         self.published = {"A": ("1", ["A.x", "A.y"]), "B": ("1", ["B.x"])}
@@ -300,12 +302,13 @@ def test_eia_a_large_dataset_with_few_changes_is_no_debt(eia, monkeypatch):
     assert eia.run() == ("ok", ["A"], ["eia:A.y"]) and eia.debts() == []
 
 
-def test_eia_a_removed_series_changes_the_table_that_held_it(eia):
+def test_eia_a_removed_series_changes_the_table_that_held_it(eia, capsys):
     """A.t loses a member; A.gone has no row left, so no CSV can be made for it. The date is the newest of the table."""
     _eia_settled(eia, {"A.t.1": 1, "A.t.2": [(2010, 1)], "A.gone": 1, "A.x": 1}, ["A.t", "A.gone", "A.x"])
     eia.published["A"] = ("2", {"A.t.1": 1, "A.x": 1})
     res = eia.mod.update(None, None)
     assert res.changed_keys == {"A.t": "2021-01-01"} and "catalogue id" not in (res.error or "")
+    assert "1 catalogue ids have no row any more" in capsys.readouterr().out
 
 
 def test_eia_the_date_of_a_table_is_that_of_its_newest_series(eia):
@@ -341,6 +344,44 @@ def test_eia_a_dataset_replaced_twice_reports_both_changes(eia):
     eia.published["A"] = ("3", {"A.x": 3, "A.y": 2, "A.z": 1})
     eia.dies()
     assert eia.run() == ("ok", [], ["eia:A.x", "eia:A.y"])
+
+
+@pytest.mark.parametrize("before", ["settled", "owed"])
+def test_eia_a_run_by_hand_is_not_the_base_of_a_comparison(eia, monkeypatch, before):
+    """jobs/ingest_eia.py replaces the file and makes no CSV. The value of A.x that it stored is never reported if the
+    next file is compared with it."""
+    _eia_settled(eia, {"A.x": 1, "A.y": 1, "A.z": 1})
+    if before == "owed":
+        eia.published["A"] = ("2", {"A.x": 1, "A.y": 2, "A.z": 1})
+        eia.dies()
+    eia.published["A"] = ("3", {"A.x": 3, "A.y": 2, "A.z": 1})
+    monkeypatch.setattr(sys, "argv", ["ingest_eia.py", "--only", "A"])
+    eia.mod.ig.main()
+    eia.published["A"] = ("4", eia.published["A"][1])
+    assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y", "eia:A.z"])
+
+
+@pytest.mark.parametrize("fault", ["breaks", "0 rows"])
+def test_eia_a_replacement_that_fails_leaves_the_old_file(eia, monkeypatch, fault):
+    _eia_settled(eia, {"A.x": 1, "A.y": 1})
+    with open(eia.path("A"), "rb") as f:
+        old = f.read()
+    eia.published["A"] = ("2", {})
+    with monkeypatch.context() as m:
+        if fault == "breaks":
+            def broken(key, _zip):
+                with open(eia.path(key), "wb") as f:
+                    f.write(b"half")
+                raise OSError("planted")
+            m.setattr(eia.mod.ig, "write_dataset", broken)
+            assert eia.run()[0] == "partial"
+        else:
+            with pytest.raises(DefinitiveError, match="0 rows"):
+                eia.mod.update(None, None)
+    with open(eia.path("A"), "rb") as f:
+        assert f.read() == old
+    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
+    assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y"])
 
 
 @pytest.mark.parametrize("fault", ["comparison", "old file"])
