@@ -1,6 +1,6 @@
 """The owed mark of a fetcher that reports only the keys its merge CHANGED (Result.changed_keys).
 
-WHY. A fetcher that reports every key on every pass repairs a lost CSV step by itself: the next pass reports the key
+WHY. A fetcher that reports every key on every pass repairs a lost CSV step by itself: a later pass reports the key
 again. A merge-measured report does not: the store already holds the new value, so the next merge finds no change and
 the key is never reported again (ledger R1882, R1892). So the changed keys need a durable home from the merge until
 the orchestrator has recorded the pass. That home is one JSON file beside the store, written THROUGH BLOB, because
@@ -80,7 +80,7 @@ class OwedMark:
             raise DefinitiveError(
                 f"{self.source}: owed mark {self.filename} is present but is not a mark; existing data kept. RECOVERY "
                 f'(operator): overwrite it through blob with {{"source": "{self.source}", "form": "owed", "keys": '
-                f'null}} - the next pass that merges then hands every stored key to the CSV step. An explicit {{}} '
+                f'null}} - a later pass that merges then hands every stored key to the CSV step. An explicit {{}} '
                 f"would drop the keys it owes.")
         return m
 
