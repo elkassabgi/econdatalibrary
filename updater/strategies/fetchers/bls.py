@@ -576,6 +576,14 @@ def _public_rows(tbl, public: set) -> dict:
     return dict(zip(zip(d["series_id"], (str(x) for x in d["obs_date"]), d["period"]), d["value"]))
 
 
+def _closed_debts() -> dict:
+    """{survey or public series: reason}: what a person closed on purpose (registry.yaml, bls, `csv_debt_closed`). Only
+    that, or a series that is taken out of the catalogue, may leave the CSV debt unpaid."""
+    from ... import registry                                             # noqa: PLC0415
+    entry = next((e for e in registry.load().get("sources", []) if e.get("source_id") == SOURCE), {})
+    return entry.get("csv_debt_closed") or {}
+
+
 def _changed_public(before: dict, new: dict) -> set:
     """The series with a row that is new or has another value (NaN equals NaN)."""
     def same(a, b):
@@ -652,6 +660,16 @@ def update(unit, since) -> Result:
     if left:                                  # its CSV has no public address any more, so nothing can pay it
         print(f"[{SOURCE}] WARNING: {len(left):,} owed id(s) are no longer in the catalogue and are not owed any "
               f"more: {', '.join(left[:50])}" + (f", +{len(left) - 50:,} more" if len(left) > 50 else ""), flush=True)
+    for what, reason in sorted((_closed_debts() if owed else {}).items()):
+        left = {k for k in owed if what in (k, _survey_of(k))}
+        if left:
+            print(f"[{SOURCE}] {what}: closed in the registry ({reason}) - {len(left):,} id(s) leave the CSV debt",
+                  flush=True)
+            owed -= left
+    # Owed ids whose survey WAS read and holds no row of them. There is nothing to make a CSV from, but a catalogued
+    # series without data is a fault that a person must see: they stay owed. They do not force a read of their survey;
+    # a row that arrives with a later file pays them.
+    rowless = {k for k in mark.unread if k in owed}
     public_last: dict[str, str] = {}   # {public series read in this pass: its newest date}
     unnamed = 0                        # series merged in this pass that have no catalogue row, so no CSV
 
@@ -669,6 +687,7 @@ def update(unit, since) -> Result:
         for sv in surveys:
             path = os.path.join(out_dir, f"{sv}.parquet")
             before = blob.row_count(path)
+            owed_here = {k for k in owed - rowless if _survey_of(k) == sv}
 
             # 1) cheap vintage gate (Last-Modified of the chosen tail file[s]).
             try:
@@ -683,13 +702,18 @@ def update(unit, since) -> Result:
                 # No Current cut and not a single-AllData survey -> no cheap tail
                 # exists; this survey can only be refreshed by the full rebuild path.
                 # That is a legitimate "nothing to do here", NOT a structural break.
-                tally.empty_unit()
+                # A CSV that it owes is made from the stored file, so the debt can be paid without a download.
+                if owed_here and os.path.exists(path):
+                    for k, d, _p in _public_rows(blob.read_table(
+                            path, columns=["series_id", "obs_date", "period", "value"]), owed_here):
+                        public_last[k] = max(d, public_last.get(k, d))
+                    rowless |= owed_here - public_last.keys()
+                (tally.revised_unit if owed_here & public_last.keys() else tally.empty_unit)(sv)
                 continue
 
             stored = vintages.get(sv)
             # A survey that holds an owed series is read again although BLS did not move it: the CSV step needs the
             # survey's file on this machine, and a pass that skips it can never pay the debt.
-            owed_here = {k for k in owed if _survey_of(k) == sv}
             if owed_here:
                 print(f"[{SOURCE}] {sv}: {len(owed_here)} public series owed by an earlier pass - read again",
                       flush=True)
@@ -813,12 +837,7 @@ def update(unit, since) -> Result:
                 mark.save(OWED if owed else None, owed)      # a failed save leaves "merging": every series is owed
                 for k, d, _p in (*stored_public, *new_public):      # an ended series is in the store, not in the tail
                     public_last[k] = max(d, public_last.get(k, d))
-                gone = sorted(k for k in owed_here if k not in public_last)
-                if gone:                      # nothing to make a CSV from; kept owed, it would force a read every pass
-                    print(f"[{SOURCE}] WARNING {sv}: catalogued but without a row in the store or at BLS, so no CSV "
-                          f"can be made: {gone}", flush=True)
-                    owed -= set(gone)
-                    mark.save(OWED if owed else None, owed)
+                rowless |= owed_here - public_last.keys()
             unnamed += len({s for s in tbl.column("series_id").unique().to_pylist()} - here)
 
             added = max(0, n - before)
@@ -871,8 +890,30 @@ def update(unit, since) -> Result:
           + (f" ({', '.join(res.changed_keys)})" if 0 < len(res.changed_keys) <= 20 else "")
           + f"; {len(owed) - len(res.changed_keys)} stay owed; {unnamed:,} other series read have no catalogue row, "
           f"so no CSV", flush=True)
-    if owed and len(res.changed_keys) == len(owed):
-        mark.hand_over(res, set(owed))
-    elif not owed and _owes:
+    # WHAT COULD NOT BE PAID STAYS OWED, apart from what this Result carries: otherwise one survey that is down makes
+    # every later pass derive all the others again. It is said on every pass until it is paid: "partial" is an
+    # ATTENTION status, and the note is the unit's last error.
+    rest = owed - res.changed_keys.keys()
+    failed = dict(x.split(": ", 1) for x in tally.transient_ids)
+    why = {}
+    for k in rest:
+        sv = _survey_of(k)
+        if k in rowless:
+            why[k] = "catalogued, but its survey holds no row of it"
+        else:
+            why[sv] = failed.get(sv) or ("no stored file" if sv not in surveys else
+                                         "nothing to download, and its stored file is not on this machine")
+    mark.note_unread(why)
+    if rest:
+        parts = [f"{p} since {u['since'][:10]} ({u['why']})" for p, u in sorted(mark.unread.items())]
+        print(f"[{SOURCE}] ATTENTION {len(rest):,} public CSV(s) stay OWED: " + "; ".join(parts), flush=True)
+        res.status = "partial"
+        res.error = (f"{len(rest):,} public CSV(s) stay OWED: " + "; ".join(parts[:6])
+                     + (f"; +{len(parts) - 6} more" if len(parts) > 6 else "") + (f"; {res.error}" if res.error else ""))
+    if res.changed_keys:
+        mark.hand_over(res, set(res.changed_keys), rest)
+    elif rest:
+        mark.save(OWED, rest)
+    elif _owes:
         mark.save(None)
     return res

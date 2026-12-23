@@ -15,6 +15,11 @@ FORMS (key `form`):
   "handed"   a Result carries the keys; its error starts with `token`. Settled only when a later pass finds the token
              in unit_state.last_error, which the orchestrator writes after its CSV step, without a note that says
              that the step was abandoned or crashed. Otherwise the same keys are handed over again.
+             `rest` (optional; None = every key): owed keys that this Result could NOT carry, because their part of the
+             store was not read. When the hand-over is settled, exactly these stay owed. Code older than 2026-12-23
+             does not know `rest` and drops it: before a return to such code, write the recovery mark (see load).
+  `unread` (optional, any form): {part of the source, or key: {"since": first pass that could not pay it, "why": reason}}.
+             For the reader; no debt is ever settled by it.
 Too much is handed over in doubt, never too little: a CSV derived again from the same store is identical.
 
 AN ABSENT MARK beside a store (the first pass of this code) is settled by evidence too. The code before it reported
@@ -55,6 +60,7 @@ def _lost(err) -> bool:
 class OwedMark:
     def __init__(self, out_dir: str, source: str, filename: str = "_owed_keys.json"):
         self.path, self.source, self.filename = os.path.join(out_dir, filename), source, filename
+        self.unread: dict = {}                                   # written into every form that owes something
 
     # ---- the file ------------------------------------------------------------------------------------------
     def load(self):
@@ -72,9 +78,13 @@ class OwedMark:
             m = None
         if m == {}:
             return m
-        keys = m.get("keys") if isinstance(m, dict) else 0
+
+        def names(v):
+            return v is None or (isinstance(v, list) and all(isinstance(k, str) for k in v))
         ok = (isinstance(m, dict) and m.get("source") == self.source and m.get("form") in (MERGING, OWED, HANDED)
-              and (keys is None or (isinstance(keys, list) and all(isinstance(k, str) for k in keys)))
+              and names(m.get("keys")) and names(m.get("rest", []))
+              and isinstance(m.get("unread", {}), dict)
+              and all(isinstance(u, dict) for u in m.get("unread", {}).values())
               and (m["form"] != HANDED or (isinstance(m.get("token"), str) and m["token"])))
         if not ok:
             raise DefinitiveError(
@@ -84,13 +94,16 @@ class OwedMark:
                 f"would drop the keys it owes.")
         return m
 
-    def save(self, form: "str | None", keys=ALL, token: "str | None" = None) -> bool:
-        if keys is not ALL and len(keys) > MAX_NAMED:
-            keys = ALL
-        m = {} if form is None else {"source": self.source, "form": form, "utc": _utc(),
-                                     "keys": None if keys is ALL else sorted(keys)}
+    def save(self, form: "str | None", keys=ALL, token: "str | None" = None, rest=()) -> bool:
+        def named(ks):
+            return None if ks is ALL or len(ks) > MAX_NAMED else sorted(ks)
+        m = {} if form is None else {"source": self.source, "form": form, "utc": _utc(), "keys": named(keys)}
         if token:
             m["token"] = token
+        if m and (rest is ALL or rest):
+            m["rest"] = named(rest)
+        if m and self.unread:
+            m["unread"] = self.unread
         return self.restore(m)
 
     def restore(self, m: dict) -> bool:
@@ -138,6 +151,8 @@ class OwedMark:
             return True, ALL, {"source": self.source, "form": OWED, "utc": _utc(), "keys": None}
         if not m:
             return False, set(), {}
+        self.unread = m.get("unread", {})
+        rest = m.get("rest", [])
         if m["form"] == HANDED:
             if row == "no state.db":
                 how = "not run under the orchestrator: the hand-over went to its caller"
@@ -147,16 +162,31 @@ class OwedMark:
                 how = None
             if how:
                 print(f"[{self.source}] owed mark settled ({how})", flush=True)
-                self.save(None)
-                return False, set(), {}
-        keys = ALL if m["form"] == MERGING or m.get("keys") is None else set(m["keys"])
+                if rest == []:
+                    self.save(None)
+                    return False, set(), {}
+                keys = ALL if rest is None else set(rest)
+                print(f"[{self.source}] {'every stored' if keys is ALL else f'{len(keys):,}'} key(s) could not be handed "
+                      f"over in that pass and stay owed", flush=True)
+                self.save(OWED, keys)          # a failed save leaves "handed": both parts are handed over again
+                m = {"source": self.source, "form": OWED, "utc": _utc(), "keys": rest}
+                if self.unread:
+                    m["unread"] = self.unread
+                return True, keys, m
+        keys = ALL if m["form"] == MERGING or m.get("keys") is None or rest is None else {*m["keys"], *rest}
         print(f"[{self.source}] owed mark '{m['form']}' of {m.get('utc')} is not settled - "
               f"{'every stored' if keys is ALL else f'{len(keys):,}'} key(s) handed over again", flush=True)
         return True, keys, m
 
-    def hand_over(self, res, keys):
-        """The mark's last form: `res` carries `keys`; the token goes at the START of its error."""
+    def note_unread(self, why: dict) -> None:
+        """{part of the source, or key: why its CSV could not be made in this pass}. A part that was noted before keeps its first
+        date; a part that is not named any more goes."""
+        self.unread = {p: {"since": self.unread.get(p, {}).get("since") or _utc(), "why": w} for p, w in why.items()}
+
+    def hand_over(self, res, keys, rest=()):
+        """The mark's last form: `res` carries `keys`; the token goes at the START of its error. `rest`: the keys that
+        stay owed because this pass could not read them."""
         token = f"hand-over {_utc()}-{secrets.token_hex(6)}"
-        self.save(HANDED, keys, token)                           # a failed save leaves "owed": handed over again
+        self.save(HANDED, keys, token, rest)                     # a failed save leaves "owed": handed over again
         res.error = f"{token}: {res.error or ''}"
         return res
