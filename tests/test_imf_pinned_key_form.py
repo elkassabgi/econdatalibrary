@@ -292,7 +292,7 @@ def test_the_hold_ends(faulty, monkeypatch, ends):
     elif ends == "new pin":
         monkeypatch.setattr(ing, "pin_signature", lambda sid: "other")
     else:
-        later = key_hold._now() + dt.timedelta(days=key_hold.HOLD_DAYS, minutes=1)
+        later = key_hold._now() + dt.timedelta(days=key_hold.hold_days(SOO, False), minutes=1)
         monkeypatch.setattr(key_hold, "_now", lambda: later)
     res = run()
     assert faulty["pulls"] == [1]
@@ -327,7 +327,9 @@ def after(monkeypatch, days):
 def test_a_merged_fault_is_said_again_with_its_first_date(faulty, monkeypatch):
     first = files(faulty)[1]["utc"]
     monkeypatch.setattr(M, "_flow_version", lambda flow: "12.0.0")
-    after(monkeypatch, 31)
+    after(monkeypatch, 80)
+    assert "seen 1x" in run().error and faulty["pulls"] == [], "a quarterly source is not asked before its time"
+    after(monkeypatch, 2)
     res = run()
     hold = files(faulty)[1]
     assert faulty["pulls"] == [1] and (hold["first"], hold["seen"]) == (first, 2) and hold["utc"] > first
@@ -347,15 +349,16 @@ def test_a_second_refusal_ends_the_requests(imf, monkeypatch):
     assert files(imf)[1]["until"] is None and files(imf)[1]["seen"] == 2
 
 
-def test_a_hold_is_not_longer_than_the_cadence():
+def test_a_merged_fault_makes_no_more_pulls_than_the_cadence():
     from updater import registry
     from updater.strategies.base import CADENCE_DAYS
     assert key_hold.hold_days("imf_eer_direct", False) == pytest.approx(6.3), "weekly"
+    assert key_hold.hold_days(SOO, False) == pytest.approx(81), "quarterly: no 30-day limit"
     cad = {e["source_id"]: e.get("cadence") for e in registry.load()["sources"]}
     with open(ing.KEY_DIMS_FILE, encoding="utf-8") as fh:
         for sid in json.load(fh):
             if not sid.startswith("_"):
-                assert key_hold.hold_days(sid, False) <= min(30, CADENCE_DAYS.get(cad.get(sid), 7)), sid
+                assert key_hold.hold_days(sid, False) == pytest.approx(0.9 * CADENCE_DAYS.get(cad.get(sid), 7)), sid
                 assert key_hold.hold_days(sid, True) == 30, sid
 
 
@@ -558,8 +561,11 @@ def test_fold_refuses(tmp_path, extra_rows, why):
         foldtool.fold(pq.read_table(tmp_path / "m.parquet"), PINS, RETIRED)
 
 
-def test_a_fold_after_a_pull_with_the_pin_is_refused(imf, tmp_path):
-    """The last date is the same, and only the value is newer: the key record is what says so."""
+@pytest.mark.parametrize("saved", [True, False])
+def test_a_fold_after_a_pull_with_the_pin_is_refused(imf, tmp_path, monkeypatch, saved):
+    """The last date is the same, and only the value is newer: the key record says so, or else the tag record."""
+    if not saved:
+        monkeypatch.setattr(M, "_carry_dims_sidecar", lambda stage, path: False)
     put(imf["path"], MIXED)
     side = imf["path"].parent / f"{SOO}.parquet.dims.json"
     side.write_text(json.dumps({"key_dims": RETIRED}))
@@ -567,7 +573,7 @@ def test_a_fold_after_a_pull_with_the_pin_is_refused(imf, tmp_path):
                      ser("ITA", obs=(("2024", "5"),)), ser("NEW", obs=(("2025", "8"),)))
     run()
     january = rows(imf["path"])
-    assert january[(ALB, 2024)] == 99.0 and json.loads(side.read_text())["key_dims"] == PINS
+    assert january[(ALB, 2024)] == 99.0 and json.loads(side.read_text())["key_dims"] == (PINS if saved else RETIRED)
     rep = tmp_path / "r.json"
     assert foldtool.main(["--source", SOO, "--report", str(rep)]) == 1
     assert "later pull" in json.loads(rep.read_text())["refused"] and rows(imf["path"]) == january
@@ -702,6 +708,29 @@ def test_apply_refuses_a_late_fold_also_with_the_report_of_the_refused_dry_run(s
         assert store.do("--apply", store.rep) == 1 and store.rows() == now and not store.backups()
 
 
+@pytest.mark.parametrize("trace,rc", [("tags", 1), ("merged hold", 1), ("refused hold", 0), ("damaged", 1)])
+def test_what_a_pull_with_the_pin_leaves_stops_the_fold(store, trace, rc):
+    from updater import blob
+    h = key_hold.KeyHold(os.path.dirname(store.p), SOO)
+    if trace == "tags":
+        assert h.save_tags({}), "an empty record is a record"
+    elif trace == "damaged":
+        blob.write_bytes_atomic(h.tags_path, b"[1")
+    else:
+        h.place("pin", "a fault", refused=trace.startswith("refused"))
+    assert store.do("--apply", store.rep) == rc, "also when it came after the review"
+    assert store.rows() == (store.before if rc else AFTER)
+    if rc:
+        assert store.do("--report", store.rep + "2") == rc
+
+
+def test_restore_takes_no_report_of_a_refused_dry_run(store):
+    h = key_hold.KeyHold(os.path.dirname(store.p), SOO)
+    h.save_tags({})
+    assert store.do("--report", store.rep) == 1
+    assert store.do("--restore", store.rep) == 1 and h.tags() == {}, "the trace of the later pull stays"
+
+
 def test_apply_refuses_when_only_the_key_record_moved(store):
     rewrite(store, MIXED, PINS)
     assert store.do("--apply", store.rep) == 1 and store.rows() == store.before
@@ -763,6 +792,7 @@ def test_restore_puts_the_exact_rows_and_the_key_record_back(store):
     assert store.do("--apply", store.rep) == 0
     assert store.do("--restore", store.rep) == 0
     assert store.rows() == store.before and store.side()["key_dims"] == RETIRED
+    assert key_hold.KeyHold(os.path.dirname(store.p), SOO).tags() is None
     assert store.do("--restore", store.rep) == 0, "again: nothing to do"
     assert store.do("--apply", store.rep) == 0 and store.rows() == AFTER
 
@@ -880,14 +910,16 @@ def test_the_cursor_tool_keeps_the_public_keys_only(tmp_path, monkeypatch):
         psc.keep_set("imf_gfsbs_direct")
 
 
-def test_the_cursor_tool_end_to_end(tmp_path, monkeypatch):
+@pytest.mark.parametrize("units", [1, 0, 2])
+def test_the_cursor_tool_end_to_end(tmp_path, monkeypatch, units):
     from core import catalog_path
     from tools import prune_series_cursors as psc
     from updater.state import StateStore
     db = str(tmp_path / "state.db")
     st = StateStore(path=db)
     st.put_series_cursors(SOO, {k: "2025-12-31" for k, _, _ in MIXED})
-    st.upsert_unit(SOO, "_all", status="partial", obs_count=10)
+    for u in ["_all", "other"][:units]:
+        st.upsert_unit(SOO, u, status="partial", obs_count=10)
     st.close()
     put(tmp_path / f"{SOO}.parquet", [(k, y, v) for (k, y), v in AFTER.items()])
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
@@ -896,8 +928,13 @@ def test_the_cursor_tool_end_to_end(tmp_path, monkeypatch):
     monkeypatch.setattr(psc, "runs_in_flight", lambda: [])
     monkeypatch.setattr(catalog_path, "write_session", lambda *a, **k: contextlib.nullcontext())
     monkeypatch.setattr(sys, "argv", ["prune_series_cursors.py", SOO, "--apply"])
-    assert psc.main() == 0
+    assert psc.main() == (0 if units == 1 else 2)
     st = StateStore(path=db)
+    if units != 1:
+        assert set(st.series_cursors(SOO)) == {k for k, _, _ in MIXED}, "refused before any write"
+        assert [u["obs_count"] for u in st.units_for_source(SOO)] == [10] * units
+        st.close()
+        return
     assert set(st.series_cursors(SOO)) == {O.format(c) for c in ("ALB", "ITA", "OLD")}
     assert [u["obs_count"] for u in st.units_for_source(SOO)] == [6], "/v1/last-updates shows the public rows"
     st.close()

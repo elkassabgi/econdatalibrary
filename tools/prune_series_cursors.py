@@ -220,6 +220,10 @@ def main() -> int:
     # /v1/last-updates shows unit_state.obs_count, and that number counts the copy until the source has a good pass
     rows = public_rows(a.source) if retired_form(a.source) else None
     if rows is not None:
+        units = len(store.units_for_source(a.source))
+        if units != 1:
+            print(f"\nREFUSING - {a.source} has {units} unit_state row(s), not one: the row number belongs to one unit.")
+            return 2
         print(f"  unit_state.obs_count will be {rows:,}: the public rows, without the copy")
 
     if not a.apply:

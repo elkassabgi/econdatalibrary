@@ -9,9 +9,10 @@ the CSV files.
 
 NOT AFTER A PULL WITH THE PIN. "The longer key is the newer pull" is true only until a pull writes the public keys again.
 After that the copy is the OLD one, and a fold would put October values over January values. So the tool refuses when
-the key record beside the store already names the pinned slots, when there is no record, or when a public key ends later
-than its copy. A few public keys can end later because the publisher withdrew their last period: read them, then give
-their exact number with --later-public.
+the key record beside the store already names the pinned slots, when there is no record, when a tag record or the hold of
+a merged pull is there (only a pull with the pin writes them, so they show a pull whose key record was not saved), or
+when a public key ends later than its copy. A few public keys can end later because the publisher withdrew their last
+period: read them, then give their exact number with --later-public.
 
 THE RULE IS THE MERGE'S OWN RULE. Where both forms hold a (series, date), the newer pull (the longer key) wins, as in
 each normal merge. A date that only the older pull holds stays. The replaced values are counted, and the old file is
@@ -200,7 +201,7 @@ def measure(source: str, tbl: pa.Table, pins: list, retired: list, temp: str | N
     return out, add, rep, changed
 
 
-def refuse_late(rep: dict, record: "str | None", accepted: int) -> None:
+def refuse_late(rep: dict, record: "str | None", accepted: int, path: str) -> None:
     """Refused unless the copy is newer than the public rows: else the fold would undo a later pull."""
     if rep["digest_in"] == rep["digest_out"]:
         return                                                         # folded already: there is nothing to put over
@@ -211,6 +212,19 @@ def refuse_late(rep: dict, record: "str | None", accepted: int) -> None:
     if dims != rep["retired"]:
         raise Refused(f"the key record beside the store names {dims}, not the retired slots. With the pinned slots there, a "
                       f"later pull wrote the public keys AFTER the copy: the fold would put old values over newer ones")
+    from updater.errors import DefinitiveError, TransientError         # noqa: PLC0415
+    from updater.strategies.fetchers._key_hold import KeyHold          # noqa: PLC0415
+    hold = KeyHold(os.path.dirname(path), rep["source"])
+    try:
+        tags, held = hold.tags(), hold.hold()
+    except (DefinitiveError, TransientError) as e:
+        raise Refused(f"cannot tell if a later pull ran: {e}") from e
+    if tags is not None:
+        raise Refused("a tag record is beside a store that is not folded: a later pull with the pinned slots wrote the "
+                      "public keys. This tool has no way from here: a person must design one")
+    if held and not held.get("refused"):
+        raise Refused("the hold of a MERGED pull is beside a store that is not folded: a later pull with the pinned slots "
+                      "wrote the public keys. This tool has no way from here: a person must design one")
     if rep["keys_public_later_than_copy"] != accepted:
         raise Refused(f"{rep['keys_public_later_than_copy']:,} public key(s) end later than their copy (accepted: "
                       f"{accepted:,}). If a later pull wrote them, the copy is old. If the publisher withdrew the last "
@@ -281,7 +295,7 @@ def apply(source: str, path: str, rv: dict, pins: list, retired: list, temp: str
     side = blob.read_bytes(path + ".dims.json")
     if side is None or side.decode("utf-8") != rv["sidecar_in"]:
         raise Refused("the key record is not the reviewed one")
-    refuse_late(rep, rv["sidecar_in"], rv.get("later_public_accepted") or 0)
+    refuse_late(rep, rv["sidecar_in"], rv.get("later_public_accepted") or 0, path)
     raw = _read_backup(rv)
     if raw is None:
         print("backup " + blob.backup_store_object(path, backup_key(rv)))
@@ -305,6 +319,9 @@ def apply(source: str, path: str, rv: dict, pins: list, retired: list, temp: str
 def restore(source: str, path: str, rv: dict) -> int:
     """Put the backup back. Only over the exact result of the fold: rows of a later pull are never thrown away."""
     from updater import blob                                           # noqa: PLC0415
+    from updater.strategies.fetchers._key_hold import KeyHold          # noqa: PLC0415
+    if rv.get("refused"):
+        raise Refused("the report is of a refused dry run: there was no fold to take back")
     have = digest(blob.read_table(path))
     if have not in (rv["digest_in"], rv["digest_out"]):
         raise Refused("the store holds neither the input nor the result of this fold: something wrote after it, and "
@@ -321,6 +338,8 @@ def restore(source: str, path: str, rv: dict) -> int:
             print("READ-BACK DIFFERS after the restore. Look before any other step.")
             return 2
     blob.write_bytes_atomic(path + ".dims.json", rv["sidecar_in"].encode("utf-8"))
+    # the tag record goes too: beside a store that is not folded it means "a later pull ran" (refuse_late)
+    blob.write_bytes_atomic(KeyHold(os.path.dirname(path), source).tags_path, b"{}")
     print(f"RESTORED: the store holds the rows from before the fold (sha256 {rv['digest_in'][:16]}). The CSV files "
           f"made after the fold must be made again.")
     return 0
@@ -420,7 +439,7 @@ def main(argv=None) -> int:
                    later_public_accepted=a.later_public)
         if not a.infile:
             try:
-                refuse_late(rep, rep["sidecar_in"], a.later_public)
+                refuse_late(rep, rep["sidecar_in"], a.later_public, path)
             except Refused as e:
                 _dump(a.report, {**rep, "refused": str(e)})            # the numbers stay readable; --apply asks again
                 raise

@@ -12,8 +12,8 @@ EVERY pass (strategies/base.Strategy.is_due), and each of them would pull the wh
 GFS_SOO). So a pass that finds such a fault writes a hold. While it stands, a pass says the fault again and sends no
 request. The hold ends when a person accepts it (tools/key_form_hold.py), when the pin changes, or when the fold tool
 has run. Without a person:
-  * the pull was MERGED (a changed tag, a key under another form): the hold lasts one cadence of the source, at most
-    HOLD_DAYS. A weekly source goes on at its normal pace; a quarterly or annual one pulls each HOLD_DAYS;
+  * the pull was MERGED (a changed tag, a key under another form): the hold lasts 0.9 of the cadence of the
+    source, so the fault never makes more requests to IMF than the normal rhythm;
   * the pull was REFUSED (nothing merged): HOLD_DAYS, then ONE more pull, and after a second refusal no pull at all.
 The first date stays over every renewal. The error of each pass starts with the note below, updater/health.py reads it
 back (key_form_hold_of), holds the source at ATTENTION and gives it its own line in the gate output and in the mail,
@@ -34,7 +34,7 @@ from ..base import CADENCE_DAYS
 from ._owed_mark import LOST_NOTES
 
 HOLD, TAGS = "_key_form_hold.json", "_key_tags.json"
-HOLD_DAYS = 30                 # CHOSEN: the longest hold, whatever the cadence
+HOLD_DAYS = 30                 # CHOSEN: how long a refused pull waits for its one more try
 
 
 def _now() -> dt.datetime:
@@ -46,7 +46,7 @@ def hold_days(source: str, refused: bool) -> float:
     if refused:
         return HOLD_DAYS
     cad = next((e.get("cadence") for e in registry.load().get("sources", []) if e["source_id"] == source), None)
-    return min(HOLD_DAYS, CADENCE_DAYS.get(cad, 7) * 0.9)
+    return CADENCE_DAYS.get(cad, 7) * 0.9
 
 
 class KeyHold:
@@ -85,7 +85,7 @@ class KeyHold:
     def tags(self) -> "dict | None":
         """{present key: [tag, ...]} of the last accepted pull; None when no pull was recorded."""
         m = self._load(self.tags_path)
-        return None if m is None else dict(m.get("tags") or {})
+        return dict(m.get("tags") or {}) if m else None                     # {} = no record (restore of a fold)
 
     def save_tags(self, tags: dict) -> bool:
         return self._save(self.tags_path, {"source": self.source, "utc": _now().isoformat(timespec="seconds"),
