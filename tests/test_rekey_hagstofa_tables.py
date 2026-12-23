@@ -436,7 +436,7 @@ def test_history_floor_refuses_unless_named(world):
 def test_no_labels_entry_and_changed_keys_refuses_no_fallback(world):
     world.plant(labels=labels_doc(entry=False))
     rc, out, r = world.dry()
-    assert rc == T.REFUSED and "no fallback is reviewed (K6)" in out, out
+    assert rc == T.REFUSED and "no label match is possible (K6)" in out, out
     assert r["groups"]["old_only"] == 6 and r["identity"] == "LOST"
 
 
