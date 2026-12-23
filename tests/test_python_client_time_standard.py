@@ -6,6 +6,8 @@ held to the same file by clients/r/econdatalibrary/tests/time_standard.R. The te
 memory of the downloaded id, and for the equality of the two rule tables.
 """
 import datetime as dt
+import importlib.util
+import json
 import os
 import re
 import sys
@@ -20,7 +22,8 @@ sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 import econdl  # noqa: E402
 from econdl import TimeRule, TimeStandardError, join_periods, time_standard  # noqa: E402
 from econdl import _timerules as rules_py  # noqa: E402
-from econdl._timestd import TIME_COLUMNS  # noqa: E402
+from econdl import _wrongdates  # noqa: E402
+from econdl._timestd import TIME_COLUMNS, date_rules, merge_tags, tag_rows  # noqa: E402
 
 D = dt.date
 NOW = D(2026, 12, 23)
@@ -56,7 +59,7 @@ def steps(first, n, unit):
 
 
 START_A = ("ilostat:X_A:DEU", "ilostat")            # stored on 1 January
-END_A = ("freq=A:geo=DE", "eurostat")               # stored on 31 December
+END_A = ("EXR.A.USD", "ecb")                         # stored on 31 December
 
 
 # ---- the shared cases -----------------------------------------------------------------------------------
@@ -118,10 +121,10 @@ def test_a_year_stored_on_1_january_joins_the_same_year_stored_on_31_december():
         warnings.simplefilter("error")
         j = join_periods(pd.concat([a, b], ignore_index=True), as_of=NOW)
     assert list(j.columns) == ["period_start", "period_end", "frequency", "future", "not_ended", "ilostat:X_A:DEU",
-                               "eurostat:freq=A:geo=DE"]
+                               "ecb:EXR.A.USD"]
     assert list(j["period_end"]) == years(2018, 2021) and list(j["period_start"]) == years(2018, 2021, 1, 1)
     row = j[j["period_end"] == D(2019, 12, 31)].iloc[0]
-    assert (row["ilostat:X_A:DEU"], row["eurostat:freq=A:geo=DE"]) == (1.0, 0.0)
+    assert (row["ilostat:X_A:DEU"], row["ecb:EXR.A.USD"]) == (1.0, 0.0)
     assert j.iloc[:, 5:].notna().all(axis=1).sum() == 2
 
 
@@ -164,9 +167,10 @@ def test_a_series_of_another_frequency_is_left_out_with_its_name():
 
 
 def test_one_inner_key_in_two_sources_is_two_series():
-    two = pd.concat([frame("A.1", years(2010, 2012), "unctad_gdptotal"), frame("A.1", years(2013, 2015), "unctad_gni")])
+    two = pd.concat([frame("A.1", years(2010, 2012), "unctad_merchantfleet"),
+                     frame("A.1", years(2013, 2015), "unctad_biotrademerch")])
     j = join_periods(two, as_of=NOW)
-    assert list(j.columns[5:]) == ["unctad_gdptotal:A.1", "unctad_gni:A.1"]
+    assert list(j.columns[5:]) == ["unctad_merchantfleet:A.1", "unctad_biotrademerch:A.1"]
     assert j.iloc[:, 5:].notna().sum().tolist() == [3, 3]
 
 
@@ -188,7 +192,7 @@ def test_two_values_for_one_period():
 
 
 def test_projections_and_a_period_that_has_not_ended_are_marked():
-    j = join_periods(frame("WORLD:G001.A.X", years(2025, 2028), "imf_world_direct"), as_of=NOW)
+    j = join_periods(frame("EXR.A.USD", years(2025, 2028), "ecb"), as_of=NOW)
     assert list(j["future"]) == [False, False, True, True] and list(j["not_ended"]) == [False, True, True, True]
 
 
@@ -256,9 +260,47 @@ def test_the_client_remembers_the_table_you_asked_for(monkeypatch):
     parts, done = [], []
     _bundle._acquire_via_http("http://localhost", ["cbs_nl:00000ned", "cbs_nl:85071NED"], {}, {}, parts, done)
     both = _bundle.merge_tags(pd.concat(parts, ignore_index=True), parts)
-    assert one(time_standard(both), "time_reason").startswith("no_valid_period_known_wrong_date")
+    # One row id in a right and in a wrong table of one bundle: nobody can say which one a row is from.
+    assert one(time_standard(both), "time_reason") == "no_valid_period_table_not_certain"
     # A plain concat loses the tables. Then no date is accepted, and nothing is mixed up.
     assert one(time_standard(pd.concat([good, bad])), "time_reason") == "no_valid_period_table_not_named"
+
+
+@quiet
+def test_a_repaired_table_is_accepted_when_the_download_says_so(monkeypatch, tmp_path):
+    """The client keeps its old list. The header says by which date rule the file was made, so no new client is needed."""
+    from econdl import _bundle
+    from econdl._http import HttpClient
+    body = b"series_id,obs_date,value\n" + b"".join(b"G=1:c,%d-12-31,1.5\n" % y for y in range(2000, 2009))
+    head = {"content-length": str(len(body))}
+    monkeypatch.setattr(HttpClient, "_get_full", lambda self, path, params=None: (200, body, "text/csv", dict(head)))
+    client = HttpClient("http://localhost")
+    for rule, fine in (("", False), ("2026-12-23", False), ("junk", False), ("2026-12-23b", True), ("2027-01-05", True)):
+        head["x-econdl-date-rule"] = rule
+        t = time_standard(client.fetch_series_csv("cbs_nl:85071NED"))
+        assert (one(t, "time_reason") == "") is fine, rule
+    # pull() reads the rule back from the bundle. A bundle that was made before the repair stays refused.
+    part = client.fetch_series_csv("cbs_nl:85071NED")
+    assert date_rules(part) == {"cbs_nl:85071NED": "2027-01-05"}
+    _bundle.pq.write_table(_bundle._tidy_to_native_table(part), tmp_path / "cbs_nl.parquet")
+    for rules, reason in ((date_rules(part), ""), (None, "no_valid_period_known_wrong_date (list of 2026-12-23b)")):
+        res = {"name": "cbs_nl", "path": "cbs_nl.parquet", "econdl:key_col": "series_id",
+               "econdl:series_ids": ["cbs_nl:85071NED"], **({"econdl:date_rules": rules} if rules else {})}
+        (tmp_path / "datapackage.json").write_text(json.dumps({"resources": [res]}), encoding="utf-8")
+        assert one(time_standard(econdl.pull(str(tmp_path / "datapackage.json"))), "time_reason") == reason
+
+
+@quiet
+def test_one_row_id_in_two_tables_of_different_kind_is_not_certain():
+    def reason(ids, sid, source, dates):
+        return one(time_standard(tag_rows(frame(sid, dates, source), ids)), "time_reason")
+    ends, starts = years(2015, 2020), years(2015, 2020, 1, 1)
+    assert reason(["eurostat:nama_10_gdp"], "freq=A:geo=DE", "eurostat", ends) == ""
+    two = ["eurostat:nama_10_gdp", "eurostat:educ_uoe_enra02"]
+    assert reason(two, "freq=A:geo=DE", "eurostat", ends) == "table_not_certain"
+    assert reason(["ilostat:X_A", "ilostat:X_Q"], "ilostat:X:DEU", "ilostat", starts) == "table_not_certain"
+    assert reason(["cbs_nl:85071NED", "cbs_nl:00000ned"], "G=1:c", "cbs_nl", ends) == "no_valid_period_table_not_certain"
+    assert reason(["cbs_nl:85071NED", "cbs_nl:85094NED"], "G=1:c", "cbs_nl", ends).startswith("no_valid_period_known_wrong")
 
 
 def test_nothing_changes_for_a_caller_who_does_not_ask():
@@ -275,9 +317,26 @@ def test_the_rule_table_is_consistent():
     # Only these known loaders have no stated frequency. Their periods stay "inferred".
     shared = {s for s, f in rules_py.DECLARED.items() if f == rules_py.SHARED_YEAR_END}
     assert set(rules_py.DECLARED) - frequency - shared == {"oecd", "insee_bdm", "bls"}
-    count = {s: len(t) for s, t in rules_py.WRONG_DATES.items()}
-    assert count == {"cbs_nl": 175 + 4, "hagstofa": 1, "scb": 5}
-    assert rules_py.WRONG_DATES["cbs_nl"]["81574NED"] == "all"
+    imf = {s for s in rules_py.DECLARED if s.startswith("imf_") and s.endswith("_direct")}
+    assert rules_py.CALENDAR_YEARS < imf and imf - rules_py.CALENDAR_YEARS <= set(rules_py.OTHER_YEARS)
+    assert set(rules_py.OTHER_YEARS) | rules_py.PERIOD_NOT_STATED <= set(rules_py.DECLARED)
+    assert not rules_py.PERIOD_NOT_STATED & frequency
+
+
+def test_the_clients_read_the_list_of_wrong_tables_and_no_copy_of_it():
+    """One list, two readers. When this fails: python tools/gen_client_wrong_dates.py, and release the clients."""
+    spec = importlib.util.spec_from_file_location("gen", os.path.join(ROOT, "tools", "gen_client_wrong_dates.py"))
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    for path, text in gen.render().items():
+        with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
+            assert fh.read() == text, f"{path} is not what the lists give"
+    rule, lists = gen.read_lists()
+    assert _wrongdates.DATE_RULE == rule
+    assert _wrongdates.WRONG_DATES == {s: frozenset(t) for s, t in lists.items()}
+    # Control: the lists are read, not only compared with themselves.
+    assert {"82291NED", "37763", "70895ned", "CDIENST1"} <= _wrongdates.WRONG_DATES["cbs_nl"]
+    assert _wrongdates.WRONG_DATES["hagstofa"] == {"MAN02007.px"} and "Adopterade" in _wrongdates.WRONG_DATES["scb"]
 
 
 def _strings(text):
@@ -294,13 +353,6 @@ def test_the_r_client_has_the_same_rule_table():
     family = {s: fam for fam, names in re.findall(r'(\w+) = "([^"]*)"', block(".EDL_FAMILY")) for s in names.split()}
     assert family == rules_py.DECLARED
 
-    wrong = {}
-    for source, body in re.findall(r"(\w+) = list\((all = .*?)\)(?:,|\Z)", block(".EDL_WRONG"), re.S):
-        for rows, names in re.findall(r'`?([\w-]+)`? = "([^"]*)"', body):
-            wrong.setdefault(source, {}).update(dict.fromkeys(names.split(), rows))
-    assert wrong == rules_py.WRONG_DATES
-    assert f'.EDL_WRONG_AS_OF <- "{rules_py.WRONG_DATES_AS_OF}"' in r
-
     keys = {k: frozenset(v.split()) for k, v in re.findall(r'(\w+) = "([^"]*)"', block(".EDL_KEY"))}
     assert keys == {"year": rules_py.KEY_YEAR, "month": rules_py.KEY_MONTH, "quarter": rules_py.KEY_QUARTER}
 
@@ -308,10 +360,19 @@ def test_the_r_client_has_the_same_rule_table():
     rest = {s: "2" for s, f in family.items() if re.fullmatch("imf_.*_direct", s) and f == "end" and s not in place}
     assert {**place, **rest} == {s: str(v) for s, v in rules_py.KEY_FREQUENCY.items()}
 
-    freq = {s: "annual" for s in family if re.match("(unctad|fao|unesco)_", s)}
+    freq = {s: "annual" for s in family if re.match("(unctad|fao|unesco)_", s) and s not in rules_py.PERIOD_NOT_STATED}
     for names, word in re.findall(r'\.EDL_SOURCE_FREQUENCY\[(.*?)\] <-\s+"([\w-]+)"', r, re.S):
         freq.update(dict.fromkeys(re.findall(r'"(\w+)"', names), word))
     assert freq == rules_py.SOURCE_FREQUENCY
-    assert {".EDL_ID_FREQUENCY": rules_py.ID_FREQUENCY, ".EDL_FINANCIAL_YEARS": rules_py.FINANCIAL_YEARS} == {
-        n: frozenset([re.search(rf'\{n} <- "(\w+)"', r).group(1)])
-        for n in (".EDL_ID_FREQUENCY", ".EDL_FINANCIAL_YEARS")}
+    assert rules_py.ID_FREQUENCY == {re.search(r'\.EDL_ID_FREQUENCY <- "(\w+)"', r).group(1)}
+
+    def names(name):
+        return re.findall(r'"(\w+)"', block(name, ")\n"))
+    assert frozenset(names(".EDL_CALENDAR_YEARS")) == rules_py.CALENDAR_YEARS
+    assert frozenset(names(".EDL_PERIOD_NOT_STATED")) == rules_py.PERIOD_NOT_STATED
+    other = dict(re.findall(r'(\w+) = "(\w+)"', block(".EDL_OTHER_YEARS", ")\n")))
+    other.update({s: "financial" for s in family if re.fullmatch("imf_.*_direct", s) and s not in rules_py.CALENDAR_YEARS})
+    assert other == rules_py.OTHER_YEARS
+    tables = dict(re.findall(r'(\w+) = "([^"]*)"', block(".EDL_OTHER_YEAR_TABLES", "))\n")))
+    assert tables == rules_py.OTHER_YEAR_TABLES["eurostat"]
+    assert dict(re.findall(r'(\w+) = "([^"]*)"', block(".EDL_TWELVE_MONTH_TABLES", ")\n"))) == rules_py.TWELVE_MONTH_TABLES

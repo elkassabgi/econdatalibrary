@@ -40,7 +40,7 @@
 # The rows of ilostat do not state it, but the id of the indicator does: CPI_NCYR_COI_RT_M.
 .EDL_ID_FREQUENCY <- "ilostat"
 # The whole data set has one frequency.
-.edl_rest <- grep("^(unctad|fao|unesco)_", unlist(.EDL_FAMILY), value = TRUE)
+.edl_rest <- setdiff(grep("^(unctad|fao|unesco)_", unlist(.EDL_FAMILY), value = TRUE), c("fao_et", "fao_pp"))
 .EDL_SOURCE_FREQUENCY <- stats::setNames(rep("annual", length(.edl_rest)), .edl_rest)
 .EDL_SOURCE_FREQUENCY[c("unctad_lsci", "unctad_plsci", "unctad_merchvolumequarterly", "unctad_totandcomservicesquarterly",
                         "unctad_tradepriceindicesq")] <- "quarterly"
@@ -48,33 +48,21 @@
   "monthly"
 .EDL_SOURCE_FREQUENCY["unctad_portcallss"] <- "half-yearly"
 rm(.edl_rest)
-# The publisher's year can be a financial year (July to June), and the label does not say which.
-.EDL_FINANCIAL_YEARS <- "abs"
+# The publisher's year can be another year than January to December, and neither the key nor the label says which. The
+# reasons for each source stand in _timerules.py (OTHER_YEARS and the tables below it); a test compares the two.
+.EDL_CALENDAR_YEARS <- c("imf_cpi_direct", "imf_er_direct", "imf_eer_direct")
+.EDL_OTHER_YEARS <- c(abs = "financial", unctad_gdptotal = "financial", unctad_gdpcomponent = "financial",
+  unctad_gni = "financial", istat = "school", unesco_natmon = "school", unesco_sdg = "school", fao_qa = "farm",
+  fao_qcl = "farm", fao_ql = "farm")
+.EDL_OTHER_YEARS[setdiff(grep("^imf_.*_direct$", .EDL_FAMILY$end, value = TRUE), .EDL_CALENDAR_YEARS)] <- "financial"
+.EDL_OTHER_YEAR_TABLES <- list(eurostat = c(
+  school = "educ_|^hrst_fl_te|^hlth_rs_grd|^tps00217$",
+  farm = "^apro_c|^org_crop|^tag00(027|094|103|120)$"))
+# Monthly rows whose value covers the twelve months that end there: the month is not the period.
+.EDL_TWELVE_MONTH_TABLES <- c(eurostat = "^prc_hicp_mv12")
+# The row does not state the period.
+.EDL_PERIOD_NOT_STATED <- c("fao_et", "fao_pp")
 
-# Tables whose stored date is known to be wrong (WRONG_DATES in _timerules.py; a test compares the two). The list is as
-# old as this date.
-.EDL_WRONG_AS_OF <- "2026-12-23"
-.EDL_WRONG <- list(
-  cbs_nl = list(all = "
-    03722GLD 07223ENG 37129 37169ewl 37237 37282 37333 37436 37450 37763 60046eng 60046ned 60047ned 70017
-    70017eng 70772ned 70844ned 71020ned 71038ned 71040ned 71041ned 71051ned 71206ned 71244NED 71421ned
-    71489ned 71772ned 71775ned 71885ned 80004ned 80006eng 80029ned 80066eng 80066ned 80190ned 80232ned
-    80339ned 80352ned 80396ned 80447eng 80447ned 81010eng 81010ned 81260ned 81261ned 81262ned 81263ned
-    81298ned 81482ned 81560NED 81569NED 81571NED 81574NED 81976NED 82306NED 82307NED 82810NED 82811NED
-    82926NED 82927NED 82928NED 82967NED 82968NED 82969NED 83002NED 83028NED 83216NED 83217NED 83218NED
-    83282NED 83285NED 83286NED 83305NED 83926ENG 83926NED 84137NED 84140NED 84317NED 84318NED 84319NED
-    84553NED 84754NED 85005NED 85011NED 85071NED 85094NED 85095NED 85102NED 85427ENG 85427NED 85428ENG
-    85428NED 85429ENG 85429NED 85430NED 85431NED 85432NED 85433NED 85519NED 85534NED 85566NED 85680ENG
-    85680NED 85681ENG 85681NED 85682ENG 85682NED 85683ENG 85683NED", `07-31` = "
-    37117 37137emi 37448 37456 37456eng 37488 37488eng 60009 60010 60020 70045 70087ned 70140eng 70140ned
-    70254NED 70699eng 70699ned 70703ned 70742ned 70840ned 70895ENG 70895ned 7110_96 71291ned 71292ned
-    71293ned 71294ned 71300ned 71303ned 71304ned 71309ned 71311eng 71311ned 71313eng 71313ned 71469ned
-    71470ned 71540ned 71813ned 71882eng 71882ned 71988ned 7219WEER 7258BAAN 7313MTSR 7331 80068ned 80182ned
-    80370eng 80453ned 81135eng 81135ned 81431ENG 81431ned 81432ENG 81432ned 81433ENG 81433ned 81434ENG
-    81434ned 81462ENG 81462ned 81463ENG 81463ned 81464ENG 81464ned 81565NED 83075NED 83136NED CDIENST1"),
-  hagstofa = list(all = "MAN02007.px"),
-  scb = list(all = "MotFlyktLanBAS MotFlyktAldBAS MotFlyktUtbBAS Adopterade AdopteradeCKM")
-)
 .EDL_KEY <- list(
   year = "tid time aika year ar \u00e5r \u00e1r aar aasta vuosi leto jahr gads gadi gadu ann\u00e9e a\u00f1o jaar
     perioden periods tidsperiod tijd",
@@ -88,22 +76,48 @@ rm(.edl_rest)
 .edl_lower <- function(x) chartr("ABCDEFGHIJKLMNOPQRSTUVWXYZ\u00c5\u00c1\u00c9\u00d1\u00d0\u00da\u00d3\u00cd\u00c4\u010c\u0112",
                                  "abcdefghijklmnopqrstuvwxyz\u00e5\u00e1\u00e9\u00f1\u00f0\u00fa\u00f3\u00ed\u00e4\u010d\u0113",
                                  enc2utf8(x))
-# list(source = c(table in lower case = rows)), and all of them in one vector
-.EDL_WRONG <- lapply(.EDL_WRONG, function(w) unlist(unname(lapply(names(w), function(rows) {
-  t <- strsplit(trimws(w[[rows]]), "[[:space:]]+")[[1]]
-  stats::setNames(rep(rows, length(t)), .edl_lower(t))
-}))))
+# The tables whose stored date is known to be wrong (known_wrong_dates.R): in lower case, and all of them in one vector
+.EDL_WRONG <- lapply(.EDL_WRONG, function(x) .edl_lower(strsplit(trimws(x), "[[:space:]]+")[[1]]))
 .EDL_WRONG_ANY <- unlist(unname(.EDL_WRONG))
 .edl_strip <- function(sid, source) if (startsWith(sid, paste0(source, ":"))) substring(sid, nchar(source) + 2) else sid
 .edl_cut <- function(x, at) strsplit(x, at, perl = TRUE)[[1]]
 
-# "all", "07-31", "table?" (the table is not named, so no date is safe) or "".
+# "cbs_nl:37450@2026-12-23b": the download said by which date rule its file was made.
+.EDL_WITH_RULE <- "^(cbs_nl:.+)@([0-9]{4}-[0-9]{2}-[0-9]{2}[a-z]?)$"
+.edl_bare <- function(cid) sub(.EDL_WITH_RULE, "\\1", cid)
+# Was the file made by the date rule that repairs the list, or a later one? Compared byte by byte, in every locale.
+.edl_repaired <- function(cid) {
+  if (!grepl(.EDL_WITH_RULE, cid)) return(FALSE)
+  sort(c(.EDL_DATE_RULE, sub(.EDL_WITH_RULE, "\\2", cid)), method = "radix")[1] == .EDL_DATE_RULE
+}
+
+# "all", "table?" (the table is not named, so no date is safe) or "". A table of the list is right when its file was made
+# by the date rule that repairs it.
 .edl_known_wrong <- function(source, sid, cid) {
   names <- if (nzchar(source)) .EDL_WRONG[[source]] else .EDL_WRONG_ANY
-  found <- names[intersect(names(names), .edl_cut(.edl_lower(paste0(sid, ":", cid)), ":"))]
-  if (length(found)) return(if ("all" %in% found) "all" else "07-31")
+  pieces <- .edl_cut(.edl_lower(paste0(sid, ":", sub("@.*$", "", cid))), ":")
+  if (!.edl_repaired(cid) && any(pieces %in% names)) return("all")
   if (source == "cbs_nl" && !nzchar(cid) && !grepl("^[0-9]{4,5}[A-Za-z]*(:|$)", .edl_strip(sid, source)))
     return("table?")
+  ""
+}
+
+# eurostat:educ_uoe_enra02 -> educ_uoe_enra02; "" when the id names no table.
+.edl_table_name <- function(source, sid, cid) {
+  x <- if (nzchar(cid)) cid else sid
+  if (!startsWith(x, paste0(source, ":"))) return("")
+  x <- .edl_lower(sub(":.*$", "", .edl_strip(x, source)))
+  if (grepl("=", x, fixed = TRUE)) "" else x
+}
+
+# Why an annual row of this series is not surely January to December, or "".
+.edl_other_year <- function(source, sid, cid) {
+  if (source %in% names(.EDL_OTHER_YEARS)) return(paste0("year_can_be_a_", .EDL_OTHER_YEARS[[source]], "_year"))
+  kinds <- .EDL_OTHER_YEAR_TABLES[[source]]
+  if (is.null(kinds)) return("")
+  table <- .edl_table_name(source, sid, cid)
+  if (!nzchar(table)) return("table_not_named_year_can_be_another_year")
+  for (k in names(kinds)) if (grepl(kinds[[k]], table)) return(paste0("year_can_be_a_", k, "_year"))
   ""
 }
 
@@ -365,13 +379,15 @@ edl_time_standard <- function(df, rules = list(), frequencies = character(0), as
   first <- last <- rep(as.Date(NA), n)
   freq <- stamp <- basis <- rep(NA_character_, n)
   reason[!is.na(day) & as.POSIXlt(day)$year + 1900 >= 2200] <- "not_a_real_year"
-  wrong_text <- paste0("no_valid_period_known_wrong_date (list of ", .EDL_WRONG_AS_OF, ")")
+  wrong_text <- paste0("no_valid_period_known_wrong_date (list of ", .EDL_DATE_RULE, ")")
   for (at in split(seq_len(n), factor(ids$name, unique(ids$name)))) {
     s <- ids$id[at[1]]; src <- ids$source[at[1]]; cid <- ids$cid[at[1]]; name <- ids$name[at[1]]
     at <- at[!nzchar(reason[at])]
     if (!length(at)) next
     # A stored date that is known to be wrong is not a period. This comes before every rule.
     wrong <- .edl_known_wrong(src, s, cid)
+    cid <- .edl_bare(cid)
+    other_year <- if (nzchar(src)) .edl_other_year(src, s, cid) else ""
     axes <- .edl_key_axes(s)
     key <- paste0(":", s)
     why <- rep("", length(at))
@@ -380,8 +396,10 @@ edl_time_standard <- function(df, rules = list(), frequencies = character(0), as
     if (grepl("|SPAN=", key, fixed = TRUE) || grepl(":period_span=", key, fixed = TRUE))
       why[] <- "no_valid_period_several_years_or_part_of_a_year"
     if (grepl(":period_undated=", key, fixed = TRUE)) why[] <- "no_valid_period_publisher_gives_no_date"
+    if (src %in% names(.EDL_TWELVE_MONTH_TABLES) && grepl(.EDL_TWELVE_MONTH_TABLES[[src]], .edl_table_name(src, s, cid)))
+      why[] <- "no_valid_period_value_covers_twelve_months"
+    if (src %in% .EDL_PERIOD_NOT_STATED) why[] <- "no_valid_period_row_does_not_state_the_period"
     if (wrong == "table?") why[] <- "no_valid_period_table_not_named"
-    if (wrong == "07-31") why[format(day[at], "%m-%d") == "07-31"] <- wrong_text
     if (wrong == "all") why[] <- wrong_text
     reason[at] <- why
     at <- at[!nzchar(why)]
@@ -407,10 +425,13 @@ edl_time_standard <- function(df, rules = list(), frequencies = character(0), as
           cl <- .edl_none(k, "stated_rule_gives_periods_that_overlap")
       }
     } else if (k != length(at)) cl <- .edl_none(k, "same_date_more_than_once")
-    else if (stated == "annual" && src %in% .EDL_FINANCIAL_YEARS) cl <- .edl_none(k, "year_can_be_a_financial_year")
+    else if (nzchar(other_year) && "annual" %in% c(stated, known)) cl <- .edl_none(k, other_year)
     else if (nzchar(stated)) cl <- .edl_check(d, .edl_family(src), stated, "declared")
     else if (nzchar(known)) cl <- .edl_check(d, .edl_family(src), known, "user")
-    else cl <- .edl_infer(d, .edl_family(src))
+    else {
+      cl <- .edl_infer(d, .edl_family(src))
+      if (nzchar(other_year) && any(cl$frequency %in% "annual")) cl <- .edl_none(k, other_year)
+    }
     longer <- switch(axes$part, month = c("quarterly", "half-yearly", "annual"), quarter = c("half-yearly", "annual"),
                      character(0))
     p <- cl$frequency %in% longer

@@ -66,6 +66,13 @@ wide = econdl.join_periods(df)                # one row per period, one column p
   - `inferred`: the frequency was read from the gaps between the dates. It can be wrong. For example, a quarterly
     series with first quarters only looks annual. The client warns, and `join_periods` refuses these periods unless
     you pass `basis=("declared", "user", "inferred")`.
+- `declared` is about the frequency and about the place of the date. It does not prove that the publisher's year runs from
+  January to December. Where the client knows that some series of a source have a financial, a school or a farm year, a
+  yearly row gets no period and the reason `year_can_be_a_financial_year`, `..._school_year` or `..._farm_year`. These are:
+  Australia (`abs`), the yearly rows of the direct IMF sources except prices and exchange rates, GDP and GNI of UNCTAD,
+  UNESCO, `istat`, the education and crop tables of `eurostat`, and the livestock tables of FAO. When you know that the
+  year is a calendar year, say it: `rules={"imf_fm_direct:FM:DEU.A.X": TimeRule("annual", "end")}`. A rule for a whole
+  source is your statement about all its series. The client cannot know every special year, so read the publisher's notes.
 - State what you know from the publisher:
 
 ```python
@@ -78,11 +85,13 @@ econdl.join_periods(df,
 
 - A rule for a source is used only for the series whose dates fit it. A rule for one series is stronger.
 - A frame from `bundle()`, `pull()` or `fetch()` knows the id you asked for. For a CSV that you read yourself, or
-  after your own `concat`, pass it: `time_standard(df, catalog_id="cbs_nl:37450")`. The rows of many tables carry
+  after your own `concat`, pass it: `time_standard(df, catalog_id="eurostat:nama_10_gdp")`. The rows of many tables carry
   only the key inside the table, so the table cannot be seen without it.
-- A reason that starts with `no_valid_period` means that `obs_date` itself is not the time of the observation:
-  the table is known to have wrong dates (the reason shows the date of that list), or the key holds another year, a
-  span of years, or the month. No rule turns such a row into a period. Use the publisher's own table for these.
+- A reason that starts with `no_valid_period` means that `obs_date` itself is not the time of the observation, or that
+  the row does not say what its time is: the table is known to have wrong dates (the reason shows the version of that
+  list), or the key holds another year, a span of years, a part of a year, or the month. No rule turns such a row into a
+  period. Use the publisher's own table for these. A repaired table is accepted when its download says that it was
+  repaired; you need no new client for that. A file or a bundle that you downloaded before the repair stays refused.
 - `future` marks a projection (the period starts after today), and `not_ended` a period that is not complete yet.
 - The join refuses different frequencies, different calendars (a fiscal and a calendar year) and two values for
   one period. It fills and averages nothing. It names every series that it leaves out, in a warning and in

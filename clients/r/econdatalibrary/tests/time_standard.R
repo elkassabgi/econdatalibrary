@@ -1,5 +1,7 @@
 # Rscript --vanilla clients/r/econdatalibrary/tests/time_standard.R      (from the root of the repository)
 # The R client must give the hand-written answers of tests/fixtures/time_standard_cases.tsv, as the Python client must.
+source("clients/r/econdatalibrary/R/client.R")
+source("clients/r/econdatalibrary/R/known_wrong_dates.R")
 source("clients/r/econdatalibrary/R/time_standard.R")
 NOW <- as.Date("2026-12-23")
 
@@ -62,11 +64,11 @@ silent <- function(expr) withCallingHandlers(expr, warning = function(e) stop("u
 y <- function(a, b, md = "-12-31") paste0(a:b, md)
 
 # The case the owner asked for: one year stored on 1 January and on 31 December.
-a <- f("ilostat:X_A:DEU", y(2018, 2020, "-01-01")); b <- f("freq=A:geo=DE", y(2019, 2021), source = "eurostat")
+a <- f("ilostat:X_A:DEU", y(2018, 2020, "-01-01")); b <- f("EXR.A.USD", y(2019, 2021), source = "ecb")
 a$source <- "ilostat"; both <- rbind(a, b[names(a)])
 j <- silent(edl_join_periods(both, as_of = NOW))
 stopifnot(nrow(j) == 4, names(j) == c("period_start", "period_end", "frequency", "future", "not_ended", "ilostat:X_A:DEU",
-                                      "eurostat:freq=A:geo=DE"),
+                                      "ecb:EXR.A.USD"),
           j[[6]][2] == 2, j[[7]][2] == 1, is.na(j[[6]][4]), !any(j$future), !any(j$not_ended))
 # Inferred periods: a warning, and the join refuses them.
 u <- f("nosuch:Z", y(2018, 2021), source = "nosuch")
@@ -76,8 +78,8 @@ stopifnot(nrow(suppressWarnings(edl_join_periods(rbind(a, u[names(a)]), basis = 
 d <- warns(edl_join_periods(rbind(a, u[names(a)]), on_unknown = "drop"), "nosuch:Z")
 stopifnot(attr(d, "edl_time_dropped")$series == "nosuch:Z", attr(d, "edl_time_dropped")$rows == 4)
 # One inner key in two sources stays two series.
-two <- rbind(f("A.1", y(2010, 2012), source = "unctad_gdptotal"), f("A.1", y(2013, 2015), source = "unctad_gni"))
-stopifnot(c("unctad_gdptotal:A.1", "unctad_gni:A.1") %in% names(edl_join_periods(two)))
+two <- rbind(f("A.1", y(2010, 2012), source = "unctad_merchantfleet"), f("A.1", y(2013, 2015), source = "unctad_biotrademerch"))
+stopifnot(c("unctad_merchantfleet:A.1", "unctad_biotrademerch:A.1") %in% names(edl_join_periods(two)))
 # A series of another frequency is left out with its name.
 m <- f("EXR.M.USD", seq(as.Date("2019-01-01"), by = "month", length.out = 24), source = "ecb")
 refuses(edl_join_periods(rbind(a, m[names(a)])), "different frequencies")
@@ -91,7 +93,7 @@ refuses(edl_join_periods(edl_time_standard(fy, rules = r), rules = r), "would ch
 refuses(edl_time_standard(fy, rules = list(rba = "annual")), "a rule is c(frequency, stamp)")
 refuses(edl_join_periods(f("F", c("2020-06-30", "2020-06-30"), source = "rba"), rules = list(F = c("annual", "end"))), "two values")
 # Projections and a period that has not ended.
-p <- edl_join_periods(f("WORLD:G001.A.X", y(2025, 2028), source = "imf_world_direct"), as_of = NOW)
+p <- edl_join_periods(f("EXR.A.USD", y(2025, 2028), source = "ecb"), as_of = NOW)
 stopifnot(p$future == c(FALSE, FALSE, TRUE, TRUE), p$not_ended == c(FALSE, TRUE, TRUE, TRUE))
 # The id that was asked for: known for the whole frame, and not for a part of it.
 g <- f("G=1:c", y(1990, 2000)); attr(g, "edl_request") <- list(id = "cbs_nl:85071NED", rows = nrow(g))
@@ -100,4 +102,17 @@ part <- g[1:5, ]; attr(part, "edl_request") <- attr(g, "edl_request")
 warns(edl_time_standard(part), "the source of 1 series is not known")
 stopifnot(startsWith(suppressWarnings(edl_time_standard(g, catalog_id = c(`G=1:c` = "cbs_nl:85071NED")))$time_reason,
                      "no_valid_period_known"))
+# The header of the download says by which date rule the file was made. Without it, or with an older rule, a table of the
+# list stays refused.
+if (requireNamespace("httr", quietly = TRUE)) {
+  csv <- charToRaw(paste0("series_id,obs_date,value\n", paste0("G=1:c,", 2000:2008, "-12-31,1.5", collapse = "\n"), "\n"))
+  for (k in list(c("", "no"), c("2026-12-23", "no"), c("junk", "no"), c("2026-12-23b", "yes"), c("2027-01-05", "yes"))) {
+    .edl_request <- function(...) structure(class = "response", list(status_code = 200L, content = csv,
+      headers = structure(c(list(`content-length` = "1", `content-type` = "text/csv"),
+                            if (nzchar(k[1])) list(`x-econdl-date-rule` = k[1])), class = c("insensitive", "list"))))
+    r <- suppressWarnings(edl_time_standard(edl_series("cbs_nl:85071NED"), as_of = NOW))$time_reason[1]
+    if (!identical(r, if (k[2] == "yes") "" else "no_valid_period_known_wrong_date (list of 2026-12-23b)"))
+      stop("a file made by the rule '", k[1], "' gave '", r, "'")
+  }
+} else cat("httr is not installed: the header test did not run\n")
 cat("time_standard.R: all checks passed,", nrow(cases), "cases\n")

@@ -3,7 +3,7 @@
 # rule: name=frequency,stamp. known: name=code. as_of is 2026-12-23. In the last seven columns "|" separates different values, in the order of the rows.
 # start, end: first period_start and last period_end. n: rows with a period. - = empty.
 case	source	series_id	catalog_id	rule	known	dates	frequency	stamp	basis	reason	start	end	n
-the publisher states annual, year end	eurostat	freq=A:geo=DE				2019-12-31/3y	annual	end	declared	-	2019-01-01	2021-12-31	3
+the publisher states annual, year end	eurostat	freq=A:geo=DE	eurostat:nama_10_gdp			2019-12-31/3y	annual	end	declared	-	2019-01-01	2021-12-31	3
 the publisher states annual, year start	ilostat	ilostat:X:DEU:SEX_T:::	ilostat:X_A			2018-01-01/3y	annual	start	declared	-	2018-01-01	2020-12-31	3
 the source is read from the id	-	ilostat:X_A:DEU				2018-01-01	annual	start	declared	-	2018-01-01	2018-12-31	1
 ilostat without the id of the indicator	ilostat	ilostat:X:DEU:SEX_T:::				2018-01-01/3y	annual	start	inferred	-	2018-01-01	2020-12-31	3
@@ -23,13 +23,13 @@ stated week with a wrong step	eurostat	freq=W:geo=DE				2018-12-17 2018-12-25	-	
 weeks that end on Sunday	abs	1.2.W				2025-12-07/5w	weekly	end	declared	-	2025-12-01	2026-01-04	5
 weeks of a source that is not known	nosuch	A				2025-12-01/5w	weekly	-	inferred	week_first_day_not_known	-	-	0
 a week is missing	nosuch	A				2025-01-06/4w 2025-02-17	-	-	-	mixed_frequency	-	-	0
-stated annual but 1 January	eurostat	freq=A:geo=DE				2018-01-01/3y	-	-	-	date_does_not_fit_the_declared_rule	-	-	0
+stated annual but 1 January	eurostat	freq=A:geo=DE	eurostat:nama_10_gdp			2018-01-01/3y	-	-	-	date_does_not_fit_the_declared_rule	-	-	0
 stated quarterly but month 2	eurostat	freq=Q:geo=DE				2018-02-01/3q	-	-	-	frequency_conflict	-	-	0
 stated quarterly with a year among the rows	eurostat	freq=Q:geo=DE				2018-01-01/4q 2018-12-31	-	-	-	date_does_not_fit_the_declared_rule	-	-	0
 stated start of month but month end	imf_commodity	IMF_COMMODITY:M.W00.PGOLD.IX				2018-01-31/4m	-	-	-	date_does_not_fit_the_declared_rule	-	-	0
 code that the client does not read	ecb	EXR.N.USD				2018-01-01/4m	-	-	-	frequency_code_not_read	-	-	0
 two indicators with different frequency	ilostat	ilostat:X_A:DEU	ilostat:X_M			2018-01-01/4y	-	-	-	frequency_code_not_read	-	-	0
-data set with one frequency, annual	unctad_gdptotal	0000.M4033				2019-12-31/2y	annual	end	declared	-	2019-01-01	2020-12-31	2
+data set with one frequency, annual	unctad_merchantfleet	0000.M4033				2019-12-31/2y	annual	end	declared	-	2019-01-01	2020-12-31	2
 data set with one frequency, monthly	unctad_ucpim	IN0001.24.M4024				2020-01-01/3m	monthly	start	declared	-	2020-01-01	2020-03-31	3
 abs quarter	abs	1.10001.10.50.Q				2020-03-31/4q	quarterly	end	declared	-	2020-01-01	2020-12-31	4
 abs year can be a financial year	abs	1.10001.10.50.A				2018-12-31/4y	-	-	-	year_can_be_a_financial_year	-	-	0
@@ -81,19 +81,47 @@ the user states a frequency that does not fit	x	X			X=Q	2020-01-01/12m	-	-	-	not
 average over five years, also with a rule	unctad_gdptotal	X|SPAN=5Y		unctad_gdptotal=annual,end X|SPAN=5Y=annual,end		2010-12-31/5y	-	-	-	no_valid_period_several_years_or_part_of_a_year	-	-	0
 cbs period over three years	cbs_nl	a:period_span=G3:v	cbs_nl:00000ned	a:period_span=G3:v=annual,within		2010-12-31/5y	-	-	-	no_valid_period_several_years_or_part_of_a_year	-	-	0
 cbs period without a date	cbs_nl	a:period_undated=X000:v	cbs_nl:00000ned	a:period_undated=X000:v=annual,within		2010-12-31/5y	-	-	-	no_valid_period_publisher_gives_no_date	-	-	0
-cbs table on the list	cbs_nl	Geslacht=1:c	cbs_nl:85071NED	Geslacht=1:c=annual,within		1990-07-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
-cbs table on the list, part of a year on 31 December	cbs_nl	Geslacht=1:c	cbs_nl:07223ENG			1990-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
-cbs table with wrong annual codes too	cbs_nl	Geslacht=1:c	cbs_nl:81574NED			1990-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
-cbs table with some wrong rows	cbs_nl	Geslacht=1:c	cbs_nl:70895ned			1995-12-31/3y 1998-07-31	annual|-	end|-	inferred|-	-|no_valid_period_known_wrong_date (list of 2026-12-23)	1995-01-01	1997-12-31	3
+cbs table on the list	cbs_nl	Geslacht=1:c	cbs_nl:85071NED	Geslacht=1:c=annual,within		1990-07-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23b)	-	-	0
+cbs table on the list, part of a year on 31 December	cbs_nl	Geslacht=1:c	cbs_nl:07223ENG			1990-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23b)	-	-	0
+cbs table with wrong annual codes too	cbs_nl	Geslacht=1:c	cbs_nl:81574NED			1990-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23b)	-	-	0
+cbs table on the list, years and 31 July	cbs_nl	Geslacht=1:c	cbs_nl:70895ned			1995-12-31/3y 1998-07-31	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23b)	-	-	0
 cbs table without a fault	cbs_nl	Geslacht=1:c	cbs_nl:00000ned			1990-12-31/5y	annual	end	inferred	-	1990-01-01	1994-12-31	5
 cbs row without its table, also with a rule	cbs_nl	Geslacht=1:c		cbs_nl=annual,end		1990-12-31/5y	-	-	-	no_valid_period_table_not_named	-	-	0
 cbs id of a table as the key	-	cbs_nl:00000ned:k=1:c				1990-12-31/5y	annual	end	inferred	-	1990-01-01	1994-12-31	5
-the source column is empty and the id tells it	-	Geslacht=1:c	cbs_nl:85071NED			1990-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
-hagstofa table on the list	hagstofa	ICE:Ibuar:MAN02007.px:Kyn=0				2000-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
-hagstofa table on the list, no source	-	ICE:Ibuar:MAN02007.px:Kyn=0				2000-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
-scb table on the list	scb	AA:AA0003:AA0003B:MotFlyktLanBAS:Kon=1				2000-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23)	-	-	0
+the source column is empty and the id tells it	-	Geslacht=1:c	cbs_nl:85071NED			1990-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23b)	-	-	0
+hagstofa table on the list	hagstofa	ICE:Ibuar:MAN02007.px:Kyn=0				2000-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23b)	-	-	0
+hagstofa table on the list, no source	-	ICE:Ibuar:MAN02007.px:Kyn=0				2000-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23b)	-	-	0
+scb table on the list	scb	AA:AA0003:AA0003B:MotFlyktLanBAS:Kon=1				2000-12-31/5y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23b)	-	-	0
 another year in the key	x	T:Ár=1998:Kyn=0		x=annual,end		2100-12-31	-	-	-	no_valid_period_other_year_in_the_key	-	-	0
 the same year in the key	x	T:Ár=1998:Kyn=0			T:Ár=1998:Kyn=0=A	1998-12-31	annual	end	user	-	1998-01-01	1998-12-31	1
 the month in the key	x	T:Mánuður=3:Kyn=0				2000-12-31/5y	-	-	-	no_valid_period_part_of_the_year_in_the_key	-	-	0
 the month in the key and monthly dates	x	T:MONTH=3				2020-01-01/12m	monthly	start	inferred	-	2020-01-01	2020-12-31	12
-projections stay	imf_world_direct	WORLD:G001.A.X				2025-12-31/4y	annual	end	declared	-	2025-01-01	2028-12-31	4
+projections stay	imf_cpi_direct	CPI:_T.USA.A..CPI..SRP_IX				2025-12-31/4y	annual	end	declared	-	2025-01-01	2028-12-31	4
+IMF year can be a fiscal year	imf_fm_direct	FM:IND.A.X				2018-12-31/4y	-	-	-	year_can_be_a_financial_year	-	-	0
+IMF year, the place of the frequency is not there	imf_pip_direct	PIP:ABW				2018-12-31/4y	-	-	-	year_can_be_a_financial_year	-	-	0
+IMF year with a rule for the series	imf_fm_direct	FM:DEU.A.X		FM:DEU.A.X=annual,end		2018-12-31/3y	annual	end	user	-	2018-01-01	2020-12-31	3
+IMF year with only the frequency from the user	imf_fm_direct	FM:DEU.A.X			FM:DEU.A.X=A	2018-12-31/3y	-	-	-	year_can_be_a_financial_year	-	-	0
+IMF prices: the year is made from its months	imf_cpi_direct	CPI:_T.USA.A..CPI..SRP_IX				2018-12-31/3y	annual	end	declared	-	2018-01-01	2020-12-31	3
+national accounts can have a fiscal year	unctad_gdptotal	0000.M4033				2019-12-31/2y	-	-	-	year_can_be_a_financial_year	-	-	0
+UNESCO school year	unesco_sdg	A:DEU				2018-01-01/3y	-	-	-	year_can_be_a_school_year	-	-	0
+eurostat school table	eurostat	freq=A:geo=DE	eurostat:educ_uoe_enra02			2018-12-31/3y	-	-	-	year_can_be_a_school_year	-	-	0
+eurostat school table under another prefix	eurostat	freq=A:geo=DE	eurostat:enpe_educ_uoe_enra02			2018-12-31/3y	-	-	-	year_can_be_a_school_year	-	-	0
+eurostat crop table	eurostat	freq=A:geo=DE	eurostat:apro_cbs_cer			2018-12-31/3y	-	-	-	year_can_be_a_farm_year	-	-	0
+eurostat year without its table	eurostat	freq=A:geo=DE				2018-12-31/3y	-	-	-	table_not_named_year_can_be_another_year	-	-	0
+eurostat id of a table as the key	-	eurostat:nama_10_gdp:freq=A:geo=DE				2018-12-31/3y	annual	end	declared	-	2018-01-01	2020-12-31	3
+eurostat month that covers twelve months	eurostat	freq=M:geo=DE	eurostat:prc_hicp_mv12r	freq=M:geo=DE=monthly,start		2020-01-01/5m	-	-	-	no_valid_period_value_covers_twelve_months	-	-	0
+istat school tables have no mark	istat	freq=A:geo=IT				2018-12-31/3y	-	-	-	year_can_be_a_school_year	-	-	0
+istat month	istat	freq=M:geo=IT				2020-01-01/3m	monthly	start	declared	-	2020-01-01	2020-03-31	3
+FAO livestock year ends in September	fao_qa	FAO_QA:1.2.3				2018-01-01/3y	-	-	-	year_can_be_a_farm_year	-	-	0
+FAO crops have the calendar year of the harvest	fao_qp	FAO_QP:1.2.3				2018-01-01/3y	annual	start	declared	-	2018-01-01	2020-12-31	3
+the row does not state the period	fao_pp	FAO_PP:1.2.3				2018-01-01/3y	-	-	-	no_valid_period_row_does_not_state_the_period	-	-	0
+the row does not state the period, also with a rule	fao_et	FAO_ET:1.2		FAO_ET:1.2=annual,start		2018-01-01/3y	-	-	-	no_valid_period_row_does_not_state_the_period	-	-	0
+cbs table of two calendar years on one	cbs_nl	Geslacht=1:c	cbs_nl:82291NED			2017-12-31/4y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23b)	-	-	0
+cbs table made by the repaired rule	cbs_nl	Geslacht=1:c	cbs_nl:70895ned@2026-12-23b			1995-12-31/3y	annual	end	inferred	-	1995-01-01	1997-12-31	3
+cbs table made by a later rule	cbs_nl	Geslacht=1:c	cbs_nl:70895ned@2027-02-01			1995-12-31/3y	annual	end	inferred	-	1995-01-01	1997-12-31	3
+cbs table made by an older rule	cbs_nl	Geslacht=1:c	cbs_nl:70895ned@2026-12-23			1995-12-31/3y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23b)	-	-	0
+cbs table with a rule that cannot be read	cbs_nl	Geslacht=1:c	cbs_nl:70895ned@new			1995-12-31/3y	-	-	-	no_valid_period_known_wrong_date (list of 2026-12-23b)	-	-	0
+cbs repaired table, rule of the user for the table	cbs_nl	Geslacht=1:c	cbs_nl:70895ned@2026-12-23b	cbs_nl:70895ned=annual,end		1995-12-31/3y	annual	end	user	-	1995-01-01	1997-12-31	3
+cbs running year in a repaired table	cbs_nl	Geslacht=1:period_span=year-to-date:c	cbs_nl:85430NED@2026-12-23b			2026-07-31	-	-	-	no_valid_period_several_years_or_part_of_a_year	-	-	0
+cbs three years, dated on the last day	cbs_nl	Geslacht=1:period_span=3y-ending:c	cbs_nl:37763@2026-12-23b			1994-12-31/3y	-	-	-	no_valid_period_several_years_or_part_of_a_year	-	-	0
+cbs repaired table with a survey round between years	cbs_nl	Geslacht=1:c	cbs_nl:82291NED@2026-12-23b			2018-03-31 2020-12-31/3y	-	-	-	irregular	-	-	0

@@ -14,6 +14,10 @@ A period that is not known stays empty and ``time_reason`` says why. The answer 
               series with first quarters only looks annual; a school year and a moving three-year average can have
               the dates of a calendar year), so :func:`join_periods` refuses this basis unless the caller asks for it.
 
+``declared`` is about the frequency and the place of the date. Where the publisher's year is known to be a financial, a
+school or a farm year for some of its series, an annual row gets no period (``year_can_be_a_..._year``) without a rule
+of the caller.
+
 A reason that starts with ``no_valid_period`` is stronger than "not known": the stored date itself is wrong, or it
 is only a part of the time of the observation. No rule of the caller turns it into a period.
 """
@@ -30,9 +34,10 @@ from typing import Iterable, Mapping
 
 import pandas as pd
 
-from ._timerules import (DECLARED, END, FINANCIAL_YEARS, ID_FREQUENCY, KEY_FREQUENCY, KEY_MONTH, KEY_QUARTER,
-                         KEY_YEAR, SHARED_YEAR_END, SOURCE_FREQUENCY, START, WRONG_DATES, WRONG_DATES_AS_OF,
-                         YEAR_END_SUB_START)
+from ._timerules import (DECLARED, END, ID_FREQUENCY, KEY_FREQUENCY, KEY_MONTH, KEY_QUARTER, KEY_YEAR,
+                         OTHER_YEAR_TABLES, OTHER_YEARS, PERIOD_NOT_STATED, SHARED_YEAR_END, SOURCE_FREQUENCY, START,
+                         TWELVE_MONTH_TABLES, YEAR_END_SUB_START)
+from ._wrongdates import DATE_RULE, WRONG_DATES
 
 TIME_COLUMNS = ["period_start", "period_end", "frequency", "time_stamp", "time_basis", "time_reason", "future",
                 "not_ended"]
@@ -47,9 +52,9 @@ _ALIASES = {"D": "daily", "B": "daily", "W": "weekly", "M": "monthly", "Q": "qua
 _MAX_YEAR = 2200
 _DAY = dt.timedelta(days=1)
 _SOURCES = frozenset(DECLARED) | frozenset(WRONG_DATES)
-_WRONG = {s: {name.lower(): rows for name, rows in t.items()} for s, t in WRONG_DATES.items()}
-_WRONG_ANY = {name: rows for t in _WRONG.values() for name, rows in t.items()}
-_KNOWN_WRONG = f"no_valid_period_known_wrong_date (list of {WRONG_DATES_AS_OF})"
+_WRONG = {s: frozenset(map(str.lower, names)) for s, names in WRONG_DATES.items()}
+_WRONG_ANY = frozenset().union(*_WRONG.values())
+_KNOWN_WRONG = f"no_valid_period_known_wrong_date (list of {DATE_RULE})"
 
 
 class TimeStandardError(ValueError):
@@ -117,7 +122,10 @@ def _span(d: dt.date, freq: str, stamp: str) -> tuple[dt.date, dt.date] | None:
 # --- the catalogue id of a downloaded row ------------------------------------------------------------------
 
 _TAG = "econdl_row_tables"
-_TAGGED = ("cbs_nl", "ilostat")             # their rows do not name the table / do not state the frequency
+# Their rows do not name the table (cbs_nl, eurostat) or do not state the frequency (ilostat).
+_TAGGED = ("cbs_nl", "eurostat", "ilostat")
+# "cbs_nl:37450@2026-12-23b": the download said by which date rule its file was made.
+_WITH_RULE = re.compile(r"(cbs_nl:.+)@([0-9]{4}-[0-9]{2}-[0-9]{2}[a-z]?)", re.S)
 
 
 class _RowTables(dict):
@@ -128,13 +136,24 @@ class _RowTables(dict):
         return self
 
 
-def tag_rows(part: pd.DataFrame, catalog_ids) -> pd.DataFrame:
-    """Keep the catalogue id(s) that a downloaded part was asked for, where the rows alone do not say enough."""
-    ids = tuple(s for s in ([catalog_ids] if isinstance(catalog_ids, str) else catalog_ids)
-                if s.split(":", 1)[0] in _TAGGED)
+def tag_rows(part: pd.DataFrame, catalog_ids, date_rules: Mapping[str, str] | None = None) -> pd.DataFrame:
+    """Keep the catalogue id(s) that a downloaded part was asked for, where the rows alone do not say enough.
+
+    ``date_rules``: {catalogue id: the date rule that made its file}, as the download said it."""
+    ids = []
+    for s in [catalog_ids] if isinstance(catalog_ids, str) else catalog_ids:
+        if s.split(":", 1)[0] in _TAGGED:
+            told = f"{s}@{(date_rules or {}).get(s)}"
+            ids.append(told if _WITH_RULE.fullmatch(told) else s)
     if ids:
-        part.attrs[_TAG] = _RowTables(dict.fromkeys(part["series_id"].unique(), ids))
+        part.attrs[_TAG] = _RowTables(dict.fromkeys(part["series_id"].unique(), tuple(ids)))
     return part
+
+
+def date_rules(tidy: pd.DataFrame) -> dict[str, str]:
+    """{catalogue id: date rule} for the downloads that said it. A bundle keeps it for ``pull()``."""
+    found = (_WITH_RULE.fullmatch(c) for ids in set(tidy.attrs.get(_TAG, {}).values()) for c in ids)
+    return {m.group(1): m.group(2) for m in found if m}
 
 
 def merge_tags(tidy: pd.DataFrame, parts: Iterable[pd.DataFrame]) -> pd.DataFrame:
@@ -157,8 +176,14 @@ _ID_SUFFIX = re.compile(r"_([A-Z])$")
 
 
 @lru_cache(maxsize=64)
-def _id_pieces(catalog_ids: tuple) -> frozenset:
-    return frozenset(p for c in catalog_ids for p in c.lower().split(":"))
+def _split_ids(catalog_ids: tuple) -> tuple[tuple, tuple]:
+    """(the ids without the date rule, for each id (its pieces in lower case, was it made by the repaired rule?))."""
+    bare, facts = [], []
+    for c in catalog_ids:
+        m = _WITH_RULE.fullmatch(c)
+        bare.append(m.group(1) if m else c)
+        facts.append((frozenset(bare[-1].split("@")[0].lower().split(":")), bool(m) and m.group(2) >= DATE_RULE))
+    return tuple(bare), tuple(facts)
 
 
 @lru_cache(maxsize=64)
@@ -168,18 +193,41 @@ def _id_codes(source: str, ids: tuple) -> frozenset:
     return frozenset(m.group(1) for m in map(_ID_SUFFIX.search, stems) if m)
 
 
-def _known_wrong(source: str | None, series_id: str, catalog_ids: tuple) -> str:
-    """"all", "07-31", "table?" (the table is not named, so no date is safe) or "".
-
-    Two tables can use one row id (a Dutch table and its English twin). Then the worst answer holds for both."""
-    names = _WRONG.get(source, {}) if source else _WRONG_ANY
-    if names:
-        found = {names[p] for p in _id_pieces(catalog_ids).union(series_id.lower().split(":")) if p in names}
-        if found:
-            return "all" if "all" in found else "07-31"
-    if source == "cbs_nl" and not catalog_ids and not _CBS_TABLE.match(series_id.removeprefix("cbs_nl:")):
+def _known_wrong(source: str | None, series_id: str, id_facts: tuple) -> str:
+    """"all", "some" (the row is in several tables and not all are wrong), "table?" (the table is not named, so no date
+    is safe) or "". A table of the list is right when its file was made by the date rule that repairs it."""
+    names = _WRONG.get(source, frozenset()) if source else _WRONG_ANY
+    wrong = [not repaired and not names.isdisjoint(pieces) for pieces, repaired in id_facts]
+    if any(wrong):
+        return "all" if all(wrong) else "some"
+    if not any(repaired for _, repaired in id_facts) and not names.isdisjoint(series_id.lower().split(":")):
+        return "all"
+    if source == "cbs_nl" and not id_facts and not _CBS_TABLE.match(series_id.removeprefix("cbs_nl:")):
         return "table?"
     return ""
+
+
+@lru_cache(maxsize=256)
+def _table_names(source: str, ids: tuple) -> frozenset:
+    """eurostat:educ_uoe_enra02 -> educ_uoe_enra02. An id that names no table gives nothing."""
+    cut = [c.removeprefix(f"{source}:").split(":", 1)[0].lower() for c in ids if c.startswith(f"{source}:")]
+    return frozenset(c for c in cut if c and "=" not in c)
+
+
+def _other_year(source: str | None, series_id: str, catalog_ids: tuple) -> str:
+    """Why an annual row of this series is not surely January to December, or ""."""
+    if source in OTHER_YEARS:
+        return f"year_can_be_a_{OTHER_YEARS[source]}_year"
+    if source not in OTHER_YEAR_TABLES:
+        return ""
+    names = _table_names(source, catalog_ids or (series_id,))
+    if not names:
+        return "table_not_named_year_can_be_another_year"
+    kinds = {next((k for k, p in OTHER_YEAR_TABLES[source].items() if re.search(p, name)), "") for name in names}
+    if len(kinds) > 1:
+        return "table_not_certain"
+    kind = kinds.pop()
+    return f"year_can_be_a_{kind}_year" if kind else ""
 
 
 def _key_axes(series_id: str) -> tuple[set[int], str]:
@@ -394,16 +442,26 @@ def _series(raw: list, source: str | None, series_id: str, rule: TimeRule | None
             known: str | None, as_of: dt.date, catalog_ids: tuple = ()) -> list[tuple]:
     """``own_rule``: the caller stated the rule for this series, not for its source or its table."""
     ds = [_to_date(v) for v in raw]
-    wrong = _known_wrong(source, series_id, catalog_ids)
+    catalog_ids, id_facts = _split_ids(catalog_ids)
+    wrong = _known_wrong(source, series_id, id_facts)
+    twelve = source in TWELVE_MONTH_TABLES and any(
+        re.search(TWELVE_MONTH_TABLES[source], t) for t in _table_names(source, catalog_ids or (series_id,)))
+    other_year = _other_year(source, series_id, catalog_ids)
     key_years, key_part = _key_axes(series_id)
     key = f":{series_id}"
 
     def bad(d: dt.date) -> str:
         """Why the stored date is not a period. It comes before every rule, also a rule of the caller."""
-        if wrong == "all" or (wrong == "07-31" and (d.month, d.day) == (7, 31)):
+        if wrong == "all":
             return _KNOWN_WRONG
+        if wrong == "some":
+            return "no_valid_period_table_not_certain"
         if wrong == "table?":
             return "no_valid_period_table_not_named"
+        if source in PERIOD_NOT_STATED:
+            return "no_valid_period_row_does_not_state_the_period"
+        if twelve:
+            return "no_valid_period_value_covers_twelve_months"
         if ":period_undated=" in key:
             return "no_valid_period_publisher_gives_no_date"
         if "|SPAN=" in key or ":period_span=" in key:
@@ -422,7 +480,7 @@ def _series(raw: list, source: str | None, series_id: str, rule: TimeRule | None
 
     said = rule.frequency if rule else known
     if stated == "?":
-        table = none("frequency_code_not_read")
+        table = none("table_not_certain" if len(catalog_ids) > 1 else "frequency_code_not_read")
     elif stated and said and stated != said:
         table = none("frequency_conflict")
     elif rule:
@@ -437,14 +495,16 @@ def _series(raw: list, source: str | None, series_id: str, rule: TimeRule | None
                 table = none("stated_rule_gives_periods_that_overlap")
     elif len(uniq) != len(ok):
         table = none("same_date_more_than_once")
-    elif stated == "annual" and source in FINANCIAL_YEARS:
-        table = none("year_can_be_a_financial_year")
+    elif other_year and "annual" in (stated, known):
+        table = none(other_year)
     elif not uniq:
         table = {}
     elif stated or known:
         table = _check(uniq, DECLARED.get(source), stated or known, "declared" if stated else "user")
     else:
         table = _infer(uniq, DECLARED.get(source))
+        if other_year:
+            table = {d: (None, None, None, other_year) if v[0] == "annual" else v for d, v in table.items()}
 
     longer = {"month": ("quarterly", "half-yearly", "annual"), "quarter": ("half-yearly", "annual")}
     out = []
@@ -545,7 +605,7 @@ def time_standard(tidy: pd.DataFrame, *, rules: Mapping[str, TimeRule] | None = 
     no_source, inferred = [], []
     for name, (source, sid, cids, ix) in _group(tidy, catalog_id).items():
         own = rules.get(sid) or rules.get(name)
-        rule = own or (rules.get(cids[0]) if len(cids) == 1 else None) or rules.get(
+        rule = own or (rules.get(_split_ids(cids)[0][0]) if len(cids) == 1 else None) or rules.get(
             source or str(sid).split(":", 1)[0])
         got = _series([raw[i] for i in ix], source, str(sid), rule, own is not None,
                       known.get(sid) or known.get(name), today, cids)

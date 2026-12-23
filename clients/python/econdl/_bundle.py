@@ -29,7 +29,7 @@ import pyarrow.parquet as pq
 
 from . import _catalog, _proxy, _resolve
 from ._resolve import ResolveError
-from ._timestd import merge_tags, tag_rows
+from ._timestd import date_rules, merge_tags, tag_rows
 
 SCHEMA_VERSION = "1.0"
 _PROFILE = "tabular-data-package"
@@ -367,6 +367,7 @@ def bundle(
             # handled gracefully by _distinct_licenses / _write_readme (both `or {}`).
             http_provenance = {}
 
+    rules = date_rules(tidy)
     for src, tables in sorted(by_source.items()):
         # Concatenate this source's native projections (unify schema across files).
         combined = pa.concat_tables(tables, promote_options="default")
@@ -389,6 +390,9 @@ def bundle(
             "econdl:provenance": (http_provenance.get(src)
                                   if api else _source_block(src, snapshot_date, db)),
         })
+        told = {sid: rules[sid] for sid in resources[-1]["econdl:series_ids"] if sid in rules}
+        if told:
+            resources[-1]["econdl:date_rules"] = told      # pull() accepts the dates of a repaired table by it
 
     # Proxy / pull-through resources: one per non-redistributable series. These
     # carry NO local path, NO hash, NO bytes -- only an UPSTREAM url + provenance +
@@ -606,7 +610,7 @@ def pull(
                 continue
             table = pq.read_table(path)
             parts.append(tag_rows(_native_table_to_tidy(r["name"], table, r.get("econdl:key_col")),
-                                  r.get("econdl:series_ids", [])))
+                                  r.get("econdl:series_ids", []), r.get("econdl:date_rules")))
         tidy = (pd.concat(parts, ignore_index=True) if parts
                 else pd.DataFrame(columns=_resolve._CANON))
         tidy = tidy.sort_values(["source", "series_id", "obs_date"]).reset_index(drop=True)

@@ -82,7 +82,7 @@ ID_FREQUENCY = frozenset(["ilostat"])
 # The whole data set has one frequency: the name of the UNCTAD report says it, and the loaders of fao_* and unesco_*
 # read a year and nothing else.
 SOURCE_FREQUENCY: dict[str, str] = {
-    **{s: "annual" for s in DECLARED if s.startswith(("unctad_", "fao_", "unesco_"))},
+    **{s: "annual" for s in DECLARED if s.startswith(("unctad_", "fao_", "unesco_")) and s not in ("fao_et", "fao_pp")},
     **dict.fromkeys("unctad_lsci unctad_plsci unctad_merchvolumequarterly unctad_totandcomservicesquarterly "
                     "unctad_tradepriceindicesq".split(), "quarterly"),
     **dict.fromkeys("unctad_lscim unctad_commoditypricem unctad_commoditypriceindicesm unctad_ucpim".split(),
@@ -90,45 +90,31 @@ SOURCE_FREQUENCY: dict[str, str] = {
     "unctad_portcallss": "half-yearly",
 }
 
-# The publisher's year can be a financial year (July to June), and the label does not say which.
-FINANCIAL_YEARS = frozenset(["abs"])
-
-# Tables whose STORED date is known to be wrong. Such a date never becomes a period, also not under a rule of the
-# caller. "all" = every row of the table; "07-31" = the rows dated 31 July (the other rows have real dates).
-#   cbs_nl    compared with the publisher's own period titles for all its tables. A period code that holds no date
-#             (X0...) is stored as 31 July; or the year of a group (start, marriage, build) is stored as the date;
-#             or a part of a year or a span of years is stored as one year. 31 July is RIGHT in the school-year
-#             tables, which are not in this list.
-#   hagstofa and scb: tools/flowgrain_known_store_defects.txt. The hagstofa tables that start in 1900 while the title
-#             names an earlier year are NOT here: years are missing there, which does not make a stored date wrong.
-# The list is as old as this date. The reason text shows it, because a table can be repaired or found later.
-WRONG_DATES_AS_OF = "2026-12-23"
-WRONG_DATES: dict[str, dict[str, str]] = {
-    "cbs_nl": {
-        **dict.fromkeys("""
-            03722GLD 07223ENG 37129 37169ewl 37237 37282 37333 37436 37450 37763 60046eng 60046ned 60047ned 70017
-            70017eng 70772ned 70844ned 71020ned 71038ned 71040ned 71041ned 71051ned 71206ned 71244NED 71421ned
-            71489ned 71772ned 71775ned 71885ned 80004ned 80006eng 80029ned 80066eng 80066ned 80190ned 80232ned
-            80339ned 80352ned 80396ned 80447eng 80447ned 81010eng 81010ned 81260ned 81261ned 81262ned 81263ned
-            81298ned 81482ned 81560NED 81569NED 81571NED 81574NED 81976NED 82306NED 82307NED 82810NED 82811NED
-            82926NED 82927NED 82928NED 82967NED 82968NED 82969NED 83002NED 83028NED 83216NED 83217NED 83218NED
-            83282NED 83285NED 83286NED 83305NED 83926ENG 83926NED 84137NED 84140NED 84317NED 84318NED 84319NED
-            84553NED 84754NED 85005NED 85011NED 85071NED 85094NED 85095NED 85102NED 85427ENG 85427NED 85428ENG
-            85428NED 85429ENG 85429NED 85430NED 85431NED 85432NED 85433NED 85519NED 85534NED 85566NED 85680ENG
-            85680NED 85681ENG 85681NED 85682ENG 85682NED 85683ENG 85683NED
-        """.split(), "all"),
-        **dict.fromkeys("""
-            37117 37137emi 37448 37456 37456eng 37488 37488eng 60009 60010 60020 70045 70087ned 70140eng 70140ned
-            70254NED 70699eng 70699ned 70703ned 70742ned 70840ned 70895ENG 70895ned 7110_96 71291ned 71292ned
-            71293ned 71294ned 71300ned 71303ned 71304ned 71309ned 71311eng 71311ned 71313eng 71313ned 71469ned
-            71470ned 71540ned 71813ned 71882eng 71882ned 71988ned 7219WEER 7258BAAN 7313MTSR 7331 80068ned 80182ned
-            80370eng 80453ned 81135eng 81135ned 81431ENG 81431ned 81432ENG 81432ned 81433ENG 81433ned 81434ENG
-            81434ned 81462ENG 81462ned 81463ENG 81463ned 81464ENG 81464ned 81565NED 83075NED 83136NED CDIENST1
-        """.split(), "07-31"),
-    },
-    "hagstofa": {"MAN02007.px": "all"},
-    "scb": dict.fromkeys("MotFlyktLanBAS MotFlyktAldBAS MotFlyktUtbBAS Adopterade AdopteradeCKM".split(), "all"),
+# The publisher's year can be another year than January to December, and neither the key nor the label says which.
+# An annual period needs a rule from the user. The kind of year stands in the reason: year_can_be_a_<kind>_year.
+#   financial   abs (July to June). The IMF: its publications list economies whose data are on a fiscal year, and it
+#               files such a year under the calendar year that holds most of its months. National accounts (UNCTAD):
+#               the UN questionnaire behind them asks each country for its type of fiscal year.
+#   school      UNESCO: the year in which the school year ends. istat: its school and university tables have no mark.
+#   farm        FAO: "Livestock numbers have been grouped in 12-month periods ending 30 September", and meat and milk
+#               of some countries end in May, June or September. Crops (fao_qp) have the calendar year of the harvest.
+# In these three the annual value is made from the months of the calendar year.
+CALENDAR_YEARS = frozenset(["imf_cpi_direct", "imf_er_direct", "imf_eer_direct"])
+OTHER_YEARS: dict[str, str] = {
+    **{s: "financial" for s in DECLARED if s.startswith("imf_") and s.endswith("_direct") and s not in CALENDAR_YEARS},
+    **dict.fromkeys("abs unctad_gdptotal unctad_gdpcomponent unctad_gni".split(), "financial"),
+    **dict.fromkeys("istat unesco_natmon unesco_sdg".split(), "school"),
+    **dict.fromkeys("fao_qa fao_qcl fao_ql".split(), "farm"),
 }
+# The same for single tables, by the name of the table in the catalogue id.
+OTHER_YEAR_TABLES: dict[str, dict[str, str]] = {
+    "eurostat": {"school": "educ_|^hrst_fl_te|^hlth_rs_grd|^tps00217$",
+                 "farm": "^apro_c|^org_crop|^tag00(027|094|103|120)$"},
+}
+# Monthly rows whose value covers the twelve months that end there: the month is not the period.
+TWELVE_MONTH_TABLES: dict[str, str] = {"eurostat": "^prc_hicp_mv12"}
+# The row does not state the period.
+PERIOD_NOT_STATED = frozenset(["fao_et", "fao_pp"])
 
 # Names of a time dimension inside a series key ("...:Tid=2022:..."), compared exactly and without case. A part of a
 # name is not enough: "LeeftijdBeginPeriode" is an age.
