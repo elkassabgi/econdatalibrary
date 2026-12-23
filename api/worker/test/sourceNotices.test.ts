@@ -22,7 +22,8 @@ test("the worker, the download page and the file hold the same notices", () => {
 test("the page of each source with a notice shows it, before the coverage; another page shows none", () => {
   for (const [id, n] of Object.entries(FILE) as [string, { title: string; text: string; action: string }][]) {
     const html = read(`site/${id}.html`);
-    const block = `<div class="callout meta" role="alert"><b>${n.title}</b> ${n.text} <b>${n.action}</b></div>`;
+    const h = (s: string) => s.replaceAll("'", "&#x27;");      // gen_site.py esc()
+    const block = `<div class="callout meta" role="alert"><b>${h(n.title)}</b> ${h(n.text)} <b>${h(n.action)}</b></div>`;
     assert.equal(html.split(block).length, 2, id);
     assert.ok(html.indexOf(block) < html.indexOf("<h2>Coverage</h2>"), id);
   }
@@ -36,10 +37,10 @@ const db = (id: string) => ({ prepare: () => {
   return { bind: () => st, ...st };
 } });
 
-test("metadata.json and the search rows carry the warning for idb only", async () => {
-  for (const [id, want] of [["idb:IDB:x:y:PER", dataWarning("idb")], ["ecb:EXR", undefined]] as const) {
+test("metadata.json and the search rows carry the warning for a source with a notice only", async () => {
+  for (const [id, want] of [...Object.keys(FILE).map((s) => [`${s}:X:1`, dataWarning(s)] as const), ["ecb:EXR", undefined] as const]) {
     const src = id.split(":")[0];
-    const env = { CATALOG: db(id), CATALOG_CLIMATE: db(id), SUPPORTED_SOURCES: "idb,ecb" } as never;
+    const env = { CATALOG: db(id), CATALOG_CLIMATE: db(id), SUPPORTED_SOURCES: [...Object.keys(FILE), "ecb"].join() } as never;
     const m = await (await handleMetadata(id, env)).json() as { data_warning?: string };
     assert.equal(m.data_warning, want, id);
     const w = { ids: new Set<string>(), etag: "t", from: "store", closed: new Set<string>() } as never;
@@ -47,16 +48,18 @@ test("metadata.json and the search rows carry the warning for idb only", async (
     assert.equal(c.results.length, 1);
     assert.equal(c.results[0].data_warning, want, id);
   }
-  assert.match(dataWarning("idb")!, /more than one value for a date/);
+  assert.match(dataWarning("fao_et")!, /Do not use a value dated 1 January/);
 });
 
 test("a CSV answer carries the warning as a header; an error and another source do not", () => {
   const h = (status: number, src: string) => withDataWarning(new Response("x", { status }), src).headers.get(DATA_WARNING_HEADER);
-  assert.equal(h(200, "idb"), dataWarning("idb"));
-  assert.equal(h(404, "idb"), null);
+  for (const s of Object.keys(FILE)) {
+    assert.equal(h(200, s), dataWarning(s));
+    assert.equal(h(404, s), null);
+    assert.match(dataWarning(s)!, /^[\x20-\x7e]+$/, "a header value must be plain ASCII");
+  }
   assert.equal(h(200, "ecb"), null);
   assert.equal(dataWarning("constructor"), null);
-  assert.match(dataWarning("idb")!, /^[\x20-\x7e]+$/, "a header value must be plain ASCII");
 });
 
 test("the CSV route and the comment header use it", () => {

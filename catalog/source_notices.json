@@ -3,5 +3,15 @@
     "title": "Data warning: many series of this source hold more than one value for the same date.",
     "text": "The publisher also gives these numbers by sex, area, age, sector or survey. Our files do not say which value belongs to which group. This affects more than half of the series, most of them in three datasets: Social Indicators of Latin America and the Caribbean; Population and Housing Censuses Indicators; Database of Priorities for Productivity and Income (PPIs). It has been so since we added this source in July 2026.",
     "action": "Do not use a series that has more than one value for a date. If a series has one value for each date, compare it with the publisher (data.iadb.org) before you use it. We are working on a repair, and this warning stays until the repair is live."
+  },
+  "fao_et": {
+    "title": "Data warning: the values dated 1 January in this source are wrong.",
+    "text": "These series are monthly. FAO's file also has one value for the whole year, and since 28 July 2026 our reader puts that value on 1 January in place of the January value. It affects almost every year of every series. For 2024 and 2025 we have only this 1 January point, and it is not a January value. The values from February to December are not affected by this fault. We found it in our code and in FAO's file; we have not yet compared every download file.",
+    "action": "Do not use a value dated 1 January. Take the January value from FAO (fao.org/faostat, Temperature change on land). We are working on a repair, and this warning stays until the repair is live."
+  },
+  "fao_pp": {
+    "title": "Data warning: values dated 1 January 2010 or later can be wrong in the series named Producer Price (LCU/tonne).",
+    "text": "For these prices in local currency, FAO also gives monthly prices since 2010. Since 28 July 2026 our reader puts the price of the last month of the year, mostly December, on 1 January. It is there in place of the January price or the yearly price. About half of the local-currency series are affected. The values from February to December, the years before 2010, and the yearly series in US dollars, in standard local currency (SLC) and as an index are not affected by this fault. We found it in our code and in FAO's file; we have not yet compared every download file.",
+    "action": "Do not use a local-currency value dated 1 January 2010 or later. Take it from FAO (fao.org/faostat, Producer Prices). We are working on a repair, and this warning stays until the repair is live."
   }
 }
