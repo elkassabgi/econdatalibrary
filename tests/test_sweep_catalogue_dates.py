@@ -3,6 +3,7 @@ what changed; the plan is the input of tools/repair_catalogue_dates.py."""
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import sqlite3
@@ -14,6 +15,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from core import catalog_path as cp  # noqa: E402
 from core import coverage_dates  # noqa: E402
 from tools import repair_catalogue_dates as rd  # noqa: E402
 from tools.selfhost import blobstore  # noqa: E402
@@ -44,7 +46,8 @@ def rig(tmp_path, monkeypatch):
         if last:
             _put(store, sid, gzip.compress(_csv(last), mtime=0) if sid == IDS[0] else _csv(last), f"e-{sid}")
     monkeypatch.setattr(sw, "committed_gate", lambda: {"gg"})
-    monkeypatch.setattr(sw, "HEAVY", str(tmp_path / "local_heavy.lock"))
+    monkeypatch.setattr(cp, "LIVE_STORE_ROOT", str(tmp_path))
+    (tmp_path / "logs").mkdir()
     monkeypatch.setattr(sw, "PAGE", 2)                                   # the page border must lose nothing
     monkeypatch.setattr(sw, "BATCH", 1)
     opened = []
@@ -91,10 +94,52 @@ def test_the_second_run_opens_only_the_changed_file(rig):
 
 def test_it_stops_for_a_desktop_pass_and_goes_on(rig):
     run, _store, _out, opened, tmp = rig
-    (tmp / "local_heavy.lock").write_text("")
+    (tmp / "logs" / "local_heavy.lock").write_text("")
     assert run("read") == 3 and opened == []
-    (tmp / "local_heavy.lock").unlink()
+    (tmp / "logs" / "local_heavy.lock").unlink()
     assert run("read") == 0 and len(opened) == 4
+
+
+def test_fresh_finds_a_file_that_changed_after_the_read(rig, capsys):
+    run, store, _out, opened, _tmp = rig
+    assert run("fresh") == 1, "nothing was read yet"
+    run("read")
+    opened.clear()
+    assert run("fresh") == 0 and "FRESH" in capsys.readouterr().out
+    _put(store, "zz:late", _csv("2026-12-22"), "e-new")
+    assert run("fresh") == 1 and "1 new, changed or gone since the read {'zz': 1}" in capsys.readouterr().out
+    assert opened == [], "it opens no file"
+    run("read")
+    assert run("fresh") == 0
+    store.delete("series/zz%3Alate.csv")
+    assert run("fresh") == 1, "a file that is gone counts too"
+
+
+def test_a_series_catalogued_after_the_first_run_is_counted_and_read(rig, capsys):
+    run, store, out, opened, tmp = rig
+    run("read", "--source", "cbs_nl")
+    run("read")                                                          # goes on: the rest is not "new"
+    assert "NEW since" not in capsys.readouterr().out
+    con = sqlite3.connect(tmp / "copy.db")
+    con.execute("INSERT INTO series VALUES ('zz:new', NULL, NULL)")
+    con.commit()
+    con.close()
+    _put(store, "zz:new", _csv("2026-12-01"), "e-n")
+    assert run("plan") == 1, "not read yet"
+    opened.clear()
+    run("read")
+    assert opened == ["zz:new"] and "1 series {'zz': 1}" in capsys.readouterr().out
+    assert run("plan") == 0 and "zz:new\t\t\t2000-01-01\t2026-12-01\tchange" in (out / "plan.tsv").read_text()
+
+
+def test_a_file_with_no_known_value_column_is_counted(rig, capsys):
+    run, store, out, _opened, _tmp = rig
+    _put(store, "zz:right", b"obs_date,amount\n2000-01-01,\n2024-12-31,5\n", "e-w")
+    run("read")
+    assert run("plan") == 0 and "(their dates count empty rows too): 1 {'zz': 1}" in capsys.readouterr().out
+    s = json.loads((out / "summary.json").read_text())
+    assert s["files with no known value column"] == {"zz": 1}
+    assert s["plan_sha256"] == hashlib.sha256((out / "plan.tsv").read_bytes()).hexdigest()
 
 
 def test_a_file_that_the_index_names_and_the_disk_lacks_stops_the_run(rig):

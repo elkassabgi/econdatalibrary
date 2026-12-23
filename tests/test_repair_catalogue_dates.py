@@ -1,6 +1,8 @@
 """tools/repair_catalogue_dates.py: writes exactly the planned dates to the local catalogue, and can put them back."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sqlite3
 import sys
@@ -37,12 +39,17 @@ def rig(tmp_path, monkeypatch):
     con.close()
     monkeypatch.setattr(cp, "LIVE_STORE_ROOT", str(tmp_path))
     monkeypatch.setattr(cp, "catalog_path", lambda *a, **k: str(db))
-    monkeypatch.setattr(rd, "HEAVY", str(tmp_path / "local_heavy.lock"))
+    (tmp_path / "logs").mkdir()
     monkeypatch.setattr(rd, "RECEIPTS", str(tmp_path / "receipts"))
     monkeypatch.setattr(cst, "db_holders", lambda _db: [])
     plan = tmp_path / "plan.tsv"
     plan.write_text("\n".join([rd.HEADER, *("\t".join(r) for r in PLAN), ""]), encoding="utf-8", newline="\n")
     return tmp_path, db, plan
+
+
+def _apply(plan, n, *more):
+    sha = hashlib.sha256(open(plan, "rb").read()).hexdigest()
+    return rd.main(["--plan", str(plan), "--plan-sha256", sha, "--apply", "--expect-rows", str(n), *more])
 
 
 def _rows(db):
@@ -58,26 +65,29 @@ def test_dry_writes_nothing_and_says_what_it_leaves(rig, capsys):
     assert rd.main(["--plan", str(plan)]) == 0
     out = capsys.readouterr().out
     assert "6 planned, 2 to write" in out and "known wrong date" in out and "another value" in out
+    assert "zz: {'rows': 2, 'end later': 1, 'end was empty': 1, 'start was empty': 1}" in out
+    assert hashlib.sha256(plan.read_bytes()).hexdigest() in out
     assert _rows(db) == START and not (tmp / "receipts").exists()
 
 
 def test_apply_writes_the_planned_rows_only_and_the_way_back_restores_them(rig):
     tmp, db, plan = rig
-    assert rd.main(["--plan", str(plan), "--apply", "--expect-rows", "2"]) == 0
+    assert _apply(plan, 2) == 0
     assert _rows(db) == {**START, A: NEW, B: NEW}
-    assert rd.main(["--plan", str(plan), "--apply", "--expect-rows", "0"]) == 0, "a second run has nothing to do"
+    assert _apply(plan, 0) == 0, "a second run has nothing to do"
     (run,) = os.listdir(tmp / "receipts")
-    written = str(tmp / "receipts" / run / "written.tsv")
-    assert rd.main(["--plan", written, "--rollback", "--apply", "--expect-rows", "2"]) == 0
+    assert (tmp / "receipts" / run / "plan.tsv").read_bytes() == plan.read_bytes()
+    assert json.loads((tmp / "receipts" / run / "moves.json").read_text())["zz"]["rows"] == 2
+    assert _apply(tmp / "receipts" / run / "written.tsv", 2, "--rollback") == 0
     assert _rows(db) == START, "NULL dates come back as NULL"
 
 
-@pytest.mark.parametrize("case", ["count", "pass", "holder", "place", "cut", "twice"])
+@pytest.mark.parametrize("case", ["count", "sha", "nosha", "pass", "holder", "place", "cut", "twice"])
 def test_apply_refuses(rig, monkeypatch, case):
     tmp, db, plan = rig
     n = "3" if case == "count" else "2"
     if case == "pass":
-        (tmp / "local_heavy.lock").write_text("")
+        (tmp / "logs" / "local_heavy.lock").write_text("")
     if case == "holder":
         monkeypatch.setattr(cst, "db_holders", lambda _db: [(1, "python.exe")])
     if case == "place":
@@ -87,8 +97,50 @@ def test_apply_refuses(rig, monkeypatch, case):
     if case == "twice":
         plan.write_text(plan.read_text(encoding="utf-8") + "\t".join(PLAN[0]) + "\n", encoding="utf-8", newline="\n")
     with pytest.raises(SystemExit, match="REFUSING"):
-        rd.main(["--plan", str(plan), "--apply", "--expect-rows", n])
+        if case in ("sha", "nosha"):
+            sha = ["--plan-sha256", "0" * 64] if case == "sha" else []
+            rd.main(["--plan", str(plan), "--apply", "--expect-rows", n, *sha])
+        else:
+            _apply(plan, n)
     assert _rows(db) == START
+
+
+def test_an_end_that_moves_back_is_counted_for_its_source():
+    got = rd.moves([("a:1", ("2000", "2026"), ("2000", "2024")), ("a:2", ("2000", "2024"), ("1999", "2026")),
+                    ("b:1", ("2000", "2024"), ("2001", "2024"))])
+    assert got == {"a": {"rows": 2, "end BACK": 1, "end later": 1, "start earlier": 1}, "b": {"rows": 1, "start later": 1}}
+
+
+@pytest.mark.parametrize("what", ["pass", "holder"])
+def test_a_pass_that_starts_in_the_middle_stops_the_run_between_two_batches(rig, monkeypatch, what):
+    tmp, db, plan = rig
+    monkeypatch.setattr(rd, "BATCH", 1)
+    monkeypatch.setattr(rd, "HOLDERS_EVERY_S", 0)
+    calls = []
+
+    def holders(_db):
+        calls.append(1)
+        if len(calls) == 3:                                              # start, batch 1, batch 2
+            if what == "holder":
+                return [(1, "python.exe")]
+            (tmp / "logs" / "local_heavy.lock").write_text("")
+        return []
+    monkeypatch.setattr(cst, "db_holders", holders)
+    n = 1 if what == "holder" else 2                                     # the lock comes while batch 2 is asked
+    if what == "pass":
+        plan.write_text(plan.read_text(encoding="utf-8") + "\t".join(["zz:e", *START[A], *NEW, "change"]) + "\n",
+                        encoding="utf-8", newline="\n")
+        con = sqlite3.connect(db)
+        con.execute("INSERT INTO series VALUES ('zz:e', 't', ?, ?)", START[A])
+        con.commit()
+        con.close()
+    with pytest.raises(SystemExit, match=f"STOPPED after {n} of"):
+        _apply(plan, 2 if what == "holder" else 3)
+    done = [s for s, v in _rows(db).items() if v == NEW]
+    assert len(done) == n
+    (tmp / "logs" / "local_heavy.lock").unlink(missing_ok=True)
+    monkeypatch.setattr(cst, "db_holders", lambda _db: [])
+    assert _apply(plan, 1) == 0, "the rest goes with the same reviewed plan"
 
 
 def test_a_row_that_changes_during_the_run_rolls_its_batch_back(rig):
@@ -96,6 +148,6 @@ def test_a_row_that_changes_during_the_run_rolls_its_batch_back(rig):
     con = sqlite3.connect(db)
     todo = [(A, START[A], NEW), (B, ("1999-01-01", None), NEW)]          # B no longer holds this
     with pytest.raises(SystemExit, match="STOPPED"):
-        rd.apply(con, todo, str(tmp / "receipts" / "x"))
+        rd.apply(con, todo, str(tmp / "receipts" / "x"), str(db), b"")
     con.close()
     assert _rows(db) == START

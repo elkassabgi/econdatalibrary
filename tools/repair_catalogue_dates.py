@@ -8,21 +8,34 @@ THE PLAN is a TSV: series_id, old_start, old_end, new_start, new_end, result. On
 date means NULL. The new dates come from the SERVED CSVs, and core.coverage_dates.refusal and named_defects judge each
 row again here, so an old or edited plan cannot write a refused date.
 
-    python tools/repair_catalogue_dates.py --plan DIR/plan.tsv                           # DRY: counts, no write
-    python tools/repair_catalogue_dates.py --plan DIR/plan.tsv --apply --expect-rows N   # N = the dry run's count
-    python tools/repair_catalogue_dates.py --plan <run>/written.tsv --rollback --apply --expect-rows N   # way back
+    python tools/repair_catalogue_dates.py --plan DIR/plan.tsv      # DRY: counts and the plan's sha256, no write
+    python tools/repair_catalogue_dates.py --plan DIR/plan.tsv --plan-sha256 S --apply --expect-rows N
+    python tools/repair_catalogue_dates.py --plan <run>/written.tsv --rollback ...       # the way back, the same options
+
+S is the sha256 of the plan that was REVIEWED, N the count of the dry run. The dry run also gives, for each source, how
+many ends move forward, move BACK or were empty, and how many starts change. An end that moves back can be right (the
+served CSV is old) or the sign of a bad read: look before --apply.
 
 A row that no longer holds its old dates is left alone and counted: somebody wrote it after the plan was made. Each
 row is one UPDATE by primary key. --apply REFUSES: when the catalogue is not the live one; while a desktop pass runs
-(logs/local_heavy.lock) or another Python process holds the catalogue open; when the count is not --expect-rows.
-written.tsv (the way back) is on disk before the first write; the rows are read again after the commit.
+(logs/local_heavy.lock of the live folder) or another Python process holds the catalogue open; when the sha256 or the
+count is not the given one. The lock is asked before each batch, the processes again each minute; then the run stops, the
+written batches stay, and a new dry run gives the rest. written.tsv (the way back) and a copy of the plan are on disk
+before the first write; the rows are read again after the commit.
+
+AT T0: before the last `read-d1` of tools/selfhost/reconcile_catalogue.py. It pins the hash of the catalogue, so a repair
+between its read and its apply makes the apply refuse.
 """
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime as dt
+import hashlib
+import json
 import os
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -31,19 +44,26 @@ from core import catalog_path                              # noqa: E402
 from core.coverage_dates import named_defects, refusal     # noqa: E402
 
 HEADER = "series_id\told_start\told_end\tnew_start\tnew_end\tresult"
-HEAVY = os.path.join(ROOT, "logs", "local_heavy.lock")
 RECEIPTS = os.path.join(ROOT, "logs", "catalogue_dates")
 BATCH = 5_000
+HOLDERS_EVERY_S = 60
 
 
 class Refused(SystemExit):
     pass
 
 
-def read_plan(path: str) -> list:
+def pass_runs() -> bool:
+    """The lock of the LIVE folder, whatever checkout runs this."""
+    return os.path.exists(os.path.join(catalog_path.LIVE_STORE_ROOT, "logs", "local_heavy.lock"))
+
+
+def read_plan(path: str, body: "bytes | None" = None) -> list:
     """[(series_id, (old start, old end), (new start, new end))] of the `change` rows."""
-    with open(path, encoding="utf-8") as fh:
-        lines = fh.read().split("\n")
+    if body is None:
+        with open(path, "rb") as fh:
+            body = fh.read()
+    lines = body.decode("utf-8").split("\n")
     if lines[0] != HEADER or lines[-1] != "":
         raise Refused(f"REFUSING: {path} has another header, or its last line is cut")
     out = []
@@ -84,27 +104,58 @@ def judge(con, plan: list, rollback: bool, today: dt.date) -> tuple:
     return todo, left
 
 
+def moves(todo: list) -> dict:
+    """{source: {how a date moves: count}} of the rows to write."""
+    out = collections.defaultdict(collections.Counter)
+    for sid, (lo0, hi0), (lo, hi) in todo:
+        c = out[sid.split(":", 1)[0]]
+        c["rows"] += 1
+        if hi != hi0:
+            c["end was empty" if not hi0 else "end is emptied" if not hi else "end later" if hi > hi0 else "end BACK"] += 1
+        if lo != lo0:
+            c["start was empty" if not lo0 else "start is emptied" if not lo else "start later" if lo > lo0
+              else "start earlier"] += 1
+    return {s: dict(c) for s, c in sorted(out.items())}
+
+
+def quiet(db: str, holders: bool = True) -> None:
+    if pass_runs():
+        raise Refused("REFUSING: a desktop pass runs (logs/local_heavy.lock of the live folder)")
+    if holders:
+        from tools.catalog_statcan_tables import db_holders              # noqa: PLC0415
+        found = db_holders(db)
+        if found:
+            raise Refused(f"REFUSING: other processes hold the catalogue open: {found}")
+
+
 def refuse_to_write(db: str) -> None:
     live = catalog_path.under(catalog_path.LIVE_STORE_ROOT)
     if os.path.normcase(os.path.realpath(db)) != os.path.normcase(os.path.realpath(live)):
         raise Refused(f"REFUSING --apply: the catalogue is {db}, not {live}")
-    if os.path.exists(HEAVY):
-        raise Refused(f"REFUSING --apply: a desktop pass runs ({HEAVY})")
-    from tools.catalog_statcan_tables import db_holders                  # noqa: PLC0415
-    holders = db_holders(db)
-    if holders:
-        raise Refused(f"REFUSING --apply: other processes hold the catalogue open: {holders}")
+    quiet(db)
 
 
-def apply(con, todo: list, out: str) -> int:
+def apply(con, todo: list, out: str, db: str, body: bytes) -> int:
     os.makedirs(out)                                                     # one run, one folder
+    with open(os.path.join(out, "plan.tsv"), "xb") as fh:
+        fh.write(body)
+    with open(os.path.join(out, "moves.json"), "x", encoding="utf-8") as fh:
+        json.dump(moves(todo), fh, indent=1)
     with open(os.path.join(out, "written.tsv"), "x", encoding="utf-8", newline="\n") as fh:
         fh.write(HEADER + "\n")
         fh.writelines("\t".join([s, *(d or "" for d in (*old, *new)), "change"]) + "\n" for s, old, new in todo)
         fh.flush()
         os.fsync(fh.fileno())
     con.isolation_level = None
+    asked = time.monotonic()
     for i in range(0, len(todo), BATCH):
+        again = time.monotonic() - asked >= HOLDERS_EVERY_S
+        try:
+            quiet(db, holders=again)
+        except Refused as e:
+            raise Refused(f"STOPPED after {i:,} of {len(todo):,} rows, which stay: {e}. {out}") from None
+        if again:
+            asked = time.monotonic()
         con.execute("BEGIN IMMEDIATE")
         try:
             for sid, old, new in todo[i:i + BATCH]:
@@ -127,8 +178,15 @@ def main(argv=None) -> int:
     ap.add_argument("--rollback", action="store_true")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--expect-rows", type=int)
+    ap.add_argument("--plan-sha256")
     a = ap.parse_args(argv)
-    plan = read_plan(a.plan)
+    with open(a.plan, "rb") as fh:
+        body = fh.read()
+    sha = hashlib.sha256(body).hexdigest()
+    print(f"plan {a.plan} sha256 {sha}")
+    if a.apply and a.plan_sha256 != sha:
+        raise Refused(f"REFUSING --apply: --plan-sha256 is {a.plan_sha256}, not that of the plan")
+    plan = read_plan(a.plan, body)
     db = catalog_path.catalog_path()
     if a.apply:
         refuse_to_write(db)
@@ -136,15 +194,17 @@ def main(argv=None) -> int:
     try:
         todo, left = judge(con, plan, a.rollback, dt.datetime.now(dt.timezone.utc).date())
         print(f"{db}: {len(plan):,} planned, {len(todo):,} to write; left alone: {left or 'none'}")
+        for source, c in moves(todo).items():
+            print(f"  {source}: {c}")
         if not a.apply:
-            print(f"DRY: nothing written (--apply --expect-rows {len(todo)} to write)")
+            print(f"DRY: nothing written (--apply --expect-rows {len(todo)} --plan-sha256 {sha} to write)")
             return 0
         if a.expect_rows != len(todo):
             raise Refused(f"REFUSING --apply: {len(todo):,} rows to write, --expect-rows says {a.expect_rows}")
         if not todo:
             return 0
-        out = os.path.join(RECEIPTS, dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"_{os.getpid()}")
-        wrong = apply(con, todo, out)
+        out = os.path.join(RECEIPTS, dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ") + f"_{os.getpid()}")
+        wrong = apply(con, todo, out, db, body)
         print(f"{'FAILED' if wrong else 'OK'}: {len(todo):,} rows written, {wrong:,} read back wrong; {out}")
         return 1 if wrong else 0
     finally:
