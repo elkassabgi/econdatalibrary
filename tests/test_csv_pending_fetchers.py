@@ -5,6 +5,7 @@ CSV upload. A new cloud runner is one where no store file is the stored one (tes
 import datetime as dt
 import json
 import os
+import sqlite3
 import sys
 
 import pyarrow as pa
@@ -112,7 +113,19 @@ class _Eia(_Rig):
                 os.remove(self.path(key))
             return {"n_obs": 2 * len(keys)}
         self.mp.setattr(ig, "write_dataset", write_dataset)
+        self.mp.setattr(orchestrate, "_catalogue_ro", self.catalogue)
         self.published = {"A": ("1", ["A.x", "A.y"]), "B": ("1", ["B.x"])}
+        self.ids = ["A.x", "A.y", "B.x"]
+
+    def catalogue(self):
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE series (series_id TEXT PRIMARY KEY, source_id TEXT)")
+        con.executemany("INSERT INTO series VALUES (?, 'eia')", [(f"eia:{i}",) for i in self.ids])
+        con.execute("INSERT INTO series VALUES ('eia_other:A', 'eia_other')")
+        return con
+
+    def debts(self):
+        return [r["source_id"] for r in self.state.full_rederives_owed()]
 
 
 @pytest.fixture
@@ -171,12 +184,49 @@ def test_eia_a_broken_replacement_of_an_owed_part_is_not_reported(eia, monkeypat
 
 
 def test_eia_a_list_cut_at_the_cap_stays_a_debt(eia, monkeypatch):
-    assert eia.run()[0] == "ok" and eia.state.full_rederives_owed() == []
+    monkeypatch.setattr(eia.mod, "CURSOR_CAP", 3)
+    assert eia.run()[0] == "ok" and eia.debts() == [], "a list as long as the cap is complete"
     eia.published["A"] = ("2", ["A.x", "A.y"])
-    monkeypatch.setattr(eia.mod, "CURSOR_CAP", 2)
+    monkeypatch.setattr(eia.mod, "CURSOR_CAP", 1)
     eia.dies()
+    assert eia.run()[2] == ["eia:A.x"] and eia.debts() == ["eia"]
+
+
+def test_eia_the_series_are_matched_with_the_catalogue_before_the_cut(eia, monkeypatch):
+    """Seven series, three ids: a cut of the series would lose B.t. A.x.D is an id of its own and is also in table A.x."""
+    monkeypatch.setattr(eia.mod, "CURSOR_CAP", 3)
+    eia.ids = ["A.x", "A.x.D", "B.t", "B.never"]
+    eia.published = {"A": ("1", ["A.x.D", "A.x.M", "A.x.W", "A.xx.D", "A.z.M"]), "B": ("1", ["B.t.1.M", "B.t.2.M"])}
+    res = eia.mod.update(None, None)
+    assert sorted(res.series_cursors) == ["A.x", "A.x.D", "B.t"] and res.changed_keys == res.series_cursors
+    assert not res.cursor_cap_hit and "2 changed series have no catalogue id" in res.error
+    assert eia.run() == ("ok", [], ["eia:A.x", "eia:A.x.D", "eia:B.t"]) and eia.debts() == []
+
+
+def test_eia_a_dataset_without_a_catalogue_id_is_no_debt(eia):
+    eia.ids = ["B.x"]
+    eia.published = {"A": ("1", ["A.x", "A.y"])}
+    assert eia.run() == ("ok", ["A"], []) and eia.debts() == []
+    assert eia.run() == ("no_change", [], []) and eia.file("_manifest_updated.json") == {"A": "1"}
+
+
+@pytest.mark.parametrize("fault", ["no series read", "no eia id"])
+def test_eia_an_unknown_list_is_a_debt(eia, monkeypatch, fault):
+    if fault == "no eia id":
+        eia.ids = []
+    else:
+        monkeypatch.setattr(eia.mod, "cursors_from_parquet", lambda p, **k: {})
     eia.run()
-    assert [r["source_id"] for r in eia.state.full_rederives_owed()] == ["eia"]
+    assert eia.debts() == ["eia"]
+
+
+def test_eia_without_a_readable_catalogue_the_datasets_stay_pending(eia, monkeypatch):
+    def locked():
+        raise sqlite3.OperationalError("planted")
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, "_catalogue_ro", locked)
+        assert eia.run()[2] == [] and eia.pending() == ["A", "B"]
+    assert eia.run() == ("ok", [], ["eia:A.x", "eia:A.y", "eia:B.x"])
 
 
 def test_eia_a_broken_dataset_does_not_take_the_csvs_of_the_others(eia):

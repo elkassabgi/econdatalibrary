@@ -34,18 +34,24 @@ its last_updated NOT recorded, so a parser break resurfaces on a later pass inst
 
 A STAMP IS DONE ONLY AFTER THE CSV STEP (_csv_pending.py, 2026-12-23). It was noted when the file was published, so a
 pass that died before its CSV step left old CSVs that nobody owed. Until that step is finished each pass now reads the
-dataset's series again from its file, without a download. A list cut at CURSOR_CAP stays a debt: cursor_cap_hit makes
-the orchestrator book a full re-derive.
+dataset's series again from its file, without a download.
+
+THE CHANGED LIST NAMES CATALOGUE IDS (2026-12-23). A download has a catalogue id, not a store series: 268,502 ids, most
+of them tables, for about 3.8 million series. The list held series and was cut at CURSOR_CAP before anything was matched,
+so a dataset of many series and few tables lost its tail. Now the series are matched first (_changed_ids) and only a
+matched list that is still too long is cut. That cut is a debt: cursor_cap_hit makes the orchestrator book a full
+re-derive. PET alone has 93,159 ids (registry.yaml, catalog_scope), so each new PET file books it.
 """
 from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 
 from ... import blob, config
 from ...errors import TransientError
 from ..base import Result
-from ._common import CURSOR_CAP, Deadline, Tally, merge_cursors
+from ._common import CURSOR_CAP, Deadline, Tally, cursors_from_parquet
 from ._csv_pending import CsvPending, csvs_wait
 from jobs import ingest_eia as ig     # manifest + the production downloader and parser
 
@@ -113,6 +119,45 @@ def _safe(key: str) -> str:
     return key.replace("/", "_").replace(":", "_")
 
 
+def _changed_ids(paths) -> tuple:
+    """({catalogue id without 'eia:': newest date}, reason why that is not the complete list or '', series that no
+    catalogue id serves) for the series in these store files.
+
+    A series belongs to EVERY id that is the series itself or a dot-prefix of it: the rule of econdl._resolve._resolve_eia,
+    so the ids are those whose CSV reads the series. The first element is None when the catalogue holds no eia id."""
+    from ... import orchestrate                              # noqa: PLC0415 - it imports the fetchers
+    try:
+        con = orchestrate._catalogue_ro()
+        try:
+            served = {r[0][len(SOURCE) + 1:] for r in con.execute(
+                "SELECT series_id FROM series WHERE series_id >= ? AND series_id < ?", (f"{SOURCE}:", f"{SOURCE};"))}
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        raise TransientError(f"eia: the catalogue cannot be read ({e!r}), so the changed CSVs have no names; the stored "
+                             f"datasets stay pending") from e
+    if not served:
+        return None, "the catalogue holds no eia id", 0
+    ids: dict = {}
+    unread, unserved = [], 0
+    for path in paths:
+        series = cursors_from_parquet(path, key_col="series_id", cap=0)     # EIA keys on series_id; 0 = not cut
+        if not series:                                       # {} is also its answer for a file that it cannot read
+            unread.append(os.path.basename(path))
+        for key, last in series.items():
+            hit = orchestrate._dot_table_ids(key, served)
+            unserved += not hit
+            for i in hit:
+                if last > ids.get(i, ""):
+                    ids[i] = last
+    if unread:
+        return ids, f"no series read from {', '.join(unread)}", unserved
+    if len(ids) > CURSOR_CAP:
+        return ({i: ids[i] for i in sorted(ids)[:CURSOR_CAP]},
+                f"{len(ids):,} changed catalogue ids, cut at {CURSOR_CAP:,}", unserved)
+    return ids, "", unserved
+
+
 def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
@@ -131,7 +176,6 @@ def update(unit, since) -> Result:
     tally = Tally()
     published = 0
     unchanged = 0
-    cursors: dict = {}
     dl = Deadline(minutes=BUDGET_MIN)
 
     for key in sorted(ds):
@@ -182,26 +226,28 @@ def update(unit, since) -> Result:
         for p in (data_path, os.path.join(ig.META, safe + ".parquet")):
             if os.path.exists(p):
                 blob.publish_file(p)
-        merge_cursors(cursors, data_path, key_col="series_id")   # EIA keys on series_id
         published += n_rows
         tally.added_unit(n_rows, key)
         pending.replaced(key, stamp)                         # ONLY after publishing
         pending.save()                                       # now: a pass that dies later need not download it again
 
     for key in sorted(pending.owed):
-        merge_cursors(cursors, path_of(key), key_col="series_id")
         tally.revised_unit(key)
     if unchanged:
         print(f"[eia] {unchanged}/{len(ds)} dataset(s) unchanged by manifest last_updated — "
               f"skipped", flush=True)
-    cap_hit = len(cursors) >= CURSOR_CAP
-    if cap_hit:
-        print(f"[eia] cursor set hit the {CURSOR_CAP:,} cap — further changed series are not "
-              f"individually reported; cursor_cap_hit is set, so the orchestrator books a full re-derive debt",
-              flush=True)
+    ids, cut, unserved = _changed_ids([path_of(k) for k in sorted(pending.parts)]) if pending.parts else ({}, "", 0)
+    if cut:
+        print(f"[eia] the list of changed CSVs is not complete: {cut}; cursor_cap_hit is set, so the orchestrator "
+              f"books a full re-derive debt", flush=True)
     if published == 0:
         published = sum(blob.row_count(os.path.join(out_dir, f))
                         for f in blob.list_parquets(out_dir))
-    res = pending.result(tally, published, since or None, series_cursors=cursors or None)
-    res.cursor_cap_hit = cap_hit
+    res = pending.result(tally, published, since or None, series_cursors=ids or None)
+    res.cursor_cap_hit = bool(cut)
+    if pending.parts and not cut:
+        res.changed_keys = ids                               # complete; {} = no CSV reads any of these series
+    notes = [res.error, cut and f"CSV list not complete: {cut}",
+             unserved and f"{unserved:,} changed series have no catalogue id"]
+    res.error = "; ".join(x for x in notes if x) or None
     return res
