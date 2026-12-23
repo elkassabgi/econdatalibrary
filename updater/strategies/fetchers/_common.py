@@ -23,7 +23,7 @@ import os
 import re
 import time
 
-from ..base import Result
+from ..base import LIST_NOTE, Result
 from ...errors import DefinitiveError
 from . import _ended_tables
 
@@ -36,6 +36,10 @@ class HeldKeys:
         self.path, self.parts, self._have = path, parts, None
 
     def __contains__(self, prefix) -> bool:
+        return prefix in self.all()
+
+    def all(self) -> set:
+        """Every stored prefix."""
         if self._have is None:
             import pyarrow.compute as pc                                  # noqa: PLC0415
             from ... import blob                                          # noqa: PLC0415
@@ -44,7 +48,7 @@ class HeldKeys:
                 for b in blob.iter_batches(self.path, columns=["series_key"]):
                     self._have |= {":".join(k.split(":")[:self.parts])
                                    for k in pc.unique(b.column(0)).to_pylist() if k}
-        return prefix in self._have
+        return self._have
 
 
 def sane_since(stored_max, *, max_future_days=400):
@@ -343,6 +347,8 @@ class Tally:
         # gate that asks about failures sees it. `ended_ids`: the same, but a person wrote it in _ended_tables.
         self.missing = 0
         self.ended_ids: list = []
+        # HELD, AND NOT IN THE PUBLISHER'S LIST (not_listed). Never asked, so never attempted and never a failure.
+        self.unlisted_ids: list = []
 
     def added_unit(self, n: int, label=None):
         self.attempted += 1
@@ -394,6 +400,12 @@ class Tally:
             self.missing += 1
             self.transient_unit(f"{name}: {answer}, stored rows kept"
                                 + (", its _ended_tables entry is old: look again" if listed else ""))
+
+    def not_listed(self, source, names) -> None:
+        """Things of which we hold rows and which the publisher's list no longer has. The fetcher takes its work from
+        that list, so it never asks for them, and without this count they stand still in silence. The note of the pass
+        gives the number, the log gives the names. What a person wrote in _ended_tables is left out."""
+        self.unlisted_ids += sorted(n for n in set(names) if _ended_tables.state(source, n) != "ended")
 
     def structural_unit(self, label=None):
         self.attempted += 1
@@ -506,11 +518,16 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
             f"{source}: all {tally.attempted} attempted sub-units returned empty/404 over a large "
             f"window — likely a structural break, not a quiet period; existing data kept"
             + _named(tally.transient_ids))
+    unlisted = ""
+    if tally.unlisted_ids:
+        unlisted = f"; {LIST_NOTE} {len(tally.unlisted_ids)} held, not in the publisher's list"
+        print(f"[{source}] held, and not in the publisher's list any more ({len(tally.unlisted_ids)}), not asked: "
+              + ", ".join(map(str, tally.unlisted_ids)), flush=True)
     if tally.transient:
         return Result(status="partial", obs=total_rows, last_obs_date=last_obs,
                       new_vintage="date-tail", series_cursors=series_cursors, merged_rows=merged_rows,
                       error=f"{tally.transient}/{tally.attempted} sub-unit(s) transient-failed; will retry"
-                            + _named(tally.transient_ids))
+                            + _named(tally.transient_ids) + unlisted)
     if tally.deferred:
         # NOTHING FAILED — the budget simply stopped the sweep. Still `partial`, because the tick
         # did not cover everything and must not stamp a full-coverage vintage; the change is that
@@ -528,7 +545,7 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
                       new_vintage="date-tail", series_cursors=series_cursors, merged_rows=merged_rows,
                       error=(f"{tally.attempted} sub-unit(s) attempted, none failed; "
                              f"{tally.deferred} deferred by budget, not reached in this pass"
-                             + _named(tally.deferred_ids)))
+                             + _named(tally.deferred_ids) + unlisted))
     status = "ok" if (tally.added > 0 or tally.revised > 0) else "no_change"
     note = f"+{tally.added} new rows" if tally.added else "no new rows"
     if tally.revised:
@@ -545,6 +562,7 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
         note += f"; {len(tally.ended_ids)} ended by the publisher"
         print(f"[{source}] ended by the publisher (_ended_tables), stored rows kept:"
               f"{_named(tally.ended_ids)}", flush=True)
+    note += unlisted
     return Result(status=status, obs=total_rows, last_obs_date=last_obs, new_vintage="date-tail",
                   series_cursors=series_cursors, merged_rows=merged_rows, error=note)
 

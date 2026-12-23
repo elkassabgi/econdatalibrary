@@ -23,7 +23,10 @@ ROTATION_NOTE = "rotation note:"
 # held rows per table (stat_estonia, R1830's shape). A refusal or a defect is NEVER only in this note:
 # the fetcher also books it transient, which keeps the source in ATTENTION.
 MERGE_NOTE = "merge note:"
-NON_FAILURE_NOTES = ("csv coverage note:", NOT_HOSTED_NOTE, ROTATION_NOTE, MERGE_NOTE,
+# The same kind of tail for things that we hold and that the publisher's list no longer has (Tally.not_listed). No
+# request failed, so it is no failure; the names are in the log of the pass.
+LIST_NOTE = "list note:"
+NON_FAILURE_NOTES = ("csv coverage note:", NOT_HOSTED_NOTE, ROTATION_NOTE, MERGE_NOTE, LIST_NOTE,
                      "probe note:")      # = PROBE_NOTE (defined with the probe stamp, below)
 
 # nominal days between upstream updates per cadence (0.9 slack applied in cadence_due)
