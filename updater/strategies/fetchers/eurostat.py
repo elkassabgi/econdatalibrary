@@ -67,7 +67,7 @@ GZIP_MAGIC = bytes([0x1F, 0x8B])   # a .csv.gz body served with a CSV Content-Ty
 NEWLINE_BYTE = bytes([0x0A])
 CR_BYTE = bytes([0x0D])
 CRLF_BYTES = bytes([0x0D, 0x0A])
-# The variable is for a desktop campaign only: that computer holds a 60,000,000-line body, the runner does not.
+# The variable is for a desktop campaign only. Not measured: the peak memory of a body over 20,000,000 lines.
 # A flow booked too_big under the lower ceiling is tried again as soon as the ceiling covers its size.
 MAX_FLOW_ROWS = int(os.environ.get("AQUEDUCT_EUROSTAT_MAX_ROWS") or 20_000_000)
 CSV_ACCEPT = "text/html,*/*"   # Eurostat ignores Accept; format is in the query
@@ -361,18 +361,6 @@ def _since_param(since: str | None) -> str:
     return f"&startPeriod={d.year:04d}"  # year granularity is safe across all freqs
 
 
-def _month_param(since) -> str:
-    """&startPeriod= with the stored month, for a flow that is not annual (an annual date is 31 December, and
-    _since_param already asks for exactly that year); "" when there is no narrower request."""
-    if not since:
-        return ""
-    try:
-        d = since if isinstance(since, _dt.date) else _dt.date.fromisoformat(str(since)[:10])
-    except Exception:
-        return ""
-    return "" if (d.month, d.day) == (12, 31) else f"&startPeriod={d.year:04d}-{d.month:02d}"
-
-
 def _ask(flow_id, params, session):
     """(body or None, the HTTP status of the answer)."""
     seen: dict = {}
@@ -401,24 +389,19 @@ def fetch_flow(flow_id, meta, since, session):
     # on ef_mp_soil, ef_lsk_main and ef_mp_mne: with &startPeriod=2020 HTTP 413 "EXTRACTION_TOO_BIG ...
     # max authorised is 5000000"; without it HTTP 200. The flow then ended `structural` in every pass and
     # never took a new release (16 ef_* flows since 2026-12-02). So ask for the whole dataset, as the
-    # prepared .csv.gz (_parse_csv reads it by its magic bytes); the merge drops the overlap. The whole dataset
-    # comes before a narrower filter because it also holds the revisions of the older periods.
+    # prepared .csv.gz (_parse_csv reads it by its magic bytes); the merge drops the overlap.
+    # NO NARROWER FILTER (review N1 of PR 387). Countries report at different times: migr_asyumpctm on 2026-12-23
+    # ends 2026-11 for 2, 2026-10 for 22, 2026-09 for 6, 2026-07 for Iceland and 2026-06 for France. A request from the newest
+    # stored month would never get the late values, and the flow would read `ok`. A flow that is too big whole
+    # stays `too_big`, where the retry note names it, until a computer with a higher ceiling takes it.
     values = meta.get("values") or 0
     if values > MAX_FLOW_ROWS:              # the catalogue says it cannot fit: no download only to count lines
         print(f"[eurostat] {flow_id}: the period filter was refused (HTTP 413) and the whole dataset holds "
               f"{values:,} values, over the {MAX_FLOW_ROWS:,} ceiling", flush=True)
-        out = {"rows": values}, "too_big"
-    else:
-        print(f"[eurostat] {flow_id}: the request from {tail.rsplit('=', 1)[1]} was refused (HTTP 413); asking "
-              f"for the whole dataset", flush=True)
-        out = _table(flow_id, _ask(flow_id, "&compressed=true", session)[0])
-    narrow = _month_param(since)
-    if out[1] == "too_big" and narrow:
-        got = _table(flow_id, _ask(flow_id, narrow, session)[0])
-        if got[1] == "ok":
-            print(f"[eurostat] {flow_id}: took the narrower request {narrow[1:]} instead", flush=True)
-            return got
-    return out
+        return {"rows": values}, "too_big"
+    print(f"[eurostat] {flow_id}: the request from {tail.rsplit('=', 1)[1]} was refused (HTTP 413); asking "
+          f"for the whole dataset", flush=True)
+    return _table(flow_id, _ask(flow_id, "&compressed=true", session)[0])
 
 
 def _table(flow_id, content):

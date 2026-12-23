@@ -90,7 +90,7 @@ def test_the_row_ceiling_holds_on_the_whole_dataset(publisher, monkeypatch):
     monkeypatch.setattr(eurostat, "MAX_FLOW_ROWS", 1)
     publisher(None, gzip.compress(WHOLE))
     assert eurostat.fetch_flow("ef_x", {}, "2020-12-31", None) == ({"rows": 2}, "too_big")
-    assert len(publisher.urls) == 2, "an annual flow has no narrower request"
+    assert len(publisher.urls) == 2
 
 
 # ---- E1: only 413 opens the whole dataset ---------------------------------------------------------
@@ -126,19 +126,32 @@ def test_the_size_in_the_catalogue_saves_the_download(publisher):
     assert out == ({"rows": 40_910_661}, "too_big") and len(publisher.urls) == 1
 
 
-def test_a_monthly_flow_that_is_too_big_whole_takes_the_narrower_request(publisher):
-    month = (HEADER + "ESTAT:M(1.0),22/12/26 23:00:00,M,FR,2026-10,1.0,\n").encode()
-    publisher(None, gzip.compress(WHOLE), month=month)
-    table, status = eurostat.fetch_flow("migr_x", {"values": 40_910_661}, "2026-10-01", None)
-    assert status == "ok" and table.num_rows == 1
-    assert publisher.urls[-1].endswith("&startPeriod=2026-10")
+# migr_asyumpctm as the publisher had it on 2026-12-23: the last month with a value differs by country.
+LATE = {"LI": "2026-11", "DE": "2026-10", "BG": "2026-09", "IS": "2026-07", "FR": "2026-06"}
+ASYUM = {"vintage": "22.12.2026", "end": "2026-11", "values": 6_948_189}
 
 
-def test_a_whole_dataset_that_fits_comes_before_the_narrower_request(publisher):
-    """It also holds the revisions of the older periods."""
-    publisher(None, gzip.compress(WHOLE), month=TAIL)
-    table, _ = eurostat.fetch_flow("migr_x", {"values": 2}, "2026-10-01", None)
-    assert table.num_rows == 2
+def _asyum(countries):
+    rows = [f"ESTAT:MIGR_ASYUMPCTM(1.0),22/12/26 23:00:00,M,{c},{m},1.0,\n" for c, m in countries.items()]
+    return (HEADER + "".join(rows)).encode()
+
+
+def test_late_countries_arrive_with_the_whole_dataset(publisher):
+    """The store already holds 2026-11 (LI). France's June and Bulgaria's September must still come in."""
+    publisher(None, gzip.compress(_asyum(LATE)), month=_asyum({"AT": "2026-11"}))
+    table, status = eurostat.fetch_flow("migr_asyumpctm", ASYUM, "2026-11-01", None)
+    assert status == "ok" and {k.split("geo=")[1] for k in table.column("series_key").to_pylist()} == set(LATE)
+    assert not [u for u in publisher.urls if "startPeriod=2026-" in u], "never a request from one month"
+
+
+def test_a_monthly_flow_that_is_too_big_whole_is_parked_and_never_ok(publisher, monkeypatch):
+    publisher(None, gzip.compress(_asyum(LATE)), month=_asyum({"AT": "2026-11"}))
+    big = dict(ASYUM, values=40_910_661)
+    assert eurostat.fetch_flow("migr_asyumpctm", big, "2026-11-01", None) == ({"rows": 40_910_661}, "too_big")
+    monkeypatch.setattr(eurostat, "MAX_FLOW_ROWS", 3)                # the catalogue gives no size: counted instead
+    out = eurostat.fetch_flow("migr_asyumpctm", dict(ASYUM, values=None), "2026-11-01", None)
+    assert out == ({"rows": 5}, "too_big")
+    assert not [u for u in publisher.urls if "startPeriod=2026-" in u]
 
 
 def test_a_new_release_judges_a_parked_flow_again():
