@@ -5,6 +5,7 @@ Same planted store and publisher stub as test_rekey_hagstofa_tables.py (everythi
 """
 from __future__ import annotations
 
+import datetime as dt
 import io
 import json
 
@@ -163,3 +164,45 @@ def test_verify_passes_and_catches_a_lost_ended_series(world):
     world.s3.obj[PQ_KEY] = b.getvalue()
     rc, out = world.run(Pub(new_vars()), "--verify", rp)
     assert rc == T.DEFECT and "the ended series" in out
+
+
+# ==== --by-values: the series that labels cannot match ===============================================================
+def test_a_table_with_no_labels_entry_is_matched_by_its_rows(world):
+    """UNPROVEN in the dry run of 2026-12-07: no labels entry. Every stored row is in one release series."""
+    world.plant(labels=labels_doc(entry=False))
+    rc, out, r = world.dry()
+    assert rc == T.REFUSED and r["identity"] == "LOST" and "matched_by_value" not in r["groups"]
+    rc, out = world.run(Pub(new_vars()), "--table", TABLE, "--by-values", TABLE)
+    r = world.receipt()
+    assert rc == T.OK, out
+    assert r["identity"] == "SAME" and r["groups"]["matched_by_value"] == 6 and r["groups"]["old_only"] == 0
+    assert r["values_on_shared_dates"]["differ"] == 0 and r["matched_unmatched_rows"]["rows"] == 0
+    rc, out = _apply(world, r, "--by-values", TABLE)
+    assert rc == T.OK, out
+    assert not [k for k, _d, _v in _of(world, PRE) if "Kyn=0" in k]
+
+
+def _series(*values):
+    return {dt.date(2000 + i, 12, 31): v for i, v in enumerate(values)}
+
+
+def test_a_value_pair_needs_every_row_and_one_candidate_on_both_sides():
+    s = _series(1.0, 2.0, 3.0, 4.0, 5.0)
+    more = _series(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+    vp = lambda old, new: T.value_pairs(set(old), set(new), old, new)  # noqa: E731
+    assert vp({"o": s}, {"n": more, "x": _series(9.0, 9.0)}) == {"o": "n"}
+    assert vp({"o": s}, {"n": _series(1.0, 2.0, 3.0, 4.0, 5.1)}) == {}, "one revised value is no proof"
+    assert vp({"o": s}, {"n": _series(1.0, 2.0, 3.0, 4.0)}) == {}, "one missing row is no proof"
+    assert vp({"o": s}, {"n": more, "m": s}) == {}, "two release series hold the rows"
+    assert vp({"o": s, "p": s}, {"n": more}) == {}, "two stored series want one release series"
+    assert vp({"o": _series(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)}, {"n": _series(*[0.0] * 9)}) == {}, "a flat series"
+
+
+def test_the_values_flag_and_the_ended_flag_work_together(world):
+    """What the rows prove goes to the new series; only the rest is kept as ended."""
+    extra = [(f"{PRE}:Kyn=0:Eining=2", END(y), 5.0) for y in OLD_YEARS]
+    world.plant(rows=stored_rows(extra_old=extra), labels=labels_doc(entry=False))
+    rc, out = world.run(Pub(new_vars()), "--table", TABLE, "--by-values", TABLE, "--keep-ended", TABLE)
+    r = world.receipt()
+    assert rc == T.OK, out
+    assert r["groups"]["matched_by_value"] == 6 and r["ended"]["series"] == 1

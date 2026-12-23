@@ -432,8 +432,43 @@ def map_dimensions(old_dims: set, old_map: dict, new_map: dict) -> dict:
     return {d: nd for d, nd in out.items() if len(hits[nd]) == 1}
 
 
+# --by-values: a stored series needs this many DIFFERENT values before its rows can name a release series. A short
+# or flat series (all zeros) sits in many release series by chance.
+MIN_DISTINCT_VALUES = 5
+
+
+def value_pairs(old_only: set, free: set, stored: dict, fresh: dict) -> dict:
+    """{old key: release key} for the stored series that labels could not match and whose rows name one release series.
+
+    The proof is containment, not likeness: EVERY stored row (date and value) is in the release series, exactly one
+    free release series holds them all, and no other stored series points at it. So a pair can never drop a stored
+    row, whatever the two series are called. A revised value, a tie or a series with fewer than MIN_DISTINCT_VALUES
+    different values gives no pair: the series stays old-only."""
+    at = defaultdict(set)
+    for k in free:
+        for d, v in fresh[k].items():
+            at[(d, v)].add(k)
+    found = {}
+    for k in old_only:
+        rows = stored[k]
+        if len(set(rows.values())) < MIN_DISTINCT_VALUES:
+            continue
+        cand = None
+        for d, v in rows.items():
+            here = at.get((d, v), set())
+            cand = set(here) if cand is None else cand & here
+            if not cand:
+                break
+        if cand and len(cand) == 1:
+            found[k] = next(iter(cand))
+    times = defaultdict(int)
+    for n in found.values():
+        times[n] += 1
+    return {k: n for k, n in found.items() if times[n] == 1}
+
+
 def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None, new_map: dict,
-                 agree=None) -> dict:
+                 agree=None, by_values=None) -> dict:
     """The F4 groups. Returns {"pairs": {old key: new key}, "by_label": n, "by_key": n, "by_key_shared": n,
     "old_only": set, "new_only": set, "relabelled_same_key": n, "dim_map": {...}}.
 
@@ -495,6 +530,10 @@ def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None
                 by_key_shared += 1
     relabelled = sum(1 for k, s in osig.items() if s is not None and k in new_keys and pairs.get(k) != k)
     old_only = set(old_keys) - set(pairs)
+    by_value = by_values(old_only, set(new_keys) - taken) if by_values is not None else {}      # --by-values
+    pairs.update(by_value)
+    taken |= set(by_value.values())
+    old_only -= set(by_value)
 
     def cause(k):
         # WHY an old-only key has no counterpart - from the cause, never from the shared None sentinel (AR-371 B1)
@@ -529,7 +568,7 @@ def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None
     for k in old_only:
         causes[cause(k)] += 1
     return {"pairs": pairs, "by_label": by_label, "by_key": by_key, "by_key_shared": by_key_shared,
-            "old_only": old_only,
+            "by_value": len(by_value), "old_only": old_only,
             "new_only": set(new_keys) - taken, "relabelled_same_key": relabelled, "dim_map": dim_map,
             "old_only_causes": dict(sorted(causes.items())), "name_mix": mixed_names}
 
@@ -565,7 +604,7 @@ def _catalog_title(cat_body: bytes | None, db: str, path: str):
 
 
 def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, labels_body: bytes | None,
-            catalog_body: bytes | None, keep_ended: bool = False) -> tuple[dict, dict]:
+            catalog_body: bytes | None, keep_ended: bool = False, by_values: bool = False) -> tuple[dict, dict]:
     """(receipt, work) - work holds the tables the write needs."""
     tbl = read_parquet(parquet_body)
     mask = target_mask(tbl, prefix)
@@ -588,7 +627,8 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
     def agree(k):
         # EVERY stored row of k is in the release under k with an equal value: dropping this copy loses nothing
         return bool(stored[k]) and all(d in fresh[k] and H._same(v, fresh[k][d]) for d, v in stored[k].items())
-    m = match_series(st_keys, nw_keys, prefix, old_map, got["labels"], agree=agree)
+    m = match_series(st_keys, nw_keys, prefix, old_map, got["labels"], agree=agree,
+                     by_values=(lambda o, n: value_pairs(o, n, stored, fresh)) if by_values else None)
     shared = equal = 0
     examples = []
     rel_start = min(d for _k, d, _v in got["rows"])
@@ -690,6 +730,8 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
         "title_same_after_year_strip": (H._norm_title(cat_title) == H._norm_title(got.get("title"))
                                         if cat_title and got.get("title") else None),
     }
+    if by_values:                         # only then, as below
+        body["groups"]["matched_by_value"] = m["by_value"]
     if keep_ended:                        # only then: a receipt without the flag keeps its form and its sha256
         body["ended"] = ended_info
         body["other_rows_after"], body["other_rows_after_sha256"] = rows_digest(other)
@@ -742,7 +784,8 @@ def refusals(rec: dict, table: str, a) -> list[str]:
                    f"the release's span that it does not carry and would leave serving (examples in the receipt) - "
                    f"the owner's decision (--allow-row-loss {table})")
     g = rec["groups"]
-    matched = g["matched_by_label"] + g["matched_by_key_no_label"] + g.get("matched_by_key_onto_label_target", 0)
+    matched = g["matched_by_label"] + g["matched_by_key_no_label"] + g.get("matched_by_key_onto_label_target", 0) \
+        + g.get("matched_by_value", 0)
     if matched and rec["values_on_shared_dates"]["compared"] == 0 and a.allow_row_loss != table and not kept:
         why.append(f"values: {matched} series matched, but 0 stored (series, date) pairs were compared with the "
                    f"release - no value evidence that the release carries the stored data (--allow-row-loss {table})")
@@ -754,10 +797,11 @@ def refusals(rec: dict, table: str, a) -> list[str]:
     if vd and a.allow_value_change != table:
         why.append(f"values: {vd} matched (series, date) pair(s) carry another value in the release (a re-based index "
                    f"or a revision, examples in the receipt) - the owner's decision (--allow-value-change {table})")
-    if not kept and not rec["stored_labels_entry"] and (rec["groups"]["old_only"] or rec["rekeyed_pairs"]
-                                           or rec["groups"]["matched_by_key_no_label"] < rec["stored_series"]):
+    # without a labels entry only an equal key or the series' own rows (--by-values) can name its new key
+    named = rec["groups"]["matched_by_key_no_label"] + rec["groups"].get("matched_by_value", 0)
+    if not kept and not rec["stored_labels_entry"] and (rec["groups"]["old_only"] or named < rec["stored_series"]):
         why.append("no stored _labels.json entry for this table, and stored keys the release does not have: no "
-                   "label match is possible and no fallback is reviewed (K6)")
+                   "label match is possible (K6); --by-values can match a series by all its rows")
     if rec["release"]["dup_fetched"]:
         why.append(f"{rec['release']['dup_fetched']} repeated (series_key, obs_date) in the release")
     if rec["dup_after"]:
@@ -960,7 +1004,7 @@ def print_receipt(rec: dict) -> None:
          f"{rec['stored_schemes']}; labels entry {'yes' if rec['stored_labels_entry'] else 'NO'}")
     _say(f"{rec['table']}: IDENTITY {rec['identity']} | matched by label {g['matched_by_label']:,} (re-keyed "
          f"{rec['rekeyed_pairs']:,}), by key with no label {g['matched_by_key_no_label']:,} (+ "
-         f"{g.get('matched_by_key_onto_label_target', 0):,} mixed-scheme copies), OLD ONLY {g['old_only']:,} "
+         f"{g.get('matched_by_key_onto_label_target', 0):,} mixed-scheme copies), by value {g.get('matched_by_value', 0):,}, OLD ONLY {g['old_only']:,} "
          f"({rec['old_only_rows']:,} rows), new only {g['new_only']:,}, same key + different label "
          f"{g['same_key_different_label']:,} | values on shared dates {rec['values_on_shared_dates']['compared']:,}, "
          f"differ {rec['values_on_shared_dates']['differ']:,}")
@@ -1011,7 +1055,8 @@ def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
             return REFUSED
         lab_body, lab_etag = store.read(keys["labels"])
         cat_body, _ce = store.read(keys["catalog"])
-        rec, work = measure(db, path, prefix, got, pq_body, lab_body, cat_body, keep_ended=a.keep_ended == table)
+        rec, work = measure(db, path, prefix, got, pq_body, lab_body, cat_body, keep_ended=a.keep_ended == table,
+                            by_values=a.by_values == table)
         rec.update(measured_utc=_utc(), store=store.mode, etag_parquet_at_measure=pq_etag,
                    etag_labels_at_measure=lab_etag, ci_writer_gate_at_start=a._gate0, cut_over=cutover.is_cut_over())
         print_receipt(rec)
@@ -1290,6 +1335,10 @@ def _parser() -> argparse.ArgumentParser:
                          "release's span that it lacks (or matched series with nothing compared), naming THIS table")
     ap.add_argument("--allow-value-change", default=None, metavar="DB/PATH.px",
                     help="--apply: the owner's yes to matched series whose values differ, naming THIS table")
+    ap.add_argument("--by-values", default=None, metavar="DB/PATH.px",
+                    help="dry run and --apply: also match a stored series that labels cannot match, when all its rows "
+                         f"(at least {MIN_DISTINCT_VALUES} different values) are in exactly one free release series, "
+                         "naming THIS table")
     ap.add_argument("--keep-ended", default=None, metavar="DB/PATH.px",
                     help="dry run and --apply: keep the stored series the release does not carry in full, unchanged, "
                          "under the id '<leaf>-ended.px', naming THIS table")
@@ -1398,7 +1447,7 @@ def main(argv=None, session=None) -> int:
         return REFUSED
     for flag, val in (("--allow-lost", a.allow_lost), ("--allow-history-loss", a.allow_history_loss),
                       ("--allow-row-loss", a.allow_row_loss), ("--allow-value-change", a.allow_value_change),
-                      ("--keep-ended", a.keep_ended)):
+                      ("--by-values", a.by_values), ("--keep-ended", a.keep_ended)):
         if val is not None and val not in a.table:
             _say(f"REFUSED: {flag} names {val!r}, which is not the table of this run")
             return REFUSED
