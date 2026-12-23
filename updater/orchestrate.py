@@ -1495,7 +1495,11 @@ def _csv_step_lost(source_id: str, tripped: bool, failed, deferred, note) -> boo
     * A csv phase that its fence ended books nothing for the others.
     * Failed and deferred ids are in csv_retry_queue. That pays only where the store files stay: a later cloud runner
       does not have the file.
-    * A crash before the ids were known queues nothing."""
+    * A crash before the ids were known queues nothing.
+
+    NOT seen here: a pass in which no changed key has a catalogue id. Its note demotes the pass, but the receipt is
+    recorded, so for a source without `desktop_owed` the parts are settled and nobody owes those keys (as before
+    the receipt existed). To hold the receipt back would report the same unmapped keys in each pass."""
     if _csv_misses(source_id) == "desktop_owed":
         return False
     if tripped:

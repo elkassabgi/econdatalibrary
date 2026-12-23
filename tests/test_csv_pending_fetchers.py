@@ -261,6 +261,21 @@ def test_fed_board_a_broken_release_does_not_take_the_csvs_of_the_others(fed):
         fed.mod.update(None, None)
 
 
+def test_fed_board_a_broken_replacement_of_an_owed_release_is_not_reported(fed, monkeypatch):
+    """ingest_release writes in place: after a break the file is not the stored one, so nothing is read from it."""
+    fed.dies()
+    fed.published["A"] = ("h2", ["x", "y"])
+    real = fed.mod.ig.ingest_release
+
+    def broken(rel, z):
+        real(rel, z)
+        raise OSError("planted")
+    with monkeypatch.context() as m:
+        m.setattr(fed.mod.ig, "ingest_release", broken)
+        assert fed.run() == ("partial", ["A"], ["fed_board:B:x"])
+    assert fed.run() == ("ok", ["A"], ["fed_board:A:x", "fed_board:A:y"])
+
+
 # ---- ilostat -----------------------------------------------------------------------------------------------------
 class _Ilo(_Rig):
     """published: {indicator: last.update}. `budget`: how many indicators one pass may start."""
@@ -358,6 +373,20 @@ def test_ilostat_a_pass_killed_in_the_middle_leaves_the_names_of_what_it_publish
     assert ilo.run() == ("ok", list("ABDEC"), _ilo_ids("ABCDE"))
 
 
+def test_ilostat_a_broken_replacement_of_an_owed_indicator_is_not_reported(ilo, monkeypatch):
+    ilo.dies()
+    ilo.published["A"] = "2"
+    real = ilo.mod.ig.process_one
+
+    def broken(ds):
+        real(ds)
+        raise OSError("planted")
+    with monkeypatch.context() as m:
+        m.setattr(ilo.mod.ig, "process_one", broken)
+        assert ilo.run() == ("partial", ["A"], _ilo_ids("BCDE"))
+    assert ilo.run() == ("ok", ["A"], ["ilostat:A"])
+
+
 # ---- noaa --------------------------------------------------------------------------------------------------------
 class _Noaa(_Rig):
     """published: {dataset: (validator, observations; 0: the archive melts to nothing)}"""
@@ -421,6 +450,21 @@ def test_noaa_a_newer_archive_is_downloaded_although_the_older_one_is_owed(noaa)
     noaa.dies()
     noaa.published["gsom"] = ("v2", 8)
     assert noaa.run() == ("partial", ["gsom", "gsoy"], [])
+
+
+@pytest.mark.parametrize("second", [("v2", 8), ("v2", 0)])
+def test_noaa_an_older_validator_again_does_not_hide_the_stored_archives(noaa, second):
+    """A noted, B stored and the pass dies, A again: the store holds B, the CSVs are of A. With no observation in one
+    archive of B the mark has no validator."""
+    noaa.run()
+    noaa.run()
+    noaa.state.clear_full_rederive_owed("noaa")
+    noaa.published["gsom"] = ("v2", 8)
+    noaa.published["gsoy"] = second
+    noaa.dies()
+    noaa.published = {"gsom": ("v1", 7), "gsoy": ("v1", 3)}
+    assert noaa.run() == ("partial", ["gsom", "gsoy"], []) and noaa.debts() == ["noaa"]
+    assert noaa.run() == ("no_change", [], [])
 
 
 def test_noaa_a_broken_archive_is_downloaded_again_and_the_other_one_is_a_debt(noaa):

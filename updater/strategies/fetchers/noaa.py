@@ -230,7 +230,8 @@ def update(unit, since) -> Result:
         return _stored(pending, pending.parts[ARCHIVES][1]["rows"], tally, since)
     sidecar = _load(out_dir)
 
-    if cur and sidecar.get("validator") == cur:
+    # Not while something is pending: the store then holds other archives than the ones that the sidecar names.
+    if cur and not pending.parts and sidecar.get("validator") == cur:
         print(f"[noaa] both archives unchanged ({cur}) — skipped", flush=True)
         return finalize(tally, sidecar.get("rows", 0), since or None, source=SOURCE)
 
