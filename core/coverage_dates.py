@@ -85,6 +85,19 @@ def bind(store) -> None:
     _store = store
 
 
+def header(body: bytes) -> list:
+    """The column names of a CSV, gzipped or not."""
+    raw = io.BytesIO(body)
+    with io.TextIOWrapper(gzip.GzipFile(fileobj=raw) if body[:2] == b"\x1f\x8b" else raw, encoding="utf-8",
+                          newline="") as fh:
+        return next(csv.reader(fh))
+
+
+def value_column(head: list, series_id: str = "") -> "str | None":
+    """The column that holds the values: one of MEASURES, else the one that the id names last. None: no such column."""
+    return next((c for c in (*MEASURES, series_id.rsplit(":", 1)[-1]) if c in head and c != "obs_date"), None)
+
+
 def span(body: bytes, time_in_key: "str | None" = None, series_id: str = "") -> tuple:
     """(first obs_date, last obs_date, None) over the rows that have a value, of a CSV gzipped or not; or
     (None, None, reason). A CSV with no value column (MEASURES, or the last part of the id) counts every dated row."""
@@ -92,13 +105,11 @@ def span(body: bytes, time_in_key: "str | None" = None, series_id: str = "") -> 
     import pyarrow.compute as pc                                         # noqa: PLC0415
     import pyarrow.csv as pacsv                                          # noqa: PLC0415
     gz = body[:2] == b"\x1f\x8b"
-    raw = io.BytesIO(body)
-    with io.TextIOWrapper(gzip.GzipFile(fileobj=raw) if gz else raw, encoding="utf-8", newline="") as fh:
-        head = next(csv.reader(fh))
+    head = header(body)
     if "obs_date" not in head:
         return None, None, NO_COLUMN
     key = next((c for c in ("series_key", "series_id") if c in head), None) if time_in_key else None
-    measure = next((c for c in (*MEASURES, series_id.rsplit(":", 1)[-1]) if c in head and c != "obs_date"), None)
+    measure = value_column(head, series_id)
     cols = ["obs_date"] + [c for c in (measure, key) if c in head]
     reader = pacsv.open_csv(
         pa.input_stream(io.BytesIO(body), compression="gzip" if gz else None),
