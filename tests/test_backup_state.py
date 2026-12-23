@@ -159,9 +159,12 @@ def test_without_a_record_only_a_set_of_the_same_day_is_calm(look):
     by_hand = status(newest_utc="2027-01-05T16:00:00+00:00")          # 10:00 Chicago on the 5th
     rows, line = look(by_hand, None)
     assert rows == [] and "0 nights old" in line and "First nightly backup: this night" in line
-    for days, age in ((1, "1 night old"), (2, "2 nights old (must be 1)")):               # the plan (S13) quotes this text
-        assert red(look(by_hand, None, NOW + dt.timedelta(days=days))) == \
-            f"newest good set: {age}; the nightly runner has written no record"
+    # the plan (S13) quotes these two texts
+    assert red(look(by_hand, None, NOW + dt.timedelta(days=1))) == \
+        "newest good set: 1 night old; the nightly runner has written no record; the tool says good, the two do not agree"
+    late = alarm("too_old", newest_utc=by_hand["newest_utc"])         # 52 h old: over the tool's limit too
+    assert red(look(late, None, NOW + dt.timedelta(days=2))) == \
+        "newest good set: 2 nights old (must be 1); the nightly runner has written no record"
     assert "no record" in red(look(status(), None)), "good sets each night, and a runner that cannot write its record"
 
 
