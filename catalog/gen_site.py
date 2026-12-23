@@ -3568,8 +3568,8 @@ def index_nys_claims(n_nys, nys_note):
          '<h2 class="section-title">Every source licensed for re-hosting</h2>'),
         ("<p>Every dataset here is served from our store",
          "<p>Each of these datasets is served from our store"),
-        ("Licensed for re-hosting, with Python and R clients ready to go.</p>",
-         "Licensed for re-hosting, with Python and R clients ready to go." + esc(nys_note) + "</p>"),
+        ('Licensed for re-hosting, with <a href="api.html#clients">Python and R examples</a>.</p>',
+         'Licensed for re-hosting, with <a href="api.html#clients">Python and R examples</a>.' + esc(nys_note) + "</p>"),
         ("we simply don't list it — no dead-end pages, no teasers. The moment a publisher grants permission, its "
          "data appears here as a full download.</p>",
          "we simply don't list it — no teasers. A listed source that the API does not serve yet is marked “not yet "

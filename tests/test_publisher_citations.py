@@ -21,8 +21,8 @@ def G():
     return mod
 
 
-def _rec(G, sid):
-    src = {"name": "Old name", "license_id": "x", "homepage": "https://example.org", "attribution": "Old credit",
+def _rec(G, sid, name="Old name"):
+    src = {"name": name, "license_id": "x", "homepage": "https://example.org", "attribution": "Old credit",
            "terms_url": "https://example.org/terms"}
     return G.build_record(sid, src, LIC, {"n_series": 5}, {}, dict(STORED))
 
@@ -48,9 +48,16 @@ def test_the_date_of_the_last_update_comes_from_one_place(G):
 
 def test_the_page_prints_citation_and_note(G):
     e = G.PUBLISHER_CITATIONS["maddison"]
-    page = G.render_dataset_page(_rec(G, "maddison"))
+    # the registry's kind of name: a page whose description is under 50 characters is refused (PR #294), and
+    # that floor is not lowered for a fixture. The next test pins the refusal.
+    page = G.render_dataset_page(_rec(G, "maddison", "University of Groningen — Maddison Project Database"))
     assert f"<p>{html.escape(e['citation'])}</p></div>\n<p class=\"proc\">{html.escape(e['note'])}</p>" in page
     assert "The old text" not in page and "Old credit" not in page
+
+
+def test_a_page_with_a_stub_description_is_still_refused(G):
+    with pytest.raises(SystemExit, match="maddison schema.org Dataset description is under 50 characters"):
+        G.render_dataset_page(_rec(G, "maddison"))
 
 
 def test_control_a_source_without_an_entry_keeps_its_stored_text(G):
