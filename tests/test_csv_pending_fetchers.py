@@ -386,9 +386,10 @@ def test_eia_the_retry_queue_takes_the_lock(eia):
     assert "region_locked" not in left and writer_lock.owner("eia_writer")["pid"] == os.getpid()
 
 
-def test_eia_the_retry_queue_that_loses_the_race_for_the_lock_leaves_the_ids(eia, monkeypatch):
+@pytest.mark.parametrize("error", [SystemExit, PermissionError])
+def test_eia_the_retry_queue_that_does_not_get_the_lock_leaves_the_ids(eia, monkeypatch, error):
     def lost(name, what):
-        raise SystemExit("planted")
+        raise error("planted")
     monkeypatch.setattr(writer_lock, "hold", lost)
     eia.state.enqueue_csv_retry("eia", ["eia:A.x"], "planted")
     left = orchestrate._drain_csv_retry_queue(types.SimpleNamespace(source_id="eia"), object(), eia.state)

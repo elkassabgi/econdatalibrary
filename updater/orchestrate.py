@@ -2669,7 +2669,7 @@ def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, sk
             # would write older rows over the other. usda's own ingest takes its lock in this process, so not here.
             try:
                 writer_lock.hold(_REGION_LOCKS["eia"], "the csv retry drain")
-            except SystemExit as e:
+            except (SystemExit, OSError) as e:
                 _held = writer_lock.owner(_REGION_LOCKS["eia"]) or {"pid": None, "what": str(e)[:200]}
         if _held is not None and _held.get("pid") != os.getpid():
             print(f"[orchestrator] csv retry drain skipped for {unit.source_id}: "

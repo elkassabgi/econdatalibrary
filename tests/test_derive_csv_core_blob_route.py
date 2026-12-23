@@ -130,6 +130,19 @@ def test_a_campaign_that_goes_on_counts_from_its_first_start(core_run):
     assert csv_proof.started_of("zz") == EARLY
 
 
+def test_a_run_that_is_killed_leaves_no_older_proof(core_run):
+    """It wrote CSVs, perhaps from an older file, and never reached the count."""
+    csv_proof.finish("zz", "an earlier run", "2026-01-01T00:00:00+00:00", {"x"}, {"x"}, whole=True)
+    assert csv_proof.started_of("zz")
+
+    class Killed(Store):
+        def put_atomic(self, key, data, plain=False):
+            raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        core_run(Killed())
+    assert csv_proof.started_of("zz") is None
+
+
 def test_a_cutoff_in_the_future_is_refused(core_run):
     """It skips nothing, and the proof would pay a debt that is booked during the run."""
     store = Store()
@@ -314,6 +327,24 @@ def test_usda_is_complete_only_when_each_catalogued_table_is_written(pre_t0, mon
     if fault:
         with open(csv_proof.missing_path("usda"), encoding="utf-8") as f:
             assert f.read() == "usda:A|B|D\n"
+
+
+def test_usda_a_run_that_is_killed_leaves_no_older_proof(pre_t0, monkeypatch):
+    m = _bulk("derive_usda_bulk", pre_t0, monkeypatch)
+    monkeypatch.setattr(m, "_files", lambda: ["unused.parquet"])
+    monkeypatch.setattr(m, "_catalogued", lambda: {"usda:A|B|C"})
+    monkeypatch.setattr(m, "_stream", lambda q, files: iter([("usda:A|B|C", [("k", "2024-01-01", 1.0)])]))
+    csv_proof.finish("usda", "an earlier run", "2026-01-01T00:00:00+00:00", {"x"}, {"x"}, whole=True)
+    assert csv_proof.started_of("usda")
+
+    def killed(store, key, body):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(dc, "_put_with_backoff", killed)
+    _route(monkeypatch, Store())
+    monkeypatch.setattr(sys, "argv", ["x", "--bucket", "econ-data", "--verify", "0"])
+    with pytest.raises(KeyboardInterrupt):
+        m.main()
+    assert csv_proof.started_of("usda") is None
 
 
 def test_usda_stops_when_the_store_does_not_answer(pre_t0, monkeypatch, capsys):

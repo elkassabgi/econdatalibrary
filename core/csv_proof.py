@@ -111,6 +111,13 @@ def moved(got: "dict | None", bucket: str) -> list:
     return out
 
 
+def forget(source: str) -> None:
+    """Call it just before the first upload. From here on the proof of an earlier run does not speak for the CSVs, and a
+    run that is killed never reaches finish()."""
+    if os.path.exists(proof_path(source)):
+        os.remove(proof_path(source))
+
+
 def finish(source: str, tool: str, started: str, owed, written, skipped=(), whole: bool = False) -> int:
     """Compare the ids that were owed with the ids that were written. 1: some are missing, and a file names them.
 
@@ -126,8 +133,8 @@ def finish(source: str, tool: str, started: str, owed, written, skipped=(), whol
           f"{len(left) - len(missing):,}, not written {len(missing):,}", flush=True)
     os.makedirs(PROOF_DIR, exist_ok=True)
     proved = bool(whole and owed and not left)
-    if not proved and os.path.exists(proof_path(source)):
-        os.remove(proof_path(source))
+    if not proved:
+        forget(source)
     if missing or not owed:
         with open(missing_path(source), "w", encoding="utf-8") as f:
             f.writelines(i + "\n" for i in missing)

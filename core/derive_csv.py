@@ -1525,6 +1525,8 @@ def main() -> None:
             continue
         todo.append((sid, src, key))
     print(f"to derive: {len(todo):,}  (already present: {skip:,})", flush=True)
+    for src in sorted({src for _sid, src, _key in todo}):
+        csv_proof.forget(src)
 
     up, miss, put_failed = 0, 0, 0
     if a.workers > 1:

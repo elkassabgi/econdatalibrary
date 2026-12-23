@@ -271,12 +271,31 @@ def test_a_file_that_is_not_the_stored_one_makes_no_proof(run, capsys):
     assert "NO PROOF WILL BE MADE" in capsys.readouterr().out
 
 
+def test_a_run_that_is_killed_leaves_no_older_proof(run, monkeypatch):
+    """It wrote CSVs, perhaps from an older file, and never reached the count."""
+    csv_proof.finish("zzsrc", "an earlier run", "2026-01-01T00:00:00+00:00", {"x"}, {"x"}, whole=True)
+    assert csv_proof.started_of("zzsrc")
+
+    def killed(*a):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(csv_proof, "moved", killed)                  # the first call after the uploads
+    store = Store()
+    with pytest.raises(KeyboardInterrupt):
+        run(store)
+    assert len(store.put) == 2 and csv_proof.started_of("zzsrc") is None
+
+
 def test_a_file_that_a_pass_replaces_during_the_run_makes_no_proof(run, capsys):
+    _catalogue(run, "insert into series values ('zzsrc:C', 'zzsrc')")
+    csv_proof.finish("zzsrc", "an earlier run", "2026-01-01T00:00:00+00:00", {"x"}, {"x"}, whole=True)
+    assert csv_proof.started_of("zzsrc")
+
     class Late(Store):
         def put_atomic(self, key, data):
             run.r2.planted = "0" * 32
             super().put_atomic(key, data)
-    assert run(Late()) == 1 and run.cleared == []
+    assert run(Late()) == 1 and run.cleared == [] and csv_proof.started_of("zzsrc") is None
+    assert os.path.exists(csv_proof.missing_path("zzsrc")), "the count runs also when a file changed"
     assert "t.parquet changed during the run" in capsys.readouterr().out
 
 

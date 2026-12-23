@@ -930,6 +930,7 @@ def main() -> int:
 
     threads = []
     if not a.dry_run:
+        csv_proof.forget(a.source)
         for _ in range(a.workers):
             t = threading.Thread(target=worker, daemon=True)
             t.start()
@@ -1032,9 +1033,9 @@ def main() -> int:
         return 1 if _ca_missed else 0
     _moved = csv_proof.moved(_files, a.bucket)
     # A new source has no catalogued id yet: its CSVs are made first, nothing is owed and nothing is proved.
-    _short = bool(_moved) or bool(owed and csv_proof.finish(
+    _short = bool(owed and csv_proof.finish(
         a.source, "tools/derive_csv_bulk.py", _started, owed, written, left_alone,
-        whole=a.prefix == "series" and _files is not None and not _moved))
+        whole=a.prefix == "series" and _files is not None and not _moved)) or bool(_moved)
     # CLEAR THE FULL-REDERIVE DEBT — only on a campaign that PROVABLY TOUCHED the stale
     # population (R529, both conditions from the review that FAILED the first cut):
     #   * zero errors AND put > 0 — a stream that rewrote nothing certifies nothing;

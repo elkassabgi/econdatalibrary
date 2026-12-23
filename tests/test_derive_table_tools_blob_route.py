@@ -146,3 +146,15 @@ def test_pip_makes_no_proof_from_a_file_that_is_not_the_stored_one(env, monkeypa
     rc, put = _pip(env, monkeypatch, "--bucket", "econ-data")
     assert rc == (1 if files == "moved" else 0) and len(put) == 1
     assert csv_proof.started_of("imf_pip_direct") is None
+
+
+def test_pip_a_run_that_is_killed_leaves_no_older_proof(env, monkeypatch):
+    csv_proof.finish("imf_pip_direct", "an earlier run", "2026-01-01T00:00:00+00:00", {"x"}, {"x"}, whole=True)
+    assert csv_proof.started_of("imf_pip_direct")
+
+    def killed(self, key, data, plain=False):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(Store, "put_atomic", killed)
+    with pytest.raises(KeyboardInterrupt):
+        _pip(env, monkeypatch, "--bucket", "econ-data")
+    assert csv_proof.started_of("imf_pip_direct") is None

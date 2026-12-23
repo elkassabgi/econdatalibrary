@@ -167,6 +167,7 @@ def main() -> int:
     writer_lock.hold("usda_writer", "tools/derive_usda_bulk.py (a writing run)")
     started, written = csv_proof.begin(), set()
     checked = csv_proof.checked(files, a.bucket, os.path.join(ROOT, "data", "clean_full"))
+    csv_proof.forget(SRC)
     q = duckdb.connect(); q.execute("PRAGMA memory_limit='6GB'")
     put = skipped = in_a_row = 0
     for cid, rows in _stream(q, files):

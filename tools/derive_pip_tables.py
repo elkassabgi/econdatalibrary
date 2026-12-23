@@ -66,6 +66,7 @@ def main() -> int:
     if not a.dry_run:
         started, owed = csv_proof.begin(), _catalogued()
         files = csv_proof.checked([store], a.bucket, os.path.dirname(config.source_dir(SOURCE)))
+        csv_proof.forget(SOURCE)
     q = duckdb.connect()
     q.execute("PRAGMA threads=6")
     cur = q.execute(f"""
