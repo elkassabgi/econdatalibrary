@@ -61,6 +61,7 @@ import {
 } from "./csvStream.ts";
 import type { FilterOpts, Primed } from "./csvStream.ts";
 import { isGated } from "./denylist.ts";
+import { noPublishedValues, noValuesDetail } from "./noValues.ts";
 import { GEO_PROJECTION_SOURCES, geoAlias, normalizeGeoParam, filterGeoRows } from "./geoProjection.ts";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -264,6 +265,11 @@ export async function handleSeriesCsv(
       `layout, not series_id,obs_date,value, so filtering would drop the wrong rows. ` +
       `Request the whole series and filter client-side.`);
   }
+
+  // 3b) the publisher shows no number for any period: said from the catalogue row, BEFORE the object is read, so
+  //     what the store holds under this id does not matter (src/noValues.ts).
+  const noValues = noValuesDetail(series);
+  if (noValues !== null) return noPublishedValues(seriesId, noValues);
 
   // 4) fetch the pre-derived CSV object from R2.
   const obj = await env.SERIES_BUCKET.get(objectKey(seriesId));

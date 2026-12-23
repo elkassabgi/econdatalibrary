@@ -44,7 +44,11 @@ Query params:
   requested filter the store can't honor yet returns **400** with `unsupported_filter`,
   never a silently unfiltered 200).
 
-Status contract: **200** with ≥1 row; **404** if the id is not in the catalog;
+Status contract: **200** with ≥1 row; **404** `{"error":"not_found",...}` if the id is not in the catalog;
+**404** `{"error":"no_published_values","series_id":...,"detail":...}` if the publisher shows no number for any
+period of the series (`"BEA withholds all values of this series"` or `"BEA shows no number for this series"`; a
+retry changes nothing, `metadata.json` still answers 200, and a bundle that names the id lists it under
+`econdl:unresolved` with a reason starting `no_published_values:`);
 **501** `{"error":"not_migrated","source":"<src>","detail":...}` if the source has no
 resolver yet (loud, actionable); **502** `{"error":"resolver_empty",...}` if the id
 resolves to a file but zero rows (refuse to emit an empty series silently); **502**
@@ -392,7 +396,7 @@ diverged, these are the pinned canonical shapes (the verify pass enforces them):
   A supported source whose at-rest object/file is **absent** → `502 {"error":"data_unavailable"}`
   (the source is migrated; the object just isn't published yet). A present file/window
   that yields **zero rows** → `502 {"error":"resolver_empty"}`. `404` only when the id is
-  not in the catalog. Both implementations return the SAME code for the same condition.
+  not in the catalog, or when the publisher shows no number for it (`no_published_values`). Both implementations return the SAME code for the same condition.
 
 A pytest conformance test (`api/test_conformance.py`) asserts the shim's response shapes
 against these pins so the byte-for-byte agreement is enforced, not just asserted.
