@@ -39,8 +39,8 @@
 .EDL_KEY_FREQUENCY[.edl_rest] <- "2"
 # The rows of ilostat do not state it, but the id of the indicator does: CPI_NCYR_COI_RT_M.
 .EDL_ID_FREQUENCY <- "ilostat"
-# The rows and the catalogue id do not state it, but the publisher's own key does. Matched on the whole id: an id that
-# is not here has no stated frequency.
+# The catalogue id does not state it, but the publisher's own key does. Matched on the whole id: an id that is not here
+# has no stated frequency.
 .EDL_SERIES_FREQUENCY <- list(
   oecd = c(
     Q = "
@@ -53,6 +53,13 @@
     M = "CPI_YOY:GBR CPI_YOY:USA")
 )
 .EDL_SERIES_FREQUENCY <- lapply(.EDL_SERIES_FREQUENCY, function(x) strsplit(trimws(x), "[[:space:]]+"))
+# The rows hold the publisher's key and not that id. * = the last part of the id.
+.EDL_SERIES_KEYS <- list(
+  oecd = c(
+    GDP_GROWTH_QOQ = "Q.Y.*.S1.S1.B1GQ._Z._Z._Z.PC.L.G1.T0102",
+    GDP_GROWTH_YOY = "Q.Y.*.S1.S1.B1GQ._Z._Z._Z.PC.L.GY.T0102",
+    CPI_YOY = "*.M.N.CPI.PA._T.N.GY")
+)
 # The whole data set has one frequency.
 .edl_rest <- setdiff(grep("^(unctad|fao|unesco)_", unlist(.EDL_FAMILY), value = TRUE), c("fao_et", "fao_pp"))
 .EDL_SOURCE_FREQUENCY <- stats::setNames(rep("annual", length(.edl_rest)), .edl_rest)
@@ -158,6 +165,24 @@ rm(.edl_rest)
 .EDL_ALIASES <- c(D = "daily", B = "daily", W = "weekly", M = "monthly", Q = "quarterly", S = "half-yearly",
                   H = "half-yearly", A = "annual", Y = "annual")
 
+# The frequency codes of the list for one row. The row's own id or key decides. Only when it says nothing do the ids of
+# the download count, and then every one must be in the list: the row can be from any of them.
+.edl_listed_codes <- function(source, sid, cid) {
+  listed <- .EDL_SERIES_FREQUENCY[[source]]
+  code <- function(id) names(listed)[vapply(listed, function(x) id %in% x, logical(1))]
+  own <- .edl_strip(sid, source)
+  keys <- .EDL_SERIES_KEYS[[source]]
+  for (name in names(keys)) {
+    p <- strsplit(paste0(keys[[name]], "|"), "*", fixed = TRUE)[[1]]          # the end mark keeps an empty last part
+    before <- p[1]; after <- sub("|", "", p[2], fixed = TRUE)
+    if (startsWith(own, before) && endsWith(own, after) && nchar(own) > nchar(before) + nchar(after))
+      return(code(paste0(name, ":", substr(own, nchar(before) + 1, nchar(own) - nchar(after)))))
+  }
+  if (length(code(own)) || !length(cid)) return(code(own))
+  told <- lapply(cid, function(x) code(.edl_strip(x, source)))
+  if (all(lengths(told) == 1)) unique(unlist(told)) else character(0)
+}
+
 # The frequency that the publisher states for this series: a word, "?" when it cannot be used, or "".
 .edl_stated <- function(source, sid, cid) {
   if (source %in% names(.EDL_SOURCE_FREQUENCY)) return(.EDL_SOURCE_FREQUENCY[[source]])
@@ -168,9 +193,7 @@ rm(.edl_rest)
       if (grepl("_[A-Z]$", stem, perl = TRUE)) codes <- c(codes, substring(stem, nchar(stem)))
     }
   } else if (source %in% names(.EDL_SERIES_FREQUENCY)) {
-    ids <- vapply(c(sid, cid), .edl_strip, "", source = source)
-    listed <- vapply(.EDL_SERIES_FREQUENCY[[source]], function(x) any(ids %in% x), logical(1))
-    codes <- names(listed)[listed]
+    codes <- .edl_listed_codes(source, sid, cid)
   } else if (source %in% names(.EDL_KEY_FREQUENCY)) {
     place <- .EDL_KEY_FREQUENCY[[source]]
     x <- .edl_strip(sid, source)

@@ -313,6 +313,34 @@ def test_a_repaired_table_is_accepted_when_the_download_says_so(monkeypatch, tmp
 
 
 @quiet
+def test_the_key_of_the_oecd_in_a_download_and_in_a_bundle(monkeypatch, tmp_path):
+    """The rows hold the key of the OECD and not the id of the request, and a bundle gives every row all its ids."""
+    from econdl import _bundle
+    from econdl._http import HttpClient
+    gdp, cpi = "Q.Y.DEU.S1.S1.B1GQ._Z._Z._Z.PC.L.G1.T0102", "USA.M.N.CPI.PA._T.N.GY"
+    ids = {"oecd:GDP_GROWTH_QOQ:DEU": (gdp, "q"), "oecd:CPI_YOY:USA": (cpi, "m")}
+
+    def answer(self, path, params=None):
+        sid, unit = next(v for k, v in ids.items() if k.split(":")[1] in path)
+        body = "series_id,obs_date,value\n" + "".join(f"{sid},{d},1.5\n" for d in steps(D(2020, 1, 1), 8, unit))
+        return 200, body.encode(), "text/csv", {"content-length": str(len(body))}
+    monkeypatch.setattr(HttpClient, "_get_full", answer)
+    parts = [HttpClient("http://localhost").fetch_series_csv(i) for i in ids]
+
+    def answers(df):
+        t = time_standard(df)
+        return {s: (one(t[t["series_id"] == s], "frequency"), one(t[t["series_id"] == s], "time_basis")) for s in (gdp, cpi)}
+    want = {gdp: ("quarterly", "declared"), cpi: ("monthly", "declared")}
+    both = pd.concat(parts, ignore_index=True)
+    assert answers(both) == want
+    _bundle.pq.write_table(_bundle._tidy_to_native_table(both), tmp_path / "oecd.parquet")
+    res = {"name": "oecd", "path": "oecd.parquet", "econdl:key_col": "series_id", "econdl:series_ids": list(ids)}
+    (tmp_path / "datapackage.json").write_text(json.dumps({"resources": [res]}), encoding="utf-8")
+    assert answers(econdl.pull(str(tmp_path / "datapackage.json"))) == want
+    assert answers(tag_rows(both, list(ids))) == want
+
+
+@quiet
 def test_one_row_id_in_two_tables_of_different_kind_is_not_certain():
     def reason(ids, sid, source, dates):
         return one(time_standard(tag_rows(frame(sid, dates, source), ids)), "time_reason")
@@ -354,6 +382,7 @@ def test_the_listed_frequency_is_the_one_in_the_key_of_the_oecd():
         indicator, area = series.split(":")
         parts = _OECD_TEMPLATES[indicator][1].format(geo=area).split(".")
         assert [p for p in parts if p in ("A", "S", "Q", "M")] == [code], series
+    assert rules_py.SERIES_KEYS["oecd"] == {k: v[1].replace("{geo}", "*") for k, v in _OECD_TEMPLATES.items()}
 
 
 def test_the_clients_read_the_list_of_wrong_tables_and_no_copy_of_it():
@@ -402,6 +431,9 @@ def test_the_r_client_has_the_same_rule_table():
     series = {s: {c: v.split() for c, v in re.findall(r'(\w) = "([^"]*)"', body)}
               for s, body in re.findall(r'(\w+) = c\((.*?)\)', block(".EDL_SERIES_FREQUENCY"), re.S)}
     assert series == {s: {c: v.split() for c, v in d.items()} for s, d in rules_py.SERIES_FREQUENCY.items()}
+    keys = {s: dict(re.findall(r'(\w+) = "([^"]*)"', body))
+            for s, body in re.findall(r'(\w+) = c\((.*?)\)', block(".EDL_SERIES_KEYS"), re.S)}
+    assert keys == rules_py.SERIES_KEYS
 
     def names(name):
         return re.findall(r'"(\w+)"', block(name, ")\n"))
