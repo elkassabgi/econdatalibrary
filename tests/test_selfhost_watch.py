@@ -17,6 +17,8 @@ SHA = "8025b45ed7d736b7de98238cde9d6f15d1cc0502"          # a real 40-hex commit
 ECON, USERS = ["e1", "e2"], "u1"
 WANT = {"forward": False, "edge_state": "econ", "forward_raw": "", "edge_state_raw": "",
         "econ_d1_ids": ECON, "users_d1_id": USERS}
+WATCH = {"watch": "on", "test": False, "record": "ok", "last_tick": "2026-10-20T11:50:00.000Z", "state": "ok",
+         "mail_owed": False}
 
 
 def test_the_committed_config_is_read_from_the_real_wrangler_toml():
@@ -139,6 +141,37 @@ def test_unreachable_or_empty_is_a_failure(monkeypatch):
     assert any("no dataset" in m for m in W.check_up("https://e", NOW))
 
 
+def test_the_service_watch_must_have_run_a_short_time_ago(monkeypatch, tmp_path):
+    want = {**WANT, "watch": "on"}
+    _status(monkeypatch, 200, WATCH)
+    assert W.check_watch("https://e", want, NOW) == []
+    _status(monkeypatch, 200, {**WATCH, "state": "down", "mail_owed": True})
+    assert W.check_watch("https://e", want, NOW) == [], "the watch mails that itself"
+    assert "70 minutes ago" in W.check_watch("https://e", want, NOW + dt.timedelta(minutes=60))[0]
+    for over, says in [({"last_tick": None, "record": "absent"}, "'absent'"),
+                       ({"last_tick": None, "record": "unreadable"}, "'unreadable'"),
+                       ({"last_tick": "2026-10-20T11:50:00"}, "no record"),          # no zone: not a moment
+                       ({"last_tick": "2026-10-21T11:50:00Z"}, "minutes ago"),
+                       ({"watch": ""}, "SERVICE_WATCH=''"), ({"watch": "off"}, "'off'"),
+                       ({"test": True}, "SERVICE_WATCH_TEST"), ({"test": None}, "SERVICE_WATCH_TEST")]:
+        _status(monkeypatch, 200, {**WATCH, **over})
+        bad = W.check_watch("https://e", want, NOW)
+        assert len(bad) == 1 and says in bad[0], (over, bad)
+    for code, body in [(404, None), (500, None), (0, "URLError: down"), (200, ["x"])]:
+        _status(monkeypatch, code, body)
+        assert len(W.check_watch("https://e", want, NOW)) == 1, code
+        assert W.check_watch("https://e", WANT, NOW) == [], "no watch is committed: the route may be absent"
+    assert W.committed_config()["watch"] == "on"
+    assert _config(tmp_path, D1)["watch"] == ""
+
+
+def test_a_watch_that_stopped_is_a_red_run_with_a_mail(monkeypatch, capsys):
+    body = {"forward": False, "edge_state": "econ", "forward_raw": "", "edge_state_raw": "", "commit": SHA}
+    monkeypatch.setitem(WATCH, "last_tick", "2026-10-19T12:00:00Z")
+    rc, out, _, mails = _main_with(monkeypatch, capsys, (200, body))
+    assert rc == 1 and "WATCH: the last tick" in out and len(mails) == 1 and "WATCH: " in mails[0][1]
+
+
 def test_t0_must_be_a_moment_and_the_window_is_clipped():
     with pytest.raises(ValueError):
         W.parse_t0("2026-10-05")
@@ -236,6 +269,7 @@ def _quiet(monkeypatch):
     monkeypatch.setattr(W, "check_up", lambda edge, now: [])
     monkeypatch.setattr(W, "read_status", lambda edge: GOOD_STATUS)
     monkeypatch.setattr(W, "check_status", lambda edge, want, status=None: [])
+    monkeypatch.setattr(W, "check_watch", lambda edge, want, now: [])
     monkeypatch.setattr(W, "undeployed_worker_changes", lambda edge, status=None: None)
     monkeypatch.delenv("RESEND_API_KEY", raising=False)
 
@@ -309,6 +343,8 @@ def _main_with(monkeypatch, capsys, status, warn_rc=0, actions=None):
         if url.endswith("/v1/edge-status"):
             reads.append(url)
             return status
+        if url.endswith("/v1/watch-status"):
+            return (200, WATCH)
         return (200, _updates([NOW.isoformat()])) if url.endswith("last-updates") else (200, {"sources": []})
     monkeypatch.setattr(W, "get_json", fake)
     monkeypatch.setattr(W, "send_alert", lambda subject, body: mails.append((subject, body)))
