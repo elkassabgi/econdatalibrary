@@ -104,11 +104,11 @@ listed here honestly as “initial load” rather than pretended current.</p>
 <tbody id="rows"></tbody>
 </table></div>
 <p class="legend">
-<span class="dot ok"></span> updated &amp; current (or an honest <code>no_change</code> probe) &nbsp;·&nbsp;
-<span class="dot warn"></span> partial / transient issue — retries automatically next run &nbsp;·&nbsp;
+<span class="dot ok"></span> checked on schedule; the data is current, or the publisher has nothing new &nbsp;·&nbsp;
+<span class="dot warn"></span> partly updated, or the last check did not finish; it runs again automatically &nbsp;·&nbsp;
 <span class="dot paused"></span> paused &mdash; updates are on hold by decision; the database&rsquo;s own page gives the reason, and it does not retry by itself &nbsp;&middot;&nbsp;
 <span class="dot archival"></span> archival or retired &mdash; an archival copy; the copy here is final and is not updated, so it is not a failure &nbsp;&middot;&nbsp;
-<span class="dot bad"></span> failed, or late &mdash; past its expected update window — visible here and in the operator's daily report until fixed &nbsp;·&nbsp;
+<span class="dot bad"></span> failed, or late &mdash; past its expected update window &nbsp;·&nbsp;
 <span class="dot off"></span> initial load; joins the automated rollout in an upcoming phase.<br>
 Statuses are never fabricated: a source's date only advances when new observations were actually
 fetched and merged, and a silent upstream failure shows up red here rather than being papered over.
