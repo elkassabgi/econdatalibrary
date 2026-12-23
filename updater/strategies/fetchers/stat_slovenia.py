@@ -907,9 +907,14 @@ def update(unit, since) -> Result:
     # empty << attempted and correctly returns no_change, while a real outage (catalog
     # vanishes / host moved -> every table 404) still trips the floor. structural breaks are
     # caught precisely per-table via structural_unit().
+    #
+    # A PASS THAT DID NOT COVER EVERY GROUP CANNOT SAY THAT (2026-12-23). When the cycle leaves only the owed
+    # groups, a pass can be two tables, both missing, on a day when SURS is well: 2 of 2 empty read as an
+    # outage and the pass was red. For such a pass the floor is above the count; its missing tables are named.
     total_subunits = tally.attempted + current
+    whole = not cycle.resumed and not tally.deferred
     res = finalize(tally, total_rows, last_obs, source=SOURCE, series_cursors=cursors,
-                   empty_window_floor=max(total_subunits - 1, 1))
+                   empty_window_floor=max(total_subunits - 1, 1) if whole else tally.attempted + 1)
     # THE MERGE-MEASURED CHANGED SET, at catalogue grain. The cursors cannot be the changed set: they are
     # keyed by the bare table id ('0214809S') while the catalogue id is 'stat_slovenia:SI:0214809S', so
     # none of them ever mapped, and every pass booked "csv coherence unmet" (0 of 4,439 stored cursors

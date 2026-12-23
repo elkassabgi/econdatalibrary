@@ -413,7 +413,7 @@ def _deadline(allow):
     def spent():
         left[0] -= 1
         return left[0] < 0
-    return lambda minutes=None: types.SimpleNamespace(spent=spent, elapsed_min=lambda: 30.0, budget_min=30.0)
+    return types.SimpleNamespace(spent=spent, elapsed_min=lambda: 30.0, budget_min=30.0)
 
 
 def test_worldbank_wdi_passes_share_one_cycle(here, monkeypatch):
@@ -430,10 +430,10 @@ def test_worldbank_wdi_passes_share_one_cycle(here, monkeypatch):
         asked.append(code)
         return None if code == "GONE" else [{"pages": 1}, [{"value": 3.0, "countryiso3code": "FRA", "date": "2024"}]]
     monkeypatch.setattr(m, "_get_json", _get)
-    monkeypatch.setattr(m, "Deadline", _deadline(2))
+    monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(2))
     res = m.update(UNIT, None)
     assert asked == ["A", "B"] and res.status == "partial" and "2 deferred by budget" in res.error, res.error
-    monkeypatch.setattr(m, "Deadline", _deadline(99))
+    monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(99))
     assert _passes(m, asked) == [["C", "GONE"], ["GONE"], ["GONE"]]
     assert set(pq.read_table(d / "worldbank_wdi.parquet").column("series_key").to_pylist()) == {
         "WDI:A:FRA", "WDI:B:FRA", "WDI:C:FRA", "WDI:GONE:FRA"}
@@ -471,7 +471,62 @@ def test_unhcr_passes_share_one_cycle(here, monkeypatch):
         asked.append(what)
         return None if what == f"population {year - 1}" else {"items": [], "maxPages": 1}
     monkeypatch.setattr(m, "_get_json", _get)
-    monkeypatch.setattr(m, "Deadline", _deadline(3))
+    monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(3))
     gone = f"population {year - 1}"
     assert _passes(m, asked) == [sorted([gone, f"population {year}", f"idmc {year - 1}"]),
                                  sorted([gone, f"idmc {year}"]), [gone]]
+
+
+def _two_groups(m, monkeypatch, d, gone):
+    """Two held groups of stat_slovenia. The tables in `gone` have no metadata; the others are current."""
+    monkeypatch.setattr(m, "_out_dir", lambda: str(d))
+    ids = ["AAA01S", "AAA02S", "BBB01S", "BBB02S", "BBB03S"]
+    (d / "_catalog.json").write_text(json.dumps([{"id": f"{t}.px"} for t in ids]), encoding="utf-8")
+    for g in ("AAA", "BBB"):
+        _store(d / f"{g}.parquet", [f"SI:{t}:C=x" for t in ids if t[:3] == g], None)
+    asked = []
+    current = {"title": "t", "variables": [{"code": "C", "values": ["x"]},
+                                           {"code": "Tid", "values": ["2000"], "time": True}]}
+    monkeypatch.setattr(m, "_get_meta", lambda sess, tid: asked.append(tid[:6]) or (
+        None if tid[:6] in gone else current))
+    monkeypatch.setattr(m, "_post_query", lambda sess, tid, body: pytest.fail("nothing is newer"))
+    return asked
+
+
+def test_stat_slovenia_a_second_pass_of_only_missing_tables_is_no_outage(here, monkeypatch):
+    """The second pass asks only the group that failed. All of its tables are missing, and SURS is well."""
+    from updater.strategies.fetchers import stat_slovenia as m
+    d = here(m)
+    gone = ["BBB01S", "BBB02S", "BBB03S"]
+    asked = _two_groups(m, monkeypatch, d, gone)
+    assert m.update(UNIT, None).status == "partial"
+    for _ in range(3):
+        asked.clear()
+        res = m.update(UNIT, None)                    # raised DefinitiveError: "all 3 attempted sub-units"
+        assert res.status == "partial" and "3/3" in res.error and "BBB02S" in res.error, res.error
+        assert asked == gone
+
+
+def test_stat_slovenia_a_whole_pass_where_everything_is_missing_is_still_a_stop(here, monkeypatch):
+    from updater.strategies.fetchers import stat_slovenia as m
+    d = here(m)
+    _two_groups(m, monkeypatch, d, ["AAA01S", "AAA02S", "BBB01S", "BBB02S", "BBB03S"])
+    with pytest.raises(DefinitiveError, match="all 5 attempted"):
+        m.update(UNIT, None)
+
+
+def test_statfin_a_second_pass_of_only_missing_tables_is_no_outage(here, monkeypatch):
+    from updater.strategies.fetchers import statfin as m
+    d = here(m)
+    paths = ["aaa/11a.px", "bbb/12a.px", "bbb/12b.px"]
+    _store(d / "aaa.parquet", ["aaa:11a.px:C=x"])
+    _store(d / "bbb.parquet", ["bbb:12a.px:C=x", "bbb:12b.px:C=x"])
+    monkeypatch.setattr(m, "_session", lambda: None)
+    monkeypatch.setattr(m, "_crawl_catalog", lambda sess: [{"path": p} for p in paths])
+    asked = []
+    monkeypatch.setattr(m, "_query_table", lambda sess, path, since: asked.append(path) or (
+        ([], "missing") if "bbb" in path else ([], "empty")))
+    monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(1))
+    assert m.update(UNIT, None).status == "partial", "the budget stopped it after aaa: one empty table is no outage"
+    monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(99))
+    assert _passes(m, asked) == [paths[1:]] * 3

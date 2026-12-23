@@ -695,6 +695,7 @@ def update(unit, since) -> Result:
         print(f"[{SOURCE}] the rest is over, every subject is owed again", flush=True)
         cycle = {k: v for k, v in cycle.items() if k not in ("resting_since", "visited")}
     visited = set(cycle.get("visited") or []) & set(subjects)
+    resumed = bool(visited)                      # this pass leaves these subjects out
     fl = cycle.get("failing")
     failing = ({s: n for s, n in fl.items() if s in set(subjects) and isinstance(n, int)}
                if isinstance(fl, dict) else {})
@@ -859,13 +860,9 @@ def update(unit, since) -> Result:
     # counted added_unit (data flowed), so the floor only trips on a true wholesale outage
     # where EVERY table returned empty AND none added.
     #
-    # A budget stop only walked PART of the subject list, so the floor must be scaled to
-    # what was actually visited — otherwise a clean partial pass trips a "wholesale
-    # outage" that did not happen.
-    if stopped_early:
-        visited = set(subjects[:subjects.index(last_subj) + 1])
-        n_subunits = sum(len(by_subject[s]) for s in visited if s in by_subject)
-    else:
-        n_subunits = sum(len(v) for v in by_subject.values())
+    n_subunits = sum(len(v) for v in by_subject.values())
+    # A pass that left subjects out (visited earlier in the cycle, or the budget) cannot see such an outage at
+    # all: its few tables can all be missing on a day when StatFin is well (as in stat_slovenia).
+    floor = tally.attempted + 1 if (resumed or stopped_early) else max(n_subunits - 1, 1)
     return finalize(tally, total_rows, last_obs, source=SOURCE,
-                    series_cursors=cursors, empty_window_floor=max(n_subunits - 1, 1))
+                    series_cursors=cursors, empty_window_floor=floor)
