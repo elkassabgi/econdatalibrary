@@ -39,6 +39,8 @@ def assess(tmp_path, monkeypatch):
         monkeypatch.setattr(registry, "load", lambda *a, **k: {"sources": [entry]})
         st = StateStore(path=str(tmp_path / "state.db"))
         now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        # assess reads "when did it last succeed" from the SOURCE row; with a unit row alone the verdict is RED-UNRUN
+        st.upsert_source(SID, status="ok", last_success_utc=now, last_attempt_utc=now)
         st.upsert_unit(SID, "_all", strategy="bulk_snapshot_if_changed", status="ok", last_obs_date=_iso(3),
                        last_attempt_utc=now, last_success_utc=now)
         st.note_csv_desktop_owed(SID, debts)
@@ -90,8 +92,8 @@ def _verdict(tmp_path, now, made, ended):
 
 def test_the_mail_shows_the_excused_id_and_says_when_it_cannot(tmp_path):
     now = dt.datetime.now(dt.timezone.utc)
-    entries = [_entry(csv_ended=_claim("2026-12-23"))]
-    fresh = _verdict(tmp_path, now, now, [{"series_id": ENDED, "checked": "2026-12-23"}])
+    entries = [_entry(csv_ended=_claim(_iso(1)))]        # not a fixed date: the claim lapses after 180 days
+    fresh = _verdict(tmp_path, now, now, [{"series_id": ENDED, "checked": _iso(1)}])
     assert any(ENDED in l and "lapses after" in l for l in send_digest.csv_ended_section(fresh, now, entries))
     none = _verdict(tmp_path, now, now, [])
     assert send_digest.csv_ended_section(none, now, entries) == [], "nothing is owed, so nothing is excused"
