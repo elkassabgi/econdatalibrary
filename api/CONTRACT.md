@@ -80,6 +80,13 @@ ledger R582): the body is never materialised in the worker.
   `content-length`** — and the same 200/502 rules apply. Above 1.5 GB decompressed the
   request is refused up front with **400** `unsupported_filter` (download `?raw=1` and
   filter locally); a malformed stored object is **502** `data_unavailable`.
+
+**Date rule.** When the stored object names the version of the rule that made its dates (custom
+metadata `date-rule`), every 200 CSV answer carries it as `x-econdl-date-rule: YYYY-MM-DD` plus an
+optional small letter, for example `2026-12-23b`. No header means that the version is not known; it
+does not mean that the dates are wrong. A value of another form is not sent. An error answer never
+carries it.
+
 **Completeness line (mandatory since 2026-09-02).** A CSV response that carries NO
 `content-length` (the server inflated a stored object at or above 256 KiB for a `from`/`to`/`geo`
 filter, or a plain-stored large object) ends with one comment line:
