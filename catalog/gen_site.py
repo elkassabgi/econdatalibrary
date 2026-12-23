@@ -1023,6 +1023,36 @@ SUBTITLE_SUPPRESS = frozenset({
 })
 
 SOURCE_SUBTITLES = {
+    # --- Added 2026-12-23 ------------------------------------------------------------
+    # The derived lead of these large sources was the title of one of their tables or a list of dimension
+    # labels: Statistics Canada was headed "CIMT; Period of immigration by first official language spoken",
+    # Statistics Netherlands "Verzorgingshuizen; per provincie, 1995", the EIA "Texas; California; Louisiana".
+    # That text is the page title, the search-engine title and the catalog card. Each line below names the
+    # producer's own database or releases, and claims no coverage that the page does not show.
+    "statcan": "Statistics Canada data tables, by table number",
+    "cbs_nl": "StatLine tables of Statistics Netherlands, in Dutch and in English — current and historical",
+    "bfs": "STAT-TAB tables of the Swiss Federal Statistical Office (table titles in German)",
+    "dst": "StatBank Denmark tables, one file for each table",
+    "ssb": "StatBank Norway tables, one file for each table",
+    "statfin": "StatFin database tables of Statistics Finland, one file for each table",
+    "hagstofa": "Statistics Iceland database tables, one file for each table",
+    "stat_estonia": "Statistics Estonia database tables, one file for each table",
+    "stat_latvia": "Official statistics of Latvia — database tables, one file for each table",
+    "stat_slovenia": "SiStat database tables of the Statistical Office of Slovenia, one file for each table",
+    "istat": "Istat data warehouse — official statistics of Italy, one file for each data flow",
+    "ksh_stadat": "STADAT summary tables — official statistics of Hungary",
+    "cso": "Official statistics of Ireland — CSO tables",
+    "eia": "U.S. energy statistics — petroleum, natural gas, electricity and other energy data by state and nation",
+    "fed_board": "Interest rates (H.15), money stock (H.6), industrial production (G.17) and other Federal Reserve statistical releases",
+    "ecb": "Euro reference exchange rates and ECB key interest rates",
+    "boe": "Bank of England statistical database — interest rates, money, lending and exchange rates",
+    "noaa": "Climate summaries of weather stations — monthly and annual",
+    "un_wpp": "World Population Prospects — population estimates and projections by country and variant",
+    "unsdg": "Indicators of the UN Sustainable Development Goals by country",
+    "census": "U.S. Census Bureau economic indicators, international trade and international population data",
+    "norgesbank": "Norges Bank statistics — financial and monetary series of Norway",
+    "epu": "Economic Policy Uncertainty indexes by country, from newspaper coverage",
+    "etr": "Ecological Threat Report — ecological risk indicators by country",
     # --- Added 2026-07-31 ------------------------------------------------------------
     # These 16 sources carry NO human series titles at all: their `title` column holds the
     # raw key, so the derived fallback could only emit code dumps like
@@ -1952,6 +1982,17 @@ TOPIC_LABELS = {
     # made the Trade topic show one Australian retail series (owner-reported).
     "trade": "Retail Trade",
 }
+# Labels the fallback above made out of unmapped tags, which stood beside the real group in the topic filter
+# ("Agriculture" and "Agriculture & Food"). None = not a topic at all.
+TOPIC_MERGE = {
+    "Agriculture": "Agriculture & Food",
+    "Climate": "Environment & Climate",
+    "Economy": "Macroeconomics",
+    "Housing": "Housing & Real Estate",
+    "Italy": None,
+    "Sdg": "Development Indicators",
+    "Wellbeing": "Society & Well-Being",
+}
 _TOPIC_WARNED = set()
 
 # Source-level topics: most sources carry NO per-series category tags, so a
@@ -2075,7 +2116,8 @@ def topic_labels(cats):
             if c not in _TOPIC_WARNED:
                 _TOPIC_WARNED.add(c)
                 print(f"  WARNING: unmapped topic tag {c!r} -> fallback {label!r} (add to TOPIC_LABELS)")
-        if label not in out:
+        label = TOPIC_MERGE.get(label, label)
+        if label and label not in out:
             out.append(label)
     return sorted(out)
 
@@ -2099,6 +2141,17 @@ def _collapse_repeated_name_suffix(name):
     return name
 
 
+def _public_name(name):
+    """Display-level only: the name without how WE fetch the source ("direct from api.imf.org", "(IMF, direct)"),
+    and without a producer written twice in a row. A dataset code in the same parenthesis stays."""
+    if not name:
+        return name
+    out = re.sub(r"\s*\((?:IMF, direct|direct from [\w.]+)\)", "", name)
+    out = re.sub(r";\s*direct from [\w.]+(?=\))", "", out)
+    out = re.sub(r"^(.+?) — \1 — ", r"\1 — ", out)
+    return out.strip() or name
+
+
 def build_record(sid, src, lic, roll, side, s5=None):
     """Assemble everything we know about one dataset from the registry + sidecar.
     Returns a plain dict; downstream renderers never touch the DB again.
@@ -2106,7 +2159,7 @@ def build_record(sid, src, lic, roll, side, s5=None):
     processing) baked into the series rows."""
     s5 = s5 or {}
     if src.get("name"):
-        src = dict(src, name=_collapse_repeated_name_suffix(src["name"]))
+        src = dict(src, name=_public_name(_collapse_repeated_name_suffix(src["name"])))
     license_id = src.get("license_id")
     lrow = lic.get(license_id, {})
     # TWO independent gates, and the page needs both. `license.reservable` says the LICENCE
