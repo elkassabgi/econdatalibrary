@@ -68,7 +68,12 @@ def noaa_catalogued_ca(con) -> set:
 
 def target_ids(source: str, store_key: str, noaa_ca) -> list:
     """The catalogue ids one streamed STORE key is written under. `<source>:<store_key>` for every
-    source but one.
+    source but two.
+
+    frankfurter's store key joins the two currencies ('EURUSD') and its catalogue id separates them
+    ('frankfurter:EUR:USD', econdl._resolve._resolve_frankfurter). Without this the campaign that the health
+    gate names for frankfurter's debt could not run: --verify asked the resolver for 'frankfurter:EURUSD',
+    which it refuses, and a write under that id is an object no catalogue row names.
 
     noaa's renamed Canadian stations (econdl._resolve.noaa_store_station_forms): NCEI publishes
     `CA00xxxxxxx` as `CAN0xxxxxxx` now, the store holds the CAN key, and the catalogue keeps the CA0
@@ -77,6 +82,10 @@ def target_ids(source: str, store_key: str, noaa_ca) -> list:
     second public id for a catalogued series, or an uncatalogued station's CSV published by a
     re-derive. Writing `noaa:<CAN key>` left all 354,295 CA0 objects on the old vintage while the
     campaign reported zero errors and paid the debt (review AR-282)."""
+    if source == "frankfurter":
+        if len(store_key) != 6:                          # two ISO 4217 codes; anything else has no safe split
+            raise SystemExit(f"REFUSING: frankfurter store key {store_key!r} is not two 3-letter currency codes")
+        return [f"frankfurter:{store_key[:3]}:{store_key[3:]}"]
     if source != "noaa":
         return [f"{source}:{store_key}"]
     from econdl import _resolve                                       # noqa: PLC0415
