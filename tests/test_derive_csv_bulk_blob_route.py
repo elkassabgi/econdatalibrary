@@ -98,6 +98,17 @@ def test_skip_newer_than_uses_the_store_listing_times(run):
     assert sorted(store.put) == [written[1]]
 
 
+def test_the_copy_under_a_retired_key_form_gets_no_csv(run, monkeypatch):
+    """imf_gfssoo_direct keeps wrong 7-slot keys as a copy (R1725). A CSV for one is a file no id reaches."""
+    from jobs import ingest_imf_direct as ing
+    from updater import key_form
+    monkeypatch.setattr(ing, "key_forms", lambda s: (["X"], ["X", "Y"]))
+    monkeypatch.setattr(key_form, "public_form", lambda k, pins, old: "A" if k == "B" and old == ["X", "Y"] else None)
+    store = Store()
+    run(store)
+    assert len(store.put) == 1 and next(iter(store.put)).endswith("A.csv"), list(store.put)
+
+
 def test_a_bucket_other_than_the_stores_is_refused(run):
     with pytest.raises(SystemExit, match="not the CSV store's bucket"):
         run(Store(), "--bucket", "other")

@@ -23,6 +23,8 @@ EXCLUSIONS (each mirrors the serving layer, not an opinion):
     derive_csv_bulk both exclude it (R384's near-miss corruption); counting it
     would double its rows.
   * *__series.parquet sidecars, *checkpoint*/*ckpt* files — derived/bookkeeping.
+  * the rows of a retired key form that are also stored under the public key (retired_copy; today
+    imf_gfssoo_direct) — the same series a second time, which no catalogue id reaches.
 
 Writes stats.json locally (logs/stats-<date>.json kept as history), uploads to
 r2://econ-data/_aqueduct/stats.json, then verifies the LIVE endpoint flips its
@@ -507,6 +509,25 @@ def _rows_and_key_batch(con, files: list[str]) -> tuple[int, list[str], int]:
     return obs, [], len(files)
 
 
+def retired_copy(con, src: str, files: list) -> tuple:
+    """(rows, distinct keys) of `src` that are a second copy under a retired key form; (0, 0) for other sources.
+
+    imf_gfssoo_direct holds the October rows of 2026 two times: under the public keys, and under the wrong 7-slot
+    keys that the fold left in the store (R1725). A copy is not one more series. Only a key whose public key is in
+    the store too is a copy; a key without it is data that is held once, and it stays in the count."""
+    from jobs import ingest_imf_direct as ing                        # noqa: PLC0415
+    from updater import key_form                                     # noqa: PLC0415
+    pins, retired = ing.key_forms(src)
+    if not retired:
+        return 0, 0
+    n = dict(_retry_remote(
+        lambda: con.execute("SELECT series_key, count(*) FROM read_parquet(?, union_by_name=true) "
+                            "WHERE series_key IS NOT NULL GROUP BY 1", [files]), f"{src} retired keys").fetchall())
+    _, copies = key_form.split_retired(list(n), pins, retired)
+    twice = [k for k, p in copies.items() if p in n]
+    return sum(n[k] for k in twice), len(twice)
+
+
 def impossible_sources(obs_by_src: dict, ser_by_src: dict) -> list:
     """Sources reporting more distinct series than observations - arithmetically impossible.
 
@@ -638,6 +659,13 @@ def main() -> int:
         obs_by_src[src] = obs
         if keyed:
             ser_by_src[src], method_by_src[src] = _distinct_keys(con, keyed, src, obs)
+            _twice_obs, _twice_ser = retired_copy(con, src, keyed)
+            if _twice_ser:
+                obs -= _twice_obs
+                obs_by_src[src] = obs
+                ser_by_src[src] -= _twice_ser
+                print(f"    {src}: NOT counted, a copy under a retired key form: {_twice_obs:,} obs, "
+                      f"{_twice_ser:,} keys", flush=True)
         else:
             ser_by_src[src] = 0
         print(f"  [{i}/{len(srcs)}] {src}: {obs:,} obs, "

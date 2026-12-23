@@ -709,6 +709,9 @@ def main() -> int:
         print(f"{len(paths)} shards in {src_dir}", flush=True)
     con = duckdb.connect()
     con.execute("PRAGMA threads=4")
+    from jobs import ingest_imf_direct as _ing                            # noqa: PLC0415
+    from updater.key_form import public_form                              # noqa: PLC0415
+    _forms = _ing.key_forms(a.source)
 
     # noaa ONLY: the catalogued Canadian ids, read ALWAYS (with or without --only-catalogued), because
     # they decide which object a renamed CAN store key is written under (target_ids). An unreadable
@@ -755,6 +758,7 @@ def main() -> int:
             keys = [r[0] for r in con.execute(
                 "SELECT DISTINCT series_key FROM read_parquet(?) ORDER BY series_key",
                 [path]).fetchall()]
+            keys = [k for k in keys if not public_form(k, *_forms)]
             print(f"{len(keys):,} distinct series in the parquet", flush=True)
             rnd = random.Random(20260730)
             sample = rnd.sample(keys, min(a.verify, len(keys)))
@@ -889,6 +893,7 @@ def main() -> int:
 
     seen = 0
     uncat = 0
+    retired = 0
     # EVERY key this campaign streamed (derived, or counted uncatalogued: no served CSV), for an exempt source's
     # stamp: it clears an unmapped-keys row only when the row's keys are all here (AR-461 F4).
     _streamed = set() if _exempt else None
@@ -899,6 +904,9 @@ def main() -> int:
     _ca_source: dict = {}            # catalogued CA id -> the store key it was written from
     _renamed_uncat = 0
     for k, rows in _stream(con, paths, qualify=a.qualify_with_shard):
+        if public_form(k, *_forms):
+            retired += 1                 # a copy under a retired key form (R1725): never a CSV, catalogued or not
+            continue
         seen += 1
         if _streamed is not None:
             _streamed.add(k)
@@ -941,6 +949,8 @@ def main() -> int:
         for _ in threads:
             q.put(STOP)
         q.join()
+    if retired:
+        print(f"SKIPPED {retired:,} store key(s) of a retired key form: a copy of the public series", flush=True)
     if uncat:
         print(f"SKIPPED {uncat:,} store series with no catalogue row"
               f"{f' ({_renamed_uncat:,} of them renamed noaa CAN keys catalogued in neither form)' if _renamed_uncat else ''}"

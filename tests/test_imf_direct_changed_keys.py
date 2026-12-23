@@ -165,6 +165,9 @@ def test_2c_a_moved_key_is_refused_without_a_record_of_this_pull(imf, stale_reco
     assert open(imf.path, "rb").read() == before
     del imf.data[("BOP:AAA.Q.X.USD", D1)]
     imf.data[(A, D3)] = 5.0
+    pulls = imf.pulls
+    assert imf.turn() == ("partial", set()) and imf.pulls == pulls, "refused: on hold, no second pull"
+    os.remove(os.path.join(imf.dir, "_key_form_hold.json"))  # a person ended the hold (tools/key_form_hold.py)
     assert imf.turn() == ("ok", {A}), "keys of the stored form go on without a record of the pull"
 
 

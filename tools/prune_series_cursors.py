@@ -56,17 +56,55 @@ def keep_set(source: str) -> set:
     if source == "ons_uk":
         from updater.strategies.fetchers import ons_uk
         return set(ons_uk._load_sidecar(config.source_dir(source)))
+    if retired_form(source):
+        # The record is the STORE: a key of the retired form is a copy that no fetcher writes any more.
+        from updater import blob, key_form
+        from jobs import ingest_imf_direct as ing
+        path = os.path.join(config.source_dir(source), f"{source}.parquet")
+        tbl = blob.read_table(path, columns=["series_key", "obs_date"])
+        last = {}
+        for k, d in zip(tbl.column("series_key").to_pylist(), tbl.column("obs_date").to_pylist()):
+            if d and d.isoformat() > last.get(k, ""):
+                last[k] = d.isoformat()
+        public, copies = key_form.split_retired(list(last), *ing.key_forms(source))
+        left = key_form.unfolded(last, copies)
+        if left:
+            raise SystemExit(f"{source}: {len(left):,} key(s) of the retired form hold data that their public key "
+                             f"has not (e.g. {left[0]}). Fold the store first (tools/fold_imf_key_form.py).")
+        return set(public)
     raise SystemExit(f"{source}: no keep-set rule defined. Add one that reads THAT source's "
                      f"own record of what it currently writes — never infer it from the "
                      f"cursors being pruned, which is the thing under suspicion.")
 
 
+def retired_form(source: str) -> bool:
+    """Has this source a retired key form (jobs/imf_direct_key_dims.json)?"""
+    from jobs import ingest_imf_direct as ing
+    return ing.retired_key_dims(source) is not None
+
+
+def wrong_grain(source: str, kept: list, doomed: list) -> tuple:
+    """(keys to keep that look old, keys to delete that look current) by a sign that the keep set does not use."""
+    if not retired_form(source):
+        return ([k for k in kept if len(k) > MAX_CURRENT_KEY], [k for k in doomed if len(k) < MIN_LEGACY_KEY])
+    from updater import key_form
+    from jobs import ingest_imf_direct as ing
+    pins, retired = ing.key_forms(source)
+    return ([k for k in kept if key_form.public_form(k, pins, retired)],
+            [k for k in doomed if not key_form.public_form(k, pins, retired)])
+
+
 def runs_in_flight() -> list:
     """Reasons it is not safe to touch the shared state right now."""
     why = []
-    lock = os.path.join(ROOT, "logs", "local_heavy.lock")
-    if os.path.exists(lock):
-        why.append(f"workstation lock held ({lock})")
+    # THE LOCK OF THE STATE, NOT OF THIS CHECKOUT (review of PR 395, finding C). The workstation pass runs from the
+    # live checkout and writes its lock there, so a tool started from a clone looked at its own empty logs/ and said
+    # "idle". Every place where the lock can lie is read: this checkout, ECONDL_ROOT, and the live checkout.
+    from core.catalog_path import LIVE_STORE_ROOT
+    for root in dict.fromkeys((ROOT, config.ROOT, LIVE_STORE_ROOT)):
+        lock = os.path.join(root, "logs", "local_heavy.lock")
+        if os.path.exists(lock):
+            why.append(f"workstation lock held ({lock})")
     # BOTH cloud workflows pull and push the state (AR-430, R1804): this read only updater-daily, and a
     # heavy run queued at 19:15Z on 2026-11-05 would not have stopped an --apply. A gh call that fails
     # is a blocker too - a check that could not look must not read as "idle".
@@ -125,8 +163,7 @@ def main() -> int:
         return 0
 
     # Cross-check BEFORE printing samples, so a disagreement stops the run loudly.
-    bad_keep = [k for k in kept if len(k) > MAX_CURRENT_KEY]
-    bad_del = [k for k in doomed if len(k) < MIN_LEGACY_KEY]
+    bad_keep, bad_del = wrong_grain(a.source, kept, doomed)
     if bad_keep or bad_del:
         print("\nABORT — the sidecar and the cursor table disagree about grain:")
         for k in bad_keep[:5]:
