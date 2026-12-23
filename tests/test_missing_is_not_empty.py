@@ -1,0 +1,115 @@
+"""A missing answer for something of which we hold rows is an error, never "no data" (2026-12-23).
+
+Nine dead addresses of epu read as a quiet month for as long as they were dead, because a 404 was counted as an empty
+sub-unit. Other fetchers did the same. Each source below has one planted fault: the publisher no longer serves one
+thing that we hold. The pass must name it, be partial, and still merge the rest.
+"""
+import datetime as dt
+import json
+import types
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from updater.errors import DefinitiveError
+from updater.strategies.fetchers import _ended_tables
+from updater.strategies.fetchers._common import HeldKeys, Tally, finalize
+
+UNIT = types.SimpleNamespace(unit_id="_all", key="x/_all", config={})
+LONG_AGO = dt.date(2000, 12, 31)
+
+
+def _store(path, keys, dates=None):
+    """A stored parquet with one row for each key."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"series_key": pa.array(keys, pa.string()),
+                             "obs_date": pa.array(dates or [LONG_AGO] * len(keys), pa.date32()),
+                             "value": pa.array([1.0] * len(keys), pa.float64())}), path)
+    return path
+
+
+def _answer(status=200, content=b"", js=None, headers=None):
+    return types.SimpleNamespace(status_code=status, content=content, headers=headers or {}, json=lambda: js)
+
+
+@pytest.fixture
+def here(monkeypatch, tmp_path):
+    """The source's store is tmp_path, and no test waits."""
+    monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
+
+    def go(module):
+        monkeypatch.setattr(module.config, "source_dir", lambda s: str(tmp_path))
+        if hasattr(module, "RATE"):
+            monkeypatch.setattr(module, "RATE", 0)
+        if hasattr(module, "time"):
+            monkeypatch.setattr(module.time, "sleep", lambda s: None)
+        return tmp_path
+    return go
+
+
+@pytest.fixture
+def ended(monkeypatch):
+    """Write one name into the list of ended things, as a person does."""
+    def go(source, name):
+        monkeypatch.setitem(_ended_tables.ENDED, source, {name: ("2026-12-23", "seen by a person on the page")})
+    return go
+
+
+# ---- the rule -------------------------------------------------------------------------------------------------------
+
+def test_missing_with_stored_rows_is_partial_and_named():
+    t = Tally()
+    t.added_unit(5)
+    t.missing_unit("src", "TAB1", "HTTP 404", held=True)
+    res = finalize(t, 10, None, source="src")
+    assert res.status == "partial" and "TAB1: HTTP 404" in res.error
+
+
+def test_missing_without_stored_rows_is_empty_as_before():
+    t = Tally()
+    t.missing_unit("src", "TAB1", "HTTP 404", held=False)
+    assert (t.empty, t.transient) == (1, 0) and finalize(t, 0, None, source="src").status == "no_change"
+
+
+def test_an_ended_table_is_no_error_and_the_note_counts_it(ended, capsys):
+    ended("src", "TAB1")
+    t = Tally()
+    t.missing_unit("src", "TAB1", "HTTP 404", held=True)
+    t.missing_unit("other", "TAB1", "HTTP 404", held=True)
+    assert t.transient == 1, "the list belongs to one source"
+    t = Tally()
+    t.missing_unit("src", "TAB1", "HTTP 404", held=True)
+    res = finalize(t, 10, None, source="src")
+    assert res.status == "no_change" and "1 ended by the publisher" in res.error
+    assert "TAB1" in capsys.readouterr().out
+    assert "csv_derive failed" in (res.error + "; csv_derive failed 3/36")[:72], "the mail shows about 72 characters"
+
+
+def test_a_whole_publisher_that_answers_404_is_still_a_stop():
+    """The old guard: more than ten sub-units and every one empty or missing."""
+    t = Tally()
+    for i in range(10):
+        t.missing_unit("src", f"TAB{i}", "HTTP 404", held=True)
+    t.empty_unit()
+    with pytest.raises(DefinitiveError, match="TAB0"):
+        finalize(t, 10, None, source="src")
+
+
+@pytest.mark.parametrize("entry", [("2026-12-23", "gone"), ("23 Dec 2026", "x" * 60), ("2999-01-01", "x" * 60), "x"])
+def test_an_ended_entry_without_a_date_or_evidence_is_refused(entry):
+    with pytest.raises(ValueError, match="TAB1"):
+        _ended_tables.check({"src": {"TAB1": entry}})
+
+
+def test_the_list_in_the_code_is_admissible():
+    _ended_tables.check(_ended_tables.ENDED)
+
+
+def test_held_keys_reads_the_first_parts_of_the_stored_keys(tmp_path):
+    held = HeldKeys(str(_store(tmp_path / "s.parquet", ["A:x:1", "A:y:1"])), 2)
+    assert "A:x" in held and "A:z" not in held
+    assert "A:x" not in HeldKeys(str(tmp_path / "absent.parquet"), 2)
+
+
+# ---- one planted fault for each source --------------------------------------------------------------------------------

@@ -7,6 +7,8 @@ the orchestrator stamped last_success and the source looked fresh while actually
 Tally + finalize make the returned status truthful:
   - STRUCTURAL break (a 200 that parsed 0 rows from a non-trivial body)  -> DefinitiveError
   - a large all-empty/404 window (likely a structural break, not a quiet period) -> DefinitiveError
+  - a MISSING answer for something of which we hold rows                 -> status='partial', named
+        (Tally.missing_unit: a 404, a 403, another bad status or an empty body is never "no data")
   - any TRANSIENT sub-failure                                            -> status='partial'
         (the orchestrator does NOT stamp last_success on 'partial'; a later pass selects the
         unit again, when base.Strategy.is_due says so - not always at the next run)
@@ -23,6 +25,26 @@ import time
 
 from ..base import Result
 from ...errors import DefinitiveError
+from . import _ended_tables
+
+
+class HeldKeys:
+    """`prefix in HeldKeys(path, n)`: does the store hold a series whose first `n` parts (split at ":") are this
+    prefix? The file is read at the first question only, so a pass without a missing answer never pays for it."""
+
+    def __init__(self, path: str, parts: int):
+        self.path, self.parts, self._have = path, parts, None
+
+    def __contains__(self, prefix) -> bool:
+        if self._have is None:
+            import pyarrow.compute as pc                                  # noqa: PLC0415
+            from ... import blob                                          # noqa: PLC0415
+            self._have = set()
+            if blob.exists(self.path):
+                for b in blob.iter_batches(self.path, columns=["series_key"]):
+                    self._have |= {":".join(k.split(":")[:self.parts])
+                                   for k in pc.unique(b.column(0)).to_pylist() if k}
+        return prefix in self._have
 
 
 def sane_since(stored_max, *, max_future_days=400):
@@ -317,6 +339,10 @@ class Tally:
         # fetcher holding a merge-measured change report calls revised_unit(); 0 everywhere else.
         self.revised = 0
         self.revised_ids: list = []
+        # MISSING at the publisher while we hold rows (missing_unit). Each is ALSO counted in `transient`, so every
+        # gate that asks about failures sees it. `ended_ids`: the same, but a person wrote it in _ended_tables.
+        self.missing = 0
+        self.ended_ids: list = []
 
     def added_unit(self, n: int, label=None):
         self.attempted += 1
@@ -348,6 +374,21 @@ class Tally:
         self.transient += 1
         if label:
             self.transient_ids.append(str(label))
+
+    def missing_unit(self, source, name, answer, held) -> None:
+        """The publisher did not give `name`: a 404, a 403, another bad status or an empty body (`answer` says which).
+
+        `held`: do we hold rows of it? No: an empty sub-unit, as before. Yes: it is NOT "no data" - the pass is partial
+        and names it, the stored rows stay, and the other sub-units go on. Structural would be wrong: finalize raises on
+        it, and one lost table would stop a whole source. Yes, and a person wrote it in _ended_tables: no error; it is
+        not counted as attempted; the note of the pass counts it and the log names it."""
+        if not held:
+            self.empty_unit(f"{name}: {answer}, nothing stored")
+        elif name in _ended_tables.ENDED.get(source, {}):
+            self.ended_ids.append(str(name))
+        else:
+            self.missing += 1
+            self.transient_unit(f"{name}: {answer}, stored rows kept")
 
     def structural_unit(self, label=None):
         self.attempted += 1
@@ -454,11 +495,12 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
             f"{source}: {tally.structural}/{tally.attempted} sub-unit(s) returned 200 but parsed 0 "
             f"rows from a non-trivial body (schema/structural break); existing data kept"
             + _named(tally.structural_ids))
-    if (tally.added == 0 and tally.revised == 0 and tally.empty == tally.attempted
+    if (tally.added == 0 and tally.revised == 0 and tally.empty + tally.missing == tally.attempted
             and tally.attempted > empty_window_floor):
         raise DefinitiveError(
             f"{source}: all {tally.attempted} attempted sub-units returned empty/404 over a large "
-            f"window — likely a structural break, not a quiet period; existing data kept")
+            f"window — likely a structural break, not a quiet period; existing data kept"
+            + _named(tally.transient_ids))
     if tally.transient:
         return Result(status="partial", obs=total_rows, last_obs_date=last_obs,
                       new_vintage="date-tail", series_cursors=series_cursors, merged_rows=merged_rows,
@@ -493,6 +535,11 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
         # changes. Named so the note stays actionable rather than a bare count.
         note += (f"; {tally.no_time} dataset(s) outside the series model — publisher DSD "
                  f"declares no SDMX TimeDimension" + _named(tally.no_time_ids))
+    if tally.ended_ids:
+        # the number only: the reason of a failed CSV phase is added after this text, and the mail cuts it
+        note += f"; {len(tally.ended_ids)} ended by the publisher"
+        print(f"[{source}] ended by the publisher (_ended_tables), stored rows kept:"
+              f"{_named(tally.ended_ids)}", flush=True)
     return Result(status=status, obs=total_rows, last_obs_date=last_obs, new_vintage="date-tail",
                   series_cursors=series_cursors, merged_rows=merged_rows, error=note)
 
