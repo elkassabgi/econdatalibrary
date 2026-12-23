@@ -521,10 +521,9 @@ reads as "we covered everything".
 
 
 # WHAT THE CAP DROPPED IN THIS UNIT'S RUN (2026-12-23). The docstring above asks each CALLER to log the drop, and
-# bls, faostat, stats_nz and worldbank did not; most of the others only printed it. Either way nothing owed the CSVs
-# of the dropped series: bls reports ca, cb and ch (millions of series each) before cu, so CPI fell off the end. The
-# functions below count what they drop here, and the orchestrator answers with a full_rederive_owed row (the debt that
-# fhfa, wid and fed_board book through Result.cursor_cap_hit), unless the Result names its changed set itself.
+# bls, faostat, stats_nz and worldbank did not; most of the others only printed it. A cursor is a key that was READ,
+# not a key that changed, so a drop alone owes nothing: orchestrate._settle_changed_set compares it with what the
+# merges changed, makes the CSVs of the changed public series, and books full_rederive_owed only when it cannot tell.
 _CURSORS_DROPPED = {"keys": 0}
 
 

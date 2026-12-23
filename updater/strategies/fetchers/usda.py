@@ -246,7 +246,7 @@ def _table_cursors(out: str) -> dict:
         print(f"[{SOURCE}] {len(keys):,} tables > {CURSOR_CAP:,} cursor cap — reporting a "
               f"ROTATING window of {len(window):,}; the remaining {len(keys) - len(window):,} "
               f"are covered by later passes, a window at a time, not skipped", flush=True)
-        # "later passes" come only when USDA changes a file again, so until then the rest is a debt with a record
+        # "later passes" come only when USDA changes a file again (orchestrate._settle_changed_set judges the rest)
         note_cursors_dropped(len(keys) - len(window))
     else:
         window = keys

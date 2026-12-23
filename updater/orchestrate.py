@@ -31,8 +31,8 @@ from .state import StateStore, now_utc
 from .strategies import get as get_strategy
 from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
 from .strategies.fetchers import implemented as fetcher_implemented
-from .strategies.fetchers._common import begin_cursor_report, cursors_dropped, sane_since
-from .merge import begin_revised_report, revised_report
+from .strategies.fetchers._common import CURSOR_CAP, begin_cursor_report, cursors_dropped, sane_since
+from .merge import begin_change_report, change_report
 from .errors import TransientError, DefinitiveError
 from core.csv_limit import FETCH_FIELD_LIMIT as _FETCH_FIELD_LIMIT
 from core.csv_limit import field_size_limit as _csv_field_size_limit
@@ -4225,23 +4225,72 @@ def _catalog_ids_for(source_id: str, changed_keys):
         con.close()
 
 
-def _revised_is_a_change(unit, res) -> None:
-    """A pass that added no row but REPLACED stored values is "ok", not "no_change": only then does the CSV step run
-    (_should_derive_csvs). merge.py counted the replaced values in every merge of this unit.
+def _settle_changed_set(unit, res) -> set:
+    """Compare what the fetcher REPORTED (series_cursors) with what the merges CHANGED (merge.change_report), before
+    the status is judged. Returns the series keys that this function added to series_cursors: they are for the CSV
+    step only and are not written as freshness.
 
-    A Result with changed_keys is left alone: its fetcher compares values itself (PR 391). The set to derive is the
-    revised series alone when the fetcher's own cursors hold every one of them (the same key form, nothing cut);
-    otherwise everything the fetcher reported. Without any cursors the existing no-cursors rule books the debt."""
-    rep = revised_report()
-    if res.status != "no_change" or not rep["rows"] or getattr(res, "changed_keys", None) is not None:
-        return
-    cur = res.series_cursors or {}
-    if rep["all_named"] and rep["keys"] and all(k in cur for k in rep["keys"]):
-        res.changed_keys = {k: cur[k] for k in rep["keys"]}
-    res.status = "ok"
-    res.error = f"{rep['rows']:,} stored value(s) revised without a new row" + (f"; {res.error}" if res.error else "")
-    print(f"[orchestrator] {unit.key}: {rep['rows']:,} stored value(s) revised without a new row - the CSVs of "
-          f"{len(res.changed_keys) if res.changed_keys else len(cur):,} series are made again", flush=True)
+    1. No row added but stored values replaced: "no_change" becomes "ok", or the CSV step does not run.
+    2. A changed series that the cursors do not hold (cut by the cap, or never reported) and that has a catalogue id
+       is added, so its CSV is made in this pass.
+    3. A full re-derive is owed only if keys were dropped AND the changed public ones cannot all be added: more than
+       CURSOR_CAP of them, or it cannot be told which they are (not all named, no merge of this process, the
+       catalogue unreadable, or the fetcher's keys have another form than the store's). A dropped key that was only
+       read again, or that has no catalogue id, owes nothing.
+
+    A Result with changed_keys is left alone: its fetcher names its changed set itself. An ok pass without any cursor
+    is left to the no-cursors rule. NOT covered: a run that dies between a merge and its CSV step."""
+    if getattr(res, "changed_keys", None) is not None or res.status not in ("ok", "partial", "no_change"):
+        return set()
+    rep, dropped, late = change_report(), cursors_dropped(), set()
+    cur = dict(res.series_cursors or {})
+    if res.status == "no_change":
+        if not rep["revised_rows"]:
+            return set()                                 # nothing was written that a CSV does not hold
+        res.status = "ok"
+        what = f"{rep['revised_rows']:,} stored value(s) revised without a new row"
+        res.error = what + (f"; {res.error}" if res.error else "")
+        print(f"[orchestrator] {unit.key}: {what}", flush=True)
+        if rep["all_named"] and rep["revised"] and all(k in cur for k in rep["revised"]):
+            res.changed_keys = {k: cur[k] for k in rep["revised"]}       # exactly these; the others did not change
+            return set()
+    if not cur:
+        return set()
+    why = None
+    missing = sorted(k for k in rep["revised"] | rep["added"] if k not in cur)
+    mapped, new_ids = [], set()
+    if missing:
+        try:
+            ids, unmapped = _map_changed(unit.source_id, missing, True)
+            unmapped = set(unmapped)
+            mapped = [k for k in missing if k not in unmapped]
+            # ids, not keys: at table grain thousands of store keys are one id, often one that a cursor names already
+            new_ids = set(ids) - set(_map_changed(unit.source_id, sorted(k for k in cur if k is not None), True)[0]) \
+                if ids else set()
+        except Exception as e:                           # noqa: BLE001 - unknown counts as yes
+            why = f"the catalogue could not be asked ({type(e).__name__})"
+    late = set() if not new_ids else set(mapped if len(new_ids) <= CURSOR_CAP else mapped[:CURSOR_CAP])
+    if late:
+        res.series_cursors = {**cur, **dict.fromkeys(late)}
+        print(f"[orchestrator] {unit.key}: {len(late):,} changed series ({len(new_ids):,} catalogue id(s)) were not in "
+              f"the fetcher's report - added to the CSV step", flush=True)
+    if len(new_ids) > CURSOR_CAP:
+        why = f"{len(new_ids):,} catalogue ids with a change"
+    elif why is None and dropped:
+        if not rep["merges"]:
+            why = "no merge was measured"
+        elif not rep["all_named"]:
+            why = "too many changed series to name"
+        elif not mapped and not any(k in cur for k in rep["seen"]):
+            why = "the reported keys have another form than the store keys"
+    elif not rep["all_named"]:
+        print(f"[orchestrator] {unit.key}: too many changed series to compare with the fetcher's report, which was not "
+              f"cut - the report is used as it is", flush=True)
+    if why:
+        res.cursor_cap_hit = True
+        print(f"[orchestrator] {unit.key}: changed series are missing from the report ({dropped:,} keys dropped by "
+              f"the cap; {why}), so a full re-derive is owed", flush=True)
+    return late
 
 
 def run_once(sources=None, strategies=None, cadences=None, force=False, dry=False,
@@ -4728,15 +4777,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # what a first run passes.
             with _unit_deadline(unit.key, _unit_window_min()), _csv_field_size_limit(FETCH_CSV_FIELD_LIMIT):
                 begin_cursor_report()
-                begin_revised_report()
+                begin_change_report()
                 res = strat.run(unit, since=sane_since((us or {}).get("last_obs_date")))
-            _revised_is_a_change(unit, res)
-            # A CAP THAT DROPPED A KEY IS NEVER SILENT (_common._CURSORS_DROPPED): the debt is booked below, where
-            # cursor_cap_hit is read. Not when the Result names its changed set: then the cursors are freshness only.
-            if cursors_dropped() and getattr(res, "changed_keys", None) is None:
-                res.cursor_cap_hit = True
-                print(f"[orchestrator] {unit.key}: the changed-series report is full - at least "
-                      f"{cursors_dropped():,} changed series are not in it, so a full re-derive is owed", flush=True)
+            _late = _settle_changed_set(unit, res)
             # NO_STAMP (strategies/base.py): the fetcher asks that THIS pass store no vintage at all (ons_uk's
             # capped rotation still owes datasets). It never reaches the state, nor the owed-rederive rows
             # below that print res.new_vintage; the record stores None, so the next due tick fetches.
@@ -4999,7 +5042,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 # per-series freshness stands even on a csv-partial: the parquet
                 # holding these observations DID publish (§5.1 — freshness only
                 # from fetched rows, which these are)
-                store.put_series_cursors(unit.source_id, res.series_cursors)
+                store.put_series_cursors(unit.source_id,
+                                         {k: v for k, v in res.series_cursors.items() if k not in _late})
             if ok:
                 store.upsert_source(unit.source_id, strategy=unit.strategy, cadence=unit.cadence,
                                     status="ok", last_success_utc=now_utc(), last_attempt_utc=now_utc())

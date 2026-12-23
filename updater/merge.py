@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import threading
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -162,66 +163,115 @@ def _collect_changed(t, keys, same_as_next, n_existing, out):
             out[s] = d
 
 
-# DID A MERGE REPLACE A STORED VALUE? (2026-12-23) Counted for the orchestrator, for every merge, whatever the caller
-# asked for. About 100 fetchers judge a pass by the ROWS it added; a publisher that only corrects numbers adds none, so
-# the pass read "no_change", the CSV step did not run and users kept the old value (ledger R1125, for all of them).
-REVISED_KEYS_CAP = 50_000
-_REVISED = {"rows": 0, "keys": {}, "all_named": True}
+# WHAT DID THE MERGES OF THIS UNIT CHANGE? (2026-12-23) Counted for the orchestrator, for every merge of this process,
+# whatever the caller asked for. About 100 fetchers judge a pass by the ROWS it added; a publisher that only corrects
+# numbers adds none, so the pass read "no_change", the CSV step did not run and users kept the old value (ledger
+# R1125, for all of them). And a fetcher's cursors name what it READ, cut at a cap, not what changed.
+# Two steps: _note_changes writes to the merge in work (this thread's _TLS.pending); _commit_changes moves that into
+# the unit's report, AFTER the file is written. A merge that is refused or fails leaves nothing.
+# NOT counted: a merge in another process, a writer that does not use this module, a change in a column other than
+# `value` (the served CSV holds series_id, obs_date, value).
+CHANGED_NAMED_CAP = 500_000                  # named series for each unit; above it the report says "not all named"
+CHANGED_ROWS_CAP = 5_000_000                 # rows in one step; above it the names are not collected (memory)
+_CHANGES_LOCK = threading.Lock()
+_TLS = threading.local()
 
 
-def begin_revised_report() -> None:
+def _no_changes() -> dict:
+    return {"merges": 0, "revised_rows": 0, "revised": set(), "added": set(), "all_named": True, "seen": set()}
+
+
+_CHANGES = _no_changes()
+
+
+def begin_change_report() -> None:
     """Start of one unit's run (orchestrate.run_once)."""
-    _REVISED.update(rows=0, keys={}, all_named=True)
+    with _CHANGES_LOCK:
+        _CHANGES.clear()
+        _CHANGES.update(_no_changes())
 
 
-def revised_report() -> dict:
-    """{"rows": stored rows whose value a merge replaced, "keys": {series: None}, "all_named": are they all there}"""
-    return dict(_REVISED, keys=dict(_REVISED["keys"]))
+def change_report() -> dict:
+    """What the written merges of this unit changed:
+    revised_rows  stored rows whose value was replaced
+    revised       the series of those rows          added   the series that got a new row
+    all_named     False: a set is not complete      seen    some series keys of the new data, changed or not
+    merges        number of merges that were written."""
+    with _CHANGES_LOCK:
+        return {k: set(v) if isinstance(v, set) else v for k, v in _CHANGES.items()}
 
 
-def _note_revised(t, keys, same_as_next, n_existing) -> None:
-    """Count the stored rows of the sorted table `t` that lose to a new row with another value (_same_vals, the
-    comparison of the changed-key report). Memory follows the number of re-fetched rows, not the size of the store.
-    A table without a `value` column is compared on every column that is not a key. A fault here must not stop a
-    merge; it counts as a revision, because a CSV made again is harmless and a CSV left old is not."""
-    if not n_existing or t.num_rows < 2:
-        return
+def _commit_changes() -> None:
+    p, _TLS.pending = getattr(_TLS, "pending", None), None
+    with _CHANGES_LOCK:
+        _CHANGES["merges"] += 1
+        if not p:
+            return
+        _CHANGES["revised_rows"] += p["revised_rows"]
+        _CHANGES["all_named"] &= p["all_named"]
+        _CHANGES["seen"] |= p["seen"]
+        for name in ("revised", "added"):
+            _CHANGES[name] |= p[name]
+            if len(_CHANGES[name]) > CHANGED_NAMED_CAP:
+                _CHANGES[name], _CHANGES["all_named"] = set(sorted(_CHANGES[name], key=str)[:CHANGED_NAMED_CAP]), False
+
+
+def _note_changes(t, keys, same_as_next, n_existing) -> None:
+    """Note in _TLS.pending which series of the sorted working table `t` get a new row, and which stored rows lose to a
+    new row with another value (_same_vals, the comparison of the changed-key report; the winner is the last row of a
+    run). Memory follows the number of new rows. A table without a `value` column is compared on every column that is
+    not a key. A fault here must not stop a merge; it counts as a revision, because a CSV made again is harmless and
+    a CSV left old is not."""
+    p = getattr(_TLS, "pending", None)
+    if p is None:
+        return                                            # a caller outside merge_and_write*: nobody reads it
     try:
+        import numpy as np                                               # noqa: PLC0415
         n = t.num_rows
-        sarn = pc.cast(same_as_next.combine_chunks() if hasattr(same_as_next, "combine_chunks") else same_as_next,
-                       pa.bool_())
-        is_new = pc.greater_equal(t.column("__i").combine_chunks(), pa.scalar(n_existing, pa.int64()))
-        old = pc.indices_nonzero(pc.and_(sarn, pc.and_(pc.invert(is_new.slice(0, n - 1)), is_new.slice(1, n - 1))))
+        is_new = np.asarray(pc.greater_equal(t.column("__i").combine_chunks(), pa.scalar(n_existing, pa.int64())))
+        if not is_new.any():
+            return
+        goes_on = np.zeros(n, dtype=bool)                 # does the run of this key go on after this row?
+        if n > 1:
+            sarn = same_as_next.combine_chunks() if hasattr(same_as_next, "combine_chunks") else same_as_next
+            goes_on[:-1] = np.asarray(pc.cast(sarn, pa.bool_()))
+        series = t.column(keys[0]).combine_chunks()
+
+        def names(rows, into):
+            if len(rows) > CHANGED_ROWS_CAP:
+                p["all_named"] = False
+                return
+            into.update(k for k in pc.unique(pc.take(series, pa.array(rows))).to_pylist() if k is not None)
+            if len(into) > CHANGED_NAMED_CAP:
+                p["all_named"] = False
+                for k in sorted(into, key=str)[CHANGED_NAMED_CAP:]:
+                    into.discard(k)
+
+        if len(p["seen"]) < 1_000:
+            names(np.flatnonzero(is_new)[:1_000], p["seen"])
+        starts = np.ones(n, dtype=bool)
+        starts[1:] = ~goes_on[:-1]
+        names(np.flatnonzero(starts & is_new), p["added"])          # the run starts with a new row: no stored row
+
+        old = np.flatnonzero(goes_on[:-1] & ~is_new[:-1] & is_new[1:]) if n > 1 else np.empty(0, dtype=np.int64)
         if not len(old):
             return
-        # the winner is the LAST row of the run: the row after `old`, or later where the new data repeats a key
-        win = pc.add(pc.cast(old, pa.int64()), pa.scalar(1, pa.int64()))
-        more = pa.concat_arrays([sarn, pa.array([False], pa.bool_())])      # does the run go on after this row?
-        step = pc.take(more, win)
-        while pc.any(step).as_py():
-            win = pc.add(win, pc.cast(step, pa.int64()))
-            step = pc.take(more, win)
+        win = old + 1
+        if goes_on[win].any():                            # the new data repeats a key: take the end of its run
+            ends = np.flatnonzero(~goes_on)
+            win = ends[np.searchsorted(ends, win, side="left")]
+        a_old, a_win = pa.array(old), pa.array(win)
         cols = ["value"] if "value" in t.column_names else [c for c in t.column_names if c != "__i" and c not in keys]
-        differs = None
+        differs = np.zeros(len(old), dtype=bool)
         for c in cols:
             col = t.column(c).combine_chunks()
-            d = pc.invert(_same_vals(pc.take(col, old), pc.take(col, win)))
-            differs = d if differs is None else pc.or_(differs, d)
-        if differs is None:
-            return
-        hit = pc.filter(old, differs)
-        if not len(hit):
-            return
-        _REVISED["rows"] += len(hit)
-        for k in pc.unique(pc.take(t.column(keys[0]).combine_chunks(), hit)).to_pylist():
-            if k not in _REVISED["keys"] and len(_REVISED["keys"]) >= REVISED_KEYS_CAP:
-                _REVISED["all_named"] = False
-                break
-            _REVISED["keys"][k] = None
+            differs |= ~np.asarray(_same_vals(pc.take(col, a_old), pc.take(col, a_win)))
+        p["revised_rows"] += int(differs.sum())
+        names(old[differs], p["revised"])
     except Exception as e:                                               # noqa: BLE001
-        print(f"[merge] the revised values could not be counted ({e!r}) - counted as a revision", flush=True)
-        _REVISED["rows"] += 1
-        _REVISED["all_named"] = False
+        print(f"[merge] the changed values could not be counted ({e!r}) - counted as a revision", flush=True)
+        p["revised_rows"] += 1
+        p["all_named"] = False
 
 
 def _dedup(table, keys, _changed_out=None, _n_existing=0):
@@ -277,6 +327,7 @@ def _keep_last_sorted(t, keys, _changed_out=None, _n_existing=0):
     if n == 1:
         if _changed_out is not None:
             _collect_changed(t, keys, None, _n_existing, _changed_out)
+        _note_changes(t, keys, None, _n_existing)
         return t.drop_columns(["__i"])
 
     # NULL == NULL MUST MEAN "SAME KEY" HERE. Arrow's equal() returns NULL when either side
@@ -314,7 +365,7 @@ def _keep_last_sorted(t, keys, _changed_out=None, _n_existing=0):
         # itself is about to filter on — one pass, no second sort, and (crucially) no
         # possibility of the report and the dedup disagreeing about what a run is.
         _collect_changed(t, keys, same_as_next, _n_existing, _changed_out)
-    _note_revised(t, keys, same_as_next, _n_existing)
+    _note_changes(t, keys, same_as_next, _n_existing)
     return t.filter(keep).drop_columns(["__i"])
 
 
@@ -565,6 +616,7 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
         old_rows = prior.num_rows if prior is not None else 0
         existing = prior if mode == "merge" else None
 
+    _TLS.pending = _no_changes() if mode == "merge" else None
     if existing is not None:  # merge mode with a published object to extend
         combined = _concat(existing, new_table)  # raises if a published column would vanish
         missing_keys = [k for k in dedup_keys if k not in combined.column_names]
@@ -596,6 +648,7 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
         fsblob.write_table_atomic(out_path, final)
     else:
         blob.put_atomic(out_path, _table_to_bytes(final))
+    _commit_changes()                                     # only now: the file is written
     last = _max_obs_date(final)
 
     # RETURN THE WORKING SET TO THE OS BEFORE THE NEXT CALL (2026-07-30).
@@ -969,6 +1022,7 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
                     imp[0] += nb
 
             carry = None
+            _TLS.pending = _no_changes()
             for batch in reader:
                 if batch.num_rows == 0:
                     continue
@@ -997,6 +1051,7 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
             _announce_impossible(imp[0], n_out, imp[1], imp[2], out_path)
         fsblob.commit_local_file(tmp, out_path)
         published = True
+        _commit_changes()
         last_s = str(last) if last is not None else None
     except (duckdb.Error, OSError, MemoryError, pa.ArrowMemoryError) as e:
         # A spill directory that runs out of disk, an allocation DuckDB cannot satisfy inside its

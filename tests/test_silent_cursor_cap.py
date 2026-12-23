@@ -1,16 +1,16 @@
 """No changed series is dropped in silence, and last_updated does not pass a CSV debt (2026-12-23).
 
-THE FAULT. The changed-series report of a pass holds at most CURSOR_CAP keys. bls filled it survey by survey, so the
-CPI, payroll and unemployment series that the library serves were not in it: their CSVs were not made, nothing owed
-them, and the next quiet pass moved the public last_updated.
+THE FAULT. The changed-series report of a pass holds at most CURSOR_CAP keys, and what was cut was owed nowhere. But a
+reported key is a key that was READ: a debt for every cut key would come back after each payment. So the report is
+compared with what the merges changed (orchestrate._settle_changed_set). bls has its own tests
+(tests/test_bls_public_series.py).
 
-Everything goes through the real run_once, the real merge and a real local store and state store. Replaced: the BLS
-network calls (probe and download), the catalogue read, the CSV bytes and the PUT.
+Everything goes through the real run_once, the real merge and a real local store and state store. Replaced: the
+fetcher, the catalogue read, the CSV bytes and the PUT.
 """
 from __future__ import annotations
 
 import datetime as dt
-import json
 import os
 import sqlite3
 
@@ -21,15 +21,12 @@ pq = pytest.importorskip("pyarrow.parquet")
 
 from core import sync_state_d1 as d1sync  # noqa: E402
 from tests.test_drain_retry_on_no_change import SRC, _Strategy, rig  # noqa: E402,F401 - rig is a fixture
-from updater import config, orchestrate  # noqa: E402
-from updater.errors import DefinitiveError, TransientError  # noqa: E402
+from updater import config, merge, orchestrate  # noqa: E402
 from updater.state import DDL, StateStore  # noqa: E402
 from updater.strategies.base import Result  # noqa: E402
 from updater.strategies.fetchers import _common as C  # noqa: E402
-from updater.strategies.fetchers import bls as B  # noqa: E402
 
 D = "2026-10-01"
-N = "2026-11-01"
 
 
 # ---- 1. the cap functions count what they drop ------------------------------------------------------------------
@@ -62,218 +59,155 @@ def test_1_each_cap_function_counts_the_keys_it_drops(tmp_path):
     assert C.cursors_dropped() >= 1, "a file that is not read at all counts too"
 
 
-# ---- 2. the orchestrator books the debt -------------------------------------------------------------------------
+# ---- 2. what a dropped key owes ---------------------------------------------------------------------------------
 
-def _pass(rig, result, drop=0):  # noqa: F811
+DAY = dt.date(2026, 10, 1)
+NEXT = dt.date(2026, 11, 1)
+CAT = {"A", "B", "Z"}                       # the store keys that have a catalogue id; the others are stored only
+
+
+class Src:
+    """A fetcher of the common shape: it reads every series, and its report is cut at `cap` (sorted, first ones)."""
+
+    def __init__(self, rig, mp):  # noqa: F811
+        self.rig, self.cap, self.status, self.form = rig, 100, None, (lambda k: k)
+        self.path = os.path.join(config.source_dir(SRC), "x.parquet")
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.grain = lambda k: k            # store key -> native catalogue id
+        mp.setattr(orchestrate, "_map_changed", self.map)
+
+    def map(self, source, keys, merge_measured):
+        hit = [k for k in keys if self.grain(k) in CAT]
+        return sorted({f"{source}:{self.grain(k)}" for k in hit}), [k for k in keys if k not in hit]
+
+    def turn(self, rows):
+        def update(unit, since=None):
+            t = pa.table({"series_key": pa.array([r[0] for r in rows], pa.string()),
+                          "obs_date": pa.array([r[1] for r in rows], pa.date32()),
+                          "value": pa.array([r[2] for r in rows], pa.float64())})
+            before = pq.read_table(self.path).num_rows if os.path.exists(self.path) else 0
+            n, last = merge.merge_and_write(self.path, t)
+            tally = C.Tally()
+            tally.added_unit(max(0, n - before))
+            cur = {self.form(k): v for k, v in C.cursors_from_table(t, cap=self.cap).items()}
+            res = C.finalize(tally, n, last, source=SRC, series_cursors=cur, merged_rows=len(rows))
+            if self.status:
+                res.status = self.status
+            return res
+        self.rig.derived.clear()
+        s = _Strategy(vintage="v2")
+        s.run = update
+        ((_u, status),) = self.rig.run(strategy=s)
+        return status, {i.split(":", 1)[1] for i in self.rig.derived}
+
+    def owed(self):
+        return {r["source_id"] for r in self.rig.state.full_rederives_owed()}
+
+    def freshness(self, key):
+        r = self.rig.state.db.execute("SELECT last_obs_date FROM series_cursor WHERE source_id=? AND series_key=?",
+                                      (SRC, key)).fetchone()
+        return r and r[0]
+
+
+OLD_ROWS = [(k, DAY, 1.0) for k in "ABMZ"]
+
+
+@pytest.fixture
+def src(rig, monkeypatch):  # noqa: F811
+    x = Src(rig, monkeypatch)
+    assert x.turn(OLD_ROWS) == ("ok", CAT)
+    x.cap = 1                                                       # from here on only "A" is reported
+    return x
+
+
+def _with(key, day=DAY, value=5.0):
+    return [r for r in OLD_ROWS if r[:2] != (key, day)] + [(key, day, value)]
+
+
+def test_2_keys_that_were_only_read_again_owe_nothing(src):
+    assert src.turn(_with("A", NEXT)) == ("ok", {"A"}), "B, M and Z were dropped, and none of them changed"
+    assert not src.owed()
+
+
+def test_2_a_dropped_public_series_with_a_new_row_gets_its_csv_in_this_pass(src):
+    assert src.turn(_with("Z", NEXT)) == ("ok", {"A", "Z"})
+    assert not src.owed(), "its CSV is made, so there is no debt"
+    assert src.freshness("Z") == "2026-10-01", "the added key is for the CSV step; its freshness row is not blanked"
+
+
+def test_2_a_dropped_changed_series_without_a_catalogue_id_owes_nothing(src):
+    assert src.turn(_with("M", NEXT)) == ("ok", {"A"})
+    assert not src.owed()
+
+
+@pytest.mark.parametrize("status", ["ok", "partial"])
+def test_2_a_mixed_pass_makes_the_csv_of_a_revised_series_outside_its_report(src, status):
+    src.status = status
+    assert src.turn(_with("Z") + [("A", NEXT, 2.0)]) == (status, {"A", "Z"})
+    assert not src.owed()
+
+
+def test_2_more_changed_public_ids_than_the_cap_are_owed(src, monkeypatch):
+    monkeypatch.setattr(orchestrate, "CURSOR_CAP", 1)
+    assert src.turn(OLD_ROWS + [(k, NEXT, 3.0) for k in "BZ"]) == ("ok", {"A", "B"})
+    assert src.owed() == {SRC}
+
+
+def test_2_the_debt_does_not_come_back_after_its_payment(src, monkeypatch):
+    rows = OLD_ROWS + [(k, NEXT, 3.0) for k in "BZ"]
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, "CURSOR_CAP", 1)
+        src.turn(rows)
+    assert src.owed() == {SRC}
+    src.rig.state.clear_full_rederive_owed(SRC)
+    for value in (7.0, 8.0):
+        assert src.turn(rows + [("A", NEXT, value)])[0] == "ok"
+        assert not src.owed()
+
+
+@pytest.mark.parametrize("name", ["not all named", "no merge", "catalogue unreadable", "another key form"])
+def test_2_unknown_counts_as_a_debt(src, monkeypatch, name):
+    if name == "another key form":
+        src.form = lambda k: "T/" + k
+        src.grain = lambda k: k if k.startswith("T/") else "not an id: " + k
+    elif name == "catalogue unreadable":
+        calls = []
+
+        def once(*a):
+            calls.append(a)
+            if len(calls) == 1:
+                raise OSError("planted")
+            return src.map(*a)
+        monkeypatch.setattr(orchestrate, "_map_changed", once)
+    else:
+        lie = {"not all named": {"all_named": False}, "no merge": {"merges": 0}}[name]
+        real = merge.change_report
+        monkeypatch.setattr(orchestrate, "change_report", lambda: {**real(), "added": set(), "revised": set(), **lie})
+    src.turn(_with("Z", NEXT))
+    assert src.owed() == {SRC}
+
+
+def test_2_many_changed_store_keys_of_one_reported_table_owe_nothing(src, monkeypatch):
+    src.grain = lambda k: "B" if k.startswith("t") else k
+    monkeypatch.setattr(orchestrate, "CURSOR_CAP", 2)
+    src.cap = 5                                                     # A, B, M, Z and t0 are reported
+    status, made = src.turn(OLD_ROWS + [(f"t{i}", NEXT, 1.0) for i in range(9)])
+    assert status == "ok" and "B" in made and not src.owed()
+
+
+def test_2_a_complete_changed_set_is_left_alone(rig, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(orchestrate, "_map_changed", lambda s, ch, merge_measured: ([f"{s}:{k}" for k in ch], []))
     s = _Strategy(vintage="v2")
 
     def run(unit, since=None):
-        C.note_cursors_dropped(drop)
-        return result
+        C.note_cursors_dropped(7)
+        return Result(status="ok", obs=9, series_cursors={"A": D}, changed_keys={"A": D})
     s.run = run
-    ((_unit, status),) = rig.run(strategy=s)
-    return status
+    rig.run(strategy=s)
+    assert not rig.state.full_rederives_owed()
 
 
-@pytest.fixture
-def mapped(rig, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(orchestrate, "_map_changed", lambda s, changed, merge_measured: ([f"{s}:{k}" for k in changed], []))
-    return rig
-
-
-def _owed(rig):  # noqa: F811
-    return {r["source_id"]: dict(r) for r in rig.state.full_rederives_owed()}
-
-
-def test_2_a_dropped_key_books_a_full_rederive(mapped):
-    assert _pass(mapped, Result(status="ok", obs=9, series_cursors={"A": D}), drop=7) == "ok"
-    assert SRC in _owed(mapped) and "truncated" in _owed(mapped)[SRC]["note"]
-
-
-def test_2_controls_nothing_dropped_or_a_complete_changed_set_books_nothing(mapped):
-    _pass(mapped, Result(status="ok", obs=9, series_cursors={"A": D}))
-    assert not _owed(mapped)
-    _pass(mapped, Result(status="ok", obs=9, series_cursors={"A": D}, changed_keys={"A": D}), drop=7)
-    assert not _owed(mapped), "changed_keys is the complete answer; the cursors are freshness only"
-
-
-def test_2_the_count_does_not_leak_into_the_next_unit(mapped):
-    C.note_cursors_dropped(5)                     # left over from an earlier unit
-    _pass(mapped, Result(status="ok", obs=9, series_cursors={"A": D}))
-    assert not _owed(mapped)
-
-
-# ---- 3. bls -----------------------------------------------------------------------------------------------------
-
-CPI, CORE, JOBS = "CUUR0000SA0", "CUUR0000SA0L1E", "CES0000000001"
-PUBLIC = {CPI, CORE, JOBS}
-HEAD = "series_id\tyear\tperiod\tvalue\tfootnote_codes\n"
-
-
-class Bls:
-    """BLS with three surveys; `ca` (alphabetically first) holds more series than the cap and none is public."""
-
-    def __init__(self, rig, mp):  # noqa: F811
-        self.rig, self.mp, self.reads = rig, mp, []
-        self.down = set()                                    # surveys whose download fails
-        self.data = {(f"CAUR{i:07d}", 2026, 10): 1.0 for i in range(6)}
-        self.data.update({(k, 2026, m): 100.0 + m for k in PUBLIC for m in (9, 10)})
-        self.ver = {"ca": 1, "cu": 1, "ce": 1}
-        self.dir = config.source_dir("bls")
-        os.makedirs(self.dir, exist_ok=True)
-        self.mark = os.path.join(self.dir, "_owed_keys.json")
-        for sv in self.ver:
-            rows = sorted(k for k in self.data if k[0][:2].lower() == sv)
-            pq.write_table(pa.table({
-                "series_id": pa.array([r[0] for r in rows], pa.string()),
-                "obs_date": pa.array([dt.date(r[1], r[2], 1) for r in rows], pa.date32()),
-                "value": pa.array([self.data[r] for r in rows], pa.float64()),
-                "period": pa.array([f"M{r[2]:02d}" for r in rows], pa.string())}), self.file(sv))
-        mp.setattr(B, "CURSOR_CAP", 3)
-        mp.setattr(B, "public_keys", lambda s: set(PUBLIC))
-        mp.setattr(B, "_session", lambda: None)
-        mp.setattr(B, "_survey_vintage", lambda s, sv, r=None: (f"v{self.ver[sv]}", [f"{sv}.data.0.Current"], False, False))
-        mp.setattr(B, "_download", self._download)
-        mp.setattr(orchestrate, "_map_changed", lambda s, changed, merge_measured: ([f"{s}:{k}" for k in changed], []))
-
-    def file(self, sv):
-        return os.path.join(self.dir, f"{sv}.parquet")
-
-    def _download(self, sess, sv, f, dest):
-        self.reads.append(sv)
-        if sv in self.down:
-            raise TransientError("planted outage")
-        with open(dest, "w", encoding="utf-8") as fh:
-            fh.write(HEAD)
-            for (k, y, m), v in sorted(self.data.items()):
-                if k[:2].lower() == sv:
-                    fh.write(f"{k}\t{y}\tM{m:02d}\t{v}\t\n")
-
-    def publish(self, sv, rows):
-        self.data.update(rows)
-        self.ver[sv] += 1
-
-    def turn(self):
-        self.rig.derived.clear()
-        self.reads.clear()
-        s = _Strategy(vintage="v2")
-        s.run = lambda unit, since=None: B.update(unit, since)
-        ((_unit, status),) = self.rig.run(strategy=s, sources=("bls",))
-        return status, {i.split(":", 1)[1] for i in self.rig.derived}
-
-    def store(self, k, day):
-        t = pq.read_table(self.file(B._survey_of(k))).to_pydict()
-        return {(a, str(d)): v for a, d, v in zip(t["series_id"], t["obs_date"], t["value"])}.get((k, day))
-
-    def form(self):
-        with open(self.mark, encoding="utf-8") as fh:
-            return json.load(fh).get("form")
-
-
-@pytest.fixture
-def bls(rig, monkeypatch):  # noqa: F811
-    return Bls(rig, monkeypatch)
-
-
-@pytest.fixture
-def settled(bls):
-    assert bls.turn() == ("ok", PUBLIC), "the first pass with an absent mark makes every public CSV once"
-    assert bls.turn() == ("no_change", set()), "and then nothing is owed"
-    assert bls.reads == [], "an unmoved survey without a debt is not read"
-    return bls
-
-
-def test_3_a_new_month_reaches_cpi_although_an_earlier_survey_fills_the_cap(settled):
-    settled.publish("ca", {(f"CAUR{i:07d}", 2026, 11): 2.0 for i in range(6)})
-    settled.publish("cu", {(CPI, 2026, 11): 336.04})
-    assert settled.turn() == ("ok", {CPI}), "CORE did not change, and no ca series has a CSV"
-    assert settled.store(CPI, N) == 336.04
-    assert not _owed(settled.rig), "a dropped series without a catalogue row is no debt"
-    assert settled.turn() == ("no_change", set())
-
-
-def test_3_a_revision_without_a_new_row_makes_the_csv(settled):
-    settled.publish("ce", {(JOBS, 2026, 9): 159209.0})
-    assert settled.turn() == ("ok", {JOBS})
-    assert settled.store(JOBS, "2026-09-01") == 159209.0
-
-
-def test_3_the_same_values_again_make_nothing(settled):
-    settled.publish("cu", {})
-    assert settled.turn() == ("no_change", set())
-    assert settled.reads == ["cu"], "positive control: the survey was read"
-
-
-def test_3_a_lost_csv_step_is_repaired_by_a_later_pass(settled, monkeypatch):
-    settled.publish("cu", {(CPI, 2026, 11): 336.04})
-    with monkeypatch.context() as m:
-        m.setattr(orchestrate, "_derive_changed_csvs", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("planted")))
-        assert settled.turn()[1] == set()
-    assert settled.form() == "handed"
-    assert settled.turn()[1] == {CPI}, "BLS did not move, the store is right, and the CSV is made"
-    assert settled.reads == ["cu"], "only the survey that owes is read again"
-    assert settled.turn() == ("no_change", set())
-
-
-def test_3_an_owed_series_survives_an_outage_of_its_survey(bls):
-    bls.down = {"cu"}
-    status, made = bls.turn()
-    assert (status, made) == ("partial", {JOBS})
-    assert bls.form() == "owed"
-    bls.down = set()
-    assert {CPI, CORE} <= bls.turn()[1]
-    assert bls.turn() == ("no_change", set())
-
-
-def test_3_a_kill_after_the_merge_owes_every_public_series(settled, monkeypatch):
-    settled.publish("cu", {(CPI, 2026, 11): 336.04})
-    real = B.merge.merge_and_write
-
-    def merge_then_die(*a, **k):
-        real(*a, **k)
-        raise KeyboardInterrupt
-    with monkeypatch.context() as m:
-        m.setattr(B.merge, "merge_and_write", merge_then_die)
-        with pytest.raises(KeyboardInterrupt):
-            B.update(None, None)
-    assert settled.form() == "merging"
-    assert settled.turn()[1] == PUBLIC
-
-
-def test_3_a_catalogued_series_without_any_row_does_not_stay_owed(bls, monkeypatch, capsys):
-    monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {"CUUR0000GONE"})
-    assert bls.turn() == ("ok", PUBLIC)
-    assert "CUUR0000GONE" in capsys.readouterr().out
-    assert bls.turn() == ("no_change", set())
-
-
-def test_3_an_unreadable_catalogue_stops_the_pass_before_a_merge(settled, monkeypatch):
-    settled.publish("cu", {(CPI, 2026, 11): 336.04})
-    monkeypatch.setattr(B, "public_keys", lambda s: (_ for _ in ()).throw(TransientError("planted")))
-    assert settled.turn()[0] == "transient_fail"
-    assert settled.store(CPI, N) is None
-
-
-def test_3_a_table_id_is_refused_until_the_code_can_read_it(settled, monkeypatch):
-    monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {"table:ca#CAU00"})
-    with pytest.raises(DefinitiveError, match="table:ca#CAU00"):
-        B.update(None, None)
-
-
-def test_3_public_keys_reads_the_catalogue_and_fails_closed(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "ROOT", str(tmp_path))
-    with pytest.raises(TransientError):
-        C.public_keys("bls")
-    os.makedirs(tmp_path / "data")
-    con = sqlite3.connect(tmp_path / "data" / "catalog.db")
-    con.execute("CREATE TABLE series (series_id TEXT PRIMARY KEY, source_id TEXT)")
-    con.executemany("INSERT INTO series VALUES (?,?)", [("bls:" + CPI, "bls"), ("blsx:NO", "blsx"), ("bl:NO", "bl")])
-    con.commit()
-    con.close()
-    assert C.public_keys("bls") == {CPI}
-
-
-# ---- 4. last_updated --------------------------------------------------------------------------------------------
+# ---- 3. last_updated --------------------------------------------------------------------------------------------
 
 OLD, NEW = "2026-11-08T10:00:00+00:00", "2026-12-19T23:03:00+00:00"
 
@@ -302,7 +236,7 @@ def _owed_row(st):
     return dict(next(iter(st.full_rederives_owed())))
 
 
-def test_4_last_updated_stands_at_the_first_booking_until_the_debt_is_paid(tmp_path, monkeypatch):
+def test_3_last_updated_stands_at_the_first_booking_until_the_debt_is_paid(tmp_path, monkeypatch):
     from updater import state as S
     st = _state(tmp_path)
     monkeypatch.setattr(S, "now_utc", lambda: OLD)
@@ -320,7 +254,7 @@ def test_4_last_updated_stands_at_the_first_booking_until_the_debt_is_paid(tmp_p
     st.close()
 
 
-def test_4_a_state_file_from_before_the_column_is_migrated_once(tmp_path):
+def test_3_a_state_file_from_before_the_column_is_migrated_once(tmp_path):
     p = str(tmp_path / "old.db")
     con = sqlite3.connect(p)
     con.executescript(DDL)
