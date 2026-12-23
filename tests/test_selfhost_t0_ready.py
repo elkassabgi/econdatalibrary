@@ -64,7 +64,9 @@ def test_the_real_lists_are_read():
     assert ok is True and why.startswith("0 file(s)"), why
 
 
-needs_ps = pytest.mark.skipif(not (shutil.which("powershell") or shutil.which("pwsh")),
+HAS_PS = bool(shutil.which("powershell") or shutil.which("pwsh"))
+# Only a person's machine may go without PowerShell. In CI the tests run and fail, so they cannot go silent.
+needs_ps = pytest.mark.skipif(not HAS_PS and not os.environ.get("CI"),
                               reason="needs PowerShell (it parses the launcher)")
 HEAD = ("$repo = Split-Path -Parent $PSScriptRoot\n$pythonExe = 'python'\n"
         "function Say($m) { Write-Output $m }\n")
@@ -252,6 +254,55 @@ def test_a_harmless_change_of_the_real_launcher_passes(tmp_path, text):
     p.write_text(_real(tmp_path).replace(THEN, THEN + "\n" + text), encoding="utf-8-sig")
     ok, detail = T.launcher(str(p))
     assert ok, detail
+
+
+@pytest.mark.skipif(not os.environ.get("CI"), reason="only CI must have PowerShell")
+def test_ci_has_a_powershell():
+    assert HAS_PS, "no PowerShell in CI: the launcher check is not tested"
+
+
+def test_the_launcher_is_the_text_a_reviewer_read():
+    """Fails when the launcher or a file it loads changed. Do the review step at LAUNCHER_REVIEWED in t0_ready.py and
+    put the new value there in the same commit."""
+    ok, detail = T.launcher_reviewed()
+    assert ok, detail
+    assert ("launcher-reviewed", T.launcher_reviewed) in T.CHECKS
+
+
+def test_every_file_the_launcher_loads_is_reviewed():
+    src = open(T.LAUNCHER, encoding="utf-8-sig").read()
+    loaded = [l.strip() for l in src.splitlines() if l.strip().startswith(". ")]
+    assert {f". (Join-Path $PSScriptRoot '{n}')" for n in T.LAUNCHER_REVIEWED} == set(loaded) | {
+        ". (Join-Path $PSScriptRoot 'run_local_heavy.ps1')"}
+
+
+def _three(tmp_path, change=None, eol=b"\n"):
+    for name in T.LAUNCHER_REVIEWED:
+        data = open(os.path.join(os.path.dirname(T.LAUNCHER), name), "rb").read().replace(b"\r\n", b"\n")
+        if name == change:
+            data += b"# one more line\n"
+        (tmp_path / name).write_bytes(data.replace(b"\n", eol))
+    return T.launcher_reviewed(str(tmp_path))
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"])
+def test_the_reviewed_text_passes_with_either_line_end(tmp_path, eol):
+    ok, detail = _three(tmp_path, eol=eol)
+    assert ok, detail
+
+
+@pytest.mark.parametrize("name", sorted(T.LAUNCHER_REVIEWED))
+def test_one_more_line_in_any_of_the_files_is_refused(tmp_path, name):
+    ok, detail = _three(tmp_path, change=name)
+    assert not ok and detail.startswith(name) and detail.count("not the reviewed text") == 1, detail
+
+
+@pytest.mark.parametrize("name", sorted(T.LAUNCHER_REVIEWED))
+def test_a_missing_launcher_file_is_refused(tmp_path, name):
+    _three(tmp_path)
+    (tmp_path / name).unlink()
+    ok, detail = T.launcher_reviewed(str(tmp_path))
+    assert not ok and "cannot read it" in detail
 
 
 def test_no_powershell_is_a_failure_not_a_pass(monkeypatch):

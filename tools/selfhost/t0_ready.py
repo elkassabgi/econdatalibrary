@@ -17,7 +17,10 @@ Each check is mechanical and names what fails:
                      Read from the script's structure by PowerShell's own parser (launcher_probe.ps1, which runs
                      none of it): its pre-T0 road may stay, but only in the else of `if ($selfHosted)`, and
                      $selfHosted must come from core.cutover, once, behind the "not 0 or 1 stops the pass" test
-                     and the updater must start once, always, after the backend is set; an unknown command fails
+                     and one start of the updater must stand after it; an unknown command fails. This is a help for
+                     the reader, not a proof: its docstring says what it cannot see
+  launcher-reviewed  run_local_heavy.ps1 and the two files it loads are, byte for byte, the ones a reviewer read
+                     (LAUNCHER_REVIEWED): any later change fails until somebody reads it and records it
   preflight          updater/run.py's own post-T0 preflight passes from THIS checkout, run as if cut over
   ci-writers         updater-daily, updater-heavy and sec-edgar-daily are disabled on GitHub (gh workflow list)
   ci-drained         and none of their runs is still queued, pending, waiting or in progress (gh run list):
@@ -61,6 +64,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -179,14 +183,24 @@ IN_AN_INCLUDE = (r"AQUEDUCT_BACKEND|--pu(?:ll|sh)|selfHosted|cutOut|cutRc|srcArg
 def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
     """Does the launcher run self-hosted WHEN THE FLAG IS SET? Until 2026-12 this looked for the words 'r2' and
     --pull-state anywhere in the code, so it failed on a launcher that already switches by core.cutover, before
-    AND after T0 (T0 plan item B1). It now reads the structure: for the T0 case the backend must be set to selfhost
-    where it is always reached, before the one start of the updater, with no state pull or push, no early way out
-    and no command that is not on the list above. Everything this cannot understand is a FAIL, never a pass.
+    AND after T0 (T0 plan item B1). It now reads the structure and refuses the plain forms of these faults: another
+    backend than selfhost for the T0 case, a state pull or push, no start of the updater or two, an exit in the
+    $selfHosted branch or at script level before that start, a command that is not on the list above, a text that
+    does not parse.
 
-    What it does NOT see: what the scripts and tools the launcher calls do inside; a listed command whose target is
-    a variable built from pieces ('en' + 'v:...'); an early exit behind a condition that has nothing to do with the
-    cutover (the launcher has several, all wanted). After the flag updater/run.py refuses a wrong backend and any
-    pull or push (exit 2), so those do no harm to the data; a pass that never starts is seen only in its log."""
+    A PASS IS NOT A PROOF that the updater runs. The review of 2026-12-23 wrote 37 more broken launchers and 30 of
+    them passed. It does NOT see, among others:
+    - an exit in a block that is always reached: finally, a loop over one item, while ($true), switch, if (1 -eq 1);
+    - a command replaced by another road than a plain function: function global:Start-Process, ${function:...},
+      ${alias:...};
+    - --dry, or an empty list, that reaches the updater through a variable ($t, $targets, $srcArgs);
+    - an endless wait, a throw in a called function, a budget of 0, a deadline in the past;
+    - another place or program: $PSScriptRoot, ECONDL_ROOT, PYTHONPATH, -WorkingDirectory, another python.exe;
+    - "using module" and #Requires lines; the inside of the tools that the launcher calls; a listed command whose
+      target is a variable built from pieces ('en' + 'v:...').
+    After the flag updater/run.py refuses a wrong backend and any pull or push (exit 2), so those do no harm to the
+    data. The danger is a pass that does nothing. More rules here would not end that list, so the check
+    'launcher-reviewed' accepts only the text that a reviewer has read, and the receipt of S14 is one real pass."""
     for shell in ("powershell", "pwsh"):
         try:
             r = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
@@ -286,6 +300,39 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
             problems.append("an answer that is not 0 or 1 does not stop the pass before the answer is used")
     return not problems, "; ".join(problems) or (
         "self-hosted once the flag is set (by core.cutover)" if gated else "self-hosted")
+
+
+# THE LAUNCHER THAT A REVIEWER READ: SHA-256 of each file with CRLF read as LF, because git keeps LF and a Windows
+# checkout has CRLF. The two .ps1 files after the first are the ones it dot-sources.
+# TO RENEW after a change of one of these files, all in the SAME commit as the change:
+#   1. a reviewer who did not write the change reads the whole diff of the file, with the list in launcher()'s
+#      docstring beside it: after the flag, does the updater still start, with the planned sources, and end?
+#   2. the 'launcher' check passes (python tools/selfhost/t0_ready.py prints it, and so does pytest);
+#   3. put the new value here - this check prints it - and the date and the place of the review in the comment.
+# Never copy the new value without step 1: then this check says nothing. tests/test_selfhost_t0_ready.py fails in CI
+# while a value differs, so a launcher change cannot merge without this step.
+# Reviewed: 2026-12-23, rv_switch/VERDICT.md ("the present launcher is correct"), the text of main ee2856c6d.
+LAUNCHER_REVIEWED = {
+    "run_local_heavy.ps1": "ffe57acff5a45e170340e723790e7ee9732108faa88e0a92bc29d8d880457e0b",
+    "cadence_decision.ps1": "cb067adbf72a07521be356c10d0353953446f9f3ba11fa5c067d8bf1aabbbff2",
+    "pass_priority.ps1": "a162790ce7689d73f17f2d0cfb7e9a3372f29ccfc0bcbd7f28df190fc8d5664e",
+}
+
+
+def launcher_reviewed(folder: str = os.path.dirname(LAUNCHER)) -> tuple[bool, str]:
+    """Is the launcher, with the files it loads, the text that a reviewer read? It refuses every change, also the
+    ones that launcher() cannot see. It says nothing about the tools that the launcher calls."""
+    problems = []
+    for name, want in LAUNCHER_REVIEWED.items():
+        try:
+            with open(os.path.join(folder, name), "rb") as fh:
+                got = hashlib.sha256(fh.read().replace(b"\r\n", b"\n")).hexdigest()
+        except OSError as e:
+            problems.append(f"{name}: cannot read it ({type(e).__name__})")
+            continue
+        if got != want:
+            problems.append(f"{name} is not the reviewed text (now {got}); see LAUNCHER_REVIEWED for the review step")
+    return not problems, "; ".join(problems) or f"{len(LAUNCHER_REVIEWED)} files are the reviewed text"
 
 
 def preflight() -> tuple[bool, str]:
@@ -773,7 +820,8 @@ def flag() -> tuple[bool, str]:
 
 
 CHECKS = [("legacy-catalogue", legacy_catalogue), ("legacy-remote-d1", legacy_remote_d1), ("ratchets", ratchets),
-          ("launcher", launcher), ("preflight", preflight), ("ci-writers", ci_writers),
+          ("launcher", launcher), ("launcher-reviewed", launcher_reviewed),
+          ("preflight", preflight), ("ci-writers", ci_writers),
           ("ci-drained", ci_drained), ("retired-tools", retired_tools), ("thirteen-f", thirteen_f),
           ("edge-state", edge_state), ("state-db", state_db), ("d1-only-sources", d1_only_sources),
           ("sec-edgar-local", sec_edgar_local), ("sec-edgar-runner", sec_edgar_runner),
