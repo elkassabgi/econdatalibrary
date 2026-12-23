@@ -697,6 +697,7 @@ def test_T13b_publish_carries_the_lane_verdict_none_before_t0_the_verdict_after(
     monkeypatch.setattr(gh, "_emptiness_verdict", lambda: {"ran": True, "fetch_without_write": 0, "unreadable": 0})
     monkeypatch.setattr(gh, "_sec_edgar_problem", lambda rec, now: None)
     monkeypatch.setattr(gh, "_launcher_watchdog_beat", lambda now=None: {})   # never the machine's real folder
+    monkeypatch.setattr(gh, "_catalogue_swap_beat", lambda: None)             # never this machine's real router
     monkeypatch.setattr(gh, "_lane_expected", lambda: True)
     monkeypatch.setattr(gh, "LANE_PROGRESS_LOCAL", str(tmp_path / "logs" / "statcan_lane.progress.json"))
     sent = {}
