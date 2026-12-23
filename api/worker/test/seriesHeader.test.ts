@@ -6,7 +6,8 @@
 // output, so it stands in for the live probe rather than decorating it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { headerRows, idbDatasetUrl, IDB_CAVEAT } from "../src/seriesHeader.ts";
+import { readFileSync } from "node:fs";
+import { headerRows, idbDatasetUrl, BLS_NOTE, IDB_CAVEAT, sourceCaveat } from "../src/seriesHeader.ts";
 
 const BAR = 78;                       // "# " + "=".repeat(76) in buildHeader
 
@@ -79,4 +80,19 @@ test("the shipped idb caveat says what the measurement supports", () => {
   }
   assert.ok(/several different values/.test(IDB_CAVEAT),
     "it must say a date can carry several DIFFERENT values, not merely several rows");
+});
+
+test("a bls series says where the averages are, a bls table and another source do not", () => {
+  assert.equal(sourceCaveat("bls:CUUR0000SA0"), BLS_NOTE);
+  assert.equal(sourceCaveat("bls:table:cu:other"), null);
+  assert.equal(sourceCaveat("ecb:X"), null);
+  assert.equal(sourceCaveat("idb:IDB:x:y:z"), IDB_CAVEAT);
+  for (const term of ["M13", "Q05", "S01 to S03", "bls:table:<survey>:other"]) assert.ok(BLS_NOTE.includes(term), term);
+});
+
+test("the CSV header asks sourceCaveat, and the bls page says the same words", () => {
+  const read = (p: string) => readFileSync(new URL(p, import.meta.url), "utf8");
+  assert.ok(read("../src/series.ts").includes('headerRows("Caveat", sourceCaveat(seriesId))'));
+  assert.ok(read("../../../configs/series_metadata.yaml").replace(/\s+/g, " ").includes(BLS_NOTE));
+  assert.ok(read("../../../catalog/site/bls.html").includes(BLS_NOTE.replace("<", "&lt;").replace(">", "&gt;")));
 });

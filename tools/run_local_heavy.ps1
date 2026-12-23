@@ -819,21 +819,30 @@ if ($selfHosted) {
 }
 
 # NEW bls SERIES BECOME PUBLIC HERE (tools/bls_publish.py sync), after T0 only: the updater makes the CSVs of CHANGED
-# public series, but no fetcher adds a row for a NEW one. It reads only surveys whose store file changed, so a pass
-# without bls news costs one stat per file. Its exit code never touches this pass's own result: 1 = a survey failed
-# (tried again at a later pass), 3 = a survey of the store is not decided in tools/bls_grain.json. Both are said loudly.
+# public series, but no fetcher adds a row for a NEW one. It reads only PUBLIC surveys whose store file changed, so a pass
+# without bls news costs one stat per file. It stops itself after 30 minutes (--minutes); the 45 minutes here are for one
+# that hangs, and a kill is safe: the rows are one transaction, and a CSV without a row is written again. Its exit code
+# never touches this pass's own result: 1 = failed (tried again at a later pass), 3 = a person must act, 124 = killed.
 if ($selfHosted -and -not $crashedPass) {
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'            # as for the recorder: 2>&1 under Stop ends PS 5.1 on a stderr line
-    $prio = Enter-PassPriority $Priority
-    try {
-        $blsOut = & $pythonExe (Join-Path $PSScriptRoot 'bls_publish.py') sync --apply 2>&1
-        $blsRc = $LASTEXITCODE
-    } finally {
-        Exit-PassPriority $prio
-        $ErrorActionPreference = $prevEap
-    }
-    foreach ($ln in @($blsOut)) { Say ("  bls_publish: " + $ln) }
+    $blsLog = Join-Path $logDir ("bls_publish_{0}.log" -f $stamp)
+    $blsRc = -1
+    try {                                          # nothing here may skip the cadence stamp and the lock release below
+        $prio = Enter-PassPriority $Priority
+        try {
+            $blsProc = Start-Process -FilePath $pythonExe -ArgumentList @('-u', ('"' + (Join-Path $PSScriptRoot 'bls_publish.py') + '"'), 'sync', '--apply') `
+                       -PassThru -NoNewWindow -RedirectStandardOutput $blsLog -RedirectStandardError ($blsLog + '.err')
+        } finally { Exit-PassPriority $prio }
+        $null = $blsProc.Handle                    # cached before the wait, or PS 5.1 leaves ExitCode $null
+        if ($blsProc.WaitForExit(45 * 60 * 1000)) {
+            if ($null -ne $blsProc.ExitCode) { $blsRc = $blsProc.ExitCode }
+        } else {
+            $blsRc = 124
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'    # 2>&1 under Stop ends PS 5.1 on a stderr line
+            try { & taskkill /PID $blsProc.Id /T /F 2>&1 | Out-Null } finally { $ErrorActionPreference = $prevEap }
+        }
+        foreach ($ln in @(Get-Content $blsLog, ($blsLog + '.err') -ErrorAction SilentlyContinue)) { Say ("  bls_publish: " + $ln) }
+    } catch { Say ("  bls_publish: could not run: " + $_.Exception.Message) }
     if ($blsRc -ne 0) { Say ("BLS PUBLISH NEEDS ATTENTION (exit " + $blsRc + "): new bls series are not all public") }
 }
 

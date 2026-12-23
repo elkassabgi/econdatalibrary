@@ -9,22 +9,35 @@ STEPS (each one a subcommand). Nothing is written to a store or a catalogue with
   meta       download <survey>.series and its code files from BLS (titles, seasonal adjustment, areas, units).
   derive     one sorted pass per survey: every public unit's CSV, and units_<survey>.tsv (id, rows, dates, frequency).
   catalogue  the rows for those units. It refuses a survey whose store file changed after `derive`, and a unit whose
-             CSV is not in the store: no row without a download.
-  sync       after a bls pass, after T0: the surveys whose store file changed since the last sync - CSVs of units that
-             have no row yet, then their rows, and new start/end dates on the rows that exist. The CSVs of CHANGED
-             public series are the updater's part (fetchers/bls.py names them), not this tool's.
+             CSV is not in the store: no row without a download. A survey that is not public yet, or that brings many
+             new ids, needs two runs: the DRY RUN writes dryrun_<survey>.json and prints 20 titles and a code; a person
+             compares the titles with BLS and gives the code back: --apply --checked <survey>:<code>.
+  sync       after a bls pass, after T0: the surveys that `catalogue --apply` made public and whose store file changed
+             since - CSVs of units that have no row yet, then their rows, and new start/end dates on the rows that
+             exist. "decided": true alone publishes nothing. The CSVs of CHANGED public series are the updater's part
+             (fetchers/bls.py names them): while one is owed, its row keeps its old dates. Many new ids at once stop
+             the survey (NEW_MAX, NEW_SHARE): a damaged file must not make permanent public ids.
   remove     the way back: take out the rows and the CSVs that one receipt (added_*.tsv) lists, nothing else.
 
-A survey in the store that tools/bls_grain.json does not decide is an ERROR (exit 3), named on every run: that is how
-a new BLS survey gets noticed instead of staying invisible.
+--staging and --catalogue belong together: a dry run that writes, writes to a folder AND to a copy of the catalogue.
+
+EXIT CODES. 0 done; 1 a survey failed, or a unit that users have got two values on one date (its row and its old CSV
+stay); 3 a person must act: a survey that tools/bls_grain.json does not name, one that is decided and not public, one
+that sync stopped because of its new ids. A survey that the file names with "decided": false is only listed.
+
+WHEN USERS SEE THE ROWS. The self-hosted origin serves a COPY of the catalogue. tools/selfhost/swap.py makes it, and
+origin_copies.py counts source_counts and builds the search index again from the rows in that copy. So this tool writes
+no source_counts, and the rows, their number and the search change together, at the next swap.
 
 ORDER: licence -> CSVs -> CSVs verified -> catalogue (R341). D1 is never touched (the sync is frozen, R542)."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import datetime as dt
 import glob
+import hashlib
 import json
 import os
 import sys
@@ -43,6 +56,10 @@ from tools.bls_count import duck, q  # noqa: E402
 LICENSE_ID = "us-public-domain"
 GRAIN = os.path.join(ROOT, "tools", "bls_grain.json")
 BASE = "https://download.bls.gov/pub/time.series"
+# How many NEW ids one sync may add to a survey without a person: the larger of the two. PROVISIONAL: choose them again
+# when tools/bls_count.py has given the size of every survey.
+NEW_MAX, NEW_SHARE = 100, 0.02
+SAMPLE = 20                          # titles that a person reads before a survey becomes public
 
 GEO_COLS = ("area_code", "state_code", "region_code", "country_code", "msa_code", "fips_code", "division_code",
             "srd_code")
@@ -242,8 +259,8 @@ def load_rows(con, survey: str, path: str, e: dict) -> None:
         con.execute(f"INSERT INTO r SELECT id, id, d, v, rk FROM r WHERE position('|period=' IN id) = 0 AND ({heads})")
 
 
-def unit_facts(con) -> dict:
-    """{unit: (rows, start, end, frequency or None)}; a unit with two values on one (id, date) is left out and named."""
+def unit_facts(con) -> tuple:
+    """({unit: (rows, start, end, frequency or None)}, the units with two values on one (id, date)): those are not served."""
     twice = {u for (u,) in con.execute(
         "SELECT DISTINCT unit FROM (SELECT unit, id, d FROM r GROUP BY unit, id, d HAVING count(*) > 1)").fetchall()}
     freq = {k: f for k, (_l, f) in ids.RANKS.items()}
@@ -254,15 +271,25 @@ def unit_facts(con) -> dict:
         out[u] = (n, a.isoformat(), b.isoformat(), fs.pop() if len(fs) == 1 else None)
     if twice:
         print(f"  NOT PUBLISHED, two values on one date: {len(twice):,} unit(s), e.g. {sorted(twice)[:3]}", flush=True)
-    return {u: f for u, f in out.items() if u not in twice}
+    return {u: f for u, f in out.items() if u not in twice}, twice
+
+
+def broken(twice, have) -> list:
+    """The units that users have and that got two values on one date: their CSV cannot be made again, so it grows old."""
+    bad = sorted(u for u in twice if f"bls:{u}" in have)
+    if bad:
+        print(f"  PUBLIC AND NOT SERVABLE, two values on one date: {len(bad):,} unit(s), e.g. {bad[:3]} - the row and the "
+              f"old CSV stay", flush=True)
+    return bad
 
 
 def csv_key(native: str) -> str:
     return "series/" + urllib.parse.quote(f"{ids.SOURCE}:{native}", safe="") + ".csv"
 
 
-def write_csvs(con, units: set, put) -> int:
-    """One sorted scan; put(key, bytes) once per wanted unit. Same bytes as core.derive_csv._series_csv_bytes."""
+def write_csvs(con, units: set, put, end: float = float("inf")) -> int:
+    """One sorted scan; put(key, bytes) once per wanted unit. Same bytes as core.derive_csv._series_csv_bytes. Stops with
+    a TimeoutError at `end` (time.monotonic): CSVs without a row are harmless, a later run writes them again."""
     import io                                                            # noqa: PLC0415
     con.execute("CREATE OR REPLACE TEMP TABLE want(unit VARCHAR)")
     ordered = sorted(units)
@@ -274,6 +301,8 @@ def write_csvs(con, units: set, put) -> int:
         batch = cur.fetchmany(100_000)
         if not batch:
             break
+        if time.monotonic() > end:
+            raise TimeoutError("the time limit of this run is over")
         for u, i, d, v in batch:
             if u != now:
                 if now is not None:
@@ -289,9 +318,16 @@ def write_csvs(con, units: set, put) -> int:
     return n
 
 
-def write_units(out: str, sv: str, print_, facts: dict) -> None:
+def place(a) -> str:
+    """The CSV store of this run, by name."""
+    return os.path.normcase(os.path.realpath(a.staging)) if a.staging else "live"
+
+
+def write_units(out: str, sv: str, print_, facts: dict, twice, csvs: "str | None") -> None:
+    """`csvs`: the store that got the CSV of EVERY unit from this same file, None when there is no such store."""
     with open(os.path.join(out, f"units_{sv}.tsv"), "w", encoding="utf-8", newline="") as fh:
-        fh.write("# " + json.dumps({"survey": sv, "fingerprint": print_, "utc": utc()}) + "\n")
+        fh.write("# " + json.dumps({"survey": sv, "fingerprint": print_, "utc": utc(), "twice": sorted(twice),
+                                    "csvs": csvs}) + "\n")
         for u in sorted(facts):
             fh.write("\t".join([u, *("" if x is None else str(x) for x in facts[u])]) + "\n")
 
@@ -300,7 +336,7 @@ def read_units(out: str, sv: str) -> tuple:
     with open(os.path.join(out, f"units_{sv}.tsv"), encoding="utf-8", newline="") as fh:
         head = json.loads(fh.readline()[2:])
         rows = [ln.rstrip("\n").split("\t") for ln in fh]
-    return head["fingerprint"], {r[0]: (int(r[1]), r[2], r[3], r[4] or None) for r in rows}
+    return head, {r[0]: (int(r[1]), r[2], r[3], r[4] or None) for r in rows}
 
 
 def open_store(a):
@@ -315,35 +351,45 @@ def open_store(a):
     return blob.csv_store()
 
 
-def derive_survey(con, sv, path, e, out, store=None, only: "set | None" = None) -> dict:
-    """CSVs of one survey (all units, or `only`), then its units file. Returns the facts. Refuses if the survey file
-    was replaced while it was read."""
-    from core import derive_csv                                          # noqa: PLC0415
+def read_survey(con, sv, path, e) -> tuple:
+    """(fingerprint, facts, twice) of one survey; its rows stay in the temp table r for make_csvs."""
     before = fingerprint(path)
     load_rows(con, sv, path, e)
-    facts = unit_facts(con)
+    return (before, *unit_facts(con))
+
+
+def make_csvs(con, sv, path, read: tuple, a, store=None, only: "set | None" = None, end: float = float("inf")) -> None:
+    """CSVs of the survey that read_survey left in r (all units, or `only`), then its units file. Refuses if the survey
+    file was replaced since it was read."""
+    from core import derive_csv                                          # noqa: PLC0415
+    before, facts, twice = read
     want = set(facts) if only is None else set(facts) & only
-    n = write_csvs(con, want, lambda k, b: derive_csv._put_with_backoff(store, k, b)) if store is not None else 0
+    n = write_csvs(con, want, lambda k, b: derive_csv._put_with_backoff(store, k, b), end) if store is not None else 0
     if fingerprint(path) != before:
         raise RuntimeError(f"{sv}: the store file changed while its CSVs were made - run this survey again")
     if store is not None and n != len(want):
         raise RuntimeError(f"{sv}: {n:,} CSVs written, {len(want):,} units expected")
-    write_units(out, sv, before, facts)
-    return facts
+    write_units(a.out, sv, before, facts, twice, place(a) if store is not None and only is None else None)
 
 
 def decided(a) -> tuple:
-    """(grain of the decided surveys in the store, the undecided ones)."""
+    """(grain of the decided surveys in the store, the other surveys in the store)."""
     grain, files = load_grain(a.grain), store_files(a.store)
     todo = {sv: grain[sv] for sv in files if sv in grain and (not a.only or sv in a.only)}
     return todo, sorted(sv for sv in files if sv not in grain and (not a.only or sv in a.only))
 
 
-def tell_undecided(undecided: list) -> int:
-    if undecided:
-        print(f"NOT DECIDED in tools/bls_grain.json, so not public: {', '.join(undecided)}", flush=True)
-        return 3
-    return 0
+def tell_undecided(a, undecided: list) -> int:
+    """3 only for a survey that the grain file does not name. One that it names with "decided": false waits for a person
+    who knows about it: an alarm on every pass is an alarm that nobody reads."""
+    with open(a.grain, encoding="utf-8") as fh:
+        named = set(json.load(fh)["surveys"])
+    waiting, unknown = [sv for sv in undecided if sv in named], [sv for sv in undecided if sv not in named]
+    if waiting:
+        print(f"not public, waiting for a decision in tools/bls_grain.json: {', '.join(waiting)}", flush=True)
+    if unknown:
+        print(f"NOT NAMED in tools/bls_grain.json, so nobody has decided: {', '.join(unknown)}", flush=True)
+    return 3 if unknown else 0
 
 
 def cmd_derive(a) -> int:
@@ -353,10 +399,12 @@ def cmd_derive(a) -> int:
     files = store_files(a.store)
     for sv, e in todo.items():
         t = time.time()
-        facts = derive_survey(con, sv, files[sv], e, a.out, store)
+        read = read_survey(con, sv, files[sv], e)
+        make_csvs(con, sv, files[sv], read, a, store)
+        facts = read[1]
         print(f"{sv}: {len(facts):,} units, {sum(f[0] for f in facts.values()):,} rows, {time.time() - t:.0f} s"
               + ("" if a.apply else " (dry run, no CSV written)"), flush=True)
-    return tell_undecided(undecided)
+    return tell_undecided(a, undecided)
 
 
 # ---- catalogue ----------------------------------------------------------------------------------------------------
@@ -410,12 +458,43 @@ def existing(con) -> dict:
         "SELECT series_id, start_date, end_date FROM series WHERE series_id >= ? AND series_id < ?", ("bls:", "bls;"))}
 
 
-def apply_rows(con, rows: list, out: str) -> tuple:
+def owed_ids(store_dir: str) -> "set | None":
+    """The public ids whose CSV the updater still owes (its mark beside the store); None = every one, also when it cannot
+    be told. A hand-over counts as done only when the orchestrator has recorded the pass after its CSV step: the rule of
+    OwedMark.debt(), read without writing."""
+    from updater.strategies.fetchers import _owed_mark as om              # noqa: PLC0415
+    mark = om.OwedMark(store_dir, ids.SOURCE)
+    m = mark.load()
+    if m is None:
+        return None
+    if not m:
+        return set()
+    keys, rest = m.get("keys"), m.get("rest", [])
+    if m["form"] == om.HANDED:
+        row = mark._unit_row()
+        if isinstance(row, tuple) and m["token"] in (row[2] or "") and not om._lost(row[2]):
+            keys = []
+    elif m["form"] == om.MERGING:
+        keys = None
+    return None if keys is None or rest is None else {*keys, *rest}
+
+
+def held_dates(a, head: dict, rows: list) -> set:
+    """The ids whose dates must not move now: the catalogue would show a new date over an old download. None are held
+    when `derive` made the CSV of every unit from this same store file."""
+    if head["csvs"] == place(a):
+        return set()
+    owed = owed_ids(a.store)
+    return {r[0] for r in rows if owed is None or r[0][len("bls:"):] in owed}
+
+
+def apply_rows(con, rows: list, out: str, hold: set) -> tuple:
     """Insert the new rows (series and series_fts) and move the dates of the old ones, in ONE transaction. A row that
-    exists keeps its title and every other cell. Returns (added, dates moved, receipt path)."""
+    exists keeps its title and every other cell. Returns (added, dates moved, dates held, receipt path)."""
     have = existing(con)
     new = [r for r in rows if r[0] not in have]
-    moved = [(r[8], r[9], r[0]) for r in rows if r[0] in have and have[r[0]] != (r[8], r[9])]
+    late = [r for r in rows if r[0] in have and have[r[0]] != (r[8], r[9])]
+    moved = [(r[8], r[9], r[0]) for r in late if r[0] not in hold]
     receipt = "none (nothing new)"
     if new:                                        # written before the rows: it is the way back. "x": never over another
         receipt = os.path.join(out, f"added_{utc()}_{time.time_ns()}.tsv")
@@ -429,19 +508,23 @@ def apply_rows(con, rows: list, out: str) -> tuple:
         con.executemany("INSERT INTO series_fts(series_id,title,geography) VALUES(?,?,?)",
                         [(r[0], r[2], r[5]) for r in new])
         con.executemany("UPDATE series SET start_date=?, end_date=? WHERE series_id=?", moved)
-    return len(new), len(moved), receipt
+    return len(new), len(moved), len(late) - len(moved), receipt
+
+
+APPLIED = "added %d, dates moved %d, dates held until the CSV is made %d, receipt %s"
 
 
 def catalogue_survey(a, con, store, sv, e, path) -> tuple:
-    mark, facts = read_units(a.out, sv)
-    if mark != fingerprint(path):
+    """(rows, number without words from BLS, head of the units file)."""
+    head, facts = read_units(a.out, sv)
+    if head["fingerprint"] != fingerprint(path):
         raise RuntimeError(f"{sv}: the store file changed after `derive` - derive it again before its rows")
     facts, have = without_held(sv, facts), existing(con)
     absent = [u for u in facts if f"bls:{u}" not in have and not store.exists(csv_key(u))]
     if absent:
         raise RuntimeError(f"{sv}: {len(absent):,} unit(s) have no CSV in the store, e.g. {absent[:3]} - no row "
                            "without a download")
-    return rows_for(sv, e, facts, a.meta)
+    return (*rows_for(sv, e, facts, a.meta), head)
 
 
 def open_catalogue(a, write: bool):
@@ -452,76 +535,153 @@ def open_catalogue(a, write: bool):
     return con
 
 
+# ---- a person reads the titles before a survey becomes public --------------------------------------------------------
+def new_limit(have, sv: str) -> int:
+    return max(NEW_MAX, int(NEW_SHARE * sum(ids.survey_of(k[len("bls:"):]) == sv for k in have)))
+
+
+def is_public(state: dict, sv: str, e: dict) -> bool:
+    """True when `catalogue --apply` has published the survey by this same rule. The rule that sync_state.json holds is
+    the one of the ids that users have, so a changed grain or prefix is refused: those ids would disappear."""
+    if sv not in state:
+        return False
+    was, now = state[sv][1], rule_of(e)
+    if was[:2] != now[:2]:
+        raise RuntimeError(f"{sv}: published with grain and prefix {was[:2]}, tools/bls_grain.json now says {now[:2]} - "
+                           "public ids would disappear")
+    return was[2] == now[2]
+
+
+def code_of(rows: list) -> str:
+    return hashlib.sha256("\n".join(json.dumps(r) for r in rows).encode("utf-8")).hexdigest()[:16]
+
+
+def dry_receipt(a, sv: str, rows: list, new: int, bare: int) -> None:
+    code, step = code_of(rows), max(1, len(rows) // SAMPLE)
+    sample = [[r[0], r[2], r[3], r[4], r[8], r[9]] for r in rows[::step][:SAMPLE]]
+    with open(os.path.join(a.out, f"dryrun_{sv}.json"), "w", encoding="utf-8") as fh:
+        json.dump({"survey": sv, "code": code, "utc": utc(), "rows": len(rows), "new": new, "without_words": bare,
+                   "sample": sample}, fh, indent=1)
+    for x in sample:
+        print("  " + " | ".join(str(c) for c in x).encode("ascii", "backslashreplace").decode())   # any console
+    print(f"{sv}: compare these {len(sample)} titles, units and dates with BLS. If they are right: catalogue --apply "
+          f"--checked {sv}:{code}", flush=True)
+
+
+def title_check(a, sv: str, rows: list) -> None:
+    p, code = os.path.join(a.out, f"dryrun_{sv}.json"), code_of(rows)
+    seen = None
+    if os.path.isfile(p):
+        with open(p, encoding="utf-8") as fh:
+            seen = json.load(fh)["code"]
+    if seen != code or a.checked.get(sv) != code:
+        raise SystemExit(f"{sv}: not public yet, or many new ids: it needs a dry run of exactly these rows and a person "
+                         f"who read its titles (--checked {sv}:<code of the dry run>) - nothing written")
+
+
 def cmd_catalogue(a) -> int:
     todo, undecided = decided(a)
-    files, store = store_files(a.store), open_store(a)
-    con = open_catalogue(a, a.apply)
-    rows, bare = [], 0
-    for sv, e in todo.items():
-        r, u = catalogue_survey(a, con, store, sv, e, files[sv])
-        print(f"{sv}: {len(r):,} rows, {u:,} without words from BLS", flush=True)
-        rows, bare = rows + r, bare + u
-    have = existing(con)
-    print(f"{len(rows):,} rows, {sum(r[0] not in have for r in rows):,} new, {bare:,} without words from BLS")
-    if a.apply:
-        print("added %d, dates moved %d, receipt %s" % apply_rows(con, rows, a.out))
+    files, store, state = store_files(a.store), open_store(a), load_state(a)
+    rows, hold, bad = [], set(), {}
+    with contextlib.closing(open_catalogue(a, a.apply)) as con:
+        have = existing(con)
         for sv, e in todo.items():
-            save_state(a.out, sv, e)
-    con.close()
-    return tell_undecided(undecided)
+            r, bare, head = catalogue_survey(a, con, store, sv, e, files[sv])
+            new = sum(x[0] not in have for x in r)
+            print(f"{sv}: {len(r):,} rows, {new:,} new, {bare:,} without words from BLS", flush=True)
+            if not is_public(state, sv, e) or new > new_limit(have, sv):
+                title_check(a, sv, r) if a.apply else dry_receipt(a, sv, r, new, bare)
+            rows, hold = rows + r, hold | held_dates(a, head, r)
+            bad[sv] = broken(head["twice"], have)
+        if a.apply:
+            print(APPLIED % apply_rows(con, rows, a.out, hold))
+            for sv, e in todo.items():
+                save_state(a, sv, e, again=bool(bad[sv]) or any(ids.survey_of(k[len("bls:"):]) == sv for k in hold))
+    return 1 if any(bad.values()) else tell_undecided(a, undecided)
 
 
 # ---- sync: after every bls pass -----------------------------------------------------------------------------------
-def load_state(out: str) -> dict:
-    p = os.path.join(out, "sync_state.json")
-    if not os.path.isfile(p):
+def state_path(a) -> str:
+    """A rehearsal in a staging folder must not make a survey public for the next real sync: it has its own file."""
+    return os.path.join(a.out, "sync_state.staging.json" if a.staging else "sync_state.json")
+
+
+def load_state(a) -> dict:
+    if not os.path.isfile(state_path(a)):
         return {}
-    with open(p, encoding="utf-8") as fh:
+    with open(state_path(a), encoding="utf-8") as fh:
         return json.load(fh)
 
 
-def save_state(out: str, sv: str, e: dict) -> None:
-    """The survey is published as its units file says: a sync skips it until its store file changes."""
-    state = load_state(out)
-    state[sv] = [read_units(out, sv)[0], rule_of(e)]                  # held-back tables: read again once they can go
-    p = os.path.join(out, "sync_state.json")
-    with open(p + ".tmp", "w", encoding="utf-8") as fh:
+def save_state(a, sv: str, e: dict, again: bool = False) -> None:
+    """The survey is public, as its units file says: a sync skips it until its store file changes. again: something waits
+    (held dates, a unit with two values), so the next sync reads it although the file is the same."""
+    state = load_state(a)
+    state[sv] = [None if again else read_units(a.out, sv)[0]["fingerprint"], rule_of(e)]
+    with open(state_path(a) + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(state, fh)
-    os.replace(p + ".tmp", p)
+    os.replace(state_path(a) + ".tmp", state_path(a))
+
+
+def sync_survey(a, duckcon, sv: str, e: dict, path: str, end: float) -> int:
+    """One survey, 0, 1 or 3. The store is read and BLS is asked WITHOUT the catalogue lock; only the CSVs of the new
+    units and the rows are written under it."""
+    read = read_survey(duckcon, sv, path, e)
+    with contextlib.closing(open_catalogue(a, False)) as con:
+        have = existing(con)
+    bad = broken(read[2], have)
+    new = {u for u in without_held(sv, read[1]) if f"bls:{u}" not in have}
+    if len(new) > new_limit(have, sv):
+        print(f"{sv}: STOPPED, {len(new):,} new ids, more than {new_limit(have, sv):,}: nothing written. If they are "
+              f"right: derive, then catalogue with a title check", flush=True)
+        return 3
+    if not a.apply:
+        print(f"{sv}: {len(new):,} new unit(s) (dry run)", flush=True)
+        return 1 if bad else 0
+    if {u for u in new if not u.startswith(ids.TABLE)} - set(load_series(a.meta, sv)[0]):
+        download_meta(sv, a.meta)
+    with catalog_path.write_session():
+        store = open_store(a)
+        make_csvs(duckcon, sv, path, read, a, store, only=new, end=end)
+        with contextlib.closing(open_catalogue(a, True)) as con:
+            rows, bare, head = catalogue_survey(a, con, store, sv, e, path)
+            done = apply_rows(con, rows, a.out, held_dates(a, head, rows))
+    print(f"{sv}: {APPLIED % done}" + (f"; {bare:,} without words from BLS" if bare else ""), flush=True)
+    save_state(a, sv, e, again=bool(bad) or done[2] > 0)
+    return 1 if bad else 0
 
 
 def cmd_sync(a) -> int:
-    """Only surveys whose file changed since the last sync are read, so a pass without news costs one stat per file."""
-    state = load_state(a.out)
+    """Only public surveys whose file changed since the last sync are read, so a pass without news costs one stat per
+    file. After --minutes no new survey starts and no more CSV is written: the rest comes at a later sync."""
+    end, state = time.monotonic() + 60 * a.minutes, load_state(a)
     todo, undecided = decided(a)
-    files = store_files(a.store)
-    todo = {sv: e for sv, e in todo.items()
-            if state.get(sv) != [fingerprint(files[sv]), rule_of(e)]}
-    print(f"sync: {len(todo)} survey(s) changed: {', '.join(todo)}", flush=True)
-    if not todo:
-        return tell_undecided(undecided)
-    con, duckcon = open_catalogue(a, a.apply), duck(os.path.join(a.out, "duck"))
-    store, failed = open_store(a) if a.apply else None, []
+    files, codes, late, unpublished = store_files(a.store), [], [], []
+    duckcon = None
     for sv, e in todo.items():
         try:
-            load_rows(duckcon, sv, files[sv], e)
-            have = existing(con)
-            new = {u for u in without_held(sv, unit_facts(duckcon)) if f"bls:{u}" not in have}
-            if not a.apply:
-                print(f"{sv}: {len(new):,} new unit(s) (dry run)", flush=True)
+            if not is_public(state, sv, e):
+                unpublished.append(sv)
                 continue
-            if {u for u in new if not u.startswith(ids.TABLE)} - set(load_series(a.meta, sv)[0]):
-                download_meta(sv, a.meta)
-            derive_survey(duckcon, sv, files[sv], e, a.out, store, only=new)
-            rows, bare = catalogue_survey(a, con, store, sv, e, files[sv])
-            print(f"{sv}: added %d, dates moved %d, receipt %s" % apply_rows(con, rows, a.out)
-                  + (f"; {bare:,} without words from BLS" if bare else ""), flush=True)
-            save_state(a.out, sv, e)
+            if state[sv] == [fingerprint(files[sv]), rule_of(e)]:
+                continue
+            if time.monotonic() > end:
+                late.append(sv)
+                continue
+            print(f"sync: {sv} changed", flush=True)
+            duckcon = duckcon or duck(os.path.join(a.out, "duck"))
+            codes.append(sync_survey(a, duckcon, sv, e, files[sv], end))
         except Exception as ex:                                          # noqa: BLE001 - one survey, not the pass
-            failed.append(sv)
+            codes.append(1)
             print(f"{sv}: FAILED, tried again at a later sync: {type(ex).__name__}: {ex}", flush=True)
-    con.close()
-    return 1 if failed else tell_undecided(undecided)
+    if unpublished:
+        print(f"DECIDED, NOT PUBLISHED (derive, then catalogue with a title check): {', '.join(unpublished)}", flush=True)
+        codes.append(3)
+    if late:
+        print(f"NOT READ, the {a.minutes:g} minutes are over: {', '.join(late)} - read at a later sync", flush=True)
+        codes.append(1)
+    codes.append(tell_undecided(a, undecided))
+    return 1 if 1 in codes else max(codes)
 
 
 # ---- remove: the way back -----------------------------------------------------------------------------------------
@@ -530,12 +690,12 @@ def cmd_remove(a) -> int:
         gone = [ln.strip() for ln in fh if ln.strip()]
     if any(not g.startswith("bls:") for g in gone):
         raise SystemExit("the receipt names an id of another source - refused")
+    store = open_store(a) if a.apply else None
     con = open_catalogue(a, a.apply)
     con.execute("CREATE TEMP TABLE gone(id TEXT PRIMARY KEY)") if a.apply else None
     print(f"{len(gone):,} ids in the receipt, {len(set(gone) & set(existing(con))):,} have a row")
     if not a.apply:
         return 0
-    store = open_store(a)
     with con:
         con.executemany("INSERT OR IGNORE INTO gone VALUES(?)", [(g,) for g in gone])
         con.execute("DELETE FROM series WHERE series_id IN (SELECT id FROM gone)")
@@ -553,6 +713,24 @@ COMMANDS = {"meta": cmd_meta, "derive": cmd_derive, "catalogue": cmd_catalogue, 
             "remove": cmd_remove}
 
 
+def is_live(path: str) -> bool:
+    for p in (catalog_path.under(ROOT), catalog_path.CHECKOUT_PATH, catalog_path.BUILD_PATH):
+        try:
+            if os.path.samefile(path, p):
+                return True
+        except OSError:                              # one of them is not there: compare the names
+            if os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(p)):
+                return True
+    return False
+
+
+def checked(text: str) -> dict:
+    out = dict(x.split(":", 1) for x in text.split(","))
+    if not all(out.values()):
+        raise ValueError(text)
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=sorted(COMMANDS))
@@ -564,16 +742,25 @@ def main(argv=None) -> int:
     ap.add_argument("--staging", help="write the CSVs to this folder, not to the served store")
     ap.add_argument("--receipt", help="remove: the added_*.tsv to take back")
     ap.add_argument("--only", type=lambda s: set(s.split(",")), help="surveys, comma separated")
+    ap.add_argument("--checked", type=checked, default={}, help="catalogue: <survey>:<code of its dry run>, comma "
+                    "separated: a person has compared the titles of the dry run with BLS")
+    ap.add_argument("--minutes", type=float, default=30, help="sync: the time limit")
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args(argv)
     if a.command == "remove" and not a.receipt:
         ap.error("remove needs --receipt")
+    if a.apply and a.command in ("catalogue", "sync", "remove"):
+        if bool(a.staging) != bool(a.catalogue):
+            ap.error("--staging and --catalogue belong together: rows and their CSVs go to the same place")
+        if a.catalogue and is_live(a.catalogue):
+            ap.error("--catalogue names the live catalogue, and --staging a dry run: make a copy")
     os.makedirs(a.out, exist_ok=True)
     return COMMANDS[a.command](a)
 
 
 if __name__ == "__main__":
-    if "--apply" in sys.argv:
+    # sync takes the lock itself, for each survey, after the read and the download; meta writes no store
+    if "--apply" in sys.argv and not {"sync", "meta"} & set(sys.argv[1:]):
         with catalog_path.write_session():       # after T0: the single-writer lock, for the CSVs and the rows
             sys.exit(main())
     sys.exit(main())

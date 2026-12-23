@@ -1,6 +1,8 @@
 """tools/bls_publish.py and clients/python/econdl/_bls_ids.py: the public ids of bls, the period rule, the CSVs, the
 catalogue rows and the way back. No network, no R2, no D1: a small store with BLS's own ids and periods, a folder or a
 dict as the CSV store, a new catalogue file."""
+import ast
+import contextlib
 import csv
 import datetime as dt
 import io
@@ -64,6 +66,7 @@ class World:
         write_store(self.store, "ch", CH, as_text=False)
         (self.meta / "cu.series").write_text(SERIES_FILE, encoding="utf-8", newline="")
         (self.meta / "cu.area").write_text(AREAS, encoding="utf-8", newline="")
+        self.owe({})
         self.grain = tmp / "grain.json"
         self.decide({"cu": {"decided": True, "grain": "series", "name": "Consumer Price Index"},
                      "ch": {"decided": True, "grain": "table", "prefix": 5, "name": "Injuries"}})
@@ -81,10 +84,26 @@ class World:
     def decide(self, surveys):
         self.grain.write_text(json.dumps({"surveys": surveys}), encoding="utf-8")
 
-    def run(self, command, *more, apply=True):
+    def owe(self, mark):
+        """The updater's mark beside the store; {} = every CSV is made."""
+        (self.store / "_owed_keys.json").write_text(json.dumps(mark), encoding="utf-8")
+
+    def run(self, command, *more, apply=True, check=True):
+        """catalogue --apply comes after its dry run, with the codes that a person gives back; check=False: without."""
+        if command == "catalogue" and apply and check:
+            self.run(command, *more, apply=False)
+            codes = [f"{sv}:{c}" for sv, c in self.codes().items()]
+            more = (*more, *(["--checked", ",".join(codes)] if codes else []))
         return bp.main([command, "--store", str(self.store), "--meta", str(self.meta), "--out", str(self.tmp / "out"),
                         "--grain", str(self.grain), "--catalogue", str(self.db), "--staging", str(self.tmp / "csv"),
                         *more, *(["--apply"] if apply else [])])
+
+    def codes(self):
+        got = [json.loads(p.read_text(encoding="utf-8")) for p in (self.tmp / "out").glob("dryrun_*.json")]
+        return {g["survey"]: g["code"] for g in got}
+
+    def publish(self):
+        assert self.run("derive") == 0 and self.run("catalogue") == 0
 
     def rows(self, sql="SELECT * FROM series ORDER BY series_id"):
         con = sqlite3.connect(self.db)
@@ -225,7 +244,8 @@ def test_rows_titles_units_dates(w):
 def test_table_ids_wait_until_the_fetcher_can_update_them(w, monkeypatch, capsys):
     """fetchers/bls.py raises for the whole source when it finds a table id it does not know."""
     monkeypatch.setattr(bp, "fetcher_knows_tables", lambda: False)
-    assert w.run("sync") == 0 and "HELD BACK 1 table id" in capsys.readouterr().out
+    w.publish()
+    assert "HELD BACK 1 table id" in capsys.readouterr().out
     got = {x["series_id"] for x in w.rows()}
     assert got == {"zz:A"} | {"bls:" + u for u in UNITS if not u.startswith("table:")}
     monkeypatch.setattr(bp, "fetcher_knows_tables", lambda: True)
@@ -245,8 +265,8 @@ def test_a_dry_run_writes_nothing(w):
     with pytest.raises(RuntimeError, match="no row without a download"):
         w.run("catalogue", apply=False)
     w.run("derive")
-    assert w.run("catalogue", apply=False) == 0 and w.run("sync", apply=False) == 0
-    assert w.db.read_bytes() == before
+    assert w.run("catalogue", apply=False) == 0 and w.run("sync", apply=False) == 3, "sync: nothing is public yet"
+    assert w.db.read_bytes() == before and not (w.tmp / "out" / "sync_state.staging.json").exists()
 
 
 def test_no_row_without_its_csv(w):
@@ -294,7 +314,7 @@ def test_a_new_series_appears_by_itself_and_old_csvs_are_left_alone(w, capsys):
     w.run("derive")
     w.run("catalogue")
     capsys.readouterr()
-    assert w.run("sync") == 0 and "0 survey(s) changed" in capsys.readouterr().out
+    assert w.run("sync") == 0 and "changed" not in capsys.readouterr().out
     (w.tmp / "csv" / bp.csv_key("CUSR0000SA0")).write_bytes(b"the updater's")
     (w.meta / "cu.series").write_text(SERIES_FILE + "CUUR0000SA1\t0000\tSA1\tU\tR\tS\t1982-84=100\tNew one\t\t2024\tM01"
                                       "\t2024\tM01\r\n", encoding="utf-8", newline="")
@@ -310,8 +330,8 @@ def test_a_new_series_appears_by_itself_and_old_csvs_are_left_alone(w, capsys):
     assert w.run("sync") == 0
 
 
-def test_sync_has_no_cap(w, monkeypatch):
-    """60,001 new series in one pass: above the 50,000 of CURSOR_CAP."""
+def test_publishing_has_no_cap(w, monkeypatch):
+    """60,001 new series: above the 50,000 of CURSOR_CAP."""
     n = 60_001
     write_store(w.store, "ln", [(f"LNU{i:08d}", "2024-01-01", float(i), "M01") for i in range(n)])
     w.decide({"ln": {"decided": True, "grain": "series", "name": "Labor Force"}})
@@ -324,24 +344,199 @@ def test_sync_has_no_cap(w, monkeypatch):
         def exists(self, k):
             return k in kept
     monkeypatch.setattr(bp, "open_store", lambda a: Store())
-    w.run("sync")
+    w.run("derive")
+    w.run("catalogue")
     assert len(kept) == n and len(w.rows("SELECT 1 FROM series WHERE series_id LIKE 'bls:LNU%'")) == n
 
 
-def test_an_undecided_survey_is_named_on_every_run(w, capsys):
+def test_an_alarm_only_for_a_survey_that_the_grain_file_does_not_name(w, capsys):
     write_store(w.store, "zz", [("ZZ1", "2024-01-01", 1.0, "M01")])
     for command in ("derive", "catalogue", "sync", "sync"):
         capsys.readouterr()
-        assert w.run(command) == 3 and "NOT DECIDED" in capsys.readouterr().out
+        assert w.run(command) == 3 and "NOT NAMED" in capsys.readouterr().out
+    named = json.loads(w.grain.read_text(encoding="utf-8"))["surveys"]
+    w.decide({**named, "zz": {"decided": False, "grain": "series", "name": None}})
+    for command in ("derive", "catalogue", "sync"):
+        capsys.readouterr()
+        assert w.run(command) == 0 and "waiting for a decision" in capsys.readouterr().out
     assert not w.rows("SELECT 1 FROM series WHERE series_id LIKE 'bls:ZZ%'")
 
 
 def test_one_bad_survey_does_not_stop_the_others(w):
+    w.publish()
     write_store(w.store, "ch", CH + [("CHU01XXA1", "2012-12-31", 2.0, "W01")])
-    assert w.run("sync") == 1 and w.downloads == ["cu"]
-    assert w.rows("SELECT 1 FROM series WHERE series_id='bls:CUSR0000SA0'")
-    write_store(w.store, "ch", CH)
-    assert w.run("sync") == 0 and w.rows("SELECT 1 FROM series WHERE series_id='bls:table:ch#CHU01'")
+    write_store(w.store, "cu", CU + [("CUUR0000SA1", "2024-01-01", 7.0, "M01")])
+    assert w.run("sync") == 1 and w.downloads == ["cu"], "BLS's file does not describe the new series yet"
+    assert w.rows("SELECT 1 FROM series WHERE series_id='bls:CUUR0000SA1'")
+    write_store(w.store, "ch", CH + [("CHU02XXA1", "2012-12-31", 2.0, "A01")])
+    assert w.run("sync") == 0 and w.rows("SELECT 1 FROM series WHERE series_id='bls:table:ch#CHU02'")
+
+
+# ---- what must not become public by itself ------------------------------------------------------------------------
+@pytest.mark.parametrize("command", ["catalogue", "sync", "remove"])
+def test_a_dry_run_folder_and_a_catalogue_copy_belong_together(w, monkeypatch, command):
+    w.publish()
+    before, receipt = w.db.read_bytes(), w.receipt()
+    monkeypatch.setattr(bp.catalog_path, "CHECKOUT_PATH", str(w.db))          # the live one, were it opened
+    monkeypatch.setattr(bp, "open_catalogue", lambda *a: pytest.fail("a catalogue was opened"))
+    base = [command, "--apply", "--store", str(w.store), "--meta", str(w.meta), "--out", str(w.tmp / "out"), "--grain",
+            str(w.grain), "--receipt", receipt]
+    copy = w.tmp / "copy.db"
+    copy.write_bytes(before)
+    for more in (["--staging", str(w.tmp / "csv")], ["--catalogue", str(copy)],
+                 ["--staging", str(w.tmp / "csv"), "--catalogue", str(w.db)]):
+        with pytest.raises(SystemExit) as e:
+            bp.main(base + more)
+        assert e.value.code == 2, more
+    assert w.db.read_bytes() == before
+
+
+def test_decided_alone_publishes_nothing(w, capsys):
+    n = len(w.rows())
+    assert w.run("sync") == 3 and "DECIDED, NOT PUBLISHED" in capsys.readouterr().out
+    assert len(w.rows()) == n and not (w.tmp / "csv").exists()
+    w.run("derive")
+    for more in ([], ["--checked", "cu:" + "0" * 16 + ",ch:" + "0" * 16]):
+        with pytest.raises(SystemExit, match="dry run"):
+            w.run("catalogue", *more, check=False)
+    assert w.run("catalogue", apply=False) == 0
+    out = capsys.readouterr().out
+    assert "All items in U.S. city average, all urban consumers, seasonally adjusted | M | Index 1982-84=100" in out
+    with pytest.raises(SystemExit, match="dry run"):
+        w.run("catalogue", check=False)                                 # a dry run, and nobody gave the code back
+    codes = ",".join(f"{sv}:{c}" for sv, c in w.codes().items())
+    (w.meta / "cu.series").write_text(SERIES_FILE.replace("All items in", "Everything in"), encoding="utf-8", newline="")
+    with pytest.raises(SystemExit, match="cu: not public yet"):
+        w.run("catalogue", "--checked", codes, check=False)             # other titles than the ones that were read
+    assert len(w.rows()) == n
+    assert w.run("catalogue") == 0 and w.run("sync") == 0
+
+
+def test_a_rehearsal_does_not_make_a_survey_public(w):
+    w.publish()
+    a = type("A", (), {"out": str(w.tmp / "out"), "staging": str(w.tmp / "csv")})()
+    assert set(bp.load_state(a)) == {"cu", "ch"}
+    a.staging = None
+    assert bp.load_state(a) == {}
+
+
+def test_a_public_grain_cannot_change(w, capsys):
+    w.publish()
+    w.decide({"cu": {"decided": True, "grain": "series", "name": "Consumer Price Index"},
+              "ch": {"decided": True, "grain": "table", "prefix": 4, "name": "Injuries"}})
+    assert w.run("sync") == 1 and "would disappear" in capsys.readouterr().out
+    w.run("derive")
+    with pytest.raises(RuntimeError, match="would disappear"):
+        w.run("catalogue")
+
+
+def test_many_new_ids_stop_the_survey_until_a_person_looks(w, monkeypatch, capsys):
+    w.publish()
+    monkeypatch.setattr(bp, "NEW_MAX", 1)
+    write_store(w.store, "cu", CU + [(f"CUUR0000SX{i}", "2024-01-01", 1.0, "M01") for i in range(2)])
+    n, files = len(w.rows()), sorted(os.listdir(w.tmp / "csv" / "series"))
+    for _ in range(2):
+        assert w.run("sync") == 3 and "STOPPED, 2 new ids" in capsys.readouterr().out
+    assert len(w.rows()) == n and sorted(os.listdir(w.tmp / "csv" / "series")) == files and w.downloads == []
+    w.run("derive")
+    with pytest.raises(SystemExit, match="many new ids"):
+        w.run("catalogue", check=False)
+    assert w.run("catalogue") == 0 and len(w.rows()) == n + 2 and w.run("sync") == 0
+    assert bp.new_limit({f"bls:CUUR{i:05d}" for i in range(1_000)}, "cu") == 20
+
+
+def test_bls_is_asked_without_the_lock_and_everything_is_written_under_it(w, monkeypatch):
+    w.publish()
+    held, seen = [False], []
+
+    @contextlib.contextmanager
+    def session():
+        held[0] = True
+        try:
+            yield
+        finally:
+            held[0] = False
+    monkeypatch.setattr(bp.catalog_path, "write_session", session)
+
+    def spy(name):
+        real = getattr(bp, name)
+        monkeypatch.setattr(bp, name, lambda *a, **k: (seen.append((name, held[0])), real(*a, **k))[1])
+    for name in ("read_survey", "download_meta", "open_store", "make_csvs", "apply_rows"):
+        spy(name)
+    write_store(w.store, "cu", CU + [("CUUR0000SA1", "2024-01-01", 7.0, "M01")])
+    assert w.run("sync") == 0
+    assert seen == [("read_survey", False), ("download_meta", False), ("open_store", True), ("make_csvs", True),
+                    ("apply_rows", True)]
+    tree = ast.parse(open(bp.__file__, encoding="utf-8").read())
+    block = next(n for n in tree.body if isinstance(n, ast.If) and "__main__" in ast.unparse(n.test))
+    code = compile(ast.Module(body=block.body, type_ignores=[]), "x", "exec")
+    for argv, want in ((["sync", "--apply"], False), (["meta", "--apply"], False), (["derive", "--apply"], True),
+                       (["remove", "--apply"], True), (["catalogue"], False)):
+        got = []
+        monkeypatch.setattr(sys, "argv", ["x", *argv])
+        with pytest.raises(SystemExit):
+            exec(code, {**vars(bp), "main": lambda: got.append(held[0]) or 0})     # noqa: S102 - the tool's own block
+        assert got == [want], argv
+
+
+def test_the_time_limit(w, capsys):
+    w.publish()
+    write_store(w.store, "cu", CU + [("CUUR0000SA1", "2024-01-01", 7.0, "M01")])
+    assert w.run("sync", "--minutes", "-1") == 1 and "NOT READ" in capsys.readouterr().out
+    con = bp.duck(str(w.tmp / "duck"))
+    bp.read_survey(con, "cu", str(w.store / "cu.parquet"), {"grain": "series"})
+    with pytest.raises(TimeoutError):
+        bp.write_csvs(con, {"CUUR0000SA1"}, lambda k, b: pytest.fail("a CSV after the limit"), end=0)
+    assert w.run("sync") == 0 and w.rows("SELECT 1 FROM series WHERE series_id='bls:CUUR0000SA1'")
+
+
+def end_of(w, native):
+    return w.rows(f"SELECT end_date FROM series WHERE series_id='bls:{native}'")[0]["end_date"]
+
+
+def test_no_new_date_over_an_old_download(w, capsys):
+    w.publish()
+    write_store(w.store, "cu", CU + [("CUSR0000SA0", "2024-01-01", 309.685, "M01"),
+                                     ("CUUA0000XX1", "2023-12-31", 6.0, "A01")])
+    w.owe({"source": "bls", "form": "owed", "keys": ["CUSR0000SA0"], "utc": "x"})
+    assert w.run("sync") == 0 and "dates held until the CSV is made 1" in capsys.readouterr().out
+    assert (end_of(w, "CUSR0000SA0"), end_of(w, "CUUA0000XX1")) == ("2023-12-01", "2023-12-31")
+    w.owe({})
+    assert w.run("sync") == 0 and end_of(w, "CUSR0000SA0") == "2024-01-01", "the same store file, read again"
+
+
+def test_which_csvs_are_owed(w, monkeypatch):
+    from updater.strategies.fetchers import _owed_mark as om
+    row = [("ok", 1, "hand-over T: ")]
+    monkeypatch.setattr(om.OwedMark, "_unit_row", lambda self: row[0])
+    base = {"source": "bls", "utc": "x"}
+
+    def owed(**m):
+        w.owe({**base, **m} if m else {})
+        return bp.owed_ids(str(w.store))
+    assert owed() == set()
+    assert owed(form="owed", keys=["A"], rest=["B"]) == {"A", "B"}
+    assert owed(form="owed", keys=None) is None and owed(form="merging", keys=None) is None
+    handed = {"form": "handed", "token": "hand-over T", "keys": ["A"], "rest": ["B"]}
+    assert owed(**handed) == {"B"}, "the orchestrator has recorded the pass"
+    for other in (("ok", 1, "another token"), ("ok", 1, f"hand-over T: {om.LOST_NOTES[0]}"), None, "no state.db"):
+        row[0] = other
+        assert owed(**handed) == {"A", "B"}, other
+    os.remove(w.store / "_owed_keys.json")
+    assert bp.owed_ids(str(w.store)) is None, "no mark: it cannot be told"
+
+
+def test_a_public_unit_with_two_values_is_a_failure_until_it_is_repaired(w, capsys):
+    w.publish()
+    csv_before = w.csv("CUSR0000SA0")
+    write_store(w.store, "cu", CU + [("CUSR0000SA0", "2023-12-01", 1.0, "M12")])
+    for _ in range(2):
+        assert w.run("sync") == 1 and "PUBLIC AND NOT SERVABLE" in capsys.readouterr().out
+    w.run("derive")
+    assert w.run("catalogue") == 1 and w.run("sync") == 1
+    assert w.csv("CUSR0000SA0") == csv_before and end_of(w, "CUSR0000SA0") == "2023-12-01"
+    write_store(w.store, "cu", CU)
+    assert w.run("sync") == 0
 
 
 # ---- the way back, the counts -------------------------------------------------------------------------------------

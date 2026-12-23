@@ -1,7 +1,8 @@
 {
  "_about": [
   "The public grain of each bls survey (tools/bls_publish.py). A person changes this file; a tool never does: the grain is part of the public ids.",
-  "decided=false: not public yet. Set it to true after tools/bls_count.py has shown the size. table needs prefix: 0 = one file, n = one file for each first n characters of the id.",
+  "decided=false: not public yet. Set it to true after tools/bls_count.py has shown the size. true alone publishes nothing: a dry run and a title check come next (tools/bls_publish.py catalogue). table needs prefix: 0 = one file, n = one file for each first n characters of the id.",
+  "Name EVERY survey of the store here before T0, from the list that tools/bls_count.py writes. After T0 a survey that is not named is an alarm on every pass (exit 3); a named one with decided=false is not.",
   "single (table surveys only): the series whose id starts with one of these heads are single series too; the tables stay complete. It needs note, which users read in the titles of the tables.",
   "la: series if it has at most 150000 series. If it has more: grain table, the prefix that the count proposes, single = LAUST, LASST, LAUMT, LASMT, note = states and metropolitan areas also have their own series.",
   "Never change grain or prefix after a survey is public: ids would disappear. Survey names are from memory of BLS's list where they are not null: check them against https://download.bls.gov/pub/time.series/overview.txt before decided=true."
