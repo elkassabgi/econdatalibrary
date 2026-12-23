@@ -749,6 +749,22 @@ def test_the_cursor_tool_end_to_end(tmp_path, monkeypatch):
     st.close()
 
 
+@pytest.mark.parametrize("tool", ["fold_imf_key_form", "key_form_hold"])
+def test_a_store_tool_that_is_mapped_none_none_opens_no_catalogue(tool):
+    """tools/selfhost/reconcile/writers.tsv says that these two take write_session() only as the store lock."""
+    import ast
+    with open(os.path.join(ROOT, "tools", "selfhost", "reconcile", "writers.tsv"), encoding="utf-8") as fh:
+        row = next(ln.split("\t") for ln in fh if ln.startswith(f"tools/{tool}.py\t"))
+    assert row[1:4] == ["none", "none", ""]
+    with open(os.path.join(ROOT, "tools", f"{tool}.py"), encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    called = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    imported = {a.name for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+    assert "catalog_path.write_session" in called                       # positive control
+    assert not {c for c in called if re.search(r"sqlite3|connect_path|catalog_path[.]connect|writer_lock", c)}
+    assert not imported & {"sqlite3", "catalog"}
+
+
 # ---- the detector --------------------------------------------------------------------------------------
 
 def test_detector_finds_the_soo_fault_and_leaves_the_healthy_forms():

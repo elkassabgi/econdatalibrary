@@ -35,6 +35,7 @@ from collections import defaultdict
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from core import catalog_path                                          # noqa: E402
 from updater import key_form                                           # noqa: E402
 
 CURSOR_CAP = 50_000                 # updater/strategies/fetchers/_common.CURSOR_CAP (a test pins the two)
@@ -95,8 +96,8 @@ def judge(cursors: dict, natives: set, dims=None, capped: bool = False) -> dict:
     return r
 
 
-def _ro(path: str) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
+def _state(path: str) -> sqlite3.Connection:
+    return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)  # plain-open: a state.db copy, read-only
 
 
 def _keys_file(path: str) -> dict:
@@ -115,7 +116,7 @@ def _keys_file(path: str) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--state", required=True, help="a COPY of state.db that nothing writes (opened immutable)")
-    ap.add_argument("--catalog", required=True, help="a COPY of catalog.db that nothing writes")
+    ap.add_argument("--catalog", required=True, help="a copy of the catalogue, read-only (after T0 only the build itself)")
     ap.add_argument("--source", action="append", default=[])
     ap.add_argument("--prefix", default="")
     ap.add_argument("--keys", action="append", default=[], metavar="SOURCE=FILE",
@@ -130,7 +131,7 @@ def main(argv=None) -> int:
     unknown = sorted((set(a.source) | set(files)) - set(names))
     if unknown:
         ap.error(f"not a selected registry source: {unknown}")
-    sdb, cdb = _ro(a.state), _ro(a.catalog)
+    sdb, cdb = _state(a.state), catalog_path.connect_path(a.catalog, write=False)
     cols = ("source", "verdict", "keys", "ids", "exact", "forks", "newer", "bridged", "mixed_flows", "example")
     lines, count = ["\t".join(cols)], defaultdict(int)
     print(lines[0], flush=True)
