@@ -13,8 +13,11 @@ const read = (p: string) => readFileSync(new URL(`../../../catalog/${p}`, import
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#x27;");
 const count = (hay: string, needle: string) => hay.split(needle).length - 1;
 
-interface Entry { citation: string; name?: string; attribution?: string; terms_url?: string; note?: string; read_url: string; read_on: string }
+interface Entry { citation: string; name?: string; attribution?: string; terms_url?: string; note?: string; last_update?: string; read_url: string; read_on: string }
 const table: Record<string, Entry> = JSON.parse(read("publisher_citations.json")).sources;
+for (const e of Object.values(table)) for (const k of ["citation", "attribution"] as const) { // as load_publisher_citations()
+  if (e[k]?.includes("{last_update}")) e[k] = e[k]!.replace("{last_update}", e.last_update!);
+}
 
 /** What is wrong with a page for this entry; empty when the page says what the table says. */
 function faults(html: string, e: Entry): string[] {
@@ -56,10 +59,13 @@ test("maddison is cited as the version that is served", () => {
   assert.match(table.maddison.citation, /version 2020\. Bolt, Jutta and Jan Luiten van Zanden \(2020\)/);
 });
 
-test("no release number is written by hand: the updater takes a new BACI release by itself", () => {
+test("BACI: the date that CEPII states, with the day it was read, and no release number", () => {
+  // The licence asks for the date of the last update. That our file is that release is not proven.
+  const said = "last update stated by CEPII: January 30, 2026 (read on December 23, 2026)";
   const page = read("site/cepii_baci.html");
   for (const t of [table.cepii_baci.citation, table.cepii_baci.attribution!, page]) {
-    assert.doesNotMatch(t, /V20\d{4}|Last update/);
+    assert.ok(t.includes(said));
+    assert.doesNotMatch(t, /V20\d{4}|\b20\d{4} version|2026-01-22|\{last_update/);
   }
 });
 

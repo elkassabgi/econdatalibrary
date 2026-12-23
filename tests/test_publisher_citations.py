@@ -36,6 +36,14 @@ def test_the_table_wins_over_the_stored_text(G):
         assert rec["terms_url"] == e.get("terms_url", "https://example.org/terms")
 
 
+def test_the_date_of_the_last_update_comes_from_one_place(G):
+    e = G.PUBLISHER_CITATIONS["cepii_baci"]
+    raw = json.load(open(os.path.join(ROOT, "catalog", "publisher_citations.json"), encoding="utf-8"))["sources"]["cepii_baci"]
+    for k in ("citation", "attribution"):
+        assert raw[k].count("{last_update}") == 1 and raw["last_update"] not in raw[k]
+        assert e[k] == raw[k].replace("{last_update}", raw["last_update"])
+
+
 def test_the_page_prints_citation_and_note(G):
     e = G.PUBLISHER_CITATIONS["maddison"]
     page = G.render_dataset_page(_rec(G, "maddison"))

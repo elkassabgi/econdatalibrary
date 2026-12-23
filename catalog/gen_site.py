@@ -1571,8 +1571,12 @@ def load_publisher_citations(path=None):
         table = json.load(f)["sources"]
     for sid, e in table.items():
         bad = [k for k in ("citation", "read_url", "read_on") if not e.get(k)]
-        if bad or set(e) - {"citation", "name", "attribution", "terms_url", "note", "read_url", "read_on"}:
+        if bad or set(e) - {"citation", "name", "attribution", "terms_url", "note", "read_url", "read_on", "last_update"}:
             raise ValueError(f"publisher_citations.json: {sid}: missing {bad} or unknown key")
+        # The date of the last update that the publisher states is in ONE place, `last_update`.
+        for k in ("citation", "attribution"):
+            if "{last_update}" in e.get(k, ""):
+                e[k] = e[k].replace("{last_update}", e["last_update"])
     return table
 
 
