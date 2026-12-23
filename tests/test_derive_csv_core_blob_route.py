@@ -5,6 +5,7 @@ documented command), and every path the tools write pointed at tmp_path."""
 import datetime as dt
 
 import importlib
+import json
 import os
 import sys
 
@@ -43,6 +44,8 @@ def pre_t0(tmp_path, monkeypatch):
     monkeypatch.delenv("AQUEDUCT_BACKEND")
     from core import cutover
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "no_flag" / "CUTOVER"))
+    from updater import writer_lock
+    monkeypatch.setattr(writer_lock, "LOCK_DIR", str(tmp_path / "logs"))
     return tmp_path
 
 
@@ -75,6 +78,17 @@ def test_every_series_reaches_the_csv_store(core_run):
     core_run(store)
     assert sorted(store.put) == ["series/zz%3Aa.csv", "series/zz%3Ab.csv"]
     assert store.put["series/zz%3Aa.csv"] == BODY, "the plain CSV: put_atomic gzips it (series_csv_put_args)"
+
+
+def test_no_eia_csv_is_derived_while_another_process_writes_them(core_run, pre_t0):
+    from updater import writer_lock
+    os.makedirs(pre_t0 / "logs")
+    (pre_t0 / "logs" / "eia_writer.lock").write_text(json.dumps(
+        {"pid": os.getppid(), "started": writer_lock._start_time(os.getppid())}), encoding="utf-8")
+    store = Store()
+    with pytest.raises(SystemExit, match="REFUSING core.derive_csv with eia in scope"):
+        core_run(store, "--source", "eia")
+    assert store.put == {}
 
 
 def test_a_wide_worker_pool_reaches_the_store_client(core_run):

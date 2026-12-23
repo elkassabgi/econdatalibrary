@@ -56,7 +56,7 @@ import json
 import os
 import sqlite3
 
-from ... import blob, config
+from ... import blob, config, writer_lock
 from ...errors import TransientError
 from ..base import Result
 from ._common import CURSOR_CAP, Deadline, Tally, cursors_from_parquet
@@ -273,6 +273,10 @@ def _changed_ids(parts, path_of) -> tuple:
 
 
 def update(unit, since) -> Result:
+    try:                                                     # until this process ends: its CSVs are made after this
+        writer_lock.hold("eia_writer", "the eia fetcher")
+    except SystemExit as e:                                  # tools/derive_eia_tables.py writes the CSVs now
+        raise TransientError(f"eia: {e}") from e
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(ig.RAW, exist_ok=True)

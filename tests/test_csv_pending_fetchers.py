@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import sys
+import types
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -16,8 +17,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 
-from updater import config, derive, health, orchestrate  # noqa: E402
-from updater.errors import DefinitiveError  # noqa: E402
+from updater import config, derive, health, orchestrate, writer_lock  # noqa: E402
+from updater.errors import DefinitiveError, TransientError  # noqa: E402
 from updater.state import StateStore  # noqa: E402
 from updater.strategies.fetchers import _csv_pending  # noqa: E402
 
@@ -100,6 +101,7 @@ class _Eia(_Rig):
     def wire(self):
         from updater.strategies.fetchers import eia
         self.mod, ig = eia, eia.ig
+        self.mp.setattr(writer_lock, "LOCK_DIR", str(self.tmp / "logs"))
         self.mp.setattr(ig, "RAW", str(self.tmp / "raw"))
         self.mp.setattr(ig, "META", os.path.join(self.dir, "_meta"))
         self.mp.setattr(ig, "OUT", self.dir)
@@ -359,6 +361,23 @@ def test_eia_a_run_by_hand_is_not_the_base_of_a_comparison(eia, monkeypatch, bef
     eia.mod.ig.main()
     eia.published["A"] = ("4", eia.published["A"][1])
     assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y", "eia:A.z"])
+
+
+def test_eia_nothing_is_replaced_while_another_process_writes_the_csvs(eia, monkeypatch):
+    """The lock names a process that lives: the one that started this test. It stops the pass, the run by hand and the
+    retry queue."""
+    os.makedirs(eia.tmp / "logs")
+    with open(eia.tmp / "logs" / "eia_writer.lock", "w", encoding="utf-8") as f:
+        json.dump({"pid": os.getppid(), "started": writer_lock._start_time(os.getppid())}, f)
+    with pytest.raises(TransientError, match="eia_writer.lock"):
+        eia.mod.update(None, None)
+    monkeypatch.setattr(sys, "argv", ["ingest_eia.py", "--only", "A"])
+    with pytest.raises(SystemExit, match="REFUSING jobs/ingest_eia.py"):
+        eia.mod.ig.main()
+    assert eia.down == [] and not os.path.exists(eia.path("A"))
+    eia.state.enqueue_csv_retry("eia", ["eia:A.x"], "planted")
+    left = orchestrate._drain_csv_retry_queue(types.SimpleNamespace(source_id="eia"), object(), eia.state)
+    assert left["region_locked"]["pid"] == os.getppid() and eia.made == []
 
 
 @pytest.mark.parametrize("fault", ["breaks", "0 rows"])

@@ -2632,7 +2632,7 @@ _CSV_RETRY_CAP = 20_000
 
 
 # Sources whose store a separate rebuild job owns while it runs: source_id -> updater/writer_lock name.
-_REGION_LOCKS = {"usda": "usda_writer"}
+_REGION_LOCKS = {"usda": "usda_writer", "eia": "eia_writer"}
 
 
 def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, skip=None, cap=None) -> dict:

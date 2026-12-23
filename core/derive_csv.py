@@ -1310,6 +1310,9 @@ def main() -> None:
     if not getattr(a, "dry_run", False) and (not a.source or "usda" in a.source):
         from updater import writer_lock                            # noqa: PLC0415
         writer_lock.hold("usda_writer", "core.derive_csv with usda in scope")
+    if not getattr(a, "dry_run", False) and (not a.source or "eia" in a.source):
+        from updater import writer_lock                            # noqa: PLC0415 - the fetcher replaces the files
+        writer_lock.hold("eia_writer", "core.derive_csv with eia in scope")
 
     # PREFLIGHT (ledger R383). This tool WRITES to R2 but READS through the econdl resolver,
     # which reads data/clean_full/ — the LOCAL mirror. Under AQUEDUCT_BACKEND=r2 that is a

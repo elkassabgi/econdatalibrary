@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 
 from core import derive_csv  # noqa: E402
 from tools import derive_csv_bulk, derive_eia_tables as tool  # noqa: E402
-from updater import blob, config, health  # noqa: E402
+from updater import blob, config, health, writer_lock  # noqa: E402
 from updater import state as state_mod  # noqa: E402
 from updater.state import StateStore  # noqa: E402
 
@@ -42,6 +42,7 @@ class Rig:
         self.version = {n: "v1" for n in self.files}
         self.ids = set(IDS)
         mp.setattr(tool, "ROOT", str(tmp))
+        mp.setattr(writer_lock, "LOCK_DIR", str(tmp / "logs"))
         mp.setattr(tool, "STORE", str(store))
         mp.setenv("ECONDL_DATA", str(store.parent))
         mp.setattr(tool, "_catalogued", lambda: set(self.ids))
@@ -127,7 +128,10 @@ def test_one_failed_put_keeps_the_debt_and_names_the_id(rig):
 def test_a_catalogue_id_without_any_row_keeps_the_debt(rig, capsys):
     rig.ids.add("eia:PET.GONE")
     assert rig.run("--rewrite") == 1 and rig.owed()
-    assert "1 of them have no row in the store" in capsys.readouterr().out
+    assert "NO ROW eia:PET.GONE" in capsys.readouterr().out
+    assert rig.run("--rewrite", "--dry-run") == 0 and rig.put == {}
+    out = capsys.readouterr().out
+    assert "5 ids owed; 1 of them have no row" in out and out.count("NO ROW") == 1
 
 
 def test_a_failed_run_takes_the_receipt_of_the_run_before_it(rig):
@@ -176,9 +180,37 @@ def test_only_a_file_equal_to_the_stored_object_has_a_version(monkeypatch, verdi
     assert (got, len(bad)) == (({"PET.parquet": "etag"}, 0) if verdict == "equal" else ({}, 1))
 
 
-def test_a_file_that_changes_during_the_run_keeps_the_debt(rig):
+@pytest.mark.parametrize("how", ["--rewrite", "--ids-file"])
+def test_a_file_that_changes_during_the_run_is_named(rig, capsys, how):
+    """No debt row speaks for the CSVs that were written from the older file, so the run itself must."""
+    ids = rig.tmp / "ids.txt"
+    ids.write_text("eia:PET.A\n", encoding="utf-8")
     rig.on_put = lambda key: rig.version.update(PET="v2")
-    assert rig.run("--rewrite") == 1 and rig.owed()
+    assert rig.run(*([how] if how == "--rewrite" else [how, str(ids)])) == 1 and rig.owed()
+    assert "PET.parquet changed during the run" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("how", ["--rewrite", "--ids-file"])
+def test_the_run_stops_when_a_heavy_pass_starts(rig, capsys, how):
+    """The pass can replace a dataset and make its CSVs; an older row must not go over them."""
+    ids = rig.tmp / "ids.txt"
+    ids.write_text("eia:NG.C\neia:PET.A\neia:PET.B\n", encoding="utf-8")
+    rig.on_put = lambda key: (rig.tmp / "logs" / "local_heavy.lock").write_text("1", encoding="utf-8")
+    assert rig.run("--workers", "1", *([how] if how == "--rewrite" else [how, str(ids)])) == 1
+    assert len(rig.put) == 1 and rig.owed() and "STOPPED" in capsys.readouterr().out
+
+
+def test_a_run_beside_another_writer_is_refused(rig):
+    """The lock names a process that lives: the one that started this test."""
+    (rig.tmp / "logs" / "eia_writer.lock").write_text(json.dumps(
+        {"pid": os.getppid(), "started": writer_lock._start_time(os.getppid())}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="REFUSING tools/derive_eia_tables.py"):
+        rig.run("--rewrite")
+    assert rig.put == {} and rig.owed()
+
+
+def test_another_prefix_is_refused(rig):
+    assert rig.run("--rewrite", "--prefix", "series/x") == 2 and rig.put == {} and rig.owed()
 
 
 def test_a_heavy_pass_an_unknown_id_and_an_empty_list_are_refused(rig):
