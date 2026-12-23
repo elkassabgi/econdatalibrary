@@ -67,7 +67,9 @@ GZIP_MAGIC = bytes([0x1F, 0x8B])   # a .csv.gz body served with a CSV Content-Ty
 NEWLINE_BYTE = bytes([0x0A])
 CR_BYTE = bytes([0x0D])
 CRLF_BYTES = bytes([0x0D, 0x0A])
-MAX_FLOW_ROWS = 20_000_000
+# The variable is for a desktop campaign only: that computer holds a 60,000,000-line body, the runner does not.
+# A flow booked too_big under the lower ceiling is tried again as soon as the ceiling covers its size.
+MAX_FLOW_ROWS = int(os.environ.get("AQUEDUCT_EUROSTAT_MAX_ROWS") or 20_000_000)
 CSV_ACCEPT = "text/html,*/*"   # Eurostat ignores Accept; format is in the query
 RATE = 1.0
 TIMEOUT = 600
@@ -94,7 +96,8 @@ def _norm(col: str) -> str:
 
 
 def _parse_toc(text: str) -> dict:
-    """Return {code: {"vintage": <DD.MM.YYYY str>, "filename": <CODE.parquet>}}."""
+    """Return {code: {"vintage": <DD.MM.YYYY str>, "filename": <CODE.parquet>, "end": <last period>,
+    "values": <number of observations, or None>}}."""
     out = {}
     reader = csv.reader(io.StringIO(text), delimiter="\t", quotechar='"')
     header = next(reader, None)
@@ -107,6 +110,11 @@ def _parse_toc(text: str) -> dict:
         i_upd = cols.index("last update of data")
     except ValueError as e:
         raise DefinitiveError(f"eurostat TOC: missing expected column ({e}); columns={cols}")
+    i_end = cols.index("data end") if "data end" in cols else None
+    i_val = cols.index("values") if "values" in cols else None
+
+    def _at(row, i):
+        return row[i].strip().strip('"').strip() if i is not None and len(row) > i else ""
     for row in reader:
         if len(row) <= max(i_code, i_type, i_upd):
             continue
@@ -115,7 +123,9 @@ def _parse_toc(text: str) -> dict:
         upd = row[i_upd].strip().strip('"')
         if typ not in ("dataset", "table") or not code:
             continue
-        out[code] = {"vintage": upd or "", "filename": code.upper() + ".parquet"}
+        n = _at(row, i_val)
+        out[code] = {"vintage": upd or "", "filename": code.upper() + ".parquet", "end": _at(row, i_end),
+                     "values": int(n) if n.isdigit() else None}
     return out
 
 
@@ -351,25 +361,68 @@ def _since_param(since: str | None) -> str:
     return f"&startPeriod={d.year:04d}"  # year granularity is safe across all freqs
 
 
+def _month_param(since) -> str:
+    """&startPeriod= with the stored month, for a flow that is not annual (an annual date is 31 December, and
+    _since_param already asks for exactly that year); "" when there is no narrower request."""
+    if not since:
+        return ""
+    try:
+        d = since if isinstance(since, _dt.date) else _dt.date.fromisoformat(str(since)[:10])
+    except Exception:
+        return ""
+    return "" if (d.month, d.day) == (12, 31) else f"&startPeriod={d.year:04d}-{d.month:02d}"
+
+
+def _ask(flow_id, params, session):
+    """(body or None, the HTTP status of the answer)."""
+    seen: dict = {}
+    content = http_get(DATA_URL.format(code=flow_id) + params, CSV_ACCEPT, TIMEOUT, rate=RATE, session=session,
+                       seen=seen)
+    return content, seen.get("status")
+
+
 def fetch_flow(flow_id, meta, since, session):
     """Fetch one changed Eurostat dataset incrementally. Returns (table, status), or
     ({"rows": n}, "too_big") for a body over MAX_FLOW_ROWS (run_giant books it and does not fetch
-    it again until the ceiling or PARSE_VERSION changes)."""
+    it again until the ceiling, PARSE_VERSION or the publisher's release changes), or
+    ({"why": text}, "structural") for a refusal that can be explained."""
     tail = _since_param(since)
-    content = http_get(DATA_URL.format(code=flow_id) + tail, CSV_ACCEPT, TIMEOUT, rate=RATE, session=session)
-    if content is None and tail:
-        # THE FILTER IS WHAT EUROSTAT REFUSES, NOT THE DATASET. Its 5,000,000-row limit is judged on the full
-        # cube of a FILTERED extraction, and startPeriod does not make that cube smaller. Measured 2026-12-23
-        # on ef_mp_soil, ef_lsk_main and ef_mp_mne: with &startPeriod=2020 HTTP 413 "EXTRACTION_TOO_BIG ...
-        # max authorised is 5000000"; without it HTTP 200. The flow then ended `structural` in every pass and
-        # never took a new release (16 ef_* flows since 2026-12-02). So ask once more for the whole dataset,
-        # as the prepared .csv.gz (_parse_csv reads it by its magic bytes, and MAX_FLOW_ROWS still holds).
-        # The merge drops the overlap. http_get does not say WHICH hard 4xx it met; for a flow that is really
-        # gone this is one more refused request, and the result below is `structural` as before.
-        print(f"[eurostat] {flow_id}: the request from {tail.rsplit('=', 1)[1]} was refused (hard 4xx); asking "
+    content, code = _ask(flow_id, tail, session)
+    if content is None and code == 400 and tail:
+        # NEVER ANSWERED WITH THE WHOLE DATASET. 400 is what Eurostat says when the dataset has no period from
+        # the one we ask for: its data now end before ours (road_go_cta7gtt ends 2007). A whole-dataset merge
+        # would make the flow `ok` and keep serving the periods that the publisher took back (review E1).
+        return {"why": f"Eurostat refuses the period filter (HTTP 400): its catalogue says the data end "
+                       f"{meta.get('end') or 'unknown'}, our store holds data to {since}"}, "structural"
+    if content is not None or code != 413 or not tail:
+        return _table(flow_id, content)
+    # 413: THE FILTER IS WHAT EUROSTAT REFUSES, NOT THE DATASET. Its 5,000,000-row limit is judged on the full
+    # cube of a FILTERED extraction, and startPeriod does not make that cube smaller. Measured 2026-12-23
+    # on ef_mp_soil, ef_lsk_main and ef_mp_mne: with &startPeriod=2020 HTTP 413 "EXTRACTION_TOO_BIG ...
+    # max authorised is 5000000"; without it HTTP 200. The flow then ended `structural` in every pass and
+    # never took a new release (16 ef_* flows since 2026-12-02). So ask for the whole dataset, as the
+    # prepared .csv.gz (_parse_csv reads it by its magic bytes); the merge drops the overlap. The whole dataset
+    # comes before a narrower filter because it also holds the revisions of the older periods.
+    values = meta.get("values") or 0
+    if values > MAX_FLOW_ROWS:              # the catalogue says it cannot fit: no download only to count lines
+        print(f"[eurostat] {flow_id}: the period filter was refused (HTTP 413) and the whole dataset holds "
+              f"{values:,} values, over the {MAX_FLOW_ROWS:,} ceiling", flush=True)
+        out = {"rows": values}, "too_big"
+    else:
+        print(f"[eurostat] {flow_id}: the request from {tail.rsplit('=', 1)[1]} was refused (HTTP 413); asking "
               f"for the whole dataset", flush=True)
-        content = http_get(DATA_URL.format(code=flow_id) + "&compressed=true", CSV_ACCEPT, TIMEOUT, rate=RATE,
-                           session=session)
+        out = _table(flow_id, _ask(flow_id, "&compressed=true", session)[0])
+    narrow = _month_param(since)
+    if out[1] == "too_big" and narrow:
+        got = _table(flow_id, _ask(flow_id, narrow, session)[0])
+        if got[1] == "ok":
+            print(f"[eurostat] {flow_id}: took the narrower request {narrow[1:]} instead", flush=True)
+            return got
+    return out
+
+
+def _table(flow_id, content):
+    """One answer's body as (table, status)."""
     if content is None:
         # hard 4xx/404 on the data endpoint for a code the TOC lists = structural
         return None, "structural"
@@ -573,6 +626,9 @@ def _run(unit) -> Result:
         # checkpoint_every: persist per-flow progress during the sweep, so a run that is killed
         # anyway does not re-select the same flows in the same order next tick.
         bounded_merge=True, checkpoint_every=10,
+        # guard_key_dims: Eurostat changes the dimensions of a table now and then (the ef_* tables, 2026-11-17
+        # to 12-17). Their new keys never meet the old ones, so a merge would serve each value twice.
+        guard_key_dims=True,
         # retry_slice: failed flows only through a bounded, backed-off slice at the head of each pass,
         # and a body over MAX_FLOW_ROWS booked `too_big` with the ceiling and parser of this code.
         retry_slice={"ceiling": MAX_FLOW_ROWS, "parser": PARSE_VERSION})

@@ -105,8 +105,9 @@ def save_state(source_dir: str, state: dict) -> None:
                             json.dumps(state, separators=(",", ":")).encode("utf-8"))
 
 
-def http_get(url, accept, timeout, *, retries=4, rate=1.0, session=None):
-    """GET with the giant failure contract.
+def http_get(url, accept, timeout, *, retries=4, rate=1.0, session=None, seen=None):
+    """GET with the giant failure contract. `seen` (a dict) receives the last answer's HTTP status, for a
+    caller that must tell one hard 4xx from another.
 
     Returns bytes on 200. Raises TransientError on 429 / 5xx / network after
     retries (so the caller can mark the flow transient and re-run). Returns None on
@@ -121,6 +122,8 @@ def http_get(url, accept, timeout, *, retries=4, rate=1.0, session=None):
             last = f"net:{e}"
             time.sleep(min(60, rate * (attempt + 1) * 4))
             continue
+        if seen is not None:
+            seen["status"] = r.status_code
         if r.status_code == 200:
             return r.content
         if r.status_code in (400, 404, 413):
@@ -136,6 +139,46 @@ def http_get(url, accept, timeout, *, retries=4, rate=1.0, session=None):
         # Any other 4xx: hard, definitive (handled by caller as structural).
         return None
     raise TransientError(f"{url[-90:]} -> {last} after {retries} attempts")
+
+
+def _key_dims(key) -> frozenset:
+    """The dimension names in a series_key of the form dim=code:dim=code."""
+    return frozenset(p.split("=", 1)[0] for p in str(key).split(":") if "=" in p)
+
+
+def _stored_key_dims(out_path: str) -> set:
+    """The dimension sets seen in a stored flow file: from the first and last series_key of each row group in the
+    footer, or from its first batch when the footer has no statistics. Empty when there is no file or no key."""
+    if not blob.exists(out_path):
+        return set()
+    md = blob.read_metadata(out_path)
+    keys: list = []
+    idx = next((i for i in range(md.num_columns) if md.schema.column(i).name == "series_key"), None)
+    if idx is None or md.num_rows == 0:
+        return set()
+    for g in range(md.num_row_groups):
+        st = md.row_group(g).column(idx).statistics
+        if st is not None and st.has_min_max:
+            keys += [st.min, st.max]
+    if not keys:
+        for batch in blob.iter_batches(out_path, columns=["series_key"]):
+            keys = batch.column(0).unique().to_pylist()
+            break
+    return {d for d in map(_key_dims, keys) if d}
+
+
+def _dims_changed(out_path: str, table) -> "str | None":
+    """Why `table` must not be merged into the stored file, or None. The two hold different dimensions: the same
+    observation would get a second key beside its old one and be served twice (R22, R79). Dimensions that a key
+    leaves out because they are empty do not count: it is enough that one stored set equals one new set."""
+    stored = _stored_key_dims(out_path)
+    col = table.column("series_key")
+    new = {d for d in map(_key_dims, (col[0].as_py(), col[len(col) - 1].as_py())) if d}
+    if not stored or not new or stored & new:
+        return None
+    a, b = max(stored, key=len), max(new, key=len)
+    return (f"the dimensions changed (gone: {sorted(a - b) or 'none'}, new: {sorted(b - a) or 'none'}); not merged, "
+            f"the stored rows need a re-key first")
 
 
 def _max_obs_date(out_path: str) -> str | None:
@@ -364,7 +407,7 @@ def _beyond_the_cap(catalog: dict, state: dict, selected) -> tuple:
 # fetching (checked between flows), oldest failure first, each flow waiting
 # min(RETRY_BASE_HOURS * 2**(fails-1) h, RETRY_CAP_DAYS d) after its last failure. Fresh flows follow,
 # in catalogue order. A flow whose body is over the runner's row ceiling is booked `too_big` and is
-# not fetched again until the ceiling or the parser changes (see _too_big_rearmed).
+# not fetched again until the ceiling, the parser or the publisher's release changes (see _too_big_rearmed).
 RETRY_SLICE_FLOWS = 20
 RETRY_SLICE_SECONDS = 300
 RETRY_BASE_HOURS = 12
@@ -408,10 +451,13 @@ def _retry_due(st, now) -> bool:
     return t is None or now >= t + _backoff(st)
 
 
-def _too_big_rearmed(st, cfg) -> bool:
-    """A `too_big` row becomes a due retry again when the code could now fetch it: the parser
+def _too_big_rearmed(st, cfg, vintage=None) -> bool:
+    """A `too_big` row becomes a due retry again when the answer could now be another one: the publisher
+    issued a new release (its size and its filter answer belong to one release), the parser
     version changed, or the runner's row ceiling now covers the size it was refused at (when that
     size is unknown: the ceiling has risen above the one it was refused under)."""
+    if vintage and st.get("too_big_vintage") and str(vintage) != str(st.get("too_big_vintage")):
+        return True
     parser = cfg.get("parser")
     if parser is not None and st.get("too_big_parser") != parser:
         return True
@@ -439,7 +485,7 @@ def _plan(catalog: dict, state: dict, *, max_flows: int, now, cfg: dict) -> dict
         elif c == "redo":
             redo.append(fid)
         elif c == "too_big":
-            if _too_big_rearmed(st, cfg):
+            if _too_big_rearmed(st, cfg, meta.get("vintage")):
                 due.append(((0, "", i) if not st.get("failed_at") else (1, str(st.get("failed_at")), i), fid))
             else:
                 too_big.append(fid)
@@ -528,7 +574,7 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
               max_flows=DEFAULT_MAX_FLOWS_PER_TICK, min_ratio=0.97,
               report_changed_flows: bool = False, bounded_merge: bool = False,
               checkpoint_every: int | None = None, retry_slice: "dict | None" = None,
-              flow_log: bool = False, owed_marks: bool = False):
+              flow_log: bool = False, owed_marks: bool = False, guard_key_dims: bool = False):
     """Generic S4 driver. Sources supply two callables:
 
       fetch_catalog() -> {flow_id: {"vintage", "filename", **meta}}   (raises Transient on net fail)
@@ -600,6 +646,9 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
     its `vintage` is left as it was (the stored data does not match the new upstream version). A
     pass that left failed or too_big flows unattempted never returns ok: it returns partial with a
     "retry note" naming them. Without the opt-in nothing here changes.
+
+    guard_key_dims=True (opt-in, eurostat): a flow whose fetched keys name other dimensions than its stored keys
+    is booked structural with the difference named, and is not merged (_dims_changed).
 
     flow_log=True (opt-in, oecd; default False keeps every other caller's log byte-identical) prints
     two lines per selected flow: "[<source>] flow k/n start <flow> at <UTC>Z (unit +Ns)" before the
@@ -897,7 +946,7 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                     _pause()
                     continue
                 # TOO BIG FOR THE RUNNER: booked with the ceiling and parser it was refused under,
-                # never fetched again until one of them changes (_too_big_rearmed). `vintage` is NOT
+                # never fetched again until one of them or the release changes (_too_big_rearmed). `vintage` is NOT
                 # written: it means the stored data matches that upstream version, and here it does
                 # not - and code without this booking re-fetches a moved vintage and fails loudly.
                 info = table if isinstance(table, dict) else {}
@@ -915,9 +964,23 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                 state[fid] = flow_st
                 _pause()
                 continue
+            if status == "ok" and guard_key_dims and table is not None and table.num_rows:
+                try:
+                    changed_dims = _dims_changed(out_path, table)
+                    if changed_dims:
+                        table, status = {"why": changed_dims}, "structural"
+                except Exception as e:                  # noqa: BLE001
+                    if checkpoint_every and _is_unit_timeout(e):
+                        _checkpoint(n_done - 1, "unit timeout")
+                        raise
+                    # not judged = not merged: the flow is tried again
+                    print(f"[{source}] {fid}: the stored keys could not be read ({type(e).__name__}: "
+                          f"{str(e)[:120]}); not merged", flush=True)
+                    table, status = None, "transient"
             if status == "structural":
-                tally.structural_unit(f"{fid}: fetch_flow reported structural")
-                flow_st.update(status="definitive_fail")
+                why = table.get("why") if isinstance(table, dict) else None
+                tally.structural_unit(f"{fid}: {why or 'fetch_flow reported structural'}")
+                flow_st.update(status="definitive_fail", **({"error": why[:200]} if why else {}))
                 state[fid] = flow_st
                 _pause()
                 continue
