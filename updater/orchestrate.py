@@ -31,7 +31,7 @@ from .state import StateStore, now_utc
 from .strategies import get as get_strategy
 from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
 from .strategies.fetchers import implemented as fetcher_implemented
-from .strategies.fetchers._common import sane_since
+from .strategies.fetchers._common import begin_cursor_report, cursors_dropped, sane_since
 from .errors import TransientError, DefinitiveError
 from core.csv_limit import FETCH_FIELD_LIMIT as _FETCH_FIELD_LIMIT
 from core.csv_limit import field_size_limit as _csv_field_size_limit
@@ -4707,7 +4707,14 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # None means "no usable lower bound", which every fetcher already handles: it is
             # what a first run passes.
             with _unit_deadline(unit.key, _unit_window_min()), _csv_field_size_limit(FETCH_CSV_FIELD_LIMIT):
+                begin_cursor_report()
                 res = strat.run(unit, since=sane_since((us or {}).get("last_obs_date")))
+            # A CAP THAT DROPPED A KEY IS NEVER SILENT (_common._CURSORS_DROPPED): the debt is booked below, where
+            # cursor_cap_hit is read. Not when the Result names its changed set: then the cursors are freshness only.
+            if cursors_dropped() and getattr(res, "changed_keys", None) is None:
+                res.cursor_cap_hit = True
+                print(f"[orchestrator] {unit.key}: the changed-series report is full - at least "
+                      f"{cursors_dropped():,} changed series are not in it, so a full re-derive is owed", flush=True)
             # NO_STAMP (strategies/base.py): the fetcher asks that THIS pass store no vintage at all (ons_uk's
             # capped rotation still owes datasets). It never reaches the state, nor the owed-rederive rows
             # below that print res.new_vintage; the record stores None, so the next due tick fetches.
