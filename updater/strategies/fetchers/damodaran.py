@@ -24,7 +24,7 @@ import requests
 
 from ... import config, blob, merge
 from ..base import Result
-from ._common import Tally, finalize
+from ._common import HeldKeys, Tally, finalize
 from ._vintage import http_vintage, UA
 
 SOURCE = "damodaran"
@@ -57,7 +57,7 @@ def current_vintage(unit):
 
 def _fetch(url):
     """Re-fetch one workbook. Returns (bytes | None, outcome) where outcome is one of
-    'ok', 'transient', 'notfound' so update() can tally honestly."""
+    'ok', 'transient', or what came back in place of a workbook, so update() can tally honestly."""
     try:
         r = requests.get(url, headers=UA, timeout=120, allow_redirects=True)
     except (requests.Timeout, requests.ConnectionError):
@@ -66,8 +66,8 @@ def _fetch(url):
         return None, "transient"
     if r.status_code == 200 and len(r.content) > 500:
         return r.content, "ok"
-    # 403/404/other or a too-small body -> treat as this workbook missing/rotated.
-    return None, "notfound"
+    # 403/404/other or a too-small body: this workbook is missing or has another address.
+    return None, f"HTTP {r.status_code}, {len(r.content)} bytes"
 
 
 def _series_maxes(keys, dates):
@@ -135,6 +135,7 @@ def update(unit, since) -> Result:
     path = os.path.join(out_dir, "damodaran.parquet")
     before = blob.row_count(path)
     tally = Tally()
+    held = HeldKeys(path, 2)
 
     ing = _ingest_mod()
 
@@ -150,11 +151,11 @@ def update(unit, since) -> Result:
         if outcome == "transient":
             tally.transient_unit(f"{dataset}: fetch failed (transient)")
             continue
-        if outcome == "notfound" or not data:
-            # A rotated/missing workbook on a normally-multi-file source: count as empty
-            # (genuine 404 for one of ~22 files). If EVERY file 404s, finalize's
-            # all-empty-window guard escalates to a structural break (URLs rotated).
-            tally.empty_unit(f"{dataset}: 404 or empty body — one workbook rotated")
+        if outcome != "ok" or not data:
+            # One of about 20 workbooks is missing or has another address. If EVERY one is,
+            # finalize's guard still stops the source.
+            tally.missing_unit(SOURCE, dataset, f"{outcome}, no workbook at {url}",
+                               held=f"DAMODARAN:{dataset}" in held)
             continue
 
         try:

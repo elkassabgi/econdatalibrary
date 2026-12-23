@@ -126,3 +126,19 @@ def test_edgar_jrc(here, monkeypatch):
     assert res.status == "partial" and "G1: HTTP 403 or 404 at http://x/G1.zip" in res.error
     assert "G3" not in res.error, "nothing of G3 is stored"
     assert pq.read_metadata(d / "edgar_jrc.parquet").num_rows == 3, "G2 is merged, and the row of G1 stays"
+
+
+def test_damodaran(here, monkeypatch):
+    from updater.strategies.fetchers import damodaran as m
+    d = here(m)
+    _store(d / "damodaran.parquet", ["DAMODARAN:a:x:US", "DAMODARAN:b:x:US"])
+    ing = types.SimpleNamespace(
+        ANNUAL_DATASETS=[(n, f"http://x/{n}.xlsx", "country") for n in ("a", "b", "c")],
+        parse_dataset=lambda data, ds, url, sheets: ([f"DAMODARAN:{ds}:x:US"], [dt.date(2026, 1, 1)], [2.0]))
+    monkeypatch.setattr(m, "_ingest_mod", lambda: ing)
+    monkeypatch.setattr(m.requests, "get",
+                        lambda url, **k: _answer(200, b"x" * 2000) if "/b." in url else _answer(404, b"gone"))
+    res = m.update(UNIT, None)
+    assert res.status == "partial" and "a: HTTP 404, 4 bytes, no workbook at http://x/a.xlsx" in res.error
+    assert "c.xlsx" not in res.error, "nothing of c is stored"
+    assert pq.read_metadata(d / "damodaran.parquet").num_rows == 3
