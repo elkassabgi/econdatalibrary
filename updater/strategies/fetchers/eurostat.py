@@ -355,8 +355,21 @@ def fetch_flow(flow_id, meta, since, session):
     """Fetch one changed Eurostat dataset incrementally. Returns (table, status), or
     ({"rows": n}, "too_big") for a body over MAX_FLOW_ROWS (run_giant books it and does not fetch
     it again until the ceiling or PARSE_VERSION changes)."""
-    url = DATA_URL.format(code=flow_id) + _since_param(since)
-    content = http_get(url, CSV_ACCEPT, TIMEOUT, rate=RATE, session=session)
+    tail = _since_param(since)
+    content = http_get(DATA_URL.format(code=flow_id) + tail, CSV_ACCEPT, TIMEOUT, rate=RATE, session=session)
+    if content is None and tail:
+        # THE FILTER IS WHAT EUROSTAT REFUSES, NOT THE DATASET. Its 5,000,000-row limit is judged on the full
+        # cube of a FILTERED extraction, and startPeriod does not make that cube smaller. Measured 2026-12-23
+        # on ef_mp_soil, ef_lsk_main and ef_mp_mne: with &startPeriod=2020 HTTP 413 "EXTRACTION_TOO_BIG ...
+        # max authorised is 5000000"; without it HTTP 200. The flow then ended `structural` in every pass and
+        # never took a new release (16 ef_* flows since 2026-12-02). So ask once more for the whole dataset,
+        # as the prepared .csv.gz (_parse_csv reads it by its magic bytes, and MAX_FLOW_ROWS still holds).
+        # The merge drops the overlap. http_get does not say WHICH hard 4xx it met; for a flow that is really
+        # gone this is one more refused request, and the result below is `structural` as before.
+        print(f"[eurostat] {flow_id}: the request from {tail.rsplit('=', 1)[1]} was refused (hard 4xx); asking "
+              f"for the whole dataset", flush=True)
+        content = http_get(DATA_URL.format(code=flow_id) + "&compressed=true", CSV_ACCEPT, TIMEOUT, rate=RATE,
+                           session=session)
     if content is None:
         # hard 4xx/404 on the data endpoint for a code the TOC lists = structural
         return None, "structural"
