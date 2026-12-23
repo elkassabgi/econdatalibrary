@@ -338,6 +338,17 @@ def test_5d_a_refused_merge_puts_the_earlier_mark_back(imf, monkeypatch):
     assert open(imf.mark, "rb").read() == before
 
 
+def test_5e_a_mark_past_the_cap_names_no_key_and_owes_every_key(imf, monkeypatch):
+    monkeypatch.setattr(O, "MAX_NAMED", 1)
+    imf.data[(A, D1)] = 2.0
+    imf.fetch()
+    assert json.load(open(imf.mark, encoding="utf-8"))["keys"] == ["BOP:AAA.Q.USD"], "at the cap: named"
+    imf.data[(B, D1)] = 2.0
+    imf.fetch()
+    assert json.load(open(imf.mark, encoding="utf-8"))["keys"] is None, "past the cap: every key"
+    assert imf.turn() == ("ok", {A, B, C})
+
+
 # ---- 6. pins ------------------------------------------------------------------------------------------------------
 
 def test_6_the_five_measured_sources_and_the_one_that_must_not_be(monkeypatch):

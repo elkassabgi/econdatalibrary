@@ -38,6 +38,10 @@ MERGING, OWED, HANDED = "merging", "owed", "handed"
 # orchestrate's own words for a CSV step that did not do its work (tests/test_owed_mark.py pins them to that file).
 LOST_NOTES = ("csv phase exceeded its", "csv_derive crashed")
 ALL = None                                       # "every stored key"
+# Above this many keys the mark says "every key" instead of naming them. imf_pip_direct stores 3,126,127 series behind
+# 8,876 catalogued tables (docs/runbook/imf_pip_direct.md): naming them would write a file of more than 100 MB twice a
+# pass, and at table grain every key costs about the same derive. CHOSEN, not measured; it can only over-report.
+MAX_NAMED = 500_000
 
 
 def _utc() -> str:
@@ -81,6 +85,8 @@ class OwedMark:
         return m
 
     def save(self, form: "str | None", keys=ALL, token: "str | None" = None) -> bool:
+        if keys is not ALL and len(keys) > MAX_NAMED:
+            keys = ALL
         m = {} if form is None else {"source": self.source, "form": form, "utc": _utc(),
                                      "keys": None if keys is ALL else sorted(keys)}
         if token:
