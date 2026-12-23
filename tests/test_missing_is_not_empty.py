@@ -189,3 +189,19 @@ def test_rba(here, monkeypatch, fault, says):
     assert res.status == "partial" and a in res.error and says in res.error
     assert c not in res.error, "the file c never gave a row"
     assert set(pq.read_table(d / m.PARQUET).column("series_key").to_pylist()) == {"SA", "SB"}
+
+
+def test_ssb(here, monkeypatch):
+    from updater.strategies.fetchers import ssb as m
+    d = here(m)
+    _store(d / "grp_Aa.parquet", ["SSB:Aa0:x", "SSB:Aa1:x"])
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: [{"id": f"Aa{i}"} for i in range(4)])
+    monkeypatch.setattr(m, "_group_of", lambda tid: tid[:2])
+    metas = {"Aa1": {"variables": [{"code": "Tid", "time": True, "values": ["2024", "2025"]}]}}
+    monkeypatch.setattr(m, "_get_meta", lambda sess, tid: metas.get(tid))
+    monkeypatch.setattr(m, "_post_data", lambda sess, tid, body: None)
+    res = m.update(UNIT, None)
+    assert res.status == "partial"
+    assert "Aa0: HTTP 400 or 404 for its metadata" in res.error
+    assert "Aa1: HTTP 400 or 404 for its newer periods" in res.error
+    assert "Aa2" not in res.error and "Aa3" not in res.error, "nothing of them is stored"

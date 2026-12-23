@@ -462,7 +462,7 @@ def _get_meta(sess: requests.Session, table_id: str):
                     raise TransientError(f"ssb meta {table_id}: {last}")
                 time.sleep(min(2 ** a, 20)); continue
         if r.status_code in (400, 404):
-            return None  # table not available — legitimately empty for this run
+            return None  # table not available: update() decides by what we hold of it
         if r.status_code == 429:
             last = "HTTP 429"
             _on_429(sess, f"ssb meta {table_id}", r, a); continue
@@ -902,7 +902,7 @@ def update(unit, since) -> Result:
                 continue
             throttle_streak = 0          # SSB answered: the streak is broken
             if not meta or not isinstance(meta, dict):
-                tally.empty_unit()       # table gone/unavailable (404/400) — legit empty
+                tally.missing_unit(SOURCE, tid, "HTTP 400 or 404 for its metadata", held=tid in per_max)
                 time.sleep(RATE)
                 continue
             variables = meta.get("variables", [])
@@ -951,7 +951,10 @@ def update(unit, since) -> Result:
                 continue
             throttle_streak = 0
             if not resp:
-                tally.empty_unit()       # 400/404 on the selection — legit empty (403 printed)
+                # 400/404 for periods that SSB's own metadata lists. A 403 stays as _post_data
+                # decided: printed and counted there, not a failure.
+                tally.missing_unit(SOURCE, tid, "HTTP 400 or 404 for its newer periods",
+                                   held=tid in per_max and tid not in getattr(sess, "forbidden", ()))
                 time.sleep(RATE)
                 continue
 
