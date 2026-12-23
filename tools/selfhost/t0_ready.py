@@ -60,6 +60,9 @@ Each check is mechanical and names what fails:
                     tools/selfhost/run_catalogue_swap.ps1 -IfDue, that runner starts nightly_swap.py, which swaps the
                     resolver's catalogue through the origin service (service=True), and the heartbeat, its route and
                     the daily mail know the record. Without it a new series never reaches a user
+  post-t0-backup    the nightly backup will run after T0: the PREPARED post-T0 guard starts
+                    tools/selfhost/run_nightly_backup.ps1 -IfDue, that runner starts backup_restore.py as a nightly live
+                    backup with an end time, and the daily mail asks the tool and reads the runner's record
   flag              the flag does not exist yet (information: a READY with the flag present is a late check)
 Nothing here writes anything.
 
@@ -1037,6 +1040,84 @@ def post_t0_swap_runner(guard_path: str = GUARD, places=None) -> tuple[bool, str
     return not problems, "; ".join(problems) or "the guard loop starts the nightly swap"
 
 
+BACKUP_RUNNER = "run_nightly_backup.ps1"
+BACKUP_SETTING = "ECON_BACKUP_ROOT"
+# file -> what its code needs (pattern, what is missing without it)
+BACKUP_PARTS = {
+    "tools/selfhost/run_nightly_backup.ps1": [
+        (r"'backup_restore\.py'[^\n]*'backup',\s*'--live',\s*'--kind',\s*'nightly',\s*'--end-by'",
+         "it does not start backup_restore.py backup --live --kind nightly --end-by"),
+        (r"'nightly_backup\.last\.json'", "it does not write logs/nightly_backup.last.json")],
+    "tools/selfhost/backup_restore.py": [(r"\"--end-by\"", "the tool does not know --end-by"),
+                                         (r"\"--json\"", "the tool does not know status --json")],
+    "updater/backup_state.py": [(r"^RECORD = \"nightly_backup\.last\.json\"", "the mail does not read the runner's record"),
+                                (r"\"status\", \"--json\"", "the mail does not ask the tool")],
+    "updater/send_digest.py": [(r"\bbackup_state\.check\(", "the daily mail does not show the backup")],
+}
+
+
+def post_t0_backup(root: str = ROOT, guard_copy: str | None = None) -> tuple[bool, str]:
+    guard_copy = guard_copy or os.path.join(root, "tools", "machine", "RELAUNCH_GUARD.ps1.post-t0-copy")
+
+    def code(path):
+        with open(path, encoding="utf-8-sig") as fh:
+            return _guard_code(fh.read())
+    problems = []
+    try:
+        if not _starts_if_due(code(guard_copy), BACKUP_RUNNER):
+            problems.append(f"{guard_copy} does not start {BACKUP_RUNNER} -IfDue: no backup would ever run")
+    except OSError as e:
+        problems.append(f"cannot read {guard_copy} ({type(e).__name__})")
+    try:                                                 # also: does a measured time of the backup fit its hours?
+        sys.path.insert(0, ROOT)
+        from updater import pass_plan
+        pass_plan.load_settings(os.path.join(root, "configs", "desktop_passes.json"))
+    except (OSError, ValueError, KeyError) as e:
+        problems.append(f"the hours of the backup: {type(e).__name__}: {e}")
+    for rel, needs in BACKUP_PARTS.items():
+        try:
+            text = code(os.path.join(root, *rel.split("/")))
+        except OSError as e:
+            problems.append(f"cannot read {rel} ({type(e).__name__})")
+            continue
+        problems += [f"{rel}: {why}" for pattern, why in needs if not re.search(pattern, text, flags=re.M)]
+    return not problems, "; ".join(problems) or "the guard loop will start the nightly backup, and the mail will show it"
+
+
+def _backup_setting() -> bool:
+    """Is the folder of the sets set for this USER? Yes or no only: its name is private and is never returned."""
+    if os.name != "nt":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            return bool(winreg.QueryValueEx(key, BACKUP_SETTING)[0])
+    except OSError:
+        return False
+
+
+def post_t0_backup_runner(guard_path: str = GUARD, folder_set=None, swap_settings: str | None = None) -> tuple[bool, str]:
+    """THE S13 RECEIPT: the LIVE guard starts the runner, the folder is set, and the swap knows where the backup's log is.
+    The folder is private: the answer says which part is missing and never what it holds."""
+    problems = []
+    try:
+        with open(guard_path, encoding="utf-8-sig") as fh:
+            if not _starts_if_due(_guard_code(fh.read()), BACKUP_RUNNER):
+                problems.append(f"{guard_path} does not start {BACKUP_RUNNER} -IfDue")
+    except OSError as e:
+        problems.append(f"cannot read the live guard {guard_path} ({type(e).__name__})")
+    if not (_backup_setting if folder_set is None else folder_set)():
+        problems.append(f"{BACKUP_SETTING} is not set for this user")
+    try:
+        with open(swap_settings or os.path.join(ROOT, "logs", "catalogue_swap.settings.json"), encoding="utf-8-sig") as fh:
+            known = bool(json.load(fh).get("backup_log"))
+    except (OSError, ValueError, AttributeError):
+        known = False
+    if not known:
+        problems.append("logs/catalogue_swap.settings.json does not give the backup's log: the swap would not see the backup")
+    return not problems, "; ".join(problems) or "the guard loop starts the nightly backup, and its folder is set"
+
+
 def flag() -> tuple[bool, str]:
     from core import cutover
     return (not cutover.is_cut_over()), ("not set yet" if not cutover.is_cut_over() else "ALREADY SET")
@@ -1051,7 +1132,7 @@ CHECKS = [("legacy-catalogue", legacy_catalogue), ("legacy-remote-d1", legacy_re
           ("heartbeat-reader", heartbeat_reader), ("served-stats", served_stats),
           ("served-withheld", served_withheld), ("statcan-lane", statcan_lane),
           ("post-t0-schedule", post_t0_schedule), ("post-t0-keys", post_t0_keys),
-          ("post-t0-swap", post_t0_swap),
+          ("post-t0-swap", post_t0_swap), ("post-t0-backup", post_t0_backup),
           ("flag", flag)]
 
 
@@ -1059,7 +1140,7 @@ CHECKS = [("legacy-catalogue", legacy_catalogue), ("legacy-remote-d1", legacy_re
 # Deliberately NOT in CHECKS: statcan-runner can only pass after S13, which is after READY and the flag (R1929).
 S13_CHECKS = [("sec-edgar-runner", sec_edgar_runner), ("statcan-runner", statcan_runner),
               ("daily-gate-runner", daily_gate_runner),
-              ("swap-runner", post_t0_swap_runner)]
+              ("swap-runner", post_t0_swap_runner), ("backup-runner", post_t0_backup_runner)]
 
 
 def main(argv: list | None = None) -> int:

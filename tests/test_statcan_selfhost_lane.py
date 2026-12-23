@@ -803,7 +803,7 @@ def _without_statcan_block(path):
 
 
 # The blocks that run only after T0, each by its heading: they are in the post-T0 copy and never in the other one.
-POST_T0_BLOCKS = ("# --- THE NIGHTLY CATALOGUE SWAP, AFTER T0 ",)
+POST_T0_BLOCKS = ("# --- THE NIGHTLY BACKUP, AFTER T0 ", "# --- THE NIGHTLY CATALOGUE SWAP, AFTER T0 ")
 
 
 def _without_post_t0_blocks(lines):
@@ -831,7 +831,9 @@ def test_T18_the_post_t0_copy_differs_from_the_pre_t0_copy_in_the_statcan_entry_
     post_rest, only_after = _without_post_t0_blocks(post_rest)
     assert not [l for l in pre_rest if l.startswith(POST_T0_BLOCKS)]
     for block in only_after:
-        assert any(l.startswith("if ((Test-Path 'C:\\ProgramData\\econ\\CUTOVER') -and ") for l in block), "it tests the flag"
+        flag = [n for n, l in enumerate(block) if l.startswith("if ((Test-Path 'C:\\ProgramData\\econ\\CUTOVER') -and ")]
+        starts = [n for n, l in enumerate(block) if "Start-Process" in l and not l.lstrip().startswith("#")]
+        assert len(flag) == len(starts) == 1 and starts[0] == flag[0] + 1, "one start, behind the test of the flag"
     assert pre_rest == post_rest, "the post-T0 guard must carry every other change of the machine's copy"
     assert pre_block != post_block
     for p in (PRE_COPY, POST_COPY):
@@ -1907,6 +1909,8 @@ STATCAN_REGION_WRITERS = {
     "tools/selfhost/swap.py": ("elsewhere", "names the lane in a comment and reads the removal log of licence_targets; "
                                "writes only its --work folder, the router's state file, its own waiting marker "
                                "(<lock>.want) and the --count-rows file; the catalogue is opened read-only"),
+    "tools/selfhost/backup_restore.py": ("elsewhere", "reads statcan's files into a backup set; a restore goes into a new "
+                                         "folder and refuses every live folder (not_live)"),
     "tools/retire_source.py": ("reserved", "owner-reserved archive-first retirement"),
 }
 _WRITES = re.compile(r"\b(merge_and_write|merge_and_write_bounded|write_table_atomic|commit_local_file|"

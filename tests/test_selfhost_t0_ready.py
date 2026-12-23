@@ -803,7 +803,7 @@ def test_the_s13_receipt_reads_the_live_guard_and_is_never_part_of_ready(tmp_pat
     assert "statcan-runner" not in names and T.statcan_runner not in [f for _, f in T.CHECKS]
     assert T.S13_CHECKS == [("sec-edgar-runner", T.sec_edgar_runner), ("statcan-runner", T.statcan_runner),
                             ("daily-gate-runner", T.daily_gate_runner),
-                            ("swap-runner", T.post_t0_swap_runner)]
+                            ("swap-runner", T.post_t0_swap_runner), ("backup-runner", T.post_t0_backup_runner)]
     machine = os.path.join(ROOT, "tools", "machine")
     ok, detail = T.statcan_runner(os.path.join(machine, "RELAUNCH_GUARD.ps1.workstation-copy"))
     assert not ok and "does not launch jobs/statcan_selfhost_lane.py" in detail and "still launches" in detail
