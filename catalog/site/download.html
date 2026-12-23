@@ -177,6 +177,7 @@ white-space:nowrap;margin-left:.65rem;text-decoration:none}
   </div>
   <div class="meta-line" id="meta">Type above to search the catalog.</div>
 
+  <div id="srcnotice" role="alert" style="display:none;font-size:.88rem;line-height:1.55;border-radius:8px;padding:.8rem 1rem;margin:.6rem 0 1rem;background:#fffbeb;border:1px solid #fde68a;color:#7c5e10"></div>
   <div class="table-wrap"><table id="tbl" style="display:none">
     <thead><tr>
       <th style="width:32px"><input type="checkbox" class="chk" id="chkall" title="Select all on this page"></th>
@@ -440,6 +441,18 @@ document.getElementById('q').addEventListener('input',e=>{ state.q=e.target.valu
 document.getElementById('fsource').addEventListener('change',e=>{ state.source=e.target.value; state.offset=0; runSearch(true); });
 document.getElementById('ffreq').addEventListener('change',e=>{ state.freq=e.target.value; state.offset=0; runSearch(true); });
 
+// Copy of catalog/source_notices.json (a test keeps them equal). Delete an entry when its repair is live.
+const SOURCE_NOTICES={"idb":{"title":"Data warning: many series of this source hold more than one value for the same date.","text":"The publisher also gives these numbers by sex, area, age, sector or survey. Our files do not say which value belongs to which group. This affects more than half of the series, most of them in three datasets: Social Indicators of Latin America and the Caribbean; Population and Housing Censuses Indicators; Database of Priorities for Productivity and Income (PPIs). It has been so since we added this source in July 2026.","action":"Do not use a series that has more than one value for a date. If a series has one value for each date, compare it with the publisher (data.iadb.org) before you use it. We are working on a repair, and this warning stays until the repair is live."}};
+function showNotices(sources, reset){
+  const el=document.getElementById('srcnotice');
+  if(reset) el.innerHTML='';
+  for(const s of new Set(sources)){
+    const n=Object.hasOwn(SOURCE_NOTICES,s)?SOURCE_NOTICES[s]:null;
+    if(n&&!el.innerHTML.includes(esc(n.title))) el.innerHTML+=`<div><b>${esc(s)}: ${esc(n.title)}</b> ${esc(n.text)} <b>${esc(n.action)}</b></div>`;
+  }
+  el.style.display=el.innerHTML?'block':'none';
+}
+
 async function runSearch(reset){
   if(state.loading) return;
   if(!state.q && !state.source){ document.getElementById('meta').textContent='Type above to search the catalog.'; document.getElementById('tbl').style.display='none'; document.getElementById('rows').innerHTML=''; document.getElementById('more').style.display='none'; document.getElementById('empty').style.display='none'; return; }
@@ -454,6 +467,7 @@ async function runSearch(reset){
     state.total=d.total||0;
     let results=d.results||[];
     if(state.freq) results=results.filter(x=>(x.frequency||'').toUpperCase()===state.freq);
+    showNotices([state.source, ...results.map(x=>x.source)], reset);
     renderRows(results, reset);
     meta.textContent = state.total.toLocaleString()+' series match'+(state.freq?` (showing ${state.freq}-frequency on this page)`:'')+` · showing ${Math.min(state.offset+PAGE,state.total).toLocaleString()}`;
     document.getElementById('more').style.display = (state.offset+PAGE < state.total)?'block':'none';
@@ -482,7 +496,7 @@ function renderRows(results, reset){
     const cs = cy(x.start_date), ce = cy(x.end_date);
     const cov = cs && ce ? cs + '–' + ce : cs ? cs + '–' : ce ? '–' + ce : '—';
     tr.innerHTML=`<td><input type="checkbox" class="chk rowchk" data-id="${esc(x.series_id)}" data-title="${esc(x.title)}" data-source="${esc(x.source)}" ${selected.has(x.series_id)?'checked':''}></td>
-      <td><div class="title">${esc(x.title||x.series_id)}</div><div class="sid">${esc(x.series_id)}</div><div class="dims">${esc(dims)}</div></td>
+      <td><div class="title">${esc(x.title||x.series_id)}${Object.hasOwn(SOURCE_NOTICES,x.source)?' <span class="badge" style="background:#fffbeb;color:#7c5e10">Data warning: see above</span>':''}</div><div class="sid">${esc(x.series_id)}</div><div class="dims">${esc(dims)}</div></td>
       <td>${esc(cov)}</td>
       <td>${x.license_id?`<span class="badge">${esc(x.license_id)}</span>`:''}</td>
       <td><button class="dlbtn" data-id="${esc(x.series_id)}" data-title="${esc(x.title)}">Download</button></td>`;

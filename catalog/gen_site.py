@@ -1006,6 +1006,21 @@ def _derive_subtitles(con):
     return subs, measures
 
 
+# A warning about the DATA of a source while its repair is not live. The worker has a copy of the file
+# (api/worker/src/sourceNotices.ts), catalog/site/download.html another; a test keeps them equal.
+# Delete the entry in all three when the repair is live.
+with open(os.path.join(HERE, "source_notices.json"), encoding="utf-8") as _f:
+    SOURCE_NOTICES = json.load(_f)
+
+
+def source_notice_html(sid):
+    n = SOURCE_NOTICES.get(sid)
+    if not n:
+        return ""
+    return (f'<div class="callout meta" role="alert"><b>{esc(n["title"])}</b> {esc(n["text"])} '
+            f'<b>{esc(n["action"])}</b></div>')
+
+
 # Hand-curated subtitles wherever the derived stems read poorly (raw codes,
 # ids, or measure fragments with no dataset identity). Wording is checked
 # against the store's actual series — never invented coverage. Full-catalog
@@ -3042,6 +3057,8 @@ def render_dataset_page(rec):
         body.append(f'<p class="lead">{esc(rec["desc_short"])}</p>')
     body.append('</section>')  # /dhero -- full-bleed, outside .wrap
     body.append('<div class="wrap">')
+    if source_notice_html(rec["id"]):
+        body.append(source_notice_html(rec["id"]))
     body.append(callout)
 
     # Provider-granted embed (see SOURCE_EMBEDS — written permission required).

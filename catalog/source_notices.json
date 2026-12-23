@@ -1,0 +1,7 @@
+{
+  "idb": {
+    "title": "Data warning: many series of this source hold more than one value for the same date.",
+    "text": "The publisher also gives these numbers by sex, area, age, sector or survey. Our files do not say which value belongs to which group. This affects more than half of the series, most of them in three datasets: Social Indicators of Latin America and the Caribbean; Population and Housing Censuses Indicators; Database of Priorities for Productivity and Income (PPIs). It has been so since we added this source in July 2026.",
+    "action": "Do not use a series that has more than one value for a date. If a series has one value for each date, compare it with the publisher (data.iadb.org) before you use it. We are working on a repair, and this warning stays until the repair is live."
+  }
+}

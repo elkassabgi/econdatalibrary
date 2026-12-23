@@ -21,6 +21,7 @@ import { type Withheld, WITHHELD_ID_RE, forSource, isSourceClosed, isWithheld } 
 import {
   json, clampInt, offsetInt, reqLang, localizedTitle, dbFor, supportedSources, SHARDED_SOURCES,
 } from "./util.ts";
+import { dataWarning } from "./sourceNotices.ts";
 import { NON_REDISTRIBUTABLE, isSeriesCarvedOut, promotesToSourceBrowse } from "./denylist.ts";
 
 // Carries no COUNT, and — the part that matters — it KEEPS THE CAVEAT. The old value,
@@ -499,6 +500,7 @@ export async function handleCatalog(url: URL, env: Env, withheld: Withheld): Pro
       license_id: r.license_id,
       start_date: r.start_date,
       end_date: r.end_date,
+      ...(dataWarning(r.source_id) ? { data_warning: dataWarning(r.source_id) } : {}),
     };
   });
 

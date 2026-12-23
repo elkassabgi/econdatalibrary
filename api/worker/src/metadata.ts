@@ -15,6 +15,7 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow, SourceRow, LicenseRow, LastUpdateRow } from "./types.ts";
+import { dataWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } from "./sql.ts";
 import { json, notFound, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
 
@@ -79,6 +80,8 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
     last_updated: lastUpdated,
     csv_url: `/v1/series/${encodeURIComponent(seriesId)}.csv`,
   };
+  const warning = dataWarning(source); // a source whose repair is not live yet; absent for every other source
+  if (warning) out.data_warning = warning;
 
   // Human-context fields (CONTRACT.md v1.1 pin, byte-for-byte with the dev shim).
   // Prefer the series-tier metadata pass (Task #5) keys verbatim when present;
