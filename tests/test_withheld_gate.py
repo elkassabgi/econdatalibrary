@@ -19,9 +19,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "api", "worker", "src")
 
 AWARE = {
-    "searchFtsSql", "searchFtsCountSql", "searchFtsCountCappedSql", "searchBareCodeSql", "browseAllSql",
+    "searchFtsSql", "searchFtsCountCappedSql", "searchBareCodeSql", "browseAllSql", "browseAllIdsSql",
     "searchIdPrefixSql", "searchIdPrefixCountSql",
-    "searchFtsSourceSql", "searchFtsSourceCountSql", "searchLikeSourceSql", "searchLikeSourceCountSql",
+    "searchFtsSourceSql", "searchFtsSourceRangeSql", "searchSmallSourceSql", "searchPartsSourceSql", "searchRowsByIdsSql",
     "browseSourceSql", "browseSourceVisibleCountSql", "seriesIdsForSourceSql",
 }
 EXEMPT = {
@@ -39,6 +39,9 @@ EXEMPT = {
     "LAST_UPDATES": "unit grain (state tables), no series id",
     "UNIT_STATE_FOR_SOURCE": "unit grain",
     "unitFreshnessSql": "unit grain (state tables), no series id",
+    "FTS_LAYOUT": "where each source sits in the index; its ids stay inside the worker (catalog.ts sourceRuns)",
+    "LAYOUT_PROBES": "a number",
+    "FIRST_ID": "the first key of a database, compared inside the worker only",
     "carveoutExcl": "a fragment builder",
     "hasCarveouts": "a predicate",
     "withheldExcl": "THE fragment builder itself",
@@ -69,13 +72,15 @@ def test_every_sql_export_is_classified():
     assert not gone, f"classified but no longer exported (update this guard): {sorted(gone)}"
     for name in AWARE:
         body = _fn_body(code, name)
-        assert "withheldExcl(" in body, f"{name} is listed as aware but does not apply withheldExcl"
+        # the range form is the same statement with one more condition, so it may delegate to it
+        delegates = name == "searchFtsSourceRangeSql" and "searchFtsSourceSql(source, withheld)" in body
+        assert "withheldExcl(" in body or delegates, f"{name} is listed as aware but does not apply withheldExcl"
 
 
-GLOBAL = ("searchFtsSql", "searchFtsCountSql", "searchFtsCountCappedSql", "searchBareCodeSql", "browseAllSql")
+GLOBAL = ("searchFtsSql", "searchFtsCountCappedSql", "searchBareCodeSql", "browseAllSql", "browseAllIdsSql")
 # What a call site must pass (AR-341 finding 6: "non-empty" let `[]` through - mutants M16, M17, M30 survived)
 GLOBAL_ARG = re.compile(r"^whAll$")
-SCOPED_ARG = re.compile(r"^(src|source)\s*,\s*(whSrc|forSource\(withheld,\s*(src|source)\))$")
+SCOPED_ARG = re.compile(r"^(src|source)\s*,\s*(whSrc|forSource\(withheld,\s*(src|source)\))(\s*,\s*parts\.length)?$")
 
 
 def test_handlers_pass_the_withheld_ids_to_every_aware_builder():
@@ -178,7 +183,7 @@ def test_a_closed_source_is_closed_on_every_scoped_surface():
     assert "w.ids.has(id) || w.closed.has(sourceOfId(id))" in wh, "isWithheld must honour a closed source"
     assert "closed: new Set(WITHHELD_FLOOR.map(sourceOfId))" in wh, "the floor must close its sources"
     cat = _code(os.path.join(SRC, "catalog.ts"))
-    assert cat.index("if (src && isSourceClosed(withheld, src))") < cat.index("searchFtsSourceCountSql("), "catalog"
+    assert cat.index("if (src && isSourceClosed(withheld, src))") < cat.index("= await scopedSearch("), "catalog"
     bun = _code(os.path.join(SRC, "bundle.ts"))
     assert bun.index("isSourceClosed(withheld, source)") < bun.index("seriesIdsForSourceSql("), "bundle"
     idx = _code(os.path.join(SRC, "index.ts"))

@@ -14,14 +14,17 @@
 // stable URLs the client fans out to -- the Worker itself makes no R2 fan-out.
 // ---------------------------------------------------------------------------
 
-import type { Env, SourceRow, LicenseRow, SeriesRow, SeriesIdRow } from "./types.ts";
-import { SELECT_SOURCE, SELECT_LICENSE, SELECT_SERIES, seriesIdsForSourceSql } from "./sql.ts";
+import type { CountRow, Env, SourceRow, LicenseRow, SeriesRow, SeriesIdRow } from "./types.ts";
+import { SELECT_SOURCE, SELECT_LICENSE, SELECT_SERIES, searchIdPrefixCountSql, seriesIdsForSourceSql } from "./sql.ts";
 import { json, badRequest, licenseBlock, supportedSources, sourceOf, dbFor, dbForSeries } from "./util.ts";
 import { NON_REDISTRIBUTABLE, isSeriesCarvedOut } from "./denylist.ts";
 import { type Withheld, LIST_UNREADABLE_DETAIL, forSource, isSourceClosed, isWithheld, withheldReason } from "./withheld.ts";
 
 const PROFILE = "tabular-data-package";
 const SCHEMA_VERSION = "1.0";
+
+/** The largest source that one manifest lists. Counted first, with a statement that stops at the limit. */
+export const BUNDLE_SOURCE_MAX = 10_000;
 
 function today(): string {
   return new Date().toISOString().slice(0, 10);
@@ -75,6 +78,7 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
   const snapshot = url.searchParams.get("snapshot") ?? today();
   const source = url.searchParams.get("source");
   let ids = collectIds(url);
+  let listed = false;   // the ids were just read from the catalogue: no second read of each one
 
   if (ids.length === 0 && source) {
     if (NON_REDISTRIBUTABLE.has(source)) {
@@ -92,9 +96,21 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
     }
     // WITHHELD ids (src/withheld.ts) are excluded the same way, in the SQL: an enumeration that read them
     // would make the manifest list tables withheld from every other surface (AR-339 Part 2 finding 3).
+    const size = await dbFor(env, source).prepare(searchIdPrefixCountSql(source, forSource(withheld, source)))
+      .bind(source + ":", source + ";", BUNDLE_SOURCE_MAX + 1).first<CountRow>();
+    if ((size?.n ?? 0) > BUNDLE_SOURCE_MAX) {
+      return json({
+        error: "source_too_large",
+        source,
+        detail: `source '${source}' has more than ${BUNDLE_SOURCE_MAX.toLocaleString("en-US")} series, which is the most that one ` +
+                "manifest lists. Find the series you need with /v1/catalog?source=" + source + "&q=<words> and ask for them " +
+                "with /v1/bundle?ids=<id>,<id>",
+      }, 400);
+    }
     const res = await dbFor(env, source).prepare(seriesIdsForSourceSql(source, forSource(withheld, source)))
       .bind(source).all<SeriesIdRow>();
     ids = (res.results ?? []).map((r) => r.series_id);
+    listed = true;
     if (ids.length === 0) return badRequest(`no catalog series found for source '${source}'`);
   }
   if (ids.length === 0) {
@@ -105,7 +121,7 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
   const unresolved: Array<{ id: string; reason: string }> = [];
   const bySource = new Map<string, string[]>();
 
-  // Validate each id against the catalog (one D1 read per id; bounded by the
+  // Validate each id the caller named against the catalog (one D1 read per id; bounded by the
   // client's request size). Group resolvable ids by source for one resource each.
   for (const id of ids) {
     const src = sourceOf(id);
@@ -131,8 +147,8 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
     }
     // Canonical order (CONTRACT.md v1.1, matches the dev shim): catalog membership
     // FIRST -> not_found for an unknown id; THEN resolver support -> not_migrated.
-    const row = await dbForSeries(env, id).prepare(SELECT_SERIES).bind(id).first<SeriesRow>();
-    if (!row) {
+    const known = listed || await dbForSeries(env, id).prepare(SELECT_SERIES).bind(id).first<SeriesRow>();
+    if (!known) {
       unresolved.push({ id, reason: "not_found: unknown series id" });
       continue;
     }

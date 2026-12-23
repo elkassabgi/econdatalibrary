@@ -166,17 +166,25 @@ metadata pass (Task #5); fields absent until populated are omitted, never faked.
 ### `GET /v1/catalog`  (search + browse)
 Params: `q=` (FTS5 over title/geography), `source=`, `limit=` (default 50, max 500),
 `offset=`. Returns `{total, limit, offset, results:[{series_id,source,title,frequency,
-unit,geography,license_id,start_date,end_date}]}`. FTS5 first. With `source=`, a
-zero-match or malformed query falls back to LIKE inside that source (mirrors
-`core/catalog.py::search`, so infix matches such as `?source=bls&q=onfarm` still work).
+unit,geography,license_id,start_date,end_date}]}`. FTS5 first. With `source=`, a source of at most
+10,000 catalogue rows is matched on its own rows: whole words first, then parts of words. A larger one is asked through
+the full-text index; when the words are common in the whole catalogue its own rows are read (up to 50,000 rows; exact), or, for
+a larger source, the part of the index where that source sits (total "at least"). When that finds nothing, a source of up to
+400,000 rows is read for parts of words; in a larger one a search that finds nothing answers `total: 0` with a `note`: parts
+of words were not looked for. One search reads at most 500,000 catalogue rows, whatever its form
+(`SEARCH_ROW_BUDGET`, api/worker/src/scopedSearch.ts).
+A search can be refused with a 400 that says why, never with an empty 200: `search_too_broad` (the words are too common
+to be looked up completely, and nothing was found in the part that was read), `offset_too_deep` (past the matches
+that one request reads), `prefix_too_short` (`ab*`; at least 3 characters) and `query_too_long` (32 words, 500 characters, 2 prefixes).
 Without `source=` there is NO LIKE fallback (since 2026-11-09; it read the whole table on every
 no-match query). Instead, in order: an id-shaped `q` (`<source>:<id prefix>`) is a primary-key
 range lookup in that source; a malformed FTS expression is retried as plain quoted terms; a bare
 native code (`CUUR0000SA0`) is matched as an exact id in every served source (as typed and
 upper-cased); and a last word of 3+ characters is retried as an FTS prefix (`"emplo"*`). A
-global infix-only query therefore answers `total: 0`. Where a count is capped (the prefix retry,
-the id-prefix lookup) and the cap is reached, the body adds `"total_is_lower_bound": true` and
-`total` means "at least"; the field is absent otherwise. **Catalogue grain is NOT uniform**, and the response says so:
+global infix-only query therefore answers `total: 0`. Where a count is capped (10,000 per database
+for a global search; the prefix retry, the id-prefix lookup, a large source) and the cap is reached, the body adds `"total_is_lower_bound": true` and
+`total` means "at least"; the field is absent otherwise. When the catalogue database is busy the answer is
+`503 {"error":"temporarily_busy"}` with `Retry-After: 10` - not a statement that nothing matches. **Catalogue grain is NOT uniform**, and the response says so:
 `"catalog_coverage":"mixed grain: some sources are catalogued per series, others per table or
 flow — absence from this catalogue does not mean a series is unavailable"`. Where a source is
 catalogued per table or per flow, one catalogue row stands for a whole table and every series
@@ -295,6 +303,9 @@ Returns a Frictionless-shaped `datapackage.json` skeleton: one resource per sour
 The client fetches each resource URL and assembles the zip locally. **The Worker never
 streams the zip** (subrequest/memory limits). Unresolvable ids are returned under
 `"econdl:unresolved":[{id,reason}]` — loud, never dropped.
+
+**`source=` lists a source of up to 10,000 series.** A larger one is refused with
+`400 {"error":"source_too_large"}`: find the series with `/v1/catalog` and name them with `ids=`.
 
 **`source=` does not enumerate gated series (since 2026-09-17).** A denylisted source is refused
 outright, and a source's series-level carve-outs are excluded IN THE SQL, so they never reach
