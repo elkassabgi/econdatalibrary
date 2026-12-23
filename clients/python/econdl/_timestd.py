@@ -83,6 +83,10 @@ class TimeRule:
 
 
 def _freq_word(f) -> str:
+    """The word for a frequency that the user states."""
+    if str(f).strip().upper() == "B":
+        raise ValueError("the letter B is a business day for some publishers and two months for others (INSEE); write "
+                         "\"daily\" when the values are daily. There is no word for two-monthly series")
     w = _ALIASES.get(str(f).strip().upper(), str(f).strip().lower())
     if w not in FREQUENCIES:
         raise ValueError(f"unknown frequency {f!r}; use one of {', '.join(FREQUENCIES)}")

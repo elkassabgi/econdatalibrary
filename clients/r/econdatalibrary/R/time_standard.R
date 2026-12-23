@@ -225,8 +225,12 @@ rm(.edl_rest)
 .edl_wday <- function(d) (as.POSIXlt(d)$wday + 6) %% 7               # 0 = Monday
 .edl_is_month_end <- function(d) .edl_dom(d + 1) == 1
 
+# The word for a frequency that the user states.
 .edl_freq_word <- function(f) {
   f <- trimws(f)
+  if (toupper(f) == "B")
+    stop("econdatalibrary: the letter B is a business day for some publishers and two months for others (INSEE); ",
+         "write \"daily\" when the values are daily. There is no word for two-monthly series")
   w <- if (toupper(f) %in% names(.EDL_ALIASES)) .EDL_ALIASES[[toupper(f)]] else tolower(f)
   if (!w %in% c("daily", "weekly", names(.EDL_MONTHS))) stop("econdatalibrary: unknown frequency '", f, "'")
   w

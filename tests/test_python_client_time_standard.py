@@ -366,6 +366,19 @@ def test_nothing_changes_for_a_caller_who_does_not_ask():
     assert list(w.columns) == ["EXR.A.USD"] and w.index.name == "obs_date"
 
 
+@quiet
+@pytest.mark.parametrize("said", ["B", "b", "two-monthly", "Two-Monthly", "bimonthly"])
+def test_two_monthly_never_becomes_daily(said):
+    """INSEE writes B for two-monthly; in other code lists B is a business day."""
+    dates = steps(D(2020, 1, 1), 12, "m")[::2]
+    df = frame("001586917", dates, "insee_bdm")
+    with pytest.raises(ValueError, match="two-monthly|unknown frequency"):
+        time_standard(df, frequencies={"001586917": said})
+    with pytest.raises(ValueError, match="two-monthly|unknown frequency"):
+        TimeRule(said, "start")
+    assert one(time_standard(df), "frequency") is None
+
+
 # ---- the rule tables --------------------------------------------------------------------------------------
 
 def test_the_rule_table_is_consistent():
