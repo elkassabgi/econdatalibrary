@@ -118,12 +118,14 @@ class OwedMark:
             return f"state not readable ({type(e).__name__})"
         return rows[0] if len(rows) == 1 else (None if not rows else f"{len(rows)} units")
 
-    def debt(self, store_rows: int):
+    def debt(self, store_rows):
         """(owes, keys, mark): what earlier passes still owe, and the mark to restore if this pass publishes nothing.
+        `store_rows`: the rows the store holds, or a function that counts them (asked only when no mark exists).
         `keys` is a set of store keys or ALL. A debt found to be settled is written down at once."""
         m = self.load()
         row = self._unit_row()
         if m is None:
+            store_rows = store_rows() if callable(store_rows) else store_rows
             if not store_rows:
                 return False, set(), {}
             if isinstance(row, tuple) and row[0] == "ok" and row[1] == store_rows and not _lost(row[2]):
