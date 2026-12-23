@@ -214,7 +214,7 @@ def _rec(**kw):
     (_rec(), {"desktop_pass_small_problem": "S"}, "S"),
     (_rec(), {"desktop_pass_big_problem": "B"}, "B"),
     (_rec(), {"desktop_pass_starved_problem": "D"}, "D"),
-    (_rec(), {"desktop_pass_never_finish": ["x"]}, "in each of the last runs: x"),
+    (_rec(), {"desktop_pass_never_finish": ["x"]}, "1 source(s) stopped before the end"),
     ({"unreadable": "PermissionError: x"}, {}, "cannot be read"),
     (None, {}, "cannot be read"),
 ])

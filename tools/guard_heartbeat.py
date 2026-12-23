@@ -552,7 +552,8 @@ def _desktop_pass_problem(body, now) -> "str | None":
     why = [body[k] for k in ("desktop_pass_small_problem", "desktop_pass_big_problem", "desktop_pass_starved_problem")
            if body.get(k)]
     if body.get("desktop_pass_never_finish"):
-        why.append("stopped before the end in each of the last runs: " + ", ".join(body["desktop_pass_never_finish"]))
+        why.append(f"{len(body['desktop_pass_never_finish'])} source(s) stopped before the end in each of the last runs "
+                   "(desktop_pass_never_finish; the daily mail names them)")
     rec = body.get("desktop_pass")
     if not isinstance(rec, dict) or "unreadable" in rec:
         why.append(f"the pass's own files cannot be read ({(rec or {}).get('unreadable') if isinstance(rec, dict) else rec})")
