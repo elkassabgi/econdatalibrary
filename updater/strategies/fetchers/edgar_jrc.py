@@ -15,7 +15,7 @@ auto-detectable and needs a human URL bump in jobs/ingest_edgar_jrc.py
 
 Failure honesty: every dataset file is a sub-unit. 200-but-parsed-0-from-a-real
 ZIP -> structural; timeout/5xx/429/network -> transient; a clean 404/403 file ->
-empty (the source treats those as fatal-skip). The Tally/finalize turns these
+missing: named and partial when we hold rows of the gas. The Tally/finalize turns these
 into an honest ok/no_change/partial, and a large all-empty window raises
 DefinitiveError instead of laundering a frozen source into 'fresh'.
 """

@@ -442,7 +442,7 @@ def _on_429(sess, what: str, resp, attempt: int) -> None:
 
 
 def _get_meta(sess: requests.Session, table_id: str):
-    """GET table metadata. Returns dict | None(legit empty: 404/400) | raises Transient."""
+    """GET table metadata. Returns dict | None(404/400: missing) | raises Transient."""
     url = f"{BASE}/{table_id}"
     last = None
     for a in range(MAX_ATTEMPTS):

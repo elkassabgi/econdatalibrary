@@ -41,7 +41,8 @@ HONEST STATUS (Tally + finalize): each TABLE is a sub-unit.
                     if every row is <= the boundary and merge nets 0 new (a healthy
                     idempotent re-run), so a quiet steady state never trips the floor.
   empty_unit()      a table legitimately current/empty (e.g. a tiny non-time cube, or
-                    a 400/404 on an individual table whose subject still has data).
+                    a 400/404 on a table that we do not hold).
+  missing_unit()    a 400/404 or a refused query on a table that we hold -> named, partial
   transient_unit()  timeout / 5xx / 429 / network drop  -> whole run becomes 'partial'.
   structural_unit() a 200 with the EXPECTED PxWeb structure gone (no variables / no
                     time variable / 0 rows parsed from a non-trivial 200 body on a

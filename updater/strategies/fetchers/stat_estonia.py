@@ -63,7 +63,7 @@ than the ingester's error-swallowing get_json/post_json) so we can tell apart:
                  that DOES contain a time dimension) that nonetheless parsed 0 usable
                  observations on a FULL pull of a table that previously had data
                  -> structural_unit() => finalize raises DefinitiveError.
-  - empty      : 404/400 (table gone from the tree / range empty), a table with no time
+  - empty      : 404/400 on a table that we do not hold (held: missing_unit, partial), a table with no time
                  dimension at all (one-off census snapshots), or a date-tail that
                  legitimately returned nothing newer -> empty_unit().
 A new period merged -> added_unit(n). merge.merge_and_write enforces never-shrink, so
@@ -363,7 +363,7 @@ def _ingester():
 def _get_meta(sess, url):
     """GET a table's PxWeb metadata.
 
-    Returns: dict (the metadata) | None (404/400 -> table gone / empty).
+    Returns: dict (the metadata) | None (404/400 -> missing).
     Raises:  TransientError (timeout/5xx/429/conn/non-JSON-200 after the budget).
     """
     last = None

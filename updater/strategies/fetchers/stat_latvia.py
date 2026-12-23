@@ -38,7 +38,8 @@ picked a month axis on month+year cubes — its codes '01'..'12' parse to no dat
 Honest status (Tally + finalize), one sub-unit PER TABLE:
   added_unit(n)    rows merged for the table (n>0 new / n==0 nothing newer)
   empty_unit()     table already current (no TIME codes after the boundary) or a
-                   legitimately-empty 200/404 for the incremental window
+                   legitimately-empty 200 for the incremental window
+  missing_unit()   a 400/403/404 on a table that we hold -> named, partial
   transient_unit() timeout / 5xx / 429 / network / non-JSON 200 -> run is 'partial'
   structural_unit() a FULL re-fetch (table with no stored history, or a metadata
                    probe) that returned a real PxWeb envelope but 0 usable rows /
@@ -95,7 +96,7 @@ POST_TRIES = 4
 # so the run is 'partial', never a silent no_change).
 # --------------------------------------------------------------------------- #
 def _get(sess, url):
-    """GET PxWeb JSON. None on 400/404 (table/metadata not available -> empty).
+    """GET PxWeb JSON. None on 400/404 (table/metadata not available -> missing).
     TransientError on timeout/5xx/429/network/non-JSON-200 after the budget."""
     last = None
     for a in range(GET_TRIES):

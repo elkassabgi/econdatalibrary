@@ -20,7 +20,7 @@ Cheap vintage: rug.nl HEAD Last-Modified/ETag for PWT10/Maddison2020; the Datave
 
 Per-component honesty: a 200 with a real (>10KB) body parsing 0 rows is structural; a
 timeout/5xx/429/network failure is transient; a 403/404/tiny body is a missing component
-(empty). If EVERY component fails to yield data, finalize's all-empty-window guard
+(held rows: named, partial). If EVERY component fails to yield data, finalize's all-empty-window guard
 escalates to a structural break.
 """
 from __future__ import annotations

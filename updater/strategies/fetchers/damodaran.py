@@ -13,6 +13,7 @@ never-shrink). The cheap vintage is the country-premium workbook's HEAD token
 
 A 200 that parses 0 rows from a real body is structural; a timeout/5xx/429/network
 failure is transient; all datasets 404 (URLs rotated) -> all-empty window -> structural.
+A 404 on a dataset of which we hold rows is named and the pass is partial (Tally.missing_unit).
 """
 from __future__ import annotations
 import datetime as dt
