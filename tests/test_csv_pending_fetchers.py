@@ -428,3 +428,75 @@ def test_noaa_a_broken_archive_is_downloaded_again_and_the_other_one_is_a_debt(n
     assert noaa.run() == ("partial", ["gsom", "gsoy"], []) and noaa.debts() == ["noaa"]
     assert "melted 0" in noaa.state.get_unit("noaa", "_all")["last_error"]
     assert noaa.run()[1] == ["gsom", "gsoy"] and noaa.file("_archive_vintage.json") == {}
+
+
+# ---- efw ---------------------------------------------------------------------------------------------------------
+class _Efw(_Rig):
+    """`down`: the writes of the store file."""
+    source = "efw"
+
+    def wire(self):
+        pytest.importorskip("openpyxl")
+        from tests import test_efw_xlsx
+        self.mod, self.site = test_efw_xlsx.efw, test_efw_xlsx
+        self.mod._PROBED.clear()
+        self.site.serve(self.mp)
+        real = self.mod.blob.write_table_atomic
+
+        def write(path, table, **kw):
+            self.down.append(os.path.basename(path))
+            return real(path, table, **kw)
+        self.mp.setattr(self.mod.blob, "write_table_atomic", write)
+
+
+@pytest.fixture
+def efw(tmp_path, monkeypatch):
+    yield from _rig(_Efw, tmp_path, monkeypatch)
+
+
+WRITTEN = ["efw.parquet"]
+
+
+def test_efw_a_finished_pass_is_settled(efw):
+    status, writes, made = efw.run()
+    assert (status, writes, len(made)) == ("ok", WRITTEN, 26)
+    assert efw.run() == ("no_change", [], []) and efw.pending() == []
+    assert efw.run() == ("no_change", [], [])
+
+
+@pytest.mark.parametrize("dies", ["after the pass", "at the write", "right after the write"])
+def test_efw_a_killed_pass_writes_the_file_again_and_reports_every_series(efw, monkeypatch, dies):
+    if dies == "after the pass":
+        efw.dies()
+    else:
+        real = efw.mod.blob.write_table_atomic
+
+        def write(path, table, **kw):
+            if dies == "right after the write":
+                real(path, table, **kw)
+            raise KeyboardInterrupt
+        with monkeypatch.context() as m:
+            m.setattr(efw.mod.blob, "write_table_atomic", write)
+            with pytest.raises(KeyboardInterrupt):
+                efw.mod.update(None, None)
+    assert efw.pending() == ["efw"] and efw.mod.current_vintage(None) is None
+    status, writes, made = efw.run()
+    assert (status, writes, len(made)) == ("ok", WRITTEN, 26)
+    assert efw.run() == ("no_change", [], [])
+
+
+@pytest.mark.parametrize("where,writes", [("cloud", WRITTEN), ("local", [])])
+def test_efw_a_failed_csv_step_is_repeated_in_the_cloud_and_queued_on_the_workstation(efw, monkeypatch, where, writes):
+    monkeypatch.setenv("AQUEDUCT_RUN_LOCATION", where)
+    efw.csv_fails = RuntimeError("planted")
+    assert efw.run()[:2] == ("partial", WRITTEN) and len(efw.state.csv_retries("efw")) == 26
+    efw.csv_fails = None
+    assert efw.run()[1] == writes
+
+
+def test_efw_an_outage_of_the_site_keeps_the_mark(efw):
+    efw.dies()
+    efw.site.serve(efw.mp, page_status=503)
+    assert efw.run() == ("partial", [], []) and efw.pending() == ["efw"]
+    efw.site.serve(efw.mp)
+    assert efw.run()[1] == WRITTEN
