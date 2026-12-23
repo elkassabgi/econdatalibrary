@@ -237,7 +237,8 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
                 if sid in run:
                     problems.append(f"{sid}: paused, but {wf} still runs it")
         if "csv_debt_closed" in e:
-            # {survey or public series: reason} (bls): it may leave the CSV debt unpaid (fetchers/bls.py). A person's
+            # {survey or public series: reason} (bls): it may leave the CSV debt unpaid (fetchers/bls._closed_debts: a
+            # survey closes only its series without data, a series id closes itself). A person's
             # decision, so it needs words: without a reason it would be the silent loss that the debt exists to stop.
             c = e["csv_debt_closed"]
             if not (isinstance(c, dict) and c and all(isinstance(k, str) and isinstance(v, str) and len(v.strip()) >= 10

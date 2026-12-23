@@ -469,6 +469,25 @@ def csv_retry_backlog_of(entry, now) -> "dict | None":
             "text": f"CSV-RETRY BACKLOG: {n:,} ids, {oldest} - served CSVs lag the store"}
 
 
+# ==================================================================================== CATALOGUED WITHOUT DATA
+_NO_DATA_HOLD = _re.compile(r"CATALOGUED WITHOUT DATA since (\S+) \[([^\]]*)\]")
+
+
+def no_data_hold_of(last_error, now) -> "dict | None":
+    """The public series without any stored row that a unit's last pass named (updater/strategies/fetchers/bls.py), or None.
+
+    Read whatever the status is: the pass keeps the status that its data earned, so that the other series of the source
+    keep a true date, and this line is the only sign that a user can find a series which has nothing to download."""
+    m = _NO_DATA_HOLD.search(last_error or "")
+    if not m:
+        return None
+    age = _age_days(m.group(1), now)
+    return {"since": m.group(1), "age_days": None if age is None else round(age, 1),
+            "text": f"CATALOGUED WITHOUT DATA since {m.group(1)[:10]} "
+                    f"({'age unknown' if age is None else f'{age:.0f} days'}): {m.group(2)[:400]} - take them out of the "
+                    f"catalogue, or close them with a reason (registry.yaml, csv_debt_closed)"}
+
+
 # =============================================================================================== STUCK-RUN ALARM
 # THE SAME FAILURE RUN AFTER RUN (2026-11-18). Nothing above reads the run HISTORY: _stuck_transient reads
 # unit_state, which is the LAST run only, is blind to `partial` by design, to sub-units, and to `killed_external`,
@@ -1687,6 +1706,12 @@ def assess(store=None) -> dict:
             ] + list(attention)
             if health in ("OK", "ROTATING"):
                 health = "ATTENTION"
+        # CATALOGUED WITHOUT DATA: a person must decide. Said for every source, live or not, and for every status.
+        ndh = next((h for u in units if (h := no_data_hold_of(u.get("last_error"), now))), None)
+        if ndh:
+            attention = [ndh["text"]] + list(attention)
+            if health in ("OK", "ROTATING"):
+                health = "ATTENTION"
         if giant_skip_held(e):
             # HELD, never green (see giant_skip_held): the reason PREPENDED like the owed notes because it
             # changes the verdict; a worse verdict (RED-*) stands.
@@ -1747,6 +1772,7 @@ def assess(store=None) -> dict:
             "n_discontinued": len(discontinued),
             "discontinued_series": discontinued[:10],
             "attention": attention[:10],
+            "no_data_hold": ndh,                 # {"since", "age_days", "text"} or None
             # {"ids", "oldest_days" (None = a row has no stamp), "unstamped"} past CSV_RETRY_BACKLOG_DAYS, else None
             "csv_retry_backlog": ({k: backlog[k] for k in ("ids", "oldest_days", "unstamped")}
                                   if backlog else None),
@@ -2023,6 +2049,11 @@ def main():
         for line in silent:
             print(f"\n{line}")
         fails = gate_failures(report)
+        ndh = [r for r in report["sources"] if r.get("no_data_hold")]
+        if ndh:
+            print(f"\nCATALOGUED WITHOUT DATA ({len(ndh)} source(s), live or not: ATTENTION until a person decides):")
+            for r in ndh:
+                print(f"  {r['source']:<36} {r['no_data_hold']['text']}")
         held = [r for r in report["sources"] if r.get("csv_retry_backlog_hold")]
         if held:
             print(f"\nCSV-RETRY BACKLOG ({len(held)} source(s) held at ATTENTION by it alone; shown, NOT gated yet):")

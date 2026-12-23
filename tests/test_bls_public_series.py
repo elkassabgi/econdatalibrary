@@ -12,7 +12,9 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shutil
 import sqlite3
+import types
 
 import pytest
 
@@ -40,6 +42,7 @@ class Bls:
     def __init__(self, rig, mp):  # noqa: F811
         self.rig, self.mp, self.reads = rig, mp, []
         self.down = set()                                    # surveys whose download fails
+        self.odd = {}                                        # {survey: the body served in place of its data}
         self.data = {(f"CAUR{i:07d}", 2026, 10): 1.0 for i in range(6)}
         self.data.update({(k, 2026, m): 100.0 + m for k in PUBLIC for m in (9, 10)})
         self.ver = {"ca": 1, "cu": 1, "ce": 1}
@@ -69,6 +72,9 @@ class Bls:
             raise TransientError("planted outage")
         with open(dest, "w", encoding="utf-8") as fh:
             fh.write(HEAD)
+            if sv in self.odd:
+                fh.write(self.odd[sv])
+                return
             for (k, y, m), v in sorted(self.data.items()):
                 if k[:2].lower() == sv:
                     fh.write(f"{k}\t{y}\tM{m:02d}\t{v}\t\n")
@@ -170,20 +176,35 @@ GONE = "CUUR0000GONE"
 @pytest.fixture
 def rowless(bls, monkeypatch):
     monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {GONE})
-    assert bls.turn() == ("partial", PUBLIC), "the others are delivered"
+    assert bls.turn() == ("ok", PUBLIC), "the others are delivered, and the pass keeps the status that they earned"
     for _ in range(2):
-        assert bls.turn() == ("partial", set())
+        assert bls.turn() == ("no_change", set())
         assert bls.reads == [], "it stays in sight, and no survey is downloaded for it"
-        assert f"1 public CSV(s) stay OWED: {GONE} since" in _last_error(bls)
+        assert f"[1 public series: {GONE} since" in _last_error(bls)
     return bls
 
 
 def test_a_catalogued_series_without_any_row_is_paid_when_its_row_comes(rowless):
     rowless.publish("ce", {(JOBS, 2026, 11): 1.0})
-    assert rowless.turn() == ("partial", {JOBS}), "the other series go on"
+    before = rowless.rig.state.get_unit("bls", "_all")["last_success_utc"]
+    assert before and rowless.turn() == ("ok", {JOBS}), "a new payroll number has a new date beside the dead series"
+    assert O.HANDED == rowless.form() and GONE in _last_error(rowless)
     rowless.publish("cu", {(GONE, 2026, 11): 5.0})
     assert rowless.turn() == ("ok", {GONE})
     assert rowless.turn() == ("no_change", set()) and _mark(rowless) == {}
+    assert "WITHOUT DATA" not in _last_error(rowless)
+
+
+def test_a_row_that_came_in_a_pass_that_another_survey_stopped_is_still_paid(rowless):
+    rowless.publish("cu", {(GONE, 2026, 11): 5.0})
+    rowless.ver["ce"] += 1
+    rowless.odd = {"ce": "X\t2026\tM10\t-\t\n"}             # a body without one usable row: finalize raises at the end
+    status, made = rowless.turn()
+    assert status not in ("ok", "no_change", "partial") and made == set()
+    assert rowless.store(GONE, N) == 5.0, "positive control: the row was merged before the stop"
+    assert GONE in _mark(rowless)["keys"] and "unread" not in _mark(rowless)
+    rowless.odd = {}
+    assert rowless.turn() == ("ok", {GONE}), "BLS does not move cu again, and the CSV is made"
 
 
 @pytest.mark.parametrize("closed", [GONE, "cu"])
@@ -192,11 +213,61 @@ def test_a_catalogued_series_without_any_row_leaves_when_a_person_closes_it(rowl
     capsys.readouterr()
     assert rowless.turn() == ("no_change", set())
     assert "BLS ended this series" in capsys.readouterr().out and _mark(rowless) == {}
+    assert "WITHOUT DATA" not in _last_error(rowless)
+
+
+def test_a_closed_survey_does_not_drop_a_series_that_has_rows(settled, monkeypatch):
+    settled.publish("cu", {(CPI, 2026, 11): 336.04})
+    monkeypatch.setattr(B, "_closed_debts", lambda: {"cu": "BLS ended this survey"})
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, "_derive_changed_csvs", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("planted")))
+        settled.turn()
+    settled.down = {"cu"}
+    assert settled.turn() == ("partial", set()) and _mark(settled)["keys"] == [CPI]
+    settled.down = set()
+    assert settled.turn() == ("ok", {CPI})
+
+
+def test_a_series_that_is_closed_by_its_own_id_leaves_only_when_it_cannot_be_paid(settled, monkeypatch):
+    monkeypatch.setattr(B, "_closed_debts", lambda: {CPI: "a person closed exactly this one"})
+    settled.publish("cu", {(CPI, 2026, 11): 336.04})
+    assert settled.turn() == ("ok", {CPI}), "it can be paid, so it is"
+    settled.publish("cu", {(CPI, 2026, 11): 337.0})
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, "_derive_changed_csvs", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("planted")))
+        settled.turn()
+    settled.down = {"cu"}
+    assert settled.turn() == ("partial", set()) and _mark(settled) == {}
 
 
 def test_a_catalogued_series_without_any_row_leaves_with_its_catalogue_row(rowless, monkeypatch):
     monkeypatch.setattr(B, "public_keys", lambda s: set(PUBLIC))
     assert rowless.turn() == ("no_change", set()) and _mark(rowless) == {}
+
+
+def test_health_and_the_mail_name_a_series_without_data_although_the_pass_is_ok(rowless, tmp_path, monkeypatch, capsys):
+    import html as H
+    from tests.test_csv_retry_backlog import SRC, _digest, _healthy
+    from updater import health, send_digest
+    from updater.state import StateStore
+    err, now = _last_error(rowless), dt.datetime.now(dt.timezone.utc)
+    assert err.startswith(B.NO_DATA + " since "), "health reads exactly these words back"
+    rows = {}
+    for name, e in (("clean", None), ("held", "hand-over ab12: " + err)):
+        st = StateStore(path=str(tmp_path / f"{name}.db"))
+        _healthy(st, now, err=e)
+        rows[name] = next(x for x in health.assess(store=st)["sources"] if x["source"] == SRC)
+        st.close()
+    assert rows["clean"]["health"] != "ATTENTION" and rows["clean"]["no_data_hold"] is None
+    assert rows["held"]["health"] == "ATTENTION" and rows["held"]["no_data_hold"]["age_days"] is not None
+    said = rows["held"]["attention"][0]
+    assert said.startswith("CATALOGUED WITHOUT DATA since ") and GONE in said and "csv_debt_closed" in said
+    at = "2026-12-01T00:00:00+00:00"
+    sent = _digest(tmp_path, monkeypatch, capsys, [], [("bls", "no_change", at[:10], at, err, at)])
+    for name, body in (("TEXT", sent["body"]), ("HTML", H.unescape(sent["html"]))):
+        assert "CATALOGUED WITHOUT DATA (ATTENTION): 1 source(s)" in body, name
+        assert "bls (not live): CATALOGUED WITHOUT DATA since" in body and GONE in body, name
+    assert send_digest.no_data_lines([("bls", "ok", None, None, "+3 new rows", None)], now) == []
 
 
 def test_an_unreadable_catalogue_stops_the_pass_before_a_merge(settled, monkeypatch):
@@ -308,12 +379,55 @@ def test_a_survey_without_a_tail_file_pays_from_the_store(bls, monkeypatch):
     assert bls.turn() == ("no_change", set()) and _mark(bls) == {}, "the mark is settled"
 
 
+class _R2(B.blob.LocalBlob):
+    """R2 on a folder; the client answers a HEAD as R2 does for a single-part object."""
+    bucket = "econ-data"
+
+    def __init__(self, root):
+        super().__init__(root=str(root))
+
+        def head(Bucket, Key):                                           # noqa: N803 - boto3's names
+            return {"ContentLength": len(self.get(Key)), "ETag": f'"{self.etag(Key)}"', "LastModified": None}
+        self.client = types.SimpleNamespace(head_object=head)
+
+
+def test_under_r2_only_the_file_that_the_store_holds_pays_a_debt(bls, tmp_path, monkeypatch):
+    monkeypatch.setattr(B, "public_keys", lambda s: {JOBS})
+    monkeypatch.setattr(B, "_existing_surveys", lambda d: ["ce"])
+    monkeypatch.setattr(B, "_survey_vintage", lambda s, sv, r=None: (None, [], False, False))
+    stored = tmp_path / "bucket" / "clean_full" / "bls" / "ce.parquet"
+    os.makedirs(stored.parent)
+    shutil.copy(bls.file("ce"), stored)
+    fake = _R2(tmp_path / "bucket")
+    monkeypatch.setattr(B.blob, "_r2_routed", lambda: fake)
+    t = pq.read_table(bls.file("ce"))
+    pq.write_table(t.slice(0, t.num_rows - 1), bls.file("ce"))           # an older copy on this machine
+    res = B.update(None, None)
+    assert (res.status, res.changed_keys) == ("partial", {})
+    assert "is not shown to equal the stored one (differs)" in res.error
+    assert O.OwedMark(bls.dir, "bls").load()["keys"] == [JOBS]
+    os.remove(bls.file("ce"))
+    res = B.update(None, None)
+    assert (res.status, res.changed_keys) == ("partial", {}) and "is not on this machine" in res.error
+    shutil.copy(stored, bls.file("ce"))
+    res = B.update(None, None)
+    assert (res.status, set(res.changed_keys)) == ("ok", {JOBS})
+
+
+def test_an_empty_download_says_so(bls):
+    bls.odd = {"ce": ""}
+    assert bls.turn() == ("partial", {CPI, CORE})
+    assert "1 public CSV(s) stay OWED: ce since" in _last_error(bls) and "BLS served an empty file" in _last_error(bls)
+    bls.odd = {}
+    assert bls.turn() == ("ok", {JOBS})
+
+
 def test_a_survey_without_a_stored_file_stays_owed_until_a_person_closes_it(bls, monkeypatch):
     monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {"JTS000000000000000JOL"})
-    assert bls.turn() == ("partial", PUBLIC)
+    assert bls.turn() == ("ok", PUBLIC)
     for _ in range(2):
-        assert bls.turn() == ("partial", set())
-        assert "1 public CSV(s) stay OWED: jt since" in _last_error(bls) and "no stored file" in _last_error(bls)
+        assert bls.turn() == ("no_change", set())
+        assert "[1 public series: jt since" in _last_error(bls) and "no stored file of this survey" in _last_error(bls)
     monkeypatch.setattr(B, "_closed_debts", lambda: {"jt": "BLS ended this survey"})
     assert bls.turn() == ("no_change", set()) and _mark(bls) == {}
 
@@ -340,3 +454,15 @@ def test_a_settled_hand_over_leaves_the_rest_on_the_disk(tmp_path, monkeypatch, 
     assert O.OwedMark(str(tmp_path), "bls").debt(1)[:2] == (True, owes)
     again = O.OwedMark(str(tmp_path), "bls")
     assert again.load()["form"] == "owed" and again.debt(1)[:2] == (True, owes), "a kill before the merge loses nothing"
+
+
+@pytest.mark.parametrize("wrong", [lambda: 5, None, True, "5", 5.0])
+@pytest.mark.parametrize("marked", [False, True])
+def test_the_owed_mark_refuses_a_row_count_that_is_not_a_number(tmp_path, monkeypatch, wrong, marked):
+    monkeypatch.setattr(config, "STATE_DB", str(tmp_path / "absent.db"))
+    m = O.OwedMark(str(tmp_path), "bls")
+    if marked:
+        m.save(O.OWED, {"a"})
+    with pytest.raises(TypeError, match="number of stored rows"):
+        m.debt(wrong)
+    assert m.debt(5)[0] is True, "positive control"

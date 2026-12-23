@@ -99,6 +99,7 @@ DEDUP = ("series_id", "obs_date", "period")  # 3-col identity: quarterly Q03 and
 # and trip never-shrink. Verified 2026-07-20: 3-col key is value-conflict-free in
 # 39/40 dup-affected surveys (logs/_bls_key3_check_0719.json).
 VINTAGE_SIDECAR = "_bulk_vintages.json"
+NO_DATA = "CATALOGUED WITHOUT DATA"   # the words that updater/health.no_data_hold_of reads back (a test pins them)
 _TRANSIENT_HTTP = (429, 500, 502, 503, 504)
 RATE = 0.2                           # polite gap between survey downloads
 
@@ -576,9 +577,28 @@ def _public_rows(tbl, public: set) -> dict:
     return dict(zip(zip(d["series_id"], (str(x) for x in d["obs_date"]), d["period"]), d["value"]))
 
 
+def _why_not_from_store(path: str) -> str:
+    """'' when the CSV step of this machine reads the same bytes as the store, else the reason why it may not pay a debt.
+    Under r2 the CSV step reads the file on THIS machine, and only a merge in the same pass is sure to have written it. An
+    older copy would give an old CSV and settle the debt."""
+    if not os.path.exists(path):
+        return "nothing to download, and its stored file is not on this machine"
+    r2 = blob._r2_routed()
+    if r2 is None:
+        return ""                                                        # the local file IS the store
+    from core.derive_csv import _compare_one                             # noqa: PLC0415
+    c = _compare_one(r2.client, r2.bucket, path, config.DATA_ROOT)
+    if c["verdict"] == "equal":
+        return ""
+    print(f"[{SOURCE}] {c['verdict']}: {c['local']} | R2 {c['r2']}", flush=True)
+    return f"nothing to download, and the file on this machine is not shown to equal the stored one ({c['verdict']})"
+
+
 def _closed_debts() -> dict:
     """{survey or public series: reason}: what a person closed on purpose (registry.yaml, bls, `csv_debt_closed`). Only
-    that, or a series that is taken out of the catalogue, may leave the CSV debt unpaid."""
+    that, or a series that is taken out of the catalogue, may leave the CSV debt unpaid. It is asked at the END of a pass,
+    about what the pass could not pay. A survey's entry closes only its series without data; a series with rows whose
+    CSV waits (a lost CSV step, a survey that is down) leaves the debt only when its own id is named."""
     from ... import registry                                             # noqa: PLC0415
     entry = next((e for e in registry.load().get("sources", []) if e.get("source_id") == SOURCE), {})
     return entry.get("csv_debt_closed") or {}
@@ -660,16 +680,11 @@ def update(unit, since) -> Result:
     if left:                                  # its CSV has no public address any more, so nothing can pay it
         print(f"[{SOURCE}] WARNING: {len(left):,} owed id(s) are no longer in the catalogue and are not owed any "
               f"more: {', '.join(left[:50])}" + (f", +{len(left) - 50:,} more" if len(left) > 50 else ""), flush=True)
-    for what, reason in sorted((_closed_debts() if owed else {}).items()):
-        left = {k for k in owed if what in (k, _survey_of(k))}
-        if left:
-            print(f"[{SOURCE}] {what}: closed in the registry ({reason}) - {len(left):,} id(s) leave the CSV debt",
-                  flush=True)
-            owed -= left
     # Owed ids whose survey WAS read and holds no row of them. There is nothing to make a CSV from, but a catalogued
     # series without data is a fault that a person must see: they stay owed. They do not force a read of their survey;
     # a row that arrives with a later file pays them.
     rowless = {k for k in mark.unread if k in owed}
+    cannot: dict[str, str] = {}        # {survey: why this pass cannot make its owed CSVs, though no download failed}
     public_last: dict[str, str] = {}   # {public series read in this pass: its newest date}
     unnamed = 0                        # series merged in this pass that have no catalogue row, so no CSV
 
@@ -703,11 +718,13 @@ def update(unit, since) -> Result:
                 # exists; this survey can only be refreshed by the full rebuild path.
                 # That is a legitimate "nothing to do here", NOT a structural break.
                 # A CSV that it owes is made from the stored file, so the debt can be paid without a download.
-                if owed_here and os.path.exists(path):
-                    for k, d, _p in _public_rows(blob.read_table(
-                            path, columns=["series_id", "obs_date", "period", "value"]), owed_here):
-                        public_last[k] = max(d, public_last.get(k, d))
-                    rowless |= owed_here - public_last.keys()
+                if owed_here:
+                    cannot[sv] = _why_not_from_store(path)
+                    if not cannot[sv]:
+                        for k, d, _p in _public_rows(blob.read_table(
+                                path, columns=["series_id", "obs_date", "period", "value"]), owed_here):
+                            public_last[k] = max(d, public_last.get(k, d))
+                        rowless |= owed_here - public_last.keys()
                 (tally.revised_unit if owed_here & public_last.keys() else tally.empty_unit)(sv)
                 continue
 
@@ -760,6 +777,7 @@ def update(unit, since) -> Result:
                 else:
                     # Genuinely empty file body (rare) — honest no-data sub-unit.
                     tally.empty_unit(f"{sv}: empty file body")
+                    cannot[sv] = "BLS served an empty file"
                 # Do NOT advance vintage on structural; advance on a real empty body
                 # so we don't re-parse the same empty file forever.
                 if n_body == 0 and vintage is not None:
@@ -798,6 +816,11 @@ def update(unit, since) -> Result:
                 new_public = _public_rows(tbl, here)
                 stored_public = _public_rows(blob.read_table(
                     path, columns=["series_id", "obs_date", "period", "value"]), here)
+                # A row of it is here: it is not "without data" any more. Said BEFORE the save that must succeed, so the
+                # disk knows it too when another survey stops this pass and nobody reaches the end.
+                for k in {k for k, _d, _p in (*stored_public, *new_public)}:
+                    rowless.discard(k)
+                    mark.unread.pop(k, None)
                 if not mark.save(MERGING):
                     tally.transient_unit(f"{sv}: the owed mark could not be stored - not merged")
                     continue
@@ -891,25 +914,48 @@ def update(unit, since) -> Result:
           + f"; {len(owed) - len(res.changed_keys)} stay owed; {unnamed:,} other series read have no catalogue row, "
           f"so no CSV", flush=True)
     # WHAT COULD NOT BE PAID STAYS OWED, apart from what this Result carries: otherwise one survey that is down makes
-    # every later pass derive all the others again. It is said on every pass until it is paid: "partial" is an
-    # ATTENTION status, and the note is the unit's last error.
+    # every later pass derive all the others again. Two kinds, two signals:
+    #   * the data is there or may be there, but this pass could not make the CSV: the pass is "partial";
+    #   * a catalogued series WITHOUT DATA (no row in its survey, or no stored file of its survey): the pass keeps the
+    #     status that the data earned, because "partial" holds the source's one public date back and CPI would show a
+    #     new number under an old date until a person acts. health.no_data_hold_of reads the note back from the unit's
+    #     last error, holds the source at ATTENTION and gives it its own line in the gate output and in the mail.
     rest = owed - res.changed_keys.keys()
+    nodata = {k for k in rest if k in rowless or _survey_of(k) not in surveys}
+    for what, reason in sorted((_closed_debts() if rest else {}).items()):
+        left = {k for k in rest if k == what or (k in nodata and _survey_of(k) == what)}
+        if left:
+            print(f"[{SOURCE}] {what}: closed in the registry ({reason}) - {len(left):,} id(s) leave the CSV debt",
+                  flush=True)
+            rest -= left
+    nodata &= rest
     failed = dict(x.split(": ", 1) for x in tally.transient_ids)
-    why = {}
+    why, late = {}, set()
     for k in rest:
         sv = _survey_of(k)
         if k in rowless:
-            why[k] = "catalogued, but its survey holds no row of it"
+            why[k] = "its survey holds no row of it"
+        elif k in nodata:
+            why[sv] = "no stored file of this survey"
         else:
-            why[sv] = failed.get(sv) or ("no stored file" if sv not in surveys else
-                                         "nothing to download, and its stored file is not on this machine")
+            why[sv] = failed.get(sv) or cannot.get(sv) or "not read in this pass"
+            late.add(sv)
     mark.note_unread(why)
-    if rest:
-        parts = [f"{p} since {u['since'][:10]} ({u['why']})" for p, u in sorted(mark.unread.items())]
-        print(f"[{SOURCE}] ATTENTION {len(rest):,} public CSV(s) stay OWED: " + "; ".join(parts), flush=True)
+
+    def said(names):
+        parts = [f"{p} since {mark.unread[p]['since'][:10]} ({mark.unread[p]['why']})" for p in sorted(names)]
+        return "; ".join(parts[:6]) + (f"; +{len(parts) - 6} more" if len(parts) > 6 else "")
+    notes = []
+    if nodata:
+        dead = why.keys() - late
+        notes.append(f"{NO_DATA} since {min(mark.unread[p]['since'] for p in dead)} [{len(nodata):,} public series: "
+                     f"{said(dead)}]")
+    if late:
+        notes.append(f"{len(rest - nodata):,} public CSV(s) stay OWED: {said(late)}")
         res.status = "partial"
-        res.error = (f"{len(rest):,} public CSV(s) stay OWED: " + "; ".join(parts[:6])
-                     + (f"; +{len(parts) - 6} more" if len(parts) > 6 else "") + (f"; {res.error}" if res.error else ""))
+    if notes:
+        print(f"[{SOURCE}] ATTENTION " + "; ".join(notes), flush=True)
+        res.error = "; ".join([*notes, *([res.error] if res.error else [])])
     if res.changed_keys:
         mark.hand_over(res, set(res.changed_keys), rest)
     elif rest:
