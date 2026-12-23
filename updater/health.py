@@ -1627,6 +1627,11 @@ def assess(store=None) -> dict:
                            f"R2's parquets, then `tools/derive_csv_bulk.py --source {sid} --clear-owed-only "
                            f"--after-desktop-derive`; a bulk campaign cannot pay it and is refused. "
                            f"Note: {_n[:240]}; keys: {_note.split(' keys=', 1)[1][:300] if ' keys=' in _note else '?'}")
+            elif sid == "eia":
+                # Table ids over series_id files: the bulk tool writes none of them, and derive_eia_tables without
+                # --rewrite skips every CSV that exists.
+                _remedy = (f"sync the eia parquets from R2, then run `tools/derive_eia_tables.py --bucket econ-data "
+                           f"--rewrite`: it writes every CSV again and clears this row only when all were written")
             elif sid == "noaa":
                 # NCEI renamed the Canadian stations CA0 -> CAN: the bulk tool writes a renamed store
                 # key under its CATALOGUED CA0 id, never as an uncatalogued CAN object, and refuses

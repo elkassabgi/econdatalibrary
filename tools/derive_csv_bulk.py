@@ -278,7 +278,8 @@ def _unmapped_keys_unpaid(row: dict, streamed_keys) -> "list | None":
     return [k for k in keys if k not in have] if keys else ["?"]
 
 
-def _durable_clear(source: str, refuse_unmapped: bool = False, streamed_keys=None) -> bool:
+def _durable_clear(source: str, refuse_unmapped: bool = False, streamed_keys=None, booked_before=None,
+                   manual=None) -> bool:
     """Clear the full_rederive_owed row THROUGH the pull→push protocol (R529).
 
     The first cut cleared only the local state.db — and every heavy pass
@@ -302,9 +303,13 @@ def _durable_clear(source: str, refuse_unmapped: bool = False, streamed_keys=Non
     `streamed_keys` - the keys a zero-error campaign streamed (AR-458 r2 (c), AR-461 F3/F4: the record
     names keys a campaign over catalogued ids could skip, R1157). Checked AFTER the writer guards and
     the pull, on the authoritative row, so nothing here runs before _writers_quiet (the heal's rules).
+
+    booked_before (tools/derive_eia_tables.py): the PULLED row is cleared only when it was booked before this instant
+    (state.now_utc), the start of the run that wrote the CSVs. A later row owes changes that the run did not read.
+    manual: the command that repeats this clear.
     """
     import subprocess
-    manual = f"py tools/derive_csv_bulk.py --source {source} --clear-owed-only"
+    manual = manual or f"py tools/derive_csv_bulk.py --source {source} --clear-owed-only"
     lock = os.path.join(ROOT, "logs", "local_heavy.lock")
     if os.path.exists(lock):
         import time as _t
@@ -338,6 +343,13 @@ def _durable_clear(source: str, refuse_unmapped: bool = False, streamed_keys=Non
         print(f"no full_rederive_owed row for {source} in the authoritative store — "
               f"nothing to clear", flush=True)
         return True
+    if booked_before:
+        _noted = next(str(r["noted_utc"] or "") for r in st.full_rederives_owed() if r["source_id"] == source)
+        if not _noted or _noted >= booked_before:
+            print(f"NOT clearing the {source} row: it was booked at {_noted or 'an unknown time'}, and the run that wrote "
+                  f"the CSVs started at {booked_before}. The debt stands: run it again.", flush=True)
+            st.db.close()
+            return False
     if refuse_unmapped:
         _row = next((r for r in st.full_rederives_owed() if r["source_id"] == source), None)
         _unpaid = _unmapped_keys_unpaid(_row, streamed_keys)
@@ -517,6 +529,11 @@ def main() -> int:
     # an unmapped-keys row needs --after-desktop-derive (the desktop derive of the listed keys' ids) or the
     # evidence of a campaign that streamed every listed key (the stamp below).
     _clear_kw = ({"refuse_unmapped": not a.after_desktop_derive} if _exempt else {})
+
+    if a.source == "eia":
+        # Its CSVs are tables: this tool can neither write one nor know that one was written.
+        print("REFUSING: eia's CSVs are written, and its debt is cleared, by tools/derive_eia_tables.py --rewrite")
+        return 2
 
     if a.clear_owed_only:
         # --dry-run must stay dry HERE TOO (verifier's finding, the R503 class: this
