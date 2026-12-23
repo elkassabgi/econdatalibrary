@@ -24,8 +24,14 @@ count is not the given one. The lock is asked before each batch, the processes a
 written batches stay, and a new dry run gives the rest. written.tsv (the way back) and a copy of the plan are on disk
 before the first write; the rows are read again after the commit.
 
-AT T0: before the last `read-d1` of tools/selfhost/reconcile_catalogue.py. It pins the hash of the catalogue, so a repair
-between its read and its apply makes the apply refuse.
+ORDER AT S11: final series/ copy, sweep and this repair, then the last read-d1, classify, apply of
+tools/selfhost/reconcile_catalogue.py, then the origin snapshot (S12b). read-d1 stores the sha256 of the catalogue, and
+classify and apply refuse another one, so never repair between read-d1 and apply. The apply keeps the repaired dates
+(class DEFAULT, local wins). A second repair after the apply is not needed: the only rows it inserts are those of the
+sources in reconcile/c3_writers.tsv (sec_edgar), which the sweep leaves out.
+
+BEFORE EACH --apply: `plan` had 0 NOT READ, a person read each file that the plan calls unreadable, and `fresh` of the
+sweep says FRESH immediately before.
 """
 from __future__ import annotations
 
