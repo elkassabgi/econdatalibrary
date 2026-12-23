@@ -1,6 +1,7 @@
 """tools/selfhost/t0_ready.py - the check run before the CUTOVER flag is created (AR-153)."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import types
@@ -63,6 +64,19 @@ def test_the_real_lists_are_read():
     assert ok is True and why.startswith("0 file(s)"), why
 
 
+needs_ps = pytest.mark.skipif(not (shutil.which("powershell") or shutil.which("pwsh")),
+                              reason="needs PowerShell (it parses the launcher)")
+ASK = ('$cutOut = (& $py -c "from core import cutover; print(int(cutover.is_cut_over()))" 2>&1 | Out-String).Trim()\n'
+       "$cutRc = $LASTEXITCODE\n")
+STOP = "if ($cutRc -ne 0 -or ($cutOut -ne '0' -and $cutOut -ne '1')) {\n    Say 'x'\n    exit 2\n}\n"
+SET = "$selfHosted = ($cutOut -eq '1')\n"
+BACK = "if ($selfHosted) { $env:AQUEDUCT_BACKEND = 'selfhost' } else { $env:AQUEDUCT_BACKEND = 'r2' }\n"
+PULL = "if ($selfHosted) { Say 'local' } else { & $py -m updater.run --pull-state }\n"
+RUN = "& $py -m updater.run @args\n"
+GOOD = ASK + STOP + SET + BACK + PULL + RUN
+
+
+@needs_ps
 @pytest.mark.parametrize("src,ok", [
     ("$env:AQUEDUCT_BACKEND = 'selfhost'\n& $py -m updater.run @args\n", True),
     ("$env:AQUEDUCT_BACKEND = 'r2'\n& $py -m updater.run\n", False),
@@ -70,16 +84,84 @@ def test_the_real_lists_are_read():
     ("$env:AQUEDUCT_BACKEND = 'selfhost'\n& $py -m updater.run --pull-state\n", False),
     ("$env:AQUEDUCT_BACKEND = 'selfhost'\n& $py -m updater.run --push-state\n", False),
     ("# $env:AQUEDUCT_BACKEND = 'r2' (old)\n$env:AQUEDUCT_BACKEND = \"selfhost\"\n# --pull-state was here\n", True),
+    (GOOD, True),
+    (GOOD.replace("Say 'local'", "& $py -m updater.run --push-state"), False),     # a push in the T0 branch
+    (GOOD + "& $py -m updater.run --push-state\n", False),                         # outside any branch
+    (GOOD.replace("= 'selfhost' } else", "= 'r2' } else"), False),                 # r2 after T0
+    (GOOD.replace("{ $env:AQUEDUCT_BACKEND = 'selfhost' }", "{ }"), False),        # not set after T0
+    (GOOD + "$env:AQUEDUCT_BACKEND = 'r2'\n", False),                              # set back afterwards
+    (GOOD + "$env:AQUEDUCT_BACKEND = $other\n", False),                            # a value it cannot read
+    (GOOD + "Set-Item Env:AQUEDUCT_BACKEND r2\n", False),                          # another way to set it
+    (GOOD + "[Environment]::SetEnvironmentVariable('AQUEDUCT_BACKEND', 'r2')\n", False),
+    (GOOD.replace(SET, SET + "$selfHosted = $false\n"), False),                    # set twice
+    (GOOD.replace(SET, SET + "$script:selfHosted = $false\n"), False),
+    (GOOD.replace(SET, SET + "Set-Variable selfHosted $false\n"), False),
+    (GOOD.replace(SET, "$selfHosted = $true\n"), False),                           # not from core.cutover
+    (GOOD.replace(SET, "$selfHosted = ($cutOut -eq '0')\n"), False),               # the answer turned round
+    (GOOD.replace(ASK, "$cutOut = '1'\n$cutRc = 0\n"), False),
+    (GOOD.replace("cutover.is_cut_over()", "True"), False),                        # another question asked
+    (GOOD.replace(STOP, ""), False),                                               # no stop on "cannot tell"
+    (GOOD.replace("exit 2", "exit 0"), False),
+    (GOOD.replace("    exit 2\n", ""), False),
+    (ASK + SET + BACK + PULL + STOP + RUN, False),                                 # the stop comes too late
+    (GOOD.replace("if ($selfHosted) { Say 'local' }", "if ($Only) { Say 'local' }"), False),
+    (GOOD + "function Push { & $py -m updater.run --push-state }\nif ($selfHosted) { Push }\n", False),
+    (GOOD + ". (Join-Path $PSScriptRoot 'not_there.ps1')\n", False),
+    (GOOD + "if ($x) {\n", False),                                                 # does not parse
 ])
 def test_the_launcher_check(tmp_path, src, ok):
     p = tmp_path / "run.ps1"
     p.write_text(src)
-    assert T.launcher(str(p))[0] is ok
+    got, detail = T.launcher(str(p))
+    assert got is ok, detail
+    assert "the probe stopped" not in detail, detail                               # a crash is not a finding
 
 
-def test_the_real_launcher_is_not_ready_yet():
+@needs_ps
+@pytest.mark.parametrize("text,ok", [("# --push-state is not used here\n$a = 1\n", True),
+                                     ("$env:AQUEDUCT_BACKEND = 'r2'\n", False),
+                                     ("$selfHosted = $false\n", False)])
+def test_a_dot_sourced_file_may_not_touch_the_cutover_names(tmp_path, text, ok):
+    (tmp_path / "inc.ps1").write_text(text)
+    p = tmp_path / "run.ps1"
+    p.write_text(". (Join-Path $PSScriptRoot 'inc.ps1')\n" + GOOD)
+    got, detail = T.launcher(str(p))
+    assert got is ok, detail
+
+
+@needs_ps
+def test_the_real_launcher_is_self_hosted_once_the_flag_is_set():
     ok, detail = T.launcher()
-    assert not ok and "r2" in detail and "--pull-state" in detail
+    assert ok, detail
+    assert "core.cutover" in detail, "it passes BECAUSE of the cutover test, not because the r2 road is gone"
+
+
+@needs_ps
+@pytest.mark.parametrize("old,new", [
+    ("$selfHosted = ($cutOut -eq '1')", "$selfHosted = $false"),
+    ("if ($selfHosted) { $env:AQUEDUCT_BACKEND = 'selfhost' } else { $env:AQUEDUCT_BACKEND = 'r2' }",
+     "$env:AQUEDUCT_BACKEND = 'r2'"),
+    ("if ($selfHosted) {\n    # the updater wrote the local state.db itself",
+     "if ($false) {\n    # the updater wrote the local state.db itself"),
+])
+def test_the_real_launcher_fails_when_one_switch_is_broken(tmp_path, old, new):
+    src = open(T.LAUNCHER, encoding="utf-8-sig").read().replace("\r\n", "\n")
+    assert src.count(old) == 1, "precondition: the line this test breaks is there, once"
+    for inc in ("cadence_decision.ps1", "pass_priority.ps1"):
+        shutil.copy(os.path.join(os.path.dirname(T.LAUNCHER), inc), tmp_path / inc)
+    p = tmp_path / "run_local_heavy.ps1"
+    p.write_text(src, encoding="utf-8-sig")
+    assert T.launcher(str(p))[0] is True, "control: the unbroken copy passes"
+    p.write_text(src.replace(old, new), encoding="utf-8-sig")
+    assert T.launcher(str(p))[0] is False
+
+
+def test_no_powershell_is_a_failure_not_a_pass(monkeypatch):
+    def missing(cmd, **kw):
+        raise FileNotFoundError(cmd[0])
+    monkeypatch.setattr(T.subprocess, "run", missing)
+    ok, detail = T.launcher()
+    assert not ok and "cannot tell" in detail
 
 
 def _gh(states):

@@ -12,8 +12,11 @@ Each check is mechanical and names what fails:
                      through core.d1_remote (after T0 the rest would write the retired copy, or fail)
   ratchets           the four repo ratchets pass (no new catalogue opener, remote-D1 caller, raw boto3 client,
                      or cloud_client caller)
-  launcher           tools/run_local_heavy.ps1 runs the updater self-hosted: AQUEDUCT_BACKEND selfhost, no
-                     --pull-state / --push-state (the preflight would refuse every run otherwise)
+  launcher           once the flag is set, tools/run_local_heavy.ps1 runs the updater self-hosted: AQUEDUCT_BACKEND
+                     selfhost, no --pull-state / --push-state (the preflight would refuse every run otherwise).
+                     Read from the script's structure by PowerShell's own parser (launcher_probe.ps1, which runs
+                     none of it): its pre-T0 road may stay, but only in the else of `if ($selfHosted)`, and
+                     $selfHosted must come from core.cutover, once, behind the "not 0 or 1 stops the pass" test
   preflight          updater/run.py's own post-T0 preflight passes from THIS checkout, run as if cut over
   ci-writers         updater-daily, updater-heavy and sec-edgar-daily are disabled on GitHub (gh workflow list)
   ci-drained         and none of their runs is still queued, pending, waiting or in progress (gh run list):
@@ -143,17 +146,73 @@ def ratchets(root: str = ROOT) -> tuple[bool, str]:
     return r.returncode == 0, last
 
 
+LAUNCHER_PROBE = os.path.join(ROOT, "tools", "selfhost", "launcher_probe.ps1")
+CUT_ASSIGN = "Equals ($cutOut -eq '1')"
+CUT_QUESTION = "from core import cutover; print(int(cutover.is_cut_over()))"
+
+
 def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
-    src = open(path, encoding="utf-8").read()
-    code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
-    problems = []
-    backends = re.findall(r"\$env:AQUEDUCT_BACKEND\s*=\s*['\"]([^'\"]*)['\"]", code)
-    if not backends or any(b.lower() != "selfhost" for b in backends):
-        problems.append(f"AQUEDUCT_BACKEND set to {backends or 'nothing'}")
-    for flag in ("--pull-state", "--push-state"):
-        if flag in code:
-            problems.append(f"runs {flag}")
-    return not problems, "; ".join(problems) or "self-hosted"
+    """Does the launcher run self-hosted WHEN THE FLAG IS SET? Until 2026-12 this looked for the words 'r2' and
+    --pull-state anywhere in the code, so it failed on a launcher that already switches by core.cutover, before
+    AND after T0 (T0 plan item B1). It now reads the structure: what is left for the T0 case must be selfhost
+    and free of state pulls and pushes. Everything this cannot understand is a FAIL, never a pass."""
+    for shell in ("powershell", "pwsh"):
+        try:
+            r = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                                LAUNCHER_PROBE, "-Path", os.path.abspath(path)],
+                               capture_output=True, text=True, timeout=120)
+            break
+        except FileNotFoundError:
+            continue
+    else:
+        return False, "cannot tell: no PowerShell on this machine to parse the launcher with"
+    rows = [l.split("|") for l in r.stdout.splitlines() if l.strip()]
+    if r.returncode != 0 or not rows or rows[-1] != ["DONE"]:
+        return False, f"cannot tell: the probe stopped (exit {r.returncode}): {r.stderr.strip()[-200:]}"
+    if rows[0] != ["PARSE_ERRORS", "0"]:
+        return False, f"cannot tell: the launcher does not parse ({'|'.join(rows[0])})"
+
+    def of(kind):
+        return [x[1:] for x in rows if x[0] == kind]
+
+    problems = [f"line {x[0]}: not understood: {'|'.join(x[1:])[:80]}" for x in of("OTHER")]
+    gated = False
+    for branch, line, value in ((b[0], b[1], "|".join(b[2:])) for b in of("BACKEND")):
+        gated |= branch != "ANY"
+        if branch != "CLOUD" and value.lower() != "selfhost":
+            problems.append(f"line {line}: AQUEDUCT_BACKEND set to {value!r} after T0")
+    if not any(b[0] != "CLOUD" and "|".join(b[2:]).lower() == "selfhost" for b in of("BACKEND")):
+        problems.append("AQUEDUCT_BACKEND is never set to 'selfhost' for the T0 case")
+    for branch, line, flag in of("FLAG"):
+        gated |= branch != "ANY"
+        if branch != "CLOUD":
+            problems.append(f"line {line}: runs {flag} after T0")
+    if gated:                               # the pass rests on $selfHosted, so $selfHosted must be the one rule
+        def assigned(name):
+            return [(int(x[1]), "|".join(x[2:])) for x in of("ASSIGN") if x[0] == name]
+        cut, out, rc = assigned("selfHosted"), assigned("cutOut"), assigned("cutRc")
+        stops = [int(x[0]) for x in of("STOP") if x[1] == "True"]
+        first = min(int(x[1]) for x in of("BACKEND") + of("FLAG"))
+        if [c[1] for c in cut] != [CUT_ASSIGN]:
+            problems.append(f"$selfHosted is not set exactly once from the cutover answer: {cut}")
+        elif len(out) != 1 or CUT_QUESTION not in out[0][1] or [x[1] for x in rc] != ["Equals $LASTEXITCODE"]:
+            problems.append("the cutover answer does not come, once, from core.cutover.is_cut_over()")
+        elif len(stops) != 1 or not out[0][0] < rc[0][0] < stops[0] < cut[0][0] < first:
+            problems.append("an answer that is not 0 or 1 does not stop the pass before the answer is used")
+    for line, text in ((x[0], "|".join(x[1:])) for x in of("INCLUDE")):
+        # a dot-sourced file runs in this script's scope: it may not touch any of these names
+        m = re.fullmatch(r"\. \(Join-Path \$PSScriptRoot '([\w.]+)'\)", text)
+        try:
+            inc = open(os.path.join(os.path.dirname(os.path.abspath(path)), m.group(1)), encoding="utf-8-sig").read()
+        except (AttributeError, OSError):
+            problems.append(f"line {line}: cannot read the dot-sourced file: {text[:80]}")
+            continue
+        code = "\n".join(l for l in inc.splitlines() if not l.lstrip().startswith("#"))
+        hit = re.search(r"AQUEDUCT_BACKEND|--pu(?:ll|sh)-state|selfHosted|cutOut|cutRc", code, re.I)
+        if hit:
+            problems.append(f"line {line}: the dot-sourced {m.group(1)} mentions {hit.group(0)}")
+    return not problems, "; ".join(problems) or (
+        "self-hosted once the flag is set (by core.cutover)" if gated else "self-hosted")
 
 
 def preflight() -> tuple[bool, str]:
