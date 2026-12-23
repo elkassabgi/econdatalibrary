@@ -122,6 +122,68 @@ def fetch_resource_all_rows(rid: str, total: int) -> list[dict]:
     return rows
 
 
+# THE PUBLIC ID IS <package>:<indicator>:<country>, SO IT CAN HOLD ONE VALUE PER DATE: THE NATIONAL TOTAL.
+# The files of this package also hold the same indicator for each sex, area, age group, income quintile and so on,
+# one row each. rows_to_long dropped those columns, so one id got the total and all its parts, up to 90 different
+# values on one date, and nobody could tell them apart (R669, R801: 11,339 series). Each part row names itself in
+# these columns; the total has "Total" in all of them. Asked of the publisher on 2026-12-23 for its main dataset
+# (ba412771, the 12,633 catalogued series it holds): 202,783 of 205,981 series-dates have exactly one total value.
+# Another package is added here only after the same question was asked for it.
+TOTAL_ROW_PACKAGES = frozenset({"social-indicators-of-latin-america-and-the-caribbean"})
+BREAKDOWNS = ("area", "quintile", "sex", "education_level", "age", "ethnicity", "language", "disability",
+              "migration", "management", "funding")
+# The package also has one file with the totals of ALL its indicators ("... - Totals"), older than the files of the
+# single indicators: it was read 2026-08-05, they 2026-09-04 to 09-07, and in a sample of 12,782 shared
+# series-dates 293 values differ. Both files give the same public id, so a date would get two values. The file of
+# the indicator wins; from the totals file only the indicators with no file of their own are taken (2026-12-23).
+TOTALS_FILE = "adaf2867-d1c4-4850-96fd-dad6d5950704"
+TOTALS_FILE_ONLY = frozenset({
+    "inglaboral_ppp2017_formales", "inglaboral_ppp2017_informales", "ingreso_mens_prom_ppp2017",
+    "ingreso_mens_prom_pri_ppp2017", "middle_lp2017", "niv_edu_25_0", "niv_edu_25_1", "niv_edu_25_2", "niv_edu_25_3",
+    "niv_edu_25_4", "niv_edu_25_5", "niv_edu_25_6", "niv_edu_25_7", "niv_edu_25_8", "pobr_laboral_lp2017",
+    "pobreza31_lp2017", "pobreza_lp2017", "pobreza_under5_lp2017", "razonesnoasis_acceso_12_17",
+    "razonesnoasis_acceso_18_24", "razonesnoasis_cuidados_12_17", "razonesnoasis_cuidados_18_24",
+    "razonesnoasis_econ_12_17", "razonesnoasis_econ_18_24", "razonesnoasis_interes_12_17",
+    "razonesnoasis_interes_18_24", "razonesnoasis_otros_12_17", "razonesnoasis_otros_18_24", "rich_lp2017",
+    "sanambiente_ch", "tasa_aban_12_17", "tasa_asis", "tasa_asis_pub", "tasa_bruta_asis_seco_alta",
+    "tasa_bruta_asis_seco_baja", "tasa_industria", "tasa_neta_asis_seco_alta", "tasa_neta_asis_seco_baja",
+    "tasa_sobre_edad_secalta", "tasa_sobre_edad_secbaja", "tasa_sobre_edad_secundaria", "tasa_solamente_estudia",
+    "tasa_terminacion_c_secund_baja", "tasa_terminacion_eo_primar", "tasa_terminacion_eo_secalta",
+    "tasa_terminacion_eo_secbaja", "vulnerable_lp2017",
+})
+SAME_VALUE = 1e-6        # relative: 0.0042993 and 0.0042993000149726 are one value, printed twice
+
+
+def national_totals(rows: list[dict], fields: list[dict], only=None) -> tuple[list[dict], list[tuple]]:
+    """(the rows to keep, the refused (indicator, country, year, reason)) of one file of TOTAL_ROW_PACKAGES.
+
+    Kept: the one national row with "Total" (or nothing) in every breakdown column. NEVER A CHOICE: a date with
+    two different totals, or with parts and no total, is refused and named, and gets no value. `only`: the indicators
+    to read (None = all)."""
+    dims = [f["id"] for f in fields if f["id"] in BREAKDOWNS]
+    if not dims:
+        return rows, []
+    seen: dict[tuple, list] = {}
+    for r in rows:
+        if only is not None and r.get("indicator") not in only:
+            continue
+        if r.get("value") in (None, "", "N/A", "NA"):
+            continue
+        at = seen.setdefault((str(r.get("indicator") or ""), str(r.get("isoalpha3") or ""), r.get("year")), [])
+        if (r.get("idgeo") or "country") == "country" and all((r.get(d) or "Total") == "Total" for d in dims):
+            at.append(r)
+    keep, refused = [], []
+    for at, totals in seen.items():
+        vals = [float(r["value"]) for r in totals]
+        if not vals:
+            refused.append((*at, "no national total"))
+        elif max(vals) - min(vals) > SAME_VALUE * max(abs(v) for v in vals):
+            refused.append((*at, "different totals"))
+        else:
+            keep.append(totals[-1])
+    return keep, refused
+
+
 def rows_to_long(rows: list[dict], pkg_slug: str, res_name: str,
                  fields: list[dict]) -> tuple[list, list, list]:
     """Convert raw CKAN rows to long format (series_key, obs_date, value) lists."""
@@ -233,6 +295,9 @@ def ingest_package(pkg: dict) -> int:
         if not rows:
             continue
 
+        if slug in TOTAL_ROW_PACKAGES:
+            rows, refused = national_totals(rows, fields, TOTALS_FILE_ONLY if rid == TOTALS_FILE else None)
+            log(f"      national totals: {len(rows):,} kept, {len(refused):,} series-date(s) refused")
         keys, dates, vals = rows_to_long(rows, slug, rname, fields)
         if not vals:
             log(f"      -> 0 convertible obs (no date+value pattern)")
