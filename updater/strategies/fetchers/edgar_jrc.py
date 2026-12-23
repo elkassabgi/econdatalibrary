@@ -32,7 +32,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import DefinitiveError
 from ..base import Result
-from ._common import Tally, finalize
+from ._common import HeldKeys, Tally, finalize
 from ._vintage import UA
 
 SOURCE = "edgar_jrc"
@@ -83,8 +83,8 @@ def current_vintage(unit) -> str | None:
 
 def _fetch(url: str):
     """Return (bytes, kind) where kind in {'ok','transient','missing'}.
-    'missing' = a clean 4xx (treated as fatal-skip per file by the source); a
-    short/empty 200 body counts as transient (incomplete download)."""
+    'missing' = a 403 or a 404; a short/empty 200 body counts as transient
+    (incomplete download)."""
     try:
         r = requests.get(url, headers=UA, timeout=300, allow_redirects=True)
     except (requests.Timeout, requests.ConnectionError):
@@ -212,15 +212,16 @@ def update(unit, since) -> Result:
     path = os.path.join(out_dir, "edgar_jrc.parquet")
     before = blob.row_count(path)
     tally = Tally()
+    held = HeldKeys(path, 2)
 
     all_keys, all_dates, all_vals = [], [], []
     for gas, filename, base_url in DATASETS:
         data, kind = _fetch(base_url + filename)
         if kind == "transient":
-            tally.transient_unit()
+            tally.transient_unit(f"{gas}: fetch failed")
             continue
         if kind == "missing":
-            tally.empty_unit()       # clean 4xx — source treats as fatal-skip per file
+            tally.missing_unit(SOURCE, gas, f"HTTP 403 or 404 at {base_url + filename}", held=f"EDGAR:{gas}" in held)
             continue
         k, d, v = _parse_zip(data, gas)
         if not v:

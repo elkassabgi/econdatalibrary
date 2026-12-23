@@ -113,3 +113,16 @@ def test_held_keys_reads_the_first_parts_of_the_stored_keys(tmp_path):
 
 
 # ---- one planted fault for each source --------------------------------------------------------------------------------
+
+
+def test_edgar_jrc(here, monkeypatch):
+    from updater.strategies.fetchers import edgar_jrc as m
+    d = here(m)
+    _store(d / "edgar_jrc.parquet", ["EDGAR:G1:USA", "EDGAR:G2:USA"])
+    monkeypatch.setattr(m, "DATASETS", [(g, f"{g}.zip", "http://x/") for g in ("G1", "G2", "G3")])
+    monkeypatch.setattr(m, "_parse_zip", lambda data, gas: ([f"EDGAR:{gas}:USA"], [dt.date(2024, 12, 31)], [2.0]))
+    monkeypatch.setattr(m.requests, "get", lambda url, **k: _answer(200, b"x" * 2000) if "G2" in url else _answer(404))
+    res = m.update(UNIT, None)
+    assert res.status == "partial" and "G1: HTTP 403 or 404 at http://x/G1.zip" in res.error
+    assert "G3" not in res.error, "nothing of G3 is stored"
+    assert pq.read_metadata(d / "edgar_jrc.parquet").num_rows == 3, "G2 is merged, and the row of G1 stays"
