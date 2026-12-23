@@ -755,9 +755,32 @@ def titles_of(source: str, folder: str) -> dict:
     return g.titles_of(source, folder)
 
 
-def catalogue_step(source: str, dates: str, owed: str | None, not_these: set) -> list:
-    """List every published table that has no catalogue row, and refresh the dates. Returns the new ids. The ids of all
-    changed rows are added to `owed` (None after T0: the local catalogue is then the public one). `not_these`: tables that a
+def one_catalogue(data: str) -> None:
+    """Refuse a round whose catalogue step would write another catalogue than the ids are read from, or list the tables of
+    another folder. $ECONDL_CATALOG moves only the reading; the writers have one path (core/catalog_path)."""
+    from core import catalog_path                                     # noqa: PLC0415
+    from core.derive_csv import _catalog_path                         # noqa: PLC0415
+    from tools import catalog_table_grain as g                        # noqa: PLC0415
+    for what, x, y in (("catalogue", _catalog_path(), catalog_path.catalog_path()), ("store", data, g.STORE)):
+        if os.path.normcase(os.path.realpath(x)) != os.path.normcase(os.path.realpath(y)):
+            raise SystemExit(f"REFUSING --round: this run reads the {what} {x}, and its catalogue step uses {y}")
+
+
+def fault(e: BaseException) -> str:
+    """The class and the place of a fault, and the text of our own refusals and of the file and SQLite errors. The text of
+    any other error can carry a URL or a header, so it is not shown."""
+    tb = e.__traceback__
+    while tb and tb.tb_next:
+        tb = tb.tb_next
+    at = f" at {os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}" if tb else ""
+    ours = isinstance(e, (Failed, FileNotFoundError, cutover.CutoverRefused, SystemExit)) or type(e).__module__ == "sqlite3"
+    return f"{type(e).__name__}{at}" + (f": {str(e)[:300]}" if ours else "")
+
+
+def catalogue_step(source: str, dates: str, owed: str | None, not_these: set, new: list) -> None:
+    """List every published table that has no catalogue row, and refresh the dates. The new ids are added to `new`, and the
+    ids of all changed rows to `owed` (None after T0: the local catalogue is then the public one), also when the step fails
+    half way: tools/selfhost/reconcile/writers.tsv names `owed` as the record of this tool's rows. `not_these`: tables that a
     person took out or forbade; a file of them can still be served, and the listing would bring them back."""
     from core import catalog_path                                     # noqa: PLC0415
     from core.derive_csv import _catalog_ids                          # noqa: PLC0415
@@ -769,16 +792,17 @@ def catalogue_step(source: str, dates: str, owed: str | None, not_these: set) ->
     skip = dates + ".not_listed"
     with open(skip, "w", encoding="utf-8", newline="\n") as fh:
         fh.writelines(t + "\n" for t in sorted(not_these))
-    with catalog_path.write_session():
-        if g.main([source, "--apply", "--exclude-from", skip]) or g.main([source, "--dates-from", dates, "--apply"]):
-            raise Failed("the catalogue step refused")
-    new = sorted({sid for sid, _s in _catalog_ids(None, [source])} - before)
-    if owed:
-        ids = set(new) | read_ids(changed) | read_ids(owed)
-        with open(owed + ".tmp", "w", encoding="utf-8", newline="\n") as fh:
-            fh.writelines(s + "\n" for s in sorted(ids))
-        os.replace(owed + ".tmp", owed)
-    return new
+    try:
+        with catalog_path.write_session():
+            if g.main([source, "--apply", "--exclude-from", skip]) or g.main([source, "--dates-from", dates, "--apply"]):
+                raise Failed("the catalogue step refused")
+    finally:
+        new += sorted({sid for sid, _s in _catalog_ids(None, [source])} - before)
+        if owed:
+            ids = set(new) | read_ids(changed) | read_ids(owed)
+            with open(owed + ".tmp", "w", encoding="utf-8", newline="\n") as fh:
+                fh.writelines(s + "\n" for s in sorted(ids))
+            os.replace(owed + ".tmp", owed)
 
 
 def read_ids(path: str | None) -> set:
@@ -968,6 +992,8 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             print(f"{a.source}: nothing to do: " + (f"switched off: {off}" if off else
                   f"no crawl round ended since the last publish round (crawl {crawled}, done {status.get('round_done')})"))
             return 0
+        if a.apply:
+            one_catalogue(a.data)                                     # before the first upload
         status["running_since"] = status["measured_utc"]              # end_round empties it
         write_json(status_path, status)
         own = os.path.join(work, "reasons.json")
@@ -983,7 +1009,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
     from updater import blob                                          # noqa: PLC0415
     if store is None:
         store = blob.csv_store() if (a.apply or cut) else blob.R2Blob(write=False)
-    stamp = now_utc().strftime("%Y%m%dT%H%M%SZ")
+    stamp = now_utc().strftime("%Y%m%dT%H%M%S%fZ")                    # microseconds: two runs never share a backup name
     pub = Publisher(a, store, folder, work, load_reasons(a.reasons, a.source), stamp, cut)
     if a.rollback:
         return pub.rollback(a.rollback)
@@ -1130,10 +1156,12 @@ def end_round(pub, a, status: dict, status_path: str, crawled: str, result: dict
     if a.apply:
         proved = settled(past)
         try:
-            if sent or any(t in proved for t in unlisted):
-                listed_now = catalogue_step(a.source, dates, owed, not_these)
+            # a step that failed last time is done again, also when nothing new was sent since
+            if sent or status.get("steps_failed") or any(t in proved for t in unlisted):
+                catalogue_step(a.source, dates, owed, not_these, listed_now)
         except (Exception, SystemExit) as e:                          # noqa: BLE001
-            steps.append(f"catalogue: {type(e).__name__}")
+            steps.append(f"catalogue: {fault(e)}")
+            print(f"  the catalogue step FAILED: {fault(e)}")
     try:
         held = pub.store.list_meta(f"_backup/publish_{a.source}/")
         backups = {"objects": len(held), "bytes": sum(o["size"] for o in held.values())}

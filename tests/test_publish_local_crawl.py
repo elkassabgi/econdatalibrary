@@ -701,6 +701,7 @@ def test_rollback_restores_both_and_leaves_a_later_write_alone(w):
 @pytest.fixture
 def rnd(w, tmp_path, monkeypatch):
     """w with a finished crawl round, the ENABLED file, titles and a catalogue that the real catalogue step can write."""
+    from core import catalog_path
     from tools import catalog_table_grain as g
 
     def crawl_ended(utc, **titles):
@@ -731,6 +732,8 @@ def rnd(w, tmp_path, monkeypatch):
     w.status = lambda: json.loads((w.work / "cbs_nl" / "status.json").read_text())
     w.round = lambda *a: w.run("--round", "--apply", *a)
     (w.work / "ENABLED").write_text("")
+    # the writers do not follow $ECONDL_CATALOG: they open core/catalog_path's own path, which conftest makes an absent file
+    monkeypatch.setattr(catalog_path, "CHECKOUT_PATH", str(tmp_path / "catalog.db"))
     monkeypatch.setattr(g, "STORE", str(w.data))
     monkeypatch.setattr(g, "_served_tables", lambda s: {
         k[len("series/cbs_nl%3A"):-4] for k in w.store.o if k.startswith("series/cbs_nl%3A")})
@@ -776,12 +779,76 @@ def test_tables_without_any_served_file_go_first(rnd):
     assert rnd.last("B")["state"] == "PUBLISHED" and "round_done" not in rnd.status()
 
 
-def test_a_round_is_done_once_and_a_failure_is_tried_again(rnd):
+def test_a_round_is_refused_when_it_reads_one_catalogue_and_would_write_another(rnd, monkeypatch, tmp_path):
+    """Else the files are sent, the rows go into another catalogue (or nowhere), and no id is recorded."""
+    from core import catalog_path
+    from tools import catalog_table_grain as g
     rnd.catalogue("T")
     rnd.local("T", MORE), rnd.served("T", BASE)
     rnd.crawl_ended("2026-12-23T10:00:00+00:00")
-    rnd.store.fail[rnd.pk("T")] = "before"
+    for obj, name, what in ((catalog_path, "CHECKOUT_PATH", "catalogue"), (g, "STORE", "store")):
+        with monkeypatch.context() as mp:
+            mp.setattr(obj, name, str(tmp_path / "other"))
+            with pytest.raises(SystemExit, match=f"reads the {what}"):
+                rnd.round()
+    assert rnd.store.log == []
+    assert rnd.round() == 0 and rnd.store.log
+
+
+def test_a_catalogue_step_that_fails_half_way_is_said_recorded_and_done_again(rnd, monkeypatch, capsys):
+    from tools import catalog_table_grain as g
+    rnd.catalogue("T")
+    rnd.local("T", MORE), rnd.served("T", BASE), rnd.local("NEW1", MORE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00", NEW1="A title")
+    real, owed = g.refresh_dates, rnd.work / "cbs_nl" / "catalogue_owed.txt"
+
+    def planted(*_a):
+        raise ValueError("https://a.host/?key=hidden")
+    monkeypatch.setattr(g, "refresh_dates", planted)
+    assert rnd.round() == 1
+    s, said = rnd.status(), capsys.readouterr().out
+    assert s["steps_failed"][0].startswith("catalogue: ValueError at test_publish_local_crawl.py:") and "round_done" not in s
+    assert "the catalogue step FAILED: ValueError at " in said and "hidden" not in said + json.dumps(s)
+    assert owed.read_text().split() == ["cbs_nl:NEW1"] == s["not_in_search"], "the row was written, so it is recorded"
+    assert rnd.rows()["cbs_nl:T"][1:] == (None, None)
+    monkeypatch.setattr(g, "refresh_dates", real)
+    n = len(rnd.store.log)
+    assert rnd.round() == 0 and len(rnd.store.log) == n, "nothing is sent again"
+    assert rnd.rows()["cbs_nl:T"][1:] == ("2020-01-01", "2021-01-01") and rnd.status()["steps_failed"] == []
+    assert owed.read_text().split() == ["cbs_nl:NEW1", "cbs_nl:T"] and rnd.status()["not_in_search"] == ["cbs_nl:NEW1"]
+
+
+def test_the_writer_map_describes_the_record_of_this_tool():
+    """C7 of the catalogue reconcile reads catalogue_owed.txt as one id per line."""
+    from tools.selfhost import reconcile_catalogue as rc
+    rows = {r["writer"]: r for r in rc.read_tsv(os.path.join(rc.LISTS_DIR, "writers.tsv"), ("writer", "parser", "grain", "evidence"))}
+    r = rows["tools/publish_local_crawl.py"]
+    assert (r["parser"], r["grain"]) == ("ids_file", "ids") and "catalogue_owed.txt" in r["receipt_pattern"]
+
+
+def test_two_runs_in_one_second_have_two_backups(w, monkeypatch):
+    t0 = dt.datetime(2026, 12, 23, 23, 14, 31, tzinfo=dt.timezone.utc)
+    ticks = iter(range(100_000))
+    monkeypatch.setattr(p, "now_utc", lambda: t0 + dt.timedelta(microseconds=next(ticks)))
+    w.catalogue("T"), w.served("T", BASE)
+    for rows in (MORE, MORE + [("d", D(2022, 1, 1), 1.0)]):
+        w.local("T", rows)
+        assert w.run("--apply") == 0
+    saved = {r["backup"][w.pk("T")] for r in p.read_receipts(str(w.work / "cbs_nl" / "receipts.jsonl")) if r["state"] == "PUBLISHED"}
+    assert len(saved) == 2 and all(k in w.store.o for k in saved)
+
+
+def test_a_round_is_done_once_and_a_failure_is_tried_again(rnd, monkeypatch):
+    rnd.catalogue("T")
+    rnd.local("T", MORE), rnd.served("T", BASE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00")
+    real = rnd.store.put_file_if
+
+    def down(*_a, **_k):                                              # not once: put() tries four times
+        raise ConnectionError("x")
+    monkeypatch.setattr(rnd.store, "put_file_if", down)
     assert rnd.round() == 1 and "round_done" not in rnd.status() and rnd.status()["half_done"] == ["T"]
+    monkeypatch.setattr(rnd.store, "put_file_if", real)
     assert rnd.round() == 0 and rnd.last("T")["state"] == "PUBLISHED" and rnd.status()["half_done"] == []
     rnd.local("T", MORE + [("d", D(2022, 1, 1), 1.0)])
     n = len(rnd.store.log)

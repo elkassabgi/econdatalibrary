@@ -55,6 +55,7 @@ tools/flowgrain_insee_melodi.py	none	none		no receipt found in its code
 tools/flowgrain_ons_uk.py	none	none		no receipt found in its code
 tools/make_servable.py	none	none		no receipt found in its code
 tools/prune_series_cursors.py	none	none		no receipt found in its code
+tools/publish_local_crawl.py	ids_file	ids	F:/work/publish_local_crawl/<source>/catalogue_owed.txt (cbs_nl, gus_dbw; copy it before anybody empties it)	catalogue_step: only --round --apply writes catalogue rows, and only through tools/catalog_table_grain.main - INSERT of a new table into series and series_fts, UPDATE of start_date and end_date (--dates-from). The file adds up the ids of all these rows since it was last emptied, also after a step that failed half way; a run that was KILLED inside the step can miss its ids: take the tables of receipts.jsonl (state PUBLISHED) in the same folder. After T0 no file is written (the local catalogue is then the public one)
 tools/refresh_flowgrain_dates.py	none	source	logs/refresh_flowgrain_dates_<source>_<UTC>.json	refresh_flowgrain_dates.py:321-330 (names its source; source grain)
 tools/refresh_sec_edgar.py	none	none		no receipt found in its code
 tools/rekey_fao_series.py	none	none		no receipt found in its code
