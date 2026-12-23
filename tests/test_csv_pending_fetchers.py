@@ -16,7 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 
-from updater import config, derive, orchestrate  # noqa: E402
+from updater import config, derive, health, orchestrate  # noqa: E402
 from updater.errors import DefinitiveError  # noqa: E402
 from updater.state import StateStore  # noqa: E402
 from updater.strategies.fetchers import _csv_pending  # noqa: E402
@@ -201,6 +201,22 @@ def test_eia_the_series_are_matched_with_the_catalogue_before_the_cut(eia, monke
     assert sorted(res.series_cursors) == ["A.x", "A.x.D", "B.t"] and res.changed_keys == res.series_cursors
     assert not res.cursor_cap_hit and "2 changed series have no catalogue id" in res.error
     assert eia.run() == ("ok", [], ["eia:A.x", "eia:A.x.D", "eia:B.t"]) and eia.debts() == []
+
+
+def test_eia_a_deferral_with_series_outside_the_catalogue_is_still_a_clean_deferral(eia, monkeypatch):
+    """health reads such a pass as ROTATING only when every other segment of its note is a known non-failure."""
+    class OnePart:
+        def __init__(self, **_k):
+            self.asked = 0
+
+        def spent(self):
+            self.asked += 1
+            return self.asked > 1
+    monkeypatch.setattr(eia.mod, "Deadline", OnePart)
+    eia.ids = ["A.x"]
+    res = eia.mod.update(None, None)
+    assert res.status == "partial" and "1 changed series have no catalogue id" in res.error
+    assert health._is_clean_deferral_note(res.error), res.error
 
 
 def test_eia_a_dataset_without_a_catalogue_id_is_no_debt(eia):

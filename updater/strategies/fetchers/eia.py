@@ -248,6 +248,6 @@ def update(unit, since) -> Result:
     if pending.parts and not cut:
         res.changed_keys = ids                               # complete; {} = no CSV reads any of these series
     notes = [res.error, cut and f"CSV list not complete: {cut}",
-             unserved and f"{unserved:,} changed series have no catalogue id"]
+             unserved and f"csv coverage note: {unserved:,} changed series have no catalogue id"]   # base.NON_FAILURE_NOTES
     res.error = "; ".join(x for x in notes if x) or None
     return res
