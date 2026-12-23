@@ -118,6 +118,50 @@ def test_a_second_process_is_refused_not_queued(paths):
         pass
 
 
+def test_the_waiting_lock_waits_for_the_holder_and_leaves_no_marker(paths, capsys):
+    """T0 plan B36, review round 4, M1: the pass waits for the holder, asks for the lock with a marker, and gives up in
+    bounded time; a refusal that is not "another process holds" is never waited for."""
+    lock = str(paths / "live" / "state" / "writer.lock")
+    want = lock + ".want"
+    mine = (lock, cutover.FLAG_PATH, cp.BUILD_PATH, cp.CHECKOUT_PATH)
+    p = subprocess.Popen([sys.executable, "-B", "-c", HOLDER, ROOT, *mine], stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "|".join(mine) and p.stdout.readline().strip() == "held"
+        t0 = time.monotonic()
+        with pytest.raises(cutover.CutoverRefused, match="another process"):
+            with cp.waiting_writer_lock(max_wait_s=1.0, step_s=0.2):
+                pytest.fail("held by another process")
+        assert 0.9 < time.monotonic() - t0 < 10 and not os.path.exists(want)
+        seen = []
+
+        def nap(s, real=time.sleep):
+            seen.append(os.path.exists(want))
+            p.kill()
+            p.wait()
+            real(0.2)
+        cp.time.sleep, old = nap, cp.time.sleep
+        try:
+            with cp.waiting_writer_lock(max_wait_s=30, step_s=0.2):
+                assert cp._held is not None and not os.path.exists(want)
+        finally:
+            cp.time.sleep = old
+        assert seen and all(seen), "the marker is there while it waits"
+    finally:
+        p.kill()
+        p.wait()
+    assert cp._held is None and "taken after the wait" in capsys.readouterr().out
+    with pytest.raises(ZeroDivisionError):                # an error inside is raised, and the lock is let go
+        with cp.waiting_writer_lock():
+            1 / 0
+    assert cp._held is None
+    with cp.writer_lock():
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="already held"):
+            with cp.waiting_writer_lock(max_wait_s=30):
+                pass
+        assert time.monotonic() - t0 < 5
+
+
 TORN = r"""
 import sqlite3, sys, time
 c = sqlite3.connect(sys.argv[1], isolation_level=None)

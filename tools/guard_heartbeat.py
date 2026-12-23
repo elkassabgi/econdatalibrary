@@ -39,6 +39,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import shlex
 import socket
 import sys
@@ -422,6 +423,102 @@ def _sec_edgar_problem(rec, now) -> "str | None":
     return None
 
 
+# THE DESKTOP PASS AFTER T0 (tools/run_local_heavy.ps1; T0 plan B36, review round 4, M2). It is then the only updater of
+# most sources, and its log lines are read by nobody. Read from the files it writes itself; the lock is only read.
+DESKTOP_PASS_FILES = {k: os.path.join(ROOT, "logs", "local_heavy." + v)
+                      for k, v in (("ok", "last_success"), ("empty", "last_empty"), ("lock", "lock"), ("step", "step"))}
+DESKTOP_PASS_OK_MAX_H = 30.0       # the 20 h floor, the 4 h backup window, and room for one late tick or retry
+DESKTOP_PASS_STEP_MAX_H = 8.0      # Test-LockWedged's own limit (tools/cadence_decision.ps1)
+DESKTOP_PASS_EMPTY_MAX = 2         # empty passes in a row that make it a fault
+
+
+def _pass_file(name: str) -> "list | None":
+    """The lines of one of the pass's files, None when it is not there. Any other failure is raised."""
+    try:
+        with open(DESKTOP_PASS_FILES[name], encoding="utf-8-sig") as fh:
+            return [ln.strip() for ln in fh.read().splitlines()]
+    except FileNotFoundError:
+        return None
+
+
+def _utc_or_none(v):
+    """An ISO time as UTC. PowerShell's 'o' form has 7 decimals; a Python before 3.11 reads at most 6."""
+    try:
+        d = dt.datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", str(v).strip()).replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _desktop_pass_beat(now=None) -> dict:
+    """{last_ok_utc, hours_since_ok, empty_passes, running, lock_utc, step_utc}. running is None when the lock cannot be
+    judged. {"unreadable": ...} when a file is there and cannot be read."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    try:
+        ok = _utc_or_none((_pass_file("ok") or [None])[0])
+        empty = _pass_file("empty")
+        count = 0
+        if empty is not None:
+            count = int(empty[1]) if len(empty) > 1 and empty[1].isdigit() else 1
+        out = {"last_ok_utc": ok.isoformat() if ok else None,
+               "hours_since_ok": round((now - ok).total_seconds() / 3600, 1) if ok else None,
+               "empty_passes": count, "running": False, "lock_utc": None, "step_utc": None}
+        lock = _pass_file("lock")
+        if lock is None:
+            return out
+        try:
+            taken = dt.datetime.fromtimestamp(os.path.getmtime(DESKTOP_PASS_FILES["lock"]), dt.timezone.utc)
+            pid, ticks = lock[0].split(",")[:2]
+            from updater import writer_lock                  # noqa: PLC0415
+            st = writer_lock._start_time(int(pid))
+            # .NET ticks: 100 ns since 0001-01-01 UTC; 62,135,596,800 s from there to the Unix epoch
+            live = st is not None and abs((st + 62_135_596_800) * 10_000_000 - int(ticks)) <= 2 * 10_000_000
+        except FileNotFoundError:
+            return out                                       # released between the two reads
+        except Exception:                                    # noqa: BLE001 - cannot tell
+            out["running"] = None
+            return out
+        if live:
+            out.update(running=True, lock_utc=taken.isoformat())
+            step = (_pass_file("step") or [""])[0].split(",")
+            if len(step) == 3 and step[0] == pid and step[1] == ticks:
+                at = _utc_or_none(step[2])
+                out["step_utc"] = at.isoformat() if at else None
+        return out
+    except Exception as e:                                   # noqa: BLE001
+        return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
+
+
+def _desktop_pass_problem(rec, now) -> "str | None":
+    """Why the desktop pass is NOT healthy, or None. Nothing to judge before T0: updater-daily's health gate reads the
+    route then (updater/health.py route_silence)."""
+    from core import cutover                                 # noqa: PLC0415
+    if not cutover.is_cut_over():
+        return None
+    if not isinstance(rec, dict) or "unreadable" in rec:
+        return f"the pass's own files cannot be read ({(rec or {}).get('unreadable') if isinstance(rec, dict) else rec})"
+    why = []
+    n = rec.get("empty_passes") or 0
+    if n >= DESKTOP_PASS_EMPTY_MAX:
+        why.append(f"{n} passes in a row advanced nothing")
+    ok, taken = _utc_or_none(rec.get("last_ok_utc")), _utc_or_none(rec.get("lock_utc"))
+    # A pass that runs is judged up to its START: a long pass is not late, but a chain of passes that each stop at once
+    # nearly always shows one running, so "one is running" alone must not silence this.
+    upto = taken if rec.get("running") and taken else now
+    if ok is None:
+        why.append("there is no record of a pass that advanced something (logs/local_heavy.last_success)")
+    elif (upto - ok).total_seconds() > DESKTOP_PASS_OK_MAX_H * 3600:
+        why.append(f"the last pass that advanced something ended {(now - ok).total_seconds() / 3600:.0f} h ago "
+                   f"(allowed: {DESKTOP_PASS_OK_MAX_H:.0f} h, up to the start of a running pass)")
+    limit = DESKTOP_PASS_STEP_MAX_H * 3600
+    if rec.get("running") and taken and (now - taken).total_seconds() > limit:
+        step = _utc_or_none(rec.get("step_utc"))
+        if step is None or (now - step).total_seconds() > limit:
+            why.append(f"LONG STEP: the running pass opened or closed no unit for {DESKTOP_PASS_STEP_MAX_H:.0f} h, or "
+                       f"has no record of its steps (last: {rec.get('step_utc')})")
+    return "; ".join(why) or None
+
+
 GUS_DBW_DIR = os.path.join(ROOT, "data", "clean_full", "gus_dbw")
 
 
@@ -659,6 +756,12 @@ def publish(stall_check: bool = False) -> int:
     body["sec_edgar_local"] = sec
     # judged here as well as in check(): the public route carries only this verdict, never the record
     body["sec_edgar_local_problem"] = _sec_edgar_problem(sec, dt.datetime.now(dt.timezone.utc))
+    pas = _desktop_pass_beat()
+    body["desktop_pass"] = pas
+    try:
+        body["desktop_pass_problem"] = _desktop_pass_problem(pas, dt.datetime.now(dt.timezone.utc))
+    except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
+        body["desktop_pass_problem"] = f"could not judge the desktop pass: {type(e).__name__}: {e}"[:300]
     try:
         body["notices"] = _notices_beat()
     except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
@@ -775,6 +878,12 @@ def check(max_age_min: float, local: bool = False) -> int:
         print("  NOTE: this beat predates the sec_edgar local run (no `sec_edgar_local` field) - the "
               "workstation's checkout of tools/guard_heartbeat.py is older, so that run is UNMONITORED until it is "
               "updated.")
+    pass_bad = (_desktop_pass_problem(body["desktop_pass"], dt.datetime.now(dt.timezone.utc))
+                if "desktop_pass" in body else None)
+    if pass_bad:
+        print(f"DESKTOP PASS: {pass_bad}")
+        print("  After T0 tools/run_local_heavy.ps1 (the guard loop) is the updater of every source without a lane or "
+              "a runner of its own. Read the newest logs/local_heavy_*.log and local_heavy_updater_*.log.")
     if sec_bad:
         # printed now, failed below: the lane's verdict is still read and printed (two faults, two lines)
         print(f"SEC_EDGAR LOCAL RUN: {sec_bad}")
@@ -785,7 +894,7 @@ def check(max_age_min: float, local: bool = False) -> int:
         print(f"  statcan is refreshed and served ONLY by {_lane_name()} (a guard job); nothing "
               "else in CI judges a run_location=local source.")
         return 1
-    if sec_bad:
+    if sec_bad or pass_bad:
         return 1
 
     print(f"guard heartbeat OK: {age:.1f} min old ({beat.isoformat()}) — {where}"
@@ -829,7 +938,8 @@ def check(max_age_min: float, local: bool = False) -> int:
     return 0
 
 
-def check_url(url: str, max_age_min: float, require_sec_edgar: bool = False, require_statcan: bool = False) -> int:
+def check_url(url: str, max_age_min: float, require_sec_edgar: bool = False, require_statcan: bool = False,
+              require_desktop_pass: bool = False) -> int:
     """The OFF-MACHINE check after T0: read the beat through the public /v1/guard-heartbeat route (the edge,
     then the workstation's origin), which serves only its timestamp and counts. Every failure to get a fresh
     beat is a failure - a workstation that is down answers "unavailable", and that is exactly the outage this
@@ -884,6 +994,18 @@ def check_url(url: str, max_age_min: float, require_sec_edgar: bool = False, req
                   "the worker route and pull the live checkout before T0")
             return 1
         print("  NOTE: the route or the workstation's publisher is older than T0 item B3 - the statcan lane is "
+              "UNMONITORED from here until both are updated.")
+    # THE DESKTOP PASS (T0 item B36), the same three answers.
+    if body.get("desktop_pass_ok") is False:
+        print("DESKTOP PASS NOT HEALTHY: the updater pass on the workstation advanced nothing twice in a row, is late, "
+              "or stands on one unit (the reason is on the workstation: python tools/guard_heartbeat.py --check --local)")
+        return 1
+    if body.get("desktop_pass_ok") is None:
+        if require_desktop_pass:
+            print("DESKTOP PASS UNREPORTED: the route or the workstation's publisher is older than T0 item B36 - deploy "
+                  "the worker route and pull the live checkout before T0")
+            return 1
+        print("  NOTE: the route or the workstation's publisher is older than T0 item B36 - the desktop pass is "
               "UNMONITORED from here until both are updated.")
     print(f"guard heartbeat OK: {age:.1f} min old ({beat.isoformat()}) - {jobs}")
     return 0

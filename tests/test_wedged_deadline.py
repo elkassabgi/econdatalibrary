@@ -89,6 +89,14 @@ CASES = {
     "deadline_50_1h_after_lock_at_19h": ("2026-11-30T08:43:00Z", LW_1129, LOCK + ",2026-12-01T15:49:00Z", True,
                                          "fallback"),
     "year_9999_deadline_8_1h": ("2026-11-29T21:49:00Z", LW_1129, LOCK + ",9999-12-31T00:00:00Z", True, "fallback"),
+    # NO DEADLINE RECORD, but the pass goes on (review round 4, L1): a step of this lock in the last 8 h, up to 50 h.
+    "missing_19h_step_2h_ago": ("2026-11-30T08:43:00Z", LW_1129, None, False, "step"),
+    "foreign_deadline_19h_step_2h_ago": ("2026-11-30T08:43:00Z", LW_1129, FOREIGN + ",2026-11-30T12:00:00Z", False,
+                                         "step"),
+    "missing_19h_step_8_1h_ago": ("2026-11-30T08:43:00Z", LW_1129, None, True, "fallback"),
+    "missing_19h_foreign_step": ("2026-11-30T08:43:00Z", LW_1129, None, True, "fallback"),
+    "missing_7h_step": ("2026-11-29T20:43:00Z", LW_1129, None, False, "fallback"),
+    "missing_50_1h_step_1h_ago": ("2026-12-01T15:49:00Z", LW_1129, None, True, "fallback"),
     # A deadline just under the ceiling (23.9 h after the lock) is still trusted.
     "deadline_23_9h_after_lock_at_20h": ("2026-11-30T09:43:00Z", LW_1129, LOCK + ",2026-11-30T13:37:00Z", False,
                                          "deadline"),
@@ -109,6 +117,12 @@ STEPS = {
     "clamped_11h_old_step": (LOCK + ",2026-11-29T13:44:00.0000000Z", False),
     "deadline_50_1h_after_lock_at_19h": (LOCK + ",2026-11-30T06:43:00.0000000Z", False),
     "deadline_24_1h_after_lock_at_20h": (None, True),
+    "missing_19h_step_2h_ago": (LOCK + ",2026-11-30T06:43:00.0000000Z", False),
+    "foreign_deadline_19h_step_2h_ago": (LOCK + ",2026-11-30T06:43:00.0000000Z", False),
+    "missing_19h_step_8_1h_ago": (LOCK + ",2026-11-30T00:37:00.0000000Z", False),
+    "missing_19h_foreign_step": (FOREIGN + ",2026-11-30T06:43:00.0000000Z", False),
+    "missing_7h_step": (LOCK + ",2026-11-29T20:00:00.0000000Z", False),
+    "missing_50_1h_step_1h_ago": (LOCK + ",2026-12-01T14:49:00.0000000Z", False),
 }
 
 _PS = r"""
@@ -189,6 +203,7 @@ def test_the_why_names_the_basis(results):
     assert results["missing_8_1h"]["why"].startswith("no deadline file for this lock"), results["missing_8_1h"]
     assert "belongs to another pass" in results["foreign_far_deadline_8_1h"]["why"]
     assert "unreadable" in results["garbage_8_1h"]["why"]
+    assert results["missing_19h_step_2h_ago"]["why"].startswith("no deadline record (no deadline file), but it goes on")
 
 
 # --- planted must-fail: each mutant of the decision must break at least one case ---------------------------------
@@ -218,6 +233,11 @@ MUTANTS = {
                              "if ($p.Count -ne 3) { return $null }"),
     "future_step_believed": ("$h = ($NowUtc - $t.ToUniversalTime()).TotalHours",
                              "$h = [math]::Abs(($NowUtc - $t.ToUniversalTime()).TotalHours)"),
+    # L1: a healthy pass without a deadline record is called wedged, or any step (old, or after 50 h) silences the alarm
+    "step_not_asked": ("if ($ageH -gt $FallbackHours -and $ageH -le $UnclampedMaxHours -and", "if ($false -and"),
+    "old_step_is_enough": ("$null -ne $stepH -and $stepH -le $FallbackHours)", "$null -ne $stepH)"),
+    "step_for_ever": ("-and $ageH -le $UnclampedMaxHours -and", "-and"),
+    "step_excuses_a_bad_value": ("-and -not $badValue -and", "-and"),
     # a deadline without a zone read as local time
     "no_zone_as_local": ("$d = [DateTime]::SpecifyKind($d, [DateTimeKind]::Utc)",
                          "$d = [DateTime]::SpecifyKind($d, [DateTimeKind]::Local)"),
@@ -295,9 +315,14 @@ def test_the_pass_writes_its_hard_stop_bound_to_its_lock_before_the_updater_star
     write = body.index("Set-Content -Path $deadlineFile")
     launch = body.index("Start-Process -FilePath $pythonExe")
     assert take < hard < write < launch
-    seg = body[write:launch]
-    assert "-Value ($lockText + ',' + $hardDeadlineUtc.ToString('o'" in seg
-    assert body.count("Set-Content -Path $deadlineFile") == 1
+    # and once more in the watchdog loop, until it is written (review round 4, L1)
+    assert body.count("Set-Content -Path $deadlineFile") == 2
+    loop, again = body.index("while (-not $proc.HasExited) {"), body.rindex("Set-Content -Path $deadlineFile")
+    assert loop < body.index("if (-not $deadlineKept) {", loop) < again < body.index("$stepLast =", loop)
+    for at in (write, again):
+        seg = body[at:at + 260]
+        assert "-Value ($lockText + ',' + $hardDeadlineUtc.ToString('o'" in seg and "$deadlineKept = $true" in \
+            body[at:at + 330]
 
 
 def test_the_watchdog_writes_the_step_only_when_a_new_one_is_read():
@@ -401,7 +426,7 @@ def _tick(tmp_path, lock_line, age_h, deadline_line, step_line=None):
     assert lock.read_bytes() == (lock_line + "\r\n").encode("ascii")   # the tick touches neither file
     if deadline_line is not None:
         assert dl.read_bytes() == (deadline_line + "\r\n").encode("ascii")
-    return [ln for ln in r.stdout.splitlines() if "WEDGED" in ln or "LONG STEP" in ln]
+    return [ln for ln in r.stdout.splitlines() if "WEDGED" in ln or "LONG STEP" in ln or "no deadline record" in ln]
 
 
 def _now():
@@ -448,6 +473,13 @@ def test_tick_on_an_unclamped_pass_never_says_wedged_before_its_hard_stop(tmp_pa
     assert "WEDGED" not in lines[0], lines
     lines = _tick(tmp_path / "no_record", owner, 19, dl)
     assert len(lines) == 1 and "there is no record of its steps" in lines[0], lines
+
+
+def test_tick_on_a_pass_without_a_deadline_record_that_goes_on(tmp_path, owner):
+    """L1: the side file could not be written, but the watchdog loop of this lock wrote a step 2 h ago."""
+    lines = _tick(tmp_path, owner, 19, None, owner + "," + _iso(_now() - timedelta(hours=2)))
+    assert len(lines) == 1 and "but it goes on" in lines[0] and "Do NOT delete its lock" in lines[0], lines
+    assert "WEDGED" not in lines[0], lines
 
 
 def test_tick_past_the_hard_stop_of_an_unclamped_pass_says_wedged(tmp_path, owner):

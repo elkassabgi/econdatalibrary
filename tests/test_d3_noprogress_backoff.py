@@ -213,7 +213,7 @@ $assigns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Languag
 foreach ($a in $assigns) {
     $l = $a.Left.Extent.Text
     if ($l -in @('$noProg', '$hold', '$noProgFile', '$stampFile', '$script:NoProgressAgeHours',
-                 '$emptyFile', '$empty')) {
+                 '$emptyFile', '$empty', '$opened', '$before')) {
         "ASSIGN|" + $l + "|" + (Conds $a) + "|" + (Flat $a.Right.Extent.Text)
     }
 }
@@ -227,7 +227,8 @@ NOPROG_ARGS = {"PushRc": "$pushRc", "Crashed": "$crashed", "HardStopped": "($har
                "Manual": "([bool]$Only -or [bool]$Force)", "PulledState": "(-not $selfHosted)",
                "Advanced": "$advanced"}
 
-EMPTY_ARGS = {"Manual": "([bool]$Only -or [bool]$Force)", "Advanced": "$advanced"}
+EMPTY_ARGS = {"Manual": "([bool]$Only -or [bool]$Force)", "Advanced": "$advanced", "Opened": "$opened",
+              "Rc": "$rc", "Before": "$before.Count"}
 
 
 def _runner_probe(tmp_path, path=RUNNER):
@@ -319,8 +320,16 @@ def _runner_violations(tmp_path, path=RUNNER):
         v.append(f"Test-EmptyPassShouldStamp arguments {got} != {EMPTY_ARGS}")
     ewriters = [c for c in cmds if c[0] in WRITERS and "$emptyFile" in c[2]]
     if (len(ewriters) != 1 or ewriters[0][1] != "$selfHosted && $empty.Stamp"
-            or "-Value ((Get-Date).ToUniversalTime().ToString('o'))" not in ewriters[0][2]):
+            or "-Value @((Get-Date).ToUniversalTime().ToString('o'), $empty.Count, $empty.Kind)" not in ewriters[0][2]):
         v.append(f"exactly one write of $emptyFile, in UTC, after T0 and under $empty.Stamp: {ewriters}")
+    for left, want in (("$opened", "Get-OpenedUnitCount -Path $updaterLog"),
+                       ("$before", "Get-EmptyPassRecord -Path $emptyFile")):
+        a = one(left)
+        if a and (a[1] != "$selfHosted" or a[2] != want):
+            v.append(f"{left} must be `{want}`, only after T0: {a}")
+    clears = [c for c in cmds if c[0] == "Remove-Item" and "$emptyFile" in c[2]]
+    if len(clears) != 1 or "$empty.Clear -and" not in clears[0][1]:
+        v.append(f"the empty-pass stamp is cleared once, by a pass that advanced something: {clears}")
     got = one_call("Get-EmptyPassHold")
     if got != {"Path": "$emptyFile", "BackoffH": "$NoProgressBackoffH"}:
         v.append(f"Get-EmptyPassHold arguments {got}")
@@ -359,7 +368,7 @@ MUTANTS = {
     "Q stamp in local time": ("Set-Content -Path $noProgFile -Value ((Get-Date).ToUniversalTime().ToString('o'))",
                               "Set-Content -Path $noProgFile -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))",
                               "UTC round-trip"),
-    "E1 empty-pass stamp before T0 too": ("if ($selfHosted) {\n    $empty = Test", "if ($true) {\n    $empty = Test",
+    "E1 empty-pass stamp before T0 too": ("if ($selfHosted) {\n    $opened = Get", "if ($true) {\n    $opened = Get",
                                           "only after T0"),
     "E2 empty-pass stamp without its test": ("if ($empty.Stamp) {", "if ($true) {", "exactly one write of $emptyFile"),
     "E3 the hold is not obeyed": ("-BackoffH $NoProgressBackoffH).Hold) { exit 0 }",
@@ -368,6 +377,9 @@ MUTANTS = {
                                           "Get-EmptyPassHold arguments"),
     "E5 a manual pass counts": ("Test-EmptyPassShouldStamp -Manual ([bool]$Only -or [bool]$Force)",
                                 "Test-EmptyPassShouldStamp -Manual $false", "Test-EmptyPassShouldStamp arguments"),
+    "E6 no count of opened units": ("-Opened $opened", "-Opened $null", "Test-EmptyPassShouldStamp arguments"),
+    "E7 the count is not kept": ("-Before $before.Count", "-Before 0", "Test-EmptyPassShouldStamp arguments"),
+    "E8 the wait is not reset": ("if ($empty.Clear -and (Test-Path $emptyFile))", "if ($false)", "is cleared once"),
     "W unconditional write": ("if ($noProg.Stamp) {", "if ($true) {", "directly under"),
 }
 

@@ -831,3 +831,91 @@ def test_the_withheld_list_must_be_in_the_served_store_and_match_r2():
     ok, detail = T.served_withheld(S(good), S(good))
     assert ok and "1 ids" in detail
     assert ("served-withheld", T.served_withheld) in T.CHECKS
+
+
+_GATE_GUARD = """
+$jobs = @(@{ n = 'lane'; args = @('-u', 'jobs/lane_b.py') })
+$gate = 'tools/selfhost/run_daily_gate.ps1'
+Start-Process 'powershell.exe' -ArgumentList @('-File',$gate,'-IfDue')
+"""
+
+
+def _schedule_tree(tmp_path, guard=_GATE_GUARD, runner=True):
+    (tmp_path / "tools" / "selfhost").mkdir(parents=True, exist_ok=True)
+    r = tmp_path / "tools" / "selfhost" / "run_daily_gate.ps1"
+    if runner:
+        r.write_text("exit 0", encoding="ascii")
+    elif r.exists():
+        r.unlink()
+    g = tmp_path / "guard.ps1"
+    g.write_text(guard, encoding="utf-8")
+    return {"root": str(tmp_path), "guard_copy": str(g)}
+
+
+def test_every_source_needs_one_scheduler_after_t0(tmp_path, monkeypatch):
+    """T0 item B39 (review round 4, N1): T0 disables the cloud jobs, so a live source that no pass, lane or written
+    exception covers would stop without a word - and so would the daily mail and the health gate."""
+    reg = [{"source_id": "a", "live": True}, {"source_id": "b", "live": True, "served_by": "lane",
+                                              "lane_post_t0": "jobs/lane_b.py"},
+           {"source_id": "c", "live": True, "desktop_lane": "last"}, {"source_id": "d"}, {"source_id": "h"}]
+    kw = _schedule_tree(tmp_path)
+
+    def verdict(passes, heavy=("h",), sources=reg, **over):
+        return T.post_t0_schedule(sources, passes=passes, heavy=list(heavy), **{**kw, **over})
+    ok, why = verdict([["a", "h"], ["c"]])
+    assert ok, why
+    ok, why = verdict([["a", "h", "b"], ["c"]])                 # the pass leaves a lane source to its lane
+    assert ok, why
+    for passes, name in (([["a", "h"]], "c"), ([["a"], ["c"]], "h"), ([["c", "h"]], "a")):
+        ok, why = verdict(passes)
+        assert not ok and f"have no scheduler after T0: {name}" in why, why
+    ok, why = verdict([["a", "h", "c"], ["c"]])
+    assert not ok and "more than one scheduler after T0: c" in why, why
+    skip = [{**e, "desktop_lane": "skip"} if e["source_id"] == "c" else e for e in reg]
+    ok, why = verdict([["a", "h", "c"]], sources=skip)          # a scheduled pass prints GIANT SKIP for it
+    assert not ok and "no scheduler after T0: c" in why, why
+    monkeypatch.setattr(T, "POST_T0_NO_SCHEDULE", {"c": "a frozen release (owner, 2026-12-24)"})
+    ok, why = verdict([["a", "h", "c"]], sources=skip)
+    assert ok, why
+    for false in ({"c": " "}, {"a": "it has one", "c": "x"}, {"nowhere": "x", "c": "x"}):
+        monkeypatch.setattr(T, "POST_T0_NO_SCHEDULE", false)
+        ok, why = verdict([["a", "h", "c"]], sources=skip)
+        assert not ok and "exceptions that are not true" in why, why
+
+
+def test_the_daily_mail_and_gate_need_a_scheduler_too(tmp_path):
+    reg = [{"source_id": "a", "live": True}]
+    gone = _GATE_GUARD.replace("$gate =", "# $gate =")
+    for kw in (_schedule_tree(tmp_path / "x", runner=False), _schedule_tree(tmp_path / "y", guard=gone),
+               _schedule_tree(tmp_path / "z", guard=_GATE_GUARD.replace(",'-IfDue'", ""))):
+        ok, why = T.post_t0_schedule(reg, passes=[["a"]], heavy=[], **kw)
+        assert not ok and "run_daily_gate.ps1" in why, why
+    ok, why = T.post_t0_schedule(reg, passes=[["a"]], heavy=[], **_schedule_tree(tmp_path / "ok"))
+    assert ok, why
+
+
+def test_the_schedule_check_asks_what_the_launcher_asks():
+    """Its list is the launcher's own lister, called the same way; a lister that fails is never an empty list."""
+    src = open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig").read()
+    assert "$lister = Join-Path $repo 'tools\\_list_local_sources.py'" in src
+    assert "(& $pythonExe $lister 2>&1 | Out-String)" in src and T.LAUNCHER_LISTS == ((),)
+    got = T._launcher_sources(ROOT)
+    assert len(got) == 1 and "eia" in got[0] and "ecb" not in got[0]
+    with pytest.raises(RuntimeError, match="exited 1"):
+        T._launcher_sources(ROOT, run=lambda *a, **k: types.SimpleNamespace(returncode=1, stdout="", stderr="boom"))
+    assert "unctad_ictgoods" in T._heavy_matrix(ROOT)
+
+
+def test_until_b39_the_schedule_check_is_red_on_the_real_registry():
+    """The receipt can fail: with the launcher of today it names the cloud's sources. B39 turns this round."""
+    ok, why = T.post_t0_schedule()
+    assert not ok and "have no scheduler after T0" in why and "run_daily_gate.ps1" in why, why
+    names = [n for n, _ in T.CHECKS]
+    assert "post-t0-schedule" in names and "post-t0-keys" in names
+
+
+def test_the_key_check_names_what_is_missing_and_never_a_value():
+    ok, why = T.post_t0_keys(get=lambda n: "s3cret")
+    assert ok and "s3cret" not in why
+    ok, why = T.post_t0_keys(get=lambda n: None if n in ("FRED_API_KEY", "DIGEST_TO") else "s3cret")
+    assert not ok and "FRED_API_KEY, DIGEST_TO -" in why and "s3cret" not in why

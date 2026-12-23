@@ -101,8 +101,9 @@ $stampFile = Join-Path $logDir 'local_heavy.last_success'
 # D3: written only by a pushed whole-route pass that advanced nothing (Test-NoProgressShouldStamp). It never
 # moves the 20-hour clock above; it only lets the window choice below hold short windows for a while.
 $noProgFile = Join-Path $logDir 'local_heavy.last_noprogress'
-# AFTER T0 ONLY: written by a scheduled pass that advanced nothing. There is no cloud window to hold then, so without
-# it such a pass would start again on the next guard tick, every 5 minutes, and ask each publisher again each time.
+# AFTER T0 ONLY: written by a scheduled pass that advanced nothing, with the number of such passes in a row. There is no
+# cloud window to hold then, so without it such a pass would start again on the next guard tick, every 5 minutes, and ask
+# each publisher again each time. tools/guard_heartbeat.py reads it too: two in a row are a fault somebody must see.
 $emptyFile = Join-Path $logDir 'local_heavy.last_empty'
 # The decisions this runner takes are pure functions in cadence_decision.ps1, tested against real PowerShell
 # (tools/test_cadence_decision.ps1). Loaded here, before the first decision that uses one.
@@ -177,6 +178,8 @@ if ($IfDue) {
                     Say ('LONG STEP: the pass of pid ' + $lockPid + ' is alive, but ' + $wedge.Why +
                          '. Read the newest local_heavy_updater log. The pass stops itself; do NOT delete its ' +
                          'lock while that pid lives.')
+                } elseif ($wedge.Basis -eq 'step') {
+                    Say ('the pass of pid ' + $lockPid + ' has ' + $wedge.Why + '. Do NOT delete its lock.')
                 }
             } catch {
                 Say ('WEDGED CHECK FAILED for the live lock of pid ' + $lockPid + ': ' +
@@ -209,8 +212,9 @@ if ($IfDue) {
     # D3: how long since the last pushed pass that advanced nothing. Read only here, under -IfDue, so a manual
     # invocation is never held by it. $null (missing, unreadable or future-dated) means no back-off.
     $script:NoProgressAgeHours = Get-StampAgeHours -Path $noProgFile
-    # After T0: the last scheduled pass advanced nothing, so wait $NoProgressBackoffH hours. Quiet, like the floor
-    # above: that pass said in its own log until when. A manual run is never held.
+    # After T0: the last scheduled pass advanced nothing, so wait: 30 minutes, doubled with each empty pass in a row, at
+    # most $NoProgressBackoffH hours. Quiet, like the floor above: that pass said in its own log how long. A manual run
+    # is never held.
     if ((Get-EmptyPassHold -Path $emptyFile -BackoffH $NoProgressBackoffH).Hold) { exit 0 }
 
     # THE NIGHTLY BACKUP WINDOW (owner, 2026-11-12): a pass that is due between 02:00 and 06:00 America/Chicago
@@ -671,12 +675,14 @@ Say ("hard stop at " + $hardDeadlineUtc.ToString('yyyy-MM-dd HH:mm:ss') + "Z")
 # start ticks. No ToUniversalTime here: the watchdog below compares UtcNow with this value as it is, and so does
 # the reader (a value without a zone is read as UTC). A failed write only costs the alarm its precision: the tick
 # then uses the conservative fallback.
+$deadlineKept = $false
 try {
-    Set-Content -Path $deadlineFile -Encoding ascii `
+    Set-Content -Path $deadlineFile -Encoding ascii -ErrorAction Stop `
         -Value ($lockText + ',' + $hardDeadlineUtc.ToString('o', [Globalization.CultureInfo]::InvariantCulture))
+    $deadlineKept = $true
 } catch {
-    Say ("WARNING: could not write " + $deadlineFile + " (" + $_.Exception.Message + "); the WEDGED alarm " +
-         "falls back to the lock age for this pass")
+    Say ("WARNING: could not write " + $deadlineFile + " (" + $_.Exception.Message + "); the watchdog loop tries " +
+         "again every 10 min, and until then the WEDGED alarm uses the last step and the lock age")
 }
 # Captured for the killed-unit recorder below: the elapsed it attributes is measured from the
 # moment the updater is launched, matching the log the parser reads.
@@ -767,6 +773,13 @@ while (-not $proc.HasExited) {
     }
     if (([DateTime]::UtcNow - $stepReadAt).TotalMinutes -ge 10) {
         $stepReadAt = [DateTime]::UtcNow
+        if (-not $deadlineKept) {
+            try {
+                Set-Content -Path $deadlineFile -Encoding ascii -ErrorAction Stop `
+                    -Value ($lockText + ',' + $hardDeadlineUtc.ToString('o', [Globalization.CultureInfo]::InvariantCulture))
+                $deadlineKept = $true
+            } catch { }
+        }
         try {
             $stepLast = Get-LastStepLine (Get-Content $updaterLog -Tail 2000 -ErrorAction Stop)
             if ($stepLast -ne '' -and $stepLast -cne $stepSeen) {
@@ -900,7 +913,12 @@ if ($decision.Stamp) {
     Set-Content -Path $stampFile -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding ascii
     Say ("cadence stamped - state committed (" + $decision.Why + ")")
 } else {
-    Say ("cadence NOT stamped: " + $decision.Why + " - this pass is due again on the next guard tick")
+    # After T0 the next start depends on the empty-pass wait: the empty-pass line below says it, so say it once.
+    if ($selfHosted) {
+        Say ("cadence NOT stamped: " + $decision.Why + ". The empty-pass line below says when the next pass may start")
+    } else {
+        Say ("cadence NOT stamped: " + $decision.Why + " - this pass is due again on the next guard tick")
+    }
 }
 # D3: a SEPARATE stamp, written only by a scheduled whole-route pass that pulled the state, pushed it, and
 # advanced nothing (Test-NoProgressShouldStamp). Never on a push failure, a crash, a hard stop or a manual
@@ -915,18 +933,28 @@ if ($noProg.Stamp) {
     Say ("no-progress stamp not written: " + $noProg.Why)
 }
 if ($selfHosted) {
-    $empty = Test-EmptyPassShouldStamp -Manual ([bool]$Only -or [bool]$Force) -Advanced $advanced
+    $opened = Get-OpenedUnitCount -Path $updaterLog
+    $before = Get-EmptyPassRecord -Path $emptyFile
+    $empty = Test-EmptyPassShouldStamp -Manual ([bool]$Only -or [bool]$Force) -Advanced $advanced -Opened $opened `
+                 -Rc $rc -Before $before.Count
     if ($empty.Stamp) {
+        $waitH = Get-EmptyPassWaitHours -Count $empty.Count -Kind $empty.Kind -MaxHours $NoProgressBackoffH
         try {
-            Set-Content -Path $emptyFile -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding ascii
-            Say ("empty-pass stamp written (" + $empty.Why + "): the next scheduled pass waits " +
-                 $NoProgressBackoffH + " h; a manual run does not wait")
+            Set-Content -Path $emptyFile -Encoding ascii -ErrorAction Stop `
+                -Value @((Get-Date).ToUniversalTime().ToString('o'), $empty.Count, $empty.Kind)
+            Say ("empty-pass stamp written (" + $empty.Why + "; empty passes in a row: " + $empty.Count +
+                 "): the next scheduled pass waits " + $waitH + " h; a manual run does not wait")
         } catch {
-            Say ("WARNING: could not write " + $emptyFile + " (" + $_.Exception.Message + "); the next guard tick " +
-                 "starts another pass")
+            Say ("WARNING: could not write " + $emptyFile + " (" + $_.Exception.Message + "); a pass is due again on " +
+                 "the next guard tick")
         }
     } else {
-        Say ("empty-pass stamp not written: " + $empty.Why)
+        if ($empty.Clear -and (Test-Path $emptyFile)) { Remove-Item $emptyFile -ErrorAction SilentlyContinue }
+        if ($decision.Stamp) { Say ("empty-pass stamp not written: " + $empty.Why) }
+        else {
+            Say ("empty-pass stamp not written: " + $empty.Why + ". A scheduled pass is due on the next guard tick, " +
+                 "or after the wait of an earlier empty pass")
+        }
     }
 }
 if (Test-Path $progressSnap) { Remove-Item $progressSnap -ErrorAction SilentlyContinue }

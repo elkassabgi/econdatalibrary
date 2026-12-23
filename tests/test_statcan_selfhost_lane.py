@@ -750,7 +750,8 @@ def test_T14_check_url_fails_a_red_lane_and_t0_ready_requires_the_field(monkeypa
         assert gh.check_url(url, 45, require_statcan=True) == 1, "t0_ready: red"
     import t0_ready as T
     src = open(T.__file__, encoding="utf-8").read()
-    assert "functools.partial(guard_heartbeat.check_url, require_sec_edgar=True, require_statcan=True)" in src
+    assert ("functools.partial(guard_heartbeat.check_url, require_sec_edgar=True, require_statcan=True,\n                                  require_desktop_pass=True)"
+            in src)
 
 
 # --------------------------------------------------------------------------- #
