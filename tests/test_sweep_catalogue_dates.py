@@ -8,6 +8,8 @@ import json
 import os
 import sqlite3
 import sys
+import threading
+import time
 import urllib.parse
 
 import pytest
@@ -22,7 +24,8 @@ from tools.selfhost import blobstore  # noqa: E402
 from tools.selfhost import sweep_catalogue_dates as sw  # noqa: E402
 
 OLD = ("2000-01-01", "2024-12-31")
-IDS = ("zz:A B:\u00c1r", "zz:late", "zz:right", "zz:none", "cbs_nl:37448", "sec_edgar:X", "gg:secret")
+IDS = ("zz:A B:\u00c1r", "zz:late", "zz:right", "zz:none", "cbs_nl:37448", "sec_edgar:X", "gg:secret",
+       "cc:closed:AGO", "cc:closed")
 
 
 def _csv(last: str) -> bytes:
@@ -42,10 +45,12 @@ def rig(tmp_path, monkeypatch):
     con.commit()
     con.close()
     store = blobstore.BlobStore(str(tmp_path / "blobs"), create=True)
-    for sid, last in zip(IDS, ("2026-10-31", "2026-11-30", "2024-12-31", None, "2026-12-31", "2026-12-31", "2026-12-31")):
+    for sid, last in zip(IDS, ("2026-10-31", "2026-11-30", "2024-12-31", None, "2026-12-31", "2026-12-31", "2026-12-31",
+                                "2026-12-31", "2026-12-31")):
         if last:
             _put(store, sid, gzip.compress(_csv(last), mtime=0) if sid == IDS[0] else _csv(last), f"e-{sid}")
-    monkeypatch.setattr(sw, "committed_gate", lambda: {"gg"})
+    monkeypatch.setattr(sw.gen_denylist, "committed_gate", lambda: {"gg"})
+    monkeypatch.setattr(sw.gen_denylist, "required_carveouts", lambda _src: {"cc": ["closed"]})
     monkeypatch.setattr(cp, "LIVE_STORE_ROOT", str(tmp_path))
     (tmp_path / "logs").mkdir()
     monkeypatch.setattr(sw, "PAGE", 2)                                   # the page border must lose nothing
@@ -76,7 +81,10 @@ def test_read_then_plan(rig, capsys):
     assert json.loads((out / "summary.json").read_text())["total"] == {
         "change": 2, "already right": 1, sw.NO_CSV: 1, coverage_dates.NAMED: 1}
     assert [p[0] for p in rd.read_plan(str(out / "plan.tsv"))] == [IDS[0], "zz:late"], "the repair tool reads this plan"
-    assert "secret" not in text + capsys.readouterr().out
+    s = json.loads((out / "summary.json").read_text())
+    assert s["moves"] == {"zz": {"end later": 2}} and s["date_code_sha256"] == sw._code()
+    said = text + capsys.readouterr().out + (out / "summary.json").read_text()
+    assert "secret" not in said and "closed" not in said
 
 
 def test_the_second_run_opens_only_the_changed_file(rig):
@@ -139,7 +147,101 @@ def test_a_file_with_no_known_value_column_is_counted(rig, capsys):
     assert run("plan") == 0 and "(their dates count empty rows too): 1 {'zz': 1}" in capsys.readouterr().out
     s = json.loads((out / "summary.json").read_text())
     assert s["files with no known value column"] == {"zz": 1}
+    assert (out / "no_value_column.txt").read_text(encoding="utf-8") == "zz:right\n"
     assert s["plan_sha256"] == hashlib.sha256((out / "plan.tsv").read_bytes()).hexdigest()
+
+
+def test_a_change_of_the_date_code_throws_the_memory_away(rig, monkeypatch, capsys):
+    run, _store, _out, opened, _tmp = rig
+    run("read")
+    opened.clear()
+    monkeypatch.setattr(sw, "_code", lambda: "other code")
+    for what in ("plan", "fresh"):
+        with pytest.raises(SystemExit, match="changed after the read"):
+            run(what)
+    assert run("read") == 0 and len(opened) == 4
+    assert run("plan") == 0
+    assert "NEW since" not in capsys.readouterr().out, "the first read of the new memory has nothing to compare with"
+
+
+def test_the_code_hash_is_that_of_the_file(monkeypatch, tmp_path):
+    f = tmp_path / "c.py"
+    monkeypatch.setattr(coverage_dates, "__file__", str(f))
+    f.write_bytes(b"a = 1\n")
+    one = sw._code()
+    f.write_bytes(b"a = 1\r\n")
+    assert sw._code() == one, "the line ends of a checkout are no change"
+    f.write_bytes(b"a = 2\n")
+    assert sw._code() != one
+
+
+def test_a_file_that_could_not_be_read_is_opened_again(rig, monkeypatch, capsys):
+    run, _store, out, opened, _tmp = rig
+    real = coverage_dates.span
+
+    def span(body, *a):
+        if b"2026-11-30" in body:                                        # zz:late
+            raise ValueError("bad")
+        return real(body, *a)
+    monkeypatch.setattr(coverage_dates, "span", span)
+    assert run("read") == 0 and "1 files could not be read" in capsys.readouterr().out
+    assert run("fresh") == 0, "the file did not change; the plan names it"
+    assert run("plan") == 0 and f"{coverage_dates.UNREADABLE} (ValueError)" in (out / "plan.tsv").read_text(encoding="utf-8")
+    monkeypatch.setattr(coverage_dates, "span", real)
+    opened.clear()
+    assert run("read") == 0 and opened == ["zz:late"]
+    run("plan")
+    assert "2026-11-30\tchange" in (out / "plan.tsv").read_text(encoding="utf-8")
+
+
+def test_a_memory_error_stops_the_run_and_is_not_remembered(rig, monkeypatch):
+    run, _store, _out, opened, _tmp = rig
+    real = coverage_dates.span
+    monkeypatch.setattr(coverage_dates, "span", lambda *a: (_ for _ in ()).throw(MemoryError()))
+    with pytest.raises(MemoryError):
+        run("read")
+    monkeypatch.setattr(coverage_dates, "span", real)
+    opened.clear()
+    assert run("read") == 0 and len(opened) == 4
+
+
+@pytest.mark.parametrize("what", ["read", "fresh"])
+def test_a_store_that_is_written_during_the_run_is_an_error(rig, monkeypatch, capsys, what):
+    run, store, _out, _opened, _tmp = rig
+    if what == "fresh":
+        run("read")
+    real, done = sw._find, []
+
+    def find(known):
+        if not done:
+            done.append(1)
+            _put(store, "zz:other", _csv("2026-12-22"), "e-other")
+        return real(known)
+    monkeypatch.setattr(sw, "_find", find)
+    assert run(what) == 1 and "NOT DONE" in capsys.readouterr().out
+    assert run(what) == 0, "a store that stands still"
+
+
+def test_the_bytes_in_memory_are_bounded():
+    now, most, lock = [], [], threading.Lock()
+    sw._w.update(share=100, held=0, cond=threading.Condition(), large=threading.Lock())
+
+    def hold(size):
+        with sw._room(size):
+            with lock:
+                now.append(size)
+                most.append(list(now))
+            time.sleep(0.1)
+            with lock:
+                now.remove(size)
+    ts = [threading.Thread(target=hold, args=(s,)) for s in [40] * 6 + [500] * 3]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(20)
+    assert not any(t.is_alive() for t in ts) and len(most) == 9
+    assert max(sum(s for s in m if s <= 100) for m in most) == 80, "two of 40, never three"
+    assert max(m.count(500) for m in most) == 1, "large files one at a time"
 
 
 def test_a_file_that_the_index_names_and_the_disk_lacks_stops_the_run(rig):
@@ -151,7 +253,7 @@ def test_a_file_that_the_index_names_and_the_disk_lacks_stops_the_run(rig):
 
 def test_the_sample_gives_a_rate(rig, capsys):
     run, _store, _out, _opened, _tmp = rig
-    assert run("sample", "--n", "7") == 0
+    assert run("sample", "--n", "9") == 0
     assert "SAMPLE: 5 series" in capsys.readouterr().out
 
 

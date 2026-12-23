@@ -111,6 +111,20 @@ def test_an_end_that_moves_back_is_counted_for_its_source():
     assert got == {"a": {"rows": 2, "end BACK": 1, "end later": 1, "start earlier": 1}, "b": {"rows": 1, "start later": 1}}
 
 
+def test_one_source_first_then_the_rest_with_the_same_plan(rig):
+    _tmp, db, plan = rig
+    plan.write_text(plan.read_text(encoding="utf-8") + "\t".join(["yy:1", *START[A], *NEW, "change"]) + "\n",
+                    encoding="utf-8", newline="\n")
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO series VALUES ('yy:1', 't', ?, ?)", START[A])
+    con.commit()
+    con.close()
+    assert _apply(plan, 1, "--source", "yy") == 0
+    assert _rows(db) == {**START, "yy:1": NEW}
+    assert _apply(plan, 2) == 0
+    assert _rows(db) == {**START, "yy:1": NEW, A: NEW, B: NEW}
+
+
 @pytest.mark.parametrize("what", ["pass", "holder"])
 def test_a_pass_that_starts_in_the_middle_stops_the_run_between_two_batches(rig, monkeypatch, what):
     tmp, db, plan = rig

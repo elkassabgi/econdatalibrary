@@ -14,7 +14,8 @@ row again here, so an old or edited plan cannot write a refused date.
 
 S is the sha256 of the plan that was REVIEWED, N the count of the dry run. The dry run also gives, for each source, how
 many ends move forward, move BACK or were empty, and how many starts change. An end that moves back can be right (the
-served CSV is old) or the sign of a bad read: look before --apply.
+served CSV is old) or the sign of a bad read: look before --apply. --source S1 takes only the rows of one source, with
+the same plan and hash: a small one first. Each such run, and each stop, needs a new dry run for the next N.
 
 A row that no longer holds its old dates is left alone and counted: somebody wrote it after the plan was made. Each
 row is one UPDATE by primary key. --apply REFUSES: when the catalogue is not the live one; while a desktop pass runs
@@ -104,17 +105,22 @@ def judge(con, plan: list, rollback: bool, today: dt.date) -> tuple:
     return todo, left
 
 
+def move(old: tuple, new: tuple) -> list:
+    """How the dates of one row move."""
+    (lo0, hi0), (lo, hi), out = old, new, []
+    if hi != hi0:
+        out.append("end was empty" if not hi0 else "end is emptied" if not hi else "end later" if hi > hi0 else "end BACK")
+    if lo != lo0:
+        out.append("start was empty" if not lo0 else "start is emptied" if not lo else "start later" if lo > lo0
+                   else "start earlier")
+    return out
+
+
 def moves(todo: list) -> dict:
     """{source: {how a date moves: count}} of the rows to write."""
     out = collections.defaultdict(collections.Counter)
-    for sid, (lo0, hi0), (lo, hi) in todo:
-        c = out[sid.split(":", 1)[0]]
-        c["rows"] += 1
-        if hi != hi0:
-            c["end was empty" if not hi0 else "end is emptied" if not hi else "end later" if hi > hi0 else "end BACK"] += 1
-        if lo != lo0:
-            c["start was empty" if not lo0 else "start is emptied" if not lo else "start later" if lo > lo0
-              else "start earlier"] += 1
+    for sid, old, new in todo:
+        out[sid.split(":", 1)[0]].update(["rows", *move(old, new)])
     return {s: dict(c) for s, c in sorted(out.items())}
 
 
@@ -179,6 +185,7 @@ def main(argv=None) -> int:
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--expect-rows", type=int)
     ap.add_argument("--plan-sha256")
+    ap.add_argument("--source", action="append", help="only the rows of this source (repeat it for more)")
     a = ap.parse_args(argv)
     with open(a.plan, "rb") as fh:
         body = fh.read()
@@ -186,7 +193,7 @@ def main(argv=None) -> int:
     print(f"plan {a.plan} sha256 {sha}")
     if a.apply and a.plan_sha256 != sha:
         raise Refused(f"REFUSING --apply: --plan-sha256 is {a.plan_sha256}, not that of the plan")
-    plan = read_plan(a.plan, body)
+    plan = [r for r in read_plan(a.plan, body) if not a.source or r[0].split(":", 1)[0] in a.source]
     db = catalog_path.catalog_path()
     if a.apply:
         refuse_to_write(db)
