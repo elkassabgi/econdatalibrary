@@ -311,7 +311,8 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
 #   3. put the new value here - this check prints it - and the date and the place of the review in the comment.
 # Never copy the new value without step 1: then this check says nothing. tests/test_selfhost_t0_ready.py fails in CI
 # while a value differs, so a launcher change cannot merge without this step.
-# Reviewed: 2026-12-23, rv_switch/VERDICT.md ("the present launcher is correct"), the text of main ee2856c6d.
+# Reviewed: 2026-12-23, round 3 of F:/work/finish_20261223/rv_switch/VERDICT.md (all three files, every line), the text
+# of main ee2856c6d. Rounds 1 and 2 were not a full reading.
 LAUNCHER_REVIEWED = {
     "run_local_heavy.ps1": "ffe57acff5a45e170340e723790e7ee9732108faa88e0a92bc29d8d880457e0b",
     "cadence_decision.ps1": "cb067adbf72a07521be356c10d0353953446f9f3ba11fa5c067d8bf1aabbbff2",
