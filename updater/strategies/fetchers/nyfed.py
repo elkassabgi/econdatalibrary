@@ -23,6 +23,7 @@ import pyarrow.compute as pc
 import requests
 
 from ... import config, blob, merge
+from ...error_text import no_request_query
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import Tally, finalize, revision_since
@@ -84,7 +85,7 @@ def _fetch(sess, fred_id, start, key, tries=5):
             r = sess.get(FRED_BASE, params=params, headers=UA, timeout=90)
         except (requests.Timeout, requests.ConnectionError) as e:
             if a == tries - 1:
-                raise TransientError(f"nyfed: {e}")
+                raise TransientError(no_request_query(f"nyfed: {e}", key)) from None
             time.sleep(min(2 ** a, 30)); continue
         if r.status_code == 200:
             try:

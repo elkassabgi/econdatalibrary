@@ -5,11 +5,13 @@ are answered from persisted facts here, never inferred from file presence — wh
 is the architectural fix for the 79 sources that froze existing series on re-run.
 """
 from __future__ import annotations
+import json
 import sqlite3
 import sys
 from datetime import datetime, timezone, timedelta
 
 from . import config
+from .error_text import no_request_query
 
 
 def now_utc() -> str:
@@ -107,6 +109,23 @@ _UNIT_COLS = ["source_id", "unit_id", "strategy", "upstream_vintage", "last_succ
 # trying to fix: seven unctad giants banded cheap on a 2,700 s cutoff recorded as their cost.
 
 
+_KEYS_MARK = " keys="            # = orchestrate._UNMAPPED_KEYS_MARK (a test holds the two equal)
+
+
+def _clean_debt_note(note):
+    """The note of full_rederive_owed ends with " keys=" and a JSON list of store keys, which
+    orchestrate._note_unmapped_debt reads back as DATA: only the words before it are cleaned. A tail that is not such a
+    list is text, and is cleaned with the rest."""
+    if note is None or _KEYS_MARK not in str(note):
+        return no_request_query(note)
+    words, keys = str(note).split(_KEYS_MARK, 1)
+    try:
+        is_list = isinstance(json.loads(keys), list)
+    except ValueError:
+        is_list = False
+    return no_request_query(words) + _KEYS_MARK + keys if is_list else no_request_query(note)
+
+
 class StateStore:
     def __init__(self, path: str | None = None):
         config.ensure_dirs()
@@ -132,6 +151,9 @@ class StateStore:
         rec = dict(current) if current else {}
         rec.update({"source_id": kw.get("source_id", rec.get("source_id"))})
         rec.update(kw)
+        for c in ("last_error", "note"):
+            if rec.get(c) is not None:
+                rec[c] = no_request_query(rec[c])
         vals = [rec.get(c) for c in cols]
         ph = ",".join("?" * len(cols))
         upd = ",".join(f"{c}=excluded.{c}" for c in cols if c not in pk)
@@ -272,7 +294,7 @@ class StateStore:
             "VALUES(?,?,?,1,?) "
             "ON CONFLICT(series_id) DO UPDATE SET enqueued_utc=excluded.enqueued_utc, "
             "attempts=csv_retry_queue.attempts+1, last_error=excluded.last_error",
-            [(s, source_id, now_utc(), _err(s)) for s in series_ids])
+            [(s, source_id, now_utc(), no_request_query(_err(s))) for s in series_ids])
         self.db.commit()
 
     def csv_retries(self, source_id=None):
@@ -317,7 +339,7 @@ class StateStore:
         self.db.executemany(
             "UPDATE csv_retry_queue SET attempts=attempts+1, last_error=COALESCE(?, last_error) "
             "WHERE series_id=?",
-            [(None if r is None else str(r), str(s)) for s, r in reasons.items()])
+            [(no_request_query(r), str(s)) for s, r in reasons.items()])
         self.db.commit()
 
     def clear_csv_retries(self, series_ids):
@@ -380,7 +402,7 @@ class StateStore:
         self._guard_old_id(sid, "runs")
         self.db.execute(
             "INSERT INTO runs(ts_utc,source_id,unit_id,status,obs,dur_s,note) VALUES(?,?,?,?,?,?,?)",
-            (now_utc(), sid, uid, status, obs, dur_s, note))
+            (now_utc(), sid, uid, status, obs, dur_s, no_request_query(note)))
         self.db.commit()
 
     # ---- full-rederive debt (§5.7's no-cursors branch) ----
@@ -396,7 +418,7 @@ class StateStore:
             "INSERT INTO full_rederive_owed(source_id,vintage,noted_utc,note) "
             "VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET "
             "vintage=excluded.vintage, noted_utc=excluded.noted_utc, note=excluded.note",
-            (source_id, vintage, now_utc(), note))
+            (source_id, vintage, now_utc(), _clean_debt_note(note)))
         self.db.commit()
 
     def clear_full_rederive_owed(self, source_id):

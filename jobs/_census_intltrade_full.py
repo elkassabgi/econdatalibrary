@@ -48,6 +48,7 @@ import pyarrow.parquet as pq
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 sys.path.insert(0, ROOT)
+from updater.error_text import no_request_query  # noqa: E402
 from updater.strategies.fetchers import _census_retired as _retired  # noqa: E402  ONE shared list
 RAW = os.path.join(ROOT, "data", "raw", "census")
 OUT = os.path.join(ROOT, "data", "clean_full", "census")
@@ -98,7 +99,7 @@ def _get(url, deadline=240):
     except (TimeoutError, OSError):
         return -2, None, "timeout"
     except Exception as e:  # noqa: BLE001
-        return -1, None, repr(e)
+        return -1, None, no_request_query(repr(e))
     if status == 204:
         return 204, None, ""
     text = body.decode("utf-8", "replace")
@@ -597,7 +598,7 @@ def main():
         try:
             n, ns, nc, tos = ingest(p, budget_s=b)
         except Exception as e:  # noqa: BLE001
-            print(f"[{i}/{len(paths)}] {p} ERROR {e!r}", flush=True)
+            print(f"[{i}/{len(paths)}] {p} ERROR {no_request_query(repr(e))}", flush=True)
             continue
         tot += n
         extra = f" timeouts={len(tos)}" if tos else ""

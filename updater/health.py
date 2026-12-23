@@ -22,6 +22,7 @@ from collections import Counter
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
 from . import config, registry
+from .error_text import no_request_query
 from .calendars import closed_test, daily_data_clock, holiday_test, weekends_open
 from .state import StateStore
 from .strategies.base import CADENCE_DAYS, NON_FAILURE_NOTES, PROBE_NOTE
@@ -558,7 +559,7 @@ def read_runs(con) -> list:
     rows = [dict(zip(_RUNS_COLS, r)) for r in con.execute(
         "SELECT id, ts_utc, source_id, unit_id, status, note FROM runs ORDER BY ts_utc, id")]
     for r in rows:
-        r["note"] = strip_probe_note(r["note"])
+        r["note"] = no_request_query(strip_probe_note(r["note"]))      # cleaned on read as well
     return rows
 
 

@@ -772,6 +772,10 @@ def main() -> None:
     # section's own "could not be read" line.
     state_err = None
     try:
+        _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if _root not in sys.path:
+            sys.path.insert(0, _root)        # this module also runs as a script, not only as a package
+        from updater.error_text import no_request_query               # noqa: PLC0415
         if not os.path.isfile(STATE):
             raise FileNotFoundError(STATE)
         con = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)
@@ -781,6 +785,7 @@ def main() -> None:
                 "last_attempt_utc FROM unit_state ORDER BY source_id").fetchall()
         finally:
             con.close()
+        rows = [(*r[:4], no_request_query(r[4]), *r[5:]) for r in rows]     # cleaned on read as well
     except Exception as _se:                                          # noqa: BLE001
         state_err, rows = _se, []
 
