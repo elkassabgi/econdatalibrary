@@ -46,6 +46,43 @@ The bundle's `datapackage.json` is a [Frictionless](https://frictionlessdata.io/
 
 `datapackage` may be a path to `datapackage.json`, a bundle directory, or the `.zip`.
 
+## Match data from different sources by period
+
+`obs_date` is one date for each observation. For the year 2020 some sources give `2020-01-01` and some
+`2020-12-31`, so a join on `obs_date` can find no common row. Two functions use the period instead. They are
+opt-in: no other call changes, and `obs_date` and `value` stay as they are.
+
+```python
+t = econdl.time_standard(df)                  # adds period_start, period_end, frequency and the reason columns
+wide = econdl.join_periods(df)                # one row per period, one column per series
+```
+
+- A period that is not known stays empty, and `time_reason` says why. It is never guessed.
+- `time_basis` says where the answer comes from: `declared` (the source's loader has a known rule), `user`
+  (you stated the rule) or `dates` (read from the dates of the series alone).
+- Dates alone cannot show a school year or a moving average over several years. `join_periods` therefore
+  refuses the basis `dates` unless you pass `basis=("declared", "user", "dates")`.
+- State a rule when you know it from the publisher:
+
+```python
+from econdl import TimeRule
+econdl.join_periods(df, rules={
+    "un_wpp": TimeRule("annual", "within"),   # stored as 1 July: use the calendar year that contains it
+    "rba": TimeRule("annual", "end"),         # stored as 30 June: the year that ends on that day
+})
+```
+
+- For a CSV that you downloaded, pass the id you asked for: `time_standard(df, catalog_id="cbs_nl:37450")`. The
+  rows of many tables carry only the key inside the table, so the client cannot see the table without it.
+- A reason that starts with `no_valid_period` means that `obs_date` itself is not the time of the observation:
+  the table is known to have wrong dates, or the key holds another year, or the key holds the month. No rule turns
+  such a row into a period. Use the publisher's own table for these.
+- `future` marks a projection (the period starts after today).
+- The join refuses different frequencies, different calendars (a fiscal and a calendar year) and two values for
+  one period. It fills and averages nothing.
+
+The R client has the same functions: `edl_time_standard()` and `edl_join_periods()`.
+
 ## Bundle layout (ARCHITECTURE.md §6)
 
 ```

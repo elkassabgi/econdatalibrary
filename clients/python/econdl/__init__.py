@@ -29,6 +29,7 @@ from ._fetch import fetch, to_wide, resolve_mask
 from ._http import HttpClient, HttpResolveError
 from ._proxy import is_proxied, reservable_state
 from ._resolve import ResolveError, supported_sources
+from ._timestd import TimeRule, TimeStandardError, join_periods, time_standard
 
 __version__ = "0.1.2"
 
@@ -37,6 +38,7 @@ __all__ = [
     "bundle",
     "pull",
     "fetch", "to_wide",
+    "time_standard", "join_periods", "TimeRule", "TimeStandardError",
     "resolve_mask",
     "get_series",
     "get_source",
