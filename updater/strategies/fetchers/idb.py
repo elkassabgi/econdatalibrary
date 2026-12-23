@@ -19,9 +19,10 @@ exceed what the server tolerates; parallelism here would just draw 429s).
 
 ONE VALUE PER DATE (2026-12-23): for the packages in ingest_idb.TOTAL_ROW_PACKAGES only the national total row is
 kept. A stored file from before that rule holds the total and its parts under one key, so its first new fetch
-REPLACES the file; every later one merges as usual. The sidecar entry says which rule wrote a file: SCHEME is
-part of it, so each such resource is fetched again once. A series-date without exactly one total is written with
-its reason to _refused_totals.json, never published.
+REPLACES the file; every later one merges as usual. The old file is copied to _before_totals/ first and the copy is
+read back; no copy, no replacement. A file with no total at all is replaced by an empty one, never left as it was.
+The sidecar entry says which rule wrote a file: SCHEME is part of it, so each such resource is fetched again once.
+A series-date without exactly one total is written with its reason to _refused_totals.json, never published.
 
 HONEST-STATUS: manifest failure -> TransientError. A per-resource fetch failure -> transient_unit.
 A resource over the row cap, or one that yields no date+value pattern -> empty_unit (its vintage
@@ -29,10 +30,12 @@ still advances; a real change moves last_modified and we re-examine). Cursors em
 """
 from __future__ import annotations
 import hashlib
+import io
 import json
 import os
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
@@ -53,6 +56,7 @@ PKG_PAGE = 100
 MAX_PER_RUN = int(os.environ.get("AQUEDUCT_IDB_MAX_PER_RUN") or 40)
 SCHEME = "|national-totals-1"       # after the last_modified of a resource whose file holds only totals
 REFUSED = "_refused_totals.json"    # {resource_id: {"<series_key>": {"<date>": reason}}}
+BEFORE = "_before_totals"           # the stored files as they were, "<name>.parquet.bak" (no reader lists .bak)
 MAX_LOST = 0.03                     # of the stored series-dates, when the first new fetch replaces the file
 
 
@@ -98,6 +102,24 @@ def current_vintage(unit) -> str | None:
 
 def _pairs(tbl) -> set:
     return set(zip(tbl.column("series_key").to_pylist(), tbl.column("obs_date").to_pylist()))
+
+
+def _kept_before(out_dir, path) -> bool:
+    """True when the stored file has a proven copy under BEFORE. A readable copy is never written again: it is the
+    file from before the first replacement (a pass can stop after a replacement and before the sidecar is saved)."""
+    keep = os.path.join(out_dir, BEFORE, os.path.basename(path) + ".bak")
+    old = blob.read_bytes(keep)
+    if old:
+        try:
+            pq.read_metadata(io.BytesIO(old))
+            return True
+        except Exception:                                    # noqa: BLE001 - a damaged copy is written again
+            pass
+    raw = blob.read_bytes(path)
+    if not raw:
+        return False
+    blob.write_bytes_atomic(keep, raw)
+    return blob.read_bytes(keep) == raw
 
 
 def _load_sidecar(out_dir, name=SIDECAR) -> dict:
@@ -162,6 +184,17 @@ def update(unit, since) -> Result:
         r0 = j0.get("result", {})
         total = r0.get("total", 0)
         fields = r0.get("fields", [])
+        path = os.path.join(out_dir, f"{slug}__{rid[:8]}.parquet")
+        on_disk = blob.exists(path)
+        before = blob.row_count(path) if on_disk else 0
+        # a stored file that still mixes the total with its parts (not judged by the row count: a failed count reads 0)
+        convert = bool(slug in ig.TOTAL_ROW_PACKAGES and on_disk
+                       and not str(sidecar.get(rid) or "").endswith(SCHEME))
+        if convert and (not total or total > ig.MAX_RESOURCE_ROWS):
+            # never marked done: its old rows contradict each other and nothing here can replace them
+            tally.transient_unit(f"{slug}/{rid[:8]}: the stored file mixes totals and parts, and the publisher's "
+                                 f"file has {total or 0} rows (cap {ig.MAX_RESOURCE_ROWS}); an operator must act")
+            continue
         if not total or total > ig.MAX_RESOURCE_ROWS:
             # LABELLED, and the reason distinguished: over-cap is a policy exclusion, not an
             # empty resource, and the tally counts both under `empty` with nothing to
@@ -197,7 +230,7 @@ def update(unit, since) -> Result:
                 print(f"[idb] {rid[:8]}: {len(refused)} series-date(s) in {len(at)} series have no single national "
                       f"total and are not published", flush=True)
         keys, dates, vals = ig.rows_to_long(rows, slug, rname, fields)
-        if not vals:
+        if not vals and not convert:
             tally.empty_unit(f"{slug}/{rid[:8]}: no date+value pattern in {n_rows} rows"
                              + ("" if len(rows) == n_rows else " (no national total)"))
             sidecar[rid] = lm
@@ -208,10 +241,8 @@ def update(unit, since) -> Result:
             "obs_date": pa.array(dates, pa.date32()),
             "value": pa.array(vals, pa.float64()),
         })
-        path = os.path.join(out_dir, f"{slug}__{rid[:8]}.parquet")
-        before = blob.row_count(path) if blob.exists(path) else 0
         mode, ratio = "merge", 0.97
-        if slug in ig.TOTAL_ROW_PACKAGES and before and not str(sidecar.get(rid) or "").endswith(SCHEME):
+        if convert:
             # The stored rows mix the total with its parts: replace them. The row count falls by design, so the
             # guard counts series-dates: each stored one must be in the new file, or refused with a reason. The
             # publisher's file was read whole (checked above), so a series that is not in it at all is no longer
@@ -234,11 +265,21 @@ def update(unit, since) -> Result:
             if lost:
                 print(f"[idb] {rid[:8]}: {lost} of {len(stored)} stored series-dates are no longer published",
                       flush=True)
+            if not _kept_before(out_dir, path):
+                tally.transient_unit(f"{slug}/{rid[:8]}: no proven copy of the old file; not replaced")
+                continue
             mode, ratio, before = "overwrite", 0.0, 0
         try:
-            n, md = merge.merge_and_write(path, tbl, mode=mode, dedup_keys=DEDUP, min_ratio=ratio)
+            n, md = merge.merge_and_write(path, tbl, mode=mode, dedup_keys=DEDUP, min_ratio=ratio,
+                                          allow_empty=convert)
         except DefinitiveError as e:
             tally.transient_unit(f"{slug}/{rid[:8]}: merge guard — {str(e)[-60:]}")
+            continue
+        if not n:
+            print(f"[idb] {rid[:8]}: NO NATIONAL TOTAL in the publisher's file; the old contradictory rows were "
+                  f"removed. Withhold these ids: {', '.join(sorted(refused_by.get(rid, {})))[:600]}", flush=True)
+            tally.empty_unit(f"{slug}/{rid[:8]}: no national total, old rows removed")
+            sidecar[rid] = lm
             continue
         published += n
         tally.added_unit(max(0, n - before))

@@ -121,6 +121,60 @@ def test_a_stored_file_that_mixes_parts_is_replaced_although_nothing_changed_ups
     assert world["asked"] == 1, "the new sidecar entry holds: the file is fetched again once"
 
 
+def test_the_old_file_is_copied_before_it_is_replaced_and_the_first_copy_stays(world):
+    world["store"](MIXED)
+    old = world["path"]().read_bytes()
+    F.update(None, None)
+    keep = world["dir"] / F.BEFORE / (world["path"]().name + ".bak")
+    assert keep.read_bytes() == old and world["path"]().read_bytes() != old
+    world["store"]([(KEY, D20, 1.0), (KEY, D20, 2.0)])
+    F.update(None, None)
+    assert keep.read_bytes() == old
+
+
+def test_without_a_proven_copy_nothing_is_replaced(world, monkeypatch):
+    world["store"](MIXED)
+    real = F.blob.write_bytes_atomic
+    monkeypatch.setattr(F.blob, "write_bytes_atomic",
+                        lambda p, b: real(p, b[:-1] if p.endswith(".bak") else b))
+    res = F.update(None, None)
+    assert world["read"]() == sorted(MIXED)
+    assert res.status == "partial" and "no proven copy" in res.error
+    monkeypatch.setattr(F.blob, "write_bytes_atomic", real)
+    old = world["path"]().read_bytes()
+    F.update(None, None)
+    keep = world["dir"] / F.BEFORE / (world["path"]().name + ".bak")
+    assert keep.read_bytes() == old, "the damaged copy is written again, not trusted"
+    assert world["read"]() == [(KEY, D20, 75.0), (KEY, D21, 76.0)]
+
+
+def test_a_stored_file_whose_indicator_has_no_total_is_emptied_and_its_ids_are_named(world, capsys):
+    """hale and lexp exist only by age. Marked done with the old rows, the file would contradict itself for ever."""
+    world["rows"] = [_row(2022, 71.0, sex="man"), _row(2022, 81.0, sex="woman")]
+    world["store"]([(KEY, D22, 71.0), (KEY, D22, 81.0)])
+    F.update(None, None)
+    assert world["read"]() == []
+    out = capsys.readouterr().out
+    assert "Withhold these ids" in out and KEY in out
+    assert (world["dir"] / F.BEFORE / (world["path"]().name + ".bak")).exists()
+
+
+@pytest.mark.parametrize("total", [0, ig.MAX_RESOURCE_ROWS + 1])
+def test_a_mixed_file_that_cannot_be_read_again_is_never_marked_done(world, monkeypatch, total):
+    world["store"](MIXED)
+    real = F.ig.get_json
+
+    def get_json(url, params=None, **kw):
+        got = real(url, params=params, **kw)
+        if "total" in str(got.get("result", ""))[:12] and isinstance(got["result"], dict):
+            got["result"]["total"] = total
+        return got
+    monkeypatch.setattr(F.ig, "get_json", get_json)
+    res = F.update(None, None)
+    assert world["read"]() == sorted(MIXED) and res.status == "partial" and "an operator must act" in res.error
+    assert json.loads((world["dir"] / F.SIDECAR).read_text(encoding="utf-8")) == {RID: "2026-09-05"}
+
+
 def test_after_the_replacement_a_new_fetch_merges(world):
     world["store"]([(KEY, dt.date(2019, 12, 31), 74.0), (KEY, D20, 74.9)])
     (world["dir"] / F.SIDECAR).write_text(json.dumps({RID: "2026-01-01" + F.SCHEME}), encoding="utf-8")
