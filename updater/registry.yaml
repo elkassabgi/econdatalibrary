@@ -1710,21 +1710,21 @@ sources:
   - jobs/ingest_epu.py
   strategy: overwrite_if_changed
   strategy_reason: Each policyuncertainty.com workbook is republished as a full Year/Month history (no since param) and all
-    ~22 feed a single combined parquet; re-pull all workbooks monthly and atomically overwrite (in-run (series_key,date) dedup
+    of them feed a single combined parquet; re-pull all workbooks monthly and atomically overwrite (in-run (series_key,date) dedup
     already exists).
   cadence: monthly
   refresh_cost: fast
   out_dir: epu
   review: true
   adapter:
-    vintage_signal: HEAD Last-Modified/Content-Length per workbook on the ~22 hard-coded policyuncertainty.com /media/*.xlsx
+    vintage_signal: HEAD Last-Modified/Content-Length per workbook on the 16 hard-coded policyuncertainty.com /media/*.xlsx
       URLs (poll to decide whether to re-pull); since output is a single combined file, simplest robust approach is to re-pull
       all workbooks on the monthly cadence and overwrite.
     since_param: n/a (full Year/Month workbook re-published; no since param)
     out_paths_note: 'Single file: data/clean_full/epu/epu.parquet (series_key EPU:{clean_colname}:{code}; All_Country uses
       EPU:epu:{country}, 1st-of-month). No raw cache, no per-country files. Side logs _epu_log.txt/_err.txt.'
-    rate_note: No API key. fetch = 3 attempts, 3s*attempt backoff, 60s timeout; 403/404 fatal-skip per URL. policyuncertainty.com
-      asset URLs occasionally change/redirect -> a dead URL silently drops that country.
+    rate_note: No API key. fetch = 3 attempts, 3s*attempt backoff, 60s timeout. policyuncertainty.com asset URLs
+      occasionally change; a dead URL makes the unit partial and the note names it.
     key_env: none
     confidence: high
     open_question: 'CRITICAL: main() early-exits when epu.parquet exists, so the monthly cadence adds NO new months without
@@ -1742,9 +1742,9 @@ sources:
       scheduled run re-downloads all workbooks and overwrites epu.parquet, capturing newly appended months. Per-(series_key,date)
       dedup already exists via the `seen` set, so re-pull is safe; only the overwrite needs enabling.'
     keys_or_blockers:
-    - No API key. User-Agent set; fetch does 3 attempts with 3s*attempt backoff, 60s timeout, treats 403/404 as fatal-skip
-      for that URL. policyuncertainty.com asset URLs occasionally change/redirect; a dead URL silently drops that country
-      (logged '-> not found'). License is 'free for academic use' only (NOT a reservable/commercial class) — relevant for
+    - No API key. User-Agent set; the job does 3 attempts with 3s*attempt backoff, 60s timeout. policyuncertainty.com asset
+      URLs occasionally change/redirect; a dead URL stops the job before it writes, and makes the updater's unit partial
+      with the address in its note. License is 'free for academic use' only (NOT a reservable/commercial class) — relevant for
       publishing.
     storage_layout:
     - 'Single Parquet: data/clean_full/epu/epu.parquet, columns series_key (EPU:{clean_colname}:{code}; All_Country file uses
