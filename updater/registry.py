@@ -184,6 +184,18 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             # at all go to one full_rederive_owed row listing them (R1131, R1137, R1149). The only
             # value; a typo must not silently fall back to the retry queue that cannot drain on r2.
             problems.append(f"{sid}: csv_misses must be 'desktop_owed', got {e.get('csv_misses')!r}")
+        if "csv_ended" in e:
+            # csv_ended: catalogued ids whose part the publisher ended, each a measured and dated claim that the
+            # health gate trusts for UPSTREAM_RECHECK_DAYS (health.ended_csv_ids). Exact ids only; a claim with
+            # no date or no measurement must not excuse a debt.
+            claims = e.get("csv_ended")
+            for c in claims if isinstance(claims, list) and claims else [None]:
+                if not (isinstance(c, dict) and set(c) == {"series_id", "checked", "method"}
+                        and str(c["series_id"]).startswith(f"{sid}:")
+                        and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(c["checked"]))
+                        and len(str(c["method"] or "")) >= 80):
+                    problems.append(f"{sid}: csv_ended must be a list of {{series_id: '{sid}:...', checked: "
+                                    f"'YYYY-MM-DD', method: how it was measured}}, got {str(c)[:120]}")
         if "csv_misses_from" in e:
             # csv_misses_from: '<ISO date or UTC stamp>' HOLDS csv_misses routing OFF while csv_retry_queue holds a
             # row of this source enqueued before it (orchestrate._csv_misses_holds, DESIGN_v2 §7). QUOTED: a bare

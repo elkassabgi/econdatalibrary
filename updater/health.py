@@ -1255,6 +1255,21 @@ def upstream_claim_covers(entry, newest_obs, now) -> bool:
     return upstream_claim(entry, newest_obs, now)[0] == "live"
 
 
+def ended_csv_ids(entry, now) -> set:
+    """The ids of the entry's LIVE `csv_ended` claims: catalogued ids whose part the publisher no longer
+    publishes in a file that it still updates (ilostat's HOW_TEMP_SEX_AGE_JBT_NB_Q#JBT_TIME_X). No derive can
+    pay such a debt: there are no rows to derive. Like upstream_verified, a claim is measured, dated and lapses:
+    checked more than UPSTREAM_RECHECK_DAYS ago, or in the future, or not readable, it covers nothing."""
+    out = set()
+    for c in entry.get("csv_ended") or []:
+        if not isinstance(c, dict) or str(c.get("checked") or "9999") > now.date().isoformat():
+            continue
+        age = _age_days(c.get("checked"), now)
+        if age is not None and age <= UPSTREAM_RECHECK_DAYS:
+            out.add(c.get("series_id"))
+    return out
+
+
 def assess(store=None) -> dict:
     store = store or StateStore()
     now = datetime.now(timezone.utc)
@@ -1643,7 +1658,12 @@ def assess(store=None) -> dict:
                 f"store — {_remedy}"] + list(attention)
             if health in ("OK", "ROTATING"):
                 health = "ATTENTION"
-        _dl = dowed.get(sid)
+        # A debt for a part that the publisher ended is carried by a dated claim, by exact id, and only when the
+        # derive found no rows for it: any other reason for the same id is still a debt.
+        _ended_claims = ended_csv_ids(e, now)
+        _ended = [r["series_id"] for r in dowed.get(sid, [])
+                  if r["series_id"] in _ended_claims and "zero rows matched" in str(r["reason"])]
+        _dl = [r for r in dowed.get(sid, []) if r["series_id"] not in _ended]
         if _dl:
             # PREPENDED for the same reason as the owed note: it changes the verdict.
             _ex = ", ".join(str(r["series_id"]) for r in _dl[:3])
@@ -1743,6 +1763,8 @@ def assess(store=None) -> dict:
             # a reader can see WHICH claim is holding the source green, and when it
             # was last checked.
             "upstream_verified": (e.get("upstream_verified") or None),
+            # Booked CSV debts that a live csv_ended claim covers: shown here, so an excused id is never silent.
+            "csv_ended": _ended,
             "n_series_tracked": len(cursors),
             "n_discontinued": len(discontinued),
             "discontinued_series": discontinued[:10],
