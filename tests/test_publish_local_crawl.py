@@ -1,0 +1,597 @@
+"""tools/publish_local_crawl.py against a fake object store: what it takes, what it refuses, and what is stored after a
+crash at each step. Every guard is tested with the fault planted and without it."""
+import datetime as dt
+import gzip
+import hashlib
+import json
+import math
+import os
+import sqlite3
+import sys
+import time
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+pytest.importorskip("duckdb")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+from tools import publish_local_crawl as p  # noqa: E402
+from updater import writer_lock  # noqa: E402
+
+D = dt.date
+OLD = dt.datetime(2026, 8, 24, tzinfo=dt.timezone.utc)
+
+
+class Store:
+    """R2 as this tool uses it: ETag = md5 of the bytes, conditional writes, server-side copies."""
+
+    def __init__(self):
+        self.o, self.clock, self.log, self.fail = {}, OLD, [], {}
+
+    def seed(self, key, data, **meta):
+        self.o[key] = {"b": data, "t": self.clock, "etag": hashlib.md5(data).hexdigest(), "enc": None, "md": {}, **meta}
+
+    def list_meta(self, prefix):
+        return {k: {"etag": v["etag"], "size": len(v["b"]), "modified": v["t"]}
+                for k, v in self.o.items() if k.startswith(prefix)}
+
+    def etag(self, key):
+        return self.o[key]["etag"] if key in self.o else None
+
+    def head_meta(self, key):
+        v = self.o.get(key)
+        return v and {"ContentLength": len(v["b"]), "ETag": f'"{v["etag"]}"', "Metadata": v["md"],
+                      "ContentEncoding": v["enc"]}
+
+    def download(self, key, dst, if_match=None):
+        assert if_match in (None, self.o[key]["etag"])
+        with open(dst, "wb") as f:
+            f.write(self.o[key]["b"])
+        return hashlib.md5(self.o[key]["b"]).hexdigest()
+
+    def copy_if(self, key, dst, if_match):
+        assert self.o[key]["etag"] == if_match.strip('"')
+        self.log.append(("copy", dst))
+        self.o[dst] = dict(self.o[key])
+
+    def put_file_if(self, key, path, *, if_match=None, if_none_match=False, gzip_csv=False, metadata=None):
+        assert (if_match is not None) != bool(if_none_match)
+        mode = self.fail.pop(key, None)
+        if mode == "before":
+            raise ConnectionError("x")
+        if (if_none_match and key in self.o) or (if_match and self.etag(key) != if_match):
+            return None
+        with open(path, "rb") as f:
+            self.seed(key, f.read(), enc="gzip" if gzip_csv else None, md=metadata or {})
+        self.o[key]["t"] = self.clock + dt.timedelta(days=100)
+        self.log.append(("put", key))
+        if mode == "after":
+            raise ConnectionError("the answer was lost")
+        return self.o[key]["etag"]
+
+
+def table(rows):
+    return pa.table({"series_key": pa.array([r[0] for r in rows], pa.string()),
+                     "obs_date": pa.array([r[1] for r in rows], pa.date32()),
+                     "value": pa.array([r[2] for r in rows], pa.float64())})
+
+
+def blob_of(rows, tmp):
+    f = os.path.join(tmp, "seed.parquet")
+    pq.write_table(table(rows), f)
+    with open(f, "rb") as fh:
+        return fh.read()
+
+
+def csv_of(rows):
+    body = "series_id,obs_date,value\n" + "".join(
+        f"{k},{d},{'' if v is None else v}\n" for k, d, v in sorted(rows, key=lambda r: (r[0], r[1])) if k is not None)
+    return gzip.compress(body.encode(), mtime=0)
+
+
+# (a, 2020) twice with other values: cbs_nl's key and date are not unique
+BASE = [("a", D(2020, 1, 1), 1.0), ("a", D(2020, 1, 1), 2.0), ("a", D(2021, 1, 1), 3.5), ("b", D(2020, 1, 1), None)]
+MORE = BASE + [("b", D(2021, 1, 1), 7.25), ("c", D(2021, 1, 1), 0.1)]
+
+
+@pytest.fixture
+def w(tmp_path, monkeypatch):
+    class W:
+        data, work, store = tmp_path / "data", tmp_path / "work", Store()
+        source = "cbs_nl"
+
+        def local(self, tid, rows, age=3600):
+            (self.data / self.source).mkdir(parents=True, exist_ok=True)
+            f = self.data / self.source / f"{tid}.parquet"
+            pq.write_table(table(rows), f)
+            os.utime(f, (time.time() - age,) * 2)
+            return f
+
+        def served(self, tid, rows, csv_rows=None, no_parquet=False):
+            if not no_parquet:
+                self.store.seed(self.pk(tid), blob_of(rows, str(tmp_path)))
+            self.store.seed(self.ck(tid), csv_of(rows if csv_rows is None else csv_rows), enc="gzip")
+
+        def pk(self, tid):
+            return f"clean_full/{self.source}/{tid}.parquet"
+
+        def ck(self, tid):
+            return f"series/{self.source}%3A{tid}.csv"
+
+        def catalogue(self, *tids):
+            db = tmp_path / "catalog.db"
+            db.unlink(missing_ok=True)
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE series (series_id TEXT PRIMARY KEY, source_id TEXT, start_date TEXT, end_date TEXT)")
+            con.executemany("INSERT INTO series VALUES (?,?,'1900-01-01','1901-01-01')",
+                            [(f"{self.source}:{t}", self.source) for t in tids])
+            con.commit()
+            con.close()
+            monkeypatch.setenv("ECONDL_CATALOG", str(db))
+
+        def run(self, *args):
+            return p.main(["--source", self.source, "--data", str(self.data), "--work", str(self.work), "--max-gb", "1",
+                           "--mem-gb", "1", *args], store=self.store)
+
+        def last(self, tid):
+            return [r for r in p.read_receipts(str(self.work / self.source / "receipts.jsonl")) if r["table"] == tid][-1]
+
+        def csv_lines(self, tid):
+            return gzip.decompress(self.store.o[self.ck(tid)]["b"]).decode().splitlines()
+    monkeypatch.setattr(p.shutil, "disk_usage", lambda _p: type("U", (), {"free": 10 ** 12})())
+    monkeypatch.setattr(p.time, "sleep", lambda _s: None)
+    yield W()
+    writer_lock.release("publish_cbs_nl")
+    writer_lock.release("publish_gus_dbw")
+
+
+# ---------------------------------------------------------------- publishing
+
+def test_the_dry_run_writes_nothing_and_says_what_it_would_do(w):
+    w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+    before = dict(w.store.o)
+    assert w.run() == 0
+    r = w.last("T")
+    assert r["state"] == "WOULD_PUBLISH" and r["parquet"] and r["csv"]
+    assert r["versus_parquet"]["new_rows_added"] == 2 and r["versus_parquet"]["keys_new"] == 1
+    assert w.store.log == [] and w.store.o == before
+
+
+def test_apply_replaces_both_objects_with_a_backup_and_a_receipt(w):
+    f = w.local("T", MORE)
+    w.served("T", BASE), w.catalogue("T")
+    old_pq, old_csv = w.store.o[w.pk("T")]["b"], w.store.o[w.ck("T")]["b"]
+    assert w.run("--apply") == 0
+    r = w.last("T")
+    assert r["state"] == "PUBLISHED"
+    assert w.store.o[w.pk("T")]["b"] == f.read_bytes()
+    assert w.store.o[w.ck("T")]["enc"] == "gzip" and w.store.o[w.ck("T")]["md"]["rows"] == "6"
+    assert len(w.csv_lines("T")) == 7 and "c,2021-01-01,0.1" in w.csv_lines("T")
+    assert w.store.o[r["backup"][w.pk("T")]]["b"] == old_pq and w.store.o[r["backup"][w.ck("T")]]["b"] == old_csv
+    kinds = [k for k, _ in w.store.log]
+    assert kinds == ["copy", "copy", "put", "put"], "both backups before the first write"
+    dates = list((w.work / "cbs_nl").glob("dates_*.tsv"))[0].read_text()
+    assert dates == "cbs_nl:T\t2020-01-01\t2021-01-01\n"
+    w.store.log.clear()
+    assert w.run("--apply") == 0 and w.store.log == [], "a second run has nothing to do"
+
+
+def test_a_table_whose_parquet_was_never_sent_is_created(w):
+    """The 105 tables: catalogued, a served CSV, no parquet."""
+    w.local("T", BASE), w.served("T", BASE, no_parquet=True), w.catalogue("T")
+    assert w.run("--apply") == 0
+    assert w.store.log == [("put", w.pk("T"))], "the CSV already holds these rows, so it is not written"
+    assert w.run("--apply") == 0 and len(w.store.log) == 1
+
+
+def test_a_revised_value_with_equal_rows_and_dates_is_found_and_published(w):
+    """A footer comparison (rows, last date) cannot see this one."""
+    new = [BASE[0], BASE[1], ("a", D(2021, 1, 1), 99.0), BASE[3]]
+    w.local("T", new), w.served("T", BASE), w.catalogue("T")
+    assert w.run("--apply") == 0
+    v = w.last("T")["versus_parquet"]
+    assert (v["changed_values"], v["lost_rows"], v["new_rows_added"]) == (1, 0, 0)
+    assert "a,2021-01-01,99.0" in w.csv_lines("T")
+
+
+def test_a_csv_older_than_its_parquet_is_made_again(w):
+    w.local("T", MORE), w.catalogue("T")
+    w.served("T", MORE, csv_rows=BASE)
+    w.store.seed(w.pk("T"), (w.data / "cbs_nl" / "T.parquet").read_bytes(), t=OLD + dt.timedelta(days=1))
+    assert w.run("--apply") == 0
+    assert [k for k in w.store.log if k[0] == "put"] == [("put", w.ck("T"))] and len(w.csv_lines("T")) == 7
+
+
+# ---------------------------------------------------------------- refusals
+
+@pytest.mark.parametrize("new,reason", [
+    (MORE[1:], "lost_rows"),                                                          # ONE COPY of a repeated pair
+    ([r for r in MORE if r[0] != "b"], "lost_rows"),
+    ([("a", D(2020, 1, 1), None)] + MORE[1:], "more_empty"),
+    ([("a", D(2020, 1, 1), math.nan)] + MORE[1:], "more_empty"),                      # NaN is an empty cell too
+    (MORE + [(None, D(2021, 1, 1), 1.0)], "null_keys_or_dates"),
+    (MORE + [("d", D(3004, 1, 1), 1.0)], "impossible_dates"),
+    (MORE + [("e", D(2021, 1, 1 + i % 28), None) for i in range(200)], "mostly_empty"),
+])
+def test_a_worse_table_is_refused_and_a_named_reason_allows_it(w, new, reason, tmp_path):
+    w.local("T", new), w.served("T", BASE), w.catalogue("T")
+    before = dict(w.store.o)
+    assert w.run("--apply") == 1
+    r = w.last("T")
+    assert r["state"] == "REFUSED" and [x.split(":")[0] for x in r["why"]] == [reason], r["why"]
+    assert w.store.o == before
+    n = int(r["why"][0].split(": ")[1].replace(",", ""))
+    f = tmp_path / "why.json"
+
+    def allow(k):
+        f.write_text(json.dumps({"cbs_nl": {"T": {"allow": {reason: k}, "why": "CBS withdrew these rows itself"}}}))
+    if n > 1:
+        allow(n - 1)
+        assert w.run("--apply", "--reasons", str(f)) == 1, "a smaller number does not cover it"
+    allow(n)
+    assert w.run("--apply", "--reasons", str(f)) == 0 and w.last("T")["state"] == "PUBLISHED"
+
+
+@pytest.mark.parametrize("new", [[], [("a", D(2020, 1, 1), None)] * 4, [("a", D(2020, 1, 1), math.nan)] * 4])
+def test_a_table_of_empty_cells_is_never_published_whatever_the_reasons_say(w, new, tmp_path):
+    w.local("T", new), w.catalogue("T", "U"), w.served("U", BASE)
+    f = tmp_path / "why.json"
+    f.write_text(json.dumps({"cbs_nl": {"T": {"allow": {"mostly_empty": 9999, "more_empty": 9999, "lost_rows": 9999},
+                                              "why": "somebody allowed everything"}}}))
+    assert w.run("--apply", "--reasons", str(f)) == 1
+    assert w.last("T")["state"] == "REFUSED" and "EMPTY" in w.last("T")["why"][0] and w.store.log == []
+
+
+OLD_X = [("a", D(2018, 7, 31), 1.0), ("a", D(2019, 7, 31), 2.0)]                    # '2016X000' "2016 - 2018" by the old rule
+NEW_X = [("a:period_span=2y:T1", D(2016, 1, 1), 1.0), ("a:period_span=2y:T1", D(2017, 1, 1), 2.0)]
+
+
+def test_made_up_dates_are_refused_whatever_the_reasons_say(w, tmp_path, monkeypatch):
+    f = tmp_path / "list.json"
+    f.write_text(json.dumps({"tables": {"T1": ["2y"]}}))
+    monkeypatch.setattr(p, "MADE_UP_LIST", str(f))
+    why = tmp_path / "r.json"
+    why.write_text(json.dumps({"cbs_nl": {"T1": {"allow": {x: 99 for x in p.REASONS}, "why": "a test of the refusal"}}}))
+    w.catalogue("T1", "T2")
+    w.local("T1", OLD_X)
+    w.local("T2", OLD_X)                      # the same dates in a table that is not listed: school years
+    assert w.run("--apply", "--reasons", str(why)) == 1
+    assert w.last("T1")["state"] == "REFUSED" and "MADE_UP_DATES: about 2 rows" in w.last("T1")["why"][0]
+    assert w.last("T2")["state"] == "PUBLISHED"
+    assert not [k for _op, k in w.store.log if "T1" in k]
+    w.local("T1", NEW_X)                      # the table after a new pull
+    assert w.run("--apply", "--only", "T1") == 0 and w.last("T1")["state"] == "PUBLISHED"
+
+
+def test_another_span_mark_does_not_clear_a_listed_table(w, tmp_path, monkeypatch):
+    f = tmp_path / "list.json"
+    f.write_text(json.dumps({"tables": {"T1": ["week-0"]}}))
+    monkeypatch.setattr(p, "MADE_UP_LIST", str(f))
+    w.catalogue("T1")
+    w.local("T1", OLD_X + [("a:period_span=G2:T1", D(2016, 1, 1), 1.0)])
+    assert w.run("--apply") == 1 and w.last("T1")["state"] == "REFUSED"
+
+
+def test_a_period_without_a_date_is_published_only_with_its_mark(w):
+    w.catalogue("U1", "U2")
+    w.local("U1", BASE + [("a:period_undated=2000X011:T1", None, 5.0)])
+    w.local("U2", BASE + [("a", None, 5.0)])
+    assert w.run("--apply") == 1
+    assert w.last("U1")["state"] == "PUBLISHED" and "a:period_undated=2000X011:T1,,5.0" in w.csv_lines("U1")
+    assert w.last("U2")["state"] == "REFUSED" and w.last("U2")["why"][0].startswith("null_keys_or_dates: 1")
+
+
+def test_the_shipped_list_is_whole_and_an_empty_one_stops_the_run(tmp_path):
+    t = p.load_made_up()
+    assert {"85071NED", "37450", "85011NED", "82810NED", "82811NED", "81976NED", "80066ned", "80066eng", "60046ned",
+            "60046eng", "37117", "80004ned", "70895ned", "70895ENG"} <= set(t)
+    f = tmp_path / "e.json"
+    f.write_text('{"tables": {}}')
+    with pytest.raises(SystemExit):
+        p.load_made_up(str(f))
+
+
+def test_rows_that_only_the_served_csv_holds_are_a_loss_too(w):
+    """The CSV can be newer than the served parquet (the September derives)."""
+    w.local("T", MORE), w.served("T", BASE, csv_rows=MORE + [("z", D(2022, 1, 1), 5.0)]), w.catalogue("T")
+    assert w.run("--apply") == 1
+    r = w.last("T")
+    assert r["versus_parquet"]["lost_rows"] == 0 and r["versus_csv"]["lost_rows"] == 1 and r["state"] == "REFUSED"
+
+
+def test_a_reason_needs_a_sentence_and_a_known_name(tmp_path):
+    f = tmp_path / "r.json"
+    for bad in ({"allow": {"lost_rows": 5}}, {"allow": {"anything": 5}, "why": "a long enough sentence"},
+                {"allow": {"lost_rows": True}, "why": "a long enough sentence"}, {"why": "a long enough sentence"}):
+        f.write_text(json.dumps({"cbs_nl": {"T": bad}}))
+        with pytest.raises(SystemExit):
+            p.load_reasons(str(f), "cbs_nl")
+    f.write_text(json.dumps({"cbs_nl": {"T": {"allow": {"lost_rows": 5}, "why": "a long enough sentence"}}}))
+    assert p.load_reasons(str(f), "cbs_nl") == {"T": {"lost_rows": 5}}
+
+
+# ---------------------------------------------------------------- finished tables only
+
+@pytest.mark.parametrize("beside,ok", [
+    ("T.repull.json", False), ("T.ckpt.json", False), ("T.parquet.tmp", False),
+    ("T.part0.parquet", True),                      # an orphan of an old run, no marker and no checkpoint (R636)
+    ("T2.ckpt.json", True), ("_modified.json", True)])
+def test_a_table_in_flight_is_held(w, beside, ok):
+    f = w.local("T", MORE)
+    (f.parent / beside).write_bytes(b"{}")
+    good, held = p.inventory(str(f.parent), "cbs_nl")
+    assert (list(good), [t for t, _ in held]) == ((["T"], []) if ok else ([], ["T"]))
+
+
+def test_part_files_and_fresh_files_are_not_tables(w):
+    f = w.local("T", MORE)
+    w.local("T.part12", MORE), w.local("NEW", MORE, age=5)
+    (f.parent / "parts").mkdir()
+    good, held = p.inventory(str(f.parent), "cbs_nl")
+    assert list(good) == ["T"] and [t for t, _ in held] == ["NEW"]
+
+
+def test_gus_dbw_candidates_hold_their_area(w):
+    w.source = "gus_dbw"
+    f = w.local("area_16", MORE)
+    w.local("area_2", MORE), w.local("other", MORE)
+    (f.parent / "area_2.parquet.cand").write_bytes(b"")
+    good, held = p.inventory(str(f.parent), "gus_dbw")
+    assert list(good) == ["area_16"] and [t for t, _ in held] == ["area_2", "other"]
+
+
+def test_gus_dbw_publish_clears_the_crawlers_owed_record(w):
+    from jobs import gus_dbw_refresh as g
+    w.source = "gus_dbw"
+    f = w.local("area_16", MORE)
+    w.served("area_16", BASE), w.catalogue("area_16")
+    g.note_publish_owed(str(f.parent), 16, str(f), {}, {})
+    assert list(g.owed_areas(str(f.parent))[0]) == ["16"]
+    assert w.run() == 0 and list(g.owed_areas(str(f.parent))[0]) == ["16"], "a dry run pays nothing"
+    assert w.run("--apply") == 0 and g.owed_areas(str(f.parent)) == ({}, 0)
+
+
+def test_a_file_replaced_during_the_copy_is_held(w, monkeypatch):
+    f = w.local("T", MORE)
+    w.served("T", BASE), w.catalogue("T")
+    real = p.shutil.copyfile
+
+    def copy(a, b):
+        real(a, b)
+        os.utime(f, (1, 1))
+    monkeypatch.setattr(p.shutil, "copyfile", copy)
+    w.run("--apply")
+    assert w.last("T")["state"] == "HELD" and w.store.log == []
+
+
+def test_an_uncatalogued_table_is_reported_and_needs_its_name(w):
+    w.local("T", MORE), w.local("N", MORE), w.served("T", BASE), w.catalogue("T")
+    assert w.run("--apply") == 0 and w.pk("N") not in w.store.o
+    plan = json.loads(sorted((w.work / "cbs_nl").glob("plan_*.json"))[-1].read_text())
+    assert plan["not_catalogued"] == ["N"]
+    assert w.run("--apply", "--only", "N") == 1 and w.pk("N") not in w.store.o
+    with pytest.raises(SystemExit):
+        w.run("--apply", "--new-tables")
+    assert w.run("--apply", "--only", "N", "--new-tables") == 0 and w.pk("N") in w.store.o and w.ck("N") in w.store.o
+
+
+# ---------------------------------------------------------------- races, crashes, resume
+
+def test_another_writer_between_the_compare_and_the_put_wins(w, monkeypatch):
+    w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+    real = w.store.put_file_if
+
+    def put(key, *a, **k):
+        w.store.seed(w.pk("T"), b"another writer")
+        return real(key, *a, **k)
+    w.store.put_file_if = put
+    assert w.run("--apply") == 1
+    assert w.last("T")["state"] == "FAILED" and w.store.o[w.pk("T")]["b"] == b"another writer"
+
+
+@pytest.mark.parametrize("mode", ["before", "after"])
+@pytest.mark.parametrize("which", ["pk", "ck"])
+def test_a_lost_answer_is_settled_by_asking_the_store(w, mode, which):
+    w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+    w.store.fail[getattr(w, which)("T")] = mode
+    assert w.run("--apply") == 0 and w.last("T")["state"] == "PUBLISHED" and len(w.csv_lines("T")) == 7
+
+
+@pytest.mark.parametrize("step", ["backup", "pk", "ck", "readback"])
+def test_a_run_killed_at_any_step_is_completed_by_the_next(w, step, monkeypatch):
+    class Killed(BaseException):
+        pass
+    w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+    old_csv, old_pq = w.store.o[w.ck("T")]["b"], w.store.o[w.pk("T")]["b"]
+    put, down, copy = w.store.put_file_if, w.store.download, w.store.copy_if
+
+    def kput(key, *a, **k):
+        r = put(key, *a, **k)
+        if step in ("pk", "ck") and key == getattr(w, step)("T"):
+            raise Killed
+        return r
+
+    def kdown(key, dst, if_match=None):
+        if step == "readback" and if_match is None:
+            raise Killed
+        return down(key, dst, if_match)
+
+    def kcopy(*a):
+        copy(*a)
+        if step == "backup":
+            raise Killed
+    w.store.put_file_if, w.store.download, w.store.copy_if = kput, kdown, kcopy
+    with pytest.raises(Killed):
+        w.run("--apply")
+    w.store.put_file_if, w.store.download, w.store.copy_if = put, down, copy
+    monkeypatch.setattr(p, "now_utc", lambda: dt.datetime(2030, 1, 1, tzinfo=dt.timezone.utc))      # a later stamp
+    assert w.run("--apply") == 0
+    assert w.store.o[w.pk("T")]["b"] == (w.data / "cbs_nl" / "T.parquet").read_bytes() and len(w.csv_lines("T")) == 7
+    assert any(v["b"] == old_csv for k, v in w.store.o.items() if k.startswith("_backup/")), "the first version is kept"
+    assert w.last("T")["state"] in ("PUBLISHED", "CURRENT"), "the completed table has its proof"
+    assert w.run("--rollback", "T", "--apply") == 0
+    assert w.store.o[w.ck("T")]["b"] == old_csv and w.store.o[w.pk("T")]["b"] == old_pq, "both objects go back"
+
+
+def test_a_torn_receipt_line_is_skipped(w):
+    w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+    assert w.run("--apply") == 0
+    with open(w.work / "cbs_nl" / "receipts.jsonl", "a", encoding="utf-8") as f:
+        f.write('{"table": "T", "sta')
+    w.store.log.clear()
+    assert w.run("--apply") == 0 and w.store.log == []
+
+
+def test_rollback_restores_both_and_leaves_a_later_write_alone(w):
+    w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+    old = {k: v["b"] for k, v in w.store.o.items()}
+    w.run("--apply")
+    ours = w.store.o[w.ck("T")]["b"]
+    assert w.run("--rollback", "T") == 0 and w.store.o[w.ck("T")]["b"] == ours, "a dry run restores nothing"
+    assert w.run("--rollback", "T", "--apply") == 0
+    assert {k: w.store.o[k]["b"] for k in old} == old and w.store.o[w.ck("T")]["enc"] == "gzip"
+    assert w.run("--apply") == 0 and w.store.o[w.ck("T")]["b"] == ours, "a rolled-back table is due again"
+    w.store.seed(w.pk("T"), b"later")
+    w.run("--rollback", "T", "--apply")
+    assert w.store.o[w.pk("T")]["b"] == b"later"
+
+
+# ---------------------------------------------------------------- the lock and the limits
+
+def test_a_live_owner_of_the_lock_stops_the_run(w, monkeypatch):
+    w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+    monkeypatch.setattr(writer_lock, "owner", lambda name: {"pid": 1, "what": "a derive"})
+    monkeypatch.setattr(writer_lock, "acquire", lambda name, what="": False)
+    with pytest.raises(SystemExit, match="REFUSING"):
+        w.run("--apply")
+    assert w.store.log == []
+
+
+def test_the_lock_is_the_machines_and_the_list_is_the_updaters(tmp_path, monkeypatch):
+    from updater import orchestrate
+    assert set(writer_lock.LOCAL_CRAWLS) == orchestrate.FIRSTPASS_DIRS == set(p.SOURCES)
+    assert writer_lock.lock_path("publish_cbs_nl") == os.path.join(writer_lock.LIVE_LOGS, "publish_cbs_nl.lock")
+    assert writer_lock.lock_path("statcan_lane").startswith(writer_lock.LOCK_DIR)
+    assert "econfindatalibrary\\logs" not in writer_lock.LIVE_LOGS, "conftest keeps the real folder out of a test"
+    monkeypatch.setattr(writer_lock, "LIVE_LOGS", str(tmp_path / "absent"))
+    assert writer_lock.lock_path("publish_cbs_nl").startswith(writer_lock.LOCK_DIR)
+
+
+def test_the_stop_file_and_the_table_limit_end_the_run_as_not_complete(w):
+    for t in ("A", "B"):
+        w.local(t, MORE), w.served(t, BASE)
+    w.catalogue("A", "B")
+    assert w.run("--apply", "--max-tables", "1") == 3 and len([k for k in w.store.log if k[0] == "put"]) == 2
+    (w.work / "STOP").write_text("")
+    assert w.run("--apply") == 3 and len([k for k in w.store.log if k[0] == "put"]) == 2
+    (w.work / "STOP").unlink()
+    assert w.run("--apply") == 0
+
+
+def test_an_empty_listing_refuses_instead_of_calling_every_table_new(w):
+    w.local("T", MORE), w.catalogue("T")
+    with pytest.raises(SystemExit, match="REFUSING"):
+        w.run("--apply")
+
+
+def test_three_failures_in_a_row_stop_the_run(w):
+    for t in "ABCDE":
+        w.local(t, MORE), w.served(t, BASE)
+    w.catalogue(*"ABCDE")
+    w.store.copy_if = lambda *a: (_ for _ in ()).throw(ConnectionError("no"))
+    assert w.run("--apply") == 1
+    rec = p.read_receipts(str(w.work / "cbs_nl" / "receipts.jsonl"))
+    assert [r["state"] for r in rec] == ["FAILED"] * 3 and rec[0]["why"] == ["ConnectionError"]
+
+
+# ---------------------------------------------------------------- the real store class: what R2 is asked
+
+def test_r2_put_file_if_sends_one_conditional_put(tmp_path):
+    from botocore.exceptions import ClientError
+    from updater import blob
+    sent = []
+
+    class S3:
+        def put_object(self, **kw):
+            sent.append({**kw, "Body": kw["Body"].read()})
+            if kw.get("IfMatch") == '"stale"':
+                raise ClientError({"Error": {"Code": "PreconditionFailed"},
+                                   "ResponseMetadata": {"HTTPStatusCode": 412}}, "PutObject")
+            return {"ETag": '"new"'}
+    r2 = blob.R2Blob()
+    r2._client = S3()
+    f = tmp_path / "x.gz"
+    f.write_bytes(gzip.compress(b"a", mtime=0))
+    assert r2.put_file_if("series/x%3A1.csv", str(f), if_match="old", gzip_csv=True, metadata={"rows": "1"}) == "new"
+    assert sent[0]["IfMatch"] == '"old"' and sent[0]["ContentEncoding"] == "gzip" and sent[0]["Metadata"] == {"rows": "1"}
+    assert r2.put_file_if("clean_full/s/t.parquet", str(f), if_none_match=True) == "new" and sent[1]["IfNoneMatch"] == "*"
+    assert r2.put_file_if("clean_full/s/t.parquet", str(f), if_match="stale") is None
+    f.write_bytes(b"plain")
+    with pytest.raises(ValueError):
+        r2.put_file_if("series/x%3A1.csv", str(f), if_match="old", gzip_csv=True)
+    for bad in ({}, {"if_match": "a", "if_none_match": True}, {"if_match": ""}):
+        with pytest.raises(ValueError):
+            r2.put_file_if("k", str(f), **bad)
+    assert len(sent) == 3
+
+
+def test_the_self_hosted_twin_keeps_the_same_conditions(tmp_path):
+    from updater import blob
+    sys.path.insert(0, os.path.join(ROOT, "tools", "selfhost"))
+    from blobstore import BlobStore
+    BlobStore(str(tmp_path / "blobs"), create=True)
+    sb = blob.SelfhostBlob(root=str(tmp_path / "blobs"))
+    f = tmp_path / "x.gz"
+    f.write_bytes(gzip.compress(b"a", mtime=0))
+    key = "series/cbs_nl%3AT.csv"
+    tag = sb.put_file_if(key, str(f), if_none_match=True, gzip_csv=True, metadata={"rows": "1"})
+    assert tag == p.file_md5(str(f)) and sb.put_file_if(key, str(f), if_none_match=True, gzip_csv=True) is None
+    assert sb.list_meta("series/")[key]["etag"] == tag
+    sb.copy_if(key, "_backup/a", tag)
+    assert sb.head_meta("_backup/a")["ContentEncoding"] == "gzip"
+    with pytest.raises(RuntimeError):
+        sb.copy_if(key, "_backup/b", "other")
+    assert sb.download(key, str(tmp_path / "o"), tag) == tag
+
+
+# ---------------------------------------------------------------- the catalogue side
+
+def test_the_cataloguer_lists_only_what_is_served(monkeypatch):
+    from tools import catalog_table_grain as c
+    from updater import blob
+    keys = ["clean_full/cbs_nl/A.parquet", "clean_full/cbs_nl/B.parquet", "series/cbs_nl%3AA.csv", "series/cbs_nl%3AC.csv"]
+    monkeypatch.setattr(blob.R2Blob, "list_keys", lambda self, pre: [k for k in keys if k.startswith(pre)])
+    assert c._served_tables("cbs_nl") == {"A"} and c._served_tables("ilo") is None
+
+
+def test_no_dates_are_written_for_a_table_of_the_known_defects_list(w, tmp_path):
+    from tools import catalog_table_grain as c
+    w.catalogue("37448", "T")
+    con = sqlite3.connect(tmp_path / "catalog.db")
+    f = tmp_path / "dates.tsv"
+    f.write_text("cbs_nl:37448\t1999-12-31\t2027-07-31\ncbs_nl:T\t2020-01-01\t2021-01-01\n")
+    c.refresh_dates(con, {"cbs_nl"}, str(f), True)
+    assert dict((r[0], r[1:]) for r in con.execute("SELECT series_id, start_date, end_date FROM series")) == {
+        "cbs_nl:37448": ("1900-01-01", "1901-01-01"), "cbs_nl:T": ("2020-01-01", "2021-01-01")}
+    assert (tmp_path / "dates.tsv.ids").read_text() == "cbs_nl:T\n"
+    con.close()
+
+
+def test_dates_are_refreshed_from_published_tables_only(w, tmp_path):
+    from tools import catalog_table_grain as c
+    w.catalogue("T", "U")
+    con = sqlite3.connect(tmp_path / "catalog.db")
+    f = tmp_path / "dates.tsv"
+    f.write_text("cbs_nl:T\t2020-01-01\t2021-01-01\ncbs_nl:GONE\t2020-01-01\t2021-01-01\n")
+    get = lambda: dict((r[0], r[1:]) for r in con.execute("SELECT series_id, start_date, end_date FROM series"))  # noqa: E731
+    c.refresh_dates(con, {"cbs_nl"}, str(f), False)
+    assert get()["cbs_nl:T"] == ("1900-01-01", "1901-01-01")
+    c.refresh_dates(con, {"cbs_nl"}, str(f), True)
+    assert get() == {"cbs_nl:T": ("2020-01-01", "2021-01-01"), "cbs_nl:U": ("1900-01-01", "1901-01-01")}
+    assert (tmp_path / "dates.tsv.ids").read_text() == "cbs_nl:T\n"
+    f.write_text("cbs_nl:T\tNone\t2021-01-01\n")
+    with pytest.raises(SystemExit):
+        c.refresh_dates(con, {"cbs_nl"}, str(f), True)
+    con.close()

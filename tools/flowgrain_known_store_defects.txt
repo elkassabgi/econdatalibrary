@@ -26,3 +26,26 @@ cbs_nl:81976NED	yyyyX0.. codes dated +2 years; whole range: shown 2013 only, CBS
 cbs_nl:37488	yyyyX0.. codes dated +2 years; end: shown 2004, CBS 2002 1st-3rd quarter
 cbs_nl:37488eng	yyyyX0.. codes dated +2 years; end: shown 2004, CBS 2002 1st-3rd quarter
 cbs_nl:37448	yyyyX0.. codes dated +2 years; end: right today (2025-09-01); the next publish would make it 2027-07-31, CBS 2025X000 is January-September 2025
+cbs_nl:60009	yyyyX0.. codes dated +2 years; end wrong: our dates 1996-12-31 to 2002-07-31, CBS labels 1996-01-01 to 2000-12-31
+cbs_nl:60010	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2002-07-31 to 2002-07-31, CBS labels 1995-01-01 to 2000-12-31
+cbs_nl:60020	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2002-07-31 to 2002-07-31, CBS labels 1995-01-01 to 2000-12-31
+cbs_nl:60047ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 1994-07-31 to 2009-07-31, CBS labels 1992-01-01 to 2007-12-31
+cbs_nl:70045	yyyyX0.. codes dated +2 years; end wrong: our dates 2001-01-01 to 2007-07-31, CBS labels 2001-01-01 to 2005-12-31
+cbs_nl:70254NED	yyyyX0.. codes dated +2 years; end wrong: our dates 1990-12-31 to 2003-07-31, CBS labels 1990-01-01 to 2001-12-31
+cbs_nl:70703ned	yyyyX0.. codes dated +2 years; end wrong: our dates 1995-01-01 to 2027-07-31, CBS labels 1995-01-01 to 2028-08-28
+cbs_nl:70742ned	yyyyX0.. codes dated +2 years; end wrong: our dates 1993-09-30 to 2006-07-31, CBS labels 1993-09-30 to 2005-12-31
+cbs_nl:71020ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2002-07-31 to 2010-07-31, CBS labels 1999-09-24 to 2008-09-26
+cbs_nl:71038ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2002-07-31 to 2010-07-31, CBS labels 1999-09-24 to 2008-09-26
+cbs_nl:71040ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2002-07-31 to 2010-07-31, CBS labels 1999-09-24 to 2008-09-26
+cbs_nl:71051ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2002-07-31 to 2010-07-31, CBS labels 1999-09-24 to 2008-09-26
+cbs_nl:71540ned	yyyyX0.. codes dated +2 years; end wrong: our dates 1995-12-31 to 2012-07-31, CBS labels 1995-01-01 to 2010-12-31
+cbs_nl:71772ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2007-07-31 to 2010-07-31, CBS labels 2003-08-01 to 2008-07-31
+cbs_nl:71775ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2007-07-31 to 2009-07-31, CBS labels 2004-01-01 to 2008-12-31
+cbs_nl:71813ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2008-07-31 to 2010-07-31, CBS labels 2006-01-01 to 2009-12-31
+cbs_nl:71885ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 1999-07-31 to 2013-07-31, CBS labels 1997-01-01 to 2014-12-31
+cbs_nl:7219WEER	yyyyX0.. codes dated +2 years; start wrong: our dates 1962-07-31 to 2000-02-01, CBS labels 1931-01-01 to 2000-02-29
+cbs_nl:7258BAAN	yyyyX0.. codes dated +2 years; end wrong: our dates 1993-09-30 to 2003-07-31, CBS labels 1993-09-30 to 2001-12-31
+cbs_nl:7313MTSR	yyyyX0.. codes dated +2 years; end wrong: our dates 1993-09-30 to 2006-07-31, CBS labels 1993-09-30 to 2005-12-31
+cbs_nl:80339ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2008-07-31 to 2011-07-31, CBS labels 2006-12-01 to 2009-12-31
+cbs_nl:80396ned	yyyyX0.. codes dated +2 years; whole range wrong: our dates 2002-07-31 to 2018-07-31, CBS labels 1999-09-24 to 2016-09-30
+cbs_nl:CDIENST1	yyyyX0.. codes dated +2 years; end wrong: our dates 1984-12-01 to 1998-07-31, CBS labels 1984-12-01 to 1996-12-31

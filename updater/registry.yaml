@@ -686,45 +686,35 @@ sources:
   scripts:
   - jobs/ingest_cbs_nl.py
   strategy: overwrite_if_changed
-  strategy_reason: CBS OData catalog exposes a per-table 'Modified' field already retrieved by get_catalog (used only as Title
-    today); gate each table re-pull on Modified vs a stored manifest and overwrite the per-table parquet only when it moved.
+  strategy_reason: CBS OData catalog exposes a per-table 'Modified' stamp. The crawler re-pulls a held table when that stamp is
+    newer than the vintage in _modified.json, and replaces the per-table parquet only when the new crawl is complete.
   cadence: irregular
   refresh_cost: large
   out_dir: cbs_nl
   review: true
   adapter:
-    vintage_signal: The 'Modified' timestamp per table from opendata.cbs.nl/ODataCatalog/Tables -- compare to a stored manifest
-      of last-seen Modified per tableId; today the code reads Modified but never uses it for freshness (per-table gate is
-      only os.path.exists).
+    vintage_signal: The 'Modified' timestamp per table from opendata.cbs.nl/ODataCatalog/Tables, compared with _modified.json
+      (jobs/ingest_cbs_nl.py repull_verdict). A held table over 25,000,000 rows is re-pulled by the big lane, at most one per
+      pass, after the ordinary tables.
     since_param: n/a
-    out_paths_note: 'per-table files -- one {tableId}.parquet per CBS table under data/clean_full/cbs_nl/ (~2180 files); huge
-      tables flush {tableId}.part{i}.parquet + {tableId}.ckpt.json then concatenate. WARNING: dir currently has 139 leftover
-      .ckpt.json + 164 .part*.parquet -- a plain re-run RESUMES mid-download tables from saved $skip rather than starting
-      clean.'
+    out_paths_note: 'per-table files -- one {tableId}.parquet per CBS table under data/clean_full/cbs_nl/; large tables flush
+      {tableId}.part{i}.parquet + {tableId}.ckpt.json, then concatenate and replace the final in one step. THE CRAWLER SENDS
+      NOTHING TO USERS: tools/publish_local_crawl.py --source cbs_nl does, as a separate reviewed run.'
     rate_note: No API key (keyless OData). Sleeps 60s on 503/429, 0.5s between pages, 0.3s between tables; UA identifies the
       library.
     key_env: none
     confidence: medium
-    open_question: 'Wiring needed: replace the os.path.exists short-circuit with a Modified-vs-manifest comparison, and clean
-      up the 139 stale .ckpt.json/164 .part files (resume relies on STABLE $skip order -- if upstream reorders between runs
-      the resumed offset can double-count/drop). Note OData v3 supports $filter on Period, so a future S2 date-extend is possible
-      but not wired.'
+    open_question: 'Publishing is not scheduled: who runs tools/publish_local_crawl.py, and how often. Resume relies on a STABLE
+      $skip order.'
   matrix:
     refresh_mechanism:
-    - skip-if-series-exists
+    - per-table Modified stamp vs manifest, then a full re-pull of that table
     force_refresh_procedure:
-    - 'Delete the per-table parquet(s) you want re-pulled (the whole dir for a complete fresh pull) plus any stale checkpoint/part
-      files, then run. Full fresh: rm -rf D:/research/econfindatalibrary/data/clean_full/cbs_nl/* ; python.exe D:/research/econfindatalibrary/jobs/ingest_cbs_nl.py   (single
-      table: del the *.parquet plus *.ckpt.json/*.part*.parquet for that id, then: python.exe jobs/ingest_cbs_nl.py --only=83439NED).
-      NOTE: 139 tables currently have leftover .ckpt.json + 164 .part*.parquet files in the dir; a plain re-run RESUMES those
-      mid-download tables from their saved $skip offset rather than starting clean.'
+    - 'NEVER delete a held parquet. python jobs/ingest_cbs_nl.py --repull=<table id>:<reason> records a request; the guard''s crawler takes
+      it on its next pass and keeps the held copy until the new crawl is complete.'
     incremental_path:
-    - 'Not feasible against the existing parquet layout without code changes: (a) read the per-table ''Modified'' field from
-      the OData catalog into get_catalog and compare to a stored manifest of last-seen Modified per table to decide which
-      tables to re-pull; (b) replace the os.path.exists short-circuit with that comparison; (c) for true since=last_obs delta,
-      CBS OData v3 supports $filter on the Period dimension, so ingest_table could add &$filter=startswith(Perioden,...) or
-      a Period>=cutoff clause and APPEND to the existing parquet (currently it always writes a fresh single file per table).
-      All three are code changes; nothing wired today.'
+    - 'Whole table at each revision. CBS OData v3 supports $filter on the Period dimension, but CBS also revises old periods, so
+      an append of new periods only would keep superseded values.'
     keys_or_blockers:
     - 'No API key. Keyless OData. Rate-limit handling: sleeps 60s on 503/429, 0.5s between pages, 0.3s between tables; UA
       header identifies the library. No env vars required.'

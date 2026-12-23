@@ -15,7 +15,7 @@ Run: python jobs/ingest_cbs_nl.py
      python jobs/ingest_cbs_nl.py --only 83439NED,37230NED
 """
 from __future__ import annotations
-import datetime as dt, json, os, re, sys, time, urllib.parse
+import datetime as dt, json, os, re, sys, time, unicodedata, urllib.parse
 import pyarrow as pa, pyarrow.parquet as pq
 import requests
 
@@ -137,6 +137,22 @@ TITLE_FAIL_LIMIT = 5      # consecutive title-fetch failures before the table is
 # ceiling the caller can forget is not a ceiling, so it lives here, not in the caller.
 REPULL_MAX_ROWS = 25_000_000
 
+# THE BIG LANE (2026-12-23). Until now a revised table over REPULL_MAX_ROWS was only RECORDED, "for an
+# explicit decision" - and nothing in this file could carry that decision out: --repull met the same
+# ceiling and was closed. So these tables were frozen for ever. Measured 2026-12-23 against CBS's
+# catalogue: 8 held tables (5 on 2026-09-07), 304,508,888 CBS rows, about 30,500 pages.
+#
+# The ceiling was there so that a few outliers cannot hold up the 6,000 ordinary tables. That
+# reason is kept: the ordinary loop still steps over them, and AFTER it the pass takes at most ONE
+# big table (pick_big_repull). A pass that is killed resumes it from its checkpoint, because the
+# marker and the parts are the ones every re-pull uses. A table is taken again only
+# BIG_REPULL_MIN_DAYS after its last one, so a table CBS stamps daily cannot fill every pass.
+BIG_REPULL_MIN_DAYS = 25
+# Over this the table cannot be served as one CSV (tools/derive_one.py MAX_ROWS: 37824 and 37731), so a
+# re-pull of days would reach nobody. Kept equal to that constant by tests/test_cbs_big_lane.py.
+BIG_REPULL_MAX_ROWS = 750_000_000
+BIG_DONE_FILE = "_repull_big_done.json"   # {tid: {"upstream_modified", "noted"}} - when the lane last took it
+
 
 def _mod_path(out_dir: str) -> str:
     return os.path.join(out_dir, MODIFIED_FILE)
@@ -255,8 +271,8 @@ def record_repull_requests(out_dir: str, tids, reason: str) -> None:
     So this records a REQUEST, in the store, for the crawler the guard runs - the same shape
     as --accept-shrink (R598/R600), and never a second crawler. The request behaves exactly
     like a real revision: it persists until the re-pull SUCCEEDS, so a transient failure is
-    retried next pass, and it is consumed by the explicit terminal verdicts (NOT_RETRIED,
-    TOO_BIG), so a deterministic failure cannot loop - the ZERO and REFUSED registries stop
+    retried next pass, and it is consumed by the explicit terminal verdict (NOT_RETRIED; a table over
+    REPULL_MAX_ROWS waits for the big lane instead), so a deterministic failure cannot loop - the ZERO and REFUSED registries stop
     it exactly as they stop a CBS-driven re-pull (R589).
 
     KNOWN LIMIT, stated so nobody relies on the opposite: a request does NOT override a ZERO or
@@ -563,6 +579,50 @@ def repull_verdict(out_dir: str, table_id: str, modified: str, out_path: str, ro
     return held
 
 
+def _load_registry(out_dir: str, fname: str) -> dict:
+    try:
+        with open(os.path.join(out_dir, fname), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:                                               # noqa: BLE001
+        return {}
+
+
+def pick_big_repull(out_dir: str, tables: list) -> dict | None:
+    """The ONE over-ceiling table this pass re-pulls after the ordinary loop, or None.
+
+    Order: a big re-pull already in flight (its checkpoint is work done), then an operator's
+    --repull request, then the revision that has waited longest. `tables` is CBS's catalogue as this
+    pass read it, so a withdrawn table is never picked."""
+    done = _load_registry(out_dir, BIG_DONE_FILE)
+    requests_ = load_repull_requests(out_dir)
+    cands = []
+    for t in tables:
+        tid, modified = t.get("Identifier", ""), t.get("Modified") or ""
+        out_path = os.path.join(out_dir, f"{tid}.parquet")
+        if not tid or not modified or not os.path.exists(out_path) or broken_recently(out_dir, tid):
+            continue
+        try:
+            rows = pq.read_metadata(out_path).num_rows
+        except Exception:                                           # noqa: BLE001
+            continue                  # an unreadable held copy is a person's problem, not a re-pull's
+        if not REPULL_MAX_ROWS < rows <= BIG_REPULL_MAX_ROWS:
+            continue
+        if repull_verdict(out_dir, tid, modified, out_path, rows) != "TOO_BIG":
+            continue
+        in_flight = repull_in_flight(out_dir, tid) == modified
+        asked = tid in requests_
+        if not in_flight and not asked:
+            try:
+                last = dt.datetime.fromisoformat(done.get(tid, {}).get("noted", ""))
+                if (dt.datetime.now() - last).days < BIG_REPULL_MIN_DAYS:
+                    continue
+            except ValueError:
+                pass                  # never taken
+        cands.append(((not in_flight, not asked, modified, tid), t))
+    return min(cands, key=lambda c: c[0])[1] if cands else None
+
+
 def _repull_marker(out_dir: str, table_id: str) -> str:
     return os.path.join(out_dir, table_id + ".repull.json")
 
@@ -752,7 +812,13 @@ def parse_cbs_period_ex(s: str) -> tuple[dt.date | None, str | None]:
             # whose measures (graduates, enrolments) are realised when the year ends.
             if rest[:2] == "SJ":          # schooljaar
                 return (dt.date(yr + 1, 7, 31), None)
-            if rest == "X000":
+            if _X_CODE.match(s):
+                # NEVER DATED FROM ITS SHAPE (2026-12-23). _x_period reads CBS's Title, or stores the row with no
+                # date. Until then X000..X099 were written as year + 2, 31 July. That is right only for a span of
+                # two school years; CBS uses these codes for 5-year spans, week 0, day numbers, seasons and
+                # definitions, so users got dates that nobody published ('1861 tot 1866' as 1863-07-31,
+                # '2001 februari 01-01' as 2003-07-31). X100..X999 were dropped. The history of the rule:
+                #
                 # CBS's generic "other period" slot: 15 meanings across 55 tables ("week 0
                 # (3 dagen)", "januari-september", "Standaardfout", 5-year spans, "Oude
                 # methode" school years ...) and the ONLY code family of 8 served tables
@@ -791,12 +857,7 @@ def parse_cbs_period_ex(s: str) -> tuple[dt.date | None, str | None]:
                 # with a period CBS does not treat as a period is the owner's call - see R1079,
                 # where 1,038 of these rows turned out to be published STANDARD ERRORS and a
                 # "repair" would have deleted them.
-                _discard("X000-legacy-dated", s)
-                return (dt.date(yr + 2, 7, 31), None)
-            # Span of TWO academic years starting at yr, so it ends with the year
-            # beginning yr+1 -> July of yr+2 ('2003X001' is titled "2003/'04 - 2004/'05").
-            if rest[:2] == "X0":          # two-school-year span
-                return (dt.date(yr + 2, 7, 31), None)
+                return (None, None)
             # MULTI-PERIOD AGGREGATES (G2-G5, XX, TM, VJ) ARE NOT DATED HERE. Their shape
             # does not carry their meaning, and one of them proved it: 70267NED titles
             # '1996VJ08' "1995 september - 1996 augustus" (the code's month ENDS the year)
@@ -927,6 +988,151 @@ def parse_cbs_title(title: str) -> tuple[dt.date | None, str | None]:
         yr = int(m.group(1))
         return (dt.date(yr, 12, 31), None) if _year_ok(yr) else (None, None)
     return (None, None)
+
+
+# ---- CBS's X codes: '<year>X<3 digits>' is a slot for "another period". Only the Title says which. ----
+# With them the four families that no rule read, so that their rows were dropped: M3nn (a moving three months, "1988
+# december - 1989 februari"), VSnn (the year so far, "2001 januari-maart"), XJnn and XWnn (a second value of a year or
+# quarter, "2008 4e kwartaal voor revisie").
+UNDATED = "undated:"                 # tag prefix: CBS published the row, and no date can be read for its period
+_X_CODE = re.compile(r"\d{4}(?:X\d|M3|VS|XJ|XW)\d\d\Z", re.I)
+_X_MONTHS = {**_MONTHS, **{m[:3]: i for m, i in _MONTHS.items()}, "mrt": 3, "sept": 9,
+             "meii": 5, "sepbember": 9}   # the last two: CBS's own typing errors in 37117
+_XM = "(" + "|".join(sorted(_X_MONTHS, key=len, reverse=True)) + ")"
+_XQ = r"([1-4])(?:e|st|nd|rd|th)"
+_X_SCHOOL = re.compile(r"""(\d{4})/['"]\d\d ?(?:-|naar|tot|to) ?(\d{4})/['"]\d\d\Z""")   # 71893ned types one " for '
+_X_SCHOOL_BY = re.compile(r"(\d{4})/'\d\d (\D+)\Z")
+_X_YEARS = re.compile("(\\d{4}) ?(?:[-/\u2013]| tot | t/m | to ) ?(\\d{4})\\Z")
+_X_DAYS = re.compile(rf"(\d{{4}}) (\d{{1,2}}) {_XM} ?- ?(?:(\d{{4}}) )?(\d{{1,2}}) {_XM}\Z", re.I)
+_X_MONTHS_RANGE = re.compile(rf"(\d{{4}}) {_XM}\.? ?[-/] ?(\d{{4}}) {_XM}\.?\Z", re.I)
+_X_DAY_SPAN = re.compile(rf"(\d{{1,2}}) {_XM} (\d{{4}}) (?:tot|t/m|-) (\d{{1,2}}) {_XM} (\d{{4}})\Z", re.I)
+_X_OF_YEARS = re.compile(r"([A-Za-z][A-Za-z ]*) (\d{4}) ?(?:[-/]|tot|to) ?(\d{4})\Z", re.I)
+_X_NUMERIC_DAY = re.compile(r"(\d\d)-(\d\d)-(\d{4})(?: (\D+))?\Z")
+_X_QUARTER_BY = re.compile(rf"{_XQ} (?:kwartaal|quarter) (\D+)\Z", re.I)
+_X_TOTAL = re.compile(r"(Totaal (?:op|aantal) \w+)(?: in)? (\d{4})\Z", re.I)
+_X_MONTHS_YEAR = re.compile(rf"({_XM} ?(?:-|t/m) ?{_XM}) (\d{{4}})\Z", re.I)
+_X_DAY = re.compile(rf"(\d{{1,2}}) {_XM}(?: (\D+))?\Z", re.I)
+_X_MONTH_BY = re.compile(rf"{_XM} ([a-z][a-z ]+)\Z", re.I)
+_X_WINTER = re.compile(r"(\d{4})[/ ](\d{4}) winterperiode\Z", re.I)
+_X_ISSUE = re.compile(rf"{_XM} (\d\d)-(\d\d)\Z", re.I)
+_X_WEEK0 = re.compile(r"week 0 \(\d+ (?:dag|dagen|day|days)\)\Z", re.I)
+_X_WEEKS = re.compile(r"week (\d\d?) - \d\d?\b", re.I)
+_X_QUARTERS = re.compile(rf"{_XQ} ?- ?{_XQ} (?:kwartaal|quarter)\Z", re.I)
+_X_MONTH_SPAN = re.compile(rf"{_XM} ?(?:-|t/m|tot en met) ?{_XM}\Z", re.I)
+_X_PART = re.compile(rf"\b{_XM}\b|kwartaal|quarter|week|halfjaar|half.year", re.I)
+
+
+# A year that says WHO or WHAT is counted, not WHEN: CBS declares it a plain Dimension, and the table has no TimeDimension.
+# 82926NED, "Startjaar" beside "4 jaar na startjaar": a figure measured in 2020 was dated 2017-07-31 (census 2026-12-23,
+# 29 held tables). Such a row is kept with no date, and the year stays in the key.
+_CLASS_YEAR = re.compile(r"bouwjaar|yearofconstruction|huwelijksjaar|immigratie|startjaar|geboorte", re.I)
+
+
+def _slug(s: str) -> str:
+    s = "".join(c for c in unicodedata.normalize("NFD", s) if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+
+
+def _x_period(code: str, title) -> tuple[dt.date | None, str | None]:
+    """(date, tag) of an X code from CBS's Title; (None, UNDATED + code) when the Title does not give one.
+
+    NO DATE IS THE ANSWER for a Title this cannot read: the row is kept with an empty date and the code in its key, so
+    nothing CBS published is lost (R1079) and nothing is invented. Dates follow the conventions of this file: a span has
+    its FIRST day, a whole year 31 December. The tag names the KIND of period, never the period itself, so the values of
+    one kind form one series beside the ordinary ones. Written against CBS's own titles of every held table
+    (2026-12-23); the cases are pinned in tests/test_cbs_x_codes.py."""
+    c = code.strip().upper()
+    cy, none = int(c[:4]), (None, UNDATED + c)
+    t = " ".join(str(title or "").replace("*", " ").split())
+
+    def day(y, m, d):
+        try:
+            return dt.date(y, m, d) if _year_ok(y) else None
+        except ValueError:
+            return None
+
+    def dated(d, tag):
+        return (d, tag) if d else none
+    m = _X_SCHOOL.match(t)
+    if m and int(m.group(2)) == int(m.group(1)) + 1:
+        # Two school years: the end, as SJ codes. 71772ned's codes hold the END year ('2005X001'), and its old dates were
+        # two years late: the mark proves to tools/publish_local_crawl.py that its file is a new one.
+        return dated(day(int(m.group(1)) + 2, 7, 31), None if int(m.group(1)) == cy else "2-school-years")
+    m = _X_SCHOOL_BY.match(t)                                     # 71291ned: "2012/'13 Oude methode"
+    if m:
+        return dated(day(int(m.group(1)) + 1, 7, 31), _slug(m.group(2)))
+    m = _X_YEARS.match(t)
+    if m and int(m.group(2)) > int(m.group(1)):
+        return dated(day(int(m.group(1)), 1, 1), f"{int(m.group(2)) - int(m.group(1))}y")
+    m = _X_DAYS.match(t)
+    if m:
+        y, m1, m2 = int(m.group(1)), _X_MONTHS[m.group(3).lower()], _X_MONTHS[m.group(6).lower()]
+        a = day(y, m1, int(m.group(2)))
+        b = day(int(m.group(4)) if m.group(4) else y + (m2 < m1), m2, int(m.group(5)))
+        n = (b - a).days + 1 if a and b else 0
+        return (a, f"{n}d") if 1 <= n <= 31 else none             # longer: a typing error of CBS
+    m = _X_MONTHS_RANGE.match(t)
+    if m:
+        y, m1 = int(m.group(1)), _X_MONTHS[m.group(2).lower()]
+        n = (int(m.group(3)) - y) * 12 + _X_MONTHS[m.group(4).lower()] - m1 + 1
+        return dated(day(y, m1, 1), f"{n}m") if n > 0 else none
+    m = _X_DAY_SPAN.match(t)                                      # 71020ned: "24 september 1999 tot 29 september 2000"
+    if m:
+        a = day(int(m.group(3)), _X_MONTHS[m.group(2).lower()], int(m.group(1)))
+        b = day(int(m.group(6)), _X_MONTHS[m.group(5).lower()], int(m.group(4)))
+        return (a, "span") if a and b and b > a else none
+    m = _X_OF_YEARS.match(t)                                      # 7219WEER: "Januari 1931/1960", a normal of 30 years
+    if m and int(m.group(3)) > int(m.group(2)) + 1:
+        return dated(day(int(m.group(2)), 1, 1), f"{_slug(m.group(1))}-{int(m.group(3)) - int(m.group(2))}y")
+    m = _X_NUMERIC_DAY.match(t)                                   # 7258BAAN: "31-12-1999 nv, herzien"
+    if m and int(m.group(3)) == cy:
+        return dated(day(cy, int(m.group(2)), int(m.group(1))), _slug(m.group(4) or "") or "day")
+    m = _X_TOTAL.match(t)                                         # 70703ned: "Totaal op zondag in 1995", a year's total
+    if m and int(m.group(2)) == cy:
+        return dated(day(cy, 12, 31), _slug(m.group(1)))
+    m = _X_MONTHS_YEAR.match(t)
+    if m and int(m.group(4)) == cy:
+        return dated(day(cy, _X_MONTHS[m.group(2).lower()], 1), _slug(m.group(1)))
+    m = _X_WINTER.match(t)
+    if m and int(m.group(2)) == int(m.group(1)) + 1:
+        return dated(day(int(m.group(1)), 12, 31), "winterperiode")   # a day inside that winter
+    if t[:4] != c[:4] or t[4:5] not in ("", " ", ","):
+        return none
+    rest = t[4:].lstrip(", ")
+    if not rest:
+        return dated(day(cy, 12, 31), c[4:])
+    m = _X_ISSUE.match(rest)                                      # 37137emi: the day, and the issue's number on that day
+    if m:
+        return dated(day(cy, _X_MONTHS[m.group(1).lower()], int(m.group(2))), "nr-" + m.group(3))
+    if rest.lower() == "beginstand" or _X_WEEK0.match(rest):      # the opening stock; the days before week 1
+        return dated(day(cy, 1, 1), "beginstand" if rest.lower() == "beginstand" else "week-0")
+    m = _X_WEEKS.match(rest)
+    if m:
+        return dated(_week_start(cy, int(m.group(1))) if _year_ok(cy) else None, _slug(rest))
+    m = _X_QUARTERS.match(rest)
+    if m:
+        return dated(day(cy, (int(m.group(1)) - 1) * 3 + 1, 1), _slug(rest))
+    m = _X_MONTH_SPAN.match(rest)
+    if m:
+        return dated(day(cy, _X_MONTHS[m.group(1).lower()], 1), _slug(rest))
+    m = _X_QUARTER_BY.match(rest)
+    if m:
+        return dated(day(cy, (int(m.group(1)) - 1) * 3 + 1, 1), "quarter-" + _slug(m.group(2)))
+    if rest.lower() in _X_MONTHS:                                 # 80339ned: "2006 december" beside the ordinary months
+        return dated(day(cy, _X_MONTHS[rest.lower()], 1), c[4:])
+    m = _X_DAY.match(rest)
+    if m:
+        return dated(day(cy, _X_MONTHS[m.group(2).lower()], int(m.group(1))), _slug(m.group(3) or "") or "day")
+    m = _X_MONTH_BY.match(rest)                                   # 71311ned: "januari na herberekening"
+    if m and not _X_PART.search(m.group(2)):
+        return dated(day(cy, _X_MONTHS[m.group(1).lower()], 1), _slug(m.group(2)))
+    if _X_PART.search(rest):
+        return none                                              # a part of the year that this cannot read
+    def other_year(y):
+        n = int(y.group()) - cy
+        return "" if n == 0 else f" {-n}y earlier" if n < 0 else f" {n}y later"
+    tag = _slug(re.sub(r"\b\d{4}\b", other_year, rest))
+    return dated(day(cy, 12, 31), tag) if re.search(r"[a-z]", tag) else none     # the year, by another definition
 
 
 _SPAN_G = ("G2", "G3", "G4", "G5")
@@ -1071,6 +1277,13 @@ def resolve_period(code: str, titles: dict | None) -> tuple[dt.date | None, str 
     se = _standard_error_period(c, titles)
     if se is not None:
         return se
+    if _X_CODE.match(c) and _year_ok(int(c[:4])):
+        t = (titles or {}).get(c)
+        if t is None and getattr(titles, "failed", False):
+            return (None, None)               # the caller rewinds the page and concludes nothing (R621/R623)
+        d, tag = _x_period(c, t)
+        _discard("X-no-date-kept" if d is None else "X-dated-from-title", c)
+        return (d, tag)
     tag = span_tag(c)
     if tag or (c.isdigit() and len(c) in (5, 6)):
         t = (titles or {}).get(c)
@@ -1342,15 +1555,18 @@ def _find_period_col(table_id: str, cols: list[str], allowed: list | None = None
         vals = [r.get(c) for r in rows if r.get(c) not in (None, "")]
         if not vals:
             continue
-        ok = sum(1 for v in vals if parse_cbs_period(str(v).strip()) is not None)
+        ok = sum(1 for v in vals if parse_cbs_period(str(v).strip()) is not None or _X_CODE.match(str(v).strip()))
         if ok >= max(1, int(0.8 * len(vals))):     # the column really holds periods
             log(f"  {table_id}: period column detected by value = {c!r}")
             return c
     return None
 
 
-def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "") -> int:
+def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", big_ok: bool = False) -> int:
     """Download all observations for one CBS table. Returns obs count.
+
+    big_ok: the caller is the big lane (main, after the ordinary loop), so a revised table over
+    REPULL_MAX_ROWS is re-pulled instead of recorded. Every other rule is the same.
 
     PARTITIONING: `$skip` on this API is O(offset) — measured on 71493ned,
     a 10,000-row page costs 2.8 s at $skip=0, 14.9 s at 40M and 46.1 s at 144M.
@@ -1385,15 +1601,18 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "") ->
             log(f"  skip {table_id} ({n:,} rows)")
             record_modified(out_dir, table_id, modified)
             return n
+        if verdict == "TOO_BIG" and big_ok and n <= BIG_REPULL_MAX_ROWS:
+            verdict = "an older vintage (big lane)"
         if verdict == "TOO_BIG":
             forced = table_id in load_repull_requests(out_dir)
-            close_repull_request(out_dir, table_id, f"over the {REPULL_MAX_ROWS:,}-row ceiling; "
-                                 f"deferred for an explicit decision instead")
             note_deferred_repull(out_dir, table_id, modified, n)
             why = "a re-pull was requested" if forced else f"CBS revised it {modified}"
+            if n > BIG_REPULL_MAX_ROWS:
+                close_repull_request(out_dir, table_id, f"over the {BIG_REPULL_MAX_ROWS:,}-row serving "
+                                     f"ceiling; it is not served, so it is not re-pulled")
             log(f"  skip {table_id} ({n:,} rows) - {why}, but it is "
-                f"over the {REPULL_MAX_ROWS:,}-row automatic re-pull ceiling; recorded "
-                f"in {DEFERRED_FILE} for an explicit decision")
+                f"over the {REPULL_MAX_ROWS:,}-row ordinary re-pull ceiling; recorded in {DEFERRED_FILE}"
+                + ("" if n > BIG_REPULL_MAX_ROWS else " and left for the big lane at the end of a pass"))
             return n
         if repull_in_flight(out_dir, table_id) == modified:
             if marker_owner_alive(out_dir, table_id) or (marker_pid_alive(out_dir, table_id)
@@ -1472,6 +1691,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "") ->
                  "odata.type", "odata.id"}
     if period_col:
         skip_cols.add(period_col)
+    # only when CBS's own schema was read and names no TimeDimension: a failed schema request must not take dates away
+    class_year = bool(tschema and not tschema.get("period_col") and _CLASS_YEAR.search(period_col))
 
     # Try to detect value column(s): all float/int columns that aren't period/dim
     # In CBS TypedDataSet the main value is often just an unnamed column or one numeric col
@@ -1643,8 +1864,12 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "") ->
 
         for row in rows:
             period_raw = row.get(period_col or "Perioden", "")
-            d, span_tag = resolve_period(str(period_raw).strip(), period_titles)
-            if d is None:
+            if class_year:
+                d, span_tag = None, UNDATED + "no-time-axis"
+            else:
+                d, span_tag = resolve_period(str(period_raw).strip(), period_titles)
+            undated = span_tag[len(UNDATED):] if d is None and (span_tag or "").startswith(UNDATED) else None
+            if d is None and undated is None:
                 continue
             # Build key from all non-numeric / non-period columns
             dim_parts = []
@@ -1660,11 +1885,16 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "") ->
                     continue  # numeric → candidate value (heuristic fallback only)
                 if isinstance(v, str) and v.strip():
                     dim_parts.append(f"{col}={v.strip()}")
+            if class_year:
+                dim_parts.append(f"{period_col}={str(period_raw).strip()}")
             series_key = ":".join(dim_parts) or table_id
             if span_tag == SE_TAG:
                 # The table's standard error: its own series beside each value series, never an
                 # observation inside it (see _standard_error_period).
                 series_key = f"{series_key}:{SE_TAG}"
+            elif undated:
+                # A period CBS published and nobody can date: the row stays, with no date and its code in the key.
+                series_key = f"{series_key}:period_undated={undated}"
             elif span_tag:
                 # A multi-period aggregate gets its own series: '2004G200' (a 2-year average)
                 # and '2004G500' both begin in 2004 and would otherwise collide on one
@@ -1935,6 +2165,9 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "") ->
     n = pq.read_metadata(out_path).num_rows
     record_modified(out_dir, table_id, modified)
     end_repull(out_dir, table_id)
+    if big_ok:
+        _note_vintage(out_dir, BIG_DONE_FILE, table_id, modified, {"rows": n})
+    _clear_vintage(out_dir, DEFERRED_FILE, table_id)  # it named a revision not taken; it is taken now
     _clear_vintage(out_dir, ZERO_FILE, table_id)      # a real replacement supersedes any record
     if load_broken(out_dir).get(table_id):
         # A table that has just been crawled is not upstream-broken any more, and that file is
@@ -2033,6 +2266,14 @@ def main():
             continue
         total += ingest_table(tid, title, OUT, tbl.get("Modified") or "")
         time.sleep(0.3)
+
+    # AFTER the ordinary tables, so they are never held up by more than one big table (see the constants).
+    # With --only this still runs, over the named tables only: naming a big table must be able to take it.
+    big = pick_big_repull(OUT, tables)
+    if big:
+        tid = big["Identifier"]
+        log(f"BIG LANE: {tid} (CBS {big.get('Modified')}) - one over-ceiling table this pass")
+        ingest_table(tid, big.get("Title", "") or big.get("ShortTitle", ""), OUT, big.get("Modified") or "", big_ok=True)
 
     log(f"DONE: {total:,} total CBS Netherlands observations")
     registry_summary(OUT)

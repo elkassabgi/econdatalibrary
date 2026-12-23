@@ -73,10 +73,9 @@ def test_ordinary_years_are_untouched():
 
 def test_CONTROL_an_X000_span_table_is_untouched():
     """37450's X000 codes are five-year spans ('1861 tot 1866'), one of the fifteen meanings
-    X000 carries (R588). None of them is a standard error, and none may change here."""
-    before = {k: mod._PARSE_EX_RAW(k) for k in T37450}
+    X000 carries (R588). None of them is a standard error: each has its own first day."""
     after = {k: mod.resolve_period(k, T37450) for k in T37450}
-    assert after == before
+    assert after == {k: (dt.date(int(k[:4]), 1, 1), "5y") for k in T37450}
     assert all(tag != SE for _, tag in after.values())
 
 
