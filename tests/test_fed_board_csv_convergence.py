@@ -464,6 +464,9 @@ def test_t13_the_queue_cap_still_rotates_with_routing_on(env, monkeypatch):
 
 
 # --------------------------------------------------------------------------------------------- T14
+PROVED = {"booked_before": "2026-01-01T00:00:00+00:00"}
+
+
 def _bulk(monkeypatch, tmp_path, *args, reg=None):
     sys.path.insert(0, os.path.join(ROOT, "tools"))
     import derive_csv_bulk as B
@@ -474,6 +477,7 @@ def _bulk(monkeypatch, tmp_path, *args, reg=None):
     monkeypatch.setattr(B, "ROOT", str(tmp_path / "empty_root"))
     monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", *args])
     cleared = []
+    monkeypatch.setattr(B.csv_proof, "started_of", lambda *a: PROVED["booked_before"])
     monkeypatch.setattr(B, "_durable_clear", lambda src, **kw: cleared.append((src, kw)) or True)
     return B.main(), cleared
 
@@ -503,13 +507,13 @@ def test_t14_healths_step_5_clear_passes_and_refuses_an_unmapped_row(env, capsys
     """AR-461 F3: health's fed_board remedy ends with `--clear-owed-only`; the tool must take it, and pass the
     unmapped-keys refusal to the clear."""
     rc, cleared = _bulk(env.mp, env.tmp, "--source", SRC, "--clear-owed-only")
-    assert rc == 0 and cleared == [(SRC, {"refuse_unmapped": True})], cleared
+    assert rc == 0 and cleared == [(SRC, {"refuse_unmapped": True, **PROVED})], cleared
     rc, cleared = _bulk(env.mp, env.tmp, "--source", SRC, "--clear-owed-only", "--after-desktop-derive")
-    assert rc == 0 and cleared == [(SRC, {"refuse_unmapped": False})], cleared
+    assert rc == 0 and cleared == [(SRC, {"refuse_unmapped": False, **PROVED})], cleared
     rc, cleared = _bulk(env.mp, env.tmp, "--source", "ilostat", "--clear-owed-only")
     assert rc == 2 and cleared == [], "ilostat keeps its rule"
     rc, cleared = _bulk(env.mp, env.tmp, "--source", "abs", "--clear-owed-only")
-    assert cleared == [("abs", {})], "another source's call is exactly what it was"
+    assert cleared == [("abs", PROVED)], "another source gets no exemption"
 
 
 @pytest.fixture

@@ -40,6 +40,8 @@ ROOT = os.environ.get("ECONDL_ROOT") or _REPO
 sys.path.insert(0, _REPO)
 sys.path.insert(0, os.path.join(_REPO, "clients", "python"))
 
+from core import csv_proof  # noqa: E402
+
 
 HEADER = ["series_id", "obs_date", "value"]
 
@@ -425,7 +427,11 @@ def main() -> int:
     ap.add_argument("--clear-owed-only", action="store_true",
                     help="run ONLY the durable full_rederive_owed clear (pull->clear->push) "
                          "for --source and exit - for finishing a campaign whose stamp was "
-                         "deferred by a live heavy pass, AFTER verifying the campaign")
+                         "deferred by a live heavy pass, AFTER verifying the campaign. It needs the "
+                         "proof file of a complete run (core/csv_proof.py) that began after the booking")
+    ap.add_argument("--proof", default=None,
+                    help="with --clear-owed-only: the proof file, when the campaign ran under another "
+                         "ECONDL_ROOT (default: logs/csv_complete_<source>.json)")
     ap.add_argument("--after-desktop-derive", action="store_true",
                     help="with --clear-owed-only, for a registry `csv_misses: desktop_owed` source: "
                          "confirm its unmapped keys were re-derived with the source's own desktop tool")
@@ -543,7 +549,14 @@ def main() -> int:
             print(f"(dry run) would pull-state, clear full_rederive_owed for "
                   f"{a.source}, and push-state — nothing done")
             return 0
-        return 0 if _durable_clear(a.source, **_clear_kw) else 1
+        _proved = csv_proof.started_of(a.source, a.proof)
+        if not _proved:
+            print(f"REFUSING to clear {a.source}: {a.proof or csv_proof.proof_path(a.source)} does not show a run that "
+                  f"wrote every catalogued CSV. A list of some ids makes no proof. A whole campaign of this tool, or "
+                  f"python -m core.derive_csv --bucket econ-data --source {a.source} over ALL catalogued ids, makes it "
+                  f"(an object that the store already holds is compared, not sent).")
+            return 2
+        return 0 if _durable_clear(a.source, booked_before=_proved, **_clear_kw) else 1
 
     import duckdb
     # WALK, AND RESOLVE THE ROOT. A flat os.listdir under clean_full returns [] for two real
@@ -817,6 +830,15 @@ def main() -> int:
         # (AQUEDUCT_BACKEND=selfhost), the same keys and bytes either way; after T0 an R2 client is refused.
         from updater import blob as _blob                                 # noqa: PLC0415
         store = _blob.csv_store(a.bucket)             # R2, or the self-hosted store after T0 - never local files
+        try:
+            _con = _open_catalogue_ro()
+            owed = {r[0] for r in _con.execute("select series_id from series where source_id=?", (a.source,))}
+            _con.close()
+        except Exception as _e:                                        # noqa: BLE001
+            print(f"REFUSING: the catalogue could not be read ({type(_e).__name__}: {str(_e)[:80]}), so nobody could "
+                  f"say which CSVs this campaign must write.")
+            return 2
+        _started = csv_proof.begin()
         if a.skip_existing or a.skip_newer_than:
             lp = csv_key_prefix(a.prefix, a.source)
             import datetime as _dt
@@ -825,6 +847,7 @@ def main() -> int:
                 cutoff = _dt.datetime.fromisoformat(a.skip_newer_than.replace("Z", "+00:00"))
                 if cutoff.tzinfo is None:
                     cutoff = cutoff.replace(tzinfo=_dt.timezone.utc)
+                _started = cutoff.astimezone(_dt.timezone.utc).isoformat(timespec="seconds")  # it began then
             for key, modified in _retry(lambda: store.list_modified(lp), "LIST"):
                 if cutoff is not None:
                     # RESUME semantics (ported from core/derive_csv.py's
@@ -842,6 +865,7 @@ def main() -> int:
     # ---- producer (single sorted scan) -> bounded queue -> PUT workers --------------
     q: queue.Queue = queue.Queue(maxsize=4000)
     counts = {"put": 0, "skip": 0, "err": 0}
+    written, left_alone = set(), set()
     lock = threading.Lock()
     STOP = object()
     failed_log = None
@@ -857,7 +881,7 @@ def main() -> int:
             if item is STOP:
                 q.task_done()
                 return
-            key, body = item
+            key, body, sid = item
             try:
                 # BORN GZIPPED, per the 2026-08-18 fleet policy (copied from
                 # blob.put_atomic's branch — updater/blob.py:449-457): mtime=0 keeps the
@@ -871,6 +895,7 @@ def main() -> int:
                 # which this private put never did, so the skip-identical rule can recognise it later.
                 _retry(lambda: store.put_atomic(key, body), "PUT")
                 with lock:
+                    written.add(sid)
                     counts["put"] += 1
                     if counts["put"] % 25_000 == 0:
                         print(f"  put {counts['put']:,} (skip {counts['skip']:,})", flush=True)
@@ -944,6 +969,8 @@ def main() -> int:
                 _handled_ca.add(sid)
             if key in existing:
                 counts["skip"] += 1
+                with lock:
+                    (written if a.skip_newer_than else left_alone).add(sid)
                 continue
             if body is None:
                 body = _csv_bytes(k, rows)       # the id column carries the native store key
@@ -951,7 +978,7 @@ def main() -> int:
                 if seen <= 3:
                     print(f"  would PUT {key} ({len(body)} B)")
                 continue
-            q.put((key, body))
+            q.put((key, body, sid))
 
     if not a.dry_run:
         q.join()
@@ -973,6 +1000,9 @@ def main() -> int:
           f"skipped {counts['skip']:,}, errors {counts['err']:,}")
     if failed_log is not None:
         failed_log.close()
+    # A new source has no catalogued id yet: its CSVs are made first, nothing is owed and nothing is proved.
+    _short = 0 if a.dry_run or not owed else csv_proof.finish(
+        a.source, "tools/derive_csv_bulk.py", _started, owed, written, left_alone, whole=a.prefix == "series")
     # CLEAR THE FULL-REDERIVE DEBT — only on a campaign that PROVABLY TOUCHED the stale
     # population (R529, both conditions from the review that FAILED the first cut):
     #   * zero errors AND put > 0 — a stream that rewrote nothing certifies nothing;
@@ -1000,8 +1030,11 @@ def main() -> int:
     if (not a.dry_run and counts["err"] == 0 and counts["put"] > 0
             and not a.skip_existing and not _cutoff_predates_debt and not _ca_missed):
         try:
-            _durable_clear(a.source, **({"refuse_unmapped": True, "streamed_keys": _streamed}
-                                        if _exempt else {}))
+            if owed and not _short:
+                _durable_clear(a.source, booked_before=_started,
+                               **({"refuse_unmapped": True, "streamed_keys": _streamed} if _exempt else {}))
+            else:
+                print("full_rederive_owed NOT cleared: this run did not write every catalogued CSV", flush=True)
         except Exception as e:                               # noqa: BLE001
             print(f"WARNING: durable clear of full_rederive_owed for {a.source} raised "
                   f"{e!r} — the debt stands; after verifying the campaign, run "
@@ -1016,7 +1049,7 @@ def main() -> int:
                else "0 PUTs — nothing was rewritten")
         print(f"full_rederive_owed NOT cleared ({why}); if a debt row exists it stands, "
               f"which is the honest state", flush=True)
-    return 1 if counts["err"] or _ca_missed else 0
+    return 1 if counts["err"] or _ca_missed or _short else 0
 
 
 if __name__ == "__main__":

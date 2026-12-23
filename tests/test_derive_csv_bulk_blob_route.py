@@ -2,7 +2,9 @@
 after it. Run END TO END (in process) on a one-parquet store with a recording store in place of the R2 store blob.csv_store() builds."""
 import datetime as dt
 import gzip
+import json
 import os
+import sqlite3
 import sys
 
 import pyarrow as pa
@@ -11,6 +13,7 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+from core import csv_proof  # noqa: E402
 from tools import derive_csv_bulk as dcb  # noqa: E402
 from updater import blob  # noqa: E402
 
@@ -39,6 +42,11 @@ def run(tmp_path, monkeypatch):
                              "obs_date": pa.array([dt.date(2020, 12, 31)] * 2, pa.date32()),
                              "value": pa.array([1.0, 2.0], pa.float64())}), str(d / "t.parquet"))
     monkeypatch.setattr(dcb, "ROOT", str(root))
+    con = sqlite3.connect(str(root / "data" / "catalog.db"))
+    con.execute("create table series (series_id text primary key, source_id text)")
+    con.executemany("insert into series values (?, 'zzsrc')", [("zzsrc:A",), ("zzsrc:B",)])
+    con.commit()
+    con.close()
     import core.derive_csv as cdc
     monkeypatch.setattr(cdc, "_mirror_behind_store", lambda sources, sample=0: [])
     reg = tmp_path / "registry.yaml"
@@ -56,7 +64,9 @@ def run(tmp_path, monkeypatch):
     # process in the real checkout, where none of these patches reach. Recorded, never run (and
     # tests/conftest.py fails any test that starts a state sync).
     cleared = []
-    monkeypatch.setattr(dcb, "_durable_clear", lambda source: cleared.append(source) or True)
+    booked = []
+    monkeypatch.setattr(dcb, "_durable_clear",
+                        lambda source, booked_before: booked.append(booked_before) or cleared.append(source) or True)
 
     def go(store, *extra):
         monkeypatch.setenv("AQUEDUCT_BACKEND", "x")                       # then DELETED: the default route (R1200)
@@ -68,7 +78,7 @@ def run(tmp_path, monkeypatch):
                                           "--verify", "0", "--failed-keys-file", str(tmp_path / "failed.tsv"),
                                           *extra])
         return dcb.main()
-    go.cleared = cleared
+    go.cleared, go.booked, go.catalogue = cleared, booked, root / "data" / "catalog.db"
     return go
 
 
@@ -147,3 +157,71 @@ def test_a_refusal_is_not_retried(monkeypatch, kind):
     with pytest.raises((ValueError, cutover.CutoverRefused)):
         dcb._retry(refuse, "PUT")
     assert calls == [1]
+
+
+NOW = "2026-10-05T00:00:00+00:00"
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    from updater import state
+    monkeypatch.setattr(state, "now_utc", lambda: NOW)
+
+
+def _catalogue(run, sql):
+    con = sqlite3.connect(str(run.catalogue))
+    con.execute(sql)
+    con.commit()
+    con.close()
+
+
+def test_the_clear_gets_the_start_of_the_run(run, clock):
+    """A row that is booked during the run owes changes that the run did not read."""
+    assert run(Store()) == 0
+    assert run.booked == [NOW] and csv_proof.started_of("zzsrc") == NOW
+
+
+def test_a_catalogued_id_that_is_not_written_keeps_the_debt(run):
+    """No error, and every store series is written: the campaign cleared the debt of an id that it never saw."""
+    _catalogue(run, "insert into series values ('zzsrc:C', 'zzsrc')")
+    store = Store()
+    assert run(store) == 1 and len(store.put) == 2
+    assert run.cleared == [] and csv_proof.started_of("zzsrc") is None
+    with open(csv_proof.missing_path("zzsrc"), encoding="utf-8") as f:
+        assert f.read() == "zzsrc:C\n"
+
+
+def test_a_source_without_catalogued_ids_is_written_and_proves_nothing(run):
+    _catalogue(run, "delete from series")
+    store = Store()
+    assert run(store) == 0 and len(store.put) == 2
+    assert run.cleared == [] and csv_proof.started_of("zzsrc") is None
+
+
+def test_an_unreadable_catalogue_is_refused(run):
+    _catalogue(run, "drop table series")
+    store = Store()
+    assert run(store) == 2 and store.put == {} and run.cleared == []
+
+
+def test_what_a_skip_option_leaves_alone(run, clock):
+    held = [("series/zzsrc%3AA.csv", dt.datetime(2026, 10, 1, tzinfo=UTC))]
+    assert run(Store(listed=held), "--skip-existing") == 0, "as told"
+    assert run.cleared == [] and csv_proof.started_of("zzsrc") is None
+    assert run(Store(listed=held), "--skip-newer-than", "2026-09-30T02:00:00+02:00") == 0
+    assert run.booked == ["2026-09-30T00:00:00+00:00"], "the campaign began at the cutoff"
+
+
+def test_the_clear_alone_asks_for_the_proof(run, clock, tmp_path, monkeypatch, capsys):
+    def clear(*extra):
+        monkeypatch.setattr(sys, "argv", ["x", "--source", "zzsrc", "--clear-owed-only", *extra])
+        return dcb.main()
+    assert clear() == 2 and run.cleared == [] and "REFUSING to clear zzsrc" in capsys.readouterr().out
+    for bad in ({"source": "other"}, {"written": 1}, {"owed": 0, "written": 0}, {"started": ""}):
+        p = tmp_path / "proof.json"
+        p.write_text(json.dumps({"source": "zzsrc", "started": NOW, "owed": 2, "written": 2, **bad}), encoding="utf-8")
+        assert clear("--proof", str(p)) == 2 and run.cleared == [], bad
+    p.write_text(json.dumps({"source": "zzsrc", "started": NOW, "owed": 2, "written": 2}), encoding="utf-8")
+    assert clear("--proof", str(p)) == 0 and run.booked == [NOW]
+    run(Store())
+    assert clear() == 0 and run.booked == [NOW] * 3

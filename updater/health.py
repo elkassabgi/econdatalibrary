@@ -1597,7 +1597,7 @@ def assess(store=None) -> dict:
                            f"--only-catalogued --bucket econ-data` (never --allow-stale-mirror; it prints "
                            f"'NOT clearing' there, which is expected); (4) read the served CSVs back; "
                            f"(5) then, from the checkout with ECONDL_ROOT unset, `tools/derive_csv_bulk.py "
-                           f"--source {sid} --clear-owed-only`")
+                           f"--source {sid} --clear-owed-only --proof <f>/logs/csv_complete_{sid}.json`")
             elif e.get("csv_ids") == "shard_qualified":
                 # fhfa (registry `csv_ids: shard_qualified`): served WIDE, so tools/derive_csv_bulk.py skips every
                 # file and exits 2 - naming it would be a payer that cannot pay (R1844). AHEAD of the csv_misses
@@ -1642,6 +1642,11 @@ def assess(store=None) -> dict:
             else:
                 _remedy = (f"run tools/derive_csv_bulk.py --source {sid}; its zero-error "
                            f"campaign stamp clears this row")
+            if "--clear-owed-only" in _remedy:
+                _remedy += (f". The clear asks for the proof file of a run that wrote EVERY catalogued CSV of {sid} and "
+                            f"began after this row was booked. A list of some ids makes none; a whole campaign of that "
+                            f"tool, or `python -m core.derive_csv --bucket econ-data --source {sid}` over all catalogued "
+                            f"ids, does (an object that the store already holds is compared, not sent)")
             attention = [
                 f"full re-derive OWED since {str(owe.get('noted_utc') or '?')[:10]} "
                 f"(store vintage {owe.get('vintage') or '?'}): served CSVs predate the "
