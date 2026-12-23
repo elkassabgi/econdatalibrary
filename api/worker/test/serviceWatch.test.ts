@@ -40,7 +40,7 @@ function rig(vars: Record<string, string> = {}) {
   const r = {
     db, now: T0, csv: GOOD_CSV as string | null, d1Error: null as string | null, stateError: false, writeError: false,
     mailError: null as null | { code?: string; message: string }, hang: false, stateHang: false, mailHang: false,
-    turns: 0, order: [] as string[], failPut: null as null | ((n: number) => boolean),
+    turns: 0, order: [] as string[], failPut: null as null | (() => boolean), lost: 0,
     mails: [] as Mail[], sql: [] as string[], store: new Map<string, string>(), usersSql: [] as string[],
     usersRow: null as string | null, usersTable: true, puts: 0,
     origin: null as null | ((path: string, req: Request) => Response | Promise<Response>), urls: [] as string[],
@@ -70,6 +70,7 @@ function rig(vars: Record<string, string> = {}) {
     batch: async (b: { sql: string; args: unknown[] }[]) => {
       r.usersSql.push(...b.map((x) => x.sql));
       if (r.writeError) throw new Error("D1_ERROR: read only");
+      if (r.failPut?.()) { r.lost += 1; throw new Error("D1_ERROR: locked"); }
       r.usersTable = true;
       assert.equal(b[1].args[0], WATCH_KEY);
       r.usersRow = String(b[1].args[1]);
@@ -92,7 +93,7 @@ function rig(vars: Record<string, string> = {}) {
     put: async (key: string, text: string) => {
       if (r.writeError) throw new Error("R2 is down");
       r.puts += 1;
-      if (r.failPut?.(r.puts)) throw new Error("R2 is down");
+      if (r.failPut?.()) { r.lost += 1; throw new Error("R2: 10058 too many requests"); }
       r.order.push(`put told=${(JSON.parse(text) as WatchState).told}`);
       r.store.set(key, text);
     },
@@ -247,7 +248,7 @@ test("SERVICE_WATCH_TEST: the down mail and the up mail on a healthy service", a
   assert.deepEqual(subjects(g), ["not working", "working again"]);
 });
 
-test("the mail goes first, then the word told; a lost second write repeats the mail once and not more", async () => {
+test("the mail goes first, then the word told; one or two lost second writes change nothing", async () => {
   const g = rig();
   g.setFresh(T0);
   g.r.csv = null;
@@ -256,11 +257,43 @@ test("the mail goes first, then the word told; a lost second write repeats the m
   const h = rig();
   h.setFresh(T0);
   h.r.csv = null;
-  h.r.failPut = (n) => n === 3;
-  await tick(h, T0);
-  assert.match(String(await tick(h, T0 + 10 * MIN)), /record: R2 is down/);
-  await ticks(h, T0 + 20 * MIN, 10);
-  assert.deepEqual(subjects(h), ["not working", "not working"]);
+  h.r.failPut = () => h.r.order.at(-1) === "mail" && h.r.lost < 2;
+  await ticks(h, T0, 12);
+  assert.equal(h.r.lost, 2, "control: two writes were lost");
+  assert.deepEqual(subjects(h), ["not working"]);
+});
+
+for (const [name, vars] of [["the R2 object", {}], ["the row", { EDGE_STATE: "users" }]] as const) {
+  test(`every second write of ${name} fails for a day: at most ${MAX_MAILS_DAY} mails, and the status shows the tries`, async () => {
+    const g = rig(vars as Record<string, string>);
+    g.r.csv = null;
+    g.r.failPut = () => g.r.order.at(-1) === "mail";
+    let t = T0;
+    for (let i = 0; i < 144; i++, t += 10 * MIN) {
+      g.setFresh(t);
+      g.r.order.length = 0;                                        // a new tick: its first write works
+      await tick(g, t);
+    }
+    assert.equal(g.r.mails.length, MAX_MAILS_DAY);
+    assert.equal(g.r.lost, 3 * MAX_MAILS_DAY, "control: each second write was tried three times and lost");
+    assert.equal((await status(g)).body.mail_tries, MAX_MAILS_DAY);
+  });
+}
+
+test("the number of failed tries stays after the service works again, until a mail goes out", async () => {
+  const g = rig();
+  g.setFresh(T0);
+  g.r.csv = null;
+  g.r.mailError = { code: "E_SENDER_NOT_VERIFIED", message: "x" };
+  let t = await ticks(g, T0, 5);
+  g.r.csv = GOOD_CSV;
+  t = await ticks(g, t, 6);
+  const s = (await status(g)).body;
+  assert.deepEqual([s.state, s.mail_owed, s.mail_tries], ["ok", false, 3], "nobody was told of that outage");
+  g.r.mailError = null;
+  g.env.SERVICE_WATCH_TEST = "1";                                  // the way to prove the repair
+  await ticks(g, t, 2);
+  assert.equal((await status(g)).body.mail_tries, 0);
 });
 
 test("a record or a mail service that never answers does not make the watch silent", async () => {
@@ -275,7 +308,7 @@ test("a record or a mail service that never answers does not make the watch sile
   h.r.csv = null;
   h.r.mailHang = true;
   await tick(h, T0);
-  assert.match(String(await tick(h, T0 + 10 * MIN)), /mail not sent: no code/);
+  assert.match(String(await tick(h, T0 + 10 * MIN)), /mail: no answer in 60 s/);
   h.r.mailHang = false;
   await tick(h, T0 + 20 * MIN);
   assert.deepEqual(subjects(h), ["not working"]);
@@ -537,13 +570,13 @@ async function status(g: Rig, query = "", kept = new Map<string, Response>()) {
 
 test("/v1/watch-status: the last tick, the state, and nothing about the failure or the mailbox", async () => {
   const g = rig({ ALERT_TO: SECRET_TO });
-  assert.deepEqual((await status(g)).body, { watch: "on", test: false, record: "absent", last_tick: null, state: null, mail_owed: null });
+  assert.deepEqual((await status(g)).body, { watch: "on", test: false, record: "absent", last_tick: null, state: null, mail_owed: null, mail_tries: null });
   g.setFresh(T0);
   g.r.csv = null;
   await ticks(g, T0, 2);
   const a = await status(g);
   assert.equal(a.code, 200);
-  assert.deepEqual(a.body, { watch: "on", test: false, record: "ok", last_tick: "2026-11-02T03:10:00.000Z", state: "down", mail_owed: false });
+  assert.deepEqual(a.body, { watch: "on", test: false, record: "ok", last_tick: "2026-11-02T03:10:00.000Z", state: "down", mail_owed: false, mail_tries: 0 });
   assert.equal(g.r.sql.length > 0, true);
   const before = g.r.sql.length;
   g.r.stateError = true;                                          // a second request, with any query, reads nothing

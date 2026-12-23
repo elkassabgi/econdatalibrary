@@ -25,7 +25,7 @@ Three checks, each a FAILURE when it cannot measure (a blind check is louder tha
 
   4. THE SERVICE WATCH RUNS (api/worker/src/serviceWatch.ts, a check every 10 minutes that mails by itself) -
      /v1/watch-status must report the committed SERVICE_WATCH, no test fault left on, and a last tick under
-     WATCH_MAX_AGE_MIN minutes old. A watch that stopped sends no mail about itself; this check does. The route
+     WATCH_MAX_AGE_MIN minutes old, and fewer than WATCH_MAIL_TRIES mails that did not go out. A watch that stopped sends no mail about itself; this check does. The route
      may be absent only while this checkout commits no watch.
 
 Plus one WARNING, never a failure: main has api/worker changes that the deployed commit lacks (deploys follow
@@ -56,6 +56,7 @@ BUCKET = "econ-data"
 CONTROL_BUCKETS = ("hfdatalibrary-data", "ipdatalibrary")      # active every day, measured 2026-09-24
 WINDOW_DAYS = 30
 FRESH_HOURS = 48
+WATCH_MAIL_TRIES = 3                    # tries of the service watch to send a mail, none known to have gone out
 WATCH_MAX_AGE_MIN = 45                  # four ticks and the 60 s that the edge keeps the answer
 UA = "econdatalibrary-selfhost-watch/1.0"
 # R2 operations that do not write. Everything else (incl. a FAILED write attempt) counts as a write.
@@ -174,7 +175,8 @@ def check_status(edge: str, want: dict, status: tuple[int, object] | None = None
 
 
 def check_watch(edge: str, want: dict, now: dt.datetime) -> list[str]:
-    """Check 4. The state "down" is not a failure here: the watch mails that itself, and check 1 sees it too."""
+    """Check 4. The state "down" is not a failure here: the watch mails that itself. When its mail does not go out, nobody
+    is told by it, so that IS a failure here: this check mails by another way."""
     if not want.get("watch"):
         return []
     code, body = get_json(edge + "/v1/watch-status")
@@ -185,6 +187,10 @@ def check_watch(edge: str, want: dict, now: dt.datetime) -> list[str]:
         bad.append(f"deployed edge has SERVICE_WATCH={_show(body.get('watch'))}, this checkout commits {want['watch']!r}")
     if body.get("test") is not False:
         bad.append("SERVICE_WATCH_TEST is still set: the watch reports a test fault and cannot say \"working again\"")
+    tries = body.get("mail_tries")
+    if body.get("record") == "ok" and (not isinstance(tries, int) or tries >= WATCH_MAIL_TRIES):
+        bad.append(f"the mail of the service watch does not go out ({_show(tries)} tries, state "
+                   f"{_show(body.get('state'))}). After the repair, one test mail (SERVICE_WATCH_TEST) ends this message")
     try:
         last = dt.datetime.fromisoformat(str(body.get("last_tick")).replace("Z", "+00:00"))
         age = (now - last).total_seconds() / 60

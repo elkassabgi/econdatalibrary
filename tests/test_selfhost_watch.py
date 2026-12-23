@@ -18,7 +18,7 @@ ECON, USERS = ["e1", "e2"], "u1"
 WANT = {"forward": False, "edge_state": "econ", "forward_raw": "", "edge_state_raw": "",
         "econ_d1_ids": ECON, "users_d1_id": USERS}
 WATCH = {"watch": "on", "test": False, "record": "ok", "last_tick": "2026-10-20T11:50:00.000Z", "state": "ok",
-         "mail_owed": False}
+         "mail_owed": False, "mail_tries": 0}
 
 
 def test_the_committed_config_is_read_from_the_real_wrangler_toml():
@@ -145,7 +145,7 @@ def test_the_service_watch_must_have_run_a_short_time_ago(monkeypatch, tmp_path)
     want = {**WANT, "watch": "on"}
     _status(monkeypatch, 200, WATCH)
     assert W.check_watch("https://e", want, NOW) == []
-    _status(monkeypatch, 200, {**WATCH, "state": "down", "mail_owed": True})
+    _status(monkeypatch, 200, {**WATCH, "state": "down", "mail_owed": True, "mail_tries": 2})
     assert W.check_watch("https://e", want, NOW) == [], "the watch mails that itself"
     assert "70 minutes ago" in W.check_watch("https://e", want, NOW + dt.timedelta(minutes=60))[0]
     for over, says in [({"last_tick": None, "record": "absent"}, "'absent'"),
@@ -153,6 +153,9 @@ def test_the_service_watch_must_have_run_a_short_time_ago(monkeypatch, tmp_path)
                        ({"last_tick": "2026-10-20T11:50:00"}, "no record"),          # no zone: not a moment
                        ({"last_tick": "2026-10-21T11:50:00Z"}, "minutes ago"),
                        ({"watch": ""}, "SERVICE_WATCH=''"), ({"watch": "off"}, "'off'"),
+                       ({"state": "down", "mail_owed": True, "mail_tries": 3}, "does not go out (3 tries, state 'down'"),
+                       ({"mail_tries": 7}, "does not go out (7 tries, state 'ok'"),   # the outage is over, untold
+                       ({"mail_tries": None}, "does not go out"),
                        ({"test": True}, "SERVICE_WATCH_TEST"), ({"test": None}, "SERVICE_WATCH_TEST")]:
         _status(monkeypatch, 200, {**WATCH, **over})
         bad = W.check_watch("https://e", want, NOW)

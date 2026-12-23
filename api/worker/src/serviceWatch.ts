@@ -20,12 +20,14 @@
 //
 // WHEN IT MAILS. "Not working": two failed ticks in a row, or SHAKY_BAD bad ones of the last SHAKY_TICKS (a service
 // that is bad every second time never fails twice in a row). "Working again": three good ticks in a row. One mail at
-// each change, and one mail a day while it stays bad. At most MAX_MAILS_DAY mails in one UTC day, so a service that
-// goes up and down cannot fill the mailbox; a mail that is held back goes out the next day if it is still true.
+// each change, and one mail a day while it stays bad. At most MAX_MAILS_DAY mails in 24 hours, so a service that
+// goes up and down cannot fill the mailbox; a mail that is held back goes out later if it is still true.
 //
-// SEND FIRST, THEN "TOLD". The tick is written before the mail (a record that cannot be written must not send a mail
-// every tick), and the word "told" only after the mail went out: a mail that fails is owed, and is tried again at
-// each of the next ticks, then each hour.
+// SEND FIRST, THEN "TOLD". The record is written before the mail, with the mail COUNTED: so the limit of a day holds
+// also when every later write is lost. The word "told" is written only after the mail went out (R2 takes one write a
+// second for one key, so this write waits and tries again). A mail that the mail service refuses is owed and is not
+// counted: it is tried again at each of the next ticks, then each hour. The number of tries without a known good end
+// (`tries`) goes back to 0 only when a mail goes out; the daily check fails at 3, because this mail cannot say it.
 //
 // WITHOUT THE RECORD (it cannot be read or written) no tick can be counted. When the checks fail, they run a second
 // time after SECOND_LOOK_MS, and a mail goes out when they fail again: at the first tick of each hour, so at most
@@ -70,6 +72,9 @@ export const BLIND_HOUR = 14;                // UTC; used only while the state r
 const TRIES_AT_ONCE = 3;                     // ticks in a row that try to send a mail; then one try an hour
 const TRY_AGAIN_MS = 55 * 60_000;
 const SECOND_LOOK_MS = 60_000;
+const AFTER_WRITE_MS = 2_000;                // before each try of the second write of one tick
+const AFTER_WRITE_TRIES = 3;
+const DAY_MS = 24 * 3_600_000;
 const REPEAT_MS = 24 * 3_600_000 - 5 * 60_000;   // a day, less half a tick, so the repeat does not slide
 const TIMEOUT_MS = 60_000;                   // each check, each use of the record, each mail
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -94,9 +99,9 @@ export interface WatchState {
   /** the state the mailbox was last told */
   told: "ok" | "down";
   toldAt: number;
-  mailDay: string;
-  mails: number;
-  /** failed sends of the mail that is owed now, and the time of the last one */
+  /** the times (ms) of the mails of the last 24 hours */
+  mailAt: number[];
+  /** tries to send a mail since the last one that is known to have gone out, and the time of the last try */
   tries: number;
   triedAt: number;
   failures: string[];
@@ -105,11 +110,12 @@ export interface WatchState {
 export type MailKind = "down" | "still_down" | "recovered";
 
 export function freshState(): WatchState {
-  return { v: 1, tick: 0, state: "ok", bad: 0, good: 0, recent: "", since: 0, told: "ok", toldAt: 0, mailDay: "",
-           mails: 0, tries: 0, triedAt: 0, failures: [] };
+  return { v: 1, tick: 0, state: "ok", bad: 0, good: 0, recent: "", since: 0, told: "ok", toldAt: 0, mailAt: [],
+           tries: 0, triedAt: 0, failures: [] };
 }
 
-/** One tick: the next state, and the mail to send now (null = none). Pure. `next` does not say "told": see sent(). */
+/** One tick: the next state, and the mail to send now (null = none). Pure. `next` counts the mail and
+ *  does not say "told": see sent() and refused(). */
 export function decide(prev: WatchState, now: number, failures: string[]): { next: WatchState; mail: MailKind | null } {
   const next: WatchState = { ...prev, tick: now, failures,
                              recent: (prev.recent + (failures.length > 0 ? "1" : "0")).slice(-SHAKY_TICKS) };
@@ -130,22 +136,25 @@ export function decide(prev: WatchState, now: number, failures: string[]): { nex
   let mail: MailKind | null = null;
   if (next.state !== next.told) mail = next.state === "down" ? "down" : "recovered";
   else if (next.state === "down" && failures.length > 0 && now - next.toldAt >= REPEAT_MS) mail = "still_down";
-  if (mail === null) {
-    next.tries = 0;
-    return { next, mail };
-  }
+  next.mailAt = prev.mailAt.filter((t) => now - t < DAY_MS);
+  if (mail === null) return { next, mail };
   // Still owed, but not now: too many today, or a send that fails again and again.
-  if (next.mailDay === dayOf(now) && next.mails >= MAX_MAILS_DAY) return { next, mail: null };
+  if (next.mailAt.length >= MAX_MAILS_DAY) return { next, mail: null };
   if (next.tries >= TRIES_AT_ONCE && now - next.triedAt < TRY_AGAIN_MS) return { next, mail: null };
+  next.mailAt.push(now);
+  next.tries += 1;
+  next.triedAt = now;
   return { next, mail };
 }
 
-const dayOf = (ms: number) => new Date(ms).toISOString().slice(0, 10);
-
 /** The state after the mail of this tick went out. */
 export function sent(s: WatchState, now: number): WatchState {
-  return { ...s, told: s.state, toldAt: now, mailDay: dayOf(now), mails: (s.mailDay === dayOf(now) ? s.mails : 0) + 1,
-           tries: 0 };
+  return { ...s, told: s.state, toldAt: now, tries: 0 };
+}
+
+/** The state after the mail service refused the mail of this tick: no mail went out, so none is counted. */
+export function refused(s: WatchState): WatchState {
+  return { ...s, mailAt: s.mailAt.slice(0, -1) };
 }
 
 /** A stored record, or null when it is not one (then the watch starts again; the cost is one repeated mail). */
@@ -160,9 +169,9 @@ export function parseState(text: string): WatchState | null {
   const s = o as Record<string, unknown>;
   const num = (k: string) => typeof s[k] === "number" && Number.isFinite(s[k]);
   const two = (k: string) => s[k] === "ok" || s[k] === "down";
-  if (s.v !== 1 || !two("state") || !two("told") || typeof s.mailDay !== "string" || typeof s.recent !== "string"
+  if (s.v !== 1 || !two("state") || !two("told") || !Array.isArray(s.mailAt) || typeof s.recent !== "string"
       || !Array.isArray(s.failures)
-      || !["tick", "bad", "good", "since", "toldAt", "mails", "tries", "triedAt"].every(num)) return null;
+      || !["tick", "bad", "good", "since", "toldAt", "tries", "triedAt"].every(num)) return null;
   return s as unknown as WatchState;
 }
 
@@ -316,11 +325,13 @@ async function checkDate(env: Env, now: number): Promise<void> {
   judgeDate(newest, now);
 }
 
+class NoAnswer extends Error {}
+
 /** What `run` gives, or an error after TIMEOUT_MS: a store that never answers must not make the watch silent. */
 async function within<T>(run: () => Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   const late = new Promise<never>((_, no) => {
-    timer = setTimeout(() => no(new Error(`no answer in ${TIMEOUT_MS / 1000} s`)), TIMEOUT_MS);
+    timer = setTimeout(() => no(new NoAnswer(`no answer in ${TIMEOUT_MS / 1000} s`)), TIMEOUT_MS);
   });
   try {
     return await Promise.race([run(), late]);
@@ -374,15 +385,30 @@ export function mailText(kind: MailKind | "blind", s: { since: number; failures:
                  `The next mail comes when it works again, or after one day.\n\n${checked}\n` };
 }
 
-/** Send through the EMAIL binding. An error names only the binding's own code: its text can hold the address. */
+/** Send through the EMAIL binding. An error names only the binding's own code: its text can hold the address. A
+ *  NoAnswer goes through as it is: that mail may have gone out. */
 async function send(env: Env, m: { subject: string; text: string }): Promise<void> {
   const mail = env.EMAIL;
   if (!mail) throw new Error("mail not sent: no EMAIL binding");
   try {
     await within(async () => mail.send({ from: MAIL_FROM, to: env.ALERT_TO?.trim() || MAIL_TO, subject: m.subject, text: m.text }));
   } catch (e) {
+    if (e instanceof NoAnswer) throw new NoAnswer(`mail: ${e.message}`);
     const code = String((e as { code?: unknown })?.code ?? "");
     throw new Error(`mail not sent: ${/^E_[A-Z0-9_]{1,58}$/.test(code) ? code : "no code"}`);
+  }
+}
+
+/** The second write of a tick. When it is lost, the first one stands: the mail is counted and not "told", so it goes out
+ *  again, at most at three ticks, then once an hour, and never over the limit of a day. */
+async function writeAgain(env: Env, s: WatchState): Promise<void> {
+  for (let i = 1; ; i++) {
+    await new Promise((ok) => setTimeout(ok, AFTER_WRITE_MS));
+    try {
+      return await within(() => writeState(env, s));
+    } catch (e) {
+      if (i >= AFTER_WRITE_TRIES) throw e;
+    }
   }
 }
 
@@ -406,11 +432,9 @@ export async function runServiceWatch(env: Env, ctx: ExecutionContext, now: numb
         after = sent(next, now);
       } catch (e) {
         problems.push(clean(e));
-        after = { ...next, tries: next.tries + 1, triedAt: now };
+        after = e instanceof NoAnswer ? next : refused(next);
       }
-      // When this write fails, the same mail goes out once more at the next tick; if the record still fails
-      // then, that tick's first write stops it and the rule without a record takes over.
-      await within(() => writeState(env, after)).catch((e) => { problems.push(`record: ${clean(e)}`); });
+      await writeAgain(env, after).catch((e) => { problems.push(`record: ${clean(e)}`); });
     }
   } catch (e) {
     problems.push(`record: ${clean(e)}`);
@@ -447,7 +471,7 @@ export async function cachedWatchStatus(url: URL, env: Env, ctx: ExecutionContex
   }
   const resp = json({ watch: env.SERVICE_WATCH ?? "", test: env.SERVICE_WATCH_TEST === "1", record,
                       last_tick: last && last.tick > 0 ? new Date(last.tick).toISOString() : null,
-                      state: last?.state ?? null, mail_owed: last ? last.state !== last.told : null },
+                      state: last?.state ?? null, mail_owed: last ? last.state !== last.told : null, mail_tries: last?.tries ?? null },
                     200, { "cache-control": "public, max-age=0, s-maxage=60" });
   ctx.waitUntil(cache.put(key, resp.clone()));
   return resp;
