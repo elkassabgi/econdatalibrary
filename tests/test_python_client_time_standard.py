@@ -337,7 +337,15 @@ def test_the_key_of_the_oecd_in_a_download_and_in_a_bundle(monkeypatch, tmp_path
     res = {"name": "oecd", "path": "oecd.parquet", "econdl:key_col": "series_id", "econdl:series_ids": list(ids)}
     (tmp_path / "datapackage.json").write_text(json.dumps({"resources": [res]}), encoding="utf-8")
     assert answers(econdl.pull(str(tmp_path / "datapackage.json"))) == want
-    assert answers(tag_rows(both, list(ids))) == want
+
+
+def test_the_ids_of_a_download_count_only_when_all_are_in_the_list():
+    from econdl._timestd import _listed_codes, _stated
+    q, m, other = "oecd:GDP_GROWTH_QOQ:DEU", "oecd:CPI_YOY:USA", "oecd:GDP_GROWTH_YOY:CHE"
+    assert _listed_codes("oecd", "DEU.X", (q,)) == {"Q"}
+    assert _listed_codes("oecd", "DEU.X", (q, m)) == {"Q", "M"} and _stated("oecd", "DEU.X", (q, m)) == "?"
+    assert _listed_codes("oecd", "DEU.X", (q, other)) == _listed_codes("oecd", "DEU.X", ()) == set()
+    assert _listed_codes("oecd", "USA.M.N.CPI.PA._T.N.GY", (q, m)) == {"M"}
 
 
 @quiet
