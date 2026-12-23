@@ -63,6 +63,61 @@ def replaced_since(times, cutoff: dt.datetime) -> bool:
     return bool(young)
 
 
+def _never_read(name: str, rel: str) -> bool:
+    """Store files of the folder `name` that no reader of its CSVs opens (econdl._resolve, the derive tools)."""
+    from tools.catalog_complete import SOURCE_FILE_EXCLUSIONS          # noqa: PLC0415
+    from tools.catalog_eia_tables import SKIP                          # noqa: PLC0415
+    named = {"wid": ("wid.parquet",),                                  # superseded by the files per country
+             "fdic": ("institutions.parquet", "history.parquet", "failures.parquet", "summary.parquet"),
+             "eia": tuple(f"{n}.parquet" for n in SKIP)}
+    return (rel.endswith("__series.parquet") or rel in (*SOURCE_FILE_EXCLUSIONS.get(name, ()), *named.get(name, ()))
+            or (name == "eia" and rel.startswith("_meta/")))
+
+
+def unseen(paths, bucket: str, data_root: str, sources=()) -> list:
+    """[why] for each store file on R2 that this desktop does not hold as it is there. `paths` were compared already.
+
+    A comparison that starts from the local files cannot see one that is missing here: a live half (econdl._resolve.
+    with_live_half) that is only on R2 leaves its rows out of the CSV, and every local file is still equal. So the folders
+    of `paths` and of `sources` are listed on R2. After T0 the local files are the store, and nothing is listed."""
+    from core import cutover, derive_csv, r2_util                      # noqa: PLC0415
+    if cutover.is_cut_over():
+        return []
+    bad = []
+    try:
+        s3 = r2_util.client()
+        have = {derive_csv._store_key_for(p, data_root) for p in paths} - {None}
+        listed = set()
+        for name in sorted({k.split("/")[1] for k in have} | set(sources)):
+            for top in ("clean_full", "clean_grouped"):
+                prefix = f"{top}/{name}/"
+                for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+                    for key in (o["Key"] for o in page.get("Contents", ())):
+                        rel = key[len(prefix):]
+                        listed.add(key)
+                        if key in have or not key.endswith((".parquet", "/_split_map.json")) or _never_read(name, rel):
+                            continue
+                        here = os.path.join(os.path.dirname(os.path.abspath(data_root)), top, name, *rel.split("/")) \
+                            if top == "clean_grouped" else os.path.join(data_root, name, *rel.split("/"))
+                        if not os.path.exists(here):
+                            bad.append(f"only on R2: {key}")
+                        elif (c := derive_csv._compare_one(s3, bucket, here, data_root))["verdict"] != "equal":
+                            bad.append(f"not read, and {c['verdict']}: {key}")
+        bad += [f"compared, but not in the R2 listing: {k}" for k in sorted(have - listed)]
+    except Exception as e:                                             # noqa: BLE001 - not listed is not proved
+        bad.append(f"the R2 files could not be listed ({type(e).__name__}: {str(e)[:100]})")
+    return bad
+
+
+def say_unseen(bad: list) -> bool:
+    if bad:
+        print(f"NO PROOF WILL BE MADE, so no debt is cleared: this desktop does not hold {len(bad):,} store file(s) as R2 "
+              f"does. A CSV can lack their rows:", flush=True)
+        for b in bad[:20]:
+            print(f"    {b}", flush=True)
+    return bool(bad)
+
+
 def checked(paths, bucket: str, data_root: str, local: bool = False) -> "dict | None":
     """{path: its version} when EVERY file is the stored one, else None: the run can write, but it leaves no proof.
 
@@ -87,6 +142,8 @@ def checked(paths, bucket: str, data_root: str, local: bool = False) -> "dict | 
     except Exception as e:                                             # noqa: BLE001 - said below, and no proof is made
         bad.append(f"not compared ({type(e).__name__}: {str(e)[:100]})")
     if paths and not bad:
+        if not local and say_unseen(unseen(paths, bucket, data_root)):
+            return None
         print(f"store files: all {len(got):,} are the stored ones", flush=True)
         return got
     print(f"NO PROOF WILL BE MADE, so no debt is cleared: {len(paths) - len(got):,} of {len(paths):,} store files are "

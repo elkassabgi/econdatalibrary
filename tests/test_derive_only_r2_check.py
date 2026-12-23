@@ -62,6 +62,12 @@ class FakeS3:
             raise ConnectionError("GET refused")
         return {"Body": io.BytesIO(self.bodies[Key])}
 
+    def get_paginator(self, _name):
+        return self
+
+    def paginate(self, Bucket, Prefix):                              # noqa: N803 - boto3's names
+        return [{"Contents": [{"Key": k} for k in self.objects if k.startswith(Prefix)]}]
+
     def head_object(self, Bucket, Key):                              # noqa: N803 - boto3's names
         self.asked.append((Bucket, Key))
         if self.error is not None:
@@ -401,6 +407,18 @@ def test_an_unresolvable_id_is_dropped_so_a_late_file_is_not_published_unchecked
         rig.run()
     assert list(rig.store.put) == ["series/zz%3Aa.csv"]
     assert "zz:c: does not resolve here" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("ids", ["all", "a list"])
+def test_a_live_half_that_is_only_on_r2_makes_no_proof(rig, capsys, ids):
+    """econdl then reads the base file alone, so the CSV lacks the newest rows and each local file is equal."""
+    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes()), "clean_full/zz/_live/A.parquet": _single(b"NEW ROWS")}))
+    rig.resolved["zz:c"] = str(rig.local)
+    if ids == "all":
+        rig.ids = "all"
+    rig.run()
+    assert csv_proof.started_of("zz") is None
+    assert ("only on R2: clean_full/zz/_live/A.parquet" in capsys.readouterr().out) is (ids == "all")
 
 
 def test_a_list_is_complete_only_when_each_of_its_ids_is_written(rig):

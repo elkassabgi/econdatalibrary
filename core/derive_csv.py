@@ -1464,6 +1464,11 @@ def main() -> None:
         rows, proof = _only_r2_gate(a, rows, store)
         if proof is not None:
             _BEFORE_PUT = proof.recheck
+            whole = set(src_of.values()) - {src for sid, src in src_of.items() if sid not in owed}
+            if whole and not proof.vouched:                  # only a whole source can make a proof
+                from econdl import _resolve                                  # noqa: PLC0415
+                proof.vouched = csv_proof.say_unseen(csv_proof.unseen(
+                    proof.recs, a.bucket, os.path.abspath(_resolve.default_data_root()), whole))
 
     if a.smallest_first:
         by_src: dict = {}

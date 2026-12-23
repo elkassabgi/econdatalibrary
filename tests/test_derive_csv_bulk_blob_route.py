@@ -25,7 +25,15 @@ class R2:
     """head_object answers with the local file, until a test plants something else."""
 
     def __init__(self, root):
-        self.root, self.planted = root, None
+        self.root, self.planted, self.extra = root, None, []
+
+    def get_paginator(self, _name):
+        return self
+
+    def paginate(self, Bucket, Prefix):                              # noqa: N803 - boto3's names
+        data = self.root / "data"
+        keys = [str(p.relative_to(data)).replace(os.sep, "/") for p in data.rglob("*.parquet")] + self.extra
+        return [{"Contents": [{"Key": k} for k in keys if k.startswith(Prefix)]}]
 
     def head_object(self, Bucket, Key):                              # noqa: N803 - boto3's names
         body = (self.root / "data" / Key).read_bytes()
@@ -269,6 +277,12 @@ def test_a_file_that_is_not_the_stored_one_makes_no_proof(run, capsys):
     store = Store()
     assert run(store) == 0 and len(store.put) == 2 and run.cleared == []
     assert "NO PROOF WILL BE MADE" in capsys.readouterr().out
+
+
+def test_a_store_file_that_is_only_on_r2_makes_no_proof(run, capsys):
+    run.r2.extra = ["clean_full/zzsrc/_live/t.parquet"]
+    assert run(Store()) == 0 and run.cleared == []
+    assert "only on R2: clean_full/zzsrc/_live/t.parquet" in capsys.readouterr().out
 
 
 def test_a_run_that_is_killed_leaves_no_older_proof(run, monkeypatch):

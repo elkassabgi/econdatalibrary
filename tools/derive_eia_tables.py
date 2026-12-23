@@ -203,6 +203,7 @@ def _rewrite(a, store, q, sets, owed) -> int:
     route = {cid: _dataset_of(cid, sets) for cid in owed}
     used = [s for s in sets if s in set(route.values())]
     versions, bad = _stored_versions([p for _n, p, _d in used], a.bucket)
+    bad = bad or csv_proof.unseen(versions, a.bucket, os.path.dirname(STORE))
     if bad:
         print("REFUSING: these files are not shown to be the stored ones; a CSV from them can be older than the store:")
         print("\n".join(f"    {b}" for b in bad))

@@ -50,6 +50,8 @@ class Rig:
         self.not_stored = []
         mp.setattr(tool, "_stored_versions", lambda paths, bucket: (
             {p: self.version[os.path.basename(p)[:-8]] for p in paths}, list(self.not_stored)))
+        self.only_on_r2 = []
+        mp.setattr(csv_proof, "unseen", lambda paths, bucket, root: list(self.only_on_r2))
         self.on_put = lambda key: None
 
         def put(_store, key, body):
@@ -183,6 +185,12 @@ def test_a_receipt_that_does_not_show_a_complete_run_clears_nothing(rig):
 def test_a_file_that_is_not_the_stored_one_is_refused(rig):
     rig.not_stored = ["differs: planted"]
     assert rig.run("--rewrite") == 2 and rig.put == {} and rig.owed()
+
+
+def test_a_store_file_that_is_only_on_r2_is_refused(rig, capsys):
+    rig.only_on_r2 = ["only on R2: clean_full/eia/NEW.parquet"]
+    assert rig.run("--rewrite") == 2 and rig.put == {} and rig.owed()
+    assert "clean_full/eia/NEW.parquet" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("verdict", ["equal", "differs", "unproven"])
