@@ -39,7 +39,7 @@ The bundle's `datapackage.json` is a [Frictionless](https://frictionlessdata.io/
 |---|---|---|
 | `econdl.search(query, limit=20)` | list of catalog rows (dicts) | FTS5 search over the series catalog |
 | `econdl.bundle(series_ids=[...], out=...)` | tidy `DataFrame` `[series_id, source, obs_date, value]` | writes `datapackage.json` lockfile + one native-parquet resource per source + a `.zip` |
-| `econdl.bundle(source="bls", out=...)` | tidy `DataFrame` | bundles every catalog series of one source the client can resolve |
+| `econdl.bundle(source="bls", out=...)` | tidy `DataFrame` | bundles every catalog series of one source the client can resolve. With `api=`, only a source of up to 10,000 series: for a larger one the API refuses, so pass the ids you need as `series_ids=[...]` |
 | `econdl.pull(datapackage)` | tidy `DataFrame` | reproduces the pinned snapshot, verifying `sha256` |
 | `econdl.pull(datapackage, latest=True)` | tidy `DataFrame` | re-projects fresh data; warns on anything it can't satisfy |
 | `econdl.supported_sources()` | list of source ids | sources with an at-rest resolver today |
