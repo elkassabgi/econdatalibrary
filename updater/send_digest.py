@@ -501,8 +501,9 @@ def csv_retry_lines(groups, now, backlog_of, days) -> list:
     n_back = sum(1 for s, v in groups.items() if backlog_of(v, now))
     # THE AGE COUNTS FROM THE FIRST BOOKING since 2026-12-23 (enqueue_csv_retry keeps it). Before, an id queued again
     # restarted its time (review AR-285 F5), so a row booked before that date can be older than its stamp: said below.
-    # "MAY lag", not "lags": a row says that nobody has shown the CSV to be current, not that it is old. In December
-    # 2026 a full comparison found most queued ids identical to the store.
+    # "MAY lag", not "lags": a row says that nobody has shown the CSV to be current, not that it is old. The
+    # queue holds both kinds: December 2026 found CSVs equal to the store, and imf_gfssoo_direct's 275,760 ids serve
+    # old rows (their store keys changed form, ledger R1725), which a comparison with the store cannot show.
     head = (f"  csv retry queue (ids whose served CSV waits for a re-derive; it may lag the store): {total:,} ids in "
             f"{len(groups)} source(s), oldest enqueue {max(known):.0f} days" if known else
             f"  csv retry queue (ids whose served CSV waits for a re-derive; it may lag the store): {total:,} ids in "

@@ -252,7 +252,7 @@ def test_both_digest_bodies_carry_the_queue_section(tmp_path, monkeypatch, capsy
     rows = [(f"usda:S{i}", "usda", old) for i in range(3)] + [("wid:S0", "wid", new)]
     sent = _digest(tmp_path, monkeypatch, capsys, rows)
     for name, body in (("TEXT", sent["body"]), ("HTML", H.unescape(sent["html"]))):
-        assert "4 ids in 2 source(s), oldest current enqueue 40 days" in body, name
+        assert "4 ids in 2 source(s), oldest enqueue 40 days" in body, name
         assert re.search(r"usda\s+3 ids\s+oldest enqueue\s+40\.0d\s+BACKLOG \(ATTENTION\)", body), name
         assert re.search(r"wid\s+1 ids\s+oldest enqueue\s+1\.0d", body), name
         assert "NOT RECORDED" in body, name
