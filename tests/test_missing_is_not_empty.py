@@ -255,3 +255,15 @@ def test_statfin(here, monkeypatch):
     monkeypatch.setattr(m, "_get_meta", lambda sess, path: META if "11b" in path else None)
     monkeypatch.setattr(m, "_post_data", lambda sess, path, body: m._NO_DATA)
     _names(m.update(UNIT, None), *paths)
+
+
+def test_stat_latvia(here, monkeypatch):
+    from updater.strategies.fetchers import stat_latvia as m
+    d = here(m)
+    tables = [{"db": "OSP_PUB", "path": f"EMP/T{i}.px"} for i in (1, 2, 3)]
+    prefixes = [m._table_prefix(t["db"], t["path"]) for t in tables]
+    (d / "_catalog.json").write_text(json.dumps(tables), encoding="utf-8")
+    _store(d / m._group_filename("OSP_PUB", "EMP/T1.px"), [p + ":C=x" for p in prefixes[:2]])
+    monkeypatch.setattr(m, "_get", lambda sess, url: META if "T2.px" in url else None)
+    monkeypatch.setattr(m, "_post", lambda sess, url, body: None)
+    _names(m.update(UNIT, None), *prefixes)

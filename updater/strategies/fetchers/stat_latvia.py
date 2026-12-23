@@ -209,7 +209,9 @@ def _query_table_delta(sess, table_info, boundary):
     """Return (rows, status) where rows is list[(series_key, date, value)] and
     status is one of:
        'data'       -> a 200 query returned >=1 usable observation
-       'empty'      -> table current / 200-but-no-newer / 400-403-404 empty window,
+       'missing'    -> 400/404 for the metadata of a table that ALREADY had on-disk history
+       'refused'    -> 400/403 for the query of such a table, though its metadata lists the periods
+       'empty'      -> table current / 200-but-no-newer,
                        OR a never-on-disk table that yields 0 rows (the ingester got
                        the SAME outcome for it — not a break)
        'structural' -> a table that ALREADY had on-disk history (boundary is not None)
@@ -245,8 +247,8 @@ def _query_table_delta(sess, table_info, boundary):
     meta = _get(sess, url)
     time.sleep(RATE)
     if meta is None or not isinstance(meta, dict):
-        # 400/404 on the metadata probe -> table unavailable this run (empty).
-        return [], "empty"
+        # 400/404 on the metadata probe.
+        return [], "missing" if had_history else "empty"
     variables = meta.get("variables", [])
     if not variables:
         # A 200 envelope with no variables: structural ONLY for a previously-landed
@@ -337,8 +339,8 @@ def _query_table_delta(sess, table_info, boundary):
     resp = _post(sess, url, body)
     time.sleep(RATE)
     if resp is None:
-        # 400/403: selection rejected/empty for this window — legitimately empty.
-        return [], "empty"
+        # 400/403: selection rejected.
+        return [], "refused" if had_history else "empty"
 
     prefix = _table_prefix(db, path)
     # Thread the RESOLVED axis code as the parser's authoritative time_code (the same
@@ -507,6 +509,10 @@ def update(unit, since) -> Result:
                 continue
             if st == "empty":
                 tally.empty_unit(f"{pref}: no rows past the boundary")
+                continue
+            if st in ("missing", "refused"):
+                tally.missing_unit(SOURCE, pref, "HTTP 400 or 404 for its metadata" if st == "missing"
+                                   else "query refused (HTTP 400 or 403)", held=True)
                 continue
 
             # st == "data": accumulate this table's NEW rows (dedup within the group).
