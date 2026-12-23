@@ -3,6 +3,7 @@
 Contract identical to derive_imts_tables.py / derive_pxweb_flowgrain.py:
     header series_id,obs_date,value · series_id column = the native 7-part store key ·
     rows sorted (series_id, obs_date) · key series/<urlencode(catalog_id)>.csv
+imf_pip_direct only: the ids of the source `pip` (World Bank) are series, and tools/derive_csv_bulk.py writes those.
 One sorted DuckDB pass cuts table boundaries in stream order (R88/R169). Reads the LOCAL
 mirror; INERT until the worker flip.
 """
@@ -20,8 +21,18 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from core import catalog_path, csv_proof  # noqa: E402
+
 SOURCE = "imf_pip_direct"
 FLOW = "PIP"
+
+
+def _catalogued() -> set:
+    con = catalog_path.connect()
+    try:
+        return {r[0] for r in con.execute("select series_id from series where source_id=?", (SOURCE,))}
+    finally:
+        con.close()
 
 
 def csv_bytes(rows) -> bytes:
@@ -39,6 +50,9 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--threads", type=int, default=16)
     a = ap.parse_args()
+    if not a.dry_run and not a.bucket:
+        print("REFUSING: pass --bucket to write (or --dry-run): without it nothing is written")
+        return 2
 
     import duckdb
     from updater import blob as _blob, derive as _derive     # the CSV store (plan step 1)
@@ -49,6 +63,8 @@ def main() -> int:
         raise SystemExit(f"local mirror missing at {store} — pull from R2 first; a derive "
                          f"from nothing is indistinguishable from one with nothing to do")
 
+    owed = set() if a.dry_run else _catalogued()
+    started = csv_proof.begin()
     q = duckdb.connect()
     q.execute("PRAGMA threads=6")
     cur = q.execute(f"""
@@ -65,12 +81,15 @@ def main() -> int:
     pool = ThreadPoolExecutor(max_workers=a.threads) if csv_out else None
     futures = []
 
-    def put(key: str, body: bytes):
+    def put(cid: str, body: bytes) -> str:
+        key = f"series/{urllib.parse.quote(cid, safe='')}.csv"
         # PLAIN at rest, as this tool always stored it (R1206: gzip changes what the worker serves)
         if not _derive._put_with_retry(csv_out, key, body, plain=True):
             raise RuntimeError(f"PUT failed (refused at once, or {_derive.PUT_TRIES} tries used up - see the line above)")
+        return cid
 
     n_tables = n_rows = n_put = errors = 0
+    written = set()
     cur_tbl, rows = None, []
     t0 = time.time()
 
@@ -86,9 +105,7 @@ def main() -> int:
                 print(f"  would PUT series/{urllib.parse.quote(cid, safe='')}.csv "
                       f"({len(body):,} B, {len(rows):,} rows)")
         elif csv_out:
-            futures.append(pool.submit(put,
-                                       f"series/{urllib.parse.quote(cid, safe='')}.csv",
-                                       body))
+            futures.append(pool.submit(put, cid, body))
 
     while True:
         batch = cur.fetchmany(200_000)
@@ -105,7 +122,7 @@ def main() -> int:
     if pool:
         for f in futures:
             try:
-                f.result()
+                written.add(f.result())
                 n_put += 1
             except Exception as e:                               # noqa: BLE001
                 errors += 1
@@ -115,7 +132,9 @@ def main() -> int:
 
     print(f"done: {n_tables:,} tables / {n_rows:,} rows in {time.time()-t0:.0f}s"
           + (f", put {n_put:,}, errors {errors}" if csv_out else " (no upload)"))
-    return 1 if errors else 0
+    if a.dry_run:
+        return 0
+    return csv_proof.finish(SOURCE, "tools/derive_pip_tables.py", started, owed, written) or (1 if errors else 0)
 
 
 if __name__ == "__main__":
