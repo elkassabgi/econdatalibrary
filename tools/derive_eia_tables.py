@@ -142,6 +142,9 @@ def _dataset_of(cid, sets) -> "tuple | None":
     return max(cand, key=lambda s: len(s[0])) if cand else None
 
 
+MAX_FAILED_IN_A_ROW = 5          # for each worker: every failed upload took minutes of tries
+
+
 def _heavy_lock() -> str:
     return os.path.join(ROOT, "logs", "local_heavy.lock")
 
@@ -208,20 +211,28 @@ def _rewrite(a, store, q, sets, owed) -> int:
         os.remove(_receipt_path())                                      # it speaks for an earlier run
     written, same0 = set(), _blob.SKIPPED_IDENTICAL[0]
     lock, room, stop = threading.Lock(), threading.BoundedSemaphore(4 * a.workers), threading.Event()
+    in_a_row, why = [0], []
 
     def put(cid, body):
         try:
             if os.path.exists(_heavy_lock()):
+                why.append("a heavy pass started. It can replace the files that this run reads.")
                 stop.set()
             if stop.is_set():
                 return
             _put_with_backoff(store, f"{a.prefix}/" + urllib.parse.quote(cid, safe="") + ".csv", body)
         except Exception as e:                                          # noqa: BLE001 - counted below as not written
             print(f"   NOT WRITTEN {cid}: {type(e).__name__}: {str(e)[:120]}", flush=True)
+            with lock:
+                in_a_row[0] += 1
+                if in_a_row[0] >= MAX_FAILED_IN_A_ROW * a.workers:
+                    why.append(f"{in_a_row[0]} uploads in a row failed, so the store does not answer.")
+                    stop.set()
             return
         finally:
             room.release()
         with lock:
+            in_a_row[0] = 0
             written.add(cid)
             if len(written) % 5000 == 0:
                 print(f"   written {len(written):,} of {len(owed):,}", flush=True)
@@ -247,7 +258,7 @@ def _rewrite(a, store, q, sets, owed) -> int:
                 print(f"   NOT WRITTEN {cid}: {type(e).__name__}: {str(e)[:120]}", flush=True)
 
     if stop.is_set():
-        print("STOPPED: a heavy pass started. It can replace the files that this run reads.")
+        print(f"STOPPED: {why[0]}")
     missing, left = sorted(owed - written), os.path.join(ROOT, "logs", "eia_csv_not_written.txt")
     print(f"done: owed {len(owed):,}, written {len(written):,}, not written {len(missing):,}. Of the written ones "
           f"{_blob.SKIPPED_IDENTICAL[0] - same0:,} were compared and are the same bytes, so not uploaded.", flush=True)

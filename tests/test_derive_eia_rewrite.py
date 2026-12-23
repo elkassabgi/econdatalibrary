@@ -219,6 +219,20 @@ def test_the_check_before_the_write_counts_only_what_it_compared(rig, capsys):
     assert rig.run("--rewrite", "--verify", "9") == 1 and rig.put == {}
 
 
+def test_it_stops_when_the_store_does_not_answer(rig, capsys):
+    rig.mp.setattr(tool, "MAX_FAILED_IN_A_ROW", 2)
+    tried = []
+    rig.on_put = tried.append
+    rig.fails = {rig.key(i) for i in IDS}
+    assert rig.run("--rewrite", "--workers", "1") == 1 and len(tried) == 2 and rig.owed()
+    assert "STOPPED: 2 uploads in a row failed" in capsys.readouterr().out
+    tried.clear()
+    rig.fails = {rig.key("eia:NG.C"), rig.key("eia:PET.B")}              # a success between two failures
+    rig.ids = {"eia:NG.C", "eia:PET.A", "eia:PET.B"}
+    assert rig.run("--rewrite", "--workers", "1") == 1 and len(tried) == 3
+    assert "STOPPED" not in capsys.readouterr().out
+
+
 def test_a_complete_rewrite_removes_the_list_of_the_missing_ids(rig):
     left = rig.tmp / "logs" / "eia_csv_not_written.txt"
     rig.fails.add(rig.key("eia:PET.A"))

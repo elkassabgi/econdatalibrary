@@ -630,6 +630,7 @@ def main() -> int:
 
     # Before the store check: what a pass publishes and books after this moment is not paid by this run.
     _started = None if a.dry_run else csv_proof.begin()
+    _in_store: set = set()                       # a dry run: the ids that the store has rows for
 
     # THE R383/R530 MIRROR PREFLIGHT — ported here the day its absence was re-committed.
     # This tool derives from the LOCAL tree; for a CLOUD source (run_location: cloud) R2
@@ -945,7 +946,6 @@ def main() -> int:
 
     seen = 0
     uncat = 0
-    _in_store = set()                # a dry run: the ids that the store has rows for
     # EVERY key this campaign streamed (derived, or counted uncatalogued: no served CSV), for an exempt source's
     # stamp: it clears an unmapped-keys row only when the row's keys are all here (AR-461 F4).
     _streamed = set() if _exempt else None
