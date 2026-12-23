@@ -5,7 +5,8 @@
   "Name EVERY survey of the store here before T0, from the list that tools/bls_count.py writes. After T0 a survey that is not named is an alarm on every pass (exit 3); a named one with decided=false is not.",
   "single (table surveys only): the series whose id starts with one of these heads are single series too; the tables stay complete. It needs note, which users read in the titles of the tables.",
   "la: series if it has at most 150000 series. If it has more: grain table, the prefix that the count proposes, single = LAUST, LASST, LAUMT, LASMT, note = states and metropolitan areas also have their own series.",
-  "Never change grain or prefix after a survey is public: ids would disappear. Survey names are from memory of BLS's list where they are not null: check them against https://download.bls.gov/pub/time.series/overview.txt before decided=true."
+  "Never change grain or prefix after a survey is public: ids would disappear.",
+  "The 68 two-letter folders of https://download.bls.gov/pub/time.series/ on 2026-12-23, more than the store holds. Names: overview.txt there, https://www.bls.gov/help/hlpforma.htm, or <survey>.txt in the folder. kx and xx: BLS gives no name in the first two. grain null: tools/bls_count.py proposes it."
  ],
  "surveys": {
   "cu": {
@@ -51,26 +52,306 @@
   "ch": {
    "decided": false,
    "grain": "table",
-   "name": null,
+   "name": "Nonfatal cases involving days away from work: selected characteristics",
    "prefix": null
   },
   "cb": {
    "decided": false,
    "grain": "table",
-   "name": null,
+   "name": "Biennial Nonfatal Occupational Injuries and Illnesses - characteristics data (cb)",
    "prefix": null
   },
   "ca": {
    "decided": false,
    "grain": "table",
-   "name": null,
+   "name": "Biennial Nonfatal Case and Demographic numbers and rates: selected characteristics (2023-2024 forward)",
    "prefix": null
   },
   "nw": {
    "decided": false,
    "grain": "table",
-   "name": null,
+   "name": "National Compensation Survey (NAICS)",
    "prefix": null
+  },
+  "ap": {
+   "decided": false,
+   "grain": null,
+   "name": "Average Price Data"
+  },
+  "bd": {
+   "decided": false,
+   "grain": null,
+   "name": "Business Employment Dynamics"
+  },
+  "bg": {
+   "decided": false,
+   "grain": null,
+   "name": "Collective Bargaining-State and Local Government"
+  },
+  "bp": {
+   "decided": false,
+   "grain": null,
+   "name": "Collective Bargaining-Private Sector"
+  },
+  "cc": {
+   "decided": false,
+   "grain": null,
+   "name": "Employer Costs for Employee Compensation (SIC 1986-2003)"
+  },
+  "cd": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupational Injuries and Illness - Characteristics Data (SIC)"
+  },
+  "cf": {
+   "decided": false,
+   "grain": null,
+   "name": "Census of Fatal Occupational Injuries (1992-2002)"
+  },
+  "ci": {
+   "decided": false,
+   "grain": null,
+   "name": "Employment Cost Index (NAICS)"
+  },
+  "cm": {
+   "decided": false,
+   "grain": null,
+   "name": "Employer Costs for Employee Compensation (NAICS)"
+  },
+  "cs": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupational Injuries and Illnesses - Characteristics Data"
+  },
+  "cx": {
+   "decided": false,
+   "grain": null,
+   "name": "Consumer Expenditure Survey"
+  },
+  "eb": {
+   "decided": false,
+   "grain": null,
+   "name": "Employee Benefits Survey (1979 - 2006)"
+  },
+  "ec": {
+   "decided": false,
+   "grain": null,
+   "name": "Employment Cost Index (SIC 1975 - 2005)"
+  },
+  "ee": {
+   "decided": false,
+   "grain": null,
+   "name": "Employment, Hours, and Earnings-National (SIC)"
+  },
+  "ei": {
+   "decided": false,
+   "grain": null,
+   "name": "Import/Export Price Indexes"
+  },
+  "ep": {
+   "decided": false,
+   "grain": null,
+   "name": "Employment Projections"
+  },
+  "fa": {
+   "decided": false,
+   "grain": null,
+   "name": "Census of Fatal Occupational Injuries (2023 forward)"
+  },
+  "fi": {
+   "decided": false,
+   "grain": null,
+   "name": "Census of Fatal Occupational Injuries (FI)"
+  },
+  "fm": {
+   "decided": false,
+   "grain": null,
+   "name": "Marital and Family Labor Force Statistics"
+  },
+  "fw": {
+   "decided": false,
+   "grain": null,
+   "name": "Census of Fatal Occupational Injuries (FW)"
+  },
+  "gg": {
+   "decided": false,
+   "grain": null,
+   "name": "Green Goods and Services"
+  },
+  "gp": {
+   "decided": false,
+   "grain": null,
+   "name": "Geographic Profile"
+  },
+  "hc": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupational Injuries and Illness - Characteristics Data (NAICS)"
+  },
+  "hs": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupational Injury and Illness Rates (based on 1972 SIC codes)"
+  },
+  "ii": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupational Injuries and Illnesses Industry Data"
+  },
+  "in": {
+   "decided": false,
+   "grain": null,
+   "name": "International Labor Statistics"
+  },
+  "ip": {
+   "decided": false,
+   "grain": null,
+   "name": "Industry Productivity"
+  },
+  "is": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupational Injuries and Illnesses - industry data (2014 forward)"
+  },
+  "jl": {
+   "decided": false,
+   "grain": null,
+   "name": "Job Openings and Labor Turnover Survey (SIC)"
+  },
+  "kv": {
+   "decided": false,
+   "grain": null,
+   "name": "CPS Veterans Supplement"
+  },
+  "kx": {
+   "decided": false,
+   "grain": null,
+   "name": null
+  },
+  "le": {
+   "decided": false,
+   "grain": null,
+   "name": "Weekly and Hourly Earnings Data from the Current Population Survey"
+  },
+  "li": {
+   "decided": false,
+   "grain": null,
+   "name": "Department Store Inventory Price Index"
+  },
+  "lu": {
+   "decided": false,
+   "grain": null,
+   "name": "Union Affiliation Data from the Current Population Survey"
+  },
+  "ml": {
+   "decided": false,
+   "grain": null,
+   "name": "Mass Layoff Statistics"
+  },
+  "mp": {
+   "decided": false,
+   "grain": null,
+   "name": "Major Sector Total Factor Productivity"
+  },
+  "mu": {
+   "decided": false,
+   "grain": null,
+   "name": "Consumer Price Index-All Urban Consumers (Old Series)"
+  },
+  "mw": {
+   "decided": false,
+   "grain": null,
+   "name": "Consumer Price Index-Urban Wage Earners and Clerical Workers (Old Series)"
+  },
+  "nb": {
+   "decided": false,
+   "grain": null,
+   "name": "National Compensation Survey"
+  },
+  "nc": {
+   "decided": false,
+   "grain": null,
+   "name": "National Compensation Survey (SIC 1997-2006)"
+  },
+  "nd": {
+   "decided": false,
+   "grain": null,
+   "name": "Producer Price Index Revision-Discontinued Series (NAICS)"
+  },
+  "oa": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupational Requirements Survey - Second Wave"
+  },
+  "oe": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupation Employment Statistics"
+  },
+  "or": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupational Requirements Survey"
+  },
+  "pc": {
+   "decided": false,
+   "grain": null,
+   "name": "Producer Price Index Revision-Current Series"
+  },
+  "pd": {
+   "decided": false,
+   "grain": null,
+   "name": "Producer Price Index Revision-Discontinued Series (SIC)"
+  },
+  "sa": {
+   "decided": false,
+   "grain": null,
+   "name": "State and Area Employment, Hours, and Earnings (SIC)"
+  },
+  "sh": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupational Injury and Illness Rates (based on 1987 SIC codes)"
+  },
+  "si": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupational Injury and Illness Rates (2002 data)"
+  },
+  "sm": {
+   "decided": false,
+   "grain": null,
+   "name": "State and Area Employment, Hours, and Earnings (NAICS)"
+  },
+  "su": {
+   "decided": false,
+   "grain": null,
+   "name": "Chained CPI-All Urban Consumers"
+  },
+  "tu": {
+   "decided": false,
+   "grain": null,
+   "name": "American Time Use Survey"
+  },
+  "wd": {
+   "decided": false,
+   "grain": null,
+   "name": "Producer Price Index Commodity - Discontinued Series"
+  },
+  "wm": {
+   "decided": false,
+   "grain": null,
+   "name": "Modeled Wage Estimates"
+  },
+  "ws": {
+   "decided": false,
+   "grain": null,
+   "name": "Work Stoppage Data"
+  },
+  "xx": {
+   "decided": false,
+   "grain": null,
+   "name": null
   }
  }
 }

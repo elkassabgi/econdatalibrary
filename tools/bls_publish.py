@@ -23,7 +23,7 @@ STEPS (each one a subcommand). Nothing is written to a store or a catalogue with
 
 EXIT CODES. 0 done; 1 a survey failed, or a unit that users have got two values on one date (its row and its old CSV
 stay); 3 a person must act: a survey that tools/bls_grain.json does not name, one that is decided and not public, one
-that sync stopped because of its new ids. A survey that the file names with "decided": false is only listed.
+that sync stopped because of its new ids, new series that BLS does not describe yet (untitled_*.tsv). A survey that the file names with "decided": false is only listed.
 
 WHEN USERS SEE THE ROWS. The self-hosted origin serves a COPY of the catalogue. tools/selfhost/swap.py makes it, and
 origin_copies.py counts source_counts and builds the search index again from the rows in that copy. So this tool writes
@@ -89,8 +89,8 @@ def load_grain(path: str = GRAIN) -> dict:
         g = json.load(fh)["surveys"]
     out = {}
     for sv, e in g.items():
-        if e.get("grain") not in ("series", "table"):
-            raise ValueError(f"{path}: {sv}: grain must be series or table")
+        if e.get("grain") not in ("series", "table") and (e.get("decided") or e.get("grain") is not None):
+            raise ValueError(f"{path}: {sv}: grain must be series or table")      # null: the count has not proposed one
         if not e.get("decided"):
             continue
         if not e.get("name") or (e["grain"] == "table" and not isinstance(e.get("prefix"), int)):
@@ -430,9 +430,9 @@ def rule_of(e: dict) -> list:
 
 
 def rows_for(sv: str, e: dict, facts: dict, meta_dir: str) -> tuple:
-    """[series row tuples], number of units without words from BLS."""
+    """[series row tuples], the units without words from BLS."""
     recs, codes = load_series(meta_dir, sv) if has_singles(e) else ({}, {})
-    out, untitled = [], 0
+    out, untitled = [], []
     for u, (n, start, end, freq) in sorted(facts.items()):
         if u.startswith(ids.TABLE):
             _sv, head, other = ids.parse_table(u)
@@ -442,7 +442,8 @@ def rows_for(sv: str, e: dict, facts: dict, meta_dir: str) -> tuple:
             d = {"title": title, "unit": None, "geography": None, "seasonal": None, "titled": True}
         else:
             d = describe(sv, e["name"], u, recs.get(u), codes)
-        untitled += not d["titled"]
+        if not d["titled"]:
+            untitled.append(u)
         meta = {"survey": sv, "survey_name": e["name"], "observations": n, "published_by": "bls_publish",
                 "citation_short": "U.S. Bureau of Labor Statistics."}
         if d["seasonal"]:
@@ -515,7 +516,7 @@ APPLIED = "added %d, dates moved %d, dates held until the CSV is made %d, receip
 
 
 def catalogue_survey(a, con, store, sv, e, path) -> tuple:
-    """(rows, number without words from BLS, head of the units file)."""
+    """(rows, the units without words from BLS, head of the units file)."""
     head, facts = read_units(a.out, sv)
     if head["fingerprint"] != fingerprint(path):
         raise RuntimeError(f"{sv}: the store file changed after `derive` - derive it again before its rows")
@@ -549,7 +550,7 @@ def is_public(state: dict, sv: str, e: dict) -> bool:
     if was[:2] != now[:2]:
         raise RuntimeError(f"{sv}: published with grain and prefix {was[:2]}, tools/bls_grain.json now says {now[:2]} - "
                            "public ids would disappear")
-    return was[2] == now[2]
+    return was[2] == now[2] and state[sv][0] != REMOVED
 
 
 def code_of(rows: list) -> str:
@@ -588,9 +589,9 @@ def cmd_catalogue(a) -> int:
         for sv, e in todo.items():
             r, bare, head = catalogue_survey(a, con, store, sv, e, files[sv])
             new = sum(x[0] not in have for x in r)
-            print(f"{sv}: {len(r):,} rows, {new:,} new, {bare:,} without words from BLS", flush=True)
+            print(f"{sv}: {len(r):,} rows, {new:,} new, {len(bare):,} without words from BLS", flush=True)
             if not is_public(state, sv, e) or new > new_limit(have, sv):
-                title_check(a, sv, r) if a.apply else dry_receipt(a, sv, r, new, bare)
+                title_check(a, sv, r) if a.apply else dry_receipt(a, sv, r, new, len(bare))
             rows, hold = rows + r, hold | held_dates(a, head, r)
             bad[sv] = broken(head["twice"], have)
         if a.apply:
@@ -601,6 +602,9 @@ def cmd_catalogue(a) -> int:
 
 
 # ---- sync: after every bls pass -----------------------------------------------------------------------------------
+REMOVED = "ids removed"               # in place of the fingerprint: a person must publish the survey again
+
+
 def state_path(a) -> str:
     """A rehearsal in a staging folder must not make a survey public for the next real sync: it has its own file."""
     return os.path.join(a.out, "sync_state.staging.json" if a.staging else "sync_state.json")
@@ -618,9 +622,27 @@ def save_state(a, sv: str, e: dict, again: bool = False) -> None:
     (held dates, a unit with two values), so the next sync reads it although the file is the same."""
     state = load_state(a)
     state[sv] = [None if again else read_units(a.out, sv)[0]["fingerprint"], rule_of(e)]
-    with open(state_path(a) + ".tmp", "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    os.replace(state_path(a) + ".tmp", state_path(a))
+    write_json(state_path(a), state)
+
+
+def write_json(path: str, what) -> None:
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(what, fh)
+    os.replace(path + ".tmp", path)
+
+
+def unpublish(a, gone: set, have) -> None:
+    """Before `remove` takes ids out: their surveys are not public any more, or the next sync would find the same ids
+    "new" and add them again without a person. While other ids of the survey stay, its grain stays fixed too."""
+    state = load_state(a)
+    left = {ids.survey_of(k[len("bls:"):]) for k in have if k not in gone}
+    for sv in {ids.survey_of(g[len("bls:"):]) for g in gone} & set(state):
+        if sv in left:
+            state[sv][0] = REMOVED
+        else:
+            del state[sv]
+        print(f"{sv}: sync leaves it alone until catalogue publishes it again with a title check", flush=True)
+    write_json(state_path(a), state)
 
 
 def sync_survey(a, duckcon, sv: str, e: dict, path: str, end: float) -> int:
@@ -646,19 +668,31 @@ def sync_survey(a, duckcon, sv: str, e: dict, path: str, end: float) -> int:
         with contextlib.closing(open_catalogue(a, True)) as con:
             rows, bare, head = catalogue_survey(a, con, store, sv, e, path)
             done = apply_rows(con, rows, a.out, held_dates(a, head, rows))
-    print(f"{sv}: {APPLIED % done}" + (f"; {bare:,} without words from BLS" if bare else ""), flush=True)
+    print(f"{sv}: {APPLIED % done}", flush=True)
     save_state(a, sv, e, again=bool(bad) or done[2] > 0)
-    return 1 if bad else 0
+    nameless = [u for u in bare if u in new]
+    if nameless:                          # a row keeps its title for ever, so a person must see it in this pass
+        p = os.path.join(a.out, f"untitled_{sv}_{utc()}.tsv")
+        with open(p, "w", encoding="utf-8", newline="") as fh:
+            fh.writelines(f"bls:{u}\n" for u in nameless)
+        print(f"{sv}: {len(nameless):,} new series have only their id as a title, because BLS does not describe them yet, "
+              f"and keep it until a person gives them one: {p}", flush=True)
+    return 1 if bad else 3 if nameless else 0
 
 
 def cmd_sync(a) -> int:
     """Only public surveys whose file changed since the last sync are read, so a pass without news costs one stat per
-    file. After --minutes no new survey starts and no more CSV is written: the rest comes at a later sync."""
+    file. After --minutes no new survey starts and no more CSV is written: the rest comes at a later sync. The survey
+    whose last try is the oldest goes first, then the smallest file: one that never gets ready in time, or hangs until
+    the runner kills it, must not keep the others back at each pass."""
     end, state = time.monotonic() + 60 * a.minutes, load_state(a)
     todo, undecided = decided(a)
     files, codes, late, unpublished = store_files(a.store), [], [], []
-    duckcon = None
-    for sv, e in todo.items():
+    duckcon, tries, tries_path = None, {}, state_path(a) + ".tries"
+    if os.path.isfile(tries_path):
+        with open(tries_path, encoding="utf-8") as fh:
+            tries = json.load(fh)
+    for sv, e in sorted(todo.items(), key=lambda x: (tries.get(x[0], 0), os.path.getsize(files[x[0]]))):
         try:
             if not is_public(state, sv, e):
                 unpublished.append(sv)
@@ -669,6 +703,9 @@ def cmd_sync(a) -> int:
                 late.append(sv)
                 continue
             print(f"sync: {sv} changed", flush=True)
+            if a.apply:
+                tries[sv] = time.time_ns()                   # written before the read: a kill must not lose it
+                write_json(tries_path, tries)
             duckcon = duckcon or duck(os.path.join(a.out, "duck"))
             codes.append(sync_survey(a, duckcon, sv, e, files[sv], end))
         except Exception as ex:                                          # noqa: BLE001 - one survey, not the pass
@@ -693,9 +730,11 @@ def cmd_remove(a) -> int:
     store = open_store(a) if a.apply else None
     con = open_catalogue(a, a.apply)
     con.execute("CREATE TEMP TABLE gone(id TEXT PRIMARY KEY)") if a.apply else None
-    print(f"{len(gone):,} ids in the receipt, {len(set(gone) & set(existing(con))):,} have a row")
+    have = existing(con)
+    print(f"{len(gone):,} ids in the receipt, {len(set(gone) & set(have)):,} have a row")
     if not a.apply:
         return 0
+    unpublish(a, set(gone), have)
     with con:
         con.executemany("INSERT OR IGNORE INTO gone VALUES(?)", [(g,) for g in gone])
         con.execute("DELETE FROM series WHERE series_id IN (SELECT id FROM gone)")
@@ -724,6 +763,13 @@ def is_live(path: str) -> bool:
     return False
 
 
+def in_served_store(folder: str) -> bool:
+    """True when the folder is the served CSV store, is inside it, or holds it."""
+    from updater import blob                                              # noqa: PLC0415
+    f, s = (os.path.normcase(os.path.realpath(p)).rstrip("\\/") + os.sep for p in (folder, blob.SELFHOST_BLOB_ROOT))
+    return f.startswith(s) or s.startswith(f)
+
+
 def checked(text: str) -> dict:
     out = dict(x.split(":", 1) for x in text.split(","))
     if not all(out.values()):
@@ -749,8 +795,10 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.command == "remove" and not a.receipt:
         ap.error("remove needs --receipt")
-    if a.apply and a.command in ("catalogue", "sync", "remove"):
-        if bool(a.staging) != bool(a.catalogue):
+    if a.apply and a.staging and in_served_store(a.staging):
+        ap.error("--staging is the served CSV store: a dry run needs a folder of its own")
+    if a.apply and a.command in ("derive", "catalogue", "sync", "remove"):
+        if bool(a.staging) != bool(a.catalogue) and (a.catalogue or a.command != "derive"):     # derive opens no catalogue
             ap.error("--staging and --catalogue belong together: rows and their CSVs go to the same place")
         if a.catalogue and is_live(a.catalogue):
             ap.error("--catalogue names the live catalogue, and --staging a dry run: make a copy")

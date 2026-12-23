@@ -391,6 +391,75 @@ def test_a_dry_run_folder_and_a_catalogue_copy_belong_together(w, monkeypatch, c
     assert w.db.read_bytes() == before
 
 
+def test_derive_does_not_write_to_the_served_store_in_a_rehearsal(w, monkeypatch):
+    from updater import blob
+    monkeypatch.setattr(bp, "open_store", lambda a: pytest.fail("a CSV store was opened"))
+    base = ["derive", "--apply", "--store", str(w.store), "--out", str(w.tmp / "out"), "--grain", str(w.grain)]
+    served = w.tmp / "blobs"
+    monkeypatch.setattr(blob, "SELFHOST_BLOB_ROOT", str(served))
+    for more in (["--catalogue", str(w.db)], ["--staging", str(served)], ["--staging", str(served / "series")],
+                 ["--staging", str(w.tmp)]):
+        with pytest.raises(SystemExit) as e:
+            bp.main(base + more)
+        assert e.value.code == 2, more
+    assert not bp.in_served_store(str(w.tmp / "blobs2"))
+
+
+def test_sync_does_not_bring_back_what_a_person_removed(w, capsys):
+    w.publish()
+    new = CU + [("CUUR0000SA1", "2024-01-01", 7.0, "M01")]
+    write_store(w.store, "cu", new)
+    assert w.run("sync") == 3 and w.receipt().endswith(".tsv")
+    assert open(w.receipt(), encoding="utf-8").read().split() == ["bls:CUUR0000SA1"], "the pass that let it in"
+    assert w.run("remove", "--receipt", w.receipt()) == 0
+    write_store(w.store, "cu", new + [("CUUR0000SA1", "2024-02-01", 8.0, "M02")])
+    for _ in range(2):
+        assert w.run("sync") == 3 and "DECIDED, NOT PUBLISHED" in capsys.readouterr().out
+    assert not w.rows("SELECT 1 FROM series WHERE series_id='bls:CUUR0000SA1'")
+    w.decide({"cu": {"decided": True, "grain": "table", "prefix": 4, "name": "Consumer Price Index"},
+              "ch": {"decided": True, "grain": "table", "prefix": 5, "name": "Injuries"}})
+    assert w.run("sync") == 1 and "would disappear" in capsys.readouterr().out, "its other ids are still public"
+
+
+def test_the_removal_is_noted_before_a_row_goes(w, monkeypatch):
+    w.publish()
+    monkeypatch.setattr(bp, "write_json", lambda *a: (_ for _ in ()).throw(OSError("planted")))
+    n = len(w.rows())
+    with pytest.raises(OSError):
+        w.run("remove", "--receipt", w.receipt())
+    assert len(w.rows()) == n
+
+
+def test_a_survey_that_never_gets_ready_does_not_keep_the_others_back(w, monkeypatch):
+    w.publish()
+    write_store(w.store, "ch", CH + [("CHU02XXA1", "2012-12-31", 2.0, "A01")])
+    write_store(w.store, "cu", CU + [("CUSR0000SA0", "2024-01-01", 309.685, "M01")])
+    first = min(("ch", "cu"), key=lambda sv: os.path.getsize(w.store / f"{sv}.parquet"))
+    order, real = [], bp.sync_survey
+
+    def killed(a, con, sv, *more):
+        order.append(sv)
+        if sv == first:
+            raise KeyboardInterrupt                                     # as a kill: nothing after it runs
+        return real(a, con, sv, *more)
+    monkeypatch.setattr(bp, "sync_survey", killed)
+    with pytest.raises(KeyboardInterrupt):
+        w.run("sync")
+    with pytest.raises(KeyboardInterrupt):
+        w.run("sync")
+    other = {"ch": "cu", "cu": "ch"}[first]
+    assert order == [first, other, first], "the other one is read at the second pass"
+
+
+def test_new_series_without_words_are_listed(w, capsys):
+    w.publish()
+    write_store(w.store, "cu", CU + [("CUUR0000SA1", "2024-01-01", 7.0, "M01")])
+    assert w.run("sync") == 3 and "BLS does not describe them yet" in capsys.readouterr().out
+    listed, = (w.tmp / "out").glob("untitled_cu_*.tsv")
+    assert listed.read_text(encoding="utf-8").split() == ["bls:CUUR0000SA1"], "not the older one, CUUS0000SA0"
+    assert w.run("sync") == 0, "said once"
+
+
 def test_decided_alone_publishes_nothing(w, capsys):
     n = len(w.rows())
     assert w.run("sync") == 3 and "DECIDED, NOT PUBLISHED" in capsys.readouterr().out
@@ -464,7 +533,7 @@ def test_bls_is_asked_without_the_lock_and_everything_is_written_under_it(w, mon
     for name in ("read_survey", "download_meta", "open_store", "make_csvs", "apply_rows"):
         spy(name)
     write_store(w.store, "cu", CU + [("CUUR0000SA1", "2024-01-01", 7.0, "M01")])
-    assert w.run("sync") == 0
+    assert w.run("sync") == 3, "BLS does not describe the new series yet"
     assert seen == [("read_survey", False), ("download_meta", False), ("open_store", True), ("make_csvs", True),
                     ("apply_rows", True)]
     tree = ast.parse(open(bp.__file__, encoding="utf-8").read())
@@ -487,7 +556,7 @@ def test_the_time_limit(w, capsys):
     bp.read_survey(con, "cu", str(w.store / "cu.parquet"), {"grain": "series"})
     with pytest.raises(TimeoutError):
         bp.write_csvs(con, {"CUUR0000SA1"}, lambda k, b: pytest.fail("a CSV after the limit"), end=0)
-    assert w.run("sync") == 0 and w.rows("SELECT 1 FROM series WHERE series_id='bls:CUUR0000SA1'")
+    assert w.run("sync") == 3 and w.rows("SELECT 1 FROM series WHERE series_id='bls:CUUR0000SA1'")
 
 
 def end_of(w, native):
@@ -503,6 +572,10 @@ def test_no_new_date_over_an_old_download(w, capsys):
     assert (end_of(w, "CUSR0000SA0"), end_of(w, "CUUA0000XX1")) == ("2023-12-01", "2023-12-31")
     w.owe({})
     assert w.run("sync") == 0 and end_of(w, "CUSR0000SA0") == "2024-01-01", "the same store file, read again"
+    write_store(w.store, "cu", CU + [("CUSR0000SA0", "2024-02-01", 310.326, "M02")])
+    w.owe({"source": "bls", "form": "owed", "keys": ["CUSR0000SA0"], "utc": "x"})
+    w.publish()
+    assert end_of(w, "CUSR0000SA0") == "2024-02-01", "derive has just made every CSV from this file"
 
 
 def test_which_csvs_are_owed(w, monkeypatch):
