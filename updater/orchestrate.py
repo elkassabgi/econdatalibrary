@@ -35,7 +35,7 @@ from .strategies.fetchers._common import CURSOR_CAP, begin_cursor_report, cursor
 from .error_text import no_request_query
 from .merge import begin_change_report, change_report
 from .errors import TransientError, DefinitiveError
-from core import coverage_dates
+from core import coverage_dates, process_memory
 from core.csv_limit import FETCH_FIELD_LIMIT as _FETCH_FIELD_LIMIT
 from core.csv_limit import field_size_limit as _csv_field_size_limit
 
@@ -3303,7 +3303,8 @@ def _leftover_turn(units, sid, blob, store, deadline, budget, margin, per_source
     tail = ("FAILED" if err is not None else
             f"attempted {s_.get('attempted', 0):,}, cleared {s_.get('cleared', 0):,}, "
             f"still queued {s_.get('still_queued', 0):,}")
-    print(f"[orchestrator] <<< {unit.key} took {time.time() - t:,.0f}s (csv retry drain: {tail})", flush=True)
+    print(f"[orchestrator] <<< {unit.key} took {time.time() - t:,.0f}s (csv retry drain: {tail})"
+          f"{process_memory.words()}", flush=True)
     return summ, err, ran_out, True
 
 
@@ -5157,14 +5158,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # runner OOMed" into "THIS source needs 15 GB" — the fact that decides
             # whether a source belongs in the shared nightly job or on its own
             # runner (updater-heavy.yml). Without it, every OOM investigation
-            # restarts from zero.
-            try:
-                import resource                              # POSIX (CI runners)
-                peak_mb = resource.getrusage(
-                    resource.RUSAGE_SELF).ru_maxrss / 1024.0
-                mem = f", peak_rss={peak_mb:,.0f}MB"
-            except Exception:                                # noqa: BLE001
-                mem = ""                                     # Windows: not available
+            # restarts from zero. On Windows too since 2026-12-24. The number is the highest
+            # since the PASS began, so only the first unit that raises it owns it.
             # IMPOSSIBLE DATES, aggregated per source. merge's guard has always printed one
             # line per affected FILE and returned a count nobody kept, so the evidence existed
             # only as scattered lines in a log nobody diffed — 273,980 rows across six sources
@@ -5179,7 +5174,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 bad = (f", IMPOSSIBLE_DATES={imp['rows']:,} row(s) in {imp['files']} file(s)"
                        f" (worst {worst[1]} e.g. {str(worst[0])[:60]})")
             print(f"[orchestrator] <<< {unit.key} took "
-                  f"{time.time() - t_unit:,.0f}s{mem}{bad}", flush=True)
+                  f"{time.time() - t_unit:,.0f}s{process_memory.words()}{bad}", flush=True)
             if not dry:
                 coverage_dates.flush(store, _catalogue_file, unit.key)   # start_date and end_date of what was PUT
     if not dry:
