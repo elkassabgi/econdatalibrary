@@ -1725,6 +1725,22 @@ _DOT_TABLE_GRAIN = {"unctad_intratrade", "unctad_tradeservcattotal",
                     "unctad_tradefoodprocbycat"}
 
 
+# A first single file that a source's own files have replaced, but that is still in the store folder. Read together, a date
+# has two rows where the publisher revised the value. (file, the files that must all be there before it is left out)
+# stats_nz.parquet: the publisher's December 2024 files, 118,822 rows. gdp_quarterly and retail hold every series and date
+# of them (compared with the publisher's files on 2026-12-24). Only a file named here is left out; each other file is read.
+_REPLACED_FILE = {"stats_nz": ("stats_nz.parquet", ("gdp_quarterly.parquet", "retail.parquet"))}
+
+
+def without_replaced_file(src: str, files) -> list:
+    """`files` (paths of one source folder) without its replaced single file, when all that replace it are in the list."""
+    old, new = _REPLACED_FILE.get(src, (None, ()))
+    names = {os.path.basename(f) for f in files}
+    if old is None or not names.issuperset(new):
+        return list(files)
+    return [f for f in files if os.path.basename(f) != old]
+
+
 def _resolve_generic_long(series_id: str, root: str) -> Resolution:
     """Generic resolver for any UNIFORM-LONG source: catalog id is exactly
     ``<source>:<native_key>`` and the store is parquet with a [series_key|series_id,
@@ -1769,6 +1785,7 @@ def _resolve_generic_long(series_id: str, root: str) -> Resolution:
         rest = [f for f in files if os.path.abspath(f) != os.path.abspath(mono)]
         if rest and len(rest) != len(files):
             files = rest
+    files = without_replaced_file(src, files)
     if not files:
         raise ResolveError(f"{series_id}: no parquet files under {src_dir!r}")
     cols = set(pq.read_schema(files[0]).names)
