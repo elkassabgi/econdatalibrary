@@ -249,6 +249,11 @@ OLD = {"since": "2026-12-28", "daily": ["ecb", "eia"], "days": {}}
     ("small", None, {"since": "2027-01-20", "daily": [], "days": {}}, None),        # the first day after T0
     ("big", {"unreadable": "x"}, OLD, "cannot be read"),
     ("small", _good(31, day="2027-01-20", end="failed", why="WHY"), OLD, "failed, WHY"),
+    # an unknown progress is red at once, although the last good end is young; a pass that runs has no answer yet
+    ("small", _good(1, ended=_ago(0.1), advanced=None), OLD, "the progress of the last small pass is unknown"),
+    ("big", _good(1, ended=_ago(0.1), advanced=None), OLD, "the progress of the last big pass is unknown"),
+    ("small", _good(1, ended=None, advanced=None), OLD, None),
+    ("small", _good(1, ended=_ago(0.1), advanced=0), OLD, None),
 ])
 def test_each_pass_has_its_own_limit(monkeypatch, name, rec, units, word):
     monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
@@ -260,6 +265,13 @@ def test_each_pass_has_its_own_limit(monkeypatch, name, rec, units, word):
     assert out[f"desktop_pass_{other}_problem"] is None, "the other pass keeps its own count"
     monkeypatch.setattr(cutover, "is_cut_over", lambda: False)
     assert not any(gh._desktop_verdicts(records, NOW, units=units).values())
+
+
+def test_an_unknown_progress_of_turn_2_is_red_too(monkeypatch):
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+    records = {"small": _good(1), "second": {"day": "2027-01-19", "ended": _ago(1), "advanced": None}, "big": _good(1)}
+    out = gh._desktop_verdicts(records, NOW, units={**OLD, "daily": []})
+    assert "turn 2" in out["desktop_pass_small_problem"] and "unknown" in gh._desktop_pass_problem({"desktop_pass": _rec(), **out}, NOW)
 
 
 def test_a_starved_daily_source_makes_the_beat_red_by_name(monkeypatch):

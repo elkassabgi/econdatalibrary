@@ -621,12 +621,20 @@ def _desktop_records() -> dict:
     return out
 
 
+def _progress_unknown(rec) -> bool:
+    """Did this pass end without an answer of the progress check (tools/run_local_heavy.ps1: it failed, or its limit ended
+    it)? Unknown is never good. A pass that runs, or that was cut, has no end and is judged by its age."""
+    return isinstance(rec, dict) and rec.get("ended") is not None and "advanced" in rec and rec["advanced"] is None
+
+
 def _one_pass_problem(name, rec, now, since, red_hours) -> "str | None":
     """Why the small or the big pass is late, or None. Its last GOOD end must be younger than red_hours: a pass that advanced
     something, also when the clock ended it (D3), or one with nothing due (D1). Before the first good one the time runs from
-    `since`, the first day that the updater wrote down."""
+    `since`, the first day that the updater wrote down. A last pass whose progress is unknown is a problem at once."""
     if isinstance(rec, dict) and "unreadable" in rec:
         return f"the record of the {name} pass cannot be read ({rec['unreadable']})"
+    if _progress_unknown(rec):
+        return f"the progress of the last {name} pass is unknown (day {rec.get('day')})"
     rec = rec or {}
     ok = _utc_or_none(rec.get("last_ok_ended"))
     at = ok or since
@@ -659,6 +667,8 @@ def _desktop_verdicts(records, now, settings=None, units=None) -> dict:
     for name in ("small", "big"):
         out[f"desktop_pass_{name}_problem"] = _one_pass_problem(name, records.get(name), now, since,
                                                                 settings[name]["red_hours"])
+    if not out["desktop_pass_small_problem"] and _progress_unknown(records.get("second")):
+        out["desktop_pass_small_problem"] = "the progress of the last turn 2 of the daily sources is unknown"
     if units.get("damaged"):
         out["desktop_pass_starved_problem"] = "logs/desktop_pass_units.json cannot be read: no daily source can be judged"
     else:

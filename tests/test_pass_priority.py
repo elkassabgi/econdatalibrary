@@ -63,7 +63,7 @@ def test_the_runner_dot_sources_the_helper_and_logs_the_class_at_the_start():
     assert ". (Join-Path $PSScriptRoot 'pass_priority.ps1')" in src
     start = src.index('Say "local heavy updater starting; log -> $log"')
     log = src.index('Say ("CPU priority: " + $Priority')
-    lister = src.index("$routed = (& $pythonExe $lister")
+    lister = src.index("$routed = (Invoke-PassChild -LimitSec 120 -File $pythonExe $lister")
     assert start < log < lister, "the class is logged at the start of every pass, before any child runs"
     assert 'Say ("updater CPU time: " + $cpuS + " s over " + $wallS' in src
 

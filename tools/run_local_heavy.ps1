@@ -84,10 +84,37 @@ $logDir = Join-Path $repo 'logs'
 if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir | Out-Null }
 $log = Join-Path $logDir "local_heavy_$stamp.log"
 
+# A LINE OF THE LOG NEVER ENDS THIS RUNNER. Add-Content fails while any other program has the file open, also one that only
+# reads, and under Stop that ended the pass (2026-12-24, tools/test_launcher_passes.ps1 -Case log). So: open the file in the
+# way that lets readers stay, try for 2 s, then go on. A lost line is counted, and the next line that is written says how
+# many are missing. While lines are being lost each one gets 0.2 s, so a held file cannot hold up the end of the pass.
+$script:logLost = 0
 function Say($msg) {
-    $line = '[' + (Get-Date).ToUniversalTime().ToString('HH:mm:ss') + '] ' + $msg
+    $time = '[' + (Get-Date).ToUniversalTime().ToString('HH:mm:ss') + '] '
+    $line = $time + $msg
     Write-Output $line
-    Add-Content -Path $log -Value $line -Encoding utf8
+    $text = $line + "`r`n"
+    $wait = 2.0
+    if ($script:logLost -gt 0) {
+        $wait = 0.2
+        $text = $time + 'LOG: ' + $script:logLost + ' line(s) before this one are missing here: another program held this file open' + "`r`n" + $text
+    }
+    $until = [DateTime]::UtcNow.AddMinutes($wait / 60)
+    while ($true) {
+        try {
+            $fs = [System.IO.File]::Open($log, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write,
+                                         ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+            try {
+                if ($fs.Length -eq 0) { $fs.Write([byte[]](0xEF, 0xBB, 0xBF), 0, 3) }      # the mark that Add-Content wrote too
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
+                $fs.Write($bytes, 0, $bytes.Length)
+            } finally { $fs.Dispose() }
+            $script:logLost = 0
+            return
+        } catch { if ([DateTime]::UtcNow -ge $until) { break } }
+        Start-Sleep -Milliseconds 100
+    }
+    $script:logLost++
 }
 
 # --- CADENCE + MUTEX (only consulted for -IfDue) --------------------------------------
@@ -269,7 +296,7 @@ if (-not (Test-Path $pythonExe)) { $pythonExe = 'python' }
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 try {
-    $cutOut = (& $pythonExe -c "import sys; sys.path.insert(0, r'$repo'); from core import cutover; print(int(cutover.is_cut_over()))" 2>&1 | Out-String).Trim()
+    $cutOut = (Invoke-PassChild -LimitSec 120 -File $pythonExe -c "import sys; sys.path.insert(0, r'$repo'); from core import cutover; print(int(cutover.is_cut_over()))" 2>&1 | Out-String).Trim()
     $cutRc = $LASTEXITCODE
 } finally {
     $ErrorActionPreference = $prevEap
@@ -325,9 +352,9 @@ if ($inPass -and -not $WhatIf) {
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 try {
-    if ($inPass) { $routed = (& $pythonExe $lister --pass $passName 2>&1 | Out-String).Trim() }
-    elseif ($passName -eq 'manual') { $routed = (& $pythonExe $lister --pass any 2>&1 | Out-String).Trim() }
-    else { $routed = (& $pythonExe $lister 2>&1 | Out-String).Trim() }
+    if ($inPass) { $routed = (Invoke-PassChild -LimitSec 120 -File $pythonExe $lister --pass $passName 2>&1 | Out-String).Trim() }
+    elseif ($passName -eq 'manual') { $routed = (Invoke-PassChild -LimitSec 120 -File $pythonExe $lister --pass any 2>&1 | Out-String).Trim() }
+    else { $routed = (Invoke-PassChild -LimitSec 120 -File $pythonExe $lister 2>&1 | Out-String).Trim() }
     $listerRc = $LASTEXITCODE
 } finally {
     $ErrorActionPreference = $prevEap
@@ -378,7 +405,8 @@ if ($inPass -and $targets.Count -eq 0) {
     Say "every source of this pass was stopped today: the pass is over for the day"
     $passRecs[$passName].day = $passDay
     $passRecs[$passName].done = $true
-    Save-PassRecord -Path (Join-Path $logDir ('desktop_pass_' + $passName + '.last.json')) -Record $passRecs[$passName]
+    try { Save-PassRecord -Path (Join-Path $logDir ('desktop_pass_' + $passName + '.last.json')) -Record $passRecs[$passName] }
+    catch { Say ("WARNING: could not write the record of the " + $passName + " pass (" + $_.Exception.Message + ")") }
     exit 0
 }
 
@@ -620,14 +648,20 @@ try {
 
 function Release-LocalHeavyLock {
     # Only if it is still OURS. An aborting run must not free the lock of whoever owns it now.
-    $mine = $false
-    if (Test-Path $script:lockFile) {
+    # Another program can have the lock open at this moment: try for 5 s. A lock that stays names a pid that has ended, and
+    # every reader of it takes that for free.
+    $until = [DateTime]::UtcNow.AddMinutes(5 / 60)
+    while (Test-Path $script:lockFile) {
+        $mine = $false; $known = $false
         try {
             $p = (Get-Content $script:lockFile -First 1) -split ','
+            $known = $true
             if ([int]$p[0] -eq $PID) { $mine = $true }
         } catch { }
+        if ($mine) { Remove-Item $script:lockFile -ErrorAction SilentlyContinue }
+        if (($known -and -not $mine) -or [DateTime]::UtcNow -ge $until) { break }
+        if (Test-Path $script:lockFile) { Start-Sleep -Milliseconds 100 }
     }
-    if ($mine) { Remove-Item $script:lockFile -ErrorAction SilentlyContinue }
     # The hard-stop side file goes too, AFTER the lock (a tick never sees this lock without its deadline), and
     # only if it is OURS. It is removed even when the lock is already gone, so no stale file is left behind.
     try {
@@ -795,7 +829,8 @@ Say ("updater output -> " + $updaterLog)
 $progressSnap = Join-Path $logDir ("local_heavy_progress_{0}.json" -f $stamp)
 # NOT LOWERED: the snapshot is cheap and runs after the budget is computed, so a starved one would only
 # shorten the updater's time, to no gain.
-$snapRaw = ( & $pythonExe (Join-Path $PSScriptRoot 'unit_progress_probe.py') --snapshot $progressSnap 2>$null ) | Select-Object -Last 1
+# After its limit it is ended, the progress of this pass is unknown, and the updater starts all the same.
+$snapRaw = ( Invoke-PassChild -LimitSec 300 -File $pythonExe (Join-Path $PSScriptRoot 'unit_progress_probe.py') --snapshot $progressSnap 2>$null ) | Select-Object -Last 1
 # EMPTY STDOUT IS NOT ZERO. In PowerShell 5.1 `[int]$null` is 0 and does NOT throw, so a
 # sentinel the helper prints from its own except-branch cannot cover the case where the helper
 # never runs at all - a missing script or an interpreter that fails to start prints nothing,
@@ -806,6 +841,10 @@ $snapRaw = ( & $pythonExe (Join-Path $PSScriptRoot 'unit_progress_probe.py') --s
 # (R634). It is kept because it states the intent, not because it can fire.
 # (cadence_decision.ps1, which defines Read-ProbeNumber, is dot-sourced near the top.)
 $snapshotOk = ($null -ne (Read-ProbeNumber $snapRaw))
+if (-not $snapshotOk) {
+    Say ("PROGRESS UNKNOWN: the snapshot before the updater gave no answer (exit " + $LASTEXITCODE + "; 124 = ended " +
+         "after its limit). The updater starts, but this pass cannot count as good")
+}
 if ($inPass) {
     # Written BEFORE the updater starts: after a power cut this record has a start and no end, and the next tick goes on.
     $passRec = Start-PassRecord -Before $passRecs[$passName] -Day $passDay -NowUtc ([DateTime]::UtcNow) -EndUtc $passEnd
@@ -861,7 +900,7 @@ while (-not $proc.HasExited) {
         # Continue for this call only: 2>&1 under Stop terminates PS 5.1 on the first stderr line.
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        try { & taskkill /PID $proc.Id /T /F 2>&1 | Out-Null } finally { $ErrorActionPreference = $prevEap }
+        try { Invoke-PassChild -LimitSec 20 -File taskkill /PID $proc.Id /T /F 2>&1 | Out-Null } finally { $ErrorActionPreference = $prevEap }
         Start-Sleep -Seconds 5
         $hardStopped = $true
         break
@@ -932,6 +971,7 @@ if ($tailClass -ne $runnerClass) {
 # Output goes through Say and a nonzero exit is announced LOUDLY: the adversarial review's
 # core point was that a recorder failing silently in this path re-opens the starvation while
 # everyone believes it fixed. It never aborts the pass - push-state must still run.
+$recRc = 0
 if ($hardStopped) {
     $elapsedS = [int]([DateTime]::UtcNow - $updaterStart).TotalSeconds
     Say ("recording externally-killed unit (elapsed " + $elapsedS + "s) ...")
@@ -940,14 +980,16 @@ if ($hardStopped) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $recOut = & $pythonExe (Join-Path $PSScriptRoot 'record_killed_unit.py') `
+        $recOut = Invoke-PassChild -LimitSec 60 -File $pythonExe (Join-Path $PSScriptRoot 'record_killed_unit.py') `
                     $updaterLog $elapsedS --apply 2>&1
+        $recRc = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
     }
     foreach ($ln in @($recOut)) { Say ("  recorder: " + $ln) }
-    if ($LASTEXITCODE -ne 0) {
-        Say ("RECORDER FAILED (exit " + $LASTEXITCODE + ") - the killed unit keeps its " +
+    if ($recRc -ne 0) {
+        Say ("RECORDER FAILED (exit " + $recRc + "; 124 = ended after its limit), open source '" + $passWatch.Open +
+             "' - the killed unit keeps its " +
              "stale cheap cost estimate and may starve the fleet again; investigate " +
              "record_killed_unit.py against " + $updaterLog)
     }
@@ -991,10 +1033,15 @@ $advanced = $null            # $null is UNKNOWN, and unknown is not permission
 if ($snapshotOk) {
     $prio = Enter-PassPriority $Priority
     try {
-        $diffRaw = ( & $pythonExe (Join-Path $PSScriptRoot 'unit_progress_probe.py') --diff $progressSnap 2>$null ) | Select-Object -Last 1
+        $diffRaw = ( Invoke-PassChild -LimitSec 300 -File $pythonExe (Join-Path $PSScriptRoot 'unit_progress_probe.py') --diff $progressSnap 2>$null ) | Select-Object -Last 1
+        $diffRc = $LASTEXITCODE
     } finally { Exit-PassPriority $prio }
     $advanced = Read-ProbeNumber $diffRaw -AllowNegative
     if ($null -ne $advanced -and $advanced -lt 0) { $advanced = $null }   # the probe's sentinel
+    if ($null -eq $advanced) {
+        Say ("PROGRESS UNKNOWN: the progress check gave no answer (exit " + $diffRc + "; 124 = ended after its limit). " +
+             "This pass does not count as good")
+    }
 }
 # UNKNOWN IS NOT PERMISSION, WHATEVER THE EXIT CODE. The previous version applied that rule only
 # under a hard stop, so an unreadable probe still stamped on rc=0 - narrower than its own
@@ -1005,8 +1052,9 @@ if ($snapshotOk) {
 # `[int]$null` is 0 and does not throw - which reading the script cannot catch (R630/R634).
 $decision = Test-CadenceShouldStamp -PushRc $pushRc -Crashed $crashed -Advanced $advanced
 if ($decision.Stamp) {
-    Set-Content -Path $stampFile -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding ascii
-    Say ("cadence stamped - state committed (" + $decision.Why + ")")
+    $stampFault = Invoke-PassWrite { Set-Content -Path $stampFile -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding ascii -ErrorAction Stop }
+    if ($stampFault) { Say ("WARNING: cadence NOT stamped: could not write " + $stampFile + " (" + $stampFault + ")") }
+    else { Say ("cadence stamped - state committed (" + $decision.Why + ")") }
 } else {
     # After T0 the next start depends on the record of the pass: the line below says it, so say it once.
     if ($selfHosted) {
@@ -1021,9 +1069,12 @@ if ($decision.Stamp) {
 $noProg = Test-NoProgressShouldStamp -PushRc $pushRc -Crashed $crashed -HardStopped ($hardStopped -or $rc -eq 124) `
               -Manual ([bool]$Only -or [bool]$Force) -PulledState (-not $selfHosted) -Advanced $advanced
 if ($noProg.Stamp) {
-    Set-Content -Path $noProgFile -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding ascii
-    Say ("no-progress stamp written (" + $noProg.Why + "): windows under " + $WantBlockMin + " min are held for " +
-         $NoProgressBackoffH + " h, even past " + $MaxHours + " h")
+    $noProgFault = Invoke-PassWrite { Set-Content -Path $noProgFile -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding ascii -ErrorAction Stop }
+    if ($noProgFault) { Say ("WARNING: could not write " + $noProgFile + " (" + $noProgFault + ")") }
+    else {
+        Say ("no-progress stamp written (" + $noProg.Why + "): windows under " + $WantBlockMin + " min are held for " +
+             $NoProgressBackoffH + " h, even past " + $MaxHours + " h")
+    }
 } else {
     Say ("no-progress stamp not written: " + $noProg.Why)
 }
@@ -1034,7 +1085,9 @@ if ($inPass) {
     $passUnits = Get-PassUnits -Path $passUnitsFile -Day $passDay -Pass $passName -SinceUtc $passRec.started
     $passRec = Complete-PassRecord -Record $passRec -Units $passUnits -Settings $passSettings -Kind $passKind -Rc $rc `
                    -OpenSource $passWatch.Open -Opened $opened -Advanced $advanced -PeakGb $passWatch.PeakGb -NowUtc ([DateTime]::UtcNow)
-    try { Save-PassRecord -Path $passRecFile -Record $passRec } catch { Say ("WARNING: could not write " + $passRecFile + " (" + $_.Exception.Message + ")") }
+    # A stop that the recorder could not write into the state store is named in the record, and the mail reads it there.
+    if ($recRc -ne 0) { $passRec.unrecorded = @($passWatch.Open | Where-Object { $_ }) }
+    try { Save-PassRecord -Path $passRecFile -Record $passRec -Seconds 10 } catch { Say ("WARNING: could not write " + $passRecFile + " (" + $_.Exception.Message + ")") }
     Say ("the " + $passName + " pass of " + $passDay + ": " + $passRec.why + "; done for the day: " + $passRec.done + "; good: " + $passRec.good +
          "; units opened " + $opened + ", advanced " + $advanced + ", peak memory " + $passWatch.PeakGb + " GB; not reached: " +
          (@($passRec.not_reached) -join ', '))
