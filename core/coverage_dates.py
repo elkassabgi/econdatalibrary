@@ -10,7 +10,9 @@ that body, so they are the dates of the file a user downloads, and no store file
 value counts: an empty future period is not data. derive books the dates in the state table coverage_owed every
 BOOK_EVERY CSVs and before it returns, so before any retry row of those CSVs is cleared: a killed pass keeps them.
 After each unit, and after the leftover drain, updater/orchestrate.py calls flush(), which writes what is owed to the
-catalogue and clears it. A write that fails leaves the rows owed, and the next flush pays them.
+catalogue and clears it. A write that fails leaves the rows owed, and the next flush pays them. A booking that fails
+leaves the dates in memory, so the end of the pass (of_a_pass) books what is left with a new connection to the same
+state. When that fails too the pass ends as failed and names the ids: nothing else would write these dates.
 
 AFTER T0 ONLY. Before the switch the catalogue that a pass opens is a copy that is thrown away (CI), or a file whose
 rows reach no user (D1 is the served catalogue and its sync is frozen, R542). So note() keeps nothing before T0 and a
@@ -39,6 +41,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import functools
 import gzip
 import io
 import os
@@ -262,6 +265,55 @@ def flush(store, db_path, what: str = "") -> None:
           flush=True)
     for sid, old, new, why in r["refused"][:20]:
         print(f"[coverage]   REFUSED {sid}: {old} -> {new}: {why}", flush=True)
+
+
+def _end_of_pass() -> list:
+    """Book what is still in memory, and let the store go: it is closed after the pass, and a later caller in this
+    process must not meet it. Returns the ids whose dates are lost; they are printed."""
+    global _store
+    store, _store = _store, None
+    with _lock:
+        left = dict(_noted) if active() and store is not None else {}
+        _noted.clear()
+    if not left:
+        return []
+    why = ""
+    try:
+        again = type(store)(store.path)                                  # the old connection can be closed or broken
+        try:
+            again.book_coverage({s: v[:2] for s, v in left.items() if v[2] is None},
+                                {s: v[2] for s, v in left.items() if v[2] is not None})
+        finally:
+            again.close()
+    except Exception as e:                                               # noqa: BLE001 - said below, never quiet
+        why = f"{type(e).__name__}: {str(e)[:120]}"
+    if not why:
+        print(f"[coverage] end of the pass: the dates of {len(left):,} series are booked with a new connection; the "
+              f"next pass writes them to the catalogue", flush=True)
+        return []
+    print(f"[coverage] LOST at the end of the pass: the dates of {len(left):,} series are not in the state ({why}). Their "
+          f"CSVs are published, and the catalogue keeps the old dates. Run tools/repair_catalogue_dates.py. The ids:",
+          flush=True)
+    for sid in sorted(left):
+        print(f"[coverage]   LOST {sid}", flush=True)
+    return sorted(left)
+
+
+def of_a_pass(run):
+    """For updater/orchestrate.py run_once, which binds its store. Lost dates make a pass that ended well fail; an
+    exception of the pass itself is never replaced."""
+    @functools.wraps(run)
+    def whole(*a, **k):
+        try:
+            result = run(*a, **k)
+        except BaseException:
+            _end_of_pass()
+            raise
+        lost = _end_of_pass()
+        if lost:
+            raise SystemExit(f"[coverage] RUN FAILURE: the catalogue dates of {len(lost):,} series are lost, see LOST above")
+        return result
+    return whole
 
 
 def refused_text(reasons: dict) -> str:

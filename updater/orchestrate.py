@@ -4575,6 +4575,7 @@ def _settle_changed_set(unit, res) -> set:
     return late
 
 
+@coverage_dates.of_a_pass                    # its end books the dates that are still in memory, and unbinds the store
 def run_once(sources=None, strategies=None, cadences=None, force=False, dry=False,
              store=None, blob=None, scheduled=False, desktop_pass=None, pass_day=None):
     """desktop_pass: small, second or big (updater/pass_plan.py) - a pass of the self-hosted computer after T0, with its own
