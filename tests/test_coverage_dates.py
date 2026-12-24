@@ -303,7 +303,7 @@ def test_no_list_no_write(tmp_path, monkeypatch):
 # ---- the real T0 -----------------------------------------------------------------------------------------------
 
 @pytest.fixture
-def t0(tmp_path, monkeypatch):
+def t0(tmp_path, monkeypatch, live_checkout):
     db = _catalogue(tmp_path / "catalog.db", {"zz:A": OLD})
     monkeypatch.setattr(cp, "CHECKOUT_PATH", db)
     monkeypatch.setattr(cp, "BUILD_PATH", db)

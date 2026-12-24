@@ -254,7 +254,10 @@ def test_after_t0_the_pass_holds_the_lock_and_a_real_child_renders(tmp_path, mon
     assert B.served_target() == "selfhost"
     with catalog_path.writer_lock():
         # the control: the lock is REALLY held, so a second process that wants to write is refused
-        other = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {ROOT!r}); {plant}\n"
+        # (it stands for the live checkout too: any other one is refused before it looks at the lock, R1253)
+        live = (f"from updater import blob, config; p.LIVE_STORE_ROOT = config.ROOT = {str(root)!r}; "
+                f"config.DATA_ROOT = {config.DATA_ROOT!r}; blob._code_root = lambda: {str(root)!r}")
+        other = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {ROOT!r}); {plant}; {live}\n"
                                 "with p.writer_lock():\n    print('GOT IT')"], capture_output=True, text=True, timeout=60)
         assert other.returncode != 0 and "another process holds" in other.stderr and "GOT IT" not in other.stdout
         state = StateStore()
