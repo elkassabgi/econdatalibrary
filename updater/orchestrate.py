@@ -4492,7 +4492,8 @@ def _dead_pass(unit) -> bool:
 
 def _book_dead_pass(unit, store, dead: dict) -> set:
     """The pass before stored new values and ended before their CSVs were made and the unit was recorded. Book what it owes:
-    its series in csv_retry_queue, or a full re-derive when they cannot all be named. Returns the ids that it queued."""
+    its series in csv_retry_queue, or a full re-derive when they cannot all be named. Returns the ids that it queued,
+    or none when a file of them is not here: a CSV made from an older copy would take its id off the queue."""
     src, why, ids = unit.source_id, "the pass before stored new values and ended before their CSVs", set()
     if _catalog_series_count(src) == 0:                  # e.g. sec_edgar_13f: a source without a series has no CSV
         print(f"[orchestrator] {unit.key}: {why}, but the catalogue holds no series of it - nothing is owed", flush=True)
@@ -4518,7 +4519,8 @@ def _book_dead_pass(unit, store, dead: dict) -> set:
     print(f"[orchestrator] {unit.key}: {why} ({len(dead['files']):,} file(s)) - {what}", flush=True)
     if _store_files._r2_routed() is not None:
         for f in dead["files"]:                          # the CSV step reads this machine's copy, and a new runner has none
-            _fetch_store_file(f)
+            if not _fetch_store_file(f):
+                ids = set()
     return ids
 
 
@@ -4528,28 +4530,30 @@ def _pay_dead_pass(unit, blob, store, ids: set) -> None:
     queued ids are not touched. What is not made stays queued, for the unit's next changed pass or the workstation's pass."""
     if not ids:
         return
-    try:
-        _drain_csv_retry_queue(unit, blob, store, id_gate=lambda queued: (
-            [s for s in queued if s in ids], {s: "not of the pass that ended early" for s in queued if s not in ids}))
+    try:                                                 # skip: these ids can stand behind more others than one drain takes
+        _drain_csv_retry_queue(unit, blob, store,
+                               skip={r["series_id"] for r in store.csv_retries(unit.source_id)} - set(ids))
     except Exception as e:                               # noqa: BLE001 - the unit's own turn ended well
         print(f"[orchestrator] {unit.key}: the CSVs of the pass that ended early stay queued ({type(e).__name__}: "
               f"{no_request_query(ascii(e))[:120]})", flush=True)
         _note_drain_crash(store, unit.source_id, e)
 
 
-def _fetch_store_file(name: str) -> None:
-    """Bring the store's file to its place on this machine, if another or no copy is there. A fault leaves the CSVs queued."""
+def _fetch_store_file(name: str) -> bool:
+    """Bring the store's file to its place on this machine, if another or no copy is there. Is the stored file here now?"""
     from .strategies.fetchers._csv_pending import not_the_stored_file                  # noqa: PLC0415
     path = os.path.join(os.path.dirname(os.path.abspath(config.DATA_ROOT)), *name.split("/"))
     try:
         if not not_the_stored_file(path):
-            return
+            return True
         got = _store_files.local_copy(path)
         if got and got[1]:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             os.replace(got[0], path)
+        return bool(got)
     except Exception as e:                               # noqa: BLE001
         print(f"[orchestrator] {name} could not be fetched ({type(e).__name__}) - its CSVs stay queued", flush=True)
+        return False
 
 
 def _with_unreadable(err) -> str:

@@ -213,6 +213,15 @@ def test_a_runner_pays_the_dead_pass_and_leaves_the_other_queued_ids(paying):
     assert len(paying.asked) == 1, "a full re-derive names no id"
 
 
+def test_that_payment_finds_its_ids_behind_a_long_queue_and_keeps_the_cap(paying, monkeypatch):
+    from updater import orchestrate
+    monkeypatch.setattr(orchestrate, "_CSV_RETRY_CAP", 1)
+    order = list(paying.queue())
+    paying.derive(lambda ids: {"put": len(ids), "put_ids": ids, "failed": []})
+    paying.pay(set(order[1:]))
+    assert paying.asked == [[order[1]]] and list(paying.queue()) == [order[0], order[2]]
+
+
 def test_a_crash_of_that_payment_keeps_the_queue_and_the_turn(paying, capsys):
     before = paying.queue()
 
@@ -224,7 +233,9 @@ def test_a_crash_of_that_payment_keeps_the_queue_and_the_turn(paying, capsys):
     assert [r["source_id"] for r in paying.store.csv_drain_crashes()] == ["cnb"]
 
 
-def test_the_files_of_the_note_are_fetched_when_the_store_is_r2(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("bad", [None, "BAD", "GONE"])
+def test_the_files_of_the_note_are_fetched_when_the_store_is_r2(tmp_path, monkeypatch, capsys, bad):
+    """The turn makes the CSVs only when each file is here: an older copy would give an old CSV and end the debt."""
     from updater import orchestrate
     from updater.strategies.fetchers import _csv_pending
     root = tmp_path / "data"
@@ -237,6 +248,8 @@ def test_the_files_of_the_note_are_fetched_when_the_store_is_r2(tmp_path, monkey
     def copy(path):
         if path.endswith("BAD.parquet"):
             raise OSError("planted")
+        if path.endswith("GONE.parquet"):
+            return None
         assert not path.endswith("HERE.parquet"), "it is here already"
         got = tmp_path / "copy.src"
         got.write_bytes(b"stored")
@@ -244,12 +257,12 @@ def test_the_files_of_the_note_are_fetched_when_the_store_is_r2(tmp_path, monkey
     monkeypatch.setattr(blob, "local_copy", copy)
     queued = []
     store = SimpleNamespace(enqueue_csv_retry=lambda s, ids, why: queued.extend(ids))
-    files = [f"clean_full/cnb/{n}.parquet" for n in ("BAD", "HERE", "T")]
-    dead = {"files": files, "keys": {(files[2], "B")}, "all_named": True, "notes": []}
+    files = [f"clean_full/cnb/{n}.parquet" for n in ([bad] if bad else []) + ["HERE", "T"]]
+    dead = {"files": files, "keys": {(files[-1], "B")}, "all_named": True, "notes": []}
     unit = SimpleNamespace(source_id="cnb", unit_id="_all", key="cnb/_all")
-    assert orchestrate._book_dead_pass(unit, store, dead) == {"cnb:B"} and queued == ["cnb:B"]
+    assert orchestrate._book_dead_pass(unit, store, dead) == (set() if bad else {"cnb:B"}) and queued == ["cnb:B"]
     assert (root / "clean_full" / "cnb" / "T.parquet").read_bytes() == b"stored"
-    assert "BAD.parquet could not be fetched" in capsys.readouterr().out
+    assert ("BAD.parquet could not be fetched" in capsys.readouterr().out) == (bad == "BAD")
 
 
 @pytest.fixture
