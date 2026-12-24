@@ -125,7 +125,8 @@ def parquet(path, n, day="2026-01-02", value=1.0):
 
 def real_tools(env):
     for p in ("tools/footer_diff.py", "core/duck_spill.py", "core/derive_csv.py", "core/csv_proof.py", "core/cutover.py",
-              "core/catalog_path.py"):
+              "core/catalog_path.py", "core/store_files.py", "clients/python/econdl/_storefiles.py"):
+        os.makedirs(os.path.dirname(os.path.join(env.repo, *p.split("/"))), exist_ok=True)
         shutil.copy(os.path.join(ROOT, *p.split("/")), os.path.join(env.repo, *p.split("/")))
 
 
