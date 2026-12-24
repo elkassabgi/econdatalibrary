@@ -130,6 +130,12 @@ def owner_of(key: str) -> str | None:
     return None
 
 
+def has_parquet(store_objs) -> bool:
+    """True when the store files of a source hold a parquet from which its series CSVs can be made again. A parquet under
+    _superseded/ does not count: those are numbers that the publisher took back."""
+    return any(k.startswith(("clean_full/", "clean_grouped/")) and k.endswith(".parquet") for k, _ in store_objs)
+
+
 def refuse_foreign(source: str, keys) -> None:
     """ValueError when one key of a removal list is not a key of this source."""
     bad = [k for k in keys if owner_of(k) != source]
@@ -370,11 +376,12 @@ class Targets:
         from core.d1_remote import execute_wrangler                                # noqa: PLC0415
         return all(execute_wrangler(db, stmts) for db, stmts in self.d1_plan(source))
 
-    def record_removal(self, tool: str, source: str, what: str) -> None:
+    def record_removal(self, tool: str, source: str, what: str, agreed: str | None = None) -> None:
         """After T0, append the removal to the durable licence-removal log in the state folder (AR-153
         finding 2): a rollback onto the frozen D1/R2 copy within the fallback period must deny every one of
         these at the edge first, and console output is not a record. Before T0 D1 itself is updated, so
-        there is nothing to record."""
+        there is nothing to record. `agreed` is the text with which the owner accepted the loss of an only copy. It
+        has its own field: removed_csv_prefixes() reads prefixes from `what`."""
         if not self.selfhosted:
             return
         import datetime as dt                                                      # noqa: PLC0415
@@ -382,7 +389,7 @@ class Targets:
         from core.catalog_path import LIVE_STATE_DIR                               # noqa: PLC0415
         os.makedirs(LIVE_STATE_DIR, exist_ok=True)
         line = json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-                           "tool": tool, "source": source, "what": what})
+                           "tool": tool, "source": source, "what": what, **({"agreed": agreed} if agreed else {})})
         with open(os.path.join(LIVE_STATE_DIR, REMOVAL_LOG), "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
             fh.flush()

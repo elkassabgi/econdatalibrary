@@ -42,7 +42,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core.licence_targets import Targets, csv_prefix, known_id, refuse_foreign, store_prefixes  # noqa: E402
+from core.licence_targets import Targets, csv_prefix, has_parquet, known_id, refuse_foreign, store_prefixes  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -87,7 +87,7 @@ def _retire(src: str, apply: bool, t: Targets) -> int:
         n = len(csv_keys) if p == cp else sum(k.startswith(p) for k, _ in store_objs)
         print(f"  {where} {p}*: {n:,}" + (" - deleted WITHOUT an archive copy: they can be made again from the archived parquet "
                                           "files" if p == cp and n else ""))
-    no_parquet = csv_keys and not any(k.startswith(("clean_full/", "clean_grouped/")) and k.endswith(".parquet") for k, _ in store_objs)
+    no_parquet = csv_keys and not has_parquet(store_objs)
     if no_parquet:
         print(f"  REFUSED for --apply: {src} has {len(csv_keys):,} CSV(s) and no parquet file, so nothing could make them again")
     kept = t.desktop_copies(src)
