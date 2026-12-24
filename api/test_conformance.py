@@ -408,6 +408,63 @@ def test_metadata_description_citation_fallback(store):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def test_year_files_give_the_answers_of_the_worker(store, tmp_path):
+    """tests/fixtures/year_files_cases.json: requests about a table in one file for each year, with the answers of the worker
+    (api/worker/test/yearFiles.test.ts checks the same file). The local server must give each of them."""
+    import gzip
+    import http.client
+    import shutil
+    import sqlite3
+    import threading
+
+    import devserver
+    with open(os.path.join(_REPO, "tests", "fixtures", "year_files_cases.json"), encoding="utf-8") as fh:
+        doc = json.load(fh)
+    big, one = doc["year_table"], doc["one_file"]
+    cat = str(tmp_path / "with_year_table.db")
+    shutil.copy(store["catalog"], cat)
+    con = sqlite3.connect(cat)
+    con.execute("INSERT INTO series (series_id, source_id, title, metadata) VALUES (?, 'bls', 'zz year table', ?)", (big, '{"year_files": true}'))
+    con.commit()
+    assert con.execute("SELECT COUNT(*) FROM series WHERE series_id=?", (one,)).fetchone() == (1,)
+    con.close()
+
+    def put(key, value):
+        path = tmp_path.joinpath(*key.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = (value if isinstance(value, str) else json.dumps(value)).encode("utf-8")
+        path.write_bytes(gzip.compress(data) if key.endswith("2024.csv") else data)
+        return path
+
+    srv = devserver.make_server("127.0.0.1", 0, devserver._Cfg(str(tmp_path / "clean_full"), cat, store["state"]))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        assert len(doc["cases"]) > 30
+        for c in doc["cases"]:
+            paths = {k: put(k, v) for k, v in doc["objects"].items()}
+            if "list" in c:
+                key = next(k for k in paths if k.endswith("list.json"))
+                paths[key].unlink() if c["list"] is None else put(key, c["list"])
+            con = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=30)
+            con.request("GET", c["get"])
+            r = con.getresponse()
+            data, csv_route, bundle = r.read(), ".csv" in c["get"], c["get"].startswith("/v1/bundle")
+            con.close()
+            body = data.decode("utf-8") if csv_route and r.status == 200 and not bundle else json.loads(data)
+            if bundle:
+                body = {"files": body["econdl:resource_url_count"], "unresolved": body["econdl:unresolved"], "resources": [
+                    {k: x[k] for k in ("name", "path", "econdl:series_ids", "econdl:files_by_year") if k in x} for x in body["resources"]]}
+            elif not csv_route:
+                body = {k: v for k, v in body.items() if k in c["answer"]["body"]}
+            got = {"status": r.status, "body": body, "part": r.getheader("X-Econdl-Part"), "name": r.getheader("Content-Disposition")}
+            assert got == c["answer"], (c["get"], c.get("list"))
+        code, page = _get_json(f"http://127.0.0.1:{srv.server_address[1]}", "/v1/catalog?source=bls")
+        assert code == 200 and {x["series_id"]: x.get("data_mark") for x in page["results"]} == {big: "In several files, by year", one: None}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_metadata_last_updated_fallback_to_unit_state(base_url, store):
     # penn_world_table:rgdpe:USA has last_updated=NULL in the catalog; the contract
     # requires falling back to the source's unit_state('_all').last_success_utc.
