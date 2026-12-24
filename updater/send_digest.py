@@ -1071,7 +1071,17 @@ REST_HEAD = ("  resting - the sources below owe only things that they cannot get
 REST_SAYS_NOTHING = FALLBACK_NOT_A_PASS + ("transient_fail", "definitive_fail", "killed_external")
 
 
-def rest_lines(runs, shown, mark) -> list:
+STOPPED_HEAD = ("  stopped at the publisher - these tables still answer, but the publisher does not update them any more "
+                "(from the newest recorded pass of each source; the time is that pass's own, UTC):")
+
+
+def stopped_lines(runs, shown, mark) -> list:
+    """rest_lines for notes.STOPPED_NOTE, with its own heading and room for the names."""
+    got = rest_lines(runs, shown, mark, width=900)
+    return [STOPPED_HEAD] + got[1:] if got else []
+
+
+def rest_lines(runs, shown, mark, width=150) -> list:
     """The units whose newest pass holds a segment that starts with `mark` (notes.REST_NOTE), or [] for none. The row
     under "Needs attention" is cut before that segment, and a rest that nobody sees looks like a source that is well
     except for one table. The same reading of `runs` and `shown` as fallback_route_lines. Changes no status, no
@@ -1082,7 +1092,7 @@ def rest_lines(runs, shown, mark) -> list:
         seg = next((s for s in str(r.get("note") or "").split("; ") if mark and s.startswith(mark)), None)
         if seg is not None and (sid, uid) in shown:
             unit = sid if uid in (None, "", "_all") else f"{sid}/{uid}"
-            out.append(f"     {unit:20} recorded {r.get('ts_utc')}  {seg[len(mark):].strip()[:150]}")
+            out.append(f"     {unit:20} recorded {r.get('ts_utc')}  {seg[len(mark):].strip()[:width]}")
     return [REST_HEAD] + out + [""] if out else []
 
 
@@ -1429,6 +1439,13 @@ def main(selfhost=None):
     except Exception as _nc:                                          # noqa: BLE001
         _noconn = [f"  no connection to the publisher: could not be read ({type(_nc).__name__}) - unknown this "
                    f"morning", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
+        from updater.notes import STOPPED_NOTE                        # noqa: PLC0415
+        _rest = _rest + stopped_lines(_hist, _shown, STOPPED_NOTE)
+    except Exception as _se:                                          # noqa: BLE001
+        _rest = _rest + [f"  tables that stopped at the publisher: could not be read ({type(_se).__name__})", ""]
     try:
         if _hist_err:
             raise _hist_err
