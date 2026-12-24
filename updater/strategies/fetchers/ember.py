@@ -31,6 +31,7 @@ from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import Deadline, Tally, finalize
+from ._state_file import load_state
 from jobs import ingest_ember as ig   # reuse the production enumerate/parse/route
 
 # Wall-clock cap for one ember run: it walks every CSV in the published dataset list,
@@ -83,13 +84,7 @@ def current_vintage(unit) -> str | None:
 
 
 def _load_sidecar(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE)
 
 
 def _save_sidecar(out_dir, data) -> None:
@@ -122,10 +117,10 @@ def _series_maxes(tbl):
 def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
+    sidecar = _load_sidecar(out_dir)
     sess = _session()
 
     csvs = _catalog(sess, raise_transient=True)      # listing outage -> TransientError
-    sidecar = _load_sidecar(out_dir)
     tally = Tally()
     cursors: dict[str, str] = {}
     # MERGE-MEASURED CHANGED KEYS, in the form '<file stem>:<series_key>'. The cursor set named every

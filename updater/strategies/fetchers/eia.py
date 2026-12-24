@@ -62,6 +62,7 @@ from ..base import Result
 from ._common import CURSOR_CAP, Deadline, Tally, cursors_from_parquet
 from . import _csv_pending
 from ._csv_pending import CsvPending, csvs_wait
+from ._state_file import load_state
 from jobs import ingest_eia as ig     # manifest + the production downloader and parser
 
 SOURCE = "eia"
@@ -113,13 +114,10 @@ def current_vintage(unit):
 
 
 def _load(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE,
+                      "do not delete this file: put an older copy back. Without it a left-over .parquet.old file goes "
+                      "back over the newer file until the download is done; {} is right only when no such file is in the "
+                      "folder, and then every dataset is loaded again")
 
 
 def _save(out_dir, data) -> None:
@@ -289,13 +287,13 @@ def update(unit, since) -> Result:
     os.makedirs(ig.RAW, exist_ok=True)
     os.makedirs(ig.META, exist_ok=True)
 
+    sidecar = _load(out_dir)
     ds = _manifest()
     if not ds:
         raise TransientError("eia: bulk manifest unreachable")
 
     def path_of(key):
         return os.path.join(out_dir, _safe(key) + ".parquet")
-    sidecar = _load(out_dir)
     pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar), path_of)
 
     def settle(parts):

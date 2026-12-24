@@ -32,6 +32,7 @@ from ... import config, blob, merge
 from ...errors import TransientError
 from ..base import Result
 from ._common import Tally, finalize
+from ._state_file import load_state
 
 SOURCE = "rba"
 BASE = "https://www.rba.gov.au"
@@ -46,14 +47,9 @@ _TRANSIENT_HTTP = (429, 500, 502, 503, 504)
 
 
 def _load_sidecar(out_dir):
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        import json
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE,
+                      "do not delete this file and do not write {}: the files that left the index page are then not "
+                      "named any more; put an older copy back")
 
 
 def _save_sidecar(out_dir, data):
@@ -168,11 +164,11 @@ def update(unit, since) -> Result:
     path = os.path.join(out_dir, PARQUET)
     sess = requests.Session()
 
+    sidecar = _load_sidecar(out_dir)
     links = _links(sess)
     if not links:
         raise TransientError("rba: index returned no CSV links")
 
-    sidecar = _load_sidecar(out_dir)
     tally = Tally()
     # The sidecar has each file that gave rows; the series keys do not name their file.
     tally.not_listed(SOURCE, set(sidecar) - set(links))

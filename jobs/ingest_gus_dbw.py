@@ -196,17 +196,24 @@ def cached_get(name: str, path: str):
 
 # ---------------------------------------------------------------- checkpoint
 def load_ckpt() -> dict:
-    if os.path.exists(CKPT):
-        try:
-            with open(CKPT, encoding="utf-8") as f:
-                ck = json.load(f)
-            ck.setdefault("done_sections", [])
-            ck.setdefault("done_areas", [])
-            ck.setdefault("done_year_sections", [])   # year-granular resume within a section
-            return ck
-        except Exception as e:
-            log(f"checkpoint unreadable ({e}); starting fresh")
-    return {"done_sections": [], "done_areas": [], "done_year_sections": []}
+    """The progress of the crawl; empty lists when there is no file (a first run). A file that is there and cannot be
+    read STOPS the run (exit 1) and stays as it is: the next save_ckpt would replace it, and weeks of requests with it."""
+    if not os.path.exists(CKPT):
+        return {"done_sections": [], "done_areas": [], "done_year_sections": []}
+    try:
+        with open(CKPT, encoding="utf-8") as f:
+            ck = json.load(f)
+        ck.setdefault("done_sections", [])
+        ck.setdefault("done_areas", [])
+        ck.setdefault("done_year_sections", [])   # year-granular resume within a section
+        bad = [k for k in ("done_sections", "done_areas", "done_year_sections") if not isinstance(ck[k], list)]
+        if bad:
+            raise ValueError(f"no list: {bad}")
+        return ck
+    except Exception as e:                        # noqa: BLE001
+        log(f"FATAL: {CKPT} cannot be read ({type(e).__name__}) - no request is sent and the file stays as it is "
+            f"until a person repairs it (without the file every section is asked again)")
+        raise SystemExit(1) from e
 
 
 def save_ckpt(ck: dict):
@@ -739,6 +746,7 @@ def refresh_pass(var_areas: list, entries, pmap: dict, ck: dict) -> None:
 def main():
     for d in (OUT, CACHE, PARTS):
         os.makedirs(d, exist_ok=True)
+    ck = load_ckpt()                  # first: a damaged checkpoint stops the run before the sweep takes its .tmp
     # Reclaim any *.tmp orphaned by a hard-killed prior run (write_part, the area
     # merge, save_ckpt and cached_get all write tmp + os.replace; a SIGKILL/OOM
     # between the two can leave a stray tmp). They are never merged (the glob is
@@ -760,7 +768,6 @@ def main():
     tier = "registered (X-ClientId)" if CLIENT_ID else "anonymous"
     log(f"GUS DBW crawl — {tier} tier, {SLEEP:.0f}s between requests")
 
-    ck = load_ckpt()
     done_sections = set(ck["done_sections"])
     done_areas = set(ck["done_areas"])
     done_year_sections = set(ck.get("done_year_sections", []))
