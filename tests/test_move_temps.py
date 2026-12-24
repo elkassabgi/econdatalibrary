@@ -101,6 +101,13 @@ def test_the_hold_must_stand_and_no_program_may_run(env, monkeypatch):
     assert env.run("--apply") == 2 and env.here() == {*TEMPS, *KEPT}
 
 
+def test_a_process_that_has_ended_stops_this_tool_too(env, monkeypatch):
+    """take_r2 can let such a process pass when a person names it. Here nobody can: no number passes."""
+    monkeypatch.setattr(T, "command_lines", lambda: [(5, "python jobs/ingest_cbs_nl.py")])
+    monkeypatch.setattr(T, "ended", lambda pid: True)
+    assert env.run("--apply") == 2 and env.here() == {*TEMPS, *KEPT}
+
+
 def sb3(env, age=0):
     """SB3: the two files of the switch are not there, the four marks are."""
     logs = env.t / "logs"
