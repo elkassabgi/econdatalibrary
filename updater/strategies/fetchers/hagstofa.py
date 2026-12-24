@@ -33,6 +33,7 @@ HONEST STATUS (Tally + finalize):
     added_unit(n)    rows successfully parsed (n>0 new, n==0 net-empty-but-flowed)
     empty_unit()     a legitimately quiet tail (no time codes newer than the boundary)
                      or a table the catalog lists but PxWeb now 404/400s with no history
+    missing_unit()   a refused query (400/403) for a table that we hold -> named, partial
     transient_unit() timeout / 5xx / 429 / network drop / non-JSON 200 -> KEEP GOING
     structural_unit() a 200 with a real metadata envelope (variables present) but the
                      time dimension is gone, OR a FULL (no-date-filter) fetch of a
@@ -1121,9 +1122,11 @@ def _fetch_with_meta(sess, url, meta, path, prefix, since_date):
     resp = _post_data(sess, url, body)
     _pause(sess)
     if resp is None:
-        # PxWeb rejected the query (400/403). On an incremental tail this is benign
-        # (treat as quiet); on a full fetch of a table with no history it's empty.
-        return [], ("quiet" if since_date is not None else "empty")
+        if no := _WIDTH.refused(prefix):
+            raise no
+        # PxWeb rejected the query (400/403) for periods that the table's own metadata lists. A table
+        # that we hold did not get them: named, partial. With no history it is empty.
+        return [], ("refused" if since_date is not None else "empty")
 
     meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
     rows = parse_jsonstat2(resp, prefix, meta_time_code)
@@ -1146,7 +1149,7 @@ def _fetch_with_meta(sess, url, meta, path, prefix, since_date):
         # Incremental tail with no usable rows in the window (quiet), or a never-stored
         # table whose body we can't parse (not in the dataset) -> empty.
         return [], ("quiet" if since_date is not None else "empty")
-    return rows, "data"
+    return rows + _WIDTH.older(prefix, rows, _part), "data"
 
 
 # --------------------------------------------------------------------------- #
@@ -1159,6 +1162,7 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
     # used to start 0.7-1.0 min after the unit), so the budget bounds the whole pass.
     budget_min, budget_why = _budget_minutes()
     dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = dl
     print(f"[{SOURCE}] budget {dl.budget_min:.1f} min ({budget_why})", flush=True)
 
     out_dir = config.source_dir(SOURCE)
@@ -1319,7 +1323,7 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
                 rows, outcome = _fetch_table(sess, db, tpath, prefix, since_date, dl=dl)
                 _WIDTH.book(tally, prefix)
             except Narrow as e:
-                tally.transient_unit(str(e))
+                e.book(tally)
                 last_done, first, streak = _work_key((db, t)), False, 0
                 continue
             except BudgetCut as e:
@@ -1381,6 +1385,9 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
             if outcome == "structural":
                 tally.structural_unit(tpath)  # finalize() raises DefinitiveError
                 refused.add(prefix)
+                continue
+            if outcome == "refused":
+                tally.missing_unit(SOURCE, tpath, "query refused (HTTP 400 or 403)", held=True, refused=True)
                 continue
             if outcome in ("empty", "quiet"):
                 tally.empty_unit(tpath)

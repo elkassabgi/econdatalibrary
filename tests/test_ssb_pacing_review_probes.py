@@ -84,7 +84,7 @@ def _wire(monkeypatch, tmp_path, script, groups=("Aa", "Bb", "Cc"), per_group=3,
     monkeypatch.setattr(ssb.requests, "Session", lambda: sess)
     monkeypatch.setattr(ssb, "_time_var", lambda variables: ("Tid", ["2026"]))
     monkeypatch.setattr(ssb, "_newer_codes", lambda vals, floor: ["2026"])
-    monkeypatch.setattr(ssb, "_build_query", lambda v, t, n: [{"code": "Tid"}])
+    monkeypatch.setattr(ssb, "_build_query", lambda v, t, n: [{"code": "Tid", "selection": {"filter": "item", "values": ["2025"]}}])
     monkeypatch.setattr(ssb, "parse_jsonstat2",
                         lambda resp, tid, mt=None, codes=None: [(f"SSB:{tid}:x=1", dt.date(2026, 12, 31), 5.0)])
     return sess, clock

@@ -522,12 +522,12 @@ def _post_data(sess: requests.Session, table_id: str, body: dict):
                     raise TransientError(f"ssb data {table_id}: {last}")
                 time.sleep(min(2 ** a, 20)); continue
         if r.status_code == 403:
-            # Booked empty, as before - but NOT SILENTLY. SSB documents it: "403 - blocking when
+            # Never silent. SSB documents it: "403 - blocking when
             # querying for large data sets. The API limit is 800,000 cells." (PxWebApi user guide,
-            # 2022), so a 403 may be a table we never fetch rather than a quiet one. It is not made a
-            # failure here: how many tables answer 403 is not measured (454 of 6,022 local catalogue
-            # tables hold zero rows), and a failure on every pass would quarantine their groups. It
-            # is printed and counted in the pass summary so the first real pass measures it.
+            # 2022), so a 403 may be a table we never fetch rather than a quiet one. It is printed and
+            # counted in the pass summary. For a table that we HOLD, update() books it as refused: its newer
+            # periods did not come, and a table that stands still without a word is the worse fault. A
+            # table with no rows is booked empty (454 of 6,022 local catalogue tables had none).
             print(f"[ssb] HTTP 403 on the data POST for {table_id}: SSB blocks queries over "
                   f"800,000 cells - booked empty, not fetched", flush=True)
             if hasattr(sess, "forbidden"):
@@ -826,6 +826,7 @@ def update(unit, since) -> Result:
     today = dt.date.today()
     tally = Tally()
     dl = Deadline(minutes=BUDGET_MIN)
+    _WIDTH.deadline = dl
     sess = _PacedSession(MIN_INTERVAL_S, deadline=dl)   # every request paced, retries included
     # WHY THE SWEEP STOPS EARLY, if it does: None, "budget" (Deadline spent), "budget_wait" (a 429
     # wait longer than the budget left) or "throttled" (THROTTLE_STREAK_STOP tables in a row ran out
@@ -913,7 +914,7 @@ def update(unit, since) -> Result:
 
         # Tables to attempt for this group: those known on disk (so we extend real data),
         # unioned with any catalog ids that map here (kept for completeness; a brand-new
-        # table gets a trailing-window backfill).
+        # table is asked for every period).
         cat_ids = group_tables.get(subj, [])
         attempt_ids = list(dict.fromkeys(list(per_max.keys()) + cat_ids))
 
@@ -934,8 +935,9 @@ def update(unit, since) -> Result:
                 # corrupt future max -> request a trailing window so real periods flow
                 floor = _trailing_floor(today)
             elif floor is None and stored_max is None:
-                # brand-new table not yet on disk -> trailing-window backfill
-                floor = _trailing_floor(today)
+                # a table of which nothing is stored: every period. A window of TRAIL_YEARS would be its history
+                # for ever, because the older periods are never asked again.
+                floor = dt.date.min
 
             try:
                 meta = _get_meta(sess, tid)
@@ -998,7 +1000,7 @@ def update(unit, since) -> Result:
                 resp = _post_data(sess, tid, {"query": query, "response": {"format": "json-stat2"}})
                 part_rows = _WIDTH.more(tid, parts, _part) if resp else []
             except Narrow as e:
-                tally.transient_unit(str(e))
+                e.book(tally)
                 time.sleep(RATE)
                 continue
             except TransientError as e:
@@ -1007,10 +1009,14 @@ def update(unit, since) -> Result:
                 continue
             throttle_streak = 0
             if not resp:
-                # 400/404 for periods that SSB's own metadata lists. A 403 stays as _post_data
-                # decided: printed and counted there, not a failure.
-                tally.missing_unit(SOURCE, tid, "HTTP 400 or 404 for its newer periods", refused=True,
-                                   held=tid in per_max and tid not in getattr(sess, "forbidden", ()))
+                if no := _WIDTH.refused(tid):
+                    no.book(tally)
+                    time.sleep(RATE)
+                    continue
+                # 400/404 for periods that SSB's own metadata lists, or 403: too many cells for SSB.
+                blocked = tid in getattr(sess, "forbidden", ())
+                tally.missing_unit(SOURCE, tid, "HTTP 403 (too many cells) for its newer periods" if blocked
+                                   else "HTTP 400 or 404 for its newer periods", refused=True, held=tid in per_max)
                 time.sleep(RATE)
                 continue
 
@@ -1033,6 +1039,15 @@ def update(unit, since) -> Result:
                     tally.structural_unit(f"{tid}: data response shape unrecognised")
                 else:
                     tally.empty_unit()
+                time.sleep(RATE)
+                continue
+            try:
+                rows += _WIDTH.older(tid, rows, _part)
+            except Narrow as e:
+                e.book(tally)
+                continue
+            except TransientError as e:
+                _on_request_failure(e, tid, "data POST", fn)
                 time.sleep(RATE)
                 continue
 

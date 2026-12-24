@@ -37,7 +37,8 @@ HONEST STATUS (Tally + finalize):
     added_unit(n)     rows merged / a 200 that parsed rows for a new period
     empty_unit()      no time code >= stored max (quiet), or a new-table full fetch
                       that legitimately returned no usable rows / 400 too-large after
-                      backing off, or a 400/404 (table gone from data endpoint)
+                      backing off, or a refused query for a table with no stored rows
+    missing_unit()    a refused query (400/403/404) for a table that we hold -> named, partial
     transient_unit()  timeout / 5xx / 429 / network on the meta GET or data POST
     structural_unit() a 200 whose JSON-stat2 envelope is present but parses 0 rows
                       from a non-trivial selection (schema/structural break)
@@ -469,6 +470,7 @@ def update(unit, since) -> Result:
 
     budget_min = _budget_min()
     dl = Deadline(minutes=budget_min)                   # wall clock for the whole pass
+    _WIDTH.deadline = dl
     sess = requests.Session()
     sess._bfs_ra_left = _retry_after_pass_budget_s()   # per-pass Retry-After sleep budget
 
@@ -590,7 +592,7 @@ def update(unit, since) -> Result:
             resp = _post_json(sess, url, {"query": query_vars, "response": {"format": "json-stat2"}})
             part_rows = [] if resp is _TOO_LARGE or resp is None else _WIDTH.more(dbid, parts, _part)
         except Narrow as e:
-            tally.transient_unit(str(e))
+            e.book(tally)
             time.sleep(RATE)
             continue
         except RetryAfterStop as e:
@@ -602,10 +604,15 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
             continue
         if resp is _TOO_LARGE or resp is None:
+            if no := _WIDTH.refused(dbid):
+                no.book(tally)
+                time.sleep(RATE)
+                continue
             # 403 (query too big — should be rare since aggregate branch caps cells) or
-            # 400/404 on the query: treat as legitimately empty for this run, existing
-            # data untouched. Not structural: the table still answers metadata.
-            tally.empty_unit()
+            # 400/404 on the query. Not structural: the table still answers metadata. For a
+            # table that we hold, its periods did not come: named, the pass is partial.
+            tally.missing_unit(SOURCE, dbid, "query refused (HTTP 403, too many cells)" if resp is _TOO_LARGE
+                               else "query refused (HTTP 400 or 404)", held=since_max is not None, refused=True)
             time.sleep(RATE)
             continue
 
@@ -628,6 +635,17 @@ def update(unit, since) -> Result:
             else:
                 tally.empty_unit(f"{dbid}: nothing newer")
             time.sleep(RATE)
+            continue
+
+        try:
+            rows += _WIDTH.older(dbid, rows, _part)
+        except Narrow as e:
+            e.book(tally)
+            time.sleep(RATE)
+            continue
+        except RetryAfterStop as e:
+            ra_stop = f"{dbid}: data POST stopped — {str(e)[:160]}"
+            tally.transient_unit(ra_stop)
             continue
 
         n_added_for_dbid = 0
