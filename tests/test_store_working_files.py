@@ -677,6 +677,21 @@ def test_a_first_slice_that_is_cut_leaves_a_marker_for_the_resume(tmp_path, monk
     assert two_slices == ["x.stage.slice00.part", "cut", "x.stage.slice01.part"]
 
 
+@pytest.mark.parametrize("pin", ["old", "new"])
+def test_slices_of_another_key_pin_are_pulled_again(tmp_path, monkeypatch, two_slices, pin):
+    """Slice 1 is refused, a person changes the pin, and the flow version is the same: slice 0 has the old key form."""
+    base, real = str(tmp_path / "x.stage"), ing._pull_streamed
+    monkeypatch.setattr(ing, "pin_signature", lambda sid: "old")
+    with monkeypatch.context() as m:
+        m.setattr(ing, "_pull_streamed", lambda u, f, a, s, part, n: real(u, f, a, s, part, n) if "slice00" in part
+                  else (_ for _ in ()).throw(ing.KeyFormRefused("x")))
+        with pytest.raises(ing.KeyFormRefused):
+            ing._pull_sliced("EER", "IMF.STA", SRC, base, 0, resume_token="v1")
+    monkeypatch.setattr(ing, "pin_signature", lambda sid: pin)
+    ing._pull_sliced("EER", "IMF.STA", SRC, base, 0, resume_token="v1")
+    assert two_slices.count("x.stage.slice00.part") == (1 if pin == "old" else 2)
+
+
 def test_a_slice_of_another_version_cannot_be_reused_by_the_second_run_of_this_version(tmp_path, monkeypatch, two_slices):
     """A run of v2 that is cut after slice 0 writes the v2 marker. A v1 slice 1 that still lies there would then count."""
     base = str(tmp_path / "x.stage")

@@ -449,7 +449,8 @@ def _pull_sliced(flow: str, agency: str, source_id: str, out_path, min_obs: int,
     #
     # GUARDED ON THE VINTAGE, because mixing slices from two IMF releases would
     # assemble a dataset that never existed. The sidecar records the token this slice
-    # set was pulled under; a mismatch (or no token) wipes the set and starts clean.
+    # set was pulled under; a mismatch (or no token) wipes the set and starts clean. The key pin too: a refused
+    # slice leaves the finished ones, a person then changes the pin, and the version is still the same.
     marker = f"{base}.slices.json"
     prior = None
     try:
@@ -457,7 +458,9 @@ def _pull_sliced(flow: str, agency: str, source_id: str, out_path, min_obs: int,
             prior = json.load(open(marker, encoding="utf-8"))
     except Exception:                                        # noqa: BLE001
         prior = None
-    reusable = bool(prior) and prior.get("token") == resume_token and resume_token is not None
+    pin = pin_signature(source_id)
+    reusable = (bool(prior) and prior.get("token") == resume_token and resume_token is not None
+                and prior.get("pin") == pin)
     stale = old_form = 0
     for i in range(len(windows) + 64):                       # +64: window count can shrink
         # The .parquet form is from before 2026-12-24. It is never reused, so it always goes.
@@ -466,12 +469,12 @@ def _pull_sliced(flow: str, agency: str, source_id: str, out_path, min_obs: int,
             if (old or not reusable) and _drop_slice(p):
                 stale, old_form = stale + (not old), old_form + old
     if stale:
-        print(f"[imf_direct] {flow}: discarded {stale} slice(s) from a different vintage "
+        print(f"[imf_direct] {flow}: discarded {stale} slice(s) from a different vintage or key pin "
               f"({(prior or {}).get('token')!r} != {resume_token!r})", flush=True)
     if old_form:
         print(f"[imf_direct] {flow}: removed {old_form} slice(s) with the old name", flush=True)
     try:
-        json.dump({"token": resume_token, "windows": len(windows)},
+        json.dump({"token": resume_token, "pin": pin, "windows": len(windows)},
                   open(marker, "w", encoding="utf-8"))
     except OSError:
         pass
