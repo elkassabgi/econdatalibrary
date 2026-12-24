@@ -412,7 +412,7 @@ export const BROWSE_ALL_COUNT_CACHED = (() => {
  * and discloses nothing the caller did not already hold. */
 export function seriesIdsForSourceSql(source: string, withheld: readonly string[] = []): string {
   return `
-SELECT series_id FROM series WHERE source_id = ?${carveoutExcl(source)}${withheldExcl(withheld)} ORDER BY series_id`;
+SELECT series_id, instr(metadata, '"year_files"') > 0 AS by_year FROM series WHERE source_id = ?${carveoutExcl(source)}${withheldExcl(withheld)} ORDER BY series_id`;
 }
 
 /** Kept for callers/tests that want the un-scoped shape. Prefer seriesIdsForSourceSql. */

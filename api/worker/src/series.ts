@@ -65,6 +65,7 @@ import {
 import type { FilterOpts, Primed } from "./csvStream.ts";
 import { isGated } from "./denylist.ts";
 import { noPublishedValues, noValuesDetail } from "./noValues.ts";
+import { YEAR_PARAMS, chooseFile, hasYearFiles, yearWindow } from "./yearFiles.ts";
 import { GEO_PROJECTION_SOURCES, geoAlias, normalizeGeoParam, filterGeoRows } from "./geoProjection.ts";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -273,8 +274,8 @@ async function readSeriesCsv(
   if (fmt !== null && fmt !== "full" && fmt !== "filtered") {
     return badRequest(`format must be 'full' or 'filtered', got '${fmt}'`);
   }
-  const from = url.searchParams.get("from");
-  const to = url.searchParams.get("to");
+  let from = url.searchParams.get("from");
+  let to = url.searchParams.get("to");
   if (from !== null && !DATE_RE.test(from)) return badRequest("from must be YYYY-MM-DD");
   if (to !== null && !DATE_RE.test(to)) return badRequest("to must be YYYY-MM-DD");
 
@@ -285,8 +286,9 @@ async function readSeriesCsv(
   // forbids for geo/freq/unit (`never a silently-unfiltered 200`). The object itself is
   // served in full below.
   const nativeOnly = isNativeOnly(source);
-  if (nativeOnly && (from !== null || to !== null || geoFilter !== null)) {
-    const which = from !== null ? "from" : to !== null ? "to" : "geo";
+  const yearParam = YEAR_PARAMS.find((k) => url.searchParams.has(k));
+  if (nativeOnly && (from !== null || to !== null || geoFilter !== null || yearParam)) {
+    const which = from !== null ? "from" : to !== null ? "to" : geoFilter !== null ? "geo" : yearParam;
     return unsupportedFilter(
       `${which}= cannot be applied to ${source}: it is stored in its own wide column ` +
       `layout, not series_id,obs_date,value, so filtering would drop the wrong rows. ` +
@@ -298,9 +300,23 @@ async function readSeriesCsv(
   const noValues = noValuesDetail(series);
   if (noValues !== null) return noPublishedValues(seriesId, noValues);
 
+  // 3c) a table that is given in one file for each year (src/yearFiles.ts); for each other table `year` is a date window.
+  let key = objectKey(seriesId), self = `/v1/series/${encodeURIComponent(seriesId)}.csv`;
+  let gone: Response | null = null;                  // the answer when the chosen year file is not in the store
+  if (hasYearFiles(series)) {
+    const file = await chooseFile(seriesId, url, from, to, env);
+    if (file instanceof Response) return file;
+    ({ key, url: self, from, to, gone } = file);
+  } else if (!nativeOnly) {
+    const window = yearWindow(url, from, to);
+    if (window instanceof Response) return window;
+    ({ from, to } = window);
+  }
+
   // 4) fetch the pre-derived CSV object from R2.
-  const obj = await env.SERIES_BUCKET.get(objectKey(seriesId));
+  const obj = await env.SERIES_BUCKET.get(key);
   if (obj === null) {
+    if (gone) return gone;
     // The series is cataloged and its source IS migrated (has a resolver), but
     // the per-series CSV object has not been derived/published yet. Per the
     // CONTRACT.md v1.1 status pin this is 502 data_unavailable (NOT 501
@@ -330,7 +346,7 @@ async function readSeriesCsv(
   //     still 502 / the geo 404 names real alternatives.
   if (obj.size >= STREAM_MIN_BYTES) {
     return streamLarge(obj, gzipped, seriesId, requestedId, series, env,
-                       { from, to, geo: geoFilter, allowAnyHeader: nativeOnly },
+                       { from, to, geo: geoFilter, allowAnyHeader: nativeOnly, key, url: self },
                        geoRequested, bare0, ctx, onDone);
   }
 
@@ -424,7 +440,9 @@ export async function streamLarge(
   ctx: ExecutionContext | undefined, onDone: ((bytes: number, ok: boolean) => Promise<void>) | undefined,
 ): Promise<Response> {
   const filtered = opts.from !== null || opts.to !== null || opts.geo !== null;
-  const key = objectKey(seriesId);
+  const key = opts.key ?? objectKey(seriesId);
+  const self = opts.url ?? `/v1/series/${encodeURIComponent(seriesId)}.csv`;
+  const again = `${self}${self.includes("?") ? "&" : "?"}raw=1`;
   const source = sourceOf(seriesId);
   const malformed = (why: string) => json({ error: "data_unavailable", source, series_id: seriesId,
     detail: `the at-rest object is malformed (${why}); refusing to serve it` }, 502);
@@ -542,7 +560,7 @@ export async function streamLarge(
       return unsupportedFilter(
         `this series' object is ${(obj.size / 1e6).toFixed(0)} MB stored, above the size at which its ` +
         `decompressed length is knowable in advance; server-side filtering is not offered for it. ` +
-        `Download the full series at /v1/series/${encodeURIComponent(seriesId)}.csv?raw=1 (gzip) and filter locally.`);
+        `Download the full series at ${again} (gzip) and filter locally.`);
     }
     const tail = await env.SERIES_BUCKET.get(key, { range: { offset: Math.max(0, obj.size - 4), length: 4 } });
     const isize = tail === null ? -1 : isizeFromTrailer(new Uint8Array(await tail.arrayBuffer()));
@@ -555,14 +573,14 @@ export async function streamLarge(
       return unsupportedFilter(
         `this series' object declares ${(isize / 1e6).toFixed(0)} MB decompressed from ${(obj.size / 1e6).toFixed(1)} MB stored ` +
         `(${(isize / obj.size).toFixed(0)}x); server-side filtering is offered up to ${MAX_RATIO}x. ` +
-        `Download the full series at /v1/series/${encodeURIComponent(seriesId)}.csv?raw=1 (gzip) and filter locally.`);
+        `Download the full series at ${again} (gzip) and filter locally.`);
     }
     if (isize < 0 || isize > FILTER_MAX_TEXT_BYTES) {
       await obj.body.cancel().catch(() => undefined);
       return unsupportedFilter(
         `this series' object is ${isize < 0 ? "of unknown decompressed size" : `${(isize / 1e6).toFixed(0)} MB decompressed`}` +
         `, above the server-side filter budget of ${(FILTER_MAX_TEXT_BYTES / 1e6).toFixed(0)} MB. ` +
-        `Download the full series at /v1/series/${encodeURIComponent(seriesId)}.csv?raw=1 ` +
+        `Download the full series at ${again} ` +
         `(gzip) and filter locally.`);
     }
   } else if (obj.size > FILTER_MAX_TEXT_BYTES) {
@@ -570,7 +588,7 @@ export async function streamLarge(
     return unsupportedFilter(
       `this series' object is ${(obj.size / 1e6).toFixed(0)} MB, above the server-side filter budget ` +
       `of ${(FILTER_MAX_TEXT_BYTES / 1e6).toFixed(0)} MB. Download it at ` +
-      `/v1/series/${encodeURIComponent(seriesId)}.csv?raw=1 and filter locally.`);
+      `${again} and filter locally.`);
   }
 
   const stats = newStats();

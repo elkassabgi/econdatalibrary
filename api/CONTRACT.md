@@ -95,6 +95,18 @@ optional small letter, for example `2026-12-23b`. No header means that the versi
 does not mean that the dates are wrong. A value of another form is not sent. An error answer never
 carries it.
 
+**A table in one file for each year.** A table above 100 million rows is given in files by year (api/worker/src/yearFiles.ts).
+Its id does not change; `metadata.json` has `csv_url: null`, `rows`, `files_note`, `files_version` and `files`: one entry for each file,
+with `year` (`"none"` = rows without a date), `month` or `piece` when a year is in more than one file, `version`, `rows`, `bytes` (packed),
+`sha256` (of the CSV text that `raw=1` gives), the first and last date, and `csv_url`. A search row has the mark in `data_mark`; a bundle lists
+all files in `path` and says in `econdl:files_by_year` which are of one table.
+- `year=2024` (with `month=03` or `piece=2` when the list says so) gives that file. `v=<version>` gives one version of it, so that the files of one
+  list fit together during an update; **410** `file_replaced` when that version is gone. The cut of a `piece` can move from one version to the next.
+- Without `year`: **400** `table_in_years` with the text and `years_url`. Never a part of the table, and never a list with status 200.
+- `from`/`to`: answered when the dates are in one file; else **400** `table_in_years`. A year without rows: **404** `year_not_found`.
+- These refusals carry `cache-control: no-store`, because the form of a table can change.
+- For a table with one file `year=2024` is the same as `from=2024-01-01&to=2024-12-31`; `month`, `piece` and `v` are **400** there.
+
 **Completeness line (mandatory since 2026-09-02).** A CSV response that carries NO
 `content-length` (the server inflated a stored object at or above 256 KiB for a `from`/`to`/`geo`
 filter, or a plain-stored large object) ends with one comment line:

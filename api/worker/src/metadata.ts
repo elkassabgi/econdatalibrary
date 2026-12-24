@@ -20,6 +20,7 @@ import { unknownOrReplaced } from "./replacedIds.ts";
 import { seriesNote, seriesWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } from "./sql.ts";
 import { noValuesDetail } from "./noValues.ts";
+import { YEAR_MARK, hasYearFiles, yearMetadata } from "./yearFiles.ts";
 import { json, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
 import { datesNote } from "./datesNote.ts";
 import { sourceCitation } from "./citation.ts";
@@ -139,6 +140,11 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
   // The publisher shows no number for any period (src/noValues.ts): no dates and no download are offered for it.
   const noValues = noValuesDetail(series);
   if (noValues !== null) Object.assign(out, { start_date: null, end_date: null, csv_url: null, no_published_values: noValues });
+
+  else if (hasYearFiles(series)) {
+    Object.assign(out, await yearMetadata(seriesId, env));
+    out.data_mark = out.data_mark ? `${out.data_mark}; ${YEAR_MARK}` : YEAR_MARK;
+  }
 
   return json(out);
 }

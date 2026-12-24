@@ -89,6 +89,9 @@ export interface FilterOpts {
    *  Set for the sources in NATIVE_ONLY_SOURCES so the header check accepts it.
    *  The caller refuses from/to/geo for those, so no row filter runs here. */
   allowAnyHeader?: boolean;
+  /** The stored object and its public address, when they are not those of the id (a file of one year, yearFiles.ts). */
+  key?: string;
+  url?: string;
 }
 
 export interface StreamStats {
