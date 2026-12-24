@@ -25,7 +25,7 @@ class Env(F.World):
         self.decided, self.why, self.folders = [], [], ["footer", "content"]
         self.side = {"mode": "verify", "listing_utc": RUN, "differences": [], "copy": {"k": "equal"},
                      "names_withheld": False, "lane": {"1": "equal", "2": "equal", "3": "equal"}}
-        self.top = {"utc": RUN, "top": ["clean_full/"], "unknown": [], "unsigned": [], "pass": True}
+        self.top = {"utc": RUN, "top": ["clean_full/"], "unknown": [], "unsigned": [], "not_empty": [], "pass": True}
         self.put("cc", "base")
         self.put("ll", "base")
         self.runs()

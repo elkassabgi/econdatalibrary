@@ -11,7 +11,9 @@ TABLE (--table, TSV): prefix, decision, how, signed_by.
                or one name directly below _aqueduct/, for example _aqueduct/withheld.json or _aqueduct/backups/
     decision   copied    it is copied to the own store and compared: `how` names the tool or the step that proves it
                left-out  it is not copied: `how` says why, and where the bytes stay
-FAIL (rc 1): a folder or an object at the top that the table does not name; a row that nobody signed; an empty listing.
+               empty     nothing may be there in the hold: `how` says what a name there means and how it goes away
+FAIL (rc 1): a folder or an object at the top that the table does not name; a row that nobody signed; a name below a
+row that says `empty`; an empty listing.
 A row that R2 does not have (yet) is printed; it is no failure.
 
     python tools/selfhost/prefix_check.py --table F:/.../prefixes.tsv --out F:/.../prefixes.json [--count]
@@ -29,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import levelkit as K  # noqa: E402
 
 COLS = ("prefix", "decision", "how", "signed_by")
-DECISIONS = ("copied", "left-out")
+DECISIONS = ("copied", "left-out", "empty")
 DEEP = ("_aqueduct/",)                                   # each name directly below it needs a row too
 BIG = ("series/",)                                       # millions of objects: import_from_r2.py counts them
 
@@ -54,6 +56,7 @@ def judge(objects: list, folders: list, table: dict) -> dict:
     top = sorted({*folders, *(o["Key"] for o in objects)})
     return {"top": top, "unknown": [p for p in top if p not in table],
             "unsigned": [p for p in top if p in table and not table[p]["signed_by"].strip()],
+            "not_empty": [p for p in top if p in table and table[p]["decision"] == "empty"],
             "not_on_r2": sorted(set(table) - set(top))}
 
 
@@ -61,13 +64,13 @@ def problems(path: str, after) -> list:
     """For level_proof.py: why this receipt is no proof, or []."""
     try:
         r = K.read_json(path)
-        when, bad = K.parse_utc(r["utc"]), [*r["unknown"], *r["unsigned"]]
+        when, bad = K.parse_utc(r["utc"]), [*r["unknown"], *r["unsigned"], *r["not_empty"]]
         good = r["pass"] is True and bool(r["top"])
     except Exception as e:                                                # noqa: BLE001
         return [f"the receipt of the prefixes cannot be read ({type(e).__name__})"]
     if when < after:
         return ["the receipt of the prefixes is older than --after"]
-    return [] if good and not bad else [f"prefixes on R2 that no signed row names: {', '.join(bad) or 'see the receipt'}"]
+    return [] if good and not bad else [f"prefixes on R2 that no signed row names, or that must be empty: {', '.join(bad) or 'see the receipt'}"]
 
 
 def main(argv=None) -> int:
@@ -98,10 +101,11 @@ def main(argv=None) -> int:
     except Exception as e:                                                # noqa: BLE001
         print(f"FAIL: R2 could not be listed ({K.error_code(e)}): nothing is proven")
         return 1
-    res["pass"] = bool(res["top"]) and not res["unknown"] and not res["unsigned"]
+    res["pass"] = bool(res["top"]) and not (res["unknown"] or res["unsigned"] or res["not_empty"])
     K.write_json(a.out, {"utc": start, "table_sha256": K.sha256_file(a.table), "sizes": sizes, **res,
                          "table": {p: [r["decision"], r["how"], r["signed_by"]] for p, r in table.items()}})
-    for word, why in (("unknown", "NOT IN THE TABLE"), ("unsigned", "NOT SIGNED"), ("not_on_r2", "not on R2 now")):
+    for word, why in (("unknown", "NOT IN THE TABLE"), ("unsigned", "NOT SIGNED"), ("not_empty", "MUST BE EMPTY"),
+                      ("not_on_r2", "not on R2 now")):
         for p in res[word]:
             print(f"  {why}  {p}")
     for p, n in sizes.items():

@@ -67,6 +67,18 @@ def test_a_named_folder_that_is_not_there_yet_is_only_said(env):
     assert env.run({**GOOD, "_superseded/": "copied"}) == 0 and env.rec()["not_on_r2"] == ["_superseded/"]
 
 
+def test_a_folder_that_must_be_empty(env, capsys):
+    """A name there is a debt of a pass that died: a signature does not make it good."""
+    table = {**GOOD, "_aqueduct/": "copied", "_aqueduct/unrecorded/": "empty"}
+    assert env.run(table) == 0 and env.rec()["not_empty"] == []
+    env.s3.put("_aqueduct/unrecorded/bls__cu.jsonl", b"{}")
+    assert env.run(table) == 1 and env.rec()["not_empty"] == ["_aqueduct/unrecorded/"]
+    assert "MUST BE EMPTY" in capsys.readouterr().out
+    rec = {**env.rec(), "pass": True}
+    K.write_json(env.out, rec)
+    assert "_aqueduct/unrecorded/" in P.problems(env.out, K.parse_utc("2026-01-01T00:00:00Z"))[0]
+
+
 def test_an_empty_listing_and_an_error_prove_nothing(env, monkeypatch):
     env.s3.o.clear()
     assert env.run() == 1 and env.rec()["pass"] is False
