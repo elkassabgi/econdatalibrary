@@ -269,6 +269,79 @@ def test_the_files_of_the_note_are_fetched_when_the_store_is_r2(tmp_path, monkey
     assert ("BAD.parquet could not be fetched" in capsys.readouterr().out) == (bad == "BAD")
 
 
+def test_the_fetch_of_those_files_has_a_time_limit_and_the_debt_stays(tmp_path, monkeypatch, capsys):
+    """The alarm of the limit is raised inside the download: no other file is fetched, nothing is paid, and the turn goes on."""
+    from updater import orchestrate
+    from updater.strategies.fetchers import _csv_pending
+    monkeypatch.setattr(config, "DATA_ROOT", str(tmp_path / "data" / "clean_full"))
+    monkeypatch.setattr(blob, "_r2_routed", lambda: object())
+    monkeypatch.setattr(orchestrate, "_catalog_series_count", lambda s: 1)
+    monkeypatch.setattr(orchestrate, "_map_changed", lambda s, ks, m: ([f"{s}:{k}" for k in ks], []))
+    monkeypatch.setattr(orchestrate, "_csv_fence_min", lambda: 7.5)
+    monkeypatch.setattr(_csv_pending, "not_the_stored_file", lambda p: "absent")
+    limits, asked, queued = [], [], []
+
+    class Limit:
+        def __init__(self, key, minutes):
+            limits.append(("open", key, minutes))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            limits.append(("closed",))
+    monkeypatch.setattr(orchestrate, "_unit_deadline", Limit)
+
+    def copy(path):
+        assert limits[-1][0] == "open", "outside the limit"
+        asked.append(path)
+        raise orchestrate.UnitTimeout("planted")
+    monkeypatch.setattr(blob, "local_copy", copy)
+    files = [f"clean_full/cnb/{n}.parquet" for n in "AB"]
+    unit = SimpleNamespace(source_id="cnb", unit_id="_all", key="cnb/_all")
+    got = orchestrate._book_dead_pass(unit, SimpleNamespace(enqueue_csv_retry=lambda s, ids, why: queued.extend(ids)),
+                                      {"files": files, "keys": {(files[0], "B")}, "all_named": True, "notes": []})
+    assert got == set() and queued == ["cnb:B"] and len(asked) == 1
+    assert [x[2] for x in limits if x[0] == "open"] == [7.5] and limits[-1] == ("closed",)
+    assert "not all fetched in time" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("where", ["compare", "download"])
+def test_the_fetch_of_those_files_ends_when_the_alarm_is_swallowed(tmp_path, monkeypatch, capsys, where):
+    """The alarm comes one time. In the comparison with R2 (the real one) every error becomes a verdict, so it is lost there."""
+    from updater import orchestrate
+    root = tmp_path / "data" / "clean_full"
+    (root / "cnb").mkdir(parents=True)
+    for n in "AB":
+        (root / "cnb" / f"{n}.parquet").write_bytes(b"an older copy")
+    monkeypatch.setattr(config, "DATA_ROOT", str(root))
+    monkeypatch.setattr(orchestrate, "_catalog_series_count", lambda s: 1)
+    monkeypatch.setattr(orchestrate, "_map_changed", lambda s, ks, m: ([f"{s}:{k}" for k in ks], []))
+    heads, copies, queued = [], [], []
+
+    def head_object(Bucket, Key):
+        heads.append(Key)
+        if where == "compare":
+            orchestrate._deliver_alarm("cnb/_all", 7.5)
+        raise OSError("no answer")
+
+    def copy(path):
+        copies.append(path)
+        try:
+            orchestrate._deliver_alarm("cnb/_all", 7.5)
+        except orchestrate.UnitTimeout:
+            return None
+    monkeypatch.setattr(blob, "_r2_routed", lambda: SimpleNamespace(client=SimpleNamespace(head_object=head_object), bucket="b"))
+    monkeypatch.setattr(blob, "local_copy", copy)
+    files = [f"clean_full/cnb/{n}.parquet" for n in "AB"]
+    unit = SimpleNamespace(source_id="cnb", unit_id="_all", key="cnb/_all")
+    got = orchestrate._book_dead_pass(unit, SimpleNamespace(enqueue_csv_retry=lambda s, ids, why: queued.extend(ids)),
+                                      {"files": files, "keys": {(files[0], "B")}, "all_named": True, "notes": []})
+    assert got == set() and queued == ["cnb:B"] and heads == [files[0]]
+    assert len(copies) == (0 if where == "compare" else 1)
+    assert "not all fetched in time" in capsys.readouterr().out and orchestrate.UNIT_TIMEOUT_FIRED is False
+
+
 @pytest.fixture
 def notes(tmp_path, monkeypatch):
     monkeypatch.setenv("AQUEDUCT_BACKEND", "local")

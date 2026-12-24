@@ -4683,9 +4683,15 @@ def _book_dead_pass(unit, store, dead: dict) -> set:
         what, ids = "a full re-derive is owed", set()
     print(f"[orchestrator] {unit.key}: {why} ({len(dead['files']):,} file(s)) - {what}", flush=True)
     if _store_files._r2_routed() is not None:
-        for f in dead["files"]:                          # the CSV step reads this machine's copy, and a new runner has none
-            if not _fetch_store_file(f):
-                ids = set()
+        try:                                             # the CSV step reads this machine's copy, and a new runner has none
+            with _unit_deadline(unit.key + " (files of the pass that ended early)", _csv_fence_min()):
+                for f in dead["files"]:
+                    if not _fetch_store_file(f):
+                        ids = set()
+                    _stop_after_the_alarm(f)
+        except UnitTimeout:                              # the debt is booked above; the unit's own turn goes on
+            print(f"[orchestrator] {unit.key}: the files were not all fetched in time - the CSVs stay queued", flush=True)
+            ids = set()
     return ids
 
 
@@ -4704,18 +4710,29 @@ def _pay_dead_pass(unit, blob, store, ids: set) -> None:
         _note_drain_crash(store, unit.source_id, e)
 
 
+def _stop_after_the_alarm(name: str) -> None:
+    """The alarm of a limit is raised one time only, and core.derive_csv._compare_one makes a verdict of every error: then
+    the rest of the work would have no limit at all."""
+    if UNIT_TIMEOUT_FIRED:
+        raise UnitTimeout(f"the time limit ended at {name}")
+
+
 def _fetch_store_file(name: str) -> bool:
     """Bring the store's file to its place on this machine, if another or no copy is there. Is the stored file here now?"""
     from .strategies.fetchers._csv_pending import not_the_stored_file                  # noqa: PLC0415
     path = os.path.join(os.path.dirname(os.path.abspath(config.DATA_ROOT)), *name.split("/"))
     try:
-        if not not_the_stored_file(path):
+        why = not_the_stored_file(path)
+        _stop_after_the_alarm(name)                      # before a download that would have no limit
+        if not why:
             return True
         got = _store_files.local_copy(path)
         if got and got[1]:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             os.replace(got[0], path)
         return bool(got)
+    except UnitTimeout:
+        raise
     except Exception as e:                               # noqa: BLE001
         print(f"[orchestrator] {name} could not be fetched ({type(e).__name__}) - its CSVs stay queued", flush=True)
         return False
