@@ -16,6 +16,7 @@
 
 import type { Env, SeriesRow, SourceRow, LicenseRow, LastUpdateRow } from "./types.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } from "./sql.ts";
+import { noValuesDetail } from "./noValues.ts";
 import { json, notFound, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
 import { datesNote } from "./datesNote.ts";
 
@@ -121,6 +122,10 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
     }
     out.lang = lang;
   }
+
+  // The publisher shows no number for any period (src/noValues.ts): no dates and no download are offered for it.
+  const noValues = noValuesDetail(series);
+  if (noValues !== null) Object.assign(out, { start_date: null, end_date: null, csv_url: null, no_published_values: noValues });
 
   return json(out);
 }

@@ -47,7 +47,12 @@ Query params:
   requested filter the store can't honor yet returns **400** with `unsupported_filter`,
   never a silently unfiltered 200).
 
-Status contract: **200** with ≥1 row; **404** if the id is not in the catalog;
+Status contract: **200** with ≥1 row; **404** `{"error":"not_found",...}` if the id is not in the catalog;
+**404** `{"error":"no_published_values","series_id":...,"detail":...}` if the publisher shows no number for any
+period of the series (`"BEA withholds all values of this series"` or `"BEA shows no number for this series"`; a
+retry changes nothing; `metadata.json` still answers 200, with that sentence in `no_published_values` and `null` for
+`start_date`, `end_date` and `csv_url`; a bundle that names the id lists it under `econdl:unresolved` with a reason
+starting `no_published_values:`);
 **501** `{"error":"not_migrated","source":"<src>","detail":...}` if the source has no
 resolver yet (loud, actionable); **502** `{"error":"resolver_empty",...}` if the id
 resolves to a file but zero rows (refuse to emit an empty series silently); **502**
@@ -78,6 +83,13 @@ ledger R582): the body is never materialised in the worker.
   `content-length`** — and the same 200/502 rules apply. Above 1.5 GB decompressed the
   request is refused up front with **400** `unsupported_filter` (download `?raw=1` and
   filter locally); a malformed stored object is **502** `data_unavailable`.
+
+**Date rule.** When the stored object names the version of the rule that made its dates (custom
+metadata `date-rule`), every 200 CSV answer carries it as `x-econdl-date-rule: YYYY-MM-DD` plus an
+optional small letter, for example `2026-12-23b`. No header means that the version is not known; it
+does not mean that the dates are wrong. A value of another form is not sent. An error answer never
+carries it.
+
 **Completeness line (mandatory since 2026-09-02).** A CSV response that carries NO
 `content-length` (the server inflated a stored object at or above 256 KiB for a `from`/`to`/`geo`
 filter, or a plain-stored large object) ends with one comment line:
@@ -403,7 +415,7 @@ diverged, these are the pinned canonical shapes (the verify pass enforces them):
   A supported source whose at-rest object/file is **absent** → `502 {"error":"data_unavailable"}`
   (the source is migrated; the object just isn't published yet). A present file/window
   that yields **zero rows** → `502 {"error":"resolver_empty"}`. `404` only when the id is
-  not in the catalog. Both implementations return the SAME code for the same condition.
+  not in the catalog, or when the publisher shows no number for it (`no_published_values`). Both implementations return the SAME code for the same condition.
 
 A pytest conformance test (`api/test_conformance.py`) asserts the shim's response shapes
 against these pins so the byte-for-byte agreement is enforced, not just asserted.
