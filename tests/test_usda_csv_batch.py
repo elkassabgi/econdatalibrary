@@ -396,6 +396,73 @@ def test_a_child_that_fails_is_not_done(batch, monkeypatch):
     assert not batch().ok, "exit 0 with no result is not done"
 
 
+@pytest.mark.parametrize("held", ["open", "replace", "remove"])
+def test_a_file_that_another_program_holds_for_a_moment_is_tried_again(tmp_path, monkeypatch, held):
+    """Windows: a scan of a just-written file makes open(), os.replace() and os.remove() raise PermissionError."""
+    import builtins
+    owner, waits, left = (builtins if held == "open" else os), [], {}
+    real = getattr(owner, held)
+
+    def twice(path, *a, **k):
+        name = os.path.basename(str(path)).split(".")[0]
+        if name.startswith(("seg_", "end", "_csv_build")) and (held != "open" or a[:1] in (("rb",), ("a",), ())):
+            left[name, a[:1]] = left.get((name, a[:1]), 2) - 1                 # the first two tries of each use
+            if left[name, a[:1]] >= 0:
+                raise PermissionError(13, "held", str(path))
+        return real(path, *a, **k)
+    monkeypatch.setattr(B.time, "sleep", waits.append)
+    monkeypatch.setattr(owner, held, twice)
+    d, seg = str(tmp_path), B.seg_path(str(tmp_path), 0)
+    B.write_segments(d, iter([(CORN, b"x")]), {}, lambda: True)
+    assert B.read_segment(seg) == [(CORN, b"x")]
+    B.write_done(d, "fp", R2, [CORN])
+    B._append_done(d, [HAY])
+    B.write_receipt(d, "fp", R2)
+    assert B.read_done(d, "fp", R2) == [CORN, HAY], "a held list is not an empty list: every table would be rendered again"
+    assert B.read_receipt(d)["fingerprint"] == "fp"
+    B._when_free(os.remove, seg)
+    assert not os.path.exists(seg) and waits and set(waits) == set(B.HELD_WAITS_S[:2])
+
+
+def test_a_file_that_stays_held_ends_in_an_error(monkeypatch):
+    waits = []
+    monkeypatch.setattr(B.time, "sleep", waits.append)
+
+    def held():
+        raise PermissionError(13, "held")
+    with pytest.raises(PermissionError):
+        B._when_free(held)
+    assert tuple(waits) == B.HELD_WAITS_S
+
+
+def test_the_batch_goes_on_when_its_files_are_held_for_a_moment(batch, monkeypatch):
+    """Here in the pass, not in the render: the segment as it is opened and removed, and the count of the render."""
+    import builtins
+    seen = set()
+
+    def once(owner, name):
+        real = getattr(owner, name)
+
+        def f(path, *a, **k):
+            what = name, os.path.basename(str(path))
+            if what[1] in ("seg_000000.bin", "end.json") and what not in seen:
+                seen.add(what)
+                raise PermissionError(13, "held", str(path))
+            return real(path, *a, **k)
+        monkeypatch.setattr(owner, name, f)
+    once(builtins, "open")
+    once(os, "remove")
+    o = batch()
+    assert (o.ok, sorted(o.written)) == (True, [CORN, HAY]), o
+    assert seen == {("open", "seg_000000.bin"), ("remove", "seg_000000.bin"), ("open", "end.json")}
+
+
+def test_the_waits_for_held_files_stay_inside_the_margin_of_the_pass():
+    """The limit is looked at once for each segment. Between two looks: its open, the list, its removal; then the end
+    writes one more file. A file that stays held ends the batch, so a longer wait than these four cannot occur."""
+    assert 4 * sum(B.HELD_WAITS_S) < B.END_MARGIN_MIN * 60 / 2
+
+
 @pytest.mark.parametrize("where", ["popen", "rss", "store", "exit", "receipt", "read"])
 def test_no_error_leaves_the_batch_as_an_exception(batch, monkeypatch, where):
     """M3. AccessDenied, a process that does not start, a store that does not open: all are an Outcome."""
