@@ -480,6 +480,30 @@ def read_csv_retry_queue(state_path: str):
         con.close()
 
 
+def read_csv_drain_crashes(state_path: str) -> list:
+    """The rows of csv_drain_crash. A state file with no such table RAISES, as in read_csv_retry_queue."""
+    con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
+    try:
+        con.row_factory = sqlite3.Row
+        return [dict(r) for r in con.execute("SELECT * FROM csv_drain_crash ORDER BY source_id")]
+    finally:
+        con.close()
+
+
+def csv_drain_crash_lines(crashes, managed, gated) -> list:
+    """One line for each source whose csv retry drain crashed and has not run to its end since: at once, not after the
+    BACKLOG's days. `managed`: the registry's ids (None: not readable, so every id is kept). `gated`: _gated_ids();
+    None = name nothing."""
+    from updater.health import csv_drain_crash_text                   # noqa: PLC0415
+    from updater.state import CSV_DRAIN_ALL                           # noqa: PLC0415
+    if crashes and gated is None:
+        return ["CSV RETRY DRAIN CRASHED. The sources are not named, because the withheld list could not be read; the "
+                "health check shows them."]
+    return [f"{r['source_id']}: {csv_drain_crash_text(r)}" for r in crashes
+            if r["source_id"] == CSV_DRAIN_ALL
+            or ((managed is None or r["source_id"] in managed) and r["source_id"].lower() not in gated)]
+
+
 def csv_retry_lines(groups, now, backlog_of, days) -> list:
     """Text lines for the CSV RETRY QUEUE section: the fleet total, each source's count and oldest age (oldest
     first), the health gate's BACKLOG mark (`backlog_of` is health.csv_retry_backlog_of and `days` its
@@ -893,6 +917,11 @@ def main() -> None:
     except Exception as _qe:                                          # noqa: BLE001
         _csvq = [f"  csv retry queue: could not be read ({type(_qe).__name__}) - its size and age are unknown "
                  f"this morning; " + CSV_RETRY_DRAIN_NOT_RECORDED, ""]
+    try:
+        _dcrash = csv_drain_crash_lines(read_csv_drain_crashes(STATE), managed, _gated_ids())
+    except Exception as _de:                                          # noqa: BLE001
+        _dcrash = [f"csv retry drain: the crash records could not be read ({type(_de).__name__}) - whether a drain "
+                   f"crashed is unknown this morning"]
 
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
@@ -1018,6 +1047,8 @@ def main() -> None:
         lines.append(f"  !! {r[0]:20} {kind_of(r[4])[1]:8} {r[1]:15} tried={tried_age(r[5]):>8}{late_mark(r[0], r[5]):<13}{stuck_mark(r[0])}  err={str(r[4] or '')[:72]}")
     if attention or bad:
         lines.append("")
+    if _dcrash:                                 # directly below the attention rows
+        lines += ["  " + s for s in _dcrash] + [""]
     if progress:
         lines.append("  in progress (normal) - too large for one run; in its last run each attempted a part "
                      "of its work, nothing failed, and the health check found nothing else wrong (apart from a "
@@ -1110,11 +1141,13 @@ def main() -> None:
 
     # The same sentences as the text body, at the top of the report: above the counts.
     not_saved_html = ""
-    if not_saved:
-        not_saved_html = (f'<div style="margin:0 0 14px;padding:10px 12px;background:#fffbeb;'
-                          f'border:1px solid #fde68a;border-left:4px solid {amber};border-radius:6px;'
-                          f'font-size:13.5px;color:#111827;line-height:1.55;">'
-                          + "<br>".join(esc(s) for s in not_saved) + "</div>")
+    for _box in (not_saved, _dcrash):           # a box each, above the counts
+        if not _box:
+            continue
+        not_saved_html += (f'<div style="margin:0 0 14px;padding:10px 12px;background:#fffbeb;'
+                           f'border:1px solid #fde68a;border-left:4px solid {amber};border-radius:6px;'
+                           f'font-size:13.5px;color:#111827;line-height:1.55;">'
+                           + "<br>".join(esc(s) for s in _box) + "</div>")
 
     notes_html = ""
     if orphans:

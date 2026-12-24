@@ -88,7 +88,14 @@ CREATE TABLE IF NOT EXISTS csv_desktop_owed(
 -- were kept.
 CREATE TABLE IF NOT EXISTS build_receipt(
   source_id TEXT, unit_id TEXT, receipt TEXT, recorded_utc TEXT, PRIMARY KEY(source_id, unit_id));
+-- A crash of the csv retry drain, one row per source (CSV_DRAIN_ALL: the drain after the unit loop, outside any one
+-- source). unit_state.last_error cannot hold it: the unit's next pass writes over it. The row goes away only when a
+-- drain of that source runs to its end (orchestrate._drain_ended).
+CREATE TABLE IF NOT EXISTS csv_drain_crash(
+  source_id TEXT PRIMARY KEY, reason TEXT, first_utc TEXT, last_utc TEXT, crashes INTEGER DEFAULT 1);
 """
+
+CSV_DRAIN_ALL = "(csv retry drain after the unit loop)"
 
 _SRC_COLS = ["source_id", "strategy", "cadence", "status", "last_success_utc",
              "last_attempt_utc", "owner", "enabled", "note"]
@@ -319,6 +326,23 @@ class StateStore:
             "WHERE series_id=?",
             [(None if r is None else str(r), str(s)) for s, r in reasons.items()])
         self.db.commit()
+
+    def note_csv_drain_crash(self, source_id, reason):
+        """One more crash of this source's drain: the last reason, the first and last time, and how many."""
+        reason = " ".join(str(reason).split())[:200].encode("ascii", "backslashreplace").decode()
+        now = now_utc()
+        self.db.execute(
+            "INSERT INTO csv_drain_crash(source_id,reason,first_utc,last_utc,crashes) VALUES(?,?,?,?,1) "
+            "ON CONFLICT(source_id) DO UPDATE SET reason=excluded.reason, last_utc=excluded.last_utc, "
+            "crashes=csv_drain_crash.crashes+1", (source_id, reason, now, now))
+        self.db.commit()
+
+    def clear_csv_drain_crash(self, source_id):
+        self.db.execute("DELETE FROM csv_drain_crash WHERE source_id=?", (source_id,))
+        self.db.commit()
+
+    def csv_drain_crashes(self) -> list:
+        return [dict(r) for r in self.db.execute("SELECT * FROM csv_drain_crash ORDER BY source_id")]
 
     def clear_csv_retries(self, series_ids):
         self.db.executemany("DELETE FROM csv_retry_queue WHERE series_id=?",
