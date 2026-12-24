@@ -25,8 +25,10 @@ them only when all of them came complete. The next run then finds 1984 in the st
 These old quarters are not reported as cursors: they touch far more series than CURSOR_CAP, so the
 served CSVs and the catalogue's first dates need one full pass after this merge.
 
-HONEST-STATUS: a page failing after retries -> transient (data kept, retried). A real 200 with no
-rows in the window -> no_change via an empty tally. Cursors emitted for merged series (R41).
+HONEST-STATUS: a page failing after retries -> transient (data kept, retried, no page of the set is
+merged). 404/410 on every try -> DefinitiveError: the address is dead or moved. A 200 with no values in
+the window -> DefinitiveError too: the window begins 200 days before our last quarter, so a healthy
+answer always has quarters that we hold. Cursors emitted for merged series (R41).
 """
 from __future__ import annotations
 import datetime as dt
@@ -108,8 +110,13 @@ def update(unit, since) -> Result:
 
     try:
         keys, dates, vals = _fetch(filt)
+    except ig.AddressGone as e:
+        raise DefinitiveError(f"fdic: the address is dead or moved; stored data kept: {e}")
     except Exception as e:
         raise TransientError(f"fdic: window fetch failed: {e}")
+    if not keys:
+        raise DefinitiveError(f"fdic: the answer for {filt} has no values, but the window has quarters that we "
+                              f"hold (last {last}); stored data kept")
 
     old_k, old_d, old_v = [], [], []
     quarters = _quarters_before(first) if first else []
@@ -123,13 +130,6 @@ def update(unit, since) -> Result:
         print(f"[fdic] the quarters before {first} were not merged: {e}", flush=True)
         tally.transient_unit(f"quarters before {first}")
         old_k, old_d, old_v = [], [], []
-
-    if not keys and not old_k:
-        # No observations in the window. For FDIC this is the normal state between quarterly
-        # publications (Q2 not out yet), so it is an honest no_change, not a break.
-        tally.empty_unit()
-        return finalize(tally, before, (last.isoformat() if last else (since or None)),
-                        source=SOURCE)
 
     tbl = pa.table({
         "series_key": pa.array(old_k + keys, pa.string()),

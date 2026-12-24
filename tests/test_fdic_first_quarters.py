@@ -1,13 +1,15 @@
 """fdic: the quarters before the first stored one come once, all or none; a short answer is never a complete one."""
 import datetime as dt
+import types
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import requests
 
 from jobs import ingest_fdic as ig
 from updater import config
-from updater.errors import TransientError
+from updater.errors import DefinitiveError, TransientError
 from updater.strategies.fetchers import fdic as m
 
 OLD = [f"{y}{q}" for y in (1984, 1985) for q in ("0331", "0630", "0930", "1231")]
@@ -74,15 +76,53 @@ def test_a_record_that_comes_twice_is_refused(go):
         go(lambda f: _bank(f) * 2)
 
 
-@pytest.mark.parametrize("second", [None, {"meta": {"total": 3}, "data": []}])
-def test_a_short_answer_raises(monkeypatch, second):
-    pages = [{"meta": {"total": 3}, "data": [{}, {}]}, second]
-    monkeypatch.setattr(ig, "api_get", lambda e, p: pages.pop(0))
+def _web(monkeypatch, *answers):
+    """requests.get gives these answers in turn (the last one for ever): a body, or a status with no JSON."""
+    left, urls = list(answers), []
+
+    def get(url, params=None, **kw):
+        urls.append((url, params["offset"]))
+        a = left.pop(0) if len(left) > 1 else left[0]
+        if isinstance(a, Exception):
+            raise a
+        return types.SimpleNamespace(status_code=a if isinstance(a, int) else 200, json=lambda: a)
+    monkeypatch.setattr(ig.requests, "get", get)
     monkeypatch.setattr(ig.time, "sleep", lambda s: None)
-    with pytest.raises(RuntimeError):
-        ig.fetch_all_pages("financials", ["CERT"])
+    return urls
 
 
-def test_an_empty_window_is_not_an_error(monkeypatch):
-    monkeypatch.setattr(ig, "api_get", lambda e, p: {"meta": {"total": 0}, "data": []})
-    assert ig.fetch_all_pages("financials", ["CERT"]) == []
+def _page(total, *banks):
+    return {"meta": {"total": total},
+            "data": [{"data": {"CERT": b, "REPDTE": "19840630", "ASSET": 90}} for b in banks]}
+
+
+@pytest.mark.parametrize("second,say", [
+    (503, "none kept"), (404, "none kept"), (requests.ConnectionError("x"), "none kept"),
+    ({"meta": {"total": 3}, "data": []}, "none kept"), ({"data": [{"data": {"CERT": 3}}]}, "no meta.total")])
+def test_a_page_set_that_breaks_in_the_middle_keeps_nothing_and_says_so(go, monkeypatch, second, say):
+    _store(go.path, ("CERT=1:ASSET", dt.date(1984, 3, 31), 80.0))
+    _web(monkeypatch, _page(3, 1, 2), second)
+    before = (go.path / "fdic" / m.PARQUET).read_bytes()
+    with pytest.raises(TransientError, match=say):
+        m.update(None, None)
+    assert (go.path / "fdic" / m.PARQUET).read_bytes() == before
+
+
+@pytest.mark.parametrize("answer,error,say", [
+    (404, DefinitiveError, "dead or moved.*HTTP 404"), (410, DefinitiveError, "dead or moved.*HTTP 410"),
+    (500, TransientError, "HTTP 500"), (requests.Timeout("x"), TransientError, "Timeout"),
+    (_page(0), DefinitiveError, "no values"),                           # a 200 that has nothing at all
+    ({"home": "page"}, TransientError, "no meta.total")])
+def test_a_pass_without_an_answer_is_an_error_not_no_change(go, monkeypatch, answer, error, say):
+    _store(go.path, ("CERT=1:ASSET", dt.date(1984, 3, 31), 80.0))
+    _web(monkeypatch, answer)
+    with pytest.raises(error, match=say):
+        m.update(None, None)
+
+
+def test_a_quiet_pass_stays_no_change_and_asks_the_new_address(go, monkeypatch):
+    _store(go.path, ("CERT=1:ASSET", dt.date(1984, 6, 30), 90.0), ("CERT=1:ASSET", dt.date(1984, 3, 31), 80.0),
+           ("CERT=2:ASSET", dt.date(1984, 6, 30), 90.0))
+    urls = _web(monkeypatch, 503, _page(2, 1), _page(2, 2))             # one bad try, then two good pages
+    assert m.update(None, None).status == "no_change"
+    assert urls == [("https://api.fdic.gov/banks/financials", o) for o in (0, 0, 1)]
