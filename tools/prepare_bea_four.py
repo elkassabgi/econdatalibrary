@@ -45,12 +45,13 @@ def frequency(name: str, rows: pa.Table) -> str:
     return want
 
 
-def catalogue_rows(name: str, built: dict, freq: str, day: str) -> pa.Table:
-    """One row for each id, sorted. The dates are those of the first and the last NUMBER, not of an empty cell."""
+def catalogue_rows(name: str, built: dict, freq: str) -> pa.Table:
+    """One row for each id, sorted. The dates are those of the first and the last NUMBER, not of an empty cell. last_updated stays
+    empty, for the reason in publish_bea_regional.catalogue_rows."""
     r = built["rows"]
     num = r.filter(pc.is_valid(r.column("value"))).group_by("series_key").aggregate([("obs_date", "min"), ("obs_date", "max")])
     span = {k: (a, b) for k, a, b in zip(*(num.column(c).to_pylist() for c in ("series_key", "obs_date_min", "obs_date_max")))}
-    out = [(f"bea:{k}", "bea", title, freq, unit, where, None, "us-public-domain", span[k][0].isoformat(), span[k][1].isoformat(), day,
+    out = [(f"bea:{k}", "bea", title, freq, unit, where, None, "us-public-domain", span[k][0].isoformat(), span[k][1].isoformat(), None,
             json.dumps({"dataset": name.split(".")[0], **meta}, ensure_ascii=False)) for k, title, unit, where, meta in built["names"]]
     return pa.table({c: pa.array([x[i] for x in sorted(out)], pa.string()) for i, c in enumerate(P.COLS)})
 
@@ -205,7 +206,7 @@ def main(argv=None) -> int:
             wrong.append(f"{name}: keys that the resolver would look for in another file, or that two files have: {away[:3]}")
             continue
         seen |= set(built["old"])
-        cat = catalogue_rows(name, built, freq, day)
+        cat = catalogue_rows(name, built, freq)
         pq.write_table(cat, os.path.join(a.out, "rows", name + ".parquet"), compression="zstd")
         put(name, x.folder, x.stem, built["rows"], prefix=f"bea:{x.prefix}", frequency=freq, series=cat.num_rows, kept=False,
             empty=built["rows"].column("value").null_count, rows_sha256=sha256(os.path.join(a.out, "rows", name + ".parquet")), compared=diff)

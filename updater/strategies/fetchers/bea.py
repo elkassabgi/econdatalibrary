@@ -7,10 +7,11 @@ of bea.parquet's keys also sits in a subdirectory that sorts first, so the refre
 served. The registry always described the intended mechanism - read each group file's newest year,
 re-pull recent years, merge back - and this is it.
 
-ONLY THE SEVEN DATASETS WHOSE KEYS ARE SOUND (see SOUND). A design review (ledger R1104) measured
+SEVEN DATASETS ALWAYS HAD SOUND KEYS (see SOUND). A design review (ledger R1104) measured
 566,894 of 913,230 keys COLLIDING across tables in Regional, InputOutput, MNE, ITA and GDPbyIndustry:
-the key omits the table, so one id holds different values in different files and users download a
-patchwork. Refreshing those would extend it; their fix is a re-key (pending-actions 0ad).
+the key omitted the table, so one id held different values in different files and users downloaded a
+patchwork. Each file of those five is refreshed from the day on which its keys name the table
+(_bea_rekeyed.py; tools/publish_bea_regional.py writes them); until then it is left alone and named.
 
 PER GROUP, under a RotationCycle (ok = every group refreshed since the last ok):
   * the stored file's profile - rows, newest year, EXACT duplicate rows, CONFLICTING (key, date)
@@ -56,6 +57,7 @@ import pyarrow.compute as pc
 from ... import blob, config, merge
 from ...errors import DefinitiveError, TransientError, raise_if_unit_timeout
 from ..base import Result
+from . import _bea_rekeyed as rekeyed
 from ._common import (CURSOR_CAP, Deadline, RotationCycle, Tally, api_key, cursors_from_table,
                       finalize, load_rotation, merge_cursor_map, rotate_after, save_rotation)
 
@@ -65,11 +67,10 @@ BUDGET_MIN = float(os.environ.get("AQUEDUCT_BEA_BUDGET_MIN", "35"))
 # Years of overlap re-requested each run. BEA revises prior years on a normal schedule, so a
 # window that starts exactly at the stored frontier would never see those corrections.
 LOOKBACK_YEARS = 3
-# THE DATASETS WHOSE KEYS ARE SOUND (bea design review R1104, 2026-09-23). The other five -
+# THE DATASETS WHOSE KEYS WERE ALWAYS SOUND (bea design review R1104, 2026-09-23). The other five -
 # Regional (`LineCode:GeoFips`), InputOutput (`Row|Col`), MNE, ITA (no frequency) and GDPbyIndustry
-# (a dimension dropped) - hold 566,894 keys whose values COLLIDE across tables, so refreshing them
-# would extend a patchwork users already download. They are not touched here; their fix is a re-key
-# (pending-actions 0ad, the owner's to sequence behind the frozen D1 sync).
+# (a dimension dropped) - had 566,894 keys whose values COLLIDE across tables. A file of theirs is
+# refreshed when its keys have the new form, and only then: see _bea_rekeyed.py.
 SOUND = ("NIPA", "NIUnderlyingDetail", "FixedAssets", "UnderlyingGDPbyIndustry", "IIP",
          "IntlServTrade", "IntlServSTA")
 # Per-group refresh record (blob-routed): {"<Dataset>/<stem>.parquet": {"last_full": "YYYY-MM-DD"}}.
@@ -279,7 +280,7 @@ def _withdrawals(today, path=None) -> tuple:
     from ... import withdrawals                                      # noqa: PLC0415
     return withdrawals.load(
         today, path or WITHDRAWALS_FILE,
-        lambda g: re.fullmatch(r"[A-Za-z0-9]+/[A-Za-z0-9_]+\.parquet", g) is not None and g.split("/")[0] in SOUND,
+        lambda g: re.fullmatch(r"[A-Za-z0-9]+/[A-Za-z0-9_-]+\.parquet", g) is not None and g.split("/")[0] in SOUND + rekeyed.SETS,
         "'<Dataset>/<stem>.parquet' of a refreshed dataset")
 
 
@@ -468,9 +469,9 @@ def _unlisted(ig, rel: str, cache: dict, units=()) -> bool:
 
 
 def update(unit, since) -> Result:
-    """v1 (2026-09-23): refresh every stored group of the seven SOUND datasets in place, under a
-    RotationCycle. The bea.parquet loop that wrote a shadowed copy is retired (every one of its
-    17,699 keys is also in a subdirectory, and the subdirectory sorts first, so it never served)."""
+    """v1 (2026-09-23): refresh every stored group of the seven SOUND datasets, and every file of the other five
+    that has the new keys (_bea_rekeyed.py), in place, under a RotationCycle. The bea.parquet loop that wrote a
+    shadowed copy is retired (every one of its 17,699 keys is also in a subdirectory, and the subdirectory sorts first, so it never served)."""
     key = api_key("BEA_API_KEY")
     if not key:
         raise TransientError(
@@ -490,6 +491,9 @@ def update(unit, since) -> Result:
     if not units:
         raise TransientError(f"{SOURCE}: no group file of a sound dataset is visible under "
                              f"{out_dir} - the store is unreachable, not current")
+    new_form, old_form = rekeyed.units(out_dir)
+    units = sorted(units + new_form)
+    new_form = set(new_form)
     raw = blob.read_bytes(os.path.join(out_dir, GROUP_STATE))
     try:
         gstate = json.loads(raw.decode("utf-8")) if raw else {}
@@ -541,6 +545,9 @@ def update(unit, since) -> Result:
     if bad_withdrawals:
         print(f"[{SOURCE}] updater/bea_withdrawals.yaml is VOID: {bad_withdrawals}; no entry of it counts", flush=True)
     marks_with_number = ig.STATS["mark_with_number"]
+    asked = rekeyed.Pass(ig, M, today)
+    same_edition = 0                         # files of the new form whose edition at BEA is the one that we loaded
+    kept_absent: list[str] = []              # stored numbers that a whole answer does not have, kept
     discontinued = 0
     unlisted: list[str] = []                 # groups whose table BEA's live list no longer names
     live_lists: dict = {}                    # dataset -> live TableName set (or None), per pass
@@ -568,6 +575,20 @@ def update(unit, since) -> Result:
         path = os.path.join(out_dir, rel)
         cycle.begin(rel)                     # a raise or kill inside it counts (AR-127 P5)
         fails_before = cycle.failures(tally)
+        if rel in new_form:
+            try:
+                same = asked.nothing_new(rel, gstate.get(rel) or {})
+            except Exception as e:                           # noqa: BLE001
+                raise_if_unit_timeout(e)
+                tally.transient_unit(f"{rel}: BEA did not say which edition it has - {type(e).__name__}: {str(e)[:140]}")
+                total += blob.row_count(path)
+                cycle.visit(rel, failed=True)
+                continue
+            if same:
+                same_edition += 1
+                total += blob.row_count(path)
+                cycle.visit(rel)
+                continue
         try:
             prof = _stored_profile(path)
         except Exception as e:                               # noqa: BLE001
@@ -585,6 +606,8 @@ def update(unit, since) -> Result:
         g = gstate.setdefault(rel, {"last_full": None})
         full_due = (g.get("last_full") is None or g.get("parser") != PARSER or
                     (today - dt.date.fromisoformat(g["last_full"])).days >= FULL_REPULL_DAYS)
+        if rel in new_form and asked.whole(rel):
+            full_due = True
         mx = prof["max_year"]
         if not full_due and (mx is None or mx < today.year - DISCONTINUED_YEARS):
             # NOT tallied: a skip is not an attempt, and counting it empty tripped finalize's
@@ -601,7 +624,7 @@ def update(unit, since) -> Result:
             # BEA's Year is a LIST, not a range (measured, see the old loop's note in git history)
             year = ",".join(str(y) for y in range(start, today.year + 2))
         try:
-            tbl = _fetch(ig, M, rel, year)
+            tbl = asked.fetch(rel, year, g) if rel in new_form else _fetch(ig, M, rel, year)
         except Exception as e:                               # noqa: BLE001
             raise_if_unit_timeout(e)
             tally.transient_unit(f"{rel}: fetch failed - {type(e).__name__}: {str(e)[:140]}")
@@ -636,7 +659,26 @@ def update(unit, since) -> Result:
             cycle.visit(rel, failed=True)
             continue
         fetched_keys = set(tbl.column("series_key").to_pylist())
-        missing, dropped = _uncovered(rel.split("/")[0], owed_keys - fetched_keys, fetched_keys)
+        if rel in new_form:
+            missing, dropped = set(), set()
+            try:
+                gone = rekeyed.absent(path, tbl, start or 0)
+            except Exception as e:                           # noqa: BLE001
+                raise_if_unit_timeout(e)
+                tally.transient_unit(f"{rel}: the comparison with the stored file could not read the store - {e!r}")
+                total += prof["rows"]
+                cycle.visit(rel, failed=True)
+                continue
+            if gone["n"] > max(EMPTIED_FREE, EMPTIED_MAX_SHARE * gone["of"]):
+                tally.transient_unit(f"{rel}: refused - the new edition has no row for {gone['n']:,} of {gone['of']:,} stored numbers, "
+                                     f"e.g. {gone['sample']}; a person must look, stored rows kept")
+                total += prof["rows"]
+                cycle.visit(rel, failed=True)
+                continue
+            if gone["n"]:
+                kept_absent.append(f"{rel}: {gone['n']:,}, e.g. {gone['sample']}")
+        else:
+            missing, dropped = _uncovered(rel.split("/")[0], owed_keys - fetched_keys, fetched_keys)
         if dropped:
             # BEA SENT NO VALUE for these (a blank DataValue, or no row) in a call that answered -
             # it has not necessarily stopped publishing them (review AR-130: the two IIP series
@@ -767,17 +809,28 @@ def update(unit, since) -> Result:
         merge_cursor_map(cursors, cursors_from_table(numbers, cap=CURSOR_CAP), cap=CURSOR_CAP)
         if year == "ALL":
             g["last_full"], g["parser"] = today.isoformat(), PARSER
+        if rel in new_form:
+            asked.loaded(rel, g)
         _save_gstate()
         ds_name = rel.split("/")[0]
         if md and str(md) > frontier_by_ds.get(ds_name, ""):
             frontier_by_ds[ds_name] = str(md)
         cycle.visit(rel, failed=cycle.failures(tally) > fails_before)
+    asked.close()
     cycle.close_if_complete(tally)
     if frontier_by_ds:
         print(f"[{SOURCE}] newest merged per dataset this pass: "
               + ", ".join(f"{k} {v}" for k, v in sorted(frontier_by_ds.items())), flush=True)
-    print(f"[{SOURCE}] NOT refreshed (keys collide across tables, R1104): Regional, InputOutput, "
-          f"MNE, ITA, GDPbyIndustry", flush=True)
+    if old_form:
+        by_set = {s: sum(1 for x in old_form if x.startswith(s + "/")) for s in rekeyed.SETS}
+        print(f"[{SOURCE}] NOT refreshed, their keys still have the old form (they collide across tables, R1104): "
+              + ", ".join(f"{s} {n} file(s)" for s, n in by_set.items() if n), flush=True)
+    if same_edition:
+        print(f"[{SOURCE}] {same_edition} file(s): BEA was asked and has the edition that we hold, or the next question to "
+              f"the service is not due", flush=True)
+    if kept_absent:
+        print(f"[{SOURCE}] {len(kept_absent)} file(s) hold numbers that BEA's new edition does not have (kept as last "
+              f"published): {kept_absent[:5]}", flush=True)
     # The frontier of the WHOLE served tree, for the reason _tree_frontier gives.
     if discontinued:
         print(f"[{SOURCE}] {discontinued} discontinued group(s) skipped until their yearly full "

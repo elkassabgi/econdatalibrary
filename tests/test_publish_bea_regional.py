@@ -88,7 +88,7 @@ def place(tmp_path):
 
 
 def _prepare(place, *more):
-    return P.main(["prepare", "--build", str(place / "build"), "--old", str(place / "old"), "--old-day", "2026-06-30",
+    return P.main(["prepare", "--build", str(place / "build"), "--old", str(place / "old"),
                    "--out", str(place / "p"), "--only", *STORED, *more])
 
 
@@ -130,10 +130,11 @@ def test_the_whole_way(place):
     got = {r[0]: r for r in db.execute(f"SELECT {','.join(P.COLS)} FROM series")}
     assert set(got) == {*STAY, "bea:SAINC4:50:01000", "bea:SAINC4:50:02000", "bea:SQINC4:50:01000", "bea:TASUMMARY1:50:01000"}
     r = dict(zip(P.COLS, got["bea:SAINC4:50:02000"]))
-    assert (r["frequency"], r["unit"], r["geography"], r["start_date"], r["end_date"], r["last_updated"]) == \
-        ("A", "Dollars", "Alabama", "2020-12-31", "2021-12-31", "2026-12-02"), "the dates of the first and the last number"
+    assert (r["frequency"], r["unit"], r["geography"], r["start_date"], r["end_date"]) == \
+        ("A", "Dollars", "Alabama", "2020-12-31", "2021-12-31"), "the dates of the first and the last number"
+    assert {x[10] for i, x in got.items() if i not in STAY} == {None}, "the date of the last good pass is shown, not a day that stays"
     assert json.loads(r["metadata"]) == {"table": "SAINC4", "line": "50", "area": "02000", "parents": "Income"}
-    assert got["bea:SQINC4:50:01000"][3] == "Q" and got["bea:TASUMMARY1:50:01000"][10] == "2026-06-30"
+    assert got["bea:SQINC4:50:01000"][3] == "Q"
     fts = db.execute("SELECT series_id, title, geography FROM series_fts ORDER BY 1").fetchall()
     assert fts == db.execute("SELECT series_id, title, geography FROM series ORDER BY 1").fetchall()
     # the SQL brings a D1 that was equal before to the same state
@@ -219,7 +220,7 @@ def test_a_table_from_the_service_of_bea(place):
         *((f"{ART}:2:01000", v, None) for v in (5.0, 6.0, 7.0))], "marks are empty, a zero of BEA stays, no series without a number"
     cat = pq.read_table(place / "p" / "rows" / f"{ART}.parquet").to_pylist()
     assert [(r["title"], r["unit"], r["geography"], r["last_updated"]) for r in cat] == [
-        (f"{n}, Alabama, Number of jobs (Arts employment, {ART})", "Number of jobs", "Alabama", "2026-12-26") for n in ("Arts and culture", "Museums")]
+        (f"{n}, Alabama, Number of jobs (Arts employment, {ART})", "Number of jobs", "Alabama", None) for n in ("Arts and culture", "Museums")]
 
 
 def test_a_fetched_table_that_loses_a_number_is_refused(place):
@@ -517,7 +518,7 @@ def live(place, monkeypatch):
         n = r2.old if r2.old is not None else sqlite3.connect(copy / "catalog.db").execute(sql).fetchone()[0]
         return {"results": [{"n": n}], "meta": {"size_after": r2.gb * 1e9 if r2.gb else None}}
     monkeypatch.setattr(P, "d1_ask", ask)
-    assert P.main(["prepare", "--build", str(place / "build"), "--old", str(place / "old"), "--old-day", "2026-06-30", "--out", str(place / "p")]) == 0
+    assert P.main(["prepare", "--build", str(place / "build"), "--old", str(place / "old"), "--out", str(place / "p")]) == 0
     r2.regional, r2.main = regional, lambda name, *more: P.main(
         [name, str(place / "p"), "--plan-sha", sha256(os.path.join(place, "p", "plan.json")), "--live", *more])
     r2.done = lambda step, t: P.is_done(str(place / "p"), step, t)

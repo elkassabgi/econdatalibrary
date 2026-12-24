@@ -55,7 +55,7 @@ sys.path.insert(0, ROOT)
 
 from core import bea_regional as R                                                   # noqa: E402
 from core import catalog_path                                                        # noqa: E402
-from tools.build_bea_regional import compare, released, sha256                                # noqa: E402
+from tools.build_bea_regional import compare, sha256                                # noqa: E402
 from tools.derive_csv_bulk import _csv_bytes, csv_key                                # noqa: E402
 from tools.fetch_bea_regional_api import TABLES as SAAC                              # noqa: E402
 
@@ -125,8 +125,11 @@ def check(table: str, rows: pa.Table, names: pa.Table) -> str:
     return "A" if days == {(12, 31)} else "Q"
 
 
-def catalogue_rows(table: str, rows: pa.Table, names: pa.Table, freq: str, updated: "str | None") -> pa.Table:
-    """The rows for the catalogue, sorted by id. The dates are those of the first and the last NUMBER, not of an empty cell."""
+def catalogue_rows(table: str, rows: pa.Table, names: pa.Table, freq: str) -> pa.Table:
+    """The rows for the catalogue, sorted by id. The dates are those of the first and the last NUMBER, not of an empty cell.
+    last_updated stays empty, so that the date of the last good pass of the source is shown: updater/strategies/fetchers/bea.py asks
+    BEA about these files (a zip on each pass, the service at times, see _bea_rekeyed.py). A date here would stay when a new edition
+    comes in."""
     num = rows.filter(pc.is_valid(rows.column("value"))).group_by("series_key").aggregate([("obs_date", "min"), ("obs_date", "max")])
     span = {k: (a, b) for k, a, b in zip(*(num.column(c).to_pylist() for c in ("series_key", "obs_date_min", "obs_date_max")))}
     out, have = [], set(pc.unique(rows.column("series_key")).to_pylist())
@@ -138,7 +141,7 @@ def catalogue_rows(table: str, rows: pa.Table, names: pa.Table, freq: str, updat
             raise Refused(f"{table}: {k} has no number")
         meta = {"table": table, "line": n["line_code"], "area": n["geo_fips"], **({"parents": n["parents"]} if n["parents"] else {})}
         out.append((f"bea:{k}", "bea", n["title"], freq, n["unit"], n["geo_name"], None, "us-public-domain",
-                    span[k][0].isoformat(), span[k][1].isoformat(), updated, json.dumps(meta, ensure_ascii=False)))
+                    span[k][0].isoformat(), span[k][1].isoformat(), None, json.dumps(meta, ensure_ascii=False)))
     out.sort()
     return pa.table({c: pa.array([r[i] for r in out], pa.string()) for i, c in enumerate(COLS)})
 
@@ -184,7 +187,6 @@ def prepare(a) -> int:
         kept = t not in NO_FILE and bool(build[t].get("keep_stored"))
         if kept:
             older, names = (os.path.join(a.build, "_older", d, t + ".parquet") for d in ("", "_series"))
-            updated = a.old_day
             rows = as_stored(t, old, older, names)
         elif t in NO_FILE:
             new, names = (os.path.join(a.fetched, d, t + ".parquet") for d in ("", "_series"))
@@ -194,16 +196,14 @@ def prepare(a) -> int:
             lost = compare(old, new, t)
             if lost["not_in_new_was_not_zero"] or lost["empty_now_was_not_zero"]:
                 raise Refused(f"{t}: stored numbers other than 0 have no number in the new table: {lost}")
-            rows, updated = pq.read_table(new), fetched[t]["day"]
+            rows = pq.read_table(new)
         else:
             if sha256(new) != build[t]["sha256"]:
                 raise Refused(f"{t}: the file is not the one of the build")
             rows, names = pq.read_table(new), os.path.join(a.build, "_series", t + ".parquet")
-            day = released(build[t]["release"])
-            updated = day.isoformat() if day else None
         names = pq.read_table(names)
         freq = check(t, rows, names)
-        cat = catalogue_rows(t, rows, names, freq, updated)
+        cat = catalogue_rows(t, rows, names, freq)
         pq.write_table(rows, os.path.join(a.out, "Regional", t + ".parquet"), compression="zstd")
         pq.write_table(cat, os.path.join(a.out, "rows", t + ".parquet"), compression="zstd")
         plan["tables"][t] = {"kept": kept, "frequency": freq, "series": cat.num_rows, "rows": rows.num_rows,
@@ -639,7 +639,6 @@ def main(argv=None) -> int:
     p = sub.add_parser("prepare", allow_abbrev=False)
     for name in ("--build", "--old", "--out"):
         p.add_argument(name, required=True)
-    p.add_argument("--old-day", required=True, type=lambda s: dt.date.fromisoformat(s).isoformat())
     p.add_argument("--fetched")
     p.add_argument("--only", nargs="+")
     for name in STEPS:
