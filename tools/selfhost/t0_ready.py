@@ -936,7 +936,8 @@ def post_t0_schedule(registry_sources=None, root: str = ROOT, passes=None, heavy
         if e.get("served_by") == "lane" and e.get("lane_post_t0") and _guard_launches(code, e["lane_post_t0"]):
             ways.setdefault(s, []).append(e["lane_post_t0"])
     # run_location: local = the launcher updates it today, also when it is not live (a large source is not live for the cloud)
-    need = {s for s, e in entries.items() if e.get("live") is True or e.get("run_location") == "local"} | set(heavy)
+    # paused = off every scheduler on purpose; its run_location only says where its store is
+    need = {s for s, e in entries.items() if "paused" not in e and (e.get("live") is True or e.get("run_location") == "local")} | set(heavy)
     problems = []
     lost = need - set(ways) - set(none)
     if lost:

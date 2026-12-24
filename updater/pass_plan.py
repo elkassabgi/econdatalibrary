@@ -102,8 +102,9 @@ def class_of(entry: dict) -> "str | None":
     small is the DEFAULT for every source that is live or that this computer updates already (run_location: local), so a
     new source is never without an updater. A source that is not live gets a pass only by the key desktop_pass, because
     most entries that are not live have no job today and need none. None: its own lane serves it (served_by: lane), or a
-    scheduled pass leaves it out (desktop_lane: skip; a written exception in configs/desktop_passes.json)."""
-    if entry.get("served_by") == "lane" or entry.get("desktop_lane") == "skip":
+    scheduled pass leaves it out (desktop_lane: skip; a written exception in configs/desktop_passes.json), or it is
+    paused on purpose: then its other keys stay for the day when the pause ends, and no pass takes it."""
+    if "paused" in entry or entry.get("served_by") == "lane" or entry.get("desktop_lane") == "skip":
         return None
     if entry.get("desktop_pass") in CLASSES:
         return entry["desktop_pass"]
@@ -117,9 +118,9 @@ def is_daily(entry: dict) -> bool:
 
 
 def ids_of(entries, name: str) -> list:
-    """The source ids of a pass, sorted. "any" = every source that a manual -Only run may name."""
+    """The source ids of a pass, sorted. "any" = every source that a manual -Only run may name; never a paused one."""
     if name == "any":
-        return sorted({e["source_id"] for e in entries if class_of(e) or e.get("run_location") == "local"})
+        return sorted({e["source_id"] for e in entries if class_of(e) or (e.get("run_location") == "local" and "paused" not in e)})
     if name not in PASSES:
         raise ValueError(f"no such pass: {name!r}")
     if name == "second":

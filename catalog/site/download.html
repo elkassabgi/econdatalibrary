@@ -450,17 +450,18 @@ async function runSearch(reset){
   if(state.source) params.set('source',state.source);
   try{
     const r=await fetch(`${API}/v1/catalog?${params}`);
+    if(!r.ok){ const why=r.status===400?((await r.json().catch(()=>({}))).detail||''):''; throw new Error(r.status===503?'The catalogue is busy. Please try again in about 10 seconds.':why||'HTTP '+r.status); }
     const d=await r.json();
     state.total=d.total||0;
     let results=d.results||[];
     if(state.freq) results=results.filter(x=>(x.frequency||'').toUpperCase()===state.freq);
     renderRows(results, reset);
-    meta.textContent = state.total.toLocaleString()+' series match'+(state.freq?` (showing ${state.freq}-frequency on this page)`:'')+` · showing ${Math.min(state.offset+PAGE,state.total).toLocaleString()}`;
+    meta.textContent = (d.total_is_lower_bound?'At least ':'')+state.total.toLocaleString()+' series match'+(state.freq?` (showing ${state.freq}-frequency on this page)`:'')+` · showing ${Math.min(state.offset+PAGE,state.total).toLocaleString()}`;
     document.getElementById('more').style.display = (state.offset+PAGE < state.total)?'block':'none';
     document.getElementById('empty').style.display = (state.total===0)?'block':'none';
-    if(state.total===0) document.getElementById('empty').textContent='No series match. Try a broader term or clear the filters.';
+    if(state.total===0) document.getElementById('empty').textContent=d.note?'No match. '+d.note:'No series match. Try a broader term or clear the filters.';
     document.getElementById('tbl').style.display = state.total>0?'table':'none';
-  }catch(e){ meta.textContent='Search failed — the API may be unreachable. '+e.message; }
+  }catch(e){ meta.textContent='Search did not complete. This does not mean that no series match. '+e.message; }
   state.loading=false;
 }
 

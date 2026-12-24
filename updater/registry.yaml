@@ -2900,7 +2900,19 @@ sources:
       id). Rich schema: series_key, ref_area, source, sex, classif1, classif2, obs_date(date32), time, value, obs_status.
       Plus run state in data/raw/ilostat/_manifest.csv and TOC in data/raw/ilostat/toc_indicator_en.csv.'
 - source_id: imf_commodity
-  live: true
+  live: false
+  # IMF PAUSE, 2026-12-24 (owner's decision, 2026-12-24). The IMF terms read: "The IMF prohibits the bulk
+  # download of information by automated technology without explicit permission" (quoted in
+  # DATABASE_LICENSES_VERBATIM.md, section imf). The library asks the IMF; until it answers, NO run asks an IMF
+  # host. All 50 imf_* entries carry this pause. The data that is stored stays served, searchable and
+  # downloadable: serving reads neither `live` nor `paused`. Each entry's comment names the run it had BEFORE.
+  # TO END THE PAUSE: revert the commit that added this comment (it changes the registry, the updater-heavy
+  # matrix, the generated freshness classes and the tests together), then deploy the worker and the site. By hand:
+  # per entry remove `paused`, put back the run its comment names, put the matrix members back before
+  # unctad_ictgoods, run tools/gen_freshness_classes.py. If the answer sets a rate or volume limit, build that first.
+  # Do NOT start an IMF source by hand (`updater.run --source`, a dispatch) while the pause holds.
+  # Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_commodity.py
   strategy: overwrite_if_changed
@@ -2945,7 +2957,9 @@ sources:
     - 'single parquet: data/clean_full/imf_commodity/imf_commodity.parquet. Schema series_key(str), obs_date(date32), value(float64).
       series_key = IMF_COMMODITY:<series_code>. (Companion _log/_err text files in same dir are run logs, not data.)'
 - source_id: imf_weo
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_weo.py
   strategy: overwrite_if_changed
@@ -7954,7 +7968,9 @@ sources:
 # to it would be a regression wearing a "direct" label.
 # ---------------------------------------------------------------------------
 - source_id: imf_fdi_direct
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -7983,7 +7999,9 @@ sources:
       across IMF datasets — read them from the catalogue, never assume IMF.STA.
     name: Financial Development Index (FDI)
 - source_id: imf_fas_direct
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8002,7 +8020,9 @@ sources:
       across IMF datasets — read them from the catalogue, never assume IMF.STA.
     name: Financial Access Survey (FAS)
 - source_id: imf_world_direct
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8021,7 +8041,9 @@ sources:
       across IMF datasets — read them from the catalogue, never assume IMF.STA.
     name: World Revenue Longitudinal Database (WoRLD)
 - source_id: imf_afrreo_direct
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8040,7 +8062,9 @@ sources:
       across IMF datasets — read them from the catalogue, never assume IMF.STA.
     name: Sub-Saharan Africa Regional Economic Outlook
 - source_id: imf_apdreo_direct
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8063,7 +8087,9 @@ sources:
   # the frozen relay-era imf_mcdreo's 1,095 (57%) — previously RESERVED as a serves-less switch;
   # Ahmed's 2026-08-06 "refresh to match publisher / clean database" ruling resolves it: the
   # publisher's current scope wins. New parallel id; the legacy retires via the Class A pipeline.
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8088,7 +8114,9 @@ sources:
   # switch (CLAUDE.md:77-78); Ahmed's 2026-08-06 "refresh to match publisher / clean database"
   # ruling resolves it the same way it resolved MCDREO's 57%. Nothing is switched either way —
   # this is a NEW parallel id and legacy imf_fm stays served-frozen until Class A retires it.
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8109,7 +8137,9 @@ sources:
       FM_2025_OCT_VINTAGE snapshot flow; FM is the maintained dataset.
     name: Fiscal Monitor
 - source_id: imf_cofer_direct
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8138,7 +8168,9 @@ sources:
   # it is a re-key question (#46, reserved) and is settled by the ingest's measured series count,
   # not assumed — ingest_imf_direct's own header records direct being SMALLER for some flows
   # (MCDREO 57%, FM 9%), which is why those two are excluded from this batch.
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8185,6 +8217,9 @@ sources:
   # (window_admission_reserve_min); the start gate uses that reserve, not the 90-min worst case.
   window_stop: true
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the desktop pass (run_location: local, KEPT: it also
+  # says that this machine holds the store; `paused` alone takes the source off tools/_list_local_sources.py).
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8221,6 +8256,8 @@ sources:
   # DIP -> DIP:12.0.1. live:false + heavy matrix, sized at the proof run, grain by the #45
   # arithmetic — the PIP precedent end to end.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8247,6 +8284,8 @@ sources:
   # live:false + heavy matrix, sized at the proof run, grain by the #45 arithmetic —
   # the DIP/PIP precedent end to end. One id per flow.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8273,6 +8312,8 @@ sources:
   # live:false + heavy matrix, sized at the proof run, grain by the #45 arithmetic —
   # the DIP/PIP precedent end to end. One id per flow.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8299,6 +8340,8 @@ sources:
   # live:false + heavy matrix, sized at the proof run, grain by the #45 arithmetic —
   # the DIP/PIP precedent end to end. One id per flow.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8325,6 +8368,8 @@ sources:
   # live:false + heavy matrix, sized at the proof run, grain by the #45 arithmetic —
   # the DIP/PIP precedent end to end. One id per flow.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8351,6 +8396,8 @@ sources:
   # live:false + heavy matrix, sized at the proof run, grain by the #45 arithmetic —
   # the DIP/PIP precedent end to end. One id per flow.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8387,6 +8434,8 @@ sources:
   # Distinct from the served BOP flow (detailed accounts). live:false + heavy matrix,
   # sized at the proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8423,6 +8472,8 @@ sources:
   # live 2026-08-05: PSBS -> PSBS:2.0.0. live:false + heavy matrix, sized at the proof
   # run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8449,6 +8500,8 @@ sources:
   # CALLED live 2026-08-05: CTOT -> CTOT:5.0.1. live:false + heavy matrix, sized at
   # the proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8474,6 +8527,8 @@ sources:
   # current_vintage() CALLED live 2026-08-05: SDG -> SDG:2.0.1. live:false + heavy
   # matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8499,6 +8554,8 @@ sources:
   # confirmed by name. current_vintage() CALLED live 2026-08-05: NA_MAIN -> NA_MAIN:1.0.0.
   # live:false + heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8535,6 +8592,8 @@ sources:
   # live 2026-08-05: ICSD -> ICSD:1.0.0. live:false + heavy matrix, sized at the
   # proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8570,6 +8629,8 @@ sources:
   # (R75's same-dataset proof). current_vintage() CALLED live 2026-08-05: FD -> FD:6.0.0.
   # live:false + heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8605,6 +8666,8 @@ sources:
   # CALLED live 2026-08-05: HPD -> HPD:1.0.0. live:false + heavy matrix, sized at the
   # proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8630,6 +8693,8 @@ sources:
   # current_vintage() CALLED live 2026-08-05: GS_LGRGHTS -> GS_LGRGHTS:1.0.1. live:false +
   # heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8655,6 +8720,8 @@ sources:
   # current_vintage() CALLED live 2026-08-05: GS_LEPM -> GS_LEPM:2.0.0. live:false +
   # heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8680,6 +8747,8 @@ sources:
   # current_vintage() CALLED live 2026-08-05: GS_SDO -> GS_SDO:1.0.0. live:false +
   # heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8705,6 +8774,8 @@ sources:
   # current_vintage() CALLED live 2026-08-05: GS_ATF -> GS_ATF:1.0.0. live:false +
   # heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8730,6 +8801,8 @@ sources:
   # current_vintage() CALLED live 2026-08-05: GS_LI -> GS_LI:1.0.0. live:false +
   # heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8755,6 +8828,8 @@ sources:
   # CALLED live 2026-08-05: ER -> ER:4.0.1. live:false + heavy matrix, sized at the
   # proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8779,6 +8854,8 @@ sources:
   # IFS-families sweep. current_vintage() CALLED live 2026-08-05: EER -> EER:6.0.0.
   # live:false + heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8812,6 +8889,8 @@ sources:
   # LS -> LS:9.0.0. live:false + heavy matrix, sized at the proof run, grain by the
   # #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8847,6 +8926,8 @@ sources:
   # PI -> PI:2.0.0. live:false + heavy matrix, sized at the proof run, grain by the
   # #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8881,6 +8962,8 @@ sources:
   # live 2026-08-05: PI_WCA -> PI_WCA:1.0.0. live:false + heavy matrix, sized at the
   # proof run, grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8906,6 +8989,8 @@ sources:
   # QGFS_*_VINTAGE snapshots. live:false + heavy matrix, sized at the proof run,
   # grain by the #45 arithmetic.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8948,6 +9033,8 @@ sources:
   # when the proof run measures the series count. current_vintage() CALLED live 2026-08-05:
   # PIP -> PIP:5.0.0.
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8968,7 +9055,9 @@ sources:
 - source_id: imf_irfcl_direct
   # ADDED 2026-08-04 alongside imf_bop_direct. `imf_irfcl` holds 54,126 relay-era series with no
   # fetcher and has never auto-updated. EXACT dataflow id read from IMF's own catalogue.
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8989,7 +9078,9 @@ sources:
 - source_id: imf_cpi_direct
   # ADDED 2026-08-04. `imf_cpi` holds 28,420 relay-era series with no fetcher. NOT to be confused
   # with dataflow CPIS (Coordinated Portfolio Investment Survey), which is our separate imf_cpis.
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -9008,7 +9099,9 @@ sources:
       calling the module's own current_vintage(): CPI -> CPI:5.0.0.
     name: Consumer Price Index (CPI)
 - source_id: imf_fsic_direct
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -9027,7 +9120,9 @@ sources:
       FSIC -> FSIC:13.0.1.
     name: Financial Soundness Indicators — Core and Additional Indicators
 - source_id: imf_fsibsis_direct
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -9046,7 +9141,9 @@ sources:
       FSIBSIS -> FSIBSIS:18.0.0.
     name: Financial Soundness Indicators — Balance Sheet, Income Statement
 - source_id: imf_fsicdm_direct
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -9067,6 +9164,8 @@ sources:
 - source_id: imf_gfssoo_direct
   desktop_pass: small
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   # ROUTED TO updater-heavy 2026-08-01. Measured first-hand at api.imf.org:
   #   GFS_SOO 667,386 series (482 s to return ONE observation each)
   #   GFS_COFOG 374,401   GFS_BS 297,673   GFS_SFCP 162,241
@@ -9137,6 +9236,8 @@ sources:
 - source_id: imf_gfscofog_direct
   desktop_pass: small
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   # ROUTED TO updater-heavy 2026-08-01. Measured first-hand at api.imf.org:
   #   GFS_SOO 667,386 series (482 s to return ONE observation each)
   #   GFS_COFOG 374,401   GFS_BS 297,673   GFS_SFCP 162,241
@@ -9208,7 +9309,9 @@ sources:
   # live: true 2026-08-01. 45,019 series, catalogued with decoded titles and CSVs derived, but
   # never scheduled. Gate PROVEN both directions: current_vintage returns the flow's own SDMX
   # version (GFS_SSUC:10.0.0), a matching stored vintage skips and a stale one re-fetches.
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true and the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   # ROUTED TO updater-heavy 2026-08-01. Measured first-hand at api.imf.org:
   #   GFS_SOO 667,386 series (482 s to return ONE observation each)
   #   GFS_COFOG 374,401   GFS_BS 297,673   GFS_SFCP 162,241
@@ -9273,6 +9376,8 @@ sources:
 - source_id: imf_gfsbs_direct
   desktop_pass: small
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   # ROUTED TO updater-heavy 2026-08-01. Measured first-hand at api.imf.org:
   #   GFS_SOO 667,386 series (482 s to return ONE observation each)
   #   GFS_COFOG 374,401   GFS_BS 297,673   GFS_SFCP 162,241
@@ -9343,6 +9448,8 @@ sources:
 - source_id: imf_gfssfcp_direct
   desktop_pass: small
   live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   # ROUTED TO updater-heavy 2026-08-01. Measured first-hand at api.imf.org:
   #   GFS_SOO 667,386 series (482 s to return ONE observation each)
   #   GFS_COFOG 374,401   GFS_BS 297,673   GFS_SFCP 162,241
@@ -9413,7 +9520,9 @@ sources:
 - source_id: imf_gfssoef_direct
   # live: true 2026-08-01. 2,614 series, same family and same proof: current_vintage returns
   # GFS_SOEF:11.0.0, skip on match, re-fetch when stale.
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true and the updater-heavy matrix.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   # ROUTED TO updater-heavy 2026-08-01. Measured first-hand at api.imf.org:
   #   GFS_SOO 667,386 series (482 s to return ONE observation each)
   #   GFS_COFOG 374,401   GFS_BS 297,673   GFS_SFCP 162,241
@@ -9476,7 +9585,9 @@ sources:
       GFS_SOEF -> GFS_SOEF:11.0.0. NEW COVERAGE: no legacy source corresponds to this flow (12,720 series).
     name: Government Finance Statistics — Statement of Other Economic Flows
 - source_id: imf_whdreo_direct
-  live: true
+  live: false
+  # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
+  paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed

@@ -415,6 +415,16 @@ def giant_skip_held(entry: dict) -> bool:
     return (entry or {}).get("desktop_lane") == "skip"
 
 
+def paused_reason(entry: dict) -> str | None:
+    """The registry `paused:` reason of a source that no scheduled run picks up, else None. One rule for the health
+    table and the digest. A source that is still `live` is NOT held here, whatever `paused` says: registry.validate
+    refuses that pair, and a gate must not go quiet on it."""
+    pz = (entry or {}).get("paused")
+    if isinstance(pz, str) and pz.strip() and not bool(entry.get("live", False)):
+        return pz.strip()
+    return None
+
+
 def _resolver_prefix_grain() -> set | None:
     """Sources the client resolver serves by a key PREFIX (`econdl._resolve._FLOW_GRAIN` and
     `_DOT_TABLE_GRAIN`): one catalogue id serves every store key under it. Imported, never retyped
@@ -1715,6 +1725,16 @@ def assess(store=None) -> dict:
             else:
                 attention = list(attention) + [backlog["text"]]
 
+        # PAUSED ON PURPOSE (2026-12-24): nothing runs this source, so its ages can only grow; RED-SLA for months
+        # would say "broken" about a decision. Its own verdict, never OK and never red, with the reason FIRST and the
+        # verdict it would have had second, so neither the pause nor an older problem is hidden. LAST of the holds.
+        _pause = paused_reason(e)
+        if _pause:
+            attention = [f"paused on purpose (registry paused): {_pause}"] + (
+                [f"without the pause this row reads {health}"] if health not in ("OK", "ROTATING") else []
+            ) + list(attention)
+            health = "PAUSED"
+
         rows.append({
             "source": sid, "strategy": e.get("strategy"), "cadence": cadence,
             # rollout perimeter flag (registry `live: true`) — the --fail-past-2x-sla
@@ -1783,7 +1803,7 @@ def assess(store=None) -> dict:
         })
 
     order = {"RED-SLA": 0, "RED-DATA": 1, "RED-UNRUN": 2, "ATTENTION": 3, "PENDING": 4,
-             "ROTATING": 5, "OK": 6}
+             "PAUSED": 5, "ROTATING": 6, "OK": 7}
     rows.sort(key=lambda r: (order.get(r["health"], 9), r["source"]))
     summary = {}
     for r in rows:

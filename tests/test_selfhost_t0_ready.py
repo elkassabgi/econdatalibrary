@@ -947,13 +947,13 @@ def test_the_schedule_check_asks_what_the_launcher_asks():
 
 
 def test_on_the_real_registry_every_source_has_one_pass_a_lane_or_a_written_exception(tmp_path):
-    """B39: 245 small, 18 big, the lane, and the 4 exceptions of configs/desktop_passes.json. The control takes one away."""
+    """B39: 199 small, 14 big, the lane, and the 4 exceptions of configs/desktop_passes.json. The control takes one away."""
     kw = _schedule_tree(tmp_path)
     kw["guard_copy"] = str(tmp_path / "with_lane.ps1")
     real = open(os.path.join(ROOT, "tools", "machine", "RELAUNCH_GUARD.ps1.post-t0-copy"), encoding="utf-8-sig").read()
     (tmp_path / "with_lane.ps1").write_text(real + "\n" + _GATE_GUARD, encoding="utf-8")
     passes = T._launcher_sources(ROOT)
-    assert [len(p) for p in passes] == [245, 18]
+    assert [len(p) for p in passes] == [199, 14]
     ok, why = T.post_t0_schedule(passes=passes, heavy=T._heavy_matrix(ROOT), **kw)
     assert ok, why
     ok, why = T.post_t0_schedule(passes=[passes[0], passes[1][1:]], heavy=T._heavy_matrix(ROOT), **kw)

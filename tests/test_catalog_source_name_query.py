@@ -149,12 +149,24 @@ def test_the_ftsok_gate_judges_the_sql_not_the_sliced_page():
         /v1/catalog?source=bls&q=employment&offset=99   -> total=4
 
     A crawler paging a search that WORKED triggered it on every query. The gate now reads the
-    SQL's own answer: `merged.length` globally, the COUNT scoped.
+    SQL's own answer, never the page.
+
+    RE-READ 2026-12-23: the `ftsOk` flag and `merged.length > 0` are gone. The global branch
+    now always asks for the COUNT, and tries its next step only when that count is zero. An
+    empty page of a search that has matches therefore keeps its engine and its total. What the
+    service answers is tested in api/worker/test/catalogSearchBounded.test.ts ("a complete
+    search answers an empty page with its total"); this test holds the form of the gate.
     """
     s = _src()
-    assert "merged.length > 0" in s, (
-        "the global ftsOk gate no longer judges the FTS result set; a zero-length PAGE of a "
-        "successful search would fall through to the LIKE scan again")
+    i = s.index("const runFts = async")
+    branch = s[i:s.index("} else if (src) {", i)]
+    assert "total = Math.min(cp?.n ?? 0, ceil) + Math.min(cs?.n ?? 0, ceil);" in branch, (
+        "the total of a global search no longer comes from the COUNT statements")
+    assert branch.count("if (total === 0) {") == 2, (
+        "each later step of a global search must be gated on the COUNT being zero")
+    assert not re.search(r"if \([^)\n]*(?:results|merged)\.length", branch), (
+        "a step of a global search is gated on the page again; a zero-length PAGE of a "
+        "successful search would change the engine and the total")
     # The CODE form, not the words. Three comments in catalog.ts still quote the old gate in
     # order to explain why it changed, and asserting on the bare string matched those - the
     # same grep-versus-code confusion R673 records, made while writing the test that records it.

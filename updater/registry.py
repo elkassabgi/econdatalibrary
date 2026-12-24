@@ -224,16 +224,16 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             # `paused: "<reason>"` marks a source taken OFF the run on purpose (it was wired and has run): the
             # site says "paused - <reason>" instead of "live" or "not yet wired" (catalog/gen_site.py
             # refresh_rows). The reason is shown to users, so it must be a sentence, and NO run may still pick a
-            # paused source up (AR-345 finding 5): not the cloud daily (live), not the workstation update pass
-            # (run_location: local, tools/_list_local_sources.py), not the heavy matrix, not sec-edgar-daily.
+            # paused source up (AR-345 finding 5): not the cloud daily (live), not the heavy matrix, not
+            # sec-edgar-daily; and the workstation update pass leaves paused sources out of its list
+            # (tools/_list_local_sources.py; tests/test_imf_pause.py runs it). So `run_location: local` may stay
+            # beside `paused`: it also says which machine holds the store, and the mirror tools and the T0
+            # catalogue reconcile must keep reading that while the source is paused (2026-12-24, imf_imts_direct).
             pz = e.get("paused")
             if not isinstance(pz, str) or not pz.strip():
                 problems.append(f"{sid}: paused must be a non-empty reason string, got {pz!r}")
             if e.get("live"):
                 problems.append(f"{sid}: paused and live: true together - a paused source is live: false")
-            if e.get("run_location") == "local":
-                problems.append(f"{sid}: paused and run_location: local together - the workstation update pass "
-                                f"still runs it")
             for wf, run in _paused_run_members(workflows_root).items():
                 if sid in run:
                     problems.append(f"{sid}: paused, but {wf} still runs it")
@@ -280,7 +280,7 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             problems.append(f"{sid}: desktop_pass must be one of {sorted(pass_plan.CLASSES)}, got {e.get('desktop_pass')!r}")
         elif e.get("desktop_pass") == "big" and pass_plan.is_daily(e):
             problems.append(f"{sid}: desktop_pass: big on a daily source - the big pass gives no turn each day")
-        elif "desktop_pass" in e and pass_plan.class_of(e) is None:
+        elif "desktop_pass" in e and "paused" not in e and pass_plan.class_of(e) is None:
             problems.append(f"{sid}: desktop_pass on a source that no pass takes (served_by: lane, or desktop_lane: skip)")
         if "desktop_lane" in e:
             # A MITIGATION for windowless UNCTAD giants that held the desktop pass to its hard stop (review AR-467):

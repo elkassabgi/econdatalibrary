@@ -178,7 +178,10 @@ def test_a_source_that_is_stopped_three_times_is_named_daily_or_not():
 def test_every_entry_of_the_registry_is_in_one_pass_or_has_a_reason():
     entries = registry.load()["sources"]
     small, big, second = (set(P.ids_of(entries, n)) for n in ("small", "big", "second"))
-    assert (len(small), len(big), len(second)) == (245, 18, 13) and not small & big and second <= small
+    assert (len(small), len(big), len(second)) == (199, 14, 13) and not small & big and second <= small
+    paused = {e["source_id"] for e in entries if "paused" in e}
+    assert any("desktop_pass" in e for e in entries if "paused" in e) and "imf_imts_direct" in paused, "controls: a key, and a local store"
+    assert not paused & set(P.ids_of(entries, "any")) and not paused & (small | big), "a paused source is in no pass"
     exceptions = P.exceptions(S)
     assert set(exceptions) == {"unctad_tradefoodprocbycat", "unctad_tradefoodcatbyproc", "unctad_biotrademerch", "usda"}
     assert all(exceptions.values()), "each with a reason, who and a date"
@@ -212,7 +215,7 @@ def test_the_lister_without_an_argument_is_the_one_from_before_t0():
         assert r.returncode == 0, r.stderr
         return r.stdout.strip().split(",")
     entries = registry.load()["sources"]
-    assert ask() == sorted(e["source_id"] for e in entries if e.get("run_location") == "local")
+    assert ask() == sorted(e["source_id"] for e in entries if e.get("run_location") == "local" and "paused" not in e)
     assert ask("--pass", "big") == P.ids_of(entries, "big")
 
 

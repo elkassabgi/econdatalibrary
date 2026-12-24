@@ -1,6 +1,9 @@
-"""Print the comma-separated source_ids routed to the workstation (run_location: local), or, with
---pass small | second | big, those of that pass after T0 (updater/pass_plan.py). --pass any = every
+"""Print the comma-separated source_ids routed to the workstation (run_location: local), without the paused ones, or,
+with --pass small | second | big, those of that pass after T0 (updater/pass_plan.py). --pass any = every
 source that a manual run after T0 may name. An empty pass is an error: it would look like nothing to do.
+
+A `paused:` entry keeps its run_location, because that also says which machine holds the store (tools/mirror_sync.py,
+tools/selfhost/reconcile_catalogue.py), but no scheduled pass may run it.
 
 A separate file rather than a here-string inside run_local_heavy.ps1: Windows PowerShell 5.1
 reads a BOM-less .ps1 as ANSI, and embedding another language in a here-string is one more
@@ -35,5 +38,5 @@ if name:
         print(f"the {name} pass has no source: the registry cannot be right", file=sys.stderr)
         sys.exit(1)
 else:
-    ids = sorted({e["source_id"] for e in entries if e.get("run_location") == "local"})
+    ids = sorted({e["source_id"] for e in entries if e.get("run_location") == "local" and "paused" not in e})
 print(",".join(ids))

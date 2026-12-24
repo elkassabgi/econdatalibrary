@@ -122,13 +122,16 @@ export function withheldPresentCountSql(ids: readonly string[]): string {
 
 /** FTS5 search. Identical to core/catalog.py + _catalog.py::search (primary path).
  *  `?` is the MATCH query, `?` is the limit. A function since 2026-10-17: the withheld ids (ALL sources, it is
- *  a global search) are excluded in the SQL, so a page and its total agree. */
+ *  a global search) are excluded in the SQL, so a page and its total agree.
+ *
+ *  The inner LIMIT bounds the rows read; a LIMIT outside the join would not count the matches that the exclusions
+ *  drop. Binds: match, matches to walk, limit, offset. CROSS JOIN keeps the walk on the outside. */
 export function searchFtsSql(withheld: readonly string[] = []): string {
   return `
 SELECT s.series_id, s.source_id, s.title, s.frequency, s.unit, s.geography,
        s.license_id, s.start_date, s.end_date, s.metadata
-FROM series_fts f JOIN series s ON s.series_id = f.series_id
-WHERE series_fts MATCH ? ${EXCL_ALIASED}${withheldExcl(withheld, "s.series_id")} LIMIT ? OFFSET ?`;
+FROM (SELECT series_id FROM series_fts WHERE series_fts MATCH ? LIMIT ?) f CROSS JOIN series s ON s.series_id = f.series_id
+WHERE 1 ${EXCL_ALIASED}${withheldExcl(withheld, "s.series_id")} LIMIT ? OFFSET ?`;
 }
 
 /* THERE IS NO GLOBAL (UNSCOPED) LIKE SEARCH ANY MORE (2026-11-09).
@@ -141,8 +144,7 @@ WHERE series_fts MATCH ? ${EXCL_ALIASED}${withheldExcl(withheld, "s.series_id")}
  * below, a bare native code takes searchBareCodeSql (PK equality), a malformed MATCH is retried as quoted
  * terms, and a partial last word as a capped FTS prefix query. This supersedes the decision (ledger R675) to
  * keep the served fallback identical to the local client's: the local LIKE stays, the served one cannot be
- * bounded. The SOURCE-scoped LIKE pair further down stays: `source_id = ?` rides `idx_series_source`, so it
- * reads one source's rows, not the table. */
+ * bounded. A search inside one source has its own statements further down (src/scopedSearch.ts). */
 
 /** A bare native code (`CUUR0000SA0`, `NY.GDP.MKTP.CD`) as an exact id in any source. The one bind is a JSON array
  *  of candidate full ids (`<source>:<code>` for each served source the database holds, as typed and upper-cased):
@@ -156,13 +158,14 @@ FROM series WHERE series_id IN (SELECT value FROM json_each(?)) ${EXCL_BARE}${wi
 ORDER BY series_id`;
 }
 
-/** A CAPPED FTS count, for the prefix retry only: the inner LIMIT stops the join after `cap` matches, so a short
+/** A CAPPED FTS count, for every global search: the inner LIMIT stops the join after `cap` matches, so a short
  *  prefix that matches millions of titles reads at most `cap` of them. Binds: match, cap. The handler marks the
- *  total as a lower bound when the cap is reached. The primary FTS count (searchFtsCountSql) is unchanged. */
+ *  total as a lower bound when the cap is reached. The primary FTS search uses it too since 2026-12-23. */
 export function searchFtsCountCappedSql(withheld: readonly string[] = []): string {
   return `
-SELECT COUNT(*) AS n FROM (SELECT 1 FROM series_fts f JOIN series s ON s.series_id = f.series_id
-WHERE series_fts MATCH ? ${EXCL_ALIASED}${withheldExcl(withheld, "s.series_id")} LIMIT ?)`;
+WITH f AS MATERIALIZED (SELECT series_id FROM series_fts WHERE series_fts MATCH ? LIMIT ?)
+SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM f) AS walked FROM f CROSS JOIN series s ON s.series_id = f.series_id
+WHERE 1 ${EXCL_ALIASED}${withheldExcl(withheld, "s.series_id")}`;
 }
 
 /** An id-shaped q (`<source>:<native prefix>`), as a PK-range seek inside that source. Binds: lo, hi, limit,
@@ -183,13 +186,6 @@ ORDER BY series_id LIMIT ? OFFSET ?`;
 export function searchIdPrefixCountSql(source: string, withheld: readonly string[] = []): string {
   return `
 SELECT COUNT(*) AS n FROM (SELECT 1 FROM series WHERE series_id >= ? AND series_id < ?${carveoutExcl(source)}${withheldExcl(withheld)} LIMIT ?)`;
-}
-
-/** Total count for an FTS search. */
-export function searchFtsCountSql(withheld: readonly string[] = []): string {
-  return `
-SELECT COUNT(*) AS n FROM series_fts f JOIN series s ON s.series_id = f.series_id
-WHERE series_fts MATCH ? ${EXCL_ALIASED}${withheldExcl(withheld, "s.series_id")}`;
 }
 
 /** Carve-out exclusion for ONE source, or "" when that source has none.
@@ -231,36 +227,67 @@ export function carveoutExcl(source: string, col: string = "series_id"): string 
  *  A function, not a constant, because the carve-out exclusion is per source. Without it
  *  `?q=unemployment&source=worldbank` answered `total=235` with an EMPTY results array on
  *  EVERY page — the JS gate in catalog.ts filtered each page after LIMIT, and for this query
- *  every matching row is carved. Verified live 2026-08-30 before the fix. */
+ *  every matching row is carved. Verified live 2026-08-30 before the fix.
+ *
+ *  Walks the first `?4` matches of all sources (the index cannot be entered by source) and keeps this source's.
+ *  Binds: ?1 match, ?2 lo, ?3 hi, ?4 matches to walk. The first row is no series: series_id NULL and `walked`, which
+ *  tells the caller whether the walk ended by itself. */
 export function searchFtsSourceSql(source: string, withheld: readonly string[] = []): string {
   return `
-SELECT s.series_id, s.source_id, s.title, s.frequency, s.unit, s.geography,
-       s.license_id, s.start_date, s.end_date, s.metadata
-FROM series_fts f JOIN series s ON s.series_id = f.series_id
-WHERE series_fts MATCH ? AND s.source_id = ?${carveoutExcl(source, "s.series_id")}${withheldExcl(withheld, "s.series_id")}
-LIMIT ? OFFSET ?`;
+WITH f AS MATERIALIZED (SELECT series_id FROM series_fts WHERE series_fts MATCH ?1 LIMIT ?4)
+SELECT NULL AS series_id, COUNT(*) AS walked FROM f
+UNION ALL
+SELECT s.series_id, 0 FROM f CROSS JOIN series s ON s.series_id = f.series_id
+WHERE f.series_id >= ?2 AND f.series_id < ?3${carveoutExcl(source, "f.series_id")}${withheldExcl(withheld, "f.series_id")}`;
 }
 
-export function searchFtsSourceCountSql(source: string, withheld: readonly string[] = []): string {
+/** The same walk, but only over the index rows ?5..?6: where this source's rows sit (FTS_LAYOUT). FTS5 enters its
+ *  lists at a rowid, so the matches before the range are not read. The CASTs are needed: D1 binds a JavaScript
+ *  number as a REAL, and FTS5 ignores a rowid limit that is not an INTEGER and reads every match from the first. */
+export function searchFtsSourceRangeSql(source: string, withheld: readonly string[] = []): string {
+  return searchFtsSourceSql(source, withheld)
+    .replace("MATCH ?1 LIMIT ?4", "MATCH ?1 AND rowid BETWEEN CAST(?5 AS INTEGER) AND CAST(?6 AS INTEGER) LIMIT ?4");
+}
+
+/** Which source sits where in the full-text index: the id at LAYOUT_PROBES evenly spaced index rows (a seek each).
+ *  The catalogue is written source by source, so a source's rows lie in one or a few runs. A hint for where to look,
+ *  never a proof that nothing lies elsewhere. The ids are used inside the worker only. */
+export const LAYOUT_PROBES = 1_000;
+export const FTS_LAYOUT = `
+WITH RECURSIVE m(top) AS (SELECT id FROM series_fts_content ORDER BY id DESC LIMIT 1),
+p(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM p WHERE k + 1 < ${LAYOUT_PROBES})
+SELECT 1 + k * top / ${LAYOUT_PROBES} AS at, top,
+       (SELECT c0 FROM series_fts_content WHERE id >= 1 + k * top / ${LAYOUT_PROBES} ORDER BY id LIMIT 1) AS id
+FROM p, m`;
+
+/** What a search inside a SMALL source matches on (src/scopedSearch.ts): the source's own rows by PK range.
+ *  Binds: lo, hi, limit. No metadata: it is large and the page needs it for its own rows only. */
+export function searchSmallSourceSql(source: string, withheld: readonly string[] = []): string {
   return `
-SELECT COUNT(*) AS n FROM series_fts f JOIN series s ON s.series_id = f.series_id
-WHERE series_fts MATCH ? AND s.source_id = ?${carveoutExcl(source, "s.series_id")}${withheldExcl(withheld, "s.series_id")}`;
+SELECT series_id, title, geography
+FROM series WHERE series_id >= ? AND series_id < ?${carveoutExcl(source)}${withheldExcl(withheld)}
+ORDER BY series_id LIMIT ?`;
 }
 
-/** LIKE fallback constrained to ONE source. Binds: like, like, source, limit, offset. */
-export function searchLikeSourceSql(source: string, withheld: readonly string[] = []): string {
+/** Parts of words in a source above SOURCE_WALK_CAP and up to PARTS_SOURCE_MAX rows (scopedSearch.ts), the last thing a
+ *  search tries: the source's own key range, one slice of ?3 rows for each statement, so that other requests get their
+ *  turn between two slices. Binds: ?1 the last id read before (or lo), ?2 hi, ?3 rows, then `parts` LIKE patterns.
+ *  One row comes back: `last`, `walked`, and `ids`, a JSON array of the matches in id order. */
+export function searchPartsSourceSql(source: string, withheld: readonly string[] = [], parts = 1): string {
+  const has = (n: number) => `(title LIKE ?${n} OR geography LIKE ?${n} OR series_id LIKE ?${n})`;
+  return `
+SELECT MAX(series_id) AS last, COUNT(*) AS walked,
+       json_group_array(series_id) FILTER (WHERE ${Array.from({ length: parts }, (_, i) => has(i + 4)).join(" AND ")}) AS ids
+FROM (SELECT series_id, title, geography FROM series
+  WHERE series_id > ?1 AND series_id < ?2${carveoutExcl(source)}${withheldExcl(withheld)} ORDER BY series_id LIMIT ?3)`;
+}
+
+/** The page's rows, by id: PK seeks. Bind: a JSON array of ids. The caller restores the match order. */
+export function searchRowsByIdsSql(source: string, withheld: readonly string[] = []): string {
   return `
 SELECT series_id, source_id, title, frequency, unit, geography,
        license_id, start_date, end_date, metadata
-FROM series
-WHERE (title LIKE ? OR series_id LIKE ?) AND source_id = ?${carveoutExcl(source)}${withheldExcl(withheld)}
-LIMIT ? OFFSET ?`;
-}
-
-export function searchLikeSourceCountSql(source: string, withheld: readonly string[] = []): string {
-  return `
-SELECT COUNT(*) AS n FROM series
-WHERE (title LIKE ? OR series_id LIKE ?) AND source_id = ?${carveoutExcl(source)}${withheldExcl(withheld)}`;
+FROM series WHERE series_id IN (SELECT value FROM json_each(?))${carveoutExcl(source)}${withheldExcl(withheld)}`;
 }
 
 /** Browse one source (q absent) — PK-range form, COST-CRITICAL (2026-08-15).
@@ -338,6 +365,16 @@ SELECT series_id, source_id, title, frequency, unit, geography,
        license_id, start_date, end_date, metadata
 FROM series ${where} ORDER BY series_id LIMIT ? OFFSET ?`;
 }
+
+/** The keys of browseAllSql only, for a page where the two databases meet. Bind: limit. */
+export function browseAllIdsSql(withheld: readonly string[] = []): string {
+  const w = withheldExcl(withheld);
+  return `
+SELECT series_id FROM series ${EXCL_BARE_WHERE || "WHERE 1=1"}${w} AND series_id > '' ORDER BY series_id LIMIT ?`;
+}
+
+/** The first key of a database: one seek. */
+export const FIRST_ID = `SELECT MIN(series_id) AS id FROM series`;
 
 /** The carve-out sources a user can reach at all. Their source_counts row counts carved series too, so the
  *  browse-all total leaves them out of the SUM and counts each one with browseSourceVisibleCountSql. */

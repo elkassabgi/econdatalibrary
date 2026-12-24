@@ -20,7 +20,7 @@ import { test } from "node:test";
 
 register(new URL("./tsResolveHooks.mjs", import.meta.url));
 const {
-  handleCatalog, ftsTermsQuery, ftsPrefixQuery, idPrefixQuery, bareCodeIds, ID_PREFIX_COUNT_CAP, PREFIX_COUNT_CAP,
+  handleCatalog, ftsTermsQuery, ftsPrefixQuery, idPrefixQuery, bareCodeIds, ID_PREFIX_COUNT_CAP, PREFIX_COUNT_CAP, FTS_COUNT_CAP,
 } = await import("../src/catalog.ts");
 const { NON_REDISTRIBUTABLE } = await import("../src/denylist.ts");
 
@@ -55,6 +55,7 @@ function ftsThrowsOnSyntax(expr: string) {
 /** Default catalogue: every statement finds nothing. */
 const EMPTY: Answer = (sql, binds) => {
   if (sql.includes("MATCH")) ftsThrowsOnSyntax(String(binds[0]));
+  if (sql.includes("AS walked FROM f\nUNION ALL")) return [{ series_id: null, walked: 0 }];
   return sql.includes("COUNT(") ? { n: 0 } : [];
 };
 
@@ -110,9 +111,9 @@ test("a zero-match global q (a partial word) issues only bounded statements and 
   assert.equal(r.body.total, 0);
   assert.deepEqual(r.body.results, []);
   assertBounded(r.calls, "q=emplo");
-  // FTS page x2, bare-code PK seeks x2 (bea,bls on the primary; noaa on the shard), prefix FTS page x2
-  assert.equal(r.calls.length, 6, r.calls.map((c) => c.sql).join("\n---\n"));
-  assert.deepEqual(r.calls.filter(isFts).map((c) => c.binds[0]), ["emplo", "emplo", '"emplo"*', '"emplo"*']);
+  // FTS page and count x2, bare-code PK seeks x2 (bea,bls on the primary; noaa on the shard), prefix page and count x2
+  assert.equal(r.calls.length, 10, r.calls.map((c) => c.sql).join("\n---\n"));
+  assert.deepEqual(r.calls.filter((c) => isFts(c) && isPage(c)).map((c) => c.binds[0]), ["emplo", "emplo", '"emplo"*', '"emplo"*']);
   assert.equal(r.body.total_is_lower_bound, undefined, "the field appears only when a cap was reached");
 });
 
@@ -141,6 +142,7 @@ test("a malformed MATCH (covid-19, GDP (nominal) is retried as quoted terms on t
   assert.deepEqual(exprs, ["GDP (nominal", "GDP (nominal", '"GDP" "nominal"', '"GDP" "nominal"']);
   assert.deepEqual(r.body.results.map((x: Row) => x.series_id), ["bea:GDP", "bea:GDP"]);
   assert.equal(r.body.total, 2, "the two databases' FTS counts, summed");
+  assert.ok(r.calls.filter((c) => isFts(c) && !isPage(c)).every((c) => c.binds[1] === FTS_COUNT_CAP + 1), "capped");
   const c19 = await ask("q=covid-19");
   assertBounded(c19.calls, "q=covid-19");
   assert.ok(c19.calls.some((c) => c.binds[0] === '"covid" "19"'));
@@ -186,16 +188,17 @@ test("the prefix retry's count is capped, and a capped total is marked as a lowe
   const answer: Answer = (sql, binds) => {
     if (sql.includes("MATCH")) {
       if (binds[0] !== '"emplo"*') return sql.includes("COUNT(") ? { n: 0 } : [];
-      return sql.includes("COUNT(") ? { n: Number(binds[1]) } : many;   // the database saturates the cap
+      return sql.includes("COUNT(") ? { n: Number(binds[1]), walked: Number(binds[1]) } : many;   // the database saturates the cap
     }
     return sql.includes("COUNT(") ? { n: 0 } : [];
   };
   const r = await ask("q=emplo", answer);
   assertBounded(r.calls, "q=emplo (prefix)");
-  const counts = r.calls.filter((c) => isFts(c) && !isPage(c));
+  const counts = r.calls.filter((c) => isFts(c) && !isPage(c) && c.binds[0] === '"emplo"*');
   assert.equal(counts.length, 2);
   for (const c of counts) {
-    assert.match(c.sql.replace(/\s+/g, " "), /SELECT COUNT\(\*\) AS n FROM \(SELECT 1 FROM series_fts .* LIMIT \?\)$/);
+    assert.match(c.sql.replace(/\s+/g, " "), /AS MATERIALIZED \(SELECT series_id FROM series_fts WHERE series_fts MATCH \? LIMIT \?\)/);
+    //\(\*\) AS n FROM \(SELECT 1 FROM series_fts .* LIMIT \?\)$/);
     assert.equal(c.binds[1], PREFIX_COUNT_CAP + 1);
   }
   assert.equal(r.body.total, 2 * PREFIX_COUNT_CAP);
@@ -243,12 +246,36 @@ test("id-prefix total is capped yet never below the page it returned", async () 
   assert.equal(r.body.total_is_lower_bound, true);
 });
 
-test("CONTROL: the scoped (source=) zero-match search still takes its LIKE fallback", async () => {
-  const r = await ask("source=bls&q=onfarm");
-  const likes = r.calls.filter((c) => /LIKE \?/.test(c.sql));
-  assert.equal(likes.length, 2, "the recorder sees the scoped LIKE page and its count");
-  assert.ok(likes.every((c) => /source_id = \?/.test(c.sql)));
-  assertBounded(r.calls, "source=bls&q=onfarm");
+test("every index statement carries its cost bound INSIDE, and none of a search is a LIKE", async () => {
+  for (const qs of ["q=alpha", "q=alpha&offset=400&limit=500", "q=emplo", "source=bls&q=alpha", "source=bls&q=alpha%20OR%20beta", "source=bls&q=lpha"]) {
+    const r = await ask(qs);
+    assertBounded(r.calls, qs);
+    for (const c of r.calls) {
+      assert.ok(!/LIKE \?/.test(c.sql), qs);
+      if (c.sql.includes("MATCH")) assert.match(c.sql, /\(SELECT series_id FROM series_fts WHERE series_fts MATCH \?1?( AND rowid BETWEEN [^)]*\)[^)]*\))? LIMIT \?4?\)/, qs);
+    }
+  }
+});
+
+test("cut short with nothing visible, or paged past what was read: a 400 with the reason, never an empty 200", async () => {
+  const cut = (n: number): Answer => (sql) => sql.includes("COUNT(") ? { n, walked: FTS_COUNT_CAP + 1 } : [];
+  const none = await ask("q=alpha", cut(0));
+  assert.deepEqual([none.status, none.body.error], [400, "search_too_broad"]);
+  const past = await ask("q=alpha&offset=90000", cut(FTS_COUNT_CAP));
+  assert.deepEqual([past.status, past.body.error], [400, "offset_too_deep"]);
+  const whole = await ask("q=alpha&offset=90000", (sql) => sql.includes("COUNT(") ? { n: 7, walked: 7 } : []);
+  assert.deepEqual([whole.status, whole.body.total], [200, 14], "control: a complete search answers an empty page with its total");
+});
+
+test("a search that no LIMIT can bound is refused before any statement", async () => {
+  for (const [q, error] of [["ab*", "prefix_too_short"], ["ab *", "prefix_too_short"], ["\"alpha be\"*", "prefix_too_short"],
+    ["alpha ".repeat(40), "query_too_long"], ["abc* OR abd* OR abe*", "query_too_long"]]) {
+    for (const src of ["", "&source=bls"]) {
+      const r = await ask("q=" + encodeURIComponent(q) + src);
+      assert.deepEqual([r.status, r.body.error, r.calls.length], [400, error, 0], q);
+    }
+  }
+  assert.equal((await ask("q=alpha*")).status, 200);
 });
 
 test("ftsTermsQuery, ftsPrefixQuery, idPrefixQuery, bareCodeIds", () => {
