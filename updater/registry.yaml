@@ -168,20 +168,18 @@ sources:
   scripts:
   - jobs/ingest_bcb.py
   strategy: extend_by_date
-  strategy_reason: BCB SGS API natively accepts dataInicial/dataFinal (already used for the daily-406 fallback), so compute
-    max(obs_date) per series and fetch only newer rows - far better than the current skip-sid resume that never extends existing
-    series.
+  strategy_reason: every pass reads every series whole (73 in one request each, 9 daily ones in windows of 9 years, about 150
+    requests), because the bank also changes old values. Until 2026-12-24 only the last stored day was asked again, and
+    2,057 of 104,118 stored values were out of date.
   cadence: monthly
   refresh_cost: fast
   out_dir: bcb
   review: true
   adapter:
-    vintage_signal: 'Date-tail / always-fetch recent: per series read existing bcb.parquet max(obs_date), request dataInicial=max_date+1..today.
-      No upstream vintage feed; freshness is the date tail itself.'
-    since_param: dataInicial=<max_obs_date+1>&dataFinal=<today> on https://api.bcb.gov.br/dados/serie/bcdados.sgs.{sid}/dados?formato=json
-    out_paths_note: 'Single file: data/clean_full/bcb/bcb.parquet (~300 curated series). MUST add (series_key,obs_date) dedup
-      before append - current code appends with no dedup, so wiring deltas onto an existing series will duplicate unless dedup
-      is added (today only the skip-sid path avoids dupes).'
+    vintage_signal: none (the bank gives no edition date); every pass reads all series
+    since_param: none; https://api.bcb.gov.br/dados/serie/bcdata.sgs.{sid}/dados?formato=json, with dataInicial and dataFinal
+      (DD/MM/YYYY) only for a daily series
+    out_paths_note: 'Single file: data/clean_full/bcb/bcb.parquet, 82 series of the list in the fetcher; one write in a pass.'
     rate_note: No API key. Daily series reject full-history (HTTP 406) -> chunk into 9-year windows; 429 -> 60s sleep; 0.3s
       RATE between series.
     key_env: none
