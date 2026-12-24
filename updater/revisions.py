@@ -14,24 +14,32 @@ values that the new data gave again; a source that reads only its last months ag
 so that share counts only when the median change is MEDIAN_LARGE or more. A factor that most changed values share is always
 said. Fewer than CHANGED_MIN changed values give no line.
 
+THE FIRST WEEK. Nobody has measured how often a normal day gives a large line. From COUNT_FROM the counts are kept in
+state.db and the mail shows them with the word LOOK; the verdict of the mail does not change. From RED_FROM, 7 days later,
+the same line says RED and the mail is not "All systems normal". Set LINE_SHARE and RED_SHARE from the counts of that week
+(table value_changes) before RED_FROM; if this comes into use later than COUNT_FROM, move COUNT_FROM.
+
 NOT COUNTED, and the mail says so: a merge with mode="overwrite", a table without a numeric `value` column, a merge in
 another process, a writer that does not use updater/merge.py. A unit that is `ok` without one counted merge is such a unit.
-Not known at all: the ingest programs that run outside the updater.
+Not known at all: the ingest programs that run outside the updater. A unit that runs twice on one day over different parts
+of its source (a partial turn that continues) is shown with the run that changed more, not with the sum of both.
 """
 from __future__ import annotations
 
 import json
 import math
 from collections import Counter
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 LINE_SHARE, RED_SHARE = 0.05, 0.20
+COUNT_FROM = datetime(2026, 12, 28, tzinfo=timezone.utc)
+RED_FROM = COUNT_FROM + timedelta(days=7)
 MEDIAN_LARGE = 0.25
 CHANGED_MIN = 20
 ROUNDING = 1e-6                  # relative; a smaller change is another way to print the same number
 FACTOR_SHARE = 0.5               # of the changed values
 SHOWN_DAYS = 2                   # a mail can fail to go out once
-KEPT_DAYS = 14
+KEPT_DAYS = 21                   # the first week must still be there when the limits are set
 BINS = 20                        # for each factor 10 of the relative change: the median is right to about 6 %
 FACTOR_BINS = 1_000              # for each unit of ln(new / old): 0.1 %
 EXAMPLES = 3
@@ -215,8 +223,8 @@ def _pct(x) -> str:
     return "without limit (the old value was 0)" if math.isinf(x) else f"{x:,.0%}" if x >= 0.1 else f"{x * 100:.2g}%"
 
 
-def text(source, day, c, how) -> list:
-    out = [f"{'RED ' if how == 'red' else ''}{source}, {day}: {c.changed:,} old values changed: "
+def text(source, day, c, how, word="RED") -> list:
+    out = [f"{word + ' ' if how == 'red' else ''}{source}, {day}: {c.changed:,} old values changed: "
            f"{_pct(c.changed / c.stored)} of all {c.stored:,} in the files written, "
            f"{_pct(c.changed / c.compared)} of the {c.compared:,} that came again; "
            f"median change {_pct(c.median())}"
@@ -251,8 +259,9 @@ def by_source(rows) -> list:
 
 
 def mail_lines(db, now, live=None) -> tuple:
-    """(is a line red?, [lines]) for the daily mail, from an open state.db. live: only these sources. A state file that no
-    pass has opened since this table came says that nothing is counted yet."""
+    """(is the mail not normal?, [lines]) for the daily mail, from an open state.db. live: only these sources. Before
+    RED_FROM the first is always False. A state file that no pass has opened since this table came says that nothing is
+    counted yet."""
     import sqlite3                                                       # noqa: PLC0415
     since = (now - timedelta(days=SHOWN_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
     try:
@@ -265,18 +274,21 @@ def mail_lines(db, now, live=None) -> tuple:
     days = [x for x in by_source([tuple(r) for r in rows]) if live is None or x[0] in live]
     judged = [(judge(c), s, d, c) for s, d, c in days]
     shown = sorted((x for x in judged if x[0]), key=lambda x: (x[0] != "red", -x[3].changed / max(x[3].stored, 1), x[1], x[2]))
-    red = any(x[0] == "red" for x in shown)
+    large, active = any(x[0] == "red" for x in shown), now >= RED_FROM
+    word = "RED" if active else "LOOK"
     head = (f"CHANGED OLD VALUES, last {SHOWN_DAYS} days: {len({s for s, _d, _c in days}):,} source(s) looked at, "
             f"{len({x[1] for x in shown}):,} with a large part changed.")
-    if red:
-        head += " RED: look at the publisher's page before you trust it. Nothing was stopped."
+    if large:
+        head += f" {word}: look at the publisher's page before you trust it. Nothing was stopped."
     lines = [head]
     for how, s, d, c in shown[:20]:
-        lines += ["  " + x for x in text(s, d, c, how)]
+        lines += ["  " + x for x in text(s, d, c, how, word)]
     if len(shown) > 20:
         lines.append(f"  and {len(shown) - 20} more")
     none = sorted({s for s, _d, c in days if c.not_counted} - {s for s, _d, c in days if c.compared or c.stored})
     if none:
         lines.append(f"  not counted ({len(none)}; own way to write, or nothing written): {', '.join(none[:15])}"
                      + (f" and {len(none) - 15} more" if len(none) > 15 else ""))
-    return red, lines
+    if large and not active:
+        lines.append(f"  In the first week this line does not change the verdict of this mail (until {RED_FROM:%Y-%m-%d}).")
+    return large and active, lines

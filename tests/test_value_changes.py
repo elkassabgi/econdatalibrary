@@ -236,9 +236,44 @@ def test_both_bodies_of_the_mail_carry_it(tmp_path, world, monkeypatch, capsys):
     hidden = types.SimpleNamespace(source_id="zz_hidden", unit_id="_all", key="zz_hidden/_all")
     run(tmp_path, old(), times(old(), 1000.0))
     rv.record(store, hidden, [])
-    for body in mail(monkeypatch, tmp_path, sd, capsys):
+    for red_from, word, normal in ((NOW + dt.timedelta(days=1), "LOOK", True), (NOW - dt.timedelta(days=1), "RED", False)):
+        monkeypatch.setattr(rv, "RED_FROM", red_from)
+        text, page = mail(monkeypatch, tmp_path, sd, capsys)
+        assert ("All systems normal" in page) is normal and ("does not change the verdict" in text) is normal
+        assert f"{word} zz_one" in text and f"{word} zz_one" in page and ("RED zz_one" in text) is not normal
+    for body in (text, page):
         assert "RED zz_one" in body and "SAME FACTOR: 600 of the 600" in body and body.count("e.g. S") == 3
         assert "zz_hidden" not in body and "All systems normal" not in body
+
+
+def test_the_first_week_is_not_red(tmp_path, world):  # noqa: F811
+    """The day before RED_FROM and the day itself, with the dates that are in the module."""
+    sd, store = world
+    assert rv.RED_FROM - rv.COUNT_FROM == dt.timedelta(days=7) and rv.KEPT_DAYS >= 14
+    run(tmp_path, old(), times(old(), 1000.0))
+    rv.record(store, UNIT, [])
+    con = sqlite3.connect(sd / "state.db")
+    for days, red in ((-1, False), (0, True), (1, True)):
+        now = rv.RED_FROM + dt.timedelta(days=days)
+        con.execute("UPDATE value_changes SET noted_utc = ?", ((now - dt.timedelta(hours=1)).isoformat(),))
+        got, lines = rv.mail_lines(con, now)
+        assert got is red and ("RED" in lines[0]) is red and ("LOOK" in lines[0]) is not red
+        assert "600 old values changed" in lines[1]                                       # the number is there in both
+    con.close()
+
+
+def test_a_dry_run_does_not_book(tmp_path, world, monkeypatch):  # noqa: F811
+    from updater import orchestrate
+    _sd, store = world
+    asked = []
+    monkeypatch.setattr(orchestrate.config, "EXPECTED_SOURCE_COUNT", 2)
+    monkeypatch.setattr(orchestrate, "_has_adapter", lambda *_a: True)
+    monkeypatch.setattr(orchestrate, "get_strategy", lambda *_a, **_k: types.SimpleNamespace(
+        detect_change=lambda *_x: "v2", run=lambda *_x, **_y: 1 / 0))
+    monkeypatch.setattr(orchestrate.revisions, "record", lambda _s, unit, _r: asked.append(unit.key))
+    for dry in (True, False):
+        orchestrate.run_once(sources=["zz_one"], force=True, dry=dry, store=store, blob=object())
+        assert asked == ([] if dry else ["zz_one/_all"])
 
 
 def test_a_small_equal_change_is_no_factor(tmp_path):

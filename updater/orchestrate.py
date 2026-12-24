@@ -5371,8 +5371,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         finally:
             _end_unit_turn_end()                 # the unit's own turn end ends with its turn, however it ended
             store.release_lease(unit.key, owner=OWNER)
-            if not dry:
-                revisions.record(store, unit, results)   # how many old values changed; for the mail, never raises
+            revisions.record(store, unit, results)       # how many old values changed; for the mail, never raises
             # Per-unit cost, printed even on failure. Peak RSS is what turns "the
             # runner OOMed" into "THIS source needs 15 GB" — the fact that decides
             # whether a source belongs in the shared nightly job or on its own
