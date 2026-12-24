@@ -1622,6 +1622,12 @@ _DEDUP_ON = {
     "bea": ("series_key", "obs_date"),
 }
 
+# Sources that list one series in several data sets of one file. The copies must agree: a date with two different values
+# is an error of that series and is never settled by the order of the rows. (ecb and bea above keep the first row and
+# do not compare.) fed_board, measured over 17 of the 18 release files on 2026-12-24 (not Z1): 155 of 2,516 keys in G17 (up to 3
+# copies) and 32 of 137 in H6 (2 copies), no copy with another value; the other 15 have none.
+_ONE_ROW_PER_DATE = {"fed_board"}
+
 # Sources whose identity lives in the FILENAME (no in-file key column): stamp the
 # canonical catalog series_id onto every projected row, so the bundle is
 # self-describing and pull() can reconstruct exactly.
@@ -1897,6 +1903,19 @@ def resolve(series_id: str, root: str | None = None) -> Resolution:
 _CANON = ["series_id", "source", "obs_date", "value"]
 
 
+def one_row_per_date(dates, values, what: str) -> list[int]:
+    """Row numbers to keep: the first row of each date. ResolveError when two rows of one date have different values.
+    Used by read_native and by tools/derive_csv_bulk.py, so both write the same CSV."""
+    first: dict = {}
+    for i, d in enumerate(dates):
+        j = first.setdefault(d, i)
+        a, b = values[j], values[i]
+        if not (a == b or (a != a and b != b)):              # NaN equals NaN here
+            raise ResolveError(f"{what}: two rows for {d} have different values ({a!r} and {b!r}), so the id names more "
+                               "than one series. Refusing to choose one.")
+    return list(first.values())
+
+
 def read_native(res: Resolution) -> pa.Table:
     """Native projected rows for one series, as a pyarrow Table.
 
@@ -1907,6 +1926,10 @@ def read_native(res: Resolution) -> pa.Table:
     if res.dedup_on:
         df = table.to_pandas().drop_duplicates(subset=list(res.dedup_on))
         table = pa.Table.from_pandas(df, preserve_index=False)
+    if res.source in _ONE_ROW_PER_DATE:
+        keep = one_row_per_date(table.column("obs_date").to_pylist(), table.column("value").to_pylist(), res.series_id)
+        if len(keep) != table.num_rows:
+            table = table.take(pa.array(keep, pa.int64()))
     if table.num_rows == 0:
         where = (os.path.basename(res.parquet_path) if isinstance(res.parquet_path, str)
                  else f"{len(res.parquet_path)} files")
