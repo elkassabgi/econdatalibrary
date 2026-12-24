@@ -172,7 +172,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
     // nothing in the CSV separates them. Said out loud until the key is repaired, because the
     // alternative is delivering it as if it were clean.
     headerRows("Caveat", source === "idb" ? IDB_CAVEAT : null) +
-    headerRows("WARNING", dataWarning(source)) +
+    headerRows("WARNING", dataWarning(source, seriesId)) +
     row("Homepage", src?.homepage) +
     row("Terms", src?.terms_url) +
     row("Cite as", citation) +

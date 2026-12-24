@@ -83,7 +83,7 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
     last_updated: lastUpdated,
     csv_url: `/v1/series/${encodeURIComponent(seriesId)}.csv`,
   };
-  const warning = dataWarning(source); // a source whose repair is not live yet; absent for every other source
+  const warning = dataWarning(source, seriesId); // a source or series whose repair is not live yet; else absent
   if (warning) out.data_warning = warning;
 
   // Human-context fields (CONTRACT.md v1.1 pin, byte-for-byte with the dev shim).

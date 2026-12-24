@@ -6,12 +6,14 @@ import { register } from "node:module";
 import { test } from "node:test";
 
 register(new URL("./tsResolveHooks.mjs", import.meta.url));
+const { BEA_MIXED, beaMixed, beaMixedWarning } = await import("../src/beaMixed.ts");
 const { SOURCE_NOTICES, DATA_WARNING_HEADER, dataWarning, withDataWarning } = await import("../src/sourceNotices.ts");
 const { handleMetadata } = await import("../src/metadata.ts");
 const { handleCatalog } = await import("../src/catalog.ts");
 
 const read = (p: string) => readFileSync(new URL(`../../../catalog/${p}`, import.meta.url), "utf8").replace(/\r/g, "");
 const FILE = JSON.parse(read("source_notices.json"));
+const MIXED = beaMixedWarning("bea:70:21227")!;
 
 test("the worker, the download page and the file hold the same notices", () => {
   assert.deepEqual(SOURCE_NOTICES, FILE);
@@ -43,7 +45,7 @@ const db = (id: string) => ({ prepare: () => {
 } });
 
 test("metadata.json and the search rows carry the warning for a source with a notice only", async () => {
-  for (const [id, want] of [...Object.keys(FILE).map((s) => [`${s}:X:1`, dataWarning(s)] as const), ["ecb:EXR", undefined] as const]) {
+  for (const [id, want] of [...Object.keys(FILE).map((s) => [`${s}:X:1`, dataWarning(s, `${s}:X:1`)] as const), ["bea:70:21227", MIXED + " " + dataWarning("bea", "bea:X:1")] as const, ["ecb:EXR", undefined] as const]) {
     const src = id.split(":")[0];
     const env = { CATALOG: db(id), CATALOG_CLIMATE: db(id), SUPPORTED_SOURCES: [...Object.keys(FILE), "ecb"].join() } as never;
     const m = await (await handleMetadata(id, env)).json() as { data_warning?: string };
@@ -53,23 +55,43 @@ test("metadata.json and the search rows carry the warning for a source with a no
     assert.equal(c.results.length, 1);
     assert.equal(c.results[0].data_warning, want, id);
   }
-  assert.match(dataWarning("fao_et")!, /Do not use a value dated 1 January/);
+  assert.match(dataWarning("fao_et", "fao_et:X")!, /Do not use a value dated 1 January/);
 });
 
 test("a CSV answer carries the warning as a header; an error and another source do not", () => {
-  const h = (status: number, src: string) => withDataWarning(new Response("x", { status }), src).headers.get(DATA_WARNING_HEADER);
-  for (const s of Object.keys(FILE)) {
-    assert.equal(h(200, s), dataWarning(s));
-    assert.equal(h(404, s), null);
-    assert.match(dataWarning(s)!, /^[\x20-\x7e]+$/, "a header value must be plain ASCII");
+  const h = (status: number, id: string) => withDataWarning(new Response("x", { status }), id.split(":")[0], id).headers.get(DATA_WARNING_HEADER);
+  for (const id of [...Object.keys(FILE).map((s) => `${s}:X`), "bea:70:21227", "bea:70:06000"]) {
+    const w = dataWarning(id.split(":")[0], id)!;
+    assert.equal(h(200, id), w);
+    assert.equal(h(404, id), null);
+    assert.match(w, /^[\x20-\x7e]+$/, "a header value must be plain ASCII");
   }
-  assert.equal(h(200, "ecb"), null);
-  assert.equal(dataWarning("constructor"), null);
+  assert.equal(h(200, "ecb:X"), null);
+  assert.equal(dataWarning("constructor", "constructor:X"), null);
 });
 
 test("the CSV route and the comment header use it", () => {
   const src = (f: string) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
   assert.equal(src("index.ts").split("withDataWarning(await handleSeriesCsv(").length, 3, "both CSV answers");
   assert.ok(!/(?<!withDataWarning\()await handleSeriesCsv\(/.test(src("index.ts")));
-  assert.match(src("series.ts"), /headerRows\("WARNING", dataWarning\(source\)\)/);
+  assert.match(src("series.ts"), /headerRows\("WARNING", dataWarning\(source, seriesId\)\)/);
+});
+
+test("a BEA series that mixes tables is named, and no other", () => {
+  assert.equal(beaMixed("bea:70:21227"), "small");
+  assert.equal(beaMixed("bea:70:06000"), "large");
+  assert.equal(beaMixed("bea:70:00000"), "large");
+  for (const id of ["bea:70:00999", "bea:70:21228x", "bea:070:21227", "bea:99999:21227", "bea:NIPA:T10101:1", "ecb:70:21227", "bea:70"]) assert.equal(beaMixed(id), null, id);
+  const list = (s: string) => s.trim().split(" ");
+  const areas = BEA_MIXED.flatMap((g) => list(g.areas));
+  assert.equal(new Set(areas).size, areas.length, "an area stands in one group");
+  let pairs = 0;
+  let ids = 0;
+  for (const g of BEA_MIXED) for (const r of list(g.lines)) {
+    const [a, b] = r.split("-").map(Number);
+    pairs += (b ?? a) - a + 1;
+    ids += ((b ?? a) - a + 1) * list(g.areas).length;
+  }
+  assert.equal(pairs, 464);
+  assert.ok(ids >= 147836, "more than the ids that exist: a line code is not published for each area");
 });

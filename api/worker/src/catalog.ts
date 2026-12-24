@@ -693,7 +693,7 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
       license_id: r.license_id,
       start_date: r.start_date,
       end_date: r.end_date,
-      ...(dataWarning(r.source_id) ? { data_warning: dataWarning(r.source_id) } : {}),
+      ...(dataWarning(r.source_id, r.series_id) ? { data_warning: dataWarning(r.source_id, r.series_id) } : {}),
     };
   };
   const mapped = results.map(toItem);

@@ -7,6 +7,8 @@
 //
 // TO REMOVE A NOTICE when its repair is live: delete its entry here and in the JSON file.
 // ---------------------------------------------------------------------------
+import { beaMixedWarning } from "./beaMixed.ts";
+
 export interface SourceNotice { title: string; text: string; action: string }
 
 export const SOURCE_NOTICES: Record<string, SourceNotice> = {
@@ -34,15 +36,16 @@ export const SOURCE_NOTICES: Record<string, SourceNotice> = {
 
 export const DATA_WARNING_HEADER = "x-econdl-data-warning";
 
-/** The whole notice of a source as one string, or null. */
-export function dataWarning(source: string): string | null {
+/** The warning of one series as one string, or null: first what is known about this series, then the notice of its source. */
+export function dataWarning(source: string, seriesId: string): string | null {
   const n = Object.hasOwn(SOURCE_NOTICES, source) ? SOURCE_NOTICES[source] : null;
-  return n ? `${n.title} ${n.text} ${n.action}` : null;
+  const own = source === "bea" ? beaMixedWarning(seriesId) : null;
+  return [own, n && `${n.title} ${n.text} ${n.action}`].filter(Boolean).join(" ") || null;
 }
 
-/** The same answer; a 200 CSV of a source with a notice also carries it as a response header. */
-export function withDataWarning(resp: Response, source: string): Response {
-  const w = resp.status === 200 ? dataWarning(source) : null;
+/** The same answer; a 200 CSV of a series with a warning also carries it as a response header. */
+export function withDataWarning(resp: Response, source: string, seriesId: string): Response {
+  const w = resp.status === 200 ? dataWarning(source, seriesId) : null;
   if (w) {
     resp.headers.set(DATA_WARNING_HEADER, w);
     resp.headers.set("access-control-expose-headers", DATA_WARNING_HEADER);
