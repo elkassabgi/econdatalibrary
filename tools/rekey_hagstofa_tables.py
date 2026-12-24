@@ -102,10 +102,11 @@ that is old only, or matched but with a stored row the release lacks, is kept CO
 'ICE:<db>:...:<leaf>-ended.px' (then '-ended2', if a table is re-shaped twice). Its rows, codes and values are
 unchanged; its _labels.json entry is the table's old one, because the codes mean nothing without it. The publisher's
 listing has no such path, so the updater never fetches or changes it. The table's own id then holds the release alone.
-With this flag the refusals about leaving series, history, rows and a missing labels entry do not apply, because
-nothing leaves; a VALUE that differs on a shared date still needs --allow-value-change. The flag belongs in the dry
-run too: the receipt then names the ended id, its rows and its hash, and the sha256 binds them. The ended id needs a
-catalogue row before it can reach a user (NEXT 1b in the output).
+With this flag the refusals about leaving series, history and rows do not apply, because nothing leaves. A table with
+no _labels.json entry, or with an ended series whose code the entry does not name, is refused: nobody can say what
+those old codes mean. A VALUE that differs on a shared date still
+needs --allow-value-change. The flag belongs in the dry run too: the receipt then names the ended id, its rows and its
+hash, and the sha256 binds them. The ended id needs a catalogue row before it can reach a user (NEXT 1b in the output).
 
 --verify RECEIPT (read-only, read key): the REVERT CHECK after the next updater pass (F2: the updater writes with an
 unconditional put_atomic, and _save_sidecars rewrites whole sidecars). It refuses unless the table holds ONE key
@@ -377,6 +378,12 @@ def ended_prefix(prefix: str, keys) -> str:
     while f"{stem}-ended{'' if n == 1 else n}.px" in held:
         n += 1
     return f"{stem}-ended{'' if n == 1 else n}.px"
+
+
+def unnamed_series(keys, prefix: str, labels: dict | None) -> list:
+    """The series with at least one (dimension, code) that the labels entry does not name: nobody can read them."""
+    return sorted(k for k in keys if any(not ((labels or {}).get(d) or {}).get(c)
+                                         for d, c in H._key_codes(k, prefix).items()))
 
 
 def ended_rows(target, prefix: str, new_prefix: str, keep: set):
@@ -729,10 +736,12 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
         ended = ended_rows(target, prefix, epre, m["old_only"] | short)
         n_end, end_sha = rows_digest(ended)
         ed = ended.column("obs_date").to_pylist()
+        unnamed = unnamed_series(m["old_only"] | short, prefix, old_map)
         ended_info = {"prefix": epre, "catalog_id": f"{SOURCE}:{epre}", "series": len(m["old_only"] | short),
                       "series_old_only": len(m["old_only"]), "series_matched_with_rows_the_release_lacks": len(short),
                       "rows": n_end, "rows_sha256": end_sha, "first": min(ed).isoformat(),
                       "last": max(ed).isoformat(), "labels_entry": old_map is not None,
+                      "series_with_a_code_the_entry_does_not_name": len(unnamed), "unnamed_sample": unnamed[:5],
                       "second_scheme": H._second_key_scheme(H._scheme_profile(
                           zip(ended.column("series_key").to_pylist(), ed), epre))}
         other = pa.concat_tables([other, ended])
@@ -824,6 +833,14 @@ def refusals(rec: dict, table: str, a) -> list[str]:
     if a.keep_ended and rec["prefix"] in H.QUARANTINE:
         why.append(f"--keep-ended: this table is on the quarantine list ({H.QUARANTINE[rec['prefix']][:160]}): its "
                    f"stored rows are known to be damaged and must not get a public id that no guard knows")
+    if kept and not rec["stored_labels_entry"]:
+        why.append("--keep-ended: no stored _labels.json entry for this table, so nobody can say what the codes of its "
+                   "old series mean. They must not get a public id; they stay in the store as they are")
+    elif kept and rec["ended"]["series_with_a_code_the_entry_does_not_name"]:
+        why.append(f"--keep-ended: {rec['ended']['series_with_a_code_the_entry_does_not_name']} of "
+                   f"{rec['ended']['series']} ended series have a code that the table's _labels.json entry does not name "
+                   f"(first: {rec['ended']['unnamed_sample'][0]}). Nobody can say what they mean, so they must not get "
+                   f"a public id; the store stays as it is")
     if a.keep_ended and not kept:
         why.append("--keep-ended: the release carries every stored row, so there is nothing to keep as ended - run "
                    "again without the flag")
@@ -1080,8 +1097,8 @@ def print_receipt(rec: dict) -> None:
     if rec.get("ended"):
         e = rec["ended"]
         _say(f"{rec['table']}: KEPT AS ENDED {e['catalog_id']}: {e['series']:,} series, {e['rows']:,} rows, "
-             f"{e['first']}..{e['last']}; labels entry {'yes' if e['labels_entry'] else 'NO'}; second scheme "
-             f"{e['second_scheme']}")
+             f"{e['first']}..{e['last']}; labels entry {'yes' if e['labels_entry'] else 'NO'}, series with a code "
+             f"it does not name {e['series_with_a_code_the_entry_does_not_name']:,}; second scheme {e['second_scheme']}")
     if rec["lost_kind"]:
         _say(f"{rec['table']}: LOST kind {rec['lost_kind']}: causes {rec['old_only_causes']}, all positional codes "
              f"{rec['old_only_all_positional']}")

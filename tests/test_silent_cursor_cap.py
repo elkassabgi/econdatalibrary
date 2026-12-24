@@ -59,6 +59,11 @@ def test_1_each_cap_function_counts_the_keys_it_drops(tmp_path):
     C.merge_cursors({"a": D, "z": D}, p, cap=2)
     assert C.cursors_dropped() >= 1, "a file that is not read at all counts too"
 
+    C.begin_cursor_report()
+    dst = {"z": D}
+    C.merge_cursors(dst, p, cap=2)
+    assert len(dst) == 2 and C.cursors_dropped() == 4, "3 that the read cut, and 1 that was read and had no room"
+
 
 # ---- 2. what a dropped key owes ---------------------------------------------------------------------------------
 

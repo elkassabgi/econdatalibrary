@@ -817,7 +817,7 @@ def test_T18_the_post_t0_copy_differs_from_the_pre_t0_copy_in_the_statcan_entry_
     assert NL.GUARD_JOB == "statcan_selfhost"
 
 
-@pytest.mark.parametrize("path", [PRE_COPY, POST_COPY])
+@pytest.mark.parametrize("path", [PRE_COPY, POST_COPY], ids=os.path.basename)
 def test_T18b_no_job_name_or_match_can_be_confused_with_another(path):
     """The guard matches '*<match>*' over command lines, globs guard_<n>_*.log for the stall check and reads
     <n>.PAUSED / <n>.DONE: no entry's match may hit another entry's script, and no name may be another's prefix."""

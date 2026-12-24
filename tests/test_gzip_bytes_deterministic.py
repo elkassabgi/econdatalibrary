@@ -115,7 +115,7 @@ def test_the_gzipping_write_sites_use_the_helper():
     derive_noaa_missing.py:154, flowgrain_insee_melodi.py:146, flowgrain_ons_uk.py:122,
     derive_dip_tables.py:69, derive_imts_tables.py:77, derive_mfs_tables.py:71,
     derive_pip_tables.py:68, derive_census_tables.py:253, derive_ilostat_indicators.py:201,
-    derive_istat_flows.py:267, derive_usda_tables.py:154, _derive_bea_bulk.py:182 and
+    derive_istat_flows.py:267, derive_usda_tables.py:154 and
     refresh_sec_edgar.py:538. None of that is addressed here.
 
     TWO THINGS THIS DOCSTRING USED TO CLAIM, BOTH MEASURED FALSE. It said those tools "produce
