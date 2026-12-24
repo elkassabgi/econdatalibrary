@@ -5055,7 +5055,11 @@ sources:
   strategy: extend_by_date
   strategy_reason: FiscalData API supports server-side date filtering (filter=record_date:gt:); matrix flags adding the since
     filter + append as a straightforward high-value fix to replace the full per-endpoint re-pull.
-  cadence: weekly
+  # daily since 2026-12-24: "Debt to the Penny" has a new value each business day, and with a weekly pass the public value was
+  # 3 business days old (2026-12-17 against 2026-12-22, read on 2026-12-23). One pass took 480 to 674 s (5 passes,
+  # 2026-08-23 to 2026-09-07). data_cadence stays weekly: most of the endpoints are weekly or monthly.
+  cadence: daily
+  data_cadence: weekly
   refresh_cost: medium
   out_dir: treasury
   review: true
