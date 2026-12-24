@@ -9,6 +9,14 @@ clean_full/insee_bdm/<FLOW_ID>.parquet. Each file holds that flow's full long ta
   dataflow : the flow id (constant within a file)
 The natural identity within a flow is (idbank, obs_date) — that is the dedup key.
 
+INSEE states the frequency of each series (attribute FREQ of <Series>), and obs_date alone cannot give it
+back: "2024-01" and "2024-Q1" are both 1 January. The rows keep their four columns; FREQ goes, in INSEE's
+own letters, to the file _frequencies.json beside them ({"<idbank>": "M", ...}). INSEE's letters are not the
+usual ones: B is two-monthly (elsewhere a business day) and T is quarterly. So no reader gets the bare letter:
+FREQUENCY_WORDS gives the word. This run adds what the tail answers state. A series that ended before the
+tail is not in those answers: the complete list comes from
+`python jobs/ingest_insee_bdm.py --frequencies`, one short request for each flow.
+
 Incremental (sdmx_delta / date-tail). Each on-disk dataflow file is a SUB-UNIT:
   - read the file's max(obs_date) and request ONLY the year-tail from upstream via the
     SDMX 2.1 query  GET /data/<FLOW_ID>?startPeriod=<year-of-max>
@@ -43,10 +51,12 @@ HONEST-STATUS CONTRACT (Tally + finalize):
 """
 from __future__ import annotations
 import datetime as dt
+import json
 import os
 import re
 import time
 import xml.etree.ElementTree as ET
+from typing import NamedTuple
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -55,7 +65,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import Tally, finalize, TransientStreak
+from ._common import Tally, _named, finalize, TransientStreak
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com",
       "Accept": "application/xml"}
@@ -65,6 +75,9 @@ DEDUP = ("idbank", "obs_date")
 TIMEOUT = 120
 MAX_ATTEMPTS = 4
 RATE = 0.3  # polite pause between flows
+FREQUENCIES = "_frequencies.json"
+# INSEE's code list CL_PERIODICITE, read 2026-12-23.
+FREQUENCY_WORDS = {"A": "annual", "S": "half-yearly", "T": "quarterly", "B": "two-monthly", "M": "monthly"}
 
 # SDMX message roots that mean "this is a valid data document" (possibly with 0 Obs).
 _SDMX_DATA_ROOTS = {"StructureSpecificData", "GenericData", "Data", "MessageGroup"}
@@ -210,6 +223,64 @@ def _parse_obs(root, flow_id):
 
 
 # --------------------------------------------------------------------------- #
+# the frequency that INSEE states for each series
+# --------------------------------------------------------------------------- #
+def _series_frequencies(root) -> list[tuple[str, str]]:
+    """(idbank, FREQ) of every <Series> with an IDBANK, with or without observations; "" when it is not stated."""
+    return [(e.get("IDBANK"), e.get("FREQ", "")) for e in root.iter() if _local(e.tag) == "Series" and e.get("IDBANK")]
+
+
+def add_stated(stated: dict[str, str], differ: dict[str, set], pairs) -> None:
+    """Add one answer. A series for which two answers state different letters goes to ``differ``."""
+    for idbank, freq in pairs:
+        if freq and stated.setdefault(idbank, freq) != freq:
+            differ.setdefault(idbank, {stated[idbank]}).add(freq)
+
+
+class Kept(NamedTuple):
+    total: int
+    is_new: bool             # there was no list before
+    added: int
+    changed: int
+    two_letters: int         # series in the list for which INSEE states two letters ("A/M")
+    unknown: list            # letters that are not in FREQUENCY_WORDS
+
+    def __str__(self):
+        return (f"{FREQUENCIES}{' (NEW LIST: there was none)' if self.is_new else ''}: {self.total:,} series; "
+                f"{self.added:,} added, {self.changed:,} changed; {self.two_letters:,} with two letters"
+                + (f"; letters that are not in INSEE's code list: {self.unknown}" if self.unknown else ""))
+
+
+def keep_frequencies(out_dir, stated: dict[str, str], differ: dict[str, set] | None = None, *, settle=False) -> Kept:
+    """Add ``stated`` to the list beside the data; a series that is not in it keeps its entry. A series in ``differ``
+    gets no letter but all that were stated ("A/M"), which is not in FREQUENCY_WORDS: nobody can say which is right.
+    Such an entry stays when a later run hears only one of the flows. Only a run that heard all of them (``settle``)
+    may put one letter in its place.
+    A list that cannot be read raises: writing over it would turn a complete list into a short one."""
+    path = os.path.join(out_dir, FREQUENCIES)
+    raw = blob.read_bytes(path)
+    kept = {} if raw is None else json.loads(raw.decode("utf-8"))
+    if not isinstance(kept, dict):
+        raise ValueError(f"{FREQUENCIES} is not a list of series")
+    differ, new = differ or {}, {}
+    for k, v in stated.items():
+        before = set(kept[k].split("/")) if "/" in kept.get(k, "") and not settle else set()
+        new[k] = "/".join(sorted({v} | differ.get(k, set()) | before))
+    added = sum(k not in kept for k in new)
+    changed = sum(k in kept and kept[k] != v for k, v in new.items())
+    if added or changed:
+        kept.update(new)
+        blob.write_bytes_atomic(path, json.dumps(kept, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return Kept(len(kept), raw is None, added, changed, sum("/" in v for v in kept.values()),
+                sorted({v for v in new.values() if "/" not in v} - set(FREQUENCY_WORDS)))
+
+
+def differ_text(differ: dict[str, set]) -> str:
+    return (f"{len(differ):,} series with two different letters, no single one kept:"
+            + _named([f"{k} ({'/'.join(sorted(v))})" for k, v in sorted(differ.items())]))
+
+
+# --------------------------------------------------------------------------- #
 # contract entry point
 # --------------------------------------------------------------------------- #
 def update(unit, since) -> Result:
@@ -240,6 +311,8 @@ def update(unit, since) -> Result:
     # spending an hour proving it is worst, and where continuing to hammer a rate limit is
     # actively harmful.
     streak = TransientStreak()
+    stated: dict[str, str] = {}    # IDBANK -> INSEE's FREQ, from every answer of this run
+    differ: dict[str, set] = {}    # IDBANK -> the letters, when two flows do not state the same
 
     for fn in pfiles:
         flow_id = fn[:-len(".parquet")]
@@ -330,6 +403,7 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
             continue
 
+        add_stated(stated, differ, _series_frequencies(root))
         idbanks, dates, values, n_series = _parse_obs(root, flow_id)
 
         if not idbanks:
@@ -380,6 +454,16 @@ def update(unit, since) -> Result:
     if maxd is None:
         # Fully-quiet run (no flow merged): report the max on-disk boundary as last_obs.
         maxd = frontier
+
+    # The rows are safe by now. A failure here loses no data, so it is printed and does not change the status of the
+    # run. The next run (the source is monthly) states the same again.
+    if stated:
+        try:
+            print(f"[insee_bdm] {keep_frequencies(out_dir, stated, differ)}", flush=True)
+            if differ:
+                print(f"[insee_bdm] {differ_text(differ)}", flush=True)
+        except Exception as e:
+            print(f"[insee_bdm] {FREQUENCIES} NOT kept this run: {type(e).__name__}: {str(e)[:120]}", flush=True)
 
     # empty_window_floor = (#sub-units) - 1, per the contract: only a near-total
     # all-empty window trips the wholesale-break floor; precise structural breaks are

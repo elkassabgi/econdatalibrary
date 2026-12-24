@@ -40,6 +40,7 @@ import requests
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 sys.path.insert(0, ROOT)
+from updater.error_text import no_request_query  # noqa: E402
 
 RAW = os.path.join(ROOT, "data", "raw", "census")
 OUT = os.path.join(ROOT, "data", "clean_full", "census")
@@ -132,7 +133,7 @@ def _req(url, tries=5, timeout=100):
             last = "timeout"
             break
         except Exception as e:  # noqa: BLE001
-            last = repr(e)
+            last = no_request_query(repr(e))
         time.sleep(1.0 * (i + 1))
     return (-2 if timed_out else -1), None, last
 

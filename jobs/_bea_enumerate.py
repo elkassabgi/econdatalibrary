@@ -16,6 +16,7 @@ import requests
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 sys.path.insert(0, ROOT)
 from core.config import require  # noqa: E402
+from updater.error_text import no_request_query  # noqa: E402
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 API = "https://apps.bea.gov/api/data/"
@@ -39,7 +40,7 @@ def call(method, **params):
             return d.get("BEAAPI", {})
         except Exception as e:  # noqa: BLE001
             if attempt == 5:
-                raise
+                raise RuntimeError(no_request_query(f"{method}: {type(e).__name__}: {e}", KEY)) from None
             time.sleep(3 * (attempt + 1))
     return {}
 

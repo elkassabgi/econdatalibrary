@@ -7,8 +7,14 @@ silently froze sources before (and that the relay aggregator TransientError fix 
 """
 
 
+from .error_text import no_request_query
+
+
 class UpdaterError(Exception):
-    pass
+    """Every text argument passes updater/error_text.no_request_query."""
+
+    def __init__(self, *args):
+        super().__init__(*(no_request_query(a) if isinstance(a, str) else a for a in args))
 
 
 class TransientError(UpdaterError):

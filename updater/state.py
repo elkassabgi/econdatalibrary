@@ -5,11 +5,13 @@ are answered from persisted facts here, never inferred from file presence — wh
 is the architectural fix for the 79 sources that froze existing series on re-run.
 """
 from __future__ import annotations
+import json
 import sqlite3
 import sys
 from datetime import datetime, timezone, timedelta
 
 from . import config
+from .error_text import no_request_query
 
 
 def now_utc() -> str:
@@ -81,6 +83,12 @@ CREATE TABLE IF NOT EXISTS full_rederive_owed(
   source_id TEXT PRIMARY KEY, vintage TEXT, noted_utc TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS csv_desktop_owed(
   series_id TEXT PRIMARY KEY, source_id TEXT, noted_utc TEXT, rows INTEGER, reason TEXT);
+-- Dates of a published CSV that are not yet in its catalogue row (core/coverage_dates.py). A flush writes them and
+-- clears the row. coverage_refused: the ids whose dates must not be written, with the reason.
+CREATE TABLE IF NOT EXISTS coverage_owed(
+  series_id TEXT PRIMARY KEY, start_date TEXT, end_date TEXT, noted_utc TEXT);
+CREATE TABLE IF NOT EXISTS coverage_refused(
+  series_id TEXT PRIMARY KEY, source_id TEXT, reason TEXT, noted_utc TEXT);
 -- A fetcher's record that a pass's CSV outcome is in THIS state (Result.build_receipt; review AR-477
 -- F3/F4). run_once writes it after every booking of an ok or partial pass, so it reaches a later run
 -- only together with those bookings: a state that is thrown away loses it too. fhfa compares it with
@@ -105,6 +113,23 @@ _UNIT_COLS = ["source_id", "unit_id", "strategy", "upstream_vintage", "last_succ
 # entirely when AQUEDUCT_UNIT_TIMEOUT_MIN is 180 as updater-heavy sets it. Censorship belongs in
 # the row AT WRITE TIME, not inferred from a duration at read time. See R625 for what it was
 # trying to fix: seven unctad giants banded cheap on a 2,700 s cutoff recorded as their cost.
+
+
+_KEYS_MARK = " keys="            # = orchestrate._UNMAPPED_KEYS_MARK (a test holds the two equal)
+
+
+def _clean_debt_note(note):
+    """The note of full_rederive_owed ends with " keys=" and a JSON list of store keys, which
+    orchestrate._note_unmapped_debt reads back as DATA: only the words before it are cleaned. A tail that is not such a
+    list is text, and is cleaned with the rest."""
+    if note is None or _KEYS_MARK not in str(note):
+        return no_request_query(note)
+    words, keys = str(note).split(_KEYS_MARK, 1)
+    try:
+        is_list = isinstance(json.loads(keys), list)
+    except ValueError:
+        is_list = False
+    return no_request_query(words) + _KEYS_MARK + keys if is_list else no_request_query(note)
 
 
 class StateStore:
@@ -132,6 +157,9 @@ class StateStore:
         rec = dict(current) if current else {}
         rec.update({"source_id": kw.get("source_id", rec.get("source_id"))})
         rec.update(kw)
+        for c in ("last_error", "note"):
+            if rec.get(c) is not None:
+                rec[c] = no_request_query(rec[c])
         vals = [rec.get(c) for c in cols]
         ph = ",".join("?" * len(cols))
         upd = ",".join(f"{c}=excluded.{c}" for c in cols if c not in pk)
@@ -267,12 +295,18 @@ class StateStore:
             if isinstance(error, dict):
                 return error.get(s) or error.get(str(s))
             return error
+        # THE AGE IS THE AGE OF THE DEBT (2026-12-23). A queued id booked again KEEPS its first enqueued_utc. The
+        # upsert used to reset it, so a source whose ids are deferred again on every pass always read young: the
+        # CSV-RETRY BACKLOG signal and the digest could not see it, and the age of a debt from its FIRST booking could
+        # not be measured. A row leaves by being cleared; a booking after that starts a new age. A NULL stamp (a
+        # legacy row) still gets the time of the new booking, as before.
         self.db.executemany(
             "INSERT INTO csv_retry_queue(series_id,source_id,enqueued_utc,attempts,last_error) "
             "VALUES(?,?,?,1,?) "
-            "ON CONFLICT(series_id) DO UPDATE SET enqueued_utc=excluded.enqueued_utc, "
+            "ON CONFLICT(series_id) DO UPDATE SET "
+            "enqueued_utc=COALESCE(csv_retry_queue.enqueued_utc, excluded.enqueued_utc), "
             "attempts=csv_retry_queue.attempts+1, last_error=excluded.last_error",
-            [(s, source_id, now_utc(), _err(s)) for s in series_ids])
+            [(s, source_id, now_utc(), no_request_query(_err(s))) for s in series_ids])
         self.db.commit()
 
     def csv_retries(self, source_id=None):
@@ -313,17 +347,63 @@ class StateStore:
 
     def note_csv_retry_refailed(self, reasons: dict):
         """A queued id the drain TRIED and that failed again: attempts + 1, and its own reason when it has one.
-        enqueued_utc is kept (the debt keeps its age); enqueue_csv_retry would reset it."""
+        enqueued_utc is kept (the debt keeps its age), as enqueue_csv_retry keeps it."""
         self.db.executemany(
             "UPDATE csv_retry_queue SET attempts=attempts+1, last_error=COALESCE(?, last_error) "
             "WHERE series_id=?",
-            [(None if r is None else str(r), str(s)) for s, r in reasons.items()])
+            [(no_request_query(r), str(s)) for s, r in reasons.items()])
         self.db.commit()
 
     def clear_csv_retries(self, series_ids):
         self.db.executemany("DELETE FROM csv_retry_queue WHERE series_id=?",
                             [(s,) for s in series_ids])
         self.db.commit()
+
+    # ---- catalogue dates of published CSVs (core/coverage_dates.py) ----
+    def coverage_owed(self) -> dict:
+        """{series_id: (start_date, end_date)} still to be written to the catalogue."""
+        return {sid: (lo, hi) for sid, lo, hi in self.db.execute(
+            "SELECT series_id, start_date, end_date FROM coverage_owed")}
+
+    def book_coverage(self, spans: dict, refused: dict):
+        """In one transaction: owe {series_id: (start, end)}, and keep {series_id: reason} as refused. The newest CSV
+        of an id decides, so a refused id owes nothing any more."""
+        now = now_utc()
+        try:
+            self.db.executemany(
+                "INSERT INTO coverage_owed(series_id,start_date,end_date,noted_utc) VALUES(?,?,?,?) "
+                "ON CONFLICT(series_id) DO UPDATE SET start_date=excluded.start_date, end_date=excluded.end_date, "
+                "noted_utc=excluded.noted_utc", [(s, lo, hi, now) for s, (lo, hi) in spans.items()])
+            self._coverage_refuse(refused, now)
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def settle_coverage(self, series_ids, refused: dict):
+        """After a catalogue write: these ids owe nothing; those in `refused` are kept with their reason, and the
+        others are no longer refused."""
+        try:
+            self.db.executemany("DELETE FROM coverage_refused WHERE series_id=?", [(s,) for s in series_ids])
+            self.db.executemany("DELETE FROM coverage_owed WHERE series_id=?", [(s,) for s in series_ids])
+            self._coverage_refuse(refused, now_utc())
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def _coverage_refuse(self, refused: dict, now: str):
+        self.db.executemany("DELETE FROM coverage_owed WHERE series_id=?", [(s,) for s in refused])
+        self.db.executemany("INSERT OR REPLACE INTO coverage_refused(series_id,source_id,reason,noted_utc) "
+                            "VALUES(?,?,?,?)", [(s, s.split(":", 1)[0], why, now) for s, why in refused.items()])
+
+    def coverage_refused_counts(self) -> dict:
+        """{source_id: {reason: ids}}"""
+        out: dict = {}
+        for source, why, n in self.db.execute(
+                "SELECT source_id, reason, COUNT(*) FROM coverage_refused GROUP BY source_id, reason"):
+            out.setdefault(source, {})[why] = n
+        return out
 
     # ---- leases (prevent double-runs) ----
     def claim_lease(self, key, owner, ttl_s=3600) -> bool:
@@ -380,7 +460,7 @@ class StateStore:
         self._guard_old_id(sid, "runs")
         self.db.execute(
             "INSERT INTO runs(ts_utc,source_id,unit_id,status,obs,dur_s,note) VALUES(?,?,?,?,?,?,?)",
-            (now_utc(), sid, uid, status, obs, dur_s, note))
+            (now_utc(), sid, uid, status, obs, dur_s, no_request_query(note)))
         self.db.commit()
 
     # ---- full-rederive debt (§5.7's no-cursors branch) ----
@@ -396,7 +476,7 @@ class StateStore:
             "INSERT INTO full_rederive_owed(source_id,vintage,noted_utc,note) "
             "VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET "
             "vintage=excluded.vintage, noted_utc=excluded.noted_utc, note=excluded.note",
-            (source_id, vintage, now_utc(), note))
+            (source_id, vintage, now_utc(), _clean_debt_note(note)))
         self.db.commit()
 
     def clear_full_rederive_owed(self, source_id):

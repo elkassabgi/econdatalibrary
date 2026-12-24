@@ -129,7 +129,7 @@ def _parse_csv(content, csv_path):
 
 def _get(sess, url, since_lm, tries=4):
     """Conditional GET. Returns ('not_modified',None,None) | ('ok',bytes,last_modified) |
-    ('gone',None,None). Exhausted retries on a retryable fault -> TransientError."""
+    ('gone',None,'HTTP <status>'). Exhausted retries on a retryable fault -> TransientError."""
     headers = dict(UA)
     if since_lm:
         headers["If-Modified-Since"] = since_lm
@@ -145,12 +145,12 @@ def _get(sess, url, since_lm, tries=4):
         if r.status_code == 200:
             return "ok", r.content, r.headers.get("Last-Modified")
         if r.status_code in (400, 404):
-            return "gone", None, None
+            return "gone", None, f"HTTP {r.status_code}"
         if r.status_code in _TRANSIENT_HTTP:
             if a == tries - 1:
                 raise TransientError(f"rba HTTP {r.status_code}")
             time.sleep(60 if r.status_code == 429 else min(5 * (a + 1), 30)); continue
-        return "gone", None, None
+        return "gone", None, f"HTTP {r.status_code}"
     raise TransientError("rba: retry budget exhausted")
 
 
@@ -174,6 +174,8 @@ def update(unit, since) -> Result:
 
     sidecar = _load_sidecar(out_dir)
     tally = Tally()
+    # The sidecar has each file that gave rows; the series keys do not name their file.
+    tally.not_listed(SOURCE, set(sidecar) - set(links))
     keys, dates, vals = [], [], []
     new_lm = {}
 
@@ -185,12 +187,14 @@ def update(unit, since) -> Result:
             time.sleep(RATE); continue
         if status == "not_modified":
             time.sleep(RATE); continue    # up to date — skipped, not counted (faostat semantics)
+        # A link in the sidecar has given rows that were merged; the series keys do not name their file.
         if status == "gone":
-            tally.empty_unit()
+            tally.missing_unit(SOURCE, link, f"{lm}, though the index page links it", held=link in sidecar)
             time.sleep(RATE); continue
         k, d, v = _parse_csv(content, link)
         if not k:
-            tally.empty_unit()            # changed file, no parseable rows: do NOT advance Last-Modified
+            # changed file, no parseable rows: do NOT advance Last-Modified
+            tally.missing_unit(SOURCE, link, "a changed file with 0 rows", held=link in sidecar)
             time.sleep(RATE); continue
         keys.extend(k); dates.extend(d); vals.extend(v)
         tally.added_unit(len(k))

@@ -167,8 +167,8 @@ def test_without_the_save_the_resume_test_would_fail(monkeypatch, tmp_path):
 # --------------------------------------------------------------------------- head table always fails
 def test_a_head_table_that_always_fails_cannot_hold_the_cycle_open(monkeypatch, tmp_path):
     """AA/T1 times out on every pass (R313's head-blocking shape). After QUARANTINE_AFTER passes the
-    cycle closes over AA, the source still reads partial and names AA/T1, and BB/CC are walked again
-    in the next cycle instead of being skipped for ever."""
+    cycle closes over AA, the source still reads partial and names AA/T1, BB and CC rest for SWEEP_DAYS,
+    and after that they are walked again instead of being skipped for ever."""
     _store(tmp_path)
     q = _common.RotationCycle.QUARANTINE_AFTER
     for i in range(q):
@@ -181,7 +181,13 @@ def test_a_head_table_that_always_fails_cannot_hold_the_cycle_open(monkeypatch, 
             # pass 2: BB and CC are done this cycle; only the failing AA is owed
             assert asked == TABLES["AA"], asked
     cyc = json.loads((tmp_path / "_cycle.json").read_text(encoding="utf-8"))
-    assert cyc["failing"].get("AA", 0) >= q and cyc["visited"] == [], cyc   # closed over the quarantine
+    assert cyc["failing"].get("AA", 0) >= q and cyc["closed_over_quarantined"] == ["AA"], cyc
+    assert cyc["visited"] == ["BB", "CC"] and cyc["resting_since"], cyc
+    asked = _wire(monkeypatch, tmp_path, allow=None, failing=("AA/T1",))
+    res = scb.update(None, None)
+    assert asked == TABLES["AA"] and res.status == "partial" and "rest note: 2 units" in res.error, res.error
+    cyc = json.loads((tmp_path / "_cycle.json").read_text(encoding="utf-8"))
+    (tmp_path / "_cycle.json").write_text(json.dumps({**cyc, "resting_since": "2020-01-01T00:00:00Z"}))
     asked = _wire(monkeypatch, tmp_path, allow=None, failing=("AA/T1",))
     res = scb.update(None, None)
     assert "BB/T1" in asked and "CC/T1" in asked, "the rest of the catalogue froze behind AA/T1"

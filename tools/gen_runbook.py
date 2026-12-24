@@ -39,6 +39,7 @@ sys.path.insert(0, ROOT)
 
 import yaml                                                    # noqa: E402
 from updater import config                                     # noqa: E402
+from updater.error_text import no_request_query                # noqa: E402
 
 OUT_DIR = os.path.join(ROOT, "docs", "runbook")
 LEDGER = r"D:\research\hfdatalibrary\.claude\MISTAKES.md"
@@ -101,13 +102,13 @@ def load_state():
                 "obs_count, last_obs_date, last_error, upstream_vintage FROM unit_state"):
             out.setdefault(r[0], []).append(dict(
                 unit=r[1], status=r[2], last_success=r[3], last_attempt=r[4],
-                obs=r[5], last_obs=r[6], error=r[7], vintage=r[8]))
+                obs=r[5], last_obs=r[6], error=no_request_query(r[7]), vintage=r[8]))
         for r in con.execute(
                 "SELECT source_id, ts_utc, status, obs, dur_s, note FROM runs "
                 "ORDER BY ts_utc DESC"):
             runs.setdefault(r[0], [])
             if len(runs[r[0]]) < 5:
-                runs[r[0]].append(dict(ts=r[1], status=r[2], obs=r[3], dur=r[4], note=r[5]))
+                runs[r[0]].append(dict(ts=r[1], status=r[2], obs=r[3], dur=r[4], note=no_request_query(r[5])))
     except Exception:
         pass
     con.close()
