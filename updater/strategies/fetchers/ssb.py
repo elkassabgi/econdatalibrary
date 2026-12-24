@@ -999,7 +999,7 @@ def update(unit, since) -> Result:
                 resp = _post_data(sess, tid, {"query": query, "response": {"format": "json-stat2"}})
                 part_rows = _WIDTH.more(tid, parts, _part) if resp else []
             except Narrow as e:
-                tally.transient_unit(str(e))
+                e.book(tally)
                 time.sleep(RATE)
                 continue
             except TransientError as e:
@@ -1008,6 +1008,10 @@ def update(unit, since) -> Result:
                 continue
             throttle_streak = 0
             if not resp:
+                if why := _WIDTH.refused(tid):
+                    tally.transient_unit(why)
+                    time.sleep(RATE)
+                    continue
                 # 400/404 for periods that SSB's own metadata lists. A 403 stays as _post_data
                 # decided: printed and counted there, not a failure.
                 tally.missing_unit(SOURCE, tid, "HTTP 400 or 404 for its newer periods", refused=True,

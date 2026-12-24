@@ -573,6 +573,8 @@ def _query_table(sess, path, since_date):
     resp = _post_data(sess, path, body)
     time.sleep(RATE)
     if resp is None or resp is _NO_DATA:
+        if why := _WIDTH.refused(table):
+            raise Narrow(why)
         return [], "refused"
 
     def _part(q):
@@ -874,7 +876,7 @@ def update(unit, since) -> Result:
                 rows, outcome = _query_table(sess, tpath, since_date)
                 _WIDTH.book(tally, pref)
             except Narrow as e:
-                tally.transient_unit(str(e))
+                e.book(tally)
                 continue
             except TransientError:
                 # One flaky table can't strand the subject; record & keep going -> partial.

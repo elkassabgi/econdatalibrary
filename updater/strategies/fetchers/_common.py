@@ -24,6 +24,7 @@ import re
 import time
 
 from ...notes import REST_NOTE
+from ...notes import NOT_WHOLE_NOTE
 from ..base import LIST_NOTE, Result
 from ...errors import DefinitiveError, TransientError
 from . import _ended_tables
@@ -364,6 +365,8 @@ class Tally:
         self.unlisted_ids: list = []
         # HELD IN ONE SERIES, and the publisher lists more (_table_width.book). Not a failure of this pass.
         self.one_series: list = []
+        # NEW AT THE PUBLISHER AND TOO LARGE for a pass (_table_width.TooLarge). Not a failure; a load is needed.
+        self.too_large: list = []
         # "rest note: N units not asked until DATE" (rest_text), set by the cycle. finalize adds it to a partial.
         self.rest = ""
         # One short text about stored rows that this pass could not renew (_faostat). finalize adds it to a good pass.
@@ -557,8 +560,10 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
         unlisted = f"; {LIST_NOTE} {len(tally.unlisted_ids)} held, not in the publisher's list"
         print(f"[{source}] held, and not in the publisher's list any more ({len(tally.unlisted_ids)}), not asked: "
               + ", ".join(map(str, tally.unlisted_ids)), flush=True)
+    if tally.one_series or tally.too_large:
+        unlisted += (f"; {LIST_NOTE} {NOT_WHOLE_NOTE}: {len(tally.one_series)} held in one series, "
+                     f"{len(tally.too_large)} new and too large for a pass{_named(tally.too_large, 12, 400)}")
     if tally.one_series:
-        unlisted += f"; {LIST_NOTE} {len(tally.one_series)} table(s) held in one series, the publisher lists more"
         print(f"[{source}] held in one series, a load of the whole table is needed ({len(tally.one_series)}): "
               + ", ".join(tally.one_series), flush=True)
     rest = f"; {tally.rest}" if tally.rest else ""

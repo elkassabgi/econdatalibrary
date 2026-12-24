@@ -976,6 +976,8 @@ FALLBACK_NOT_A_PASS = ("locked", "window_stopped", "running")
 # listed - the unit itself may not run again for a month, and its row would stand in each mail until then.
 TABLES_GONE_HEAD = "  tables that left a publisher's file (we still serve their last content):"
 TABLES_GONE_H = 36
+NOT_WHOLE_HEAD = ("  tables that we do not hold whole - a load is needed, no pass repairs them (only the tables that the newest "
+                  "recorded pass asked are counted; the time is that pass's own, UTC):")
 
 
 def tables_gone_lines(runs, shown, mark, now) -> list:
@@ -1413,9 +1415,10 @@ def main() -> None:
     try:
         if _hist_err:
             raise _hist_err
-        from updater.notes import FALLBACK_USED_NOTE, TABLES_GONE_NOTE  # noqa: PLC0415
+        from updater.notes import FALLBACK_USED_NOTE, NOT_WHOLE_NOTE, TABLES_GONE_NOTE  # noqa: PLC0415
         _fbroute = fallback_route_lines(_hist, _shown, FALLBACK_USED_NOTE)
         _fbroute += tables_gone_lines(_hist, _shown, TABLES_GONE_NOTE, dt.datetime.now(dt.timezone.utc))
+        _fbroute += fallback_route_lines(_hist, _shown, NOT_WHOLE_NOTE, head=NOT_WHOLE_HEAD, width=600)
     except Exception as _fe:                                          # noqa: BLE001
         _fbroute = [f"  fallback routes: could not be read ({type(_fe).__name__}) - whether a unit ran on a "
                     f"fallback route is unknown this morning", ""]

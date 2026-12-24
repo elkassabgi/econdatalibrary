@@ -1286,7 +1286,7 @@ def update(unit, since) -> Result:
                 try:
                     parts = _WIDTH.plan(prefix, whole, meta["variables"], plan["tcode"], ing.parse_date, ing.MAX_CELLS)
                 except Narrow as e:
-                    tally.transient_unit(str(e))
+                    e.book(tally)
                     time.sleep(RATE)
                     continue
                 if parts[0] is not whole:
@@ -1353,6 +1353,10 @@ def update(unit, since) -> Result:
                 if is_rev:
                     rev_state[tpath] = {"at": today.isoformat(), "outcome": "transient"}
                     rev_dirty = True
+                time.sleep(RATE)
+                continue
+            if outcome == "rejected" and (why := _WIDTH.refused(prefix, len(resps) + 1)):
+                tally.transient_unit(why)
                 time.sleep(RATE)
                 continue
             if outcome == "rejected":

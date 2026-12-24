@@ -827,7 +827,7 @@ def update(unit, since) -> Result:
                 resp = _post_query(sess, tid, {"query": query_vars, "response": {"format": "json-stat2"}})
                 part_rows = _WIDTH.more(tid_clean, parts, _part) if resp is not None else []
             except Narrow as e:
-                tally.transient_unit(str(e))
+                e.book(tally)
                 continue
             except TransientError as e:
                 tally.transient_unit(f"{tid}: data POST failed — {str(e)[:150]}")
@@ -836,6 +836,9 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if resp is None:
+                if why := _WIDTH.refused(tid_clean):
+                    tally.transient_unit(why)
+                    continue
                 # 400/403 for periods that the table's own metadata lists. For a table that we
                 # hold these are new periods that we did not get, so it is not "current".
                 if _stem(tid) in held:

@@ -20,9 +20,11 @@ Width() answers three questions for one source:
           A table that read() set back gets the fetcher's own request from its newest stored date first, always: if
           one series really goes on alone, it is never held up by the others. more() then takes a part that brings
           this series alone as the answer that the others ended, and asks no other part.
-          A table of which NOTHING is stored is asked whole too, all periods in every value, in the same parts: its first
-          request took one value of each dimension once, and about 1,300 tables are held that way. Over NEW_CELLS, or
-          with one period over the limit, it is not asked at all and named (Narrow): a load in parts takes it.
+          A table of which NOTHING is stored is asked whole too, all periods in every value: its first request took one
+          value of each dimension once, and about 1,300 tables are held that way. All or nothing: a later pass follows
+          what is stored, and the oldest periods can hold fewer series than the table. A part that does not come, or a
+          refusal, stores nothing (Narrow). Over NEW_CELLS or NEW_PARTS, or with one period over the limit, it is not
+          asked at all (TooLarge): a load in parts takes it.
           A table held in ONE series stays in one series here; the note of the pass counts it (book), the log names it.
   Narrow  raised by plan() when one period in the stored grain is over the limit (for a table that was set back: only
           booked, the own request goes). The stored rows stay, the last date
@@ -47,12 +49,35 @@ PUBLISHER_CELLS = {"statfin": 120_000, "stat_slovenia": 50_000_000, "stat_estoni
 _DIM = re.compile(r":(?=[^:=]+=)")
 MOST_CELLS = 1_000_000       # of ours, for the memory and the time of one answer
 
-NEW_CELLS = 5_000_000        # a table that we never held and that is larger is not taken by a pass
+NEW_CELLS = 2_000_000        # a table that we never held and that is larger is not taken by a pass (memory: an estimate)
+NEW_PARTS = 40               # and not one that needs more requests
+# Decided as too large to hold: the log names them, the mail does not. {(source, table): reason}
+NOT_HELD = {("stat_latvia", "LV:OSP_PUB:ENT:UT:UTM:NPV031"):
+            "957 activities x 2,549 places of residence x 2,198 workplaces x 4 x 7 years = 150,130,002,792 cells"}
 
 
 class Narrow(TransientError):
     """The request would bring fewer series than are held, or the rows have the time axis in the key. The text names the
     table; the callers book it."""
+
+    def book(self, tally) -> None:
+        tally.transient_unit(str(self))
+
+
+class TooLarge(Narrow):
+    """A new table that a pass can not take. No failure: a failure in each pass would hide the next real one. The note of
+    the pass and the daily mail have its name until a load in parts has brought it, or until it stands in NOT_HELD."""
+
+    def __init__(self, source: str, table: str, why: str):
+        super().__init__(f"{table}: {why}")
+        self.source, self.table = source, table
+
+    def book(self, tally) -> None:
+        listed = (self.source, self.table) in NOT_HELD
+        if not listed:
+            tally.too_large.append(self.table)
+        tally.empty_unit(str(self))
+        print(f"[{self.source}] new table not taken{' (NOT_HELD)' if listed else ''}: {self}", flush=True)
 
 
 class Width:
@@ -62,7 +87,9 @@ class Width:
         self.keys: dict[str, list] = {}       # table -> the keys of these series
         self.newest: dict[str, dt.date] = {}  # table that read() set back -> its newest stored date
         self.left: dict[str, str] = {}        # table -> what this pass did not ask
+        self.series: dict[str, int] = {}      # table -> series stored, the ended ones too
         self.one: dict[str, int] = {}         # table held in one series -> the series that the publisher lists
+        self.new: dict[str, int] = {}         # table of which nothing is stored, asked whole -> its requests
 
     def limit(self, ours: int) -> int:
         """The publisher's limit less a tenth, never under the fetcher's own."""
@@ -73,6 +100,7 @@ class Width:
         ends: dict[str, Counter] = {}
         for key, d in last.items():
             ends.setdefault(table_of(key), Counter())[d] += 1
+        self.series.update({t: sum(n.values()) for t, n in ends.items()})
         full: dict[str, dt.date] = {}
         for table, n in ends.items():
             self.newest.pop(table, None)
@@ -105,6 +133,7 @@ class Width:
         held = self.held.get(table, 0)
         self.left.pop(table, None)
         self.one.pop(table, None)
+        self.new.pop(table, None)
         sizes = {v.get("code"): len(v.get("values") or []) for v in variables if v.get("values")}
         asked = {q["code"]: q["selection"]["values"] for q in query}
         dims = [c for c in asked if c != time_code]
@@ -112,7 +141,7 @@ class Width:
         if time_code in asked and held < 2:
             whole = prod(sizes.get(c, 1) for c in dims)
             if held:
-                if whole > 1:
+                if whole > 1 and self.series.get(table, held) < 2:
                     self.one[table] = whole
                 return [query]
             return [query] if n >= whole else self._new(table, query, variables, time_code, parse, ours, whole)
@@ -146,16 +175,23 @@ class Width:
         listed, limit = {v.get("code"): list(v.get("values") or []) for v in variables}, self.limit(ours)
         times = sorted(next(q for q in query if q["code"] == time_code)["selection"]["values"],
                        key=lambda c: parse(c) or dt.date.max)
-        if whole > limit or whole * len(times) > NEW_CELLS:
-            raise Narrow(f"{table}: a new table of {whole:,} series and {len(times):,} periods, over the limit of "
-                         + (f"{limit:,} cells for one period" if whole > limit else f"{NEW_CELLS:,} cells for a new table")
-                         + " - nothing stored, a load in parts is needed")
         step = limit // whole
-        parts = [times[i:i + step] for i in range(0, len(times), step)]
-        if len(parts) > MAX_PARTS:
-            self.left[table] = f"{sum(len(p) for p in parts[MAX_PARTS:])} newer period(s)"
+        parts = [times[i:i + step] for i in range(0, len(times), step)] if step else []
+        if not parts or whole * len(times) > NEW_CELLS or len(parts) > NEW_PARTS:
+            why = (f"{limit:,} cells for one period" if not parts else f"{NEW_CELLS:,} cells for a new table"
+                   if whole * len(times) > NEW_CELLS else f"{NEW_PARTS} requests for a new table")
+            raise TooLarge(self.source, table, f"a new table of {whole:,} series and {len(times):,} periods, over the limit "
+                                               f"of {why} - nothing stored, a load in parts is needed")
+        self.new[table] = len(parts)
         return [[{"code": q["code"], "selection": {"filter": "item", "values":
-                  part if q["code"] == time_code else listed[q["code"]]}} for q in query] for part in parts[:MAX_PARTS]]
+                  part if q["code"] == time_code else listed[q["code"]]}} for q in query] for part in parts]
+
+    def refused(self, table: str, part: int = 1) -> str:
+        """The sentence for a new table whose request the publisher refused, or "" for any other table."""
+        if table not in self.new:
+            return ""
+        return (f"{table}: a new table, request {part} of {self.new[table]} for all its values did not come - "
+                f"nothing stored")
 
     def alone(self, table: str, rows: list) -> bool:
         """A part of a table that was set back brought one series or none: the others ended there too, nothing is owed."""
@@ -177,6 +213,8 @@ class Width:
                 got = None
                 print(f"[{self.source}] {table}: part {i + 2} did not come - {str(e)[:120]}", flush=True)
             if got is None:
+                if table in self.new:
+                    raise Narrow(self.refused(table, i + 2))
                 self.left[table] = f"{len(queries) - i} of {len(queries) + 1} parts"
                 break
             if self.alone(table, got):

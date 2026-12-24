@@ -1120,6 +1120,8 @@ def _fetch_with_meta(sess, url, meta, path, prefix, since_date):
     resp = _post_data(sess, url, body)
     _pause(sess)
     if resp is None:
+        if why := _WIDTH.refused(prefix):
+            raise Narrow(why)
         # PxWeb rejected the query (400/403). On an incremental tail this is benign
         # (treat as quiet); on a full fetch of a table with no history it's empty.
         return [], ("quiet" if since_date is not None else "empty")
@@ -1320,7 +1322,7 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
                 rows, outcome = _fetch_table(sess, db, tpath, prefix, since_date, dl=dl)
                 _WIDTH.book(tally, prefix)
             except Narrow as e:
-                tally.transient_unit(str(e))
+                e.book(tally)
                 last_done, first, streak = _work_key((db, t)), False, 0
                 continue
             except BudgetCut as e:

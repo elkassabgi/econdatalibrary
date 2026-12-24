@@ -745,7 +745,7 @@ def update(unit, since) -> Result:
                 resp, http400 = _post_data(sess, url, {
                     "query": query_vars, "response": {"format": "json-stat2"}})
             except Narrow as e:
-                tally.transient_unit(str(e))
+                e.book(tally)
                 continue
             except TransientError as e:
                 tally.transient_unit(f"{tpath}: data POST failed — {str(e)[:130]}")
@@ -754,6 +754,9 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if http400 or not resp:
+                if why := _WIDTH.refused(tpath):
+                    tally.transient_unit(why)
+                    continue
                 # 400/404 on the POST (oversized or invalid query) for periods that the
                 # table's own metadata lists; existing data untouched.
                 tally.missing_unit(SOURCE, tpath, "query refused (HTTP 400 or 404) or an empty answer",
@@ -767,7 +770,11 @@ def update(unit, since) -> Result:
                     got, bad = _post_data(sess, url, {"query": q, "response": {"format": "json-stat2"}})
                     time.sleep(RATE)
                     return None if bad or not got else _parse_jsonstat2(got, tpath, meta_time_code)
-                rows += _WIDTH.more(tpath, parts, _part)
+                try:
+                    rows += _WIDTH.more(tpath, parts, _part)
+                except Narrow as e:                      # a new table, all or nothing
+                    e.book(tally)
+                    continue
             _WIDTH.book(tally, tpath)
             if why := _pxweb.time_in_key(rows, tpath, meta_time_code):
                 tally.transient_unit(why)

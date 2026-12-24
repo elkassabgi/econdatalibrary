@@ -590,7 +590,7 @@ def update(unit, since) -> Result:
             resp = _post_json(sess, url, {"query": query_vars, "response": {"format": "json-stat2"}})
             part_rows = [] if resp is _TOO_LARGE or resp is None else _WIDTH.more(dbid, parts, _part)
         except Narrow as e:
-            tally.transient_unit(str(e))
+            e.book(tally)
             time.sleep(RATE)
             continue
         except RetryAfterStop as e:
@@ -602,6 +602,10 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
             continue
         if resp is _TOO_LARGE or resp is None:
+            if why := _WIDTH.refused(dbid):
+                tally.transient_unit(why)
+                time.sleep(RATE)
+                continue
             # 403 (query too big — should be rare since aggregate branch caps cells) or
             # 400/404 on the query: treat as legitimately empty for this run, existing
             # data untouched. Not structural: the table still answers metadata.

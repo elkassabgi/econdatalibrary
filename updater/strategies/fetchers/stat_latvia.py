@@ -351,6 +351,8 @@ def _query_table_delta(sess, table_info, boundary):
     time.sleep(RATE)
     if resp is None:
         # 400/403: selection rejected.
+        if why := _WIDTH.refused(prefix):
+            raise Narrow(why)
         return [], "refused" if had_history else "empty"
 
     # Thread the RESOLVED axis code as the parser's authoritative time_code (the same
@@ -516,7 +518,7 @@ def update(unit, since) -> Result:
                 rows, st = _query_table_delta(sess, t, boundary)
                 _WIDTH.book(tally, pref)
             except Narrow as e:
-                tally.transient_unit(str(e))
+                e.book(tally)
                 continue
             except TransientError as e:
                 # -> run becomes 'partial'; existing data untouched

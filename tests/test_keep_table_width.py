@@ -35,8 +35,10 @@ DAY = lambda y: dt.date(y, 12, 31)  # noqa: E731
 class Pub:
     """The publisher: its regions, its years, and each request it got as {dimension: values}."""
 
-    def __init__(self, reg=REG, years=tuple(OLD + NEW), refuse_after=None):
+    def __init__(self, reg=REG, years=tuple(OLD + NEW), refuse_after=None, first=None):
+        """`first`: {year: series that have a number then}; the other cells of the year are empty."""
         self.reg, self.years, self.asked, self.refuse_after = list(reg), [str(y) for y in years], [], refuse_after
+        self.first = first or {}
 
     def variables(self, tcode):
         return [{"code": "REG", "text": "REG", "values": self.reg, "valueTexts": self.reg},
@@ -50,7 +52,14 @@ class Pub:
             return None
         ids = [c for c, _ in sel]
         cells = list(itertools.product(*[v for _, v in sel]))
-        return {"class": "dataset", "id": ids, "size": [len(v) for _, v in sel], "value": [1.0 + i for i in range(len(cells))],
+        at = {c: i for i, c in enumerate(ids)}
+        year = next(i for i, c in enumerate(ids) if c not in ("REG", "SEX"))
+
+        def number(i, cell):
+            n = self.first.get(int(cell[year]))
+            return None if n is not None and self.reg.index(cell[at["REG"]]) * 3 + SEX.index(cell[at["SEX"]]) >= n else 1.0 + i
+        return {"class": "dataset", "id": ids, "size": [len(v) for _, v in sel],
+                "value": [number(i, c) for i, c in enumerate(cells)],
                 "role": {"time": [ids[-1]]},
                 "dimension": {c: {"label": c, "category": {"index": {x: i for i, x in enumerate(v)},
                                                            "label": {x: x for x in v}}} for c, v in sel}}
@@ -433,12 +442,45 @@ def test_a_new_table_over_the_limit_comes_whole(env):
     assert [y for _, ys in _mine(pub) for y in ys] == [str(y) for y in OLD + NEW], "the oldest first, each one time"
 
 
-def test_a_new_table_with_one_period_over_the_limit_is_named_and_not_cut(env):
+def test_a_new_table_with_one_period_over_the_limit_is_named_and_not_cut(env, capsys):
     _another_table(env)
     pub = Pub()
     res = env.run(pub, limit=30)
     assert _mine(pub) == [] and _of_table(env) == {}, pub.widths()
-    assert res.status == "partial" and f"{env.name}: a new table of 36 series and 5 periods" in res.error, res.error
+    assert res.status != "partial", res.error
+    held = 1 if env.source == "statfin" else 0            # it asks the other table for its last period again
+    assert f"tables not held whole: {held} held in one series, 1 new and too large for a pass [" in res.error, res.error
+    assert "a new table of 36 series and 5 periods" in capsys.readouterr().out
+
+
+def test_a_table_that_is_decided_as_too_large_is_in_the_log_only(env, monkeypatch, capsys):
+    _another_table(env)
+    monkeypatch.setattr(W, "NOT_HELD", {(env.m._WIDTH.source, x): "why" for x in (env.name, env.prefix)})
+    res = env.run(Pub(), limit=30)
+    assert "1 new and too large" not in (res.error or "") and "(NOT_HELD)" in capsys.readouterr().out, res.error
+
+
+def test_a_new_table_whose_part_does_not_come_is_not_stored_and_comes_whole_later(env):
+    """The oldest periods hold one series: a stored beginning would keep the table at one series for ever."""
+    _another_table(env)
+    first = {OLD[0]: 1, OLD[1]: 1}
+    res = env.run(Pub(refuse_after=3, first=first))
+    assert _of_table(env) == {}, (res.status, res.error)
+    assert res.status == "partial" and env.name.split("/")[-1] in res.error, res.error
+    res = env.run(Pub(first=first))
+    assert _of_table(env) == {OLD[0]: 1, OLD[1]: 1, OLD[2]: 36, NEW[0]: 36, NEW[1]: 36}, (res.status, res.error)
+
+
+def test_a_new_table_that_is_refused_is_named(env):
+    _another_table(env)
+    res = env.run(Pub(refuse_after=0))
+    assert _of_table(env) == {} and res.status == "partial" and env.name.split("/")[-1] in res.error, (res.status, res.error)
+
+
+def test_a_new_table_whose_first_periods_are_empty_comes_whole(env):
+    _another_table(env)
+    res = env.run(Pub(first={y: 0 for y in OLD}))
+    assert _of_table(env) == {y: 36 for y in NEW}, (res.status, res.error)
 
 
 def test_a_table_held_in_one_series_is_counted_in_the_note(env, capsys):
@@ -446,22 +488,41 @@ def test_a_table_held_in_one_series_is_counted_in_the_note(env, capsys):
         pytest.skip("it holds back the other series and names the table: not in the note, in the failure")
     env.store([], one=OLD)
     res = env.run(Pub())
-    assert "list note: 1 table(s) held in one series, the publisher lists more" in res.error, res.error
+    assert "list note: tables not held whole: 1 held in one series, 0 new and too large for a pass" in res.error, res.error
     assert f"{env.name} (1 of 36)" in capsys.readouterr().out
 
 
-def test_a_new_table_of_too_many_cells_or_parts():
+def test_a_new_table_of_too_many_cells_or_parts(monkeypatch):
     w = W.Width("scb")
     v = [{"code": "A", "values": [str(i) for i in range(40)]}, {"code": "T", "values": [str(y) for y in range(1990, 2020)]}]
     q = [{"code": "A", "selection": {"filter": "item", "values": ["0"]}},
          {"code": "T", "selection": {"filter": "item", "values": v[1]["values"]}}]
     day = lambda c: dt.date(int(c), 1, 1)  # noqa: E731
     parts = w.plan("t", q, v, "T", day, 50)
-    assert [p[1]["selection"]["values"] for p in parts] == [[str(y)] for y in range(1990, 1990 + W.MAX_PARTS)]
-    assert all(p[0]["selection"]["values"] == v[0]["values"] for p in parts) and w.left["t"].startswith("18 newer")
-    old, W.NEW_CELLS = W.NEW_CELLS, 1199
-    try:
-        with pytest.raises(W.Narrow, match="over the limit of 1,199 cells for a new table"):
-            w.plan("t", q, v, "T", day, 50)
-    finally:
-        W.NEW_CELLS = old
+    assert [p[1]["selection"]["values"] for p in parts] == [[str(y)] for y in range(1990, 2020)] and not w.left
+    assert all(p[0]["selection"]["values"] == v[0]["values"] for p in parts)
+    for name, n, words in (("NEW_CELLS", 1199, "over the limit of 1,199 cells for a new table"),
+                           ("NEW_PARTS", 29, "over the limit of 29 requests for a new table")):
+        with monkeypatch.context() as m:
+            m.setattr(W, name, n)
+            with pytest.raises(W.TooLarge, match=words):
+                w.plan("t", q, v, "T", day, 50)
+
+
+def test_a_table_whose_other_series_ended_is_not_called_one_series():
+    w = W.Width("scb")
+    last = {f"t:A={i}": dt.date(2020, 1, 1) for i in range(5)} | {"t:A=9": dt.date(2024, 1, 1), "t:A=8": dt.date(2023, 1, 1)}
+    w.read(last, lambda k: "t", {"t": dt.date(2024, 1, 1)})
+    v = [{"code": "A", "values": [str(i) for i in range(10)]}, {"code": "T", "values": ["2025"]}]
+    q = [{"code": "A", "selection": {"filter": "item", "values": ["9"]}},
+         {"code": "T", "selection": {"filter": "item", "values": ["2025"]}}]
+    assert w.held["t"] == 1 and w.plan("t", q, v, "T", lambda c: dt.date(int(c), 1, 1), 5) == [q] and not w.one
+
+
+def test_the_mail_prints_the_tables_that_are_not_whole():
+    from updater import send_digest as sd
+    from updater.notes import NOT_WHOLE_NOTE
+    run = {"source_id": "scb", "unit_id": "_all", "status": "ok", "ts_utc": "2026-12-25T03:00:00+00:00",
+           "note": f"+5 new rows; list note: {NOT_WHOLE_NOTE}: 3 held in one series, 1 new and too large for a pass [AM/T1]"}
+    out = sd.fallback_route_lines([run], {("scb", "_all")}, NOT_WHOLE_NOTE, head=sd.NOT_WHOLE_HEAD, width=600)
+    assert out[0] == sd.NOT_WHOLE_HEAD and "AM/T1" in out[1]

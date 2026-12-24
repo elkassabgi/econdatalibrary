@@ -541,7 +541,7 @@ def update(unit, since) -> Result:
             try:
                 rows, transient = _fetch_table_rows(tid)
             except Narrow as e:
-                tally.transient_unit(str(e))   # -> partial; NOT marked processed: it stays owed, by name
+                e.book(tally)   # -> partial; NOT marked processed: it stays owed, by name
                 continue
             if transient:
                 tally.transient_unit(tid)  # -> partial; table NOT marked processed; requeued (named)
