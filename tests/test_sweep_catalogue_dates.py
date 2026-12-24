@@ -293,7 +293,7 @@ def test_the_bytes_in_memory_are_bounded():
             time.sleep(0.1)
             with lock:
                 now.remove(size)
-    ts = [threading.Thread(target=hold, args=(s,)) for s in [40] * 6 + [500] * 3]
+    ts = [threading.Thread(target=hold, args=(s,), daemon=True) for s in [40] * 6 + [500] * 3]
     for t in ts:
         t.start()
     for t in ts:

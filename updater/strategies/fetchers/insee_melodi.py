@@ -507,6 +507,7 @@ def _duck():
         con.execute(f"SET temp_directory='{_sq(spill)}'")
         con.execute(f"SET max_temp_directory_size='{merge._bounded_temp_cap(spill, None) // 1_000_000}MB'")
     except Exception:
+        con.interrupt()
         con.close()
         shutil.rmtree(spill, ignore_errors=True)
         raise
@@ -542,6 +543,7 @@ def _partition_profile(path) -> dict | None:
         s_norm = con.execute(f"SELECT count(*) FROM (SELECT DISTINCT {_SQL_NORM} AS k, obs_date FROM {src})").fetchone()[0]
     finally:
         if con is not None:
+            con.interrupt()
             con.close()
         if spill:
             shutil.rmtree(spill, ignore_errors=True)
@@ -1487,6 +1489,7 @@ class _Pass:
                                    ).fetchone()[0])
         finally:
             if con is not None:
+                con.interrupt()
                 con.close()
             if spill:
                 shutil.rmtree(spill, ignore_errors=True)
@@ -2161,7 +2164,9 @@ class _Pass:
                     s = stored_local.replace("\\", "/").replace("'", "''")
                     n_s, mx_s = con.execute(f"SELECT count(*), max(obs_date) FROM read_parquet('{s}')").fetchone()
                     stored_stats = (int(n_s), mx_s.isoformat() if mx_s else None)
+                con.interrupt()
                 con.close()
+                con = None                       # interrupt() of a closed connection raises
                 # k3 (a kill after the publish, before the state write): the re-finalize finds nothing new,
                 # but the served object is no longer the one this finalize started from - so the flow's CSV
                 # is still owed, and it goes into changed_keys.
@@ -2218,6 +2223,7 @@ class _Pass:
                                         "maxyear_rows": (fe.get("served") or {}).get("maxyear_rows", 0)}
             finally:
                 if con is not None:
+                    con.interrupt()
                     con.close()
                 if fspill:
                     shutil.rmtree(fspill, ignore_errors=True)

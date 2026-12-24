@@ -403,7 +403,11 @@ class Handler(BaseHTTPRequestHandler):
             # optionally date-windowed when an obs_date column exists.
             return self._native_csv(series_id, res, table, qs)
 
-        tidy = _resolve.native_to_tidy(res, table)
+        try:
+            shown = _resolve.csv_rows(res, table)
+        except _resolve.NoNumbers as e:
+            return self._error(404, "no_published_values", series_id=series_id, detail=e.sentence)
+        tidy = _resolve.native_to_tidy(res, shown)
         # Canonical long CSV: series_id,obs_date,value. The series_id column is
         # EXACTLY what econdl._resolve.native_to_tidy emits -- the NATIVE key (or,
         # for filename-identity sources, the stamped catalog id) -- NOT the

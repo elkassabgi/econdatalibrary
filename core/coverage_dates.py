@@ -148,6 +148,13 @@ def note(series_id: str, body: bytes) -> None:
         _noted[sid] = s
 
 
+def forget(series_ids) -> None:
+    """These ids have no published number now (state table csv_no_numbers): dates noted before must not be booked."""
+    with _lock:
+        for sid in series_ids:
+            _noted.pop(str(sid), None)
+
+
 def book(at_least: int = 1) -> bool:
     """Move what was noted to the state, in one transaction, when `at_least` CSVs wait. Call it from the thread that
     owns the store. False when it failed: then the dates stay in memory and the next call tries again."""
