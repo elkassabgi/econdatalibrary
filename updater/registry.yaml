@@ -9818,7 +9818,8 @@ sources:
       not a stalled fetch.
       Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
       success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
-      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass.
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (7,153 of 7,713 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 624 observed cursors, all
       older than 730 d, against 7,764 series). They are excluded from the recency signal, and without this claim
@@ -9876,7 +9877,8 @@ sources:
       not a stalled fetch.
       Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
       success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
-      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GLE starts a pass.
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GLE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (5,911 of 6,210 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 606 observed cursors, all
       older than 730 d, against 6,536 series). They are excluded from the recency signal, and without this claim
@@ -9932,7 +9934,8 @@ sources:
       refreshes (rv_coverage.out, 2026-11-24).
       Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
       success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
-      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for RP starts a pass.
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for RP starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       When it does, withdraw this claim.
       Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z): that is the re-probe
       date, before the next regular annual tick (about 2027-07-03). RP's next update on last
@@ -9997,7 +10000,8 @@ sources:
       code refreshes (rv_coverage.out, 2026-11-24).
       Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
       success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
-      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for IC starts a pass.
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for IC starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       IC was last updated 2026-04-17, so its next update on last year's timing is about 2027-04-17,
       inside this claim's life: the weekly look should find it. When it does, withdraw this claim.
       Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z), before the next
@@ -10064,7 +10068,8 @@ sources:
       not a stalled fetch.
       Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
       success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
-      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass.
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (2,608 of 2,900 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 340 observed cursors, all
       older than 730 d, against 2,935 series). They are excluded from the recency signal, and without this claim
@@ -10120,7 +10125,8 @@ sources:
       not a stalled fetch.
       Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
       success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
-      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GN starts a pass.
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GN starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       This source has no forward-dated values (0 on the 2026-10-10 state copy), so without this
       claim the data clock fires at the 2026-12-31 gate (2024-01-01 + 1,095 d).
       Lapses to ATTENTION 180 days after checked (after 2027-05-25T00:00Z), and stops applying the
@@ -10206,7 +10212,8 @@ sources:
       not a stalled fetch.
       Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
       success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
-      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GT starts a pass.
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GT starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (2,198 of 2,857 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 767 observed cursors, all
       older than 730 d, against 2,955 series). They are excluded from the recency signal, and without this claim
@@ -10261,7 +10268,8 @@ sources:
       2026-11-24).
       Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
       success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
-      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for RP starts a pass.
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for RP starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       When it does, withdraw this claim.
       Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z): that is the re-probe
       date, before the next regular annual tick (about 2027-07-03). RP's next update on last
@@ -10316,7 +10324,8 @@ sources:
       not a stalled fetch.
       Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
       success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
-      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass.
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (1,394 of 1,485 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 91 observed cursors, all
       older than 730 d, against 1,484 series). They are excluded from the recency signal, and without this claim
@@ -10366,7 +10375,8 @@ sources:
       not a stalled fetch.
       Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
       success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
-      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass.
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (311 of 324 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 19 observed cursors, all
       older than 730 d, against 325 series). They are excluded from the recency signal, and without this claim

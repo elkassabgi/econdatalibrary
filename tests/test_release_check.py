@@ -53,6 +53,7 @@ class Fake:
 
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
+    monkeypatch.setattr(ask_again, "NEEDS_COPY", frozenset())     # the hold has its own tests below
     for k in ("AQUEDUCT_BACKEND", "AQUEDUCT_LIVE_ONLY", "GITHUB_ACTIONS", "AQUEDUCT_RUN_LOCATION",
               "AQUEDUCT_RUN_BUDGET_MIN", "AQUEDUCT_UNIT_TIMEOUT_MIN", "AQUEDUCT_DERIVE_BUDGET_MIN", "ECONDL_DATA"):
         monkeypatch.delenv(k, raising=False)
@@ -233,6 +234,55 @@ def test_the_admitted_units():
                                                   "ic", "oa", "qa", "qcl", "ql", "qp", "rp")}
     reg = {e["source_id"]: e for e in registry.load()["sources"]}
     assert all(reg[s]["cadence"] in base.RELEASE_CHECK_DAYS for s in got)
+
+
+# ---- held until a proved copy of the store file exists (ask_again.NEEDS_COPY)
+HELD = {"wgi"} | {f"fao_{s}" for s in ("ep", "fo", "ga", "gb", "ge", "gf", "gn", "gr", "gt", "gy", "ic", "oa", "qa", "qcl", "ql",
+                                       "qp", "rp", "et", "pp")}
+REAL_NEEDS_COPY = ask_again.NEEDS_COPY
+
+
+def test_the_list_of_units_without_a_copy():
+    """A name goes out when a proved copy of its store file exists, and then out of here too."""
+    assert REAL_NEEDS_COPY == HELD and len(HELD) == 20
+    reg = {e["source_id"]: e for e in registry.load()["sources"]}
+    assert all(reg[s]["cadence"] in ask_again.WAIT_DAYS for s in HELD)
+
+
+def test_a_held_unit_is_not_looked_at_and_its_row_does_not_move(rig, monkeypatch):
+    monkeypatch.setattr(ask_again, "NEEDS_COPY", REAL_NEEDS_COPY)
+    f = Fake("rel:B")
+    rig.seed("rel:A")
+    before, runs = rig.row(), rig.runs()
+    rig.tick(f)
+    assert (f.probes, f.fetches) == (0, 0) and rig.row() == before and rig.runs() == runs
+
+
+def test_a_held_unit_is_in_the_mail_with_its_reason_and_the_other_rule_does_not_start_it(rig, monkeypatch):
+    """Quiet, cheap and long not asked: without the hold ask_again would start an ordinary pass of it."""
+    f = Fake(None)
+    monkeypatch.setattr(ask_again, "NEEDS_COPY", REAL_NEEDS_COPY)
+    rig.seed("rel:A")
+    rig.store.upsert_unit(SID, "_all", status="no_change")
+    rig.store.log_run(SID, "_all", "no_change", obs=0, dur_s=5.0)
+    rig.tick(f)
+    assert f.fetches == 0
+    got = rig.store.db.execute("SELECT verdict, why_not FROM ask_again_check WHERE source_id='wgi'").fetchall()
+    assert [tuple(r) for r in got] == [("held", "its store file has no proved copy yet")]
+    text = "\n".join(ask_again.ask_again_lines(rig.store.db, NOW))
+    assert "its store file has no proved copy yet: wgi (not before 2027-06-" in text
+
+
+def test_a_held_unit_takes_no_place_of_the_three(rig, monkeypatch):
+    many = [e["source_id"] for e in registry.load()["sources"]
+            if e.get("live") and e["source_id"].startswith("fao_") and e["source_id"] in HELD][:5]
+    monkeypatch.setattr(ask_again, "NEEDS_COPY", frozenset(many[:2]))
+    for s in many:
+        rig.seed("rel:A", source=s)
+    f = Fake("rel:B")
+    rig.tick(f, sources=many)
+    assert f.fetches == 3
+    assert [rig.row(s)["last_attempt_utc"] == _ago(149) for s in many] == [True, True, False, False, False]
 
 
 # ---- the date-tail strategy: a question for a unit that always fetches its tail

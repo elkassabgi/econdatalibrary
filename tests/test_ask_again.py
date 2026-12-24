@@ -144,7 +144,7 @@ def rig(tmp_path, monkeypatch):
         by.setdefault(u.source_id, []).append(u)
     names = sorted(s for s, us in by.items() if len(us) == 1 and us[0].cadence == "annual" and not s.startswith("imf_")
                    and us[0].strategy == "overwrite_if_changed" and not orchestrate._protected(us[0])
-                   and not (us[0].config or {}).get("window_stop"))[:5]
+                   and not (us[0].config or {}).get("window_stop") and s not in ask_again.NEEDS_COPY)[:5]
     assert len(names) == 5
 
     class R:

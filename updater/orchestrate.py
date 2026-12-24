@@ -1176,7 +1176,9 @@ def _release_check(strat, unit, us, store, now, started: int, dry: bool) -> bool
     It never ends the run: every error is caught, printed, and the regular schedule decides. "same" stamps
     last_attempt_utc and nothing else: that is the time we last looked. It is no success (last_success_utc stays, so
     the regular annual pass still downloads) and no runs row (no work was done). "unknown" stamps nothing: we did not
-    see the publisher's release, so a later pass looks again."""
+    see the publisher's release, so a later pass looks again. A unit without a proved copy is not looked at at all."""
+    if unit.source_id in ask_again.NEEDS_COPY:
+        return False
     try:
         with _unit_deadline(unit.key + " (release check)", _unit_window_min()):
             verdict, text = strat.release_check(unit, us, now)
@@ -1261,9 +1263,10 @@ def _ask_again_plan(units, store, reg_by_id, costs, now, force, dry, current=Non
 
 
 def _has_question(unit) -> bool:
-    """Does its fetcher answer the cheap question of the release check?"""
+    """Is its fetcher asked the cheap question of the release check? Not while the unit waits for a copy (ask_again.NEEDS_COPY)."""
     from .strategies.base import RELEASE_CHECK_DAYS, checks_releases
-    return unit.cadence in RELEASE_CHECK_DAYS and checks_releases(get_fetcher(unit.source_id))
+    return (unit.source_id not in ask_again.NEEDS_COPY and unit.cadence in RELEASE_CHECK_DAYS
+            and checks_releases(get_fetcher(unit.source_id)))
 
 
 def _health_newest_observed(store, source_id, entry, now):

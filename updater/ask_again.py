@@ -33,8 +33,15 @@ NO_ANSWER_DAYS = 3.0        # a cheap question without an answer for this long i
 HISTORY_RUNS = 5
 HOLD_STATUSES = ("partial", "killed_external")
 
+# A new edition of these replaces values that we published, over all years, and only a copy brings the old ones back. So neither
+# this rule nor the release check (orchestrate._release_check) starts a pass of them. A name goes out of this list when a proved
+# copy of its store file exists. A forced run and the regular annual pass are not held.
+NEEDS_COPY = frozenset({"wgi", "fao_ep", "fao_fo", "fao_ga", "fao_gb", "fao_ge", "fao_gf", "fao_gn", "fao_gr", "fao_gt", "fao_gy",
+                        "fao_ic", "fao_oa", "fao_qa", "fao_qcl", "fao_ql", "fao_qp", "fao_rp", "fao_et", "fao_pp"})
+
 # Held by name: (test, reason). The regular schedule is the only one that asks these publishers.
-HOLD_NAMES = ((lambda sid: sid.startswith("imf_"), "this publisher is asked on the regular schedule only"),)
+HOLD_NAMES = ((lambda sid: sid.startswith("imf_"), "this publisher is asked on the regular schedule only"),
+              (lambda sid: sid in NEEDS_COPY, "its store file has no proved copy yet"))
 
 
 def quiet_reason(unit, us, newest_obs, data_cadence, now):
