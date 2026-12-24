@@ -1,7 +1,7 @@
 """Read whole PxWeb tables from the publisher into a folder, in pieces: every value of every list.
 
     python tools/load_pxweb_whole.py --source scb --tables LIST --out FOLDER [--most N] [--only LIST=CODE,CODE]
-    python tools/load_pxweb_whole.py --source scb --out FOLDER --check
+    python tools/load_pxweb_whole.py --source scb --out FOLDER --check [--tables LIST]
 
 The updater asks a table above its cell limit for all periods but ONE value of each other list (scb.py `_build_query`,
 ingest_scb.py `query_table`), so a large table is held in part. This program reads such a table whole. It writes only
@@ -12,15 +12,19 @@ LIST has one table a line: the publisher's path, for example `HA/HA0201/HA0201B/
   pieces.jsonl  one line for each finished piece: number, cells asked, cells received, how many are empty or zero, the
                 publisher's `updated` time, the place and the sha256 in pieces.bin. The last line of a number counts
   pieces.bin    the answers as they came, one gzip member for each piece
-  done.json     written last: cells asked = cells received = the product of the lists, else it is not written
+  done.json     written last: cells asked = cells received = the product of the lists that the publisher has NOW, and all
+                pieces from one version of the table; else it is not written
 
 Stop and go on: a line is written after its piece is safe on the disk; a second start cuts what has no line and goes on
-with the first piece that is missing. A file STOP in FOLDER ends the run after the piece at hand.
+with the first piece that is missing. The metadata is read again before a table goes on and before it is finished. New
+codes in one list (a new month) are read into the folder `plus` of the table; any other change of the lists begins the
+table again, and its old folder gets another name. A file STOP in FOLDER ends the run after the piece at hand.
 Polite: one request at a time, a gap after each answer, one process for each source. HTTP 403 or 429 ends the run and
-no other run starts on that UTC day. A server error is asked again after 30, 120 and 300 s, then the run ends.
+no other run starts on that UTC day; that mark and the lock are in one place of this computer for all FOLDERs. A server error is asked again after 30, 120 and 300 s, then the run ends.
 An answer with other codes, another number of cells or another order than asked ends the run: it is a fault, not a note.
 
-Exit codes: 0 all tables of LIST are done, 1 a table was refused by the publisher or --check found a fault, 3 stopped
+Exit codes: 0 all tables of LIST are done, 1 a table was refused by the publisher, or is still not of one version (the
+next start reads its old pieces again), or --check found a fault or a table of LIST that is not finished, 3 stopped
 for the day by the publisher, 4 the publisher does not answer or answers wrongly, 5 ended on request (STOP, --most, a
 closed window, little disk)."""
 from __future__ import annotations
@@ -35,6 +39,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 from math import ceil, prod
 from urllib.parse import quote
@@ -51,7 +56,7 @@ SOURCES = {
 }
 UA = {"User-Agent": "catalogue-list-reader/1.0"}
 WAITS = (30, 120, 300)
-REFRESH_MOST = 2000          # pieces of a table that are read again when the publisher changed it during the reading
+ROUNDS = 3                   # how often the old pieces are read again when the publisher changes a table during the reading
 
 
 class Stop(Exception):
@@ -62,6 +67,10 @@ class Stop(Exception):
 
 class Refused(Exception):
     """The publisher has no such table, or refuses the question (400, 404)."""
+
+
+class Unfinished(Exception):
+    """The table is read, but not of one version."""
 
 
 def now() -> str:
@@ -129,7 +138,7 @@ def read_answer(body: bytes, asked) -> dict:
     j = json.loads(body.decode("utf-8-sig"))
     if j.get("id") != [c for c, _ in asked]:
         raise ValueError(f"lists {j.get('id')}, asked {[c for c, _ in asked]}")
-    for (code, vals), size in zip(asked, j["size"]):
+    for (code, vals), size in zip(asked, j["size"], strict=True):
         index = j["dimension"][code]["category"]["index"]
         got = index if isinstance(index, list) else [c for c, _ in sorted(index.items(), key=lambda x: x[1])]
         if got != vals or size != len(vals):
@@ -183,6 +192,27 @@ class Http:
         raise Stop(4, f"no answer: {why}")
 
 
+def read_meta(http, table: str) -> dict:
+    body = http.ask(table)
+    try:
+        return json.loads(body.decode("utf-8-sig"))
+    except ValueError as e:
+        raise Stop(4, f"{table}: the metadata is not JSON: {e}") from None
+
+
+def added(old, new) -> dict | None:
+    """What the lists `new` have more than `old`: {} nothing, {list: codes} new codes in ONE list, None another change."""
+    if [c for c, _ in old] != [c for c, _ in new]:
+        return None
+    more = {}
+    for (code, a), (_, b) in zip(old, new):
+        if [x for x in b if x in set(a)] != a:
+            return None
+        if len(b) > len(a):
+            more[code] = [x for x in b if x not in set(a)]
+    return more if len(more) < 2 else None
+
+
 def durable(path: str, data: bytes) -> None:
     with open(path + ".tmp", "wb") as f:
         f.write(data)
@@ -207,19 +237,24 @@ def ledger(folder: str) -> tuple[dict, int]:
     return got, end
 
 
-def load_table(http, folder: str, table: str, left, stop, only: dict | None = None) -> str:
-    """Read `table`. `left`: a list with one number, the pieces that this run may still read."""
+def load_table(http, folder: str, table: str, left, stop, only: dict | None = None, again: bool = True) -> str:
+    """Read `table`. `left`: a list with one number, the pieces that this run may still read.
+    `again`: False for the folder `plus`, whose codes come from metadata that was read just before."""
     if os.path.exists(os.path.join(folder, "done.json")):
-        return "already done"
-    os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "done.json"), encoding="utf-8") as f:
+            if "plus" in json.load(f):           # without it: from the first program, which did not read the metadata again
+                return "already done"
     mp = os.path.join(folder, "meta.json")
     if os.path.exists(mp):
         with open(mp, encoding="utf-8") as f:
             m = json.load(f)
         if (m["table"], m.get("only")) != (table, only):
             raise Stop(4, f"{folder} belongs to {m['table']}")
-    else:
-        meta = json.loads(http.ask(table).decode("utf-8-sig"))
+        if again and added(lists_of(m["answer"], only), lists_of(read_meta(http, table), only)) is None:
+            begin_again(folder, table)
+    if not os.path.exists(mp):
+        os.makedirs(folder, exist_ok=True)
+        meta = read_meta(http, table)
         lists = lists_of(meta, only)
         m = {"table": table, "only": only, "read": now(), "limits": [http.s["cells"], http.s["values"]],
              "step": plan([len(v) for _, v in lists], http.s["cells"], http.s["values"]), "answer": meta}
@@ -262,10 +297,10 @@ def load_table(http, folder: str, table: str, left, stop, only: dict | None = No
         for n in range(total):
             if n not in got:
                 one(n)
-        for _ in range(2):                       # the publisher changed the table while it was read
+        for _ in range(ROUNDS):                  # the publisher changed the table while it was read
             new = max((x["updated"] or "" for x in got.values()), default="")
             old = [n for n, x in sorted(got.items()) if (x["updated"] or "") != new]
-            if not old or len(old) > REFRESH_MOST:
+            if not old:
                 break
             print(f"  {table}: {len(old)} pieces are from an older version, read again", flush=True)
             for n in old:
@@ -273,16 +308,57 @@ def load_table(http, folder: str, table: str, left, stop, only: dict | None = No
     s = {k: sum(x[k] for x in got.values()) for k in ("asked", "received", "empty", "zero", "len", "bytes")}
     if sorted(got) != list(range(total)) or not s["asked"] == s["received"] == cells:
         raise Stop(4, f"{table}: {cells} cells in the lists, {s['asked']} asked, {s['received']} received")
-    versions = sorted({x["updated"] or "" for x in got.values()})
+    versions = {x["updated"] or "" for x in got.values()}
+    plus, n = None, cells
+    if again:
+        meta = read_meta(http, table)
+        more = added(lists, lists_of(meta, only))
+        if more is None:
+            begin_again(folder, table)
+            raise Unfinished("the publisher changed the lists during the reading, the table begins again at the next start")
+        if more:                                 # a new month, for example
+            sub = os.path.join(folder, "plus")
+            if os.path.exists(os.path.join(sub, "meta.json")):
+                with open(os.path.join(sub, "meta.json"), encoding="utf-8") as f:
+                    if json.load(f).get("only") != {**(only or {}), **more}:
+                        begin_again(sub, table)
+            load_table(http, sub, table, left, stop, {**(only or {}), **more}, again=False)
+            with open(os.path.join(sub, "done.json"), encoding="utf-8") as f:
+                plus = json.load(f)
+            n, versions = n + plus["cells"], versions | set(plus["versions"])
+        if n != prod(len(v) for _, v in lists_of(meta, only)):
+            raise Stop(4, f"{table}: {n} cells read, the publisher's lists have another number")
+    if len(versions) != 1:
+        raise Unfinished(f"the pieces are of {len(versions)} versions, the old ones are read again at the next start")
     durable(os.path.join(folder, "done.json"), json.dumps({
-        "table": table, "done": now(), "pieces": total, "cells": cells, **s, "versions": versions,
+        "table": table, "done": now(), "pieces": total, "cells": cells, **s, "versions": sorted(versions), "plus": bool(plus),
         "first": min(x["utc"] for x in got.values()), "last": max(x["utc"] for x in got.values())}, ensure_ascii=False).encode())
     return (f"{total} pieces, {cells:,} cells asked and received, {s['empty']:,} empty, {s['zero']:,} zero"
-            + (f", {len(versions)} VERSIONS" if len(versions) > 1 else ""))
+            + (f", and {plus['cells']:,} cells of new codes" if plus else ""))
+
+
+def begin_again(folder: str, table: str) -> None:
+    """The folder of an open reading gets another name; nothing is deleted."""
+    new = next(x for n in itertools.count(1) if not os.path.exists(x := f"{folder}.old_{n}"))
+    os.rename(folder, new)
+    print(f"  {table}: other lists at the publisher; the old reading is now {os.path.basename(new)}", flush=True)
+
+
+def done_of(folder: str) -> dict:
+    """done.json of a finished reading, or ValueError: a reading without it, or of more than one version, is not used."""
+    try:
+        with open(os.path.join(folder, "done.json"), encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        raise ValueError("not finished") from None
+    if len(d["versions"]) != 1:
+        raise ValueError(f"{len(d['versions'])} versions of the table in one reading")
+    return d
 
 
 def answers(folder: str):
     """(asked lists, answer) of each piece of a finished table, proved by its sha256. For the programs that come after."""
+    d = done_of(folder)
     with open(os.path.join(folder, "meta.json"), encoding="utf-8") as f:
         m = json.load(f)
     lists, (got, _) = lists_of(m["answer"], m.get("only")), ledger(folder)
@@ -293,18 +369,22 @@ def answers(folder: str):
             if hashlib.sha256(body).hexdigest() != x["sha256"]:
                 raise ValueError(f"piece {n} is damaged")
             yield piece(lists, m["step"], n), body
+    if d.get("plus"):
+        yield from answers(os.path.join(folder, "plus"))
 
 
 def check(folder: str) -> str | None:
     """None, or what is wrong with a finished table. Reads each answer again from the disk."""
     try:
-        with open(os.path.join(folder, "done.json"), encoding="utf-8") as f:
-            d = json.load(f)
+        parts = [done_of(folder)]
+        if parts[0].get("plus"):
+            parts.append(done_of(os.path.join(folder, "plus")))
         cells = pieces = 0
         for asked, body in answers(folder):
             cells += read_answer(body, asked)["received"]
             pieces += 1
-        return None if (cells, pieces) == (d["cells"], d["pieces"]) else f"{cells} cells in {pieces} pieces, {d['cells']} in {d['pieces']} noted"
+        want = sum(d["cells"] for d in parts), sum(d["pieces"] for d in parts)
+        return None if (cells, pieces) == want else f"{cells} cells in {pieces} pieces, {want[0]} in {want[1]} noted"
     except Exception as e:                                               # noqa: BLE001 - every fault is reported
         return f"{type(e).__name__}: {e}"
 
@@ -336,23 +416,31 @@ def main(argv=None, session=None, sleep=time.sleep) -> int:
                     help="of this list only these codes (new periods, for example); the reading has its own folder")
     ap.add_argument("--min-free-gb", type=int, default=50, help="the run ends when the disk of FOLDER has less")
     ap.add_argument("--mark", action="append", default=[], help="a file that ends the run while it exists")
+    ap.add_argument("--state", default=os.path.join(tempfile.gettempdir(), "pxweb_load_state"),
+                    help="where the lock and the mark of a stopped day are: the same for all runs on a computer")
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args(argv)
     root = os.path.join(a.out, a.source)
     only = {k: sorted(set(v.split(","))) for k, _, v in (x.partition("=") for x in a.only)} or None
+    if len(only or {}) != len(a.only):
+        ap.error("--only names one list two times")
+    if not a.tables and not a.check:
+        ap.error("--tables or --check")
+    tables = []
+    if a.tables:
+        with open(a.tables, encoding="utf-8") as f:
+            tables = list(dict.fromkeys(x.strip() for x in f if x.strip() and not x.startswith("#")))
     if a.check:
-        names = sorted(n for n in os.listdir(root) if os.path.exists(os.path.join(root, n, "done.json")))
+        names = [os.path.basename(folder_of(a.out, a.source, t, only)) for t in tables] or sorted(
+            n for n in os.listdir(root) if os.path.exists(os.path.join(root, n, "done.json")))
         bad = [(n, w) for n in names if (w := check(os.path.join(root, n)))]
         for n, w in bad:
             print("FAULT", n, w)
-        print(f"{len(names)} finished tables read again, {len(bad)} with a fault")
+        print(f"{len(names)} tables read again from the disk, {len(bad)} with a fault")
         return 1 if bad or not names else 0
-    if not a.tables:
-        ap.error("--tables or --check")
-    with open(a.tables, encoding="utf-8") as f:
-        tables = list(dict.fromkeys(x.strip() for x in f if x.strip() and not x.startswith("#")))
     os.makedirs(root, exist_ok=True)
-    day, refused = os.path.join(root, "stopped_day.txt"), []
+    os.makedirs(a.state, exist_ok=True)
+    day, refused, open_ = os.path.join(a.state, a.source + "_stopped_day.txt"), [], []
 
     def stop():
         if os.path.exists(os.path.join(a.out, "STOP")) or any(os.path.exists(m) for m in a.mark):
@@ -361,7 +449,7 @@ def main(argv=None, session=None, sleep=time.sleep) -> int:
             raise Stop(5, f"less than {a.min_free_gb} GB free")
 
     try:
-        held = lock(os.path.join(root, "one_process.lock"))
+        held = lock(os.path.join(a.state, a.source + ".lock"))
         try:
             if os.path.exists(day):
                 with open(day, encoding="utf-8") as f:
@@ -373,6 +461,9 @@ def main(argv=None, session=None, sleep=time.sleep) -> int:
                 try:
                     said = load_table(http, folder_of(a.out, a.source, t, only), t, left, stop, only)
                     print(f"{now()} [{i}/{len(tables)}] {t}: {said}", flush=True)
+                except Unfinished as e:
+                    open_.append(t)
+                    print(f"{now()} [{i}/{len(tables)}] {t}: NOT FINISHED: {e}", flush=True)
                 except Refused as e:
                     refused.append(t)
                     print(f"{now()} [{i}/{len(tables)}] {t}: REFUSED {e}", flush=True)
@@ -387,8 +478,8 @@ def main(argv=None, session=None, sleep=time.sleep) -> int:
     except Stop as e:
         print(f"{now()} END {e.code}: {e}", flush=True)
         return e.code
-    print(f"{now()} END: {len(tables)} tables, refused {len(refused)}: {refused}", flush=True)
-    return 1 if refused else 0
+    print(f"{now()} END: {len(tables)} tables, refused {len(refused)}: {refused}, not finished {len(open_)}: {open_}", flush=True)
+    return 1 if refused or open_ else 0
 
 
 if __name__ == "__main__":

@@ -21,10 +21,12 @@ class Office:
     def __init__(self, sizes, spoil=None, codes=None, updated=lambda n: "v1", cells=60):
         self.lists = [(f"D{i}", [f"{i}.{j}" for j in range(s)]) for i, s in enumerate(sizes)]
         self.spoil, self.codes, self.updated, self.cells = spoil, codes or {}, updated, cells
-        self.data = 0
+        self.data = self.metas = 0
         self.asked = []
+        self.before = {}                         # {data call: what happens at the publisher before it}
 
     def get(self, url, **kw):
+        self.metas += 1
         return Answer(200, json.dumps({"title": "t", "variables": [{"code": c, "values": v, "valueTexts": v} for c, v in self.lists]}).encode())
 
     def value(self, codes):
@@ -33,9 +35,13 @@ class Office:
 
     def post(self, url, **kw):
         n, self.data = self.data, self.data + 1
+        if n in self.before:
+            self.before[n](self)
         if n in self.codes:
             return Answer(self.codes[n])
         q = [(x["code"], x["selection"]["values"]) for x in kw["json"]["query"]]
+        if any(set(v) - set(dict(self.lists)[c]) for c, v in q):
+            return Answer(400)
         assert prod(len(v) for _, v in q) <= self.cells
         self.asked.append(q)
         j = {"id": [c for c, _ in q], "size": [len(v) for _, v in q], "updated": self.updated(n),
@@ -54,7 +60,7 @@ def run(tmp_path, monkeypatch):
     waits = []
 
     def go(office, *more):
-        return L.main(["--source", "scb", "--tables", str(lst), "--out", str(tmp_path), "--min-free-gb", "0", *more], session=office, sleep=waits.append)
+        return L.main(["--source", "scb", "--tables", str(lst), "--out", str(tmp_path), "--state", str(tmp_path / "state"), "--min-free-gb", "0", *more], session=office, sleep=waits.append)
     go.folder, go.waits, go.list = L.folder_of(str(tmp_path), "scb", "A/B/T"), waits, lst
     return go
 
@@ -122,6 +128,8 @@ def test_a_part_of_a_table(run, tmp_path):
     assert f != run.folder and not os.path.exists(run.folder)
     assert set(cells(f)) == set(itertools.product(o.lists[0][1], ["1.3", "1.12"], o.lists[2][1]))
     assert done(f)["cells"] == 28 and L.check(f) is None
+    with pytest.raises(SystemExit):
+        run(o, "--only", "D1=1.3", "--only", "D1=1.4")
     assert run(Office([7, 13, 2]), "--only", "D1=1.99") == 1           # a code that the publisher does not have
     assert run(o) == 0 and done(run.folder)["cells"] == 182
 
@@ -188,6 +196,81 @@ def test_a_table_changed_during_the_reading_is_read_again(run):
     assert L.check(run.folder) is None
 
 
+def more_codes(code, *new):
+    def f(o):
+        o.lists = [(c, [*v, *new] if c == code else v) for c, v in o.lists]
+        o.updated = lambda n: "v2"
+    return f
+
+
+def fewer_codes(o):
+    o.lists = [(c, v[1:] if c == "D1" else v) for c, v in o.lists]
+
+
+@pytest.mark.parametrize("call", [0, 2])
+def test_a_new_period_during_the_reading_comes_too(run, call):
+    o = Office([7, 13, 2])
+    o.before[call] = more_codes("D2", "2.2")
+    assert run(o) == 0
+    assert cells(run.folder) == {k: o.value(k) for k in itertools.product(*(v for _, v in o.lists))}
+    assert len(cells(run.folder)) == 7 * 13 * 3 and done(run.folder)["plus"] and L.check(run.folder) is None
+
+
+def test_a_new_period_between_two_runs_comes_too(run):
+    o = Office([7, 13, 2])
+    assert run(o, "--most", "2") == 5
+    more_codes("D2", "2.2")(o)
+    assert run(o, "--most", "3") == 5
+    more_codes("D2", "2.3")(o)
+    assert run(o) == 0
+    assert cells(run.folder) == {k: o.value(k) for k in itertools.product(*(v for _, v in o.lists))}
+    assert len(cells(run.folder)) == 7 * 13 * 4 and L.check(run.folder) is None
+
+
+def test_a_code_that_is_gone_begins_the_table_again(run):
+    o = Office([7, 13, 2])
+    assert run(o, "--most", "2") == 5
+    fewer_codes(o)
+    assert run(o) == 0
+    assert len(cells(run.folder)) == 7 * 12 * 2 and not done(run.folder)["plus"]
+    o = Office([7, 13, 2])                                             # and when it goes during the reading
+    os.rename(run.folder, run.folder + "x")
+    o.before[2] = fewer_codes
+    assert run(o) == 1 and not os.path.exists(os.path.join(run.folder, "done.json"))
+    assert run(o) == 0 and len(cells(run.folder)) == 7 * 12 * 2
+
+
+def test_a_reading_of_the_first_program_is_looked_at_again(run):
+    o = Office([7, 13, 2])
+    assert run(o) == 0
+    d = done(run.folder)
+    del d["plus"]
+    with open(os.path.join(run.folder, "done.json"), "w", encoding="utf-8") as f:
+        json.dump(d, f)
+    before = o.data
+    more_codes("D2", "2.2")(o)
+    o.updated = lambda n: "v1"
+    assert run(o) == 0 and done(run.folder)["plus"] and o.data > before
+    assert len(cells(run.folder)) == 7 * 13 * 3
+
+
+def test_two_versions_are_never_done(run):
+    o = Office([7, 13, 2], updated=lambda n: f"v{n:02d}")
+    assert run(o) == 1
+    assert not os.path.exists(os.path.join(run.folder, "done.json"))
+    assert run(o, "--check") == 1
+    with pytest.raises(ValueError):
+        next(L.answers(run.folder))
+    o.updated = lambda n: "v99"
+    assert run(o) == 0 and done(run.folder)["versions"] == ["v99"] and run(o, "--check") == 0
+
+
+def test_metadata_that_is_no_json_ends_the_run(run):
+    o = Office([3])
+    o.get = lambda url, **kw: Answer(200, b"<html>busy</html>")
+    assert run(o) == 4
+
+
 def test_check_sees_a_lost_piece_and_damage(run):
     assert run(Office([7, 13, 2])) == 0
     p = os.path.join(run.folder, "pieces.jsonl")
@@ -217,8 +300,8 @@ def test_little_disk_ends_the_run(run):
 
 
 def test_one_process_for_a_source(run, tmp_path):
-    os.makedirs(tmp_path / "scb", exist_ok=True)
-    held = L.lock(str(tmp_path / "scb" / "one_process.lock"))
+    os.makedirs(tmp_path / "state")
+    held = L.lock(str(tmp_path / "state" / "scb.lock"))
     o = Office([3])
     assert run(o) == 5 and o.data == 0
     held.close()
