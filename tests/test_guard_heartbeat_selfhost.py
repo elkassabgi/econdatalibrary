@@ -37,6 +37,8 @@ def t0(tmp_path, monkeypatch):
     monkeypatch.setattr(gh, "_alive_jobs_detail", lambda: [])
     monkeypatch.setattr(gh, "_emptiness_verdict", lambda: {"ran": True, "fetch_without_write": 0, "unreadable": 0})
     monkeypatch.setattr(gh.r2_util, "client", lambda *a, **k: pytest.fail("R2 used after T0"))
+    monkeypatch.setattr(gh, "_catalogue_swap_beat", lambda: None)      # never this machine's real router
+    monkeypatch.setattr(gh, "DAILY_GATE_STATUS_LOCAL", str(tmp_path / "daily_gate.last.json"))
     (tmp_path / "CUTOVER").write_text("")
     yield tmp_path
     if blob._process_session is not None:
@@ -117,7 +119,7 @@ def test_an_unreadable_process_table_is_reported_as_unknown(monkeypatch, capsys)
 def test_main_routes_from_url_and_local(monkeypatch):
     """R1226: a main() that ignored --from-url survived; --local was named in a message and did not exist."""
     seen = []
-    monkeypatch.setattr(gh, "check_url", lambda url, age: seen.append(("url", url)) or 0)
+    monkeypatch.setattr(gh, "check_url", lambda url, age, **kw: seen.append(("url", url)) or 0)
     monkeypatch.setattr(gh, "check", lambda age, local=False: seen.append(("check", local)) or 0)
     for argv in (["--check", "--from-url", "https://x/v1/guard-heartbeat"], ["--check", "--local"], ["--check"]):
         monkeypatch.setattr(sys, "argv", ["guard_heartbeat.py", *argv])
@@ -133,6 +135,9 @@ def test_the_local_check_reads_the_full_beat_from_the_self_hosted_store(t0, caps
     monkeypatch.setattr(gh, "_sec_edgar_problem", lambda rec, now: None)
     # nor is the desktop pass (its own tests are at the end of this file)
     monkeypatch.setattr(gh, "_desktop_pass_problem", lambda body, now: None)
+    # nor the daily mail and the catalogue swap (tests/test_selfhost_daily_mail.py)
+    monkeypatch.setattr(gh, "_daily_gate_problem", lambda rec, now: None)
+    monkeypatch.setattr(gh, "_catalogue_swap_problem", lambda rec, now: None)
     assert gh.publish() == 0
     assert gh.check(45, local=True) == 0
     assert "guard heartbeat OK" in capsys.readouterr().out

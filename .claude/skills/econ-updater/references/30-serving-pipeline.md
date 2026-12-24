@@ -201,6 +201,10 @@ line knows the grain since `3fb38d78d`; before that it printed the bulk command 
 
 ## Checklist C — daily-run triage
 
+**This checklist is for the time before T0.** After T0 there is no `updater-daily.yml` run to open: start at the first list of the
+daily mail, then `logs/daily_gate.last.json` and `logs/daily_gate_*.log` on the workstation (00-architecture.md, "After T0"). The
+health classes in step 5 stay the same. After T0 the repair of a stale CSV is `tools/make_servable.py`.
+
 The workflow is `updater-daily.yml`, cron 06:00 UTC, concurrency group `aqueduct-updater` (cancel-in-progress: false) (.github/workflows/updater-daily.yml:20-44). Step order: Pull state from R2 → Pull catalog.db → **Run updater** (250-min step timeout inside a 300-min job) → Push state to R2 (CAS + dated backup, `always()` gated on the pull) → Sync freshness to D1 → Sync new catalog series to D1 (`continue-on-error`) → Health gate → Workstation watchdog heartbeat → Daily digest → Heartbeat commit (cron-death guard).
 
 1. **Find and open the red run** (from the repo root, so no `-R` needed):

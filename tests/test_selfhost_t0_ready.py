@@ -572,8 +572,9 @@ def test_thirteen_f_never_creates_a_missing_state_db(tmp_path, fake_move):
 
 
 WF_STEP = ("      - name: Check the workstation watchdog's heartbeat\n"
-           "        if: ${{ always() && vars.GUARD_HEARTBEAT_URL != '' }}\n"
-           "        run: python -B tools/guard_heartbeat.py --check --from-url \"${{ vars.GUARD_HEARTBEAT_URL }}\"\n")
+           "        if: ${{ always() && (vars.GUARD_HEARTBEAT_URL != '' || vars.SELFHOST_NO_WRITES_SINCE != '') }}\n"
+           "        run: python -B tools/guard_heartbeat.py --check --from-url \"${{ vars.GUARD_HEARTBEAT_URL }}\""
+           " --after-t0 \"${{ vars.SELFHOST_NO_WRITES_SINCE }}\"\n")
 # THE COMMITTED WORKFLOW is the positive control (R1235): the allowlist must accept the file this branch ships
 WF_WITH = open(os.path.join(ROOT, ".github", "workflows", "selfhost-watch.yml"), encoding="utf-8").read()
 assert WF_STEP in WF_WITH, "the committed selfhost-watch.yml changed its heartbeat step - update WF_STEP and the check"
@@ -624,8 +625,10 @@ def test_the_heartbeat_needs_a_reader_before_t0():
     ok, detail = T.heartbeat_reader(_gh_hb(url, "active", fetch_rc=128), check=lambda u, a: 0)
     assert not ok and "fetch origin main failed" in detail
 
-IF_ = "if: ${{ always() && vars.GUARD_HEARTBEAT_URL != '' }}"
-RUN_ = "run: python -B tools/guard_heartbeat.py --check --from-url \"${{ vars.GUARD_HEARTBEAT_URL }}\""
+IF_ = "if: ${{ always() && (vars.GUARD_HEARTBEAT_URL != '' || vars.SELFHOST_NO_WRITES_SINCE != '') }}"
+RUN_ = ("run: python -B tools/guard_heartbeat.py --check --from-url \"${{ vars.GUARD_HEARTBEAT_URL }}\""
+        " --after-t0 \"${{ vars.SELFHOST_NO_WRITES_SINCE }}\"")
+assert IF_ in WF_WITH and RUN_ in WF_WITH, "a plant that replaces nothing tests nothing"
 JOB_ = "  watch:\n    runs-on: ubuntu-latest\n"
 BAD_WORKFLOWS = {
     # R1230
@@ -634,7 +637,13 @@ BAD_WORKFLOWS = {
     "an echo": WF_WITH.replace("run: python -B tools/", "run: echo python -B tools/"),
     "job if false": WF_WITH.replace(JOB_, "  watch:\n    if: false\n    runs-on: ubuntu-latest\n"),
     # R1235 - each passed the deny-list
-    "no schedule": WF_WITH.replace("  schedule:\n    - cron: '41 6 * * *'", "  push:\n    branches: [main]"),
+    "no schedule": WF_WITH.replace("  schedule:\n", "  push:\n").replace("    - cron: '41 6 * * *'", "    branches: [main]")
+                          .replace("    - cron: '17 22 * * *'\n", ""),
+    # T0 plan B39, C11: the second run must be there
+    "no afternoon run": WF_WITH.replace("    - cron: '17 22 * * *'\n", ""),
+    # T0 plan B39, L3: without the flag a missing field is only a note
+    "the T0 date is not given": WF_WITH.replace(" --after-t0 \"${{ vars.SELFHOST_NO_WRITES_SINCE }}\"", ""),
+    "skipped after T0 when the URL is empty": WF_WITH.replace(IF_, "if: ${{ always() && vars.GUARD_HEARTBEAT_URL != '' }}"),
     "continue-on-error": WF_WITH.replace(IF_, IF_ + "\n        continue-on-error: true"),
     "|| true": WF_WITH.replace(RUN_, RUN_ + " || true"),
     "if without always()": WF_WITH.replace(IF_, "if: ${{ vars.GUARD_HEARTBEAT_URL != '' }}"),
@@ -792,7 +801,8 @@ def test_the_s13_receipt_reads_the_live_guard_and_is_never_part_of_ready(tmp_pat
     checks. On the versioned PRE-T0 copy it fails (the receipt can fail); on the post-T0 copy it passes."""
     names = [n for n, _ in T.CHECKS]
     assert "statcan-runner" not in names and T.statcan_runner not in [f for _, f in T.CHECKS]
-    assert T.S13_CHECKS == [("sec-edgar-runner", T.sec_edgar_runner), ("statcan-runner", T.statcan_runner)]
+    assert T.S13_CHECKS == [("sec-edgar-runner", T.sec_edgar_runner), ("statcan-runner", T.statcan_runner),
+                            ("daily-gate-runner", T.daily_gate_runner)]
     machine = os.path.join(ROOT, "tools", "machine")
     ok, detail = T.statcan_runner(os.path.join(machine, "RELAUNCH_GUARD.ps1.workstation-copy"))
     assert not ok and "does not launch jobs/statcan_selfhost_lane.py" in detail and "still launches" in detail
@@ -835,16 +845,21 @@ def test_the_withheld_list_must_be_in_the_served_store_and_match_r2():
 
 _GATE_GUARD = """
 $jobs = @(@{ n = 'lane'; args = @('-u', 'jobs/lane_b.py') })
-$gate = 'tools/selfhost/run_daily_gate.ps1'
+$gate = Join-Path $root 'run_daily_gate.ps1'
 Start-Process 'powershell.exe' -ArgumentList @('-File',$gate,'-IfDue')
+$other = Join-Path $root 'run_notices.ps1'
+Start-Process 'powershell.exe' -ArgumentList @('-File',$other,'-IfDue')
 """
 
 
-def _schedule_tree(tmp_path, guard=_GATE_GUARD, runner=True):
+_GATE_RUNNER = "\n".join(T.DAILY_GATE_STARTS)
+
+
+def _schedule_tree(tmp_path, guard=_GATE_GUARD, runner=_GATE_RUNNER):
     (tmp_path / "tools" / "selfhost").mkdir(parents=True, exist_ok=True)
     r = tmp_path / "tools" / "selfhost" / "run_daily_gate.ps1"
     if runner:
-        r.write_text("exit 0", encoding="ascii")
+        r.write_text(runner, encoding="ascii")
     elif r.exists():
         r.unlink()
     g = tmp_path / "guard.ps1"
@@ -888,12 +903,31 @@ def test_every_source_needs_one_scheduler_after_t0(tmp_path, monkeypatch):
 def test_the_daily_mail_and_gate_need_a_scheduler_too(tmp_path):
     reg = [{"source_id": "a", "live": True}]
     gone = _GATE_GUARD.replace("$gate =", "# $gate =")
-    for kw in (_schedule_tree(tmp_path / "x", runner=False), _schedule_tree(tmp_path / "y", guard=gone),
-               _schedule_tree(tmp_path / "z", guard=_GATE_GUARD.replace(",'-IfDue'", ""))):
+    # "z": only the mail's own -IfDue is gone; the notices block below it still has one, and must not count
+    for kw in (_schedule_tree(tmp_path / "x", runner=None), _schedule_tree(tmp_path / "y", guard=gone),
+               _schedule_tree(tmp_path / "z", guard=_GATE_GUARD.replace("$gate,'-IfDue'", "$gate")),
+               _schedule_tree(tmp_path / "w", guard=_GATE_GUARD.replace("'-File',$gate", "'-File',$gone")),
+               *[_schedule_tree(tmp_path / f"p{i}", runner=_GATE_RUNNER.replace(s, "# " + s))
+                 for i, s in enumerate(T.DAILY_GATE_STARTS)]):
         ok, why = T.post_t0_schedule(reg, passes=[["a"]], heavy=[], **kw)
         assert not ok and "run_daily_gate.ps1" in why, why
     ok, why = T.post_t0_schedule(reg, passes=[["a"]], heavy=[], **_schedule_tree(tmp_path / "ok"))
     assert ok, why
+
+
+def test_both_guard_copies_start_the_daily_mail_and_the_s13_receipt_can_fail(tmp_path):
+    machine = os.path.join(ROOT, "tools", "machine")
+    for copy in ("RELAUNCH_GUARD.ps1.workstation-copy", "RELAUNCH_GUARD.ps1.post-t0-copy"):
+        path = os.path.join(machine, copy)
+        ok, why = T.daily_gate_runner(guard_path=path)
+        assert ok, why
+        src = open(path, encoding="utf-8-sig").read()
+        assert "(Test-Path 'C:\\ProgramData\\econ\\CUTOVER') -and (Test-Path $dailyGate)" in src, "nothing before T0"
+        bad = tmp_path / copy
+        bad.write_text(src.replace("$dailyGate,'-IfDue'", "$dailyGate"), encoding="utf-8")
+        ok, why = T.daily_gate_runner(guard_path=str(bad))
+        assert not ok and "run_daily_gate.ps1" in why
+    assert T.daily_gate_runner(guard_path=str(tmp_path / "absent.ps1"))[0] is False
 
 
 def test_the_schedule_check_asks_what_the_launcher_asks():
@@ -930,3 +964,5 @@ def test_the_key_check_names_what_is_missing_and_never_a_value():
     assert ok and "s3cret" not in why
     ok, why = T.post_t0_keys(get=lambda n: None if n in ("FRED_API_KEY", "DIGEST_TO") else "s3cret")
     assert not ok and "FRED_API_KEY, DIGEST_TO -" in why and "s3cret" not in why
+    ok, why = T.post_t0_keys(get=lambda n: None if n == "EIA_API_KEY" else "s3cret")
+    assert not ok and "EIA_API_KEY" in why, "updater-heavy gives it to eia until T0 (T0 plan B39, C12)"

@@ -124,6 +124,17 @@ class StateStore:
             # stderr: a read-purpose caller (health --json) prints JSON on stdout (R1201 finding 6)
             print(f"[state] migrated {self.path}: {moved}", file=sys.stderr, flush=True)
 
+    @classmethod
+    def read_only(cls, path: str | None = None) -> "StateStore":
+        """The same readers over a connection that CANNOT write (mode=ro): no folder, no file, no DDL, no journal
+        change and no migration, so it needs no writer lock and waits for no pass (T0 plan B39, C10). A missing file
+        raises. A write through it raises sqlite3.OperationalError."""
+        store = cls.__new__(cls)
+        store.path = path or config.STATE_DB
+        store.db = sqlite3.connect("file:" + str(store.path).replace("\\", "/") + "?mode=ro", uri=True, timeout=60)  # plain-open: the updater's state.db, read-only
+        store.db.row_factory = sqlite3.Row
+        return store
+
     def close(self):
         self.db.close()
 

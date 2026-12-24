@@ -64,5 +64,11 @@ export async function handleGuardHeartbeat(env: Env): Promise<Response> {
     statcan_lane_ok: "statcan_lane_problem" in beat ? beat.statcan_lane_problem === null : null,
     // the same shape for the workstation's updater pass (T0 item B36, tools/guard_heartbeat.py desktop_pass_problem)
     desktop_pass_ok: "desktop_pass_problem" in beat ? beat.desktop_pass_problem === null : null,
+    // the same shape for the daily report mail and its checks (T0 item B39, daily_gate_problem), and apart from it the
+    // health gate's own red (health_gate_problem): the watch fails on the first and only prints the second
+    daily_gate_ok: "daily_gate_problem" in beat ? beat.daily_gate_problem === null : null,
+    health_gate_ok: "health_gate_problem" in beat ? beat.health_gate_problem === null : null,
+    // the same shape for the copy of the catalogue that users see (T0 item B42, catalogue_swap_problem)
+    catalogue_swap_ok: "catalogue_swap_problem" in beat ? beat.catalogue_swap_problem === null : null,
   }, 200, noStore);
 }

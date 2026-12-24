@@ -55,8 +55,9 @@ CLOUD_WRITE_REFUSED = {
 OFFLINE = {"core/export_d1.py"}
 # Completed one-shots, defused (tests/test_defused_one_shots.py).
 DEFUSED = {"tools/_delete_statcan_r2.py", "tools/trim_bfs_corrupt_tail.py", "tools/purge_unpermitted_r2.py"}
-# Runs only on GitHub, in updater-daily.yml, which T0 disables (t0_ready's ci-writers check).
-CI_ONLY = {"updater/send_digest.py"}
+# Runs only on GitHub, in workflows that T0 disables (t0_ready's ci-writers check). Empty since 2026-12-23:
+# updater/send_digest.py also runs on the workstation after T0 (T0 plan B39, C10) and asks core.cutover itself.
+CI_ONLY: set = set()
 # Names the cloud roads in order to REFUSE them (plan change 5).
 BY_DESIGN = {"tools/selfhost/cutover_hook.py"}
 # Tools of the SOAK (the test worker econdl-api-soak in front of the self-hosted origin). No R2 call, no D1 call,

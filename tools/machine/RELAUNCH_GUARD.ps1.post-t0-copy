@@ -383,3 +383,17 @@ if (Test-Path $releaseWatch) {
     -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$releaseWatch,'-IfDue') `
     -WorkingDirectory $root -WindowStyle Hidden
 }
+
+# --- THE DAILY MAIL AND THE HEALTH GATE, AFTER T0 (added 2026-12-23, T0 item B39) -------------------------
+# Until T0 the GitHub workflow updater-daily runs the health gate and mails the daily report; T0 disables it. The
+# script is its own process and takes no writer lock, so a hung pass cannot stop the mail. -IfDue exits at once unless
+# the mail of today (Chicago day) is due: today's small pass is finished, or it is 14:00 or later; no confirmed mail
+# yet; no attempt in the last 2 h; no other run holding logs\daily_gate.lock. It writes its own logs and status file
+# (logs\daily_gate_*.log, logs\daily_gate.last.json), which tools/guard_heartbeat.py publishes and judges, so nothing
+# is redirected here. The flag test here only saves starting a shell every 5 minutes before T0; the script tests it too.
+$dailyGate = Join-Path (Join-Path (Join-Path $root 'tools') 'selfhost') 'run_daily_gate.ps1'
+if ((Test-Path 'C:\ProgramData\econ\CUTOVER') -and (Test-Path $dailyGate)) {
+  Start-Process 'powershell.exe' `
+    -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$dailyGate,'-IfDue') `
+    -WorkingDirectory $root -WindowStyle Hidden
+}

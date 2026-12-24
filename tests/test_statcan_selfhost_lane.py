@@ -697,6 +697,7 @@ def test_T13b_publish_carries_the_lane_verdict_none_before_t0_the_verdict_after(
     monkeypatch.setattr(gh, "_emptiness_verdict", lambda: {"ran": True, "fetch_without_write": 0, "unreadable": 0})
     monkeypatch.setattr(gh, "_sec_edgar_problem", lambda rec, now: None)
     monkeypatch.setattr(gh, "_launcher_watchdog_beat", lambda now=None: {})   # never the machine's real folder
+    monkeypatch.setattr(gh, "_catalogue_swap_beat", lambda: None)             # never this machine's real router
     monkeypatch.setattr(gh, "_lane_expected", lambda: True)
     monkeypatch.setattr(gh, "LANE_PROGRESS_LOCAL", str(tmp_path / "logs" / "statcan_lane.progress.json"))
     sent = {}
@@ -748,10 +749,16 @@ def test_T14_check_url_fails_a_red_lane_and_t0_ready_requires_the_field(monkeypa
         assert gh.check_url(url, 45) == 0, "selfhost-watch: a note, the workflow is unchanged"
         assert "UNMONITORED" in capsys.readouterr().out
         assert gh.check_url(url, 45, require_statcan=True) == 1, "t0_ready: red"
+    # t0_ready asks for the field, and for each other one: the arguments of its one call, not the text of the call
     import t0_ready as T
-    src = open(T.__file__, encoding="utf-8").read()
-    assert ("functools.partial(guard_heartbeat.check_url, require_sec_edgar=True, require_statcan=True,\n                                  require_desktop_pass=True)"
-            in src)
+    fn = next(n for n in ast.parse(open(T.__file__, encoding="utf-8").read()).body
+              if isinstance(n, ast.FunctionDef) and n.name == "heartbeat_reader")
+    calls = [n.value for n in ast.walk(fn) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "check"]
+    assert len(calls) == 1 and ast.unparse(calls[0].func) == "functools.partial"
+    assert [ast.unparse(a) for a in calls[0].args] == ["guard_heartbeat.check_url"]
+    asked = {k.arg: ast.unparse(k.value) for k in calls[0].keywords}
+    for name in ("require_sec_edgar", "require_statcan", "require_desktop_pass", "require_daily_gate", "require_catalogue_swap"):
+        assert asked.get(name) == "True", name
 
 
 # --------------------------------------------------------------------------- #

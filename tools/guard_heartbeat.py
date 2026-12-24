@@ -423,6 +423,130 @@ def _sec_edgar_problem(rec, now) -> "str | None":
     return None
 
 
+# THE DAILY MAIL AND GATE AFTER T0 (tools/selfhost/run_daily_gate.ps1; T0 plan B39, C10). If the mail does not go out,
+# the mail cannot say so: this verdict crosses to selfhost-watch on GitHub, an off-machine reader.
+# BY CHICAGO DAY, NOT BY HOURS SINCE THE LAST MAIL. The mail goes after the small pass, so two good mails can be 30 h
+# apart (08:00 one day, 14:00 the next); a 26 h limit would be red on a good day. The rule: the mail of today is there
+# from 16:00 on (14:00 at the latest, one tick, and under 100 minutes of time limits), before 16:00 the one of yesterday.
+DAILY_GATE_STATUS_LOCAL = os.path.join(ROOT, "logs", "daily_gate.last.json")
+DAILY_GATE_BY_HOUR = 16
+
+
+def _chicago(now):
+    """`now` (aware) as Chicago wall time, naive. The US rule is written out (second Sunday of March 08:00Z to first
+    Sunday of November 07:00Z), because Windows Python has no time zone data without an extra package."""
+    u = now.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    mar, nov = dt.datetime(u.year, 3, 1, 8), dt.datetime(u.year, 11, 1, 7)
+    start = mar + dt.timedelta(days=(6 - mar.weekday()) % 7 + 7)
+    end = nov + dt.timedelta(days=(6 - nov.weekday()) % 7)
+    return u - dt.timedelta(hours=5 if start <= u < end else 6)
+
+
+def _daily_gate_beat():
+    """run_daily_gate.ps1's status file on THIS machine, None when absent; unreadable is said, never read as absent."""
+    try:
+        with open(DAILY_GATE_STATUS_LOCAL, encoding="utf-8-sig") as fh:
+            rec = json.load(fh)
+    except FileNotFoundError:
+        return None
+    except Exception as e:                                   # noqa: BLE001
+        return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
+    return rec if isinstance(rec, dict) else {"unreadable": f"not a JSON object: {type(rec).__name__}"}
+
+
+def _daily_gate_problem(rec, now) -> "str | None":
+    """Why the daily mail and its checks are NOT healthy, or None. Before T0 the workflow updater-daily does them."""
+    from core import cutover                                 # noqa: PLC0415
+    if not cutover.is_cut_over():
+        return None
+    if rec is None:
+        return "no status file - tools/selfhost/run_daily_gate.ps1 has never run (is it in the guard loop?)"
+    if "unreadable" in rec:
+        return f"its status file is unreadable ({rec['unreadable']})"
+    local = _chicago(now)
+    want = (local if local.hour >= DAILY_GATE_BY_HOUR else local - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    last = str(rec.get("last_sent_day") or "")
+    if last < want:
+        return (f"no confirmed daily mail for {want} (last: {last or 'never'}; the last try started "
+                f"{rec.get('started')}, mail: {rec.get('mail')}) - read logs/daily_gate_*_report_mail.log")
+    if rec.get("ended") is not None:
+        silent = [str(p.get("name")) for p in rec.get("parts") or [] if p.get("state") not in ("ok", "red")]
+        if silent or not rec.get("parts"):
+            return f"no answer from: {', '.join(silent) or 'every check'} - read logs/daily_gate_*.log"
+    return None
+
+
+def _health_gate_problem(rec) -> "str | None":
+    """The health gate's own RED (a source past its limit). Kept apart from _daily_gate_problem: the mail says it every
+    day by name, and one late source must not hide "no mail" behind a watch that is always red (R244)."""
+    from core import cutover                                 # noqa: PLC0415
+    if not cutover.is_cut_over() or not isinstance(rec, dict) or rec.get("gate") in (None, "ok"):
+        return None
+    return f"the health gate ended {rec.get('gate')} on {rec.get('day')} (the daily mail names the sources)"
+
+
+# THE CATALOGUE THAT USERS SEE (T0 plan B42, section (i)8). After T0 the origin serves a copy; a nightly swap renews it.
+# Which copy is shown, and its age, come from the router and instances.json (tools/selfhost/served_generation.py), so a
+# flip back by hand shows too; the swap runner's record adds what it found. Nothing here opens the live catalogue (W5).
+LOGS_LOCAL = os.path.join(ROOT, "logs")
+
+
+def _small_json(name: str) -> dict:
+    """{} when absent; {"unreadable": why} when it cannot be read."""
+    try:
+        with open(os.path.join(LOGS_LOCAL, name), encoding="utf-8-sig") as fh:
+            rec = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:                                   # noqa: BLE001
+        return {"unreadable": f"{name}: {type(e).__name__}"}
+    return rec if isinstance(rec, dict) else {"unreadable": f"{name}: not a JSON object"}
+
+
+def _catalogue_swap_beat(active=None) -> "dict | None":
+    """None before T0. After it: the shown copy (copied_utc, generation, series, waiting) and the runner's record."""
+    from core import cutover                                 # noqa: PLC0415
+    if not cutover.is_cut_over():
+        return None
+    from updater import desktop_passes as dp                 # noqa: PLC0415
+    rec, count = _small_json(dp.SWAP_RECORD), _small_json(dp.COUNT_RECORD)
+    out = {k: rec.get(k) for k in ("last_good_utc", "night", "new_series", "small_losses", "exit", "hold", "red", "reason")}
+    if not rec:
+        out["reason"] = "the swap runner has written no record"
+    if "unreadable" in rec:                                  # a record that cannot be read may hold a HOLD
+        out["red"], out["reason"] = True, f"the swap record is unreadable ({rec['unreadable']})"
+    try:
+        if active is None:
+            sys.path.insert(0, os.path.join(ROOT, "tools", "selfhost"))
+            import served_generation                         # noqa: PLC0415
+            active = served_generation.active
+        act = active()
+    except Exception as e:                                   # noqa: BLE001 - said by the problem and by the mail
+        out["unreadable"] = f"{type(e).__name__}: {e}"[:200]
+        return out
+    out.update(copied_utc=act["copied"].strftime("%Y-%m-%dT%H:%M:%SZ"), generation=os.path.basename(act["gen"]),
+               series=act["series"],
+               waiting=count["series"] - act["series"] if isinstance(count.get("series"), int) else None)
+    return out
+
+
+def _catalogue_swap_problem(rec, now) -> "str | None":
+    """Why the catalogue that users see is NOT healthy, or None. Red at two missed nights; at once for a HOLD, a red check
+    of the swap (the runner's word), and when the shown copy cannot be told."""
+    from core import cutover                                 # noqa: PLC0415
+    if not cutover.is_cut_over():
+        return None
+    from updater import desktop_passes as dp                 # noqa: PLC0415
+    if not isinstance(rec, dict) or "unreadable" in rec:
+        return f"cannot tell which copy of the catalogue is shown ({(rec or {}).get('unreadable', 'no record')})"
+    if rec.get("hold") or rec.get("red"):
+        return f"the swap {'is on HOLD' if rec.get('hold') else 'has a red check'}: {rec.get('reason')}"
+    age_h = (now - dt.datetime.fromisoformat(rec["copied_utc"].replace("Z", "+00:00"))).total_seconds() / 3600
+    if age_h > dp.SWAP_RED_H:
+        return f"the catalogue that users see is {age_h / 24:.1f} days old: {rec.get('reason')}"
+    return None
+
+
 # THE DESKTOP PASSES AFTER T0 (tools/run_local_heavy.ps1; T0 plan B36 and B39). They are then the only updater of most
 # sources, and their log lines are read by nobody. Read from the files they write themselves; the lock is only read.
 LOGS = os.path.join(ROOT, "logs")
@@ -813,6 +937,19 @@ def publish(stall_check: bool = False) -> int:
     except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
         body["desktop_pass_problem"] = f"could not judge the desktop pass: {type(e).__name__}: {e}"[:300]
     try:
+        gate = _daily_gate_beat()
+        body["daily_gate"] = gate
+        body["daily_gate_problem"] = _daily_gate_problem(gate, dt.datetime.now(dt.timezone.utc))
+        body["health_gate_problem"] = _health_gate_problem(gate)
+    except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
+        body["daily_gate_problem"] = f"could not judge the daily mail: {type(e).__name__}: {e}"[:300]
+    try:
+        swap = _catalogue_swap_beat()
+        body["catalogue_swap"] = swap
+        body["catalogue_swap_problem"] = _catalogue_swap_problem(swap, dt.datetime.now(dt.timezone.utc))
+    except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
+        body["catalogue_swap_problem"] = f"could not judge the catalogue swap: {type(e).__name__}: {e}"[:300]
+    try:
         body["notices"] = _notices_beat()
     except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
         body["notices"] = {"unreadable": f"{type(e).__name__}: {e}"[:200]}
@@ -937,6 +1074,18 @@ def check(max_age_min: float, local: bool = False) -> int:
         print(f"DESKTOP PASS: {pass_bad}")
         print("  After T0 tools/run_local_heavy.ps1 (the guard loop) is the updater of every source without a lane or "
               "a runner of its own. Read the newest logs/local_heavy_*.log and local_heavy_updater_*.log.")
+    gate_bad = (_daily_gate_problem(body["daily_gate"], dt.datetime.now(dt.timezone.utc))
+                if "daily_gate" in body else body.get("daily_gate_problem"))
+    if gate_bad:
+        print(f"DAILY MAIL AND GATE: {gate_bad}")
+        print("  After T0 tools/selfhost/run_daily_gate.ps1 (the guard loop) is the only sender of the daily report.")
+    swap_bad = (_catalogue_swap_problem(body["catalogue_swap"], dt.datetime.now(dt.timezone.utc))
+                if "catalogue_swap" in body else body.get("catalogue_swap_problem"))
+    if swap_bad:
+        print(f"CATALOGUE SWAP: {swap_bad}")
+        print("  New series and dates reach users only through the nightly swap (tools/selfhost/run_catalogue_swap.ps1).")
+    if body.get("health_gate_problem"):
+        print(f"  NOTE: HEALTH GATE: {body['health_gate_problem']}")
     if sec_bad:
         # printed now, failed below: the lane's verdict is still read and printed (two faults, two lines)
         print(f"SEC_EDGAR LOCAL RUN: {sec_bad}")
@@ -947,7 +1096,7 @@ def check(max_age_min: float, local: bool = False) -> int:
         print(f"  statcan is refreshed and served ONLY by {_lane_name()} (a guard job); nothing "
               "else in CI judges a run_location=local source.")
         return 1
-    if sec_bad or pass_bad:
+    if sec_bad or pass_bad or gate_bad or swap_bad:
         return 1
 
     print(f"guard heartbeat OK: {age:.1f} min old ({beat.isoformat()}) — {where}"
@@ -992,7 +1141,8 @@ def check(max_age_min: float, local: bool = False) -> int:
 
 
 def check_url(url: str, max_age_min: float, require_sec_edgar: bool = False, require_statcan: bool = False,
-              require_desktop_pass: bool = False) -> int:
+              require_desktop_pass: bool = False, require_daily_gate: bool = False,
+              require_catalogue_swap: bool = False) -> int:
     """The OFF-MACHINE check after T0: read the beat through the public /v1/guard-heartbeat route (the edge,
     then the workstation's origin), which serves only its timestamp and counts. Every failure to get a fresh
     beat is a failure - a workstation that is down answers "unavailable", and that is exactly the outage this
@@ -1019,47 +1169,83 @@ def check_url(url: str, max_age_min: float, require_sec_edgar: bool = False, req
     if age > max_age_min:
         print(f"GUARD HEARTBEAT STALE: last tick {beat.isoformat()} ({age:.1f} min ago > {max_age_min:.0f}) - {jobs}")
         return 1
+    faults = 0                       # all of them are printed, not only the first: one red pass must not hide "no daily mail"
     if body.get("emptiness_ran") and body.get("fetch_without_write"):
         print(f"CRAWL EMPTINESS DEFECT: {body['fetch_without_write']} unit(s) are fetching and writing nothing "
               f"(the names are on the workstation: python tools/guard_heartbeat.py --check --local)")
-        return 1
+        faults += 1
     if body.get("sec_edgar_local_ok") is False:
         print("SEC_EDGAR LOCAL RUN NOT HEALTHY: the self-hosted daily refresh of sec_edgar failed, is late or was "
               "killed (the reason is on the workstation: python tools/guard_heartbeat.py --check --local)")
-        return 1
+        faults += 1
     if "sec_edgar_local_ok" not in body or body.get("sec_edgar_local_ok") is None:
         if require_sec_edgar:
             # t0_ready's gate: after T0 this route is the sec_edgar run's only off-machine reader (AR-210 round 2)
             print("SEC_EDGAR LOCAL RUN UNREPORTED: the route or the workstation's publisher is older than the "
                   "sec_edgar local run - deploy the worker route and pull the live checkout before T0")
-            return 1
-        print("  NOTE: the route or the workstation's publisher is older than the sec_edgar local run - that run is "
-              "UNMONITORED from here until both are updated.")
+            faults += 1
+        else:
+            print("  NOTE: the route or the workstation's publisher is older than the sec_edgar local run - that run is "
+                  "UNMONITORED from here until both are updated.")
     # THE STATCAN LANE (T0 item B3; R1279 rule (c): the post-T0 reader reports the lane). true = healthy, or it is
     # before T0; false = the post-T0 lane is dead, wedged, blocked or behind; null = an older route or publisher.
     if body.get("statcan_lane_ok") is False:
         print("STATCAN LANE NOT HEALTHY: the post-T0 statcan lane (jobs/statcan_selfhost_lane.py) is dead, wedged, "
               "blocked or behind (the reason is on the workstation: python tools/guard_heartbeat.py --check --local)")
-        return 1
+        faults += 1
     if body.get("statcan_lane_ok") is None:
         if require_statcan:
             print("STATCAN LANE UNREPORTED: the route or the workstation's publisher is older than T0 item B3 - deploy "
                   "the worker route and pull the live checkout before T0")
-            return 1
-        print("  NOTE: the route or the workstation's publisher is older than T0 item B3 - the statcan lane is "
-              "UNMONITORED from here until both are updated.")
+            faults += 1
+        else:
+            print("  NOTE: the route or the workstation's publisher is older than T0 item B3 - the statcan lane is "
+                  "UNMONITORED from here until both are updated.")
     # THE DESKTOP PASS (T0 item B36), the same three answers.
     if body.get("desktop_pass_ok") is False:
         print("DESKTOP PASS NOT HEALTHY: the updater pass on the workstation advanced nothing twice in a row, is late, "
               "or stands on one unit (the reason is on the workstation: python tools/guard_heartbeat.py --check --local)")
-        return 1
+        faults += 1
     if body.get("desktop_pass_ok") is None:
         if require_desktop_pass:
             print("DESKTOP PASS UNREPORTED: the route or the workstation's publisher is older than T0 item B36 - deploy "
                   "the worker route and pull the live checkout before T0")
-            return 1
-        print("  NOTE: the route or the workstation's publisher is older than T0 item B36 - the desktop pass is "
-              "UNMONITORED from here until both are updated.")
+            faults += 1
+        else:
+            print("  NOTE: the route or the workstation's publisher is older than T0 item B36 - the desktop pass is "
+                  "UNMONITORED from here until both are updated.")
+    # THE DAILY MAIL AND GATE (T0 item B39), the same three answers. The health gate's own red is a note: the mail
+    # names those sources (_health_gate_problem).
+    if body.get("health_gate_ok") is False:
+        print("  NOTE: the health gate is red on the workstation; the daily mail names the sources.")
+    if body.get("daily_gate_ok") is False:
+        print("DAILY MAIL NOT HEALTHY: no confirmed daily report for the day it was due, or one of its checks gave no "
+              "answer (the reason is on the workstation: python tools/guard_heartbeat.py --check --local)")
+        faults += 1
+    if body.get("daily_gate_ok") is None:
+        if require_daily_gate:
+            print("DAILY MAIL UNREPORTED: the route or the workstation's publisher is older than T0 item B39 - deploy "
+                  "the worker route and pull the live checkout before T0")
+            faults += 1
+        else:
+            print("  NOTE: the route or the workstation's publisher is older than T0 item B39 - the daily mail is "
+                  "UNMONITORED from here until both are updated.")
+    # THE CATALOGUE SWAP (T0 item B42), the same three answers.
+    if body.get("catalogue_swap_ok") is False:
+        print("CATALOGUE SWAP NOT HEALTHY: users see a copy of the catalogue that is two nights old, or a check of the "
+              "swap is red (the reason is on the workstation: python tools/guard_heartbeat.py --check --local)")
+        faults += 1
+    if body.get("catalogue_swap_ok") is None:
+        if require_catalogue_swap:
+            print("CATALOGUE SWAP UNREPORTED: the route or the workstation's publisher is older than T0 item B42 - "
+                  "deploy the worker route and pull the live checkout before T0")
+            faults += 1
+        else:
+            print("  NOTE: the route or the workstation's publisher is older than T0 item B42 - the catalogue swap is "
+                  "UNMONITORED from here until both are updated.")
+    if faults:
+        print(f"GUARD HEARTBEAT: {faults} fault(s) above; the beat itself is {age:.1f} min old - {jobs}")
+        return 1
     print(f"guard heartbeat OK: {age:.1f} min old ({beat.isoformat()}) - {jobs}")
     return 0
 
@@ -1128,13 +1314,21 @@ def main() -> int:
                           "reader after T0) instead of R2")
     src.add_argument("--local", action="store_true",
                      help="with --check: read the full beat from the self-hosted store on this machine")
+    ap.add_argument("--after-t0", default="", metavar="T0_MOMENT",
+                    help="with --from-url: not empty = T0 is past (the workflow passes SELFHOST_NO_WRITES_SINCE, set at "
+                         "T0). Then every verdict of the beat MUST be reported; a missing field fails")
     a = ap.parse_args()
     if a.publish:
         return publish(stall_check=True)
     if a.check_stall_armed:
         return check_stall_armed()
-    if a.from_url:
-        return check_url(a.from_url, a.max_age_min)
+    if a.from_url is not None:
+        after = bool(a.after_t0.strip())
+        if not a.from_url.strip():                           # never fall through to R2, which is frozen after T0
+            print("GUARD HEARTBEAT NOT READ: no URL was given (repository variable GUARD_HEARTBEAT_URL is empty)")
+            return 1
+        return check_url(a.from_url, a.max_age_min, require_sec_edgar=after, require_statcan=after,
+                         require_desktop_pass=after, require_daily_gate=after, require_catalogue_swap=after)
     return check(a.max_age_min, local=a.local)
 
 
