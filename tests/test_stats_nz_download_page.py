@@ -65,6 +65,12 @@ def site(monkeypatch, tmp_path):
     monkeypatch.setattr(nz, "http_vintage", lambda url, session=None: f"v{len(state['files'].get(url, b''))}")
     monkeypatch.setattr(nz.ig, "try_download", lambda url, **_k: state["files"].get(url))
 
+    class D(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 24, 9, tzinfo=tz)
+    monkeypatch.setattr(nz.dt, "datetime", D)
+
     def use(files, page=None):
         state["files"] = {nz.HOST + p: d for p, d in files.items()}
         state["page"] = (200, _page(*files)) if page is None else page
@@ -94,8 +100,10 @@ def test_a_csv_and_a_zip_come_in_with_the_same_ids_as_before(site, tmp_path):
 def test_the_newest_quarter_wins_and_the_file_beside_it_is_not_taken(site):
     site({_path(GDP, "December-2025"): b"", _path(GDP, "March-2026"): b"", _path(GDP, "June-2026", tail="-visualisation"): b"",
           _path(RET, "December-2025", "zip"): b"", _path(RET, "December-2025", "csv"): b""})
-    found, missing = nz._discover(nz.requests.Session())
+    found, missing, behind = nz._discover(nz.requests.Session())
     assert not missing
+    assert behind == ["gdp_quarterly: the page shows 2026-06-01, but the file with the known name is of 2026-03-01",
+                      "retail: the newest file on the page is of 2025-12-01, 388 days old; has it another name now?"]
     assert found == [(nz.HOST + _path(GDP, "March-2026"), "gdp_quarterly", dt.date(2026, 3, 1)),
                      (nz.HOST + _path(RET, "December-2025", "csv"), "retail", dt.date(2025, 12, 1))]
 
@@ -144,9 +152,44 @@ def test_two_series_of_forty_may_end(site, tmp_path):
     files = _both(value=7.25)
     files[_path(RET, ext="zip")] = _zip(**{f"{RET}-september-2026-quarter": _csv(RIDS[:38], value=7.25)})
     site(files)
-    assert nz.update(None, None).status in ("ok", "no_change")
+    r = nz.update(None, None)
+    assert r.status in ("ok", "no_change")
+    assert "2 stored series not in the new file (retail:RTTQ.S038, retail:RTTQ.S039)" in r.error
     s = _store(tmp_path, "retail")
     assert s[("retail:RTTQ.S000", "2026-09-01")] == 7.25 and s[("retail:RTTQ.S039", "2026-09-01")] == 5.0
+
+
+def test_an_old_file_that_the_page_keeps_is_named(site):
+    """The new file has another name: the page still shows the old one, which is equal to the last pass."""
+    files = {_path(GDP): _csv(IDS), _path(RET, "March-2026"): _csv(RIDS, last="2026.03")}
+    site(files)
+    r = nz.update(None, None)
+    assert r.status == "partial" and "retail: the newest file on the page is of 2026-03-01, 298 days old" in r.error
+    assert "gdp_quarterly" not in r.error and r.series_cursors
+    assert nz.update(None, None).status == "partial", "also when nothing changed"
+    assert nz.current_vintage(None) is None
+
+
+def test_a_new_file_with_another_name_beside_the_old_one_is_named(site):
+    """The page shows September 2026 for retail, under a name that we do not know."""
+    files = {_path(GDP): _csv(IDS), _path(RET, "June-2026"): _csv(RIDS, last="2026.06"),
+             _path(RET).replace("retail-trade-survey-sep", "retail-sales-sep"): b"x"}
+    site(files)
+    r = nz.update(None, None)
+    assert r.status == "partial" and "retail: the page shows 2026-09-01, but the file with the known name is of 2026-06-01" in r.error
+    assert nz.current_vintage(None) is None
+
+
+@pytest.mark.parametrize("today, says", [(dt.date(2027, 3, 25), 0), (dt.date(2027, 5, 1), 2)])
+def test_the_file_before_a_late_release_is_not_old(site, monkeypatch, today, says):
+    site(_both())
+
+    class D(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(today.year, today.month, today.day, 9, tzinfo=tz)
+    monkeypatch.setattr(nz.dt, "datetime", D)
+    assert len(nz._discover(nz.requests.Session())[2]) == says
 
 
 @pytest.mark.parametrize("status", [403, 503])

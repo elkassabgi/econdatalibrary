@@ -57,6 +57,9 @@ PAGE = "https://www.stats.govt.nz/large-datasets/csv-files-for-download/"
 HOST = "https://www.stats.govt.nz"
 _QUARTER_MONTH = {"march": 3, "june": 6, "september": 9, "december": 12}
 LOST_IDS_MAX = 0.05
+# The September quarter is dated 09-01 and the next one comes until about 20 March, 200 days later. A file that is older
+# than this is not the newest: the page kept it, and the new one has another name.
+OLD_FILE_DAYS = 240
 
 # (folder, file name, series_key prefix)
 HELD = (("Gross-domestic-product", "gross-domestic-product", "gdp_quarterly"),
@@ -64,13 +67,15 @@ HELD = (("Gross-domestic-product", "gross-domestic-product", "gdp_quarterly"),
 
 
 def _discover(sess) -> tuple:
-    """([(address, prefix, first day of the quarter's last month)], [prefix without a file on the page]). The newest
-    quarter for each dataset. The page comes from the network, so a bad answer raises."""
+    """([(address, prefix, first day of the quarter's last month)], [prefix without a file on the page], [what to say of a
+    dataset whose file is not the newest]). The newest quarter for each dataset. The page comes from the network, so a
+    bad answer raises."""
     r = sess.get(PAGE, headers=UA, timeout=60)
     if r.status_code != 200:
         raise TransientError(f"HTTP {r.status_code} at {PAGE}")
     text = html.unescape(r.text).replace("\\/", "/")            # the list is JSON inside an attribute
-    found, missing = [], []
+    found, missing, behind = [], [], []
+    today = dt.datetime.now(dt.timezone.utc).date()
     for folder, name, prefix in HELD:
         # the whole name, so "...-quarter-visualisation.csv" beside it is not taken
         pat = re.compile(rf"/assets/Uploads/{folder}/{folder}-[A-Za-z]+-\d{{4}}-quarter/Download-data/"
@@ -80,9 +85,17 @@ def _discover(sess) -> tuple:
         if files:
             day, _csv, path = max(files)
             found.append((HOST + path, prefix, day))
+            # The page can keep an old file while the new one has another name: then every pass would be green again.
+            newest = max(dt.date(int(y), _QUARTER_MONTH[q.lower()], 1) for q, y in
+                         re.findall(rf"{folder}-(March|June|September|December)-(\d{{4}})-quarter", text, re.I))
+            if newest > day:
+                behind.append(f"{prefix}: the page shows {newest}, but the file with the known name is of {day}")
+            elif (today - day).days > OLD_FILE_DAYS:
+                behind.append(f"{prefix}: the newest file on the page is of {day}, {(today - day).days} days old; "
+                              f"has it another name now?")
         else:
             missing.append(prefix)
-    return found, missing
+    return found, missing, behind
 
 
 def _table(raw: bytes, name: str) -> tuple:
@@ -114,14 +127,14 @@ def _why_not(rows, day, held: set) -> "str | None":
 
 def current_vintage(unit) -> "str | None":
     """Hash of every address and its HTTP validator. Moves on a new file OR a new period. None (so the pass asks for
-    everything) when a dataset has no file or a validator does not come."""
+    everything) when a dataset has no file or an old one, or a validator does not come."""
     sess = requests.Session()
     try:
-        found, missing = _discover(sess)
+        found, missing, behind = _discover(sess)
         stamps = [(prefix, url, http_vintage(url, session=sess)) for url, prefix, _day in sorted(found)]
     except Exception:                                        # noqa: BLE001
         return None
-    if missing or not all(v for _p, _u, v in stamps):
+    if missing or behind or not all(v for _p, _u, v in stamps):
         return None
     return f"stats_nz:{hashlib.sha256(repr(stamps).encode()).hexdigest()[:16]}"
 
@@ -148,7 +161,7 @@ def update(unit, since) -> Result:
     sess = requests.Session()
 
     try:
-        found, missing = _discover(sess)
+        found, missing, behind = _discover(sess)
     except Exception as e:                                   # noqa: BLE001
         raise TransientError(f"stats_nz: the download page did not come: {e!r}") from e
 
@@ -160,6 +173,9 @@ def update(unit, since) -> Result:
     for prefix in missing:
         tally.missing_unit(SOURCE, prefix, "no file on the publisher's download page",
                            held=blob.exists(os.path.join(out_dir, f"{prefix}.parquet")))
+    for text in behind:
+        tally.transient_unit(text)
+    not_in_file = []
 
     for url, prefix, day in found:
         path = os.path.join(out_dir, f"{prefix}.parquet")
@@ -185,12 +201,16 @@ def update(unit, since) -> Result:
                 held = set(blob.read_table(path, columns=["series_key"]).column("series_key").unique().to_pylist()) \
                     if blob.exists(path) else set()
                 why = _why_not(rows, day, held)
+                lost = sorted(held - {str(r[0]) for r in rows})
             except Exception as e:                           # noqa: BLE001
                 why = f"it cannot be read ({type(e).__name__})"
         if why:
             # Do NOT advance the vintage: a parser break must resurface next run.
             tally.transient_unit(f"{prefix}: {url.rsplit('/', 1)[1]}: {why}; nothing merged")
             continue
+        if lost:
+            not_in_file.append(f"{prefix}: {len(lost)} stored series not in the new file ({', '.join(lost[:20])})")
+            print(f"[stats_nz] {prefix}: stored series that the new file does not hold: {', '.join(lost)}", flush=True)
 
         tbl = pa.table({
             "series_key": pa.array([str(r[0]) for r in rows], pa.string()),
@@ -216,5 +236,8 @@ def update(unit, since) -> Result:
     if published == 0:
         published = sum(blob.row_count(os.path.join(out_dir, f))
                         for f in blob.list_parquets(out_dir))
-    return finalize(tally, published, maxd or (since or None), source=SOURCE,
-                    series_cursors=cursors or None)
+    res = finalize(tally, published, maxd or (since or None), source=SOURCE,
+                   series_cursors=cursors or None)
+    if not_in_file:
+        res.error = "; ".join([res.error or "", *not_in_file]).lstrip("; ")
+    return res
