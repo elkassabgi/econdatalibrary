@@ -16,7 +16,7 @@
   },
   "bea": {
     "title": "Data warning: some zeros in the BEA regional tables are not real zeros.",
-    "text": "In the BEA regional tables (for example earnings and GDP by industry), a value of 0 in our file can be a figure that BEA does not show: withheld to protect confidential information, marked \"(D)\". BEA also publishes true zeros, and our file does not tell them apart.",
+    "text": "In the BEA regional tables (for example earnings and GDP by industry), a value of 0 in our file can be a figure that BEA does not show: withheld to protect confidential information, marked \"(D)\". A 0 can also stand for a figure that BEA marks in another way, for example as not available (NA), or that BEA had not published when we copied it. This can be so in any year. BEA also publishes true zeros, and our file does not tell them apart.",
     "action": "Check a 0 in BEA's own table before you use it, and do not add up series that contain a 0."
   }
 }
