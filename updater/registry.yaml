@@ -2910,6 +2910,9 @@ sources:
   # matrix, the generated freshness classes and the tests together), then deploy the worker and the site. By hand:
   # per entry remove `paused`, put back the run its comment names, put the matrix members back before
   # unctad_ictgoods, run tools/gen_freshness_classes.py. If the answer sets a rate or volume limit, build that first.
+  # With the desktop passes in the tree the revert has one conflict, in tools/_list_local_sources.py (keep the pass part), and the
+  # counts of the passes in two test files go back to 245 small, 18 big, 13 in turn 2 (tests/test_selfhost_t0_ready.py and
+  # tests/test_desktop_passes_after_t0.py). imf_gfssoo_direct comes back only after its key-form fold.
   # Do NOT start an IMF source by hand (`updater.run --source`, a dispatch) while the pause holds.
   # Before the pause: live: true.
   paused: updates are on hold until the IMF confirms its terms for automatic downloads
