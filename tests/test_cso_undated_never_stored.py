@@ -32,7 +32,20 @@ from updater.strategies.base import NOT_HOSTED_NOTE  # noqa: E402
 from updater.strategies.fetchers import cso  # noqa: E402
 
 FIX = os.path.join(ROOT, "tests", "fixtures", "cso")
-REAL_INGESTER = cso._ingester          # captured before any test patches it
+_LOAD = cso._ingester                  # captured before any test patches it
+
+
+def REAL_INGESTER():
+    """Without the list of span tables: CPNI20, EOSA01 and EAACC22 stand in it since 2026-12-24, and here they are the
+    real bodies of a table that is NOT in it. Their dates are proved in test_cso_span_tables.py."""
+    mod = _LOAD()
+    mod.SPAN_TABLES = {}
+    return mod
+
+
+@pytest.fixture(autouse=True)
+def _no_span_tables(monkeypatch):
+    monkeypatch.setattr(cso, "SPAN_TABLES", frozenset())
 
 
 def _fixture(name):

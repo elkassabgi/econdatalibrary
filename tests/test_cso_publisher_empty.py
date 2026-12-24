@@ -52,6 +52,13 @@ def test_the_ingester_names_why_a_body_parsed_to_nothing():
     assert ING._why_unparsed(nax) == "unparsed", "no authoritative time axis: ours"
 
 
+
+@pytest.fixture(autouse=True)
+def _no_span_tables(monkeypatch):
+    """ROA41 is dated since 2026-12-24 (jobs/cso_span_tables.tsv); here it is a table that is not in that list."""
+    monkeypatch.setattr(cso, "SPAN_TABLES", frozenset())
+
+
 OUTCOMES = {"HRD51": "all_null", "ROA41": "span_time", "GAP01": "unparsed", "HELD1": "all_null"}
 
 

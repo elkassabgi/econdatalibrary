@@ -1940,6 +1940,20 @@ SOUNDNESS RESTS ON THE EXACT MAPPING: the orchestrator's zero-mapped sample cann
 prefix (0 dot-prefix hits over all 4,978 listed tables), so it cannot catch a catalogued table the
 exact mapper misses. Today the exact mapper has 0 case or prefix mismatches against the store.
 
+### cso, tables whose time axis holds spans: DECIDED 2026-12-24 (it answers the two entries below)
+
+The owner said yes on 2026-12-24 to 282 tables, by name: the date is the END of the span (31 December of the last year; the
+first day of the last month or quarter), and the span stands in the series key ("PERIOD=2016-2021"). The list is
+`jobs/cso_span_tables.tsv`; the rule is `span_period` in `jobs/ingest_cso_ireland.py`; the tests are
+`tests/test_cso_span_tables.py`.
+- `2021/2022` in the 42 CPNI tables is the joint census: 2022-12-31, in each form that CSO writes (the HAZARD below).
+- 5 more tables hold school years (HEA01, HEA02, HEA03, EAACC21, EAACC22). They follow the rule for school years (the year in
+  which it begins) and have no PERIOD in the key.
+- A span table that the store does not hold is asked for in each pass until it is held: its cursor had moved when it was skipped.
+- A table that is NOT in the list is as before: `span_time` or `undated_time`, skipped and named. A new table with spans
+  needs a line in the list first.
+- Stored is not public: a catalogue row comes only after the values of the table were counted.
+
 ### cso ROA41-ROA52: ten road-injury tables NOT HOSTED - a date-convention decision, not a bug (2026-09-23)
 
 CSO indexes these tables' time axis (TLIST(A1)) by ROLLING FIVE-YEAR WINDOWS: '2019-2023',

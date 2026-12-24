@@ -406,6 +406,34 @@ def test_a_value_that_names_no_table_is_partial(p):
     assert p.after == OLD
 
 
+# ---- a table of spans (jobs/cso_span_tables.tsv) -----------------------------------------------
+
+def _spans(p, m="ONLY1"):
+    p.mp.setattr(cso, "SPAN_TABLES", frozenset({m}))
+    p.bodies[m] = [(f"{k}:PERIOD=2016-2021", d, v) for k, d, v in body(m)]
+
+
+def test_a_span_table_that_was_skipped_before_is_asked_for_until_it_is_held(p):
+    """Its cursor moved when it was skipped, so CSO's release alone would never bring it back."""
+    p.held.remove("ONLY1")
+    p.cursor(p.current())
+    assert p.run().status == "no_change" and p.pulled == [], "any other table waits for its next release"
+    _spans(p)
+    res = p.run()
+    assert p.pulled == ["ONLY1"] and res.status == "ok", res.error
+    assert pq.read_table(str(p.dir / "1_S1.parquet"))["series_key"].to_pylist() == ["CSO:ONLY1:STATISTIC=ONLY1S:C1=a:PERIOD=2016-2021"]
+    assert p.run().status == "no_change" and p.pulled == [], "it is held now"
+
+
+def test_the_span_in_a_key_is_no_dimension_and_only_in_a_span_table(p):
+    _spans(p)
+    assert p.run().status == "ok"
+    p.cursor(OLD)
+    p.mp.setattr(cso, "SPAN_TABLES", frozenset())
+    res = p.run()
+    assert res.status == "partial" and "ONLY1: other dimensions than CSO lists, not stored" in res.error, res.error
+
+
 # ---- the dimensions ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("dims", [(), ("C1", "TLIST(A1)"), ("C2",)])

@@ -106,6 +106,10 @@ def _ingester():
     return mod
 
 
+# The tables whose time axis holds spans ('2016-2021'), dated since 2026-12-24 (jobs/cso_span_tables.tsv).
+SPAN_TABLES = frozenset(_ingester().SPAN_TABLES)
+
+
 def _out_dir():
     d = config.source_dir(SOURCE)
     os.makedirs(d, exist_ok=True)
@@ -259,8 +263,12 @@ def _book_search(got, tally, what: str) -> None:
 
 
 def _key_dims(key: str) -> frozenset:
-    """The dimension names of one series key: CSO:<table>:<dim>=<code>:..."""
-    return frozenset(p.split("=", 1)[0] for p in key.split(":")[2:] if "=" in p)
+    """The dimension names of one series key: CSO:<table>:<dim>=<code>:... The span at the end of a key of SPAN_TABLES
+    ('PERIOD=2016-2021') is time, no dimension that CSO lists."""
+    parts = key.split(":")
+    if parts[1:2] and parts[1] in SPAN_TABLES and parts[-1].startswith("PERIOD="):
+        parts.pop()
+    return frozenset(p.split("=", 1)[0] for p in parts[2:] if "=" in p)
 
 
 def _stored_dims(path) -> dict:
@@ -594,7 +602,8 @@ def update(unit, since) -> Result:
         print(f"[cso] {copies.SWITCH}={mode!r} is not `list` or `yes`: no old copy is looked at", flush=True)
         tally.transient_unit(f"{copies.SWITCH} has a value that is not list or yes, nothing was replaced")
         mode = ""
-    scope = held | want
+    # The tables of SPAN_TABLES are no strangers: the owner said yes to each by name (2026-12-24).
+    scope = held | want | SPAN_TABLES
     got = _read_search(want, dl)
     found = got.rows
     _book_search(got, tally, "table" if want else "subject")
@@ -627,7 +636,10 @@ def update(unit, since) -> Result:
     # cursors end in 'Z' and none of the folded matrices has one yet), which is exactly when
     # to fix it.
     changed = [m for m, u in cur_upd.items()
-               if (stored.get(m) or "").rstrip("Z") != (u or "").rstrip("Z")]
+               if (stored.get(m) or "").rstrip("Z") != (u or "").rstrip("Z")
+               # Before 2026-12-24 a table of spans was skipped and its cursor moved ("nothing to store"), so CSO's
+               # release alone would not bring it back. One that the store does not hold is asked for until it does.
+               or (m in SPAN_TABLES and m not in held)]
     # UNHELD MATRICES FIRST, then newest revisions.
     #
     # Newest-first alone is right only when the store is level with the cursor. It was not:
@@ -776,7 +788,8 @@ def update(unit, since) -> Result:
             # carrying no code the grammar dates ('2021/2022', '2012/17', '2023/2024'). 59 such
             # never-stored matrices sat at the HEAD of the queue (unheld sorts first) and failed
             # 59 of 60 slots on every run, so about one useful matrix per run moved. Not dated
-            # here: which date '2021/2022' (IE 2022 + NI 2021) stands for is the owner's call.
+            # here: which date '2021/2022' (IE 2022 + NI 2021) stands for is the owner's call. He decided it on
+            # 2026-12-24 for the tables of SPAN_TABLES; any other table with such an axis still comes here.
             if outcome in ("all_null", "span_time", "undated_time") and mtr not in held and \
                     _stored_in_subject(out_dir, sbj, mtr, stored_cache) is False:
                 # A NEVER-STORED matrix whose body the publisher left empty (all_null) or whose
@@ -899,10 +912,10 @@ def update(unit, since) -> Result:
 # What each skip outcome means, in the log line and the note. One table so the two cannot drift.
 _SKIP_WHY = {
     "all_null": "CSO publishes it with every value null",
-    "span_time": ("its time axis holds only multi-year windows (e.g. '2019-2023'), which are "
-                  "not dated until a convention is chosen"),
+    "span_time": ("its time axis holds only multi-year windows (e.g. '2019-2023'), and it is "
+                  "not in jobs/cso_span_tables.tsv, the tables whose windows are dated"),
     "undated_time": ("its time axis holds no code our grammar dates (e.g. '2021/2022', "
-                     "'2012/17'), and none is dated until a convention is chosen"),
+                     "'2012/17'), and it is not in jobs/cso_span_tables.tsv"),
 }
 _SKIP_SHORT = {"undated_time": "time axis not dated", "all_null": "all values null",
                "span_time": "multi-year windows"}
