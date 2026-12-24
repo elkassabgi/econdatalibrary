@@ -284,13 +284,24 @@ def test_no_time_left_never_starts_the_download(tmp_path, monkeypatch):
             self.n += 1
             return self.n > 1
 
+    tallies = []
+
+    class Seen(B.Tally):
+        def __init__(self):
+            super().__init__()
+            tallies.append(self)
+
     monkeypatch.setattr(B, "Deadline", Late)
+    monkeypatch.setattr(B, "Tally", Seen)
     try:
         res, _, asked = _run_bulk(tmp_path, monkeypatch, {"M": [DOWN], "D": [DOWN]}, _bulk_zip(tmp_path, B_LINES))
         text = str(res.error)
     except Exception as e:                                   # noqa: BLE001 - finalize may raise a transient
         text, asked = str(e), []
     assert asked == [] and "no time left for the bulk file" in text, text
+    (t,) = tallies                       # the API failure is a failure; the file that was not asked is a deferral (R303)
+    assert "WS_CBPOL: bulk file not asked, budget spent" in t.deferred_ids, t.deferred_ids
+    assert len(t.transient_ids) == 1 and t.transient_ids[0].startswith("WS_CBPOL:M: API "), t.transient_ids
 
 
 def test_lines_of_the_real_file_read_as_the_api_writes_them(tmp_path, monkeypatch):

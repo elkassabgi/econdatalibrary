@@ -330,7 +330,8 @@ def _bulk_slices(sess, flow) -> "dict[str, bytes]":
 
 def _bulk_for(sess, flow, layout, tally, dl) -> "tuple[dict, str]":
     """({FREQ: body}, "") of a bulk file that may be used, or ({}, reason). Asked once per flow and pass."""
-    if dl.spent():
+    if dl.spent():                                           # the API request failed (the caller says so); this one was not made
+        tally.deferred_unit(f"{flow}: bulk file not asked, budget spent")
         return {}, "no time left for the bulk file"
     try:
         slices = _bulk_slices(sess, flow)
