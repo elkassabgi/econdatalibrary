@@ -60,7 +60,7 @@ def _run(tmp_path, monkeypatch, held=("HELD1", "OTHER"), matrices=tuple(OUTCOMES
     monkeypatch.setattr(cso.config, "source_dir", lambda s: str(tmp_path))
     upd = {m: "2026-09-02T11:00:00Z" for m in matrices}
     monkeypatch.setattr(cso, "_collection_updates", lambda epoch, timeout=300: (dict(upd), None))
-    monkeypatch.setattr(cso, "_read_search", lambda want: cso.cso_search.Found(   # Search read in full
+    monkeypatch.setattr(cso, "_read_search", lambda want, dl: cso.cso_search.Found(   # Search read in full
         rows={m: {"MtrCode": m, "RlsLiveDatetimeFrom": u} for m, u in upd.items()}, asked=1))
     monkeypatch.setattr(cso, "_matrix_subject_map", lambda found=None: {m: "1_Sub" for m in matrices})
     (tmp_path / "_held.json").write_text(json.dumps(sorted(held)))

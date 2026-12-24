@@ -231,7 +231,7 @@ def order_changed(changed, cur_upd, held, unlisted=frozenset()):
 SEARCH_METHOD = "PxStat.System.Navigation.Navigation_API.Search"
 
 
-def _read_search(want) -> "cso_search.Found":
+def _read_search(want, dl) -> "cso_search.Found":
     """What CSO's Search says: every table (one request per subject), or only the NAMED ones (one each).
 
     WHY SEARCH AT ALL. ReadCollection omits tables that we serve (R510: 495 of 7,896 on 2026-08-30, 487 on
@@ -241,7 +241,9 @@ def _read_search(want) -> "cso_search.Found":
     list, printed a line and went on: 149 cloud runs until 2026-12-24, none of which said it in its result. A
     failure is now booked by _book_search, so the pass is partial and names it.
     """
-    return cso_search.by_table(want, UA) if want else cso_search.by_subject(UA)
+    # At most half of what is left: a slow Search must leave time for the tables, or the queue would stand still.
+    minutes = min(cso_search.MINUTES, max(0.0, dl.budget_min - dl.elapsed_min()) / 2)
+    return cso_search.by_table(want, UA, minutes=minutes) if want else cso_search.by_subject(UA, minutes=minutes)
 
 
 def _some(names, n=8) -> str:
@@ -520,6 +522,10 @@ def _series_maxes(tbl):
 def update(unit, since) -> Result:
     out_dir = _out_dir()
     tally = Tally()
+    # ONE CLOCK FOR THE WHOLE PASS, the lists of CSO too. It started after them, so a slow Search (up to 10 minutes)
+    # came on top of the 20. The hard limit of the source is 45 minutes, and a pass that is killed there has merged
+    # its rows and not written its release cursor.
+    dl = Deadline(minutes=BUDGET_MIN)
 
     # 1) Full per-table release-date map (the vintage source).
     cur_upd, err = _collection_updates(COLL_EPOCH, timeout=300)
@@ -589,7 +595,7 @@ def update(unit, since) -> Result:
         tally.transient_unit(f"{copies.SWITCH} has a value that is not list or yes, nothing was replaced")
         mode = ""
     scope = held | want
-    got = _read_search(want)
+    got = _read_search(want, dl)
     found = got.rows
     _book_search(got, tally, "table" if want else "subject")
     if not want and got.complete:
@@ -702,7 +708,6 @@ def update(unit, since) -> Result:
 
     fresh: dict = {}                    # the switch only: table -> (subject, rows of CSO's whole answer)
 
-    dl = Deadline(minutes=BUDGET_MIN)
     for mtr in batch:
         if dl.spent():
             # MAX_TABLES bounds the COUNT per run; this bounds the TIME. A matrix not

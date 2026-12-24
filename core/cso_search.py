@@ -83,8 +83,8 @@ def _sweep(todo, headers, timeout, minutes) -> Found:
     end = time.monotonic() + minutes * 60
     in_row, stop = 0, None
     for name, where, least, none in todo:
-        if stop is None and time.monotonic() > end:
-            stop = f"not asked: {minutes} min spent"
+        if stop is None and time.monotonic() >= end:
+            stop = f"not asked: {minutes:g} min spent"
         if stop:
             got.failed[name] = stop
             continue

@@ -437,3 +437,84 @@ def test_a_subject_file_that_cannot_be_read_is_named(p, monkeypatch):
     res = p.run()
     assert res.status == "partial" and "1_S1: stored dimensions not read (OSError)" in res.error, res.error
     assert p.after == p.current()
+
+
+# ---- one clock for the whole pass ----------------------------------------------------------------
+
+class Clock:
+    """Minutes that pass only when a list or a table is asked."""
+    def __init__(self, p, collection=0.0, search=0.0, table=0.0):
+        self.now, self.p, self.at_table = 0.0, p, []
+        p.mp.setattr(cso.cso_search.time, "monotonic", lambda: self.now * 60)       # the time module is one for all
+
+        def say(kind, code):
+            self.now += search
+        p.say = say
+        real = p.mp.setattr
+
+        def patch(where, name, value, *a, **k):
+            if name == "_collection_updates":
+                return real(where, name, lambda *x, **y: (self.tick(collection), value(*x, **y))[1], *a, **k)
+            if name == "_ingester":
+                def ing():
+                    i = value()
+                    get = i.fetch_table_detailed
+                    i.fetch_table_detailed = lambda m: (self.at_table.append(self.now), get(m), self.tick(table))[1]
+                    return i
+                return real(where, name, ing, *a, **k)
+            return real(where, name, value, *a, **k)
+        p.mp = types.SimpleNamespace(setattr=patch, setenv=p.mp.setenv, delenv=p.mp.delenv)
+
+    def tick(self, minutes):
+        self.now += minutes
+
+
+def test_a_slow_search_leaves_less_time_for_the_tables(p):
+    """Seven minutes a table: three start in 20 minutes when the lists are quick, and two after a Search of 9."""
+    p.rows, p.held = {1: [row(f"T{i}", 1) for i in range(6)]}, [f"T{i}" for i in range(6)]
+    p.listing = {f"T{i}": D1 + "Z" for i in range(6)}
+    Clock(p, table=7)
+    p.run()
+    assert len(p.pulled) == 3
+    (p.dir / "_collupd.json").unlink()
+    c = Clock(p, search=4.5, table=7)                       # the subject list and one subject: 9 minutes
+    res = p.run()
+    assert len(p.pulled) == 2 and max(c.at_table) < cso.BUDGET_MIN and res.status == "partial"
+    assert set(p.after) == set(p.pulled), "the marks of the tables that were loaded are kept"
+
+
+def test_a_search_that_uses_its_time_is_cut_named_and_the_tables_still_go(p):
+    p.rows = {i: [row(f"T{i}", i)] for i in range(30)}
+    p.held, p.listing = [f"T{i}" for i in range(30)], {f"T{i}": D1 + "Z" for i in range(30)}
+    c = Clock(p, search=1, table=1)
+    res = p.run()
+    assert res.status == "partial" and "of 30 not read (not asked: 10 min spent)" in res.error, res.error
+    assert c.at_table and 10 <= c.at_table[0] <= 13 and len(p.pulled) >= 7
+    assert set(p.after) == set(p.pulled)
+
+
+def test_a_late_search_gets_half_of_what_is_left(p):
+    p.rows = {i: [row(f"T{i}", i)] for i in range(30)}
+    p.held, p.listing = [f"T{i}" for i in range(30)], {f"T{i}": D1 + "Z" for i in range(30)}
+    c = Clock(p, collection=12, search=1, table=1)           # 8 minutes left: 4 for Search, the rest for tables
+    res = p.run()
+    assert "not asked: 4 min spent" in res.error and 16 <= c.at_table[0] <= 18 and len(p.pulled) >= 2, res.error
+
+
+def test_the_whole_time_gone_before_the_search_is_partial_by_name_and_keeps_the_marks(p):
+    p.cursor({**OLD, "ONLY1": D1})
+    before = json.loads((p.dir / "_collupd.json").read_text())
+    Clock(p, collection=21)
+    res = p.run()
+    assert p.pulled == [] and res.status == "partial" and "not asked: 0 min spent" in res.error, res.error
+    assert p.after == before
+
+
+def test_a_search_that_hangs_past_its_time_keeps_the_marks_too(p):
+    """One request can hang for minutes after the last look at the clock: nothing is loaded, nothing is lost."""
+    p.cursor({**OLD, "ONLY1": D1})
+    before = json.loads((p.dir / "_collupd.json").read_text())
+    Clock(p, search=25)
+    res = p.run()
+    assert p.pulled == [] and res.status == "partial" and "Search by subject" in res.error, res.error
+    assert p.after == before
