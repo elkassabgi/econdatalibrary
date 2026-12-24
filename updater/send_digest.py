@@ -297,6 +297,22 @@ def live_source_ids(entries) -> set:
     return {e["source_id"] for e in entries if bool(e.get("live", False))}
 
 
+NEVER_RUN_NAMES = 40
+
+
+def never_run_line(entries, seen, paused_ids=()) -> str:
+    """The live sources without a unit_state row, or "" when every one has a row. The mail is built from those rows, so
+    such a source failed the health gate (RED-UNRUN) and the mail did not name it. `seen` holds the source ids that
+    have a row. A killed first run leaves no row either, so the words are "to an end"."""
+    ids = sorted(live_source_ids(entries or []) - set(seen) - set(paused_ids))
+    if not ids:
+        return ""
+    named, withheld = _split_withheld(ids)
+    more = len(named) - NEVER_RUN_NAMES
+    return (f"live, but never run to an end ({len(ids)} source(s), no state row): "
+            f"{_orphan_text(named[:NEVER_RUN_NAMES], withheld)}" + (f" and {more} more" if more > 0 else ""))
+
+
 # The first-pass crawlers (orchestrate.py FIRSTPASS_DIRS) are excluded from the normal run and
 # have no unit_state row, so nothing reported them at all until 2026-09-03 — the day gus_dbw sat
 # stalled for two hours and was found only by accident. Six hours is deliberately loose: cbs_nl
@@ -1060,6 +1076,7 @@ def main() -> None:
     except Exception as _ce:                                          # noqa: BLE001
         _csvq = _csvq + [f"  catalogue dates: could not be read ({type(_ce).__name__})", ""]
 
+    _seen, _paused_ids = {r[0] for r in rows}, set()
     # PAUSED ON PURPOSE: computed once, rendered in both bodies. Their state rows are frozen at the last run, so an
     # old "ok" must not count as current and an old error asks for nothing. An unreadable rule is SAID.
     try:
@@ -1069,6 +1086,9 @@ def main() -> None:
         rows = [r for r in rows if r[0] not in _paused_ids]
     except Exception as _pe:                                          # noqa: BLE001
         _paused = [f"  paused sources: could not be listed ({type(_pe).__name__})", ""]
+
+    # An unreadable state file shows no row of any source and has its own sentence at the top.
+    _never = never_run_line(_entries, _seen, _paused_ids) if state_err is None else ""
 
     # CSV DEBTS THAT A csv_ended CLAIM EXCUSES: computed once, rendered in both bodies.
     _ended = csv_ended_section(os.path.join(os.path.dirname(STATE), "health.json"),
@@ -1214,6 +1234,8 @@ def main() -> None:
         lines.append(f"  !! {r[0]:20} {kind_of(r[4])[1]:8} {r[1]:15} tried={tried_age(r[5]):>8}{late_mark(r[0], r[5]):<13}{stuck_mark(r[0])}  err={str(r[4] or '')[:72]}")
     if attention or bad:
         lines.append("")
+    if _never:
+        lines += ["  !! " + _never, ""]
     if progress:
         lines.append("  in progress (normal) - too large for one run; in its last run each attempted a part "
                      "of its work, nothing failed, and the health check found nothing else wrong (apart from a "
@@ -1317,6 +1339,8 @@ def main() -> None:
                           + "<br>".join(esc(s) for s in not_saved) + "</div>")
 
     notes_html = ""
+    if _never:
+        notes_html += _note(f"<b style='color:{amber};'>{esc(_never)}</b>")
     if orphans:
         notes_html += _note(
             f"<b>{len(orphans)}</b> unmanaged leftover state row(s), excluded from the counts "
