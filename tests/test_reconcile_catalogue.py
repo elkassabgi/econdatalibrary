@@ -376,7 +376,10 @@ def test_t1_column_kinds_and_unsafe_numbers():
     assert rc.column_kind("series", "metadata", "TEXT", "TEXT") == "json"
     assert rc.column_kind("x", "y", "TEXT", "REAL") == "numeric"
     assert rc.affinity("VARCHAR(5)") == "TEXT" and rc.affinity("") == "BLOB" and rc.affinity("DECIMAL") == "NUMERIC"
-    assert rc.unsafe_number(2 ** 53 + 1) and not rc.unsafe_number(2 ** 53) and not rc.unsafe_number(True)
+    # 2^53 itself is NOT safe: a JS runtime sends 2^53 + 1 as exactly 2^53 (Number.MAX_SAFE_INTEGER is 2^53 - 1)
+    assert int(float(2 ** 53 + 1)) == 2 ** 53
+    assert rc.unsafe_number(2 ** 53 + 1) and rc.unsafe_number(2 ** 53) and rc.unsafe_number(-2 ** 53)
+    assert not rc.unsafe_number(2 ** 53 - 1) and not rc.unsafe_number(True)
 
 
 def test_t1_the_json_road_and_a_text_column_anomaly(env, monkeypatch):
