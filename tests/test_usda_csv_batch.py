@@ -133,11 +133,15 @@ def derive(tmp_path, monkeypatch):
     monkeypatch.setattr(D, "ROOT", str(tmp_path))
     s = Store()
     monkeypatch.setattr(blob, "R2Blob", lambda *a, **k: s)
+    from core import r2_util
+    from tests.test_derive_csv_bulk_blob_route import R2 as Listing
+    listing = Listing(tmp_path)                                                # it lists the files that are here
+    monkeypatch.setattr(r2_util, "client", lambda *a, **k: listing)
 
     def go(*extra):
         monkeypatch.setattr(sys, "argv", ["x", "--bucket", "econ-data", *extra])
         return D.main()
-    go.store, go.dir, go.D = s, str(store_dir), D
+    go.store, go.dir, go.D, go.listing = s, str(store_dir), D, listing
     go.summary = lambda: json.load(open(tmp_path / "logs" / "usda_tables_summary.json", encoding="utf-8"))
     return go
 
@@ -178,6 +182,14 @@ def test_parts_that_change_during_the_run_get_no_receipt(derive, monkeypatch):
     monkeypatch.setattr(derive.D, "iter_tables", changing)
     assert derive() == 1
     assert B.read_receipt(derive.dir) is None
+
+
+def test_the_derive_refuses_when_a_store_file_is_only_on_r2(derive):
+    derive.listing.extra = ["clean_full/usda/crops/part_009.parquet"]
+    with pytest.raises(SystemExit) as e:
+        derive()
+    assert e.value.code == 2
+    assert derive.store.put == {} and B.read_receipt(derive.dir) is None
 
 
 def test_the_derive_refuses_while_another_writer_holds_the_region(derive, monkeypatch):

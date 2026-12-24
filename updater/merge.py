@@ -172,7 +172,8 @@ def _collect_changed(t, keys, same_as_next, n_existing, out):
 # NOT counted: a merge in another process, a writer that does not use this module, a change in a column other than
 # `value` (the served CSV holds series_id, obs_date, value).
 CHANGED_NAMED_CAP = 500_000                  # named series for each unit; above it the report says "not all named"
-CHANGED_ROWS_CAP = 5_000_000                 # rows in one step; above it the names are not collected (memory)
+CHANGED_ROWS_CAP = 5_000_000                 # changed rows of one merge; above it the names are not collected (memory)
+CHANGED_STEP_ROWS = 1_000_000                # rows of the sorted table that the count looks at in one step (memory)
 _CHANGES_LOCK = threading.Lock()
 _TLS = threading.local()
 
@@ -216,62 +217,107 @@ def _commit_changes() -> None:
                 _CHANGES[name], _CHANGES["all_named"] = set(sorted(_CHANGES[name], key=str)[:CHANGED_NAMED_CAP]), False
 
 
+class _Names:
+    """The names of one kind (revised, added, seen) of ONE merge, taken in steps. Together the steps do what one step over all
+    rows did: more than CHANGED_ROWS_CAP rows = no name of this merge; of more than CHANGED_NAMED_CAP names the first ones
+    in order are kept. most: only that many rows, the first ones."""
+
+    def __init__(self, p, kind, most=None):
+        self.p, self.into, self.before, self.rows, self.most = p, p[kind], set(p[kind]), 0, most
+
+    def take(self, series, rows) -> None:
+        if self.most is not None:
+            rows = rows[:self.most - self.rows]
+        self.rows += len(rows)
+        if self.rows > CHANGED_ROWS_CAP:
+            self.into.clear()
+            self.into.update(self.before)
+            self.p["all_named"] = False
+        elif len(rows):
+            self.into.update(k for k in pc.unique(pc.take(series, pa.array(rows))).to_pylist() if k is not None)
+            if len(self.into) > 2 * CHANGED_NAMED_CAP:
+                self.cut()
+
+    def cut(self) -> None:
+        if len(self.into) > CHANGED_NAMED_CAP:
+            self.p["all_named"] = False
+            for k in sorted(self.into, key=str)[CHANGED_NAMED_CAP:]:
+                self.into.discard(k)
+
+
 def _note_changes(t, keys, same_as_next, n_existing) -> None:
     """Note in _TLS.pending which series of the sorted working table `t` get a new row, and which stored rows lose to a
     new row with another value (_same_vals, the comparison of the changed-key report; the winner is the last row of a
-    run). Memory follows the number of new rows. A table without a `value` column is compared on every column that is
-    not a key. A fault here must not stop a merge; it counts as a revision, because a CSV made again is harmless and
-    a CSV left old is not."""
+    run). A table without a `value` column is compared on every column that is not a key. A fault here must not stop a
+    merge; it counts as a revision, because a CSV made again is harmless and a CSV left old is not.
+
+    MEMORY. The table is read in steps of CHANGED_STEP_ROWS rows, each a little longer where a run of one key would be cut.
+    Only the names grow with the data, and they have a cap. One step over all rows copied the whole text column: measured
+    2026-12-24 on 30.5 million rows of cso that came whole, 2,316 MB more than the merge itself."""
     p = getattr(_TLS, "pending", None)
     if p is None:
         return                                            # a caller outside merge_and_write*: nobody reads it
     try:
         import numpy as np                                               # noqa: PLC0415
         n = t.num_rows
-        is_new = np.asarray(pc.greater_equal(t.column("__i").combine_chunks(), pa.scalar(n_existing, pa.int64())))
-        if not is_new.any():
-            return
-        goes_on = np.zeros(n, dtype=bool)                 # does the run of this key go on after this row?
-        if n > 1:
-            sarn = same_as_next.combine_chunks() if hasattr(same_as_next, "combine_chunks") else same_as_next
-            goes_on[:-1] = np.asarray(pc.cast(sarn, pa.bool_()))
-        series = t.column(keys[0]).combine_chunks()
-
-        def names(rows, into):
-            if len(rows) > CHANGED_ROWS_CAP:
-                p["all_named"] = False
-                return
-            into.update(k for k in pc.unique(pc.take(series, pa.array(rows))).to_pylist() if k is not None)
-            if len(into) > CHANGED_NAMED_CAP:
-                p["all_named"] = False
-                for k in sorted(into, key=str)[CHANGED_NAMED_CAP:]:
-                    into.discard(k)
-
-        if len(p["seen"]) < 1_000:
-            names(np.flatnonzero(is_new)[:1_000], p["seen"])
-        starts = np.ones(n, dtype=bool)
-        starts[1:] = ~goes_on[:-1]
-        names(np.flatnonzero(starts & is_new), p["added"])          # the run starts with a new row: no stored row
-
-        old = np.flatnonzero(goes_on[:-1] & ~is_new[:-1] & is_new[1:]) if n > 1 else np.empty(0, dtype=np.int64)
-        if not len(old):
-            return
-        win = old + 1
-        if goes_on[win].any():                            # the new data repeats a key: take the end of its run
-            ends = np.flatnonzero(~goes_on)
-            win = ends[np.searchsorted(ends, win, side="left")]
-        a_old, a_win = pa.array(old), pa.array(win)
-        cols = ["value"] if "value" in t.column_names else [c for c in t.column_names if c != "__i" and c not in keys]
-        differs = np.zeros(len(old), dtype=bool)
-        for c in cols:
-            col = t.column(c).combine_chunks()
-            differs |= ~np.asarray(_same_vals(pc.take(col, a_old), pc.take(col, a_win)))
-        p["revised_rows"] += int(differs.sum())
-        names(old[differs], p["revised"])
+        revised, added = _Names(p, "revised"), _Names(p, "added")
+        seen = _Names(p, "seen", most=1_000 if len(p["seen"]) < 1_000 else 0)
+        a = 0
+        while a < n:
+            # goes_on: does the run of this key go on after this row? A step ends where a run ends
+            goes_on, b = np.zeros(0, dtype=bool), a
+            while b < n and goes_on.all():                # not one run ends here yet
+                c = min(b + CHANGED_STEP_ROWS, n)
+                goes_on = np.append(goes_on, _bools(same_as_next, b, min(c, n - 1), np))
+                if c == n:
+                    goes_on = np.append(goes_on, False)   # the last row of the table ends its run
+                b = c
+            b = a + int(np.flatnonzero(~goes_on)[-1]) + 1
+            _note_step(t.slice(a, b - a), keys, goes_on[:b - a], n_existing, p, revised, added, seen, np)
+            a = b
+        for x in (revised, added, seen):
+            x.cut()
     except Exception as e:                                               # noqa: BLE001
         print(f"[merge] the changed values could not be counted ({e!r}) - counted as a revision", flush=True)
         p["revised_rows"] += 1
         p["all_named"] = False
+
+
+def _bools(x, a, b, np):
+    """The rows a to b of a boolean Array or ChunkedArray, as numpy."""
+    if b <= a:
+        return np.zeros(0, dtype=bool)
+    x = x.slice(a, b - a)
+    x = x.combine_chunks() if hasattr(x, "combine_chunks") else x
+    return np.asarray(pc.cast(x, pa.bool_()))
+
+
+def _note_step(t, keys, goes_on, n_existing, p, revised, added, seen, np) -> None:
+    """_note_changes for the rows `t`, which hold only whole runs."""
+    is_new = np.asarray(pc.greater_equal(t.column("__i").combine_chunks(), pa.scalar(n_existing, pa.int64())))
+    if not is_new.any():
+        return
+    series = t.column(keys[0]).combine_chunks()           # a copy of these rows only
+    seen.take(series, np.flatnonzero(is_new))
+    starts = np.ones(len(goes_on), dtype=bool)
+    starts[1:] = ~goes_on[:-1]
+    added.take(series, np.flatnonzero(starts & is_new))   # the run starts with a new row: no stored row
+
+    old = np.flatnonzero(goes_on[:-1] & ~is_new[:-1] & is_new[1:])
+    if not len(old):
+        return
+    win = old + 1
+    if goes_on[win].any():                                # the new data repeats a key: take the end of its run
+        ends = np.flatnonzero(~goes_on)
+        win = ends[np.searchsorted(ends, win, side="left")]
+    a_old, a_win = pa.array(old), pa.array(win)
+    cols = ["value"] if "value" in t.column_names else [c for c in t.column_names if c != "__i" and c not in keys]
+    differs = np.zeros(len(old), dtype=bool)
+    for c in cols:
+        col = t.column(c).combine_chunks()
+        differs |= ~np.asarray(_same_vals(pc.take(col, a_old), pc.take(col, a_win)))
+    p["revised_rows"] += int(differs.sum())
+    revised.take(series, old[differs])
 
 
 def _dedup(table, keys, _changed_out=None, _n_existing=0):

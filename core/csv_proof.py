@@ -410,5 +410,8 @@ def started_of(source: str, path: "str | None" = None) -> "str | None":
 
 def no_number_of(source: str, path: "str | None" = None) -> list:
     """The ids that the proof file names as without a published number. Ask started_of() first."""
-    with open(path or proof_path(source), encoding="utf-8") as f:
-        return list(json.load(f).get("no_number") or ())
+    try:
+        with open(path or proof_path(source), encoding="utf-8") as f:
+            return list(json.load(f).get("no_number") or ())
+    except FileNotFoundError:
+        return []

@@ -301,7 +301,7 @@ def _unmapped_keys_unpaid(row: dict, streamed_keys) -> "list | None":
 
 
 def _durable_clear(source: str, refuse_unmapped: bool = False, streamed_keys=None, booked_before=None,
-                   manual=None, no_number=None) -> bool:
+                   manual=None, no_number=()) -> bool:
     """Clear the full_rederive_owed row THROUGH the pull→push protocol (R529).
 
     The first cut cleared only the local state.db — and every heavy pass
@@ -330,9 +330,9 @@ def _durable_clear(source: str, refuse_unmapped: bool = False, streamed_keys=Non
     (state.now_utc), the start of the run that wrote the CSVs. A later row owes changes that the run did not read.
     manual: the command that repeats this clear.
 
-    no_number (bea; None for a source that publishes every stored row): the ids that the run found without a published
-    number. Where the state store says another thing than the run, the id goes to csv_retry_queue in the same push: the
-    next pass derives it from the store of that time, and marks its catalogue row or takes the mark away
+    no_number: the ids that the run found without a published number (bea; no other source has such ids or such rows in
+    the state store). Where the state store says another thing than the run, the id goes to csv_retry_queue in the same
+    push: the next pass derives it from the store of that time, and marks its catalogue row or takes the mark away
     (orchestrate._book_no_numbers). This tool books no mark: a number can have come back since the run.
     """
     import subprocess
@@ -386,14 +386,12 @@ def _durable_clear(source: str, refuse_unmapped: bool = False, streamed_keys=Non
                   f"back, then: {manual} --after-desktop-derive", flush=True)
             st.db.close()
             return False
-    if no_number is not None:
-        _known = {r["series_id"] for r in st.csv_no_numbers(source) if r["word"]}
-        _ask = sorted(_known ^ set(no_number))
-        if _ask:
-            st.enqueue_csv_retry(source, _ask, error="a whole derive and the state store differ on whether this series "
-                                                     "has a published number: the pass decides")
-            print(f"{len(_ask):,} id(s) of {source} go to csv_retry_queue: the next pass sets or removes their "
-                  f"no_values mark (e.g. {_ask[:3]})", flush=True)
+    _ask = sorted({r["series_id"] for r in st.csv_no_numbers(source) if r["word"]} ^ set(no_number))
+    if _ask:
+        st.enqueue_csv_retry(source, _ask, error="a whole derive and the state store differ on whether this series "
+                                                 "has a published number: the pass decides")
+        print(f"{len(_ask):,} id(s) of {source} go to csv_retry_queue: the next pass sets or removes their "
+              f"no_values mark (e.g. {_ask[:3]})", flush=True)
     st.clear_full_rederive_owed(source)
     # Re-check the lock between the clear and the push (verifier's residual): a pass
     # STARTING in this window pulls state that still holds the row and would destroy
@@ -581,7 +579,6 @@ def main() -> int:
         print("REFUSING: eia's CSVs are written, and its debt is cleared, by tools/derive_eia_tables.py --rewrite")
         return 2
 
-    from econdl._resolve import _EMPTY_VALUES_NOT_IN_CSV             # noqa: PLC0415
     if a.clear_owed_only:
         # --dry-run must stay dry HERE TOO (verifier's finding, the R503 class: this
         # early-return ran before --dry-run was ever consulted, so rehearsing the
@@ -597,10 +594,11 @@ def main() -> int:
                   f"python -m core.derive_csv --bucket econ-data --source {a.source} --only all, makes it "
                   f"(an object that the store already holds is compared, not sent).")
             return 2
-        if a.source in _EMPTY_VALUES_NOT_IN_CSV:
-            _clear_kw["no_number"] = csv_proof.no_number_of(a.source, a.proof)
+        if _none := csv_proof.no_number_of(a.source, a.proof):
+            _clear_kw["no_number"] = _none
         return 0 if _durable_clear(a.source, booked_before=_proved, **_clear_kw) else 1
 
+    from econdl._resolve import _EMPTY_VALUES_NOT_IN_CSV             # noqa: PLC0415 - the clear works without it
     if a.source in _EMPTY_VALUES_NOT_IN_CSV:
         # Its store keeps the cells that the publisher shows with a mark, and one series can be in two of its tables.
         # The resolver leaves both out of a CSV. This tool does not, so it would write other files than a pass.
