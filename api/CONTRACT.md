@@ -104,7 +104,9 @@ all files in `path` and says in `econdl:files_by_year` which are of one table.
   list fit together during an update; **410** `file_replaced` when that version is gone. The cut of a `piece` can move from one version to the next.
 - Without `year`: **400** `table_in_years` with the text and `years_url`. Never a part of the table, and never a list with status 200.
 - `from`/`to`: answered when the dates are in one file; else **400** `table_in_years`. A year without rows: **404** `year_not_found`.
-- Each file says that it is a part: a line `Part:` in its head, and the header `x-econdl-part`, also with `raw=1`.
+- Each file says that it is a part: the header `x-econdl-part`, and a file name with the year (`content-disposition`, for example
+  `scb_HA_Big_1__2024.csv`). A small file has a line `Part:` in its head too. A file of 256 KiB (packed) or more goes out without a head,
+  so there, and with `raw=1`, only the header and the file name say it.
 - These refusals carry `cache-control: no-store`, because the form of a table can change.
 - When the list can not be read, `metadata.json` answers **502** `data_unavailable` with its other fields. It is never a 200 without the files.
 - For a table with one file `year=2024` is the same as `from=2024-01-01&to=2024-12-31`; `month`, `piece` and `v` are **400** there.

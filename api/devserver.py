@@ -51,6 +51,7 @@ from econdl._resolve import ResolveError  # noqa: E402
 
 if _REPO not in sys.path:
     sys.path.insert(1, _REPO)
+from api import year_answers as _years  # noqa: E402  - a table in one file for each year, as api/worker/src/yearFiles.ts
 from core import build_series_metadata as _bsm  # noqa: E402  - the citation, as api/worker/src/citation.ts gives it
 from core import freshness_vocab as _fv  # noqa: E402  - the vocabulary rule the worker mirrors
 
@@ -235,17 +236,19 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     # ---- response writers (always Content-Length; HTTP/1.1 keep-alive) ----
-    def _write(self, code: int, body: bytes, content_type: str) -> None:
+    def _write(self, code: int, body: bytes, content_type: str, headers: "dict | None" = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", content_type)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _json(self, code: int, obj: dict | list) -> None:
+    def _json(self, code: int, obj: dict | list, headers: "dict | None" = None) -> None:
         body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self._write(code, body, "application/json; charset=utf-8")
+        self._write(code, body, "application/json; charset=utf-8", headers)
 
     def _error(self, code: int, error: str, **extra) -> None:
         payload = {"error": error}
@@ -369,6 +372,20 @@ class Handler(BaseHTTPRequestHandler):
         no_values = _no_values_detail(row)
         if no_values is not None:
             return self._error(404, "no_published_values", series_id=series_id, detail=no_values)
+
+        by_year = next((k for k in _years.PARAMS if k in qs), None)
+        if by_year and _series_source(series_id) in _resolve._NATIVE_ONLY:
+            return self._error(400, "unsupported_filter", parameter=by_year, detail=f"{by_year}= cannot be applied to a wide table")
+
+        # a table in one file for each year (series.ts step 3c); for each other table `year` is a date window
+        if _years.has_year_files(row.get("metadata")):
+            code, body, headers = _years.answer(self.cfg.objects, series_id, qs, date_from, date_to)
+            if code == 200:
+                return self._write(code, body, "text/csv; charset=utf-8", headers)
+            return self._json(code, body, headers)
+        date_from, date_to, refusal = _years.window(qs, date_from, date_to)
+        if refusal is not None:
+            return self._json(*refusal)
 
         # 3) resolve through the SAME code the client uses.
         #    Status-code contract (CONTRACT.md v1.1 "Status codes (reconciled)"):
@@ -566,6 +583,10 @@ class Handler(BaseHTTPRequestHandler):
         no_values = _no_values_detail(row)
         if no_values is not None:                # metadata.ts: no dates and no download for it
             meta.update(start_date=None, end_date=None, csv_url=None, no_published_values=no_values)
+        elif _years.has_year_files(row.get("metadata")):
+            meta.update(_years.metadata(self.cfg.objects, series_id), data_mark=_years.YEAR_MARK)
+        if meta.get("error"):
+            return self._json(502, meta, {"Cache-Control": "no-store"})
         self._json(200, meta)
 
     def _source_all_last_success(self, source_id: str) -> str | None:
@@ -639,7 +660,8 @@ class Handler(BaseHTTPRequestHandler):
             # Pull metadata only when localizing -- keeps the lang=en page byte-
             # identical to the pre-i18n contract (no metadata column, no lang key).
             cols = ("s.series_id, s.source_id AS source, s.title, s.frequency, s.unit, "
-                    "s.geography, s.license_id, s.start_date, s.end_date")
+                    "s.geography, s.license_id, s.start_date, s.end_date, "
+                    "instr(s.metadata, '\"year_files\"') > 0 AS by_year")
             if lang != "en":
                 cols += ", s.metadata AS metadata"
             rows = conn.execute(
@@ -650,6 +672,7 @@ class Handler(BaseHTTPRequestHandler):
         results = []
         for r in rows:
             d = dict(r)
+            by_year = d.pop("by_year")
             # catalog.ts `visible`: gated sources and series carve-outs never appear in results.
             if d.get("source") in _GATE or _is_carved_out(d.get("series_id") or ""):
                 continue
@@ -662,6 +685,8 @@ class Handler(BaseHTTPRequestHandler):
                     except (ValueError, TypeError):
                         extra = {}
                 d["title"] = _localized_title(extra, d.get("title"), lang)
+            if by_year and _years.has_year_files((_catalog.get_series(d["series_id"], db=self.cfg.catalog) or {}).get("metadata")):
+                d["data_mark"] = _years.YEAR_MARK
             results.append(d)
         out = {
             "total": total, "limit": limit, "offset": offset,
@@ -832,6 +857,7 @@ class Handler(BaseHTTPRequestHandler):
 
         by_source: dict[str, list[str]] = {}
         unresolved: list[dict] = []
+        files: dict[str, list[str]] = {}                 # a table in years: the addresses of its files
         for sid in ids:
             # bundle.ts:108 - the gate FIRST, before catalogue membership
             if _series_source(sid) in _GATE or _is_carved_out(sid):
@@ -852,6 +878,13 @@ class Handler(BaseHTTPRequestHandler):
             if no_values is not None:
                 unresolved.append({"id": sid, "reason": f"no_published_values: {no_values} (HTTP 404 on direct fetch)"})
                 continue
+            if _years.has_year_files(row.get("metadata")):
+                doc = self.cfg.objects.year_list(sid)
+                if doc is None:
+                    unresolved.append({"id": sid, "reason": "data_unavailable: this table is given in files by year, and "
+                                                            "their list can not be read now"})
+                    continue
+                files[sid] = [_years.file_url(sid, f) for f in doc["files"]]
             by_source.setdefault(src, []).append(sid)
 
         # One resource per source. CANONICAL v1.1 Frictionless shape (CONTRACT.md
@@ -868,8 +901,10 @@ class Handler(BaseHTTPRequestHandler):
                 "profile": "tabular-data-resource",
                 "format": "csv",
                 "mediatype": "text/csv",
-                "path": [_csv_url(s) for s in member_ids],
+                "path": [u for s in member_ids for u in files.get(s, [_csv_url(s)])],
                 "econdl:series_ids": member_ids,
+                **({"econdl:files_by_year": {s: files[s] for s in member_ids if s in files}}
+                   if any(s in files for s in member_ids) else {}),
                 "econdl:provenance": self._provenance_block(src, snapshot),
             })
 
@@ -948,6 +983,7 @@ class _Cfg:
         self.data_root = data_root
         self.catalog = catalog
         self.state = state
+        self.objects = _years.Store(os.path.dirname(os.path.abspath(data_root)))   # year_files/ is beside clean_full/
 
 
 def make_server(host: str, port: int, cfg: _Cfg) -> ThreadingHTTPServer:

@@ -188,18 +188,21 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env, par
   );
 }
 
+/** The series that is served, and the headers that only its 200 gets. */
+interface Served { id: string; headers?: [string, string][] }
+
 /** The CSV answer. A data warning goes in its header too, for the series that is SERVED: a country alias is asked for
  *  under another id (readSeriesCsv, step 1). */
 export async function handleSeriesCsv(
   seriesId: string, url: URL, env: Env, ctx?: ExecutionContext,
   onDone?: (bytes: number, ok: boolean) => Promise<void>,
 ): Promise<Response> {
-  const served: { id: string; part?: string } = { id: seriesId };
-  return withDataWarning(await readSeriesCsv(served, url, env, ctx, onDone), served.id, served.part ? [[PART_HEADER, served.part]] : []);
+  const served: Served = { id: seriesId };
+  return withDataWarning(await readSeriesCsv(served, url, env, ctx, onDone), served.id, served.headers);
 }
 
 async function readSeriesCsv(
-  served: { id: string; part?: string }, url: URL, env: Env, ctx?: ExecutionContext,
+  served: Served, url: URL, env: Env, ctx?: ExecutionContext,
   onDone?: (bytes: number, ok: boolean) => Promise<void>,
 ): Promise<Response> {
   let seriesId = served.id;
@@ -309,7 +312,7 @@ async function readSeriesCsv(
     const file = await chooseFile(seriesId, url, from, to, env);
     if (file instanceof Response) return file;
     ({ key, url: self, from, to, part, gone } = file);
-    served.part = part;
+    served.headers = [[PART_HEADER, file.part], ["content-disposition", `attachment; filename="${file.name}"`]];
   } else if (!nativeOnly) {
     const window = yearWindow(url, from, to);
     if (window instanceof Response) return window;

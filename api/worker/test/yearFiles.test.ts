@@ -3,6 +3,7 @@
 // A table that is given in one file for each year (src/yearFiles.ts): the REAL handlers on a real SQLite database and a
 // bucket in memory. `ONE` is the control: a table with one file, for which nothing changes.
 import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
@@ -229,6 +230,35 @@ test("a bundle lists all files of such a table, for a named id and for a whole s
   fill("{");
   const b = await (await handleBundle(new URL("https://x/v1/bundle?ids=" + encodeURIComponent(BIG)), env, none)).json() as Record<string, unknown>;
   assert.match(JSON.stringify(b["econdl:unresolved"]), /data_unavailable/);
+});
+
+/** Requests with their answers, for this service and for the local server (api/year_answers.py, api/test_conformance.py). After a
+ *  change that is meant: WRITE_YEAR_CASES=1 writes the answers again, and the difference of the file is read before the commit. */
+test("the shared cases: the answers of the local server too", async () => {
+  const at = new URL("../../../tests/fixtures/year_files_cases.json", import.meta.url);
+  const doc = JSON.parse(readFileSync(at, "utf8")) as { year_table: string; one_file: string; objects: Record<string, unknown>; cases: { get: string; list?: unknown; answer: unknown }[] };
+  assert.equal(doc.cases.length > 30, true);
+  const own = { ...(env as object), SUPPORTED_SOURCES: "bls" } as never, none = { ids: new Set<string>(), etag: "t", from: "store", closed: new Set<string>() } as never;
+  db.exec("INSERT INTO source VALUES ('bls', 'Bureau of Labor Statistics', NULL, 'cc0', NULL, NULL)");
+  const add = db.prepare("INSERT INTO series VALUES (?, 'bls', 't', NULL, NULL, NULL, NULL, 'cc0', NULL, NULL, NULL, ?)");
+  add.run(doc.year_table, '{"year_files": true}'); add.run(doc.one_file, "{}");
+  try {
+    for (const c of doc.cases) {
+      store.clear();
+      for (const [k, v] of Object.entries(doc.objects)) put(k, typeof v === "string" ? v : JSON.stringify(v), k.endsWith("2024.csv"));
+      if ("list" in c) { const k = listKey(doc.year_table); if (c.list === null) store.delete(k); else put(k, typeof c.list === "string" ? c.list : JSON.stringify(c.list)); }
+      const url = new URL("https://x" + c.get), id = decodeURIComponent(url.pathname.split("/")[3] ?? "").replace(/\.(csv|metadata\.json)$/, "");
+      const r = url.pathname === "/v1/bundle" ? await handleBundle(url, own, none) : url.pathname.endsWith(".csv") ? await handleSeriesCsv(id, url, own) : await handleMetadata(id, own);
+      const text = await r.text(), j = r.status === 200 && url.pathname.endsWith(".csv") ? null : JSON.parse(text);
+      const pick = (o: Record<string, unknown>, names: string[]) => Object.fromEntries(names.filter((n) => n in o).map((n) => [n, o[n]]));
+      const answer = { status: r.status, body: j === null ? text : url.pathname === "/v1/bundle"
+        ? { files: j["econdl:resource_url_count"], unresolved: j["econdl:unresolved"], resources: j.resources.map((x: Record<string, unknown>) => pick(x, ["name", "path", "econdl:series_ids", "econdl:files_by_year"])) }
+        : url.pathname.endsWith(".csv") ? j : pick(j, ["error", "detail", "csv_url", "start_date", "end_date", "rows", "files_note", "files_version", "files", "data_mark"]),
+        part: r.headers.get("x-econdl-part"), name: r.headers.get("content-disposition") };
+      if (process.env.WRITE_YEAR_CASES) c.answer = answer; else assert.deepEqual(answer, c.answer, c.get + " " + JSON.stringify(c.list)?.slice(0, 90));
+    }
+  } finally { db.exec("DELETE FROM series WHERE source_id = 'bls'; DELETE FROM source WHERE source_id = 'bls'"); }
+  if (process.env.WRITE_YEAR_CASES) writeFileSync(at, JSON.stringify(doc, null, 1) + "\n");
 });
 
 test("the text for a table with one file for each year", () => {

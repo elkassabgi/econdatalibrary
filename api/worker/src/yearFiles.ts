@@ -14,6 +14,8 @@
 // WHAT AN ID WITH THE MARK GETS. Without `year`: 400 "table_in_years" with the text and the address of the list, never a
 // cut file and never a list that could be read as data. With `year`: the file. `v` names one version of it, so that the
 // files of one list fit together also while a new build is written; without `v` the newest file is sent.
+//
+// THE LOCAL SERVER gives the same answers with api/year_answers.py. tests/fixtures/year_files_cases.json is checked against both.
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow } from "./types.ts";
@@ -128,9 +130,9 @@ export async function yearMetadata(id: string, env: Env): Promise<Record<string,
 const refuse = (id: string, detail: string, status: number, error: string, files?: YearFile[]) =>
   json({ error, series_id: id, detail, years_url: listUrl(id), ...(files ? { files: files.map((f) => shown(id, f)) } : {}) }, status, NO_STORE);
 
-/** The stored file, its public address, the dates to keep, the words for the part that it is, and the answer when that file is
- *  not in the store. */
-export interface Chosen { key: string; url: string; from: string | null; to: string | null; part: string; gone: Response }
+/** The stored file, its public address, the dates to keep, the words for the part that it is, the name for the saved file, and
+ *  the answer when that file is not in the store. */
+export interface Chosen { key: string; url: string; from: string | null; to: string | null; part: string; name: string; gone: Response }
 
 /** One file is never the whole table, and the file itself says so: its head has the title and the id of the table. */
 export const PART_HEADER = "x-econdl-part";
@@ -138,6 +140,14 @@ const partText = (f: Name, from: string | null = null, to: string | null = null)
   "only " + (f.year === "none" ? "the rows without a date" : `year ${f.year}`) + (f.month ? `, month ${f.month}` : "") + (f.piece ? `, piece ${f.piece}` : "") +
   (from || to ? `, and of it only the dates${from ? ` from ${from}` : ""}${to ? ` to ${to}` : ""}` : "") +
   ". This is not the whole table: it is given in several files, by year, and the metadata has their list.";
+
+/** The name under which a browser saves the file: a large file goes out without a head, and then its name must say the part. */
+const fileName = (id: string, f: Name, from: string | null = null, to: string | null = null): string =>
+  id.replace(/[^A-Za-z0-9_.-]+/g, "_") + "_" + (from || to ? [from && `from_${from}`, to && `to_${to}`].filter(Boolean).join("_")
+    : `${f.year === "none" ? "rows_without_a_date" : f.year}${f.month ? `-${f.month}` : ""}${f.piece ? `_p${f.piece}` : ""}`) + ".csv";
+
+const chosen = (id: string, f: Name, from: string | null, to: string | null, gone: Response): Chosen =>
+  ({ key: fileKey(id, f), url: fileUrl(id, f), from, to, part: partText(f, from, to), name: fileName(id, f, from, to), gone });
 
 /** Which stored file answers this request, or the refusal. `from` and `to` have the form YYYY-MM-DD already. */
 export async function chooseFile(id: string, url: URL, from: string | null, to: string | null, env: Env): Promise<Chosen | Response> {
@@ -155,8 +165,7 @@ export async function chooseFile(id: string, url: URL, from: string | null, to: 
   if (year !== null && v !== null) {
     // The name is enough: a file of the list before stays for some days, and an address must not change its content.
     const f = { year, month: month ?? undefined, piece: piece === null ? undefined : Number(piece), version: v };
-    return { key: fileKey(id, f), url: fileUrl(id, f), from: null, to: null, part: partText(f),
-      gone: refuse(id, "This version of the file is not here any more. The list of files in the metadata has the new addresses.", 410, "file_replaced") };
+    return chosen(id, f, null, null, refuse(id, "This version of the file is not here any more. The list of files in the metadata has the new addresses.", 410, "file_replaced"));
   }
   const l = await readList(id, env);
   if (l === null) return refuse(id, "This table is given in files by year, and their list can not be read now. Please try again later.", 502, "data_unavailable");
@@ -164,13 +173,13 @@ export async function chooseFile(id: string, url: URL, from: string | null, to: 
     const of = l.files.filter((f) => f.year === year);
     if (!of.length) return refuse(id, `This table has no rows for ${year === "none" ? "a period without a date" : `the year ${year}`}. The list of files in the metadata has its years.`, 404, "year_not_found");
     const hit = of.filter((f) => (month === null || f.month === month) && (piece === null || String(f.piece) === piece));
-    if (hit.length === 1) return { key: fileKey(id, hit[0]), url: fileUrl(id, hit[0]), from: null, to: null, part: partText(hit[0]), gone: missing() };
+    if (hit.length === 1) return chosen(id, hit[0], null, null, missing());
     if (!hit.length) return refuse(id, `The year ${year} has no such file. Its files are in this answer.`, 404, "year_not_found", of);
     return refuse(id, `The year ${year} is in ${hit.length} files. Choose one of them.`, 400, "table_in_years", hit);
   }
   if (from === null && to === null) return refuse(id, yearText(l), 400, "table_in_years");
   const hit = l.files.filter((f) => f.first_date !== null && f.last_date !== null && (to === null || f.first_date <= to) && (from === null || f.last_date >= from));
-  if (hit.length === 1) return { key: fileKey(id, hit[0]), url: fileUrl(id, hit[0]), from, to, part: partText(hit[0], from, to), gone: missing() };
+  if (hit.length === 1) return chosen(id, hit[0], from, to, missing());
   if (!hit.length) return refuse(id, "This table has no row in the dates that you ask for. The list of files in the metadata has its years.", 502, "resolver_empty");
   return refuse(id, `The dates that you ask for are in ${n(hit.length)} files. We do not join files in one answer. Load them one by one, or ask for dates in one year.`,
                 400, "table_in_years", hit.length <= 40 ? hit : undefined);
