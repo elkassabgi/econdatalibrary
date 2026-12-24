@@ -10,6 +10,7 @@ core/broaden_catalog.py	none	none		no receipt found in its code
 core/build_series_metadata.py	none	none		no receipt found in its code
 core/catalog.py	none	none		no receipt found in its code
 core/catalog_path.py	none	none		the resolver itself (names write_session); writes nothing
+jobs/ingest_insee_bdm.py	none	none		writes NO catalogue row: --frequencies takes write_session() only as the store writer lock around _frequencies.json (ingest_insee_bdm.py _write_under_the_lock); after T0 the lock itself may open the build read-write once to roll back a hot journal - no row; the job opens no catalogue connection itself
 pipeline/title_bea.py	none	none		no receipt found in its code
 tools/_cat_bea.py	none	none		no receipt found in its code
 tools/_cat_biotrademerch.py	none	none		no receipt found in its code
