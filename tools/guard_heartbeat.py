@@ -855,6 +855,16 @@ def _list_renewal_beat():
         return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
 
 
+def _store_audit_beat():
+    """body["store_audit"] (updater/store_audit.py beat_value): which files of our own store cannot be read, and the date
+    of each look; nothing before the switch. It reads one small file and no store file. Any fault is {"unreadable": ...}."""
+    try:
+        from updater import store_audit                      # noqa: PLC0415
+        return store_audit.beat_value()
+    except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
+        return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
+
+
 LAUNCHER_WATCHDOG_DIR = r"F:\launcher_watchdog"
 LW_MAX_AGE_MIN = 30.0      # the hook starts one look per guard tick (5 min); six missed ticks is not a slow tick
 LW_ATTENTION = ("GAVE-UP", "cannot-tell", "bad-stamp", "no-write", "launch-failed", "disagree", "alive-stale")
@@ -1042,6 +1052,7 @@ def publish(stall_check: bool = False) -> int:
     except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
         body["release_watch"] = {"unreadable": f"{type(e).__name__}: {e}"[:200]}
     body["list_renewal"] = _list_renewal_beat()
+    body["store_audit"] = _store_audit_beat()
     # the launcher watchdog's own state; /v1/guard-heartbeat copies none of it (that route serves whitelisted counts)
     body["launcher_watchdog"] = _launcher_watchdog_beat()
     body["gus_dbw"] = _gus_dbw_beat()
