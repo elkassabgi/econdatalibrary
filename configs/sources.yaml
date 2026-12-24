@@ -90,7 +90,7 @@ sources:
   oecd:             {name: OECD Data Explorer (from 2024-07-01), license: cc-by-4.0, schedule: "0 6 * * 2", attribution: "Source: OECD (CC BY 4.0)"}
   eurostat:         {name: Eurostat, license: cc-by-4.0, schedule: "0 6 * * 2", attribution: "Source: Eurostat (CC BY 4.0)", carve_out: see-carve_outs}
   imf:              {name: IMF Data, license: imf-terms, schedule: "0 6 * * 2", attribution: "Source: IMF -- this data is available free of charge"}
-  ilostat:          {name: ILOSTAT, license: cc-by-4.0, schedule: "0 6 * * 2", attribution: "Source: ILOSTAT (CC BY 4.0)"}
+  ilostat:          {name: "ILOSTAT (International Labour Organization)", license: cc-by-4.0, schedule: "0 6 * * 2", attribution: "Source: ILOSTAT (CC BY 4.0)"}
   faostat:          {name: FAOSTAT, license: verified-nc, schedule: "0 6 * * 3", attribution: "Source: FAO FAOSTAT (CC BY 4.0)"}
   penn_world_table: {name: Penn World Table 11.0, license: cc-by-4.0, schedule: "0 6 1 */3 *", attribution: "Source: Penn World Table 11.0 (CC BY 4.0)"}
   statcan:          {name: Statistics Canada, license: statcan-open, schedule: "0 6 * * *", attribution: "Source: Statistics Canada (Open Licence)"}
@@ -119,7 +119,7 @@ sources:
     name: "Barro-Lee Educational Attainment Dataset (Robert J. Barro and Jong-Wha Lee)"
     license: verified-attribution
     terms_url: "https://raw.githubusercontent.com/barrolee/BarroLeeDataSet/master/LICENSE"
-    attribution: "Source: Barro-Lee Educational Attainment Dataset (Robert J. Barro and Jong-Wha Lee)"
+    attribution: "Barro, R. and Lee, J.-W. Barro-Lee Educational Attainment Dataset. © Robert J. Barro and Jong-Wha Lee."
   bcb:
     name: "Banco Central do Brasil (BCB) — SGS / Open Data Portal (opendata.bcb.gov.br)"
     license: verified-attribution
@@ -146,30 +146,30 @@ sources:
     terms_url: "https://uncomtrade.org/docs/policy-on-use-and-re-dissemination/"
     attribution: "Source: UN Comtrade (written permission on file; <=100,000 records)"
   edgar_jrc:
-    name: "EU JRC EDGAR (Emissions Database for Global Atmospheric Research)"
+    name: "EDGAR -- Emissions Database for Global Atmospheric Research (Joint Research Centre, European Commission)"
     license: verified-attribution
     terms_url: "https://data.jrc.ec.europa.eu/dataset/b54d8149-2864-4fb9-96b9-5fd3a020c224"
     attribution: "Source: EU JRC EDGAR (Emissions Database for Global Atmospheric Research)"
   epu:
-    name: "Economic Policy Uncertainty Index (Baker/Bloom/Davis)"
+    name: "Economic Policy Uncertainty (Scott R. Baker, Nicholas Bloom, Steven J. Davis)"
     license: cc-by-4.0
     terms_url: "https://www.policyuncertainty.com/"
-    attribution: "Source: Economic Policy Uncertainty Index (Baker/Bloom/Davis)"
+    attribution: "Economic Policy Uncertainty Index, Baker, Bloom & Davis (policyuncertainty.com), licensed under CC BY 4.0."
   fao_ae:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "FAOSTAT -- Agricultural Science and Technology Indicators (ASTI): Expenditures (domain AE), Food and Agriculture Organization of the United Nations (FAO)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "Source: FAO (FAOSTAT). Licensed under CC BY 4.0."
   fao_af:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "FAOSTAT -- Agricultural Science and Technology Indicators (ASTI): Researchers (domain AF), Food and Agriculture Organization of the United Nations (FAO)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "Source: FAO (FAOSTAT). Licensed under CC BY 4.0."
   fao_ec:
     name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "Source: FAO (FAOSTAT). Licensed under CC BY 4.0."
   fao_ep:
     name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
     license: verified-nc
@@ -179,22 +179,22 @@ sources:
     name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "Source: FAO (FAOSTAT). Licensed under CC BY 4.0."
   fao_et:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "FAOSTAT -- Land, Inputs and Sustainability: Temperature change on land (domain ET), Food and Agriculture Organization of the United Nations (FAO)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "Source: FAO (FAOSTAT). Licensed under CC BY 4.0."
   fao_ew:
     name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "Source: FAO (FAOSTAT). Licensed under CC BY 4.0."
   fao_fo:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Forestry: Forestry Production and Trade (domain FO)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "FAO. FAOSTAT: Forestry Production and Trade. Licence: CC BY 4.0."
   fao_ga:
     name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
     license: verified-nc
@@ -216,10 +216,10 @@ sources:
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
     attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
   fao_gl:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Land Use: Land Use Total (domain GL)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "FAO. FAOSTAT: Emissions — Land Use Total. Licence: CC BY 4.0."
   fao_gn:
     name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
     license: verified-nc
@@ -246,25 +246,25 @@ sources:
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
     attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
   fao_oa:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Population and Employment: Annual population (domain OA)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "FAO. FAOSTAT: Annual population. Licence: CC BY 4.0."
   fao_pp:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Prices: Producer Prices (domain PP)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "FAO. FAOSTAT: Producer Prices. Licence: CC BY 4.0."
   fao_qa:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "FAOSTAT (Food and Agriculture Organization of the United Nations) - domain QA"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "FAO. FAOSTAT: Live Animals. Licence: CC BY 4.0."
   fao_qcl:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "FAOSTAT (Food and Agriculture Organization of the United Nations) - domain QCL (Crops and livestock products)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "FAO. FAOSTAT: Crops and livestock products. Licence: CC BY 4.0."
   fao_ql:
     name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
     license: verified-nc
@@ -274,7 +274,7 @@ sources:
     name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "FAO. FAOSTAT. Licence: CC BY 4.0."
   fao_rp:
     name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
     license: verified-nc
@@ -286,20 +286,20 @@ sources:
     terms_url: "https://fragilestatesindex.org/contact-us/request-to-republish-material/"
     attribution: "Source: Fund for Peace — Fragile States Index (fsi_fundforpeace)"
   gcb:
-    name: "Global Carbon Budget / Global Carbon Project"
+    name: "Global Carbon Budget, Global Carbon Project (lead: University of Exeter / P. Friedlingstein et al.)"
     license: cc-by-4.0
     terms_url: "https://robbieandrew.github.io/GCB2024/"
-    attribution: "Source: Global Carbon Budget / Global Carbon Project"
+    attribution: "Global Carbon Project (Global Carbon Budget)"
   ggdc:
     name: "Groningen Growth and Development Centre"
     license: cc-by-4.0
     terms_url: "https://www.rug.nl/ggdc/productivity/pld/releases/pld-2023?lang=en"
     attribution: "Source: Groningen Growth and Development Centre"
   gppd:
-    name: "Global Power Plant Database (World Resources Institute)"
+    name: "World Resources Institute — Global Power Plant Database"
     license: cc-by-4.0
     terms_url: "https://raw.githubusercontent.com/wri/global-power-plant-database/master/README.md"
-    attribution: "Source: Global Power Plant Database (World Resources Institute)"
+    attribution: "Source: Global Energy Observatory, Google, KTH Royal Institute of Technology in Stockholm, Enipedia, World Resources Institute — Global Power Plant Database. Licensed under CC BY 4.0."
   imf_afrreo:
     name: "International Monetary Fund (IMF)"
     license: imf-terms
@@ -351,15 +351,15 @@ sources:
     terms_url: "https://www.imf.org/en/about/copyright-and-terms"
     attribution: "Source: International Monetary Fund (IMF)"
   imf_fsire:
-    name: "International Monetary Fund (IMF)"
+    name: "International Monetary Fund — Financial Soundness Indicators: Reporting Entities (FSIRE)"
     license: imf-terms
     terms_url: "https://www.imf.org/en/about/copyright-and-terms"
-    attribution: "Source: International Monetary Fund (IMF)"
+    attribution: "Source: International Monetary Fund, Financial Soundness Indicators: Reporting Entities (FSIRE)"
   imf_gender_budgeting:
-    name: "International Monetary Fund (IMF)"
+    name: "International Monetary Fund — Gender Budgeting"
     license: imf-terms
     terms_url: "https://www.imf.org/en/about/copyright-and-terms"
-    attribution: "Source: International Monetary Fund (IMF)"
+    attribution: "Source: International Monetary Fund, Gender Budgeting"
   imf_gender_equality:
     name: "International Monetary Fund (IMF)"
     license: imf-terms
@@ -376,10 +376,10 @@ sources:
     terms_url: "https://www.imf.org/en/about/copyright-and-terms"
     attribution: "Source: International Monetary Fund (IMF)"
   imf_gfsfalcs:
-    name: "International Monetary Fund (IMF)"
+    name: "International Monetary Fund — Government Finance Statistics (GFS), Financial Assets and Liabilities by Counterpart Sector"
     license: imf-terms
     terms_url: "https://www.imf.org/en/about/copyright-and-terms"
-    attribution: "Source: International Monetary Fund (IMF)"
+    attribution: "Source: International Monetary Fund, Government Finance Statistics (GFS), Financial Assets and Liabilities by Counterpart Sector"
   imf_gfsibs:
     name: "International Monetary Fund (IMF)"
     license: imf-terms
@@ -421,10 +421,10 @@ sources:
     terms_url: "https://www.imf.org/en/about/copyright-and-terms"
     attribution: "Source: International Monetary Fund (IMF)"
   imf_pgi:
-    name: "International Monetary Fund (IMF)"
+    name: "International Monetary Fund — Principal Global Indicators (PGI)"
     license: imf-terms
     terms_url: "https://www.imf.org/en/about/copyright-and-terms"
-    attribution: "Source: International Monetary Fund (IMF)"
+    attribution: "Source: International Monetary Fund, Principal Global Indicators (PGI), https://data.imf.org"
   imf_psbsfad:
     name: "International Monetary Fund (IMF)"
     license: imf-terms
@@ -436,10 +436,10 @@ sources:
     terms_url: "https://www.imf.org/en/about/copyright-and-terms"
     attribution: "Source: International Monetary Fund (IMF)"
   imf_weo:
-    name: "International Monetary Fund (IMF)"
+    name: "International Monetary Fund — World Economic Outlook (WEO)"
     license: imf-terms
     terms_url: "https://www.imf.org/en/about/copyright-and-terms"
-    attribution: "Source: International Monetary Fund (IMF)"
+    attribution: "Source: International Monetary Fund, World Economic Outlook (WEO) Database, https://www.imf.org"
   imf_whdreo:
     name: "International Monetary Fund (IMF)"
     license: imf-terms
@@ -471,15 +471,15 @@ sources:
     terms_url: "https://www.ksh.hu/copyright_hungarian_central_statistical_office"
     attribution: "Source: KSH Hungarian Central Statistical Office (Hungarian Central Statistical Office / H"
   maddison:
-    name: "Maddison Project Database (Groningen)"
+    name: "Groningen Growth and Development Centre (GGDC), University of Groningen — Maddison Project Database"
     license: cc-by-4.0
     terms_url: "https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2023?lang=en"
-    attribution: "Source: Maddison Project Database (Groningen)"
+    attribution: "Source: Maddison Project Database 2023, Bolt and van Zanden, Groningen Growth and Development Centre (CC BY 4.0)"
   nasa_giss:
-    name: "NASA GISS (Goddard Institute for Space Studies) — GISTEMP Surface Temperature Analysis (v4"
+    name: "NASA Goddard Institute for Space Studies (GISS) — GISTEMP (GISS Surface Temperature Analysis)"
     license: us-public-domain
     terms_url: "https://www.nasa.gov/nasa-brand-center/images-and-media/"
-    attribution: "Source: NASA GISS (Goddard Institute for Space Studies) — GISTEMP Surface Temperature Anal"
+    attribution: "Credit: NASA GISS/GISTEMP (NASA Goddard Institute for Space Studies)"
   nyfed:
     name: "Federal Reserve Bank of New York"
     license: verified-attribution
@@ -491,20 +491,20 @@ sources:
     terms_url: "https://www.financialresearch.gov/legal-notices/"
     attribution: "Source: US Office of Financial Research (OFR), U.S. Department of the Treasury"
   oxcgrt:
-    name: "Oxford COVID-19 Government Response Tracker (OxCGRT), Blavatnik School of Government, Univ"
+    name: "Oxford COVID-19 Government Response Tracker (OxCGRT), Blavatnik School of Government, University of Oxford"
     license: cc-by-4.0
     terms_url: "https://github.com/OxCGRT/covid-policy-dataset/blob/main/README.md"
-    attribution: "Source: Oxford COVID-19 Government Response Tracker (OxCGRT), Blavatnik School of Governme"
+    attribution: "Source: Oxford COVID-19 Government Response Tracker, Blavatnik School of Government, University of Oxford (CC BY 4.0)"
   pip:
     name: "World Bank Poverty & Inequality Platform (PIP)"
     license: cc-by-4.0
     terms_url: "https://data.worldbank.org/summary-terms-of-use"
     attribution: "Source: World Bank Poverty & Inequality Platform (PIP)"
   pwt:
-    name: "Penn World Table (Groningen Growth and Development Centre, University of Groningen / UC Da"
+    name: "Groningen Growth and Development Centre (GGDC), University of Groningen — Penn World Table"
     license: cc-by-4.0
     terms_url: "https://www.rug.nl/ggdc/productivity/pwt/?lang=en"
-    attribution: "Source: Penn World Table (Groningen Growth and Development Centre, University of Groningen"
+    attribution: "Source: Penn World Table, Feenstra, Inklaar and Timmer, Groningen Growth and Development Centre (CC BY 4.0)"
   rba:
     name: "Reserve Bank of Australia (RBA)"
     license: cc-by-4.0
@@ -521,40 +521,40 @@ sources:
     terms_url: "https://www.snb.ch/en/srv/disclaimer_copyright"
     attribution: "Source: Swiss National Bank (SNB) data portal"
   stats_nz:
-    name: "Stats NZ"
+    name: "Stats NZ (Tatauranga Aotearoa)"
     license: cc-by-4.0
     terms_url: "https://www.stats.govt.nz/about-us/copyright/"
-    attribution: "Source: Stats NZ"
+    attribution: "Source: Stats NZ, licensed under CC BY 4.0"
   swiid:
-    name: "Standardized World Income Inequality Database (SWIID)"
+    name: "Standardized World Income Inequality Database (SWIID), Frederick Solt"
     license: verified-open
     terms_url: "https://dataverse.harvard.edu/api/datasets/export?exporter=dataverse_json&persistentId=doi:10.7910/DVN/LM4OWF"
-    attribution: "Source: Standardized World Income Inequality Database (SWIID)"
+    attribution: "SWIID by Frederick Solt (dedicated to the public domain under CC0 1.0); citation requested"
   transparency_ti:
-    name: "Transparency International (CPI)"
+    name: "Transparency International (Corruption Perceptions Index)"
     license: cc-by-4.0
     terms_url: "https://transparency.org/permissions"
     attribution: "Source: Transparency International (CPI)"
   ucdp:
-    name: "Uppsala Conflict Data Program (UCDP)"
+    name: "Uppsala Conflict Data Program (UCDP), Uppsala University"
     license: cc-by-4.0
     terms_url: "https://ucdp.uu.se/downloads/"
-    attribution: "Source: Uppsala Conflict Data Program (UCDP)"
+    attribution: "Source: Uppsala Conflict Data Program (UCDP), licensed under CC BY 4.0; cite the dataset's listed publications"
   unctad_bopcaba:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) - UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD) Data Hub, licensed under CC BY 3.0 IGO"
   unctad_ciocgeaia:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) - UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD) Data Hub, licensed under CC BY 3.0 IGO"
   unctad_cioiuibbicoeair4a:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) - UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD) Data Hub, licensed under CC BY 3.0 IGO"
   unctad_cpa:
     name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
@@ -566,220 +566,220 @@ sources:
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
     attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
   unctad_cpta:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) - UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD) Data Hub, licensed under CC BY 3.0 IGO"
   unctad_fdiiaofasa:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) - UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD) Data Hub, licensed under CC BY 3.0 IGO"
   unctad_fmcpa:
     name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: UN Trade and Development (UNCTAD) Data Hub, UNCTADstat"
   unctad_fmcpia21:
     name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: UN Trade and Development (UNCTAD) Data Hub, UNCTADstat"
   unctad_gasbeaiogasa:
     name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: UN Trade and Development (UNCTAD) Data Hub, UNCTADstat"
   unctad_gasbtbia:
     name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: UN Trade and Development (UNCTAD) Data Hub, UNCTADstat"
   unctad_gasbtoia:
     name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: UN Trade and Development (UNCTAD) Data Hub, UNCTADstat"
   unctad_gdpgbtoevbkoeatasa:
     name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: UN Trade and Development (UNCTAD) Data Hub, UNCTADstat"
   unctad_gdptapccac2pa:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UNCTAD Data Hub (UNCTADstat) — Gross domestic product dataset (code: GDPTAPCCAC2PA)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: UN Trade and Development (UNCTAD) Data Hub, UNCTADstat"
   unctad_lscia:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UNCTAD Data Hub (UNCTADstat) — Liner shipping connectivity index, annual (code: LSCIA)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: UN Trade and Development (UNCTAD) Data Hub, UNCTADstat"
   unctad_lsciq:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UNCTAD Data Hub (UNCTADstat) — Liner shipping connectivity index, quarterly (code: LSCIQ)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: UN Trade and Development (UNCTAD) Data Hub, UNCTADstat"
   unctad_mfbcoboa:
     name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: UN Trade and Development (UNCTAD) Data Hub, UNCTADstat"
   unctad_mmcascioeaiopa:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "United Nations Conference on Trade and Development (UNCTAD) — UNCTAD Data Hub (UNCTADstat)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development Data Hub (UNCTADstat)"
   unctad_mpcadioeaia:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "United Nations Conference on Trade and Development (UNCTAD) — UNCTAD Data Hub (UNCTADstat)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development Data Hub (UNCTADstat)"
   unctad_mtba:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "United Nations Conference on Trade and Development (UNCTAD) — UNCTAD Data Hub (UNCTADstat)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development Data Hub (UNCTADstat)"
   unctad_mttasa:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "United Nations Conference on Trade and Development (UNCTAD) — UNCTAD Data Hub (UNCTADstat)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development Data Hub (UNCTADstat)"
   unctad_mttgra:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "United Nations Conference on Trade and Development (UNCTAD) — UNCTAD Data Hub (UNCTADstat)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development Data Hub (UNCTADstat)"
   unctad_neera:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "United Nations Conference on Trade and Development (UNCTAD) — UNCTAD Data Hub (UNCTADstat)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development Data Hub (UNCTADstat)"
   unctad_reericba:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "United Nations Conference on Trade and Development (UNCTAD) — UNCTAD Data Hub (UNCTADstat)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development Data Hub (UNCTADstat)"
   unctad_reerigdba:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "United Nations Conference on Trade and Development (UNCTAD) — UNCTAD Data Hub (UNCTADstat)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development Data Hub (UNCTADstat)"
   unctad_rfia:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "United Nations Conference on Trade and Development (UNCTAD) — UNCTAD Data Hub (UNCTADstat)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development Data Hub (UNCTADstat)"
   unctad_rgdptapcgra:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "United Nations Conference on Trade and Development (UNCTAD) — UNCTAD Data Hub (UNCTADstat)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development Data Hub (UNCTADstat)"
   unctad_sbeaiotsvsaga:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "United Nations Conference on Trade and Development (UNCTAD) — UNCTAD Data Hub (UNCTADstat)"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development Data Hub (UNCTADstat)"
   unctad_sbtisvsaga:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) — UNCTAD Data Hub / UNCTADstat"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD), UNCTAD Data Hub (UNCTADstat). Licensed under CC BY 3.0 IGO."
   unctad_soigapotta:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) — UNCTAD Data Hub / UNCTADstat"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD), UNCTAD Data Hub (UNCTADstat). Licensed under CC BY 3.0 IGO."
   unctad_sotwmfvbcoboa:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) — UNCTAD Data Hub / UNCTADstat"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD), UNCTAD Data Hub (UNCTADstat). Licensed under CC BY 3.0 IGO."
   unctad_srbca:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) — UNCTAD Data Hub / UNCTADstat"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD), UNCTAD Data Hub (UNCTADstat). Licensed under CC BY 3.0 IGO."
   unctad_tabbapotta:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) — UNCTAD Data Hub / UNCTADstat"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD), UNCTAD Data Hub (UNCTADstat). Licensed under CC BY 3.0 IGO."
   unctad_tabmcioeaiopa:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) — UNCTAD Data Hub / UNCTADstat"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD), UNCTAD Data Hub (UNCTADstat). Licensed under CC BY 3.0 IGO."
   unctad_tabmscioeaiopa:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) — UNCTAD Data Hub / UNCTADstat"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD), UNCTAD Data Hub (UNCTADstat). Licensed under CC BY 3.0 IGO."
   unctad_tabpcioeaia:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) — UNCTAD Data Hub / UNCTADstat"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD), UNCTAD Data Hub (UNCTADstat). Licensed under CC BY 3.0 IGO."
   unctad_taupa:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) — UNCTAD Data Hub / UNCTADstat"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD), UNCTAD Data Hub (UNCTADstat). Licensed under CC BY 3.0 IGO."
   unctad_wstbtocabgoea:
-    name: "UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    name: "UN Trade and Development (UNCTAD) — UNCTAD Data Hub / UNCTADstat"
     license: cc-by-3.0-igo
     terms_url: "https://unctadstat.unctad.org/EN/About.html"
-    attribution: "Source: UNCTAD (UN Conference on Trade and Development) — UNCTADstat / UNCTAD Data Hub"
+    attribution: "Source: United Nations Trade and Development (UNCTAD), UNCTAD Data Hub (UNCTADstat). Licensed under CC BY 3.0 IGO."
   undp_hdr:
-    name: "UNDP Human Development Report (Human Development Report Office, UNDP)"
+    name: "United Nations Development Programme, Human Development Report Office (HDRO)"
     license: cc-by-3.0-igo
     terms_url: "https://hdr.undp.org/copyright-and-terms-use"
-    attribution: "Source: UNDP Human Development Report (Human Development Report Office, UNDP)"
+    attribution: "United Nations Development Programme, Human Development Report Office"
   unesco_clte:
     name: "UNESCO Institute for Statistics (UIS)"
     license: cc-by-sa-4.0
     terms_url: "https://databrowser.uis.unesco.org/terms-and-conditions"
-    attribution: "Source: UNESCO Institute for Statistics (UIS)"
+    attribution: "UNESCO Institute for Statistics (UIS)"
   unesco_cltt:
     name: "UNESCO Institute for Statistics (UIS)"
     license: cc-by-sa-4.0
     terms_url: "https://databrowser.uis.unesco.org/terms-and-conditions"
-    attribution: "Source: UNESCO Institute for Statistics (UIS)"
+    attribution: "UNESCO Institute for Statistics (UIS)"
   unesco_dem:
     name: "UNESCO Institute for Statistics (UIS)"
     license: cc-by-sa-4.0
     terms_url: "https://databrowser.uis.unesco.org/terms-and-conditions"
-    attribution: "Source: UNESCO Institute for Statistics (UIS)"
+    attribution: "UNESCO Institute for Statistics (UIS)"
   unesco_film:
     name: "UNESCO Institute for Statistics (UIS)"
     license: cc-by-sa-4.0
     terms_url: "https://databrowser.uis.unesco.org/terms-and-conditions"
-    attribution: "Source: UNESCO Institute for Statistics (UIS)"
+    attribution: "UNESCO Institute for Statistics (UIS)"
   unesco_inno:
     name: "UNESCO Institute for Statistics (UIS)"
     license: cc-by-sa-4.0
     terms_url: "https://databrowser.uis.unesco.org/terms-and-conditions"
-    attribution: "Source: UNESCO Institute for Statistics (UIS)"
+    attribution: "UNESCO Institute for Statistics (UIS)"
   unhcr:
-    name: "UNHCR (United Nations High Commissioner for Refugees) — Refugee Data Finder / Refugee Popu"
+    name: "United Nations High Commissioner for Refugees (UNHCR)"
     license: cc-by-4.0
     terms_url: "https://www.unhcr.org/what-we-do/data-and-publications/data-and-statistics/terms-use-datasets"
-    attribution: "Source: UNHCR (United Nations High Commissioner for Refugees) — Refugee Data Finder / Refu"
+    attribution: "UNHCR Refugee Population Statistics Database"
   wgi:
-    name: "World Bank Worldwide Governance Indicators (WGI)"
+    name: "World Bank, Worldwide Governance Indicators (WGI)"
     license: cc-by-4.0
     terms_url: "https://data.worldbank.org/summary-terms-of-use"
-    attribution: "Source: World Bank Worldwide Governance Indicators (WGI)"
+    attribution: "The World Bank: Worldwide Governance Indicators"
   who_hwf:
-    name: "World Health Organization (WHO) — Global Health Observatory (GHO)"
+    name: "World Health Organization (WHO), National Health Workforce Accounts / GHO"
     license: cc-by-nc-sa-4.0
     terms_url: "https://www.who.int/about/policies/publishing/copyright"
-    attribution: "Source: World Health Organization (WHO) — Global Health Observatory (GHO)"
+    attribution: "World Health Organization, Global Health Observatory (Health Workforce data)"
   who_rs:
-    name: "World Health Organization (WHO) — Global Health Observatory (GHO)"
+    name: "World Health Organization (WHO), Global Health Observatory (GHO)"
     license: cc-by-nc-sa-4.0
     terms_url: "https://www.who.int/about/policies/publishing/copyright"
-    attribution: "Source: World Health Organization (WHO) — Global Health Observatory (GHO)"
+    attribution: "World Health Organization, Global Health Observatory"
   who_sdg:
     name: "World Health Organization (WHO) — Global Health Observatory (GHO)"
     license: cc-by-nc-sa-4.0
@@ -804,7 +804,7 @@ sources:
     license: bundesbank-granted
     attribution: "Copyright: Deutsche Bundesbank, Frankfurt am Main, Germany"
   damodaran:
-    name: "Damodaran Online (NYU Stern)"
+    name: "Damodaran Online (Aswath Damodaran, NYU Stern School of Business)"
     license: damodaran-granted
     attribution: "Source: Aswath Damodaran, Damodaran Online (NYU Stern) - hosted with written permission"
   ei_statreview:
@@ -812,7 +812,7 @@ sources:
     license: audit-restricted
     attribution: "Source: Energy Institute Statistical Review (not redistributed; obtain from provider)"
   idb:
-    name: "Inter-American Development Bank Open Data"
+    name: "Inter-American Development Bank (IDB) — Open Data Portal / Numbers for Development"
     # GRANTED 2026-07-15 (opendata@iadb.org; verbatim in permission records (held privately)).
     # Their condition 2 (exclude third-party-sourced series) discharged 2026-07-15:
     # all 21 ingested datasets are institutional ("IDB Datasets" org, no third-party

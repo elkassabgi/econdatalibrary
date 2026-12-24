@@ -1050,6 +1050,10 @@ SOURCE_SUBTITLES = {
     # keys: ADB:SDG:*, ADB:EO_NA_CONST:NSDGDP_R_XDC (national accounts), ADB:EGELC (energy)
     "cepii_gravity": "Gravity-model variables for every country pair — colonial ties, common language, contiguity, distance and trade-agreement membership",
     # keys: GRAVITY:col_dep:*, col_dep_ever, wto_d, over ordered country pairs (ABW:AFG ...)
+    "fao_ec": "Ammonia (NH3) emissions from agriculture — share of total NH3 emissions, by country",
+    "fao_es": "Soil erosion, land degradation and carbon content of the topsoil, by country",
+    "fao_ew": "Water withdrawal for agriculture — share of total water withdrawal, by country",
+    "fao_qp": "Production of milk products, butter, cheese, animal fats and raw silk, by country",
     "fao_et": "Temperature change on land — surface temperature anomalies and their standard deviations by country and month",
     # titles: "Standard Deviation - Armenia"; measured coverage 1961-01-01 .. 2023-12-01
     "gapminder": "Long-run harmonised development indicators by country — health, demography, employment and economy",
@@ -1145,10 +1149,10 @@ SOURCE_SUBTITLES = {
     "unctad_fdiiaofasa": "Foreign direct investment — inward and outward stocks and flows, annual",
     "unctad_fmcpa": "Free-market commodity prices — individual products, annual",
     "unctad_fmcpia21": "Free-market commodity price indices (2015=100) — food, agricultural raw materials, all groups",
-    "unctad_gasbeaiogasa": "Trade in goods — balance, exports and imports, seasonally adjusted",
+    "unctad_gasbeaiogasa": "Trade in goods and services — exports, imports and balance, annual",
     "unctad_gasbtbia": "Trade balance — goods, and goods and services, annual",
     "unctad_gasbtoia": "Total trade in goods and services — balance, exports, imports, annual",
-    "unctad_gdpgbtoevbkoeatasa": "GDP by expenditure — consumption, construction, exports at constant prices",
+    "unctad_gdpgbtoevbkoeatasa": "GDP by type of expenditure and value added by kind of economic activity, annual",
     "unctad_gdptapccac2pa": "GDP — total and per capita, current and constant (2015) US dollars",
     "unctad_lscia": "Liner Shipping Connectivity Index — annual index and country rankings",
     "unctad_lsciq": "Liner Shipping Connectivity Index — quarterly index and growth rates",
