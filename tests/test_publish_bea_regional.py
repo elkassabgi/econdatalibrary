@@ -20,6 +20,9 @@ from tools.build_bea_regional import sha256
 from tools.derive_csv_bulk import csv_key
 from updater import blob, config
 
+os.environ.setdefault("BEA_API_KEY", "test-key-not-real")
+from jobs.ingest_bea_full import cell as _cell, pdate as _day  # noqa: E402 - the real ones; the rest of the module is Bea below
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 Y, Q = [dt.date(y, 12, 31) for y in (2020, 2021, 2022)], [dt.date(2022, m, 1) for m in (1, 4, 7)]
 
@@ -187,15 +190,6 @@ def _bea(line, fips, *cells):
     """The answers of BEA's service for one line and one area."""
     return [(line, {"Code": f"{ART}-{line}", "GeoFips": fips, "GeoName": {"01000": "Alabama", "02000": "Alaska *"}[fips], "TimePeriod": str(2020 + i),
                     "CL_UNIT": "Number of jobs", "DataValue": v}) for i, v in enumerate(cells)]
-
-
-def _cell(r):
-    v = r["DataValue"]
-    return (None, v) if v.startswith("(") else (float(v.replace(",", "")), None) if v else (None, None)
-
-
-def _day(p):
-    return dt.date(int(p), 12, 31) if str(p).isdigit() else None
 
 
 LINES = {"1": "Arts and culture", "2": "Museums 1/"}

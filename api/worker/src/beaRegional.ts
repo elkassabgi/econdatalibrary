@@ -18,10 +18,13 @@ export function beaRegionalTable(seriesId: string): string | null {
   return t !== undefined && known.has(t) ? t : null;
 }
 
+/** The four other sets whose ids name their file (core/bea_four.py). They come from BEA's answers, with its marks as empty cells. */
+const FOUR = /^bea:(InputOutput:T\d+:|ITA:(A|QSA|QNSA):|MNE:(inward|outward):|GDPbyIndustry:T\d+:)/;
+
 /** What an empty cell of this series is; null = an id that has no such text, or a table whose zeros are not repaired. */
 export function beaRegionalNote(seriesId: string): string | null {
   const t = beaRegionalTable(seriesId);
-  return t && !AS_STORED.test(t)
+  return FOUR.test(seriesId) || t && !AS_STORED.test(t)
     ? "An empty value means that BEA shows no number there (withheld or not available). A 0 is a number of BEA."
     : null;
 }

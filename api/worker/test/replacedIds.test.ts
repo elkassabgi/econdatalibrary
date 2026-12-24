@@ -17,6 +17,16 @@ const ROWS = [
   "bea:CAINC1:3:05001",                                                  // one new id
   "bea:CAINC1:4:05001x", "bea:NOTATABLE:5:05001",                        // no ids of the form, no table of ours
   ...MANY.map((t) => `bea:${t}:1:01000`),
+  "bea:InputOutput:T258:21|21", "bea:InputOutput:T56:21|21", "bea:InputOutput:T99:21|21",                  // no table 99 of ours
+  "bea:ITA:QNSA:BalGds:China", "bea:ITA:A:BalGds:China", "bea:ITA:A:BalGds:Canada",
+  "bea:MNE:inward:Country:22:100:0000", "bea:MNE:inward:CountryofUBO:22:100:0000", "bea:MNE:inward:Country:22:1000:0000",
+  "bea:MNE:inward:Country:22:100:3000", "bea:MNE:inward:CountrybyType:62:000:111:000", "bea:MNE:inward:CountrybyType:62:000:112:000",
+  "bea:MNE:inward:CountrybyType:62:000:111:121", "bea:MNE:outward:Industry:27:5221-banks:000", "bea:MNE:outward:Industry:27:5221-depository:000",
+  "bea:MNE:outward:Industry:27:addendum:000", "bea:MNE:outward:Industry:27:other-mining:000", "bea:MNE:outward:Industry:27:other-mining:001",
+  "bea:MNE:inward:Country:27:other:000",                                 // a file without named rows
+  "bea:GDPbyIndustry:T6:11:gross-operating-surplus:A", "bea:GDPbyIndustry:T6:11:total:A", "bea:GDPbyIndustry:T6:111CA:total:A",
+  "bea:T1:11:A",                                                         // a table whose ids stay
+  "bea:ITA:A:Alive:Here", "bea:Alive:Here",                              // an old id that is still there
   LIVE_WEEK,
   "ksh_stadat:KSH:nep0068:Baranya county", "ksh_stadat:KSH:nep0065:Total: men", "ksh_stadat:KSH:nep0070:Baranya county",
   "bls:3:05001",                                                         // a source without a rule
@@ -157,6 +167,28 @@ test("both routes and the bundle, with the rules on, one on, and off", { timeout
     assert.match(week.gone().detail, /in the series ksh_stadat:KSH:nep0068:Baranya county = Title of .*, on the date 2018-01-01\.$/);
     const colon = await on.both(W("nep0065", "20. 13 May 2024 20 May 2024", "Total: men"));
     assert.deepEqual([colon.status, colon.gone().new_ids], [410, ["ksh_stadat:KSH:nep0065:Total: men"]], "a name with a colon");
+
+    const four: [string, string[]][] = [
+      ["bea:21|21", ["bea:InputOutput:T56:21|21", "bea:InputOutput:T258:21|21"]],
+      ["bea:BalGds:China", ["bea:ITA:A:BalGds:China", "bea:ITA:QNSA:BalGds:China"]],
+      ["bea:22:100:0000", ["bea:MNE:inward:Country:22:100:0000", "bea:MNE:inward:CountryofUBO:22:100:0000"]],
+      ["bea:62:000:000", ["bea:MNE:inward:CountrybyType:62:000:111:000", "bea:MNE:inward:CountrybyType:62:000:112:000"]],
+      ["bea:27:5221:000", ["bea:MNE:outward:Industry:27:5221-banks:000", "bea:MNE:outward:Industry:27:5221-depository:000"]],
+      ["bea:27: :000", ["bea:MNE:outward:Industry:27:addendum:000", "bea:MNE:outward:Industry:27:other-mining:000"]],
+      ["bea:T6:11:A", ["bea:GDPbyIndustry:T6:11:gross-operating-surplus:A", "bea:GDPbyIndustry:T6:11:total:A"]],
+    ];
+    for (const [id, ids] of four) {
+      const r = await on.both(id);
+      assert.equal(r.status, 410, id);
+      assert.deepEqual(r.gone().new_ids, ids, id);
+      assert.match(r.gone().detail, /more than one BEA series.*Choose the one/, id);
+    }
+    const alone = await on.both("bea:BalGds:Canada");
+    assert.deepEqual([alone.status, alone.gone().new_ids], [410, ["bea:ITA:A:BalGds:Canada"]]);
+    assert.match(alone.gone().detail, /did not name its BEA table/);
+    for (const id of ["bea:T1:11:A", "bea:Alive:Here"]) assert.equal((await on.both(id)).status, 200, `${id} lives`);
+    for (const id of ["bea:22:101:0000", "bea:22:100:9999", "bea:T1:12:A", "bea:T6:12:A", "bea:BalGds:Atlantis", "bea:21|99", "bea:27: :009"])
+      await unknown(on, id);                                              // and no sentence about regional series
 
     for (const id of ["bea:4:05001", "bea:5:05001", "bea:99999:01000"]) await unknown(on, id, /BEA shows no number for this line and area/);
     for (const id of ["bea:50:0100", "bea:SAINC4:51:01000", "bea:NIPA:1", "bea:x50:01000", "bls:3:05002",

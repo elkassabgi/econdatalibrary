@@ -29,6 +29,9 @@ A KEPT table (BEA's file is older than the stored rows) keeps its numbers under 
 older file (B/_older/_series). That file also has marks: where it shows one, a stored 0 becomes that mark, and a line that has only marks there and only zeros here gives no series (docs/runbook/bea.md,
 last_editions). No other stored value changes. A 0 of a year that the older file does not have can still be a mark of BEA.
 
+A PLAN OF THE FOUR OTHER SETS (InputOutput, ITA, MNE, GDPbyIndustry) comes from tools/prepare_bea_four.py ("set": "four"). It goes
+through the same steps. A file of it says its folder, its name and the first part of its ids; a file with store_only has no new series.
+
 EXIT CODE: 0 = the step is done. Anything else = not done; the text says what is missing."""
 from __future__ import annotations
 
@@ -65,11 +68,30 @@ QUARTERS = {(1, 1), (4, 1), (7, 1), (10, 1)}
 CHUNK = 2000                                             # series between two marks of the csvs step
 WORKERS = 64
 ROW_BYTES = 1000                                          # of one new row in D1, with index and search. Measured: 752 in a fresh database
+FTS_LIST = 80_000                                        # bytes of ids in one statement; D1 takes 100,000 for a statement
 OLD_BLOCK = 20_000                                       # old ids for one FTS delete: each delete reads the whole index
 
 
 class Refused(SystemExit):
     pass
+
+
+def place_of(t: str, x: dict) -> str:
+    """'<folder>/<file>.parquet' under clean_full/bea"""
+    return f"{x.get('folder', 'Regional')}/{x.get('file', t)}.parquet"
+
+
+def prefix_of(t: str, x: dict) -> str:
+    """What all ids of this file begin with, without the ':'"""
+    return x.get("prefix", f"bea:{t}")
+
+
+def new_file(a, plan: dict, t: str) -> str:
+    return os.path.join(a.plan, plan.get("files", "Regional"), t + ".parquet")
+
+
+def with_series(plan: dict) -> dict:
+    return {t: x for t, x in plan["tables"].items() if not x.get("store_only")}
 
 
 # ---- prepare ------------------------------------------------------------------------------------------------------------
@@ -229,7 +251,7 @@ class Target:
             self.data_root, self.csv, self.r2, self.after = os.path.join(copy, "clean_full"), blob.LocalBlob(copy), None, False
             self.db = os.path.join(copy, os.path.basename(catalog_path.under(copy)))
         self.d1 = self.live and not self.after               # D1 is asked and written only before the switch
-        self.regional = os.path.join(self.data_root, "bea", "Regional")
+        self.bea = os.path.join(self.data_root, "bea")
 
     def to_write(self) -> sqlite3.Connection:
         return catalog_path.connect(write=True, timeout=600) if self.live else catalog_path.connect_path(self.db, write=True)
@@ -276,7 +298,7 @@ def need(p: str, step: str, tables) -> None:
 def r2_before(to: Target, t: str, x: dict, back: str) -> "str | None":
     """The ETag of the R2 file that may be written over, "" when there is none, None when it is the new one already. The file is
     read; one that is neither the old nor the new one is saved and stops the run: R2 can have the only copy of it."""
-    key = f"clean_full/bea/Regional/{t}.parquet"
+    key = "clean_full/bea/" + place_of(t, x)
     etag = to.r2.etag(key)
     if etag is None:
         if x["old_sha256"]:
@@ -292,8 +314,8 @@ def r2_before(to: Target, t: str, x: dict, back: str) -> "str | None":
     raise Refused(f"{t}: the file on R2 is not the one that prepare read. It is saved as {got}. Nothing of this table was changed")
 
 
-def r2_put(to: Target, t: str, path: str, etag: str) -> None:
-    key = f"clean_full/bea/Regional/{t}.parquet"
+def r2_put(to: Target, t: str, x: dict, path: str, etag: str) -> None:
+    key = "clean_full/bea/" + place_of(t, x)
     if to.r2.put_file_if(key, path, **({"if_match": etag} if etag else {"if_none_match": True})) is None:
         with open(path, "rb") as f:                          # refused; or our own first try arrived and its answer was lost
             md5 = hashlib.file_digest(f, "md5").hexdigest()
@@ -302,22 +324,22 @@ def r2_put(to: Target, t: str, path: str, etag: str) -> None:
 
 
 def chosen(a, plan: dict) -> dict:
-    """The tables of this run: --only, or all."""
-    only = getattr(a, "only", None)
-    if only and set(only) - set(plan["tables"]):
-        raise Refused(f"--only: not in the plan: {sorted(set(only) - set(plan['tables']))}")
-    return {t: x for t, x in plan["tables"].items() if not only or t in only}
+    """The tables of this run that have series: --only, or all."""
+    only, can = getattr(a, "only", None), with_series(plan)
+    if only and set(only) - set(can):
+        raise Refused(f"--only: not in the plan: {sorted(set(only) - set(can))}")
+    return {t: x for t, x in can.items() if not only or t in only}
 
 
 def store(a, plan: dict, to: Target) -> int:
     back = os.path.join(a.plan, "back")
     os.makedirs(back, exist_ok=True)
-    os.makedirs(to.regional, exist_ok=True)
     for t, x in plan["tables"].items():
         if is_done(a.plan, "store", t):
             continue
         pause(a)
-        new, there, kept = (os.path.join(d, t + ".parquet") for d in (os.path.join(a.plan, "Regional"), to.regional, back))
+        new, there, kept = new_file(a, plan, t), os.path.join(to.bea, *place_of(t, x).split("/")), os.path.join(back, t + ".parquet")
+        os.makedirs(os.path.dirname(there), exist_ok=True)
         now = sha256(there) if os.path.exists(there) else None
         if now not in (x["old_sha256"], x["sha256"]):
             raise Refused(f"{t}: the stored file is not the one that prepare read. Nothing of this table was changed")
@@ -332,7 +354,7 @@ def store(a, plan: dict, to: Target) -> int:
         if sha256(there) != x["sha256"]:
             raise Refused(f"{t}: the file in the store is not the new one")
         if etag is not None:
-            r2_put(to, t, there, etag)
+            r2_put(to, t, x, there, etag)
         set_done(a.plan, "store", t, x["sha256"])
         print("store", t, flush=True)
     return 0
@@ -382,7 +404,7 @@ def csvs(a, plan: dict, to: Target) -> int:
                     raise Stopped(3)
 
             pause(a)
-            for item in series_of(os.path.join(a.plan, "Regional", t + ".parquet")):
+            for item in series_of(new_file(a, plan, t)):
                 n += 1
                 if n <= first:
                     continue
@@ -414,11 +436,12 @@ def rows(a, plan: dict, to: Target) -> int:
                 continue
             pause(a)
             new = _rows_of(a, t, x)
+            span = (prefix_of(t, x) + ":", prefix_of(t, x) + ";")
             with con:                                                                # one transaction for one table
-                old = con.execute("SELECT count(*) FROM series WHERE series_id >= ? AND series_id < ?", (f"bea:{t}:", f"bea:{t};")).fetchone()[0]
+                old = con.execute("SELECT count(*) FROM series WHERE series_id >= ? AND series_id < ?", span).fetchone()[0]
                 if old:                                                              # an earlier edition of the same table
-                    con.execute("DELETE FROM series WHERE series_id >= ? AND series_id < ?", (f"bea:{t}:", f"bea:{t};"))
-                    con.execute("DELETE FROM series_fts WHERE series_id >= ? AND series_id < ?", (f"bea:{t}:", f"bea:{t};"))
+                    con.execute("DELETE FROM series WHERE series_id >= ? AND series_id < ?", span)
+                    con.execute("DELETE FROM series_fts WHERE series_id >= ? AND series_id < ?", span)
                 con.executemany(f"INSERT INTO series ({','.join(COLS)}) VALUES ({','.join('?' * len(COLS))})", new)
                 con.executemany("INSERT INTO series_fts (series_id, title, geography) VALUES (?,?,?)", [(r[0], r[2], r[5]) for r in new])
             set_done(a.plan, "rows", t, str(len(new)))
@@ -463,7 +486,7 @@ def d1(a, plan: dict, to: Target) -> int:
             out = os.path.join(a.plan, "d1", t)
             shutil.rmtree(out, ignore_errors=True)
             # ONE range delete for the table: an id-list delete reads the whole index for each 1,000 ids
-            files = S.emit_sql(COLS, new, out, con, fts_range_source=f"bea:{t}")
+            files = S.emit_sql(COLS, new, out, con, fts_range_source=prefix_of(t, x))
             S.verify_replay(COLS, new, files, fts_ids={r["series_id"] for r in new})
             if to.d1:
                 room(t, len(new), a.max_gb)
@@ -484,9 +507,10 @@ def _tell_manifest(S, what) -> None:
         m.close()
 
 
-def old_sql(ids: list, folder: str) -> list:
+def old_sql(ids: list, folder: str, by_list: bool = False) -> list:
     """The SQL that takes the old rows out of D1. `series` goes by primary key. An FTS delete reads the whole index whatever its
-    list is, so it is one for each OLD_BLOCK ids, by range, and only for ids that are no longer in `series`."""
+    list is, so it is one for each OLD_BLOCK ids, by range, and only for ids that are no longer in `series`. by_list = the old ids
+    stand between living ones (the four sets): one delete for each FTS_LIST bytes of ids, and no look at the living."""
     from core import sync_catalog_d1 as S                                            # noqa: PLC0415
     from core.sync_state_d1 import MAX_FILE_BYTES                                    # noqa: PLC0415
     shutil.rmtree(folder, ignore_errors=True)
@@ -505,13 +529,24 @@ def old_sql(ids: list, folder: str) -> list:
     for i in range(0, len(ids), OLD_BLOCK):
         block = ids[i:i + OLD_BLOCK]
         for j in range(0, len(block), 500):
-            s = "DELETE FROM series WHERE series_id IN (" + ",".join(f"'{x}'" for x in block[j:j + 500]) + ");"
+            s = "DELETE FROM series WHERE series_id IN (" + ",".join(S._lit(x) for x in block[j:j + 500]) + ");"
             if size + len(s) > MAX_FILE_BYTES - S.RECEIPT_RESERVE:
                 write()
             buf.append(s)
             size += len(s) + 1
         if buf:
             write()
+        if by_list:
+            lit, at = [S._lit(x) for x in block], 0
+            while at < len(lit):
+                end, n = at, 0
+                while end < len(lit) and n + len(lit[end].encode()) + 1 <= FTS_LIST:
+                    n += len(lit[end].encode()) + 1
+                    end += 1
+                buf.append("DELETE FROM series_fts WHERE series_id IN (" + ",".join(lit[at:end]) + ");")
+                write()
+                at = end
+            continue
         # no comma list: the ids of the block are the ones between its first and its last that left `series`
         buf.append(f"DELETE FROM series_fts WHERE series_id >= '{block[0]}' AND series_id <= '{block[-1]}' "
                    "AND series_id NOT IN (SELECT series_id FROM series WHERE "
@@ -522,11 +557,30 @@ def old_sql(ids: list, folder: str) -> list:
     return files
 
 
+def old_rows(con: sqlite3.Connection, stored: list, four: bool) -> tuple:
+    """(columns, the rows of the catalogue that go out). The ids of the four sets have no form of their own, so they are looked up
+    one by one; a regional id has one, and a row of that form that the store does not know stops the step."""
+    if not four:
+        cur = con.execute("SELECT * FROM series WHERE series_id >= 'bea:0' AND series_id < 'bea::' ORDER BY series_id")
+        old = [r for r in cur if OLD_ID.fullmatch(r[0])]
+        strange = sorted({r[0] for r in old} - set(stored))
+        if strange:
+            raise Refused(f"{len(strange):,} ids have the old form and are not of a stored Regional table: {strange[:3]}")
+    else:
+        cur = con.execute("SELECT * FROM series LIMIT 0")
+        old = [r for i in stored for r in con.execute("SELECT * FROM series WHERE series_id = ?", (i,))]
+    return [d[0] for d in cur.description], old
+
+
 def old_out(a, plan: dict, to: Target) -> int:
-    if set(plan["tables"]) != TABLES and to.live:
+    from core import bea_four                                                        # noqa: PLC0415
+    four = plan.get("set") == "four"
+    whole = set(plan["tables"]) >= set(bea_four.FILES) if four else set(plan["tables"]) == TABLES
+    if not whole and to.live:
         raise Refused("not all tables are in the plan: an old id would lose the numbers of the others")
-    for step in ("store", "csvs", "rows", "d1"):
-        need(a.plan, step, plan["tables"])
+    need(a.plan, "store", plan["tables"])
+    for step in ("csvs", "rows", "d1"):
+        need(a.plan, step, with_series(plan))
     path = os.path.join(a.plan, "old_ids.parquet")
     if sha256(path) != plan["old_ids_sha256"]:
         raise Refused("old_ids.parquet is not that of the plan")
@@ -535,12 +589,7 @@ def old_out(a, plan: dict, to: Target) -> int:
     try:
         kept = os.path.join(a.plan, "back", "old_rows.parquet")
         if not is_done(a.plan, "old_out", "local"):
-            cur = con.execute("SELECT * FROM series WHERE series_id >= 'bea:0' AND series_id < 'bea::' ORDER BY series_id")
-            cols = [d[0] for d in cur.description]
-            old = [r for r in cur if OLD_ID.fullmatch(r[0])]
-            strange = sorted({r[0] for r in old} - set(stored))
-            if strange:
-                raise Refused(f"{len(strange):,} ids have the old form and are not of a stored Regional table: {strange[:3]}")
+            cols, old = old_rows(con, stored, four)
             if len(old) != a.expect:
                 raise Refused(f"the catalogue has {len(old):,} old rows, not {a.expect:,}")
             pq.write_table(pa.table({c: pa.array([r[i] for r in old], pa.string()) for i, c in enumerate(cols)}), kept + ".part")
@@ -558,7 +607,7 @@ def old_out(a, plan: dict, to: Target) -> int:
             print("after the switch: D1 is not used, nothing to send")
             return 0
         ids = pq.read_table(kept, columns=["series_id"]).column("series_id").to_pylist()
-        files = old_sql(ids, os.path.join(a.plan, "d1", "_old"))
+        files = old_sql(ids, os.path.join(a.plan, "d1", "_old"), by_list=four)
         if to.d1 and not is_done(a.plan, "old_out", "d1"):
             from core import sync_catalog_d1 as S                                    # noqa: PLC0415
             S.execute_remote(files, database=None, idempotent=True)
@@ -566,11 +615,12 @@ def old_out(a, plan: dict, to: Target) -> int:
             set_done(a.plan, "old_out", "d1", str(len(files)))
         print(f"D1: {len(files)} files{'' if to.live else ' (not sent)'}", flush=True)
         if to.d1:                                            # a row that D1 has and this computer does not have is not in the list
-            q = "SELECT count(*) AS n FROM series WHERE series_id >= 'bea:0' AND series_id < 'bea::'"
+            what, end = ("bea", "bea;") if four else ("bea and a digit", "bea::")
+            q = f"SELECT count(*) AS n FROM series WHERE series_id >= '{'bea:' if four else 'bea:0'}' AND series_id < '{end}'"
             there, here = d1_ask(q)["results"][0]["n"], con.execute(q).fetchone()[0]
             if there != here:
-                raise Refused(f"D1 has {there:,} ids that begin with bea and a digit, this computer {here:,}")
-            print(f"ids that begin with bea and a digit: {here:,}, here and in D1", flush=True)
+                raise Refused(f"D1 has {there:,} ids that begin with {what}, this computer {here:,}")
+            print(f"ids that begin with {what}: {here:,}, here and in D1", flush=True)
     finally:
         con.close()
     return 0

@@ -3,6 +3,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { beaRegionalNote, beaRegionalTable } from "../src/beaRegional.ts";
+
+test("the four other sets: a new id has the text for empty cells, an old id has none", () => {
+  for (const id of ["bea:InputOutput:T56:21|21", "bea:ITA:QSA:BalGds:China", "bea:MNE:inward:Country:22:100:0000", "bea:GDPbyIndustry:T6:11:total:A"])
+    assert.match(beaRegionalNote(id) ?? "", /An empty value means that BEA shows no number/, id);
+  for (const id of ["bea:21|21", "bea:BalGds:China", "bea:22:100:0000", "bea:T6:11:A", "bea:T1:11:A", "bea:A191RC:Q", "bls:ITA:A:x:y"])
+    assert.equal(beaRegionalNote(id), null, id);
+});
 import { seriesNote, seriesWarning, withDataWarning } from "../src/sourceNotices.ts";
 
 test("the table of an id", () => {

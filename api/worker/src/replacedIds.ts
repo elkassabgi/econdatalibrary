@@ -19,6 +19,10 @@ import { json, dbForSeries, notFound, sourceOf } from "./util.ts";
 interface Old {
   /** Every new id that the old one can have, in the order in which they are shown. */
   ids: string[];
+  /** When the new ids have a part that the old id does not tell: the ranges of ids to look in, [from, to), and the test. */
+  among?: { ranges: [string, string][]; is(id: string): boolean };
+  /** The old id was one of a set with this name (the rule can choose its sentences by it). */
+  set?: string;
   /** The date of the row in the new series, when the old id was one date only. The new series must reach over it. */
   obs_date?: string;
 }
@@ -29,7 +33,7 @@ interface Rule {
   /** The sentence for a person. `list` = the new ids with their titles, `n` = how many there are. */
   say(list: string, n: number, old: Old): string;
   /** For an old id without a new one: a sentence behind "unknown series id". */
-  none?: string;
+  none?(old: Old): string | undefined;
 }
 
 // ---- bea: bea:<line>:<area> held the rows of every BEA regional table with that line; now bea:<table>:<line>:<area>.
@@ -45,17 +49,58 @@ export const BEA_REGIONAL_TABLES: readonly string[] = (
   "SQINC6S SQINC7H SQINC7N SQINC7S TASUMMARY1 TASUMMARY2"
 ).split(" ");
 const BEA_OLD = /^bea:(\d+:\d{5})$/;
+
+// Four more sets left a part out of the id (core/bea_four.py): the table, the frequency, the direction and the kind of
+// table, or the name of the row. The new ids name it:
+//    bea:21|21            bea:InputOutput:T56:21|21 ...            bea:22:100:0000   bea:MNE:inward:Country:22:100:0000 ...
+//    bea:BalGds:China     bea:ITA:A:BalGds:China ...               bea:T6:11:A       bea:GDPbyIndustry:T6:11:<row>:A
+export const BEA_IO_TABLES: readonly string[] = ["56", "57", "58", "59", "60", "61", "258", "259", "261", "262"];
+export const BEA_ITA_FREQUENCIES: readonly string[] = ["A", "QSA", "QNSA"];
+export const BEA_MNE_FILES: readonly string[] = [
+  "inward:Country", "inward:CountryByIndustry", "inward:CountryofUBO", "inward:CountryofUBObyIndustry", "inward:CountrybyType",
+  "inward:Industry", "inward:IndustrybyType", "inward:StatebyType", "inward:TypeofExpenditure",
+  "outward:Country", "outward:CountryByIndustry", "outward:Industry"];
+/** The files that have rows without a code: there the new id has the name of the row, and all rows of the series are looked at. */
+const MNE_NAMED_ROWS = /:(Industry|IndustrybyType|StatebyType|TypeofExpenditure)$/;
+
+function beaFour(id: string): Old | null {
+  let m = /^bea:([^:|]+\|[^:|]+)$/.exec(id);
+  if (m) return { set: "InputOutput", ids: BEA_IO_TABLES.map((t) => `bea:InputOutput:T${t}:${m![1]}`) };
+  m = /^bea:([A-Za-z]+:[A-Za-z]+)$/.exec(id);
+  if (m) return { set: "ITA", ids: BEA_ITA_FREQUENCIES.map((f) => `bea:ITA:${f}:${m![1]}`) };
+  m = /^bea:(T(?:6|7|25|26|29|30):[^:]+):A$/.exec(id);
+  if (m) {
+    const at = `bea:GDPbyIndustry:${m[1]}`;
+    return { set: "GDPbyIndustry", ids: [], among: { ranges: [[`${at}:`, `${at};`]], is: (x) => x.endsWith(":A") } };
+  }
+  m = /^bea:(\d+):([^:]*):([^:]*)$/.exec(id);
+  if (!m) return null;
+  const [series, row, column] = [m[1], m[2].trim(), m[3].trim()];
+  const files = BEA_MNE_FILES.filter((f) => row !== "" || MNE_NAMED_ROWS.test(f)).map((f) => `bea:MNE:${f}:${series}:`);
+  return { set: "MNE", ids: [], among: {
+    ranges: files.map((f) => row === "" ? [f, `${f.slice(0, -1)};`] : [`${f}${row}`, `${f}${row};`]),       // ';' comes after ':' and '-'
+    is(x) {                                                 // <row>:<column>, <row>-<its name>:<column>, and a group before the column
+      const parts = x.slice(files.find((f) => x.startsWith(f))!.length).split(":");
+      const at = parts[0];
+      return parts[parts.length - 1] === column && (row === "" ? !/^[0-9]/.test(at) : at === row || at.startsWith(`${row}-`));
+    } } };
+}
+
 const bea: Rule = {
   read(id) {
     const key = BEA_OLD.exec(id)?.[1];
-    return key === undefined ? null : { ids: BEA_REGIONAL_TABLES.map((t) => `bea:${t}:${key}`) };
+    return key === undefined ? beaFour(id) : { ids: BEA_REGIONAL_TABLES.map((t) => `bea:${t}:${key}`) };
   },
-  say: (list, n) => n === 1
+  say: (list, n, old) => n > 1 && old.set
+    ? "This series number is closed. It was used for more than one BEA series, so its numbers could be mixed. Each one now has " +
+      `its own number: ${list}. Choose the one that you need, and check results that used the old number.`
+    : n === 1
     ? `This series number is closed, because it did not name its BEA table. Its series is now ${list}. ` +
       "The unit can be another one: check it."
     : "This series number is closed. It was used for more than one BEA table, so its numbers could be mixed. Each table now " +
       `has its own series: ${list}. Choose the table that you need, and check results that used the old number.`,
-  none: "If this was the number of a BEA regional series: BEA shows no number for this line and area in any table.",
+  none: (old) => old.set ? undefined
+    : "If this was the number of a BEA regional series: BEA shows no number for this line and area in any table.",
 };
 
 // ---- ksh_stadat: in two tables of deaths by week each week was a "series" with one value. The number, the start and the
@@ -115,13 +160,22 @@ export async function replacedBy(seriesId: string, env: Env): Promise<Replaced |
   if (!hit) return null;
   const { rule, old } = hit;
   // one question for all ids, by primary key; the list is ONE bound value, because D1 takes at most 100 of them
-  const r = await dbForSeries(env, seriesId)
+  const db = dbForSeries(env, seriesId);
+  const r = await db
     .prepare("SELECT series_id, title, start_date, end_date FROM series WHERE series_id IN (SELECT value FROM json_each(?))")
     .bind(JSON.stringify([seriesId, ...old.ids])).all<NewId>();
   const rows = new Map((r.results ?? []).map((x) => [x.series_id, x]));
   if (rows.has(seriesId)) return null;                       // the old id lives
+  const found: string[] = [];
+  if (old.among) {
+    // CROSS JOIN = the ranges first, then the primary key for each: never a scan of the catalogue
+    const more = await db.prepare("SELECT s.series_id, s.title, s.start_date, s.end_date FROM json_each(?) AS r CROSS JOIN series AS s " +
+      "ON s.series_id >= json_extract(r.value, '$[0]') AND s.series_id < json_extract(r.value, '$[1]') ORDER BY s.series_id")
+      .bind(JSON.stringify(old.among.ranges)).all<NewId>();
+    for (const x of more.results ?? []) if (old.among.is(x.series_id)) { rows.set(x.series_id, x); found.push(x.series_id); }
+  }
   const day = old.obs_date;
-  const new_ids = old.ids.filter((id) => {
+  const new_ids = [...old.ids, ...found].filter((id) => {
     const x = rows.get(id);
     return x && (day === undefined || !!x.start_date && !!x.end_date && x.start_date <= day && day <= x.end_date);
   });
@@ -135,6 +189,7 @@ export async function replacedBy(seriesId: string, env: Env): Promise<Replaced |
 export async function unknownOrReplaced(seriesId: string, env: Env): Promise<Response> {
   const r = await replacedBy(seriesId, env);
   if (r) return json({ error: "id_replaced", series_id: seriesId, ...r }, 410);
-  const none = ruleFor(seriesId, env)?.rule.none;
+  const hit = ruleFor(seriesId, env);
+  const none = hit?.rule.none?.(hit.old);
   return none ? json({ error: "not_found", series_id: seriesId, detail: `unknown series id. ${none}` }, 404) : notFound(seriesId);
 }
