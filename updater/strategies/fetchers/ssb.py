@@ -691,6 +691,8 @@ def _per_table_max(path: str) -> dict:
             into[tid] = d
         if d <= sane and (sk not in last or d > last[sk]):
             last[sk] = d
+    # the width of a table is that of its plain series: a marked period beside the plain one would count each series twice
+    last = {k: d for k, d in last.items() if ":period_mark=" not in k or k.split(":")[1] not in out}
     for tid, d in marked.items():
         out.setdefault(tid, d - dt.timedelta(days=1))
     _WIDTH.read(last, lambda k: k.split(":")[1], out)

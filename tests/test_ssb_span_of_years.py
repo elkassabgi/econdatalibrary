@@ -91,6 +91,16 @@ def test_a_marked_period_does_not_hide_another_one_of_its_date(monkeypatch, held
     assert ssb._newer_codes(listed, ssb._per_table_max("x")["T"]) == asked
 
 
+@pytest.mark.parametrize("marks, held", [(("", "Ny"), 3), (("Ny",), 3), (("",), 3)])
+def test_the_width_of_a_table_does_not_count_a_marked_period_beside_the_plain_one(monkeypatch, marks, held):
+    keys = [key(r, m) for r in ("0101", "0301", "1902") for m in marks]
+    stored = pa.table({"series_key": keys, "obs_date": [dt.date(2024, 12, 31)] * len(keys), "value": [1.0] * len(keys)})
+    monkeypatch.setattr(ssb.blob, "exists", lambda p: True)
+    monkeypatch.setattr(ssb.blob, "read_table", lambda p: stored)
+    ssb._per_table_max("x")
+    assert ssb._WIDTH.held["T"] == held
+
+
 def test_the_job_judges_the_labels_in_their_own_list():
     j = table(["1986-1987"], [1], ("0301",))
     j["dimension"]["Tid"]["category"]["label"] = {"1986-1987": "1986/1987"}
