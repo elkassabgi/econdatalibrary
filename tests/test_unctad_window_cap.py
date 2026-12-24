@@ -70,8 +70,8 @@ def _seed(env):
 def test_only_the_measured_size_range_opts_in():
     # 2026-11-06 (review AR-450): the three siblings the 60-min assembly reserve was measured on (gstptradematrix,
     # creativegoodsvalue, criticalmineralstradebypart) and tradeservcatbypartner (14M rows) joined nonplastics. The
-    # food pair (337M / 394M rows) and biotrademerch (1.06B) stay on main's update: the windowed parse holds every
-    # measure's rows in Python lists, which _unctad.py's residuals say cannot assemble them unchanged.
+    # food pair (337M / 394M rows) and biotrademerch (2.3B) use the assembly on disk (disk=True, 2026-12-24; pinned in
+    # tests/test_unctad_release_record.py): the windowed parse holds every measure's rows in Python lists.
     opted = []
     for p in sorted(glob.glob(os.path.join(FETCHERS, "unctad_*.py"))):
         src = open(p, encoding="utf-8").read()
@@ -80,21 +80,21 @@ def test_only_the_measured_size_range_opts_in():
             opted.append(os.path.basename(p)[:-3])
     assert opted == ["unctad_creativegoodsvalue", "unctad_criticalmineralstradebypart", "unctad_gstptradematrix",
                      "unctad_nonplasticsubststradebypartner", "unctad_tradeservcatbypartner"]
-    from updater.strategies.fetchers import unctad_tradefoodcatbyproc as T
+    from updater.strategies.fetchers import unctad_trademerchtotal as T
     assert T.update.__qualname__ == "make.<locals>.update"
     assert _np().update.__qualname__ == "_windowed.<locals>.update"
 
 
 def test_a_module_that_does_not_opt_in_ignores_the_ceiling(env, monkeypatch):
     """The un-opted update pulls the whole release whatever the ceiling says, request for request."""
-    from updater.strategies.fetchers import unctad_tradefoodcatbyproc as T
+    from updater.strategies.fetchers import unctad_trademerchtotal as T
     monkeypatch.setattr(j, "_spill_dir", lambda ds: os.path.join(env["root"], "spill_t", j.source_id_for(ds)))
     env["api"].up = "base"
     r1 = T.update(None, None)
     log1 = list(env["api"].log)
     import shutil
     shutil.rmtree(os.path.join(env["root"], "spill_t"))
-    shutil.rmtree(os.path.join(env["root"], "clean_full", "unctad_tradefoodcatbyproc"))
+    shutil.rmtree(os.path.join(env["root"], "clean_full", "unctad_trademerchtotal"))
     env["api"].log.clear()
     env["orch"]._RUN_DEADLINE_TS = env["clock"].time() - 3600      # long past
     env["api"].post_s = 30.0

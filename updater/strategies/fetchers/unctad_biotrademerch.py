@@ -19,4 +19,4 @@ from __future__ import annotations
 
 from ._unctad import make
 
-current_vintage, update = make("US.BiotradeMerch", "unctad_biotrademerch")
+current_vintage, update = make("US.BiotradeMerch", "unctad_biotrademerch", disk=True)
