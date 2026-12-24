@@ -1,0 +1,2090 @@
+[
+ {
+  "set": "412",
+  "name": "B54",
+  "file": "updater/health.py",
+  "old": "        if ndh:\n            attention = ",
+  "new": "        if False:\n            attention = ",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B64",
+  "file": "updater/registry.py",
+  "old": "len(v.strip()) >= 10",
+  "new": "True",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B55",
+  "file": "updater/send_digest.py",
+  "old": "    lines += _nodata\n",
+  "new": "",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B53",
+  "file": "updater/strategies/fetchers/_common.py",
+  "old": "    if not keys:\n        raise TransientError(f\"{source_id}: the catalogue holds no series",
+  "new": "    if False:\n        raise TransientError(f\"{source_id}: the catalogue holds no series",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B52",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "rest = m.get(\"rest\", [])",
+  "new": "rest = m.get(\"rest\") or []",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B61",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "self.unread.get(p, {}).get(\"since\") or _utc()",
+  "new": "_utc()",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B62",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "or rest is None else {*m[\"keys\"], *rest}",
+  "new": "or rest is None else set(m[\"keys\"])",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B63",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "                self.save(OWED, keys)          #",
+  "new": "                self.save(None)          #",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B38",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "mark.hand_over(res, set(res.changed_keys), rest)",
+  "new": "mark.hand_over(res, set(res.changed_keys))",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B39",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "mark.hand_over(res, set(res.changed_keys), rest)",
+  "new": "mark.save(OWED, owed)",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B40",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "        res.status = \"partial\"\n",
+  "new": "",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B42",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "            rest -= left\n",
+  "new": "            pass\n",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B43",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "(k in nodata and _survey_of(k) == what)",
+  "new": "_survey_of(k) == what",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B44",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "cannot[sv] = _why_not_from_store(path)",
+  "new": "cannot[sv] = '' if os.path.exists(path) else 'x'",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B45",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "    if c[\"verdict\"] == \"equal\":",
+  "new": "    if True:",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B46",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "                    mark.unread.pop(k, None)\n",
+  "new": "",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B47",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "    if late:\n",
+  "new": "    if rest:\n",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B49",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "    rest = owed - res.changed_keys.keys()\n",
+  "new": "    rest = owed - res.changed_keys.keys() - rowless\n",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B50",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "cannot[sv] = \"BLS served an empty file\"",
+  "new": "pass",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "412",
+  "name": "B60",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "                if not mark.save(MERGING):",
+  "new": "                if False:",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P16",
+  "file": "updater/orchestrate.py",
+  "old": "    if tripped:\n        return True\n    if failed or deferred:",
+  "new": "    if failed or deferred:",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P17",
+  "file": "updater/orchestrate.py",
+  "old": "        return _here() == \"cloud\"\n    return str(",
+  "new": "        return False\n    return str(",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P18",
+  "file": "updater/orchestrate.py",
+  "old": "        return _here() == \"cloud\"\n    return str(",
+  "new": "        return True\n    return str(",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P19",
+  "file": "updater/orchestrate.py",
+  "old": "return str(note or \"\").startswith(\"csv_derive crashed\")",
+  "new": "return False",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P20",
+  "file": "updater/orchestrate.py",
+  "old": "return str(note or \"\").startswith(\"csv_derive crashed\")",
+  "new": "return bool(note)",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P21",
+  "file": "updater/orchestrate.py",
+  "old": "    if _csv_misses(source_id) == \"desktop_owed\":\n        return False\n    if tripped:",
+  "new": "    if tripped:",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P1",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "return \"\" if c[\"verdict\"] == \"equal\" else",
+  "new": "return \"\" if c[\"verdict\"] != \"differs\" else",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P2",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "return \"\" if c[\"verdict\"] == \"equal\" else",
+  "new": "return \"\" if True else",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P3",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "    if not os.path.exists(path):\n        return \"its file is not on this machine\"\n",
+  "new": "",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P4",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "                self.versions.pop(k, None)\n",
+  "new": "                pass\n",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P5",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "return bool(got) and got[0] == self.receipt",
+  "new": "return bool(got)",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P6",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "        if not self.receipt or not os.path.exists(config.STATE_DB):\n            return False\n",
+  "new": "        if not self.receipt or not os.path.exists(config.STATE_DB):\n            return True\n",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P7",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "        elif self.receipt:\n            self.save()",
+  "new": "        elif False:\n            self.save()",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P8",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "            (settle or self._note)(self.parts)                           #",
+  "new": "            pass  #",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P9",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "return self.parts[part][0] if part in self.parts else (self.versions or {}).get(part)",
+  "new": "return (self.versions or {}).get(part, self.parts.get(part, (None,))[0])",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P10",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "            if not receipt:\n                raise\n",
+  "new": "            raise\n",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P11",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "            if not receipt:\n                raise\n",
+  "new": "",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P12",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "        res.build_receipt = receipt\n",
+  "new": "",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P13",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "        if receipt:\n            self.save(receipt)\n",
+  "new": "",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P14",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "            raise TransientError(f\"{self.source}: {FILE} is not readable",
+  "new": "            return self\n            raise TransientError(f\"{self.source}: {FILE} is not readable",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P15",
+  "file": "updater/strategies/fetchers/_csv_pending.py",
+  "old": "        return True                                                      # update() raises",
+  "new": "        return False                                                     # update() raises",
+  "test": "tests/test_csv_pending.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P55",
+  "file": "jobs/ingest_eia.py",
+  "old": "            fetcher.replaced_by_hand(k) ",
+  "new": "            pass ",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P72",
+  "file": "jobs/ingest_eia.py",
+  "old": "        writer_lock.hold(\"eia_writer\", \"jobs/ingest_eia.py\")\n",
+  "new": "",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P73",
+  "file": "updater/orchestrate.py",
+  "old": ", \"eia\": \"eia_writer\"}",
+  "new": "}",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P176",
+  "file": "updater/orchestrate.py",
+  "old": "                writer_lock.hold(_REGION_LOCKS[\"eia\"], \"the csv retry drain\")",
+  "new": "                pass",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P177",
+  "file": "updater/orchestrate.py",
+  "old": "                _held = writer_lock.owner(_REGION_LOCKS[\"eia\"]) or",
+  "new": "                _ = _held or",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P190",
+  "file": "updater/orchestrate.py",
+  "old": "            except (SystemExit, OSError) as e:",
+  "new": "            except SystemExit as e:",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P265",
+  "file": "updater/orchestrate.py",
+  "old": "                    except Exception as e:                   # noqa: BLE001 - OLD residue",
+  "new": "                    except UnitTimeout as e:                   # noqa: BLE001 - OLD residue",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P266",
+  "file": "updater/orchestrate.py",
+  "old": "                        csv_err = \"; \".join(x for x in (csv_err, _dn) if x)\n",
+  "new": "                        csv_err = _dn\n",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P267",
+  "file": "updater/orchestrate.py",
+  "old": "                        csv_err = \"; \".join(x for x in (csv_err, _dn) if x)\n",
+  "new": "",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P112",
+  "file": "updater/strategies/fetchers/efw.py",
+  "old": "        if not pending.parts and old.sort_by",
+  "new": "        if old.sort_by",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P113",
+  "file": "updater/strategies/fetchers/efw.py",
+  "old": "    pending.save()                    # BEFORE the write",
+  "new": "    pass  # BEFORE the write",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P114",
+  "file": "updater/strategies/fetchers/efw.py",
+  "old": "    if csvs_wait(config.source_dir(SOURCE), SOURCE):",
+  "new": "    if False:",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P27",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "        pending.replaced(key, stamp, info) ",
+  "new": "        sidecar[key] = stamp ",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P28",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "        pending.save()                                       # now",
+  "new": "        pass  # now",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P29",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "_changed_ids(pending.parts, path_of) if",
+  "new": "_changed_ids({k: v for k, v in pending.parts.items() if k not in pending.owed}, path_of) if",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P30",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "key_col=\"series_id\", cap=0)",
+  "new": "key_col=\"series_id\", cap=CURSOR_CAP)",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P31",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "ids = orchestrate._dot_table_ids(key, served)",
+  "new": "ids = [key] if key in served else []",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P32",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "                if not served:\n",
+  "new": "                if False:\n",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P33",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "    if unread:\n",
+  "new": "    if False:\n",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P34",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "    if len(ids) > CURSOR_CAP:",
+  "new": "    if len(ids) >= CURSOR_CAP:",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P35",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "    if len(ids) > CURSOR_CAP:",
+  "new": "    if False:",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P36",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "                    raise TransientError(f\"eia: the catalogue",
+  "new": "                    return {}, '', 0\n                    raise TransientError(f\"eia: the catalogue",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P37",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "        res.changed_keys = ids ",
+  "new": "        pass ",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P38",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "sum(hash(obs_date, value, period, freq))",
+  "new": "sum(hash(obs_date, period, freq))",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P39",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "sum(hash(obs_date, value, period, freq))",
+  "new": "sum(hash(value))",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P40",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "sum(hash(obs_date, value, period, freq))",
+  "new": "bit_xor(hash(obs_date, value, period, freq))",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P41",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "WHERE a.n IS DISTINCT FROM b.n OR a.h IS DISTINCT FROM b.h",
+  "new": "WHERE a.n <> b.n OR a.h <> b.h",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P42",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "    for key in (changed or set()) - series.keys():",
+  "new": "    for key in ():",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P43",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "    return {i: newest[i] for i in hit if i in newest}, unserved",
+  "new": "    return {i: newest.get(i, '') for i in hit}, unserved",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P44",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "        for i in ids:\n            if last > newest",
+  "new": "        for i in ids if changed is None or key in changed else ():\n            if last > newest",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P45",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "        if changed is None or key in changed:",
+  "new": "        if True:",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P46",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "return {} if key in done and done[key] == sidecar.get(key) else None",
+  "new": "return {} if key in sidecar else None",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P47",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "        return None if info is None else info[\"ids\"]",
+  "new": "        return {}",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P48",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "{**owed, **ids}",
+  "new": "ids",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P49",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "    if pending.versions.get(CSV_DONE, {}).pop(key, None) is not None:\n",
+  "new": "    if False:\n",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P50",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "if owed is not None and _csv_pending.not_the_stored_file(data_path):",
+  "new": "if False:",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P51",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "for p in (zip_path, old_path) if written else (zip_path,):",
+  "new": "for p in (zip_path,):",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P52",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "            if aside and not written:\n",
+  "new": "            if False:\n",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P53",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "        if not n_rows:\n",
+  "new": "        if not n_rows and not os.path.exists(data_path):\n",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P54",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "    if hit - newest.keys():\n",
+  "new": "    if False:\n",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P56",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "        sidecar.setdefault(CSV_DONE, {}).update(stamps)\n",
+  "new": "",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P57",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "f\"csv coverage note: {unserved",
+  "new": "f\"{unserved",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P58",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "    pending.forget([key])",
+  "new": "    pass",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P59",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "    res.cursor_cap_hit = bool(cut)\n",
+  "new": "",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P60",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "    if csvs_wait(config.source_dir(SOURCE), SOURCE):",
+  "new": "    if False:",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P61",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "        tally.revised_unit(key)\n",
+  "new": "",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P71",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "        writer_lock.hold(\"eia_writer\", \"the eia fetcher\")",
+  "new": "        pass",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P75",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "        if os.path.exists(old_path) and key not in pending.parts",
+  "new": "        if False and key not in pending.parts",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P178",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "            os.remove(data_path + \".old\")",
+  "new": "            pass",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P179",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "            os.replace(data_path + \".old\", data_path) ",
+  "new": "            os.remove(data_path + \".old\") ",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P92",
+  "file": "updater/strategies/fetchers/fed_board.py",
+  "old": "        pending.replaced(rel, digest) ",
+  "new": "        sidecar[rel] = digest ",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P93",
+  "file": "updater/strategies/fetchers/fed_board.py",
+  "old": "        tally.revised_unit(rel)\n",
+  "new": "",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P94",
+  "file": "updater/strategies/fetchers/fed_board.py",
+  "old": "if pending.held(rel) == digest and",
+  "new": "if sidecar.get(rel) == digest and",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P95",
+  "file": "updater/strategies/fetchers/fed_board.py",
+  "old": "    if csvs_wait(config.source_dir(SOURCE), SOURCE):",
+  "new": "    if False:",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P96",
+  "file": "updater/strategies/fetchers/fed_board.py",
+  "old": "            pending.forget([rel])",
+  "new": "            pass",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P97",
+  "file": "updater/strategies/fetchers/ilostat.py",
+  "old": "        pending.forget([iid])",
+  "new": "        pass",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P98",
+  "file": "updater/strategies/fetchers/ilostat.py",
+  "old": "        pending.replaced(iid, stamp, changed[iid]) ",
+  "new": "        sidecar[iid] = stamp ",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P99",
+  "file": "updater/strategies/fetchers/ilostat.py",
+  "old": "        pending.save()                                       # now",
+  "new": "        pass  # now",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P100",
+  "file": "updater/strategies/fetchers/ilostat.py",
+  "old": ", key=lambda r: _rid(r) not in again)",
+  "new": ", key=lambda r: 0)",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P101",
+  "file": "updater/strategies/fetchers/ilostat.py",
+  "old": "        if iid not in again:\n            save_rotation(out_dir, iid)",
+  "new": "        if True:\n            save_rotation(out_dir, iid)",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P102",
+  "file": "updater/strategies/fetchers/ilostat.py",
+  "old": "        changed[iid] = pending.parts[iid][1]\n",
+  "new": "",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P103",
+  "file": "updater/strategies/fetchers/ilostat.py",
+  "old": "        changed[iid] = pending.parts[iid][1]\n",
+  "new": "        changed[iid] = None\n",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P104",
+  "file": "updater/strategies/fetchers/ilostat.py",
+  "old": "        tally.revised_unit(iid)\n",
+  "new": "",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P105",
+  "file": "updater/strategies/fetchers/noaa.py",
+  "old": "    if cur and not pending.parts and sidecar",
+  "new": "    if cur and sidecar",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P106",
+  "file": "updater/strategies/fetchers/noaa.py",
+  "old": "merged_rows=rows)",
+  "new": "merged_rows=None)",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P107",
+  "file": "updater/strategies/fetchers/noaa.py",
+  "old": "cur in (pending.held(ARCHIVES), None):",
+  "new": "cur == pending.held(ARCHIVES):",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P108",
+  "file": "updater/strategies/fetchers/noaa.py",
+  "old": "    if pending.parts and cur in (pending.held(ARCHIVES), None):",
+  "new": "    if pending.parts:",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P109",
+  "file": "updater/strategies/fetchers/noaa.py",
+  "old": "    if pending.parts and cur in (pending.held(ARCHIVES), None):",
+  "new": "    if False:",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P110",
+  "file": "updater/strategies/fetchers/noaa.py",
+  "old": "None if tally.structural else cur",
+  "new": "cur",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P111",
+  "file": "updater/strategies/fetchers/noaa.py",
+  "old": "    pending.begin(note)",
+  "new": "    pending.begin(lambda parts: None)",
+  "test": "tests/test_csv_pending_fetchers.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P121",
+  "file": "core/csv_proof.py",
+  "old": "    if paths and not bad:\n",
+  "new": "    if not bad:\n",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P122",
+  "file": "core/csv_proof.py",
+  "old": "    if paths and not bad:\n",
+  "new": "    if paths:\n",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P123",
+  "file": "core/csv_proof.py",
+  "old": "        local = local or cutover.is_cut_over()",
+  "new": "        pass",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P124",
+  "file": "core/csv_proof.py",
+  "old": "same = (os.stat(p).st_size, os.stat(p).st_mtime_ns) == (size, mtime)",
+  "new": "same = True",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P125",
+  "file": "core/csv_proof.py",
+  "old": "            if same and key:\n",
+  "new": "            if False:\n",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P195",
+  "file": "core/csv_proof.py",
+  "old": "        if not local and say_unseen(unseen(paths, bucket, data_root)):",
+  "new": "        if False:",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P196",
+  "file": "core/csv_proof.py",
+  "old": "            if not os.path.exists(here):",
+  "new": "            if False:",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P197",
+  "file": "core/csv_proof.py",
+  "old": " and not _never_read(name, rel)",
+  "new": "",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P198",
+  "file": "core/csv_proof.py",
+  "old": ", (\"clean_grouped\", os.path.join(os.path.dirname(root), \"clean_grouped\"))",
+  "new": ",",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P199",
+  "file": "core/csv_proof.py",
+  "old": "[\"verdict\"] != \"equal\":\n                bad",
+  "new": "[\"verdict\"] == \"\":\n                bad",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P200",
+  "file": "core/csv_proof.py",
+  "old": "        bad += [f\"compared, but",
+  "new": "        _ = [f\"compared, but",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P201",
+  "file": "core/csv_proof.py",
+  "old": "        bad.append(f\"the R2 files could",
+  "new": "        str(f\"the R2 files could",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P205",
+  "file": "core/csv_proof.py",
+  "old": "    rest = [k for k in gone if k not in permitted]",
+  "new": "    rest = [] if permitted else gone",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P206",
+  "file": "core/csv_proof.py",
+  "old": "    from core import cutover, r2_util                                  # noqa: PLC0415\n    if cutover.is_cut_over():",
+  "new": "    from core import cutover, r2_util                                  # noqa: PLC0415\n    if False:",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P207",
+  "file": "core/csv_proof.py",
+  "old": "        raise SystemExit(2) from e",
+  "new": "        return []",
+  "test": "tests/test_csv_proof.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P119",
+  "file": "core/csv_proof.py",
+  "old": "            os.remove(missing_path(source)) ",
+  "new": "            pass ",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P126",
+  "file": "core/csv_proof.py",
+  "old": "p[\"source\"] == source and ",
+  "new": "",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P127",
+  "file": "core/csv_proof.py",
+  "old": "p[\"written\"] == p[\"owed\"] > 0",
+  "new": "True",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P169",
+  "file": "core/csv_proof.py",
+  "old": "    return bool(young)\n",
+  "new": "    return False\n",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P170",
+  "file": "core/csv_proof.py",
+  "old": "    return bool(young)\n",
+  "new": "    return True\n",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P154",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "            if csv_proof.started_of(a.source) == _started:",
+  "new": "            if True:",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P155",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "    _started = None if a.dry_run else csv_proof.begin()\n",
+  "new": "    _started = '2026-10-05T00:00:00+00:00'\n",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P156",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "        if a.allow_stale_mirror and not _local:",
+  "new": "        if False:",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P157",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "whole=a.prefix == \"series\" and _files is not None and not _moved",
+  "new": "whole=a.prefix == \"series\"",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P158",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "and not _moved)) or bool(_moved)",
+  "new": "and not _moved))",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P159",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "            _in_store.update(ids)",
+  "new": "            pass",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P160",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "_durable_clear(a.source, booked_before=_started,",
+  "new": "_durable_clear(a.source, booked_before='9999',",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P161",
+  "file": "tools/derive_csv_bulk.py",
+  "old": " or _ca_missed or _short else 0",
+  "new": " or _ca_missed else 0",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P162",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "_started, owed, written, left_alone",
+  "new": "_started, written, written, left_alone",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P163",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "(written if a.skip_newer_than else left_alone)",
+  "new": "written",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P164",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "                _started = csv_proof.began_at(cutoff, _started)",
+  "new": "                csv_proof.began_at(cutoff, _started)",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P165",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "        if not _proved:\n",
+  "new": "        if False:\n",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P166",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "_durable_clear(a.source, booked_before=_proved, **_clear_kw)",
+  "new": "_durable_clear(a.source, booked_before='9999', **_clear_kw)",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P167",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "csv_proof.started_of(a.source, a.proof)",
+  "new": "csv_proof.started_of(a.source)",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P186",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "        csv_proof.forget(a.source)\n",
+  "new": "",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P187",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "    _short = bool(owed and csv_proof.finish(",
+  "new": "    _short = bool(owed and not _moved and csv_proof.finish(",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P211",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "    _absent = [] if a.dry_run or not a.bucket else",
+  "new": "    _absent = [] if a.allow_stale_mirror else",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P212",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "            if _absent:\n",
+  "new": "            if False:\n",
+  "test": "tests/test_derive_csv_bulk_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P115",
+  "file": "core/csv_proof.py",
+  "old": "    missing = sorted(left - set(skipped))",
+  "new": "    missing = []",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P116",
+  "file": "core/csv_proof.py",
+  "old": "proved = bool(whole and owed and not left)",
+  "new": "proved = bool(owed and not left)",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P117",
+  "file": "core/csv_proof.py",
+  "old": "proved = bool(whole and owed and not left)",
+  "new": "proved = bool(whole and owed)",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P118",
+  "file": "core/csv_proof.py",
+  "old": "            os.remove(p)",
+  "new": "            pass",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P120",
+  "file": "core/csv_proof.py",
+  "old": "    if began > started:\n",
+  "new": "    if False:\n",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P193",
+  "file": "core/csv_proof.py",
+  "old": "([eia_receipt_path()] if source == \"eia\" else [])",
+  "new": "[]",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P194",
+  "file": "core/csv_proof.py",
+  "old": "([eia_receipt_path()] if source == \"eia\" else [])",
+  "new": "[eia_receipt_path()]",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P74",
+  "file": "core/derive_csv.py",
+  "old": "        writer_lock.hold(\"eia_writer\", \"core.derive_csv with eia in scope\")",
+  "new": "        pass",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P130",
+  "file": "core/derive_csv.py",
+  "old": "whole=not part and ids",
+  "new": "whole=ids",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P131",
+  "file": "core/derive_csv.py",
+  "old": "a.shard or not a.only or",
+  "new": "a.shard or",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P133",
+  "file": "core/derive_csv.py",
+  "old": "        if not a.source or a.limit:\n",
+  "new": "        if False:\n",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P135",
+  "file": "core/derive_csv.py",
+  "old": "        started = csv_proof.began_at(cutoff, started)",
+  "new": "        csv_proof.began_at(cutoff, started)",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P136",
+  "file": "core/derive_csv.py",
+  "old": "(written if a.skip_newer_than else left_alone)",
+  "new": "written",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P137",
+  "file": "core/derive_csv.py",
+  "old": "                            up += 1\n                            written.add(sid)\n",
+  "new": "                            up += 1\n",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P138",
+  "file": "core/derive_csv.py",
+  "old": "            up += 1\n            written.add(sid)\n            if up",
+  "new": "            up += 1\n            if up",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P184",
+  "file": "core/derive_csv.py",
+  "old": "        started = csv_proof.begin()  ",
+  "new": "        started = '2026-09-04T00:00:00+00:00'  ",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P185",
+  "file": "core/derive_csv.py",
+  "old": "        csv_proof.forget(src)\n",
+  "new": "        pass\n",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P145",
+  "file": "tools/derive_usda_bulk.py",
+  "old": "    return 1 if short or moved else 0",
+  "new": "    return 1 if moved else 0",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P146",
+  "file": "tools/derive_usda_bulk.py",
+  "old": "    return 1 if short or moved else 0",
+  "new": "    return 1 if short else 0",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P147",
+  "file": "tools/derive_usda_bulk.py",
+  "old": "started, cat, written,",
+  "new": "started, written, written,",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P148",
+  "file": "tools/derive_usda_bulk.py",
+  "old": "whole=checked is not None and not moved",
+  "new": "whole=not moved",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P149",
+  "file": "tools/derive_usda_bulk.py",
+  "old": "whole=checked is not None and not moved",
+  "new": "whole=checked is not None",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P150",
+  "file": "tools/derive_usda_bulk.py",
+  "old": "            continue\n        in_a_row = 0\n",
+  "new": "            pass\n        in_a_row = 0\n",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P151",
+  "file": "tools/derive_usda_bulk.py",
+  "old": "            continue\n        in_a_row = 0\n",
+  "new": "            continue\n",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P152",
+  "file": "tools/derive_usda_bulk.py",
+  "old": "                break\n",
+  "new": "                pass\n",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P153",
+  "file": "tools/derive_usda_bulk.py",
+  "old": "    if a.prefix != \"series\" and not a.dry_run:",
+  "new": "    if False:",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P189",
+  "file": "tools/derive_usda_bulk.py",
+  "old": "    csv_proof.forget(SRC)\n",
+  "new": "",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P214",
+  "file": "tools/derive_usda_bulk.py",
+  "old": "    csv_proof.refuse_missing([SRC], a.bucket, os.path.join(ROOT, \"data\", \"clean_full\"), a.missing_here_ok)\n",
+  "new": "",
+  "test": "tests/test_derive_csv_core_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P89",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "if not _noted or _noted >= booked_before:",
+  "new": "if False:",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P90",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "if not _noted or _noted >= booked_before:",
+  "new": "if not _noted or _noted > booked_before:",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P91",
+  "file": "tools/derive_csv_bulk.py",
+  "old": "    if a.source == \"eia\":\n",
+  "new": "    if False:\n",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P62",
+  "file": "tools/derive_eia_tables.py",
+  "old": "            written.add(cid)\n",
+  "new": "            written.update(owed)\n",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P63",
+  "file": "tools/derive_eia_tables.py",
+  "old": "            return\n        finally:",
+  "new": "            pass\n        finally:",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P64",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    if missing or changed or stop.is_set():",
+  "new": "    if changed or stop.is_set():",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P65",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    if missing or changed or stop.is_set():",
+  "new": "    if missing or stop.is_set():",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P66",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    if changed:\n",
+  "new": "    if False:\n",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P67",
+  "file": "tools/derive_eia_tables.py",
+  "old": "            if os.path.exists(_heavy_lock()):\n                why",
+  "new": "            if False:\n                why",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P68",
+  "file": "tools/derive_eia_tables.py",
+  "old": "left.difference_update(f\"{SRC}:{n}\" for n in (\".\".join(parts[:depth]), sid) if n in here)",
+  "new": "pass",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P69",
+  "file": "tools/derive_eia_tables.py",
+  "old": "if a.prefix != \"series\" and not a.dry_run:",
+  "new": "if False:",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P70",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    writer_lock.hold(\"eia_writer\", \"tools/derive_eia_tables.py\")",
+  "new": "    pass",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P76",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    if bad:\n        print(\"REFUSING: these files",
+  "new": "    if False:\n        print(\"REFUSING: these files",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P77",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    if a.ids_file:\n        print(\"Every id",
+  "new": "    if False:\n        print(\"Every id",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P78",
+  "file": "tools/derive_eia_tables.py",
+  "old": "if c[\"verdict\"] == \"equal\":",
+  "new": "if c[\"verdict\"] != \"differs\":",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P79",
+  "file": "tools/derive_eia_tables.py",
+  "old": "        if unknown:\n",
+  "new": "        if False:\n",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P80",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    if not owed:\n",
+  "new": "    if False:\n",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P81",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    started = csv_proof.begin()\n    if os.path.exists(_heavy_lock()):",
+  "new": "    started = csv_proof.begin()\n    if False:",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P82",
+  "file": "tools/derive_eia_tables.py",
+  "old": "            if route.get(cid) == s:",
+  "new": "            if cid in cat:",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P83",
+  "file": "tools/derive_eia_tables.py",
+  "old": "                send(cid, _series_csv_bytes(cid))",
+  "new": "                pass",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P84",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    csv_proof.forget(SRC)  ",
+  "new": "    pass  ",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P85",
+  "file": "tools/derive_eia_tables.py",
+  "old": "ok = r[\"written\"] == r[\"owed\"] > 0 and bool(r[\"started\"])",
+  "new": "ok = True",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P86",
+  "file": "tools/derive_eia_tables.py",
+  "old": "booked_before=r[\"started\"],",
+  "new": "booked_before=None,",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P87",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    if a.rewrite or a.ids_file:\n",
+  "new": "    if a.ids_file:\n",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P88",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    if owed:\n",
+  "new": "    if False:\n",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P172",
+  "file": "tools/derive_eia_tables.py",
+  "old": "        if bad or not compared:",
+  "new": "        if bad:",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P173",
+  "file": "tools/derive_eia_tables.py",
+  "old": "            compared += 1\n",
+  "new": "",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P174",
+  "file": "tools/derive_eia_tables.py",
+  "old": "{compared - bad}/{compared} byte",
+  "new": "{len(sample) - bad}/{len(sample)} byte",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P175",
+  "file": "tools/derive_eia_tables.py",
+  "old": "        os.remove(left)",
+  "new": "        pass",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P182",
+  "file": "tools/derive_eia_tables.py",
+  "old": "            in_a_row[0] = 0\n",
+  "new": "",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P183",
+  "file": "tools/derive_eia_tables.py",
+  "old": "                if in_a_row[0] >= MAX_FAILED_IN_A_ROW * a.workers:",
+  "new": "                if False:",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P191",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    csv_proof.forget(SRC)\n    put = ",
+  "new": "    put = ",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P192",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    csv_proof.refuse_missing([SRC], a.bucket, os.path.dirname(STORE))\n",
+  "new": "",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P203",
+  "file": "tools/derive_eia_tables.py",
+  "old": "    bad = bad or csv_proof.unseen(versions, a.bucket, os.path.dirname(STORE))\n",
+  "new": "",
+  "test": "tests/test_derive_eia_rewrite.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P128",
+  "file": "core/derive_csv.py",
+  "old": "        owed = _only_ids(a.only)\n",
+  "new": "        owed = {r[0] for r in rows}\n",
+  "test": "tests/test_derive_only_r2_check.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P129",
+  "file": "core/derive_csv.py",
+  "old": "whole=not part and ids >= all_of.get(src, {None}))",
+  "new": "whole=not part)",
+  "test": "tests/test_derive_only_r2_check.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P132",
+  "file": "core/derive_csv.py",
+  "old": "        proof.vouched = True\n        return kept",
+  "new": "        return kept",
+  "test": "tests/test_derive_only_r2_check.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P134",
+  "file": "core/derive_csv.py",
+  "old": "    if short:\n",
+  "new": "    if False:\n",
+  "test": "tests/test_derive_only_r2_check.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P171",
+  "file": "core/derive_csv.py",
+  "old": "            proof.vouched = True\n",
+  "new": "            pass\n",
+  "test": "tests/test_derive_only_r2_check.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P202",
+  "file": "core/derive_csv.py",
+  "old": "                proof.vouched = csv_proof.say_unseen(",
+  "new": "                _ = csv_proof.say_unseen(",
+  "test": "tests/test_derive_only_r2_check.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P208",
+  "file": "core/derive_csv.py",
+  "old": "    if not a.only or a.only == ONLY_ALL:\n",
+  "new": "    if a.only == ONLY_ALL:\n",
+  "test": "tests/test_derive_only_r2_check.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P209",
+  "file": "core/derive_csv.py",
+  "old": "    if not a.only or a.only == ONLY_ALL:\n",
+  "new": "    if not a.only:\n",
+  "test": "tests/test_derive_only_r2_check.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P210",
+  "file": "core/derive_csv.py",
+  "old": "    if not a.only or a.only == ONLY_ALL:\n",
+  "new": "    if True:\n",
+  "test": "tests/test_derive_only_r2_check.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P139",
+  "file": "tools/derive_pip_tables.py",
+  "old": "    if not a.dry_run and not a.bucket:",
+  "new": "    if False:",
+  "test": "tests/test_derive_table_tools_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P140",
+  "file": "tools/derive_pip_tables.py",
+  "old": "    return 1 if short or moved or errors else 0",
+  "new": "    return 1 if moved or errors else 0",
+  "test": "tests/test_derive_table_tools_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P141",
+  "file": "tools/derive_pip_tables.py",
+  "old": "    return 1 if short or moved or errors else 0",
+  "new": "    return 1 if short or errors else 0",
+  "test": "tests/test_derive_table_tools_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P142",
+  "file": "tools/derive_pip_tables.py",
+  "old": "started, owed, written,",
+  "new": "started, written, written,",
+  "test": "tests/test_derive_table_tools_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P143",
+  "file": "tools/derive_pip_tables.py",
+  "old": "whole=files is not None and not moved",
+  "new": "whole=not moved",
+  "test": "tests/test_derive_table_tools_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P144",
+  "file": "tools/derive_pip_tables.py",
+  "old": "whole=files is not None and not moved",
+  "new": "whole=files is not None",
+  "test": "tests/test_derive_table_tools_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P188",
+  "file": "tools/derive_pip_tables.py",
+  "old": "        csv_proof.forget(SOURCE)\n",
+  "new": "",
+  "test": "tests/test_derive_table_tools_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P213",
+  "file": "tools/derive_pip_tables.py",
+  "old": "        csv_proof.refuse_missing([SOURCE], a.bucket, root, a.missing_here_ok)\n",
+  "new": "",
+  "test": "tests/test_derive_table_tools_blob_route.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P168",
+  "file": "updater/health.py",
+  "old": "            if \"--clear-owed-only\" in _remedy:",
+  "new": "            if False:",
+  "test": "tests/test_dst_table_grain_remedy.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P269",
+  "file": "updater/strategies/fetchers/eia.py",
+  "old": "cursors_from_parquet(path, key_col=\"series_id\", cap=0)",
+  "new": "cursors_from_parquet(path, key_col=\"series_id\")",
+  "test": "tests/test_fed_board_sorted_store.py"
+ },
+ {
+  "set": "391-392",
+  "name": "imf: a revision reads no_change",
+  "file": "updater/strategies/fetchers/_imf_direct.py",
+  "old": "if measured and not added and (changed is None or changed):",
+  "new": "if False:",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "imf: every key reported",
+  "file": "updater/strategies/fetchers/_imf_direct.py",
+  "old": "res.changed_keys = {**{k: cursors.get(k) for k in owed_keys}, **changed}",
+  "new": "res.changed_keys = dict(cursors)",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "imf: owed keys forgotten",
+  "file": "updater/strategies/fetchers/_imf_direct.py",
+  "old": "res.changed_keys = {**{k: cursors.get(k) for k in owed_keys}, **changed}",
+  "new": "res.changed_keys = dict(changed)",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "imf: moved dimensions merged",
+  "file": "updater/strategies/fetchers/_imf_direct.py",
+  "old": "            _refuse_moved_dims(flow, source_id, fresh, stage, path)",
+  "new": "            pass",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "imf: part count not read",
+  "file": "updater/strategies/fetchers/_imf_direct.py",
+  "old": "if (new is None or new == old) and parts == {len(old)}:",
+  "new": "if new is None or new == old:",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "imf: names not compared",
+  "file": "updater/strategies/fetchers/_imf_direct.py",
+  "old": "if (new is None or new == old) and parts == {len(old)}:",
+  "new": "if parts == {len(old)}:",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "imf: merges with no mark",
+  "file": "updater/strategies/fetchers/_imf_direct.py",
+  "old": "    if not mark.save(MERGING):",
+  "new": "    if mark.save(MERGING) is None:",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "imf: no owed form after the merge",
+  "file": "updater/strategies/fetchers/_imf_direct.py",
+  "old": "mark.save(OWED if (all_keys or owed) else None, owed)",
+  "new": "mark.save(None)",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "imf: refused merge leaves 'merging'",
+  "file": "updater/strategies/fetchers/_imf_direct.py",
+  "old": "        mark.restore(prior) ",
+  "new": "        pass  # ",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "mark: fence note not read",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "return any(n in (err or \"\") for n in LOST_NOTES)",
+  "new": "return False",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "mark: switch owes nothing",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "if isinstance(row, tuple) and row[0] == \"ok\" and row[1] == store_rows and not _lost(row[2]):",
+  "new": "if True:",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "mark: switch ignores the row count",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "row[0] == \"ok\" and row[1] == store_rows and",
+  "new": "row[0] == \"ok\" and",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "mark: handed always settled",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "                how = None",
+  "new": "                how = \"x\"",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "mark: settled with no token",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "m[\"token\"] in (row[2] or \"\") and",
+  "new": "",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "mark: merging names no key",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "keys = ALL if m[\"form\"] == MERGING or m.get(\"keys\") is None or rest is None else {*m[\"keys\"], *rest}",
+  "new": "keys = {*(m.get(\"keys\") or ()), *(rest or ())}",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "mark: no cap",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "return None if ks is ALL or len(ks) > MAX_NAMED else sorted(ks)",
+  "new": "return None if ks is ALL else sorted(ks)",
+  "test": "tests/test_imf_direct_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "insee: every returned series reported",
+  "file": "updater/strategies/fetchers/insee_bdm.py",
+  "old": "        hand = {**dict.fromkeys(owed_keys), **changed}\n",
+  "new": "        hand = {**dict.fromkeys(owed_keys), **returned}\n",
+  "test": "tests/test_insee_bdm_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "insee: returned as changed",
+  "file": "updater/strategies/fetchers/insee_bdm.py",
+  "old": "    res.changed_keys = hand",
+  "new": "    res.changed_keys = dict(returned)",
+  "test": "tests/test_insee_bdm_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "insee: owed keys forgotten",
+  "file": "updater/strategies/fetchers/insee_bdm.py",
+  "old": "hand = {**dict.fromkeys(owed_keys), **changed}",
+  "new": "hand = dict(changed)",
+  "test": "tests/test_insee_bdm_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "insee: merges with no mark",
+  "file": "updater/strategies/fetchers/insee_bdm.py",
+  "old": "if not mark.save(OWED, ALL if owed_keys is ALL else owed_keys | set(changed) | set(idbanks)):",
+  "new": "if False:",
+  "test": "tests/test_insee_bdm_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "insee: mark names only the changed so far",
+  "file": "updater/strategies/fetchers/insee_bdm.py",
+  "old": "owed_keys | set(changed) | set(idbanks)):",
+  "new": "owed_keys | set(changed)):",
+  "test": "tests/test_insee_bdm_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "insee: mark drops earlier flows",
+  "file": "updater/strategies/fetchers/insee_bdm.py",
+  "old": "owed_keys | set(changed) | set(idbanks)):",
+  "new": "owed_keys | set(idbanks)):",
+  "test": "tests/test_insee_bdm_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "insee: a broken flow loses the others",
+  "file": "updater/strategies/fetchers/insee_bdm.py",
+  "old": "        if not hand:\n            raise\n",
+  "new": "        raise\n",
+  "test": "tests/test_insee_bdm_changed_keys.py"
+ },
+ {
+  "set": "391-392",
+  "name": "insee: cursors only for changed",
+  "file": "updater/strategies/fetchers/insee_bdm.py",
+  "old": "                returned[ib] = md",
+  "new": "                returned[ib] = md if ib in changed else None; returned = {k: v for k, v in returned.items() if v}",
+  "test": "tests/test_insee_bdm_changed_keys.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P22",
+  "file": "updater/orchestrate.py",
+  "old": "unhomed=_unhomed or _lost)",
+  "new": "unhomed=_unhomed)",
+  "test": "tests/test_ons_uk_revisions.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P23",
+  "file": "updater/strategies/fetchers/ons_uk.py",
+  "old": "        tally.revised_unit(ds_id)\n",
+  "new": "        pass\n",
+  "test": "tests/test_ons_uk_revisions.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P24",
+  "file": "updater/strategies/fetchers/ons_uk.py",
+  "old": "        cursors.setdefault(ds_id, newest)\n",
+  "new": "        pass\n",
+  "test": "tests/test_ons_uk_revisions.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P25",
+  "file": "updater/strategies/fetchers/ons_uk.py",
+  "old": "                pending.replaced(ds_id, cur_v, str(md) if md else None)",
+  "new": "                sidecar[ds_id] = cur_v",
+  "test": "tests/test_ons_uk_revisions.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P26",
+  "file": "updater/strategies/fetchers/ons_uk.py",
+  "old": "    if csvs_wait(config.source_dir(SOURCE), SOURCE):",
+  "new": "    if False:",
+  "test": "tests/test_ons_uk_revisions.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P180",
+  "file": "tools/repair_stale_csvs.py",
+  "old": "    return 1 if failed else 0",
+  "new": "    return 0",
+  "test": "tests/test_repair_tools_exit_code.py"
+ },
+ {
+  "set": "426-436",
+  "name": "P181",
+  "file": "tools/resync_and_repair.py",
+  "old": "    return 1 if failed else 0",
+  "new": "    return 0",
+  "test": "tests/test_repair_tools_exit_code.py"
+ }
+]
