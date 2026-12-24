@@ -1,4 +1,5 @@
 """T0 plan, S5: tools/selfhost/prefix_check.py. Offline; the R2 is tests/_level_fake.py."""
+import hashlib
 import os
 import sys
 
@@ -72,11 +73,33 @@ def test_a_folder_that_must_be_empty(env, capsys):
     table = {**GOOD, "_aqueduct/": "copied", "_aqueduct/unrecorded/": "empty"}
     assert env.run(table) == 0 and env.rec()["not_empty"] == []
     env.s3.put("_aqueduct/unrecorded/bls__cu.jsonl", b"{}")
-    assert env.run(table) == 1 and env.rec()["not_empty"] == ["_aqueduct/unrecorded/"]
+    assert env.run(table) == 1 and env.rec()["not_empty"] == ["_aqueduct/unrecorded/bls__cu.jsonl"]
     assert "MUST BE EMPTY" in capsys.readouterr().out
     rec = {**env.rec(), "pass": True}
     K.write_json(env.out, rec)
     assert "_aqueduct/unrecorded/" in P.problems(env.out, K.parse_utc("2026-01-01T00:00:00Z"))[0]
+
+
+NOTE = "_aqueduct/unrecorded/bls__cu.jsonl"
+
+
+@pytest.mark.parametrize("fault,rc", [
+    (None, 0), ({"key": NOTE + "2"}, 1), ({"md5": "0" * 32}, 1), ({"copy": "no-file"}, 1), ({"signed_by": " "}, 2),
+    ({"case": "late"}, 2), ({"key": "_aqueduct/unrecorded/"}, 2), ("two notes", 1), ("no note", 1), ("other copy", 1),
+    ("two rows", 2)])
+def test_only_the_signed_and_copied_notes_may_be_there(env, fault, rc):
+    table = {**GOOD, "_aqueduct/": "copied", "_aqueduct/unrecorded/": "empty"}
+    env.s3.put("_aqueduct/unrecorded/x" if fault == "no note" else NOTE, b"{}")
+    if fault == "two notes":
+        env.s3.put(NOTE.replace("cu", "cw"), b"{}")
+    copy = env.t / "note.jsonl"
+    copy.write_bytes(b"{} " if fault == "other copy" else b"{}")
+    row = {"key": NOTE, "source": "bls", "case": "after-s0", "md5": hashlib.md5(b"{}").hexdigest(), "copy": str(copy),
+           "signed_by": "me", **(fault if isinstance(fault, dict) else {})}
+    K.write_tsv(str(env.t / "c.tsv"), P.CARRIED, [row] * (2 if fault == "two rows" else 1))
+    assert env.run(table, "--carried", str(env.t / "c.tsv")) == rc
+    if rc == 0:
+        assert list(env.rec()["carried"]) == [NOTE] and P.problems(env.out, K.parse_utc("2026-01-01T00:00:00Z")) == []
 
 
 def test_an_empty_listing_and_an_error_prove_nothing(env, monkeypatch):

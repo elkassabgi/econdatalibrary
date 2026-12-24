@@ -132,15 +132,56 @@ def test_one_mark_that_does_not_hold_stops_the_step(env, name, fault):
     assert env.run("--pause", "--apply") == 2 and env.here() == {*TEMPS, *KEPT}
 
 
-def test_a_mark_that_goes_during_the_step_stops_the_rest(env, monkeypatch):
-    logs, real = sb3(env), M.move
+def after_the_first(monkeypatch, act):
+    real, n = M.move, []
 
     def move(*a):
         r = real(*a)
-        os.remove(logs / "gus_dbw.PAUSED")
+        n.append(1)
+        if len(n) == 1:
+            act()
         return r
     monkeypatch.setattr(M, "move", move)
-    assert env.run("--pause", "--apply") == 1 and len(env.here()) == len(TEMPS) + len(KEPT) - 1
+
+
+@pytest.mark.parametrize("pause", [True, False])
+@pytest.mark.parametrize("fault", ["mark", "local_heavy.lock", "statcan_writer.lock"])
+def test_a_hold_that_goes_during_the_step_stops_the_rest(env, monkeypatch, pause, fault):
+    logs = sb3(env) if pause else env.t / "logs"
+    mark = logs / ("gus_dbw.PAUSED" if pause else "STOP_DISPATCH")
+    after_the_first(monkeypatch, lambda: os.remove(mark) if fault == "mark" else (logs / fault).write_text(""))
+    assert env.run(*(["--pause"] if pause else []), "--apply") == 1
+    assert len(env.here()) == len(TEMPS) + len(KEPT) - 1
+
+
+def test_a_temporary_file_that_is_written_again_during_the_step_stays(env, monkeypatch, capsys):
+    last = sorted(TEMPS)[-1]
+    after_the_first(monkeypatch, lambda: env.put(last, b"new", NS))
+    assert env.run("--apply") == 1 and env.here() == {last, *KEPT} and "a program still writes" in capsys.readouterr().out
+    assert not os.path.exists(os.path.join(env.out, *last.split("/")))
+
+
+def test_a_program_that_runs_at_the_end_is_said(env, monkeypatch, capsys):
+    after_the_first(monkeypatch, lambda: monkeypatch.setattr(T, "command_lines", lambda: [(5, "python jobs/ingest_cbs_nl.py")]))
+    assert env.run("--apply") == 1 and "AFTER THE STEP" in capsys.readouterr().out
+
+
+def test_a_program_that_starts_before_the_next_store_keeps_that_store(env, monkeypatch):
+    after_the_first(monkeypatch, lambda: monkeypatch.setattr(T, "command_lines", lambda: [(5, "python jobs/statcan_lane.py")]))
+    assert env.run("--apply") == 1
+    assert {k for k in env.here() if k in TEMPS} == {k for k in TEMPS if "/statcan/" in k}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are a thing of Windows")
+def test_a_true_junction_is_seen_without_os_path_isjunction(env, monkeypatch):
+    """Python 3.11, which CI has, does not know os.path.isjunction."""
+    import _winapi
+    monkeypatch.delattr(M.os.path, "isjunction", raising=False)
+    os.makedirs(env.t / "elsewhere")
+    assert env.run() == 0
+    _winapi.CreateJunction(str(env.t / "elsewhere"), env.p("clean_full/istat/j"))
+    assert M.is_link(env.p("clean_full/istat/j")) and not M.is_link(env.p("clean_full/istat")) and env.run() == 2
+    os.rmdir(env.p("clean_full/istat/j"))
 
 
 @pytest.mark.parametrize("lock", ["local_heavy.lock", "statcan_writer.lock"])

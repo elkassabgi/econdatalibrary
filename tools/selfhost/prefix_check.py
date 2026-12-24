@@ -12,6 +12,12 @@ TABLE (--table, TSV): prefix, decision, how, signed_by.
     decision   copied    it is copied to the own store and compared: `how` names the tool or the step that proves it
                left-out  it is not copied: `how` says why, and where the bytes stay
                empty     nothing may be there in the hold: `how` says what a name there means and how it goes away
+
+CARRIED (--carried, TSV: key, source, case, md5, copy, signed_by): the only names that may be below a row that says `empty`.
+Each one is signed by its exact key; `case` says why no turn can clear it: after-s0 or paused-source. R2's ETag and the
+md5 of the file `copy` must both be equal to `md5`. A row without its object, or an object without its row, is a FAIL.
+Use it only when a test has shown that the first turn after the switch books a copied note.
+
 FAIL (rc 1): a folder or an object at the top that the table does not name; a row that nobody signed; a name below a
 row that says `empty`; an empty listing.
 A row that R2 does not have (yet) is printed; it is no failure.
@@ -32,6 +38,8 @@ import levelkit as K  # noqa: E402
 
 COLS = ("prefix", "decision", "how", "signed_by")
 DECISIONS = ("copied", "left-out", "empty")
+CARRIED = ("key", "source", "case", "md5", "copy", "signed_by")
+CASES = ("after-s0", "paused-source")
 DEEP = ("_aqueduct/",)                                   # each name directly below it needs a row too
 BIG = ("series/",)                                       # millions of objects: import_from_r2.py counts them
 
@@ -52,11 +60,32 @@ def load_table(path: str) -> dict:
     return out
 
 
+def load_carried(path: str | None) -> dict:
+    out = {}
+    for i, r in enumerate(K.read_tsv(path, CARRIED) if path else (), 2):
+        if not all(r[c].strip() for c in CARRIED) or r["case"] not in CASES or r["key"].endswith("/") or r["key"] in out:
+            raise K.Refused(f"--carried row {i} is not whole, not signed, has no known case, or is there two times")
+        out[r["key"]] = r
+    return out
+
+
+def not_carried(objects: list, carried: dict) -> list:
+    """What is wrong below the rows that say `empty`: each object without a true signed copy, each row without its object."""
+    bad = []
+    for o in objects:
+        r = carried.get(o["Key"])
+        try:
+            if r is None or o["ETag"].strip('"') != r["md5"] or K.md5_file(r["copy"]) != r["md5"]:
+                bad.append(o["Key"])
+        except OSError:
+            bad.append(o["Key"])
+    return sorted({*bad, *(set(carried) - {o["Key"] for o in objects})})
+
+
 def judge(objects: list, folders: list, table: dict) -> dict:
     top = sorted({*folders, *(o["Key"] for o in objects)})
     return {"top": top, "unknown": [p for p in top if p not in table],
             "unsigned": [p for p in top if p in table and not table[p]["signed_by"].strip()],
-            "not_empty": [p for p in top if p in table and table[p]["decision"] == "empty"],
             "not_on_r2": sorted(set(table) - set(top))}
 
 
@@ -70,19 +99,21 @@ def problems(path: str, after) -> list:
         return [f"the receipt of the prefixes cannot be read ({type(e).__name__})"]
     if when < after:
         return ["the receipt of the prefixes is older than --after"]
-    return [] if good and not bad else [f"prefixes on R2 that no signed row names, or that must be empty: {', '.join(bad) or 'see the receipt'}"]
+    return [] if good and not bad else ["prefixes on R2 that no signed row names, or that must be empty: "
+                                        + (", ".join(bad) or "see the receipt")]
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="is each top folder of R2 named in the signed table?")
     ap.add_argument("--table", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--carried", help="the signed names that may be below a row that says `empty`")
     ap.add_argument("--count", action="store_true")
     a = ap.parse_args(argv)
     try:
         K.below_normal()
         K.out_dir(os.path.dirname(os.path.abspath(a.out)))
-        table, start = load_table(a.table), K.utcnow()
+        table, carried, start = load_table(a.table), load_carried(a.carried), K.utcnow()
         s3 = K.open_client(("ListObjectsV2",))
         objects, folders = K.list_prefix(s3, "", delimiter="/")
         for d in DEEP:
@@ -90,6 +121,10 @@ def main(argv=None) -> int:
                 more, subs = K.list_prefix(s3, d, delimiter="/")
                 objects, folders = objects + more, folders + subs
         res = judge(objects, folders, table)
+        notes = [o for p in res["top"] if table.get(p, {}).get("decision") == "empty"
+                 for o in (K.list_prefix(s3, p)[0] if p.endswith("/") else [x for x in objects if x["Key"] == p])]
+        res["not_empty"] = not_carried(notes, carried)
+        res["carried"] = {k: r for k, r in carried.items() if k not in res["not_empty"]}
         sizes = {}
         for p in res["top"] if a.count else ():
             if p.endswith("/") and p not in BIG:
@@ -102,7 +137,8 @@ def main(argv=None) -> int:
         print(f"FAIL: R2 could not be listed ({K.error_code(e)}): nothing is proven")
         return 1
     res["pass"] = bool(res["top"]) and not (res["unknown"] or res["unsigned"] or res["not_empty"])
-    K.write_json(a.out, {"utc": start, "table_sha256": K.sha256_file(a.table), "sizes": sizes, **res,
+    K.write_json(a.out, {"utc": start, "table_sha256": K.sha256_file(a.table),
+                         "carried_sha256": K.sha256_file(a.carried) if a.carried else None, "sizes": sizes, **res,
                          "table": {p: [r["decision"], r["how"], r["signed_by"]] for p, r in table.items()}})
     for word, why in (("unknown", "NOT IN THE TABLE"), ("unsigned", "NOT SIGNED"), ("not_empty", "MUST BE EMPTY"),
                       ("not_on_r2", "not on R2 now")):

@@ -13,10 +13,12 @@ WHAT IS TEMPORARY: a name that ENDS in a suffix of SUFFIXES. The suffixes come f
 tests/test_move_temps.py reads that code and fails when a program writes another one. `x.part3.parquet` is data.
 IT REFUSES, and moves nothing: after the CUTOVER flag; when --stopped does not name each program with its evidence; when
 the writers' hold does not stand (S4: logs/STOP_DISPATCH and logs/local_heavy.DONE; with --pause, for SB3,
-where these two are not made: the guard's .PAUSED mark of each of the four jobs, younger than PAUSE_MAX_MIN; the marks
-are looked at again before each file); when a program of a store runs or nobody can say so; when one temporary file was
+where these two are not made: the guard's .PAUSED mark of each of the four jobs, younger than PAUSE_MAX_MIN);
+when a program of a store runs or nobody can say so; when one temporary file was
 written at or after the stop (somebody still writes); a link in the place of a file or a folder.
-IT FAILS (rc 1) when a temporary file is in the stores after the step.
+BEFORE EACH FILE it looks again at the hold (the locks, and the two files or the four marks) and at the file's write time;
+before each store it looks again for its programs.
+IT FAILS (rc 1) when a temporary file is in the stores after the step, or when a program of a store runs at its end.
 
 rc 0 no temporary file is left (dry run: all can move); 1 one is left; 2 refused. The time is printed: it is a part of
 the measured length of the hold.
@@ -29,6 +31,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import stat
 import sys
 import time
 
@@ -40,11 +43,14 @@ import take_r2 as T  # noqa: E402
 SUFFIXES = {"statcan": (".tmp", ".part"), "istat": (".tmp",), "cbs_nl": (".tmp",), "gus_dbw": (".tmp",)}
 # RELAUNCH_GUARD.ps1: the names of its jobs, and the age at which it takes a mark away and starts the program again.
 PAUSED, PAUSE_MAX_MIN = ("statcan_lane", "istat_sliced", "cbs_nl", "gus_dbw"), 120
+JUNCTION = 0xA0000003                                    # IO_REPARSE_TAG_MOUNT_POINT
 COPY = ".copying"                                        # the name in --out until the copy is proven
 
 
 def is_link(path: str) -> bool:
-    return os.path.islink(path) or os.path.isjunction(path)
+    """A symbolic link, or a junction of Windows (os.path.isjunction came with Python 3.12, so its tag is read here)."""
+    s = os.lstat(path)
+    return stat.S_ISLNK(s.st_mode) or getattr(s, "st_reparse_tag", 0) == JUNCTION
 
 
 def find(data: str) -> list:
@@ -81,12 +87,21 @@ def pauses(data: str) -> list:
     return out
 
 
+def hold(data: str, pause: bool) -> list:
+    """Why the hold does not stand now."""
+    return S.holds(data, ()) + pauses(data) if pause else S.holds(data)
+
+
+def programs(data: str) -> list:
+    return [w for s in SUFFIXES if (w := T.writer(s, data))]
+
+
 def check_stopped(path: str, data: str, pause: bool = False) -> int:
     """The time of the stop in ns, when each program has its evidence, the hold stands and no program runs."""
     st = K.read_json(path)
     if set(st["programs"]) != set(SUFFIXES) or not all(isinstance(v, str) and v.strip() for v in st["programs"].values()):
         raise K.Refused("--stopped must say for each of the four programs how one knows that it stopped")
-    why = (S.holds(data, ()) + pauses(data) if pause else S.holds(data)) + [w for s in SUFFIXES if (w := T.writer(s, data))]
+    why = hold(data, pause) + programs(data)
     if why:
         raise K.Refused("; ".join(why))
     when = K.parse_utc(st["stopped_utc"]).timestamp()
@@ -100,9 +115,11 @@ def stat_of(path: str) -> tuple:
     return s.st_size, s.st_mtime_ns
 
 
-def move(src: str, dst: str, key: str, ledger: str) -> dict:
+def move(src: str, dst: str, key: str, ledger: str, stop: int) -> dict:
     """The proven copy first, then the file goes out of the store. It raises, and leaves the file, on any doubt."""
     was = stat_of(src)
+    if was[1] >= stop:
+        raise RuntimeError("STOP: the file was written after the stop: a program still writes")
     sha = K.sha256_file(src)
     rec = {"key": key, "bytes": was[0], "mtime_ns": was[1], "sha256": sha, "to": dst}
     K.append_line(ledger, {"utc": K.utcnow(), "event": "intent", **rec})
@@ -139,21 +156,28 @@ def run(a) -> int:
         if stat_of(p)[1] >= stop:
             raise K.Refused(f"STOP: {key} was written at or after the stop: a program still writes")
     lock = T.one_at_a_time(out)
-    moved, bad = [], {}
+    moved, bad, seen = [], {}, {}
     try:
-        for key, _st in todo if a.apply else ():
+        for key, st in todo if a.apply else ():
             try:
-                if a.pause and pauses(data):
-                    raise RuntimeError("a .PAUSED mark does not hold any more")
+                part = key.split("/")[0], st
+                if part not in seen:
+                    seen[part] = T.writer(st, data)
+                if seen[part]:
+                    raise RuntimeError(seen[part])
+                if why := hold(data, a.pause):
+                    raise RuntimeError("the hold does not stand any more: " + "; ".join(why))
                 moved.append(move(os.path.join(data, *key.split("/")), os.path.join(out, *key.split("/")), key,
-                                  os.path.join(out, "temps.jsonl")))
+                                  os.path.join(out, "temps.jsonl"), stop))
             except Exception as e:                                        # noqa: BLE001 - counted, the next file goes on
                 bad[key] = f"{type(e).__name__}: {e}" if type(e) is RuntimeError else type(e).__name__
         left = [k for k, _s in find(data)] if a.apply else []
+        late = programs(data) if a.apply else []
         secs = round(time.monotonic() - t0, 1)
         mode = "apply" if a.apply else "plan"
         K.write_json(os.path.join(out, f"temps.{mode}.json"), {
-            "utc": K.utcnow(), "mode": mode, "hold": "pause" if a.pause else "switch", "found": [k for k, _s in todo], "moved": moved, "failed": bad, "left": left,
+            "utc": K.utcnow(), "mode": mode, "hold": "pause" if a.pause else "switch",
+            "found": [k for k, _s in todo], "moved": moved, "failed": bad, "left": left, "programs_after": late,
             "seconds": secs, "stopped_sha256": K.sha256_file(a.stopped)})
     finally:
         lock.close()
@@ -161,9 +185,11 @@ def run(a) -> int:
         print(f"  NOT MOVED  {k}: {why}")
     for k in left:
         print(f"  STILL THERE  {k}")
+    for why in late:
+        print(f"  AFTER THE STEP: {why}")
     print(f"{mode}: {len(todo)} temporary file(s) found, {len(moved)} moved ({sum(r['bytes'] for r in moved):,} bytes), "
           f"{len(left)} in the store after the step; {secs} s")
-    return 1 if bad or left else 0
+    return 1 if bad or left or late else 0
 
 
 def main(argv=None) -> int:
