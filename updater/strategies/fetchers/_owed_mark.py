@@ -22,6 +22,7 @@ FORMS (key `form`):
              pass settle the mark first ({}), or make the CSVs of the keys that it names by hand.
   `unread` (optional, any form): {part of the source, or key: {"since": first pass that could not pay it, "why": reason}}.
              For the reader; no debt is ever settled by it.
+  `since` (optional; bls after T0 only, updater/bls_waiting.py): {time: [keys that wait since then]}. For the reader too.
 Too much is handed over in doubt, never too little: a CSV derived again from the same store is identical.
 
 AN ABSENT MARK beside a store (the first pass of this code) is settled by evidence too. The code before it reported
@@ -63,6 +64,7 @@ class OwedMark:
     def __init__(self, out_dir: str, source: str, filename: str = "_owed_keys.json"):
         self.path, self.source, self.filename = os.path.join(out_dir, filename), source, filename
         self.unread: dict = {}                                   # written into every form that owes something
+        self.since: dict = {}                                    # {key: since when it waits}; bls after T0 only
 
     # ---- the file ------------------------------------------------------------------------------------------
     def load(self):
@@ -86,6 +88,7 @@ class OwedMark:
         ok = (isinstance(m, dict) and m.get("source") == self.source and m.get("form") in (MERGING, OWED, HANDED)
               and names(m.get("keys")) and names(m.get("rest", []))
               and isinstance(m.get("unread", {}), dict)
+              and isinstance(m.get("since", {}), dict) and all(isinstance(ks, list) for ks in m.get("since", {}).values())
               and all(isinstance(u, dict) for u in m.get("unread", {}).values())
               and (m["form"] != HANDED or (isinstance(m.get("token"), str) and m["token"])))
         if not ok:
@@ -106,6 +109,9 @@ class OwedMark:
             m["rest"] = named(rest)
         if m and self.unread:
             m["unread"] = self.unread
+        if m and self.since:
+            from ...bls_waiting import owed_marks                 # noqa: PLC0415
+            m["since"] = owed_marks(m, self.since)
         return self.restore(m)
 
     def restore(self, m: dict) -> bool:

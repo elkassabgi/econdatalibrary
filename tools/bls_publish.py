@@ -63,6 +63,8 @@ BASE = "https://download.bls.gov/pub/time.series"
 NEW_MAX, NEW_SHARE = 100, 0.02
 SHEET_ROWS = 1_048_000               # an Excel sheet with room for the citation lines: no NEW unit may be larger
 PUBLIC_ID = re.compile("[A-Za-z0-9_.:-]+")        # a link loses what follows a "#"; the same characters as withheld.ts
+HEADLINE = os.path.join(ROOT, "tools", "bls_headline.json")
+PART = 5_000                         # sync: the owed mark is written after so many CSVs, so a kill repeats no more than these
 SAMPLE = 20                          # titles that a person reads before a survey becomes public
 
 GEO_COLS = ("area_code", "state_code", "region_code", "country_code", "msa_code", "fips_code", "division_code",
@@ -337,6 +339,10 @@ def csv_key(native: str) -> str:
     return "series/" + urllib.parse.quote(f"{ids.SOURCE}:{native}", safe="") + ".csv"
 
 
+def unit_of_key(key: str) -> str:
+    return urllib.parse.unquote(key[len("series/"):-len(".csv")])[len(ids.SOURCE) + 1:]
+
+
 def write_csvs(con, units: set, put, end: float = float("inf")) -> int:
     """One sorted scan; put(key, bytes) once per wanted unit. Same bytes as core.derive_csv._series_csv_bytes. Stops with
     a TimeoutError at `end` (time.monotonic): CSVs without a row are harmless, a later run writes them again."""
@@ -414,13 +420,19 @@ def read_survey(con, sv, path, e) -> tuple:
     return before, facts, twice
 
 
-def make_csvs(con, sv, path, read: tuple, a, store=None, only: "set | None" = None, end: float = float("inf")) -> None:
+def make_csvs(con, sv, path, read: tuple, a, store=None, only: "set | None" = None, end: float = float("inf"),
+              made=None) -> None:
     """CSVs of the survey that read_survey left in r (all units, or `only`), then its units file. Refuses if the survey
-    file was replaced since it was read."""
+    file was replaced since it was read. made(unit) after each CSV that is in the store."""
     from core import derive_csv                                          # noqa: PLC0415
     before, facts, twice = read
     want = set(facts) if only is None else set(facts) & only
-    n = write_csvs(con, want, lambda k, b: derive_csv._put_with_backoff(store, k, b), end) if store is not None else 0
+
+    def put(k, b):
+        derive_csv._put_with_backoff(store, k, b)
+        if made:
+            made(unit_of_key(k))
+    n = write_csvs(con, want, put, end) if store is not None else 0
     if fingerprint(path) != before:
         raise RuntimeError(f"{sv}: the store file changed while its CSVs were made - run this survey again")
     if store is not None and n != len(want):
@@ -526,21 +538,8 @@ def owed_ids(store_dir: str) -> "set | None":
     """The public ids whose CSV the updater still owes (its mark beside the store); None = every one, also when it cannot
     be told. A hand-over counts as done only when the orchestrator has recorded the pass after its CSV step: the rule of
     OwedMark.debt(), read without writing."""
-    from updater.strategies.fetchers import _owed_mark as om              # noqa: PLC0415
-    mark = om.OwedMark(store_dir, ids.SOURCE)
-    m = mark.load()
-    if m is None:
-        return None
-    if not m:
-        return set()
-    keys, rest = m.get("keys"), m.get("rest", [])
-    if m["form"] == om.HANDED:
-        row = mark._unit_row()
-        if isinstance(row, tuple) and m["token"] in (row[2] or "") and not om._lost(row[2]):
-            keys = []
-    elif m["form"] == om.MERGING:
-        keys = None
-    return None if keys is None or rest is None else {*keys, *rest}
+    from updater import bls_waiting                                       # noqa: PLC0415
+    return bls_waiting.owed_now(store_dir)[0]
 
 
 def held_dates(a, head: dict, rows: list) -> set:
@@ -720,46 +719,207 @@ def unpublish(a, gone: set, have) -> None:
     write_json(state_path(a), state)
 
 
-def sync_survey(a, duckcon, sv: str, e: dict, path: str, end: float) -> int:
-    """One survey, 0, 1 or 3. The store is read and BLS is asked WITHOUT the catalogue lock; only the CSVs of the new
-    units and the rows are written under it."""
+def worst(codes) -> int:
+    """1 failed, 3 a person must act, 5 not finished and a later pass goes on, 0 all made: the first of these that is there."""
+    return next((c for c in (1, 3, 5) if c in codes), 0)
+
+
+class Debt:
+    """The public ids whose CSV sync owes, from the owed mark beside the store: {id: since when}. After T0 only
+    (updater/bls_waiting.py); before T0 the updater pays them, and this is empty. A rehearsal in a staging folder never changes
+    the mark of the real store."""
+
+    def __init__(self, a):
+        from updater import bls_waiting                                   # noqa: PLC0415
+        from updater.strategies.fetchers import _owed_mark as om          # noqa: PLC0415
+        self.a, self.bw, self.om = a, bls_waiting, om
+        self.on = bls_waiting.on() and not (a.staging and same_folder(a.store, os.path.join(ROOT, "data", "clean_full", "bls")))
+        self.waits: dict = {}
+        self.unread: dict = {}
+        self.load()
+
+    def load(self) -> None:
+        """The mark as it is now. Under the writer lock nobody else changes it."""
+        self.waits, self.unread = {}, {}
+        if not self.on:
+            return
+        names, m = self.bw.owed_now(self.a.store)
+        if names is not None and not names:
+            return
+        with contextlib.closing(open_catalogue(self.a, False)) as con:
+            public = {k[len("bls:"):] for k in existing(con)}
+        gone = set() if names is None else names - public
+        if gone:
+            print(f"{len(gone):,} owed id(s) are no longer in the catalogue, so they are not owed any more: "
+                  f"{', '.join(sorted(gone)[:20])}", flush=True)
+        self.waits = self.bw.times(public if names is None else names & public, m, utc())
+        self.unread = m.get("unread") or {}
+
+    def of(self, sv: str) -> set:
+        return {k for k in self.waits if ids.survey_of(k) == sv}
+
+    def save(self) -> None:
+        mark = self.om.OwedMark(self.a.store, ids.SOURCE)
+        mark.since = self.waits
+        mark.unread = {k: v for k, v in self.unread.items() if k in self.waits or len(k) == 2}      # an id or a survey
+        if not mark.save(self.om.OWED if self.waits else None, set(self.waits)):
+            raise RuntimeError("the owed mark could not be stored: these CSVs are made again at a later sync")
+
+    def take_queue(self) -> None:
+        """What a pass before T0 left in the queues of state.db goes to the mark; the queue is emptied only when the mark is on the
+        disk. A kill between the two leaves an id in both places: its CSV is made two times, with the same bytes."""
+        from updater import config                                        # noqa: PLC0415
+        from updater.state import StateStore                              # noqa: PLC0415
+        if not self.on or self.a.staging or not os.path.isfile(config.STATE_DB):
+            return
+        state = StateStore()
+        try:
+            wait = self.bw.queued(state.db)
+            if not wait:
+                return
+            self.load()
+            with contextlib.closing(open_catalogue(self.a, False)) as con:
+                public = {k[len("bls:"):] for k in existing(con)}
+            for k, t in wait.items():
+                if k in public:
+                    self.waits[k] = min(t or utc(), self.waits.get(k) or utc())
+            self.save()
+            left = [f"{ids.SOURCE}:{k}" for k in wait]
+            state.clear_csv_retries(left)
+            state.clear_csv_desktop_owed(left)
+            print(f"{len(wait):,} bls id(s) moved from the queues of the updater to the owed mark", flush=True)
+        finally:
+            state.close()
+
+
+class Paid:
+    """Takes ids off the mark when their CSVs are in the store, in parts of PART. The CSVs come from the file as it was read: a
+    file that changed since then pays nothing."""
+
+    def __init__(self, debt: Debt, path: str, before):
+        self.debt, self.path, self.before, self.ids = debt, path, before, []
+
+    def __call__(self, unit: str) -> None:
+        self.ids.append(unit)
+        if len(self.ids) >= PART:
+            self.flush()
+
+    def flush(self) -> None:
+        got = [u for u in self.ids if u in self.debt.waits]
+        self.ids = []
+        if not got:
+            return
+        if fingerprint(self.path) != self.before:
+            raise RuntimeError("the store file changed while its CSVs were made - they stay owed")
+        for u in got:
+            del self.debt.waits[u]
+            self.debt.unread.pop(u, None)
+        self.debt.save()
+
+
+def same_folder(x: str, y: str) -> bool:
+    return os.path.normcase(os.path.realpath(x)) == os.path.normcase(os.path.realpath(y))
+
+
+def headline(path: str = HEADLINE):
+    """True for a unit of tools/bls_headline.json: made first."""
+    with open(path, encoding="utf-8") as fh:
+        rule = re.compile("|".join(f"(?:{x})" for x in json.load(fh)["first"]))
+    return lambda unit: bool(rule.fullmatch(unit))
+
+
+def move_dates(a, facts: dict, units: set) -> None:
+    """The dates of ids that the updater served before this tool published their survey."""
+    with contextlib.closing(open_catalogue(a, True)) as con:
+        have = existing(con)
+        moved = [(facts[u][1], facts[u][2], f"bls:{u}") for u in sorted(units)
+                 if f"bls:{u}" in have and have[f"bls:{u}"] != (facts[u][1], facts[u][2])]
+        with con:
+            con.executemany("UPDATE series SET start_date=?, end_date=? WHERE series_id=?", moved)
+
+
+def sync_survey(a, duckcon, sv: str, e: dict, path: str, end: float, debt: "Debt | None" = None, public: bool = True,
+                first=lambda unit: False) -> int:
+    """One survey, a code of worst(). The store is read and BLS is asked WITHOUT the catalogue lock; the CSVs of the owed and
+    the new units, the mark and the rows are written under it. Three parts of one read: the owed headline series, the new
+    units with their rows, the other owed units. public=False: only the owed CSVs of a survey that this tool has not published."""
+    debt = debt or Debt(a)
     read = read_survey(duckcon, sv, path, e)
+    facts, codes = read[1], []
     with contextlib.closing(open_catalogue(a, False)) as con:
         have = existing(con)
-    bad = broken(read[2], have)
-    new = {u for u in without_held(sv, read[1]) if f"bls:{u}" not in have}
+    bad = broken(read[2], have) if public else sorted(debt.of(sv) & read[2])
+    if bad and not public:
+        print(f"{sv}: owed and not servable, two values on one date: {bad[:3]}", flush=True)
+    new = {u for u in without_held(sv, facts) if f"bls:{u}" not in have} if public else set()
+    rows_too = public
     if len(new) > new_limit(have, sv):
-        print(f"{sv}: STOPPED, {len(new):,} new ids, more than {new_limit(have, sv):,}: nothing written. If they are "
+        print(f"{sv}: STOPPED, {len(new):,} new ids, more than {new_limit(have, sv):,}: no row written. If they are "
               f"right: derive, then catalogue with a title check", flush=True)
-        return 3
+        codes, new, rows_too = [3], set(), False
     if not a.apply:
-        print(f"{sv}: {len(new):,} new unit(s) (dry run)", flush=True)
-        return 1 if bad else 0
+        print(f"{sv}: {len(new):,} new unit(s), {len(debt.of(sv)):,} owed CSV(s) (dry run)", flush=True)
+        return worst([*codes, 1 if bad else 0])
     if {u for u in new if not u.startswith(ids.TABLE)} - set(load_series(a.meta, sv)[0]):
         download_meta(sv, a.meta)
+    late, done, nameless = False, None, []
     with catalog_path.write_session():
         store = open_store(a)
-        make_csvs(duckcon, sv, path, read, a, store, only=new, end=end)
-        with contextlib.closing(open_catalogue(a, True)) as con:
-            rows, bare, head = catalogue_survey(a, con, store, sv, e, path)
-            done = apply_rows(con, rows, a.out, held_dates(a, head, rows))
-    print(f"{sv}: {APPLIED % done}", flush=True)
-    save_state(a, sv, e, again=bool(bad) or done[2] > 0)
-    nameless = [u for u in bare if u in new]
+        debt.load()                                       # nobody writes the mark or the store file from here on
+        if fingerprint(path) != read[0]:
+            raise RuntimeError(f"{sv}: the store file changed after it was read")
+        owed = debt.of(sv) & set(facts)
+        head = {u for u in owed if first(u)}
+        paid = Paid(debt, path, read[0])
+
+        def part(units) -> bool:
+            """False when the time ended first."""
+            try:
+                if units:
+                    make_csvs(duckcon, sv, path, read, a, store, only=units, end=end, made=paid)
+                return True
+            except TimeoutError:
+                return False
+            finally:
+                paid.flush()
+        if not part(head) or not part(new - head):
+            late, rows_too = True, False
+        elif not part(owed - head - new):
+            late = True
+        for u in debt.of(sv) - set(facts) - set(read[2]):
+            debt.unread.setdefault(u, {"since": debt.waits[u], "why": "its survey holds no row of it"})
+        if debt.of(sv):
+            debt.save()
+        if rows_too:
+            write_units(a.out, sv, read[0], facts, read[2], None)
+            with contextlib.closing(open_catalogue(a, True)) as con:
+                rows, bare, top = catalogue_survey(a, con, store, sv, e, path)
+                done = apply_rows(con, rows, a.out, held_dates(a, top, rows))
+                nameless = [u for u in bare if u in new]
+        elif owed:
+            move_dates(a, facts, owed - debt.of(sv))
+    waits = debt.of(sv) - debt.unread.keys()
+    if owed:
+        print(f"{sv}: {len(owed - waits):,} owed CSV(s) made, {len(waits):,} still owed" +
+              (f", the oldest at least since {min(debt.waits[u] for u in waits)}" if waits else ""), flush=True)
+    if done:
+        print(f"{sv}: {APPLIED % done}", flush=True)
+        save_state(a, sv, e, again=bool(bad) or done[2] > 0 or bool(waits))
     if nameless:                          # a row keeps its title for ever, so a person must see it in this pass
         p = os.path.join(a.out, f"untitled_{sv}_{utc()}.tsv")
         with open(p, "w", encoding="utf-8", newline="") as fh:
             fh.writelines(f"bls:{u}\n" for u in nameless)
         print(f"{sv}: {len(nameless):,} new series have only their id as a title, because BLS does not describe them yet, "
               f"and keep it until a person gives them one: {p}", flush=True)
-    return 1 if bad else 3 if nameless else 0
+    return worst([*codes, 1 if bad else 0, 3 if nameless else 0, 5 if late else 0])
 
 
 def cmd_sync(a) -> int:
-    """Only public surveys whose file changed since the last sync are read, so a pass without news costs one stat per
-    file. After --minutes no new survey starts and no more CSV is written: the rest comes at a later sync. The survey
-    whose last try is the oldest goes first, then the smallest file: one that never gets ready in time, or hangs until
-    the runner kills it, must not keep the others back at each pass."""
+    """After each desktop pass: the CSVs that the updater left on the owed mark (after T0), and the new ids of the public
+    surveys. Only surveys that owe a CSV, and public surveys whose file changed since the last sync, are read, each ONE time.
+    After --minutes no new survey starts and no more CSV is written: the rest stays owed and is counted. Surveys that owe a headline
+    series go first, then the one whose last try is the oldest, then the smallest file: one that never gets ready in time, or
+    hangs until the runner kills it, must not keep the others back at each pass."""
     end, state = time.monotonic() + 60 * a.minutes, load_state(a)
     todo, undecided = decided(a)
     files, codes, late, unpublished = store_files(a.store), [], [], []
@@ -767,22 +927,29 @@ def cmd_sync(a) -> int:
     if os.path.isfile(tries_path):
         with open(tries_path, encoding="utf-8") as fh:
             tries = json.load(fh)
-    for sv, e in sorted(todo.items(), key=lambda x: (tries.get(x[0], 0), os.path.getsize(files[x[0]]))):
+    debt, first = Debt(a), headline()
+    if a.apply and debt.on:
+        with catalog_path.write_session():
+            debt.take_queue()
+    owes = {sv: debt.of(sv) - debt.unread.keys() for sv in files if not a.only or sv in a.only}
+    hot = {sv for sv, us in owes.items() if any(first(u) for u in us)}
+    for sv in sorted(owes, key=lambda x: (x not in hot, tries.get(x, 0), os.path.getsize(files[x]))):
+        e = todo.get(sv)
         try:
-            if not is_public(state, sv, e):
+            public = e is not None and is_public(state, sv, e)
+            if e is not None and not public:
                 unpublished.append(sv)
-                continue
-            if state[sv] == [fingerprint(files[sv]), rule_of(e)]:
+            if not owes[sv] and (not public or state[sv] == [fingerprint(files[sv]), rule_of(e)]):
                 continue
             if time.monotonic() > end:
                 late.append(sv)
                 continue
-            print(f"sync: {sv} changed", flush=True)
+            print(f"sync: {sv}, {len(owes[sv]):,} owed CSV(s)" if owes[sv] else f"sync: {sv} changed", flush=True)
             if a.apply:
                 tries[sv] = time.time_ns()                   # written before the read: a kill must not lose it
                 write_json(tries_path, tries)
             duckcon = duckcon or duck(os.path.join(a.out, "duck"))
-            codes.append(sync_survey(a, duckcon, sv, e, files[sv], end))
+            codes.append(sync_survey(a, duckcon, sv, e if public else {"grain": "series"}, files[sv], end, debt, public, first))
         except Exception as ex:                                          # noqa: BLE001 - one survey, not the pass
             codes.append(1)
             print(f"{sv}: FAILED, tried again at a later sync: {type(ex).__name__}: {ex}", flush=True)
@@ -791,9 +958,9 @@ def cmd_sync(a) -> int:
         codes.append(3)
     if late:
         print(f"NOT READ, the {a.minutes:g} minutes are over: {', '.join(late)} - read at a later sync", flush=True)
-        codes.append(1)
+        codes.append(5)
     codes.append(tell_undecided(a, undecided))
-    return 1 if 1 in codes else max(codes)
+    return worst(codes)
 
 
 # ---- remove: the way back -----------------------------------------------------------------------------------------

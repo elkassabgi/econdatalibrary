@@ -1,0 +1,16 @@
+{
+ "_about": [
+  "The bls series whose CSVs are made first after a release (tools/bls_publish.py sync), when the time is not enough for all. A person edits this file.",
+  "Each entry is a regular expression that must match a whole BLS series id. It decides only the order: every changed CSV is made, and what is not made yet is counted in health and in the daily mail."
+ ],
+ "first": [
+  "C[UW][US]R0000SA0(L1E)?",
+  "LNS1[0-9]{7}",
+  "CE[SU](00|05)00000001",
+  "SM[SU][0-9]{2}000000[05]00000001",
+  "LA[SU]ST[0-9]{2}0{11}03",
+  "WPU(00000000|FD4)",
+  "WPSFD4",
+  "JTS000000000000000(JO|HI|TS|QU)[LR]"
+ ]
+}

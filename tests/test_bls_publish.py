@@ -554,7 +554,7 @@ def test_bls_is_asked_without_the_lock_and_everything_is_written_under_it(w, mon
 def test_the_time_limit(w, capsys):
     w.publish()
     write_store(w.store, "cu", CU + [("CUUR0000SA1", "2024-01-01", 7.0, "M01")])
-    assert w.run("sync", "--minutes", "-1") == 1 and "NOT READ" in capsys.readouterr().out
+    assert w.run("sync", "--minutes", "-1") == 5 and "NOT READ" in capsys.readouterr().out
     con = bp.duck(str(w.tmp / "duck"))
     bp.read_survey(con, "cu", str(w.store / "cu.parquet"), {"grain": "series"})
     with pytest.raises(TimeoutError):

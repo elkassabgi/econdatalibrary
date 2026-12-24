@@ -1412,7 +1412,13 @@ def _served_by_lane(source_id: str) -> bool:
     leave it alone: they were a second writer on the same objects (statcan lane design review,
     finding 3). Cached like _csv_grain. On an unreadable registry this answers False - and the
     lane's reporter returns changed_keys {} and queues no retries, so the phase has nothing to do
-    for it either way."""
+    for it either way.
+
+    bls after T0: tools/bls_publish.py sync is its one payer (updater/bls_waiting.py), so both leave it alone too. Its ids
+    that a pass before T0 queued are moved to the owed mark by the first sync."""
+    if source_id == "bls":
+        from . import bls_waiting                                                   # noqa: PLC0415
+        return bls_waiting.on()
     cache = _served_by_lane.__dict__.setdefault("_cache", {})
     if not cache:
         try:
