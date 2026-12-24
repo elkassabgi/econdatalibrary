@@ -110,7 +110,12 @@ export const SOURCE_NOTICES: Record<string, SourceNotice | SourceNotice[]> = {
       },
       "series": 1
     }
-  ]
+  ],
+  "cbs_nl": {
+    "title": "Data warning: some tables of this source hold months, quarters and years in one series.",
+    "text": "In such a table our file gives the figures of a month, a quarter, a half-year and a year the same name in the column series_id. So one series can have two values for one date, for example January and the first quarter. In at least one table (83817NED) both half-years stand on 1 July, and in another (84954NED) several weeks stand on one date. This stays so until we have read a table again from the publisher. In the new file each frequency has its own series_id: one frequency, mostly the finest one, keeps the old series_id, and each other one has a mark in it, for example :period_type=JJ for years, :period_type=KW for quarters and :period_type=HJ for half-years. The id and the download address of a table do not change.",
+    "action": "If your code selects rows by series_id, look for the marks: without them it finds no yearly or quarterly rows in a new file, and gets no error. In a file without marks, do not use a series that has more than one value for a date, and look at the time between the dates before you use a series as monthly or quarterly."
+  }
 };
 
 /** The ids of each notice whose scope has a list: one id in a line, and its own words and its mark after a tab each. */
