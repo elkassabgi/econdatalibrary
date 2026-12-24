@@ -127,7 +127,10 @@ def test_index_gates_series_routes_before_metadata_and_auth_in_both_modes():
     assert meta.index("isWithheld(") < meta.index("handleMetadata("), "metadata is described before the gate"
     csv = _between(route, 'if (tail.endsWith(".csv")) {', "return json(\n")
     assert csv.index("isWithheld(") < csv.index("requireDownloadAuth("), "the csv gate must run BEFORE auth"
-    assert csv.index("isWithheld(") < csv.index("if (local) return await handleSeriesCsv("), "the origin too"
+    # the answer can be wrapped, for example by withDataWarning(...): what counts is that the gate comes first
+    local = re.search(r"if \(local\) return (?:\w+\()?await handleSeriesCsv\(", csv)
+    assert local, "the origin route is not where this test looks"
+    assert csv.index("isWithheld(") < local.start(), "the origin too"
     fwd = idx[idx.index("async function forwardRoute("):]
     fwd = fwd[: fwd.index("\n}")]
     assert "isWithheld(await originWithheld(" in fwd, "the forwarding edge must read the ORIGIN's list"
