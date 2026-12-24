@@ -276,6 +276,222 @@ def test_an_unreadable_queue_is_said_not_shown_empty(tmp_path, monkeypatch, caps
     assert "could not be read" in sent["html"]
 
 
+# ---- a crash of the drain is said at once ------------------------------------------------------------
+
+def _fail(*_a, **_k):
+    raise RuntimeError("planted;\nin the drain")
+
+
+def _derive(monkeypatch, cleared=True, stop=None):
+    """The derive and its booking: all ids tried, or stopped by the budget after `stop` ids, which failed."""
+    def book(_unit, _blob, store, ids, _budget):
+        if stop is not None:
+            return [], set(ids), True, list(ids)[:stop]
+        store.clear_csv_retries(ids if cleared else [])
+        return (list(ids), set(), False, list(ids)) if cleared else ([], set(ids), False, list(ids))
+    monkeypatch.setattr(orchestrate, "_drain_derive_and_book", book)
+
+
+def _crashed(st, source=SRC):
+    orchestrate._note_drain_crash(st, source, RuntimeError("planted;\nin the drain"))
+
+
+def _drain_of(st, **kw):
+    return orchestrate._drain_csv_retry_queue(_U(SRC), object(), st, **kw)
+
+
+@pytest.mark.parametrize("status, err", [("ok", None), ("partial", DEFERRAL)])
+def test_a_crash_today_holds_attention_at_once_and_does_not_gate(monkeypatch, status, err):
+    st = StateStore(path=":memory:")
+    now = dt.datetime.now(dt.timezone.utc)
+    _healthy(st, now, status, err)
+    _queue(st, 3, _iso(now - dt.timedelta(days=30)))
+    for backlog in (True, False):
+        if not backlog:
+            st.clear_csv_drain_crash(SRC)
+            _queue(st, 3, _iso(now))
+            assert _row(st)["health"] in ("OK", "ROTATING") and _row(st)["csv_drain_crash"] is None
+        _crashed(st)
+        row = _row(st)
+        assert row["health"] == "ATTENTION" and row["csv_drain_crash_hold"] is True
+        assert row["attention"][0].startswith("CSV RETRY DRAIN: last crash 20")
+        assert row["attention"][0].endswith("UTC, RuntimeError: planted; in the drain; since then 0 drains ended "
+                                            "without a crash, 3 ids still wait")
+        assert row["rotating_before_backlog"] is False, "never in the calm list of the mail"
+        monkeypatch.setattr(health, "_judged_here", lambda r: True)
+        assert not [f for f in health.gate_failures(health.assess(store=st)) if f.endswith(f" {SRC}")]
+
+
+def test_a_crash_beside_another_hold_is_the_second_reason_and_still_gates(monkeypatch):
+    st = StateStore(path=":memory:")
+    _healthy(st, dt.datetime.now(dt.timezone.utc))
+    st.note_full_rederive_owed(SRC, vintage="v", note="n")
+    first = _row(st)["attention"][0]
+    _crashed(st)
+    row = _row(st)
+    assert row["attention"][0] == first and row["attention"][1].startswith("CSV RETRY DRAIN: last crash")
+    assert row["csv_drain_crash_hold"] is False
+    monkeypatch.setattr(health, "_judged_here", lambda r: True)
+    assert [f for f in health.gate_failures(health.assess(store=st)) if f.endswith(f" {SRC}")]
+
+
+def test_crashes_on_two_days_are_one_line_with_both_days():
+    st = StateStore(path=":memory:")
+    _healthy(st, dt.datetime.now(dt.timezone.utc))
+    _crashed(st)
+    st.db.execute("UPDATE csv_drain_crash SET first_utc=?, last_utc=?", ("2026-01-01T05:00:00+00:00",) * 2)
+    orchestrate._note_drain_crash(st, SRC, OSError("another"))
+    [row] = st.csv_drain_crashes()
+    assert row["crashes"] == 2 and row["reason"] == "OSError: another"
+    text = health.csv_drain_crash_text(row, {})
+    assert text.endswith("; since then 0 drains ended without a crash, no id waits")
+    assert f"last crash {row['last_utc'][:16]} UTC, OSError: another (2 crashes, the first 2026-01-01T05:00);" in text
+    assert row["last_utc"] > "2026-01-02" and _row(st)["attention"][0] == text
+
+
+@pytest.mark.parametrize("how", ["empty queue", "cleared", "tried and failed", "chunks"])
+def test_a_drain_that_ran_to_its_end_takes_the_crash_away(monkeypatch, how):
+    st = StateStore(path=":memory:")
+    _healthy(st, dt.datetime.now(dt.timezone.utc))
+    _crashed(st)
+    kw = {}
+    if how != "empty queue":
+        _queue(st, 3, _iso(dt.datetime.now(dt.timezone.utc)))
+        _derive(monkeypatch, cleared=how != "tried and failed")
+    if how == "chunks":
+        kw = dict(deadline_ts=orchestrate.time.time() + 600, id_gate=lambda ids: (list(ids), {}))
+    _drain_of(st, **kw)
+    assert st.csv_drain_crashes() == [] and _row(st)["health"] == "OK"
+
+
+@pytest.mark.parametrize("how", ["stopped", "stopped in chunks", "held back", "held back in chunks", "no time", "cap",
+                                 "lock"])
+def test_a_drain_that_did_not_run_to_its_end_keeps_the_crash(monkeypatch, how):
+    st = StateStore(path=":memory:")
+    _crashed(st)
+    _queue(st, 3, _iso(dt.datetime.now(dt.timezone.utc)))
+    _derive(monkeypatch, stop=0 if how.startswith("stopped") else None)
+    soon = orchestrate.time.time() + 600
+    some = lambda ids: (list(ids)[1:], {list(ids)[0]: "the mirror is behind"})           # noqa: E731
+    kw = {"stopped": {}, "stopped in chunks": dict(deadline_ts=soon, id_gate=lambda ids: (list(ids), {})),
+          "held back": dict(id_gate=some), "held back in chunks": dict(deadline_ts=soon, id_gate=some),
+          "no time": dict(deadline_ts=soon - 1200), "cap": dict(cap=0), "lock": {}}[how]
+    if how == "lock":
+        from updater import writer_lock
+        monkeypatch.setitem(orchestrate._REGION_LOCKS, SRC, "planted")
+        monkeypatch.setattr(writer_lock, "owner", lambda name: {"pid": -1, "what": "a rebuild"})
+    orchestrate._DRAIN_COUNTED.clear()
+    _drain_of(st, **kw)
+    [row] = st.csv_drain_crashes()
+    assert row["quiet"] == (1 if how.startswith("held") else 0), "it counts only when it tried ids"
+
+
+@pytest.mark.parametrize("chunks", [False, True])
+def test_after_three_later_drains_that_tried_ids_the_crash_is_gone(monkeypatch, chunks):
+    """A queue longer than its drain time: no drain gets to its end."""
+    st = StateStore(path=":memory:")
+    _healthy(st, dt.datetime.now(dt.timezone.utc))
+    _queue(st, 3, _iso(dt.datetime.now(dt.timezone.utc)))
+    kw = dict(deadline_ts=orchestrate.time.time() + 600, id_gate=lambda ids: (list(ids), {})) if chunks else {}
+
+    def one_pass(tried=1):
+        orchestrate._DRAIN_COUNTED.clear()                       # run_once does it
+        _derive(monkeypatch, stop=tried)
+        for _round in range(4):                                  # the units and the rounds of one pass
+            _drain_of(st, **kw)
+        return [r["quiet"] for r in st.csv_drain_crashes()]
+    _crashed(st)
+    assert [one_pass(), one_pass(), one_pass(tried=0)] == [[1], [2], [2]]
+    assert _row(st)["attention"][0].endswith("; since then 2 drains ended without a crash, 3 ids still wait")
+    _crashed(st)
+    assert [one_pass(), one_pass(), one_pass()] == [[1], [2], []], "a new crash starts the count again"
+    assert _row(st)["health"] == "OK"
+
+
+def test_a_crash_that_cannot_be_recorded_does_not_end_the_pass(capsys):
+    orchestrate._note_drain_crash(None, SRC, RuntimeError("planted"))
+    orchestrate._drain_ended(None, SRC)
+    orchestrate._DRAIN_COUNTED.clear()
+    orchestrate._drain_quiet(None, SRC)
+    assert "could NOT be recorded" in capsys.readouterr().out
+
+
+def test_a_crash_outside_any_one_source_has_its_own_row():
+    from updater.state import CSV_DRAIN_ALL
+    st = StateStore(path=":memory:")
+    _crashed(st, CSV_DRAIN_ALL)
+    _queue(st, 2, _iso(dt.datetime.now(dt.timezone.utc)))
+    _queue(st, 3, _iso(dt.datetime.now(dt.timezone.utc)), source=CLOUD)
+    rep = health.assess(store=st)
+    st.clear_csv_retries([r["series_id"] for r in st.csv_retries()])
+    [row] = [r for r in rep["sources"] if r["source"] == CSV_DRAIN_ALL]
+    assert row["health"] == "ATTENTION" and "UTC, RuntimeError; since then 0 drains" in row["attention"][0]
+    assert "5 ids still wait" in row["attention"][0], "the queues of all sources"
+    assert not [f for f in health.gate_failures(rep) if CSV_DRAIN_ALL in f]
+    orchestrate._drain_leftover_retries({}, object(), st)
+    assert st.csv_drain_crashes(), "nothing to drain in this pass: not an end"
+    orchestrate._drain_leftover_retries({SRC: [_U(SRC)]}, object(), st)
+    assert st.csv_drain_crashes() == [], "no source has queued ids"
+
+
+def test_a_queue_that_a_tool_emptied_takes_the_crash_away():
+    st = StateStore(path=":memory:")
+    for s in (SRC, CLOUD):
+        _crashed(st, s)
+    _queue(st, 1, _iso(dt.datetime.now(dt.timezone.utc)), source=CLOUD)
+    orchestrate._forget_crashes_of_empty_queues(st, {}, st.csv_retry_sources())
+    assert len(st.csv_drain_crashes()) == 2, "not a candidate: its drain could run in this pass"
+    orchestrate._forget_crashes_of_empty_queues(st, {SRC: [], CLOUD: []}, st.csv_retry_sources())
+    assert [r["source_id"] for r in st.csv_drain_crashes()] == [CLOUD], "that one still has a queued id"
+    orchestrate._forget_crashes_of_empty_queues(None, {}, {})
+
+
+def test_the_mail_does_not_repeat_a_withheld_id_of_the_drain_after_the_unit_loop():
+    from updater import send_digest as sd
+    from updater.state import CSV_DRAIN_ALL
+    st = StateStore(path=":memory:")
+    orchestrate._note_drain_crash(st, CSV_DRAIN_ALL, KeyError("zz_gated"))
+    [line] = sd.csv_drain_crash_lines(st.csv_drain_crashes(), {SRC}, {"zz_gated"}, {})
+    assert "UTC, KeyError; since" in line and "zz_gated" not in line
+    assert "zz_gated" not in str(st.csv_drain_crashes()) + str(health.assess(store=st)["sources"])
+
+
+def test_the_crash_lines_of_the_mail(monkeypatch):
+    from updater import send_digest as sd
+    from updater.state import CSV_DRAIN_ALL
+    rows = [{"source_id": s, "reason": "E: x", "first_utc": "2026-01-01T05:00:00", "last_utc": "2026-01-01T05:00:00",
+             "crashes": 1, "quiet": 1} for s in (CSV_DRAIN_ALL, SRC, "left_registry", "zz_gated")]
+    named = [l.split(": CSV")[0] for l in sd.csv_drain_crash_lines(rows, {SRC, "zz_gated"}, {"zz_gated"}, None)]
+    assert named == [CSV_DRAIN_ALL, SRC]
+    line = sd.csv_drain_crash_lines(rows, {SRC}, set(), {SRC: (7, None, 0), CLOUD: (9, None, 0)})[1]
+    assert "since then 1 drains ended without a crash, 7 ids still wait" in line
+    assert "the number of ids that wait is unknown" in sd.csv_drain_crash_lines(rows, {SRC}, set(), None)[1]
+    [line] = sd.csv_drain_crash_lines(rows, {SRC}, None, {})
+    assert "not named" in line and SRC not in line
+    assert sd.csv_drain_crash_lines([], {SRC}, None, {}) == []
+
+
+def test_both_bodies_of_the_mail_carry_the_crash_on_the_first_day(tmp_path, monkeypatch, capsys):
+    import html as H
+    st = StateStore(str(tmp_path / "crash.db"))
+    _crashed(st)
+    st.close()
+    from updater import send_digest as sd
+    monkeypatch.setattr(sd, "read_csv_drain_crashes",
+                        lambda _p, f=sd.read_csv_drain_crashes: f(str(tmp_path / "crash.db")))
+    monkeypatch.setattr(sd, "_gated_ids", lambda: set())
+    sent = _digest(tmp_path, monkeypatch, capsys, [(f"{SRC}:S0", SRC, _iso(dt.datetime.now(dt.timezone.utc)))])
+    for body in (sent["body"], H.unescape(sent["html"])):
+        assert f"{SRC}: CSV RETRY DRAIN: last crash " in body and "RuntimeError: planted; in the drain" in body
+        assert "since then 0 drains ended without a crash, 1 ids still wait" in body
+
+
+def test_unreadable_crash_records_are_said(tmp_path, monkeypatch, capsys):
+    sent = _digest(tmp_path, monkeypatch, capsys, [])            # a state file with no csv_drain_crash table
+    assert "the crash records could not be read (OperationalError)" in sent["body"]
+    assert "the crash records could not be read" in sent["html"]
+
+
 CLOUD = "cnb"                 # a real, live registry id with no run_location: the cloud gate judges it
 
 

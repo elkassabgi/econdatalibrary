@@ -149,6 +149,23 @@ def test_pip_makes_no_proof_from_a_file_that_is_not_the_stored_one(env, monkeypa
     assert csv_proof.started_of("imf_pip_direct") is None
 
 
+@pytest.mark.parametrize("mod,pre,source,key", _cases(), ids=lambda v: v if isinstance(v, str) and v.startswith("tools.") else "")
+def test_a_store_file_that_is_only_on_r2_refuses_the_run(env, monkeypatch, mod, pre, source, key):
+    asked = []
+
+    def refuse(names, bucket, root, permitted=(), concerns=None):
+        asked.append((list(names), os.path.basename(root), list(permitted)))
+        raise SystemExit(2)
+    monkeypatch.setattr(csv_proof, "refuse_missing", refuse)
+    _store_file(env, source, key)
+    store = Store()
+    monkeypatch.setattr(blob, "R2Blob", lambda *a, **k: store)
+    monkeypatch.setattr(sys, "argv", ["x", *pre, "--bucket", "econ-data", "--threads", "1", csv_proof.MISSING_OK, "k"])
+    with pytest.raises(SystemExit) as e:
+        importlib.import_module(mod).main()
+    assert e.value.code == 2 and store.put == {} and asked == [([source], "clean_full", ["k"])]
+
+
 def test_pip_refuses_when_a_store_file_is_only_on_r2(env, monkeypatch):
     asked, put = [], []
 

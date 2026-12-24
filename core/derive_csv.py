@@ -865,7 +865,8 @@ ONLY_ALL = "all"          # --only all: every catalogued id of the named sources
 
 SAFE_ONLY_PROCEDURE = (
     "copy each id's parquet from R2 into a NEW empty folder (clean_full/<src>/<file> -> <folder>/<src>/<file>; "
-    "md5 of the copy == R2's ETag), set ECONDL_DATA to that folder, then run the same --only derive again")
+    "md5 of the copy == R2's ETag; for a source that is read as one folder, every current parquet of it), set ECONDL_DATA "
+    "to that folder, then run the same --only derive again")
 
 # Set by main() for a gated --only run: called with the series id just before its CSV is PUT, and raises
 # _PutFailed when what the id reads changed since the check (see _OnlyProof.recheck). None otherwise.
@@ -1446,8 +1447,8 @@ def main() -> None:
         # prefix made every series read "unresolvable" (R1211) - refused here, before any work
         ap.error(f"--prefix must be {DEFAULT_PREFIX!r} for a real run (the CSV store's served key space)")
     if not a.only or a.only == ONLY_ALL:
-        # Whole sources. A list of ids is not refused for a file that perhaps none of them reads: the gate below
-        # compares each file that they do read. The daily pass does not come here (updater/derive.py has its own path).
+        # Whole sources; a list of ids has its own check below. The daily pass does not come here (updater/derive.py has
+        # its own path).
         from econdl import _resolve                                    # noqa: PLC0415
         csv_proof.refuse_missing({src for _sid, src in rows}, a.bucket,
                                  os.path.abspath(_resolve.default_data_root()), a.missing_here_ok)
@@ -1473,14 +1474,22 @@ def main() -> None:
         owed = {s for s in owed if zlib.crc32(s.encode()) % _n == _i}
         print(f"shard {_i}/{_n}: {len(rows):,} of {before:,} series", flush=True)
 
-    proof = None
+    proof = stock = None
     if a.only:
         rows, proof = _only_r2_gate(a, rows, store)
         if proof is not None:
             _BEFORE_PUT = proof.recheck
+            if a.only != ONLY_ALL and not proof.vouched:
+                # A list: only a file that one of its ids would read. Each file that they read here is compared above.
+                from econdl import _resolve                                  # noqa: PLC0415
+                have = {sid: {proof.recs[f][0] for f in files} for sid, files in proof.files_by_id.items()}
+                csv_proof.refuse_missing(
+                    {src for _sid, src in rows}, a.bucket, os.path.abspath(_resolve.default_data_root()),
+                    a.missing_here_ok, lambda key: any(csv_proof.read_by(sid, keys, key) for sid, keys in have.items()))
             whole = set(src_of.values()) - {src for sid, src in src_of.items() if sid not in owed}
             if whole and not proof.vouched:                  # only a whole source can make a proof
                 from econdl import _resolve                                  # noqa: PLC0415
+                stock = csv_proof.stock(whole, a.bucket, os.path.abspath(_resolve.default_data_root()))
                 proof.vouched = csv_proof.say_unseen(csv_proof.unseen(
                     proof.recs, a.bucket, os.path.abspath(_resolve.default_data_root()), whole))
 
@@ -1617,6 +1626,9 @@ def main() -> None:
     if ident:
         print(f"      {ident:,} upload(s) avoided - R2 already held those exact bytes "
               "(class-A operations that were not made)")
+    late = csv_proof.arrived(stock, a.bucket) if stock is not None else []
+    if late:
+        proof.vouched = True
     # THE COUNT, for each source: an id that did not resolve was dropped or printed, and the run ended with exit 0.
     by_src = {}
     for sid in owed:
@@ -1631,6 +1643,8 @@ def main() -> None:
     if put_failed:
         # an upload failure fails the run: the store did not take what was derived (R1211)
         raise SystemExit(f"{put_failed:,} derived CSV(s) could not be written to the store - re-run them")
+    if late:
+        raise SystemExit(f"NOT COMPLETE: {len(late):,} store file(s) came during the run (see above) - run it again")
     if short:
         raise SystemExit(f"NOT COMPLETE: some CSVs of {', '.join(short)} were not written")
 

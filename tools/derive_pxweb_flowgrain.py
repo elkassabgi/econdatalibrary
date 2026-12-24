@@ -24,6 +24,9 @@ import pyarrow.parquet as pq
 # uploaded NOTHING while printing "0 tables" and exiting 0. A derive that silently publishes
 # nothing is indistinguishable from one with nothing to do.
 MAIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, MAIN)
+from core import csv_proof  # noqa: E402
+
 DATA = os.path.join(MAIN, "data", "clean_full")
 if not os.path.isdir(DATA):                    # fail loudly rather than "derive" nothing
     raise SystemExit(f"parquet store not found at {DATA} — refusing to report empty scans")
@@ -133,6 +136,7 @@ def main():
     ap.add_argument("--source", action="append")
     ap.add_argument("--skip-existing", action="store_true")
     ap.add_argument("--threads", type=int, default=16)
+    csv_proof.add_missing_ok(ap)
     a = ap.parse_args()
     srcs = a.source or SOURCES
 
@@ -145,6 +149,7 @@ def main():
         # THE CSV STORE (plan step 1): R2 before T0, the self-hosted blob store after it - never local files
         from updater import blob as _blob                                  # noqa: PLC0415
         store = _blob.csv_store(a.bucket)
+        csv_proof.refuse_missing(srcs, a.bucket, DATA, a.missing_here_ok)
         if a.skip_existing:
             existing.update(store.list_keys("series/"))
             print(f"skip-existing: {len(existing):,} objects already in the store", flush=True)

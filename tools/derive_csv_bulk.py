@@ -672,9 +672,11 @@ def main() -> int:
                   f"if local is genuinely authoritative for this source "
                   f"(run_location: local).")
             return 2
-    # Also with --allow-stale-mirror: a file that is not here gives no rows, whoever owns the store.
+    # Also with --allow-stale-mirror: a file that is not here gives no rows, whoever owns the store. Only a source whose
+    # store is here (run_location: local) can have no file on R2 at all.
     _absent = [] if a.dry_run or not a.bucket else csv_proof.refuse_missing(
-        [os.path.basename(src_dir)], a.bucket, os.path.join(ROOT, "data", "clean_full"), a.missing_here_ok)
+        [os.path.basename(src_dir)], a.bucket, os.path.join(ROOT, "data", "clean_full"), a.missing_here_ok,
+        local=a.allow_stale_mirror and _ent.get("run_location") == "local")
     paths = sorted(os.path.join(dp, f)
                    for dp, _dn, fs in os.walk(src_dir) for f in fs
                    if f.endswith(".parquet") and not f.endswith("__series.parquet"))

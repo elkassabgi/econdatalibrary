@@ -428,11 +428,42 @@ def test_a_live_half_that_is_only_on_r2_refuses_a_whole_source(rig, capsys, how)
     assert "PERMITTED by" in capsys.readouterr().out
 
 
-def test_a_list_of_ids_is_not_refused_for_a_file_that_is_only_on_r2(rig):
-    """The remedies of the health report are lists, and perhaps no id of the list reads that file."""
-    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes()), LIVE_HALF: _single(b"NEW ROWS")}))
-    rig.run()
+@pytest.mark.parametrize("own_resolver,gone,refused", [
+    (True, LIVE_HALF, True), (True, "clean_full/zz/OTHER.parquet", False), (False, "clean_full/zz/OTHER.parquet", True)])
+def test_a_list_is_refused_only_when_an_id_reads_the_missing_file(rig, monkeypatch, capsys, own_resolver, gone, refused):
+    """The generic resolver reads the whole folder; a resolver of its own takes the file that the id names."""
+    from econdl import _resolve
+    if own_resolver:
+        monkeypatch.setitem(_resolve._RESOLVERS, "zz", lambda sid, root: None)
+    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes()), gone: _single(b"NEW ROWS")}))
+    if refused:
+        with pytest.raises(SystemExit) as e:
+            rig.run()
+        assert e.value.code == 2 and rig.store.put == {} and gone in capsys.readouterr().out
+        rig.run(csv_proof.MISSING_OK, gone)
+    else:
+        rig.run()
     assert list(rig.store.put) == ["series/zz%3Aa.csv"] and csv_proof.started_of("zz") is None
+
+
+@pytest.mark.parametrize("lands", [False, True])
+def test_a_store_file_that_lands_on_r2_during_the_run_makes_no_proof(rig, lands):
+    s3 = rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
+    rig.resolved["zz:c"] = str(rig.local)
+    rig.ids = "all"
+    write = rig.store.put_atomic
+
+    def put(key, data, plain=False):
+        write(key, data)
+        if lands:
+            s3.objects[LIVE_HALF] = _single(b"NEW ROWS")
+    rig.store.put_atomic = put
+    if lands:
+        with pytest.raises(SystemExit, match="NOT COMPLETE"):
+            rig.run()
+    else:
+        rig.run()
+    assert len(rig.store.put) == 3 and (csv_proof.started_of("zz") is None) is lands
 
 
 def test_after_t0_a_whole_source_is_not_compared_with_the_files_on_r2(rig, monkeypatch):
