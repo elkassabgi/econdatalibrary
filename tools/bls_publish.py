@@ -51,6 +51,7 @@ for _p in (ROOT, os.path.join(ROOT, "clients", "python")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 from core import catalog_path  # noqa: E402 - the one catalogue resolver
+from core.store_files import is_working_file  # noqa: E402 - never a loader's working file
 from core.titles import clean_title  # noqa: E402
 from econdl import _bls_ids as ids  # noqa: E402
 from tools.bls_count import duck, q  # noqa: E402
@@ -83,7 +84,7 @@ def fingerprint(path: str) -> list:
 
 def store_files(store_dir: str) -> dict:
     return {os.path.basename(p)[:-8]: p for p in sorted(glob.glob(os.path.join(store_dir, "*.parquet")))
-            if not os.path.basename(p).startswith("_")}
+            if not os.path.basename(p).startswith("_") and not is_working_file(p, store_dir)}
 
 
 def load_grain(path: str = GRAIN) -> dict:

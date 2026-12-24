@@ -135,6 +135,12 @@ def lines(body: bytes) -> list:
 
 
 # ---- the ids and the period rule ----------------------------------------------------------------------------------
+def test_a_working_file_beside_a_survey_is_no_survey(tmp_path):
+    for name in ("cu", "nw", "cu.part", "cu.part2", "cu.slice01", "cu_ckpt", "_staging_cu"):
+        (tmp_path / f"{name}.parquet").write_bytes(b"")
+    assert sorted(bp.store_files(str(tmp_path))) == ["cu", "nw"]
+
+
 def test_the_id_grammar():
     assert ids.parse_table("table:ca:CAU-0") == ("ca", "CAU-0", False)
     assert ids.parse_table("table:la:other:LAUST01") == ("la", "LAUST01", True)
