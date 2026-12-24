@@ -1889,6 +1889,7 @@ STATCAN_REGION_WRITERS = {
     "updater/strategies/fetchers/census.py": ("elsewhere", "census's store"),
     "updater/strategies/fetchers/istat.py": ("elsewhere", "istat's store"),
     "updater/strategies/fetchers/noaa.py": ("elsewhere", "noaa's store"),
+    "tools/accept_edition.py": ("elsewhere", "takes only the source bea (its argument has one choice) and writes one json in bea's folder"),
     "tools/delist_source_rows.py": ("elsewhere", "catalogue and D1 rows only; touches no stored object (its header)"),
     "tools/selfhost/reconcile_catalogue.py": ("elsewhere", "catalogue rows only, inside write_session() for the whole "
                                               "apply (S11, after T0: so not 'refuses'); else its --out files and a "
