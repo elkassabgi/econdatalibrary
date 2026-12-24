@@ -192,7 +192,9 @@ metadata pass (Task #5); fields absent until populated are omitted, never faked.
 in the response header `x-econdl-data-warning`. Absent for every other source (`api/worker/src/sourceNotices.ts`).
 A warning can be for some series of a source only. Then only these series carry it, in `metadata.json`, the catalogue row and the
 `.csv`, with `data_warning_scope: "series"` beside `data_warning` in the first two. A series with more than one warning has
-them in one text, the one for the whole source first. The entry in `/v1/sources` says it as `series_warnings: [{series, warning}]`
+them in one text, the one for the whole source first. Only the BEA series that hold numbers from more than one table or period
+(`beaMixed.ts`) say first what is known about the series; a part of that text that begins with `Note:` tells how to read the series and is
+no fault. `/v1/sources` does not count them. The entry in `/v1/sources` says it as `series_warnings: [{series, warning}]`
 (`series` = how many), the `econdl:provenance` of a bundle as `series_warnings: [{series, warning, series_ids}]` (for the ids of this
 bundle). A client that reads only `data_warning` of `/v1/sources` does not see a warning for a part of a source.
 

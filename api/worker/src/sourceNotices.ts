@@ -14,8 +14,11 @@
 // in data_warning. metadata.json has `data_note` and `data_mark`, a search row only the short `data_mark`, /v1/sources and a bundle
 // `series_notes`, a CSV the comment `Note:` and the response header `x-econdl-data-note`.
 //
+// The BEA series that hold numbers from more than one table have their warning from beaMixed.ts: the list is too long for the file.
+//
 // TO REMOVE A NOTICE when its repair is live: delete it in the JSON file and run the program.
 // ---------------------------------------------------------------------------
+import { beaMixedWarning } from "./beaMixed.ts";
 import { NOTICE_IDS, SOURCE_NOTICES } from "./sourceNoticesData.ts";
 
 export interface SourceNotice {
@@ -59,12 +62,16 @@ function inScope(n: SourceNotice, id: string): boolean {
   return (prefixes ?? []).some((p) => p.endsWith(":") && id.startsWith(p)) || (ids !== undefined && idsOf(ids).has(id));
 }
 
+/** What is known about this one series and does not stand in the file. */
+const ownWarning = (id: string): string | null => id.startsWith("bea:") ? beaMixedWarning(id) : null;
+
 /** The fields of an answer about ONE series: every notice that is for it, as one text; {} when there is none.
  *  `data_warning_scope` is there when the text is not (only) about the whole source. */
 export function seriesWarning(id: string): { data_warning?: string; data_warning_scope?: "series" } {
   const mine = noticesOf(id.split(":")[0]).filter((n) => !n.scope || inScope(n, id));
-  if (!mine.length) return {};
-  return { data_warning: mine.map(words).join(" "), ...(mine.some((n) => n.scope) ? { data_warning_scope: "series" as const } : {}) };
+  const own = ownWarning(id);
+  if (!mine.length && !own) return {};
+  return { data_warning: [...(own ? [own] : []), ...mine.map(words)].join(" "), ...(own || mine.some((n) => n.scope) ? { data_warning_scope: "series" as const } : {}) };
 }
 
 /** Which part of its table a series is: the full text and the short mark; {} when there is no note. */
@@ -95,6 +102,9 @@ export function bundleWarning(source: string, ids: string[]): { data_warning?: s
   const part = noticesOf(source).filter((n) => n.scope)
     .map((n) => ({ n, series_ids: ids.filter((id) => inScope(n, id)) })).filter((x) => x.series_ids.length)
     .map(({ n, series_ids }) => ({ series: series_ids.length, warning: words(n), series_ids }));
+  const own = new Map<string, string[]>();
+  for (const id of ids) { const w = ownWarning(id); if (w) own.set(w, [...(own.get(w) ?? []), id]); }
+  for (const [warning, series_ids] of own) part.push({ series: series_ids.length, warning, series_ids });
   const notes = notesOf(source).length ? ids.flatMap((id) => { const m = seriesNote(id).data_mark; return m ? [{ series_id: id, mark: m }] : []; }) : [];
   return { ...(data_warning ? { data_warning } : {}), ...(part.length ? { series_warnings: part } : {}), ...(notes.length ? { series_notes: notes } : {}) };
 }

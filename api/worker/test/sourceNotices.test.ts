@@ -7,8 +7,9 @@ import { register } from "node:module";
 import { test } from "node:test";
 
 register(new URL("./tsResolveHooks.mjs", import.meta.url));
+const { BEA_MIXED, beaMixed, beaMixedWarning, beaQuarters } = await import("../src/beaMixed.ts");
 const { SOURCE_NOTICES } = await import("../src/sourceNoticesData.ts");
-const { DATA_WARNING_HEADER, dataWarning, withDataWarning } = await import("../src/sourceNotices.ts");
+const { DATA_WARNING_HEADER, bundleWarning, dataWarning, seriesWarning, withDataWarning } = await import("../src/sourceNotices.ts");
 const { handleMetadata } = await import("../src/metadata.ts");
 const { handleCatalog } = await import("../src/catalog.ts");
 const { handleSources } = await import("../src/sources.ts");
@@ -18,6 +19,7 @@ const read = (p: string) => readFileSync(new URL(`../../../catalog/${p}`, import
 // A notice with a scope of ids is about some series, not about the source: seriesNotices.test.ts has those.
 const whole = (o: any) => Object.fromEntries(Object.entries(o).filter(([, e]) => ![e].flat().some((n: any) => n.scope)));
 const FILE: Record<string, any> = whole(JSON.parse(read("source_notices.json")));
+const MIXED = beaMixedWarning("bea:70:21227")!;
 
 test("the worker and the file hold the same notices; the download page holds none and takes them from the answers", () => {
   assert.deepEqual(whole(SOURCE_NOTICES), FILE);
@@ -49,7 +51,8 @@ const db = (id: string) => ({ prepare: () => {
 } });
 
 test("metadata.json and the search rows carry the warning for a source with a notice only", async () => {
-  for (const [id, want] of [...Object.keys(FILE).map((s) => [`${s}:X:1`, dataWarning(s)] as const), ["ecb:EXR", undefined] as const]) {
+  for (const [id, want] of [...Object.keys(FILE).map((s) => [`${s}:X:1`, dataWarning(s)] as const), ["bea:70:21227", MIXED + " " + dataWarning("bea")] as const,
+    ["bea:1100:00000", beaMixedWarning("bea:1100:00000") + " " + dataWarning("bea")] as const, ["ecb:EXR", undefined] as const]) {
     const src = id.split(":")[0];
     const env = { CATALOG: db(id), CATALOG_CLIMATE: db(id), SUPPORTED_SOURCES: [...Object.keys(FILE), "ecb"].join() } as never;
     const m = await (await handleMetadata(id, env)).json() as { data_warning?: string };
@@ -84,7 +87,7 @@ test("the source list and a bundle manifest carry it, for a source with a notice
 
 test("a CSV answer carries the warning as a header; an error and another source do not", () => {
   const h = (status: number, src: string) => withDataWarning(new Response("x", { status }), src).headers.get(DATA_WARNING_HEADER);
-  for (const s of Object.keys(FILE)) {
+  for (const s of [...Object.keys(FILE), "bea:70:21227", "bea:70:06000", "bea:1100:00000"]) {
     assert.equal(h(200, s), dataWarning(s));
     assert.equal(h(404, s), null);
     assert.match(dataWarning(s)!, /^[\x20-\x7e]+$/, "a header value must be plain ASCII");
@@ -99,4 +102,41 @@ test("the CSV route and the comment header use it", () => {
   assert.ok(!src("index.ts").includes("readSeriesCsv") && !src("series.ts").includes("export async function readSeriesCsv"));
   assert.match(src("series.ts"), /return withDataWarning\(await readSeriesCsv\(served, /);
   assert.match(src("series.ts"), /headerRows\("WARNING", dataWarning\(seriesId\)\)/);
+});
+
+test("a BEA series that mixes tables is named, and no other", () => {
+  assert.equal(beaMixed("bea:70:21227"), "small");
+  assert.equal(beaMixed("bea:70:06000"), "large");
+  assert.equal(beaMixed("bea:70:00000"), "large");
+  for (const id of ["bea:70:00999", "bea:70:21228x", "bea:070:21227", "bea:99999:21227", "bea:NIPA:T10101:1", "ecb:70:21227", "bea:70"]) assert.equal(beaMixed(id), null, id);
+  const list = (s: string) => s.trim().split(" ");
+  const areas = BEA_MIXED.flatMap((g) => list(g.areas));
+  assert.equal(new Set(areas).size, areas.length, "an area stands in one group");
+  let pairs = 0;
+  let ids = 0;
+  for (const g of BEA_MIXED) for (const r of list(g.lines)) {
+    const [a, b] = r.split("-").map(Number);
+    pairs += (b ?? a) - a + 1;
+    ids += ((b ?? a) - a + 1) * list(g.areas).length;
+  }
+  assert.equal(pairs, 476);
+  assert.ok(ids >= 148298, "more than the ids that exist: a line code is not published for each area");
+});
+
+test("a BEA series with quarters and years says so; the arts lines and three US lines are mixed, Puerto Rico is not", () => {
+  const w = (id: string) => beaMixedWarning(id) ?? "";
+  for (const id of ["bea:114:01000", "bea:250:56000", "bea:102:00000"]) assert.equal(beaMixed(id), "large", id);
+  for (const id of ["bea:114:00000", "bea:114:91000", "bea:1:72000", "bea:6:72000", "bea:12:72000", "bea:413:54033"]) assert.equal(w(id), "", id);
+  assert.match(w("bea:1100:00000"), /^Note: This series holds quarters and years together\. .* their mean is the year\.$/);
+  assert.equal(beaMixed("bea:1100:00000"), null, "a note, not a warning");
+  assert.match(w("bea:17:00000"), /^Data warning: .* Note: This series holds quarters and years together\. .* whole years\.$/);
+  assert.doesNotMatch(w("bea:17:00000"), /mean/, "in a mixed series the mean of the quarters need not be the year");
+  assert.ok(beaQuarters("bea:17:00000") && !beaQuarters("bea:70:21227") && !beaQuarters("bea:102:00000") && !w("bea:70:21227").includes("Note:"));
+});
+
+test("a bundle names its own BEA series that mix tables; the source says only the warning for all of it", () => {
+  assert.deepEqual(bundleWarning("bea", ["bea:70:21227", "bea:114:00000"]), { data_warning: dataWarning("bea"),
+    series_warnings: [{ series: 1, warning: MIXED, series_ids: ["bea:70:21227"] }] });
+  assert.equal(seriesWarning("bea:70:21227").data_warning_scope, "series");
+  assert.equal("data_warning_scope" in seriesWarning("bea:114:00000"), false);
 });
