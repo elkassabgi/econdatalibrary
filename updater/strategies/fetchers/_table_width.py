@@ -51,9 +51,9 @@ MOST_CELLS = 1_000_000       # of ours, for the memory and the time of one answe
 
 NEW_CELLS = 2_000_000        # a table that we never held and that is larger is not taken by a pass (memory: an estimate)
 NEW_PARTS = 40               # and not one that needs more requests
-# Decided as too large to hold: the log names them, the mail does not. {(source, table): reason}
-NOT_HELD = {("stat_latvia", "LV:OSP_PUB:ENT:UT:UTM:NPV031"):
-            "957 activities x 2,549 places of residence x 2,198 workplaces x 4 x 7 years = 150,130,002,792 cells"}
+# Decided BY THE OWNER as too large to hold: the log names them, the mail does not. {(source, table): reason}
+# Empty: the rule is to load every table in full.
+NOT_HELD: dict = {}
 
 
 class Narrow(TransientError):
