@@ -7,7 +7,7 @@ import types
 import pytest
 
 from core import catalog_path, cutover
-from updater import config, run
+from updater import config, registry, run
 
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -157,6 +157,8 @@ def test_a_pass_ends_with_the_owed_texts_of_cepii_baci(live, monkeypatch, capsys
     monkeypatch.setitem(sys.modules, "updater.orchestrate", fake)
     import updater
     monkeypatch.setattr(updater, "orchestrate", fake, raising=False)
+    # a registry of its own: a run without --source is refused while the real one has a paused source
+    monkeypatch.setattr(registry, "load", lambda *a, **k: {"sources": [{"source_id": "runs", "live": True}]})
     monkeypatch.setattr(sys, "argv", ["updater.run", *argv])
     run.main()
     out = capsys.readouterr().out
