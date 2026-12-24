@@ -471,6 +471,18 @@ jobs:
       # is RESERVED for Ahmed, because re-keying changes published series ids. Their staleness
       # belongs in the task list, not in a daily call to the banned host.
 
+      - name: Value check (are the changed files filled with real values?)
+        # updater/value_check.py: one listing of the parquet store, then the footers (and, for files up to 48 MB, the
+        # value, date and key columns) of the files that changed since the last check. RED when rows came without
+        # values, when values went away, or when nothing new came for longer than the publisher's rhythm. Exit 1 = a
+        # fault, 2 = it could not look. The health gate and the mail below read its result and say DID NOT RUN when
+        # there is none. No state is needed, so it also runs after a failed updater step.
+        if: ${{ always() && inputs.dry_run != true }}
+        timeout-minutes: 30
+        env:
+          AQUEDUCT_BACKEND: r2
+        run: python -m updater.value_check --save --minutes 20
+
       - name: Health gate (fail past 2x SLA)
         # Exit 1 -> red run -> GH notification. D1 keeps serving the true stale
         # date — the public endpoint never lies to hide our failure (§5.3).
