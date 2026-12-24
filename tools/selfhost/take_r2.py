@@ -3,7 +3,9 @@
 THE STORES: gus_dbw, cbs_nl, istat and statcan are written on this computer. mirror_sync refuses them, and the row
 counts do not show a wrong value in them. ilostat, fao_gf and fed_board are updated in the cloud, but a file with more
 rows or a later last date here is "ahead" for footer_diff, and mirror_sync never pulls it (R388). Where a person decides
-that R2 is the source of truth, this tool carries the decision out. No other store can be on the list.
+that R2 is the source of truth, this tool carries the decision out. unctad_ciocgeaia has no program any more
+(updater/discontinued.yaml): its file here is a trial of tools/restamp_period_end.py, and R2 holds the original.
+No other store can be on the list.
 
 THE LIST (--list, TSV; --list-sha256 pins it): store (<root>/<store>), name (no .parquet), local_size, local_mtime_ns,
 local_md5, r2_size, r2_etag, reason, signed_by, signed_utc. `ahead_list.py crawler` writes these columns, unsigned.
@@ -30,7 +32,12 @@ R2 that is not the signed one; an ETag that proves nothing.
 The old files of cbs_nl, istat and statcan may wait below data/; those of the other stores must go to another place.
 data/_waiting is the crawlers' folder for NEW files, and the intake sends what is there. So it is the waiting place for
 a list of cbs_nl alone (there the file that goes aside is the newer one, and the crawler must still find it) and is
-refused for each other store.
+refused for each other store. It must be PREPARED already (data/_waiting/cbs_nl/_prepared.json): a folder without that
+mark reads as "lost" to the crawler, so this tool never makes it.
+THE ORDER with the crawlers' prepare step: gus_dbw is taken BEFORE its folder is prepared (the take changes
+_refresh_state.json in the store); cbs_nl is taken into data/_waiting AFTER its folder is prepared.
+A take that stops after the download leaves <name>.parquet.take_r2.new beside the store file: the receipt names it
+(`unfinished_downloads`), and the next run uses it.
 istat: a flow for which the crawler's own record (_sliced_rows.json) has more rows than R2's copy is refused. The
 crawler would call it broken after the take and ask for it again. Its folder must be prepared before it runs again.
 gus_dbw: only area files. The entry of the area in _refresh_state.json is taken out first (old file kept in --out), else
@@ -68,11 +75,13 @@ PROGRAMS = {                                             # store -> the programs
     "ilostat": ("ingest_ilostat",),
     "fao_gf": ("ingest_faostat", "faostat"),
     "fed_board": ("ingest_fed_board",),
+    "unctad_ciocgeaia": ("restamp_period_end", "ingest_unctad_ds"),
 }
 EVERY = ("mirror_sync", "updater")                       # they can write each store
 MAY_WAIT = ("cbs_nl", "istat", "statcan")                # their old files may wait below data/; the others are evidence
 IN_PLACE = ("istat",)                                    # its program writes into the file: a link is no second copy
 INTAKE = "_waiting"                                      # data/_waiting is the crawlers' folder for new files
+PREPARED = "_prepared.json"                              # the crawlers' prepare step writes it as its last file
 LOCKS = ("local_heavy.lock", "statcan_writer.lock")      # an updater pass or the lane writes the stores now
 COLS = ("store", "name", "local_size", "local_mtime_ns", "local_md5", "r2_size", "r2_etag", "reason", "signed_by",
         "signed_utc")
@@ -334,6 +343,8 @@ def waiting_place(waiting: str, data: str, stores: set) -> str:
         raise K.Refused("--waiting must be an absolute folder outside the two store roots")
     if K._within(w, os.path.join(d, INTAKE)) and (stores != {"cbs_nl"} or w != os.path.join(d, INTAKE)):
         raise K.Refused("--waiting may be data/_waiting only for a list of cbs_nl alone: the intake sends what is there")
+    if w == os.path.join(d, INTAKE) and not os.path.isfile(os.path.join(w, "cbs_nl", PREPARED)):
+        raise K.Refused(f"data/_waiting/cbs_nl is not prepared (no {PREPARED}): the crawler would read it as lost")
     if stores - set(MAY_WAIT) and K._within(w, d):
         raise K.Refused("the old files of these stores are evidence, not files that wait: --waiting must be outside data/")
     return waiting
@@ -347,7 +358,12 @@ def refused_versions(path: str | None, sha: str | None) -> frozenset:
     rows = K.read_tsv(path, REFUSED_COLS)
     if not rows or not all(r[c] for r in rows for c in REFUSED_COLS):
         raise K.Refused("--refused-versions is empty or has a row that is not whole or not signed")
-    return frozenset((f"{r['store']}/{r['name']}.parquet", K.norm_etag(r["r2_etag"])) for r in rows)
+    for i, r in enumerate(rows, 2):                                      # a row that can never fit protects nothing
+        root, _, st = r["store"].partition("/")
+        if (root not in K.ROOTS or st not in PROGRAMS or r["name"].lower().endswith(".parquet") or "\\" in r["name"]
+                or not re.fullmatch(r"[0-9a-f]{32}(-[1-9]\d*)?", r["r2_etag"])):
+            raise K.Refused(f"--refused-versions row {i} can never fit a file of these stores")
+    return frozenset((f"{r['store']}/{r['name']}.parquet", r["r2_etag"]) for r in rows)
 
 
 def program_fixed(data: str, commit: str | None) -> None:
@@ -423,17 +439,21 @@ def run(a, client=None) -> int:
         n = {s: sum(x["state"] == s for x in res.values()) for s in ("ready", "taken", "done", "kept")}
         owed = owed_areas(a.data, rows) if "gus_dbw" in stores else []
         mode = "apply" if a.apply else "plan"
+        unfinished = [r["key"] + NEW for r in rows if os.path.lexists(job.paths(r)[1])]
         K.write_json(os.path.join(out, f"{mode}.json"), {
             "utc": K.utcnow(), "mode": mode, "list": os.path.abspath(a.list), "list_sha256": a.list_sha256,
             "waiting": os.path.abspath(waiting), "program_commit": a.program_commit,
             "refused_versions_sha256": a.refused_versions_sha256,
             "refused_versions": sorted(f"{k} {e}" for k, e in refused), "counts": n, "files": res,
+            "unfinished_downloads": unfinished,
             "gus_dbw_areas_that_owe_a_publish": owed})
         print(f"{mode}: {len(rows)} file(s) on the list; " + ", ".join(f"{k} {v}" for k, v in n.items())
               + f"; bytes of R2's copies {sum(r['_rsize'] for r in rows):,}")
         if refused:
             print(f"versions of R2 that the signed list refuses: {len(refused)}: "
                   + ", ".join(sorted(k.split("/", 1)[1].removesuffix(".parquet") for k, _e in refused)))
+        for k in unfinished:
+            print(f"  UNFINISHED DOWNLOAD in the store: {k}")
         if owed:
             print(f"gus_dbw areas that still owe a publish of a file that is not in the store now: {', '.join(owed)}")
         return 1 if n["kept"] or (a.apply and n["ready"]) else 0

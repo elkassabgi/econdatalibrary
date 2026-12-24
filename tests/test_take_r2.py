@@ -291,6 +291,9 @@ def test_the_folder_of_the_intake_is_the_waiting_place_for_cbs_alone(env, place)
         env.list(*keys)
         assert env.run("--apply", waiting=w) == 2 and env.read(ISTAT) == MINE and env.read(CBS) == MINE
     env.list(CBS)
+    os.makedirs(os.path.join(env.data, "_waiting", "cbs_nl"))
+    with open(os.path.join(env.data, "_waiting", "cbs_nl", "_prepared.json"), "w") as f:
+        f.write("{}")
     assert env.run("--apply", waiting=w) == (2 if "/" in place else 0)
     p = os.path.join(env.data, "_waiting", "cbs_nl", "37230ned.parquet")         # where the crawler looks for its file
     if "/" in place:
@@ -366,12 +369,11 @@ def test_an_ahead_file_of_a_cloud_store_goes_the_same_way(env, monkeypatch):
     env.is_whole(k)
 
 
-def test_the_two_stores_where_R2_is_wrong_cannot_be_on_the_list(env):
-    for k in ("clean_full/edgar_13f/OTHERMANAGER2/period=2013q3/OTHERMANAGER2.parquet",
-              "clean_full/unctad_ciocgeaia/unctad_ciocgeaia.parquet"):
-        env.pair(k)
-        env.list(k)
-        assert env.run() == 2
+def test_the_store_where_R2_is_wrong_cannot_be_on_the_list(env):
+    k = "clean_full/edgar_13f/OTHERMANAGER2/period=2013q3/OTHERMANAGER2.parquet"
+    env.pair(k)
+    env.list(k)
+    assert env.run() == 2
 
 
 @pytest.mark.parametrize("line", ["python E:\\econ\\jobs\\ingest_gus_dbw.py --loop", "python -m jobs.gus_dbw_refresh", None])
@@ -531,6 +533,53 @@ def test_a_run_for_gus_dbw_asks_for_the_named_program_before_it_writes(env, monk
     assert env.run("--apply") == 2 and asked == [(env.data, "abcdef1")] and env.read(AREA) == MINE
     env.list(CBS)
     assert env.run("--apply") == 0 and len(asked) == 1
+
+
+def test_a_file_that_the_date_tool_changed_gives_way_to_the_original(env, monkeypatch):
+    key = "clean_full/unctad_ciocgeaia/unctad_ciocgeaia.parquet"
+    env.pair(key)
+    kept = env.p(key) + ".prestamp"
+    with open(kept, "wb") as f:
+        f.write(CLOUD)
+    env.list(key)
+    assert env.run("--apply", waiting=os.path.join(env.data, "_replaced")) == 2   # evidence never waits below data/
+    monkeypatch.setattr(T, "command_lines", lambda: [(1, "python tools/restamp_period_end.py --all-start --apply")])
+    assert env.run("--apply") == 2 and env.read(key) == MINE
+    monkeypatch.setattr(T, "command_lines", lambda: [])
+    assert env.run("--apply") == 0
+    env.is_whole(key)
+    with open(kept, "rb") as f:
+        assert f.read() == CLOUD                                                  # the file beside it stays
+
+
+def test_the_crawlers_folder_must_be_prepared_already(env):
+    w = os.path.join(env.data, "_waiting")
+    env.list(CBS)
+    for argv in ((), ("--apply",)):
+        assert env.run(*argv, waiting=w) == 2 and not os.path.exists(w)
+    os.makedirs(os.path.join(w, "cbs_nl"))
+    assert env.run("--apply", waiting=w) == 2 and os.listdir(os.path.join(w, "cbs_nl")) == [] and env.read(CBS) == MINE
+    with open(os.path.join(w, "cbs_nl", "_prepared.json"), "w") as f:
+        f.write("{}")
+    assert env.run("--apply", waiting=w) == 0 and env.read(CBS) == CLOUD
+
+
+@pytest.mark.parametrize("bad", [{"store": "clean_full/boe"}, {"store": "gus_dbw"}, {"name": "area_7.parquet"},
+                                 {"r2_etag": "A" * 32}, {"r2_etag": '"' + "a" * 32 + '"'}, {"r2_etag": "a" * 31}])
+def test_a_refused_version_that_can_never_fit_is_no_protection(env, bad):
+    env.list(AREA)
+    env.refuse(("area_7", "a" * 32), **bad)
+    assert env.run() == 2
+    env.refuse(("area_7", "a" * 32 + "-3"))
+    assert env.run() == 0
+
+
+def test_the_receipt_names_a_download_that_stays_in_the_store(env, monkeypatch, capsys):
+    env.list(CBS)
+    monkeypatch.setattr(T.Job, "set_aside", lambda *a: "no")
+    assert env.run("--apply") == 1 and env.read(CBS) == MINE
+    assert K.read_json(os.path.join(env.out, "apply.json"))["unfinished_downloads"] == [CBS + T.NEW]
+    assert "UNFINISHED DOWNLOAD" in capsys.readouterr().out
 
 
 # ---- the run ---------------------------------------------------------------------------------------------------------------
