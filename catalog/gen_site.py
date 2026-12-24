@@ -4131,6 +4131,8 @@ _INFO_CSS = """
 .wrap h2{margin-top:2rem}
 .wrap table{margin:.8rem 0 1.2rem}
 .wrap td{vertical-align:top}
+/* A code chip in the navy masthead: the light chip of the page body made its light text unreadable. */
+section[style*="background: var(--navy)"] code{background:rgba(255,255,255,.14);color:#fff}
 """
 
 

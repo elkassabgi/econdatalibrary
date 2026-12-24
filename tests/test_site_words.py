@@ -105,3 +105,14 @@ def test_the_pages_say_what_the_status_board_shows():
     legend = set(re.findall(r'class="dot (\w+)"', board.split('class="legend"')[1].split("</p>")[0]))
     assert legend == set(re.findall(r"cls==='(\w+)'", board)) |{"bad"}
     assert "only once its updater has been built and tested" in texts["index.html"]
+
+
+def test_a_code_chip_in_a_dark_masthead_is_readable(G):
+    """Each page with <code> in its navy masthead carries the rule for a dark chip, and the generator writes the rule."""
+    rule = 'section[style*="background: var(--navy)"] code{background:rgba(255,255,255,.14);color:#fff}'
+    assert rule in G._INFO_CSS
+    band = re.compile(r'<section style="background: var\(--navy\)[^>]*>(.*?)</section>', re.S)
+    dark = [f for f in sorted(os.listdir(SITE)) if f.endswith(".html")
+            and any("<code" in b for b in band.findall(_read("catalog", "site", f)))]
+    assert {"api.html", "status.html"} <= set(dark)
+    assert [f for f in dark if rule not in _read("catalog", "site", f)] == []
