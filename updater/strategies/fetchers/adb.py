@@ -14,8 +14,10 @@ NOW. ADB gives each of its 15 top tables whole in one request ("A.." = annual, a
 40 seconds, 547,247 values on 2026-12-24. Every pass reads all of them, so there is no newest-year question.
   - The table names changed (EO_NA is DF_NA), the codes of indicators and economies mostly did not. A stored series takes
     today's answer for its indicator and economy.
-  - INDICATORS and ECONOMIES hold the codes that ADB changed. A changed indicator code is only followed when the numbers agree
-    (_agree); if they do not, the stored series stays as it is and is counted.
+  - INDICATORS and ECONOMIES hold the codes that ADB changed. An indicator with ONE new code is followed for every economy: ADB's
+    words of the two codes say the same, and on 2026-12-24 the numbers of 1,083 of 1,154 series agreed; the others were revised.
+    The four indicators of government finance have TWO new codes (general government, and the older form), so there the numbers
+    choose (_agree). A series that fits neither code stays as it is and is named.
   - NO ROW EVER LEAVES. A stored year that ADB does not give now stays, and the years that ADB gives get its values.
   - ONE EXCEPTION, _new_base: ADB moved the level of a series that has a base year (or its multiplier), and we hold years that it
     does not give on the new level. Old and new numbers side by side would show a false step, and no program takes rows out. So
@@ -166,14 +168,10 @@ def _table(sess, name: str) -> tuple[dict, dict]:
     raise TransientError(f"adb DF_{name}: {why}")
 
 
-def _near(a: float, b: float) -> bool:
-    return abs(a - b) <= max(0.01 * abs(b), 0.05)
-
-
-def _agree(old: dict, new: dict) -> bool:
-    """Is `new`, an answer under another indicator code, this series? At least 3 common years, half of them (nearly) equal."""
+def _agree(old: dict, new: dict, part: float) -> bool:
+    """Is `new`, an answer under one of two new codes, this series? At least 3 common years, half of them equal within `part` or 0.05."""
     com = [d for d in old if d in new]
-    return len(com) >= 3 and 2 * sum(_near(new[d], old[d]) for d in com) >= len(com)
+    return len(com) >= 3 and 2 * sum(abs(new[d] - old[d]) <= max(part * abs(old[d]), 0.05) for d in com) >= len(com)
 
 
 def _new_base(ind: str, unit: str, old: dict, new: dict) -> float | None:
@@ -197,9 +195,12 @@ def _new_base(ind: str, unit: str, old: dict, new: dict) -> float | None:
 def _answer(ind: str, eco: str, old: dict, now: dict) -> tuple | None:
     """The key of ADB's series for a stored one, or None."""
     e = eco if (ind, eco) in now else ECONOMIES.get(eco, eco)
-    if (ind, e) in now:
-        return ind, e
-    return next(((i, e) for i in INDICATORS.get(ind, ()) if (i, e) in now and _agree(old, now[i, e])), None)
+    codes = (ind, *INDICATORS.get(ind, ()))
+    given = [(i, e) for i in codes if (i, e) in now]
+    if not given or given[0][0] == ind or len(codes) == 2:
+        return given[0] if given else None
+    # government finance: the code that agrees within 1 %, else within 5 % (these shares of GDP were revised with the GDP)
+    return next((k for part in (0.01, 0.05) for k in given if _agree(old, now[k], part)), None)
 
 
 def _json(path: str) -> dict:
@@ -340,15 +341,16 @@ def update(unit, since) -> Result:
     if all_came:
         given, still, waiting = {i for i, _e in now}, seen["still"], seen["waiting"]
         tally.not_listed(SOURCE, [i for i in still if not given & {i, *INDICATORS.get(i, ())}])
-        other = sorted(k for i, ks in still.items() if i not in given and given & set(INDICATORS.get(i, ())) for k in ks)
+        other = sorted(k for i, ks in still.items() for k in ks
+                       if any((c, e) in now for c in INDICATORS.get(i, ()) for e in (k.split(":")[3], ECONOMIES.get(k.split(":")[3]))))
         if waiting != _json(os.path.join(out_dir, WAITING)):
             _write_json(os.path.join(out_dir, WAITING), waiting)
         note = "; ".join(filter(None, (
             waiting and f"{len(waiting)} series are on another level (base year or multiplier) at ADB, which gives fewer years: kept as they were, a person decides ({WAITING})",
-            other and f"{len(other)} series have a changed code at ADB whose numbers do not agree: kept as they were")))
+            other and f"{len(other)} series fit neither of the two new codes at ADB: kept as they were")))
         print(f"[adb] {len(changed):,} stored series changed; {sum(map(len, still.values())):,} have no answer and stay as they are; "
               f"{len(set(now) - seen['held']):,} series of ADB have no row here", flush=True)
-        for name, ks in (("another level, fewer years", sorted(waiting)), ("a changed code whose numbers do not agree", other)):
+        for name, ks in (("another level, fewer years", sorted(waiting)), ("fits neither of the two new codes", other)):
             if ks:
                 print(f"[adb] {name} ({len(ks)}): " + ", ".join(ks), flush=True)
     # every table read and nothing new is a quiet pass, never "all sub-units empty"

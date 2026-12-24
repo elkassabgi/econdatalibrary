@@ -240,19 +240,34 @@ def test_another_multiplier_replaces_the_whole_series(world):
     assert world.got("PPL")[pop] == {2001: 601.0, 2002: 612.0, 2003: 623.0}
 
 
-def test_a_changed_code_is_followed_only_when_the_numbers_agree(world):
-    old, same, other = "NGDP_R_PTX_RT_PS", "PHI", "JPN"
-    world.put("EO", {(old, same): {2001: 3.0, 2002: 4.0, 2003: 5.0}, (old, other): {2001: 3.0, 2002: 4.0, 2003: 5.0},
-                     ("LP", "NAU"): {2003: 11.0}, ("GONE", "PHI"): {2003: 9.0}})
-    world.t["NA"] = {("NGDP_R_PTX_PS", same): {2001: 3.0, 2002: 4.1, 2003: 5.0, 2004: 6.0},
-                     ("NGDP_R_PTX_PS", other): {2001: 30.0, 2002: 40.0, 2003: 50.0, 2004: 60.0}, ("LP", "NRO"): {2003: 11.0, 2004: 12.0}}
+def test_a_changed_code_with_one_new_code_is_followed_also_when_the_numbers_were_revised(world):
+    old, new = "NGDP_R_PTX_RT_PS", "NGDP_R_PTX_PS"
+    world.unit = {new: "PCT"}
+    world.put("EO", {(old, "PHI"): {2001: 3.0, 2002: 4.0, 2003: 5.0}, (old, "JPN"): {2000: 1.0, 2001: 3.0, 2002: 4.0, 2003: 5.0},
+                     (old, "W"): {2001: 3.0}, ("LP", "NAU"): {2003: 11.0}, ("GONE", "PHI"): {2003: 9.0}})
+    world.t["NA"] = {(new, "PHI"): {2001: 3.0, 2002: 4.1, 2003: 5.0, 2004: 6.0}, (new, "JPN"): {2001: 3.3, 2002: 4.4, 2003: 5.5, 2004: 6.6},
+                     ("LP", "NRO"): {2003: 11.0, 2004: 12.0}}
     r = adb.update(None, None)
     got = world.got("EO")
-    assert got[old, same] == {2001: 3.0, 2002: 4.1, 2003: 5.0, 2004: 6.0}
-    assert got[old, other] == {2001: 3.0, 2002: 4.0, 2003: 5.0} and got["GONE", "PHI"] == {2003: 9.0}
+    assert got[old, "PHI"] == {2001: 3.0, 2002: 4.1, 2003: 5.0, 2004: 6.0}
+    assert got[old, "JPN"] == {2000: 1.0, 2001: 3.3, 2002: 4.4, 2003: 5.5, 2004: 6.6}      # the year that only we have stays
+    assert got[old, "W"] == {2001: 3.0} and got["GONE", "PHI"] == {2003: 9.0}              # ADB gives no numbers for these
     assert got["LP", "NAU"] == {2003: 11.0, 2004: 12.0}
-    assert "1 held, not in the publisher's list" in r.error       # GONE; the code of the other one is known
-    assert "1 series have a changed code at ADB whose numbers do not agree" in r.error
+    assert "1 held, not in the publisher's list" in r.error and "neither" not in r.error   # GONE only; W is not a wrong code
+
+
+def test_of_two_new_codes_the_numbers_choose(world):
+    old, general, central = "GR_G14_GG_XGDP_RT_PS", "GR_G14_GG_XGDP_PS", "GTRG_TR_G86_XGDP_PS"
+    have = {2001: 20.0, 2002: 21.0, 2003: 22.0}
+    world.put("EO", {(old, e): have for e in ("PHI", "UZB", "FIJ", "TON")})
+    world.t["GOV"] = {
+        (general, "PHI"): {y: v * 1.03 for y, v in have.items()}, (central, "PHI"): {**have, 2004: 23.0},     # the closer one wins
+        (general, "UZB"): {y: v * 0.953 for y, v in have.items()},                                            # GDP was revised
+        (central, "FIJ"): {**have, 2004: 24.0}, (general, "TON"): {y: v * 0.78 for y, v in have.items()}}
+    r = adb.update(None, None)
+    got = world.got("EO")
+    assert got[old, "PHI"][2004] == 23.0 and got[old, "UZB"][2001] == pytest.approx(19.06) and got[old, "FIJ"][2004] == 24.0
+    assert got[old, "TON"] == have and "1 series fit neither of the two new codes" in r.error
 
 
 def test_a_short_answer_is_not_used(world):
