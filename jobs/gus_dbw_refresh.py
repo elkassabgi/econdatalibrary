@@ -507,6 +507,30 @@ def _sql_path(p: str) -> str:
     return os.path.abspath(p).replace("\\", "/").replace("'", "''")
 
 
+def stored_days(final: str, tail_start: int, spill_dir: str | None = None) -> dict:
+    """{(variable, section): days} of one area file, a day as month * 100 + day. Only rows before tail_start count: a
+    refresh writes the years from tail_start on again. A section with no earlier row gives the days of those years."""
+    import duckdb                       # lazy, as in row_loss_guard
+    con = duckdb.connect()
+    try:
+        con.execute(f"SET memory_limit='{GUARD_MEMORY_LIMIT}'")
+        con.execute(f"SET threads={GUARD_THREADS}")
+        con.execute("SET preserve_insertion_order=false")
+        if spill_dir:
+            os.makedirs(spill_dir, exist_ok=True)
+            con.execute(f"SET temp_directory='{_sql_path(spill_dir)}'")
+        got = con.execute(
+            "SELECT TRY_CAST(split_part(series_key, ':', 2) AS INTEGER) v, TRY_CAST(split_part(series_key, ':', 3) AS INTEGER) s, "
+            "month(obs_date) * 100 + day(obs_date) d, bool_or(year(obs_date) < ?) AS old "
+            f"FROM read_parquet('{_sql_path(final)}') WHERE obs_date IS NOT NULL GROUP BY v, s, d", [int(tail_start)]).fetchall()
+    finally:
+        con.close()                     # an open handle blocks os.replace on Windows (R664)
+    before, tail = {}, {}
+    for v, s, d, old in got:
+        (before if old else tail).setdefault((v, s), set()).add(d)
+    return {**tail, **before}
+
+
 def row_loss_guard(old_path: str, new_path: str, tail_start: int, spill_dir: str | None = None,
                    clearance: dict | None = None) -> dict:
     """Compare a rebuilt candidate (new_path) with the final it would replace (old_path).
