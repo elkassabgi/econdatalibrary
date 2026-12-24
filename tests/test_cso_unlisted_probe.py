@@ -78,33 +78,7 @@ def test_unheld_still_outranks_unlisted():
 
 # ── the coverage half (R510) ────────────────────────────────────────────────
 
-class _Resp:
-    def __init__(self, payload, status=200):
-        self._p, self.status_code = payload, status
-
-    def json(self):
-        return self._p
-
-
-def test_search_vintages_parses_the_publishers_index(monkeypatch):
-    monkeypatch.setattr(cso.requests, "post", lambda *a, **k: _Resp(
-        {"result": [{"MtrCode": "A0101", "RlsLiveDatetimeFrom": "2020-05-01T11:00:00"},
-                    {"MtrCode": "GUI07", "RlsLiveDatetimeFrom": "2025-01-27T11:00:00"},
-                    {"MtrCode": "NOVINTAGE"}]}))
-    assert cso.search_vintages() == {"A0101": "2020-05-01T11:00:00",
-                                     "GUI07": "2025-01-27T11:00:00"}, \
-        "a row without a vintage carries no information and must be dropped, not defaulted"
-
-
-def test_search_failure_returns_empty_so_the_caller_can_degrade_loudly(monkeypatch):
-    """Never invent a vintage. An empty map makes the caller fall back to ReadCollection
-    alone and SAY so; a fabricated one would mark matrices current and re-freeze them."""
-    monkeypatch.setattr(cso.requests, "post", lambda *a, **k: _Resp({"error": {"code": -1}}))
-    assert cso.search_vintages() == {}
-    monkeypatch.setattr(cso.requests, "post",
-                        lambda *a, **k: (_ for _ in ()).throw(cso.requests.RequestException()))
-    monkeypatch.setattr(cso.time, "sleep", lambda *_a: None)
-    assert cso.search_vintages() == {}
+# Search itself (the answers, the failures, the pass that sees them) is in tests/test_cso_search.py.
 
 # -- REACHABILITY, at production scale --------------------------------------
 # The previous versions of these tests retyped the fold expression IN THE TEST BODY, so
@@ -176,12 +150,8 @@ def test_an_operator_can_name_matrices_we_do_not_hold():
     assert cso.fold_unlisted({"ZERO_ROW": "2020-05-01"}, {}, {"ZERO_ROW"}) == {"ZERO_ROW"}
 
 
-# RESIDUAL GAP, STATED RATHER THAN PAPERED OVER. Nothing here drives `cso.update()`, so
-# deleting the CALL to fold_unlisted (as opposed to its body) would still pass. update()
-# needs a live catalogue, an R2-backed blob layer, a subject map and an ingester, and a fake
-# convincing enough to exercise the fold would mostly be testing the fake. The honest state
-# is: the fold's LOGIC is pinned on the shipped function, its call site is not. Closing that
-# needs an update()-level harness, which is its own piece of work and is in the TODO.
+# The CALL to fold_unlisted is pinned through update() in tests/test_cso_search.py
+# (test_a_table_that_only_search_shows_is_pulled).
 
 def test_update_actually_uses_the_reserved_batch():
     """PINS THE WIRING, because pinning the function was not enough.

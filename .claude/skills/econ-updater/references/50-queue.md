@@ -2013,13 +2013,13 @@ subject file. A matrix CSO moved to another subject, with rows in the old file a
 `_held.json` (R1113 found 67 such), reads as never stored and could be skipped while served.
 Pre-existing for all_null/span_time; undated_time widens it.
 
-OPEN (AR-346 S9, its own cso item): CSO changed the `Navigation_API.Search` contract. Probed
-2026-10-18: `{"LngIsoCode":"en"}` -> HTTP 200 with JSON-RPC error -32099 "Validation failed";
-`Search: "census"` -> 100 rows (a capped keyword search). `search_vintages()` returns {} and the
-run prints the R510 "unavailable" line every time. Effects: the R510 unlisted set (495 on
-2026-08-30) is invisible to `changed` again, and `build_catalog`'s subject-map refresh gets
-nothing, so a new matrix routes through one ReadMetadata call each. Needs the new parameters or a
-replacement full-catalogue call, and the warning should stop reading as a short outage.
+REPAIRED IN CODE 2026-12-24 (AR-346 S9): CSO's `Navigation_API.Search` refuses a call with no filter
+(-32099 "Validation failed"). Last good cloud run 34027525399 (2026-09-06), first bad 34716368620
+(2026-09-12), 149 bad runs until 2026-12-24, none of which named it in its result. `core/cso_search.py` now
+asks once per subject (98 on 2026-12-24) and compares each answer with the publisher's own table count; a
+keyword search is cut at 100 rows, a subject search is not. A subject that was not read makes the pass partial
+and names itself. Of 7,896 catalogue tables 487 are in Search alone. Check after the merge: the first cloud run
+prints "catalogued matrices are absent from", and no "Search by subject" stands in cso's last_error.
 
 ### unctad DOT table grain: the mapping is fixed (PR #172); per-release COVERAGE is not (2026-10-19)
 

@@ -27,9 +27,9 @@ import requests
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 import sys as _sys
 _sys.path.insert(0, ROOT)
+from core import cso_search  # noqa: E402
 from core.atomic import read_json, write_json  # noqa: E402
 OUT  = os.path.join(ROOT, "data", "clean_full", "cso")
-JSONRPC_URL = "https://ws.cso.ie/public/api.jsonrpc"
 REST_BASE   = "https://ws.cso.ie/public/api.restful"
 UA   = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com",
         "Content-Type": "application/json"}
@@ -42,26 +42,6 @@ def log(m):
         print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
     except UnicodeEncodeError:
         print(f"[{time.strftime('%H:%M:%S')}] {str(m).encode('ascii','replace').decode()}", flush=True)
-
-
-def jsonrpc(method: str, params: dict, retries: int = 3) -> list | dict | None:
-    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    for attempt in range(retries):
-        try:
-            r = requests.post(JSONRPC_URL, json=body, headers=UA, timeout=60)
-            if r.status_code == 200:
-                d = r.json()
-                if d.get("error"):
-                    log(f"  JSON-RPC error: {d['error']}")
-                    return None
-                return d.get("result")
-            if r.status_code == 429:
-                log("  429, sleeping 30s"); time.sleep(30); continue
-            log(f"  JSON-RPC HTTP {r.status_code}")
-        except Exception as e:
-            log(f"  JSON-RPC ERR: {e}")
-        time.sleep(5 * (attempt + 1))
-    return None
 
 
 def get_json(url: str, retries: int = 3) -> dict | None:
@@ -82,7 +62,7 @@ def get_json(url: str, retries: int = 3) -> dict | None:
 
 
 def build_catalog(refresh: bool = False) -> list[dict]:
-    """Get all matrix (table) codes via a single Search call (13,000+ tables).
+    """Get all matrix (table) codes via Search, one request per subject (core/cso_search.py says why).
 
     refresh=True BYPASSES the on-disk short-circuit below. Without it there was no way to
     rebuild a stale catalog at all: the file exists, so this returned the same bytes forever,
@@ -100,28 +80,16 @@ def build_catalog(refresh: bool = False) -> list[dict]:
         log(f"Loaded catalog: {len(cat)} tables")
         return cat
 
-    log("Fetching CSO Ireland full table catalog via Search...")
-    matrices = jsonrpc("PxStat.System.Navigation.Navigation_API.Search", {"LngIsoCode": "en"})
-    if not matrices:
-        log("Failed to get catalog")
+    log("Fetching CSO Ireland full table catalog via Search, one request per subject...")
+    got = cso_search.by_subject(UA)
+    if not got.complete:
+        # Nothing is kept: a saved list is read for ever (the short-circuit above), and main() skips a subject
+        # whose parquet exists, so a list with a hole would leave tables out with no word about it.
+        for why, names in got.reasons().items():
+            log(f"  {len(names)} of {got.asked} subjects not read ({why}): {', '.join(names)}")
+        log("Failed to get the full catalog - the saved one stays as it is")
         return []
-
-    catalog = []
-    for m in matrices:
-        mtr = m.get("MtrCode", "")
-        if not mtr:
-            continue
-        catalog.append({
-            "MtrCode":  mtr,
-            "MtrTitle": m.get("MtrTitle", ""),
-            "SbjCode":  m.get("SbjCode", 0),
-            "SbjValue": m.get("SbjValue", ""),
-            "ThmCode":  m.get("ThmCode", 0),
-            "ThmValue": m.get("ThmValue", ""),
-            "PrcCode":  m.get("PrcCode", ""),
-            "FrqCode":  m.get("FrqCode", ""),
-            "Archived": m.get("RlsArchiveFlag", False),
-        })
+    catalog = [cso_search.catalogue_row(m) for m in got.rows.values()]
 
     log(f"Catalog complete: {len(catalog)} tables ({sum(1 for c in catalog if not c['Archived'])} current)")
     os.makedirs(OUT, exist_ok=True)

@@ -82,8 +82,9 @@ def _run(tmp_path, monkeypatch, stamps, held=("GOOD1", "GOOD2"), cap=60, subject
     monkeypatch.setattr(cso.config, "source_dir", lambda s: str(tmp_path))
     monkeypatch.setattr(cso, "MAX_TABLES", cap)
     monkeypatch.setattr(cso, "_collection_updates", lambda epoch, timeout=300: (dict(stamps), None))
-    monkeypatch.setattr(cso, "search_vintages", lambda *a, **k: {})
-    monkeypatch.setattr(cso, "_matrix_subject_map", lambda force=False: {m: subject(m) for m in stamps})
+    monkeypatch.setattr(cso, "_read_search", lambda want: cso.cso_search.Found(   # Search read in full
+        rows={m: {"MtrCode": m, "RlsLiveDatetimeFrom": u} for m, u in stamps.items()}, asked=1))
+    monkeypatch.setattr(cso, "_matrix_subject_map", lambda found=None: {m: subject(m) for m in stamps})
     if not (tmp_path / "_held.json").exists():
         (tmp_path / "_held.json").write_text(json.dumps(sorted(held)))
     asked = []

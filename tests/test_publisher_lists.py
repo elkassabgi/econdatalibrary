@@ -360,7 +360,7 @@ def _latvia(mp):
 
 def _cso(mp):
     from jobs import ingest_cso_ireland as m
-    mp.setattr(m, "jsonrpc", lambda method, params: [{"MtrCode": "T"}])
+    mp.setattr(m.cso_search, "by_subject", lambda headers: m.cso_search.Found(rows={"T": {"MtrCode": "T"}}, asked=1))
     return m, m.build_catalog
 
 

@@ -22,6 +22,8 @@ that: re-pull + overwrite only matrices whose `updated` moved vs. the stored cur
       its owning subject parquet (from the cached _catalog.json) and merge.merge_and_write
       (mode='merge', dedup (series_key,obs_date)). Persist the release-date cursor only for
       matrices actually pulled, so a transient mid-run failure re-pulls on a later pass.
+      Tables that ReadCollection omits come from Search, one request per subject (core/cso_search.py).
+      A subject that was not read makes the pass partial. CSO_ONLY_MATRICES names tables for one run.
 """
 from __future__ import annotations
 import datetime as dt
@@ -32,6 +34,8 @@ import time
 
 import pyarrow as pa
 import requests
+
+from core import cso_search
 
 from ... import config, blob, merge
 from ..base import NOT_HOSTED_NOTE, Result
@@ -226,52 +230,72 @@ def order_changed(changed, cur_upd, held, unlisted=frozenset()):
 SEARCH_METHOD = "PxStat.System.Navigation.Navigation_API.Search"
 
 
-def search_vintages(timeout: int = 300, tries: int = 3):
-    """{matrix: release datetime} for EVERY matrix the publisher indexes, or {} on failure.
+def _read_search(want) -> "cso_search.Found":
+    """What CSO's Search says: every table (one request per subject), or only the NAMED ones (one each).
 
-    WHY THIS AND NOT ReadCollection. `ReadCollection` is a catalogue of the CURRENT collection
-    and omits 495 of our 7,896 catalogued matrices, which is R510: `changed` is built from it,
-    so those 495 could never be selected for a re-pull and were frozen in silence. Measured
-    2026-08-30, this endpoint — which `jobs/ingest_cso_ireland.py:102` ALREADY calls to build
-    the catalogue — returns 13,660 matrices, every one carrying `RlsLiveDatetimeFrom`:
+    WHY SEARCH AT ALL. ReadCollection omits tables that we serve (R510: 495 of 7,896 on 2026-08-30, 487 on
+    2026-12-24). `changed` is built from it, so those could never be selected and stood still in silence.
 
-        catalogued matrices          7,896
-        unlisted by ReadCollection     495   -> present in Search: 495 / 495
-        our catalogue NOT in Search      0
-
-    One call per run, total coverage, and it agrees with ReadCollection's `updated` on 12,981
-    of 12,985 (the 4 differences are formatting). My first repair instead probed a rotating
-    60-matrix slice with per-matrix ReadMetadata calls: 12.8% coverage per run, an unbounded
-    network phase before the run's Deadline was even constructed, and it structurally could
-    not reach the 27 matrices that are catalogued with ZERO rows (absent from `_held.json`,
-    so absent from a `held - listing` population). Search reaches all of them. R511 — grep for
-    what the neighbouring job already calls before adding a probe.
-
-    Failure returns {} and the caller keeps ReadCollection alone: degraded to the old
-    behaviour, never worse, and the caller says so out loud.
+    WHY NOT ONE CALL. CSO refuses a Search with no filter since 2026-09-12. The old code took that as an empty
+    list, printed a line and went on: 149 cloud runs until 2026-12-24, none of which said it in its result. A
+    failure is now booked by _book_search, so the pass is partial and names it.
     """
-    body = {"jsonrpc": "2.0", "id": 1, "method": SEARCH_METHOD,
-            "params": {"LngIsoCode": "en"}}
-    hdr = {"User-Agent": UA["User-Agent"], "Content-Type": "application/json"}
-    for attempt in range(tries):
-        if attempt:
-            time.sleep(min(2 ** attempt, 15))
-        try:
-            r = requests.post(JSONRPC_URL, json=body, headers=hdr, timeout=timeout)
-            if r.status_code != 200:
-                continue
-            d = r.json()
-        except (requests.RequestException, ValueError):
+    return cso_search.by_table(want, UA) if want else cso_search.by_subject(UA)
+
+
+def _some(names, n=8) -> str:
+    return ", ".join(names[:n]) + (f" +{len(names) - n} more" if len(names) > n else "")
+
+
+def _book_search(got, tally, what: str) -> None:
+    """One transient unit for each CAUSE. The log has every name, the unit has the first eight."""
+    for why, names in got.reasons().items():
+        print(f"[cso] {SEARCH_METHOD} by {what}: {len(names)} of {got.asked} not read ({why}): {', '.join(names)}. "
+              f"The tables we know there stay as they are; none is called withdrawn (R510)", flush=True)
+        tally.transient_unit(f"Search by {what}, {len(names)} of {got.asked} not read ({why}): {_some(names)}")
+
+
+def _key_dims(key: str) -> frozenset:
+    """The dimension names of one series key: CSO:<table>:<dim>=<code>:..."""
+    return frozenset(p.split("=", 1)[0] for p in key.split(":")[2:] if "=" in p)
+
+
+def _stored_dims(path) -> dict:
+    """{table: {set of dimension names}} for every table of one subject file. Batch by batch: the largest files
+    are read next to a merge, and a runner has 16 GB."""
+    import pyarrow.compute as _pc
+    out: dict = {}
+    for b in blob.iter_batches(path, columns=["series_key"]):
+        for key in _pc.unique(_pc.replace_substring_regex(b.column(0), "=[^:]*", "=")).to_pylist():
+            if key and key.startswith("CSO:"):
+                out.setdefault(key.split(":")[1], set()).add(_key_dims(key))
+    return out
+
+
+def _check_stored_dims(out_dir, subjects, found, tally, dl) -> None:
+    """Name each stored table whose keys have other dimensions than CSO lists (found 2026-12-24: tables with the
+    time axis in the key, or with one dimension lost). A merge never removes such a key, so a person must."""
+    bad = []
+    for sbj in subjects:
+        if dl.spent():
+            print(f"[cso] {sbj}: stored dimensions not checked, the time budget is spent", flush=True)
             continue
-        if d.get("error"):
-            return {}
-        out = {}
-        for row in (d.get("result") or []):
-            mtr, when = row.get("MtrCode"), row.get("RlsLiveDatetimeFrom")
-            if mtr and when:
-                out[mtr] = when
-        return out
-    return {}
+        try:
+            stored = _stored_dims(os.path.join(out_dir, f"{sbj}.parquet"))
+        except Exception as e:                                   # noqa: BLE001
+            if type(e).__name__ == "UnitTimeout":                # the orchestrator's alarm, not a bad file
+                raise
+            print(f"[cso] {sbj}: stored dimensions not read ({type(e).__name__}: {str(e)[:120]})", flush=True)
+            tally.transient_unit(f"{sbj}: stored dimensions not read ({type(e).__name__})")
+            continue
+        for m, shapes in sorted(stored.items()):
+            want = cso_search.dimensions(found.get(m) or {})
+            if want and shapes != {want}:
+                bad.append(m)
+                print(f"[cso] {m}: {sbj}.parquet has keys with {[sorted(s) for s in shapes if s != want]}, "
+                      f"CSO lists {sorted(want)}", flush=True)
+    if bad:
+        tally.transient_unit(f"{len(bad)} stored tables have keys with other dimensions than CSO lists: {_some(bad)}")
 
 
 _UNREADABLE = object()   # memo value: the subject file could not be read this run
@@ -334,7 +358,7 @@ def _subject_key(t) -> str:
     return s[:50]
 
 
-def _matrix_subject_map(force: bool = False) -> dict[str, str]:
+def _matrix_subject_map(found: "dict | None" = None) -> dict[str, str]:
     # R36: read the sidecar through blob. os.path.exists/open address the LOCAL disk, and under
     # AQUEDUCT_BACKEND=r2 that directory holds only what this run wrote — so on a runner this
     # returned {} and every changed matrix lost its owning subject parquet.
@@ -343,29 +367,28 @@ def _matrix_subject_map(force: bool = False) -> dict[str, str]:
     # r2://econ-data/clean_full/cso/ entirely, because only the INGESTER ever wrote it and it
     # wrote it locally. Routing the read alone would not have helped — the object simply is not
     # there — so if the store has no copy we BUILD one from CSO's own Search API and cache it to
-    # the store, and the next run finds it. One request, and the source stops depending on a
-    # file that happens to exist on one machine.
-    # force=True is the refresh-on-miss path: a matrix absent from the cache IS the evidence
-    # that the cache is stale, and without this the cache was only ever written when ABSENT, so
-    # a present-but-stale one froze permanently and 222 matrices stayed unroutable.
-    raw = None if force else blob.read_bytes(_catalog_path())
+    # the store, and the next run finds it, and the source stops depending on a file that happens
+    # to exist on one machine.
+    #
+    # ROWS ARE ONLY ADDED (2026-12-24). `found` = the rows this run read from Search. The cache was once
+    # written only when ABSENT, so a stale one froze and 222 matrices stayed unroutable; then a miss
+    # replaced it whole, which with one failed subject would lose every known table of that subject.
+    # A table that the cache knows keeps its subject: another one would put a second copy of its rows
+    # in a second parquet, and the public CSV reads all of them.
+    raw = blob.read_bytes(_catalog_path())
     cat = None
     if raw:
         try:
             cat = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             cat = None
-    if not cat:
-        try:
-            # refresh=force so the ingester bypasses its own on-disk short-circuit; without it
-            # the rebuild re-reads the same stale bytes and re-uploads them unchanged.
-            cat = _ingester().build_catalog(refresh=force)
-        except TypeError:
-            cat = _ingester().build_catalog()                # older signature: still works
-        except Exception:                                    # noqa: BLE001
-            return {}                                        # never sink a run over a cache
-        if not cat:
-            return {}
+    cat = cat or []
+    if not cat and found is None:
+        found = cso_search.by_subject(UA).rows
+    known = {t.get("MtrCode") for t in cat}
+    new = [cso_search.catalogue_row(r) for m, r in (found or {}).items() if m not in known]
+    if new:
+        cat = cat + new
         try:
             blob.write_bytes_atomic(_catalog_path(),
                                     json.dumps(cat).encode("utf-8"))
@@ -538,35 +561,32 @@ def update(unit, since) -> Result:
     if _only_degenerate:
         print("[cso] CSO_ONLY_MATRICES was set but names no matrix (%r) - refusing to run "
               "unrestricted; fix the value or unset it" % _only_raw, flush=True)
-        tally.empty_unit()
+        tally.transient_unit("CSO_ONLY_MATRICES names no table, nothing was asked")   # never `no_change`
         return finalize(tally, _total_rows(out_dir), None, source=SOURCE, series_cursors={})
     scope = held | want
-    unlisted = set()
-    sv = search_vintages()
-    # COVERAGE FLOOR. The whole fix rests on Search indexing everything -- measured 13,660
-    # matrices against a 12,985-entry listing. A short response silently shrinks the fold
-    # (a 10% response drops it from 468 to 44) and prints the identical success line, which
-    # is the "measured but not asserted" shape this repo keeps paying for. Compare against
-    # the listing we already have in hand rather than a hardcoded number, so the floor moves
-    # with the publisher.
-    if sv and len(sv) < len(cur_upd):
-        print(f"[cso] {SEARCH_METHOD} returned {len(sv):,} matrices, FEWER than the "
-              f"{len(cur_upd):,} the collection listing already carries - treating as a "
-              f"short response and NOT folding; the gap stays open this run", flush=True)
-        sv = {}
-    if sv:
-        unlisted = fold_unlisted(sv, cur_upd, scope)
-        if unlisted:
-            cur_upd = {**cur_upd, **{m: sv[m] for m in unlisted}}
-            print(f"[cso] {len(unlisted):,} catalogued matrices are absent from "
-                  f"{COLLECTION_METHOD} and were invisible to the diff (R510); vintages taken "
-                  f"from {SEARCH_METHOD} and given their own queue priority", flush=True)
-    else:
-        # Degraded, and said out loud: this is the pre-R510 behaviour, not a healthy run.
-        print(f"[cso] {SEARCH_METHOD} unavailable — falling back to {COLLECTION_METHOD} alone, "
-              f"which cannot see matrices it does not list (R510). Nothing is lost that was "
-              f"not already lost before 2026-08-30, but this run cannot repair the gap.",
-              flush=True)
+    got = _read_search(want)
+    found = got.rows
+    _book_search(got, tally, "table" if want else "subject")
+    if not want and got.complete:
+        # COVERAGE FLOOR, against the listing in hand, so that it moves with the publisher: a subject that is
+        # missing from CSO's own subject list shows here, because its listed tables do. 0 of 13,339 on 2026-12-24.
+        gone = sorted(m for m in cur_upd if m not in found)
+        if gone:
+            print(f"[cso] {len(gone):,} listed tables are not in {SEARCH_METHOD}, so its list is not full: "
+                  f"{', '.join(gone[:50])}", flush=True)
+            tally.transient_unit(f"Search shows {len(found):,} tables but not {len(gone):,} listed ones: "
+                                 f"{_some(gone)}")
+        unseen = sorted(m for m in held if m not in found and m not in cur_upd)
+        if unseen:
+            print(f"[cso] {len(unseen):,} tables we hold are in no list of CSO: {', '.join(unseen[:50])}. Their rows "
+                  f"stay; a table that no list shows is not withdrawn for that reason (R510)", flush=True)
+    # What a list with a hole does show is still true, so it is used: only the subjects not read wait.
+    unlisted = fold_unlisted(found, cur_upd, scope)
+    if unlisted:
+        cur_upd = {**cur_upd, **{m: found[m]["RlsLiveDatetimeFrom"] for m in unlisted}}
+        print(f"[cso] {len(unlisted):,} catalogued matrices are absent from "
+              f"{COLLECTION_METHOD} and were invisible to the diff (R510); vintages taken "
+              f"from {SEARCH_METHOD} and given their own queue priority", flush=True)
 
     # NORMALISE THE VINTAGE STRINGS BEFORE COMPARING. ReadCollection says
     # '2020-11-10T11:00:00Z' and Search says '2020-11-10T11:00:00' -- the same instant,
@@ -600,13 +620,17 @@ def update(unit, since) -> Result:
     # current, and it leaves every other mechanism (subject routing, merge, cursor and held
     # advancement on pulled_ok only) untouched. Unset in normal operation.
     if want:
-        before = len(changed)
+        others = [m for m in changed if m not in want]
         changed = [m for m in changed if m in want]
-        missing = want - set(changed)
-        print(f"[cso] CSO_ONLY_MATRICES: {before:,} changed -> {len(changed):,} targeted"
-              + (f"; {len(missing)} requested matrix/matrices are NOT in the publisher's "
-                 f"changed set and will NOT be pulled: {sorted(missing)[:8]}" if missing else ""),
-              flush=True)
+        print(f"[cso] CSO_ONLY_MATRICES: {len(want)} named, {len(changed):,} of them changed; {len(others):,} other "
+              f"changed tables wait for a normal run", flush=True)
+        # A NARROWED PASS IS NOT A FULL ONE. These were dropped before the tally, so a targeted run could end `ok`
+        # and hold an `irregular` source for 7 days. A named table that no list has is booked by _book_search.
+        for m in others:
+            tally.deferred_unit(m)
+        for m in sorted(want - set(changed)):
+            print(f"[cso] {m}: named, NOT pulled - " + (f"our copy is of its last release, {cur_upd[m]}"
+                  if m in cur_upd else "no list of CSO shows it"), flush=True)
     changed = order_changed(changed, cur_upd, held, unlisted)
     if held:
         _unheld = sum(1 for m in changed if m not in held)
@@ -614,8 +638,11 @@ def update(unit, since) -> Result:
               f"first (store holds {len(held):,} matrices)", flush=True)
 
     if not changed:
-        # nothing moved upstream — persist the (unchanged) cursor and report no_change honestly
-        _write_cursor(cur_path, cur_upd)
+        # Nothing moved upstream, so the cursor already says what the lists say. A TARGETED run gets here with
+        # thousands of OTHER changed tables: writing `cur_upd` would mark each of them as loaded, and none would be
+        # asked again until CSO moved it. And a table that this run could not see keeps its entry.
+        if not want:
+            _write_cursor(cur_path, {**stored, **cur_upd})
         tally.empty_unit()
         return finalize(tally, _total_rows(out_dir), None, source=SOURCE,
                         series_cursors={})
@@ -636,8 +663,7 @@ def update(unit, since) -> Result:
         print(f"[cso] {len(beyond_cap):,} changed matrices are beyond this run's "
               f"{MAX_TABLES}-matrix cap - deferred, not failed; a later pass takes them",
               flush=True)
-    m2s = _matrix_subject_map()
-    refreshed_map = False   # the subject-catalog rebuild below is allowed ONCE per run
+    m2s = _matrix_subject_map(found)
     ing = _ingester()
 
     # 3) Group changed matrices by owning subject parquet, fetch + parse each table.
@@ -660,26 +686,6 @@ def update(unit, since) -> Result:
             tally.deferred_unit(mtr)
             continue
         sbj = m2s.get(mtr)
-        if not sbj and not refreshed_map:
-            # REFRESH ON MISS, ONCE PER RUN, before giving up on the matrix.
-            #
-            # The cached _catalog.json goes stale the moment CSO publishes a matrix it did not
-            # contain, and NOTHING ever rebuilt it: _matrix_subject_map only writes the cache
-            # when it is ABSENT, so a present-but-stale cache froze permanently. Measured in CI
-            # run 30796923747 — 27 of 36 failures were this, and 222 matrices are unroutable
-            # today. They consume ~45% of every run's 60-table budget while never publishing,
-            # which is what has kept cso from converging.
-            #
-            # A miss IS the evidence that the cache is stale, so it is the right moment to pay
-            # for one rebuild. Bounded to a single attempt per run so a genuinely retired
-            # matrix cannot trigger a multi-MB fetch per occurrence.
-            refreshed_map = True
-            print(f"[cso] {mtr}: not in the cached subject catalog — rebuilding it once from "
-                  f"CSO's Search API", flush=True)
-            fresh = _matrix_subject_map(force=True)
-            if fresh:
-                m2s = fresh
-                sbj = m2s.get(mtr)
         if not sbj:
             # The matrix's OWN metadata is the authority the listing is not (R61).
             sbj = _subject_from_metadata(mtr)
@@ -688,7 +694,7 @@ def update(unit, since) -> Result:
                       f"(absent from the Search listing)", flush=True)
                 m2s[mtr] = sbj
         if not sbj:
-            # Still unroutable after the refresh AND the metadata probe: genuinely retired
+            # Still unroutable after Search AND the metadata probe: genuinely retired
             # upstream (metadata 404/empty). Transient rather than dropped, so it re-tries.
             #
             # NAMED IN THE LOG, not only in the tally. This was the one failure branch that
@@ -771,6 +777,12 @@ def update(unit, since) -> Result:
             # is the only thing that would have surfaced the parser gap.
             tally.transient_unit(f"{mtr}: {outcome}")
             continue
+        dims, theirs = _key_dims(rows[0][0]), cso_search.dimensions(found.get(mtr) or {})
+        if theirs and dims != theirs:
+            # Not stored: a merge never removes a key, so a wrong shape would stay for ever.
+            print(f"[cso] {mtr}: our keys have {sorted(dims)}, CSO lists {sorted(theirs)} - NOT stored", flush=True)
+            tally.transient_unit(f"{mtr}: other dimensions than CSO lists, not stored")
+            continue
         buf = by_subject.setdefault(sbj, {"keys": [], "dates": [], "vals": []})
         for key, d, v in rows:
             buf["keys"].append(key)
@@ -802,6 +814,10 @@ def update(unit, since) -> Result:
         if md and (last_obs is None or md > last_obs):
             last_obs = md
 
+    _written = [s for s, buf in by_subject.items() if buf["vals"]]
+    by_subject.clear()                       # the pulled rows are published; free them before the next read
+    buf = tbl = None
+
     # 5) Advance the release-date cursor ONLY for matrices we actually pulled (a transient
     #    mid-batch failure re-pulls next tick; never stamps unfetched tables as fresh).
     new_cursor = dict(stored)
@@ -822,6 +838,8 @@ def update(unit, since) -> Result:
             held = set(pulled_ok)
         blob.write_bytes_atomic(
             _held_path(), json.dumps(sorted(held), separators=(",", ":")).encode("utf-8"))
+
+    _check_stored_dims(out_dir, _written, found, tally, dl)      # after the cursor: it can only cost time
 
     if cursors_capped:
         print(f"[cso] cursor set hit the {CURSOR_CAP:,} cap — further changed series are "
