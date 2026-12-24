@@ -673,6 +673,22 @@ def test_stat_slovenia_asks_a_held_table_and_a_held_group_that_left_the_list(her
     assert res.status == "no_change" and "2 ended by the publisher" in res.error, res.error
 
 
+def test_stat_slovenia_the_suffix_in_capitals_is_the_same_table(here, monkeypatch):
+    """SURS writes '.px' and '.PX'. AAA01S and AAA03S.PX are listed under the other form: they did not leave the
+    list. AAA02S.PX did, and it is asked at its own address, not at AAA02S.PX.px."""
+    from updater.strategies.fetchers import stat_slovenia as m
+    d = here(m)
+    monkeypatch.setattr(m, "_out_dir", lambda: str(d))
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: ["AAA01S.PX", "AAA03S.px"])
+    _store(d / "AAA.parquet", ["SI:AAA01S:C=x", "SI:AAA02S.PX:C=x", "SI:AAA03S.PX:C=x"])
+    asked = []
+    monkeypatch.setattr(m, "_get_meta", lambda sess, tid: asked.append(tid))
+    res = m.update(UNIT, None)
+    assert asked == ["AAA01S.PX", "AAA03S.px", "AAA02S.PX"]
+    assert res.status == "partial" and "3/3 sub-unit(s)" in res.error, "we hold rows of all three: " + res.error
+    assert "AAA02S.PX: HTTP 400 or 404" in res.error, res.error
+
+
 def test_statfin_asks_a_held_table_and_a_held_subject_that_left_the_list(here, monkeypatch, ended):
     from updater.strategies.fetchers import statfin as m
     d = here(m)
