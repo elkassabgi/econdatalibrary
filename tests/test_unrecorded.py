@@ -45,8 +45,8 @@ class Fetcher:
         return True
 
     def detect_change(self, unit, us):
-        self._cur = "v1"
-        return None if mode == "quiet" else "v2"
+        self._cur = "v2"
+        return None if mode == "quiet" else "v3"
 
     def run(self, unit, since=None):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -64,10 +64,13 @@ class Fetcher:
 
 made = []
 derive._series_csv_bytes = lambda sid: (made.append(sid), b"series_id,obs_date,value\nx,2026-01-01,1.0\n")[1]
-orchestrate._map_changed = lambda s, ks, m: (([] if mode == "unmapped" else [f"{s}:{k}" for k in ks]),
-                                             (list(ks) if mode == "unmapped" else []))
+orchestrate._map_changed = lambda s, ks, merge_measured: (([] if mode == "unmapped" else [f"{s}:{k}" for k in ks]),
+                                                          (list(ks) if mode == "unmapped" else []))
+orchestrate._catalog_series_count = lambda s: 0 if mode == "no series" else 1
 orchestrate.get_strategy = lambda name: Fetcher()
 store = StateStore(config.STATE_DB)
+store.db.execute("DELETE FROM leases")                         # the lease of a killed pass has run out
+store.db.commit()
 if die == "before the replace":
     blob.os.replace = dies
 elif die == "after the replace":
@@ -167,6 +170,13 @@ def test_a_store_without_catalogue_names_owes_the_whole_source_and_says_which_fi
     assert len(got["full"]) == 1 and "T.parquet" in got["full"][0] and not got["notes"]
 
 
+def test_a_source_without_a_series_owes_nothing(run, tmp_path):
+    run(2)
+    run(9, die="after the replace")
+    got = run(9, mode="no series")
+    assert got["full"] == [] and got["queue"] == [] and not got["notes"]
+
+
 # ---- the note itself
 
 @pytest.fixture
@@ -246,7 +256,8 @@ def test_no_note_no_write(notes, tmp_path, monkeypatch):
     t = pa.table({"series_key": ["a"], "obs_date": pa.array([dt.date(2026, 1, 1)], pa.date32()), "value": [1.0]})
     merge.merge_and_write(str(p), t, mode="merge", dedup_keys=["series_key", "obs_date"])
     before = p.read_bytes()
-    notes.write_text("a file where the folder should be") if not notes.exists() else None
+    notes.parent.mkdir()
+    notes.write_text("a file where the folder should be")
     unrecorded.begin("src", "_all")
     for m in (merge.merge_and_write, lambda *a, mode, **k: merge.merge_and_write_bounded(
             *a, in_memory_max_bytes=1, in_memory_max_new_rows=0, **k)):
@@ -463,7 +474,7 @@ def test_the_morning_mail_shows_both(notes, tmp_path, monkeypatch, capsys):
     assert "NOT BOOKED" not in calm["body"] + calm["html"] and ": OK" in calm["subject"]
     assert "cnb/_all: since" in calm["body"] and "cnb/_all: since" in calm["html"]
     old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).timestamp()
-    for f in notes.iterdir():
+    for f in (tmp_path / "unrecorded").iterdir():        # _gate puts the state folder there
         os.utime(f, (old, old))
     state = StateStore(str(tmp_path / "state.db"))
     for _ in range(2):

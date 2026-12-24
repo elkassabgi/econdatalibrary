@@ -4494,13 +4494,16 @@ def _book_dead_pass(unit, store, dead: dict) -> None:
     """The pass before stored new values and ended before their CSVs were made and the unit was recorded. Book what it owes:
     its series in csv_retry_queue, or a full re-derive when they cannot all be named."""
     src, why, ids = unit.source_id, "the pass before stored new values and ended before their CSVs", set()
+    if _catalog_series_count(src) == 0:                  # e.g. sec_edgar_13f: a source without a series has no CSV
+        print(f"[orchestrator] {unit.key}: {why}, but the catalogue holds no series of it - nothing is owed", flush=True)
+        return
     if dead["all_named"]:
         try:
             got, unmapped = _map_changed(src, sorted({k for _f, k in dead["keys"]}), True)
             ids, unmapped = set(got), set(unmapped)
-            if unmapped:                                 # some catalogues have the file's name before the store key (abs)
-                ids |= set(_map_changed(src, sorted({f"{os.path.basename(f)[:-len('.parquet')]}:{k}"
-                                                     for f, k in dead["keys"] if k in unmapped}), True)[0])
+            if unmapped:                                 # some catalogues name the file, alone or before the store key
+                stems = {(os.path.basename(f)[:-len(".parquet")], k) for f, k in dead["keys"] if k in unmapped}
+                ids |= set(_map_changed(src, sorted({s for s, _k in stems} | {f"{s}:{k}" for s, k in stems}), True)[0])
         except Exception as e:                           # noqa: BLE001 - unknown counts as owed
             print(f"[orchestrator] {unit.key}: the catalogue could not be asked ({type(e).__name__})", flush=True)
             ids = set()
@@ -5431,6 +5434,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             store.log_run(unit.source_id, unit.unit_id, status, obs=(res.obs or 0),
                           dur_s=round(time.time() - t0, 1), note=_with_probe_note(err_note, strat))
             unrecorded.end(recorded=_csv_step and not (_unhomed or _lost))
+            if _dead and status == "no_change":          # it stored nothing, so what the dead pass owes can be made now
+                _drain_block.discard((unit.source_id, unit.key))
+                _drain_ok.setdefault(unit.source_id, []).append(unit)
             results.append((unit.key, status))
         except UnitTimeout as e:
             # Its own branch so the log names the cap rather than reporting a generic

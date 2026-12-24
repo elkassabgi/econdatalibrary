@@ -64,7 +64,7 @@ def _paid_list() -> str:
     return _path("paid_on_r2.txt")
 
 
-def _unit_of(name: str) -> "tuple | None":
+def unit_of(name: str) -> "tuple | None":
     """(source, unit) of a note's name, None for another file."""
     if not name.endswith(".jsonl"):
         return None
@@ -80,7 +80,7 @@ def _listed() -> list:
     else:
         found = [(n, dt.datetime.fromtimestamp(os.path.getmtime(_path(n)), dt.timezone.utc))
                  for n in (sorted(os.listdir(_folder())) if os.path.isdir(_folder()) else [])]
-    return [(n, t) for n, t in found if _unit_of(n)]
+    return [(n, t) for n, t in found if unit_of(n)]
 
 
 def _notes_of(source_id: str, unit_id: str) -> list:
@@ -91,7 +91,7 @@ def _notes_of(source_id: str, unit_id: str) -> list:
         if _there is None:
             _there = [n for n, _t in _listed()]
         names = _there
-    return [n for n in names if _unit_of(n) == (source_id, str(unit_id))]
+    return [n for n in names if unit_of(n) == (source_id, str(unit_id))]
 
 
 def _in_store(path: str) -> str:
@@ -268,7 +268,7 @@ def state_replaced() -> None:
 def mail_lines(state_path: str) -> tuple:
     """(for the red box, for the list) of the daily mail. Red: the source had TURNS turns or more since the note was
     written, and each of them should have read it. The others only wait for a turn, also those of a paused source."""
-    notes = [(*_unit_of(n), t) for n, t in _listed()]
+    notes = [(*unit_of(n), t) for n, t in _listed()]
     if not notes:
         return [], []
     red, wait = [], []

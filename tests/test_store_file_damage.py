@@ -153,6 +153,7 @@ def _other_error(path):
 ])
 def test_a_unit_that_met_a_damaged_file_is_not_ok_and_names_it(store, tmp_path, monkeypatch, what, status, want):
     _zeros(store)
+    (tmp_path / "rig" / "data" / "_aqueduct").mkdir(parents=True)
     rig = _Rig(tmp_path / "rig", monkeypatch)
     rig.seed(SRC, [])
     rig.run(_Fetcher(store, what, Result(status=status, obs=10, new_vintage="v2")))
