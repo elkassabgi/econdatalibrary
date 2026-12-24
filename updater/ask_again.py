@@ -37,11 +37,16 @@ HOLD_STATUSES = ("partial", "killed_external")
 # this rule nor the release check (orchestrate._release_check) starts a pass of them. A name goes out of this list when a proved
 # copy of its store file exists. A forced run and the regular annual pass are not held.
 NEEDS_COPY = frozenset({"wgi", "fao_ep", "fao_fo", "fao_ga", "fao_gb", "fao_ge", "fao_gf", "fao_gn", "fao_gr", "fao_gt", "fao_gy",
-                        "fao_ic", "fao_oa", "fao_qa", "fao_qcl", "fao_ql", "fao_qp", "fao_rp", "fao_et", "fao_pp"})
+                        "fao_ic", "fao_oa", "fao_qa", "fao_qcl", "fao_ql", "fao_qp", "fao_rp", "fao_et", "fao_pp", "etr", "ppi"})
+
+# The first pass of new code changes the published dates (adb: the units too), and the catalogue takes them in a step by hand. So a
+# person starts that pass, on the day of the step: --source <name> --force. After it the name goes out of this list.
+NEEDS_STEP = frozenset({"adb", "ember"})
 
 # Held by name: (test, reason). The regular schedule is the only one that asks these publishers.
 HOLD_NAMES = ((lambda sid: sid.startswith("imf_"), "this publisher is asked on the regular schedule only"),
-              (lambda sid: sid in NEEDS_COPY, "its store file has no proved copy yet"))
+              (lambda sid: sid in NEEDS_COPY, "its store file has no proved copy yet"),
+              (lambda sid: sid in NEEDS_STEP, "a person starts its next pass, on the day when its catalogue dates change too"))
 
 
 def quiet_reason(unit, us, newest_obs, data_cadence, now):

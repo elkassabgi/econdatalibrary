@@ -30,6 +30,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 
 from core import bea_regional as R  # noqa: E402
@@ -137,6 +138,8 @@ def main(argv=None) -> int:
                 for part in ("", "_series"):
                     os.makedirs(os.path.join(a.out, "_older", part), exist_ok=True)
                     os.replace(os.path.join(a.out, part, t + ".parquet"), os.path.join(a.out, "_older", part, t + ".parquet"))
+                pq.write_table(pa.concat_tables([d["series"], d["silent"]]),    # the stored table keeps its numbers and needs a name for each
+                               os.path.join(a.out, "_older", "_series", t + ".parquet"), compression="zstd")
         print(t, {k: v for k, v in done[t].items() if k not in ("sha256", "title")}, flush=True)
     print(f"tables {len(where)}, built {len(done)}, refused {refused}; series {sum(x['series'] for x in done.values()):,}, "
           f"rows {sum(x['rows'] for x in done.values()):,}")

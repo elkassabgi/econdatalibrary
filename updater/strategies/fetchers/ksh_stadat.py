@@ -415,6 +415,11 @@ def _update(dl, budget_min, since) -> Result:
                         continue
                     answered += 1
                     theme = tid[:3].lower()
+                    if not rows and _holds_table(out_dir, tid) is not False:
+                        # We serve it (or cannot tell) and it came without a row: named, and asked again. A stamp
+                        # here kept such a table still until KSH changed it once more (2026-12-24).
+                        tally.missing_unit(SOURCE, tid, "a table without a row", held=True)
+                        continue
                     if not rows:
                         # genuinely empty table: advance its vintage so we don't refetch every tick
                         tally.empty_unit()

@@ -152,15 +152,16 @@ def line_names(table: str, lines: dict) -> dict:
 
 
 def read_table(zip_path: str, member: str) -> dict:
-    """One table: {table, rows, series, periods, lines, no_number, title, release}.
+    """One table: {table, rows, series, silent, periods, lines, no_number, title, release}.
 
     rows    series_key, obs_date, value, value_note, sorted by key and date
     series  series_key, geo_fips, geo_name, line_code, description, unit, parents, title; one row for each key in `rows`
+    silent  the same columns for the lines without one number: a stored table that is newer can have numbers for them
     release the text after 'Last updated:'; no_number = the lines that gave no series"""
     table = table_of(member)
     if table is None:
         raise BadTable(f"{member} is not the full file of a table")
-    seen, info, foot, blocks, keys, texts, no_number = set(), [], [], [], [], [], 0
+    seen, info, silent, foot, blocks, keys, texts, no_number = set(), [], [], [], [], [], [], 0
     of_line, last = {}, ("", -1)                         # line code -> (depth, description, unit); (area, line) before this one
     with zipfile.ZipFile(zip_path) as z, z.open(member) as fh:
         rd = csv.reader(io.TextIOWrapper(fh, "latin-1", newline=""))
@@ -176,6 +177,7 @@ def read_table(zip_path: str, member: str) -> dict:
             value, note = _cells(texts, member)
             shown = pc.is_valid(value).to_numpy(zero_copy_only=False).reshape(-1, n).any(axis=1)
             info.extend(k for k, ok in zip(keys, shown) if ok)
+            silent.extend(k for k, ok in zip(keys, shown) if not ok)
             names = pa.array([k[0] for k in keys], pa.string())
             tbl = pa.table({"series_key": names.take(pa.array(np.repeat(np.arange(len(keys)), n))),
                             "obs_date": pa.array(days * len(keys), pa.date32()), "value": value, "value_note": note})
@@ -225,14 +227,17 @@ def read_table(zip_path: str, member: str) -> dict:
     title = [x for x in foot if x.startswith(table + ":")]
     if len(release) != 1 or len(title) != 1:
         raise BadTable(f"{member}: the notes at the end are not complete: {foot[:6]}")
-    info.sort()
     title = re.sub(r"\s+\d+\.$", "", title[0][len(table) + 1:].strip())
     called = line_names(table, of_line)
-    info = [(*x, called[x[3]][0], f"{called[x[3]][1]}, {x[2]}, {x[5]} ({title}, {table})") for x in info]
     names = ("series_key", "geo_fips", "geo_name", "line_code", "description", "unit", "parents", "title")
+
+    def named(lines: list) -> pa.Table:
+        full = [(*x, called[x[3]][0], f"{called[x[3]][1]}, {x[2]}, {x[5]} ({title}, {table})") for x in sorted(lines)]
+        return pa.table({c: pa.array([x[i] for x in full], pa.string()) for i, c in enumerate(names)})
+
     return {"table": table, "periods": n, "lines": len(seen), "no_number": no_number,
             "rows": pa.concat_tables(blocks).combine_chunks().sort_by([("series_key", "ascending"), ("obs_date", "ascending")]),
-            "series": pa.table({c: pa.array([x[i] for x in info], pa.string()) for i, c in enumerate(names)}),
+            "series": named(info), "silent": named(silent),
             "title": title,
             "release": " ".join(release[0][len("Last updated:"):].split())}
 

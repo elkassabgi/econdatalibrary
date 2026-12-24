@@ -562,9 +562,12 @@ def test_an_owing_country_republished_header_only_still_hands_over_its_keys(env,
     env.bodies["AA"] = _Resp("country;variable;percentile;year;value;age;pop\n")
     res = wid.update(None, None)
     assert env.fetched == ["AA"], env.fetched
-    assert res.status == "ok", res
+    assert res.status == "partial" and "AA: a file with a header only, stored rows kept" in res.error, res
     assert set(res.changed_keys) == set(_keys("AA")), res.changed_keys
     assert _marker(env.out)["AA"] == f"{NEW2}|{SIZE}|empty"
+    env.fetched.clear()
+    res = wid.update(None, None)
+    assert env.fetched == ["AA"] and res.status == "partial", "we hold rows of it: asked again and named again"
 
 
 def test_a_raise_after_an_empty_owed_carry_keeps_the_debt(env):
@@ -607,9 +610,21 @@ def test_an_owed_header_only_republish_with_an_unreadable_parquet_is_partial(env
     assert _marker(env.out)["AA"] == f"{NEW}|{SIZE}|owed"
 
 
-def test_a_final_country_republished_header_only_owes_nothing(env):
-    """Negative control for the test above: a FINAL stamp owes nothing, so the empty republish stamps
-    "|empty" and reports no key (the pass is no_change)."""
+def test_a_header_only_twin_in_small_letters_is_not_the_country(env):
+    """WID lists AL (rows) and Al (a header only). On a Windows disk both names open AL.parquet, so only the exact name counts."""
+    _setup(env.out, ["AL"])
+    wid._save_done(env.out, {"AL": f"{NEW}|{SIZE}"})
+    env.countries, env.bodies["Al"] = ["AL", "Al"], _Resp("country;variable;percentile;year;value;age;pop\n")
+    res = wid.update(None, None)
+    assert env.fetched == ["Al"] and res.status == "no_change", res
+    assert _marker(env.out)["Al"] == f"{NEW}|{SIZE}|empty"
+    env.fetched.clear()
+    assert wid.update(None, None).status == "no_change" and env.fetched == [], "its empty mark counts: not asked again"
+
+
+def test_a_final_country_republished_header_only_is_named_and_keeps_its_stamp(env):
+    """A FINAL stamp owes nothing, so no key is reported. We hold rows of the country, so its empty file is a fault: it is
+    named, and it is asked again. Until 2026-12-24 it was stamped "|empty" and the pass was no_change."""
     _setup(env.out)
     done = {c: f"{NEW2}|{SIZE}" for c in COUNTRIES}
     done["AA"] = f"{NEW}|{SIZE}"
@@ -617,8 +632,9 @@ def test_a_final_country_republished_header_only_owes_nothing(env):
     env.mod = NEW2
     env.bodies["AA"] = _Resp("country;variable;percentile;year;value;age;pop\n")
     res = wid.update(None, None)
-    assert env.fetched == ["AA"] and res.status == "no_change" and res.changed_keys == {}, res
-    assert _marker(env.out)["AA"] == f"{NEW2}|{SIZE}|empty"
+    assert env.fetched == ["AA"] and res.status == "partial" and not res.changed_keys, res
+    assert "AA: a file with a header only, stored rows kept" in res.error
+    assert _marker(env.out)["AA"] == f"{NEW}|{SIZE}"
 
 
 # ---- (4) the window cap ---------------------------------------------------------------------------

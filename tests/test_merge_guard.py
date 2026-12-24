@@ -357,12 +357,16 @@ def test_ipea(home, monkeypatch):
     only_partial(m.update(None, None), "all 2 series asked")
 
 
-def test_riksbank(home, monkeypatch):
+def test_riksbank(home, monkeypatch, tmp_path):
     from updater.strategies.fetchers import riksbank as m
     home("riksbank", "riksbank.parquet", ["RIKSBANK:A", "RIKSBANK:B"])
     cat = [{"seriesId": s, "observationMaxDate": "2026-12-01", "observationMinDate": "2000-01-01"} for s in ("A", "B")]
     monkeypatch.setattr(m, "_get_json", lambda sess, url, **k: cat if "bservations" not in url else [])
-    only_partial(m.update(None, None), "all 2 stored series asked")
+    r = m.update(None, None)                     # no series was ever asked in whole: both are, and each one is named
+    assert r.status == "partial" and all(f"{s}: the whole series was asked and nothing came" in r.error for s in "AB"), r.error
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (tmp_path / "riksbank" / "_whole_asked.json").write_text(json.dumps({s: {"utc": now, "mark": None} for s in "AB"}), encoding="utf-8")
+    only_partial(m.update(None, None), "all 2 stored series asked")      # came in whole lately: the newest days only
 
 
 def test_who(home, monkeypatch):

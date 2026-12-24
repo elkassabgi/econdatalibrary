@@ -68,6 +68,7 @@ from ._hagstofa_quarantine import QUARANTINE
 # The reviewed FROZEN list (PLAN_v2 3(b), VERDICT 2 K5): imported and checked HERE, so an inadmissible entry (a
 # quarantined table, an unadmitted reason, no evidence) stops the fetcher from loading - fail closed.
 from ._hagstofa_frozen import FROZEN, check_admission
+from ._state_file import load_state
 check_admission(FROZEN, QUARANTINE)
 
 import sys
@@ -1212,12 +1213,10 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
     withdrawn_before = dict(sess._hagstofa_withdrawn)
     # {table prefix: {dimension: {code: label}}} as of each table's last clean merge (review R1124).
     lpath = os.path.join(out_dir, LABELS_FILE)
-    try:
-        raw_l = blob.read_bytes(lpath)
-        label_maps = json.loads(raw_l.decode("utf-8")) if raw_l else {}
-    except Exception:                                        # noqa: BLE001 - unreadable: re-seed
-        label_maps = {}
-    label_maps = label_maps if isinstance(label_maps, dict) else {}
+    # Not read as {} when it cannot be read: no table then had labels to compare with, and the save wrote over the file.
+    label_maps = load_state(out_dir, LABELS_FILE, SOURCE,
+                            "do not delete this file and do not write {}: the next load of each table then sees no moved "
+                            "label; put an older copy back")
     labels_before = json.dumps(label_maps, sort_keys=True)
     sess._hagstofa_labels = {}
     unchecked = []                   # tables that merged with no stored value to compare against

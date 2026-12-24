@@ -2,6 +2,7 @@
 
 The fake publisher answers as the real one did on 2026-12-24: rows of all codes together, cut into pages of per_page;
 one bad code in a batch refuses the whole batch; a code asked alone has its own answer.
+The batches are the second way: update() takes the one file first (tests/test_wdi_bulk_file.py), so run() calls the API way itself.
 """
 from __future__ import annotations
 
@@ -49,12 +50,13 @@ def wb(tmp_path, monkeypatch):
     monkeypatch.setattr(W, "BATCH", 10)
     monkeypatch.setattr(W, "PER_PAGE", 100)
 
-    def run(name="a"):
+    def run(name="a", way=None):
         s.asked.clear()
         d = tmp_path / name
         monkeypatch.setattr(W.config, "source_dir", lambda _s: str(d))
-        res = W.update(UNIT, None)
+        d.mkdir(exist_ok=True)
         p = d / "worldbank_wdi.parquet"
+        res = way(UNIT, None) if way else W._from_api(str(d), str(p), None)
         s.rows = sorted(zip(*(c.to_pylist() for c in pq.read_table(p).columns))) if p.exists() else []
         return res
     s.run = run
@@ -98,6 +100,15 @@ def test_a_code_that_we_hold_and_that_gives_nothing_is_asked_alone(wb, what):
         assert res.status == "partial" and "I.004" in res.error
     else:
         assert res.status == "no_change", "an answer without rows is a quiet indicator, as before the batches"
+
+
+def test_without_the_one_file_the_pass_takes_the_batches_and_says_so(wb, monkeypatch):
+    def no_file(*a, **k):
+        raise W.BulkFault("pretend")
+    monkeypatch.setattr(W, "_get_bulk", no_file)
+    res = wb.run(way=W.update)
+    assert len(wb.rows) == 23 * 9 and max(len(c) for c, _p in wb.asked) == 10
+    assert res.status == "partial" and "WDI_CSV.zip not merged (pretend)" in res.error, res.error
 
 
 def _short(codes, page, a):

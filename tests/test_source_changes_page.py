@@ -156,3 +156,12 @@ def test_a_source_the_worker_refuses_is_not_publishable_and_not_named(tmp_path):
 def test_the_page_is_in_the_sitemap_list_and_linked_from_docs():
     assert ("source_changes.html", "weekly") in G.SITEMAP_EXTRA
     assert 'href="source_changes.html"' in G.render_docs()
+
+
+def test_the_moved_school_codes_of_iceland_are_on_the_page():
+    e = [x for x in G.load_source_changes() if "SKO02102" in x["change"]]
+    assert len(e) == 1 and e[0]["sources"] == ["hagstofa"] and e[0]["status"] == "handled"
+    with open(os.path.join(ROOT, "catalog", "site", "source_changes.html"), encoding="utf-8") as f:
+        page = f.read()
+    for words in ("(SKO02102; the link goes to the table)", "code 58 is the added school", "194 school codes moved up by one", "do not join it with the new one by school code", e[0]["link"]):
+        assert words in page

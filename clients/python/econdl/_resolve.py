@@ -313,6 +313,12 @@ def _resolve_wikidata(series_id: str, root: str) -> Resolution:
 
 
 # --- bea -------------------------------------------------------------------
+_BEA_FILES = [(re.compile(r"(InputOutput):(T[0-9]+):[^:]+"), "{0}/{1}"),
+              (re.compile(r"(ITA):(A|QSA|QNSA):[^:]+:[^:]+"), "{0}/all_freq{1}"),
+              (re.compile(r"(MNE):([a-z]+:[A-Za-z]+):.+"), "{0}/{1}"),
+              (re.compile(r"(GDPbyIndustry):T[0-9]+:[^:]+:[^:]+:A"), "{0}/components_freqA")]
+
+
 def _resolve_bea(series_id: str, root: str) -> Resolution:
     # catalog: bea:A191RC:Q  ->  native series_key 'A191RC:Q'  (code:frequency); exact match.
     # BEA store = one parquet per BEA table/cube under bea/<dataset>/, every file sharing
@@ -326,6 +332,19 @@ def _resolve_bea(series_id: str, root: str) -> Resolution:
     path = os.path.join(root, "bea")
     if not os.path.isdir(path):
         raise ResolveError(f"{series_id}: expected BEA dir {path!r} not found")
+    # A regional id names its table (bea:SAINC4:7010:01000), so one file has it. Not the whole tree: with the table in the key
+    # no other file may have the series, and a second one would be mixed in without a word.
+    m = re.fullmatch(r"([A-Z][A-Za-z0-9-]*):[0-9]+:[0-9]{5}", native)
+    if m and os.path.isfile(os.path.join(path, "Regional", m[1] + ".parquet")):
+        path = os.path.join(path, "Regional", m[1] + ".parquet")
+    # The same for the four sets whose id names its file: core/bea_four.py file_of() is the same rule, and a test compares them.
+    for form, name in _BEA_FILES:
+        m = form.fullmatch(native)
+        if m:
+            path = os.path.join(path, *name.format(*(g.replace(":", "_") for g in m.groups())).split("/")) + ".parquet"
+            if not os.path.isfile(path):
+                raise ResolveError(f"{series_id}: expected BEA file {path!r} not found")
+            break
     return Resolution(
         series_id, "bea", path, "series_key",
         pc.equal(ds.field("series_key"), native),

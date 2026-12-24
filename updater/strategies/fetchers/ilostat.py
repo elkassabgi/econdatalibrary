@@ -79,6 +79,7 @@ from ...whole_file_guard import FileRefused
 from ..base import Result
 from ._common import CURSOR_CAP, Deadline, Tally, load_rotation, merge_cursors, rotate_after, save_rotation
 from ._csv_pending import CsvPending, csvs_wait
+from ._state_file import load_state
 from jobs import ingest_ilostat as ig     # TOC + the production downloader/parser
 
 SOURCE = "ilostat"
@@ -226,13 +227,7 @@ def current_vintage(unit):
 
 
 def _load(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE)
 
 
 def _save(out_dir, data) -> None:
@@ -277,12 +272,12 @@ def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
 
+    sidecar = _load(out_dir)
     rows = _toc(fresh=True)
     if not rows:
         raise TransientError("ilostat: TOC unreachable and no cached copy")
     _fetch_split_map(out_dir)
 
-    sidecar = _load(out_dir)
     pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar),
                          lambda iid: os.path.join(out_dir, f"{iid}.parquet"), keep_debt=True)
     again = set(pending.begin())                             # their CSVs are owed, and the files are not here

@@ -36,7 +36,7 @@ FETCHERS = os.path.join(ROOT, "updater", "strategies", "fetchers")
 # Package name -> import name, where they differ.
 ALIASES = {"pyyaml": "yaml", "pillow": "PIL", "beautifulsoup4": "bs4"}
 # First-party roots that live in this repo, not on PyPI.
-LOCAL_ROOTS = {"updater", "jobs", "core", "connectors", "clients", "econdl", "api", "tools"}
+LOCAL_ROOTS = {"updater", "jobs", "core", "connectors", "clients", "econdl", "api", "tools", "pipeline"}
 
 
 def _declared() -> set:

@@ -552,10 +552,16 @@ def _deadline(allow):
     return types.SimpleNamespace(spent=spent, elapsed_min=lambda: 30.0, budget_min=30.0)
 
 
+def _wdi_by_api(m, monkeypatch, d):
+    """The way indicator by indicator, that a pass takes when the one file does not come."""
+    monkeypatch.setattr(m, "update", lambda unit, since: m._from_api(str(d), str(d / "worldbank_wdi.parquet"), since))
+
+
 def test_worldbank_wdi_passes_share_one_cycle(here, monkeypatch):
     """A pass that the budget stopped read ok. Now the passes complete one sweep, and then ask only what is gone."""
     from updater.strategies.fetchers import worldbank_wdi as m
     d, asked = here(m), []
+    _wdi_by_api(m, monkeypatch, d)
     _store(d / "worldbank_wdi.parquet", ["WDI:GONE:FRA"])
     monkeypatch.setattr(m, "BATCH", 1)                       # one by one: what this test is about
     monkeypatch.setattr(m, "_country_map", lambda: {})
@@ -578,7 +584,7 @@ def test_worldbank_wdi_passes_share_one_cycle(here, monkeypatch):
 
 def test_worldbank_wdi_a_merge_that_raises_leaves_every_indicator_owed(here, monkeypatch):
     from updater.strategies.fetchers import worldbank_wdi as m
-    here(m)
+    _wdi_by_api(m, monkeypatch, here(m))
     asked = []
     monkeypatch.setattr(m, "BATCH", 1)                       # one by one: what this test is about
     monkeypatch.setattr(m, "_country_map", lambda: {})
@@ -613,7 +619,7 @@ def _after_a_refused_merge(run, m, monkeypatch, asked):
 
 def test_worldbank_wdi_a_refused_merge_of_a_part_of_the_list_marks_nothing(here, monkeypatch):
     from updater.strategies.fetchers import worldbank_wdi as m
-    here(m)
+    _wdi_by_api(m, monkeypatch, here(m))
     asked = []
     monkeypatch.setattr(m, "BATCH", 1)                       # one by one: what this test is about
     monkeypatch.setattr(m, "_country_map", lambda: {})
@@ -960,6 +966,7 @@ def test_rba_counts_a_file_that_left_the_index(here, monkeypatch, capsys):
 def test_wdi_counts_an_indicator_that_left_the_list(here, monkeypatch, capsys):
     from updater.strategies.fetchers import worldbank_wdi as m
     d = here(m)
+    _wdi_by_api(m, monkeypatch, d)
     _store(d / "worldbank_wdi.parquet", ["WDI:A.B:USA", "WDI:GONE:USA"])
     monkeypatch.setattr(m, "_country_map", lambda: {"US": "USA"})
     monkeypatch.setattr(m, "_list_indicators", lambda: ["A.B"])

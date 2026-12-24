@@ -53,6 +53,7 @@ ARGS = {
     "tools/refresh_flowgrain_dates.py": {"write": ["--source", "zz", "--apply"], "dry": ["--source", "zz", "--dry-run"]},
     "core/coverage_dates.py": {"write": ["--apply"], "dry": ["--dry-run"]},
     "tools/repair_catalogue_dates.py": {"write": ["--plan", "p", "--apply"], "dry": ["--plan", "p"]},
+    "tools/publish_bea_regional.py": {"write": ["rows", "p", "--live"], "dry": ["prepare"]},
     "tools/selfhost/reconcile_catalogue.py": {"write": ["apply", "--out", "o", "--plan", "p", "--plan-sha", "s",
                                                         "--fts-measure", "m"],
                                               "dry": ["classify", "--out", "o", "--snapshot-dir", "d"]},
@@ -166,6 +167,7 @@ EXPECTED_WRITERS = {
     "core/coverage_dates.py",                                                      # joined 2026-12-23 (F7)
     "tools/repair_catalogue_dates.py",                                             # joined 2026-12-23 (F7)
     "updater/catalogue_marks.py",                            # joined 2026-12-24: the no_values mark of a derive
+    "tools/publish_bea_regional.py",                                               # joined 2026-12-24
 }
 
 # Writers whose entry must NOT hold the lock for the whole run, each with the premise that makes it safe pinned

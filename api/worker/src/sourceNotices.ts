@@ -19,6 +19,7 @@
 // TO REMOVE A NOTICE when its repair is live: delete it in the JSON file and run the program.
 // ---------------------------------------------------------------------------
 import { beaMixedWarning } from "./beaMixed.ts";
+import { beaRegionalNote } from "./beaRegional.ts";
 import { NOTICE_IDS, SOURCE_NOTICES } from "./sourceNoticesData.ts";
 
 export interface SourceNotice {
@@ -68,14 +69,17 @@ const ownWarning = (id: string): string | null => id.startsWith("bea:") ? beaMix
 /** The fields of an answer about ONE series: every notice that is for it, as one text; {} when there is none.
  *  `data_warning_scope` is there when the text is not (only) about the whole source. */
 export function seriesWarning(id: string): { data_warning?: string; data_warning_scope?: "series" } {
+  if (beaRegionalNote(id)) return {};                          // a repaired table: the notice about zeros is not for it
   const mine = noticesOf(id.split(":")[0]).filter((n) => !n.scope || inScope(n, id));
   const own = ownWarning(id);
   if (!mine.length && !own) return {};
   return { data_warning: [...(own ? [own] : []), ...mine.map(words)].join(" "), ...(own || mine.some((n) => n.scope) ? { data_warning_scope: "series" as const } : {}) };
 }
 
-/** Which part of its table a series is: the full text and the short mark; {} when there is no note. */
+/** Which part of its table a series is: the full text and the short mark; {} when there is no note. A repaired BEA table has only a text. */
 export function seriesNote(id: string): { data_note?: string; data_mark?: string } {
+  const bea = beaRegionalNote(id);
+  if (bea) return { data_note: bea };
   for (const n of notesOf(id.split(":")[0])) {
     const [w, mark] = (n.scope?.ids ? idsOf(n.scope.ids).get(id) ?? "" : "").split("\t");
     if (w && mark) return { data_note: `${n.title} ${n.own!.replace("{words}", () => w)} ${n.action}`, data_mark: mark };

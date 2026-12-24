@@ -237,14 +237,14 @@ def test_the_admitted_units():
 
 
 # ---- held until a proved copy of the store file exists (ask_again.NEEDS_COPY)
-HELD = {"wgi"} | {f"fao_{s}" for s in ("ep", "fo", "ga", "gb", "ge", "gf", "gn", "gr", "gt", "gy", "ic", "oa", "qa", "qcl", "ql",
+HELD = {"wgi", "etr", "ppi"} | {f"fao_{s}" for s in ("ep", "fo", "ga", "gb", "ge", "gf", "gn", "gr", "gt", "gy", "ic", "oa", "qa", "qcl", "ql",
                                        "qp", "rp", "et", "pp")}
 REAL_NEEDS_COPY = ask_again.NEEDS_COPY
 
 
 def test_the_list_of_units_without_a_copy():
     """A name goes out when a proved copy of its store file exists, and then out of here too."""
-    assert REAL_NEEDS_COPY == HELD and len(HELD) == 20
+    assert REAL_NEEDS_COPY == HELD and len(HELD) == 22
     reg = {e["source_id"]: e for e in registry.load()["sources"]}
     assert all(reg[s]["cadence"] in ask_again.WAIT_DAYS for s in HELD)
 
