@@ -12,6 +12,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from updater import desktop_passes as dp  # noqa: E402
+from updater import pass_runs  # noqa: E402
 
 NOW = dt.datetime(2027, 1, 5, 20, 5, tzinfo=dt.timezone.utc)
 GOOD = {"day": "2027-01-05", "started": "2027-01-05T12:00:00Z", "ended": "2027-01-05T15:00:00Z", "done": True,
@@ -50,7 +51,7 @@ def test_D3_the_writers_verdict_decides_and_not_the_exit_code():
 @pytest.mark.parametrize("rc, end, words", [
     (1, "done", "dates of published CSVs are lost"), (1, "clock", "RUN FAILURE"), (1, "nothing_due", "RUN FAILURE"),
     (2, "failed", "asked no source"), (124, "failed", "the launcher stopped the updater"),
-    (-1073741819, "failed", dp.EXIT_OTHER)])
+    (-1073741819, "failed", pass_runs.EXIT_OTHER)])
 def test_a_code_that_is_not_0_is_said_with_its_meaning_also_on_a_good_pass(rc, end, words):
     for good in (True, False):
         s = line(end=end, rc=rc, good=good)
@@ -60,7 +61,7 @@ def test_a_code_that_is_not_0_is_said_with_its_meaning_also_on_a_good_pass(rc, e
 
 def test_no_code_and_a_pass_that_has_not_ended_get_no_meaning():
     assert "exit" not in line(rc=None) and "exit" not in line(rc=1, ended=None)
-    assert dp.EXIT_OTHER not in line(rc="unknown", good=False)
+    assert pass_runs.EXIT_OTHER not in line(rc="unknown", good=False)
 
 
 def test_the_reason_is_printed_and_only_a_running_updater_needs_a_person():
@@ -266,7 +267,8 @@ def test_the_file_of_this_machine_wins_over_the_beat(tmp_path):
 
 def test_an_unreadable_beat_still_gives_every_line(tmp_path):
     out = dp.section({"unreadable": "x"}, [part("ok")], NOW, split, logs=str(tmp_path))
-    assert "small pass" in out[0] and "big pass" in out[1] and "Catalogue shown to users" in out[2]
+    assert "small pass" in out[0] and "big pass" in out[1]
+    assert "runs of the updater: no list" in out[2] and "Catalogue shown to users" in out[3]
 
 
 def test_the_runner_uses_the_names_of_this_table():

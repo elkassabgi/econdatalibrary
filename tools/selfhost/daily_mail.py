@@ -76,8 +76,11 @@ def main(argv=None) -> int:
                                to=os.environ.get("DIGEST_TO") or "admin@hfdatalibrary.com",
                                user_agent="econdatalibrary-digest/1.0", log=lambda m: print(f"[daily-mail] {m}", flush=True))
     else:
-        from updater import send_digest
+        from updater import pass_runs, send_digest
+        built = dt.datetime.now(dt.timezone.utc)
         how = send_digest.main(selfhost=doc)
+        if how in SENT:         # the next report begins here; the short mail has no line of a pass, so it does not count
+            pass_runs.report_was_built(built, os.path.dirname(os.path.abspath(a.result)))
     return 0 if write_result(a.result, day, how or "failed") else 3
 
 

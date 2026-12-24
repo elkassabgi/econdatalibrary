@@ -13,6 +13,8 @@ import json
 import os
 import re
 
+from updater import pass_runs
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOGS = os.path.join(ROOT, "logs")
 
@@ -106,23 +108,13 @@ def _reason_text(text, split) -> str:
                   lambda m: m.group(0) if split([m.group(1)])[0] else "(not named, left out", str(text or ""))
 
 
-# What a code that is not 0 means, one sentence each. A source that fails gives 0: it has its own line in the mail.
-EXIT_MEANS = {
-    1: "the updater ended with an error (dates of published CSVs are lost, a crash of the csv retry drain is not on record, a live "
-       "source has no adapter that runs, or it broke off): look for RUN FAILURE or Traceback in the newest logs/local_heavy_updater_*.err.log",
-    2: "the updater refused its command and asked no source",
-    124: "the launcher stopped the updater",
-}
-EXIT_OTHER = "the process of the updater crashed, or another program ended it"
-
-
 def _exit_text(rec) -> str:
     """"exit 1: <meaning>", or '' for code 0, for no code, and for a pass that its own clock stopped (124), which is no
     fault. Said also when the pass is good: `good` says that it advanced something, and dates can be lost all the same."""
     rc = rec.get("rc")
     if not isinstance(rc, int) or rc == 0 or (rc == 124 and rec.get("end") == "clock"):
         return ""
-    return f"exit {rc}: {EXIT_MEANS.get(rc, EXIT_OTHER)}"
+    return f"exit {rc}: {pass_runs.meaning(rc)}"
 
 
 def _why(rec, split) -> str:
@@ -262,15 +254,15 @@ def section(beat, parts, now, split, logs: str | None = None) -> list:
     guard beat when there is no file; the two verdicts and the two name lists come from the beat."""
     beat = beat if isinstance(beat, dict) and "unreadable" not in beat else {}
     in_beat = beat.get(BEAT_PASSES) if isinstance(beat.get(BEAT_PASSES), dict) else {}
-    out = []
-    for which in PASSES:
+    out, recs = [], {}
+    for which in (*PASSES, "second"):
         rec = read_record(which, logs)
-        out.append(pass_line(which, rec if rec is not None else in_beat.get(which), now, split,
-                             beat.get(BEAT_PROBLEM.format(which))))
-    second = read_record("second", logs)
-    second = second if second is not None else in_beat.get("second")
-    if second is not None:                                            # it runs only when there is something to do again
-        out.insert(1, pass_line("second", second, now, split))
+        recs[which] = rec if rec is not None else in_beat.get(which)
+    for which in PASSES:
+        out.append(pass_line(which, recs[which], now, split, beat.get(BEAT_PROBLEM.format(which))))
+    if recs["second"] is not None:                                    # it runs only when there is something to do again
+        out.insert(1, pass_line("second", recs["second"], now, split))
+    out += pass_runs.lines(recs, now, logs or LOGS)                   # a record holds the last process of its pass only
     if beat.get(BEAT_STARVED):
         out.append(f"  ATTENTION daily sources without an update: {_starved_text(beat[BEAT_STARVED], split)}")
     if beat.get(BEAT_NEVER_FINISH):

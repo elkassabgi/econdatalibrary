@@ -407,11 +407,15 @@ class StateStore:
         """One more crash of this source's drain: the last reason, the first and last time, and how many."""
         reason = " ".join(no_request_query(reason).split())[:200].encode("ascii", "backslashreplace").decode()
         now = now_utc()
-        self.db.execute(
-            "INSERT INTO csv_drain_crash(source_id,reason,first_utc,last_utc,crashes) VALUES(?,?,?,?,1) "
-            "ON CONFLICT(source_id) DO UPDATE SET reason=excluded.reason, last_utc=excluded.last_utc, "
-            "crashes=csv_drain_crash.crashes+1, quiet=0", (source_id, reason, now, now))
-        self.db.commit()
+        try:
+            self.db.execute(
+                "INSERT INTO csv_drain_crash(source_id,reason,first_utc,last_utc,crashes) VALUES(?,?,?,?,1) "
+                "ON CONFLICT(source_id) DO UPDATE SET reason=excluded.reason, last_utc=excluded.last_utc, "
+                "crashes=csv_drain_crash.crashes+1, quiet=0", (source_id, reason, now, now))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()          # an open transaction would keep the next connection out
+            raise
 
     def note_csv_drain_quiet(self, source_id):
         """One more drain that tried ids without a crash; after CSV_DRAIN_QUIET of them the crash row goes away."""

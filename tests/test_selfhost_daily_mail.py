@@ -102,6 +102,21 @@ def test_the_full_mail_hands_the_checks_to_the_report(mail, monkeypatch):
     assert run("unused")[0] == 3, "a report that does not say how the mail went is not a confirmed mail"
 
 
+def test_only_a_confirmed_full_report_moves_the_start_of_the_next_one(mail, monkeypatch, flag):
+    """updater/pass_runs.py: the short mail has no line of a pass, so a code must still be in the next full report."""
+    from updater import pass_runs
+    run, _ = mail
+    mark = flag / pass_runs.REPORT_FILE
+    run("resend", "--plain", "hung")
+    monkeypatch.setattr(sd, "main", lambda selfhost=None: "failed")
+    run("unused")
+    assert not mark.exists()
+    before = dt.datetime.now(UTC).replace(microsecond=0)
+    monkeypatch.setattr(sd, "main", lambda selfhost=None: "resend")
+    run("unused")
+    assert before <= pass_runs._last_report(str(flag)) <= dt.datetime.now(UTC)
+
+
 # ------------------------------------------------------------------ the report after T0
 def _report(tmp_path, monkeypatch, selfhost, beat, baci=None, backup=([], "  Nightly backup: calm"), switched=1):
     """`switched`: the switch was so many days ago (None = its date is not written)."""
@@ -581,7 +596,7 @@ def test_an_empty_url_fails_and_never_reads_r2(monkeypatch):
 def test_the_mail_side_does_not_open_the_live_catalogue():
     """Review round 7, W5."""
     for rel in ("tools/selfhost/check_served_counts.py", "tools/selfhost/served_generation.py",
-                "tools/selfhost/daily_mail.py", "updater/desktop_passes.py"):
+                "tools/selfhost/daily_mail.py", "updater/desktop_passes.py", "updater/pass_runs.py"):
         with open(os.path.join(ROOT, *rel.split("/")), encoding="utf-8") as fh:
             src = fh.read()
         assert "catalog_path" not in src and "catalog.db" not in src, rel

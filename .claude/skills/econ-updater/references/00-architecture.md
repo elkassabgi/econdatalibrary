@@ -64,6 +64,9 @@ small pass and at 14:00 at the latest, without the writer lock (state.db is open
   each failing source, because `selfhost-watch.yml` prints a red gate only as a note.
 - The day is stamped only after a mail service confirmed the mail. Records: `logs/daily_gate.last.json`, `logs/daily_gate_*.log`.
 - `selfhost-watch.yml` (GitHub) is an off-machine reader of the guard beat.
+- Exit codes of the passes: `logs/desktop_pass_runs.jsonl` has two lines for each run of the updater (start; end with the code).
+  `logs/desktop_pass_*.last.json` holds the last process of a pass only. The mail shows each code that is not 0 since the last
+  full report (`logs/daily_report.last.json`). A run without an end line is not good. Code and words: `updater/pass_runs.py`.
 - The nightly backup: `updater/backup_state.py` asks `backup_restore.py status --json` and reads `logs/nightly_backup.last.json`.
   That record holds one night. BEFORE A RESTORE read `nightly_runs.jsonl` in the folder of the sets: one line for each run, with
   `beside_gate`. `yes` = the record of the value check in that set can be of two runs; `unknown` or no line = not known. The mail

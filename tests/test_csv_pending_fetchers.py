@@ -680,12 +680,17 @@ def test_a_crash_that_the_state_does_not_take_is_recorded_at_the_end_or_ends_the
     def go():
         return orchestrate.run_once(sources=["fed_board"], store=fed.state, blob=object())
     if fault == "always" and t0:
+        real = orchestrate._record_drain_crashes_again
+        # a unit that this pass did: its line must be in the log all the same
+        monkeypatch.setattr(orchestrate, "_record_drain_crashes_again", lambda st: (
+            sys._getframe(1).f_locals["results"].append(("fed_board/planted", "ok")), real(st))[1])
         with pytest.raises(SystemExit, match="RUN FAILURE: the csv retry drain crashed for 1 source"):
             go()
     else:
         assert go() == []
     out = capsys.readouterr().out
     assert "could NOT be recorded" in out and ("NOT ON RECORD" in out) is (fault == "always")
+    assert ("  ok               fed_board/planted" in out) is (fault == "always" and t0)
     assert [r["source_id"] for r in fed.state.csv_drain_crashes()] == (["fed_board"] if fault == "once" else [])
     assert orchestrate._DRAIN_UNRECORDED == {}
 

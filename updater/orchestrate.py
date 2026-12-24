@@ -5615,6 +5615,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             f"`live: true` from registry.yaml (no silent skips inside the rollout perimeter, §5.3)")
     _end_csv_misses_hold()           # the run's hold decision ends with the run (a later caller HOLDS)
     if _no_record and coverage_dates.active():       # after T0; before it, the log line above
+        for k, s in results:                         # the CLI's list won't get the chance
+            print(f"  {s:16} {k}", flush=True)
         raise SystemExit(f"[orchestrator] RUN FAILURE: the csv retry drain crashed for {len(_no_record)} source(s) and the "
                          f"state did not take the record, see NOT ON RECORD above")
     return results

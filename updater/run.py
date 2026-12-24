@@ -609,6 +609,19 @@ def paused_in_scope(entries, sources, strategies, cadences, live_only: bool, all
 
 
 def main():
+    """The updater. After T0 each run for a desktop pass keeps its own line with its exit code (updater/pass_runs.py): the
+    launcher's record holds the last process of a pass only."""
+    from . import pass_runs                                                 # noqa: PLC0415
+    line = pass_runs.Run()
+    try:
+        _main(line)
+    except BaseException as e:
+        line.end(pass_runs.exit_code(e) if isinstance(e, SystemExit) else 1)
+        raise
+    line.end(0)
+
+
+def _main(line):
     ap = argparse.ArgumentParser(description="Aqueduct continuous-update runner")
     ap.add_argument("--source", action="append", help="limit to source_id (repeatable)")
     ap.add_argument("--strategy", action="append", help="limit to strategy (repeatable)")
@@ -652,6 +665,9 @@ def main():
     except Exception:                                              # noqa: BLE001
         pass          # a version banner must never be the reason a run does not start
 
+    from core import cutover                                                # noqa: PLC0415
+    if a.desktop_pass and not a.dry and cutover.is_cut_over():
+        line.begin(a.desktop_pass, a.pass_day)              # before the preflight, so a refused start has its line too
     selfhosted = _selfhost_preflight(a)
 
     if a.pull_state and a.push_state:
