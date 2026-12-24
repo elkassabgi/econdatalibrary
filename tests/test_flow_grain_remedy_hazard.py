@@ -15,6 +15,7 @@ Pinned here, each with a negative control:
      retry drain calls derive exactly as for `series`.
 """
 import ast
+import json
 import os
 import sys
 import types
@@ -63,6 +64,7 @@ def _bulk(monkeypatch, *args):
     import derive_csv_bulk as B
     monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", *args])
     cleared = []
+    monkeypatch.setattr(B.csv_proof, "started_of", lambda *a: "2026-01-01T00:00:00+00:00")
     monkeypatch.setattr(B, "_durable_clear", lambda src, **kw: cleared.append(src) or True)
     # past every refusal the tool imports duckdb first: make that the observable "the checks let it through"
     monkeypatch.setitem(sys.modules, "duckdb", None)
@@ -121,7 +123,7 @@ def test_bulk_tool_series_source_still_passes_the_checks(monkeypatch, capsys):
     assert "REFUSING" not in capsys.readouterr().out and cleared == []
 
 
-def test_bulk_tool_refuses_campaigns_when_the_resolver_cannot_be_read(monkeypatch, capsys):
+def test_bulk_tool_refuses_campaigns_when_the_resolver_cannot_be_read(tmp_path, monkeypatch, capsys):
     import econdl
     monkeypatch.delattr(econdl, "_resolve", raising=False)
     monkeypatch.setitem(sys.modules, "econdl._resolve", None)
@@ -129,6 +131,14 @@ def test_bulk_tool_refuses_campaigns_when_the_resolver_cannot_be_read(monkeypatc
     assert B.main() == 2 and "cannot read the resolver" in capsys.readouterr().out and cleared == []
     B, cleared = _bulk(monkeypatch, "--source", "abs", "--clear-owed-only")
     assert B.main() == 0 and cleared == ["abs"]
+    # bea: its proof names the ids without a published number, and the clear gets them without the resolver
+    proof = tmp_path / "proof.json"
+    proof.write_text(json.dumps({"source": "bea", "started": "2026-01-01T00:00:00+00:00", "owed": 3, "written": 1,
+                                 "no_number": ["bea:X:1", "bea:X:2"]}), encoding="utf-8")
+    got = {}
+    B, _cleared = _bulk(monkeypatch, "--source", "bea", "--clear-owed-only", "--proof", str(proof))
+    monkeypatch.setattr(B, "_durable_clear", lambda src, **kw: got.update(kw, src=src) or True)
+    assert B.main() == 0 and (got["src"], got["no_number"]) == ("bea", ["bea:X:1", "bea:X:2"])
 
 
 # ---------------------------------------------------------------- 3. the health gate

@@ -126,7 +126,7 @@ def world(tmp_path, monkeypatch):
         f"- source_id: {SRC}\n  strategy: overwrite_if_changed\n"
         f"- source_id: {LOCAL_SRC}\n  strategy: overwrite_if_changed\n  run_location: local\n"
         "- source_id: _named\n  out_dir: _otherdir\n  run_location: local\n"
-        "- source_id: _elsewhere\n  out_dir: _notthisdir\n",
+        "- source_id: _elsewhere\n  out_dir: _notthisdir\n  second_dirs: [_twin]\n",
         encoding="utf-8")
     monkeypatch.setattr(ms, "REGISTRY_PATH", str(reg), raising=False)   # absent before this change
     objects = {}
@@ -339,6 +339,7 @@ def test_authority_a_source_id_with_its_out_dir_elsewhere_does_not_own_the_direc
     ok, why = ms.r2_authoritative("_elsewhere")
     assert ok is False and "no updater/registry.yaml entry" in why
     assert ms.r2_authoritative("_notthisdir")[0] is True
+    assert ms.r2_authoritative("_twin")[0] is True                               # the second folder of the same program
 
 
 def test_authority_unknown_source_is_refused(world):

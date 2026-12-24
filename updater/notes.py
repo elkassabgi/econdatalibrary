@@ -19,8 +19,16 @@ UNHOMED_NOTE = "csv debt has NO HOME"
 # used must not contain them (cnb's failure sentence says "fallback failed").
 FALLBACK_USED_NOTE = "fallback used"
 
+# A segment that holds these words names served tables that are NEW among those the publisher's file no longer has
+# (usda, updater/usda_csv_batch._gone). An ok row of the mail shows no message, so send_digest looks for the words.
+TABLES_GONE_NOTE = "served tables gone from the publisher's file"
 # A segment that starts with this says: the source owes only things that it cannot get, and its other units rest -
 # "rest note: N units not asked until DATE" (fetchers/_common.py RotationCycle, "THE REST"). Written on EVERY pass of
 # the rest, the one that begins it included. It is no failure (base.NON_FAILURE_NOTES); health's rule U does not
 # read such a pass as all-failed; send_digest.rest_lines prints it in the mail. Keep it free of "; ".
 REST_NOTE = "rest note:"
+
+# A segment that starts with this says: the publisher still answers for these tables and does not update them any more.
+# A request for new rows then ends well and brings none, so nothing else shows it. No request failed, so it is no failure
+# (base.NON_FAILURE_NOTES); send_digest.stopped_lines prints it in the mail. Keep it free of "; ".
+STOPPED_NOTE = "stopped note:"

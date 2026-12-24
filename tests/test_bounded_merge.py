@@ -485,6 +485,7 @@ def test_duckdb_reporting_the_timeout_as_query_interrupted_still_ends_the_sweep(
     timers = []
     ended = []                      # per endless query: was the alarm's flag set when it stopped?
     lost = threading.Event()        # the safety limit stopped it, not the alarm
+    order = []                      # what the merge does with the connection after the alarm
 
     def _later(seconds, fn, *args):
         t = threading.Timer(seconds, fn, args)
@@ -529,6 +530,15 @@ def test_duckdb_reporting_the_timeout_as_query_interrupted_still_ends_the_sweep(
                 ended.append(orchestrate.UNIT_TIMEOUT_FIRED)
             raise AssertionError("the endless query ended by itself")
 
+        def interrupt(self):
+            order.append("interrupt")
+            self._con.interrupt()
+
+        def close(self):
+            order.append("close")
+            self._con.interrupt()                         # a merge that forgets it fails below; it does not hang here
+            self._con.close()
+
     real_connect = duckdb.connect
     monkeypatch.setattr(duckdb, "connect", lambda *a, **k: _Con(real_connect(*a, **k)))
     try:
@@ -545,6 +555,7 @@ def test_duckdb_reporting_the_timeout_as_query_interrupted_still_ends_the_sweep(
             signal.signal(signal.SIGINT, signal.default_int_handler)
     assert not lost.is_set(), "the alarm did not stop the query; the safety limit did"
     assert ended == [True], f"the alarm must fire inside the merge's query, once: {ended}"
+    assert order == ["interrupt", "close"], "close() alone waits for the threads of a query that never ends"
     assert fetched == ["big"], f"the sweep ran on after the timeout: {fetched}"
     assert stored.read_bytes() == before, "the interrupted merge changed the stored file"
 

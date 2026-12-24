@@ -14,7 +14,7 @@ FLOW, AGENCY, SOURCE = "PI", "IMF.STA", "imf_pi_direct"
 
 
 def current_vintage(unit):
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def update(unit, us):

@@ -86,7 +86,7 @@ Order matters: catalogue → derive → R2-catalog refresh → D1 → util.ts �
    Proof: `done: N series streamed, put N, skipped 0, errors 0` (exit 1 if any errors, tools/derive_csv_bulk.py:319-321).
    - Add `--qualify-with-shard` for sources whose **catalogue ids carry the store shard** (fed_board, fhfa) — deriving bare keys writes every CSV to the wrong R2 object and the catalogue lists series whose downloads all 404 (tools/derive_csv_bulk.py:119-124,159-161).
    - For non-qualified sharded sources the tool checks shards share no `series_key` and stops loudly if they do — the second shard would silently overwrite the first with a partial history (tools/derive_csv_bulk.py:126-147).
-   - Incremental / re-derive path: `python core/derive_csv.py --source <sid> --bucket econ-data` with `--skip-newer-than <ISO8601Z>` to resume a re-derive campaign (`--skip-existing` skips *everything* on a re-derive because every key already exists; core/derive_csv.py:93-97,149-178).
+   - Incremental / re-derive path: `python core/derive_csv.py --source <sid> --bucket econ-data` with `--skip-newer-than <ISO8601Z>` to resume a re-derive campaign (`--skip-existing` skips *everything* on a re-derive because every key already exists; core/derive_csv.py:93-97,149-178). Only `--only all` (every catalogued id of `--source`, each store file compared with R2) can prove a full re-derive debt paid; without `--only` the tool looks at a sample and makes no proof.
 
 3. **Refresh the R2 catalog copy** — Checklist D. Without it the CI coherence step cannot map the new series and the source demotes to "csv coherence unmet" every run, forever (tools/refresh_r2_catalog.py:3-10).
 
@@ -163,14 +163,21 @@ line knows the grain since `3fb38d78d`; before that it printed the bulk command 
    # changed set = store parquets with R2 LastModified >= the run start (8 LIST calls), NOT footer_diff's BEHIND list
    #   (a footer cannot see a same-period value revision, R549)
    # 1. mirror exactly those flows from R2 (md5 == single-part ETag per file; keep the superseded copies)
-   # 2. derive them at flow grain — exit 0 is NOT a verdict, main() returns None:
+   # 2. derive them at flow grain — exit 1 = a CSV was not written (logs/csv_not_written_<sid>.txt names the ids);
+   #    exit 0 says that they were written, step 3 is the verdict:
    python -m core.derive_csv --bucket econ-data --source <sid> --only <file of catalogue ids, one per line>
    #    require:  --only: selected N of M catalog series (N ids requested)   [no "REQUESTED IDS ARE NOT IN THE CATALOGUE"]
    #              to derive: N  (already present: 0)
    #              done: put N series CSVs, skipped 0 existing, 0 unresolvable
    # 3. read EVERY served CSV back and byte-compare it to a CSV derived from R2's OWN parquet in a separate
    #    ECONDL_DATA root — never the mirror (R385); rows/max-date are a summary, never the verdict
-   # 4. only then, in a window where BOTH updater workflows are idle and the next cron is >= 60 min away:
+   # 4. THE PROOF. The owed row names no ids, so it owes EVERY catalogued CSV, and a list of ids pays nothing:
+   python -m core.derive_csv --bucket econ-data --source <sid> --only all
+   #    It compares EVERY store file with R2 before the first CSV, and compares each CSV before the upload. When all are
+   #    written it leaves logs/csv_complete_<sid>.json. --clear-owed-only refuses without this file, and when the run
+   #    began before the row was booked. No file is made with --limit, --shard, --skip-existing or a vouched file, nor
+   #    with --skip-newer-than when a store file is younger than the cutoff.
+   # 5. only then, in a window where BOTH updater workflows are idle and the next cron is >= 60 min away:
    python tools/derive_csv_bulk.py --source <sid> --clear-owed-only     # pull -> clear -> push (CAS); lock-refused
    ```
    Proof of the clear is the printed `full_rederive_owed cleared for <sid> and pushed`; it removes the OWED

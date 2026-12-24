@@ -170,6 +170,13 @@ def complete(con, source):
                 print(f"  {source}: NO series_key/idbank column ({cols}) — skip"); return 0
         for v in blob.read_table(path, columns=[key_col]).column(key_col).to_pylist():
             keys.add(str(v))
+    from jobs import ingest_imf_direct as ing                         # noqa: PLC0415
+    from updater import key_form                                      # noqa: PLC0415
+    _public, _copies = key_form.split_retired(keys, *ing.key_forms(source))
+    if _copies:
+        print(f"  {source}: NOT catalogued: {len(_copies):,} key(s) of the retired key form, a copy of the "
+              f"public series")
+        keys = set(_public)
 
     missing = sorted(k for k in keys
                      if not any(i in existing for i in catalogue_ids_for(source, k)))

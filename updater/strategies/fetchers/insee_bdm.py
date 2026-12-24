@@ -33,6 +33,18 @@ Incremental (sdmx_delta / date-tail). Each on-disk dataflow file is a SUB-UNIT:
 INSEE BDM does NOT reliably honor ?updatedAfter (it returns the full series), so we do
 not depend on it; the year-tail startPeriod is the cheap delta primitive.
 
+THE CHANGED SET (2026-12-23). merge_and_write returns the rows of the whole FILE, not the rows it added. The loop read
+it as "net-new rows" (`if n > 0`), so every series that INSEE returned was reported as changed on every pass: about
+76,500 ids, of which the pass of 2026-12-23 found 96% of the 38,096 it derived already current, and it booked the
+38,436 that its derive budget did not reach. Now Result.changed_keys holds only the idbanks whose stored value the
+merge changed (a new series, a new period, another value inside the re-fetched years). series_cursors still names every
+returned series, for the freshness figures. The changed idbanks stay on an owed mark (_owed_mark.py) until the
+orchestrator has recorded the pass. Before each merge the mark takes ALL idbanks that this flow returned, so a kill at
+any point leaves a mark that names at least every changed one. A structural break in one flow no longer loses the
+changes of the others: the pass is `partial` as before and hands them over.
+NOT changed by this: a value revised before the re-fetched years is not seen at all, and a value that INSEE removed
+stays stored (the merge never shrinks), so neither is reported.
+
 HONEST-STATUS CONTRACT (Tally + finalize):
   Per dataflow sub-unit we record:
     added_unit(n)    rows merged for the flow (n>0 new, n==0 empty)
@@ -66,6 +78,7 @@ from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import Tally, _named, finalize, TransientStreak
+from ._owed_mark import ALL, OWED, OwedMark
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com",
       "Accept": "application/xml"}
@@ -222,6 +235,19 @@ def _parse_obs(root, flow_id):
     return idbanks, dates, values, n_series
 
 
+def _all_idbanks(out_dir, pfiles) -> dict:
+    """{idbank: last obs_date} of every stored series: what a pass hands over when it cannot tell which are owed."""
+    out = {}
+    for fn in pfiles:
+        t = blob.read_table(os.path.join(out_dir, fn), columns=["idbank", "obs_date"])
+        g = t.group_by("idbank").aggregate([("obs_date", "max")])
+        for k, d in zip(g.column("idbank").to_pylist(), g.column("obs_date_max").to_pylist()):
+            iso = str(d) if d is not None else None
+            if out.get(k) is None or (iso is not None and iso > out[k]):
+                out[k] = iso
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # the frequency that INSEE states for each series
 # --------------------------------------------------------------------------- #
@@ -294,12 +320,17 @@ def update(unit, since) -> Result:
     if not pfiles:
         raise DefinitiveError(f"no insee_bdm parquet files under {out_dir}")
 
+    # Before anything can return: what does an earlier pass still owe?
+    mark = OwedMark(out_dir, SOURCE)
+    owes, owed_keys, _prior = mark.debt(lambda: sum(blob.row_count(os.path.join(out_dir, f)) for f in pfiles))
+
     sess = requests.Session()
     tally = Tally()
     total = 0
     maxd = None
     frontier = None                # max on-disk boundary across flows (last_obs on a fully-quiet run)
-    changed: dict[str, str] = {}   # IDBANK -> max obs_date, ONLY for flows that gained net-new rows.
+    returned: dict[str, str] = {}  # IDBANK -> the flow's max obs_date, for every series INSEE returned (cursors).
+    changed: dict = {}             # IDBANK -> last changed obs_date, ONLY where the merge changed a stored value.
     # Keyed by idbank, NOT flow_id: the catalog series_id is 'insee_bdm:<idbank>', so a flow-keyed
     # cursor never maps and the CSV-coherence gate demotes every run to partial (101,768 series >
     # the 5,000 derive-all cap, so derive-all can't rescue it). (verified: csv_coherence diag)
@@ -429,7 +460,17 @@ def update(unit, since) -> Result:
             "dataflow": pa.array([flow_id] * len(idbanks), pa.string()),
         })
 
-        n, md = merge.merge_and_write(path, new_tbl, mode="merge", dedup_keys=DEDUP)
+        # The mark first (see THE CHANGED SET above); if it cannot be stored, this flow is not merged.
+        if not mark.save(OWED, ALL if owed_keys is ALL else owed_keys | set(changed) | set(idbanks)):
+            tally.transient_unit(f"{flow_id}: owed mark not stored - not merged")
+            total += before
+            time.sleep(RATE)
+            continue
+        n, md, chg = merge.merge_and_write(path, new_tbl, mode="merge", dedup_keys=DEDUP,
+                                           report_changed_keys=True, changed_keys_cap=max(new_tbl.num_rows, 1))
+        for ib, d in chg.items():
+            if changed.get(ib) is None or (d is not None and d > changed[ib]):
+                changed[ib] = d
         total += n
         # A flow that returned real Obs from a 200 is a SUCCESSFUL sub-unit (data
         # flowed), even when the year-tail overlaps fully and the merge nets zero new
@@ -441,14 +482,8 @@ def update(unit, since) -> Result:
         if md:
             if maxd is None or md > maxd:
                 maxd = md
-            if n > 0:
-                # Net-new rows landed -> this flow's series changed. Report each returned
-                # series by IDBANK (dict assignment dedups) so the coherence gate maps them
-                # to 'insee_bdm:<idbank>' and re-derives their CSVs. Bounded to the flows that
-                # actually gained data (n>0), not every active flow, so the changed-set stays
-                # small; pure value revisions with no new row are picked up on the next run.
-                for ib in idbanks:
-                    changed[ib] = md
+            for ib in idbanks:
+                returned[ib] = md
         time.sleep(RATE)
 
     if maxd is None:
@@ -468,5 +503,25 @@ def update(unit, since) -> Result:
     # empty_window_floor = (#sub-units) - 1, per the contract: only a near-total
     # all-empty window trips the wholesale-break floor; precise structural breaks are
     # already caught per-flow via tally.structural_unit().
-    return finalize(tally, total, maxd, source=SOURCE, series_cursors=changed,
-                    empty_window_floor=len(pfiles) - 1)
+    if owes and owed_keys is ALL:
+        hand = {**_all_idbanks(out_dir, pfiles), **changed}
+    else:
+        hand = {**dict.fromkeys(owed_keys), **changed}
+    keys = ALL if owed_keys is ALL else set(hand)
+    mark.save(OWED if hand else None, keys)          # a failed save leaves a wider mark: too much, never too little
+    print(f"[insee_bdm] {len(changed):,} of {len(returned):,} returned series changed; {len(hand):,} handed to the CSV "
+          f"step", flush=True)
+    try:
+        res = finalize(tally, total, maxd, source=SOURCE, series_cursors=returned,
+                       empty_window_floor=len(pfiles) - 1)
+    except DefinitiveError as e:
+        if not hand:
+            raise
+        res = Result(status="partial", obs=total, last_obs_date=maxd, new_vintage="date-tail",
+                     series_cursors=returned, error=str(e))
+    res.changed_keys = hand
+    if not hand:
+        return res
+    if res.status == "no_change":                    # nothing new, but keys are owed: the CSV step must run
+        res.status = "ok"
+    return mark.hand_over(res, keys)

@@ -7,6 +7,7 @@
 #   description_key:        list of bulleted caveats a researcher MUST know.
 #   description_processing: what the Elkassabgi Data Library did to the raw source.
 #   citation_short / citation_long: PRODUCER FIRST, library "compiled by" second.
+#   managed_by:             a program that writes this source's texts itself; the builder skips the source.
 #
 # Rule: never invent a caveat. Omit description_key for a source with no known
 # material caveat; the builder still derives a producer-first citation from the
@@ -190,3 +191,28 @@ sources:
     citation_long: >-
       Wikidata. Retrieved from https://www.wikidata.org. Compiled and redistributed by the
       Elkassabgi Data Library.
+
+  # ---- the six sources of tools/source_citations/texts.tsv (the reviewed texts; a test compares the two files) ----
+  fao_ga:
+    citation_short: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Crop Residues (domain GA)."
+    citation_long: "FAO. FAOSTAT: Emissions — Agriculture: Crop Residues (domain GA). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library."
+  fao_gb:
+    citation_short: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Burning — Crop Residues (domain GB)."
+    citation_long: "FAO. FAOSTAT: Emissions — Agriculture: Burning — Crop Residues (domain GB). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library."
+  fao_ge:
+    citation_short: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Enteric Fermentation (domain GE)."
+    citation_long: "FAO. FAOSTAT: Emissions — Agriculture: Enteric Fermentation (domain GE). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library."
+  fao_qp:
+    citation_short: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Production: Livestock processed (domain QP)."
+    citation_long: "FAO. FAOSTAT: Production: Livestock processed (domain QP). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library."
+  fao_rp:
+    citation_short: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Pesticides Use (domain RP)."
+    citation_long: "FAO. FAOSTAT: Land, Inputs and Sustainability: Pesticides Use (domain RP). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library."
+  maddison:
+    citation_short: "Groningen Growth and Development Centre (GGDC), University of Groningen — Maddison Project Database."
+    citation_long: "Maddison Project Database, version 2020. Bolt, Jutta and Jan Luiten van Zanden (2020), \"Maddison style estimates of the evolution of the world economy. A new 2020 update\". Retrieved from https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020. Compiled and redistributed by the Elkassabgi Data Library."
+
+  # The texts of cepii_baci name the release in the store and the date that CEPII states for it, so the program that loads
+  # the data writes them. core/build_series_metadata.py leaves this source alone.
+  cepii_baci:
+    managed_by: tools/catalog_cepii_baci.py

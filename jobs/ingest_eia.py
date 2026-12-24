@@ -59,6 +59,8 @@ import requests
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 RAW = os.path.join(ROOT, "data", "raw", "eia")
+sys.path.insert(0, ROOT)
+from core.atomic import replacing  # noqa: E402
 OUT = os.path.join(ROOT, "data", "clean_full", "eia")
 META = os.path.join(OUT, "_meta")
 MANIFEST_URL = "https://api.eia.gov/bulk/manifest.txt"
@@ -210,19 +212,41 @@ def _s(x):
 # ----------------------------------------------------------------------------
 # parse one dataset zip -> grouped data Parquet + meta Parquet (streamed)
 # ----------------------------------------------------------------------------
-def write_dataset(dataset, zip_path, probe=False):
+def write_dataset(dataset, zip_path, probe=False, before_replace=None):
     """Parse one bulk zip -> one data Parquet + one meta Parquet.
 
-    Returns dict of stats. Streams line-by-line; flushes in BATCH row-groups.
+    Returns dict of stats. The two files take the place of the old ones when they are whole. A zip
+    that gives no observation leaves the old files as they were.
+
+    before_replace(path) is called when the new data file is complete and its rows are counted, and the old one is still
+    in place. If it raises, the old files stay.
     """
+    safe = dataset.replace("/", "_").replace(":", "_")
+    if probe:
+        return _parse_dataset(zip_path, None, None)
+    with replacing(os.path.join(META, safe + ".parquet")) as meta_tmp, \
+            replacing(os.path.join(OUT, safe + ".parquet")) as data_tmp:
+        with pq.ParquetWriter(data_tmp, DATA_SCHEMA, compression="zstd") as writer:
+            stats = _parse_dataset(zip_path, writer, meta_tmp)
+        if stats["n_obs"]:
+            in_file = pq.read_metadata(data_tmp).num_rows
+            if in_file != stats["n_obs"]:
+                raise OSError(f"{dataset}: {in_file:,} rows in the new file, {stats['n_obs']:,} were parsed")
+            if before_replace:
+                before_replace(data_tmp)
+        else:
+            os.remove(data_tmp)
+            if os.path.exists(os.path.join(OUT, safe + ".parquet")) and os.path.exists(meta_tmp):
+                os.remove(meta_tmp)             # the old file stays, and its series file with it
+    return stats
+
+
+def _parse_dataset(zip_path, writer, meta_path):
+    """The parse of write_dataset. Streams line-by-line; flushes in BATCH row-groups. writer None: a probe."""
     import io
     import zipfile
 
-    safe = dataset.replace("/", "_").replace(":", "_")
-    data_path = os.path.join(OUT, safe + ".parquet")
-    meta_path = os.path.join(META, safe + ".parquet")
-
-    writer = None if probe else pq.ParquetWriter(data_path, DATA_SCHEMA, compression="zstd")
+    probe = writer is None
 
     sid_b, date_b, val_b, per_b, fr_b = [], [], [], [], []
     n_obs = n_baddate = n_badval = 0
@@ -312,13 +336,6 @@ def write_dataset(dataset, zip_path, probe=False):
                 m_src.append(_s(o.get("source")))
                 m_nobs.append(ser_obs)
     flush_data()
-    if writer is not None:
-        writer.close()
-        if n_obs == 0:
-            try:
-                os.remove(data_path)
-            except OSError:
-                pass
 
     # write meta sidecar
     if not probe and m_sid:
@@ -349,6 +366,11 @@ def main():
     if "--only" in sys.argv:
         only = set(sys.argv[sys.argv.index("--only") + 1].split(","))
     probe = "--probe" in sys.argv
+    if not probe:
+        sys.path.insert(0, ROOT)
+        from updater import writer_lock                              # noqa: PLC0415
+        from updater.strategies.fetchers import eia as fetcher       # noqa: PLC0415 - it imports this module
+        writer_lock.hold("eia_writer", "jobs/ingest_eia.py")
     skip_dl = "--skip-download" in sys.argv
 
     ds = fetch_manifest()
@@ -381,6 +403,8 @@ def main():
         dl_s = time.time() - t0
 
         # 2) parse -> grouped parquet (streamed)
+        if not probe:
+            fetcher.replaced_by_hand(k)       # its next new file is then reported whole, not compared with this one
         try:
             st = write_dataset(k, zip_path, probe=probe)
         except Exception as e:  # noqa: BLE001

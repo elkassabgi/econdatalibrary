@@ -195,6 +195,29 @@ def _project(table: str, rows: list, cols: list[str], gated: set[str], frozen: s
     return out
 
 
+def _hold_back_owed(conn: sqlite3.Connection, rows: list, cols: list[str]) -> list[tuple]:
+    """The projected rows with last_success_utc not later than the time a FULL RE-DERIVE of the source became owed.
+
+    The public last_updated is last_success_utc, and a reader takes it as the date of the file he downloads. A source
+    with a full_rederive_owed row has CSVs older than its store, and nobody knows which; its quiet passes still moved
+    the date (bls showed 2026-12-19 for CPI while no pass had made that CSV). state.db keeps the true last success:
+    the due clock and the health gate read it there. The date returns when the campaign clears the debt."""
+    if "last_success_utc" not in cols:
+        return rows
+    have = {r[1] for r in conn.execute("PRAGMA table_info(full_rederive_owed)")}
+    if not have:
+        return rows                                       # a hand-built state.db without the table
+    col = "COALESCE(first_noted_utc, noted_utc)" if "first_noted_utc" in have else "noted_utc"
+    owed = {str(s).lower(): t for s, t in conn.execute(f"SELECT source_id, {col} FROM full_rederive_owed") if t}
+    i_sid, i_ok = cols.index("source_id"), cols.index("last_success_utc")
+    out = []
+    for r in rows:
+        t = owed.get(str(r[i_sid]).lower())
+        out.append(tuple(r) if not t or not r[i_ok] or str(r[i_ok]) <= t
+                   else tuple(t if i == i_ok else v for i, v in enumerate(r)))
+    return out
+
+
 def _echo(s: str) -> str:
     """Make wrangler's output printable on THIS stdout, whatever its encoding.
 
@@ -344,7 +367,7 @@ def emit_sql(state_db: str, out_dir: str, gated: set[str] | None = None, catalog
             stmts.append(ddl)  # no-op on the live D1; makes a fresh D1 workable
             raw = conn.execute(f"SELECT {collist} FROM {table}").fetchall()
             recorded[table] = len(_servable(raw, cols, gated))     # what state.db HOLDS, for the zero-row guard
-            rows = _project(table, raw, cols, gated, frozen)
+            rows = _hold_back_owed(conn, _project(table, raw, cols, gated, frozen), cols)
             counts[table] = len(rows)
             for i in range(0, len(rows), ROWS_PER_STMT):
                 chunk = rows[i:i + ROWS_PER_STMT]
@@ -454,7 +477,7 @@ def verify_replay(state_db: str, files: list[str], counts: dict[str, int],
             collist = ", ".join(f'"{c}"' for c in cols)
             q = f"SELECT {collist} FROM {table} ORDER BY {order}"
             ipk = [cols.index(c) for c in pk]
-            want = sorted(_project(table, src.execute(q).fetchall(), cols, gated, frozen),
+            want = sorted(_hold_back_owed(src, _project(table, src.execute(q).fetchall(), cols, gated, frozen), cols),
                           key=lambda r: tuple(r[i] for i in ipk))
             got = mem.execute(q).fetchall()
             # BEFORE the equality test, so this refusal is the one that fires for a gated row: after

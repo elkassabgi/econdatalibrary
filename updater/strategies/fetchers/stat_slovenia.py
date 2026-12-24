@@ -61,7 +61,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, sane_since
+from ._common import SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, publisher_list, sane_since
 
 import sys
 # The shared value-first PxWeb time-axis resolver lives in this repo's core/ package
@@ -347,21 +347,11 @@ def _post_query(sess, table_id: str, body: dict):
 # catalog + per-table on-disk frontier
 # --------------------------------------------------------------------------- #
 def _load_catalog(out_dir: str):
-    """Reuse the ingester's cached catalog (table list). If absent, fetch it from the
-    flat PxWeb listing exactly as the ingester does."""
-    cat_file = os.path.join(out_dir, "_catalog.json")
-    if os.path.exists(cat_file):
-        try:
-            cat = json.load(open(cat_file, encoding="utf-8"))
-            if isinstance(cat, list) and cat:
-                return [t["id"] for t in cat if "id" in t]
-        except (ValueError, OSError):
-            pass
-    # Fallback: re-discover the table list (same call the ingester makes).
+    """The ids of SURS's flat PxWeb listing of now: one request, on every pass (publisher_list)."""
     sess = _session()
     try:
         r = sess.get(f"{BASE}/", timeout=TIMEOUT)
-    except (requests.Timeout, requests.ConnectionError) as e:
+    except requests.RequestException as e:
         raise TransientError(f"{SOURCE} catalog GET: {e}")
     if r.status_code != 200:
         raise TransientError(f"{SOURCE} catalog GET: HTTP {r.status_code}")
@@ -553,7 +543,8 @@ def update(unit, since) -> Result:
     out_dir = _out_dir()
     os.makedirs(out_dir, exist_ok=True)
 
-    table_ids = _load_catalog(out_dir)
+    tally = Tally()
+    table_ids = publisher_list(out_dir, lambda: _load_catalog(out_dir), tally, SOURCE)
     if not table_ids:
         raise DefinitiveError(f"{SOURCE}: empty table catalog")
 
@@ -573,8 +564,8 @@ def update(unit, since) -> Result:
     by_group: dict = defaultdict(list)
     for tid in table_ids:
         by_group[_group_of(tid)].append(tid)
-    # WHAT WE HOLD IS ASKED TOO, not only what SURS lists (2026-12-23). On a cloud runner there is no _catalog.json,
-    # so the list is SURS's own of today: a table that left it was never asked and stood still in silence. Here a
+    # WHAT WE HOLD IS ASKED TOO, not only what SURS lists (2026-12-23). The list is
+    # SURS's own of today: a table that left it was never asked and stood still in silence. Here a
     # group that left the list with all its tables; in the loop, the single tables.
     subset = bool(only or limit)                 # the live test's small run asks what it was told, no more
     if not subset:
@@ -582,7 +573,6 @@ def update(unit, since) -> Result:
             by_group.setdefault(name[:-len(".parquet")], [])
 
     sess = _session()
-    tally = Tally()
     cursors: dict = {}        # table_id -> max obs_date written/known (ISO str)
     changed: dict = {}        # 'SI:<table_id>' -> max changed obs_date, MERGE-measured (see the return)
     total_rows = 0
@@ -655,7 +645,7 @@ def update(unit, since) -> Result:
     # group(s)", 71 left; 09-19: after 102, 44 left) would read ok and wait its cadence - hidden
     # until now only because two
     # mis-flagged tables kept the source partial (review AR-125; NUMBERS budget-stop survey).
-    cycle = RotationCycle(out_dir, _groups, sweep_days=SWEEP_DAYS)
+    cycle = RotationCycle(out_dir, _groups, sweep_days=SWEEP_DAYS, old_list=tally.old_list)
 
     for _gi, grp in enumerate(_groups, 1):
         path = _group_path(out_dir, grp)

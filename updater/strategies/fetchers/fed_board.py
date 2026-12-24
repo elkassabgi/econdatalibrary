@@ -49,6 +49,10 @@ HONEST-STATUS: discovery failure -> TransientError (partial, retried, data kept)
 download/parse failure -> transient_unit for that release only, so one bad ZIP cannot stop the
 others publishing. A release that parses to ZERO observations -> structural_unit with its hash
 NOT recorded, so a parser break resurfaces on a later pass instead of being sealed in.
+
+A HASH IS DONE ONLY AFTER THE CSV STEP (_csv_pending.py, 2026-12-23). It was noted when the release was published, so a
+pass that died before its CSV step left old CSVs that nobody owed. A cloud runner starts without the store's files, so
+a later pass then ingests the release again; on a machine that has the stored file its series are read from there.
 """
 from __future__ import annotations
 import hashlib
@@ -59,7 +63,8 @@ import tempfile
 from ... import config, blob
 from ...errors import TransientError
 from ..base import Result
-from ._common import Deadline, Tally, finalize, merge_cursors
+from ._common import Deadline, Tally, merge_cursors
+from ._csv_pending import CsvPending, csvs_wait
 from jobs import ingest_fed_board as ig     # reuse discovery + downloader + production parser
 
 SOURCE = "fed_board"
@@ -134,6 +139,8 @@ def current_vintage(unit):
     endpoint moves every request, so a validator-based token would never match and the
     due-check would be permanently, invisibly hot.
     """
+    if csvs_wait(config.source_dir(SOURCE), SOURCE):
+        return None                                          # replaced files still wait for their CSVs
     rels = _releases()
     if not rels:
         return None
@@ -194,6 +201,9 @@ def update(unit, since) -> Result:
         raise TransientError("fed_board: DDP release discovery returned nothing")
 
     sidecar = _load(out_dir)
+    pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar),
+                         lambda rel: os.path.join(out_dir, f"{rel}.parquet"))
+    pending.begin()
     tally = Tally()
     published = 0
     unchanged = 0
@@ -215,10 +225,11 @@ def update(unit, since) -> Result:
 
         try:
             stored = os.path.join(out_dir, f"{rel}.parquet")
-            if sidecar.get(rel) == digest and blob.exists(stored):
+            if pending.held(rel) == digest and blob.exists(stored):
                 unchanged += 1        # identical bytes -> no parse, no upload. The whole point.
                 continue
 
+            pending.forget([rel])                            # before the file is replaced
             try:
                 stats = ig.ingest_release(rel, tmp)
             except Exception as e:                           # noqa: BLE001
@@ -247,8 +258,12 @@ def update(unit, since) -> Result:
         merge_cursors(cursors, os.path.join(out_dir, f"{rel}.parquet"),
                       cap=FED_BOARD_CURSOR_CAP, key_prefix=f"{rel}:")
         tally.added_unit(n_obs, rel)
-        sidecar[rel] = digest                                # record ONLY after publishing
+        pending.replaced(rel, digest)                        # ONLY after publishing
 
+    for rel in sorted(pending.owed):
+        merge_cursors(cursors, os.path.join(out_dir, f"{rel}.parquet"),
+                      cap=FED_BOARD_CURSOR_CAP, key_prefix=f"{rel}:")
+        tally.revised_unit(rel)
     cap_hit = len(cursors) >= FED_BOARD_CURSOR_CAP
     if cap_hit:
         print(f"[fed_board] cursor set hit the {FED_BOARD_CURSOR_CAP:,} cap — further changed series "
@@ -258,11 +273,9 @@ def update(unit, since) -> Result:
     if unchanged:
         print(f"[fed_board] {unchanged}/{len(rels)} release(s) byte-identical — skipped",
               flush=True)
-    _save(out_dir, sidecar)
     if published == 0:
         published = sum(blob.row_count(os.path.join(out_dir, f))
                         for f in blob.list_parquets(out_dir))
-    res = finalize(tally, published, since or None, source=SOURCE,
-                   series_cursors=cursors or None)
+    res = pending.result(tally, published, since or None, series_cursors=cursors or None)
     res.cursor_cap_hit = cap_hit
     return res

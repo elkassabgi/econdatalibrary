@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-
+from core import csv_proof  # noqa: E402
 from tools.catalog_mfs_tables import FLOWS  # noqa: E402  — single source of flow config
 
 
@@ -39,6 +39,7 @@ def main() -> int:
     ap.add_argument("--bucket")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--threads", type=int, default=16)
+    csv_proof.add_missing_ok(ap)
     a = ap.parse_args()
     cfg = FLOWS[a.source]
     flow = cfg["flow"]
@@ -53,6 +54,8 @@ def main() -> int:
         raise SystemExit(f"local mirror missing at {store} — pull from R2 first; a derive "
                          f"from nothing is indistinguishable from one with nothing to do")
 
+    if a.bucket and not a.dry_run:
+        csv_proof.refuse_missing([a.source], a.bucket, os.path.dirname(config.source_dir(a.source)), a.missing_here_ok)
     q = duckdb.connect()
     q.execute("PRAGMA threads=6")
     cur = q.execute(f"""
