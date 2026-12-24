@@ -126,7 +126,7 @@ SERVED_TIER_DRIFT: frozenset[str] = frozenset({
     "bundesbank",      # GRANTED 2026-07-15 (inquiry 2026/005812) — index still says NEEDS REVIEW
     "damodaran",       # GRANTED 2026-07-15 by Prof. Damodaran — index not updated
     "defillama",       # GRANTED 2026-07-16 (Rick) — index still says RESTRICTED
-    "ei_statreview",   # GRANTED 2026-07-20 (Gemma, EI) with conditions — index not updated
+    "ei_statreview",   # GRANTED 2026-07-22 (Gemma, EI) with conditions — index not updated
     "idb",             # GRANTED 2026-07-15 (IDB Open Data, CC-BY 4.0) — index not updated
     "faostat",         # DISPUTED verdict; the 13 fao_* domains carry verified-nc licence rows
     "frankfurter",     # ECB-derived rates; verdict never finalised
