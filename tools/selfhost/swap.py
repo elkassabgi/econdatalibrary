@@ -68,6 +68,7 @@ import datetime as _dt
 import hashlib
 import http.client
 import json
+import ntpath
 import os
 import pathlib
 import secrets as _secrets
@@ -727,8 +728,8 @@ def _rows_verdict(red: list[str], unnamed: bool, what: str) -> None:
         raise CheckRed("rows", what + "; ".join(red[:20]) + (f"; and {len(red) - 20} more" if len(red) > 20 else ""))
 
 
-def hidden_sources(worker_dir: str) -> set[str]:
-    return {i.lower() for i in blocked_ids(worker_dir) if ":" not in i}
+def hidden_sources(worker_dir: str, whose: str = "this checkout") -> set[str]:
+    return {i.lower() for i in blocked_ids(worker_dir, whose) if ":" not in i}
 
 
 def withheld_list(status: int, body: bytes) -> list[str]:
@@ -834,9 +835,18 @@ def no_service_runs(work: str, max_age: float = 300.0) -> None:
         raise SwapRefused(f"the origin service runs (it wrote its status {age:.0f} s ago): use --service")
 
 
-def blocked_ids(worker_dir: str) -> set[str]:
+def said(e: BaseException) -> str:
+    """An error for a log, a record or a receipt: a file is named without its folder, which can be a private one."""
+    if isinstance(e, OSError) and e.filename is not None:
+        return f"{type(e).__name__}: {e.strerror} ({ntpath.basename(os.fsdecode(e.filename))})" \
+            if isinstance(e.filename, (str, bytes)) else f"{type(e).__name__}: {e.strerror}"
+    return f"{type(e).__name__}: {e}"
+
+
+def blocked_ids(worker_dir: str, whose: str = "this checkout") -> set[str]:
     """Every id that a worker's licence block list holds: the sources, and "<source>:<code>" for its carve-outs. Raises
-    SwapRefused when the file cannot be read: a list that is not readable is not an empty list."""
+    SwapRefused when the file cannot be read: a list that is not readable is not an empty list. The text says `whose`
+    list it is, not the folder: that of the installed package is private."""
     from core import gen_denylist                         # the repo's one reader of denylist.ts
     path = os.path.join(worker_dir, "src", "denylist.ts")
     try:
@@ -845,9 +855,9 @@ def blocked_ids(worker_dir: str) -> set[str]:
         ids = gen_denylist.committed_gate(src)
         carved = gen_denylist.committed_carveouts(src)
     except (OSError, ValueError, gen_denylist.GateParseError) as e:
-        raise SwapRefused(f"the licence block list {path} is not readable ({type(e).__name__})") from None
+        raise SwapRefused(f"the licence block list of {whose} is not readable ({type(e).__name__})") from None
     if not carved:
-        raise SwapRefused(f"the licence block list {path} shows no carve-outs: not read right")
+        raise SwapRefused(f"the licence block list of {whose} shows no carve-outs: not read right")
     return ids | {f"{s}:{code}" for s, codes in carved.items() for code in codes}
 
 
@@ -861,7 +871,7 @@ def package_worker(status: dict) -> str:
 
 def package_covers(status: dict, worker_dir: str) -> None:
     """Refuses when the service's installed package lacks an id of this checkout's licence block list."""
-    lacks = blocked_ids(worker_dir) - blocked_ids(package_worker(status))
+    lacks = blocked_ids(worker_dir) - blocked_ids(package_worker(status), "the installed package")
     if lacks:                                             # counted, not named: this text goes into logs
         raise PackageLacksIds(f"--service: LICENCE: the installed package lacks {len(lacks)} id(s) of this checkout's "
                               "block list (api/worker/src/denylist.ts). Install a package of this commit first, then swap. "
@@ -985,7 +995,7 @@ def _swap(catalogue, state_path, router_url, work, worker_dir, command, freeze, 
     slots = slots or discover_slots(worker_dir)
     hidden = hidden_sources(worker_dir)
     if package:                                           # this checkout can be older than the package
-        hidden |= hidden_sources(package)
+        hidden |= hidden_sources(package, "the installed package")
     log(f"active={active} idle={idle} slots={slots}")
 
     stamp = _now()
@@ -1224,7 +1234,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"REFUSED: {e}", file=sys.stderr)
         return 2
     except Exception as e:                                # noqa: BLE001 - swap() raises nothing after the flip
-        print(f"FAILED before the flip: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"FAILED before the flip: {said(e)}", file=sys.stderr)
         return 2
 
 

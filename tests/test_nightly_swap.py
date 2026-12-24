@@ -609,7 +609,51 @@ def test_the_gate_for_t0_can_fail(tmp_path, rel, old, new):
 
 def test_the_receipt_of_s13(tmp_path):
     guard = os.path.join(ROOT, "tools", "machine", "RELAUNCH_GUARD.ps1.post-t0-copy")
-    assert t0_ready.post_t0_swap_runner(guard, places=[ROOT])[0] is True
-    assert t0_ready.post_t0_swap_runner(guard, places=[str(tmp_path / "absent")])[0] is False
+    assert t0_ready.post_t0_swap_runner(guard, places={"a": ROOT})[0] is True
+    assert t0_ready.post_t0_swap_runner(guard, places={"a": str(tmp_path / "absent")}) == (False, "a is not there")
     old = os.path.join(ROOT, "tools", "machine", "RELAUNCH_GUARD.ps1.workstation-copy")
-    assert t0_ready.post_t0_swap_runner(old, places=[ROOT])[0] is False
+    assert t0_ready.post_t0_swap_runner(old, places={"a": ROOT})[0] is False
+
+
+def test_the_receipt_of_s13_prints_no_private_path(cfg, tmp_path, monkeypatch, capsys):
+    """The whole output of t0_ready --s13, with planted paths in the setting and in the status of the service."""
+    guard = os.path.join(ROOT, "tools", "machine", "RELAUNCH_GUARD.ps1.post-t0-copy")
+    monkeypatch.setattr(t0_ready, "S13_CHECKS", [("swap-runner", lambda: t0_ready.post_t0_swap_runner(guard))])
+    cfg.backup_log, cfg.worker_dir = str(tmp_path / "planted-backup" / "the.log"), str(tmp_path / "worker")
+    monkeypatch.setattr(ns, "live", lambda: cfg)
+    package = tmp_path / "planted-package"
+    with open(os.path.join(cfg.work, swap.SERVICE_STATUS), "w") as fh:
+        json.dump({"code": str(package)}, fh)
+
+    def receipt():
+        code = t0_ready.main(["--s13"])
+        text = "".join(capsys.readouterr())
+        assert "planted" not in text and str(tmp_path) not in text and "the.log" not in text
+        return code, text
+    code, text = receipt()
+    assert code == 1 and 'the file that the setting "backup_log"' in text and "secret file" in text
+    (tmp_path / "planted-backup").mkdir()
+    for path in (cfg.backup_log, cfg.state):
+        open(path, "w").close()
+    (package / "api" / "worker").mkdir(parents=True)
+    (package / "api" / "worker" / ".dev.vars").touch()
+    (tmp_path / "worker" / "node_modules").mkdir(parents=True)
+    assert receipt()[0] == 0, "with all places there it passes: the check looked at them"
+    cfg.backup_log = ""
+    code, text = receipt()
+    assert code == 1 and 'the setting "backup_log" in logs/catalogue_swap.settings.json is not there' in text
+
+
+def test_a_failed_swap_names_no_private_folder(night, monkeypatch):
+    planted = os.path.join(night.r.tmp, "planted-package")
+
+    def fail(**_k):
+        open(os.path.join(planted, "api", ".dev.vars"))
+    monkeypatch.setattr(swap, "swap", fail)
+    code, rec = night.tick()
+    assert code == 0 and rec["exit"] == 2 and "FileNotFoundError" in rec["reason"] and ".dev.vars" in rec["reason"]
+    texts = [json.dumps(rec)] + [open(os.path.join(night.cfg.logs, f)).read() for f in os.listdir(night.cfg.logs)]
+    assert len(texts) >= 3 and not any("planted" in t for t in texts)
+    with pytest.raises(swap.SwapRefused) as e:
+        swap.package_covers({"code": planted}, night.r.worker)
+    assert "of the installed package is not readable" in str(e.value) and "planted" not in str(e.value)

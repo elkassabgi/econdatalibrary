@@ -691,7 +691,9 @@ def post_t0_swap(root: str = ROOT, guard_copy: str | None = None) -> tuple[bool,
 
 
 def post_t0_swap_runner(guard_path: str = GUARD, places=None) -> tuple[bool, str]:
-    """THE S13 RECEIPT: the LIVE guard starts the runner, and the places of its program exist (nothing is opened)."""
+    """THE S13 RECEIPT: the LIVE guard starts the runner, and the places of its program exist (nothing is opened).
+    `places`: {what it is: path}. Only what it is gets printed: a path can be private (a setting that is not in git, the
+    folder of the secret), and this output is copied into receipts."""
     try:
         started = _starts_if_due(_guard_code(open(guard_path, encoding="utf-8-sig").read()), SWAP_RUNNER)
     except OSError as e:
@@ -702,10 +704,12 @@ def post_t0_swap_runner(guard_path: str = GUARD, places=None) -> tuple[bool, str
         import swap
         cfg = nightly_swap.live()
         status = nightly_swap.read_json(os.path.join(cfg.work, swap.SERVICE_STATUS))
-        places = [cfg.work, cfg.state, os.path.join(cfg.worker_dir, "node_modules"),
-                  cfg.backup_log or "the backup's log in " + cfg.file(".settings.json"),
-                  os.path.join(swap.package_worker(status), ".dev.vars")]
-    problems = [f"{p} is not there" for p in places if not os.path.exists(p)]
+        setting = 'the setting "backup_log" in logs/catalogue_swap.settings.json'
+        places = {"the work folder of the origin": cfg.work, "the state file of the router": cfg.state,
+                  "node_modules of this checkout's worker": os.path.join(cfg.worker_dir, "node_modules"),
+                  (f"the file that {setting} names" if cfg.backup_log else setting): cfg.backup_log,
+                  "the secret file of the installed origin package": os.path.join(swap.package_worker(status), ".dev.vars")}
+    problems = [f"{what} is not there" for what, path in places.items() if not os.path.exists(path)]
     if not started:
         problems.append(f"{guard_path} does not start {SWAP_RUNNER} -IfDue")
     return not problems, "; ".join(problems) or "the guard loop starts the nightly swap"

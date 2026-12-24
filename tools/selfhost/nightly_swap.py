@@ -31,7 +31,8 @@ could not begin leaves its reason in logs/catalogue_swap_waiting.log.
 SETTINGS: logs/catalogue_swap.settings.json, made by a person: {"backup_log": "<the file with one line for each backup>"}.
 Without it the swap does not wait for the backup and starts at 02:00.
 The exit number of a swap: 0 flipped; 3 flipped, the old instance was not stopped yet (looked at again, red from 07:00);
-2 refused or failed before the flip. No text of this program holds a withheld id or the name of a source that is not served.
+2 refused or failed before the flip. No text of this program holds a withheld id or the name of a source that is not served,
+or a private folder: that of the backup's log or of the installed package.
 """
 from __future__ import annotations
 
@@ -276,7 +277,7 @@ def origin(cfg: Cfg) -> tuple[str, str, dict]:
             break
         except (swap.SwapRefused, OSError, ValueError, http.client.HTTPException) as e:
             if time.monotonic() > deadline:
-                raise OriginDown(f"the origin is not up ({type(e).__name__}: {e})") from None
+                raise OriginDown(f"the origin is not up ({swap.said(e)})") from None
             time.sleep(min(5.0, cfg.origin_wait_s / 10))
     instances = swap.load_instances(cfg.work)
     others = [n for n in st.get("targets") or {} if n != active]
@@ -486,10 +487,11 @@ def finish(cfg: Cfg, rec: dict, *, exit_code, why: str = "", kind: str = "", hol
 
 def finish_flip(cfg: Cfg, rec: dict, exit_code: int, new_gen: str, old_gen: str | None, old: str | None, log) -> None:
     """After a flip, also one whose swap was killed: the checks, then the record."""
+    import swap
     try:
         got = after_flip(cfg, new_gen, old_gen, log)
     except Exception as e:                                    # noqa: BLE001 - not understood = a person looks
-        log(f"the checks after the flip failed: {type(e).__name__}: {e}")
+        log(f"the checks after the flip failed: {swap.said(e)}")
         got = {"new_series": None, "asked": 0, "notes": [],
                "red": [f"the checks after the flip did not run ({type(e).__name__})"]}
     rec.update(new_series=got["new_series"], generation=os.path.basename(new_gen),
@@ -561,13 +563,13 @@ def one_swap(cfg: Cfg, rec: dict, night: str, phase: str, accept: dict, log) -> 
                "list: the owner installs a new package, then the next night swaps")
         return
     except Exception as e:                                    # noqa: BLE001 - swap() raises nothing after its flip
-        log(f"FAILED: {type(e).__name__}: {e}")
+        log(f"FAILED: {swap.said(e)}")
         if active_name(cfg) != active:
             finish(cfg, rec, exit_code=1, why=f"the swap failed ({type(e).__name__}) and the router changed", kind="crash",
                    holds=True)
             return
         last = _last_try(rec)
-        why = str(e) if isinstance(e, swap.SwapRefused) else f"{type(e).__name__}: {e}"
+        why = str(e) if isinstance(e, swap.SwapRefused) else swap.said(e)
         finish(cfg, rec, exit_code=2, why="refused before the flip: " + why, kind="tries" if last else "",
                done=phase == "day" and last)
         return
@@ -674,7 +676,7 @@ def _tick(cfg: Cfg, now: dt.datetime, by_hand: bool, accept: dict) -> int:
         log(f"not now: {e}")
         log.waiting()
     except Exception as e:                                    # noqa: BLE001 - Doubt, and all that is not understood
-        _doubt(cfg, rec, str(e) if isinstance(e, Doubt) else f"{type(e).__name__}: {e}", log)
+        _doubt(cfg, rec, str(e) if isinstance(e, Doubt) else swap.said(e), log)
     return 1 if rec.get("red") else 0
 
 
