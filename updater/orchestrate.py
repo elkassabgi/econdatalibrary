@@ -4899,7 +4899,17 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 # phase already blew its time fence, retrying OLD queued ids in
                 # the same exhausted window is exactly the overrun being fenced.
                 if not _csv_fence_tripped:
-                    _drain_csv_retry_queue(unit, blob, store)
+                    try:
+                        _drain_csv_retry_queue(unit, blob, store)
+                    except UnitTimeout:
+                        raise
+                    except Exception as e:                   # noqa: BLE001 - OLD residue never fails the pass (R359)
+                        # It used to leave this pass: the unit was recorded transient_fail with the drain's error,
+                        # although its data was stored, and this pass's own failed ids were not queued below.
+                        _dn = (f"csv coverage note: the csv retry drain crashed ({type(e).__name__}: "
+                               f"{str(e)[:80].replace(';', ',')}) - what it did not clear stays queued")
+                        print(f"[orchestrator] {unit.key}: {ascii(_dn)}", flush=True)
+                        csv_err = "; ".join(x for x in (csv_err, _dn) if x)
                 # A `csv_misses: desktop_owed` id still in csv_failed or csv_deferred here is one whose
                 # csv_desktop_owed booking FAILED (derive failure, crash, fence trip or budget deferral). It
                 # goes only to csv_retry_queue, which cannot drain on r2 and which health reads only as a backlog
