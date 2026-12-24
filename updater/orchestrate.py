@@ -1159,6 +1159,38 @@ def _unit_due(strat, unit, us, store, entry=_UNSET, costs=None, now=None, announ
     return DueVerdict(due, by_rule=due, held=held, fire=fire, regular=regular)
 
 
+# At most this many units may be started by the release check in one pass. On the first passes after a unit is
+# admitted its stored vintage is the placeholder, so every admitted unit reads as moved; without a cap 19 FAO files
+# (fao_qcl's merge alone took 906 s) would take the daily pass from the sources that are due.
+RELEASE_CHECK_MAX_PER_PASS = 3
+
+
+def _release_check(strat, unit, us, store, now, started: int, dry: bool) -> bool:
+    """Is this NOT DUE annual unit due after all, because its publisher released? (strategies/base.py RELEASE_CHECK)
+
+    It never ends the run: every error is caught, printed, and the regular schedule decides. "same" stamps
+    last_attempt_utc and nothing else: that is the time we last looked. It is no success (last_success_utc stays, so
+    the regular annual pass still downloads) and no runs row (no work was done). "unknown" stamps nothing: we did not
+    see the publisher's release, so a later pass looks again."""
+    try:
+        with _unit_deadline(unit.key + " (release check)", _unit_window_min()):
+            verdict, text = strat.release_check(unit, us, now)
+        if verdict == "off":
+            return False
+        if verdict == "same" and not dry:
+            store.upsert_unit(unit.source_id, unit.unit_id, last_attempt_utc=now_utc())
+    except Exception as e:  # noqa: BLE001 - it adds passes; it must never take the run down (UnitTimeout included)
+        print(f"[orchestrator] RELEASE CHECK {unit.key} - error {type(e).__name__}; the regular schedule decides",
+              flush=True)
+        return False
+    if verdict == "moved" and started >= RELEASE_CHECK_MAX_PER_PASS:
+        print(f"[orchestrator] RELEASE CHECK {unit.key} - {ascii(text)}; held: {started} such fetches in this pass "
+              f"already", flush=True)
+        return False
+    print(f"[orchestrator] RELEASE CHECK {unit.key} - {verdict}: {ascii(text)}", flush=True)
+    return verdict == "moved"
+
+
 def _health_newest_observed(store, source_id, entry, now):
     from . import health                                     # lazy: no import cycle (health imports no orchestrate)
     return health.newest_observed(store, source_id, entry, now)
@@ -4773,6 +4805,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     giant_lane_skipped = []
     wrong_location = []
     not_due = []
+    _release_started = 0        # units started by the release check in this pass (RELEASE_CHECK_MAX_PER_PASS)
     # THE LEFTOVER DRAIN'S CANDIDATES (_drain_leftover_retries): units that were NOT DUE, BUDGET SKIPPED (G1), an
     # earned no_change, or a declared unit's window stop before any durable progress (the non-turn: it ran its
     # update but wrote nothing, and its adapter worked, so it needs no _skipped_for_drain check).
@@ -4940,7 +4973,10 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         # prints its RE-CHECK / RE-CHECK HELD line and can never raise past its own try). One instant for both.
         _due = None if force else _unit_due(strat, unit, us, store, entry=_reg_by_id.get(unit.source_id),
                                             costs=_costs, now=_parse_now(now_utc()), announce=True, dry=dry)
-        if not force and not _due:
+        if not force and not _due and _release_check(strat, unit, us, store, _parse_now(now_utc()),
+                                                     _release_started, dry):
+            _release_started += 1
+        elif not force and not _due:
             # ANNOUNCED, like every other deliberate skip in this loop. This was the last
             # silent `continue` here, and the codebase's own rule (R101) is that a skip
             # leaving no trace is indistinguishable from a bug. It also became load-bearing
