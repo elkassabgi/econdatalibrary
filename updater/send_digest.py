@@ -675,6 +675,26 @@ def key_form_lines(rows, now, live=()) -> list:
         f"     {sid}{'' if sid in live else ' (not live)'}: {' '.join(h['text'].split())}" for sid, h in held] + [""]
 
 
+PART_NOTES_OLD_H = 6                 # the check runs in the same job, minutes before the mail
+PART_NOTES_NAMED = 10
+
+
+def part_notes_lines(path: str, now) -> list:
+    """The mail's lines on the notes "we hold only a part of this table", from the result of tools/check_part_notes.py: one line,
+    and the false ones by name. No result, or an old one, is SAID: that is not "every note is true"."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            res = _json.load(f)
+        first, *rest = res["lines"]
+        age_h = (now - _dt.datetime.fromisoformat(res["at"].replace("Z", "+00:00"))).total_seconds() / 3600
+    except Exception:                                                 # noqa: BLE001 - a section, not the run
+        return ["  part notes: NOT MEASURED; the check wrote no result in this run, or it cannot be read", ""]
+    if age_h > PART_NOTES_OLD_H:
+        return [f"  part notes: NOT MEASURED; the last result is {age_h:.0f} h old", ""]
+    more = [f"    ... and {len(rest) - PART_NOTES_NAMED} more (the log of the step has all)"] if len(rest) > PART_NOTES_NAMED else []
+    return ["  " + line for line in [first, *rest[:PART_NOTES_NAMED]]] + more + [""]
+
+
 def read_guard_beat(timeout_s: float = GUARD_BEAT_READ_S):
     """The workstation's guard beat from R2 (tools/guard_heartbeat.py --publish), or {"unreadable": why}.
     It carries the publisher-notice summary, which this CI job cannot see any other way. BOUNDED: the read
@@ -1093,6 +1113,7 @@ def main() -> None:
                                {e["source_id"] for e in (_entries or []) if e.get("live")}) + _csvq
     except Exception as _ke:                                          # noqa: BLE001
         _csvq = [f"  key form holds: could not be read ({type(_ke).__name__})", ""] + _csvq
+    _csvq = _csvq + part_notes_lines(os.path.join(os.path.dirname(STATE), "part_notes.json"), dt.datetime.now(dt.timezone.utc))
 
     # PAUSED ON PURPOSE: computed once, rendered in both bodies. Their state rows are frozen at the last run, so an
     # old "ok" must not count as current and an old error asks for nothing. An unreadable rule is SAID.
