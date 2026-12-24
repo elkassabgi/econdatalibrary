@@ -820,7 +820,8 @@ def update(unit, since) -> Result:
               + ", ".join(f"{k} {v}" for k, v in sorted(frontier_by_ds.items())), flush=True)
     if old_form:
         by_set = {s: sum(1 for x in old_form if x.startswith(s + "/")) for s in rekeyed.SETS}
-        print(f"[{SOURCE}] NOT refreshed, their keys still have the old form (they collide across tables, R1104): "
+        why = "their keys still have the old form" if rekeyed.cutover.mark_is_here() else "they wait for the switch to our own server"
+        print(f"[{SOURCE}] NOT refreshed, {why} (old keys collide across tables, R1104): "
               + ", ".join(f"{s} {n} file(s)" for s, n in by_set.items() if n), flush=True)
     if same_edition:
         print(f"[{SOURCE}] {same_edition} file(s): BEA was asked and has the edition that we hold, or the next question to "

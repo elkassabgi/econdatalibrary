@@ -9,6 +9,10 @@ release can be read up to 25 days late. A registry entry can name a public calen
         Personal Income and Outlays: monthly
         Services Supplied Through Affiliates: yearly
 
+    after_switch: more releases in the same form, for data that is refreshed only on our own server. They count from the day on
+    which the mark of the switch is on this computer (core/cutover.py). Before it they are not looked at: such a release would
+    make the unit due, and every day again, for data that no pass reads yet.
+
 THE RULE. A unit is due when the newest release time of the named releases, plus GRACE, is later than its last success. It
 is asked only when the unit's own rule (Strategy.is_due) says no, so the cadence stays the second way.
 A pass after the release that ends as no_change has not read it: BEA can be late. It is repeated once a day, for RETRY_DAYS,
@@ -47,6 +51,8 @@ import time
 import urllib.request
 from datetime import datetime, time as clock, timedelta, timezone
 from zoneinfo import ZoneInfo
+
+from core import cutover
 
 from . import calendars
 
@@ -133,15 +139,21 @@ def problems(block) -> list:
         if block.get("timezone") not in DAILY_ZONES:
             out.append(f"release_calendar.timezone must be one of {list(DAILY_ZONES)}")
         return out
-    if not isinstance(block, dict) or set(block) != {"publisher", "releases"}:
-        return ["release_calendar must have exactly publisher and releases"]
+    if not isinstance(block, dict) or set(block) - {"after_switch"} != {"publisher", "releases"}:
+        return ["release_calendar must have exactly publisher and releases, and it can have after_switch"]
     out = []
     if not isinstance(block["publisher"], str) or block["publisher"] not in PUBLISHERS:
         out.append(f"release_calendar.publisher must be one of {sorted(PUBLISHERS)}")
-    rel = block["releases"]
-    if not isinstance(rel, dict) or not rel or any(not isinstance(v, str) or v not in RHYTHMS for v in rel.values()):
-        out.append(f"release_calendar.releases must be {{name: one of {sorted(RHYTHMS)}}}")
+    for part in ("releases", "after_switch"):
+        rel = block.get(part, {"none": "yearly"})
+        if not isinstance(rel, dict) or not rel or any(not isinstance(v, str) or v not in RHYTHMS for v in rel.values()):
+            out.append(f"release_calendar.{part} must be {{name: one of {sorted(RHYTHMS)}}}")
     return out
+
+
+def releases_of(block) -> dict:
+    """{name: rhythm} that counts on this computer today."""
+    return {**block["releases"], **(block.get("after_switch") or {})} if cutover.mark_is_here() else block["releases"]
 
 
 def newest_release(block, now) -> tuple:
@@ -149,7 +161,7 @@ def newest_release(block, now) -> tuple:
     and time are None when no name is left. problem: the problems of the others, or None."""
     cal = calendar_of(block["publisher"])
     past, bad = [], []
-    for name, rhythm in block["releases"].items():
+    for name, rhythm in releases_of(block).items():
         max_age, needs_next = RHYTHMS[rhythm]
         times = cal.get(name)
         out = [t for t in times or [] if t + GRACE <= now]

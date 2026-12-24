@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import bea_four as B  # noqa: E402
 from core import bea_regional as R  # noqa: E402
+from core import cutover  # noqa: E402
 from tests import test_prepare_bea_four as F  # noqa: E402
 from tests.test_bea_sound_refresh import D, _rows, _write, store  # noqa: E402, F401 - store is a fixture
 from tests.test_prepare_bea_four import bea, place  # noqa: E402, F401 - fixtures
@@ -90,6 +91,15 @@ class Web:
         return n
 
 
+@pytest.fixture(autouse=True)
+def mark(monkeypatch, tmp_path_factory):
+    """The mark of the switch, on a computer of its own."""
+    m = tmp_path_factory.mktemp("mark") / "CUTOVER"
+    m.write_text("")
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(m))
+    return m
+
+
 @pytest.fixture
 def web(store, monkeypatch, tmp_path_factory):  # noqa: F811
     import requests
@@ -142,7 +152,25 @@ def test_a_file_with_old_keys_is_not_asked_for_and_is_named(web, capsys):
     was = {rel: (web.dir / rel).read_bytes() for rel in files}
     assert _go().status == "ok"
     assert web.log == [] and all((web.dir / r).read_bytes() == b for r, b in was.items())
-    assert "still have the old form (they collide across tables, R1104): Regional 2 file(s), ITA 1 file(s), GDPbyIndustry 1 file(s)" in capsys.readouterr().out
+    assert "still have the old form (old keys collide across tables, R1104): Regional 2 file(s), ITA 1 file(s), GDPbyIndustry 1 file(s)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("state", ["no mark", "cannot be read"])
+def test_before_the_switch_no_file_of_the_five_sets_is_refreshed_and_the_others_are(web, mark, monkeypatch, capsys, state):
+    if state == "no mark":
+        mark.unlink()
+    else:
+        monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+        monkeypatch.setattr(cutover, "FLAG_PATH", str(mark) + "_not_seen")
+    _file(web, CA, STORED)                                                  # even with new keys and a new edition at BEA
+    web.zips["CAGDP2"] = (DAY1, _zip({"CAGDP2": _csv("CAGDP2", {**SAME, ("3", "01001"): [5, 7]})}))
+    was = {p: p.read_bytes() for p in web.dir.rglob("*") if p.is_file()}
+    r = _go()
+    assert r.status == "ok" and web.log == [], "BEA's file server is not asked"
+    assert (web.dir / CA).read_bytes() == was[web.dir / CA] and not _state(web, CA)
+    assert r.changed_keys and not [k for k in r.changed_keys if k.startswith("CAGDP2")], "the old sets go on, and no new CSV is owed"
+    assert {str(p.relative_to(web.dir).parts[0]) for p, b in was.items() if p.suffix == ".parquet" and p.read_bytes() != b} <= set(fetcher.SOUND)
+    assert "they wait for the switch to our own server (old keys collide across tables, R1104): Regional 1 file(s)" in capsys.readouterr().out
 
 
 def test_a_zip_is_loaded_when_it_changes_and_only_then(web, capsys):

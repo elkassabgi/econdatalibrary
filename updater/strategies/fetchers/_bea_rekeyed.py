@@ -3,6 +3,9 @@
 WHEN A FILE JOINS. tools/publish_bea_regional.py writes the files again with the new keys (core/bea_regional.py, core/bea_four.py).
 A file is refreshed from then on: its keys say so, no switch does. A file with old keys is left alone, and each pass names it:
 two series share one old key there, so a merge would mix them.
+NOTHING JOINS BEFORE THE SWITCH TO OUR OWN SERVER. Without the mark of the switch on this computer (core/cutover.py) every file of
+the five sets waits, whatever its keys say: no question to BEA, no write. Their new names in BEA's calendar start with the mark
+too (release_calendar.after_switch in the registry). The other seven sets do not depend on it.
 
 WHERE THE DATA COME FROM.
   * Regional, 98 tables in 24 zip files of BEA, without the key. A HEAD request asks for the state of a zip (change date, ETag,
@@ -30,6 +33,7 @@ import pyarrow as pa
 
 from core import bea_four as B
 from core import bea_regional as R
+from core import cutover
 
 from ... import blob
 from ...error_text import no_request_query
@@ -83,9 +87,12 @@ def _has_prefix(path: str, prefix: str) -> bool:
 
 
 def units(out_dir: str) -> tuple:
-    """(the files with new keys, the files that still wait for them). The empty files of the MNE copies are neither."""
+    """(the files to refresh, the files that wait: for new keys, or all of them for the switch). The empty files of the MNE
+    copies are neither."""
     have = [rel.replace("\\", "/") for rel in blob.list_parquets(out_dir, recursive=True)]
     have = [rel for rel in have if rel.count("/") == 1 and rel.split("/")[0] in SETS]
+    if not cutover.mark_is_here():
+        return [], sorted(have)
     ready, waiting = [], []
     for rel in sorted(have):
         folder, stem = _split(rel)

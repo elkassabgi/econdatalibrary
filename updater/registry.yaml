@@ -297,7 +297,8 @@ sources:
       U.S. International Transactions and Investment Position: quarterly
       U.S. Trade in Services Detailed Tables: yearly
       Services Supplied Through Affiliates: yearly
-      # the sets that are refreshed since their keys name the table (updater/strategies/fetchers/_bea_rekeyed.py)
+    # the sets that are refreshed when their keys name the table, on our own server only (fetchers/_bea_rekeyed.py)
+    after_switch:
       Gross Domestic Product by State and Personal Income by State: quarterly
       GDP by County and Personal Income by County: yearly
       Direct Investment by Country and Industry: yearly

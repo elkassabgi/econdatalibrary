@@ -390,6 +390,27 @@ def test_a_unit_that_never_succeeded_tells_the_fetcher_too(monkeypatch, store, u
 
 # ---- the registry
 
+@pytest.mark.parametrize("mark", [False, True])
+def test_the_releases_of_after_switch_count_only_with_the_mark(monkeypatch, tmp_path, mark):
+    from core import cutover
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
+    if mark:
+        (tmp_path / "CUTOVER").write_text("")
+    entry = next(e for e in registry.load()["sources"] if e["source_id"] == "bea")["release_calendar"]
+    state = "Gross Domestic Product by State and Personal Income by State"
+    assert state not in entry["releases"] and entry["after_switch"][state] == "quarterly"
+    now = dt.datetime(2027, 4, 1, 12, tzinfo=dt.timezone.utc)
+    day = {n: [now - dt.timedelta(days=20), now + dt.timedelta(days=20)] for n in entry["releases"]}
+    monkeypatch.setattr(RC, "calendar_of", lambda p: {**day, state: [now - dt.timedelta(days=1), now + dt.timedelta(days=80)]})
+    name, at, problem = RC.newest_release(entry, now)
+    if mark:
+        assert name == state and at == now - dt.timedelta(days=1) and "GDP by County" in problem
+    else:
+        assert name in entry["releases"] and at == now - dt.timedelta(days=20) and problem is None
+    assert set(RC.releases_of(entry)) == set(entry["releases"]) | (set(entry["after_switch"]) if mark else set())
+    assert RC.problems({**entry, "after_switch": {"x": "daily"}}) and RC.problems({**entry, "after_switch": {}})
+
+
 def test_the_registry_entry_of_bea_is_valid_and_names_the_releases():
     entry = next(e for e in registry.load()["sources"] if e["source_id"] == "bea")
     assert entry["cadence"] == "monthly", "the regular rhythm stays as the second way"
