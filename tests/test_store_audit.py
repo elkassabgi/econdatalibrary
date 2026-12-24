@@ -969,6 +969,21 @@ def test_after_the_switch_an_old_beat_or_one_without_the_audit_is_red(store, hou
     assert send_digest.store_audit_lines({"unreadable": "x"}, NOW, after_t0=True) == ([], []), "the swap section names it"
 
 
+def test_an_old_beat_does_not_hide_the_damage_that_it_names(store, monkeypatch):
+    from updater import send_digest, store_audit
+    (store / "clean_full" / "boe" / "bad.parquet").write_bytes(b"PAR1 no table")
+    S.audit("weekly", NOW)
+    beat = {"utc": S._z(NOW - dt.timedelta(hours=9)), "store_audit": S.beat_value()}
+    red, _lines = send_digest.store_audit_lines(beat, NOW, {"boe"}, set(), after_t0=True)
+    assert "9 h old" in red[0] and "clean_full/boe/bad.parquet" in "".join(red[1:]), red
+
+    def broken(*a, **k):
+        raise KeyError("looks")
+    monkeypatch.setattr(store_audit, "mail_lines", broken)
+    red, lines = send_digest.store_audit_lines(beat, NOW, {"boe"}, set(), after_t0=True)
+    assert len(red) == 2 and "9 h old" in red[0] and "could not be rendered (KeyError)" in red[1] and lines == [], red
+
+
 def test_the_beat_that_is_sent_holds_the_record(store, monkeypatch):
     from tools import guard_heartbeat as G
     put_ = {}
