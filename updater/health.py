@@ -1683,7 +1683,7 @@ def assess(store=None) -> dict:
                            f"--only-catalogued --bucket econ-data` (never --allow-stale-mirror; it prints "
                            f"'NOT clearing' there, which is expected); (4) read the served CSVs back; "
                            f"(5) then, from the checkout with ECONDL_ROOT unset, `tools/derive_csv_bulk.py "
-                           f"--source {sid} --clear-owed-only`")
+                           f"--source {sid} --clear-owed-only --proof <f>/logs/csv_complete_{sid}.json`")
             elif e.get("csv_ids") == "shard_qualified":
                 # fhfa (registry `csv_ids: shard_qualified`): served WIDE, so tools/derive_csv_bulk.py skips every
                 # file and exits 2 - naming it would be a payer that cannot pay (R1844). AHEAD of the csv_misses
@@ -1713,6 +1713,11 @@ def assess(store=None) -> dict:
                            f"R2's parquets, then `tools/derive_csv_bulk.py --source {sid} --clear-owed-only "
                            f"--after-desktop-derive`; a bulk campaign cannot pay it and is refused. "
                            f"Note: {_n[:240]}; keys: {_note.split(' keys=', 1)[1][:300] if ' keys=' in _note else '?'}")
+            elif sid == "eia":
+                # Table ids over series_id files: the bulk tool writes none of them, and derive_eia_tables without
+                # --rewrite skips every CSV that exists.
+                _remedy = (f"sync the eia parquets from R2, then run `tools/derive_eia_tables.py --bucket econ-data "
+                           f"--rewrite`: it writes every CSV again and clears this row only when all were written")
             elif sid == "noaa":
                 # NCEI renamed the Canadian stations CA0 -> CAN: the bulk tool writes a renamed store
                 # key under its CATALOGUED CA0 id, never as an uncatalogued CAN object, and refuses
@@ -1723,6 +1728,11 @@ def assess(store=None) -> dict:
             else:
                 _remedy = (f"run tools/derive_csv_bulk.py --source {sid}; its zero-error "
                            f"campaign stamp clears this row")
+            if "--clear-owed-only" in _remedy:
+                _remedy += (f". The clear asks for the proof file of a run that wrote EVERY catalogued CSV of {sid} and "
+                            f"began after this row was booked. A list of some ids makes none; a whole campaign of that "
+                            f"tool, or `python -m core.derive_csv --bucket econ-data --source {sid} --only all`, does (an "
+                            f"object that the store already holds is compared, not sent)")
             attention = [
                 f"full re-derive OWED since {str(owe.get('noted_utc') or '?')[:10]} "
                 f"(store vintage {owe.get('vintage') or '?'}): served CSVs predate the "

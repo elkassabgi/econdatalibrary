@@ -2635,7 +2635,7 @@ _CSV_RETRY_CAP = 20_000
 
 
 # Sources whose store a separate rebuild job owns while it runs: source_id -> updater/writer_lock name.
-_REGION_LOCKS = {"usda": "usda_writer"}
+_REGION_LOCKS = {"usda": "usda_writer", "eia": "eia_writer"}
 
 
 def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, skip=None, cap=None) -> dict:
@@ -2669,6 +2669,13 @@ def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, sk
     if unit.source_id in _REGION_LOCKS:
         from . import writer_lock                                                  # noqa: PLC0415
         _held = writer_lock.owner(_REGION_LOCKS[unit.source_id])
+        if _held is None and unit.source_id == "eia":
+            # TAKEN, not only looked at: tools/derive_eia_tables.py could start during the drain, and one of the two
+            # would write older rows over the other. usda's own ingest takes its lock in this process, so not here.
+            try:
+                writer_lock.hold(_REGION_LOCKS["eia"], "the csv retry drain")
+            except (SystemExit, OSError) as e:
+                _held = writer_lock.owner(_REGION_LOCKS["eia"]) or {"pid": None, "what": str(e)[:200]}
         if _held is not None and _held.get("pid") != os.getpid():
             print(f"[orchestrator] csv retry drain skipped for {unit.source_id}: "
                   f"{writer_lock.lock_path(_REGION_LOCKS[unit.source_id])} is held by pid {_held.get('pid')} "
