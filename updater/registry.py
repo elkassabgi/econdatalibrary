@@ -225,7 +225,7 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             # refresh_rows). The reason is shown to users, so it must be a sentence, and NO run may still pick a
             # paused source up (AR-345 finding 5): not the cloud daily (live), not the heavy matrix, not
             # sec-edgar-daily; and the workstation update pass leaves paused sources out of its list
-            # (tools/_list_local_sources.py; tests/test_imf_pause.py runs it). So `run_location: local` may stay
+            # (tools/_list_local_sources.py; tests/test_paused_sources.py runs it). So `run_location: local` may stay
             # beside `paused`: it also says which machine holds the store, and the mirror tools and the T0
             # catalogue reconcile must keep reading that while the source is paused (2026-12-24, imf_imts_direct).
             pz = e.get("paused")

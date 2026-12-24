@@ -473,7 +473,9 @@ def paused_lines(entries, reason_of) -> list:
         return []
     n = sum(len(v) for v in by.values())
     out = [f"  paused on purpose ({n} source(s)) - no scheduled run updates them, their stored data stays served, "
-           f"and they are in no count above. To end a pause, see the source's entry in updater/registry.yaml:"]
+           f"and they are in no count above. Served CSVs of theirs that wait for a re-derive (the csv retry queue, "
+           f"the health table's owed notes) are not rebuilt by a scheduled run during the pause. To end a pause, "
+           f"see the source's entry in updater/registry.yaml:"]
     for why, sids in sorted(by.items(), key=lambda x: (-len(x[1]), x[0])):
         out.append(f"     {len(sids)} source(s): {why}")
         out.append(f"        {', '.join(sorted(sids))}")

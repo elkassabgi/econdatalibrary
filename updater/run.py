@@ -573,6 +573,18 @@ def _selfhost_preflight(a) -> bool:
     return True
 
 
+def paused_in_scope(entries, sources, strategies, cadences, live_only: bool, allowed=()) -> dict:
+    """{source_id: reason} of the registry `paused:` sources that this command would run and `allowed` does not name.
+    A schedule names none (live: false, off the matrix, off tools/_list_local_sources.py); a start by hand can:
+    --source (the daily dispatch's `source` input too) overrides `live`, and without AQUEDUCT_LIVE_ONLY a run with
+    no --source takes every entry. The same filters as orchestrate.run_once."""
+    return {e["source_id"]: str(e["paused"]) for e in entries or [] if "paused" in e
+            and (e["source_id"] in sources if sources else not live_only)
+            and (not strategies or e.get("strategy") in strategies)
+            and (not cadences or e.get("cadence") in cadences)
+            and e["source_id"] not in (allowed or ())}
+
+
 def main():
     ap = argparse.ArgumentParser(description="Aqueduct continuous-update runner")
     ap.add_argument("--source", action="append", help="limit to source_id (repeatable)")
@@ -585,6 +597,8 @@ def main():
                     help="this is the scheduled desktop pass (run_local_heavy.ps1 without -Only): "
                          "registry desktop_lane: skip sources are skipped and announced; "
                          "desktop_lane: last sources are ordered last")
+    ap.add_argument("--allow-paused", action="append", metavar="SOURCE_ID",
+                    help="run this registry paused: source all the same (repeatable; read its entry first)")
     ap.add_argument("--pull-state", action="store_true",
                     help="download R2 _aqueduct/state.db.zst to local state.db, "
                          "record its ETag, then exit")
@@ -623,6 +637,19 @@ def main():
     # Imported here, not at module top: the state steps must work (and fail
     # loudly on their own terms) without loading the full strategy stack.
     from . import orchestrate
+
+    # A PAUSED SOURCE ASKS ITS PUBLISHER NOTHING, by hand either (a --dry run probes it too): refused before any
+    # request, all or nothing, so a list with one paused id does not run in part. The override NAMES the source.
+    from . import registry                                                  # noqa: PLC0415
+    live_only = os.environ.get("AQUEDUCT_LIVE_ONLY", "").strip() in ("1", "true", "yes")
+    held = paused_in_scope(registry.load().get("sources"), a.source, a.strategy, a.cadence, live_only, a.allow_paused)
+    if held:
+        print(f"[run] REFUSED, nothing ran: {len(held)} paused source(s) in this command:", file=sys.stderr)
+        for sid, why in sorted(held.items()):
+            print(f"[run]   {sid}: {why}", file=sys.stderr)
+        print("[run] Leave them out (--source with the others, or AQUEDUCT_LIVE_ONLY=1), or name each one with "
+              "--allow-paused <source_id>.", file=sys.stderr, flush=True)
+        sys.exit(2)
 
     if selfhosted:
         from core.catalog_path import writer_lock                           # noqa: PLC0415

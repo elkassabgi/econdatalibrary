@@ -2901,11 +2901,12 @@ sources:
   # DATABASE_LICENSES_VERBATIM.md, section imf). The library asks the IMF; until it answers, NO run asks an IMF
   # host. All 50 imf_* entries carry this pause. The data that is stored stays served, searchable and
   # downloadable: serving reads neither `live` nor `paused`. Each entry's comment names the run it had BEFORE.
-  # TO END THE PAUSE: revert the commit that added this comment (it changes the registry, the updater-heavy
-  # matrix, the generated freshness classes and the tests together), then deploy the worker and the site. By hand:
-  # per entry remove `paused`, put back the run its comment names, put the matrix members back before
-  # unctad_ictgoods, run tools/gen_freshness_classes.py. If the answer sets a rate or volume limit, build that first.
-  # Do NOT start an IMF source by hand (`updater.run --source`, a dispatch) while the pause holds.
+  # TO END THE PAUSE, edit; do NOT revert the commit (its PAUSED verdict and report section serve every paused source):
+  # per entry remove `paused` and put back the run its comment names; put the 32 matrix members back before
+  # unctad_ictgoods (`git show 8443d9ba8:.github/workflows/updater-heavy.yml` has the list); run
+  # tools/gen_freshness_classes.py; delete tests/test_imf_pause.py and the IMF lines of the freshness tests; then
+  # deploy the worker and the site. If the answer sets a rate or volume limit, build that first.
+  # A start by hand is refused (updater/run.py); --allow-paused <source_id> is the owner's decision.
   # Before the pause: live: true.
   paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:
