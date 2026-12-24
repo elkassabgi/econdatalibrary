@@ -36,7 +36,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import Tally, _max_by_key, finalize, revision_since
+from ._common import Tally, _max_by_key, finalize
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com",
       "Accept": "application/json"}
@@ -65,7 +65,7 @@ EARLIEST = dt.date(1996, 1, 2)
 
 MONTH_ES = {
     "ene": 1, "feb": 2, "mar": 3, "abr": 4, "may": 5, "jun": 6,
-    "jul": 7, "ago": 8, "sep": 9, "oct": 10, "nov": 11, "dic": 12,
+    "jul": 7, "ago": 8, "set": 9, "sep": 9, "oct": 10, "nov": 11, "dic": 12,      # the bank writes "Set"
 }
 
 # Markers that identify a throttle / maintenance / error page (HTTP 200 body) —
@@ -218,10 +218,12 @@ def _get(session, code, start, end, tries=5):
         raise DefinitiveError(f"BCRP {code} HTTP {r.status_code}")
 
 
-def _parse(label, payload, since_date):
+def _parse(label, payload, since_date, unknown=None):
     """Parse a JSON payload into (keys, dates, vals, structural). `structural` is
     True only when the body was a JSON object whose expected envelope (a dict with
-    a `periods` list) is gone — i.e. a real schema break, not a quiet day."""
+    a `periods` list) is gone — i.e. a real schema break, not a quiet day.
+    `unknown` (a list) gets the name of each period that has a value and a date that we cannot read. Before 2026-12-24
+    such a row was dropped in silence: every September ("Set") was lost, 644 days of USDPEN_mid."""
     keys, dates, vals = [], [], []
     if payload is _EMPTY or payload is None:
         return keys, dates, vals, False
@@ -243,6 +245,8 @@ def _parse(label, payload, since_date):
             continue
         d = _parse_period(period.get("name", ""))
         if d is None:
+            if unknown is not None:
+                unknown.append(str(period.get("name")))
             continue
         if since_date is not None and d < since_date:
             continue
@@ -296,9 +300,8 @@ def update(unit, since) -> Result:
         skey = f"BCRP:{label}"
         last = last_by_series.get(skey)
         if last is not None:
-            # revision-lookback window (edge-case fix): catches BCRP back-postings
-            # behind the stored frontier, not just same-day revisions
-            start_date = revision_since(last, unit)
+            # the whole series: it is one request, whatever the period, so a correction or a hole of any year arrives
+            start_date = EARLIEST
         elif not last_by_series:
             # whole parquet empty (true first run) -> the unit-level hint is fine
             start_date = since_global if since_global is not None else EARLIEST
@@ -323,7 +326,10 @@ def update(unit, since) -> Result:
             time.sleep(0.5)
             continue
 
-        k, d, v, structural = _parse(label, payload, start_date)
+        unknown: list[str] = []
+        k, d, v, structural = _parse(label, payload, start_date, unknown)
+        if unknown:                             # the other rows of the answer are merged
+            tally.transient_unit(f"{label}: {len(unknown)} row(s) with a date that we cannot read, e.g. {unknown[0]}")
         if structural:
             # 200 + JSON whose expected {periods} envelope is gone — schema break.
             tally.structural_unit()
@@ -392,7 +398,7 @@ def update(unit, since) -> Result:
     })
 
     n, maxd = merge.merge_and_write(path, new_table, mode="merge", dedup_keys=DEDUP)
-    # finalize already counted added rows per sub-unit via tally.added_unit; pass
-    # the real on-disk frontier (maxd) and let it decide ok/partial honestly.
+    tally.added = max(0, n - before)            # the answers hold whole series: count what is new in the store
+    # pass the real on-disk frontier (maxd) and let finalize decide ok/partial honestly.
     last_obs = maxd or last_db
     return finalize(tally, n, last_obs, source=SOURCE, series_cursors=cursors)
