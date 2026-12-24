@@ -585,6 +585,14 @@ def main() -> int:
             return 2
         return 0 if _durable_clear(a.source, booked_before=_proved, **_clear_kw) else 1
 
+    from econdl._resolve import _EMPTY_VALUES_NOT_IN_CSV             # noqa: PLC0415
+    if a.source in _EMPTY_VALUES_NOT_IN_CSV:
+        # Its store keeps the cells that the publisher shows with a mark, and one series can be in two of its tables.
+        # The resolver leaves both out of a CSV. This tool does not, so it would write other files than a pass.
+        print(f"REFUSING: {a.source}'s CSVs follow rules of the resolver that this tool does not have (no row for a cell "
+              f"without a number). Use python -m core.derive_csv --bucket econ-data --source {a.source} --only all")
+        return 2
+
     import duckdb
     # WALK, AND RESOLVE THE ROOT. A flat os.listdir under clean_full returns [] for two real
     # layouts, and "no parquet in ..." is indistinguishable from an empty store. usda keeps

@@ -920,6 +920,37 @@ def test_the_mark_is_written_with_the_right_word_and_taken_away_when_a_number_is
     assert [r["series_id"] for r in db.csv_no_numbers("bea")] == ["bea:X:2"]
 
 
+def test_dates_that_an_earlier_flush_still_owes_are_not_written_beside_a_mark(catalogue, monkeypatch):
+    import sqlite3
+    from core import coverage_dates
+    orch, db, meta, _sent, f = catalogue
+
+    def dates():
+        c = sqlite3.connect(f)
+        try:
+            return {r[0]: r[1:] for r in c.execute("SELECT series_id, start_date, end_date FROM series")}
+        finally:
+            c.close()
+    monkeypatch.setattr(coverage_dates, "active", lambda: True)
+    monkeypatch.setattr(coverage_dates, "_noted", {"bea:X:2": ("1998-12-31", "2001-12-31", None)})
+    monkeypatch.setattr(coverage_dates, "_store", None)
+    db.book_coverage({"bea:X:1": ("1998-12-31", "2001-12-31"), "bea:X:9": ("1998-12-31", "2001-12-31")}, {})
+    db.db.execute("INSERT INTO coverage_refused(series_id, source_id, reason) VALUES('bea:X:2', 'bea', 'an older reason')")
+    db.db.commit()
+    before = db.coverage_owed()
+    coverage_dates.flush(db, str(f) + ".absent/no.db", "a flush that fails")
+    assert set(before) < set(db.coverage_owed()), "the dates stay owed, and X:2 was booked too"
+    coverage_dates._noted["bea:X:2"] = ("1998-12-31", "2001-12-31", None)
+    db.db.execute("INSERT OR REPLACE INTO coverage_refused(series_id, source_id, reason) VALUES('bea:X:2', 'bea', 'x')")
+    db.db.commit()
+    none = {"bea:X:1": {"word": "withheld", "periods": 3}, "bea:X:2": {"word": "not_shown", "periods": 1}}
+    orch._book_no_numbers(db, "bea", {"no_numbers": none, "put_ids": []}, "served")
+    assert set(db.coverage_owed()) == {"bea:X:9"} and db.coverage_refused_counts() == {}
+    coverage_dates.flush(db, str(f), "the next flush")
+    assert dates() == {"bea:X:1": (None, None), "bea:X:2": (None, None), "bea:X:9": ("1998-12-31", "2001-12-31")}
+    assert "no_values" in meta()["bea:X:1"] and db.coverage_owed() == {}
+
+
 def test_no_mark_is_written_while_the_setting_is_off(catalogue, monkeypatch):
     from updater import published_values
     orch, db, meta, sent, f = catalogue
@@ -1064,3 +1095,28 @@ def test_the_csv_leaves_the_marked_cell_out(tmp_path, monkeypatch):
     body = derive_csv._series_csv_bytes("bea:432:47079").decode()
     assert body == ("series_id,obs_date,value\n432:47079,2000-12-31,1.0\n432:47079,2002-12-31,0.0\n"), \
         "no 'nan', the true zero stays, and the other table's 9.0 does not take the empty place"
+
+
+def test_the_bulk_csv_tool_refuses_bea_and_health_names_the_right_one(tmp_path, monkeypatch, capsys):
+    """That tool has no rule for a cell without a number: its files would differ from the files of a pass."""
+    from econdl import _resolve
+    from tools import derive_csv_bulk
+    from updater import config, health
+    from updater.state import StateStore
+    for more in ([], ["--dry-run"], ["--allow-stale-mirror"]):
+        monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", "--source", "bea", "--bucket", "econ-data", *more])
+        assert derive_csv_bulk.main() == 2
+        assert "core.derive_csv --bucket econ-data --source bea --only all" in capsys.readouterr().out
+    monkeypatch.setattr(config, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "STATE_DB", str(tmp_path / "state.db"))
+    st = StateStore()
+    try:
+        for sid in _resolve._EMPTY_VALUES_NOT_IN_CSV:
+            st.note_full_rederive_owed(sid, note="planted")
+        rows = {r["source"]: r for r in health.assess(store=st)["sources"]}
+    finally:
+        st.close()
+    for sid in _resolve._EMPTY_VALUES_NOT_IN_CSV:
+        text = " ".join(rows[sid]["attention"])
+        assert f"core.derive_csv --bucket econ-data --source {sid} --only all" in text and "--clear-owed-only" in text
+        assert f"derive_csv_bulk.py --source {sid};" not in text
