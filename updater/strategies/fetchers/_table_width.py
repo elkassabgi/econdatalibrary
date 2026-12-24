@@ -578,9 +578,20 @@ class Width:
             rows += got
         return rows
 
+    def _at_one_value(self, table: str) -> str:
+        """"SEX 1 of 3" for each list of which every stored series has the same one code, though the publisher lists more.
+        That is a table held at its totals (or one that got a second code just now): a whole reading brings the rest."""
+        stored, asked = self._values(self.all.get(table, ())), self.asked.get(table)
+        if not stored or asked is None or asked[2] in stored:
+            return ""
+        size = {v.get("code"): len(v.get("values") or []) for v in asked[1]}
+        return ", ".join(f"{c} 1 of {size[c]:,}" for c, v in stored.items() if len(v) == 1 and c != asked[2] and size.get(c, 0) > 1)
+
     def book(self, tally, table: str) -> None:
         """Say in the tally what plan() or more() left for a later pass, and that a table is held in one series only."""
         if table in self.one:
             tally.one_series.append(f"{table} (1 of {self.one.pop(table):,})")
+        elif at_one := self._at_one_value(table):
+            tally.one_value.append(f"{table} ({at_one})")
         if table in self.left:
             tally.deferred_unit(f"{table}: {self.left.pop(table)} not asked yet")

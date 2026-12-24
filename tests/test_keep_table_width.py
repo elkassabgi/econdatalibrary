@@ -22,7 +22,7 @@ pq = pytest.importorskip("pyarrow.parquet")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from updater.errors import TransientError  # noqa: E402
+from updater.errors import DefinitiveError, TransientError  # noqa: E402
 from updater.strategies.fetchers import _common  # noqa: E402
 from updater.strategies.fetchers import (_table_width as W, bfs, dst, hagstofa, scb, ssb, stat_estonia,  # noqa: E402
                                          stat_latvia, stat_slovenia, statfin)
@@ -642,6 +642,41 @@ def test_a_new_code_in_a_list_brings_its_older_periods(env):
     n = len(pub.asked)
     env.run(pub, limit=50)
     assert not _only_new(pub.asked[n:])                            # and once only
+
+
+@pytest.mark.parametrize("limit", [40, 5000])
+def test_a_table_held_at_the_total_of_a_list_never_gets_a_series_with_a_hole(env, limit):
+    """Region r1 alone is stored, in all three values of SEX. The request of one period is narrow (40) or takes every value
+    (5000). A series that comes has each period of the publisher; the others do not come, and the note names the table."""
+    env.store(OLD, reg=REG[:1])
+    if (env.source, limit) == ("hagstofa", 5000):                  # its own rule: 33 of 36 fetched series are not stored
+        with pytest.raises(DefinitiveError, match="T1.px: CODES SHIFTED"):
+            env.run(Pub(), limit=limit)
+        assert env.held() == {y: 3 for y in OLD}
+        return
+    res = env.run(Pub(), limit=limit)
+    years: dict = {}
+    for r in pq.read_table(env.path).to_pylist():
+        years.setdefault(r["series_key"], set()).add(r["obs_date"].year)
+    assert all(sorted(y) == OLD + NEW for y in years.values()), (len(years), res.status, res.error)
+    assert len(years) in (3, 36), len(years)
+    if len(years) == 3:
+        assert "1 held at one value of a list [" in res.error and "REG 1 of 12" in res.error or "WITHHELD" in res.error, res.error
+
+
+def test_an_estonian_table_at_the_total_keeps_old_and_new_out_together(tmp_path, monkeypatch):
+    """The newest stored period has more new series than the growth bound: nothing of them comes, also not their past."""
+    e = Env("stat_estonia", tmp_path, monkeypatch)
+    monkeypatch.setattr(stat_estonia, "_WIDTH", W.Width("stat_estonia"))
+    monkeypatch.setattr(stat_estonia.config, "source_dir", lambda s: str(tmp_path))
+    monkeypatch.setattr(stat_estonia.time, "sleep", lambda s: None)
+    monkeypatch.setattr(stat_estonia, "GROWTH_MIN_ROWS", 5)
+    monkeypatch.setenv(stat_estonia.BOUNDARY_ENV, "all")           # the last stored period is asked again
+    e.store(OLD, reg=REG[:1])
+    pub = Pub()
+    res = e.run(pub, limit=5000)
+    assert e.held() == {y: 3 for y in OLD + NEW} and res.status == "partial" and "WITHHELD" in res.error, (e.held(), res.error)
+    assert not [a for a in pub.asked if OLD[0] in map(int, a["Aasta"])], "the past is not asked for nothing"
 
 
 def _past(pub, do):

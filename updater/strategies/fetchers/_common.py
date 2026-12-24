@@ -365,6 +365,7 @@ class Tally:
         self.unlisted_ids: list = []
         # HELD IN ONE SERIES, and the publisher lists more (_table_width.book). Not a failure of this pass.
         self.one_series: list = []
+        self.one_value: list = []          # held at one code of a list that has more ("AM/T1 (Region 1 of 443)")
         # A NEW TABLE, TOO LARGE for a pass (_table_width.TooLarge). Not a failure; a load is needed.
         self.too_large: list = []
         # NEW AT THE PUBLISHER AND REFUSED BY IT on 7 days or more (_table_width.Refused). Not a failure any more.
@@ -566,14 +567,19 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
     left_out = width.left_names() if width else []
     if width and width.rows_of_pass():
         print(f"[{source}] rows of all tables that came in this pass: {width.rows_of_pass():,}", flush=True)
-    if tally.one_series or tally.too_large or tally.refused_long or left_out:
+    if tally.one_series or tally.one_value or tally.too_large or tally.refused_long or left_out:
         unlisted += (f"; {LIST_NOTE} {NOT_WHOLE_NOTE}: {len(tally.one_series)} held in one series, "
                      f"{len(tally.too_large)} too large for a pass{_named(tally.too_large, 12, 400)}")
+        if tally.one_value:
+            unlisted += f", {len(tally.one_value)} held at one value of a list{_named(tally.one_value, 12, 400)}"
         if tally.refused_long:
             unlisted += f", {len(tally.refused_long)} refused by the publisher for days{_named(tally.refused_long, 12, 300)}"
         if left_out:
             unlisted += f", {len(left_out)} with new codes left out{_named(left_out, 12, 400)}"
             print(f"[{source}] new codes left out, a load of the table is needed ({len(left_out)}): " + "; ".join(left_out), flush=True)
+    if tally.one_value:
+        print(f"[{source}] held at one value of a list, a load of the whole table is needed ({len(tally.one_value)}): "
+              + "; ".join(tally.one_value), flush=True)
     if tally.one_series:
         print(f"[{source}] held in one series, a load of the whole table is needed ({len(tally.one_series)}): "
               + ", ".join(tally.one_series), flush=True)

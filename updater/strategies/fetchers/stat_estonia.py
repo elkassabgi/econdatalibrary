@@ -882,6 +882,10 @@ def _compare_subject(path, fetched, stored_rows):
     if hold_new:
         in_h = pc.is_in(tblcol, value_set=pa.array(sorted(hold_new), pa.string()))
         keep = pc.and_(keep, pc.invert(pc.and_(in_h, bounded)))
+        # ALL periods of these series stay out together (Round 246): a series with its past and without its newest period, or
+        # the other way round, is a hole that no pass finds again. A table held in one series keeps main's rule for a new month.
+        whole = pc.is_in(tblcol, value_set=pa.array(sorted(t for t in hold_new if fetched[t].get("together")), pa.string()))
+        keep = pc.and_(keep, pc.invert(pc.and_(whole, is_new_series)))
     if hold_rev:
         in_h = pc.is_in(tblcol, value_set=pa.array(sorted(hold_rev), pa.string()))
         keep = pc.and_(keep, pc.invert(pc.and_(pc.and_(pc.and_(in_h, added_m),
@@ -1297,7 +1301,7 @@ def update(unit, since) -> Result:
                     plan["queries"], plan["grain"] = parts, "full"
                     plan["dates"] = {ing.parse_date(c) for part in parts for x in part if x["code"] == plan["tcode"]
                                      for c in x["selection"]["values"]}
-                _WIDTH.book(tally, prefix)
+            _WIDTH.book(tally, prefix)
             is_rev = rev_floor is not None and plan["n_rev"] > 0
             req_tables[plan["grain"]] += 1
             req_d1 += int(bool(plan["d1"]))
@@ -1430,9 +1434,14 @@ def update(unit, since) -> Result:
                 time.sleep(RATE)
                 got = _post_data(sess, _url, {"query": q, "response": {"format": "json-stat2"}})
                 return ing.parse_jsonstat2(got, _prefix, _mtc) if isinstance(got, dict) else None
+            # More new series than the growth bound allows: _compare_subject withholds them, so their past is not asked.
+            known = set(_WIDTH.all.get(prefix, ()))
+            over = bool(known) and stored_max is not None and sum(
+                1 for k, d, _ in kept if k not in known and (plan["tail_grain_changed"] or d <= stored_max)
+            ) > max(GROWTH_MIN_ROWS, stored_rows.get(prefix, 0) * GROWTH_PCT / 100)
             try:
                 behind = {(k, d.date() if isinstance(d, dt.datetime) else d): v for k, d, v in
-                          (() if _WIDTH.held.get(prefix, 0) == 1 else _WIDTH.older(prefix, kept, _old))}   # one series: withheld below
+                          (() if over or _WIDTH.held.get(prefix, 0) == 1 else _WIDTH.older(prefix, kept, _old))}   # one series: withheld below
             except Narrow as e:
                 e.book(tally)
                 time.sleep(RATE)
@@ -1452,7 +1461,8 @@ def update(unit, since) -> Result:
                                "path": tpath, "n_outside": n_outside, "grain": plan["grain"],
                                "chunks": len(plan["queries"]),
                                "tail_grain_changed": plan["tail_grain_changed"],
-                               "older": {d for _, d in behind}}       # asked on purpose: no growth bound
+                               "together": len(known) > 1,
+                               "older": {d for _, d in behind}}       # asked on purpose: not counted for the growth bound
             rows = seen_n = behind = None      # large table: not held beside `kept` in the comparison below
             if is_rev:
                 rev_tables.add(prefix)
