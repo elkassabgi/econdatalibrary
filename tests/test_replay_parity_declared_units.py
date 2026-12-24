@@ -384,7 +384,10 @@ def test_every_declared_fetcher_exposes_its_stop_figures(clean_env):
     figures are the ones its stop check uses (census and wid: the 5-min floor; imts: floor 5 + merge reserve 20,
     one slice; nonplastics: floor 5 + assembly reserve 60)."""
     ws = m.local_window_stop_from_registry()
-    got = {s: (fetchers.get(s).window_stop_tail_min(), fetchers.get(s).window_stop_piece_min()) for s in sorted(ws)}
+    # imf_imts_direct still declares its figures, but it is off the desktop pass since 2026-12-24 (the IMF pause)
+    assert "imf_imts_direct" not in ws
+    got = {s: (fetchers.get(s).window_stop_tail_min(), fetchers.get(s).window_stop_piece_min())
+           for s in sorted(ws | {"imf_imts_direct"})}
     # 2026-11-06: four more unctad modules on the windowed update, the same figures as nonplastics
     # 2026-11-23: istat - no flow starts within margin 5 + one flow's allowance of the ceiling; piece 0. The allowance
     # is 960 s since 2026-11-25 (3 x (300 s + the shared pacer's 16-s gap) + 4 + 8; it was 912 s), so 21.0 (20.2)
@@ -447,7 +450,7 @@ def test_the_replay_declares_exactly_the_units_the_registry_declares():
             assert s.config.get("window_stop") == (u.config or {}).get("window_stop"), u.key
             assert orchestrate.order_cadence(s) == orchestrate.order_cadence(u), u.key
             checked += 1
-    assert checked and {"census", "wid", "imf_imts_direct"} <= ws
+    assert checked and {"census", "wid", "istat"} <= ws
 
 
 def test_the_replay_orders_and_admits_through_the_production_functions(monkeypatch):

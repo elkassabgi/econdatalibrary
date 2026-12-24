@@ -281,7 +281,7 @@ def _resolve_worldbank(series_id: str, root: str) -> Resolution:
     # every derive failed ("csv_derive failed 684/684 series") in the same run whose
     # fetcher reported +31,445 new rows. It passed locally only because 692 legacy
     # files still sit on this disk, which is what hid it. The store is what the
-    # RESOLVER opens, not what the fetcher writes (ledger R241).
+    # RESOLVER opens, not what the fetcher writes.
     consolidated = os.path.join(root, "worldbank", "worldbank.parquet")
     if os.path.exists(consolidated):
         return Resolution(
@@ -393,6 +393,24 @@ def _resolve_imf(series_id: str, root: str) -> Resolution:
 
 
 # --- ilostat ---------------------------------------------------------------
+# A code that ILO RENAMED while our public ids keep the old spelling: {code in the id: code ILO publishes now}.
+# Measured 2026-12-23 on ILO's own files: its classification dictionary holds OCU_SKILL_L34 ("Occupation
+# (Skill level): Skill levels 3 and 4 ~ high") and no OCU_SKILL_L3-4, and EES_TEES_ECO_OCU_NB_A and
+# EMP_TEMP_ECO_OCU_NB_A carry only the new code. Five catalogued '#OCU_SKILL_L3-4' ids depend on it. Add an
+# entry only for the same category under a new code, never to join two categories.
+_ILOSTAT_RENAMED_CODES = {"OCU_SKILL_L3-4": "OCU_SKILL_L34"}
+
+
+def _ilostat_code_in_file(path: str, column: str, code: str) -> str:
+    """The spelling of `code` that this file uses. The old one wins when the file still has it, so a file that
+    held both would never be joined into one part; the new one is used only when the old one is absent."""
+    new = _ILOSTAT_RENAMED_CODES.get(code)
+    if new is None:
+        return code
+    held = ds.dataset(path, format="parquet").head(1, columns=[column], filter=ds.field(column) == code)
+    return code if held.num_rows else new
+
+
 def _resolve_ilostat_indicator(series_id: str, root: str) -> Resolution:
     """INDICATOR GRAIN. catalog: `ilostat:<stem>` or `ilostat:<stem>#<part>`.
 
@@ -434,9 +452,10 @@ def _resolve_ilostat_indicator(series_id: str, root: str) -> Resolution:
             # column's values contain '~'.
             d1, d2 = dim.split("+", 1)
             p1, _, p2 = part.partition("~")
+            p1, p2 = _ilostat_code_in_file(path, d1, p1), _ilostat_code_in_file(path, d2, p2)
             pred = pred & (ds.field(d1) == p1) & (ds.field(d2) == p2)
         else:
-            pred = pred & (ds.field(dim) == part)
+            pred = pred & (ds.field(dim) == _ilostat_code_in_file(path, dim, part))
     return Resolution(series_id, "ilostat", path, "series_key", pred)
 
 
@@ -488,8 +507,8 @@ def _resolve_fhfa(series_id: str, root: str) -> Resolution:
     #
     #   fhfa:<dataset>:<series_key>          the general form — one branch per store file
     #   fhfa:<flavor>:<freq>:<place_id>      legacy, hpi_master only. Still PARSED here, but its
-    #                                        61 catalogue rows were retired on 2026-11-16 (review
-    #                                        AR-490), so the API answers 404 for these ids: the
+    #                                        61 catalogue rows were retired on 2026-11-16, so
+    #                                        the API answers 404 for these ids: the
     #                                        series is served under the general form.
     #
     # The general form exists because the legacy one cannot NAME most of the source. It
@@ -680,7 +699,7 @@ def _resolve_ecb(series_id: str, root: str) -> Resolution:
 # substituted to give an exact-match native key. Composite: split id, re-join into the
 # full dotted SDMX key via the indicator's template.
 # MODULE LEVEL (2026-10-29) so the updater's changed-flow mapper (orchestrate._oecd_index) imports
-# this table instead of retyping it (R191/R192): a changed flow file claims exactly the catalogued ids
+# this table instead of retyping it: a changed flow file claims exactly the catalogued ids
 # this resolver serves from it. The content is unchanged.
 _OECD_TEMPLATES = {
     "GDP_GROWTH_QOQ": (
@@ -1746,9 +1765,9 @@ def _resolve_generic_long(series_id: str, root: str) -> Resolution:
     # emit the same series TWICE with contradictory values — measured on wid:WID:npopulf402:...
     # 2026-08-07: served CSV 75 rows / 75 distinct dates (coherent, built from the shards),
     # resolver 151 rows / 76 distinct dates. That double-count nearly drove a 2.4M-object
-    # "repair" that would have corrupted every served wid CSV (ledger R384), and it makes the
+    # "repair" that would have corrupted every served wid CSV, and it makes the
     # freshness probe cry STALE 8/8 on a source whose served bytes are right. Removing the
-    # monolith object itself is a data deletion and stays with Ahmed; skipping it HERE changes
+    # monolith object itself is a data deletion and a decision of its own; skipping it HERE changes
     # only what this reader reads.
     #
     # DELIBERATELY NOT A GENERIC "<src>/<src>.parquet beside shards" RULE. Measured across the
@@ -1882,7 +1901,7 @@ def resolve(series_id: str, root: str | None = None) -> Resolution:
         r.tidy_ok = False
     # FREEZE AND FORWARD, applied here for the same reason the three lines above are:
     # sixty-odd resolvers each build their own path, and a rule that lives in sixty places
-    # has already begun to drift (R469). A source with no `_live` directory is untouched.
+    # has already begun to drift. A source with no `_live` directory is untouched.
     r.parquet_path = with_live_half(r.parquet_path)
     return r
 

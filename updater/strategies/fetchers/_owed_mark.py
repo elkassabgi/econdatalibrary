@@ -133,17 +133,24 @@ class OwedMark:
             return f"state not readable ({type(e).__name__})"
         return rows[0] if len(rows) == 1 else (None if not rows else f"{len(rows)} units")
 
-    def debt(self, store_rows: int):
+    def debt(self, store_rows):
         """(owes, keys, mark): what earlier passes still owe, and the mark to restore if this pass publishes nothing.
         `keys` is a set of store keys or ALL. A debt found to be settled is written down at once.
 
-        `store_rows` is a NUMBER. Anything else is refused, whatever the mark says: a function is always true and never
-        equals the recorded count, so beside a store without a mark it would owe every key and raise nothing."""
-        if isinstance(store_rows, bool) or not isinstance(store_rows, int):
-            raise TypeError(f"{self.source}: debt() takes the number of stored rows, got {type(store_rows).__name__}")
+        `store_rows`: the NUMBER of rows that the store holds, or a function that counts them (insee_bdm: many files); it
+        is called only if no mark exists. Anything else is refused, whatever the mark says: it would never equal the
+        recorded count, so beside a store without a mark it would owe every key and raise nothing."""
+        def number(n):
+            if isinstance(n, bool) or not isinstance(n, int):
+                raise TypeError(f"{self.source}: debt() takes the number of stored rows, or a function that gives it, "
+                                f"got {type(n).__name__}")
+            return n
+        if not callable(store_rows):
+            number(store_rows)
         m = self.load()
         row = self._unit_row()
         if m is None:
+            store_rows = number(store_rows() if callable(store_rows) else store_rows)
             if not store_rows:
                 return False, set(), {}
             if isinstance(row, tuple) and row[0] == "ok" and row[1] == store_rows and not _lost(row[2]):

@@ -15,9 +15,13 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow, SourceRow, LicenseRow, LastUpdateRow } from "./types.ts";
+import { dataWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } from "./sql.ts";
 import { notFoundOrTable } from "./blsTables.ts";
+import { noValuesDetail } from "./noValues.ts";
 import { json, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
+import { datesNote } from "./datesNote.ts";
+import { etrNote } from "./seriesHeader.ts";
 
 interface SeriesMeta {
   citation?: string;
@@ -72,6 +76,7 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en",
     category: series.category,
     start_date: series.start_date,
     end_date: series.end_date,
+    ...datesNote(env),
     // obs_count intentionally OMITTED: it requires reading the parquet rows (R2);
     // the .csv response is the source of truth for the row count. Never faked.
     license: licenseBlock(licRow),
@@ -81,6 +86,8 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en",
     last_updated: lastUpdated,
     csv_url: `/v1/series/${encodeURIComponent(seriesId)}.csv`,
   };
+  const warning = dataWarning(source); // a source whose repair is not live yet; absent for every other source
+  if (warning) out.data_warning = warning;
 
   // Human-context fields (CONTRACT.md v1.1 pin, byte-for-byte with the dev shim).
   // Prefer the series-tier metadata pass (Task #5) keys verbatim when present;
@@ -90,6 +97,11 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en",
     out.description_key = meta.description_key;
   } else if (typeof meta.description === "string" && meta.description) {
     out.description = meta.description;
+  }
+  // The same note as in the CSV header, for a reader who takes the metadata and the bare rows (?raw=1).
+  if (source === "etr") {
+    const had = out.description_key;
+    out.description_key = [...(Array.isArray(had) ? had : had != null ? [had] : []), etrNote(seriesId)];
   }
   if (meta.description_processing != null && meta.description_processing !== "") {
     out.description_processing = meta.description_processing;
@@ -121,6 +133,10 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en",
     }
     out.lang = lang;
   }
+
+  // The publisher shows no number for any period (src/noValues.ts): no dates and no download are offered for it.
+  const noValues = noValuesDetail(series);
+  if (noValues !== null) Object.assign(out, { start_date: null, end_date: null, csv_url: null, no_published_values: noValues });
 
   return json(out);
 }

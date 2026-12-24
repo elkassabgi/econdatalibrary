@@ -66,7 +66,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (Deadline, RotationCycle, Tally, finalize, load_rotation, parse_retry_after_s,
+from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, load_rotation, parse_retry_after_s,
                       retry_after_seconds, rotate_after, save_rotation)
 
 import sys
@@ -442,7 +442,7 @@ def _on_429(sess, what: str, resp, attempt: int) -> None:
 
 
 def _get_meta(sess: requests.Session, table_id: str):
-    """GET table metadata. Returns dict | None(legit empty: 404/400) | raises Transient."""
+    """GET table metadata. Returns dict | None(404/400: missing) | raises Transient."""
     url = f"{BASE}/{table_id}"
     last = None
     for a in range(MAX_ATTEMPTS):
@@ -462,7 +462,7 @@ def _get_meta(sess: requests.Session, table_id: str):
                     raise TransientError(f"ssb meta {table_id}: {last}")
                 time.sleep(min(2 ** a, 20)); continue
         if r.status_code in (400, 404):
-            return None  # table not available — legitimately empty for this run
+            return None  # table not available: update() decides by what we hold of it
         if r.status_code == 429:
             last = "HTTP 429"
             _on_429(sess, f"ssb meta {table_id}", r, a); continue
@@ -811,7 +811,7 @@ def update(unit, since) -> Result:
     # and had never succeeded - in the daily gate's failure list permanently ("979 sub-unit(s)
     # attempted, none failed; 168 deferred", 2026-09-19). Now only groups not yet worked THIS
     # CYCLE are owed, and the pass that completes the cycle reads ok.
-    cycle = RotationCycle(out_dir, pfiles)
+    cycle = RotationCycle(out_dir, pfiles, sweep_days=SWEEP_DAYS)
     cut_group = None               # a group the budget stopped part-way: owed, and booked per table
 
     def _on_request_failure(e, tid, where, fn):
@@ -902,7 +902,7 @@ def update(unit, since) -> Result:
                 continue
             throttle_streak = 0          # SSB answered: the streak is broken
             if not meta or not isinstance(meta, dict):
-                tally.empty_unit()       # table gone/unavailable (404/400) — legit empty
+                tally.missing_unit(SOURCE, tid, "HTTP 400 or 404 for its metadata", held=tid in per_max)
                 time.sleep(RATE)
                 continue
             variables = meta.get("variables", [])
@@ -951,7 +951,10 @@ def update(unit, since) -> Result:
                 continue
             throttle_streak = 0
             if not resp:
-                tally.empty_unit()       # 400/404 on the selection — legit empty (403 printed)
+                # 400/404 for periods that SSB's own metadata lists. A 403 stays as _post_data
+                # decided: printed and counted there, not a failure.
+                tally.missing_unit(SOURCE, tid, "HTTP 400 or 404 for its newer periods", refused=True,
+                                   held=tid in per_max and tid not in getattr(sess, "forbidden", ()))
                 time.sleep(RATE)
                 continue
 

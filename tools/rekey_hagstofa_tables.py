@@ -96,6 +96,18 @@ first PUT with result "IN FLIGHT" and the two backup keys. Then:
   2. If it refuses because another writer wrote since: do NOT restore. Run a dry run and read it: the table is either
      the release (re-run --apply to write the labels entry) or mixed again (a new dry run, a new owner's yes).
 
+--keep-ended DB/PATH.px (2026-12-23): THE OLD SERIES STAY, AS ENDED SERIES, BESIDE THE NEW ONES. For a table whose
+release does not carry every stored series (LOST) or every stored row. Nothing leaves the store: each stored series
+that is old only, or matched but with a stored row the release lacks, is kept COMPLETE under an ended table prefix,
+'ICE:<db>:...:<leaf>-ended.px' (then '-ended2', if a table is re-shaped twice). Its rows, codes and values are
+unchanged; its _labels.json entry is the table's old one, because the codes mean nothing without it. The publisher's
+listing has no such path, so the updater never fetches or changes it. The table's own id then holds the release alone.
+With this flag the refusals about leaving series, history and rows do not apply, because nothing leaves. A table with
+no _labels.json entry, or with an ended series whose code the entry does not name, is refused: nobody can say what
+those old codes mean. A VALUE that differs on a shared date still
+needs --allow-value-change. The flag belongs in the dry run too: the receipt then names the ended id, its rows and its
+hash, and the sha256 binds them. The ended id needs a catalogue row before it can reach a user (NEXT 1b in the output).
+
 --verify RECEIPT (read-only, read key): the REVERT CHECK after the next updater pass (F2: the updater writes with an
 unconditional put_atomic, and _save_sidecars rewrites whole sidecars). It refuses unless the table holds ONE key
 scheme, none of the keys the re-key removed, and the _labels.json entry the re-key wrote.
@@ -357,6 +369,31 @@ def rows_digest(tbl) -> tuple[int, str]:
     return t.num_rows, h.hexdigest()
 
 
+def ended_prefix(prefix: str, keys) -> str:
+    """The first free ended prefix of a table: '<leaf>-ended.px', then '-ended2', '-ended3'. `keys` = every
+    series_key of the db file: an ended prefix that already holds rows is never written again."""
+    held = {H._table_of(k) for k in keys}
+    stem = prefix[:-len(".px")]
+    n = 1
+    while f"{stem}-ended{'' if n == 1 else n}.px" in held:
+        n += 1
+    return f"{stem}-ended{'' if n == 1 else n}.px"
+
+
+def unnamed_series(keys, prefix: str, labels: dict | None) -> list:
+    """The series with at least one (dimension, code) that the labels entry does not name: nobody can read them."""
+    return sorted(k for k in keys if any(not ((labels or {}).get(d) or {}).get(c)
+                                         for d, c in H._key_codes(k, prefix).items()))
+
+
+def ended_rows(target, prefix: str, new_prefix: str, keep: set):
+    """The stored rows of the series in `keep`, unchanged except for the table prefix of their key."""
+    t = target.filter(pc.is_in(target.column("series_key"), value_set=pa.array(sorted(keep), pa.string())))
+    keys = [new_prefix + k[len(prefix):] for k in t.column("series_key").to_pylist()]
+    return pa.table({"series_key": pa.array(keys, pa.string()), "obs_date": t.column("obs_date"),
+                     "value": t.column("value")})
+
+
 def dup_pairs(tbl) -> int:
     if tbl.num_rows == 0:
         return 0
@@ -402,8 +439,90 @@ def map_dimensions(old_dims: set, old_map: dict, new_map: dict) -> dict:
     return {d: nd for d, nd in out.items() if len(hits[nd]) == 1}
 
 
+# --by-values: a stored series needs this many dates and this many DIFFERENT values before its rows can name a release
+# series. A short or flat series (all zeros) sits in many release series by chance.
+MIN_DATES = 10
+MIN_DISTINCT_VALUES = 5
+
+
+def value_pairs(old_only: set, free: set, stored: dict, fresh: dict) -> dict:
+    """{old key: release key} for the stored series that labels could not match and whose rows name one release series.
+
+    The proof is containment, not likeness: EVERY stored row (date and value) is in the release series, exactly one
+    free release series holds them all, and no other stored series points at it. So a pair can never drop a stored
+    row, whatever the two series are called. A revised value, a tie or a series with fewer than MIN_DATES dates
+    or MIN_DISTINCT_VALUES different values gives no pair: the series stays old-only. The NAME is a second question:
+    when the true series left the release, another one can hold the same rows. code_mapping() judges that."""
+    at = defaultdict(set)
+    for k in free:
+        for d, v in fresh[k].items():
+            at[(d, v)].add(k)
+    found = {}
+    for k in old_only:
+        rows = stored[k]
+        if len(rows) < MIN_DATES or len(set(rows.values())) < MIN_DISTINCT_VALUES:
+            continue
+        cand = None
+        for d, v in rows.items():
+            here = at.get((d, v), set())
+            cand = set(here) if cand is None else cand & here
+            if not cand:
+                break
+        if cand and len(cand) == 1:
+            found[k] = next(iter(cand))
+    times = defaultdict(int)
+    for n in found.values():
+        times[n] += 1
+    return {k: n for k, n in found.items() if times[n] == 1}
+
+
+def code_mapping(value: dict, named: dict, prefix: str) -> tuple[dict | None, str | None]:
+    """(mapping, None) when ONE mapping of the codes explains every match of the table, else (None, why).
+
+    `value`: the pairs found by rows; `named`: the pairs found by label. mapping = {old dimension: {"to": new
+    dimension, "codes": {old code: new code}}}. Each old dimension must go to a new dimension of its own, and each old
+    code to one new code, in ALL pairs of the table that use the same dimensions; and no two old codes to one new
+    code. A dimension name that both sides have keeps its name. One contradiction means that at least one pair joins
+    two different series, and the rows cannot say which: then no value pair of the table counts."""
+    vp = [(H._key_codes(o, prefix), H._key_codes(n, prefix)) for o, n in sorted(value.items())]
+    olds, news = {frozenset(o) for o, _n in vp}, {frozenset(n) for _o, n in vp}
+    if len(olds) != 1 or len(news) != 1:
+        return None, "the matched series do not all have the same dimensions"
+    old_dims, new_dims = sorted(next(iter(olds))), sorted(next(iter(news)))
+    if len(old_dims) != len(new_dims):
+        return None, f"{len(old_dims)} stored dimension(s) against {len(new_dims)} in the release"
+    everything = vp + [(o, n) for o, n in ((H._key_codes(a, prefix), H._key_codes(b, prefix))
+                                           for a, b in sorted(named.items()))
+                       if sorted(o) == old_dims and sorted(n) == new_dims]
+
+    def codes(o, n):
+        """{old code: new code} of dimension o read as dimension n, or None when it is not one mapping."""
+        to = {}
+        for a, b in everything:
+            if to.setdefault(a[o], b[n]) != b[n]:
+                return None
+        return to if len(set(to.values())) == len(to) else None
+    allowed = {o: [o] if o in new_dims else [n for n in new_dims if n not in old_dims] for o in old_dims}
+    fits = {o: {n: c for n in allowed[o] if (c := codes(o, n)) is not None} for o in old_dims}
+
+    def assign(todo, used):
+        if not todo:
+            return {}
+        o = todo[0]
+        for n in sorted(fits[o]):
+            if n not in used:
+                rest = assign(todo[1:], used | {n})
+                if rest is not None:
+                    return {o: {"to": n, "codes": dict(sorted(fits[o][n].items()))}, **rest}
+        return None
+    got = assign(sorted(old_dims, key=lambda o: len(fits[o])), frozenset())
+    if got is None:
+        return None, "the matches contradict each other: no single mapping of the codes explains all of them"
+    return dict(sorted(got.items())), None
+
+
 def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None, new_map: dict,
-                 agree=None) -> dict:
+                 agree=None, by_values=None) -> dict:
     """The F4 groups. Returns {"pairs": {old key: new key}, "by_label": n, "by_key": n, "by_key_shared": n,
     "old_only": set, "new_only": set, "relabelled_same_key": n, "dim_map": {...}}.
 
@@ -451,6 +570,7 @@ def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None
         if len(ks) == 1 and len(by_n.get(s, ())) == 1:
             pairs[ks[0]] = by_n[s][0]
             by_label += 1
+    labelled = dict(pairs)
     taken = set(pairs.values())
     by_key = by_key_shared = 0
     for k, s in osig.items():
@@ -465,6 +585,16 @@ def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None
                 by_key_shared += 1
     relabelled = sum(1 for k, s in osig.items() if s is not None and k in new_keys and pairs.get(k) != k)
     old_only = set(old_keys) - set(pairs)
+    by_value = by_values(old_only, set(new_keys) - taken) if by_values is not None else {}      # --by-values
+    value_info = {"found": len(by_value), "pairs": {}, "mapping": None, "refused": None}
+    if by_value:
+        value_info["mapping"], value_info["refused"] = code_mapping(by_value, labelled, prefix)
+        if value_info["refused"]:
+            by_value = {}
+        value_info["pairs"] = dict(sorted(by_value.items()))
+    pairs.update(by_value)
+    taken |= set(by_value.values())
+    old_only -= set(by_value)
 
     def cause(k):
         # WHY an old-only key has no counterpart - from the cause, never from the shared None sentinel (AR-371 B1)
@@ -499,7 +629,7 @@ def match_series(old_keys: set, new_keys: set, prefix: str, old_map: dict | None
     for k in old_only:
         causes[cause(k)] += 1
     return {"pairs": pairs, "by_label": by_label, "by_key": by_key, "by_key_shared": by_key_shared,
-            "old_only": old_only,
+            "by_value": len(by_value), "value_info": value_info, "old_only": old_only,
             "new_only": set(new_keys) - taken, "relabelled_same_key": relabelled, "dim_map": dim_map,
             "old_only_causes": dict(sorted(causes.items())), "name_mix": mixed_names}
 
@@ -535,7 +665,7 @@ def _catalog_title(cat_body: bytes | None, db: str, path: str):
 
 
 def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, labels_body: bytes | None,
-            catalog_body: bytes | None) -> tuple[dict, dict]:
+            catalog_body: bytes | None, keep_ended: bool = False, by_values: bool = False) -> tuple[dict, dict]:
     """(receipt, work) - work holds the tables the write needs."""
     tbl = read_parquet(parquet_body)
     mask = target_mask(tbl, prefix)
@@ -558,12 +688,14 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
     def agree(k):
         # EVERY stored row of k is in the release under k with an equal value: dropping this copy loses nothing
         return bool(stored[k]) and all(d in fresh[k] and H._same(v, fresh[k][d]) for d, v in stored[k].items())
-    m = match_series(st_keys, nw_keys, prefix, old_map, got["labels"], agree=agree)
+    m = match_series(st_keys, nw_keys, prefix, old_map, got["labels"], agree=agree,
+                     by_values=(lambda o, n: value_pairs(o, n, stored, fresh)) if by_values else None)
     shared = equal = 0
     examples = []
     rel_start = min(d for _k, d, _v in got["rows"])
     unmatched_rows = unmatched_early = unmatched_pairs = 0
     unmatched_examples = []
+    short = set()                         # matched series with at least one stored row the release lacks
     for ok_, nk in sorted(m["pairs"].items()):
         miss = 0
         for d, ov in stored[ok_].items():
@@ -575,10 +707,12 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
                 elif len(examples) < 5:
                     examples.append([ok_, nk, d.isoformat(), ov, nv])
             elif d < rel_start:
+                short.add(ok_)
                 unmatched_early += 1          # before the release's first date: the history floor's rows
             else:
                 # P11: a stored row of a MATCHED series on a date inside/after the release's span that it lacks
                 miss += 1
+                short.add(ok_)
                 if len(unmatched_examples) < 5:
                     unmatched_examples.append([ok_, nk, d.isoformat(), ov])
         if miss:
@@ -596,6 +730,21 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
     n_other, other_sha = rows_digest(other)
     n_target, target_sha = rows_digest(target)
     n_new, new_sha = rows_digest(new_tbl)
+    ended, ended_info = None, None
+    if keep_ended and (m["old_only"] or short):
+        epre = ended_prefix(prefix, pc.unique(tbl.column("series_key")).to_pylist())
+        ended = ended_rows(target, prefix, epre, m["old_only"] | short)
+        n_end, end_sha = rows_digest(ended)
+        ed = ended.column("obs_date").to_pylist()
+        unnamed = unnamed_series(m["old_only"] | short, prefix, old_map)
+        ended_info = {"prefix": epre, "catalog_id": f"{SOURCE}:{epre}", "series": len(m["old_only"] | short),
+                      "series_old_only": len(m["old_only"]), "series_matched_with_rows_the_release_lacks": len(short),
+                      "rows": n_end, "rows_sha256": end_sha, "first": min(ed).isoformat(),
+                      "last": max(ed).isoformat(), "labels_entry": old_map is not None,
+                      "series_with_a_code_the_entry_does_not_name": len(unnamed), "unnamed_sample": unnamed[:5],
+                      "second_scheme": H._second_key_scheme(H._scheme_profile(
+                          zip(ended.column("series_key").to_pylist(), ed), epre))}
+        other = pa.concat_tables([other, ended])
     final = pa.concat_tables([other, new_tbl])
     new_scheme_why = H._second_key_scheme(H._scheme_profile(((k, d) for k, d, _v in got["rows"]), prefix))
     st_schemes = defaultdict(int)
@@ -644,8 +793,15 @@ def measure(db: str, path: str, prefix: str, got: dict, parquet_body: bytes, lab
         "title_same_after_year_strip": (H._norm_title(cat_title) == H._norm_title(got.get("title"))
                                         if cat_title and got.get("title") else None),
     }
+    if by_values:                         # only then, as below
+        body["groups"]["matched_by_value"] = m["by_value"]
+        body["by_values"] = m["value_info"]        # every pair, the one code mapping, or why all were refused
+    if keep_ended:                        # only then: a receipt without the flag keeps its form and its sha256
+        body["ended"] = ended_info
+        body["other_rows_after"], body["other_rows_after_sha256"] = rows_digest(other)
     body["receipt_sha256"] = receipt_sha(body)
-    work = {"final": final, "other": (n_other, other_sha), "new": (n_new, new_sha), "new_keys": nw_keys,
+    work = {"final": final, "other": rows_digest(other) if ended is not None else (n_other, other_sha),
+            "ended_labels": {ended_info["prefix"]: old_map} if ended is not None and old_map else {}, "new": (n_new, new_sha), "new_keys": nw_keys,
             "old_only": m["old_only"], "removed_keys": st_keys - nw_keys, "labels_all": labels_all,
             "new_labels": got["labels"], "release_rows": got["rows"]}
     return body, work
@@ -673,23 +829,39 @@ def refusals(rec: dict, table: str, a) -> list[str]:
                    f"now")
     if rec["stored_rows"] == 0:
         why.append("the store holds no row of this table: nothing to re-key (a new table lands through the fetcher)")
-    if rec["identity"] == "LOST" and a.allow_lost != table:
+    kept = bool(rec.get("ended"))          # --keep-ended: every series below stays, complete, under the ended id
+    if a.keep_ended and rec["prefix"] in H.QUARANTINE:
+        why.append(f"--keep-ended: this table is on the quarantine list ({H.QUARANTINE[rec['prefix']][:160]}): its "
+                   f"stored rows are known to be damaged and must not get a public id that no guard knows")
+    if kept and not rec["stored_labels_entry"]:
+        why.append("--keep-ended: no stored _labels.json entry for this table, so nobody can say what the codes of its "
+                   "old series mean. They must not get a public id; they stay in the store as they are")
+    elif kept and rec["ended"]["series_with_a_code_the_entry_does_not_name"]:
+        why.append(f"--keep-ended: {rec['ended']['series_with_a_code_the_entry_does_not_name']} of "
+                   f"{rec['ended']['series']} ended series have a code that the table's _labels.json entry does not name "
+                   f"(first: {rec['ended']['unnamed_sample'][0]}). Nobody can say what they mean, so they must not get "
+                   f"a public id; the store stays as it is")
+    if a.keep_ended and not kept:
+        why.append("--keep-ended: the release carries every stored row, so there is nothing to keep as ended - run "
+                   "again without the flag")
+    if rec["identity"] == "LOST" and a.allow_lost != table and not kept:
         why.append(f"identity LOST: {rec['groups']['old_only']} stored series ({rec['old_only_rows']} rows) have no "
                    f"counterpart in the release and would leave serving - the owner's decision, per table "
                    f"(--allow-lost {table})")
-    if rec["history"]["lost_history"] and a.allow_history_loss != table:
+    if rec["history"]["lost_history"] and a.allow_history_loss != table and not kept:
         why.append(f"history floor: the release starts {rec['history']['release_min']}, the store "
                    f"{rec['history']['stored_min']} (--allow-history-loss {table})")
     # P11: SAME is per series. Rows of a MATCHED series on dates inside/after the release's span that it lacks leave
     # serving too. Their own flag (AR-371 S2): --allow-history-loss answers only rows before the release's first date.
     um = rec["matched_unmatched_rows"]
-    if um["rows"] and a.allow_row_loss != table:
+    if um["rows"] and a.allow_row_loss != table and not kept:
         why.append(f"rows: {um['rows']} stored row(s) of {um['pairs']} matched series are on dates inside or after "
                    f"the release's span that it does not carry and would leave serving (examples in the receipt) - "
                    f"the owner's decision (--allow-row-loss {table})")
     g = rec["groups"]
-    matched = g["matched_by_label"] + g["matched_by_key_no_label"] + g.get("matched_by_key_onto_label_target", 0)
-    if matched and rec["values_on_shared_dates"]["compared"] == 0 and a.allow_row_loss != table:
+    matched = g["matched_by_label"] + g["matched_by_key_no_label"] + g.get("matched_by_key_onto_label_target", 0) \
+        + g.get("matched_by_value", 0)
+    if matched and rec["values_on_shared_dates"]["compared"] == 0 and a.allow_row_loss != table and not kept:
         why.append(f"values: {matched} series matched, but 0 stored (series, date) pairs were compared with the "
                    f"release - no value evidence that the release carries the stored data (--allow-row-loss {table})")
     if rec["stored_dup"]:
@@ -700,10 +872,11 @@ def refusals(rec: dict, table: str, a) -> list[str]:
     if vd and a.allow_value_change != table:
         why.append(f"values: {vd} matched (series, date) pair(s) carry another value in the release (a re-based index "
                    f"or a revision, examples in the receipt) - the owner's decision (--allow-value-change {table})")
-    if not rec["stored_labels_entry"] and (rec["groups"]["old_only"] or rec["rekeyed_pairs"]
-                                           or rec["groups"]["matched_by_key_no_label"] < rec["stored_series"]):
+    # without a labels entry only an equal key or the series' own rows (--by-values) can name its new key
+    named = rec["groups"]["matched_by_key_no_label"] + rec["groups"].get("matched_by_value", 0)
+    if not kept and not rec["stored_labels_entry"] and (rec["groups"]["old_only"] or named < rec["stored_series"]):
         why.append("no stored _labels.json entry for this table, and stored keys the release does not have: no "
-                   "label match is possible and no fallback is reviewed (K6)")
+                   "label match is possible (K6); --by-values can match a series by all its rows")
     if rec["release"]["dup_fetched"]:
         why.append(f"{rec['release']['dup_fetched']} repeated (series_key, obs_date) in the release")
     if rec["dup_after"]:
@@ -758,13 +931,15 @@ class _CondPut:
         self.new_etag = new
 
 
-def write_labels(store, key: str, etag: str, labels_all: dict, prefix: str, new_labels: dict, rec: dict):
+def write_labels(store, key: str, etag: str, labels_all: dict, prefix: str, new_labels: dict, rec: dict,
+                 also: dict | None = None):
     """_labels.json with this table's entry WRITTEN (F9), conditional on ITS OWN ETag (K6). On a refusal: re-GET,
     merge only this entry, try once more. Returns (new etag or None, the dict that was written or None)."""
     def body(d):
         return json.dumps(d, sort_keys=True, ensure_ascii=False).encode("utf-8")   # the fetcher's own format
     d = dict(labels_all)
     d[prefix] = new_labels
+    d.update(also or {})                                               # --keep-ended: the ended table's old entry
     new = store.put_if(key, body(d), etag)
     rec["labels_put"] = [{"if_match": etag, "result": new}]
     if new is not None:
@@ -779,6 +954,7 @@ def write_labels(store, key: str, etag: str, labels_all: dict, prefix: str, new_
         rec["labels_put"].append({"if_match": cur_etag, "result": None, "reread_failed": "not a JSON object"})
         return None, None
     d2[prefix] = new_labels
+    d2.update(also or {})
     new = store.put_if(key, body(d2), cur_etag) if cur_etag else None
     rec["labels_put"].append({"if_match": cur_etag, "result": new})
     return (new, d2) if new is not None else (None, None)
@@ -874,6 +1050,8 @@ def read_back(store, keys: dict, prefix: str, work: dict, put_etag: str, labels_
     got = json.loads(lab.decode("utf-8")) if lab else {}
     if got.get(prefix) != work["new_labels"]:
         bad.append("_labels.json read-back: the table's entry is not the release's labels")
+    if any(got.get(p) != e for p, e in work["ended_labels"].items()):
+        bad.append("_labels.json read-back: the ended table's entry is not the stored labels")
     if labels_written is not None and {k: v for k, v in got.items() if k != prefix} != \
             {k: v for k, v in labels_written.items() if k != prefix}:
         bad.append("_labels.json read-back: another table's entry differs from what was written")
@@ -901,17 +1079,26 @@ def print_receipt(rec: dict) -> None:
          f"{rec['stored_schemes']}; labels entry {'yes' if rec['stored_labels_entry'] else 'NO'}")
     _say(f"{rec['table']}: IDENTITY {rec['identity']} | matched by label {g['matched_by_label']:,} (re-keyed "
          f"{rec['rekeyed_pairs']:,}), by key with no label {g['matched_by_key_no_label']:,} (+ "
-         f"{g.get('matched_by_key_onto_label_target', 0):,} mixed-scheme copies), OLD ONLY {g['old_only']:,} "
+         f"{g.get('matched_by_key_onto_label_target', 0):,} mixed-scheme copies), by value {g.get('matched_by_value', 0):,}, OLD ONLY {g['old_only']:,} "
          f"({rec['old_only_rows']:,} rows), new only {g['new_only']:,}, same key + different label "
          f"{g['same_key_different_label']:,} | values on shared dates {rec['values_on_shared_dates']['compared']:,}, "
          f"differ {rec['values_on_shared_dates']['differ']:,}")
     _say(f"{rec['table']}: history stored from {rec['history']['stored_min']}, release from "
          f"{rec['history']['release_min']}; db file {rec['rows_before']:,} -> {rec['rows_after']:,} rows; "
          f"duplicates after {rec['dup_after']}")
+    bv = rec.get("by_values")
+    if bv:
+        _say(f"{rec['table']}: by value: {bv['found']:,} found, {len(bv['pairs']):,} counted (each pair is in the "
+             f"receipt)" + (f"; ALL REFUSED: {bv['refused']}" if bv["refused"] else ""))
     um = rec["matched_unmatched_rows"]
     _say(f"{rec['table']}: matched series' stored rows on dates the release lacks {um['rows']:,} inside/after its span "
          f"(in {um['pairs']:,} series) + {um['before_release_start']:,} before its first date; stored duplicates "
          f"{rec['stored_dup']}; name-scheme mix {rec['name_scheme_mix']}")
+    if rec.get("ended"):
+        e = rec["ended"]
+        _say(f"{rec['table']}: KEPT AS ENDED {e['catalog_id']}: {e['series']:,} series, {e['rows']:,} rows, "
+             f"{e['first']}..{e['last']}; labels entry {'yes' if e['labels_entry'] else 'NO'}, series with a code "
+             f"it does not name {e['series_with_a_code_the_entry_does_not_name']:,}; second scheme {e['second_scheme']}")
     if rec["lost_kind"]:
         _say(f"{rec['table']}: LOST kind {rec['lost_kind']}: causes {rec['old_only_causes']}, all positional codes "
              f"{rec['old_only_all_positional']}")
@@ -947,7 +1134,8 @@ def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
             return REFUSED
         lab_body, lab_etag = store.read(keys["labels"])
         cat_body, _ce = store.read(keys["catalog"])
-        rec, work = measure(db, path, prefix, got, pq_body, lab_body, cat_body)
+        rec, work = measure(db, path, prefix, got, pq_body, lab_body, cat_body, keep_ended=a.keep_ended == table,
+                            by_values=a.by_values == table)
         rec.update(measured_utc=_utc(), store=store.mode, etag_parquet_at_measure=pq_etag,
                    etag_labels_at_measure=lab_etag, ci_writer_gate_at_start=a._gate0, cut_over=cutover.is_cut_over())
         print_receipt(rec)
@@ -966,8 +1154,9 @@ def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
             _say(f"{table}: apply with: AQUEDUCT_BACKEND=r2 python tools/rekey_hagstofa_tables.py --table {table} "
                  f"--apply --expect-receipt-sha256 {rec['receipt_sha256']} --expect-removed "
                  f"{rec['groups']['old_only']}"
-                 + (f" --allow-lost {table}" if rec["identity"] == "LOST" else "")
-                 + (f" --allow-history-loss {table}" if rec["history"]["lost_history"] else ""))
+                 + (f" --keep-ended {table}" if rec.get("ended") else
+                    (f" --allow-lost {table}" if rec["identity"] == "LOST" else "")
+                    + (f" --allow-history-loss {table}" if rec["history"]["lost_history"] else "")))
             return OK
         rec["mode"] = "apply"
         if why:
@@ -1023,7 +1212,7 @@ def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
         # "the sidecar could not land" (review 3, finding 2): the same restore runs.
         try:
             new_lab_etag, labels_written = write_labels(store, keys["labels"], lab_etag, work["labels_all"], prefix,
-                                                        work["new_labels"], rec)
+                                                        work["new_labels"], rec, work["ended_labels"])
             lab_error = None
         except Exception as e:                                         # noqa: BLE001 - every error restores
             new_lab_etag, labels_written = None, None
@@ -1039,7 +1228,8 @@ def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
             # client saw an error, so the backed-up entry is put back (conditionally) when the file differs from it.
             pq_back = _holds(store, keys["parquet"], pq_body)
             lab_log: list = []
-            lab_back = (put_labels_entry_back(store, keys["labels"], prefix, work["labels_all"].get(prefix), lab_log)
+            lab_back = (all([put_labels_entry_back(store, keys["labels"], p, work["labels_all"].get(p), lab_log)
+                             for p in (prefix, *work["ended_labels"])])
                         if pq_back else None)          # parquet still re-keyed: leave the labels as they are
             rec["recovery"] = {"parquet_restored_etag": restored, "error": restore_error, "at": _utc(),
                                "parquet_read_back_is_the_measured_bytes": pq_back,
@@ -1090,6 +1280,9 @@ def run_table(a, table: str, store_read, store_write, sess, stamp: str) -> int:
         _AFTER_WRITE.clear()
         _say(f"NEXT 1 (not done here): derive the served CSV with the R383 gate: python -m core.derive_csv --source "
              f"{SOURCE} --only <ids file holding {rec['catalog_id']}>; byte-compare the served object")
+        if rec.get("ended"):
+            _say(f"NEXT 1b (not done here): give {rec['ended']['catalog_id']} a catalogue row (title: the old title + "
+                 f"' (ended series)', {rec['ended']['first']}..{rec['ended']['last']}), then derive its CSV too")
         _say(f"NEXT 2: after the next updater pass, the revert check: python tools/rekey_hagstofa_tables.py "
              f"--verify {rp}")
     return OK
@@ -1118,7 +1311,8 @@ def restore(a, store) -> int:
         tbl = read_parquet(body)
         mask = target_mask(tbl, prefix)
         mine = rows_digest(tbl.filter(mask)) == (rec["release_rows"], rec["release_rows_sha256"])
-        rest = rows_digest(tbl.filter(pc.invert(mask))) == (rec["other_rows"], rec["other_rows_sha256"])
+        rest = rows_digest(tbl.filter(pc.invert(mask))) == (
+            rec.get("other_rows_after", rec["other_rows"]), rec.get("other_rows_after_sha256", rec["other_rows_sha256"]))
         if not (mine and rest):
             _say(f"REFUSED: the parquet is not exactly this run's write (table rows {'match' if mine else 'DIFFER'}, "
                  f"other rows {'match' if rest else 'DIFFER'}): another writer wrote since, or the PUT never "
@@ -1148,7 +1342,10 @@ def restore(a, store) -> int:
         # C1: the entry is proved by a read-back, whatever the PUT answered
         entry = json.loads(blab.decode("utf-8")).get(prefix)
         steps: list = []
-        if not put_labels_entry_back(store, keys["labels"], prefix, entry, steps):
+        blabels = json.loads(blab.decode("utf-8"))
+        back = [put_labels_entry_back(store, keys["labels"], p, blabels.get(p), steps)
+                for p in (prefix, *([rec["ended"]["prefix"]] if rec.get("ended") else []))]
+        if not all(back):
             _say(f"DEFECT: the parquet is restored (read back) but this table's _labels.json entry could NOT be proved "
                  f"to be the backed-up one (steps: {steps}). " + manual_labels_step(rec, keys, prefix))
             return DEFECT
@@ -1185,6 +1382,10 @@ def verify(a, store) -> int:
         bad.append(f"{len(back)} removed key(s) are back (e.g. {back[0]}) - the updater reverted the re-key")
     if two:
         bad.append(f"the table holds {two}")
+    if rec.get("ended"):
+        e = rec["ended"]
+        if rows_digest(tbl.filter(target_mask(tbl, e["prefix"]))) != (e["rows"], e["rows_sha256"]):
+            bad.append(f"the ended series {e['prefix']} are not the rows the re-key kept")
     if not entry:
         bad.append("the table's _labels.json entry is gone")
     elif entry != ks["release_labels"]:
@@ -1213,6 +1414,13 @@ def _parser() -> argparse.ArgumentParser:
                          "release's span that it lacks (or matched series with nothing compared), naming THIS table")
     ap.add_argument("--allow-value-change", default=None, metavar="DB/PATH.px",
                     help="--apply: the owner's yes to matched series whose values differ, naming THIS table")
+    ap.add_argument("--by-values", default=None, metavar="DB/PATH.px",
+                    help="dry run and --apply: also match a stored series that labels cannot match, when all its rows "
+                         f"(at least {MIN_DATES} dates and {MIN_DISTINCT_VALUES} different values) are in exactly "
+                         "one free release series and one code mapping explains all matches, naming THIS table")
+    ap.add_argument("--keep-ended", default=None, metavar="DB/PATH.px",
+                    help="dry run and --apply: keep the stored series the release does not carry in full, unchanged, "
+                         "under the id '<leaf>-ended.px', naming THIS table")
     ap.add_argument("--verify", default=None, metavar="RECEIPT.json", help="the revert check after the next pass")
     ap.add_argument("--restore", default=None, metavar="RECEIPT.json",
                     help="undo a run killed between its two PUTs (the IN FLIGHT receipt; see the header)")
@@ -1317,7 +1525,8 @@ def main(argv=None, session=None) -> int:
              "Nothing was written.")
         return REFUSED
     for flag, val in (("--allow-lost", a.allow_lost), ("--allow-history-loss", a.allow_history_loss),
-                      ("--allow-row-loss", a.allow_row_loss), ("--allow-value-change", a.allow_value_change)):
+                      ("--allow-row-loss", a.allow_row_loss), ("--allow-value-change", a.allow_value_change),
+                      ("--by-values", a.by_values), ("--keep-ended", a.keep_ended)):
         if val is not None and val not in a.table:
             _say(f"REFUSED: {flag} names {val!r}, which is not the table of this run")
             return REFUSED

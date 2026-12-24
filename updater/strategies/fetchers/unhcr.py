@@ -25,7 +25,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after,
+from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, load_rotation, rotate_after,
                       save_rotation)
 
 SOURCE = "unhcr"
@@ -82,15 +82,34 @@ def _stored_max_year(path) -> int | None:
     return min(md.year, dt.date.today().year)
 
 
-def _fetch_endpoint_year(sess, endpoint, year, keys, dates, vals) -> int:
-    """Paginate one endpoint+year; append rows; return count. Transient errors propagate."""
+def _held_endpoint_years(path) -> set:
+    """{(endpoint, year)} of the stored rows. The key is `endpoint:field:coo:coa`."""
+    out = set()
+    if blob.exists(path):
+        for b in blob.iter_batches(path, columns=["series_key", "obs_date"]):
+            t = pa.table({"k": b.column(0), "y": pc.year(b.column(1))})
+            for y in pc.unique(t.column("y")).to_pylist():
+                ks = pc.unique(t.filter(pc.equal(t.column("y"), y)).column("k")).to_pylist() if y is not None else []
+                out |= {(k.split(":")[0], y) for k in ks if k}
+    return out
+
+
+def _fetch_endpoint_year(sess, endpoint, year, keys, dates, vals) -> int | None:
+    """Paginate one endpoint+year; append rows; return the count, or None when the first page is a bad status.
+    Transient errors propagate, and a list of pages that breaks off is one of them."""
     added = 0
-    page = 1
+    page = max_pages = 1
     while True:
         url = (f"{BASE}/{endpoint}/?limit={PAGE}&page={page}"
                f"&coo_all=true&coa_all=true&year={year}")
         data = _get_json(sess, url)
-        if not data or not data.get("items"):
+        if data is None:
+            if page > 1:
+                raise TransientError(f"page {page} did not come")
+            return None
+        if not data.get("items"):
+            if page > 1:                                  # the page before said that this one exists
+                raise TransientError(f"page {page} of {max_pages} came without rows")
             break
         for it in data["items"]:
             try:
@@ -146,6 +165,7 @@ def update(unit, since) -> Result:
     years = list(range(start_year, this_year + 1))
 
     tally = Tally()
+    held = None
     keys, dates, vals = [], [], []
 
     # BOUND BELOW THE ORCHESTRATOR'S 45-MINUTE CAP, AND ROTATE.
@@ -161,7 +181,12 @@ def update(unit, since) -> Result:
     budget_min = float(os.environ.get("UNHCR_BUDGET_MIN", "30"))
     dl = Deadline(minutes=budget_min)
     grid = [(e, y) for e in ENDPOINTS for y in years]
-    order = rotate_after(grid, load_rotation(out_dir), key=lambda t: f"{t[0]}:{t[1]}")
+    # The passes share one cycle: a pass that the budget stopped books the rest as deferred (it read `ok` and
+    # waited a year), and a year that we hold and that UNHCR does not give costs one request, not the grid.
+    cycle = RotationCycle(out_dir, [f"{e}:{y}" for e, y in grid], sweep_days=SWEEP_DAYS,
+                          young_days=0)      # annual: no `ok` before every unit was asked again
+    order = [t for t in rotate_after(grid, load_rotation(out_dir), key=lambda t: f"{t[0]}:{t[1]}")
+             if not cycle.done(f"{t[0]}:{t[1]}")]
     stopped_early = False
     last_task = ""
     done_tasks = 0
@@ -176,18 +201,25 @@ def update(unit, since) -> Result:
             break
         done_tasks += 1
         last_task = f"{endpoint}:{yr}"
+        cycle.step(last_task, tally)
         try:
             n = _fetch_endpoint_year(sess, endpoint, yr, keys, dates, vals)
-        except TransientError:
-            tally.transient_unit()
+        except TransientError as e:
+            tally.transient_unit(f"{endpoint} {yr}: {str(e)[:120]}")
             time.sleep(RATE)
             continue
-        if n > 0:
+        if n:
             tally.added_unit(n)
         else:
-            tally.empty_unit()
+            if held is None:
+                held = _held_endpoint_years(path)
+            tally.missing_unit(SOURCE, f"{endpoint} {yr}", "HTTP 400 or 404" if n is None else "an answer without rows",
+                               held=(endpoint, yr) in held)
         time.sleep(RATE)
 
+    cycle.step(None, tally)
+    if stopped_early:
+        cycle.defer_unvisited(tally, skip_failed=True)
     if last_task:
         save_rotation(out_dir, last_task)
 
@@ -209,8 +241,10 @@ def update(unit, since) -> Result:
     # The floor must be measured against the endpoint-years this tick ATTEMPTED; against the
     # whole grid a bounded pass would read as a wholesale outage every time.
     floor = (done_tasks + 1) if stopped_early else (len(ENDPOINTS) * max(1, len(years)) + 1)
-    return finalize(tally, total, last_obs, source=SOURCE, series_cursors=cursors,
-                    empty_window_floor=max(floor, 1))
+    res = finalize(tally, total, last_obs, source=SOURCE, series_cursors=cursors,
+                   empty_window_floor=max(floor, 1))
+    cycle.settle(tally)                      # after the merge: a visited year is a stored one
+    return res
 
 
 def _series_maxes(tbl):

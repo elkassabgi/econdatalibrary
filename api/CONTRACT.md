@@ -39,12 +39,20 @@ is the truthful surface because it is exactly what the catalog holds.
 Long CSV `series_id,obs_date,value` (header always present), sorted by `obs_date`.
 Query params:
 - `format=full|filtered` (default `full`).
-- `from=YYYY-MM-DD`, `to=YYYY-MM-DD` — inclusive date window (server-side predicate).
+- `from=YYYY-MM-DD`, `to=YYYY-MM-DD` — inclusive date window (server-side predicate). A row with no
+  date (an empty `obs_date`: the publisher gives no single date for its period) is in no window: `from`
+  or `to` alone leaves it out too, and only a request without a window returns it. A window without any
+  row is **502** `resolver_empty`, also for a series in which no row has a date.
 - `geo=`, `freq=`, `unit=` — dimension filters (no-ops until those become columns; a
   requested filter the store can't honor yet returns **400** with `unsupported_filter`,
   never a silently unfiltered 200).
 
-Status contract: **200** with ≥1 row; **404** if the id is not in the catalog;
+Status contract: **200** with ≥1 row; **404** `{"error":"not_found",...}` if the id is not in the catalog;
+**404** `{"error":"no_published_values","series_id":...,"detail":...}` if the publisher shows no number for any
+period of the series (`"BEA withholds all values of this series"` or `"BEA shows no number for this series"`; a
+retry changes nothing; `metadata.json` still answers 200, with that sentence in `no_published_values` and `null` for
+`start_date`, `end_date` and `csv_url`; a bundle that names the id lists it under `econdl:unresolved` with a reason
+starting `no_published_values:`);
 **501** `{"error":"not_migrated","source":"<src>","detail":...}` if the source has no
 resolver yet (loud, actionable); **502** `{"error":"resolver_empty",...}` if the id
 resolves to a file but zero rows (refuse to emit an empty series silently); **502**
@@ -75,6 +83,13 @@ ledger R582): the body is never materialised in the worker.
   `content-length`** — and the same 200/502 rules apply. Above 1.5 GB decompressed the
   request is refused up front with **400** `unsupported_filter` (download `?raw=1` and
   filter locally); a malformed stored object is **502** `data_unavailable`.
+
+**Date rule.** When the stored object names the version of the rule that made its dates (custom
+metadata `date-rule`), every 200 CSV answer carries it as `x-econdl-date-rule: YYYY-MM-DD` plus an
+optional small letter, for example `2026-12-23b`. No header means that the version is not known; it
+does not mean that the dates are wrong. A value of another form is not sent. An error answer never
+carries it.
+
 **Completeness line (mandatory since 2026-09-02).** A CSV response that carries NO
 `content-length` (the server inflated a stored object at or above 256 KiB for a `from`/`to`/`geo`
 filter, or a plain-stored large object) ends with one comment line:
@@ -94,15 +109,19 @@ the marker; `content-length` → compare the bytes received. A short read (fewer
 survives to the client. The gzip passthrough stays edge-negotiated (see above): a client that
 wants the stored bytes with their length sends `Accept-Encoding: gzip`; a passthrough that
 arrives WITHOUT `content-length` (an intermediary inflated it) carries no completeness line and
-is unverifiable - every reference client refuses it. What each client actually sends differs,
+is unverifiable - the Python and R clients refuse it, the MCP server shows it as not proved. What each client actually sends differs,
 and callers should know which they are using: the Python client sets `Accept-Encoding: gzip`
 itself and decodes the body; the R client sets nothing, because httr hands the request to
 libcurl with `CURLOPT_ACCEPT_ENCODING` empty, which advertises every encoding that libcurl
 build supports (gzip and deflate always, br and zstd on newer builds) and decodes the body
 before R sees a byte - so an R caller can legitimately receive a re-coded passthrough, and the
-refusal above is the check that catches it. The MCP server does not read large passthroughs at
-all: it refuses any passthrough above 4 MiB stored, or one with no `content-length`, and asks
-for a date window instead, because reading one whole would exceed its isolate's memory limit.
+refusal above is the check that catches it. The MCP server (since 1.2.0)
+reads every body as a stream and holds only some first and last rows, at most 10,000 series ids and its
+counters, up to 64 MB of text or 40 s per call; above that it answers with the first rows and says that
+the read is incomplete. It is the one client that does not refuse a passthrough with no `content-length`:
+it shows the rows as "NOT PROVED COMPLETE", leaves out a last line without a line end, and
+judges only the rows received, because it cannot choose
+how the edge codes the answer between two workers, and a refusal would then block every large series.
 
 **Filter refusals (400 `unsupported_filter`).** Server-side filtering is refused up front for a
 stored object above 114 MB (4 GiB / 37.5, the fleet's largest measured compression ratio: above
@@ -129,6 +148,10 @@ the ratio). All three are 400 `unsupported_filter`. The full object remains avai
   "csv_url": "/v1/series/bls%3ACUUR0000SA0.csv"
 }
 ```
+
+**`dates_note`** (since 2026-12-23): `metadata.json` and `/v1/catalog` (once for each answer, not for each row) say that
+`start_date` and `end_date` come from the catalogue and that the data file can hold newer data. The self-hosted origin does
+not send it: there each pass keeps the dates equal to the files (`api/worker/src/datesNote.ts`).
 
 **The redistribution gate runs FIRST on this route (added 2026-09-17).** A gated series — a
 denylisted source, or a series-level third-party carve-out — returns **451** with
@@ -160,26 +183,46 @@ citation were served unauthenticated for any row present in the catalogue, while
 route — `/v1/sources`, `/v1/catalog?source=`, `.csv` — refused. The same sweep closed
 `/v1/last-updates`, which listed gated sources with their cadence and freshness, and stopped
 `/v1/bundle` enumerating series-level carve-outs into its manifest.
+For `etr` the worker adds its edition note (`etrNote`, src/seriesHeader.ts) to `description_key`; the dev shim does not.
 `description_key` / `description_processing` / `citation_*` come from the series-tier
 metadata pass (Task #5); fields absent until populated are omitted, never faked.
+
+**`data_warning`** (since 2026-12-23): while the data of a source have a known fault, `metadata.json` and each
+`/v1/catalog` row of that source carry this string, and its `.csv` carries it in the comment header (`WARNING:`) and
+in the response header `x-econdl-data-warning`. Absent for every other source (`api/worker/src/sourceNotices.ts`).
 
 ### `GET /v1/catalog`  (search + browse)
 Params: `q=` (FTS5 over title/geography), `source=`, `limit=` (default 50, max 500),
 `offset=`. Returns `{total, limit, offset, results:[{series_id,source,title,frequency,
-unit,geography,license_id,start_date,end_date}]}`. FTS5 first. With `source=`, a
-zero-match or malformed query falls back to LIKE inside that source (mirrors
-`core/catalog.py::search`, so infix matches such as `?source=bls&q=onfarm` still work).
+unit,geography,license_id,start_date,end_date}]}`. FTS5 first. With `source=`, a source of at most
+10,000 catalogue rows is matched on its own rows: whole words first, then parts of words. A larger one is asked through
+the full-text index; when the words are common in the whole catalogue its own rows are read (up to 50,000 rows; exact), or, for
+a larger source, the part of the index where that source sits (total "at least"). When that finds nothing, a source of up to
+400,000 rows is read for parts of words; in a larger one a `note` says that parts of words were not
+looked for, and a total above zero is "at least". One search reads at most 500,000 catalogue rows, whatever its form
+(`SEARCH_ROW_BUDGET`, api/worker/src/scopedSearch.ts).
+A `q` of plain words: every word must be in the title or the geography, case and accents ignored. A country (42 are known, by name, adjective
+or three-letter code) also matches its other names (words side by side) and, in the geography, its ISO codes, so `GDP Germany` finds a series
+whose geography is `DEU`. These rows come on top: every row that holds the words as typed stays in the answer. The best match comes first: the usual series for a known question, then titles that say what was asked and little else, the named country
+as the row's own geography, and current data. When `total_is_lower_bound` is set, the order is that of the rows that were read, not of all matches.
+A `q` with FTS5 syntax (a quoted phrase, `*`, `AND` / `OR` / `NOT`, `NEAR(`, `title:`, `geography:`) keeps FTS5's meaning and the catalogue's order.
+On the first page of a search without `source=`, `suggested` holds up to 5 usual series for a question the API knows (`nonfarm payrolls`); they
+have the form of `results` and are not in `total`. The field is absent when there are none.
+A search can be refused with a 400 that says why, never with an empty 200: `search_too_broad` (the words are too common
+to be looked up completely, and nothing was found in the part that was read), `offset_too_deep` (past the matches
+that one request reads), `prefix_too_short` (`ab*`; at least 3 characters) and `query_too_long` (32 words, 500 characters, 2 prefixes).
 Without `source=` there is NO LIKE fallback (since 2026-11-09; it read the whole table on every
 no-match query). Instead, in order: an id-shaped `q` (`<source>:<id prefix>`) is a primary-key
 range lookup in that source; a malformed FTS expression is retried as plain quoted terms; a bare
 native code (`CUUR0000SA0`) is matched as an exact id in every served source (as typed and
-upper-cased); and a last word of 3+ characters is retried as an FTS prefix (`"emplo"*`). A BLS series id that has no
+upper-cased); and a last word of 3+ characters is retried as an FTS prefix (`"emplo"*`), together with each word in singular and plural (`house prices`). A BLS series id that has no
 row of its own (with or without `bls:`, with or without `source=bls`) returns the public table that would hold it, found by at
 most 15 primary-key lookups; the body then adds `inside_table: {series_id, tables, detail}`. The rule names the table, it does
 not prove that BLS publishes the id. The 404 of `/v1/series/{id}` carries the same field. A
-global infix-only query therefore answers `total: 0`. Where a count is capped (the prefix retry,
-the id-prefix lookup) and the cap is reached, the body adds `"total_is_lower_bound": true` and
-`total` means "at least"; the field is absent otherwise. **Catalogue grain is NOT uniform**, and the response says so:
+global infix-only query therefore answers `total: 0`. Where a count is capped (10,000 per database
+for a global search; the prefix retry, the id-prefix lookup, a large source) and the cap is reached, the body adds `"total_is_lower_bound": true` and
+`total` means "at least"; the field is absent otherwise. When the catalogue database is busy the answer is
+`503 {"error":"temporarily_busy"}` with `Retry-After: 10` - not a statement that nothing matches. **Catalogue grain is NOT uniform**, and the response says so:
 `"catalog_coverage":"mixed grain: some sources are catalogued per series, others per table or
 flow — absence from this catalogue does not mean a series is unavailable"`. Where a source is
 catalogued per table or per flow, one catalogue row stands for a whole table and every series
@@ -299,6 +342,9 @@ The client fetches each resource URL and assembles the zip locally. **The Worker
 streams the zip** (subrequest/memory limits). Unresolvable ids are returned under
 `"econdl:unresolved":[{id,reason}]` — loud, never dropped.
 
+**`source=` lists a source of up to 10,000 series.** A larger one is refused with
+`400 {"error":"source_too_large"}`: find the series with `/v1/catalog` and name them with `ids=`.
+
 **`source=` does not enumerate gated series (since 2026-09-17).** A denylisted source is refused
 outright, and a source's series-level carve-outs are excluded IN THE SQL, so they never reach
 `econdl:series_requested` or `econdl:unresolved`. Before that they did: the per-id loop refused
@@ -384,7 +430,7 @@ diverged, these are the pinned canonical shapes (the verify pass enforces them):
   A supported source whose at-rest object/file is **absent** → `502 {"error":"data_unavailable"}`
   (the source is migrated; the object just isn't published yet). A present file/window
   that yields **zero rows** → `502 {"error":"resolver_empty"}`. `404` only when the id is
-  not in the catalog. Both implementations return the SAME code for the same condition.
+  not in the catalog, or when the publisher shows no number for it (`no_published_values`). Both implementations return the SAME code for the same condition.
 
 A pytest conformance test (`api/test_conformance.py`) asserts the shim's response shapes
 against these pins so the byte-for-byte agreement is enforced, not just asserted.
@@ -398,6 +444,6 @@ the citation header of 2026-07-09 broke the Python client for 55 days because no
 |---|---|---|
 | Python client `econdl` (0.1.1) | `clients/python/econdl/_http.py` (`parse_series_csv`, `_decode_body`, `_read_body`) | `tests/test_python_client_csv_parse.py` (citation form, bare form, gzip passthrough, marker rule, mid-id `#`, empty body, short read / cut gzip) |
 | R client `econdatalibrary` | `clients/r/econdatalibrary/R/client.R` (`edl_series`) | read-only review (no R runtime on the build box) - strips `#`-leading lines, marker rule keyed on content-length / `x-econdl-citation-omitted` |
-| MCP server | `mcp/src/index.ts` (`get_econ_series`, requests `raw=1`) | `npx tsc --noEmit` (one pre-existing SDK type clash, unrelated); strips `#`-leading lines, marker rule |
+| MCP server | `mcp/src/tools.ts` (`readSeries`: `get_econ_series` and `check_econ_series_values`, request `raw=1`) and `mcp/src/csvscan.ts` | `npm test --prefix mcp`, `npm run typecheck --prefix mcp`; strips `#`-leading lines, marker rule |
 | Worker itself | `api/worker/src/series.ts`, `csvStream.ts` | `node --test api/worker/test/csvStream.test.ts`; local e2e against `wrangler dev --local` (launch config `econ-api-local-test`) |
 | Pipelines quoting the header text | the citation header says `pandas pd.read_csv(url, comment="#")` | keep that sentence true whenever the header or the completeness line changes |

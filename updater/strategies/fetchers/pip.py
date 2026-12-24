@@ -185,8 +185,11 @@ def update(unit, since) -> Result:
     if version is None:
         # Can't determine the pinned-PPP release cheaply -> treat the whole pull as
         # transient (retry next tick); existing data left untouched.
+        # merged_rows=0: this return is before merge_and_write, so the store file is not written. Without
+        # it the orchestrator reads "merged, series unknown" and books a full_rederive_owed row that only
+        # a desktop campaign clears (daily run of 2026-12-06; same class as frankfurter, 2026-12-07).
         tally.transient_unit(f"versions catalog: no {PPP_VERSION}-PPP PROD release readable")
-        return finalize(tally, before, None, source=SOURCE)
+        return finalize(tally, before, None, source=SOURCE, merged_rows=0)
 
     keys, dates, vals = [], [], []
     # One LABEL per poverty-line sub-unit, not a count: "povline 21.70 (2170): <why>".
@@ -259,8 +262,10 @@ def update(unit, since) -> Result:
         tally.transient_unit(lab)
 
     # If nothing parsed at all, let finalize raise the honest structural/empty-window error.
+    # If it does not raise (all lines failed transiently), nothing was merged: say so (see above).
     if not keys:
-        return finalize(tally, before, None, source=SOURCE, empty_window_floor=len(POV_LINES) - 1)
+        return finalize(tally, before, None, source=SOURCE, empty_window_floor=len(POV_LINES) - 1,
+                        merged_rows=0)
 
     tbl = pa.table({
         "series_key": pa.array(keys, pa.string()),

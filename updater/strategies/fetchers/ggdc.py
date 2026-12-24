@@ -20,7 +20,7 @@ Cheap vintage: rug.nl HEAD Last-Modified/ETag for PWT10/Maddison2020; the Datave
 
 Per-component honesty: a 200 with a real (>10KB) body parsing 0 rows is structural; a
 timeout/5xx/429/network failure is transient; a 403/404/tiny body is a missing component
-(empty). If EVERY component fails to yield data, finalize's all-empty-window guard
+(held rows: named, partial). If EVERY component fails to yield data, finalize's all-empty-window guard
 escalates to a structural break.
 """
 from __future__ import annotations
@@ -34,7 +34,7 @@ import requests
 
 from ... import config, blob, merge
 from ..base import Result
-from ._common import Tally, finalize
+from ._common import RotationCycle, Tally, finalize
 from ._vintage import http_vintage, UA
 
 SOURCE = "ggdc"
@@ -94,7 +94,7 @@ def current_vintage(unit):
 
 
 def _fetch(url):
-    """Re-fetch one workbook. Returns (bytes|None, outcome) in {'ok','transient','notfound'}.
+    """Re-fetch one workbook. Returns (bytes|None, outcome) in {'ok','transient'}, or what came back.
     Mirrors the ingester's accept rule (200 and >10KB)."""
     try:
         r = requests.get(url, headers=UA, timeout=120, allow_redirects=True)
@@ -104,7 +104,7 @@ def _fetch(url):
         return None, "transient"
     if r.status_code == 200 and len(r.content) > 10_000:
         return r.content, "ok"
-    return None, "notfound"
+    return None, f"HTTP {r.status_code}, {len(r.content)} bytes"
 
 
 def _parse_panel(data: bytes, sheet_names, prefix: str, id_cols, min_year: int):
@@ -199,20 +199,25 @@ def update(unit, since) -> Result:
     last_obs = None
     cursors: dict = {}
 
+    # One missing workbook keeps the source partial and due on every run: ask that one, not all four. 6.3 days is
+    # this source's own cadence (irregular: 7 days x 0.9), so the others are looked at as often as when it is well.
+    cycle = RotationCycle(out_dir, [c[0] for c in components], sweep_days=6.3)
     for fname, url, sheets, prefix, id_cols, min_year in components:
         path = os.path.join(out_dir, fname)
         before = blob.row_count(path)
+        if cycle.done(fname):
+            total_rows += before
+            continue
+        cycle.step(fname, tally)
 
         data, outcome = _fetch(url)
         if outcome == "transient":
             tally.transient_unit(f"{fname}: fetch failed (transient)")
             total_rows += before
             continue
-        if outcome == "notfound" or not data:
-            # A pinned URL/datafile-id that 403/404s or returns a tiny body: this component
-            # is missing/rotated. Count empty; if EVERY component is empty, finalize's
-            # all-empty-window guard escalates to a structural break (don't fake success).
-            tally.empty_unit(f"{fname}: pinned URL 403/404 or a tiny body — component rotated")
+        if outcome != "ok" or not data:
+            # A pinned URL or datafile id that gives a 403, a 404 or a tiny body.
+            tally.missing_unit(SOURCE, fname, f"{outcome}, no workbook at {url}", held=before > 0)
             total_rows += before
             continue
 
@@ -245,4 +250,7 @@ def update(unit, since) -> Result:
         _series_maxes(keys, dates, cursors)
 
     cursors_iso = {k: v.isoformat() for k, v in cursors.items()}
-    return finalize(tally, total_rows, last_obs, source=SOURCE, series_cursors=cursors_iso)
+    cycle.step(None, tally)
+    res = finalize(tally, total_rows, last_obs, source=SOURCE, series_cursors=cursors_iso)
+    cycle.settle(tally)
+    return res

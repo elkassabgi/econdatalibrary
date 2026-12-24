@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { headerRows, idbDatasetUrl, BLS_NOTE, IDB_CAVEAT, sourceCaveat } from "../src/seriesHeader.ts";
+import { headerRows, idbDatasetUrl, BLS_NOTE, ETR_NOTE, IDB_CAVEAT, sourceCaveat } from "../src/seriesHeader.ts";
 
 const BAR = 78;                       // "# " + "=".repeat(76) in buildHeader
 
@@ -89,6 +89,7 @@ test("a bls series says where the averages are, a bls table and another source d
   assert.equal(sourceCaveat("bls:table:cu:other"), null);
   assert.equal(sourceCaveat("ecb:X"), null);
   assert.equal(sourceCaveat("idb:IDB:x:y:z"), IDB_CAVEAT);
+  assert.equal(sourceCaveat("etr:ETR:Water_Risk:Niger"), ETR_NOTE);
   for (const term of ["M13", "Q05", "S01 to S03", "bls:table:<survey>:other"]) assert.ok(BLS_NOTE.includes(term), term);
 });
 

@@ -22,7 +22,7 @@ FLOW, AGENCY, SOURCE = "FM", "IMF.FAD", "imf_fm_direct"
 
 
 def current_vintage(unit):
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def update(unit, us):

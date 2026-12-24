@@ -189,8 +189,8 @@ def scheduled_sources() -> tuple:
     # scheduled, and counting it would overstate coverage exactly as matrix membership once
     # did.
     for s in reg["sources"]:
-        if (s.get("run_location") or "cloud") != "local":
-            continue
+        if (s.get("run_location") or "cloud") != "local" or "paused" in s:
+            continue                             # _list_local_sources.py leaves a paused source out of the pass
         sid = s["source_id"]
         if _adapter_missing(s):
             _ev = _script_refresh_proven(sid)
@@ -311,7 +311,7 @@ def discontinued():
 # the deferred list had sat 9 days with no decision and nothing named it.
 CBS_DIR = os.path.join(ROOT, "data", "clean_full", "cbs_nl")
 CBS_REGISTRIES = (
-    ("_repull_deferred.json", "over the automatic re-pull ceiling - needs an explicit yes"),
+    ("_repull_deferred.json", "over the ordinary re-pull ceiling - the big lane takes one per pass"),
     ("_repull_zero.json", "re-pull produced ZERO observations - served copy kept"),
     ("_repull_refused.json", "re-pull refused (replacement floor / undatable / withdrawn) - served copy kept"),
     ("_accept_shrink.json", "accepted shrink pending the next pass"),

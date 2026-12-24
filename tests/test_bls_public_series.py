@@ -565,7 +565,7 @@ def test_a_settled_hand_over_leaves_the_rest_on_the_disk(tmp_path, monkeypatch, 
     assert again.load()["form"] == "owed" and again.debt(1)[:2] == (True, owes), "a kill before the merge loses nothing"
 
 
-@pytest.mark.parametrize("wrong", [lambda: 5, None, True, "5", 5.0])
+@pytest.mark.parametrize("wrong", [None, True, "5", 5.0])
 @pytest.mark.parametrize("marked", [False, True])
 def test_the_owed_mark_refuses_a_row_count_that_is_not_a_number(tmp_path, monkeypatch, wrong, marked):
     monkeypatch.setattr(config, "STATE_DB", str(tmp_path / "absent.db"))
@@ -575,3 +575,19 @@ def test_the_owed_mark_refuses_a_row_count_that_is_not_a_number(tmp_path, monkey
     with pytest.raises(TypeError, match="number of stored rows"):
         m.debt(wrong)
     assert m.debt(5)[0] is True, "positive control"
+
+
+def test_the_owed_mark_takes_a_function_and_calls_it_only_without_a_mark(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "STATE_DB", str(tmp_path / "absent.db"))
+    calls = []
+
+    def rows(n):
+        return lambda: calls.append(n) or n
+    m = O.OwedMark(str(tmp_path), "bls")
+    assert m.debt(rows(5))[:2] == (True, O.ALL) and calls == [5], "a store without a mark owes every key"
+    assert m.debt(rows(0))[0] is False and calls == [5, 0], "no store: the answer of the function counts, not the function"
+    for wrong in (None, True, "5", 5.0):
+        with pytest.raises(TypeError, match="number of stored rows"):
+            m.debt(lambda w=wrong: w)
+    m.save(O.OWED, {"a"})
+    assert m.debt(rows(7))[:2] == (True, {"a"}) and calls == [5, 0]

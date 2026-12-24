@@ -1,6 +1,6 @@
 """fetch() -- cross-section query by dimension mask ([w12], ARCHITECTURE §9).
 
-the relay aggregator SDMX-mask style: instead of naming every ``series_id`` by hand, give a
+SDMX-mask style: instead of naming every ``series_id`` by hand, give a
 provider plus a few dimensions and let the CATALOG resolve the matching
 ``series_id`` set, then return the SAME tidy frame ``bundle()`` returns.
 
@@ -8,7 +8,10 @@ provider plus a few dimensions and let the CATALOG resolve the matching
     df = econdl.fetch("worldbank", "NY.GDP.MKTP.CD", geo=["DEU", "FRA", "ITA"])
     # -> tidy [series_id, source, obs_date, value] for those three countries' GDP
 
-This is a THIN convenience over ``data/catalog.db`` + the existing
+Without a local catalogue the public API does the same: its catalogue gives the ids,
+and each series comes through its ``.csv`` with the user's own key (_api.py).
+
+With a local one this is a THIN convenience over ``data/catalog.db`` + the existing
 ``_resolve``/``read_native``/``native_to_tidy`` projection path -- it adds no new
 storage machinery. The dimension mask (``freq``/``geo``, plus an optional
 ``dataset`` predicate) maps directly onto catalog columns
@@ -28,8 +31,10 @@ from typing import Iterable
 
 import pandas as pd
 
-from . import _catalog, _proxy, _resolve
+from . import _api, _catalog, _proxy, _resolve
+from ._http import HttpClient
 from ._resolve import ResolveError, _CANON
+from ._timestd import merge_tags, tag_rows
 
 
 def _as_list(v) -> list[str] | None:
@@ -65,7 +70,7 @@ def resolve_mask(
     """Resolve a dimension mask to the matching catalog ``series_id`` set.
 
     Pure catalog query (no store I/O). ``provider`` is the ``source_id``; the
-    optional ``dataset`` is matched against the id/title (the the relay aggregator DATASET
+    optional ``dataset`` is matched against the id/title (the DATASET
     level lives in the SERIES tail of our ids today, ARCHITECTURE §2); ``freq``/
     ``geo``/``unit``/``category`` are matched against the catalog's
     ``frequency``/``geography``/``unit``/``category`` columns and each accepts a
@@ -123,10 +128,13 @@ def fetch(
     db: str | None = None,
     data_root: str | None = None,
     wide: bool = False,
+    api: str | None = None,
+    api_key: str | None = None,
+    max_series: int = _api.MAX_SERIES,
 ) -> pd.DataFrame:
     """Cross-section query: resolve a dimension mask -> the tidy frame for it.
 
-    A the relay aggregator SDMX-mask-style convenience ([w12]): name a ``provider`` and a few
+    An SDMX-mask-style convenience ([w12]): name a ``provider`` and a few
     dimensions instead of every ``series_id`` by hand. The catalog resolves the
     matching ``series_id`` set, then the SAME ``_resolve``/``read_native``/
     ``native_to_tidy`` path ``bundle()`` uses projects each id, so the returned
@@ -146,6 +154,10 @@ def fetch(
     wide      : return a spreadsheet-style WIDE shape instead (obs_date index, one
                 column per series) via :func:`to_wide` — mixed frequencies are
                 loudly warned, never silently aligned or filled.
+    api       : address of the API. Without it a local catalogue is used, and when
+                there is none, ``$ECONDL_API`` or the public API. There ``category`` cannot be used.
+    api_key   : your own free key for downloads (default: ``$ECONDL_API_KEY``).
+    max_series: the most series that one call downloads from the API.
 
     Returns
     -------
@@ -165,9 +177,17 @@ def fetch(
     >>> sorted(df["series_id"].unique())
     ['worldbank:NY.GDP.MKTP.CD:DEU', 'worldbank:NY.GDP.MKTP.CD:FRA', 'worldbank:NY.GDP.MKTP.CD:ITA']
     """
-    matched = resolve_mask(
-        provider, dataset, freq=freq, geo=geo, unit=unit, category=category, db=db
-    )
+    address = _api.road(api, db, data_root)
+    client = HttpClient(address, api_key=api_key) if address else None
+    if client is not None:
+        if category is not None:
+            raise ValueError("econdl.fetch: the API's catalogue has no category. Use dataset=, freq=, geo= or unit=.")
+        matched = _api.matching_ids(client, provider, dataset, {
+            "frequency": _as_list(freq), "geography": _as_list(geo), "unit": _as_list(unit)})
+    else:
+        matched = resolve_mask(
+            provider, dataset, freq=freq, geo=geo, unit=unit, category=category, db=db
+        )
 
     if not matched:
         warnings.warn(
@@ -190,15 +210,17 @@ def fetch(
     # any store read -- their values are never read into the tidy frame; they are
     # surfaced loudly (attrs['econdl_proxied']) so a caller is never misled into
     # thinking the mask "missed" them. Obtain those from the upstream provider.
-    proxied: list[str] = [sid for sid in matched if _proxy.is_proxied(sid, db=db)]
+    # Over the API the server is the gate: it answers 451 for such a series.
+    got = _api.download(client, matched, max_series) if client is not None else None
+    proxied: list[str] = got["proxied"] if got else [sid for sid in matched if _proxy.is_proxied(sid, db=db)]
     matched = [sid for sid in matched if sid not in set(proxied)]
 
-    parts: list[pd.DataFrame] = []
-    resolved: list[str] = []
-    unresolved: list[tuple[str, str]] = []
-    native_only: list[str] = []
+    parts: list[pd.DataFrame] = got["parts"] if got else []
+    resolved: list[str] = got["resolved"] if got else []
+    unresolved: list[tuple[str, str]] = got["unresolved"] if got else []
+    native_only: list[str] = got["native_only"] if got else []
 
-    for sid in matched:
+    for sid in matched if got is None else ():
         try:
             res = _resolve.resolve(sid, root=data_root)   # raises loudly if unsupported
             table = _resolve.read_native(res)             # raises loudly if empty
@@ -206,7 +228,7 @@ def fetch(
             unresolved.append((sid, str(e)))
             continue
         if res.tidy_ok:
-            parts.append(_resolve.native_to_tidy(res, table))
+            parts.append(tag_rows(_resolve.native_to_tidy(res, table), sid))
         else:
             # relational/wide source with no canonical value column: it resolved
             # (the rows exist) but has no place in a tidy cross-section frame.
@@ -217,8 +239,9 @@ def fetch(
         msg = "\n".join(f"  - {sid}: {err}" for sid, err in unresolved)
         warnings.warn(
             f"econdl.fetch({provider!r}): {len(unresolved)} of {len(matched)} "
-            "catalog-matched series could NOT be resolved in the local store "
-            "(store-coverage gap, mid-migration -- NOT silently dropped):\n"
+            "catalog-matched series could NOT be " + ("fetched from the API " if got else "resolved in the local store "
+                                                      "(store-coverage gap, mid-migration) ")
+            + "(NOT silently dropped):\n"
             f"{msg}",
             stacklevel=2,
         )
@@ -248,6 +271,7 @@ def fetch(
         if parts
         else pd.DataFrame(columns=_CANON)
     )
+    merge_tags(tidy, parts)
     tidy.attrs["econdl_matched_ids"] = list(matched)
     tidy.attrs["econdl_resolved_ids"] = resolved
     tidy.attrs["econdl_unresolved"] = [sid for sid, _ in unresolved]
@@ -284,13 +308,31 @@ def to_wide(tidy: pd.DataFrame) -> pd.DataFrame:
     Mixed-frequency honesty: joining e.g. daily FX to annual GDP produces a
     mostly-NaN matrix that silently misleads. We never refuse (the caller may
     want exactly that), but we WARN loudly with the per-bucket breakdown so the
-    shape is a choice, not an accident. attrs are carried over from the tidy
+    shape is a choice, not an accident. A row without a date has no place in the
+    matrix: it is left out with a warning, and its series is listed on
+    attrs['econdl_undated']. attrs are carried over from the tidy
     frame (including econdl_unresolved / econdl_proxied accounting).
     """
     if tidy.empty:
         out = pd.DataFrame()
         out.attrs.update(tidy.attrs)
         return out
+    attrs = dict(tidy.attrs)
+    undated = tidy["obs_date"].isna()
+    if undated.any():
+        ids = sorted(tidy.loc[undated, "series_id"].astype(str).unique())
+        attrs["econdl_undated"] = ids
+        warnings.warn(
+            f"econdl wide=True: {int(undated.sum())} rows of {len(ids)} series have no date and are NOT in the wide "
+            "matrix, whose index is the date. They are in the long frame (wide=False). ids: "
+            f"{', '.join(ids[:6])}{' ...' if len(ids) > 6 else ''} (all: attrs['econdl_undated'])",
+            stacklevel=2,
+        )
+        tidy = tidy[~undated]
+        if tidy.empty:
+            out = pd.DataFrame()
+            out.attrs.update(attrs)
+            return out
     buckets: dict[str, list[str]] = {}
     for sid, grp in tidy.groupby("series_id"):
         buckets.setdefault(_freq_bucket(grp["obs_date"]), []).append(str(sid))
@@ -308,5 +350,5 @@ def to_wide(tidy: pd.DataFrame) -> pd.DataFrame:
                             aggfunc="last")
            .sort_index())
     out.columns.name = None
-    out.attrs.update(tidy.attrs)
+    out.attrs.update(attrs)
     return out

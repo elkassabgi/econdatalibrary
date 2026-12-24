@@ -2068,8 +2068,10 @@ the bulk campaign and `tools/derive_csv_bulk.py` refuses a dst campaign (R498). 
    2026-10-18T21:40:39Z was such a booking: 2,264 of 2,264 served dst CSVs were byte-identical to a derive from the
    R2 store (newest store write 2026-10-16T13:17:37Z), and a second instrument (DuckDB aggregates per id) agreed.
    Fix shape: dst sets `merged_rows=0` when no subject merged (orchestrate.py treats `merged_rows == 0` as
-   "nothing merged, coherence met"). Until then, clear a dst row only after the byte-compare and an R2
-   LastModified re-check, with `tools/derive_csv_bulk.py --source dst --clear-owed-only`.
+   "nothing merged, coherence met"). Until then, clear a dst row only after a full comparison: `python -m
+   core.derive_csv --bucket econ-data --source dst --only all` compares every store file with R2 and each CSV before
+   the upload, and leaves the proof file `logs/csv_complete_dst.json`. Then `tools/derive_csv_bulk.py --source dst
+   --clear-owed-only`, which refuses without that file, or when the run began before the row was booked.
 2. ~~JSON-stat's suppressed zeros are SERVED today~~ - WITHDRAWN 2026-10-19 (R1631): that item was WRONG. DST's
    API help page defines a combination BULK leaves out as the number 0 ("Hvis en kombination af vaerdier mangler,
    er observationen for denne kombination 0 (tallet nul)"), and tableinfo's `suppressedDataValue` as the value for

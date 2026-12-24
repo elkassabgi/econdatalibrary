@@ -762,3 +762,26 @@ export function localizedTitle(
   if (titles && typeof titles === "object" && titles[lang]) return titles[lang];
   return enTitle;
 }
+
+/** SQL that the database refused to parse - for a search, a malformed FTS5 expression. These messages repeat the
+ *  caller's own words ("no such column: <word>"), so they are recognised first and never read as anything else. */
+export function isFtsSyntaxError(err: unknown): boolean {
+  const m = err instanceof Error ? err.message : String(err);
+  return /fts5:|no such column:|unterminated string|unknown special query|unrecognized token|SQLITE_ERROR/i.test(m);
+}
+
+/** D1 refusing work because it is busy or was restarted: a temporary state. Judged on D1's own sentences only. */
+export function isD1Overload(err: unknown): boolean {
+  if (isFtsSyntaxError(err)) return false;
+  const m = err instanceof Error ? err.message : String(err);
+  return /D1 DB is overloaded|Too many (D1 )?(DB )?requests queued|Requests queued for too long|D1 DB exceeded|D1 DB reset because|D1 DB storage operation exceeded timeout|object to be reset|D1_ERROR: (Network connection lost|.*\btimed out\b)/i.test(m);
+}
+
+/** 503 with Retry-After: "try again", never "nothing matches". */
+export function temporarilyBusy(): Response {
+  return json({
+    error: "temporarily_busy",
+    detail: "The catalogue database is busy. This is a temporary condition, NOT a statement that nothing matches. " +
+            "Try again in about 10 seconds.",
+  }, 503, { "cache-control": "no-store", "retry-after": "10" });
+}

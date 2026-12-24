@@ -450,22 +450,22 @@ def test_duckdb_reporting_the_timeout_as_query_interrupted_still_ends_the_sweep(
     and a catch-all that trusts the exception TYPE books it as one failed flow while the
     one-shot timer is already spent. The sweep must end regardless of which exception
     surfaces. POSIX drives the orchestrator's real SIGALRM handler; Windows (no setitimer)
-    mirrors it with interrupt_main."""
+    mirrors it with interrupt_main.
+
+    The alarm must arrive WHILE a query runs. A timer started before a real merge did not ensure
+    that: on a fast machine the merge had published first, and then the sweep correctly returns
+    its changed flow and raises nothing. So the merge's own SELECT is replaced by a query that
+    cannot end by itself, and the alarm is armed just before it."""
     import signal
     import threading
     import _thread
-    import numpy as np
+    import duckdb
     from updater import orchestrate
 
     monkeypatch.setattr(orchestrate, "UNIT_TIMEOUT_FIRED", False)
-    monkeypatch.setenv("AQUEDUCT_BOUNDED_MERGE_MEMORY", "64MB")
-    n = 3_000_000
-    i = np.arange(n)
-    pool = pa.array([f"freq=W:geo=REG{k:07d}" for k in range(n // 50)])
-    pq.write_table(pa.table({
-        "series_key": pool.take(pa.array(i // 50)),
-        "obs_date": pa.array((19000 + (i % 50) * 7).astype(np.int32)).cast(pa.date32()),
-        "value": pa.array(np.random.default_rng(1).random(n))}), tmp_path / "BIG.parquet")
+    stored = tmp_path / "BIG.parquet"
+    pq.write_table(_tbl([("freq=W:geo=REG0000000", 19000, 1.0)]), stored)
+    before = stored.read_bytes()
     fetched = []
 
     def fetch_flow(fid, meta, since, session):
@@ -478,22 +478,69 @@ def test_duckdb_reporting_the_timeout_as_query_interrupted_still_ends_the_sweep(
     monkeypatch.setattr(eurostat, "fetch_catalog", lambda: cat)
     monkeypatch.setattr(eurostat, "_require_rekeyed", lambda: None)
     monkeypatch.setattr(eurostat, "fetch_flow", fetch_flow)
-    real = merge.merge_and_write_bounded
+    real_merge = merge.merge_and_write_bounded
+    monkeypatch.setattr(merge, "merge_and_write_bounded",
+                        lambda out_path, table, **kw: real_merge(out_path, table, **{**kw, **FORCE_BOUNDED}))
     posix = hasattr(signal, "setitimer")
+    timers = []
+    ended = []                      # per endless query: was the alarm's flag set when it stopped?
+    lost = threading.Event()        # the safety limit stopped it, not the alarm
+    order = []                      # what the merge does with the connection after the alarm
 
-    def merge_with_alarm(out_path, table, **kw):
+    def _later(seconds, fn, *args):
+        t = threading.Timer(seconds, fn, args)
+        t.daemon = True
+        timers.append(t)
+        t.start()
+
+    def _arm():
         if posix:
             signal.setitimer(signal.ITIMER_REAL, 0.3)     # re-aim the armed deadline's timer
-        else:
-            def _fire(signum, frame):                     # mirrors orchestrate._unit_deadline
-                orchestrate.UNIT_TIMEOUT_FIRED = True
-                raise orchestrate.UnitTimeout("zz/_all exceeded its hard limit")
-            monkeypatch.setattr(signal, "_eurostat_prev", signal.signal(signal.SIGINT, _fire),
-                                raising=False)
-            threading.Timer(0.3, _thread.interrupt_main, (signal.SIGINT,)).start()
-        return real(out_path, table, in_memory_max_bytes=-1, in_memory_max_new_rows=-1, **kw)
+            return
 
-    monkeypatch.setattr(merge, "merge_and_write_bounded", merge_with_alarm)
+        def _fire(signum, frame):                         # mirrors orchestrate._unit_deadline
+            orchestrate.UNIT_TIMEOUT_FIRED = True
+            raise orchestrate.UnitTimeout("zz/_all exceeded its hard limit")
+        signal.signal(signal.SIGINT, _fire)
+        _later(0.3, _thread.interrupt_main, signal.SIGINT)
+
+    class _Con:
+        """The merge's connection; only its SELECT is replaced."""
+
+        def __init__(self, con):
+            self._con = con
+
+        def __getattr__(self, name):
+            return getattr(self._con, name)
+
+        def execute(self, sql, *args):
+            if not sql.startswith("SELECT * FROM ("):
+                return self._con.execute(sql, *args)
+
+            def _give_up():
+                lost.set()
+                self._con.interrupt()
+
+            _later(60.0, _give_up)                        # a lost alarm fails the test, it does not hang it
+            try:
+                _arm()
+                self._con.execute("SELECT sum(range % 7) FROM range(9000000000000000000)").fetchall()
+            finally:
+                # read here: _unit_deadline clears the flag when it exits
+                ended.append(orchestrate.UNIT_TIMEOUT_FIRED)
+            raise AssertionError("the endless query ended by itself")
+
+        def interrupt(self):
+            order.append("interrupt")
+            self._con.interrupt()
+
+        def close(self):
+            order.append("close")
+            self._con.interrupt()                         # a merge that forgets it fails below; it does not hang here
+            self._con.close()
+
+    real_connect = duckdb.connect
+    monkeypatch.setattr(duckdb, "connect", lambda *a, **k: _Con(real_connect(*a, **k)))
     try:
         with pytest.raises((orchestrate.UnitTimeout, RuntimeError)):
             if posix:
@@ -502,9 +549,15 @@ def test_duckdb_reporting_the_timeout_as_query_interrupted_still_ends_the_sweep(
             else:
                 eurostat.update(_Unit(str(tmp_path)), None)
     finally:
+        for t in timers:
+            t.cancel()
         if not posix:
             signal.signal(signal.SIGINT, signal.default_int_handler)
+    assert not lost.is_set(), "the alarm did not stop the query; the safety limit did"
+    assert ended == [True], f"the alarm must fire inside the merge's query, once: {ended}"
+    assert order == ["interrupt", "close"], "close() alone waits for the threads of a query that never ends"
     assert fetched == ["big"], f"the sweep ran on after the timeout: {fetched}"
+    assert stored.read_bytes() == before, "the interrupted merge changed the stored file"
 
 
 def test_a_timeout_in_the_footer_read_ends_the_sweep_after_saving(tmp_path, monkeypatch):

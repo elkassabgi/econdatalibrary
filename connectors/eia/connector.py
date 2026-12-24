@@ -21,6 +21,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 from connectors.base import Connector, SeriesMeta, Observation  # noqa: E402
 from core.config import require  # noqa: E402
+from updater.error_text import clean_request_errors  # noqa: E402
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 
@@ -71,9 +72,10 @@ class EIAConnector(Connector):
         for sid, (title, freq) in SERIES.items():
             obs, offset = [], 0
             while True:
-                r = requests.get(f"https://api.eia.gov/v2/seriesid/{sid}", headers=UA, timeout=60, params={
-                    "api_key": key, "length": 5000, "offset": offset,
-                    "sort[0][column]": "period", "sort[0][direction]": "asc"})
+                with clean_request_errors(key):
+                    r = requests.get(f"https://api.eia.gov/v2/seriesid/{sid}", headers=UA, timeout=60, params={
+                        "api_key": key, "length": 5000, "offset": offset,
+                        "sort[0][column]": "period", "sort[0][direction]": "asc"})
                 if r.status_code != 200:
                     break
                 data = r.json().get("response", {}).get("data", [])

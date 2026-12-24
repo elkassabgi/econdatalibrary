@@ -15,7 +15,7 @@ auto-detectable and needs a human URL bump in jobs/ingest_edgar_jrc.py
 
 Failure honesty: every dataset file is a sub-unit. 200-but-parsed-0-from-a-real
 ZIP -> structural; timeout/5xx/429/network -> transient; a clean 404/403 file ->
-empty (the source treats those as fatal-skip). The Tally/finalize turns these
+missing: named and partial when we hold rows of the gas. The Tally/finalize turns these
 into an honest ok/no_change/partial, and a large all-empty window raises
 DefinitiveError instead of laundering a frozen source into 'fresh'.
 """
@@ -32,7 +32,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import DefinitiveError
 from ..base import Result
-from ._common import Tally, finalize
+from ._common import SWEEP_DAYS, HeldKeys, RotationCycle, Tally, finalize, transient_text
 from ._vintage import UA
 
 SOURCE = "edgar_jrc"
@@ -82,22 +82,23 @@ def current_vintage(unit) -> str | None:
 
 
 def _fetch(url: str):
-    """Return (bytes, kind) where kind in {'ok','transient','missing'}.
-    'missing' = a clean 4xx (treated as fatal-skip per file by the source); a
-    short/empty 200 body counts as transient (incomplete download)."""
+    """Return (bytes, kind): kind is 'ok', 'missing' (a 403 or a 404), or the words that say what came instead.
+    Everything but the first two is transient. So is a 200 body that is short, or that is not a ZIP: on
+    2026-12-23 the JRC server answered every address with 200 and the page "This service is
+    temporarily unavailable". Read as data that is 17 files without rows, a false schema break."""
     try:
         r = requests.get(url, headers=UA, timeout=300, allow_redirects=True)
-    except (requests.Timeout, requests.ConnectionError):
-        return None, "transient"
+    except (requests.Timeout, requests.ConnectionError) as e:
+        return None, type(e).__name__
     if r.status_code == 200:
-        if len(r.content) > 1000:
-            return r.content, "ok"
-        return None, "transient"
-    if r.status_code in (429, 500, 502, 503, 504):
-        return None, "transient"
+        if r.content[:2] != b"PK":
+            return None, "200, not a ZIP"
+        if len(r.content) <= 1000:
+            return None, f"200, a ZIP of {len(r.content)} bytes"
+        return r.content, "ok"
     if r.status_code in (403, 404):
         return None, "missing"
-    return None, "transient"
+    return None, f"HTTP {r.status_code}"
 
 
 def _parse_totals_sheet(xlsx_bytes: bytes, gas: str):
@@ -212,15 +213,22 @@ def update(unit, since) -> Result:
     path = os.path.join(out_dir, "edgar_jrc.parquet")
     before = blob.row_count(path)
     tally = Tally()
+    held = HeldKeys(path, 2)
 
+    # One missing file keeps the source partial and due on every run: ask that file, not all of them.
+    cycle = RotationCycle(out_dir, [gas for gas, _f, _b in DATASETS], sweep_days=SWEEP_DAYS,
+                          young_days=0)      # annual: no `ok` before every unit was asked again
     all_keys, all_dates, all_vals = [], [], []
     for gas, filename, base_url in DATASETS:
-        data, kind = _fetch(base_url + filename)
-        if kind == "transient":
-            tally.transient_unit()
+        if cycle.done(gas):
             continue
+        cycle.step(gas, tally)
+        data, kind = _fetch(base_url + filename)
         if kind == "missing":
-            tally.empty_unit()       # clean 4xx — source treats as fatal-skip per file
+            tally.missing_unit(SOURCE, gas, f"HTTP 403 or 404 at {base_url + filename}", held=f"EDGAR:{gas}" in held)
+            continue
+        if kind != "ok":
+            tally.transient_unit(f"{gas}: {kind}")
             continue
         k, d, v = _parse_zip(data, gas)
         if not v:
@@ -229,10 +237,13 @@ def update(unit, since) -> Result:
         all_keys.extend(k); all_dates.extend(d); all_vals.extend(v)
         tally.added_unit(len(v))     # rows parsed from this gas (added counted post-merge below)
 
+    cycle.step(None, tally)
     # No good data parsed from any file -> let finalize decide (transient -> partial;
     # all-missing over a large window -> DefinitiveError; structural -> DefinitiveError).
     if not all_vals:
-        return finalize(tally, before, None, source=SOURCE)
+        res = finalize(tally, before, None, source=SOURCE, empty_window_floor=cycle.floor(tally))
+        cycle.settle(tally)
+        return res
 
     tbl = pa.table({
         "series_key": pa.array(all_keys, pa.string()),
@@ -251,11 +262,19 @@ def update(unit, since) -> Result:
         # apparent 3.36M->195k shrink. Upstream is HEALTHY (all 17 files HTTP 200,
         # parsed fine). We do NOT weaken the guard and do NOT fake success — surface
         # as 'partial' (existing data left untouched) per the DefinitiveError contract.
+        # The cycle is NOT settled: no row of this pass was stored, so no gas was visited. Every run asks these files
+        # again and shows the refusal; the note names a lost file beside it. (A rest is told only when one is already
+        # in the cycle file: this pass begins none.)
         return Result(status="partial", obs=before, last_obs_date=None, new_vintage=None,
-                      error=f"BLOCKER (never-shrink guard): {e}")
+                      error=f"BLOCKER (never-shrink guard): {e}"
+                            + (f"; {transient_text(tally)}" if tally.transient else "")
+                            + (f"; {tally.rest}" if tally.rest and cycle.resting else ""))
 
     # Re-base the tally's 'added' to the real net-new row count from the merge so
     # the status reflects actual additions (not gross parsed rows, which dedup away).
     net_new = max(0, n - before)
     tally.added = net_new
-    return finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))
+    res = finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl),
+                   empty_window_floor=cycle.floor(tally))
+    cycle.settle(tally)                      # after the merge: a visited gas is a stored one
+    return res

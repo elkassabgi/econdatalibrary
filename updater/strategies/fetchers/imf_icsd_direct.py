@@ -22,7 +22,7 @@ FLOW, AGENCY, SOURCE = "ICSD", "IMF.FAD", "imf_icsd_direct"
 
 
 def current_vintage(unit):
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def update(unit, us):

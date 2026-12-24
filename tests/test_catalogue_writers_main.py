@@ -50,7 +50,10 @@ ARGS = {
     "tools/flowgrain_ons_uk.py": {"write": ["--catalog"], "dry": ["--dry-run"]},
     "tools/delist_timeless_tables.py": {"write": ["--apply"], "dry": []},
     "tools/apply_series_names.py": {"write": ["--apply"], "dry": ["--measure"]},
+    "tools/repair_source_citations.py": {"write": ["--apply"], "dry": []},
     "tools/refresh_flowgrain_dates.py": {"write": ["--source", "zz", "--apply"], "dry": ["--source", "zz", "--dry-run"]},
+    "core/coverage_dates.py": {"write": ["--apply"], "dry": ["--dry-run"]},
+    "tools/repair_catalogue_dates.py": {"write": ["--plan", "p", "--apply"], "dry": ["--plan", "p"]},
     "tools/selfhost/reconcile_catalogue.py": {"write": ["apply", "--out", "o", "--plan", "p", "--plan-sha", "s",
                                                         "--fts-measure", "m"],
                                               "dry": ["classify", "--out", "o", "--snapshot-dir", "d"]},
@@ -157,10 +160,13 @@ EXPECTED_WRITERS = {
     "tools/flowgrain_insee_melodi.py", "tools/flowgrain_ons_uk.py",
     "tools/delist_timeless_tables.py",                                             # joined 2026-11-17 (t0_ready)
     "core/backfill_coverage.py", "pipeline/title_bea.py", "tools/apply_series_names.py",
+    "tools/repair_source_citations.py",                                            # joined 2026-12-23 (T0 B41)
     "tools/refresh_flowgrain_dates.py",                                            # joined 2026-11-17 (t0_ready)
     "tools/selfhost/reconcile_catalogue.py",                                       # joined 2026-11-28 (T0 B24)
     "tools/selfhost/r888_licence_sweep.py",                                        # joined 2026-11-28 (B32)
     "tools/selfhost/r888_licence_rename.py",                                       # joined 2026-11-28 (B35)
+    "core/coverage_dates.py",                                                      # joined 2026-12-23 (F7)
+    "tools/repair_catalogue_dates.py",                                             # joined 2026-12-23 (F7)
 }
 
 # Writers whose entry must NOT hold the lock for the whole run, each with the premise that makes it safe pinned

@@ -57,6 +57,16 @@ test("today's production classes: ecb rotates, statcan is a lane, insee_melodi i
   assert.ok(ROTATING.has("ecb") && !ROTATING.has("cso"));
   assert.ok(LANE.has("statcan"));
   assert.ok(Object.prototype.hasOwnProperty.call(PAUSED, "insee_melodi"));
+  // the IMF pause of 2026-12-24: paused, never "retired", and no next update is promised
+  const imf = Object.keys(PAUSED).filter((s) => s.startsWith("imf_"));
+  assert.equal(imf.length, 50);
+  for (const s of imf) {
+    assert.ok(!RUN_BY.has(s), s);
+    const label = sourceLabel(s, { status: "ok", last_success_utc: "2026-10-01T00:00:00Z", cadence: "monthly" }, [],
+                              Date.parse("2026-12-24T12:00:00Z"));
+    assert.equal(label, "paused", s);
+    assert.equal(promisesNextUpdate(label), false, s);
+  }
   for (const s of ["ksh", "imf_hpdd", "imf_fiscaldecentralization"]) assert.ok(!RUN_BY.has(s), s);
   for (const s of ["ecb", "istat", "cso", "bls", "eia", "statcan", "sec_edgar", "cbs_nl"]) assert.ok(RUN_BY.has(s), s);
   assert.ok(DISCONTINUED.has("unctad_bopcaba"));

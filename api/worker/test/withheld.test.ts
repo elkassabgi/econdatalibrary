@@ -11,9 +11,9 @@ import {
 } from "../src/withheld.ts";
 import { WITHHELD_FLOOR } from "../src/withheldFloor.ts";
 import {
-  browseAllSql, browseSourceSql, browseSourceVisibleCountSql, searchFtsCountSql, searchFtsSourceCountSql,
-  searchFtsSourceSql, searchFtsSql, searchFtsCountCappedSql, searchBareCodeSql, searchIdPrefixSql, searchIdPrefixCountSql,
-  searchLikeSourceCountSql, searchLikeSourceSql,
+  browseAllSql, browseSourceSql, browseSourceVisibleCountSql, searchSmallSourceSql, searchRowsByIdsSql,
+  searchFtsSourceSql, searchEndDatesSql, searchFtsSql, searchBareCodeSql, searchIdPrefixSql, searchIdPrefixCountSql,
+  searchFtsSourceRangeSql, searchPartsSourceSql, browseAllIdsSql,
   seriesIdsForSourceSql, withheldExcl, withheldPresentCountSql,
 } from "../src/sql.ts";
 import { presentCount } from "../src/catalog.ts";
@@ -116,24 +116,25 @@ test("withheldExcl: literal, sorted, validated", () => {
 test("every catalogue statement builder applies the exclusion it is given", () => {
   const ids = [A, B];
   const builders: Array<[string, string]> = [
-    ["searchFtsSql", searchFtsSql(ids)], ["searchFtsCountSql", searchFtsCountSql(ids)],
-    ["searchFtsCountCappedSql", searchFtsCountCappedSql(ids)], ["searchBareCodeSql", searchBareCodeSql(ids)],
+    ["searchFtsSql", searchFtsSql(ids)], ["searchSmallSourceSql", searchSmallSourceSql("insee_melodi", ids)],
+    ["searchBareCodeSql", searchBareCodeSql(ids)],
     ["searchIdPrefixSql", searchIdPrefixSql("insee_melodi", ids)],
     ["searchIdPrefixCountSql", searchIdPrefixCountSql("insee_melodi", ids)],
-    ["browseAllSql", browseAllSql(ids)],
+    ["browseAllSql", browseAllSql(ids)], ["browseAllIdsSql", browseAllIdsSql(ids)],
     ["searchFtsSourceSql", searchFtsSourceSql("insee_melodi", ids)],
-    ["searchFtsSourceCountSql", searchFtsSourceCountSql("insee_melodi", ids)],
-    ["searchLikeSourceSql", searchLikeSourceSql("insee_melodi", ids)],
-    ["searchLikeSourceCountSql", searchLikeSourceCountSql("insee_melodi", ids)],
+    ["searchRowsByIdsSql", searchRowsByIdsSql("insee_melodi", ids)], ["searchEndDatesSql", searchEndDatesSql("insee_melodi", ids)],
+    ["searchPartsSourceSql", searchPartsSourceSql("insee_melodi", ids)], ["searchFtsSourceRangeSql", searchFtsSourceRangeSql("insee_melodi", ids)],
     ["browseSourceSql", browseSourceSql("insee_melodi", ids)],
     ["browseSourceVisibleCountSql", browseSourceVisibleCountSql("insee_melodi", ids)],
     ["seriesIdsForSourceSql", seriesIdsForSourceSql("insee_melodi", ids)],
   ];
   for (const [name, sql] of builders) {
     assert.ok(sql.includes(`NOT IN ('${A}','${B}')`), `${name} lost the exclusion`);
-    // the exclusion sits in the WHERE clause, before LIMIT / ORDER BY
-    const at = sql.indexOf("NOT IN (");
-    for (const tail of ["LIMIT", "ORDER BY"]) if (sql.includes(tail)) assert.ok(at < sql.indexOf(tail), name);
+    // the exclusion sits in the WHERE clause, before LIMIT / ORDER BY; a search's own bound on the matches walked
+    // (MATCH ... LIMIT) is not the page's LIMIT and comes first
+    const page = sql.replace(/MATCH \?1?( AND rowid BETWEEN CAST\(\?5 AS INTEGER\) AND CAST\(\?6 AS INTEGER\))? LIMIT \?[24]\)/, ")");
+    const at = page.indexOf("NOT IN (");
+    for (const tail of ["LIMIT", "ORDER BY"]) if (page.includes(tail)) assert.ok(at < page.indexOf(tail), name);
   }
 });
 

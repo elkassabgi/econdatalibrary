@@ -21,7 +21,7 @@ FLOW, AGENCY, SOURCE = "GS_SDO", "IMF.STA", "imf_gssdo_direct"
 
 
 def current_vintage(unit):
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def update(unit, us):

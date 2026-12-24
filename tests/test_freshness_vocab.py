@@ -117,7 +117,9 @@ def test_nothing_retired_is_in_the_workers_supported_sources(cls):
 def test_today_s_declarations(cls):
     assert cls["rotating"] == ["bfs", "ecb"]
     assert cls["lane"] == ["statcan"]
-    assert set(cls["paused"]) == {"insee_melodi"}
+    # the 50 IMF sources: paused 2026-12-24 (tests/test_imf_pause.py holds the pause itself)
+    assert {s for s in cls["paused"] if not s.startswith("imf_")} == {"insee_melodi"}
+    assert len(cls["paused"]) == 51, sorted(cls["paused"])
     assert "cso" not in cls["rotating"], "cso is late by the owner's decision; it must not be declared"
 
 

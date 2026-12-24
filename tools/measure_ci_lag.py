@@ -1037,7 +1037,8 @@ def local_units_from_registry(path: str | None = None) -> dict:
     with open(path, encoding="utf-8") as f:
         d = yaml.safe_load(f) or {}
     return {e["source_id"]: (e.get("cadence") or "monthly") for e in (d.get("sources") or [])
-            if e.get("run_location") == "local" and e.get("source_id") and e["source_id"] not in NOT_WORK}
+            if e.get("run_location") == "local" and e.get("source_id") and e["source_id"] not in NOT_WORK
+            and "paused" not in e}
 
 
 def local_desktop_lane_from_registry(path: str | None = None) -> dict:
@@ -1064,6 +1065,7 @@ def local_window_stop_from_registry(path: str | None = None) -> frozenset:
         d = yaml.safe_load(f) or {}
     return frozenset(u.source_id for e in (d.get("sources") or [])
                      if e.get("run_location") == "local" and e.get("source_id") and e["source_id"] not in NOT_WORK
+                     and "paused" not in e
                      for u in registry.to_units(e) if (u.config or {}).get("window_stop") is True)
 
 

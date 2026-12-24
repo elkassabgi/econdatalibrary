@@ -25,7 +25,7 @@ function world(withheldIds: string[] = [], closed: string[] = [], supported = "b
           .map((h) => ({ series_id: h, source_id: "bls", title: `title of ${h}` }));
       };
       const stmt = (b: unknown[]) => ({
-        all: async () => ({ results: sql.includes("COUNT(") ? [] : run(b) }),
+        all: async () => ({ results: sql.includes("COUNT(") ? (calls.push({ sql, binds: b }), []) : run(b) }),
         first: async () => sql.includes("COUNT(") ? (calls.push({ sql, binds: b }), { n: 0 }) : run(b)[0] ?? null,
       });
       return { bind: (...b: unknown[]) => stmt(b), ...stmt([]) };
@@ -83,7 +83,7 @@ test("with source=bls an id is only looked up by key, also when nothing is found
   assert.ok(w.calls.some((c) => c.binds.includes("bls:CUUR0000SA0XX") && c.binds.includes("bls:CUUR0000SA0XY")), "a key range");
   const word = world();
   await word.ask("q=onfarm&source=bls");
-  assert.ok(word.calls.some((c) => /LIKE \?/.test(c.sql)), "a word still finds a part of a title");
+  assert.ok(word.calls.some((c) => /MATCH/.test(c.sql)), "a word is still searched");
 });
 
 test("nothing is named for a word, an unknown survey, another source, or a table that is not shown", async () => {

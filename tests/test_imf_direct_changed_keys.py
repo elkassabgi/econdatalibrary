@@ -63,6 +63,13 @@ class Imf:
         ((_unit, status),) = self.rig.run(strategy=s)
         return status, {i.split(":", 1)[1] for i in self.rig.derived}
 
+    def turn_before_the_change_report(self):
+        """One pass as run_once did it before 2026-12-23: nobody compares the merge with the report, so the fetcher's own
+        status stands. Only that step is taken out; the fetcher, the merge and the CSV step are the real ones."""
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(orchestrate, "_settle_changed_set", lambda unit, res: set())
+            return self.turn()
+
     def store(self):
         t = pq.read_table(self.path).to_pydict()
         return dict(zip(zip(t["series_key"], t["obs_date"]), t["value"]))
@@ -104,6 +111,8 @@ def test_1_a_real_change_is_derived_and_nothing_else(imf, name):
     change, want = CHANGES[name]
     change(imf.data)
     assert imf.turn() == ("ok", want)
+    said = imf.rig.state.get_unit(SRC, "_all")["last_error"] or ""
+    assert "owed by an earlier pass" not in said, "the change is of this pass"
     assert {r: imf.store()[r] for r in imf.data} == imf.data, "the store holds what IMF publishes now"
     assert imf.turn() == ("no_change", set()), "and it is reported once"
 
@@ -126,9 +135,13 @@ def test_1c_control_the_unmeasured_pass_books_every_series_for_one_new_period(im
 
 
 def test_1d_control_the_unmeasured_pass_loses_a_revision_that_adds_no_row(imf):
+    """The defect, and beside it the same kind of revision with orchestrate._settle_changed_set in place."""
     imf.measured = False
     imf.data[(A, D1)] = 2.0
-    assert imf.turn() == ("no_change", set()) and imf.store()[(A, D1)] == 2.0
+    assert imf.turn_before_the_change_report() == ("no_change", set()), "the defect: stored, never derived"
+    assert imf.store()[(A, D1)] == 2.0
+    imf.data[(A, D1)] = 3.0
+    assert imf.turn() == ("ok", {A}) and imf.store()[(A, D1)] == 3.0
 
 
 # ---- 2. what does not change the store, and the change that must not be merged ----------------------------------
@@ -145,7 +158,10 @@ def test_2_a_value_that_imf_removes_stays_stored_and_is_counted_not_booked(imf, 
 def test_2b_a_moved_key_dimension_is_refused_and_nothing_is_merged(imf, dims):
     before = open(imf.path, "rb").read()
     imf.dims = dims
-    imf.data = {(k.replace(".Q.", ".Q.."), d): v for (k, d), v in imf.data.items()}
+    if len(dims) == len(DIMS):                               # only the name shows it: the keys have as many parts as before
+        imf.data[(A, D3)] = 5.0
+    else:
+        imf.data = {(k.replace(".Q.", ".Q.."), d): v for (k, d), v in imf.data.items()}
     status, derived = imf.turn()
     assert (status, derived) == ("partial", set())
     assert open(imf.path, "rb").read() == before
@@ -165,6 +181,11 @@ def test_2c_a_moved_key_is_refused_without_a_record_of_this_pull(imf, stale_reco
     assert open(imf.path, "rb").read() == before
     del imf.data[("BOP:AAA.Q.X.USD", D1)]
     imf.data[(A, D3)] = 5.0
+    pulls = imf.pulls
+    assert imf.turn() == ("partial", set()) and imf.pulls == pulls, "refused: on hold, no second pull"
+    from updater.strategies.fetchers._key_hold import KeyHold
+    hold = KeyHold(imf.dir, SRC)
+    hold.accept(hold.hold()["utc"])                          # what tools/key_form_hold.py --accept does
     assert imf.turn() == ("ok", {A}), "keys of the stored form go on without a record of the pull"
 
 
@@ -244,6 +265,18 @@ def test_3f_a_failed_pull_keeps_the_debt(imf, monkeypatch):
     assert imf.turn() == ("ok", {A})
 
 
+def test_3g_killed_between_the_merge_and_the_hand_over(imf, monkeypatch):
+    imf.data[(A, D1)] = 2.0
+
+    def die(*_a):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(M, "_carry_dims_sidecar", die)                 # the first step after the merge
+        with pytest.raises(KeyboardInterrupt):
+            imf.fetch()
+    assert imf.turn() == ("ok", {A}), "the mark names the key as soon as the merge is done"
+
+
 # ---- 4. the switch from the unmeasured code (ledger R1766) ------------------------------------------------------
 
 @pytest.fixture
@@ -264,9 +297,16 @@ def test_4_after_an_ok_unmeasured_pass_nothing_is_owed(old):
 
 def test_4b_after_an_unmeasured_revision_that_nothing_derived_every_key_is_owed_once(old):
     old.data[(A, D1)] = 2.0
-    assert old.turn() == ("no_change", set()), "the old code: stored, never derived"
+    assert old.turn_before_the_change_report() == ("no_change", set()), "the old code: stored, never derived"
     old.measured = True
     assert old.turn() == ("ok", {A, B, C})
+    assert old.turn() == ("no_change", set())
+
+
+def test_4b2_after_an_unmeasured_revision_whose_csv_was_made_nothing_is_owed(old):
+    old.data[(A, D1)] = 2.0
+    assert old.turn() == ("ok", {A}), "orchestrate._settle_changed_set made the CSV"
+    old.measured = True
     assert old.turn() == ("no_change", set())
 
 

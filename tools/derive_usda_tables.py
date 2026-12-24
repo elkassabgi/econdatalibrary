@@ -68,7 +68,7 @@ sys.path.insert(0, ROOT)
 import atexit
 import shutil
 
-from core import duck_spill  # noqa: E402  (after the sys.path insert above)
+from core import csv_proof, duck_spill  # noqa: E402  (after the sys.path insert above)
 
 
 SOURCE = "usda"
@@ -140,6 +140,7 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--limit", type=int, default=0, help="stop after N tables (inspection)")
     ap.add_argument("--memory-limit", default="12GB")
+    csv_proof.add_missing_ok(ap)
     a = ap.parse_args()
     if not a.dry_run and not a.bucket:
         ap.error("--bucket is required unless --dry-run")
@@ -176,6 +177,7 @@ def main() -> int:
         # re-entrant for a process that already holds it.
         from updater import writer_lock                                      # noqa: PLC0415
         writer_lock.hold("usda_writer", "tools/derive_usda_tables.py (a writing run)")
+        csv_proof.refuse_missing([SOURCE], a.bucket, os.path.dirname(STORE), a.missing_here_ok)
         if a.skip_existing:
             pref = f"{a.prefix}/{urllib.parse.quote(SOURCE + ':', safe='')}"
             existing.update(store.list_keys(pref))
