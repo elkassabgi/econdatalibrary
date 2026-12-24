@@ -564,6 +564,8 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
               + ", ".join(map(str, tally.unlisted_ids)), flush=True)
     width = _table_width.WIDTHS.get(source)
     left_out = width.left_names() if width else []
+    if width and width.rows_of_pass():
+        print(f"[{source}] rows of all tables that came in this pass: {width.rows_of_pass():,}", flush=True)
     if tally.one_series or tally.too_large or tally.refused_long or left_out:
         unlisted += (f"; {LIST_NOTE} {NOT_WHOLE_NOTE}: {len(tally.one_series)} held in one series, "
                      f"{len(tally.too_large)} too large for a pass{_named(tally.too_large, 12, 400)}")

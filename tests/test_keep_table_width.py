@@ -248,12 +248,20 @@ def test_the_large_tables_of_one_pass_have_one_limit_together(monkeypatch, tmp_p
     q = [{"code": "A", "selection": {"filter": "item", "values": ["1"]}}, {"code": "T", "selection": {"filter": "item", "values": ["2021"]}}]
     day = lambda c: dt.date(int(c), 1, 1)  # noqa: E731
     w.deadline = types.SimpleNamespace()
-    assert len(w.plan("t", q, v, "T", day, 4)) == 2
+    assert len(w.plan("u", q, v, "T", day, 4)) == 2 and len(w.plan("t", q, v, "T", day, 4)) == 2        # no row of u came: no room taken
+    w.older("t", [(f"t:A={a}", dt.date(2021, 1, 1), 1.0) for a in "123456"], None)
+    assert w.rows_of_pass() == 6
     with pytest.raises(W.Later, match="has 6 of 10 for large tables"):
         w.plan("u", q, v, "T", day, 4)
     with pytest.raises(W.Later):
         w.plan("new", q, v, "T", day, 4)
     w.deadline = types.SimpleNamespace()                           # a later pass
+    today = W.Width._today().isoformat()
+    w._refused = {n: {"days": W.REFUSED_DAYS, "last": today} for n in ("no1", "no2")}
+    for n in ("no1", "no2"):                                       # refused for days: they ask nothing and take no room
+        with pytest.raises(W.Refused):
+            w.plan(n, q, v, "T", day, 4)
+    assert len(w.plan("new", q, v, "T", day, 4)) == 2
     assert len(w.plan("u", q, v, "T", day, 4)) == 2
 
 

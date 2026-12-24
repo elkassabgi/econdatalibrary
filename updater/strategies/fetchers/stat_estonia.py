@@ -1432,7 +1432,7 @@ def update(unit, since) -> Result:
                 return ing.parse_jsonstat2(got, _prefix, _mtc) if isinstance(got, dict) else None
             try:
                 behind = {(k, d.date() if isinstance(d, dt.datetime) else d): v for k, d, v in
-                          (() if _WIDTH.held.get(prefix, 0) < 2 else _WIDTH.older(prefix, kept, _old))}   # one series: withheld below
+                          (() if _WIDTH.held.get(prefix, 0) == 1 else _WIDTH.older(prefix, kept, _old))}   # one series: withheld below
             except Narrow as e:
                 e.book(tally)
                 time.sleep(RATE)

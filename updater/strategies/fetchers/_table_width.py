@@ -46,8 +46,11 @@ Width() answers three questions for one source:
           requests in each pass): with no newer period the fetcher's own small request passes. A correction of that
           period comes when the whole table is read again; the log names each table that is asked in blocks.
           MEMORY: the rows of a pass are held until its files are merged. So the blocks and the new tables of one pass
-          have PERIOD_CELLS together; the next such table is deferred to a later pass (Later). Measured with the codes of
-          a real Estonian table: 5 million cells that all have a number, asked in one pass.
+          have PERIOD_CELLS together; the next such table is deferred to a later pass (Later). A table counts when its rows
+          came, not when it is asked: one that fails in each pass takes no room from the others. Measured with the codes of
+          a real Estonian table: 5 million cells that all have a number, asked in one pass, need 8.1 GB. The ordinary
+          requests are not limited together (they ask their last period again in each pass and would take the room of the
+          others); the log has the rows of the whole pass.
   Narrow  raised by plan() when one period in the stored grain is over PERIOD_CELLS or PERIOD_PARTS (for a table that was
           set back: one period over the limit is only booked, the own request goes). The stored rows stay, the last date
           does not move, and the pass is partial and names the table with both counts until a person decides: a load
@@ -166,7 +169,8 @@ class Width:
         self._bad: set = set()                # files that could not be read: they are not written over
         self.began = False                    # read() ran in this process
         self.deadline = None                  # the pass's Deadline, set by the fetcher
-        self._used: tuple = (None, 0)         # (the deadline = the pass, its cells in blocks and new tables)
+        self._used: list = [None, 0, 0]       # [the deadline = the pass, its cells in blocks and new tables that came, its rows]
+        self._pending: tuple = ("", 0)        # (large table that is asked now, its cells)
         WIDTHS[source] = self
 
     def limit(self, ours: int) -> int:
@@ -218,7 +222,7 @@ class Width:
 
     def plan(self, table: str, query: list, variables: list, time_code, parse, ours: int) -> list:
         """The PxWeb queries to send for `table`, the oldest periods first. `parse`: time code -> date or None."""
-        held = self.held.get(table, 0)
+        held, self._pending = self.held.get(table, 0), ("", 0)
         self.remember(table, query, variables, time_code, parse, ours)
         self.left.pop(table, None)
         self.one.pop(table, None)
@@ -262,12 +266,12 @@ class Width:
                 return [query]
             if len(times) > fit:
                 self.left[table] = f"{len(times) - fit} newer period(s)"
-            self._room(table, full * len(times[:fit]))
             self.blocks[table] = len(blocks) * len(times[:fit])
             print(f"[{self.source}] {table}: one period of {full:,} cells is over the limit - {len(times[:fit])} newer period(s) asked "
                   f"in {self.blocks[table]} blocks; the last stored period is not asked again (a correction needs a whole reading)",
                   flush=True)
             self._in_time(table, self.blocks[table])
+            self._room(table, full * len(times[:fit]))
             return [self._query(query, time_code, [c], b) for c in times[:fit] for b in blocks]
         times = sorted(asked[time_code], key=lambda c: parse(c) or dt.date.max)
         own = [c for c in times if newest and (parse(c) or dt.date.min) >= newest]
@@ -291,11 +295,11 @@ class Width:
             why = f"{NEW_CELLS:,} cells for a new table" if large else f"{NEW_PARTS} requests for a new table"
             raise TooLarge(self.source, table, f"a new table of {whole:,} series and {len(times):,} periods, over the limit "
                                                f"of {why} - nothing stored, a load in parts is needed")
-        self._room(table, whole * len(times))
         self.new[table] = len(parts)
         was = self._refusals().get(table)
         if was and was["days"] >= REFUSED_DAYS and (self._today() - dt.date.fromisoformat(was["last"])).days < 7:
             raise Refused(table, f"a new table, not asked again before 7 days after {was['last']} - nothing stored", was["days"])
+        self._room(table, whole * len(times))
         return [self._query(query, time_code, part, b) for b, part in parts]
 
     @staticmethod
@@ -375,11 +379,26 @@ class Width:
         return []
 
     def _room(self, table: str, cells: int) -> None:
-        """Counts the cells of this pass; no room left: the table is deferred. The first one always has room."""
-        used = self._used[1] if self._used[0] is self.deadline and self.deadline is not None else 0
+        """No room left in this pass: the table is deferred. The first one always has room. _came() counts it."""
+        used = self._of_pass()[1]
         if used and used + cells > PERIOD_CELLS:
             raise Later(f"{table}: {cells:,} cells, and this pass has {used:,} of {PERIOD_CELLS:,} for large tables already")
-        self._used = (self.deadline, used + cells)
+        self._pending = (table, cells)
+
+    def _of_pass(self) -> list:
+        if self._used[0] is not self.deadline or self.deadline is None:
+            self._used = [self.deadline, 0, 0]
+        return self._used
+
+    def _came(self, table: str, rows: int) -> None:
+        used = self._of_pass()
+        used[2] += rows
+        if self._pending[0] == table and rows:
+            used[1] += self._pending[1]
+            self._pending = ("", 0)
+
+    def rows_of_pass(self) -> int:
+        return self._used[2]
 
     def _in_time(self, table: str, n: int) -> None:
         budget, t0 = getattr(self.deadline, "budget", None), getattr(self.deadline, "t0", None)
@@ -420,7 +439,13 @@ class Width:
 
     def older(self, table: str, rows: list, ask) -> list:
         """The rows of the older periods for the codes that are in `rows` and in no stored series. [] = no such code, or
-        their rows were taken out of `rows` (changed in place) and the codes are on record."""
+        their rows were taken out of `rows` (changed in place) and the codes are on record. Each fetcher calls it for each
+        table whose rows came, so it also counts them."""
+        behind = self._older(table, rows, ask)
+        self._came(table, len(rows) + len(behind))
+        return behind
+
+    def _older(self, table: str, rows: list, ask) -> list:
         stored, asked = self._values(self.all.get(table, ())), self.asked.get(table)
         if not stored or not rows or asked is None:
             return []
