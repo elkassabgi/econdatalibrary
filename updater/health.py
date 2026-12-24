@@ -1274,9 +1274,9 @@ def assess(store=None) -> dict:
     dowed: dict = {}
     for r in store.csv_desktop_owed():
         dowed.setdefault(r["source_id"], []).append(r)
+    crashed = {r["source_id"]: r for r in store.csv_drain_crashes()}
     # csv_retry_queue per source, ONE GROUP BY: {source_id: (ids, oldest enqueued_utc, ids with no stamp)}
     retry_q = store.csv_retry_backlog()
-    crashed = {r["source_id"]: r for r in store.csv_drain_crashes()}
     reg ={e["source_id"]: e for e in registry.load().get("sources", [])}
     # STUCK-RUN ALARM: computed ONCE per assess from the runs history. Shown in each row and in the table; it
     # changes NO verdict and NO gate (phase 1). An unreadable history is SAID (repeat_failure None + the error).
@@ -2072,16 +2072,16 @@ def main():
         for line in silent:
             print(f"\n{line}")
         fails = gate_failures(report)
-        held = [r for r in report["sources"] if r.get("csv_retry_backlog_hold")]
-        if held:
-            print(f"\nCSV-RETRY BACKLOG ({len(held)} source(s) held at ATTENTION by it alone; shown, NOT gated yet):")
-            for r in held:
-                print(f"  {r['source']:<36} {(r.get('attention') or ['?'])[0]}")
         drain = [r for r in report["sources"] if r.get("csv_drain_crash_hold")]
         if drain:
             print(f"\nCSV RETRY DRAIN CRASHED ({len(drain)} row(s) held at ATTENTION; shown, NOT gated):")
             for r in drain:
                 print(f"  {r['source']:<36} {r['attention'][0]}")
+        held = [r for r in report["sources"] if r.get("csv_retry_backlog_hold")]
+        if held:
+            print(f"\nCSV-RETRY BACKLOG ({len(held)} source(s) held at ATTENTION by it alone; shown, NOT gated yet):")
+            for r in held:
+                print(f"  {r['source']:<36} {(r.get('attention') or ['?'])[0]}")
         if fails:
             print(f"\nHEALTH GATE FAILED: {len(fails)} live-tier source(s) "
                   f"unhealthy (§5.3 — red run, GH notification):")

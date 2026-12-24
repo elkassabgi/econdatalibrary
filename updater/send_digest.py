@@ -460,26 +460,6 @@ def giant_lane_lines(entries, rows, now, held) -> list:
     return out + [""]
 
 
-CSV_RETRY_DRAIN_NOT_RECORDED = ("Which sources the last leftover drain did not reach is NOT RECORDED in the state "
-                                "file (only the desktop pass log names them, 'not drained this pass'), so this "
-                                "report cannot say.")
-
-
-def read_csv_retry_queue(state_path: str):
-    """{source_id: (ids, oldest enqueued_utc, ids with no stamp)} from csv_retry_queue (one GROUP BY, the query of
-    StateStore.csv_retry_backlog). A state file with no such table RAISES: StateStore always creates it, so its
-    absence is not "an empty queue" and main() says the queue could not be read."""
-    con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
-    try:
-        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='csv_retry_queue'").fetchone():
-            raise LookupError("the state file has no csv_retry_queue table")
-        return {sid: (int(n or 0), lo, int(nul or 0)) for sid, n, lo, nul in con.execute(
-            "SELECT source_id, COUNT(*), MIN(enqueued_utc), SUM(CASE WHEN enqueued_utc IS NULL THEN 1 ELSE 0 END) "
-            "FROM csv_retry_queue GROUP BY source_id")}
-    finally:
-        con.close()
-
-
 def read_csv_drain_crashes(state_path: str) -> list:
     """The rows of csv_drain_crash. A state file with no such table RAISES, as in read_csv_retry_queue."""
     con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
@@ -502,6 +482,26 @@ def csv_drain_crash_lines(crashes, managed, gated) -> list:
     return [f"{r['source_id']}: {csv_drain_crash_text(r)}" for r in crashes
             if r["source_id"] == CSV_DRAIN_ALL
             or ((managed is None or r["source_id"] in managed) and r["source_id"].lower() not in gated)]
+
+
+CSV_RETRY_DRAIN_NOT_RECORDED = ("Which sources the last leftover drain did not reach is NOT RECORDED in the state "
+                                "file (only the desktop pass log names them, 'not drained this pass'), so this "
+                                "report cannot say.")
+
+
+def read_csv_retry_queue(state_path: str):
+    """{source_id: (ids, oldest enqueued_utc, ids with no stamp)} from csv_retry_queue (one GROUP BY, the query of
+    StateStore.csv_retry_backlog). A state file with no such table RAISES: StateStore always creates it, so its
+    absence is not "an empty queue" and main() says the queue could not be read."""
+    con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='csv_retry_queue'").fetchone():
+            raise LookupError("the state file has no csv_retry_queue table")
+        return {sid: (int(n or 0), lo, int(nul or 0)) for sid, n, lo, nul in con.execute(
+            "SELECT source_id, COUNT(*), MIN(enqueued_utc), SUM(CASE WHEN enqueued_utc IS NULL THEN 1 ELSE 0 END) "
+            "FROM csv_retry_queue GROUP BY source_id")}
+    finally:
+        con.close()
 
 
 def csv_retry_lines(groups, now, backlog_of, days) -> list:
@@ -909,6 +909,11 @@ def main() -> None:
             _stuck = ["Stuck: the same failure run after run - UNKNOWN",
                       f"  stuck alarm: could not be read ({type(_ste).__name__}) - repeat failures are unknown "
                       f"this morning"]
+    try:
+        _dcrash = csv_drain_crash_lines(read_csv_drain_crashes(STATE), managed, _gated_ids())
+    except Exception as _de:                                          # noqa: BLE001
+        _dcrash = [f"csv retry drain: the crash records could not be read ({type(_de).__name__}) - whether a drain "
+                   f"crashed is unknown this morning"]
     # CSV RETRY QUEUE: computed once, rendered in both bodies. An unreadable queue is SAID, never an empty section.
     try:
         from updater.health import CSV_RETRY_BACKLOG_DAYS, csv_retry_backlog_of  # noqa: PLC0415
@@ -917,11 +922,6 @@ def main() -> None:
     except Exception as _qe:                                          # noqa: BLE001
         _csvq = [f"  csv retry queue: could not be read ({type(_qe).__name__}) - its size and age are unknown "
                  f"this morning; " + CSV_RETRY_DRAIN_NOT_RECORDED, ""]
-    try:
-        _dcrash = csv_drain_crash_lines(read_csv_drain_crashes(STATE), managed, _gated_ids())
-    except Exception as _de:                                          # noqa: BLE001
-        _dcrash = [f"csv retry drain: the crash records could not be read ({type(_de).__name__}) - whether a drain "
-                   f"crashed is unknown this morning"]
 
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
