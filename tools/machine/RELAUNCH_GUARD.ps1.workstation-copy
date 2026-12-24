@@ -397,3 +397,26 @@ if ((Test-Path 'C:\ProgramData\econ\CUTOVER') -and (Test-Path $dailyGate)) {
     -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$dailyGate,'-IfDue') `
     -WorkingDirectory $root -WindowStyle Hidden
 }
+
+# --- THE NIGHTLY BACKUP, AFTER T0 (added 2026-12-23, T0 item B43) ------------------------------------------
+# Between the big pass and the catalogue swap: 23:30 to 01:20 Chicago, one time each night, never beside a pass or a
+# swap. -IfDue ends at once at all other times. It writes logs\nightly_backup.last.json for the daily mail and its own
+# log, so nothing is redirected here. The flag test here only saves starting a shell; the script tests it too.
+$backupRunner = Join-Path (Join-Path (Join-Path $root 'tools') 'selfhost') 'run_nightly_backup.ps1'
+if ((Test-Path 'C:\ProgramData\econ\CUTOVER') -and (Test-Path $backupRunner)) {
+  Start-Process 'powershell.exe' `
+    -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$backupRunner,'-IfDue') `
+    -WorkingDirectory $root -WindowStyle Hidden
+}
+
+# --- THE NIGHTLY CATALOGUE SWAP, AFTER T0 (added 2026-12-23, T0 item B42) ---------------------------------
+# After T0 the origin serves a COPY of the catalogue. New series, dates and counts reach a user only when a swap
+# made a new copy. -IfDue ends at once unless a night has no swap yet (tools/selfhost/nightly_swap.py, WHEN). It
+# writes its own log, record and receipt (logs\catalogue_swap*), so nothing is redirected here. The flag test here
+# only saves starting a shell every 5 minutes before T0; the script tests it too.
+$swapRunner = Join-Path (Join-Path (Join-Path $root 'tools') 'selfhost') 'run_catalogue_swap.ps1'
+if ((Test-Path 'C:\ProgramData\econ\CUTOVER') -and (Test-Path $swapRunner)) {
+  Start-Process 'powershell.exe' `
+    -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$swapRunner,'-IfDue') `
+    -WorkingDirectory $root -WindowStyle Hidden
+}

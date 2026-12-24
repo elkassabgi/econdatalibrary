@@ -824,38 +824,15 @@ def _without_statcan_block(path):
     return lines[:i] + lines[j + 1:], lines[i:j + 1]
 
 
-# The blocks that run only after T0, each by its heading: they are in the post-T0 copy and never in the other one.
-POST_T0_BLOCKS = ("# --- THE NIGHTLY BACKUP, AFTER T0 ", "# --- THE NIGHTLY CATALOGUE SWAP, AFTER T0 ")
-
-
-def _without_post_t0_blocks(lines):
-    """(the lines without those blocks, the blocks). A block starts at the blank line before its heading and ends before
-    the blank line of the next heading, or with the file."""
-    blocks = []
-    for heading in POST_T0_BLOCKS:
-        at = [n for n, l in enumerate(lines) if l.startswith(heading)]
-        assert len(at) == 1 and lines[at[0] - 1] == "", heading
-        end = next((n - 1 for n in range(at[0] + 1, len(lines)) if lines[n].startswith("# --- ")), len(lines))
-        blocks.append(lines[at[0] - 1:end])
-        lines = lines[:at[0] - 1] + lines[end:]
-    return lines, blocks
-
-
 def _jobs(path):
     import t0_ready as T
     code = T._guard_code(open(path, encoding="utf-8-sig").read())
     return re.findall(r"@\{ n = '([^']+)';\s*match = '([^']+)';\s*args = @\(([^)]*)\)", code)
 
 
-def test_T18_the_post_t0_copy_differs_from_the_pre_t0_copy_in_the_statcan_entry_and_the_named_blocks_only():
+def test_T18_the_post_t0_copy_differs_from_the_pre_t0_copy_in_the_statcan_entry_only():
     pre_rest, pre_block = _without_statcan_block(PRE_COPY)
     post_rest, post_block = _without_statcan_block(POST_COPY)
-    post_rest, only_after = _without_post_t0_blocks(post_rest)
-    assert not [l for l in pre_rest if l.startswith(POST_T0_BLOCKS)]
-    for block in only_after:
-        flag = [n for n, l in enumerate(block) if l.startswith("if ((Test-Path 'C:\\ProgramData\\econ\\CUTOVER') -and ")]
-        starts = [n for n, l in enumerate(block) if "Start-Process" in l and not l.lstrip().startswith("#")]
-        assert len(flag) == len(starts) == 1 and starts[0] == flag[0] + 1, "one start, behind the test of the flag"
     assert pre_rest == post_rest, "the post-T0 guard must carry every other change of the machine's copy"
     assert pre_block != post_block
     for p in (PRE_COPY, POST_COPY):

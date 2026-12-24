@@ -655,8 +655,12 @@ def test_the_receipt_of_s13(tmp_path):
     guard = os.path.join(ROOT, "tools", "machine", "RELAUNCH_GUARD.ps1.post-t0-copy")
     assert t0_ready.post_t0_swap_runner(guard, places={"a": ROOT})[0] is True
     assert t0_ready.post_t0_swap_runner(guard, places={"a": str(tmp_path / "absent")}) == (False, "a is not there")
-    old = os.path.join(ROOT, "tools", "machine", "RELAUNCH_GUARD.ps1.workstation-copy")
-    assert t0_ready.post_t0_swap_runner(old, places={"a": ROOT})[0] is False
+    with open(guard, encoding="utf-8-sig") as fh:
+        text = fh.read()
+    without = tmp_path / "guard.ps1"
+    without.write_text(text.replace("$swapRunner,'-IfDue'", "$swapRunner"), encoding="utf-8")
+    assert without.read_text(encoding="utf-8") != text
+    assert t0_ready.post_t0_swap_runner(str(without), places={"a": ROOT})[0] is False
 
 
 def test_the_receipt_of_s13_prints_no_private_path(cfg, tmp_path, monkeypatch, capsys):
