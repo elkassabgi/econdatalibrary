@@ -119,6 +119,9 @@ def test_backup_and_restore_give_every_row_and_file_back(rig):
                                                br.CATALOGUE, br.STATE, "extra_users.sqlite", br.INDEX], \
         "ruling t: the lane state, the parquets, ... and the blob index last"
     assert not [n for n in os.listdir(s) if n.endswith(("-wal", "-shm", "-journal"))]
+    assert pathlib.Path(rig["index"]).read_bytes()[18:20] == b"\x02\x02", "the live index is in WAL mode"
+    for n in (br.CATALOGUE, br.STATE, br.INDEX):
+        assert pathlib.Path(s, n).read_bytes()[18:20] == b"\x01\x01", "a copy is one plain file, not in WAL mode"
     into = rig["tmp"] / "restored"
     assert br.restore(set_dir=s, into=str(into), min_free=FREE, log=lambda *_: None) == "NOT CHECKED"
     ids = sorted(i for i, _s in IDS)
@@ -237,7 +240,7 @@ def test_the_large_parquets_of_the_live_store_need_a_stopped_lane(live):
 # ---- safe stops --------------------------------------------------------------------------------------------
 def test_low_disk_space_before_the_start_copies_nothing(rig, monkeypatch):
     monkeypatch.setattr(br, "free_bytes", lambda p: 10 * br.GB)
-    with pytest.raises(br.Skipped, match="low disk space"):
+    with pytest.raises(br.Skipped, match="low disk space.*Nothing was copied"):
         make(rig, min_free=50 * br.GB)
     assert folders(rig["root"]) == [] and last_line(rig["root"])["result"] == "SKIPPED"
 
@@ -684,8 +687,11 @@ def test_a_clock_that_was_ahead_never_drops_the_new_set_and_is_an_alarm(live):
     assert br.status(live["root"], 30, said.append) is False and any("from the future" in s for s in said)
 
 
-def test_two_sets_in_one_second_get_two_names(live):
-    assert len({night(live) for _ in range(3)}) == 3
+def test_two_sets_in_one_second_get_two_names(live, monkeypatch):
+    start, slept = br.utcnow(), []
+    monkeypatch.setattr(br.time, "sleep", slept.append)  # the clock goes on only while the tool waits
+    monkeypatch.setattr(br, "utcnow", lambda: start + dt.timedelta(seconds=sum(slept)))
+    assert len({night(live) for _ in range(3)}) == 3 and slept
 
 
 def test_status_is_an_alarm_when_a_night_was_skipped(live, monkeypatch):
