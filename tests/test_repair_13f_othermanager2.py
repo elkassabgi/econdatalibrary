@@ -87,12 +87,14 @@ def test_apply_backs_up_then_writes_the_full_file_and_a_second_run_has_nothing_t
     assert world.run(apply=True) == 0 and world.store.writes == []
 
 
-@pytest.mark.parametrize("what", ["remote changed", "local changed", "remote absent"])
+@pytest.mark.parametrize("what", ["remote changed", "remote changed, all else passes", "local changed", "remote absent"])
 def test_one_changed_file_stops_every_write(world, what):
     world.make()
     key = T.key_of("2013q4")
     if what == "remote changed":
         world.store.o[key] = _bytes(FULL[:1])
+    elif what == "remote changed, all else passes":
+        world.store.o[key] = _bytes([FULL[0], FULL[2]])
     elif what == "remote absent":
         del world.store.o[key]
     else:
