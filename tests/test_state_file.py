@@ -80,6 +80,11 @@ FILES = [("bea", "GROUP_STATE", _bea), ("bis", "SIDECAR", None), ("bis", "SDMX_S
          ("snb", "SIDECAR", _snb), ("stats_nz", "SIDECAR", None), ("un_wpp", "SIDECAR", None)]
 
 
+# Here an absent file loses something without a word, as {} does (review of 02fb2487d, findings A and B).
+NOT_TO_DELETE = {("dst", "MANIFEST_NAME"), ("cso", "_held.json"), ("rba", "SIDECAR"), ("hagstofa", "LABELS_FILE"),
+                 ("sec_edgar_13f", "_sec_edgar_incr_state.json"), ("fhfa", "SIDECAR"), ("eia", "SIDECAR")}
+
+
 @pytest.mark.parametrize("source, const, prepare", FILES, ids=[f"{s}-{c}" for s, c, _ in FILES])
 def test_a_damaged_file_stops_the_pass_before_a_request_and_stays(store, monkeypatch, source, const, prepare):
     m = importlib.import_module(f"updater.strategies.fetchers.{source}")
@@ -99,8 +104,9 @@ def test_a_damaged_file_stops_the_pass_before_a_request_and_stays(store, monkeyp
     unit = types.SimpleNamespace(config={}, key=f"{source}/_all")
     for raw in DAMAGED:
         (store / name).write_bytes(raw)
-        with pytest.raises(TransientError, match=f"{source}: {name} cannot be read"):
+        with pytest.raises(TransientError, match=f"{source}: {name} cannot be read") as stop:
             m.update(unit, None)
+        assert ("do not delete this file" in str(stop.value)) == ((source, const) in NOT_TO_DELETE)
         assert asked == [] and (store / name).read_bytes() == raw
     os.remove(store / name)                                  # no file: a first pass goes on, and it asks
     try:
@@ -134,4 +140,29 @@ def test_what_the_stop_of_dst_tells_the_person_is_right(store, monkeypatch, text
     monkeypatch.setattr(dst, "_fetch_table_rows", lambda tid: got.append(tid) or ([], True))
     (store / dst.MANIFEST_NAME).write_text(text)
     dst.update(types.SimpleNamespace(config={}, key="dst/_all"), None)
+    assert got == asked
+
+
+@pytest.mark.parametrize("text, confirmed", [('{"build_id": "unknown"}', False), ("{}", True)])
+def test_what_the_stop_of_fhfa_tells_the_person_is_right(store, monkeypatch, text, confirmed):
+    """An unknown build id is not confirmed, so the rebuild books its CSVs. {} counts as confirmed."""
+    from updater.strategies.fetchers import fhfa
+    monkeypatch.setattr(fhfa, "_state_records", lambda: {"fhfa-build:x"})
+    (store / fhfa.SIDECAR).write_text(text)
+    assert fhfa._build_confirmed(fhfa._load(str(store)).get("build_id"))[0] is confirmed
+
+
+@pytest.mark.parametrize("text, asked", [('{"%s": {"2024q1": {"status": "partial"}}}', ["2024q1"]), ("{}", [])])
+def test_what_the_stop_of_13f_tells_the_person_is_right(store, monkeypatch, text, asked):
+    """The period is on disk: only a failed mark makes the pass ask for it again."""
+    from updater.strategies.fetchers import sec_edgar_13f as m
+    pid = sorted(m.PRODUCTS)[0]
+    monkeypatch.setattr(m, "PRODUCTS", {pid: m.PRODUCTS[pid]})
+    monkeypatch.setattr(m, "_published_keys", lambda cfg, sess: (["2024q1"], {"2024q1": "u"}))
+    monkeypatch.setattr(m, "_keys_on_disk", lambda cfg: {"2024q1"})
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    got = []
+    monkeypatch.setattr(m, "_fetch_key", lambda cfg, key, sess, tally, **k: got.append(key) or 0)
+    (store / "_sec_edgar_incr_state.json").write_text(text.replace("%s", pid))
+    m.update(types.SimpleNamespace(config={}, key="sec_edgar_13f/_all"), None)
     assert got == asked

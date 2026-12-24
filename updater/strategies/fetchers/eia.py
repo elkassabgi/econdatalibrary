@@ -114,7 +114,10 @@ def current_vintage(unit):
 
 
 def _load(out_dir) -> dict:
-    return load_state(out_dir, SIDECAR, SOURCE)
+    return load_state(out_dir, SIDECAR, SOURCE,
+                      "do not delete this file: put an older copy back. Without it a left-over .parquet.old file goes "
+                      "back over the newer file until the download is done; {} is right only when no such file is in the "
+                      "folder, and then every dataset is loaded again")
 
 
 def _save(out_dir, data) -> None:

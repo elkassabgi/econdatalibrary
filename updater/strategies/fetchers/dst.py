@@ -171,7 +171,8 @@ def _load_manifest() -> dict:
     # A DAMAGED manifest is not an absent one: read as absent, the cold start below took the catalogue's present dates
     # as done, and no table that had moved until then was asked again.
     d = load_state(config.source_dir(SOURCE), MANIFEST_NAME, SOURCE,
-                   'do NOT write {}: the cold start then takes the present dates as done; put an older copy back, or '
+                   'do not delete this file and do not write {}: the cold start then takes the present dates as done; '
+                   'put an older copy back, or '
                    'write {"tables": {"-": ""}}: then every table is asked again')
     d.setdefault("tables", {})
     return d

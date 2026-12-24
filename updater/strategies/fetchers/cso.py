@@ -483,8 +483,8 @@ def update(unit, since) -> Result:
     cur_path = _cursor_path()
     stored = load_state(out_dir, os.path.basename(cur_path), SOURCE)
     held = set(load_state(out_dir, os.path.basename(_held_path()), SOURCE,
-                          "do NOT write []: the matrices that CSO does not list are then never asked; make it again "
-                          "with tools/seed_cso_held.py", shape=list))
+                          "do not delete this file and do not write []: the matrices that CSO does not list are then "
+                          "never asked; make it again with tools/seed_cso_held.py --apply", shape=list))
 
     # 1) Full per-table release-date map (the vintage source).
     cur_upd, err = _collection_updates(COLL_EPOCH, timeout=300)

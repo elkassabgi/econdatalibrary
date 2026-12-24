@@ -587,7 +587,9 @@ def _load_state() -> dict:
     shipping first would have discarded the very history being preserved.
     """
     return load_state(config.DATA_ROOT, os.path.basename(_state_path()), SOURCE,
-                      "with {} a period that failed after a part of its tables was stored is not asked again")
+                      'do not delete this file and do not write {}: a period that failed after a part of its tables was '
+                      'stored is then not asked again; put an older copy back, or write each period that is in doubt as '
+                      '{"<product>": {"<period>": {"status": "partial"}}}: then it is asked again')
 
 
 def _save_state(state: dict) -> None:

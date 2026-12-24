@@ -1193,7 +1193,9 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
     # {table prefix: {dimension: {code: label}}} as of each table's last clean merge (review R1124).
     lpath = os.path.join(out_dir, LABELS_FILE)
     # Not read as {} when it cannot be read: no table then had labels to compare with, and the save wrote over the file.
-    label_maps = load_state(out_dir, LABELS_FILE, SOURCE, "with {} no moved label is seen in the next load of each table")
+    label_maps = load_state(out_dir, LABELS_FILE, SOURCE,
+                            "do not delete this file and do not write {}: the next load of each table then sees no moved "
+                            "label; put an older copy back")
     labels_before = json.dumps(label_maps, sort_keys=True)
     sess._hagstofa_labels = {}
     unchecked = []                   # tables that merged with no stored value to compare against

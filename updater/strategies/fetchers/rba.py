@@ -47,7 +47,9 @@ _TRANSIENT_HTTP = (429, 500, 502, 503, 504)
 
 
 def _load_sidecar(out_dir):
-    return load_state(out_dir, SIDECAR, SOURCE, "with {} the files that left the index page are not named any more")
+    return load_state(out_dir, SIDECAR, SOURCE,
+                      "do not delete this file and do not write {}: the files that left the index page are then not "
+                      "named any more; put an older copy back")
 
 
 def _save_sidecar(out_dir, data):

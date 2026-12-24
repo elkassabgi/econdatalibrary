@@ -271,7 +271,10 @@ def current_vintage(unit):
 
 
 def _load(out_dir) -> dict:
-    return load_state(out_dir, SIDECAR, SOURCE)
+    return load_state(out_dir, SIDECAR, SOURCE,
+                      'do not delete this file and do not write {}: the last rebuild then counts as confirmed, and CSVs '
+                      'that it still owes are lost; write {"build_id": "unknown"}: then all is built again and the CSVs '
+                      'are booked')
 
 
 def _older_than(iso, days) -> bool:
