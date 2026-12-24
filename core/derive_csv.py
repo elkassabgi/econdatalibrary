@@ -151,26 +151,29 @@ def _series_csv_to_file_sorted(series_id: str, out_path: str) -> int:
     plain_q = plain.replace("\\", "/").replace("'", "''")
     try:
         con = _ddb.connect()
-        # Deliberately small so many sorts can run at once without their limits summing
-        # past the machine, and so each spills to disk rather than pushing its in-memory
-        # sort as far as it can.
-        con.execute("SET memory_limit='3GB'")
-        con.execute("PRAGMA threads=2")
-        con.execute("SET preserve_insertion_order=false")
-        # Every connection MUST get its OWN spill directory. DuckDB names its external-sort
-        # spill file `duckdb_temp_storage_DEFAULT-<n>.tmp`, and that name is identical in
-        # every process, so pointing them all at one shared temp dir makes concurrent sorts
-        # fight over the same file: the loser raises "Access is denied" on Windows, and the
-        # same collision inside one multi-threaded process is a native crash with no
-        # traceback. That crash is what cost hours of wrong guesses at memory limits, the
-        # S3 client and the table itself - none of which were ever the cause.
-        con.execute("SET temp_directory='%s'" % _duck_spill_dir())
-        copied = con.execute(
-            f'COPY (SELECT {key_expr} AS series_id, obs_date, value '
-            f"FROM read_parquet({src}) WHERE {where} "
-            f"ORDER BY {order_expr}, obs_date) "
-            f"TO '{plain_q}' (FORMAT CSV, HEADER, DELIMITER ',')").fetchone()
-        con.close()
+        try:
+            # Deliberately small so many sorts can run at once without their limits summing
+            # past the machine, and so each spills to disk rather than pushing its in-memory
+            # sort as far as it can.
+            con.execute("SET memory_limit='3GB'")
+            con.execute("PRAGMA threads=2")
+            con.execute("SET preserve_insertion_order=false")
+            # Every connection MUST get its OWN spill directory. DuckDB names its external-sort
+            # spill file `duckdb_temp_storage_DEFAULT-<n>.tmp`, and that name is identical in
+            # every process, so pointing them all at one shared temp dir makes concurrent sorts
+            # fight over the same file: the loser raises "Access is denied" on Windows, and the
+            # same collision inside one multi-threaded process is a native crash with no
+            # traceback. That crash is what cost hours of wrong guesses at memory limits, the
+            # S3 client and the table itself - none of which were ever the cause.
+            con.execute("SET temp_directory='%s'" % _duck_spill_dir())
+            copied = con.execute(
+                f'COPY (SELECT {key_expr} AS series_id, obs_date, value '
+                f"FROM read_parquet({src}) WHERE {where} "
+                f"ORDER BY {order_expr}, obs_date) "
+                f"TO '{plain_q}' (FORMAT CSV, HEADER, DELIMITER ',')").fetchone()
+        finally:
+            con.interrupt()                  # close() waits for the threads of a stopped query
+            con.close()
         # ZERO ROWS IS A REFUSAL, MEASURED FROM THE COPY ITSELF. COPY ... HEADER writes the header
         # even when nothing matched, so the file is never empty and the old `getsize == 0` test
         # could not fire: a mis-named file (flow column naming another flow) or a mis-cased id on a
