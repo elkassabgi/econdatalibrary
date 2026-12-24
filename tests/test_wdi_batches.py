@@ -162,6 +162,31 @@ def test_the_budget_stops_between_batches_and_the_next_pass_asks_the_rest(wb, mo
     assert res.status == "ok" and len(wb.rows) == 23 * 9
 
 
+@pytest.mark.parametrize("last_part_is_empty", [False, True])
+def test_a_round_of_several_passes_leaves_no_seal(wb, monkeypatch, last_part_is_empty):
+    """Its first part was perhaps read before the newest release. A seal would hide that release until the next one."""
+    assert wb.run("whole").new_vintage != W.NO_STAMP, "a round in one pass may be sealed"
+    left = [0]
+
+    class Clock:
+        def __init__(self, minutes):
+            left[0] = 4                          # two batches of 10
+
+        def spent(self):
+            left[0] -= 1
+            return left[0] < 0
+
+        def elapsed_min(self):
+            return 1.0
+    monkeypatch.setattr(W, "Deadline", Clock)
+    res = wb.run()
+    assert res.status == "partial" and "3 deferred by budget" in res.error, res.error
+    if last_part_is_empty:
+        wb.quiet.update(wb.codes)
+    res = wb.run()
+    assert (res.status, res.new_vintage) == ("no_change" if last_part_is_empty else "ok", W.NO_STAMP)
+
+
 def test_the_budget_ends_between_two_pages_and_the_batch_is_not_asked(wb, monkeypatch):
     looks = [0]
 

@@ -29,6 +29,7 @@ PERIOD_DAYS = {"daily": 1, "weekly": 7, "monthly": 31, "quarterly": 92, "annual"
 MAX_COST_S = 600.0
 ASKS_PER_PASS = 3
 MAX_SUM_S = 1200.0
+NO_ANSWER_DAYS = 3.0        # a cheap question without an answer for this long is in the report; one bad day is not
 HISTORY_RUNS = 5
 HOLD_STATUSES = ("partial", "killed_external")
 
@@ -88,19 +89,37 @@ def choose(looks: list) -> set:
     return asks
 
 
-def keep(db, seen: list, looks: list, now) -> None:
+def keep(db, seen: list, looks: list, now, current: set, asked: set = frozenset()) -> None:
     """The answers for the report and the mail. seen: (source, unit) of every unit that was looked at; an old answer of
-    one of them goes away when the rule does not concern it any more."""
-    db.executemany("DELETE FROM ask_again_check WHERE source_id=? AND unit_id=?", seen)
-    db.executemany("INSERT INTO ask_again_check(source_id,unit_id,looked_utc,verdict,reason,why_not,next_utc) "
+    one of them goes away when the rule does not concern it any more. current: every unit that is not paused; the answers
+    of all others go away too. asked: units with a cheap question; their "no_answer" is note_question's and stays."""
+    looked = set(seen)
+    old = {(s, u): v for s, u, v in db.execute("SELECT source_id, unit_id, verdict FROM ask_again_check").fetchall()}
+    gone = [k for k, v in old.items() if k not in current or (k in looked and not (v == "no_answer" and k in asked))]
+    db.executemany("DELETE FROM ask_again_check WHERE source_id=? AND unit_id=?", gone)
+    db.executemany("INSERT OR REPLACE INTO ask_again_check(source_id,unit_id,looked_utc,verdict,reason,why_not,next_utc) "
                    "VALUES(?,?,?,?,?,?,?)",
                    [(s, u, now.isoformat(timespec="seconds"), a["verdict"], a["reason"], a["why_not"],
                      a["next"].isoformat(timespec="seconds")) for (s, u), a in looks])
     db.commit()
 
 
+def note_question(db, sid, uid, problem, now) -> None:
+    """What the cheap question of a unit gave: problem None = an answer (an old note goes away), else why there was none.
+    looked_utc stays the time of the first question without an answer."""
+    if problem is None:
+        db.execute("DELETE FROM ask_again_check WHERE source_id=? AND unit_id=? AND verdict='no_answer'", (sid, uid))
+    else:
+        old = db.execute("SELECT looked_utc FROM ask_again_check WHERE source_id=? AND unit_id=? AND verdict='no_answer'",
+                         (sid, uid)).fetchone()
+        db.execute("INSERT OR REPLACE INTO ask_again_check(source_id,unit_id,looked_utc,verdict,why_not) "
+                   "VALUES(?,?,?,'no_answer',?)", (sid, uid, old[0] if old else now.isoformat(timespec="seconds"), problem))
+    db.commit()
+
+
 def ask_again_lines(db, now) -> list:
-    """The held units, one line for each reason. A state file without the table RAISES (the caller says so)."""
+    """The held units, one line for each reason, and the units whose cheap question gets no answer. A state file without
+    the table RAISES (the caller says so)."""
     by = {}
     for sid, uid, why, nxt in db.execute("SELECT source_id, unit_id, why_not, next_utc FROM ask_again_check "
                                          "WHERE verdict='held' ORDER BY next_utc, source_id, unit_id").fetchall():
@@ -110,4 +129,11 @@ def ask_again_lines(db, now) -> list:
     if out:
         out.insert(0, f"  {sum(map(len, by.values()))} quiet unit(s) can be behind the publisher and are not asked again "
                       f"before their regular date:")
+    silent = [(sid if uid == "_all" else f"{sid}/{uid}", since, why) for sid, uid, since, why in db.execute(
+        "SELECT source_id, unit_id, looked_utc, why_not FROM ask_again_check WHERE verdict='no_answer' "
+        "ORDER BY looked_utc, source_id, unit_id").fetchall()
+        if (t := base._utc_instant(since)) is None or now - t >= timedelta(days=NO_ANSWER_DAYS)]
+    if silent:
+        out.append(f"  {len(silent)} unit(s) whose publisher is asked for a new release and gives no answer; a release shows "
+                   f"only at their regular date: " + ", ".join(f"{n} (since {str(s)[:10]}: {w})" for n, s, w in silent))
     return out

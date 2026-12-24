@@ -15,7 +15,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from updater import config, orchestrate, registry  # noqa: E402
+from updater import ask_again, config, orchestrate, registry  # noqa: E402
 from updater.state import StateStore  # noqa: E402
 from updater.strategies import (base, bulk_snapshot_if_changed as S5, extend_by_date as S2,  # noqa: E402
                                 overwrite_if_changed as S1)
@@ -156,6 +156,35 @@ def test_an_error_in_the_probe_never_ends_the_run(rig, capsys):
     assert "error RuntimeError" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("token,word", [(None, "gave no release token"), (RuntimeError("https://x.org/?key=1"), "error RuntimeError")])
+def test_a_question_without_an_answer_is_named_after_three_days_and_until_the_answer(rig, monkeypatch, token, word):
+    f, day = Fake(token), [0]
+    monkeypatch.setattr(orchestrate, "now_utc", lambda: (NOW + dt.timedelta(days=day[0])).isoformat())
+
+    def lines(d):
+        day[0] = d
+        rig.tick(f)
+        return "\n".join(ask_again.ask_again_lines(rig.store.db, NOW + dt.timedelta(days=d)))
+    rig.seed("rel:A")
+    assert lines(0) == lines(2) == ""
+    text = lines(3)
+    assert f"{SID} (since 2026-12-23: " in text and word in text and "key" not in text
+    assert f"{SID} (since 2026-12-23: " in lines(9)
+    f.token = "rel:A"
+    assert lines(10) == "", "it answered"
+    f.token = token
+    assert lines(20) == "" and "since 2027-01-12" in lines(23), "a new row of silence starts at zero"
+
+
+def test_a_dry_run_and_a_failed_note_change_nothing(rig, monkeypatch, capsys):
+    rig.seed("rel:A")
+    rig.tick(Fake(None), dry=True)
+    assert rig.store.db.execute("SELECT COUNT(*) FROM ask_again_check").fetchone()[0] == 0
+    monkeypatch.setattr(ask_again, "note_question", lambda *a: 1 / 0)
+    rig.tick(Fake(None))
+    assert "its note was not kept (ZeroDivisionError)" in capsys.readouterr().out
+
+
 def test_the_regular_annual_pass_downloads_although_the_token_is_equal(rig):
     """The backstop: a probe that misses a release must leave the unit where it was before the check existed."""
     f = Fake("rel:A")
@@ -241,6 +270,7 @@ def _quarters(**n):
     (200, _quarters(q20260930=4284, q20260630=4314, q20260331=4353), "REPDTE:20260930"),
     (200, _quarters(q20260630=4314, q20260930=4284), "REPDTE:20260930"),
     (200, _quarters(q20260930=300, q20260630=4314), None),            # the first banks of a quarter only
+    (200, _quarters(q20260930=3882, q20260630=4314), None), (200, _quarters(q20260930=3883, q20260630=4314), "REPDTE:20260930"),
     (200, _quarters(q20260930=4284), None), (200, {"errors": []}, None), (503, {}, None)])
 def test_the_question_of_fdic(monkeypatch, code, body, want):
     from updater.strategies.fetchers import fdic
