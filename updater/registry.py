@@ -15,7 +15,7 @@ import re
 
 import yaml
 
-from . import config
+from . import config, release_calendar
 from .calendars import BUSINESS_CALENDARS, daily_data_clock
 from .strategies.base import Unit
 
@@ -160,6 +160,9 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
                 problems.append(f"{sid}: business_calendar is read only for a daily data clock (data_cadence, "
                                 f"else cadence, daily), got cadence {e.get('cadence')!r} and data_cadence "
                                 f"{e.get('data_cadence')!r}")
+        if "release_calendar" in e:
+            # the publisher's own calendar as a second reason for "due" (updater/release_calendar.py)
+            problems += [f"{sid}: {x}" for x in release_calendar.problems(e["release_calendar"])]
         if "csv_merge_served" in e and not isinstance(e.get("csv_merge_served"), bool):
             # csv_merge_served: true merges each CSV upload with the served object (R1136). A typo
             # like "yes" must not silently switch it off - the derive reads `is True`.

@@ -287,6 +287,16 @@ sources:
   strategy_reason: BEA GetData currently hardcodes Year=ALL but the API accepts specific Year values, so a date filter (Year=prior..current)
     IS feasible; read each group parquet's max(obs_date) and re-pull only recent years, merging into the group file.
   cadence: monthly
+  # The names in BEA's public calendar for the data sets that the fetcher refreshes (updater/release_calendar.py): due when a
+  # release is out and not read yet. Without it a release was read up to 25 days late (2026-12-23: the November figures).
+  release_calendar:
+    publisher: bea
+    releases:
+      Gross Domestic Product: monthly
+      Personal Income and Outlays: monthly
+      U.S. International Transactions and Investment Position: quarterly
+      U.S. Trade in Services Detailed Tables: yearly
+      Services Supplied Through Affiliates: yearly
   refresh_cost: medium
   out_dir: bea
   review: true
