@@ -174,6 +174,18 @@ def test_a_failed_receipt_writes_nothing(env, monkeypatch):
     assert env.dump() == ROWS
 
 
+def test_the_way_back_reads_every_cell_of_a_long_receipt(capsys):
+    con = sqlite3.connect(":memory:", isolation_level=None)
+    con.executescript(SCHEMA)
+    con.executemany("INSERT INTO series VALUES (?,'a','t',NULL,?,'X','open')", [(f"a:{i}", "u" if i % 3 else None) for i in range(1100)])
+    receipt = [(f"a:{i}", "unit", None, "u") for i in range(1100)]
+    assert sorted(T.still_filled(con, receipt)) == sorted((f"a:{i}", "unit", "u", None) for i in range(1100) if i % 3)
+    assert "already as before: 367" in capsys.readouterr().out
+    con.execute("DELETE FROM series WHERE series_id='a:999'")
+    with pytest.raises(T.Refused, match="no row"):
+        T.still_filled(con, receipt)
+
+
 class D1:
     """A stand-in for D1: core.d1_remote.run_json on a file, with a count of the rows read by the plan of SQLite."""
 

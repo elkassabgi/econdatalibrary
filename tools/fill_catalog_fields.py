@@ -200,14 +200,18 @@ def change_in_batches(con, rows: list) -> None:
 def still_filled(con, receipt: list) -> list:
     """The cells of a receipt that hold its value now. One with a third value is refused: somebody changed it later."""
     out, back = [], 0
-    for sid, field, old, new in receipt:
-        now = con.execute(f"SELECT {field} FROM series WHERE series_id=?", (sid,)).fetchone()
-        if now == (new,):
-            out.append((sid, field, new, old))
-        elif now == (old,):
-            back += 1
-        else:
-            raise Refused(f"{sid}: {field} is {now}, not {new!r}: changed after the receipt")
+    for k in range(0, len(receipt), 500):        # 500 at a time: one lock for each SELECT, not one for each cell
+        part = receipt[k:k + 500]
+        got = {r[0]: r[1:] for r in con.execute(f"SELECT series_id, {', '.join(FIELDS)} FROM series WHERE series_id IN "
+                                                f"({','.join('?' * len(part))})", [r[0] for r in part])}
+        for sid, field, old, new in part:
+            now = got[sid][FIELDS.index(field)] if sid in got else "no row"
+            if now == new:
+                out.append((sid, field, new, old))
+            elif now == old:
+                back += 1
+            else:
+                raise Refused(f"{sid}: {field} is {now!r}, not {new!r}: changed after the receipt")
     print(f"cells to empty again: {len(out):,}; already as before: {back:,}")
     return out
 
