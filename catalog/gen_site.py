@@ -2936,7 +2936,7 @@ def render_dataset_page(rec):
     elif rec["reservable"]:
         callout = (
             '<div class="callout open"><b>Redistributable.</b> This source is served '
-            "as canonical Parquet under the license below, with attribution and "
+            "as CSV under the license below, with attribution and "
             "provenance preserved.</div>"
         )
     else:

@@ -124,3 +124,13 @@ def test_a_code_chip_in_a_dark_masthead_is_readable(G):
             and any("<code" in b for b in band.findall(_read("catalog", "site", f)))]
     assert {"api.html", "status.html"} <= set(dark)
     assert [f for f in dark if rule not in _read("catalog", "site", f)] == []
+
+
+def test_no_page_offers_a_parquet_file():
+    """A user gets CSV. How the library stores the data may be said."""
+    offer = re.compile(r"\b(served|available|downloads?|downloaded) (as|in) [^.<]{0,20}parquet", re.I)
+    assert offer.search("This source is served as canonical Parquet under") and not offer.search("de-duplicated, and stored as zstd Parquet. Served at")
+    texts = {f: visible(_read("catalog", "site", f)) for f in os.listdir(SITE) if f.endswith(".html")}
+    assert [f for f, t in texts.items() if offer.search(t)] == []
+    assert sum("This source is served as CSV under the license below" in t for t in texts.values()) > 300
+    assert "as canonical Parquet" not in _read("catalog", "gen_site.py")
