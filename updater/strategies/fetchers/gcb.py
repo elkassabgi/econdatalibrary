@@ -26,13 +26,16 @@ empty. Publish is ONLY via merge.merge_and_write; never write parquet directly.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import io
 import os
+import re
 
 import pyarrow as pa
 import requests
 
-from ... import config, merge, blob
+from ... import config, edition, merge, blob
+from ...errors import DefinitiveError, TransientError
 from ..base import Result
 from ._common import Tally, finalize
 from ._vintage import UA, http_vintage
@@ -180,6 +183,37 @@ def _component(tally, cursors, status, content, path, build_fn, min_ratio=0.97):
     return n
 
 
+def _flat_edition(tally, cursors, status, content, path, rule, url):
+    """As _component, for the flat file when the registry has whole_edition: also takes out what left (edition.py)."""
+    new = name = sha = None
+    if status == "ok":
+        new = _table(*_build_flat(content))
+        m = re.search(r"GCB(\d{4}v\d+)_MtCO2_flat\.csv", url or "")
+        name, sha = m and m[1], hashlib.sha256(content).hexdigest()
+    if status == "structural" or (new is not None and new.num_rows == 0):
+        tally.structural_unit()
+        new = None
+    elif status == "transient":
+        tally.transient_unit()
+    try:
+        whole = edition.publish(SOURCE, path, rule, new, edition=name, sha256=sha)  # also without a file: open records
+    except (TransientError, DefinitiveError) as e:         # the other three files are merged: their CSVs must be made
+        whole = edition.Outcome()
+        whole.stop = f"flat file: {e}"
+    if whole.stop:
+        tally.transient_unit(whole.stop)
+    elif whole.added:
+        tally.added_unit(whole.added)
+    elif whole.ids:
+        tally.revised_unit()
+    elif new is not None:
+        tally.empty_unit()
+    if new is not None and not whole.stop:                 # an edition that is not stored brings no date
+        _series_maxes(new, cursors)
+    cursors.update({k: max(cursors.get(k, dt.date.min), dt.date.fromisoformat(v)) for k, v in whole.ids.items()})
+    return whole
+
+
 def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
@@ -226,7 +260,11 @@ def update(unit, since) -> Result:
         content, st = _fetch(flat_url)
     else:
         content, st = None, flat_st
-    _component(tally, cursors, st, content, p_flat, _build_flat)
+    rule, whole = edition.rule_of(unit), None
+    if rule:
+        whole = _flat_edition(tally, cursors, st, content, p_flat, rule, flat_url)
+    else:
+        _component(tally, cursors, st, content, p_flat, _build_flat)
 
     after_total = (blob.row_count(p_budget) + blob.row_count(p_fossil)
                    + blob.row_count(p_luc) + blob.row_count(p_flat))
@@ -235,7 +273,11 @@ def update(unit, since) -> Result:
     cursors_iso = {k: v.isoformat() for k, v in cursors.items()}
     # finalize's empty_window_floor default (10) is irrelevant here — only 4 sub-units —
     # but the structural/transient guards are what matter for an honest status.
-    return finalize(tally, after_total, last_obs, source=SOURCE, series_cursors=cursors_iso)
+    res = finalize(tally, after_total, last_obs, source=SOURCE, series_cursors=cursors_iso)
+    if whole:
+        res.edition, res.withdrawn_numbers = whole.marks, whole.withdrawn or None
+        res.error = "; ".join([*whole.notes, res.error or ""])
+    return res
 
 
 def _build_flat(content):

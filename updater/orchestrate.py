@@ -5133,6 +5133,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             _begin_unit_turn_end(res)
             if not dry:
                 _settle_csv_batch(unit, res, store, _queued_before)
+            _csvs_made = False
             if _should_derive_csvs(status, getattr(res, "changed_keys", None)) and not dry and not _served_by_lane(unit.source_id):
                 # HARD FENCE around the WHOLE csv phase (2026-08-18): abs's
                 # post-merge phase ran 115 silent minutes past every soft budget
@@ -5264,6 +5265,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                     # permanently-partial source is how gates stop being read (R244).
                     err_note = "; ".join(x for x in (err_note, csv_err) if x)
                     csv_err = None
+                _csvs_made = not (_csv_fence_tripped or csv_failed or _still_deferred or csv_err)
                 if getattr(res, "cursor_cap_hit", False):
                     # WU-2b: the fetcher itself says its cursor evidence is TRUNCATED
                     # at the cap, so catalogued ids beyond it starve silently (fhfa: a
@@ -5318,6 +5320,12 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                         f"{UNHOMED_NOTE}: a changed id or key is not booked (the state write failed, or the csv "
                         f"phase stopped at the time fence or before the mapping), "
                         f"so the build is not confirmed and a later pass rebuilds"), err_note) if x)
+            if getattr(res, "edition", None) and not dry:       # a whole edition gets its mark when its CSVs are made
+                from . import edition                                  # noqa: PLC0415
+                _open = edition.finish(res.edition, _csvs_made)
+                if _open:
+                    status, ok = "partial" if ok else status, False
+                    err_note = "; ".join(x for x in (_open, err_note) if x)
             # last_obs_date must never regress (a run that wrote only some units can
             # report a lower max than what's already stored).
             old_last = (us or {}).get("last_obs_date")
