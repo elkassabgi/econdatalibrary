@@ -373,6 +373,7 @@ def test_the_old_document_in_the_store_is_reported_with_its_size(imf):
 def test_the_document_of_a_slice_goes_when_the_slice_ends(tmp_path, monkeypatch, end):
     monkeypatch.setattr(ing, "_slice_windows", lambda first=1950: [("2000", "2009"), ("2010", "2019")])
     xml = {"parsed": b'<r><Series A="1"><Obs TIME_PERIOD="2026-01" OBS_VALUE="1"/></Series></r>', "empty": b"<r></r>", "broken": b"<r><Se"}[end]
+    monkeypatch.setattr(ing, "pinned_key_dims", lambda *a: ["A"])
     base, seen = str(tmp_path / "x.stage"), []
 
     def get(url, p):
@@ -383,7 +384,7 @@ def test_the_document_of_a_slice_goes_when_the_slice_ends(tmp_path, monkeypatch,
         with pytest.raises(ing.ET.ParseError):
             ing._pull_sliced("EER", "IMF.STA", SRC, base, 0, resume_token="v1")
     else:
-        ing._pull_sliced("EER", "IMF.STA", SRC, base, 0, resume_token="v1")
+        assert ing._pull_sliced("EER", "IMF.STA", SRC, base, 0, resume_token="v1") == (2 if end == "parsed" else 0)
     assert seen == [[]] * (1 if end == "broken" else 2), "the document of the slice before is still there"
     assert not [n for n in os.listdir(tmp_path) if n.endswith(".tmp")]
 
@@ -712,6 +713,7 @@ def test_the_record_of_a_stage_is_written_locally_also_when_the_store_is_r2(tmp_
     from updater import blob
     xml = b"""<r><Series A="1" B="2"><Obs TIME_PERIOD="2026-01" OBS_VALUE="1"/></Series></r>"""
     monkeypatch.setattr(ing, "http_get_to_file", lambda url, p: open(p, "wb").write(xml))
+    monkeypatch.setattr(ing, "pinned_key_dims", lambda *a: ["A", "B"])
     sent = []
     monkeypatch.setattr(blob, "write_bytes_atomic", lambda p, d: sent.append(p))
     base = str(tmp_path / "x.stage")
