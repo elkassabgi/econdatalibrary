@@ -5113,7 +5113,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             _dead = unrecorded.read(unit.source_id, unit.unit_id)
             if _dead:
                 _book_dead_pass(unit, store, _dead)
-                unrecorded.drop(unit.source_id, unit.unit_id)            # only now: the debt is in the state
+                unrecorded.booked(unit.source_id, unit.unit_id)          # only now: the debt is in the state
             _queued_before = _batch_rows(unit, store)
             with _unit_deadline(unit.key, _unit_window_min()), _csv_field_size_limit(FETCH_CSV_FIELD_LIMIT):
                 begin_cursor_report()

@@ -1333,6 +1333,12 @@ def main() -> None:
         bad = [r for r in bad if r[0] in _live_ids]
 
     _damage = store_damage_lines(warn + bad)
+    try:
+        from updater.unrecorded import mail_lines                     # noqa: PLC0415
+        _unbooked, _unread = mail_lines(STATE)
+        _damage, _csvq = _damage + _unbooked, _unread + _csvq
+    except Exception as _ue:                                          # noqa: BLE001
+        _csvq = [f"  notes of passes that ended early: could not be read ({type(_ue).__name__})", ""] + _csvq
     healthy = run_status.lower() == "success" and not bad and state_err is None and not _damage
 
     feed = "https://econdl-api.elkassabgi.workers.dev/v1/last-updates"

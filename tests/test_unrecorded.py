@@ -194,7 +194,7 @@ def test_the_names_of_more_than_one_file(notes):
         "files": ["clean_full/src/T.parquet", "clean_full/src/U.parquet"], "all_named": True,
         "keys": {("clean_full/src/T.parquet", "a"), ("clean_full/src/T.parquet", "b"), ("clean_full/src/U.parquet", "c")}}
     assert unrecorded.read("src", "other") is None and unrecorded.read("sr", "c__all") is None
-    unrecorded.drop("src", "_all")
+    unrecorded.booked("src", "_all")
     assert unrecorded.read("src", "_all") is None
 
 
@@ -281,6 +281,9 @@ def test_on_r2_the_note_lives_on_r2(notes, monkeypatch):
 
         def delete(self, key):
             held.pop(key, None)
+
+        def etag(self, key):
+            return str(hash(held[key])) if key in held else None
     r2 = _R2()
     monkeypatch.setattr(blob, "_r2_routed", lambda: r2)
     unrecorded.begin("src", "_all")
@@ -289,7 +292,71 @@ def test_on_r2_the_note_lives_on_r2(notes, monkeypatch):
     assert not notes.exists() and list(held) == ["_aqueduct/unrecorded/src___all.jsonl"]
     unrecorded.end(recorded=False)
     assert len(unrecorded.read("src", "_all")["keys"]) == 2
+    # the next pass books it and stores more: the old lines stay until the state is saved, for this pass can be lost too
+    unrecorded.booked("src", "_all")
     unrecorded.begin("src", "_all")
-    unrecorded.before_write(P, None)
+    unrecorded.before_write(P, _changes(["c"]))
+    assert len(unrecorded.read("src", "_all")["keys"]) == 3
     unrecorded.end(recorded=True)
+    assert held, "the state of this run is not saved yet"
+    unrecorded.state_replaced()                          # it never was: a new run fetched the older state
+    unrecorded.state_saved(r2)
+    assert held
+    unrecorded.begin("src", "_all")
+    unrecorded.end(recorded=False)                       # nothing new: the old lines are booked
+    unrecorded.state_saved(r2)
     assert not held
+    unrecorded.state_saved(r2)
+
+
+def test_a_note_that_another_pass_wrote_again_is_not_removed(notes, monkeypatch):
+    held = {}
+
+    class _R2:
+        def put_atomic(self, key, data, **_k):
+            held[key] = data
+
+        get = staticmethod(held.get)
+        etag = staticmethod(lambda key: str(hash(held.get(key))))
+
+        def delete(self, key):
+            del held[key]
+    r2 = _R2()
+    monkeypatch.setattr(blob, "_r2_routed", lambda: r2)
+    unrecorded.begin("src", "_all")
+    unrecorded.before_write(P, _changes(["a"]))
+    unrecorded.end(recorded=True)
+    held["_aqueduct/unrecorded/src___all.jsonl"] += b"more\n"
+    unrecorded.state_saved(r2)
+    assert held
+
+
+def test_the_state_push_and_pull_call_it():
+    """state_saved after the conditional PUT, state_replaced after a new state.db is in place."""
+    with open(os.path.join(ROOT, "updater", "run.py"), encoding="utf-8") as f:
+        t = f.read()
+    assert t.index("os.replace(tmp, config.STATE_DB)") < t.index("unrecorded.state_replaced()") < t.index("def push_state(")
+    assert t.index("new_etag = r2.put_if(STATE_KEY") < t.index("unrecorded.state_saved(r2)")
+
+
+def test_the_mail_is_red_only_after_two_turns(notes, tmp_path):
+    import datetime as dt
+
+    from updater.state import StateStore
+    assert unrecorded.mail_lines("no such file") == ([], [])
+    for src in ("src", "paused"):
+        unrecorded.begin(src, "_all")
+        unrecorded.before_write(P, _changes(["a"]))
+        unrecorded.end(recorded=False)
+    old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).timestamp()
+    for f in notes.iterdir():
+        os.utime(f, (old, old))
+    state = StateStore(str(tmp_path / "state.db"))
+    state.log_run("src", "_all", "transient_fail")
+    state.log_run("src", "_all", "locked")               # no turn
+    red, wait = unrecorded.mail_lines(str(tmp_path / "state.db"))
+    assert red == [] and any("src/_all" in x and "1 turn(s)" in x for x in wait)
+    state.log_run("src", "_all", "transient_fail")
+    red, wait = unrecorded.mail_lines(str(tmp_path / "state.db"))
+    assert len(red) == 2 and "src/_all" in red[1]
+    assert any("paused/_all" in x for x in wait) and not any("paused" in x for x in red)

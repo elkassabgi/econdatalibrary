@@ -18,15 +18,22 @@ WHERE. Beside state.db: <STATE_DIR>/unrecorded/. When the store is on R2, on R2 
 runner is thrown away, and a pass on the workstation writes the same store. Never in a store folder: the copy tools list
 those.
 
+ON R2 A RECORD COUNTS ONLY WHEN state.db IS SAVED. The state goes to R2 at the end of the run, and that save can be refused
+(another writer won): then all records of the run are gone. So on R2 a note that is paid is only put on a list on this
+machine, and updater.run.push_state removes it after the state was saved (state_saved). A note that another pass has written
+again since then stays.
+
 NOT FOR a source that keeps a mark of its own (OWN_MARK, and every fetcher that opens an OwedMark or a CsvPending: those call
 own_mark()). A note of a source that is paused or retired is not read, because the source has no turn. It is no debt and
 colours nothing; when the source comes back, it is read then."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
+import sqlite3
 import threading
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from . import blob, config
 from .errors import TransientError
@@ -37,6 +44,10 @@ R2_PREFIX = "_aqueduct/unrecorded/"
 OWN_MARK = frozenset(("bea", "census", "fhfa", "imf_imts_direct", "insee_melodi", "oecd", "statcan", "usda", "wid"))
 _LOCK = threading.Lock()                     # a fetcher can merge from more than one thread
 _now: dict = {}                              # the unit in work: name, lines, names, files; {} = no note is kept
+
+
+def _paid_list() -> str:
+    return os.path.join(config.STATE_DIR, "unrecorded", "paid_on_r2.txt")
 
 
 def _name(source_id: str, unit_id: str) -> str:
@@ -74,11 +85,15 @@ def keeps_own_mark(source_id: str) -> bool:
 
 
 def begin(source_id: str, unit_id: str) -> None:
-    """Start of one unit's run, after an old note of it was read and removed."""
+    """Start of one unit's run, after an old note of it was booked (booked()). On R2 that note is still there, and this
+    pass writes its lines after the old ones."""
     with _LOCK:
         _now.clear()
         if not keeps_own_mark(source_id):
-            _now.update(name=_name(source_id, unit_id), lines=[], names=0, files=set())
+            name = _name(source_id, unit_id)
+            raw = _get(name) if blob._r2_routed() is not None else None
+            old = (raw or b"").decode("utf-8", "replace").split("\n")[:-1]
+            _now.update(name=name, lines=[x + "\n" for x in old], old=len(old), names=0, files=set())
 
 
 def own_mark() -> None:
@@ -123,11 +138,39 @@ def before_write(path: str, changes: "dict | None") -> None:
 
 def end(recorded: bool) -> None:
     """The unit's turn is over. recorded: its record is written and its CSV step was not lost, so nothing is owed. Else the
-    note stays for the next turn."""
+    note stays for the next turn, except an old one that got no new line: that one is booked."""
     with _LOCK:
-        if recorded and _now.get("lines"):
-            _remove(_now["name"])
+        lines = _now.get("lines")
+        if lines and (recorded or len(lines) == _now["old"]):
+            r2 = blob._r2_routed()
+            if r2 is None:
+                _remove(_now["name"])
+            else:
+                os.makedirs(os.path.dirname(_paid_list()), exist_ok=True)
+                with open(_paid_list(), "a", encoding="utf-8") as f:
+                    f.write(f"{_now['name']}\t{r2.etag(R2_PREFIX + _now['name'])}\n")
         _now.clear()
+
+
+def state_saved(r2) -> None:
+    """state.db is on R2: remove the notes that this run paid. A note that changed since then belongs to another pass."""
+    try:
+        with open(_paid_list(), encoding="utf-8") as f:
+            paid = dict(x.rstrip("\n").split("\t") for x in f if x.endswith("\n"))
+    except FileNotFoundError:
+        return
+    for name, etag in paid.items():
+        if r2.etag(R2_PREFIX + name) == etag:
+            r2.delete(R2_PREFIX + name)
+    os.remove(_paid_list())
+
+
+def state_replaced() -> None:
+    """state.db was fetched again: what an earlier run on this machine recorded and did not save is not in it."""
+    try:
+        os.remove(_paid_list())
+    except FileNotFoundError:
+        pass
 
 
 def read(source_id: str, unit_id: str) -> "dict | None":
@@ -154,5 +197,50 @@ def read(source_id: str, unit_id: str) -> "dict | None":
     return {"files": sorted(files), "keys": keys, "all_named": named}
 
 
-def drop(source_id: str, unit_id: str) -> None:
-    _remove(_name(source_id, unit_id))
+def booked(source_id: str, unit_id: str) -> None:
+    """The debt of an old note is in state.db. On R2 the note stays until that state is saved."""
+    if blob._r2_routed() is None:
+        _remove(_name(source_id, unit_id))
+
+
+def waiting() -> list:
+    """[(source, unit, last write as a UTC datetime)] of the notes that are there now."""
+    r2 = blob._r2_routed()
+    if r2 is not None:
+        found = [(k[len(R2_PREFIX):], t) for k, t in r2.list_modified(R2_PREFIX)]
+    else:
+        d = os.path.dirname(_path("x"))
+        found = [(n, dt.datetime.fromtimestamp(os.path.getmtime(os.path.join(d, n)), dt.timezone.utc))
+                 for n in (sorted(os.listdir(d)) if os.path.isdir(d) else [])]
+    return [(*map(unquote, n[:-len(".jsonl")].split("__", 1)), t) for n, t in found
+            if n.endswith(".jsonl") and "__" in n]
+
+
+TURNS = 2                                    # so many turns of its source, and a note is still there: something is wrong
+
+
+def mail_lines(state_path: str) -> tuple:
+    """(for the red box, for the list) of the daily mail. Red: the source had TURNS turns or more since the note was
+    written, and each of them should have read it. The others only wait for a turn, also those of a paused source."""
+    notes = waiting()
+    if not notes:
+        return [], []
+    con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True, timeout=30)  # plain-open: the updater's state.db, read-only
+    try:
+        turns = {(s, u): con.execute(
+            "SELECT COUNT(*) FROM runs WHERE source_id=? AND unit_id=? AND ts_utc>? "
+            "AND status NOT IN ('locked', 'window_stopped')", (s, u, t.strftime("%Y-%m-%dT%H:%M:%S"))).fetchone()[0]
+            for s, u, t in notes}
+    finally:
+        con.close()
+    red, wait = [], []
+    for s, u, t in notes:
+        text = f"{s}/{u}: since {t:%Y-%m-%d %H:%M}Z, {turns[(s, u)]} turn(s) of the source after that"
+        (red if turns[(s, u)] >= TURNS else wait).append(text)
+    if red:
+        red.insert(0, "A PASS STORED NEW VALUES AND ITS CSVs ARE NOT BOOKED. The next turn of the source should have done "
+                      "that. Read the source's run log.")
+    if wait:
+        wait = ["Passes that ended before their CSVs were made; the next turn of the source books them:",
+                *("  " + x for x in wait), ""]
+    return red, wait
