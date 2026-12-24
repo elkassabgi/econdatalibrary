@@ -70,7 +70,10 @@ sources:
   strategy: sdmx_delta
   strategy_reason: ADB gives each of its 15 top tables whole in one request (15 requests, about 40 seconds), so every pass
     reads all of them. Before 2026-12-24 only the newest year was asked, from an address that ADB has closed.
-  cadence: monthly
+  # HOLD until the day of the first whole pass, 2026-12-31 at the latest. That pass gives 41,373 series other values, and their
+  # units must go into the catalogue on the same day. So a person starts it (--source adb --force) with the units plan at hand,
+  # and then writes "cadence: monthly" here. With "annual" no normal pass takes adb before 2027-07.
+  cadence: annual
   data_cadence: annual
   refresh_cost: medium
   out_dir: adb
