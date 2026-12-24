@@ -44,3 +44,16 @@ entries:
       1,756 Canadian stations (20,942 series) that NCEI publishes under CAN ids are not in this catalogue,
       so they cannot be downloaded here.
     link: https://www.ncei.noaa.gov/pub/data/ghcn/daily/status.txt
+  - date: 2026-12-24
+    sources: [cbs_nl]
+    status: in_effect
+    change: >-
+      This is our own change, not one of the publisher. Statistics Netherlands gives months, quarters,
+      half-years and years of the same figure in one table, each with its own period code (see the link for
+      one table). Our older files put them all in one series.
+    effect: >-
+      When we have read a table again, each frequency has its own series_id: one keeps the old series_id, each
+      other one has a mark such as :period_type=JJ (years) or :period_type=KW (quarters). Tables change one by
+      one. Table ids and download addresses stay the same. If your code filters on series_id, add the marked
+      ones.
+    link: https://opendata.cbs.nl/ODataApi/odata/82242NED/Perioden

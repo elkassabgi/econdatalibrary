@@ -18,5 +18,10 @@
     "title": "Data warning: some zeros in the BEA regional tables are not real zeros.",
     "text": "In the BEA regional tables (for example earnings and GDP by industry), a value of 0 in our file can be a figure that BEA does not show: withheld to protect confidential information, marked \"(D)\". BEA also publishes true zeros, and our file does not tell them apart.",
     "action": "Check a 0 in BEA's own table before you use it, and do not add up series that contain a 0."
+  },
+  "cbs_nl": {
+    "title": "Data warning: some tables of this source hold months, quarters and years in one series.",
+    "text": "In such a table our file gives the figures of a month, a quarter, a half-year and a year the same name in the column series_id. So one series can have two values for one date, for example January and the first quarter. In at least one table (83817NED) both half-years stand on 1 July, and in another (84954NED) several weeks stand on one date. This stays so until we have read a table again from the publisher. In the new file each frequency has its own series_id: one frequency, mostly the finest one, keeps the old series_id, and each other one has a mark in it, for example :period_type=JJ for years, :period_type=KW for quarters and :period_type=HJ for half-years. The id and the download address of a table do not change.",
+    "action": "If your code selects rows by series_id, look for the marks: without them it finds no yearly or quarterly rows in a new file, and gets no error. In a file without marks, do not use a series that has more than one value for a date, and look at the time between the dates before you use a series as monthly or quarterly."
   }
 }
