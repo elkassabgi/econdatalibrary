@@ -104,7 +104,7 @@ def test_V7_on_r2_a_deleted_chunk_also_leaves_the_runner_mirror(tmp_path, monkey
     monkeypatch.setattr(config, "source_dir", lambda s: str(tmp_path / "data" / "clean_full" / s))
     monkeypatch.setattr(blob, "_r2_routed", lambda: FakeR2())
     deleted = []
-    monkeypatch.setattr(blob, "delete_store_object", lambda p: deleted.append(p))
+    monkeypatch.setattr(blob, "delete_store_object", lambda p, **_k: deleted.append(p))
     p = tmp_path / "data" / "clean_full" / "insee_melodi" / "_repull" / "DS_X" / "a20261016120000-abcdef" / "00000.chunk"
     p.parent.mkdir(parents=True)
     p.write_bytes(b"x")
