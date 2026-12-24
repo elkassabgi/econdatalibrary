@@ -2,15 +2,24 @@
 
 Change-feed: re-enumerate the SDMX dataflow catalogue
   https://sdmx.oecd.org/public/rest/dataflow/all/all/latest
-Each dataflow carries a VERSION (e.g. "1.4"); the per-flow version is the vintage.
-Re-pull only flows whose version moved (plus new flows, plus any flow whose last
+Each dataflow carries a VERSION (e.g. "1.4"), but that is the version of its STRUCTURE: new
+data does not move it. The time of the last DATA LOAD is `validFrom` of the flow's actual content
+constraint, and one request gives it for all flows:
+  https://sdmx.oecd.org/public/rest/contentconstraint/all/all/latest?detail=allstubs
+The vintage is the version and that time (2026-12-24; before, the version alone: 746 of 1,443
+flows had been loaded at OECD after our file was written, and all 26 public GDP growth
+series had other values than OECD, 3,141 of them before 2025).
+Re-pull only flows whose vintage moved (plus new flows, plus any flow whose last
 run was partial/failed/empty/absent — OECD's resume-skip would otherwise freeze a
 flow that failed its REF_AREA/COUNTERPART split forever).
 
-Per changed flow: incremental SDMX-CSV pull
+Per changed flow: the WHOLE flow, because OECD revises old years
   <root>/rest/data/<AGENCY>,<ID>,<VER>/all?dimensionAtObservation=AllDimensions
-       &startPeriod=<last_obs year>
-merged into clean_full/oecd/<AGENCY>__<ID>.parquet
+Only the newest year (&startPeriod=<last_obs year>) is asked when our file holds more than
+FULL_MAX_ROWS rows, or when the whole flow does not come. Such a flow is written into
+_old_years_due.json at once and stays there until it has come whole: in a later pass, or through
+the desktop lane, which says so in _lane_whole.json.
+Merged into clean_full/oecd/<AGENCY>__<ID>.parquet
 (series_key, obs_date, value, obs_status, time_raw).
 
 series_key is ALREADY STABLE: it is the dimension columns strictly between DATAFLOW
@@ -26,17 +35,29 @@ from __future__ import annotations
 import csv
 import datetime as _dt
 import io
+import json
+import os
 import xml.etree.ElementTree as ET
 
 import pyarrow as pa
 
 from ..base import Result
-from ...errors import DefinitiveError
+from ... import blob
+from ...errors import DefinitiveError, TransientError
 from . import _giant
 from ._giant import http_get
 
 DATAFLOW_URL = "https://sdmx.oecd.org/public/rest/dataflow/all/all/latest"
+LOAD_TIMES_URL = "https://sdmx.oecd.org/public/rest/contentconstraint/all/all/latest?detail=allstubs"
 DEFAULT_ROOT = "https://sdmx.oecd.org/public"
+# A flow that OECD last loaded before this day keeps its version alone as vintage, as its state row has it, so
+# it is not asked again. Our first full load was later (the oldest store files are of 2026-06-30).
+LOADED_BEFORE = "2026-04-01"
+# A flow with more stored rows is not asked in full: the body and the parsed rows are held in memory.
+FULL_MAX_ROWS = 10_000_000
+# A whole answer with fewer rows than this share of ours does not count as whole: it may be cut.
+WHOLE_SHARE = 0.80
+DUE_FILE, LANE_FILE = "_old_years_due.json", "_lane_whole.json"     # {flow: {"vintage", ...}} next to the data
 CSV_ACCEPT = "application/vnd.sdmx.data+csv; charset=utf-8"
 XML_ACCEPT = "application/vnd.sdmx.structure+xml;version=2.1"
 RATE = 4.0       # OECD_MIN_INTERVAL default; quota-friendly
@@ -64,6 +85,7 @@ def fetch_catalog() -> dict:
         root = ET.fromstring(raw)
     except ET.ParseError as e:
         raise DefinitiveError(f"oecd dataflow catalogue XML parse error: {e}")
+    loaded = _load_times()
     out = {}
     for df in root.iter("{%s}Dataflow" % NS["s"]):
         fid = df.get("id", "")
@@ -72,9 +94,87 @@ def fetch_catalog() -> dict:
         if not fid or not ag:
             continue
         stem = (ag + "__" + fid).replace("/", "_").replace(":", "_")
-        out[stem] = {"vintage": ver, "filename": stem + ".parquet",
+        at = loaded.get((ag, fid), "")
+        out[stem] = {"vintage": f"{ver} {at}" if at >= LOADED_BEFORE else ver, "filename": stem + ".parquet",
                      "agency": ag, "id": fid, "version": ver, "root": DEFAULT_ROOT}
+    print(f"[oecd] flows without a load time (only a new version is seen): {sum(' ' not in m['vintage'] and (m['agency'], m['id']) not in loaded for m in out.values()):,}", flush=True)
+    # The flows behind the public series first: the pass is capped, and on the desktop a stop can end it.
+    import core.derive_csv  # noqa: F401,PLC0415 - puts clients/python on sys.path
+    from econdl._resolve import _OECD_TEMPLATES                      # noqa: PLC0415
+    first = {v[0][:-len(".parquet")] for v in _OECD_TEMPLATES.values()}
+    return dict(sorted(out.items(), key=lambda kv: kv[0] not in first))
+
+
+def _load_times() -> dict:
+    """{(agency, flow id): time of OECD's last data load}. Without the list the pass ends as transient: with the
+    versions alone, every flow would look changed now and again in every later pass."""
+    raw = http_get(LOAD_TIMES_URL, XML_ACCEPT, 180, rate=RATE)
+    if raw is None:
+        raise TransientError("oecd: the list of load times (contentconstraint) was refused")
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as e:
+        raise TransientError(f"oecd: the list of load times is not XML: {e}")
+    out: dict = {}
+    for cc in root.iter("{%s}ContentConstraint" % NS["s"]):
+        cid, at = cc.get("id", ""), cc.get("validFrom", "")
+        if cc.get("type") == "Actual" and cid.startswith("CR_A_") and at:
+            k = (cc.get("agencyID", ""), cid[len("CR_A_"):])
+            out[k] = max(out.get(k, ""), at[:19])
+    if not out:
+        raise TransientError("oecd: the list of load times names no flow")
     return out
+
+
+def _read_json(source_dir, name) -> dict:
+    """{} when the file is not there. A file that cannot be read raises: an empty list must never replace it."""
+    raw = blob.read_bytes(os.path.join(source_dir, name))
+    return json.loads(raw.decode("utf-8")) if raw else {}
+
+
+def _mark_due(source_dir, flow_id, vintage, why) -> None:
+    """Written before the newest year is merged, so a kill cannot lose it."""
+    due = _read_json(source_dir, DUE_FILE)
+    first = (due.get(flow_id) or {}).get("since") or _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    due[flow_id] = {"vintage": vintage, "why": why, "since": first}
+    blob.write_bytes_atomic(os.path.join(source_dir, DUE_FILE), json.dumps(due, sort_keys=True).encode("utf-8"))
+
+
+def _take_lane(source_dir, catalog: dict) -> dict:
+    """A flow whose present load the lane has read in whole is done: its state row says so before the pass selects."""
+    try:
+        lane = _read_json(source_dir, LANE_FILE)
+    except Exception as e:                                           # noqa: BLE001 - its flows are then asked once more
+        print(f"[oecd] {LANE_FILE} not read ({type(e).__name__})", flush=True)
+        return catalog
+    if not lane:
+        return catalog
+    state = _giant.load_state(source_dir)
+    done = [f for f, w in lane.items() if f in catalog and catalog[f]["vintage"] == w.get("vintage")
+            and ((state.get(f) or {}).get("status") != "ok" or state[f].get("vintage") != w["vintage"])]
+    for f in done:
+        old = {k: v for k, v in (state.get(f) or {}).items() if k in ("last_obs_date", "obs_count", "csv_owed")}
+        state[f] = {**old, "status": "ok", "vintage": lane[f]["vintage"],
+                    **{k: lane[f][k] for k in ("last_obs_date", "obs_count") if lane[f].get(k)}}
+    if done:
+        _giant.save_state(source_dir, state)
+        print(f"[oecd] read in whole by the desktop lane, not asked again: {len(done)} {sorted(done)[:10]}", flush=True)
+    return catalog
+
+
+def _settle_due(source_dir, whole: dict) -> dict:
+    """Takes out the flows that came whole and were merged, here (whole: {flow: vintage}) or in the lane. Returns what is left."""
+    due = _read_json(source_dir, DUE_FILE)
+    if not due:
+        return due
+    state, lane = _giant.load_state(source_dir), _read_json(source_dir, LANE_FILE)
+    done = [f for f, d in due.items()
+            if (state.get(f) or {}).get("status") == "ok" and whole.get(f) == state[f].get("vintage")
+            or (lane.get(f) or {}).get("vintage") == d["vintage"]]
+    if done:
+        due = {f: d for f, d in due.items() if f not in done}
+        blob.write_bytes_atomic(os.path.join(source_dir, DUE_FILE), json.dumps(due, sort_keys=True).encode("utf-8"))
+    return due
 
 
 # TIME_PERIOD values that are PLACEHOLDERS, not periods. These come from OECD itself — we did
@@ -134,6 +234,17 @@ def _parse_csv(content: bytes):
         header = next(reader)
     except StopIteration:
         return None, None, None, None, None
+    # OECD HAS TWO FORMS OF THE SAME ANSWER (2026-12-24): a whole flow can come with labels, the header as
+    # "FREQ: Frequency of observation" and the cells as "Q: Quarterly", for the same request headers. Only the codes
+    # are read; without this the flow looked as if it had no TIME_PERIOD.
+    if any(": " in h for h in header):
+        header = [h.split(":", 1)[0].strip() for h in header]
+
+        def code(cell):
+            return cell.split(": ", 1)[0]
+    else:
+        def code(cell):
+            return cell
     try:
         ti = header.index("TIME_PERIOD")
         vi = header.index("OBS_VALUE")
@@ -152,14 +263,14 @@ def _parse_csv(content: bytes):
             v = float(raw_v)
         except ValueError:
             continue
-        praw = row[ti].strip()
+        praw = code(row[ti]).strip()
         d = _parse_period(praw)
         if d is None:
             continue
-        keys.append(".".join(row[i] for i in dim_idx))
+        keys.append(".".join(code(row[i]) for i in dim_idx))
         dates.append(d)
         vals.append(v)
-        statuses.append(row[si] if 0 <= si < len(row) else "")
+        statuses.append(code(row[si]) if 0 <= si < len(row) else "")
         raws.append(praw)
     return keys, dates, vals, statuses, raws
 
@@ -174,11 +285,45 @@ def _since_param(since: str | None) -> str:
     return f"&startPeriod={d.year:04d}"
 
 
+def _fetch(source_dir, tail_only: list, whole: dict):
+    """fetch_flow for run_giant: the whole flow, or its newest year (see the module text)."""
+    def fetch(flow_id, meta, since, session):
+        rows = blob.row_count(os.path.join(source_dir, meta["filename"])) if since else 0
+        if not since:
+            return fetch_flow(flow_id, meta, None, session)
+        if rows > FULL_MAX_ROWS:
+            tail_only.append(f"{flow_id} ({rows:,} rows)")
+            _mark_due(source_dir, flow_id, meta["vintage"], f"{rows:,} rows")
+            return fetch_flow(flow_id, meta, since, session)
+        try:
+            table, status = fetch_flow(flow_id, {**meta, "retries": 2}, None, session)
+            why = status
+        except TransientError as e:
+            status, why = "transient", str(e)[-60:]
+        if status == "ok" and table.num_rows < WHOLE_SHARE * rows:
+            tail_only.append(f"{flow_id} (the whole answer has {table.num_rows:,} rows, our file {rows:,})")
+            _mark_due(source_dir, flow_id, meta["vintage"], f"the whole answer has {table.num_rows:,} rows, our file {rows:,}")
+            return table, status
+        if status == "ok":
+            whole[flow_id] = meta["vintage"]
+        if status != "transient":
+            return table, status
+        table, status = fetch_flow(flow_id, {**meta, "retries": 2}, since, session)
+        if status in ("ok", "empty"):
+            # The newest year is merged. The vintage that run_giant stores is not the one of the catalogue, so a
+            # later pass selects the flow again and asks for the whole of it.
+            _mark_due(source_dir, flow_id, meta["vintage"], f"whole flow not received: {why}")
+            meta["vintage"] = f"{meta['vintage']} newest year only"
+            tail_only.append(f"{flow_id} (whole flow not received: {why})")
+        return table, status
+    return fetch
+
+
 def fetch_flow(flow_id, meta, since, session):
     url = (f"{meta['root']}/rest/data/"
            f"{meta['agency']},{meta['id']},{meta['version']}/all"
            f"?dimensionAtObservation=AllDimensions" + _since_param(since))
-    content = http_get(url, CSV_ACCEPT, TIMEOUT, rate=RATE, session=session)
+    content = http_get(url, CSV_ACCEPT, TIMEOUT, retries=meta.get("retries", 4), rate=RATE, session=session)
     if content is None:
         # Hard failure on /all. The full ingest falls back to REF_AREA/COUNTERPART
         # splitting for giant flows; here we mark transient so the flow is reselected
@@ -198,8 +343,8 @@ def fetch_flow(flow_id, meta, since, session):
         # Distinguishing here lets run_giant apply abs.py's predicate: never-had-rows =>
         # outside the series model; previously-had-rows => a genuine structural break.
         try:
-            header = next(csv.reader(io.StringIO(
-                content.decode("utf-8", errors="replace").split("\n", 1)[0])))
+            header = [h.split(": ", 1)[0].strip() for h in next(csv.reader(io.StringIO(
+                content.decode("utf-8", errors="replace").split("\n", 1)[0])))]
         except (StopIteration, csv.Error):
             header = []
         # HARDENED (review finding 1): the body must PROVE it is an SDMX-CSV export before
@@ -267,9 +412,24 @@ def update(unit, since) -> Result:
                           the new vintage, the CSV step never ran) is carried into each later pass's
                           changed set from its sidecar mark, until a pass hands it to the CSV step.
     oecd is NOT on any clocked list: no unit clock exists on Windows, and no per-flow bound is measured."""
+    tail_only, whole = [], {}
+    source_dir = (unit.out_paths or [""])[0]
+    try:
+        return _run(source_dir, unit, tail_only, whole)
+    finally:
+        print(f"[oecd] flows asked for their newest year only, old years not renewed: {len(tail_only):,} "
+              f"{tail_only[:30]}", flush=True)
+        try:
+            due = _settle_due(source_dir, whole)
+            print(f"[oecd] old years due, all passes together ({DUE_FILE}): {len(due):,} {sorted(due)[:30]}", flush=True)
+        except Exception as e:                                       # noqa: BLE001 - the marks stay; the next pass settles them
+            print(f"[oecd] {DUE_FILE} not settled ({type(e).__name__}: {str(e)[:120]})", flush=True)
+
+
+def _run(source_dir, unit, tail_only, whole) -> Result:
     return _giant.run_giant(
         unit, source="oecd",
-        fetch_catalog=fetch_catalog, fetch_flow=fetch_flow,
+        fetch_catalog=lambda: _take_lane(source_dir, fetch_catalog()), fetch_flow=_fetch(source_dir, tail_only, whole),
         csv_accept=CSV_ACCEPT, rate=RATE, timeout=TIMEOUT,
         report_changed_flows=True, bounded_merge=True,
         checkpoint_every=CHECKPOINT_EVERY, flow_log=True,
