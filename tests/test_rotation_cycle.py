@@ -535,7 +535,7 @@ def test_every_annual_source_with_a_cycle_ends_no_rest_in_ok():
             annual.add(e["source_id"])
         if any("young_days=0" in c for c in calls):
             zero.add(e["source_id"])
-    assert annual == zero == {"damodaran", "edgar_jrc", "unhcr"}, (annual, zero)
+    assert annual == zero == {"adb", "damodaran", "edgar_jrc", "unhcr"}, (annual, zero)
 
 
 def test_a_failure_that_no_unit_owns_does_not_end_the_rest(tmp_path):

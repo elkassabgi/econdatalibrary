@@ -186,6 +186,13 @@ def capped_urllib3_retry(cap_s: int, **kw):
     return cls(respect_retry_after_header=True, **kw)
 
 
+UNBOOKED_STOP = "the budget stopped this pass"
+_BUDGET_STOP = {"seen": False}
+"""Did a Deadline of this pass answer "spent"? Set by Deadline.spent(), cleared by a new Tally, read by finalize().
+Five fetchers printed that their budget had stopped them and then booked ok or no_change (worldbank_esg 2026-12-16:
+19 of 80 indicators left, booked no_change), so the rest waited a whole cadence."""
+
+
 class Deadline:
     """A wall-clock budget for ONE source, checked between sub-units.
 
@@ -252,7 +259,10 @@ class Deadline:
         self.t0 = time.monotonic()
 
     def spent(self) -> bool:
-        return (time.monotonic() - self.t0) >= self.budget
+        out = (time.monotonic() - self.t0) >= self.budget
+        if out:
+            _BUDGET_STOP["seen"] = True                      # finalize: such a pass never reads clean by silence
+        return out
 
     def elapsed_min(self) -> float:
         return (time.monotonic() - self.t0) / 60.0
@@ -300,6 +310,7 @@ class Tally:
     """Counts the outcome of each sub-unit (endpoint / dataset / series / day) a fetcher attempts."""
 
     def __init__(self):
+        _BUDGET_STOP["seen"] = False                         # a new pass
         self.attempted = 0
         self.added = 0          # total NEW rows merged in
         self.empty = 0          # sub-units that succeeded but had no new data
@@ -555,6 +566,13 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
                       error=(f"{tally.attempted} sub-unit(s) attempted, none failed; "
                              f"{tally.deferred} deferred by budget, not reached in this pass"
                              + _named(tally.deferred_ids) + unlisted + rest))
+    if _BUDGET_STOP["seen"]:
+        # The budget stopped this pass, and the fetcher booked nothing as left. That is a fault of the fetcher, so the
+        # sentence is not the deferral sentence: health lists it for attention, not as a normal rotation.
+        return Result(status="partial", obs=total_rows, last_obs_date=last_obs,
+                      new_vintage="date-tail", series_cursors=series_cursors, merged_rows=merged_rows,
+                      error=(f"{UNBOOKED_STOP} after {tally.attempted} sub-unit(s), and the fetcher did not "
+                             f"say what is left (call tally.deferred_unit)" + unlisted + rest))
     status = "ok" if (tally.added > 0 or tally.revised > 0) else "no_change"
     note = f"+{tally.added} new rows" if tally.added else "no new rows"
     if tally.revised:
