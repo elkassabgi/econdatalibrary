@@ -259,6 +259,14 @@ def update(unit, since) -> Result:
     changed: dict = {}
     dl = Deadline(minutes=BUDGET_MIN)
 
+    # First: after the list below the budget can be spent in every pass, and these would never get their turn.
+    for iid in sorted(pending.unmade.keys() - listed):
+        if dl.spent():
+            deferred += 1
+            tally.deferred_unit(iid)
+            continue
+        _owe_from_store(pending, iid, "", tally, "ILO's list does not have it any more")
+
     for ds in sorted(_resume_order(rows, load_rotation(out_dir)), key=lambda r: _rid(r) not in again):
         iid = ds.get("id")
         if not iid:
@@ -339,12 +347,6 @@ def update(unit, since) -> Result:
         pending.replaced(iid, version, changed[iid])         # ONLY after publishing
         pending.save()                                       # now, or a kill loses what this pass must report
 
-    for iid in sorted(pending.unmade.keys() - listed):
-        if dl.spent():
-            deferred += 1
-            tally.deferred_unit(iid)
-            continue
-        _owe_from_store(pending, iid, "", tally, "ILO's list does not have it any more")
     if pending.unmade:
         print(f"[ilostat] {len(pending.unmade)} indicator(s) still wait for a new file, and their CSVs are owed until "
               f"then: {', '.join(sorted(pending.unmade))}", flush=True)

@@ -914,6 +914,21 @@ def test_ilostat_a_debt_whose_file_is_not_here_is_named_until_it_is(ilo, monkeyp
     assert ilo.run()[::2] == ("no_change", []) and "unmade" not in ilo.file(_csv_pending.FILE)
 
 
+def test_ilostat_a_debt_that_left_the_list_gets_its_turn_when_every_pass_spends_its_budget(ilo, monkeypatch):
+    ilo.run()
+    ilo.published["A"] = "2"
+    ilo.dies()                                                           # A is owed
+    ilo.another_runner()
+    del ilo.published["A"]
+    monkeypatch.setattr(_csv_pending, "_bring_here", lambda p: "")
+    ilo.budget, made = 1, []
+    for v in ("3", "4", "5"):
+        ilo.published = {k: v for k in "BCDE"}                           # more work than a pass can do
+        made += ilo.run()[2]
+    assert "ilostat:A" in made and "unmade" not in ilo.file(_csv_pending.FILE)
+    assert len(made) > 1, "the others get their turn too"
+
+
 def test_ilostat_a_failed_download_does_not_lose_the_debt_of_a_later_empty_table(ilo, monkeypatch):
     ilo.dies()
     ilo.published["A"] = "2"

@@ -58,7 +58,11 @@ def _bring_here(path: str) -> str:
         if got is None:
             return "the store has no file of it"
         if got[1]:
-            os.replace(got[0], path)
+            try:
+                os.replace(got[0], path)
+            except BaseException:
+                blob._remove_quietly(got[0])
+                raise
     except Exception as e:                                               # noqa: BLE001
         return f"the stored file could not be read ({type(e).__name__})"
     return not_the_stored_file(path)

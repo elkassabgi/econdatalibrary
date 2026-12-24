@@ -200,6 +200,24 @@ def test_the_stored_file_is_brought_here(env, monkeypatch, stored, why):
         assert f.read() == (stored if why == "" else b"old")
 
 
+def test_a_stored_file_that_cannot_be_put_in_place_leaves_no_copy(env, monkeypatch):
+    env.put("a", b"old")
+    src = env.path("a") + ".src"
+
+    def local_copy(path):
+        with open(src, "wb") as f:
+            f.write(b"new")
+        return src, True
+
+    def refuse(a, b):
+        raise PermissionError("planted")
+    monkeypatch.setattr(P.blob, "local_copy", local_copy)
+    monkeypatch.setattr(P, "not_the_stored_file", lambda path: "different")
+    monkeypatch.setattr(P.os, "replace", refuse)
+    assert "PermissionError" in P._bring_here(env.path("a"))
+    assert not os.path.exists(src), "the copy is removed"
+
+
 @pytest.mark.parametrize("body", ["{not json", "[]", "{}", '{"receipt": null, "datasets": {"a": "2"}}'])
 def test_a_damaged_file_raises(env, body):
     with open(os.path.join(env.dir, P.FILE), "w", encoding="utf-8") as f:
