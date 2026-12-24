@@ -304,6 +304,11 @@ def test_the_base_years_stand_beside_the_unit(world):
     assert json.load(open(world.dir / "_unit_changes.json"))["NGDP_XDC:PHI"][:2] == ["USD 6 2010; 2015", "USD 6 2021"]     # what is public stays named
 
 
+def test_a_table_without_base_years_is_still_read():
+    head, line = "INDICATOR,ECONOMY_CODE,TIME_PERIOD,OBS_VALUE,UNIT,UNIT_MULT\n", "NGDP_XDC,PHI,2003,5,USD,6\n"
+    assert adb._parse(head + line) == ({GDP: {dt.date(2003, 12, 31): 5.0}}, {GDP: "USD 6"})
+
+
 def test_a_short_answer_is_not_used(world):
     world.put("EO_NA", {GDP: {y: 1.0 for y in range(2000, 2011)}})
     world.t["NA"] = {GDP: {y: 1.0 for y in range(2000, 2011)}}

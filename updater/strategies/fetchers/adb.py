@@ -65,7 +65,7 @@ BAN_COOLDOWN = 90     # seconds to wait after a 403 "temporarily banned" (a rate
 SHORT = 0.8           # an answer with less than this share of the values of the largest one until now is not used
 SIZES, WAITING, CHANGED = "_tables.json", "_new_base.json", "_changed.json"
 UNITS, UNIT_CHANGES = "_units.json", "_unit_changes.json"
-COLUMNS = {"INDICATOR", "ECONOMY_CODE", "TIME_PERIOD", "OBS_VALUE", "UNIT", "UNIT_MULT", "BASE_YEAR"}
+COLUMNS = {"INDICATOR", "ECONOMY_CODE", "TIME_PERIOD", "OBS_VALUE", "UNIT", "UNIT_MULT"}
 
 ECONOMIES = {"NAU": "NRO"}      # ADB's code of Nauru (its name in the list is now Naoero)
 # our indicator code: the codes that ADB uses now. The second one is for economies whose accounts follow the older manual.
@@ -143,7 +143,7 @@ def _parse(text: str) -> tuple[dict, dict] | None:
         digits[k, d] = len(raw)
         out.setdefault(k, {})[d] = v
         unit[k] = f'{row["UNIT"] or "-"} {row["UNIT_MULT"] or 0}'      # "USD 6" = millions of US dollars
-        if row["BASE_YEAR"]:
+        if row.get("BASE_YEAR"):                         # only for the list of units: a table without this column is still read
             base.setdefault(k, set()).add(row["BASE_YEAR"].strip())      # one series can have more than one
     return out, {k: " ".join((u, *(["; ".join(sorted(base[k]))] if k in base else []))) for k, u in unit.items()}
 
