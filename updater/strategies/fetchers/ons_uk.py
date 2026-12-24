@@ -17,10 +17,8 @@ A NEW VERSION WITHOUT A NEW ROW IS A CHANGE (2026-12-23). ONS publishes versions
 unit: the pass said "no new rows", made no CSV, and the version was noted as done. Now every replaced file counts, as
 added or as revised.
 
-A VERSION IS DONE ONLY AFTER ITS CSV STEP. A replaced dataset goes into PENDING, not into the vintage sidecar. It is
-not downloaded again, but every pass reports it to the CSV step until state.db shows that the orchestrator finished
-that step (Result.build_receipt, as fhfa does it); only then its version moves to the sidecar. A pass that dies before
-PENDING is written downloads the dataset again, and counts it again.
+A VERSION IS DONE ONLY AFTER ITS CSV STEP (_csv_pending.py). A pass that dies before a replaced dataset is in the
+pending file downloads it again, and counts it again.
 
 Store I/O via blob (R36); the vintage sidecar lives on the store, not the runner. Downloads run
 across a small thread pool (R40) since a first run touches hundreds of datasets.
@@ -77,9 +75,7 @@ import gc
 import hashlib
 import json
 import os
-import sqlite3
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pyarrow as pa
@@ -87,17 +83,14 @@ import pyarrow as pa
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import NO_STAMP, Result
-from ._common import Tally, finalize
+from ._common import Tally
 from ._common import cancellable_pool
+from ._csv_pending import CsvPending, csvs_wait
 from jobs import ingest_ons_uk as ig   # reuse catalog walk + THE key builder
 
 SOURCE = "ons_uk"
 DEDUP = ("series_key", "obs_date")
 SIDECAR = "_bulk_vintages.json"     # {dataset_id: "versionid|last_updated"}
-PENDING = "_csv_pending.json"       # {"receipt": id | null, "datasets": {dataset_id: [version, newest obs date]}}
-# orchestrate's own words for a CSV step that did not do its work: it records the receipt all the same
-# (tests/test_ons_uk_revisions.py pins them to that file).
-LOST_NOTES = ("csv phase exceeded its", "csv_derive crashed")
 ROTATION = "_rotation.json"         # {"after": "<last dataset id this run reached>"} — R190
 # ONS's beta API rate-limits HARD: a first attempt at 5 workers x 60 datasets drew 41 HTTP 429s
 # in 4 minutes (run 30133384687). R40 says parallelize many-request fetchers, but never past what
@@ -144,11 +137,8 @@ def _catalog(raise_transient: bool):
 
 def current_vintage(unit) -> str | None:
     """Cheap probe: hash over every catalog dataset's (id, version|last_updated)."""
-    try:
-        if not _csv_step_done(_load_pending(config.source_dir(SOURCE))):
-            return None                             # replaced files still wait for their CSVs: do not skip this unit
-    except TransientError:
-        return None                                 # update() raises it, and the unit then says why
+    if csvs_wait(config.source_dir(SOURCE), SOURCE):
+        return None                                 # replaced files still wait for their CSVs: do not skip this unit
     items = _catalog(raise_transient=False)
     if not items:
         return None
@@ -171,45 +161,6 @@ def _load_sidecar(out_dir) -> dict:
 def _save_sidecar(out_dir, data) -> None:
     blob.write_bytes_atomic(os.path.join(out_dir, SIDECAR),
                             json.dumps(data, indent=2, sort_keys=True).encode("utf-8"))
-
-
-def _load_pending(out_dir) -> dict:
-    """{"receipt", "datasets"} of PENDING; nothing pending when the file is absent. A file that cannot be read or is
-    not of this form raises: reading it as "nothing pending" would drop CSVs that are owed."""
-    try:
-        raw = blob.read_bytes(os.path.join(out_dir, PENDING))
-        if raw is None:
-            return {"receipt": None, "datasets": {}}
-        p = json.loads(raw.decode("utf-8"))
-        return {"receipt": p["receipt"], "datasets": {k: (v, d) for k, (v, d) in p["datasets"].items()}}
-    except Exception as e:                                   # noqa: BLE001
-        raise TransientError(f"ons_uk: {PENDING} is not readable ({e!r}); existing data kept. If its content is "
-                             f"damaged, delete it together with {SIDECAR}: every dataset is then pulled again") from e
-
-
-def _save_pending(out_dir, pending: dict, receipt=None) -> None:
-    blob.write_bytes_atomic(os.path.join(out_dir, PENDING), json.dumps(
-        {"receipt": receipt, "datasets": pending}, indent=2, sort_keys=True).encode("utf-8"))
-
-
-def _csv_step_done(p: dict) -> bool:
-    """True when nothing is pending, or when state.db holds the receipt of the pass that reported all of it and that
-    pass did not lose its CSV step. (A single CSV that failed is in csv_retry_queue, so it counts as done.) No state.db,
-    or one that cannot be read, is "not done": the datasets are only reported once more."""
-    if not p["datasets"]:
-        return True
-    if not p["receipt"] or not os.path.exists(config.STATE_DB):
-        return False
-    try:
-        con = sqlite3.connect(f"file:{config.STATE_DB}?mode=ro", uri=True, timeout=5)
-        try:
-            got = con.execute("SELECT b.receipt, u.last_error FROM build_receipt b JOIN unit_state u USING(source_id, "
-                              "unit_id) WHERE source_id=? AND unit_id='_all'", (SOURCE,)).fetchone()
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return False
-    return bool(got) and got[0] == p["receipt"] and not any(n in (got[1] or "") for n in LOST_NOTES)
 
 
 def _load_rotation(out_dir) -> dict:
@@ -292,18 +243,10 @@ def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
 
-    # Settled BEFORE anything that can raise: a failed pass overwrites last_error, which _csv_step_done reads.
     sidecar = _load_sidecar(out_dir)
-    was = _load_pending(out_dir)
-    pending = was["datasets"]
-    if pending and _csv_step_done(was):
-        sidecar.update({ds: v for ds, (v, _d) in pending.items()})
-        _save_sidecar(out_dir, sidecar)                      # first: a kill between the two only repeats this
-        pending = {}
-        _save_pending(out_dir, pending)
-    elif was["receipt"]:
-        _save_pending(out_dir, pending)                      # that receipt must not count at a later pass
-    owed = sorted(pending)                                   # replaced by an earlier pass, CSV step not finished
+    pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save_sidecar(out_dir, sidecar),
+                         lambda ds: os.path.join(out_dir, f"{ds}.parquet"))
+    pending.begin()
 
     items = _catalog(raise_transient=True)
 
@@ -347,7 +290,7 @@ def update(unit, since) -> Result:
             continue
         path = os.path.join(out_dir, f"{ds_id}.parquet")
         cur_v = _vintage(it)
-        if cur_v in (sidecar.get(ds_id), pending.get(ds_id, (None,))[0]) and blob.exists(path):
+        if pending.held(ds_id) == cur_v and blob.exists(path):
             continue
         href = ((it.get('links') or {}).get('latest_version') or {}).get('href')
         todo.append((ds_id, cur_v, href))
@@ -477,7 +420,7 @@ def update(unit, since) -> Result:
                         cursors[ds_id] = iso
                 if md and (maxd is None or str(md) > str(maxd)):
                     maxd = md
-                pending[ds_id] = (cur_v, str(md) if md else None)    # ONLY after a clean publish
+                pending.replaced(ds_id, cur_v, str(md) if md else None)    # ONLY after a clean publish
                 # Drop this dataset's payload before starting the next one. Without the
                 # explicit del, keys/dates/vals stay bound to the loop variables for the
                 # whole wave while the next dataset is already being parsed.
@@ -493,7 +436,7 @@ def update(unit, since) -> Result:
         # vintage sidecar and the rotation cursor are state that MUST survive an interrupted
         # run: without this, a capped run re-downloads the same datasets next tick and the
         # rotation never moves, which is the starvation this rotation exists to fix.
-        _save_pending(out_dir, pending)
+        pending.save()
         _save_rotation(out_dir, wave[-1][0])
         print(f"[ons_uk] wave {wave_start // WAVE_SIZE + 1} done "
               f"({min(wave_start + WAVE_SIZE, len(batch))}/{len(batch)} datasets), "
@@ -504,23 +447,18 @@ def update(unit, since) -> Result:
     # is already the durable record, and a trailing save that recomputed it from
     # loop-local state is exactly how R311 undid its own fix 200 lines later.
 
-    # The receipt speaks for every pending dataset, so every one is reported: also those of an earlier pass.
-    for ds_id in sorted(pending):
-        if ds_id not in cursors:
-            cursors[ds_id] = pending[ds_id][1]
-            if ds_id in owed:
-                tally.revised_unit(ds_id)
-    receipt = f"ons_uk-csv:{uuid.uuid4().hex}" if pending else None
-    if receipt:
-        _save_pending(out_dir, pending, receipt)
+    # The receipt speaks for every pending dataset, so every one is reported: also those of an earlier pass, and one
+    # without any date.
+    for ds_id, (_v, newest) in pending.parts.items():
+        cursors.setdefault(ds_id, newest)
+    for ds_id in sorted(pending.owed):
+        tally.revised_unit(ds_id)
 
     if published == 0:
         published = sum(blob.row_count(os.path.join(out_dir, f))
                         for f in blob.list_parquets(out_dir))
 
-    res = finalize(tally, published, maxd or (since or None), source=SOURCE,
-                   series_cursors=cursors)
-    res.build_receipt = receipt
+    res = pending.result(tally, published, maxd or (since or None), series_cursors=cursors)
     if capped:
         # More datasets still owe work — do NOT let the strategy stamp a "fully current"
         # unit vintage, or the remaining backlog would be skipped next tick. NO_STAMP, not None:

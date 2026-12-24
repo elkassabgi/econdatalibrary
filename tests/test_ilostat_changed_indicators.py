@@ -23,6 +23,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 
 from updater import derive, orchestrate, registry  # noqa: E402
+from updater.errors import DefinitiveError  # noqa: E402
 from updater.state import StateStore  # noqa: E402
 from updater.strategies.base import Result  # noqa: E402
 from updater.strategies.fetchers import ilostat as I  # noqa: E402
@@ -51,6 +52,12 @@ def test_the_changed_set_is_the_published_indicators(tmp_path, monkeypatch):
     res = I.update(None, None)
     assert res.changed_keys == {"EMP_A": "2025-12-31", "UNE_Q": "2025-12-31"}, res.changed_keys
     assert res.series_cursors, "freshness cursors stay for health"
+    monkeypatch.setattr(I.config, "STATE_DB", str(tmp_path / "state.db"))
+    con = sqlite3.connect(I.config.STATE_DB)                         # the CSV step of that pass is recorded
+    con.execute("CREATE TABLE build_receipt(source_id TEXT, unit_id TEXT, receipt TEXT)")
+    con.execute("INSERT INTO build_receipt VALUES('ilostat', '_all', ?)", (res.build_receipt,))
+    con.commit()
+    con.close()
     res = I.update(None, None)                                      # nothing moved upstream
     assert res.changed_keys == {}, res.changed_keys
 
@@ -67,7 +74,7 @@ def test_a_structural_indicator_does_not_lose_the_published_ones(tmp_path, monke
 
 def test_negative_control_nothing_published_still_raises(tmp_path, monkeypatch):
     _wire(monkeypatch, tmp_path, [("BAD_A", "u1", 5)], broken={"BAD_A"})
-    with pytest.raises(I.DefinitiveError):
+    with pytest.raises(DefinitiveError):
         I.update(None, None)
 
 
