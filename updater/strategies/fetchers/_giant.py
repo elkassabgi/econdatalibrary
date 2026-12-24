@@ -345,7 +345,7 @@ def select_flows(catalog: dict, state: dict, *, max_flows=DEFAULT_MAX_FLOWS_PER_
 # A flow whose LAST attempt ended in one of these finished it: its vintage was recorded. Any other
 # status (transient_fail, definitive_fail, partial) means the last attempt failed.
 _LAST_ATTEMPT_DONE = {"ok", "empty", "no_time_dimension"}
-ASK_AGAIN = "ask_again"     # the row's old failure is forgotten (forget_unexplained): the flow counts as a changed one
+ASK_AGAIN = "ask_again"     # no failure on the row, but not finished: queued in a pass that ended, or forget_unexplained. Counts as changed
 
 
 class Queued(TransientError):
@@ -544,6 +544,10 @@ def _settle_attempt(state: dict, fid: str, tally) -> tuple:
         for k in _FAILURE_KEYS + _TOO_BIG_KEYS:
             st.pop(k, None)
         kind = "-"
+    elif status == ASK_AGAIN:
+        for k in _FAILURE_KEYS:
+            st.pop(k, None)
+        kind = "queued"
     elif status == "too_big":
         kind = st["fail_kind"] = "too_big"
     elif status == "definitive_fail":
@@ -941,12 +945,15 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                 if isinstance(e, Queued):
                     n = queued.get(fid, (0, 0))[0] + 1
                     queued[fid] = (n, _clock())
-                    flow_st.update(status="transient_fail", fail_kind="queued", error=str(e)[:200])
-                    state[fid] = flow_st
                     if n <= len(QUEUED_WAITS):
-                        queue.append(fid)               # not a failure yet: nothing is counted
+                        # Not a failure yet, nothing is counted. A pass that ends before the second ask leaves
+                        # ASK_AGAIN: the next pass takes the flow as a changed one, not through the retry slice.
+                        flow_st["status"] = ASK_AGAIN
+                        queue.append(fid)
                     else:
+                        flow_st.update(status="transient_fail", fail_kind="queued", error=str(e)[:200])
                         tally.transient_unit(f"{fid}: {str(e)[-60:]}")
+                    state[fid] = flow_st
                     _pause()
                     continue
                 # NAME THE FLOW. _giant drives the biggest sources (oecd et al) over `selected`

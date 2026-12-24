@@ -454,7 +454,9 @@ def fetch_flow(flow_id, meta, since, session):
     tail = _since_param(since)
     values = meta.get("values") or 0
     asked = _TICKETS.get(flow_id, 0)        # its whole dataset is queued since an earlier ask of this pass: the budget has it already
-    if tail and (0 < asked < QUEUED_WHOLE or not asked and 0 < values <= min(WHOLE_MAX_VALUES, _WHOLE["left"]) and time.monotonic() < _WHOLE["until"]):
+    now, until = time.monotonic(), _WHOLE["until"]
+    first = not asked and now < until and 0 < values <= min(WHOLE_MAX_VALUES, _WHOLE["left"])
+    if tail and (first or 0 < asked < QUEUED_WHOLE and now < until + 60 * WHOLE_MINUTES):      # a second ask until minute 30
         if not asked:
             _WHOLE["left"] -= values
         content = None

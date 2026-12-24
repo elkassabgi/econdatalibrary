@@ -70,7 +70,7 @@ def eu(tmp_path, monkeypatch):
         _giant.save_state(str(tmp_path), {f: (rows or {}).get(f, old) for f in answers})
         res = eurostat._run(Unit())
         return res, _giant.load_state(str(tmp_path))
-    run.clock, run.unit = clock, Unit
+    run.clock, run.unit, run.dir = clock, Unit, tmp_path
     run.values = lambda f: [r["value"] for r in pq.read_table(tmp_path / f"{f.upper()}.parquet").to_pylist()]
     return run
 
@@ -132,3 +132,35 @@ def test_a_forgotten_failure_that_fails_again_counts_as_the_first(eu):
     bad = {"status": "definitive_fail", "vintage": "20.12.2026", "fail_kind": "structural", "fails": 4, "failed_at": "2099-01-01T00:00:00+00:00"}
     _res, state = eu(rows={"aa": bad}, aa=[FAULT], bb=[CSV])
     assert state["aa"]["fails"] == 1 and state["aa"]["status"] == "definitive_fail" and state["aa"]["error"]
+
+
+def test_a_pass_that_ends_before_the_second_ask_leaves_no_failure(eu, monkeypatch):
+    """The hard limit comes after the first round of 30 tickets: the next pass asks all 30, not 20 of them."""
+    class UnitTimeout(Exception):
+        pass
+    real, calls = eu.clock.sleep, []
+
+    def sleep(s):
+        calls.append(s)
+        if len(calls) > 30:                                            # 30 flows with one pause each, then the second round
+            raise UnitTimeout("hard limit")
+        real(s)
+    names = [f"t{i:02d}" for i in range(30)]
+    monkeypatch.setattr(_giant.time, "sleep", sleep)
+    monkeypatch.setattr(_giant, "_is_unit_timeout", lambda e: isinstance(e, UnitTimeout))
+    with pytest.raises(UnitTimeout):
+        eu(**{f: [TICKET, CSV] for f in names})
+    state = _giant.load_state(str(eu.dir))
+    assert {state[f]["status"] for f in names} == {_giant.ASK_AGAIN}
+    assert not any(set(state[f]) & set(_giant._FAILURE_KEYS) for f in names)
+    monkeypatch.setattr(_giant.time, "sleep", real)
+    eu.asked.clear()
+    assert eurostat._run(eu.unit()).status == "ok"
+    assert sorted(f for f, _w, _t in eu.asked) == names
+
+
+def test_after_minute_30_a_queued_whole_dataset_is_not_asked_whole_again(eu, monkeypatch):
+    clock = iter([0.0, 10.0] + [60.0 * 31] * 10)
+    monkeypatch.setattr(eurostat.time, "monotonic", lambda: next(clock))
+    eu(size=2, aa=[TICKET, CSV])
+    assert [w for _f, w, _t in eu.asked] == ["whole", "tail"]
