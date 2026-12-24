@@ -9,6 +9,7 @@
 // of q is a word of the title or the geography, case and accents ignored), then part-words, in the title,
 // the geography or the id.
 // ---------------------------------------------------------------------------
+import { matchesRow, parsePlain, type MatchRow } from "./searchQuery.ts";
 
 /** Largest source matched in the worker. 238 of 321 served sources hold at most this many series
  *  (catalog/served_facts.json, 2026-11-18). */
@@ -28,10 +29,11 @@ export const SCOPED_INDEX_CAP = 20_000;
 /** THE UPPER LIMIT OF ONE SEARCH, whatever its form: the rows that all of its searching statements may read together,
  *  as D1 counts them (meta.rows_read). Every statement of catalog.ts's search paths asks `Budget.take` for its own
  *  worst case BEFORE it runs, and does not run when that is refused; the answer then says that it is incomplete. The rows
- *  of the page itself (3 for each of up to 500 series) come on top. */
+ *  of the page itself and of the end dates the ranking looks up (3 for each of up to 500 series, each) come on top. */
 export const SEARCH_ROW_BUDGET = 500_000;
-/** Rows that D1 counts for one match walked: the index entry, its content row, and the series' key and row. */
-export const ROWS_PER_MATCH = 4;
+/** Rows that D1 counts for one match walked, measured on a full-size catalogue: 5 (index entry, its content row, the two reads of
+ *  the list, the series' row). */
+export const ROWS_PER_MATCH = 5;
 export class Budget {
   private left = SEARCH_ROW_BUDGET;
   /** true, and the rows are set aside; false when they are not there. */
@@ -40,19 +42,24 @@ export class Budget {
     this.left -= rows;
     return true;
   }
+  /** Is there room for this many rows? Sets nothing aside. */
+  fits(rows: number): boolean { return rows <= this.left; }
   /** Rows that were set aside and that the statement did not need. */
   giveBack(rows: number): void { this.left += Math.max(0, rows); }
 }
 
-export interface SmallRow { series_id: string; title: string | null; geography: string | null }
+export type SmallRow = MatchRow;
 
+const ASCII = /^[\x00-\x7f]*$/;
 /** Lower case, accents removed: what FTS5's unicode61 tokenizer compares. */
 export function fold(s: string | null | undefined): string {
+  if (ASCII.test(s ?? "")) return (s ?? "").toLowerCase();   // most titles: no accents to remove
   return (s ?? "").normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase();
 }
 
 export function words(s: string | null | undefined): string[] {
-  return fold(s).match(/[\p{L}\p{N}]+/gu) ?? [];
+  const t = fold(s?.replace(/[—–]/g, " "));   // a dash separates words, and without it most titles are plain ASCII
+  return (ASCII.test(t) ? t.match(/[a-z0-9]+/g) : t.match(/[\p{L}\p{N}]+/gu)) ?? [];
 }
 
 /** FTS5 query syntax a caller may rely on (a phrase, a prefix star, a boolean operator): left to FTS5. */
@@ -75,23 +82,26 @@ export function refuseQuery(q: string): { error: string; detail: string } | null
   return null;
 }
 
-/** The ids of `rows` that q matches, in the order given. */
-export function matchSmall(rows: readonly SmallRow[], q: string): string[] {
-  const terms = words(q);
-  if (terms.length === 0) {
+/** The `rows` that q matches, in the order given: every word anywhere in the title or the geography, else parts of
+ *  words; and with both the rows that name the country in another way (searchQuery.ts). */
+export function matchSmall<T extends SmallRow>(rows: readonly T[], q: string): T[] {
+  const terms = words(q), plain = parsePlain(q);
+  if (!plain) {
     const raw = q.trim().toLowerCase();
     return rows.filter((r) => (r.title ?? "").toLowerCase().includes(raw)
-      || r.series_id.toLowerCase().includes(raw)).map((r) => r.series_id);
+      || r.series_id.toLowerCase().includes(raw));
   }
-  const whole = rows.filter((r) => {
-    const have = new Set([...words(r.title), ...words(r.geography)]);
-    return terms.every((t) => have.has(t));
-  });
-  if (whole.length) return whole.map((r) => r.series_id);
+  const whole = new Set<T>(), other = new Set<T>();
+  for (const r of rows) {
+    const title = words(r.title), geo = words(r.geography);
+    if (terms.every((t) => title.includes(t) || geo.includes(t))) whole.add(r);
+    else if (plain.countries.length && matchesRow(plain, title, geo)) other.add(r);
+  }
+  if (whole.size) return rows.filter((r) => whole.has(r) || other.has(r));
   return rows.filter((r) => {
     const text = `${fold(r.title)} ${fold(r.geography)} ${fold(r.series_id)}`;
-    return terms.every((t) => text.includes(t));
-  }).map((r) => r.series_id);
+    return other.has(r) || terms.every((t) => text.includes(t));
+  });
 }
 
 /** The LIKE patterns of a parts-of-words search; null when q cannot be one: no word, or more than D1 takes (a pattern
