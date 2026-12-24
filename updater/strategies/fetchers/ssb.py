@@ -826,6 +826,7 @@ def update(unit, since) -> Result:
     today = dt.date.today()
     tally = Tally()
     dl = Deadline(minutes=BUDGET_MIN)
+    _WIDTH.deadline = dl
     sess = _PacedSession(MIN_INTERVAL_S, deadline=dl)   # every request paced, retries included
     # WHY THE SWEEP STOPS EARLY, if it does: None, "budget" (Deadline spent), "budget_wait" (a 429
     # wait longer than the budget left) or "throttled" (THROTTLE_STREAK_STOP tables in a row ran out

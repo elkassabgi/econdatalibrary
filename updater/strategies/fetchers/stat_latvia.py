@@ -450,6 +450,7 @@ def update(unit, since) -> Result:
     # only 20 of ~106 live cloud sources on 2026-08-02.
     budget_min = float(os.environ.get("STAT_LATVIA_BUDGET_MIN", "30"))
     dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = dl
     groups = rotate_after(sorted(by_group.keys()), load_rotation(out_dir))
     last_group = ""
     # `ok` = EVERY group visited since the last ok (RotationCycle, R303). Measured: the 2026-09-18

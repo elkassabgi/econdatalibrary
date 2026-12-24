@@ -28,12 +28,18 @@ Width() answers three questions for one source:
           A new table whose request the publisher REFUSES (400, 403, 404) is a failure on REFUSED_DAYS different days
           (Refused, counted in REFUSED_FILE beside the store). After that it is asked once a week, and the note of each
           pass has its name, but the source is judged without it. A timeout, 429 or 5xx is not counted and changes no
-          count. The count ends when the table is stored.
+          count (scb raises an error for a 403, so there only a 400 and a 404 count). The count ends when the table is
+          stored.
           A table held in ONE series stays in one series here; the note of the pass counts it (book), the log names it.
   older() a code that no stored series of the table has (a new list value, or a recoded one) came with the new periods:
-          the periods before them are asked for it too, or the hole would stay without a word. All or nothing: when they
-          do not come, nothing of the table is stored and the table is named. Too many cells: the newest of these
-          periods is asked alone; with no number there the code begins now, else TooLarge names the table for a load.
+          the periods before them are asked for it too, or the hole would stay without a word. When the publisher
+          refuses them, or they are too many cells, the rows of the new codes are LEFT OUT and the known codes are
+          stored: the public table goes on. LEFT_FILE beside the store keeps the table and the codes, and the note of
+          each pass and the mail name them until the codes are stored (by a load, or by a pass in which their past
+          comes). If no known code has a row, nothing is stored and it is a failure: the table would stand still.
+          A timeout, 429 or 5xx stores nothing of the table; it is asked again. Too many cells: up to PROBES older
+          periods, spread over the past, the newest one included, are asked first; with no number in them the code
+          begins now. When the time of the pass is too short for the requests, the table is deferred (Later).
   Narrow  raised by plan() when one period in the stored grain is over the limit (for a table that was set back: only
           booked, the own request goes). The stored rows stay, the last date
           does not move, and the pass is partial and names the table with both counts until a person decides: a load
@@ -47,6 +53,7 @@ import datetime as dt
 import json
 import os
 import re
+import time
 from collections import Counter
 from math import prod
 
@@ -64,6 +71,10 @@ NEW_CELLS = 2_000_000        # a table that we never held and that is larger is 
 NEW_PARTS = 40               # and not one that needs more requests
 REFUSED_DAYS = 7
 REFUSED_FILE = "_refused_new_tables.json"     # {table: {"days": different days with a refusal, "last": the newest}}
+LEFT_FILE = "_new_codes_left_out.json"         # {table: {list: [codes]}}
+PROBES = 5
+REQUEST_S = 10               # an estimate for one request with its pause, against the time that the pass has left
+WIDTHS: dict = {}            # source -> its Width (finalize asks it for the names)
 # Decided BY THE OWNER as too large to hold: the log names them, the mail does not. {(source, table): reason}
 # Empty: the rule is to load every table in full.
 NOT_HELD: dict = {}
@@ -93,8 +104,15 @@ class Refused(Narrow):
         print(f"[new table refused for a long time] {self}", flush=True)
 
 
+class Later(Narrow):
+    """The pass has not the time for these requests. Nothing is stored, the table is asked again."""
+
+    def book(self, tally) -> None:
+        tally.deferred_unit(str(self))
+
+
 class TooLarge(Narrow):
-    """A new table, or the past of a new code, that a pass can not take. No failure: a failure in each pass would hide the next real one. The note of
+    """A new table that a pass can not take. No failure: a failure in each pass would hide the next real one. The note of
     the pass and the daily mail have its name until a load in parts has brought it, or until it stands in NOT_HELD."""
 
     def __init__(self, source: str, table: str, why: str):
@@ -107,6 +125,11 @@ class TooLarge(Narrow):
             tally.too_large.append(self.table)
         tally.empty_unit(str(self))
         print(f"[{self.source}] table not taken{' (NOT_HELD)' if listed else ''}: {self}", flush=True)
+
+
+def _names(lists: dict, n: int) -> str:
+    """REG=1/2/3 and 7 more, SEX=9"""
+    return ", ".join(f"{c}={'/'.join(map(str, v[:n]))}{f' and {len(v) - n} more' if len(v) > n else ''}" for c, v in lists.items())
 
 
 class Width:
@@ -122,6 +145,11 @@ class Width:
         self.one: dict[str, int] = {}         # table held in one series -> the series that the publisher lists
         self.new: dict[str, int] = {}         # table of which nothing is stored, asked whole -> its requests
         self._refused: dict | None = None     # REFUSED_FILE, read when a new table is asked
+        self._left_out: dict | None = None    # LEFT_FILE
+        self._bad: set = set()                # files that could not be read: they are not written over
+        self.began = False                    # read() ran in this process
+        self.deadline = None                  # the pass's Deadline, set by the fetcher
+        WIDTHS[source] = self
 
     def limit(self, ours: int) -> int:
         """The publisher's limit less a tenth, never under the fetcher's own."""
@@ -133,7 +161,9 @@ class Width:
         for key, d in last.items():
             ends.setdefault(table_of(key), Counter())[d] += 1
         self.series.update({t: sum(n.values()) for t, n in ends.items()})
-        self._refused = None                  # the file is read again in each pass
+        self._refused = self._left_out = None                  # the files are read again in each pass
+        self._bad.clear()
+        self.began = True
         full: dict[str, dt.date] = {}
         for table, n in ends.items():
             self.newest.pop(table, None)
@@ -235,14 +265,73 @@ class Width:
 
     def _refusals(self) -> dict:
         if self._refused is None:
-            try:
-                raw = blob.read_bytes(os.path.join(config.source_dir(self.source), REFUSED_FILE))
-                got = json.loads(raw.decode("utf-8")) if raw else {}
-                self._refused = {t: v for t, v in got.items() if t not in self.all}         # stored now: the count ends
-            except Exception as e:                                       # noqa: BLE001 - no count: it stays a failure
-                print(f"[{self.source}] {REFUSED_FILE} could not be read ({type(e).__name__})", flush=True)
-                self._refused = {}
+            self._refused = {t: v for t, v in self._load(REFUSED_FILE).items() if t not in self.all}    # stored: it ends
         return self._refused
+
+    def _load(self, name: str) -> dict:
+        try:
+            raw = blob.read_bytes(os.path.join(config.source_dir(self.source), name))
+            return dict(json.loads(raw.decode("utf-8"))) if raw else {}
+        except Exception as e:                                           # noqa: BLE001 - said, and not written over
+            print(f"[{self.source}] {name} could not be read ({type(e).__name__})", flush=True)
+            self._bad.add(name)
+            return {}
+
+    def _save(self, name: str, what: dict) -> bool:
+        """False when it is not on record. A file that could not be read is never written over: it holds other tables."""
+        if name in self._bad:
+            return False
+        try:
+            blob.write_bytes_atomic(os.path.join(config.source_dir(self.source), name),
+                                    json.dumps(what, indent=1, sort_keys=True).encode("utf-8"))
+            return True
+        except Exception as e:                                           # noqa: BLE001 - said; the caller decides
+            print(f"[{self.source}] {name} could not be written ({type(e).__name__})", flush=True)
+            return False
+
+    def _lefts(self) -> dict:
+        """LEFT_FILE without the codes that are stored now"""
+        if self._left_out is None:
+            self._left_out = {}
+            for t, lists in self._load(LEFT_FILE).items():
+                have = self._values(self.all.get(t, ()))
+                rest = {c: r for c, codes in lists.items() if (r := [x for x in codes if x not in have.get(c, ())])}
+                if rest:
+                    self._left_out[t] = rest
+        return self._left_out
+
+    def left_names(self) -> list:
+        """For the note of the pass: each table with new codes that are not stored, and the first of them."""
+        if not self.began:
+            return []
+        out = [f"{t} {_names(c, 2)}" for t, c in sorted(self._lefts().items())]
+        if LEFT_FILE in self._bad:
+            out.append(f"{LEFT_FILE} could not be read")
+        return out
+
+    def _leave_out(self, table: str, rows: list, fresh: dict, why: str) -> list:
+        """Takes the rows of the new codes out of `rows` and puts the codes on record. No known code left: a failure."""
+        known = [r for r in rows if not any(v in fresh.get(c, ()) for c, _, v in
+                                            (p.partition("=") for p in _DIM.split(r[0])[1:]))]
+        if not known:
+            raise Narrow(f"{why} - and no known code has a row: nothing stored, a load is needed")
+        kept = dict(self._lefts())
+        old = kept.get(table, {})
+        kept[table] = {c: sorted({*old.get(c, ()), *fresh.get(c, ())}) for c in {*old, *fresh}}
+        if kept[table] != old and not self._save(LEFT_FILE, kept):
+            raise Narrow(f"{why} - the codes could not be put on record, so nothing is stored")
+        self._left_out = kept
+        print(f"[{self.source}] {why} - {len(rows) - len(known):,} row(s) of the new code(s) left out, "
+              f"{len(known):,} row(s) of known codes stored", flush=True)
+        rows[:] = known
+        return []
+
+    def _in_time(self, table: str, n: int) -> None:
+        budget, t0 = getattr(self.deadline, "budget", None), getattr(self.deadline, "t0", None)
+        if isinstance(budget, (int, float)) and isinstance(t0, (int, float)):
+            left = budget - (time.monotonic() - t0)
+            if n * REQUEST_S > left:
+                raise Later(f"{table}: {n} request(s) for the older periods of new codes, {max(left, 0):.0f} s left")
 
     def refused(self, table: str, part: int = 1) -> "Refused | None":
         """What to book or raise when the publisher REFUSED a request (400, 403, 404) of a new table. None: not new."""
@@ -252,11 +341,7 @@ class Width:
         was = all_.get(table, {"days": 0, "last": ""})
         if was["last"] != day:
             all_[table] = was = {"days": was["days"] + 1, "last": day}
-            try:
-                blob.write_bytes_atomic(os.path.join(config.source_dir(self.source), REFUSED_FILE),
-                                        json.dumps(all_, indent=1, sort_keys=True).encode("utf-8"))
-            except Exception as e:                                       # noqa: BLE001 - no count: it stays a failure
-                print(f"[{self.source}] {REFUSED_FILE} could not be written ({type(e).__name__})", flush=True)
+            self._save(REFUSED_FILE, all_)                               # not on record: it stays a failure
         return Refused(table, f"a new table, request {part} of {self.new[table]} for all its values was refused - "
                               f"nothing stored", was["days"])
 
@@ -265,7 +350,8 @@ class Width:
         self.asked[table] = (query, variables, time_code, parse, ours)
 
     def older(self, table: str, rows: list, ask) -> list:
-        """The rows of the older periods for the codes that are in `rows` and in no stored series. [] = no such code."""
+        """The rows of the older periods for the codes that are in `rows` and in no stored series. [] = no such code, or
+        their rows were taken out of `rows` (changed in place) and the codes are on record."""
         stored, asked = self._values(self.all.get(table, ())), self.asked.get(table)
         if not stored or not rows or asked is None:
             return []
@@ -299,16 +385,31 @@ class Width:
         for b in blocks if cells <= NEW_CELLS else ():
             step = limit // prod(map(len, b.values()))
             asks += [(b, times[i:i + step]) for i in range(0, len(times), step)]
-        names = ", ".join(f"{c}={'/'.join(map(str, v[:3]))}{f' and {len(v) - 3} more' if len(v) > 3 else ''}" for c, v in fresh.items())
-        what = f"{table}: {len(times):,} older period(s) of new code(s) {names[:200]}"
-        if not asks or len(asks) > NEW_PARTS:
-            if len(blocks) > NEW_PARTS or any(self._part(b, times[-1:], query, time_code, ask, what) for b in blocks):
-                raise TooLarge(self.source, table, f"{what[len(table) + 2:]}: {cells:,} cells, too many for a pass - "
-                                                   f"nothing stored, a load in parts is needed")
-            print(f"[{self.source}] {what}: no number in {times[-1]}, so the code(s) begin now", flush=True)
-            return []
-        got = [r for b, part in asks for r in self._part(b, part, query, time_code, ask, what)]
-        print(f"[{self.source}] {what}: asked in {len(asks)} request(s), {len(got):,} row(s)", flush=True)
+        what = f"{table}: {len(times):,} older period(s) of new code(s) {_names(fresh, 3)[:200]}"
+        large = not asks or len(asks) > NEW_PARTS
+        if large:
+            n = min(PROBES, len(times))
+            some = [times[-1 - i * (len(times) - 1) // max(n - 1, 1)] for i in range(n)]      # the newest and the oldest too
+            asks = []
+            for b in blocks:
+                step = limit // prod(map(len, b.values()))
+                asks += [(b, some[i:i + step]) for i in range(0, len(some), step)]
+            why = f"{what}: {cells:,} cells, too many for a pass, a load in parts is needed"
+            if len(asks) > NEW_PARTS:
+                return self._leave_out(table, rows, fresh, why)
+        self._in_time(table, len(asks))
+        got = []
+        for b, part in asks:
+            r = self._part(b, part, query, time_code, ask, what)
+            if r is None:
+                return self._leave_out(table, rows, fresh, f"{what}: refused by the publisher")
+            if r and large:
+                return self._leave_out(table, rows, fresh, why)
+            got += r
+        if large:
+            print(f"[{self.source}] {what}: no number in {', '.join(some)}, so the code(s) begin now", flush=True)
+        else:
+            print(f"[{self.source}] {what}: asked in {len(asks)} request(s), {len(got):,} row(s)", flush=True)
         return got
 
     @staticmethod
@@ -325,18 +426,16 @@ class Width:
             todo += [{**b, c: b[c][half:]}, {**b, c: b[c][:half]}]
         return out
 
-    def _part(self, block: dict, times: list, query: list, time_code, ask, what: str) -> list:
+    def _part(self, block: dict, times: list, query: list, time_code, ask, what: str) -> list | None:
+        """The rows, or None when the publisher refused."""
         try:
-            got = ask([{"code": q["code"], "selection": {"filter": "item", "values":
+            return ask([{"code": q["code"], "selection": {"filter": "item", "values":
                         times if q["code"] == time_code else block[q["code"]]}} for q in query])
         except TransientError as e:
             if type(e) is not TransientError:
                 raise                        # a stop of the whole pass: the fetcher's own
             print(f"[{self.source}] {what}: {str(e)[:120]}", flush=True)
-            got = None
-        if got is None:
-            raise Narrow(f"{what} did not come - nothing stored")
-        return got
+            raise Narrow(f"{what} did not come - nothing stored") from e
 
     def alone(self, table: str, rows: list) -> bool:
         """A part of a table that was set back brought one series or none: the others ended there too, nothing is owed."""

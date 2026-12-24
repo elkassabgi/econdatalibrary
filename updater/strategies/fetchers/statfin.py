@@ -774,6 +774,7 @@ def update(unit, since) -> Result:
     # everything done so far; rotation is what makes the remainder actually arrive.
     budget_min = float(os.environ.get("STATFIN_BUDGET_MIN", "30"))
     dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = dl
     subjects = rotate_after(sorted(by_subject.keys()), load_rotation(out_dir))
     stopped_early = False
     last_subj = ""

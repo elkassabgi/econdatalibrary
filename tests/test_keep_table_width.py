@@ -23,6 +23,7 @@ pq = pytest.importorskip("pyarrow.parquet")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from updater.errors import TransientError  # noqa: E402
+from updater.strategies.fetchers import _common  # noqa: E402
 from updater.strategies.fetchers import (_table_width as W, bfs, dst, hagstofa, scb, ssb, stat_estonia,  # noqa: E402
                                          stat_latvia, stat_slovenia, statfin)
 
@@ -552,29 +553,115 @@ def test_a_new_code_in_a_list_brings_its_older_periods(env):
     assert not _only_new(pub.asked[n:])                            # and once only
 
 
-def test_the_older_periods_that_do_not_come_store_nothing_and_name_the_table(env):
-    env.store(OLD)
-    pub = _with_new_code()
+def _past(pub, do):
+    """`do(sel)` answers each request for the new code alone."""
     answer = pub.answer
-    pub.answer = lambda sel: None if set(dict(sel)["REG"]) == {"99"} else answer(sel)
-    res = env.run(pub, limit=50)
-    assert env.held() == FULL and res.status == "partial" and "older period(s) of new code(s) REG=99" in res.error, (res.status, res.error)
+    pub.answer = lambda sel: do(sel) if set(dict(sel)["REG"]) == {"99"} else answer(sel)
+    return pub
 
 
-def test_a_code_that_begins_now_costs_one_request_when_its_past_is_too_large(env, monkeypatch, capsys):
+def _no(sel):
+    dst.ing._LAST_POST.update(status=403)
+    return None
+
+
+KNOWN = {y: 36 for y in OLD + NEW}
+
+
+def _left(env):
+    p = env.tmp / W.LEFT_FILE
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+
+def test_a_refused_past_leaves_the_new_code_out_and_stores_the_known_ones(env):
+    env.store(OLD)
+    res = env.run(_past(_with_new_code(), _no), limit=50)
+    assert env.held() == KNOWN and _years(env, "99") == [], (res.status, res.error)          # the public table goes on
+    assert list(_left(env).values()) == [{"REG": ["99"]}], _left(env)
+    assert res.status != "partial" and "1 with new codes left out [" in res.error and "REG=99" in res.error, (res.status, res.error)
+
+
+def test_the_new_code_is_named_in_each_pass_until_it_is_stored(env):
+    env.store(OLD)
+    env.run(_past(_with_new_code(), _no), limit=50)
+    res = env.run(_with_new_code(), limit=50)                      # no newer period at the publisher
+    assert "1 with new codes left out [" in (res.error or ""), (res.status, res.error)
+    env.store(OLD + NEW, reg=REG + ["99"])                         # a load brought it
+    res = env.run(_with_new_code(), limit=50)
+    assert "left out" not in (res.error or ""), (res.status, res.error)
+
+
+def test_a_past_that_does_not_come_in_time_stores_nothing_and_is_a_failure(env):
+    env.store(OLD)
+
+    def down(sel):
+        dst.ing._LAST_POST.update(status=503)
+        if env.source == "dst":
+            return None
+        raise W.TransientError("HTTP 503")
+    res = env.run(_past(_with_new_code(), down), limit=50)
+    assert env.held() == FULL and res.status == "partial" and _left(env) == {}, (res.status, res.error)
+
+
+def test_a_code_that_begins_now_is_asked_for_its_oldest_and_newest_period(env, monkeypatch, capsys):
     env.store(OLD)
     monkeypatch.setattr(W, "NEW_CELLS", 2)
     pub = _with_new_code(first={y: 36 for y in OLD})
     res = env.run(pub, limit=50)
-    assert _years(env, "99") == NEW and res.status != "partial" and len(_only_new(pub.asked)) == 1, (res.status, res.error)
+    assert _years(env, "99") == NEW and res.status != "partial" and _left(env) == {}, (res.status, res.error)
+    asked = [y for a in _only_new(pub.asked) for k, v in a.items() if k not in ("REG", "SEX") for y in v]
+    assert {str(OLD[0]), str(OLD[1])} <= set(asked), asked           # OLD[-1] is asked again with the new ones in some
     assert "so the code(s) begin now" in capsys.readouterr().out
 
 
-def test_a_past_that_is_too_large_is_named_and_nothing_is_stored(env, monkeypatch):
+def test_a_number_long_ago_is_found_and_the_code_is_left_out(env, monkeypatch):
     env.store(OLD)
     monkeypatch.setattr(W, "NEW_CELLS", 2)
-    res = env.run(_with_new_code(), limit=50)
-    assert env.held() == FULL and res.status != "partial" and "1 too large for a pass [" in res.error, (res.status, res.error)
+    res = env.run(_with_new_code(first={y: 36 for y in OLD[1:]}), limit=50)      # numbers in the oldest period only
+    assert env.held() == KNOWN and res.status != "partial" and "1 with new codes left out [" in res.error, (res.status, res.error)
+
+
+def test_a_list_with_new_codes_only_is_a_failure(monkeypatch, tmp_path):
+    monkeypatch.setattr(W.config, "source_dir", lambda s: str(tmp_path))
+    w, q, v = _small()
+    with pytest.raises(W.Narrow, match="no known code has a row"):
+        w.older("t", [("t:A=3:B=x", dt.date(2021, 1, 1), 1.0)], lambda q: None)
+    assert not (tmp_path / W.LEFT_FILE).exists()
+
+
+def test_a_file_that_can_not_be_read_is_not_written_over(monkeypatch, tmp_path):
+    monkeypatch.setattr(W.config, "source_dir", lambda s: str(tmp_path))
+    for name in (W.LEFT_FILE, W.REFUSED_FILE):
+        (tmp_path / name).write_text("{ broken", encoding="utf-8")
+    w, q, v = _small()
+    rows = [("t:A=1:B=x", dt.date(2021, 1, 1), 1.0), ("t:A=3:B=x", dt.date(2021, 1, 1), 1.0)]
+    with pytest.raises(W.Narrow, match="could not be put on record"):
+        w.older("t", rows, lambda q: None)
+    assert len(rows) == 2 and w.left_names() == [f"{W.LEFT_FILE} could not be read"]
+    w.new["n"] = 2
+    assert w.refused("n").n == 1
+    for name in (W.LEFT_FILE, W.REFUSED_FILE):
+        assert (tmp_path / name).read_text(encoding="utf-8") == "{ broken"
+
+
+def test_no_request_for_the_past_when_the_time_of_the_pass_is_too_short():
+    w, q, v = _small()
+    w.deadline = types.SimpleNamespace(budget=5.0, t0=W.time.monotonic())
+    tally = _common.Tally()
+    with pytest.raises(W.Later) as e:
+        w.older("t", [("t:A=3:B=x", dt.date(2021, 1, 1), 1.0)], lambda q: pytest.fail("asked"))
+    e.value.book(tally)
+    assert tally.deferred == 1 and tally.transient == 0
+
+
+def _small():
+    """A table of two lists, held for the codes A=1, 2 and B=x, y in 2020; the pass asked for 2021."""
+    w = W.Width("scb")
+    w.read({f"t:A={a}:B={b}": dt.date(2020, 1, 1) for a in "12" for b in "xy"}, lambda k: "t", {"t": dt.date(2020, 1, 1)})
+    v = [{"code": "A", "values": list("123")}, {"code": "B", "values": list("xy")}, {"code": "T", "values": ["2019", "2020", "2021"]}]
+    q = [{"code": x["code"], "selection": {"filter": "item", "values": x["values"] if x["code"] != "T" else ["2021"]}} for x in v]
+    w.plan("t", q, v, "T", lambda c: dt.date(int(c), 1, 1), 100)
+    return w, q, v
 
 
 def test_two_new_codes_are_asked_without_a_cell_twice():
@@ -598,7 +685,6 @@ def test_two_new_codes_are_asked_without_a_cell_twice():
 
 def test_a_long_list_of_failures_does_not_cut_the_note_of_the_tables_that_are_not_whole():
     from updater.orchestrate import _clip_err
-    from updater.strategies.fetchers import _common
     t = _common.Tally()
     for i in range(60):
         t.transient_unit(f"a/very/long/path/of/a/table/number{i:03d}/that/failed/in/this/pass.px")

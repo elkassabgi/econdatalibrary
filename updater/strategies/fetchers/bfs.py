@@ -469,6 +469,7 @@ def update(unit, since) -> Result:
 
     budget_min = _budget_min()
     dl = Deadline(minutes=budget_min)                   # wall clock for the whole pass
+    _WIDTH.deadline = dl
     sess = requests.Session()
     sess._bfs_ra_left = _retry_after_pass_budget_s()   # per-pass Retry-After sleep budget
 

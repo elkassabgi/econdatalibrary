@@ -286,6 +286,8 @@ def _ask_wide(table_id: str, variables: list, parts: list, suppressed):
     def _old(q):
         got, why = ing._post_rows(table_id, [{**flags[x["code"]], "values": x["selection"]["values"]} for x in q],
                                   variables, suppressed)
+        if why not in ("ok", "all_null") and ing._LAST_POST["status"] not in (400, 403, 404):
+            raise TransientError(f"{table_id}: data POST {why}")
         return got if why in ("ok", "all_null") else None
     rows += _WIDTH.older(table_id, rows, _old)
     return rows, "ok" if rows else "all_null"
@@ -532,6 +534,7 @@ def update(unit, since) -> Result:
     # a bound is a budget and not a truncation. dst satisfies that via the per-table
     # manifest: `due` is recomputed from it every run, so each run starts somewhere new.
     dl = Deadline(minutes=BUDGET_MIN)
+    _WIDTH.deadline = dl
     drained = 0
     capped = False
 

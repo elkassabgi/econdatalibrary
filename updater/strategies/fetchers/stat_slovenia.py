@@ -648,6 +648,7 @@ def update(unit, since) -> Result:
     # finalize: real status, real cursors, and the same offset write that already happens.
     budget_min = float(os.environ.get("STAT_SLOVENIA_BUDGET_MIN", "40"))
     _dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = _dl
     # `ok` = EVERY group worked since the last ok (RotationCycle, 2026-09-23). The budget stop
     # booked nothing, so a pass that stopped part-way (CI 09-12: "stopping cleanly after 75 of 146
     # group(s)", 71 left; 09-19: after 102, 44 left) would read ok and wait its cadence - hidden

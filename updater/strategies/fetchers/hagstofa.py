@@ -1160,6 +1160,7 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
     # used to start 0.7-1.0 min after the unit), so the budget bounds the whole pass.
     budget_min, budget_why = _budget_minutes()
     dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = dl
     print(f"[{SOURCE}] budget {dl.budget_min:.1f} min ({budget_why})", flush=True)
 
     out_dir = config.source_dir(SOURCE)

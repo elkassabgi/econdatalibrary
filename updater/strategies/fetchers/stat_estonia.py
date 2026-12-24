@@ -1050,6 +1050,7 @@ def update(unit, since) -> Result:
     # is the per-table long-cadence gate (queue #92), and this run is its measurement.
     budget_min = float(os.environ.get("STAT_ESTONIA_BUDGET_MIN", "18"))
     dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = dl
     subjects = rotate_after(sorted(by_subject), load_rotation(out_dir))
     stopped_early = False
     last_subj = ""

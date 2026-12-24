@@ -621,6 +621,7 @@ def update(unit, since) -> Result:
     #    not the bookmark's truth: stored_max did not move, so the date tail fetches them again.
     budget_min = float(os.environ.get("SCB_BUDGET_MIN", str(BUDGET_MIN_DEFAULT)))
     dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = dl
     budget_min = getattr(dl, "budget_min", budget_min)           # effective (AQUEDUCT override aware)
     units = [s for s in subj_files if by_subject.get(s)]
     for subj in subj_files:

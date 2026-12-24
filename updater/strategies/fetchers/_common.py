@@ -27,7 +27,7 @@ from ...notes import REST_NOTE
 from ...notes import NOT_WHOLE_NOTE
 from ..base import LIST_NOTE, Result
 from ...errors import DefinitiveError, TransientError
-from . import _ended_tables
+from . import _ended_tables, _table_width
 
 
 class HeldKeys:
@@ -365,7 +365,7 @@ class Tally:
         self.unlisted_ids: list = []
         # HELD IN ONE SERIES, and the publisher lists more (_table_width.book). Not a failure of this pass.
         self.one_series: list = []
-        # A NEW TABLE OR THE PAST OF A NEW CODE, TOO LARGE for a pass (_table_width.TooLarge). Not a failure; a load is needed.
+        # A NEW TABLE, TOO LARGE for a pass (_table_width.TooLarge). Not a failure; a load is needed.
         self.too_large: list = []
         # NEW AT THE PUBLISHER AND REFUSED BY IT on 7 days or more (_table_width.Refused). Not a failure any more.
         self.refused_long: list = []
@@ -562,11 +562,16 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
         unlisted = f"; {LIST_NOTE} {len(tally.unlisted_ids)} held, not in the publisher's list"
         print(f"[{source}] held, and not in the publisher's list any more ({len(tally.unlisted_ids)}), not asked: "
               + ", ".join(map(str, tally.unlisted_ids)), flush=True)
-    if tally.one_series or tally.too_large or tally.refused_long:
+    width = _table_width.WIDTHS.get(source)
+    left_out = width.left_names() if width else []
+    if tally.one_series or tally.too_large or tally.refused_long or left_out:
         unlisted += (f"; {LIST_NOTE} {NOT_WHOLE_NOTE}: {len(tally.one_series)} held in one series, "
                      f"{len(tally.too_large)} too large for a pass{_named(tally.too_large, 12, 400)}")
         if tally.refused_long:
             unlisted += f", {len(tally.refused_long)} refused by the publisher for days{_named(tally.refused_long, 12, 300)}"
+        if left_out:
+            unlisted += f", {len(left_out)} with new codes left out{_named(left_out, 12, 400)}"
+            print(f"[{source}] new codes left out, a load of the table is needed ({len(left_out)}): " + "; ".join(left_out), flush=True)
     if tally.one_series:
         print(f"[{source}] held in one series, a load of the whole table is needed ({len(tally.one_series)}): "
               + ", ".join(tally.one_series), flush=True)
