@@ -50,7 +50,7 @@ import type { Env, SeriesRow, SourceRow, LicenseRow } from "./types.ts";
 import { headerRows, idbDatasetUrl, sourceCaveat } from "./seriesHeader.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE } from "./sql.ts";
 import {
-  csv, csvStream, csvPassthrough, json, notFound, notMigrated, dataUnavailable, resolverEmpty,
+  csv, csvStream, csvPassthrough, json, notMigrated, dataUnavailable, resolverEmpty,
   unsupportedFilter, badRequest, supportedSources, sourceOf, licenseBlock, dbForSeries,
   isNativeOnly,
 } from "./util.ts";
@@ -61,6 +61,7 @@ import {
 } from "./csvStream.ts";
 import type { FilterOpts, Primed } from "./csvStream.ts";
 import { isGated } from "./denylist.ts";
+import { notFoundOrTable } from "./blsTables.ts";
 import { GEO_PROJECTION_SOURCES, geoAlias, normalizeGeoParam, filterGeoRows } from "./geoProjection.ts";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -171,7 +172,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
 
 export async function handleSeriesCsv(
   seriesId: string, url: URL, env: Env, ctx?: ExecutionContext,
-  onDone?: (bytes: number, ok: boolean) => Promise<void>,
+  onDone?: (bytes: number, ok: boolean) => Promise<void>, withheldIds: readonly string[] = [],
 ): Promise<Response> {
   const requestedId = seriesId;
   let geoFilter: string | null = null;
@@ -196,7 +197,7 @@ export async function handleSeriesCsv(
         geoFilter = alias.geo; geoRequested = alias.requested;
       }
     }
-    if (!series) return notFound(requestedId);
+    if (!series) return notFoundOrTable(env, requestedId, withheldIds);
   }
 
   // 2) resolver coverage (501 if the source has no at-rest resolver).

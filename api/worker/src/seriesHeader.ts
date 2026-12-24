@@ -72,5 +72,6 @@ export const BLS_NOTE =
 export function sourceCaveat(seriesId: string): string | null {
   const source = seriesId.split(":")[0];
   if (source === "idb") return IDB_CAVEAT;
-  return source === "bls" && !seriesId.startsWith("bls:table:") ? BLS_NOTE : null;
+  if (source !== "bls" || seriesId.startsWith("bls:table:")) return null;
+  return BLS_NOTE.replace("<survey>", seriesId.slice(4, 6).toLowerCase());        // the exact id, for example bls:table:cu:other
 }

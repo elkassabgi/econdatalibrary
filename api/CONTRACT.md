@@ -173,7 +173,10 @@ Without `source=` there is NO LIKE fallback (since 2026-11-09; it read the whole
 no-match query). Instead, in order: an id-shaped `q` (`<source>:<id prefix>`) is a primary-key
 range lookup in that source; a malformed FTS expression is retried as plain quoted terms; a bare
 native code (`CUUR0000SA0`) is matched as an exact id in every served source (as typed and
-upper-cased); and a last word of 3+ characters is retried as an FTS prefix (`"emplo"*`). A
+upper-cased); and a last word of 3+ characters is retried as an FTS prefix (`"emplo"*`). A BLS series id that has no
+row of its own (with or without `bls:`, with or without `source=bls`) returns the public table that would hold it, found by at
+most 15 primary-key lookups; the body then adds `inside_table: {series_id, tables, detail}`. The rule names the table, it does
+not prove that BLS publishes the id. The 404 of `/v1/series/{id}` carries the same field. A
 global infix-only query therefore answers `total: 0`. Where a count is capped (the prefix retry,
 the id-prefix lookup) and the cap is reached, the body adds `"total_is_lower_bound": true` and
 `total` means "at least"; the field is absent otherwise. **Catalogue grain is NOT uniform**, and the response says so:

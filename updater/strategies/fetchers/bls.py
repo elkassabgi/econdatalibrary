@@ -565,7 +565,7 @@ def _parse_tail(raw_paths: list[str], schema: pa.Schema | None):
 # itself (Result.changed_keys), by comparing their values, and keeps them on an owed mark (_owed_mark.py) until the
 # orchestrator has recorded a pass that made their CSVs. A changed series without a catalogue row has no CSV.
 #
-# TABLE IDS. A public id can also be a table (bls_ids: "table:ca#CAU00", "table:nw", "table:cu:other"). A changed
+# TABLE IDS. A public id can also be a table (bls_ids: "table:ca:CAU00", "table:nw", "table:cu:other"). A changed
 # stored series makes EVERY public id that serves it stale: PublicKeys.of. In a survey that has a table id, or more
 # than COMPARE_MAX public ids, the merge itself reports the changed series: every stored row counts there, and
 # comparing all of them as Python dicts would not fit in memory.
@@ -599,22 +599,22 @@ def _newest_dates(path: str, want: set) -> dict:
         return {}
     t = blob.read_table(path, columns=["series_id", "obs_date"])
     t = t.set_column(t.column_names.index("obs_date"), "obs_date", t.column("obs_date").cast(pa.date32()))
-    whole, groups = [], {}                   # groups: {number of leading characters, None = the full id: {text: id}}
+    whole, groups = [], {}                   # groups: {number of leading characters, None = the full id: {text: ids}}
     for k in want:
         head = bls_ids.parse_table(k)[1] if k.startswith(bls_ids.TABLE) else None
         if head:
-            groups.setdefault(len(head), {})[head] = k
+            groups.setdefault(len(head), {}).setdefault(head, []).append(k)
         elif k.startswith(bls_ids.TABLE):
             whole.append(k)
         else:
-            groups.setdefault(None, {})[k] = k
+            groups.setdefault(None, {})[k] = [k]
     newest = pc.max(t.column("obs_date")).as_py() if whole and t.num_rows else None
     out = {k: newest.isoformat() for k in whole if newest is not None}
     for n, names in groups.items():
         key = t.column("series_id") if n is None else pc.utf8_slice_codeunits(t.column("series_id"), 0, n)
         g = pa.table({"k": key, "obs_date": t.column("obs_date")})
         g = g.filter(pc.is_in(g.column("k"), value_set=pa.array(sorted(names), key.type)))
-        out.update({names[x]: d for x, d in _max_by_key(g, key_col="k").items()})
+        out.update({i: d for x, d in _max_by_key(g, key_col="k").items() for i in names[x]})
     return out
 
 

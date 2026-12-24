@@ -310,7 +310,7 @@ def test_an_owed_id_that_left_the_catalogue_is_named(bls, monkeypatch, capsys):
     assert len(said) == 1 and said[0].rsplit(": ", 1)[1] == CORE, "CORE alone (its id begins with the id of CPI)"
 
 
-@pytest.mark.parametrize("odd", ["table:cax", "table:ca#", "table:CA", "group:ca"])
+@pytest.mark.parametrize("odd", ["table:cax", "table:ca:", "table:CA", "group:ca"])
 def test_an_id_of_an_unknown_form_stops_the_pass_before_a_read(settled, monkeypatch, odd):
     monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {odd})
     settled.publish("cu", {(CPI, 2026, 11): 336.04})
@@ -322,7 +322,7 @@ def test_an_id_of_an_unknown_form_stops_the_pass_before_a_read(settled, monkeypa
 
 # ---- bls, table ids ------------------------------------------------------------------------------------------
 
-HEAD_0, HEAD_9, OTHER_CU = "table:ca#CAUR0000", "table:ca#CAUR9999", "table:cu:other"
+HEAD_0, HEAD_9, OTHER_CU = "table:ca:CAUR0000", "table:ca:CAUR9999", "table:cu:other"
 TABLES = PUBLIC | {HEAD_0, HEAD_9, OTHER_CU}
 
 
@@ -381,16 +381,16 @@ def test_a_lost_csv_step_of_a_table_is_repaired(tables, monkeypatch):
 
 
 def test_a_table_without_a_row_stays_in_sight_and_is_paid_when_a_row_comes(bls, monkeypatch):
-    monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {HEAD_0, "table:ca#CAUZ"})
+    monkeypatch.setattr(B, "public_keys", lambda s: PUBLIC | {HEAD_0, "table:ca:CAUZ"})
     assert bls.turn() == ("ok", PUBLIC | {HEAD_0})
     assert bls.turn() == ("no_change", set()) and bls.reads == []
-    assert "[1 public series: table:ca#CAUZ since" in _last_error(bls)
+    assert "[1 public series: table:ca:CAUZ since" in _last_error(bls)
     bls.publish("ca", {("CAUZ0000001", 2026, 11): 1.0})
     bls.ver["ce"] += 1
     bls.odd = {"ce": "X\t2026\tM10\t-\t\n"}                     # another survey stops the pass after the merge
     assert bls.turn()[1] == set() and "unread" not in _mark(bls)
     bls.odd = {}
-    assert bls.turn() == ("ok", {"table:ca#CAUZ"})
+    assert bls.turn() == ("ok", {"table:ca:CAUZ"})
     assert bls.turn() == ("no_change", set())
 
 
@@ -417,10 +417,10 @@ def test_newest_dates_of_every_id_form(tmp_path, text):
     days = ["2026-01-01", "2026-03-01", "2026-02-01"]
     pq.write_table(pa.table({"series_id": ["CAA1", "CAA2", "CAB1"], "obs_date": pa.array(
         days if text else [dt.date.fromisoformat(d) for d in days], pa.string() if text else pa.date32())}), p)
-    assert B._newest_dates(p, {"CAA1", "CAZZ", "table:ca", "table:ca:other", "table:ca#CAA", "table:ca#CAB1",
-                               "table:ca#CAX"}) == {
-        "CAA1": days[0], "table:ca": days[1], "table:ca:other": days[1], "table:ca#CAA": days[1],
-        "table:ca#CAB1": days[2]}
+    assert B._newest_dates(p, {"CAA1", "CAZZ", "table:ca", "table:ca:other", "table:ca:CAA", "table:ca:CAB1",
+                               "table:ca:CAX"}) == {
+        "CAA1": days[0], "table:ca": days[1], "table:ca:other": days[1], "table:ca:CAA": days[1],
+        "table:ca:CAB1": days[2]}
     assert B._newest_dates(str(tmp_path / "absent.parquet"), set()) == {}, "nothing asked, nothing read"
 
 

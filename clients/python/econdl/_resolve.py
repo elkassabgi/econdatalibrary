@@ -93,7 +93,7 @@ class Resolution:
 def _resolve_bls(series_id: str, root: str) -> Resolution:
     # catalog: bls:CUUR0000SA0          native file: cu.parquet   one series, its main period only
     #          bls:table:nw             nw.parquet, every series
-    #          bls:table:ca#CAU         ca.parquet, the series whose id starts with CAU
+    #          bls:table:ca:CAU         ca.parquet, the series whose id starts with CAU
     #          bls:table:cu:other       cu.parquet, the averages that the single series leave out
     # The id grammar and the period rule live in _bls_ids.
     native = series_id.split(":", 1)[1]

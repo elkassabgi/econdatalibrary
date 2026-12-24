@@ -21,6 +21,7 @@ import { type Withheld, WITHHELD_ID_RE, forSource, isSourceClosed, isWithheld } 
 import {
   json, clampInt, offsetInt, reqLang, localizedTitle, dbFor, supportedSources, SHARDED_SOURCES,
 } from "./util.ts";
+import { blsSeriesId, blsTablesOf, insideTable } from "./blsTables.ts";
 import { NON_REDISTRIBUTABLE, isSeriesCarvedOut, promotesToSourceBrowse } from "./denylist.ts";
 
 // Carries no COUNT, and — the part that matters — it KEEPS THE CAVEAT. The old value,
@@ -256,6 +257,17 @@ export async function handleCatalog(url: URL, env: Env, withheld: Withheld): Pro
   // True only when a CAPPED count reached its cap (the global prefix retry, the id-prefix seek): `total` is then
   // "at least". Emitted as `total_is_lower_bound: true` in exactly that case, so every other body is unchanged.
   let lowerBound = false;
+  // A BLS id that is not a row of its own but would be inside a public table (blsTables.ts). Emitted only then.
+  let inside: ReturnType<typeof insideTable> | null = null;
+  const blsId = q && (!src || src === "bls") ? blsSeriesId(q) : null;
+  const showTables = async (whAll: readonly string[]) => {
+    if (!blsId || NON_REDISTRIBUTABLE.has("bls") || isSourceClosed(withheld, "bls") || !supportedSources(env).has("bls")) return;
+    const rows = await blsTablesOf(dbFor(env, "bls"), blsId, whAll);
+    if (!rows.length) return;
+    results = rows.slice(offset, offset + limit);
+    total = rows.length;
+    inside = insideTable(blsId, rows);
+  };
 
   // Sharding (util.ts, task #45): source-scoped queries route to the shard that
   // holds that source; GLOBAL queries hit BOTH databases and merge, or sharded
@@ -280,8 +292,17 @@ export async function handleCatalog(url: URL, env: Env, withheld: Withheld): Pro
     // ignored source whenever q was present. This fallback stays: `source_id = ?` rides idx_series_source, so
     // it reads one source's rows (measured small), never the whole table -- and it carries the infix match
     // FTS5 cannot (`?source=bls&q=onfarm`, tools/cost/smoke_public.py).
-    let ftsOk = false;
-    try {
+    // A BLS id is looked up by key first: it is never a word of a title, and the LIKE below would read every bls row.
+    if (blsId) {
+      const res = await scopedDb.prepare(searchBareCodeSql(whSrc)).bind(JSON.stringify([`bls:${blsId}`])).all<CatalogResultRow>();
+      const own = res.results ?? [];
+      if (own.length) {
+        results = own.slice(offset, offset + limit);
+        total = own.length;
+      } else await showTables(whSrc);
+    }
+    let ftsOk = total > 0;
+    if (!ftsOk) try {
       // COUNT FIRST, for the same reason as the global branch below: this SQL carries
       // LIMIT/OFFSET, so an offset past the last page returns zero rows LEGITIMATELY and the
       // old `results.length > 0` test read that as "FTS failed" and re-ran everything through
@@ -337,6 +358,7 @@ export async function handleCatalog(url: URL, env: Env, withheld: Withheld): Pro
     if (idq) {
       if (!NON_REDISTRIBUTABLE.has(idq.source) && !isSourceClosed(withheld, idq.source)) {
         ({ results, total, lowerBound } = await idPrefixSearch(env, idq, withheld, limit, offset));
+        if (total === 0 && idq.source === "bls") await showTables(whAll);
       } // a gated or closed source's id: nothing, and no statement (the SQL would exclude it anyway)
     } else {
       const runFts = async (expr: string, capped: boolean) => {
@@ -392,6 +414,7 @@ export async function handleCatalog(url: URL, env: Env, withheld: Withheld): Pro
           total = merged.length; // every match was read: the candidate list bounds it
         }
       }
+      if (total === 0) await showTables(whAll);
       if (total === 0) {
         const prefix = ftsPrefixQuery(q);
         if (prefix) await runFts(prefix, true);
@@ -519,6 +542,7 @@ export async function handleCatalog(url: URL, env: Env, withheld: Withheld): Pro
     results: visible,
   };
   if (lowerBound) body.total_is_lower_bound = true;
+  if (inside) body.inside_table = inside;
   if (lang !== "en") body.lang = lang;
   return json(body);
 }

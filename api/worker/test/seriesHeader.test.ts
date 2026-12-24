@@ -83,7 +83,9 @@ test("the shipped idb caveat says what the measurement supports", () => {
 });
 
 test("a bls series says where the averages are, a bls table and another source do not", () => {
-  assert.equal(sourceCaveat("bls:CUUR0000SA0"), BLS_NOTE);
+  const cpi = sourceCaveat("bls:CUUR0000SA0") ?? "";
+  assert.ok(cpi.includes("bls:table:cu:other has them") && !cpi.includes("<"), "the CPI file names its own averages");
+  assert.equal(cpi, BLS_NOTE.replace("<survey>", "cu"));
   assert.equal(sourceCaveat("bls:table:cu:other"), null);
   assert.equal(sourceCaveat("ecb:X"), null);
   assert.equal(sourceCaveat("idb:IDB:x:y:z"), IDB_CAVEAT);

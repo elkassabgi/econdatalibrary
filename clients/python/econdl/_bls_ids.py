@@ -3,9 +3,11 @@
 ID FORMS (native part, after "bls:"). They never change:
   <BLS id>                one series, exactly as BLS writes it:      CUUR0000SA0
   table:<survey>          every series of a survey in one file:      table:nw
-  table:<survey>#<head>   the series whose id starts with <head>; the length of <head> is fixed per survey
-                          (tools/bls_grain.json). BLS allows "#" in an id, so only the FIRST "#" is the separator.
-  table:<survey>:other    for a survey published as single series: the rows that the period rule keeps out of them.
+  table:<survey>:<head>   the series whose id starts with <head>; the length of <head> is fixed per survey
+                          (tools/bls_grain.json). A head is upper case, so it is never the word "other". No "#" in a
+                          public id: a link loses what follows it, and the withheld list refuses it.
+  table:<survey>:other[:<head>]
+                          for a survey published as single series: the rows that the period rule keeps out of them.
 
 THE PERIOD RULE. The store keeps BLS's `period`; the served CSV (series_id,obs_date,value) has no column for it. BLS
 puts averages beside the points: M13 (annual average of a monthly series), Q05, S03. ingest_bls.parse_obs_date dates
@@ -18,6 +20,8 @@ date (282,931 such pairs in the store, NUMBERS.md line 163). So:
 Rows without a value or a date are not served (the CSV would say "nan")."""
 from __future__ import annotations
 
+import re
+
 SOURCE = "bls"
 TABLE = "table:"
 OTHER = ":other"
@@ -28,6 +32,10 @@ _RANK_OF = {**{f"M{i:02d}": 1 for i in range(1, 13)}, **{f"Q{i:02d}": 2 for i in
             "S01": 3, "S02": 3, "A01": 4, "M13": 5, "Q05": 6, "S03": 7}
 # the same map in SQL, for the bulk derive (tests/test_bls_publish.py holds the two equal)
 RANK_SQL = "CASE period " + " ".join(f"WHEN '{p}' THEN {r}" for p, r in _RANK_OF.items()) + " END"
+
+
+HEAD = "[A-Z0-9_.-]+"
+_TABLE_RE = re.compile(rf"{TABLE}(?P<survey>[a-z0-9]{{2}})(?P<other>{OTHER})?(?::(?P<head>{HEAD}))?")
 
 
 def rank(period: str) -> int:
@@ -42,22 +50,19 @@ def parse_table(native: str) -> tuple:
     never be skipped."""
     if not native.startswith(TABLE):
         raise ValueError(f"not a bls table id: {native!r}")
-    survey, sep, head = native[len(TABLE):].partition("#")
-    other = not sep and survey.endswith(OTHER)
-    if other:
-        survey = survey[:-len(OTHER)]
-    if len(survey) != 2 or not survey.isalnum() or survey != survey.lower() or (sep and not head):
+    m = _TABLE_RE.fullmatch(native)
+    if not m:
         raise ValueError(f"not a bls table id: {native!r}")
-    return survey, (head if sep else None), other
+    return m["survey"], m["head"], bool(m["other"])
 
 
 def survey_of(native: str) -> str:
-    """'CUUR0000SA0' -> 'cu'; 'table:ca#CAU' -> 'ca'; 'table:cu:other' -> 'cu'."""
+    """'CUUR0000SA0' -> 'cu'; 'table:ca:CAU' -> 'ca'; 'table:cu:other' -> 'cu'."""
     return parse_table(native)[0] if native.startswith(TABLE) else native[:2].lower()
 
 
 def table_id(survey: str, head: "str | None" = None, other: bool = False) -> str:
-    return TABLE + survey + (OTHER if other else "") + (f"#{head}" if head else "")
+    return TABLE + survey + (OTHER if other else "") + (f":{head}" if head else "")
 
 
 class PublicKeys:
@@ -69,14 +74,14 @@ class PublicKeys:
     def __init__(self, natives):
         self.series: set = set()
         self._whole: dict = {}                     # survey -> [whole-survey ids]
-        self._parts: dict = {}                     # survey -> {head: id}
+        self._parts: dict = {}                     # survey -> {head: [ids]}
         for n in natives:
             if not n.startswith(TABLE):
                 self.series.add(n)
                 continue
             sv, head, _other = parse_table(n)      # raises on a form it does not know
             if head:
-                self._parts.setdefault(sv, {})[head] = n
+                self._parts.setdefault(sv, {}).setdefault(head, []).append(n)
             else:
                 self._whole.setdefault(sv, []).append(n)
         self._lens = {sv: sorted({len(h) for h in p}) for sv, p in self._parts.items()}
@@ -89,7 +94,8 @@ class PublicKeys:
         out = [series_id] if series_id in self.series else []
         out += self._whole.get(sv, ())
         parts = self._parts.get(sv, {})
-        out += [parts[series_id[:n]] for n in self._lens.get(sv, ()) if series_id[:n] in parts]
+        for n in self._lens.get(sv, ()):
+            out += parts.get(series_id[:n], ())
         return out
 
 

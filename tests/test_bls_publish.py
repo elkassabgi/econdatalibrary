@@ -8,6 +8,7 @@ import datetime as dt
 import io
 import json
 import os
+import re
 import sqlite3
 import sys
 
@@ -32,7 +33,7 @@ CU = [("CUUR0000SA0", "2023-01-01", 299.170, "M01"), ("CUUR0000SA0", "2023-12-01
       ("CUSR0000SA0", "2023-12-01", 308.735, "M12"),
       ("CUUS0000SA0", "2023-01-01", 302.408, "S01"), ("CUUS0000SA0", "2023-12-31", 304.702, "S03"),
       ("CUUA0000XX1", "2022-12-31", 5.0, "A01")]
-CH = [("CHU00X#A1", "2010-12-31", 10.0, "A01"), ("CHU00X#A2", "2010-12-31", 1e-05, "A01"),
+CH = [("CHU00X_A1", "2010-12-31", 10.0, "A01"), ("CHU00X_A2", "2010-12-31", 1e-05, "A01"),
       ("CHU01XXA1", "2010-12-31", 1234567.0, "A01"), ("CHU01XXA1", "2011-12-31", 2.0, "A01")]
 SERIES_FILE = ("series_id\tarea_code\titem_code\tseasonal\tperiodicity_code\tbase_code\tbase_period\tseries_title\t"
                "footnote_codes\tbegin_year\tbegin_period\tend_year\tend_period\r\n"
@@ -125,7 +126,7 @@ def w(tmp_path, monkeypatch):
     return World(tmp_path, monkeypatch)
 
 
-UNITS = ["CUSR0000SA0", "CUUA0000XX1", "CUUR0000SA0", "CUUS0000SA0", "table:ch#CHU00", "table:ch#CHU01",
+UNITS = ["CUSR0000SA0", "CUUA0000XX1", "CUUR0000SA0", "CUUS0000SA0", "table:ch:CHU00", "table:ch:CHU01",
          "table:cu:other"]
 
 
@@ -135,19 +136,20 @@ def lines(body: bytes) -> list:
 
 # ---- the ids and the period rule ----------------------------------------------------------------------------------
 def test_the_id_grammar():
-    assert ids.parse_table("table:ca#CA#0") == ("ca", "CA#0", False), "only the first # separates"
+    assert ids.parse_table("table:ca:CAU-0") == ("ca", "CAU-0", False)
+    assert ids.parse_table("table:la:other:LAUST01") == ("la", "LAUST01", True)
     assert ids.parse_table("table:cu:other") == ("cu", None, True)
-    assert ids.survey_of("table:ca#XYZ") == "ca" and ids.survey_of("CUUR0000SA0") == "cu"
-    for bad in ("table:", "table:cu#", "table:cux", "table:CU", "CUUR0000SA0", "table:cu:others"):
+    assert ids.survey_of("table:ca:XYZ") == "ca" and ids.survey_of("CUUR0000SA0") == "cu"
+    for bad in ("table:", "table:cu#A", "table:cu:", "table:cu:a", "table:cu:A:B", "table:cu:other:", "table:cu\n", "table:cux", "table:CU", "CUUR0000SA0", "table:cu:others"):
         with pytest.raises(ValueError):
             ids.parse_table(bad)
 
 
 def test_every_public_id_that_serves_a_changed_series_is_named():
-    k = ids.PublicKeys(["CUUR0000SA0", "table:cu:other", "table:nw", "table:ch#CHU0", "table:ch#CHU00"])
+    k = ids.PublicKeys(["CUUR0000SA0", "table:cu:other", "table:nw", "table:ch:CHU0", "table:ch:CHU00"])
     assert k.of("CUUR0000SA0") == ["CUUR0000SA0", "table:cu:other"]
     assert k.of("CUUR0000SA1") == ["table:cu:other"]
-    assert k.of("NWU1") == ["table:nw"] and k.of("CHU00X#A1") == ["table:ch#CHU0", "table:ch#CHU00"]
+    assert k.of("NWU1") == ["table:nw"] and k.of("CHU00X_A1") == ["table:ch:CHU0", "table:ch:CHU00"]
     assert ids.public_keys_for("NWU1", {"table:nw"}) == ["table:nw"]
     assert k.of("CHU") == [] and k.of("LNS14000000") == [] and k.surveys() == {"cu", "nw", "ch"}
     with pytest.raises(ValueError):
@@ -233,7 +235,7 @@ def test_rows_titles_units_dates(w):
     assert json.loads(s["metadata"])["seasonal_adjustment"] == "seasonally adjusted"
     bare = r["bls:CUUS0000SA0"]                                     # BLS's file does not describe it
     assert bare["title"] == "Consumer Price Index, series CUUS0000SA0" and bare["unit"] is None
-    assert bare["frequency"] == "S" and r["bls:table:ch#CHU00"]["frequency"] == "A"
+    assert bare["frequency"] == "S" and r["bls:table:ch:CHU00"]["frequency"] == "A"
     assert r["bls:table:cu:other"]["frequency"] is None, "two frequencies in one file"
     found = w.rows("SELECT series_id, count(*) AS n FROM series_fts GROUP BY 1 ORDER BY 1")
     assert [(x["series_id"], x["n"]) for x in found] == [(k, 1) for k in sorted(r)]
@@ -271,7 +273,7 @@ def test_a_dry_run_writes_nothing(w):
 
 def test_no_row_without_its_csv(w):
     w.run("derive")
-    os.remove(w.tmp / "csv" / bp.csv_key("table:ch#CHU01"))
+    os.remove(w.tmp / "csv" / bp.csv_key("table:ch:CHU01"))
     n = len(w.rows())
     with pytest.raises(RuntimeError, match="CHU01"):
         w.run("catalogue")
@@ -369,7 +371,7 @@ def test_one_bad_survey_does_not_stop_the_others(w):
     assert w.run("sync") == 1 and w.downloads == ["cu"], "BLS's file does not describe the new series yet"
     assert w.rows("SELECT 1 FROM series WHERE series_id='bls:CUUR0000SA1'")
     write_store(w.store, "ch", CH + [("CHU02XXA1", "2012-12-31", 2.0, "A01")])
-    assert w.run("sync") == 0 and w.rows("SELECT 1 FROM series WHERE series_id='bls:table:ch#CHU02'")
+    assert w.run("sync") == 0 and w.rows("SELECT 1 FROM series WHERE series_id='bls:table:ch:CHU02'")
 
 
 # ---- what must not become public by itself ------------------------------------------------------------------------
@@ -644,7 +646,7 @@ def test_states_are_single_series_and_every_table_stays_complete(w):
                                       "LAUST010000000000003\tU\tUnemployment Rate: Alabama (U)\r\n", encoding="utf-8",
                                       newline="")
     assert w.run("derive") == 3 and w.run("catalogue") == 3, "cu and ch are not decided here"
-    units = ["LAUST010000000000003", "table:la#LAUCN01", "table:la#LAUST01"]
+    units = ["LAUST010000000000003", "table:la:LAUCN01", "table:la:LAUST01"]
     assert sorted(bp.read_units(str(w.tmp / "out"), "la")[1]) == units
     for u in units:
         assert w.csv(u) == derive_csv._series_csv_bytes("bls:" + u), u
@@ -652,7 +654,100 @@ def test_states_are_single_series_and_every_table_stays_complete(w):
     assert len(lines(w.csv(units[1]))) == len(lines(w.csv(units[2]))) == 3, "the averages are in the tables"
     rows = {r["series_id"]: r for r in w.rows()}
     assert rows["bls:LAUST010000000000003"]["title"].startswith("Unemployment Rate: Alabama")
-    assert "states and metropolitan areas also have their own series" in rows["bls:table:la#LAUCN01"]["title"]
+    assert "states and metropolitan areas also have their own series" in rows["bls:table:la:LAUCN01"]["title"]
+
+
+# ---- tables that carry the name of their place (oe) -------------------------------------------------------------------
+OE = [("OEUS010000000000000000001", "2025-12-31", 2.0, "A01"), ("OEUS010000000000011101104", "2025-12-31", 3.0, "A01"),
+      ("OEUN000000000000000000001", "2025-12-31", 9.0, "A01")]
+OE_GRAIN = {"decided": True, "grain": "table", "prefix": 12, "name": "Occupation Employment Statistics",
+            "name_from": "area_code"}
+
+
+def oe_meta(w, *more):
+    rows = ["series_id\tseasonal\tstate_code\tarea_code\tseries_title", "OEUS010000000000000000001  \tU\t01\t0100000\ta",
+            "OEUS010000000000011101104  \tU\t01\t0100000\tb", "OEUN000000000000000000001  \tU\t00\t0000000\tc", *more]
+    (w.meta / "oe.series").write_text("\r\n".join(rows) + "\r\n", encoding="utf-8", newline="")
+    (w.meta / "oe.area").write_text("state_code\tarea_code\tareatype_code\tarea_name\r\n01\t0100000\tS\tAlabama\r\n"
+                                    "00\t0000000\tN\tNational\r\n", encoding="utf-8", newline="")
+
+
+def test_a_table_is_named_after_its_state(w):
+    write_store(w.store, "oe", OE)
+    w.decide({"oe": OE_GRAIN})
+    oe_meta(w)
+    assert w.run("derive") == 3 and w.run("catalogue") == 3, "cu and ch are not decided here"
+    rows = {r["series_id"]: r for r in w.rows() if ":oe" in r["series_id"]}
+    assert {k: (r["title"], r["geography"]) for k, r in rows.items()} == {
+        "bls:table:oe:OEUS01000000": ("Occupation Employment Statistics: Alabama, all series that start with OEUS01000000",
+                                      "Alabama"),
+        "bls:table:oe:OEUN00000000": ("Occupation Employment Statistics: National, all series that start with OEUN00000000",
+                                      "National")}
+
+
+def test_a_table_without_the_name_of_its_place_gets_no_row(w):
+    write_store(w.store, "oe", OE)
+    w.decide({"oe": OE_GRAIN})
+    oe_meta(w, "OEUS010000000000099999904  \tU\t02\t0200000\ta second place in one table")
+    assert w.run("derive") == 3
+    with pytest.raises(RuntimeError, match="OEUS01000000 - no row without a name"):
+        w.run("catalogue", apply=False)
+    assert not [r for r in w.rows() if ":oe" in r["series_id"]]
+
+
+@pytest.mark.parametrize("change", [{"grain": "series"}, {"prefix": 0}])
+def test_a_wrong_name_from_entry_is_refused(w, change):
+    w.decide({"oe": {**OE_GRAIN, **change}})
+    with pytest.raises(ValueError, match="name_from"):
+        bp.load_grain(str(w.grain))
+
+
+def test_the_averages_can_be_split_by_place(w):
+    write_store(w.store, "la", LA)
+    w.decide({"la": {"decided": True, "grain": "series", "other_prefix": 7, "name": "Local unemployment"}})
+    assert w.run("derive") == 3 and w.run("catalogue") == 3, "cu and ch are not decided here"
+    units = ["LAUCN010010000000003", "LAUST010000000000003", "table:la:other:LAUCN01", "table:la:other:LAUST01"]
+    assert sorted(bp.read_units(str(w.tmp / "out"), "la")[1]) == units
+    for u in units:
+        assert w.csv(u) == derive_csv._series_csv_bytes("bls:" + u), u
+    rows = {r["series_id"]: r["title"] for r in w.rows()}
+    assert rows["bls:table:la:other:LAUST01"] == \
+        "Local unemployment: annual averages and other secondary periods, series that start with LAUST01"
+    k = ids.PublicKeys(units)
+    assert k.of("LAUST010000000000003") == ["LAUST010000000000003", "table:la:other:LAUST01"]
+    w.decide({"la": {**MIXED, "other_prefix": 7}})
+    with pytest.raises(ValueError, match="other_prefix"):
+        bp.load_grain(str(w.grain))
+
+
+def test_the_dry_run_counts_the_titles_that_are_not_unique(w, capsys):
+    (w.meta / "cu.series").write_text(SERIES_FILE.replace(", seasonally adjusted", "").replace("\tS\tR", "\tU\tR"),
+                                      encoding="utf-8", newline="")
+    assert w.run("derive") == 0 and w.run("catalogue", apply=False) == 0
+    got = json.loads((w.tmp / "out" / "dryrun_cu.json").read_text(encoding="utf-8"))
+    assert got["same_title"] == 2 and got["most_used_title"][1] == 2 and got["without_words"] == 2
+    assert "cu: 2 of 5 rows have a title that another row has too" in capsys.readouterr().out
+
+
+def test_a_new_table_larger_than_an_excel_sheet_is_refused_and_an_old_one_is_named(w, monkeypatch, capsys):
+    monkeypatch.setattr(bp, "SHEET_ROWS", 2)
+    assert w.run("derive") == 0
+    with pytest.raises(RuntimeError, match="split it"):
+        w.run("catalogue", apply=False)
+    monkeypatch.setattr(bp, "SHEET_ROWS", 1_048_575)
+    w.publish()
+    monkeypatch.setattr(bp, "SHEET_ROWS", 2)
+    capsys.readouterr()
+    assert w.run("catalogue", apply=False) == 0
+    assert "do not fit in one Excel sheet" in capsys.readouterr().out
+
+
+def test_no_public_id_of_a_table_is_refused_by_the_withheld_list():
+    with open(os.path.join(bp.ROOT, "api", "worker", "src", "withheld.ts"), encoding="utf-8") as fh:
+        rule = re.search(r"WITHHELD_ID_RE = /(.+)/;", fh.read()).group(1)
+    for n in ("table:oe:OEUS01000000", "table:la:other:LAUST01", "table:nw"):
+        assert re.match(rule, "bls:" + n) and ids.parse_table(n)
+    assert not re.match(rule, "bls:table:oe#OEUS01000000")
 
 
 @pytest.mark.parametrize("change", [{"grain": "series"}, {"note": None}, {"single": ["CNUST"]}, {"single": ["LA'x"]}])
@@ -745,3 +840,12 @@ def test_the_committed_grain_file_is_valid_and_decides_nothing_yet():
     assert bp.load_grain() == {}, "the owner of the grain sets decided=true after the count; then change this test"
     with open(bp.GRAIN, encoding="utf-8") as fh:
         assert set(bc.FORCE_SERIES) <= {k for k, v in json.load(fh)["surveys"].items() if v["grain"] == "series"}
+
+
+def test_the_grain_that_was_decided_on_2026_12_24():
+    with open(bp.GRAIN, encoding="utf-8") as fh:
+        g = json.load(fh)["surveys"]
+    assert (g["is"]["grain"], g["is"]["prefix"], g["cx"]["grain"], g["oe"]["prefix"], g["oe"]["name_from"]) == \
+        ("table", 8, "series", 12, "area_code")
+    assert sorted(k for k, e in g.items() if e["grain"] is None) == ["cs", "kx", "nc", "oa", "xx"], "not in the store"
+    assert max(e.get("prefix") or 0 for e in g.values()) <= 14, "BLS_HEAD_MAX of api/worker/src/blsTables.ts"
