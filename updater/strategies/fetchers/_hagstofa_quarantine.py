@@ -5,7 +5,7 @@ changed set (fail closed) and is named in the note, like the scheme holds.
 WHY A LIST. The fetcher compares a fetch with the STORE. Damage merged before the shift and re-code guards
 existed (R1124, R1130, R1140) sits in the store itself, so every later merge into such a table would publish
 it through Route B's changed set. It shows only when the store is compared with the SERVED copy, which the
-fetcher never reads. The 37 entries are the re-derive planner's E3 set (instrument 3: store vs served revised
+fetcher never reads. The entries come from the re-derive planner's E3 set of 37 (instrument 3: store vs served revised
 cells, 2026-10-24 pin 20261024T032144Z, R2 store copy md5 == ETag): OFFSET = revised values equal to a
 neighbour's served value (SKO02102: 1,143 of 1,143 at school code -1, the R1124 renumbering); RESCALE = a
 uniform store/served ratio (UMH31220, UMH31230: median exactly 2.000 at 2023-12-31); SPLICE = a large median
@@ -15,6 +15,10 @@ CSV, publishing a damaged one costs wrong data.
 
 An entry is REMOVED only by a review that clears the table (or after its clean re-pull, R22), in the same PR
 as the evidence. Never add or remove one without the measurement that justifies it.
+
+REMOVED 2026-12-24, five tables: THJ05151, THJ05171, THJ05251, THJ05271, UTA04010. Each was loaded whole from the
+publisher again and compared with the stored rows (R2 store of the same day): every series, date and value is equal,
+with no row on one side only (2,828, 2,408, 2,688, 2,296 and 18,252 rows). What was flagged is what the publisher shows.
 """
 
 QUARANTINE: dict[str, str] = {
@@ -34,20 +38,12 @@ QUARANTINE: dict[str, str] = {
         'E3 2026-10-24: 29 revised cells vs served; JUMP 4 of 44',
     'ICE:Efnahagur:fjaropinber:fjarmal_opinber:fjarmal_arsfj:THJ05811.px':
         'E3 2026-10-24: 21 revised cells vs served; SPLICE 9.1% / 20',
-    'ICE:Efnahagur:fjaropinber:fjarmal_opinber:fjarmal_opinber:THJ05151.px':
-        'E3 2026-10-24: 48 revised cells vs served; JUMP 5 of 101',
-    'ICE:Efnahagur:fjaropinber:fjarmal_opinber:fjarmal_opinber:THJ05171.px':
-        'E3 2026-10-24: 31 revised cells vs served; JUMP 3 of 86',
     'ICE:Efnahagur:fjaropinber:fjarmal_opinber:fjarmal_opinber:THJ05181.px':
         'E3 2026-10-24: 28 revised cells vs served; SPLICE 9.1% / 26',
     'ICE:Efnahagur:fjaropinber:fjarmal_rikissjods:THJ05221.px':
         'E3 2026-10-24: 50 revised cells vs served; SPLICE 5.1% / 48',
-    'ICE:Efnahagur:fjaropinber:fjarmal_rikissjods:THJ05251.px':
-        'E3 2026-10-24: 0 revised cells vs served; JUMP 3 of 96',
     'ICE:Efnahagur:fjaropinber:fjarmal_rikissjods:THJ05267.px':
         'E3 2026-10-24: 0 revised cells vs served; JUMP 4 of 90',
-    'ICE:Efnahagur:fjaropinber:fjarmal_rikissjods:THJ05271.px':
-        'E3 2026-10-24: 0 revised cells vs served; JUMP 5 of 82',
     'ICE:Efnahagur:fjaropinber:fjarmal_rikissjods:THJ05281.px':
         'E3 2026-10-24: 28 revised cells vs served; SPLICE 9.4% / 26',
     'ICE:Efnahagur:thjodhagsreikningar:fjarmalareikningar:fjarmalareikningar:THJ10001.px':
@@ -64,8 +60,6 @@ QUARANTINE: dict[str, str] = {
         'E3 2026-10-24: 12 revised cells vs served; JUMP 14 of 506',
     'ICE:Efnahagur:utanrikisverslun:1_voruvidskipti:01_voruskipti:UTA06203.px':
         'E3 2026-10-24: 9 revised cells vs served; SPLICE 6.0% / 6',
-    'ICE:Efnahagur:utanrikisverslun:2_thjonusta:thjonusta:UTA04010.px':
-        'E3 2026-10-24: 0 revised cells vs served; JUMP 38 of 1404',
     'ICE:Samfelag:launogtekjur:2_lvt:2_arsfjordungstolur:LAU04109.px':
         'E3 2026-10-24: 46 revised cells vs served; SPLICE 18.2% / 38',
     'ICE:Samfelag:skolamal:2_grunnskolastig:0_gsNemendur:SKO02102.px':
