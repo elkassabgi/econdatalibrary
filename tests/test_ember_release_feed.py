@@ -255,6 +255,12 @@ def test_a_notice_for_a_file_that_we_never_took_is_no_error(monkeypatch, tmp_pat
     assert f"never_ours: a file that we never took, ended by Ember, new address {HOST}somewhere/else.csv" in capsys.readouterr().out
 
 
+def test_a_notice_for_a_file_with_public_series_is_an_error_also_when_our_copy_is_not_there(monkeypatch, tmp_path):
+    res = go(monkeypatch, tmp_path, {NEW_Y: BOTH[NEW_Y], MONTHLY: notice("somewhere/else")})
+    assert not os.path.exists(os.path.join(str(tmp_path), MONTHLY + ".parquet"))
+    assert res.status == "partial" and f"{MONTHLY}: Ember replaced this file, new address {HOST}somewhere/else.csv" in res.error, res.error
+
+
 @pytest.mark.parametrize("addr, name", [("generation/outputs/release_generation_monthly_v3", MONTHLY),
                                         (NEW_Y, MONTHLY), ("somewhere/else", "price_daily")])
 def test_a_notice_with_another_address_is_an_error_with_that_address(monkeypatch, tmp_path, addr, name):
