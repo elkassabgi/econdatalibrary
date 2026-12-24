@@ -46,9 +46,22 @@ def wide(freq, periods, places=PLACES, sources=SOURCES, plus=0.0, cols=COLS):
     return "\n".join(out) + "\n"
 
 
-def notice(name):
-    return ('notice,new_url\n"This file is no longer updated. Download the latest data from new_url, or use the '
-            f'Ember API",{HOST}{name}.csv\n')
+def notice(name, page="monthly-electricity-data"):
+    """The text that Ember publishes; test_the_notices_are_the_published_bytes compares it with the real files."""
+    return ('notice,new_url\n"This file is no longer updated. Download the latest data from new_url, or use the Ember API: '
+            f'https://ember-energy.org/data/api/. Documentation: https://ember-energy.org/data/{page}/",{HOST}{name}.csv\n')
+
+
+NEW_US = "generation/outputs/release_us_subnational_generation_"
+# sha256 of the six published notices, read on 2026-12-24T20:38Z (the europe_ files are equal to the plain ones)
+PUBLISHED = {
+    YEARLY: ("7d02465d2c89eb1d9be5b6b1cc99c90880fb300e7e9a4074275d90d8b4469736", NEW_Y, "yearly-electricity-data"),
+    "europe_" + YEARLY: ("7d02465d2c89eb1d9be5b6b1cc99c90880fb300e7e9a4074275d90d8b4469736", NEW_Y, "yearly-electricity-data"),
+    MONTHLY: ("03ce169ef69640cb786e2e87e2b8567aa518f0cec07dff933977f97eeaec6b66", NEW_M, "monthly-electricity-data"),
+    "europe_" + MONTHLY: ("03ce169ef69640cb786e2e87e2b8567aa518f0cec07dff933977f97eeaec6b66", NEW_M, "monthly-electricity-data"),
+    "us_" + YEARLY: ("7d506dad7484f6892d413e3d54653bb2872dfc4f498a3ddfbe3672b665305182", NEW_US + "yearly", "us-electricity-data"),
+    "us_" + MONTHLY: ("07530df1587a2fbcef937a7a611b9d6ec5b29e7d6f92fd6de852fc13f6ca48a7", NEW_US + "monthly", "us-electricity-data"),
+}
 
 
 def old_long(freq, rows):
@@ -213,12 +226,43 @@ def test_a_notice_that_names_the_file_we_read_is_good(monkeypatch, tmp_path, cap
     assert f"{MONTHLY}: ended by Ember, we read {DS_M} instead" in capsys.readouterr().out
 
 
+def test_the_notices_are_the_published_bytes():
+    import hashlib
+    for name, (sha, new, page) in PUBLISHED.items():
+        text = notice(new, page).encode()
+        assert hashlib.sha256(text).hexdigest() == sha, name
+        assert ig.notice_address(ig.read_csv_bytes(text)) == f"{HOST}{new}.csv", name
+
+
+def test_the_six_published_notices_are_no_error_beside_the_files_that_they_name(monkeypatch, tmp_path, capsys):
+    """The state of Ember's bucket on 2026-12-24, with old rows of all six files in our store."""
+    old = {n: old_long("A" if YEARLY in n else "M", [("World", "", 2025 if YEARLY in n else "2026-09-01", *GEN, 1.0)])
+           for n in PUBLISHED}
+    go(monkeypatch, tmp_path, old)
+    us = {NEW_US + "yearly": wide("A", [2025]), NEW_US + "monthly": wide("M", ["2026-10-01"])}
+    ended = {n: notice(new, page) for n, (_s, new, page) in PUBLISHED.items()}
+    res = go(monkeypatch, tmp_path, {**BOTH, **us, **ended}, "v2")
+    out = capsys.readouterr().out
+    assert res.status == "ok" and all(f"{n}: ended by Ember, we read" in out for n in PUBLISHED), res.error
+    gone = {**BOTH, **ended}                          # the two files for the US states are not in the list
+    res = go(monkeypatch, tmp_path, gone, "v2")
+    assert res.status == "partial" and res.error.count("we do not read it") == 2 and "us_" + YEARLY in res.error
+
+
+def test_a_notice_for_a_file_that_we_never_took_is_no_error(monkeypatch, tmp_path, capsys):
+    res = go(monkeypatch, tmp_path, {**BOTH, "never_ours": notice("somewhere/else")})
+    assert res.status == "ok" and "never_ours" in side(tmp_path), res.error
+    assert f"never_ours: a file that we never took, ended by Ember, new address {HOST}somewhere/else.csv" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("addr, name", [("generation/outputs/release_generation_monthly_v3", MONTHLY),
                                         (NEW_Y, MONTHLY), ("somewhere/else", "price_daily")])
 def test_a_notice_with_another_address_is_an_error_with_that_address(monkeypatch, tmp_path, addr, name):
+    if name == "price_daily":                                      # a file of ours that moved
+        go(monkeypatch, tmp_path, {name: old_long("A", [("World", "", 2025, *GEN, 1.0)])}, "v0")
     res = go(monkeypatch, tmp_path, {**BOTH, name: notice(addr)})
     assert res.status == "partial" and f"{HOST}{addr}.csv" in res.error and name in res.error, res.error
-    assert name not in side(tmp_path)
+    assert not side(tmp_path).get(name, "").startswith("v1")
     assert E.public_keys(MONTHLY) <= {k for k, _d in stored(tmp_path, MONTHLY)}, "the other files must go on"
 
 

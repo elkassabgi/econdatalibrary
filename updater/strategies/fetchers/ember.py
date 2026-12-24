@@ -18,8 +18,8 @@ THE PUBLIC SERIES (2026-12-24). All 60 resolve from two stored files, yearly_ an
 monthly_full_release_long_format. On 2026-11-02 Ember replaced those files by a one-row notice with a new
 address; this fetcher called the notice "empty", stored its stamp and said ok, and the series stood still.
 Now the global release files feed the two stored files (ig.RELEASE_FEEDS) under the old series_key values, with a
-stamp of their own in the sidecar ("feed:<dataset id>"). A notice is good only when it names the file that we read
-instead; every other notice, a file without a data row, and a held file that parses to 0 rows are
+stamp of their own in the sidecar ("feed:<dataset id>"). A notice is good when it names the file that we read
+instead. When it stands in the place of a file that we never took, it is one line in the log. Every other notice, a file without a data row, and a held file that parses to 0 rows are
 named errors, with the new address, on each pass until somebody acts.
 
 What the two stored files hold now: every measure that Ember still gives under the same name follows the new
@@ -279,12 +279,19 @@ def update(unit, since) -> Result:
             sidecar[FEED + ds_id] = cur_v      # advance ONLY after a clean publish that lost nothing
 
     def _notice(ds_id: str, addr: str, cur_v: str) -> None:
-        """Ember replaced this file by a notice. Good only when we read the file that it names."""
+        """Ember replaced this file by a notice. A file of ours that moved is good only when we read the file that the
+        notice names. A file that we never took (no stored file, no public series) is a line in the log: nothing of
+        ours stands still, and its successor is an addition that a person can decide on."""
         name = ig.notice_object(addr)
         new_ds = ig.dataset_id(name) if name in objects else ""
         want = fed_by.get(ds_id)
         if new_ds and (want is None or new_ds == want):
             print(f"[ember] {ds_id}: ended by Ember, we read {new_ds} instead", flush=True)
+            sidecar[ds_id] = cur_v
+            return
+        if want is None and not blob.exists(os.path.join(out_dir, ds_id.replace("/", "__") + ".parquet")):
+            print(f"[ember] {ds_id}: a file that we never took, ended by Ember, new address {addr or 'not given'}",
+                  flush=True)
             sidecar[ds_id] = cur_v
             return
         tally.transient_unit(f"{ds_id}: Ember replaced this file, new address {addr or 'not given'}; "
