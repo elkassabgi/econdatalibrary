@@ -44,8 +44,12 @@ FETCHER_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 NO_ROTATION_REVIEWED = {
     "bea", "bis", "boc", "comtrade", "cso", "dst", "eia", "ember",
     "fed_board", "idb", "ksh_stadat", "snb", "stats_nz", "zillow",
-    "imf_imts_direct",
+    "imf_imts_direct", "insee_bdm",
 }
+# insee_bdm ADDED 2026-12-24, loop read: the budget bounds only the requests for a FULL history. Every flow is asked for its
+# newest year in every pass, so no flow is left out. The day of each merged full answer is kept for each flow
+# (_full_history.json, written after the merge), and a flow with an answer younger than FULL_DAYS is not asked in full again.
+# So the next pass starts its full requests at the first flow without one; a deferred flow makes the pass partial and is named.
 # imf_imts_direct ADDED 2026-10-30 (PLAN R10.3 step 4), loop read: run_sliced walks a fixed list of ~10
 # period slices, but every finished slice is kept on disk with a marker record (bounds, fetch time,
 # rows), and a later pass skips each kept slice before its stop check - so each pass starts at the

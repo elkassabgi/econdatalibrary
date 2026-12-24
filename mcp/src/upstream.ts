@@ -120,7 +120,7 @@ export async function errorDetail(r: Response): Promise<string> {
 }
 
 /** The 5xx answers that the contract defines (api/CONTRACT.md). Any other one is a fault inside the service: its text helps no user and is not relayed. */
-const CONTRACT_5XX = new Set(["resolver_empty", "data_unavailable"]);
+const CONTRACT_5XX = new Set(["not_migrated", "resolver_empty", "data_unavailable"]);
 
 export function relayDetail(status: number, d: { error?: string; detail?: string } | null, what: string, advice = ""): ToolResult {
   if (status >= 500 && !CONTRACT_5XX.has(d?.error ?? "")) {

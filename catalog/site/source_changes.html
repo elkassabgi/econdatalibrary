@@ -3,11 +3,11 @@
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="google-site-verification" content="JPQLV9lmydtD2e7IQ62JihpAvow7pUjLlTVUyAaKlSo">
 <title>Source Changes — Econ Data Library</title>
-<meta name="description" content="Changes publishers have made or announced to the datasets in the Econ Data Library, with what each one means for the data.">
+<meta name="description" content="Changes to the datasets in the Econ Data Library, made or announced by their publishers or made by this library, with what each one means for the data.">
 <meta name="author" content="Ahmed Elkassabgi">
 <link rel="canonical" href="https://econdatalibrary.com/source_changes">
 <meta property="og:title" content="Source Changes">
-<meta property="og:description" content="Changes publishers have made or announced to the datasets in the Econ Data Library, with what each one means for the data.">
+<meta property="og:description" content="Changes to the datasets in the Econ Data Library, made or announced by their publishers or made by this library, with what each one means for the data.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://econdatalibrary.com/source_changes">
 <meta property="og:site_name" content="Econ Data Library">
@@ -18,7 +18,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://econdatalibrary.com/assets/og-image.png">
 <meta name="twitter:title" content="Source Changes">
-<meta name="twitter:description" content="Changes publishers have made or announced to the datasets in the Econ Data Library, with what each one means for the data.">
+<meta name="twitter:description" content="Changes to the datasets in the Econ Data Library, made or announced by their publishers or made by this library, with what each one means for the data.">
 <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -220,7 +220,7 @@ display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap
   fetch(API+"/v1/stats?h="+Math.floor(Date.now()/3600000)).then(function(r){if(!r.ok)throw 0;return r.json();}).then(function(d){
     document.getElementById('sb-dot').style.color='#059669';
     document.getElementById('sb-text').textContent='All systems operational';
-    document.getElementById('sb-site').textContent='Website updated: '+fdate('2026-11-18');
+    document.getElementById('sb-site').textContent='Website updated: '+fdate('2026-12-24');
   }).catch(function(){
     document.getElementById('sb-dot').style.color='#d97706';
     document.getElementById('sb-text').textContent='Status check unavailable';
@@ -230,10 +230,12 @@ display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap
 <section style="background: var(--navy); color: #fff; padding: 3rem 0;">
   <div class="container-narrow">
     <h1 style="color:#fff; margin-bottom:0.5rem;">Source Changes</h1>
-    <p style="color: rgba(255,255,255,0.7); font-size:1.1rem; margin:0;">Changes that publishers have made or announced to the datasets this library carries: a dataset ended, an API moved, series re-coded or re-based. Each entry links to the publisher&rsquo;s own notice and says what it means for our copy.</p>
+    <p style="color: rgba(255,255,255,0.7); font-size:1.1rem; margin:0;">Changes that publishers have made or announced to the datasets this library carries: a dataset ended, an API moved, series re-coded or re-based. Each such entry links to the publisher&rsquo;s own notice and says what it means for our copy. A change that this library made itself, and a fault in our own copy, are marked as such.</p>
   </div>
 </section>
 <div class="wrap">
+<div style="border:1px solid var(--g200);border-radius:12px;padding:1rem 1.2rem;margin:0 0 1rem"><p style="margin:0 0 .35rem;color:var(--g500);font-size:.9rem">2026-12-24 &middot; In effect &middot; <a href="cbs_nl.html"><code>cbs_nl</code></a></p><p style="margin:0 0 .35rem">This is our own change, not one of the publisher. Statistics Netherlands gives months, quarters, half-years and years of the same figure in one table, each with its own period code (see the link for one table). Our older files put them all in one series.</p><p style="margin:0 0 .35rem"><strong>For this library:</strong> When we have read a table again, each frequency has its own series_id: one keeps the old series_id, each other one has a mark such as :period_type=JJ (years) or :period_type=KW (quarters). Tables change one by one. Table ids and download addresses stay the same. If your code filters on series_id, add the marked ones.</p><p style="margin:0"><a href="https://opendata.cbs.nl/ODataApi/odata/82242NED/Perioden" rel="noopener">Publisher&rsquo;s notice</a></p></div>
+<div style="border:1px solid var(--g200);border-radius:12px;padding:1rem 1.2rem;margin:0 0 1rem"><p style="margin:0 0 .35rem;color:var(--g500);font-size:.9rem">2026-12-24 &middot; Handled &middot; <a href="cso.html"><code>cso</code></a></p><p style="margin:0 0 .35rem">27 older tables of the Irish statistics office (CSO) were not complete in this library, and in all of them the name of one column was missing. We loaded the 27 tables again from CSO. All values of CSO are there now, and each row names each column. We also corrected the dates in five tables: A0209, B0209, CD820, NQQ34 and NQQ38.</p><p style="margin:0 0 .35rem"><strong>For this library:</strong> The series ids in these files are new, because each now names the missing column. Table ids and download addresses stay the same. If you saved one of these files before, please download it again. The tables: A0207, A0208, A0209, B0207, B0208, B0209, B0212, C0424, C0427, C0429, C0438, CD820, E1004, E1018, E1033, E1036, E1037, E1038, E1039, E1042, E1043, E7043, NAA02, NAA03, NAA04, NQQ34, NQQ38.</p><p style="margin:0">This library made this change; the publisher did not.</p></div>
 <div style="border:1px solid var(--g200);border-radius:12px;padding:1rem 1.2rem;margin:0 0 1rem"><p style="margin:0 0 .35rem;color:var(--g500);font-size:.9rem">2026-11-10 &middot; In effect &middot; <a href="noaa.html"><code>noaa</code></a></p><p style="margin:0 0 .35rem">This is our own measurement; the notice does not mention it. In NCEI&#x27;s files as of 10 November 2026, some Canadian stations and elements that we catalogued are missing in either id form, and some Canadian stations are present that our catalogue does not list.</p><p style="margin:0 0 .35rem"><strong>For this library:</strong> 7,970 catalogued Canadian series keep their August 2026 data and will not update: 7,808 are on 280 stations that NCEI no longer publishes, and 162 are elements that NCEI no longer publishes. About 1,756 Canadian stations (20,942 series) that NCEI publishes under CAN ids are not in this catalogue, so they cannot be downloaded here.</p><p style="margin:0"><a href="https://www.ncei.noaa.gov/pub/data/ghcn/daily/status.txt" rel="noopener">Publisher&rsquo;s notice</a></p></div>
 <div style="border:1px solid var(--g200);border-radius:12px;padding:1rem 1.2rem;margin:0 0 1rem"><p style="margin:0 0 .35rem;color:var(--g500);font-size:.9rem">2026-10-01 &middot; In effect &middot; <a href="noaa.html"><code>noaa</code></a></p><p style="margin:0 0 .35rem">NCEI renamed its Canadian weather stations. In GHCN-Daily version 3.35, released on 1 October 2026, Environment Canada stations moved from network code 0 to network code N, so an id such as CA004047080 is now CAN04047080. The monthly (GSOM) and yearly (GSOY) summaries we carry now use the new ids.</p><p style="margin:0 0 .35rem"><strong>For this library:</strong> We plan to refresh 354,295 Canadian monthly and yearly series, held at their August 2026 data, from 18 November 2026. Series ids and download URLs keep the CA0 form. In each CSV, the series_id value changes from gsom:CA0... to gsom:CAN... (gsoy the same), and active series gain newer data. If your code filters on that column, match the CAN form.</p><p style="margin:0"><a href="https://www.ncei.noaa.gov/pub/data/ghcn/daily/status.txt" rel="noopener">Publisher&rsquo;s notice</a></p></div>
 

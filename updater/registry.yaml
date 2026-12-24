@@ -696,6 +696,13 @@ sources:
     vintage_signal: The 'Modified' timestamp per table from opendata.cbs.nl/ODataCatalog/Tables, compared with _modified.json
       (jobs/ingest_cbs_nl.py repull_verdict). A held table over 25,000,000 rows is re-pulled by the big lane, at most one per
       pass, after the ordinary tables.
+      A table is left alone until 30 minutes after its Modified time (Dutch time) - CBS lists it hours before the release,
+      and in that time some pages give figures beside the names of other rows. After the last page the first page and one in
+      the middle are read again and Modified is asked again; if one of them changed, nothing is kept. SEEN 2026-12-24 - the
+      files with proved wrong names were finished 48 to 31 minutes before the release; none finished after it is proved bad,
+      and we hold none finished more than an hour before it, so the start of the loading time is not known. NOT SEEN - pages
+      that change while Modified stands still. A doubled key and date shows many of these cases, not all (a file without one
+      can hold right figures under a wrong group and date); compare such a table with CBS before you trust it.
     since_param: n/a
     out_paths_note: 'per-table files -- one {tableId}.parquet per CBS table under data/clean_full/cbs_nl/; large tables flush
       {tableId}.part{i}.parquet + {tableId}.ckpt.json, then concatenate and replace the final in one step. THE CRAWLER SENDS
@@ -1049,8 +1056,8 @@ sources:
     refresh_mechanism:
     - overwrite-single-file
     force_refresh_procedure:
-    - rm -f D:/research/econfindatalibrary/data/clean_full/cnb/cnb.parquet ; python.exe D:/research/econfindatalibrary/jobs/ingest_cnb.py   (no
-      raw cache to clear — every year.txt is fetched live each run).
+    - python tools/repair_cnb_history.py build --out <folder> reads every year.txt again, compares it with the stored file
+      and writes nothing to the store; its apply mode replaces the store after a review. Do not delete the stored file.
     incremental_path:
     - Easy. CNB serves per-year files, so true incremental = (1) drop the os.path.exists short-circuit; (2) read existing
       parquet's max obs_date, fetch ONLY year(s) >= that year (just the current year in steady state); (3) the per-row 'seen'

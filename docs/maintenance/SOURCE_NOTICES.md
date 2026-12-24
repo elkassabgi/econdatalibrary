@@ -19,6 +19,16 @@ Not built yet: the desktop schedule (a `-IfDue` wrapper in the guard loop), a se
 daily digest, and the public "Source changes" page (`catalog/source_changes.yaml` rendered by
 `catalog/gen_site.py`). Each one is its own reviewed change.
 
+## Our own changes
+
+The page also holds changes that this library made itself: a repair of dates, or rows that were missing here. Such an entry
+has `own: true` and no `link`, `change` says what we changed, and the page says that the change is ours. It goes in with the
+same review, and only when the repaired files are served.
+
+A fault in our copy that is not repaired yet has `own: fault`: `change` says what is wrong, `effect` what a user can do
+until then, and the page says that the fault is ours. It is published before or together with the repair, and it becomes
+`own: true`, `handled` when the repaired files are served.
+
 ## Rules the code keeps
 
 - **Not a data run.** `notices.yaml` is separate from `registry.yaml`, so it never changes
