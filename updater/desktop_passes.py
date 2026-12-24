@@ -201,6 +201,7 @@ def swap_lines(shown, own, now, split) -> list:
 
 
 GATE_PART = "health gate"                            # the name of that part in run_daily_gate.ps1
+VALUE_PART = "value check"                           # the same, for updater/value_check.py
 PART_WORDS = {
     "ok": "ok",
     "red": "RED",
@@ -217,6 +218,8 @@ def part_lines(parts) -> list:
     for p in parts:
         state = p.get("state")
         words = PART_WORDS.get(state, "NOT MEASURED (unknown state)")
+        if p.get("name") == VALUE_PART and state not in ("ok", "red"):
+            words = "values NOT CHECKED - " + words
         out.append(f"  {'' if state == 'ok' else 'ATTENTION '}{p.get('name')}: {words} "
                    f"({p.get('minutes')} min, limit {p.get('limit_min')} min, logs/{p.get('log')})")
     return out

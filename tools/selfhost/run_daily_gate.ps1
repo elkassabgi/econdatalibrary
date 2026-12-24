@@ -1,5 +1,6 @@
 <#
-    run_daily_gate.ps1 - after T0: the health gate, two data checks and the daily report mail, on this workstation.
+    run_daily_gate.ps1 - after T0: the value check, the health gate, two data checks and the daily report mail, on this
+    workstation. The value check is FIRST: the health gate and the mail read its result. No answer of it stops them.
 
     ASCII ONLY (see tools/run_local_heavy.ps1: Windows PowerShell 5.1 reads a BOM-less .ps1 as ANSI).
 
@@ -22,7 +23,8 @@
 
     EACH PART HAS ITS OWN TIME LIMIT. A part that hangs is killed with its process tree, and the mail NAMES it. The
     next parts and the mail still run. If the full report itself hangs or crashes, a short plain mail goes instead,
-    and it says so. All the limits together stay under 100 minutes.
+    and it says so. All the limits together stay under 110 minutes
+    (15 + 25 + 30 + 20 + 12 + 3 = 105): from 14:05 that is before 16:00, when tools/guard_heartbeat.py wants the mail.
 
     ONE MAIL A DAY. The day is stamped only after the mail service confirmed the mail. daily_mail.py writes
     logs\daily_gate.result.json directly after the send; the next start reads it too, so a runner that was killed
@@ -57,6 +59,7 @@ $RETRY_H    = 2
 
 # name, time limit in minutes, arguments of python. The order is the order they run in.
 $PARTS = @(
+    @{ name = 'value check';         min = 15; py = @('-m', 'updater.value_check', '--save', '--minutes', '12') },
     @{ name = 'health gate';         min = 25; py = @('-m', 'updater.health', '--read-only', '--fail-past-2x-sla') },
     @{ name = 'csv freshness probe'; min = 30; py = @('tools\probe_csv_freshness.py', '--sources', '6', '--sample', '8') },
     @{ name = 'source counts';       min = 20; py = @('tools\selfhost\check_served_counts.py') }
@@ -164,10 +167,14 @@ $env:PYTHONDONTWRITEBYTECODE = '1'
 # The store after T0, whatever this process inherited. With r2 the health gate would call itself the cloud's and leave
 # out every source of this machine (updater/health.py execution_location). The .env file cannot change a value set here.
 $env:AQUEDUCT_BACKEND = 'selfhost'
+# One number for all parts of this run. The health gate and the mail take a value result with this number only, so a
+# check that never started cannot show the result of an earlier try.
+$env:AQUEDUCT_GATE_RUN = $stamp
 
 function Invoke-Part([string]$name, [string[]]$pyArgs, [double]$min) {
     # one child with its own limit -> {name, state, rc, minutes, limit_min, log}. state: ok (exit 0), red (exit 1, the
-    # check's own "I found something"), unmeasured (any other exit, or a traceback: a crash also exits 1), hung (killed)
+    # check's own "I found something"), unmeasured (any other exit, or a program that python could not run to its end: a
+    # traceback, a module that is not there and a syntax error also exit 1), hung (killed)
     $slug = $name -replace '[^a-z]', '_'
     $log = Join-Path $logsDir ("daily_gate_{0}_{1}.log" -f $stamp, $slug)
     $err = $log + '.stderr'
@@ -194,7 +201,7 @@ function Invoke-Part([string]$name, [string[]]$pyArgs, [double]$min) {
     try {
         if ((Test-Path -LiteralPath $err) -and (Get-Item -LiteralPath $err).Length -gt 0) {
             $e = Get-Content -LiteralPath $err -ErrorAction Stop
-            if ($r.state -eq 'red' -and ($e -match '^Traceback \(most recent call last\)')) { $r.state = 'unmeasured' }
+            if ($r.state -eq 'red' -and ($e -match '^Traceback \(most recent call last\)|: No module named |: Error while finding module specification|^(Syntax|Indentation|Tab)Error: ')) { $r.state = 'unmeasured' }
             Add-Content -LiteralPath $log -Value (@('---- stderr ----') + $e) -ErrorAction Stop
         }
         Remove-Item -LiteralPath $err -Force -ErrorAction SilentlyContinue
@@ -211,7 +218,8 @@ try {
         $rec.parts = $done
         Write-Json $status $rec
     }
-    $rec.gate = $done[0].state
+    $gate = @($done | Where-Object { $_.name -eq 'health gate' })          # by name: it is not the first part
+    $rec.gate = if ($gate.Count -eq 1) { $gate[0].state } else { 'missing' }
     Write-Json $partsF ([ordered]@{ day = $day; started = (Iso $now); parts = $done })
 
     $margs = @('tools\selfhost\daily_mail.py', '--parts', 'logs\daily_gate.parts.json',

@@ -859,9 +859,9 @@ LAUNCHER_LISTS = (("--pass", "small"), ("--pass", "big"))    # the lister's argu
 POST_T0_NO_SCHEDULE: dict = {}
 # B39's runner of the daily mail (updater/send_digest.py) and the health gate (updater.health), on the guard loop -IfDue
 DAILY_GATE_RUNNER = "tools/selfhost/run_daily_gate.ps1"
-# what that runner must start, as its code writes it: the gate, the two checks, and the mail
-DAILY_GATE_STARTS = ("'updater.health'", "'tools\\probe_csv_freshness.py'", "'tools\\selfhost\\check_served_counts.py'",
-                     "'tools\\selfhost\\daily_mail.py'")
+# what that runner must start, as its code writes it: the value check, the gate, the two checks, and the mail
+DAILY_GATE_STARTS = ("'updater.value_check'", "'updater.health'", "'tools\\probe_csv_freshness.py'",
+                     "'tools\\selfhost\\check_served_counts.py'", "'tools\\selfhost\\daily_mail.py'")
 
 
 def _guard_starts(code: str, runner: str) -> bool:
