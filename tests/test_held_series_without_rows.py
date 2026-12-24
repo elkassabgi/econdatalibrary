@@ -63,3 +63,30 @@ def test_cnb_a_year_that_we_hold(store, monkeypatch, last, status):
     monkeypatch.setattr(cnb, "_parse_year", lambda text: [("CNB:USD", last, 1.0)] if text else [])
     res = cnb.update(None, None)
     assert res.status == status and (f"{TODAY.year}: a file without a rate, stored rows kept" in (res.error or "")) is (status == "partial"), res
+
+
+def test_imf_weo_an_indicator_that_we_hold_without_values(store, monkeypatch):
+    from updater.strategies.fetchers import imf_weo
+    store("imf_weo.parquet", ["OLD:USA", "GOOD:USA"], dt.date(2024, 12, 31))
+    monkeypatch.setattr(imf_weo.time, "sleep", lambda s: None)
+    good = {"values": {"GOOD": {"USA": {"2024": 1.0}}}}
+    monkeypatch.setattr(imf_weo, "_get_json", lambda url: {"indicators": {"OLD": 1, "NEW": 1, "GOOD": 1}} if url.endswith("/indicators")
+                        else good if url.endswith("/GOOD") else {"api": 1})
+    res = imf_weo.update(None, None)
+    assert res.status == "partial" and "OLD: an answer without values, stored rows kept" in res.error and "NEW:" not in res.error, res
+
+
+def test_nasa_giss_an_empty_file_among_good_ones(store, monkeypatch):
+    from updater.strategies.fetchers import nasa_giss as m
+    seen = []
+    monkeypatch.setattr(m, "_parse_giss_csv", lambda body, label: (["K"], [dt.date(2024, 1, 1)], [1.0]) if body else ([], [], []))
+
+    class R:
+        status_code = 200
+
+        def __init__(self):
+            self.content = b"" if len(seen) == 1 else b"x"
+    monkeypatch.setattr(m.requests, "get", lambda *a, **k: seen.append(1) or R())
+    store("giss_temp.parquet", ["K"], dt.date(2024, 1, 1))
+    res = m.update(None, None)
+    assert res.status == "partial" and "an empty file, stored rows kept" in res.error, res

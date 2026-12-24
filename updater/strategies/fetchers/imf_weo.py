@@ -96,6 +96,7 @@ def update(unit, since) -> Result:
         return finalize(tally, before, None, source=SOURCE)
 
     indicators = meta["indicators"]
+    held = {k.split(":", 1)[0] for k in blob.read_table(path, columns=["series_key"]).column(0).unique().to_pylist()} if before else set()
     keys, dates, vals = [], [], []
 
     # One sub-unit per indicator (reuse the ingester's URL + parse shape exactly).
@@ -107,8 +108,9 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
             continue
         if "values" not in data:
-            # 200 with a real body but no values block -> genuinely empty sub-unit
-            tally.empty_unit()
+            # 200 with a real body but no values block -> genuinely empty sub-unit, unless we hold values of it:
+            # the whole history is asked each time, so that is a named fault
+            tally.missing_unit(SOURCE, code, "an answer without values", held=code in held)
             time.sleep(RATE)
             continue
 
