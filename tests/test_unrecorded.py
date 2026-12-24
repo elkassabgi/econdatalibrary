@@ -2,6 +2,8 @@
 
 The kill tests end a real process (SIGKILL, on Windows TerminateProcess) inside a real run_once pass over a store in
 tmp_path. Replaced are the fetcher, the catalogue lookup and the CSV upload."""
+import datetime as dt
+import hashlib
 import json
 import os
 import subprocess
@@ -14,6 +16,8 @@ sys.path.insert(0, ROOT)
 
 from updater import blob, config, merge, unrecorded  # noqa: E402
 from updater.errors import TransientError  # noqa: E402
+from tests import test_state_push_conditional as push  # noqa: E402
+from tests.test_state_push_conditional import cas  # noqa: E402,F401 - a fixture
 
 # One pass in a process of its own: argv = root, repository, where to die, the value, what the fetcher does.
 PASS = r'''
@@ -86,7 +90,7 @@ print("RESULT " + json.dumps({
     "made": sorted(made), "status": out[0][1], "error": row["last_error"],
     "queue": sorted(r["series_id"] for r in store.csv_retries(SRC)),
     "full": [r["note"] for r in store.full_rederives_owed()],
-    "note": os.path.exists(os.path.join(config.STATE_DIR, "unrecorded", "cnb___all.jsonl"))}))
+    "notes": sorted(os.listdir(unrecorded._folder())) if os.path.isdir(unrecorded._folder()) else []}))
 '''
 
 
@@ -107,19 +111,20 @@ def run(tmp_path):
     return one
 
 
-def _note(tmp_path):
-    p = tmp_path / "data" / "_aqueduct" / "unrecorded" / "cnb___all.jsonl"
-    return p.read_text(encoding="utf-8") if p.exists() else None
+def _notes(tmp_path):
+    return sorted((tmp_path / "data" / "_aqueduct" / "unrecorded").glob("*"))
 
 
 # ---- the three points of the coordinator's order
 
 def test_killed_before_the_replace(run, tmp_path):
-    assert run(2)["made"] == ["cnb:A", "cnb:B", "cnb:C"] and _note(tmp_path) is None
+    assert run(2)["made"] == ["cnb:A", "cnb:B", "cnb:C"] and not _notes(tmp_path)
     run(9, die="before the replace")
-    assert json.loads(_note(tmp_path)) == {"file": "clean_full/cnb/T.parquet", "keys": ["B"]}
+    [note] = _notes(tmp_path)
+    assert note.name.startswith("cnb___all__")
+    assert json.loads(note.read_text(encoding="utf-8")) == {"file": "clean_full/cnb/T.parquet", "keys": ["B"]}
     got = run(9)                                        # the merge of this pass finds the change itself
-    assert set(got["made"]) == {"cnb:B"} and got["queue"] == [] and not got["note"]
+    assert set(got["made"]) == {"cnb:B"} and got["queue"] == [] and not got["notes"]
 
 
 def test_killed_after_the_replace(run, tmp_path):
@@ -127,16 +132,16 @@ def test_killed_after_the_replace(run, tmp_path):
     run(9, die="after the replace")
     got = run(9)                                        # the store holds the 9 already: this merge changes nothing
     assert set(got["made"]) == {"cnb:B"}, "the new value of B stays without a CSV"
-    assert got["queue"] == [] and got["full"] == [] and not got["note"]
+    assert got["queue"] == [] and got["full"] == [] and not got["notes"]
     assert run(9)["made"] == [], "the debt is paid once"
 
 
 def test_killed_after_the_record(run, tmp_path):
     run(2)
     run(9, die="after the record")
-    assert _note(tmp_path) is not None                  # a note too many: the same CSV is made again
+    assert len(_notes(tmp_path)) == 1                   # a note too many: the same CSV is made again
     got = run(9)
-    assert set(got["made"]) <= {"cnb:B"} and got["queue"] == [] and got["full"] == [] and not got["note"]
+    assert set(got["made"]) <= {"cnb:B"} and got["queue"] == [] and got["full"] == [] and not got["notes"]
 
 
 # ---- the other ways out
@@ -144,7 +149,7 @@ def test_killed_after_the_record(run, tmp_path):
 def test_an_error_after_a_merge_leaves_the_note_too(run, tmp_path):
     run(2)
     got = run(9, mode="raises")
-    assert got["status"] == "error" and got["made"] == [] and got["note"]
+    assert got["status"] == "error" and got["made"] == [] and got["notes"]
     assert set(run(9)["made"]) == {"cnb:B"}
 
 
@@ -159,7 +164,7 @@ def test_a_store_without_catalogue_names_owes_the_whole_source_and_says_which_fi
     run(2)
     run(9, die="after the replace")
     got = run(9, mode="unmapped")
-    assert len(got["full"]) == 1 and "T.parquet" in got["full"][0] and not got["note"]
+    assert len(got["full"]) == 1 and "T.parquet" in got["full"][0] and not got["notes"]
 
 
 # ---- the note itself
@@ -190,12 +195,22 @@ def test_the_names_of_more_than_one_file(notes):
     unrecorded.before_write(P, _changes(["b"], ["a"]))
     unrecorded.before_write(P.replace("T.", "U."), _changes(["c"]))
     unrecorded.end(recorded=False)
-    assert unrecorded.read("src", "_all") == {
+    dead = unrecorded.read("src", "_all")
+    assert {k: v for k, v in dead.items() if k != "notes"} == {
         "files": ["clean_full/src/T.parquet", "clean_full/src/U.parquet"], "all_named": True,
         "keys": {("clean_full/src/T.parquet", "a"), ("clean_full/src/T.parquet", "b"), ("clean_full/src/U.parquet", "c")}}
     assert unrecorded.read("src", "other") is None and unrecorded.read("sr", "c__all") is None
-    unrecorded.booked("src", "_all")
+    unrecorded.booked(dead)
     assert unrecorded.read("src", "_all") is None
+
+
+def test_the_name_of_a_note_gives_back_its_unit(notes):
+    for unit in (("src", "_all"), ("a_b", "x__y"), ("src", "a/b c%"), ("src", "u_")):
+        unrecorded.begin(*unit)
+        unrecorded.before_write(P, _changes(["a"]))
+        unrecorded.end(recorded=False)
+        assert unrecorded.read(*unit)
+    assert len(list(notes.iterdir())) == 4 and unrecorded.read("src", "x") is None
 
 
 @pytest.mark.parametrize("changes", [None, _changes(["a"], named=False), _changes([str(i) for i in range(6)])])
@@ -204,7 +219,8 @@ def test_names_that_are_not_known_or_too_many(notes, monkeypatch, changes):
     unrecorded.begin("src", "_all")
     for _ in range(3):
         unrecorded.before_write(P, changes)
-    assert len((notes / "src___all.jsonl").read_text().splitlines()) == 1        # one line for a file, not one for a merge
+    [f] = notes.iterdir()
+    assert len(f.read_text().splitlines()) == 1        # one line for a file, not one for a merge
     got = unrecorded.read("src", "_all")
     assert got["files"] == ["clean_full/src/T.parquet"] and not got["all_named"]
 
@@ -213,19 +229,17 @@ def test_a_cut_last_line_says_nothing_and_a_damaged_one_says_unknown(notes):
     unrecorded.begin("src", "_all")
     unrecorded.before_write(P, _changes(["a"]))
     unrecorded.end(recorded=False)
-    f = notes / "src___all.jsonl"
+    [f] = notes.iterdir()
     whole = f.read_text()
     f.write_text(whole + '{"file": "clean_full/src/U.par')
-    assert unrecorded.read("src", "_all") == {"files": ["clean_full/src/T.parquet"], "all_named": True,
-                                              "keys": {("clean_full/src/T.parquet", "a")}}
+    got = unrecorded.read("src", "_all")
+    assert got["files"] == ["clean_full/src/T.parquet"] and got["all_named"] and len(got["keys"]) == 1
     f.write_text(whole + "\x00\x00\n")
     assert not unrecorded.read("src", "_all")["all_named"]
 
 
 def test_no_note_no_write(notes, tmp_path, monkeypatch):
     """The note comes first: when it cannot be stored, the store file stays."""
-    import datetime as dt
-
     import pyarrow as pa
     p = tmp_path / "data" / "clean_full" / "src" / "T.parquet"
     p.parent.mkdir(parents=True)
@@ -268,80 +282,154 @@ def test_the_list_of_own_marks_is_the_fetchers_that_have_one():
             assert word in f.read(), sid
 
 
-def test_on_r2_the_note_lives_on_r2(notes, monkeypatch):
-    held, order = {}, []
+class _R2:
+    """The five calls of R2Blob that are used, over a dict."""
+    def __init__(self):
+        self.held, self.lists = {}, 0
 
-    class _R2:
-        def put_atomic(self, key, data, **_k):
-            held[key] = data
-            order.append(key)
+    def put_atomic(self, key, data, **_k):
+        self.held[key] = data
 
-        def get(self, key):
-            return held.get(key)
+    def get(self, key):
+        return self.held.get(key)
 
-        def delete(self, key):
-            held.pop(key, None)
+    def delete(self, key):
+        del self.held[key]
 
-        def etag(self, key):
-            return str(hash(held[key])) if key in held else None
-    r2 = _R2()
-    monkeypatch.setattr(blob, "_r2_routed", lambda: r2)
-    unrecorded.begin("src", "_all")
-    unrecorded.before_write(P, _changes(["a"]))
-    unrecorded.before_write(P.replace("T.", "U."), _changes(["b"]))
-    assert not notes.exists() and list(held) == ["_aqueduct/unrecorded/src___all.jsonl"]
+    def etag(self, key):
+        return hashlib.md5(self.held[key]).hexdigest() if key in self.held else None
+
+    def list_modified(self, prefix):
+        self.lists += 1
+        return [(k, dt.datetime.now(dt.timezone.utc)) for k in sorted(self.held) if k.startswith(prefix)]
+
+
+@pytest.fixture
+def r2(notes, monkeypatch):
+    fake = _R2()
+    monkeypatch.setattr(blob, "_r2_routed", lambda: fake)
+    unrecorded.pass_begins()
+    yield fake
     unrecorded.end(recorded=False)
-    assert len(unrecorded.read("src", "_all")["keys"]) == 2
-    # the next pass books it and stores more: the old lines stay until the state is saved, for this pass can be lost too
-    unrecorded.booked("src", "_all")
+    unrecorded.pass_begins()
+
+
+def _dies(*names):
+    """A turn of src/_all that stores a change of each of these series and ends without a record."""
     unrecorded.begin("src", "_all")
+    for i, n in enumerate(names):
+        unrecorded.before_write(P.replace("T.", f"T{i}."), _changes([n]))
+    unrecorded.end(recorded=False)
+
+
+def test_on_r2_a_note_goes_only_after_the_state_is_saved(r2, notes):
+    _dies("a", "b")
+    assert not notes.exists() and len(r2.held) == 1 and next(iter(r2.held)).startswith("_aqueduct/unrecorded/src___all__")
+    unrecorded.pass_begins()
+    dead = unrecorded.read("src", "_all")
+    assert {k for _f, k in dead["keys"]} == {"a", "b"}
+    unrecorded.booked(dead)
+    unrecorded.begin("src", "_all")                      # the same turn stores more, and is recorded
     unrecorded.before_write(P, _changes(["c"]))
-    assert len(unrecorded.read("src", "_all")["keys"]) == 3
     unrecorded.end(recorded=True)
-    assert held, "the state of this run is not saved yet"
-    unrecorded.state_replaced()                          # it never was: a new run fetched the older state
+    assert len(r2.held) == 2, "the state of this run is not saved yet"
+    unrecorded.state_replaced()                          # it never was: the next run fetched the older state
     unrecorded.state_saved(r2)
-    assert held
+    assert len(r2.held) == 2
+    unrecorded.pass_begins()
+    dead = unrecorded.read("src", "_all")
+    assert {k for _f, k in dead["keys"]} == {"a", "b", "c"}
+    unrecorded.booked(dead)
+    unrecorded.state_saved(r2)
+    assert not r2.held
+    unrecorded.state_saved(r2)                           # nothing to do
+
+
+def test_two_runs_on_one_unit_do_not_write_one_object(r2):
     unrecorded.begin("src", "_all")
-    unrecorded.end(recorded=False)                       # nothing new: the old lines are booked
+    unrecorded.before_write(P, _changes(["a"]))
+    ours = dict(unrecorded._now)
+    _dies("b")                                           # another run, at the same time
+    unrecorded._now.update(ours)
+    unrecorded.end(recorded=True)
     unrecorded.state_saved(r2)
-    assert not held
+    unrecorded.pass_begins()
+    assert {k for _f, k in unrecorded.read("src", "_all")["keys"]} == {"b"}
+
+
+def test_a_note_of_another_run_that_got_more_lines_is_not_removed(r2):
+    _dies("a")
+    unrecorded.pass_begins()
+    unrecorded.booked(unrecorded.read("src", "_all"))
+    [name] = r2.held
+    r2.held[name] += b'{"file": "clean_full/src/U.parquet", "keys": ["late"]}\n'
     unrecorded.state_saved(r2)
+    assert list(r2.held) == [name]
 
 
-def test_a_note_that_another_pass_wrote_again_is_not_removed(notes, monkeypatch):
-    held = {}
+def test_a_note_that_its_own_run_paid_meanwhile_is_no_debt(r2):
+    _dies("a")
+    unrecorded.pass_begins()
+    assert unrecorded.read("src", "_all")
+    r2.held.clear()
+    assert unrecorded.read("src", "_all") is None
 
-    class _R2:
-        def put_atomic(self, key, data, **_k):
-            held[key] = data
 
-        get = staticmethod(held.get)
-        etag = staticmethod(lambda key: str(hash(held.get(key))))
+def test_a_pass_lists_the_notes_once(r2):
+    for unit in "abc":
+        assert unrecorded.read("src", unit) is None
+    assert r2.lists == 1
 
-        def delete(self, key):
-            del held[key]
-    r2 = _R2()
-    monkeypatch.setattr(blob, "_r2_routed", lambda: r2)
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_the_real_state_push(cas, monkeypatch, refused):
+    """updater.run.push_state against a store with conditional writes: a refused save leaves the note."""
+    monkeypatch.setenv("AQUEDUCT_BACKEND", "r2")
+    monkeypatch.setattr(blob, "_r2_routed", blob.R2Blob)
+    assert push.runmod.push_state() == 0                 # the seed
     unrecorded.begin("src", "_all")
     unrecorded.before_write(P, _changes(["a"]))
     unrecorded.end(recorded=True)
-    held["_aqueduct/unrecorded/src___all.jsonl"] += b"more\n"
-    unrecorded.state_saved(r2)
-    assert held
+    mine = [k for k in cas.s3.objs if "/unrecorded/" in k]
+    assert len(mine) == 1
+    push._touch_state(cas.state_db)
+    if refused:
+        push._foreign_save_on_next_state_put(cas.s3)
+    assert push.runmod.push_state() == (2 if refused else 0)
+    assert [k for k in cas.s3.objs if "/unrecorded/" in k] == (mine if refused else [])
 
 
-def test_the_state_push_and_pull_call_it():
-    """state_saved after the conditional PUT, state_replaced after a new state.db is in place."""
+def test_a_new_state_forgets_what_the_old_one_paid():
+    """pull_state, after the new state.db is in place."""
     with open(os.path.join(ROOT, "updater", "run.py"), encoding="utf-8") as f:
         t = f.read()
     assert t.index("os.replace(tmp, config.STATE_DB)") < t.index("unrecorded.state_replaced()") < t.index("def push_state(")
-    assert t.index("new_etag = r2.put_if(STATE_KEY") < t.index("unrecorded.state_saved(r2)")
+
+
+# ---- a note of R2 that is copied to the server at the switch
+
+def test_a_note_copied_from_r2_is_booked_by_the_first_local_turn(run, tmp_path, r2, monkeypatch):
+    run(2)
+    run(9, die="after the replace")                      # the store holds the 9, its CSV is old
+    [local] = _notes(tmp_path)
+    local.unlink()
+    monkeypatch.setattr(config, "DATA_ROOT", "/home/runner/work/x/x/data/clean_full")
+    unrecorded.begin("cnb", "_all")                      # the same note, written by a cloud runner on R2
+    unrecorded.before_write("/home/runner/work/x/x/data/clean_full/cnb/T.parquet", _changes(["B"]))
+    unrecorded.end(recorded=False)
+    [(key, body)] = r2.held.items()
+    assert json.loads(body) == {"file": "clean_full/cnb/T.parquet", "keys": ["B"]}, "nothing of R2 or of the runner"
+    folder = tmp_path / "data" / "_aqueduct" / "unrecorded"
+    (folder / key.rsplit("/", 1)[1]).write_bytes(body)
+    paused = folder / key.rsplit("/", 1)[1].replace("cnb_", "a_paused_source_")
+    paused.write_bytes(body)
+    got = run(9)
+    assert set(got["made"]) == {"cnb:B"} and got["queue"] == [] and got["full"] == []
+    assert got["notes"] == [paused.name], "the one is paid; the other waits for a turn of its source"
+    assert paused.read_bytes() == body
 
 
 def test_the_mail_is_red_only_after_two_turns(notes, tmp_path):
-    import datetime as dt
-
     from updater.state import StateStore
     assert unrecorded.mail_lines("no such file") == ([], [])
     for src in ("src", "paused"):

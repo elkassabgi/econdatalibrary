@@ -4630,6 +4630,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     store = store or StateStore()
     _DRAIN_COUNTED.clear()
     coverage_dates.bind(store)               # derive books the dates of what it PUTs in this state
+    unrecorded.pass_begins()
     # Validate the registry up front — fail loudly rather than silently run a
     # malformed/incomplete registry (the documented coverage gate). The expected
     # count is the MEASURED number from updater/REGISTRY_RECONCILIATION.md (§5.6).
@@ -5113,7 +5114,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             _dead = unrecorded.read(unit.source_id, unit.unit_id)
             if _dead:
                 _book_dead_pass(unit, store, _dead)
-                unrecorded.booked(unit.source_id, unit.unit_id)          # only now: the debt is in the state
+                unrecorded.booked(_dead)                                 # only now: the debt is in the state
             _queued_before = _batch_rows(unit, store)
             with _unit_deadline(unit.key, _unit_window_min()), _csv_field_size_limit(FETCH_CSV_FIELD_LIMIT):
                 begin_cursor_report()
@@ -5504,6 +5505,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                   f"the queued ids stay queued", flush=True)
             _note_drain_crash(store, CSV_DRAIN_ALL, e)
         coverage_dates.flush(store, _catalogue_file, "csv retry drain")
+        print(f"[orchestrator] {unrecorded.summary()}", flush=True)
     if not_due:
         # Restated in the summary so a reader who sees "0 unit(s) processed" can tell a
         # healthy cadence skip from a source that cannot run at all.
