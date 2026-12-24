@@ -340,8 +340,9 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
 # Rounds 1 and 2 were not a full reading.
 # Reviewed: 2026-12-24, rv_queue: the 22 new lines of PR 409, all after the lock is released.
 # Reviewed: 2026-12-24, round 27 of the T0 switch review: all four files with the passes after T0 (B39, B43) and the publish round.
+# Reviewed: 2026-12-24, round 38 of the T0 switch review: one comment of run_local_heavy.ps1 (PR 456, the lock of the publish round).
 LAUNCHER_REVIEWED = {
-    "run_local_heavy.ps1": "a557d7de81674536e6ce90bbb611c148c6d4f3eab47003e8b59ced3fb1440d4b",
+    "run_local_heavy.ps1": "00de177e534d3feeeb7b79abece3a54ac429f198c07fe134164b590b63eecedd",
     "cadence_decision.ps1": "41a815b8aea1b1c3bfbd65660c74c1d6eaf1813126a2ab1082858f3fb06da3ac",
     "pass_priority.ps1": "a162790ce7689d73f17f2d0cfb7e9a3372f29ccfc0bcbd7f28df190fc8d5664e",
     "desktop_pass_plan.ps1": "8963de56e19852a6e236a7e2607bb071f4e6e2b008e59f0cd0425a982332c696",
