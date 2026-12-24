@@ -2614,8 +2614,25 @@ _REGION_LOCKS = {"usda": "usda_writer"}
 
 # Sources whose FETCHER renders every served CSV itself, in one batch (updater/usda_csv_batch.py). Neither drain may
 # take their queued ids: per id usda runs ~0.094 ids/s, and it stores gzip over objects that are plain (R1206,
-# R2299). A queued id here is an old row; the batch makes its CSV current and tools/clear_usda_retries.py clears it.
+# R2299). A queued id of theirs is a table that the batch still owes: _settle_csv_batch books it and clears it.
 _BATCH_SERVED = frozenset({"usda"})
+
+
+def _settle_csv_batch(unit, res, store) -> None:
+    """Book what a fetcher's own CSV batch stored and what it still owes (Result.csv_batch), per id. A stored id leaves
+    csv_retry_queue, unless its row is newer than the batch. An owed id gets a row; a row that is there keeps its age."""
+    b = getattr(res, "csv_batch", None)
+    if not b:
+        return
+    rows = {r["series_id"]: r["enqueued_utc"] or "" for r in store.csv_retries(unit.source_id)}
+    clear = [s for s in b["written"] if s in rows and rows[s] <= b["as_of"]]
+    new = {s: why for s, why in b["owed"].items() if s not in rows}
+    if new:
+        store.enqueue_csv_retry(unit.source_id, list(new), new)
+    if clear:
+        store.clear_csv_retries(clear)
+    print(f"[orchestrator] {unit.key}: csv batch: {len(b['written']):,} table(s) stored, {len(b['owed']):,} owed; "
+          f"queue {len(rows):,} -> {len(rows) - len(clear) + len(new):,}", flush=True)
 
 
 def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, skip=None, cap=None) -> dict:
@@ -2662,8 +2679,7 @@ def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, sk
         _n = store.csv_retry_sources().get(unit.source_id, (0, None))[0]
         if _n:
             print(f"[orchestrator] {unit.source_id}: csv retry queue {_n:,} -> none attempted, its CSVs are rendered "
-                  f"in one batch by the fetcher - clear proven rows with tools/clear_{unit.source_id}_retries.py",
-                  flush=True)
+                  f"in one batch by the fetcher, which goes on with them in its next pass", flush=True)
         _summary["queued"] = _summary["still_queued"] = _n
         return _summary
     _retry_rows = store.csv_retries(unit.source_id)
@@ -4801,6 +4817,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # THE UNIT'S OWN TURN END bounds its CSV phase like the run ceiling (Result.turn_end_ts; cleared in the
             # `finally` below; see _UNIT_TURN_END_TS).
             _begin_unit_turn_end(res)
+            if not dry:
+                _settle_csv_batch(unit, res, store)
             if _should_derive_csvs(status, getattr(res, "changed_keys", None)) and not dry and not _served_by_lane(unit.source_id):
                 # HARD FENCE around the WHOLE csv phase (2026-08-18): abs's
                 # post-merge phase ran 115 silent minutes past every soft budget

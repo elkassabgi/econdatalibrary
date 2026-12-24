@@ -193,7 +193,7 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(usda, "_root", lambda: str(root))
     monkeypatch.setattr(config, "source_dir", lambda s: str(out))
     monkeypatch.setattr(usda.blob, "publish_file", lambda p: False)
-    monkeypatch.setattr(usda, "_table_cursors", lambda o: {})
+    monkeypatch.setattr(usda, "_table_dates", lambda o: {})
     monkeypatch.setattr(sys, "path", list(sys.path))
     calls = []
     fake = types.ModuleType("jobs.ingest_usda")

@@ -96,11 +96,29 @@ def _rows_csv(rows) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
-def iter_tables(con, files, stats):
+def count_empty(con, files) -> int:
+    """Tables of the store with no usable row (every value or date NULL): they get no CSV. Its own query, because
+    iter_tables' SQL removes those rows before it groups them (the old counter there was always 0)."""
+    lst = "[" + ",".join(f"'{f}'" for f in files) + "]"
+    return con.execute(f"""
+        SELECT count(*) FROM (
+          SELECT SOURCE_DESC, AGG_LEVEL_DESC, SHORT_DESC FROM read_parquet({lst})
+          GROUP BY ALL HAVING count(*) FILTER (WHERE value IS NOT NULL AND obs_date IS NOT NULL) = 0)""").fetchone()[0]
+
+
+def iter_tables(con, files, stats, skip=()):
     """Yield (table id, [(row id, ISO date, value), ...]) for every table that has a usable row, in one sorted
     scan of `files`. THE ONE DEFINITION of what a usda CSV holds: this derive writes it and
-    tools/clear_usda_retries.py proves served objects against it. `stats` ("dropped", "empty") is counted up."""
+    tools/clear_usda_retries.py proves served objects against it. `stats["dropped"]` is counted up. `skip`: ids
+    that are finished; their rows are left out before the sort."""
     lst = "[" + ",".join(f"'{f}'" for f in files) + "]"
+    unfinished = ""
+    if skip:
+        con.execute("CREATE OR REPLACE TEMP TABLE finished_ids(id VARCHAR)")
+        con.execute("INSERT INTO finished_ids SELECT unnest(?::VARCHAR[])", [list(skip)])
+        # a NULL in the key makes the comparison NULL, so such a table is rendered again, never lost
+        unfinished = (f" AND NOT EXISTS (SELECT 1 FROM finished_ids f WHERE f.id = "
+                      f"'{SOURCE}:' || SOURCE_DESC || '|' || AGG_LEVEL_DESC || '|' || SHORT_DESC)")
     # ONE sorted scan. Ordering by the table key groups a table's rows together no matter which
     # file they came from; ordering by (row id, date) inside it makes the CSV deterministic and
     # makes the duplicate check a comparison with the previous row rather than a set.
@@ -110,7 +128,7 @@ def iter_tables(con, files, stats):
                  AS row_id,
                obs_date, value
         FROM read_parquet({lst})
-        WHERE value IS NOT NULL AND obs_date IS NOT NULL
+        WHERE value IS NOT NULL AND obs_date IS NOT NULL{unfinished}
         ORDER BY SOURCE_DESC, AGG_LEVEL_DESC, SHORT_DESC, row_id, obs_date, value""")
     cur_key, rows, last_pair = None, [], None
     while True:
@@ -122,8 +140,6 @@ def iter_tables(con, files, stats):
             if k != cur_key:
                 if rows:
                     yield table_id(*cur_key), rows
-                elif cur_key is not None:
-                    stats["empty"] += 1
                 cur_key, rows, last_pair = k, [], None
             pair = (rid, d)
             if pair == last_pair:
@@ -140,6 +156,33 @@ def iter_tables(con, files, stats):
             rows.append((rid, d.isoformat(), v))
     if rows:
         yield table_id(*cur_key), rows
+
+
+def _alive(pid_and_start: str) -> bool:
+    """Whether the process "pid:start time" still runs (a pid alone can be reused, R600)."""
+    import psutil                                                         # noqa: PLC0415
+    pid, start = pid_and_start.split(":")
+    try:
+        return abs(psutil.Process(int(pid)).create_time() - float(start)) < 2.0
+    except psutil.NoSuchProcess:
+        return False
+
+
+def render_to(con, files, work: str, skip_file: str, parent: str) -> int:
+    """RENDER ONLY, for updater/usda_csv_batch.py: every unfinished table goes to segment files in `work`. No object
+    store is opened and no lock is taken here: the pass that started this process does the PUTs, because after T0 it
+    holds the single-writer lock."""
+    from updater import usda_csv_batch                                    # noqa: PLC0415
+    with open(skip_file, encoding="utf-8") as fh:
+        skip = json.load(fh)
+    stats = {"rows": 0, "dropped": 0, "finished_before": len(skip), "tables_with_no_usable_row": count_empty(con, files)}
+
+    def bodies():
+        for sid, rows in iter_tables(con, files, stats, skip):
+            stats["rows"] += len(rows)
+            yield sid, _rows_csv(rows)
+    usda_csv_batch.write_segments(work, bodies(), stats, lambda: _alive(parent))
+    return 0
 
 
 def run_scope(a) -> str:
@@ -186,14 +229,24 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--limit", type=int, default=0, help="stop after N tables (inspection)")
     ap.add_argument("--memory-limit", default="12GB")
+    g = ap.add_argument_group("render only (started by updater/usda_csv_batch.py, not by hand)")
+    g.add_argument("--render-to", help="work folder for the segment files; nothing is stored")
+    g.add_argument("--store", help="the store directory to read")
+    g.add_argument("--skip-ids", help="JSON list of the finished tables")
+    g.add_argument("--parent", help="pid:start time of the pass; the render ends when it is gone")
     a = ap.parse_args()
-    if not a.dry_run and not a.bucket:
+    if a.render_to and not (a.store and a.skip_ids and a.parent):
+        ap.error("--render-to needs --store, --skip-ids and --parent")
+    if a.store and not a.render_to:
+        ap.error("--store is for --render-to only: a writing run reads this checkout's store")
+    if not a.dry_run and not a.bucket and not a.render_to:
         ap.error("--bucket is required unless --dry-run")
 
+    store_dir = a.store or STORE
     files = sorted(f.replace("\\", "/")
-                   for f in glob.glob(os.path.join(STORE, "**", "*.parquet"), recursive=True))
+                   for f in glob.glob(os.path.join(store_dir, "**", "*.parquet"), recursive=True))
     if not files:
-        raise SystemExit(f"no parquet under {STORE} — refusing to report an empty derive")
+        raise SystemExit(f"no parquet under {store_dir} — refusing to report an empty derive")
     n_store = len(files)          # parquet SHARDS, not tables -- see the summary comment
     print(f"{len(files)} parquet file(s)", flush=True)
 
@@ -207,6 +260,8 @@ def main() -> int:
     con.execute(f"SET memory_limit='{a.memory_limit}'")
     con.execute(f"SET temp_directory='{spill}'")
     con.execute("SET preserve_insertion_order=false")
+    if a.render_to:
+        return render_to(con, files, a.render_to, a.skip_ids, a.parent)
 
     existing = set()
     store = None
@@ -266,11 +321,12 @@ def main() -> int:
             threads.append(t)
 
     t0 = time.time()
-    n_tables, n_rows_written = 0, 0
-    stats = {"dropped": 0, "empty": 0}
+    n_tables, n_rows_written, sids = 0, 0, []
+    stats = {"dropped": 0}
     for sid, rows in iter_tables(con, files, stats):
         n_rows_written += len(rows)
         n_tables += 1
+        sids.append(sid)
         key = csv_key(a.prefix, sid)
         if a.dry_run:
             if n_tables <= 3:
@@ -282,7 +338,7 @@ def main() -> int:
             q.put((key, _rows_csv(rows)))
         if a.limit and n_tables >= a.limit:
             break
-    dropped, n_empty = stats["dropped"], stats["empty"]
+    dropped = stats["dropped"]
 
     if not a.dry_run:
         for _ in threads:
@@ -290,6 +346,7 @@ def main() -> int:
         q.join()
 
     dt = time.time() - t0
+    n_empty = count_empty(con, files)
     print(f"\ntables: {n_tables:,}   put {counts['put']:,}   skipped {counts['skip']:,}   "
           f"errors {counts['err']:,}   {dt:,.0f}s")
     # Percentage OF THE ROWS WRITTEN, which is the only denominator that means anything here.
@@ -340,9 +397,10 @@ def main() -> int:
         if usda_csv_batch.fingerprint(STORE) != fp:
             print("the store's parts changed during this run - no receipt; run it again")
             return 1
+        target = usda_csv_batch.written_target(store, a.bucket)
+        usda_csv_batch.write_done(STORE, fp, target, sids)
         print("receipt -> " + usda_csv_batch.write_receipt(
-            STORE, fp, usda_csv_batch.written_target(store, a.bucket), tables=n_tables,
-            rows_written=n_rows_written, already_identical=identical))
+            STORE, fp, target, tables=n_tables, rows_written=n_rows_written, already_identical=identical))
     return 0
 
 

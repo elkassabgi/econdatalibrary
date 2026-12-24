@@ -211,6 +211,10 @@ class Result:
     # It is not upstream_vintage: a partial does not advance that, although its bookings are in the state.
     # None (default) = nothing is written.
     build_receipt: str | None = None
+    # THE OUTCOME OF A FETCHER'S OWN CSV BATCH (usda, updater/usda_csv_batch.py): {"written": ids whose stored CSV is
+    # the live store's, "owed": {id: why} for every other table, "as_of": utc}. run_once books it per id in
+    # csv_retry_queue (orchestrate._settle_csv_batch). None (default) = the fetcher renders no CSV itself.
+    csv_batch: dict | None = None
     # A UNIT'S OWN TURN END (2026-11-24, phase B review B1 of the istat window_stop PRs). The epoch time at which
     # the FETCHER's own per-turn cap ends this turn (istat's AQUEDUCT_ISTAT_TURN_MAX_MIN), set only when that is
     # earlier than the run ceiling. run_once bounds this unit's whole CSV phase by it exactly as by the run ceiling

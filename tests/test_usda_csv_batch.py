@@ -1,20 +1,27 @@
 """usda's CSVs are rendered by ONE batch, never by ~69,000 per-id derives (updater/usda_csv_batch.py, PR #346).
 
-Pinned, offline, everything in tmp_path:
-  (a) a complete derive writes the receipt; a failed, limited, skip-existing or dry one does not, and a store that
-      changes during the run gets none;
-  (b) the receipt is current only for the same parts AND the same object store;
-  (c) the batch does not start on a cloud runner, or with too little time or memory, and a child past either limit
-      is ended with its whole process tree;
-  (d) through the REAL run_once: a finished batch seals the vintage and queues nothing; a batch that did not run
-      books `partial`, keeps the vintage, queues nothing, and the next pass runs only the batch.
-"""
+Offline, everything in tmp_path. The render is the REAL child process (tools/derive_usda_tables.py --render-to) in
+every test of (b) to (e); only the object store is a stand-in, and in (b) even that is the real self-hosted store.
+  (a) a complete derive by hand writes the receipt and the list of tables; any other run writes none;
+  (b) AFTER T0, with the single-writer lock HELD BY THIS PROCESS as in a pass, a real child renders and every CSV is
+      stored (review VERDICT_USDA_1, B1);
+  (c) a batch that ends early keeps the finished tables and the next one stores only the others (M1); an error of
+      any kind is an Outcome, never an exception (M3); the limits;
+  (d) served CSVs with no table are counted and named (M5); the dates go to core.coverage_dates before a table counts
+      as finished;
+  (e) through the REAL run_once: each table that is owed is in csv_retry_queue and has no new cursor; the next pass
+      pays it (M2).
+A test that can start a child has a time limit of its own: `child_limit` ends every child after CHILD_LIMIT_S and
+fails the test."""
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
+import subprocess
 import sys
-import time
+import threading
+import types
 
 import psutil
 import pyarrow as pa
@@ -26,34 +33,37 @@ for _p in (ROOT, os.path.join(ROOT, "tools"), os.path.join(ROOT, "tests")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from updater import orchestrate, usda_csv_batch as B, writer_lock              # noqa: E402
+from core import catalog_path, cutover                                         # noqa: E402
+from updater import blob, derive as U, orchestrate, usda_csv_batch as B, writer_lock   # noqa: E402
 from test_usda_atomic_reingest import (                                         # noqa: E402,F401 - env, orch: fixtures
     V2, _entry, _fetcher_rig, env, orch, write_dump)
 
 REAL_CSV_PHASE = orchestrate._derive_changed_csvs
+CHILD_LIMIT_S = 90
+R2 = "r2:econ-data"
+D1, D2 = dt.date(2025, 12, 31), dt.date(2026, 11, 30)
+CORN, HAY, OATS, RYE = (f"usda:SURVEY|STATE|{s}" for s in ("CORN", "HAY", "OATS", "RYE"))
+CORN_CSV = (b"series_id,obs_date,value\n"
+            b"k1|REFERENCE_PERIOD_DESC=,2025-12-31,7.0\n"
+            b"k1|REFERENCE_PERIOD_DESC=YEAR,2025-12-31,3.0\n"                    # the maximum of 2.0 and 3.0
+            b"k1|REFERENCE_PERIOD_DESC=YEAR,2026-11-30,4.0\n")
+HAY_CSV = b"series_id,obs_date,value\nk2|REFERENCE_PERIOD_DESC=YEAR,2026-11-30,5.0\n"
 
 
-@pytest.fixture(autouse=True)
-def _no_flag(tmp_path, monkeypatch):
-    from core import cutover
-    monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "no_flag" / "CUTOVER"))
-    for k in ("GITHUB_ACTIONS", "AQUEDUCT_BACKEND"):
-        monkeypatch.delenv(k, raising=False)
-
-
-# ------------------------------------------------------------------ (a) (b) the derive and its receipt
 class Store:
+    """Stands for R2. `served`: keys that are there already."""
     bucket = "econ-data"
 
     def __init__(self):
-        self.put = {}
+        self.put, self.order, self.served = {}, [], set()
 
     def list_keys(self, prefix):
-        return []
+        return sorted(k for k in self.served | set(self.put) if k.startswith(prefix))
 
     def put_atomic(self, key, data, plain=False):
         assert plain, "usda objects are stored plain (R1206)"
         self.put[key] = data
+        self.order.append(key)
 
 
 def _part(path, rows):
@@ -66,28 +76,59 @@ def _part(path, rows):
         "value": pa.array([r[4] for r in rows], pa.float64())}), str(path))
 
 
-D1, D2 = dt.date(2025, 12, 31), dt.date(2026, 11, 30)
-
-
-@pytest.fixture
-def derive(tmp_path, monkeypatch):
-    import derive_usda_tables as D
-    from updater import blob
-    store_dir = tmp_path / "data" / "clean_full" / "usda"
+def _fill(store_dir):
     (store_dir / "crops").mkdir(parents=True)
     (store_dir / "economics").mkdir()
-    # table CORN spans both cubes; its (k1, YEAR, D1) row is there twice; HAY has one NULL value; OATS only NULLs
+    # CORN spans both cubes; its (k1, YEAR, D1) row is there twice; HAY has one NULL value; OATS only NULLs
     _part(store_dir / "crops" / "part_000.parquet",
           [("CORN", "k1", "YEAR", D1, 3.0), ("CORN", "k1", "YEAR", D2, 4.0), ("OATS", "k9", "YEAR", D1, None)])
     _part(store_dir / "economics" / "part_000.parquet",
           [("CORN", "k1", "YEAR", D1, 2.0), ("CORN", "k1", None, D1, 7.0), ("HAY", "k2", "YEAR", D1, None),
            ("HAY", "k2", "YEAR", D2, 5.0)])
+
+
+@pytest.fixture(autouse=True)
+def _private(tmp_path, monkeypatch):
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "no_flag" / "CUTOVER"))
+    monkeypatch.setattr(writer_lock, "LOCK_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("ECONDL_DUCKDB_TMP", str(tmp_path / "duck"))
     (tmp_path / "logs").mkdir(exist_ok=True)
-    (tmp_path / "spill").mkdir()
+    for k in ("GITHUB_ACTIONS", "AQUEDUCT_BACKEND"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(B, "_available_gb", lambda: 300.0)
+    monkeypatch.setattr(B, "_free_disk_gb", lambda p: 300.0)
+    monkeypatch.setattr(B, "POLL_S", 0.05)
+    monkeypatch.setattr(B, "DUCKDB_MEMORY", "1GB")
+
+
+@pytest.fixture
+def child_limit():
+    """This test's own time limit: past it every child process is ended, so nothing here can wait for ever."""
+    hit = []
+
+    def end():
+        hit.append(True)
+        for p in psutil.Process().children(recursive=True):
+            try:
+                p.kill()
+            except psutil.Error:
+                pass
+    t = threading.Timer(CHILD_LIMIT_S, end)
+    t.daemon = True
+    t.start()
+    yield
+    t.cancel()
+    assert not hit, f"a child process ran past this test's {CHILD_LIMIT_S} s"
+
+
+# ------------------------------------------------------------------ (a) the derive by hand
+@pytest.fixture
+def derive(tmp_path, monkeypatch):
+    import derive_usda_tables as D
+    store_dir = tmp_path / "data" / "clean_full" / "usda"
+    _fill(store_dir)
     monkeypatch.setattr(D, "STORE", str(store_dir))
     monkeypatch.setattr(D, "ROOT", str(tmp_path))
-    monkeypatch.setattr(D.duck_spill, "ensure_spill", lambda tag, sweep=True: str(tmp_path / "spill"))
-    monkeypatch.setattr(writer_lock, "LOCK_DIR", str(tmp_path / "logs"))
     s = Store()
     monkeypatch.setattr(blob, "R2Blob", lambda *a, **k: s)
 
@@ -95,35 +136,32 @@ def derive(tmp_path, monkeypatch):
         monkeypatch.setattr(sys, "argv", ["x", "--bucket", "econ-data", *extra])
         return D.main()
     go.store, go.dir, go.D = s, str(store_dir), D
+    go.summary = lambda: json.load(open(tmp_path / "logs" / "usda_tables_summary.json", encoding="utf-8"))
     return go
 
 
-def test_the_batch_bytes_and_the_receipt(derive):
+def test_the_bytes_the_receipt_and_the_list(derive):
     assert derive() == 0
-    k = {sid.split("|")[-1]: derive.store.put[derive.D.csv_key("series", sid)].decode() for sid in
-         ("usda:SURVEY|STATE|CORN", "usda:SURVEY|STATE|HAY")}
-    assert len(derive.store.put) == 2, "OATS has no usable row"
-    assert k["CORN"] == ("series_id,obs_date,value\n"
-                         "k1|REFERENCE_PERIOD_DESC=,2025-12-31,7.0\n"
-                         "k1|REFERENCE_PERIOD_DESC=YEAR,2025-12-31,3.0\n"          # the maximum of 2.0 and 3.0
-                         "k1|REFERENCE_PERIOD_DESC=YEAR,2026-11-30,4.0\n")
-    assert k["HAY"] == "series_id,obs_date,value\nk2|REFERENCE_PERIOD_DESC=YEAR,2026-11-30,5.0\n"
+    assert derive.store.put == {U.r2_key(CORN): CORN_CSV, U.r2_key(HAY): HAY_CSV}, "OATS has no usable row"
+    assert derive.summary()["tables_with_no_usable_row"] == 1, "OATS is counted (the old counter was always 0)"
     r = B.read_receipt(derive.dir)
-    assert r["tables"] == 2 and r["rows_written"] == 4 and r["target"] == "r2:econ-data"
-    assert B.is_current(derive.dir, "r2:econ-data")
+    assert r["tables"] == 2 and r["rows_written"] == 4 and r["target"] == R2
+    assert B.read_done(derive.dir, r["fingerprint"], R2) == [CORN, HAY]
+    assert B.is_current(derive.dir, R2)
     assert not B.is_current(derive.dir, "selfhost"), "a receipt for R2 says nothing about the self-hosted store"
+    assert B.read_done(derive.dir, r["fingerprint"], "selfhost") == []
     os.utime(os.path.join(derive.dir, "crops", "part_000.parquet"), ns=(1, 1))
-    assert not B.is_current(derive.dir, "r2:econ-data"), "a rebuilt part makes the CSVs owed"
+    assert not B.is_current(derive.dir, R2), "a rebuilt part makes the CSVs owed"
+    assert B.read_done(derive.dir, B.fingerprint(derive.dir), R2) == [], "and the list is of other parts"
 
 
 @pytest.mark.parametrize("extra", [["--limit", "1"], ["--skip-existing"], ["--prefix", "other"], ["--dry-run"]])
 def test_a_run_that_is_not_whole_writes_no_receipt(derive, extra):
     assert derive(*extra) == 0
-    assert B.read_receipt(derive.dir) is None
+    assert B.read_receipt(derive.dir) is None and not os.path.exists(os.path.join(derive.dir, B.DONE))
 
 
 def test_a_failed_put_writes_no_receipt(derive, monkeypatch):
-    from updater import derive as U
     monkeypatch.setattr(U, "_put_with_retry", lambda *a, **k: False)
     assert derive() == 1
     assert B.read_receipt(derive.dir) is None
@@ -148,92 +186,153 @@ def test_the_derive_refuses_while_another_writer_holds_the_region(derive, monkey
     assert derive.store.put == {} and B.read_receipt(derive.dir) is None
 
 
-def test_an_unreadable_receipt_is_no_receipt(tmp_path):
-    (tmp_path / B.RECEIPT).write_text("{", encoding="utf-8")
-    assert B.read_receipt(str(tmp_path)) is None and not B.is_current(str(tmp_path), "r2:econ-data")
+# ------------------------------------------------------------------ the real child
+def _child_with(prelude, real=B._command):
+    """The real command, with `prelude` run in the child before the tool: a test's patches do not reach a new process."""
+    code = ("import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); tool = sys.argv.pop(1); " + prelude
+            + "; runpy.run_path(tool, run_name='__main__')")
+    return lambda *a: [sys.executable, "-c", code, ROOT, *real(*a)[1:]]
 
 
-# ------------------------------------------------------------------ the served store
-def test_served_target(monkeypatch):
-    from core import cutover
-    assert B.served_target() is None, "no backend: a local run serves nobody"
-    monkeypatch.setenv("AQUEDUCT_BACKEND", "r2")
-    assert B.served_target() == "r2:econ-data"
-    monkeypatch.setenv("AQUEDUCT_BACKEND", "selfhost")
-    assert B.served_target() == "selfhost"
-    monkeypatch.delenv("AQUEDUCT_BACKEND")
-    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
-    assert B.served_target() == "selfhost", "after T0 a forgotten backend variable changes nothing"
-
-
-# ------------------------------------------------------------------ (c) limits
 @pytest.fixture
-def batch(tmp_path, monkeypatch):
+def batch(tmp_path, monkeypatch, child_limit):
     d = tmp_path / "data" / "clean_full" / "usda"
-    d.mkdir(parents=True)
-    _part(d / "part_000.parquet", [("CORN", "k1", "YEAR", D1, 3.0)])
-    monkeypatch.setattr(B, "ROOT", str(tmp_path))
-    monkeypatch.setattr(B, "_available_gb", lambda: 300.0)
-    calls = []
+    _fill(d)
+    s = Store()
+    monkeypatch.setattr(blob, "csv_store", lambda bucket=None, pool=None: s)
+    monkeypatch.setattr(B, "LIMIT_MIN", 1.0)
 
-    def child(cmd, limit):
-        calls.append(limit)
-        B.write_receipt(str(d), B.fingerprint(str(d)), "r2:econ-data")
-        return None
-    monkeypatch.setattr(B, "_run_child", child)
-    return str(d), calls
+    def go(remaining=None):
+        return B.ensure_current(str(d), R2, remaining)
+    go.store, go.dir, go.path = s, str(d), d
+    return go
 
 
-def test_a_batch_runs_once_for_one_store(batch):
-    d, calls = batch
-    o = B.ensure_current(d, "r2:econ-data", None)
-    assert (o.ok, o.ran) == (True, True) and calls == [B.LIMIT_MIN]
-    o = B.ensure_current(d, "r2:econ-data", 0.0)
-    assert (o.ok, o.ran) == (True, False) and len(calls) == 1, "current CSVs need no batch and no time"
+def test_after_t0_the_pass_holds_the_lock_and_a_real_child_renders(tmp_path, monkeypatch, child_limit):
+    """B1. A pass after T0 is inside catalog_path.writer_lock() from start to end. The child runs with the same flag and
+    the same lock file as the parent."""
+    sys.path.insert(0, os.path.join(ROOT, "tools", "selfhost"))
+    from blobstore import BlobStore
+    from updater import config
+    root = tmp_path / "live"
+    d = root / "data" / "clean_full" / "usda"
+    _fill(d)
+    BlobStore(str(tmp_path / "blobs"), create=True)
+    flag, lock = tmp_path / "CUTOVER", str(tmp_path / "lock" / "writer.lock")
+    flag.write_text("")
+    for obj, name, val in (
+            (blob, "SELFHOST_BLOB_ROOT", str(tmp_path / "blobs")), (cutover, "FLAG_PATH", str(flag)),
+            (catalog_path, "LIVE_STORE_ROOT", str(root)), (catalog_path, "BUILD_PATH", str(root / "data" / "catalog.db")),
+            (catalog_path, "LOCK_PATH", lock), (blob, "_code_root", lambda: str(root)), (config, "ROOT", str(root)),
+            (config, "DATA_ROOT", str(root / "data" / "clean_full")), (B, "LIMIT_MIN", 1.0)):
+        monkeypatch.setattr(obj, name, val)
+    for k in ("ECONDL_DATA", "ECONDL_CATALOG"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(blob, "R2Blob", lambda *a, **k: pytest.fail("R2 used after T0"))
+    plant = (f"import core.cutover as c, core.catalog_path as p; c.FLAG_PATH = {str(flag)!r}; p.LOCK_PATH = {lock!r}; "
+             f"p.BUILD_PATH = {catalog_path.BUILD_PATH!r}; assert c.is_cut_over()")
+    monkeypatch.setattr(B, "_command", _child_with(plant))
+    assert B.served_target() == "selfhost"
+    with catalog_path.writer_lock():
+        # the control: the lock is REALLY held, so a second process that wants to write is refused
+        other = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {ROOT!r}); {plant}\n"
+                                "with p.writer_lock():\n    print('GOT IT')"], capture_output=True, text=True, timeout=60)
+        assert other.returncode != 0 and "another process holds" in other.stderr and "GOT IT" not in other.stdout
+        o = B.ensure_current(str(d), "selfhost", None)
+    assert (o.ok, o.ran, sorted(o.written)) == (True, True, [CORN, HAY]), o
+    s = blob.SelfhostBlob()
+    assert s.get(U.r2_key(CORN)) == CORN_CSV and s.get(U.r2_key(HAY)) == HAY_CSV
+    assert s.head_meta(U.r2_key(CORN))["ContentEncoding"] is None, "plain at rest (R1206)"
+    assert B.is_current(str(d), "selfhost")
 
 
-def test_the_limit_ends_before_the_run_ceiling(batch):
-    d, calls = batch
-    assert B.ensure_current(d, "r2:econ-data", 60.0).ok
-    assert calls == [60.0 - B.END_MARGIN_MIN]
+def test_a_batch_runs_once_for_one_store(batch, tmp_path):
+    o = batch()
+    assert (o.ok, o.ran, sorted(o.written), o.failed) == (True, True, [CORN, HAY], {}), o
+    assert batch.store.put == {U.r2_key(CORN): CORN_CSV, U.r2_key(HAY): HAY_CSV}
+    assert B.read_receipt(batch.dir)["tables"] == 2
+    assert writer_lock.owner("usda_writer") is None, "the region lock is let go"
+    assert os.listdir(tmp_path / "duck" / "_duckspill") == [], "the work folder is removed"
+    batch.store.order.clear()
+    o = batch(0.0)
+    assert (o.ok, o.ran, sorted(o.written)) == (True, False, [CORN, HAY]) and batch.store.order == [], \
+        "current CSVs need no batch and no time"
 
 
-@pytest.mark.parametrize("remaining, free, ci, word", [
-    (B.START_MIN + B.END_MARGIN_MIN - 0.1, 300.0, "", "remain in this pass"),
-    (None, B.FREE_MIN_GB - 1, "", "memory"),
-    (None, 300.0, "true", "cloud runner")])
-def test_it_does_not_start(batch, monkeypatch, remaining, free, ci, word):
-    d, calls = batch
-    monkeypatch.setattr(B, "_available_gb", lambda: free)
-    monkeypatch.setenv("GITHUB_ACTIONS", ci)
-    o = B.ensure_current(d, "r2:econ-data", remaining)
-    assert (o.ok, o.ran) == (False, False) and word in o.why and calls == []
+# ------------------------------------------------------------------ (c) an early end, and going on
+ONE_BY_ONE = "import updater.usda_csv_batch as b; b.SEG_TABLES = 1; b.SEG_WAITING = 1"
 
 
-def test_it_does_not_start_for_another_store_than_the_derive_reads(batch, tmp_path):
-    other = tmp_path / "elsewhere"
-    other.mkdir()
-    _part(other / "p.parquet", [("CORN", "k1", "YEAR", D1, 3.0)])
-    assert not B.ensure_current(str(other), "r2:econ-data", None).ok and batch[1] == []
+def test_a_batch_that_is_ended_goes_on_with_the_other_tables(batch, monkeypatch, capsys):
+    """M1. One table for each segment; the memory limit bites after the first one is stored."""
+    monkeypatch.setattr(B, "_command", _child_with(ONE_BY_ONE))
+    real = B._put_segment
+
+    def then_too_big(*a):
+        out = real(*a)
+        monkeypatch.setattr(B, "RSS_LIMIT_GB", -1.0)
+        return out
+    monkeypatch.setattr(B, "_put_segment", then_too_big)
+    o = batch()
+    assert (o.ok, o.ran, o.written) == (False, True, [CORN]) and "memory" in o.why, o
+    assert B.read_receipt(batch.dir) is None
+    assert f"last finished table: {CORN}" in capsys.readouterr().out
+
+    monkeypatch.setattr(B, "RSS_LIMIT_GB", 32.0)
+    monkeypatch.setattr(B, "_put_segment", real)
+    batch.store.order.clear()
+    o = batch()
+    assert (o.ok, sorted(o.written)) == (True, [CORN, HAY]), o
+    assert batch.store.order == [U.r2_key(HAY)], "only the unfinished table"
+    assert batch.store.put[U.r2_key(HAY)] == HAY_CSV
 
 
-def test_exit_0_without_a_receipt_is_not_done(batch, monkeypatch):
-    monkeypatch.setattr(B, "_run_child", lambda cmd, limit: None)
-    o = B.ensure_current(batch[0], "r2:econ-data", None)
-    assert (o.ok, o.ran) == (False, True) and B.RECEIPT in o.why
+def test_new_parts_start_the_list_again(batch, monkeypatch):
+    assert batch().ok
+    _part(batch.path / "crops" / "part_001.parquet", [("RYE", "k3", "YEAR", D1, 1.0)])
+    batch.store.order.clear()
+    o = batch()
+    assert o.ok and sorted(o.written) == [CORN, HAY, RYE] and len(batch.store.order) == 3, o
 
 
-def test_the_command_is_the_whole_derive():
-    c = B._command()
-    assert os.path.isfile(c[1]) and os.path.basename(c[1]) == "derive_usda_tables.py"
-    assert not {"--skip-existing", "--limit", "--dry-run", "--prefix"} & set(c), "each of them voids the receipt"
-    assert c[c.index("--memory-limit") + 1] == B.DUCKDB_MEMORY
+def test_one_failed_put_is_named_and_is_the_only_one_tried_again(batch, monkeypatch):
+    real = U._put_with_retry
+    monkeypatch.setattr(U, "_put_with_retry", lambda s, k, b, plain=False: k != U.r2_key(CORN) and real(s, k, b, plain))
+    o = batch()
+    assert (o.ok, o.written, list(o.failed)) == (False, [HAY], [CORN]) and "PUT" in o.why, o
+    monkeypatch.setattr(U, "_put_with_retry", real)
+    batch.store.order.clear()
+    assert batch().ok and batch.store.order == [U.r2_key(CORN)]
 
 
-def test_the_child_exit_code_is_read(monkeypatch):
-    monkeypatch.setattr(B, "POLL_S", 0.05)
-    assert B._run_child([sys.executable, "-c", "pass"], 1.0) is None
-    assert B._run_child([sys.executable, "-c", "import sys; sys.exit(3)"], 1.0) == "exit code 3"
+def test_a_store_that_refuses_everything_ends_the_batch(batch, monkeypatch):
+    monkeypatch.setattr(U, "_put_with_retry", lambda *a, **k: False)
+    monkeypatch.setattr(B, "MAX_FAILED", 1)
+    o = batch()
+    assert not o.ok and o.written == [] and "PUTs failed" in o.why, o
+
+
+def test_a_list_that_a_kill_cut_short_loses_only_the_last_line(tmp_path):
+    d = str(tmp_path)
+    B.write_done(d, "fp", R2, [CORN, HAY])
+    with open(os.path.join(d, B.DONE), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(OATS)[:-3])
+    assert B.read_done(d, "fp", R2) == [CORN, HAY]
+    (tmp_path / B.RECEIPT).write_text("{", encoding="utf-8")
+    assert B.read_receipt(d) is None and not B.is_current(d, R2)
+
+
+def test_segments_keep_every_byte_and_the_render_ends_with_its_pass(tmp_path):
+    tables = [("usda:Ä|b", b"x" * 10), ("usda:c", b""), ("usda:d", b"\r\n\x00")]
+    B.write_segments(str(tmp_path), iter(tables), {"rows": 1}, lambda: True)
+    assert B.read_segment(B.seg_path(str(tmp_path), 0)) == tables
+    assert json.load(open(tmp_path / "end.json")) == {"segments": 1, "tables": 3, "rows": 1}
+    raw = open(B.seg_path(str(tmp_path), 0), "rb").read()
+    (tmp_path / "cut.bin").write_bytes(raw[:-1])
+    with pytest.raises(ValueError, match="cut short"):
+        B.read_segment(str(tmp_path / "cut.bin"))
+    with pytest.raises(SystemExit, match="gone"):
+        B.write_segments(str(tmp_path), iter(tables), {}, lambda: False)
 
 
 # a child that starts its own child, then both sleep: what a venv launcher looks like
@@ -243,99 +342,251 @@ _TREE = ("import subprocess, sys, time; "
 
 
 @pytest.mark.parametrize("which", ["time", "memory"])
-def test_a_child_past_a_limit_is_ended_with_its_tree(tmp_path, monkeypatch, which):
+def test_a_child_past_a_limit_is_ended_with_its_tree(batch, tmp_path, monkeypatch, which):
     pidfile = tmp_path / "pid"
-    monkeypatch.setattr(B, "POLL_S", 0.05)
+    monkeypatch.setattr(B, "_command", lambda *a: [sys.executable, "-c", _TREE, str(pidfile)])
+    monkeypatch.setattr(B, "LIMIT_MIN", 0.15 if which == "time" else 1.0)
     real = B._tree_rss_gb
 
-    def rss(pid):                                   # the limit bites only once the grandchild is there
+    def rss(pid):                                   # the memory limit bites only once the grandchild is there
         n = real(pid)
-        assert 0.0 <= n < 5.0
+        assert n is None or 0.0 <= n < 5.0
         return 99.0 if which == "memory" and pidfile.exists() and pidfile.read_text() else n
     monkeypatch.setattr(B, "_tree_rss_gb", rss)
-    t0 = time.monotonic()
-    why = B._run_child([sys.executable, "-c", _TREE, str(pidfile)], 0.1 if which == "time" else 5.0)
-    assert ("limit" in why) and (which == "memory") == ("memory" in why), why
-    assert time.monotonic() - t0 < 60
+    o = batch()
+    assert not o.ok and "limit" in o.why and (which == "memory") == ("memory" in o.why), o
     grandchild = int(pidfile.read_text())
     assert not psutil.pid_exists(grandchild) or psutil.Process(grandchild).status() == psutil.STATUS_ZOMBIE
 
 
-# ------------------------------------------------------------------ (d) the fetcher through the real run_once
+def test_a_child_that_fails_is_not_done(batch, monkeypatch):
+    monkeypatch.setattr(B, "_command", lambda *a: [sys.executable, "-c", "import sys; sys.exit(3)"])
+    o = batch()
+    assert (o.ok, o.ran) == (False, True) and "exit code 3" in o.why
+    monkeypatch.setattr(B, "_command", lambda *a: [sys.executable, "-c", "pass"])
+    assert not batch().ok, "exit 0 with no result is not done"
+
+
+@pytest.mark.parametrize("where", ["popen", "rss", "store", "exit", "receipt", "read"])
+def test_no_error_leaves_the_batch_as_an_exception(batch, monkeypatch, where):
+    """M3. AccessDenied, a process that does not start, a store that does not open: all are an Outcome."""
+    def boom(*a, **k):
+        raise {"popen": OSError("no such program"), "rss": psutil.AccessDenied(1),
+               "exit": SystemExit("--bucket x is not the CSV store's bucket")}.get(where, PermissionError(where))
+    obj, name = {"popen": (B.subprocess, "Popen"), "rss": (B, "_tree_rss_gb"), "store": (blob, "csv_store"),
+                 "exit": (blob, "csv_store"), "receipt": (B, "write_receipt"), "read": (B, "read_segment")}[where]
+    monkeypatch.setattr(obj, name, boom)
+    o = batch()
+    assert not o.ok and o.why and B.read_receipt(batch.dir) is None, o
+    assert writer_lock.owner("usda_writer") is None
+    assert sorted(o.written) == ([CORN, HAY] if where == "receipt" else []), "what is stored is still said"
+
+
+def test_a_process_that_cannot_be_ended_does_not_stop_the_kill(monkeypatch, capsys):
+    ended = []
+
+    class P:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def kill(self):
+            if self.pid == 2:
+                raise psutil.AccessDenied(2)
+            ended.append(self.pid)
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("x", timeout)
+    monkeypatch.setattr(B, "_tree", lambda pid: [P(1), P(2), P(3)])
+    B._kill_tree(P(1))
+    assert ended == [3, 1] and "could not end process 2" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("remaining, gate, word", [
+    (B.START_MIN + B.END_MARGIN_MIN - 0.1, None, "remain in this pass"), (None, "_available_gb", "memory"),
+    (None, "_free_disk_gb", "disk"), (None, "ci", "cloud runner"), (None, "lock", "holds the usda store")])
+def test_it_does_not_start(batch, monkeypatch, remaining, gate, word):
+    monkeypatch.setattr(B, "_run", lambda *a: pytest.fail("a batch was started"))
+    if gate == "ci":
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    elif gate == "lock":
+        monkeypatch.setattr(writer_lock, "acquire", lambda name, what="": False)
+    elif gate:
+        monkeypatch.setattr(B, gate, lambda *a: 1.0)
+    o = batch(remaining)
+    assert (o.ok, o.ran, o.written) == (False, False, []) and word in o.why, o
+
+
+def test_the_start_needs_more_than_the_measured_render():
+    assert B.START_MIN >= 54 + 15, "3,238 s measured on a busy computer on 2026-12-23, without uploads"
+    assert B.LIMIT_MIN > B.START_MIN
+
+
+def test_the_limit_ends_before_the_run_ceiling(batch, monkeypatch):
+    seen = []
+    monkeypatch.setattr(B, "LIMIT_MIN", 150.0)
+    monkeypatch.setattr(B, "_run", lambda *a: seen.append(a[-1]) or ("stop", {}))
+    batch(100.0)
+    batch(None)
+    assert seen == [100.0 - B.END_MARGIN_MIN, 150.0]
+
+
+def test_served_target(monkeypatch):
+    assert B.served_target() is None, "no backend: a local run serves nobody"
+    monkeypatch.setenv("AQUEDUCT_BACKEND", "r2")
+    assert B.served_target() == R2
+    monkeypatch.setenv("AQUEDUCT_BACKEND", "selfhost")
+    assert B.served_target() == "selfhost"
+    monkeypatch.delenv("AQUEDUCT_BACKEND")
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+    assert B.served_target() == "selfhost", "after T0 a forgotten backend variable changes nothing"
+
+
+# ------------------------------------------------------------------ (d) what disappeared, and the dates
+def test_a_served_csv_with_no_table_is_counted_and_named(batch, monkeypatch):
+    batch.store.served = {U.r2_key(RYE), U.r2_key("usda:GONE, 1|B|C"), "series/usdaX%3Aother.csv"}
+    for _ in range(2):                                          # after the batch, and in a pass with nothing to do
+        o = batch()
+        assert o.ok and o.note.startswith("2 served CSV(s) have no table") and "BUT 2 served" in o.why, o
+        names = [json.loads(x) for x in open(os.path.join(batch.dir, B.ORPHANS), encoding="utf-8")]
+        assert names == sorted([RYE, "usda:GONE, 1|B|C"])
+    monkeypatch.setattr(batch.store, "list_keys", lambda p: 1 / 0)
+    assert "NOT COUNTED" in batch().note, "a listing that fails is not `none`"
+
+
+def test_the_dates_of_a_csv_are_kept_before_its_table_counts_as_finished(batch, monkeypatch):
+    """PR 396 (core/coverage_dates.py): note() each stored body, book() in this thread before the list grows."""
+    import core
+    log = []
+    fake = types.SimpleNamespace(active=lambda: True, note=lambda sid, body: log.append(("note", sid, body)),
+                                 book=lambda: log.append(("book", threading.current_thread().name)) or True)
+    monkeypatch.setitem(sys.modules, "core.coverage_dates", fake)
+    monkeypatch.setattr(core, "coverage_dates", fake, raising=False)
+    real = B._append_done
+    monkeypatch.setattr(B, "_append_done", lambda d, ids: log.append(("done", sorted(ids))) or real(d, ids))
+    assert batch().ok
+    assert sorted(x for x in log if x[0] == "note") == [("note", CORN, CORN_CSV), ("note", HAY, HAY_CSV)]
+    assert log[-2:] == [("book", threading.current_thread().name), ("done", [CORN, HAY])]
+    fake.active = lambda: False
+    assert B._dates() is None, "before T0 nothing is kept"
+
+
+# ------------------------------------------------------------------ (e) the fetcher through the real run_once
 @pytest.fixture
-def through(env, orch, monkeypatch):                                            # noqa: F811
-    """A served store, the REAL csv phase, a batch whose outcome the test picks. The backend variable stays unset
-    (r2 would make the fetcher's store listing call the network); test_served_target covers the variable."""
+def through(env, orch, monkeypatch, child_limit):                               # noqa: F811
+    """The real ingest, the real fetcher, the real child and the real CSV phase. The backend variable stays unset (r2
+    would make the fetcher's store listing call the network); test_served_target covers the variable."""
     F, upstream, listing = _fetcher_rig(env, monkeypatch)
-    monkeypatch.setattr(B, "served_target", lambda: "r2:econ-data")
+    s = Store()
+    monkeypatch.setattr(B, "served_target", lambda: R2)
+    monkeypatch.setattr(blob, "csv_store", lambda bucket=None, pool=None: s)
+    monkeypatch.setattr(B, "LIMIT_MIN", 1.0)
     monkeypatch.setenv("AQUEDUCT_RUN_LOCATION", "local")
     monkeypatch.setattr(orchestrate, "_derive_changed_csvs", REAL_CSV_PHASE)
     monkeypatch.setattr(orchestrate, "_resolve_blob", lambda *a, **k: pytest.fail("a per-id usda derive"))
-    monkeypatch.setattr(B, "ROOT", os.path.dirname(env.data))
-    monkeypatch.setattr(B, "_available_gb", lambda: 300.0)
-
-    class T:
-        fail, batches = None, 0
-    t = T()
-
-    def child(cmd, limit):
-        t.batches += 1
-        if t.fail:
-            return t.fail
-        B.write_receipt(env.out, B.fingerprint(env.out), "r2:econ-data")
-        return None
-    monkeypatch.setattr(B, "_run_child", child)
-
-    def run(stored):
-        from updater.state import StateStore
-        from updater import config
-        results, row = orch(stored)
-        st = StateStore(config.STATE_DB)
-        try:
-            return results, row, len(st.csv_retries("usda"))
-        finally:
-            st.close()
-    t.run, t.F, t.upstream, t.listing, t.env = run, F, upstream, listing, env
-    return t
-
-
-def test_a_finished_batch_seals_the_vintage_and_queues_nothing(through):
-    res, (status, stored), queued = through.run("usda:previous")
-    assert status == "ok" and stored == through.F._vintage_of(through.listing), res
-    assert through.batches == 1 and queued == 0
-
-
-def test_an_unfinished_batch_is_owed_and_paid_by_the_next_pass(through, monkeypatch):
-    from jobs import ingest_usda as J
-    through.fail = "ended: it passed its 90-min limit"
-    res, (status, stored), queued = through.run("usda:previous")
-    assert status == "partial" and stored == "usda:previous" and queued == 0, res
     from updater import config
     from updater.state import StateStore
-    st = StateStore(config.STATE_DB)
-    err = st.db.execute("SELECT last_error FROM unit_state WHERE source_id='usda'").fetchone()[0]
-    st.close()
-    assert "csv_batch" in err and "90-min limit" in err, "the debt is named where health and the digest read it"
 
-    through.fail = None
+    def state(fn):
+        st = StateStore(config.STATE_DB)
+        try:
+            return fn(st)
+        finally:
+            st.close()
+
+    def run():
+        _res, row = orch("usda:previous")
+        return (*row, {r["series_id"]: r["last_error"] for r in state(lambda st: st.csv_retries("usda"))},
+                state(lambda st: st.series_cursors("usda")))
+    run.state, run.F, run.upstream, run.listing, run.env, run.store = state, F, upstream, listing, env, s
+    run.error = lambda: state(lambda st: st.get_unit("usda", "_all"))["last_error"]
+    return run
+
+
+def test_a_finished_batch_seals_the_vintage_and_pays_the_queue(through):
+    old = "usda:SURVEY|STATE|NOT IN THIS DUMP"
+    status, stored, queue, cursors = through()
+    assert (status, stored, queue) == ("ok", through.F._vintage_of(through.listing), {}), through.error()
+    ids = {f"usda:{k}" for k in cursors}
+    assert ids and {U.r2_key(s) for s in ids} == set(through.store.put), "a cursor for each stored table, no other"
+    # rows of an earlier pass: those of stored tables leave, the one with no table stands
+    through.state(lambda st: st.enqueue_csv_retry("usda", [*ids, old], "derive budget spent"))
+    status, _stored, queue, _c = through()
+    assert status == "ok" and set(queue) == {old}
+
+
+def test_each_table_that_is_owed_is_booked_and_the_next_pass_pays_it(through, monkeypatch):
+    """M2: which tables are old is in the state, per table, and their freshness does not move."""
+    from jobs import ingest_usda as J
+    from test_usda_atomic_reingest import V1
+    status, _v, _q, cursors = through()
+    every, bad = sorted(cursors), sorted(cursors)[0]
+    through.state(lambda st: (st.db.execute("DELETE FROM series_cursor"), st.db.commit()))
+    for s in list(J.SECTOR_FILES):
+        through.listing[s] = _entry(write_dump(through.upstream, s, "20261223", V1), "20261223")
+    real = U._put_with_retry
+    monkeypatch.setattr(U, "_put_with_retry",
+                        lambda s, k, b, plain=False: k != U.r2_key(f"usda:{bad}") and real(s, k, b, plain))
+    status, stored, queue, cursors = through()
+    assert (status, stored) == ("partial", "usda:previous") and "csv_batch (1 tables owed" in through.error()
+    assert list(queue) == [f"usda:{bad}"] and "PUT" in queue[f"usda:{bad}"]
+    assert sorted(cursors) == every[1:], "no cursor for the table whose CSV is old"
+
+    monkeypatch.setattr(U, "_put_with_retry", real)
     monkeypatch.setattr(J, "_build_cube", lambda *a, **k: pytest.fail("the cubes were built already"))
-    res, (status, stored), queued = through.run("usda:previous")
-    assert status == "ok" and stored == through.F._vintage_of(through.listing) and queued == 0, res
-    assert through.batches == 2
+    through.store.order.clear()
+    status, stored, queue, cursors = through()
+    assert (status, stored, queue) == ("ok", through.F._vintage_of(through.listing), {}), through.error()
+    assert sorted(cursors) == every and through.store.order == [U.r2_key(f"usda:{bad}")]
 
 
-def test_the_run_ceiling_reaches_the_batch(through, monkeypatch):
-    monkeypatch.setattr(orchestrate, "_remaining_run_min", lambda: 12.0)
-    res, (status, _stored), queued = through.run("usda:previous")
-    assert status == "partial" and through.batches == 0 and queued == 0, res
+@pytest.mark.parametrize("how", ["no time", "an error"])
+def test_a_batch_that_did_not_run_owes_every_table(through, monkeypatch, how):
+    if how == "no time":
+        monkeypatch.setattr(orchestrate, "_remaining_run_min", lambda: 12.0)
+    else:
+        def boom(*a):
+            raise PermissionError("planted")
+        monkeypatch.setattr(B, "_run", boom)
+    status, stored, queue, cursors = through()
+    assert (status, stored, cursors) == ("partial", "usda:previous", {}), "a recorded partial, not transient_fail"
+    assert queue and set(queue) == {f"usda:{k}" for k in through.F._table_dates(through.env.out)}
+    assert all(("12 min remain" if how == "no time" else "PermissionError: planted") in w for w in queue.values())
+    assert through.store.put == {}
 
 
 def test_one_failed_download_still_renders_what_changed(through):
     """crops cannot be downloaded, demographics is new and published: its CSVs must follow it in this pass."""
-    through.run("usda:previous")
-    env_, up = through.env, through.upstream
-    through.listing["demographics"] = _entry(write_dump(up, "demographics", "20261223", V2), "20261223")
+    through()
+    through.listing["demographics"] = _entry(write_dump(through.upstream, "demographics", "20261223", V2), "20261223")
     through.listing["crops"] = ("qs.crops_20261223.txt.gz", "20261223", "https://x/qs.crops_20261223.txt.gz")
-    res, (status, stored), queued = through.run("usda:previous")
-    assert status == "partial" and stored == "usda:previous" and queued == 0, res
-    assert through.batches == 2 and B.is_current(env_.out, "r2:econ-data")
+    through.store.order.clear()
+    status, stored, queue, _c = through()
+    assert (status, stored, queue) == ("partial", "usda:previous", {}), through.error()
+    assert through.store.order and B.is_current(through.env.out, R2)
+
+
+def test_a_disappeared_table_is_on_the_unit_and_does_not_fail_the_pass(through):
+    through.store.served = {U.r2_key(RYE)}
+    status, stored, _q, _c = through()
+    assert status == "ok" and stored == through.F._vintage_of(through.listing)
+    assert "csv coverage note: 1 served CSV(s) have no table" in through.error() and RYE in through.error()
+
+
+def test_a_queue_row_newer_than_the_batch_stands(tmp_path):
+    from updater.state import StateStore
+    st = StateStore(str(tmp_path / "state.db"))
+    st.enqueue_csv_retry("usda", [CORN, HAY, OATS], "old")
+    st.db.execute("UPDATE csv_retry_queue SET enqueued_utc='2099-01-01T00:00:00+00:00' WHERE series_id=?", (HAY,))
+    st.db.execute("UPDATE csv_retry_queue SET enqueued_utc='2026-08-23T00:00:00+00:00' WHERE series_id<>?", (HAY,))
+    st.db.commit()
+    unit = types.SimpleNamespace(source_id="usda", key="usda/_all")
+    res = types.SimpleNamespace(csv_batch={"written": [CORN, HAY], "owed": {OATS: "new", RYE: "why"},
+                                           "as_of": "2026-12-24T00:00:00+00:00"})
+    orchestrate._settle_csv_batch(unit, res, st)
+    rows = {r["series_id"]: (r["enqueued_utc"][:10], r["last_error"]) for r in st.csv_retries("usda")}
+    assert set(rows) == {HAY, OATS, RYE}
+    assert rows[OATS] == ("2026-08-23", "old"), "a debt keeps its age"
+    assert rows[RYE][1] == "why"
+    orchestrate._settle_csv_batch(unit, types.SimpleNamespace(csv_batch=None), st)
+    assert len(st.csv_retries("usda")) == 3
+    st.close()
