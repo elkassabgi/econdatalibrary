@@ -304,7 +304,10 @@ def catalogue_sources(path: str) -> list:
 def make_sources(cat: list, reg: dict, hide, scanned=()) -> dict:
     """cat: source ids of the catalogue copy. reg: levelkit.registry_sources(). scanned: the store folders that a
     scan found on R2 or here; one that neither list knows is added, so that its files are judged too (K4)."""
-    folder = {s: d for d, r in reg.items() for s in r["sources"]}
+    folder = {}
+    for d, r in reg.items():
+        for s in r["sources"]:
+            folder.setdefault(s, d)                                      # out_dir comes before second_dirs
     cat = [s for s in cat if s is not None]
     stores = {}
     for d, r in reg.items():

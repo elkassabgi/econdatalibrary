@@ -418,8 +418,9 @@ def r2_authoritative(src: str):
             reg = yaml.safe_load(f) or {}
         # The entry that OWNS the directory: its out_dir (default: its source_id). An entry whose
         # source_id is the directory's name but whose out_dir is elsewhere does not own it (AR-464).
+        # An entry whose program writes a second folder names it in second_dirs, and owns it too.
         ents = [e for e in (reg.get("sources") or []) if isinstance(e, dict)
-                and (e.get("out_dir") or e.get("source_id")) == src]
+                and src in (e.get("out_dir") or e.get("source_id"), *(e.get("second_dirs") or ()))]
     except Exception as e:                                            # noqa: BLE001
         return False, (f"updater/registry.yaml unreadable ({type(e).__name__}) - cannot prove R2 "
                        f"is authoritative")

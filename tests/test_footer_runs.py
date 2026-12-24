@@ -386,6 +386,15 @@ def test_the_two_lists_are_compared_by_store_folder():
     assert [x["store"] for x in r["stores"]] == ["folder", "loc", "nowhere", "regonly"]
 
 
+def test_the_second_folder_of_a_program_is_a_store_of_its_own():
+    reg = K.registry_sources()
+    assert reg["edgar_insider"] == {"sources": ["sec_edgar_13f"], "local": False, "paused": reg["edgar_insider"]["paused"]}
+    r = R.make_sources(["sec_edgar_13f"], reg, K.Withheld(set()))
+    s = {x["store"]: x for x in r["stores"]}
+    assert s["edgar_insider"]["content_set"] is True and s["edgar_13f"]["catalogue"] == ["sec_edgar_13f"]
+    assert not r["only_in_catalogue"]
+
+
 def test_the_live_catalogue_is_refused(tmp_path):
     with pytest.raises(K.Refused):
         R.sources(argparse.Namespace(catalogue="E:/x/catalog.db", out=str(tmp_path / "s.json")))

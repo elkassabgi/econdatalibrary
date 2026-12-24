@@ -4405,6 +4405,7 @@ sources:
   cadence: quarterly
   refresh_cost: large
   out_dir: edgar_13f
+  second_dirs: [edgar_insider]   # the same program writes it; the mirror, the footer runs and the level proof read this
   review: true
   adapter:
     note_relational: 'NOTE: this source covers the two clean_full RELATIONAL EDGAR products (edgar_13f + edgar_insider). The

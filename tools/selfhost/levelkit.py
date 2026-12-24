@@ -349,17 +349,18 @@ class Withheld:
 
 def registry_sources(path: str | None = None) -> dict:
     """{store folder: {"sources": [ids], "local": bool, "paused": bool}} from updater/registry.yaml. The folder is out_dir, else
-    the source_id (tools/mirror_sync.py r2_authoritative, AR-464)."""
+    the source_id (tools/mirror_sync.py r2_authoritative, AR-464). An entry that writes more folders names them in
+    second_dirs; each is a row of its own."""
     import yaml                                                          # noqa: PLC0415
     with open(path or os.path.join(ROOT, "updater", "registry.yaml"), encoding="utf-8") as f:
         ents = (yaml.safe_load(f) or {}).get("sources") or []
     out = {}
     for e in ents:
-        d = e.get("out_dir") or e["source_id"]
-        r = out.setdefault(d, {"sources": [], "local": False, "paused": False})
-        r["sources"].append(e["source_id"])
-        r["local"] = r["local"] or e.get("run_location") == "local"
-        r["paused"] = r["paused"] or bool(e.get("paused"))
+        for d in (e.get("out_dir") or e["source_id"], *(e.get("second_dirs") or ())):
+            r = out.setdefault(d, {"sources": [], "local": False, "paused": False})
+            r["sources"].append(e["source_id"])
+            r["local"] = r["local"] or e.get("run_location") == "local"
+            r["paused"] = r["paused"] or bool(e.get("paused"))
     if not out:
         raise Refused("updater/registry.yaml holds no source")
     return out
