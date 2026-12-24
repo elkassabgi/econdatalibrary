@@ -357,6 +357,42 @@ def test_live_paths_are_refused_without_live(live):
         br.restore(set_dir=s, into=str(data / "restore"), min_free=FREE)
 
 
+def test_no_write_reaches_the_live_statcan_store(live):
+    """The evidence for "elsewhere" in the inventory of tests/test_statcan_selfhost_lane.py, by behaviour: with a
+    good set at hand, a restore, a backup folder or a proof's work folder in the lane's store is refused before
+    anything is written, also through a link, before T0 and after it. (conftest gives every test its own live places.)"""
+    s = night(live)
+    store = br.live_sources()["statcan"]
+    link = str(live["tmp"] / "link")
+    if os.name == "nt":
+        import _winapi  # noqa: PLC0415
+        _winapi.CreateJunction(store, link)
+    else:
+        os.symlink(store, link)
+
+    def tree():
+        return {str(p): p.read_bytes() if p.is_file() else None for p in pathlib.Path(store).rglob("*")}
+    before = tree()
+    assert before, "the control: the store holds files"
+    for phase in ("before T0", "after T0"):
+        assert cutover.is_cut_over() is (phase == "after T0")
+        for p in (store, os.path.join(store, "new"), os.path.join(store, "..", "statcan", "new"),
+                  link, os.path.join(link, "new")):
+            with pytest.raises(br.Refused, match="LIVE place"):
+                br.restore(set_dir=s, into=p, min_free=FREE, log=lambda *_: None)
+            with pytest.raises(br.Refused, match="LIVE place"):
+                br.backup(root=p, sources=br.live_sources(), live=True, writers_stopped=True, min_free=FREE)
+            with pytest.raises(br.Refused, match="LIVE place"):
+                br.prove(original={k: live[k] for k in ("catalogue", "state", "index")},
+                         restored={k: live[k] for k in ("catalogue", "state", "index")}, ids=["x"], work=p, deps="",
+                         object_sample=0, seed=1, min_free=FREE)
+            assert tree() == before, phase
+        pathlib.Path(cutover.FLAG_PATH).parent.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(cutover.FLAG_PATH).write_text("")
+    br.restore(set_dir=s, into=str(live["tmp"] / "ok"), min_free=FREE, log=lambda *_: None)      # the control
+    assert (live["tmp"] / "ok" / br.RESTORED).is_file() and tree() == before
+
+
 def test_live_before_the_cutover_needs_the_writers_stopped(live):
     with pytest.raises(br.Refused, match="--writers-stopped"):
         make(live, sources=br.live_sources(), live=True)
