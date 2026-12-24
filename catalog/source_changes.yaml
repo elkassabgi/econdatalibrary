@@ -22,6 +22,21 @@
 # Checked at build time by catalog/gen_site.py load_source_changes (a bad entry stops the build).
 version: 1
 entries:
+  # The first form of this entry (own: fault, live since 2026-12-24T17:16Z) said that the tables were not complete.
+  - date: 2026-12-24
+    sources: [cso]
+    status: handled
+    own: true
+    change: >-
+      27 older tables of the Irish statistics office (CSO) were not complete in this library, and in all of them the
+      name of one column was missing. We loaded the 27 tables again from CSO. All values of CSO are there now, and each
+      row names each column. We also corrected the dates in five tables: A0209, B0209, CD820, NQQ34 and NQQ38.
+    effect: >-
+      The series ids in these files are new, because each now names the missing column. Table ids and
+      download addresses stay the same. If you saved one of these
+      files before, please download it again. The tables: A0207, A0208, A0209, B0207, B0208, B0209, B0212, C0424,
+      C0427, C0429, C0438, CD820, E1004, E1018, E1033, E1036, E1037, E1038, E1039, E1042, E1043, E7043, NAA02, NAA03,
+      NAA04, NQQ34, NQQ38.
   - date: 2026-10-01
     sources: [noaa]
     status: in_effect
@@ -49,6 +64,28 @@ entries:
       so they cannot be downloaded here.
     link: https://www.ncei.noaa.gov/pub/data/ghcn/daily/status.txt
   - date: 2026-12-24
+    sources: [unctad_ciocgeaia]
+    status: handled
+    own: true
+    change: >-
+      The dates of the yearly values stand on the first day of the year again, as in the data file and in
+      the description. The values did not change.
+    effect: >-
+      The 8 CSV files of this source were made again. If you saved a CSV with dates of 31 December, the
+      same year now has the date 1 January.
+  - date: 2026-09-25
+    sources: [wgi]
+    status: handled
+    change: >-
+      The World Bank published the 2026 edition of the Worldwide Governance Indicators. It adds 2025 and estimates the
+      earlier years again. The World Bank says that each yearly edition replaces the earlier ones, and that historical
+      values can differ between editions.
+    effect: >-
+      All 7,752 series now follow the 2026 edition: 7,674 new values for 2025, and 163,179 of 194,418 earlier values
+      changed. For the six governance estimates the median change is 0.02 and the largest is 0.83, on a scale of about
+      -2.5 to 2.5. To repeat earlier work, use the file that you downloaded at that time.
+    link: https://www.worldbank.org/en/publication/worldwide-governance-indicators/frequently-asked-questions
+  - date: 2026-12-24
     sources: [cbs_nl]
     status: in_effect
     change: >-
@@ -61,18 +98,14 @@ entries:
       one. Table ids and download addresses stay the same. If your code filters on series_id, add the marked
       ones.
     link: https://opendata.cbs.nl/ODataApi/odata/82242NED/Perioden
-  # The first form of this entry (own: fault, live since 2026-12-24T17:16Z) said that the tables were not complete.
   - date: 2026-12-24
-    sources: [cso]
+    sources: [hagstofa]
     status: handled
-    own: true
     change: >-
-      27 older tables of the Irish statistics office (CSO) were not complete in this library, and in all of them the
-      name of one column was missing. We loaded the 27 tables again from CSO. All values of CSO are there now, and each
-      row names each column. We also corrected the dates in five tables: A0209, B0209, CD820, NQQ34 and NQQ38.
+      Statistics Iceland added a school to its table of pupils by school and grade (SKO02102; the link goes to the
+      table). The codes are places in its list, so 194 school codes moved up by one.
     effect: >-
-      The series ids in these files are new, because each now names the missing column. Table ids and
-      download addresses stay the same. If you saved one of these
-      files before, please download it again. The tables: A0207, A0208, A0209, B0207, B0208, B0209, B0212, C0424,
-      C0427, C0429, C0438, CD820, E1004, E1018, E1033, E1036, E1037, E1038, E1039, E1042, E1043, E7043, NAA02, NAA03,
-      NAA04, NQQ34, NQQ38.
+      In our file, codes 58 to 251 were the codes of the old list. From 2026-12-24 the file has the publisher's codes of
+      today: code 58 is the added school, the school that had code 58 has code 59, and so on to 251, which is 252 now.
+      Codes 0 to 57 are the same. If you kept an older file, do not join it with the new one by school code.
+    link: https://px.hagstofa.is/pxen/pxweb/en/Samfelag/Samfelag__skolamal__2_grunnskolastig__0_gsNemendur/SKO02102.px

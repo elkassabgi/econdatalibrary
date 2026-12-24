@@ -150,7 +150,7 @@ sources:
     name: "EDGAR -- Emissions Database for Global Atmospheric Research (Joint Research Centre, European Commission)"
     license: verified-attribution
     terms_url: "https://data.jrc.ec.europa.eu/dataset/b54d8149-2864-4fb9-96b9-5fd3a020c224"
-    attribution: "Source: EU JRC EDGAR (Emissions Database for Global Atmospheric Research)"
+    attribution: "Source: EDGAR (Emissions Database for Global Atmospheric Research), European Commission, Joint Research Centre. Licensed under CC BY 4.0."
   epu:
     name: "Economic Policy Uncertainty (Scott R. Baker, Nicholas Bloom, Steven J. Davis)"
     license: cc-by-4.0
@@ -282,10 +282,10 @@ sources:
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
     attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
   fsi_fundforpeace:
-    name: "Fund for Peace — Fragile States Index (fsi_fundforpeace)"
+    name: "Fragile States Index (FSI), The Fund for Peace"
     license: cc-by-nc-sa-4.0
     terms_url: "https://fragilestatesindex.org/contact-us/request-to-republish-material/"
-    attribution: "Source: Fund for Peace — Fragile States Index (fsi_fundforpeace)"
+    attribution: "The Fund for Peace"
   gcb:
     name: "Global Carbon Budget, Global Carbon Project (lead: University of Exeter / P. Friedlingstein et al.)"
     license: cc-by-4.0
@@ -808,9 +808,9 @@ sources:
     name: "Damodaran Online (Aswath Damodaran, NYU Stern School of Business)"
     license: damodaran-granted
     terms_url: "https://pages.stern.nyu.edu/~adamodar/New_Home_Page/datahistory.html#rules"
-    attribution: "Source: Aswath Damodaran, Damodaran Online (NYU Stern) - hosted with written permission"
+    attribution: "Data: Aswath Damodaran, NYU Stern School of Business (Damodaran Online)."
   ei_statreview:
-    name: "Energy Institute Statistical Review"
+    name: "Energy Institute — Statistical Review of World Energy"
     license: audit-restricted
     attribution: "Source: Our World in Data, energy dataset, version of 27 April 2026 (https://ourworldindata.org/energy), built from data of: Energy Institute (2025), Statistical Review of World Energy 2025, Energy Institute, London. Available online at: https://www.energyinst.org/statistical-review/home; Ember, Yearly Electricity Data (2026); U.S. Energy Information Administration, International Energy Data (2025); Etemad and Luciani, and U.S. Energy Information Administration, via The Shift Data Portal, Energy production from fossil fuels (2019), theshiftdataportal.org (CC BY-SA 3.0); Bolt and van Zanden, Maddison Project Database 2023; and population estimates of Our World in Data, based on Gapminder and the United Nations World Population Prospects 2024. Not every series uses every source. The Energy Institute data are for non-commercial use only. Ember, Maddison Project and Our World in Data: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)."
   idb:
@@ -821,7 +821,7 @@ sources:
     # markers) — evidence in data/_idb_carveout_audit.json. Owner directed the un-gate.
     license: idb-granted
     homepage: "https://data.iadb.org"
-    attribution: "Inter-American Development Bank (year). [Dataset title]. IDB Open Data. https://data.iadb.org - hosted with written permission"
+    attribution: "Inter-American Development Bank (year). [Dataset title]. IDB Open Data. https://data.iadb.org. Licence varies BY DATASET: CC BY 4.0 for 5 datasets (14,416 series) and CC BY-NC-ND 4.0 for 15 (4,393); one dataset (29 series) is no longer published at data.iadb.org and its terms could not be re-verified. Check the dataset page at data.iadb.org before commercial use or redistribution. Re-hosted with the IDB Open Data team written permission of 2026-07-15."
   whr:
     name: "World Happiness Report"
     license: whr-granted
