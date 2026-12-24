@@ -127,8 +127,8 @@ def test_biotrademerch_is_skipped_in_a_scheduled_pass_and_run_on_request(tmp_pat
     ex = m.group(1)
     # the release is keyed on the FULL token: a re-issue may keep the bare version (_unctad.py, AR-411)
     assert "10003|2026-07-15T11:40:26" in ex and "PUBLISHER MOVED" in ex, ex
-    assert "removed by a reviewed commit after a good first supervised merge" in ex, ex
-    assert "A run that finds no new release does not count." in ex, ex
+    assert "one good supervised merge in parts" in ex and "Then a reviewed commit removes the skip." in ex, ex
+    assert "Step 2 alone does not remove it." in ex, ex                  # a run without a new release merges nothing
     admitted, out = _run(tmp_path, monkeypatch, capsys, [sid], scheduled=False)
     assert admitted == [sid], admitted
     assert "GIANT SKIP" not in out

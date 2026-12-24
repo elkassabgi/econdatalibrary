@@ -7396,10 +7396,11 @@ sources:
   # (no --scheduled), and release_watch (PHASE1_UNITS) keeps probing the token.
   desktop_lane: skip
   desktop_lane_exit: >-
-    Remove when BOTH hold: (1) the release token moved from 10003|2026-07-15T11:40:26
-    (the release watch prints PUBLISHER MOVED; a re-issue may keep version 10003), and (2) the first supervised
-    merge was good. The skip is removed by a reviewed commit after a good first supervised merge. A run that finds
-    no new release does not count.
+    No run of it has finished. Needed, in this order: (1) the release of the stored data is recorded with the
+    store; (2) one supervised run without a new release ends as no_change; (3) at the next new release, one good
+    supervised merge in parts, and its time is written down. Then a reviewed commit removes the skip. Step 2
+    alone does not remove it. The release of the stored data is 10003|2026-07-15T11:40:26; at a new one the
+    release watch prints PUBLISHER MOVED (a re-issue may keep version 10003).
   review: true
 - source_id: unctad_criticalmineralstradebypart
   # GIANT #8 (2026-08-09, #70): 109,956,508 obs / 8,589,597 series; depth-2 DOT-prefix
