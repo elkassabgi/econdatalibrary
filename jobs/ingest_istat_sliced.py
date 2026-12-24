@@ -62,6 +62,7 @@ from jobs._sdmx_common import (  # noqa: E402
     UA, NS,
     parse_sdmx_period, parse_sdmx_csv, parse_sdmx_xml,
 )
+from core import crawl_out  # noqa: E402 - the store's local folder, or the waiting folder
 from core.atomic import atomic_replace  # noqa: E402
 # THE SHARED ISTAT PACER (DESIGN 7): every request this crawler sends takes a token of the ONE budget the
 # fetcher, the tools and any second crawler share (jobs/_istat_pacer.py). Imported after the path insert above.
@@ -104,10 +105,12 @@ STR_ACCEPT  = "application/vnd.sdmx.structure+xml;version=2.1"
 OUT_DIR     = os.path.join(ROOT, "data", "clean_full", "istat")
 DONE_PATH   = os.path.join(OUT_DIR, "_sliced_done.json")
 UNREC_PATH  = os.path.join(OUT_DIR, "_sliced_unrecoverable.json")
+OTHER_DIR   = None                   # use_folder(): the folder that is only read
 ROWS_FILE   = "_sliced_rows.json"    # in OUT_DIR: {flow id: rows this crawler wrote}
 TMP_SUFFIX  = ".crawl.tmp"           # only this crawler writes names that end so; the updater's end otherwise
 GAPS_FILE   = "_sliced_gaps.json"    # in OUT_DIR: {flow id: the windows that gave no answer when its file was made}
 GAP_WAIT_D  = 7                      # such a flow is asked again after this many days x its tries (at most 28 days)
+EMPTY_FILE  = "_sliced_empty.json"   # in OUT_DIR: {flow id: ...}: its file is lost or broken, and ISTAT answered 0 rows
 TRIES_FILE  = "_sliced_tries.json"   # in OUT_DIR: {flow id: {n, last}} of the flows that were tried and gave no file
 TMP_OLD_S   = 3600                  # a temporary file untouched for this long is of a run that was cut
 
@@ -958,6 +961,7 @@ def write_flow(flow_id: str, store: dict) -> int:
     name. The next start would take one for a finished flow and mark it done."""
     if not store:
         return 0
+    crawl_out.still("istat")                       # before the record too: it is a mark and belongs to the right folder
     # Deterministic order: by (series_key, obs_date)
     items = sorted(store.items(), key=lambda kv: (kv[0][0], kv[0][1]))
     keys  = [k for (k, _), _ in items]
@@ -983,6 +987,7 @@ def write_flow(flow_id: str, store: dict) -> int:
         had = rows.get(flow_id)
         if had is not None or not os.path.exists(out_path):
             _save_json(rows_path, {**rows, flow_id: n if had is None else min(n, had)})
+        crawl_out.still("istat")
         atomic_replace(tmp, out_path)              # retried while a reader has the old file open (Windows)
         _save_json(rows_path, {**rows, flow_id: n})
     finally:
@@ -991,13 +996,32 @@ def write_flow(flow_id: str, store: dict) -> int:
     return n
 
 
+def use_folder(out: str) -> None:
+    """Set where this process writes and keeps its marks, and the other folder, that it only reads."""
+    global OUT_DIR, DONE_PATH, UNREC_PATH, OTHER_DIR
+    OUT_DIR, DONE_PATH, UNREC_PATH = out, os.path.join(out, "_sliced_done.json"), os.path.join(out, "_sliced_unrecoverable.json")
+    both = [crawl_out.store_dir("istat"), crawl_out.waiting_dir("istat")]
+    OTHER_DIR = next(d for d in both if d != out)
+
+
 def file_state(flow_id: str, rows: dict) -> str:
-    """'missing', 'whole' or 'broken' for the flow's parquet.
+    """The best state of the flow's file in the two folders. A whole file in OUT_DIR is the answer, whatever the store has:
+    the updater keeps the store's file current with rows of its own. Without one there, the store's file must hold at least
+    the rows of the record. Fewer means that an older file has taken the name, and the record of the newer one must not
+    keep the crawler away from the flow."""
+    got = [_one_state(OUT_DIR, flow_id, rows)]
+    if OTHER_DIR and got[0] != "whole":
+        got.append(_one_state(OTHER_DIR, flow_id, rows))
+    return next(s for s in ("whole", "broken", "missing") if s in got)
+
+
+def _one_state(folder: str, flow_id: str, rows: dict) -> str:
+    """'missing', 'whole' or 'broken' for the flow's parquet in one folder.
 
     broken: the footer cannot be read, or the file holds fewer rows than this crawler wrote (more is normal: the updater
     adds the new periods). A file from before the record exists is judged by its footer alone. An error of the system (in use,
     no permission, no memory) is no proof of a broken file, so it reads as whole and the file stays."""
-    path = os.path.join(OUT_DIR, f"{flow_id}.parquet")
+    path = os.path.join(folder, f"{flow_id}.parquet")
     try:
         n = pq.read_metadata(path).num_rows
     except FileNotFoundError:
@@ -1048,14 +1072,17 @@ def _save_json(path: str, obj):
     os.replace(tmp, path)
 
 
-def is_incomplete(flow_id: str, done: set, rows: dict, gaps: dict) -> bool:
+def is_incomplete(flow_id: str, done: set, rows: dict, gaps: dict, empty: "dict | None" = None) -> bool:
     """A flow is incomplete if it has no parquet and no done mark, or if its parquet is broken: a done mark does not
     count then, because an earlier start could give it to a broken file. (A flow with a done mark and no file is one that
     ISTAT answered with no observations.) A whole file with gaps is asked again when its wait is over."""
     state = file_state(flow_id, rows)
     if state == "whole":
         return flow_id in gaps and gap_due(gaps[flow_id])
-    return state == "broken" or flow_id not in done
+    if flow_id in done and flow_id in (empty or {}):
+        return False                             # it was asked again after the loss, and ISTAT has nothing now
+    # A record of rows says that there WAS a file: with it, "no file" is a loss and not an empty flow.
+    return state == "broken" or flow_id not in done or flow_id in rows
 
 
 def gap_due(entry: dict) -> bool:
@@ -1071,6 +1098,7 @@ def note_gaps(flow_id: str, gaps: dict, windows: "list | None") -> None:
     old = gaps.get(flow_id) or {}
     if windows is None and not old:
         return
+    crawl_out.still("istat")
     now = dt.datetime.fromtimestamp(time.time()).isoformat(timespec="seconds")
     gaps[flow_id] = {"windows": old.get("windows", []) if windows is None else windows, "first": old.get("first", now),
                      "last": now, "tries": int(old.get("tries", 0)) + 1}
@@ -1078,18 +1106,16 @@ def note_gaps(flow_id: str, gaps: dict, windows: "list | None") -> None:
 
 
 def add_stored_rows(flow_id: str, store: dict, rows: dict) -> int:
-    """A pull with gaps must not take rows away: add those that only the older file has. Returns how many."""
-    if file_state(flow_id, rows) != "whole":
-        return 0
+    """A pull with gaps must not take rows away: add those that only an older file has. Returns how many. With a file in
+    both folders the younger one goes first: its value stays where both have one."""
+    whole = [os.path.join(d, f"{flow_id}.parquet") for d, r in ((OUT_DIR, rows), (OTHER_DIR, {}))
+             if d and _one_state(d, flow_id, r) == "whole"]
     before = len(store)
-    try:
-        batches = pq.ParquetFile(os.path.join(OUT_DIR, f"{flow_id}.parquet"))
-    except FileNotFoundError:
-        return 0
-    with batches:
-        for b in batches.iter_batches(columns=["series_key", "obs_date", "value"]):
-            for k, d, v in zip(*(c.to_pylist() for c in b.columns)):
-                store.setdefault((k, d), v)
+    for path in sorted(whole, key=lambda p: -os.path.getmtime(p)):
+        with pq.ParquetFile(path) as batches:
+            for b in batches.iter_batches(columns=["series_key", "obs_date", "value"]):
+                for k, d, v in zip(*(c.to_pylist() for c in b.columns)):
+                    store.setdefault((k, d), v)
     return len(store) - before
 
 
@@ -1231,10 +1257,11 @@ def family(flow_id: str) -> str:
 def held_sizes() -> dict:
     """{family: the median size of its files that we hold}, and "" for all files."""
     got: dict = {}
-    for e in os.scandir(OUT_DIR):
-        if e.name.endswith(".parquet"):
-            for k in (family(e.name[:-8]), ""):
-                got.setdefault(k, []).append(e.stat().st_size)
+    for d in (OUT_DIR, OTHER_DIR):
+        for e in os.scandir(d) if d and os.path.isdir(d) else ():
+            if e.name.endswith(".parquet"):
+                for k in (family(e.name[:-8]), ""):
+                    got.setdefault(k, []).append(e.stat().st_size)
     return {k: statistics.median(v) for k, v in got.items()}
 
 
@@ -1351,6 +1378,7 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
     unrec = _load_json(UNREC_PATH, {})
     rows  = _load_json(os.path.join(OUT_DIR, ROWS_FILE), {})
     gaps  = _load_json(os.path.join(OUT_DIR, GAPS_FILE), {})
+    empty = _load_json(os.path.join(OUT_DIR, EMPTY_FILE), {})
     tries = _load_json(tries_path, {})
     if not isinstance(tries, dict):
         tries = {}
@@ -1382,7 +1410,7 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
                 "(both down/erroring).")
             return not _RESIDENT
         flows = [f for f in catalog_flows
-                 if is_incomplete(f["id"], done, rows, gaps)]
+                 if is_incomplete(f["id"], done, rows, gaps, empty)]
         log(f"Incomplete (no whole parquet yet, not done; or gaps to ask again): {len(flows)} flows; "
             f"{len(gaps)} flow(s) have gaps; {sum(f['id'] in tries for f in flows)} were tried before")
 
@@ -1413,7 +1441,7 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
         log(f"[{idx}/{n_flows}] {fid}  [{flow.get('name','')[:54]}]" + (f"  (tried {before}x)" if before else ""))
 
         # Resumability for the full run: skip if already present (unless --only).
-        if not only_ids and not is_incomplete(fid, done, rows, gaps):
+        if not only_ids and not is_incomplete(fid, done, rows, gaps, empty):
             log(f"  already present, skipping")
             if fid not in gaps:
                 done.add(fid)
@@ -1491,13 +1519,29 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
             n_unrec += 1
             continue
 
+        held = "whole" if store else file_state(fid, rows)
+        lost = held == "broken" or (held == "missing" and fid in rows)
+        if lost and _GAPS:
+            log(f"  {fid}: 0 obs, but {len(_GAPS)} window(s) gave no answer and there was a file: NOT done, asked again later")
+            n_deferred += 1
+            continue
         if tries.pop(fid, None) is not None:
             _save_json(tries_path, tries)       # it answered; a file with gaps has its own count (note_gaps)
         if not store:
             # method != none but no obs: the flow is genuinely empty. Record so
             # the watcher doesn't keep retrying, but don't write an empty file.
             log(f"  {fid}: 0 obs (method {method}) -- flow empty, marking done")
-            done.add(fid)
+            crawl_out.still("istat")
+            if lost:
+                # Its own mark. The record of rows stays: it keeps a file that is too short out of the store.
+                log(f"  {fid}: there WAS a file ({rows.get(fid, 'unknown')} rows by the record; now {held}). ISTAT gives nothing "
+                    f"for it now. This is no proof that the data is gone: what is in the store stays, and it is not asked again")
+                empty[fid] = {"rows": rows.get(fid), "file": held, "utc": dt.datetime.fromtimestamp(
+                    time.time(), dt.timezone.utc).isoformat(timespec="seconds")}
+                _save_json(os.path.join(OUT_DIR, EMPTY_FILE), empty)
+            note_gaps(fid, gaps, None)               # a file with gaps waits for its next turn, it is not the next one again
+            if lost or fid not in gaps:
+                done.add(fid)
             unrec.pop(fid, None)
             _save_json(DONE_PATH, sorted(done))
             n_completed += 1
@@ -1513,6 +1557,8 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
                 + (f"; and {len(missing) - 40} more" if len(missing) > 40 else "")
                 + (f" ({kept:,} rows kept from the older file)" if kept else "") + "; NOT done, asked again later")
         n = write_flow(fid, store)
+        if empty.pop(fid, None) is not None:
+            _save_json(os.path.join(OUT_DIR, EMPTY_FILE), empty)
         if not missing and gaps.pop(fid, None) is not None:
             _save_json(os.path.join(OUT_DIR, GAPS_FILE), gaps)
             log(f"  {fid}: the gaps are closed")
@@ -1547,4 +1593,6 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
 
 
 if __name__ == "__main__":
+    if not {"-h", "--help"} & set(sys.argv[1:]):
+        use_folder(crawl_out.begin("istat"))
     main()

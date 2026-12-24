@@ -2658,7 +2658,8 @@ sources:
     refresh_mechanism:
     - checkpoint-resume
     force_refresh_procedure:
-    - 'Full clean refresh: clear checkpoint, cache, parts, finalized parquets, and the DONE flag, then run (it self-relaunches
+    - 'NOT when data\_waiting\gus_dbw is there: data\clean_full is then the served store and nothing in it is deleted.
+      Full clean refresh: clear checkpoint, cache, parts, finalized parquets, and the DONE flag, then run (it self-relaunches
       under a watchdog). del D:\research\econfindatalibrary\data\clean_full\gus_dbw\_checkpoint.json & rmdir /s /q D:\research\econfindatalibrary\data\clean_full\gus_dbw\_cache
       & rmdir /s /q D:\research\econfindatalibrary\data\clean_full\gus_dbw\parts & del D:\research\econfindatalibrary\data\clean_full\gus_dbw\area_*.parquet
       & del D:\research\econfindatalibrary\logs\gus_dbw.DONE & python.exe D:\research\econfindatalibrary\jobs\ingest_gus_dbw.py
@@ -3286,7 +3287,8 @@ sources:
     force_refresh_procedure:
     - 'From D:\research\econfindatalibrary (script does sys.path.insert(0, ROOT)). ONE flow (overwrites, ignores checkpoints):
       `python.exe jobs\ingest_istat_sliced.py --only <FLOW_ID>` (optionally `--max-size-mb 500`). TRUE full fresh rebuild
-      of every incomplete flow: clear per-flow parquets AND the checkpoints — delete data\clean_full\istat\*.parquet plus
+      of every incomplete flow (NOT when data\_waiting\istat is there: data\clean_full is then the served store and nothing in it
+      is deleted): clear per-flow parquets AND the checkpoints — delete data\clean_full\istat\*.parquet plus
       `Remove-Item data\clean_full\istat\_sliced_done.json, data\clean_full\istat\_sliced_unrecoverable.json -Force`, then
       `python.exe jobs\ingest_istat_sliced.py`. NOTE this also wipes files written by the retired SDMX ingester (its parsers now live in jobs/_sdmx_common.py) (shared dir) — normally
       rerun that first, then this completion pass. (Currently no _sliced_done.json exists on disk, so a full run would attempt

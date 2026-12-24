@@ -17,7 +17,7 @@ import argparse
 import os
 import re
 
-from . import r2_util
+from . import crawl_out, r2_util
 
 ROOT = r2_util.ROOT
 STORE = os.path.join(ROOT, "data", "clean_full")
@@ -88,6 +88,7 @@ def main() -> None:
         print(f"TOTAL {len(files):,} files / {total_bytes/1e9:.2f} GB (no R2 contact made)")
         return
 
+    crawl_out.refuse_if_closed({r.split("/", 1)[0] for _f, r in files} or a.source, "core/upload_r2.py")
     from updater import writer_lock                                # noqa: PLC0415
     writer_lock.hold_local_crawl(a.source, "core/upload_r2.py")    # tools/publish_local_crawl.py writes these keys
     s3 = r2_util.client(write=True)   # raises clearly if write creds absent

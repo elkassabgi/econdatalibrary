@@ -34,6 +34,7 @@ import pyarrow.parquet as pq
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+from core import crawl_out  # noqa: E402
 from core import catalog_path  # noqa: E402 - the one catalogue resolver (plan step 1)
 from tools.derive_one import MAX_ROWS          # noqa: E402  the ceiling has ONE home (R469)
 STORE = os.path.join(ROOT, "data", "clean_full")
@@ -56,12 +57,18 @@ SOURCES = {
 }
 
 
+def _marks_folder(source: str) -> str:
+    """The folder where the crawler of the source keeps its marks now; for another source, its folder in the store."""
+    own = os.path.normcase(os.path.abspath(STORE)) == os.path.normcase(os.path.abspath(crawl_out.STORE_ROOT))
+    return crawl_out.out_dir(source) if own and source in crawl_out.JOBS else os.path.join(STORE, source)
+
+
 def titles_of(source: str, folder: str | None = None) -> dict:
     """{table: the publisher's title}. A crawler's own _titles.json (cbs_nl writes it from CBS's list in every round) is
     newer than the map under data/, which was made once by hand."""
     titles = {}
     for p in (os.path.join(ROOT, (SOURCES[source][1] or "").replace("/", os.sep)),
-              os.path.join(folder or os.path.join(STORE, source), "_titles.json")):
+              os.path.join(folder or _marks_folder(source), "_titles.json")):
         if os.path.isfile(p):
             with open(p, encoding="utf-8") as fh:
                 titles.update(json.load(fh))
