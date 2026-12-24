@@ -85,6 +85,14 @@ def test_bulk_tool_refuses_every_campaign_mode_on_the_ten_and_allows_the_clear(m
     assert B.main() == 0 and cleared == [src]
 
 
+def test_bulk_tool_refuses_bls_because_of_its_period_rule(monkeypatch, capsys):
+    for extra in CAMPAIGNS:
+        B, cleared = _bulk(monkeypatch, "--source", "bls", *extra)
+        assert B.main() == 2 and cleared == [] and "period rule" in capsys.readouterr().out, extra
+    B, cleared = _bulk(monkeypatch, "--source", "bls", "--clear-owed-only")
+    assert B.main() == 0 and cleared == ["bls"]
+
+
 def test_bulk_tool_refuses_an_undeclared_prefix_source_on_the_resolvers_word(tmp_path, monkeypatch, capsys):
     """The registry alone is not trusted: bfs (a _FLOW_GRAIN member) and unctad_intratrade (_DOT_TABLE_GRAIN) with no
     declaration are still refused; a series source in the same registry passes the checks (negative control)."""

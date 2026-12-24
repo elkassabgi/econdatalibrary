@@ -42,6 +42,7 @@ ARGS = {
     "tools/catalog_pxweb_flowgrain.py": {"write": [], "dry": ["--dry-run"]},
     "tools/catalog_who_api.py": {"write": ["who_sdg"], "dry": ["who_sdg", "--dry-run"]},
     "tools/clean_catalogue_titles.py": {"write": ["--apply"], "dry": []},
+    "tools/bls_publish.py": {"write": ["catalogue", "--apply"], "dry": ["catalogue"]},
     "tools/statcan_new_cubes.py": {"write": ["--apply"], "dry": []},
     "tools/fix_statcan_frequency.py": {"write": ["--apply"], "dry": []},
     "tools/sync_source_rows_d1_to_local.py": {"write": ["--source", "zz", "--apply"], "dry": ["--source", "zz"]},
@@ -132,6 +133,7 @@ def _run_main_block(rel, path, block, argv, monkeypatch):
 # writer whose open turned read-only - or became a from-import - left discovery silently. Now the set is
 # exact: a file that leaves it or joins it is a deliberate edit here.
 EXPECTED_WRITERS = {
+    "tools/bls_publish.py",
     "core/apply_title_wave.py", "core/broaden_catalog.py", "core/build_series_metadata.py",
     "tools/_cat_bea.py", "tools/_cat_biotrademerch.py", "tools/_cat_critmin.py", "tools/_cat_efw.py",
     "tools/_cat_nonplastic.py", "tools/_cat_tradefoodcatbyproc.py", "tools/_cat_tradefoodprocbycat.py",

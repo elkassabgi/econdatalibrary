@@ -493,6 +493,28 @@ def test_status_resolver_empty_zero_rows_in_window(base_url):
     assert json.loads(body)["error"] == "resolver_empty"
 
 
+@pytest.mark.parametrize("fault,says", [("no period", ('no column "period"', "annual averages")),
+                                        ("two values", ("more than one value for a series and date",))])
+def test_a_malformed_bls_file_is_refused_by_name(base_url, store, fault, says):
+    """BLS puts annual averages beside the points; without `period` nobody can tell them apart. Two values on one date are
+    two answers. Both get a named 502, never a 500 and never a series with false points in it."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    path = os.path.join(store["data_root"], "bls", "cu.parquet")
+    whole = pq.read_table(path)
+    url = f"/v1/series/{_enc(EX_BLS)}.csv"
+    other = whole.slice(0, 1).set_column(whole.schema.get_field_index("value"), "value", pa.array([1.0]))
+    pq.write_table(whole.drop(["period"]) if fault == "no period" else pa.concat_tables([whole, other]), path)
+    try:
+        code, _ct, body = _get(base_url, url)
+    finally:
+        pq.write_table(whole, path)
+    got = json.loads(body)
+    assert (code, got["error"], got["series_id"]) == (502, "data_unavailable", EX_BLS), body[:300]
+    assert all(s in got["detail"] for s in says), got["detail"]
+    assert _get(base_url, url)[0] == 200, "control: the whole file is served"
+
+
 def test_status_data_unavailable_vs_resolver_empty_distinct(store):
     # The DISTINCTION pin: a supported source whose at-rest FILE is absent must be
     # 502 data_unavailable (NOT resolver_empty, NOT 501). We synthesise this by

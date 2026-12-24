@@ -397,7 +397,7 @@ async function renderApi(){
   const d=await r.json();
   const picked=d.suggested||[], ids=new Set(picked.map(s=>s.series_id)), found=d.results||[];
   const rows=picked.concat(found.filter(s=>!ids.has(s.series_id)));
-  cnt.textContent=(d.total||found.length).toLocaleString()+' series';
+  cnt.textContent=d.inside_table?d.inside_table.detail:(d.total||found.length).toLocaleString()+' series';
   // each different warning once; one that is not for the whole source names the series on this page that it is for
   const warned=new Map();
   for(const s of rows.filter(s=>s.data_warning)){

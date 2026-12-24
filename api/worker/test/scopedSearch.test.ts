@@ -173,6 +173,18 @@ test("a source above PARTS_SOURCE_MAX is not read row by row: prefix and code ar
   } finally { PRIMARY.exec(`UPDATE source_counts SET n = ${BIG} WHERE source_id = 'large'`); }
 });
 
+test("a count that is much too small (a source that just grew): the answer is 'at least' or an error, never an exact zero", async () => {
+  PRIMARY.exec("UPDATE source_counts SET n = 9 WHERE source_id = 'large'");
+  try {
+    const some = await ask("source=large&q=zinnia");
+    assert.deepEqual([some.body.total, some.body.total_is_lower_bound], [50, true], "the rows after SOURCE_WALK_CAP are not read");
+    const none = await ask("source=large&q=51900");
+    assert.deepEqual([none.status, none.body.error], [400, "search_too_broad"], "the one match is after the cap");
+  } finally { PRIMARY.exec(`UPDATE source_counts SET n = ${BIG} WHERE source_id = 'large'`); }
+  const right = await ask("source=large&q=51900");
+  assert.deepEqual(ids(right.body), ["large:W051900"], "with the right count it is found");
+});
+
 test("common words with an operator in a source that has none of them: an error, not 'no match'", async () => {
   const r = await ask("source=tiny&q=" + encodeURIComponent("private OR earnings"));
   assert.deepEqual([r.status, r.body.error], [400, "search_too_broad"]);
@@ -279,4 +291,25 @@ test("matchSmall and words", () => {
   assert.deepEqual(words("Québec, CPI-U 16+"), ["quebec", "cpi", "u", "16"]);
   const rows = BLS.map(([series_id, title, geography]) => ({ series_id, title, geography }));
   assert.deepEqual(matchSmall(rows, "%").map((r) => r.series_id), ["tiny:LNS14000000"], "no word characters: the text itself");
+});
+
+test("a BLS id that the table lookup leaves alone finds its own series, with and without the source", async () => {
+  // Ids of 6 to 9 characters, or without a digit: each is a series with its own row (src/blsTables.ts).
+  const db = build([
+    ...Array.from({ length: BIG }, (_, i): [string, string, null] => [`bls:CXU${String(i).padStart(7, "0")}`, `Spending, item ${i}`, null]),
+    ["bls:NDUBBLD--BBLD--", "Construction, building", null], ["bls:NDUBBLD--BBLE--", "Construction, other", null],
+    ["bls:PCUAINFO-AINFO-", "Information", null], ["bls:EIUCDCANMANU", "Canada, manufacturing", null],
+    ["bls:WSU001", "Work stoppages in the period", "US"], ["bls:WSU002", "Workers involved", "US"],
+  ]);
+  for (const q of ["WSU001", "wsu001", "bls:WSU001", "NDUBBLD--BBLD--", "bls:NDUBBLD--BBLD--", "PCUAINFO-AINFO-", "pcuainfo-ainfo-", "EIUCDCANMANU"]) {
+    const want = "bls:" + q.replace(/^bls:/, "").toUpperCase();
+    for (const src of ["", "&source=bls"]) {
+      const calls: Call[] = [];
+      const env = { CATALOG: d1(db, calls), CATALOG_CLIMATE: d1(SHARD, calls), SUPPORTED_SOURCES: "bls,noaa" };
+      const r = await handleCatalog(new URL(`https://x/v1/catalog?q=${q}${src}`), env as never, NO_WITHHELD as never);
+      const got = ids(await r.json() as never);
+      // an id with hyphens is searched by its parts, so a neighbour can follow it
+      assert.deepEqual([r.status, got[0], got.length], [200, want, q.includes("NDU") && src ? 2 : 1], q + src);
+    }
+  }
 });
