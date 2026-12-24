@@ -620,7 +620,7 @@ class _U:
 @pytest.fixture
 def drain(monkeypatch):
     """_drain_leftover_retries on a virtual clock. By default the derive never empties a queue: it uses all the time
-    it is given (deadline_ts) - the usda / wid shape. `fast` sources instead return at once with every id refailed.
+    it is given (deadline_ts) - the wid shape. `fast` sources instead return at once with every id refailed.
     Records (source, minutes given, deadline), the mirror gate's (source, deadline) and each call's skip set."""
     clock = _Clock(20_000 * 86400 + 3600)
     calls, gates, skips = [], [], []
@@ -660,7 +660,9 @@ def drain(monkeypatch):
     return run
 
 
-QUEUE = {"usda": (68_983, "2026-08-24T00:19:56+00:00"), "imf_imts_direct": (1_470, "2026-11-05T02:26:12+00:00")}
+# ons_uk stands where usda stood (the oldest and largest queue): usda's CSVs are now one batch of its own fetcher and
+# this drain leaves it out (orchestrate._BATCH_SERVED, test_a_batch_served_source_takes_no_turn_and_no_ring_day).
+QUEUE = {"ons_uk": (68_983, "2026-08-24T00:19:56+00:00"), "imf_imts_direct": (1_470, "2026-11-05T02:26:12+00:00")}
 WID = {"wid": (39_230, "2026-10-18T01:12:58+00:00")}
 
 
@@ -668,13 +670,13 @@ def test_a_single_never_emptying_source_uses_the_whole_budget(drain):
     """Review AR-285 F1 (probe_idle.py): main used 45 of 45 min for wid alone, the first cut 15. Work-conserving."""
     calls, _g = drain(WID)
     assert [(s, m) for s, m, _d in calls] == [("wid", 15.0)] * 3 and drain.used == 45.0
-    calls, _g = drain(dict(WID, **QUEUE), day=1)            # ring imf_imts_direct, usda, wid: usda first
+    calls, _g = drain(dict(WID, **QUEUE), day=1)            # ring imf_imts_direct, ons_uk, wid: ons_uk first
     assert drain.used == 45.0, "two never-emptying sources: still the whole budget"
 
 
 def test_a_never_emptying_first_source_cannot_starve_the_second(drain):
-    calls, gates = drain(QUEUE, day=1)                    # ring imf_imts_direct, usda: day 1 puts usda first
-    assert [(s, m) for s, m, _d in calls] == [("usda", 15.0), ("imf_imts_direct", 15.0), ("usda", 15.0)]
+    calls, gates = drain(QUEUE, day=1)                    # ring imf_imts_direct, ons_uk: day 1 puts ons_uk first
+    assert [(s, m) for s, m, _d in calls] == [("ons_uk", 15.0), ("imf_imts_direct", 15.0), ("ons_uk", 15.0)]
     # the mirror check gets the SAME per-source deadline as the derive, turn by turn
     assert [(s, d) for s, d in gates] == [(s, d) for s, _m, d in calls]
 
@@ -687,14 +689,14 @@ def test_a_later_round_skips_what_this_pass_already_tried(drain):
 def test_a_source_that_refails_everything_fast_gets_no_second_round(drain):
     drain.fast.add("imf_imts_direct")
     calls, _g = drain(QUEUE, day=0)                       # imts first: 3 ids, all refailed in 1 s
-    assert [s for s, _m, _d in calls] == ["imf_imts_direct", "usda", "usda", "usda"]
-    assert [m for s, m, _d in calls if s == "usda"] == [15.0, 15.0, pytest.approx(14.983333, abs=1e-5)]
+    assert [s for s, _m, _d in calls] == ["imf_imts_direct", "ons_uk", "ons_uk", "ons_uk"]
+    assert [m for s, m, _d in calls if s == "ons_uk"] == [15.0, 15.0, pytest.approx(14.983333, abs=1e-5)]
 
 
 def test_the_share_is_configurable_and_never_unbounded(drain, monkeypatch):
     monkeypatch.setenv("AQUEDUCT_RETRY_DRAIN_PER_SOURCE_MIN", "20")
-    assert [(s, m) for s, m, _d in drain(QUEUE, day=1)[0]] == [("usda", 20.0), ("imf_imts_direct", 20.0),
-                                                                ("usda", 5.0)]
+    assert [(s, m) for s, m, _d in drain(QUEUE, day=1)[0]] == [("ons_uk", 20.0), ("imf_imts_direct", 20.0),
+                                                                ("ons_uk", 5.0)]
     for bad in ("0", "-3", "x"):
         monkeypatch.setenv("AQUEDUCT_RETRY_DRAIN_PER_SOURCE_MIN", bad)
         assert orchestrate._drain_per_source_min() == 15.0, bad
@@ -703,27 +705,44 @@ def test_the_share_is_configurable_and_never_unbounded(drain, monkeypatch):
 def test_the_pass_deadline_still_binds(drain, monkeypatch):
     monkeypatch.setattr(orchestrate, "_leftover_drain_min", lambda: 20.0)
     calls, _g = drain(dict(QUEUE, **WID), day=1)
-    assert [(s, m) for s, m, _d in calls] == [("usda", 15.0), ("wid", 5.0)], "imts not reached: 0 min left"
+    assert [(s, m) for s, m, _d in calls] == [("ons_uk", 15.0), ("wid", 5.0)], "imts not reached: 0 min left"
 
 
 def test_the_rotation_moves_the_head_each_day(drain):
-    q = dict(QUEUE, **WID)                                # ring: imf_imts_direct, usda, wid
+    q = dict(QUEUE, **WID)                                # ring: imf_imts_direct, ons_uk, wid
     heads = [drain(q, day=day)[0][0][0] for day in (0, 1, 2, 3)]
-    assert heads == ["imf_imts_direct", "usda", "wid", "imf_imts_direct"]
+    assert heads == ["imf_imts_direct", "ons_uk", "wid", "imf_imts_direct"]
+
+
+def test_a_batch_served_source_takes_no_turn_and_no_ring_day(drain, capsys):
+    """usda's CSVs are one batch of its own fetcher (updater/usda_csv_batch.py). With the oldest and largest queue of
+    the pass it gets no derive, no mirror check and no ring day: the others run exactly as if it were not queued."""
+    old = {"usda": (69_303, "2026-08-23T00:00:00+00:00")}
+    q = dict(QUEUE, **WID)
+    for day in range(4):                                  # a ring with usda in it (4 sources) differs from day 2 on
+        without, _g = drain(q, day=day)
+        capsys.readouterr()
+        calls, gates = drain(dict(old, **q), day=day)
+        assert [(s, m) for s, m, _d in calls] == [(s, m) for s, m, _d in without] and len(calls) == 3, day
+        assert [s for s, _d in gates] == [s for s, _m, _d in calls] and drain.used == 45.0, day
+        assert "never drained here: usda\n" in capsys.readouterr().out
+    # negative control: the same queue, and the rule that leaves usda out is what decides
+    assert orchestrate.drain_ring(dict(old, **q)) == ["imf_imts_direct", "ons_uk", "usda", "wid"]
+    assert drain(old) == ([], []) and drain.used == 0.0, "usda alone: nothing to drain, no time used"
 
 
 def test_the_ring_is_this_passs_route_not_the_whole_queue(drain):
     """Review AR-285 F2: 13 of the 20 queued sources were cloud-routed. They must not take ring days, or the local
-    source after them alphabetically holds the head. Route = usda, wid: the head alternates day by day."""
-    cloud = {f"imf_{c}_direct": (100, "2026-10-25") for c in "abcdefghijklm"}    # 13 sources before usda, wid
-    q = dict(cloud, usda=QUEUE["usda"], **WID)
-    heads = [drain(q, day=d, route={"usda", "wid"})[0][0][0] for d in range(6)]
-    assert heads == ["usda", "wid"] * 3
-    assert orchestrate.drain_ring(q, {"usda", "wid"}) == ["usda", "wid"]
-    assert orchestrate.drain_ring(q, {"usda", "wid"}, lane=("wid",)) == ["usda"]
-    # negative control: the whole-queue ring (the first cut) keeps usda first on the 13 cloud days and more
-    whole = [orchestrate.rotate_drain_order(["usda", "wid"], d, orchestrate.drain_ring(q))[0] for d in range(15)]
-    assert whole.count("usda") >= 13
+    source after them alphabetically holds the head. Route = ons_uk, wid: the head alternates day by day."""
+    cloud = {f"imf_{c}_direct": (100, "2026-10-25") for c in "abcdefghijklm"}    # 13 sources before ons_uk, wid
+    q = dict(cloud, ons_uk=QUEUE["ons_uk"], **WID)
+    heads = [drain(q, day=d, route={"ons_uk", "wid"})[0][0][0] for d in range(6)]
+    assert heads == ["ons_uk", "wid"] * 3
+    assert orchestrate.drain_ring(q, {"ons_uk", "wid"}) == ["ons_uk", "wid"]
+    assert orchestrate.drain_ring(q, {"ons_uk", "wid"}, lane=("wid",)) == ["ons_uk"]
+    # negative control: the whole-queue ring (the first cut) keeps ons_uk first on the 13 cloud days and more
+    whole = [orchestrate.rotate_drain_order(["ons_uk", "wid"], d, orchestrate.drain_ring(q))[0] for d in range(15)]
+    assert whole.count("ons_uk") >= 13
 
 
 def test_rotate_drain_order():
@@ -777,7 +796,7 @@ def test_the_whole_class_a_steady_source_is_first_within_the_ring_length_whateve
 def test_the_start_line_names_the_rotation(drain, capsys):
     drain(QUEUE, day=1)
     out = capsys.readouterr().out
-    assert "at most 15 min per source, in rotation order from usda (UTC day 1): usda, imf_imts_direct" in out
+    assert "at most 15 min per source, in rotation order from ons_uk (UTC day 1): ons_uk, imf_imts_direct" in out
     assert "csv retry drain round 2: 15.0 min left go to 2 source(s) that still hold ids" in out
 
 

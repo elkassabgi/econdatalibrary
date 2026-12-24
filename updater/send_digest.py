@@ -898,7 +898,20 @@ FALLBACK_ROUTE_HEAD = ("  ran on a fallback route - the NEWEST RECORDED pass of 
 FALLBACK_NOT_A_PASS = ("locked", "window_stopped", "running")
 
 
-def fallback_route_lines(runs, shown, mark) -> list:
+# Tables that left a publisher's file (notes.TABLES_GONE_NOTE): news, so only a pass of the last TABLES_GONE_H hours is
+# listed - the unit itself may not run again for a month, and its row would stand in each mail until then.
+TABLES_GONE_HEAD = "  tables that left a publisher's file (we still serve their last content):"
+TABLES_GONE_H = 36
+
+
+def tables_gone_lines(runs, shown, mark, now) -> list:
+    """fallback_route_lines' rule (the newest pass of each unit) for the passes of the last TABLES_GONE_H hours."""
+    since = (now - _dt.timedelta(hours=TABLES_GONE_H)).isoformat(timespec="seconds")
+    return fallback_route_lines([r for r in runs if str(r.get("ts_utc") or "") >= since], shown, mark,
+                                head=TABLES_GONE_HEAD, width=700)
+
+
+def fallback_route_lines(runs, shown, mark, head=FALLBACK_ROUTE_HEAD, width=150) -> list:
     """The units whose NEWEST `runs` row holds `mark` (notes.FALLBACK_USED_NOTE) in its note. [] when there is
     none: no heading, no line.
 
@@ -923,8 +936,8 @@ def fallback_route_lines(runs, shown, mark) -> list:
         seg = next((s for s in str(r.get("note") or "").split("; ") if mark and mark in s), None)
         if seg is not None and (sid, uid) in shown:
             unit = sid if uid in (None, "", "_all") else f"{sid}/{uid}"
-            out.append(f"     {unit:20} {str(r.get('status')):10} recorded {r.get('ts_utc')}  {seg[:150]}")
-    return [FALLBACK_ROUTE_HEAD] + out + [""] if out else []
+            out.append(f"     {unit:20} {str(r.get('status')):10} recorded {r.get('ts_utc')}  {seg[:width]}")
+    return [head] + out + [""] if out else []
 
 
 REST_HEAD = ("  resting - the sources below owe only things that they cannot get, and their other units are not asked "
@@ -1171,8 +1184,9 @@ def main() -> None:
     try:
         if _hist_err:
             raise _hist_err
-        from updater.notes import FALLBACK_USED_NOTE                  # noqa: PLC0415
+        from updater.notes import FALLBACK_USED_NOTE, TABLES_GONE_NOTE  # noqa: PLC0415
         _fbroute = fallback_route_lines(_hist, _shown, FALLBACK_USED_NOTE)
+        _fbroute += tables_gone_lines(_hist, _shown, TABLES_GONE_NOTE, dt.datetime.now(dt.timezone.utc))
     except Exception as _fe:                                          # noqa: BLE001
         _fbroute = [f"  fallback routes: could not be read ({type(_fe).__name__}) - whether a unit ran on a "
                     f"fallback route is unknown this morning", ""]
