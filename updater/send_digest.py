@@ -316,9 +316,12 @@ def firstpass_ages(store_root: str, names, now: float):
     A directory that does not exist is OMITTED, not alarmed: it means no first pass is in flight
     (the banned relay has none, R251).
     """
+    from core import crawl_out                               # noqa: PLC0415
+    own_store = os.path.normcase(os.path.abspath(store_root)) == os.path.normcase(os.path.abspath(crawl_out.STORE_ROOT))
     out = []
     for name in sorted(names):
-        d = os.path.join(store_root, name)
+        # the folder that the crawler writes to now: the store's, or its waiting folder
+        d = crawl_out.out_dir(name) if own_store else os.path.join(store_root, name)
         if not os.path.isdir(d):
             continue
         newest, newest_name = 0.0, ""
@@ -418,6 +421,19 @@ def gus_dbw_beat_lines(beat, now: dt.datetime) -> list:
 
 LOCAL_PUBLISH_OLD_H = 48.0     # the desktop pass is due about once a day
 LOCAL_PUBLISH_RUN_H = 9.0      # longer than its limit (6 h) and the time after which a hanging run is ended (2 h)
+
+
+def not_prepared_lines(beat) -> list:
+    """One line for each crawler that stopped because its waiting folder is not prepared (tools/guard_heartbeat.py
+    _not_prepared_beat). A beat without the field is of an older guard: nothing to say."""
+    doc = beat.get("crawlers_not_prepared") if isinstance(beat, dict) else None
+    out = [f"     {job}: ATTENTION the crawler is stopped. {str(line)[:600]}" for job, line in sorted((doc or {}).items())]
+    closed = beat.get("sending_closed") if isinstance(beat, dict) else None
+    if closed:
+        out.append("     sending to the cloud store is closed until the switch, on purpose: "
+                   + ", ".join(f"{s} since {str(d)[:60]}" for s, d in sorted(closed.items()))
+                   + ". If the switch is given up: python tools/crawl_waiting.py open-sending --source <source> --reason <why> --apply")
+    return out
 
 
 def local_publish_lines(beat, now: dt.datetime) -> list:
@@ -1009,12 +1025,11 @@ def main() -> None:
     # gus_dbw's owed publishes + guard refusals: computed once, rendered in both bodies (same reason as fp).
     # The digest is sent from CI, where data/ is absent (R1938): there the lines come from the beat.
     if any(r[0] == "gus_dbw" for r in fp):
-        _gpub = gus_dbw_publish_lines(
-            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                         "data", "clean_full", "gus_dbw"), dt.datetime.now(dt.timezone.utc))
+        from core import crawl_out                           # noqa: PLC0415
+        _gpub = gus_dbw_publish_lines(crawl_out.out_dir("gus_dbw"), dt.datetime.now(dt.timezone.utc))
     else:
         _gpub = gus_dbw_beat_lines(_beat, dt.datetime.now(dt.timezone.utc))
-    _gpub = list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
+    _gpub = not_prepared_lines(_beat) + list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
     # GIANT UNITS: computed once, rendered in both bodies (same reason as fp). An unreadable rule is SAID, never a
     # silently empty section: a desktop_lane: skip store does not refresh on the scheduled pass.
     try:
