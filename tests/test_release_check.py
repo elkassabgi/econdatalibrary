@@ -17,7 +17,8 @@ sys.path.insert(0, ROOT)
 
 from updater import config, orchestrate, registry  # noqa: E402
 from updater.state import StateStore  # noqa: E402
-from updater.strategies import base, bulk_snapshot_if_changed as S5, overwrite_if_changed as S1  # noqa: E402
+from updater.strategies import (base, bulk_snapshot_if_changed as S5, extend_by_date as S2,  # noqa: E402
+                                overwrite_if_changed as S1)
 from updater.strategies.base import DATE_TAIL, STAMP_SEP, Unit  # noqa: E402
 from updater.strategies.fetchers._common import Tally, finalize  # noqa: E402
 
@@ -183,11 +184,14 @@ def test_at_most_three_downloads_are_started_by_the_check_in_one_pass(rig, capsy
     assert capsys.readouterr().out.count("held: 3 such fetches") == 2
 
 
-@pytest.mark.parametrize("mod,cls", [(S1, S1.OverwriteIfChanged), (S5, S5.BulkSnapshotIfChanged)], ids=["S1", "S5"])
-@pytest.mark.parametrize("cadence,want", [("annual", "moved"), ("monthly", "off"), ("weekly", "off")])
-def test_only_annual_units_are_checked(monkeypatch, mod, cls, cadence, want):
+@pytest.mark.parametrize("mod,cls", [(S1, S1.OverwriteIfChanged), (S2, S2.ExtendByDate), (S5, S5.BulkSnapshotIfChanged)],
+                         ids=["S1", "S2", "S5"])
+@pytest.mark.parametrize("cadence,days,want", [
+    ("annual", 7, "moved"), ("annual", 6, "off"), ("quarterly", 7, "moved"), ("quarterly", 6, "off"),
+    ("monthly", 3, "moved"), ("monthly", 2, "off"), ("weekly", 20, "off"), ("daily", 20, "off")])
+def test_the_question_is_asked_every_7_days_and_for_a_monthly_unit_every_3(monkeypatch, mod, cls, cadence, days, want):
     monkeypatch.setattr(mod, "get_fetcher", lambda sid: Fake("rel:B"))
-    us = {"upstream_vintage": "rel:A", "last_success_utc": _ago(20), "last_attempt_utc": _ago(20)}
+    us = {"upstream_vintage": "rel:A", "last_success_utc": _ago(20), "last_attempt_utc": _ago(days)}
     assert cls().release_check(Unit("x", "_all", "s", cadence=cadence), us, NOW)[0] == want
 
 
@@ -196,7 +200,58 @@ def test_the_admitted_units():
     import pathlib
     d = pathlib.Path(ROOT) / "updater" / "strategies" / "fetchers"
     got = {p.stem for p in d.glob("*.py") if "\nRELEASE_CHECK = True" in p.read_text(encoding="utf-8")}
-    assert got == {"wgi"} | {f"fao_{s}" for s in ("ep", "fo", "ga", "gb", "ge", "gf", "gn", "gr", "gt", "gy",
+    assert got == {"wgi", "fdic", "worldbank_wdi"} | {f"fao_{s}" for s in ("ep", "fo", "ga", "gb", "ge", "gf", "gn", "gr", "gt", "gy",
                                                   "ic", "oa", "qa", "qcl", "ql", "qp", "rp")}
     reg = {e["source_id"]: e for e in registry.load()["sources"]}
-    assert all(reg[s]["cadence"] == base.RELEASE_CHECK_CADENCE for s in got)
+    assert all(reg[s]["cadence"] in base.RELEASE_CHECK_DAYS for s in got)
+
+
+# ---- the date-tail strategy: a question for a unit that always fetches its tail
+def test_an_admitted_date_tail_unit_stores_the_release_that_it_read_before_the_pull(monkeypatch):
+    f = Fake("rel:B")
+    monkeypatch.setattr(S2, "get_fetcher", lambda sid: f)
+    pull = f.update
+    f.update = lambda unit, since: (setattr(f, "token", "rel:C"), pull(unit, since))[1]    # a release during the pull
+    s, u = S2.ExtendByDate(), Unit("x", "_all", "extend_by_date", cadence="quarterly")
+    assert s.detect_change(u, {}) == "date-tail"
+    assert s.run(u, None).new_vintage.split(STAMP_SEP)[0] == "rel:B"
+
+
+def test_a_date_tail_unit_without_a_question_and_a_question_that_fails_change_nothing(monkeypatch):
+    u = Unit("x", "_all", "extend_by_date", cadence="quarterly")
+    for f, probes in ((Fake("rel:B", admitted=False), 0), (Fake(RuntimeError("down")), 1)):
+        monkeypatch.setattr(S2, "get_fetcher", lambda sid, f=f: f)
+        r = S2.ExtendByDate().run(u, None)
+        assert (r.new_vintage, r.status, f.probes, f.fetches) == (DATE_TAIL, "ok", probes, 1)
+
+
+class _Answer:
+    def __init__(self, code, body):
+        self.status_code, self.body = code, body
+
+    def json(self):
+        return self.body
+
+
+def _quarters(**n):
+    return {"data": [{"data": {"REPDTE": q[1:], "count": c}} for q, c in n.items()]}
+
+
+@pytest.mark.parametrize("code,body,want", [
+    (200, _quarters(q20260930=4284, q20260630=4314, q20260331=4353), "REPDTE:20260930"),
+    (200, _quarters(q20260630=4314, q20260930=4284), "REPDTE:20260930"),
+    (200, _quarters(q20260930=300, q20260630=4314), None),            # the first banks of a quarter only
+    (200, _quarters(q20260930=4284), None), (200, {"errors": []}, None), (503, {}, None)])
+def test_the_question_of_fdic(monkeypatch, code, body, want):
+    from updater.strategies.fetchers import fdic
+    monkeypatch.setattr(fdic.requests, "get", lambda url, **kw: _Answer(code, body))
+    assert fdic.current_vintage(None) == want
+
+
+@pytest.mark.parametrize("answer,want", [
+    ([{"total": 1}, [{"id": "2", "lastupdated": "2026-12-16"}]], "WDI:2026-12-16"), ("transient", None), (None, None),
+    ([{"message": []}], None), ([{}, [{"id": "2", "lastupdated": ""}]], None)])
+def test_the_question_of_worldbank_wdi(monkeypatch, answer, want):
+    from updater.strategies.fetchers import worldbank_wdi
+    monkeypatch.setattr(worldbank_wdi, "_get_json", lambda url, params: answer)
+    assert worldbank_wdi.current_vintage(None) == want

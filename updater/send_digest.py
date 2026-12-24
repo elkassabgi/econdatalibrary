@@ -1169,6 +1169,18 @@ def main() -> None:
     except Exception as _ce:                                          # noqa: BLE001
         _values += [f"  release calendars: could not be read ({type(_ce).__name__}) - whether a release was missed is "
                     f"unknown this morning", ""]
+    # QUIET UNITS that are not asked again before their regular date, each with its reason (updater/ask_again.py).
+    try:
+        from updater.ask_again import ask_again_lines                # noqa: PLC0415
+        _qc = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)
+        try:
+            _quiet = ask_again_lines(_qc, dt.datetime.now(dt.timezone.utc))
+        finally:
+            _qc.close()
+        _values += ["  quiet units:"] + ["   " + x for x in _quiet] + [""] if _quiet else []
+    except Exception as _qe:                                          # noqa: BLE001
+        _values += [f"  quiet units: could not be read ({type(_qe).__name__}) - which units wait is unknown this "
+                    f"morning", ""]
 
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]

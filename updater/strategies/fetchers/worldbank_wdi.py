@@ -41,7 +41,7 @@ import pyarrow.compute as pc
 import requests
 
 from ... import config, blob, merge
-from ..base import Result
+from ..base import NO_STAMP, Result
 from ._common import (SWEEP_DAYS, Deadline, HeldKeys, RotationCycle, Tally, finalize, load_rotation,
                       rotate_after, save_rotation, sane_since)
 from ._vintage import UA
@@ -177,6 +177,19 @@ def _window(path: str, since) -> tuple[int, int]:
     # Clamp: never below WDI's first year, never an inverted window.
     start = max(1960, min(start, end))
     return start, end
+
+
+RELEASE_CHECK = True         # one request; a pass takes 36 minutes
+
+
+def current_vintage(unit):
+    """The date on which the World Bank last updated the database, from one request; None when it does not come."""
+    j = _get_json(f"{BASE}/sources/{WDI_SOURCE_ID}", {"format": "json"})
+    try:
+        day = dt.date.fromisoformat(j[1][0]["lastupdated"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+    return f"WDI:{day.isoformat()}"
 
 
 def _fetch_indicator(code: str, date_param: str, iso2to3: dict, tally: Tally,
@@ -334,6 +347,7 @@ def update(unit, since) -> Result:
     # the rest as deferred, and a later pass asks only that. An indicator that we hold and that the World Bank
     # removed keeps the source partial; for SWEEP_DAYS after a full cycle only such indicators are asked.
     cycle = RotationCycle(out_dir, indicators, sweep_days=SWEEP_DAYS)
+    resumed = bool(cycle.visited)            # a part was read in an earlier pass, perhaps before the newest release
     order = [c for c in rotate_after(list(indicators), load_rotation(out_dir)) if not cycle.done(c)]
     keys, dates, vals = [], [], []
     held = HeldKeys(path, 2)
@@ -389,6 +403,8 @@ def update(unit, since) -> Result:
         # Either way existing data is untouched (we never call merge with 0 rows).
         res = finalize(tally, before, None, source=SOURCE, empty_window_floor=cycle.floor(tally))
         cycle.settle(tally)
+        if resumed:
+            res.new_vintage = NO_STAMP
         return res
 
     n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
@@ -398,4 +414,6 @@ def update(unit, since) -> Result:
     res = finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl),
                    empty_window_floor=cycle.floor(tally))
     cycle.settle(tally)                      # after the merge: a visited indicator is a stored one
+    if resumed:
+        res.new_vintage = NO_STAMP           # so the next question starts one more pass, and that one reads everything
     return res

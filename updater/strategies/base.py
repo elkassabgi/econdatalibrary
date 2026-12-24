@@ -107,15 +107,14 @@ PROBE_NOTE = "probe note:"
 # shorter `cadence` is no answer: it downloads the whole file at each due pass and tells users "weekly".
 #
 #   RELEASE_CHECK = True   a fetcher module sets this to have its cheap probe (current_vintage) read about once a
-#                          week while its annual unit is NOT due. A token other than the stored one makes the unit due.
+#                          week while its unit is NOT due (monthly units: every 3 days). A token other than the stored one makes the unit due.
 #
 # WHAT IT CAN AND CANNOT DO. It only ADDS passes. An equal token never replaces the regular annual pass: that pass
 # always downloads, because a stamp is then older than STAMP_MAX_AGE_DAYS (_probe_matches). So a probe that misses a
 # release leaves the unit exactly where it was before, and a probe that moves without a release costs one download, at
 # most one per RELEASE_CHECK_DAYS. That is a weaker grant than STAMP_PROBE, whose equal token cancels a due fetch.
 # Admit only a keyless probe of the SAME file(s) that update() fetches.
-RELEASE_CHECK_DAYS = 7
-RELEASE_CHECK_CADENCE = "annual"
+RELEASE_CHECK_DAYS = {"monthly": 3, "quarterly": 7, "annual": 7}      # days between two questions, by cadence
 
 
 def checks_releases(fetcher) -> bool:
@@ -441,15 +440,16 @@ class Strategy(ABC):
         return cur == stored
 
     def release_check(self, unit: Unit, unit_state: dict | None, now: datetime | None = None) -> tuple:
-        """(verdict, text) for a unit that is_due has called not due. Verdicts: "off" (not admitted, not annual, never
-        succeeded, or looked at less than RELEASE_CHECK_DAYS ago), "unknown" (the probe could not tell), "same", or
+        """(verdict, text) for a unit that is_due has called not due. Verdicts: "off" (not admitted, a cadence without
+        an entry in RELEASE_CHECK_DAYS, never succeeded, or looked at less than that number of days ago), "unknown" (the probe could not tell), "same", or
         "moved" (the unit is due). The probe strategies override it; it reads, and writes nothing."""
         return "off", ""
 
     def _release_check(self, fetcher, unit: Unit, unit_state: dict | None, now: datetime | None = None) -> tuple:
         us = unit_state or {}
-        if (not checks_releases(fetcher) or unit.cadence != RELEASE_CHECK_CADENCE or not us.get("last_success_utc")
-                or not _due_after(RELEASE_CHECK_DAYS, us.get("last_attempt_utc") or us["last_success_utc"], now)):
+        if (not checks_releases(fetcher) or unit.cadence not in RELEASE_CHECK_DAYS or not us.get("last_success_utc")
+                or not _due_after(RELEASE_CHECK_DAYS[unit.cadence],
+                                  us.get("last_attempt_utc") or us["last_success_utc"], now)):
             return "off", ""
         tok = release_token(fetcher.current_vintage(unit))
         if tok is None:

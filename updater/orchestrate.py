@@ -24,6 +24,7 @@ import os
 import sys
 import time
 
+from . import ask_again
 from . import config
 from . import merge
 from . import registry
@@ -31,6 +32,7 @@ from . import release_calendar
 from .state import CSV_DRAIN_ALL, StateStore, now_utc
 from .strategies import get as get_strategy
 from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
+from .strategies.fetchers import get as get_fetcher
 from .strategies.fetchers import implemented as fetcher_implemented
 from .strategies.fetchers._common import CURSOR_CAP, begin_cursor_report, cursors_dropped, sane_since
 from .error_text import no_request_query
@@ -1189,6 +1191,54 @@ def _release_check(strat, unit, us, store, now, started: int, dry: bool) -> bool
         return False
     print(f"[orchestrator] RELEASE CHECK {unit.key} - {verdict}: {ascii(text)}", flush=True)
     return verdict == "moved"
+
+
+def _ask_again_plan(units, store, reg_by_id, costs, now, force, dry) -> dict:
+    """{unit key: why it is quiet} of the NOT DUE units that this pass asks again (updater/ask_again.py).
+
+    Computed ONCE, before the loop: the choice needs all candidates, to take the longest wait first. `units`: the units
+    this pass may run. A unit that _unit_due calls due is none of ours. It never ends the run and never holds a unit:
+    on an error the plan is empty, the log says so, and the regular schedule decides."""
+    if force:
+        return {}
+    try:
+        seen, looks = [], []
+        for unit in units:
+            us = store.get_unit(unit.source_id, unit.unit_id)
+            if unit.cadence not in ask_again.WAIT_DAYS or not (us or {}).get("last_success_utc"):
+                continue
+            seen.append((unit.source_id, unit.unit_id))
+            entry = reg_by_id.get(unit.source_id)
+            try:
+                if _unit_due(get_strategy(unit.strategy), unit, us, store, entry=entry, costs=costs, now=now):
+                    continue
+                cost = costs.get(unit.source_id)
+                a = ask_again.look(unit, us, entry, len(registry.to_units(entry)) if entry else 1, cost,
+                                   recent_run_statuses(store.db, unit.source_id, unit.unit_id, ask_again.HISTORY_RUNS),
+                                   _health_newest_observed(store, unit.source_id, entry or {}, now),
+                                   _has_question(unit), now)
+            except Exception as e:  # noqa: BLE001 - one unit's error is not the others' (a fetcher that cannot be imported)
+                print(f"[orchestrator] ASK AGAIN {unit.key} - error {type(e).__name__}; the regular schedule decides",
+                      flush=True)
+                continue
+            if a is not None:
+                looks.append((unit, us.get("last_attempt_utc") or us["last_success_utc"], cost or 0.0, a))
+        chosen = ask_again.choose([(u.key, last, cost, a) for u, last, cost, a in looks])
+        if not dry:
+            ask_again.keep(store.db, seen, [((u.source_id, u.unit_id), a) for u, _l, _c, a in looks], now)
+        n = {v: sum(a["verdict"] == v for _u, _l, _c, a in looks) for v in ("ask", "wait", "held")}
+        print(f"[orchestrator] QUIET UNITS: {n['ask']} to ask again, {len(chosen)} of them in this pass; {n['wait']} asked "
+              f"a short time ago; {n['held']} held (the reasons are in the health report)", flush=True)
+        return {u.key: a["reason"] for u, _l, _c, a in looks if u.key in chosen}
+    except Exception as e:  # noqa: BLE001 - it adds passes; it must never take the run down
+        print(f"[orchestrator] QUIET UNITS: error {type(e).__name__}; the regular schedule decides", flush=True)
+        return {}
+
+
+def _has_question(unit) -> bool:
+    """Does its fetcher answer the cheap question of the release check?"""
+    from .strategies.base import RELEASE_CHECK_DAYS, checks_releases
+    return unit.cadence in RELEASE_CHECK_DAYS and checks_releases(get_fetcher(unit.source_id))
 
 
 def _health_newest_observed(store, source_id, entry, now):
@@ -4821,6 +4871,13 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     _skipped_for_drain: list = []
     _drain_route: set = set()
 
+    # QUIET UNITS: which NOT DUE units this pass asks again. The filters are the loop's own; none of them prints or keeps.
+    _ask_again = _ask_again_plan(
+        [u for u in units if (not sources or u.source_id in sources) and (not strategies or u.strategy in strategies)
+         and (not cadences or u.cadence in cadences) and (sources or not live_only or _is_live(u))
+         and (sources or not _wrong_location(u)) and not _protected(u) and not _giant_lane_skip(u, sources, scheduled)],
+        store, _reg_by_id, _costs, _parse_now(now_utc()), force, dry)
+
     for unit in units:
         if sources and unit.source_id not in sources:
             continue
@@ -4976,6 +5033,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         if not force and not _due and _release_check(strat, unit, us, store, _parse_now(now_utc()),
                                                      _release_started, dry):
             _release_started += 1
+        elif not force and not _due and unit.key in _ask_again:
+            print(f"[orchestrator] ASK AGAIN {unit.key} - not due by its cadence, but {_ask_again[unit.key]}", flush=True)
         elif not force and not _due:
             # ANNOUNCED, like every other deliberate skip in this loop. This was the last
             # silent `continue` here, and the codebase's own rule (R101) is that a skip
