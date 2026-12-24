@@ -78,7 +78,10 @@ def _never_read(name: str, rel: str) -> bool:
 
 
 def _is_read(name: str, rel: str) -> bool:
-    return f"/{rel}".endswith((".parquet", "/_split_map.json")) and not _never_read(name, rel)
+    """A loader's working file is not read: core.store_files has the one rule, which the readers use too."""
+    from core.store_files import is_working_file                       # noqa: PLC0415
+    return (f"/{rel}".endswith((".parquet", "/_split_map.json")) and not _never_read(name, rel)
+            and not (rel.endswith(".parquet") and is_working_file(rel)))
 
 
 def _tops(data_root: str):
