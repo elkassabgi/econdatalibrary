@@ -47,7 +47,8 @@ function Args-Of([string]$at) {
              '-IfDue', '-FlagPath', $flag, '-Folder', $sets, '-NowUtc', $at)
 }
 function Tick([string]$at, [string]$how) {
-    $env:STUB_HOW = $how; $env:STUB_UTC = $at
+    # the tool writes a time after its start; with $at itself a slow computer makes the line older than the run, and it is not read
+    $env:STUB_HOW = $how; $env:STUB_UTC = ConvertFrom-PassUtc (ConvertTo-PassUtc $at).AddMinutes(1)
     $ErrorActionPreference = 'Continue'
     $a = Args-Of $at
     $script:said = (& powershell @a 2>&1 | Out-String).Trim()
