@@ -192,14 +192,15 @@ def write_record(cfg: Cfg, rec: dict) -> None:
 
 
 def backup_answered(cfg: Cfg, night: str) -> bool:
-    """The nightly backup of this night wrote its line: OK, SKIPPED or FAILED. A bad backup does not stop the swap."""
+    """The nightly backup of this night wrote its line: OK, SKIPPED or FAILED. A bad backup does not stop the swap.
+    Another program writes this log: a strange byte or line in it never stops a start, it only does not count."""
     try:
-        with open(cfg.backup_log, encoding="utf-8") as fh:
+        with open(cfg.backup_log, encoding="utf-8", errors="replace") as fh:
             lines = fh.readlines()[-50:]
-    except OSError:
+    except (OSError, ValueError):                             # ValueError: a name that no file can have
         return False
     for ln in lines:
-        with contextlib.suppress(ValueError, AttributeError):
+        with contextlib.suppress(ValueError, AttributeError, OverflowError):
             d = json.loads(ln)
             at = parse(d.get("utc"))
             # 30 minutes early: the big pass can end before its limit, and the backup follows it
@@ -250,7 +251,7 @@ def secret_of(cfg: Cfg) -> str:
     worker = swap.package_worker(status)
     try:
         return swap.read_secret(worker)
-    except (OSError, swap.SwapRefused) as e:
+    except (OSError, ValueError, swap.SwapRefused) as e:      # ValueError: it is not UTF-8
         raise WrongSecret(f"the secret file of the installed origin package gives no secret ({type(e).__name__})") from None
 
 

@@ -306,6 +306,41 @@ def test_a_source_that_only_the_package_blocks_is_not_named(night, blocked_in):
     assert ("a withheld source differs" in rec["reason"]) is (blocked_in == "package")
 
 
+STRANGE = [b'{"utc": "2031-01-16T05:20:00+00:00", "kind": "pinned", "note": "caf\xe9"}\n', b"\xff\xfe\x00\n",
+           b'["a list"]\n', b'{"utc": "0001-01-01T00:00:00+00:00", "kind": "nightly"}\n']
+
+
+@pytest.mark.parametrize("strange", STRANGE)
+@pytest.mark.parametrize("where", ["before", "after"])
+def test_a_strange_line_in_the_log_of_the_backup_does_not_stop_a_swap(cfg, strange, where):
+    good = b'{"utc": "2031-01-16T05:31:00+00:00", "kind": "nightly", "result": "OK"}\n'
+    with open(cfg.backup_log, "wb") as fh:
+        fh.write(strange)
+    assert ns.due(cfg, {}, at("2031-01-16T05:35:00Z")) is None, "a strange line is not the word of the backup"
+    assert ns.due(cfg, {}, at("2031-01-16T08:00:00Z")) == ("2031-01-15", "night"), "02:00 in any case"
+    with open(cfg.backup_log, "wb") as fh:
+        fh.write(strange + good if where == "before" else good + strange)
+    assert ns.due(cfg, {}, at("2031-01-16T05:35:00Z")) == ("2031-01-15", "night")
+
+
+def test_a_whole_swap_with_a_strange_byte_in_the_log_of_the_backup(night):
+    with open(night.cfg.backup_log, "wb") as fh:
+        fh.write(STRANGE[0])
+    code, rec = night.tick()
+    assert code == 0 and rec["done"] is True and rec["exit"] == 0 and night.active() == "green"
+
+
+def test_a_secret_file_that_is_not_utf_8_is_red_at_once(night, monkeypatch):
+    with open(os.path.join(night.r.worker, ".dev.vars"), "wb") as fh:
+        fh.write(b"ORIGIN_SECRET=\xff\xfe\n")
+    before = night.gens()
+    monkeypatch.setattr(ns.time, "sleep", lambda s: pytest.fail("it waited"))
+    code, rec = night.tick()
+    monkeypatch.undo()
+    assert code == 1 and rec["red_for"] == "secret" and "UnicodeDecodeError" in rec["reason"]
+    assert "tries" not in rec and night.gens() == before and not night.held()
+
+
 @pytest.mark.parametrize("status", [401, 403])
 def test_a_wrong_secret_is_red_at_once_with_its_reason(night, monkeypatch, status):
     before, real = night.gens(), swap._get
