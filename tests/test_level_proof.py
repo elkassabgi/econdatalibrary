@@ -169,6 +169,16 @@ def test_K6_a_file_that_is_only_here_needs_the_signed_row_of_its_version(crawl):
     assert crawl.proof() == 1 and "no longer local_only" in crawl.problems("istat")
 
 
+def test_K6_a_crawler_store_of_the_content_set_needs_the_signed_row_too(crawl):
+    crawl.stores[-1].update(content_set=True, reason="")
+    crawl.runs()
+    crawl.run("footer", "istat")
+    crawl.run("named", "istat", asked={"base": "content"})
+    crawl.put("istat", "new", r2=None)
+    crawl.reason("local_only", "istat", "new")                                   # a reason is enough only in another store
+    assert crawl.proof() == 1 and "local_only new: no signed decision" in crawl.problems("istat")
+
+
 def test_K6_a_local_only_decision_in_another_store_is_not_accepted(env):
     env.put("ll", "mine", r2=None)
     env.decided = [{**A._row("ll", "local_only", "mine", version=("clean_full", 5, LM, "")), "decision": "keep-local",

@@ -7,7 +7,8 @@ only here (the .done files of a crawler) one person cannot sign each line. So a 
            one of the dry run's <mode>.lines.tsv, else the file changed and it is not in the list (rc 1).
     fill   puts the signatures into the lines file for sidecar_copy.py --lines. SIGNED is a small TSV that a person
            writes: class, list, list_sha256, rows, limit, signed_by. A list counts only when its own sha256 and its
-           number of rows are those of the signed row. A line is filled only when the file is exactly the listed one.
+           number of rows are those of the signed row. A line is filled only when the file is exactly the listed one:
+           md5 in the dry run, and md5 and sha256 of a new reading.
            Lines that no list answers for stay open, and sidecar_copy.py goes on to call them failures.
     hold   ONLY in the hold, for files that the four crawlers of this computer made after the signature. It makes the
            list HOLD from the new dry run (--lines with the signatures of `fill`), and stops at the first doubt:
@@ -27,7 +28,7 @@ STOPPED: JSON {"stopped_utc": ..., "programs": {the four names: the evidence in 
     python tools/selfhost/sign_class.py make --lines F:/.../plan.lines.tsv --keys F:/.../class_L.tsv --class L \\
         --decision keep-local --reason "..." --data E:/research/econfindatalibrary/data --out F:/.../L.list.tsv
     python tools/selfhost/sign_class.py fill --lines F:/.../plan.lines.tsv --signed F:/.../signed.tsv \\
-        --out F:/.../lines_signed.tsv [--dry-run-receipt ... --stopped ... --data ...  for a list HOLD]
+        --data ... --out F:/.../lines_signed.tsv [--dry-run-receipt ... --stopped ...  for a list HOLD]
     python tools/selfhost/sign_class.py hold --lines F:/.../plan.lines.tsv --dry-run-receipt F:/.../plan.json \\
         --signed F:/.../signed.tsv --stopped F:/.../stopped.json --data ... --out F:/.../HOLD.list.tsv
 
@@ -209,11 +210,19 @@ def hold(a) -> int:
     return finish(a.out, rows, bad, single)
 
 
+def now(data: str, key: str) -> tuple | None:
+    try:
+        n, md5, sha = hashes(S.local_path(data, key))
+        return str(n), md5, sha
+    except (OSError, K.Refused):
+        return None
+
+
 def fill(a) -> int:
     signed, lines = signed_rows(a.signed), read_lines(a.lines)
     if HOLD in signed:
-        if not (a.stopped and a.dry_run_receipt and a.data):
-            raise K.Refused("a list HOLD needs --stopped, --dry-run-receipt and --data")
+        if not (a.stopped and a.dry_run_receipt):
+            raise K.Refused("a list HOLD needs --stopped and --dry-run-receipt")
         check_stopped(a.stopped, a.dry_run_receipt, a.lines, a.data)
         patterns, limit = load_patterns(signed)
         keys = [r["key"] for r in signed[HOLD]["body"]]
@@ -240,6 +249,8 @@ def fill(a) -> int:
                 raise K.Refused(f"a key is signed by itself and in the list of class {cls}: {k}")
             elif (r["r2_etag"], r["local_md5"], ln["state"]) != (ln["r2_etag"], ln["local_md5"], S.LOCAL_ONLY):
                 void.append((cls, k, "another file than the listed one"))
+            elif now(a.data, k) != (r["local_size"], r["local_md5"], r["local_sha256"]):
+                void.append((cls, k, "the file on the disk is another one now"))
             else:
                 ln.update(decision=r["decision"], reason=f"class {cls}: {r['reason']}", signed_by=s["signed_by"])
                 n[cls] = n.get(cls, 0) + 1
@@ -260,7 +271,7 @@ def main(argv=None) -> int:
         p.set_defaults(fn=fn)
         p.add_argument("--lines", required=True)
         p.add_argument("--out", required=True)
-        p.add_argument("--data", required=name != "fill")
+        p.add_argument("--data", required=True)
         if name == "make":
             p.add_argument("--keys", required=True, help="a TSV with a column `key`")
             p.add_argument("--class", dest="cls", required=True)

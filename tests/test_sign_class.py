@@ -78,7 +78,7 @@ class Env:
 
     def fill(self, name="plan", out="signed_lines.tsv", hold=False):
         return C.main(["fill", "--lines", self.p(f"{name}.lines.tsv"), "--signed", self.p("signed.tsv"), "--out",
-                       self.p(out), *(self.args(name) if hold else [])])
+                       self.p(out), *(self.args(name) if hold else ["--data", self.data])])
 
     def hold(self, name="hold"):
         return C.main(["hold", "--lines", self.p(f"{name}.lines.tsv"), "--signed", self.p("signed.tsv"), "--out",
@@ -163,6 +163,23 @@ def test_a_void_row_stays_open(env, decision, capsys):
     assert env.fill("later") == 1
     lines, blank = env.lines()
     assert blank == ["clean_full/statcan/1.done"] and len(lines) == 2
+
+
+@pytest.mark.parametrize("fault", ["disk", "sha256", "gone"])
+def test_fill_reads_each_file_again(env, fault, capsys):
+    env.dry()
+    env.make(list(env.keys))
+    if fault == "sha256":                                                        # a list with a wrong sha256, signed
+        rows = K.read_tsv(env.p("L.list.tsv"), C.LIST)
+        rows[0]["local_sha256"] = "0" * 64
+        K.write_tsv(env.p("L.list.tsv"), C.LIST, rows)
+    elif fault == "disk":
+        env.put("clean_full/statcan/1.done", b"y")
+    else:
+        os.remove(env.keys["clean_full/statcan/1.done"])
+    env.sign("L")
+    assert env.fill() == 1 and "is another one now" in capsys.readouterr().out
+    assert len(env.lines()[1]) == 1
 
 
 def test_a_key_in_two_lists_or_signed_twice_is_refused(env, capsys):
@@ -258,7 +275,7 @@ def test_7_a_pattern_file_that_changed_after_the_signature(held, capsys):
 @pytest.mark.parametrize("pattern", [".*", r".*\..*", ".+", "[^/]*", "("])
 def test_a_pattern_for_any_name_is_refused(held, pattern, capsys):
     held.patterns([("statcan", pattern, "class")])
-    assert held.hold() == 2 and refused(capsys, "pattern")
+    assert held.hold() == 2 and refused(capsys, "not a regular expression" if pattern == "(" else "that fits any name")
 
 
 def test_the_hold_and_the_four_stops_are_needed(held, capsys):
