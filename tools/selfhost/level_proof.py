@@ -8,7 +8,10 @@ It goes FILE BY FILE from the scan, whose round began at or after --after, over 
 a file that no run compared is a failure, never a gap. PASS only if:
   * each store of the scan is in the source list, and each store of the list was listed;
   * a store with no local parquet has a reason of the kind `unchecked`;
-  * each file on both sides has a FOOTER answer, for exactly its version, from a run that began at or after --after;
+  * each file on both sides has a FOOTER answer, for exactly its version, from a run that began at or after --after.
+    Rule E1: footer_diff.py does not read the second root of eurostat and worldbank_wdi (evidence.EQUAL_BYTES). There
+    an md5 that the present round read again (scan --md5 --read-again), and that gives R2's ETag, stands for it.
+    These files are counted apart, by folder;
   * `behind` is empty;
   * `ahead` holds exactly B20's signed keep-local and merge rows, with the signed row counts (after a merge the
     local count may be larger); a signed row that is no longer ahead also fails: the kept file changed;
@@ -127,9 +130,12 @@ def judge_store(s: dict, scan: E.Scan, runs: E.Runs, after: float, signed: dict,
             bad.append("signed decisions, but there is no local store")
         return bad, info
     found, counts = {"ahead": {}, "revised": {}, **({"local_only": {}} if mine else {})}, {}
+    alone = {}
     for f in E.files(scan, s, runs, after):
         k, n = f["kind"], f["label"]
         counts[k] = counts.get(k, 0) + 1
+        if f["no_footer"]:
+            alone[f["root"]] = alone.get(f["root"], 0) + 1
         if k == "open":
             bad.append(f"{n}: no {f['need']} answer: {f['why']}")
         elif k == "behind":
@@ -140,7 +146,7 @@ def judge_store(s: dict, scan: E.Scan, runs: E.Runs, after: float, signed: dict,
         elif k in found:
             ev = (*f["ev"], "", "", "", "")[:4]
             found[k][n] = (tuple(str(x) for x in ev), (f["root"], *map(str, f["here"]), (f["version"] or [""] * 5)[3]))
-    info.update(state="done", **counts)
+    info.update(state="done", **counts, **({"equal_by_md5_no_footer": alone} if alone else {}))
     bad += [f"{k[0]} {k[1]}: a row that was not judged" for k in signed if k[0] not in found]
     for kind, x in found.items():
         bad += match_signed(x, {k[1]: r for k, r in signed.items() if k[0] == kind}, kind)
@@ -203,6 +209,9 @@ def main(argv=None) -> int:
             print(f"  FAIL  {s}: {b}")
         if len(bad) > 5:
             print(f"  FAIL  {s}: and {len(bad) - 5} more (in {a.out})")
+    for s, r in res["stores"].items():
+        for root, n in r.get("equal_by_md5_no_footer", {}).items():
+            print(f"equal by md5, no footer (rule E1): {root}/{s} {n}")
     print(f"{'LEVEL' if res['level'] else 'NOT LEVEL'}: {len(res['stores']) - len(fail)} of {len(res['stores'])} "
           f"store(s) pass; wrote {a.out}")
     return 0 if res["level"] else 1

@@ -215,6 +215,58 @@ def test_the_second_root_of_a_store_is_judged_too(env):
     assert env.proof() == 0
 
 
+# ---- rule E1: equal bytes stand for the footer in the second root -----------------------------------------------
+
+IN_ROUND = (K.parse_utc("2026-12-10T02:00:01Z").timestamp(),)
+
+
+@pytest.fixture
+def two(env):
+    """eurostat has one file in each root; the first root has its footer answer."""
+    env.stores.append({"store": "eurostat", "content_set": False, "reason": "why"})
+    env.save()
+    env.put("eurostat", "a")
+    env.put("eurostat", "g", root="clean_grouped", r2=5)
+    env.runs()
+    env.run("footer", "eurostat")
+    return env
+
+
+def test_E1_an_equal_file_of_the_second_root_that_was_read_in_the_round_needs_no_footer(two, capsys):
+    assert two.proof() == 1 and "clean_grouped:g: no " in two.problems("eurostat")
+    two.md5("eurostat", "g", True, "clean_grouped", IN_ROUND)
+    assert two.proof() == 0
+    assert "no footer (rule E1): clean_grouped/eurostat 1" in capsys.readouterr().out
+    s = K.read_json(str(two.t / "proof.json"))["stores"]["eurostat"]
+    assert s["equal_by_md5_no_footer"] == {"clean_grouped": 1} and s["level"] == 2
+
+
+@pytest.mark.parametrize("says,read", [
+    (True, ()), (True, (K.parse_utc("2026-12-10T01:59:59Z").timestamp(),)), (True, (None,)),
+    (False, IN_ROUND), (None, IN_ROUND)])
+def test_E1_an_older_reading_other_bytes_and_no_part_size_all_fail(two, says, read):
+    two.md5("eurostat", "g", says, "clean_grouped", read)
+    assert two.proof() == 1 and "clean_grouped:g: no " in two.problems("eurostat")
+
+
+def test_E1_the_reading_must_be_for_this_version(two):
+    two.md5("eurostat", "g", True, "clean_grouped", IN_ROUND)
+    two.md5s["clean_grouped", "eurostat"]["g"][1] += 1
+    assert two.proof() == 1
+
+
+def test_E1_is_only_for_the_named_folders(two):
+    two.put("eurostat", "b", r2=5)                                               # the first root: the footer is a must
+    two.md5("eurostat", "g", True, "clean_grouped", IN_ROUND)
+    two.md5("eurostat", "b", True, read=IN_ROUND)
+    assert two.proof() == 1 and " b: no footer answer" in " " + two.problems("eurostat")
+    two.run("footer", "eurostat")
+    assert two.proof() == 0
+    two.put("cc", "x", root="clean_grouped", r2=5)                               # a second root that is not named
+    two.md5("cc", "x", True, "clean_grouped", IN_ROUND)
+    assert two.proof() == 1 and "clean_grouped:x: no footer answer" in two.problems("cc")
+
+
 # ---- rule U: baseline + unchanged ---------------------------------------------------------------------------------
 
 def test_U_an_old_content_answer_is_good_and_an_old_footer_answer_is_not(env):

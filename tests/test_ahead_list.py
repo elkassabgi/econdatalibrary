@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import os
 import sys
+import time
 
 import pytest
 
@@ -36,7 +37,7 @@ class Env:
 
     def scan(self, gate=("hiddensrc",), **kw):
         a = argparse.Namespace(**{**dict(data=self.data, out=self.out, budget_s=60.0, workers=4, md5=True, head=True,
-                                         relist=True, max_age_h=6.0, only=[], no_md5=[]), **kw})
+                                         relist=True, max_age_h=6.0, only=[], no_md5=[], read_again=False), **kw})
         rc = A.scan(a, client=K.ReadOnlyS3(self.s3, ("ListObjectsV2", "HeadObject")), gate=set(gate))
         return rc, K.read_json(os.path.join(self.out, "summary.json"))
 
@@ -207,6 +208,40 @@ def test_the_parts_continue_and_the_budget_is_not_a_pass(env):
     n = sum(1 for op, k in env.s3.log if k == "clean_full/aa/")
     assert env.scan(relist=False)[0] == 0
     assert sum(1 for op, k in env.s3.log if k == "clean_full/aa/") == n          # a fresh listing is not made again
+
+
+def test_E1_read_again_reads_only_the_named_folders_and_once_in_a_round(env, monkeypatch, capsys):
+    monkeypatch.setattr(A.E, "EQUAL_BYTES", (("clean_grouped", "gg"),))
+    env.scan()
+    p = A._part(env.out, "md5", "clean_grouped", "gg")
+    first = {n: r[4] for n, r in K.read_json(p).items()}
+    env.scan()
+    assert "0 files read now" in capsys.readouterr().out.rsplit("md5:", 1)[1]    # a kept answer keeps its old time
+    assert {n: r[4] for n, r in K.read_json(p).items()} == first
+    time.sleep(1.1)                                                              # round.json holds whole seconds
+    env.scan(read_again=True)
+    start = A.round_start(env.out)
+    assert first and all(r[4] >= start > first[n] for n, r in K.read_json(p).items())
+    assert f"{len(first)} files read now" in capsys.readouterr().out.rsplit("md5:", 1)[1]
+    env.scan(read_again=True, relist=False)
+    assert "0 files read now" in capsys.readouterr().out.rsplit("md5:", 1)[1]    # a resume does not read it again
+
+
+def test_E1_read_again_finds_other_bytes_with_the_same_size_and_time(env, monkeypatch):
+    monkeypatch.setattr(A.E, "EQUAL_BYTES", (("clean_grouped", "gg"),))
+    env.scan()
+    p = A._part(env.out, "md5", "clean_grouped", "gg")
+    n = next(n for n, r in K.read_json(p).items() if r[3] is True)
+    f = os.path.join(env.data, "clean_grouped", "gg", *(n + ".parquet").split("/"))
+    st = os.stat(f)
+    with open(f, "r+b") as h:
+        h.write(b"~")
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    env.scan()
+    assert K.read_json(p)[n][3] is True                                          # a kept answer does not see it
+    time.sleep(1.1)
+    env.scan(read_again=True)
+    assert K.read_json(p)[n][3] is not True
 
 
 def test_an_md5_of_another_version_is_not_used(env):

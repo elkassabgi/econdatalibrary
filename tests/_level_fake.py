@@ -74,9 +74,10 @@ class World:
                               {"v": form, "root": root, "store": st, "utc": utc, "error": None, **s})
             self.K.write_json(os.path.join(d, "md5", f"{root}__{st}.json"), self.md5s.get((root, st), {}))
 
-    def md5(self, st, name, says, root="clean_full"):
+    def md5(self, st, name, says, root="clean_full", read=()):
+        """`read`: (time,) when the reading began, as scan writes it now; () is a record of the older form."""
         s = self.files[root, st]
-        self.md5s.setdefault((root, st), {})[name] = [*s["local"][name], s["r2"][name][1], says]
+        self.md5s.setdefault((root, st), {})[name] = [*s["local"][name], s["r2"][name][1], says, *read]
 
     def run(self, folder, st, content=False, root="clean_full", asked=None, start="2026-12-10T01:00:00Z", drop=None,
             state="done", versions=None, **lists):

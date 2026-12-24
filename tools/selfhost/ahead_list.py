@@ -330,7 +330,9 @@ def scan(a, client=None, gate=None) -> int:
             for f, lo in rec["local"].items():
                 r2 = rec["r2"].get(f)
                 if r2 and lo[0] == r2[0]:
-                    if (md5.get(f) or [])[:3] == [lo[0], lo[1], r2[1]]:
+                    m = md5.get(f) or []
+                    again = a.read_again and (r, n) in E.EQUAL_BYTES and not E.read_since(m, start)
+                    if m[:3] == [lo[0], lo[1], r2[1]] and not again:
                         kept += 1
                     else:
                         jobs.append((r, n, f, lo, r2))
@@ -338,7 +340,7 @@ def scan(a, client=None, gate=None) -> int:
 
         def hash_one(j):
             r, n, f, lo, r2 = j
-            p = os.path.join(a.data, r, n, *(f + ".parquet").split("/"))
+            p, began = os.path.join(a.data, r, n, *(f + ".parquet").split("/")), time.time()
             try:
                 v = K.file_matches_etag(p, r2[1])
                 st = os.stat(p)
@@ -346,7 +348,7 @@ def scan(a, client=None, gate=None) -> int:
                     return None                           # it changed while it was read: list the store again
             except OSError:
                 return None
-            return [lo[0], lo[1], r2[1], v]
+            return [lo[0], lo[1], r2[1], v, began]
         touched, last = set(), time.monotonic()
 
         def flush():
@@ -761,6 +763,8 @@ def main(argv=None) -> int:
     p.add_argument("--budget-s", type=float, default=110.0)
     p.add_argument("--workers", type=int, default=K.MAX_WORKERS)
     p.add_argument("--md5", action="store_true", help="read the equal-size local files and compare with the ETag")
+    p.add_argument("--read-again", action="store_true",
+                   help="with --md5: read the files of evidence.EQUAL_BYTES again, once in this round (rule E1)")
     p.add_argument("--no-md5", action="append", default=[], metavar="STORE",
                    help="do not read this store's files: a program writes to it now, and on Windows a file that "
                         "somebody reads cannot be replaced. Its equal-size files stay unjudged")
