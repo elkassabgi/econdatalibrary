@@ -466,7 +466,8 @@ def local_publish_lines(beat, now: dt.datetime) -> list:
         if s.get("held_n"):
             out.append(f"     {src}: {s['held_n']} table(s) could not be taken this time: " + ", ".join(s["held"]))
         for key, text in (("failed", "table(s) failed"), ("half_done", "table(s) with an upload that is not proved"),
-                          ("steps_failed", "step(s) failed")):
+                          ("steps_failed", "step(s) failed"),
+                          ("cannot_fit", "table(s) cannot fit into any gap between the update passes, so they stay old")):
             if s.get(key):
                 out.append(f"     {src}: ATTENTION {len(s[key])} {text}: " + ", ".join(map(str, s[key][:10])))
         if s.get("not_in_search_n"):

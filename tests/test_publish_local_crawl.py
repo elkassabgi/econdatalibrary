@@ -1195,6 +1195,89 @@ def test_a_table_that_is_too_long_waits_and_a_smaller_one_goes(t0):
     assert t0.status()["ended_early"].startswith("1 table(s) wait for more time")
 
 
+def test_a_table_that_fits_no_gap_is_named_in_the_mail(t0, tmp_path):
+    from tools import guard_heartbeat as gh
+    from updater import send_digest as sd
+    two_tables(t0)
+    assert p.Hours(str(t0.hours)).longest() == 8 * 3600, "06:00 to 14:00, not the night"
+    with open(t0.work / "cbs_nl" / "receipts.jsonl", "w") as f:       # with the margin 9 h
+        f.write(json.dumps({"table": "B", "state": "PUBLISHED", "seconds": 21600, "bytes": 5 * 10 ** 7, "md5": "x", "csv_etag": "x"}) + "\n")
+    assert t0.round() == 3 and t0.last("A")["state"] == "PUBLISHED" and t0.status()["cannot_fit"] == ["B"]
+    assert t0.status()["ended_early"] == "1 table(s) cannot fit between two passes: B"
+    text = "\n".join(sd.local_publish_lines({"local_publish": gh._local_publish_beat(str(t0.work))}, t0.now))
+    assert "ATTENTION 1 table(s) cannot fit into any gap between the update passes, so they stay old: B" in text
+
+
+def test_a_catalogue_step_without_time_is_a_wait_and_no_fault(t0, monkeypatch):
+    two_tables(t0)
+    real = p.Publisher.run_table
+
+    def late(self, tid, served):
+        r = real(self, tid, served)
+        t0.now = at("13:50") if tid == "B" else t0.now
+        return r
+    monkeypatch.setattr(p.Publisher, "run_table", late)
+    before = t0.rows()
+    assert t0.round() == 3 and t0.rows() == before
+    s = t0.status()
+    assert s["steps_failed"] == [] and "the catalogue step waits for the next round: it needs" in s["ended_early"]
+    t0.now = at("14:30")
+    assert t0.round() == 0 and t0.rows()["cbs_nl:B"][1:] == ("2020-01-01", "2021-01-01"), "nothing new was sent, and it is done"
+
+
+def test_the_time_of_the_catalogue_step_is_without_the_wait(t0, monkeypatch):
+    two_tables(t0)
+    clock, step, writing = time.time, p.catalogue_step, p.Gate.writing
+
+    def slow_gate(*a, **k):
+        g = writing(p.Publisher.gate_of_test, *a, **k)
+
+        @contextlib.contextmanager
+        def wait():
+            monkeypatch.setattr(p.time, "time", lambda: clock() + 5000)
+            with g:
+                yield
+        return wait()
+
+    def stepped(source, dates, owed, not_these, new, gate, need_s):
+        monkeypatch.setattr(p.Publisher, "gate_of_test", gate, raising=False)
+        monkeypatch.setattr(gate, "writing", slow_gate, raising=False)
+        return step(source, dates, owed, not_these, new, gate, need_s)
+    monkeypatch.setattr(p, "catalogue_step", stepped)
+    assert t0.round() == 0 and 0 <= t0.status()["catalogue_s"] < 4000
+
+
+def test_a_lock_that_cannot_be_opened_is_no_failed_table(t0, monkeypatch):
+    from core import catalog_path
+    two_tables(t0)
+
+    def broken():
+        raise PermissionError(13, "denied")
+    monkeypatch.setattr(catalog_path, "writer_lock", broken)
+    assert t0.round() == 3
+    s = t0.status()
+    assert s["failed"] == s["half_done"] == [] and "ATTENTION the writer lock could not be taken: PermissionError" in s["ended_early"]
+
+
+def test_a_marker_that_cannot_be_read_counts_as_a_waiter(t0, monkeypatch):
+    assert p.wanted() == ""
+    real = os.stat
+    with monkeypatch.context() as m:
+        def stat(path, *a, **k):
+            if str(path).endswith(".want"):
+                raise PermissionError(13, "denied")
+            return real(path, *a, **k)
+        m.setattr(p.os, "stat", stat)
+        assert "cannot be read" in p.wanted()
+
+
+def test_a_busy_run_does_not_wait_through_the_night(t0, monkeypatch, tmp_path):
+    monkeypatch.setattr(p, "busy", lambda: "local_heavy.lock exists")
+    monkeypatch.setattr(p.time, "sleep", lambda s: pytest.fail("it waits"))
+    t0.now = at("23:40")
+    assert "nightly backup" in p.wait_until_free(time.time() + 3600, str(tmp_path / "STOP"), p.Hours(str(t0.hours)))
+
+
 def test_the_time_model_takes_the_slowest():
     r = [{"table": t, "state": s, "seconds": sec, "bytes": b} for t, s, sec, b in (
         ("a", "PUBLISHED", 5, 1000), ("b", "PUBLISHED", 9, 1000), ("c", "PUBLISHED", 100, 10 ** 8), ("d", "PUBLISHED", 100, 10 ** 9),
@@ -1202,6 +1285,11 @@ def test_the_time_model_takes_the_slowest():
     f = p.time_model(r)
     assert f("x", 1000) == pytest.approx(9.001) and f("x", 10 ** 9) == pytest.approx(1009) and f("d", 1000) == 100
     assert p.time_model([])("x", 10 ** 9) == p.UNMEASURED_S + p.UNMEASURED_S_PER_GB
+    big = {"state": "PUBLISHED", "seconds": 120, "bytes": 10 ** 7, "table": "s"}
+    f = p.time_model([big, {**big, "table": "B", "seconds": 1200, "bytes": 10 ** 9}])
+    assert f("B", 10 ** 9) == 1200 and f("B", 2 * 10 ** 9) == 2400, "its own time, not the rate of a file of 10 MB"
+    assert f("x", 10 ** 9) == pytest.approx(p.UNMEASURED_S + 1200) and f("x", 10 ** 7) == pytest.approx(p.UNMEASURED_S + 120)
+    assert p.time_model([big])("x", 10 ** 9) == p.UNMEASURED_S + p.UNMEASURED_S_PER_GB
     assert p.margin(60) == 900 and p.margin(7200) == 3600
 
 
@@ -1281,10 +1369,11 @@ def test_a_write_that_hangs_is_ended_before_the_next_hour(t0):
     assert 7200 + p.HANG_GRACE_S - 120 < t0.limits[-1] <= 7200 + p.HANG_GRACE_S, "after the write the limit of the run is back"
 
 
-def test_a_rollback_after_T0_takes_the_lock_and_is_not_stopped_by_the_hour(t0):
+def test_a_rollback_after_T0_takes_the_lock_and_is_not_stopped_by_the_hour(t0, monkeypatch):
     two_tables(t0)
     assert t0.round() == 0
-    t0.now, t0.held[:] = at("23:45"), []
+    t0.now, t0.held[:] = at("02:30"), []
+    monkeypatch.setattr(p, "busy", lambda: "the nightly backup window")
     assert t0.run("--rollback", "A", "--apply") == 0 and t0.held == [("copy_if", True)]
 
 

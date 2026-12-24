@@ -64,7 +64,8 @@ killed run is completed by the next one.
 AFTER T0 the hours of the update passes and of the nightly backup are read from configs/desktop_passes.json; without a good file
 nothing is uploaded, and the mail says why. No table is begun that would not end before the next of these hours, by the times
 in receipts.jsonl plus a margin (time_model, margin); nothing is begun from the first hour of the backup to the small pass;
-and a write that hangs is ended before the next hour. Such a round ends early and says how many tables wait.
+and a write that hangs is ended before the next hour. Such a round ends early and says how many tables wait, and which ones
+are too long for every gap between two of these hours.
 
 WITHOUT --round the catalogue is not touched. <work>/<source>/dates.tsv lists the first and last date of every published table for
 `tools/catalog_table_grain.py --dates-from` (both empty: the table has no dated row). It is made from the receipts at the
@@ -647,8 +648,8 @@ class Publisher:
     def rollback(self, tid: str) -> int:
         """Put back what the last write of EACH object replaced, only while the served object is still that write's. (A
         run killed between the two objects and completed by the next leaves them in two records.) A person starts it, so the
-        hours of the passes do not stop it; it needs the writer lock."""
-        with self.gate.writing(0) if self.a.apply else contextlib.nullcontext():
+        hours and the marks that say "busy" do not stop it; it needs the writer lock."""
+        with self.gate.writing(0, by_a_person=True) if self.a.apply else contextlib.nullcontext():
             return self._rollback(tid)
 
     def _rollback(self, tid: str) -> int:
@@ -826,13 +827,13 @@ def catalogue_rows(source: str) -> dict:
         con.close()
 
 
-def catalogue_step(source: str, dates: str, owed: str | None, not_these: set, new: list, gate, need_s: float) -> None:
+def catalogue_step(source: str, dates: str, owed: str | None, not_these: set, new: list, gate, need_s: float) -> float:
     """List every published table that has no catalogue row, and refresh the dates. The new ids are added to `new`, and the
     ids of all changed rows to `owed` (None after T0: the local catalogue is then the public one), also when the step fails
     half way: tools/selfhost/reconcile/writers.tsv names `owed` as the record of this tool's rows. The rows as they were stand
     in a file until `owed` is written: after a kill or a failed second read, the next round compares with that file, so no id
     is lost. `not_these`: tables that a person took out or forbade; a file of them can still be served, and the listing would
-    bring them back."""
+    bring them back. Returns the seconds of the writes, without the wait for the lock."""
     from core import catalog_path                                     # noqa: PLC0415
     from tools import catalog_table_grain as g                        # noqa: PLC0415
     kept = dates + BEFORE
@@ -845,8 +846,10 @@ def catalogue_step(source: str, dates: str, owed: str | None, not_these: set, ne
         fh.writelines(t + "\n" for t in sorted(not_these))
     try:
         with gate.writing(need_s), catalog_path.write_session():      # the second is held already after T0, nothing before it
+            t0 = time.time()
             if g.main([source, "--apply", "--exclude-from", skip]) or g.main([source, "--dates-from", dates, "--apply"]):
                 raise Failed("the catalogue step refused")
+            return round(time.time() - t0, 1)
     finally:
         after = catalogue_rows(source)
         new += sorted(set(after) - set(before))
@@ -986,6 +989,11 @@ class Hours:
         # exactly at an hour it is 0 s away: that pass begins now
         return min(((at * 60 - second) % 86400, f"{name} {at // 60:02d}:{at % 60:02d}") for name, at in self.at.items())
 
+    def longest(self) -> float:
+        """The seconds of the longest gap between two of the hours; the closed night is none."""
+        day = sorted((at - self.morning) % 1440 for at in self.at.values())
+        return max(b - a for a, b in zip(day, day[1:]) if a < (self.night - self.morning) % 1440) * 60.0
+
 
 def margin(need_s: float) -> float:
     """What is added to a measured time: half of it, and 15 minutes at the least."""
@@ -993,14 +1001,20 @@ def margin(need_s: float) -> float:
 
 
 def time_model(receipts: list):
-    """f(table, bytes) = the seconds that the table will take, from the last 200 PUBLISHED receipts of small and of other
-    files: the slowest small one + the slowest seconds per byte, and never less than this table's own last time."""
+    """f(table, bytes) = the seconds that the table will take, from the PUBLISHED receipts. A table that was measured: its own
+    last time, more if the file grew. Another one: the slowest of the last 200 small files + the slowest seconds per byte of
+    the last 200 files that have a tenth of its size or more. (A small file spends its time on other things than bytes: its
+    rate would keep a large table waiting for ever.) No such file: the guess."""
     runs = [r for r in receipts if r["state"] == "PUBLISHED" and r.get("seconds") and r.get("bytes")]
     small = [r["seconds"] for r in runs if r["bytes"] < SMALL_BYTES][-200:]
-    other = [r["seconds"] / r["bytes"] for r in runs if r["bytes"] >= SMALL_BYTES][-200:]
-    fixed, rate = max(small, default=UNMEASURED_S), max(other, default=UNMEASURED_S_PER_GB / 1e9)
-    own = {r["table"]: r["seconds"] for r in runs}
-    return lambda tid, size: max(fixed + rate * size, own.get(tid, 0.0))
+    fixed, own = max(small, default=UNMEASURED_S), {r["table"]: r for r in runs}
+
+    def need(tid: str, size: int) -> float:
+        if tid in own:
+            return own[tid]["seconds"] * max(1.0, size / own[tid]["bytes"])
+        like = [r["seconds"] / r["bytes"] for r in runs if r["bytes"] >= max(SMALL_BYTES, size / 10)][-200:]
+        return fixed + size * max(like, default=UNMEASURED_S_PER_GB / 1e9)
+    return need
 
 
 class Gate:
@@ -1018,6 +1032,10 @@ class Gate:
         return self.hours.closed() or (
             f"it needs {need / 60:.0f} min with the margin, and {name} is in {left / 60:.0f} min" if need > left else "")
 
+    def never_fits(self, need_s: float) -> bool:
+        """No gap between two of the hours is long enough."""
+        return self.hours is not None and need_s + margin(need_s) > self.hours.longest()
+
     def _limit(self, seconds: float | None = None) -> None:
         """The end by force: the one of the run, or the earlier one given here."""
         if self.until is not None:
@@ -1025,8 +1043,9 @@ class Gate:
             hang_limit(max(1.0, run if seconds is None else min(run, seconds)))
 
     @contextlib.contextmanager
-    def writing(self, need_s: float):
-        """Hold the writer lock of the machine for one write that takes `need_s` seconds or less. Raises NotNow."""
+    def writing(self, need_s: float, by_a_person: bool = False):
+        """Hold the writer lock of the machine for one write that takes `need_s` seconds or less. Raises NotNow. A write that
+        a person starts waits for the lock and for its waiters only."""
         if not self.cut:
             yield
             return
@@ -1038,14 +1057,16 @@ class Gate:
             late = self.refuse(need_s)
             if late:
                 raise NotNow(late)
-            why = busy() or wanted()
+            why = ("" if by_a_person else busy()) or wanted()
             if not why:
-                session = catalog_path.writer_lock()
                 try:
+                    session = catalog_path.writer_lock()
                     session.__enter__()
                     break
                 except cutover.CutoverRefused:
                     why, session = "another program holds the writer lock", None
+                except (OSError, RuntimeError) as e:                  # nothing is written yet, so no table FAILED
+                    raise NotNow(f"ATTENTION the writer lock could not be taken: {type(e).__name__}: {str(e)[:200]}") from None
         if session is None:
             raise NotNow(f"{why}, for {WRITE_WAIT_S // 60} min")
         try:
@@ -1062,8 +1083,10 @@ def wanted() -> str:
     from core import catalog_path                                     # noqa: PLC0415
     try:
         age = time.time() - os.stat(catalog_path.LOCK_PATH + ".want").st_mtime
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return ""
+    except OSError as e:                                              # cannot tell = somebody waits
+        return f"the marker of the waiters cannot be read ({type(e).__name__})"
     return "another program waits for the writer lock" if age < WANT_FRESH_S else ""
 
 
@@ -1286,7 +1309,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
         return 3 if ended else 0
 
     states, shares, gb, bad_run, result = {}, [], 0.0, 0, {}
-    seconds_of, too_long, late = time_model(past), 0, ""
+    seconds_of, too_long, late, no_gap = time_model(past), 0, "", []
     step_s = (status.get("catalogue_s") or UNMEASURED_CATALOGUE_S) if a.round else 0.0       # it comes after the last table
     for i, (tid, c) in enumerate(todo):
         ended = ended or wait_until_free(until, stop, hours)
@@ -1298,7 +1321,11 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             ended = "too little free space in --work"
         if ended:
             break
-        why = pub.gate.refuse(seconds_of(tid, good[tid]["size"]) + step_s)
+        need = seconds_of(tid, good[tid]["size"]) + step_s
+        if pub.gate.never_fits(need):
+            no_gap.append(tid)
+            continue
+        why = pub.gate.refuse(need)
         if why:                                                       # a smaller one can still fit
             too_long, late = too_long + 1, why
             continue
@@ -1331,6 +1358,8 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             break
     if too_long:
         ended = f"{too_long} table(s) wait for more time, the last: {late}" + (f"; {ended}" if ended else "")
+    if no_gap:
+        ended = f"{len(no_gap)} table(s) cannot fit between two passes: {', '.join(no_gap[:10])}" + (f"; {ended}" if ended else "")
     print(f"dates of {write_dates(dates, read_receipts(pub.receipts)):,} published tables: {dates}")
     if shares:
         shares.sort()
@@ -1339,7 +1368,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
               + f"; over the limit of {MAX_CHANGED}: {sum(s > MAX_CHANGED for s in shares)}")
     print(f"DONE {states} of {len(todo)}" + (f"; ENDED EARLY: {ended}" if ended else ""))
     if a.round:
-        status["never"] = len(never)
+        status["never"], status["cannot_fit"] = len(never), no_gap
         return end_round(pub, a, status, status_path, crawled, result, kept, [t for t in unlisted if t not in never], dates,
                          None if cut else owed, ended, set(never) | (taken_out - set(result)))
     # 3 = the run is good but not complete (a budget, the stop file): start the same command again
@@ -1358,11 +1387,14 @@ def end_round(pub, a, status: dict, status_path: str, crawled: str, result: dict
     if a.apply:
         proved = settled(past)
         try:
-            # a step that failed or was killed last time is done again, also when nothing new was sent since
-            if sent or status.get("steps_failed") or os.path.exists(dates + BEFORE) or any(t in proved for t in unlisted):
-                t0 = time.time()
-                catalogue_step(a.source, dates, owed, not_these, listed_now, pub.gate, status.get("catalogue_s") or UNMEASURED_CATALOGUE_S)
-                status["catalogue_s"] = round(time.time() - t0, 1)
+            # a step that waited, failed or was killed last time is done again, also when nothing new was sent since
+            if sent or status.get("catalogue_waits") or status.get("steps_failed") or os.path.exists(dates + BEFORE) or any(t in proved for t in unlisted):
+                need_s, status["catalogue_waits"] = status.get("catalogue_s") or UNMEASURED_CATALOGUE_S, True
+                status["catalogue_s"] = catalogue_step(a.source, dates, owed, not_these, listed_now, pub.gate, need_s)
+            status["catalogue_waits"] = False
+        except NotNow as e:
+            ended = "the catalogue step waits for the next round: " + str(e) + (f"; {ended}" if ended else "")
+            print(f"  {ended}")
         except (Exception, SystemExit) as e:                          # noqa: BLE001
             steps.append(f"catalogue: {fault(e)}")
             print(f"  the catalogue step FAILED: {fault(e)}")
