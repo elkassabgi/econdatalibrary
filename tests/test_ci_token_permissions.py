@@ -133,6 +133,6 @@ def test_the_month_line_never_prices_a_storage_that_was_not_read(monkeypatch, ca
     out = capsys.readouterr().out
     line = next(ln for ln in out.splitlines() if "R2 storage" in ln and "/mo" in ln)
     assert ("R2 storage UNMEASURED" in line and "priced at ZERO" in line) == (gb is None), line
-    assert ("SNAPSHOT" in line) == (gb is not None), line
+    assert ("R2 storage $" in line) == (gb is not None), line
     if gb is None:
         assert line.startswith("PARTIAL MONTH FLOOR")
