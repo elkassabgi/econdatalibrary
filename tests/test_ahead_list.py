@@ -86,6 +86,16 @@ def test_a_multipart_etag_that_nothing_gives_is_not_judged(env):
     assert rc == 1 and s["classes"]["unjudged"] == 1
 
 
+def test_the_scan_refuses_after_the_cutover(env, monkeypatch, tmp_path):
+    from core import cutover
+    flag = tmp_path / "CUTOVER"
+    flag.write_text("x")
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(flag))
+    with pytest.raises(cutover.CutoverRefused):
+        env.scan()
+    assert not env.s3.log
+
+
 def test_a_multipart_file_is_matched(env):
     body = os.urandom(2 * F.MIB + 1)
     env.both("clean_full/aa/big.parquet", body)

@@ -53,6 +53,8 @@ def utc(s: str) -> float:
 
 def listing(s3, bucket: str, data: str, root: str, store: str) -> dict:
     """{"local": {name: [size, mtime_ns]}, "r2": {name: [size, etag, upload time]}} of one store, parquets only."""
+    from core import cutover                                             # noqa: PLC0415
+    cutover.refuse_if_cut_over("evidence.listing - it lists R2, which is the old copy after T0")
     d, prefix, tok = os.path.join(data, root, store), f"{root}/{store}/", None
     out = {"local": {}, "r2": {}}
     while True:

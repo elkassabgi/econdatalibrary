@@ -82,6 +82,7 @@ class Env:
         for p in E.FIXED:
             self.file(p, "")
         self.file("core/r2_util.py", UTIL.format(tests=os.path.join(ROOT, "tests")))
+        shutil.copy(os.path.join(ROOT, "core", "cutover.py"), os.path.join(self.repo, "core"))   # the real refusal
         self.src = str(tmp / "sources.json")
         K.write_json(self.src, {"stores": [{"store": "aa", "content_set": True}, {"store": "nn", "content_set": False}]})
         self.stub("")
@@ -305,6 +306,18 @@ def test_a_file_that_moves_during_the_comparison_gets_no_version():
 def test_exit_2_without_its_text_is_a_failure(env):
     env.stub("sys.exit(2)")
     assert env.run() == 1 and env.receipt()["state"] == "failed"
+
+
+def test_the_runs_and_the_listing_refuse_after_the_cutover(env, monkeypatch, tmp_path):
+    from core import cutover
+    flag = tmp_path / "CUTOVER"
+    flag.write_text("x")
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(flag))
+    with pytest.raises(cutover.CutoverRefused):
+        env.run()
+    assert not os.path.exists(os.path.join(env.out, "_summary.json"))
+    with pytest.raises(cutover.CutoverRefused):
+        E.listing(None, "b", str(tmp_path), "clean_full", "aa")                  # refused before the client is used
 
 
 def test_the_window(env, tmp_path):

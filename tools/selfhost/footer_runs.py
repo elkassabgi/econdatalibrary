@@ -473,6 +473,8 @@ def named_jobs(path: str, known: set) -> dict:
 
 def run(a) -> int:
     import levelkit as K                                                 # noqa: PLC0415
+    from core import cutover                                             # noqa: PLC0415
+    cutover.refuse_if_cut_over("footer_runs run - it compares the local store with R2, which is the old copy after T0")
     out, spill = K.out_dir(a.out), K.out_dir(a.spill)
     if a.content and os.path.normcase(os.path.basename(os.path.normpath(out))) == "footer":
         raise K.Refused("the content runs need their own folder, not the footer folder")

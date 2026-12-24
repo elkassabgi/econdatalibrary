@@ -259,6 +259,8 @@ def _pump(jobs, fn, workers, deadline):
 
 
 def scan(a, client=None, gate=None) -> int:
+    from core import cutover                                             # noqa: PLC0415
+    cutover.refuse_if_cut_over("ahead_list scan - it compares the local store with R2, which is the old copy after T0")
     if not 1 <= a.workers <= K.MAX_WORKERS:
         raise K.Refused(f"--workers must be 1 to {K.MAX_WORKERS}")
     out = K.out_dir(a.out)
