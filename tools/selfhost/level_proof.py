@@ -17,6 +17,9 @@ a file that no run compared is a failure, never a gap. PASS only if:
     equal by the comparison, or exactly B20's signed `revised` row;
   * a store outside the content set has a reason; its `local_only` rows are counted; each file that is newer on R2 or
     that md5 cannot judge has a content answer as above (K4, K5, L2);
+  * the four crawler stores (K6): `run_location: local` is not a reason, a signed `content_out` row is needed; each
+    file that md5 does not prove equal has a content answer; each file that is only here has B20's signed row for
+    exactly its version (a row of --reasons is not enough);
   * a content answer may be older than --after: rule U (evidence.py) says for which version and code it is good;
 and the sidecar verify receipt is fresh, has 0 differences and an equal statcan lane.
 Whatever cannot be read or judged is a failure. An empty source list is a failure.
@@ -110,7 +113,8 @@ def sidecar_problems(path: str, after, withheld_ok=False) -> list:
 def judge_store(s: dict, scan: E.Scan, runs: E.Runs, after: float, signed: dict, reasons: Reasons) -> tuple:
     st, bad, info = s["store"], [], {}
     in_set = s["content_set"] is True
-    if not in_set and not s.get("reason") and not reasons.has("content_out", st):
+    mine = st in E.CRAWLER
+    if not in_set and (mine or not s.get("reason")) and not reasons.has("content_out", st):
         bad.append("outside the content set with no reason")
     why = scan.problem(st)
     if why:
@@ -122,7 +126,7 @@ def judge_store(s: dict, scan: E.Scan, runs: E.Runs, after: float, signed: dict,
         if signed:
             bad.append("signed decisions, but there is no local store")
         return bad, info
-    found, counts = {"ahead": {}, "revised": {}}, {}
+    found, counts = {"ahead": {}, "revised": {}, **({"local_only": {}} if mine else {})}, {}
     for f in E.files(scan, s, runs, after):
         k, n = f["kind"], f["label"]
         counts[k] = counts.get(k, 0) + 1
@@ -130,12 +134,12 @@ def judge_store(s: dict, scan: E.Scan, runs: E.Runs, after: float, signed: dict,
             bad.append(f"{n}: no {f['need']} answer: {f['why']}")
         elif k == "behind":
             bad.append(f"behind {n}")
-        elif k == "r2_only" or (k == "local_only" and in_set):
+        elif k == "r2_only" or (k == "local_only" and in_set and not mine):
             if not reasons.has(k, st, n):
                 bad.append(f"{k} {n}: no reason")
         elif k in found:
-            v = f["version"]
-            found[k][n] = (tuple(str(x) for x in (*f["ev"], "", "")[:4]), (f["root"], str(v[0]), str(v[1]), v[3]))
+            ev = (*f["ev"], "", "", "", "")[:4]
+            found[k][n] = (tuple(str(x) for x in ev), (f["root"], *map(str, f["here"]), (f["version"] or [""] * 5)[3]))
     info.update(state="done", **counts)
     bad += [f"{k[0]} {k[1]}: a row that was not judged" for k in signed if k[0] not in found]
     for kind, x in found.items():

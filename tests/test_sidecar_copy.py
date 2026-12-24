@@ -569,8 +569,10 @@ def test_T26_old_lines_are_named_and_stop_nothing(env, capsys):
     assert env.run("--verify", *env.sign({OTHER: "keep-local", gone: "keep-local"})) == 0
     text = capsys.readouterr().out
     assert f"OLD LINE  {OTHER}" in text and f"OLD LINE  {gone}" in text
-    assert env.run("--verify", *env.sign({"clean_full/hiddensrc/a.json": "keep-local"})) == 1
-    assert "OLD LINE  (a withheld name)" in capsys.readouterr().out
+    for k in ("clean_full/hiddensrc/a.json", "clean_full/hiddensrc_log.txt"):
+        assert env.run("--verify", *env.sign({k: "keep-local"})) == 1
+        text = capsys.readouterr().out
+        assert "OLD LINE  (a withheld name)" in text and "hiddensrc" not in text
 
 
 def test_T26_a_wrong_list_is_refused(env):

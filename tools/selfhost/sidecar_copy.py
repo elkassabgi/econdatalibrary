@@ -372,7 +372,7 @@ def old_lines(sv: dict, lines: dict, hide: K.Withheld) -> list:
     for k in lines:
         part = next((p for p in ("copy", "others") if k in sv[p]), None)
         if part is None or is_level(part, sv[part][k]):
-            hidden = len(k.split("/")) > 2 and hide.source(k.split("/")[1])
+            hidden = hide.source(k.split("/")[1]) if len(k.split("/")) > 2 else k not in ROOT_FILES and hide.text(k)
             out.append("(a withheld name)" if hidden else k)
     return sorted(out)
 

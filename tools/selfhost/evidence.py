@@ -22,6 +22,8 @@ import platform
 import re
 
 ROOTS = ("clean_full", "clean_grouped")
+# K6: programs on this computer write these stores, and equal counts there do not show a wrong value
+CRAWLER = ("gus_dbw", "cbs_nl", "istat", "statcan")
 # footer_diff.py takes the fingerprint from core/derive_csv.py; the registry decides the content set
 FIXED = ("tools/footer_diff.py", "core/derive_csv.py", "core/duck_spill.py", "updater/registry.yaml")
 TOOLS = ("evidence.py", "footer_runs.py", "ahead_list.py", "levelkit.py")
@@ -232,14 +234,15 @@ def files(scan: Scan, s: dict, runs: Runs, footer_after: float | None = None):
     content). `bytes`: True = md5 proves the two files equal; None = md5 cannot tell; False = other bytes.
 
     A file needs a CONTENT answer when its store is in the content set, or when it is not proven equal and not newer
-    here (K4, K5): outside the content set a file that is newer here is this computer's own work.
+    here (K4, K5): outside the content set a file that is newer here is this computer's own work. In a CRAWLER store
+    that is no reason: each file that is not proven equal needs a content answer (K6).
     `footer_after`: each file also needs a FOOTER answer of a run that began at or after this time (S5 (6))."""
     roots = scan.stores.get(s["store"], [])
     for root in roots:
         rec, md5 = scan.listing(root, s["store"]), scan.md5(root, s["store"])
         for n in sorted({*rec["local"], *rec["r2"]}):
             f = {"root": root, "name": n, "label": label(root, n, roots), "ev": (), "why": "", "need": "",
-                 "version": version(rec, n), "bytes": False}
+                 "version": version(rec, n), "bytes": False, "here": rec["local"].get(n)}
             v = f["version"]
             if v is None:
                 if n in rec["local"] and n in rec["r2"]:
@@ -250,7 +253,8 @@ def files(scan: Scan, s: dict, runs: Runs, footer_after: float | None = None):
             if v[0] == v[2]:
                 m = md5.get(n)
                 f["bytes"] = m[3] if m and m[:3] == [v[0], v[1], v[3]] else None
-            need = f["bytes"] is not True and (s["content_set"] is True or f["bytes"] is None or v[1] / 1e9 < v[4])
+            need = f["bytes"] is not True and (s["content_set"] is True or s["store"] in CRAWLER or f["bytes"] is None
+                                               or v[1] / 1e9 < v[4])
             if footer_after is not None or not f["bytes"]:
                 kind, ev = runs.answer(root, s["store"], n, v, False, footer_after)
                 if kind is None:

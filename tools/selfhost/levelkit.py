@@ -229,6 +229,14 @@ def _multipart_etags(path: str, sizes: list) -> set:
     return out
 
 
+def md5_file(path: str) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(8 * MIB), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
 def sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:

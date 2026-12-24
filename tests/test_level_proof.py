@@ -122,6 +122,60 @@ def test_7_an_unexplained_local_only_row_of_a_content_set_store_fails(env):
     assert K.read_json(str(env.t / "proof.json"))["stores"]["ll"]["local_only"] == 1
 
 
+# ---- K6: the crawler stores -------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def crawl(env):
+    """istat: base is newer here (as each file of put), its footer answer is `same`."""
+    env.stores.append({"store": "istat", "content_set": False, "reason": "run_location: local"})
+    env.runs()                                                                   # the source list is another one now
+    env.put("istat", "base")
+    env.run("footer", "istat")
+    env.folders.append("named")
+    env.run("named", "istat", asked={"base": "content"})
+    env.reason("content_out", "istat")
+    return env
+
+
+def test_K6_run_location_local_is_no_reason_for_a_crawler_store(crawl):
+    assert crawl.proof() == 0
+    crawl.why.clear()
+    assert crawl.proof() == 1 and "no reason" in crawl.problems("istat") and not crawl.problems("ll")
+
+
+def test_K6_equal_counts_and_dates_do_not_pass_a_file_that_is_newer_here(crawl):
+    crawl.run("named", "istat", asked={"base": "footer"})
+    assert crawl.proof() == 1 and "only the footer was compared" in crawl.problems("istat")
+    crawl.run("named", "istat", asked={"base": "content"}, revised=[["base", *REV[1:]]])
+    assert crawl.proof() == 1 and "no signed decision" in crawl.problems("istat")
+    crawl.decide("revised", ["base", *REV[1:5]], store="istat")
+    assert crawl.proof() == 0
+
+
+def test_K6_a_file_that_is_only_here_needs_the_signed_row_of_its_version(crawl):
+    crawl.put("istat", "new", r2=None)
+    assert crawl.proof() == 1 and "local_only new: no signed decision" in crawl.problems("istat")
+    crawl.reason("local_only", "istat", "new")
+    assert crawl.proof() == 1 and "no signed decision" in crawl.problems("istat")
+    crawl.why.pop()
+    v = ("clean_full", *crawl.files["clean_full", "istat"]["local"]["new"], "")
+    for decision, ver, rc in (("keep-local", v, 0), ("take-r2", v, 1), ("keep-local", (*v[:2], v[2] + 1, ""), 1),
+                              ("keep-local", (v[0], 1, v[2], ""), 1)):
+        crawl.decided = [{**A._row("istat", "local_only", "new", version=ver), "decision": decision, "reason": "why",
+                          "signed_by": "me", "signed_utc": AFTER}]
+        assert crawl.proof() == rc, (decision, ver)
+    crawl.decided = [{**A._row("istat", "local_only", "gone", version=v), "decision": "keep-local", "reason": "why",
+                      "signed_by": "me", "signed_utc": AFTER}]
+    assert crawl.proof() == 1 and "no longer local_only" in crawl.problems("istat")
+
+
+def test_K6_a_local_only_decision_in_another_store_is_not_accepted(env):
+    env.put("ll", "mine", r2=None)
+    env.decided = [{**A._row("ll", "local_only", "mine", version=("clean_full", 5, LM, "")), "decision": "keep-local",
+                    "reason": "why", "signed_by": "me", "signed_utc": AFTER}]
+    assert env.proof() == 1 and "not judged" in env.problems("ll")
+
+
 # ---- L2, K4 and K5: a file of a store outside the content set -----------------------------------------------------
 
 def test_L2_a_newer_file_on_r2_in_a_local_store(env):

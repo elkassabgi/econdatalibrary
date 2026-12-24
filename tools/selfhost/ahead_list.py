@@ -25,15 +25,22 @@ a blind sync destroyed such files). Each one needs one signed decision: keep-loc
           An md5 answer is kept for the same path, size, mtime_ns and ETag, so a second scan (--relist --md5) reads
           only the files that are new or changed. LIMIT: a write that keeps the size AND sets the old time back is
           not seen by this; the footer runs are the second look.
+  crawler (K6) writes the REPORT for the four crawler stores (gus_dbw, cbs_nl, istat, statcan): one row for each file
+          that was written here after R2's upload and is not proven equal, and for each file that is only here, also
+          when the row counts and the last dates are equal. --hash reads the local files of the first kind (md5).
+          A row has the columns that take_r2.py wants; nobody has signed it. --sources: <out>.folders.tsv also names
+          each folder of the scan that is in no source list, with its counts. rc 1 when an md5 is owed.
   changed compares two scans (--old, --new) and names each file that is changed, new or gone, on which side.
   todo    lists each file that still needs a comparison, for `footer_runs.py run --files`. A file is done when a run
           in one of the --runs folders compared EXACTLY its version, with the code of now (rule U, evidence.py). So a
           baseline and the few files that changed since are enough. In EVERY store: each file on both sides needs a
           footer answer, or md5 proves the two equal; the content set needs a content answer for the rest; a store
-          outside the content set needs one for each file that is newer on R2 (K4) or that md5 cannot judge (K5).
+          outside the content set needs one for each file that is newer on R2 (K4) or that md5 cannot judge (K5); a
+          crawler store needs one for every file that md5 does not prove equal (K6).
           --footer-after wants a footer answer of a run that began at or after that time for EACH file, as S5 (6).
   build   makes the decision list (TSV) from the runs of B27: one row for each `ahead` file, one for each `revised`
-          file that mirror_sync may not replace, in every store. A file with no answer, or a store with no listing,
+          file that mirror_sync may not replace, in every store, and in the crawler stores one `local_only` row for each
+          file that is only here (K6; only keep-local can be signed). A file with no answer, or a store with no listing,
           gives an `unjudged` row, which nobody can sign: a new run must remove it.
           <out>.answers.tsv names each file that md5 cannot judge, with the answer of the comparison (K5).
           A SIGNATURE IS FOR ONE VERSION OF ONE FILE (plan review K1). Each row holds the local size and mtime_ns and
@@ -76,6 +83,8 @@ COLS = ("source", "root", "kind", "name", "local_rows", "r2_rows", "local_fp", "
         "local_mtime_ns", "r2_etag", "detail", "decision", "reason", "signed_by", "signed_utc")
 EVIDENCE = ("local_rows", "r2_rows", "local_fp", "r2_fp")
 VERSION = ("root", "local_size", "local_mtime_ns", "r2_etag")            # which version of the file was signed
+CRAWL = ("store", "name", "state", "class", "local_size", "local_utc", "local_mtime_ns", "local_md5", "r2_size",
+         "r2_utc", "r2_etag", "equality", "reason", "signed_by", "signed_utc")
 LISTING = 2                                                              # 2: times are mtime_ns, not a float
 MD5_WORKERS = 4
 CLASSES = ("same_bytes", "local_newer", "r2_newer", "local_only", "r2_only", "unjudged")
@@ -460,6 +469,96 @@ def changed(a) -> int:
     return 1 if bad else 0
 
 
+def crawler(a) -> int:
+    """(o8) The files of the crawler stores that S5 may not let pass without a signature."""
+    scan, rows, bad, passed, owed = open_scan(a.scan), [], [], {}, 0
+    K.out_dir(os.path.dirname(a.out))
+    kept = _load(a.out + ".md5.json", {})
+    end = time.monotonic() + a.budget_s
+
+    def utc(t):
+        return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def md5_of(root, st, n, lo):
+        """The md5 of the local file in the version of the listing, or "" (not asked, no time left, or it changed)."""
+        k = f"{root}/{st}/{n}"
+        if k in kept and kept[k][:2] == lo:
+            return kept[k][2]
+        if not a.hash or time.monotonic() > end:
+            return ""
+        p = os.path.join(a.data, root, st, *(n + ".parquet").split("/"))
+        h = K.md5_file(p) if local_version(a.data, root, st, n) == lo else ""
+        if not h or local_version(a.data, root, st, n) != lo:
+            return ""
+        kept[k] = [*lo, h]
+        return h
+    for st in E.CRAWLER:
+        if scan.problem(st) or not scan.stores.get(st):
+            bad.append(st)
+            continue
+        c = passed[st] = {"equal by md5": 0, "newer on R2 (K4: todo names them)": 0, "only on R2": 0}
+        for root in scan.stores[st]:
+            rec, md5 = scan.listing(root, st), scan.md5(root, st)
+            c["only on R2"] += len(set(rec["r2"]) - set(rec["local"]))
+            for n, lo in sorted(rec["local"].items()):
+                r2 = rec["r2"].get(n)
+                r = {"store": f"{root}/{st}", "name": n, "local_size": lo[0], "local_utc": utc(lo[1] / 1e9),
+                     "local_mtime_ns": lo[1], "state": "newer here" if r2 else "only here",
+                     "class": "a part of a sweep" if st == "gus_dbw" and n.startswith("parts/") else "table"}
+                if r2 is None:
+                    rows.append({**r, "equality": "no public copy"})
+                    continue
+                kind = judge(lo, r2, md5.get(n))
+                if kind == "same_bytes" or (kind != "local_newer" and lo[1] / 1e9 < r2[2]):
+                    c["equal by md5" if kind == "same_bytes" else "newer on R2 (K4: todo names them)"] += 1
+                    continue
+                try:
+                    h = md5_of(root, st, n, lo)
+                except OSError:                                          # gone, or a program has it open: still owed
+                    h = ""
+                if h and h == r2[1]:
+                    c["equal by md5"] += 1
+                    continue
+                eq = "other size" if lo[0] != r2[0] else "same size, other bytes" if kind == "local_newer" else (
+                    "same size, md5 owed" if not h else "same size, other bytes" if "-" not in r2[1] else
+                    "same size, a multipart ETag: a content run must tell")
+                owed += eq == "same size, md5 owed" or (a.hash and not h)
+                rows.append({**r, "local_md5": h, "r2_size": r2[0], "r2_etag": r2[1], "r2_utc": utc(r2[2]),
+                             "equality": eq})
+    K.write_json(a.out + ".md5.json", kept)
+    K.write_tsv(a.out, CRAWL, rows)
+    if a.sources:
+        named, folders = {s["store"] for s in load_sources(a.sources)}, []
+        for st in sorted(set(scan.stores) - named):
+            if scan.problem(st):
+                bad.append(st)
+                continue
+            for root in scan.stores[st]:
+                rec = scan.listing(root, st)
+                lo, r2 = rec["local"], rec["r2"]
+                if lo or r2:
+                    folders.append({"folder": f"{root}/{st}", "local": len(lo), "r2": len(r2),
+                                    "only_here": len(set(lo) - set(r2)), "only_r2": len(set(r2) - set(lo)),
+                                    "local_bytes": sum(x[0] for x in lo.values()),
+                                    "newest_here": utc(max(x[1] for x in lo.values()) / 1e9) if lo else ""})
+        K.write_tsv(a.out + ".folders.tsv", ("folder", "local", "r2", "only_here", "only_r2", "local_bytes",
+                                             "newest_here", "reason", "signed_by", "signed_utc"), folders)
+        print(f"folders with files that no source list names: {len(folders)}, files here "
+              f"{sum(f['local'] for f in folders):,}, only here {sum(f['only_here'] for f in folders):,}, only on R2 "
+              f"{sum(f['only_r2'] for f in folders):,}")
+    for st, c in passed.items():
+        mine = [r for r in rows if r["store"].endswith("/" + st)]
+        for k in sorted({(r["state"], r["class"], r["equality"]) for r in mine}):
+            x = [r for r in mine if (r["state"], r["class"], r["equality"]) == k]
+            print(f"  {st:8s} {k[0]}, {k[1]}, {k[2]}: {len(x):,} file(s), {sum(r['local_size'] for r in x):,} bytes, "
+                  f"written {min(r['local_utc'] for r in x)[:10]} to {max(r['local_utc'] for r in x)[:10]}")
+        print(f"  {st:8s} no row: " + ", ".join(f"{k} {n:,}" for k, n in c.items()))
+    print(f"{len(rows):,} row(s), each needs a signature; md5 owed for {owed:,}; wrote {a.out}")
+    if bad:
+        print(f"NOT REPORTED, no good listing: {', '.join(bad)}")
+    return 1 if bad or owed else 0
+
+
 def load_sources(path: str) -> list:
     stores = K.read_json(path)["stores"]
     names = [s["store"] for s in stores]
@@ -526,16 +625,18 @@ def build_rows(scan: E.Scan, sources: list, runs: E.Runs, data: str, may_replace
                             "answer": f"no answer: {f['why']}" if f["kind"] == "open" else f["kind"]})
             if f["kind"] == "open":
                 rows.append(_row(st, "unjudged", f["label"], detail=f["why"]))
-            if f["kind"] not in ("ahead", "revised"):
+            mine = f["kind"] == "local_only" and st in E.CRAWLER         # K6
+            if f["kind"] not in ("ahead", "revised") and not mine:
                 continue
             if f["kind"] == "revised" and may_replace(st, f["root"], f["name"], f["ev"][4], data):
                 left += 1
                 continue
             try:
-                same = local_version(data, f["root"], st, f["name"]) == v[:2]
+                same = local_version(data, f["root"], st, f["name"]) == list(f["here"])
             except OSError:
                 same = False
-            rows.append(_row(st, f["kind"], f["label"], *f["ev"][:4], version=(f["root"], v[0], v[1], v[3])) if same else
+            rows.append(_row(st, f["kind"], f["label"], *f["ev"][:4],
+                             version=(f["root"], *f["here"], "" if mine else v[3])) if same else
                         _row(st, "unjudged", f["label"], detail="the local file changed after the listing: scan again"))
     return sorted(rows, key=lambda r: (r["source"], r["kind"], r["name"])), left, ans
 
@@ -548,7 +649,7 @@ def carry(rows: list, previous: list) -> tuple[int, list]:
     for r in rows:
         k3 = (r["source"], r["kind"], r["name"])
         o = old.get(k3)
-        if o and all(o[k] and o[k] == r[k] for k in VERSION) and all(o[k] == r[k] for k in EVIDENCE):
+        if o and whole(o) and all(o[k] == r[k] for k in VERSION + EVIDENCE):
             for k in ("decision", "reason", "signed_by", "signed_utc"):
                 r[k] = o[k]
             n += 1
@@ -556,13 +657,19 @@ def carry(rows: list, previous: list) -> tuple[int, list]:
     return n, sorted(old)
 
 
+def whole(r: dict) -> bool:
+    """Does the row name one version? A file that is only here has no ETag."""
+    return all(r[k] for k in VERSION if k != "r2_etag") and bool(r["r2_etag"]) is (r["kind"] != "local_only")
+
+
 def is_signed(r: dict) -> bool:
     try:
         when = K.parse_utc(r["signed_utc"])
     except ValueError:
         return False
-    return (r["kind"] in ("ahead", "revised") and r["decision"] in DECISIONS and bool(r["reason"])
-            and bool(r["signed_by"]) and when <= dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5))
+    can = DECISIONS if r["kind"] in ("ahead", "revised") else ("keep-local",) if r["kind"] == "local_only" else ()
+    return (r["decision"] in can and bool(r["reason"]) and bool(r["signed_by"])
+            and when <= dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5))
 
 
 def load_decisions(path: str) -> list:
@@ -597,8 +704,9 @@ def build(a, may_replace=mirror_may_replace) -> int:
                                            "signatures_void": void, "stores": len(sources),
                                            "revised_left_to_mirror_sync": left,
                                            "sources_sha256": K.sha256_file(a.sources)})
-    kinds = {k: sum(r["kind"] == k for r in rows) for k in ("ahead", "revised", "unjudged")}
-    print(f"{len(sources)} store(s): ahead {kinds['ahead']}, revised {kinds['revised']}, unjudged "
+    kinds = {k: sum(r["kind"] == k for r in rows) for k in ("ahead", "revised", "local_only", "unjudged")}
+    print(f"{len(sources)} store(s): ahead {kinds['ahead']}, revised {kinds['revised']}, only here in a crawler store "
+          f"{kinds['local_only']}, unjudged "
           f"{kinds['unjudged']}; revised files left to mirror_sync {left}; signatures kept {kept}, void {len(void)}")
     said = {}
     for x in ans:
@@ -618,7 +726,7 @@ def moved_since(rows: list, data: str) -> list:
             try:
                 same = [str(x) for x in local_version(data, r["root"], r["source"],
                                                         r["name"].removeprefix(r["root"] + ":"))] == [
-                    r["local_size"], r["local_mtime_ns"]] and bool(r["r2_etag"])
+                    r["local_size"], r["local_mtime_ns"]] and whole(r)
             except OSError:
                 same = False
             if not same:
@@ -663,6 +771,12 @@ def main(argv=None) -> int:
     p = sub.add_parser("changed")
     for x in ("--old", "--new", "--out"):
         p.add_argument(x, required=True)
+    p = sub.add_parser("crawler")
+    for x in ("--scan", "--data", "--out"):
+        p.add_argument(x, required=True)
+    p.add_argument("--sources")
+    p.add_argument("--hash", action="store_true", help="read the local files that are newer here")
+    p.add_argument("--budget-s", type=float, default=110.0)
     for cmd in ("todo", "build"):
         p = sub.add_parser(cmd)
         for x in ("--sources", "--scan", "--econ-repo", "--out"):
@@ -682,7 +796,9 @@ def main(argv=None) -> int:
         if a.cmd == "scan":
             print(f"priority: {K.below_normal()}")
             return scan(a)
-        return {"changed": changed, "todo": todo, "build": build, "check": check}[a.cmd](a)
+        if a.cmd == "crawler":
+            K.below_normal()
+        return {"changed": changed, "crawler": crawler, "todo": todo, "build": build, "check": check}[a.cmd](a)
     except K.Refused as e:
         print(f"REFUSED: {e}")
         return 2

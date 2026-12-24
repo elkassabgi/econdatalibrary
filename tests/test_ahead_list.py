@@ -1,5 +1,6 @@
 """B20 (T0 plan): tools/selfhost/ahead_list.py. Offline; the R2 is tests/_level_fake.py."""
 import argparse
+import hashlib
 import os
 import sys
 
@@ -626,3 +627,127 @@ def test_mirror_syncs_own_rule_decides_who_may_replace(tmp_path, monkeypatch):
     assert ask("2026-12-01T00:00:00Z") is False and ask(None) is False
     monkeypatch.setattr(mirror_sync, "r2_authoritative", lambda s: (False, "local"))
     assert ask("2026-12-02T00:00:00Z") is False
+
+
+# ---- K6: the crawler stores -------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def cr(dec):
+    """gus_dbw: a and b are newer here, c is newer on R2, parts/p is only here, z is only on R2. The others are empty."""
+    dec.stores.append({"store": "gus_dbw", "content_set": False, "reason": "run_location: local"})
+    for n, kw in (("a", {}), ("b", {"r2": 5}), ("c", {"r2_dt": 60.0}), ("parts/p", {"r2": None}), ("z", {"local": None})):
+        dec.put("gus_dbw", n, **kw)
+    for st in ("cbs_nl", "istat", "statcan"):
+        dec.files["clean_full", st] = {"local": {}, "r2": {}}
+        dec.stores.append({"store": st, "content_set": False, "reason": ""})
+    dec.save()
+    dec.listed()
+    dec.runs()                                                                   # the source list is another one now
+    dec.run("footer", "gus_dbw")
+    return dec
+
+
+NS = int(F.T0.timestamp()) * 10**9
+WITH = ("footer", "content", "named")
+
+
+def crawler(d, *argv):
+    out = str(d.t / "crawler.tsv")
+    rc = A.main(["crawler", "--scan", d.scan, "--data", d.data, "--out", out, *argv])
+    return rc, {r["name"]: r for r in K.read_tsv(out, A.CRAWL)}
+
+
+def test_K6_every_file_of_a_crawler_store_that_is_not_proven_equal_needs_a_content_answer(cr):
+    _rc, rows = cr.todo()
+    assert {r for r in rows if r[0].endswith("gus_dbw")} == {("clean_full/gus_dbw", n, "content") for n in "abc"}
+    cr.build()
+    mine = {r["name"]: r["kind"] for r in cr.rows() if r["source"] == "gus_dbw"}
+    assert mine == {"a": "unjudged", "b": "unjudged", "c": "unjudged", "parts/p": "local_only"}
+    cr.run("named", "gus_dbw", asked=dict.fromkeys("abc", "content"), revised=[["a", *REV[1:]]])
+    cr.build(runs=WITH)
+    assert {r["name"]: r["kind"] for r in cr.rows() if r["source"] == "gus_dbw"} == {"a": "revised", "parts/p": "local_only"}
+
+
+def test_K6_a_file_that_is_only_here_is_signed_for_its_version_and_only_as_keep_local(cr):
+    cr.run("named", "gus_dbw", asked=dict.fromkeys("abc", "content"))
+    assert cr.build(runs=WITH) == 1 and cr.check() == 1
+    cr.sign()
+    assert cr.check() == 0
+    assert cr.again(runs=WITH) == ([], [])                                       # the signature is carried
+    row = next(r for r in cr.rows() if r["kind"] == "local_only")
+    assert row["r2_etag"] == "" and row["local_size"] == "5"
+    cr.sign(decision="take-r2")
+    assert cr.check() == 1
+    cr.sign()
+    with open(os.path.join(cr.data, "clean_full", "gus_dbw", "parts", "p.parquet"), "ab") as f:
+        f.write(b"x")
+    assert cr.check() == 1                                                       # another file than the signed one
+    cr.build(runs=WITH)
+    assert next(r["kind"] for r in cr.rows() if r["name"] == "parts/p") == "unjudged"          # not the listed one
+    cr.put("gus_dbw", "parts/p", local=b"other", r2=None, ns=NS + 7)
+    cr.listed()
+    cr.build(runs=WITH)
+    cr.sign()
+    cr.put("gus_dbw", "parts/p", local=b"other", r2=None, ns=NS + 1007)
+    cr.listed()
+    void, still_open = cr.again(runs=WITH)
+    assert void == [["gus_dbw", "local_only", "parts/p"]] and still_open == ["parts/p"]
+
+
+def test_K6_only_the_crawler_stores_need_a_row_for_a_file_that_is_only_here(cr):
+    cr.put("ll", "mine", r2=None)
+    cr.put("cbs_nl", "mine", r2=None)
+    cr.listed()
+    cr.build()
+    assert [r["source"] for r in cr.rows() if r["kind"] == "local_only"] == ["cbs_nl", "gus_dbw"]
+
+
+def test_K6_the_report_has_a_row_for_each_file_that_is_newer_or_only_here(cr, capsys):
+    rc, r = crawler(cr)
+    assert rc == 1 and set(r) == {"a", "b", "parts/p"}                           # rc 1: b has the size of R2's, no md5
+    assert (r["a"]["equality"], r["b"]["equality"]) == ("other size", "same size, md5 owed")
+    assert (r["parts/p"]["state"], r["parts/p"]["class"], r["parts/p"]["r2_etag"]) == ("only here", "a part of a sweep", "")
+    assert not any(x["signed_by"] or x["reason"] for x in r.values())
+    assert "newer on R2 (K4: todo names them) 1, only on R2 1" in capsys.readouterr().out
+    rc, r = crawler(cr, "--hash")
+    assert rc == 0 and r["b"]["equality"] == "same size, other bytes"
+    assert r["a"]["local_md5"] == r["b"]["local_md5"] == hashlib.md5(b"local").hexdigest()
+    assert (r["b"]["local_size"], r["b"]["local_mtime_ns"], r["b"]["r2_size"], r["b"]["r2_etag"]) == ("5", str(NS), "5", "e1")
+
+
+def test_K6_the_report_leaves_out_only_what_md5_proves_equal(cr):
+    cr.put("gus_dbw", "b", r2=5, etag=hashlib.md5(b"local").hexdigest())
+    cr.put("gus_dbw", "a", r2=5, etag="0" * 32 + "-2")
+    cr.listed()
+    rc, r = crawler(cr, "--hash")
+    assert rc == 0 and set(r) == {"a", "parts/p"} and "content run" in r["a"]["equality"]
+    cr.md5s["clean_full", "gus_dbw"] = {"a": [5, NS, "0" * 32 + "-2", True]}     # the scan proved it part by part
+    cr.listed()
+    assert set(crawler(cr)[1]) == {"parts/p"}
+    cr.md5s["clean_full", "gus_dbw"] = {"a": [5, NS + 100, "0" * 32 + "-2", True]}                 # another version
+    cr.listed()
+    assert set(crawler(cr)[1]) == {"a", "parts/p"}
+
+
+def test_K6_the_md5_is_of_the_listed_version_and_a_budget_leaves_it_owed(cr):
+    assert crawler(cr, "--hash", "--budget-s", "-1")[0] == 1
+    with open(os.path.join(cr.data, "clean_full", "gus_dbw", "b.parquet"), "wb") as f:
+        f.write(b"LOCAL")
+    rc, r = crawler(cr, "--hash")
+    assert rc == 1 and r["b"]["local_md5"] == "" and r["b"]["equality"] == "same size, md5 owed"
+
+
+def test_K6_a_crawler_store_with_no_good_listing_is_named(cr, capsys):
+    cr.listed(errors=["clean_full/istat"])
+    assert crawler(cr, "--hash")[0] == 1 and "NOT REPORTED, no good listing: istat" in capsys.readouterr().out
+
+
+def test_K6_the_folders_that_no_source_list_names(cr):
+    cr.put("old", "x", r2=None)
+    cr.put("old", "y", local=None)
+    cr.files["clean_full", "nothing"] = {"local": {}, "r2": {}}
+    cr.listed()
+    crawler(cr, "--sources", cr.src)
+    rows = K.read_tsv(str(cr.t / "crawler.tsv.folders.tsv"), ("folder", "local", "r2", "only_here", "only_r2", "local_bytes"))
+    assert [(r["folder"], r["local"], r["r2"], r["only_here"], r["only_r2"], r["local_bytes"]) for r in rows] == [
+        ("clean_full/old", "1", "1", "1", "1", "5")]
