@@ -548,7 +548,7 @@ def test_t5_every_other_caller_keeps_50000(tmp_path):
     assert len(_common.merge_cursors({}, p, cap=120_000)) == 50_001
     import ast
     fetchers = os.path.join(ROOT, "updater", "strategies", "fetchers")
-    seen = {}
+    seen, own = {}, {}
     for f in sorted(os.listdir(fetchers)):
         if not f.endswith(".py"):
             continue
@@ -556,10 +556,17 @@ def test_t5_every_other_caller_keeps_50000(tmp_path):
         for n in ast.walk(tree):          # the call's real keywords: a text scan stops at a nested ')' (review r2)
             if isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", None)) == "merge_cursors":
                 seen.setdefault(f, []).append(sorted(k.arg for k in n.keywords if k.arg))
-    assert {"bis.py", "eia.py", "fhfa.py", "ilostat.py", "fed_board.py"} <= set(seen), seen
+            elif isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", None)) == "cursors_from_parquet":
+                own.setdefault(f, []).append(sorted(k.arg for k in n.keywords if k.arg))
+    assert {"bis.py", "fhfa.py", "ilostat.py", "fed_board.py"} <= set(seen), seen
     for f, calls in seen.items():
         for kws in calls:
             assert ("cap" in kws) == (f == "fed_board.py"), f"{f}: merge_cursors keywords {kws}"
+    # eia reads a file without a cut, matches the series with the catalogue, and cuts the matched ids at the same
+    # 50,000: the bound is on what a pass reports (tests/test_csv_pending_fetchers.py runs that cut).
+    from updater.strategies.fetchers import eia
+    assert eia.CURSOR_CAP == _common.CURSOR_CAP
+    assert {f for f, calls in own.items() if f != "_common.py" and any("cap" in kws for kws in calls)} == {"eia.py"}, own
 
 
 # ----------------------------------------------------------------------------------------------- T6
