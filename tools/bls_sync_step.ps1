@@ -13,11 +13,14 @@
 # THE TIME (Get-BlsSyncPlan). A pass must not wait for this step, because the step holds the lock, and the nightly backup must
 # not either. So the step runs only after the small pass, and its end comes from the plan of the passes (desktop_pass_plan.ps1 and
 # configs/desktop_passes.json). There is no hour in this file. The launcher loads the plan and cadence_decision.ps1 before it.
+# WHAT THAT COSTS. The bls survey files come in the big pass, so their CSVs are made after the small pass of the next day. And the
+# sync holds the lock then, so on each day with owed CSVs the big pass starts up to 60 minutes later.
 $script:BlsSyncMaxMinutes  = 45
 $script:BlsSyncMinMinutes  = 10
 $script:BlsWordSeconds     = 120       # for one question to the tool: the lock of the pass is held
+$script:BlsOldDebtHours    = 20        # once a day: with 24, a small pass that ends at its hard end each day is some seconds too early
 $script:BlsSyncWhy         = ''
-$script:BlsSyncTailMinutes = 15        # from the end of its own time to its hard limit, which is not after the end of the small pass
+$script:BlsSyncTailMinutes = 15        # from the end of its own time to its hard limit: the end of the small pass, or some minutes later after slow questions
 
 function Get-BlsSyncNotAfter {
     # Why the sync never starts after this pass, or empty text. Only the small pass has an end that is far from the backup. After
@@ -110,8 +113,8 @@ function Get-BlsSyncPlan {
       The minutes for the sync after the small pass, 0 = do not start. After a pass that was killed at its hard stop, 0 while
       anything of it is left (Test-BlsPassGone). Then Get-BlsSyncMinutes, and one exception, so that small passes which use all of
       their time for days cannot hold back data that is here. When no time is left and the oldest owed CSV is more than 48 hours old
-      ("bls_publish.py owed" says OLD), the sync gets its full time, one time in 24 hours, and the pass after it starts late once.
-      Also then its hard limit is not after the start of turn 2 (second.start of the plan). The mark of that is on the disk BEFORE
+      ("bls_publish.py owed" says OLD), the sync gets its full time, one time a day (20 hours after the last), and the big pass starts later.
+      Also then its time and 15 minutes more end before the start of turn 2 (second.start of the plan). The mark of that is on the disk BEFORE
       the sync starts, so a sync that crashes is not started again and again. No mark, no start.
 
       $Done and $EndUtc: the record and the hard end of the small pass; $Day, $Settings: its day and configs/desktop_passes.json.
@@ -141,7 +144,7 @@ function Get-BlsSyncPlan {
     $second = Get-PassClock -Day $Day -Clock $Settings.second.start -Zone (Get-PassTimeZone -Name $Settings.timezone)
     if ($NowUtc.AddMinutes($script:BlsSyncMaxMinutes + $script:BlsSyncTailMinutes) -gt $second) { return 0 }
     $age = Get-StampAgeHours -Path $OverdueFile -Now $NowUtc
-    if ($null -ne $age -and $age -lt 24) { return 0 }
+    if ($null -ne $age -and $age -lt $script:BlsOldDebtHours) { return 0 }
     $word = Get-BlsToolWord -Word 'owed' @ask
     if ($word -ne 'OLD') {
         if ($word -ne 'NOT OLD' -and -not $script:BlsSyncWhy) { $script:BlsSyncWhy = 'unasked' }
@@ -155,7 +158,7 @@ function Get-BlsSyncPlan {
         return 0
     }
     $script:BlsSyncWhy = 'overdue'
-    $null = & $Say 'bls sync: STARTS WITHOUT TIME LEFT IN THE SMALL PASS, because the oldest owed CSV is more than 48 hours old - the pass after it starts late once'
+    $null = & $Say 'bls sync: STARTS WITHOUT TIME LEFT IN THE SMALL PASS, because the oldest owed CSV is more than 48 hours old - the big pass starts later'
     return $script:BlsSyncMaxMinutes
 }
 

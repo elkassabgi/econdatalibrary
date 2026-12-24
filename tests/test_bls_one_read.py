@@ -665,8 +665,9 @@ def test_old_debt_starts_one_sync_a_day_when_the_small_pass_is_not_done(tmp_path
                     f"    with open(r'{tmp_path / 'syncs'}', 'a') as fh:\n        fh.write('x' if os.path.exists(r'{over}') else '-')\n"
                     "    os._exit(9)\n", encoding="utf-8")
     go = [("2027-01-15T15:00:00Z", "false", "NOT OLD", "S=0 W="), ("2027-01-15T15:05:00Z", "false", "OLD", "S=45 W=overdue"),
-          ("2027-01-15T15:10:00Z", "false", "OLD", "S=0 W="), ("2027-01-16T15:00:00Z", "false", "OLD", "S=0 W="),
-          ("2027-01-16T15:05:00Z", "false", "OLD", "S=45 W=overdue"), ("2027-01-16T15:06:00Z", "true", "OLD", "S=45 W="),
+          ("2027-01-15T15:10:00Z", "false", "OLD", "S=0 W="), ("2027-01-16T11:04:00Z", "false", "OLD", "S=0 W="),
+          ("2027-01-16T15:04:00Z", "false", "OLD", "S=45 W=overdue"),     # 23 h 59 min after the last one: the next day
+          ("2027-01-16T15:06:00Z", "true", "OLD", "S=45 W="),
           ("2027-01-19T15:05:00Z", "false", "OLD", "S=0 W=")]             # the last one: its mark cannot be written
     ps = [PLAN, "$say = { param($m) }",
           "function Go($at, $done, $says) {", f"    Set-Content '{tmp_path / 'says'}' $says; $d = $at.Substring(0, 10)",

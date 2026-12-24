@@ -77,7 +77,8 @@ lines above it); 1 failed, what it did not make stays owed. Log: logs/bls_publis
   * "THE CSV SYNC of <time>" in health or the mail: the last one failed, needs a person, was cut off, or started with no
     time left in the small pass because a CSV waited more than 48 hours. The launcher starts the sync only after the small pass,
     with 45 minutes, or less when that pass has less left (tools/bls_sync_step.ps1); after the big pass and turn 2 never, because
-    the nightly backup needs the lock. "WAS NOT STARTED": the small pass had no time left, or was not done for the day.
+    the nightly backup needs the lock. This fetcher runs in the big pass, so its CSVs come after the small pass of the
+    next day. "WAS NOT STARTED": the small pass had no time left, or was not done for the day.
     Or a pass was killed and something of it is left: end that process, then the next sync starts. A pass by hand runs the
     sync only with -BlsSync.
   * To make them by hand: the same command, when no desktop pass runs. A kill loses nothing: the rest stays owed.

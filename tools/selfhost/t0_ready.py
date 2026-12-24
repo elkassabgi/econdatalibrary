@@ -325,11 +325,13 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
 # Reviewed: 2026-12-24, round 40 of the T0 switch review (rv_switch/VERDICT.md): one comment changed, and it is true.
 # Reviewed: 2026-12-24, rv_queue/VERDICT.md, rounds 105, 107 and 109: the bls CSV step, after the stamps and before the lock is
 # released. Only after T0 and only with -IfDue or -BlsSync; in a try with a catch, and each program that it starts has a time limit.
+# Reviewed: 2026-12-24, rv_queue/VERDICT.md, rounds 141 C and 143: the bls CSV step runs only after the small pass, and its end comes
+# from desktop_pass_plan.ps1 and configs/desktop_passes.json.
 LAUNCHER_REVIEWED = {
-    "run_local_heavy.ps1": "785ad8a1d0e2cf47d9646f3bb0f12caf5637564034f2987ee66d18e04a3801fd",
+    "run_local_heavy.ps1": "62ca1287b8fedd2933d11349ff9902c2abccacfd4ca04a15014eac97aa888cea",
     "cadence_decision.ps1": "cb067adbf72a07521be356c10d0353953446f9f3ba11fa5c067d8bf1aabbbff2",
     "pass_priority.ps1": "a162790ce7689d73f17f2d0cfb7e9a3372f29ccfc0bcbd7f28df190fc8d5664e",
-    "bls_sync_step.ps1": "8480e82a1837cc825d60726fc366d1a4b31fcf21edec8f811b6c703a2a5882f7",
+    "bls_sync_step.ps1": "15def6ad1493b55ee456202f1f97ad010dfc9544d0ac5b3a0cb49f1711db8634",
 }
 
 

@@ -107,7 +107,7 @@ def _age(at: str, now: dt.datetime) -> dt.timedelta:
 
 def overdue(store_dir: str, con, now: "dt.datetime | None" = None) -> bool:
     """True when the oldest owed CSV waits longer than OLD_HOURS: the launcher then starts sync also when the small pass has no
-    time left, one time in 24 hours. A debt without a readable age counts as old, or it could wait for ever."""
+    time left, one time a day. A debt without a readable age counts as old, or it could wait for ever."""
     got = report(store_dir, con, now)
     if got is None:
         return False
@@ -136,7 +136,7 @@ def last_sync(now: "dt.datetime | None" = None) -> "str | None":
         else:
             if why == "overdue":
                 said.append(f"THE CSV SYNC of {start} started with no time left in the small pass, because the oldest owed CSV was "
-                            f"more than {OLD_HOURS} hours old; the pass after it started late once")
+                            f"more than {OLD_HOURS} hours old; the big pass started later")
             bad = None
             if not end:
                 bad = "DID NOT END: it was cut off" if age > dt.timedelta(hours=2) else None      # its hard limit is one hour
