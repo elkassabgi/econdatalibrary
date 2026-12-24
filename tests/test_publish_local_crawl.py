@@ -1247,16 +1247,17 @@ def test_the_time_of_the_catalogue_step_is_without_the_wait(t0, monkeypatch):
     assert t0.round() == 0 and 0 <= t0.status()["catalogue_s"] < 4000
 
 
-def test_a_lock_that_cannot_be_opened_is_no_failed_table(t0, monkeypatch):
+@pytest.mark.parametrize("fault", [PermissionError(13, "denied"), sqlite3.DatabaseError("malformed"), RuntimeError("hot journal")])
+def test_a_lock_that_cannot_be_opened_is_no_failed_table(t0, monkeypatch, fault):
     from core import catalog_path
     two_tables(t0)
 
     def broken():
-        raise PermissionError(13, "denied")
+        raise fault
     monkeypatch.setattr(catalog_path, "writer_lock", broken)
     assert t0.round() == 3
     s = t0.status()
-    assert s["failed"] == s["half_done"] == [] and "ATTENTION the writer lock could not be taken: PermissionError" in s["ended_early"]
+    assert s["failed"] == s["half_done"] == [] and f"ATTENTION the writer lock could not be taken: {type(fault).__name__}" in s["ended_early"]
 
 
 def test_a_marker_that_cannot_be_read_counts_as_a_waiter(t0, monkeypatch):
@@ -1302,7 +1303,43 @@ def test_the_hour_that_came_during_the_comparison_stops_the_write(t0, monkeypatc
         return real(*a)
     monkeypatch.setattr(p, "describe", slow)
     assert t0.round() == 3 and [n for n, _h in t0.held] == ["download"], "compared, not written"
-    assert "was compared and not written" in t0.status()["ended_early"] and t0.status()["failed"] == []
+    assert "A" in t0.status()["slow"] and t0.status()["ended_early"].startswith("2 table(s) wait for more time") and t0.status()["failed"] == []
+
+
+def test_a_table_that_became_slow_does_not_stop_the_ones_after_it(t0, monkeypatch):
+    two_tables(t0)
+    real, clock = p.Gate.writing, []
+
+    def writing(self, need_s, by_a_person=False):                     # the first table was compared for 6 hours
+        clock.append(1)
+        return real(self, 21600 if len(clock) == 1 else need_s, by_a_person)
+    monkeypatch.setattr(p.Gate, "writing", writing)
+    assert t0.round() == 3 and "WRITING" not in [r["state"] for r in p.read_receipts(
+        str(t0.work / "cbs_nl" / "receipts.jsonl")) if r["table"] == "A"] and t0.last("B")["state"] == "PUBLISHED"
+    s = t0.status()
+    assert s["slow"]["A"]["seconds"] == 43200 and "1 table(s) wait for more time, the last: A was compared" in s["ended_early"]
+    assert t0.round() == 3 and t0.status()["cannot_fit"] == ["A"], "the measured time is used the next time"
+    t0.now = at("09:00", "2027-01-20")
+    assert t0.round() == 0 and t0.last("A")["state"] == "PUBLISHED" and t0.status()["slow"] == {}
+
+
+def test_a_round_killed_before_the_catalogue_step_leaves_a_mark(rnd, monkeypatch):
+    rnd.catalogue("T")
+    rnd.local("T", MORE), rnd.served("T", BASE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00")
+
+    class Killed(BaseException):
+        pass
+    with monkeypatch.context() as m:
+        def kill(*_a, **_k):
+            raise Killed
+        m.setattr(p, "end_round", kill)
+        with pytest.raises(Killed):
+            rnd.round()
+    before = rnd.rows()
+    assert rnd.last("T")["state"] == "PUBLISHED" and rnd.status()["catalogue_waits"] is True
+    assert rnd.round() == 0 and rnd.rows() != before and rnd.rows()["cbs_nl:T"][1:] == ("2020-01-01", "2021-01-01")
+    assert rnd.status()["published"] == 0 and rnd.status()["catalogue_waits"] is False, "nothing was sent, and the step is done"
 
 
 @pytest.mark.parametrize("free_after", [2, None])

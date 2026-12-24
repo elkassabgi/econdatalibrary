@@ -89,6 +89,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -136,6 +137,7 @@ KILL_BEFORE_S = 60                  # a write that hangs is ended this long befo
 # How long a table takes before one was measured: a careful guess, NOT a measurement (time_model).
 UNMEASURED_S, UNMEASURED_S_PER_GB, SMALL_BYTES = 120.0, 3600.0, 10_000_000
 UNMEASURED_CATALOGUE_S = 600.0
+SLOW_DAYS = 7
 
 
 class Hold(Exception):
@@ -147,7 +149,12 @@ class Failed(Exception):
 
 
 class NotNow(Exception):
-    """The lock or the hour does not allow a write now; the text says why. Nothing was written, and the round ends early."""
+    """The lock or the hour does not allow a write now; the text says why. Nothing was written. `need_s`: the seconds of a
+    write that comes too late for the next hour (a smaller table can still go); None: no table can be written now."""
+
+    def __init__(self, text: str, need_s: "float | None" = None):
+        super().__init__(text)
+        self.need_s = need_s
 
 
 def now_utc() -> dt.datetime:
@@ -1056,7 +1063,7 @@ class Gate:
                 time.sleep(30)
             late = self.refuse(need_s)
             if late:
-                raise NotNow(late)
+                raise NotNow(late, need_s)
             why = ("" if by_a_person else busy()) or wanted()
             if not why:
                 try:
@@ -1065,7 +1072,7 @@ class Gate:
                     break
                 except cutover.CutoverRefused:
                     why, session = "another program holds the writer lock", None
-                except (OSError, RuntimeError) as e:                  # nothing is written yet, so no table FAILED
+                except (OSError, RuntimeError, sqlite3.Error) as e:   # nothing is written yet, so no table FAILED
                     raise NotNow(f"ATTENTION the writer lock could not be taken: {type(e).__name__}: {str(e)[:200]}") from None
         if session is None:
             raise NotNow(f"{why}, for {WRITE_WAIT_S // 60} min")
@@ -1309,7 +1316,14 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
         return 3 if ended else 0
 
     states, shares, gb, bad_run, result = {}, [], 0.0, 0, {}
-    seconds_of, too_long, late, no_gap = time_model(past), 0, "", []
+    # A table that was compared and came too late for its write: as long as the comparison took, the write is given too. After
+    # SLOW_DAYS it is tried again: the computer can have been busy, and nothing else would ever measure it anew.
+    old = (now_utc() - dt.timedelta(days=SLOW_DAYS)).isoformat(timespec="seconds")
+    slow = {t: x for t, x in (status.get("slow") or {}).items() if x["utc"] > old} if a.round else {}
+    status["slow"] = slow
+    seconds_of, too_long, late, no_gap = time_model(past + [{**x, "table": t, "state": "PUBLISHED"} for t, x in slow.items()]), 0, "", []
+    if a.round and a.apply and todo:                                  # `status` keeps the old value: only a killed run leaves this one
+        write_json(status_path, {**status, "catalogue_waits": True})
     step_s = (status.get("catalogue_s") or UNMEASURED_CATALOGUE_S) if a.round else 0.0       # it comes after the last table
     for i, (tid, c) in enumerate(todo):
         ended = ended or wait_until_free(until, stop, hours)
@@ -1338,8 +1352,14 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
                     for k in ("versus_parquet", "versus_csv") if k in r]
             shares += [max(seen)] if seen else []
         except NotNow as e:
-            ended = f"{tid} was compared and not written: {e}"
-            break
+            line = f"{tid} was compared and not written: {e}"
+            if e.need_s is None:
+                ended = line
+                break
+            slow[tid] = {"seconds": round(2 * e.need_s, 1), "bytes": good[tid]["size"],
+                         "utc": now_utc().isoformat(timespec="seconds")}
+            too_long, late = too_long + 1, line
+            continue
         except Hold as e:
             st, line = "HELD", str(e)
             pub.receipt(tid, st, why=[line])
@@ -1350,6 +1370,8 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             st, line = "FAILED", str(e) if isinstance(e, Failed) else f"{type(e).__name__} {code}".strip()
             pub.receipt(tid, st, why=[line])
             bad_run += 1
+        if st in ("PUBLISHED", "CURRENT"):
+            slow.pop(tid, None)
         states[st] = states.get(st, 0) + 1
         result[tid] = (st, line)
         print(f"[{i + 1}/{len(todo)}] {tid} {c} -> {st} {line}", flush=True)
