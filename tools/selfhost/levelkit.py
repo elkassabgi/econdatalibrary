@@ -333,7 +333,7 @@ class Withheld:
 
 
 def registry_sources(path: str | None = None) -> dict:
-    """{store folder: {"sources": [ids], "local": bool}} from updater/registry.yaml. The folder is out_dir, else
+    """{store folder: {"sources": [ids], "local": bool, "paused": bool}} from updater/registry.yaml. The folder is out_dir, else
     the source_id (tools/mirror_sync.py r2_authoritative, AR-464)."""
     import yaml                                                          # noqa: PLC0415
     with open(path or os.path.join(ROOT, "updater", "registry.yaml"), encoding="utf-8") as f:
@@ -341,9 +341,10 @@ def registry_sources(path: str | None = None) -> dict:
     out = {}
     for e in ents:
         d = e.get("out_dir") or e["source_id"]
-        r = out.setdefault(d, {"sources": [], "local": False})
+        r = out.setdefault(d, {"sources": [], "local": False, "paused": False})
         r["sources"].append(e["source_id"])
         r["local"] = r["local"] or e.get("run_location") == "local"
+        r["paused"] = r["paused"] or bool(e.get("paused"))
     if not out:
         raise Refused("updater/registry.yaml holds no source")
     return out

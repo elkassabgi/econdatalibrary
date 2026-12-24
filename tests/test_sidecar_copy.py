@@ -1,5 +1,6 @@
 """B19 (T0 plan): tools/selfhost/sidecar_copy.py and its base, levelkit.py. Offline; the R2 is tests/_level_fake.py."""
 import datetime as dt
+import hashlib
 import json
 import os
 import sys
@@ -96,8 +97,12 @@ class Env:
         return [k for op, k in self.s3.log if op == "GetObject"]
 
 
+REAL_PINNED = dict(S.PINNED)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(S, "PINNED", {SOO_DIMS: (len(GOOD_DIMS), hashlib.md5(GOOD_DIMS).hexdigest())})
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "no" / "CUTOVER"))
     monkeypatch.setattr(K, "registry_sources", lambda path=None: dict.fromkeys(REG))
     real = K.Withheld.__init__
@@ -214,8 +219,10 @@ def test_a_stopped_run_is_resumed_and_its_temporary_file_is_removed(env, monkeyp
     left = [e["tmp"] for e in env.ledger() if e["event"] == "temp" and os.path.exists(e["tmp"])]
     assert len(left) == 1
     foreign = env.local("clean_full/census/x.b19-77.tmp", b"not ours")          # not in the ledger: left alone
-    assert env.run("--apply") == 0
+    assert env.run("--apply") == 1                                              # it stands only here: a person must say
     assert not os.path.exists(left[0]) and os.path.exists(foreign)
+    os.remove(foreign)
+    assert env.run("--verify") == 0
     assert env.read(CENSUS) == b"new" and env.read(SPLIT) == b"dims"
 
 
@@ -308,7 +315,7 @@ def test_apply_brings_every_record_of_every_registry_store_with_its_proof(env):
     assert env.ready()[0] is False
     assert env.run("--apply") == 0 and env.ready()[0] is True
     v = K.read_json(os.path.join(env.out, "apply.json"))
-    assert v["record_counts"] == {"required": 3, "required_equal": 3, "on_r2": 5, "local": 5, "equal": 5}
+    assert v["record_counts"] == {"required": 3, "required_equal": 3, "accepted_absent": 0, "on_r2": 5, "local": 5, "equal": 5}
     for k in (IMTS_DIMS, SOO_DIMS, SOO_TAGS, SOO_HOLD, more + ".dims.json"):
         x = v["records"][k]
         assert (x["r2_size"], x["r2_etag"]) == (x["local_size"], x["local_md5"]) and env.read(k) == env.s3.o[k]["body"]
@@ -320,6 +327,77 @@ def test_apply_brings_every_record_of_every_registry_store_with_its_proof(env):
 def test_a_record_that_is_equal_but_useless_is_not_a_pass(env, key, body):
     env.both(key, body)
     assert env.run("--verify") == 1 and env.ready()[0] is False
+
+
+@pytest.mark.parametrize("key", [SOO_HOLD, "clean_full/bfs/_key_tags.json", "clean_full/bfs/a.parquet.dims.json",
+                                 "clean_full/bfs/_other_owed.json", "clean_grouped/sec_edgar/_x.json"])
+def test_N1_a_file_that_is_only_here_is_seen(env, key, capsys):
+    assert env.run("--verify") == 0
+    env.local(key, b'{"tags": {}}')
+    assert env.run("--verify") == 1 and key in capsys.readouterr().out
+
+
+def test_N1_a_store_that_this_computer_writes_may_have_its_own_files(env, monkeypatch):
+    reg = {**dict.fromkeys(REG), "bfs": {"sources": ["bfs"], "local": True, "paused": False}}
+    monkeypatch.setattr(K, "registry_sources", lambda path=None: reg)
+    env.local("clean_full/bfs/_progress.json", b"{}")
+    assert env.run("--verify") == 0
+    assert "clean_full/bfs/_progress.json" in K.read_json(os.path.join(env.out, "verify.json"))["others"]
+    env.local("clean_full/bfs/_key_form_hold.json", b"{}")                       # a key record: never without a word
+    assert env.run("--verify") == 1
+
+
+def test_the_soo_record_must_be_the_one_after_the_key_fold(env):
+    assert REAL_PINNED == {SOO_DIMS: (158, "9e88e2f3c6a74799e9ca23343993c1e4")}
+    assert env.run("--verify") == 0
+    env.both(SOO_DIMS, b'{"key_dims": ["COUNTRY", "FREQ", "OLD"]}')              # equal on both sides, and usable
+    assert env.run("--verify") == 1
+    ok, why = env.ready()
+    assert ok is False and S.NOT_PINNED in why
+
+
+@pytest.mark.parametrize("fault", [None, "not paused", "no parquet here", "no parquet on R2", "record here",
+                                   "record on R2", "another store"])
+def test_two_paused_stores_may_lack_the_dims_record_on_both_sides(env, monkeypatch, fault):
+    st = "imf_bop_direct" if fault == "another store" else "imf_fdi_direct"
+    pq = f"clean_full/{st}/{st}.parquet"
+    reg = {**dict.fromkeys(REG), st: {"sources": [st], "local": False, "paused": fault != "not paused"}}
+    monkeypatch.setattr(K, "registry_sources", lambda path=None: reg)
+    env.both(pq, b"PAR1")
+    if fault == "no parquet here":
+        os.remove(os.path.join(env.data, *pq.split("/")))
+    elif fault == "no parquet on R2":
+        del env.s3.o[pq]
+    elif fault == "record here":
+        env.local(pq + ".dims.json", GOOD_DIMS)
+    elif fault == "record on R2":
+        env.s3.put(pq + ".dims.json", GOOD_DIMS)
+    ok, why = env.ready()
+    assert ok is (fault is None) and env.run("--verify") == (0 if ok else 1)
+    if ok:
+        assert "1 accepted as absent" in why
+        lose(env, SOO_TAGS, "both")                                              # no exception for the tag file
+        assert env.ready()[0] is False
+
+
+def test_the_registry_says_which_source_is_paused():
+    reg = REAL_REGISTRY()
+    assert all(reg[s]["paused"] is True for s in S.MAY_LACK_DIMS)
+
+
+def test_an_older_footer_is_taken_only_with_the_receipt_of_the_hold(env, tmp_path):
+    env.s3.put(CENSUS, b"{}")
+    env.level("census", start=(dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=20)).isoformat())
+    assert env.run("--apply") == 1 and env.read(CENSUS) is None
+    assert env.run("--apply", "--max-age-h", "24") == 2
+    hold = str(tmp_path / "hold.txt")
+    open(hold, "w").close()
+    assert env.run("--apply", "--max-age-h", "24", "--hold-receipt", hold) == 2  # an empty file proves nothing
+    with open(hold, "w") as f:
+        f.write("held")
+    assert env.run("--apply", "--max-age-h", "19", "--hold-receipt", hold) == 1 and env.read(CENSUS) is None
+    assert env.run("--apply", "--max-age-h", "24", "--hold-receipt", hold) == 0 and env.read(CENSUS) == b"{}"
+    assert K.read_json(os.path.join(env.out, "apply.json"))["hold"]["sha256"] == K.sha256_file(hold)
 
 
 def test_an_edited_record_is_a_difference(env):

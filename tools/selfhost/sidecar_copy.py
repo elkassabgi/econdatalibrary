@@ -65,6 +65,12 @@ _RECORD = re.compile(r"^clean_full/([a-z0-9_]+)/(?:(.+\.parquet)\.dims\.json|_ke
                      r"_key_form_hold\.json)$")
 _IMF_DIRECT = re.compile(r"^imf_[a-z0-9]+_direct$")
 TAGS_REQUIRED = ("imf_gfssoo_direct",)
+# These two stores never had a dims record. It may be absent on BOTH sides only while the registry has the source
+# paused (no fetcher reads it) and the parquet is on both sides. Each other case follows the normal rule.
+MAY_LACK_DIMS = ("imf_fdi_direct", "imf_world_direct")
+# The dims record after the key fold (T0 plan B38). The record before it has 175 bytes and is usable too, so only the
+# bytes show that the fold was done.
+PINNED = {"clean_full/imf_gfssoo_direct/imf_gfssoo_direct.parquet.dims.json": (158, "9e88e2f3c6a74799e9ca23343993c1e4")}
 _UNCTAD = re.compile(r"^clean_full/(unctad_[a-z0-9_]+)/([^/]+)\.parquet$")
 # in place first ... in place last
 _ORDER = (re.compile(r"_owed\.json$|_key_form_hold\.json$"),
@@ -75,6 +81,7 @@ MAX_BYTES = 256 * K.MIB
 EQUAL, DIFFERS, ABSENT_BOTH = "equal", "differs", "absent on both sides"
 R2_ONLY, LOCAL_ONLY, UNJUDGED = "absent locally", "absent on R2, present locally", "unjudged"
 MISSING, DAMAGED = "MISSING on both sides", "equal, but not a usable record"
+ACCEPTED, NOT_PINNED = "absent on both sides, accepted while paused", "equal, but not the record after the key fold"
 
 
 def order(key: str) -> int:
@@ -151,9 +158,20 @@ def compare(data: str, key: str, obj) -> str:
     return {True: EQUAL, False: DIFFERS, None: UNJUDGED}[same]
 
 
+def local_objects(data: str) -> set:
+    """The keys of all local files below the two roots that are not parquets."""
+    out = set()
+    for root in K.ROOTS:
+        for dp, _d, fs in os.walk(os.path.join(data, root)):
+            rel = os.path.relpath(dp, data).replace(os.sep, "/")
+            out.update(f"{rel}/{f}" for f in fs if not f.endswith(".parquet"))
+    return out
+
+
 def survey(s3, data: str, hide: K.Withheld, no_read=()) -> dict:
-    """The fresh listing of both roots, and the compare state of each sidecar. The other objects of a store in
-    `no_read` are not opened (a program writes to it now, and Windows cannot replace a file that somebody reads):
+    """The fresh listing of both roots, and the compare state of each sidecar, from the names on BOTH sides: a key
+    record that is only here is a difference (after T0 a fetcher would obey an old hold). The other objects of a store
+    in `no_read` are not opened (a program writes to it now, and Windows cannot replace a file that somebody reads):
     they stay unjudged."""
     objs = {}
     for root in K.ROOTS:
@@ -163,10 +181,12 @@ def survey(s3, data: str, hide: K.Withheld, no_read=()) -> dict:
         if not any(o["Key"].endswith(".parquet") for o in got):
             raise K.Refused(f"R2 listed no parquet below {root}/ - an empty listing is not a result")
         objs.update({o["Key"]: o for o in got})
-    folders = {d for d in K.registry_sources() if not hide.source(d)} - {"statcan"}
-    names, must = copy_list(objs, folders), required_records(folders)
+    reg = K.registry_sources()
+    folders = {d for d in reg if not hide.source(d)} - {"statcan"}
+    every = {**objs, **dict.fromkeys(local_objects(data) - set(objs))}
+    names, must = copy_list(every, folders), required_records(folders)
     others = []
-    for k in objs:
+    for k in every:
         if k.endswith((".parquet", "/")) or k in names or k in LANE_KEYS:
             continue
         parts = k.split("/")
@@ -174,31 +194,42 @@ def survey(s3, data: str, hide: K.Withheld, no_read=()) -> dict:
             continue
         others.append(k)
     res = {"utc": K.utcnow(), "r2": objs, "lane": {k: compare(data, k, objs.get(k)) for k in LANE_KEYS},
-           "copy": {k: compare(data, k, objs.get(k)) for k in names}, "others": {}}
+           "copy": {k: compare(data, k, objs.get(k)) for k in names}, "others": {},
+           "own": sorted(d for d, r in reg.items() if r and r.get("local") and d in folders)}
     for k in sorted(others):
         try:
-            res["others"][k] = UNJUDGED if k.split("/")[1] in no_read else compare(data, k, objs[k])
+            res["others"][k] = UNJUDGED if k in objs and k.split("/")[1] in no_read else compare(data, k, objs.get(k))
         except K.Refused:                                 # an object directly below a root, or a strange name
             res["others"][k] = UNJUDGED
-    res["records"], res["record_counts"] = prove_records(data, res["copy"], objs, must)
+    res["records"], res["record_counts"] = prove_records(data, res["copy"], objs, must, paused(reg))
     return res
 
 
-def prove_records(data: str, states: dict, objs: dict, must: list) -> tuple[dict, dict]:
+def paused(reg: dict) -> set:
+    return {d for d, r in reg.items() if r and r.get("paused")}
+
+
+def prove_records(data: str, states: dict, objs: dict, must: list, on_hold=()) -> tuple[dict, dict]:
     """Size and hash of each key record on both sides, and the counts. Sharpens the state in `states`: a required
-    record that both sides lack is MISSING, an equal record that no fetcher could read is DAMAGED."""
+    record that both sides lack is MISSING, an equal record that no fetcher could read is DAMAGED. `on_hold`: the
+    stores whose source is paused."""
     rec = {}
     for k in [k for k in states if _RECORD.match(k)]:
         p, o = local_path(data, k), objs.get(k)
         if states[k] == ABSENT_BOTH and k in must:
-            states[k] = MISSING
+            st, pq = k.split("/")[1], k[:-len(".dims.json")]
+            states[k] = ACCEPTED if (st in MAY_LACK_DIMS and st in on_hold and k.endswith(".parquet.dims.json")
+                                     and pq in objs and os.path.isfile(os.path.join(data, *pq.split("/")))) else MISSING
         elif states[k] == EQUAL and not usable(p):
             states[k] = DAMAGED
+        elif states[k] == EQUAL and k in PINNED and (os.path.getsize(p), _md5(p)) != PINNED[k]:
+            states[k] = NOT_PINNED
         here = os.path.isfile(p)
         rec[k] = {"state": states[k], "required": k in must, "r2_size": o["Size"] if o else None,
                   "r2_etag": K.norm_etag(o.get("ETag")) if o else None,
                   "local_size": os.path.getsize(p) if here else None, "local_md5": _md5(p) if here else None}
     n = {"required": len(must), "required_equal": sum(states[k] == EQUAL for k in must),
+         "accepted_absent": sum(states[k] == ACCEPTED for k in must),
          "on_r2": sum(r["r2_size"] is not None for r in rec.values()),
          "local": sum(r["local_size"] is not None for r in rec.values()),
          "equal": sum(r["state"] == EQUAL for r in rec.values())}
@@ -208,18 +239,20 @@ def prove_records(data: str, states: dict, objs: dict, must: list) -> tuple[dict
 def ready_check(data: str, s3, gate=None, reg=None) -> tuple[bool, str]:
     """For t0_ready.py: each REQUIRED key record is on this machine, usable, and R2's own bytes. Only lists R2."""
     hide = K.Withheld(gate)
-    folders = {d for d in (reg or K.registry_sources()) if not hide.source(d)}
+    reg = reg or K.registry_sources()
+    folders = {d for d in reg if not hide.source(d)}
     must, objs = required_records(folders), {}
     if not must:
         return False, "the registry names no imf_*_direct store - nothing was checked"
     for d in sorted({k.split("/")[1] for k in must}):
         objs.update({o["Key"]: o for o in K.list_prefix(s3, f"clean_full/{d}/")[0]})
     states = {k: compare(data, k, objs.get(k)) for k in must}
-    _rec, n = prove_records(data, states, objs, must)
-    bad = [f"{k}: {v}" for k, v in states.items() if v != EQUAL]
+    _rec, n = prove_records(data, states, objs, must, paused(reg))
+    bad = [f"{k}: {v}" for k, v in states.items() if v not in (EQUAL, ACCEPTED)]
     if bad:
         return False, f"{len(bad)} of {len(must)} key records are not proven: {'; '.join(bad[:5])}"
-    return True, f"{n['equal']} key records, md5 equal to R2's ({n['on_r2']} on R2, {n['local']} local)"
+    return True, (f"{n['equal']} key records, md5 equal to R2's ({n['on_r2']} on R2, {n['local']} local); "
+                  f"{n['accepted_absent']} accepted as absent on both sides (paused source)")
 
 
 def lane_ok(sv: dict) -> bool:
@@ -227,8 +260,10 @@ def lane_ok(sv: dict) -> bool:
 
 
 def problems(sv: dict, reviewed: dict) -> list:
-    bad = [(k, v) for k, v in sv["copy"].items() if v not in (EQUAL, ABSENT_BOTH)]
-    return bad + [(k, v) for k, v in sv["others"].items() if v != EQUAL and k not in reviewed]
+    """A file that is only here needs no reason in a store with run_location local: this computer writes it."""
+    bad = [(k, v) for k, v in sv["copy"].items() if v not in (EQUAL, ABSENT_BOTH, ACCEPTED)]
+    return bad + [(k, v) for k, v in sv["others"].items() if v != EQUAL and k not in reviewed
+                  and not (v == LOCAL_ONLY and k.split("/")[1] in sv["own"])]
 
 
 def holds(data: str) -> list:
@@ -239,7 +274,7 @@ def holds(data: str) -> list:
                   if os.path.lexists(os.path.join(logs, n))]
 
 
-def store_level(footer: str | None, src: str, allow_ahead) -> str | None:
+def store_level(footer: str | None, src: str, allow_ahead, max_age_h=MAX_AGE_H) -> str | None:
     """None when the footer JSON shows the source's parquets level, else why not."""
     p = os.path.join(footer or "", src + ".json")
     if not footer or not os.path.exists(p):
@@ -255,8 +290,8 @@ def store_level(footer: str | None, src: str, allow_ahead) -> str | None:
             return "the footer JSON is for another source"
     except Exception as e:                                                # noqa: BLE001
         return f"the footer JSON or its receipt cannot be read ({type(e).__name__})"
-    if not 0 <= age <= MAX_AGE_H:
-        return f"the footer JSON is {age:.1f} h old (limit {MAX_AGE_H:.0f} h)"
+    if not 0 <= age <= max_age_h:
+        return f"the footer JSON is {age:.1f} h old (limit {max_age_h:g} h)"
     if bad:
         return f"the store is not level: {', '.join(bad)} not empty"
     if ahead and src not in allow_ahead:
@@ -368,6 +403,12 @@ def run(a, client=None, gate=None) -> int:
                                "after T0")
     out = K.out_dir(a.out)
     data = os.path.abspath(a.data)
+    hold = None
+    if a.max_age_h != MAX_AGE_H:                          # the age guards a time with writers; a proven hold has none
+        if not 0 < a.max_age_h <= 24 * 7 or not a.hold_receipt or not os.path.isfile(a.hold_receipt) or not (
+                os.path.getsize(a.hold_receipt)):
+            raise K.Refused("--max-age-h needs --hold-receipt, the file that proves the hold of the writers")
+        hold = {"path": a.hold_receipt, "sha256": K.sha256_file(a.hold_receipt), "max_age_h": a.max_age_h}
     if a.apply:
         h = holds(data)
         if h:
@@ -400,7 +441,7 @@ def run(a, client=None, gate=None) -> int:
                 continue
             src = key.split("/")[1]
             if src not in level:
-                level[src] = store_level(a.footer, src, a.allow_ahead)
+                level[src] = store_level(a.footer, src, a.allow_ahead, a.max_age_h)
             why = level[src]
             if why is None:
                 if holds(data):
@@ -420,7 +461,7 @@ def run(a, client=None, gate=None) -> int:
     mode = "apply" if a.apply else "verify" if a.verify else "plan"
     res = {"utc": K.utcnow(), "mode": mode, "listing_utc": sv["utc"], "lane": sv["lane"], "copy": sv["copy"],
            "others": sv["others"], "records": sv["records"], "record_counts": sv["record_counts"],
-           "not_copied": failed, "names_withheld": hide.hit,
+           "not_copied": failed, "names_withheld": hide.hit, "hold": hold,
            "differences": [list(b) for b in bad], "requests": dict(s3.counts)}
     path = os.path.join(out, f"{mode}.json")
     K.write_json(path, res)
@@ -440,6 +481,9 @@ def main(argv=None) -> int:
     m.add_argument("--apply", action="store_true")
     m.add_argument("--verify", action="store_true")
     ap.add_argument("--footer", help="the folder of B27's fresh footer JSONs and receipts")
+    ap.add_argument("--max-age-h", type=float, default=MAX_AGE_H,
+                    help="accept older footer JSONs, only with --hold-receipt: in a proven hold age is no danger")
+    ap.add_argument("--hold-receipt", help="the receipt that proves the hold; its sha256 goes into our receipt")
     ap.add_argument("--allow-ahead", action="append", default=[])
     ap.add_argument("--take-r2", action="append", default=[])
     ap.add_argument("--no-read", action="append", default=[], metavar="STORE",
