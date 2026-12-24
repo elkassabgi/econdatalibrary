@@ -282,10 +282,10 @@ sources:
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
     attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
   fsi_fundforpeace:
-    name: "Fund for Peace — Fragile States Index (fsi_fundforpeace)"
+    name: "Fragile States Index (FSI), The Fund for Peace"
     license: cc-by-nc-sa-4.0
     terms_url: "https://fragilestatesindex.org/contact-us/request-to-republish-material/"
-    attribution: "Source: Fund for Peace — Fragile States Index (fsi_fundforpeace)"
+    attribution: "The Fund for Peace"
   gcb:
     name: "Global Carbon Budget, Global Carbon Project (lead: University of Exeter / P. Friedlingstein et al.)"
     license: cc-by-4.0
@@ -810,7 +810,7 @@ sources:
     terms_url: "https://pages.stern.nyu.edu/~adamodar/New_Home_Page/datahistory.html#rules"
     attribution: "Source: Aswath Damodaran, Damodaran Online (NYU Stern) - hosted with written permission"
   ei_statreview:
-    name: "Energy Institute Statistical Review"
+    name: "Energy Institute — Statistical Review of World Energy"
     license: audit-restricted
     attribution: "Source: Our World in Data, energy dataset, version of 27 April 2026 (https://ourworldindata.org/energy), built from data of: Energy Institute (2025), Statistical Review of World Energy 2025, Energy Institute, London. Available online at: https://www.energyinst.org/statistical-review/home; Ember, Yearly Electricity Data (2026); U.S. Energy Information Administration, International Energy Data (2025); Etemad and Luciani, and U.S. Energy Information Administration, via The Shift Data Portal, Energy production from fossil fuels (2019), theshiftdataportal.org (CC BY-SA 3.0); Bolt and van Zanden, Maddison Project Database 2023; and population estimates of Our World in Data, based on Gapminder and the United Nations World Population Prospects 2024. Not every series uses every source. The Energy Institute data are for non-commercial use only. Ember, Maddison Project and Our World in Data: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)."
   idb:
