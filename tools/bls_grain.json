@@ -4,8 +4,9 @@
   "decided=false: not public yet. Set it to true after tools/bls_count.py has shown the size. true alone publishes nothing: a dry run and a title check come next (tools/bls_publish.py catalogue). table needs prefix: 0 = one file, n = one file for each first n characters of the id.",
   "Name EVERY survey of the store here before T0, from the list that tools/bls_count.py writes. After T0 a survey that is not named is an alarm on every pass (exit 3); a named one with decided=false is not.",
   "single (table surveys only): the series whose id starts with one of these heads are single series too; the tables stay complete. It needs note, which users read in the titles of the tables.",
-  "name_from (table surveys only): the code column of <survey>.series whose text names each table, for example the state. No text, no row.",
-  "Grain and prefix come from the count of 2026-12-24, with two changes: is has prefix 8 (38 tables instead of 24455 small ones), cx is single series (179043). la has 33985 series, so it is single series.",
+  "name_from (table surveys only): the code column of <survey>.series whose text names each table, for example the state. No text, no row. name_also: a second column, for the tables of a place that has more than one (oe: the industries of the national tables).",
+  "Grain and prefix come from the count of 2026-12-24, with two changes: is has prefix 9 (128 tables instead of 24455 small ones), cx is single series (179043). la has 33985 series, so it is single series.",
+  "pd is table: 17149 of its 17439 ids contain \"#\" (PDU1011#), which cannot be in a public id. oe 15 and wm 10: one year of the largest table is 42910 and 7689 rows, so a table fits one Excel sheet for more than ten years. la: its averages are split by the first 7 characters (435 files, at most 70696 rows).",
   "Never change grain or prefix after a survey is public: ids would disappear.",
   "The 68 two-letter folders of https://download.bls.gov/pub/time.series/ on 2026-12-23, more than the store holds. Names: overview.txt there, https://www.bls.gov/help/hlpforma.htm, or <survey>.txt in the folder. kx and xx: BLS gives no name in the first two. grain null: tools/bls_count.py proposes it."
  ],
@@ -48,7 +49,8 @@
   "la": {
    "decided": false,
    "grain": "series",
-   "name": "Local Area Unemployment Statistics"
+   "name": "Local Area Unemployment Statistics",
+   "other_prefix": 7
   },
   "ch": {
    "decided": false,
@@ -222,7 +224,7 @@
    "decided": false,
    "grain": "table",
    "name": "Occupational Injuries and Illnesses - industry data (2014 forward)",
-   "prefix": 8
+   "prefix": 9
   },
   "jl": {
    "decided": false,
@@ -298,8 +300,9 @@
    "decided": false,
    "grain": "table",
    "name": "Occupation Employment Statistics",
-   "prefix": 12,
-   "name_from": "area_code"
+   "prefix": 15,
+   "name_from": "area_code",
+   "name_also": "industry_code"
   },
   "or": {
    "decided": false,
@@ -314,8 +317,9 @@
   },
   "pd": {
    "decided": false,
-   "grain": "series",
-   "name": "Producer Price Index Revision-Discontinued Series (SIC)"
+   "grain": "table",
+   "name": "Producer Price Index Revision-Discontinued Series (SIC)",
+   "prefix": 5
   },
   "sa": {
    "decided": false,
@@ -357,7 +361,8 @@
    "decided": false,
    "grain": "table",
    "name": "Modeled Wage Estimates",
-   "prefix": 4
+   "prefix": 10,
+   "name_from": "area_code"
   },
   "ws": {
    "decided": false,

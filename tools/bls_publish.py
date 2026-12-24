@@ -41,6 +41,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -61,6 +62,7 @@ BASE = "https://download.bls.gov/pub/time.series"
 # when tools/bls_count.py has given the size of every survey.
 NEW_MAX, NEW_SHARE = 100, 0.02
 SHEET_ROWS = 1_048_000               # an Excel sheet with room for the citation lines: no NEW unit may be larger
+PUBLIC_ID = re.compile("[A-Za-z0-9_.:-]+")        # a link loses what follows a "#"; the same characters as withheld.ts
 SAMPLE = 20                          # titles that a person reads before a survey becomes public
 
 GEO_COLS = ("area_code", "state_code", "region_code", "country_code", "msa_code", "fips_code", "division_code",
@@ -87,8 +89,8 @@ def store_files(store_dir: str) -> dict:
 def load_grain(path: str = GRAIN) -> dict:
     """{survey: {"grain": "series"|"table", "prefix": int, "name": str}}: only the DECIDED surveys. A table survey can
     also have "single": the series whose id starts with one of these heads are single series too. "name_from" is the code
-    column (area_code) whose BLS text names each table; a table without that text stops the survey. "other_prefix" splits
-    the averages of a series survey by the first n characters of the id, where one file would be too large."""
+    column (area_code) whose BLS text names each table; a table without that text stops the survey. "name_also" is a
+    second column, for the tables of a place that has more than one. "other_prefix" splits the averages of a series survey by the first n characters of the id, where one file would be too large."""
     with open(path, encoding="utf-8") as fh:
         g = json.load(fh)["surveys"]
     out = {}
@@ -106,6 +108,8 @@ def load_grain(path: str = GRAIN) -> dict:
                              "reader")
         if e.get("other_prefix") and e["grain"] != "series":
             raise ValueError(f"{path}: {sv}: \"other_prefix\" splits the averages of a survey with grain series")
+        if e.get("name_also") and not e.get("name_from"):
+            raise ValueError(f"{path}: {sv}: \"name_also\" needs \"name_from\"")
         if e.get("name_from") and (e["grain"] != "table" or not e["prefix"]):
             raise ValueError(f"{path}: {sv}: \"name_from\" needs grain table and a prefix")
         out[sv] = e
@@ -194,21 +198,39 @@ def load_series(folder: str, survey: str) -> tuple:
     return {r[i]: dict(zip(h, r)) for r in rows if len(r) > i and r[i]}, load_codes(folder, survey, h)
 
 
-def table_names(folder: str, survey: str, prefix: int, col: str) -> dict:
-    """{head: BLS's text of `col`} for the tables of a survey, where every series of the table has the same code. Reads
+def table_names(folder: str, survey: str, prefix: int, col: str, also: "str | None" = None) -> dict:
+    """{head: (BLS's text of `col`, words of `also` or None)} for the tables of a survey, where every series of the table has
+    the same code in `col`. A place with more than one table needs the second column: its tables get the names of all their
+    codes in `also`, three at most and the number of the others; a table with an unnamed code gets no name at all. Reads
     <survey>.series line by line: that file has millions of lines."""
     code: dict = {}
+    second: dict = collections.defaultdict(set)
     with open(os.path.join(folder, f"{survey}.series"), encoding="utf-8", errors="replace", newline="") as fh:
         header = [h.strip().lower() for h in fh.readline().split("\t")]
         i, c = header.index("series_id"), header.index(col)
+        c2 = header.index(also) if also else c
         for ln in fh:
             cells = ln.split("\t")
-            if len(cells) > max(i, c) and cells[i].strip():
+            if len(cells) > max(i, c, c2) and cells[i].strip():
                 head, v = cells[i].strip()[:prefix], cells[c].strip()
                 if code.setdefault(head, v) != v:
                     code[head] = None                                # two places in one table: no single name
-    texts = load_codes(folder, survey, header).get(col, {})
-    return {h: texts[v] for h, v in code.items() if v is not None and texts.get(v)}
+                second[head].add(cells[c2].strip())
+    codes = load_codes(folder, survey, header)
+    texts, more = codes.get(col, {}), codes.get(also, {})
+    tables = collections.Counter(code.values())
+    out = {}
+    for h, v in code.items():
+        if v is None or not texts.get(v):
+            continue
+        words = None
+        if also and tables[v] > 1:
+            if not all(more.get(x) for x in second[h]):
+                continue
+            named = list(dict.fromkeys(more[x] for x in sorted(second[h])))
+            words = "; ".join(named[:3]) + (f"; and {len(named) - 3} more" if len(named) > 3 else "")
+        out[h] = (texts[v], words)
+    return out
 
 
 def download_meta(survey: str, folder: str, pause: float = 1.0) -> None:
@@ -249,7 +271,7 @@ def cmd_meta(a) -> int:
         if (has_singles(e) or e.get("name_from")) and (not a.only or sv in a.only):
             download_meta(sv, a.meta)
             n = f"{len(load_series(a.meta, sv)[0]):,} series" if has_singles(e) else \
-                f"{len(table_names(a.meta, sv, e['prefix'], e['name_from'])):,} tables"
+                f"{len(table_names(a.meta, sv, e['prefix'], e['name_from'], e.get('name_also'))):,} tables"
             print(f"{sv}: {n} described by BLS", flush=True)
     return 0
 
@@ -384,7 +406,12 @@ def read_survey(con, sv, path, e) -> tuple:
     """(fingerprint, facts, twice) of one survey; its rows stay in the temp table r for make_csvs."""
     before = fingerprint(path)
     load_rows(con, sv, path, e)
-    return (before, *unit_facts(con))
+    facts, twice = unit_facts(con)
+    odd = sorted(u for u in facts if not PUBLIC_ID.fullmatch(u))
+    if odd:
+        raise RuntimeError(f"{sv}: {len(odd):,} id(s) cannot be public ids, for example {odd[0]!r}: publish this survey as "
+                           "tables")
+    return before, facts, twice
 
 
 def make_csvs(con, sv, path, read: tuple, a, store=None, only: "set | None" = None, end: float = float("inf")) -> None:
@@ -461,16 +488,16 @@ def rule_of(e: dict) -> list:
 def rows_for(sv: str, e: dict, facts: dict, meta_dir: str) -> tuple:
     """[series row tuples], the units without words from BLS."""
     recs, codes = load_series(meta_dir, sv) if has_singles(e) else ({}, {})
-    names = table_names(meta_dir, sv, e["prefix"], e["name_from"]) if e.get("name_from") else {}
+    names = table_names(meta_dir, sv, e["prefix"], e["name_from"], e.get("name_also")) if e.get("name_from") else {}
     out, untitled = [], []
     for u, (n, start, end, freq) in sorted(facts.items()):
         if u.startswith(ids.TABLE):
             _sv, head, other = ids.parse_table(u)
-            place = names.get(head)
+            place, words = names.get(head) or (None, None)
             if e.get("name_from") and head and not place:
-                raise RuntimeError(f"{sv}: BLS gives no {e['name_from']} text for the table {u} - no row without a "
+                raise RuntimeError(f"{sv}: BLS gives no {e['name_from']} or {e.get('name_also')} text for the table {u} - no row without a "
                                    "name")
-            title = f"{e['name']}: {clean_title(place)}, all series that start with {head}" if place else \
+            title = f"{e['name']}: {clean_title(place + (', ' + words if words else ''))}, all series that start with {head}" if place else \
                 e["name"] + (": annual averages and other secondary periods" if other else ": all series") + \
                 (f"{',' if other else ''} {'series ' if other else ''}that start with {head}" if head else "")
             title += f" ({e['note']})" if e.get("note") else ""

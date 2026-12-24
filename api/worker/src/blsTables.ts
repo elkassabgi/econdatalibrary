@@ -4,7 +4,7 @@
 // Large BLS surveys are published as tables (tools/bls_grain.json): bls:table:<survey> holds a whole survey,
 // bls:table:<survey>:<head> the series whose id starts with <head>. The length of <head> is fixed per survey, but the
 // worker does not know it and does not need to: the survey is the first two characters of the id, and each possible
-// head is ONE primary-key candidate. That is at most 1 + 14 seeks in one statement, never a scan.
+// head is ONE primary-key candidate. That is at most 1 + 15 seeks in one statement, never a scan.
 //
 // The rule names the table; it does not prove that BLS publishes the id. Every text here says so.
 // ---------------------------------------------------------------------------
@@ -14,11 +14,11 @@ import { searchBareCodeSql } from "./sql.ts";
 import { dbFor, json, notFound, supportedSources } from "./util.ts";
 
 /** The longest head in tools/bls_grain.json (tests/test_bls_publish.py holds it to this). */
-export const BLS_HEAD_MAX = 14;
+export const BLS_HEAD_MAX = 15;
 
 /** What a BLS series id looks like: two letters for the survey, then letters, digits, `_` or `-`, with a digit,
- *  10 characters or more (the ids of the table surveys are longer; `or2025` is a word, not an id). */
-const BLS_ID = /^[A-Z]{2}(?=.*[0-9])[A-Z0-9_-]{8,48}$/;
+ *  10 characters or more (the ids of the table surveys are longer; `or2025` is a word, not an id). The ids of pd are shorter and hold a `#` (PDU1011#): PDU, a digit, 8 or more. */
+const BLS_ID = /^(?:[A-Z]{2}(?=.*[0-9])[A-Z0-9_-]{8,48}|PDU[0-9][A-Z0-9_#]{4,46})$/;
 
 /** `OEUS010000000000000000001` (with or without `bls:`) -> itself, upper case; anything else -> null. */
 export function blsSeriesId(q: string): string | null {

@@ -4,12 +4,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { BLS_HEAD_MAX, blsSeriesId, blsTableIds } from "../src/blsTables.ts";
 import { handleCatalog } from "../src/catalog.ts";
+import { originRequest } from "../src/edge.ts";
 import { handleMetadata } from "../src/metadata.ts";
 import { handleSeriesCsv } from "../src/series.ts";
 
 const OE = "OEUS010000000000000000001", TABLE = "bls:table:oe:OEUS01000000";
 const OR = "ORUM100000000000012";
-const HELD = ["bls:CUUR0000SA0", TABLE, "bls:table:or"];
+const PD = "bls:table:pd:PDU10";
+const HELD = ["bls:CUUR0000SA0", TABLE, "bls:table:or", PD];
 type Call = { sql: string; binds: unknown[] };
 
 /** A catalogue that holds HELD: it answers key lookups only, and no text search finds anything. */
@@ -47,6 +49,9 @@ test("what a BLS id looks like, and the tables that could hold it", () => {
   for (const q of ["unemployment", "covid-2019", "or2025", "OEUS01 000000", "bls:table:oe", "12345678901", ""]) {
     assert.equal(blsSeriesId(q), q === "covid-2019" ? "COVID-2019" : null, q);
   }
+  for (const q of ["PDU1011#", "pdu1011#1", "bls:PDU2011#101"]) assert.equal(blsSeriesId(q), q.replace(/^bls:/, "").toUpperCase());
+  for (const q of ["PDU#1011", "PDU1011", "CUUR0000SA0#", "pdu-files", "PDUCTION2", "PDU1011#'x"]) assert.equal(blsSeriesId(q), null, q);
+  assert.ok(blsTableIds("PDU1011#").includes("bls:table:pd:PDU10"));
   const ids = blsTableIds(OE);
   assert.equal(ids.length, 1 + BLS_HEAD_MAX);
   assert.deepEqual([ids[0], ids[1], ids[12], ids[14]],
@@ -68,6 +73,20 @@ for (const qs of [`q=${OE}`, `q=${OE.toLowerCase()}`, `q=bls:${OE}`, `q=${OE}&so
     assert.ok(w.calls.every((c) => !/LIKE \?/.test(c.sql)), "no LIKE: it would read every row of the source");
   });
 }
+
+test("an id with a # is found as %23, in the search and in the 404 of an address", async () => {
+  for (const qs of ["q=PDU1011%23", "q=bls:pdu1011%231&source=bls"]) {
+    const r = await world().ask(qs);
+    assert.deepEqual([r.total, r.inside_table.tables], [1, [PD]], qs);
+  }
+  const req = originRequest(new Request("https://x/v1/series/bls%3APDU1011%231.csv"),
+                            { ORIGIN_URL: "https://o.example", ORIGIN_SECRET: "s" } as never)!;
+  const path = new URL(req.url).pathname;                              // the edge hands the address on unchanged
+  assert.equal(path, "/v1/series/bls%3APDU1011%231.csv");
+  const id = decodeURIComponent(path.slice("/v1/series/".length, -".csv".length));
+  const b = JSON.parse(await (await handleSeriesCsv(id, new URL(req.url), world().env, undefined, undefined, [])).text());
+  assert.deepEqual([b.error, b.series_id, b.inside_table.tables], ["not_found", "bls:PDU1011#1", [PD]]);
+});
 
 test("a series with its own row is found as before, without the note", async () => {
   for (const qs of ["q=CUUR0000SA0", "q=CUUR0000SA0&source=bls"]) {

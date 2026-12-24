@@ -686,6 +686,35 @@ def test_a_table_is_named_after_its_state(w):
                                       "National")}
 
 
+def test_the_tables_of_one_place_are_named_after_their_industries(w):
+    e = {**OE_GRAIN, "prefix": 15, "name_also": "industry_code"}
+    head = "series_id\tseasonal\tstate_code\tarea_code\tindustry_code\tseries_title"
+    made = [("OEUS0100000", "0100000", "000000"), ("OEUN0000000", "0000000", "000000"), ("OEUN0000000", "0000000", "000001"),
+            *(("OEUN0000000", "0000000", f"62111{n}") for n in range(5)), ("OEUN0000000", "0000000", "221100")]
+    ids_ = [f"{a}{i}00000001" for a, _p, i in made]
+    write_store(w.store, "oe", [(s, "2025-12-31", 2.0, "A01") for s in ids_])
+    w.decide({"oe": e})
+    oe_meta(w)
+    (w.meta / "oe.series").write_text("\r\n".join([head, *(f"{s}\tU\t00\t{p}\t{i}\tx" for s, (_a, p, i) in zip(ids_, made))])
+                                      + "\r\n", encoding="utf-8", newline="")
+    named = ["000000\tAll", "000001\tPrivate", *(f"62111{n}\tOffice {n}" for n in range(5))]
+
+    def industries(*rows):
+        (w.meta / "oe.industry").write_text("\r\n".join(["industry_code\tindustry_name", *rows]) + "\r\n", encoding="utf-8",
+                                            newline="")
+    industries(*named)
+    assert w.run("derive") == 3
+    with pytest.raises(RuntimeError, match="industry_code text for the table table:oe:OEUN00000002211"):
+        w.run("catalogue", apply=False)
+    industries(*named, "221100\tPower")
+    assert w.run("catalogue") == 3
+    got = {r["series_id"][13:]: (r["title"].split(": ")[1].split(", all series")[0], r["geography"]) for r in w.rows()
+           if ":oe" in r["series_id"]}
+    assert got == {"OEUS01000000000": ("Alabama", "Alabama"), "OEUN00000000000": ("National, All; Private", "National"),
+                   "OEUN00000002211": ("National, Power", "National"),
+                   "OEUN00000006211": ("National, Office 0; Office 1; Office 2; and 2 more", "National")}
+
+
 def test_a_table_without_the_name_of_its_place_gets_no_row(w):
     write_store(w.store, "oe", OE)
     w.decide({"oe": OE_GRAIN})
@@ -696,7 +725,7 @@ def test_a_table_without_the_name_of_its_place_gets_no_row(w):
     assert not [r for r in w.rows() if ":oe" in r["series_id"]]
 
 
-@pytest.mark.parametrize("change", [{"grain": "series"}, {"prefix": 0}])
+@pytest.mark.parametrize("change", [{"grain": "series"}, {"prefix": 0}, {"name_from": None, "name_also": "industry_code"}])
 def test_a_wrong_name_from_entry_is_refused(w, change):
     w.decide({"oe": {**OE_GRAIN, **change}})
     with pytest.raises(ValueError, match="name_from"):
@@ -741,6 +770,20 @@ def test_a_new_table_larger_than_an_excel_sheet_is_refused_and_an_old_one_is_nam
     capsys.readouterr()
     assert w.run("catalogue", apply=False) == 0
     assert "do not fit in one Excel sheet" in capsys.readouterr().out
+
+
+def test_a_series_with_a_hash_in_its_id_is_public_only_inside_a_table(w):
+    write_store(w.store, "pd", [("PDU1011#", "2003-01-01", 1.0, "M01"), ("PDU1011#1", "2003-01-01", 2.0, "M01"),
+                                ("PDU2011#", "2003-01-01", 3.0, "M01")])
+    named = json.loads(w.grain.read_text(encoding="utf-8"))["surveys"]
+    w.decide({**named, "pd": {"decided": True, "grain": "series", "name": "Producer prices"}})
+    with pytest.raises(RuntimeError, match="3 id.s. cannot be public ids, for example 'PDU1011#'"):
+        w.run("derive")
+    assert not [f for f in os.listdir(w.tmp / "csv" / "series") if "PDU" in f]
+    w.decide({**named, "pd": {"decided": True, "grain": "table", "prefix": 5, "name": "Producer prices"}})
+    w.publish()
+    assert [r["series_id"] for r in w.rows() if ":pd" in r["series_id"]] == ["bls:table:pd:PDU10", "bls:table:pd:PDU20"]
+    assert w.csv("table:pd:PDU10") == derive_csv._series_csv_bytes("bls:table:pd:PDU10") and b"PDU1011#1," in w.csv("table:pd:PDU10")
 
 
 def test_no_public_id_of_a_table_is_refused_by_the_withheld_list():
@@ -847,6 +890,9 @@ def test_the_grain_that_was_decided_on_2026_12_24():
     with open(bp.GRAIN, encoding="utf-8") as fh:
         g = json.load(fh)["surveys"]
     assert (g["is"]["grain"], g["is"]["prefix"], g["cx"]["grain"], g["oe"]["prefix"], g["oe"]["name_from"]) == \
-        ("table", 8, "series", 12, "area_code")
+        ("table", 9, "series", 15, "area_code")
+    assert g["oe"]["name_also"] == "industry_code"
+    assert (g["wm"]["prefix"], g["wm"]["name_from"], g["la"]["other_prefix"]) == (10, "area_code", 7)
+    assert (g["pd"]["grain"], g["pd"]["prefix"]) == ("table", 5), "BLS writes a # in its ids: none may be a public id"
     assert sorted(k for k, e in g.items() if e["grain"] is None) == ["cs", "kx", "nc", "oa", "xx"], "not in the store"
-    assert max(e.get("prefix") or 0 for e in g.values()) <= 14, "BLS_HEAD_MAX of api/worker/src/blsTables.ts"
+    assert max(e.get("prefix") or 0 for e in g.values()) <= 15, "BLS_HEAD_MAX of api/worker/src/blsTables.ts"
