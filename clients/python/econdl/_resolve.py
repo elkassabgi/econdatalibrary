@@ -1950,13 +1950,15 @@ def one_row_per_date(dates, values, what: str) -> list[int]:
     return list(first.values())
 
 
-def read_native(res: Resolution) -> pa.Table:
+def read_native(res: Resolution, table: "pa.Table | None" = None) -> pa.Table:
     """Native projected rows for one series, as a pyarrow Table.
 
     Applies dedup (cross-file byte-identical dups) and stamp_id (filename-identity
     sources) so the table is correct and self-describing BEFORE the bundle copies it.
+    table: the rows that res.predicate gives, when the caller has them already (updater/open_table.py).
     """
-    table = ds.dataset(res.parquet_path).to_table(filter=res.predicate)
+    if table is None:
+        table = ds.dataset(res.parquet_path).to_table(filter=res.predicate)
     if res.dedup_on:
         df = table.to_pandas().drop_duplicates(subset=list(res.dedup_on))
         table = pa.Table.from_pandas(df, preserve_index=False)

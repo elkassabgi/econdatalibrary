@@ -38,6 +38,8 @@ import urllib.parse
 from core.derive_csv import _series_csv_bytes
 from econdl._resolve import _EMPTY_VALUES_NOT_IN_CSV, NoNumbers
 
+from . import open_table
+
 PREFIX = "series"
 PUT_TRIES = 7
 
@@ -472,12 +474,14 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
                 else (sid, "fail", "PUT exhausted", n))
 
     merge_sources = _merge_served_sources()
+    opened = open_table.OpenTables()
 
     def _one(sid):
         if flow_grain:
             return _one_flow(sid)
         try:
-            body = _series_csv_bytes(sid)
+            body = (_series_csv_bytes(sid, opened.rows) if str(sid).split(":", 1)[0] in open_table.SOURCES
+                    else _series_csv_bytes(sid))
         except fence:
             raise
         except NoNumbers as e:

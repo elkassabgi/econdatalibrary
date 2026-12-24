@@ -833,7 +833,7 @@ def test_a_series_with_marks_only_gets_no_csv_and_is_no_failure(monkeypatch, mar
     from updater import config, derive
     monkeypatch.setattr(config, "NO_VALUES_MARKS", marks_on)
 
-    def body(sid):
+    def body(sid, rows_of=None):
         if sid == "bea:X:1":
             raise _no_numbers(sid, "withheld")
         if sid == "bea:X:3":

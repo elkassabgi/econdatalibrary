@@ -1306,7 +1306,7 @@ class UnitBook:
         g = int(math.floor(n * cs.ids_per_flow + 1e-9))
         u1, d1 = derive(g, e + fetch)
         q = self.csv_queue.get(sid, 0)
-        u2, d2 = derive(min(q, self._orch._CSV_RETRY_CAP), e + fetch + u1)   # the in-loop drain: OLD ids only
+        u2, d2 = derive(min(q, self._orch.retry_cap(sid)), e + fetch + u1)   # the in-loop drain: OLD ids only
         self.csv_queue[sid] = q - d2 + (g - d1)                               # then this turn's deferrals queue
         row.update(ids=g, fresh_min=u1, fresh_done=d1, deferred=g - d1, drain_min=u2, drained=d2,
                    queue_after=self.csv_queue[sid], turn_end=turn_end)
@@ -1555,7 +1555,7 @@ class UnitBook:
                     again = []
                     break
                 n = self.retry_queue[s][0]
-                cap_left = orch._CSV_RETRY_CAP - taken.get(s, 0)
+                cap_left = orch.retry_cap(s) - taken.get(s, 0)
                 mine = orch.leftover_source_min(left, per_source)
                 use = mine if drain_rate is None else min(mine, min(n, cap_left) / drain_rate)
                 gone = 0
@@ -1569,7 +1569,7 @@ class UnitBook:
                 e += use
                 drained.append((s, use))
                 # production's rule for another round: ids attempted and still queued, and cleared some or ran out
-                if n - gone > 0 and (gone > 0 or use >= mine - 1.0 / 60.0) and taken.get(s, 0) < orch._CSV_RETRY_CAP:
+                if n - gone > 0 and (gone > 0 or use >= mine - 1.0 / 60.0) and taken.get(s, 0) < orch.retry_cap(s):
                     again.append(s)
             if not again or rnd >= orch._DRAIN_MAX_ROUNDS or end - e < orch._DRAIN_FLOOR_MIN:
                 break
