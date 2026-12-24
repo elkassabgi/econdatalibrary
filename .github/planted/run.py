@@ -4,9 +4,9 @@ A planted fault is one small wrong change of the product code. A named test file
 test would see that fault. faults.json holds the list. This runner changes one file, runs one test file, and puts the
 file back. It needs no network, no key and no stored data. The branch is never merged.
 
-FOUND        a test failed (exit code 1, at least one FAILED line)
+FOUND        a test or its fixture failed (exit code 1, and a FAILED or ERROR line that names the test)
 NOT FOUND    all tests passed: a test is missing
-OTHER        no clear answer: an import or collection error, or a run over the time limit
+OTHER        no clear answer: an import or collection error (it names no test), or a run over the time limit
 NOT APPLIED  the text of the fault is not exactly once in the file
 
 The share is wrong (exit 1) when the clean run fails, when the control fault is not FOUND, or when a fault is not FOUND."""
@@ -35,7 +35,7 @@ def tests(*files) -> tuple:
         rc, text = r.returncode, r.stdout
     except subprocess.TimeoutExpired:
         return "OTHER", f"longer than {LIMIT_S} s", time.monotonic() - t0
-    failed = re.findall(r"^FAILED (\S+)", text, re.M)
+    failed = re.findall(r"^(?:FAILED|ERROR) (\S+::\S+)", text, re.M)
     last = (text.strip().splitlines() or [""])[-1]
     verdict = "NOT FOUND" if rc == 0 else "FOUND" if rc == 1 and failed else "OTHER"
     if verdict == "OTHER":
