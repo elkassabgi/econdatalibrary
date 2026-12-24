@@ -115,6 +115,22 @@ def _catalog_ids(source_id: str) -> set:
         raise TransientError(f"{source_id}: catalogue unreadable, the id self-check cannot run: {e!r}") from e
 
 
+def label_faults(seen: dict, labels: dict, cols: list, built: set, known: set) -> list:
+    """What a person must look at before the row filter may be used on this file. Only for what we publish.
+
+    1. An element+item has a label that known_labels does not have: FAO renamed or split a label, or added a method.
+    2. An element is in the file, but the filter kept no row of it: its label is gone.
+    Never use another label in its place: it can be another method (fao_gf 72332, release of 2026-11-06)."""
+    e, i = cols.index("Element Code"), cols.index("Item Code")
+
+    def pairs(ids):
+        return {(p[e], p[i]) for p in (k.split(":", 1)[-1].split(".") for k in ids) if len(p) == len(cols)}
+    public, have = pairs(known) if known else set(seen), {p[0] for p in pairs(built)}
+    out = [f"new label for {p[0]}.{p[1]}: {sorted(new)}" for p in sorted(seen.keys() & public)
+           if (new := seen[p] - set(labels.get(p[0], labels.get("*", ()))))]
+    return out + [f"the filter kept no row of element {x}" for x in sorted({p[0] for p in seen.keys() & public} - have)]
+
+
 def run(source_id: str) -> Result:
     cfg = load(source_id)
     code, cols = cfg["code"], cfg["key_columns"]
@@ -159,7 +175,10 @@ def run(source_id: str) -> Result:
     # (key, year) points between them). Building keys without filtering would let
     # dedup pick between two methodologies non-deterministically, so a map may pin
     # {"column": "required value"} pairs; non-matching rows are skipped.
-    row_filters = cfg.get("row_filters") or {}
+    # known_labels: {element code, or "*" for all others: the labels that a person has seen for it}. FAO can split a label:
+    # in the GF release of 2026-11-06 our series went on as "FAO TIER 1 (biomass)" and the old label "FAO TIER 1" stayed,
+    # with other values. So a label that is not in this list stops the file (label_faults below).
+    row_filters, labels = cfg.get("row_filters") or {}, cfg.get("known_labels") or {}
     for c in row_filters:
         if c not in present:
             tally.structural_unit(f"{code}: row_filters column gone: {c}")
@@ -167,10 +186,15 @@ def run(source_id: str) -> Result:
 
     keys, dates, vals = [], [], []
     n_bad = 0
+    seen: dict = {}                     # (element, item) -> the labels of its rows in FAO's file
+    other: set = set()                  # the series of the rows that the filter leaves out
     for row in rd:
-        if row_filters and any((row.get(c) or "").strip() != w
-                               for c, w in row_filters.items()):
-            continue
+        if row_filters:
+            seen.setdefault(((row.get("Element Code") or "").strip(), (row.get("Item Code") or "").strip()), set()).add(
+                " / ".join((row.get(c) or "").strip() for c in row_filters))
+            if any((row.get(c) or "").strip() != w for c, w in row_filters.items()):
+                other.add(f"{prefix}:" + ".".join((row.get(c) or "").strip() for c in cols))
+                continue
         v = (row.get("Value") or "").strip()
         y = (row.get("Year Code") or row.get("Year") or "").strip()
         if not v or not y[:4].isdigit():
@@ -211,6 +235,21 @@ def run(source_id: str) -> Result:
             print(f"[faostat] {source_id}: restricted to its published id set — "
                   f"{dropped:,} series belonging to the merged superset were NOT "
                   f"republished under this prefix", flush=True)
+
+    if row_filters:
+        faults = label_faults(seen, labels, cols, built, known)
+        if faults:
+            print(f"[faostat] FAIL {source_id}: {'; '.join(faults)}. Compare the values of each label with our stored series, "
+                  f"then change row_filters and known_labels in _faostat_maps/{source_id}.json. Refusing.", flush=True)
+            tally.structural_unit(f"{code}: the labels of the row filter changed at FAO: {'; '.join(faults)}")
+            return finalize(tally, before, None, source=source_id)
+    # A published series that FAO gives under other labels only (fao_gf: 7 areas of 72332) keeps its stored rows and gets
+    # no new ones. The note of the pass says so; it is no reason to stop the others.
+    kept = sorted((other & known) - built)
+    if kept:
+        print(f"[faostat] {source_id}: not renewed, stored rows kept, FAO has only other labels for these {len(kept)} "
+              f"series: {', '.join(kept)}", flush=True)
+        tally.kept = f"{len(kept)} series not renewed: FAO has only other labels for them"
 
     if known:
         # EXPANSION CEILING. The id check below confirms we still cover what we

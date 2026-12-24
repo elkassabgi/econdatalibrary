@@ -10138,7 +10138,8 @@ sources:
     raw + 23 re-keyed after value verification: Forest land->Forestland item
     re-code, CO2eq->CO2 net element re-code). The rest are a prior-methodology
     vintage whose values match no current key — frozen rather than spliced.
-    Source='FAO TIER 1' pinned (all UNFCCC rows collide).
+    Source='FAO TIER 1 (biomass)' pinned: since FAO's release of 2026-11-06 our series
+    have this label, and 'FAO TIER 1' has other values.
   cadence: annual
   refresh_cost: small
   out_dir: fao_gf
