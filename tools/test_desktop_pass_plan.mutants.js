@@ -23,6 +23,8 @@ const M = [
   ['C6 a hang ends the pass', "$r.end = 'failed'\n        $r.restarts", "$r.end = 'failed'; $r.done = $true\n        $r.restarts"],
   ['C6 the limit of the unit is not used', '{ $Watch.Limit = $Watch.NextLimit[$key] }', '{ }'],
   ['C6 a log that cannot be read is a hang', '$Watch.Readable -and $quiet', '$quiet'],
+  ['C6 a step line of the source is not read', "-ceq $Watch.Open) { $Watch.LastStepUtc = $NowUtc }", '-ceq $Watch.Open) { }'],
+  ['C6 the step of another source counts', "$Watch.Open -ne '' -and $Matches[1] -ceq $Watch.Open", '$true'],
   ['C6 a closed unit stays open', "$Watch.Open = ''; $Watch.Limit = $Watch.Default; $Watch.LastStepUtc = $NowUtc", '$Watch.LastStepUtc = $NowUtc'],
   ['C6 half a line is a line', '$i -lt $parts.Count - 1; $i++', '$i -lt $parts.Count; $i++'],
   ['L2 the drain counts as a unit', "if ($l -notmatch '\\(csv retry drain\\)') {", 'if ($true) {'],
@@ -31,8 +33,11 @@ const M = [
   ['C8 a big pass that ends after midnight is lost', "if ($NowUtc -lt $lateEnd) { $may", 'if ($false) { $may'],
   ['C9 the pass never waits for memory', 'Wait = ([double]$FreeGb -lt $min)', 'Wait = $false'],
   ['C9 no memory limit', '[double]$Watch.TreeGb -gt $MaxGb', '$false'],
-  ['D1 a pass with nothing due is not good', "$r.good = ($Rc -eq 0); $r.why", '$r.why'],
-  ['D1 nothing due is good with an error too', '$r.good = ($Rc -eq 0)', '$r.good = $true'],
+  ['D1 a pass with nothing due is not good', "$r.good = ($Rc -eq 0 -and $null -ne $Advanced); $r.why", '$r.why'],
+  ['an updater that still runs is named as stopped', "if ($OpenSource -and $Kind -ne 'runs') {", 'if ($OpenSource) {'],
+  ['an unknown exit code is good', "$r.rc = 'unknown'; $r.good = $false;", "$r.rc = 'unknown';"],
+  ['D1 nothing due is good with an error too', '$r.good = ($Rc -eq 0 -and', '$r.good = ($true -and'],
+  ['nothing due and an unknown progress is good', '$r.good = ($Rc -eq 0 -and $null -ne $Advanced)', '$r.good = ($Rc -eq 0)'],
   ['a refused source does not count', "@($r.not_reached).Count -eq 0 -and", '$true -and'],
   ['D3 a pass that the clock stopped is not good', "$r.end = 'clock'\n", "$r.end = 'clock'; $r.good = $false\n"],
   ['D3 good without progress', '$r.good = ($null -ne $Advanced -and [int]$Advanced -gt 0)', '$r.good = $true'],
@@ -45,6 +50,8 @@ const M = [
   ['the daily sources left over are lost', "@($j.daily) -contains $_", '$false'],
   ['Q1 the lists of an earlier process count', '$null -ne $since -and $wrote -ge $since)', '$null -ne $since)'],
   ['Q1 the lists of this process do not count', '$wrote -ge $since)', '$wrote -gt $since)'],
+  ['a short backup is accepted', '$s.backup.margin_minutes + 15 -gt $m.last_start', '$s.backup.margin_minutes -gt $m.last_start'],
+  ['a long backup is accepted', '$m.last_start + $s.backup.minutes -gt $m.end_by', '$m.last_start -gt $m.end_by'],
   ['the quiet file holds for ever', '$NowUtc -ge $until -or', '$false -or'],
   ['swap: HOLD is not read', 'if (Test-Path $HoldPath) { return $o }', ''],
   ['swap: an older night counts', '$j.done -eq $true -and [string]', '$j.done -eq $true -or [string]'],
@@ -62,8 +69,10 @@ M.forEach(([name, a, b, throws], i) => {
   fs.writeFileSync(f, src.split(a).join(b));
   const r = cp.spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
     path.join(__dirname, 'test_desktop_pass_plan.ps1'), '-Functions', f], { encoding: 'utf8', timeout: 120000 });
-  const caught = r.status === 1 && (/WRONG \| /.test(r.stdout) || (throws && /invalid time/.test(r.stderr)));       // by a case, not by a copy that does not load
+  const threw = throws && r.status === 1 && /invalid time/.test(r.stderr), whole = /^\d+ of \d+ as wanted/m.test(r.stdout) || (r.status === 1 && r.stderr.trim() !== '');   // or its own error
+  const caught = threw || (r.status === 1 && whole && /WRONG \| /.test(r.stdout));       // by a case, not by a copy that does not load
   if (!caught) bad++;
+  if (!caught && !whole) { console.log(`NOT MEASURED | ${name} | the test did not end by itself (code ${r.status}, signal ${r.signal}): run it again, with more time`); fs.unlinkSync(f); return; }
   console.log(`${caught ? 'caught' : 'WRONG '} | ${name} | ${(r.stdout.match(/WRONG \| [^|]*/) || [(r.stderr || '').trim().split('\n')[0]])[0]}`);
   fs.unlinkSync(f);
 });

@@ -72,6 +72,21 @@ def test_the_day_follows_both_clock_changes(day, offset, hours):
     assert P.day_of(end - dt.timedelta(seconds=1), S) == day
 
 
+def test_the_lock_is_back_before_the_last_start_of_the_backup():
+    """After the hard end of the big pass every program that the launcher waits for has a limit, and the sum leaves the
+    guard one tick (5 min) before backup.last_start, also for the latest end that the settings allow (15 min before it)."""
+    src = open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig").read().replace("\r\n", "\n")
+    tail = src[src.index("while (-not $proc.HasExited) {"):]
+    limits = [int(x) for x in re.findall(r"Invoke-PassChild -LimitSec (\d+) -File", tail)]
+    assert limits == [20, 60, 300], limits                     # taskkill, the recorder, the progress check
+    waits = [ln.strip() for ln in tail.splitlines() if ln.strip().startswith(("& ", "$recOut = & ", "$diffRaw = ( & "))]
+    assert waits == ["& $pythonExe -m updater.run --push-state"], "without a limit only the push, which T0 ends"
+    ends = 25 + 2 * 30                                         # ending taskkill itself; ending the two others
+    # one look, the memory look, the pause, the look if the updater has ended, two stamps, the record, the lock, the log
+    rest = 15 + 10 + 5 + 10 + 4 + 10 + 5 + 10
+    assert sum(limits) - 20 + ends + rest <= (15 - 5) * 60
+
+
 # ---- C1: the order ---------------------------------------------------------------------------------------------------
 def test_daily_first_then_the_missed_ones_then_the_order_of_today():
     units = [types.SimpleNamespace(source_id=s, cadence=c) for s, c in
@@ -292,6 +307,23 @@ def test_without_a_pass_nothing_changes(tmp_path, monkeypatch, capsys, units_fil
     out = capsys.readouterr().out
     assert len(sim.ran) == 2 and not units_file.exists() and len(sim.store.held_leases()) == 1
     assert "STEP LIMIT" not in out and "CLOSED" not in out and "desktop pass" not in out
+
+
+@pytest.mark.parametrize("minutes,fault", [(None, ""), (5, "no backup would start"), (10, "no backup would start"), (25, ""),
+                                           (30, ""), (31, "after backup.end_by"), (40, "after backup.end_by"),
+                                           (26.5, "whole number"), (0, "whole number"), (481, "whole number"),
+                                           ("26", "whole number"), (True, "whole number")])
+def test_a_measured_backup_time_leaves_room_for_the_backup(tmp_path, minutes, fault):
+    """The big pass ends at 02:00 - T - 30 min and the runner starts nothing from 01:20 on: a short T would mean no backup."""
+    s = json.loads(open(P.SETTINGS, encoding="ascii").read())
+    s["backup"]["minutes"] = minutes
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps(s), encoding="ascii")
+    if not fault:
+        assert P.load_settings(str(path))["backup"]["minutes"] == minutes
+    else:
+        with pytest.raises(ValueError, match=fault):
+            P.load_settings(str(path))
 
 
 # ---- planted faults: each must change an answer above ----------------------------------------------------------------

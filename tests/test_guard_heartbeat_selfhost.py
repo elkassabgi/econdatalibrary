@@ -244,6 +244,11 @@ OLD = {"since": "2026-12-28", "daily": ["ecb", "eia"], "days": {}}
     ("small", None, {"since": "2027-01-20", "daily": [], "days": {}}, None),        # the first day after T0
     ("big", {"unreadable": "x"}, OLD, "cannot be read"),
     ("small", _good(31, day="2027-01-20", end="failed", why="WHY"), OLD, "failed, WHY"),
+    # an unknown progress is red at once, although the last good end is young; a pass that runs has no answer yet
+    ("small", _good(1, ended=_ago(0.1), advanced=None), OLD, "the progress of the last small pass is unknown"),
+    ("big", _good(1, ended=_ago(0.1), advanced=None), OLD, "the progress of the last big pass is unknown"),
+    ("small", _good(1, ended=None, advanced=None), OLD, None),
+    ("small", _good(1, ended=_ago(0.1), advanced=0), OLD, None),
 ])
 def test_each_pass_has_its_own_limit(monkeypatch, name, rec, units, word):
     monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
@@ -255,6 +260,13 @@ def test_each_pass_has_its_own_limit(monkeypatch, name, rec, units, word):
     assert out[f"desktop_pass_{other}_problem"] is None, "the other pass keeps its own count"
     monkeypatch.setattr(cutover, "is_cut_over", lambda: False)
     assert not any(gh._desktop_verdicts(records, NOW, units=units).values())
+
+
+def test_an_unknown_progress_of_turn_2_is_red_too(monkeypatch):
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+    records = {"small": _good(1), "second": {"day": "2027-01-19", "ended": _ago(1), "advanced": None}, "big": _good(1)}
+    out = gh._desktop_verdicts(records, NOW, units={**OLD, "daily": []})
+    assert "turn 2" in out["desktop_pass_small_problem"] and "unknown" in gh._desktop_pass_problem({"desktop_pass": _rec(), **out}, NOW)
 
 
 def test_a_starved_daily_source_makes_the_beat_red_by_name(monkeypatch):
@@ -271,6 +283,22 @@ def test_a_starved_daily_source_makes_the_beat_red_by_name(monkeypatch):
     assert gh._desktop_verdicts(records, NOW, units=units)["desktop_pass_starved_problem"] is None, "turn 2 took them"
     out = gh._desktop_verdicts(records, NOW, units={"daily": [], "days": {}, "damaged": True})
     assert "cannot be read" in out["desktop_pass_starved_problem"]
+
+
+def test_a_refused_settings_file_is_said_at_once_with_its_reason(monkeypatch, tmp_path):
+    """A measured backup time that leaves no room for the backup: the launcher starts no pass, and the mail prints why."""
+    from updater import pass_plan
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+    s = json.loads(open(pass_plan.SETTINGS, encoding="ascii").read())
+    s["backup"]["minutes"] = 5
+    (tmp_path / "s.json").write_text(json.dumps(s), encoding="ascii")
+    real = pass_plan.load_settings
+    monkeypatch.setattr(pass_plan, "load_settings", lambda: real(str(tmp_path / "s.json")))
+    out = gh._desktop_verdicts({"small": _good(1), "second": None, "big": _good(1)}, NOW, units=OLD)
+    for name in ("small", "big"):
+        why = out[f"desktop_pass_{name}_problem"]
+        assert why.startswith("no pass starts: ") and why.endswith("no backup would start") and len(why) <= 160, why
+    assert gh._desktop_pass_problem({"desktop_pass": _rec(), **out}, NOW).count("no pass starts") == 1
 
 
 def test_the_desktop_pass_record_is_read_from_the_pass_s_own_files(monkeypatch, tmp_path):

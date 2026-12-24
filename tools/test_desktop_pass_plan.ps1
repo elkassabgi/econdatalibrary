@@ -61,6 +61,15 @@ Check 'autumn: 01:30 is the first of the two' (ConvertFrom-PassUtc (Utc '2026-11
 
 # --- the end of the big pass (C8)
 $m40 = Get-PassSettings -Path $file; $m40.backup.minutes = 40
+# a measured time must leave room for the start (last_start 01:20) and for the end (end_by 01:50) of the backup
+foreach ($c in @(@('null', 'accepted'), @('5', 'no start'), @('10', 'no start'), @('24', 'no start'), @('25', 'accepted'), @('30', 'accepted'), @('31', 'no end'), @('40', 'no end'), @('26.5', 'no whole number'), @('0', 'no whole number'), @('481', 'no whole number'), @('"26"', 'no whole number'), @('true', 'no whole number'))) {
+    $tf = Join-Path ([IO.Path]::GetTempPath()) ('passes_' + [guid]::NewGuid().ToString('N') + '.json')
+    [IO.File]::WriteAllText($tf, [IO.File]::ReadAllText($file).Replace('"minutes": null', '"minutes": ' + $c[0]))
+    try { $null = Get-PassSettings -Path $tf; $got = 'accepted' }
+    catch { $got = if ("$_" -match 'no backup would start') { 'no start' } elseif ("$_" -match 'after backup.end_by') { 'no end' } elseif ("$_" -match 'whole number from 1 to 480') { 'no whole number' } else { "$_" } }
+    finally { Remove-Item $tf -Force }
+    Check ('a backup of ' + $c[0] + ' min') $got $c[1]
+}
 Check 'backup not measured: 23:30' (ConvertFrom-PassUtc (Get-BigPassEnd -Settings $set -Day $d -Zone $zone)) '2026-12-24T05:30:00Z'
 Check 'backup of 40 min: 00:50' (Short (Plan "$d 20:00" $sd (Rec @{ day = $d; done = $true }) $none $m40)) "big $d 12-24 00:50"
 Check 'after midnight it is still the big pass of its day' (Short (Plan '2026-12-24 00:10' $sd (Rec @{ day = $d; done = $true }) (Rec @{ day = $d }) $m40)) "big $d 12-24 00:50"
@@ -83,10 +92,15 @@ function End-Of($u, $kind = '', $rc = 0, $open = '', $opened = 5, $adv = 3, $rec
 function Say-End($x) { return ("" + $x.done + ' ' + $x.end + ' ' + $x.good + ' ' + $x.restarts + ' [' + (@($x.stopped) -join ',') + '] ' + $x.not_before) }
 $r = Start-PassRecord -Before $none -Day $d -NowUtc (Utc "$d 06:01") -EndUtc (Utc "$d 14:00")
 Check 'went through its list' (Say-End (End-Of (Units $true 9))) 'True done True 0 [] '
+$q = End-Of (Units $true 9) '' 125
+Check 'the exit code is unknown: said, not good, no stamp' ((Say-End $q) + '|' + $q.rc + '|' + $q.why + '|' + $q.last_ok_ended) 'True done False 0 [] |unknown|it went through its list; its end code is unknown|'
+$q = End-Of (Units $false 9) 'runs' 125 'boc'
+Check 'an updater that cannot be ended is not named as stopped' ((Say-End $q) + '|' + ($q.why -match 'could not be ended and still runs')) 'False failed False 1 [] |True'
 Check 'some units failed, code 1: still done' (Say-End (End-Of (Units $true 9) '' 1)) 'True done True 0 [] '
 Check 'went through its list and nothing advanced: not good' (Say-End (End-Of (Units $true 9) '' 0 '' 5 0)) 'True done False 0 [] '
 Check 'the progress cannot be read: not good' (Say-End (End-Of (Units $true 9) '' 0 '' 5 $null)) 'True done False 0 [] '
 Check 'nothing due, code 0: good (D1)' (Say-End (End-Of (Units $true 0) '' 0 '' 0 0)) 'True nothing_due True 0 [] '
+Check 'nothing due, but the progress is unknown: not good' (Say-End (End-Of (Units $true 0) '' 0 '' 0 $null)) 'True nothing_due False 0 [] '
 Check 'nothing due and an error: not good' (Say-End (End-Of (Units $true 0) '' 1 '' 0 0)) 'True nothing_due False 0 [] '
 Check 'the part after turn 2 finds nothing left: good' (Say-End (End-Of (Units $true 9) '' 0 '' 0 0)) 'True nothing_due True 0 [] '
 Check 'nothing opened, but a source was refused: not good' (Say-End (End-Of (Units $true 9 @('oecd')) '' 0 '' 0 0)) 'True done False 0 [] '
@@ -158,6 +172,16 @@ Check 'a closed unit is no longer open' ("[" + $w.Open + '] ' + $w.Limit) '[] 90
 Add-Log "ain)`n"
 Update-PassWatch -Watch $w -Path $log -NowUtc $t0.AddMinutes(211)
 Check 'a csv retry drain is a step, not an opened unit (L2)' ("" + $w.Open + ' ' + $w.Opened + ' ' + $w.Limit) 'eia 1 90'
+# a source that prints its own steps (usda): only the open one, and only the time moves
+$s = New-PassWatch -NowUtc $t0 -NoStepMinutes 90
+$steps = Join-Path $tmp 'steps.log'
+function Step-Of([string] $Text, [int] $Min) { [System.IO.File]::AppendAllText($steps, $Text, $enc); Update-PassWatch -Watch $s -Path $steps -NowUtc $t0.AddMinutes($Min) }
+Step-Of "[orchestrator] >>> usda/_all (strategy=full, cadence=weekly)`n" 0
+Step-Of "[orchestrator] STEP usda/_all cube 3 of 9`n" 80
+Check 'a step line of the open source counts, and changes nothing else' ("" + (Get-PassWatchVerdict -Watch $s -NowUtc $t0.AddMinutes(169) -MaxGb 50).Kind + '|' + $s.Open + ' ' + $s.Opened + ' ' + $s.Limit) '|usda 1 90'
+Check 'and 91 min after it is a hang' (Get-PassWatchVerdict -Watch $s -NowUtc $t0.AddMinutes(171) -MaxGb 50).Kind 'hang'
+Step-Of "[orchestrator] STEP other/_all x`n[orchestrator] STEP LIMIT usda/_all 200`n  STEP usda/_all inside a text`n[orchestrator] STEP usda without a unit`n" 160
+Check 'the step of another source, a limit and other texts do not count' ("" + (Get-PassWatchVerdict -Watch $s -NowUtc $t0.AddMinutes(171) -MaxGb 50).Kind + ' ' + $s.Limit) 'hang 90'
 $w.TreeGb = 60
 Check 'too much memory' ((Get-PassWatchVerdict -Watch $w -NowUtc $t0.AddMinutes(212) -MaxGb 50).Kind) 'memory'
 Check 'memory of this very process is a number' ((Get-PassTreeGb -RootPid $PID) -gt 0) 'True'

@@ -63,7 +63,7 @@ def test_the_runner_dot_sources_the_helper_and_logs_the_class_at_the_start():
     assert ". (Join-Path $PSScriptRoot 'pass_priority.ps1')" in src
     start = src.index('Say "local heavy updater starting; log -> $log"')
     log = src.index('Say ("CPU priority: " + $Priority')
-    lister = src.index("$routed = (& $pythonExe $lister")
+    lister = src.index("$routed = (Invoke-PassChild -LimitSec 120 -File $pythonExe $lister")
     assert start < log < lister, "the class is logged at the start of every pass, before any child runs"
     assert 'Say ("updater CPU time: " + $cpuS + " s over " + $wallS' in src
 
@@ -132,8 +132,8 @@ $assigns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Languag
 "CLASS_ASSIGNS=" + @($assigns).Count
 """
 
-LOWERED = {"--pull-state", "unit_progress_probe.py') --diff", "Start-Process -FilePath $pythonExe"}
-NOT_LOWERED = {"--push-state", "record_killed_unit.py", "unit_progress_probe.py') --snapshot", "$gate 2>&1", "$gate --until-block", "$lister 2>&1",
+LOWERED = {"--pull-state", "Start-Process -FilePath $pythonExe"}
+NOT_LOWERED = {"--push-state", "record_killed_unit.py", "unit_progress_probe.py') --snapshot", "unit_progress_probe.py') --diff", "$gate 2>&1", "$gate --until-block", "$lister 2>&1",
                "taskkill"}
 
 
@@ -372,7 +372,7 @@ def test_the_real_runner_starts_its_heavy_children_at_the_class_asked(tmp_path, 
     # every child ran exactly once and each one says what class it ran at
     assert set(got) == {"lister", "cutover_probe", "probe --snapshot", "updater", "updater child",
                         "probe --diff"}, (rows, r.stdout[-2000:])
-    lowered = {"updater", "updater child", "probe --diff"}
+    lowered = {"updater", "updater child"}
     for who, classes in got.items():
         expect = CLASS[want] if who in lowered else NORMAL
         assert classes == {expect}, f"{who} ran at {classes}, expected {hex(expect)} (rows {rows})"
