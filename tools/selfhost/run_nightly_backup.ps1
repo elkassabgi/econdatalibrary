@@ -135,7 +135,8 @@ function Test-ValueCheckRuns {
         $id = ([string](Get-Content -LiteralPath $gateLock -First 1 -ErrorAction Stop)).Trim().Split(',')[0]
         $g = [IO.File]::ReadAllText($gateStatus) | ConvertFrom-Json
         if ([string]$g.pid -ne $id -or $null -ne $g.ended) { return $true }
-        # 95 = the program still lived after the kill
+        # 95 = the program still lived after the kill. LIMIT: this is seen only while the gate holds its lock. If the gate has
+        # ended, a value check that still lives is not seen here, the backup does not wait for it, and beside_gate is false.
         return (@($g.parts | Where-Object { $_.name -eq 'value check' -and $_.rc -ne 95 }).Count -eq 0)
     } catch { return $true }
 }
