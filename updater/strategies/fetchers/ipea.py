@@ -194,9 +194,14 @@ def update(unit, since) -> Result:
                 cursors[code] = d.isoformat()
         if n_new:
             tally.added_unit(n_new, code)
+        else:                              # rows, but not one value in the full history
+            tally.answered_empty(code, code in maxes)
 
     if unchanged:
         print(f"[ipea] {unchanged} series already current (empty date-tail window)", flush=True)
+
+    if unchanged and not keys and not tally.transient:      # IPEA sends full histories: a good pass has values
+        tally.answered_empty(f"all {unchanged} series asked", maxes)
 
     total = blob.row_count(path) if blob.exists(path) else 0
     maxd = None

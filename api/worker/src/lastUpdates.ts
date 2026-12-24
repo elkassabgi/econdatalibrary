@@ -18,6 +18,15 @@ import { NON_REDISTRIBUTABLE } from "./denylist.ts";
 import { json, nextUpdateExpected } from "./util.ts";
 import { promisesNextUpdate, sourceLabel, unitStatus } from "./freshness.ts";
 
+/** When we last looked at the publisher and could tell. For a clean unit (ok / no_change) that is its last attempt:
+ *  the updater's release check stamps last_attempt_utc alone when an annual publisher has no new release
+ *  (updater/orchestrate.py _release_check). After any other status an attempt may have failed, so the last success
+ *  is the only look we can vouch for. last_updated stays the last success. */
+function lastLook(u: LastUpdateRow): string | null {
+  const clean = u.status === "ok" || u.status === "no_change";
+  return (clean ? u.last_attempt_utc : null) ?? u.last_success_utc;
+}
+
 export async function handleLastUpdates(env: Env): Promise<Response> {
   const res = await env.CATALOG.prepare(LAST_UPDATES).all<LastUpdateRow>();
   const rows = res.results ?? [];
@@ -44,7 +53,8 @@ export async function handleLastUpdates(env: Env): Promise<Response> {
   // THE FRESHNESS VOCABULARY (src/freshness.ts; owner decisions 2026-10-20), judged once per SOURCE from
   // its source_state row and all its unit rows, then applied to each unit: "late" replaces ok /
   // no_change / partial / transient_fail; "paused" and "retired" replace the status and promise no next
-  // update (ksh used to promise 2027-06-24). The note and the attempt stamp are read, never printed.
+  // update (ksh used to promise 2027-06-24). The note is read, never printed; the
+  // attempt stamp is printed only as source_date_accessed of a clean unit (lastLook).
   const bySource = new Map<string, LastUpdateRow[]>();
   for (const u of servable) {
     const list = bySource.get(u.source_id) ?? [];
@@ -70,7 +80,7 @@ export async function handleLastUpdates(env: Env): Promise<Response> {
       // retired from the vocabulary
       status: unitStatus(u.status, label),
       last_updated: u.last_success_utc, // null => "never succeeded", never a fake date
-      source_date_accessed: u.last_success_utc,
+      source_date_accessed: lastLook(u),
       source_version: u.upstream_vintage, // may be null
       last_obs_date: u.last_obs_date,
       next_update_expected: promisesNextUpdate(label) ? nextUpdateExpected(u.last_success_utc, u.cadence) : null,

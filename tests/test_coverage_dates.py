@@ -256,6 +256,57 @@ def test_book_answers_false_and_keeps_the_dates_when_no_store_can_take_them(live
     assert cd.book() is True and cd._noted == {} and set(live.state.coverage_owed()) == {a}
 
 
+def _pass_that_ends_with_a_dead_state(live, how):
+    """The last booking of the pass fails, so the date is only in memory when the pass ends."""
+    @cd.of_a_pass
+    def run():
+        cd.bind(live.state)
+        cd.note(_ids(1)[0], b"obs_date\n2026-01-01\n")
+        live.state.close()                                               # the planted fault
+        cd.flush(live.state, live.db)
+        assert _ids(1)[0] in cd._noted, "the control: it is in memory only"
+        if how == "raises":
+            raise KeyError("of the pass")
+        return "result"
+    return run
+
+
+@pytest.mark.parametrize("how", ["ends", "raises"])
+def test_a_closed_state_at_the_last_booking_loses_no_date(live, capsys, how):
+    run = _pass_that_ends_with_a_dead_state(live, how)
+    if how == "raises":
+        with pytest.raises(KeyError):
+            run()
+    else:
+        assert run() == "result"
+    assert "booked with a new connection" in capsys.readouterr().out and cd._store is None and cd._noted == {}
+    again = StateStore(live.state.path)
+    try:
+        assert again.coverage_owed() == {_ids(1)[0]: ("2026-01-01", "2026-01-01")}
+        cd.flush(again, live.db)                                         # the next pass pays it
+    finally:
+        again.close()
+    assert _dates(live.db)[_ids(1)[0]] == ("2026-01-01", "2026-01-01")
+
+
+@pytest.mark.parametrize("how, end", [("ends", SystemExit), ("raises", KeyError)])
+def test_dates_that_no_connection_can_book_fail_the_pass_and_are_named(live, monkeypatch, capsys, how, end):
+    def no(*a):
+        raise sqlite3.OperationalError("disk full")
+    monkeypatch.setattr(StateStore, "book_coverage", no)
+    with pytest.raises(end):
+        _pass_that_ends_with_a_dead_state(live, how)()
+    said = capsys.readouterr().out
+    assert f"LOST {_ids(1)[0]}" in said and "disk full" in said and "repair_catalogue_dates.py" in said
+    assert cd._store is None and cd._noted == {}
+
+
+def test_a_real_pass_lets_its_store_go(live):
+    """An earlier test closed the store of its pass; the next booking in this process met it (GitHub, PR 477)."""
+    live.run()
+    assert cd._store is None and orchestrate.run_once.__wrapped__
+
+
 def test_a_newer_csv_wins_over_an_owed_date(live):
     a = _ids(1)[0]
     live.state.book_coverage({a: ("2000-01-01", "2025-06-30")}, {})

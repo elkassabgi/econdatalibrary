@@ -12,6 +12,8 @@ reproduced. Upstream carries 1,385 series.
 from . import _faostat as _f
 
 SOURCE = "fao_oa"
+# Its probe is read about once a week between the annual passes (strategies/base.py RELEASE_CHECK).
+RELEASE_CHECK = True
 
 
 def current_vintage(unit):

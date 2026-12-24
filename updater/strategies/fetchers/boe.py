@@ -31,7 +31,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after,
+from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, load_rotation, rotate_after,
                       save_rotation)
 from ._common import cancellable_pool
 
@@ -238,8 +238,12 @@ def update(unit, since) -> Result:
     # its own and a wave that never starts costs nothing but a deferral.
     budget_min = float(os.environ.get("BOE_BUDGET_MIN", "35"))
     dl = Deadline(minutes=budget_min)
-    ordered = rotate_after(list(prefixes), load_rotation(out_dir))
+    # The passes share one cycle: a pass that the budget stopped was booked ok, and the rest waited a month.
+    cycle = RotationCycle(out_dir, prefixes, sweep_days=SWEEP_DAYS)
+    grand_total += sum(blob.row_count(os.path.join(out_dir, pf)) for pf in prefixes if cycle.done(pf))
+    ordered = [pf for pf in rotate_after(list(prefixes), load_rotation(out_dir)) if not cycle.done(pf)]
     stopped_early = False
+    asked = 0
     last_pf = ""
     done_pf = 0
     today = dt.date.today()
@@ -256,6 +260,7 @@ def update(unit, since) -> Result:
 
         # Build this wave's tasks (cheap serial reads); the CSV fetches are the parallel part.
         prefix_obs: dict[str, list] = {}
+        failed: set[str] = set()          # a prefix with a batch that was not read stays owed
         tasks = []                        # (prefix, batch_codes, datefrom)
         for pf in wave:
             path = os.path.join(out_dir, pf)
@@ -263,12 +268,14 @@ def update(unit, since) -> Result:
             if not codes:
                 grand_total += blob.row_count(path)
                 tally.empty_unit()
+                cycle.visit(pf)
                 continue
             start = max(EPOCH, (smax - dt.timedelta(days=LOOKBACK_DAYS)) if smax else EPOCH)
             prefix_obs[pf] = []
             for batch in _chunk_by_len(codes):
                 tasks.append((pf, batch, _fmt(start)))
 
+        asked += len(tasks)
         if tasks:
             with cancellable_pool(MAX_WORKERS) as ex:
                 futs = {ex.submit(_fetch_batch_task, b, df, dateto): pf
@@ -277,7 +284,8 @@ def update(unit, since) -> Result:
                     pf = futs[fut]
                     outcome, obs = fut.result()
                     if outcome == "transient":
-                        tally.transient_unit()
+                        tally.transient_unit(pf)
+                        failed.add(pf)
                     elif outcome == "empty":
                         tally.empty_unit()
                     else:
@@ -291,7 +299,9 @@ def update(unit, since) -> Result:
             path = os.path.join(out_dir, pf)
             if not obs:
                 grand_total += blob.row_count(path)
+                cycle.visit(pf, failed=pf in failed)
                 continue
+            cycle.begin(pf)               # a merge that raises counts as a failed attempt
             keys = [o[0] for o in obs]
             dates = [o[1] for o in obs]
             vals = [o[2] for o in obs]
@@ -308,6 +318,7 @@ def update(unit, since) -> Result:
                     cursors[k] = iso
                 if isinstance(d, dt.date) and d <= today and (grand_max is None or d > grand_max):
                     grand_max = d
+            cycle.visit(pf, failed=pf in failed)
 
         done_pf += len(wave)
         last_pf = wave[-1]
@@ -322,9 +333,15 @@ def update(unit, since) -> Result:
     if last_pf:
         save_rotation(out_dir, last_pf)
 
+    if asked and not tally.added and not tally.transient:      # each window reaches back over stored days
+        tally.answered_empty(f"all {asked} code batches", grand_total)
+
     last_obs = grand_max.isoformat() if grand_max else (since or None)
     # The floor must be measured against the prefixes this tick actually ATTEMPTED; against
     # the full list a bounded pass would look like a wholesale outage every time.
     floor = (done_pf + 1) if stopped_early else (len(prefixes) + 1)
+    if stopped_early:
+        cycle.defer_unvisited(tally, skip_failed=True)
+    cycle.close_if_complete(tally)
     return finalize(tally, grand_total, last_obs, source=SOURCE, series_cursors=cursors,
-                    empty_window_floor=max(floor, 1))
+                    empty_window_floor=cycle.floor(tally, default=max(floor, 1)))

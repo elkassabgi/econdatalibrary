@@ -61,6 +61,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
+from ._table_width import Narrow, Width
 from ._common import SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, publisher_list, sane_since
 
 import sys
@@ -388,6 +389,9 @@ def _group_path(out_dir: str, grp: str) -> str:
     return os.path.join(out_dir, f"{grp}.parquet")
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
 def _table_max_by_group(path: str) -> dict:
     """Read a group parquet ONCE and return {table_id: max(obs_date)} for every table
     embedded in it. table_id is parsed from series_key 'SI:<table_id>:...'."""
@@ -399,6 +403,7 @@ def _table_max_by_group(path: str) -> dict:
         return out
     sks = t.column("series_key").to_pylist()
     ods = t.column("obs_date").to_pylist()
+    last: dict[str, dt.date] = {}
     for sk, od in zip(sks, ods):
         if od is None or not sk:
             continue
@@ -409,6 +414,9 @@ def _table_max_by_group(path: str) -> dict:
         prev = out.get(tid)
         if prev is None or od > prev:
             out[tid] = od
+        if (sk not in last or od > last[sk]) and _sane(od):
+            last[sk] = od
+    _WIDTH.read(last, lambda k: k.split(":")[1], out)
     return out
 
 
@@ -806,9 +814,21 @@ def update(unit, since) -> Result:
                 tally.empty_unit()
                 continue
 
-            body = {"query": query_vars, "response": {"format": "json-stat2"}}
+            meta_time_code = _meta_time_code(variables, tid_clean)   # TIME_AXIS_OVERRIDE applies
+
+            def _part(q, _tid=tid, _pref=f"SI:{tid_clean}", _mtc=meta_time_code):
+                got = _post_query(sess, _tid, {"query": q, "response": {"format": "json-stat2"}})
+                time.sleep(RATE)
+                return None if got is None else _parse_jsonstat2(got, _pref, _mtc)
+
             try:
-                resp = _post_query(sess, tid, body)
+                query_vars, *parts = _WIDTH.plan(tid_clean, query_vars, variables,
+                                                 _time_var(variables, tid_clean)[0], _parse_date, MAX_CELLS)
+                resp = _post_query(sess, tid, {"query": query_vars, "response": {"format": "json-stat2"}})
+                part_rows = _WIDTH.more(tid_clean, parts, _part) if resp is not None else []
+            except Narrow as e:
+                tally.transient_unit(str(e))
+                continue
             except TransientError as e:
                 tally.transient_unit(f"{tid}: data POST failed — {str(e)[:150]}")
                 time.sleep(RATE)
@@ -828,8 +848,11 @@ def update(unit, since) -> Result:
             prefix = f"SI:{tid_clean}"
             # Thread the AUTHORITATIVE PxWeb `time: true` flag so the parser's shared
             # resolver locks onto the same axis the query tailed; None -> value-first.
-            meta_time_code = _meta_time_code(variables, tid_clean)   # TIME_AXIS_OVERRIDE applies
-            rows = _parse_jsonstat2(resp, prefix, meta_time_code)
+            rows = _parse_jsonstat2(resp, prefix, meta_time_code) + part_rows
+            _WIDTH.book(tally, tid_clean)
+            if why := _pxweb.time_in_key(rows, tid_clean, meta_time_code):
+                tally.transient_unit(why)
+                continue
 
             if not rows:
                 # FIRST: is this even a time series? SURS publishes census CROSS-TABULATIONS

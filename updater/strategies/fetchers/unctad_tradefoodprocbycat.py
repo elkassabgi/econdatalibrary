@@ -14,4 +14,4 @@ from __future__ import annotations
 
 from ._unctad import make
 
-current_vintage, update = make("US.TradeFoodProcByCat", "unctad_tradefoodprocbycat")
+current_vintage, update = make("US.TradeFoodProcByCat", "unctad_tradefoodprocbycat", disk=True)

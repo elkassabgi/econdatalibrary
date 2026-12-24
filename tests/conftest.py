@@ -550,6 +550,16 @@ _ALARM_MODULES = ("updater.orchestrate", "updater.derive")
 
 
 @pytest.fixture(autouse=True)
+def _no_release_calendar_from_the_network():
+    """A pass of a source with `release_calendar` (bea) reads its publisher's public calendar first. In a test the calendar
+    counts as "not readable", without a request; tests/test_release_calendar.py puts its own calendars in."""
+    from updater import release_calendar as rc
+    before, rc._read = rc._read, {p: rc.CalendarProblem("no network in a test") for p in rc.PUBLISHERS}
+    yield
+    rc._read = before
+
+
+@pytest.fixture(autouse=True)
 def _alarm_state_isolation():
     """NO TEST INHERITS ANOTHER TEST'S ALARM PLUMBING (2026-09-29). HARDENING: the 2026-09-28 fence-test failures
     were TIMING, not a leak (fixed in the `alarm` fixture of tests/test_derive_fence_aware.py); no test in the suite
@@ -605,3 +615,15 @@ def _alarm_state_isolation():
         signal.signal(signal.SIGINT, sigint)
     if left:
         pytest.fail("this test left process-wide alarm state changed (restored now): " + "; ".join(left))
+
+
+@pytest.fixture
+def healthy_values(monkeypatch):
+    """The mail is never green without a result of the value check. A test about another part of the mail asks for
+    this healthy result; the absent, old and red results are in tests/test_value_check_wiring.py."""
+    import datetime as dt
+    from updater import value_check
+    at = dt.datetime.now(dt.timezone.utc).isoformat()                     # one time: a test may compare two mails
+    monkeypatch.setattr(value_check, "read_local", lambda _d: {
+        "generated_utc": at, "sources": {}, "red": [], "not_measured": [],
+        "files_changed": 0, "files_listed": 0, "files_not_read": 0, "run_id": value_check.this_run()})

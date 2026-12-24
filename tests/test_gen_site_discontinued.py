@@ -21,8 +21,8 @@ GEN = os.path.join(ROOT, "catalog", "gen_site.py")
 sys.path.insert(0, ROOT)
 
 ARCHIVAL = "<strong>archival</strong>"
-PROMISES = ("not yet wired", "<strong>live</strong>", "not automated at the moment", "update run",
-            "update pass", "paused", "update lane")
+PROMISES = ("not yet wired", "not yet updated on a schedule", "<strong>live</strong>", "not automated at the moment",
+            "update run", "update pass", "paused", "update lane")
 
 
 @pytest.fixture(scope="module")
@@ -101,7 +101,7 @@ def test_without_the_file_the_untrue_sentences_come_back(G):
     assert "not automated at the moment" in t_ran and ARCHIVAL not in t_ran
     t_never = _text(G.refresh_rows("x_src", "annual", wiring={"x_src": False}, meta={},
                                    state={"last_success": {}, "attempted": set()}, disc={}))
-    assert "not yet wired" in t_never and ARCHIVAL not in t_never
+    assert "not yet updated on a schedule" in t_never and ARCHIVAL not in t_never
 
 
 def test_an_absent_file_labels_nothing_and_a_broken_one_stops_the_build(G, tmp_path):
@@ -202,7 +202,8 @@ def test_the_regenerated_page_carries_the_label():
     assert "UNCTAD has discontinued this dataset. This is the final copy, and it is not updated." in page
     assert "discontinued by the publisher" in page
     low = page.lower()
-    assert "not yet wired" not in low and "not automated at the moment" not in low
+    assert "not yet wired" not in low and "not yet updated on a schedule" not in low
+    assert "not automated at the moment" not in low
     assert "on the daily update run" not in low
 
 
@@ -216,7 +217,8 @@ def test_every_discontinued_page_is_regenerated_with_its_sentence(G):
         assert f"{_first_sentence(e)} {FINAL}" in page, sid
         low = page.lower()
         assert not any(p in low for p in ("not yet wired", "not automated at the moment",
-                                          "on the daily update run", "verified initial load")), sid
+                                          "on the daily update run", "verified initial load",
+                                          "not yet updated on a schedule")), sid
         if sid in LABELS:
             assert f"<dt>Update cadence</dt><dd>{LABEL_CADENCE}</dd>" in page, sid
             assert "has discontinued this dataset" not in page and "discontinued by the publisher" not in page, sid

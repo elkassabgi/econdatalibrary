@@ -48,7 +48,7 @@ def _wire(monkeypatch, tmp_path, toc, broken=()):
 
 
 def test_the_changed_set_is_the_published_indicators(tmp_path, monkeypatch):
-    _wire(monkeypatch, tmp_path, [("EMP_A", "01/09/2026 10:00:00", 5), ("UNE_Q", "01/09/2026 10:00:00", 5)])
+    _wire(monkeypatch, tmp_path, [("EMP_A", "01/09/2026 10:00:00", 1), ("UNE_Q", "01/09/2026 10:00:00", 1)])
     res = I.update(None, None)
     assert res.changed_keys == {"EMP_A": "2025-12-31", "UNE_Q": "2025-12-31"}, res.changed_keys
     assert res.series_cursors, "freshness cursors stay for health"

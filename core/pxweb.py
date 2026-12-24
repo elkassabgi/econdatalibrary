@@ -74,6 +74,11 @@ TIME_CODES = frozenset({
     # StatFin explicit period-role codes
     "timeperiod_y", "timeperiod_m", "timeperiod_q",
 })
+# The names that say "the year" or "the time" and nothing else. A dimension with one of them that is not the chosen axis
+# would go into the series key, and the date would come from another dimension (a region code 1901, a goods code 2009).
+# A month or a quarter is not here: beside a year axis it belongs in the key.
+YEAR_NAMES = frozenset({"tid", "time", "aika", "year", "ar", "år", "ár", "aar", "aasta", "vuosi", "leto", "jahr", "gads", "gadi",
+                        "gadu", "année", "año", "timeperiod_y", "timeperiod_m", "timeperiod_q"})
 # INVARIANT: this MUST stay a strict superset of every per-source list in the tree
 # (jobs/ingest_{hagstofa,pxweb,scb,ssb,statfin,dst,bfs,stat_estonia,stat_slovenia}.py
 # + fetcher copies). A name dropped here is exactly what froze hagstofa MAN00000
@@ -231,7 +236,7 @@ def resolve_time_dim(dim_ids, dim_codes, *, meta_time_code=None, role_time=None,
                      migration is byte-identical on working tables.
 
     Precedence: authoritative flag -> highest date-parse-rate (>= min_rate) with a
-    name-match tie-break -> literal name match as a last resort. A name match on an
+    name-match tie-break, never over a dimension with a name of YEAR_NAMES -> literal name match as a last resort. A name match on an
     index-coded axis can NEVER outrank an axis whose values are real dates."""
     # 1. AUTHORITATIVE — the upstream told us WHICH axis is time.
     #
@@ -290,7 +295,16 @@ def resolve_time_dim(dim_ids, dim_codes, *, meta_time_code=None, role_time=None,
         if rate > best_rate or (rate == best_rate and named and not best_named):
             best_i, best_rate, best_named = i, rate, named
     if best_i is not None:
-        return best_i
+        year = None if best_named else next(
+            (i for i, did in enumerate(dim_ids) if str(did).strip().lower() in YEAR_NAMES), None)
+        if year is None:
+            return best_i
+        # Another dimension IS the year by its name. Codes that look like years (1901 to 2099) are a coincidence then.
+        # The year axis is taken when its codes or labels hold a date, else no axis: never the other one.
+        for texts in (dim_codes, dim_labels or []):
+            if year < len(texts) and date_parse_rate(texts[year], parse_fn, sane_lo=sane_lo, sane_hi=sane_hi) > 0:
+                return year
+        return None
 
     # 3. LAST RESORT — no axis parses as SANE dates; fall back to a literal name match.
     #
@@ -351,6 +365,22 @@ def resolve_time_dim(dim_ids, dim_codes, *, meta_time_code=None, role_time=None,
                 if date_parse_rate(labels, parse_fn,
                                    sane_lo=sane_lo, sane_hi=sane_hi) > 0:
                     return i
+    return None
+
+
+def time_in_key(rows, table, time_code=None):
+    """None, or the text that says why the `rows` [(series key, date, value)] of one table must not be merged.
+
+    The parsers leave the date axis out of the key. When the axis that the publisher flags (`time_code`) stands in the
+    key, the date came from another dimension. A second dimension named after a year is right then (DST BYGV22 has
+    quarters and AAR). Without a flag the names of YEAR_NAMES are the only sign."""
+    for key in {r[0] for r in rows}:
+        for part in str(key).split(":"):
+            name, eq, _ = part.partition("=")
+            if eq and (name == str(time_code) if time_code else name.strip().lower() in YEAR_NAMES):
+                why = f"{table}: {len(rows)} rows not merged, the time axis {name} is in the series key and the date is not from it"
+                print(f"[pxweb] {why}", flush=True)
+                return why
     return None
 
 

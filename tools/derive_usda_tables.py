@@ -51,7 +51,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import glob
 import io
 import json
 import os
@@ -69,6 +68,7 @@ import atexit
 import shutil
 
 from core import csv_proof, duck_spill  # noqa: E402  (after the sys.path insert above)
+from core.store_files import data_files  # noqa: E402 - never a loader's working file
 
 
 SOURCE = "usda"
@@ -244,8 +244,7 @@ def main() -> int:
         ap.error("--bucket is required unless --dry-run")
 
     store_dir = a.store or STORE
-    files = sorted(f.replace("\\", "/")
-                   for f in glob.glob(os.path.join(store_dir, "**", "*.parquet"), recursive=True))
+    files = sorted(f.replace("\\", "/") for f in data_files(store_dir))
     if not files:
         raise SystemExit(f"no parquet under {store_dir} — refusing to report an empty derive")
     n_store = len(files)          # parquet SHARDS, not tables -- see the summary comment

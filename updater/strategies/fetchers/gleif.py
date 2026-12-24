@@ -38,7 +38,7 @@ import zipfile
 import pyarrow.parquet as pq
 import requests
 
-from ... import config, blob
+from ... import config, blob, unrecorded
 from ...errors import TransientError
 from ..base import Result
 from ._common import Tally, finalize
@@ -130,7 +130,7 @@ def update(unit, since) -> Result:
 
     token, url, _rc = _latest(raise_transient=True)
     sidecar = _load_sidecar(out_dir)
-    before = blob.row_count(path) if blob.exists(path) else 0
+    before = blob.stored_rows(path) if blob.exists(path) else 0
 
     if sidecar.get("lei2") == token and before:
         return finalize(tally, before, since or None, source=SOURCE)   # current -> no_change
@@ -185,6 +185,7 @@ def update(unit, since) -> Result:
             return finalize(tally, before, since or None, source=SOURCE)
 
         # publish the parquet BYTES (no full-table materialisation)
+        unrecorded.before_write(path, None)
         with open(tmp_pq, "rb") as f:
             blob.write_bytes_atomic(path, f.read())
 

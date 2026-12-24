@@ -1,0 +1,161 @@
+"""A pass never asks a table for fewer series than the store holds for its last full period.
+
+The PxWeb-family fetchers (scb, ssb, statfin, hagstofa, stat_latvia, stat_slovenia, stat_estonia, bfs) and dst take one
+value of each dimension when a request is larger than a cell limit. For a table that was always stored that way this is
+its grain. For a table that was stored whole it is a break: the table grows over the limit, the request brings ONE
+series, the others stop, and the one new row moves the table's last date on, so that the others are never asked again.
+
+Width() answers three questions for one source:
+
+  read()  from the last date of each series: the last FULL period of each table and how many series it holds there. Last
+          dates that only ONE series has, after a date where FULL_MIN series or more end together, are not the last
+          full period. The fetcher's own table dates are set back to the full period, so the gap is asked again.
+  plan()  the requests for one table. The fetcher's own request passes unchanged when it can bring as many series as
+          are held, or when it already takes every value that the publisher lists (a table that LOST a value at the
+          publisher is asked and stored as it is now: nothing blocks it). Otherwise the same periods are asked in the
+          grain that is stored: a dimension of which the stored series have ONE value keeps that value, the others
+          are asked with every value; the oldest periods first, in parts below the publisher's own limit, at most
+          MAX_PARTS in one pass. A table whose stored keys carry the time dimension itself (rows from a time axis
+          that was read wrongly once) has no width that can be trusted: the fetcher's own request passes.
+          A table that read() set back gets the fetcher's own request from its newest stored date first, always: if
+          one series really goes on alone, it is never held up by the others. more() then takes a part that brings
+          this series alone as the answer that the others ended, and asks no other part.
+  Narrow  raised by plan() when one period in the stored grain is over the limit (for a table that was set back: only
+          booked, the own request goes). The stored rows stay, the last date
+          does not move, and the pass is partial and names the table with both counts until a person decides: a load
+          in parts, or the smaller grain on purpose.
+
+Not seen: a break where the last dates hold two series or more, and a table with fewer than FULL_MIN series. When a
+stop of the whole pass comes between two parts, the parts that came are asked again in a later pass."""
+from __future__ import annotations
+
+import datetime as dt
+import re
+from collections import Counter
+from math import prod
+
+from ...errors import TransientError
+
+FULL_MIN = 10
+MAX_PARTS = 12
+# Cells in one answer that a publisher allows, from `<api>/?config` (read 2026-12-24); ssb: from its API guide.
+PUBLISHER_CELLS = {"statfin": 120_000, "stat_slovenia": 50_000_000, "stat_estonia": 25_000_000, "ssb": 800_000}
+_DIM = re.compile(r":(?=[^:=]+=)")
+MOST_CELLS = 1_000_000       # of ours, for the memory and the time of one answer
+
+
+class Narrow(TransientError):
+    """The request would bring fewer series than are held, or the rows have the time axis in the key. The text names the
+    table; the callers book it."""
+
+
+class Width:
+    def __init__(self, source: str):
+        self.source = source
+        self.held: dict[str, int] = {}        # table -> series held in its last full period
+        self.keys: dict[str, list] = {}       # table -> the keys of these series
+        self.newest: dict[str, dt.date] = {}  # table that read() set back -> its newest stored date
+        self.left: dict[str, str] = {}        # table -> what this pass did not ask
+
+    def limit(self, ours: int) -> int:
+        """The publisher's limit less a tenth, never under the fetcher's own."""
+        return max(ours, min(PUBLISHER_CELLS.get(self.source, 0) * 9 // 10, MOST_CELLS))
+
+    def read(self, last: dict, table_of, dates: dict) -> None:
+        """`last`: {series_key: its last plausible date}. `dates`: the fetcher's {table: last date}, changed in place."""
+        ends: dict[str, Counter] = {}
+        for key, d in last.items():
+            ends.setdefault(table_of(key), Counter())[d] += 1
+        full: dict[str, dt.date] = {}
+        for table, n in ends.items():
+            self.newest.pop(table, None)
+            days = sorted(n, reverse=True)
+            alone = next((i for i, d in enumerate(days) if n[d] > 1), 0)        # the newest dates with one series each
+            if alone and n[days[alone]] >= FULL_MIN and dates.get(table) == days[0]:
+                full[table] = dates[table] = days[alone]
+                self.newest[table] = days[0]
+                print(f"[{self.source}] {table}: one series has rows after {days[alone]}, {n[days[alone]]:,} end there; "
+                      f"asked again from {days[alone]}", flush=True)
+            else:
+                full[table] = max(days[:2], key=n.get)
+            self.held[table] = n[full[table]]
+        self.keys.update({t: [] for t in full})
+        for key, d in last.items():
+            if full[t := table_of(key)] == d:
+                self.keys[t].append(key)
+
+    def _stored_values(self, table: str) -> dict:
+        """{dimension: its values in the stored keys `<table>:<code>=<value>:<code>=<value>`}"""
+        out: dict[str, set] = {}
+        for key in self.keys.get(table, ()):
+            for part in _DIM.split(key)[1:]:
+                code, _, value = part.partition("=")
+                out.setdefault(code, set()).add(value)
+        return out
+
+    def plan(self, table: str, query: list, variables: list, time_code, parse, ours: int) -> list:
+        """The PxWeb queries to send for `table`, the oldest periods first. `parse`: time code -> date or None."""
+        held = self.held.get(table, 0)
+        self.left.pop(table, None)
+        if held < 2:
+            return [query]
+        sizes = {v.get("code"): len(v.get("values") or []) for v in variables if v.get("values")}
+        asked = {q["code"]: q["selection"]["values"] for q in query}
+        dims = [c for c in asked if c != time_code]
+        n = prod(len(asked[c]) for c in dims)
+        if time_code not in asked or n >= held or all(len(asked[c]) >= sizes.get(c, 0) for c in dims):
+            return [query]
+        stored, listed = self._stored_values(table), {v.get("code"): list(v.get("values") or []) for v in variables}
+        if time_code in stored:
+            return [query]
+        values = {c: [x for x in listed[c] if x in stored[c]] or asked[c] if len(stored.get(c, ())) == 1 else listed[c]
+                  for c in dims}
+        full, limit = prod(len(values[c]) for c in dims), self.limit(ours)
+        step = limit // full
+        newest = self.newest.get(table)
+        if step < 1:
+            if newest:
+                self.left[table] = f"the gap of {held:,} series (one period is {full:,} cells, the limit {limit:,}) is"
+                return [query]
+            raise Narrow(f"{table}: {held:,} series held in the last full period, the request takes {n:,}; one period "
+                         f"in the stored grain is {full:,} cells, over the limit of {limit:,} - not asked, stored rows "
+                         f"kept, a person decides")
+        times = sorted(asked[time_code], key=lambda c: parse(c) or dt.date.max)
+        own = [c for c in times if newest and (parse(c) or dt.date.min) >= newest]
+        parts, most = [times[i:i + step] for i in range(0, len(times), step)], MAX_PARTS - bool(own)
+        if len(parts) > most:
+            self.left[table] = f"{sum(len(p) for p in parts[most:])} newer period(s)"
+        return [[{"code": c, "selection": {"filter": "item", "values": part if c == time_code else (
+            asked[c] if part is own else values[c])}} for c in asked] for part in ([own] if own else []) + parts[:most]]
+
+    def alone(self, table: str, rows: list) -> bool:
+        """A part of a table that was set back brought one series or none: the others ended there too, nothing is owed."""
+        if table not in self.newest or len({r[0] for r in rows}) > 1:
+            return False
+        self.left.pop(table, None)
+        return True
+
+    def more(self, table: str, queries: list, ask) -> list:
+        """The rows of the parts after the first. `ask(query)`: rows, or None for a refusal. The first part that does
+        not come ends the table for this pass: the parts before it are older, so no gap stands behind them."""
+        rows: list = []
+        for i, q in enumerate(queries):
+            try:
+                got = ask(q)
+            except TransientError as e:
+                if type(e) is not TransientError:
+                    raise                    # a stop of the whole pass (a long Retry-After, the budget): the fetcher's own
+                got = None
+                print(f"[{self.source}] {table}: part {i + 2} did not come - {str(e)[:120]}", flush=True)
+            if got is None:
+                self.left[table] = f"{len(queries) - i} of {len(queries) + 1} parts"
+                break
+            if self.alone(table, got):
+                break
+            rows += got
+        return rows
+
+    def book(self, tally, table: str) -> None:
+        """Say in the tally what plan() or more() left for a later pass."""
+        if table in self.left:
+            tally.deferred_unit(f"{table}: {self.left.pop(table)} not asked yet")

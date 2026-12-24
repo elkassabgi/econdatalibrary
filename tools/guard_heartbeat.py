@@ -422,7 +422,33 @@ def _sec_edgar_problem(rec, now) -> "str | None":
     return None
 
 
-GUS_DBW_DIR = os.path.join(ROOT, "data", "clean_full", "gus_dbw")
+def _sending_closed_beat() -> dict:
+    """{source: the day} for the crawled sources whose files are not sent now (core/crawl_out.py may_send). Never raises."""
+    try:
+        from core import crawl_out                           # noqa: PLC0415
+        return {s: crawl_out.closed_since(s) for s in sorted(crawl_out.JOBS) if not crawl_out.may_send(s)}
+    except Exception as e:                                   # noqa: BLE001 - the beat must go out regardless
+        return {"?": f"not known ({type(e).__name__})"}
+
+
+def _not_prepared_beat() -> dict:
+    """{job: its line} for the crawlers that stopped with exit 4 (core/crawl_out.py begin). The guard does not start them
+    again, so without this line in the mail they would stand still in silence. Never raises."""
+    out = {}
+    try:
+        from core import crawl_out                           # noqa: PLC0415
+        jobs = sorted(crawl_out.JOBS.items())
+    except Exception as e:                                   # noqa: BLE001 - the beat must go out regardless
+        return {"?": f"not known ({type(e).__name__})"}
+    for source, job in jobs:
+        try:
+            with open(crawl_out.not_prepared_mark(source), encoding="utf-8") as fh:
+                out[job] = fh.read(600).strip() or "the mark is empty"
+        except FileNotFoundError:
+            pass
+        except Exception as e:                               # noqa: BLE001 - the beat must go out regardless
+            out[job] = f"its mark could not be read ({type(e).__name__})"
+    return out
 
 
 def _gus_dbw_beat(gus_dir: "str | None" = None) -> dict:
@@ -431,7 +457,8 @@ def _gus_dbw_beat(gus_dir: "str | None" = None) -> dict:
     never reach the owner (R1938). Never raises: a fault is `unreadable`, never "0 owed"."""
     try:
         from jobs.gus_dbw_refresh import publish_summary     # noqa: PLC0415
-        return publish_summary(gus_dir or GUS_DBW_DIR)
+        from core import crawl_out                           # noqa: PLC0415
+        return publish_summary(gus_dir or crawl_out.out_dir("gus_dbw"))
     except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
         return {"measured_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                 "unreadable": f"{type(e).__name__}: {e}"[:200]}
@@ -712,6 +739,8 @@ def publish(stall_check: bool = False) -> int:
     body["launcher_watchdog"] = _launcher_watchdog_beat()
     body["gus_dbw"] = _gus_dbw_beat()
     body["local_publish"] = _local_publish_beat()
+    body["crawlers_not_prepared"] = _not_prepared_beat()
+    body["sending_closed"] = _sending_closed_beat()
     if stall_check:
         body["scheduler_stall"] = _stall_summary()
     data = json.dumps(body, indent=2).encode("utf-8")

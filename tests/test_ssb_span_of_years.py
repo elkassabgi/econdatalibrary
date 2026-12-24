@@ -92,6 +92,16 @@ def test_a_marked_period_does_not_hide_another_one_of_its_date(monkeypatch, held
     assert ssb._newer_codes(listed, ssb._per_table_max("x")["T"]) == asked
 
 
+@pytest.mark.parametrize("marks, held", [(("", "Ny"), 3), (("Ny",), 3), (("",), 3)])
+def test_the_width_of_a_table_does_not_count_a_marked_period_beside_the_plain_one(monkeypatch, marks, held):
+    keys = [key(r, m) for r in ("0101", "0301", "1902") for m in marks]
+    stored = pa.table({"series_key": keys, "obs_date": [dt.date(2024, 12, 31)] * len(keys), "value": [1.0] * len(keys)})
+    monkeypatch.setattr(ssb.blob, "exists", lambda p: True)
+    monkeypatch.setattr(ssb.blob, "read_table", lambda p: stored)
+    ssb._per_table_max("x")
+    assert ssb._WIDTH.held["T"] == held
+
+
 def test_the_job_judges_the_labels_in_their_own_list():
     j = table(["1986-1987"], [1], ("0301",))
     j["dimension"]["Tid"]["category"]["label"] = {"1986-1987": "1986/1987"}
@@ -140,3 +150,41 @@ def test_a_tail_answer_with_one_of_two_spans_keeps_its_mark(monkeypatch, tmp_pat
     monkeypatch.setattr(ssb, "_post_data", lambda sess, tid, body: table(["2024-2026"], [7], ("0301",)))
     ssb.update(None, None)
     assert "SSB:AaSpan:Region=0301:ContentsCode=Felt:period_mark=2024-2026" in pq.read_table(tmp_path / "grp_Aa.parquet").column("series_key").to_pylist()
+
+
+def test_the_width_guard_counts_a_marked_period_as_the_same_series(monkeypatch):
+    """12 regions with 2023 and a provisional 2024 are 12 series for _table_width, not 24, and 2024 stays open."""
+    rows = [(key(f"{r:04d}", m), dt.date(y, 12, 31)) for r in range(12) for y, m in ((2023, ""), (2024, ""), (2024, "Forel\u00f8pig"))]
+    stored = pa.table({"series_key": [r[0] for r in rows], "obs_date": [r[1] for r in rows], "value": [1.0] * len(rows)})
+    monkeypatch.setattr(ssb.blob, "exists", lambda p: True)
+    monkeypatch.setattr(ssb.blob, "read_table", lambda p: stored)
+    assert ssb._per_table_max("x")["T"] == dt.date(2024, 12, 31)
+    assert ssb._WIDTH.held["T"] == 12 and sorted(ssb._WIDTH.keys["T"]) == [key(f"{r:04d}") for r in range(12)]
+
+
+def test_the_width_guard_asks_the_parts_of_a_table_of_spans_in_the_order_of_their_dates(monkeypatch, tmp_path):
+    """The table grew over the limit. Its spans are asked in parts, the oldest first, and each part knows the whole time list."""
+    regions, times = [f"{r:04d}" for r in range(12)], ["2025-2026", "2024-2026", "2024-2025", "2023-2024"]
+    monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
+    monkeypatch.setattr(ssb.config, "source_dir", lambda source: str(tmp_path))
+    monkeypatch.setattr(ssb, "_load_catalog", lambda out_dir: [{"id": "AaSpan"}])
+    monkeypatch.setattr(ssb, "_group_of", lambda tid: "Aa")
+    monkeypatch.setattr(ssb, "RATE", 0)
+    monkeypatch.setattr(ssb, "MAX_CELLS", 20)
+    monkeypatch.setattr(ssb._WIDTH, "limit", lambda ours: 12)
+    pq.write_table(pa.table({"series_key": [f"SSB:AaSpan:Region={r}:ContentsCode=Felt" for r in regions], "obs_date": [dt.date(2023, 12, 31)] * 12,
+                             "value": [1.0] * 12}), tmp_path / "grp_Aa.parquet")
+    monkeypatch.setattr(ssb, "_get_meta", lambda sess, tid: {"variables": [
+        {"code": "Region", "values": regions}, {"code": "ContentsCode", "values": ["Felt"]}, {"code": "Tid", "time": True, "values": times}]})
+    asked = []
+
+    def post(sess, tid, body):
+        q = {x["code"]: x["selection"]["values"] for x in body["query"]}
+        asked.append(q["Tid"])
+        return table(q["Tid"], [times.index(c) for _ in q["Region"] for c in q["Tid"]], q["Region"])
+    monkeypatch.setattr(ssb, "_post_data", post)
+    ssb.update(None, None)
+    assert asked == [["2024-2026"], ["2024-2025"], ["2025-2026"]]
+    got = pq.read_table(tmp_path / "grp_Aa.parquet").column("series_key").to_pylist()
+    marks = {m: sum(k.endswith(m) for k in got) for m in ("=Felt", ":period_mark=2024-2025", ":period_mark=2024-2026", ":period_mark=2025-2026")}
+    assert marks == {"=Felt": 24, ":period_mark=2024-2025": 12, ":period_mark=2024-2026": 12, ":period_mark=2025-2026": 0}

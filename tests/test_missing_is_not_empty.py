@@ -557,6 +557,7 @@ def test_worldbank_wdi_passes_share_one_cycle(here, monkeypatch):
     from updater.strategies.fetchers import worldbank_wdi as m
     d, asked = here(m), []
     _store(d / "worldbank_wdi.parquet", ["WDI:GONE:FRA"])
+    monkeypatch.setattr(m, "BATCH", 1)                       # one by one: what this test is about
     monkeypatch.setattr(m, "_country_map", lambda: {})
     monkeypatch.setattr(m, "_list_indicators", lambda: ["A", "B", "C", "GONE"])
     monkeypatch.setattr(m, "_window", lambda path, since: (2020, 2026))
@@ -579,6 +580,7 @@ def test_worldbank_wdi_a_merge_that_raises_leaves_every_indicator_owed(here, mon
     from updater.strategies.fetchers import worldbank_wdi as m
     here(m)
     asked = []
+    monkeypatch.setattr(m, "BATCH", 1)                       # one by one: what this test is about
     monkeypatch.setattr(m, "_country_map", lambda: {})
     monkeypatch.setattr(m, "_list_indicators", lambda: ["A", "B"])
     monkeypatch.setattr(m, "_get_json", lambda url, params: asked.append(url.rsplit("/", 1)[1]) or [
@@ -613,6 +615,7 @@ def test_worldbank_wdi_a_refused_merge_of_a_part_of_the_list_marks_nothing(here,
     from updater.strategies.fetchers import worldbank_wdi as m
     here(m)
     asked = []
+    monkeypatch.setattr(m, "BATCH", 1)                       # one by one: what this test is about
     monkeypatch.setattr(m, "_country_map", lambda: {})
     monkeypatch.setattr(m, "_list_indicators", lambda: ["A", "B", "C"])
     monkeypatch.setattr(m, "_get_json", lambda url, params: asked.append(url.rsplit("/", 1)[1]) or [

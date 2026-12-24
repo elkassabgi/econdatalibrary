@@ -39,6 +39,8 @@ from updater import run as runmod  # noqa: E402
 from test_digest_in_progress import CASES, _gate, _send, _write_state  # noqa: E402
 from test_updater_phase1 import fake_r2  # noqa: E402, F401  (a fixture: the stand-in store)
 
+pytestmark = pytest.mark.usefixtures("healthy_values")
+
 REFUSED = ["The record of this run was not saved, because another updater or tool saved its record first.",
            "The data that this run published stays published.",
            "The times and results that this run recorded are lost. These sources are checked again when they "
