@@ -185,8 +185,10 @@ def test_apply_runs_only_on_the_live_catalogue_after_t0_and_beside_no_pass(live,
         _apply()
     lock.unlink()
     monkeypatch.setattr(cp, "LIVE_STORE_ROOT", str(live / "elsewhere"))
-    with pytest.raises(R.Refused, match="the catalogue is"):
+    with pytest.raises(cutover.NotLiveCheckout, match="the code's own checkout is"):     # the lock refuses first (R1253)
         _apply()
+    with pytest.raises(R.Refused, match="the catalogue is"):                             # and so does the tool's own check
+        R.quiet(str(_db(live)))
     (live / "CUTOVER").unlink()
     with pytest.raises(R.Refused, match="after the T0 flag"):
         _apply()
