@@ -175,6 +175,7 @@ def w(tmp_path, monkeypatch):
     for src in p.SOURCES:
         (tmp_path / "work" / src).mkdir(parents=True)
         (tmp_path / "work" / src / "never_publish.txt").write_text("")
+    (tmp_path / "work" / "ENABLED").write_text("")
     yield W()
     writer_lock.release("publish_cbs_nl")
     writer_lock.release("publish_gus_dbw")
@@ -510,6 +511,23 @@ def test_nothing_is_uploaded_before_the_limit_is_measured_and_the_list_of_a_pers
     with pytest.raises(SystemExit, match="never_publish"):
         w.run("--apply")
     assert w.store.log == []
+
+
+@pytest.mark.parametrize("source", ["cbs_nl", "gus_dbw"])
+def test_an_upload_by_hand_needs_the_ENABLED_file_too_and_a_rollback_does_not(w, source):
+    if source == "cbs_nl":
+        w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+        old = w.store.o[w.pk("T")]["b"]
+        assert w.run("--apply") == 0 and w.last("T")["state"] == "PUBLISHED"
+        w.store.log.clear()
+    w.source = source
+    (w.work / "ENABLED").unlink()
+    with pytest.raises(SystemExit, match="no ENABLED file"):
+        w.run("--apply")
+    assert w.store.log == []
+    if source == "cbs_nl":
+        assert w.run() == 0, "a dry run needs no file"
+        assert w.run("--rollback", "T", "--apply") == 0 and w.store.o[w.pk("T")]["b"] == old
 
 
 def test_the_shipped_limit_is_the_measured_one():

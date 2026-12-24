@@ -61,7 +61,8 @@ BEFORE THE FIRST UPLOAD a person does three things; until then --apply refuses, 
   * the limit of changed values: take it from a full dry run, set MAX_CHANGED and the source's line in LIMIT_MEASURED, by a reviewed commit;
   * <work>/<source>/never_publish.txt: one table and the reason per line (an empty file = none). Such a table is never
     uploaded and never listed in the catalogue, by nobody. A missing file stops the uploads: it could be a lost one;
-  * <work>/ENABLED.
+  * <work>/ENABLED: each --apply asks for it, by hand too. While it exists, the round starts by itself after a pass; so for a
+    first upload by hand make it just before the run and take it away after it. --rollback works without it.
 A table that was in the catalogue and is not there now was taken out by somebody: it is not new, it waits for a person.
 
 TIME. --max-hours is for the whole run, all sources together, waiting included. Between two tables, and between two files of
@@ -1103,7 +1104,7 @@ def switched_off(a, work: str, cut: bool) -> str:
             Hours(HOURS_FILE)
         except Exception as e:                                        # noqa: BLE001 - it would hold the lock at a wrong hour
             return f"no usable hours of the passes in configs/desktop_passes.json ({type(e).__name__}: {str(e)[:120]})"
-    if a.round and not os.path.exists(os.path.join(a.work, "ENABLED")):
+    if not os.path.exists(os.path.join(a.work, "ENABLED")):
         return "no ENABLED file"
     if not LIMIT_MEASURED.get(a.source):
         return f"the limit of changed values is not measured for {a.source} (LIMIT_MEASURED)"
