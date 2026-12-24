@@ -343,9 +343,36 @@ def test_the_off_machine_check_fails_on_a_false_verdict(monkeypatch, capsys):
         assert GH.check_url("https://e.example/v1/guard-heartbeat", 45, require_sec_edgar=True) == 1, "t0_ready: red"
 
 
-def test_t0_ready_reads_the_route_strictly():
-    src = open(os.path.join(ROOT, "tools", "selfhost", "t0_ready.py"), encoding="utf-8").read()
-    # T0 item B3 added require_statcan=True beside it (the route must report the statcan lane too)
-    # and B36 require_desktop_pass=True
-    assert ("check = functools.partial(guard_heartbeat.check_url, require_sec_edgar=True, require_statcan=True,\n                                  require_desktop_pass=True)"
-            in src)
+def test_t0_ready_reads_the_route_strictly(monkeypatch, capsys):
+    """By behaviour, not by the text of the call: the real heartbeat_reader with the real check_url passes a route that
+    reports every field as healthy, and refuses it when any one field is absent, null or false."""
+    import inspect                                             # noqa: PLC0415
+    import io                                                  # noqa: PLC0415
+    import urllib.request                                      # noqa: PLC0415
+    fields = {"require_sec_edgar": "sec_edgar_local_ok",       # AR-210
+              "require_statcan": "statcan_lane_ok",            # T0 item B3
+              "require_desktop_pass": "desktop_pass_ok",       # B36
+              "require_daily_gate": "daily_gate_ok",           # B39
+              "require_catalogue_swap": "catalogue_swap_ok"}   # B42
+    asked = {p for p in inspect.signature(GH.check_url).parameters if p.startswith("require_")}
+    assert asked == set(fields), "a new requirement of check_url needs its field here, and t0_ready must ask for it"
+    good = {"utc": dt.datetime.now(dt.timezone.utc).isoformat(), "table_ok": True, "jobs_alive": 1, "jobs_tracked": 1,
+            **{f: True for f in fields.values()}}
+
+    def gh(cmd, **kw):
+        out = "https://e.example/v1/guard-heartbeat" if "variable" in cmd else \
+            json.dumps([{"name": "w", "path": ".github/workflows/selfhost-watch.yml", "state": "active"}])
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+    monkeypatch.setattr(T, "_runs_the_heartbeat_check", lambda text: True)     # the workflow has its own tests
+    monkeypatch.setattr(T, "_is_reviewed_workflow", lambda text: True)
+
+    def ready(body) -> bool:
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=60: io.BytesIO(json.dumps(body).encode()))
+        return T.heartbeat_reader(gh)[0]
+    assert ready(good) is True, "the control"
+    for field in fields.values():
+        capsys.readouterr()
+        assert ready({k: v for k, v in good.items() if k != field}) is False, f"{field} absent"
+        assert "UNREPORTED" in capsys.readouterr().out, field
+        assert ready({**good, field: None}) is False, f"{field} null"
+        assert ready({**good, field: False}) is False, f"{field} false"
