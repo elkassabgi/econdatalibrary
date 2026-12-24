@@ -16,7 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 @pytest.fixture
-def paths(tmp_path, monkeypatch):
+def paths(tmp_path, monkeypatch, live_checkout):
     checkout, build = tmp_path / "checkout" / "catalog.db", tmp_path / "live" / "catalog" / "catalog.db"
     for p, name in ((checkout, "checkout"), (build, "build")):
         p.parent.mkdir(parents=True)
@@ -116,6 +116,50 @@ def test_a_second_process_is_refused_not_queued(paths):
         p.wait()
     with cp.writer_lock():                               # free again once the holder is gone
         pass
+
+
+def test_the_waiting_lock_waits_for_the_holder_and_leaves_no_marker(paths, capsys):
+    """T0 plan B36, review round 4, M1: the pass waits for the holder, asks for the lock with a marker, and gives up in
+    bounded time; a refusal that is not "another process holds" is never waited for."""
+    lock = str(paths / "live" / "state" / "writer.lock")
+    want = lock + ".want"
+    mine = (lock, cutover.FLAG_PATH, cp.BUILD_PATH, cp.CHECKOUT_PATH)
+    p = subprocess.Popen([sys.executable, "-B", "-c", HOLDER, ROOT, *mine], stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "|".join(mine) and p.stdout.readline().strip() == "held"
+        t0 = time.monotonic()
+        with pytest.raises(cutover.CutoverRefused, match="another process"):
+            with cp.waiting_writer_lock(max_wait_s=1.0, step_s=0.2):
+                pytest.fail("held by another process")
+        assert 0.9 < time.monotonic() - t0 < 10 and not os.path.exists(want)
+        seen = []
+
+        def nap(s, real=time.sleep):
+            seen.append(os.path.exists(want))
+            p.kill()
+            p.wait()
+            real(0.2)
+        cp.time.sleep, old = nap, cp.time.sleep
+        try:
+            with cp.waiting_writer_lock(max_wait_s=30, step_s=0.2):
+                assert cp._held is not None and not os.path.exists(want)
+        finally:
+            cp.time.sleep = old
+        assert seen and all(seen), "the marker is there while it waits"
+    finally:
+        p.kill()
+        p.wait()
+    assert cp._held is None and "taken after the wait" in capsys.readouterr().out
+    with pytest.raises(ZeroDivisionError):                # an error inside is raised, and the lock is let go
+        with cp.waiting_writer_lock():
+            1 / 0
+    assert cp._held is None
+    with cp.writer_lock():
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="already held"):
+            with cp.waiting_writer_lock(max_wait_s=30):
+                pass
+        assert time.monotonic() - t0 < 5
 
 
 TORN = r"""
@@ -266,6 +310,11 @@ import sys, time
 sys.path.insert(0, {root!r})
 from core import catalog_path as cp, cutover
 cp.LOCK_PATH, cp.BUILD_PATH, cutover.FLAG_PATH = {lock!r}, {build!r}, {flag!r}
+# after T0 the lock is the LIVE checkout's only (R1253): this script's own checkout plays it
+import os
+cp.LIVE_STORE_ROOT = {root!r}
+for _v in ("ECONDL_DATA", "ECONDL_CATALOG", "ECONDL_ROOT", "AQUEDUCT_DATA_ROOT"):
+    os.environ.pop(_v, None)
 cp.write_session_for_process()
 c = cp.connect(write=True)
 c.execute("INSERT INTO which VALUES ('script')")
@@ -695,3 +744,48 @@ def test_no_new_file_names_catalog_db_outside_the_resolver():
     assert found - legacy == set(), "new files name catalog.db: open it through core.catalog_path.connect"
     gone = legacy - found
     assert not gone, f"these no longer name catalog.db - remove them from {LEGACY}: {sorted(gone)}"
+
+
+def test_after_t0_the_writer_lock_refuses_a_non_live_checkout_before_opening_the_lock(paths, monkeypatch):
+    """R1253: one check in writer_lock() covers every catalogue writer (57 files) - and a refused run never
+    holds the machine-wide lock, not even for a moment (the lock file is not even created)."""
+    from updater import blob
+    (paths / "CUTOVER").write_text("")
+    monkeypatch.setattr(blob, "_code_root", lambda: str(paths / "a_worktree"))
+    blob._live_checkout_ok.clear()
+    for enter in (cp.writer_lock, cp.write_session):
+        with pytest.raises(cutover.CutoverRefused, match="R1203"):
+            with enter():
+                pass
+    assert not os.path.exists(cp.LOCK_PATH), "the lock file was opened before the refusal"
+
+
+@pytest.mark.parametrize("root", ["config.ROOT", "config.DATA_ROOT", "ECONDL_DATA", "ECONDL_CATALOG"])
+def test_after_t0_the_writer_lock_refuses_a_live_checkout_that_reads_another_root(paths, monkeypatch, root):
+    """Round 5 N3: the code root alone is not the rule. A run from the LIVE checkout whose ECONDL_ROOT / data root /
+    ECONDL_DATA / ECONDL_CATALOG points at a worktree still publishes the worktree's data - refused, before the lock."""
+    from updater import blob, config
+    (paths / "CUTOVER").write_text("")
+    elsewhere = paths / "a_worktree"
+    (elsewhere / "data" / "clean_full").mkdir(parents=True)
+    if root == "config.ROOT":
+        monkeypatch.setattr(config, "ROOT", str(elsewhere))
+    elif root == "config.DATA_ROOT":
+        monkeypatch.setattr(config, "DATA_ROOT", str(elsewhere / "data" / "clean_full"))
+    elif root == "ECONDL_DATA":
+        monkeypatch.setenv("ECONDL_DATA", str(elsewhere / "data" / "clean_full"))
+    else:
+        monkeypatch.setenv("ECONDL_CATALOG", str(elsewhere / "catalog.db"))
+    blob._live_checkout_ok.clear()
+    with pytest.raises(cutover.CutoverRefused, match=re.escape(root)):
+        with cp.writer_lock():
+            pass
+    assert not os.path.exists(cp.LOCK_PATH), "the lock file was opened before the refusal"
+
+
+def test_negative_control_the_live_checkout_with_live_roots_takes_the_writer_lock(paths):
+    from updater import blob
+    (paths / "CUTOVER").write_text("")
+    blob._live_checkout_ok.clear()
+    with cp.writer_lock():
+        assert os.path.exists(cp.LOCK_PATH)

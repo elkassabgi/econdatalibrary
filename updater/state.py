@@ -203,6 +203,17 @@ class StateStore:
             # stderr: a read-purpose caller (health --json) prints JSON on stdout (R1201 finding 6)
             print(f"[state] migrated {self.path}: {moved}", file=sys.stderr, flush=True)
 
+    @classmethod
+    def read_only(cls, path: str | None = None) -> "StateStore":
+        """The same readers over a connection that CANNOT write (mode=ro): no folder, no file, no DDL, no journal
+        change and no migration, so it needs no writer lock and waits for no pass (T0 plan B39, C10). A missing file
+        raises. A write through it raises sqlite3.OperationalError."""
+        store = cls.__new__(cls)
+        store.path = path or config.STATE_DB
+        store.db = sqlite3.connect("file:" + str(store.path).replace("\\", "/") + "?mode=ro", uri=True, timeout=60)  # plain-open: the updater's state.db, read-only
+        store.db.row_factory = sqlite3.Row
+        return store
+
     def close(self):
         self.db.close()
 
@@ -422,11 +433,15 @@ class StateStore:
         """One more crash of this source's drain: the last reason, the first and last time, and how many."""
         reason = " ".join(no_request_query(reason).split())[:200].encode("ascii", "backslashreplace").decode()
         now = now_utc()
-        self.db.execute(
-            "INSERT INTO csv_drain_crash(source_id,reason,first_utc,last_utc,crashes) VALUES(?,?,?,?,1) "
-            "ON CONFLICT(source_id) DO UPDATE SET reason=excluded.reason, last_utc=excluded.last_utc, "
-            "crashes=csv_drain_crash.crashes+1, quiet=0", (source_id, reason, now, now))
-        self.db.commit()
+        try:
+            self.db.execute(
+                "INSERT INTO csv_drain_crash(source_id,reason,first_utc,last_utc,crashes) VALUES(?,?,?,?,1) "
+                "ON CONFLICT(source_id) DO UPDATE SET reason=excluded.reason, last_utc=excluded.last_utc, "
+                "crashes=csv_drain_crash.crashes+1, quiet=0", (source_id, reason, now, now))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()          # an open transaction would keep the next connection out
+            raise
 
     def note_csv_drain_quiet(self, source_id):
         """One more drain that tried ids without a crash; after CSV_DRAIN_QUIET of them the crash row goes away."""
@@ -454,13 +469,14 @@ class StateStore:
 
     def book_coverage(self, spans: dict, refused: dict):
         """In one transaction: owe {series_id: (start, end)}, and keep {series_id: reason} as refused. The newest CSV
-        of an id decides, so a refused id owes nothing any more."""
+        of an id decides, so a refused id owes nothing any more. noted_utc keeps the FIRST booking: the mail reads how
+        long a date waits, and a daily source books its ids again each day."""
         now = now_utc()
         try:
             self.db.executemany(
                 "INSERT INTO coverage_owed(series_id,start_date,end_date,noted_utc) VALUES(?,?,?,?) "
-                "ON CONFLICT(series_id) DO UPDATE SET start_date=excluded.start_date, end_date=excluded.end_date, "
-                "noted_utc=excluded.noted_utc", [(s, lo, hi, now) for s, (lo, hi) in spans.items()])
+                "ON CONFLICT(series_id) DO UPDATE SET start_date=excluded.start_date, end_date=excluded.end_date",
+                [(s, lo, hi, now) for s, (lo, hi) in spans.items()])
             self._coverage_refuse(refused, now)
             self.db.commit()
         except BaseException:
@@ -780,6 +796,16 @@ class StateStore:
             if d is not None and sid in est and d > est[sid]:
                 est[sid] = d
         return est
+
+    def worst_finished_run(self, sample=5) -> dict:
+        """{source_id: seconds} - the longest of the last `sample` runs that ended by themselves. The watchdog of a desktop
+        pass takes its limit from it (updater/pass_plan.step_limit_min). A killed run is left out: its time IS the limit of
+        that day, so with it the limit of a unit that hangs would double each day, until it takes the whole pass."""
+        return {sid: d or 0.0 for sid, d in self.db.execute(
+            "SELECT source_id, MAX(dur_s) FROM ("
+            "  SELECT source_id, dur_s, ROW_NUMBER() OVER (PARTITION BY source_id ORDER BY id DESC) AS rn"
+            "  FROM runs WHERE COALESCE(status, '') NOT IN ('window_stopped', 'killed_external')"
+            ") WHERE rn <= ? GROUP BY source_id", (sample,))}
 
     def last_real_duration(self) -> dict:
         """{source_id: dur_s of its newest ok / no_change / partial / killed_external run} - the newest attempt that

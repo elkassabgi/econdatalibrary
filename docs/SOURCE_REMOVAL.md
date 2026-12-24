@@ -29,6 +29,13 @@ If such a source must go because of its licence, its CSVs are the only copy, and
 
 For a source that has parquet files, `--purge-csv-prefix` does not check that each CSV is in them.
 
+## The nightly backup
+
+The backup holds some single files of the store by name (`STORE_FILES` in `tools/selfhost/backup_restore.py`: table lists, split
+maps, the shard parents). After T0 there is nothing to do: the removal log names the source and its folder is gone, so the next
+set does not ask for its files. A removal before T0 writes no log: take the lines of the source out of `STORE_FILES`, or each
+set after T0 has the alarm `files_left_out`.
+
 ## The rows are not gone after it
 
 After a removal for a licence, the publisher's rows still lie in these places. The tool does not clean them:

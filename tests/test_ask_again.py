@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 import sys
 
 import pytest
@@ -102,6 +103,12 @@ def test_the_longest_wait_goes_first_and_the_cap_is_three():
 def test_the_sum_of_the_costs_has_a_limit_and_a_cheap_unit_still_passes():
     row = [_c("a", 90, 600.0), _c("b", 80, 590.0), _c("c", 70, 30.0), _c("d", 60, 5.0)]
     assert ask_again.choose(row) == {"a", "b", "d"}
+
+
+def test_what_an_earlier_process_of_the_pass_asked_counts_in_both_limits():
+    row = [_c("a", 90, 500.0), _c("b", 80, 100.0), _c("c", 70, 1.0)]
+    assert ask_again.choose(row, [1.0]) == {"a", "b"} and ask_again.choose(row, [1.0, 1.0, 1.0]) == set()
+    assert ask_again.choose(row, [500.0, 300.0]) == {"b"}, "a does not fit in the sum"
 
 
 # ---- a whole pass of the updater, with a clock
@@ -236,7 +243,7 @@ def test_an_error_in_the_rule_leaves_the_regular_schedule(rig, monkeypatch, caps
     a, b = rig.src[:2]
     rig.seed(a, 400)
     rig.seed(b, 100)
-    monkeypatch.setattr(ask_again, "choose", lambda looks: 1 / 0)
+    monkeypatch.setattr(ask_again, "choose", lambda *a: 1 / 0)
     assert rig.tick() == [a]
     assert "QUIET UNITS: error ZeroDivisionError; the regular schedule decides" in capsys.readouterr().out
 
@@ -251,3 +258,182 @@ def test_the_report_and_the_mail_show_the_lines():
     for name in ("health.py", "send_digest.py"):
         with open(os.path.join(ROOT, "updater", name), encoding="utf-8") as f:
             assert "ask_again_lines(" in f.read(), name
+
+
+# ---- after T0: only the big pass opens a unit that is not due (updater/pass_plan.py quiet_guests)
+DAY, NEXT = "2027-01-12", "2027-01-13"
+
+
+@pytest.fixture
+def after_t0(rig, tmp_path, monkeypatch):
+    """Four annual sources of the small pass and one of the big pass; go() is one pass as the launcher starts it."""
+    from updater import pass_plan as P
+    settings, *small, big = P.load_settings(), *rig.src
+    reg = registry.load()
+    keep = {e["source_id"]: {k: v for k, v in e.items() if k not in ("desktop_pass", "paused")} for e in reg["sources"]
+            if e["source_id"] in rig.src}
+    for e in keep.values():
+        e.update(live=True)
+    keep[big]["desktop_pass"] = "big"
+    reg["sources"] = list(keep.values())
+    monkeypatch.setattr(registry, "load", lambda *a, **k: reg)
+    monkeypatch.setattr(registry, "validate", lambda *a, **k: [])
+    monkeypatch.setattr(P, "UNITS_FILE", str(tmp_path / "units.json"))
+    monkeypatch.setenv("AQUEDUCT_RUN_BUDGET_MIN", "600")
+    now = [T0]
+    monkeypatch.setattr(orchestrate, "now_utc", lambda: now[0].isoformat())
+    plain = rig.f.update
+
+    class A:
+        s, b, minutes, store, asked = small, big, {}, rig.store, []
+
+        @staticmethod
+        def seed(sid, days, day=DAY):
+            at = P.clock(day, "12:00", settings) - dt.timedelta(days=days)
+            iso = at.isoformat(timespec="seconds")
+            rig.store.upsert_unit(sid, "_all", strategy="overwrite_if_changed", status="no_change", last_success_utc=iso,
+                                  last_attempt_utc=iso, last_obs_date="2024-12-31")
+            rig.store.log_run(sid, "_all", "no_change", obs=0, dur_s=10.0)
+
+        @staticmethod
+        def go(name, hhmm, day=DAY, dry=False, **kw):
+            now[0] = P.clock(day, hhmm, settings)
+            rig.f.fetched.clear()
+            orchestrate.run_once(sources=P.ids_of(reg["sources"], name), store=rig.store, blob=None, dry=dry, scheduled=True,
+                                 desktop_pass=name, pass_day=day, **kw)
+            return list(rig.f.fetched)
+
+        @staticmethod
+        def book(name="big", day=DAY):
+            return P.read_units()["days"][day][name]
+
+    def update(unit, since):
+        now[0] += dt.timedelta(minutes=A.minutes.get(unit.source_id, 1))
+        return plain(unit, since)
+    monkeypatch.setattr(rig.f, "update", update)
+    for s in rig.src:                                                    # nothing to do, until a test says otherwise
+        A.seed(s, 5)
+    return A
+
+
+def test_the_big_pass_asks_a_quiet_unit_of_the_small_pass_and_the_book_says_why(after_t0, capsys):
+    a = after_t0
+    quiet, due, fresh = a.s[:3]
+    a.seed(quiet, 40), a.seed(due, 400), a.seed(fresh, 5), a.seed(a.b, 400)
+    assert a.go("small", "06:00") == [due], "the small pass opens only what is due"
+    assert "extra" not in a.book("small") and quiet not in a.book("small")["due"]
+    assert not re.search("ASK AGAIN|QUIET UNITS", capsys.readouterr().out), "the small pass does not even look"
+    assert a.go("big", "14:00") == [a.b, quiet], "what is due comes first"
+    rec, out = a.book(), capsys.readouterr().out
+    assert rec["extra"] == {quiet: "asked again"} and sorted(rec["finished"]) == sorted([a.b, quiet])
+    assert f"; {quiet} was not due: asked again" in out and "2 due, 2 opened, 0 not reached" in out
+    assert fresh not in out, "a unit that nobody may open gives no line in the big pass"
+
+
+def test_a_unit_that_is_due_stays_with_the_small_pass(after_t0):
+    a = after_t0
+    a.seed(a.s[0], 400), a.seed(a.b, 5)
+    assert a.go("big", "14:00") == [] and a.book()["due"] == []
+    assert a.go("small", "06:00", NEXT) == [a.s[0]]
+
+
+@pytest.mark.parametrize("how", ["asked again", "release"])
+def test_one_unit_is_not_opened_by_two_passes_on_one_day(after_t0, monkeypatch, how):
+    """The small pass opened it today: once with its try in the state, once killed, so that only the book knows it."""
+    a = after_t0
+    if how == "release":
+        monkeypatch.setattr(orchestrate, "_has_question", lambda unit: unit.source_id in a.s[:3])
+        monkeypatch.setattr(orchestrate, "_release_check", lambda strat, unit, *x: a.asked.append(unit.source_id) or True)
+    in_state, killed, free = a.s[:3]
+    for s in (in_state, killed):
+        a.seed(s, 400)
+    a.seed(free, 40), a.seed(a.b, 5)
+    assert a.go("small", "06:00") == [in_state, killed] and a.asked == [], "the small pass never asks for a release"
+    a.seed(killed, 40)                                                   # its try of today is not in the state
+    assert a.go("big", "14:00") == [free] and a.book()["extra"] == {free: how}
+    assert a.go("big", "19:00") == [], "a second process of the same pass does not open it again"
+    assert set(a.asked) <= {free}
+
+
+@pytest.mark.parametrize("cost, first, both", [(10.0, 2, 3), (500.0, 1, 2)])
+def test_the_limits_of_the_pass_hold_when_it_runs_in_two_processes(after_t0, monkeypatch, capsys, cost, first, both):
+    """Turn 2 cuts the big pass after one or two asks. The process after it has only what is left: three asks, 1,200 s."""
+    a = after_t0
+    monkeypatch.setattr(a.store, "run_cost_estimate", lambda *x, **k: dict.fromkeys([*a.s, a.b], cost))
+    for i, s in enumerate([*a.s, a.b]):
+        a.seed(s, 90 - i)
+        a.minutes[s] = 40 // first
+    one = a.go("big", "17:25")
+    assert len(one) == first and "HELD FOR TURN 2" in capsys.readouterr().out
+    two = a.go("big", "19:00")
+    assert len(one + two) == len({*one, *two}) == both and list(a.book()["extra"].values()) == ["asked again"] * both
+
+
+def test_a_dry_run_of_a_pass_keeps_no_release_note(after_t0, monkeypatch):
+    a, kept = after_t0, []
+    entry = next(e for e in registry.load()["sources"] if e["source_id"] == a.b)
+    entry["release_calendar"] = {"publisher": "planted"}
+    monkeypatch.setattr(orchestrate.release_calendar, "verdict",
+                        lambda *x: {"due": True, "problem": None, "release": "R", "released": T0})
+    monkeypatch.setattr(orchestrate, "_keep_release_note", lambda *x: kept.append(1))
+    a.seed(a.b, 5)
+    assert a.go("big", "14:00", dry=True) == [] and kept == []
+    assert a.go("big", "15:00") == [a.b] and kept, "control: the real pass keeps it"
+
+
+def test_a_try_of_today_holds_one_unit_and_not_the_others_of_its_source(after_t0, monkeypatch):
+    """The book knows sources only. For a source with more units the state of each unit decides."""
+    a = after_t0
+    monkeypatch.setattr(orchestrate, "_has_question", lambda unit: unit.source_id in a.s[:2])
+    monkeypatch.setattr(orchestrate, "_release_check", lambda strat, unit, *x: True)
+    units = registry.all_units()
+    monkeypatch.setattr(registry, "all_units", lambda *x, **k: list(units))
+    monkeypatch.setattr(registry, "to_units", lambda entry: ["one", "two"])
+    a.seed(a.s[0], 400), a.seed(a.s[1], 400)
+    assert a.go("small", "06:00") == a.s[:2]
+    a.seed(a.s[1], 40)                                                   # as if another unit of the source had its try today
+    assert a.go("big", "14:00") == [a.s[1]]
+
+
+def test_a_quiet_unit_waits_for_turn_2_like_every_big_unit(after_t0, capsys):
+    a = after_t0
+    a.seed(a.b, 400), a.seed(a.s[0], 40)
+    a.minutes[a.b] = 60
+    assert a.go("big", "17:30") == [a.b] and "HELD FOR TURN 2" in capsys.readouterr().out
+    assert a.book()["held"] and "extra" not in a.book()
+    assert a.go("big", "19:00") == [a.s[0]] and not a.book()["held"]
+
+
+def test_a_quiet_unit_that_another_job_holds_is_not_owed(after_t0):
+    a = after_t0
+    a.seed(a.s[0], 40), a.seed(a.b, 400)
+    a.store.claim_lease(f"{a.s[0]}/_all", "lane-1", ttl_s=99_999)
+    assert a.go("big", "14:00") == [a.b]
+    assert a.book()["due"] == a.book()["attempted"] == [a.b] and a.book()["extra"] == {}
+
+
+def test_the_limit_of_the_asks_is_for_the_pass_and_not_for_the_process(after_t0):
+    a = after_t0
+    a.seed(a.b, 5)
+    for i, s in enumerate(a.s):
+        a.seed(s, 40 + i)
+    assert sorted(a.go("big", "14:00")) == sorted(a.s[1:]) and a.go("big", "19:00") == []
+    assert a.go("big", "14:00", NEXT) == [a.s[0]]
+
+
+def test_a_forced_big_pass_takes_no_source_of_the_small_pass(after_t0):
+    a = after_t0
+    a.seed(a.s[0], 40), a.seed(a.b, 5)
+    assert a.go("big", "14:00", force=True) == [a.b] == a.book()["due"]
+
+
+def test_who_can_be_asked_in_the_big_pass():
+    from updater import pass_plan as P
+    from updater.strategies import base
+    assert set(ask_again.WAIT_DAYS) == set(base.RELEASE_CHECK_DAYS), "one list of cadences for both rules"
+    entries = registry.load()["sources"]
+    by, units = {e["source_id"]: e for e in entries}, registry.all_units()
+    got = P.quiet_guests(units, by, ask_again.WAIT_DAYS)
+    small = set(P.ids_of(entries, "small"))
+    assert got and got <= small and small - got, "daily and weekly sources are not in it"
+    assert not got & (set(P.ids_of(entries, "big")) | {e["source_id"] for e in entries if "paused" in e})

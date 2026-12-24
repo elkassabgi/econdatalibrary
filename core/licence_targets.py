@@ -101,6 +101,17 @@ def removed_csv_prefixes() -> list[str]:
     return sorted(out)
 
 
+def retired_sources(path: str) -> set[str]:
+    """The sources that tools/retire_source.py took out, from a removal log. A delisting or a purge of CSVs is not in it: those
+    leave the store files. The line is written BEFORE the delete, so the caller also looks if the files are gone. No log = none;
+    a log that cannot be read is an error."""
+    import json                                                                    # noqa: PLC0415
+    if not os.path.exists(path):
+        return set()
+    with open(path, encoding="utf-8") as fh:
+        return {r["source"] for r in map(json.loads, filter(str.strip, fh)) if r.get("tool") == "retire_source"}
+
+
 def store_prefix(source: str) -> str:
     """The TERMINATED store prefix of a source: 'clean_full/<source>/'."""
     return f"clean_full/{plain_id(source)}/"

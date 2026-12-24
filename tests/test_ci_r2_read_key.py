@@ -25,9 +25,10 @@ WRITE_KEY_NAMES = ("R2_WRITE_ACCESS_KEY_ID", "R2_WRITE_SECRET_ACCESS_KEY")
 READ_KEY_NAMES = ("R2_READ_ACCESS_KEY_ID", "R2_READ_SECRET_ACCESS_KEY")
 
 # (workflow file, job id) -> the tool the job runs. The tool must use require_read_key=True.
-READ_ONLY_JOBS = {
-    ("served-receipt.yml", "receipt"): "tools/served_receipt.py",
-}
+# EMPTY SINCE STEP 6d: served-receipt.yml compared users' answers with R2. After T0 users get the workstation's
+# store, which a GitHub runner cannot read, so the workflow, its tool and its secret ECON_RECEIPT_API_KEY went with
+# the verifier change. test_no_job_reads_r2_without_being_listed keeps this table honest.
+READ_ONLY_JOBS = {}
 
 
 def _load(name):
@@ -90,6 +91,21 @@ def test_the_tool_of_a_read_only_job_asks_for_the_read_key_only(wf, job_id):
     kw = [{k.arg: getattr(k.value, "value", None) for k in c.keywords} for c in calls]
     assert kw, "the tool builds no R2 client"
     assert all(k.get("require_read_key") is True and k.get("write") is not True for k in kw), kw
+
+
+def _unlisted_readers(docs, listed):
+    """(workflow, job) pairs that see a read-key name and are not in the table."""
+    return sorted((name, j) for name, doc in docs.items() for j in (doc.get("jobs") or {})
+                  if any(n in _job_names(doc, j) for n in READ_KEY_NAMES) and (name, j) not in listed)
+
+
+def test_no_job_reads_r2_without_being_listed():
+    docs = {n: _load(n) for n in os.listdir(WF) if n.endswith((".yml", ".yaml"))}
+    assert _unlisted_readers(docs, READ_ONLY_JOBS) == []
+
+
+def test_control_an_unlisted_reader_is_reported():
+    assert _unlisted_readers({"w.yml": _planted({"R2_READ_ACCESS_KEY_ID": "x"})}, {}) == [("w.yml", "j")]
 
 
 def test_no_workflow_job_gets_both_the_read_pair_and_the_write_key():

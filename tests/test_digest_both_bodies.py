@@ -41,6 +41,8 @@ SECTIONS = [
     ("not_saved", "that the record of the run was not saved (the state push did not succeed)"),
     ("_stuck", "the stuck-run alarm: the same failure run after run (health.repeat_failures)"),
     ("_release", "the release watch: publisher releases against the store's token (updater/release_watch.py)"),
+    ("_machine", "the workstation after T0: the passes, the shown catalogue and the checks (updater/desktop_passes.py)"),
+    ("gate_rows", "after T0, at the top of the first list: a red or silent health gate, the nightly backup, cepii_baci's texts"),
     ("_ended", "the CSV debts that a registry csv_ended claim excuses (still owed, holding no verdict)"),
     ("_fbroute", "the units, of any status, whose newest pass row of the runs table holds notes.FALLBACK_USED_NOTE"),
 ]
@@ -75,6 +77,10 @@ def test_the_notes_block_is_actually_placed_in_the_document():
     assert "{notes_html}" in SRC, (
         "notes_html is built but never interpolated into html_doc — the sections would be "
         "computed and thrown away")
+
+
+def test_the_machine_block_is_actually_placed_in_the_document():
+    assert "{machine_html}" in SRC, "machine_html is built but never placed in html_doc (T0 plan B39, C10)"
 
 
 def test_the_html_preview_hook_still_exists():

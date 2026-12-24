@@ -1026,7 +1026,11 @@ def open_move(events, T, trimmed: bool):
 
 
 def digest_view(beat, unit_rows, acks_doc, gated, now: _dt.datetime, beat_old_h: float, run_late_h: float) -> dict:
-    """{"lines": [...], "suffix": {(sid, uid): "release: ..."}} - the whole release section, PURE.
+    """{"lines": [...], "suffix": {(sid, uid): "release: ..."}, "moved": {(sid, uid): "YYYY-MM-DD"}, "held": the same} - the
+    whole release section, PURE. `held`: the units whose store holds the newest release that the watch saw, with the day of its
+    last good look (it can be old: the reader judges that).
+    `moved`: the units whose publisher has a release that the store does not hold (also an
+    acknowledged one), with the day since when the watch has seen it.
 
     beat       the guard beat (dict, or {"unreadable": why})
     unit_rows  unit_state rows (source_id, unit_id, upstream_vintage) from CI's state.db, or an exception
@@ -1034,7 +1038,7 @@ def digest_view(beat, unit_rows, acks_doc, gated, now: _dt.datetime, beat_old_h:
     """
     def section(lines):
         return {"lines": ["  release watch (publisher releases, phase 1: the unctad trio):"] + lines + [""],
-                "suffix": {}}
+                "suffix": {}, "moved": {}, "held": {}}
 
     from updater.health import _stuck_scrubber           # noqa: PLC0415 - the stuck alarm's scrubber
     scrub = _stuck_scrubber(None if gated is None else set(gated))   # None: every free text is withheld
@@ -1088,7 +1092,7 @@ def digest_view(beat, unit_rows, acks_doc, gated, now: _dt.datetime, beat_old_h:
               "no record": 0, "could not check": 0}
     if stale:
         counts["unknown (stale beat)"] = 0
-    longest, standalone, acked_lines, used, suffix = 0, [], [], set(), {}
+    longest, standalone, acked_lines, used, suffix, moved, held = 0, [], [], set(), {}, {}, {}
     for sid, uid in PHASE1_UNITS:
         if sid.lower() in gated:
             continue                                     # neither named nor counted (R888)
@@ -1117,7 +1121,10 @@ def digest_view(beat, unit_rows, acks_doc, gated, now: _dt.datetime, beat_old_h:
         cnc = int(u.get("cnc_days") or 0)
         if u.get("last_probe_ok") is not True:
             longest = max(longest, cnc)
+        if not mv and T is not None and T == str(u.get("last_p"))[:TOKEN_MAX]:
+            held[(sid, uid)] = _day(u.get("last_ok_probe_utc"))
         if mv:
+            moved[(sid, uid)] = _day(mv["since"])
             when = (("since on or before " if mv.get("bound") else "since ") + _day(mv["since"])
                     + (" (history trimmed)" if mv["trimmed"] else ""))
             text = f"PUBLISHER MOVED {scrub(mv['from'])} -> {scrub(mv['to'])} {when}"
@@ -1140,6 +1147,7 @@ def digest_view(beat, unit_rows, acks_doc, gated, now: _dt.datetime, beat_old_h:
                 suffix[(sid, uid)] = f"release: {text}"
         elif T is not None and T != str(u.get("last_p"))[:TOKEN_MAX]:
             counts["new"] += 1
+            moved[(sid, uid)] = _day(u.get("first_seen_utc"))
             text = f"NEW RELEASE: publisher at {last_p}, store stamped {scrub(T)}"
             standalone.append(f"  release watch {name}: {text}")
             suffix[(sid, uid)] = f"release: {text}"
@@ -1174,7 +1182,7 @@ def digest_view(beat, unit_rows, acks_doc, gated, now: _dt.datetime, beat_old_h:
             lines.append(f"  stale release ack - remove it: {a['source_id']}/{scrub(a['unit_id'])} "
                          f"to_token={scrub(a['to_token'])} matches no open move")
     out = section(lines)
-    out["suffix"] = suffix
+    out["suffix"], out["moved"], out["held"] = suffix, moved, held
     return out
 
 
