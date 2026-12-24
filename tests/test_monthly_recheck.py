@@ -40,7 +40,9 @@ from updater.strategies.base import Strategy
 
 UTC = dt.timezone.utc
 SID, UID = "imf_commodity", "_all"
-_REAL_ENTRY = next(e for e in registry.load()["sources"] if e["source_id"] == SID)
+# The real entry AS IT RUNS: imf_commodity is paused since 2026-12-24, and these tests are about a source that runs.
+_REAL_ENTRY = {k: v for k, v in next(e for e in registry.load()["sources"] if e["source_id"] == SID).items()
+               if k != "paused"} | {"live": True}
 
 
 def _iso(d: dt.datetime) -> str:

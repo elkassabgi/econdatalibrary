@@ -460,6 +460,26 @@ def giant_lane_lines(entries, rows, now, held) -> list:
     return out + [""]
 
 
+def paused_lines(entries, reason_of) -> list:
+    """Text lines for the registry `paused:` sources, grouped by reason, or [] when none is paused. Shown in EVERY
+    report until the pause ends, so that a pause cannot be forgotten. `reason_of` is health.paused_reason: the
+    digest and the health table use one rule."""
+    by: dict = {}
+    for e in entries or []:
+        why = reason_of(e)
+        if why:
+            by.setdefault(why, []).append(e["source_id"])
+    if not by:
+        return []
+    n = sum(len(v) for v in by.values())
+    out = [f"  paused on purpose ({n} source(s)) - no scheduled run updates them, their stored data stays served, "
+           f"and they are in no count above. To end a pause, see the source's entry in updater/registry.yaml:"]
+    for why, sids in sorted(by.items(), key=lambda x: (-len(x[1]), x[0])):
+        out.append(f"     {len(sids)} source(s): {why}")
+        out.append(f"        {', '.join(sorted(sids))}")
+    return out + [""]
+
+
 CSV_RETRY_DRAIN_NOT_RECORDED = ("Which sources the last leftover drain did not reach is NOT RECORDED in the state "
                                 "file (only the desktop pass log names them, 'not drained this pass'), so this "
                                 "report cannot say.")
@@ -894,6 +914,16 @@ def main() -> None:
         _csvq = [f"  csv retry queue: could not be read ({type(_qe).__name__}) - its size and age are unknown "
                  f"this morning; " + CSV_RETRY_DRAIN_NOT_RECORDED, ""]
 
+    # PAUSED ON PURPOSE: computed once, rendered in both bodies. Their state rows are frozen at the last run, so an
+    # old "ok" must not count as current and an old error asks for nothing. An unreadable rule is SAID.
+    try:
+        from updater.health import paused_reason                      # noqa: PLC0415
+        _paused = paused_lines(_entries, paused_reason)
+        _paused_ids = {e["source_id"] for e in (_entries or []) if paused_reason(e)}
+        rows = [r for r in rows if r[0] not in _paused_ids]
+    except Exception as _pe:                                          # noqa: BLE001
+        _paused = [f"  paused sources: could not be listed ({type(_pe).__name__})", ""]
+
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
     bad = [r for r in rows if r[1] not in ("ok", "no_change", "partial", "transient_fail")]
@@ -1058,6 +1088,7 @@ def main() -> None:
         lines.append("  gus_dbw (from the workstation beat; this runner has no first-pass store):")
         lines += _gpub
         lines.append("")
+    lines += _paused
     lines += _giant
     lines += _csvq
     # PUBLISHER NOTICES (2026-11-05): what the workstation's watcher found that is ending or changing.
@@ -1147,6 +1178,9 @@ def main() -> None:
             "<b>gus_dbw</b> — from the workstation beat (this runner has no first-pass store):<br>" + "".join(
                 (f"<b style='color:{amber};'>{esc(l.strip())}</b><br>" if "ATTENTION" in l
                  else f"{esc(l.strip())}<br>") for l in _gpub))
+    if _paused:
+        notes_html += _note("<b>paused on purpose</b><br>" + "<br>".join(
+            esc(l.strip()) for l in _paused if l.strip()))
     if _giant:
         notes_html += _note("<b>giant units</b><br>" + "<br>".join(
             f"<b style='color:{amber};'>{esc(l.strip())}</b>" if "ATTENTION" in l else esc(l.strip())

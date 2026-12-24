@@ -107,7 +107,7 @@ def main() -> int:
         # targets from run_location alone (tools/_list_local_sources.py never reads
         # `live`), so omitting this clause reported 10 genuinely-scheduled sources as
         # pending.
-        routed_local = bool(entry and entry.get("run_location") == "local")
+        routed_local = bool(entry and entry.get("run_location") == "local" and "paused" not in entry)
         live = (bool(entry and entry.get("live") is True)
                 or s in extra or routed_local)
         if not live:
