@@ -78,13 +78,18 @@ edl_set_base_url <- function(base_url) {
     code <- httr::status_code(resp)
     if (code == 200) return(resp)
 
+    why <- ""
     detail <- tryCatch({
       body <- httr::content(resp, as = "parsed", type = "application/json")
+      if (is.list(body) && is.character(body$error)) why <- body$error
       if (is.list(body) && !is.null(body$detail)) paste0(" - ", body$detail) else ""
     }, error = function(e) "")
 
     if (code %in% c(401, 403)) {
       stop("Authentication failed (", code, "). Check your API key.", detail, call. = FALSE)
+    }
+    if (code == 404 && !(why %in% c("", "not_found"))) {   # the id is known: the server says why there is no file
+      stop("No file for ", path, " (", why, ").", detail, call. = FALSE)
     }
     if (code == 404) {
       stop("Not found: ", path, ". The id is not in the catalogue.", detail, call. = FALSE)

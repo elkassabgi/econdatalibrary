@@ -8,7 +8,10 @@ provider plus a few dimensions and let the CATALOG resolve the matching
     df = econdl.fetch("worldbank", "NY.GDP.MKTP.CD", geo=["DEU", "FRA", "ITA"])
     # -> tidy [series_id, source, obs_date, value] for those three countries' GDP
 
-This is a THIN convenience over ``data/catalog.db`` + the existing
+Without a local catalogue the public API does the same: its catalogue gives the ids,
+and each series comes through its ``.csv`` with the user's own key (_api.py).
+
+With a local one this is a THIN convenience over ``data/catalog.db`` + the existing
 ``_resolve``/``read_native``/``native_to_tidy`` projection path -- it adds no new
 storage machinery. The dimension mask (``freq``/``geo``, plus an optional
 ``dataset`` predicate) maps directly onto catalog columns
@@ -28,7 +31,8 @@ from typing import Iterable
 
 import pandas as pd
 
-from . import _catalog, _proxy, _resolve
+from . import _api, _catalog, _proxy, _resolve
+from ._http import HttpClient
 from ._resolve import ResolveError, _CANON
 from ._timestd import merge_tags, tag_rows
 
@@ -124,6 +128,9 @@ def fetch(
     db: str | None = None,
     data_root: str | None = None,
     wide: bool = False,
+    api: str | None = None,
+    api_key: str | None = None,
+    max_series: int = _api.MAX_SERIES,
 ) -> pd.DataFrame:
     """Cross-section query: resolve a dimension mask -> the tidy frame for it.
 
@@ -147,6 +154,10 @@ def fetch(
     wide      : return a spreadsheet-style WIDE shape instead (obs_date index, one
                 column per series) via :func:`to_wide` — mixed frequencies are
                 loudly warned, never silently aligned or filled.
+    api       : address of the API. Without it a local catalogue is used, and when
+                there is none, ``$ECONDL_API`` or the public API. There ``category`` cannot be used.
+    api_key   : your own free key for downloads (default: ``$ECONDL_API_KEY``).
+    max_series: the most series that one call downloads from the API.
 
     Returns
     -------
@@ -166,9 +177,17 @@ def fetch(
     >>> sorted(df["series_id"].unique())
     ['worldbank:NY.GDP.MKTP.CD:DEU', 'worldbank:NY.GDP.MKTP.CD:FRA', 'worldbank:NY.GDP.MKTP.CD:ITA']
     """
-    matched = resolve_mask(
-        provider, dataset, freq=freq, geo=geo, unit=unit, category=category, db=db
-    )
+    address = _api.road(api, db, data_root)
+    client = HttpClient(address, api_key=api_key) if address else None
+    if client is not None:
+        if category is not None:
+            raise ValueError("econdl.fetch: the API's catalogue has no category. Use dataset=, freq=, geo= or unit=.")
+        matched = _api.matching_ids(client, provider, dataset, {
+            "frequency": _as_list(freq), "geography": _as_list(geo), "unit": _as_list(unit)})
+    else:
+        matched = resolve_mask(
+            provider, dataset, freq=freq, geo=geo, unit=unit, category=category, db=db
+        )
 
     if not matched:
         warnings.warn(
@@ -191,15 +210,17 @@ def fetch(
     # any store read -- their values are never read into the tidy frame; they are
     # surfaced loudly (attrs['econdl_proxied']) so a caller is never misled into
     # thinking the mask "missed" them. Obtain those from the upstream provider.
-    proxied: list[str] = [sid for sid in matched if _proxy.is_proxied(sid, db=db)]
+    # Over the API the server is the gate: it answers 451 for such a series.
+    got = _api.download(client, matched, max_series) if client is not None else None
+    proxied: list[str] = got["proxied"] if got else [sid for sid in matched if _proxy.is_proxied(sid, db=db)]
     matched = [sid for sid in matched if sid not in set(proxied)]
 
-    parts: list[pd.DataFrame] = []
-    resolved: list[str] = []
-    unresolved: list[tuple[str, str]] = []
-    native_only: list[str] = []
+    parts: list[pd.DataFrame] = got["parts"] if got else []
+    resolved: list[str] = got["resolved"] if got else []
+    unresolved: list[tuple[str, str]] = got["unresolved"] if got else []
+    native_only: list[str] = got["native_only"] if got else []
 
-    for sid in matched:
+    for sid in matched if got is None else ():
         try:
             res = _resolve.resolve(sid, root=data_root)   # raises loudly if unsupported
             table = _resolve.read_native(res)             # raises loudly if empty
@@ -218,8 +239,9 @@ def fetch(
         msg = "\n".join(f"  - {sid}: {err}" for sid, err in unresolved)
         warnings.warn(
             f"econdl.fetch({provider!r}): {len(unresolved)} of {len(matched)} "
-            "catalog-matched series could NOT be resolved in the local store "
-            "(store-coverage gap, mid-migration -- NOT silently dropped):\n"
+            "catalog-matched series could NOT be " + ("fetched from the API " if got else "resolved in the local store "
+                                                      "(store-coverage gap, mid-migration) ")
+            + "(NOT silently dropped):\n"
             f"{msg}",
             stacklevel=2,
         )

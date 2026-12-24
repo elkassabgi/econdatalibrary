@@ -141,6 +141,8 @@ def _acquire_via_http(
         try:
             tidy = client.fetch_series_csv(sid)            # raises HttpResolveError on non-200
         except HttpResolveError as e:
+            if e.ask_later:       # it holds for all of them: stop here, do not wait for each series
+                raise
             missing.append((sid, str(e)))
             continue
         src = sid.split(":", 1)[0]
@@ -656,6 +658,8 @@ def pull(
                     native_only.append(sid)  # refreshed + verified, but not tidy-able
             satisfied.append(sid)
         except (ResolveError, FileNotFoundError) as e:
+            if getattr(e, "ask_later", False):       # as in bundle()
+                raise
             missing.append((sid, str(e)))
 
     where = f"the API {api!r}" if api else "the live store"
