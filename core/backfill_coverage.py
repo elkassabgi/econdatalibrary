@@ -25,7 +25,6 @@ both are currently NULL. Never touches a series that already has dates.
 Usage:  python backfill_coverage.py <source> [--apply]
 Without --apply it reports what it would change and writes nothing.
 """
-import glob
 import os
 import sqlite3
 import sys
@@ -36,6 +35,7 @@ import pyarrow.parquet as pq
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:                                  # run as a script, core/ is on the path
     sys.path.insert(0, _ROOT)
+from core.store_files import data_files  # noqa: E402
 from core import catalog_path  # noqa: E402 - the one catalogue resolver (plan step 1)
 
 REPO = r"E:\research\econfindatalibrary"
@@ -43,8 +43,7 @@ REPO = r"E:\research\econfindatalibrary"
 
 def scan(source):
     """{series_key: (min_iso, max_iso)} over every parquet file for this source."""
-    files = sorted(glob.glob(os.path.join(REPO, "data", "clean_full", source, "**", "*.parquet"),
-                             recursive=True))
+    files = data_files(os.path.join(REPO, "data", "clean_full", source))
     if not files:
         return None, 0
     # The key column is NOT always "series_key": insee_bdm calls it "idbank", and assuming

@@ -24,3 +24,8 @@ FALLBACK_USED_NOTE = "fallback used"
 # the rest, the one that begins it included. It is no failure (base.NON_FAILURE_NOTES); health's rule U does not
 # read such a pass as all-failed; send_digest.rest_lines prints it in the mail. Keep it free of "; ".
 REST_NOTE = "rest note:"
+
+# A segment that starts with this names working files that an earlier run left and that a run set aside, with their
+# sizes (fetchers/_imf_direct.py with_left_files). Written on EVERY run until a person deletes them. It is no failure
+# (base.NON_FAILURE_NOTES); send_digest.left_file_lines prints it in the mail. Keep it free of "; ".
+LEFT_NOTE = "left files note:"

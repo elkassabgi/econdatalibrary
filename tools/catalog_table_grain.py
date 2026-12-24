@@ -34,17 +34,18 @@ import pyarrow.parquet as pq
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+from core.store_files import is_working_file  # noqa: E402
 from core import catalog_path  # noqa: E402 - the one catalogue resolver (plan step 1)
 from tools.derive_one import MAX_ROWS          # noqa: E402  the ceiling has ONE home (R469)
 STORE = os.path.join(ROOT, "data", "clean_full")
 
-_PART_RE = re.compile(r"\.part\d*\.parquet$", re.I)
 # `_live` is the freeze-and-forward LIVE HALF of an already-catalogued table, not a new
 # table. It carries the same native id as its frozen sibling, so walking into it would
 # catalogue every partitioned table a second time under an id that already exists - and
 # `series` is INSERT OR IGNORE while `series_fts` has no unique constraint, which is
 # exactly the mismatch that put 8.00 copies of every boc series in the live index.
-_EXCL_DIRS = {"parts", "_cache", "_tmp", "_live"}
+# The loaders' working files are left out by the one rule in core/store_files.py.
+_EXCL_DIRS = {"_live"}
 
 # source -> (licence id, title-map file or None, id builder)
 SOURCES = {
@@ -79,7 +80,7 @@ def _tables(source: str):
         for fn in files:
             if not fn.endswith(".parquet"):
                 continue
-            if _PART_RE.search(fn) or fn.endswith("__series.parquet") or "ckpt" in fn.lower():
+            if fn.endswith("__series.parquet") or is_working_file(os.path.join(dp, fn), root):
                 continue
             out.append((fn[:-len(".parquet")], os.path.join(dp, fn)))
     return sorted(out)

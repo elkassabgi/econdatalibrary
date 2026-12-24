@@ -172,7 +172,8 @@ def current_vintage(unit):
 
 
 def update(unit, us):
-    return run_sliced(FLOW, AGENCY, SOURCE)
+    # Before run_sliced this source used the whole-flow pull, whose stage was in the store folder: a left one is named.
+    return _base.with_left_files(SOURCE, lambda: run_sliced(FLOW, AGENCY, SOURCE))
 
 
 # --------------------------------------------------------------------------------------------

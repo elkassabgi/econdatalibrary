@@ -16,7 +16,7 @@ core/build_series_metadata.py.
   python core/broaden_catalog.py               # catalog (modifies data/catalog.db)
 """
 from __future__ import annotations
-import argparse, glob, json, os, sqlite3, sys, time
+import argparse, json, os, sqlite3, sys, time
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
@@ -26,6 +26,7 @@ STORE = os.path.join(ROOT, "data", "clean_full")
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 from core import catalog_path  # noqa: E402 - the one catalogue resolver (plan step 1)
+from core.store_files import data_files  # noqa: E402 - never a loader's working file
 from core.titles import clean_title  # noqa: E402 - one rule for title line breaks (2026-10-01)
 OUTDIR = os.path.join(ROOT, "dist", "broaden")
 PROTECTED = {"cbs_nl", "gus_dbw"}
@@ -187,8 +188,7 @@ def main():
             continue
         if a.source and d not in a.source:
             continue
-        files = sorted(f for f in glob.glob(os.path.join(p, "**", "*.parquet"), recursive=True)
-                       if not f.endswith(_SKIP))
+        files = [f for f in data_files(p) if not f.endswith(_SKIP)]
         if files:
             todo.append((d, files))
 

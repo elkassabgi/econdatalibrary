@@ -900,6 +900,30 @@ def rest_lines(runs, shown, mark) -> list:
     return [REST_HEAD] + out + [""] if out else []
 
 
+LEFT_HEAD = ("  left files - earlier runs of the sources below left working files. They are set aside, no reader takes them, "
+             "and they stay until a person deletes them (from the newest run that looked; its own time, UTC):")
+
+
+def left_file_lines(runs, shown, mark) -> list:
+    """The units whose newest word about left files (notes.LEFT_NOTE) is that there are some, or [] for none. An ok row
+    of the mail shows no message, so files of many GB could lie there for months unseen. A complete run without the
+    note takes the unit out: the files are gone. A row that did not look (REST_SAYS_NOTHING) does not, but a failed
+    run that names them counts. The rest as rest_lines: no status, no count and no gate changes."""
+    newest = {}
+    for r in runs:
+        unit = (r["source_id"], r["unit_id"])
+        seg = next((s for s in str(r.get("note") or "").split("; ") if mark and s.startswith(mark)), None)
+        if seg is not None:
+            newest[unit] = (r.get("ts_utc"), seg[len(mark):].strip())
+        elif r.get("status") not in REST_SAYS_NOTHING:
+            newest.pop(unit, None)
+    out = [f"     {sid if uid in (None, '', '_all') else f'{sid}/{uid}':20} recorded {ts}  "
+           f"{said if len(said) <= 600 else said[:600] + ' ... (cut)'}"
+           for (sid, uid), (ts, said) in sorted(newest.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1])))
+           if (sid, uid) in shown]
+    return [LEFT_HEAD] + out + [""] if out else []
+
+
 def is_late(cadence: str, ts, now) -> bool:
     """True when `ts` is older than the source's cadence allows.
 
@@ -1103,6 +1127,14 @@ def main() -> None:
     try:
         if _hist_err:
             raise _hist_err
+        from updater.notes import LEFT_NOTE                           # noqa: PLC0415
+        _left = left_file_lines(_hist, _shown, LEFT_NOTE)
+    except Exception as _le:                                          # noqa: BLE001
+        _left = [f"  left files: could not be read ({type(_le).__name__}) - whether working files wait for a person "
+                 f"is unknown this morning", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
         from updater.notes import FALLBACK_USED_NOTE                  # noqa: PLC0415
         _fbroute = fallback_route_lines(_hist, _shown, FALLBACK_USED_NOTE)
     except Exception as _fe:                                          # noqa: BLE001
@@ -1271,6 +1303,7 @@ def main() -> None:
     if _fbroute:
         lines += _fbroute
     lines += _rest                              # [] when nothing rests
+    lines += _left                              # [] when no file waits
     for r in ok:
         # A "data through" frontier far in the future is a legitimate projection
         # horizon (e.g. official multi-year forecasts that
@@ -1365,6 +1398,8 @@ def main() -> None:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _fbroute if l.strip()))
     if _rest:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _rest if l.strip()))
+    if _left:
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _left if l.strip()))
 
     progress_html = ""
     if progress:
