@@ -15,7 +15,7 @@ Run: python jobs/ingest_cbs_nl.py
      python jobs/ingest_cbs_nl.py --only 83439NED,37230NED
 """
 from __future__ import annotations
-import datetime as dt, functools, json, os, re, sys, time, unicodedata, urllib.parse
+import datetime as dt, functools, hashlib, json, os, re, sys, time, unicodedata, urllib.parse
 import pyarrow as pa, pyarrow.parquet as pq
 import requests
 
@@ -126,6 +126,7 @@ FORCE_SWEEP = False                     # --force-sweep: run the marker sweep on
 PROBE_FAIL_FILE = "_probe_failures.json"
 TITLE_FAIL_FILE = "_title_failures.json"
 TITLE_FAIL_LIMIT = 5      # consecutive title-fetch failures before the table is recorded upstream-broken (R623)
+PAGES_FILE = "_pages_changed.json"           # passes in a row in which CBS gave other rows for the same page
 SCHEMA_FAIL_FILE = "_schema_failures.json"   # the same count for /DataProperties and /TableInfos
 
 # WHICH RULE GAVE THE DATES AND KEYS of a half finished table. It goes into every checkpoint. A checkpoint of another rule is
@@ -667,6 +668,29 @@ def changed_during(table_id: str, modified: str) -> bool:
     if not now:
         raise MetadataFailed("the release time after the crawl")
     return now != modified
+
+
+def page_mark(rows: list) -> str:
+    """All columns of all rows of a page, as one short text."""
+    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+
+
+def pages_changed(first: list | None, seen: list, modified: str) -> bool:
+    """Read the first page and one in the middle again: does CBS still give the same rows? Its Modified can stand still while a page
+    has figures beside the names of other rows (2026-12-24). A table of one page: only in the first 24 hours after its release.
+    `first` is [url, mark], also from the pass that began the crawl; `seen` holds the pages of this pass. Raises MetadataFailed."""
+    if len(seen) < 2 and (not seen or seen[0] == first) and dutch_now() - dt.datetime.fromisoformat(modified) > dt.timedelta(hours=24):
+        return False
+    again = [first] if first else []
+    if seen and seen[len(seen) // 2] not in again:
+        again.append(seen[len(seen) // 2])
+    for url, mark in again:
+        data = get_json(url)
+        if not data:
+            raise MetadataFailed("a page for the second look")
+        if page_mark(data.get("value", []) if isinstance(data, dict) else data) != mark:
+            return True
+    return False
 
 
 def pick_big_repull(out_dir: str, tables: list) -> dict | None:
@@ -2048,6 +2072,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     all_keys, all_dates, all_vals = [], [], []
     fetch_error = False
     ckpt_part_val = None      # the partition VALUE a checkpoint was taken in (R626)
+    first, seen = None, []    # [url, page_mark] of the first page of the crawl, and of every page of this pass
     skip = 0
     parts = 0
     written = 0
@@ -2077,7 +2102,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                 pq.read_metadata(part_path(i))  # raises if missing or corrupt
             skip, parts, written = int(ck["skip"]), int(ck["parts"]), int(ck["written"])
             pidx = int(ck.get("pidx", 0))
-            ckpt_part_val = ck.get("part_val")
+            ckpt_part_val, first = ck.get("part_val"), ck.get("first")
             plain = held_plain_family(out_path) or ck.get("plain") or plain       # a new table: CBS may have added a family since
             log(f"  {table_id}: resuming at skip={skip:,} ({parts} parts, {written:,} obs already flushed)")
         except Exception:
@@ -2118,6 +2143,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                 f"list - restarting the table rather than resuming on a stale index")
             clear_partials(out_dir, table_id)
             pidx = skip = parts = written = 0
+            first = None
 
     last_ckpt_skip = skip
     rows_crawled_total = 0   # R592: `skip` is a per-partition offset and is 0 at every loop exit
@@ -2150,7 +2176,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         pidx += 1
         skip = 0
         last_ckpt_skip = 0
-        write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "skip": 0, "parts": parts, "written": written, "pidx": pidx,
+        write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "first": first, "skip": 0, "parts": parts, "written": written, "pidx": pidx,
                                "part_val": partitions[pidx] if pidx < len(partitions) else None})
     while pidx < len(partitions):
         part_val = partitions[pidx]
@@ -2200,6 +2226,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             if pidx >= len(partitions):
                 break
             continue
+        seen.append([url, page_mark(rows)])
+        first = first or seen[0]
 
         for row in rows:
             period_raw = row.get(period_col or "Perioden", "")
@@ -2281,7 +2309,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             parts += 1
             written += len(all_vals)
             all_keys, all_dates, all_vals = [], [], []
-            write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "skip": skip, "parts": parts, "written": written, "pidx": pidx})
+            write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "first": first, "skip": skip, "parts": parts, "written": written, "pidx": pidx})
             last_ckpt_skip = skip
             log(f"    {table_id}: flushed {written:,} obs (part {parts}, skip={skip:,}), date rule {DATE_RULE}")
         elif rows_since_ckpt >= FLUSH_ROWS:
@@ -2298,7 +2326,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                 f"(period_col={period_col!r}) — check the parser before trusting this run")
             # buffer empty (sparse stretch) but many source rows scanned — persist
             # the skip offset so a reboot doesn't re-scan them (no part to write).
-            write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "skip": skip, "parts": parts, "written": written, "pidx": pidx})
+            write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "first": first, "skip": skip, "parts": parts, "written": written, "pidx": pidx})
             last_ckpt_skip = skip
         if len(rows) < PAGE:
             # short page = end of THIS partition, not necessarily the table
@@ -2332,7 +2360,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         #   * a fetch error mid-table wrote a checkpoint with NO `part_val`, so the very
         #     resume-by-value protection added for R626 was absent on exactly the path that
         #     produces most checkpoints.
-        write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "skip": skip, "parts": parts, "written": written, "pidx": pidx,
+        write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "first": first, "skip": skip, "parts": parts, "written": written, "pidx": pidx,
                                "part_val": partitions[pidx] if pidx < len(partitions) else None})
         log(f"  WARNING {table_id}: fetch failed at skip={skip:,}; "
             f"{written:,} obs checkpointed for resume next run")
@@ -2358,18 +2386,22 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
 
     if modified:
         try:
-            changed = changed_during(table_id, modified)
+            pages = pages_changed(first, seen, modified)
+            changed = pages or changed_during(table_id, modified)
         except MetadataFailed as e:
             return metadata_failed(e, TITLE_FAIL_FILE)
         if changed:
-            log(f"  {table_id}: CBS changed the table while it was crawled - these rows can be of two versions, so none is kept; "
-                f"a later pass takes it" + (", the held copy stays" if os.path.exists(out_path) else ""))
+            log(f"  {table_id}: CBS {'gave other rows for the same page' if pages else 'changed the table while it was crawled'} - "
+                f"a figure can stand beside the name of another row, so none is kept; a later pass takes it" + (", the held copy stays" if os.path.exists(out_path) else ""))
             if os.path.exists(out_path) and repull_in_flight(out_dir, table_id):
                 end_repull(out_dir, table_id)
             clear_partials(out_dir, table_id)
             if os.path.exists(ckpt_path):
                 os.remove(ckpt_path)
+            if pages and (k := _bump_counter(out_dir, PAGES_FILE, table_id)) >= TITLE_FAIL_LIMIT:
+                mark_broken(out_dir, table_id, 0, f"other rows for the same page in {k} passes in a row")
             return 0
+        _reset_counter(out_dir, PAGES_FILE, table_id)
 
     if all_vals:
         batch = pa.table({

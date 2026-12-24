@@ -167,7 +167,7 @@ def test_failed_titles_conclude_nothing():
         assert m.resolve_period(c, Failed()) == (None, None)     # the caller rewinds the page
 
 
-def _crawl(tmp_path, monkeypatch, column, kind, titles, period="", fail=(), dim="Peilmoment"):
+def _crawl(tmp_path, monkeypatch, column, kind, titles, period="", fail=(), dim="Peilmoment", wrap=lambda f: f):
     """The REAL ingest_table on a table of one row for each code; only the HTTP boundary is replaced."""
     rows = [{"ID": i, column: c, dim: "A041747", "V_1": float(i)} for i, c in enumerate(titles)]
     props = [{"Key": column, "Type": kind}, {"Key": dim, "Type": "Dimension"},
@@ -185,7 +185,7 @@ def _crawl(tmp_path, monkeypatch, column, kind, titles, period="", fail=(), dim=
         q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
         skip = int(q.get("$skip", ["0"])[0])
         return {"value": rows[skip:skip + int(q.get("$top", ["50"])[0])]}
-    monkeypatch.setattr(m, "get_json", get_json)
+    monkeypatch.setattr(m, "get_json", wrap(get_json))
     monkeypatch.setattr(m, "get_table_columns", lambda _t: ["ID", column, dim, "V_1"])
     monkeypatch.setattr(m, "table_row_count", lambda _t: len(rows))
     m.ingest_table("T", "t", str(tmp_path), "2026-01-01T00:00:00")

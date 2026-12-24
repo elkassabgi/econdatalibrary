@@ -31,6 +31,7 @@ def cbs_stands_still(monkeypatch):
     """Every version of these tests is released, and CBS changes no table during a crawl."""
     monkeypatch.setattr(mod, "dutch_now", lambda _at=None: dt.datetime(2030, 1, 1))
     monkeypatch.setattr(mod, "changed_during", lambda _t, _m: False)
+    monkeypatch.setattr(mod, "pages_changed", lambda _f, _s, _m: False)
 
 
 def _titles_for(rows):

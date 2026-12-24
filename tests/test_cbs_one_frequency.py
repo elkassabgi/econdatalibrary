@@ -18,7 +18,7 @@ from tools import publish_local_crawl as p
 
 D = dt.date
 K = "Peilmoment=A041747"
-CHANGED, CLOCK = m.changed_during, m.dutch_now          # the real ones: the fixture puts others in their place
+CHANGED, PAGES, CLOCK = m.changed_during, m.pages_changed, m.dutch_now          # the real ones: the fixture puts others in their place
 MIXED = {"2020MM01": "2020 januari", "2020KW01": "2020 1e kwartaal", "2020HJ01": "2020 1e halfjaar", "2020JJ00": "2020",
          "2020MM12": "2020 december", "2020X000": "2020 - 2022"}
 
@@ -161,6 +161,67 @@ def test_a_table_that_CBS_changes_during_the_crawl_is_not_kept(tmp_path, monkeyp
     assert not held or "T" in m.load_repull_requests(str(tmp_path)), "the request stays open"
     monkeypatch.setattr(m, "changed_during", lambda _t, _m: False)
     assert len(_crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020", "2021JJ00": "2021"})) == 2
+
+
+def _paged(tmp_path, monkeypatch, pages_of, now="2026-03-01"):
+    """The real crawl of three pages of one row, with the real second look. pages_of(skip, how often this page was asked) -> its row."""
+    asked = {}
+
+    def wrap(base):
+        def get_json(url):
+            if "TypedDataSet" not in url:
+                return base(url)
+            skip = int(url.split("$skip=")[1].split("&")[0])
+            asked[skip] = asked.get(skip, 0) + 1
+            row = pages_of(skip, asked[skip])
+            return None if row is False else {"value": [row] if row else []}
+        return get_json
+    monkeypatch.setattr(m, "PAGE", 1)
+    monkeypatch.setattr(m, "pages_changed", PAGES)
+    monkeypatch.setattr(m, "dutch_now", lambda _at=None: dt.datetime.fromisoformat(now))
+    return _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020", "2021JJ00": "2021", "2022JJ00": "2022"}, wrap=wrap), asked
+
+
+def _row(skip, value=None, code=None):
+    return skip < 3 and {"ID": skip, "Perioden": code or f"{2020 + skip}JJ00", "Peilmoment": "A041747", "V_1": float(skip if value is None else value)} or None
+
+
+@pytest.mark.parametrize("bad,kept", [(None, True), (0, False), (1, False), (2, True)])
+def test_the_first_and_a_middle_page_are_read_again(tmp_path, monkeypatch, bad, kept):
+    """A planted fault that Modified does not show: the page comes back with the same figure beside another year. In the page that is
+    not read again nobody sees it: that is the limit of this look."""
+    got, asked = _paged(tmp_path, monkeypatch, lambda s, n: _row(s, code="2019JJ00" if s == bad and n == 1 else None))
+    assert (got is not None) is kept and asked == {0: 2, 1: 1 if bad == 0 else 2, 2: 1, 3: 1}, asked
+    assert (tmp_path / m.MODIFIED_FILE).exists() is kept
+    assert not [f for f in os.listdir(tmp_path) if "ckpt" in f or ".part" in f]
+
+
+def test_a_second_look_without_an_answer_keeps_the_checkpoint(tmp_path, monkeypatch):
+    got, _ = _paged(tmp_path, monkeypatch, lambda s, n: False if n == 2 else _row(s))
+    assert got is None and not (tmp_path / m.MODIFIED_FILE).exists() and (tmp_path / "T.ckpt.json").exists()
+
+
+def test_a_table_that_never_stands_still_is_named(tmp_path, monkeypatch):
+    n = [0]
+
+    def always_other(s, _n):
+        n[0] += 1
+        return _row(s, value=n[0])
+    for _ in range(m.TITLE_FAIL_LIMIT):
+        with monkeypatch.context() as mp:
+            assert _paged(tmp_path, mp, always_other)[0] is None
+    assert "same page" in str(m.load_broken(str(tmp_path))["T"])
+
+
+@pytest.mark.parametrize("hours,looks", [(1, 1), (23, 1), (25, 0)])
+def test_a_table_of_one_page_is_read_twice_on_its_first_day(monkeypatch, hours, looks):
+    asked, page = [], ["u", m.page_mark([{"a": 1}])]
+    monkeypatch.setattr(m, "get_json", lambda u: asked.append(u) or {"value": [{"a": 1}]})
+    monkeypatch.setattr(m, "dutch_now", lambda _at=None: dt.datetime(2026, 1, 1) + dt.timedelta(hours=hours))
+    assert PAGES(page, [page], "2026-01-01T00:00:00") is False and len(asked) == looks
+    asked.clear()
+    assert PAGES(["v", page[1]], [page], "2026-01-01T00:00:00") is False and asked == ["v", "u"], "a crawl of two passes has two pages"
+    assert PAGES(["v", "x"], [page], "2026-01-01T00:00:00") is True
 
 
 def test_a_release_time_that_cannot_be_read_concludes_nothing(tmp_path, monkeypatch):
