@@ -1876,6 +1876,8 @@ STATCAN_REGION_WRITERS = {
     "tools/catalog_statcan_tables.py": ("refuses", "writes the catalogue, never the store; refuses its cloud steps after T0"),
     "tools/series_census.py": ("refuses", "writes _aqueduct/stats.json, never statcan's region"),
     "tools/refresh_served_facts.py": ("refuses", "writes site facts, never statcan's region"),
+    "tools/publish_ilostat_split_map.py": ("refuses", "sends the split map to R2, never writes the local store; "
+                                                      "refuses after T0"),
     "updater/orchestrate.py": ("refuses", "served_by: lane keeps its CSV phase and retry drain off statcan"),
     "catalog/gen_site.py": ("elsewhere", "writes catalog/site pages"),
     "tools/guard_heartbeat.py": ("elsewhere", "writes the beat key and its own status"),
