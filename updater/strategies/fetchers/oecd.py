@@ -107,7 +107,7 @@ def fetch_catalog() -> dict:
 
 def _load_times() -> dict:
     """{(agency, flow id): time of OECD's last data load}. Without the list the pass ends as transient: with the
-    versions alone, every flow would look changed now and again in the next pass."""
+    versions alone, every flow would look changed now and again in every later pass."""
     raw = http_get(LOAD_TIMES_URL, XML_ACCEPT, 180, rate=RATE)
     if raw is None:
         raise TransientError("oecd: the list of load times (contentconstraint) was refused")
