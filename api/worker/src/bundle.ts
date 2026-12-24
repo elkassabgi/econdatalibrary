@@ -15,11 +15,13 @@
 // ---------------------------------------------------------------------------
 
 import type { CountRow, Env, SourceRow, LicenseRow, SeriesRow, SeriesIdRow } from "./types.ts";
+import { replacedBy } from "./replacedIds.ts";
 import { noValuesDetail } from "./noValues.ts";
 import { SELECT_SOURCE, SELECT_LICENSE, SELECT_SERIES, searchIdPrefixCountSql, seriesIdsForSourceSql } from "./sql.ts";
 import { json, badRequest, licenseBlock, supportedSources, sourceOf, dbFor, dbForSeries } from "./util.ts";
 import { NON_REDISTRIBUTABLE, isSeriesCarvedOut } from "./denylist.ts";
 import { type Withheld, LIST_UNREADABLE_DETAIL, forSource, isSourceClosed, isWithheld, withheldReason } from "./withheld.ts";
+import { bundleWarning } from "./sourceNotices.ts";
 
 const PROFILE = "tabular-data-package";
 const SCHEMA_VERSION = "1.0";
@@ -50,10 +52,13 @@ interface ProvenanceBlock {
   terms_url: string | null;
   license: ReturnType<typeof licenseBlock>;
   citation: string;
+  data_warning?: string;
+  series_warnings?: { series: number; warning: string; series_ids: string[] }[];
+  series_notes?: { series_id: string; mark: string }[];
 }
 
 async function provenance(
-  source: string, snapshot: string, env: Env,
+  source: string, ids: string[], snapshot: string, env: Env,
 ): Promise<ProvenanceBlock> {
   const src = await env.CATALOG.prepare(SELECT_SOURCE).bind(source).first<SourceRow>();
   const licId = src?.license_id ?? null;
@@ -72,6 +77,7 @@ async function provenance(
     terms_url: src?.terms_url ?? null,
     license: licenseBlock(lic),
     citation,
+    ...bundleWarning(source, ids),
   };
 }
 
@@ -150,7 +156,8 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
     // FIRST -> not_found for an unknown id; THEN resolver support -> not_migrated.
     const known = listed || await dbForSeries(env, id).prepare(SELECT_SERIES).bind(id).first<SeriesRow>();
     if (!known) {
-      unresolved.push({ id, reason: "not_found: unknown series id" });
+      const r = await replacedBy(id, env);
+      unresolved.push({ id, reason: r ? `id_replaced: ${r.detail} (HTTP 410 on direct fetch)` : "not_found: unknown series id" });
       continue;
     }
     if (!supported.has(src)) {
@@ -193,7 +200,7 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
       // The client fetches each of these to build data/<source>.csv locally.
       path: memberIds.map((id) => `/v1/series/${encodeURIComponent(id)}.csv`),
       "econdl:series_ids": memberIds,
-      "econdl:provenance": await provenance(src, snapshot, env),
+      "econdl:provenance": await provenance(src, memberIds, snapshot, env),
       // bytes/hash are unknown at manifest time (the Worker never reads the rows);
       // omitted here, never faked. The client records sha256 as it fetches.
     });

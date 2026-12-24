@@ -13,6 +13,7 @@ import { SELECT_SOURCES, SELECT_SOURCE_JOINED, unitFreshnessSql } from "./sql.ts
 import { needsUnits, sourceLabel, type UnitFresh } from "./freshness.ts";
 import { json, SHARDED_SOURCES, dbFor } from "./util.ts";
 import { NON_REDISTRIBUTABLE } from "./denylist.ts";
+import { sourceWarning } from "./sourceNotices.ts";
 
 export async function handleSources(env: Env): Promise<Response> {
   const res = await env.CATALOG.prepare(SELECT_SOURCES).all<SourceJoinedRow>();
@@ -102,6 +103,7 @@ export async function handleSources(env: Env): Promise<Response> {
       return {
         source: r.source_id,
         name: r.name,
+        ...sourceWarning(r.source_id),
         homepage: r.homepage,
         license: r.license_id
           ? {

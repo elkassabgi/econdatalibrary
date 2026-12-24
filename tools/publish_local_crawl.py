@@ -14,10 +14,12 @@ WHAT ONE TABLE GOES THROUGH. Each step is safe to repeat; a killed run is starte
                (cbs_nl's (series_key, obs_date) is not unique, R573) and NULL equals NULL (R595).
   4 refuse     lost rows, values that became empty, a table with no values, impossible dates, a served object that is
                newer than the local file (and is not this tool's last upload), and more than MAX_CHANGED changed values. A
-               person can allow a named reason for a named table up to a stated number (--reasons). Two refusals cannot
-               be allowed: an empty table, and one with made-up dates (made_up_dates) until the crawler has taken it
-               again. A table of that list, taken again, has other keys and dates: it is judged by a comparison
-               that leaves the period out (re_dated).
+               person can allow a named reason for a named table up to a stated number (--reasons). Four refusals cannot
+               be allowed: an empty table, one with made-up dates (made_up_dates) until the crawler has taken it
+               again, one with two rows for the same key and date, and one whose frequency marks do not fit its dates
+               (wrong_marks). A table of that list, taken again, has other keys and dates: it is judged by a comparison
+               that leaves the period out (re_dated). A table that got its frequency marks (:period_type=) is compared
+               without them, but only while the served object has none.
   5 CSV        made from the snapshot, then compared with the snapshot, before anything is written.
   6 back up    server-side copy of both old objects, only while they hold the version that was compared; proved by HEAD.
   7 upload     ONE conditional PUT each: If-Match the compared version, or If-None-Match for a new object.
@@ -30,8 +32,19 @@ LOCK. updater.writer_lock "publish_<source>", one per machine, also taken by cor
 tools/derive_one.py for these sources. Only sources in FIRSTPASS_DIRS are accepted: the updater, local or CI, defers them
 (updater/orchestrate.py), so no other writer has them. The run waits while logs/local_heavy.lock exists.
 
-AFTER T0 the local parquet IS the served store: there is no parquet to upload, steps 6-8 apply to the CSV in the
-self-hosted store, and the run must be started from the live checkout (updater.blob enforces it).
+THE SINGLE WRITER LOCK (after T0, core/catalog_path) is held only while ONE table is written - steps 6 to 9 - and for the
+catalogue step, never between two tables (Gate.writing). That is safe: the comparison needs no lock, because each PUT names the
+version that was compared; no other program may write these objects (the lock above); and a table that is not finished is
+completed by the next run. A pass, a swap or a backup that waits for the lock gets it after the open table: this run also
+looks for a waiter's marker (<lock>.want) before it takes the lock again.
+
+AFTER T0 the served parquets are the files of data/clean_full on this machine (SERVED_DATA), and the CSVs are in the self-hosted
+store. Two forms, told apart by --data:
+  * --data is another folder, where the crawler's new files wait: the same steps 1-9 as before T0. ServedFolder gives the
+    served files the form of R2's objects: the old file is copied to data/_backup/publish_<source>/, the new one is copied
+    beside it and takes its place in one step, and both are read back. The waiting file stays where it is.
+  * --data is SERVED_DATA itself: the crawler wrote the served file, there is no parquet to put, steps 6-8 are for the CSV.
+The run must be started from the live checkout (updater.blob enforces it).
 
 THE ROUND (--round --apply --source all): what the desktop pass starts after its own work, one source after the other. Off
 until <work>/ENABLED exists. A source is taken when its crawler finished a round since the last complete one (round_stamp).
@@ -55,6 +68,11 @@ TIME. --max-hours is for the whole run, all sources together, waiting included. 
 the first md5 pass, the run looks at the clock and the STOP file, and waits while the heavy pass runs, QUIET_PYTHON exists,
 or it is 02:00 to 06:00 in Chicago (the nightly backup). A run that hangs is ended by HANG_GRACE_S after its limit: a
 killed run is completed by the next one.
+AFTER T0 the hours of the update passes and of the nightly backup are read from configs/desktop_passes.json; without a good file
+nothing is uploaded, and the mail says why. No table is begun that would not end before the next of these hours, by the times
+in receipts.jsonl plus a margin (time_model, margin); nothing is begun from the first hour of the backup to the small pass;
+and a write that hangs is ended before the next hour. Such a round ends early and says how many tables wait, and which ones
+are too long for every gap between two of these hours.
 
 WITHOUT --round the catalogue is not touched. <work>/<source>/dates.tsv lists the first and last date of every published table for
 `tools/catalog_table_grain.py --dates-from` (both empty: the table has no dated row). It is made from the receipts at the
@@ -69,6 +87,7 @@ only when it is named with --new-tables; catalog_table_grain then lists it, and 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import faulthandler
 import gzip
@@ -77,6 +96,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -92,8 +112,9 @@ from tools.derive_one import MAX_ROWS  # noqa: E402 - the one-CSV ceiling has ON
 from updater import writer_lock  # noqa: E402
 
 LIVE_DATA = r"E:\research\econfindatalibrary\data\clean_full"
+SERVED_DATA = LIVE_DATA             # after T0: the folder of the served parquets
 DEFAULT_WORK = writer_lock.LOCAL_PUBLISH_WORK
-JUDGE = "2026-12-23b"               # change it with judge(), compare() or re_dated(): remembered refusals are then judged again
+JUDGE = "2026-12-24"                # change it with judge(), compare() or re_dated(): remembered refusals are then judged again
 SETTLE_S = 600                      # a file younger than this may still be replaced by the crawler's next step
 SMALL_ROWS = 2_000_000              # up to here the CSV is made in memory, as core.derive_csv makes it
 MAX_OBJECT = 5 * 1024 ** 3          # one conditional PUT
@@ -117,6 +138,14 @@ CSV_RULE_KEY = "date-rule"          # the crawler's date rule in the metadata of
 QUIET_FILE = r"F:\work\econ_finish\QUIET_PYTHON"             # its presence asks every program of this workstation to wait
 BACKUP_HOURS = (2, 6)               # America/Chicago; tools/cadence_decision.ps1 Get-BackupWindowHold has the same window
 HANG_GRACE_S = 2 * 3600             # a run is ended by force this long after its time limit
+HOURS_FILE = os.path.join(ROOT, "configs", "desktop_passes.json")      # the hours of the passes and the backup after T0
+WRITE_WAIT_S = 900                  # a compared table waits this long for the writer lock; then its turn is over
+WANT_FRESH_S = 1800                 # an older <writer lock>.want is of a waiter that is gone (jobs/statcan_selfhost_lane.py)
+KILL_BEFORE_S = 60                  # a write that hangs is ended this long before the next pass or backup
+# How long a table takes before one was measured: a careful guess, NOT a measurement (time_model).
+UNMEASURED_S, UNMEASURED_S_PER_GB, SMALL_BYTES = 120.0, 3600.0, 10_000_000
+UNMEASURED_CATALOGUE_S = 600.0
+SLOW_DAYS = 7
 
 
 class Hold(Exception):
@@ -125,6 +154,15 @@ class Hold(Exception):
 
 class Failed(Exception):
     """A step failed after a write may have happened. The next run repeats the table."""
+
+
+class NotNow(Exception):
+    """The lock or the hour does not allow a write now; the text says why. Nothing was written. `need_s`: the seconds of a
+    write that comes too late for the next hour (a smaller table can still go); None: no table can be written now."""
+
+    def __init__(self, text: str, need_s: "float | None" = None):
+        super().__init__(text)
+        self.need_s = need_s
 
 
 def now_utc() -> dt.datetime:
@@ -217,10 +255,48 @@ def describe(con, path: str) -> dict:
     return dict(zip(("rows", "null_keys", "null_dates", "values", "start", "end"), r))
 
 
+def doubled(con, path: str) -> int:
+    """Rows too many: how many rows have a key and date that another row has already. A user cannot tell which value is right."""
+    return int(con.execute(f"SELECT coalesce(sum(c - 1), 0) FROM (SELECT count(*) c FROM ({_relation(path, False)}) "
+                           "GROUP BY k, d)").fetchone()[0])
+
+
+# The dates that a family of CBS periods can have (jobs/ingest_cbs_nl.py PERIOD_TYPES). The four without a rule: any day.
+_FITS = {"MM": "day(d) = 1", "KW": "day(d) = 1 AND month(d) IN (1, 4, 7, 10)", "HJ": "day(d) = 1 AND month(d) IN (1, 7)",
+         "JJ": "month(d) = 12 AND day(d) = 31", "SJ": "month(d) = 7 AND day(d) = 31", "2SJ": "month(d) = 7 AND day(d) = 31",
+         "year-average": "month(d) = 12 AND day(d) >= 30", "DAY": "true", "W1": "true", "W4": "true", "other": "true"}
+_MARK = ":period_type="
+
+
+def wrong_marks(con, path: str) -> int:
+    """How many rows of a file with frequency marks have a date that their frequency cannot have. The comparison with the served
+    file leaves the marks out, so it cannot see a year that is marked as a quarter. The rows without any mark of the period must fit
+    the family that the file names as the one without a mark. A file without marks: 0."""
+    fits = "CASE f " + " ".join(f"WHEN '{f}' THEN {sql}" for f, sql in _FITS.items()) + " ELSE false END"
+    plain = file_word(path, b"cbs_plain_period")
+    if plain not in _FITS:
+        plain = "no family"
+    marked, bad = con.execute(
+        f"SELECT count(*) FILTER (m <> ''), count(*) FILTER (NOT coalesce({fits}, false)) FROM (SELECT d, m, "
+        f"CASE WHEN m <> '' THEN m ELSE '{plain}' END f FROM (SELECT k, d, regexp_extract(k, '{_MARK}([^:]*)', 1) m "
+        f"FROM ({_relation(path, False)})) WHERE m <> '' OR NOT (contains(k, ':period_') OR "
+        "contains(k, ':statistic=standard_error')))").fetchone()
+    return int(bad) if marked else 0
+
+
+def has_marks(con, path: str, is_csv: bool) -> bool:
+    return bool(con.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({_relation(path, is_csv)}) WHERE contains(k, '{_MARK}') "
+                            "LIMIT 1)").fetchone()[0])
+
+
+def file_word(path: str, name: bytes) -> str:
+    import pyarrow.parquet as pq                                      # noqa: PLC0415
+    return ((pq.read_metadata(path).metadata or {}).get(name) or b"").decode("ascii", "replace")
+
+
 def file_rule(path: str) -> str:
     """The date rule that the crawler wrote into the file ('' = a file from before 2026-12-23)."""
-    import pyarrow.parquet as pq                                      # noqa: PLC0415
-    return ((pq.read_metadata(path).metadata or {}).get(b"cbs_date_rule") or b"").decode("ascii", "replace")
+    return file_word(path, b"cbs_date_rule")
 
 
 def made_up_dates(path: str, source: str, tid: str, listed: dict) -> str:
@@ -235,18 +311,22 @@ def made_up_dates(path: str, source: str, tid: str, listed: dict) -> str:
 
 
 def load_made_up(path: str | None = None) -> dict:
-    """{"rule", "tables": {table: why}}. A missing or empty list stops the run: without it such a table would pass unseen."""
+    """{"rule", "tables": {table: why}}. A missing or empty list stops the run: without it such a table would pass unseen.
+    `other_dates` are more tables with wrong dates in the old files; they stand apart because the clients read `tables`."""
     with open(path or MADE_UP_LIST, encoding="utf-8") as fh:
         t = json.load(fh)
     if not t.get("rule") or not t.get("tables") or not all(isinstance(v, str) and v for v in t["tables"].values()):
         raise SystemExit("REFUSING: the list of tables with made-up dates is empty or damaged")
-    return t
+    return {"rule": t["rule"], "tables": {**{tid: why for why, ids in (t.get("other_dates") or {}).items() for tid in ids},
+                                          **t["tables"]}}
 
 
-def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = False) -> dict:
+def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = False, unmark: bool = False) -> dict:
     """What a user of `old` loses, gains or sees changed when `new` replaces it. Every number counts COPIES.
     Rows without a key are left out of both sides when either side is a CSV: the CSV never carried them. year_to_date: the
-    part of lost_rows and changed_values that is in rows of the running year (see counted)."""
+    part of lost_rows and changed_values that is in rows of the running year (see counted). unmark: leave the frequency marks
+    of `new` out."""
+    new_k = f"regexp_replace(k, '{_MARK}[^:]*', '')" if unmark else "k"
     where = " WHERE k IS NOT NULL" if (old_csv or new_csv) else ""
     con.execute("DROP TABLE IF EXISTS pairs")
     con.execute(
@@ -254,7 +334,7 @@ def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = F
         "sum(greatest(n - o, 0)) came, sum(o) FILTER (v IS NULL) oe, sum(n) FILTER (v IS NULL) ne FROM ("
         "SELECT k, d, v, sum(o) o, sum(n) n FROM ("
         f"SELECT k, d, v, 1 o, 0 n FROM ({_relation(old, old_csv)}){where} UNION ALL "
-        f"SELECT k, d, v, 0 o, 1 n FROM ({_relation(new, new_csv)}){where}"
+        f"SELECT {new_k} k, d, v, 0 o, 1 n FROM ({_relation(new, new_csv)}){where}"
         ") GROUP BY k, d, v) GROUP BY k, d")
     r = con.execute(
         "SELECT coalesce(sum(o),0), coalesce(sum(n),0), coalesce(sum(greatest(o-n,0)),0), "
@@ -281,9 +361,11 @@ def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = F
 def counted(c: dict) -> tuple:
     """(lost rows, changed values) of one comparison that a person must judge. A repaired table is judged by its comparison
     without the period (re_dated). In every other one the rows of the running year are left out: their value and their date
-    are others each month, and they end when the year is complete - but a row only ends when its series got another one."""
+    are others each month, and they end when the year is complete - but a row only ends when its series got another one.
+    A table that got its frequency marks is judged without them (unmarked)."""
     if "re_dated" in c:
         return c["re_dated"]["lost_rows"], c["re_dated"]["changed_values"]
+    c = c.get("unmarked", c)
     y = c["year_to_date"]
     return c["lost_rows"] - y["ended"], c["changed_values"] - y["changed_values"]
 
@@ -295,12 +377,12 @@ def change_limit(old_rows: int) -> float:
 
 
 def re_dated(con, old: str, new: str, tid: str, *, old_csv: bool = False) -> dict:
-    """compare() without the period: the date, the marks period_span and period_undated, and the year of a group
+    """compare() without the period: the date, the marks period_span, period_undated and period_type, and the year of a group
     (Startjaar=2008SJ00, Bouwjaar=-1995) that the new key holds are left out. For a table whose dates and keys were
     repaired, where a comparison by key and date finds every old row "lost"."""
     group = ("(^|:)[A-Za-z]*(bouwjaar|yearofconstruction|huwelijksjaar|immigratie|startjaar|geboorte)[A-Za-z]*"
              "=-?[0-9]{4}([A-Z]{2}[0-9]{2})?")
-    bare = f"regexp_replace(regexp_replace(k, ':period_(span|undated)=[^:]*', '', 'g'), '{group}', '', 'gi')"
+    bare = f"regexp_replace(regexp_replace(k, ':period_(span|undated|type)=[^:]*', '', 'g'), '{group}', '', 'gi')"
     bare = f"ltrim(CASE WHEN starts_with({bare}, '{tid}:') THEN substr({bare}, {len(tid) + 2}) ELSE {bare} END, ':')"
     lost, gone = con.execute(
         "SELECT coalesce(sum(greatest(o - n, 0)), 0), coalesce(sum(gone), 0) FROM ("
@@ -317,6 +399,13 @@ def judge(facts: dict, versus: list, allow: dict) -> list:
         return [f"EMPTY: {facts['rows']:,} rows, {facts['values']:,} values - never published"]
     if facts.get("made_up_dates"):
         return [f"MADE_UP_DATES: {facts['made_up_dates']} - not published until the crawler takes the table again (--repull)"]
+    if facts.get("doubled_key_date"):
+        return [f"DOUBLED_KEY_DATE: {facts['doubled_key_date']:,} rows have the key and the date of another row - never published"]
+    if facts.get("before_release"):
+        return [f"BEFORE_RELEASE: its crawl can have begun before the publisher released the version of {facts['before_release']}, so the rows "
+                "can be of two versions - not published until the crawler takes the table again (--repull)"]
+    if facts.get("wrong_marks"):
+        return [f"WRONG_MARKS: {facts['wrong_marks']:,} rows have a date that their frequency cannot have - never published"]
     found = {"null_keys_or_dates": facts["null_keys"] + facts["null_dates"],
              "mostly_empty": facts["rows"] - facts["values"] if facts["values"] < MOSTLY_EMPTY * facts["rows"] else 0,
              "impossible_dates": sum(1 for x in (facts["start"], facts["end"])
@@ -324,7 +413,7 @@ def judge(facts: dict, versus: list, allow: dict) -> list:
              "lost_rows": max([counted(c)[0] for c in versus], default=0),
              "served_is_newer": 1 if facts.get("served_is_newer") else 0,
              "changed_values": max([counted(c)[1] for c in versus if counted(c)[1] > change_limit(c["old_rows"])], default=0),
-             "more_empty": max([c["became_empty"] for c in versus], default=0)}
+             "more_empty": max([c.get("unmarked", c)["became_empty"] for c in versus], default=0)}
     return [f"{k}: {n:,}" + (f" (allowed up to {allow[k]:,})" if k in allow else "")
             for k, n in found.items() if n > allow.get(k, 0)]
 
@@ -364,6 +453,7 @@ def snapshot(src: str, dst: str) -> tuple[str, int]:
     b = os.stat(src)
     if (a.st_size, a.st_mtime_ns) != (b.st_size, b.st_mtime_ns) or os.path.getsize(dst) != a.st_size:
         raise Hold("the crawler replaced the file during the copy")
+    os.utime(dst, ns=(a.st_atime_ns, a.st_mtime_ns))
     try:
         md = pq.read_metadata(dst)
     except Exception as e:                                            # noqa: BLE001
@@ -373,9 +463,133 @@ def snapshot(src: str, dst: str) -> tuple[str, int]:
     return file_md5(dst), md.num_rows
 
 
+def same_folder(x: str, y: str) -> bool:
+    return os.path.normcase(os.path.realpath(x)) == os.path.normcase(os.path.realpath(y))
+
+
+class _Listed(dict):
+    """An object of a listing; its etag (the md5 of a file) is read only when somebody asks for it."""
+
+    def __init__(self, etag, **kw):
+        super().__init__(kw)
+        self._etag = etag
+
+    def __missing__(self, k):
+        if k != "etag":
+            raise KeyError(k)
+        self[k] = self._etag()
+        return self[k]
+
+    def get(self, k, default=None):
+        return self[k] if k == "etag" else super().get(k, default)
+
+
+class ServedFolder:
+    """The served store after T0, with the methods of R2Blob that this tool uses: a key with clean_full/ is a file below `root`
+    (the backup of one: below data/_backup), every other key is an object of `csvs`. ETag = md5 of the bytes, as for a
+    single-part object on R2. A write is refused without the writer lock and outside the live checkout, as in updater/blob.py."""
+
+    def __init__(self, csvs, root: str, digests: str):
+        self.csvs, self.root, self.digests = csvs, os.path.abspath(root), digests
+        self.known = read_json(digests)
+
+    def _file(self, key: str) -> str | None:
+        parts = key.split("/")
+        if "clean_full" not in parts:
+            return None
+        if ".." in parts or "\\" in key or ":" in key or parts[0] not in ("clean_full", "_backup"):
+            raise ValueError(f"{key!r} is not a key of the served parquets")
+        return os.path.join(self.root, *parts[1:]) if parts[0] == "clean_full" else os.path.join(os.path.dirname(self.root), *parts)
+
+    def etag(self, key: str) -> str | None:
+        f = self._file(key)
+        if f is None:
+            return self.csvs.etag(key)
+        try:
+            st = os.stat(f)
+        except FileNotFoundError:
+            return None
+        r = self.known.get(key)
+        if not (r and r[:2] == [st.st_size, st.st_mtime_ns]):
+            r = self.known[key] = [st.st_size, st.st_mtime_ns, file_md5(f)]
+            write_json(self.digests, self.known)
+        return r[2]
+
+    def list_meta(self, prefix: str) -> dict:
+        folder = self._file(prefix.rstrip("/"))
+        if folder is None:
+            return self.csvs.list_meta(prefix)
+        out = {}
+        for e in os.scandir(folder) if os.path.isdir(folder) else ():
+            if e.is_file() and e.name.endswith(".parquet") and ".part" not in e.name:
+                key, st = prefix + e.name, e.stat()
+                out[key] = _Listed(lambda k=key: self.etag(k), size=st.st_size,
+                                   modified=dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc))
+        return out
+
+    def head_meta(self, key: str) -> dict | None:
+        f = self._file(key)
+        if f is None:
+            return self.csvs.head_meta(key)
+        tag = self.etag(key)
+        return tag and {"ContentLength": os.path.getsize(f), "ETag": f'"{tag}"', "Metadata": {}, "ContentEncoding": None}
+
+    def download(self, key: str, dst: str, if_match: str | None = None) -> str:
+        f = self._file(key)
+        if f is None:
+            return self.csvs.download(key, dst, if_match)
+        shutil.copyfile(f, dst)
+        md5 = file_md5(dst)
+        if if_match and md5 != if_match.strip('"'):
+            raise Failed(f"{key} changed: its md5 is not the one expected")
+        return md5
+
+    def _place(self, src: str, dst: str, key: str) -> None:
+        """A whole copy beside `dst` takes its place in one step; a reader sees the old file or the new one."""
+        from updater import blob                                      # noqa: PLC0415
+        blob._refuse_store_change_without_the_lock(f"put {key}")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = dst + ".publish.tmp"
+        shutil.copyfile(src, tmp)
+        with open(tmp, "rb+") as fh:
+            os.fsync(fh.fileno())
+        shutil.copystat(src, tmp)                                     # the write time says how old the DATA are
+        if file_md5(tmp) != file_md5(src):
+            raise Failed(f"{key}: the copy is not the file")
+        for left in range(20, -1, -1):
+            try:
+                os.replace(tmp, dst)
+                return
+            except PermissionError:                                   # Windows: somebody reads it now
+                if not left:
+                    raise
+                time.sleep(3)
+
+    def copy_if(self, key: str, dst: str, if_match: str) -> None:
+        src, to = self._file(key), self._file(dst)
+        if src is None and to is None:
+            return self.csvs.copy_if(key, dst, if_match)
+        if src is None or to is None or self.etag(key) != if_match.strip('"'):
+            raise Failed(f"{key} changed: its md5 is not the one expected")
+        self._place(src, to, dst)
+
+    def put_file_if(self, key: str, path: str, *, if_match: str | None = None, if_none_match: bool = False, **kw) -> str | None:
+        f = self._file(key)
+        if f is None:
+            return self.csvs.put_file_if(key, path, if_match=if_match, if_none_match=if_none_match, **kw)
+        if (if_match is not None) == bool(if_none_match):
+            raise ValueError(f"{key}: exactly one of if_match / if_none_match")
+        now = self.etag(key)
+        if now is not None if if_none_match else now != if_match.strip('"'):
+            return None
+        self._place(path, f, key)
+        return self.etag(key)
+
+
 class Publisher:
-    def __init__(self, a, store, folder: str, work: str, reasons: dict, stamp: str, cut: bool):
-        self.a, self.store, self.folder, self.reasons, self.stamp, self.cut = a, store, folder, reasons, stamp, cut
+    def __init__(self, a, store, folder: str, work: str, reasons: dict, stamp: str, in_place: bool):
+        """in_place: the crawler wrote the served parquet itself (after T0, --data = SERVED_DATA)."""
+        self.a, self.store, self.folder, self.reasons, self.stamp, self.in_place = a, store, folder, reasons, stamp, in_place
         self.source = a.source
         self.work = work
         self.tmp = os.path.join(work, "tmp")
@@ -384,6 +598,7 @@ class Publisher:
         self.ours: dict = {}                                          # {key: etag} of this tool's last writes (main)
         self.stamps: dict | None = None
         self.proved: dict = {}                                        # settled() of the receipts (main)
+        self.gate = Gate(in_place)                                    # main gives the one with the hours
 
     def pq_key(self, tid: str) -> str:
         return f"clean_full/{self.source}/{tid}.parquet"
@@ -406,6 +621,16 @@ class Publisher:
             self.stamps = read_json(os.path.join(self.folder, "_modified.json"))
         return self.stamps.get(tid)
 
+    def before_release(self, stamp: str | None, written: float, rows: int, rule: str) -> str:
+        """cbs_nl: the release time, when the crawl of the file can have begun before it. The crawler of before rule 2026-12-24 took a
+        table in the hours in which CBS was still loading it, and noted the new version. The begin is an estimate: 900 values a second
+        (a page of 10,000 rows with one figure each took at most 11 s). A crawl that was stopped and went on from its checkpoint began
+        earlier than that, and is not seen here; the check for doubled keys finds only a part of them."""
+        if self.source != "cbs_nl" or not stamp or rule >= "2026-12-24":
+            return ""
+        from jobs.ingest_cbs_nl import not_released                   # noqa: PLC0415
+        return stamp if not_released(stamp, dt.datetime.fromtimestamp(written - max(0, rows / 900 - 1800), dt.timezone.utc)) else ""
+
     def fingerprint(self, tid: str, md5: str, served: dict) -> list:
         """What a refusal was made from. While it is the same, the answer is the same."""
         return [f"{JUDGE}/{MAX_CHANGED}/{MIN_CHANGED}/{SMALL_SHARE}", md5,
@@ -414,11 +639,14 @@ class Publisher:
 
     def versus(self, con, old: str, snap: str, tid: str, *, old_rule: str, old_csv: bool = False) -> dict:
         """compare(), and re_dated() ONLY while the served object still is one of the old date rule: later, a shift of
-        dates in a listed table is a fault like in every other table."""
+        dates in a listed table is a fault like in every other table. And the comparison without the frequency marks ONLY while
+        the served object has none: later, a mark that is lost or another one is a fault too."""
         c = compare(con, old, snap, old_csv=old_csv)
         if self.source == "cbs_nl" and tid in self.made_up["tables"] and old_rule < self.made_up["rule"] \
                 and (c["lost_rows"] or c["changed_values"]):
             c["re_dated"] = re_dated(con, old, snap, tid, old_csv=old_csv)
+        elif c["lost_rows"] and has_marks(con, snap, False) and not has_marks(con, old, old_csv):
+            c["unmarked"] = compare(con, old, snap, old_csv=old_csv, unmark=True)
         return c
 
     def csv_rule(self, tid: str, old_csv: dict, old_pq: dict | None, pq_rule: str) -> str:
@@ -447,7 +675,7 @@ class Publisher:
         saved_tmp, tempfile.tempdir = tempfile.tempdir, os.path.join(self.tmp, "derive")
         os.makedirs(tempfile.tempdir, exist_ok=True)
         try:
-            if not self.cut:
+            if not self.in_place:
                 os.environ["ECONDL_DATA"] = snap_root
             os.environ["ECONDL_DUCKDB_TMP"] = os.path.join(self.tmp, "derive")
             if rows <= SMALL_ROWS:
@@ -516,16 +744,20 @@ class Publisher:
             if rows > MAX_ROWS:
                 raise Hold(f"{rows:,} rows is over the {MAX_ROWS:,}-row one-CSV ceiling")
             pk, ck = self.pq_key(tid), self.csv_key(tid)
-            old_pq, old_csv = (None if self.cut else served.get(pk)), served.get(ck)
+            old_pq, old_csv = (None if self.in_place else served.get(pk)), served.get(ck)
             con, spill = _duck(self.tmp, self.a.mem_gb, self.a.threads)
             facts = describe(con, snap)
             facts["made_up_dates"] = made_up_dates(snap, self.source, tid, self.made_up)
             facts["date_rule"] = pq_rule = file_rule(snap)
             out = {"md5": md5, "bytes": os.path.getsize(snap), "facts": facts, "publisher_stamp": stamp}
-            if facts["made_up_dates"]:                                # no permission exists: compare nothing
+            if not facts["made_up_dates"]:
+                facts["doubled_key_date"] = doubled(con, snap)
+                facts["wrong_marks"] = wrong_marks(con, snap) if self.source == "cbs_nl" else 0
+                facts["before_release"] = self.before_release(stamp, src_mtime, rows, pq_rule)
+            if any(facts.get(k) for k in ("made_up_dates", "doubled_key_date", "wrong_marks", "before_release")):  # no permission exists: compare nothing
                 return self.receipt(tid, "REFUSED", why=judge(facts, [], {}), seen=self.fingerprint(tid, md5, served), **out)
             versus = []
-            pq_same = self.cut or bool(old_pq and old_pq["etag"] == md5)
+            pq_same = self.in_place or bool(old_pq and old_pq["etag"] == md5)
             if old_pq and not pq_same:
                 p = os.path.join(box, "old.parquet")
                 self.store.download(pk, p, old_pq["etag"])
@@ -564,42 +796,48 @@ class Publisher:
             for p in (snap, new_csv):
                 if os.path.exists(p) and os.path.getsize(p) >= MAX_OBJECT:
                     raise Hold(f"{os.path.basename(p)} is over the single-PUT limit")
-            if self.cut and file_md5(src) != md5:
+            if self.in_place and file_md5(src) != md5:
                 raise Hold("the crawler replaced the file during the work")
             if not self.a.apply:
                 return self.receipt(tid, "WOULD_PUBLISH", parquet=not pq_same, csv=not csv_same, **out)
 
-            # -------- writes start here
-            out["backup"] = {}
-            if old_pq and not pq_same:
-                out["backup"][pk] = self.backup(pk, old_pq["etag"], old_pq["size"])
-            if old_csv and not csv_same:
-                out["backup"][ck] = self.backup(ck, old_csv["etag"], old_csv["size"])
-            # Written BEFORE the first PUT: a killed run leaves the names of its backups, and --rollback reads them.
-            self.receipt(tid, "WRITING", md5=md5, csv_md5=out.get("csv_md5"), backup=out["backup"],
-                         parquet=not pq_same, csv=not csv_same)
-            if not pq_same:
-                self.put(pk, snap, old_pq and old_pq["etag"], md5)
-            if not csv_same:
-                self.put(ck, new_csv, old_csv and old_csv["etag"], out["csv_md5"], gzip_csv=True, metadata=meta)
-            # -------- read back what a user is served now
-            back = os.path.join(box, "back")
-            if not pq_same and self.store.download(pk, back) != md5:
-                raise Failed("the parquet read back is not the file that was sent")
-            if not csv_same:
-                if self.store.download(ck, back) != out["csv_md5"]:
-                    raise Failed("the CSV read back is not the file that was sent")
-                h = self.store.head_meta(ck)
-                if h["ContentEncoding"] != "gzip":
-                    raise Failed("the CSV is stored without its gzip marker")
-                if not compare(con, snap, back, new_csv=True)["same"]:
-                    raise Failed("the CSV read back does not hold the parquet's rows")
-            out["seconds"] = round(time.time() - t0, 1)
-            rec = self.receipt(tid, "PUBLISHED", parquet=not pq_same, csv=not csv_same,
-                               csv_etag=out.get("csv_md5") or old_csv["etag"],
-                               pq_etag=(old_pq and old_pq["etag"]) if pq_same else md5, **out)
-            if self.source == "gus_dbw":
-                self.note_gus_published(tid, md5)
+            # -------- writes start here. They cannot take longer than the work so far, which copied, read and compared the same
+            # files and made the CSV
+            worked = time.time() - t0
+            with self.gate.writing(worked):
+                t1 = time.time()
+                if self.in_place and file_md5(src) != md5:            # again: the lock can have been waited for
+                    raise Hold("the crawler replaced the file during the work")
+                out["backup"] = {}
+                if old_pq and not pq_same:
+                    out["backup"][pk] = self.backup(pk, old_pq["etag"], old_pq["size"])
+                if old_csv and not csv_same:
+                    out["backup"][ck] = self.backup(ck, old_csv["etag"], old_csv["size"])
+                # Written BEFORE the first PUT: a killed run leaves the names of its backups, and --rollback reads them.
+                self.receipt(tid, "WRITING", md5=md5, csv_md5=out.get("csv_md5"), backup=out["backup"],
+                             parquet=not pq_same, csv=not csv_same)
+                if not pq_same:
+                    self.put(pk, snap, old_pq and old_pq["etag"], md5)
+                if not csv_same:
+                    self.put(ck, new_csv, old_csv and old_csv["etag"], out["csv_md5"], gzip_csv=True, metadata=meta)
+                # -------- read back what a user is served now
+                back = os.path.join(box, "back")
+                if not pq_same and self.store.download(pk, back) != md5:
+                    raise Failed("the parquet read back is not the file that was sent")
+                if not csv_same:
+                    if self.store.download(ck, back) != out["csv_md5"]:
+                        raise Failed("the CSV read back is not the file that was sent")
+                    h = self.store.head_meta(ck)
+                    if h["ContentEncoding"] != "gzip":
+                        raise Failed("the CSV is stored without its gzip marker")
+                    if not compare(con, snap, back, new_csv=True)["same"]:
+                        raise Failed("the CSV read back does not hold the parquet's rows")
+                out["seconds"] = round(worked + time.time() - t1, 1)  # without the wait for the lock (time_model)
+                rec = self.receipt(tid, "PUBLISHED", parquet=not pq_same, csv=not csv_same,
+                                   csv_etag=out.get("csv_md5") or old_csv["etag"],
+                                   pq_etag=(old_pq and old_pq["etag"]) if pq_same else md5, **out)
+                if self.source == "gus_dbw":
+                    self.note_gus_published(tid, md5)
             return rec
         finally:
             if con is not None:
@@ -617,7 +855,12 @@ class Publisher:
 
     def rollback(self, tid: str) -> int:
         """Put back what the last write of EACH object replaced, only while the served object is still that write's. (A
-        run killed between the two objects and completed by the next leaves them in two records.)"""
+        run killed between the two objects and completed by the next leaves them in two records.) A person starts it, so the
+        hours and the marks that say "busy" do not stop it; it needs the writer lock."""
+        with self.gate.writing(0, by_a_person=True) if self.a.apply else contextlib.nullcontext():
+            return self._rollback(tid)
+
+    def _rollback(self, tid: str) -> int:
         recs = [r for r in read_receipts(self.receipts) if r["table"] == tid and r["state"] == "WRITING"]
         if not recs:
             print(f"{tid}: no write is recorded")
@@ -776,7 +1019,7 @@ def fault(e: BaseException) -> str:
     while tb and tb.tb_next:
         tb = tb.tb_next
     at = f" at {os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}" if tb else ""
-    ours = isinstance(e, (Failed, FileNotFoundError, cutover.CutoverRefused, SystemExit)) or type(e).__module__ == "sqlite3"
+    ours = isinstance(e, (Failed, NotNow, FileNotFoundError, cutover.CutoverRefused, SystemExit)) or type(e).__module__ == "sqlite3"
     first = f", after {fault(e.__context__)}" if e.__context__ else ""          # a second fault does not hide the first
     return f"{type(e).__name__}{at}" + (f": {str(e)[:300]}" if ours else "") + first
 
@@ -792,13 +1035,13 @@ def catalogue_rows(source: str) -> dict:
         con.close()
 
 
-def catalogue_step(source: str, dates: str, owed: str | None, not_these: set, new: list) -> None:
+def catalogue_step(source: str, dates: str, owed: str | None, not_these: set, new: list, gate, need_s: float, folder: str) -> float:
     """List every published table that has no catalogue row, and refresh the dates. The new ids are added to `new`, and the
     ids of all changed rows to `owed` (None after T0: the local catalogue is then the public one), also when the step fails
     half way: tools/selfhost/reconcile/writers.tsv names `owed` as the record of this tool's rows. The rows as they were stand
     in a file until `owed` is written: after a kill or a failed second read, the next round compares with that file, so no id
     is lost. `not_these`: tables that a person took out or forbade; a file of them can still be served, and the listing would
-    bring them back."""
+    bring them back. `folder`: the crawler's, where the titles of new tables are. Returns the seconds of the writes, without the wait for the lock."""
     from core import catalog_path                                     # noqa: PLC0415
     from tools import catalog_table_grain as g                        # noqa: PLC0415
     kept = dates + BEFORE
@@ -810,9 +1053,11 @@ def catalogue_step(source: str, dates: str, owed: str | None, not_these: set, ne
     with open(skip, "w", encoding="utf-8", newline="\n") as fh:
         fh.writelines(t + "\n" for t in sorted(not_these))
     try:
-        with catalog_path.write_session():
-            if g.main([source, "--apply", "--exclude-from", skip]) or g.main([source, "--dates-from", dates, "--apply"]):
+        with gate.writing(need_s), catalog_path.write_session():      # the second is held already after T0, nothing before it
+            t0 = time.time()
+            if g.main([source, "--apply", "--exclude-from", skip, "--titles-folder", folder]) or g.main([source, "--dates-from", dates, "--apply"]):
                 raise Failed("the catalogue step refused")
+            return round(time.time() - t0, 1)
     finally:
         after = catalogue_rows(source)
         new += sorted(set(after) - set(before))
@@ -848,8 +1093,13 @@ def read_never(path: str) -> dict | None:
     return out
 
 
-def switched_off(a, work: str) -> str:
+def switched_off(a, work: str, cut: bool) -> str:
     """Why nothing may be uploaded, or ''."""
+    if cut:
+        try:
+            Hours(HOURS_FILE)
+        except Exception as e:                                        # noqa: BLE001 - it would hold the lock at a wrong hour
+            return f"no usable hours of the passes in configs/desktop_passes.json ({type(e).__name__}: {str(e)[:120]})"
     if a.round and not os.path.exists(os.path.join(a.work, "ENABLED")):
         return "no ENABLED file"
     if not LIMIT_MEASURED:
@@ -884,29 +1134,169 @@ class Digests:
         write_json(self.path, {**self.old, **self.new})
 
 
-def classify(tid: str, md5: str, multi: list, pq_obj: dict | None, csv_obj: dict | None, done: dict, cut: bool) -> str:
+def classify(tid: str, md5: str, multi: list, pq_obj: dict | None, csv_obj: dict | None, done: dict, in_place: bool) -> str:
     """Cheap first look: listing + local md5. SAME needs a proof for BOTH objects: the parquet's ETag is the local
     file's (single-part md5, or the multipart form), and the CSV is newer than that parquet or was verified."""
-    if csv_obj is None or (pq_obj is None and not cut):
+    if csv_obj is None or (pq_obj is None and not in_place):
         return "NEW" if csv_obj is None and pq_obj is None else ("NO_CSV" if csv_obj is None else "NO_PARQUET")
     r = done.get(tid)
-    if r and r["md5"] == md5 and r["csv_etag"] == csv_obj["etag"] and (cut or pq_obj["etag"] == r["pq_etag"]):
+    if r and r["md5"] == md5 and r["csv_etag"] == csv_obj["etag"] and (in_place or pq_obj["etag"] == r["pq_etag"]):
         return "SAME"
-    if cut:
+    if in_place:
         return "CHECK_CSV"                                            # only a comparison can tell
     if pq_obj["etag"] != md5 and pq_obj["etag"] not in multi:
         return "DIFFERS"
     return "SAME" if csv_obj["modified"] >= pq_obj["modified"] else "CSV_OLDER"
 
 
-def in_backup_window(now: dt.datetime) -> bool:
-    """Is it 02:00 to 06:00 in Chicago? Windows has no time zone files for Python, so the rule of the USA stands here:
-    summer time from the second Sunday of March 08:00 UTC to the first Sunday of November 07:00 UTC."""
+def chicago(now: dt.datetime) -> dt.datetime:
+    """The wall clock of Chicago. Windows has no time zone files for Python, so the rule of the USA stands here: summer
+    time from the second Sunday of March 08:00 UTC to the first Sunday of November 07:00 UTC."""
     def sunday(month: int, nth: int, hour: int) -> dt.datetime:
         first = dt.datetime(now.year, month, 1, hour, tzinfo=dt.timezone.utc)
         return first + dt.timedelta(days=(6 - first.weekday()) % 7 + 7 * (nth - 1))
     summer = sunday(3, 2, 8) <= now < sunday(11, 1, 7)
-    return BACKUP_HOURS[0] <= (now - dt.timedelta(hours=5 if summer else 6)).hour < BACKUP_HOURS[1]
+    return now - dt.timedelta(hours=5 if summer else 6)
+
+
+def in_backup_window(now: dt.datetime) -> bool:
+    """Is it 02:00 to 06:00 in Chicago?"""
+    return BACKUP_HOURS[0] <= chicago(now).hour < BACKUP_HOURS[1]
+
+
+class Hours:
+    """When the update passes and the nightly backup begin (after T0). Closed from backup.first_start to small.start: the
+    backup, the swap of the catalogue and the workstation's own backup have the night. The clock changes inside that time."""
+
+    def __init__(self, path: str):
+        with open(path, encoding="utf-8-sig") as fh:
+            s = json.load(fh)
+        if s["timezone"] != "America/Chicago":
+            raise ValueError(f"timezone {s['timezone']!r}: this tool knows America/Chicago only")
+        self.at = {}                                                  # minutes after midnight
+        for part, key in (("small", "start"), ("big", "start"), ("second", "start"), ("backup", "first_start")):
+            m = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", s[part][key])
+            if not m:
+                raise ValueError(f"{part}.{key} is not HH:MM")
+            self.at[f"{part}.{key}"] = int(m[1]) * 60 + int(m[2])
+        self.night, self.morning = self.at["backup.first_start"], self.at["small.start"]
+        if self.night == self.morning:
+            raise ValueError("backup.first_start and small.start are the same hour")
+
+    def closed(self) -> str:
+        now = chicago(now_utc())
+        minute = now.hour * 60 + now.minute
+        if (minute - self.night) % 1440 < (self.morning - self.night) % 1440:
+            return f"{now:%H:%M} in Chicago is in the time of the nightly backup and swap"
+        return ""
+
+    def next(self) -> tuple:
+        """(seconds until the next pass or backup, its name)."""
+        now = chicago(now_utc())
+        second = now.hour * 3600 + now.minute * 60 + now.second
+        # exactly at an hour it is 0 s away: that pass begins now
+        return min(((at * 60 - second) % 86400, f"{name} {at // 60:02d}:{at % 60:02d}") for name, at in self.at.items())
+
+    def longest(self) -> float:
+        """The seconds of the longest gap between two of the hours; the closed night is none."""
+        day = sorted((at - self.morning) % 1440 for at in self.at.values())
+        return max(b - a for a, b in zip(day, day[1:]) if a < (self.night - self.morning) % 1440) * 60.0
+
+
+def margin(need_s: float) -> float:
+    """What is added to a measured time: half of it, and 15 minutes at the least."""
+    return max(900.0, need_s / 2)
+
+
+def time_model(receipts: list, slow: "dict | None" = None):
+    """f(table, bytes) = the seconds that the table will take, from the PUBLISHED receipts. A table that was measured: its own
+    last time, more if the file grew. Another one: the slowest of the last 200 small files + the slowest seconds per byte of
+    the last 200 files that have a tenth of its size or more. (A small file spends its time on other things than bytes: its
+    rate would keep a large table waiting for ever.) No such file: the guess. `slow`: {table: seconds and bytes} of tables
+    that came too late for their write; it counts for these tables only, because one stall says nothing about the others."""
+    runs = [r for r in receipts if r["state"] == "PUBLISHED" and r.get("seconds") and r.get("bytes")]
+    small = [r["seconds"] for r in runs if r["bytes"] < SMALL_BYTES][-200:]
+    fixed, own = max(small, default=UNMEASURED_S), {**{r["table"]: r for r in runs}, **(slow or {})}
+
+    def need(tid: str, size: int) -> float:
+        if tid in own:
+            return own[tid]["seconds"] * max(1.0, size / own[tid]["bytes"])
+        like = [r["seconds"] / r["bytes"] for r in runs if r["bytes"] >= max(SMALL_BYTES, size / 10)][-200:]
+        return fixed + size * max(like, default=UNMEASURED_S_PER_GB / 1e9)
+    return need
+
+
+class Gate:
+    """Whether a table may begin, and the single writer lock around one write. Before T0 (cut False) both are open."""
+
+    def __init__(self, cut: bool, hours: "Hours | None" = None, until: float | None = None):
+        self.cut, self.hours, self.until = cut, hours, until
+
+    def refuse(self, need_s: float) -> str:
+        """Why a work of `need_s` seconds may not begin now, or ''."""
+        if self.hours is None:
+            return ""
+        left, name = self.hours.next()
+        need = need_s + margin(need_s)
+        return self.hours.closed() or (
+            f"it needs {need / 60:.0f} min with the margin, and {name} is in {left / 60:.0f} min" if need > left else "")
+
+    def never_fits(self, need_s: float) -> bool:
+        """No gap between two of the hours is long enough."""
+        return self.hours is not None and need_s + margin(need_s) > self.hours.longest()
+
+    def _limit(self, seconds: float | None = None) -> None:
+        """The end by force: the one of the run, or the earlier one given here."""
+        if self.until is not None:
+            run = self.until + HANG_GRACE_S - time.time()
+            hang_limit(max(1.0, run if seconds is None else min(run, seconds)))
+
+    @contextlib.contextmanager
+    def writing(self, need_s: float, by_a_person: bool = False):
+        """Hold the writer lock of the machine for one write that takes `need_s` seconds or less. Raises NotNow. A write that
+        a person starts waits for the lock and for its waiters only."""
+        if not self.cut:
+            yield
+            return
+        from core import catalog_path                                 # noqa: PLC0415
+        why, session = "", None
+        for turn in range(WRITE_WAIT_S // 30 + 1):
+            if turn:
+                time.sleep(30)
+            late = self.refuse(need_s)
+            if late:
+                raise NotNow(late, need_s)
+            why = ("" if by_a_person else busy()) or wanted()
+            if not why:
+                try:
+                    session = catalog_path.writer_lock()
+                    session.__enter__()
+                    break
+                except cutover.CutoverRefused:
+                    why, session = "another program holds the writer lock", None
+                except (OSError, RuntimeError, sqlite3.Error) as e:   # nothing is written yet, so no table FAILED
+                    raise NotNow(f"ATTENTION the writer lock could not be taken: {type(e).__name__}: {str(e)[:200]}") from None
+        if session is None:
+            raise NotNow(f"{why}, for {WRITE_WAIT_S // 60} min")
+        try:
+            if self.hours is not None:
+                self._limit(self.hours.next()[0] - KILL_BEFORE_S)
+            yield
+        finally:
+            session.__exit__(None, None, None)
+            self._limit()
+
+
+def wanted() -> str:
+    """A pass, a swap or a backup waits for the writer lock: it goes first."""
+    from core import catalog_path                                     # noqa: PLC0415
+    try:
+        age = time.time() - os.stat(catalog_path.LOCK_PATH + ".want").st_mtime
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    except OSError as e:                                              # cannot tell = somebody waits
+        return f"the marker of the waiters cannot be read ({type(e).__name__})"
+    return "another program waits for the writer lock" if age < WANT_FRESH_S else ""
 
 
 def busy() -> str:
@@ -923,14 +1313,17 @@ def hang_limit(seconds: float) -> None:
     faulthandler.dump_traceback_later(seconds, exit=True, file=sys.__stderr__)
 
 
-def wait_until_free(deadline: float, stop: str) -> str | None:
-    """Wait while the workstation is busy. Returns why the run must end, or None to go on."""
+def wait_until_free(deadline: float, stop: str, hours: "Hours | None" = None) -> str | None:
+    """Wait while the workstation is busy. Returns why the run must end, or None to go on. In the closed time of `hours` the
+    run ends: that time is longer than any run."""
     said = ""
     while True:
         if os.path.exists(stop):
             return f"the stop file {stop} exists"
         if time.time() >= deadline:
             return "the time budget is used"
+        if hours is not None and hours.closed():
+            return hours.closed()
         why = busy()
         if not why:
             return None
@@ -997,9 +1390,10 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
     work = os.path.join(a.work, a.source)
     os.makedirs(os.path.join(work, "tmp"), exist_ok=True)
     cut = cutover.is_cut_over()
+    in_place = cut and same_folder(a.data, SERVED_DATA)
     status_path, owed = os.path.join(work, "status.json"), os.path.join(work, "catalogue_owed.txt")
     status = read_json(status_path)
-    off = switched_off(a, work) if a.apply and not a.rollback else ""
+    off = switched_off(a, work, cut) if a.apply and not a.rollback else ""
     if off and not a.round:
         raise SystemExit(f"REFUSING --apply: {off}")
     never = read_never(os.path.join(work, "never_publish.txt")) or {}
@@ -1013,7 +1407,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             return 0
         if a.apply:
             try:
-                one_catalogue(a.data)                                 # before the first upload
+                one_catalogue(SERVED_DATA if cut else a.data)                                 # before the first upload
             except (Exception, SystemExit) as e:                      # noqa: BLE001
                 status["off"] = str(e) if isinstance(e, SystemExit) else fault(e)      # the mail shows it
                 write_json(status_path, status)
@@ -1033,10 +1427,18 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
     from updater import blob                                          # noqa: PLC0415
     if store is None:
         store = blob.csv_store() if (a.apply or cut) else blob.R2Blob(write=False)
+    if cut and not in_place:
+        store = ServedFolder(store, SERVED_DATA, os.path.join(work, "served_md5.json"))
     stamp = now_utc().strftime("%Y%m%dT%H%M%S%fZ")                    # microseconds: two runs never share a backup name
-    pub = Publisher(a, store, folder, work, load_reasons(a.reasons, a.source), stamp, cut)
+    pub = Publisher(a, store, folder, work, load_reasons(a.reasons, a.source), stamp, in_place)
+    hours = Hours(HOURS_FILE) if cut and a.apply and not a.rollback else None
+    pub.gate = Gate(cut, hours, until)
     if a.rollback:
-        return pub.rollback(a.rollback)
+        try:
+            return pub.rollback(a.rollback)
+        except NotNow as e:
+            print(f"{a.rollback}: nothing was put back: {e}")
+            return 1
 
     good, held = inventory(folder, a.source)
     from core.derive_csv import _catalog_ids                          # noqa: PLC0415
@@ -1048,7 +1450,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             fh.writelines(t + "\n" for t in sorted(listed | was_listed))
         os.replace(seen_path + ".tmp", seen_path)
     taken_out = was_listed - listed
-    served = {} if cut else dict(store.list_meta(f"clean_full/{a.source}/"))
+    served = {} if in_place else dict(store.list_meta(f"clean_full/{a.source}/"))
     served.update(store.list_meta("series/" + urllib.parse.quote(f"{a.source}:", safe="")))
     if not listed or not served:
         raise SystemExit(f"REFUSING: {len(listed)} catalogued ids and {len(served)} served objects - one list is empty")
@@ -1082,7 +1484,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
         if r and r["state"] == "ROLLED_BACK" and tid not in want:
             kept[tid] = "it was rolled back: publish it by name (--only)"
             continue
-        ended = wait_until_free(until, stop)
+        ended = wait_until_free(until, stop, hours)
         if ended:
             break
         if a.round and not worked:                                    # only now it had its turn: there was time left for it
@@ -1093,7 +1495,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
         if a.round and r and r["state"] == "REFUSED" and r.get("seen") == pub.fingerprint(tid, md5, served):
             kept[tid] = "; ".join(r["why"])
             continue
-        c = classify(tid, md5, multi, served.get(pub.pq_key(tid)), served.get(pub.csv_key(tid)), done, cut)
+        c = classify(tid, md5, multi, served.get(pub.pq_key(tid)), served.get(pub.csv_key(tid)), done, in_place)
         if c == "SAME" and tid in open_:
             c = "NOT_READ_BACK"
         counts[c] = counts.get(c, 0) + 1
@@ -1119,8 +1521,17 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
         return 3 if ended else 0
 
     states, shares, gb, bad_run, result = {}, [], 0.0, 0, {}
+    # A table that was compared and came too late for its write: as long as the comparison took, the write is given too. After
+    # SLOW_DAYS it is tried again: the computer can have been busy, and nothing else would ever measure it anew.
+    old = (now_utc() - dt.timedelta(days=SLOW_DAYS)).isoformat(timespec="seconds")
+    slow = {t: x for t, x in (status.get("slow") or {}).items() if x["utc"] > old} if a.round else {}
+    status["slow"] = slow
+    seconds_of, too_long, late, no_gap = time_model(past, slow), 0, "", []
+    if a.round and a.apply and todo:                                  # `status` keeps the old value: only a killed run leaves this one
+        write_json(status_path, {**status, "catalogue_waits": True})
+    step_s = (status.get("catalogue_s") or UNMEASURED_CATALOGUE_S) if a.round else 0.0       # it comes after the last table
     for i, (tid, c) in enumerate(todo):
-        ended = ended or wait_until_free(until, stop)
+        ended = ended or wait_until_free(until, stop, hours)
         if ended is None and a.max_tables and i >= a.max_tables:
             ended = "--max-tables is reached"
         if ended is None and i and gb + good[tid]["size"] / 1e9 > a.max_gb:
@@ -1129,6 +1540,14 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             ended = "too little free space in --work"
         if ended:
             break
+        need = seconds_of(tid, good[tid]["size"]) + step_s
+        if pub.gate.never_fits(need):
+            no_gap.append(tid)
+            continue
+        why = pub.gate.refuse(need)
+        if why:                                                       # a smaller one can still fit
+            too_long, late = too_long + 1, why
+            continue
         gb += good[tid]["size"] / 1e9
         try:
             r = pub.run_table(tid, served)
@@ -1137,6 +1556,15 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             seen = [counted(r[k])[1] / max(r[k]["old_rows"], 1)
                     for k in ("versus_parquet", "versus_csv") if k in r]
             shares += [max(seen)] if seen else []
+        except NotNow as e:
+            line = f"{tid} was compared and not written: {e}"
+            if e.need_s is None:
+                ended = line
+                break
+            slow[tid] = {"seconds": round(2 * e.need_s, 1), "bytes": good[tid]["size"],
+                         "utc": now_utc().isoformat(timespec="seconds")}
+            too_long, late = too_long + 1, line
+            continue
         except Hold as e:
             st, line = "HELD", str(e)
             pub.receipt(tid, st, why=[line])
@@ -1147,12 +1575,18 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             st, line = "FAILED", str(e) if isinstance(e, Failed) else f"{type(e).__name__} {code}".strip()
             pub.receipt(tid, st, why=[line])
             bad_run += 1
+        if st in ("PUBLISHED", "CURRENT"):
+            slow.pop(tid, None)
         states[st] = states.get(st, 0) + 1
         result[tid] = (st, line)
         print(f"[{i + 1}/{len(todo)}] {tid} {c} -> {st} {line}", flush=True)
         if bad_run >= MAX_CONSECUTIVE_FAILURES:
             ended = f"{bad_run} tables failed one after the other"
             break
+    if too_long:
+        ended = f"{too_long} table(s) wait for more time, the last: {late}" + (f"; {ended}" if ended else "")
+    if no_gap:
+        ended = f"{len(no_gap)} table(s) cannot fit between two passes: {', '.join(no_gap[:10])}" + (f"; {ended}" if ended else "")
     print(f"dates of {write_dates(dates, read_receipts(pub.receipts)):,} published tables: {dates}")
     if shares:
         shares.sort()
@@ -1161,7 +1595,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
               + f"; over the limit of {MAX_CHANGED}: {sum(s > MAX_CHANGED for s in shares)}")
     print(f"DONE {states} of {len(todo)}" + (f"; ENDED EARLY: {ended}" if ended else ""))
     if a.round:
-        status["never"] = len(never)
+        status["never"], status["cannot_fit"] = len(never), no_gap
         return end_round(pub, a, status, status_path, crawled, result, kept, [t for t in unlisted if t not in never], dates,
                          None if cut else owed, ended, set(never) | (taken_out - set(result)))
     # 3 = the run is good but not complete (a budget, the stop file): start the same command again
@@ -1180,9 +1614,14 @@ def end_round(pub, a, status: dict, status_path: str, crawled: str, result: dict
     if a.apply:
         proved = settled(past)
         try:
-            # a step that failed or was killed last time is done again, also when nothing new was sent since
-            if sent or status.get("steps_failed") or os.path.exists(dates + BEFORE) or any(t in proved for t in unlisted):
-                catalogue_step(a.source, dates, owed, not_these, listed_now)
+            # a step that waited, failed or was killed last time is done again, also when nothing new was sent since
+            if sent or status.get("catalogue_waits") or status.get("steps_failed") or os.path.exists(dates + BEFORE) or any(t in proved for t in unlisted):
+                need_s, status["catalogue_waits"] = status.get("catalogue_s") or UNMEASURED_CATALOGUE_S, True
+                status["catalogue_s"] = catalogue_step(a.source, dates, owed, not_these, listed_now, pub.gate, need_s, pub.folder)
+            status["catalogue_waits"] = False
+        except NotNow as e:
+            ended = "the catalogue step waits for the next round: " + str(e) + (f"; {ended}" if ended else "")
+            print(f"  {ended}")
         except (Exception, SystemExit) as e:                          # noqa: BLE001
             steps.append(f"catalogue: {fault(e)}")
             print(f"  the catalogue step FAILED: {fault(e)}")

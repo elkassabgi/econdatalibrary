@@ -133,6 +133,22 @@ test("search: no result is not presented as proof of absence", async () => {
   const r = await call("search_econ_series", { query: "zzqq" });
   assert.match(r.text, /^0 series match "zzqq"\. No result is not proof/);
 });
+test("search: an answer without a list of results is an error, not 'no series'", async () => {
+  for (const body of [{}, { total: 0 }, { total: 3, results: null }, { results: { a: 1 } }, null, []]) {
+    stub({ "/v1/catalog": () => json(body) });
+    const r = await call("search_econ_series", { query: "prices" });
+    assert.ok(r.isError && /could not be read/.test(r.text) && !/series match/.test(r.text), JSON.stringify(body));
+  }
+});
+test("the 5xx answers that the contract defines are relayed; any other one is not described", async () => {
+  for (const [code, status] of [["not_migrated", 501], ["resolver_empty", 502], ["data_unavailable", 502]] as const) {
+    stub(seriesRoutes("a:b", () => json({ error: code, detail: "why" }, status)));
+    const r = await call("get_econ_series", { series_id: "a:b" }, KEY);
+    assert.ok(r.isError && r.text.includes(`HTTP ${status} (${code} — why)`) && !/Try again later/.test(r.text), r.text);
+  }
+  stub(seriesRoutes("a:b", () => json({ error: "other", detail: "why" }, 502)));
+  assert.doesNotMatch((await call("get_econ_series", { series_id: "a:b" }, KEY)).text, /other|why/);
+});
 test("search: the source list being unreadable does not block a search", async () => {
   stub({ "/v1/sources": () => json({}, 404), "/v1/catalog": () => json({ total: 0, results: [] }) });
   assert.equal((await call("search_econ_series", { query: "prices", source: "istat" })).isError, false);
@@ -157,6 +173,16 @@ test("series: a licence refusal (451) comes before the key message", async () =>
   const r = await call("get_econ_series", { series_id: "a:b" });
   assert.match(r.text, /HTTP 451 \(not_redistributable — publisher terms\)/);
   assert.doesNotMatch(r.text, /API KEY NEEDED/);
+});
+test("series: a retired id (410) gives its new ids, and comes before the key message", async () => {
+  const gone = () => json({ error: "id_replaced", detail: "This series number is closed: bea:SAINC4:50:01000 = Wages", new_ids: ["bea:SAINC4:50:01000"] }, 410);
+  stub(seriesRoutes("bea:50:01000", () => json({}, 500), gone));
+  for (const tool of ["get_econ_series", "get_econ_series_metadata"]) {
+    const r = await call(tool, { series_id: "bea:50:01000" });
+    assert.equal(r.isError, true);
+    assert.match(r.text, /HTTP 410 \(id_replaced — This series number is closed: bea:SAINC4:50:01000 = Wages\)/, tool);
+    assert.doesNotMatch(r.text, /API KEY NEEDED|does not know/);
+  }
 });
 test("series: a refused key says so and does not show the key", async () => {
   const calls = stub(seriesRoutes("bls:X", () => json({ error: "auth_required", detail: "key" }, 401)));
@@ -809,4 +835,157 @@ test("resources and prompts can be read", async () => {
   assert.match((p.messages[0].content as { text: string }).text, /bls:X/);
   assert.equal((await c.listPrompts()).prompts.length, 3);
   await c.close();
+});
+
+// ── data warnings (src/warnings.ts) ─────────────────────────────────────────
+const NOTICE = 'Data warning: made for this test. A 0 can be "(D)".  Two spaces stay. ' + "Long text. ".repeat(60) + "END OF THE NOTICE.";
+const HEAD = "DATA WARNING for the source 'marked'.";
+const said = (t: string) => t.split(NOTICE.trim()).length - 1;
+const TWO = { total: 2, sources: [
+  { source: "marked", name: "Marked Bank", license: { name: "x" }, data_warning: NOTICE, freshness: { status: "ok", last_updated: "2026-12-11T06:03:42+00:00", cadence: "weekly", data_through: "2024-12-31" } },
+  { source: "plain", name: "Plain Bank", license: { name: "x" }, freshness: { status: "ok", last_updated: "2026-12-11T06:03:42+00:00", cadence: "weekly", data_through: "2024-12-31" } } ] };
+const hit = (id: string) => ({ series_id: id, source: id.split(":")[0], title: "T", start_date: "2000-01-01", end_date: "2020-01-01", license_id: "x",
+  ...(id.startsWith("marked") ? { data_warning: NOTICE } : {}) });
+const metaOf = (id: string) => () => json({ ...META, series_id: id, source: id.split(":")[0], ...(id.startsWith("marked") ? { data_warning: NOTICE } : {}) });
+const manifest = (srcs: string[]) => json({ "econdl:resource_url_count": srcs.length, resources: srcs.map((s) => ({ name: s, path: [`/v1/series/${s}%3A1.csv`],
+  "econdl:provenance": { name: s, ...(s === "marked" ? { data_warning: NOTICE } : {}) } })) });
+
+test("a data warning of the API stands first, once and unchanged in every answer that names the source; another source has none", async () => {
+  const both = (src: string) => ({
+    "/v1/sources": () => json(TWO), "/v1/last-updates": () => json(LEDGER),
+    "/v1/catalog": () => json({ total: 3, results: ["1", "2", "3"].map((n) => hit(`${src}:${n}`)) }),
+    "/v1/bundle": () => manifest([src]),
+    ...seriesRoutes(`${src}:1`, () => csv(rows(`${src}:1`, [["2020-01-01", "1"], ["2020-02-01", "0"]])), metaOf(`${src}:1`)),
+  });
+  const asks: Array<[string, (s: string) => Record<string, unknown>, string | null]> = [
+    ["search_econ_series", () => ({ query: "prices" }), null],
+    ["search_econ_series", (s) => ({ query: "prices", source: s }), null],
+    ["get_econ_series", (s) => ({ series_id: `${s}:1` }), KEY],
+    ["get_econ_series", (s) => ({ series_id: `${s}:1` }), null],              // no key: the answer still names the series
+    ["check_econ_series_values", (s) => ({ series_id: `${s}:1` }), KEY],
+    ["get_econ_series_metadata", (s) => ({ series_id: `${s}:1` }), null],
+    ["list_econ_sources", (s) => ({ contains: s }), null],
+    ["get_data_freshness", (s) => ({ source: s }), null],
+    ["get_econ_bundle_manifest", (s) => ({ ids: [`${s}:1`] }), null],
+    ["get_econ_bundle_manifest", (s) => ({ source: s }), null],
+  ];
+  for (const [tool, args, key] of asks) {
+    stub(both("marked"));
+    const r = await call(tool, args("marked"), key);
+    assert.ok(r.text.startsWith(HEAD), `${tool}: ${r.text.slice(0, 120)}`);
+    assert.equal(said(r.text), 1, tool);
+    stub(both("plain"));
+    const c = await call(tool, args("plain"), key);
+    assert.doesNotMatch(c.text, /data.warning/i, tool);
+    assert.equal(r.isError, c.isError, tool);
+    assert.equal(r.text.slice(r.text.indexOf(NOTICE.trim()) + NOTICE.trim().length + 2).replaceAll("marked", "plain").replaceAll("Marked", "Plain"), c.text, `${tool}: nothing else changes`);
+  }
+});
+test("in a list with both kinds only the source with a notice is named in the warning, also when the list is long", async () => {
+  stub({ "/v1/sources": () => json(TWO), "/v1/last-updates": () => json(LEDGER), "/v1/bundle": () => manifest(["plain", "marked"]),
+    "/v1/catalog": () => json({ total: 4, results: ["plain:1", "marked:1", "marked:2", "plain:2"].map(hit) }) });
+  for (const [tool, args] of [["search_econ_series", { query: "prices" }], ["list_econ_sources", {}], ["get_data_freshness", {}],
+    ["get_econ_bundle_manifest", { ids: ["plain:1", "marked:1"] }]] as const) {
+    const r = await call(tool, args);
+    assert.ok(r.text.startsWith(HEAD), tool);
+    assert.equal(said(r.text), 1, tool);
+    assert.doesNotMatch(r.text, /DATA WARNING for the source 'plain'/, tool);
+  }
+  const page = await call("list_econ_sources", { limit: 1, offset: 1 });
+  assert.doesNotMatch(page.text, /DATA WARNING/, "a page that does not show the source does not carry its warning");
+  // an answer that is cut at its size limit keeps the whole notice
+  stub({ "/v1/catalog": () => json({ total: 50, results: Array.from({ length: 50 }, (_, i) => ({ ...hit(`marked:${i}`), title: "x".repeat(2_000) })) }) });
+  const cut = await call("search_econ_series", { query: "prices", limit: 50 });
+  assert.match(cut.text, /Output truncated/);
+  assert.equal(said(cut.text), 1);
+});
+test("refusals and failures that name the source carry it too", async () => {
+  const catalogDown = () => json({ error: "x" }, 503);
+  stub({ "/v1/sources": () => json(TWO), "/v1/catalog": catalogDown });
+  const failed = await call("search_econ_series", { query: "prices", source: "marked" });
+  assert.equal(failed.isError, true);
+  assert.ok(failed.text.startsWith(HEAD));
+  // an answer that cannot be read says nothing about the series, but the source is still named
+  for (const body of [{}, { total: 0 }, null]) {
+    stub({ "/v1/sources": () => json(TWO), "/v1/catalog": () => json(body) });
+    const unread = await call("search_econ_series", { query: "prices", source: "marked" });
+    assert.ok(unread.isError && unread.text.startsWith(HEAD) && /could not be read/.test(unread.text), JSON.stringify(body));
+    assert.equal(said(unread.text), 1);
+    assert.doesNotMatch((await call("search_econ_series", { query: "prices", source: "plain" })).text, /DATA WARNING/);
+  }
+  stub({ "/v1/sources": () => json(TWO) });
+  const near = await call("search_econ_series", { query: "prices", source: "mark" });
+  assert.match(near.text, /Close matches: marked/);
+  assert.equal(said(near.text), 1);
+  stub({ "/v1/catalog": () => json({ total: 5_000, results: [hit("marked:1")] }) });
+  const big = await call("get_econ_bundle_manifest", { source: "marked" });
+  assert.match(big.text, /has 5,000 catalogued series/);
+  assert.equal(said(big.text), 1);
+});
+test("when the metadata cannot be read, the header of the CSV answer gives the warning", async () => {
+  const id = "marked:1", body = () => rows(id, [["2020-01-01", "1"]]);
+  for (const [headers, n] of [[{ "x-econdl-data-warning": NOTICE.trim() }, 1], [{}, 0]] as const) {
+    stub(seriesRoutes(id, () => csv(body(), { headers }), () => json({ error: "x" }, 500)));
+    const r = await call("get_econ_series", { series_id: id }, KEY);
+    assert.equal(r.isError, false);
+    assert.equal(said(r.text), n);
+  }
+});
+test("a warning for some series names them, and is not said of the whole source", async () => {
+  const part = { data_warning: "Made part.", data_warning_scope: "series" }, plain = (id: string) => ({ series_id: id, source: "mixed", title: "T" });
+  const FOR = "DATA WARNING for the series mixed:1, not for all of 'mixed'. Tell the user this before you give or use their values:\nMade part.\n\n";
+  const list = { total: 1, sources: [{ source: "mixed", name: "Mixed", license: { name: "x" }, series_warnings: [{ series: 1200, warning: "Made part." }], freshness: { status: "ok", last_updated: "2026-12-11T06:03:42+00:00", cadence: "weekly" } }] };
+  stub({ "/v1/catalog": () => json({ total: 2, results: [{ ...plain("mixed:1"), ...part }, plain("mixed:2")] }), "/v1/sources": () => json(list), "/v1/last-updates": () => json(LEDGER) });
+  assert.ok((await call("search_econ_series", { query: "prices" })).text.startsWith(FOR));
+  assert.ok((await call("search_econ_series", { query: "prices", source: "mixed" })).text.startsWith(FOR), "the row names the series, so the count of the source list is not needed");
+  assert.match((await call("list_econ_sources", {})).text, /^DATA WARNING for 1,200 series of the source 'mixed', not for all of it/);
+  stub({ "/v1/catalog": () => json({ total: 1, results: [plain("mixed:2")] }) });
+  assert.doesNotMatch((await call("search_econ_series", { query: "prices" })).text, /WARNING/, "control: a series outside");
+  stub({ "/v1/catalog": () => json({ total: 13, results: Array.from({ length: 13 }, (_, i) => ({ ...plain(`mixed:${i}`), ...part })) }) });
+  const many = (await call("search_econ_series", { query: "prices" })).text;
+  assert.match(many, /mixed:9 and 3 more in this answer, not for all/);
+  for (const id of ["mixed:1", "mixed:2"]) {
+    const extra = id === "mixed:1" ? part : {};
+    stub(seriesRoutes(id, () => csv(rows(id, [["2020-01-01", "1"]]), id === "mixed:1" ? { headers: { "x-econdl-data-warning": "Made part." } } : {}), () => json({ ...META, series_id: id, source: "mixed", ...extra })));
+    for (const tool of ["get_econ_series", "get_econ_series_metadata"]) {
+      const t = (await call(tool, { series_id: id }, KEY)).text;
+      if (id === "mixed:1") { assert.ok(t.startsWith(FOR), tool); assert.equal(t.split("Made part.").length, 2, tool); assert.ok(!t.includes("data_warning_scope")); }
+      else assert.doesNotMatch(t, /WARNING/, tool);
+    }
+  }
+  stub({ "/v1/bundle": () => json({ "econdl:resource_url_count": 2, resources: [{ name: "mixed", path: ["/v1/series/mixed%3A1.csv", "/v1/series/mixed%3A2.csv"],
+    "econdl:provenance": { name: "Mixed", series_warnings: [{ series: 1, warning: "Made part.", series_ids: ["mixed:1"] }] } }] }) });
+  assert.ok((await call("get_econ_bundle_manifest", { ids: ["mixed:1", "mixed:2"] })).text.startsWith(FOR));
+});
+test("a note about a part of a table: the mark in a list, the text with the series, never as a warning", async () => {
+  const id = "mixed:1", list = { series_id: id, source: "mixed", title: "T", data_mark: "Part of a table: men" }, NOTE = "Note: we hold men only.";
+  stub({ "/v1/catalog": () => json({ total: 1, results: [list] }) });
+  const s = (await call("search_econ_series", { query: "prices" })).text;
+  assert.ok(s.includes("\n   Part of a table: men") && !/WARNING/.test(s));
+  const body = () => rows(id, [["2020-01-01", "1"]]), head = { headers: { "x-econdl-data-note": NOTE } };
+  for (const meta of [() => json({ ...META, series_id: id, source: "mixed", data_note: NOTE, data_mark: "m" }), () => json({ error: "x" }, 500)]) {
+    stub(seriesRoutes(id, () => csv(body(), head), meta));
+    for (const tool of ["get_econ_series", "check_econ_series_values"]) {
+      const t = (await call(tool, { series_id: id }, KEY)).text;
+      assert.equal(t.split(NOTE).length, 2, tool);
+      assert.doesNotMatch(t, /WARNING/, tool);
+    }
+  }
+  stub({ "/v1/bundle": () => json({ "econdl:resource_url_count": 2, resources: [{ name: "mixed", path: ["/v1/series/mixed%3A1.csv", "/v1/series/mixed%3A2.csv"],
+    "econdl:provenance": { name: "Mixed", series_notes: [{ series_id: id, mark: "Part of a table: men" }] } }] }) });
+  const b = (await call("get_econ_bundle_manifest", { ids: [id, "mixed:2"] })).text;
+  assert.ok(b.includes("mixed%3A1.csv (Part of a table: men)\n") && b.split("Part of a table").length === 2);
+});
+test("two warnings of one source are both kept", async () => {
+  stub({ "/v1/catalog": () => json({ total: 2, results: ["One.", "Two."].map((data_warning, i) => ({ series_id: `mixed:${i}`, source: "mixed", title: "T", data_warning, data_warning_scope: "series" })) }) });
+  const t = (await call("search_econ_series", { query: "prices" })).text;
+  assert.match(t, /mixed:0, not[^]*One\.[^]*mixed:1, not[^]*Two\./);
+});
+test("no notice text and no list of marked sources stands in the server's code", async () => {
+  const { readFileSync, readdirSync } = await import("node:fs");
+  const texts = (Object.values(JSON.parse(readFileSync(new URL("../../catalog/source_notices.json", import.meta.url), "utf8"))) as any[]).flat() as Array<Record<string, string>>;
+  for (const dir of ["../src/", "../../assistant/src/"]) for (const f of readdirSync(new URL(dir, import.meta.url))) {
+    const code = readFileSync(new URL(dir + f, import.meta.url), "utf8");
+    for (const t of texts) for (const part of [t.title, t.text.slice(0, 60), t.action.slice(0, 60)]) assert.ok(!code.includes(part), f);
+  }
 });

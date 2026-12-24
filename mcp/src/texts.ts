@@ -5,7 +5,7 @@
 // test/texts.test.ts fails when the two differ).
 // ---------------------------------------------------------------------------
 
-export const VERSION = "1.2.0";
+export const VERSION = "1.3.0";
 
 export const ECON = "https://econdl-api.elkassabgi.workers.dev";
 export const IP_API = "https://api.ipdatalibrary.com";

@@ -37,8 +37,8 @@ CHOKEPOINTS = {"updater/blob.py", "core/r2_util.py", "core/licence_targets.py"}
 #     refuses outside the live checkout (moved 2026-09-24); it still needs a SCHEDULER on the machine - it ran
 #     only in updater-daily.yml (R1210) - which is Ahmed's step (plan). (cso_repull_matrix, cso_repull_subject
 #     and repull_file moved 2026-09-24: updater.blob.backup_store_object / delete_store_object, under the lock.)
-#   RETIRE AT T0 by refusal (2026-09-24): rebuild_cso_retired_from_csv (a completed one-shot whose output is
-#     in the local store) and sec_edgar_union_repair (reunites the mirror with R2; after T0 there is one store).
+#   RETIRE AT T0 by refusal (2026-09-24): sec_edgar_union_repair (reunites the mirror with R2; after T0 there is
+#     one store). rebuild_cso_retired_from_csv left this list on 2026-12-24: it refuses always and writes nothing.
 #   (guard_heartbeat stays listed: its R2 write is the pre-T0 branch; after T0 it writes the self-hosted
 #     store, and its new reader is the /v1/guard-heartbeat route - moved 2026-09-24.)
 #   LICENCE - through core.licence_targets: purge_unpermitted_r2 (defused);
@@ -52,7 +52,7 @@ LEGACY_OBJECT_WRITERS = {
     "tools/_delete_statcan_r2.py", "tools/_upload_biotrademerch_store.py",
     "tools/_upload_clean_full_parquet.py",
     "tools/delist_timeless_tables.py", "tools/guard_heartbeat.py",
-    "tools/probe_csv_freshness.py", "tools/purge_unpermitted_r2.py", "tools/rebuild_cso_retired_from_csv.py",
+    "tools/probe_csv_freshness.py", "tools/purge_unpermitted_r2.py",
     "tools/refresh_r2_catalog.py", "tools/refresh_sec_edgar.py",
     "tools/sec_edgar_union_repair.py", "tools/trim_bfs_corrupt_tail.py",
     "tools/upload_statcan_store.py",

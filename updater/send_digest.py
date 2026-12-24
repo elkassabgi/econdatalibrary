@@ -462,11 +462,13 @@ def local_publish_lines(beat, now: dt.datetime) -> list:
                    f"{new.get('refused_n', 0)}" + (f" - ATTENTION {why}" if why else ""))
         if s.get("refused_n"):
             out.append(f"     {src}: ATTENTION {s['refused_n']} table(s) wait for a person: "
-                       + "; ".join(f"{t}: {w}" for t, w in s["refused"].items()))
+                       + "; ".join(f"{t}: {w}" for t, w in s["refused"].items())
+                       + ("; and " + ", ".join(map(str, s["refused_more"])) if s.get("refused_more") else ""))
         if s.get("held_n"):
             out.append(f"     {src}: {s['held_n']} table(s) could not be taken this time: " + ", ".join(s["held"]))
         for key, text in (("failed", "table(s) failed"), ("half_done", "table(s) with an upload that is not proved"),
-                          ("steps_failed", "step(s) failed")):
+                          ("steps_failed", "step(s) failed"),
+                          ("cannot_fit", "table(s) cannot fit into any gap between the update passes, so they stay old")):
             if s.get(key):
                 out.append(f"     {src}: ATTENTION {len(s[key])} {text}: " + ", ".join(map(str, s[key][:10])))
         if s.get("not_in_search_n"):
@@ -553,6 +555,30 @@ def paused_lines(entries, reason_of) -> list:
         out.append(f"     {len(sids)} source(s): {why}")
         out.append(f"        {', '.join(sorted(sids))}")
     return out + [""]
+
+
+def read_csv_drain_crashes(state_path: str) -> list:
+    """The rows of csv_drain_crash. A state file with no such table RAISES, as in read_csv_retry_queue."""
+    con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
+    try:
+        con.row_factory = sqlite3.Row
+        return [dict(r) for r in con.execute("SELECT * FROM csv_drain_crash ORDER BY source_id")]
+    finally:
+        con.close()
+
+
+def csv_drain_crash_lines(crashes, managed, gated, queue) -> list:
+    """One line for each csv_drain_crash row: at once, not after the BACKLOG's days. `managed`: the registry's ids (None:
+    not readable, so every id is kept). `gated`: _gated_ids(); None = name nothing. `queue`: read_csv_retry_queue(),
+    or None when it could not be read."""
+    from updater.health import csv_drain_crash_text                   # noqa: PLC0415
+    from updater.state import CSV_DRAIN_ALL                           # noqa: PLC0415
+    if crashes and gated is None:
+        return ["CSV RETRY DRAIN: it crashed. The sources are not named, because the withheld list could not be read; "
+                "the health check shows them."]
+    return [f"{r['source_id']}: {csv_drain_crash_text(r, queue)}" for r in crashes
+            if r["source_id"] == CSV_DRAIN_ALL
+            or ((managed is None or r["source_id"] in managed) and r["source_id"].lower() not in gated)]
 
 
 CSV_RETRY_DRAIN_NOT_RECORDED = ("Which sources the last leftover drain did not reach is NOT RECORDED in the state "
@@ -673,6 +699,26 @@ def key_form_lines(rows, now, live=()) -> list:
     held.sort(key=lambda x: (x[1]["since"], x[0]))
     return [f"  KEY FORM HOLD (ATTENTION): {len(held)} source(s) that a person must look at"] + [
         f"     {sid}{'' if sid in live else ' (not live)'}: {' '.join(h['text'].split())}" for sid, h in held] + [""]
+
+
+PART_NOTES_OLD_H = 6                 # the check runs in the same job, minutes before the mail
+PART_NOTES_NAMED = 10
+
+
+def part_notes_lines(path: str, now) -> list:
+    """The mail's lines on the notes "we hold only a part of this table", from the result of tools/check_part_notes.py: one line,
+    and the false ones by name. No result, or an old one, is SAID: that is not "every note is true"."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            res = _json.load(f)
+        first, *rest = res["lines"]
+        age_h = (now - _dt.datetime.fromisoformat(res["at"].replace("Z", "+00:00"))).total_seconds() / 3600
+    except Exception:                                                 # noqa: BLE001 - a section, not the run
+        return ["  part notes: NOT MEASURED; the check wrote no result in this run, or it cannot be read", ""]
+    if age_h > PART_NOTES_OLD_H:
+        return [f"  part notes: NOT MEASURED; the last result is {age_h:.0f} h old", ""]
+    more = [f"    ... and {len(rest) - PART_NOTES_NAMED} more (the log of the step has all)"] if len(rest) > PART_NOTES_NAMED else []
+    return ["  " + line for line in [first, *rest[:PART_NOTES_NAMED]]] + more + [""]
 
 
 def read_guard_beat(timeout_s: float = GUARD_BEAT_READ_S):
@@ -1093,6 +1139,7 @@ def main() -> None:
                                {e["source_id"] for e in (_entries or []) if e.get("live")}) + _csvq
     except Exception as _ke:                                          # noqa: BLE001
         _csvq = [f"  key form holds: could not be read ({type(_ke).__name__})", ""] + _csvq
+    _csvq = _csvq + part_notes_lines(os.path.join(os.path.dirname(STATE), "part_notes.json"), dt.datetime.now(dt.timezone.utc))
 
     # PAUSED ON PURPOSE: computed once, rendered in both bodies. Their state rows are frozen at the last run, so an
     # old "ok" must not count as current and an old error asks for nothing. An unreadable rule is SAID.
@@ -1111,6 +1158,15 @@ def main() -> None:
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
     bad = [r for r in rows if r[1] not in ("ok", "no_change", "partial", "transient_fail")]
+    try:
+        _queue = read_csv_retry_queue(STATE)
+    except Exception:                                                 # noqa: BLE001 - the queue's own section says it
+        _queue = None
+    try:
+        _dcrash = csv_drain_crash_lines(read_csv_drain_crashes(STATE), managed, _gated_ids(), _queue)
+    except Exception as _de:                                          # noqa: BLE001
+        _dcrash = [f"csv retry drain: the crash records could not be read ({type(_de).__name__}) - whether a drain "
+                   f"crashed is unknown this morning"]
     # FALLBACK ROUTES and RESTING SOURCES: computed once, rendered in both bodies. Empty when no unit's newest run says
     # it. One read-only read of the runs history for both; an unreadable history is SAID, never an empty section. Each
     # section has its own try: a fault of one does not take the other out of the mail.
@@ -1248,6 +1304,8 @@ def main() -> None:
         lines.append(f"  !! {r[0]:20} {kind_of(r[4])[1]:8} {r[1]:15} tried={tried_age(r[5]):>8}{late_mark(r[0], r[5]):<13}{stuck_mark(r[0])}  err={str(r[4] or '')[:72]}")
     if attention or bad:
         lines.append("")
+    if _dcrash:                                 # directly below the attention rows
+        lines += ["  " + s for s in _dcrash] + [""]
     if progress:
         lines.append("  in progress (normal) - too large for one run; in its last run each attempted a part "
                      "of its work, nothing failed, and the health check found nothing else wrong (apart from a "
@@ -1344,12 +1402,17 @@ def main() -> None:
                 f'color:{grey};line-height:1.5;">{text}</div>')
 
     # The same sentences as the text body, at the top of the report: above the counts.
+    def warn_box(said) -> str:
+        return (f'<div style="margin:0 0 14px;padding:10px 12px;background:#fffbeb;'
+                f'border:1px solid #fde68a;border-left:4px solid {amber};border-radius:6px;'
+                f'font-size:13.5px;color:#111827;line-height:1.55;">'
+                + "<br>".join(esc(s) for s in said) + "</div>")
+
     not_saved_html = ""
     if not_saved:
-        not_saved_html = (f'<div style="margin:0 0 14px;padding:10px 12px;background:#fffbeb;'
-                          f'border:1px solid #fde68a;border-left:4px solid {amber};border-radius:6px;'
-                          f'font-size:13.5px;color:#111827;line-height:1.55;">'
-                          + "<br>".join(esc(s) for s in not_saved) + "</div>")
+        not_saved_html = warn_box(not_saved)
+    if _dcrash:                                 # its own box, above the counts too
+        not_saved_html += warn_box(_dcrash)
 
     notes_html = ""
     if orphans:

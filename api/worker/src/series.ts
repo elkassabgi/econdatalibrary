@@ -47,11 +47,13 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow, SourceRow, LicenseRow } from "./types.ts";
-import { headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
-import { dataWarning } from "./sourceNotices.ts";
+import { unknownOrReplaced } from "./replacedIds.ts";
+import { etrNote, headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
+import { sourceCitation } from "./citation.ts";
+import { dataWarning, seriesNote, withDataWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE } from "./sql.ts";
 import {
-  csv, csvStream, csvPassthrough, json, notFound, notMigrated, dataUnavailable, resolverEmpty,
+  csv, csvStream, csvPassthrough, json, notMigrated, dataUnavailable, resolverEmpty,
   unsupportedFilter, badRequest, supportedSources, sourceOf, licenseBlock, dbForSeries,
   isNativeOnly,
 } from "./util.ts";
@@ -124,6 +126,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
       citation = m.citation_long || m.citation || m.citation_short || "";
     } catch { /* best-effort */ }
   }
+  citation ||= sourceCitation(src)?.citation_long ?? "";
 
   const row = (label: string, val: string | null | undefined): string =>
     val ? `#  ${(label + ":").padEnd(11)}${String(val).replace(/\s+/g, " ").trim()}\n` : "";
@@ -171,8 +174,9 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
     // education, ethnicity and survey. Those rows are different populations, not duplicates, and
     // nothing in the CSV separates them. Said out loud until the key is repaired, because the
     // alternative is delivering it as if it were clean.
-    headerRows("Caveat", source === "idb" ? IDB_CAVEAT : null) +
-    headerRows("WARNING", dataWarning(source)) +
+    headerRows("Caveat", source === "idb" ? IDB_CAVEAT : source === "etr" ? etrNote(seriesId) : null) +
+    headerRows("WARNING", dataWarning(seriesId)) +
+    headerRows("Note", seriesNote(seriesId).data_note) +
     row("Homepage", src?.homepage) +
     row("Terms", src?.terms_url) +
     row("Cite as", citation) +
@@ -182,10 +186,21 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
   );
 }
 
+/** The CSV answer. A data warning goes in its header too, for the series that is SERVED: a country alias is asked for
+ *  under another id (readSeriesCsv, step 1). */
 export async function handleSeriesCsv(
   seriesId: string, url: URL, env: Env, ctx?: ExecutionContext,
   onDone?: (bytes: number, ok: boolean) => Promise<void>,
 ): Promise<Response> {
+  const served = { id: seriesId };
+  return withDataWarning(await readSeriesCsv(served, url, env, ctx, onDone), served.id);
+}
+
+async function readSeriesCsv(
+  served: { id: string }, url: URL, env: Env, ctx?: ExecutionContext,
+  onDone?: (bytes: number, ok: boolean) => Promise<void>,
+): Promise<Response> {
+  let seriesId = served.id;
   const requestedId = seriesId;
   let geoFilter: string | null = null;
   // What the CALLER typed, kept beside the resolved code so every error message quotes
@@ -205,11 +220,11 @@ export async function handleSeriesCsv(
       const canon = await dbForSeries(env, alias.canonical)
         .prepare(SELECT_SERIES).bind(alias.canonical).first<SeriesRow>();
       if (canon) {
-        series = canon; seriesId = alias.canonical;
+        series = canon; seriesId = served.id = alias.canonical;
         geoFilter = alias.geo; geoRequested = alias.requested;
       }
     }
-    if (!series) return notFound(requestedId);
+    if (!series) return unknownOrReplaced(requestedId, env);
   }
 
   // 2) resolver coverage (501 if the source has no at-rest resolver).

@@ -15,7 +15,7 @@ Run: python jobs/ingest_cbs_nl.py
      python jobs/ingest_cbs_nl.py --only 83439NED,37230NED
 """
 from __future__ import annotations
-import datetime as dt, functools, json, os, re, sys, time, unicodedata, urllib.parse
+import datetime as dt, functools, hashlib, json, os, re, sys, time, unicodedata, urllib.parse
 import pyarrow as pa, pyarrow.parquet as pq
 import requests
 
@@ -94,8 +94,7 @@ def mark_broken(out_dir: str, table_id: str, status: int, reason: str) -> None:
     entry = reg.get(table_id) or {"first_seen": now}
     entry.update(status=status, reason=reason, last_seen=now)
     reg[table_id] = entry
-    with open(_broken_path(out_dir), "w", encoding="utf-8") as f:
-        json.dump(reg, f, indent=1, sort_keys=True)
+    write_json(_broken_path(out_dir), reg, indent=1, sort_keys=True)
     log(f"  {table_id}: recorded as upstream-broken ({status}); "
         f"will not be retried for {BROKEN_RECHECK_DAYS} days")
 
@@ -127,12 +126,13 @@ FORCE_SWEEP = False                     # --force-sweep: run the marker sweep on
 PROBE_FAIL_FILE = "_probe_failures.json"
 TITLE_FAIL_FILE = "_title_failures.json"
 TITLE_FAIL_LIMIT = 5      # consecutive title-fetch failures before the table is recorded upstream-broken (R623)
+PAGES_FILE = "_pages_changed.json"           # passes in a row in which CBS gave other rows for the same page
 SCHEMA_FAIL_FILE = "_schema_failures.json"   # the same count for /DataProperties and /TableInfos
 
 # WHICH RULE GAVE THE DATES AND KEYS of a half finished table. It goes into every checkpoint. A checkpoint of another rule is
 # used only when the change does not touch that table (_rule_touches): otherwise one file would hold rows of two rules.
 # Change this text whenever a change here gives any period another date, or a row another key.
-DATE_RULE = "2026-12-23b"            # b: parts of a year have one mark (YEAR_TO_DATE); two-year labels; 85005NED
+DATE_RULE = "2026-12-24"             # one frequency in one series (PERIOD_TYPES); before: b, parts of a year have one mark
 
 # A revised table is re-pulled automatically only up to this size. Set from the MEASURED
 # distribution of the 329 tables CBS had revised on 2026-08-24, not from a round number:
@@ -177,6 +177,16 @@ def replace_file(tmp: str, dst: str) -> None:
             if not left:
                 raise
             time.sleep(REPLACE_WAIT_S)
+
+
+def write_json(path: str, doc: dict, **kw) -> None:
+    """Whole or not at all: a process that ends in the middle leaves the file of the step before. A cut checkpoint
+    cannot be read, and then the table starts again from zero; a cut list of broken tables reads as empty."""
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(doc, f, **kw)
+        f.flush()
+        os.fsync(f.fileno())
+    replace_file(path + ".tmp", path)
 
 
 def end_of_round(out_dir: str, tables: list, started_utc: str) -> None:
@@ -585,17 +595,13 @@ def repull_verdict(out_dir: str, table_id: str, modified: str, out_path: str, ro
     """
     if not modified:
         return None
-    try:
-        mdt = dt.datetime.fromisoformat(modified)
-    except ValueError:
+    mdt = stamp_time(modified)
+    if mdt is None:
         return None
     held = load_modified(out_dir).get(table_id)
     hdt = None
     if held:
-        try:
-            hdt = dt.datetime.fromisoformat(held)
-        except ValueError:
-            hdt = None
+        hdt = stamp_time(held)
     if hdt is None:
         hdt = dt.datetime.fromtimestamp(os.path.getmtime(out_path))
         held = hdt.isoformat(timespec="seconds") + " (mtime)"
@@ -626,6 +632,71 @@ def _load_registry(out_dir: str, fname: str) -> dict:
         return {}
 
 
+RELEASE_MARGIN = dt.timedelta(minutes=30)
+
+
+def dutch_now(at: dt.datetime | None = None) -> dt.datetime:
+    """The wall clock of the Netherlands now, or at a time in UTC, without a zone, as CBS writes Modified. Windows has no time zone files for Python, so
+    the rule of the EU stands here: summer time from the last Sunday of March to the last Sunday of October, 01:00 UTC."""
+    now = (at or dt.datetime.now(dt.timezone.utc)).replace(tzinfo=None)
+
+    def last_sunday(month: int) -> dt.datetime:
+        d = dt.datetime(now.year, month, 31, 1)
+        return d - dt.timedelta(days=(d.weekday() + 1) % 7)
+    return now + dt.timedelta(hours=2 if last_sunday(3) <= now < last_sunday(10) else 1)
+
+
+def stamp_time(modified: str | None) -> dt.datetime | None:
+    """A Modified of CBS as Dutch time without a zone. None when it cannot be read: one odd stamp must not stop the crawler."""
+    try:
+        t = dt.datetime.fromisoformat(modified or "")
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo is None else dutch_now(t.astimezone(dt.timezone.utc))
+
+
+def not_released(modified: str, at: dt.datetime | None = None) -> bool:
+    """CBS lists the new Modified hours before the release and loads the table in that time: some pages have figures beside the
+    names of other rows (13 of the 159 held files that were finished in the hour before had two values on one key and
+    date, 2026-12-24), or it answers 403. And the stamp of the release would be recorded, so nothing would take the table again."""
+    t = stamp_time(modified)
+    return t is not None and dutch_now(at) < t + RELEASE_MARGIN
+
+
+def modified_now(table_id: str) -> str:
+    """CBS's Modified of one table. Asked before the first page (the list of the pass can be hours old) and after the last one: when
+    these two differ, the pages can be of two versions. Raises MetadataFailed when CBS does not say, or says no time."""
+    data = get_json(f"{CAT}?$format=json&$filter=Identifier eq '{table_id}'&$select=Identifier,Modified")
+    now = next((t.get("Modified") for t in (data or {}).get("value", []) if t.get("Identifier") == table_id), None)
+    if stamp_time(now) is None:
+        raise MetadataFailed(f"the release time ({str(now)[:40]!r})")
+    return now
+
+
+def page_mark(rows: list) -> str:
+    """All columns of all rows of a page, as one short text."""
+    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+
+
+def pages_changed(first: list | None, seen: list, modified: str) -> bool:
+    """Read the first page and one in the middle again: does CBS still give the same rows? Its Modified can stand still while a page
+    has figures beside the names of other rows (2026-12-24). A table of one page: only in the first 24 hours after its release.
+    `first` is [url, mark], also from the pass that began the crawl; `seen` holds the pages of this pass. Raises MetadataFailed."""
+    t = stamp_time(modified)
+    if len(seen) < 2 and (not seen or seen[0] == first) and t is not None and dutch_now() - t > dt.timedelta(hours=24):
+        return False
+    again = [first] if first else []
+    if seen and seen[len(seen) // 2] not in again:
+        again.append(seen[len(seen) // 2])
+    for url, mark in again:
+        data = get_json(url)
+        if not data:
+            raise MetadataFailed("a page for the second look")
+        if page_mark(data.get("value", []) if isinstance(data, dict) else data) != mark:
+            return True
+    return False
+
+
 def pick_big_repull(out_dir: str, tables: list) -> dict | None:
     """The ONE over-ceiling table this pass re-pulls after the ordinary loop, or None.
 
@@ -638,7 +709,7 @@ def pick_big_repull(out_dir: str, tables: list) -> dict | None:
     for t in tables:
         tid, modified = t.get("Identifier", ""), t.get("Modified") or ""
         out_path = os.path.join(out_dir, f"{tid}.parquet")
-        if not tid or not modified or not os.path.exists(out_path) or broken_recently(out_dir, tid):
+        if not tid or not modified or not os.path.exists(out_path) or broken_recently(out_dir, tid) or not_released(modified):
             continue
         try:
             rows = pq.read_metadata(out_path).num_rows
@@ -1187,7 +1258,9 @@ _L_DAY = re.compile(rf"(?:(\d{{4}})[,.]? (?:[a-z]+ )?(\d{{1,2}}) {_XM}|(\d{{1,2}
                     re.I)
 _L_SCHOOL = re.compile(r"(\d{4})/'(\d\d)\Z")
 # The one table where the label is right and the code is wrong: CBS's TableInfos.Period says "1995/1997 - 2007/2009, 2012*".
-_L_CODE_IS_WRONG = {("81482ned", "2010JJ00"): 2012}
+# 70087ned and 80904NED give the figure of a year a quarter code or a month code: "2006KW01" = "2006", "2010MM12" = "2010".
+_L_CODE_IS_WRONG = {("81482ned", "2010JJ00"): 2012, ("70087ned", "2006KW01"): 2006,
+                    **{("80904NED", f"{y}MM12"): y for y in range(2010, 2016)}}
 # A LABEL OF TWO YEARS HAS NO SINGLE DATE ("1995/'04" in 71206ned, "2003/'04" in 80029ned), unless CBS's own text states the period;
 # then the date is the period's last day. Read at CBS 2026-12-23:
 #   37763   "driejaarsgemiddelden", period "1992/1994 - 1997/1999": averages of three whole years
@@ -1207,11 +1280,11 @@ _L_PART = re.compile(rf"\b{_XM}\b|kwartaal|quarter|week|half|helft|month|maand|\
 @functools.lru_cache(maxsize=65536)
 def _label_period(code: str, title, table_id: str = "") -> tuple[dt.date | None, str | None] | None:
     """(date, tag) when CBS's label must replace the reading of an ordinary code; None when the code stands."""
+    if title and (table_id, code) in _L_CODE_IS_WRONG:
+        return (dt.date(_L_CODE_IS_WRONG[(table_id, code)], 12, 31), None)
     m = _L_CODE.match(code)
     if not m or not title or not _year_ok(int(m.group(1))):
         return None
-    if (table_id, code) in _L_CODE_IS_WRONG:
-        return (dt.date(_L_CODE_IS_WRONG[(table_id, code)], 12, 31), None)
     cy, fam = int(m.group(1)), m.group(2).upper()
     t = " ".join(str(title).replace("*", " ").split())
     if fam == "SJ":
@@ -1289,8 +1362,79 @@ def _holds_x_codes(titles) -> bool:
 
 def _rule_touches(titles, table_id: str = "") -> bool:
     """Does DATE_RULE read any period of this table in another way than the rule before it did?"""
-    return any((_X_CODE.match(k) and _year_ok(int(k[:4]))) or _label_period(k, t, table_id) is not None
-               for k, t in _all_titles(titles).items())
+    return len(period_families(titles)) > 1 or any(
+        (_X_CODE.match(k) and _year_ok(int(k[:4]))) or _label_period(k, t, table_id) is not None
+        for k, t in _all_titles(titles).items())
+
+
+# ---- ONE SERIES, ONE FREQUENCY (2026-12-24). ----
+# CBS gives months, quarters, half-years and years of one figure in one table. They were one series here, and in 291 tables the
+# month (January) and the quarter (the first) stood on the same day with two values. Now ONE family of the table has no mark, and
+# every other one has ":period_type=<family>" in its key, in the place of ":period_span=" (a row has one of these marks at most).
+# From fine to coarse; the finest of the table is the one without a mark, unless the table already has another one (plain_family).
+PERIOD_TYPES = ("DAY", "W1", "W4", "MM", "KW", "HJ", "JJ", "year-average", "SJ", "2SJ", "other")
+PLAIN_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "configs", "cbs_plain_period.json")
+
+
+def period_family(code: str, d: dt.date | None, tag: str | None, titles) -> str | None:
+    """The family of a period that resolve_period dated with (d, tag). None: no date, or a mark of its own already."""
+    c = (code or "").strip().upper()
+    if d is None or tag:
+        return None
+    if (getattr(titles, "table_id", ""), (code or "").strip()) in _L_CODE_IS_WRONG:
+        return "JJ"
+    if _X_CODE.match(c):
+        return "2SJ"                                              # the only X period without a mark (_x_period)
+    if c[:4].isdigit() and c[4:6] in ("MM", "KW", "HJ", "JJ", "SJ"):
+        return c[4:6]
+    if c[:4].isdigit() and c[4:5] == "W":
+        return "W1" if len(c) != 8 else "year-average" if c[5] == "4" and int(c[6:8]) >= 15 else "W" + c[5]
+    if len(c) == 4 and c.isdigit():
+        return "JJ"
+    if len(c) == 8 and c.isdigit() or len(c) == 10 and c[4] == "-":
+        return "DAY"
+    t = str((titles or {}).get((code or "").strip()) or "").strip().rstrip("*").strip()     # 5 or 6 digits: only the label says it
+    if any(mark in t.lower() for mark in _RANGE_MARKS):
+        return "other"
+    for fam, shape in (("KW", _T_QUARTER), ("HJ", _T_HALF), ("MM", _T_MONTH), ("JJ", _T_YEAR)):
+        if shape.search(t):
+            return fam
+    return "other"
+
+
+def period_families(titles) -> list:
+    """The families of the whole period list of a table, the finest first. The caller looks at titles.failed."""
+    before, found = dict(PERIOD_DISCARDS), set()
+    for k in _all_titles(titles):
+        found.add(period_family(k, *resolve_period(k, titles), titles))
+    PERIOD_DISCARDS.clear()                                       # a look at the list, not rows: nothing is counted
+    PERIOD_DISCARDS.update(before)
+    return sorted(found - {None}, key=lambda f: PERIOD_TYPES.index(f) if f in PERIOD_TYPES else -1)
+
+
+@functools.lru_cache(maxsize=1)
+def _plain_list() -> dict:
+    """{table: family without a mark} of every table held on 2026-12-24, because the older files do not say it themselves. A
+    damaged list stops the crawler: without it, a table of years that gets quarters would give its old key to the quarters."""
+    with open(PLAIN_FILE, encoding="utf-8") as f:
+        out = {t: fam for fam, ids in json.load(f)["tables"].items() for t in ids}
+    if len(out) < 5000 or not set(out.values()) <= set(PERIOD_TYPES):
+        raise SystemExit(f"REFUSING: {PLAIN_FILE} is damaged ({len(out):,} tables)")
+    return out
+
+
+def held_plain_family(path: str) -> str:
+    """The family without a mark that a held file names, or ''."""
+    try:
+        return ((pq.read_metadata(path).metadata or {}).get(b"cbs_plain_period") or b"").decode("ascii", "replace")
+    except Exception:                                             # noqa: BLE001 - no file, or an unreadable one
+        return ""
+
+
+def plain_family(table_id: str, out_path: str, families: list) -> str:
+    """The family that keeps the key without a mark. A key never changes its meaning: what the held file says, then the list,
+    and only for a new table the finest family of CBS's period list."""
+    return held_plain_family(out_path) or _plain_list().get(table_id) or (families[0] if families else "")
 
 
 _SPAN_G = ("G2", "G3", "G4", "G5")
@@ -1442,7 +1586,7 @@ def resolve_period(code: str, titles: dict | None) -> tuple[dt.date | None, str 
         d, tag = _x_period(c, t)
         _discard("X-no-date-kept" if d is None else "X-dated-from-title", c)
         return (d, tag)
-    if titles is not None and _L_CODE.match(c):
+    if titles is not None and (_L_CODE.match(c) or (getattr(titles, "table_id", ""), c) in _L_CODE_IS_WRONG):
         t = titles.get(c)
         if t is None and getattr(titles, "failed", False):
             return (None, None)               # as above: without the labels nobody knows whether the code can be trusted
@@ -1471,9 +1615,9 @@ def resolve_period(code: str, titles: dict | None) -> tuple[dt.date | None, str 
 class TitleMap:
     """CBS's Key -> Title map for one table, fetched ONCE and only if a code needs it.
 
-    Two jobs, and the second is the important one. It is lazy, so a table of months, weeks or days
-    pays no metadata request; one with annual, half-year, quarter or school-year codes pays one,
-    because CBS's label can contradict such a code (_label_period). And
+    Two jobs, and the second is the important one. Each table with a time axis pays this one metadata
+    request, before its first row: the labels can contradict a code (_label_period), and the whole
+    list says which frequencies the table has (period_families). And
     it REMEMBERS a failed fetch, so the caller can tell "CBS says this code has no title"
     apart from "we never got the titles" - which are the same thing to resolve_period and
     opposite things to the crawl: the first is a code to drop, the second is a table to retry
@@ -1762,6 +1906,30 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     neither does $select (payload halves, time does not).
     """
     out_path = os.path.join(out_dir, f"{table_id}.parquet")
+    if modified and stamp_time(modified) is None:
+        log(f"  !! {table_id}: CBS's time of the version is no time: {str(modified)[:40]!r} - the table is left as it is")
+        return pq.read_metadata(out_path).num_rows if os.path.exists(out_path) else 0
+    if not_released(modified):
+        log(f"  {table_id}: CBS releases this version at {modified} (Dutch time) - left for a later pass")
+        return pq.read_metadata(out_path).num_rows if os.path.exists(out_path) else 0
+    def not_now() -> bool:
+        """The list of the pass can be hours old: take CBS's time of this moment. True: leave the table for a later pass."""
+        nonlocal modified
+        if not modified:
+            return False
+        try:
+            now = modified_now(table_id)
+        except MetadataFailed as e:
+            log(f"  {table_id}: {e} could not be read - left for the next pass")
+            return True
+        if now != modified:
+            log(f"  {table_id}: CBS's version is of {now}, no longer of {modified} as in the list of this pass")
+            modified = now
+        if not_released(modified):
+            log(f"  {table_id}: CBS releases this version at {modified} (Dutch time) - left for a later pass")
+            return True
+        return False
+
     if os.path.exists(out_path):
         n = pq.read_metadata(out_path).num_rows
         verdict = repull_verdict(out_dir, table_id, modified, out_path, n)
@@ -1798,6 +1966,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                 f"over the {REPULL_MAX_ROWS:,}-row ordinary re-pull ceiling; recorded in {DEFERRED_FILE}"
                 + ("" if n > BIG_REPULL_MAX_ROWS else " and left for the big lane at the end of a pass"))
             return n
+        if not_now():
+            return n
         if repull_in_flight(out_dir, table_id) == modified:
             if marker_owner_alive(out_dir, table_id) or (marker_pid_alive(out_dir, table_id)
                                                           and state_recently_touched(out_dir, table_id)):
@@ -1816,6 +1986,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                     f"The {n:,}-row copy stays in place until the new crawl completes.")
             clear_partials(out_dir, table_id)
             begin_repull(out_dir, table_id, modified)
+    elif not_now():
+        return 0
 
     # Discover columns from first row
     cols = get_table_columns(table_id)
@@ -1885,6 +2057,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     # Skip metadata/code columns (non-numeric) by checking name patterns
     skip_cols = {"ID", "StringValue", "ColorCode", "Status",
                  "odata.type", "odata.id"}
+    if tschema:                                # 86297NED has a DIMENSION "Status" (in use, not in use, all vehicles): left out
+        skip_cols -= {*tschema["dims"], *tschema["topics"]}                     # of the key, three rows stood on one key and date
     if period_col:
         skip_cols.add(period_col)
     class_year = bool(tschema and not tschema.get("period_col") and _CLASS_YEAR.search(period_col))
@@ -1895,6 +2069,14 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         except MetadataFailed as e:
             return metadata_failed(e)
     _reset_counter(out_dir, SCHEMA_FAIL_FILE, table_id)
+    plain, family_of = "", {}                  # the family without a mark; {period code: family}
+    if not class_year:
+        families = period_families(period_titles)
+        if period_titles.failed:
+            # Nobody can say which rows need a mark, nor what the codes mean, so nothing is crawled and nothing concluded (R621).
+            return metadata_failed("the period labels", TITLE_FAIL_FILE)
+        _reset_counter(out_dir, TITLE_FAIL_FILE, table_id)
+        plain = plain_family(table_id, out_path, families)
 
     # Try to detect value column(s): all float/int columns that aren't period/dim
     # In CBS TypedDataSet the main value is often just an unnamed column or one numeric col
@@ -1919,6 +2101,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     all_keys, all_dates, all_vals = [], [], []
     fetch_error = False
     ckpt_part_val = None      # the partition VALUE a checkpoint was taken in (R626)
+    first, seen = None, []    # [url, page_mark] of the first page of the crawl, and of every page of this pass
     skip = 0
     parts = 0
     written = 0
@@ -1935,21 +2118,21 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             with open(ckpt_path) as f:
                 ck = json.load(f)
             if ck.get("rule") != DATE_RULE:
-                touched = class_year or _rule_touches(period_titles, table_id)
-                if period_titles.failed:
-                    # its own counter: the one of the schema was set back to zero above, so it never reached the limit
-                    return metadata_failed("the period labels", TITLE_FAIL_FILE)
-                if touched:
+                if class_year or _rule_touches(period_titles, table_id):
                     log(f"  {table_id}: the checkpoint is of date rule {ck.get('rule')!r}, now {DATE_RULE!r} - the table "
                         f"starts again, or one file would hold dates of two rules")
                     raise ValueError("date rule")
+            if ck.get("modified", modified) != modified:
+                log(f"  {table_id}: the checkpoint is of CBS version {ck['modified']}, now {modified} - the table starts again")
+                raise ValueError("version")
             # Validate every part is a READABLE parquet, not just present —
             # a reboot can leave the in-progress part truncated/0-byte.
             for i in range(int(ck.get("parts", 0))):
                 pq.read_metadata(part_path(i))  # raises if missing or corrupt
             skip, parts, written = int(ck["skip"]), int(ck["parts"]), int(ck["written"])
             pidx = int(ck.get("pidx", 0))
-            ckpt_part_val = ck.get("part_val")
+            ckpt_part_val, first = ck.get("part_val"), ck.get("first")
+            plain = held_plain_family(out_path) or ck.get("plain") or plain       # a new table: CBS may have added a family since
             log(f"  {table_id}: resuming at skip={skip:,} ({parts} parts, {written:,} obs already flushed)")
         except Exception:
             for i in range(1000):
@@ -1989,6 +2172,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                 f"list - restarting the table rather than resuming on a stale index")
             clear_partials(out_dir, table_id)
             pidx = skip = parts = written = 0
+            first = None
 
     last_ckpt_skip = skip
     rows_crawled_total = 0   # R592: `skip` is a per-partition offset and is 0 at every loop exit
@@ -2021,9 +2205,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         pidx += 1
         skip = 0
         last_ckpt_skip = 0
-        with open(ckpt_path, "w") as f:
-            json.dump({"rule": DATE_RULE, "skip": 0, "parts": parts, "written": written, "pidx": pidx,
-                       "part_val": partitions[pidx] if pidx < len(partitions) else None}, f)
+        write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "first": first, "skip": 0, "parts": parts, "written": written, "pidx": pidx,
+                               "part_val": partitions[pidx] if pidx < len(partitions) else None})
     while pidx < len(partitions):
         part_val = partitions[pidx]
         flt = ""
@@ -2072,6 +2255,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             if pidx >= len(partitions):
                 break
             continue
+        seen.append([url, page_mark(rows)])
+        first = first or seen[0]
 
         for row in rows:
             period_raw = row.get(period_col or "Perioden", "")
@@ -2111,6 +2296,12 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                 # and '2004G500' both begin in 2004 and would otherwise collide on one
                 # (key, date) with different values — the R573 duplicate-pair bug.
                 series_key = f"{series_key}:period_span={span_tag}"
+            elif not class_year:
+                code = str(period_raw).strip()
+                if code not in family_of:
+                    family_of[code] = period_family(code, d, span_tag, period_titles)
+                if family_of[code] != plain:
+                    series_key = f"{series_key}:period_type={family_of[code]}"
 
             # All numeric values for this period+key
             for col in (topics if topics is not None else cols):
@@ -2135,36 +2326,6 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                 all_vals.append(fv)
 
         skip += len(rows)
-        if period_titles.failed:
-            # A metadata request failed, not the data: conclude NOTHING about this table.
-            # Served copy kept, no registry entry, no stamp advance, retried next pass, and
-            # never the ZERO registry whose purpose is to stop retrying (R621).
-            #
-            # AND REWIND. The R596 fetch_error path below flushes what is buffered and
-            # checkpoints at the CURRENT offset, which is right for a failed DATA fetch (the
-            # page was never read) and wrong for a failed METADATA fetch (the page WAS read,
-            # and the codes needing titles were dropped out of it). Left alone it checkpoints
-            # past the loss: the next pass resumes after the half-parsed page, completes with
-            # the aggregate missing, reports no discards at all, and advances the stamp -
-            # R621's shape B rebuilt across two passes (R623). So the in-flight buffer is
-            # dropped and the offset returns to the last committed checkpoint; that page is
-            # re-read whole next time, with its titles.
-            log(f"  {table_id}: rewinding {skip - last_ckpt_skip:,} row(s) to the last "
-                f"checkpoint (skip={last_ckpt_skip:,}) - the page was parsed without the "
-                f"titles it needed, so it is not committed")
-            skip = last_ckpt_skip
-            all_keys, all_dates, all_vals = [], [], []
-            k = _bump_counter(out_dir, TITLE_FAIL_FILE, table_id)
-            if k >= TITLE_FAIL_LIMIT:
-                # Not a passing outage: record it where it can be seen and rechecked, rather
-                # than retrying for ever in a log line nobody reads (R623).
-                mark_broken(out_dir, table_id, 0,
-                            f"period-title endpoint failed {k} consecutive passes")
-                broken_now = True
-            fetch_error = True
-            break
-        if period_titles.fetched and not period_titles.failed:
-            _reset_counter(out_dir, TITLE_FAIL_FILE, table_id)   # a good fetch clears the run
         rows_crawled_total += len(rows)
         rows_since_ckpt = skip - last_ckpt_skip
         if len(all_vals) >= FLUSH_EVERY or (rows_since_ckpt >= FLUSH_ROWS and all_vals):
@@ -2177,8 +2338,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             parts += 1
             written += len(all_vals)
             all_keys, all_dates, all_vals = [], [], []
-            with open(ckpt_path, "w") as f:
-                json.dump({"rule": DATE_RULE, "skip": skip, "parts": parts, "written": written, "pidx": pidx}, f)
+            write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "first": first, "skip": skip, "parts": parts, "written": written, "pidx": pidx})
             last_ckpt_skip = skip
             log(f"    {table_id}: flushed {written:,} obs (part {parts}, skip={skip:,}), date rule {DATE_RULE}")
         elif rows_since_ckpt >= FLUSH_ROWS:
@@ -2195,8 +2355,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                 f"(period_col={period_col!r}) — check the parser before trusting this run")
             # buffer empty (sparse stretch) but many source rows scanned — persist
             # the skip offset so a reboot doesn't re-scan them (no part to write).
-            with open(ckpt_path, "w") as f:
-                json.dump({"rule": DATE_RULE, "skip": skip, "parts": parts, "written": written, "pidx": pidx}, f)
+            write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "first": first, "skip": skip, "parts": parts, "written": written, "pidx": pidx})
             last_ckpt_skip = skip
         if len(rows) < PAGE:
             # short page = end of THIS partition, not necessarily the table
@@ -2230,9 +2389,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         #   * a fetch error mid-table wrote a checkpoint with NO `part_val`, so the very
         #     resume-by-value protection added for R626 was absent on exactly the path that
         #     produces most checkpoints.
-        with open(ckpt_path, "w") as f:
-            json.dump({"rule": DATE_RULE, "skip": skip, "parts": parts, "written": written, "pidx": pidx,
-                       "part_val": partitions[pidx] if pidx < len(partitions) else None}, f)
+        write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "first": first, "skip": skip, "parts": parts, "written": written, "pidx": pidx,
+                               "part_val": partitions[pidx] if pidx < len(partitions) else None})
         log(f"  WARNING {table_id}: fetch failed at skip={skip:,}; "
             f"{written:,} obs checkpointed for resume next run")
         return 0
@@ -2254,6 +2412,25 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     # makes the table look in-flight for STALE_STATE_HOURS (R636).
     if fetch_error or broken_now:
         return 0   # nothing is concluded: the checkpoint resumes it / mark_broken registered it
+
+    if modified:
+        try:
+            pages = pages_changed(first, seen, modified)
+            changed = pages or modified_now(table_id) != modified
+        except MetadataFailed as e:
+            return metadata_failed(e, TITLE_FAIL_FILE)
+        if changed:
+            log(f"  {table_id}: CBS {'gave other rows for the same page' if pages else 'changed the table while it was crawled'} - "
+                f"a figure can stand beside the name of another row, so none is kept; a later pass takes it" + (", the held copy stays" if os.path.exists(out_path) else ""))
+            if os.path.exists(out_path) and repull_in_flight(out_dir, table_id):
+                end_repull(out_dir, table_id)
+            clear_partials(out_dir, table_id)
+            if os.path.exists(ckpt_path):
+                os.remove(ckpt_path)
+            if pages and (k := _bump_counter(out_dir, PAGES_FILE, table_id)) >= TITLE_FAIL_LIMIT:
+                mark_broken(out_dir, table_id, 0, f"other rows for the same page in {k} passes in a row")
+            return 0
+        _reset_counter(out_dir, PAGES_FILE, table_id)
 
     if all_vals:
         batch = pa.table({
@@ -2302,7 +2479,9 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
 
     # Concatenate part files into the final parquet (memory-bounded, one part at a time)
     # The file says which rule dated it: tools/publish_local_crawl.py refuses the older files of tables that had wrong dates.
-    writer = pq.ParquetWriter(tmp_path, schema.with_metadata({"cbs_date_rule": DATE_RULE}), compression="zstd")
+    # It also names the frequency whose key has no mark, so that a later crawl keeps it.
+    writer = pq.ParquetWriter(tmp_path, schema.with_metadata(
+        {"cbs_date_rule": DATE_RULE, **({"cbs_plain_period": plain} if plain else {})}), compression="zstd")
     for i in range(parts):
         writer.write_table(pq.read_table(part_path(i)))
     writer.close()
@@ -2386,8 +2565,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         # what a human reads to see what is wrong (R626).
         reg = load_broken(out_dir)
         reg.pop(table_id, None)
-        with open(_broken_path(out_dir), "w", encoding="utf-8") as f:
-            json.dump(reg, f, indent=1, sort_keys=True)
+        write_json(_broken_path(out_dir), reg, indent=1, sort_keys=True)
         log(f"  {table_id}: cleared from {BROKEN_FILE} - it crawled")
     _clear_vintage(out_dir, REFUSED_FILE, table_id)
     if table_id in load_accepts(out_dir):

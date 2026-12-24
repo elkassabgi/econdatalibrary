@@ -20,7 +20,8 @@ Design rules (ARCHITECTURE.md s3, STRATEGY.md):
     the page advertises distribution as "metadata only" and the JSON-LD omits any
     downloadable distribution + sets isAccessibleForFree accordingly -- we never
     imply we redistribute restricted data.
-  - sameAs carries Hugging Face / Zenodo placeholders (spokes); our own domain is
+  - No page names an address that nobody has opened: sameAs is only for a copy or a
+    record that exists (tests/test_site_same_as.py holds the list). Our own domain is
     the canonical landing URL.
   - No fabricated metadata. Every field traces to the DB or catalog.json. Fields
     we don't have are simply omitted.
@@ -247,12 +248,6 @@ SITEMAP_EXTRA = [
     ("stats.html", "monthly"),
     ("contact.html", "yearly"),
 ]
-
-# sameAs spokes. Per-source HF/Zenodo handles are not yet minted, so we emit a
-# deterministic *placeholder* slug under the org accounts. Marked as placeholder
-# in the visible page; in JSON-LD they are valid absolute URLs (sameAs hints).
-HF_ORG = "https://huggingface.co/datasets/econdatalibrary"
-ZENODO_COMMUNITY = "https://zenodo.org/communities/econdatalibrary"
 
 # Permanent dataset DOI (Zenodo, mirrors hfdatalibrary's 10.5281/zenodo.19501604
 # pattern). EMPTY until the deposit is published under Ahmed's Zenodo account —
@@ -1006,19 +1001,30 @@ def _derive_subtitles(con):
     return subs, measures
 
 
-# A warning about the DATA of a source while its repair is not live. The worker has a copy of the file
-# (api/worker/src/sourceNotices.ts), catalog/site/download.html another; a test keeps them equal.
-# Delete the entry in all three when the repair is live.
+# A warning about the DATA of a source, or of some of its series, while a repair is not live. `node catalog/sync_notices.mjs`
+# checks this file and writes the worker's copy; a test keeps the two equal. Delete the entry here when the repair is live.
 with open(os.path.join(HERE, "source_notices.json"), encoding="utf-8") as _f:
     SOURCE_NOTICES = json.load(_f)
 
 
+def source_notices(sid):
+    """The notices of a source, those for the whole source first (as in api/worker/src/sourceNotices.ts)."""
+    n = SOURCE_NOTICES.get(sid, [])
+    return sorted(n if isinstance(n, list) else [n], key=lambda x: "scope" in x)
+
+
 def source_notice_html(sid):
-    n = SOURCE_NOTICES.get(sid)
-    if not n:
-        return ""
-    return (f'<div class="callout meta" role="alert"><b>{esc(n["title"])}</b> {esc(n["text"])} '
-            f'<b>{esc(n["action"])}</b></div>')
+    out = []
+    for n in source_notices(sid):
+        part, role = "", "" if "own" in n else ' role="alert"'      # a note: we hold a part of the table, no fault
+        if "own" in n:
+            part = f" This note is for {n['series']:,} series of this source. The search and the metadata of each one say which part it is."
+        elif "scope" in n:
+            part = (" This warning is for 1 series of this source. The series shows it in the search and in its file." if n["series"] == 1 else
+                    f" This warning is for {n['series']:,} series of this source. Each of them shows it in the search and in its file.")
+        out.append(f'<div class="callout meta"{role}><b>{esc(n["title"])}</b> {esc(n["text"])} '
+                   f'<b>{esc(n["action"])}</b>{part}</div>')
+    return "".join(out)
 
 
 # Hand-curated subtitles wherever the derived stems read poorly (raw codes,
@@ -1050,6 +1056,11 @@ SOURCE_SUBTITLES = {
     # keys: ADB:SDG:*, ADB:EO_NA_CONST:NSDGDP_R_XDC (national accounts), ADB:EGELC (energy)
     "cepii_gravity": "Gravity-model variables for every country pair — colonial ties, common language, contiguity, distance and trade-agreement membership",
     # keys: GRAVITY:col_dep:*, col_dep_ever, wto_d, over ordered country pairs (ABW:AFG ...)
+    "ggdc": "Maddison Project Database and Penn World Table — long-run income, population and productivity, by country",
+    "fao_ec": "Ammonia (NH3) emissions from agriculture — share of total NH3 emissions, by country",
+    "fao_es": "Soil erosion, land degradation and carbon content of the topsoil, by country",
+    "fao_ew": "Water withdrawal for agriculture — share of total water withdrawal, by country",
+    "fao_qp": "Production of milk products, butter, cheese, animal fats and raw silk, by country",
     "fao_et": "Temperature change on land — surface temperature anomalies and their standard deviations by country and month",
     # titles: "Standard Deviation - Armenia"; measured coverage 1961-01-01 .. 2023-12-01
     "gapminder": "Long-run harmonised development indicators by country — health, demography, employment and economy",
@@ -1145,10 +1156,10 @@ SOURCE_SUBTITLES = {
     "unctad_fdiiaofasa": "Foreign direct investment — inward and outward stocks and flows, annual",
     "unctad_fmcpa": "Free-market commodity prices — individual products, annual",
     "unctad_fmcpia21": "Free-market commodity price indices (2015=100) — food, agricultural raw materials, all groups",
-    "unctad_gasbeaiogasa": "Trade in goods — balance, exports and imports, seasonally adjusted",
+    "unctad_gasbeaiogasa": "Trade in goods and services — exports, imports and balance, annual",
     "unctad_gasbtbia": "Trade balance — goods, and goods and services, annual",
     "unctad_gasbtoia": "Total trade in goods and services — balance, exports, imports, annual",
-    "unctad_gdpgbtoevbkoeatasa": "GDP by expenditure — consumption, construction, exports at constant prices",
+    "unctad_gdpgbtoevbkoeatasa": "GDP by type of expenditure and value added by kind of economic activity, annual",
     "unctad_gdptapccac2pa": "GDP — total and per capita, current and constant (2015) US dollars",
     "unctad_lscia": "Liner Shipping Connectivity Index — annual index and country rankings",
     "unctad_lsciq": "Liner Shipping Connectivity Index — quarterly index and growth rates",
@@ -2210,8 +2221,6 @@ def build_record(sid, src, lic, roll, side, s5=None):
         # canonical, og:url, schema.org Dataset.url, the Croissant url, the visible
         # "Canonical landing" row and the sitemap <loc>.
         "page_url": site_url(f"{sid}.html"),
-        "hf_url": f"{HF_ORG}-{sid}",
-        "zenodo_url": ZENODO_COMMUNITY,
         # Task#5 series-tier metadata (producer-first citation + honest caveats).
         "description_key": s5.get("description_key") or [],
         "description_processing": s5.get("description_processing"),
@@ -2325,7 +2334,8 @@ NOT_YET_SERVED_SENTENCE = "Catalogued by the Elkassabgi Data Library; the data i
 def dataset_jsonld(rec, page_desc=None):
     """Build a VALID schema.org/Dataset object. Required-by-Google fields:
     name, description; strongly recommended: license, creator/publisher,
-    distribution, identifier, sameAs, temporalCoverage, isAccessibleForFree."""
+    distribution, identifier, temporalCoverage, isAccessibleForFree. No sameAs: a source
+    has no second address of its own (the library's DOI is on the index page)."""
     obj = {
         "@context": "https://schema.org/",
         "@type": "Dataset",
@@ -2392,9 +2402,6 @@ def dataset_jsonld(rec, page_desc=None):
     # producer-first citation (Task#5); schema.org Dataset.citation is free text.
     if rec.get("citation_long") or rec.get("citation_short"):
         obj["citation"] = rec.get("citation_long") or rec.get("citation_short")
-
-    # sameAs spokes (our domain is canonical; HF + Zenodo are mirrors/DOIs).
-    obj["sameAs"] = [rec["hf_url"], rec["zenodo_url"]]
 
     # distribution: ONLY for reservable sources do we advertise a download.
     # Non-reservable -> metadata-only catalog entry; we never imply re-serve.
@@ -3001,7 +3008,7 @@ def render_dataset_page(rec):
     if rec["terms_url"]:
         lic_rows.append(("Provider terms", f'<a href="{esc(rec["terms_url"])}">{esc(rec["terms_url"])}</a>'))
 
-    # Access / mirrors. Download + API rows ONLY for reservable sources — a gated
+    # Access. Download + API rows ONLY for reservable sources — a gated
     # source's page must never advertise a download of data we don't redistribute
     # (the API 451s it anyway; the page must say the same thing).
     if rec["reservable"] and not nys:
@@ -3070,8 +3077,8 @@ def render_dataset_page(rec):
 
     # Important notes (Task#5 caveats) — never fabricated, shown only when present.
     # A note that the warning box above already shows word for word (bea) is left out here; the metadata keep it.
-    _n = SOURCE_NOTICES.get(rec["id"])
-    keys = [b for b in rec["description_key"] if not _n or b != f'{_n["text"]} {_n["action"]}']
+    _said = {f'{n["text"]} {n["action"]}' for n in source_notices(rec["id"])}
+    keys = [b for b in rec["description_key"] if b not in _said]
     if keys:
         notes = "".join(f"<li>{esc(b)}</li>" for b in keys)
         body.append("<h2>Important notes</h2>")
@@ -3095,7 +3102,7 @@ def render_dataset_page(rec):
         if rec["description_processing"]:
             body.append(f'<p class="proc"><b>Processing:</b> {esc(rec["description_processing"])}</p>')
 
-    body.append("<h2>Access &amp; mirrors</h2>")
+    body.append("<h2>Access</h2>")
     body.append(f'<dl class="kv">{kv(acc_rows)}</dl>')
 
     # The "Full description" section is gone (2026-11-18): its only content was the sidecar
@@ -4080,13 +4087,23 @@ async function renderApi(){
   const r=await fetch(u);
   if(!r.ok)throw new Error('http '+r.status);
   const d=await r.json();
-  const rows=d.results||[];
-  cnt.textContent=(d.total||rows.length).toLocaleString()+' series';
-  const out=rows.map(s=>{
+  const picked=d.suggested||[], ids=new Set(picked.map(s=>s.series_id)), found=d.results||[];
+  const rows=picked.concat(found.filter(s=>!ids.has(s.series_id)));
+  cnt.textContent=(d.total||found.length).toLocaleString()+' series';
+  // each different warning once; one that is not for the whole source names the series on this page that it is for
+  const warned=new Map();
+  for(const s of rows.filter(s=>s.data_warning)){
+   const k=s.source+' '+s.data_warning, w=warned.get(k)||{who:s.source,text:s.data_warning,ids:[]};
+   if(s.data_warning_scope) w.ids.push(s.series_id);
+   warned.set(k,w);
+  }
+  const out=[...warned.values()].map(w=>'<div class="callout meta" role="alert"><b>'+esc(w.ids.length?w.ids.slice(0,10).join(', ')+(w.ids.length>10?' and '+(w.ids.length-10)+' more':''):w.who)+':</b> '+esc(w.text)+'</div>').join('')+rows.map(s=>{
    const src=(s.series_id||'').split(':')[0];
    return '<a class="card" href="'+esc(src)+'.html"><div class="cid">'+esc(s.series_id)+'</div>'+
     '<h3>'+esc(s.title)+'</h3>'+
     '<div class="row"><span class="badge lic">'+esc(s.source)+'</span>'+
+    (ids.has(s.series_id)?'<span class="badge">Suggested</span>':'')+
+    (s.data_mark?'<span class="badge">'+esc(s.data_mark)+'</span>':'')+
     (s.geography?'<span class="badge cat">'+esc(s.geography)+'</span>':'')+
     (s.frequency?'<span class="badge cat">'+esc(s.frequency)+'</span>':'')+'</div></a>';
   }).join('');
@@ -4340,7 +4357,11 @@ QUOTE_MAX_WORDS = 15
 def load_source_changes(path=None, source_ids=None, denylisted=None):
     """The reviewed entries of catalog/source_changes.yaml, newest first. RAISES on any entry that breaks the
     file's rules, so a bad entry stops the build instead of publishing (docs/maintenance/SOURCE_NOTICES.md).
-    `source_ids` / `denylisted` default to the registry and the worker's gate."""
+    `source_ids` / `denylisted` default to the registry with updater/discontinued.yaml, and the worker's gate.
+    An entry with `own: true` is a change that THIS LIBRARY made: it has no publisher's notice, so a `link` on it is
+    refused, and the page says that the change is ours. `own: fault` is a fault in OUR COPY that is not repaired yet: no
+    link either, the status is `in_effect`, and the page says that the fault is ours. Every other entry needs the
+    publisher's link."""
     import yaml
     with open(path or SOURCE_CHANGES, encoding="utf-8") as fh:
         doc = yaml.safe_load(fh) or {}
@@ -4348,20 +4369,28 @@ def load_source_changes(path=None, source_ids=None, denylisted=None):
     if source_ids is None:
         with open(os.path.join(os.path.dirname(HERE), "updater", "registry.yaml"), encoding="utf-8") as fh:
             source_ids = {e["source_id"] for e in (yaml.safe_load(fh) or {}).get("sources") or []}
+        source_ids |= set(DISCONTINUED)                     # archival sources: served, and in no registry entry
     if denylisted is None:
         denylisted = load_denylisted()
     out = []
     for n, e in enumerate(entries, 1):
         where = f"source_changes.yaml entry {n}"
-        for k in ("date", "sources", "change", "effect", "status", "link"):
+        if "own" in e and e["own"] is not True and e["own"] != "fault":
+            raise SystemExit(f"{where}: `own` is `true` or `fault`, or it is left out")
+        own = "own" in e
+        for k in ("date", "sources", "change", "effect", "status", *(() if own else ("link",))):
             if not e.get(k):
                 raise SystemExit(f"{where}: `{k}` is required")
+        if own and "link" in e:
+            raise SystemExit(f"{where}: an entry of our own (`own`) has no publisher's `link`")
+        if e.get("own") == "fault" and e["status"] != "in_effect":
+            raise SystemExit(f"{where}: a fault of our copy (`own: fault`) is `in_effect` until it is repaired")
         for k in ("date", "until"):
             if e.get(k) is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(e[k])):
                 raise SystemExit(f"{where}: `{k}` must be YYYY-MM-DD, got {e[k]!r}")
         if e["status"] not in _CHANGE_STATUS:
             raise SystemExit(f"{where}: status must be one of {sorted(_CHANGE_STATUS)}")
-        if not str(e["link"]).startswith("https://"):
+        if not own and not str(e["link"]).startswith("https://"):
             raise SystemExit(f"{where}: link must be https")
         bad = [s for s in e["sources"] if s not in source_ids]
         if bad:
@@ -4383,24 +4412,28 @@ def load_source_changes(path=None, source_ids=None, denylisted=None):
 def render_source_changes(entries=None):
     entries = load_source_changes() if entries is None else entries
     body = ('\n<p class="lead">Changes that publishers have made or announced to the datasets this library '
-            'carries: a dataset ended, an API moved, series re-coded or re-based. Each entry links to the '
-            'publisher&rsquo;s own notice and says what it means for our copy.</p>\n')
+            'carries: a dataset ended, an API moved, series re-coded or re-based. Each such entry links to the '
+            'publisher&rsquo;s own notice and says what it means for our copy. A change that this library made '
+            'itself, and a fault in our own copy, are marked as such.</p>\n')
     if not entries:
         body += ("<p>No publisher change is listed yet. Entries appear here after review, when a publisher "
                  "announces that something we carry is ending or changing.</p>\n")
     for e in entries:
         until = f' &middot; takes effect {esc(e["until"])}' if e.get("until") else ""
         srcs = ", ".join(f'<a href="{esc(s)}.html"><code>{esc(s)}</code></a>' for s in e["sources"])
+        foot = ("The fault is in the copy of this library, not at the publisher." if e.get("own") == "fault" else
+                "This library made this change; the publisher did not." if e.get("own") else
+                f'<a href="{esc(e["link"])}" rel="noopener">Publisher&rsquo;s notice</a>')
         body += (f'<div style="border:1px solid var(--g200);border-radius:12px;padding:1rem 1.2rem;margin:0 0 1rem">'
                  f'<p style="margin:0 0 .35rem;color:var(--g500);font-size:.9rem">{esc(e["date"])} &middot; '
                  f'{esc(_CHANGE_STATUS[e["status"]])}{until} &middot; {srcs}</p>'
                  f'<p style="margin:0 0 .35rem">{esc(e["change"])}</p>'
                  f'<p style="margin:0 0 .35rem"><strong>For this library:</strong> {esc(e["effect"])}</p>'
-                 f'<p style="margin:0"><a href="{esc(e["link"])}" rel="noopener">Publisher&rsquo;s notice</a></p>'
+                 f'<p style="margin:0">{foot}</p>'
                  f'</div>\n')
     html = _info_page("Source Changes",
-                      "Changes publishers have made or announced to the datasets in the Econ Data Library, "
-                      "with what each one means for the data.",
+                      "Changes to the datasets in the Econ Data Library, made or announced by their publishers or made "
+                      "by this library, with what each one means for the data.",
                       "source_changes.html", body)
     if not entries:
         # NOINDEX WHILE EMPTY (review AR-437 A1): a page shell with one "nothing yet" line is a thin page. The

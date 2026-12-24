@@ -45,7 +45,7 @@ class Insee:
     def file(self, f):
         return os.path.join(self.dir, f"{f}.parquet")
 
-    def _get(self, sess, url):
+    def _get(self, sess, url, *_):
         f = url.split("/data/")[1].split("?")[0]
         self.asked.append(f)
         if f in self.broken:
@@ -133,7 +133,7 @@ def test_4_killed_after_a_flow_merged_the_next_pass_hands_its_changes_over(insee
     insee.data["F1"]["A"]["2026-08"] = 2.0
     real = insee._get
 
-    def die(sess, url):
+    def die(sess, url, *_):
         if "/F2" in url:
             raise KeyboardInterrupt
         return real(sess, url)

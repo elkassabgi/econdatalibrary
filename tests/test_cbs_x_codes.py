@@ -13,6 +13,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from jobs import ingest_cbs_nl as m  # noqa: E402
+from tests.test_cbs_crawl_resume import cbs_stands_still  # noqa: E402,F401 - a fixture
 
 D = dt.date
 
@@ -166,10 +167,10 @@ def test_failed_titles_conclude_nothing():
         assert m.resolve_period(c, Failed()) == (None, None)     # the caller rewinds the page
 
 
-def _crawl(tmp_path, monkeypatch, column, kind, titles, period="", fail=()):
+def _crawl(tmp_path, monkeypatch, column, kind, titles, period="", fail=(), dim="Peilmoment", wrap=lambda f: f):
     """The REAL ingest_table on a table of one row for each code; only the HTTP boundary is replaced."""
-    rows = [{"ID": i, column: c, "Peilmoment": "A041747", "V_1": float(i)} for i, c in enumerate(titles)]
-    props = [{"Key": column, "Type": kind}, {"Key": "Peilmoment", "Type": "Dimension"},
+    rows = [{"ID": i, column: c, dim: "A041747", "V_1": float(i)} for i, c in enumerate(titles)]
+    props = [{"Key": column, "Type": kind}, {"Key": dim, "Type": "Dimension"},
              {"Key": "V_1", "Type": "Topic", "Datatype": "Double"}]
 
     def get_json(url):
@@ -184,8 +185,8 @@ def _crawl(tmp_path, monkeypatch, column, kind, titles, period="", fail=()):
         q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
         skip = int(q.get("$skip", ["0"])[0])
         return {"value": rows[skip:skip + int(q.get("$top", ["50"])[0])]}
-    monkeypatch.setattr(m, "get_json", get_json)
-    monkeypatch.setattr(m, "get_table_columns", lambda _t: ["ID", column, "Peilmoment", "V_1"])
+    monkeypatch.setattr(m, "get_json", wrap(get_json))
+    monkeypatch.setattr(m, "get_table_columns", lambda _t: ["ID", column, dim, "V_1"])
     monkeypatch.setattr(m, "table_row_count", lambda _t: len(rows))
     m.ingest_table("T", "t", str(tmp_path), "2026-01-01T00:00:00")
     if not (tmp_path / "T.parquet").exists():

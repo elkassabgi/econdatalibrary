@@ -596,6 +596,37 @@ jobs:
           fi
           python tools/audit_d1_source_counts.py --remote-truth
 
+      - name: Part notes, the result of the last run
+        # The check below says since when a note is false, so it needs its last result. The runner keeps nothing between two runs.
+        # restore and save are two steps: the save of actions/cache does not run after a failed job, and a false note fails it.
+        if: ${{ always() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/restore@v4
+        with:
+          path: data/_aqueduct/part_notes.json
+          key: part-notes-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: part-notes-
+
+      - name: Part notes are still true
+        # Some ids hold only a part of the publisher's table, and their note says up to which date. A new date makes that false.
+        # Exit 1: a note is false, or could not be measured, for more than 3 days: the run is red. Exit 4: something could not be measured
+        # now: the mail says it, and one bad read does not make the run red. Any other exit is a failure of the program: red.
+        # The mail comes after this step: it runs with always(), and the time limit ends a read that hangs.
+        # The correction is node catalog/sync_notices.mjs --from <the result>, and a deploy of the worker.
+        if: ${{ always() }}
+        timeout-minutes: 10
+        run: python tools/check_part_notes.py --out data/_aqueduct/part_notes.json || [ $? -eq 4 ]
+
+      - name: Part notes, keep the result
+        if: ${{ always() && hashFiles('data/_aqueduct/part_notes.json') != '' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/save@v4
+        with:
+          path: data/_aqueduct/part_notes.json
+          key: part-notes-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Daily digest email (morning report, like hfdatalibrary's)
         # Runs even when earlier steps failed so a broken morning is REPORTED,
         # not silent. Needs the RESEND_API_KEY repo secret; without it the step

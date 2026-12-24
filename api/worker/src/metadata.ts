@@ -6,8 +6,9 @@
 //
 // HONEST FIELD POLICY (CONTRACT.md): description_key / description_processing /
 // citation_short / citation_long come from the series-tier metadata pass
-// (Task #5) and DO NOT EXIST in the catalog yet (verified: 0 series carry them).
-// They are therefore OMITTED, never faked. We DO surface the per-series
+// (Task #5), which has not run for every series. A description that the row does
+// not have is OMITTED, never faked. A citation that the row does not have is made
+// from the facts of its source (citation.ts). We DO surface the per-series
 // `description` and producer `citation` strings that some series already carry
 // in metadata JSON, under clearly-named keys, and we never invent obs_count:
 // it requires reading the parquet rows (the R2 path), so it is omitted here and
@@ -15,11 +16,14 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow, SourceRow, LicenseRow, LastUpdateRow } from "./types.ts";
-import { dataWarning } from "./sourceNotices.ts";
+import { unknownOrReplaced } from "./replacedIds.ts";
+import { seriesNote, seriesWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } from "./sql.ts";
 import { noValuesDetail } from "./noValues.ts";
-import { json, notFound, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
+import { json, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
 import { datesNote } from "./datesNote.ts";
+import { sourceCitation } from "./citation.ts";
+import { etrNote } from "./seriesHeader.ts";
 
 interface SeriesMeta {
   citation?: string;
@@ -33,7 +37,7 @@ interface SeriesMeta {
 
 export async function handleMetadata(seriesId: string, env: Env, lang = "en"): Promise<Response> {
   const series = await dbForSeries(env, seriesId).prepare(SELECT_SERIES).bind(seriesId).first<SeriesRow>();
-  if (!series) return notFound(seriesId);
+  if (!series) return unknownOrReplaced(seriesId, env);
 
   const source = sourceOf(seriesId);
   const srcRow = await env.CATALOG.prepare(SELECT_SOURCE).bind(source).first<SourceRow>();
@@ -83,8 +87,7 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
     last_updated: lastUpdated,
     csv_url: `/v1/series/${encodeURIComponent(seriesId)}.csv`,
   };
-  const warning = dataWarning(source); // a source whose repair is not live yet; absent for every other source
-  if (warning) out.data_warning = warning;
+  Object.assign(out, seriesWarning(seriesId), seriesNote(seriesId)); // while a repair is not live; no field for every other series
 
   // Human-context fields (CONTRACT.md v1.1 pin, byte-for-byte with the dev shim).
   // Prefer the series-tier metadata pass (Task #5) keys verbatim when present;
@@ -94,6 +97,11 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
     out.description_key = meta.description_key;
   } else if (typeof meta.description === "string" && meta.description) {
     out.description = meta.description;
+  }
+  // The same note as in the CSV header, for a reader who takes the metadata and the bare rows (?raw=1).
+  if (source === "etr") {
+    const had = out.description_key;
+    out.description_key = [...(Array.isArray(had) ? had : had != null ? [had] : []), etrNote(seriesId)];
   }
   if (meta.description_processing != null && meta.description_processing !== "") {
     out.description_processing = meta.description_processing;
@@ -112,6 +120,8 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
     // producer citation FIRST (CONTRACT.md), library compiled-by appended.
     out.citation_short = meta.citation;
     out.citation_long = `${meta.citation}. Compiled by Elkassabgi Data Library.`;
+  } else {
+    Object.assign(out, sourceCitation(srcRow));
   }
 
   // i18n: serve the source-official localized title when ?lang= was asked for AND

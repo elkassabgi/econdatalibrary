@@ -241,6 +241,7 @@ def test_serving_is_byte_identical_to_the_derive_tool(world, monkeypatch, tmp_pa
     (tmp_path / "logs").mkdir(exist_ok=True)
     monkeypatch.setattr(t, "STORE", str(world))
     monkeypatch.setattr(t, "ROOT", str(tmp_path))
+    monkeypatch.setattr(t.csv_proof, "refuse_missing", lambda *a, **k: [])
     monkeypatch.setattr(blob.R2Blob, "client", property(lambda self: tool_r2))
     # PINNED, the production refresh path since #63 (writing runs keep the recorded split and the
     # catalogued ids): no --rekey, the same catalogue the lane read (review AR-162's advice).
