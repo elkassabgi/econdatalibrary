@@ -206,7 +206,10 @@ def main(argv=None) -> int:
     res.update(utc=K.utcnow(), after=a.after, level=not fail and not res["general"],
                inputs={k: K.sha256_file(getattr(a, k)) for k in ("sources", "decisions", "reasons", "sidecars", "prefixes")
                        if os.path.isfile(getattr(a, k))})
+    res["carried_notes"] = F.carried(a.prefixes)
     K.write_json(a.out, res)
+    for c in res["carried_notes"]:
+        print(f"  CARRIED  {c['key']} ({c['source']}, {c['case']}), copy {c['copy']}, signed by {c['signed_by']}")
     for g in res["general"]:
         print(f"  FAIL  {g}")
     for s, bad in fail.items():

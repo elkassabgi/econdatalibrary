@@ -162,6 +162,33 @@ def test_a_closed_file_is_not_opened_and_not_named(env, monkeypatch, capsys):
     assert run(row, row) == 2 and run({**row, "fate": " "}) == 2
 
 
+@pytest.mark.parametrize("put,rc", [
+    (None, 0), ("clean_full/quiet/quiet.parquet.stale", 1), ("clean_full/quiet/QUIET.parquet.stale", 1), ("clean_full/gone.pre_x.bak/a/b.json", 1),
+    ("clean_full/quiet/quiet.parquet", 0), ("no root", 2), ("empty root", 2), ("not signed", 2)])
+def test_no_closed_file_stands_in_the_new_store(env, monkeypatch, capsys, put, rc):
+    monkeypatch.setattr(K, "open_client", lambda *a, **k: pytest.fail("R2 is not needed"))
+    new = env.t / "new"
+    for k in ("clean_full/s/a.parquet", "clean_grouped/g/a.parquet", *([put] if put and "/" in put else [])):
+        os.makedirs((new / k).parent, exist_ok=True)
+        (new / k).write_bytes(b"x")
+    if put == "no root":
+        os.rename(new / "clean_grouped", new / "other")
+    if put == "empty root":
+        os.remove(new / "clean_grouped" / "g" / "a.parquet")
+    K.write_tsv(str(env.t / "closed.tsv"), L.CLOSED, [
+        {"key_sha256": L.name_hash(k), "fate": "not copied", "signed_by": "" if put == "not signed" else "me"}
+        for k in ("clean_full/quiet/quiet.parquet.stale", "clean_full/gone.pre_x.bak")])
+    assert L.main(["--not-in", str(new), "--closed", str(env.t / "closed.tsv"), "--out", env.out]) == rc
+    out = capsys.readouterr().out
+    assert "quiet" not in out and "gone" not in out
+    if rc < 2:
+        assert K.read_json(os.path.join(env.out, "closed_check.json"))["pass"] is (rc == 0)
+
+
+def test_not_in_needs_the_closed_list(env):
+    assert L.main(["--not-in", env.data, "--out", env.out]) == 2 and L.main(["--out", env.out]) == 2
+
+
 def test_below_aqueduct_only_the_names(env, monkeypatch):
     env.put("_aqueduct/state.db.bak")
     env.put("_aqueduct/state.db")

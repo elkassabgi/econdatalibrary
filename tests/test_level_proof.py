@@ -25,7 +25,7 @@ class Env(F.World):
         self.decided, self.why, self.folders = [], [], ["footer", "content"]
         self.side = {"mode": "verify", "listing_utc": RUN, "differences": [], "copy": {"k": "equal"},
                      "names_withheld": False, "lane": {"1": "equal", "2": "equal", "3": "equal"}}
-        self.top = {"utc": RUN, "top": ["clean_full/"], "unknown": [], "unsigned": [], "not_empty": [], "pass": True}
+        self.top = {"utc": RUN, "top": ["clean_full/"], "unknown": [], "unsigned": [], "not_empty": [], "carried": {}, "pass": True}
         self.put("cc", "base")
         self.put("ll", "base")
         self.runs()
@@ -414,6 +414,14 @@ def test_a_store_that_the_scan_did_not_list_fails(env, how):
     real = env.listed
     env.listed = lambda **kw: real(**{how: ["clean_full/ll"]}, **kw)
     assert env.proof() == 1 and "no good listing" in env.problems("ll")
+
+
+def test_the_signer_sees_the_carried_notes(env, capsys):
+    note = {"key": "_aqueduct/unrecorded/x__y.jsonl", "source": "x", "case": "after-s0", "md5": "0", "copy": "F:/s/x", "signed_by": "me"}
+    env.top["carried"] = {note["key"]: note}
+    env.proof()
+    assert "CARRIED  _aqueduct/unrecorded/x__y.jsonl (x, after-s0)" in capsys.readouterr().out
+    assert K.read_json(str(env.t / "proof.json"))["carried_notes"] == [note]
 
 
 def test_a_store_outside_the_content_set_needs_a_reason(env):

@@ -25,6 +25,14 @@ sha256 of the marked path in lower case. The output has only that hash and the v
     python tools/selfhost/leftover_list.py --data E:/research/econfindatalibrary/data --out F:/.../leftover \\
         [--why F:/.../why.tsv] [--closed F:/.../closed.tsv]
 
+AFTER THE COPY: --not-in <the data folder of the new store> with --closed looks at each file and folder name there and compares
+the hash of its path (and of each folder above it) with the closed list. One hit = rc 1. It needs no R2, opens nothing, and
+prints hashes only. It writes closed_check.json.
+
+    python tools/selfhost/leftover_list.py --not-in <new data folder> --closed F:/.../closed.tsv --out F:/.../leftover
+
+THE CLOSED LIST AND THE OUTPUT STAY LOCAL: who guesses a path can check its hash.
+
 It writes leftover.tsv and leftover.json into --out. rc 0 each one is explained and judged; 1 not; 2 refused.
 """
 from __future__ import annotations
@@ -143,7 +151,40 @@ def explain(rows: list, path: str | None) -> list:
     return sorted(set(why) - used)
 
 
+def not_in(a) -> int:
+    """None of the closed left-overs stands in the new store."""
+    closed, data = load_closed(a.closed), os.path.abspath(a.not_in)
+    if not closed or not all(r["signed_by"].strip() for r in closed.values()):
+        raise K.Refused("--not-in needs a signed --closed list")
+    hits, seen, start = set(), 0, K.utcnow()
+
+    def stop(e):
+        raise K.Refused(f"a folder cannot be read ({type(e).__name__})")
+    for root in K.ROOTS:
+        n = 0
+        if not os.path.isdir(os.path.join(data, root)):
+            raise K.Refused(f"{root} is not in --not-in: this is not a data folder")
+        for dp, ds, fs in os.walk(os.path.join(data, root), onerror=stop):
+            rel = os.path.relpath(dp, data).replace(os.sep, "/")
+            n += len(fs)
+            hits |= {h for x in [*ds, *fs] if (h := name_hash(f"{rel}/{x}")) in closed}
+        if not n:
+            raise K.Refused(f"{root} is empty: nothing is proven")
+        seen += n
+    K.write_json(os.path.join(K.out_dir(a.out), "closed_check.json"), {
+        "utc": start, "data": data, "files": seen, "closed": len(closed), "hits": sorted(hits), "pass": not hits,
+        "closed_sha256": K.sha256_file(a.closed)})
+    for h in sorted(hits):
+        print(f"  A CLOSED LEFT-OVER STANDS IN THE NEW STORE  {h}")
+    print(f"{'FAIL' if hits else 'PASS'}: {seen:,} file(s) looked at")
+    return 1 if hits else 0
+
+
 def run(a) -> int:
+    if a.not_in:
+        return not_in(a)
+    if not a.data:
+        raise K.Refused("--data or --not-in is needed")
     out, data, start = K.out_dir(a.out), os.path.abspath(a.data), K.utcnow()
     keys = sorted(k for root in K.ROOTS for k in walk(os.path.join(data, root), data) if split(k))
     closed = load_closed(a.closed)
@@ -182,7 +223,8 @@ def run(a) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="the left-over files of the store, and which one R2 holds")
-    ap.add_argument("--data", required=True)
+    ap.add_argument("--data")
+    ap.add_argument("--not-in", help="the data folder of the new store, after the copy")
     ap.add_argument("--out", required=True)
     ap.add_argument("--why")
     ap.add_argument("--closed")

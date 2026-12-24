@@ -15,7 +15,8 @@ TABLE (--table, TSV): prefix, decision, how, signed_by.
 
 CARRIED (--carried, TSV: key, source, case, md5, copy, signed_by): the only names that may be below a row that says `empty`.
 Each one is signed by its exact key; `case` says why no turn can clear it: after-s0 or paused-source. R2's ETag and the
-md5 of the file `copy` must both be equal to `md5`. A row without its object, or an object without its row, is a FAIL.
+md5 of the file `copy` must both be equal to `md5`. The copy must lie at the place where the first turn after the switch
+looks for it: <--state-dir>/<the key without _aqueduct/>, as a full path. A row without its object, or an object without its row, is a FAIL.
 Use it only when a test has shown that the first turn after the switch books a copied note.
 
 FAIL (rc 1): a folder or an object at the top that the table does not name; a row that nobody signed; a name below a
@@ -60,11 +61,23 @@ def load_table(path: str) -> dict:
     return out
 
 
-def load_carried(path: str | None) -> dict:
+def place_of(key: str, state_dir: str) -> str:
+    """Where a note must lie after the switch: _aqueduct/unrecorded/x.jsonl -> <state_dir>/unrecorded/x.jsonl."""
+    rest = key.removeprefix(DEEP[0])
+    if rest == key or any(p in ("", ".", "..") for p in rest.split("/")) or "\\" in rest or ":" in rest:
+        raise K.Refused(f"--carried: {key} is not a name below {DEEP[0]}")
+    return os.path.join(os.path.abspath(state_dir), *rest.split("/"))
+
+
+def load_carried(path: str | None, state_dir: str | None) -> dict:
     out = {}
+    if path and not (state_dir and os.path.isabs(state_dir) and os.path.isdir(state_dir)):
+        raise K.Refused("--carried needs --state-dir, the full path of the state folder of the new store")
     for i, r in enumerate(K.read_tsv(path, CARRIED) if path else (), 2):
         if not all(r[c].strip() for c in CARRIED) or r["case"] not in CASES or r["key"].endswith("/") or r["key"] in out:
             raise K.Refused(f"--carried row {i} is not whole, not signed, has no known case, or is there two times")
+        if not os.path.isabs(r["copy"]) or os.path.normcase(os.path.normpath(r["copy"])) != os.path.normcase(place_of(r["key"], state_dir)):
+            raise K.Refused(f"--carried row {i}: the copy does not lie at its own place in the state folder")
         out[r["key"]] = r
     return out
 
@@ -94,7 +107,7 @@ def problems(path: str, after) -> list:
     try:
         r = K.read_json(path)
         when, bad = K.parse_utc(r["utc"]), [*r["unknown"], *r["unsigned"], *r["not_empty"]]
-        good = r["pass"] is True and bool(r["top"])
+        good = r["pass"] is True and bool(r["top"]) and isinstance(r["carried"], dict)
     except Exception as e:                                                # noqa: BLE001
         return [f"the receipt of the prefixes cannot be read ({type(e).__name__})"]
     if when < after:
@@ -103,17 +116,26 @@ def problems(path: str, after) -> list:
                                         + (", ".join(bad) or "see the receipt")]
 
 
+def carried(path: str) -> list:
+    """For level_proof.py: the notes that a person signed, so that the one who signs the proof sees them."""
+    try:
+        return [K.read_json(path)["carried"][k] for k in sorted(K.read_json(path)["carried"])]
+    except Exception:                                                     # noqa: BLE001 - problems() says why the receipt is no proof
+        return []
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="is each top folder of R2 named in the signed table?")
     ap.add_argument("--table", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--carried", help="the signed names that may be below a row that says `empty`")
+    ap.add_argument("--state-dir", help="with --carried: the state folder of the new store")
     ap.add_argument("--count", action="store_true")
     a = ap.parse_args(argv)
     try:
         K.below_normal()
         K.out_dir(os.path.dirname(os.path.abspath(a.out)))
-        table, carried, start = load_table(a.table), load_carried(a.carried), K.utcnow()
+        table, carried, start = load_table(a.table), load_carried(a.carried, a.state_dir), K.utcnow()
         s3 = K.open_client(("ListObjectsV2",))
         objects, folders = K.list_prefix(s3, "", delimiter="/")
         for d in DEEP:
