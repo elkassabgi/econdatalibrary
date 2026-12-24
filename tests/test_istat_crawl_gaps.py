@@ -65,6 +65,9 @@ def crawl(tmp_path, monkeypatch):
         m._main()
         return len(asked)
     go.dir, go.fail = d, fail
+    # One try is behind this flow: a FIRST, short try with a window that timed out writes no file at all
+    # (tests/test_istat_open_and_closed.py). Here we ask what a longer try does with its gaps.
+    (d / m.TRIES_FILE).write_text('{"F1": {"n": 1}}', encoding="utf-8")
     return go
 
 
