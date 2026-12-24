@@ -62,11 +62,11 @@ Check 'autumn: 01:30 is the first of the two' (ConvertFrom-PassUtc (Utc '2026-11
 # --- the end of the big pass (C8)
 $m40 = Get-PassSettings -Path $file; $m40.backup.minutes = 40
 # a measured time must leave room for the start (last_start 01:20) and for the end (end_by 01:50) of the backup
-foreach ($c in @(@('null', 'accepted'), @('5', 'no start'), @('10', 'no start'), @('24', 'no start'), @('25', 'accepted'), @('30', 'accepted'), @('31', 'no end'), @('40', 'no end'))) {
+foreach ($c in @(@('null', 'accepted'), @('5', 'no start'), @('10', 'no start'), @('24', 'no start'), @('25', 'accepted'), @('30', 'accepted'), @('31', 'no end'), @('40', 'no end'), @('26.5', 'no whole number'), @('0', 'no whole number'), @('481', 'no whole number'), @('"26"', 'no whole number'), @('true', 'no whole number'))) {
     $tf = Join-Path ([IO.Path]::GetTempPath()) ('passes_' + [guid]::NewGuid().ToString('N') + '.json')
     [IO.File]::WriteAllText($tf, [IO.File]::ReadAllText($file).Replace('"minutes": null', '"minutes": ' + $c[0]))
     try { $null = Get-PassSettings -Path $tf; $got = 'accepted' }
-    catch { $got = if ("$_" -match 'no backup would start') { 'no start' } elseif ("$_" -match 'after backup.end_by') { 'no end' } else { "$_" } }
+    catch { $got = if ("$_" -match 'no backup would start') { 'no start' } elseif ("$_" -match 'after backup.end_by') { 'no end' } elseif ("$_" -match 'whole number from 1 to 480') { 'no whole number' } else { "$_" } }
     finally { Remove-Item $tf -Force }
     Check ('a backup of ' + $c[0] + ' min') $got $c[1]
 }

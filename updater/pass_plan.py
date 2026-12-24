@@ -49,6 +49,8 @@ def backup_window_fault(b: dict) -> str:
     t = b.get("minutes")
     if t is None:
         return ""
+    if type(t) is not int or not 1 <= t <= 480:                # type(): True is an int for isinstance
+        return f"backup.minutes = {t!r} must be null or a whole number from 1 to 480"
 
     def after_midnight(key):
         h, m = map(int, b[key].split(":"))
