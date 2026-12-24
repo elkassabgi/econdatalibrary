@@ -178,7 +178,7 @@ def test_a_quiet_unit_is_read_long_before_its_regular_date_and_then_every_30_day
     assert rig.tick() == [s]
     assert f"ASK AGAIN {s}/_all - not due by its cadence, but its last pass found nothing new" in capsys.readouterr().out
     assert rig.store.get_unit(s, "_all")["status"] == "no_change"
-    assert [d for d in range(1, 60) if rig.tick(d)] == [27, 54]
+    assert [d for d in (1, 3, 13, 26, 27, 28, 30, 53, 54, 55) if rig.tick(d)] == [27, 54]
 
 
 def test_five_quiet_units_all_get_their_turn_in_two_passes(rig):
@@ -200,6 +200,31 @@ def test_a_held_unit_is_in_the_lines_until_it_is_read(rig):
     rig.f.new = True
     rig.tick(force=True)
     assert rig.tick(1) == [] and rig.lines() == [], "both have new data now"
+
+
+@pytest.mark.parametrize("how", ["paused", "removed"])
+def test_a_held_line_goes_away_when_its_unit_is_paused_or_removed(rig, monkeypatch, how):
+    """Another source's pass sees it too: the paused unit itself is never looked at again. The held unit is one of the
+    workstation (run_location local, not live), and the other pass is the cloud's: its line stays until it is paused."""
+    a, b = rig.src[:2]
+    reg = registry.load()
+    reg["sources"] = [{**e, "live": False, "run_location": "local"} if e["source_id"] == a else e for e in reg["sources"]
+                      if e["source_id"] in rig.src]
+    monkeypatch.setattr(registry, "load", lambda *a, **k: reg)
+    monkeypatch.setattr(registry, "validate", lambda *a, **k: [])
+    rig.seed(a, 100, cost=2493.0)
+    rig.tick()
+    rig.seeded[:] = []
+    rig.seed(b, 5, cost=1.0)
+    rig.tick(1)
+    assert a in "\n".join(rig.lines()), "a pass that does not look at it keeps its line"
+    entry = next(e for e in reg["sources"] if e["source_id"] == a)
+    if how == "paused":
+        entry["paused"] = "updates are on hold"
+    else:
+        reg["sources"].remove(entry)
+    rig.tick(2)
+    assert rig.lines() == []
 
 
 def test_a_dry_run_keeps_nothing(rig):

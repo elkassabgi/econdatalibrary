@@ -106,7 +106,7 @@ CREATE TABLE IF NOT EXISTS values_withdrawn(
 CREATE TABLE IF NOT EXISTS release_calendar_check(
   source_id TEXT PRIMARY KEY, checked_utc TEXT, problem TEXT, since TEXT, release TEXT, released_utc TEXT);
 -- What the rule for quiet units said at its last look (updater/ask_again.py). verdict: ask, wait or held; why_not: why a held
--- unit is not asked again before next_utc.
+-- unit is not asked again before next_utc. verdict no_answer: its cheap question got none since looked_utc, why_not says why.
 CREATE TABLE IF NOT EXISTS ask_again_check(
   source_id TEXT, unit_id TEXT, looked_utc TEXT, verdict TEXT, reason TEXT, why_not TEXT, next_utc TEXT,
   PRIMARY KEY(source_id, unit_id));

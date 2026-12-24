@@ -1182,7 +1182,9 @@ def _release_check(strat, unit, us, store, now, started: int, dry: bool) -> bool
             return False
         if verdict == "same" and not dry:
             store.upsert_unit(unit.source_id, unit.unit_id, last_attempt_utc=now_utc())
+        _note_question(unit, store, now, text if verdict == "unknown" else None, dry)
     except Exception as e:  # noqa: BLE001 - it adds passes; it must never take the run down (UnitTimeout included)
+        _note_question(unit, store, now, f"error {type(e).__name__}", dry)
         print(f"[orchestrator] RELEASE CHECK {unit.key} - error {type(e).__name__}; the regular schedule decides",
               flush=True)
         return False
@@ -1194,16 +1196,33 @@ def _release_check(strat, unit, us, store, now, started: int, dry: bool) -> bool
     return verdict == "moved"
 
 
-def _ask_again_plan(units, store, reg_by_id, costs, now, force, dry) -> dict:
+def _paused(entry) -> bool:
+    """Is the source taken off every run (registry `paused`)? Not the same as `live`: the workstation's units run without it."""
+    from .health import paused_reason                        # lazy: no import cycle (health imports no orchestrate)
+    return paused_reason(entry or {}) is not None
+
+
+def _note_question(unit, store, now, problem, dry) -> None:
+    """A publisher that never answers the cheap question is named in the mail (ask_again.note_question)."""
+    if dry:
+        return
+    try:
+        ask_again.note_question(store.db, unit.source_id, unit.unit_id, problem, now)
+    except Exception as e:  # noqa: BLE001 - a note for the mail must never take the run down
+        print(f"[orchestrator] RELEASE CHECK {unit.key} - its note was not kept ({type(e).__name__})", flush=True)
+
+
+def _ask_again_plan(units, store, reg_by_id, costs, now, force, dry, current=None) -> dict:
     """{unit key: why it is quiet} of the NOT DUE units that this pass asks again (updater/ask_again.py).
 
     Computed ONCE, before the loop: the choice needs all candidates, to take the longest wait first. `units`: the units
-    this pass may run. A unit that _unit_due calls due is none of ours. It never ends the run and never holds a unit:
+    this pass may run; `current`: every unit that is not paused, also those of another pass (default: `units`). A unit that
+    _unit_due calls due is none of ours. It never ends the run and never holds a unit:
     on an error the plan is empty, the log says so, and the regular schedule decides."""
     if force:
         return {}
     try:
-        seen, looks = [], []
+        seen, looks, asked = [], [], set()
         for unit in units:
             us = store.get_unit(unit.source_id, unit.unit_id)
             if unit.cadence not in ask_again.WAIT_DAYS or not (us or {}).get("last_success_utc"):
@@ -1213,11 +1232,13 @@ def _ask_again_plan(units, store, reg_by_id, costs, now, force, dry) -> dict:
             try:
                 if _unit_due(get_strategy(unit.strategy), unit, us, store, entry=entry, costs=costs, now=now):
                     continue
-                cost = costs.get(unit.source_id)
+                cost, question = costs.get(unit.source_id), _has_question(unit)
+                if question:
+                    asked.add((unit.source_id, unit.unit_id))
                 a = ask_again.look(unit, us, entry, len(registry.to_units(entry)) if entry else 1, cost,
                                    recent_run_statuses(store.db, unit.source_id, unit.unit_id, ask_again.HISTORY_RUNS),
                                    _health_newest_observed(store, unit.source_id, entry or {}, now),
-                                   _has_question(unit), now)
+                                   question, now)
             except Exception as e:  # noqa: BLE001 - one unit's error is not the others' (a fetcher that cannot be imported)
                 print(f"[orchestrator] ASK AGAIN {unit.key} - error {type(e).__name__}; the regular schedule decides",
                       flush=True)
@@ -1226,7 +1247,8 @@ def _ask_again_plan(units, store, reg_by_id, costs, now, force, dry) -> dict:
                 looks.append((unit, us.get("last_attempt_utc") or us["last_success_utc"], cost or 0.0, a))
         chosen = ask_again.choose([(u.key, last, cost, a) for u, last, cost, a in looks])
         if not dry:
-            ask_again.keep(store.db, seen, [((u.source_id, u.unit_id), a) for u, _l, _c, a in looks], now)
+            ask_again.keep(store.db, seen, [((u.source_id, u.unit_id), a) for u, _l, _c, a in looks], now,
+                           {(u.source_id, u.unit_id) for u in (units if current is None else current)}, asked)
         n = {v: sum(a["verdict"] == v for _u, _l, _c, a in looks) for v in ("ask", "wait", "held")}
         print(f"[orchestrator] QUIET UNITS: {n['ask']} to ask again, {len(chosen)} of them in this pass; {n['wait']} asked "
               f"a short time ago; {n['held']} held (the reasons are in the health report)", flush=True)
@@ -4878,7 +4900,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         [u for u in units if (not sources or u.source_id in sources) and (not strategies or u.strategy in strategies)
          and (not cadences or u.cadence in cadences) and (sources or not live_only or _is_live(u))
          and (sources or not _wrong_location(u)) and not _protected(u) and not _giant_lane_skip(u, sources, scheduled)],
-        store, _reg_by_id, _costs, _parse_now(now_utc()), force, dry)
+        store, _reg_by_id, _costs, _parse_now(now_utc()), force, dry,
+        current=[u for u in units if not _paused(_reg_by_id.get(u.source_id))])
 
     for unit in units:
         if sources and unit.source_id not in sources:
