@@ -102,6 +102,10 @@ CREATE TABLE IF NOT EXISTS csv_no_numbers(
 CREATE TABLE IF NOT EXISTS values_withdrawn(
   source_id TEXT, unit_id TEXT, noted_utc TEXT, cells INTEGER, zeros INTEGER, covered INTEGER, allowed_by TEXT, sample TEXT,
   PRIMARY KEY(source_id, unit_id, noted_utc));
+-- New editions that wait for a person: the publisher dropped cells of covered stored numbers (Result.refused_editions).
+CREATE TABLE IF NOT EXISTS editions_refused(
+  source_id TEXT, unit_id TEXT, since_utc TEXT, cells INTEGER, covered INTEGER, sample TEXT, edition_id TEXT,
+  PRIMARY KEY(source_id, unit_id));
 -- What the last look at a publisher's release calendar said (updater/release_calendar.py). problem: why the calendar cannot be
 -- used, NULL when it can; since: the first check of an unbroken row of problems.
 CREATE TABLE IF NOT EXISTS release_calendar_check(
@@ -652,6 +656,15 @@ class StateStore:
             "VALUES(?,?,?,?,?,?,?,?)",
             [(source_id, x["group"], x["noted_utc"], int(x["cells"]), int(x["zeros"]), int(x["covered"]), x["allowed_by"],
               ", ".join(x.get("sample") or [])[:300]) for x in items])
+        self.db.commit()
+
+    def put_editions_refused(self, source_id, items):
+        """items: Result.refused_editions, all that wait now. The others of this source go."""
+        self.db.execute("DELETE FROM editions_refused WHERE source_id=?", (source_id,))
+        self.db.executemany("INSERT INTO editions_refused(source_id,unit_id,since_utc,cells,covered,sample,edition_id) "
+                            "VALUES(?,?,?,?,?,?,?)",
+                            [(source_id, x["group"], x["since"], int(x["n"]), int(x["of"]), str(x["sample"])[:300], x["id"])
+                             for x in items])
         self.db.commit()
 
     def note_value_changes(self, source_id, unit_id, count, kept_days):

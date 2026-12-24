@@ -304,6 +304,11 @@ sources:
       Direct Investment by Country and Industry: yearly
       Activities of U.S. Multinational Enterprises: yearly
       Activities of U.S. Affiliates of Foreign Multinational Enterprises: yearly
+      # BEA gives it the second name from December 2027
+      Real Personal Consumption Expenditures by State and Real Personal Income by State | Real Consumer Spending by State and Real Personal Income by State: yearly
+      Outdoor Recreation Economic Statistics: yearly
+      Gross Domestic Product for Puerto Rico: yearly
+      Arts and Cultural Production Satellite Account: yearly
   refresh_cost: medium
   out_dir: bea
   review: true

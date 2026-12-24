@@ -411,6 +411,17 @@ def test_the_releases_of_after_switch_count_only_with_the_mark(monkeypatch, tmp_
     assert RC.problems({**entry, "after_switch": {"x": "daily"}}) and RC.problems({**entry, "after_switch": {}})
 
 
+def test_a_release_with_an_old_and_a_new_name_is_one_release(monkeypatch):
+    now, d = dt.datetime(2027, 12, 20, tzinfo=dt.timezone.utc), dt.timedelta
+    cal = {"A": [now - d(days=375)], "B": [now + d(days=3)]}
+    monkeypatch.setattr(RC, "calendar_of", lambda p: cal)
+    block = {"publisher": "bea", "releases": {"A | B": "yearly"}}
+    assert RC.newest_release(block, now) == ("A | B", now - d(days=375), None)
+    assert RC.newest_release(block, now + d(days=4)) == ("A | B", now + d(days=3), None)
+    cal.clear()
+    assert 'no dates for "A | B"' in RC.newest_release(block, now)[2]
+
+
 def test_the_registry_entry_of_bea_is_valid_and_names_the_releases():
     entry = next(e for e in registry.load()["sources"] if e["source_id"] == "bea")
     assert entry["cadence"] == "monthly", "the regular rhythm stays as the second way"

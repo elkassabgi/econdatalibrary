@@ -896,7 +896,7 @@ def update(unit, since) -> Result:
                          changed_keys=res.changed_keys, window_stop=res.window_stop,
                          csv_batch=res.csv_batch,
                          build_receipt=res.build_receipt, turn_end_ts=res.turn_end_ts,
-                         withdrawn_numbers=res.withdrawn_numbers,
+                         withdrawn_numbers=res.withdrawn_numbers, refused_editions=res.refused_editions,
                          error=note)
 
     # THE CHANGED SET. Owed series whose survey was not read in this pass stay on the mark for a later one.

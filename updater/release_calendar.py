@@ -163,7 +163,8 @@ def newest_release(block, now) -> tuple:
     past, bad = [], []
     for name, rhythm in releases_of(block).items():
         max_age, needs_next = RHYTHMS[rhythm]
-        times = cal.get(name)
+        # "A | B": one release that the publisher gives another name; the dates of both names are its dates
+        times = sorted(t for n in name.split(" | ") for t in cal.get(n) or [])
         out = [t for t in times or [] if t + GRACE <= now]
         if not times:
             bad.append(f'it has no dates for "{name}"')
