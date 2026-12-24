@@ -1,0 +1,1018 @@
+[
+ {
+  "set": "bls-publish",
+  "name": "P1",
+  "file": "clients/python/econdl/_bls_ids.py",
+  "old": "if rule == \"main\":\n        df = df[is_main]",
+  "new": "if rule == \"main\":\n        pass",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P2",
+  "file": "clients/python/econdl/_bls_ids.py",
+  "old": ".transform(\"min\")",
+  "new": ".transform(\"max\")",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P3",
+  "file": "clients/python/econdl/_bls_ids.py",
+  "old": "if rule == \"other\":\n            df = df[~is_main]",
+  "new": "if rule == \"other\":\n            pass",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P4",
+  "file": "clients/python/econdl/_bls_ids.py",
+  "old": "if len(twice):",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P5",
+  "file": "clients/python/econdl/_bls_ids.py",
+  "old": "_TABLE_RE.fullmatch(native)",
+  "new": "_TABLE_RE.match(native)",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P6",
+  "file": "clients/python/econdl/_bls_ids.py",
+  "old": "out += self._whole.get(sv, ())",
+  "new": "pass",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P7",
+  "file": "clients/python/econdl/_resolve.py",
+  "old": "pc.starts_with(col, head) if head else pc.is_valid(col)",
+  "new": "pc.is_valid(col)",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P8",
+  "file": "tools/bls_publish.py",
+  "old": "AND NOT isnan(value) AND obs_date IS NOT NULL AND series_id",
+  "new": "AND obs_date IS NOT NULL AND series_id",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P9",
+  "file": "tools/bls_publish.py",
+  "old": "SELECT DISTINCT {unit_sql(survey, e)}",
+  "new": "SELECT {unit_sql(survey, e)}",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P10",
+  "file": "tools/bls_publish.py",
+  "old": "ORDER BY r.unit, r.id, r.d",
+  "new": "ORDER BY r.unit, r.id, r.d DESC",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P11",
+  "file": "tools/bls_publish.py",
+  "old": "return {u: f for u, f in out.items() if u not in twice}, twice",
+  "new": "return out, twice",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P12",
+  "file": "tools/bls_publish.py",
+  "old": "    if now is not None:\n        put(csv_key(now), buf.getvalue().encode(\"utf-8\"))\n        n += 1\n    return n",
+  "new": "    return n",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P13",
+  "file": "tools/bls_publish.py",
+  "old": "    if absent:\n",
+  "new": "    if False:\n",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P14",
+  "file": "tools/bls_publish.py",
+  "old": "if head[\"fingerprint\"] != fingerprint(path):",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P15",
+  "file": "tools/bls_publish.py",
+  "old": "if not lic or not lic[0]:",
+  "new": "if not lic:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P16",
+  "file": "tools/bls_publish.py",
+  "old": "new = [r for r in rows if r[0] not in have]",
+  "new": "new = [r for r in rows if r[0] not in have][:50000]",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P17",
+  "file": "tools/bls_publish.py",
+  "old": "make_csvs(duckcon, sv, path, read, a, store, only=new, end=end)",
+  "new": "make_csvs(duckcon, sv, path, read, a, store, end=end)",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P18",
+  "file": "tools/bls_publish.py",
+  "old": "con.execute(\"DELETE FROM series_fts WHERE series_id IN (SELECT id FROM gone)\")",
+  "new": "pass",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P19",
+  "file": "tools/bls_publish.py",
+  "old": "        return 3\n",
+  "new": "        return 0\n",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P20",
+  "file": "tools/bls_publish.py",
+  "old": "if any(not g.startswith(\"bls:\") for g in gone):",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P21",
+  "file": "tools/bls_publish.py",
+  "old": "if titled and sa and \"season\"",
+  "new": "if False and \"season\"",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P22",
+  "file": "tools/bls_publish.py",
+  "old": "    if fetcher_knows_tables():\n        return facts\n",
+  "new": "    return facts\n",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P23",
+  "file": "tools/bls_publish.py",
+  "old": "if e.get(\"single\"):          #",
+  "new": "if False:          #",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P24",
+  "file": "tools/bls_publish.py",
+  "old": "WHERE position('|period=' IN id) = 0 AND",
+  "new": "WHERE",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P25",
+  "file": "tools/bls_publish.py",
+  "old": "title += f\" ({e['note']})\" if e.get(\"note\") else \"\"",
+  "new": "pass",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P26",
+  "file": "tools/bls_count.py",
+  "old": "    if not a.run:\n        return 0\n",
+  "new": "",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P27",
+  "file": "tools/bls_count.py",
+  "old": "if any(os.path.exists(s) for s in a.stop_if):",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P28",
+  "file": "tools/bls_count.py",
+  "old": "startswith(os.path.normcase(root + os.sep))",
+  "new": "startswith('?')",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P29",
+  "file": "tools/bls_count.py",
+  "old": "c[\"series\"] <= SERIES_MAX and",
+  "new": "c[\"series\"] < SERIES_MAX and",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P30",
+  "file": "tools/bls_count.py",
+  "old": "e[\"units\"] += sum(singles)",
+  "new": "pass",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P31",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "TABLE_IDS = True",
+  "new": "TABLE_IDS = False",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P32",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "for s in report[0] for k in serving.of(s)}",
+  "new": "for s in report[0] for k in [s] if k in here}",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P33",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "public_last.update(_newest_dates(path, owed & here))",
+  "new": "pass",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P34",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "        if odd:\n",
+  "new": "        if False:\n",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P35",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "len(here) > COMPARE_MAX or any(",
+  "new": "any(",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P36",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": ".column(\"obs_date\").cast(pa.date32())",
+  "new": ".column(\"obs_date\")",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P37",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "pc.utf8_slice_codeunits(t.column(\"series_id\"), 0, n)",
+  "new": "pc.utf8_slice_codeunits(t.column(\"series_id\"), 0, n + 1)",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P38",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "mark.hand_over(res, set(res.changed_keys), rest)",
+  "new": "mark.hand_over(res, set(res.changed_keys))",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P39",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "mark.hand_over(res, set(res.changed_keys), rest)",
+  "new": "mark.save(OWED, owed)",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P40",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "        res.status = \"partial\"\n",
+  "new": "",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P41",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "public_last.update(_newest_dates(path, owed_here))",
+  "new": "pass",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P42",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "            rest -= left\n",
+  "new": "            pass\n",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P43",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "(k in nodata and _survey_of(k) == what)",
+  "new": "_survey_of(k) == what",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P44",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "cannot[sv] = _why_not_from_store(path)",
+  "new": "cannot[sv] = '' if os.path.exists(path) else 'x'",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P45",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "    if c[\"verdict\"] == \"equal\":",
+  "new": "    if True:",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P46",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "                    mark.unread.pop(k, None)\n",
+  "new": "",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P47",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "    if late:\n",
+  "new": "    if rest:\n",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P48",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "if strange and by_merge:",
+  "new": "if False:",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P49",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "    rest = owed - res.changed_keys.keys()\n",
+  "new": "    rest = owed - res.changed_keys.keys() - rowless\n",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P50",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "cannot[sv] = \"BLS served an empty file\"",
+  "new": "pass",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P51",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "if isinstance(n, bool) or not isinstance(n, int):",
+  "new": "if False:",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P52",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "rest = m.get(\"rest\", [])",
+  "new": "rest = m.get(\"rest\") or []",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P53",
+  "file": "updater/strategies/fetchers/_common.py",
+  "old": "    if not keys:\n        raise TransientError(f\"{source_id}: the catalogue holds no series",
+  "new": "    if False:\n        raise TransientError(f\"{source_id}: the catalogue holds no series",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P54",
+  "file": "updater/health.py",
+  "old": "        if ndh:\n            attention = ",
+  "new": "        if False:\n            attention = ",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P55",
+  "file": "updater/send_digest.py",
+  "old": "    lines += _nodata\n",
+  "new": "",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P56",
+  "file": "tools/bls_count.py",
+  "old": "        save(out, counts, len(counts) == len(paths))\n",
+  "new": "",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P57",
+  "file": "tools/bls_count.py",
+  "old": "IS DISTINCT FROM '{sv}'",
+  "new": "= '{sv}'",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P58",
+  "file": "tools/bls_count.py",
+  "old": "NO_VALUE = \"(value IS NULL OR isnan(value))\"",
+  "new": "NO_VALUE = \"(value IS NULL)\"",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P59",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "owed_here = (owed & here) - rowless",
+  "new": "owed_here = owed & here",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P60",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "                if not mark.save(MERGING):",
+  "new": "                if False:",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P61",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "self.unread.get(p, {}).get(\"since\") or _utc()",
+  "new": "_utc()",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P62",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "or rest is None else {*m[\"keys\"], *rest}",
+  "new": "or rest is None else set(m[\"keys\"])",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P63",
+  "file": "updater/strategies/fetchers/_owed_mark.py",
+  "old": "                self.save(OWED, keys)          #",
+  "new": "                self.save(None)          #",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P64",
+  "file": "updater/registry.py",
+  "old": "len(v.strip()) >= 10",
+  "new": "True",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P65",
+  "file": "tools/bls_publish.py",
+  "old": "    if not cutover.is_cut_over():\n        raise SystemExit",
+  "new": "    if False:\n        raise SystemExit",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P66",
+  "file": "tools/bls_publish.py",
+  "old": "if bool(a.staging) != bool(a.catalogue) and",
+  "new": "if False and",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P67",
+  "file": "tools/bls_publish.py",
+  "old": "if a.catalogue and is_live(a.catalogue):",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P68",
+  "file": "tools/bls_publish.py",
+  "old": "            if not is_public(state, sv, e):\n                unpublished.append(sv)\n                continue\n",
+  "new": "",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P69",
+  "file": "tools/bls_publish.py",
+  "old": "    unpublish(a, set(gone), have)\n",
+  "new": "",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P70",
+  "file": "tools/bls_publish.py",
+  "old": "        if sv in left:\n",
+  "new": "        if False:\n",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P71",
+  "file": "tools/bls_publish.py",
+  "old": "and state[sv][0] != REMOVED",
+  "new": "",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P72",
+  "file": "tools/bls_publish.py",
+  "old": "key=lambda x: (tries.get(x[0], 0), os.path",
+  "new": "key=lambda x: (0, os.path",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P73",
+  "file": "tools/bls_publish.py",
+  "old": "if head[\"csvs\"] == place(a):",
+  "new": "if True:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P74",
+  "file": "tools/bls_publish.py",
+  "old": "if head[\"csvs\"] == place(a):",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P75",
+  "file": "tools/bls_publish.py",
+  "old": "if a.apply and a.staging and in_served_store(a.staging):",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P76",
+  "file": "tools/bls_publish.py",
+  "old": "return f.startswith(s) or s.startswith(f)",
+  "new": "return f == s",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P77",
+  "file": "tools/bls_publish.py",
+  "old": "and (a.catalogue or a.command != \"derive\"):",
+  "new": "and a.command != \"derive\":",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P78",
+  "file": "tools/bls_publish.py",
+  "old": "nameless = [u for u in bare if u in new]",
+  "new": "nameless = bare",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P79",
+  "file": "tools/bls_publish.py",
+  "old": "return 1 if bad else 3 if nameless else 0",
+  "new": "return 1 if bad else 0",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P80",
+  "file": "tools/bls_publish.py",
+  "old": "if seen != code or a.checked.get(sv) != code:",
+  "new": "if seen != code:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P81",
+  "file": "tools/bls_publish.py",
+  "old": "if seen != code or a.checked.get(sv) != code:",
+  "new": "if a.checked.get(sv) is None:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P82",
+  "file": "tools/bls_publish.py",
+  "old": "if not is_public(state, sv, e) or new > new_limit(have, sv):",
+  "new": "if not is_public(state, sv, e):",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P83",
+  "file": "tools/bls_publish.py",
+  "old": "if was[:2] != now[:2]:",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P84",
+  "file": "tools/bls_publish.py",
+  "old": "\"sync_state.staging.json\" if a.staging else \"sync_state.json\"",
+  "new": "\"sync_state.json\"",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P85",
+  "file": "tools/bls_publish.py",
+  "old": "    if len(new) > new_limit(have, sv):\n",
+  "new": "    if False:\n",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P86",
+  "file": "tools/bls_publish.py",
+  "old": "not {\"sync\", \"meta\"} & set(sys.argv[1:])",
+  "new": "True",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P87",
+  "file": "tools/bls_publish.py",
+  "old": "    with catalog_path.write_session():\n        store = open_store(a)",
+  "new": "    if True:\n        store = open_store(a)",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P88",
+  "file": "tools/bls_publish.py",
+  "old": "        if time.monotonic() > end:\n            raise TimeoutError",
+  "new": "        if False:\n            raise TimeoutError",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P89",
+  "file": "tools/bls_publish.py",
+  "old": "            if time.monotonic() > end:\n                late.append(sv)",
+  "new": "            if False:\n                late.append(sv)",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P90",
+  "file": "tools/bls_publish.py",
+  "old": "for r in late if r[0] not in hold]",
+  "new": "for r in late]",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P91",
+  "file": "tools/bls_publish.py",
+  "old": "again=bool(bad) or done[2] > 0)",
+  "new": "again=bool(bad))",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P92",
+  "file": "tools/bls_publish.py",
+  "old": "again=bool(bad) or done[2] > 0)",
+  "new": "again=done[2] > 0)",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P93",
+  "file": "tools/bls_publish.py",
+  "old": "and not om._lost(row[2]):",
+  "new": "and True:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P94",
+  "file": "tools/bls_publish.py",
+  "old": "    if m is None:\n        return None\n",
+  "new": "    if m is None:\n        return set()\n",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P95",
+  "file": "tools/bls_publish.py",
+  "old": "    return 3 if unknown else 0\n",
+  "new": "    return 3 if unknown or waiting else 0\n",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P96",
+  "file": "tools/bls_publish.py",
+  "old": "    return 1 if any(bad.values()) else tell_undecided(a, undecided)",
+  "new": "    return tell_undecided(a, undecided)",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P97",
+  "file": "clients/python/econdl/_bls_ids.py",
+  "old": "HEAD = \"[A-Z0-9_.-]+\"",
+  "new": "HEAD = \"[A-Za-z0-9_.-]+\"",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P98",
+  "file": "clients/python/econdl/_bls_ids.py",
+  "old": "bool(m[\"other\"])",
+  "new": "False",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P99",
+  "file": "clients/python/econdl/_bls_ids.py",
+  "old": "(f\":{head}\" if head else \"\")",
+  "new": "\"\"",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P100",
+  "file": "tools/bls_publish.py",
+  "old": "(f\" || ':' || left(sid, {n})\" if n else \"\")",
+  "new": "\"\"",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P101",
+  "file": "tools/bls_publish.py",
+  "old": "if e.get(\"other_prefix\") and e[\"grain\"] != \"series\":",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P102",
+  "file": "tools/bls_publish.py",
+  "old": "if e.get(\"name_from\") and (e[\"grain\"] != \"table\" or not e[\"prefix\"]):",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P103",
+  "file": "tools/bls_publish.py",
+  "old": "if e.get(\"name_from\") and head and not place:",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P104",
+  "file": "tools/bls_publish.py",
+  "old": "code[head] = None ",
+  "new": "pass ",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P105",
+  "file": "tools/bls_publish.py",
+  "old": "\"geography\": place if e.get(\"name_from\") in GEO_COLS else None",
+  "new": "\"geography\": None",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P106",
+  "file": "tools/bls_publish.py",
+  "old": "if any(f\"bls:{u}\" not in have for _n, u in big):",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P107",
+  "file": "tools/bls_publish.py",
+  "old": "if any(f\"bls:{u}\" not in have for _n, u in big):",
+  "new": "if big:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P108",
+  "file": "tools/bls_publish.py",
+  "old": "    if big:\n        print(",
+  "new": "    if False:\n        print(",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P109",
+  "file": "tools/bls_publish.py",
+  "old": "if f[0] > SHEET_ROWS)",
+  "new": "if f[0] >= 10 * SHEET_ROWS)",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P110",
+  "file": "tools/bls_publish.py",
+  "old": "shared = sum(times[r[2]] > 1 for r in rows)",
+  "new": "shared = 0",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P111",
+  "file": "tools/bls_publish.py",
+  "old": "e.get(\"prefix\") if e[\"grain\"] == \"table\" else e.get(\"other_prefix\")",
+  "new": "e.get(\"prefix\")",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P112",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "out.update(_newest_of(_averages(t), other))",
+  "new": "out.update(_newest_of(t, other))",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P113",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "pc.not_equal(t.column(\"r\"), t.column(\"r_min\"))",
+  "new": "pc.equal(t.column(\"r\"), t.column(\"r_min\"))",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P114",
+  "file": "updater/strategies/fetchers/bls.py",
+  "old": "groups.setdefault(len(head), {}).setdefault(head, []).append(k)",
+  "new": "groups.setdefault(len(head), {})[head] = [k]",
+  "test": "tests/test_bls_public_series.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P115",
+  "file": "tools/bls_publish.py",
+  "old": "if e.get(\"name_also\") and not e.get(\"name_from\"):",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P116",
+  "file": "tools/bls_publish.py",
+  "old": "odd = sorted(u for u in facts if not PUBLIC_ID.fullmatch(u))",
+  "new": "odd = []",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P117",
+  "file": "tools/bls_publish.py",
+  "old": "if code.setdefault(head, v) != v:",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P118",
+  "file": "tools/bls_publish.py",
+  "old": "if also and tables[v] > 1:",
+  "new": "if also:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P119",
+  "file": "tools/bls_publish.py",
+  "old": "if also and tables[v] > 1:",
+  "new": "if False:",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P120",
+  "file": "tools/bls_publish.py",
+  "old": "if not all(more.get(x) for x in second[h]):\n                continue",
+  "new": "if False:\n                continue",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P121",
+  "file": "tools/bls_publish.py",
+  "old": "\"; \".join(named[:3])",
+  "new": "\"; \".join(named[:2])",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P122",
+  "file": "tools/bls_publish.py",
+  "old": "if len(named) > 3 else \"\"",
+  "new": "if False else \"\"",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P123",
+  "file": "tools/bls_grain.json",
+  "old": "characteristics data (cb)\",\n   \"prefix\": null",
+  "new": "characteristics data (cb)\",\n   \"prefix\": 7",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P124",
+  "file": "tools/bls_grain.json",
+  "old": "selected characteristics (2023-2024 forward)\",\n   \"prefix\": null",
+  "new": "selected characteristics (2023-2024 forward)\",\n   \"prefix\": 7",
+  "test": "tests/test_bls_publish.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P125",
+  "file": "clients/python/econdl/_bls_ids.py",
+  "old": "if \"period\" not in table.column_names:",
+  "new": "if False:",
+  "test": "api/test_conformance.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P126",
+  "file": "clients/python/econdl/_resolve.py",
+  "old": "raise MalformedStore(f\"{res.series_id}: {e}\") from e",
+  "new": "raise ResolveError(f\"{res.series_id}: {e}\") from e",
+  "test": "api/test_conformance.py"
+ },
+ {
+  "set": "bls-publish",
+  "name": "P127",
+  "file": "api/devserver.py",
+  "old": "except MalformedStore as e: ",
+  "new": "except ZeroDivisionError as e: ",
+  "test": "api/test_conformance.py"
+ }
+]

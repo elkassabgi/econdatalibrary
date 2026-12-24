@@ -1,0 +1,40 @@
+# planted-faults.yml: only on the branch test/planted-faults-bls, which is never merged.
+#
+# Each job plants small wrong changes in the product code, one at a time, and runs the test file that must see it
+# (.github/planted/run.py, .github/planted/faults.json). It reads the repository and writes a table into its own log.
+# No secret is used, no artifact and no cache is written, and nothing is sent anywhere.
+name: planted-faults
+
+on:
+  push:
+    branches: [test/planted-faults-bls]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: planted-faults-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  share:
+    name: share ${{ matrix.share }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 290
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        share: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The same Python and the same packages as tests.yml.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install
+        run: pip install --quiet -r requirements-updater.txt pytest
+      - name: planted faults
+        run: python -B .github/planted/run.py ${{ matrix.share }} 12
