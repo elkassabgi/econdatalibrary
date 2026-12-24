@@ -96,6 +96,52 @@ def _rows_csv(rows) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
+def iter_tables(con, files, stats):
+    """Yield (table id, [(row id, ISO date, value), ...]) for every table that has a usable row, in one sorted
+    scan of `files`. THE ONE DEFINITION of what a usda CSV holds: this derive writes it and
+    tools/clear_usda_retries.py proves served objects against it. `stats` ("dropped", "empty") is counted up."""
+    lst = "[" + ",".join(f"'{f}'" for f in files) + "]"
+    # ONE sorted scan. Ordering by the table key groups a table's rows together no matter which
+    # file they came from; ordering by (row id, date) inside it makes the CSV deterministic and
+    # makes the duplicate check a comparison with the previous row rather than a set.
+    cur = con.execute(f"""
+        SELECT SOURCE_DESC, AGG_LEVEL_DESC, SHORT_DESC,
+               series_key || '|REFERENCE_PERIOD_DESC=' || COALESCE(REFERENCE_PERIOD_DESC,'')
+                 AS row_id,
+               obs_date, value
+        FROM read_parquet({lst})
+        WHERE value IS NOT NULL AND obs_date IS NOT NULL
+        ORDER BY SOURCE_DESC, AGG_LEVEL_DESC, SHORT_DESC, row_id, obs_date, value""")
+    cur_key, rows, last_pair = None, [], None
+    while True:
+        batch = cur.fetchmany(200_000)
+        if not batch:
+            break
+        for src, agg, short, rid, d, v in batch:
+            k = (src, agg, short)
+            if k != cur_key:
+                if rows:
+                    yield table_id(*cur_key), rows
+                elif cur_key is not None:
+                    stats["empty"] += 1
+                cur_key, rows, last_pair = k, [], None
+            pair = (rid, d)
+            if pair == last_pair:
+                # Same row id AND date twice: the 2,062 residual conflicts no column in the
+                # store can separate. Keeping "the last row" is only DETERMINISTIC because
+                # `value` is the final ORDER BY term, so the survivor is the MAXIMUM value.
+                # Without that tiebreak the sort leaves equal keys in an unspecified order and
+                # a re-derive could publish a different number for the same id and date — a
+                # difference nobody would ever see, on 2,062 rows, forever.
+                stats["dropped"] += 1
+                rows[-1] = (rid, d.isoformat(), v)
+                continue
+            last_pair = pair
+            rows.append((rid, d.isoformat(), v))
+    if rows:
+        yield table_id(*cur_key), rows
+
+
 def run_scope(a) -> str:
     """Was this run evidence about the WHOLE store, or only part of it?
 
@@ -161,10 +207,12 @@ def main() -> int:
     con.execute(f"SET memory_limit='{a.memory_limit}'")
     con.execute(f"SET temp_directory='{spill}'")
     con.execute("SET preserve_insertion_order=false")
-    lst = "[" + ",".join(f"'{f}'" for f in files) + "]"
 
     existing = set()
     store = None
+    from updater import blob as _blob_mod, usda_csv_batch                  # noqa: PLC0415
+    identical0 = _blob_mod.SKIPPED_IDENTICAL[0]
+    fp = None
     if not a.dry_run:
         # THE CSV STORE (plan step 1): R2 before T0, the self-hosted blob store after it - never local files
         from updater import blob as _blob, derive as _derive              # noqa: PLC0415
@@ -176,6 +224,7 @@ def main() -> int:
         # re-entrant for a process that already holds it.
         from updater import writer_lock                                      # noqa: PLC0415
         writer_lock.hold("usda_writer", "tools/derive_usda_tables.py (a writing run)")
+        fp = usda_csv_batch.fingerprint(STORE)       # under the lock: the parts this run renders
         if a.skip_existing:
             pref = f"{a.prefix}/{urllib.parse.quote(SOURCE + ':', safe='')}"
             existing.update(store.list_keys(pref))
@@ -216,73 +265,24 @@ def main() -> int:
             t.start()
             threads.append(t)
 
-    # ONE sorted scan. Ordering by the table key groups a table's rows together no matter which
-    # file they came from; ordering by (row id, date) inside it makes the CSV deterministic and
-    # makes the duplicate check a comparison with the previous row rather than a set.
-    cur = con.execute(f"""
-        SELECT SOURCE_DESC, AGG_LEVEL_DESC, SHORT_DESC,
-               series_key || '|REFERENCE_PERIOD_DESC=' || COALESCE(REFERENCE_PERIOD_DESC,'')
-                 AS row_id,
-               obs_date, value
-        FROM read_parquet({lst})
-        WHERE value IS NOT NULL AND obs_date IS NOT NULL
-        ORDER BY SOURCE_DESC, AGG_LEVEL_DESC, SHORT_DESC, row_id, obs_date, value""")
-
     t0 = time.time()
-    cur_key, rows, n_tables, dropped = None, [], 0, 0
-    n_rows_written, n_empty = 0, 0
-    last_pair = None
-
-    def flush():
-        nonlocal n_tables, n_rows_written, n_empty
-        if cur_key is None:
-            return
-        if not rows:
-            n_empty += 1
-            return
+    n_tables, n_rows_written = 0, 0
+    stats = {"dropped": 0, "empty": 0}
+    for sid, rows in iter_tables(con, files, stats):
         n_rows_written += len(rows)
-        sid = table_id(*cur_key)
         n_tables += 1
+        key = csv_key(a.prefix, sid)
         if a.dry_run:
             if n_tables <= 3:
-                print(f"  would PUT {csv_key(a.prefix, sid)} "
-                      f"({len(rows):,} rows, {len(_rows_csv(rows)):,} B)")
-            return
-        key = csv_key(a.prefix, sid)
-        if key in existing:
+                print(f"  would PUT {key} ({len(rows):,} rows, {len(_rows_csv(rows)):,} B)")
+        elif key in existing:
             with lock:
                 counts["skip"] += 1
-            return
-        q.put((key, _rows_csv(rows)))
-
-    while True:
-        batch = cur.fetchmany(200_000)
-        if not batch:
-            break
-        for src, agg, short, rid, d, v in batch:
-            k = (src, agg, short)
-            if k != cur_key:
-                flush()
-                if a.limit and n_tables >= a.limit:
-                    cur_key = None
-                    break
-                cur_key, rows, last_pair = k, [], None
-            pair = (rid, d)
-            if pair == last_pair:
-                # Same row id AND date twice: the 2,062 residual conflicts no column in the
-                # store can separate. Keeping "the last row" is only DETERMINISTIC because
-                # `value` is the final ORDER BY term, so the survivor is the MAXIMUM value.
-                # Without that tiebreak the sort leaves equal keys in an unspecified order and
-                # a re-derive could publish a different number for the same id and date — a
-                # difference nobody would ever see, on 2,062 rows, forever.
-                dropped += 1
-                rows[-1] = (rid, d.isoformat(), v)
-                continue
-            last_pair = pair
-            rows.append((rid, d.isoformat(), v))
+        else:
+            q.put((key, _rows_csv(rows)))
         if a.limit and n_tables >= a.limit:
             break
-    flush()
+    dropped, n_empty = stats["dropped"], stats["empty"]
 
     if not a.dry_run:
         for _ in threads:
@@ -297,13 +297,18 @@ def main() -> int:
     # rows out of 53.5 million — a figure that would have read as "almost everything was a
     # duplicate" in a summary nobody would re-derive.
     pct = (100.0 * dropped / n_rows_written) if n_rows_written else 0.0
+    # "put" COUNTS WHAT THE STORE NOW HOLDS, NOT UPLOADS (csvq plan F4): an object that already held these bytes is
+    # not uploaded again and keeps its old LastModified. So the uploads are their own figure, and LastModified
+    # proves nothing about this run.
+    identical = _blob_mod.SKIPPED_IDENTICAL[0] - identical0
+    print(f"of those {counts['put']:,}: uploaded {counts['put'] - identical:,}, already identical {identical:,}")
     print(f"rows written: {n_rows_written:,}")
     print(f"duplicate (row_id, obs_date) rows collapsed: {dropped:,} ({pct:.4f}% of rows "
           f"written) — the residual conflicts no column in the store can separate")
     print(f"tables with no usable row (every value or date NULL), so no CSV: {n_empty:,}")
     summary = os.path.join(ROOT, "logs", "usda_tables_summary.json")
     json.dump({"tables": n_tables, "rows_written": n_rows_written,
-               "put": counts["put"], "skipped": counts["skip"], "errors": counts["err"],
+               "put": counts["put"], "already_identical": identical, "skipped": counts["skip"], "errors": counts["err"],
                "duplicates_collapsed": dropped, "duplicate_pct": round(pct, 4),
                "tables_with_no_usable_row": n_empty,
                "seconds": round(dt),
@@ -324,7 +329,21 @@ def main() -> int:
                "processed_tables": n_tables,
                }, open(summary, "w"), indent=1)
     print(f"summary -> {summary}")
-    return 1 if counts["err"] else 0
+    if counts["err"]:
+        return 1
+    # THE RECEIPT (updater/usda_csv_batch.py): only for a run that rendered and checked EVERY table at the served
+    # prefix. --skip-existing leaves old bytes in place, --limit stops early, so neither is evidence.
+    if run_scope(a) == "full" and not a.skip_existing and a.prefix == "series":
+        if not n_tables:
+            print("no table rendered from a store that holds parquet - no receipt")
+            return 1
+        if usda_csv_batch.fingerprint(STORE) != fp:
+            print("the store's parts changed during this run - no receipt; run it again")
+            return 1
+        print("receipt -> " + usda_csv_batch.write_receipt(
+            STORE, fp, usda_csv_batch.written_target(store, a.bucket), tables=n_tables,
+            rows_written=n_rows_written, already_identical=identical))
+    return 0
 
 
 if __name__ == "__main__":

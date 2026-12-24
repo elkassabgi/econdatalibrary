@@ -73,7 +73,7 @@ from urllib.parse import urljoin
 import pyarrow as pa
 import requests
 
-from ... import blob, config
+from ... import blob, config, usda_csv_batch
 from ...errors import TransientError
 from ..base import Result
 from ._common import (CURSOR_CAP, Tally, cursors_from_table, finalize, load_rotation,
@@ -385,14 +385,33 @@ def update(unit, since) -> Result:
               f"verified builds of {', '.join(listed)} (committed: {J.committed_inputs()})",
               flush=True)
 
+    # THE CSV PHASE IS HERE, NOT IN THE ORCHESTRATOR (updater/usda_csv_batch.py). One batch renders every table
+    # from the parts published above. Its receipt is the debt record: when the batch cannot run or does not
+    # finish, the pass books a NAMED transient unit (partial, vintage not stamped) and the next pass - which
+    # finds the cubes already built - runs only the batch. A run whose backend serves nobody (local) keeps the
+    # old route: per-table cursors, and the orchestrator decides.
+    target = usda_csv_batch.served_target()
+    if target is not None:
+        from ... import orchestrate                            # noqa: PLC0415 - it imports the fetchers' package
+        got_csv = usda_csv_batch.ensure_current(out, target, orchestrate._remaining_run_min())
+        print(f"[{SOURCE}] served CSVs {'current' if got_csv.ok else 'NOT current, owed to the next pass'}: "
+              f"{got_csv.why}", flush=True)
+        if not got_csv.ok:
+            tally.transient_unit(f"csv_batch ({got_csv.why})")
+
     cursors = _table_cursors(out)
-    if len(cursors) >= CURSOR_CAP:
+    if target is None and len(cursors) >= CURSOR_CAP:
         print(f"[{SOURCE}] cursor set hit the {CURSOR_CAP:,} cap — usda has 69,704 catalogued "
               f"tables, so ~{69704 - CURSOR_CAP:,} are not individually reported this run and "
               f"their CSVs wait for a later one (the derive budget drains the rest across "
               f"runs; neither bound is silent)", flush=True)
     res = finalize(tally, total, since or None, source=SOURCE,
                    series_cursors=cursors or None)
+    if target is not None:
+        # {} = "no CSV is left for the orchestrator to derive": done above, or owed through the receipt and the
+        # transient unit. With None it would read the cursors as the changed set and queue ~69,000 ids again.
+        # The cursors stay: they are the per-table freshness.
+        res.changed_keys = {}
     # finalize() stamps new_vintage="date-tail", which never equals current_vintage(), so the
     # gate could never skip and every cadence re-ingested the whole database. Stamp the hash of
     # the listing THIS run used, on a clean ok/no_change with all five cubes committed. A
