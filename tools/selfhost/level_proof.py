@@ -24,7 +24,8 @@ a file that no run compared is a failure, never a gap. PASS only if:
     file that md5 does not prove equal has a content answer; each file that is only here has B20's signed row for
     exactly its version (a row of --reasons is not enough);
   * a content answer may be older than --after: rule U (evidence.py) says for which version and code it is good;
-and the sidecar verify receipt is fresh, has 0 differences and an equal statcan lane.
+and the sidecar verify receipt is fresh, has 0 differences and an equal statcan lane;
+and the receipt of prefix_check.py is fresh and names each top folder of R2: a folder that no list knows is a failure.
 Whatever cannot be read or judged is a failure. An empty source list is a failure.
 
 REASONS (--reasons, TSV): kind, store, name, reason, signed_by. kind = unchecked | r2_only | local_only | content_out
@@ -33,6 +34,7 @@ REASONS (--reasons, TSV): kind, store, name, reason, signed_by. kind = unchecked
     python tools/selfhost/level_proof.py --sources F:/.../sources.json --scan F:/.../b20 --econ-repo E:/... \\
         --runs F:/.../full --runs F:/.../hold --runs F:/.../baseline \\
         --decisions F:/.../decisions.tsv --reasons F:/.../reasons.tsv --sidecars F:/.../b19/verify.json \\
+        --prefixes F:/.../prefixes.json \\
         --after 2026-12-30T04:00Z --out F:/.../level_proof.json
 """
 from __future__ import annotations
@@ -45,6 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ahead_list as A  # noqa: E402
 import evidence as E  # noqa: E402
 import levelkit as K  # noqa: E402
+import prefix_check as F  # noqa: E402
 
 KINDS = ("unchecked", "r2_only", "local_only", "content_out")
 
@@ -180,7 +183,8 @@ def proof(src: dict, scan: E.Scan, runs: E.Runs, after, decisions: list, reasons
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="B25: the level proof")
-    for x in ("--sources", "--scan", "--econ-repo", "--decisions", "--reasons", "--sidecars", "--after", "--out"):
+    for x in ("--sources", "--scan", "--econ-repo", "--decisions", "--reasons", "--sidecars", "--prefixes", "--after",
+              "--out"):
         ap.add_argument(x, required=True)
     ap.add_argument("--runs", action="append", required=True, metavar="FOLDER",
                     help="an --out folder of footer_runs.py; the newest first, then the baseline")
@@ -194,13 +198,14 @@ def main(argv=None) -> int:
         src = K.read_json(a.sources)
         res = proof(src, A.open_scan(a.scan), E.Runs(a.runs, a.econ_repo, src["stores"]), after,
                     A.load_decisions(a.decisions), reasons, a.withheld_reviewed)
-        res["general"] += sidecar_problems(a.sidecars, after, a.withheld_reviewed)
+        res["general"] += sidecar_problems(a.sidecars, after, a.withheld_reviewed) + F.problems(a.prefixes, after)
     except K.Refused as e:
         print(f"REFUSED: {e}")
         return 2
     fail = {s: r["problems"] for s, r in res["stores"].items() if not r["pass"]}
     res.update(utc=K.utcnow(), after=a.after, level=not fail and not res["general"],
-               inputs={k: K.sha256_file(getattr(a, k)) for k in ("sources", "decisions", "reasons", "sidecars")})
+               inputs={k: K.sha256_file(getattr(a, k)) for k in ("sources", "decisions", "reasons", "sidecars", "prefixes")
+                       if os.path.isfile(getattr(a, k))})
     K.write_json(a.out, res)
     for g in res["general"]:
         print(f"  FAIL  {g}")

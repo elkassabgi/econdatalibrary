@@ -25,6 +25,7 @@ class Env(F.World):
         self.decided, self.why, self.folders = [], [], ["footer", "content"]
         self.side = {"mode": "verify", "listing_utc": RUN, "differences": [], "copy": {"k": "equal"},
                      "names_withheld": False, "lane": {"1": "equal", "2": "equal", "3": "equal"}}
+        self.top = {"utc": RUN, "top": ["clean_full/"], "unknown": [], "unsigned": [], "pass": True}
         self.put("cc", "base")
         self.put("ll", "base")
         self.runs()
@@ -52,16 +53,19 @@ class Env(F.World):
         self.why.append({"kind": kind, "store": store, "name": name, "reason": "why", "signed_by": "me"})
 
     def proof(self, *extra, start="2026-12-10T02:00:00Z"):
-        p = {n: str(self.t / n) for n in ("decisions.tsv", "reasons.tsv", "verify.json", "proof.json")}
+        p = {n: str(self.t / n) for n in ("decisions.tsv", "reasons.tsv", "verify.json", "proof.json", "top.json")}
         self.save()
         self.listed(start=start, utc=start)
         K.write_tsv(p["decisions.tsv"], A.COLS, self.decided)
         K.write_json(p["decisions.tsv"] + ".receipt.json", {"evidence": A.evidence(self.decided)})
         K.write_tsv(p["reasons.tsv"], ("kind", "store", "name", "reason", "signed_by"), self.why)
         K.write_json(p["verify.json"], self.side)
+        if self.top:
+            K.write_json(p["top.json"], self.top)
         runs = [x for f in self.folders for x in ("--runs", str(self.t / f))]
         return P.main(["--sources", self.src, "--scan", self.scan, "--econ-repo", self.repo, *runs, "--decisions",
-                       p["decisions.tsv"], "--reasons", p["reasons.tsv"], "--sidecars", p["verify.json"], "--after",
+                       p["decisions.tsv"], "--reasons", p["reasons.tsv"], "--sidecars", p["verify.json"],
+                       "--prefixes", p["top.json"], "--after",
                        AFTER, "--out", p["proof.json"], *extra])
 
     def problems(self, store):
@@ -71,6 +75,14 @@ class Env(F.World):
 @pytest.fixture
 def env(tmp_path):
     return Env(tmp_path)
+
+
+@pytest.mark.parametrize("top", [None, {"unknown": ["_superseded/"], "pass": False}, {"unsigned": ["_backup/"]},
+                                 {"utc": "2026-01-01T00:00:00Z"}, {"pass": False}])
+def test_a_folder_of_R2_that_no_list_names_is_not_level(env, top):
+    env.top = top and {**env.top, **top}
+    assert env.proof() == 1
+    assert any("prefixes" in g for g in K.read_json(str(env.t / "proof.json"))["general"])
 
 
 # ---- the seven planted controls of (b3) ------------------------------------------------------------------------
