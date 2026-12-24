@@ -200,6 +200,7 @@ def _stored_profile(path) -> dict:
                 f"count(DISTINCT (series_key, obs_date, value)), "
                 f"count(DISTINCT (series_key, obs_date)) FROM read_parquet('{f}')").fetchone()
         finally:
+            con.interrupt()
             con.close()
     finally:
         if copy[1]:
@@ -227,6 +228,7 @@ def _stored_keys_since(path, year) -> set:
                 f"SELECT DISTINCT series_key FROM read_parquet('{f}') "
                 f"WHERE year(obs_date) >= {int(year)}").fetchall()}
         finally:
+            con.interrupt()
             con.close()
     finally:
         if copy[1]:
