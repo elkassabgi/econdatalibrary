@@ -27,9 +27,9 @@ import requests
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 import sys as _sys
 _sys.path.insert(0, ROOT)
+from core import cso_search  # noqa: E402
 from core.atomic import read_json, write_json  # noqa: E402
 OUT  = os.path.join(ROOT, "data", "clean_full", "cso")
-JSONRPC_URL = "https://ws.cso.ie/public/api.jsonrpc"
 REST_BASE   = "https://ws.cso.ie/public/api.restful"
 UA   = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com",
         "Content-Type": "application/json"}
@@ -42,26 +42,6 @@ def log(m):
         print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
     except UnicodeEncodeError:
         print(f"[{time.strftime('%H:%M:%S')}] {str(m).encode('ascii','replace').decode()}", flush=True)
-
-
-def jsonrpc(method: str, params: dict, retries: int = 3) -> list | dict | None:
-    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    for attempt in range(retries):
-        try:
-            r = requests.post(JSONRPC_URL, json=body, headers=UA, timeout=60)
-            if r.status_code == 200:
-                d = r.json()
-                if d.get("error"):
-                    log(f"  JSON-RPC error: {d['error']}")
-                    return None
-                return d.get("result")
-            if r.status_code == 429:
-                log("  429, sleeping 30s"); time.sleep(30); continue
-            log(f"  JSON-RPC HTTP {r.status_code}")
-        except Exception as e:
-            log(f"  JSON-RPC ERR: {e}")
-        time.sleep(5 * (attempt + 1))
-    return None
 
 
 def get_json(url: str, retries: int = 3) -> dict | None:
@@ -82,7 +62,7 @@ def get_json(url: str, retries: int = 3) -> dict | None:
 
 
 def build_catalog(refresh: bool = False) -> list[dict]:
-    """Get all matrix (table) codes via a single Search call (13,000+ tables).
+    """Get all matrix (table) codes via Search, one request per subject (core/cso_search.py says why).
 
     refresh=True BYPASSES the on-disk short-circuit below. Without it there was no way to
     rebuild a stale catalog at all: the file exists, so this returned the same bytes forever,
@@ -100,28 +80,16 @@ def build_catalog(refresh: bool = False) -> list[dict]:
         log(f"Loaded catalog: {len(cat)} tables")
         return cat
 
-    log("Fetching CSO Ireland full table catalog via Search...")
-    matrices = jsonrpc("PxStat.System.Navigation.Navigation_API.Search", {"LngIsoCode": "en"})
-    if not matrices:
-        log("Failed to get catalog")
+    log("Fetching CSO Ireland full table catalog via Search, one request per subject...")
+    got = cso_search.by_subject(UA)
+    if not got.complete:
+        # Nothing is kept: a saved list is read for ever (the short-circuit above), and main() skips a subject
+        # whose parquet exists, so a list with a hole would leave tables out with no word about it.
+        for why, names in got.reasons().items():
+            log(f"  {len(names)} of {got.asked} subjects not read ({why}): {', '.join(names)}")
+        log("Failed to get the full catalog - the saved one stays as it is")
         return []
-
-    catalog = []
-    for m in matrices:
-        mtr = m.get("MtrCode", "")
-        if not mtr:
-            continue
-        catalog.append({
-            "MtrCode":  mtr,
-            "MtrTitle": m.get("MtrTitle", ""),
-            "SbjCode":  m.get("SbjCode", 0),
-            "SbjValue": m.get("SbjValue", ""),
-            "ThmCode":  m.get("ThmCode", 0),
-            "ThmValue": m.get("ThmValue", ""),
-            "PrcCode":  m.get("PrcCode", ""),
-            "FrqCode":  m.get("FrqCode", ""),
-            "Archived": m.get("RlsArchiveFlag", False),
-        })
+    catalog = [cso_search.catalogue_row(m) for m in got.rows.values()]
 
     log(f"Catalog complete: {len(catalog)} tables ({sum(1 for c in catalog if not c['Archived'])} current)")
     os.makedirs(OUT, exist_ok=True)
@@ -138,12 +106,13 @@ def parse_date(s: str) -> dt.date | None:
         m = re.match(r"^(\d{4})A1$", s, re.IGNORECASE)
         if m:
             return dt.date(int(m.group(1)), 12, 31)
-        # Monthly: "2022M01"
-        m = re.match(r"^(\d{4})M(\d{2})$", s, re.IGNORECASE)
+        # Monthly: "2022M01", and "2026M6" (HSPAE26: only its October to December were stored until 2026-12-24).
+        # CSO wrote "2007MO4" once, with the letter O (HSM09).
+        m = re.match(r"^(\d{4})MO?(\d{1,2})$", s, re.IGNORECASE)
         if m:
             return dt.date(int(m.group(1)), int(m.group(2)), 1)
-        # Quarterly: "2022Q1"
-        m = re.match(r"^(\d{4})Q(\d)$", s, re.IGNORECASE)
+        # Quarterly: "2022Q1", and "2021Q03" (PWLB01)
+        m = re.match(r"^(\d{4})Q0?([1-4])$", s, re.IGNORECASE)
         if m:
             q = int(m.group(2))
             return dt.date(int(m.group(1)), (q - 1) * 3 + 1, 1)
@@ -222,6 +191,74 @@ def is_time_dim(dim_id: str, values: list[str]) -> bool:
     return False
 
 
+def _on_axis(dim_id: str, code: str) -> str:
+    """The code '20202' is the second QUARTER under TLIST(Q1) and the second HALF under TLIST(H1), so only the axis
+    can tell them apart. Without it five half-year tables had 1 April for 1 July (HMAA01, HMAA03, HMAA04, HMAA05,
+    RIH02; read in the store 2026-12-24)."""
+    m = re.match(r"^(\d{4})([12])$", str(code).strip())
+    return f"{m.group(1)}H{m.group(2)}" if m and dim_id.upper() == "TLIST(H1)" else code
+
+
+# ---- spans of time: 'April-May 2022', '2016-2021', 'Q32021 - Q32022' ------------------------------------------------------
+# Until 2026-12-24 no span was dated, because which day it stands for was the owner's call (50-queue.md). His yes of that day:
+# the END of the span (31 December of the last year; the first day of the last month or quarter), and the span itself in the
+# series key ('PERIOD=2016-2021'), so that a value for six years is not read as a value for one day. It is for the tables that
+# he was shown, by name: jobs/cso_span_tables.tsv. '2021/2022' in the 42 joint census tables is the Irish census of 2022, not
+# the school year 2021. The 5 tables of kind 'school year' keep the school-year rule of parse_date ('2016 - 2017' ->
+# 2016-12-31, no span in the key).
+SPAN_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cso_span_tables.tsv")
+_MONTHS = {m: i for i, m in enumerate(("january", "february", "march", "april", "may", "june", "july", "august", "september",
+                                       "october", "november", "december"), 1)}
+
+
+def _read_span_list(path: str) -> dict[str, str]:
+    with open(path, encoding="utf-8") as f:
+        rows = [ln.rstrip("\r\n").split("\t") for ln in f if ln.strip() and not ln.startswith("#")]
+    return dict(rows[1:])
+
+
+SPAN_TABLES = _read_span_list(SPAN_LIST)
+
+
+def span_ends(text: str) -> "tuple[dt.date, dt.date] | None":
+    """(date of the first part, date of the last part) of a span, each as this library writes such a period; None when it
+    is no span, or its end is not after its start."""
+    s = " ".join(str(text or "").split())
+    a = b = None
+    if m := re.match(r"^(\d{4}) ?[-/] ?(\d{4}|\d{2})$", s) or re.match(r"^(\d{4})(\d{4})$", s):
+        y1, y2 = int(m.group(1)), int(m.group(2))
+        if len(m.group(2)) == 2:
+            y2 += y1 // 100 * 100 + (100 if y2 < y1 % 100 else 0)
+        if 1800 <= y1 and y2 <= 2100:
+            a, b = dt.date(y1, 12, 31), dt.date(y2, 12, 31)
+    elif m := re.match(r"^([A-Za-z]+) ?- ?([A-Za-z]+) ?(\d{4})$", s):
+        m1, m2 = _MONTHS.get(m.group(1).lower()), _MONTHS.get(m.group(2).lower())
+        if m1 and m2:                                # 'December-January 2023' does not say which year is meant: not dated
+            a, b = dt.date(int(m.group(3)), m1, 1), dt.date(int(m.group(3)), m2, 1)
+    elif m := re.match(r"^Q([1-4]) ?(\d{4}) ?- ?Q([1-4]) ?(\d{4})$", s):
+        q1, y1, q2, y2 = map(int, m.groups())
+        a, b = dt.date(y1, 3 * q1 - 2, 1), dt.date(y2, 3 * q2 - 2, 1)
+    return (a, b) if a and b and a < b else None
+
+
+def span_period(mtr: str, code: str, label: str) -> "tuple[dt.date | None, str] | None":
+    """(date, text for the key) of a span of a table in SPAN_TABLES. None: no such table or no span, so parse_date is asked.
+    (None, ""): a span that nobody can date for sure, because its code and its label are two different spans, or because a
+    school year has more than one year. It gets NO date: parse_date would read one of the two as a school year."""
+    kind = SPAN_TABLES.get(mtr)
+    if kind is None:
+        return None
+    by_label, by_code = span_ends(label), span_ends(code)
+    if by_label and by_code and by_label != by_code:
+        return None, ""
+    got = by_label or by_code
+    if got is None:
+        return None
+    if kind == "school year":
+        return (got[0] if got[1].year == got[0].year + 1 else None), ""
+    return got[1], " ".join(str(label if by_label else code).split())
+
+
 def parse_jsonstat2(data: dict, prefix: str) -> list[tuple[str, dt.date, float]]:
     results = []
     try:
@@ -294,6 +331,8 @@ def parse_jsonstat2(data: dict, prefix: str) -> list[tuple[str, dt.date, float]]
 
         if time_dim_idx is None:
             return results
+        mtr = prefix[4:] if prefix.startswith("CSO:") else ""
+        spans = [span_period(mtr, c, lb) for c, lb in zip(dim_codes[time_dim_idx], dim_labels[time_dim_idx])]
 
         strides = [1] * len(dim_sizes)
         for i in range(len(dim_sizes) - 2, -1, -1):
@@ -319,8 +358,10 @@ def parse_jsonstat2(data: dict, prefix: str) -> list[tuple[str, dt.date, float]]
             t_codes = dim_codes[time_dim_idx]
             if t_pos >= len(t_codes):
                 continue
-            obs_date = parse_date(t_codes[t_pos])
-            if obs_date is None:
+            obs_date, span = spans[t_pos] or (None, "")
+            if spans[t_pos] is None:
+                obs_date = parse_date(_on_axis(dim_ids[time_dim_idx], t_codes[t_pos]))
+            if obs_date is None and spans[t_pos] is None:
                 # positional-index time codes: the period is in the label (see above)
                 t_labels = dim_labels[time_dim_idx] if time_dim_idx < len(dim_labels) else []
                 if t_pos < len(t_labels):
@@ -335,6 +376,8 @@ def parse_jsonstat2(data: dict, prefix: str) -> list[tuple[str, dt.date, float]]
                 codes_for_dim = dim_codes[i]
                 code_val = codes_for_dim[pos] if pos < len(codes_for_dim) else str(pos)
                 key_parts.append(f"{did}={code_val}")
+            if span:
+                key_parts.append(f"PERIOD={span}")
 
             results.append((":".join(key_parts), obs_date, v))
     except Exception as e:
@@ -343,7 +386,7 @@ def parse_jsonstat2(data: dict, prefix: str) -> list[tuple[str, dt.date, float]]
 
 
 def fetch_table_detailed(mtr_code: str) -> "tuple[list[tuple[str, dt.date, float]], str]":
-    """(rows, outcome) where outcome is 'ok' | 'no_body' | 'unparsed'.
+    """(rows, outcome) where outcome is 'ok' | 'no_body' | 'unparsed' | '<n> period(s) not read: ...' (with rows).
 
     WHY THE OUTCOME EXISTS. fetch_table() returns [] for two opposite conditions and the caller
     could not tell them apart, so cso's fetcher logged one sentence — "network failure after
@@ -366,13 +409,44 @@ def fetch_table_detailed(mtr_code: str) -> "tuple[list[tuple[str, dt.date, float
         return [], "no_body"
     rows = parse_jsonstat2(data, f"CSO:{mtr_code}")
     if rows:
-        return rows, "ok"
+        lost = undated_codes(data, mtr_code)
+        return rows, ("ok" if not lost else f"{len(lost)} period(s) not read: {', '.join(lost[:3])}")
     return [], _why_unparsed(data)
 
 
 # '2019-2023' or its compact code '20192023' (EIIA15, 2026-09-29: the dash-only pattern missed the compact
 # form, so a window table read `unparsed` - OUR bug - instead of span_time, and was retried every run)
 _SPAN = re.compile(r"^(\d{4})-?(\d{4})$")
+
+
+# More than one year or month in one code or label: '2021/2022', '2016 - 2017', 'April-May 2022', 'Q32021 - Q32022'.
+_WINDOW = re.compile(r"\d{4}\s*[-/]\s*\d{2}|[A-Za-z]{3,}\s*-\s*[A-Za-z]{3,}|\d\s*-\s*Q\d")
+# '2021-05' looks like the window '2021/22' and is a month. '2011/12' is a school year: 12 is the next year.
+_MONTH = re.compile(r"^\s*(\d{4})\s*[-/]\s*(0[1-9]|1[0-2])\s*$")
+
+
+def _is_window(code: str, label: str) -> bool:
+    for s in (code, label):
+        m = _MONTH.match(s)
+        if m and int(m.group(2)) != (int(m.group(1)) + 1) % 100:
+            return False
+    return bool(_SPAN.match(code) or _WINDOW.search(f"{code} {label}"))
+
+
+def undated_codes(data, mtr: str = "") -> list[str]:
+    """The periods of a table that parse_date cannot read, for a table that has rows. Each value of such a period is
+    dropped, and nothing said so: HSPAE26 had 24 of its 58 months. A window is left out on purpose until its date is
+    decided, so it is not named here."""
+    ids = data.get("id") or []
+    role = (data.get("role") or {}).get("time") or []
+    tdim = next((d for d in ids if d in role or str(d).upper().startswith("TLIST")), None)
+    cat = ((data.get("dimension") or {}).get(tdim) or {}).get("category") or {}
+    lab = cat.get("label") if isinstance(cat.get("label"), dict) else {}
+    return [str(c) for c in (cat.get("index") or [])
+            if ((span_period(mtr, str(c), str(lab.get(c, ""))) or (None,))[0] is None)
+            and (span_period(mtr, str(c), str(lab.get(c, ""))) is not None
+                 or (parse_date(_on_axis(tdim, str(c))) is None and parse_date(str(lab.get(c, ""))) is None))
+            and (mtr in SPAN_TABLES or not _is_window(str(c), str(lab.get(c, ""))))]
 
 
 def _why_unparsed(data) -> str:

@@ -1940,6 +1940,30 @@ SOUNDNESS RESTS ON THE EXACT MAPPING: the orchestrator's zero-mapped sample cann
 prefix (0 dot-prefix hits over all 4,978 listed tables), so it cannot catch a catalogued table the
 exact mapper misses. Today the exact mapper has 0 case or prefix mismatches against the store.
 
+### cso, five half-year tables HELD until their dates are repaired (2026-12-24)
+
+HMAA01, HMAA03, HMAA04, HMAA05 and RIH02 have the second half of each year at 1 April in the store (104,374 rows on R2's files of
+2026-12-24); it is 1 July. The values are right. None of the five is in the catalogue (local copy of 2026-12-24T13:34Z).
+The loader reads the axis now, and does not ask for these tables while one of their rows stands in April: `HALF_YEAR_TABLES` in
+`updater/strategies/fetchers/cso.py`. A pass names a held table and is `partial`. When the repair is made, they load with no change
+of the code. NEVER load one of them by another way before that: April and July would stand side by side.
+
+### cso, tables whose time axis holds spans: DECIDED 2026-12-24 (it answers the two entries below)
+
+The owner said yes on 2026-12-24 to 282 tables, by name: the date is the END of the span (31 December of the last year; the
+first day of the last month or quarter), and the span stands in the series key ("PERIOD=2016-2021"). The list is
+`jobs/cso_span_tables.tsv`; the rule is `span_period` in `jobs/ingest_cso_ireland.py`; the tests are
+`tests/test_cso_span_tables.py`.
+- `2021/2022` in the 42 CPNI tables is the joint census: 2022-12-31, in each form that CSO writes (the HAZARD below).
+- 5 more tables hold school years (HEA01, HEA02, HEA03, EAACC21, EAACC22). They follow the rule for school years (the year in
+  which it begins) and have no PERIOD in the key.
+- A span table that the store does not hold is asked for in each pass until it is held: its cursor had moved when it was skipped.
+- A table that is NOT in the list is as before: `span_time` or `undated_time`, skipped and named. A new table with spans
+  needs a line in the list first.
+  On 2026-12-24 each table of the list had values. If CSO empties one that we never stored, it is asked for in each pass and
+  named in the log; take it out of the list then.
+- Stored is not public: a catalogue row comes only after the values of the table were counted.
+
 ### cso ROA41-ROA52: ten road-injury tables NOT HOSTED - a date-convention decision, not a bug (2026-09-23)
 
 CSO indexes these tables' time axis (TLIST(A1)) by ROLLING FIVE-YEAR WINDOWS: '2019-2023',
@@ -2013,13 +2037,25 @@ subject file. A matrix CSO moved to another subject, with rows in the old file a
 `_held.json` (R1113 found 67 such), reads as never stored and could be skipped while served.
 Pre-existing for all_null/span_time; undated_time widens it.
 
-OPEN (AR-346 S9, its own cso item): CSO changed the `Navigation_API.Search` contract. Probed
-2026-10-18: `{"LngIsoCode":"en"}` -> HTTP 200 with JSON-RPC error -32099 "Validation failed";
-`Search: "census"` -> 100 rows (a capped keyword search). `search_vintages()` returns {} and the
-run prints the R510 "unavailable" line every time. Effects: the R510 unlisted set (495 on
-2026-08-30) is invisible to `changed` again, and `build_catalog`'s subject-map refresh gets
-nothing, so a new matrix routes through one ReadMetadata call each. Needs the new parameters or a
-replacement full-catalogue call, and the warning should stop reading as a short outage.
+REPAIRED IN CODE 2026-12-24 (AR-346 S9): CSO's `Navigation_API.Search` refuses a call with no filter
+(-32099 "Validation failed"). Last good cloud run 34027525399 (2026-09-06), first bad 34716368620
+(2026-09-12), 149 bad runs until 2026-12-24, none of which named it in its result. `core/cso_search.py` now
+asks once per subject (98 on 2026-12-24) and compares each answer with the publisher's own table count; a
+keyword search is cut at 100 rows, a subject search is not. A subject that was not read makes the pass partial
+and names itself. Of 7,896 catalogue tables 487 are in Search alone. Check after the merge: the first cloud run
+prints "catalogued matrices are absent from", and no "Search by subject" stands in cso's last_error.
+
+OPEN, NEEDS THE OWNER'S YES (2026-12-24): 168 cso tables stand two times on R2, 98 in two subject files and 70
+with two forms of the key; their public CSVs show each such period two times. `python
+tools/audit_cso_copies.py` is red while one is left. `CSO_REPLACE_OLD_COPIES` (updater/strategies/fetchers/
+_cso_copies.py) takes an old copy out when its table is LOADED, and only if CSO's answer holds each of its cells:
+`list` prints, `yes` writes, not set = nothing. The switch does not select tables: name them with
+CSO_ONLY_MATRICES, and take their entries out of `_collupd.json` first, or the pass finds nothing to load.
+
+OPEN AFTER THE DATE REPAIR (2026-12-24): the code reads these periods now, but CSO's release is the same, so no pass
+loads the tables again by itself. Take HSPAE26 (34 of 58 months missing) and PWLB01 out of `_collupd.json`. HMAA01,
+HMAA03, HMAA04, HMAA05 and RIH02 hold each second half-year at 1 April: take those rows out BEFORE the new load, or
+they stay beside the right ones at 1 July (a merge never removes a date).
 
 ### unctad DOT table grain: the mapping is fixed (PR #172); per-release COVERAGE is not (2026-10-19)
 

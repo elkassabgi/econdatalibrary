@@ -52,6 +52,13 @@ def test_the_ingester_names_why_a_body_parsed_to_nothing():
     assert ING._why_unparsed(nax) == "unparsed", "no authoritative time axis: ours"
 
 
+
+@pytest.fixture(autouse=True)
+def _no_span_tables(monkeypatch):
+    """ROA41 is dated since 2026-12-24 (jobs/cso_span_tables.tsv); here it is a table that is not in that list."""
+    monkeypatch.setattr(cso, "SPAN_TABLES", frozenset())
+
+
 OUTCOMES = {"HRD51": "all_null", "ROA41": "span_time", "GAP01": "unparsed", "HELD1": "all_null"}
 
 
@@ -60,8 +67,9 @@ def _run(tmp_path, monkeypatch, held=("HELD1", "OTHER"), matrices=tuple(OUTCOMES
     monkeypatch.setattr(cso.config, "source_dir", lambda s: str(tmp_path))
     upd = {m: "2026-09-02T11:00:00Z" for m in matrices}
     monkeypatch.setattr(cso, "_collection_updates", lambda epoch, timeout=300: (dict(upd), None))
-    monkeypatch.setattr(cso, "search_vintages", lambda *a, **k: {})
-    monkeypatch.setattr(cso, "_matrix_subject_map", lambda force=False: {m: "1_Sub" for m in matrices})
+    monkeypatch.setattr(cso, "_read_search", lambda want, dl: cso.cso_search.Found(   # Search read in full
+        rows={m: {"MtrCode": m, "RlsLiveDatetimeFrom": u} for m, u in upd.items()}, asked=1))
+    monkeypatch.setattr(cso, "_matrix_subject_map", lambda found=None: {m: "1_Sub" for m in matrices})
     (tmp_path / "_held.json").write_text(json.dumps(sorted(held)))
     asked = []
 
