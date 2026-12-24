@@ -611,7 +611,7 @@ def _penn_inputs(m, monkeypatch):
     ("tools/catalog_who_api.py", ["who_sdg", "--dry-run"], False, None),
     ("tools/catalog_who_api.py", ["who_sdg"], True, None),
     ("tools/catalog_pxweb_flowgrain.py", ["--dry-run"], False, _no_store),
-    ("tools/catalog_pxweb_flowgrain.py", [], True, _no_store),
+    ("tools/catalog_pxweb_flowgrain.py", ["--source", "ssb", "--take-away", "0", "--change", "0", "--old-list", "x"], True, _no_store),
     ("tools/catalog_penn_world_table.py", ["--dry-run"], False, _penn_inputs),
     ("tools/catalog_penn_world_table.py", ["--apply"], True, _penn_inputs),
     ("core/broaden_catalog.py", ["--dry-run"], False, None),
