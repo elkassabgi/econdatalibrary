@@ -185,9 +185,8 @@ def _run_passes(monkeypatch, slow_min: float, n_passes: int, n_files: int = 200)
         list_parquets=lambda d: list(files), row_count=lambda p: 10))
     monkeypatch.setattr(ecb, "load_rotation", lambda d: bm["after"])
     monkeypatch.setattr(ecb, "save_rotation", lambda d, k: bm.__setitem__("after", k))
-    monkeypatch.setattr(ecb, "_load_catalog", lambda d: {
-        ("ECB", f"F{k:03d}"): {"agency": "ECB", "id": f"F{k:03d}", "dsd": None}
-        for k in range(n_files)})
+    monkeypatch.setattr(ecb, "publisher_list", lambda d, ask, tally, source: [
+        {"agency": "ECB", "id": f"F{k:03d}", "dsd": None} for k in range(n_files)])
     monkeypatch.setattr(ecb, "_file_max_and_keys",
                         lambda p: (dt.date(2026, 10, 1), "M", ["M.A.B"]))
     seen_stop = []
