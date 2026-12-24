@@ -17,7 +17,7 @@ with the 3-column schema (series_key, obs_date, value):
   obs_date   : date32 parsed from the table's time period code (parse_date below)
   value      : float64 observation
 A subject parquet aggregates EVERY table under that subject; the catalog
-(_catalog.json, written by the ingester's crawl) maps table -> subject.
+(crawled on every pass) maps table -> subject.
 
 DATE-TAIL DELTA (the S3 contract): for each table we
   1. read the table's max(obs_date) ALREADY on disk (derived per-table from the
@@ -69,8 +69,8 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (SWEEP_DAYS, YOUNG_REST_DAYS, Deadline, Tally, finalize, load_rotation, rest_left, rest_text,
-                      retry_after_seconds, rotate_after, sane_since, save_rotation)
+from ._common import (SWEEP_DAYS, YOUNG_REST_DAYS, Deadline, Tally, finalize, load_rotation, owed_by_list, publisher_list,
+                      rest_left, rest_text, retry_after_seconds, rotate_after, sane_since, save_rotation)
 from ._statfin_archive import ACCEPTED, MOVED
 
 import sys
@@ -381,20 +381,7 @@ def _post_data(sess, path, body, base=None):
 # --------------------------------------------------------------------------- #
 def _crawl_catalog(sess) -> list[dict]:
     """BFS crawl of the StatFin PxWeb tree -> [{path,id,text}]. Mirrors the ingester's
-    crawl so NEW tables are discovered. Cached _catalog.json (written by the ingester)
-    is reused when present so a routine run is cheap; a fresh crawl is only the
-    first-time / cache-deleted path."""
-    out_dir = config.source_dir(SOURCE)
-    cache = os.path.join(out_dir, "_catalog.json")
-    if os.path.exists(cache):
-        try:
-            with open(cache, encoding="utf-8") as f:
-                tables = json.load(f)
-            if isinstance(tables, list) and tables:
-                return tables
-        except (ValueError, OSError):
-            pass
-
+    crawl so NEW tables are discovered, on every pass (publisher_list)."""
     tables: list[dict] = []
     queue: deque[str] = deque([""])
     while queue:
@@ -439,13 +426,6 @@ def _crawl_catalog(sess) -> list[dict]:
                 tables.append({"path": child, "id": item_id, "text": item.get("text", "")})
             elif item_type == "l":
                 queue.append(child)
-    if tables:
-        try:
-            os.makedirs(out_dir, exist_ok=True)
-            with open(cache, "w", encoding="utf-8") as f:
-                json.dump(tables, f)
-        except OSError:
-            pass
     return tables
 
 
@@ -708,11 +688,13 @@ def _load_cycle(out_dir) -> dict:
 QUARANTINE_AFTER = 2
 
 
-def _save_cycle(out_dir, visited, prev: dict, failing: dict | None = None) -> None:
+def _save_cycle(out_dir, visited, prev: dict, failing: dict | None = None, from_old=()) -> None:
     """Written per subject, like the rotation bookmark (R273: a save only at the end is exactly
     what the orchestrator's kill destroys). Swallows failures: losing it re-owes the cycle."""
-    d = {k: v for k, v in prev.items() if k not in ("visited", "failing")}
+    d = {k: v for k, v in prev.items() if k not in ("visited", "failing", "from_old_list")}
     d["visited"] = sorted(visited)
+    if from_old:
+        d["from_old_list"] = sorted(from_old)
     d["failing"] = dict(sorted((failing or {}).items()))
     try:
         blob.write_bytes_atomic(os.path.join(out_dir, CYCLE_FILE),
@@ -726,12 +708,13 @@ def update(unit, since) -> Result:
     os.makedirs(out_dir, exist_ok=True)
     sess = _session()
 
-    tables = _crawl_catalog(sess)
+    tally = Tally()
+    tables = publisher_list(out_dir, lambda: _crawl_catalog(sess), tally, SOURCE)
     if not tables:
         raise DefinitiveError(f"statfin: catalog crawl returned 0 tables (PxWeb tree gone?)")
 
     # Group tables by subject area (first path component) == subject parquet file.
-    # `subj` is the output filename stem; the cached _catalog.json is read and trusted, so
+    # `subj` is the output filename stem; a kept list can be used after a failed crawl, so
     # re-validate here (not just at crawl time) — a poisoned/stale cache must not be able to
     # write '<subj>.parquet' outside the source dir.
     by_subject: dict[str, list[dict]] = defaultdict(list)
@@ -740,15 +723,14 @@ def update(unit, since) -> Result:
         if not _safe_segment(subj):
             continue
         by_subject[subj].append(t)
-    # WHAT WE HOLD IS ASKED TOO, not only what StatFin lists (2026-12-23). On a cloud runner there is no
-    # _catalog.json, so the list is StatFin's own of today: a table that left it was never asked and stood still in
-    # silence. Here a subject that left the list with all its tables; in the loop, the single tables.
+    # WHAT WE HOLD IS ASKED TOO, not only what StatFin lists (2026-12-23). The list
+    # is StatFin's own of today: a table that left it was never asked and stood still in silence. Here a subject that
+    # left the list with all its tables; in the loop, the single tables.
     for name in blob.list_parquets(out_dir):
         if _safe_segment(name[:-len(".parquet")]):
             by_subject.setdefault(name[:-len(".parquet")], [])
     moved_done = _load_moved(out_dir)
 
-    tally = Tally()
     total_rows = 0
     global_max: dt.date | None = None
     cursors: dict[str, str] = {}   # table prefix '<subj>:<table_id>' -> max obs_date written
@@ -791,11 +773,14 @@ def update(unit, since) -> Result:
         print(f"[{SOURCE}] the rest is over, every subject is owed again", flush=True)
         cycle = {k: v for k, v in cycle.items() if k not in ("resting_since", "visited")}
     visited = set(cycle.get("visited") or []) & set(subjects)
-    resumed = bool(visited)                      # this pass leaves these subjects out
-    rested = set(visited) if resting else set()  # not asked since the rest began
     fl = cycle.get("failing")
     failing = ({s: n for s, n in fl.items() if s in set(subjects) and isinstance(n, int)}
                if isinstance(fl, dict) else {})
+    # what was visited from a kept list is owed again when the list comes (the rule of RotationCycle too)
+    visited, from_old = owed_by_list(subjects, visited, cycle.get("from_old_list") or [],
+                                     {s for s, n in failing.items() if n >= QUARANTINE_AFTER}, tally.old_list, resting)
+    resumed = bool(visited)                      # this pass leaves these subjects out
+    rested = set(visited) if resting else set()  # not asked since the rest began
     failed_now: set = set()
 
     for subj in subjects:
@@ -954,13 +939,15 @@ def update(unit, since) -> Result:
         # failed counted as done, and the next pass could close the cycle as `ok` without it.
         if tally.transient + tally.structural == fails_before:
             visited.add(subj)
+            if tally.old_list:
+                from_old.add(subj)
             failing.pop(subj, None)
         else:
             visited.discard(subj)
             if subj not in failed_now:
                 failed_now.add(subj)
                 failing[subj] = failing.get(subj, 0) + 1
-        _save_cycle(out_dir, visited, cycle, failing)
+        _save_cycle(out_dir, visited, cycle, failing, from_old & visited)
 
     # Save the bookmark even after a COMPLETE pass: it is then the last subject in order
     # and the next run wraps to the top through this same path, so there is no branch that
@@ -968,10 +955,13 @@ def update(unit, since) -> Result:
     if last_subj:
         save_rotation(out_dir, last_subj)
     quarantined = {s for s, n in failing.items() if n >= QUARANTINE_AFTER}
-    # every failure here is booked inside a subject, so a failed non-quarantined subject is
-    # unvisited and holds the cycle open by itself
-    if (rested and not (set(subjects) - visited)
-            and not rest_left(cycle["resting_since"], YOUNG_REST_DAYS)):
+    # Every failure but one is booked inside a subject, so a failed non-quarantined subject is unvisited and holds the
+    # cycle open by itself. The one is the list: a pass with a kept list closes nothing (owed_by_list).
+    if tally.old_list:
+        if resting and visited:
+            tally.rest = rest_text(len(visited), cycle["resting_since"], SWEEP_DAYS)
+    elif (rested and not (set(subjects) - visited)
+          and not rest_left(cycle["resting_since"], YOUNG_REST_DAYS)):
         # The last lost subject came back, and this pass asked it only. An `ok` would make every other subject wait
         # the whole cadence more: this pass is partial, the rest is over, every subject is owed (RotationCycle.wake).
         for s in subjects:

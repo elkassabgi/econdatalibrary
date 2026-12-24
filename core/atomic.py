@@ -66,3 +66,29 @@ def replaced_after(tmp: str, dest: str) -> int:
 
     atomic_replace(tmp, dest, on_retry=count)
     return n
+
+
+def write_json(dest: str, obj, **dumps) -> None:
+    """Write `obj` as JSON to `dest`. A run that is cut leaves `dest` as it was, never a part of a file."""
+    import json                                              # noqa: PLC0415
+    tmp = f"{dest}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(obj, **dumps))
+        atomic_replace(tmp, dest)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def read_json(path: str):
+    """The content of a JSON file, or None when it is absent, empty or broken: the caller then makes it again. A list
+    that a cut run left half written stopped its source until a person deleted it."""
+    import json                                              # noqa: PLC0415
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f) or None
+    except (FileNotFoundError, ValueError):
+        return None
