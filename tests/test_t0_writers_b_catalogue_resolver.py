@@ -170,7 +170,7 @@ def test_flowgrain_resolves_the_override_at_the_open(pre_t0, monkeypatch, rel):
 
 
 @pytest.mark.parametrize("rel", sorted(FLOW))
-def test_flowgrain_after_t0_writes_only_the_build_under_the_lock(tmp_path, monkeypatch, rel):
+def test_flowgrain_after_t0_writes_only_the_build_under_the_lock(tmp_path, monkeypatch, live_checkout, rel):
     m, src, cat = _flow(rel, tmp_path, monkeypatch)
     from updater import config
     (tmp_path / "CUTOVER").write_text("")
