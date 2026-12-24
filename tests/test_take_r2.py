@@ -1,0 +1,511 @@
+"""o7 (T0 plan, T27): tools/selfhost/take_r2.py. Offline; the R2 is tests/_level_fake.py, the store is a temp folder."""
+import datetime as dt
+import hashlib
+import json
+import os
+import sys
+import types
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [os.path.join(ROOT, "tests"), os.path.join(ROOT, "tools", "selfhost")]
+import _level_fake as F  # noqa: E402
+import levelkit as K  # noqa: E402
+import take_r2 as T  # noqa: E402
+
+from core import atomic, cutover  # noqa: E402
+
+NS = int(F.T0.timestamp()) * 10**9
+AREA, CBS = "clean_full/gus_dbw/area_3.parquet", "clean_full/cbs_nl/37230ned.parquet"
+MINE, CLOUD = b"the file of the crawler", b"R2's copy"
+
+
+class Env:
+    def __init__(self, tmp):
+        self.t, self.data, self.out = tmp, str(tmp / "econ" / "data"), str(tmp / "out")
+        self.waiting = str(tmp / "backup" / "crawler")
+        self.refuse(("area_999", "0" * 32))
+        self.s3 = F.FakeS3()
+        os.makedirs(os.path.join(tmp, "econ", "logs"))
+        for k in (AREA, CBS, "clean_grouped/istat/x/y.parquet"):
+            self.pair(k)
+        self.marks = {"3": {"last_refresh": "2026-12-11T00:00:00"}, "7": {"last_refresh": "2026-12-12T00:00:00"}}
+        with open(self.p("clean_full/gus_dbw/_refresh_state.json"), "w") as f:
+            json.dump(self.marks, f)
+
+    def p(self, key):
+        return os.path.join(self.data, *key.split("/"))
+
+    def pair(self, key, mine=MINE, cloud=CLOUD):
+        os.makedirs(os.path.dirname(self.p(key)), exist_ok=True)
+        with open(self.p(key), "wb") as f:
+            f.write(mine)
+        os.utime(self.p(key), ns=(NS + 700, NS + 700))
+        if cloud is not None:
+            self.s3.put(key, cloud)
+
+    def row(self, key, **kw):
+        s, b, (root, st, name) = os.stat(self.p(key)), self.s3.o[key], key[:-8].split("/", 2)
+        return {"store": f"{root}/{st}", "name": name, "local_size": s.st_size, "local_mtime_ns": s.st_mtime_ns,
+                "local_md5": hashlib.md5(self.read(key)).hexdigest(), "r2_size": len(b["body"]), "r2_etag": b["etag"],
+                "reason": "why", "signed_by": "me", "signed_utc": "2026-12-01T00:00:00Z", **kw}
+
+    def list(self, *rows):
+        self.lst = str(self.t / "list.tsv")
+        K.write_tsv(self.lst, T.COLS, [r if isinstance(r, dict) else self.row(r) for r in rows])
+        self.sha = K.sha256_file(self.lst)
+
+    def refuse(self, *rows, **kw):
+        """The signed list of versions of R2 that must not be taken: (name, etag)."""
+        self.bad = str(self.t / "refused.tsv")
+        K.write_tsv(self.bad, T.REFUSED_COLS, [{"store": "clean_full/gus_dbw", "name": n, "r2_etag": e, "reason": "why",
+                                                "signed_by": "me", "signed_utc": "2026-12-01T00:00:00Z", **kw}
+                                               for n, e in rows])
+        self.bad_sha = K.sha256_file(self.bad)
+
+    def run(self, *argv, waiting=None):
+        a = ["--data", self.data, "--list", self.lst, "--list-sha256", self.sha, "--waiting", waiting or self.waiting,
+             "--out", self.out, "--program-commit", "abcdef1",
+             "--refused-versions", self.bad, "--refused-versions-sha256", self.bad_sha, *argv]
+        self.asked = []
+        real = K.open_client
+
+        def client(ops, pool=24):
+            self.asked.append(ops)
+            fresh = F.FakeS3()                                                   # one client for one run, as in use
+            fresh.o, fresh.before = self.s3.o, self.s3.before
+            return K.ReadOnlyS3(fresh, ops)
+        try:
+            K.open_client = client
+            return T.main(a)
+        finally:
+            K.open_client = real
+
+    def read(self, key):
+        with open(self.p(key), "rb") as f:
+            return f.read()
+
+    def old(self, key):
+        root, st, name = key.split("/", 2)
+        p = os.path.join(self.waiting, st, *([] if root == "clean_full" else [root]), *name.split("/"))
+        if not os.path.exists(p):
+            return None
+        with open(p, "rb") as f:
+            return f.read()
+
+    def why(self, key, mode="apply"):
+        return K.read_json(os.path.join(self.out, mode + ".json"))["files"][key]["why"]
+
+    def state(self):
+        return K.read_json(self.p("clean_full/gus_dbw/_refresh_state.json"))
+
+    def is_whole(self, key):
+        """The end state: R2's bytes with R2's time in the store, the crawler's bytes with their time aside."""
+        assert self.read(key) == CLOUD and self.old(key) == MINE
+        assert os.stat(self.p(key)).st_mtime_ns == NS
+        assert not os.path.exists(self.p(key) + T.NEW)
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "no" / "CUTOVER"))
+    monkeypatch.setattr(T, "command_lines", lambda: [(1, "python other.py")])
+    monkeypatch.setattr(T, "program_fixed", lambda data, commit: None)
+    monkeypatch.setattr(T, "SPARE", 0)
+    return Env(tmp_path)
+
+
+def test_the_dry_run_says_what_can_be_done_and_changes_nothing(env):
+    env.list(AREA, CBS)
+    assert env.run() == 0 and env.asked == [("HeadObject",)]
+    assert env.read(AREA) == env.read(CBS) == MINE and env.state() == env.marks
+    assert not os.path.exists(env.waiting) and sorted(os.listdir(env.out)) == ["plan.json", "take_r2.lock"]
+    assert K.read_json(os.path.join(env.out, "plan.json"))["counts"] == {"ready": 2, "taken": 0, "done": 0, "kept": 0}
+
+
+def test_apply_takes_the_named_files_only_and_the_second_run_does_nothing(env):
+    env.list(AREA, "clean_grouped/istat/x/y.parquet")
+    assert env.run("--apply") == 0
+    env.is_whole(AREA)
+    env.is_whole("clean_grouped/istat/x/y.parquet")
+    assert env.read(CBS) == MINE and env.old(CBS) is None                        # it is not on the list
+    assert env.state() == {"7": env.marks["7"]}                                  # only the mark of the replaced area
+    marks = os.path.join(env.out, "marks")
+    assert K.read_json(os.path.join(marks, os.listdir(marks)[0])) == env.marks
+    with open(os.path.join(env.out, "ledger.jsonl")) as f:
+        assert [json.loads(x)["event"] for x in f] == ["intent", "mark", "outcome", "intent", "outcome"]
+    assert env.run("--apply") == 0
+    assert K.read_json(os.path.join(env.out, "apply.json"))["counts"] == {"ready": 0, "taken": 0, "done": 2, "kept": 0}
+
+
+@pytest.mark.parametrize("volume", ["same", "another"])
+@pytest.mark.parametrize("cut", ["in the download", "after the download", "after the intent", "after the mark",
+                                 "in the copy", "after the second name", "in the replace", "after the replace"])
+def test_a_cut_at_each_point_is_finished_by_the_second_run(env, monkeypatch, cut, volume):
+    class Cut(BaseException):
+        pass
+
+    def stop(*a, **k):
+        raise Cut
+    if volume == "another":
+        real_stat = os.stat
+
+        class Other:
+            def __init__(self, s):
+                self.s = s
+
+            def __getattr__(self, n):
+                return 99 if n == "st_dev" else getattr(self.s, n)
+        monkeypatch.setattr(T.os, "stat", lambda p, *a, **k: Other(real_stat(p, *a, **k)) if "backup" in str(p)
+                            else real_stat(p, *a, **k))
+    elif cut == "in the copy":
+        pytest.skip("a hard link has no half state")
+    env.list(AREA)
+    real_line, real_aside = K.append_line, T.Job.set_aside
+    with monkeypatch.context() as m:
+        if cut == "in the download":
+            m.setattr(T.os, "utime", stop)
+            with open(env.p(AREA) + T.NEW, "wb") as f:
+                f.write(CLOUD[:4])                                               # half a file of an older cut
+        elif cut in ("after the download", "after the mark", "after the replace"):
+            event = {"after the download": "intent", "after the mark": "mark", "after the replace": "outcome"}[cut]
+            m.setattr(K, "append_line", lambda p, o: stop() if o["event"] == event else real_line(p, o))
+        elif cut == "after the intent":
+            m.setattr(T, "drop_mark", stop)
+        elif cut == "in the copy":
+            m.setattr(T.os, "rename", stop)
+        elif cut == "after the second name":
+            m.setattr(T.Job, "set_aside", lambda *a: (real_aside(*a), stop()))
+        else:
+            m.setattr(atomic, "atomic_replace", lambda tmp, dest: stop() if dest == env.p(AREA) else os.replace(tmp, dest))
+        with pytest.raises(Cut):
+            env.run("--apply")
+    assert os.path.exists(env.p(AREA))                                           # the store never lacks the file
+    assert env.read(AREA) == (CLOUD if cut == "after the replace" else MINE)
+    if cut == "after the replace":
+        assert env.old(AREA) == MINE
+    assert env.run("--apply") == 0
+    env.is_whole(AREA)
+    assert "3" not in env.state()
+
+
+@pytest.mark.parametrize("fault", ["other bytes", "same bytes, later time", "gone", "R2 other", "R2 gone"])
+def test_a_file_that_changed_after_the_signature_is_left_alone(env, fault):
+    env.list(CBS)
+    if fault == "other bytes":
+        with open(env.p(CBS), "wb") as f:
+            f.write(MINE[::-1])
+        os.utime(env.p(CBS), ns=(NS + 700, NS + 700))                            # the same size and the old time
+    elif fault == "same bytes, later time":
+        os.utime(env.p(CBS), ns=(NS + 900, NS + 900))
+    elif fault == "gone":
+        os.remove(env.p(CBS))
+    elif fault == "R2 other":
+        env.s3.put(CBS, CLOUD[::-1])
+    else:
+        del env.s3.o[CBS]
+    before = env.read(CBS) if fault != "gone" else None
+    assert env.run() == 1 and env.run("--apply") == 1 and env.old(CBS) is None
+    assert (env.read(CBS) if fault != "gone" else None) == before
+    assert "VOID" in env.why(CBS) or "gone" in env.why(CBS) or "no such object" in env.why(CBS)
+
+
+@pytest.mark.parametrize("side", ["here", "on R2", "a program starts"])
+def test_a_change_during_the_work_stops_before_the_replace(env, monkeypatch, side):
+    env.list(CBS)
+    real = T.Job.set_aside
+
+    def then(self, r, p, old):
+        got = real(self, r, p, old)
+        if side == "here":
+            os.utime(p, ns=(NS + 5, NS + 5))
+        elif side == "on R2":
+            env.s3.put(CBS, b"a third copy")
+        else:
+            monkeypatch.setattr(T, "command_lines", lambda: [(5, "python -m jobs.ingest_cbs_nl --daily")])
+        return got
+    monkeypatch.setattr(T.Job, "set_aside", then)
+    assert env.run("--apply") == 1 and env.read(CBS) == MINE
+
+
+def test_a_download_that_is_not_R2s_object_is_not_used(env, monkeypatch):
+    env.list(CBS)
+    real = F.FakeS3.get_object
+    monkeypatch.setattr(F.FakeS3, "get_object",
+                        lambda self, **k: {**real(self, **k), "Body": __import__("io").BytesIO(CLOUD[::-1])})
+    assert env.run("--apply") == 1 and env.read(CBS) == MINE and "not proven" in env.why(CBS)
+
+
+def test_an_ETag_that_proves_nothing_is_not_taken(env):
+    env.s3.put(CBS, CLOUD, etag="0" * 32 + "-3")
+    env.list(CBS)
+    assert env.run("--apply") == 1 and env.read(CBS) == MINE and "not proven" in env.why(CBS)
+
+
+ISTAT = "clean_full/istat/F1.parquet"
+
+
+@pytest.mark.parametrize("cut", ["before the replace", "none"])
+def test_istat_gets_a_copy_so_a_write_into_the_file_cannot_reach_the_old_bytes(env, monkeypatch, cut):
+    env.pair(ISTAT)
+    env.list(ISTAT)
+    env.waiting = os.path.join(env.data, "_replaced")                            # the same volume
+    if cut == "none":
+        assert env.run("--apply") == 0
+        env.is_whole(ISTAT)
+        return
+
+    def stop(*_a):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(atomic, "atomic_replace", stop)
+    with pytest.raises(KeyboardInterrupt):
+        env.run("--apply")
+    with open(env.p(ISTAT), "r+b") as f:                                         # the crawler starts before the second run
+        f.write(b"XXXX")
+    assert env.old(ISTAT) == MINE
+
+
+def test_an_istat_flow_that_the_crawler_would_ask_again_is_refused(env):
+    import io
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    b = io.BytesIO()
+    pq.write_table(pa.table({"value": [1.0, 2.0]}), b)
+    env.pair(ISTAT, cloud=b.getvalue())
+    env.list(ISTAT)
+    rec = env.p("clean_full/istat/_sliced_rows.json")
+    K.write_json(rec, {"F1": 3})
+    assert env.run("--apply") == 1 and "3 rows, R2's copy has 2" in env.why(ISTAT)
+    assert env.read(ISTAT) == MINE and env.old(ISTAT) is None
+    K.write_json(rec, {"F1": 2, "F2": 9})
+    assert env.run("--apply") == 0 and env.read(ISTAT) == b.getvalue()
+
+
+@pytest.mark.parametrize("place", ["_waiting", "_waiting/crawler", "_WAITING"])
+def test_the_folder_of_the_intake_is_the_waiting_place_for_cbs_alone(env, place):
+    env.pair(ISTAT)
+    w = os.path.join(env.data, *place.split("/"))
+    for keys in ((ISTAT,), (CBS, ISTAT)):
+        env.list(*keys)
+        assert env.run("--apply", waiting=w) == 2 and env.read(ISTAT) == MINE and env.read(CBS) == MINE
+    env.list(CBS)
+    assert env.run("--apply", waiting=w) == (2 if "/" in place else 0)
+    p = os.path.join(env.data, "_waiting", "cbs_nl", "37230ned.parquet")         # where the crawler looks for its file
+    if "/" in place:
+        assert env.read(CBS) == MINE and not os.path.exists(p)
+    else:
+        with open(p, "rb") as f:
+            assert f.read() == MINE and env.read(CBS) == CLOUD
+
+
+@pytest.mark.parametrize("key,free,rc", [(ISTAT, 1, 2), (ISTAT, 0, 0), (CBS, 1, 0)])
+def test_the_copies_of_istat_need_room_beside_the_store(env, monkeypatch, key, free, rc):
+    env.pair(key)
+    env.list(key)
+    env.waiting = os.path.join(env.data, "_replaced")
+    monkeypatch.setattr(T.shutil, "disk_usage",
+                        lambda p: types.SimpleNamespace(free=len(CLOUD) + len(MINE) + T.SPARE - free))
+    assert env.run("--apply") == rc and env.read(key) == (MINE if rc else CLOUD)
+
+
+def test_the_waiting_place_is_never_written_over(env):
+    env.list(CBS)
+    p = os.path.join(env.waiting, "cbs_nl", "37230ned.parquet")
+    os.makedirs(os.path.dirname(p))
+    with open(p, "wb") as f:
+        f.write(b"an older one")
+    assert env.run("--apply") == 1 and env.read(CBS) == MINE and env.old(CBS) == b"an older one"
+
+
+def test_R2s_copy_in_place_with_no_old_file_aside_is_not_done(env):
+    env.list(CBS)
+    with open(env.p(CBS), "wb") as f:
+        f.write(CLOUD)
+    assert env.run("--apply") == 1 and "not at the waiting place" in env.why(CBS)
+
+
+def test_an_ahead_file_of_a_cloud_store_goes_the_same_way(env, monkeypatch):
+    k = "clean_full/ilostat/EAR_A.parquet"
+    env.pair(k)
+    env.list(k)
+    assert env.run("--apply", waiting=str(env.t / "econ" / "data" / "_waiting")) == 2               # evidence
+    for line in ("python tools/mirror_sync.py ilostat --apply", "python -m updater.orchestrate"):
+        with monkeypatch.context() as m:
+            m.setattr(T, "command_lines", lambda: [(7, line)])
+            assert env.run("--apply") == 2 and env.read(k) == MINE
+    assert env.run("--apply") == 0
+    env.is_whole(k)
+
+
+def test_the_two_stores_where_R2_is_wrong_cannot_be_on_the_list(env):
+    for k in ("clean_full/edgar_13f/OTHERMANAGER2/period=2013q3/OTHERMANAGER2.parquet",
+              "clean_full/unctad_ciocgeaia/unctad_ciocgeaia.parquet"):
+        env.pair(k)
+        env.list(k)
+        assert env.run() == 2
+
+
+@pytest.mark.parametrize("line", ["python E:\\econ\\jobs\\ingest_gus_dbw.py --loop", "python -m jobs.gus_dbw_refresh", None])
+def test_refused_while_the_program_of_the_store_runs(env, monkeypatch, line):
+    env.list(AREA)
+    monkeypatch.setattr(T, "command_lines", lambda: [(1, "python x.py"), (2, line)])
+    assert env.run("--apply") == 2 and env.asked == [] and env.read(AREA) == MINE
+    assert env.run() == 0                                                        # the dry run reads only
+    if line:
+        env.list(CBS)
+        assert env.run("--apply") == 0                                           # another store's program
+
+
+@pytest.mark.parametrize("name", T.LOCKS)
+def test_refused_beside_a_writer_lock(env, name):
+    env.list(CBS)
+    open(os.path.join(env.t, "econ", "logs", name), "w").close()
+    assert env.run("--apply") == 2 and env.read(CBS) == MINE
+
+
+def test_the_running_programs_are_really_seen():
+    import subprocess
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "jobs.ingest_cbs_nl"])
+    try:
+        assert any(pid == p.pid and "jobs.ingest_cbs_nl" in (line or "") for pid, line in T.command_lines())
+    finally:
+        p.kill()
+        p.wait()
+
+
+# ---- the list ----------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kw", [
+    {"store": "clean_full/eurostat"}, {"store": "cbs_nl"}, {"store": "other/cbs_nl"}, {"name": "../x"}, {"name": "a//b"},
+    {"name": "C:x"}, {"reason": ""}, {"signed_by": ""}, {"signed_utc": "2026-12-01T00:00:00"},
+    {"signed_utc": "2999-01-01T00:00:00Z"}, {"local_md5": "x"}, {"r2_etag": ""}, {"local_size": "1.5"}])
+def test_a_list_with_one_wrong_row_is_refused_whole(env, kw):
+    env.list(AREA, env.row(CBS, **kw))
+    assert env.run("--apply") == 2 and env.read(AREA) == MINE and env.asked == []
+
+
+def test_the_list_is_the_signed_one(env):
+    env.list(CBS)
+    with open(env.lst, "a") as f:
+        f.write("\t".join(str(v) for v in env.row(AREA).values()) + "\n")
+    assert env.run("--apply") == 2 and env.read(AREA) == env.read(CBS) == MINE
+    env.list(CBS, env.row(CBS, name="37230NED"))
+    assert env.run() == 2
+    env.list()
+    assert env.run() == 2
+    env.sha = ""
+    assert env.run() == 2
+
+
+@pytest.mark.parametrize("place", ["econ/data/clean_full", "econ/data/clean_full/gus_dbw/w", "econ/data", "econ/data/_replaced"])
+def test_the_waiting_place(env, place):
+    env.list(AREA)
+    assert env.run(waiting=str(env.t / place)) == 2                              # gus_dbw: also not below data/
+    env.list(CBS)
+    ok = place == "econ/data/_replaced"
+    assert env.run("--apply", waiting=str(env.t / place)) == (0 if ok else 2)
+    if ok:
+        env.waiting = str(env.t / place)
+        env.is_whole(CBS)
+
+
+# ---- gus_dbw -------------------------------------------------------------------------------------------------------------
+
+def test_a_part_file_and_a_refused_version_of_R2_are_not_taken(env):
+    part = "clean_full/gus_dbw/parts/a.parquet"
+    env.pair(part)
+    env.list(part)
+    assert env.run() == 2
+    bad = "clean_full/gus_dbw/area_900.parquet"
+    env.pair(bad)
+    env.refuse(("area_900", hashlib.md5(CLOUD).hexdigest()))
+    env.list(bad)
+    assert env.run("--apply") == 1 and env.read(bad) == MINE and "a signed list refuses" in env.why(bad)
+    env.refuse(("area_900", "0" * 32), ("area_901", hashlib.md5(CLOUD).hexdigest()))         # another version, another file
+    assert env.run("--apply") == 0
+
+
+def test_gus_dbw_needs_the_signed_and_pinned_list_of_refused_versions(env, capsys):
+    env.list(AREA)
+    env.refuse(("area_900", "0" * 32), signed_by="")
+    assert env.run("--apply") == 2 and "not signed" in capsys.readouterr().out
+    env.refuse()
+    assert env.run("--apply") == 2 and "is empty" in capsys.readouterr().out
+    env.refuse(("area_900", "0" * 32))
+    env.bad_sha = "0" * 64
+    assert env.run("--apply") == 2 and "not the pinned file" in capsys.readouterr().out
+    env.bad_sha = ""
+    assert env.run("--apply") == 2 and "needs --refused-versions" in capsys.readouterr().out
+    assert env.read(AREA) == MINE
+    env.list(CBS)                                                                # another store does not need it
+    assert env.run("--apply") == 0
+
+
+@pytest.mark.parametrize("line,ok", [
+    ({"area": 3, "utc": "NOW"}, False), ({"area": "3", "utc": "OLD"}, True), ({"area": 4, "utc": "NOW"}, True),
+    ({"area": 3}, False), ("{", False)])
+def test_an_area_with_a_young_clearance_line_is_refused(env, line, ok):
+    now = dt.datetime.now(dt.timezone.utc)
+    s = (line if isinstance(line, str) else json.dumps(line)).replace("NOW", now.isoformat()).replace(
+        "OLD", (now - dt.timedelta(days=15)).isoformat())
+    with open(env.p("clean_full/gus_dbw/_guard_clearances.jsonl"), "w") as f:
+        f.write(s + "\n")
+    env.list(AREA)
+    assert env.run("--apply") == (0 if ok else 1) and env.read(AREA) == (CLOUD if ok else MINE)
+    assert ("3" in env.state()) is not ok
+
+
+def test_a_state_file_that_cannot_be_read_stops_the_area(env):
+    with open(env.p("clean_full/gus_dbw/_refresh_state.json"), "w") as f:
+        f.write("{")
+    env.list(AREA)
+    assert env.run("--apply") == 1 and env.read(AREA) == MINE
+
+
+def test_the_program_reads_the_state_that_is_left(env):
+    from jobs import gus_dbw_refresh as R
+    env.list(AREA)
+    d = os.path.dirname(env.p(AREA))
+    assert env.run("--apply") == 0
+    now = dt.datetime(2026, 12, 13)
+    assert R.area_due(3, R.load_state(d), now) and not R.area_due(7, R.load_state(d), now)
+
+
+def test_an_area_that_owes_a_publish_is_named(env, capsys):
+    with open(env.p("clean_full/gus_dbw/_publish_owed.jsonl"), "w") as f:
+        f.write(json.dumps({"area": "3", "md5": "m"}) + "\n" + json.dumps({"area": "9", "md5": "m"}) + "\n")
+    env.list(AREA)
+    assert env.run("--apply") == 0 and "in the store now: 3\n" in capsys.readouterr().out
+
+
+def test_the_named_program_must_be_in_the_checkout(env, monkeypatch, tmp_path):
+    monkeypatch.undo()
+    for bad in (None, "", "HEAD", "--all", "0" * 40):
+        with pytest.raises(K.Refused):
+            T.program_fixed(os.path.join(ROOT, "data"), bad)
+    import subprocess
+    head = subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    T.program_fixed(os.path.join(ROOT, "data"), head)
+
+
+# ---- the run ---------------------------------------------------------------------------------------------------------------
+
+def test_refused_after_the_flag(env, monkeypatch, tmp_path):
+    env.list(CBS)
+    flag = tmp_path / "CUTOVER"
+    flag.write_text("")
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(flag))
+    with pytest.raises(cutover.CutoverRefused):
+        env.run()
+
+
+def test_two_runs_at_the_same_time_and_no_room(env, monkeypatch):
+    env.list(CBS)
+    f = T.one_at_a_time(K.out_dir(env.out))
+    assert env.run() == 2
+    f.close()
+    assert env.run() == 0
+    monkeypatch.setattr(T, "SPARE", 2**60)
+    assert env.run("--apply") == 2 and env.read(CBS) == MINE
