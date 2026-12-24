@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from . import r2_util  # noqa: E402
 
 from . import catalog_path  # noqa: E402 - the one catalogue resolver
+from . import csv_proof  # noqa: E402
 
 ROOT = r2_util.ROOT
 CATALOG = catalog_path.under(ROOT)
@@ -807,16 +808,8 @@ def _mirror_behind_store(sources, sample: int = 0):
     return out
 
 
-def _apply_only(rows, path):
-    """Restrict the work list to the ids named in ``path`` (one per line, # comments).
-
-    Two failure shapes this must not have, both of which would report a tidy success:
-
-      * a requested id that is NOT in the catalogue is NAMED, not silently dropped — the run
-        would otherwise derive a smaller set than the operator believes they selected;
-      * a selection of zero EXITS NONZERO rather than completing instantly with nothing done,
-        which is what a mistyped path or a stale id list looks like.
-    """
+def _only_ids(path) -> set:
+    """The ids of an --only file: one per line, lines that start with # are comments."""
     want = set()
     with open(path, encoding="utf-8") as fh:
         for ln in fh:
@@ -830,6 +823,20 @@ def _apply_only(rows, path):
             ln = ln.strip()
             if ln:
                 want.add(ln)
+    return want
+
+
+def _apply_only(rows, path):
+    """Restrict the work list to the ids named in ``path`` (one per line, # comments).
+
+    Two failure shapes this must not have, both of which would report a tidy success:
+
+      * a requested id that is NOT in the catalogue is NAMED, not silently dropped — the run
+        would otherwise derive a smaller set than the operator believes they selected;
+      * a selection of zero EXITS NONZERO rather than completing instantly with nothing done,
+        which is what a mistyped path or a stale id list looks like.
+    """
+    want = _only_ids(path)
     before = len(rows)
     kept = [r for r in rows if r[0] in want]
     missing = want - {r[0] for r in kept}
@@ -853,6 +860,8 @@ def _apply_only(rows, path):
 _MULTIPART_PARTS = (8 * 1024 * 1024, 64 * 1024 * 1024)
 
 ONLY_PIN_FLAG = "--pinned-data-root-proven"
+
+ONLY_ALL = "all"          # --only all: every catalogued id of the named sources, each file compared like a list's
 
 SAFE_ONLY_PROCEDURE = (
     "copy each id's parquet from R2 into a NEW empty folder (clean_full/<src>/<file> -> <folder>/<src>/<file>; "
@@ -1032,6 +1041,7 @@ class _OnlyProof:
         self.bucket, self.s3 = bucket, s3
         self.files_by_id = files_by_id                               # sid -> [path]
         self.recs = recs                                   # path -> (key, size, mtime_ns, etag, md5)
+        self.vouched = False                               # True: not every CSV is shown to come from a compared file
         self.rehashed: set = set()                         # files whose bytes were re-hashed at a re-check
 
     def recheck(self, sid: str) -> None:
@@ -1215,6 +1225,7 @@ def _only_r2_gate(a, rows, store) -> tuple:
     if pinned is not None and not differs:
         print(f"\n{ONLY_PIN_FLAG}: publishing the uncompared file(s) from the pinned ECONDL_DATA, as you "
               f"vouched.", flush=True)
+        proof.vouched = True
         return kept, proof
     print(f"\nDeriving now could publish a vintage R2 does not hold (R383/R548). {SAFE_ONLY_PROCEDURE}."
           + ("" if differs else f" If R2 cannot be asked from here and you proved the pinned copy by other "
@@ -1276,6 +1287,7 @@ def main() -> None:
                     help="derive even if the local parquet mirror is BEHIND R2. Only for a "
                          "deliberate rebuild from an older vintage — see the guard below. Skips the "
                          "whole-source SAMPLE only; it does not skip the exact --only check.")
+    csv_proof.add_missing_ok(ap)
     ap.add_argument(ONLY_PIN_FLAG, dest="pinned_data_root_proven", action="store_true",
                     help="with --only: you have pinned ECONDL_DATA to a folder whose files you proved equal "
                          "to R2's objects by other means, and accept publishing a file the exact check COULD "
@@ -1284,7 +1296,8 @@ def main() -> None:
                          "checkout's data/clean_full mirror, and holds every selected file.")
     ap.add_argument("--only", metavar="PATH",
                     help="file of catalog series ids, one per line (lines starting with # are comments); derive "
-                         "ONLY these. For a targeted REBUILD, where --skip-existing would skip "
+                         "ONLY these. The word 'all' in place of a file: every catalogued id of --source - the run "
+                         "that proves a full re-derive debt paid. For a targeted REBUILD, where --skip-existing would skip "
                          "every key and --skip-newer-than would walk the whole source to reach a "
                          "handful. Written 2026-09-01 for the 68 eurostat flows whose served CSV "
                          "was built from a local mirror that had fallen behind R2, so the CSV "
@@ -1317,6 +1330,9 @@ def main() -> None:
         from updater import writer_lock                            # noqa: PLC0415
         if set(a.source) & set(writer_lock.LOCAL_CRAWLS):
             writer_lock.hold_local_crawl(a.source, "core.derive_csv")
+    if not getattr(a, "dry_run", False) and (not a.source or "eia" in a.source):
+        from updater import writer_lock                            # noqa: PLC0415 - the fetcher replaces the files
+        writer_lock.hold("eia_writer", "core.derive_csv with eia in scope")
 
     # PREFLIGHT (ledger R383). This tool WRITES to R2 but READS through the econdl resolver,
     # which reads data/clean_full/ — the LOCAL mirror. Under AQUEDUCT_BACKEND=r2 that is a
@@ -1334,6 +1350,8 @@ def main() -> None:
     # selected ids resolve to is compared byte-for-byte with R2's object of the same key. This sample
     # reads data/clean_full whatever ECONDL_DATA says and picks its files by a fixed seed, so it could
     # neither clear nor condemn the handful of files an --only run publishes (AR-327).
+    if not a.dry_run:
+        started = csv_proof.begin()                          # BEFORE the check: a pass can publish and book after it
     if a.only and not a.dry_run:
         print("[preflight] --only: the whole-source sample is not run; every selected id's file is "
               "compared with R2's object before anything is written", flush=True)
@@ -1350,9 +1368,15 @@ def main() -> None:
 
     rows = _catalog_ids(a.limit, a.source)
     print(f"{len(rows):,} catalog series to derive")
+    src_of = dict(rows)                                      # every catalogued id in scope, before any cut
+    owed = set(src_of)                                       # what this run must write, or it is not complete
 
-    if a.only:
+    if a.only == ONLY_ALL:
+        if not a.source or a.limit:
+            raise SystemExit(f"REFUSING: --only {ONLY_ALL} means every catalogued id of each --source, without --limit")
+    elif a.only:
         rows = _apply_only(rows, a.only)
+        owed = _only_ids(a.only)
 
     if a.dry_run:
         ok = miss = 0
@@ -1421,11 +1445,18 @@ def main() -> None:
         # _put_with_backoff stores series CSVs only (series/<id>.csv, gzip through the shared helper); any other
         # prefix made every series read "unresolvable" (R1211) - refused here, before any work
         ap.error(f"--prefix must be {DEFAULT_PREFIX!r} for a real run (the CSV store's served key space)")
+    if not a.only or a.only == ONLY_ALL:
+        # Whole sources. A list of ids is not refused for a file that perhaps none of them reads: the gate below
+        # compares each file that they do read. The daily pass does not come here (updater/derive.py has its own path).
+        from econdl import _resolve                                    # noqa: PLC0415
+        csv_proof.refuse_missing({src for _sid, src in rows}, a.bucket,
+                                 os.path.abspath(_resolve.default_data_root()), a.missing_here_ok)
     # PLAN STEP 1: the CSV store - R2 before T0, the self-hosted blob store after it (never LocalBlob,
     # R1200). Its R2 client's pool is sized to the workers: botocore's default of 10 caps any worker count
     # at ~10 concurrent PUTs (tools/_derive_bea_bulk.py measured it).
     from updater import blob as _blob                                  # noqa: PLC0415
     store = _blob.csv_store(a.bucket, pool=(a.workers + 4) if a.workers > 8 else None)
+    written, left_alone = set(), set()
 
     if a.shard:
         try:
@@ -1439,12 +1470,19 @@ def main() -> None:
         # order the catalogue returned. Hash the id, not the index.
         import zlib                                                  # noqa: PLC0415
         rows = [r for r in rows if zlib.crc32(r[0].encode()) % _n == _i]
+        owed = {s for s in owed if zlib.crc32(s.encode()) % _n == _i}
         print(f"shard {_i}/{_n}: {len(rows):,} of {before:,} series", flush=True)
 
+    proof = None
     if a.only:
         rows, proof = _only_r2_gate(a, rows, store)
         if proof is not None:
             _BEFORE_PUT = proof.recheck
+            whole = set(src_of.values()) - {src for sid, src in src_of.items() if sid not in owed}
+            if whole and not proof.vouched:                  # only a whole source can make a proof
+                from econdl import _resolve                                  # noqa: PLC0415
+                proof.vouched = csv_proof.say_unseen(csv_proof.unseen(
+                    proof.recs, a.bucket, os.path.abspath(_resolve.default_data_root()), whole))
 
     if a.smallest_first:
         by_src: dict = {}
@@ -1464,6 +1502,9 @@ def main() -> None:
         # SINCE the campaign started is done; anything older still carries pre-restatement data.
         # Same single listing pass as --skip-existing, one extra comparison.
         cutoff = dt.datetime.fromisoformat(a.skip_newer_than.replace("Z", "+00:00"))
+        started = csv_proof.began_at(cutoff, started)
+        if proof is not None and csv_proof.replaced_since(((p, r[2]) for p, r in proof.recs.items()), cutoff):
+            proof.vouched = True
         listing_prefix = f"{a.prefix}/"
         if a.source and len(a.source) == 1:
             listing_prefix = f"{a.prefix}/{urllib.parse.quote(a.source[0] + ':', safe='')}"
@@ -1499,9 +1540,12 @@ def main() -> None:
         key = f"{a.prefix}/{urllib.parse.quote(sid, safe='')}.csv"
         if key in existing:
             skip += 1
+            (written if a.skip_newer_than else left_alone).add(sid)
             continue
         todo.append((sid, src, key))
     print(f"to derive: {len(todo):,}  (already present: {skip:,})", flush=True)
+    for src in sorted({src for _sid, src, _key in todo}):
+        csv_proof.forget(src)
 
     up, miss, put_failed = 0, 0, 0
     if a.workers > 1:
@@ -1530,6 +1574,7 @@ def main() -> None:
                     with lock:
                         if kind == "put":
                             up += 1
+                            written.add(sid)
                         elif kind == "put_failed":
                             put_failed += 1
                             print(f"  PUT FAILED {sid}: {err}", flush=True)
@@ -1558,6 +1603,7 @@ def main() -> None:
                 print(f"  unresolvable {sid}: {str(e)[:80]}")
                 continue
             up += 1
+            written.add(sid)
             if up % 500 == 0:
                 print(f"  derived+put {up:,} (skip {skip:,}, miss {miss:,})...", flush=True)
 
@@ -1571,9 +1617,22 @@ def main() -> None:
     if ident:
         print(f"      {ident:,} upload(s) avoided - R2 already held those exact bytes "
               "(class-A operations that were not made)")
+    # THE COUNT, for each source: an id that did not resolve was dropped or printed, and the run ended with exit 0.
+    by_src = {}
+    for sid in owed:
+        by_src.setdefault(src_of.get(sid) or sid.split(":", 1)[0], set()).add(sid)
+    all_of = {}
+    for sid, src in src_of.items():
+        all_of.setdefault(src, set()).add(sid)
+    # A proof needs EVERY file compared, and only the --only check does that: a run without --only looks at a sample.
+    part = bool(a.limit or a.shard or not a.only or (proof is not None and proof.vouched))
+    short = [src for src, ids in sorted(by_src.items()) if csv_proof.finish(
+        src, "core.derive_csv", started, ids, written, left_alone, whole=not part and ids >= all_of.get(src, {None}))]
     if put_failed:
         # an upload failure fails the run: the store did not take what was derived (R1211)
         raise SystemExit(f"{put_failed:,} derived CSV(s) could not be written to the store - re-run them")
+    if short:
+        raise SystemExit(f"NOT COMPLETE: some CSVs of {', '.join(short)} were not written")
 
 
 if __name__ == "__main__":

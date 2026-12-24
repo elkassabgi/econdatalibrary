@@ -51,6 +51,7 @@ ARGS = {
     "tools/apply_series_names.py": {"write": ["--apply"], "dry": ["--measure"]},
     "tools/refresh_flowgrain_dates.py": {"write": ["--source", "zz", "--apply"], "dry": ["--source", "zz", "--dry-run"]},
     "core/coverage_dates.py": {"write": ["--apply"], "dry": ["--dry-run"]},
+    "tools/repair_catalogue_dates.py": {"write": ["--plan", "p", "--apply"], "dry": ["--plan", "p"]},
     "tools/selfhost/reconcile_catalogue.py": {"write": ["apply", "--out", "o", "--plan", "p", "--plan-sha", "s",
                                                         "--fts-measure", "m"],
                                               "dry": ["classify", "--out", "o", "--snapshot-dir", "d"]},
@@ -161,6 +162,7 @@ EXPECTED_WRITERS = {
     "tools/selfhost/r888_licence_sweep.py",                                        # joined 2026-11-28 (B32)
     "tools/selfhost/r888_licence_rename.py",                                       # joined 2026-11-28 (B35)
     "core/coverage_dates.py",                                                      # joined 2026-12-23 (F7)
+    "tools/repair_catalogue_dates.py",                                             # joined 2026-12-23 (F7)
 }
 
 # Writers whose entry must NOT hold the lock for the whole run, each with the premise that makes it safe pinned

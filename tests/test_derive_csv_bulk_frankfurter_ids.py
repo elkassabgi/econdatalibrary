@@ -9,7 +9,9 @@ End to end in process: the real tool, the real resolver for --verify, a small st
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import os
+import sqlite3
 import sys
 
 import pyarrow as pa
@@ -22,6 +24,24 @@ sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 
 from tools import derive_csv_bulk as dcb  # noqa: E402
 from updater import blob  # noqa: E402
+
+
+class R2:
+    """The store files as R2 holds them: the same bytes as the local ones (core/csv_proof.py compares every file)."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def get_paginator(self, _name):
+        return self
+
+    def paginate(self, Bucket, Prefix):                              # noqa: N803 - boto3's names
+        keys = [str(p.relative_to(self.data)).replace(os.sep, "/") for p in self.data.rglob("*.parquet")]
+        return [{"Contents": [{"Key": k} for k in keys if k.startswith(Prefix)]}]
+
+    def head_object(self, Bucket, Key):                              # noqa: N803 - boto3's names
+        body = (self.data / Key).read_bytes()
+        return {"ContentLength": len(body), "ETag": f'"{hashlib.md5(body).hexdigest()}"'}
 
 
 class Store:
@@ -48,6 +68,13 @@ def campaign(tmp_path, monkeypatch):
         "value": pa.array([0.85, 1.1, 1.2], pa.float64()),
     }), str(clean / "frankfurter" / "frankfurter_fx_eur.parquet"))
     monkeypatch.setattr(dcb, "ROOT", str(root))
+    con = sqlite3.connect(str(root / "data" / "catalog.db"))
+    con.execute("create table series (series_id text primary key, source_id text)")
+    con.executemany("insert into series values (?, 'frankfurter')", [("frankfurter:EUR:GBP",), ("frankfurter:EUR:USD",)])
+    con.commit()
+    con.close()
+    from core import r2_util
+    monkeypatch.setattr(r2_util, "client", lambda *a, **k: R2(root / "data"))
     import core.derive_csv as cdc
     from econdl import _resolve
     monkeypatch.setattr(cdc, "_mirror_behind_store", lambda sources, sample=0: [])

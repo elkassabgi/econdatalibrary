@@ -95,8 +95,9 @@ def bulk(tmp_path, monkeypatch):
     monkeypatch.setattr(dcb, "ROOT", str(root))
     import core.derive_csv as cdc
     monkeypatch.setattr(cdc, "_mirror_behind_store", lambda sources, sample=0: [])
+    monkeypatch.setattr(dcb.csv_proof, "refuse_missing", lambda *a, **k: [])
     reg = tmp_path / "registry.yaml"
-    reg.write_text("- source_id: noaa\n", encoding="utf-8")
+    reg.write_text("- source_id: noaa\n  run_location: local\n", encoding="utf-8")
     from updater import config as ucfg
     monkeypatch.setattr(ucfg, "REGISTRY", str(reg))
     state_dir = tmp_path / "state"

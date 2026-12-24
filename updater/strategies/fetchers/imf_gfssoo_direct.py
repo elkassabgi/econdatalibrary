@@ -22,8 +22,10 @@ FLOW, AGENCY, SOURCE = "GFS_SOO", "IMF.STA", "imf_gfssoo_direct"
 
 
 def current_vintage(unit):
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def update(unit, us):
+    # NOT measured=True: since 2026-10-28 the store holds two key forms and the catalogue ids resolve to the old one
+    # (ledger R1725). Its queue rows are a true sign that the served CSVs are old. Repair the keys first.
     return _base.run(FLOW, AGENCY, SOURCE)

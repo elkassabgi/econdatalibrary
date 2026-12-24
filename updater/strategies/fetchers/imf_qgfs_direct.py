@@ -15,7 +15,7 @@ FLOW, AGENCY, SOURCE = "QGFS", "IMF.STA", "imf_qgfs_direct"
 
 
 def current_vintage(unit):
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def update(unit, us):

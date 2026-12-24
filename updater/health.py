@@ -482,6 +482,43 @@ def csv_retry_backlog_of(entry, now) -> "dict | None":
             "text": f"CSV-RETRY BACKLOG: {n:,} ids, {oldest} - served CSVs may lag the store"}
 
 
+# ==================================================================================== CATALOGUED WITHOUT DATA
+_NO_DATA_HOLD = _re.compile(r"CATALOGUED WITHOUT DATA since (\S+) \[([^\]]*)\]")
+
+
+def no_data_hold_of(last_error, now) -> "dict | None":
+    """The public series without any stored row that a unit's last pass named (updater/strategies/fetchers/bls.py), or None.
+
+    Read whatever the status is: the pass keeps the status that its data earned, so that the other series of the source
+    keep a true date, and this line is the only sign that a user can find a series which has nothing to download."""
+    m = _NO_DATA_HOLD.search(last_error or "")
+    if not m:
+        return None
+    age = _age_days(m.group(1), now)
+    return {"since": m.group(1), "age_days": None if age is None else round(age, 1),
+            "text": f"CATALOGUED WITHOUT DATA since {m.group(1)[:10]} "
+                    f"({'age unknown' if age is None else f'{age:.0f} days'}): {m.group(2)[:400]} - take them out of the "
+                    f"catalogue, or close them with a reason (registry.yaml, csv_debt_closed)"}
+
+
+# ============================================================================================== KEY FORM HOLD
+_KEY_FORM_HOLD = _re.compile(r"KEY FORM HOLD since (\S+) \(([^)]*)\): (.*)", _re.S)
+
+
+def key_form_hold_of(last_error, now) -> "dict | None":
+    """The key-form hold that a unit's last pass reported (updater/strategies/fetchers/_key_hold.KeyHold.note), or None.
+
+    Such a source gets no data, or data whose meaning changed, until a person decides. It is read from the error text
+    because that text is the only thing about it that the state store carries to this process."""
+    m = _KEY_FORM_HOLD.search(last_error or "")
+    if not m:
+        return None
+    age = _age_days(m.group(1), now)
+    days = "age unknown" if age is None else f"{age:.0f} days"
+    return {"since": m.group(1), "age_days": None if age is None else round(age, 1),
+            "text": f"KEY FORM HOLD since {m.group(1)[:10]} ({days}): {m.group(3)[:300]} [{m.group(2)}]"}
+
+
 # =============================================================================================== STUCK-RUN ALARM
 # THE SAME FAILURE RUN AFTER RUN (2026-11-18). Nothing above reads the run HISTORY: _stuck_transient reads
 # unit_state, which is the LAST run only, is blind to `partial` by design, to sub-units, and to `killed_external`,
@@ -1646,7 +1683,7 @@ def assess(store=None) -> dict:
                            f"--only-catalogued --bucket econ-data` (never --allow-stale-mirror; it prints "
                            f"'NOT clearing' there, which is expected); (4) read the served CSVs back; "
                            f"(5) then, from the checkout with ECONDL_ROOT unset, `tools/derive_csv_bulk.py "
-                           f"--source {sid} --clear-owed-only`")
+                           f"--source {sid} --clear-owed-only --proof <f>/logs/csv_complete_{sid}.json`")
             elif e.get("csv_ids") == "shard_qualified":
                 # fhfa (registry `csv_ids: shard_qualified`): served WIDE, so tools/derive_csv_bulk.py skips every
                 # file and exits 2 - naming it would be a payer that cannot pay (R1844). AHEAD of the csv_misses
@@ -1676,6 +1713,11 @@ def assess(store=None) -> dict:
                            f"R2's parquets, then `tools/derive_csv_bulk.py --source {sid} --clear-owed-only "
                            f"--after-desktop-derive`; a bulk campaign cannot pay it and is refused. "
                            f"Note: {_n[:240]}; keys: {_note.split(' keys=', 1)[1][:300] if ' keys=' in _note else '?'}")
+            elif sid == "eia":
+                # Table ids over series_id files: the bulk tool writes none of them, and derive_eia_tables without
+                # --rewrite skips every CSV that exists.
+                _remedy = (f"sync the eia parquets from R2, then run `tools/derive_eia_tables.py --bucket econ-data "
+                           f"--rewrite`: it writes every CSV again and clears this row only when all were written")
             elif sid == "noaa":
                 # NCEI renamed the Canadian stations CA0 -> CAN: the bulk tool writes a renamed store
                 # key under its CATALOGUED CA0 id, never as an uncatalogued CAN object, and refuses
@@ -1686,6 +1728,11 @@ def assess(store=None) -> dict:
             else:
                 _remedy = (f"run tools/derive_csv_bulk.py --source {sid}; its zero-error "
                            f"campaign stamp clears this row")
+            if "--clear-owed-only" in _remedy:
+                _remedy += (f". The clear asks for the proof file of a run that wrote EVERY catalogued CSV of {sid} and "
+                            f"began after this row was booked. A list of some ids makes none; a whole campaign of that "
+                            f"tool, or `python -m core.derive_csv --bucket econ-data --source {sid} --only all`, does (an "
+                            f"object that the store already holds is compared, not sent)")
             attention = [
                 f"full re-derive OWED since {str(owe.get('noted_utc') or '?')[:10]} "
                 f"(store vintage {owe.get('vintage') or '?'}): served CSVs predate the "
@@ -1742,6 +1789,12 @@ def assess(store=None) -> dict:
             ] + list(attention)
             if health in ("OK", "ROTATING"):
                 health = "ATTENTION"
+        # CATALOGUED WITHOUT DATA: a person must decide. Said for every source, live or not, and for every status.
+        ndh = next((h for u in units if (h := no_data_hold_of(u.get("last_error"), now))), None)
+        if ndh:
+            attention = [ndh["text"]] + list(attention)
+            if health in ("OK", "ROTATING"):
+                health = "ATTENTION"
         if giant_skip_held(e):
             # HELD, never green (see giant_skip_held): the reason PREPENDED like the owed notes because it
             # changes the verdict; a worse verdict (RED-*) stands.
@@ -1751,6 +1804,14 @@ def assess(store=None) -> dict:
                 f"so its store does not refresh (last success {_age}); no current route can finish a turn "
                 f"(-Only is clamped and hard-stopped like the nightly pass). Exit: "
                 f"{e.get('desktop_lane_exit') or 'NOT DECLARED'}"] + list(attention)
+            if health in ("OK", "ROTATING"):
+                health = "ATTENTION"
+        # KEY FORM HOLD: a person must decide. Said for every source, live or not (the gate skips one that is not live, and
+        # its status alone reads "partial" without a reason).
+        kfh = next((h for u in units if u.get("status") in ATTENTION_STATUSES
+                    and (h := key_form_hold_of(u.get("last_error"), now))), None)
+        if kfh:
+            attention = [kfh["text"]] + list(attention)
             if health in ("OK", "ROTATING"):
                 health = "ATTENTION"
         # CSV-RETRY BACKLOG (see CSV_RETRY_BACKLOG_DAYS): LAST of the holds, so `backlog_hold` is True only when this
@@ -1817,6 +1878,8 @@ def assess(store=None) -> dict:
             "n_discontinued": len(discontinued),
             "discontinued_series": discontinued[:10],
             "attention": attention[:10],
+            "no_data_hold": ndh,                 # {"since", "age_days", "text"} or None
+            "key_form_hold": kfh,                # {"since", "age_days", "text"} or None
             # {"ids", "oldest_days" (None = a row has no stamp), "unstamped"} past CSV_RETRY_BACKLOG_DAYS, else None
             "csv_retry_backlog": ({k: backlog[k] for k in ("ids", "oldest_days", "unstamped")}
                                   if backlog else None),
@@ -2096,11 +2159,21 @@ def main():
         for line in silent:
             print(f"\n{line}")
         fails = gate_failures(report)
+        ndh = [r for r in report["sources"] if r.get("no_data_hold")]
+        if ndh:
+            print(f"\nCATALOGUED WITHOUT DATA ({len(ndh)} source(s), live or not: ATTENTION until a person decides):")
+            for r in ndh:
+                print(f"  {r['source']:<36} {r['no_data_hold']['text']}")
         held = [r for r in report["sources"] if r.get("csv_retry_backlog_hold")]
         if held:
             print(f"\nCSV-RETRY BACKLOG ({len(held)} source(s) held at ATTENTION by it alone; shown, NOT gated yet):")
             for r in held:
                 print(f"  {r['source']:<36} {(r.get('attention') or ['?'])[0]}")
+        kfh = [r for r in report["sources"] if r.get("key_form_hold")]
+        if kfh:
+            print(f"\nKEY FORM HOLD ({len(kfh)} source(s), live or not: ATTENTION until a person decides):")
+            for r in kfh:
+                print(f"  {r['source']:<36} {r['key_form_hold']['text']}")
         if fails:
             print(f"\nHEALTH GATE FAILED: {len(fails)} live-tier source(s) "
                   f"unhealthy (§5.3 — red run, GH notification):")

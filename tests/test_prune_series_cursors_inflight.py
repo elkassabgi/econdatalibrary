@@ -11,7 +11,10 @@ import prune_series_cursors as psc  # noqa: E402
 
 
 def _fake_gh(monkeypatch, tmp_path, by_workflow, rc=0):
+    from core import catalog_path
     monkeypatch.setattr(psc, "ROOT", str(tmp_path))               # no logs/local_heavy.lock here
+    monkeypatch.setattr(psc.config, "ROOT", str(tmp_path))
+    monkeypatch.setattr(catalog_path, "LIVE_STORE_ROOT", str(tmp_path / "live"))
     seen = []
 
     def run(cmd, **kw):
@@ -72,3 +75,15 @@ def test_the_workstation_lock_blocks(monkeypatch, tmp_path):
     (tmp_path / "logs").mkdir()
     (tmp_path / "logs" / "local_heavy.lock").write_text("1,2")
     assert any("workstation lock held" in w for w in psc.runs_in_flight())
+
+
+def test_the_lock_of_the_live_checkout_blocks_a_tool_that_runs_from_a_clone(monkeypatch, tmp_path):
+    """Review of PR 395, finding C: a clone looked at its own empty logs/ while the live pass held the lock."""
+    _fake_gh(monkeypatch, tmp_path, {})
+    (tmp_path / "live" / "logs").mkdir(parents=True)
+    (tmp_path / "live" / "logs" / "local_heavy.lock").write_text("1,2")
+    assert len(psc.runs_in_flight()) == 1
+    monkeypatch.setattr(psc.config, "ROOT", str(tmp_path / "other"))
+    (tmp_path / "other" / "logs").mkdir(parents=True)
+    (tmp_path / "other" / "logs" / "local_heavy.lock").write_text("1,2")
+    assert len(psc.runs_in_flight()) == 2, "and the lock beside ECONDL_ROOT"

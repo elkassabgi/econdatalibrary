@@ -14,7 +14,7 @@ FLOW, AGENCY, SOURCE = "MCDREO", "IMF.MCD", "imf_mcdreo_direct"
 
 
 def current_vintage(unit):
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def update(unit, us):

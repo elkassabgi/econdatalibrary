@@ -594,6 +594,17 @@ def csv_ended_section(health_path, now, entries) -> list:
             f"Claims in the registry: {', '.join(sorted(ids))}", ""]
 
 
+def no_data_lines(rows, now, live=()) -> list:
+    """One line for each source with public series that have no stored row (updater/health.no_data_hold_of). Its unit can
+    be ok, and it can be not live: no other section of the mail would name it. `rows` are main()'s; [4] is last_error."""
+    from updater.health import no_data_hold_of                            # noqa: PLC0415
+    held = sorted((r[0], h["text"]) for r in rows if (h := no_data_hold_of(r[4], now)))
+    if not held:
+        return []
+    return [f"  CATALOGUED WITHOUT DATA (ATTENTION): {len(held)} source(s) that a person must look at"] + [
+        f"     {sid}{'' if sid in live else ' (not live)'}: {text}" for sid, text in held] + [""]
+
+
 def csv_retry_lines(groups, now, backlog_of, days) -> list:
     """Text lines for the CSV RETRY QUEUE section: the fleet total, each source's count and oldest age (oldest
     first), the health gate's BACKLOG mark (`backlog_of` is health.csv_retry_backlog_of and `days` its
@@ -650,6 +661,18 @@ def coverage_lines(state_path: str) -> list:
     total = sum(sum(v.values()) for v in by.values())
     return ([f"  catalogue dates: {owed:,} owed, {total:,} refused in {len(by)} source(s)"]
             + [f"     {sid:38} {refused_text(v)}" for sid, v in sorted(by.items())] + [""])
+
+
+def key_form_lines(rows, now, live=()) -> list:
+    """One line for each source on a key-form hold (updater/health.key_form_hold_of), also for a source that is not live:
+    for those the mail else prints only the name. `rows` are main()'s unit_state rows; [4] is last_error."""
+    from updater.health import ATTENTION_STATUSES, key_form_hold_of       # noqa: PLC0415
+    held = [(r[0], h) for r in rows if r[1] in ATTENTION_STATUSES and (h := key_form_hold_of(r[4], now))]
+    if not held:
+        return ["  key form holds: none", ""]
+    held.sort(key=lambda x: (x[1]["since"], x[0]))
+    return [f"  KEY FORM HOLD (ATTENTION): {len(held)} source(s) that a person must look at"] + [
+        f"     {sid}{'' if sid in live else ' (not live)'}: {' '.join(h['text'].split())}" for sid, h in held] + [""]
 
 
 def read_guard_beat(timeout_s: float = GUARD_BEAT_READ_S):
@@ -1047,6 +1070,12 @@ def main() -> None:
             _stuck = ["Stuck: the same failure run after run - UNKNOWN",
                       f"  stuck alarm: could not be read ({type(_ste).__name__}) - repeat failures are unknown "
                       f"this morning"]
+    # CATALOGUED WITHOUT DATA: computed once, rendered in both bodies; empty when no unit says it.
+    try:
+        _nodata = no_data_lines(rows, dt.datetime.now(dt.timezone.utc),
+                                {e["source_id"] for e in (_entries or []) if e.get("live")})
+    except Exception as _nde:                                         # noqa: BLE001
+        _nodata = [f"  catalogued without data: could not be read ({type(_nde).__name__})", ""]
     # CSV RETRY QUEUE: computed once, rendered in both bodies. An unreadable queue is SAID, never an empty section.
     try:
         from updater.health import CSV_RETRY_BACKLOG_DAYS, csv_retry_backlog_of  # noqa: PLC0415
@@ -1059,6 +1088,11 @@ def main() -> None:
         _csvq = _csvq + coverage_lines(STATE)
     except Exception as _ce:                                          # noqa: BLE001
         _csvq = _csvq + [f"  catalogue dates: could not be read ({type(_ce).__name__})", ""]
+    try:
+        _csvq = key_form_lines(rows, dt.datetime.now(dt.timezone.utc),
+                               {e["source_id"] for e in (_entries or []) if e.get("live")}) + _csvq
+    except Exception as _ke:                                          # noqa: BLE001
+        _csvq = [f"  key form holds: could not be read ({type(_ke).__name__})", ""] + _csvq
 
     # PAUSED ON PURPOSE: computed once, rendered in both bodies. Their state rows are frozen at the last run, so an
     # old "ok" must not count as current and an old error asks for nothing. An unreadable rule is SAID.
@@ -1256,6 +1290,7 @@ def main() -> None:
         lines.append("")
     lines += _paused
     lines += _giant
+    lines += _nodata
     lines += _csvq
     if _ended:                                  # the text body
         lines += _ended
@@ -1356,10 +1391,12 @@ def main() -> None:
             for l in _giant if l.strip()))
     if _ended:                                  # the HTML body
         notes_html += _note("<br>".join(esc(l.strip()) for l in _ended if l.strip()))
+    if _nodata:                                 # the same lines as the text body
+        notes_html += _note("<br>".join(f"<b style='color:{amber};'>{esc(l.strip())}</b>" for l in _nodata if l.strip()))
     if _csvq:
         notes_html += _note("<b>csv retry queue</b><pre style='margin:4px 0 0;font-size:11.5px;white-space:pre-wrap;'>"
                             + "\n".join(
-                                f"<b style='color:{amber};'>{esc(l.rstrip())}</b>" if "BACKLOG (ATTENTION)" in l
+                                f"<b style='color:{amber};'>{esc(l.rstrip())}</b>" if "(ATTENTION)" in l
                                 else esc(l.rstrip()) for l in _csvq if l.strip()) + "</pre>")
     if _fbroute:                                # the same lines as the text body
         notes_html += _note("<br>".join(esc(l.strip()) for l in _fbroute if l.strip()))
