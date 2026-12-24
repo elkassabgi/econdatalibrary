@@ -105,6 +105,8 @@ DONE_PATH   = os.path.join(OUT_DIR, "_sliced_done.json")
 UNREC_PATH  = os.path.join(OUT_DIR, "_sliced_unrecoverable.json")
 ROWS_FILE   = "_sliced_rows.json"    # in OUT_DIR: {flow id: rows this crawler wrote}
 TMP_SUFFIX  = ".crawl.tmp"           # only this crawler writes names that end so; the updater's end otherwise
+GAPS_FILE   = "_sliced_gaps.json"    # in OUT_DIR: {flow id: the windows that gave no answer when its file was made}
+GAP_WAIT_D  = 7                      # such a flow is asked again after this many days x its tries (at most 28 days)
 TMP_OLD_S   = 3600                   # a temporary file untouched for this long is of a run that was cut
 
 # Decade windows for time slicing. SDMX startPeriod/endPeriod are inclusive and
@@ -156,6 +158,15 @@ _DEAD_HOSTS: set[str] = set()
 FLOW_BUDGET_S = 15 * 60
 _FLOW_DEADLINE: float | None = None
 _BUDGET_HIT = False
+# The windows of the current flow that nobody answered. pull_flow starts it empty.
+_GAPS: list = []
+
+
+def _gap(window: str, status: str) -> None:
+    """A window of time (or one code of it) gave no answer: what ISTAT has there is NOT in the store. An answer
+    "no records" is an answer, so it is no gap."""
+    if status != "norecords":
+        _GAPS.append(f"{window}: {status}")
 
 
 def _over_budget() -> bool:
@@ -400,7 +411,7 @@ def http_get(url: str, accept: str, timeout: int = TIMEOUT,
                 return HttpResult(r.content, 200, "ok", el)
             if r.status_code in (400, 404, 413):
                 # Genuine "no such slice / not found / too large" -> definitive.
-                return HttpResult(None, r.status_code, "http", el)
+                return HttpResult(r.content, r.status_code, "http", el)
             if r.status_code == 429:
                 # SHARED, not local: every participant waits (the fetcher too), and this loop's next attempt takes
                 # its token after the penalty, so there is no separate sleep here.
@@ -631,7 +642,9 @@ def fetch_slice(flow_id: str, key_path: str = "",
     """Try every host for one slice. Returns
     (keys, dates, values, status, host_label).
 
-    status: ok | empty | toobig | http500 | timeout | conn | http<code>
+    status: ok | empty | toobig | http500 | timeout | conn | norecords | http<code>
+    norecords: a 404 that says there is nothing in this window (the updater's fetcher reads it the same way);
+    a 404 "could not find" (no such flow) stays http404.
     A 500/timeout/conn/toobig is a signal to the caller to subdivide further;
     'empty' means the slice genuinely has no observations.
     """
@@ -663,7 +676,9 @@ def fetch_slice(flow_id: str, key_path: str = "",
         elif res.kind == "timeout" and worst not in ("http500",):
             worst, worst_host = "timeout", label
         elif res.kind == "http" and worst not in ("http500", "timeout"):
-            worst, worst_host = f"http{res.status}", label
+            body = (res.content or b"").lower()
+            none_there = res.status == 404 and b"norecords" in body.replace(b" ", b"")
+            worst, worst_host = "norecords" if none_there else f"http{res.status}", label
         elif worst == "conn":
             worst_host = label
     return [], [], [], worst, worst_host
@@ -695,6 +710,7 @@ def pull_flow(flow: dict, max_size: int = MAX_SIZE
     failure reason when method == 'none'.
     """
     fid = flow["id"]
+    _GAPS.clear()
 
     # 1) Plain full pull -------------------------------------------------------
     k, d, v, status, host = fetch_slice(fid, max_size=max_size)
@@ -732,6 +748,7 @@ def pull_flow(flow: dict, max_size: int = MAX_SIZE
             failed_decades.append((s, e))
         else:
             log(f"      decade {label}: {st} (skip)")
+            _gap(label, st)
         time.sleep(RATE)
 
     # Short-circuit: every decade failed with a HARD server error (never a size
@@ -752,6 +769,7 @@ def pull_flow(flow: dict, max_size: int = MAX_SIZE
         if s is None:
             # open-ended pre-1960 chunk that 500s -> can't year-slice unboundedly
             decade_hard_fail = "pre-1960 chunk unretrievable"
+            _gap(f"pre-{e}", "no answer")
             continue
         y0, y1 = int(s), int(e)
         decade_year_ok = False
@@ -775,16 +793,22 @@ def pull_flow(flow: dict, max_size: int = MAX_SIZE
                     decade_year_ok = True
                 else:
                     decade_hard_fail = f"year {ys} toobig, dimension slice failed"
+                    _gap(ys, "too big, and no part of it came")
             elif _retryable(st):
                 decade_year_fail += 1
                 decade_hard_fail = f"year {ys} {st}"
+                _gap(ys, st)
                 # If the first few years of this decade all hard-fail the same
                 # way and no DSD exists, the rest will too -- bail this decade.
                 if (decade_year_fail >= 3 and not decade_year_ok
                         and get_dimensions(flow) is None):
                     log(f"        decade {s}-{e}: first {decade_year_fail} years "
                         f"all {st}, DSD unavailable -> abandoning decade")
+                    if y < y1:
+                        _gap(f"{y + 1}-{y1}", "not asked")
                     break
+            else:
+                _gap(ys, st)
             time.sleep(RATE)
 
     if any_ok and store:
@@ -796,6 +820,7 @@ def pull_flow(flow: dict, max_size: int = MAX_SIZE
     # on every time window but succeed when split by territory/category).
     log(f"    {fid}: time slicing yielded nothing; trying dimension slice")
     store = {}
+    _GAPS.clear()                 # the split by dimension asks for all periods
     if _dimension_slice(flow, store, max_size=max_size) and store:
         return store, "dim", ""
 
@@ -855,6 +880,10 @@ def _dimension_slice(flow: dict, store: dict,
             if _dimension_slice_second(flow, store, dims, pos, code,
                                        start=start, end=end, max_size=max_size):
                 added = True
+            else:
+                _gap(f"{start or 'all periods'} {split_dim['id']}={code}", st)
+        else:
+            _gap(f"{start or 'all periods'} {split_dim['id']}={code}", st)
         time.sleep(RATE)
     return added
 
@@ -887,6 +916,8 @@ def _dimension_slice_second(flow: dict, store: dict, dims: list,
         if st == "ok":
             _accumulate(store, kk, dd, vv)
             added = True
+        elif st != "empty":
+            _gap(f"{start or 'all periods'} {fixed_code} {dim2['id']}={code2}", st)
         time.sleep(RATE)
     return added
 
@@ -990,12 +1021,49 @@ def _save_json(path: str, obj):
     os.replace(tmp, path)
 
 
-def is_incomplete(flow_id: str, done: set, rows: dict) -> bool:
+def is_incomplete(flow_id: str, done: set, rows: dict, gaps: dict) -> bool:
     """A flow is incomplete if it has no parquet and no done mark, or if its parquet is broken: a done mark does not
     count then, because an earlier start could give it to a broken file. (A flow with a done mark and no file is one that
-    ISTAT answered with no observations.)"""
+    ISTAT answered with no observations.) A whole file with gaps is asked again when its wait is over."""
     state = file_state(flow_id, rows)
-    return state == "broken" or (state == "missing" and flow_id not in done)
+    if state == "whole":
+        return flow_id in gaps and gap_due(gaps[flow_id])
+    return state == "broken" or flow_id not in done
+
+
+def gap_due(entry: dict) -> bool:
+    try:
+        wait = dt.timedelta(days=min(GAP_WAIT_D * int(entry["tries"]), 28))
+        return dt.datetime.fromisoformat(entry["last"]) + wait <= dt.datetime.fromtimestamp(time.time())
+    except (KeyError, TypeError, ValueError):
+        return True
+
+
+def note_gaps(flow_id: str, gaps: dict, windows: "list | None") -> None:
+    """Keep the gaps of a flow. windows None: this try gave no store at all, only the try is counted."""
+    old = gaps.get(flow_id) or {}
+    if windows is None and not old:
+        return
+    now = dt.datetime.fromtimestamp(time.time()).isoformat(timespec="seconds")
+    gaps[flow_id] = {"windows": old.get("windows", []) if windows is None else windows, "first": old.get("first", now),
+                     "last": now, "tries": int(old.get("tries", 0)) + 1}
+    _save_json(os.path.join(OUT_DIR, GAPS_FILE), gaps)
+
+
+def add_stored_rows(flow_id: str, store: dict, rows: dict) -> int:
+    """A pull with gaps must not take rows away: add those that only the older file has. Returns how many."""
+    if file_state(flow_id, rows) != "whole":
+        return 0
+    before = len(store)
+    try:
+        batches = pq.ParquetFile(os.path.join(OUT_DIR, f"{flow_id}.parquet"))
+    except FileNotFoundError:
+        return 0
+    with batches:
+        for b in batches.iter_batches(columns=["series_key", "obs_date", "value"]):
+            for k, d, v in zip(*(c.to_pylist() for c in b.columns)):
+                store.setdefault((k, d), v)
+    return len(store) - before
 
 
 # ──────────────────────────────── main ─────────────────────────────────────
@@ -1166,6 +1234,7 @@ def _main():
     done  = set(_load_json(DONE_PATH, []))
     unrec = _load_json(UNREC_PATH, {})
     rows  = _load_json(os.path.join(OUT_DIR, ROWS_FILE), {})
+    gaps  = _load_json(os.path.join(OUT_DIR, GAPS_FILE), {})
 
     log("ISTAT sliced completion pass")
     log(f"Output: {OUT_DIR}")
@@ -1194,8 +1263,9 @@ def _main():
                 "(both down/erroring). Nothing to do; watcher will relaunch.")
             return
         flows = [f for f in catalog_flows
-                 if is_incomplete(f["id"], done, rows)]
-        log(f"Incomplete (no whole parquet yet, not done): {len(flows)} flows")
+                 if is_incomplete(f["id"], done, rows, gaps)]
+        log(f"Incomplete (no whole parquet yet, not done; or gaps to ask again): {len(flows)} flows; "
+            f"{len(gaps)} flow(s) have gaps")
 
     if list_only:
         for f in flows:
@@ -1212,14 +1282,16 @@ def _main():
     n_completed = 0
     n_unrec     = 0
     n_deferred  = 0
+    n_gaps      = 0
     for idx, flow in enumerate(flows, 1):
         fid = flow["id"]
         log(f"[{idx}/{len(flows)}] {fid}  [{flow.get('name','')[:54]}]")
 
         # Resumability for the full run: skip if already present (unless --only).
-        if not only_ids and file_state(fid, rows) == "whole":
+        if not only_ids and not is_incomplete(fid, done, rows, gaps):
             log(f"  already present, skipping")
-            done.add(fid)
+            if fid not in gaps:
+                done.add(fid)
             continue
 
         # The updater's turn has priority (DESIGN Q4, C10): no new flow starts while its marker is live. The wait
@@ -1238,6 +1310,7 @@ def _main():
             unrec[fid] = {"reason": f"exception {type(e).__name__}: {e}",
                           "ts": dt.datetime.now().isoformat(timespec="seconds")}
             _save_json(UNREC_PATH, unrec)
+            note_gaps(fid, gaps, None)
             n_unrec += 1
             continue
 
@@ -1256,11 +1329,13 @@ def _main():
                 log(f"  cleared stale UNRECOVERABLE verdict on {fid} (it is slow, not broken)")
             log(f"  BUDGET ({FLOW_BUDGET_S // 60} min) exhausted on {fid} — deferred "
                 f"to the next run, NOT marked unrecoverable")
+            note_gaps(fid, gaps, None)
             n_deferred += 1
             continue
 
         if method == "none":
             log(f"  UNRECOVERABLE: {detail}")
+            note_gaps(fid, gaps, None)
             unrec[fid] = {"reason": detail,
                           "ts": dt.datetime.now().isoformat(timespec="seconds")}
             _save_json(UNREC_PATH, unrec)
@@ -1277,11 +1352,27 @@ def _main():
             n_completed += 1
             continue
 
+        missing = list(_GAPS)
+        if missing:
+            # NOT DONE. The record goes before the file: a run that is cut between the two leaves no file that looks
+            # complete. The file is still written, it holds every period that ISTAT gave.
+            kept = add_stored_rows(fid, store, rows)
+            note_gaps(fid, gaps, missing)
+            log(f"  GAPS in {fid}: {len(missing)} window(s) without an answer: {'; '.join(missing[:40])}"
+                + (f"; and {len(missing) - 40} more" if len(missing) > 40 else "")
+                + (f" ({kept:,} rows kept from the older file)" if kept else "") + "; NOT done, asked again later")
         n = write_flow(fid, store)
+        if not missing and gaps.pop(fid, None) is not None:
+            _save_json(os.path.join(OUT_DIR, GAPS_FILE), gaps)
+            log(f"  {fid}: the gaps are closed")
         total_obs += n
         n_written += 1
-        n_completed += 1
-        done.add(fid)
+        if missing:
+            n_gaps += 1
+            done.discard(fid)
+        else:
+            n_completed += 1
+            done.add(fid)
         unrec.pop(fid, None)          # clear any stale unrecoverable mark
         _save_json(DONE_PATH, sorted(done))
         if fid in unrec:
@@ -1297,7 +1388,7 @@ def _main():
     log("=" * 60)
     log(f"DONE. flows completed this run: {n_completed} | "
         f"newly written parquet: {n_written} | "
-        f"unrecoverable: {n_unrec} | deferred (budget): {n_deferred} | "
+        f"unrecoverable: {n_unrec} | deferred (budget): {n_deferred} | written with gaps: {n_gaps} | "
         f"new observations: {total_obs:,}")
     if unrec:
         log(f"Unrecoverable list ({len(unrec)} total) -> {UNREC_PATH}")

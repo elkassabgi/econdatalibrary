@@ -177,3 +177,27 @@ def test_a_whole_file_stays_whole_when_the_replace_was_cut(crawl, monkeypatch, r
             with pytest.raises(Cut):
                 m.write_flow("F1", small)
         assert m.file_state("F1", _rows(crawl)) == "whole"
+
+
+def test_the_first_file_has_its_record_also_when_the_run_is_cut_after_the_replace(crawl, monkeypatch):
+    real = os.replace
+
+    def _cut(a, b):
+        real(a, b)
+        if str(b).endswith("F1.parquet"):
+            raise Cut()
+    with monkeypatch.context() as mp:
+        mp.setattr(m.os, "replace", _cut)
+        with pytest.raises(Cut):
+            m.write_flow("F1", STORE)
+    assert (crawl.dir / "F1.parquet").exists() and _rows(crawl)["F1"] == len(STORE)
+
+
+def test_the_record_holds_the_rows_of_the_file_that_is_there_now(crawl):
+    crawl()
+    more = {("FREQ=A:GEO=IT", dt.date(1980 + i, 12, 31)): float(i) for i in range(len(STORE) + 9)}
+    m.write_flow("F1", more)
+    assert _rows(crawl)["F1"] == len(more)
+    os.remove(crawl.dir / m.ROWS_FILE)
+    m.write_flow("F1", more)
+    assert _rows(crawl) == {"F1": len(more)}
