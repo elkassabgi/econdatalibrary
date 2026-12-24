@@ -10,8 +10,8 @@
     tool ends itself by end_by, and at "starts" (02:00, when the copy to the outside begins) this script ends the tool.
     A NIGHT has the Chicago date of its evening, also after midnight.
 
-    NEVER BESIDE A PASS OR A SWAP. It asks if their lock is HELD; that a lock file is there proves nothing. Behind that
-    stands the writer lock, for which the tool waits.
+    NEVER BESIDE A PASS, A SWAP OR A BACKUP THAT A PERSON STARTED. It asks if their lock is HELD; that a lock file is there
+    proves nothing. Behind that stands the writer lock, for which the tool waits.
 
     ONE RUN AT A TIME, by a lock of this script (logs\nightly_backup.lock, held open). A second start of the tool would write
     a SKIPPED line, and the swap would read it as "the backup has ended" while the first one still works.
@@ -19,7 +19,7 @@
     RECORD: logs\nightly_backup.last.json: night, started, ended, exit, result, last_good_utc, seconds, bytes, reason. Written
     at the start (without an end) and at the end, also when the tool refused or was ended. result and reason:
       OK       good
-      SKIPPED  busy (a pass or a swap runs), tool_skipped (exit 3: the lock, the clock or the disk)
+      SKIPPED  busy (a pass, a swap or a backup by hand runs), tool_skipped (exit 3: the lock, the clock or the disk)
       REFUSED  folder_not_set (ECON_BACKUP_ROOT is not set), tool_refused (exit 2)
       FAILED   tool_failed (exit 1), old_sets_not_removed (the set is good, exit 1), not_started, tool_crashed (another exit)
       ENDED    time_limit (ended at 02:00), cut (this script stopped without an end: power, a restart)
@@ -180,7 +180,8 @@ try {
         Save-End -Night $night -Started (Get-Text $line.utc) -Ended $end -Exit $code -Line $line -LastGood $good -ByHand:(-not $wasCut)
         exit 0
     }
-    if ((Test-OwnerAlive (Join-Path $logs 'local_heavy.lock')) -or (Test-ByteLocked $cfg.backup.swap_lock)) {
+    if ((Test-OwnerAlive (Join-Path $logs 'local_heavy.lock')) -or (Test-ByteLocked $cfg.backup.swap_lock) -or
+        (Test-ByteLocked (Join-Path $Folder 'backup.lock'))) {            # the lock of the tool itself (backup_restore.py)
         Save-Record -Night $night -Ended (ConvertFrom-PassUtc $now) -Result 'SKIPPED' -LastGood $good -Reason 'busy'
         exit 0
     }

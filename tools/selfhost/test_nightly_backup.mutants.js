@@ -11,6 +11,7 @@ const M = [
   ['busy ends the night', "$open = @('busy', ", '$open = @('],
   ['beside a pass', "(Test-OwnerAlive (Join-Path $logs 'local_heavy.lock')) -or ", ''],
   ['beside a swap', ' -or (Test-ByteLocked $cfg.backup.swap_lock)', ''],
+  ['beside a backup by hand', "(Test-ByteLocked (Join-Path $Folder 'backup.lock'))", '$false'],
   ['a lock file alone is enough', '$fs.Lock(0, 1); $fs.Unlock(0, 1)', "throw 'x'"],
   ['two at one time', '[IO.FileShare]::None)', '[IO.FileShare]::ReadWrite)'],
   ['a line of another kind counts', "$j.kind -eq 'nightly' -and ", ''],

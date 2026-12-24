@@ -99,6 +99,15 @@ try {
     Tick '2026-12-29T07:15:00Z' 'ok'
     Check 'both files are there, nobody holds them: start'   ((Say-Rec) + ' ' + (Starts)) '2026-12-28 OK good exit=0 open=False 1'
 
+    # a person started the tool before 23:30 and it still works (review R1): no second start, no SKIPPED line for the swap
+    Clear-All; $handLock = Join-Path $sets 'backup.lock'
+    $fs = [IO.File]::Open($handLock, 'OpenOrCreate', 'ReadWrite', 'ReadWrite'); $fs.Lock(0, 1)
+    Tick $T2330 'ok'
+    Check 'a backup by hand still works: no start'           ((Say-Rec) + ' ' + (Starts) + ' ' + (Test-Path $logFile)) '2026-12-28 SKIPPED busy exit= open=False 0 False'
+    $fs.Unlock(0, 1); $fs.Dispose()
+    Tick $T0050 'ok'
+    Check 'it ended without a line, its lock file stays: start' ((Say-Rec) + ' ' + (Starts)) '2026-12-28 OK good exit=0 open=False 1'
+
     # by hand in this night: taken over, not made again; the line of the night before does not count
     Clear-All
     [IO.File]::WriteAllText($logFile, '{"utc": "2026-12-29T05:05:00+00:00", "kind": "nightly", "live": true, "result": "OK", "bytes": 9, "seconds": 1}' + "`n")
