@@ -85,6 +85,74 @@ def test_each_rule_stops_the_build(tmp_path, patch, why):
         _load(tmp_path, [dict(GOOD, **patch)])
 
 
+OWN = {"date": "2026-11-02", "sources": ["bls"], "status": "handled", "own": True,
+       "change": "The dates of the yearly values stand on the first day of the year again.",
+       "effect": "The CSV files were made again; the values did not change."}
+SAYS_OURS = "This library made this change; the publisher did not."
+
+
+def test_a_change_of_our_own_needs_no_link_and_says_that_it_is_ours(tmp_path):
+    html = G.render_source_changes(_load(tmp_path, [OWN]))
+    assert SAYS_OURS in html and "Publisher&rsquo;s notice" not in html and OWN["change"] in html
+    both = G.render_source_changes(_load(tmp_path, [OWN, GOOD]))
+    assert both.count(SAYS_OURS) == 1 and both.count("Publisher&rsquo;s notice") == 1
+    assert SAYS_OURS not in G.render_source_changes(_load(tmp_path, [GOOD]))
+
+
+@pytest.mark.parametrize("patch,why", [
+    ({"own": "fault", "status": "handled"}, "until it is repaired"), ({"own": "fault", "link": "https://x.org/n"}, "no publisher's"),
+    ({"own": "fault", "status": "announced"}, "until it is repaired"), ({"own": "Fault"}, "`own` is"), ({"own": False}, "`own` is"), ({"own": None}, "`own` is"), ({"own": "yes"}, "`own` is"),
+    ({"link": "https://x.org/n"}, "no publisher's"), ({"link": ""}, "no publisher's"), ({"effect": ""}, "required"),
+    ({"sources": ["nope"]}, "not registry sources"),
+])
+def test_the_rules_for_an_entry_of_our_own(tmp_path, patch, why):
+    with pytest.raises(SystemExit, match=why):
+        _load(tmp_path, [{**OWN, **patch}])
+
+
+FAULT_IS_OURS = "The fault is in the copy of this library, not at the publisher."
+
+
+def test_a_fault_of_our_copy_is_not_called_a_change_that_we_made(tmp_path):
+    html = G.render_source_changes(_load(tmp_path, [{**OWN, "own": "fault", "status": "in_effect"}]))
+    assert FAULT_IS_OURS in html and SAYS_OURS not in html and "Publisher&rsquo;s notice" not in html
+    assert FAULT_IS_OURS not in G.render_source_changes(_load(tmp_path, [OWN, GOOD]))
+
+
+def test_the_notice_on_the_27_tables_of_cso_says_what_the_owner_agreed_to():
+    """Word for word. When the 27 tables are loaded again, this test goes with the entry."""
+    import html as h
+    e, = [x for x in G.load_source_changes() if x["sources"] == ["cso"] and x.get("own") == "fault"]
+    text = f'{e["change"]} {e["effect"]}'
+    assert text == (
+        "27 older tables of the Irish statistics office (CSO) are not complete in this library. Rows are missing in 23 of them. "
+        "The name of one column is missing in all 27, so a row does not say, for example, for which age or county it is. "
+        "Five tables also have wrong dates: A0209, B0209, CD820, NQQ34 and NQQ38. We plan to load the 27 tables again from CSO. "
+        "Until then, please use the tables on CSO's website. The tables: A0207, A0208, A0209, B0207, B0208, B0209, B0212, C0424, "
+        "C0427, C0429, C0438, CD820, E1004, E1018, E1033, E1036, E1037, E1038, E1039, E1042, E1043, E7043, NAA02, NAA03, NAA04, "
+        "NQQ34, NQQ38.")
+    assert len(set(e["effect"].split("The tables: ")[1].rstrip(".").split(", "))) == 27
+    page = h.unescape(G.render_source_changes())
+    assert e["change"] in page and e["effect"] in page and page.count(FAULT_IS_OURS) == 1
+
+
+def test_without_own_the_link_of_the_publisher_is_still_required(tmp_path):
+    for e in (GOOD, OWN):
+        with pytest.raises(SystemExit, match="`link` is required"):
+            _load(tmp_path, [{k: v for k, v in e.items() if k not in ("link", "own")}])
+
+
+def test_the_default_sources_are_the_registry_and_the_discontinued_file(tmp_path):
+    p = tmp_path / "sc.yaml"
+
+    def load(sid):
+        p.write_text(yaml.safe_dump({"version": 1, "entries": [{**OWN, "sources": [sid]}]}), encoding="utf-8")
+        return G.load_source_changes(str(p), denylisted=set())
+    assert "unctad_ciocgeaia" in G.DISCONTINUED and len(load("unctad_ciocgeaia")) == 1 and len(load("fed_board")) == 1
+    with pytest.raises(SystemExit, match="not registry sources"):
+        load("not_a_source")
+
+
 def test_a_source_the_worker_refuses_is_not_publishable_and_not_named(tmp_path):
     with pytest.raises(SystemExit) as e:
         _load(tmp_path, [GOOD], denylisted={"fed_board"})
