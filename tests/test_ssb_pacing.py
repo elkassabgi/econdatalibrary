@@ -312,7 +312,7 @@ def test_a_throttle_on_the_data_post_counts_toward_the_streak(monkeypatch, tmp_p
     _wire(monkeypatch, tmp_path, _meta)
     monkeypatch.setattr(ssb, "_time_var", lambda variables: ("Tid", ["2026M08"]))
     monkeypatch.setattr(ssb, "_newer_codes", lambda vals, floor: ["2026M08"])
-    monkeypatch.setattr(ssb, "_build_query", lambda variables, tc, newer: [{"code": "Tid"}])
+    monkeypatch.setattr(ssb, "_build_query", lambda variables, tc, newer: [{"code": "Tid", "selection": {"filter": "item", "values": ["2025"]}}])
 
     def _post(sess, tid, body):
         posted.append(tid)
@@ -331,7 +331,7 @@ def test_an_answered_get_breaks_a_post_throttle_streak(monkeypatch, tmp_path):
                                                                    "values": ["2026M08"]}]})
     monkeypatch.setattr(ssb, "_time_var", lambda variables: ("Tid", ["2026M08"]))
     monkeypatch.setattr(ssb, "_newer_codes", lambda vals, floor: ["2026M08"])
-    monkeypatch.setattr(ssb, "_build_query", lambda variables, tc, newer: [{"code": "Tid"}])
+    monkeypatch.setattr(ssb, "_build_query", lambda variables, tc, newer: [{"code": "Tid", "selection": {"filter": "item", "values": ["2025"]}}])
 
     def _post(sess, tid, body):
         posted.append(tid)

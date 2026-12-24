@@ -407,13 +407,14 @@ def test_an_over_cap_table_is_pulled_in_time_chunks_at_full_detail(env):
     assert asked == [c for c, _ in MONTHS[1:]], "ascending, so a failed later chunk can never land before an older one"
 
 
-def test_a_table_with_no_stored_rows_keeps_the_ingesters_single_request(env):
-    """VERIFY V-M1: ~1,500 visited tables hold no rows. Their full pull stays main's ONE request at the
-    ingester's whole-history grain; the chunked full-detail pull is the store repair's path only."""
+def test_a_table_with_no_stored_rows_comes_whole(env):
+    """Was VERIFY V-M1: one request at the total (5 of the 15 cells). Since "A new large table comes whole" (197460f26) a new table
+    comes with every value of every list, in requests of the publisher's own limit (_table_width.PUBLISHER_CELLS), or not at all."""
     env.ing.MAX_CELLS = 6
     pub = Pub({TO: (_to_vars(), lambda c: 1.0)})
     env.run(pub, [TO])
-    assert pub.cells(TO) == [5], "one aggregated POST, as the ingester sends"
+    assert pub.cells(TO) == [15], "every cell, in one request within the publisher's limit"
+    assert len(_store(env.tmp, "majandus")) == 15
     plan = S._plan_table(env.ing, _to_vars(), None, full_pull_grain="table")
     assert [len(q[0]["selection"]["values"]) for q in plan["queries"]] == [2, 2, 1]
     assert plan["grain"] == "full" and [q[0]["selection"]["values"] for q in plan["queries"]][0] == \
