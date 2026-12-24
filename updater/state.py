@@ -97,7 +97,7 @@ CREATE TABLE IF NOT EXISTS coverage_refused(
 CREATE TABLE IF NOT EXISTS build_receipt(
   source_id TEXT, unit_id TEXT, receipt TEXT, recorded_utc TEXT, PRIMARY KEY(source_id, unit_id));
 -- A crash of the csv retry drain, one row per source (CSV_DRAIN_ALL: the drain after the unit loop, outside any one
--- source). unit_state.last_error cannot hold it: the unit's next pass writes over it. The row goes away when a drain of
+-- source). unit_state.last_error cannot hold it: a later pass writes over it. The row goes away when a drain of
 -- that source runs to its end (orchestrate._drain_ended), or after CSV_DRAIN_QUIET later drains that tried ids without
 -- a crash (`quiet`; orchestrate._drain_quiet): a queue longer than its drain time never sees an end.
 CREATE TABLE IF NOT EXISTS csv_drain_crash(

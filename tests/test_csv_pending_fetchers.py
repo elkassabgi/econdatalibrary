@@ -631,18 +631,23 @@ def test_each_pass_counts_a_drain_that_its_budget_stopped(fed, monkeypatch):
 
 def test_a_crash_of_the_drain_after_the_unit_loop_is_shown(fed, monkeypatch):
     from updater.state import CSV_DRAIN_ALL
-    fed.run()
+    assert fed.run()[0] == "ok"
     fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+    monkeypatch.setattr(orchestrate, "_r2_mirror_gate", lambda *a, **k: None)
+
+    def not_due():                               # the source did nothing in this pass, so the drain after the loop takes it
+        fed.made = []
+        assert orchestrate.run_once(sources=["fed_board"], store=fed.state, blob=object()) == []
+        return [r["source_id"] for r in fed.state.csv_drain_crashes()], fed.made
     with monkeypatch.context() as m:
         m.setattr(orchestrate, "_drain_derive_and_book", lambda *a, **k: 1 / 0)
-        assert fed.run()[0] == "no_change"
-    assert len(_drain_line(fed)) == 1                            # inside the turn of a source
+        assert not_due() == (["fed_board"], [])                  # inside the turn of a source
+    assert len(_drain_line(fed)) == 1
     with monkeypatch.context() as m:
         m.setattr(orchestrate, "_drain_rotation_day", lambda: 1 / 0)
-        assert fed.run()[0] == "no_change"
-    assert [r["source_id"] for r in fed.state.csv_drain_crashes()] == [CSV_DRAIN_ALL, "fed_board"]
-    assert fed.run()[0] == "no_change"
-    assert fed.state.csv_drain_crashes() == [] and fed.state.csv_retries("fed_board") == []
+        assert not_due() == ([CSV_DRAIN_ALL, "fed_board"], [])   # outside any turn
+    assert not_due() == ([], ["fed_board:A:old"])
+    assert fed.state.csv_retries("fed_board") == []
 
 
 @pytest.mark.parametrize("where, line", [("_drain_derive_and_book", "csv retry drain FAILED for fed_board - "),
