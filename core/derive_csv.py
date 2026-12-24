@@ -386,7 +386,7 @@ def _series_csv_bytes(series_id: str) -> bytes:
             n = n or 0
         if n > _MAX_ROWS:
             raise TooLarge(f"{n:,} rows > {_MAX_ROWS:,}; use the streaming path")
-    table = _resolve.read_native(res)
+    table = _resolve.csv_rows(res, _resolve.read_native(res))
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")   # match the dev shim / Worker byte-for-byte
     if res.tidy_ok:

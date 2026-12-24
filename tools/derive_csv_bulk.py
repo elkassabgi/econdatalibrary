@@ -157,8 +157,19 @@ def _csv_bytes(short_id: str, rows) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
-def _stream_one(con, path):
-    """Yield (series_key, [(obs_date, value), ...]) in key order, one series at a time."""
+def _one_row_per_date(source: str):
+    """The resolver's rule for a source that lists one series in several data sets (fed_board), as a function on the
+    rows of one series; for every other source the rows as they are. Two values on one date raise ResolveError: the run
+    stops there and names the series."""
+    from econdl import _resolve                                      # noqa: PLC0415
+    if source not in _resolve._ONE_ROW_PER_DATE:
+        return lambda key, rows: rows
+    return lambda key, rows: [rows[i] for i in _resolve.one_row_per_date(
+        [d for d, _v in rows], [v for _d, v in rows], f"{source}:{key}")]
+
+
+def _stream_one(con, path, rule=lambda key, rows: rows):
+    """Yield (series_key, [(obs_date, value), ...]) in key order, one series at a time. rule: _one_row_per_date."""
     cur = con.execute(
         "SELECT series_key, obs_date, value FROM read_parquet(?) "
         "ORDER BY series_key, obs_date", [path])
@@ -171,14 +182,14 @@ def _stream_one(con, path):
         for k, d, v in batch:
             if k != key:
                 if key is not None:
-                    yield key, acc
+                    yield key, rule(key, acc)
                 key, acc = k, []
             acc.append((d, v))
     if key is not None:
-        yield key, acc
+        yield key, rule(key, acc)
 
 
-def _stream(con, paths, qualify=False):
+def _stream(con, paths, qualify=False, rule=lambda key, rows: rows):
     """Same, over a SHARDED source: one sorted scan PER SHARD, in sequence.
 
     Sharded stores are the norm above a certain size - noaa is 417 country-prefix shards over
@@ -205,7 +216,7 @@ def _stream(con, paths, qualify=False):
         shard = os.path.splitext(os.path.basename(p))[0]
         if len(paths) > 1:
             print(f"  shard {i}/{len(paths)}: {os.path.basename(p)}", flush=True)
-        for k, rows in _stream_one(con, p):
+        for k, rows in _stream_one(con, p, rule):
             if len(paths) > 1 and not qualify:
                 if k in emitted:
                     raise SystemExit(
@@ -767,6 +778,7 @@ def main() -> int:
     from jobs import ingest_imf_direct as _ing                            # noqa: PLC0415
     from updater.key_form import public_form                              # noqa: PLC0415
     _forms = _ing.key_forms(a.source)
+    rule = _one_row_per_date(a.source)
 
     # noaa ONLY: the catalogued Canadian ids, read ALWAYS (with or without --only-catalogued), because
     # they decide which object a renamed CAN store key is written under (target_ids). An unreadable
@@ -799,7 +811,7 @@ def main() -> int:
             for pth in paths:
                 shard = os.path.splitext(os.path.basename(pth))[0]
                 got = 0
-                for k, rows in _stream_one(con, pth):
+                for k, rows in _stream_one(con, pth, rule):
                     qk = f"{shard}:{k}"
                     keys.append(qk)
                     grouped[qk] = rows
@@ -836,7 +848,7 @@ def main() -> int:
                     grouped[k].append((d, v))
         bad = 0
         for k in sample:
-            mine = _csv_bytes(k, grouped[k])
+            mine = _csv_bytes(k, grouped[k] if a.qualify_with_shard else rule(k, grouped[k]))
             # through the id the object is WRITTEN under (noaa: a renamed key's catalogued CA0 id)
             _ids = target_ids(a.source, k, noaa_ca) or [f"{a.source}:{k}"]
             theirs = _series_csv_bytes(_ids[0])
@@ -985,7 +997,7 @@ def main() -> int:
     _handled_ca: set = set()
     _ca_source: dict = {}            # catalogued CA id -> the store key it was written from
     _renamed_uncat = 0
-    for k, rows in _stream(con, paths, qualify=a.qualify_with_shard):
+    for k, rows in _stream(con, paths, qualify=a.qualify_with_shard, rule=rule):
         if _public := public_form(k, *_forms):
             if a.dry_run:
                 _copy_of[f"{a.source}:{k}"] = f"{a.source}:{_public}"

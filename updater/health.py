@@ -1965,7 +1965,14 @@ def assess(store=None) -> dict:
     summary = {}
     for r in rows:
         summary[r["health"]] = summary.get(r["health"], 0) + 1
+    try:
+        from .published_values import value_lines                        # noqa: PLC0415
+        values = value_lines(store.db, now)
+    except Exception as e:                                               # noqa: BLE001 - said, never an empty section
+        values = [f"  published values: could not be read ({type(e).__name__})"]
     return {"generated_utc": now.isoformat(timespec="seconds"),
+            # stored numbers that became empty, and series without a published number: shown, no verdict changes
+            "value_lines": values,
             "sla_tolerance_periods": SLA_TOLERANCE, "summary": summary, "sources": rows,
             "repeat_failures": stuck_summary}
 
@@ -2004,6 +2011,11 @@ def gate_failures(report: dict) -> list[str]:
     return [f"{r['health']:<10} {r['source']}" for r in report["sources"]
             if r.get("live") and r["health"] in bad and _judged_here(r)
             and not r.get("csv_retry_backlog_hold") and not r.get("csv_drain_crash_hold")]
+
+
+def _crash_line(row: dict) -> str:
+    """The line of the drain crash. For a paused source it is not the first one."""
+    return next(t for t in row["attention"] if t.startswith("CSV RETRY DRAIN: last crash"))
 
 
 def _judged_here(row: dict) -> bool:
@@ -2157,6 +2169,10 @@ def main():
         print(f"wrote {out}")
         return
 
+    if report.get("value_lines"):
+        print("published values (information; no verdict changes):")
+        for line in report["value_lines"]:
+            print(line)
     red_only = "--red" in sys.argv
     bad = ("RED-SLA", "RED-DATA", "RED-UNRUN", "ATTENTION")
     print(f"=== Aqueduct health  {report['generated_utc']}  ===")
@@ -2214,7 +2230,7 @@ def main():
         if drain:
             print(f"\nCSV RETRY DRAIN, A CRASH ({len(drain)} row(s) held at ATTENTION; shown, NOT gated):")
             for r in drain:
-                print(f"  {r['source']:<36} {r['attention'][0]}")
+                print(f"  {r['source']:<36} {_crash_line(r)}")
         fails = gate_failures(report)
         ndh = [r for r in report["sources"] if r.get("no_data_hold")]
         if ndh:

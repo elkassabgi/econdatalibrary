@@ -160,14 +160,14 @@ def prove_copy(s3, copy: str):
 def derive_local(copy: str, ids: list) -> dict:
     """{id: CSV bytes} for every id the copy holds rows for, in ONE sorted stream (derive_csv_bulk's code)."""
     import duckdb                                                        # noqa: PLC0415
-    from tools.derive_csv_bulk import _csv_bytes, _stream_one            # noqa: PLC0415
+    from tools.derive_csv_bulk import _csv_bytes, _one_row_per_date, _stream_one  # noqa: PLC0415
     rel = release_of(copy) or "Z1"
     pre = prefix_for(rel)
     want = set(ids)
     out = {}
     con = duckdb.connect()
     con.execute("PRAGMA threads=4")
-    for k, rows in _stream_one(con, copy):
+    for k, rows in _stream_one(con, copy, _one_row_per_date("fed_board")):
         sid = pre + k
         if sid in want:
             out[sid] = _csv_bytes(f"{rel}:" + k, rows)

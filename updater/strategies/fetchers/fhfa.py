@@ -242,6 +242,7 @@ def _changed_in_cube(old, new) -> dict:
                   f"upstream) - counted, not reported as changed", flush=True)
         return {k: _iso(d) for k, d in rows}
     finally:
+        con.interrupt()
         con.close()
 
 
