@@ -495,13 +495,15 @@ def _local_publish_beat(work: "str | None" = None) -> dict:
 
 
 def _year_files_beat(work: "str | None" = None) -> dict:
-    """status.json of tools/year_files.py --round, for the daily mail (updater/send_digest.py year_files_lines). Never raises."""
+    """status.json of tools/year_files.py --round, for the daily mail (updater/send_digest.py year_files_lines). Never raises.
+    The mail can be made on another machine, so this one says if it is the own server after the switch (cut_over)."""
+    from core import cutover                                 # noqa: PLC0415
     from updater import writer_lock                          # noqa: PLC0415
     try:
         with open(os.path.join(work or writer_lock.YEAR_FILES_WORK, "status.json"), encoding="utf-8") as fh:
             return json.load(fh)
     except FileNotFoundError:
-        return {"absent": True}
+        return {"absent": True, "cut_over": cutover.is_cut_over()}
     except Exception as e:                                   # noqa: BLE001 - the beat must go out regardless
         return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
 

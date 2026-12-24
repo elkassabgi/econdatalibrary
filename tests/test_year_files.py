@@ -19,7 +19,7 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "api"), os.path.join(ROOT, "tools", "se
 import year_answers  # noqa: E402
 from blobstore import BlobStore  # noqa: E402
 
-from core import licence_targets as lt, year_files as yf  # noqa: E402
+from core import csv_proof, licence_targets as lt, year_files as yf  # noqa: E402
 from tools import guard_heartbeat, year_files as tool  # noqa: E402
 from updater import blob, send_digest  # noqa: E402
 
@@ -61,6 +61,7 @@ def store(tmp_path, monkeypatch):
     """The store of the own server, before the switch, so that no lock is taken."""
     from core import cutover
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
+    monkeypatch.setattr(csv_proof, "refuse_missing_for", lambda sid, bucket: [])
     BlobStore(str(tmp_path / "blobs"), create=True)
     return blob.SelfhostBlob(str(tmp_path / "blobs"))
 
@@ -166,6 +167,13 @@ def test_the_reader_accepts_a_list_with_months_and_pieces(store, tmp_path):
     assert Served(store).list() and Served(store).ask(year="2020", month="01", piece="2")[0] == 200
 
 
+def test_planted_a_missing_store_file_stops_the_upload(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(csv_proof, "refuse_missing_for", lambda sid, bucket: (_ for _ in ()).throw(SystemExit(2)))
+    with pytest.raises(SystemExit):
+        _publish(store, tmp_path, YEARS, NOW, "one")
+    assert store.list_keys("year_files/") == []
+
+
 def test_a_file_keeps_its_address_while_its_text_is_the_same(store, tmp_path):
     old = _publish(store, tmp_path, YEARS, NOW, "one")
     put = []
@@ -227,6 +235,8 @@ def world(tmp_path, monkeypatch, store):
     monkeypatch.setattr(tool, "FREE_GB", 0)
     monkeypatch.setattr(tool.catalog_path, "connect_path", lambda p, write=False, timeout=0: sqlite3.connect(p))
     monkeypatch.setattr(tool.plc, "busy", lambda: "")
+    asked = []                                                         # (id, bucket, what the store held when it was asked)
+    monkeypatch.setattr(tool.csv_proof, "refuse_missing_for", lambda sid, bucket: asked.append((sid, bucket, store.list_keys("year_files/"))))
     clock = {"now": NOW}
     monkeypatch.setattr(tool.plc, "now_utc", lambda: clock["now"])
     work = tmp_path / "year"
@@ -242,7 +252,7 @@ def world(tmp_path, monkeypatch, store):
     def row():
         with contextlib.closing(sqlite3.connect(cat)) as c:
             return c.execute("SELECT metadata, start_date, end_date FROM series").fetchone()
-    return types.SimpleNamespace(go=go, row=row, src=src, cat=cat, work=work, store=store, clock=clock)
+    return types.SimpleNamespace(go=go, row=row, src=src, cat=cat, work=work, store=store, clock=clock, asked=asked)
 
 
 def test_a_round_makes_the_files_the_list_and_the_mark(world, capsys):
@@ -252,6 +262,26 @@ def test_a_round_makes_the_files_the_list_and_the_mark(world, capsys):
     assert Served(world.store).list()["rows"] == 5
     assert (json.loads(world.row()[0]), *world.row()[1:]) == ({"title_note": "é", "year_files": True}, "2020-01-01", "2021-01-01")
     assert os.listdir(world.work) and not (world.work / "build").exists()
+
+
+def test_the_check_of_the_store_files_comes_before_the_first_upload(world):
+    world.go()
+    assert world.asked == [(SID, "econ-data", [])] * 2, "before the build, and before the upload"
+
+
+def test_planted_a_store_file_that_is_missing_here_sends_nothing(world, monkeypatch, tmp_path):
+    """The real check, with one store file that is on R2 and not here."""
+    from core import r2_util
+    monkeypatch.setattr(r2_util, "client", lambda *a, **k: None)
+    gone = tmp_path / "GONE.parquet"
+    monkeypatch.setattr(tool.csv_proof, "_on_r2", lambda *a: iter([("clean_full/eurostat/GONE.parquet", True, str(gone), "e")]))
+    monkeypatch.setattr(tool.csv_proof, "refuse_missing_for",
+                        lambda sid, bucket: tool.csv_proof.refuse_missing([sid.split(":")[0]], bucket, str(tmp_path)))
+    before = world.row()
+    rc, t = world.go()
+    assert rc == 1 and t[SID]["state"] == "failed" and world.store.list_keys("year_files/") == [] and world.row() == before
+    gone.write_bytes(b"")                                              # control: the same check, and the file is here
+    assert world.go()[0] == 0 and world.store.list_keys("year_files/") != []
 
 
 def test_a_round_with_no_change_takes_no_lock_and_a_change_is_sent(world):
@@ -340,6 +370,18 @@ def test_a_store_file_that_changes_during_the_build_is_not_sent(world, monkeypat
     assert rc == 1 and "changed during the build" in t[SID]["why"] and world.store.list_keys("year_files/") == []
 
 
+def test_a_store_file_that_changes_while_the_round_waits_for_the_lock_is_not_sent(world):
+    class Waits(tool.plc.Gate):
+        @contextlib.contextmanager
+        def writing(self, need_s, by_a_person=False):
+            _store_file(world.src, YEARS[:2])                          # a pass wrote it before this round got the lock
+            yield
+    rc, t = world.go(gate=Waits(False))
+    assert rc == 0 and t[SID]["state"] == "owed" and "changed after the build" in t[SID]["held"]
+    assert world.store.list_keys("year_files/") == []
+    assert world.go()[1][SID]["state"] == "current" and Served(world.store).list()["rows"] == 2
+
+
 def test_a_table_that_fails_does_not_stop_the_next_one(world, monkeypatch):
     real = tool.source_of
     monkeypatch.setattr(tool, "source_of", lambda sid: real(sid) if sid == SID else (_ for _ in ()).throw(ValueError("no such file")))
@@ -402,11 +444,14 @@ def test_the_mail_says_what_waits(beat, words, bad):
 
 def test_a_program_that_never_ran_is_a_fault_only_after_the_switch(monkeypatch, tmp_path):
     from core import cutover
-    beat = {"year_files": guard_heartbeat._year_files_beat(str(tmp_path))}
-    monkeypatch.setattr(cutover, "is_cut_over", lambda: False)
-    assert send_digest.year_files_lines(beat, NOW) == []
-    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
-    assert "never ran" in send_digest.year_files_lines(beat, NOW)[0]
+
+    def lines(cut):
+        monkeypatch.setattr(cutover, "is_cut_over", lambda: cut)       # on the server that makes the beat
+        beat = {"year_files": guard_heartbeat._year_files_beat(str(tmp_path))}
+        monkeypatch.setattr(cutover, "is_cut_over", lambda: not cut)   # the mail does not ask its own machine
+        return send_digest.year_files_lines(beat, NOW)
+    assert lines(False) == []
+    assert "never ran" in lines(True)[0]
 
 
 def test_a_removal_of_a_source_takes_its_files_by_year():

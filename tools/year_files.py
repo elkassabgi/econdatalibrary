@@ -29,9 +29,9 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core import catalog_path, cutover, year_files as yf  # noqa: E402
+from core import catalog_path, csv_proof, cutover, year_files as yf  # noqa: E402
 from tools import publish_local_crawl as plc  # noqa: E402
-from updater import writer_lock  # noqa: E402
+from updater import catalogue_marks, writer_lock  # noqa: E402
 
 WORK = writer_lock.YEAR_FILES_WORK
 FREE_GB = 50                           # free space that a build leaves on the disk of <work>
@@ -71,7 +71,7 @@ def connect(spill: str):
 
 
 def make(sid: str, work: str) -> tuple:
-    """Build one table in an empty folder of <work>. Returns (folder, files, md5 of the store file)."""
+    """Build one table in an empty folder of <work>. Returns (folder, files, md5 of the store file, its fingerprint)."""
     paths, src, key, where = source_of(sid)
     size = sum(os.path.getsize(p) for p in paths)
     folder = os.path.join(work, "build")
@@ -89,12 +89,11 @@ def make(sid: str, work: str) -> tuple:
         con.close()
     if yf.fingerprint(paths) != before:
         raise yf.NotRight("the store file changed during the build; the next round makes it again")
-    return folder, files, md5
+    return folder, files, md5, before
 
 
-def _row(con, sid: str, doc: dict) -> "str | None":
-    """The new metadata of the catalogue row, or None when the row says already what the list says."""
-    row = con.execute("SELECT metadata, start_date, end_date FROM series WHERE series_id=?", (sid,)).fetchone()
+def _new_row(row: "tuple | None", sid: str, doc: dict) -> "tuple | None":
+    """The new (metadata, start_date, end_date) of the catalogue row, or None when it says already what the list says."""
     if row is None:
         raise yf.NotRight(f"{sid} is not in the catalogue")
     meta = json.loads(row[0]) if row[0] else {}
@@ -102,40 +101,31 @@ def _row(con, sid: str, doc: dict) -> "str | None":
         raise yf.NotRight(f"{sid}: its metadata are not an object")
     if meta.get("year_files") is True and (row[1], row[2]) == (doc["value_start"], doc["value_end"]):
         return None
-    return json.dumps({**meta, "year_files": True}, ensure_ascii=False)
+    return json.dumps({**meta, "year_files": True}, ensure_ascii=False), doc["value_start"], doc["value_end"]
+
+
+def _read(path: str, sid: str) -> "tuple | None":
+    con = catalog_path.connect_path(path, write=False, timeout=30.0)
+    try:
+        return con.execute("SELECT metadata, start_date, end_date FROM series WHERE series_id=?", (sid,)).fetchone()
+    finally:
+        con.close()
 
 
 def refuse_unknown(path: str, sid: str) -> None:
     """A table without a catalogue row was taken out: nothing of it is built or sent again."""
-    con = catalog_path.connect_path(path, write=False, timeout=30.0)
-    try:
-        if con.execute("SELECT 1 FROM series WHERE series_id=?", (sid,)).fetchone() is None:
-            raise yf.NotRight(f"{sid} is not in the catalogue")
-    finally:
-        con.close()
+    if _read(path, sid) is None:
+        raise yf.NotRight(f"{sid} is not in the catalogue")
 
 
 def marked(path: str, sid: str, doc: dict) -> bool:
-    con = catalog_path.connect_path(path, write=False, timeout=30.0)
-    try:
-        return _row(con, sid, doc) is None
-    finally:
-        con.close()
+    return _new_row(_read(path, sid), sid, doc) is None
 
 
 def set_mark(path: str, sid: str, doc: dict) -> bool:
-    """The mark `year_files` and the dates of the list, in the catalogue row. The other metadata stay. True = it changed."""
-    con = catalog_path.connect_path(path, write=True, timeout=30.0)
-    try:
-        text = _row(con, sid, doc)
-        if text is None:
-            return False
-        con.execute("UPDATE series SET metadata=?, start_date=?, end_date=? WHERE series_id=?",
-                    (text, doc["value_start"], doc["value_end"], sid))
-        con.commit()
-        return True
-    finally:
-        con.close()
+    """The mark `year_files` and the dates of the list, in the catalogue row. The other metadata stay. True = it changed.
+    updater/catalogue_marks.py opens the catalogue for write, under the writer lock."""
+    return catalogue_marks.write_row(path, sid, lambda row: _new_row(row, sid, doc))
 
 
 def finish(store, sid: str, doc: dict, catalogue: str) -> None:
@@ -193,8 +183,11 @@ def one_round(a, store, gate, catalogue: str, todo: dict, deadline: float) -> in
             continue
         print(f"{sid}: owed since {s['since']}", flush=True)
         try:
-            folder, files, md5 = make(sid, a.work)
+            csv_proof.refuse_missing_for(sid, yf.BUCKET)               # before a long build; yf.publish asks again before the upload
+            folder, files, md5, seen = make(sid, a.work)
             with gate.writing(60 + 2 * sum(f["bytes"] for f in files) / SEND_BYTES_S), catalog_path.write_session():
+                if yf.fingerprint(source_of(sid)[0]) != seen:          # a pass can replace it while this waits for the lock
+                    raise plc.NotNow("the store file changed after the build; the next round makes the files again")
                 send(store, sid, folder, files, md5, todo[sid].get("exception"), catalogue)
             s.update(state="current", rows=sum(f["rows"] for f in files), sent=plc.now_utc().isoformat(timespec="seconds"))
         except plc.NotNow as e:                                        # built, not sent: the next round makes it again
@@ -234,7 +227,7 @@ def main(argv=None) -> int:
     except Exception as e:                                             # noqa: BLE001
         print(f"priority not lowered ({type(e).__name__})")
     if a.id:
-        _folder, files, md5 = make(a.id, a.work)
+        _folder, files, md5, _seen = make(a.id, a.work)
         print(f"{a.id}: {len(files)} files, {sum(f['rows'] for f in files):,} rows, store file {md5}; not sent")
         return 0
     from updater import blob                                           # noqa: PLC0415

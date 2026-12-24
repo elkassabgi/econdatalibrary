@@ -474,8 +474,7 @@ def year_files_lines(beat, now: dt.datetime) -> list:
     if not isinstance(s, dict) or "unreadable" in s:
         return [f"{head} ATTENTION the status could not be read: {str(s)[:120]}"]
     if s.get("absent"):
-        from core import cutover                             # noqa: PLC0415
-        return [f"{head} ATTENTION the program never ran on this server"] if cutover.is_cut_over() else []
+        return [f"{head} ATTENTION the program never ran on this server"] if s.get("cut_over") else []
     try:
         age, bad, late, wait = _age_h(s["measured_utc"], now), [], [], 0
         for sid, t in sorted(s["tables"].items()):

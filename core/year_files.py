@@ -23,6 +23,7 @@ import re
 import shutil
 import urllib.parse
 
+BUCKET = "econ-data"
 CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "configs", "year_files.json")
 LIMIT = 100_000_000
 KEEP_DAYS = 7                          # a replaced list, and the files that only it names, stay for this time
@@ -237,6 +238,8 @@ def publish(store, series_id: str, files: list, work: str, now: dt.datetime, *, 
             exception: "str | None" = None, put=None, say=print) -> dict:
     """Upload the files that changed, then the list. Returns the new list.
     `put(store, key, path)`: the upload, core.derive_csv._put_gzip_file_with_backoff in the tool."""
+    from core import csv_proof                                         # noqa: PLC0415
+    csv_proof.refuse_missing_for(series_id, BUCKET)                    # before the first upload: no file goes out without its rows
     put = put or (lambda s, k, p: s.put_gzip_file(k, p))
     old = read_list(store, series_id)
     version = version_of(now)
