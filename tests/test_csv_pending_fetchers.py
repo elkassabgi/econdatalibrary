@@ -546,11 +546,31 @@ def test_fed_board_a_failed_csv_step_in_the_cloud(fed, monkeypatch, held):
         fed.state.db.execute("UPDATE csv_retry_queue SET enqueued_utc='2026-01-01T00:00:00+00:00'")
         fed.state.db.commit()
     fed.csv_fails = RuntimeError("planted")
+    # partial, not an error: the data is stored, only its CSVs are not made. The retry drain meets the same fault, and
+    # must not take away the reason or the ids of this pass.
     assert fed.run()[:2] == ("partial", ["A", "B"])
+    assert "csv_derive crashed" in fed.state.get_unit("fed_board", "_all")["last_error"]
+    queued = {r["series_id"] for r in fed.state.csv_retries("fed_board")}
+    assert queued == ({"fed_board:A:old", "fed_board:A:x", "fed_board:A:y", "fed_board:B:x"} if held else set())
     assert bool(fed.state.csv_desktop_owed("fed_board")) is not held
     fed.csv_fails = None
     fed.another_runner()
     assert fed.run()[1] == (["A", "B"] if held else [])
+
+
+def test_a_crash_of_the_retry_drain_alone_does_not_demote_the_pass(fed, monkeypatch):
+    """Its ids are old: they stay queued, the note says it, and the CSVs of this pass are made and settled."""
+    fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+
+    def crash(*_a, **_k):
+        raise RuntimeError("planted; in the drain")
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, "_drain_derive_and_book", crash)
+        assert fed.run() == ("ok", ["A", "B"], ["fed_board:A:x", "fed_board:A:y", "fed_board:B:x"])
+    note = fed.state.get_unit("fed_board", "_all")["last_error"]
+    assert "csv coverage note: the csv retry drain crashed (RuntimeError: planted, in the drain)" in note
+    assert [r["series_id"] for r in fed.state.csv_retries("fed_board")] == ["fed_board:A:old"]
+    assert _csv_pending.csvs_wait(fed.dir, "fed_board") is False
 
 
 def test_fed_board_a_broken_release_does_not_take_the_csvs_of_the_others(fed):
