@@ -132,6 +132,12 @@ def test_the_list_in_the_code_is_admissible():
     _ended_tables.check(_ended_tables.ENDED)
 
 
+def test_no_two_sources_look_again_on_the_same_day():
+    days = {s: {e[2] for e in names.values()} for s, names in _ended_tables.ENDED.items()}
+    every = [d for ds in days.values() for d in ds]
+    assert len(every) == len(set(every)), days
+
+
 def test_held_keys_reads_the_first_parts_of_the_stored_keys(tmp_path):
     held = HeldKeys(str(_store(tmp_path / "s.parquet", ["A:x:1", "A:y:1"])), 2)
     assert "A:x" in held and "A:z" not in held
@@ -740,3 +746,52 @@ def test_unhcr_a_later_page_without_rows_is_not_the_end(here, monkeypatch):
         m._fetch_endpoint_year(None, "population", 2025, [], [], [])
     pages[1]["maxPages"] = 1
     assert m._fetch_endpoint_year(None, "population", 2025, [], [], []) == 1
+
+
+# ---- held, and not in the publisher's list ---------------------------------------------------------------------------
+
+def test_not_listed_is_a_count_in_every_note_and_names_in_the_log(ended, capsys):
+    from updater import health
+    ended("src", "OLD")
+    for book, status in ((lambda t: t.added_unit(5), "ok"), (lambda t: t.deferred_unit("D"), "partial"),
+                         (lambda t: t.transient_unit("X"), "partial")):
+        t = Tally()
+        t.added_unit(1)
+        book(t)
+        t.not_listed("src", ["TAB2", "TAB1", "OLD"])
+        res = finalize(t, 10, None, source="src")
+        assert res.status == status and "list note: 2 held, not in the publisher's list" in res.error, res.error
+        assert "TAB1" not in res.error
+        out = capsys.readouterr().out
+        assert "TAB1, TAB2" in out and "OLD" not in out
+        assert health._is_clean_deferral_note(res.error) == ("deferred" in res.error), res.error
+
+
+def test_nothing_unlisted_leaves_the_note_as_it_was():
+    t = Tally()
+    t.added_unit(5)
+    t.not_listed("src", [])
+    assert finalize(t, 10, None, source="src").error == "+5 new rows"
+
+
+def test_rba_counts_a_file_that_left_the_index(here, monkeypatch, capsys):
+    from updater.strategies.fetchers import rba as m
+    here(m)
+    monkeypatch.setattr(m, "_links", lambda sess: ["/a.csv"])
+    monkeypatch.setattr(m, "_load_sidecar", lambda out_dir: {"/a.csv": "x", "/gone.csv": "y"})
+    monkeypatch.setattr(m, "_get", lambda sess, url, lm: ("not_modified", None, None))
+    res = m.update(UNIT, None)
+    assert res.status == "no_change" and "list note: 1 held" in res.error and "/gone.csv" in capsys.readouterr().out
+
+
+def test_wdi_counts_an_indicator_that_left_the_list(here, monkeypatch, capsys):
+    from updater.strategies.fetchers import worldbank_wdi as m
+    d = here(m)
+    _store(d / "worldbank_wdi.parquet", ["WDI:A.B:USA", "WDI:GONE:USA"])
+    monkeypatch.setattr(m, "_country_map", lambda: {"US": "USA"})
+    monkeypatch.setattr(m, "_list_indicators", lambda: ["A.B"])
+    monkeypatch.setattr(m, "_get_json", lambda url, params, **k: [
+        {"pages": 1}, [{"value": 2.0, "countryiso3code": "USA", "date": "2001"}]])
+    res = m.update(UNIT, None)
+    assert res.status == "ok" and "list note: 1 held" in res.error, res.error
+    assert "not asked: GONE" in capsys.readouterr().out
