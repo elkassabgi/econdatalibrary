@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { ORIGIN_CONFIG, execSql, newPersist, start, withBindings } from "./_harness.ts";
 import { BEA_REGIONAL_TABLES, replacedBy } from "../src/replacedIds.ts";
 
-const MANY = BEA_REGIONAL_TABLES.filter((t) => !["SAINC4", "SQINC4"].includes(t));       // 103 tables: more than one statement
+const MANY = BEA_REGIONAL_TABLES.filter((t) => !["SAINC4", "SQINC4"].includes(t));       // 103 tables: more than D1 takes as bound values
 const W = (tid: string, week: string, place: string) => `ksh_stadat:KSH:${tid}:${week}:${place}`;
 const LIVE_WEEK = W("nep0068", "2. 8 January 2018 14 January 2018", "Baranya county");
 const ROWS = [
@@ -29,8 +29,9 @@ test("the BEA tables: 105, in order, each one once", () => {
 });
 
 /** A catalogue that has every id except the ones in `out`. */
-const catalogue = (out: string[]) => ({ REPLACED_IDS: "bea,ksh_stadat", CATALOG: { prepare: () => ({ bind: (...ids: string[]) =>
-  ({ all: async () => ({ results: ids.filter((id) => !out.includes(id)).map((series_id) => ({ series_id, title: null })) }) }) }) } }) as never;
+const catalogue = (out: string[]) => ({ REPLACED_IDS: "bea,ksh_stadat", CATALOG: { prepare: () => ({ bind: (list: string) =>
+  ({ all: async () => ({ results: (JSON.parse(list) as string[]).filter((id) => !out.includes(id))
+    .map((series_id) => ({ series_id, title: null, start_date: "2014-12-29", end_date: "2026-06-22" })) }) }) }) } }) as never;
 
 test("ksh_stadat: the week in the id gives one new id and the Monday", async () => {
   const cases: [string, string][] = [
@@ -53,6 +54,11 @@ test("ksh_stadat: the week in the id gives one new id and the Monday", async () 
     W("nep0068", "1. 32 January 2018 7 January 2018", "Baranya county"),   // no such day
     W("nep0068", "9. 30 February 2018 7 March 2018", "Baranya county"),
     W("nep0068", "1. 1 Januar 2018 7 January 2018", "Baranya county"),
+    W("nep0068", "1. 1 January 1900 7 January 1900", "Baranya county"),    // a real week before the series begins
+    W("nep0068", "27. 29 June 2026 5 July 2026", "Baranya county"),        // and one after its end
+    W("nep0068", "1. 1 January 2018 99 Foo 1234", "Baranya county"),       // no such end
+    W("nep0068", "1. 1 January 2018 9 January 2018", "Baranya county"),    // an end after the Monday of the next week
+    W("nep0068", "1. 3 January 2018 2 January 2018", "Baranya county"),    // an end before the start
     W("nep0070", "1. 1 January 2018 7 January 2018", "Baranya county"),    // another table
     "ksh_stadat:KSH:nep0068:1. 1 January 2018 7 January 2018",             // no place
     "ksh_stadat:KSH:nep0068:Baranya county",                               // the new form
@@ -92,7 +98,7 @@ test("both routes and the bundle, with the rules on, one on, and off", { timeout
       await env.CATALOG.prepare("INSERT INTO source VALUES (?, ?, 'https://example.org', 'pd', 'Source', NULL)").bind(s, s).run();
     for (const id of ROWS) {
       await env.CATALOG.prepare("INSERT INTO series (series_id, source_id, title, license_id, start_date, end_date, last_updated) " +
-        "VALUES (?, ?, ?, 'pd', '2001-12-31', '2020-12-31', '2026-01-01')").bind(id, id.split(":")[0], `Title of ${id}`).run();
+        "VALUES (?, ?, ?, 'pd', '2014-12-29', '2024-12-31', '2026-01-01')").bind(id, id.split(":")[0], `Title of ${id}`).run();
     }
   });
   type Gone = { error: string; series_id: string; detail: string; new_ids: string[]; obs_date?: string };
@@ -140,7 +146,7 @@ test("both routes and the bundle, with the rules on, one on, and off", { timeout
 
     const many = await on.both("bea:1:01000");
     assert.equal(many.status, 410);
-    assert.deepEqual(many.gone().new_ids, MANY.map((x) => `bea:${x}:1:01000`), "all tables, also those of the second statement");
+    assert.deepEqual(many.gone().new_ids, MANY.map((x) => `bea:${x}:1:01000`), "all tables in one question");
     assert.match(many.gone().detail, /and 93 more, see new_ids/);
     assert.ok(many.gone().detail.length < 1500, `one text for a person: ${many.gone().detail.length}`);
 
@@ -156,6 +162,7 @@ test("both routes and the bundle, with the rules on, one on, and off", { timeout
     for (const id of ["bea:50:0100", "bea:SAINC4:51:01000", "bea:NIPA:1", "bea:x50:01000", "bls:3:05002",
                       W("nep0068", "2. 1 January 2018 7 January 2018", "Baranya county"),
                       W("nep0070", "1. 1 January 2018 7 January 2018", "Baranya county"),
+                      W("nep0068", "1. 1 January 1900 7 January 1900", "Baranya county"),
                       W("nep0068", "1. 1 January 2018 7 January 2018", "Atlantis county")]) await unknown(on, id);
 
     const bundle = JSON.parse((await on.get("/v1/bundle?ids=" +

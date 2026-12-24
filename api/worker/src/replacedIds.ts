@@ -19,10 +19,10 @@ import { json, dbForSeries, notFound, sourceOf } from "./util.ts";
 interface Old {
   /** Every new id that the old one can have, in the order in which they are shown. */
   ids: string[];
-  /** The date of the row in the new series, when the old id was one date only. */
+  /** The date of the row in the new series, when the old id was one date only. The new series must reach over it. */
   obs_date?: string;
 }
-interface NewId { series_id: string; title: string | null }
+interface NewId { series_id: string; title: string | null; start_date: string | null; end_date: string | null }
 interface Rule {
   /** What the old id says; null = not an old id of this source. */
   read(seriesId: string): Old | null;
@@ -61,17 +61,24 @@ const bea: Rule = {
 // ---- ksh_stadat: in two tables of deaths by week each week was a "series" with one value. The number, the start and the
 // end of the week stand in the old id: ksh_stadat:KSH:nep0068:1. 1 January 2018 7 January 2018:Baranya county
 // The same rule in Python: week_key() in jobs/ingest_ksh_stadat.py. The number of the week and the written start must
-// belong together (ISO week); if they do not, nobody knows which week is meant, and there is no answer from here.
-const KSH_OLD = /^ksh_stadat:KSH:(nep0065|nep0068):(\d{1,2})\. (\d{1,2}) ([A-Za-z]+) (\d{4}) \d{1,2} [A-Za-z]+ \d{4}:(.+)$/;
+// belong together (ISO week); if they do not, nobody knows which week is meant, and there is no answer from here. The written
+// end must be a day of that week or the Monday after it: KSH wrote week 20 of 2024 with 8 days.
+const KSH_OLD = /^ksh_stadat:KSH:(nep0065|nep0068):(\d{1,2})\. (\d{1,2}) ([A-Za-z]+) (\d{4}) (\d{1,2}) ([A-Za-z]+) (\d{4}):(.+)$/;
 const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
 const DAY = 86_400_000;
 
-/** The Monday of the ISO week of a written day, when that week has this number; else null. */
-function mondayOfWeek(week: number, day: number, month: string, year: number): string | null {
+/** A written day as milliseconds; null = no such day. */
+function written(day: string, month: string, year: string): number | null {
   const m = MONTHS.indexOf(month.toLowerCase().replace(/^febuary$/, "february"));          // KSH writes "Febuary" at places
-  const at = new Date(Date.UTC(year, m, day));
-  if (m < 0 || year < 1800 || at.getUTCMonth() !== m || at.getUTCDate() !== day) return null;
-  const monday = at.getTime() - ((at.getUTCDay() + 6) % 7) * DAY;
+  const at = new Date(Date.UTC(Number(year), m, Number(day)));
+  return m >= 0 && Number(year) >= 1800 && at.getUTCMonth() === m && at.getUTCDate() === Number(day) ? at.getTime() : null;
+}
+
+/** The Monday of the ISO week of a written start, when that week has this number and the written end fits; else null. */
+function mondayOfWeek(week: number, start: number | null, end: number | null): string | null {
+  if (start === null || end === null) return null;
+  const monday = start - ((new Date(start).getUTCDay() + 6) % 7) * DAY;
+  if (end < start || end > monday + 7 * DAY) return null;
   const thursday = new Date(monday + 3 * DAY);                                             // the ISO year is that of the Thursday
   const n = Math.floor((thursday.getTime() - Date.UTC(thursday.getUTCFullYear(), 0, 1)) / DAY / 7) + 1;
   return n === week ? new Date(monday).toISOString().slice(0, 10) : null;
@@ -79,8 +86,8 @@ function mondayOfWeek(week: number, day: number, month: string, year: number): s
 const ksh: Rule = {
   read(id) {
     const m = KSH_OLD.exec(id);
-    const obs_date = m && mondayOfWeek(Number(m[2]), Number(m[3]), m[4], Number(m[5]));
-    return obs_date ? { ids: [`ksh_stadat:KSH:${m[1]}:${m[6]}`], obs_date } : null;
+    const obs_date = m && mondayOfWeek(Number(m[2]), written(m[3], m[4], m[5]), written(m[6], m[7], m[8]));
+    return obs_date ? { ids: [`ksh_stadat:KSH:${m[1]}:${m[9]}`], obs_date } : null;
   },
   say: (list, _n, old) => `This series number is closed. It was one week of a weekly series, with one value. That value is now ` +
     `in the series ${list}, on the date ${old.obs_date}.`,
@@ -89,7 +96,6 @@ const ksh: Rule = {
 const RULES: ReadonlyMap<string, Rule> = new Map([["bea", bea], ["ksh_stadat", ksh]]);
 
 // ---- shared ----------------------------------------------------------------------------------------------------------
-const PER_STATEMENT = 90;                                    // D1 takes at most 100 bound values
 const NAMED = 10;                                            // `detail` is one text for a person; `new_ids` has all
 
 /** The rule and what it reads in the id; null = the source has no rule, or it is off, or this is not an old id. */
@@ -108,18 +114,19 @@ export async function replacedBy(seriesId: string, env: Env): Promise<Replaced |
   const hit = ruleFor(seriesId, env);
   if (!hit) return null;
   const { rule, old } = hit;
-  const titles = new Map<string, string | null>();
-  for (let i = 0; i < old.ids.length; i += PER_STATEMENT) {
-    const part = [seriesId, ...old.ids.slice(i, i + PER_STATEMENT)];
-    const r = await dbForSeries(env, seriesId)
-      .prepare(`SELECT series_id, title FROM series WHERE series_id IN (${part.map(() => "?").join(",")})`)
-      .bind(...part).all<NewId>();
-    for (const x of r.results ?? []) titles.set(x.series_id, x.title);
-  }
-  if (titles.has(seriesId)) return null;                     // the old id lives
-  const new_ids = old.ids.filter((id) => titles.has(id));
+  // one question for all ids, by primary key; the list is ONE bound value, because D1 takes at most 100 of them
+  const r = await dbForSeries(env, seriesId)
+    .prepare("SELECT series_id, title, start_date, end_date FROM series WHERE series_id IN (SELECT value FROM json_each(?))")
+    .bind(JSON.stringify([seriesId, ...old.ids])).all<NewId>();
+  const rows = new Map((r.results ?? []).map((x) => [x.series_id, x]));
+  if (rows.has(seriesId)) return null;                       // the old id lives
+  const day = old.obs_date;
+  const new_ids = old.ids.filter((id) => {
+    const x = rows.get(id);
+    return x && (day === undefined || !!x.start_date && !!x.end_date && x.start_date <= day && day <= x.end_date);
+  });
   if (!new_ids.length) return null;
-  const list = new_ids.slice(0, NAMED).map((id) => (titles.get(id) ? `${id} = ${titles.get(id)}` : id)).join("; ") +
+  const list = new_ids.slice(0, NAMED).map((id) => (rows.get(id)!.title ? `${id} = ${rows.get(id)!.title}` : id)).join("; ") +
     (new_ids.length > NAMED ? `; and ${new_ids.length - NAMED} more, see new_ids` : "");
   return { detail: rule.say(list, new_ids.length, old), new_ids, ...(old.obs_date ? { obs_date: old.obs_date } : {}) };
 }
