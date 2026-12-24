@@ -215,6 +215,7 @@ def test_when_many_flows_get_no_answer_one_small_request_says_if_it_is_the_serve
     assert sum(e["n"] for e in rig.tries().values()) <= m.DRY_FLOWS + 1
     small = [e for e in rig.net(0.55, 2.5) if e[0] == "send" and m.SMALL_PATH in e[2]]
     assert 5 <= len(small) <= 9, "it looks each 10 minutes until the server answers"
+    assert min(b[4] - a[4] for a, b in zip(small, small[1:])) >= m.NOT_SERVING_WAIT_S
 
 
 def test_slow_flows_alone_do_not_stop_the_work(rig):
@@ -223,6 +224,12 @@ def test_slow_flows_alone_do_not_stop_the_work(rig):
     assert rig.run() == "done"
     assert {f: e["n"] for f, e in rig.tries().items()} == dict.fromkeys(flows, 1)
     assert max(rig.clock.slept) < 60 and len([e for e in rig.net() if m.SMALL_PATH in str(e[2])]) == 1 + 2
+
+
+def test_flows_that_answer_do_not_lead_to_the_question(rig):
+    rig.server([f"{i}_1_DF" for i in range(10)])
+    assert rig.run() == "done"
+    assert len([e for e in rig.net() if m.SMALL_PATH in str(e[2])]) == 1
 
 
 def test_a_fault_on_our_side_of_the_line_is_not_a_closed_host(rig):
