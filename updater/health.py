@@ -21,9 +21,12 @@ import sys
 from collections import Counter
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
+from core import coverage_dates
 from . import config, registry
+from .error_text import no_request_query
 from .calendars import closed_test, daily_data_clock, holiday_test, weekends_open
 from .state import StateStore
+from .notes import REST_NOTE
 from .strategies.base import CADENCE_DAYS, NON_FAILURE_NOTES, PROBE_NOTE
 
 # A source is RED once it is this many cadence-periods past its last success / newest obs.
@@ -54,7 +57,7 @@ STALE_SERIES_DAYS = 730
 # CSV-RETRY BACKLOG (2026-11-17): a source whose OLDEST csv_retry_queue row is more than this many days old is
 # held at ATTENTION. Until then nothing read the queue: on the state copy of 2026-11-14 it held 848,541 ids in 20
 # sources, the oldest from 2026-08-23, and every one of those sources could read OK. A held id is a served CSV
-# that lags the store. NOT in the CI gate yet (gate_failures skips a row this signal alone holds): on that copy
+# that nobody has shown to be current: it MAY lag the store. NOT in the CI gate yet (gate_failures skips a row this signal alone holds): on that copy
 # 18 of the 20 sources were past 7 days, and a gate that is red every day is not read.
 CSV_RETRY_BACKLOG_DAYS = 7.0
 
@@ -476,7 +479,7 @@ def csv_retry_backlog_of(entry, now) -> "dict | None":
     elif unreadable:
         oldest += f" (enqueued time unreadable: {str(lo)[:32]})"
     return {"ids": n, "oldest_days": None if age is None else round(age, 1), "unstamped": nul,
-            "text": f"CSV-RETRY BACKLOG: {n:,} ids, {oldest} - served CSVs lag the store"}
+            "text": f"CSV-RETRY BACKLOG: {n:,} ids, {oldest} - served CSVs may lag the store"}
 
 
 # =============================================================================================== STUCK-RUN ALARM
@@ -489,7 +492,9 @@ def csv_retry_backlog_of(entry, now) -> "dict | None":
 # success clears an alarm at once and there is no memory between days (R277: a digest is not a queue of ghosts).
 #   SUCCESS      ok, no_change, or a partial that is not all-failed (a clean deferral partial is a success)
 #   NON-SUCCESS  transient_fail, definitive_fail, killed_external, or a partial whose first "(a)/(b) sub-unit(s)
-#                transient-failed | returned 200 but parsed 0 | REFUSED" has a == b, searched in the FULL note
+#                transient-failed | returned 200 but parsed 0 | REFUSED" has a == b, searched in the FULL note.
+#                NOT when the note holds a rest note (notes.REST_NOTE): such a pass asks ONLY what is lost, so
+#                "1/1 failed" is one lost table, not a dead source. Rule S names that table.
 #   NEUTRAL      window_stopped, running, and a transient_fail that reports "(+N rows)" with N > 0: a capped or
 #                hard-limited pass that merged rows is PROGRESSING, not stuck. Replayed over 60 days of runs,
 #                eurostat (capped, +3-17M rows a pass) turned this alarm on and off 4 times without it.
@@ -568,7 +573,7 @@ def read_runs(con) -> list:
     rows = [dict(zip(_RUNS_COLS, r)) for r in con.execute(
         "SELECT id, ts_utc, source_id, unit_id, status, note FROM runs ORDER BY ts_utc, id")]
     for r in rows:
-        r["note"] = strip_probe_note(r["note"])
+        r["note"] = no_request_query(strip_probe_note(r["note"]))      # cleaned on read as well
     return rows
 
 
@@ -628,6 +633,8 @@ def _stuck_ts(s):
 
 
 def _stuck_all_failed(note) -> bool:
+    if any(seg.startswith(REST_NOTE) for seg in str(note).split("; ")):
+        return False
     m = _STUCK_ALL_FAILED.search(note)
     return bool(m) and m.group(1) == m.group(2)
 
@@ -1265,6 +1272,36 @@ def upstream_claim_covers(entry, newest_obs, now) -> bool:
     return upstream_claim(entry, newest_obs, now)[0] == "live"
 
 
+def ended_csv_ids(entry, now) -> dict:
+    """{id: date checked} of the entry's LIVE `csv_ended` claims: catalogued ids whose part the publisher no longer
+    publishes in a file that it still updates (ilostat's HOW_TEMP_SEX_AGE_JBT_NB_Q#JBT_TIME_X). No derive can
+    pay such a debt: there are no rows to derive. Like upstream_verified, a claim is measured, dated and lapses:
+    checked more than UPSTREAM_RECHECK_DAYS ago, or in the future, or not readable, it covers nothing."""
+    out = {}
+    for c in entry.get("csv_ended") or []:
+        if not isinstance(c, dict) or str(c.get("checked") or "9999") > now.date().isoformat():
+            continue
+        age = _age_days(c.get("checked"), now)
+        if age is not None and age <= UPSTREAM_RECHECK_DAYS:
+            out[c.get("series_id")] = str(c.get("checked"))
+    return out
+
+
+def csv_ended_lines(rows) -> list:
+    """The excused CSV debts of a health report's source rows, as text lines; [] when there are none. One rule
+    for the health check's own output and for the daily mail: an owed CSV that a claim excuses holds no verdict,
+    so without these lines nobody would see that it is still owed."""
+    out = []
+    for r in rows:
+        for c in r.get("csv_ended") or []:
+            until = datetime.fromisoformat(c["checked"]).date() + timedelta(days=UPSTREAM_RECHECK_DAYS)
+            out.append(f"     {c['series_id']}  checked {c['checked']}, the claim lapses after {until.isoformat()}")
+    if not out:
+        return []
+    return [f"  csv debts excused because the publisher ended the part (registry csv_ended): {len(out)}. Each is "
+            f"still booked as owed, and its served CSV keeps its last rows:"] + sorted(out)
+
+
 def assess(store=None) -> dict:
     store = store or StateStore()
     now = datetime.now(timezone.utc)
@@ -1278,6 +1315,8 @@ def assess(store=None) -> dict:
         dowed.setdefault(r["source_id"], []).append(r)
     # csv_retry_queue per source, ONE GROUP BY: {source_id: (ids, oldest enqueued_utc, ids with no stamp)}
     retry_q = store.csv_retry_backlog()
+    # ids whose published CSV has dates that must not go to the catalogue: {source_id: {reason: ids}}. Shown only.
+    refused_dates = store.coverage_refused_counts()
     reg ={e["source_id"]: e for e in registry.load().get("sources", [])}
     # STUCK-RUN ALARM: computed ONCE per assess from the runs history. Shown in each row and in the table; it
     # changes NO verdict and NO gate (phase 1). An unreadable history is SAID (repeat_failure None + the error).
@@ -1653,7 +1692,13 @@ def assess(store=None) -> dict:
                 f"store — {_remedy}"] + list(attention)
             if health in ("OK", "ROTATING"):
                 health = "ATTENTION"
-        _dl = dowed.get(sid)
+        # A debt for a part that the publisher ended is carried by a dated claim, by exact id, and only when the
+        # derive found no rows for it: any other reason for the same id is still a debt.
+        _ended_claims = ended_csv_ids(e, now)
+        _ended = [{"series_id": r["series_id"], "checked": _ended_claims[r["series_id"]]}
+                  for r in dowed.get(sid, [])
+                  if r["series_id"] in _ended_claims and "zero rows matched" in str(r["reason"])]
+        _dl = [r for r in dowed.get(sid, []) if r["series_id"] not in {c["series_id"] for c in _ended}]
         if _dl:
             # PREPENDED for the same reason as the owed note: it changes the verdict.
             _ex = ", ".join(str(r["series_id"]) for r in _dl[:3])
@@ -1724,6 +1769,8 @@ def assess(store=None) -> dict:
                 attention = [backlog["text"]] + list(attention)
             else:
                 attention = list(attention) + [backlog["text"]]
+        if refused_dates.get(sid):               # a note, not a verdict: the data is right, its two dates are old
+            attention = list(attention) + ["CATALOGUE DATES: " + coverage_dates.refused_text(refused_dates[sid])]
 
         # PAUSED ON PURPOSE (2026-12-24): nothing runs this source, so its ages can only grow; RED-SLA for months
         # would say "broken" about a decision. Its own verdict, never OK and never red, with the reason FIRST and the
@@ -1763,6 +1810,9 @@ def assess(store=None) -> dict:
             # a reader can see WHICH claim is holding the source green, and when it
             # was last checked.
             "upstream_verified": (e.get("upstream_verified") or None),
+            # Booked CSV debts that a live csv_ended claim covers. csv_ended_lines prints them in this module's
+            # output and in both bodies of the daily mail, so an excused id is never silent.
+            "csv_ended": _ended,
             "n_series_tracked": len(cursors),
             "n_discontinued": len(discontinued),
             "discontinued_series": discontinued[:10],
@@ -2017,6 +2067,9 @@ def main():
         ra = "" if r.get("last_attempt_age_d") is None else f"{r['last_attempt_age_d']:.0f}d"
         print(f"{r['health']:<13} {r['source']:<18} {r['cadence'][:8]:<9} {sa:>8} {ra:>6} {oa:>8}  "
               f"{str(r['newest_obs'] or '-'):<11} {stuck_mark}{note}")
+
+    for line in csv_ended_lines(report["sources"]):      # with --red and in the gate step too
+        print(line)
 
     if "--red" in sys.argv:
         n = sum(report["summary"].get(k, 0) for k in bad)

@@ -152,7 +152,7 @@ def test_the_ftsok_gate_judges_the_sql_not_the_sliced_page():
     SQL's own answer, never the page.
 
     RE-READ 2026-12-23: the `ftsOk` flag and `merged.length > 0` are gone. The global branch
-    now always asks for the COUNT, and tries its next step only when that count is zero. An
+    reads the whole list of matches (as far as the walk goes), and tries its next step only when it is empty. An
     empty page of a search that has matches therefore keeps its engine and its total. What the
     service answers is tested in api/worker/test/catalogSearchBounded.test.ts ("a complete
     search answers an empty page with its total"); this test holds the form of the gate.
@@ -160,10 +160,10 @@ def test_the_ftsok_gate_judges_the_sql_not_the_sliced_page():
     s = _src()
     i = s.index("const runFts = async")
     branch = s[i:s.index("} else if (src) {", i)]
-    assert "total = Math.min(cp?.n ?? 0, ceil) + Math.min(cs?.n ?? 0, ceil);" in branch, (
-        "the total of a global search no longer comes from the COUNT statements")
+    assert "total = all.length;" in branch and "const want = " in branch, (
+        "the total of a global search no longer comes from the whole list of matches, before the page is cut")
     assert branch.count("if (total === 0) {") == 2, (
-        "each later step of a global search must be gated on the COUNT being zero")
+        "each later step of a global search must be gated on the list of matches being empty")
     assert not re.search(r"if \([^)\n]*(?:results|merged)\.length", branch), (
         "a step of a global search is gated on the page again; a zero-length PAGE of a "
         "successful search would change the engine and the total")

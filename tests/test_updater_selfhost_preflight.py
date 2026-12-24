@@ -127,6 +127,7 @@ def test_the_run_holds_the_writer_lock_throughout(live, monkeypatch):
     import updater
     monkeypatch.setattr(updater, "orchestrate", sys.modules["updater.orchestrate"], raising=False)
     monkeypatch.setattr(sys, "argv", ["updater.run", "--dry"])
+    monkeypatch.setenv("AQUEDUCT_LIVE_ONLY", "1")     # without it the real registry has paused sources in scope: refused
     run.main()
     assert seen == {"held": True}
     assert catalog_path._held is None, "released after the run"

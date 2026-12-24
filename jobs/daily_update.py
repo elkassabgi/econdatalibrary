@@ -39,6 +39,9 @@ def _console_safe(text: str) -> str:
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from updater.error_text import no_request_query  # noqa: E402
 RUNNER = os.path.join(ROOT, "jobs", "run_connector.py")
 STATE_FILE = os.path.join(ROOT, "data", "_last_run.json")
 
@@ -140,7 +143,7 @@ def run_connector(source, since_date, dry):
         print("  [%s] OK (%.0fs): %s" % (source, dur, _console_safe(result.stdout.strip()[-120:])), flush=True)
         return True
     else:
-        print("  [%s] FAIL: %s" % (source, _console_safe(result.stderr.strip()[-200:])), flush=True)
+        print("  [%s] FAIL: %s" % (source, _console_safe(no_request_query(result.stderr.strip())[-200:])), flush=True)
         return False
 
 
