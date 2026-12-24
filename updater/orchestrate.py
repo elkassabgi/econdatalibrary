@@ -4562,6 +4562,7 @@ def _settle_changed_set(unit, res) -> set:
     return late
 
 
+@coverage_dates.of_a_pass                    # its end books the dates that are still in memory, and unbinds the store
 def run_once(sources=None, strategies=None, cadences=None, force=False, dry=False,
              store=None, blob=None, scheduled=False):
     store = store or StateStore()
