@@ -187,11 +187,13 @@ def run(source_id: str) -> Result:
     keys, dates, vals = [], [], []
     n_bad = 0
     seen: dict = {}                     # (element, item) -> the labels of its rows in FAO's file
+    other: set = set()                  # the series of the rows that the filter leaves out
     for row in rd:
         if row_filters:
             seen.setdefault(((row.get("Element Code") or "").strip(), (row.get("Item Code") or "").strip()), set()).add(
                 " / ".join((row.get(c) or "").strip() for c in row_filters))
             if any((row.get(c) or "").strip() != w for c, w in row_filters.items()):
+                other.add(f"{prefix}:" + ".".join((row.get(c) or "").strip() for c in cols))
                 continue
         v = (row.get("Value") or "").strip()
         y = (row.get("Year Code") or row.get("Year") or "").strip()
@@ -241,6 +243,13 @@ def run(source_id: str) -> Result:
                   f"then change row_filters and known_labels in _faostat_maps/{source_id}.json. Refusing.", flush=True)
             tally.structural_unit(f"{code}: the labels of the row filter changed at FAO: {'; '.join(faults)}")
             return finalize(tally, before, None, source=source_id)
+    # A published series that FAO gives under other labels only (fao_gf: 7 areas of 72332) keeps its stored rows and gets
+    # no new ones. The note of the pass says so; it is no reason to stop the others.
+    kept = sorted((other & known) - built)
+    if kept:
+        print(f"[faostat] {source_id}: not renewed, stored rows kept, FAO has only other labels for these {len(kept)} "
+              f"series: {', '.join(kept)}", flush=True)
+        tally.kept = f"{len(kept)} series not renewed: FAO has only other labels for them"
 
     if known:
         # EXPANSION CEILING. The id check below confirms we still cover what we

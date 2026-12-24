@@ -55,7 +55,7 @@ def run(tmp_path, monkeypatch):
                for e, i, a in known}
         monkeypatch.setattr(F, "_get", lambda *a, **k: z.getvalue())
         monkeypatch.setattr(F, "_catalog_ids", lambda s: ids)
-        F.run(source)
+        go.note = F.run(source).error
         t = pq.read_table(str(tmp_path / f"{source}.parquet")).to_pylist()
         return {(r["series_key"].split(":")[1], r["obs_date"].year): r["value"] for r in t}
     return go
@@ -100,6 +100,17 @@ def test_the_other_filtered_sources_keep_their_label_and_stop_at_a_split(run, tm
     rows = [(AREA, 2025, T1, 7), (AREA, 2025, UN, 8)]
     refused(run, tmp_path, r"new label for 5110\.6751", rows + [(AREA, 2025, BIO, 9)], known=[AREA], source=source)
     assert list(run(rows, known=[AREA], source=source).values()) == [7.0]
+
+
+def test_an_area_with_only_other_labels_keeps_its_rows_and_is_named(run, capsys):
+    """As the 7 areas of 72332: no biomass row at FAO. It stops nothing, its rows stay, and the pass says it."""
+    alone = ("72332", "6751", "65")
+    assert run(FILE + [(alone, 2020, BIO, 4)], known=(AREA, NET, alone)) == {**GOOD, ("72332.6751.65", 2020): 4.0}
+    assert "not renewed" not in run.note
+    capsys.readouterr()
+    assert run(FILE + [(alone, 2025, T1, 9), (alone, 2025, LITTER, 9)], known=(AREA, NET, alone)) == {**GOOD, ("72332.6751.65", 2020): 4.0}
+    assert "1 series not renewed" in run.note
+    assert "these 1 series: FAO_GF:72332.6751.65" in capsys.readouterr().out
 
 
 def test_a_filter_column_that_is_gone_is_refused(run, tmp_path):

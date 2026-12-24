@@ -353,6 +353,8 @@ class Tally:
         self.unlisted_ids: list = []
         # "rest note: N units not asked until DATE" (rest_text), set by the cycle. finalize adds it to a partial.
         self.rest = ""
+        # One short text about stored rows that this pass could not renew (_faostat). finalize adds it to a good pass.
+        self.kept = ""
 
     def added_unit(self, n: int, label=None):
         self.attempted += 1
@@ -572,6 +574,8 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
         note += f"; {len(tally.ended_ids)} ended by the publisher"
         print(f"[{source}] ended by the publisher (_ended_tables), stored rows kept:"
               f"{_named(tally.ended_ids)}", flush=True)
+    if tally.kept:
+        note += f"; {tally.kept}"
     note += unlisted
     return Result(status=status, obs=total_rows, last_obs_date=last_obs, new_vintage="date-tail",
                   series_cursors=series_cursors, merged_rows=merged_rows, error=note)
