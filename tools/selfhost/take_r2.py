@@ -47,6 +47,8 @@ must be in the checkout. Areas that still owe a publish are named, not changed.
 --refused-versions (TSV, pinned by --refused-versions-sha256; needed for gus_dbw): versions on R2 that must not be taken:
 store, name, r2_etag, reason, signed_by, signed_utc. A newer version of the object has another ETag and is not refused.
 
+--pull: the many files of the other stores that are only behind R2, by another list. See take_r2_pull.py.
+
 rc 0 all done (dry run: all can be done); 1 a file was left alone; 2 refused.
 
     python tools/selfhost/take_r2.py --data E:/research/econfindatalibrary/data --list F:/.../signed.tsv \\
@@ -513,9 +515,20 @@ def main(argv=None) -> int:
     ap.add_argument("--program-commit", metavar="COMMIT")
     ap.add_argument("--refused-versions", metavar="TSV")
     ap.add_argument("--refused-versions-sha256", metavar="HEX")
+    ap.add_argument("--pull", action="store_true", help="the list that take_r2_pull.py makes")
+    ap.add_argument("--next-pass-utc", help="--pull: the earliest start of the next heavy pass (ISO, with zone)")
+    ap.add_argument("--workers", type=int, default=8, help="--pull")
+    ap.add_argument("--budget-s", type=float, default=110.0, help="--pull: start no new file after this time")
+    ap.add_argument("--undo", action="store_true", help="--pull: the way back")
+    ap.add_argument("--only", metavar="STORE/NAME", action="append", default=[], help="--pull: only this file of the list")
     a = ap.parse_args(argv)
     try:
         K.below_normal()
+        if a.pull:
+            import take_r2_pull                                          # noqa: PLC0415
+            return take_r2_pull.run(a)
+        if a.undo or a.only:
+            raise K.Refused("--undo and --only are for --pull")
         return run(a)
     except K.Refused as e:
         print(f"REFUSED: {e}")

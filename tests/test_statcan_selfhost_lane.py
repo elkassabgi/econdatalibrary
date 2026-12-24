@@ -1900,6 +1900,8 @@ STATCAN_REGION_WRITERS = {
                                       "must be outside the store"),
     "tools/selfhost/take_r2.py": ("refuses", "T0 o7: it DOES replace statcan parquets, by a signed list; it refuses while "
                                   "the lane runs or statcan_writer.lock is there, and after T0"),
+    "tools/selfhost/take_r2_pull.py": ("refuses", "T0 SB2: take_r2.py --pull; statcan is in SIGNED_ONLY and load_list refuses a "
+                                                  "whole list that names it, and it refuses after T0"),
     "tools/selfhost/move_temps.py": ("refuses", "T0 S4/SB3: it DOES move statcan's .tmp and .part files out of the store, "
                                      "only in the hold with the lane stopped; it refuses after T0"),
     "tools/retire_source.py": ("reserved", "owner-reserved archive-first retirement"),
