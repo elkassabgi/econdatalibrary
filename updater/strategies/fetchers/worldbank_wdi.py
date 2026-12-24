@@ -42,6 +42,7 @@ import os
 import tempfile
 import time
 import zipfile
+from email.utils import parsedate_to_datetime
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -187,7 +188,7 @@ def _from_bulk(out_dir: str, path: str, tally: Tally) -> Result:
             tally.not_listed(SOURCE, rec.items[BULK].get("gone") or [])
             tally.empty_unit(f"{BULK} is still the file of {seen}")
             last = _stored_max_year(path)
-            return finalize(tally, before, f"{last}-12-31" if last else None, source=SOURCE, merged_rows=0)
+            return _stamp_only_if_new(finalize(tally, before, f"{last}-12-31" if last else None, source=SOURCE, merged_rows=0), seen)
         rows = os.path.join(tmp, "rows.parquet")
         n_new, codes = _bulk_to_parquet(os.path.join(tmp, BULK), rows)
         if n_new < BULK_MIN_SHARE * before or not n_new:
@@ -215,6 +216,22 @@ def _from_bulk(out_dir: str, path: str, tally: Tally) -> Result:
         tally.empty_unit(BULK)
     res = finalize(tally, n, last, source=SOURCE)
     res.changed_keys = _by_indicator(changed.items())
+    return _stamp_only_if_new(res, mark)
+
+
+def _stamp_only_if_new(res: Result, mark: str) -> Result:
+    """The API can name a new release while the one file is still the old one. Then the pass read nothing of the new
+    release, and base._carry_probe would store its token: no check would ask again before the next regular date. So the
+    release is stored only when the file is not older than it. Else NO_STAMP, and the next release check starts one more pass:
+    one light request while the file has not moved. Also when one of the two dates is not known."""
+    token = current_vintage(None)
+    try:
+        if parsedate_to_datetime(mark).date() >= dt.date.fromisoformat(token.split(":", 1)[1]):
+            return res
+    except (AttributeError, IndexError, TypeError, ValueError):
+        pass
+    print(f"[{SOURCE}] {BULK} of {mark} is not shown to have the release {token}: it is asked again", flush=True)
+    res.new_vintage = NO_STAMP
     return res
 
 
