@@ -39,6 +39,13 @@ def load_settings(path: str = SETTINGS) -> dict:
     why = backup_window_fault(s["backup"])
     if why:
         raise ValueError(f"configs/desktop_passes.json: {why}")
+    written = s.get("exceptions") or {}
+    if not isinstance(written, dict):
+        raise ValueError("configs/desktop_passes.json: exceptions is not an object")
+    for sid, x in written.items():
+        why = exception_fault(x)
+        if why:
+            raise ValueError(f"configs/desktop_passes.json: the exception {sid} {why}")
     return s
 
 
@@ -360,14 +367,69 @@ def measured_here(units: dict) -> set:
     return {s for d in (units.get("days") or {}).values() for p in d.values() for s in p.get("finished") or []}
 
 
+EXCEPTION_MAX_DAYS = 90
+
+
+def exception_fault(x) -> str:
+    """What a written exception lacks, or "": a reason, who, the date of the decision, and its latest day as a number of
+    days after the switch. Without a latest day an exception could stand for ever."""
+    if not isinstance(x, dict):
+        return "is not an object"
+    bad = [k for k in ("reason", "who") if not isinstance(x.get(k), str) or not x[k].strip()]
+    if _date(x.get("date")) is None:
+        bad.append("date")
+    for key in ("latest_days_after_switch", "good_run_days_after_switch", "days_after_new_release"):
+        n = x.get(key)
+        if n is None and key != "latest_days_after_switch":
+            continue
+        if type(n) is not int or not 1 <= n <= EXCEPTION_MAX_DAYS:             # type(): True is an int for isinstance
+            bad.append(f"{key} (a whole number from 1 to {EXCEPTION_MAX_DAYS})")
+    return "has no good " + ", ".join(bad) if bad else ""
+
+
+def _date(v):
+    try:
+        return dt.date.fromisoformat(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def exceptions(settings: dict) -> dict:
-    """{source: text} of the written exceptions "no scheduler after T0"; each needs a reason, who and a date, else ""."""
-    out = {}
-    for sid, x in (settings.get("exceptions") or {}).items():
-        parts = [str((x or {}).get(k) or "").strip() for k in ("reason", "who", "date")]
-        try:
-            dt.date.fromisoformat(parts[2])
-        except ValueError:
-            parts[2] = ""
-        out[sid] = f"{parts[0]} ({parts[1]}, {parts[2]})" if all(parts) else ""
-    return out
+    """{source: text} of the written exceptions "no scheduler after T0"; "" for one that exception_fault refuses."""
+    return {sid: "" if exception_fault(x) else f"{x['reason'].strip()} ({x['who'].strip()}, {x['date']})"
+            for sid, x in (settings.get("exceptions") or {}).items()}
+
+
+def exception_verdict(settings: dict, sid: str, now: dt.datetime, cut_over: bool, last_success=None, released=None) -> tuple:
+    """(is it red, text) of one source that no pass takes, for the daily mail. Before T0 never red.
+
+    After T0 the days are counted from settings["switch_date"]. No date there, or one that cannot be right, is RED: a
+    limit that nobody can compute is no limit. On the latest day it is not yet red; from the next local day on it is.
+    `last_success`: the newest good run in the state. `released`: the UTC day (YYYY-MM-DD) since when the release watch has
+    seen a release that the store does not hold, or None when it saw none or did not look; only then the text speaks of a
+    new release."""
+    x = (settings.get("exceptions") or {}).get(sid)
+    if x is None:
+        return cut_over, "no written exception in configs/desktop_passes.json, so no latest day is decided"
+    days, why = x["latest_days_after_switch"], "; reason: " + " ".join(x["reason"].split())
+    if not cut_over:
+        return False, f"latest day: {days} days after the switch (not made yet)" + why
+    today, start = dt.date.fromisoformat(day_of(now, settings)), _date(settings.get("switch_date"))
+    if start is None or start > today:
+        fault = "is missing or is not a date" if start is None else f"({start}) is later than today"
+        return True, (f"latest day NOT KNOWN: switch_date in configs/desktop_passes.json {fault}; the limit is {days} days "
+                      f"after it" + why)
+
+    def after(n):
+        return start + dt.timedelta(days=n)
+    limits = [(after(days), f"latest day {after(days)} ({days} days after the switch)")]
+    n, good = x.get("good_run_days_after_switch"), parse_utc(last_success)
+    if n is not None and (good is None or good.date() < _date(x["date"])):
+        limits.append((after(n), f"a good run is needed by {after(n)}, none is recorded since {x['date']}"))
+    n = x.get("days_after_new_release")
+    if n is not None and released is not None:
+        since = _date(released)
+        due = since + dt.timedelta(days=n) if since else None          # a day that cannot be read is no reason to wait
+        limits.append((due, f"new release seen by the release watch since {released}: it is needed by {due or 'now'}"))
+    late = [t for due, t in limits if due is None or today > due]
+    return bool(late), "; ".join([f"TOO LATE: {t}" for t in late] + [t for _d, t in limits if t not in late]) + why

@@ -4831,15 +4831,17 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # and no state row, exactly like PROTECTED; health and the digest carry it from the registry.
             giant_lane_skipped.append(unit.source_id)
             print(f"[orchestrator] GIANT SKIP (ATTENTION) {unit.key} — registry desktop_lane: skip; not "
-                  f"attempted in a scheduled pass, so its store does NOT refresh. No current route can finish "
-                  f"it: run_local_heavy.ps1 -Only is clamped to the next CI writer and hard-stopped like this "
-                  f"pass; only -SkipCiCheck or T0 removes that. Exit: "
+                  f"attempted in a scheduled pass, so its store does NOT refresh. "
+                  + ("" if _after_t0() else
+                     "No current route can finish it: run_local_heavy.ps1 -Only is clamped to the next CI writer and "
+                     "hard-stopped like this pass; only -SkipCiCheck or T0 removes that. ") + f"Exit: "
                   f"{(unit.config or {}).get('desktop_lane_exit') or 'NOT DECLARED'}", flush=True)
             if _after_t0():
-                # C2: after T0 the pass is not clamped, so the reason for the flag may be gone.
+                # C2: after T0 the pass is not clamped. That alone does not make a complete walk possible (memory), so
+                # this line sends nobody to start one: the exception has a latest day and says what is needed.
                 print(f"[orchestrator] WARNING GIANT SKIP {unit.key}: this is AFTER T0 - the desktop pass is no "
-                      f"longer clamped to a CI writer, so this flag may now freeze a unit that could finish. "
-                      f"Re-measure and remove desktop_lane per its exit condition.", flush=True)
+                      f"longer clamped to a CI writer. The flag may stand only until the latest day of its exception "
+                      f"(configs/desktop_passes.json; the daily mail shows the day).", flush=True)
             continue
         if _opens_until is not None and _parse_now(now_utc()) >= _opens_until:
             # said once: the launcher starts turn 2 next, and the big pass again after it, when a due unit is left
@@ -5537,8 +5539,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         # holds each at ATTENTION or worse (health.assess) and the digest lists them under their own label.
         print(f"[orchestrator] GIANT SKIP (ATTENTION), not attempted in this scheduled pass: "
               f"{', '.join(sorted(set(giant_lane_skipped)))} — registry desktop_lane: skip. Their stores "
-              f"do not refresh, and no current route can finish them (-Only is clamped and hard-stopped "
-              f"like this pass). Expect ATTENTION for these until each flag's exit condition is met.",
+              f"do not refresh"
+              + ("" if _after_t0() else ", and no current route can finish them (-Only is clamped and hard-stopped "
+                                        "like this pass)") + f". Expect ATTENTION for these until each flag's exit condition is met.",
               flush=True)
     if budget_skipped:
         # LOUD, and never mistakable for a clean run: a capped run that reported only

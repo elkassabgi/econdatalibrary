@@ -196,7 +196,8 @@ def test_every_entry_of_the_registry_is_in_one_pass_or_has_a_reason():
 
 
 def test_a_written_exception_without_who_or_date_does_not_count():
-    for x in ({"reason": "r", "who": "w"}, {"reason": "r", "date": "2026-12-28"}, {"reason": "r", "who": "w", "date": "soon"}, None):
+    for x in ({"reason": "r", "who": "w"}, {"reason": "r", "date": "2026-12-28"}, {"reason": "r", "who": "w", "date": "soon"}, None,
+              {"reason": "r", "who": "w", "date": "2026-12-28"}):                # the last: no latest day
         assert P.exceptions({"exceptions": {"a": x}}) == {"a": ""}
 
 

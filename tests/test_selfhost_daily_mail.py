@@ -24,6 +24,7 @@ from core import cutover, r2_util, status_mail  # noqa: E402
 from updater import blob, health  # noqa: E402
 from updater import backup_state as bs  # noqa: E402
 from updater import desktop_passes as dp  # noqa: E402
+from updater import pass_plan  # noqa: E402
 import updater.send_digest as sd  # noqa: E402
 from updater.state import StateStore  # noqa: E402
 
@@ -102,7 +103,12 @@ def test_the_full_mail_hands_the_checks_to_the_report(mail, monkeypatch):
 
 
 # ------------------------------------------------------------------ the report after T0
-def _report(tmp_path, monkeypatch, selfhost, beat, baci=None, backup=([], "  Nightly backup: calm")):
+def _report(tmp_path, monkeypatch, selfhost, beat, baci=None, backup=([], "  Nightly backup: calm"), switched=1):
+    """`switched`: the switch was so many days ago (None = its date is not written)."""
+    settings = pass_plan.load_settings(pass_plan.SETTINGS)
+    day = pass_plan.day_of(dt.datetime.now(UTC), settings)
+    settings["switch_date"] = None if switched is None else pass_plan.add_days(day, -switched)
+    monkeypatch.setattr(pass_plan, "load_settings", lambda *a: settings)
     monkeypatch.setattr(bs, "check", lambda now, logs=None: backup)          # tests/test_backup_state.py tests the real one
     now = dt.datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     store = StateStore(str(tmp_path / "state.db"))
@@ -194,7 +200,7 @@ def test_the_gates_rows_in_the_cases_that_are_easy_to_lose(tmp_path, monkeypatch
     now = dt.datetime.now(UTC)
     monkeypatch.setattr(sd, "_split_withheld", lambda ids: ([i for i in ids if i != "hid"], 1))
     got = rows(listed=["ecb"])
-    assert len(got) == 1 and "1 in this list by their last run, 1 not named" in got[0][3], "no second row for ecb"
+    assert len(got) == 1 and "1 in this list by another row, 1 not named" in got[0][3], "no second row for ecb"
     assert "hid" not in str(got)
     monkeypatch.setattr(health, "gate_failures", lambda rep: 1 / 0)
     assert "ZeroDivisionError" in rows()[0][3], "a fault is said, never an empty list"
@@ -227,6 +233,26 @@ def test_a_good_backup_has_one_calm_line_and_no_row(flag, monkeypatch):
     out = _report(flag, monkeypatch, _doc("ok"), {"utc": "x"})
     assert "Nightly backup: calm" in out["t"] and "Nightly backup: calm" in out["h"]
     assert _first_lists(out) == ("", "")
+
+
+@pytest.mark.parametrize("switched, word", [(60, "TOO LATE: latest day"), (None, "latest day NOT KNOWN")])
+def test_an_exception_past_its_latest_day_is_in_the_first_list_of_both_bodies(flag, monkeypatch, switched, word):
+    out = _report(flag, monkeypatch, _doc("ok"), {"utc": "x"}, switched=switched)
+    held = sorted(pass_plan.load_settings()["exceptions"])
+    for body in _first_lists(out):
+        for sid in held:
+            assert sid in body, sid
+        assert body.count(word) == len(held)
+    assert f"{len(held)} need attention" in out["s"] and "All systems normal" not in out["h"]
+    assert out["t"].count("GIANT SKIP (RED)") == len(held) and "GIANT SKIP (ATTENTION)" not in out["t"]
+
+
+def test_a_source_with_a_row_for_its_latest_day_gets_no_second_one_from_the_gate(flag, monkeypatch):
+    monkeypatch.setattr(sd, "_split_withheld", lambda ids: (ids, 0))
+    sid = "unctad_biotrademerch"
+    _verdict(flag, {"source": sid, "health": "ATTENTION"})
+    text, _html = _first_lists(_report(flag, monkeypatch, _doc("red"), {"utc": "x"}, switched=60))
+    assert sum(sid in line for line in text.splitlines()) == 1 and "1 in this list by another row" in text
 
 
 def test_a_backup_check_that_breaks_is_red_and_before_t0_it_is_not_asked(monkeypatch):

@@ -157,7 +157,7 @@ def gate_attention_rows(selfhost, health_path, now, listed) -> list:
         own = [r for r in rep["sources"] if r["source"] in named and r["source"] not in listed]
         out = [(name, "RED", None,
                 f"{len(failing)} source(s) fail it: {len(own)} in the next rows, {len(named) - len(own)} in this list by "
-                f"their last run" + (f", {withheld} not named" if withheld else ""))]
+                f"another row" + (f", {withheld} not named" if withheld else ""))]
         for r in own:
             def days(key):
                 return "?" if r.get(key) is None else f"{r[key]:.0f}"
@@ -570,13 +570,42 @@ GUARD_BEAT_READ_S = 20.0     # the read runs in the daily job's tail; botocore's
 GUARD_BEAT_OLD_H = 2.0       # the guard publishes every 5 minutes: 2 h old means the loop is down
 
 
-def giant_lane_lines(entries, rows, now, held) -> list:
+def exception_verdicts(entries, rows, now, held, cut_over, moved=None) -> dict:
+    """{source: (is it red, text)} for each `desktop_lane: skip` source, by pass_plan.exception_verdict from its written
+    exception in configs/desktop_passes.json. `moved`: release_watch.digest_view's {(source, unit): day}. Settings that
+    cannot be read are red after T0 for every such source: nobody knows its latest day then."""
+    from updater import pass_plan                                     # noqa: PLC0415
+    sids = [e["source_id"] for e in entries or [] if held(e)]
+    if not sids:
+        return {}
+    good, seen = {}, {}
+    for r in rows:
+        if r[3] and str(r[3]) > good.get(r[0], ""):
+            good[r[0]] = str(r[3])
+    for (sid, _uid), day in (moved or {}).items():
+        seen[sid] = min(day, seen.get(sid, day))
+    try:
+        settings = pass_plan.load_settings()
+        return {s: pass_plan.exception_verdict(settings, s, now, cut_over, good.get(s), seen.get(s)) for s in sids}
+    except Exception as e:                                            # noqa: BLE001 - said, for each source
+        return {s: (cut_over, f"latest day NOT KNOWN: configs/desktop_passes.json could not be used "
+                              f"({type(e).__name__}: {str(e)[:160]})") for s in sids}
+
+
+def exception_rows(selfhost, verdicts) -> list:
+    """AFTER T0: one row of the FIRST list for each source whose exception is past its latest day, or has none that can be
+    computed, in the shape of gate_attention_rows. [] before T0."""
+    return [] if selfhost is None else [(s, "RED", None, text) for s, (red, text) in sorted(verdicts.items()) if red]
+
+
+def giant_lane_lines(entries, rows, now, held, verdicts=None) -> list:
     """Text lines for the registry `desktop_lane` sources, or [] when none is declared.
 
     Its OWN section, not the first-pass crawlers' (their 6-h write clock measures a crawler, the wrong
     measurement here; review AR-467 C4). A `skip` source is labelled GIANT SKIP (ATTENTION): the scheduled
-    desktop pass never attempts it, so its store does not refresh and no current route can finish a turn. A
-    `last` source is still attempted, after every other unit. `rows` are the unit_state rows main() reads
+    desktop pass never attempts it, so its store does not refresh. After it stands its latest day and the reason
+    (`verdicts`, from exception_verdicts); past that day the label says RED. A `last` source is still
+    attempted, after every other unit. `rows` are the unit_state rows main() reads
     (source_id, status, last_obs_date, last_success_utc, ...); `held` is health.giant_skip_held, so the digest
     and the health gate use one rule."""
     flagged = sorted((e["source_id"], e) for e in (entries or []) if e.get("desktop_lane") in ("skip", "last"))
@@ -599,10 +628,13 @@ def giant_lane_lines(entries, rows, now, held) -> list:
                 age = (now - t).total_seconds() / 86400.0
             except (ValueError, TypeError):
                 age = None
-        label = "GIANT SKIP (ATTENTION)" if held(e) else "ordered LAST"
+        red, limit = (verdicts or {}).get(sid) or (False, None)
+        label = ("GIANT SKIP (RED)" if red else "GIANT SKIP (ATTENTION)") if held(e) else "ordered LAST"
         seen = (f"last success {age:5.1f}d ago" if age is not None
                 else f"last success unreadable ({str(ts)[:25]})" if ts else "never succeeded")
         out.append(f"     {label:22} {sid:30} {seen} (cadence {e.get('cadence') or '?'})")
+        if limit:
+            out.append(f"          {limit}")
     return out + [""]
 
 
@@ -1215,18 +1247,24 @@ def main(selfhost=None):
     else:
         _gpub = gus_dbw_beat_lines(_beat, dt.datetime.now(dt.timezone.utc))
     _gpub = list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
-    # GIANT UNITS: computed once, rendered in both bodies (same reason as fp). An unreadable rule is SAID, never a
-    # silently empty section: a desktop_lane: skip store does not refresh on the scheduled pass.
-    try:
-        from updater.health import giant_skip_held                    # noqa: PLC0415
-        _giant = giant_lane_lines(_entries, rows, dt.datetime.now(dt.timezone.utc), giant_skip_held)
-    except Exception as _ge:                                          # noqa: BLE001
-        _giant = [f"  giant units: could not be listed ({type(_ge).__name__}) - the scheduled desktop pass "
-                  f"skips every registry desktop_lane: skip source (ATTENTION); check them by hand", ""]
     # RELEASE WATCH (updater/release_watch.py, phase 1: the unctad trio): computed ONCE from the beat and this run's
     # state.db (read-only), rendered in both bodies; its per-unit verdict also rides on the stuck alarm's lines.
     _relw = release_watch_view(_beat, STATE, _gated_ids(), dt.datetime.now(dt.timezone.utc))
     _release = _relw["lines"]
+    # GIANT UNITS: computed once, rendered in both bodies (same reason as fp). An unreadable rule is SAID, never a
+    # silently empty section: a desktop_lane: skip store does not refresh on the scheduled pass. After the release watch:
+    # a new release that it saw moves the latest day.
+    try:
+        from updater.health import giant_skip_held                    # noqa: PLC0415
+        _now_g = dt.datetime.now(dt.timezone.utc)
+        _limits = exception_verdicts(_entries, rows, _now_g, giant_skip_held, selfhost is not None, _relw.get("moved"))
+        _giant = giant_lane_lines(_entries, rows, _now_g, giant_skip_held, _limits)
+        limit_rows = exception_rows(selfhost, _limits)
+    except Exception as _ge:                                          # noqa: BLE001
+        _giant = [f"  giant units: could not be listed ({type(_ge).__name__}) - the scheduled desktop pass "
+                  f"skips every registry desktop_lane: skip source (ATTENTION); check them by hand", ""]
+        limit_rows = [] if selfhost is None else [("giant units", "RED", None, f"their latest days could not be computed "
+                                                                              f"({type(_ge).__name__})")]
     # STUCK-RUN ALARM (updater/health.py repeat_failures): computed ONCE from the runs history over its OWN read-only
     # connection, rendered FIRST in both bodies. Not read from health.json: this step runs `if: always()`, also when
     # health wrote no verdict. An unreadable input (no state.db, no runs table, no registry) is SAID, never an empty
@@ -1364,7 +1402,7 @@ def main(selfhost=None):
         bad = [r for r in bad if r[0] in _live_ids]
 
     # a pass that did not run, or a check that did not answer, is never "OK" (after T0 nothing else would say it)
-    own_rows = backup_rows + baci_attention_rows(selfhost)
+    own_rows = backup_rows + baci_attention_rows(selfhost) + limit_rows
     healthy = (run_status.lower() == "success" and not bad and state_err is None and not own_rows
                and not any("ATTENTION" in l for l in _machine))
 
@@ -1430,9 +1468,11 @@ def main(selfhost=None):
     attention = [r for r in warn if r not in progress]
     # COMPUTED ONCE, rendered in BOTH bodies, at the top of the first list: a health gate that is red or gave no answer
     # (after T0 only). Its sources count as "need attention"; its own row does not.
+    _by_run = {r[0] for r in attention + bad}
     gate_rows = gate_attention_rows(selfhost, os.path.join(os.path.dirname(STATE), "health.json"), _now,
-                                    {r[0] for r in attention + bad})
-    n_attention = len(attention) + max(0, len(gate_rows) - 1) + len(own_rows)
+                                    _by_run | {r[0] for r in limit_rows})
+    n_attention = (len(attention) + max(0, len(gate_rows) - 1) + len(own_rows)
+                   - sum(r[0] in _by_run for r in limit_rows))                      # a source counts once
     gate_rows = gate_rows + own_rows           # one block of rows in both bodies: what no source's last run says
     # COMPUTED ONCE, rendered in BOTH bodies (state_not_saved_note above holds the rule).
     not_saved = state_not_saved_note(os.environ.get("PULL_STATE_OUTCOME"), os.environ.get("PUSH_STATE_OUTCOME"),
@@ -1630,8 +1670,8 @@ def main(selfhost=None):
             esc(l.strip()) for l in _paused if l.strip()))
     if _giant:
         notes_html += _note("<b>giant units</b><br>" + "<br>".join(
-            f"<b style='color:{amber};'>{esc(l.strip())}</b>" if "ATTENTION" in l else esc(l.strip())
-            for l in _giant if l.strip()))
+            f"<b style='color:{red if '(RED)' in l else amber};'>{esc(l.strip())}</b>"
+            if "(RED)" in l or "ATTENTION" in l else esc(l.strip()) for l in _giant if l.strip()))
     if _ended:                                  # the HTML body
         notes_html += _note("<br>".join(esc(l.strip()) for l in _ended if l.strip()))
     if _nodata:                                 # the same lines as the text body

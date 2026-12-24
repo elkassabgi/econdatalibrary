@@ -1,0 +1,179 @@
+"""Each source that no pass takes has a latest day (T0 plan, step S15): the pass plan refuses an exception without one, and
+the daily mail shows the day and is red after it. The days are counted from `switch_date`; after T0 no date there is red."""
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import json
+import os
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+from core import cutover  # noqa: E402
+from updater import health, pass_plan as P, registry, release_watch as rw, send_digest as sd  # noqa: E402
+from updater.state import StateStore, now_utc  # noqa: E402
+
+UTC = dt.timezone.utc
+X = {"reason": "it needs a run", "who": "w", "date": "2026-12-24", "latest_days_after_switch": 45,
+     "good_run_days_after_switch": 14, "days_after_new_release": 7}
+S = {"timezone": "America/Chicago", "switch_date": "2027-01-01", "exceptions": {"a": X, "u": {**{k: X[k] for k in (
+    "reason", "who", "date")}, "latest_days_after_switch": 3}}}
+GOOD = "2027-01-02T00:00:00+00:00"
+
+
+def _noon(day):
+    return dt.datetime.fromisoformat(day + "T18:00:00+00:00")
+
+
+def _v(day, sid="a", settings=S, cut=True, good=GOOD, released=None):
+    return P.exception_verdict(settings, sid, _noon(day), cut, good, released)
+
+
+# ---- the day itself --------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("sid, day, red", [("u", "2027-01-03", False), ("u", "2027-01-04", False), ("u", "2027-01-05", True),
+                                           ("a", "2027-02-14", False), ("a", "2027-02-15", False), ("a", "2027-02-16", True)])
+def test_before_on_and_after_the_latest_day(sid, day, red):
+    got, text = _v(day, sid)
+    assert got is red and text.startswith("TOO LATE: ") is red, text
+    assert f"latest day {'2027-01-04' if sid == 'u' else '2027-02-15'}" in text and "reason: it needs a run" in text
+
+
+def test_the_day_ends_at_midnight_in_the_zone_of_the_passes():
+    for utc, red in (("2027-01-05T05:59:00+00:00", False), ("2027-01-05T06:00:00+00:00", True)):
+        assert P.exception_verdict(S, "u", dt.datetime.fromisoformat(utc), True)[0] is red, utc
+
+
+@pytest.mark.parametrize("value", [None, "", "soon", "2027-13-01", 20270101, "2027-01-04"])
+def test_after_t0_a_switch_date_that_is_missing_or_cannot_be_right_is_red(value):
+    s = {**S, "switch_date": value}
+    red, text = _v("2027-01-03", settings=s)
+    assert red and "latest day NOT KNOWN" in text and "switch_date" in text and "45 days after it" in text
+    assert _v("2027-01-03", settings={k: v for k, v in S.items() if k != "switch_date"})[0]
+
+
+@pytest.mark.parametrize("value", [None, "2020-01-01"])
+def test_before_t0_nothing_is_red_and_the_number_of_days_is_shown(value):
+    red, text = _v("2026-12-28", settings={**S, "switch_date": value}, cut=False)
+    assert not red and "45 days after the switch (not made yet)" in text
+
+
+def test_a_source_without_a_written_exception_is_red_after_t0_only():
+    assert _v("2027-01-02", "nobody")[0] is True and _v("2027-01-02", "nobody", cut=False)[0] is False
+
+
+# ---- the good run and the new release --------------------------------------------------------------------------------
+@pytest.mark.parametrize("good, day, red", [(None, "2027-01-15", False), (None, "2027-01-16", True), (GOOD, "2027-01-16", False),
+                                            ("2026-11-28T00:00:00+00:00", "2027-01-16", True), ("junk", "2027-01-16", True)])
+def test_a_good_run_since_the_decision_is_needed_by_its_own_day(good, day, red):
+    got, text = _v(day, good=good)
+    assert got is red and ("a good run is needed by 2027-01-15" in text) is (good != GOOD), text
+
+
+@pytest.mark.parametrize("released, day, red", [("2027-01-10", "2027-01-17", False), ("2027-01-10", "2027-01-18", True),
+                                                ("?", "2027-01-02", True), (None, "2027-01-18", False)])
+def test_a_new_release_moves_the_limit_only_when_the_watch_saw_it(released, day, red):
+    got, text = _v(day, released=released)
+    assert got is red and ("new release" in text) is (released is not None), text
+
+
+def test_a_source_that_no_program_asks_the_publisher_for_has_no_word_about_a_release():
+    assert "release" not in _v("2027-01-03", "u", released="2026-12-23")[1]
+
+
+# ---- the file --------------------------------------------------------------------------------------------------------
+def test_the_real_file_has_a_day_for_each_source_that_no_pass_takes():
+    s = P.load_settings()
+    skip = {e["source_id"] for e in registry.load()["sources"] if health.giant_skip_held(e)}
+    assert set(s["exceptions"]) == skip and "switch_date" in s
+    accepted = {"unctad_tradefoodprocbycat": 45, "unctad_tradefoodcatbyproc": 45, "unctad_biotrademerch": 45, "usda": 3}
+    for k, x in s["exceptions"].items():                                       # a source may leave; a day may not grow
+        assert x["latest_days_after_switch"] <= accepted[k], k
+    watched = {sid for sid, _uid in rw.PHASE1_UNITS}
+    assert {k for k, x in s["exceptions"].items() if "days_after_new_release" in x} <= watched, "only what a program asks"
+
+
+@pytest.mark.parametrize("key, value", [("reason", None), ("reason", " "), ("reason", 5), ("who", ""), ("date", "soon"),
+                                        ("latest_days_after_switch", None), ("latest_days_after_switch", 0),
+                                        ("latest_days_after_switch", 91), ("latest_days_after_switch", "45"),
+                                        ("latest_days_after_switch", True), ("good_run_days_after_switch", "x"),
+                                        ("days_after_new_release", 0)])
+def test_the_pass_plan_refuses_an_exception_that_lacks_something(tmp_path, key, value):
+    s = json.loads(open(P.SETTINGS, encoding="ascii").read())
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps(s), encoding="ascii")
+    P.load_settings(str(path))                                                                    # control
+    bad = copy.deepcopy(s)
+    bad["exceptions"]["unctad_biotrademerch"][key] = value
+    path.write_text(json.dumps(bad), encoding="ascii")
+    with pytest.raises(ValueError, match=f"unctad_biotrademerch has no good {key}"):
+        P.load_settings(str(path))
+    assert P.exceptions(bad)["unctad_biotrademerch"] == "" and P.exceptions(s)["unctad_biotrademerch"]
+
+
+@pytest.mark.parametrize("value", [["a"], {"a": "text"}])
+def test_exceptions_of_another_shape_are_refused(tmp_path, value):
+    s = {**json.loads(open(P.SETTINGS, encoding="ascii").read()), "exceptions": value}
+    (tmp_path / "s.json").write_text(json.dumps(s), encoding="ascii")
+    with pytest.raises(ValueError, match="is not an object"):
+        P.load_settings(str(tmp_path / "s.json"))
+
+
+# ---- the mail's parts ------------------------------------------------------------------------------------------------
+ENTRIES = [{"source_id": "a", "desktop_lane": "skip", "cadence": "weekly"}, {"source_id": "u", "desktop_lane": "skip"},
+           {"source_id": "z"}]
+ROWS = [("a", "ok", None, "2026-11-01T00:00:00+00:00"), ("a", "ok", None, GOOD), ("u", "ok", None, None)]
+
+
+def test_the_lines_and_the_rows_say_the_same(monkeypatch):
+    monkeypatch.setattr(P, "load_settings", lambda: S)
+    now = _noon("2027-01-10")
+    got = sd.exception_verdicts(ENTRIES, ROWS, now, health.giant_skip_held, True, {("a", "_all"): "2027-01-09", ("a", "b"): "2027-01-08"})
+    assert set(got) == {"a", "u"} and got["u"][0] and not got["a"][0]
+    assert "since 2027-01-08" in got["a"][1] and "good run" not in got["a"][1], "the first day, and the newest success"
+    lines = "\n".join(sd.giant_lane_lines(ENTRIES, ROWS, now, health.giant_skip_held, got))
+    assert "GIANT SKIP (ATTENTION) a " in lines and "latest day 2027-02-15" in lines
+    assert "GIANT SKIP (RED)" in lines and "TOO LATE: latest day 2027-01-04" in lines
+    rows = sd.exception_rows({"day": "x"}, got)
+    assert [r[:2] for r in rows] == [("u", "RED")] and "TOO LATE" in rows[0][3]
+    assert sd.exception_rows(None, got) == [], "before T0 the first list has no such row"
+
+
+def test_settings_that_cannot_be_used_are_red_after_t0(monkeypatch):
+    monkeypatch.setattr(P, "load_settings", lambda: (_ for _ in ()).throw(ValueError("the exception a has no good who")))
+    for cut in (True, False):
+        got = sd.exception_verdicts(ENTRIES, ROWS, _noon("2027-01-10"), health.giant_skip_held, cut)
+        assert {r for r, _t in got.values()} == {cut} and "no good who" in got["a"][1]
+
+
+def test_the_release_watch_gives_the_day_of_a_move_and_nothing_for_one_that_stands_still():
+    now, (sid, uid), other = _noon("2027-01-10"), rw.PHASE1_UNITS[0], rw.PHASE1_UNITS[1]
+    p0, p1 = "10003|2025-03-18T13:57:58", "10003|2027-01-08T10:00:00"
+    first = {"to": p0, "from": None, "since_utc": "2026-12-01T00:00:00Z", "initial": True}
+    base = {"last_probe_ok": True, "last_probe_utc": rw.iso(now), "last_ok_probe_utc": rw.iso(now), "cnc_days": 0}
+    units = {rw.unit_key(sid, uid): {**base, "last_p": p1, "first_seen_utc": "2027-01-08T12:00:00Z", "events": [
+                 first, {"from": p0, "to": p1, "since_utc": "2027-01-08T12:00:00Z"}]},
+             rw.unit_key(*other): {**base, "last_p": p0, "first_seen_utc": "2026-12-01T00:00:00Z", "events": [first]}}
+    beat = {"utc": rw.iso(now), "release_watch": {"units": units, "pending": {}, "run": {"rc": 0, "last_ok_started_utc": rw.iso(now)}}}
+    assert rw.digest_view(beat, [], None, set(), now, 2.0, 30.0)["moved"] == {(sid, uid): "2027-01-08"}
+    stamped = [(sid, uid, "10002|2024-01-01T00:00:00"), (*other, p0)]
+    assert rw.digest_view(beat, stamped, None, set(), now, 2.0, 30.0)["moved"] == {(sid, uid): "2027-01-08"}
+    assert rw.digest_view(beat, [(sid, uid, p1)], None, set(), now, 2.0, 30.0)["moved"] == {}
+    assert rw.digest_view({"unreadable": "x"}, [], None, set(), now, 2.0, 30.0)["moved"] == {}
+
+
+# ---- the sentence that was false after T0 ----------------------------------------------------------------------------
+def test_after_t0_health_does_not_say_that_no_route_can_finish(tmp_path, monkeypatch):
+    store = StateStore(str(tmp_path / "state.db"))
+    store.upsert_unit("usda", "_all", strategy="x", cadence="weekly", status="ok", last_success_utc=now_utc(), last_attempt_utc=now_utc())
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
+
+    def text():
+        return next(r for r in health.assess(store)["sources"] if r["source"] == "usda")["attention"][0]
+    assert "no current route can finish a turn" in text()
+    (tmp_path / "CUTOVER").write_text("")
+    after = text()
+    assert after.startswith("GIANT SKIP (registry desktop_lane: skip)") and "Exit: Owner" in after
+    assert "no current route" not in after and "clamped" not in after and "giant units section" in after

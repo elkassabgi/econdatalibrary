@@ -855,7 +855,7 @@ def sec_edgar_runner(guard_path: str = GUARD, root: str = ROOT) -> tuple[bool, s
 # "second" (turn 2) takes some sources of the small pass again on the same day, so it is not a second scheduler.
 LAUNCHER_LISTS = (("--pass", "small"), ("--pass", "big"))    # the lister's arguments, one tuple per pass after T0
 # A source that needs no scheduler: id -> the reason and who decided it. A decision, never a way to make this pass. With the
-# real registry the written exceptions of configs/desktop_passes.json are added (each with a reason, who and a date).
+# real registry the written exceptions of configs/desktop_passes.json are added (each with a reason, who, a date and a latest day).
 POST_T0_NO_SCHEDULE: dict = {}
 # B39's runner of the daily mail (updater/send_digest.py) and the health gate (updater.health), on the guard loop -IfDue
 DAILY_GATE_RUNNER = "tools/selfhost/run_daily_gate.ps1"
@@ -1089,7 +1089,7 @@ def post_t0_backup(root: str = ROOT, guard_copy: str | None = None) -> tuple[boo
         from updater import pass_plan
         pass_plan.load_settings(os.path.join(root, "configs", "desktop_passes.json"))
     except (OSError, ValueError, KeyError) as e:
-        problems.append(f"the hours of the backup: {type(e).__name__}: {e}")
+        problems.append(f"the settings of the passes and the backup: {type(e).__name__}: {e}")
     for rel, needs in BACKUP_PARTS.items():
         try:
             text = code(os.path.join(root, *rel.split("/")))

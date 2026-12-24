@@ -5464,8 +5464,8 @@ sources:
   desktop_lane: skip
   desktop_lane_exit: >-
     Owner: the project owner. Remove when a turn can finish inside its route - a streamed assembly of the
-    spilled release, a window or Deadline on its update, or T0 removing the pass clamp (the orchestrator
-    warns on every skip after T0).
+    spilled release, or a window or Deadline on its update. T0 alone is not enough: it removes the pass clamp, not
+    the memory that a complete walk needs. The latest day is in configs/desktop_passes.json (exceptions).
   review: true
   adapter:
     vintage_signal: GET /api/reportMetadata/US.TradeFoodProcByCat -> version|lastUpdated
@@ -5499,8 +5499,8 @@ sources:
   desktop_lane: skip
   desktop_lane_exit: >-
     Owner: the project owner. Remove when a turn can finish inside its route - a streamed assembly of the
-    spilled release, a window or Deadline on its update, or T0 removing the pass clamp (the orchestrator
-    warns on every skip after T0).
+    spilled release, or a window or Deadline on its update. T0 alone is not enough: it removes the pass clamp, not
+    the memory that a complete walk needs. The latest day is in configs/desktop_passes.json (exceptions).
   review: true
   adapter:
     vintage_signal: GET /api/reportMetadata/US.TradeFoodCatByProc -> version|lastUpdated
