@@ -2006,6 +2006,11 @@ def gate_failures(report: dict) -> list[str]:
             and not r.get("csv_retry_backlog_hold") and not r.get("csv_drain_crash_hold")]
 
 
+def _crash_line(row: dict) -> str:
+    """The line of the drain crash. For a paused source it is not the first one."""
+    return next(t for t in row["attention"] if t.startswith("CSV RETRY DRAIN: last crash"))
+
+
 def _judged_here(row: dict) -> bool:
     """False only when the CLOUD gate meets a source that runs somewhere else."""
     if execution_location() != "cloud":
@@ -2207,7 +2212,7 @@ def main():
         if drain:
             print(f"\nCSV RETRY DRAIN, A CRASH ({len(drain)} row(s) held at ATTENTION; shown, NOT gated):")
             for r in drain:
-                print(f"  {r['source']:<36} {r['attention'][0]}")
+                print(f"  {r['source']:<36} {_crash_line(r)}")
         fails = gate_failures(report)
         ndh = [r for r in report["sources"] if r.get("no_data_hold")]
         if ndh:

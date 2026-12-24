@@ -122,3 +122,22 @@ def test_a_source_with_a_retired_key_form_stays_paused_until_its_fold_is_named()
     ended = [{k: v for k, v in e.items() if k != "paused"} for e in entries]
     assert "imf_gfssoo_direct" in _waits_for_its_fold(ended, dims, {}), "control: the pause ends without the fold"
     assert "imf_gfssoo_direct" not in _waits_for_its_fold(ended, dims, {"imf_gfssoo_direct": "2027-01-10, DONE.json"})
+
+
+def test_the_error_of_the_owed_texts_is_printed_without_a_key(monkeypatch, capsys):
+    import contextlib
+
+    from core import catalog_path
+    from updater.strategies.fetchers import cepii_baci
+
+    def fail():
+        raise RuntimeError("GET https://host.example/a?apikey=PLANTED123 failed")
+    monkeypatch.setattr(runmod, "_selfhost_preflight", lambda a: True)
+    monkeypatch.setattr(catalog_path, "writer_lock", contextlib.nullcontext)
+    monkeypatch.setattr(orchestrate, "run_once", lambda **k: [])
+    monkeypatch.setattr(registry, "load", lambda: {"sources": []})
+    monkeypatch.setattr(cepii_baci, "write_owed_texts", fail)
+    monkeypatch.setattr(sys, "argv", ["run"])
+    runmod.main()
+    out = capsys.readouterr().out
+    assert "texts: not tried - RuntimeError: GET https://host.example/a" in out and "PLANTED123" not in out
