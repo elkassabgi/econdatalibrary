@@ -11,7 +11,7 @@ S13 can rename them BEFORE FORWARD is committed (review R1165).
 
 PLACES.txt is a local file, never committed (this repository is public): one parent folder per line, `leave <folder>`
 for a checkout that must keep its file, `#` for a comment. With no parent folder at all the tool refuses: the worktrees
-alone are not the search.
+alone are not the search. It refuses also when a folder that is given does not exist, and names it.
 
 WHERE IT LOOKS. Every git worktree of the econ repository (`git worktree list`), each folder one level below the
 parents, with the usual names of a clone inside it (INSIDE), and every worktree of each clone found there. It lists one
@@ -119,9 +119,7 @@ def checkouts(trees: list, parents: list, also: list) -> tuple:
         try:
             with os.scandir(p) as it:
                 kids = [e.path for e in it if e.is_dir()]
-        except FileNotFoundError:
-            continue                                         # a parent that is gone holds no checkout
-        except OSError:
+        except OSError:                                      # main() refused an absent one; it can go while this runs
             bad.append(p)
             continue
         cand += [os.path.join(k, i) if i else k for k in kids for i in INSIDE]
@@ -300,6 +298,9 @@ def main(argv=None) -> int:
         parents += a.parents
         if not parents:
             raise ValueError("no parent folder is given (--places or --parents)")
+        absent = [p for p in [*parents, *leave, *a.also] if not os.path.isdir(p)]
+        if absent:                                           # a typing fault would hide a folder from the search
+            raise ValueError("these folders do not exist: " + ", ".join(absent))
         trees = worktrees(a.repo)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"refused: {e}", file=sys.stderr)

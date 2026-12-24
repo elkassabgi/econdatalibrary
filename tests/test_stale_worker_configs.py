@@ -158,6 +158,16 @@ def test_the_places_file_gives_the_parents_and_the_folder_to_leave(world, capsys
     assert sw.main([*base, "--places", str(p)]) == 2
 
 
+@pytest.mark.parametrize("line", ["{gone}", "leave {gone}"])
+def test_a_folder_of_the_places_file_that_does_not_exist_stops_the_run_with_its_name(world, capsys, line):
+    p, out, gone = world.tmp / "places.txt", world.tmp / "l.tsv", world.tmp / "typing_fault"
+    p.write_text(f"{world.par}\n" + line.format(gone=gone) + "\n", encoding="utf-8")
+    base = ["--repo", str(world.live), "--live", str(world.live), "--out", str(out)]
+    assert sw.main([*base, "--places", str(p)]) == 2 and not out.exists()
+    assert str(gone) in capsys.readouterr().err
+    assert sw.main([*base, "--parents", str(world.par), "--also", str(gone)]) == 2
+
+
 @pytest.mark.parametrize("text, cls", [
     (OLD + '[vars]\nFORWARD = "on"\n[env.p]\nname = "econdl-api"\n', "RENAME"),     # an env gets no top-level vars
     (OLD + '[vars]\nFORWARD = "on"\n[env.p]\nname = "econdl-api"\n[env.p.vars]\nFORWARD = "on"\n', "CURRENT"),
