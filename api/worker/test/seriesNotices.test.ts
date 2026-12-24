@@ -161,7 +161,7 @@ test("the check of the file finds each planted fault, and never prints a series 
     ["not ASCII", { made: { ...N("x"), text: "caf\u00e9" } }, /plain ASCII/],
     ["number without a scope", { made: { ...N("x"), series: 3 } }, /without a scope/],
     ["two for the whole source", { made: [N("x"), N("y")] }, /more than one notice/],
-    ["a source that is not public", { closed: N("x") }, /this source is not public/],
+    ["a source that is not public", { made: N("x"), closed: [N("x"), { ...N("closed"), more: 1 }] }, /^entry 2 of the file: this source is not public; it is not named here$/],
     ["withheld series", part({ ids: ["made:A", "made:SECRET"] }, 2), /not public/],
   ];
   for (const [name, file, want] of cases) {

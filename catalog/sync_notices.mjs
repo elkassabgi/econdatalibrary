@@ -26,15 +26,16 @@ export async function hiddenBy(list) {
 /** Every fault of the file as a line of text; [] when it is good. `hidden` = hiddenBy(...). */
 export function faults(file, hidden) {
   const out = [];
-  for (const [name, entry] of Object.entries(file)) {
-    const source = name, list = Array.isArray(entry) ? entry : [entry];
+  for (const [at, [source, entry]] of Object.entries(file).entries()) {
+    // first, before any line that has the name: the log of CI is public
+    if (hidden(source + ":")) { out.push(`entry ${at + 1} of the file: this source is not public; it is not named here`); continue; }
+    const list = Array.isArray(entry) ? entry : [entry];
     if (!list.length) out.push(`${source}: an empty list`);
     if (list.filter((n) => !n.scope).length > 1) out.push(`${source}: more than one notice for the whole source`);
     list.forEach((n, i) => {
       const bad = (why) => out.push(`${source}, notice ${i + 1}: ${why}`);
       for (const k of ["title", "text", "action"]) if (typeof n[k] !== "string" || !ASCII.test(n[k]) || n[k] !== n[k].trim()) bad(`${k} must be plain ASCII text in one line`);
       for (const k of only(n, ["title", "text", "action", "scope", "series"])) bad(`unknown field '${k}'`);
-      if (hidden(source + ":")) return bad("this source is not public");
       if (!("scope" in n)) { if ("series" in n) bad("'series' without a scope"); return; }
       const s = n.scope;
       if (typeof s !== "object" || s === null || Array.isArray(s)) return bad("scope must be an object");
