@@ -1591,6 +1591,9 @@ sources:
   live: true   # promoted 2026-08-09: fetcher present, licence CONFIRMED cleared,
                 # current_vintage('_all') -> 'eia:29:88013ae02e284de2' (29/29 datasets)
   run_location: local
+  # A run takes about an hour (3,716.7 s, state copy of 2026-11-06), and many desktop passes have less than 90 minutes.
+  # Due only when the last success is 21.6 h old, so a pass that starts sooner leaves that hour to the other sources.
+  slot_day: false
   scripts:
   - jobs/ingest_eia.py
   strategy: bulk_snapshot_if_changed

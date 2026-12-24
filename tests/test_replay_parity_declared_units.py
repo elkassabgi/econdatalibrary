@@ -118,11 +118,12 @@ def _iso_ts(ts: float) -> str:
 class Harness:
     """run_once on a virtual clock over one planted state file; the replay's book loaded from that file."""
 
-    def __init__(self, tmp_path, monkeypatch, sc=A):
+    def __init__(self, tmp_path, monkeypatch, sc=A, hour=7):
         self.mp, self.sc = monkeypatch, sc
         self.cad, self.decl = sc["cadence"], sc["declared"]
         # virtual time ends well before the wall clock: last_turn_utc ignores kills dated after datetime.now()
-        t0 = int((dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=20)).timestamp())
+        # at 07Z: all passes are then in one slot day (06Z to 06Z), so the pencil does not depend on the time of the test run
+        t0 = int((dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=20)).replace(hour=hour, minute=0, second=0).timestamp())
         self.clock = _Clock(t0)
         self.db_path = str(tmp_path / "state.db")
         self.store = StateStore(self.db_path)
@@ -263,8 +264,8 @@ PASSES_B = ((14, None), (14, 6 * 3600))
 PASSES_R = ((100, None), (100, 6 * 3600), (100, 6 * 3600))
 
 
-def _passes(tmp_path, monkeypatch, capsys, sc=A, passes=PASSES_A):
-    h = Harness(tmp_path, monkeypatch, sc)
+def _passes(tmp_path, monkeypatch, capsys, sc=A, passes=PASSES_A, hour=7):
+    h = Harness(tmp_path, monkeypatch, sc, hour)
     out = []
     for budget, gap in passes:
         if gap:
@@ -298,6 +299,13 @@ def test_the_planted_passes_are_the_pencil_figures(tmp_path, monkeypatch, capsys
     assert p3["ran"] == ["imt"] and p3["budget_skipped"] == [("big", 100.0)] and "cen" in p3["not_due"]
     assert [x[1:] for x in p3["rows"]] == [("imt", "partial", 90 * 60.0)] and p3["end_min"] == 90.0
     assert p3["state"]["imt"][0] == "partial" and p3["state"]["imt"][2] == p2["state"]["imt"][2]   # success kept
+
+
+def test_a_daily_unit_is_read_again_after_the_slot_day_changed(tmp_path, monkeypatch, capsys):
+    """Scenario R from 02Z: `small` ends at 02:05Z. Pass 2 (about 08Z) is in the next slot day, but only 6 h later: not due.
+    Pass 3 (about 14Z) is 12 h later: due, by run_once and by the replay."""
+    _h, out = _passes(tmp_path, monkeypatch, capsys, R, PASSES_R, hour=2)
+    assert [("small" in p["ran"], "small" in r["ran"]) for p, r in out] == [(True, True), (False, False), (True, True)]
 
 
 def test_the_non_turn_pencil(tmp_path, monkeypatch, capsys):
