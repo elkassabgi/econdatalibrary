@@ -4528,7 +4528,7 @@ def _pay_dead_pass(unit, blob, store, ids: set) -> None:
     """On a cloud runner, after a turn that stored nothing: make the CSVs that _book_dead_pass queued. The drain after the
     loop does not run there, because a runner has only the files of its own pass; these files were fetched for this. Other
     queued ids are not touched. What is not made stays queued, for the unit's next changed pass or the workstation's pass."""
-    if not ids:
+    if not ids or _served_by_lane(unit.source_id):
         return
     try:                                                 # skip: these ids can stand behind more others than one drain takes
         _drain_csv_retry_queue(unit, blob, store,

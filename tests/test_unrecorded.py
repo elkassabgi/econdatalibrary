@@ -202,8 +202,9 @@ def paying(tmp_path, monkeypatch):
     store.close()
 
 
-def test_a_runner_pays_the_dead_pass_and_leaves_the_other_queued_ids(paying):
+def test_a_runner_pays_the_dead_pass_and_leaves_the_other_queued_ids(paying, monkeypatch):
     """Their files are not on the runner: a try there only counts a failure."""
+    from updater import orchestrate
     before = paying.queue()
     paying.derive(lambda ids: {"put": 1, "put_ids": ["cnb:B"], "failed": ["cnb:C"], "failed_reasons": {"cnb:C": "planted"}})
     paying.pay({"cnb:B", "cnb:C"})
@@ -211,6 +212,9 @@ def test_a_runner_pays_the_dead_pass_and_leaves_the_other_queued_ids(paying):
     assert paying.queue() == {"cnb:OLD": before["cnb:OLD"], "cnb:C": before["cnb:C"] + 1}
     paying.pay(set())
     assert len(paying.asked) == 1, "a full re-derive names no id"
+    monkeypatch.setattr(orchestrate, "_served_by_lane", lambda s: s == "cnb")
+    paying.pay({"cnb:C"})
+    assert len(paying.asked) == 1, "a lane makes the CSVs of its source"
 
 
 def test_that_payment_finds_its_ids_behind_a_long_queue_and_keeps_the_cap(paying, monkeypatch):
