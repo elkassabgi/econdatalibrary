@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 
@@ -179,7 +180,7 @@ def test_a_source_without_a_series_owes_nothing(run, tmp_path):
     run(2)
     run(9, die="after the replace")
     got = run(9, mode="no series")
-    assert got["full"] == [] and got["queue"] == [] and not got["notes"]
+    assert got["made"] == [] and got["full"] == [] and got["queue"] == [] and not got["notes"]
 
 
 # ---- the note itself
@@ -188,6 +189,7 @@ def test_a_source_without_a_series_owes_nothing(run, tmp_path):
 def notes(tmp_path, monkeypatch):
     monkeypatch.setenv("AQUEDUCT_BACKEND", "local")
     monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(config, "STATE_DB", str(tmp_path / "state" / "state.db"))
     yield tmp_path / "state" / "unrecorded"
     unrecorded.end(recorded=False)
 
@@ -240,6 +242,15 @@ def test_names_that_are_not_known_or_too_many(notes, monkeypatch, changes):
     assert got["files"] == ["clean_full/src/T.parquet"] and not got["all_named"]
 
 
+def test_the_names_of_all_files_together_have_the_limit(notes, monkeypatch):
+    monkeypatch.setattr(unrecorded, "NAMES_MAX", 5)
+    unrecorded.begin("src", "_all")
+    for i in range(3):
+        unrecorded.before_write(P.replace("T.", f"T{i}."), _changes([f"{i}a", f"{i}b"]))
+    got = unrecorded.read("src", "_all")
+    assert len(got["keys"]) == 4 and not got["all_named"] and len(got["files"]) == 3
+
+
 def test_a_cut_last_line_says_nothing_and_a_damaged_one_says_unknown(notes):
     unrecorded.begin("src", "_all")
     unrecorded.before_write(P, _changes(["a"]))
@@ -269,6 +280,50 @@ def test_no_note_no_write(notes, tmp_path, monkeypatch):
         with pytest.raises(TransientError):
             m(str(p), t.set_column(2, "value", pa.array([2.0])), mode="merge", dedup_keys=["series_key", "obs_date"])
         assert p.read_bytes() == before
+
+
+def test_the_state_is_on_the_disk_before_the_note_goes(notes, tmp_path, monkeypatch):
+    """A loss of power at the moment when the note goes: what was flushed by then holds the row that takes its place."""
+    from updater.state import StateStore
+    store, flushed, removed = StateStore(config.STATE_DB), {}, []
+    real_sync, real_remove = os.fsync, os.remove
+
+    def sync(fd):
+        real_sync(fd)
+        for end in ("", "-wal"):
+            with open(config.STATE_DB + end, "rb") as f:
+                flushed[end] = f.read()
+
+    def remove(p):
+        if str(p).endswith(".jsonl"):
+            for end, body in flushed.items():
+                (tmp_path / f"after.db{end}").write_bytes(body)
+            con = sqlite3.connect(tmp_path / "after.db")
+            removed.append(con.execute("SELECT COUNT(*) FROM runs").fetchone()[0])
+            con.close()
+        real_remove(p)
+    _dies("a")
+    dead = unrecorded.read("src", "_all")
+    store.log_run("src", "_all", "ok")
+    monkeypatch.setattr(os, "fsync", sync)
+    monkeypatch.setattr(os, "remove", remove)
+    unrecorded.booked(dead)
+    assert removed == [1]
+    unrecorded.begin("src", "_all")
+    unrecorded.before_write(P, _changes(["a"]))
+    store.log_run("src", "_all", "ok")
+    unrecorded.end(recorded=True)
+    assert removed == [1, 2]
+    store.close()
+
+
+def test_a_state_that_cannot_be_flushed_keeps_the_note(notes, monkeypatch):
+    def full(_path):
+        raise OSError(28, "no space")
+    _dies("a")
+    monkeypatch.setattr(unrecorded, "commits_to_disk", full)
+    unrecorded.booked(unrecorded.read("src", "_all"))
+    assert unrecorded.read("src", "_all")
 
 
 @pytest.mark.parametrize("source", ["bea", "wid", "statcan", "unctad_gni"])
@@ -301,10 +356,11 @@ def test_the_list_of_own_marks_is_the_fetchers_that_have_one():
 class _R2:
     """The five calls of R2Blob that are used, over a dict."""
     def __init__(self):
-        self.held, self.lists = {}, 0
+        self.held, self.lists, self.sent, self.age_h = {}, 0, [], 24.0
 
     def put_atomic(self, key, data, **_k):
         self.held[key] = data
+        self.sent.append(len(data))
 
     def get(self, key):
         return self.held.get(key)
@@ -317,7 +373,7 @@ class _R2:
 
     def list_modified(self, prefix):
         self.lists += 1
-        return [(k, dt.datetime.now(dt.timezone.utc)) for k in sorted(self.held) if k.startswith(prefix)]
+        return [(k, dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=self.age_h)) for k in sorted(self.held) if k.startswith(prefix)]
 
 
 @pytest.fixture
@@ -391,6 +447,42 @@ def test_a_note_that_its_own_run_paid_meanwhile_is_no_debt(r2):
     assert unrecorded.read("src", "_all") is None
 
 
+def test_the_note_of_a_run_that_can_still_live_is_not_read(r2, tmp_path):
+    _dies("a")
+    for r2.age_h, seen in ((unrecorded.LIVE_H - 0.1, False), (unrecorded.LIVE_H + 0.1, True)):
+        unrecorded.pass_begins()
+        assert bool(unrecorded.read("src", "_all")) is seen
+
+
+def test_the_mail_counts_no_turn_that_could_not_read_a_note_of_r2(r2, tmp_path):
+    from updater.state import StateStore
+    _dies("a")
+    state = StateStore(str(tmp_path / "state.db"))
+    state.log_run("src", "_all", "ok")
+    state.log_run("src", "_all", "ok")
+    state.close()
+    r2.age_h = 1.0
+    assert unrecorded.mail_lines(str(tmp_path / "state.db"))[0] == []
+    r2.age_h = unrecorded.LIVE_H + 1
+    assert unrecorded.mail_lines(str(tmp_path / "state.db"))[0]
+
+
+def test_many_files_do_not_send_the_whole_note_each_time(r2):
+    unrecorded.begin("src", "_all")
+    for i in range(1000):
+        unrecorded.before_write(P.replace("T.", f"T{i:04}."), _changes([f"a series name of the usual length {i}"]))
+    whole = sum(map(len, r2.held.values()))
+    assert len(r2.sent) == 1000 and max(r2.sent) < unrecorded.PART_BYTES + 200
+    assert 3 < len(r2.held) < 12 and sum(r2.sent) < 1000 * unrecorded.PART_BYTES and whole > 5 * unrecorded.PART_BYTES
+    unrecorded.end(recorded=False)
+    unrecorded.pass_begins()
+    dead = unrecorded.read("src", "_all")
+    assert len(dead["keys"]) == 1000 and dead["all_named"]
+    unrecorded.booked(dead)
+    unrecorded.state_saved(r2)
+    assert not r2.held
+
+
 def test_a_pass_lists_the_notes_once(r2):
     for unit in "abc":
         assert unrecorded.read("src", unit) is None
@@ -458,6 +550,7 @@ def test_the_mail_is_red_only_after_two_turns(notes, tmp_path):
     state = StateStore(str(tmp_path / "state.db"))
     state.log_run("src", "_all", "transient_fail")
     state.log_run("src", "_all", "locked")               # no turn
+    state.log_run("src", "_all", "transient_fail", note="detect:no answer")       # it did not come as far as the note
     red, wait = unrecorded.mail_lines(str(tmp_path / "state.db"))
     assert red == [] and any("src/_all" in x and "1 turn(s)" in x for x in wait)
     state.log_run("src", "_all", "transient_fail")

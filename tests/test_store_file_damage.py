@@ -85,6 +85,27 @@ def test_a_file_that_another_program_holds_is_not_damaged(store, monkeypatch):
     assert blob.row_count(store) == 0 and not blob.unreadable_text()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="a lock of Windows; elsewhere it does not stop a reader")
+@pytest.mark.parametrize("part", ["all", "footer", "a byte of the data"])
+def test_a_file_with_a_locked_part_is_not_damaged(store, part):
+    """A real lock: pyarrow's error for it has no errno, as its error for bad content."""
+    import msvcrt
+    before, size = _bytes(store), os.path.getsize(store)
+    at, n = {"all": (0, size), "footer": (size - 8, 8), "a byte of the data": (100, 1)}[part]
+    with open(store, "rb+") as f:
+        f.seek(at)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, n)
+        try:
+            with pytest.raises(OSError) as e:
+                merge.merge_and_write(store, _table(5), mode="merge", dedup_keys=KEYS)
+            assert not isinstance(e.value, StoreFileUnreadable) and not blob.unreadable_text()
+        finally:
+            f.seek(at)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, n)
+    assert _bytes(store) == before
+    merge.merge_and_write(store, _table(5), mode="merge", dedup_keys=KEYS)
+
+
 # ---- the guards
 
 @pytest.mark.parametrize("harm", [_zeros, _bad_body])

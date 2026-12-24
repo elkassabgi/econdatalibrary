@@ -670,7 +670,7 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
             existing = (fsblob.read_table(out_path)
                         if mode == "merge" and fsblob.exists(out_path) else None)
         except Exception as e:                               # noqa: BLE001
-            if fsblob.is_damage(e):                          # the footer is good and the data is not
+            if fsblob.is_damage(e, out_path):                # the footer is good and the data is not
                 raise fsblob.note_unreadable(out_path, e) from e
             raise
     else:
@@ -998,7 +998,7 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
                 old_rows = pq.read_metadata(local_src).num_rows
                 ex_schema = pq.read_schema(local_src)
             except Exception as e:                           # noqa: BLE001
-                if fsblob.is_damage(e):
+                if fsblob.is_damage(e, local_src):
                     raise fsblob.note_unreadable(out_path, e) from e
                 raise
             order = list(ex_schema.names)

@@ -114,12 +114,23 @@ def unreadable_text() -> str:
     return f"{STORE_UNREADABLE_NOTE}: {', '.join(names[:10])}{more} ({_UNREADABLE[names[0]]})".replace(";", ",")
 
 
-def is_damage(e: BaseException) -> bool:
+def is_damage(e: BaseException, path: str) -> bool:
     """Does this error of a read say that the file itself is bad? Not: absent, held by another program, too many open
-    files, or (under r2) a fault of the connection. pyarrow's own OSError for bad content has no errno."""
-    if isinstance(e, pa.ArrowInvalid):
-        return True
-    return isinstance(e, OSError) and e.errno in (None, errno.EIO) and _r2_routed() is None
+    files, or (under r2) a fault of the connection. pyarrow's own OSError for bad content has no errno, and neither has the
+    one for a file of which another program has locked a part: so the file is read once more without pyarrow."""
+    if _r2_routed() is not None:
+        return isinstance(e, pa.ArrowInvalid)
+    if not (isinstance(e, pa.ArrowInvalid) or isinstance(e, OSError) and e.errno in (None, errno.EIO)):
+        return False
+    try:
+        with open(path, "rb") as f:
+            while f.read(1 << 24):
+                pass
+    except (PermissionError, FileNotFoundError):
+        return False
+    except OSError:
+        pass
+    return True
 
 
 def exists(path: str) -> bool:
@@ -534,7 +545,7 @@ def stored_rows(path: str) -> int:
     except FileNotFoundError:                                            # taken away since the question above
         return 0
     except Exception as e:                                               # noqa: BLE001
-        if r2 is None and not is_damage(e):                              # under r2 the bytes are here already
+        if r2 is None and not is_damage(e, path):                              # under r2 the bytes are here already
             raise
         raise note_unreadable(path, e) from e
 
@@ -626,7 +637,8 @@ class LocalBlob:
         try:
             with open(tmp, "wb") as f:
                 f.write(data)
-            _to_disk(tmp)
+            if p.endswith(".parquet"):                 # a store file; a CSV can be made again, and there are many of them
+                _to_disk(tmp)
             os.replace(tmp, p)  # atomic publish, same guarantee as write_table_atomic
         finally:
             if os.path.exists(tmp):

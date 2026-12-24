@@ -10,8 +10,9 @@ orchestrate.run_once removes the note after it has recorded the unit, and only i
 there when the unit's turn begins is of a pass that died: its series go to csv_retry_queue, or, if their names are not known,
 the source owes a full re-derive (_book_dead_pass), and the note is removed after that.
 
-ONE NOTE FOR A TURN OF A UNIT, <source>__<unit>__<turn>.jsonl. The turn is in the name, so that two runs that work the same
-unit on R2 never write one object; the reader takes all notes of the unit. JSON lines: {"file": ..., "keys": [...] or null}.
+ONE NOTE FOR A TURN OF A UNIT, <source>__<unit>__<turn>-<part>.jsonl. The turn is in the name, so that two runs that work the
+same unit on R2 never write one object; the reader takes all notes of the unit. An object of R2 cannot be added to, so it is
+sent again with each line; after PART_BYTES the next part begins, or the bytes would grow with the square. JSON lines: {"file": ..., "keys": [...] or null}.
 null = not known: a file that is new or replaced as a whole, or more than NAMES_MAX names. A last line that is cut was being
 written when the process died, before its file was put in place: it says nothing.
 
@@ -19,6 +20,13 @@ WHERE. Beside state.db: <STATE_DIR>/unrecorded/. When the store is on R2, on R2 
 runner is thrown away, and a pass on the workstation writes the same store. Never in a store folder: the copy tools list
 those. A note holds nothing that is true only on R2 or only on one machine (the file's name starts at the store's root), so a
 note of R2 that is copied to <STATE_DIR>/unrecorded/ under the same name is read there like one that was written there.
+
+THE NOTE IS REMOVED ONLY WHEN THE STATE IS ON THE DISK (state.commits_to_disk): the queue rows that take its place must
+survive a loss of power too. If that flush fails, the note stays, and the next turn makes the same CSVs again.
+
+TWO RUNS AT ONE TIME, on R2 only: the lease is in the state.db of each machine, so a second run could read the note of a run
+that still lives, make the CSV from the old file and remove the note. So a note of R2 is read only LIVE_H hours after its
+last write; no unit works that long. A local note has no such wait, because all runs of that machine share one lease.
 
 ON R2 A RECORD COUNTS ONLY WHEN state.db IS SAVED. The state goes to R2 at the end of the run, and that save can be refused
 (another writer won): then all records of the run are gone. So on R2 a note that is paid is only put on a list on this
@@ -40,15 +48,18 @@ from urllib.parse import quote, unquote
 
 from . import blob, config
 from .errors import TransientError
+from .state import commits_to_disk
 
 NAMES_MAX = 50_000                           # as the cursors of one pass (_common.CURSOR_CAP); above it the note names files only
 R2_PREFIX = "_aqueduct/unrecorded/"
+PART_BYTES = 16_384                          # R2: a part that is longer than this gets no more lines
+LIVE_H = 12.0                                # R2: a note that was written less than so many hours ago can be of a living run
 TURNS = 2                                    # after so many turns of its source a note must be gone (mail_lines)
 # their marks are read by the fetcher itself, or by the statcan lane. The unctad sources share _unctad.py
 OWN_MARK = frozenset(("bea", "census", "fhfa", "imf_imts_direct", "insee_melodi", "oecd", "statcan", "usda", "wid"))
 _LOCK = threading.Lock()                     # a fetcher can merge from more than one thread
-_now: dict = {}                              # the unit in work: name, lines, names, files; {} = no note is kept
-_there: "list | None" = None                 # on R2: the notes at the start of the pass, so that a unit costs no list request
+_now: dict = {}                              # the unit in work; {} = no note is kept
+_there: "list | None" = None                 # on R2: the notes that may be read at the start of the pass, so that a unit costs no list request
 _count = dict.fromkeys(("changed", "written", "removed", "paid"), 0)
 
 
@@ -83,13 +94,18 @@ def _listed() -> list:
     return [(n, t) for n, t in found if unit_of(n)]
 
 
+def _wait_h() -> float:
+    return 0.0 if blob._r2_routed() is None else LIVE_H
+
+
 def _notes_of(source_id: str, unit_id: str) -> list:
     global _there
     if blob._r2_routed() is None:
         names = [n for n, _t in _listed()]
     else:
         if _there is None:
-            _there = [n for n, _t in _listed()]
+            old = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=LIVE_H)
+            _there = [n for n, t in _listed() if t < old]
         names = _there
     return [n for n in names if unit_of(n) == (source_id, str(unit_id))]
 
@@ -129,8 +145,8 @@ def begin(source_id: str, unit_id: str) -> None:
     with _LOCK:
         _now.clear()
         if not keeps_own_mark(source_id):
-            _now.update(name=f"{quote(source_id, safe='')}__{quote(str(unit_id), safe='')}__{uuid.uuid4().hex[:12]}.jsonl",
-                        lines=[], names=0, files=set())
+            _now.update(turn=f"{quote(source_id, safe='')}__{quote(str(unit_id), safe='')}__{uuid.uuid4().hex[:12]}",
+                        part=b"", notes=[], names=0, files=set())
 
 
 def own_mark() -> None:
@@ -152,22 +168,27 @@ def before_write(path: str, changes: "dict | None") -> None:
             return
         if keys is not None and _now["names"] + len(keys) > NAMES_MAX:
             keys = None
-        line = json.dumps({"file": file, "keys": keys}, ensure_ascii=False, default=str) + "\n"
+        line = (json.dumps({"file": file, "keys": keys}, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+        r2 = blob._r2_routed()
+        new = not _now["notes"] or (r2 is not None and len(_now["part"]) > PART_BYTES)
+        name = f"{_now['turn']}-{len(_now['notes'])}.jsonl" if new else _now["notes"][-1]
+        part = line if new else _now["part"] + line
         try:
-            r2 = blob._r2_routed()
             if r2 is not None:
-                r2.put_atomic(R2_PREFIX + _now["name"], "".join([*_now["lines"], line]).encode("utf-8"))
+                r2.put_atomic(R2_PREFIX + name, part)
             else:
                 os.makedirs(_folder(), exist_ok=True)
-                with open(_path(_now["name"]), "ab") as f:
-                    f.write(line.encode("utf-8"))
+                with open(_path(name), "ab") as f:
+                    f.write(line)
                     f.flush()
                     os.fsync(f.fileno())
         except Exception as e:                                               # noqa: BLE001
             raise TransientError(f"the note of what this pass stores could not be written ({type(e).__name__}) - "
                                  f"{file} is not replaced") from e
         _count["written"] += 1
-        _now["lines"].append(line)
+        if new:
+            _now["notes"].append(name)
+        _now["part"] = part if r2 is not None else b""
         if keys is None:
             _now["files"].add(file)
         else:
@@ -178,14 +199,20 @@ def end(recorded: bool) -> None:
     """The unit's turn is over. recorded: its record is written and its CSV step was not lost, so nothing is owed. Else the
     note stays for the next turn."""
     with _LOCK:
-        if recorded and _now.get("lines"):
-            _settle([(_now["name"], "")])
+        if recorded and _now.get("notes"):
+            _settle([(n, "") for n in _now["notes"]])
         _now.clear()
 
 
 def _settle(notes) -> None:
     """The debt of these notes [(name, etag)] is in state.db, or paid. On R2 they stay until that state is saved."""
     if blob._r2_routed() is None:
+        try:
+            commits_to_disk(config.STATE_DB)
+        except OSError as e:
+            print(f"[unrecorded] {len(notes)} note(s) stay: the state could not be flushed to the disk ({type(e).__name__})",
+                  flush=True)
+            return
         for name, _etag in notes:
             os.remove(_path(name))
             _count["removed"] += 1
@@ -266,18 +293,22 @@ def state_replaced() -> None:
 # ---- the daily mail -----------------------------------------------------------------------------------------------
 
 def mail_lines(state_path: str) -> tuple:
-    """(for the red box, for the list) of the daily mail. Red: the source had TURNS turns or more since the note was
-    written, and each of them should have read it. The others only wait for a turn, also those of a paused source."""
-    notes = [(*unit_of(n), t) for n, t in _listed()]
+    """(for the red box, for the list) of the daily mail. Red: the source had TURNS turns or more since the note could be
+    read (_wait_h), and each of them should have read it. No such turn: one that did not get the lease, one that a window
+    stopped, and one whose question to the publisher failed ('detect:', orchestrate). The others only wait for a turn, also
+    those of a paused source."""
+    notes: dict = {}
+    for n, t in _listed():
+        notes[unit_of(n)] = min(t, notes.get(unit_of(n), t))
     if not notes:
         return [], []
     red, wait = [], []
     con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True, timeout=30)  # plain-open: the updater's state.db, read-only
     try:
-        for s, u, t in notes:
+        for (s, u), t in sorted(notes.items()):
             n = con.execute("SELECT COUNT(*) FROM runs WHERE source_id=? AND unit_id=? AND ts_utc>? "
-                            "AND status NOT IN ('locked', 'window_stopped')",
-                            (s, u, t.strftime("%Y-%m-%dT%H:%M:%S+00:00"))).fetchone()[0]
+                            "AND status NOT IN ('locked', 'window_stopped') AND COALESCE(note, '') NOT LIKE 'detect:%'",
+                            (s, u, (t + dt.timedelta(hours=_wait_h())).strftime("%Y-%m-%dT%H:%M:%S+00:00"))).fetchone()[0]
             (red if n >= TURNS else wait).append(f"{s}/{u}: since {t:%Y-%m-%d %H:%M}Z, {n} turn(s) of the source after that")
     finally:
         con.close()
