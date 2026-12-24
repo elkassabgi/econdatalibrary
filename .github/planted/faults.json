@@ -692,7 +692,7 @@
   "name": "P61",
   "file": "updater/strategies/fetchers/eia.py",
   "old": "        tally.revised_unit(key)\n",
-  "new": "",
+  "new": "        pass\n",
   "test": "tests/test_csv_pending_fetchers.py"
  },
  {
