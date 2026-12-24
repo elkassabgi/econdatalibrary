@@ -51,6 +51,15 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(bea.config, "source_dir", lambda s: str(tmp_path))
     monkeypatch.setattr(bea, "api_key", lambda name: "test-key-not-real")
     monkeypatch.setattr(ig, "load_manifest", lambda: {"param_values": {}})
+    # run_once records the receipt of a pass that returned; the fake state is one entry
+    real, booked = bea.update, []
+
+    def update(unit, since):
+        res = real(unit, since)
+        booked[:] = [res.build_receipt]
+        return res
+    monkeypatch.setattr(bea, "update", update)
+    monkeypatch.setattr(bea, "_receipt", lambda: booked[0] if booked else None)
     # BEA's live table list: "cannot tell" by default, so no test reaches the network and the
     # empty-answer rule stays exactly as it was; the unlisted-table tests set their own list.
     monkeypatch.setattr(bea, "_live_tables", lambda ig_, ds, cache, stored=None: None)
@@ -68,15 +77,15 @@ def store(tmp_path, monkeypatch):
 
     def _tf(dataset, table, freqs=("A", "Q", "M"), year="ALL", strict=False):
         calls.append((dataset, table, year, strict))
-        return ["A191RC:A", "A191RC:A"], [D(y), D(y + 1)], [2.5, 3.0]
+        return ["A191RC:A", "A191RC:A"], [D(y), D(y + 1)], [2.5, 3.0], [None, None]
 
     def _fa(table, year="ALL", strict=False):
         calls.append(("FixedAssets", table, year, strict))
-        return ["K1"], [D(1990)], [5.0]
+        return ["K1"], [D(1990)], [5.0], [None]
 
     def _iip(M, year="ALL", strict=False):
         calls.append(("IIP", "all", year, strict))
-        return ["Assets:X:A"], [D(y + 1)], [8.0], ["ts-Assets:X:A"]
+        return ["Assets:X:A"], [D(y + 1)], [8.0], [None], ["ts-Assets:X:A"]
     monkeypatch.setattr(ig, "fetch_table_freq", _tf)
     monkeypatch.setattr(ig, "fetch_fixedassets", _fa)
     monkeypatch.setattr(ig, "fetch_iip", _iip)
@@ -147,7 +156,7 @@ def test_conflicting_pairs_refuse_the_merge_and_keep_the_group_owed(store):
 
 def test_an_empty_answer_for_a_window_inside_the_data_is_a_failure(store, monkeypatch):
     d, calls, y = store
-    monkeypatch.setattr(ig, "fetch_table_freq", lambda *a, **k: ([], [], []))
+    monkeypatch.setattr(ig, "fetch_table_freq", lambda *a, **k: ([], [], [], []))
     res = bea.update(None, None)
     assert res.status == "partial" and "0 rows" in (res.error or "")
     assert "NIPA/T10101.parquet" in bea.RotationCycle(str(d), ["NIPA/T10101.parquet"]).unvisited()
@@ -158,7 +167,7 @@ def test_an_empty_answer_for_a_table_BEA_no_longer_lists_is_a_named_skip(store, 
     its live TableName list does not name the table. That is not a transient failure to retry for
     ever: skipped, stored rows kept, named in the log, and the group is not left owed."""
     d, calls, y = store
-    monkeypatch.setattr(ig, "fetch_table_freq", lambda *a, **k: ([], [], []))
+    monkeypatch.setattr(ig, "fetch_table_freq", lambda *a, **k: ([], [], [], []))
     monkeypatch.setattr(bea, "_live_tables",
                         lambda ig_, ds, cache, stored=None: {f"T{i:05d}" for i in range(60)} if ds == "NIPA" else None)
     before = _rows(str(d / "NIPA" / "T10101.parquet"))
@@ -175,7 +184,7 @@ def test_an_empty_answer_for_a_table_BEA_no_longer_lists_is_a_named_skip(store, 
 def test_an_empty_answer_for_a_table_BEA_still_lists_stays_a_failure(store, monkeypatch):
     """Negative control: the table IS on BEA's live list -> the empty answer is still a failure."""
     d, calls, y = store
-    monkeypatch.setattr(ig, "fetch_table_freq", lambda *a, **k: ([], [], []))
+    monkeypatch.setattr(ig, "fetch_table_freq", lambda *a, **k: ([], [], [], []))
     monkeypatch.setattr(bea, "_live_tables",
                         lambda ig_, ds, cache, stored=None: {"T10101"} | {f"T{i:05d}" for i in range(60)})
     res = bea.update(None, None)
@@ -290,7 +299,8 @@ def test_fetch_table_freq_parses_exactly_as_the_ingest_did(monkeypatch):
                   {"SeriesCode": "X", "TimePeriod": "2026", "DataValue": "(NA)"}],
             "Q": [{"SeriesCode": "X", "TimePeriod": "2026Q1", "DataValue": "7"}], "M": []}
     monkeypatch.setattr(ig, "call", lambda **p: rows[p["Frequency"]])
-    assert ig.fetch_table_freq("NIPA", "T1") == (["X:A", "X:Q"], [D(2025), D(2026, 1, 1)], [1234.5, 7.0])
+    assert ig.fetch_table_freq("NIPA", "T1") == (
+        ["X:A", "X:A", "X:Q"], [D(2025), D(2026), D(2026, 1, 1)], [1234.5, None, 7.0], [None, "(NA)", None])
 
 
 def test_exact_duplicates_past_three_percent_merge_under_the_exact_ratio(store, monkeypatch):
@@ -300,7 +310,8 @@ def test_exact_duplicates_past_three_percent_merge_under_the_exact_ratio(store, 
     rows = [(f"S{i}:A", D(y), float(i)) for i in range(5)]
     _write(str(d / "NIPA" / "T10101.parquet"), rows + rows)          # 10 rows, 5 exact duplicates
     monkeypatch.setattr(ig, "fetch_table_freq",
-                        lambda *a, **k: ([r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows]))
+                        lambda *a, **k: ([r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows],
+                                         [None] * len(rows)))
     res = bea.update(None, None)
     assert pq.read_metadata(str(d / "NIPA" / "T10101.parquet")).num_rows == 5, (res.status, res.error)
     assert "merge refused" not in (res.error or "")
@@ -327,7 +338,7 @@ def test_a_revision_only_pass_is_a_change_and_names_the_revised_key(store, monke
     d, calls, y = store
     bea.update(None, None)                                     # first cycle
     monkeypatch.setattr(ig, "fetch_table_freq",
-                        lambda *a, **k: (["A191RC:A", "A191RC:A"], [D(y), D(y + 1)], [2.6, 3.0]))
+                        lambda *a, **k: (["A191RC:A", "A191RC:A"], [D(y), D(y + 1)], [2.6, 3.0], [None, None]))
     res = bea.update(None, None)
     assert res.status == "ok" and res.changed_keys == {"A191RC:A": D(y).isoformat()}, \
         (res.status, res.changed_keys)

@@ -81,6 +81,18 @@ CREATE TABLE IF NOT EXISTS full_rederive_owed(
   source_id TEXT PRIMARY KEY, vintage TEXT, noted_utc TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS csv_desktop_owed(
   series_id TEXT PRIMARY KEY, source_id TEXT, noted_utc TEXT, rows INTEGER, reason TEXT);
+-- A series whose publisher shows a mark in place of a number in EVERY period. It gets no CSV, and nobody owes one, so it is
+-- not a row of csv_desktop_owed. word: 'withheld' (every mark is "(D)"), 'not_shown', or '' = a number came back and the
+-- catalogue mark must go. told: 1 when the catalogue row says the same (core/no_values.py); a row with word '' is deleted
+-- when it is told. first_date, last_date: of the CSV with the number that came back, for the catalogue row.
+CREATE TABLE IF NOT EXISTS csv_no_numbers(
+  series_id TEXT PRIMARY KEY, source_id TEXT, noted_utc TEXT, word TEXT, periods INTEGER, told INTEGER DEFAULT 0,
+  first_date TEXT, last_date TEXT);
+-- Stored numbers that a merge made empty because the publisher now prints a mark there (Result.withdrawn_numbers).
+-- cells: numbers other than 0; zeros: stored zeros.
+CREATE TABLE IF NOT EXISTS values_withdrawn(
+  source_id TEXT, unit_id TEXT, noted_utc TEXT, cells INTEGER, zeros INTEGER, covered INTEGER, allowed_by TEXT, sample TEXT,
+  PRIMARY KEY(source_id, unit_id, noted_utc));
 -- A fetcher's record that a pass's CSV outcome is in THIS state (Result.build_receipt; review AR-477
 -- F3/F4). run_once writes it after every booking of an ok or partial pass, so it reaches a later run
 -- only together with those bookings: a state that is thrown away loses it too. fhfa compares it with
@@ -439,6 +451,39 @@ class StateStore:
     def clear_csv_desktop_owed(self, series_ids):
         self.db.executemany("DELETE FROM csv_desktop_owed WHERE series_id=?",
                             [(str(s),) for s in series_ids])
+        self.db.commit()
+
+    # ---- series without a published number, and numbers that the publisher withdrew ----
+    def note_csv_no_numbers(self, source_id, items):
+        """items: iterable of (series_id, word, periods, first date, last date). One row per id; `told` starts at 0 each time, because the row
+        that the catalogue sync sends may come from a catalogue that never got the mark."""
+        self.db.executemany(
+            "INSERT INTO csv_no_numbers(series_id,source_id,noted_utc,word,periods,first_date,last_date,told) "
+            "VALUES(?,?,?,?,?,?,?,0) "
+            "ON CONFLICT(series_id) DO UPDATE SET source_id=excluded.source_id, noted_utc=excluded.noted_utc, "
+            "word=excluded.word, periods=excluded.periods, first_date=excluded.first_date, last_date=excluded.last_date, told=0",
+            [(str(s), source_id, now_utc(), word, periods, first, last) for s, word, periods, first, last in items])
+        self.db.commit()
+
+    def csv_no_numbers(self, source_id, untold=False):
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM csv_no_numbers WHERE source_id=?" + (" AND told=0" if untold else "") + " ORDER BY series_id",
+            (source_id,))]
+
+    def told_csv_no_numbers(self, series_ids):
+        """The catalogue rows of these ids say what this table says. A row whose number came back has no more to say."""
+        ids = [(str(s),) for s in series_ids]
+        self.db.executemany("DELETE FROM csv_no_numbers WHERE series_id=? AND word=''", ids)
+        self.db.executemany("UPDATE csv_no_numbers SET told=1 WHERE series_id=?", ids)
+        self.db.commit()
+
+    def note_values_withdrawn(self, source_id, items):
+        """items: Result.withdrawn_numbers. An entry that is there already stays as it is."""
+        self.db.executemany(
+            "INSERT OR IGNORE INTO values_withdrawn(source_id,unit_id,noted_utc,cells,zeros,covered,allowed_by,sample) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            [(source_id, x["group"], x["noted_utc"], int(x["cells"]), int(x["zeros"]), int(x["covered"]), x["allowed_by"],
+              ", ".join(x.get("sample") or [])[:300]) for x in items])
         self.db.commit()
 
     def partial_runs(self, source_id, unit_id, limit=200):
