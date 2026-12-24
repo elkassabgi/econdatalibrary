@@ -43,7 +43,7 @@ class Eu:
             seen["status"] = 413
             return None
         if self.asked[-1] in self.slow:
-            assert kw.get("retries", 4) <= 2 or start
+            assert start or kw["retries"] == 1 and timeout == eurostat.WHOLE_TIMEOUT
             raise TransientError("timed out")
         seen["status"] = 200
         d, m, y4 = self.stamp.get(code, self.day[code]).split(".")
@@ -105,6 +105,13 @@ def test_the_pass_asks_for_no_more_values_than_it_can_carry(eu, monkeypatch):
     eu.day = dict.fromkeys(eu.day, "20.12.2026")
     eu.run()
     assert sorted(w for _f, w in eu.asked) == ["tail", "whole"]
+
+
+def test_after_the_time_for_whole_requests_the_newest_year_is_asked(eu, monkeypatch):
+    monkeypatch.setattr(eurostat, "WHOLE_MINUTES", 0)
+    eu.day["aa"] = "20.12.2026"
+    eu.run()
+    assert eu.asked == [("aa", "tail")] and eu.file("_whole.json") == {}
 
 
 def test_when_the_whole_does_not_come_the_newest_year_is_asked_and_no_record_is_kept(eu, capsys):

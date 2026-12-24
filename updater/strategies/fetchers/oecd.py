@@ -153,7 +153,7 @@ def _take_lane(source_dir, catalog: dict) -> dict:
     done = [f for f, w in lane.items() if f in catalog and catalog[f]["vintage"] == w.get("vintage")
             and ((state.get(f) or {}).get("status") != "ok" or state[f].get("vintage") != w["vintage"])]
     for f in done:
-        old = {k: v for k, v in (state.get(f) or {}).items() if k in ("last_obs_date", "obs_count")}
+        old = {k: v for k, v in (state.get(f) or {}).items() if k in ("last_obs_date", "obs_count", "csv_owed")}
         state[f] = {**old, "status": "ok", "vintage": lane[f]["vintage"],
                     **{k: lane[f][k] for k in ("last_obs_date", "obs_count") if lane[f].get(k)}}
     if done:

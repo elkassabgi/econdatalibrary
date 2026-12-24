@@ -215,3 +215,14 @@ def test_a_flow_that_did_not_come_whole_is_done_when_the_lane_has_read_it(pub):
     (pub.dir / "_lane_whole.json").write_text(json.dumps({FLOW: {"vintage": "1.1 2026-12-23T00:00:00"}}))
     pub.run()
     assert pub.asked == [] and pub.due() == {}
+
+
+def test_a_csv_that_is_still_owed_is_made_after_the_lane_has_read_the_flow(pub):
+    pub.run()
+    state = oecd._giant.load_state(str(pub.dir))
+    state[FLOW]["csv_owed"] = "2026-12-31"                    # a pass merged it and was killed before the CSV step
+    oecd._giant.save_state(str(pub.dir), state)
+    pub.flows["OECD.SDD.NAD", QNA][0] = "2026-12-23T00:00:00"
+    (pub.dir / "_lane_whole.json").write_text(json.dumps({FLOW: {"vintage": "1.1 2026-12-23T00:00:00"}}))
+    res = pub.run()
+    assert pub.asked == [] and FLOW in res.changed_keys

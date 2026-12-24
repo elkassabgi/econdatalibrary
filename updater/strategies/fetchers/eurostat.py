@@ -16,7 +16,7 @@ merged into clean_full/eurostat/<CODE>.parquet (series_key, obs_date, value).
 OLD YEARS ARE REVISED TOO (2026-12-24). That tail names the newest year only, so a revision of an older year never came:
 in namq_10_gdp 3,990,484 of 8,303,320 stored values were not Eurostat's, in une_rt_m 70,526 of 764,972. So a flow that is
 due is asked in WHOLE when Eurostat's list gives it at most WHOLE_MAX_VALUES values and the pass has not yet asked for
-WHOLE_VALUES_PER_PASS (in the 14 days to 2026-12-24: 1,357 of the 1,522 flows that moved, 217 M values). The larger ones get
+WHOLE_VALUES_PER_PASS, nor run for WHOLE_MINUTES (in the 14 days to 2026-12-24: 1,357 of the 1,522 flows that moved, 217 M values). The larger ones get
 the tail as before, are named in the log, and are read in whole by the desktop lane. _whole.json says which release of each
 flow this fetcher read in whole; _lane_whole.json is the lane's own record of the same form: one writer for each file.
 
@@ -42,6 +42,7 @@ import io
 import json
 import os
 import sys
+import time
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -82,7 +83,9 @@ WHOLE_MAX_VALUES = 2_000_000          # a due flow up to this size is asked in w
 WHOLE_VALUES_PER_PASS = 30_000_000    # 56 M on the largest day of 2026-12-11..24, 15 M on an average one; the rest gets the tail
 WHOLE_SHARE = 0.80                    # an answer with less of the values in the list, or of our rows, is not booked as whole
 WHOLE_FILE, LANE_FILE = "_whole.json", "_lane_whole.json"     # {code: {"vintage", "utc"}} next to the data
-_WHOLE: dict = {"left": 0, "read": {}, "tail_only": []}       # this pass; reset by _run
+WHOLE_MINUTES = 15                    # no new request for a whole dataset after this time of the pass; the unit has a hard limit of 45 minutes
+WHOLE_TIMEOUT = 180                   # seconds, one try; then the newest year
+_WHOLE: dict = {"left": 0, "until": 0.0, "read": {}, "tail_only": []}       # this pass; reset by _run
 CSV_ACCEPT = "text/html,*/*"   # Eurostat ignores Accept; format is in the query
 RATE = 1.0
 TIMEOUT = 600
@@ -374,10 +377,10 @@ def _since_param(since: str | None) -> str:
     return f"&startPeriod={d.year:04d}"  # year granularity is safe across all freqs
 
 
-def _ask(flow_id, params, session, **kw):
+def _ask(flow_id, params, session, timeout=None, **kw):
     """(body or None, the HTTP status of the answer)."""
     seen: dict = {}
-    content = http_get(DATA_URL.format(code=flow_id) + params, CSV_ACCEPT, TIMEOUT, rate=RATE, session=session,
+    content = http_get(DATA_URL.format(code=flow_id) + params, CSV_ACCEPT, timeout or TIMEOUT, rate=RATE, session=session,
                        seen=seen, **kw)
     return content, seen.get("status")
 
@@ -425,11 +428,11 @@ def fetch_flow(flow_id, meta, since, session):
     ({"why": text}, "structural") for a refusal that can be explained."""
     tail = _since_param(since)
     values = meta.get("values") or 0
-    if tail and 0 < values <= min(WHOLE_MAX_VALUES, _WHOLE["left"]):
+    if tail and 0 < values <= min(WHOLE_MAX_VALUES, _WHOLE["left"]) and time.monotonic() < _WHOLE["until"]:
         _WHOLE["left"] -= values
         content = None
         try:
-            content = _ask(flow_id, "&compressed=true", session, retries=2)[0]
+            content = _ask(flow_id, "&compressed=true", session, timeout=WHOLE_TIMEOUT, retries=1)[0]
             table, status = _table(flow_id, content)
         except TransientError as e:
             table, status = None, str(e)[-60:]
@@ -700,7 +703,7 @@ def _take_lane(catalog: dict) -> dict:
 
 
 def _run(unit) -> Result:
-    _WHOLE.update(left=WHOLE_VALUES_PER_PASS, read={}, tail_only=[])
+    _WHOLE.update(left=WHOLE_VALUES_PER_PASS, until=time.monotonic() + WHOLE_MINUTES * 60, read={}, tail_only=[])
     try:
         return _run_flows(unit)
     finally:
