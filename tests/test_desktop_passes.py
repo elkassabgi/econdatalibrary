@@ -62,6 +62,20 @@ def test_a_stopped_source_a_problem_and_an_old_good_end_are_attention():
     assert "no good pass on record" in line(last_ok_ended=None)
 
 
+def test_an_unknown_progress_is_attention_also_beside_a_young_good_end():
+    """The progress check gave no answer (the launcher ended it after its limit): the writer never calls that good."""
+    s = line(advanced=None, good=False)
+    assert "ATTENTION" in s and "unknown number of unit(s) advanced" in s and "the progress check gave no answer" in s
+    assert "ATTENTION" in line(advanced=None, good=True), "also when a record calls it good"
+    assert "progress check" not in line(advanced=0) and "progress check" not in line(advanced=None, ended=None)
+
+
+def test_a_stop_that_is_not_in_the_state_store_is_named_here():
+    s = line(end="clock", unrecorded=["a", "hid_x"])
+    assert "ATTENTION" in s and "a stop is not in the state store: 2 (a and 1 not named)" in s and "hid_x" not in s
+    assert "ATTENTION" not in line(unrecorded=[])
+
+
 def test_no_record_and_an_unreadable_record_are_said(tmp_path):
     assert "no record" in dp.pass_line("small", dp.read_record("small", str(tmp_path)), NOW, split)
     (tmp_path / dp.PASSES["small"][0]).write_text("{broken")

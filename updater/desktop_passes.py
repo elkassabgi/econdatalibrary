@@ -23,7 +23,8 @@ PASSES = {
 }
 # The second turn of the daily sources (D4). It has no limit of its own: only a turn that is on record is judged.
 SECOND = ("desktop_pass_second.last.json", "small pass, second turn", float("inf"))
-# the record's fields: day, started, ended, done, end, good, rc, advanced, stopped, not_reached, later, last_ok_ended.
+# the record's fields: day, started, ended, done, end, good, rc, advanced, stopped, not_reached, later, last_ok_ended, and
+# unrecorded = the source whose stop could not be written into the state store: this mail is then the only list of it.
 # `good` is the WRITER's verdict on the ended pass, and the reader does not judge a second time from rc (review round 6):
 # D1, a pass that ended because nothing was due is good; D3, a pass stopped by its clock WITH progress is good.
 # `end` says which: one of END_WORDS. `later` = ids left for the second turn of the same day (D4): not missing.
@@ -117,7 +118,11 @@ def pass_line(which: str, rec, now, split, problem=None) -> str:
             bad.append(f"it was not a good pass (exit {rec.get('rc')})")
     if rec.get("stopped"):
         bad.append("sources were stopped")
+    if rec.get("unrecorded"):
+        bad.append("a stop is not in the state store: " + _ids(rec["unrecorded"], split))
     adv = rec.get("advanced")
+    if ended is not None and "advanced" in rec and adv is None:
+        bad.append("the progress check gave no answer")
     return (f"  {'ATTENTION ' if bad else ''}{words}: day {rec.get('day') or '?'}, {when}, "
             f"{adv if isinstance(adv, int) else 'unknown number of'} unit(s) advanced; "
             f"stopped: {_ids(rec.get('stopped'), split)}; not reached: {_ids(rec.get('not_reached'), split)}"
