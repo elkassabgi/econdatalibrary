@@ -914,16 +914,38 @@ def test_process_check_refuses_a_failed_or_an_empty_listing(monkeypatch, broken)
         ed.local_pass_running("zz_none.ps1")
 
 
+def _child_is_dated(rows, pid, name) -> bool:
+    """Has the parent a child `name` with an age that fits? Both ages come from ONE listing. Until 2026-12-24 the age of
+    the parent came from the listing before: on a busy machine a listing takes seconds, the child was older by then, and
+    the test was red and green by turns."""
+    return any(c["name"].lower() == name and c["age_s"] is not None and 0 <= c["age_s"] <= r["age_s"] + 1
+               for r in rows if r["pid"] == pid and r["age_s"] is not None for c in r["children"])
+
+
+@pytest.mark.parametrize("parent, child, fits", [
+    (5, "C 700 701 4 python.exe", True), (5, "C 700 701 6 python.exe", True),       # one second: the ages are cut to seconds
+    (14, "C 700 701 14 python.exe", True),                                          # a slow machine: both are older
+    (5, "C 700 701 9 python.exe", False), (5, "C 700 701 ? python.exe", False),     # a child dated wrong, or not at all
+    (5, "C 700 701 4 other.exe", False), (5, None, False)])                         # another name, no child line
+def test_the_age_of_a_child_is_judged_within_one_listing(parent, child, fits):
+    lines = [f"P 700 {parent} 2026-12-24T10:00:00Z U - -", *([child] if child else []),
+             "P 800 1 2026-12-24T10:00:00Z R - S", "END 2 90"]
+    assert _child_is_dated(ed.parse_process_rows("\n".join(lines)), 700, "python.exe") is fits
+
+
 @pytest.mark.skipif(os.name != "nt", reason="the process check is a Windows CIM query")
-def test_process_check_reports_the_real_child_of_an_unreadable_powershell(monkeypatch):
+@pytest.mark.parametrize("slow", [0, 4], ids=["", "slow_listing"])
+def test_process_check_reports_the_real_child_of_an_unreadable_powershell(monkeypatch, slow):
     """The PowerShell half of the child rule, on a REAL process tree (review of 2026-12-15, B1): a planted
     powershell with a python child. No test can start an elevated process, so in this test only the snippet is
     told to read the planted pid as unreadable - the same way the broken-listing tests replace text. A snippet
     that prints no child line, renames the child, mis-dates it, or reads every powershell as readable fails here."""
     pat = f"zz_{uuid.uuid4().hex[:10]}.ps1"
     child_name = os.path.basename(sys.executable).lower()
+    real = ed.process_rows
+    monkeypatch.setattr(ed, "process_rows", lambda *a, **k: time.sleep(slow) or real(*a, **k))    # a busy machine
     p = subprocess.Popen(["powershell", "-NoProfile", "-Command",
-                          f"& '{sys.executable}' -c 'import time; time.sleep(40)'"])
+                          f"& '{sys.executable}' -c 'import time; time.sleep(120)'"])     # longer than all listings on a busy machine
     kids = []
     try:
         time.sleep(3)
@@ -933,16 +955,16 @@ def test_process_check_reports_the_real_child_of_an_unreadable_powershell(monkey
         monkeypatch.setattr(ed, "_PS_CHECK", ed._PS_CHECK.replace(
             readable_rule, f"if ($null -ne $p.CommandLine -and $p.ProcessId -ne {p.pid}) {{ $k = 'R'; "))
         mine = []
-        for _ in range(20):                       # the child appears a moment after its parent
+        for _ in range(6 if slow else 20):        # the child appears a moment after its parent
             mine = [u for u in ed.local_pass_probe(pat)[1] if u["pid"] == p.pid]
             if mine and child_name in [c.lower() for c in mine[0]["children"]]:
                 break
             time.sleep(1)
         assert len(mine) == 1 and 0 <= mine[0]["age_s"] <= 120 and mine[0]["created_utc"], mine
         assert child_name in [c.lower() for c in mine[0]["children"]], mine
-        kids = [c for r in ed.process_rows(pat) if r["pid"] == p.pid for c in r["children"]]
-        assert any(c["name"].lower() == child_name and c["age_s"] is not None
-                   and 0 <= c["age_s"] <= mine[0]["age_s"] + 1 for c in kids), kids
+        rows = ed.process_rows(pat)
+        kids = [c for r in rows if r["pid"] == p.pid for c in r["children"]]
+        assert _child_is_dated(rows, p.pid, child_name), rows
         # past the limit it still BLOCKS, because of that child
         blocking, waived = ed.split_unreadable([dict(mine[0], age_s=10 * LIMIT_S)])
         assert waived == [] and len(blocking) == 1
