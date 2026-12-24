@@ -7,6 +7,7 @@
   "name_from (table surveys only): the code column of <survey>.series whose text names each table, for example the state. No text, no row. name_also: a second column, for the tables of a place that has more than one (oe: the industries of the national tables).",
   "Grain and prefix come from the count of 2026-12-24, with two changes: is has prefix 9 (128 tables instead of 24455 small ones), cx is single series (179043). la has 33985 series, so it is single series.",
   "pd is table: 17149 of its 17439 ids contain \"#\" (PDU1011#), which cannot be in a public id. oe 15 and wm 10: one year of the largest table is 42910 and 7689 rows, so a table fits one Excel sheet for more than ten years. la: its averages are split by the first 7 characters (435 files, at most 70696 rows).",
+  "ca and cb have no prefix yet, so they cannot be decided. The first dry run in a staging folder shows if BLS gives words for characters 4 to 8 of their ids: with words 8 (21894 and 21223 tables, room for more than 30 years), without words 7 (3467 and 2908 tables, room for about 6 years).",
   "Never change grain or prefix after a survey is public: ids would disappear.",
   "The 68 two-letter folders of https://download.bls.gov/pub/time.series/ on 2026-12-23, more than the store holds. Names: overview.txt there, https://www.bls.gov/help/hlpforma.htm, or <survey>.txt in the folder. kx and xx: BLS gives no name in the first two. grain null: tools/bls_count.py proposes it."
  ],
@@ -62,13 +63,13 @@
    "decided": false,
    "grain": "table",
    "name": "Biennial Nonfatal Occupational Injuries and Illnesses - characteristics data (cb)",
-   "prefix": 7
+   "prefix": null
   },
   "ca": {
    "decided": false,
    "grain": "table",
    "name": "Biennial Nonfatal Case and Demographic numbers and rates: selected characteristics (2023-2024 forward)",
-   "prefix": 7
+   "prefix": null
   },
   "nw": {
    "decided": false,

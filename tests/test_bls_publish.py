@@ -886,6 +886,26 @@ def test_the_committed_grain_file_is_valid_and_decides_nothing_yet():
         assert set(bc.FORCE_SERIES) <= {k for k, v in json.load(fh)["surveys"].items() if v["grain"] == "series"}
 
 
+def test_ca_and_cb_are_open_and_cannot_be_published(w, capsys):
+    """Their prefix can never change after publication, and it waits for the code files of BLS."""
+    with open(bp.GRAIN, encoding="utf-8") as fh:
+        named = json.load(fh)["surveys"]
+    assert all(named[sv]["decided"] is False and named[sv]["prefix"] is None for sv in ("ca", "cb"))
+    for sv in ("ca", "cb"):
+        write_store(w.store, sv, [(f"{sv.upper()}US21AHXXA1", "2024-01-01", 1.0, "A01")])
+    w.decide(named)
+    n = len(w.rows())
+    for command in ("derive", "catalogue", "sync"):
+        capsys.readouterr()
+        assert w.run(command) == 0
+        assert "not public, waiting for a decision in tools/bls_grain.json: ca, cb, " in capsys.readouterr().out
+    assert len(w.rows()) == n and not (w.tmp / "csv" / "series").exists()
+    for sv in ("ca", "cb"):
+        w.decide({**named, sv: {**named[sv], "decided": True}})
+        with pytest.raises(ValueError, match=f"{sv} is decided without a name or without a prefix length"):
+            bp.load_grain(str(w.grain))
+
+
 def test_the_grain_that_was_decided_on_2026_12_24():
     with open(bp.GRAIN, encoding="utf-8") as fh:
         g = json.load(fh)["surveys"]
