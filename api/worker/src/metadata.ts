@@ -17,6 +17,7 @@
 import type { Env, SeriesRow, SourceRow, LicenseRow, LastUpdateRow } from "./types.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } from "./sql.ts";
 import { json, notFound, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
+import { datesNote } from "./datesNote.ts";
 
 interface SeriesMeta {
   citation?: string;
@@ -70,6 +71,7 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
     category: series.category,
     start_date: series.start_date,
     end_date: series.end_date,
+    ...datesNote(env),
     // obs_count intentionally OMITTED: it requires reading the parquet rows (R2);
     // the .csv response is the source of truth for the row count. Never faked.
     license: licenseBlock(licRow),

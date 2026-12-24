@@ -285,7 +285,7 @@ def test_metadata_has_category_and_csv_url(base_url):
     # canonical core keys always present (category is the Task #3 addition).
     for k in ("series_id", "source", "title", "frequency", "unit", "geography",
               "category", "start_date", "end_date", "license", "attribution",
-              "homepage", "terms_url", "last_updated", "csv_url"):
+              "homepage", "terms_url", "last_updated", "csv_url", "dates_note"):
         assert k in m, f"metadata missing {k!r}: {sorted(m)}"
     assert m["series_id"] == EX_OECD
     assert m["source"] == "oecd"
@@ -962,6 +962,7 @@ def test_catalog_limit_is_honoured_and_coverage_reported(base_url):
     # that takes the WHOLE file out of collection - the local-is-newer-than-CI trap (R906).
     assert len(obj["results"]) <= 2, f"limit=2 returned {len(obj['results'])} rows"
     assert "catalog_coverage" in obj, sorted(obj)
+    assert "can hold newer data" in obj["dates_note"] and all("dates_note" not in r for r in obj["results"])
 
     # CONTROL: a larger limit really does return more, or limit=2 would be satisfied by a
     # server that always returns two rows.
