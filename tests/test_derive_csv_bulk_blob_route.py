@@ -143,6 +143,26 @@ def test_the_copy_under_a_retired_key_form_gets_no_csv(run, monkeypatch):
     assert len(store.put) == 1 and next(iter(store.put)).endswith("A.csv"), list(store.put)
 
 
+def test_a_dry_run_says_why_a_catalogued_id_of_a_retired_key_form_keeps_a_debt(run, monkeypatch, capsys):
+    """The store has the rows of zzsrc:B; "no row in the store" would send a person to look for lost data."""
+    from jobs import ingest_imf_direct as ing
+    from updater import key_form
+    con = sqlite3.connect(str(run.catalogue))
+    con.execute("insert into series values ('zzsrc:C', 'zzsrc')")
+    con.commit()
+    con.close()
+    assert run(Store(), "--dry-run") == 0
+    assert "RETIRED FORM" not in capsys.readouterr().out
+    monkeypatch.setattr(ing, "key_forms", lambda s: (["X"], ["X", "Y"]))
+    monkeypatch.setattr(key_form, "public_form", lambda k, pins, old: "A" if k == "B" and old == ["X", "Y"] else None)
+    store = Store()
+    assert run(store, "--dry-run") == 0 and store.put == {}
+    out = capsys.readouterr().out
+    assert "1 catalogued id(s) have no row" in out and "NO ROW zzsrc:C" in out and "NO ROW zzsrc:B" not in out
+    assert "1 catalogued id(s) name a retired key form" in out
+    assert "RETIRED FORM zzsrc:B, the public series is zzsrc:A" in out
+
+
 def test_a_bucket_other_than_the_stores_is_refused(run):
     with pytest.raises(SystemExit, match="not the CSV store's bucket"):
         run(Store(), "--bucket", "other")
