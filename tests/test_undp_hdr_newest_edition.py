@@ -254,6 +254,38 @@ def test_a_discovered_hdr26_is_fetched_and_its_value_lands(store, monkeypatch):
     assert "edition 2026 (HDR26_Composite_indices_complete_time_series.csv)" in res.error
 
 
+def test_a_whole_edition_that_stops_brings_only_the_dates_of_the_open_one(store, monkeypatch):
+    """With whole_edition in the registry (no source has it): updater/edition.py takes out what left, or stops."""
+    import types
+    from core import cutover
+    from updater import edition
+    monkeypatch.setattr(cutover, "is_cut_over", lambda *a, **k: False)
+    monkeypatch.setattr(H.config, "DATA_ROOT", str(store.parent.parent / "clean_full"))
+    unit = types.SimpleNamespace(config={"whole_edition": {"file": "undp_hdr.parquet",
+                                                           "current": r"(?P<family>[a-z_]+):(?P<country>[A-Z]{3})"}})
+    _pin(monkeypatch, NOV_2026)
+    key = ("le:DEU", dt.date(1995, 12, 31))
+    _seed(store, {**C25, ("le:DEU", dt.date(1989, 12, 31)): 7.0})
+    _serve(monkeypatch, {PAGE: TODAY, U25: _csv_resp(B25)})
+    first = H.update(unit, "2023-12-31")
+    assert first.status == "ok" and first.changed_keys == {"le:DEU": "2023-12-31"} and key in _cells(store)
+    assert ("le:DEU", dt.date(1989, 12, 31)) not in _cells(store) and first.withdrawn_numbers[0]["cells"] == 1
+    # The CSVs were not made, so HDR25 is still open; now HDR26 comes and gives 8 old years of le:DEU no more.
+    lines = B26.decode().split("\n")
+    head, row = lines[0].split(","), lines[2].split(",")
+    assert row[0] == "DEU"
+    for y in range(1990, 1998):
+        row[head.index(f"le_{y}")] = ""
+    lines[2] = ",".join(row)
+    _serve(monkeypatch, {PAGE: WITH_26, U26: _csv_resp("\n".join(lines).encode())})
+    r = H.update(unit, "2023-12-31")
+    assert r.status == "partial" and "edition HDR26 is not stored" in r.error
+    assert r.series_cursors == {"le:DEU": "2023-12-31"} == r.changed_keys and str(r.last_obs_date) == "2023-12-31"
+    assert edition.finish(r.edition, True) is None
+    with pytest.raises(DefinitiveError, match="edition HDR26 is not stored"):
+        H.update(unit, "2023-12-31")
+
+
 def test_control_todays_page_links_only_hdr25_so_hdr25_is_fetched(store, monkeypatch):
     _pin(monkeypatch, NOV_2026)
     _seed(store, C25)

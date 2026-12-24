@@ -1835,6 +1835,17 @@ def assess(store=None) -> dict:
             attention = [kfh["text"]] + list(attention)
             if health in ("OK", "ROTATING"):
                 health = "ATTENTION"
+        # A USED PERMISSION FOR ONE EDITION must leave the registry (updater/edition.py). Costs nothing without a permission.
+        if (e.get("whole_edition") or {}).get("allow"):
+            from . import edition                                         # noqa: PLC0415
+            try:
+                spent = edition.permission_open(sid, e["whole_edition"])
+            except Exception as x:                                        # noqa: BLE001 - not known is said too
+                spent = f"WHOLE EDITION: it could not be read if the permission is used ({type(x).__name__})"
+            if spent:
+                attention = [spent] + list(attention)
+                if health in ("OK", "ROTATING"):
+                    health = "ATTENTION"
         # CSV-RETRY BACKLOG (see CSV_RETRY_BACKLOG_DAYS): LAST of the holds, so `backlog_hold` is True only when this
         # signal ALONE moved the verdict off OK/ROTATING; gate_failures skips exactly those rows. PREPENDED only when
         # it changes the verdict (then it is the reason and must survive the [:10] cut); APPENDED when the verdict is

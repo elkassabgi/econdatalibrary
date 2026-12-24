@@ -293,6 +293,9 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             # reserve. tests/test_admit_window_stoppable.py pins the declared set against the fetchers.
             if e.get("window_stop") is not True:
                 problems.append(f"{sid}: window_stop must be true (or absent), got {e.get('window_stop')!r}")
+        if "whole_edition" in e:
+            from . import edition                                         # noqa: PLC0415
+            problems += [f"{sid}: {p}" for p in edition.problems(e["whole_edition"])]
         if "slot_day" in e:
             # `slot_day: false` keeps a daily unit on the 21.6 h clock alone (strategies/base.cadence_due). For a costly
             # unit of the desktop pass, which has no 06:00Z slot. False only: absent is the rule for every other unit.
@@ -363,6 +366,8 @@ def to_units(entry: dict) -> list[Unit]:
                 "run_location": entry.get("run_location") or "any",
                 # The start gate's window-stop declaration (see validate): `is True` only.
                 "window_stop": entry.get("window_stop") is True,
+                # The file that a whole new edition replaces (see validate, updater/edition.py). No source has it yet.
+                "whole_edition": entry.get("whole_edition"),
                 # False only when declared (see validate): the unit does not use the slot-day clause of cadence_due.
                 "slot_day": entry.get("slot_day") is not False,
                 # The scheduled pass's skip declaration (see validate): the validated value, else None.

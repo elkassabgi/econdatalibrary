@@ -75,7 +75,9 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import requests
 
-from ... import config, blob, merge
+import hashlib
+
+from ... import config, blob, edition, merge
 from ...errors import DefinitiveError
 from ._common import Tally, finalize
 from ._vintage import UA
@@ -338,16 +340,31 @@ def update(unit, since) -> Result:
         _refuse(label, "; ".join(f"{label} {x}" for x in refuse))
 
     # 5. Merge; a revision with no new row is a revision; hand the CSV phase the merge-measured changed set.
-    n, md, changed = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP, report_changed_keys=True)
-    added = max(0, n - before)
+    rule, whole = edition.rule_of(unit), None
+    if rule:                                           # whole_edition in the registry: also takes out what left (edition.py)
+        whole = edition.publish(SOURCE, path, rule, tbl, edition=_COMPOSITE.fullmatch(fname)[0].split("_", 1)[0],
+                                sha256=hashlib.sha256(r.content).hexdigest())
+        if whole.stop and not whole.ids:
+            _refuse(label, whole.stop)
+        n, changed, md = whole.rows, whole.ids, whole.last
+        added = whole.added
+    else:
+        n, md, changed = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP, report_changed_keys=True)
+        added = max(0, n - before)
     if added:
         tally.added_unit(added, label)
     elif changed:
         tally.revised_unit(label)
     else:
         tally.empty_unit(label)
-    res = finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))
+    res = finalize(tally, n, md, source=SOURCE, series_cursors=(
+        _series_maxes(tbl) if not (whole and whole.stop) else dict(whole.ids)))        # not stored: it brings no date
     res.changed_keys = changed
+    if whole:
+        res.edition, res.withdrawn_numbers = whole.marks, whole.withdrawn or None
+        res.error = "; ".join([*whole.notes, res.error or ""])
+        if whole.stop:
+            res.status, res.error = "partial", f"{whole.stop}; {res.error}"
 
     # 6. Reasons FIRST in the note. A discovery failure (pinned fallback) DEMOTES to partial: that is ours to fix.
     # The data gap (R1300) is a NOTE ONLY, with no demotion (R2209): partial is an ATTENTION status, decided

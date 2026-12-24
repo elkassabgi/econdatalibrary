@@ -1417,6 +1417,112 @@ def _local_backup_path(backup_key: str) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(config.DATA_ROOT)), *backup_key.split("/"))
 
 
+# ---- NUMBERS THAT A PUBLISHER TOOK BACK (updater/edition.py) ------------------------------------------------------
+# Kept aside, where nothing that serves users looks: before the switch where the live file of that run is (the bucket, which
+# has no public address, or the folder beside clean_full), after it only that folder. Never from_env() or csv_store(): after
+# the switch those are the store that the origin serves.
+SUPERSEDED_PREFIX = "_superseded/"
+
+
+def _superseded_place(key: str) -> tuple:
+    """(R2Blob or None, local path). Refuses every key outside the prefix."""
+    from core import cutover                                              # noqa: PLC0415
+    from . import config                                                  # noqa: PLC0415
+    if not key.startswith(SUPERSEDED_PREFIX) or ".." in key.split("/") or "\\" in key or ":" in key:
+        raise ValueError(f"{key!r} is not a {SUPERSEDED_PREFIX} key")
+    r2 = None if cutover.is_cut_over() else _r2_routed()
+    return r2, os.path.join(os.path.dirname(os.path.abspath(config.DATA_ROOT)), *key.split("/"))
+
+
+def superseded_put(key: str, data: bytes) -> None:
+    """A new object, complete or not at all. Never written over: FileExistsError."""
+    r2, path = _superseded_place(key)
+    if r2 is not None:
+        if r2.put_if(key, data, if_none_match=True) is None:
+            raise FileExistsError(f"{key} already exists - never overwritten")
+        return
+    _refuse_store_change_without_the_lock(f"{key}")
+    if os.path.exists(path):
+        raise FileExistsError(f"{path} already exists - never overwritten")
+    _write_file_atomic(path, data)
+
+
+def superseded_get(key: str) -> "bytes | None":
+    r2, path = _superseded_place(key)
+    if r2 is not None:
+        return r2.get(key)
+    if not os.path.exists(path):
+        return None
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def superseded_list(prefix: str) -> list:
+    """The keys of one folder (`prefix` ends with a slash)."""
+    r2, path = _superseded_place(prefix)
+    if r2 is not None:
+        return sorted(r2.list_keys(prefix))
+    return sorted(prefix + n for n in os.listdir(path) if not n.endswith(".tmp")) if os.path.isdir(path) else []
+
+
+def _write_file_atomic(path: str, data: bytes) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        for attempt in range(6):                            # as commit_local_file, but never to the bucket
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.2 * (2 ** attempt))
+    finally:
+        _remove_quietly(tmp)
+
+
+def _file_tag(path: str) -> "str | None":
+    return hashlib.md5(open(path, "rb").read()).hexdigest() if os.path.exists(path) else None      # noqa: SIM115
+
+
+def read_tagged(path: str) -> tuple:
+    """(table or None, a tag of exactly these bytes for write_tagged)."""
+    r2 = _r2_routed()
+    for _ in range(3):
+        tag = r2.etag(_path_to_key(path)) if r2 is not None else _file_tag(path)
+        if tag is None:
+            return None, None
+        table = read_table(path)
+        if tag == (r2.etag(_path_to_key(path)) if r2 is not None else _file_tag(path)):
+            return table, tag
+    from .errors import TransientError                                    # noqa: PLC0415
+    raise TransientError(f"{path} changed while it was read")
+
+
+def write_tagged(path: str, data: bytes, tag: "str | None") -> None:
+    """Publish a parquet, only while the stored one is still the one of `tag` (None: only while there is none)."""
+    from .errors import TransientError                                    # noqa: PLC0415
+    r2 = _r2_routed()
+    if r2 is not None:
+        kw = {"if_match": tag} if tag else {"if_none_match": True}
+        if r2.put_if(_path_to_key(path), data, **kw) is None:
+            raise TransientError(f"{path}: another writer changed it; nothing written")
+    elif _file_tag(path) != tag:
+        raise TransientError(f"{path}: another writer changed it; nothing written")
+    _write_file_atomic(path, data)                          # under r2 the copy that the CSV step of this run reads
+
+
+def mirror_live(path: str, table) -> None:
+    """Under r2: the copy on this machine that the CSV step reads, for a pass that writes nothing itself."""
+    if _r2_routed() is not None:
+        import io                                                         # noqa: PLC0415
+        buf = io.BytesIO()
+        pq.write_table(table, buf, compression="zstd")
+        _write_file_atomic(path, buf.getvalue())
+
+
 def _refuse_store_change_without_the_lock(what: str) -> None:
     """After T0 a change to the local store needs the live checkout and the writer lock held by this process."""
     from core import catalog_path, cutover                                # noqa: PLC0415
