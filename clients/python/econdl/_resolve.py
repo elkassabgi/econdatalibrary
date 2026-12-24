@@ -41,6 +41,7 @@ import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
 from . import _catalog
+from ._storefiles import data_files, is_working_file
 
 _THIS = os.path.dirname(os.path.abspath(__file__))
 _DEFAULT_DATA = os.path.normpath(os.path.join(_THIS, "..", "..", "..", "data", "clean_full"))
@@ -794,7 +795,7 @@ def _resolve_fed_board(series_id: str, root: str) -> Resolution:
     src_dir = os.path.join(root, "fed_board")
     flow_files = sorted(
         f for f in glob.glob(os.path.join(src_dir, "*.parquet"))
-        if not f.endswith("__series.parquet")
+        if not f.endswith("__series.parquet") and not is_working_file(f, src_dir)
     )
     rest = series_id.split(":", 1)[1]
     flow, native_key = (rest.split(":", 1) + [None])[:2]
@@ -1167,9 +1168,7 @@ def _resolve_usda(series_id: str, root: str) -> Resolution:
             f"{series_id}: expected usda:<SOURCE_DESC>|<AGG_LEVEL_DESC>|<SHORT_DESC>")
     src_desc, agg, short = parts
     src_dir = os.path.join(root, "usda")
-    files = sorted(f for f in glob.glob(os.path.join(src_dir, "**", "*.parquet"),
-                                        recursive=True)
-                   if not f.endswith(_GENERIC_SKIP))
+    files = [f for f in data_files(src_dir) if not f.endswith(_GENERIC_SKIP)]
     if not files:
         raise ResolveError(f"{series_id}: no parquet under {src_dir!r}")
     # `&` on Expressions, NOT pc.and_ — pyarrow has no compute function by that name for
@@ -1738,8 +1737,7 @@ def _resolve_generic_long(series_id: str, root: str) -> Resolution:
         raise ResolveError(
             f"{series_id}: source {src!r} has no resolver and no store dir at {src_dir!r}. "
             "Refusing to silently skip it.")
-    files = sorted(f for f in glob.glob(os.path.join(src_dir, "**", "*.parquet"), recursive=True)
-                   if not f.endswith(_GENERIC_SKIP))
+    files = [f for f in data_files(src_dir) if not f.endswith(_GENERIC_SKIP)]
     # fdic ONLY (2026-08-17, owner serve decision): the store holds ONE uniform-long
     # series file (financials.parquet — 19,918,427 rows / 298,869 keys of form
     # CERT=<n>:<METRIC>, measured) BESIDE four relational reference tables

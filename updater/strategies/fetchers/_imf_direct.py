@@ -40,6 +40,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -49,7 +51,7 @@ import pyarrow.parquet as pq
 
 from ... import blob, config, key_form, merge
 from ...errors import DefinitiveError, TransientError
-from ..base import Result
+from ..base import LEFT_NOTE, Result
 from ._common import Tally, finalize
 from ._key_hold import KeyHold, tag_changes, words
 from ._owed_mark import ALL, MERGING, OWED, OwedMark
@@ -83,10 +85,15 @@ def vintage(flow: str, source_id: str) -> "str | None":
     return f"{flow}:{v}" if v is not None else None
 
 
-def _dims(path: str):
-    """The key dimensions recorded beside a parquet, or None when that cannot be told."""
+def _dims(path: str, stage: bool = False):
+    """The key dimensions recorded beside a parquet, or None when that cannot be told. The record of a STAGE is read
+    from the local disk, where the ingester wrote it: through blob, a run on R2 would read what an earlier run left."""
     try:
-        raw = blob.read_bytes(path + ".dims.json")
+        if stage:
+            with open(path + ".dims.json", "rb") as fh:
+                raw = fh.read()
+        else:
+            raw = blob.read_bytes(path + ".dims.json")
         dims = json.loads(raw.decode("utf-8"))["key_dims"] if raw is not None else None
         return list(dims) if isinstance(dims, list) and dims else None
     except Exception:                                        # noqa: BLE001
@@ -96,8 +103,8 @@ def _dims(path: str):
 def _refuse_moved_dims(flow: str, source_id: str, fresh, stage: str, path: str) -> None:
     """Raise when the pull's keys have other dimensions than the store's (see THE CHANGED SET above). Two checks: the
     recorded names, and the number of parts of EVERY pulled key. The second needs no record of the pull: a pull that
-    fell back to period slices records none, and the record of an earlier pull can still lie beside the stage."""
-    old, new = _dims(path), _dims(stage)
+    fell back to period slices records none."""
+    old, new = _dims(path), _dims(stage, stage=True)
     if old is None:
         print(f"[imf_direct] {flow}: key dimensions not compared (no record beside the store)", flush=True)
         return
@@ -137,7 +144,130 @@ def _measured_merge(path: str, fresh, mark: OwedMark, prior: dict, owed_keys):
     return n_rows, changed
 
 
+# THE STAGE IS OUTSIDE THE STORE (2026-12-24). It was <store folder>/_staging_<source>.parquet, and the readers of a
+# store take every parquet of the folder: a run that was stopped between the pull and the merge left a second copy of
+# the series there. Now it is data/_staging_imf/<source>/, beside clean_full: the same drive, and no reader looks
+# there (as cepii_baci and usda do). No working file of a pull ends in .parquet any more. The readers also leave out
+# the old working names (econdl/_storefiles.py).
+#
+# A RUN TRUSTS ONLY ITS OWN STAGE. A *.tmp in the stage folder is a cut write (a document of up to several GB): it is
+# deleted before the pull, or each stopped run would add one. Each other file that an earlier run left is SET ASIDE: moved
+# to data/_staging_imf/_set_aside/<source>/<time>_<process>/ and named in the result. So a stage, and above all a small
+# <stage>.dims.json, that stands there after the pull is of this run: a pull in period slices writes no record of its
+# key order, and the record of an earlier pull was then taken for its own. The one thing that a run takes over is the
+# finished period slices with their marker, on purpose: the ingester reuses them only for the same flow version.
+def _stage_root() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(config.DATA_ROOT)), "_staging_imf")
+
+
+def _stage_dir(source_id: str) -> str:
+    return os.path.join(_stage_root(), source_id)
+
+
+def _files(folder: str) -> list:
+    try:
+        return [os.path.join(folder, n) for n in sorted(os.listdir(folder)) if os.path.isfile(os.path.join(folder, n))]
+    except FileNotFoundError:
+        return []
+
+
+def _left_files(source_id: str) -> tuple:
+    """(files in the stage folder, files in the store) that an earlier run left and that no run may use. In the store
+    only the working names of THIS source count, and nothing else is ever touched there: the old stage with all that
+    stood beside it, and the old period slices of a run by hand of jobs/ingest_imf_direct.py
+    (<source>.parquet.sliceNN.parquet, beside the store folder or in it). A slice of today (.sliceNN.part) is not
+    listed there: no reader takes it, and it can belong to a run by hand that is active."""
+    ready = re.compile(re.escape(source_id) + r"\.stage\.(slices\.json|slice\d+\.part(\.dims\.json)?)$")
+    stage = [p for p in _files(_stage_dir(source_id)) if not ready.match(os.path.basename(p))]
+    store = [p for p in _files(config.source_dir(source_id))
+             if os.path.basename(p).startswith(f"_staging_{source_id}.parquet")]
+    store += [p for folder in (config.source_dir(source_id), config.DATA_ROOT) for p in _files(folder)
+              if os.path.basename(p).startswith(f"{source_id}.parquet.slice") and p.endswith(".parquet")]
+    return stage, store
+
+
+def _named(size: dict) -> str:
+    big = sorted(size, key=lambda p: -size[p])
+    return ", ".join(f"{os.path.basename(p)} {size[p]:,} bytes" for p in big[:6]) + (
+        f" and {len(big) - 6} more" if len(big) > 6 else "")
+
+
+def _drop_cut_writes(source_id: str) -> None:
+    """Delete each *.tmp in this source's own stage folder, with a line in the log. One that cannot be deleted stays in
+    the list of the left files, and that stops the run. Nothing in the store is deleted here."""
+    for p in _files(_stage_dir(source_id)):
+        if p.endswith(".tmp"):
+            size = os.path.getsize(p)
+            try:
+                os.remove(p)
+            except OSError:
+                continue
+            print(f"[imf_direct] {source_id}: deleted the cut write of a stopped run: {os.path.basename(p)} "
+                  f"{size:,} bytes", flush=True)
+
+
+def _set_aside(source_id: str) -> list:
+    """Move the left files away and return what the result must say: ALL files that wait in the set-aside folder, also
+    those of runs before, with their sizes, the largest first. The program never deletes these; a person does.
+    A stage file that cannot be moved stops the run: the pull could take it for its own. A file in the store that
+    cannot be moved is only named: no pull reads it."""
+    _drop_cut_writes(source_id)
+    stage, store = _left_files(source_id)
+    home, told, stuck, moved = os.path.join(_stage_root(), "_set_aside", source_id), [], [], 0
+    if stage or store:
+        to = os.path.join(home, f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{os.getpid()}")
+        os.makedirs(to, exist_ok=True)
+        for p in stage + store:
+            n, new, k = os.path.basename(p), "", 0
+            while os.path.lexists(os.path.join(to, n + new)):      # never over a file that is there: rename does that on Linux
+                k += 1
+                new = f".{k}"
+            try:
+                os.rename(p, os.path.join(to, n + new))
+                moved += 1
+            except OSError:
+                stuck.append(p)
+    waits = {p: os.path.getsize(p) for d, _dirs, names in os.walk(home) for p in (os.path.join(d, n) for n in names)}
+    if waits:
+        told.append(f"{len(waits)} file(s) of earlier runs, {sum(waits.values()):,} bytes, wait until a person deletes "
+                    f"them ({moved} set aside now): {_named(waits)}, in {home}")
+    held = {p: os.path.getsize(p) for p in store if p in stuck}
+    if held:
+        told.append(f"{len(held)} file(s) STILL in the STORE, not movable, no reader takes them: {_named(held)}")
+    for t in told:
+        print(f"[imf_direct] {source_id}: {t}", flush=True)
+    bad = {p: os.path.getsize(p) for p in stage if p in stuck}
+    if bad:
+        raise TransientError(f"{source_id}: {len(bad)} left file(s) in the stage folder cannot be set aside, so "
+                             f"nothing was pulled: {_named(bad)}")
+    return told
+
+
+def with_left_files(source_id: str, run) -> Result:
+    """run(), after the files of an earlier run are set aside. They are named in its result, however it ends: one
+    segment that begins with LEFT_NOTE and has no "; " in it (health and the mail cut a note there)."""
+    try:
+        told = _set_aside(source_id)
+    except OSError as e:
+        raise TransientError(f"{source_id}: the files of an earlier run could not be set aside ({type(e).__name__}), so "
+                             f"nothing was pulled") from e
+    note = f"{LEFT_NOTE} {', and '.join(told)}" if told else ""
+    try:
+        res = run()
+    except (TransientError, DefinitiveError) as e:
+        if note:
+            e.args = (f"{e}; {note}",)
+        raise
+    if note:
+        res.error = f"{res.error}; {note}" if res.error else note
+    return res
+
+
 def run(flow: str, agency: str, source_id: str, measured: bool = False) -> Result:
+    return with_left_files(source_id, lambda: _run(flow, agency, source_id, measured))
+
+
+def _run(flow: str, agency: str, source_id: str, measured: bool) -> Result:
     tally = Tally()
     out_dir = config.source_dir(source_id)
     path = os.path.join(out_dir, f"{source_id}.parquet")
@@ -175,7 +305,8 @@ def run(flow: str, agency: str, source_id: str, measured: bool = False) -> Resul
     # version still 1.0.0) while we hold 2026-04-30 (ledger R1101).
     # The version still keys the sliced-pull resume below; it is no longer a change signal.
     try:
-        stage = os.path.join(out_dir, f"_staging_{source_id}.parquet")
+        stage = os.path.join(_stage_dir(source_id), f"{source_id}.stage")
+        os.makedirs(os.path.dirname(stage), exist_ok=True)
         # Floor the pull at half of what is already published. IMF can return a
         # well-formed document carrying ~5% of the data (see the completeness gate
         # in the ingester); merge is never-shrink so such a pull cannot destroy
@@ -240,8 +371,16 @@ def run(flow: str, agency: str, source_id: str, measured: bool = False) -> Resul
 
     _carry_dims_sidecar(stage, path)
 
+    # The stage folder is scratch, and all in it is of this run now. The slices and their marker go too: a slice that
+    # stays must not count as "finished" for the next pull, which reads the same flow version.
+    for p in sorted(_files(_stage_dir(source_id)), key=lambda p: not p.endswith(".slices.json")):
+        try:
+            os.remove(p)
+        except OSError as e:
+            print(f"[imf_direct] {source_id}: {os.path.basename(p)} stays in the stage folder ({type(e).__name__})",
+                  flush=True)
     try:
-        os.remove(stage)          # staging file is scratch, never a second copy
+        os.rmdir(os.path.dirname(stage))
     except OSError:
         pass
 
@@ -404,10 +543,11 @@ def _carry_dims_sidecar(stage: str, path: str) -> bool:
     visible; DIP/IMTS/PIP/NA_MAIN all had the same strand). Best-effort like the
     write itself: a sidecar problem must never sink a good publish."""
     try:
-        data = blob.read_bytes(stage + ".dims.json")
-        if data is not None:
-            blob.write_bytes_atomic(path + ".dims.json", data)
-            return True
+        # A LOCAL read: the stage is local scratch, also where the store is R2 (jobs/ingest_imf_direct.py writes it so).
+        # Through blob, a run on R2 would read the record that an earlier run left there.
+        with open(stage + ".dims.json", "rb") as fh:
+            blob.write_bytes_atomic(path + ".dims.json", fh.read())
+        return True
     except Exception:                                        # noqa: BLE001
         pass
     return False
