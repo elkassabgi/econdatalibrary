@@ -6,10 +6,16 @@ Grain measured over the full store with duckdb: financials.parquet holds
 reference tables (institutions/history/failures/summary), not series — the
 resolver reads financials.parquet only (see _resolve.py fdic branch).
 
-Titles join institutions.parquet (INSTNAME, STALP by CERT) with the official
+Titles join institutions.parquet (NAME, CITY, STALP by CERT) with the official
 FDIC RIS metric names below; unmapped metric codes FAIL LOUDLY rather than
 shipping an opaque title. Units: FDIC reports dollar amounts in thousands of
 US dollars. Exact gate: keys scanned == rows inserted == rows counted.
+
+NAMES (2026-12-24): until then no title had one. The table held an empty INSTNAME, and the stored CERT is a decimal
+("11446.0"), so the join as text found no bank. Now CERT is joined as a whole number. A bank that is not in FDIC's list
+(236 of 24,070 on that day) keeps the title and the state that it has in the catalogue; one that has none there stops the
+tool before it writes. The name is the present name in FDIC's list, for a closed bank its last one: it also stands on
+quarters in which the bank had another name.
 """
 import os
 import sys
@@ -40,6 +46,20 @@ METRIC = {
 }
 
 
+def bank_names(con, inst: str) -> dict:
+    """{cert as text: (name, city, state code, state)} from institutions.parquet; {} when the file is of the time before NAME was stored."""
+    cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM '{inst}'").fetchall()}
+    if not {"NAME", "STNAME"} <= cols:
+        return {}
+    return {str(c): tuple(r) for c, *r in con.execute(
+        f"SELECT CAST(CERT AS BIGINT), ANY_VALUE(NAME), ANY_VALUE(CITY), ANY_VALUE(STALP), ANY_VALUE(STNAME) FROM '{inst}' "
+        f"WHERE NAME IS NOT NULL AND NAME <> '' GROUP BY 1").fetchall()}
+
+
+def title_of(metric: str, cert: str, names: dict) -> str:
+    return f"{', '.join(x for x in names[cert][:3] if x)} (FDIC CERT {cert}): {METRIC[metric]}"
+
+
 def main() -> int:
     con = duckdb.connect()
     rows = con.execute(f"""
@@ -49,9 +69,7 @@ def main() -> int:
                MIN(f.obs_date) AS start_date, MAX(f.obs_date) AS end_date
         FROM '{FIN}' f GROUP BY 1, 2, 3
     """).fetchall()
-    names = dict(con.execute(
-        f"SELECT CAST(CERT AS VARCHAR), ANY_VALUE(INSTNAME) || '|' || ANY_VALUE(STALP) "
-        f"FROM '{INST}' GROUP BY 1").fetchall())
+    names = bank_names(con, INST)
     unmapped = sorted({m for _, _, m, _, _ in rows if m not in METRIC})
     if unmapped:
         print(f"FATAL: unmapped metric codes {unmapped} — extend METRIC, never ship opaque titles")
@@ -59,12 +77,18 @@ def main() -> int:
 
     db = catalog_path.connect(write=True, timeout=7200)
     db.execute("PRAGMA busy_timeout=7200000")
+    # {series_id: (title, state)} of the rows that already have a name: "... (FDIC CERT 11446): Total assets"
+    named = {i: (t, g) for i, t, g in db.execute(
+        "SELECT series_id, title, geography FROM series WHERE source_id='fdic' AND title LIKE '%(FDIC CERT %): %'")}
+    missing = sorted({c for k, c, _, _, _ in rows if c not in names and f"fdic:{k}" not in named})
+    if missing:
+        print(f"FATAL: {len(missing):,} banks have a name neither in institutions.parquet nor in the catalogue, first CERT "
+              f"{missing[:5]} - nothing is written; load the list again (jobs/ingest_fdic.py), never ship a title without a name")
+        return 1
     ins = 0
     batch = []
     for key, cert, metric, d0, d1 in rows:
-        nm = names.get(cert)
-        inst, state = (nm.split("|", 1) if nm else (f"institution CERT {cert}", None))
-        title = f"{METRIC[metric]} — {inst} (FDIC CERT {cert})"
+        title, state = (title_of(metric, cert, names), names[cert][3]) if cert in names else named[f"fdic:{key}"]
         batch.append((f"fdic:{key}", "fdic", title, "quarterly",
                       "thousands of US dollars", state, "us-public-domain", str(d0), str(d1)))
         if len(batch) >= 5000:
