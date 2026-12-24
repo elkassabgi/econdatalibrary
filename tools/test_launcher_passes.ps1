@@ -1,14 +1,15 @@
 # The real tools/run_local_heavy.ps1 AFTER T0, run from start to end in a folder of its own, against a stand-in for
 # python.exe (a small C# program: it answers the T0 question, the lister and the probe, and plays the updater).
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\test_launcher_passes.ps1 [-Launcher <file>] [-Case <name>]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\test_launcher_passes.ps1 [-Launcher <file>] [-Functions <file>] [-Case <name>]
 #
 # Windows PowerShell 5.1 only (the C# compiler of Add-Type). It starts no Python, reads no data and stops only the
 # stand-in that it started. The hour of the day is chosen by the time zone in the copied settings, not by the clock.
 #
 # ONLY A RUN WITH ITS CLOSING LINE ("n of m as wanted") COUNTS. The launcher starts the updater below normal priority, so on a
 # busy computer the stand-in can wait for a processor; a time limit that ends the test then prints a WRONG that is no fault.
-param([string] $Launcher = (Join-Path $PSScriptRoot 'run_local_heavy.ps1'), [string] $Case = '')
+param([string] $Launcher = (Join-Path $PSScriptRoot 'run_local_heavy.ps1'), [string] $Case = '',
+      [string] $Functions = (Join-Path $PSScriptRoot 'desktop_pass_plan.ps1'))
 $ErrorActionPreference = 'Stop'
 $script:bad = 0; $script:n = 0
 function Check([string]$what, $got, $want) {
@@ -24,16 +25,45 @@ using System; using System.IO; using System.Linq; using System.Threading; using 
 class Stub {
     static string E(string n) { return Environment.GetEnvironmentVariable(n) ?? ""; }
     static string Q(IEnumerable<string> a) { return "[" + string.Join(",", a.Select(x => "\"" + x + "\"")) + "]"; }
+    // STUB_HOLD = "<when>|<pattern in logs>|<None or Read>|<seconds>": a program of its own that keeps a file open
+    static void Hold(string when) {
+        string[] h = E("STUB_HOLD").Split('|');
+        if (h.Length != 4 || h[0] != when) return;
+        string f = Directory.GetFiles("logs", h[1]).Where(x => !x.Contains("updater")).OrderBy(x => x).Last();
+        var i = new System.Diagnostics.ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location, "hold \"" + Path.GetFullPath(f) + "\" " + h[2] + " " + h[3]);
+        i.UseShellExecute = true; i.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
+        System.Diagnostics.Process.Start(i);
+        for (int k = 0; k < 100 && !File.Exists(f + ".held"); k++) Thread.Sleep(50);
+        File.AppendAllText(E("STUB_LOG"), "HELD " + File.Exists(f + ".held") + "\r\n");
+    }
+    // STUB_STUCK names one program: it gives no answer for 45 s, and it has started another one that keeps its output open
+    static void Stuck(string name) {
+        if (E("STUB_STUCK") != name) return;
+        var i = new System.Diagnostics.ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location, "sleep 45");
+        i.UseShellExecute = false; System.Diagnostics.Process.Start(i);
+        Thread.Sleep(45000);
+    }
     static int Main(string[] a) {
         string all = string.Join(" ", a);
+        if (a[0] == "sleep") { Thread.Sleep(int.Parse(a[1]) * 1000); File.AppendAllText(E("STUB_LOG"), "SLEPT TO ITS END\r\n"); return 0; }
+        if (a[0] == "hold") {
+            using (new FileStream(a[1], FileMode.Open, FileAccess.Read, (FileShare)Enum.Parse(typeof(FileShare), a[2]))) {
+                File.WriteAllText(a[1] + ".held", ""); Thread.Sleep(int.Parse(a[3]) * 1000);
+            }
+            File.Delete(a[1] + ".held"); return 0;
+        }
         if (all.Contains("cutover")) { Console.WriteLine(E("STUB_CUT")); return 0; }
         File.AppendAllText(E("STUB_LOG"), Path.GetFileName(all.Contains("updater.run") ? "UPDATER" : a[0]) + " " + all + " |over=" + E("AQUEDUCT_BUDGET_MIN_OVERRIDE") +
             "|run=" + E("AQUEDUCT_RUN_BUDGET_MIN") + "|backend=" + E("AQUEDUCT_BACKEND") + "\r\n");
         if (all.Contains("_list_local_sources")) {
+            Hold("lister"); Stuck("lister");
             string p = a.Contains("--pass") ? a[Array.IndexOf(a, "--pass") + 1] : "";
             Console.WriteLine(p == "small" ? "aa,bb,cc" : p == "second" ? "aa,bb" : p == "big" ? "xx,yy" : p == "any" ? "aa,zz" : "pre");
             return 0;
         }
+        if (all.Contains("--snapshot")) Stuck("snapshot");
+        if (all.Contains("--diff")) { Hold("diff"); Stuck("diff"); }
+        if (all.Contains("record_killed_unit")) Stuck("recorder");
         if (all.Contains("unit_progress_probe")) { Console.WriteLine(all.Contains("--diff") ? E("STUB_ADV") : "3"); return 0; }
         if (!all.Contains("updater.run")) return 0;
         string how = E("STUB_RUN");
@@ -61,9 +91,11 @@ function New-Place([string]$name, [int]$hour, [string]$more) {
     $r = Join-Path $base $name
     foreach ($d in 'tools', 'configs', 'logs', 'core') { New-Item -ItemType Directory -Path (Join-Path $r $d) -Force | Out-Null }
     foreach ($f in 'cadence_decision.ps1', 'pass_priority.ps1') { Copy-Item (Join-Path $PSScriptRoot $f) (Join-Path $r 'tools') }
-    Copy-Item $Launcher (Join-Path $r 'tools\run_local_heavy.ps1')
+    $l = [IO.File]::ReadAllText($Launcher)
+    if ($more -match 'stuck') { $l = $l -replace '-LimitSec (120|300|60) ', '-LimitSec 4 ' }        # the real limits are too long for a test
+    [IO.File]::WriteAllText((Join-Path $r 'tools\run_local_heavy.ps1'), $l, (New-Object Text.UTF8Encoding($true)))
     # two limits are too long for a test: 15 min before an end no pass starts, and the watchdog waits at least 10 min
-    $p = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'desktop_pass_plan.ps1'))
+    $p = [IO.File]::ReadAllText($Functions)
     foreach ($c in @(@('$MinMinutes = 15', '$MinMinutes = 0'), @("'stop_unit.no_step_minutes', 10, 480", "'stop_unit.no_step_minutes', 0, 480"))) {
         if (($p -split [regex]::Escape($c[0])).Count -ne 2) { throw ('not found once: ' + $c[0]) }
         $p = $p.Replace($c[0], $c[1])
@@ -75,7 +107,7 @@ function New-Place([string]$name, [int]$hour, [string]$more) {
     $s = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\configs\desktop_passes.json')) | ConvertFrom-Json
     $s.timezone = $zone.Id; $s.python = $stub
     foreach ($k in 'small', 'second', 'big') { $s.memory.min_free_to_start.$k = 1 }
-    if ($more -eq 'hang') { $s.stop_unit.no_step_minutes = 0.3 }
+    if ($more -match 'hang') { $s.stop_unit.no_step_minutes = 0.3 }
     if ($more -eq 'short') { $s.small.end = [TimeZoneInfo]::ConvertTimeFromUtc($now, $zone).AddMinutes(1.6).ToString('HH:mm') }
     if ($more -eq 'memory') { $s.memory.min_free_to_start.small = 4096 }
     [IO.File]::WriteAllText((Join-Path $r 'configs\desktop_passes.json'), (ConvertTo-Json $s -Depth 6))
@@ -93,6 +125,10 @@ function Invoke-Launcher([string]$r, [string]$run, [string]$adv, [string[]]$more
     $script:rc = $LASTEXITCODE
     $script:upd = @([IO.File]::ReadAllLines($env:STUB_LOG) | Where-Object { $_ -match '^UPDATER' })
     $script:calls = [IO.File]::ReadAllText($env:STUB_LOG)
+}
+function Wait-Free([string]$r) {
+    # the program that holds a file (STUB_HOLD) can live longer than the launcher
+    for ($i = 0; $i -lt 100 -and @(Get-ChildItem (Join-Path $r 'logs\*.held')).Count; $i++) { Start-Sleep -Milliseconds 200 }
 }
 function Rec([string]$r, [string]$pass) {
     $f = Join-Path $r ('logs\desktop_pass_' + $pass + '.last.json')
@@ -184,6 +220,66 @@ if (-not $Case -or $Case -eq 'held') {
     [IO.File]::WriteAllText((Join-Path $r 'logs\catalogue_swap.HOLD'), 'x')
     Invoke-Launcher $r 'ok' '1' @()
     Check 'C5: at 15:00 the big pass starts without a small one' ($upd[0] -match '--desktop-pass big ') 'True'
+}
+if (-not $Case -or $Case -eq 'log') {
+    # another program has a file of the launcher open; it then neither ends nor keeps its lock, and it says what is missing
+    foreach ($share in 'None', 'Read') {
+        $r = New-Place ('log' + $share) 8
+        $env:STUB_HOLD = 'lister|local_heavy_*.log|' + $share + '|6'
+        Invoke-Launcher $r 'ok' '2' @()
+        $env:STUB_HOLD = ''; Wait-Free $r
+        $text = [IO.File]::ReadAllText((@(Get-ChildItem (Join-Path $r 'logs\local_heavy_2*.log'))[0].FullName))
+        $said = @($out -split "\r?\n" | Where-Object { $_ -match '^\[\d\d:\d\d:\d\d\] ' })
+        $lost = @($said | Where-Object { -not $text.Contains($_) }).Count
+        $told = 0; foreach ($m in [regex]::Matches($text, 'LOG: (\d+) line\(s\) before this one are missing')) { $told += [int]$m.Groups[1].Value }
+        Check ('the log held open, ' + $share + ': the pass runs to its end') ('' + ($calls -match 'HELD True') + ' ' + $rc + ' ' + (Say-Rec (Rec $r 'small'))) ('True 0 ' + $day + ' done=True end=done good=True stopped= starts=1')
+        Check ('the log held open, ' + $share + ': the gap is counted in the log') ('' + ($lost -gt 0) + ' ' + ($lost -eq $told) + ' ' + ($text -match 'done \(updater rc=0\)')) 'True True True'
+        Check ('the log held open, ' + $share + ': the lock is given back') (Test-Path (Join-Path $r 'logs\local_heavy.lock')) 'False'
+    }
+    # a reader that lets others write takes nothing away
+    $r = New-Place 'logTail' 8
+    $env:STUB_HOLD = 'lister|local_heavy_*.log|ReadWrite|6'
+    Invoke-Launcher $r 'ok' '2' @()
+    $env:STUB_HOLD = ''; Wait-Free $r
+    $text = [IO.File]::ReadAllText((@(Get-ChildItem (Join-Path $r 'logs\local_heavy_2*.log'))[0].FullName))
+    Check 'a reader that lets others write: no line is lost' ('' + ($calls -match 'HELD True') + ' ' + ($text -cmatch 'LOG: ') + ' ' + ($text -match 'running updater for')) 'True False True'
+    foreach ($f in @(@('local_heavy.lock', 'the lock'), @('desktop_pass_small.last.json', 'the record of the pass'))) {
+        $r = New-Place ('held_' + $f[0]) 8
+        $env:STUB_HOLD = 'diff|' + $f[0] + '|Read|3'
+        Invoke-Launcher $r 'ok' '2' @()
+        $env:STUB_HOLD = ''; Wait-Free $r
+        Check ($f[1] + ' held open for 3 s at the end') ('' + ($calls -match 'HELD True') + ' ' + $rc + ' ' + (Say-Rec (Rec $r 'small')) + ' ' + (Test-Path (Join-Path $r 'logs\local_heavy.lock'))) ('True 0 ' + $day + ' done=True end=done good=True stopped= starts=1 False')
+    }
+    $r = New-Place 'held_stamp' 8
+    [IO.File]::WriteAllText((Join-Path $r 'logs\local_heavy.last_success'), 'x')
+    $env:STUB_HOLD = 'diff|local_heavy.last_success|Read|8'
+    Invoke-Launcher $r 'ok' '2' @()
+    $env:STUB_HOLD = ''; Wait-Free $r
+    Check 'the success stamp held open: said, and the pass ends' ('' + ($calls -match 'HELD True') + ' ' + $rc + ' ' + ($out -match 'WARNING: cadence NOT stamped') + ' ' + (Rec $r 'small').good + ' ' + (Test-Path (Join-Path $r 'logs\local_heavy.lock'))) 'True 0 True True False'
+}
+if (-not $Case -or $Case -eq 'stuck') {
+    # a program that the launcher waits for gives no answer: it is ended with what it started, and the lock is given back
+    # A program that was left behind keeps the output of this call open, so the call comes back when it has ended: then its line is there.
+    function Left { return @(Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $stub }).Count + [regex]::Matches($calls, 'SLEPT').Count }
+    foreach ($p in 'diff', 'snapshot') {
+        $r = New-Place ('stuck_' + $p) 8 'stuck'
+        $env:STUB_STUCK = $p
+        Invoke-Launcher $r 'ok' '2' @()
+        $env:STUB_STUCK = ''
+        Check ('no answer of ' + $p + ': the pass ends, not good') ('' + $rc + ' ' + $upd.Count + ' ' + (Say-Rec (Rec $r 'small')) + ' [' + (Rec $r 'small').advanced + ']') ('0 1 ' + $day + ' done=True end=done good=False stopped= starts=1 []')
+        Check ('no answer of ' + $p + ': said, lock given back, nothing left') ('' + ($out -match 'PROGRESS UNKNOWN: .*exit 124') + ' ' + (Test-Path (Join-Path $r 'logs\local_heavy.lock')) + ' ' + (Left)) 'True False 0'
+    }
+    $r = New-Place 'stuck_recorder' 8 'stuck hang'
+    $env:STUB_STUCK = 'recorder'
+    Invoke-Launcher $r 'hang' '1' @()
+    $env:STUB_STUCK = ''
+    Check 'no answer of the recorder: the stop stays named' ('' + $rc + ' ' + (Say-Rec (Rec $r 'small')) + ' ' + (@((Rec $r 'small').unrecorded) -join ',') + ' ' + ($out -match "RECORDER FAILED \(exit 124.*open source 'bb'")) ('124 ' + $day + ' done=False end=failed good=True stopped=bb starts=1 bb True')
+    Check 'no answer of the recorder: lock given back, nothing left' ('' + (Test-Path (Join-Path $r 'logs\local_heavy.lock')) + ' ' + (Left)) 'False 0'
+    $r = New-Place 'stuck_lister' 8 'stuck'
+    $env:STUB_STUCK = 'lister'
+    Invoke-Launcher $r 'ok' '2' @()
+    $env:STUB_STUCK = ''
+    Check 'no answer of the lister: no pass, no lock, nothing left' ('' + $rc + ' ' + $upd.Count + ' ' + ($out -match 'FATAL: _list_local_sources.py exited 124') + ' ' + (Test-Path (Join-Path $r 'logs\local_heavy.lock')) + ' ' + (Left)) '1 0 True False 0'
 }
 if (-not $Case -or $Case -eq 'end') {
     $r = New-Place 'memory' 8 'memory'

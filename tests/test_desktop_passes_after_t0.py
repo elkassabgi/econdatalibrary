@@ -72,6 +72,20 @@ def test_the_day_follows_both_clock_changes(day, offset, hours):
     assert P.day_of(end - dt.timedelta(seconds=1), S) == day
 
 
+def test_the_lock_is_back_before_the_last_start_of_the_backup():
+    """After the hard end of the big pass every program that the launcher waits for has a limit, and the sum leaves the
+    guard one tick (5 min) before backup.last_start, also for the latest end that the settings allow (15 min before it)."""
+    src = open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig").read().replace("\r\n", "\n")
+    tail = src[src.index("while (-not $proc.HasExited) {"):]
+    limits = [int(x) for x in re.findall(r"Invoke-PassChild -LimitSec (\d+) -File", tail)]
+    assert limits == [20, 60, 300], limits                     # taskkill, the recorder, the progress check
+    waits = [ln.strip() for ln in tail.splitlines() if ln.strip().startswith(("& ", "$recOut = & ", "$diffRaw = ( & "))]
+    assert waits == ["& $pythonExe -m updater.run --push-state"], "without a limit only the push, which T0 ends"
+    ends = 25 + 2 * 30                                         # ending taskkill itself; ending the two others
+    rest = 15 + 10 + 5 + 4 + 10 + 5 + 10     # one look, the memory look, the pause, two stamps, the record, the lock, the log
+    assert sum(limits) - 20 + ends + rest <= (15 - 5) * 60
+
+
 # ---- C1: the order ---------------------------------------------------------------------------------------------------
 def test_daily_first_then_the_missed_ones_then_the_order_of_today():
     units = [types.SimpleNamespace(source_id=s, cadence=c) for s, c in

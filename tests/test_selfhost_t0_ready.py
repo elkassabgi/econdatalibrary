@@ -70,7 +70,7 @@ needs_ps = pytest.mark.skipif(not HAS_PS and not os.environ.get("CI"),
                               reason="needs PowerShell (it parses the launcher)")
 HEAD = ("$repo = Split-Path -Parent $PSScriptRoot\n$pythonExe = 'python'\n"
         "function Say($m) { Write-Output $m }\n")
-ASK = ("$cutOut = (& $pythonExe -c \"import sys; sys.path.insert(0, r'$repo'); from core import cutover; "
+ASK = ("$cutOut = (Invoke-PassChild -LimitSec 120 -File $pythonExe -c \"import sys; sys.path.insert(0, r'$repo'); from core import cutover; "
        "print(int(cutover.is_cut_over()))\" 2>&1 | Out-String).Trim()\n"
        "$cutRc = $LASTEXITCODE\n")
 STOP = "if ($cutRc -ne 0 -or ($cutOut -ne '0' -and $cutOut -ne '1')) {\n    Say 'x'\n    exit 2\n}\n"
@@ -198,6 +198,8 @@ BROKEN = {
     "pull by variable": _then("$w = 'pull'; & $pythonExe -m updater.run \"--$w-state\""),
     "pull short form": _then("& $pythonExe -m updater.run --pull"),
     "Set-Variable by concat": _then("Set-Variable -Name ('self' + 'Hosted') -Value $false"),
+    "child script with a limit": _then("Invoke-PassChild -LimitSec 5 -File powershell -File other.ps1"),
+    "pull with a limit": _then("Invoke-PassChild -LimitSec 5 -File $pythonExe -m updater.run --pull"),
     "child script": _then("& (Join-Path $PSScriptRoot 'other.ps1')"),
     "Import-Module": _then("Import-Module (Join-Path $PSScriptRoot 'other.psm1')"),
     "stop has an early exit 0": [(STOP.split("\n")[0], STOP.split("\n")[0] + " if ($true) { exit 0 }")],
@@ -900,7 +902,7 @@ def test_the_schedule_check_asks_what_the_launcher_asks():
     """Its list is the launcher's own lister, called the same way; a lister that fails is never an empty list."""
     src = open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig").read()
     assert "$lister = Join-Path $repo 'tools\\_list_local_sources.py'" in src
-    assert "(& $pythonExe $lister --pass $passName 2>&1 | Out-String)" in src
+    assert "-File $pythonExe $lister --pass $passName 2>&1 | Out-String)" in src
     assert T.LAUNCHER_LISTS == (("--pass", "small"), ("--pass", "big"))
     small, big = T._launcher_sources(ROOT)
     assert "eia" in small and "ecb" in small and "oecd" in big and not set(small) & set(big)

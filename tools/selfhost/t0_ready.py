@@ -160,7 +160,7 @@ LAUNCHER_PROBE = os.path.join(ROOT, "tools", "selfhost", "launcher_probe.ps1")
 # until somebody has read it and changed this list.
 LAUNCHER_SETS = {
     "repo": ["Equals Split-Path -Parent $PSScriptRoot"],
-    "cutOut": ["Equals (& $pythonExe -c \"import sys; sys.path.insert(0, r'$repo'); from core import cutover; "
+    "cutOut": ["Equals (Invoke-PassChild -LimitSec 120 -File $pythonExe -c \"import sys; sys.path.insert(0, r'$repo'); from core import cutover; "
                "print(int(cutover.is_cut_over()))\" 2>&1 | Out-String).Trim()"],
     "cutRc": ["Equals $LASTEXITCODE"],
     "selfHosted": ["Equals ($cutOut -eq '1')"],
@@ -171,9 +171,11 @@ UPDATER_ARGS = {"Equals @()", "PlusEquals '--source'", "PlusEquals $t", "PlusEqu
                 "PlusEquals '--force'", "PlusEquals '--desktop-pass'", "PlusEquals $passName", "PlusEquals '--pass-day'",
                 "PlusEquals $passDay"}
 UPDATER_START = "Start-Process -FilePath $pythonExe -ArgumentList (@('-u','-m','updater.run') + $srcArgs)"
-# The only ways the launcher may start python itself; UPDATER_START is the one that runs the pass.
-PYTHON_CALLS = (r"& \$pythonExe (?:-m updater\.run --pu(?:ll|sh)-state|\$lister(?: --pass (?:\$passName|any))?|\$gate(?: --until-block)?"
+# The only ways the launcher may start python itself; UPDATER_START is the one that runs the pass. Invoke-PassChild
+# (tools/desktop_pass_plan.ps1) starts what it is given, with a time limit, so it is judged by its text like "&".
+PYTHON_CALLS = (r"(?:&|Invoke-PassChild -LimitSec \d+ -File) \$pythonExe (?:-m updater\.run --pu(?:ll|sh)-state|\$lister(?: --pass (?:\$passName|any))?|\$gate(?: --until-block)?"
                 r"|\(Join-Path \$(?:PSScriptRoot '|repo 'tools\\)\w+\.py'\)(?: [^;|&()@]*)?)(?: 2>&1| 2>\$null)?")
+TASKKILL = "Invoke-PassChild -LimitSec 20 -File taskkill /PID $proc.Id /T /F 2>&1"          # it stops the updater
 # Commands that cannot change the backend, load other code or start another program, except taskkill (it stops the
 # updater) - and .Name is a method call. Anything else is refused by name.
 KNOWN_COMMANDS = {
@@ -284,6 +286,8 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
                 ok = text == UPDATER_START or text.startswith(UPDATER_START + " ")
             elif name.lower() == "set-location":
                 ok = text == "Set-Location $repo"
+            elif name.lower() == "invoke-passchild":
+                ok = text in (question, TASKKILL) or re.fullmatch(PYTHON_CALLS, text)
         else:
             ok = text == question or re.fullmatch(PYTHON_CALLS, text)
         if not ok:

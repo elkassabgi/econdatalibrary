@@ -96,6 +96,7 @@ Check 'some units failed, code 1: still done' (Say-End (End-Of (Units $true 9) '
 Check 'went through its list and nothing advanced: not good' (Say-End (End-Of (Units $true 9) '' 0 '' 5 0)) 'True done False 0 [] '
 Check 'the progress cannot be read: not good' (Say-End (End-Of (Units $true 9) '' 0 '' 5 $null)) 'True done False 0 [] '
 Check 'nothing due, code 0: good (D1)' (Say-End (End-Of (Units $true 0) '' 0 '' 0 0)) 'True nothing_due True 0 [] '
+Check 'nothing due, but the progress is unknown: not good' (Say-End (End-Of (Units $true 0) '' 0 '' 0 $null)) 'True nothing_due False 0 [] '
 Check 'nothing due and an error: not good' (Say-End (End-Of (Units $true 0) '' 1 '' 0 0)) 'True nothing_due False 0 [] '
 Check 'the part after turn 2 finds nothing left: good' (Say-End (End-Of (Units $true 9) '' 0 '' 0 0)) 'True nothing_due True 0 [] '
 Check 'nothing opened, but a source was refused: not good' (Say-End (End-Of (Units $true 9 @('oecd')) '' 0 '' 0 0)) 'True done False 0 [] '
@@ -167,6 +168,16 @@ Check 'a closed unit is no longer open' ("[" + $w.Open + '] ' + $w.Limit) '[] 90
 Add-Log "ain)`n"
 Update-PassWatch -Watch $w -Path $log -NowUtc $t0.AddMinutes(211)
 Check 'a csv retry drain is a step, not an opened unit (L2)' ("" + $w.Open + ' ' + $w.Opened + ' ' + $w.Limit) 'eia 1 90'
+# a source that prints its own steps (usda): only the open one, and only the time moves
+$s = New-PassWatch -NowUtc $t0 -NoStepMinutes 90
+$steps = Join-Path $tmp 'steps.log'
+function Step-Of([string] $Text, [int] $Min) { [System.IO.File]::AppendAllText($steps, $Text, $enc); Update-PassWatch -Watch $s -Path $steps -NowUtc $t0.AddMinutes($Min) }
+Step-Of "[orchestrator] >>> usda/_all (strategy=full, cadence=weekly)`n" 0
+Step-Of "[orchestrator] STEP usda/_all cube 3 of 9`n" 80
+Check 'a step line of the open source counts, and changes nothing else' ("" + (Get-PassWatchVerdict -Watch $s -NowUtc $t0.AddMinutes(169) -MaxGb 50).Kind + '|' + $s.Open + ' ' + $s.Opened + ' ' + $s.Limit) '|usda 1 90'
+Check 'and 91 min after it is a hang' (Get-PassWatchVerdict -Watch $s -NowUtc $t0.AddMinutes(171) -MaxGb 50).Kind 'hang'
+Step-Of "[orchestrator] STEP other/_all x`n[orchestrator] STEP LIMIT usda/_all 200`n  STEP usda/_all inside a text`n[orchestrator] STEP usda without a unit`n" 160
+Check 'the step of another source, a limit and other texts do not count' ("" + (Get-PassWatchVerdict -Watch $s -NowUtc $t0.AddMinutes(171) -MaxGb 50).Kind + ' ' + $s.Limit) 'hang 90'
 $w.TreeGb = 60
 Check 'too much memory' ((Get-PassWatchVerdict -Watch $w -NowUtc $t0.AddMinutes(212) -MaxGb 50).Kind) 'memory'
 Check 'memory of this very process is a number' ((Get-PassTreeGb -RootPid $PID) -gt 0) 'True'

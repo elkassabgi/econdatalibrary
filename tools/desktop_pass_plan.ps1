@@ -143,6 +143,64 @@ function ConvertFrom-PassUtc {
     return $Value.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
 }
 
+function Invoke-PassWrite {
+    <#
+      .SYNOPSIS
+      Do one write to a file that a person or a tool can have open: try again for $Seconds, and never throw.
+
+      Returns nothing when it was written, or the text of the last error; the caller says it.
+    #>
+    param([scriptblock] $Do, [double] $Seconds = 2)
+    $passWriteUntil = [DateTime]::UtcNow.AddSeconds($Seconds)
+    while ($true) {
+        try { $null = & $Do; return } catch { if ([DateTime]::UtcNow -ge $passWriteUntil) { return $_.Exception.Message } }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
+function Invoke-PassChild {
+    <#
+      .SYNOPSIS
+      Run a program and wait for it as "& file arguments" does, but not longer than $LimitSec.
+
+      The lines of its output come out, its errors go to the error stream (2>&1 and 2>$null work as with "&"), and
+      $LASTEXITCODE is its exit code. After the limit the program and everything it started is ended, nothing comes out, and
+      $LASTEXITCODE is 124. A program that cannot be started gives 127. Only a process that was started here is ended.
+      At the worst it takes the limit + 30 s (taskkill 20 s and 5 s to end it, then 5 s for the program itself).
+    #>
+    param([string] $File, [double] $LimitSec)
+    $quoted = foreach ($a in $args) { $t = [string]$a; if ($t -eq '' -or $t -match '[\s"]') { '"' + $t.Replace('"', '\"') + '"' } else { $t } }
+    $child = New-Object System.Diagnostics.Process
+    $child.StartInfo.FileName = $File
+    $child.StartInfo.Arguments = (@($quoted) -join ' ')
+    $child.StartInfo.WorkingDirectory = (Get-Location).ProviderPath
+    $child.StartInfo.UseShellExecute = $false
+    $child.StartInfo.CreateNoWindow = $true
+    $child.StartInfo.RedirectStandardOutput = $true
+    $child.StartInfo.RedirectStandardError = $true
+    try { $null = $child.Start() } catch {
+        Write-Error -Message ('cannot start ' + $File + ': ' + $_.Exception.Message) -ErrorAction Continue
+        $global:LASTEXITCODE = 127
+        return
+    }
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $texts = [System.Threading.Tasks.Task[]]@($child.StandardOutput.ReadToEndAsync(), $child.StandardError.ReadToEndAsync())
+    $whole = $child.WaitForExit([int]($LimitSec * 1000))
+    # a program that it left behind can keep the output open: that counts against the same limit
+    if ($whole) { $whole = [System.Threading.Tasks.Task]::WaitAll($texts, [int][math]::Max(1000, $LimitSec * 1000 - $clock.ElapsedMilliseconds)) }
+    if (-not $whole) {
+        # its children first (/T), then the program itself, also when taskkill gave no answer
+        if ($File -ne 'taskkill') { $null = Invoke-PassChild -LimitSec 20 -File taskkill /PID $child.Id /T /F 2>$null }
+        try { $child.Kill() } catch { }
+        $null = $child.WaitForExit(5000)
+        $global:LASTEXITCODE = 124
+        return
+    }
+    if ($texts[0].Result) { $texts[0].Result.TrimEnd() -split "\r?\n" }
+    if ($texts[1].Result) { Write-Error -Message $texts[1].Result.TrimEnd() -ErrorAction Continue }
+    $global:LASTEXITCODE = $child.ExitCode
+}
+
 function Get-PassRecord {
     <#
       .SYNOPSIS
@@ -152,7 +210,7 @@ function Get-PassRecord {
     param([string] $Path)
     $o = [pscustomobject]@{ day = ''; started = $null; ended = $null; done = $false; rc = $null; advanced = $null
         stopped = @(); not_reached = @(); last_ok_ended = $null; end = $null; good = $false; later = @(); first_started = $null
-        starts = 0; restarts = 0; cuts = 0; empty = 0; not_before = $null; planned_end = $null; peak_gb = $null; why = '' }
+        starts = 0; restarts = 0; cuts = 0; empty = 0; not_before = $null; planned_end = $null; peak_gb = $null; unrecorded = @(); why = '' }
     if (-not (Test-Path $Path)) { return $o }
     try { $r = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json } catch { return $o }
     if ($null -eq $r -or "$($r.day)" -notmatch '^\d{4}-\d{2}-\d{2}$') { return $o }
@@ -162,15 +220,20 @@ function Get-PassRecord {
     $o.stopped = @($o.stopped | Where-Object { $_ })
     $o.not_reached = @($o.not_reached | Where-Object { $_ })
     $o.later = @($o.later | Where-Object { $_ })
+    $o.unrecorded = @($o.unrecorded | Where-Object { $_ })
     return $o
 }
 
 function Save-PassRecord {
-    # written beside the old one and moved over it, so a reader never sees half a record
-    param([string] $Path, [object] $Record)
+    # written beside the old one and moved over it, so a reader never sees half a record. A reader that has the old one open
+    # stops the move: tried again for $Seconds, and then it throws, so the caller must catch it and say it.
+    param([string] $Path, [object] $Record, [double] $Seconds = 2)
     $tmp = $Path + '.tmp'
-    [System.IO.File]::WriteAllText($tmp, (ConvertTo-Json $Record -Depth 4), (New-Object System.Text.ASCIIEncoding))
-    if (Test-Path $Path) { [System.IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [System.IO.File]::Move($tmp, $Path) }
+    $fault = Invoke-PassWrite -Seconds $Seconds {
+        [System.IO.File]::WriteAllText($tmp, (ConvertTo-Json $Record -Depth 4), (New-Object System.Text.ASCIIEncoding))
+        if (Test-Path $Path) { [System.IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [System.IO.File]::Move($tmp, $Path) }
+    }
+    if ($fault) { throw $fault }
 }
 
 function Test-PassDone {
@@ -254,14 +317,16 @@ function Test-PassQuiet {
 }
 
 function Save-PassQuiet {
+    # it never throws: without this file the next guard tick asks the whole question again, and that is all
     param([string] $Path, [DateTime] $UntilUtc)
-    Set-Content -Path $Path -Value (ConvertFrom-PassUtc $UntilUtc) -Encoding ascii
+    $fault = Invoke-PassWrite { Set-Content -Path $Path -Value (ConvertFrom-PassUtc $UntilUtc) -Encoding ascii -ErrorAction Stop }
+    if ($fault -and (Get-Command Say -CommandType Function -ErrorAction SilentlyContinue)) { Say ('WARNING: could not write ' + $Path + ' (' + $fault + ')') }
 }
 
 function Get-PassFreeGb {
     # free memory of this computer, or $null when it cannot be read
     try {
-        $m = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $m = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 10 -ErrorAction Stop
         return [math]::Round([double]$m.FreePhysicalMemory / 1MB, 1)
     } catch { return $null }
 }
@@ -316,7 +381,7 @@ function Get-PassTreeGb {
       Private memory of process $RootPid and everything it started, in GB, or $null when it cannot be read.
     #>
     param([int] $RootPid)
-    try { $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, PrivatePageCount, CreationDate -ErrorAction Stop) }
+    try { $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, PrivatePageCount, CreationDate -OperationTimeoutSec 10 -ErrorAction Stop) }
     catch { return $null }
     $byParent = @{}; $root = $null
     foreach ($p in $all) {
@@ -355,7 +420,8 @@ function Update-PassWatch {
       minutes that this unit may take without a step.
 
       The updater prints "[orchestrator] STEP LIMIT <unit> <minutes>" before it opens a unit (updater/orchestrate.py). A
-      step is a line that opens (>>>) or closes (<<<) a unit. Read from where the last look stopped, so a unit that
+      step is a line that opens (>>>) or closes (<<<) a unit, or "[orchestrator] STEP <unit> <text>", which a source with
+      long parts prints itself (usda): it moves the time of the last step of the OPEN source, and nothing else. Read from where the last look stopped, so a unit that
       writes thousands of lines cannot hide its own first line.
     #>
     param([object] $Watch, [string] $Path, [DateTime] $NowUtc)
@@ -379,6 +445,8 @@ function Update-PassWatch {
         if (-not $l.StartsWith('[orchestrator] ')) { continue }
         if ($l -match '^\[orchestrator\] STEP LIMIT (\S+) (\d+(?:\.\d+)?)') {
             $Watch.NextLimit[$Matches[1]] = [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture)
+        } elseif ($l -match '^\[orchestrator\] STEP ([^\s/]+)/') {
+            if ($Watch.Open -ne '' -and $Matches[1] -ceq $Watch.Open) { $Watch.LastStepUtc = $NowUtc }
         } elseif ($l -match '^\[orchestrator\] >>> ([^\s/]+)(/\S*)?') {
             $key = $Matches[1] + $Matches[2]
             $Watch.Open = $Matches[1]
@@ -485,7 +553,7 @@ function Start-PassRecord {
     $r.starts = [int]$r.starts + 1
     $r.started = ConvertFrom-PassUtc $NowUtc
     $r.ended = $null; $r.rc = $null; $r.advanced = $null; $r.done = $false; $r.not_before = $null; $r.peak_gb = $null
-    $r.end = $null; $r.good = $false
+    $r.end = $null; $r.good = $false; $r.unrecorded = @()
     $r.planned_end = ConvertFrom-PassUtc $EndUtc
     $r.why = 'running'
     return $r
@@ -504,8 +572,9 @@ function Complete-PassRecord {
       - It ended before it opened a unit, with an error (the writer lock, a bad registry): again after a wait of 0.5 h,
         1 h, 2 h, 4 h, until the end of the pass.
       end = done, nothing_due, clock (the hard end, or no new unit because of turn 2) or failed. good = it advanced
-      something, also when the clock stopped it (D3), or nothing was due and it ended with code 0 (D1). The red limit of
-      the heartbeat reads last_ok_ended, the end of the last good pass.
+      something, also when the clock stopped it (D3), or nothing was due and it ended with code 0 (D1). A pass whose progress
+      is unknown ($Advanced is $null) is never good, whatever else it did. The red limit of the heartbeat reads
+      last_ok_ended, the end of the last good pass.
     #>
     param(
         [object] $Record, [object] $Units, [object] $Settings, [string] $Kind, [int] $Rc, [string] $OpenSource, [int] $Opened,
@@ -530,7 +599,7 @@ function Complete-PassRecord {
         $r.why = 'it went through its list'
         if ($Units.Held) { $r.end = 'clock'; $r.why = 'it opens no new unit until turn 2 of the daily sources is over' }
         # also the part of a big pass after turn 2, or a new process after a stop, that finds the rest done
-        if ($Units.Due -eq 0 -or ($Opened -eq 0 -and @($r.not_reached).Count -eq 0 -and @($r.later).Count -eq 0)) { $r.end = 'nothing_due'; $r.good = ($Rc -eq 0); $r.why = 'nothing was due' }
+        if ($Units.Due -eq 0 -or ($Opened -eq 0 -and @($r.not_reached).Count -eq 0 -and @($r.later).Count -eq 0)) { $r.end = 'nothing_due'; $r.good = ($Rc -eq 0 -and $null -ne $Advanced); $r.why = 'nothing was due' }
     } elseif ($Kind -eq '' -and $Opened -eq 0 -and $Rc -ne 0) {
         $r.end = 'failed'; $r.good = $false
         $r.empty = [int]$r.empty + 1
