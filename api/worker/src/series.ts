@@ -48,6 +48,7 @@
 
 import type { Env, SeriesRow, SourceRow, LicenseRow } from "./types.ts";
 import { headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
+import { sourceCitation } from "./citation.ts";
 import { dataWarning, seriesNote, withDataWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE } from "./sql.ts";
 import {
@@ -124,6 +125,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
       citation = m.citation_long || m.citation || m.citation_short || "";
     } catch { /* best-effort */ }
   }
+  citation ||= sourceCitation(src)?.citation_long ?? "";
 
   const row = (label: string, val: string | null | undefined): string =>
     val ? `#  ${(label + ":").padEnd(11)}${String(val).replace(/\s+/g, " ").trim()}\n` : "";
