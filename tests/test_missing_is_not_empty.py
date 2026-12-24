@@ -679,20 +679,42 @@ def test_stat_slovenia_asks_a_held_table_and_a_held_group_that_left_the_list(her
     assert res.status == "no_change" and "2 ended by the publisher" in res.error, res.error
 
 
-def test_stat_slovenia_the_suffix_in_capitals_is_the_same_table(here, monkeypatch):
+def test_stat_slovenia_the_suffix_in_capitals_is_the_same_table(here, monkeypatch, capsys):
     """SURS writes '.px' and '.PX'. AAA01S and AAA03S.PX are listed under the other form: they did not leave the
-    list. AAA02S.PX did, and it is asked at its own address, not at AAA02S.PX.px."""
+    list. AAA02S.PX did, and it is asked at its own address, not at AAA02S.PX.px. AAA04S is well."""
     from updater.strategies.fetchers import stat_slovenia as m
     d = here(m)
     monkeypatch.setattr(m, "_out_dir", lambda: str(d))
-    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: ["AAA01S.PX", "AAA03S.px"])
-    _store(d / "AAA.parquet", ["SI:AAA01S:C=x", "SI:AAA02S.PX:C=x", "SI:AAA03S.PX:C=x"])
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: ["AAA01S.PX", "AAA03S.px", "AAA04S.px"])
+    _store(d / "AAA.parquet", ["SI:AAA01S:C=x", "SI:AAA02S.PX:C=x", "SI:AAA03S.PX:C=x", "SI:AAA04S:C=x"])
     asked = []
-    monkeypatch.setattr(m, "_get_meta", lambda sess, tid: asked.append(tid))
+    current = {"title": "t", "variables": [{"code": "C", "values": ["x"]},
+                                           {"code": "Tid", "values": ["2000"], "time": True}]}
+    monkeypatch.setattr(m, "_get_meta", lambda sess, tid: asked.append(tid) or (
+        current if tid == "AAA04S.px" else None))
     res = m.update(UNIT, None)
-    assert asked == ["AAA01S.PX", "AAA03S.px", "AAA02S.PX"]
+    assert asked == ["AAA01S.PX", "AAA03S.px", "AAA04S.px", "AAA02S.PX"]
     assert res.status == "partial" and "3/3 sub-unit(s)" in res.error, "we hold rows of all three: " + res.error
     assert "AAA02S.PX: HTTP 400 or 404" in res.error, res.error
+    assert "no new periods: AAA01S, AAA03S.PX" in capsys.readouterr().out
+
+
+def test_stat_slovenia_a_refused_query_of_a_table_held_under_the_other_suffix(here, monkeypatch):
+    """Its metadata came and its data query is refused. We hold rows of it, so it is not "current"."""
+    from updater.strategies.fetchers import stat_slovenia as m
+    d = here(m)
+    monkeypatch.setattr(m, "_out_dir", lambda: str(d))
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: ["AAA01S.PX", "AAA05S.px"])
+    _store(d / "AAA.parquet", ["SI:AAA01S:C=x"])
+    newer = {"title": "t", "variables": [{"code": "C", "values": ["x"]},
+                                         {"code": "Tid", "values": ["2000", "2001"], "time": True}]}
+    asked = []
+    monkeypatch.setattr(m, "_get_meta", lambda sess, tid: newer)
+    monkeypatch.setattr(m, "_post_query", lambda sess, tid, body: asked.append(tid))
+    res = m.update(UNIT, None)
+    assert asked == ["AAA01S.PX", "AAA05S.px"]
+    assert res.status == "partial" and "AAA01S.PX: HTTP 400 or 403" in res.error, res.error
+    assert "AAA05S" not in res.error, "nothing of AAA05S is stored"
 
 
 def test_statfin_asks_a_held_table_and_a_held_subject_that_left_the_list(here, monkeypatch, ended):

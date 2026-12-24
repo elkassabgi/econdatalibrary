@@ -700,6 +700,11 @@ def update(unit, since) -> Result:
         if unlisted:
             print(f"[{SOURCE}] {grp}: {len(unlisted)} table(s) held and not in SURS's list, asked too: "
                   f"{', '.join(unlisted)}", flush=True)
+        exact = {tid.replace(".px", "") for tid in by_group[grp]}
+        other = [] if subset else sorted(t for t in tbl_max if _stem(t) in listed and t not in exact)
+        if other:
+            print(f"[{SOURCE}] {grp}: {len(other)} table(s) held under a suffix that SURS's list does not have now, "
+                  f"those rows get no new periods: {', '.join(other)}", flush=True)
         group_tables = by_group[grp] + [t if t != _stem(t) else f"{t}.px" for t in unlisted]
         print(f"[{SOURCE}] group {_gi}/{len(_groups)} (offset {_start}) {grp}: "
               f"{len(by_group[grp]):,} table(s), {before:,} row(s) on disk, "
@@ -823,7 +828,7 @@ def update(unit, since) -> Result:
             if resp is None:
                 # 400/403 for periods that the table's own metadata lists. For a table that we
                 # hold these are new periods that we did not get, so it is not "current".
-                if stored_max is not None:
+                if _stem(tid) in held:
                     tally.missing_unit(SOURCE, tid_clean, "HTTP 400 or 403 for its newer periods", held=True,
                                        refused=True)
                 else:
