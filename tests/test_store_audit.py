@@ -681,6 +681,18 @@ def test_a_file_that_was_held_is_read_one_time_in_the_next_look(store, monkeypat
     assert S.audit("weekly", at(7))["read"] == 3
 
 
+def test_a_damaged_place_that_is_held_is_not_answered_by_another_chunk(store, monkeypatch):
+    spoil(store / NEW, column=1)
+    day = _day_that_sees(store / NEW)
+    S.audit("daily", at(day))
+    place = record(store)["damaged"][NEW]["places"][0]
+    _strange_place(monkeypatch, lambda p: p == place, PermissionError(errno.EACCES, "held"))
+    for i in (1, 2, 3):
+        S.audit("daily", at(day + i))
+        assert record(store)["held"][NEW]["looks"] == i
+    assert list(record(store)["damaged"]) == [NEW]
+
+
 def test_only_looks_in_a_row_count(store, monkeypatch):
     put(store / NEW, -2)
     for d in (0, 1, 2, 3, 4):
