@@ -132,6 +132,16 @@ def test_the_last_job_has_the_old_name_and_waits_for_every_other_job():
     assert not re.search(r"continue-on-error", open(WF, encoding="utf-8").read().split("\njobs:", 1)[1])
 
 
+def test_a_red_step_of_the_small_suites_hides_no_other():
+    """They share one runner. A step without this condition is skipped after a red one, as in the old single job."""
+    steps = workflow()["jobs"]["other-suites"]["steps"]
+    first = next(i for i, s in enumerate(steps) if "ci_shares.py collect" in s.get("run", ""))
+    assert steps[first - 1]["name"] == "Install" and len(steps) > first + 2
+    for s in steps[first:]:
+        assert s.get("if") == "${{ !cancelled() }}", s
+        assert "uses" in s or s["timeout-minutes"] <= 10, s
+
+
 def test_the_number_of_shares_is_the_same_everywhere():
     jobs, text = workflow()["jobs"], open(WF, encoding="utf-8").read()
     share = jobs["pytest-share"]

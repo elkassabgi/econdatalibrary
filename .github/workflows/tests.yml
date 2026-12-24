@@ -43,10 +43,11 @@ permissions:
   contents: read
 
 # SHARES SINCE 2026-12-24. The suite was ONE job of 35 to 55 minutes, and each step after a red pytest was skipped, so one
-# failure hid the others. Now tools/ci_shares.py divides the test files into shares by their measured time, and every other
-# suite is a job of its own that waits for nothing. The last job, `pytest`, has the name of the old one: it is the ONE check
-# to read. It is red if any job is red, cancelled, skipped or absent, or if a test of the full collection did not run exactly
+# failure hid the others. Now tools/ci_shares.py divides the test files into shares by their measured time, and the
+# other suites are steps of one more job, `other-suites`, that waits for nothing. The last job, `pytest`, has the name of
+# the old one: it is the ONE check to read. It is red if any job is red, cancelled, skipped or absent, or if a test of the full collection did not run exactly
 # once. tests/test_ci_shares.py holds this file to that: a new job must stand in `needs` of the last one.
+# A new small suite is a step of `other-suites`.
 #
 # A share is a computer of its own, so tests of two shares cannot meet on a port, a process or a file.
 # To change the number of shares: the matrix list and each `--of`. To measure the files again:
@@ -104,10 +105,13 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  # What pytest finds when nobody divides anything. The last job compares the shares with it.
-  collect:
+  # THE SMALL SUITES SHARE ONE RUNNER: each is short, and GitHub gives this repository 20 places at the same time.
+  # EACH STEP HAS ITS OWN RESULT. `!cancelled()` runs a step also after a red one, so no failure hides another; the job
+  # is red at the end if any step was red. Each step has its own time limit, so a hang does not take the time of the
+  # others. tests/test_ci_shares.py refuses a step without these two lines.
+  other-suites:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -119,29 +123,19 @@ jobs:
           node-version: '22'
       - name: Install
         run: pip install --quiet -r requirements-updater.txt pytest
+      # What pytest finds when nobody divides anything. The last job compares the shares with it.
       - name: full collection
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: python tools/ci_shares.py collect --out all.json
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: all
           path: all.json
           overwrite: true
           retention-days: 7
 
-  api-contract:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: pip
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Install
-        run: pip install --quiet -r requirements-updater.txt pytest
       # THE API CONTRACT SUITE, WHICH NOTHING RAN — the same artefact this file's header
       # describes, one directory over. `pytest tests/` does not collect api/, so the 18 tests
       # in api/test_conformance.py contributed zero signal: they pin the redistribution gate,
@@ -157,20 +151,14 @@ jobs:
       # fixture self-checks that it still exercises what the tests claim, because a fixture
       # is the one input that can satisfy an assertion by construction.
       #
-      # A SEPARATE JOB, not a widened `pytest tests/ api/`: this boots a real HTTP server on
+      # A SEPARATE STEP, not a widened `pytest tests/ api/`: this boots a real HTTP server on
       # a free port for every module, so when it breaks it should be attributable on sight
       # rather than mixed into the 2,667-test summary line.
       - name: pytest (api contract)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: python -m pytest api/test_conformance.py -q -o faulthandler_timeout=300
 
-  billing-guard:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
       # THE BILLING GUARD'S OWN FAULT-INJECTION PROOF, WHICH ALSO RAN NOWHERE. Sweeping for
       # the api/ defect above turned up every test-shaped file in the repo: 224 under tests/
       # and three under api/worker/test/ are collected, and exactly two were not. One
@@ -191,16 +179,10 @@ jobs:
       # a test is least trustworthy: re-opening the truncation guard, replacing the median
       # with yesterday's value, and dropping the round-UP each produce a non-zero exit.
       - name: billing guard fail-closed proof
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: python tools/test_billing_guard_failclosed.py
 
-  worker:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
       # THE WORKER'S OWN TESTS, WHICH NOTHING RAN. api/worker/test/csvStream.test.ts holds 12
       # node:test cases covering the streamed-CSV path — the code that decides whether a large
       # object is delivered or answers "Memory limit exceeded before EOF". package.json had no
@@ -216,58 +198,60 @@ jobs:
       # install fails with ERR_MODULE_NOT_FOUND rather than telling you anything about the
       # code. That is what the first version of this step did.
       - name: Install worker deps
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm ci --prefix api/worker --no-audit --no-fund
 
       - name: worker tests (node:test)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: node --test api/worker/test/*.test.ts
 
       - name: worker typecheck
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm run typecheck --prefix api/worker
 
-  assistant:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
       # THE ASSISTANT WORKER (assistant/) HAD NO TESTS AND NO TYPECHECK IN CI. Its Claude
       # adapter is tested here with a fake client and a stubbed fetch: no network, no key, no
       # model call, so the step needs no secret and spends nothing. Same node:test runner as
       # the api worker above, install first for the same reason (the SDK is a runtime import).
       - name: Install assistant deps
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm ci --prefix assistant --no-audit --no-fund
 
       - name: assistant tests (node:test)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm test --prefix assistant
 
       - name: assistant typecheck
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm run typecheck --prefix assistant
 
-  mcp:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
       # THE MCP SERVER (mcp/) had no tests before 1.2.0. A real MCP client calls every tool in
       # memory against a stubbed fetch: no network, no key, nothing deployed.
       - name: Install MCP server deps
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm ci --prefix mcp --no-audit --no-fund
 
       - name: MCP server tests (node:test)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm test --prefix mcp
 
       - name: MCP server typecheck
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm run typecheck --prefix mcp
 
   # THE ONE CHECK TO READ. `always()`: without it this job is SKIPPED when a share is red, and GitHub shows a skipped check
   # like a good one. A re-run of the failed jobs replaces their results and runs this job again.
   pytest:
-    needs: [pytest-share, collect, api-contract, billing-guard, worker, assistant, mcp]
+    needs: [pytest-share, other-suites]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
