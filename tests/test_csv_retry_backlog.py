@@ -212,7 +212,7 @@ def test_the_digest_section_lines():
     assert sd.csv_retry_lines({}, now, health.csv_retry_backlog_of, 7.0)[0].startswith("  csv retry queue: empty")
 
 
-def _digest(tmp_path, monkeypatch, capsys, queue_rows=None):
+def _digest(tmp_path, monkeypatch, capsys, queue_rows=None, unit_rows=()):
     """send_digest.main() end to end with a temp state file (the giant-lane harness, plus a csv_retry_queue)."""
     from updater import send_digest as sd
     import core.status_mail as sm
@@ -222,6 +222,7 @@ def _digest(tmp_path, monkeypatch, capsys, queue_rows=None):
                 "last_success_utc TEXT, last_error TEXT, last_attempt_utc TEXT)")
     con.execute("INSERT INTO unit_state VALUES (?,?,?,?,?,?)",
                 ("cnb", "ok", "2026-11-01", "2026-11-01T00:00:00+00:00", None, "2026-11-01T00:00:00+00:00"))
+    con.executemany("INSERT INTO unit_state VALUES (?,?,?,?,?,?)", unit_rows)
     if queue_rows is not None:
         con.execute("CREATE TABLE csv_retry_queue(series_id TEXT PRIMARY KEY, source_id TEXT, enqueued_utc TEXT, "
                     "attempts INTEGER DEFAULT 0, last_error TEXT)")

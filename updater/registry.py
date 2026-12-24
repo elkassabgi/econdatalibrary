@@ -248,6 +248,15 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             for wf, run in _paused_run_members(workflows_root).items():
                 if sid in run:
                     problems.append(f"{sid}: paused, but {wf} still runs it")
+        if "csv_debt_closed" in e:
+            # {survey or public series: reason} (bls): it may leave the CSV debt unpaid (fetchers/bls._closed_debts: a
+            # survey closes only its series without data, a series id closes itself). A person's
+            # decision, so it needs words: without a reason it would be the silent loss that the debt exists to stop.
+            c = e["csv_debt_closed"]
+            if not (isinstance(c, dict) and c and all(isinstance(k, str) and isinstance(v, str) and len(v.strip()) >= 10
+                                                      for k, v in c.items())):
+                problems.append(f"{sid}: csv_debt_closed must be {{survey or series: reason}}, each reason in words, "
+                                f"got {c!r}")
         if "served_by" in e and e.get("served_by") not in SERVED_BY:
             # `served_by: lane` takes the orchestrator's CSV phase and retry drain OFF a source whose
             # own continuous job serves it (statcan, 2026-09-23). A typo must not silently put a
