@@ -1907,6 +1907,7 @@ STATCAN_REGION_WRITERS = {
     "tools/statcan_new_cubes.py": ("lock", "takes the region lock; refuses after T0 (B15)"),
     "tools/statcan_lift_quarantine.py": ("refuses", "refuses after T0 (B15: no post-T0 quarantine lift)"),
     "tools/repull_file.py": ("refuses", "refuses statcan after T0 (C7)"),
+    "tools/selfhost/guarded_pull.py": ("refuses", "refuses statcan in build and in pull (OWN_WRITERS); refuses all after T0"),
     "tools/mirror_sync.py": ("refuses", "refuses after the flag (S5 only)"),
     "tools/audit_statcan_upstream.py": ("refuses", "a reader; its R2 path refuses after T0"),
     "tools/catalog_statcan_tables.py": ("refuses", "writes the catalogue, never the store; refuses its cloud steps after T0"),
