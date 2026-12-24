@@ -85,6 +85,14 @@ def test_a_run_without_an_end_is_never_good(logs, rec, fault, words):
     assert ("ATTENTION" in head, "ATTENTION" in row) == (fault, fault) and words in row
 
 
+def test_a_first_part_that_crashed_is_not_excused_by_the_clock_of_the_second(logs):
+    ran("big", 10, None)
+    ran("big", 5, None)
+    out = pr.lines({"big": record(5.1, 1, rc=124, end="clock")}, NOW)
+    assert len(out) == 3 and "ATTENTION" in out[1] and "2027-01-05 10:05Z" in out[1]
+    assert "ATTENTION" not in out[2] and "the clock of the pass" in out[2]
+
+
 def test_an_open_run_is_over_when_a_later_one_started_and_after_a_day(logs):
     ran("big", 30, None)
     assert "ATTENTION" in pr.lines({"big": record(30.1, None)}, NOW)[1], "no pass takes a day"

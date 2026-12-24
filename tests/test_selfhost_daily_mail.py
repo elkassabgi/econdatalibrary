@@ -102,6 +102,19 @@ def test_the_full_mail_hands_the_checks_to_the_report(mail, monkeypatch):
     assert run("unused")[0] == 3, "a report that does not say how the mail went is not a confirmed mail"
 
 
+def test_a_mark_that_cannot_be_written_does_not_undo_a_mail_that_is_out(mail, monkeypatch, capsys):
+    """Without the result file the runner takes the report as crashed and sends a second mail."""
+    from updater import pass_runs
+
+    def full(*a):
+        raise OSError("planted: disk full")
+    monkeypatch.setattr(pass_runs, "report_was_built", full)
+    monkeypatch.setattr(sd, "main", lambda selfhost=None: "resend")
+    run, _ = mail
+    rc, res = run("unused")
+    assert rc == 0 and res and res["sent"] is True and "WARNING" in capsys.readouterr().out
+
+
 def test_only_a_confirmed_full_report_moves_the_start_of_the_next_one(mail, monkeypatch, flag):
     """updater/pass_runs.py: the short mail has no line of a pass, so a code must still be in the next full report."""
     from updater import pass_runs

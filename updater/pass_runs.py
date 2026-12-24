@@ -6,7 +6,8 @@ the daily sources, and a stopped one in a new process, so a code 1 of the first 
 logs/desktop_pass_runs.jsonl, two lines for each run, only ever added to:
   {"run", "pass", "day", "started"}                       before the first question to a publisher
   {"run", "pass", "day", "started", "ended", "rc"}        at the end; an updater that was killed or crashed writes none
-A run without its second line HAS NOT ENDED, and it is never called good.
+A run without its second line HAS NOT ENDED, and it is never called good. A command line that argparse refuses (code 2) has no
+line at all: only the launcher's record has that code.
 
 logs/daily_report.last.json, {"built"}: when the last full report that a mail service confirmed was built. The short mail
 does not write it: that mail has no line of a pass (tools/selfhost/daily_mail.py).

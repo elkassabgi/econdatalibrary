@@ -76,12 +76,18 @@ def main(argv=None) -> int:
                                to=os.environ.get("DIGEST_TO") or "admin@hfdatalibrary.com",
                                user_agent="econdatalibrary-digest/1.0", log=lambda m: print(f"[daily-mail] {m}", flush=True))
     else:
-        from updater import pass_runs, send_digest
+        from updater import send_digest
         built = dt.datetime.now(dt.timezone.utc)
         how = send_digest.main(selfhost=doc)
-        if how in SENT:         # the next report begins here; the short mail has no line of a pass, so it does not count
+    sent = write_result(a.result, day, how or "failed")      # first: without it the runner sends the mail again
+    if sent and not a.plain:    # the next report begins here; the short mail has no line of a pass, so it does not count
+        try:
+            from updater import pass_runs
             pass_runs.report_was_built(built, os.path.dirname(os.path.abspath(a.result)))
-    return 0 if write_result(a.result, day, how or "failed") else 3
+        except Exception as e:                                        # noqa: BLE001 - the mail is out
+            print(f"[daily-mail] WARNING: the time of this report was not kept ({type(e).__name__}); the next report "
+                  f"tells its runs of the updater again", flush=True)
+    return 0 if sent else 3
 
 
 if __name__ == "__main__":
