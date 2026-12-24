@@ -65,13 +65,14 @@ def test_cnb_a_year_that_we_hold(store, monkeypatch, last, status):
     assert res.status == status and (f"{TODAY.year}: a file without a rate, stored rows kept" in (res.error or "")) is (status == "partial"), res
 
 
-def test_imf_weo_an_indicator_that_we_hold_without_values(store, monkeypatch):
+@pytest.mark.parametrize("empty", [{"api": 1}, {"values": {}}, {"values": {"OLD": None, "NEW": {}}}, {"values": {"OLD": {"USA": {"2024": None}}}}])
+def test_imf_weo_an_indicator_that_we_hold_without_values(store, monkeypatch, empty):
     from updater.strategies.fetchers import imf_weo
     store("imf_weo.parquet", ["OLD:USA", "GOOD:USA"], dt.date(2024, 12, 31))
     monkeypatch.setattr(imf_weo.time, "sleep", lambda s: None)
     good = {"values": {"GOOD": {"USA": {"2024": 1.0}}}}
     monkeypatch.setattr(imf_weo, "_get_json", lambda url: {"indicators": {"OLD": 1, "NEW": 1, "GOOD": 1}} if url.endswith("/indicators")
-                        else good if url.endswith("/GOOD") else {"api": 1})
+                        else good if url.endswith("/GOOD") else empty)
     res = imf_weo.update(None, None)
     assert res.status == "partial" and "OLD: an answer without values, stored rows kept" in res.error and "NEW:" not in res.error, res
 
