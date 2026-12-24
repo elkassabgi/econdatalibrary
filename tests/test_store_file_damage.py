@@ -111,6 +111,25 @@ def test_a_file_with_a_locked_part_is_not_damaged(store, part, monkeypatch):
     merge.merge_and_write(store, _table(5), mode="merge", dedup_keys=KEYS)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="a lock of Windows; elsewhere it does not stop a reader")
+def test_a_lock_that_only_the_read_of_the_data_meets_is_no_damage(store):
+    """A small file is read whole with its footer; in this one the footer is read well."""
+    import msvcrt
+    pq.write_table(_table(200_000), store, compression="none", use_dictionary=False)
+    assert os.path.getsize(store) > 1_000_000
+    with open(store, "rb+") as f:
+        f.seek(100)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            assert blob.stored_rows(store) == 200_000
+            with pytest.raises(OSError) as e:
+                merge.merge_and_write(store, _table(5), mode="merge", dedup_keys=KEYS)
+        finally:
+            f.seek(100)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    assert not isinstance(e.value, StoreFileUnreadable) and not blob.unreadable_text()
+
+
 # ---- the guards
 
 @pytest.mark.parametrize("harm", [_zeros, _bad_body])
