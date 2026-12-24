@@ -763,8 +763,14 @@ def _plan_supersede(con, staged_q, stored_q) -> dict:
     con.execute("CREATE OR REPLACE TEMP TABLE _sup_kept AS SELECT o.* FROM _sup_o o ANTI JOIN _sup_n n "
                 "ON n.k = o.k AND n.obs_date = o.obs_date")
     kept = con.execute("SELECT count(*) FROM _sup_kept").fetchone()[0]
-    matched, revised = con.execute("SELECT count(*), count(*) FILTER (WHERE n.value IS DISTINCT FROM o.value) "
-                                   "FROM _sup_n n JOIN _sup_o o ON n.k = o.k AND n.obs_date = o.obs_date").fetchone()
+    matched, revised, old_numbers, emptied = con.execute(
+        "SELECT count(*), count(*) FILTER (WHERE n.value IS DISTINCT FROM o.value), "
+        "count(*) FILTER (WHERE coalesce(isfinite(o.value), false)), "
+        "count(*) FILTER (WHERE coalesce(isfinite(o.value), false) AND NOT coalesce(isfinite(n.value), false)) "
+        "FROM _sup_n n JOIN _sup_o o ON n.k = o.k AND n.obs_date = o.obs_date").fetchone()
+    if emptied:
+        print(f"WHOLE-FILE-REPORT insee_melodi/supersede matched={matched} old_numbers={old_numbers} "
+              f"lost_numbers={emptied}", flush=True)
     con.execute("CREATE OR REPLACE TEMP VIEW _sup_pub AS SELECT flow, series_key, obs_date, value FROM _sup_n "
                 "UNION ALL SELECT flow, series_key, obs_date, value FROM _sup_kept")
     published = con.execute("SELECT count(*) FROM _sup_pub").fetchone()[0]
@@ -773,6 +779,7 @@ def _plan_supersede(con, staged_q, stored_q) -> dict:
         f"SELECT {_PART_EXPR} AS p, count(*) FROM _sup_kept GROUP BY 1").fetchall()}}
     out.update({"superseded": int(stored - kept), "kept_old_only": int(kept), "new_with_counterpart": int(matched),
                 "new_only": int(staged - matched), "revised": int(revised), "published": int(published),
+                "old_numbers": int(old_numbers), "emptied": int(emptied),
                 "duplicates": int(dup), "residue": residue})
     out["refused"] = _supersede_refusal(out)
     return out
@@ -784,6 +791,8 @@ def _supersede_refusal(sup) -> str | None:
     DIFFERENT values, and stays under the sanity bound. The publish (blob.commit_local_file) has no shrink
     guard of its own, so this is THE guard (AR-335 G4): `stored` is the row count of the stored object read
     for THIS finalize (the same file the plan read), never the state's served.rows, which can be stale."""
+    if sup.get("emptied") and sup["emptied"] == sup.get("old_numbers"):
+        return f"not one of the {sup['old_numbers']:,} stored numbers with a counterpart would stay a number"
     if sup["duplicates"]:
         return f"the published table would hold {sup['duplicates']:,} duplicate (key, date)"
     if sup["published"] > SUPERSEDE_MAX_ROWS:

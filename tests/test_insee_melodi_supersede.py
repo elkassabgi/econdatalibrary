@@ -207,6 +207,18 @@ def test_unit_revised_over_20_percent_refuses_and_20_percent_does_not(tmp_path):
     assert s3["refused"] and "different value" in s3["refused"] and s3["revised"] == 3
 
 
+def test_unit_a_supersede_that_leaves_no_number_is_refused_and_a_smaller_loss_is_only_said(tmp_path, capsys):
+    nan = float("nan")
+    s, _ = _plan(tmp_path, [(k, d, nan) for k, d, _v in NEW_U], OLD_U)
+    assert s["refused"] == "not one of the 5 stored numbers with a counterpart would stay a number"
+    capsys.readouterr()
+    s, _ = _plan(tmp_path, [(k, d, nan if i == 0 else v) for i, (k, d, v) in enumerate(NEW_U)], OLD_U)
+    assert s["refused"] is None and s["emptied"] == 1
+    assert "WHOLE-FILE-REPORT insee_melodi/supersede matched=5 old_numbers=5 lost_numbers=1" in capsys.readouterr().out
+    s, _ = _plan(tmp_path, NEW_U, OLD_U)
+    assert s["emptied"] == 0 and "WHOLE-FILE-REPORT" not in capsys.readouterr().out
+
+
 def test_unit_the_sanity_bound_refuses(tmp_path, monkeypatch):
     monkeypatch.setattr(M, "SUPERSEDE_MAX_ROWS", 4)
     sup, _ = _plan(tmp_path, NEW_U, OLD_U)

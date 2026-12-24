@@ -818,13 +818,14 @@ def main(keep_old: bool = False):
         print(f"\nDRY: {len(files)} cubes / {grand:,} observation rows", flush=True)
         return
 
-    from updater import writer_lock                                  # noqa: PLC0415
+    from updater import whole_file_guard as guard, writer_lock       # noqa: PLC0415
     if not writer_lock.acquire(LOCK_NAME, what="jobs/ingest_usda.py (cube rebuild)"):
         raise IngestRefused(f"usda: {writer_lock.lock_path(LOCK_NAME)} is held by "
                             f"{writer_lock.owner(LOCK_NAME)} - another usda writer is running")
     try:
         os.makedirs(OUT, exist_ok=True)
-        cubes = []
+        cubes, ready, refused = [], [], []
+        guard.begin(max_s=1800.0)
         for path in files:
             grp = group_for(os.path.basename(path))
             cubes.append(grp)
@@ -847,6 +848,25 @@ def main(keep_old: bool = False):
             print(f"  CUBE {grp:24} REBUILD from {inp['fname']} ({why})", flush=True)
             print(f"[orchestrator] STEP usda/_all ingest {grp}", flush=True)     # for a desktop pass's watchdog
             n, bad, mn, mx = _build_cube(grp, path)
+            # OLD AGAINST NEW, before anything is swapped (updater/whole_file_guard.py). One judgement for each CUBE:
+            # rows move between its parts.
+            try:
+                guard.refuse_if_unusable(f"usda/{grp}", cube_parts(_new_dir(grp)))
+            except guard.FileRefused as e:
+                refused.append(f"{e} (input {inp['fname']})")
+                print(f"  CUBE {grp:24} {refused[-1]}", flush=True)
+                continue
+            if cube_parts(live):
+                if not verify_dir(live)[0]:
+                    print(f"  CUBE {grp:24} the live cube is no verified build; the report below compares with it", flush=True)
+                guard.report(f"usda/{grp}", cube_parts(live), cube_parts(_new_dir(grp)))
+            ready.append((grp, n, bad, mn, mx))
+        guard.totals("usda")
+        if refused:
+            # ALL OR NONE: a mixed set (some cubes new, their CSVs old) would be served after T0, where this disk is
+            # the store. Every staged build stays, so the next run need not build it again.
+            raise guard.FileRefused("usda", f"no cube was replaced: {'; '.join(refused)}")
+        for grp, n, bad, mn, mx in ready:
             swap_in(grp, keep_old=keep_old)
             print(f"  CUBE {grp:24} rows={n:,} malformed={bad} dates {mn}..{mx} -> swapped live",
                   flush=True)
