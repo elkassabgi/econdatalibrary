@@ -1120,16 +1120,30 @@ def list_renewal_lines(beat, now) -> list:
         return [f"  publishers' lists: could not be rendered ({type(e).__name__}), new tables are unknown (ATTENTION)", ""]
 
 
-def store_audit_lines(beat, now, managed=None, gated=None) -> tuple:
-    """(for the red box, for the list) of updater/store_audit.py. ([], []) without a beat, and for a beat of a machine that
-    does not have the audit yet. managed and gated: see mail_lines. Never raises."""
-    if not isinstance(beat, dict) or "unreadable" in beat or "store_audit" not in beat:
+def store_audit_lines(beat, now, managed=None, gated=None, after_t0=False) -> tuple:
+    """(for the red box, for the list) of updater/store_audit.py. ([], []) without a beat (the swap section names an unreadable
+    one), and before T0 for a beat of a machine that does not have the audit yet. After T0 a beat that does not have it, and one
+    older than GUARD_BEAT_OLD_H, are red: nobody knows then if a file is damaged. managed and gated: see mail_lines. Never raises."""
+    if not isinstance(beat, dict) or "unreadable" in beat:
         return [], []
+    if "store_audit" not in beat:
+        return (["Our own store files: the workstation beat says nothing of the audit, so damage is unknown."] if after_t0 else []), []
+    old = []
+    if after_t0:
+        try:
+            made = _dt.datetime.fromisoformat(str(beat.get("utc")).replace("Z", "+00:00"))
+            age_h = (now - (made if made.tzinfo else made.replace(tzinfo=_dt.timezone.utc))).total_seconds() / 3600
+        except (ValueError, TypeError):
+            age_h = None
+        if age_h is None or age_h > GUARD_BEAT_OLD_H:
+            old = ["Our own store files: the workstation beat is " + ("undated" if age_h is None else f"{age_h:.0f} h old")
+                   + ", so damage that was found after it is not known here."]
     try:
         from updater.store_audit import mail_lines                        # noqa: PLC0415
-        return mail_lines(beat["store_audit"], now, managed, gated)
+        red, lines = mail_lines(beat["store_audit"], now, managed, gated)
+        return old + red, lines
     except Exception as e:                                                # noqa: BLE001 - a section, not the run
-        return [f"Our own store files: the record of the audit could not be rendered ({type(e).__name__}), damage is unknown."], []
+        return [*old, f"Our own store files: the record of the audit could not be rendered ({type(e).__name__}), damage is unknown."], []
 
 
 FALLBACK_ROUTE_HEAD = ("  ran on a fallback route - the NEWEST RECORDED pass of each unit below says so. The time is "
@@ -1688,7 +1702,7 @@ def main(selfhost=None):
         _damage, _csvq = _damage + _unbooked, _unread + _csvq
     except Exception as _ue:                                          # noqa: BLE001
         _csvq = [f"  notes of passes that ended early: could not be read ({type(_ue).__name__})", ""] + _csvq
-    _audit_red, _audit = store_audit_lines(_beat, dt.datetime.now(dt.timezone.utc), managed, _gated_ids())
+    _audit_red, _audit = store_audit_lines(_beat, dt.datetime.now(dt.timezone.utc), managed, _gated_ids(), selfhost is not None)
     _damage = _damage + _audit_red
     # a pass that did not run, or a check that did not answer, is never "OK" (after T0 nothing else would say it)
     own_rows = backup_rows + baci_attention_rows(selfhost) + limit_rows

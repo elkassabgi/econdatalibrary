@@ -956,6 +956,19 @@ def test_from_the_heartbeat_to_the_mail(store):
     assert send_digest.store_audit_lines({}, NOW) == ([], [])
 
 
+@pytest.mark.parametrize("hours, field, word", [
+    (0.1, True, ""), (1.9, True, ""), (2.1, True, "2 h old"), (None, True, "undated"), (0.1, False, "says nothing of the audit")])
+def test_after_the_switch_an_old_beat_or_one_without_the_audit_is_red(store, hours, field, word):
+    from updater import send_digest
+    S.audit("daily", NOW)
+    S.audit("weekly", NOW)
+    beat = {"utc": S._z(NOW - dt.timedelta(hours=hours)) if hours else "x", **({"store_audit": S.beat_value()} if field else {})}
+    red, lines = send_digest.store_audit_lines(beat, NOW, after_t0=True)
+    assert len(red) == bool(word) and word in "".join(red) and bool(lines) == field
+    assert send_digest.store_audit_lines(beat, NOW)[0] == [], "before the switch it says nothing of the beat"
+    assert send_digest.store_audit_lines({"unreadable": "x"}, NOW, after_t0=True) == ([], []), "the swap section names it"
+
+
 def test_the_beat_that_is_sent_holds_the_record(store, monkeypatch):
     from tools import guard_heartbeat as G
     put_ = {}
