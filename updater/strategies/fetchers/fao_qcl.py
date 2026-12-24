@@ -15,6 +15,8 @@ our 20,238 and runs to 2024 rather than 2022.
 from . import _faostat as _f
 
 SOURCE = "fao_qcl"
+# Its probe is read about once a week between the annual passes (strategies/base.py RELEASE_CHECK).
+RELEASE_CHECK = True
 
 
 def current_vintage(unit):

@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
-from ..notes import REST_NOTE, STOPPED_NOTE
+from ..notes import ACCEPTED_COUNT_NOTE, LEFT_NOTE, REST_NOTE, STOPPED_NOTE
 
 # A NON-FAILURE tail a fetcher may join onto its result error ("; not hosted note: ..."): tables
 # the publisher lists but serves no data for, named for the reader. health._deferral_only strips it
@@ -29,7 +29,7 @@ MERGE_NOTE = "merge note:"
 # request failed, so it is no failure; the names are in the log of the pass.
 LIST_NOTE = "list note:"
 NON_FAILURE_NOTES = ("csv coverage note:", NOT_HOSTED_NOTE, ROTATION_NOTE, MERGE_NOTE, LIST_NOTE, REST_NOTE,
-                     STOPPED_NOTE, "probe note:")      # = PROBE_NOTE (defined with the probe stamp, below)
+                     STOPPED_NOTE, LEFT_NOTE, ACCEPTED_COUNT_NOTE, "probe note:")      # = PROBE_NOTE (defined with the probe stamp, below)
 
 # nominal days between upstream updates per cadence (0.9 slack applied in cadence_due)
 CADENCE_DAYS = {
@@ -99,8 +99,37 @@ CLEAN_STATUSES = ("ok", "no_change")
 PROBE_NOTE = "probe note:"
 
 
+# ---- THE RELEASE CHECK: OPT-IN per fetcher (2026-12-23) -------------------------------------------------
+#
+# `cadence: annual` says two things: how often the publisher releases (the public word in /v1/sources) and how
+# often WE look (328.5 days after the last success). The second is wrong for a publisher whose release date moves:
+# WGI released on 2026-09-25 and FAO's Forestry data on 2026-12-21, and both units were next due in mid-2027. A
+# shorter `cadence` is no answer: it downloads the whole file at each due pass and tells users "weekly".
+#
+#   RELEASE_CHECK = True   a fetcher module sets this to have its cheap probe (current_vintage) read about once a
+#                          week while its unit is NOT due (monthly units: every 3 days). A token other than the stored one makes the unit due.
+#
+# WHAT IT CAN AND CANNOT DO. It only ADDS passes. An equal token never replaces the regular annual pass: that pass
+# always downloads, because a stamp is then older than STAMP_MAX_AGE_DAYS (_probe_matches). So a probe that misses a
+# release leaves the unit exactly where it was before, and a probe that moves without a release costs one download, at
+# most one per RELEASE_CHECK_DAYS. That is a weaker grant than STAMP_PROBE, whose equal token cancels a due fetch.
+# Admit only a keyless probe of the SAME file(s) that update() fetches.
+RELEASE_CHECK_DAYS = {"monthly": 3, "quarterly": 7, "annual": 7}      # days between two questions, by cadence
+
+
+def checks_releases(fetcher) -> bool:
+    return getattr(fetcher, "RELEASE_CHECK", False) is True
+
+
 def stamps_probe(fetcher) -> bool:
-    return getattr(fetcher, "STAMP_PROBE", False) is True
+    """May a clean pass store the pre-run probe with its fetch date? Admitted by STAMP_PROBE, or by RELEASE_CHECK
+    (the check needs a stored token to compare with)."""
+    return getattr(fetcher, "STAMP_PROBE", False) is True or checks_releases(fetcher)
+
+
+def stamped(tok) -> str:
+    """The stored form of a release token taken by a fetch of today."""
+    return f"{tok}{STAMP_SEP}{_today().isoformat()}"
 
 
 def release_token(cur):
@@ -433,6 +462,26 @@ class Strategy(ABC):
             return (_today() - fetched).days < max_age
         return cur == stored
 
+    def release_check(self, unit: Unit, unit_state: dict | None, now: datetime | None = None) -> tuple:
+        """(verdict, text) for a unit that is_due has called not due. Verdicts: "off" (not admitted, a cadence without
+        an entry in RELEASE_CHECK_DAYS, never succeeded, or looked at less than that number of days ago), "unknown" (the probe could not tell), "same", or
+        "moved" (the unit is due). The probe strategies override it; it reads, and writes nothing."""
+        return "off", ""
+
+    def _release_check(self, fetcher, unit: Unit, unit_state: dict | None, now: datetime | None = None) -> tuple:
+        us = unit_state or {}
+        if (not checks_releases(fetcher) or unit.cadence not in RELEASE_CHECK_DAYS or not us.get("last_success_utc")
+                or not _due_after(RELEASE_CHECK_DAYS[unit.cadence],
+                                  us.get("last_attempt_utc") or us["last_success_utc"], now)):
+            return "off", ""
+        tok = release_token(fetcher.current_vintage(unit))
+        if tok is None:
+            return "unknown", "the probe gave no release token"
+        stored = stamp_token(us.get("upstream_vintage"))
+        if tok == stored:
+            return "same", f"the publisher's release is the stored one ({str(tok)[:80]})"
+        return "moved", f"the publisher's release is {str(tok)[:80]}, stored: {str(stored)[:80]}"
+
     def _carry_probe(self, r: Result, fetcher=None) -> Result:
         """Hand the PRE-RUN probe (self._cur, read by detect_change before the pull) to the orchestrator.
 
@@ -452,7 +501,7 @@ class Strategy(ABC):
             if r.new_vintage in (None, DATE_TAIL):
                 tok = release_token(cur)
                 if tok is not None:
-                    r.new_vintage = f"{tok}{STAMP_SEP}{_today().isoformat()}"
+                    r.new_vintage = stamped(tok)
             return r
         if r.new_vintage is None and cur:
             r.new_vintage = cur

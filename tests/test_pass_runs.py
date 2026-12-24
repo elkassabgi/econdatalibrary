@@ -128,6 +128,133 @@ def test_a_long_list_keeps_the_newest(logs):
     assert len(out) == 2 + pr.MAX_LINES and "and 8 earlier" in out[1]
 
 
+# ---- the launcher's log: what the updater cannot say about itself ----------------------------------------------------
+def launched(logs, which, day, start_h, end_h, rc, why="it went through its list", done=True, pass_h=None):
+    code = "UNKNOWN (125) - Windows gave no code; this pass does not count as good" if rc == 125 else rc
+    (logs / f"local_heavy_{at(start_h):%Y%m%d-%H%M%S}.log").write_text(
+        f"[{at(start_h):%H:%M:%S}] updater output -> x\n[{at(end_h):%H:%M:%S}] updater exit code: {code}\n"
+        + (f"[{at(end_h if pass_h is None else pass_h):%H:%M:%S}] the {which} pass of {day}: {why}; "
+           f"done for the day: {done}; good: True; units opened 1, advanced 1, peak memory 1 GB; not reached: \n" if which else ""), encoding="utf-8-sig")
+
+
+def test_a_python_that_crashed_after_its_last_line_is_in_the_mail(logs):
+    ran("big", 21, 10)                                    # over midnight, and a later part of the same pass is good
+    launched(logs, "big", "2027-01-04", 21.1, 9.99, -1073741819)
+    ran("big", 8, 7)
+    launched(logs, "big", "2027-01-04", 8.1, 6.99, 0)
+    out = pr.lines({}, NOW)
+    assert len(out) == 2 and "ATTENTION" in out[0] and ": 2, 1 ended" in out[0]
+    assert "ATTENTION 2027-01-04 22:59Z big pass of 2027-01-04, to 2027-01-05 10:05Z, its own last line says exit 0" in out[1]
+    assert "exit -1073741819: Python crashed" in out[1]
+
+
+def test_a_refused_command_line_is_in_the_mail_also_when_a_later_start_is_good(logs):
+    launched(logs, "small", "2027-01-05", 8.1, 8.05, 2, "the updater stopped with code 2 before it opened a unit; again after 0.5 h")
+    ran("small", 7, 5)
+    launched(logs, "small", "2027-01-05", 7.1, 4.99, 0)
+    launched(logs, None, None, 3, 2.9, 2)                 # a run by hand is no pass
+    out = pr.lines({}, NOW)
+    assert len(out) == 2 and ": 2, 1 ended" in out[0] and "exit 2 before its first line: the updater refused" in out[1]
+    pr.report_was_built(at(6), str(logs))
+    assert len(pr.lines({}, NOW)) == 1, "said once"
+
+
+def test_a_crash_is_told_when_the_report_was_built_between_the_two_lines_of_the_launcher(logs):
+    """After the exit line the launcher runs other programs for some minutes; the line of the pass comes after them."""
+    ran("small", 5, 3)
+    log = logs / f"local_heavy_{at(5.1):%Y%m%d-%H%M%S}.log"
+    launched(logs, "small", "2027-01-05", 5.1, 2.99, -1073741819, pass_h=2.9)
+    whole = log.read_text(encoding="utf-8-sig")
+    log.write_text("".join(whole.splitlines(True)[:2]), encoding="utf-8-sig")
+    assert len(pr.lines({}, at(2.95))) == 1, "that report could not know it"
+    pr.report_was_built(at(2.95), str(logs))
+    log.write_text(whole, encoding="utf-8-sig")
+    assert "ATTENTION" in pr.lines({}, NOW)[1] and "exit -1073741819: Python crashed" in pr.lines({}, NOW)[1]
+    pr.report_was_built(at(2.8), str(logs))
+    assert len(pr.lines({}, NOW)) == 1, "said once"
+
+
+def test_a_process_that_hung_after_its_work_did_not_crash(logs):
+    ran("small", 5, 3)
+    launched(logs, "small", "2027-01-05", 5.1, 1, 124, "stopped: no step")
+    row = pr.lines({}, NOW)[1]
+    assert "says exit 0" in row and "the launcher stopped it" in row and "crashed" not in row
+
+
+@pytest.mark.parametrize("own, seen", [(1, 1), (0, 0), (None, -1073741819), (None, 125)])
+def test_what_the_updater_said_itself_is_not_said_twice(logs, own, seen):
+    r = pr.Run()
+    r.begin("big", "2027-01-04", at(5))
+    if own is not None:
+        r.end(own, at(3))
+    before = pr.lines({}, NOW)
+    launched(logs, "big", "2027-01-04", 5.1, 2.99, seen)
+    assert pr.lines({}, NOW) == before
+
+
+@pytest.mark.parametrize("stops, fault", [("ccc", True), ("cc", False), ("c.c", False), ("ccc.", False), (".ccc", True),
+                                          ("cccr", True), ("ccr", False)])
+def test_three_clock_stops_in_a_row_are_attention(logs, stops, fault):
+    ran("small", 2, 1.9)                                 # there is a list
+    pr.report_was_built(at(0.5), str(logs))
+    # c = the clock stopped it, . = it went through its list, r = the day still runs: only the part before turn 2 is over
+    for i, s in enumerate(stops):
+        h = 24 * (len(stops) - 1 - i)
+        launched(logs, "big", f"2027-01-{4 - h // 24:02d}" if h < 96 else "2026-12-31", h + 15, h + 11, 0,
+                 "turn 2 is due", done=False)
+        if s != "r":
+            launched(logs, "big", f"2027-01-{4 - h // 24:02d}" if h < 96 else "2026-12-31", h + 10, h + 6,
+                     *((124, pr.HARD_END) if s == "c" else (0,)))
+        launched(logs, "small", "2027-01-05", h + 5, h + 4, 0)
+    out = pr.lines({}, NOW)
+    row = [s for s in out if "does not get through its list" in s]
+    assert len(row) == fault and ("ATTENTION" in out[0]) == fault
+    if fault:
+        days = "2027-01-01, 2027-01-02, 2027-01-03" if stops[-1] == "r" else "2027-01-02, 2027-01-03, 2027-01-04"
+        assert f"the big pass on its last 3 finished days ({days})" in row[0]
+
+
+def test_a_log_that_cannot_be_read_is_said(logs):
+    ran("small", 5, 3)
+    (logs / f"local_heavy_{at(5):%Y%m%d-%H%M%S}.log").mkdir()
+    out = pr.lines({}, NOW)
+    assert "ATTENTION" in out[0] and "1 log(s) of the launcher cannot be read" in out[-1]
+
+
+LOST = "LOG: 3 line(s) before this one are missing here: another program held this file open"
+
+
+@pytest.mark.parametrize("keep, lost, bad", [
+    ("pass", False, 1), ("pass", True, 1), ("exit", True, 1), ("exit", False, 0), ("both", True, 0), ("none", False, 0)])
+def test_a_log_that_lost_the_exit_line_or_the_line_of_the_pass_is_said_once(logs, keep, lost, bad):
+    """An exit line alone is a run by hand, or the launcher is not at its end yet."""
+    ran("small", 5, 3)
+    log = logs / f"local_heavy_{at(5.1):%Y%m%d-%H%M%S}.log"
+    launched(logs, "small", "2027-01-05", 5.1, 2.99, 0)
+    first, exit_line, pass_line = log.read_text(encoding="utf-8-sig").splitlines()
+    kept = [first] + [exit_line] * (keep in ("exit", "both")) + [f"[{at(2.98):%H:%M:%S}] {LOST}"] * lost
+    log.write_text("\n".join(kept + [pass_line] * (keep in ("pass", "both"))) + "\n", encoding="utf-8-sig")
+    said = pr.lines({}, NOW)
+    assert len(said) == 1 + bad and ("ATTENTION" in said[0]) == bool(bad)
+    assert not bad or "1 log(s) of the launcher cannot be read" in said[-1]
+    pr.report_was_built(at(2.9), str(logs))
+    assert len(pr.lines({}, NOW)) == 1, "said once"
+
+
+def test_the_texts_are_those_of_the_launcher():
+    def src(name):
+        with open(os.path.join(ROOT, "tools", name), encoding="utf-8-sig") as fh:
+            return fh.read().replace("\r\n", "\n")
+    ps, plan = src("run_local_heavy.ps1"), src("desktop_pass_plan.ps1")
+    for text in ('$stamp  = (Get-Date).ToUniversalTime().ToString(\'yyyyMMdd-HHmmss\')', '"local_heavy_$stamp.log"',
+                 "'[' + (Get-Date).ToUniversalTime().ToString('HH:mm:ss') + '] '", '"updater exit code: UNKNOWN (125)',
+                 'Say ("updater exit code: " + $rc)',
+                 'Say ("the " + $passName + " pass of " + $passDay + ": " + $passRec.why + "; done for the day: "',
+                 "'LOG: ' + $script:logLost + ' line(s) before this one are missing here: "):
+        assert ps.count(text) == 1, text
+    assert plan.count(f"$r.why = '{pr.HARD_END}'") == 1
+
+
 # ---- the real updater/run.py main ----------------------------------------------------------------------------------
 @pytest.mark.parametrize("fault, rc", [(None, 0), (SystemExit("RUN FAILURE"), 1), (SystemExit(2), 2), (KeyError("x"), 1)])
 def test_the_updater_writes_both_lines_and_the_code_that_python_gives(logs, monkeypatch, fault, rc):

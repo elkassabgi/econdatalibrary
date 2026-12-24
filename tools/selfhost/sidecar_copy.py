@@ -26,6 +26,11 @@ when only R2's file changed: with the writers held R2 is right. A line for an ob
 OLD. A line with no decision, reason or name counts as no line. Nothing can be signed for a key record (above), nor for
 an object that cannot be judged, but its copy from R2.
 
+A SPLIT MAP (_split_map.json: the choice that cuts a table into its public ids) that is here is NEVER replaced, with a line,
+with --take-r2 or as a part of the copy list (census): with another cut the same id gives other rows. When it differs, a
+person compares the two maps and signs keep-local; if R2's map is the right one, he moves the local map aside first. A map
+that is only on R2 is copied as before.
+
 THE STATCAN LANE FILES (ruling t) are compared FIRST and never copied. Local is the writer. Unless all three are
 proven equal, --apply stops before it copies anything.
 
@@ -81,6 +86,7 @@ MAY_LACK_DIMS = ("imf_fdi_direct", "imf_world_direct")
 # The dims record after the key fold (T0 plan B38). The record before it has 175 bytes and is usable too, so only the
 # bytes show that the fold was done.
 PINNED = {"clean_full/imf_gfssoo_direct/imf_gfssoo_direct.parquet.dims.json": (158, "9e88e2f3c6a74799e9ca23343993c1e4")}
+_SPLIT_MAP = re.compile(r"/_split_map\.json$")
 _UNCTAD = re.compile(r"^clean_full/(unctad_[a-z0-9_]+)/([^/]+)\.parquet$")
 # a state file that is in no store folder -> the stores that it describes (updater/strategies/fetchers/sec_edgar_13f.py)
 ROOT_FILES = {"clean_full/_sec_edgar_incr_state.json": ("edgar_13f", "edgar_insider")}
@@ -434,6 +440,8 @@ def copy_one(s3, data: str, out: str, key: str, obj: dict, take_r2, signed_md5=N
     dest, ledger = local_path(data, key), os.path.join(out, "ledger.jsonl")
     before = None
     if os.path.exists(dest):
+        if _SPLIT_MAP.search(key):
+            return "KEPT: a split map is here and is never replaced (public ids hang on it): compare, sign keep-local"
         before = _md5(dest)
         if os.path.getmtime(dest) >= obj["LastModified"].timestamp() and key not in take_r2 and signed_md5 is None:
             return "KEPT: the local file was written at or after R2's object - a decision (--take-r2)"
@@ -549,6 +557,11 @@ def run(a, client=None, gate=None) -> int:
     unknown = [k for k in a.take_r2 if k not in sv["copy"]]
     if unknown:
         raise K.Refused("--take-r2 names a key that is not in the copy list")
+    states = {**sv["others"], **sv["copy"]}
+    maps = [k for k in {*a.take_r2, *(k for k, ln in lines.items() if ln["decision"] == TAKE)}
+            if _SPLIT_MAP.search(k) and states.get(k) == DIFFERS]
+    if maps:
+        raise K.Refused(f"take-r2 for a split map that is here and differs (public ids hang on it): {', '.join(sorted(maps))}")
     show(sv, lines, hide)
     failed = {}
     if a.apply and not lane_ok(sv):

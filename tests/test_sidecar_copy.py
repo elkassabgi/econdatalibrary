@@ -140,6 +140,48 @@ def env(tmp_path, monkeypatch):
     return Env(tmp_path)
 
 
+# ---- the split maps -------------------------------------------------------------------------------------------------
+MAPS = pytest.mark.parametrize("src", ["census", "ilostat", "istat", "statcan"])
+
+
+def _with_store(env, src):
+    env.both(f"clean_full/{src}/a.parquet", b"PAR1")
+    env.level(src)
+    return f"clean_full/{src}/_split_map.json"
+
+
+@MAPS
+@pytest.mark.parametrize("mtime", [OLD, dt.datetime(2027, 1, 1, tzinfo=dt.timezone.utc).timestamp()])
+def test_a_split_map_that_is_here_is_never_replaced(env, monkeypatch, src, mtime):
+    monkeypatch.setattr(K, "registry_sources", lambda path=None: dict.fromkeys((*REG, "ilostat", "istat")))
+    key = _with_store(env, src)
+    env.local(key, b'{"t": {"dim": "here"}}', mtime)
+    env.s3.put(key, b'{"t": {"dim": "cloud"}}')
+    take = [[], env.sign({key: "take-r2"})] + ([["--take-r2", key]] if src == "census" else [])
+    for args in take:
+        assert env.run("--apply", *args) == (2 if args else 1), args
+        assert env.read(key) == b'{"t": {"dim": "here"}}' and key not in env.gets(), args
+    assert env.run("--apply", *env.sign({key: "keep-local"})) == 0 and env.read(key) == b'{"t": {"dim": "here"}}'
+
+
+@pytest.mark.parametrize("src", ["census", "ilostat", "istat"])
+def test_a_split_map_that_is_only_on_R2_is_still_copied(env, monkeypatch, src):
+    monkeypatch.setattr(K, "registry_sources", lambda path=None: dict.fromkeys((*REG, "ilostat", "istat")))
+    key = _with_store(env, src)
+    env.s3.put(key, b'{"t": {"dim": "cloud"}}')
+    line = env.sign({key: "take-r2"}) if src != "census" else []
+    assert env.run("--apply", *line) == 0 and env.read(key) == b'{"t": {"dim": "cloud"}}'
+    assert env.run("--verify", *line) == 0, "the signed line stays valid after the copy"
+
+
+def test_a_split_map_that_appears_during_the_run_is_kept(env):
+    env.s3.put(SPLIT, b'{"t": {"dim": "cloud"}}')
+    obj = env.head(SPLIT)
+    env.local(SPLIT, b'{"t": {"dim": "here"}}')
+    assert S.copy_one(env.fresh(), env.data, env.out, SPLIT, obj, [SPLIT]).startswith("KEPT: a split map is here")
+    assert env.read(SPLIT) == b'{"t": {"dim": "here"}}'
+
+
 # ---- the dry run, the copy, the proof --------------------------------------------------------------------------
 
 def test_a_level_store_is_level(env, capsys):

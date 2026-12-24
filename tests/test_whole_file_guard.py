@@ -114,7 +114,7 @@ def test_a_file_that_is_not_usable_never_replaces_a_good_one(w, body, records, w
     assert w.values("A_A") == GOOD, "the old file stays"
     assert r.status == "partial" and "VALUES REFUSED" in r.error and why in r.error, r.error
     assert not r.changed_keys, "nothing was published, no CSV is derived"
-    assert I._load(str(w.dir))["A_A"] == "v1", "never stamped as done"
+    assert I._load(str(w.dir))["A_A"] == "v1 n=30", "never stamped as done"
     assert [f for f in os.listdir(w.dir) if f.endswith((".tmp", ".src"))] == []
     n = len(w.asked)
     w.publish("A_A", payload([v + 1 for v in GOOD]), "v2", 30)
@@ -142,14 +142,17 @@ def test_one_refused_indicator_does_not_stop_the_others(w):
     assert w.values("B_A") == GOOD
 
 
-def test_a_short_file_is_published_when_it_is_not_smaller_but_never_stamped(w):
+def test_a_short_file_is_published_when_it_is_not_smaller_and_asked_for_one_more_time(w):
     w.publish("A_A", payload([v + 1 for v in GOOD]), "v2", 40)
     r = w.run()
     assert w.values("A_A")[0] == 2.0 and r.changed_keys == {"A_A": "2029-01-01"}
     assert r.status == "partial" and "SHORT FILES: 1 indicator(s)" in r.error and "A_A (30 of 40)" in r.error
     n = len(w.asked)
-    w.run()
-    assert len(w.asked) == n + 1 and I._load(str(w.dir)).get("A_A") != "v2", "asked again, also after its CSV step"
+    r = w.run()
+    assert len(w.asked) == n + 1 and "SHORT FILES" not in (r.error or ""), "the same number again is accepted"
+    r = w.run()
+    assert len(w.asked) == n + 1 and r.status != "partial", r
+    assert I._load(str(w.dir))["A_A"].startswith("v2 n=40 accepted=30@")
 
 
 def test_a_refusal_keeps_the_csvs_that_an_earlier_pass_owes(w):

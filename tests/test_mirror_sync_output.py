@@ -226,6 +226,16 @@ def test_the_weak_disclosure_is_written_as_INTENT_before_the_replace(tmp_path):
     assert "replace FAILED" in body, body
 
 
+def test_the_new_file_is_on_the_disk_before_it_takes_the_name(tmp_path, monkeypatch):
+    """After a loss of power the ledger must not say "replaced" for a file of zeros."""
+    steps, real, flush = [], os.replace, ms.to_disk
+    monkeypatch.setattr(ms, "to_disk", lambda p: (steps.append(("flush", p)), flush(p)))
+    monkeypatch.setattr(ms.os, "replace", lambda a, b, **k: (steps.append(("name", a)), real(a, b, **k)))
+    _out, after = _run(tmp_path, _keyless(["FRA"], year=2020), _keyless(["BRA", "IND"], year=2021), ["f", 1, 2])
+    _read_and_clear()
+    assert after == 2 and [s for s, _p in steps] == ["flush", "name"] and steps[0][1] == steps[1][1]
+
+
 def test_one_weak_file_produces_ONE_record_not_three(tmp_path):
     """R650. `weak_identity`, `one_axis_loss` and `one_axis` overlapped BY CONSTRUCTION: a keyed,
     dateless file that loses a row is all three at once, and it produced five printed lines,

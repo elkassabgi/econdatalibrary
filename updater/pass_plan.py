@@ -36,6 +36,8 @@ def load_settings(path: str = SETTINGS) -> dict:
                       ("big", "start"), ("big", "end"), ("backup", "starts"), ("backup", "first_start"),
                       ("backup", "last_start"), ("backup", "end_by")):
         dt.datetime.strptime(s[part][key], "%H:%M")
+    for hhmm in (s["small"].get("not_before") or {}).values():
+        dt.datetime.strptime(hhmm, "%H:%M")
     why = backup_window_fault(s["backup"])
     if why:
         raise ValueError(f"configs/desktop_passes.json: {why}")
@@ -137,6 +139,20 @@ def daily_ids(entries) -> list:
     return ids_of(entries, "second")
 
 
+def quiet_guests(units, reg_by_id: dict, cadences) -> set:
+    """The sources of the SMALL pass whose units the big pass may open for one reason only: updater/ask_again.py asks a quiet
+    unit again, or the release check saw a release. They are never due in the big pass, so the lister does not name them.
+    `cadences`: those that the two rules know. A source that is paused, skipped or served by a lane is in no pass, so not here."""
+    return {u.source_id for u in units if u.cadence in cadences and class_of(reg_by_id.get(u.source_id) or {}) == "small"}
+
+
+def tried_today(state: "dict | None", day: str, settings: dict) -> bool:
+    """Did a pass open this unit since local midnight of `day`? The rule of due_by_day: one try a day."""
+    st = state or {}
+    return any(t is not None and t >= clock(day, "00:00", settings)
+               for t in map(parse_utc, (st.get("last_success_utc"), st.get("last_attempt_utc"))))
+
+
 # ---- due and order ---------------------------------------------------------------------------------------------------
 
 def due_by_day(source_id: str, daily: bool, state: "dict | None", pass_name: str, day: str, settings: dict,
@@ -179,6 +195,35 @@ def order_for_pass(units, missed=()) -> list:
     return sorted(units, key=group)
 
 
+def waits(pass_name: str, day: str, settings: dict) -> dict:
+    """{source: the UTC instant before which this pass does not open it} (small.not_before). Only the small pass has them."""
+    if pass_name != "small":
+        return {}
+    return {s: clock(day, hhmm, settings) for s, hhmm in (settings["small"].get("not_before") or {}).items()}
+
+
+def in_turn(units, waiting: dict, now):
+    """The units in their order. A unit of a source in `waiting` (waits) comes when its hour is there: before the next unit, or
+    after the last one. When its hour is not there at the end, it does not come: it stays due and not attempted, and turn 2
+    opens it. `now()` = the time of the pass, asked only while a source waits."""
+    held = []
+    for u in units:
+        for w in [w for w in held if now() >= waiting[w.source_id]]:
+            held.remove(w)
+            yield w
+        if u.source_id in waiting and now() < waiting[u.source_id]:
+            print(f"[orchestrator] WAITS {u.key}: its values of the day come later; this pass opens it from "
+                  f"{waiting[u.source_id]:%H:%M}Z", flush=True)
+            held.append(u)
+        else:
+            yield u
+    for w in held:
+        if now() >= waiting[w.source_id]:
+            yield w
+        else:
+            print(f"[orchestrator] LEFT FOR TURN 2 {w.key}: the pass is over before {waiting[w.source_id]:%H:%M}Z", flush=True)
+
+
 def opens_until(pass_name: str, started: dt.datetime, day: str, settings: dict) -> "dt.datetime | None":
     """From this instant a big pass opens no new unit, so that turn 2 gets the lock when the open unit ends. None: no such
     limit (another pass, or a big pass that goes on after turn 2)."""
@@ -202,7 +247,7 @@ def step_limit_min(worst_s: "float | None", measured_here: bool, settings: dict)
 
 # ---- what the passes did: logs/desktop_pass_units.json ---------------------------------------------------------------
 # {"since": day, "daily": [ids], "days": {day: {pass: {"due", "attempted", "ended", "finished", "refused": [ids],
-#  "complete": bool, "held": bool, "written": UTC time of the last write}}}}. Written by the updater only (it holds the writer lock), read by the launcher, the
+#  "complete": bool, "held": bool, "written": UTC time of the last write, "extra": {id: "asked again" or "release"}}}}}. Written by the updater only (it holds the writer lock), read by the launcher, the
 # order of the next day and the heartbeat. attempted = the unit was opened; ended = the orchestrator got a result, good or
 # bad; finished = ok or no_change; refused = the start gate said that the time left is too short.
 
@@ -235,7 +280,7 @@ class PassBook:
         for old in sorted(days)[:-KEEP_DAYS]:
             del days[old]
         # a second process of the same pass adds to the first one's lists
-        self.rec = days.setdefault(day, {}).setdefault(pass_name, {})
+        self.day, self.rec = day, days.setdefault(day, {}).setdefault(pass_name, {})
         for k in self.LISTS:
             self.rec[k] = list(self.rec.get(k) or [])
         self.rec["complete"] = self.rec["held"] = False
@@ -250,10 +295,17 @@ class PassBook:
             self._add("due", s)
         self.save()
 
-    def opened(self, source_id: str) -> None:
+    def opened(self, source_id: str, why: "str | None" = None) -> None:
+        """why: the reason of a unit that was not due (QUIET UNITS of the big pass)."""
+        if why and source_id not in self.rec["due"]:
+            self.rec.setdefault("extra", {})[source_id] = why
         self._add("due", source_id)
         self._add("attempted", source_id)
         self.save()
+
+    def opened_today(self, source_id: str) -> bool:
+        """Did any pass of this day open the source, this one too?"""
+        return any(source_id in (p.get("attempted") or []) for p in self.all["days"][self.day].values())
 
     def refused(self, source_id: str) -> None:
         self._add("refused", source_id)
@@ -268,6 +320,8 @@ class PassBook:
             if status == "locked":                             # nobody asked the publisher
                 if sid in self.rec["attempted"]:
                     self.rec["attempted"].remove(sid)
+                if self.rec.get("extra", {}).pop(sid, None):   # it was never due: the pass does not owe it
+                    self.rec["due"].remove(sid)
                 continue
             self._add("ended", sid)
             if status in ("ok", "no_change"):

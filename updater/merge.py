@@ -30,6 +30,7 @@ import pyarrow.parquet as pq
 
 from . import blob as fsblob
 from . import merge_guard, revisions
+from . import unrecorded
 from .errors import DefinitiveError
 
 DEDUP_KEYS = ("series_key", "obs_date")
@@ -155,6 +156,11 @@ def _collect_changed(t, keys, same_as_next, n_existing, out):
         return
     ch_series = pc.take(series, changed_pos)
     ch_obs = pc.take(obs, changed_pos) if obs is not None else None
+    if isinstance(out, _Folded) and ch_obs is not None:
+        # a giant: up to every row of a batch changed. One step for each series, not one for each row.
+        g = pa.table({"s": ch_series, "d": ch_obs}).group_by("s").aggregate([("d", "max")])
+        ch_series, ch_obs = (g.column(c).combine_chunks() for c in ("s", "d_max"))
+        changed_pos = ch_series
     for i in range(len(changed_pos)):        # bounded by changed_keys_cap at entry
         s = ch_series[i].as_py()
         d = ch_obs[i].as_py() if ch_obs is not None else None
@@ -205,6 +211,37 @@ def change_report() -> dict:
         return {k: set(v) if isinstance(v, set) else v for k, v in _CHANGES.items()}
 
 
+class _Folded(dict):
+    """A changed-key report whose keys are folded by `fold` (a series to its table) as they come in, so that its size is
+    the number of tables and not of series. _collect_changed only asks `in`, get and []= of it."""
+
+    def __init__(self, fold):
+        super().__init__()
+        self._fold = lambda k: None if k is None else fold(k)
+
+    def __contains__(self, k):
+        return super().__contains__(self._fold(k))
+
+    def get(self, k, default=None):
+        return super().get(self._fold(k), default)
+
+    def __setitem__(self, k, v):
+        super().__setitem__(self._fold(k), v)
+
+
+def _what_changes(final, keys, old_rows) -> "dict | None":
+    """The counted change of the file that is about to be written, for unrecorded.before_write; None = not known. In a new
+    file every series is new."""
+    if old_rows:
+        return getattr(_TLS, "pending", None)
+    if not keys or keys[0] not in final.column_names:
+        return None
+    names = pc.unique(final.column(keys[0]))
+    if len(names) > unrecorded.NAMES_MAX:
+        return None
+    return {"all_named": True, "revised_rows": 0, "revised": set(), "added": {k for k in names.to_pylist() if k is not None}}
+
+
 def _commit_changes() -> None:
     p, _TLS.pending = getattr(_TLS, "pending", None), None
     with _CHANGES_LOCK:
@@ -223,8 +260,9 @@ def _commit_changes() -> None:
 
 
 class _Names:
-    """The names of one kind (revised, added, seen) of ONE merge, taken in steps. Together the steps do what one step over all
-    rows did: more than CHANGED_ROWS_CAP rows = no name of this merge; of more than CHANGED_NAMED_CAP names the first ones
+    """The names of one kind (revised, added, seen) of ONE call of _note_changes, taken in steps: a whole merge in memory, one
+    batch of the bounded merge. Together the steps do what one step over all rows of the call did: more than
+    CHANGED_ROWS_CAP rows = no name of this call; of more than CHANGED_NAMED_CAP names the first ones
     in order are kept. most: only that many rows, the first ones."""
 
     def __init__(self, p, kind, most=None):
@@ -239,7 +277,8 @@ class _Names:
             self.into.update(self.before)
             self.p["all_named"] = False
         elif len(rows):
-            self.into.update(k for k in pc.unique(pc.take(series, pa.array(rows))).to_pylist() if k is not None)
+            fold = self.p.get("fold") or (lambda k: k)    # merge_and_write_bounded(fold_key=...)
+            self.into.update(fold(k) for k in pc.unique(pc.take(series, pa.array(rows))).to_pylist() if k is not None)
             if len(self.into) > 2 * CHANGED_NAMED_CAP:
                 self.cut()
 
@@ -667,9 +706,14 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
     changed: "dict | None" = {} if report_changed_keys else None
     if blob is None:
         # Local filesystem — the original code path, byte-identical behavior.
-        old_rows = fsblob.row_count(out_path)
-        existing = (fsblob.read_table(out_path)
-                    if mode == "merge" and fsblob.exists(out_path) else None)
+        old_rows = fsblob.stored_rows(out_path)               # raises for a file that cannot be read
+        try:
+            existing = (fsblob.read_table(out_path)
+                        if mode == "merge" and fsblob.exists(out_path) else None)
+        except Exception as e:                               # noqa: BLE001
+            if fsblob.is_damage(e, out_path):                # the footer is good and the data is not
+                raise fsblob.note_unreadable(out_path, e) from e
+            raise
     else:
         # Blob handle: one GET serves both the never-shrink baseline and the merge
         # base (an R2 GET is the expensive step — never fetch the object twice).
@@ -717,6 +761,7 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
     _report_impossible_dates(final, out_path)
 
     final = _sort(final, dedup_keys)
+    unrecorded.before_write(out_path, _what_changes(final, dedup_keys, old_rows))
     if blob is None:
         fsblob.write_table_atomic(out_path, final)
     else:
@@ -840,6 +885,21 @@ def _bounded_temp_cap(spill: str, stored_bytes) -> int:
     return cap
 
 
+def _repeats(t, keys) -> tuple:
+    """(rows whose key is the key of the row before them, the first such key) of a table sorted by `keys`; null == null."""
+    n = t.num_rows
+    if n <= 1:
+        return 0, None
+    same = None
+    for k in keys:
+        col = t.column(k).combine_chunks()
+        lhs, rhs = col.slice(0, n - 1), col.slice(1, n - 1)
+        eq = pc.or_(pc.fill_null(pc.equal(lhs, rhs), False), pc.and_(pc.is_null(lhs), pc.is_null(rhs)))
+        same = eq if same is None else pc.and_(same, eq)
+    at = pc.indices_nonzero(same)
+    return len(at), t.column(keys[0])[at[0].as_py()].as_py() if len(at) else None
+
+
 def _parquet_column_bytes(path) -> dict:
     """{column: total uncompressed bytes over every row group}, from the parquet footer alone."""
     out = {}
@@ -920,7 +980,7 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
                             min_ratio=0.97, allow_empty=False, report_changed_keys=False,
                             changed_keys_cap=CHANGED_KEYS_CAP, in_memory_max_bytes=None,
                             in_memory_max_new_rows=None, memory_limit=None, batch_rows=None,
-                            stored_copy=None, own_guard=False):
+                            stored_copy=None, own_guard=False, key_cuts=None, fold_key=None):
     """merge_and_write(out_path, new_table, mode="merge", ...) with memory independent of the
     stored file's size. Same contract: returns (rows_written, last_obs_date), plus the
     changed-key dict when report_changed_keys=True; raises ValueError from the report's entry
@@ -939,6 +999,17 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
     (__i = stored rows + file row number), so keep-last, the report and every refusal are the
     same code; tests/test_bounded_merge.py holds the two forms byte-identical. The file is only
     read, never moved or removed - it is the caller's.
+
+    NEW ROWS FROM MANY FILES (2026-12-24, the unctad giants: 394 million and 2.3 billion rows). `new_path` may be a LIST of
+    parquet files that hold one release between them. There is then no "last" among the new rows, so a key that the
+    new rows hold twice is refused before the publish; the small in-memory path is not used.
+    `key_cuts`: sorted values of the first dedup key. The sort then runs one key range after the other, so DuckDB's
+    spill is that of the largest range and not of the whole store; the output is the same file.
+    With either of the two every row read is counted, and the publish is refused when the stored and the new rows were
+    not all given back.
+    `fold_key`: a function from a series key to the name that is reported for it (its table), so the report stays small.
+    A caller that uses none of the three gets the statements, the settings and the file it got before
+    (tests/test_bounded_merge_other_callers.py).
     """
     import os                                                        # noqa: PLC0415
     import shutil                                                    # noqa: PLC0415
@@ -946,9 +1017,20 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
 
     if (new_table is None) == (new_path is None):
         raise ValueError("merge_and_write_bounded takes exactly one of new_table or new_path")
+    many = new_path is not None and not isinstance(new_path, (str, os.PathLike))
+    new_files = [str(p) for p in new_path] if many else [new_path]
+    if many and (not new_files or len(set(new_files)) != len(new_files)):
+        raise ValueError("merge_and_write_bounded: new_path is an empty list or names a file twice")
+    if key_cuts is not None and list(key_cuts) != sorted(set(key_cuts)):
+        raise ValueError("merge_and_write_bounded: key_cuts must be sorted, each value once")
     if new_path is not None:
-        _new_md = pq.read_metadata(new_path)
+        _new_md = pq.read_metadata(new_files[0])
         new_schema, n_new = _new_md.schema.to_arrow_schema(), _new_md.num_rows
+        for f in new_files[1:]:
+            _new_md = pq.read_metadata(f)
+            if not _new_md.schema.to_arrow_schema().equals(new_schema):
+                raise ValueError(f"merge_and_write_bounded: {f} has other columns than {new_files[0]}")
+            n_new += _new_md.num_rows
     else:
         new_schema, n_new = new_table.schema, new_table.num_rows
     new_cols = list(new_schema.names)
@@ -972,7 +1054,7 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
     max_new = (BOUNDED_IN_MEMORY_MAX_NEW_ROWS if in_memory_max_new_rows is None
                else in_memory_max_new_rows)
     stored = fsblob.stored_size(out_path)
-    if (stored is None or stored <= max_bytes) and n_new <= max_new:
+    if not many and (stored is None or stored <= max_bytes) and n_new <= max_new:
         if new_table is None:
             new_table = pq.read_table(new_path)      # at most max_new rows: the small path
         return merge_and_write(out_path, new_table, mode="merge", dedup_keys=dedup_keys,
@@ -1003,8 +1085,13 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
     try:
         cols = new_cols
         if local_src is not None:
-            old_rows = pq.read_metadata(local_src).num_rows
-            ex_schema = pq.read_schema(local_src)
+            try:
+                old_rows = pq.read_metadata(local_src).num_rows
+                ex_schema = pq.read_schema(local_src)
+            except Exception as e:                           # noqa: BLE001
+                if fsblob.is_damage(e, local_src):
+                    raise fsblob.note_unreadable(out_path, e) from e
+                raise
             order = list(ex_schema.names)
             missing = [c for c in order if c not in cols]
             if missing:
@@ -1031,8 +1118,10 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
                     f"bounded merge at {out_path}: column {name!r} (new {nt}, published {et}) "
                     f"is outside what this path round-trips; refusing. Existing data kept.")
             fields.append(pa.field(name, _bounded_type(nt)))
-        new_bytes = (_parquet_column_bytes(new_path) if new_path is not None
-                     else {c: new_table.column(c).nbytes for c in new_cols})
+        new_bytes = {c: new_table.column(c).nbytes for c in new_cols} if new_path is None else {}
+        for f in new_files if new_path is not None else ():
+            for c, b in _parquet_column_bytes(f).items():
+                new_bytes[c] = new_bytes.get(c, 0) + b
         out_schema = _mirror_large_string(pa.schema(fields), ex_types, new_bytes, local_src)
 
         spill = _bounded_spill_dir()
@@ -1056,23 +1145,40 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
                              f"FROM read_parquet('{src_q}', file_row_number=true)")
             if new_path is not None:
                 # After every stored row, in file order: the same __i the table form assigns.
-                new_q = str(new_path).replace("\\", "/").replace("'", "''")
+                # (Of several files each counts from there: the order among new rows is never used, see above.)
+                new_q = ", ".join("'" + str(f).replace("\\", "/").replace("'", "''") + "'" for f in new_files)
+                new_q = f"[{new_q}]" if many else new_q
                 parts.append(f"SELECT {sel}, CAST(file_row_number AS BIGINT) + {int(old_rows)} "
-                             f"AS __i FROM read_parquet('{new_q}', file_row_number=true)")
+                             f"AS __i FROM read_parquet({new_q}, file_row_number=true)")
             else:
                 new_i = new_table.select(order).append_column(
                     "__i", pa.array(range(old_rows, old_rows + n_new), type=pa.int64()))
                 con.register("__bounded_new_rows", new_i)
                 parts.append(f"SELECT {sel}, __i FROM __bounded_new_rows")
             order_by = ", ".join(f"{_qi(k)} ASC NULLS LAST" for k in keys) + ", __i ASC"
-            reader = con.execute(
-                f"SELECT * FROM ({' UNION ALL '.join(parts)}) AS u ORDER BY {order_by}"
-            ).to_arrow_reader(batch_rows or BOUNDED_BATCH_ROWS)
 
-            changed = {} if report_changed_keys else None
+            def batches():
+                k0 = _qi(keys[0])
+                lits = ["'" + str(c).replace("'", "''") + "'" for c in key_cuts or ()]
+                for i in range(len(lits) + 1):
+                    cond = ([f"{k0} >= {lits[i - 1]}"] if i else []) + ([f"{k0} < {lits[i]}"] if i < len(lits) else [])
+                    where = " WHERE " + " AND ".join(cond) if cond else ""
+                    if i == len(lits) and lits:
+                        where += f" OR {k0} IS NULL"                     # NULLS LAST: they belong to the last range
+                    q = " UNION ALL ".join(p + where for p in parts)
+                    if lits:
+                        print(f"[merge] {dt.datetime.now(dt.timezone.utc):%H:%M:%SZ} key range {i + 1} of {len(lits) + 1}: "
+                              f"{n_read:,} rows read before it", flush=True)
+                    yield from con.execute(f"SELECT * FROM ({q}) AS u ORDER BY {order_by}"
+                                           ).to_arrow_reader(batch_rows or BOUNDED_BATCH_ROWS)
+
+            reader = batches()
+            changed = (_Folded(fold_key) if fold_key else {}) if report_changed_keys else None
             watch = (merge_guard.watch(out_path, new_table, keys, own_guard=own_guard) if new_table is not None
                      else merge_guard.Watch(out_path, keys, own_guard=own_guard))
             n_out = 0
+            n_read = 0
+            twice = [0, None]                  # new rows whose key another new row has too, first such key
             last = None
             imp = [0, None, None]              # rows, first sample key, first sample date
 
@@ -1080,6 +1186,9 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
                 nonlocal writer, n_out, last
                 if chunk.num_rows == 0:
                     return
+                if many:
+                    n2, k2 = _repeats(chunk.filter(pc.greater_equal(chunk.column("__i"), old_rows)), keys)
+                    twice[0], twice[1] = twice[0] + n2, twice[1] if twice[0] else k2
                 kept = _keep_last_sorted(chunk.combine_chunks(), keys, changed, old_rows, watch)
                 if kept.num_rows == 0:
                     return
@@ -1099,10 +1208,11 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
                     imp[0] += nb
 
             carry = None
-            _TLS.pending = _no_changes()
+            _TLS.pending = {**_no_changes(), "fold": fold_key} if fold_key else _no_changes()
             for batch in reader:
                 if batch.num_rows == 0:
                     continue
+                n_read += batch.num_rows
                 t = pa.Table.from_batches([batch])
                 if carry is not None and carry.num_rows:
                     t = pa.concat_tables([carry, t])
@@ -1120,6 +1230,13 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
         if writer is not None:
             writer.close()
             writer = None
+        if (many or key_cuts) and n_read != old_rows + n_new:
+            raise DefinitiveError(f"bounded merge at {out_path}: {n_read:,} rows were read, {old_rows:,} stored + {n_new:,} "
+                                  f"new were there; existing data kept")
+        if twice[0]:
+            raise DefinitiveError(f"bounded merge at {out_path}: {twice[0]:,} new row(s) repeat a key of the new data (first: "
+                                  f"{twice[1]!r}) - the key does not identify a row, or a part is there twice; existing "
+                                  f"data kept")
         if n_out == 0 and not allow_empty:
             raise DefinitiveError(f"refusing to publish 0 rows to {out_path} (existing={old_rows})")
         if old_rows and n_out < old_rows * min_ratio:
@@ -1131,6 +1248,7 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
             pq.write_table(out_schema.empty_table(), tmp, compression="zstd")
         if imp[0]:
             _announce_impossible(imp[0], n_out, imp[1], imp[2], out_path)
+        unrecorded.before_write(out_path, getattr(_TLS, "pending", None) if old_rows else None)
         fsblob.commit_local_file(tmp, out_path)
         published = True
         _commit_changes()
@@ -1173,5 +1291,5 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
         except Exception:                                            # noqa: BLE001
             pass
     if report_changed_keys:
-        return n_out, last_s, changed
+        return n_out, last_s, dict(changed) if fold_key else changed
     return n_out, last_s

@@ -69,7 +69,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (CURSOR_CAP, Deadline, Tally, cursors_from_table, finalize,
+from ._common import (CURSOR_CAP, SWEEP_DAYS, Deadline, RotationCycle, Tally, cursors_from_table, finalize,
                       load_rotation, merge_cursor_map, rotate_after, save_rotation)
 
 # Minutes adb may spend before deferring the remaining flows to a later pass.
@@ -354,7 +354,14 @@ def update(unit, since) -> Result:
     # 10 files written 2026-07-30 from EGELC.parquet, then 44 untouched since 2026-07-15
     # starting at EO_NA_CONST.parquet. A clean contiguous tail is the signature; scattered
     # staleness would have meant selection by change, which this does not do.
-    pfiles = rotate_after(pfiles, load_rotation(out_dir))
+    #
+    # AND A STOPPED PASS WAS BOOKED CLEAN: nothing here was tallied as left, so the source waited a year. The passes
+    # now share one cycle: a stopped pass is partial, and the next one asks only what is left. An annual source gives
+    # young_days=0: there no rest ends in ok.
+    n_all = len(pfiles)
+    cycle = RotationCycle(out_dir, pfiles, sweep_days=SWEEP_DAYS, young_days=0)
+    total += sum(blob.row_count(os.path.join(out_dir, f)) for f in pfiles if cycle.done(f))
+    pfiles = [f for f in rotate_after(pfiles, load_rotation(out_dir)) if not cycle.done(f)]
 
     for i, fn in enumerate(pfiles):
         if deadline.spent():
@@ -372,6 +379,7 @@ def update(unit, since) -> Result:
         # KILLS a source rather than breaking its loop, and a kill before an end-of-function
         # save loses the bookmark (R273).
         save_rotation(out_dir, fn)
+        cycle.step(fn, tally)
         flow = fn[:-len(".parquet")]
         path = os.path.join(out_dir, fn)
         before = blob.row_count(path)
@@ -511,9 +519,13 @@ def update(unit, since) -> Result:
               f"series, so the remainder relies on the orchestrator's derive-all path",
               flush=True)
 
+    cycle.step(None, tally)
+    if capped:
+        cycle.defer_unvisited(tally, label=lambda f: f[:-len(".parquet")], skip_failed=True)
+    cycle.settle(tally)                      # each flow is merged by now, so a visited flow is a stored one
     # One sub-unit per flow attempted; floor = (#sub-units) - 1 per the contract.
     res = finalize(tally, total, last_obs, source=SOURCE, series_cursors=cursors,
-                   empty_window_floor=max(0, len(pfiles) - 1))
+                   empty_window_floor=cycle.floor(tally, default=max(0, n_all - 1)))
     if capped:
         res.new_vintage = None      # flows still owe work; a later pass resumes
     return res

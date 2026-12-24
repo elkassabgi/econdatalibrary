@@ -550,6 +550,16 @@ _ALARM_MODULES = ("updater.orchestrate", "updater.derive")
 
 
 @pytest.fixture(autouse=True)
+def _no_release_calendar_from_the_network():
+    """A pass of a source with `release_calendar` (bea) reads its publisher's public calendar first. In a test the calendar
+    counts as "not readable", without a request; tests/test_release_calendar.py puts its own calendars in."""
+    from updater import release_calendar as rc
+    before, rc._read = rc._read, {p: rc.CalendarProblem("no network in a test") for p in rc.PUBLISHERS}
+    yield
+    rc._read = before
+
+
+@pytest.fixture(autouse=True)
 def _alarm_state_isolation():
     """NO TEST INHERITS ANOTHER TEST'S ALARM PLUMBING (2026-09-29). HARDENING: the 2026-09-28 fence-test failures
     were TIMING, not a leak (fixed in the `alarm` fixture of tests/test_derive_fence_aware.py); no test in the suite

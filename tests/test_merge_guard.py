@@ -275,9 +275,9 @@ def test_an_answer_without_a_value_is_partial_only_where_we_hold_rows():
     assert r.status == "partial" and "1/3 sub-unit(s) transient-failed" in r.error and "t2: an answer without one usable value" in r.error
 
 
-SHARED = ("ember", "idb", "ons_uk", "stats_nz", "_who_base", "boc", "ipea", "riksbank", "boe")
+SHARED = ("ember", "idb", "ons_uk", "_who_base", "boc", "ipea", "riksbank", "boe")
 MISSING = ("rba", "un_wpp", "unhcr", "_who_base")
-OWN = {"comtrade": "raise TransientError(", "insee_melodi": "transient_unit(", "usda": "J.all_committed("}
+OWN = {"stats_nz": "nothing merged", "comtrade": "raise TransientError(", "insee_melodi": "transient_unit(", "usda": "J.all_committed("}
 
 
 def test_the_fetchers_of_the_class_use_the_one_shared_answer():
@@ -310,14 +310,13 @@ def only_partial(r, label):
 
 def test_stats_nz(home, monkeypatch):
     from updater.strategies.fetchers import stats_nz as m
-    monkeypatch.setattr(m, "_discover", lambda *a, **k: [("https://x/a.csv", "topic")])
+    monkeypatch.setattr(m, "_discover", lambda *a, **k: ([("https://x/a.csv", "retail", dt.date(2026, 9, 1))], [], []))
     monkeypatch.setattr(m, "http_vintage", lambda *a, **k: "v2")
     monkeypatch.setattr(m.ig, "try_download", lambda url: b"a,b\n1,\n")
     monkeypatch.setattr(m.ig, "ingest_csv", lambda raw, prefix: [])
-    home("stats_nz", "other.parquet", ["K"])
-    assert m.update(None, None).status == "no_change"                 # never held: as before
-    home("stats_nz", "topic.parquet", ["K"])
-    only_partial(m.update(None, None), "topic")
+    home("stats_nz", "retail.parquet", ["K"])
+    r = m.update(None, None)                                          # its own sentence: the file's name and why
+    assert r.status == "partial" and "retail: a.csv: 0 rows; nothing merged" in r.error
 
 
 def test_boc(home, monkeypatch):
@@ -472,7 +471,8 @@ def test_no_other_place_in_merge_publishes_a_file():
     write or move a file, is either known here as harmless or is one of the three that publish."""
     import ast
     import inspect
-    harmless = {("fsblob", n) for n in ("row_count", "read_table", "exists", "stored_size", "local_copy")} | {
+    harmless = {("fsblob", n) for n in ("row_count", "read_table", "exists", "stored_size", "local_copy", "stored_rows",
+                                              "is_damage", "note_unreadable")} | {
         ("blob", "get"), ("shutil", "disk_usage"), ("shutil", "rmtree")}
     # pq.write_table: into a buffer, and the empty table into the temporary file of the bounded merge
     files = {("_table_to_bytes", "buf"), ("merge_and_write_bounded", "tmp")}

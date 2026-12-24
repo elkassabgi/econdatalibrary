@@ -42,10 +42,8 @@ from jobs import ingest_istat_sliced as istat                       # noqa: E402
 @pytest.fixture(autouse=True)
 def _reset():
     istat._conn_streak = 0
-    istat._blocks_seen = 0
     yield
     istat._conn_streak = 0
-    istat._blocks_seen = 0
 
 
 def _clock(monkeypatch):
@@ -87,22 +85,10 @@ def test_the_streak_trips_only_at_the_threshold():
     assert istat._note_no_reply() is True, "must trip exactly at BLOCK_STREAK"
 
 
-def test_cool_off_escalates_and_is_capped(monkeypatch):
-    st = _clock(monkeypatch)
-    for _ in range(6):
-        istat._cool_off()
-    naps = st["slept"]
-    assert naps[0] == istat.BLOCK_COOLDOWN_S
-    assert naps[1] == 2 * istat.BLOCK_COOLDOWN_S, "must escalate, or a 2-day block is poked hourly"
-    assert all(n <= istat.BLOCK_COOLDOWN_MAX_S for n in naps), naps
-    assert naps[-1] == istat.BLOCK_COOLDOWN_MAX_S, "must reach and hold the cap"
-    assert istat._conn_streak == 0, "streak resets after cooling off, so we re-probe once"
-
-
 def test_http_get_stops_poking_once_blocked(monkeypatch):
-    """THE REGRESSION, through the real http_get: a connect-timeout storm must terminate in
-    a cool-off, not keep issuing requests. Before this, every retry renewed the block."""
-    st = _clock(monkeypatch)
+    """THE REGRESSION, through the real http_get: a connect-timeout storm must end the run's work at the
+    threshold, with the time of the next look on disk. The wait itself: tests/test_istat_open_and_closed.py."""
+    _clock(monkeypatch)
     calls = {"n": 0}
 
     def boom(*_a, **_kw):
@@ -113,16 +99,11 @@ def test_http_get_stops_poking_once_blocked(monkeypatch):
     monkeypatch.setattr(istat, "_FLOW_DEADLINE", None)
     istat._DEAD_HOSTS.clear()
 
-    # Drive enough calls to cross the threshold.
-    for _ in range(6):
+    with pytest.raises(istat._HostClosed):
         istat.http_get("https://esploradati.istat.it/SDMXWS/rest/data/X", istat.CSV_ACCEPT)
-        if istat._blocks_seen:
-            break
-    assert istat._blocks_seen >= 1, (
-        f"{calls['n']} requests issued without ever declaring a block — the crawler would "
-        f"keep renewing a 1-2 day ban")
-    assert any(s >= istat.BLOCK_COOLDOWN_S for s in st["slept"]), (
-        "a detected block must produce a LONG sleep, not another per-request backoff")
+    assert calls["n"] == istat.BLOCK_STREAK == 4
+    assert istat._state.closed_until(clock=istat.time) == istat.time.time() + istat._state.LOOK_EVERY_S
+    assert istat._conn_streak == 0
 
 
 def test_a_healthy_response_never_triggers_a_block(monkeypatch):
@@ -140,8 +121,8 @@ def test_a_healthy_response_never_triggers_a_block(monkeypatch):
     for _ in range(istat.BLOCK_STREAK + 5):
         res = istat.http_get("https://esploradati.istat.it/x", istat.CSV_ACCEPT)
         assert res.ok
-    assert istat._blocks_seen == 0
     assert istat._conn_streak == 0
+    assert istat._state.closed_until(clock=istat.time) is None
 
 # ── driven through the REAL http_get ────────────────────────────────────────
 # Everything above calls the helpers directly, and a reviewer showed that is not enough:
@@ -190,8 +171,8 @@ def test_a_successful_reply_clears_a_real_streak(monkeypatch):
     _drive(monkeypatch)
     istat.http_get("https://esploradati.istat.it/x", istat.CSV_ACCEPT)
     assert istat._conn_streak == 0, (
-        "a 200 must clear the streak; without it a source that fails 11 times and then "
-        "recovers is one failure from a 6-hour nap")
+        "a 200 must clear the streak; without it a source that fails 3 times and then "
+        "recovers is one failure from a stop")
 
 
 def test_a_redirect_loop_is_not_a_block(monkeypatch):
@@ -200,8 +181,7 @@ def test_a_redirect_loop_is_not_a_block(monkeypatch):
     an 18-hour run that wrote 256 of 321 flows."""
     istat._conn_streak = istat.BLOCK_STREAK - 1
     _drive(monkeypatch, raiser=istat.requests.exceptions.TooManyRedirects)
-    istat.http_get("https://sdmx.istat.it/x", istat.CSV_ACCEPT)
-    assert istat._blocks_seen == 0, "a redirect loop must never declare a rate-limit block"
+    istat.http_get("https://sdmx.istat.it/x", istat.CSV_ACCEPT)          # raises _HostClosed when it is miscounted
     assert istat._conn_streak == 0, "the server replied, so the streak resets"
 
 
@@ -211,24 +191,26 @@ def test_a_read_timeout_is_not_a_block(monkeypatch):
     istat._conn_streak = istat.BLOCK_STREAK - 1
     _drive(monkeypatch, raiser=istat.requests.exceptions.ReadTimeout)
     istat.http_get("https://esploradati.istat.it/x", istat.CSV_ACCEPT)
-    assert istat._blocks_seen == 0 and istat._conn_streak == 0
+    assert istat._conn_streak == 0
 
 
 def test_a_connect_level_error_still_counts(monkeypatch):
     """The control for the four tests above: if replied-vs-no-reply were mis-split the other
     way, the detector would never fire at all."""
     _drive(monkeypatch, raiser=istat.requests.exceptions.ConnectionError)
-    for _ in range(istat.BLOCK_STREAK + 2):
+    with pytest.raises(istat._HostClosed):
         istat.http_get("https://esploradati.istat.it/x", istat.CSV_ACCEPT)
-        if istat._blocks_seen:
-            break
-    assert istat._blocks_seen >= 1, "a genuine connect failure storm must still cool off"
 
 
-def test_the_escalation_decays_on_recovery(monkeypatch):
-    """Without decay a single rough patch pins the nap at the 6h cap for a process that runs
-    68-78 hours, so one bad hour costs a day."""
-    istat._blocks_seen = 4
-    _drive(monkeypatch)
-    istat.http_get("https://esploradati.istat.it/x", istat.CSV_ACCEPT)
-    assert istat._blocks_seen == 0
+@pytest.mark.parametrize("url, text", [
+    ("https://sdmx.istat.it/x", "connect timed out"),
+    ("https://sdmx.istat.it/x", None),
+    ("https://esploradati.istat.it/x", "Failed to resolve: [Errno 11001] getaddrinfo failed"),
+    ("https://esploradati.istat.it/x", "[WinError 10051] a socket operation was attempted to an unreachable network"),
+])
+def test_the_other_host_and_our_own_line_never_close_esploradati(monkeypatch, url, text):
+    ex = istat.requests.exceptions
+    _drive(monkeypatch, raiser=lambda: ex.ConnectionError(text) if text else ex.ConnectTimeout())
+    for _ in range(3):
+        assert not istat.http_get(url, istat.CSV_ACCEPT).ok
+    assert istat._state.closed_until(clock=istat.time) is None

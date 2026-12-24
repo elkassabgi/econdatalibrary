@@ -16,6 +16,12 @@
  "key_prefix": "FAO_GY",
  "note": "Synthetic-fertilizers emissions/use, served by GCE (elements 5162/516201/516202 etc. live there, NOT in RFN - measured, RFN scored 0.0%). 1,485 ids (59.6%) reproduce and auto-update. Tail: dropped CO2eq/implied-EF classes (same family as fao_ga, R403 GWP-basis class). row_filters pins Source='FAO TIER 1' (14,123 colliding UNFCCC points in GCE).",
  "restrict_to_published": true,
+ "known_labels": {
+  "*": [
+   "FAO TIER 1",
+   "UNFCCC"
+  ]
+ },
  "row_filters": {
   "Source": "FAO TIER 1"
  },

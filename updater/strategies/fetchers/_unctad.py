@@ -57,8 +57,15 @@ def _token(meta: dict) -> "str | None":
     return f"{v}|{lu}"
 
 
-def make(ds: str, source: str, window: bool = False):
+def make(ds: str, source: str, window: bool = False, disk: bool = False):
     """Return (current_vintage, update) bound to one UNCTADstat dataset.
+
+    disk=True (2026-12-24, the three stores that no finished pass ever stamped): the windowed update with two differences.
+    (1) The RELEASE RECORD, <store>.release.json, names the release the store was built from AND carries a print of the
+    parquet it speaks about. When the publisher's release is that one, the pass is "no_change" after one GET: no walk, no
+    merge. A store without a record, or with a record of another file, is never guessed at: the pass walks. The first
+    record of a store that was built by hand is written by tools/prove_unctad_release.py, which refuses what it
+    cannot prove. (2) The ASSEMBLY IS ON DISK, see "THE ASSEMBLY ON DISK" below.
 
     window=True opts that source into the WINDOWED update (see _windowed below); five modules do, listed in
     "THE WINDOWED UPDATE". Every module that passes nothing gets exactly the update it had before."""
@@ -67,8 +74,8 @@ def make(ds: str, source: str, window: bool = False):
         j = _job()
         return _token(j.report_metadata(ds))
 
-    if window:
-        return current_vintage, _windowed(ds, source)
+    if window or disk:
+        return current_vintage, _windowed(ds, source, disk=disk)
 
     def update(unit, since) -> Result:
         j = _job()
@@ -158,13 +165,52 @@ def make(ds: str, source: str, window: bool = False):
     return current_vintage, update
 
 
+def _store_print(path: str) -> "str | None":
+    """A print of the stored parquet, from its footer alone: the rows, sizes and key range of each row group. It ties a
+    release record to ONE file: a store that is restored, replaced or merged by another writer has another print, and
+    then the record says nothing. None when the footer cannot be read."""
+    import hashlib
+    try:
+        md = blob.read_metadata(path)
+        h = hashlib.sha256(repr((md.num_rows, md.num_row_groups, md.created_by)).encode())
+        for i in range(md.num_row_groups):
+            rg = md.row_group(i)
+            for c in range(rg.num_columns):
+                col = rg.column(c)
+                st = col.statistics if col.is_stats_set else None
+                span = (st.min, st.max) if st is not None and st.has_min_max else None
+                h.update(repr((rg.num_rows, col.path_in_schema, col.total_compressed_size,
+                               col.total_uncompressed_size, span)).encode())
+        return h.hexdigest()
+    except Exception:                                        # noqa: BLE001 - unknown is not a proof
+        return None
+
+
+def _proved_release(path: str) -> "dict | None":
+    """The release record of this store, only when it speaks about the parquet that is there NOW: {"token", ...}. None
+    for no record, one that cannot be read, one without a print, or one of another file: then the pass walks."""
+    try:
+        raw = blob.read_bytes(_release_path(path))
+        rec = _json.loads(raw.decode("utf-8")) if raw is not None else None
+    except Exception:                                        # noqa: BLE001
+        return None
+    if not (isinstance(rec, dict) and isinstance(rec.get("token"), str) and rec["token"]
+            and isinstance(rec.get("store"), str) and rec["store"]):
+        return None
+    if rec["store"] != _store_print(path):
+        print(f"[unctad] the release record beside {os.path.basename(path)} is of ANOTHER file (the store was replaced "
+              f"since): not used", flush=True)
+        return None
+    return rec
+
+
 # ================================================================================================
 # THE WINDOWED UPDATE (opt-in, make(..., window=True); PLAN R10.3 step 4, 2026-10-30)
 #
 # Opted in: unctad_nonplasticsubststradebypartner (2026-10-30) and, from 2026-11-06 (review AR-450),
 # unctad_creativegoodsvalue, unctad_gstptradematrix, unctad_criticalmineralstradebypart (the three sibling turns
 # the assembly reserve below was measured on) and unctad_tradeservcatbypartner (14M rows). The food pair and
-# unctad_biotrademerch stay out: see the residual on parsed rows held as Python lists. Every other unctad module
+# unctad_biotrademerch have the assembly ON DISK (disk=True, below). Every other unctad module
 # calls make(ds, source) and runs the update above, unchanged (tests/test_unctad_window_cap.py pins the set and
 # that difference).
 #
@@ -247,7 +293,7 @@ def make(ds: str, source: str, window: bool = False):
 # client ignores the clamped read timeout is bounded only by that client (requests honours it; review
 # AR-411 P3st vs P3sth); the parse reads one spilled chunk at a time, but the parsed ROWS of every measure are
 # held as Python lists before the merge (about 2.7 GB of spill text becomes ~100M rows here; the 36.5 GB
-# and 116 GB spill sets of other giants, 394M and 1.06B rows, cannot be assembled this way unchanged);
+# and 116 GB spill sets of the three giants cannot be assembled this way: they use the assembly on disk below);
 # report_metadata (one GET, a line this change does not touch) and the dimension GETs are
 # bounded per read, not in total, against a body that drips; the parse and the merge cannot be interrupted,
 # so the assembly reserve is the only bound on them; a lastUpdated move inside a multi-turn walk restarts the
@@ -262,6 +308,7 @@ def make(ds: str, source: str, window: bool = False):
 import json as _json
 import math as _math
 import secrets as _secrets
+import shutil as _shutil
 import sqlite3 as _sqlite3
 import sys as _sys
 import time as _time
@@ -469,10 +516,17 @@ def _release_record(path: str):
         return None
 
 
-def _save_release(path: str, ds: str, tok: str, source: str) -> None:
+def _save_release(path: str, ds: str, tok: str, source: str, proof: "str | None" = None, last_obs=None,
+                  store_print: "str | None" = None) -> None:
+    """With `proof` (one line: how it is known that the store holds this release) the record also carries the print of
+    the store, so that _proved_release can use it. `store_print`: the print of the file that was PROVED; a caller that
+    read the store for a while gives it, or a file that came in the meantime would get the old release."""
+    rec = {"ds": ds, "token": tok, "utc": _utc(_time.time())}
     try:
-        blob.write_bytes_atomic(_release_path(path), _json.dumps(
-            {"ds": ds, "token": tok, "utc": _utc(_time.time())}, sort_keys=True).encode("utf-8"))
+        if proof is not None:
+            rec.update(proof=proof, last_obs=str(last_obs) if last_obs is not None else None, store=store_print or _store_print(path),
+                       rows=blob.row_count(path))
+        blob.write_bytes_atomic(_release_path(path), _json.dumps(rec, sort_keys=True).encode("utf-8"))
     except Exception as e:                                   # noqa: BLE001
         print(f"[{source}] release record NOT saved ({e!r}); a later pass of this release walks again", flush=True)
 
@@ -485,7 +539,75 @@ def _fold(keys, dates) -> dict:
     return {k: v.isoformat() for k, v in cursors.items()}
 
 
-def _windowed(ds: str, source: str):
+# THE ASSEMBLY ON DISK (make(..., disk=True), 2026-12-24): unctad_tradefoodprocbycat, unctad_tradefoodcatbyproc,
+# unctad_biotrademerch. The update above holds every row in Python lists, which 337 million to 2.3 billion rows do not allow.
+#   * PARTS: jobs/ingest_unctad_ds.pull_to_parts writes the rows as parquet parts (one row path, iter_rows) and compares
+#     the files with their entries before the merge: a lost, a changed or an extra part ends the pass, nothing merged.
+#   * ONE SORTED MERGE, ONE REPLACE: merge.merge_and_write_bounded reads store and parts in DuckDB under DISK_MEMORY,
+#     one key range after the other, writes one new file beside the store and replaces the store at the end. It
+#     refuses when a row was not read back or when the release holds a key twice. A cut before the replace leaves the
+#     old store; the parts stay and the next pass takes them.
+#   * THE WINDOW: the time kept for the merge is 60 min or more (DISK_ROWS_PER_MIN below). The parse can stop between two parts. A pass that
+#     fetched nothing and wrote no part goes on whatever the time (as above: stopping it could never make progress).
+#   * TABLE GRAIN: cursors and changed keys name the table (the first two codes), as the catalogue does: 20,578 to 6,666
+#     names, not 22 to 112 million series. The orchestrator maps such a name to itself (_dot_table_ids).
+#   * NO OWED MARK beside a store whose record is proved is no debt: this code writes the mark before each merge, so the
+#     store was not merged by it since. That the served CSVs are those of the store is NOT shown by this.
+# MEASURED on made-up rows, 2026-12-24, as many new rows as stored ones, below normal priority on a busy disk: 100 million
+# stored rows 5.9 min (6 key ranges), 394 million 23 min (20 ranges). That is 17 million stored rows a minute; the whole
+# process had 4.4 GB at most and nothing was spilled. The reserve counts 10 million a minute, for the merge alone.
+# NOT MEASURED on a real store: the time of the parse and of the merge, and the memory of the whole process (DuckDB's part
+# is limited; one part's rows and one batch are held beside it, for each parse worker the rows of one part).
+DISK_MEMORY = "8GB"
+DISK_BATCH_ROWS = 1 << 21
+DISK_ROWS_PER_MIN = 10_000_000        # rows of the store that one minute of the merge reserve stands for. MEASURED above
+#                                       in a store that is sorted by key; the first merge of one that is not takes longer
+PARSE_WORKERS = 4                     # CHOSEN; AQUEDUCT_UNCTAD_PARSE_WORKERS
+
+
+def _stored_cursors(path: str, disk: bool) -> tuple:
+    """({key: last date}, rows) of the stored parquet: for each series, or (disk) for each table, without holding rows."""
+    if not disk:
+        t = blob.read_table(path, columns=["series_key", "obs_date"])
+        return _fold(t.column("series_key").to_pylist(), t.column("obs_date").to_pylist()), t.num_rows
+    import duckdb
+    local, is_tmp = blob.local_copy(path)
+    con = duckdb.connect()
+    try:
+        con.execute(f"SET memory_limit='{DISK_MEMORY}'")
+        con.execute("SET threads=2")
+        got = con.execute("SELECT regexp_extract(series_key, '^[^.]*(\\.[^.]*)?') AS t, max(obs_date), count(*) "
+                          "FROM read_parquet(?) GROUP BY 1", [local]).fetchall()
+    finally:
+        con.interrupt()                                      # else close() can wait for a query that the alarm ended
+        con.close()
+        if is_tmp:
+            os.remove(local)
+    return {t: d.isoformat() for t, d, _n in got if t is not None and d is not None}, sum(n for *_x, n in got)
+
+
+def _store_points(path: str, step: int) -> list:
+    """(key, rows that it stands for) of one stored row in `step`, for the key_cuts of the job. The key column is read
+    once, whole. NOT the first keys of the row groups: the three stores were written in the order of the download, each group holds keys
+    of the whole key space (footers read 2026-12-24, review U5). The rows are drawn by a hash of their number, so no order
+    in the file can lean on the draw; a range of 20 million stored rows is counted from about 4,900 of them."""
+    import duckdb
+    local, is_tmp = blob.local_copy(path)
+    con = duckdb.connect()
+    try:
+        con.execute(f"SET memory_limit='{DISK_MEMORY}'")
+        con.execute("SET threads=2")
+        got = con.execute(f"SELECT series_key FROM read_parquet(?, file_row_number=true) WHERE series_key IS NOT NULL AND "
+                          f"hash(file_row_number) % {int(step)} = 0", [local]).fetchall()
+    finally:
+        con.interrupt()
+        con.close()
+        if is_tmp:
+            os.remove(local)
+    return [(k, step) for k, in got]
+
+
+def _windowed(ds: str, source: str, disk: bool = False):
     def update(unit, since) -> Result:
         j = _job()
         say = lambda m: print(f"[{source}] {m}", flush=True)          # noqa: E731
@@ -496,13 +618,16 @@ def _windowed(ds: str, source: str):
         tally = Tally()
         end_ts = _window_end_ts()
         floor_s = _env_num(source, "AQUEDUCT_UNCTAD_MARGIN_MIN", MARGIN_FLOOR_MIN_DEFAULT) * 60
-        reserve_s = _env_num(source, "AQUEDUCT_UNCTAD_ASSEMBLY_RESERVE_MIN", ASSEMBLY_RESERVE_MIN_DEFAULT) * 60
+        reserve_s = _env_num(source, "AQUEDUCT_UNCTAD_ASSEMBLY_RESERVE_MIN",
+                             max(ASSEMBLY_RESERVE_MIN_DEFAULT, before / DISK_ROWS_PER_MIN) if disk
+                             else ASSEMBLY_RESERVE_MIN_DEFAULT) * 60
         win = j.Window(end_ts, floor_s=floor_s, say=say, reserve_s=reserve_s)
         t_pass = _time.time()
         say(f"windowed pull of {ds}; run ceiling {_utc(end_ts) if end_ts is not None else 'none'}; margin "
-            f"floor {floor_s / 60:g} min (chosen), assembly reserve {reserve_s / 60:g} min (measured on three "
-            f"sibling turns, scaled; see ASSEMBLY_RESERVE_MIN_DEFAULT); store "
-            f"{before:,} rows")
+            f"floor {floor_s / 60:g} min (chosen), assembly reserve {reserve_s / 60:g} min "
+            + ("(chosen by the size of the store; assembly on disk)" if disk else
+               "(measured on three sibling turns, scaled; see ASSEMBLY_RESERVE_MIN_DEFAULT)")
+            + f"; store {before:,} rows")
 
         # a kill's leftovers are never reusable: a chunk's .tmp (its spill), an owed-mark .tmp (local mirror)
         sd = j._spill_dir(ds)
@@ -520,8 +645,12 @@ def _windowed(ds: str, source: str):
 
         debt = {"on": False}
         owed = _load_owed(out_dir, ds, source)
+        held = _proved_release(path) if disk and before > 0 else None
         if owed is None:
-            if before > 0:
+            if held is not None:
+                owed = {}
+                say(f"no owed mark, and the release record is of this store ({held['token']}): nothing is owed")
+            elif before > 0:
                 owed = {"ds": ds, "form": _OWED, "utc": _utc(_time.time())}
                 say(f"no owed mark beside a store of {before:,} rows (the first pass after the switch from "
                     f"main, or a lost mark) - every stored key goes to the CSV step once")
@@ -560,15 +689,14 @@ def _windowed(ds: str, source: str):
                 raise DefinitiveError(f"{why}; owed mark RELEASED: the store holds no object, so nothing "
                                       f"can be derived")
             try:
-                t = blob.read_table(path, columns=["series_key", "obs_date"])
+                cur, n_rows = _stored_cursors(path, disk)
             except Exception as e:                           # noqa: BLE001
                 raise DefinitiveError(f"{why}; owed mark kept - the store could not be read to hand its "
                                       f"keys over ({e!r})") from e
-            cur = _fold(t.column("series_key").to_pylist(), t.column("obs_date").to_pylist())
             say(f"{why} - ROUTE B: {len(cur):,} owed key(s) handed over anyway")
             mx = max(cur.values()) if cur else None
             return _handed(Result(
-                status="partial", obs=t.num_rows, last_obs_date=mx, new_vintage="date-tail",
+                status="partial", obs=n_rows, last_obs_date=mx, new_vintage="date-tail",
                 series_cursors=cur, changed_keys=dict(cur),
                 error=f"{why}; {len(cur):,} key(s) owed by an earlier merge handed over to the CSV step"))
 
@@ -582,21 +710,23 @@ def _windowed(ds: str, source: str):
                 return _hand_over_all(str(e))
 
         def _already_merged(tok):
+            if disk:                                         # a cut after the record was written can leave them
+                _shutil.rmtree(j.parts_dir(ds), ignore_errors=True)
             if not debt["on"]:
                 say(f"release {tok} is already merged into the store (release record) - no walk and no "
                     f"assembly; nothing owed")
                 return Result(status="no_change", obs=before, new_vintage=tok, changed_keys={}, merged_rows=0,
+                              last_obs_date=(held or {}).get("last_obs"),
                               error="no new rows; this release is already merged into the store (release record)")
             try:
-                t = blob.read_table(path, columns=["series_key", "obs_date"])
+                cur, n_rows = _stored_cursors(path, disk)
             except Exception as e:                           # noqa: BLE001
                 tally.transient_unit(f"{ds}: store not readable to hand the owed keys over ({e!r})"[:200])
                 return _fin(merged_rows=0)
-            cur = _fold(t.column("series_key").to_pylist(), t.column("obs_date").to_pylist())
             say(f"release {tok} is already merged into the store (release record) - no walk; {len(cur):,} owed "
                 f"key(s) handed over from the store")
             return _handed(Result(
-                status="ok", obs=t.num_rows, last_obs_date=max(cur.values()) if cur else None, new_vintage=tok,
+                status="ok", obs=n_rows, last_obs_date=max(cur.values()) if cur else None, new_vintage=tok,
                 series_cursors=cur, changed_keys=dict(cur), merged_rows=0,
                 error=f"no new rows; this release is already merged into the store (release record); "
                       f"{len(cur):,} key(s) owed by an earlier merge handed over"))
@@ -620,7 +750,16 @@ def _windowed(ds: str, source: str):
             say(f"walk timing: every measure walked in {_time.time() - t_pass:.1f}s; "
                 f"{win.requests:,} request(s), longest {win.longest:.1f}s")
 
-        meta = tok = None
+        made = {"parts": 0}
+
+        def may_start(what: str):
+            """On disk: before each part and before the merge. A pass that made no progress yet is not stopped here."""
+            left = win.left()
+            if left is not None and left < reserve_s and (win.posts or made["parts"]):
+                raise j.WindowStop(f"{left / 60:.1f} min left, under the {reserve_s / 60:g} min kept for the merge, before "
+                                   f"{what}; {made['parts']:,} part(s) written this pass")
+
+        meta = tok = got = None
         try:
             win.before_request("the release metadata")
             cid, key = j.creds()
@@ -631,11 +770,18 @@ def _windowed(ds: str, source: str):
             # NULL vintage this source starts from). Re-walking and re-assembling it would change nothing, and
             # in a window shorter than the replay it would stop before the assembly on every pass, for ever.
             rec = _release_record(path) if (tok is not None and before > 0) else None
-            if rec == tok:
+            if disk:
+                rec = held["token"] if held is not None else None           # only a record of THIS file counts
+            if rec is not None and rec == tok:
                 raise _AlreadyMerged()
-            rows_k, rows_d, rows_v = j.pull_rows(
-                ds, cid, key, meta, progress=j.log, window=win,
-                spill_token=tok or f"{meta.get('version')}", before_assembly=before_assembly)
+            if disk:
+                got = j.pull_to_parts(
+                    ds, cid, key, meta, win, tok or f"{meta.get('version')}", may_start, made=made, progress=j.log,
+                    workers=int(_env_num(source, "AQUEDUCT_UNCTAD_PARSE_WORKERS", PARSE_WORKERS)))
+            else:
+                rows_k, rows_d, rows_v = j.pull_rows(
+                    ds, cid, key, meta, progress=j.log, window=win,
+                    spill_token=tok or f"{meta.get('version')}", before_assembly=before_assembly)
         except _AlreadyMerged:
             return _already_merged(tok)
         except j.WindowStop as e:
@@ -646,7 +792,7 @@ def _windowed(ds: str, source: str):
             # THE WINDOW-STOP SIGNAL (Result.window_stop; registry window_stop: true): durable progress is a
             # Facts POST completed this pass (win.posts counts them after they return; its chunk or size-cap
             # answer is kept on disk). Without one the orchestrator records no unit state for the stop.
-            res.window_stop = "progress" if win.posts > 0 else "none"
+            res.window_stop = "progress" if win.posts > 0 or made["parts"] else "none"
             return res
         except j.UnsupportedLayout as e:
             return _refuse(f"{ds}: unsupported layout — {str(e)[:160]}")
@@ -654,20 +800,32 @@ def _windowed(ds: str, source: str):
             tally.transient_unit(f"{ds}: {type(e).__name__} — {str(e)[:160]}")
             return _fin(merged_rows=0)
 
-        if not rows_k:
+        if not (got["rows"] if disk else rows_k):
             return _refuse(f"{ds}: 200 but zero parseable observations")
         t_asm = _time.time()
-        shape_new = sorted({_key_parts(k) for k in rows_k})
+        shape_new = got["shapes"] if disk else sorted({_key_parts(k) for k in rows_k})
         if before > 0:
             shape_store = _store_shape(path)
-            if shape_store is not None and shape_new != shape_store:
+            # on disk: the shape of these stores comes from the footer the first time, which can miss a count (a code
+            # with a dot in it): SUBSET, as in the plain update above
+            if shape_store is not None and (not set(shape_store) <= set(shape_new) if disk
+                                            else shape_new != shape_store):
                 return _refuse(f"{ds}: the release's keys have {shape_new} part(s), the store's {shape_store} - "
                                f"a changed key shape is an operator re-key (R22 clean re-pull), REFUSED, nothing "
                                f"merged")
-        tbl = pa.table({"series_key": pa.array(rows_k, pa.string()),
-                        "obs_date": pa.array(rows_d, pa.date32()),
-                        "value": pa.array(rows_v, pa.float64())})
+        tbl = None if disk else pa.table({"series_key": pa.array(rows_k, pa.string()),
+                                          "obs_date": pa.array(rows_d, pa.date32()),
+                                          "value": pa.array(rows_v, pa.float64())})
         t_tbl = _time.time()
+        if disk:
+            try:
+                cuts = j.key_cuts(got["points"] + (_store_points(path, j.KEY_STEP) if before > 0 else []))
+            except Exception as e:                           # noqa: BLE001
+                if merge._interrupted(e) or merge._unit_timeout_fired():
+                    raise                                    # the unit's alarm, in DuckDB's form: it ends the unit
+                tally.transient_unit(f"{ds}: the stored keys could not be counted ({e!r}) - not merged"[:200])
+                return _fin(merged_rows=0)
+            say(f"merge of {before:,} stored and {got['rows']:,} new rows in {len(cuts) + 1:,} key range(s)")
         # TWO-PHASE MARK, phase 1, FAIL CLOSED: if it is not stored, nothing is merged (the chunks stay).
         if not _save_owed(out_dir, {"ds": ds, "form": _OWED if debt["on"] else _MERGING,
                                     "utc": _utc(_time.time())}, source):
@@ -675,11 +833,17 @@ def _windowed(ds: str, source: str):
             return _fin(merged_rows=0)
         try:
             try:
-                _n, _last, changed = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=list(DEDUP),
-                                                           report_changed_keys=True,
-                                                           changed_keys_cap=max(tbl.num_rows, 1))
+                if disk:
+                    _n, _last, changed = merge.merge_and_write_bounded(
+                        path, new_path=got["paths"], dedup_keys=list(DEDUP), report_changed_keys=True,
+                        changed_keys_cap=got["rows"], memory_limit=DISK_MEMORY, batch_rows=DISK_BATCH_ROWS,
+                        key_cuts=cuts, fold_key=j.table_of)
+                else:
+                    _n, _last, changed = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=list(DEDUP),
+                                                               report_changed_keys=True,
+                                                               changed_keys_cap=max(tbl.num_rows, 1))
             except ValueError as e:
-                if not str(e).startswith("report_changed_keys refused"):
+                if disk or not str(e).startswith("report_changed_keys refused"):
                     raise
                 say(f"change report refused ({e}) - plain merge, every key handed over")
                 merge.merge_and_write(path, tbl, mode="merge", dedup_keys=list(DEDUP))
@@ -696,7 +860,10 @@ def _windowed(ds: str, source: str):
         if tok is not None:
             # after the merge AND the post-merge mark: the store now holds this release, whatever happens to
             # the vintage stamp (the orchestrator writes it later). A failed save only costs a later re-walk.
-            _save_release(path, ds, tok, source)
+            _save_release(path, ds, tok, source, **({"proof": "merged by the update", "last_obs": max(
+                got["cursors"].values())} if disk else {}))
+        if disk:                                             # the store holds them now; the chunks stay (see below)
+            _shutil.rmtree(j.parts_dir(ds), ignore_errors=True)
         after = blob.row_count(path)
         added = max(0, after - before)
         if added:
@@ -705,7 +872,7 @@ def _windowed(ds: str, source: str):
             tally.revised_unit(ds)                           # served values changed, no row added
         else:
             tally.added_unit(0, ds)
-        cursors = _fold(rows_k, rows_d)
+        cursors = got["cursors"] if disk else _fold(rows_k, rows_d)
         ck = dict(cursors) if (debt["on"] or changed is None) else dict(changed)
         try:
             blob.write_bytes_atomic(path + ".keyshape.json",
@@ -722,7 +889,7 @@ def _windowed(ds: str, source: str):
             f"cursors {_time.time() - t_merged:.1f}s; store {after:,} rows; "
             f"{len(changed) if changed is not None else 'unknown'} key(s) changed"
             + (f", {len(ck):,} handed over (owed mark)" if debt["on"] else ""))
-        mx = max(rows_d)
+        mx = max(cursors.values()) if disk else max(rows_d)
         try:
             res = finalize(tally, after, mx, source=source, series_cursors=cursors)
         except DefinitiveError as e:

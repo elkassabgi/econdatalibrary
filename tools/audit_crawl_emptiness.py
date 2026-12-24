@@ -37,11 +37,19 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data", "clean_full")
 if not os.path.isdir(DATA):                # fail loudly rather than audit nothing (R330)
     raise SystemExit(f"store not found at {DATA} — refusing to report an empty audit")
+sys.path.insert(0, ROOT)
+from core import crawl_out  # noqa: E402
+
+
+def folder(source: str) -> str:
+    """Where the crawler of the source writes now. A test that points DATA elsewhere keeps its folder."""
+    own = os.path.normcase(os.path.abspath(DATA)) == os.path.normcase(os.path.abspath(crawl_out.STORE_ROOT))
+    return crawl_out.out_dir(source) if own and source in crawl_out.JOBS else os.path.join(DATA, source)
 
 
 def cbs_nl_report() -> dict:
     """cbs_nl keeps a per-table checkpoint; that file IS the fetched-vs-written record."""
-    cks = sorted(glob.glob(os.path.join(DATA, "cbs_nl", "*.ckpt.json")))
+    cks = sorted(glob.glob(os.path.join(folder("cbs_nl"), "*.ckpt.json")))
     writing, empty, idle, unreadable = [], [], [], []
     for p in cks:
         name = os.path.basename(p)[: -len(".ckpt.json")]
@@ -65,11 +73,11 @@ def parquet_report(source: str) -> dict:
     """For crawls whose progress record is the parquet set itself: a file with zero rows
     is the same disease one level down (fetched, parsed to nothing, written as empty)."""
     import pyarrow.parquet as pq
-    files = sorted(glob.glob(os.path.join(DATA, source, "**", "*.parquet"), recursive=True))
+    files = sorted(glob.glob(os.path.join(folder(source), "**", "*.parquet"), recursive=True))
     writing, empty, unreadable = [], [], []
     for f in files:
         base = os.path.basename(f)
-        if base.startswith("_"):
+        if base.startswith("_") or os.sep + "_old_" in f:      # _old_<time>: marks that tools/crawl_waiting.py put away
             continue
         try:
             n = pq.ParquetFile(f).metadata.num_rows

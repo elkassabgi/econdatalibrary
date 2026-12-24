@@ -85,6 +85,47 @@ def test_each_rule_stops_the_build(tmp_path, patch, why):
         _load(tmp_path, [dict(GOOD, **patch)])
 
 
+OWN = {"date": "2026-11-02", "sources": ["bls"], "status": "handled", "own": True,
+       "change": "The dates of the yearly values stand on the first day of the year again.",
+       "effect": "The CSV files were made again; the values did not change."}
+SAYS_OURS = "This library made this change; the publisher did not."
+
+
+def test_a_change_of_our_own_needs_no_link_and_says_that_it_is_ours(tmp_path):
+    html = G.render_source_changes(_load(tmp_path, [OWN]))
+    assert SAYS_OURS in html and "Publisher&rsquo;s notice" not in html and OWN["change"] in html
+    both = G.render_source_changes(_load(tmp_path, [OWN, GOOD]))
+    assert both.count(SAYS_OURS) == 1 and both.count("Publisher&rsquo;s notice") == 1
+    assert SAYS_OURS not in G.render_source_changes(_load(tmp_path, [GOOD]))
+
+
+@pytest.mark.parametrize("patch,why", [
+    ({"own": False}, "`own` is"), ({"own": None}, "`own` is"), ({"own": "yes"}, "`own` is"),
+    ({"link": "https://x.org/n"}, "no publisher's"), ({"link": ""}, "no publisher's"), ({"effect": ""}, "required"),
+    ({"sources": ["nope"]}, "not registry sources"),
+])
+def test_the_rules_for_an_entry_of_our_own(tmp_path, patch, why):
+    with pytest.raises(SystemExit, match=why):
+        _load(tmp_path, [{**OWN, **patch}])
+
+
+def test_without_own_the_link_of_the_publisher_is_still_required(tmp_path):
+    for e in (GOOD, OWN):
+        with pytest.raises(SystemExit, match="`link` is required"):
+            _load(tmp_path, [{k: v for k, v in e.items() if k not in ("link", "own")}])
+
+
+def test_the_default_sources_are_the_registry_and_the_discontinued_file(tmp_path):
+    p = tmp_path / "sc.yaml"
+
+    def load(sid):
+        p.write_text(yaml.safe_dump({"version": 1, "entries": [{**OWN, "sources": [sid]}]}), encoding="utf-8")
+        return G.load_source_changes(str(p), denylisted=set())
+    assert "unctad_ciocgeaia" in G.DISCONTINUED and len(load("unctad_ciocgeaia")) == 1 and len(load("fed_board")) == 1
+    with pytest.raises(SystemExit, match="not registry sources"):
+        load("not_a_source")
+
+
 def test_a_source_the_worker_refuses_is_not_publishable_and_not_named(tmp_path):
     with pytest.raises(SystemExit) as e:
         _load(tmp_path, [GOOD], denylisted={"fed_board"})

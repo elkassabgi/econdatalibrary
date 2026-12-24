@@ -25,6 +25,7 @@ single-PUT limit (state.db.zst ~tens of MB, per-source parquet ≤ ~4.6 GB;
 giants never publish through CI at all, plan §3.4).
 """
 from __future__ import annotations
+import errno
 import hashlib
 import io
 import os
@@ -34,7 +35,13 @@ import time
 import shutil
 import uuid
 
+import pyarrow as pa
 import pyarrow.parquet as pq
+
+from core.atomic import to_disk
+
+from .errors import StoreFileUnreadable
+from .notes import STORE_UNREADABLE_NOTE
 
 # ---------------------------------------------------------------------------
 # Layer 1 — path primitives used directly by the ~75 fetchers.
@@ -69,6 +76,64 @@ def _path_to_key(path: str) -> str:
             f"cannot derive an R2 key from {path!r}: no /data/ segment. "
             "R2-routed blob helpers only accept store paths (…/data/<tier>/…).")
     return norm[i + len("/data/"):]
+
+
+def _to_disk(tmp: str) -> None:
+    """The bytes of `tmp` are on the disk before it becomes the store file (core.atomic.to_disk). Under r2 the local file is
+    only a copy for this run, and nothing waits for it."""
+    if _r2_routed() is None:
+        to_disk(tmp)
+
+
+# "NO ROWS" AND "CANNOT BE READ" ARE TWO ANSWERS (2026-12-24). row_count gave 0 for a file that was there and could not be
+# read, and every guard of the form `if old_rows and new < old_rows * floor` was then off, just when it was needed.
+# stored_rows raises, and a guard asks that. row_count still gives a number, because many callers only add numbers up
+# after their merges, and an error there would lose the CSV step of what was merged; but the file is noted here, and
+# orchestrate.run_once then puts its name first in the error of the unit, which is no longer ok.
+_UNREADABLE: dict = {}
+
+
+def note_unreadable(path: str, why) -> StoreFileUnreadable:
+    """Note the file for the unit in work; returns the error for the caller that must stop."""
+    norm = str(path).replace("\\", "/")
+    name = norm[norm.rfind("/data/") + len("/data/"):] if "/data/" in norm else norm
+    _UNREADABLE[name] = f"{type(why).__name__}: {str(why)[:120]}"
+    return StoreFileUnreadable(f"{STORE_UNREADABLE_NOTE}: {name} ({_UNREADABLE[name]}), existing data kept")
+
+
+def unreadable_reset() -> None:
+    _UNREADABLE.clear()
+
+
+def unreadable_text() -> str:
+    """'' or one segment for the error of the unit: the files that could not be read since unreadable_reset."""
+    if not _UNREADABLE:
+        return ""
+    names = sorted(_UNREADABLE)
+    more = f" and {len(names) - 10} more" if len(names) > 10 else ""
+    return f"{STORE_UNREADABLE_NOTE}: {', '.join(names[:10])}{more} ({_UNREADABLE[names[0]]})".replace(";", ",")
+
+
+_LOOK_BYTES = 1 << 24
+
+
+def is_damage(e: BaseException, path: str) -> bool:
+    """Does this error of a read say that the file itself is bad? Not: absent, held by another program, too many open
+    files, or (under r2) a fault of the connection. pyarrow's own OSError for bad content has no errno, and neither has the
+    one for a file of which another program has locked a part: so the file is read once more without pyarrow."""
+    if _r2_routed() is not None:
+        return isinstance(e, pa.ArrowInvalid)
+    if not (isinstance(e, pa.ArrowInvalid) or isinstance(e, OSError) and e.errno in (None, errno.EIO)):
+        return False
+    try:
+        with open(path, "rb", buffering=0) as f:
+            while f.read(_LOOK_BYTES):
+                pass
+    except (PermissionError, FileNotFoundError):
+        return False
+    except OSError:
+        pass
+    return True
 
 
 def exists(path: str) -> bool:
@@ -167,6 +232,7 @@ def write_table_atomic(path: str, table, compression: str = "zstd") -> None:
     tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         pq.write_table(table, tmp, compression=compression)
+        _to_disk(tmp)
         # RETRY THE REPLACE. os.replace onto an existing file is atomic on POSIX but can fail
         # on Windows with PermissionError(13) whenever anything holds a transient handle on
         # the target - an antivirus scanning the file we just wrote, an indexer, or a reader
@@ -273,6 +339,7 @@ def write_bytes_atomic(path: str, data: bytes) -> None:
     try:
         with open(tmp, "wb") as fh:
             fh.write(data)
+        _to_disk(tmp)
         # Retried for the Windows transient-handle race exactly as commit_local_file retries it: a
         # reader holding the sidecar open makes os.replace raise PermissionError, and the statcan
         # lane's state write sits between a published merge and the record of it (lane review P1).
@@ -382,6 +449,7 @@ def commit_local_file(tmp_path: str, path: str) -> None:
     it, then under r2 the same single put_atomic of the file's bytes (so the object keeps a
     single-part ETag). Above _SINGLE_PUT_MAX_BYTES it streams a multipart upload instead.
     """
+    _to_disk(tmp_path)
     for attempt in range(6):
         try:
             os.replace(tmp_path, path)
@@ -462,21 +530,38 @@ def _r2_footer_buffer(r2, key: str) -> bytes | None:
     raise IOError(f"{key}: object changed during 3 footer reads")
 
 
-def row_count(path: str) -> int:
+def stored_rows(path: str) -> int:
+    """Rows of a stored parquet; 0 when there is no such file. RAISES StoreFileUnreadable when the file is there and its
+    row count cannot be read: the answer for a guard. Raises the error as it is when the file is not the cause (is_damage)."""
     r2 = _r2_routed()
     if r2 is not None:
         data = _r2_footer_buffer(r2, _path_to_key(path))
         if data is None:
             return 0
-        try:
-            return pq.read_metadata(io.BytesIO(data)).num_rows
-        except Exception:
-            return 0
-    if not os.path.exists(path):
+        src = io.BytesIO(data)
+    elif not os.path.exists(path):
         return 0
+    else:
+        src = path
     try:
-        return pq.read_metadata(path).num_rows
-    except Exception:
+        return pq.read_metadata(src).num_rows
+    except FileNotFoundError:                                            # taken away since the question above
+        return 0
+    except Exception as e:                                               # noqa: BLE001
+        if r2 is None and not is_damage(e, path):                              # under r2 the bytes are here already
+            raise
+        raise note_unreadable(path, e) from e
+
+
+def row_count(path: str) -> int:
+    """stored_rows for a total or a message: 0 also for a file that cannot be read; a damaged one is noted (_UNREADABLE)."""
+    try:
+        return stored_rows(path)
+    except StoreFileUnreadable:
+        return 0
+    except OSError:
+        if _r2_routed() is not None:
+            raise                                                        # a fault of the connection, as before
         return 0
 
 
@@ -555,6 +640,8 @@ class LocalBlob:
         try:
             with open(tmp, "wb") as f:
                 f.write(data)
+            if p.endswith(".parquet"):                 # a store file; a CSV can be made again, and there are many of them
+                _to_disk(tmp)
             os.replace(tmp, p)  # atomic publish, same guarantee as write_table_atomic
         finally:
             if os.path.exists(tmp):

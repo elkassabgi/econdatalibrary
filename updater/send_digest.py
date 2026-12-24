@@ -416,9 +416,12 @@ def firstpass_ages(store_root: str, names, now: float):
     A directory that does not exist is OMITTED, not alarmed: it means no first pass is in flight
     (the banned relay has none, R251).
     """
+    from core import crawl_out                               # noqa: PLC0415
+    own_store = os.path.normcase(os.path.abspath(store_root)) == os.path.normcase(os.path.abspath(crawl_out.STORE_ROOT))
     out = []
     for name in sorted(names):
-        d = os.path.join(store_root, name)
+        # the folder that the crawler writes to now: the store's, or its waiting folder
+        d = crawl_out.out_dir(name) if own_store else os.path.join(store_root, name)
         if not os.path.isdir(d):
             continue
         newest, newest_name = 0.0, ""
@@ -479,6 +482,16 @@ def gus_dbw_summary_lines(summary: dict, now: dt.datetime) -> list:
         names = ", ".join("area_" + str(x) for x in (summary.get("refused_areas") or [])[:10])
         out.append(f"     gus_dbw guard: ATTENTION {refused} area(s) refused and still due, newest refusal "
                    f"{when} ({names})")
+    g = summary.get("lists")
+    if isinstance(g, dict):
+        out.append(f"     gus_dbw lists: {g.get('sections_newer')} section(s) in {g.get('areas_newer')} area(s) have newer years at Statistics Poland "
+                   f"than our file and were NOT refreshed; {g.get('not_reached')} due area(s) not looked at yet; "
+                   f"{g.get('listed_no_rows')} section(s) where Statistics Poland lists a newer year without a value")
+        if g.get("areas_new") or g.get("areas_gone"):
+            out.append(f"     gus_dbw lists: areas new at Statistics Poland without a file here {g.get('areas_new')}; "
+                       f"files whose area Statistics Poland no longer lists {g.get('areas_gone')}")
+        if g.get("not_renewed"):
+            out.append(f"     gus_dbw lists: ATTENTION {g['not_renewed']} list(s) older than 30 days could not be read again")
     return out
 
 
@@ -518,6 +531,19 @@ def gus_dbw_beat_lines(beat, now: dt.datetime) -> list:
 
 LOCAL_PUBLISH_OLD_H = 48.0     # the desktop pass is due about once a day
 LOCAL_PUBLISH_RUN_H = 9.0      # longer than its limit (6 h) and the time after which a hanging run is ended (2 h)
+
+
+def not_prepared_lines(beat) -> list:
+    """One line for each crawler that stopped because its waiting folder is not prepared (tools/guard_heartbeat.py
+    _not_prepared_beat). A beat without the field is of an older guard: nothing to say."""
+    doc = beat.get("crawlers_not_prepared") if isinstance(beat, dict) else None
+    out = [f"     {job}: ATTENTION the crawler is stopped. {str(line)[:600]}" for job, line in sorted((doc or {}).items())]
+    closed = beat.get("sending_closed") if isinstance(beat, dict) else None
+    if closed:
+        out.append("     sending to the cloud store is closed until the switch, on purpose: "
+                   + ", ".join(f"{s} since {str(d)[:60]}" for s, d in sorted(closed.items()))
+                   + ". If the switch is given up: python tools/crawl_waiting.py open-sending --source <source> --reason <why> --apply")
+    return out
 
 
 def local_publish_lines(beat, now: dt.datetime) -> list:
@@ -1012,6 +1038,7 @@ def _kinds() -> tuple:
                   flush=True)
             _unhomed = []
         _KINDS_CACHE.extend((
+            ("DAMAGED", 0, _re.compile(_DAMAGE_WORDS)),
             ("SCHEMA", 0, _re.compile(r"returned 200 but parsed 0 rows", _re.I)),
             ("SHRINK", 1, _re.compile(r"refusing shrink", _re.I)),
             ("MIGRATE", 2, _re.compile(r"migration has not completed", _re.I)),
@@ -1021,6 +1048,25 @@ def _kinds() -> tuple:
             ("BUDGET", 9, _re.compile(r"deferred by budget", _re.I)),
         ))
     return tuple(_KINDS_CACHE)
+
+
+# updater/notes.py STORE_UNREADABLE_NOTE, written out here: this report must name a damaged file also on a morning when
+# notes.py cannot be imported (tests/test_store_file_damage.py holds the two together).
+_DAMAGE_WORDS = "STORE FILE UNREADABLE"
+
+
+def store_damage_lines(rows) -> list:
+    """Sentences for the files of our store that the last pass of a source could not read; [] when there are none. A box of
+    its own, because no later pass repairs such a file and the row in the list shows 72 characters."""
+    out = []
+    for r in rows:
+        text = str(r[4] or "")
+        if _DAMAGE_WORDS in text:
+            out.append(f"{r[0]}: {text[text.index(_DAMAGE_WORDS):].split(';')[0][:400]}")
+    if out:
+        out.insert(0, "OUR OWN STORE HAS A FILE THAT CANNOT BE READ. No pass repairs it: put the file back from the backup "
+                      "copy, then run the source.")
+    return out
 
 
 def kind_of(err) -> tuple:
@@ -1124,6 +1170,10 @@ def fallback_route_lines(runs, shown, mark, head=FALLBACK_ROUTE_HEAD, width=150)
     return [head] + out + [""] if out else []
 
 
+NEW_FILES_HEAD = ("  new files on their way to the users (from the newest recorded pass that says so; the time is that "
+                  "pass's own, UTC):")
+
+
 REST_HEAD = ("  resting - the sources below owe only things that they cannot get, and their other units are not asked "
              "until the date (from the newest recorded pass of each; the time is that pass's own, UTC):")
 # A pass that failed as a whole says nothing about the rest: the line stays, with the time of the pass that said it.
@@ -1140,7 +1190,7 @@ def stopped_lines(runs, shown, mark) -> list:
     return [STOPPED_HEAD] + got[1:] if got else []
 
 
-def rest_lines(runs, shown, mark, width=150) -> list:
+def rest_lines(runs, shown, mark, head=REST_HEAD, width=150) -> list:
     """The units whose newest pass holds a segment that starts with `mark` (notes.REST_NOTE), or [] for none. The row
     under "Needs attention" is cut before that segment, and a rest that nobody sees looks like a source that is well
     except for one table. The same reading of `runs` and `shown` as fallback_route_lines. Changes no status, no
@@ -1152,7 +1202,7 @@ def rest_lines(runs, shown, mark, width=150) -> list:
         if seg is not None and (sid, uid) in shown:
             unit = sid if uid in (None, "", "_all") else f"{sid}/{uid}"
             out.append(f"     {unit:20} recorded {r.get('ts_utc')}  {seg[len(mark):].strip()[:width]}")
-    return [REST_HEAD] + out + [""] if out else []
+    return [head] + out + [""] if out else []
 
 
 NO_CONNECTION_HEAD = ("  no connection to the publisher - every pass of the sources below since the date ended before the "
@@ -1189,6 +1239,30 @@ def no_connection_lines(runs, shown) -> list:
         out.append(f"     {unit:20} since {str(rows[-n].get('ts_utc'))[:10]} ({n} passes); last clean pass "
                    + (str(good.get("ts_utc"))[:10] if good else "not in the kept history"))
     return [NO_CONNECTION_HEAD] + out + [""] if out else []
+
+
+LEFT_HEAD = ("  left files - earlier runs of the sources below left working files. They are set aside, no reader takes them, "
+             "and they stay until a person deletes them (from the newest run that looked; its own time, UTC):")
+
+
+def left_file_lines(runs, shown, mark) -> list:
+    """The units whose newest word about left files (notes.LEFT_NOTE) is that there are some, or [] for none. An ok row
+    of the mail shows no message, so files of many GB could lie there for months unseen. A complete run without the
+    note takes the unit out: the files are gone. A row that did not look (REST_SAYS_NOTHING) does not, but a failed
+    run that names them counts. The rest as rest_lines: no status, no count and no gate changes."""
+    newest = {}
+    for r in runs:
+        unit = (r["source_id"], r["unit_id"])
+        seg = next((s for s in str(r.get("note") or "").split("; ") if mark and s.startswith(mark)), None)
+        if seg is not None:
+            newest[unit] = (r.get("ts_utc"), seg[len(mark):].strip())
+        elif r.get("status") not in REST_SAYS_NOTHING:
+            newest.pop(unit, None)
+    out = [f"     {sid if uid in (None, '', '_all') else f'{sid}/{uid}':20} recorded {ts}  "
+           f"{said if len(said) <= 600 else said[:600] + ' ... (cut)'}"
+           for (sid, uid), (ts, said) in sorted(newest.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1])))
+           if (sid, uid) in shown]
+    return [LEFT_HEAD] + out + [""] if out else []
 
 
 def is_late(cadence: str, ts, now) -> bool:
@@ -1358,12 +1432,11 @@ def main(selfhost=None):
     # gus_dbw's owed publishes + guard refusals: computed once, rendered in both bodies (same reason as fp).
     # The digest is sent from CI, where data/ is absent (R1938): there the lines come from the beat.
     if any(r[0] == "gus_dbw" for r in fp):
-        _gpub = gus_dbw_publish_lines(
-            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                         "data", "clean_full", "gus_dbw"), dt.datetime.now(dt.timezone.utc))
+        from core import crawl_out                           # noqa: PLC0415
+        _gpub = gus_dbw_publish_lines(crawl_out.out_dir("gus_dbw"), dt.datetime.now(dt.timezone.utc))
     else:
         _gpub = gus_dbw_beat_lines(_beat, dt.datetime.now(dt.timezone.utc))
-    _gpub = list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
+    _gpub = not_prepared_lines(_beat) + list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
     # RELEASE WATCH (updater/release_watch.py, phase 1: the unctad trio): computed ONCE from the beat and this run's
     # state.db (read-only), rendered in both bodies; its per-unit verdict also rides on the stuck alarm's lines.
     _relw = release_watch_view(_beat, STATE, _gated_ids(), dt.datetime.now(dt.timezone.utc))
@@ -1480,6 +1553,30 @@ def main(selfhost=None):
     except Exception as _ve:                                          # noqa: BLE001
         _values = [f"  published values: could not be read ({type(_ve).__name__}) - whether stored numbers became "
                    f"empty is unknown this morning", ""]
+    # RELEASE CALENDARS: a calendar that cannot be used, a release that is not read. Shown with the lines above, in both bodies.
+    try:
+        from updater.release_calendar import calendar_lines          # noqa: PLC0415
+        _cc = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)
+        try:
+            _cal = calendar_lines(_cc, dt.datetime.now(dt.timezone.utc))
+        finally:
+            _cc.close()
+        _values += ["  release calendars:"] + ["   " + x for x in _cal] + [""] if _cal else []
+    except Exception as _ce:                                          # noqa: BLE001
+        _values += [f"  release calendars: could not be read ({type(_ce).__name__}) - whether a release was missed is "
+                    f"unknown this morning", ""]
+    # QUIET UNITS that are not asked again before their regular date, each with its reason (updater/ask_again.py).
+    try:
+        from updater.ask_again import ask_again_lines                # noqa: PLC0415
+        _qc = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)
+        try:
+            _quiet = ask_again_lines(_qc, dt.datetime.now(dt.timezone.utc))
+        finally:
+            _qc.close()
+        _values += ["  quiet units:"] + ["   " + x for x in _quiet] + [""] if _quiet else []
+    except Exception as _qe:                                          # noqa: BLE001
+        _values += [f"  quiet units: could not be read ({type(_qe).__name__}) - which units wait is unknown this "
+                    f"morning", ""]
 
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
@@ -1519,6 +1616,14 @@ def main(selfhost=None):
     try:
         if _hist_err:
             raise _hist_err
+        from updater.notes import LEFT_NOTE                           # noqa: PLC0415
+        _left = left_file_lines(_hist, _shown, LEFT_NOTE)
+    except Exception as _le:                                          # noqa: BLE001
+        _left = [f"  left files: could not be read ({type(_le).__name__}) - whether working files wait for a person "
+                 f"is unknown this morning", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
         _noconn = no_connection_lines(_hist, _shown)
     except Exception as _nc:                                          # noqa: BLE001
         _noconn = [f"  no connection to the publisher: could not be read ({type(_nc).__name__}) - unknown this "
@@ -1539,6 +1644,13 @@ def main(selfhost=None):
     except Exception as _fe:                                          # noqa: BLE001
         _fbroute = [f"  fallback routes: could not be read ({type(_fe).__name__}) - whether a unit ran on a "
                     f"fallback route is unknown this morning", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
+        from updater.notes import NEW_FILES_NOTE                      # noqa: PLC0415
+        _newf = rest_lines(_hist, _shown, NEW_FILES_NOTE, NEW_FILES_HEAD, 400)
+    except Exception as _nf:                                          # noqa: BLE001
+        _newf = [f"  new files: could not be read ({type(_nf).__name__}) - how many wait is unknown this morning", ""]
 
     # NOT IN THE LIVE TIER -> CANNOT IMPROVE. updater-daily.yml sets AQUEDUCT_LIVE_ONLY=1 and
     # orchestrate.py:1536 honours it, so a non-live source is never executed by the daily run and
@@ -1557,9 +1669,16 @@ def main(selfhost=None):
         warn = [r for r in warn if r[0] in _live_ids]
         bad = [r for r in bad if r[0] in _live_ids]
 
+    _damage = store_damage_lines(warn + bad)
+    try:
+        from updater.unrecorded import mail_lines                     # noqa: PLC0415
+        _unbooked, _unread = mail_lines(STATE)
+        _damage, _csvq = _damage + _unbooked, _unread + _csvq
+    except Exception as _ue:                                          # noqa: BLE001
+        _csvq = [f"  notes of passes that ended early: could not be read ({type(_ue).__name__})", ""] + _csvq
     # a pass that did not run, or a check that did not answer, is never "OK" (after T0 nothing else would say it)
     own_rows = backup_rows + baci_attention_rows(selfhost) + limit_rows
-    healthy = (run_status.lower() == "success" and not bad and state_err is None and not own_rows and not _vword
+    healthy = (run_status.lower() == "success" and not bad and state_err is None and not own_rows and not _damage and not _vword
                and not _changed_red
                and not any("ATTENTION" in l for l in _machine))
 
@@ -1616,7 +1735,8 @@ def main(selfhost=None):
     if clock is None and not calm_off:
         calm_off = "the scheduler's retry clock could not be loaded"
     _not_calm = {r[0] for r in warn
-                 if not is_in_progress(r[0], r[1], late_mark(r[0], r[5]), r[5], cadence.get(r[0], ""),
+                 if _DAMAGE_WORDS in str(r[4] or "")
+                 or not is_in_progress(r[0], r[1], late_mark(r[0], r[5]), r[5], cadence.get(r[0], ""),
                                        rotating, verdict_time, clock, _now)}
     progress = [r for r in warn if r[0] not in _not_calm]
     # COMPUTED ONCE, rendered in BOTH bodies: the calm list is off when the gate's verdict cannot be used.
@@ -1674,6 +1794,8 @@ def main(selfhost=None):
         lines.append(f"  !! {r[0]:20} {kind_of(r[4])[1]:8} {r[1]:15} tried={tried_age(r[5]):>8}{late_mark(r[0], r[5]):<13}{stuck_mark(r[0])}  err={str(r[4] or '')[:72]}")
     if gate_rows or attention or bad:
         lines.append("")
+    if _damage:
+        lines += ["  !! " + s for s in _damage] + [""]
     if _dcrash:                                 # directly below the attention rows
         lines += ["  " + s for s in _dcrash] + [""]
     if _never:
@@ -1740,6 +1862,8 @@ def main(selfhost=None):
         lines += _fbroute
     lines += _noconn                            # [] when every publisher takes the connection
     lines += _rest                              # [] when nothing rests
+    lines += _newf                              # [] when no new file waits
+    lines += _left                              # [] when no file waits
     for r in ok:
         # A "data through" frontier far in the future is a legitimate projection
         # horizon (e.g. official multi-year forecasts that
@@ -1779,15 +1903,17 @@ def main(selfhost=None):
                 f'color:{grey};line-height:1.5;">{text}</div>')
 
     # The same sentences as the text body, at the top of the report: above the counts.
-    def warn_box(said) -> str:
+    def warn_box(said, edge=None) -> str:
         return (f'<div style="margin:0 0 14px;padding:10px 12px;background:#fffbeb;'
-                f'border:1px solid #fde68a;border-left:4px solid {amber};border-radius:6px;'
+                f'border:1px solid #fde68a;border-left:4px solid {edge or amber};border-radius:6px;'
                 f'font-size:13.5px;color:#111827;line-height:1.55;">'
                 + "<br>".join(esc(s) for s in said) + "</div>")
 
     not_saved_html = ""
     if not_saved:
         not_saved_html = warn_box(not_saved)
+    if _damage:
+        not_saved_html += warn_box(_damage, red)
     if _dcrash:                                 # its own box, above the counts too
         not_saved_html += warn_box(_dcrash)
 
@@ -1860,6 +1986,10 @@ def main(selfhost=None):
                                         else esc(l.strip()) for l in _lists if l.strip()))
     if _rest:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _rest if l.strip()))
+    if _newf:
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _newf if l.strip()))
+    if _left:
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _left if l.strip()))
 
     progress_html = ""
     if progress:

@@ -59,8 +59,10 @@ def test_the_receipt_of_s13_never_says_the_folder(tmp_path):
     guard, settings = os.path.join(ROOT, *GUARD.split("/")), tmp_path / "s.json"
     settings.write_text(json.dumps({"backup_log": "Q:/private/backup_log.jsonl"}))
     assert T.post_t0_backup_runner(guard, lambda: True, str(settings))[0] is True
-    old = os.path.join(ROOT, "tools", "machine", "RELAUNCH_GUARD.ps1.workstation-copy")
-    for args in ((old, lambda: True, str(settings)), (guard, lambda: False, str(settings)),
+    without = tmp_path / "guard.ps1"
+    without.write_text(_text(guard).replace("$backupRunner,'-IfDue'", "$backupRunner"), encoding="utf-8")
+    assert _text(without) != _text(guard)
+    for args in ((str(without), lambda: True, str(settings)), (guard, lambda: False, str(settings)),
                  (guard, lambda: True, str(tmp_path / "absent"))):
         ok, why = T.post_t0_backup_runner(*args)
         assert ok is False and "private" not in why

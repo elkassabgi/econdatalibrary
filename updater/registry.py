@@ -15,7 +15,7 @@ import re
 
 import yaml
 
-from . import config
+from . import config, release_calendar
 from . import pass_plan
 from .calendars import BUSINESS_CALENDARS, daily_data_clock
 from .strategies.base import Unit
@@ -94,19 +94,21 @@ _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def _paused_run_members(root: str | None) -> dict:
     """{workflow file: set of source ids it runs} for the two runs outside the registry's own flags - the
-    updater-heavy matrix (its ALL='[...]' list) and sec-edgar-daily.yml - the same reading as catalog/gen_site.py
-    load_wiring. A missing file contributes nothing (a test registry, a checkout without workflows)."""
+    updater-heavy matrix (its ALL='[...]' list, and its EXTRA='[...]' list of sources that it runs only on request) and
+    sec-edgar-daily.yml - the same reading as catalog/gen_site.py load_wiring. A missing file contributes nothing (a test
+    registry, a checkout without workflows)."""
     import json as _json                                                 # noqa: PLC0415
     import re as _re                                                     # noqa: PLC0415
     root = _REPO if root is None else root
     out = {}
     heavy = os.path.join(root, ".github", "workflows", "updater-heavy.yml")
     if os.path.isfile(heavy):
-        m = _re.search(r"ALL='(\[[^']*\])'", open(heavy, encoding="utf-8").read())
-        try:
-            out["updater-heavy.yml"] = set(_json.loads(m.group(1))) if m else set()
-        except ValueError:
-            out["updater-heavy.yml"] = set()
+        out["updater-heavy.yml"] = set()
+        for found in _re.findall(r"\b(?:ALL|EXTRA)='(\[[^']*\])'", open(heavy, encoding="utf-8").read()):
+            try:
+                out["updater-heavy.yml"] |= set(_json.loads(found))
+            except ValueError:
+                pass
     sec = os.path.join(root, ".github", "workflows", "sec-edgar-daily.yml")
     if os.path.isfile(sec):
         out["sec-edgar-daily.yml"] = set(_re.findall(r"sec_edgar(?:_xbrl)?", open(sec, encoding="utf-8").read()))
@@ -161,6 +163,11 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
                 problems.append(f"{sid}: business_calendar is read only for a daily data clock (data_cadence, "
                                 f"else cadence, daily), got cadence {e.get('cadence')!r} and data_cadence "
                                 f"{e.get('data_cadence')!r}")
+        if "release_calendar" in e:
+            # the publisher's own calendar as a second reason for "due" (updater/release_calendar.py)
+            problems += [f"{sid}: {x}" for x in release_calendar.problems(e["release_calendar"])]
+            if release_calendar.is_daily(e) and not e.get("business_calendar"):
+                problems.append(f"{sid}: release_calendar.daily_at needs business_calendar (the days with no release)")
         if "csv_merge_served" in e and not isinstance(e.get("csv_merge_served"), bool):
             # csv_merge_served: true merges each CSV upload with the served object (R1136). A typo
             # like "yes" must not silently switch it off - the derive reads `is True`.
@@ -320,13 +327,13 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             #          after every other unit has run or been judged. For a unit still making durable progress.
             # Fail-closed: exactly one of these two strings, only on a run_location: local source, never with
             # window_stop (a fetcher that stops at the run ceiling bounds itself), and ALWAYS with
-            # `desktop_lane_exit`: a sentence naming the owner and the condition that removes the flag - a
+            # `desktop_lane_exit`: a sentence naming the condition that removes the flag - a
             # protection that outlives what it protects becomes the outage (orchestrate.py FIRSTPASS_DIRS note).
             # tests/test_giant_lane.py pins the flagged set and every refusal here.
             dx = e.get("desktop_lane_exit")
             if not isinstance(dx, str) or not dx.strip():
                 problems.append(f"{sid}: desktop_lane needs desktop_lane_exit - a non-empty sentence naming the "
-                                f"owner and the condition that removes the flag, got {dx!r}")
+                                f"condition that removes the flag, got {dx!r}")
             if e.get("desktop_lane") not in DESKTOP_LANES:
                 problems.append(f"{sid}: desktop_lane must be one of {sorted(DESKTOP_LANES)}, "
                                 f"got {e.get('desktop_lane')!r}")

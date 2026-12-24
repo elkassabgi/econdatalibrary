@@ -126,8 +126,8 @@ def test_a_lost_row_below_the_window_is_refused(env, monkeypatch):
     _tail_part(env, OLD_TAIL)
     real = R.rebuild_with_tail
 
-    def buggy(final_path, tail_parts, tail_start, out_path=None):
-        res = real(final_path, tail_parts, tail_start, out_path=out_path)
+    def buggy(final_path, tail_parts, tail_start, out_path=None, **kw):
+        res = real(final_path, tail_parts, tail_start, out_path=out_path, **kw)
         t = pq.read_table(out_path)
         pq.write_table(t.slice(1), out_path)            # drops one pre-window row, silently
         return res
@@ -144,8 +144,8 @@ def test_a_changed_value_below_the_window_is_refused(env, monkeypatch):
     _tail_part(env, OLD_TAIL)
     real = R.rebuild_with_tail
 
-    def buggy(final_path, tail_parts, tail_start, out_path=None):
-        res = real(final_path, tail_parts, tail_start, out_path=out_path)
+    def buggy(final_path, tail_parts, tail_start, out_path=None, **kw):
+        res = real(final_path, tail_parts, tail_start, out_path=out_path, **kw)
         t = pq.read_table(out_path).to_pydict()
         i = next(i for i, d in enumerate(t["obs_date"]) if d < dt.date(TAIL, 1, 1))
         t["value"][i] += 1.0                              # same row count, one history value moved
@@ -346,7 +346,7 @@ def test_the_crawler_holds_no_store_client_and_publishes_nothing():
 def test_the_candidate_is_never_a_parquet_name_and_startup_sweeps_it():
     assert not G.CANDIDATE_SUFFIX.endswith(".parquet")
     import inspect
-    assert "CANDIDATE_SUFFIX" in inspect.getsource(G.main)
+    assert "CANDIDATE_SUFFIX" in inspect.getsource(G._run)
 
 
 # ------------------------------------------------------------------ R1938: NULL series_key

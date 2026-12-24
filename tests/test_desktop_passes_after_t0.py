@@ -181,7 +181,7 @@ def test_a_source_that_is_stopped_three_times_is_named_daily_or_not():
 def test_every_entry_of_the_registry_is_in_one_pass_or_has_a_reason():
     entries = registry.load()["sources"]
     small, big, second = (set(P.ids_of(entries, n)) for n in ("small", "big", "second"))
-    assert (len(small), len(big), len(second)) == (199, 14, 13) and not small & big and second <= small
+    assert (len(small), len(big), len(second)) == (199, 14, 14) and not small & big and second <= small
     paused = {e["source_id"] for e in entries if "paused" in e}
     assert any("desktop_pass" in e for e in entries if "paused" in e) and "imf_imts_direct" in paused, "controls: a key, and a local store"
     assert not paused & set(P.ids_of(entries, "any")) and not paused & (small | big), "a paused source is in no pass"
@@ -316,6 +316,57 @@ def test_a_refused_big_unit_is_written_down(tmp_path, monkeypatch, capsys, units
     rec = json.loads(units_file.read_text())["days"]["2026-12-28"]["big"]
     assert rec["refused"] == ["x"] and rec["attempted"] == [] and rec["due"] == ["x"] and sim.ran == []
     assert "BUDGET SKIP x/_all (due)" in capsys.readouterr().out
+
+
+# ---- small.not_before: values that come after the start of the small pass -----------------------------------------------
+@pytest.mark.parametrize("day, utc", [("2027-03-13", "14:20"), ("2027-03-14", "13:20"), ("2027-11-06", "13:20"), ("2027-11-07", "14:20")])
+def test_the_hour_of_a_late_source_is_local_on_both_sides_of_a_clock_change(day, utc):
+    assert f"{P.waits('small', day, S)['nyfed']:%Y-%m-%d %H:%M}" == f"{day} {utc}"
+    assert P.waits("second", day, S) == P.waits("big", day, S) == {}
+
+
+def test_each_late_source_is_daily_in_the_small_pass_and_has_turn_2():
+    late, entries = S["small"]["not_before"], registry.load()["sources"]
+    assert set(late) <= set(S["second"]["publish_later"]) & set(P.daily_ids(entries)), "else nobody opens it on a short day"
+    assert all(S["small"]["start"] < t < S["small"]["end"] for t in late.values())
+
+
+def test_a_late_source_is_opened_once_when_its_hour_is_there(tmp_path, monkeypatch, capsys, units_file):
+    long = dict(kind="blind", est_s=5000, run_min=80)                       # 07:20, 08:40, 10:00
+    sim = _sim(tmp_path, monkeypatch, "2026-12-28 06:00", {"nyfed": dict(BLIND, cadence="daily"), "a": long, "b": long, "c": long})
+    _go(sim, monkeypatch, 480, desktop_pass="small", pass_day="2026-12-28")
+    out = capsys.readouterr().out
+    order = re.findall(r">>> (\w+)/_all", out)
+    assert order.index("nyfed") == 2 and len(order) == 4 and out.count("WAITS nyfed/_all") == 1, order
+    assert "nyfed" in json.loads(units_file.read_text())["days"]["2026-12-28"]["small"]["finished"]
+
+
+def test_a_late_source_leaves_the_queue_when_it_comes():
+    """In a pass the due rule would hide a second turn, so the queue is looked at alone."""
+    unit = lambda s: types.SimpleNamespace(source_id=s, key=s)                                          # noqa: E731
+    hours = iter([at("2026-12-28 06:00")] + [at("2026-12-28 09:00")] * 6)
+    assert [u.key for u in P.in_turn([unit(s) for s in ("late", "a", "b", "c")], {"late": at("2026-12-28 08:20")}, lambda: next(hours))] == ["late", "a", "b", "c"]
+
+
+def test_a_late_source_comes_last_when_its_hour_falls_in_the_last_unit(tmp_path, monkeypatch, capsys, units_file):
+    sim = _sim(tmp_path, monkeypatch, "2026-12-28 06:00", {"nyfed": dict(BLIND, cadence="daily"),
+                                                           "a": dict(kind="blind", est_s=9000, run_min=150)})
+    _go(sim, monkeypatch, 480, desktop_pass="small", pass_day="2026-12-28")
+    assert re.findall(r">>> (\w+)/_all", capsys.readouterr().out) == ["a", "nyfed"]
+
+
+def test_a_pass_that_is_over_before_the_hour_leaves_the_source_to_turn_2(tmp_path, monkeypatch, capsys, units_file):
+    sim = _sim(tmp_path, monkeypatch, "2026-12-28 06:00", {"nyfed": dict(BLIND, cadence="daily"), "d": dict(BLIND, cadence="daily")})
+    _go(sim, monkeypatch, 480, desktop_pass="small", pass_day="2026-12-28")
+    out = capsys.readouterr().out
+    rec = json.loads(units_file.read_text())["days"]["2026-12-28"]["small"]
+    assert re.findall(r">>> (\w+)/_all", out) == ["d"] and "LEFT FOR TURN 2 nyfed/_all" in out
+    assert "nyfed" in rec["due"] and "nyfed" not in rec["attempted"] and rec["complete"], "the launcher then says: later today"
+    sim.clock.t = at("2026-12-28 18:00").timestamp()
+    _go(sim, monkeypatch, 300, desktop_pass="second", pass_day="2026-12-28")
+    assert re.findall(r">>> (\w+)/_all", capsys.readouterr().out) == ["nyfed"]
+    units = json.loads(units_file.read_text())
+    assert "nyfed" not in P.starved({**units, "since": "2026-12-20"}, at("2026-12-28 23:45"), dict(S, starved_days=1))
 
 
 def test_a_lease_of_a_dead_updater_goes_and_another_owner_s_stays(tmp_path, monkeypatch, capsys, units_file):

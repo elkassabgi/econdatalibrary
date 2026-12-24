@@ -51,3 +51,8 @@ class DefinitiveError(UpdaterError):
     it to monitoring, and do NOT blind-retry. Distinct from `ok` so partial
     coverage is visible and re-attemptable, never silently frozen.
     """
+
+
+class StoreFileUnreadable(DefinitiveError):
+    """A file of our own store is there and cannot be read (a loss of power, a bad disk). It is not an empty file: a guard
+    that compares with the stored rows must refuse, and a person puts the file back."""

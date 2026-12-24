@@ -109,7 +109,9 @@ def test_a_skip_unit_is_never_admitted_in_a_scheduled_pass(tmp_path, monkeypatch
     assert "eia" in admitted, admitted                                  # control: an unflagged unit is attempted
     for s in SKIP:
         assert f"GIANT SKIP (ATTENTION) {s}/_all" in out, out[-3000:]
-        assert re.search(rf"GIANT SKIP \(ATTENTION\) {s}/_all .*No current route can finish it.*Exit: Owner", out)
+        # any declared exit text; a missing one prints NOT DECLARED
+        assert re.search(rf"GIANT SKIP \(ATTENTION\) {s}/_all .*No current route can finish it"
+                         r".*Exit: (?!NOT DECLARED)\S", out), s
     assert re.search(r"GIANT SKIP \(ATTENTION\), not attempted in this scheduled pass: "
                      r"unctad_biotrademerch, unctad_tradefoodcatbyproc, unctad_tradefoodprocbycat, usda ", out), \
         out[-3000:]
@@ -118,7 +120,8 @@ def test_a_skip_unit_is_never_admitted_in_a_scheduled_pass(tmp_path, monkeypatch
 
 def test_biotrademerch_is_skipped_in_a_scheduled_pass_and_run_on_request(tmp_path, monkeypatch, capsys):
     """2026-11-30: the nightly pass (--scheduled) must not admit unctad_biotrademerch; -Only (no --scheduled)
-    still does. Its exit text names both halves of the condition: a new release AND a route that can finish."""
+    still does. Its exit text names the steps in order: the release is recorded, a run without a new release
+    ends as no_change, one good merge of a new release; then a reviewed commit removes the skip."""
     sid = "unctad_biotrademerch"
     admitted, out = _run(tmp_path, monkeypatch, capsys, [sid, "eia"], scheduled=True)
     assert sid not in admitted and "eia" in admitted, admitted
@@ -127,7 +130,8 @@ def test_biotrademerch_is_skipped_in_a_scheduled_pass_and_run_on_request(tmp_pat
     ex = m.group(1)
     # the release is keyed on the FULL token: a re-issue may keep the bare version (_unctad.py, AR-411)
     assert "10003|2026-07-15T11:40:26" in ex and "PUBLISHER MOVED" in ex, ex
-    assert "manual campaign" in ex and "windowed and streaming fetcher" in ex, ex
+    assert "one good supervised merge in parts" in ex and "Then a reviewed commit removes the skip." in ex, ex
+    assert "Step 2 alone does not remove it." in ex, ex                  # a run without a new release merges nothing
     admitted, out = _run(tmp_path, monkeypatch, capsys, [sid], scheduled=False)
     assert admitted == [sid], admitted
     assert "GIANT SKIP" not in out

@@ -24,13 +24,18 @@ import os
 import sys
 import time
 
+from . import ask_again
+from . import blob as _store_files
 from . import config
 from . import merge
 from . import pass_plan
 from . import registry
+from . import release_calendar
+from . import unrecorded
 from .state import CSV_DRAIN_ALL, StateStore, now_utc
 from .strategies import get as get_strategy
 from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
+from .strategies.fetchers import get as get_fetcher
 from .strategies.fetchers import implemented as fetcher_implemented
 from .strategies.fetchers._common import CURSOR_CAP, begin_cursor_report, cursors_dropped, sane_since
 from .error_text import no_request_query
@@ -1075,8 +1080,60 @@ def _registry_entry(source_id):
     return None
 
 
-def _unit_due(strat, unit, us, store, entry=_UNSET, costs=None, now=None, announce=False) -> DueVerdict:
-    """Is `unit` due? `strat.is_due` - exactly as before - or, only when that says no, the data-clock re-check.
+def _keep_release_note(unit, store, entry, v, now) -> None:
+    """The verdict for the report and the mail, in its own try: a state file that is locked for a moment must not make a
+    due release "not due" (review B5)."""
+    if release_calendar.is_daily(entry):
+        return
+    try:
+        release_calendar.note(store.db, unit.source_id, v, now)
+    except Exception as e:  # noqa: BLE001
+        print(f"[orchestrator] !! {unit.key} - release calendar: the note for the mail was not kept ({type(e).__name__})",
+              flush=True)
+
+
+def _tell_release(unit, us, store, entry, now, dry) -> None:
+    """Before a pass: tell the fetcher from when on the newest release counts as out, whatever made the unit due."""
+    try:
+        v = release_calendar.verdict(entry, us or {}, now, store.db)
+        if v is None or release_calendar.is_daily(entry):
+            return
+        if v["released"]:
+            unit.config["release_ready_utc"] = (v["released"] + release_calendar.GRACE).isoformat()
+        if not dry:
+            _keep_release_note(unit, store, entry, v, now)
+    except Exception as e:  # noqa: BLE001 - never the end of the run
+        print(f"[orchestrator] !! {unit.key} - release calendar: error {type(e).__name__} before the pass", flush=True)
+
+
+def _release_due(unit, us, store, entry, now, announce, dry) -> bool:
+    """Is a release of the publisher's own calendar out that this unit has not read (updater/release_calendar.py)? Asked only
+    when the unit's own rule says no. announce: say it, and (not in a dry run) keep it for the mail. An error is said and
+    means "no": this too must never end the run."""
+    try:
+        v = release_calendar.verdict(entry, us, now, store.db)
+        if v is None:
+            return False
+        if announce:
+            if v["problem"]:
+                print(f"[orchestrator] !! {unit.key} - the release calendar cannot be used: {v['problem']}; the regular "
+                      f"schedule decides", flush=True)
+            elif v["due"]:
+                print(f"[orchestrator] RELEASE {unit.key} - \"{v['release']}\" of {_utc_label(v['released'])}: due by the "
+                      f"publisher's calendar", flush=True)
+            if not dry:
+                _keep_release_note(unit, store, entry, v, now)
+        return v["due"]
+    except Exception as e:  # noqa: BLE001 - a second reason for "due"; without it the regular schedule decides
+        if announce:
+            print(f"[orchestrator] !! {unit.key} - release calendar: error {type(e).__name__}; the regular schedule "
+                  f"decides", flush=True)
+        return False
+
+
+def _unit_due(strat, unit, us, store, entry=_UNSET, costs=None, now=None, announce=False, dry=False) -> DueVerdict:
+    """Is `unit` due? `strat.is_due` - exactly as before - or, only when that says no, a release of the publisher's
+    calendar that is not read yet (_release_due; only for an entry with release_calendar), or the data-clock re-check.
 
     `now` is read ONCE (orchestrate.now_utc, the function the replay harness pins) and the same instant goes to
     both halves. run_once passes entry=, costs= and now= (its by-id registry map, its pass-start cost estimate);
@@ -1091,12 +1148,16 @@ def _unit_due(strat, unit, us, store, entry=_UNSET, costs=None, now=None, announ
     if strat.is_due(unit, us, now=now):
         return DueVerdict(True)
     try:
-        if not (us or {}).get("last_success_utc") or unit.cadence != RECHECK_CADENCE:
+        if not (us or {}).get("last_success_utc"):
+            return DueVerdict(False)
+        if unit.cadence != RECHECK_CADENCE and "release_calendar" not in ((entry if entry is not _UNSET else None) or {}):
             return DueVerdict(False)
         if entry is _UNSET:
             entry = _registry_entry(unit.source_id)
         if entry is None:
             return DueVerdict(False)
+        if _release_due(unit, us, store, entry, now, announce, dry):
+            return DueVerdict(True)
         if costs is None:
             costs = store.run_cost_estimate()
         due, held, fire, regular = recheck_verdict(
@@ -1114,6 +1175,132 @@ def _unit_due(strat, unit, us, store, entry=_UNSET, costs=None, now=None, announ
     elif announce and held:
         print(f"[orchestrator] RE-CHECK HELD {unit.key} - {held}", flush=True)
     return DueVerdict(due, by_rule=due, held=held, fire=fire, regular=regular)
+
+
+# At most this many units may be started by the release check in one pass. On the first passes after a unit is
+# admitted its stored vintage is the placeholder, so every admitted unit reads as moved; without a cap 19 FAO files
+# (fao_qcl's merge alone took 906 s) would take the daily pass from the sources that are due.
+RELEASE_CHECK_MAX_PER_PASS = 3
+
+
+def _release_check(strat, unit, us, store, now, started: int, dry: bool) -> bool:
+    """Is this NOT DUE annual unit due after all, because its publisher released? (strategies/base.py RELEASE_CHECK)
+
+    It never ends the run: every error is caught, printed, and the regular schedule decides. "same" stamps
+    last_attempt_utc and nothing else: that is the time we last looked. It is no success (last_success_utc stays, so
+    the regular annual pass still downloads) and no runs row (no work was done). "unknown" stamps nothing: we did not
+    see the publisher's release, so a later pass looks again. A unit without a proved copy is not looked at at all."""
+    if unit.source_id in ask_again.NEEDS_COPY:
+        return False
+    try:
+        with _unit_deadline(unit.key + " (release check)", _unit_window_min()):
+            verdict, text = strat.release_check(unit, us, now)
+        if verdict == "off":
+            return False
+        if verdict == "same" and not dry:
+            store.upsert_unit(unit.source_id, unit.unit_id, last_attempt_utc=now_utc())
+        _note_question(unit, store, now, text if verdict == "unknown" else None, dry)
+    except Exception as e:  # noqa: BLE001 - it adds passes; it must never take the run down (UnitTimeout included)
+        _note_question(unit, store, now, f"error {type(e).__name__}", dry)
+        print(f"[orchestrator] RELEASE CHECK {unit.key} - error {type(e).__name__}; the regular schedule decides",
+              flush=True)
+        return False
+    if verdict == "moved" and started >= RELEASE_CHECK_MAX_PER_PASS:
+        print(f"[orchestrator] RELEASE CHECK {unit.key} - {ascii(text)}; held: {started} such fetches in this pass "
+              f"already", flush=True)
+        return False
+    print(f"[orchestrator] RELEASE CHECK {unit.key} - {verdict}: {ascii(text)}", flush=True)
+    return verdict == "moved"
+
+
+def _quiet_today(unit, store, asks, book, day, settings, reg_by_id, costs, now) -> bool:
+    """May the big pass open this unit although it is not due? Only when the ask-again rule chose it, or its fetcher has the
+    cheap question; never when it is due (then a pass has it by the schedule), and never when a pass of today opened it.
+
+    The state has the time of the last try for each unit. A run that was killed can be missing there, so a source with ONE unit
+    is also looked up in the book; with more units the book, which knows sources only, would hold back the others."""
+    try:
+        us = store.get_unit(unit.source_id, unit.unit_id)
+        entry = reg_by_id.get(unit.source_id)
+        if pass_plan.tried_today(us, day, settings) or (
+                book.opened_today(unit.source_id) and (not entry or len(registry.to_units(entry)) == 1)):
+            return False
+        return unit.key in asks or (_has_question(unit) and not _unit_due(
+            get_strategy(unit.strategy), unit, us, store, entry=entry, costs=costs, now=now))
+    except Exception as e:  # noqa: BLE001 - one unit's error (a fetcher that cannot be imported) is not the pass's
+        print(f"[orchestrator] QUIET UNITS {unit.key} - error {type(e).__name__}; the regular schedule decides", flush=True)
+        return False
+
+
+def _paused(entry) -> bool:
+    """Is the source taken off every run (registry `paused`)? Not the same as `live`: the workstation's units run without it."""
+    from .health import paused_reason                        # lazy: no import cycle (health imports no orchestrate)
+    return paused_reason(entry or {}) is not None
+
+
+def _note_question(unit, store, now, problem, dry) -> None:
+    """A publisher that never answers the cheap question is named in the mail (ask_again.note_question)."""
+    if dry:
+        return
+    try:
+        ask_again.note_question(store.db, unit.source_id, unit.unit_id, problem, now)
+    except Exception as e:  # noqa: BLE001 - a note for the mail must never take the run down
+        print(f"[orchestrator] RELEASE CHECK {unit.key} - its note was not kept ({type(e).__name__})", flush=True)
+
+
+def _ask_again_plan(units, store, reg_by_id, costs, now, force, dry, current=None, before=()) -> dict:
+    """{unit key: why it is quiet} of the NOT DUE units that this pass asks again (updater/ask_again.py).
+
+    Computed ONCE, before the loop: the choice needs all candidates, to take the longest wait first. `units`: the units
+    this pass may run; `current`: every unit that is not paused, also those of another pass (default: `units`); `before`: the
+    sources that an earlier process of the same pass asked, which count in the limits. A unit that
+    _unit_due calls due is none of ours. It never ends the run and never holds a unit:
+    on an error the plan is empty, the log says so, and the regular schedule decides."""
+    if force:
+        return {}
+    try:
+        seen, looks, asked = [], [], set()
+        for unit in units:
+            us = store.get_unit(unit.source_id, unit.unit_id)
+            if unit.cadence not in ask_again.WAIT_DAYS or not (us or {}).get("last_success_utc"):
+                continue
+            seen.append((unit.source_id, unit.unit_id))
+            entry = reg_by_id.get(unit.source_id)
+            try:
+                if _unit_due(get_strategy(unit.strategy), unit, us, store, entry=entry, costs=costs, now=now):
+                    continue
+                cost, question = costs.get(unit.source_id), _has_question(unit)
+                if question:
+                    asked.add((unit.source_id, unit.unit_id))
+                a = ask_again.look(unit, us, entry, len(registry.to_units(entry)) if entry else 1, cost,
+                                   recent_run_statuses(store.db, unit.source_id, unit.unit_id, ask_again.HISTORY_RUNS),
+                                   _health_newest_observed(store, unit.source_id, entry or {}, now),
+                                   question, now)
+            except Exception as e:  # noqa: BLE001 - one unit's error is not the others' (a fetcher that cannot be imported)
+                print(f"[orchestrator] ASK AGAIN {unit.key} - error {type(e).__name__}; the regular schedule decides",
+                      flush=True)
+                continue
+            if a is not None:
+                looks.append((unit, us.get("last_attempt_utc") or us["last_success_utc"], cost or 0.0, a))
+        chosen = ask_again.choose([(u.key, last, cost, a) for u, last, cost, a in looks],
+                                  [costs.get(s) or 0.0 for s in before])
+        if not dry:
+            ask_again.keep(store.db, seen, [((u.source_id, u.unit_id), a) for u, _l, _c, a in looks], now,
+                           {(u.source_id, u.unit_id) for u in (units if current is None else current)}, asked)
+        n = {v: sum(a["verdict"] == v for _u, _l, _c, a in looks) for v in ("ask", "wait", "held")}
+        print(f"[orchestrator] QUIET UNITS: {n['ask']} to ask again, {len(chosen)} of them in this pass; {n['wait']} asked "
+              f"a short time ago; {n['held']} held (the reasons are in the health report)", flush=True)
+        return {u.key: a["reason"] for u, _l, _c, a in looks if u.key in chosen}
+    except Exception as e:  # noqa: BLE001 - it adds passes; it must never take the run down
+        print(f"[orchestrator] QUIET UNITS: error {type(e).__name__}; the regular schedule decides", flush=True)
+        return {}
+
+
+def _has_question(unit) -> bool:
+    """Is its fetcher asked the cheap question of the release check? Not while the unit waits for a copy (ask_again.NEEDS_COPY)."""
+    from .strategies.base import RELEASE_CHECK_DAYS, checks_releases
+    return (unit.source_id not in ask_again.NEEDS_COPY and unit.cadence in RELEASE_CHECK_DAYS
+            and checks_releases(get_fetcher(unit.source_id)))
 
 
 def _health_newest_observed(store, source_id, entry, now):
@@ -1478,7 +1665,7 @@ _UNMAPPED_KEYS_MARK = " keys="
 _UNHOMED_SOURCES: set = set()
 # Shared with send_digest.kind_of (R142's marker rule): a note segment that starts with it is a real failure.
 # It lives in the stdlib-only updater/notes.py so the digest can read it without importing this module.
-from .notes import UNHOMED_NOTE  # noqa: E402
+from .notes import STORE_UNREADABLE_NOTE, UNHOMED_NOTE  # noqa: E402
 
 
 def _record_build_receipt(store, unit, res, status: str, *, dry: bool, unhomed: bool) -> bool:
@@ -4523,6 +4710,90 @@ def _catalog_ids_for(source_id: str, changed_keys):
         con.close()
 
 
+def _dead_pass(unit) -> bool:
+    """Is there a note of a pass of this unit that died (unrecorded.py)? Then it gets a turn although the publisher has
+    nothing new. A note that cannot be read waits for the unit's next turn, which reads it again and must succeed."""
+    try:
+        return unrecorded.read(unit.source_id, unit.unit_id) is not None
+    except Exception as e:                               # noqa: BLE001
+        print(f"[orchestrator] {unit.key}: the note of an earlier pass cannot be read ({type(e).__name__})", flush=True)
+        return False
+
+
+def _book_dead_pass(unit, store, dead: dict) -> set:
+    """The pass before stored new values and ended before their CSVs were made and the unit was recorded. Book what it owes:
+    its series in csv_retry_queue, or a full re-derive when they cannot all be named. Returns the ids that it queued,
+    or none when a file of them is not here: a CSV made from an older copy would take its id off the queue."""
+    src, why, ids = unit.source_id, "the pass before stored new values and ended before their CSVs", set()
+    if _catalog_series_count(src) == 0:                  # e.g. sec_edgar_13f: a source without a series has no CSV
+        print(f"[orchestrator] {unit.key}: {why}, but the catalogue holds no series of it - nothing is owed", flush=True)
+        return set()
+    if dead["all_named"]:
+        try:
+            got, unmapped = _map_changed(src, sorted({k for _f, k in dead["keys"]}), True)
+            ids, unmapped = set(got), set(unmapped)
+            if unmapped:                                 # some catalogues name the file, alone or before the store key
+                stems = {(os.path.basename(f)[:-len(".parquet")], k) for f, k in dead["keys"] if k in unmapped}
+                ids |= set(_map_changed(src, sorted({s for s, _k in stems} | {f"{s}:{k}" for s, k in stems}), True)[0])
+        except Exception as e:                           # noqa: BLE001 - unknown counts as owed
+            print(f"[orchestrator] {unit.key}: the catalogue could not be asked ({type(e).__name__})", flush=True)
+            ids = set()
+    if ids and len(ids) <= CURSOR_CAP:
+        store.enqueue_csv_retry(src, sorted(ids), why)
+        what = f"{len(ids):,} CSV(s) queued"
+    else:
+        files = [os.path.basename(f) for f in dead["files"]]
+        store.note_full_rederive_owed(src, note=f"{why}: {', '.join(files[:10])}"
+                                                + (f" and {len(files) - 10} more" if len(files) > 10 else ""))
+        what, ids = "a full re-derive is owed", set()
+    print(f"[orchestrator] {unit.key}: {why} ({len(dead['files']):,} file(s)) - {what}", flush=True)
+    if _store_files._r2_routed() is not None:
+        for f in dead["files"]:                          # the CSV step reads this machine's copy, and a new runner has none
+            if not _fetch_store_file(f):
+                ids = set()
+    return ids
+
+
+def _pay_dead_pass(unit, blob, store, ids: set) -> None:
+    """On a cloud runner, after a turn that stored nothing: make the CSVs that _book_dead_pass queued. The drain after the
+    loop does not run there, because a runner has only the files of its own pass; these files were fetched for this. Other
+    queued ids are not touched. What is not made stays queued, for the unit's next changed pass or the workstation's pass."""
+    if not ids or _served_by_lane(unit.source_id):
+        return
+    try:                                                 # skip: these ids can stand behind more others than one drain takes
+        _drain_csv_retry_queue(unit, blob, store,
+                               skip={r["series_id"] for r in store.csv_retries(unit.source_id)} - set(ids))
+    except Exception as e:                               # noqa: BLE001 - the unit's own turn ended well
+        print(f"[orchestrator] {unit.key}: the CSVs of the pass that ended early stay queued ({type(e).__name__}: "
+              f"{no_request_query(ascii(e))[:120]})", flush=True)
+        _note_drain_crash(store, unit.source_id, e)
+
+
+def _fetch_store_file(name: str) -> bool:
+    """Bring the store's file to its place on this machine, if another or no copy is there. Is the stored file here now?"""
+    from .strategies.fetchers._csv_pending import not_the_stored_file                  # noqa: PLC0415
+    path = os.path.join(os.path.dirname(os.path.abspath(config.DATA_ROOT)), *name.split("/"))
+    try:
+        if not not_the_stored_file(path):
+            return True
+        got = _store_files.local_copy(path)
+        if got and got[1]:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.replace(got[0], path)
+        return bool(got)
+    except Exception as e:                               # noqa: BLE001
+        print(f"[orchestrator] {name} could not be fetched ({type(e).__name__}) - its CSVs stay queued", flush=True)
+        return False
+
+
+def _with_unreadable(err) -> str:
+    """The error text of a unit, with the store files that this pass could not read named first."""
+    bad, text = _store_files.unreadable_text(), str(err)
+    if not bad or text.startswith(STORE_UNREADABLE_NOTE):
+        return text
+    return f"{bad}; {text}" if text else bad
+
+
 def _settle_changed_set(unit, res) -> set:
     """Compare what the fetcher REPORTED (series_cursors) with what the merges CHANGED (merge.change_report), before
     the status is judged. Returns the series keys that this function added to series_cursors: they are for the CSV
@@ -4617,6 +4888,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     _DRAIN_COUNTED.clear()
     _DRAIN_UNRECORDED.clear()
     coverage_dates.bind(store)               # derive books the dates of what it PUTs in this state
+    unrecorded.pass_begins()
     # Validate the registry up front — fail loudly rather than silently run a
     # malformed/incomplete registry (the documented coverage gate). The expected
     # count is the MEASURED number from updater/REGISTRY_RECONCILIATION.md (§5.6).
@@ -4732,25 +5004,34 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
 
     results = []
     _book = _opens_until = None
+    _waits = {}
+    _guests = set()                          # sources of the small pass that the big pass may ask; never due in it
+    if desktop_pass == "big" and sources and not force:
+        _guests = pass_plan.quiet_guests(units, _reg_by_id, ask_again.WAIT_DAYS) - set(sources)
+        sources = [*sources, *sorted(_guests)]
     if desktop_pass:
         _pset = pass_plan.load_settings()
         _pstart = _parse_now(_pass_start_iso)
         _pday = pass_day or pass_plan.day_of(_pstart, _pset)
         _opens_until = pass_plan.opens_until(desktop_pass, _pstart, _pday, _pset)
+        _waits = {s: t for s, t in pass_plan.waits(desktop_pass, _pday, _pset).items() if not sources or s in sources}
         _release_orphan_leases(store)
         _punits = pass_plan.read_units()
         units = pass_plan.order_for_pass(units, pass_plan.missed_last_time(_punits, desktop_pass, _pday))
+        units = sorted(units, key=lambda u: u.source_id in _guests)          # after all that is due
         _here_ids = pass_plan.measured_here(_punits)
         _worst = store.worst_finished_run()
         _book = pass_plan.PassBook(desktop_pass, _pday, pass_plan.daily_ids(_reg_by_id.values()))
 
         def _pass_due(unit, announce=False):
+            if unit.source_id in _guests:
+                return DueVerdict(False)
             _us = store.get_unit(unit.source_id, unit.unit_id)
             _reg_due = []                    # the verdict of the regular rule, kept for the NOT DUE line
 
             def _regular():
                 _reg_due.append(_unit_due(get_strategy(unit.strategy), unit, _us, store, entry=_reg_by_id.get(unit.source_id),
-                                          costs=_costs, now=_parse_now(now_utc()), announce=announce))
+                                          costs=_costs, now=_parse_now(now_utc()), announce=announce, dry=dry))
                 return _reg_due[0]
             due = pass_plan.due_by_day(unit.source_id, str(unit.cadence or "").strip().lower() == "daily", _us, desktop_pass,
                                        _pday, _pset, _regular)
@@ -4801,6 +5082,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     giant_lane_skipped = []
     wrong_location = []
     not_due = []
+    _release_started = 0        # units started by the release check in this pass (RELEASE_CHECK_MAX_PER_PASS)
     # THE LEFTOVER DRAIN'S CANDIDATES (_drain_leftover_retries): units that were NOT DUE, BUDGET SKIPPED (G1), an
     # earned no_change, or a declared unit's window stop before any durable progress (the non-turn: it ran its
     # update but wrote nothing, and its adapter worked, so it needs no _skipped_for_drain check).
@@ -4816,8 +5098,26 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     _skipped_for_drain: list = []
     _drain_route: set = set()
 
+    # QUIET UNITS: which NOT DUE units this pass asks again. The filters are the loop's own; none of them prints or keeps.
+    # After T0 only the big pass asks them (it also asks for the sources of the small pass): the small pass has an end at 14:00.
+    # Its limits are those of the pass, also when it goes on in a second process after turn 2: the book has what the first one asked.
+    _ago = dict(_book.rec.get("extra", {})) if _book else {}
+    _ask_again = {} if desktop_pass in ("small", "second") else _ask_again_plan(
+        [u for u in units if (not sources or u.source_id in sources) and (not strategies or u.strategy in strategies)
+         and (not cadences or u.cadence in cadences) and (sources or not live_only or _is_live(u))
+         and (sources or not _wrong_location(u)) and not _protected(u) and not _giant_lane_skip(u, sources, scheduled)],
+        store, _reg_by_id, _costs, _parse_now(now_utc()), force, dry,
+        current=[u for u in units if not _paused(_reg_by_id.get(u.source_id))],
+        before=[s for s, why in _ago.items() if why == "asked again"])
+    _may_ask = None                          # the units that a pass after T0 may open without being due; None: no such pass
+    if desktop_pass:
+        _may_ask = set() if desktop_pass != "big" or force else {
+            u.key for u in units if u.source_id in sources and _quiet_today(
+                u, store, _ask_again, _book, _pday, _pset, _reg_by_id, _costs, _parse_now(now_utc()))} if sources else set()
+        _release_started = list(_ago.values()).count("release")
+
     _held = False
-    for unit in units:
+    for unit in pass_plan.in_turn(units, _waits, lambda: _parse_now(now_utc())):
         if _book:
             _closed(results)
         if sources and unit.source_id not in sources:
@@ -4877,16 +5177,19 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                       f"longer clamped to a CI writer. The flag may stand only until the latest day of its exception "
                       f"(configs/desktop_passes.json; the daily mail shows the day).", flush=True)
             continue
+        if unit.source_id in _guests and unit.key not in _may_ask:
+            continue                                     # the small pass has it; counted in the line QUIET UNITS
         if _opens_until is not None and _parse_now(now_utc()) >= _opens_until:
             # said once: the launcher starts turn 2 next, and the big pass again after it, when a due unit is left
-            if not _held and (force or _pass_due(unit)):
+            if not _held and (force or unit.key in _may_ask or _pass_due(unit)):
                 print(f"[orchestrator] HELD FOR TURN 2: no new unit from {_opens_until:%H:%M}Z; the big pass goes on after the "
                       f"second turn of the daily sources", flush=True)
                 _held = True
             continue
         # THIS PASS'S ROUTE for the leftover drain's rotation ring (review AR-285 F2): only sources this pass
         # could drain. A source routed elsewhere, PROTECTED or GIANT SKIP never gets here.
-        _drain_route.add(unit.source_id)
+        if unit.source_id not in _guests:                # the leftover drain of a guest belongs to the small pass
+            _drain_route.add(unit.source_id)
         # AFTER the filters, deliberately: checked first it would count units that were
         # never in scope — a two-source dispatch reported "100 source(s) NOT ATTEMPTED".
         # A skip count is only meaningful over units that would otherwise have RUN.
@@ -4936,8 +5239,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # its own bound (_leftover_drain_min: the remainder minus the margin, capped), runs after the loop,
             # and writes no unit_state, source_state or runs row - so the unit stays owed its next turn.
             # Its adapter is checked AFTER the loop, before the drain (review AR-413 P3): see _skipped_for_drain.
-            _drain_ok.setdefault(unit.source_id, []).append(unit)
-            _skipped_for_drain.append(unit)
+            if unit.source_id not in _guests:
+                _drain_ok.setdefault(unit.source_id, []).append(unit)
+                _skipped_for_drain.append(unit)
             continue
         if _ws_min is not None and run_deadline is not None:
             # Printed at the gate, BEFORE the adapter and due checks: it says the budget let the unit
@@ -4989,8 +5293,16 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             _due = _pass_due(unit, announce=True)
         else:
             _due = _unit_due(strat, unit, us, store, entry=_reg_by_id.get(unit.source_id),
-                             costs=_costs, now=_parse_now(now_utc()), announce=True)
-        if not force and not _due:
+                             costs=_costs, now=_parse_now(now_utc()), announce=True, dry=dry)
+        _extra = None                                    # why a unit that is not due is opened all the same
+        _asks = not force and not _due and (_may_ask is None or unit.key in _may_ask)
+        if _asks and _release_check(strat, unit, us, store, _parse_now(now_utc()), _release_started, dry):
+            _release_started += 1
+            _extra = "release"
+        elif _asks and unit.key in _ask_again:
+            _extra = "asked again"
+            print(f"[orchestrator] ASK AGAIN {unit.key} - not due by its cadence, but {_ask_again[unit.key]}", flush=True)
+        elif not force and not _due:
             # ANNOUNCED, like every other deliberate skip in this loop. This was the last
             # silent `continue` here, and the codebase's own rule (R101) is that a skip
             # leaving no trace is indistinguishable from a bug. It also became load-bearing
@@ -5000,7 +5312,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # guard would have failed the job for doing exactly the right thing. The heavy
             # cron does not pass --force, so that would have fired on the next quiet night.
             not_due.append(unit.source_id)
-            _drain_ok.setdefault(unit.source_id, []).append(unit)
+            if unit.source_id not in _guests:
+                _drain_ok.setdefault(unit.source_id, []).append(unit)
             _clock = (f"data clock {_utc_label(_due.fire)}, regular check {_utc_label(_due.regular)}; "
                       if _due.fire is not None and _due.regular is not None else "")
             print(f"[orchestrator] NOT DUE {unit.key} — cadence={unit.cadence}, "
@@ -5016,13 +5329,14 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         # The orchestrator only ever printed on skips and at the end, so a long
         # single-source run was indistinguishable from a hung one.
         if _book:
-            _book.opened(unit.source_id)
+            _book.opened(unit.source_id, _extra)
             _is_here = (unit.config or {}).get("run_location") == "local" or unit.source_id in _here_ids
             # read by the launcher's watchdog (tools/desktop_pass_plan.ps1, Update-PassWatch)
             print(f"[orchestrator] STEP LIMIT {unit.key} "
                   f"{pass_plan.step_limit_min(_worst.get(unit.source_id), _is_here, _pset):.0f}", flush=True)
         print(f"[orchestrator] >>> {unit.key} (strategy={unit.strategy}, "
               f"cadence={unit.cadence})", flush=True)
+        _tell_release(unit, us, store, _reg_by_id.get(unit.source_id), _parse_now(now_utc()), dry)
         _drain_block.add((unit.source_id, unit.key))      # lifted below only by an earned no_change
         t_unit = time.time()
 
@@ -5074,7 +5388,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             except Exception:                                # noqa: BLE001 - a log line never ends the run
                 pass
             continue
-        if not force and vintage is None:
+        if not force and vintage is None and not _dead_pass(unit):
             # Upstream unchanged. An EARNED no_change — the probe produced a
             # vintage token equal to the stored one (§5.2) — is RECORDED, so
             # checked_at/last_success advance honestly; otherwise a quiet but
@@ -5140,6 +5454,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             continue
 
         merge.impossible_reset()   # per-unit, so the count below is THIS source's
+        _store_files.unreadable_reset()
         t0 = time.time()
         try:
             # sane_since GUARDS THE CURSOR AT THE HAND-OFF, not in each fetcher. The stored
@@ -5159,10 +5474,16 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             #
             # None means "no usable lower bound", which every fetcher already handles: it is
             # what a first run passes.
+            _dead = unrecorded.read(unit.source_id, unit.unit_id)
+            _dead_ids = set()
+            if _dead:
+                _dead_ids = _book_dead_pass(unit, store, _dead)
+                unrecorded.booked(_dead)                                 # only now: the debt is in the state
             _queued_before = _batch_rows(unit, store)
             with _unit_deadline(unit.key, _unit_window_min()), _csv_field_size_limit(FETCH_CSV_FIELD_LIMIT):
                 begin_cursor_report()
                 begin_change_report()
+                unrecorded.begin(unit.source_id, unit.unit_id)
                 res = strat.run(unit, since=sane_since((us or {}).get("last_obs_date")))
             _late = _settle_changed_set(unit, res)
             # NO_STAMP (strategies/base.py): the fetcher asks that THIS pass store no vintage at all (ons_uk's
@@ -5246,7 +5567,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             _begin_unit_turn_end(res)
             if not dry:
                 _settle_csv_batch(unit, res, store, _queued_before)
+            _csv_step = False
             if _should_derive_csvs(status, getattr(res, "changed_keys", None)) and not dry and not _served_by_lane(unit.source_id):
+                _csv_step = True
                 # HARD FENCE around the WHOLE csv phase (2026-08-18): abs's
                 # post-merge phase ran 115 silent minutes past every soft budget
                 # (run 32054925848) until the 285-min step kill destroyed the
@@ -5431,6 +5754,14 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                         f"{UNHOMED_NOTE}: a changed id or key is not booked (the state write failed, or the csv "
                         f"phase stopped at the time fence or before the mapping), "
                         f"so the build is not confirmed and a later pass rebuilds"), err_note) if x)
+            # A pass that met a store file it could not read is not ok, whatever its fetcher made of it: a count of 0,
+            # or an error that was caught for one table. No vintage and no build receipt, so a later pass comes back.
+            if _store_files.unreadable_text():
+                err_note = _with_unreadable(err_note or "")
+                print(f"[orchestrator] {unit.key}: {ascii(err_note[:300])}", flush=True)
+                ok, _lost = False, True
+                if status in ("ok", "no_change"):
+                    status = "partial"
             # last_obs_date must never regress (a run that wrote only some units can
             # report a lower max than what's already stored).
             old_last = (us or {}).get("last_obs_date")
@@ -5463,25 +5794,34 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                                     status="ok", last_success_utc=now_utc(), last_attempt_utc=now_utc())
             store.log_run(unit.source_id, unit.unit_id, status, obs=(res.obs or 0),
                           dur_s=round(time.time() - t0, 1), note=_with_probe_note(err_note, strat))
+            unrecorded.end(recorded=_csv_step and not (_unhomed or _lost))
+            if _dead and status == "no_change":          # it stored nothing, so what the dead pass owes can be made now
+                if _here() == "cloud":
+                    _pay_dead_pass(unit, blob, store, _dead_ids)
+                else:
+                    _drain_block.discard((unit.source_id, unit.key))
+                    _drain_ok.setdefault(unit.source_id, []).append(unit)
             results.append((unit.key, status))
         except UnitTimeout as e:
             # Its own branch so the log names the cap rather than reporting a generic
             # UNEXPECTED. Transient by design: nothing was corrupted, the source simply did
             # not finish, and it is re-queued.
             print(f"[orchestrator] TIMEOUT {unit.key} — {e}", flush=True)
-            _record(store, unit, "transient_fail", err=_clip_err(e), dur=time.time() - t0)
+            _record(store, unit, "transient_fail", err=_clip_err(_with_unreadable(e)), dur=time.time() - t0)
             results.append((unit.key, "timeout"))
         except TransientError as e:
-            _record(store, unit, "transient_fail", err=_clip_err(e), dur=time.time() - t0)
+            _record(store, unit, "transient_fail", err=_clip_err(_with_unreadable(e)), dur=time.time() - t0)
             results.append((unit.key, "transient_fail"))
         except DefinitiveError as e:
-            _record(store, unit, "partial", err=_clip_err(e), dur=time.time() - t0)
+            _record(store, unit, "partial", err=_clip_err(_with_unreadable(e)), dur=time.time() - t0)
             results.append((unit.key, "partial"))
         except Exception as e:  # noqa: BLE001 — unexpected: treat as transient, surface, retry
-            _record(store, unit, "transient_fail", err=_clip_err("UNEXPECTED:" + _repr_of(e)), dur=time.time() - t0)
+            _record(store, unit, "transient_fail", err=_clip_err(_with_unreadable("UNEXPECTED:" + _repr_of(e))),
+                    dur=time.time() - t0)
             results.append((unit.key, "error"))
         finally:
             _end_unit_turn_end()                 # the unit's own turn end ends with its turn, however it ended
+            unrecorded.end(recorded=False)       # after an error the note stays, for the unit's next turn
             store.release_lease(unit.key, owner=OWNER)
             revisions.record(store, unit, results)       # how many old values changed; for the mail, never raises
             # Per-unit cost, printed even on failure. Peak RSS is what turns "the
@@ -5539,12 +5879,14 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                   f"the queued ids stay queued", flush=True)
             _note_drain_crash(store, CSV_DRAIN_ALL, e)
         coverage_dates.flush(store, _catalogue_file, "csv retry drain")
+        print(f"[orchestrator] {unrecorded.summary()}", flush=True)
     if _book:
         _closed(results)
         _book.close(held=_held)
         _left = sorted(set(_book.rec["due"]) - set(_book.rec["attempted"]))
         print(f"[orchestrator] desktop pass {desktop_pass} of {_pday}: {len(_book.rec['due'])} due, "
-              f"{len(_book.rec['attempted'])} opened, {len(_left)} not reached: {', '.join(_left)}", flush=True)
+              f"{len(_book.rec['attempted'])} opened, {len(_left)} not reached: {', '.join(_left)}"
+              + "".join(f"; {s} was not due: {w}" for s, w in sorted(_book.rec.get("extra", {}).items())), flush=True)
     if not_due:
         # Restated in the summary so a reader who sees "0 unit(s) processed" can tell a
         # healthy cadence skip from a source that cannot run at all.

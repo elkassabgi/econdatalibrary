@@ -218,7 +218,7 @@ def test_manifest_keys_must_equal_the_keys_the_sweep_attempted(env):
 def _fake_fetch(monkeypatch, data):
     calls = []
 
-    def fetch_year(var, sec, year, cands, pmap, out_rows, seen):
+    def fetch_year(var, sec, year, cands, pmap, out_rows, seen, stop_two_periods=False):
         calls.append((var, sec, year))
         out_rows.extend(data.get((var, sec, year), []))
         return {cands[0]: len(data.get((var, sec, year), []))}
@@ -359,7 +359,7 @@ def _fake_area(monkeypatch, env, fetched):
     monkeypatch.setattr(G, "save_ckpt", lambda ck: None)
     monkeypatch.setattr(G, "log", lambda m: None)
 
-    def fetch_year(var, sec, year, cands, pmap, out_rows, seen):
+    def fetch_year(var, sec, year, cands, pmap, out_rows, seen, stop_two_periods=False):
         rows = fetched[0].get(year, [])
         out_rows.extend(rows)
         return {282: len(rows)}
@@ -400,7 +400,7 @@ def test_a_sweep_that_cannot_begin_skips_only_its_area(env, monkeypatch):
 
 
 def test_startup_sweeps_refresh_tmp_files():
-    src = inspect.getsource(G.main)
+    src = inspect.getsource(G._run)
     assert 'os.path.join(PARTS, "_refresh", "area_*", "*.tmp")' in src
 
 

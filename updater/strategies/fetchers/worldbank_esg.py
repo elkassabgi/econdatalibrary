@@ -34,7 +34,7 @@ import pyarrow.compute as pc
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after, sane_since,
+from ._common import (Deadline, RotationCycle, Tally, finalize, load_rotation, rotate_after, sane_since,
                       save_rotation)
 from jobs import ingest_worldbank_esg as ig   # reuse code map + json client + year parsing
 
@@ -236,11 +236,15 @@ def update(unit, since) -> Result:
               f"(data kept, can never refresh): {sorted(retired)[:8]}"
               + (" ..." if len(retired) > 8 else ""), flush=True)
 
-    files = rotate_after(files, load_rotation(out_dir))
+    # A pass that its budget stopped booked no_change (2026-12-16: 19 of 80 left) and the rest waited a week. The
+    # passes now share one cycle: a stopped pass is partial, and the next one asks only what is left.
+    cycle = RotationCycle(out_dir, files, sweep_days=6.3)     # weekly, with the slack of cadence_due
+    rested = [f for f in files if cycle.done(f)]
+    files = [f for f in rotate_after(files, load_rotation(out_dir)) if not cycle.done(f)]
 
     cursors: dict[str, str] = {}
     maxd = None
-    total = 0
+    total = sum(blob.row_count(os.path.join(out_dir, f)) for f in rested)      # `total` describes the whole source
 
     # Wall-clock budget. The reused ingester's get_json retries 6x at a 120 s timeout plus
     # ~61 s of backoff — ~13 min per URL — and this walks ~71 indicators, so a flaky WB day
@@ -278,6 +282,7 @@ def update(unit, since) -> Result:
         # why twelve of fourteen rotating sources have never persisted one (R273). One small
         # write per indicator, against ~71 of them, buys immunity from that.
         save_rotation(out_dir, fn)
+        cycle.step(fn, tally)
         ind_id = fn[:-len(".parquet")]
         path = os.path.join(out_dir, fn)
         date_param = _window(path, since)
@@ -342,6 +347,10 @@ def update(unit, since) -> Result:
             maxd = md
         time.sleep(RATE)
 
+    cycle.step(None, tally)
+    if capped:
+        cycle.defer_unvisited(tally, label=lambda f: f[:-len(".parquet")], skip_failed=True)
+    cycle.settle(tally)                      # each file is merged by now, so a visited indicator is a stored one
     res = finalize(tally, total, maxd or (since or None), source=SOURCE,
                    series_cursors=cursors, empty_window_floor=len(files) + 1)
     if capped:

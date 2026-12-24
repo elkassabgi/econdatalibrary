@@ -824,38 +824,15 @@ def _without_statcan_block(path):
     return lines[:i] + lines[j + 1:], lines[i:j + 1]
 
 
-# The blocks that run only after T0, each by its heading: they are in the post-T0 copy and never in the other one.
-POST_T0_BLOCKS = ("# --- THE NIGHTLY BACKUP, AFTER T0 ", "# --- THE NIGHTLY CATALOGUE SWAP, AFTER T0 ")
-
-
-def _without_post_t0_blocks(lines):
-    """(the lines without those blocks, the blocks). A block starts at the blank line before its heading and ends before
-    the blank line of the next heading, or with the file."""
-    blocks = []
-    for heading in POST_T0_BLOCKS:
-        at = [n for n, l in enumerate(lines) if l.startswith(heading)]
-        assert len(at) == 1 and lines[at[0] - 1] == "", heading
-        end = next((n - 1 for n in range(at[0] + 1, len(lines)) if lines[n].startswith("# --- ")), len(lines))
-        blocks.append(lines[at[0] - 1:end])
-        lines = lines[:at[0] - 1] + lines[end:]
-    return lines, blocks
-
-
 def _jobs(path):
     import t0_ready as T
     code = T._guard_code(open(path, encoding="utf-8-sig").read())
     return re.findall(r"@\{ n = '([^']+)';\s*match = '([^']+)';\s*args = @\(([^)]*)\)", code)
 
 
-def test_T18_the_post_t0_copy_differs_from_the_pre_t0_copy_in_the_statcan_entry_and_the_named_blocks_only():
+def test_T18_the_post_t0_copy_differs_from_the_pre_t0_copy_in_the_statcan_entry_only():
     pre_rest, pre_block = _without_statcan_block(PRE_COPY)
     post_rest, post_block = _without_statcan_block(POST_COPY)
-    post_rest, only_after = _without_post_t0_blocks(post_rest)
-    assert not [l for l in pre_rest if l.startswith(POST_T0_BLOCKS)]
-    for block in only_after:
-        flag = [n for n, l in enumerate(block) if l.startswith("if ((Test-Path 'C:\\ProgramData\\econ\\CUTOVER') -and ")]
-        starts = [n for n, l in enumerate(block) if "Start-Process" in l and not l.lstrip().startswith("#")]
-        assert len(flag) == len(starts) == 1 and starts[0] == flag[0] + 1, "one start, behind the test of the flag"
     assert pre_rest == post_rest, "the post-T0 guard must carry every other change of the machine's copy"
     assert pre_block != post_block
     for p in (PRE_COPY, POST_COPY):
@@ -1907,11 +1884,14 @@ STATCAN_REGION_WRITERS = {
     "tools/statcan_new_cubes.py": ("lock", "takes the region lock; refuses after T0 (B15)"),
     "tools/statcan_lift_quarantine.py": ("refuses", "refuses after T0 (B15: no post-T0 quarantine lift)"),
     "tools/repull_file.py": ("refuses", "refuses statcan after T0 (C7)"),
+    "tools/selfhost/guarded_pull.py": ("refuses", "refuses statcan in build and in pull (OWN_WRITERS); refuses all after T0"),
     "tools/mirror_sync.py": ("refuses", "refuses after the flag (S5 only)"),
     "tools/audit_statcan_upstream.py": ("refuses", "a reader; its R2 path refuses after T0"),
     "tools/catalog_statcan_tables.py": ("refuses", "writes the catalogue, never the store; refuses its cloud steps after T0"),
     "tools/series_census.py": ("refuses", "writes _aqueduct/stats.json, never statcan's region"),
     "tools/refresh_served_facts.py": ("refuses", "writes site facts, never statcan's region"),
+    "tools/publish_ilostat_split_map.py": ("refuses", "sends the split map to R2, never writes the local store; "
+                                                      "refuses after T0"),
     "updater/orchestrate.py": ("refuses", "served_by: lane keeps its CSV phase and retry drain off statcan"),
     "catalog/gen_site.py": ("elsewhere", "writes catalog/site pages"),
     "tools/guard_heartbeat.py": ("elsewhere", "writes the beat key and its own status"),
@@ -1921,6 +1901,7 @@ STATCAN_REGION_WRITERS = {
     "core/catalog_path.py": ("elsewhere", "names the lane in a comment; removes only its own waiting marker (<lock>.want)"),
     "updater/run.py": ("elsewhere", "names the lane in a comment; its own writes are state.db, that file's backup and "
                                     "logs/catalogue_count.last.json; the store is written by orchestrate only (above)"),
+    "updater/unrecorded.py": ("elsewhere", "writes notes under _aqueduct/unrecorded only, and none for statcan (OWN_MARK)"),
     "updater/strategies/fetchers/statcan.py": ("elsewhere", "the reporter writes nothing to the store"),
     "updater/strategies/fetchers/_giant.py": ("elsewhere", "giant flows of their own sources"),
     "updater/strategies/fetchers/abs.py": ("elsewhere", "abs's store"),
