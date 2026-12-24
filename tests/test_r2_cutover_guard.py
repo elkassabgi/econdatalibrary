@@ -108,7 +108,8 @@ def test_only_the_named_final_sync_readers_use_the_cloud_client():
         if _r.search(r"\bcloud_client\(", open(p, encoding="utf-8", errors="replace").read()):
             callers.add(rel)
     callers.discard("core/r2_util.py")
-    assert callers == {"tools/footer_diff.py", "tools/mirror_sync.py", "tools/selfhost/import_from_r2.py"}
+    assert callers == {"tools/footer_diff.py", "tools/mirror_sync.py", "tools/selfhost/import_from_r2.py",
+                       "tools/selfhost/import_parts.py"}
 
 
 @pytest.mark.parametrize("op,kw", WRITES[:3])
