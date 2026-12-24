@@ -523,6 +523,9 @@ def _placeholder(v) -> bool:
             or t.split()[0].strip(":.") in ("todo", "tbd", "xxx", "fixme", "placeholder", "n/a", "none", "unknown"))
 
 
+ALL_VERSIONS = "all versions"                  # the publisher gives this file without a value: see load_acks
+
+
 def ack_id(a) -> str:
     """The same for an entry whose end date was moved."""
     return "|".join(str(a.get(k) or "") for k in ("source", "rule", "file", "etag", "written_on")) + "|" + ",".join(
@@ -549,6 +552,8 @@ def _ack_fault(a, now) -> "str | None":
         return "no rule"
     elif a["rule"] not in SOURCE_RULES and not (a.get("file") and a.get("etag")):
         return "a fault of a file needs file and etag"
+    elif a.get("etag") == ALL_VERSIONS and a["rule"] != "NO_VALUES":
+        return f"etag '{ALL_VERSIONS}' is only for a file without a value (NO_VALUES)"
     return None
 
 
@@ -556,6 +561,9 @@ def load_acks(path=ACKS, now=None) -> tuple:
     """(entries that hold today, faults in the file). Each entry: source, reason, evidence (a link or a file), by (who),
     accepted_on, until (at most 90 days later). It accepts ONE of:
       rule + file + etag                 one version of one file
+      NO_VALUES + file + "all versions"   the publisher itself gives this file without a value. It holds for each version
+                                         that has no value and no fewer rows, and ends for ever with the first value:
+                                         when that value is lost, the file is red
       rule (one of SOURCE_RULES)         a fault of the whole source
       rules + written_on + max_values    a planned repair: all files of the source written on that UTC day, as long as
                                          they lose no more than max_values values together"""
@@ -628,11 +636,14 @@ def judge_file(rec, src, fname, acks, void, stamp) -> dict:
     out = {"held": held, "slow": slow, "notes": [], "red": [], "accepted": [], "values": 0, "new_entries": []}
     written = (rec.get("modified") or "")[:10]
     live_acks = [a for a in acks if ack_id(a) in live]
+    never_a_value = not rec.get("had_value") and all(
+        not p or (real(p) == 0 and p["rows"] <= cur["rows"]) for p in (good, state))
     for sev, rule, text, n in items:
         item = {"file": fname, "rule": rule, "text": text, "etag": rec.get("etag")}
         if sev == NOTE:
             out["notes"].append(item)
-        elif (a := _acked(live_acks, src, rule, fname, rec.get("etag"), written)):
+        elif (a := _acked(live_acks, src, rule, fname, rec.get("etag"), written)
+              or (never_a_value and rule == "NO_VALUES" and _acked(live_acks, src, rule, fname, ALL_VERSIONS))):
             out["accepted"].append({**item, **_signed(a)})
             out["new_entries"].append(ack_id(a))
             # values: the sum of all writes under this entry, not only of the last one (the accepted state is the new basis)
@@ -781,6 +792,8 @@ def run(store, baseline, entries, withheld, *, now=None, acks=(), sources=None, 
         else:
             rec.pop("unread_since", None)
         if cur:
+            if real(cur):
+                rec["had_value"] = True                                   # for good: an "all versions" entry ends here
             clocks.setdefault(s, []).append((rec.get("last_new") or modified, fname))
             row["rows"] += cur["rows"]
             row["empty"] += cur.get("empty") or 0
@@ -864,9 +877,12 @@ def run(store, baseline, entries, withheld, *, now=None, acks=(), sources=None, 
                 found.append(("NOTHING_NEW", f"no new value for {quiet:.0f} days (limit {limit:.0f}); the files were "
                                              f"written again without a change {row['same_again']} time(s)"))
             age = health.data_clock_age(e, top, now) if top else None
-            if age is not None and age > limit and not row["not_read"] and row["limit_known"]:
+            # A daily clock is in the publisher's business days. The health gate reads it after the daily run; this check
+            # can be asked at each hour, also just before the run, when the right newest value is part of a day older.
+            most = limit + (1 if health.daily_data_clock(e) else 0)
+            if age is not None and age > most and not row["not_read"] and row["limit_known"]:
                 found.append(("NEWEST_VALUE_IS_OLD", f"no real value is newer than {top} "
-                                                     f"({age:.0f} days, limit {limit:.0f})"))
+                                                     f"({age:.1f} days, limit {most:.0f})"))
             for rule, text in found:
                 item = {"file": None, "rule": rule, "text": text}
                 if e.get("paused"):                                       # a decision, shown as PAUSED by the health report
@@ -1106,6 +1122,8 @@ def _baseline_io(local_dir):
             p = os.path.join(local_dir, os.path.basename(key))
             with open(p + ".tmp", "wb") as f:
                 f.write(data)
+                f.flush()
+                os.fsync(f.fileno())                                      # on the disk before it gets its name
             os.replace(p + ".tmp", p)
         return rd, wr
     from .blob import R2Blob                                              # noqa: PLC0415

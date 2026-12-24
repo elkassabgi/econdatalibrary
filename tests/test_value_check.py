@@ -441,6 +441,72 @@ def test_an_accepted_fault_holds_for_one_version_only(w, tmp_path):
     assert w.res["red"] == ["src"]
 
 
+@pytest.mark.parametrize("empty", [None, NAN])
+def test_a_file_that_the_publisher_gives_without_a_value(w, tmp_path, empty):
+    """Green for each new version without a value; red when a value came and is lost again, or when rows are lost."""
+    def none(n=119):
+        return [(k, d, empty) for k, d, _v in good_rows(months=n)]
+    a = {"source": "src", "rule": "NO_VALUES", "file": "z.parquet", "etag": vc.ALL_VERSIONS,
+         "reason": "the publisher marks all values as suppressed", "evidence": "https://stat.example/table/12",
+         "by": "A Person", "accepted_on": "2026-12-22", "until": "2027-03-01"}
+
+    def day(rows):
+        if rows:
+            w.write("src", "z", rows)
+        w.check(acks=[a])
+        got = w.res["sources"]["src"]
+        return w.rules(), [x["file"] for x in got["accepted"]]
+    w.write("src", "z", none(100))
+    w.check()
+    assert w.rules() == {"NO_VALUES"}                                                 # without the entry it is red
+    assert day(None) == (set(), ["z.parquet"])
+    assert day(none()) == (set(), ["z.parquet"]) and day(none()) == (set(), ["z.parquet"])        # new versions
+    one = none()
+    one[7] = (*one[7][:2], 5.0)
+    assert day(one)[0] == set()                                                       # the first value is no fault
+    assert day(none())[0] == {"NO_VALUES"} and day(none())[0] == {"NO_VALUES"}        # lost again: red, and stays red
+    assert day(good_rows())[0] == set()
+    assert day(none())[0] == {"NO_VALUES"}
+
+
+@pytest.mark.parametrize("now, red", [("2026-12-24T07:32", False), ("2026-12-24T13:18", False), ("2026-12-26T12:00", False),
+                                      ("2026-12-28T13:18", True)])
+def test_a_daily_source_just_before_its_run_is_not_old(tmp_path, now, red):
+    """ofr on 2026-12-24: the run of 12-23 13:19Z held 12-21, the newest day of the publisher at that time. The weekend and
+    Christmas do not count; without a new value on the next business day after them it is red."""
+    e = {s: {"source_id": s, "cadence": "daily", "live": True, "business_calendar": "us_federal_reserve"} for s in ENTRIES}
+    x = World(tmp_path / "store")
+    x.now = dt.datetime(2026, 12, 23, 13, 19, tzinfo=dt.timezone.utc)
+    x.write("src", "a", [("S", dt.date(2026, 12, 1) + DAY * i, 4.0 + i) for i in range(21)])
+    x.now = dt.datetime.fromisoformat(now + ":00+00:00")
+    x.check(step=DAY * 0, entries=e)
+    assert ("NEWEST_VALUE_IS_OLD" in x.rules()) is red
+
+
+def test_the_entry_for_a_file_without_a_value_does_not_hide_lost_rows_or_another_rule(w, tmp_path):
+    a = {"source": "src", "rule": "NO_VALUES", "file": "z.parquet", "etag": vc.ALL_VERSIONS,
+         "reason": "the publisher marks all values as suppressed", "evidence": "https://stat.example/table/12",
+         "by": "A Person", "accepted_on": "2026-12-22", "until": "2027-03-01"}
+    w.write("src", "z", [(k, d, None) for k, d, _v in good_rows()])
+    w.check(acks=[a])
+    assert w.res["red"] == []
+    w.write("src", "z", [(k, d, None) for k, d, _v in good_rows(months=50)])
+    w.check(acks=[a])
+    assert w.res["red"] == ["src"]
+    p = tmp_path / "acks.json"
+    p.write_text(json.dumps({"acks": [a, {**a, "rule": "VALUES_LOST"}]}), encoding="utf-8")
+    good, bad = vc.load_acks(str(p), now=w.now)
+    assert good == [a] and len(bad) == 1 and "only for a file without a value" in bad[0]
+
+
+def test_the_entries_of_this_repository_hold():
+    """A fault in the file would show only in the mail. The day they were written is the day of the test."""
+    raw = json.load(open(vc.ACKS, encoding="utf-8"))["acks"]
+    day = max([a["accepted_on"] for a in raw], default="2026-12-24")
+    good, bad = vc.load_acks(vc.ACKS, now=dt.datetime.fromisoformat(day + "T12:00:00+00:00"))
+    assert bad == [] and len(good) <= len(raw)
+
+
 # ---------------------------------------------------------------- 6. the counts, and the command
 def test_the_profile_counts(tmp_path):
     p = str(tmp_path / "x.parquet")
