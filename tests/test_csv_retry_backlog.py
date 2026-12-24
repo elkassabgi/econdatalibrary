@@ -322,6 +322,17 @@ def test_a_crash_today_holds_attention_at_once_and_does_not_gate(monkeypatch, st
         assert not [f for f in health.gate_failures(health.assess(store=st)) if f.endswith(f" {SRC}")]
 
 
+def test_the_crash_list_shows_the_crash_of_a_paused_source(monkeypatch):
+    st = StateStore(path=":memory:")
+    _healthy(st, dt.datetime.now(dt.timezone.utc))
+    _crashed(st)
+    assert health._crash_line(_row(st)) == _row(st)["attention"][0]
+    monkeypatch.setattr(health, "paused_reason", lambda e: "on hold")
+    row = _row(st)
+    assert row["health"] == "PAUSED" and row["attention"][0].startswith("paused on purpose")
+    assert health._crash_line(row).startswith("CSV RETRY DRAIN: last crash")
+
+
 def test_a_crash_beside_another_hold_is_the_second_reason_and_still_gates(monkeypatch):
     st = StateStore(path=":memory:")
     _healthy(st, dt.datetime.now(dt.timezone.utc))
