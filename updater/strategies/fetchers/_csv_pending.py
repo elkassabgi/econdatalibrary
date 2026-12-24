@@ -15,7 +15,12 @@ A PART IS REPORTED AGAIN ONLY FROM A FILE THAT IS THE STORED ONE. The CSV step r
 runner starts without it, and another machine can hold an older one: that would make an old CSV and settle the debt. Such
 a part is taken out of the pending file AND out of the version file, so the fetcher downloads it again.
 
-The file: {"receipt": id | null, "datasets": {part: [version, info]}}. `info` is the fetcher's own (JSON)."""
+A PART THAT IS TAKEN OUT IS STILL OWED (`keep_debt`, ilostat). Taken out, it waits for a new file, and the new file brings
+its CSVs. When the publisher has no new file (0 rows, or not in its list any more) nothing would ever make them. So its name
+goes to "unmade" and stays there until a new file replaces it, or until keep() reports it from the stored file.
+
+The file: {"receipt": id | null, "datasets": {part: [version, info]}, "unmade": {part: info}}. `info` is the fetcher's own
+(JSON); "unmade" is there only when it holds something."""
 from __future__ import annotations
 
 import json
@@ -43,11 +48,31 @@ def not_the_stored_file(path: str) -> str:
     return "" if c["verdict"] == "equal" else f"its file here is not shown to equal the stored one: {c['verdict']}"
 
 
+def _bring_here(path: str) -> str:
+    """Put the stored file at `path` on this machine. '' when it is there and is the stored one, else the reason."""
+    why = not_the_stored_file(path)
+    if not why:
+        return ""
+    try:
+        got = blob.local_copy(path)
+        if got is None:
+            return "the store has no file of it"
+        if got[1]:
+            os.replace(got[0], path)
+    except Exception as e:                                               # noqa: BLE001
+        return f"the stored file could not be read ({type(e).__name__})"
+    return not_the_stored_file(path)
+
+
 class CsvPending:
     """`versions`: the fetcher's {part: version} of finished parts, changed in place; `save_versions` stores it;
-    `path_of(part)` is the part's store file. noaa and efw keep no such file and pass none of the three."""
+    `path_of(part)` is the part's store file. noaa and efw keep no such file and pass none of the three.
+    `keep_debt`: forget() keeps the name in `unmade`. Only for a fetcher that calls keep() for a part without a new file."""
 
-    def __init__(self, out_dir: str, source: str, versions: "dict | None" = None, save_versions=None, path_of=None):
+    def __init__(self, out_dir: str, source: str, versions: "dict | None" = None, save_versions=None, path_of=None,
+                 keep_debt: bool = False):
+        self.keep_debt = keep_debt
+        self.unmade: dict = {}                 # {part: info}: its CSVs are owed, and no version of it is known
         self.path, self.source = os.path.join(out_dir, FILE), source
         self.versions, self.save_versions, self.path_of = versions, save_versions, path_of
         self.parts: dict = {}                  # {part: (version, info)}: stored, CSV step not known to be finished
@@ -60,14 +85,15 @@ class CsvPending:
             raw = blob.read_bytes(self.path)
             p = {"receipt": None, "datasets": {}} if raw is None else json.loads(raw.decode("utf-8"))
             self.receipt, self.parts = p["receipt"], {k: (v, i) for k, (v, i) in p["datasets"].items()}
+            self.unmade = dict(p.get("unmade") or {})
         except Exception as e:                                           # noqa: BLE001
             raise TransientError(f"{self.source}: {FILE} is not readable ({e!r}); existing data kept. If its content is "
                                  f"damaged, the last rule of docs/runbook/{self.source}.md says what to do") from e
         return self
 
     def save(self, receipt=None) -> None:
-        blob.write_bytes_atomic(self.path, json.dumps({"receipt": receipt, "datasets": self.parts}, indent=2,
-                                                      sort_keys=True).encode("utf-8"))
+        p = {"receipt": receipt, "datasets": self.parts, **({"unmade": self.unmade} if self.unmade else {})}
+        blob.write_bytes_atomic(self.path, json.dumps(p, indent=2, sort_keys=True).encode("utf-8"))
         self.receipt = receipt
 
     def settled(self) -> bool:
@@ -127,13 +153,26 @@ class CsvPending:
                 self.versions.pop(k, None)
             self.save_versions()
         for k in parts:
-            del self.parts[k]
+            _version, info = self.parts.pop(k)
+            if self.keep_debt:
+                self.unmade[k] = info
             self.owed.discard(k)
         self.save()
+
+    def keep(self, part, version) -> str:
+        """The publisher has no new file for an `unmade` part, so its CSVs come from the stored one. '' when this pass
+        reports it (the caller goes through `owed` after this), else the reason why it stays unmade."""
+        why = _bring_here(self.path_of(part))
+        if not why:
+            self.parts[part] = (version, self.unmade.pop(part))
+            self.owed.add(part)
+            self.save()
+        return why
 
     def replaced(self, part, version, info=None) -> None:
         """The store holds a new file of this part. Call it only after a clean publish."""
         self.parts[part] = (version, info)
+        self.unmade.pop(part, None)
         self.owed.discard(part)
 
     def result(self, tally, total_rows, last_obs, *, series_cursors=None, merged_rows=None) -> Result:
@@ -162,6 +201,7 @@ class CsvPending:
 def csvs_wait(out_dir: str, source: str) -> bool:
     """For current_vintage: True while a pending part has no finished CSV step, so the unit must not be skipped."""
     try:
-        return not CsvPending(out_dir, source).load().settled()
+        p = CsvPending(out_dir, source).load()
+        return bool(p.unmade) or not p.settled()
     except TransientError:
         return True                                                      # update() raises it, and the unit says why

@@ -156,6 +156,50 @@ def test_a_structural_break_does_not_take_the_report_away(env):
         p.result(t, 1, None)
 
 
+def test_only_a_source_that_asks_for_it_keeps_the_name_of_a_part_that_is_taken_out(env):
+    env.a_pass("a")
+    p = env.pending()
+    p.begin()
+    p.forget(["a"])
+    assert env.file() == {"receipt": None, "datasets": {}} and not P.csvs_wait(env.dir, "zz")
+
+
+def test_an_unmade_part_ends_with_a_new_file(env):
+    env.a_pass("a")
+    p = env.pending()
+    p.keep_debt = True
+    p.begin()
+    p.forget(["a"])
+    assert env.file()["unmade"] == {"a": "2020-01-01"} and P.csvs_wait(env.dir, "zz")
+    p.replaced("a", "3", None)
+    p.save()
+    assert "unmade" not in env.file()
+
+
+@pytest.mark.parametrize("stored, why", [(b"new", ""), (None, "no file"), (OSError("planted"), "could not be read")])
+def test_the_stored_file_is_brought_here(env, monkeypatch, stored, why):
+    env.put("a", b"old")
+
+    def local_copy(path):
+        if stored is None:
+            return None
+        if isinstance(stored, Exception):
+            raise stored
+        with open(path + ".src", "wb") as f:
+            f.write(stored)
+        return path + ".src", True
+
+    def not_stored(path):
+        with open(path, "rb") as f:
+            return "" if f.read() == stored else "different"
+    monkeypatch.setattr(P.blob, "local_copy", local_copy)
+    monkeypatch.setattr(P, "not_the_stored_file", not_stored)
+    got = P._bring_here(env.path("a"))
+    assert (why in got) if why else got == ""
+    with open(env.path("a"), "rb") as f:
+        assert f.read() == (stored if why == "" else b"old")
+
+
 @pytest.mark.parametrize("body", ["{not json", "[]", "{}", '{"receipt": null, "datasets": {"a": "2"}}'])
 def test_a_damaged_file_raises(env, body):
     with open(os.path.join(env.dir, P.FILE), "w", encoding="utf-8") as f:
