@@ -453,6 +453,179 @@ def test_the_record_of_the_value_check_can_be_given_by_hand_and_the_live_one_nee
     assert held_record(os.path.join(live["root"], s)) == {"baseline.json.gz"}
 
 
+EDITIONS = {"planted_a/table.parquet/2024.parquet": b"PAR1 first", "planted_a/table.parquet/2025.parquet": b"PAR1 second",
+            "planted_b/other/2025-01.parquet": b"PAR1 third", "memory.json": b"{}"}
+
+
+NOTES = {"planted_a___all.jsonl": b'{"file": "clean_full/planted_a/t.parquet", "keys": ["K1"]}\n',
+         "planted_b__u%2F1.jsonl": b'{"file": "clean_full/planted_b/t.parquet", "keys": null}\n{"file": "cut'}
+FOLDERS = {"superseded": ("_superseded", EDITIONS), "unrecorded": ("unrecorded", NOTES)}
+
+
+def plant_folder(live, role):
+    folder = {"superseded": live["data"], "unrecorded": live["data"] / "_aqueduct"}[role] / FOLDERS[role][0]
+    for n, content in FOLDERS[role][1].items():
+        (folder / n).parent.mkdir(parents=True, exist_ok=True)
+        (folder / n).write_bytes(content)
+    return folder
+
+
+def plant_editions(live):
+    return plant_folder(live, "superseded")
+
+
+def tree_of(folder):
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in pathlib.Path(folder).rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("roles", [["superseded"], ["unrecorded"], ["superseded", "unrecorded"]])
+def test_every_file_of_the_two_folders_is_in_the_backup_and_comes_back(live, roles):
+    for role in roles:
+        plant_folder(live, role)
+    said = []
+    s = br.backup(root=live["root"], sources=br.live_sources(), live=True, writers_stopped=True, min_free=FREE,
+                  log=said.append)
+    want = {n: content for role in roles for n, content in FOLDERS[role][1].items()}
+    listed = br.read_manifest(s)["files"]
+    held = {f["path"]: f for f in listed if "path" in f}
+    assert set(held) == set(want)
+    for path, f in held.items():
+        assert f["sha256"] == hashlib.sha256(want[path]).hexdigest() and f["bytes"] == len(want[path])
+        assert pathlib.Path(s, *f["name"].split("/")).read_bytes() == want[path]
+    names = [f["name"] for f in listed]
+    assert names[-1] == br.INDEX, "ruling t: the blob index is last"
+    assert names.index(br.STATE) > max(names.index(f["name"]) for f in held.values()), "a note is read before the state"
+    into = live["tmp"] / "restored"
+    br.restore(set_dir=s, into=str(into), min_free=FREE, log=said.append)
+    for role, (name, content) in FOLDERS.items():
+        if role in roles:
+            assert tree_of(into / "files" / name) == content
+        else:
+            assert not (into / "files" / name).exists()
+    assert not [p for p in (into / "files").iterdir() if p.name.startswith(("superseded.", "unrecorded."))]
+    assert not any("planted_a" in x or "planted_b" in x for x in said), "no line names a source"
+    assert br.status(live["root"], 30, lambda *_: None) is True
+
+
+@pytest.mark.parametrize("there", [False, True])
+def test_no_replaced_edition_and_no_note_is_normal_and_silent(live, there):
+    if there:
+        (live["data"] / "_superseded").mkdir()
+        (live["data"] / "_aqueduct" / "unrecorded").mkdir()
+    said = []
+    s = br.backup(root=live["root"], sources=br.live_sources(), live=True, writers_stopped=True, min_free=FREE,
+                  log=said.append)
+    br.restore(set_dir=s, into=str(live["tmp"] / "restored"), min_free=FREE, log=said.append)
+    assert not any("superseded" in x or "unrecorded" in x or "ATTENTION" in x for x in said)
+    assert last_line(live["root"])["result"] == "OK" and br.status(live["root"], 30, lambda *_: None) is True
+    assert not {"_superseded", "unrecorded"} & set(os.listdir(live["tmp"] / "restored" / "files"))
+
+
+@pytest.mark.parametrize("role", list(FOLDERS))
+def test_a_file_that_comes_during_the_wait_for_the_lock_is_in_the_set(live, monkeypatch, role):
+    folder, real = plant_folder(live, role), br.waiting_writer_lock
+
+    def lock(*a, **kw):
+        (folder / "late").write_bytes(b"late")
+        return real(*a, **kw)
+    monkeypatch.setattr(br, "waiting_writer_lock", lock)
+    assert {f["path"] for f in br.read_manifest(night(live))["files"] if "path" in f} == {*FOLDERS[role][1], "late"}
+
+
+@pytest.mark.parametrize("fault", ["cannot be listed", "cannot be read", "a link", "the copy is damaged"])
+def test_a_replaced_edition_that_cannot_be_saved_stops_the_backup(live, monkeypatch, fault):
+    folder = plant_editions(live)
+    if fault == "cannot be listed":
+        real = os.scandir
+
+        def scandir(p):
+            if str(p).endswith("planted_b"):
+                raise PermissionError(13, "planted", str(p))
+            return real(p)
+        monkeypatch.setattr(br.os, "scandir", scandir)
+    elif fault == "a link":
+        if os.name == "nt":
+            import _winapi  # noqa: PLC0415
+            _winapi.CreateJunction(str(live["tmp"] / "service"), str(folder / "link"))
+        else:
+            os.symlink(live["tmp"] / "service", folder / "link")
+    else:
+        real_copy = br.copy_hashed
+
+        def copy(src, dst, tick, whole=False):
+            if "planted_b" not in str(src):
+                return real_copy(src, dst, tick, whole)
+            if fault == "cannot be read":
+                raise PermissionError(13, "planted", str(src))
+            got = real_copy(src, dst, tick, whole)
+            pathlib.Path(dst).write_bytes(b"x" * got[0])
+            return got
+        monkeypatch.setattr(br, "copy_hashed", copy)
+    want = {"cannot be listed": "cannot be read", "cannot be read": "could not be copied", "a link": "a link",
+            "the copy is damaged": "reads back differently"}[fault]
+    with pytest.raises(br.Failed, match=want) as e:
+        night(live)
+    line = last_line(live["root"])
+    assert line["result"] == "FAILED" and folders(live["root"]) == []
+    assert "planted_b" not in str(e.value) + line["why"], "a line of the tool names no source"
+
+
+def test_the_replaced_editions_count_for_the_free_space(live, monkeypatch):
+    folder = plant_editions(live)
+    said = []
+    kw = {"root": live["root"], "sources": br.live_sources(), "live": True, "writers_stopped": True, "min_free": FREE}
+    br.backup(log=said.append, **kw)
+    (folder / "large.parquet").write_bytes(b"x" * 50_000_000)
+    monkeypatch.setattr(br, "free_bytes", lambda p: 40_000_000)
+    with pytest.raises(br.Skipped, match="Nothing was copied"):
+        br.backup(log=said.append, **kw)
+
+
+def test_a_damaged_edition_is_never_restored_and_an_expired_set_goes_whole(live, monkeypatch):
+    plant_editions(live)
+    s = night(live)
+    (f,) = [f for f in br.read_manifest(s)["files"] if f.get("path") == "planted_b/other/2025-01.parquet"]
+    p = pathlib.Path(s, *f["name"].split("/"))
+    good = p.read_bytes()
+    p.write_bytes(b"x" * len(good))
+    with pytest.raises(br.Failed, match="damaged"):
+        br.restore(set_dir=s, into=str(live["tmp"] / "restored"), min_free=FREE, log=lambda *_: None)
+    p.unlink()
+    assert br.status(live["root"], 30, lambda *_: None) is False, "a file that the manifest names is missing"
+    p.write_bytes(good)
+    monkeypatch.setattr(br, "KEEP_NIGHTLY", 1)
+    monkeypatch.setattr(br, "KEEP_WEEKLY", 0)
+    new = night(live)
+    assert folders(live["root"]) == [os.path.basename(new)]
+
+
+@pytest.mark.parametrize("path", ["../out.parquet", "a/../../out", "/out", "C:/out", "a\\b", "a//b", "a/", "", "a.", None, 5])
+def test_a_manifest_never_leads_a_restore_out_of_its_folder(live, path):
+    plant_editions(live)
+    s = pathlib.Path(night(live))
+    m = json.loads((s / br.MANIFEST).read_text())
+    next(f for f in m["files"] if "path" in f)["path"] = path
+    (s / br.MANIFEST).write_text(json.dumps(m))
+    with pytest.raises(br.Refused, match="does not say where files/superseded.0000"):
+        br.restore(set_dir=str(s), into=str(live["tmp"] / "restored"), min_free=FREE, log=lambda *_: None)
+    assert not (live["tmp"] / "restored").exists()
+
+
+@pytest.mark.parametrize("role", list(FOLDERS))
+def test_the_live_place_of_the_two_folders_needs_live(live, capsys, monkeypatch, role):
+    folder = plant_folder(live, role)
+    monkeypatch.setenv(br.ROOT_SETTING, live["root"])
+    args = ["backup", "--min-free-gb", "0", "--catalogue", live["catalogue"], "--state", live["state"],
+            "--index", live["index"], f"--{role}"]
+    assert br.main([*args, str(folder)]) == 2 and "LIVE place" in capsys.readouterr().out
+    given = live["tmp"] / "given"
+    given.mkdir()
+    (given / "one.parquet").write_bytes(b"PAR1")
+    assert br.main([*args, str(given)]) == 0
+    (s,) = folders(live["root"])
+    assert [f["path"] for f in br.read_manifest(os.path.join(live["root"], s))["files"] if "path" in f] == ["one.parquet"]
+
+
 def test_a_damaged_record_of_the_value_check_is_never_restored(live):
     s = night(live)
     pathlib.Path(s, "files", "value_check.baseline.json.gz").write_bytes(b"x" * len(RECORD["baseline.json.gz"]))

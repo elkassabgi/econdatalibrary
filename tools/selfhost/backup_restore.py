@@ -13,6 +13,12 @@ WHAT A BACKUP SET HOLDS (one folder, <root>/set-<UTC stamp>-<kind>/):
                       the files back under their own names in files/value_check/. When the folder or one of the two
                       files that must be there is missing, the backup is still made; it says so loudly, and status is
                       an alarm until a set has them. (baseline.prev is there only after the second saved check.)
+  files/superseded.*  the replaced editions that later builds keep in <data>/_superseded/ (not served), and
+  files/unrecorded.*  the notes of passes that died, in unrecorded/ beside state.db (updater/unrecorded.py). A run writes
+                      state and notes under the writer lock, so with --live after the cutover both are of one moment.
+                      Of these two folders each file is in the set, numbered. The manifest has its sha256 and its path;
+                      restore puts it back under that path in files/_superseded/ and files/unrecorded/. No such folder,
+                      or an empty one, is normal: nothing is said.
   manifest.json       size, sha256, row counts and times of each file. Written last: no manifest = no backup.
 It does NOT hold the blob store's content files (objects/, content-addressed, never changed after they are written)
 or the parquet store. The off-machine backup copies those as plain files.
@@ -69,6 +75,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -97,6 +104,10 @@ SIDECARS = ("_lane_state.json", "_lane_progress.json", "_catalogue_debt.json")
 VALUE_CHECK = ("baseline.json.gz", "baseline.prev.json.gz", "latest.json")
 VALUE_CHECK_NEEDED = ("baseline.json.gz", "latest.json")
 VALUE_CHECK_IN_SET = "value_check."          # flat in files/, because a set has no deeper folder
+# Folders that are saved with every file in them: role -> the folder's name in a restore. In the set a file is
+# files/<role>.<number>, and the manifest has its path in the folder.
+FOLDERS = {"superseded": "_superseded", "unrecorded": "unrecorded"}
+NUMBERED = re.compile(rf"files/({'|'.join(FOLDERS)})\.\d+")
 SET_NAME = re.compile(r"^set-(\d{8}T\d{6}Z)-(nightly|pinned|copy)$")
 PARTIAL, EXPIRED = ".partial", ".expired"
 LOG, RESTORED, RESTORING = "backup_log.jsonl", "RESTORED.json", "RESTORE_RUNNING"
@@ -332,6 +343,8 @@ def live_sources() -> dict:
             "index": os.path.join(blob_store_root(), "index.db"),
             "statcan": os.path.join(os.path.dirname(catalog_path.BUILD_PATH), "clean_full", "statcan"),
             "value_check": os.path.join(catalog_path.LIVE_STATE_DIR, "value_check"),
+            "superseded": os.path.join(os.path.dirname(catalog_path.BUILD_PATH), "_superseded"),
+            "unrecorded": os.path.join(catalog_path.LIVE_STATE_DIR, "unrecorded"),
             "removal_log": os.path.join(catalog_path.LIVE_STATE_DIR, licence_targets.REMOVAL_LOG)}
 
 
@@ -391,7 +404,8 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
            end: dt.datetime | None = None, lock_wait: float = 14_400.0, min_free: int = 50 * GB,
            rate_mb_s: float = DEFAULT_RATE_MB_S, parquets: bool = False, log=print) -> str:
     """Make one backup set; returns its folder. `sources`: catalogue, state, index, and optionally statcan (the
-    folder of the lane's files), value_check (the folder of its record), removal_log and extra {name: path}."""
+    folder of the lane's files), value_check (the folder of its record), superseded (the folder of the replaced
+    editions), unrecorded (the folder of the notes of dead passes), removal_log and extra {name: path}."""
     root = not_live(root, "the backup folder")
     if live:
         writers_are_held(writers_stopped)
@@ -399,7 +413,7 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
             raise Refused("the statcan parquets are large, and the statcan lane cannot replace a file while this reads "
                           "it: stop the lane first and then add --writers-stopped")
     else:
-        for role in ("catalogue", "state", "index", "statcan", "value_check", "removal_log"):
+        for role in ("catalogue", "state", "index", "statcan", "value_check", *FOLDERS, "removal_log"):
             if sources.get(role):
                 not_live(sources[role], f"{role} (use --live for the live service)")
     extra = sources.get("extra") or {}
@@ -427,6 +441,7 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
             partial = final + PARTIAL
             plain = _plain_files(sources, parquets)
             need = sum(_db_bytes(p) for _r, _n, p in dbs) + sum(os.path.getsize(p) for _n, p in plain)
+            need += sum(size for role in FOLDERS for _n, _p, size in every_file(sources.get(role), role))
             free = free_bytes(root)
             log(f"to copy {need / GB:.2f} GB; free {free / GB:.1f} GB; {min_free / GB:.0f} GB must stay free")
             if free - need < min_free:
@@ -461,6 +476,15 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
                     n, sha = copy_hashed(path, os.path.join(partial, "files", name), tick,
                                          whole=not name.endswith(".parquet"))
                     files.append({"name": f"files/{name}", "bytes": n, "sha256": sha})
+                # Listed again: the wait for the lock can be hours, and each file that is there now belongs in the set.
+                for role in FOLDERS:
+                    for i, (rel, path, _s) in enumerate(every_file(sources.get(role), role), 1):
+                        name = f"files/{role}.{i:06d}"
+                        try:
+                            n, sha = copy_hashed(path, os.path.join(partial, *name.split("/")), tick)
+                        except OSError as e:             # the text of the error would name a source
+                            raise Failed(f"a file of the folder {role} could not be copied ({type(e).__name__})") from None
+                        files.append({"name": name, "path": rel, "bytes": n, "sha256": sha})
                 for role, name, path in dbs:
                     t0 = time.monotonic()
                     src = (catalog_path.connect_path(path, write=False, timeout=120)
@@ -473,6 +497,8 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
                     log(f"copied {role} in {files[-1]['copy_s']} s")
                 locked = time.monotonic() - locked
             for f in files:                              # the lock is free: only this run's files are read now
+                if "path" in f and sha256_file(os.path.join(partial, *f["name"].split("/")), tick) != f["sha256"]:
+                    raise Failed(f"{f['name']}: the copy reads back differently: check the disk")
                 if "counts" in f:
                     t0 = time.monotonic()
                     p = os.path.join(partial, f["name"])
@@ -536,6 +562,36 @@ def _plain_files(sources: dict, parquets: bool) -> list[tuple[str, str]]:
     return out
 
 
+def every_file(folder: str | None, role: str) -> list[tuple[str, str, int]]:
+    """(path in the folder with /, full path, bytes) of EVERY file at any depth, in one fixed order; [] when the folder
+    is not there. What cannot be listed or copied as a plain file stops the backup: it is never left out in silence."""
+    out = []
+
+    def walk(at: str, rel: str) -> None:
+        for e in sorted(os.scandir(at), key=lambda e: e.name):
+            st = e.stat(follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise Failed(f"there is a link in the folder {role}: a backup does not follow it")
+            if stat.S_ISDIR(st.st_mode):
+                walk(e.path, f"{rel}{e.name}/")
+            elif stat.S_ISREG(st.st_mode) and plain_path(rel + e.name):
+                out.append((rel + e.name, e.path, st.st_size))
+            else:
+                raise Failed(f"the folder {role} has an entry that a restore cannot put back")
+    if folder and os.path.lexists(folder):
+        try:
+            walk(folder, "")
+        except OSError as e:                             # the text of the error would name a source
+            raise Failed(f"the folder {role} cannot be read ({type(e).__name__})") from None
+    return out
+
+
+def plain_path(path) -> bool:
+    """A path with / that stays below its folder and that Windows gives back unchanged."""
+    return isinstance(path, str) and all(re.fullmatch(r'[^\\/:*?"<>|\x00-\x1f]*[^\\/:*?"<>|\x00-\x1f. ]', p)
+                                         for p in path.split("/"))
+
+
 def value_check_missing(files: list[dict]) -> list[str]:
     """The files of the value check's record that every record has and that this set (its manifest's files) lacks."""
     have = {f["name"] for f in files}
@@ -584,6 +640,10 @@ def read_manifest(folder: str) -> dict:
     if not {CATALOGUE, STATE, INDEX} <= set(names) or any(not re.fullmatch(r"(files/)?[\w.-]+", n) or ".." in n
                                                             for n in names):
         raise Refused(f"{folder}: the manifest does not name the files of a backup set")
+    for f in m["files"]:
+        numbered = NUMBERED.fullmatch(f["name"]) is not None
+        if numbered != ("path" in f) or numbered and not plain_path(f["path"]):
+            raise Refused(f"{folder}: the manifest does not say where {f['name']} belongs")
     return m
 
 
@@ -777,9 +837,11 @@ def status_json(max_age_hours: float) -> int:
 
 
 # ---- restore ---------------------------------------------------------------------------------------------
-def restored_path(into: str, name: str) -> str:
-    """Where a file of the set goes: the blob index gets the name and folder a blob store root has, and the value
-    check's record the folder and the names that updater/value_check.py reads."""
+def restored_path(into: str, name: str, path: str | None = None) -> str:
+    """Where a file of the set goes: the blob index gets the name and folder a blob store root has, the value check's
+    record the folder and the names that updater/value_check.py reads, and a numbered file its own path in its folder."""
+    if path is not None:
+        return os.path.join(into, "files", FOLDERS[NUMBERED.fullmatch(name).group(1)], *path.split("/"))
     record = f"files/{VALUE_CHECK_IN_SET}"
     if name.startswith(record):
         return os.path.join(into, "files", "value_check", name[len(record):])
@@ -817,7 +879,7 @@ def restore(*, set_dir: str, into: str, removal_log: str | None = None, min_free
             raise Skipped(f"low disk space during the restore: less than {min_free / GB:.0f} GB free")
     try:
         for f in m["files"]:
-            src, dst = os.path.join(set_dir, *f["name"].split("/")), restored_path(into, f["name"])
+            src, dst = os.path.join(set_dir, *f["name"].split("/")), restored_path(into, f["name"], f.get("path"))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             if not os.path.isfile(src):
                 raise Failed(f"{f['name']} is missing from the set: the backup is damaged. Use another set")
@@ -1068,7 +1130,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--live", action="store_true", help="back up this machine's live service, under the writer lock")
     b.add_argument("--writers-stopped", action="store_true", help="you stopped the old writers (before the cutover) "
                    "or the statcan lane (after it, for --statcan-parquets)")
-    for n in ("catalogue", "state", "index", "statcan", "value-check", "removal-log"):
+    for n in ("catalogue", "state", "index", "statcan", "value-check", *FOLDERS, "removal-log"):
         b.add_argument(f"--{n}", help="a COPY (not with --live)")
     b.add_argument("--extra", action="append", default=[], metavar="NAME=PATH", help="one more SQLite database")
     b.add_argument("--statcan-parquets", action="store_true", help="also copy the statcan parquets (large); with --live the lane "
@@ -1102,8 +1164,8 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         if a.cmd == "backup":
-            given = {k: getattr(a, k) for k in ("catalogue", "state", "index", "statcan", "value_check", "removal_log")
-                     if getattr(a, k)}
+            given = {k: getattr(a, k) for k in ("catalogue", "state", "index", "statcan", "value_check", *FOLDERS,
+                                                "removal_log") if getattr(a, k)}
             if a.live and given:
                 raise Refused("--live uses the live places only: do not give a path with it")
             if not a.live and not {"catalogue", "state", "index"} <= given.keys():
