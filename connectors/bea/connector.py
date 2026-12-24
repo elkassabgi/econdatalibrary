@@ -5,6 +5,7 @@ quarterly and annual frequencies are pulled separately. Values are stored as BEA
 reports them (commas stripped); the BEA unit is kept in series metadata.
 """
 from __future__ import annotations
+import re
 import datetime as dt
 import os
 import sys
@@ -30,6 +31,10 @@ TABLES = {
     "T20100": "Personal income & its disposition",
 }
 FREQS = ["Q", "A"]
+
+
+# a mark in NoteRef means that BEA shows no number, whatever DataValue holds; "(*)" is a value that rounds to zero
+_MARK = re.compile(r"\((?:D|NA|NM|L|T|C|S|X)\)")
 
 
 def _parse_val(s) -> Optional[float]:
@@ -93,7 +98,7 @@ class BEAConnector(Connector):
                 for row in rows:
                     code = row.get("SeriesCode")
                     when = _parse_tp(row.get("TimePeriod"))
-                    val = _parse_val(row.get("DataValue"))
+                    val = None if _MARK.search(str(row.get("NoteRef") or "").upper()) else _parse_val(row.get("DataValue"))
                     if not code or when is None or val is None:
                         continue
                     sid = f"bea:{code}:{freq}"

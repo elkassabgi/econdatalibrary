@@ -159,6 +159,7 @@ def world(tmp_path, monkeypatch):
     (tmp_path / "logs").mkdir()
     monkeypatch.setattr(d, "STORE", str(store))
     monkeypatch.setattr(d, "ROOT", str(tmp_path))
+    monkeypatch.setattr(d.csv_proof, "refuse_missing", lambda *a, **k: [])
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
     monkeypatch.setattr(d_blob.R2Blob, "client", property(lambda self: s3))
     # a tripwire: nothing may build a real R2 client (the fake above is the only bucket). It RECORDS the

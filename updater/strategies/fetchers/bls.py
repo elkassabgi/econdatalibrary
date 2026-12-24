@@ -82,7 +82,8 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import CURSOR_CAP, Tally, cursors_from_table, finalize, merge_cursor_map
+from ._common import CURSOR_CAP, Tally, cursors_from_table, finalize, merge_cursor_map, public_keys
+from ._owed_mark import ALL, MERGING, OWED, OwedMark
 
 # Reuse the AUTHORITATIVE production parsers so the updater and the first-pass
 # ingest agree byte-for-byte on obs_date mapping, value cleaning, and series_id.
@@ -98,6 +99,7 @@ DEDUP = ("series_id", "obs_date", "period")  # 3-col identity: quarterly Q03 and
 # and trip never-shrink. Verified 2026-07-20: 3-col key is value-conflict-free in
 # 39/40 dup-affected surveys (logs/_bls_key3_check_0719.json).
 VINTAGE_SIDECAR = "_bulk_vintages.json"
+NO_DATA = "CATALOGUED WITHOUT DATA"   # the words that updater/health.no_data_hold_of reads back (a test pins them)
 _TRANSIENT_HTTP = (429, 500, 502, 503, 504)
 RATE = 0.2                           # polite gap between survey downloads
 
@@ -551,6 +553,65 @@ def _parse_tail(raw_paths: list[str], schema: pa.Schema | None):
 
 
 # --------------------------------------------------------------------------- #
+# the public series: which of them did this pass change?
+# --------------------------------------------------------------------------- #
+# WHY (2026-12-23). The library serves 9 bls series and stores about 154 million. The changed set used to be the
+# cursor map: the first CURSOR_CAP (50,000) changed series, survey by survey in alphabetical order. ca, cb and ch hold
+# millions, so in a pass that touched them cu (CPI), ce (payrolls) and ln (unemployment) were dropped and their CSVs
+# were not made; the next quiet pass read "no_change" and moved last_updated. The runs of 2026-09-02 and 2026-09-03
+# said it: "50000 changed series_keys have no catalog mapping for bls". So bls now names the changed PUBLIC series
+# itself (Result.changed_keys), by comparing their values, and keeps them on an owed mark (_owed_mark.py) until the
+# orchestrator has recorded a pass that made their CSVs. A changed series without a catalogue row has no CSV.
+def _survey_of(series_id: str) -> str:
+    """BLS ids start with their survey: CUUR0000SA0 is in cu."""
+    return series_id[:2].lower()
+
+
+def _public_rows(tbl, public: set) -> dict:
+    """{(series_id, obs_date, period): value} of the public series in a table; the last row of a key wins, as in the
+    merge."""
+    import pyarrow.compute as pc                                         # noqa: PLC0415
+    t = tbl.select(["series_id", "obs_date", "period", "value"])
+    t = t.filter(pc.is_in(t.column("series_id"), value_set=pa.array(sorted(public), t.schema.field("series_id").type)))
+    d = t.to_pydict()
+    return dict(zip(zip(d["series_id"], (str(x) for x in d["obs_date"]), d["period"]), d["value"]))
+
+
+def _why_not_from_store(path: str) -> str:
+    """'' when the CSV step of this machine reads the same bytes as the store, else the reason why it may not pay a debt.
+    Under r2 the CSV step reads the file on THIS machine, and only a merge in the same pass is sure to have written it. An
+    older copy would give an old CSV and settle the debt."""
+    if not os.path.exists(path):
+        return "nothing to download, and its stored file is not on this machine"
+    r2 = blob._r2_routed()
+    if r2 is None:
+        return ""                                                        # the local file IS the store
+    from core.derive_csv import _compare_one                             # noqa: PLC0415
+    c = _compare_one(r2.client, r2.bucket, path, config.DATA_ROOT)
+    if c["verdict"] == "equal":
+        return ""
+    print(f"[{SOURCE}] {c['verdict']}: {c['local']} | R2 {c['r2']}", flush=True)
+    return f"nothing to download, and the file on this machine is not shown to equal the stored one ({c['verdict']})"
+
+
+def _closed_debts() -> dict:
+    """{survey or public series: reason}: what a person closed on purpose (registry.yaml, bls, `csv_debt_closed`). Only
+    that, or a series that is taken out of the catalogue, may leave the CSV debt unpaid. It is asked at the END of a pass,
+    about what the pass could not pay. A survey's entry closes only its series without data; a series with rows whose
+    CSV waits (a lost CSV step, a survey that is down) leaves the debt only when its own id is named."""
+    from ... import registry                                             # noqa: PLC0415
+    entry = next((e for e in registry.load().get("sources", []) if e.get("source_id") == SOURCE), {})
+    return entry.get("csv_debt_closed") or {}
+
+
+def _changed_public(before: dict, new: dict) -> set:
+    """The series with a row that is new or has another value (NaN equals NaN)."""
+    def same(a, b):
+        return a == b or (a is not None and b is not None and a != a and b != b)
+    return {k[0] for k, v in new.items() if k not in before or not same(before[k], v)}
+
+
+# --------------------------------------------------------------------------- #
 # strategy contract: current_vintage + update
 # --------------------------------------------------------------------------- #
 def current_vintage(unit) -> str | None:
@@ -603,6 +664,30 @@ def update(unit, since) -> Result:
             f"{SOURCE}: no existing survey parquet in {out_dir}; run the first-pass "
             f"bulk ingest (jobs/ingest_bls.py) before incremental updates")
 
+    public = public_keys(SOURCE)
+    tables = sorted(k for k in public if ":" in k)
+    if tables:
+        # An id such as "table:ca#CAU00" covers many series. This code knows ids that are one BLS series; skipping a
+        # table id would leave its CSV old without a word.
+        raise DefinitiveError(f"{SOURCE}: {len(tables)} catalogue id(s) are not a BLS series id (first: {tables[0]}); "
+                              f"this fetcher cannot say when they change - nothing fetched, existing data kept")
+    mark = OwedMark(out_dir, SOURCE)
+    # The unit's obs_count is the sum of the surveys the LAST pass touched, never the store's size, so the row count
+    # cannot settle an absent mark: 1 only says "a store exists", and a store without a mark owes every public series.
+    _owes, _keys, _ = mark.debt(1)
+    owed = set(public) if _keys is ALL else set(_keys) & public
+    left = [] if _keys is ALL else sorted(set(_keys) - public)
+    if left:                                  # its CSV has no public address any more, so nothing can pay it
+        print(f"[{SOURCE}] WARNING: {len(left):,} owed id(s) are no longer in the catalogue and are not owed any "
+              f"more: {', '.join(left[:50])}" + (f", +{len(left) - 50:,} more" if len(left) > 50 else ""), flush=True)
+    # Owed ids whose survey WAS read and holds no row of them. There is nothing to make a CSV from, but a catalogued
+    # series without data is a fault that a person must see: they stay owed. They do not force a read of their survey;
+    # a row that arrives with a later file pays them.
+    rowless = {k for k in mark.unread if k in owed}
+    cannot: dict[str, str] = {}        # {survey: why this pass cannot make its owed CSVs, though no download failed}
+    public_last: dict[str, str] = {}   # {public series read in this pass: its newest date}
+    unnamed = 0                        # series merged in this pass that have no catalogue row, so no CSV
+
     sess = _session()
     vintages = _load_vintages(out_dir)
     cov = _load_coverage(out_dir)
@@ -617,6 +702,7 @@ def update(unit, since) -> Result:
         for sv in surveys:
             path = os.path.join(out_dir, f"{sv}.parquet")
             before = blob.row_count(path)
+            owed_here = {k for k in owed - rowless if _survey_of(k) == sv}
 
             # 1) cheap vintage gate (Last-Modified of the chosen tail file[s]).
             try:
@@ -631,11 +717,24 @@ def update(unit, since) -> Result:
                 # No Current cut and not a single-AllData survey -> no cheap tail
                 # exists; this survey can only be refreshed by the full rebuild path.
                 # That is a legitimate "nothing to do here", NOT a structural break.
-                tally.empty_unit()
+                # A CSV that it owes is made from the stored file, so the debt can be paid without a download.
+                if owed_here:
+                    cannot[sv] = _why_not_from_store(path)
+                    if not cannot[sv]:
+                        for k, d, _p in _public_rows(blob.read_table(
+                                path, columns=["series_id", "obs_date", "period", "value"]), owed_here):
+                            public_last[k] = max(d, public_last.get(k, d))
+                        rowless |= owed_here - public_last.keys()
+                (tally.revised_unit if owed_here & public_last.keys() else tally.empty_unit)(sv)
                 continue
 
             stored = vintages.get(sv)
-            if vintage is not None and stored is not None and vintage == stored:
+            # A survey that holds an owed series is read again although BLS did not move it: the CSV step needs the
+            # survey's file on this machine, and a pass that skips it can never pay the debt.
+            if owed_here:
+                print(f"[{SOURCE}] {sv}: {len(owed_here)} public series owed by an earlier pass - read again",
+                      flush=True)
+            elif vintage is not None and stored is not None and vintage == stored:
                 # Upstream tail file(s) unmoved since last publish -> normally skip.
                 #
                 # EXCEPT when this survey could under-cover and has never been measured.
@@ -678,6 +777,7 @@ def update(unit, since) -> Result:
                 else:
                     # Genuinely empty file body (rare) — honest no-data sub-unit.
                     tally.empty_unit(f"{sv}: empty file body")
+                    cannot[sv] = "BLS served an empty file"
                 # Do NOT advance vintage on structural; advance on a real empty body
                 # so we don't re-parse the same empty file forever.
                 if n_body == 0 and vintage is not None:
@@ -710,6 +810,20 @@ def update(unit, since) -> Result:
             # surfacing `partial` with the DATA-OP reason below (do NOT lower
             # min_ratio — that would let a genuinely-truncated upstream silently
             # shrink good data; run tools/dedup_bls_legacy.py on that store instead).
+            here = {k for k in public if _survey_of(k) == sv}
+            stored_public, new_public = {}, {}
+            if here:
+                new_public = _public_rows(tbl, here)
+                stored_public = _public_rows(blob.read_table(
+                    path, columns=["series_id", "obs_date", "period", "value"]), here)
+                # A row of it is here: it is not "without data" any more. Said BEFORE the save that must succeed, so the
+                # disk knows it too when another survey stops this pass and nobody reaches the end.
+                for k in {k for k, _d, _p in (*stored_public, *new_public)}:
+                    rowless.discard(k)
+                    mark.unread.pop(k, None)
+                if not mark.save(MERGING):
+                    tally.transient_unit(f"{sv}: the owed mark could not be stored - not merged")
+                    continue
             try:
                 n, last = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
         # Report WHICH series moved, or the orchestrator cannot re-derive their CSVs
@@ -733,13 +847,27 @@ def update(unit, since) -> Result:
                 # never reached the tally, so the run note carried a count while the
                 # diagnosis sat somewhere a reader had to know to look.
                 tally.transient_unit(f"{sv}: merge refused — {str(e)[:140]}")
+                if here:                              # merge refuses before it writes: nothing new is owed
+                    mark.save(OWED if owed else None, owed)
                 self_dups = _preexisting_dups(path)
                 if self_dups > 0:
                     _record_dataop(out_dir, sv, self_dups, str(e)[:160])
                 continue
 
+            changed_here = _changed_public(stored_public, new_public)
+            if here:
+                owed |= changed_here
+                mark.save(OWED if owed else None, owed)      # a failed save leaves "merging": every series is owed
+                for k, d, _p in (*stored_public, *new_public):      # an ended series is in the store, not in the tail
+                    public_last[k] = max(d, public_last.get(k, d))
+                rowless |= owed_here - public_last.keys()
+            unnamed += len({s for s in tbl.column("series_id").unique().to_pylist()} - here)
+
             added = max(0, n - before)
-            tally.added_unit(added)
+            if not added and (changed_here or owed_here):
+                tally.revised_unit(sv)       # no new row, but a CSV to make: "ok", or the CSV step would not run
+            else:
+                tally.added_unit(added)
             total_rows += n
             if last and (max_last is None or str(last) > str(max_last)):
                 max_last = str(last)
@@ -775,6 +903,65 @@ def update(unit, since) -> Result:
                          new_vintage=res.new_vintage, series_cursors=res.series_cursors,
                          merged_rows=res.merged_rows, cursor_cap_hit=res.cursor_cap_hit,
                          changed_keys=res.changed_keys, window_stop=res.window_stop,
+                         csv_batch=res.csv_batch,
                          build_receipt=res.build_receipt, turn_end_ts=res.turn_end_ts,
+                         withdrawn_numbers=res.withdrawn_numbers,
                          error=note)
+
+    # THE CHANGED SET. Owed series whose survey was not read in this pass stay on the mark for a later one.
+    res.changed_keys = {k: public_last[k] for k in sorted(owed) if k in public_last}
+    res.series_cursors = {**(res.series_cursors or {}), **public_last} or None      # never dropped by the cap
+    print(f"[{SOURCE}] public series changed or owed: {len(res.changed_keys)} of {len(public)}"
+          + (f" ({', '.join(res.changed_keys)})" if 0 < len(res.changed_keys) <= 20 else "")
+          + f"; {len(owed) - len(res.changed_keys)} stay owed; {unnamed:,} other series read have no catalogue row, "
+          f"so no CSV", flush=True)
+    # WHAT COULD NOT BE PAID STAYS OWED, apart from what this Result carries: otherwise one survey that is down makes
+    # every later pass derive all the others again. Two kinds, two signals:
+    #   * the data is there or may be there, but this pass could not make the CSV: the pass is "partial";
+    #   * a catalogued series WITHOUT DATA (no row in its survey, or no stored file of its survey): the pass keeps the
+    #     status that the data earned, because "partial" holds the source's one public date back and CPI would show a
+    #     new number under an old date until a person acts. health.no_data_hold_of reads the note back from the unit's
+    #     last error, holds the source at ATTENTION and gives it its own line in the gate output and in the mail.
+    rest = owed - res.changed_keys.keys()
+    nodata = {k for k in rest if k in rowless or _survey_of(k) not in surveys}
+    for what, reason in sorted((_closed_debts() if rest else {}).items()):
+        left = {k for k in rest if k == what or (k in nodata and _survey_of(k) == what)}
+        if left:
+            print(f"[{SOURCE}] {what}: closed in the registry ({reason}) - {len(left):,} id(s) leave the CSV debt",
+                  flush=True)
+            rest -= left
+    nodata &= rest
+    failed = dict(x.split(": ", 1) for x in tally.transient_ids)
+    why, late = {}, set()
+    for k in rest:
+        sv = _survey_of(k)
+        if k in rowless:
+            why[k] = "its survey holds no row of it"
+        elif k in nodata:
+            why[sv] = "no stored file of this survey"
+        else:
+            why[sv] = failed.get(sv) or cannot.get(sv) or "not read in this pass"
+            late.add(sv)
+    mark.note_unread(why)
+
+    def said(names):
+        parts = [f"{p} since {mark.unread[p]['since'][:10]} ({mark.unread[p]['why']})" for p in sorted(names)]
+        return "; ".join(parts[:6]) + (f"; +{len(parts) - 6} more" if len(parts) > 6 else "")
+    notes = []
+    if nodata:
+        dead = why.keys() - late
+        notes.append(f"{NO_DATA} since {min(mark.unread[p]['since'] for p in dead)} [{len(nodata):,} public series: "
+                     f"{said(dead)}]")
+    if late:
+        notes.append(f"{len(rest - nodata):,} public CSV(s) stay OWED: {said(late)}")
+        res.status = "partial"
+    if notes:
+        print(f"[{SOURCE}] ATTENTION " + "; ".join(notes), flush=True)
+        res.error = "; ".join([*notes, *([res.error] if res.error else [])])
+    if res.changed_keys:
+        mark.hand_over(res, set(res.changed_keys), rest)
+    elif rest:
+        mark.save(OWED, rest)
+    elif _owes:
+        mark.save(None)
     return res

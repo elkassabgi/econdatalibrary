@@ -18,7 +18,7 @@ FLOW, AGENCY, SOURCE = "ER", "IMF.STA", "imf_er_direct"
 
 
 def current_vintage(unit):
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def update(unit, us):

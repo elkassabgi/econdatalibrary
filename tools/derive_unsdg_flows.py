@@ -33,6 +33,9 @@ import urllib.parse
 import pyarrow.parquet as pq
 
 MAIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, MAIN)
+from core import csv_proof  # noqa: E402
+
 # DERIVED, never hardcoded (the R330 dead-drive class): a glob of a directory that does not
 # exist returns nothing while exiting 0, so a derive that publishes NOTHING looks identical
 # to one with nothing to do. Fail loudly instead.
@@ -66,6 +69,7 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--sample", type=int, help="write N CSVs locally instead of uploading")
     ap.add_argument("--threads", type=int, default=16)
+    csv_proof.add_missing_ok(ap)
     a = ap.parse_args()
 
     if not os.path.exists(STORE):
@@ -130,6 +134,7 @@ def main() -> int:
     # _put_with_retry keeps the 7 tries with backoff this had
     from updater import blob as _blob, derive as _derive                  # noqa: PLC0415
     store = _blob.csv_store(a.bucket)
+    csv_proof.refuse_missing(["unsdg"], a.bucket, os.path.dirname(os.path.dirname(STORE)), a.missing_here_ok)
 
     def put(code: str) -> int:
         body = csv_bytes(groups[code])

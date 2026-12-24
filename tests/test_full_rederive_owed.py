@@ -178,6 +178,9 @@ def _clear_rig(tmp_path, monkeypatch, gate_rc=0, gate_out="720", stamp_hours_ago
         def full_rederives_owed(self):
             return [{"source_id": "noaa"}]
 
+        def csv_no_numbers(self, source):
+            return []
+
         def clear_full_rederive_owed(self, source):
             calls.append("clear")
     monkeypatch.setattr(_state, "StateStore", _St)

@@ -466,7 +466,7 @@ def render(sid, reg, st, runs, cat, served, with_store=False, findings=None):
     if ad:
         A("**Adapter contract** (registry `adapter`):")
         A("")
-        for k in ("vintage_signal", "since_param", "out_paths_note", "rate_note"):
+        for k in ("vintage_signal", "since_param", "out_paths_note", "last_editions", "rate_note"):
             if ad.get(k):
                 A(f"- `{k}`: {ad[k]}")
         A("")
@@ -608,6 +608,10 @@ def render(sid, reg, st, runs, cat, served, with_store=False, findings=None):
     A("- **A key/parser change is a RE-PULL, never a merge** (R22). Changing what `series_key` "
       "means leaves the old and new grains coexisting; dedup cannot collapse them because they no "
       "longer collide. Use `mode=\"replace\"`, or re-pull the table.")
+    A("- **A withdrawn value stays visible.** A merge adds and corrects rows; it never deletes one. "
+      "When the publisher withdraws an observation or a whole series, the store and the served CSV "
+      "keep it, users go on seeing it, and no health check reports it. To remove it is a reviewed "
+      "deletion, not a fetcher change.")
     A("- **Never patch dates — re-pull** (R288). A naive date repair on `cso` would have destroyed "
       "11 of 12 rows; only a negative control caught it. And 41,091 of `stat_slovenia`'s fabricated "
       "dates land in 1900–2200, indistinguishable from real data, so no date test can find them.")
@@ -624,6 +628,12 @@ def render(sid, reg, st, runs, cat, served, with_store=False, findings=None):
       "completes (R313).")
     A("- **Read the job's ARGV, not its progress** (R323). A `--dry-run` and a real run print the "
       "same numbers.")
+    if fp and "_csv_pending" in open(os.path.join(ROOT, fp), encoding="utf-8").read():
+        A("- **`_csv_pending.json` beside the store names the parts whose new values are stored and whose CSVs are "
+          "not known to be made.** Each pass reports them, or downloads them again, until `state.db` (table "
+          "`build_receipt`) holds the receipt of a pass whose CSV step was not lost. Do not empty it by hand. If it "
+          "is damaged, delete it together with the source's version file, so that everything is pulled again; a "
+          "source without a version file (efw) needs all its CSVs made again instead.")
     A("")
     return "\n".join(L) + "\n"
 

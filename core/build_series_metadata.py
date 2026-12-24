@@ -8,7 +8,7 @@ from the registry (source.name + homepage), library credited second.
 
 Re-runnable + authoritative: the four managed keys are overwritten from the YAML/registry
 on every run; all OTHER existing metadata keys (description, citation, product_id, table,
-…) are left untouched. Run:  python core/build_series_metadata.py
+…) are left untouched. A source with `managed_by` is skipped: its own program writes its texts. Run:  python core/build_series_metadata.py
 """
 from __future__ import annotations
 
@@ -55,6 +55,8 @@ def main() -> None:
     per_source = {}
     for r in rows:
         sid, src = r["series_id"], r["source_id"]
+        if src_meta.get(src, {}).get("managed_by"):
+            continue
         try:
             meta = json.loads(r["metadata"]) if r["metadata"] else {}
         except (ValueError, TypeError):

@@ -20,6 +20,7 @@ import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } f
 import { noValuesDetail } from "./noValues.ts";
 import { json, notFound, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
 import { datesNote } from "./datesNote.ts";
+import { etrNote } from "./seriesHeader.ts";
 
 interface SeriesMeta {
   citation?: string;
@@ -94,6 +95,11 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
     out.description_key = meta.description_key;
   } else if (typeof meta.description === "string" && meta.description) {
     out.description = meta.description;
+  }
+  // The same note as in the CSV header, for a reader who takes the metadata and the bare rows (?raw=1).
+  if (source === "etr") {
+    const had = out.description_key;
+    out.description_key = [...(Array.isArray(had) ? had : had != null ? [had] : []), etrNote(seriesId)];
   }
   if (meta.description_processing != null && meta.description_processing !== "") {
     out.description_processing = meta.description_processing;

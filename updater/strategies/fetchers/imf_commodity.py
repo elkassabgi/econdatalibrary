@@ -59,7 +59,7 @@ def current_vintage(unit):
     """Dataflow version — moves when IMF republishes, including back-revisions that
     rewrite history without extending it. Deliberately NOT a date-tail probe and
     emphatically not anything owned by a third party (R73)."""
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def _period_start(p: str):

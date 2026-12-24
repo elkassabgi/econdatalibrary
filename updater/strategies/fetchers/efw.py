@@ -49,6 +49,11 @@ runner's scratch path, so under AQUEDUCT_BACKEND=r2 the object never reached R2 
 2026-10 footer_diff lists efw as "local_only"). That is about R2 only; it says nothing
 about the self-hosted store, which held efw (2,145/2,145 in the 2026-09-06 store audit).
 
+A STORED EDITION IS SETTLED ONLY AFTER THE CSV STEP (_csv_pending.py, 2026-12-23). A workbook equal to the store reads as
+"nothing to do", so a pass that died between the write and its CSV step left old CSVs that nobody owed. The write is
+now marked first. While the mark stands, an equal workbook is written again and all its series are reported: the CSV
+step reads the file on this runner, and a new cloud runner has none.
+
 DISCOVERY: the page's efotw.org .xlsx links are the candidates. A "Researchers" file is
 preferred, then the newest edition year. No candidate at all -> FALLBACK_XLSX_URL, named in
 the note. Candidates but no single choice (a tie) -> structural, naming the candidates.
@@ -71,6 +76,7 @@ import requests
 from ... import config, blob
 from ..base import Result
 from ._common import Tally, finalize
+from ._csv_pending import CsvPending, csvs_wait
 from ._vintage import UA
 
 SOURCE = "efw"
@@ -135,6 +141,8 @@ def _token(url: str, body: bytes) -> str:
 
 def current_vintage(unit):
     _PROBED.clear()
+    if csvs_wait(config.source_dir(SOURCE), SOURCE):
+        return None                   # a stored edition still waits for its CSVs
     try:
         dl = _download()
     except (_Transient, _Structural):
@@ -154,6 +162,8 @@ def update(unit, since) -> Result:
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "efw.parquet")
     tally = Tally()
+    pending = CsvPending(out_dir, SOURCE)
+    pending.begin(lambda parts: None)                          # efw notes no version: a settled mark only goes
 
     # The stored snapshot, classified EXPLICITLY (not via blob.row_count, which reads 0 for an
     # absent object AND for a failed footer read - the latter would skip every guard).
@@ -225,23 +235,25 @@ def update(unit, since) -> Result:
                                   f"(key, date) points (> {DROP_FLOOR:.0%}), e.g. "
                                   f"{[f'{k}@{d}' for k, d in dropped[:5]]}")
             return finalize(tally, before, None, source=SOURCE)
-        if old.sort_by([("series_key", "ascending"), ("obs_date", "ascending")]).equals(
+        if not pending.parts and old.sort_by([("series_key", "ascending"), ("obs_date", "ascending")]).equals(
                 tbl.sort_by([("series_key", "ascending"), ("obs_date", "ascending")])):
             tally.empty_unit(url)     # the store already holds exactly this snapshot
             return _with_notes(finalize(tally, before, None, source=SOURCE, merged_rows=0), notes)
 
+    pending.replaced("efw", _token(url, body))
+    pending.save()                    # BEFORE the write: once the store holds the edition, only this mark shows the debt
     blob.write_table_atomic(path, tbl)
     if tbl.num_rows > before:
         tally.added_unit(tbl.num_rows - before, url)
     else:
-        tally.revised_unit(url)       # same row count, different values: still a change to derive
+        tally.revised_unit(url)       # same row count, other values or CSVs that are owed: still a change to derive
     maxes = {}
     for k, d in zip(tbl.column("series_key").to_pylist(),
                     tbl.column("obs_date").to_pylist()):
         if k not in maxes or d > maxes[k]:
             maxes[k] = d
-    res = finalize(tally, tbl.num_rows, None, source=SOURCE, merged_rows=tbl.num_rows,
-                   series_cursors={k: v.isoformat() for k, v in maxes.items()})
+    res = pending.result(tally, tbl.num_rows, None, merged_rows=tbl.num_rows,
+                         series_cursors={k: v.isoformat() for k, v in maxes.items()})
     if dropped:
         names = ", ".join(f"{k}@{d}" for k, d in dropped[:_NAMED_DROPS])
         more = f" (+{len(dropped) - _NAMED_DROPS} more)" if len(dropped) > _NAMED_DROPS else ""

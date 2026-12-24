@@ -48,6 +48,9 @@ sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 SRC = "usda"
 
 
+MAX_FAILED_IN_A_ROW = 5
+
+
 def _files():
     return sorted(f.replace(os.sep, "/")
                   for f in glob.glob(os.path.join(ROOT, "data", "clean_full", SRC,
@@ -96,14 +99,19 @@ def _stream(q, files):
 
 
 def main() -> int:
+    from core import csv_proof                                           # noqa: PLC0415
     ap = argparse.ArgumentParser()
     ap.add_argument("--bucket")
     ap.add_argument("--prefix", default="series")
     ap.add_argument("--dry-run", action="store_true")
+    csv_proof.add_missing_ok(ap)
     ap.add_argument("--verify", type=int, default=40,
                     help="byte-compare this many RANDOM tables against the resolver FIRST; "
                          "refuse to write unless every one matches")
     a = ap.parse_args()
+    if a.prefix != "series" and not a.dry_run:
+        print("REFUSING: the served CSVs are under series/; a run under another prefix pays nothing")
+        return 2
 
     import duckdb
     files = _files()
@@ -146,7 +154,7 @@ def main() -> int:
         print("pass --bucket to write")
         return 2
 
-    from core.derive_csv import _put_with_backoff
+    from core.derive_csv import _put_with_backoff, _PutFailed
     from updater import blob as _blob
     import urllib.parse
     # plan step 1: the CSV store - R2 before T0, the self-hosted blob store after it; gzip at rest as before
@@ -158,19 +166,36 @@ def main() -> int:
     # re-entrant for a process that already holds it.
     from updater import writer_lock                                      # noqa: PLC0415
     writer_lock.hold("usda_writer", "tools/derive_usda_bulk.py (a writing run)")
+    started, written = csv_proof.begin(), set()
+    csv_proof.refuse_missing([SRC], a.bucket, os.path.join(ROOT, "data", "clean_full"), a.missing_here_ok)
+    checked = csv_proof.checked(files, a.bucket, os.path.join(ROOT, "data", "clean_full"))
+    csv_proof.forget(SRC)
     q = duckdb.connect(); q.execute("PRAGMA memory_limit='6GB'")
-    put = skipped = 0
+    put = skipped = in_a_row = 0
     for cid, rows in _stream(q, files):
         if cid not in cat:
             skipped += 1                      # a table the catalogue does not offer
             continue
         key = f"{a.prefix}/" + urllib.parse.quote(cid, safe="") + ".csv"
-        _put_with_backoff(store, key, _csv_bytes(rows))
+        try:
+            _put_with_backoff(store, key, _csv_bytes(rows))
+        except _PutFailed as e:
+            print(f"   PUT FAILED {cid}: {str(e)[:160]}", flush=True)
+            in_a_row += 1
+            if in_a_row == MAX_FAILED_IN_A_ROW:                         # each one took minutes of tries
+                print(f"STOPPED: {in_a_row} uploads in a row failed, so the store does not answer", flush=True)
+                break
+            continue
+        in_a_row = 0
+        written.add(cid)
         put += 1
         if put % 5000 == 0:
             print(f"   put {put:,}", flush=True)
     print(f"done: put {put:,} table CSVs; {skipped:,} store tables have no catalogue row")
-    return 0
+    moved = csv_proof.moved(checked, a.bucket)
+    short = csv_proof.finish(SRC, "tools/derive_usda_bulk.py", started, cat, written,
+                             whole=checked is not None and not moved)
+    return 1 if short or moved else 0
 
 
 if __name__ == "__main__":

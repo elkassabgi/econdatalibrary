@@ -91,6 +91,7 @@ def test_unsdg_opens_the_catalogue_read_only(tmp_path, monkeypatch, spy):
     monkeypatch.setattr(m, "MAIN", str(main))
     monkeypatch.setattr(m, "STORE", str(store_file))
     B._route(monkeypatch, B.Store())
+    monkeypatch.setattr(m.csv_proof, "refuse_missing", lambda *a, **k: [])
     monkeypatch.setattr(sys, "argv", ["x", "--bucket", "econ-data", "--threads", "1"])
     assert m.main() == 0
     assert spy == [(os.path.normcase(os.path.realpath(str(main / "data" / "catalog.db"))), False, 120)]
