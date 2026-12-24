@@ -213,7 +213,11 @@ def test_what_was_so_at_the_start_of_the_record_is_named_and_not_red(tmp_path, c
         assert x.res["red"] == [] and "90% or more empty: thin.parquet" in text and "one number in all rows: flat.parquet" in text
 
 
-def test_a_planned_repair_is_one_entry_with_one_limit_for_the_whole_source(w):
+@pytest.mark.parametrize("backwards", [False, True])
+def test_a_planned_repair_is_one_entry_with_one_limit_for_the_whole_source(w, monkeypatch, backwards):
+    """The disk lists the files in any order; the report has them in the order of their names."""
+    listing = vc.LocalStore.files
+    monkeypatch.setattr(vc.LocalStore, "files", lambda s: dict(sorted(listing(s).items(), reverse=backwards)))
     w.write("src", "a2", good_rows())
     w.check()
     lose(w, "a", 400)

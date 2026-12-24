@@ -674,7 +674,7 @@ def run(store, baseline, entries, withheld, *, now=None, acks=(), sources=None, 
         return (not sources or src in sources) and src.lower() not in withheld
 
     listed = {}
-    for key, meta in store.files().items():
+    for key, meta in sorted(store.files().items()):                       # a disk gives them in any order (Linux does)
         sk = split_key(key)
         if sk and judged(sk[0]):
             listed[key] = (sk, meta)
