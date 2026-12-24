@@ -663,6 +663,18 @@ def coverage_lines(state_path: str) -> list:
             + [f"     {sid:38} {refused_text(v)}" for sid, v in sorted(by.items())] + [""])
 
 
+def key_form_lines(rows, now, live=()) -> list:
+    """One line for each source on a key-form hold (updater/health.key_form_hold_of), also for a source that is not live:
+    for those the mail else prints only the name. `rows` are main()'s unit_state rows; [4] is last_error."""
+    from updater.health import ATTENTION_STATUSES, key_form_hold_of       # noqa: PLC0415
+    held = [(r[0], h) for r in rows if r[1] in ATTENTION_STATUSES and (h := key_form_hold_of(r[4], now))]
+    if not held:
+        return ["  key form holds: none", ""]
+    held.sort(key=lambda x: (x[1]["since"], x[0]))
+    return [f"  KEY FORM HOLD (ATTENTION): {len(held)} source(s) that a person must look at"] + [
+        f"     {sid}{'' if sid in live else ' (not live)'}: {' '.join(h['text'].split())}" for sid, h in held] + [""]
+
+
 def read_guard_beat(timeout_s: float = GUARD_BEAT_READ_S):
     """The workstation's guard beat from R2 (tools/guard_heartbeat.py --publish), or {"unreadable": why}.
     It carries the publisher-notice summary, which this CI job cannot see any other way. BOUNDED: the read
@@ -1076,6 +1088,11 @@ def main() -> None:
         _csvq = _csvq + coverage_lines(STATE)
     except Exception as _ce:                                          # noqa: BLE001
         _csvq = _csvq + [f"  catalogue dates: could not be read ({type(_ce).__name__})", ""]
+    try:
+        _csvq = key_form_lines(rows, dt.datetime.now(dt.timezone.utc),
+                               {e["source_id"] for e in (_entries or []) if e.get("live")}) + _csvq
+    except Exception as _ke:                                          # noqa: BLE001
+        _csvq = [f"  key form holds: could not be read ({type(_ke).__name__})", ""] + _csvq
 
     # PAUSED ON PURPOSE: computed once, rendered in both bodies. Their state rows are frozen at the last run, so an
     # old "ok" must not count as current and an old error asks for nothing. An unreadable rule is SAID.
@@ -1379,7 +1396,7 @@ def main() -> None:
     if _csvq:
         notes_html += _note("<b>csv retry queue</b><pre style='margin:4px 0 0;font-size:11.5px;white-space:pre-wrap;'>"
                             + "\n".join(
-                                f"<b style='color:{amber};'>{esc(l.rstrip())}</b>" if "BACKLOG (ATTENTION)" in l
+                                f"<b style='color:{amber};'>{esc(l.rstrip())}</b>" if "(ATTENTION)" in l
                                 else esc(l.rstrip()) for l in _csvq if l.strip()) + "</pre>")
     if _fbroute:                                # the same lines as the text body
         notes_html += _note("<br>".join(esc(l.strip()) for l in _fbroute if l.strip()))

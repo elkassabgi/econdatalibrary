@@ -260,6 +260,15 @@ def test_both_digest_bodies_carry_the_queue_section(tmp_path, monkeypatch, capsy
     assert "<b>csv retry queue</b>" in sent["html"]
 
 
+def test_both_digest_bodies_name_a_key_form_hold_of_a_source_that_is_not_live(tmp_path, monkeypatch, capsys):
+    import html as H
+    err = "KEY FORM HOLD since 2026-12-01T00:00:00+00:00 (seen 2x, last x; no request to IMF before y): a tag changed"
+    sent = _digest(tmp_path, monkeypatch, capsys, [], [("imf_eer_direct", "partial", None, None, err, None)])
+    for name, body in (("TEXT", sent["body"]), ("HTML", H.unescape(sent["html"]))):
+        assert "KEY FORM HOLD (ATTENTION): 1 source(s)" in body, name
+        assert "imf_eer_direct (not live): KEY FORM HOLD since 2026-12-01 (" in body and "): a tag changed" in body, name
+
+
 def test_an_unreadable_queue_is_said_not_shown_empty(tmp_path, monkeypatch, capsys):
     sent = _digest(tmp_path, monkeypatch, capsys, queue_rows=None)      # a state file with no queue table
     assert "csv retry queue: could not be read (LookupError)" in sent["body"]
