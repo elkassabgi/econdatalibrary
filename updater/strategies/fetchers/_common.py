@@ -186,6 +186,13 @@ def capped_urllib3_retry(cap_s: int, **kw):
     return cls(respect_retry_after_header=True, **kw)
 
 
+UNBOOKED_STOP = "the budget stopped this pass"
+_BUDGET_STOP = {"seen": False}
+"""Did a Deadline of this pass answer "spent"? Set by Deadline.spent(), cleared by a new Tally, read by finalize().
+Five fetchers printed that their budget had stopped them and then booked ok or no_change (worldbank_esg 2026-12-16:
+19 of 80 indicators left, booked no_change), so the rest waited a whole cadence."""
+
+
 class Deadline:
     """A wall-clock budget for ONE source, checked between sub-units.
 
@@ -252,7 +259,10 @@ class Deadline:
         self.t0 = time.monotonic()
 
     def spent(self) -> bool:
-        return (time.monotonic() - self.t0) >= self.budget
+        out = (time.monotonic() - self.t0) >= self.budget
+        if out:
+            _BUDGET_STOP["seen"] = True                      # finalize: such a pass never reads clean by silence
+        return out
 
     def elapsed_min(self) -> float:
         return (time.monotonic() - self.t0) / 60.0
@@ -300,6 +310,7 @@ class Tally:
     """Counts the outcome of each sub-unit (endpoint / dataset / series / day) a fetcher attempts."""
 
     def __init__(self):
+        _BUDGET_STOP["seen"] = False                         # a new pass
         self.attempted = 0
         self.added = 0          # total NEW rows merged in
         self.empty = 0          # sub-units that succeeded but had no new data
@@ -555,6 +566,13 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
                       error=(f"{tally.attempted} sub-unit(s) attempted, none failed; "
                              f"{tally.deferred} deferred by budget, not reached in this pass"
                              + _named(tally.deferred_ids) + unlisted + rest))
+    if _BUDGET_STOP["seen"]:
+        # The budget stopped this pass, and the fetcher booked nothing as left. That is a fault of the fetcher, so the
+        # sentence is not the deferral sentence: health lists it for attention, not as a normal rotation.
+        return Result(status="partial", obs=total_rows, last_obs_date=last_obs,
+                      new_vintage="date-tail", series_cursors=series_cursors, merged_rows=merged_rows,
+                      error=(f"{UNBOOKED_STOP} after {tally.attempted} sub-unit(s), and the fetcher did not "
+                             f"say what is left (call tally.deferred_unit)" + unlisted + rest))
     status = "ok" if (tally.added > 0 or tally.revised > 0) else "no_change"
     note = f"+{tally.added} new rows" if tally.added else "no new rows"
     if tally.revised:
@@ -1047,6 +1065,9 @@ class RotationCycle:
             self._prev["resting_since"], self._prev["visited"] = None, []       # _save drops a date of None
         got = self._prev.get("visited")
         self.visited = (set(got) if isinstance(got, list) else set()) & set(self.units)
+        # when the work of the first unit of this cycle began: everything visited was read at or after it
+        self.started = self._prev.get("started_utc") if self.visited else None
+        self._begun = None
         fl = self._prev.get("failing")
         self.failing = ({u: int(n) for u, n in fl.items() if u in set(self.units) and isinstance(n, int)}
                         if isinstance(fl, dict) else {})
@@ -1121,6 +1142,7 @@ class RotationCycle:
     def begin(self, unit) -> None:
         """Mark `unit` in flight before its work starts (see __init__ for why)."""
         self.in_flight = unit
+        self._begun = _dt.datetime.now(_dt.timezone.utc).isoformat()
         self._save(self.visited)
 
     def release(self, unit) -> None:
@@ -1132,8 +1154,10 @@ class RotationCycle:
             self._save(self.visited)
 
     def _save(self, visited, **extra):
-        d = {k: v for k, v in self._prev.items() if k not in ("visited", "failing", "in_flight")}
+        d = {k: v for k, v in self._prev.items() if k not in ("visited", "failing", "in_flight", "started_utc")}
         d.update(extra)
+        if visited and self.started:
+            d["started_utc"] = self.started
         for k in ("closed_over_quarantined", "resting_since"):
             if d.get(k) is None:
                 d.pop(k, None)                           # a clean close clears it (AR-127 P4)
@@ -1177,6 +1201,8 @@ class RotationCycle:
                 self.failing[unit] = self.failing.get(unit, 0) + 1
         else:
             self.failing.pop(unit, None)
+            if not self.visited:
+                self.started = self._begun
             self.visited.add(unit)
 
     def step(self, unit, tally) -> None:
@@ -1187,6 +1213,7 @@ class RotationCycle:
             u, before = self._open
             self._mark(u, self.failures(tally) > before)
         self._open = None if unit is None else (unit, self.failures(tally))
+        self._begun = _dt.datetime.now(_dt.timezone.utc).isoformat()
         if unit is None:
             self._end(tally)
 
@@ -1194,6 +1221,20 @@ class RotationCycle:
         """The one save of such a fetcher, after its merge and its finalize."""
         if not self.close_if_complete(tally):
             self._save(self.visited)
+
+    def forget_if_started_before(self, instant) -> bool:
+        """Un-visit every unit when this cycle began before `instant` (an aware datetime: a release of the publisher), or
+        when nobody wrote down when it began. Else a cycle that ends after the release would read `ok` although most units
+        were asked before it. True: they were forgotten."""
+        if not self.visited:
+            return False
+        try:
+            if _dt.datetime.fromisoformat(self.started) >= instant:
+                return False
+        except (TypeError, ValueError):
+            pass
+        self.forget(self.units)
+        return True
 
     def forget(self, units) -> None:
         """Un-visit `units` whose work turned out to be void - a wholesale outage judged only after the

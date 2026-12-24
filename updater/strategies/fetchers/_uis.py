@@ -154,6 +154,9 @@ def update(source_id: str, unit, since) -> Result:
                       f"{dl.elapsed_min():.1f} min — {done_inds:,}/{len(order):,} "
                       f"indicators done, {len(order) - done_inds:,} deferred to a later "
                       f"pass (resuming after {last_ind!r})", flush=True)
+                # No RotationCycle here: a full sweep takes about one minute, so the pass after a stop asks all again.
+                for ind in order[start:]:
+                    tally.deferred_unit(ind)
                 break
             chunk = order[start:start + _UIS_CHUNK]
             for ind, recs, err in ex.map(fetch, chunk):
@@ -161,6 +164,7 @@ def update(source_id: str, unit, since) -> Result:
                 last_ind = ind
                 if err:
                     failed.append(f"{ind}:{err}")
+                    tally.transient_unit(ind)                # not read: the pass is partial, never ok
                     continue
                 for r in recs:
                     v, y = r.get("value"), r.get("year")

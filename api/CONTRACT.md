@@ -294,7 +294,9 @@ Per dataset, projected from `unit_state` + `source_state` + registry cadence:
     "status": "ok",                       // ok | no_change | partial | transient_fail | discontinued
                                           //   | late | paused | retired  (vocabulary, see Canonical shapes)
     "last_updated": "2026-06-24T00:10:55Z",   // unit_state.last_success_utc
-    "source_date_accessed": "2026-06-24T00:10:55Z",
+    "source_date_accessed": "2026-06-24T00:10:55Z",   // when we last looked at the publisher: the last attempt
+                                          //   of an ok / no_change unit (an annual unit is looked at about once a
+                                          //   week), else the last success. It can be later than last_updated
     "source_version": "<upstream_vintage>",   // unit_state.upstream_vintage (may be null)
     "last_obs_date": "2026-06-23",
     "next_update_expected": "2026-06-25",     // last_success + cadence interval

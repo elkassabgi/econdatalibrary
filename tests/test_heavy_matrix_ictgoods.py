@@ -260,7 +260,7 @@ def test_heavy_uses_the_same_two_secret_names_as_daily(heavy, daily):
     assert problems_same_names_as_daily(heavy, daily) == []
 
 
-def test_the_registry_reader_sees_the_same_list(heavy, tmp_path):
+def test_the_registry_reader_sees_the_same_list(heavy, heavy_text, tmp_path):
     """Drift guard (R349): updater/registry.py reads the list with its own regex over the whole file. On the real
     file it must give the members this test parses out of the setup step."""
     sys.path.insert(0, ROOT)
@@ -269,7 +269,10 @@ def test_the_registry_reader_sees_the_same_list(heavy, tmp_path):
     finally:
         sys.path.remove(ROOT)
     got = registry._paused_run_members(ROOT)["updater-heavy.yml"]
-    assert got == set(matrix_members(heavy)) and MEMBER in got
+    # and the sources that this workflow runs only when `source` names one
+    extra = set(json.loads(re.search(r"EXTRA='(\[[^']*\])'", heavy_text).group(1)))
+    assert extra and not extra & set(matrix_members(heavy))
+    assert got == set(matrix_members(heavy)) | extra and MEMBER in got
 
 
 # ------------------------------------------------------------------ mutants: every check must be able to fail

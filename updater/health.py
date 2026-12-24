@@ -1976,6 +1976,16 @@ def assess(store=None) -> dict:
         values = value_lines(store.db, now)
     except Exception as e:                                               # noqa: BLE001 - said, never an empty section
         values = [f"  published values: could not be read ({type(e).__name__})"]
+    try:
+        from .release_calendar import calendar_lines                     # noqa: PLC0415
+        values += calendar_lines(store.db, now)
+    except Exception as e:                                               # noqa: BLE001 - said, never an empty section
+        values.append(f"  release calendars: could not be read ({type(e).__name__})")
+    try:
+        from .ask_again import ask_again_lines                           # noqa: PLC0415
+        values += ask_again_lines(store.db, now)
+    except Exception as e:                                               # noqa: BLE001 - said, never an empty section
+        values.append(f"  quiet units: could not be read ({type(e).__name__})")
     return {"generated_utc": now.isoformat(timespec="seconds"),
             # stored numbers that became empty, and series without a published number: shown, no verdict changes
             "value_lines": values,
@@ -2169,7 +2179,7 @@ def main():
         return
 
     if report.get("value_lines"):
-        print("published values (information; no verdict changes):")
+        print("published values and release calendars (information; no verdict changes):")
         for line in report["value_lines"]:
             print(line)
     red_only = "--red" in sys.argv
