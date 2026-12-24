@@ -171,6 +171,7 @@ def _keep_digits(rows: str, stored: str, out: str, tmp: str) -> None:
     except duckdb.Error as e:
         raise BulkFault(f"compare with the store: {type(e).__name__}: {str(e)[:120]}") from e
     finally:
+        con.interrupt()                                              # close() waits for the threads of its query
         con.close()
 
 
