@@ -364,7 +364,7 @@ def test_a_second_backup_is_skipped_while_one_runs(rig):
 
 # ---- the live places ---------------------------------------------------------------------------------------
 @pytest.fixture
-def live(rig, monkeypatch):
+def live(rig, monkeypatch, live_checkout):
     """The planted service in the places the tool uses with --live (conftest gives this test its own paths)."""
     data = rig["tmp"] / "live" / "data"
     planted = plant(data / "_plant")
@@ -456,20 +456,32 @@ def test_live_after_the_cutover_reads_under_the_writer_lock(live, monkeypatch):
 HOLDER = r"""
 import sys, time
 sys.path.insert(0, sys.argv[1])
-from core import catalog_path as cp, cutover
-cp.LOCK_PATH, cutover.FLAG_PATH, cp.BUILD_PATH, cp.CHECKOUT_PATH = sys.argv[2:6]
-with cp.writer_lock():
+from core import catalog_path as cp
+with open(sys.argv[2], "a+b") as fh:                # the lock itself: this child is not the live checkout
+    cp._lock(fh)
     print("held", flush=True)
-    time.sleep(float(sys.argv[6]))
+    time.sleep(float(sys.argv[3]))
 """
+
+
+def test_a_backup_from_another_checkout_stops_at_once_with_the_true_reason(live, monkeypatch):
+    """After T0 the real writer_lock() refuses here: a FAILED night with the reason, not a wait and a SKIPPED one."""
+    pathlib.Path(cutover.FLAG_PATH).parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(cutover.FLAG_PATH).write_text("")
+    monkeypatch.setattr(blob, "_code_root", lambda: str(live["tmp"] / "a_worktree"))
+    monkeypatch.setattr(br.time, "sleep", lambda s: pytest.fail("it waited"))
+    with pytest.raises(br.Failed, match="only the live checkout may"):
+        make(live, sources=br.live_sources(), live=True, lock_wait=60)
+    assert folders(live["root"]) == [] and not os.path.exists(catalog_path.LOCK_PATH + ".want")
+    assert not os.path.exists(catalog_path.LOCK_PATH), "refused before the lock file is opened"
 
 
 @pytest.mark.parametrize("seconds,wait,ok", [(60, 0.3, False), (1.5, 60, True)])
 def test_a_held_writer_lock_is_waited_for_then_the_night_is_skipped(live, seconds, wait, ok, monkeypatch):
     monkeypatch.setattr(br.waiting_writer_lock.__wrapped__, "__defaults__", (0.2,))
     want = catalog_path.LOCK_PATH + ".want"
-    p = subprocess.Popen([sys.executable, "-B", "-c", HOLDER, ROOT, catalog_path.LOCK_PATH, cutover.FLAG_PATH,
-                          catalog_path.BUILD_PATH, catalog_path.CHECKOUT_PATH, str(seconds)],
+    os.makedirs(os.path.dirname(catalog_path.LOCK_PATH), exist_ok=True)
+    p = subprocess.Popen([sys.executable, "-B", "-c", HOLDER, ROOT, catalog_path.LOCK_PATH, str(seconds)],
                          stdout=subprocess.PIPE, text=True)
     seen, real = [], time.sleep
     monkeypatch.setattr(br.time, "sleep", lambda s: (seen.append(os.path.exists(want)), real(s)))

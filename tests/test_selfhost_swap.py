@@ -858,7 +858,7 @@ def test_after_t0_a_held_lock_is_waited_for_then_refused(tmp_path, monkeypatch):
     @contextlib.contextmanager
     def held():
         tries.append(1)
-        raise cutover.CutoverRefused("held by the updater")
+        raise cutover.WriterLockHeld("held by the updater")
         yield  # noqa: unreachable
     monkeypatch.setattr(catalog_path, "writer_lock", held)
     monkeypatch.setattr(catalog_path, "LOCK_PATH", str(tmp_path / "writer.lock"))
@@ -882,6 +882,19 @@ def test_after_t0_a_held_lock_is_waited_for_then_refused(tmp_path, monkeypatch):
     assert len(tries) > 1, "it waited and tried again before refusing"
     assert len(seen) > 1 and all(seen), "the marker is written again at each try"
     assert not want.exists(), "and it is gone at the end"
+
+
+def test_after_t0_a_swap_from_another_checkout_stops_at_once_with_the_true_reason(tmp_path, monkeypatch):
+    """The real writer_lock() refuses here (this is not the live checkout): no wait, no .want marker, no "held"."""
+    from core import catalog_path, cutover
+    monkeypatch.setattr(catalog_path, "LOCK_PATH", str(tmp_path / "writer.lock"))
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
+    (tmp_path / "CUTOVER").write_text("")
+    monkeypatch.setattr(swap.time, "sleep", lambda s: pytest.fail("it waited"))
+    with pytest.raises(swap.SwapRefused, match="only the live checkout may") as e:
+        with swap._waiting_writer_lock(1800):
+            pytest.fail("the lock was given")
+    assert "stayed held" not in str(e.value) and [p.name for p in tmp_path.iterdir()] == ["CUTOVER"]
 
 
 def test_a_swap_that_does_not_wait_leaves_another_waiter_s_marker(tmp_path, monkeypatch):

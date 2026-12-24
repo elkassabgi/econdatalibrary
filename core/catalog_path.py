@@ -25,7 +25,7 @@ import sqlite3
 import sys
 import time
 
-from core.cutover import CutoverRefused, is_cut_over
+from core.cutover import CutoverRefused, WriterLockHeld, is_cut_over
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHECKOUT_PATH = os.path.join(ROOT, "data", "catalog.db")
@@ -435,7 +435,7 @@ def writer_lock():
         _lock(fh)
     except OSError:
         fh.close()
-        raise CutoverRefused(f"refused: another process holds the catalogue writer lock {LOCK_PATH}") from None
+        raise WriterLockHeld(f"refused: another process holds the catalogue writer lock {LOCK_PATH}") from None
     _held = fh
     try:
         _recover_hot_journal()
