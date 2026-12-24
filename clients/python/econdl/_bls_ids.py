@@ -61,8 +61,9 @@ def survey_of(native: str) -> str:
     return parse_table(native)[0] if native.startswith(TABLE) else native[:2].lower()
 
 
-def table_id(survey: str, head: "str | None" = None, other: bool = False) -> str:
-    return TABLE + survey + (OTHER if other else "") + (f":{head}" if head else "")
+def table_id(survey: str, other: bool = False) -> str:
+    """The id of a survey's only table. One of several has ":" and its head after it (tools/bls_publish.py unit_sql)."""
+    return TABLE + survey + (OTHER if other else "")
 
 
 class PublicKeys:

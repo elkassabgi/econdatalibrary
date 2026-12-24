@@ -45,6 +45,9 @@ param(
     # R35/R50 false-green this repo already documents for the CLOUD dispatch path, which
     # is why updater-daily.yml grew its own force input). Only meaningful with -Only.
     [switch]   $Force,
+    # After T0, for a small pass that is started by hand (without -IfDue): run the bls CSV sync after it, up to 60 minutes more.
+    # After another pass it does nothing (tools/bls_sync_step.ps1); tools/bls_publish.py sync --apply does it at any time.
+    [switch]   $BlsSync,
     [int]      $MinHours = 20,
     # How long to keep waiting for a window worth using before taking whatever is free. Swept against 14 days
     # of real history: at 30 h the runner settles for a short pass at a busy hour and its end time re-anchors
@@ -870,6 +873,47 @@ if ($noProg.Stamp) {
     Say ("no-progress stamp not written: " + $noProg.Why)
 }
 if (Test-Path $progressSnap) { Remove-Item $progressSnap -ErrorAction SilentlyContinue }
+
+# THE bls CSVs, after T0 only (tools/bls_sync_step.ps1 says what and why). Only in a pass that the guard starts (-IfDue): a pass
+# by hand has the length that its person counts on, and asks for this step with -BlsSync. Inside the lock, because it writes the
+# owed mark that the bls fetcher writes too; after the stamps, so nothing here can change the result of this pass. ONLY AFTER THE
+# SMALL PASS: after the big pass it could hold the lock when the nightly backup starts. It gets 45 minutes, or less when the
+# small pass has less time left (its hard end is in the plan of the passes); under 10 it does not start, and the daily mail says
+# so. Get-BlsSyncPlan has the two special cases: old debt when no time is left, and a pass that was killed at its hard stop, which
+# must be gone first. When the hard limit of the sync ends later than the hard stop of the pass, the hard stop on the disk moves
+# to it, or the WEDGED alarm would name a lock that is in use.
+if ($selfHosted) {
+    if ($IfDue -or $BlsSync) {
+        try {
+            . (Join-Path $PSScriptRoot 'bls_sync_step.ps1')
+            $syncResult = Join-Path $logDir 'bls_sync.last'
+            $syncNot = Get-BlsSyncNotAfter -Pass $passName
+            if (-not $syncNot) {
+                $syncMin = Get-BlsSyncPlan -NowUtc ([DateTime]::UtcNow) `
+                           -Done $passRec.done -EndUtc $passEnd -Day $passDay -Settings $passSettings `
+                           -HardStopped $hardStopped -UpdaterId $proc.Id -SinceUtc $updaterStart `
+                           -Exe $pythonExe -Script (Join-Path $PSScriptRoot 'bls_publish.py') `
+                           -OverdueFile (Join-Path $logDir 'bls_sync.overdue') -Say ${function:Say}
+            }
+            if ($syncNot) {
+                Say $syncNot
+            } elseif ($syncMin -gt 0) {
+                $syncEndUtc = [DateTime]::UtcNow.AddMinutes($syncMin + 15)
+                if ($syncEndUtc -gt $hardDeadlineUtc) {
+                    try {
+                        Set-Content -Path $deadlineFile -Encoding ascii `
+                            -Value ($lockText + ',' + $syncEndUtc.ToString('o', [Globalization.CultureInfo]::InvariantCulture))
+                    } catch { Say ('WARNING: could not write ' + $deadlineFile + ' for the bls sync (' + $_.Exception.Message + ')') }
+                }
+                $null = Invoke-BlsSync -Exe $pythonExe -Script (Join-Path $PSScriptRoot 'bls_publish.py') -Priority $Priority `
+                            -LogFile (Join-Path $logDir ('bls_publish_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log')) -Say ${function:Say} `
+                            -Minutes $syncMin -HardSeconds (60 * ($syncMin + 15)) -ResultFile $syncResult
+            } else {
+                Write-BlsSyncLate -Path $syncResult -Say ${function:Say}
+            }
+        } catch { Say ('BLS SYNC COULD NOT RUN: ' + $_.Exception.Message) }
+    }
+}
 Release-LocalHeavyLock
 
 # PUBLISH WHAT THE LOCAL CRAWLERS FINISHED (tools/publish_local_crawl.py, THE ROUND). Nothing else sends cbs_nl and gus_dbw to

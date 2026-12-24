@@ -158,7 +158,7 @@ def test_the_real_launcher_is_self_hosted_once_the_flag_is_set():
 def test_the_real_launcher_fails_when_one_switch_is_broken(tmp_path, old, new):
     src = open(T.LAUNCHER, encoding="utf-8-sig").read().replace("\r\n", "\n")
     assert src.count(old) == 1, "precondition: the line this test breaks is there, once"
-    for inc in ("cadence_decision.ps1", "pass_priority.ps1"):
+    for inc in ("cadence_decision.ps1", "pass_priority.ps1", "bls_sync_step.ps1"):
         shutil.copy(os.path.join(os.path.dirname(T.LAUNCHER), inc), tmp_path / inc)
     p = tmp_path / "run_local_heavy.ps1"
     p.write_text(src, encoding="utf-8-sig")
@@ -234,7 +234,7 @@ BROKEN = {
 
 
 def _real(tmp_path):
-    for inc in ("cadence_decision.ps1", "pass_priority.ps1"):
+    for inc in ("cadence_decision.ps1", "pass_priority.ps1", "bls_sync_step.ps1"):
         shutil.copy(os.path.join(os.path.dirname(T.LAUNCHER), inc), tmp_path / inc)
     return open(T.LAUNCHER, encoding="utf-8-sig").read().replace("\r\n", "\n")
 

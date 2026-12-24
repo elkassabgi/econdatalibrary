@@ -166,6 +166,16 @@ def test_the_sql_rank_is_the_python_rank(tmp_path):
     assert {c for c in dated if c[0] != "A" or c == "A01"} == set(ids._RANK_OF), "the codes that the store can hold"
 
 
+def test_a_row_that_the_store_holds_two_times_counts_one_time(w):
+    """The old double rows are exact copies. The reader takes them as one row, and so must derive: a copy is not a second value."""
+    write_store(w.store, "cu", [*CU, CU[7], CU[10]])                     # CUSR0000SA0 and CUUA0000XX1
+    write_store(w.store, "ch", [*CH, CH[0]], as_text=False)
+    w.publish()
+    for unit in ("CUSR0000SA0", "CUUA0000XX1", "table:ch:CHU00"):
+        assert w.csv(unit) == derive_csv._series_csv_bytes("bls:" + unit), unit
+    assert len(lines(w.csv("CUSR0000SA0"))) == 2 and len(lines(w.csv("table:ch:CHU00"))) == 3, "the head line and each row once"
+
+
 def test_one_series_holds_its_main_period_only(w):
     assert lines(derive_csv._series_csv_bytes("bls:CUUR0000SA0")) == [
         ["series_id", "obs_date", "value"], ["CUUR0000SA0", "2023-01-01", "299.17"],
@@ -554,7 +564,7 @@ def test_bls_is_asked_without_the_lock_and_everything_is_written_under_it(w, mon
 def test_the_time_limit(w, capsys):
     w.publish()
     write_store(w.store, "cu", CU + [("CUUR0000SA1", "2024-01-01", 7.0, "M01")])
-    assert w.run("sync", "--minutes", "-1") == 1 and "NOT READ" in capsys.readouterr().out
+    assert w.run("sync", "--minutes", "-1") == 5 and "NOT READ" in capsys.readouterr().out
     con = bp.duck(str(w.tmp / "duck"))
     bp.read_survey(con, "cu", str(w.store / "cu.parquet"), {"grain": "series"})
     with pytest.raises(TimeoutError):

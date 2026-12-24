@@ -22,7 +22,7 @@ from collections import Counter
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
 from core import coverage_dates
-from . import config, registry
+from . import bls_waiting, config, registry
 from .error_text import no_request_query
 from .calendars import closed_test, daily_data_clock, holiday_test, weekends_open
 from .state import CSV_DRAIN_ALL, StateStore
@@ -1816,6 +1816,13 @@ def assess(store=None) -> dict:
             attention = [ndh["text"]] + list(attention)
             if health in ("OK", "ROTATING"):
                 health = "ATTENTION"
+        # PUBLIC CSVS OWED (bls after T0): read from the owed mark itself, so a sync that did not run is seen too.
+        waiting = bls_waiting.report(config.source_dir(sid), store.db) if sid == bls_waiting.SOURCE else None
+        last_sync = bls_waiting.last_sync() if sid == bls_waiting.SOURCE else None      # it can fail and owe nothing
+        if waiting or last_sync:
+            attention = [t for t in (last_sync, waiting and waiting["text"]) if t] + list(attention)
+            if health in ("OK", "ROTATING"):
+                health = "ATTENTION"
         if giant_skip_held(e):
             # HELD, never green (see giant_skip_held): the reason PREPENDED like the owed notes because it
             # changes the verdict; a worse verdict (RED-*) stands.
@@ -1911,6 +1918,7 @@ def assess(store=None) -> dict:
             "attention": attention[:10],
             "no_data_hold": ndh,                 # {"since", "age_days", "text"} or None
             "key_form_hold": kfh,                # {"since", "age_days", "text"} or None
+            "csvs_waiting": waiting,             # {"ids" (None = every public one), "since", "text"} or None
             # {"ids", "oldest_days" (None = a row has no stamp), "unstamped"} past CSV_RETRY_BACKLOG_DAYS, else None
             "csv_retry_backlog": ({k: backlog[k] for k in ("ids", "oldest_days", "unstamped")}
                                   if backlog else None),

@@ -630,6 +630,19 @@ def no_data_lines(rows, now, live=()) -> list:
         f"     {sid}{'' if sid in live else ' (not live)'}: {text}" for sid, text in held] + [""]
 
 
+def csvs_waiting_lines(state_path) -> list:
+    """The public bls CSVs that wait for tools/bls_publish.py sync, and a last sync that needs a look (updater/bls_waiting.py);
+    [] when there is neither."""
+    from updater import bls_waiting, config                               # noqa: PLC0415
+    con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
+    try:
+        got = bls_waiting.report(config.source_dir(bls_waiting.SOURCE), con)
+    finally:
+        con.close()
+    lines = [f"  bls: {t}" for t in (bls_waiting.last_sync(), got and got["text"]) if t]
+    return [*lines, ""] if lines else []
+
+
 def csv_retry_lines(groups, now, backlog_of, days) -> list:
     """Text lines for the CSV RETRY QUEUE section: the fleet total, each source's count and oldest age (oldest
     first), the health gate's BACKLOG mark (`backlog_of` is health.csv_retry_backlog_of and `days` its
@@ -1114,6 +1127,10 @@ def main() -> None:
                                 {e["source_id"] for e in (_entries or []) if e.get("live")})
     except Exception as _nde:                                         # noqa: BLE001
         _nodata = [f"  catalogued without data: could not be read ({type(_nde).__name__})", ""]
+    try:
+        _nodata = _nodata + csvs_waiting_lines(STATE)
+    except Exception as _we:                                          # noqa: BLE001
+        _nodata = _nodata + [f"  public bls CSVs that wait: could not be read ({type(_we).__name__})", ""]
     # CSV RETRY QUEUE: computed once, rendered in both bodies. An unreadable queue is SAID, never an empty section.
     try:
         from updater.health import CSV_RETRY_BACKLOG_DAYS, csv_retry_backlog_of  # noqa: PLC0415

@@ -66,6 +66,23 @@ HONEST STATUS (Tally/finalize): each SURVEY is one sub-unit.
   * a 200 Current body (non-trivial) that parses 0 rows, or a
     survey that lists data files but exposes none we can read  -> tally.structural (-> DefinitiveError)
   * an UNCHANGED survey (Last-Modified vintage match)         -> NOT counted (up to date)
+
+THE CSVS AFTER T0 (updater/bls_waiting.py). This fetcher then makes no CSV and hands none over: it writes the changed
+public ids on data/clean_full/bls/_owed_keys.json. After the small desktop pass the launcher starts
+"tools/bls_publish.py sync --apply --minutes 45", which makes them, many from one read of a survey, and takes each id off
+the mark when its CSV is stored. Its codes: 0 all made; 5 not finished, a later pass goes on; 3 a person must act (read the
+lines above it); 1 failed, what it did not make stays owed. Log: logs/bls_publish_*.log.
+  * "PUBLIC CSVS OWED" in health or the daily mail: the number of ids that wait, and since when. It is normal on the day of a
+    large release. If it does not fall from pass to pass, read the newest log.
+  * "THE CSV SYNC of <time>" in health or the mail: the last one failed, needs a person, was cut off, or started with no
+    time left in the small pass because a CSV waited more than 48 hours. The launcher starts the sync only after the small pass,
+    with 45 minutes, or less when that pass has less left (tools/bls_sync_step.ps1); after the big pass and turn 2 never, because
+    the nightly backup needs the lock. This fetcher runs in the big pass, so its CSVs come after the small pass of the
+    next day. "WAS NOT STARTED": the small pass had no time left, or was not done for the day.
+    Or a pass was killed and something of it is left: end that process, then the next sync starts. A pass by hand runs the
+    sync only with -BlsSync.
+  * To make them by hand: the same command, when no desktop pass runs. A kill loses nothing: the rest stays owed.
+  * The series of tools/bls_headline.json are made first.
 """
 from __future__ import annotations
 
@@ -79,7 +96,7 @@ import tempfile
 import pyarrow as pa
 import requests
 
-from ... import config, blob, merge
+from ... import bls_waiting, config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import CURSOR_CAP, Tally, _max_by_key, cursors_from_table, finalize, merge_cursor_map, public_keys
@@ -618,23 +635,25 @@ def _averages(t):
 
 
 def _newest_of(t, want: set) -> dict:
+    """{public id: newest date in t}. `want` is of one survey, and holds its tables of averages or its other ids, never both:
+    so one text at the start of a series id belongs to one id."""
     import pyarrow.compute as pc                                         # noqa: PLC0415
-    whole, groups = [], {}                   # groups: {number of leading characters, None = the full id: {text: ids}}
+    whole, groups = [], {}                   # groups: {number of leading characters, None = the full id: {text: id}}
     for k in want:
         head = bls_ids.parse_table(k)[1] if k.startswith(bls_ids.TABLE) else None
         if head:
-            groups.setdefault(len(head), {}).setdefault(head, []).append(k)
+            groups.setdefault(len(head), {})[head] = k
         elif k.startswith(bls_ids.TABLE):
             whole.append(k)
         else:
-            groups.setdefault(None, {})[k] = [k]
+            groups.setdefault(None, {})[k] = k
     newest = pc.max(t.column("obs_date")).as_py() if whole and t.num_rows else None
     out = {k: newest.isoformat() for k in whole if newest is not None}
     for n, names in groups.items():
         key = t.column("series_id") if n is None else pc.utf8_slice_codeunits(t.column("series_id"), 0, n)
         g = pa.table({"k": key, "obs_date": t.column("obs_date")})
         g = g.filter(pc.is_in(g.column("k"), value_set=pa.array(sorted(names), key.type)))
-        out.update({i: d for x, d in _max_by_key(g, key_col="k").items() for i in names[x]})
+        out.update({names[x]: d for x, d in _max_by_key(g, key_col="k").items()})
     return out
 
 
@@ -673,6 +692,16 @@ def _closed_debts() -> dict:
     from ... import registry                                             # noqa: PLC0415
     entry = next((e for e in registry.load().get("sources", []) if e.get("source_id") == SOURCE), {})
     return entry.get("csv_debt_closed") or {}
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def keep(mark, owed: set, waits: dict) -> bool:
+    """The mark in the middle of a pass: what this pass owes and what waits for sync."""
+    every = owed | waits.keys()
+    return mark.save(OWED if every else None, every)
 
 
 def _changed_public(before: dict, new: dict) -> set:
@@ -743,8 +772,15 @@ def update(unit, since) -> Result:
     mark = OwedMark(out_dir, SOURCE)
     # The unit's obs_count is the sum of the surveys the LAST pass touched, never the store's size, so the row count
     # cannot settle an absent mark: 1 only says "a store exists", and a store without a mark owes every public series.
-    _owes, _keys, _ = mark.debt(1)
+    _owes, _keys, _m = mark.debt(1)
     owed = set(public) if _keys is ALL else set(_keys) & public
+    # AFTER T0 tools/bls_publish.py sync makes every bls CSV, many from one read (updater/bls_waiting.py). What an earlier pass
+    # owes then waits for sync: it is no reason to read a survey again here, and this Result hands nothing over.
+    sync_pays = bls_waiting.on()
+    waits = bls_waiting.times(owed, _m, _now()) if sync_pays else {}
+    mark.since = waits
+    if sync_pays:
+        owed = set()
     left = [] if _keys is ALL else sorted(set(_keys) - public)
     if left:                                  # its CSV has no public address any more, so nothing can pay it
         print(f"[{SOURCE}] WARNING: {len(left):,} owed id(s) are no longer in the catalogue and are not owed any "
@@ -752,7 +788,7 @@ def update(unit, since) -> Result:
     # Owed ids whose survey WAS read and holds no row of them. There is nothing to make a CSV from, but a catalogued
     # series without data is a fault that a person must see: they stay owed. They do not force a read of their survey;
     # a row that arrives with a later file pays them.
-    rowless = {k for k in mark.unread if k in owed}
+    rowless = {k for k in mark.unread if k in owed or k in waits}
     cannot: dict[str, str] = {}        # {survey: why this pass cannot make its owed CSVs, though no download failed}
     public_last: dict[str, str] = {}   # {public series read in this pass: its newest date}
     unnamed = 0                        # series merged in this pass that have no catalogue row, so no CSV
@@ -928,7 +964,7 @@ def update(unit, since) -> Result:
                 # diagnosis sat somewhere a reader had to know to look.
                 tally.transient_unit(f"{sv}: merge refused — {str(e)[:140]}")
                 if here:                              # merge refuses before it writes: nothing new is owed
-                    mark.save(OWED if owed else None, owed)
+                    keep(mark, owed, waits)
                 self_dups = _preexisting_dups(path)
                 if self_dups > 0:
                     _record_dataop(out_dir, sv, self_dups, str(e)[:160])
@@ -938,7 +974,10 @@ def update(unit, since) -> Result:
                             else _changed_public(stored_public, new_public))
             if here:
                 owed |= changed_here
-                mark.save(OWED if owed else None, owed)      # a failed save leaves "merging": every series is owed
+                if sync_pays:
+                    for k in changed_here:
+                        waits.setdefault(k, _now())
+                keep(mark, owed, waits)                      # a failed save leaves "merging": every series is owed
                 for k, d, _p in (*stored_public, *new_public):      # an ended series is in the store, not in the tail
                     public_last[k] = max(d, public_last.get(k, d))
                 if by_merge:
@@ -992,7 +1031,11 @@ def update(unit, since) -> Result:
                          error=note)
 
     # THE CHANGED SET. Owed series whose survey was not read in this pass stay on the mark for a later one.
-    res.changed_keys = {k: public_last[k] for k in sorted(owed) if k in public_last}
+    res.changed_keys = {} if sync_pays else {k: public_last[k] for k in sorted(owed) if k in public_last}
+    if sync_pays:
+        print(f"[{SOURCE}] public series changed: {len(owed):,} of {len(public):,}; {len(waits):,} wait for tools/bls_publish.py "
+              f"sync", flush=True)
+    owed |= waits.keys()
     # Above CURSOR_CAP the public dates are left out: changed_keys, which has no cap, still decides the CSVs, but such a
     # pass does not refresh the freshness rows of those series.
     if len(public_last) <= CURSOR_CAP:
@@ -1025,7 +1068,7 @@ def update(unit, since) -> Result:
             why[k] = "its survey holds no row of it"
         elif k in nodata:
             why[sv] = "no stored file of this survey"
-        else:
+        elif not sync_pays:                                              # else: it waits for sync, and that is no fault
             why[sv] = failed.get(sv) or cannot.get(sv) or "not read in this pass"
             late.add(sv)
     mark.note_unread(why)
@@ -1048,6 +1091,6 @@ def update(unit, since) -> Result:
         mark.hand_over(res, set(res.changed_keys), rest)
     elif rest:
         mark.save(OWED, rest)
-    elif _owes:
+    elif _owes or owed:
         mark.save(None)
     return res
