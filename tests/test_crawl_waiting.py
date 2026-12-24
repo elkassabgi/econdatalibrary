@@ -251,8 +251,10 @@ def test_a_lost_mark_is_written_again_and_the_newer_marks_stay(rig, source, caps
         assert set(R.owed_areas(str(w))[0]) == {"1"}
     with pytest.raises(SystemExit, match="REFUSED"):
         rig.run("restore-mark", source, "--apply")
+    for p in w.glob("*.parquet"):                                           # a data file alone is a reason to refuse;
+        os.remove(p)                                                        # the marks alone must be one too
     now = listing(w)
-    with pytest.raises(SystemExit, match="REFUSED"):                        # the newer marks are still the newer ones
+    with pytest.raises(SystemExit, match="REFUSED"):
         rig.run("prepare", source, "--renew", "--apply")
     assert listing(w) == now
 
@@ -495,6 +497,22 @@ def test_check_counts_the_istat_flows_that_are_asked_again_whole(rig, capsys):
     capsys.readouterr()
     assert rig.run("check", "istat") == 0, "it is no fault"
     assert "2 flow(s) have fewer rows" in (said := capsys.readouterr().out) and "GONE, SHORT" in said
+
+
+def test_istat_a_preparation_while_the_file_is_written_stops_the_replace(rig):
+    s = rig.store("istat")
+    parquet(s / "1_1_A.parquet")
+    old = (s / "1_1_A.parquet").read_bytes()
+    m.use_folder(co.begin("istat"))
+    real = pq.write_table
+
+    def write(*a, **kw):
+        real(*a, **kw)
+        rig.run("prepare", "istat", "--apply")
+    rig.mp.setattr(m.pq, "write_table", write)
+    with pytest.raises(co.FolderChanged):
+        m.write_flow("1_1_A", {("k", dt.date(2020, 12, 31)): 1.0})
+    assert (s / "1_1_A.parquet").read_bytes() == old
 
 
 def test_no_mark_of_istat_goes_into_the_store_after_a_preparation_in_its_run(rig):

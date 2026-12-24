@@ -152,6 +152,7 @@ def test_a_lost_file_and_an_empty_answer_are_settled_after_one_try(rig, capsys, 
         _flow_file(rig, "A", 31)
     elif file != "none":
         if file.endswith("gaps"):
+            (rig.out / "_sliced_done.json").write_text("[]")                # a flow with gaps has no done mark
             (rig.out / "_sliced_gaps.json").write_text('{"A": {"windows": ["x"], "tries": 1, "last": "2020-01-01T00:00:00"}}')
         (rig.out / "A.parquet").write_bytes(b"PAR1 cut")
     before = (rig.out / "A.parquet").read_bytes() if file != "none" else None
