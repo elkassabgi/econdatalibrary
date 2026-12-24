@@ -52,12 +52,20 @@ import requests
 
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
+from ...notes import STOPPED_NOTE
 from ..base import Result
 from ._common import Tally, finalize
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com",
       "Accept": "application/json"}
 API = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service"
+# FiscalData's own list of its tables, one request: for each the day of its last update and its rhythm.
+META_URL = "https://api.fiscaldata.treasury.gov/services/dtg/metadata/"
+# Most days that a table of this rhythm may stand still before it is called stopped. Wide on purpose: on 2026-12-24 the
+# 180 tables that we hold gave 9 names with these limits, and each of the 9 had been still for ten weeks or more.
+STILL_DAYS = {"daily": 14, "weekly": 28, "monthly": 62, "quarterly": 140, "semi-annually": 280, "annually": 430}
+# A later version ends a table only when it was updated so many days after it: for a time both can live side by side.
+VERSION_DAYS = 28
 PAGE_SIZE = 10000          # API hard cap
 MAX_ATTEMPTS = 6
 TIMEOUT = 90
@@ -244,6 +252,47 @@ def _fetch_rows(sess, endpoint, date_field, since_date):
     return out, structural_zero
 
 
+def _stopped(listed, held, today) -> tuple:
+    """(tables of `held` that stand still as "leaf (day of the last update)", tables of `held` that are not in the list).
+
+    WHY: on 2026-10-16 the auction, FRN and TIPS tables got successors with a new address. The old ones still answer, with
+    their old rows, so every pass ended well and brought nothing (seen on 2026-12-24).
+    A table stands still when it is older than its rhythm allows, or when its own dataset has a later version of it
+    (`<leaf>_v2`) that was updated VERSION_DAYS after it or more: "As Needed" is no rhythm. What the publisher itself calls discontinued is
+    not named: that is known and ended."""
+    seen, still = {}, []
+    for d in listed:
+        for a in d.get("apis") or []:
+            e = str(a.get("endpoint_txt") or "").strip("/").removeprefix("services/api/fiscal_service/")
+            day = _parse_date(a.get("last_updated"))
+            if e and day:
+                seen[e] = (day, str(a.get("update_frequency") or "").strip().lower(), d)
+    if not seen:
+        raise TransientError("treasury: the publisher's list names no table")
+    for e in sorted(set(held) & set(seen)):
+        day, rhythm, d = seen[e]
+        if "discontinued" in rhythm or "discontinued" in str(d.get("title")).lower():
+            continue
+        newer = any(n.startswith(e + "_v") and n[len(e) + 2:].isdigit() and (s[0] - day).days >= VERSION_DAYS
+                    for n, s in seen.items() if s[2] is d)
+        if newer or (today - day).days > STILL_DAYS.get(rhythm, 10 ** 6):
+            still.append(f"{_leaf(e)} ({day})")
+    return still, sorted(set(held) - set(seen))
+
+
+def _stopped_note(sess, held, tally) -> str:
+    """The text for the note. One try with a short wait: the rows of the pass are written, and nothing may hold them up.
+    Only a fault of the request or of the list is caught here. The hard limit of the unit goes through."""
+    try:
+        r = sess.get(META_URL, timeout=(10, 30))
+        r.raise_for_status()
+        still, gone = _stopped(r.json(), held, dt.date.today())
+    except (requests.RequestException, TransientError, ValueError, TypeError, AttributeError) as e:
+        return f"{STOPPED_NOTE} the publisher's list of tables could not be read ({type(e).__name__}), not checked"
+    tally.not_listed("treasury", gone)
+    return f"{STOPPED_NOTE} {len(still)} of {len(held)} tables, last updated on: {', '.join(still)}" if still else ""
+
+
 def _build_table(endpoint, date_field, out_cols, rows):
     """Assemble a table: series_key, obs_date, then each data column as string.
     out_cols is the UNION of the file's existing data columns and any NEW keys present
@@ -392,8 +441,12 @@ def update(unit, since) -> Result:
     # no_change — NOT a break. Real structural breaks are caught precisely per-endpoint
     # via tally.structural_unit() (a 200 with a real envelope but 0 rows on a FULL
     # fetch). So raise the floor above the cube count so it never false-positives.
-    return finalize(tally, total, maxd, source="treasury", series_cursors=cursors,
-                    empty_window_floor=len(pfiles) + 1)
+    note = _stopped_note(sess, [fmap[f] for f in pfiles if f in fmap], tally)
+    res = finalize(tally, total, maxd, source="treasury", series_cursors=cursors,
+                   empty_window_floor=len(pfiles) + 1)
+    if note:
+        res.error = f"{res.error}; {note}"
+    return res
 
 
 def _existing_max(path) -> str | None:
