@@ -16,6 +16,12 @@
  "key_prefix": "FAO_GR",
  "note": "Rice-cultivation emissions, served by GCE. 323 ids (52.4%) reproduce (native-gas 72255 Rice CH4 + area harvested) and auto-update. Tail: dropped implied-EF (72245) and CO2eq classes (R403 GWP-basis class). row_filters pins Source='FAO TIER 1'.",
  "restrict_to_published": true,
+ "known_labels": {
+  "*": [
+   "FAO TIER 1",
+   "UNFCCC"
+  ]
+ },
  "row_filters": {
   "Source": "FAO TIER 1"
  },
