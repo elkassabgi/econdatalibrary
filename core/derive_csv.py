@@ -1404,6 +1404,7 @@ def main() -> None:
         rows = _apply_only(rows, a.only)
         owed = _only_ids(a.only)
 
+    from econdl._resolve import NoNumbers                              # noqa: PLC0415
     if a.dry_run:
         ok = miss = 0
         diffs = 0
@@ -1444,6 +1445,9 @@ def main() -> None:
                     except OSError:
                         pass
                 continue
+            except NoNumbers as e:
+                print(f"  NO CSV {str(e)[:160]}")
+                continue
             except Exception as e:  # store-coverage gaps error loudly, never silently skipped
                 miss += 1
                 print(f"  SKIP(unresolvable) {sid}: {str(e)[:80]}")
@@ -1482,7 +1486,7 @@ def main() -> None:
     # at ~10 concurrent PUTs (measured with a bulk upload of bea).
     from updater import blob as _blob                                  # noqa: PLC0415
     store = _blob.csv_store(a.bucket, pool=(a.workers + 4) if a.workers > 8 else None)
-    written, left_alone = set(), set()
+    written, left_alone, no_number = set(), set(), set()
 
     if a.shard:
         try:
@@ -1593,6 +1597,8 @@ def main() -> None:
                 _derive_and_put(store, key, sid)
             except _PutFailed as e:
                 return ("put_failed", sid, str(e)[:160])
+            except NoNumbers:
+                return ("no_number", sid, None)
             except Exception as e:                           # noqa: BLE001
                 return ("miss", sid, str(e)[:80])
             return ("put", sid, None)
@@ -1609,6 +1615,8 @@ def main() -> None:
                         if kind == "put":
                             up += 1
                             written.add(sid)
+                        elif kind == "no_number":
+                            no_number.add(sid)           # nothing to write, and no error: finish() counts it
                         elif kind == "put_failed":
                             put_failed += 1
                             print(f"  PUT FAILED {sid}: {err}", flush=True)
@@ -1631,6 +1639,9 @@ def main() -> None:
             except _PutFailed as e:
                 put_failed += 1
                 print(f"  PUT FAILED {sid}: {str(e)[:160]}")
+                continue
+            except NoNumbers:
+                no_number.add(sid)                           # nothing to write, and no error: finish() counts it
                 continue
             except Exception as e:                           # noqa: BLE001
                 miss += 1
@@ -1667,7 +1678,8 @@ def main() -> None:
     # A proof needs EVERY file compared, and only the --only check does that: a run without --only looks at a sample.
     part = bool(a.limit or a.shard or not a.only or moved or (proof is not None and proof.vouched))
     short = [src for src, ids in sorted(by_src.items()) if csv_proof.finish(
-        src, "core.derive_csv", started, ids, written, left_alone, whole=not part and ids >= all_of.get(src, {None}))]
+        src, "core.derive_csv", started, ids, written, left_alone, whole=not part and ids >= all_of.get(src, {None}),
+        no_number=no_number)]
     if put_failed:
         # an upload failure fails the run: the store did not take what was derived (R1211)
         raise SystemExit(f"{put_failed:,} derived CSV(s) could not be written to the store - re-run them")
