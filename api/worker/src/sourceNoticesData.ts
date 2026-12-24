@@ -115,7 +115,36 @@ export const SOURCE_NOTICES: Record<string, SourceNotice | SourceNotice[]> = {
     "title": "Data warning: some tables of this source hold months, quarters and years in one series.",
     "text": "In such a table our file gives the figures of a month, a quarter, a half-year and a year the same name in the column series_id. So one series can have two values for one date, for example January and the first quarter. In at least one table (83817NED) both half-years stand on 1 July, and in another (84954NED) several weeks stand on one date. This stays so until we have read a table again from the publisher. In the new file each frequency has its own series_id: one frequency, mostly the finest one, keeps the old series_id, and each other one has a mark in it, for example :period_type=JJ for years, :period_type=KW for quarters and :period_type=HJ for half-years. The id and the download address of a table do not change.",
     "action": "If your code selects rows by series_id, look for the marks: without them it finds no yearly or quarterly rows in a new file, and gets no error. In a file without marks, do not use a series that has more than one value for a date, and look at the time between the dates before you use a series as monthly or quarterly."
-  }
+  },
+  "ons_uk": [
+    {
+      "title": "Data warning: this table has only the yearly values.",
+      "text": "The ONS table also has quarters and months. Our import program did not read them, so they are missing in our file. The yearly values were the same as those of ONS on 24 December 2026.",
+      "action": "Take the quarters and months from ONS (ons.gov.uk). When the repair is live, the text in the column series_id changes for this table: it then also names the frequency. If your code selects rows by series_id, you must change it. This warning stays until the repair is live.",
+      "scope": {
+        "ids": "ons_uk#1"
+      },
+      "series": 3
+    },
+    {
+      "title": "Data warning: this table ends in 1993, and ONS has later years.",
+      "text": "ONS gives the later periods as financial years, up to 2020-21. Our import program did not read them, so they are missing in our file. The values from 1977 to 1993 were the same as those of ONS on 24 December 2026.",
+      "action": "Take the later periods from ONS (ons.gov.uk). This warning stays until the repair is live.",
+      "scope": {
+        "ids": "ons_uk#2"
+      },
+      "series": 1
+    },
+    {
+      "title": "Data warning: the dates in this table are wrong.",
+      "text": "Every value has the date 31 December. The true week, day or month is only in the text of the column series_id. The values were the same as those of ONS on 24 December 2026.",
+      "action": "Do not use the column obs_date. Take the period from the text in series_id, or use the table of ONS (ons.gov.uk). When the repair is live, the period stands in obs_date and is no longer in series_id. If your code selects rows by series_id, you must change it. This warning stays until the repair is live.",
+      "scope": {
+        "ids": "ons_uk#3"
+      },
+      "series": 9
+    }
+  ]
 };
 
 /** The ids of each notice whose scope has a list: one id in a line, and its own words and its mark after a tab each. */
@@ -128,5 +157,8 @@ export const NOTICE_IDS: Record<string, string> = {
   "hagstofa#2": "hagstofa:ICE:Atvinnuvegir:fyrirtaeki:skradfyrirtaeki:2_skraningar:FYR02104.px\nhagstofa:ICE:Samfelag:launogtekjur:3_tekjur:1_tekjur_skattframtol:TEK01003.px",
   "stat_estonia#1": "stat_estonia:EE:Lepetatud_tabelid:Majandus. Arhiiv:Valiskaubandus. Arhiiv:VK200.PX\nstat_estonia:EE:Lepetatud_tabelid:Majandus. Arhiiv:Valiskaubandus. Arhiiv:VK201.PX\nstat_estonia:EE:Lepetatud_tabelid:Majandus. Arhiiv:Valiskaubandus. Arhiiv:VK2011.PX\nstat_estonia:EE:Lepetatud_tabelid:Sotsiaalelu. Arhiiv:Tooturg. Arhiiv:TT121.PX\nstat_estonia:EE:Lepetatud_tabelid:Sotsiaalelu. Arhiiv:Tooturg. Arhiiv:TT122.PX",
   "statfin#1": "statfin:tyonv:12tc.px",
-  "statfin#2": "statfin:vtp:152i.px"
+  "statfin#2": "statfin:vtp:152i.px",
+  "ons_uk#1": "ons_uk:output-in-the-construction-industry\nons_uk:retail-sales-index-all-businesses\nons_uk:retail-sales-index-large-and-small-businesses",
+  "ons_uk#2": "ons_uk:tax-benefits-statistics",
+  "ons_uk#3": "ons_uk:faster-indicators-shipping-data\nons_uk:house-prices-local-authority\nons_uk:online-job-advert-estimates\nons_uk:traffic-camera-activity\nons_uk:uk-spending-on-cards\nons_uk:weekly-deaths-age-sex\nons_uk:weekly-deaths-health-board\nons_uk:weekly-deaths-local-authority\nons_uk:weekly-deaths-region"
 };
