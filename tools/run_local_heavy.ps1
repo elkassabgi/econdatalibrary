@@ -910,7 +910,7 @@ Release-LocalHeavyLock
 # does not start it.
 if (-not $Only) {
     $pubHours = '6'
-    if ($selfHosted) { $pubHours = '2' }     # after T0 it holds the single writer lock from its first write to its end
+    if ($selfHosted) { $pubHours = '2' }     # after T0 it takes the single writer lock for one table at a time
     $pubLog = Join-Path $logDir ('publish_local_crawl_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log')
     try {
         $pubArgs = @('-u', '-B', 'tools\publish_local_crawl.py', '--source', 'all', '--round', '--apply', '--max-hours', $pubHours)
