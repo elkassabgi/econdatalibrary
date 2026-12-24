@@ -1,6 +1,6 @@
 """The value check must go red on each planted fault, and must stay quiet on a normal day.
 
-The first part shows what the update path does today (merge.merge_and_write): it accepts every one of these faults.
+The first part shows what the merge does with such faults: what the merge guard refuses, and what still passes.
 The second part plants each fault in a small store and runs the real check, two days in a row, over it.
 Nothing here touches the network or a path outside tmp_path.
 """
@@ -74,14 +74,17 @@ def w(tmp_path):
     return x
 
 
-# ---------------------------------------------------------------- 1. what the update path does today
+# ---------------------------------------------------------------- 1. what the merge does
 @pytest.mark.parametrize("fault", ["empty over real", "NaN over real", "zero over real"])
-def test_merge_today_replaces_real_values_and_says_nothing(tmp_path, fault):
+def test_the_merge_guard_refuses_what_the_rows_and_the_date_do_not_show(tmp_path, fault):
     p = str(tmp_path / "x.parquet")
     merge.merge_and_write(p, table(good_rows()))
     v = {"empty over real": None, "NaN over real": NAN, "zero over real": 0.0}[fault]
-    n, last = merge.merge_and_write(p, table([(k, d, v) for k, d, _ in good_rows()]))     # no exception
-    assert n == 1190 and last == "2026-11-01"                                             # rows and date look healthy
+    bad = table([(k, d, v) for k, d, _ in good_rows()])
+    with pytest.raises(DefinitiveError, match="merge guard"):
+        merge.merge_and_write(p, bad)
+    assert vc.real(vc.full_profile(pq.ParquetFile(p), "2026-12-23", True)) == 1190         # the old file stays
+    pq.write_table(bad, p)                                # written by another way: rows and dates look healthy
     pf = vc.full_profile(pq.ParquetFile(p), "2026-12-23", True)
     assert vc.real(pf) == 0 or pf["zero"] == 1190
 

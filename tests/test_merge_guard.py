@@ -412,3 +412,75 @@ def test_a_stored_forecast_does_not_switch_the_empty_period_rule_off(store):
     refused(store, [(f"S{i:03d}", dt.date(2023, 5, 1), None) for i in range(30)], "memory", "new period")
     write(store, [(f"S{i:03d}", dt.date(2089, 1, 1), None) for i in range(30)], "memory")   # an empty slot among forecasts
     refused(store, [(f"S{i:03d}", dt.date(2091, 1, 1), None) for i in range(30)], "memory", "new period")
+
+
+# ---------------------------------------------------------------- every write path of merge.py asks the guard
+class Injected:
+    """The store handle that merge_and_write takes as `blob`."""
+    def __init__(self, data):
+        self.data, self.puts = data, 0
+
+    def get(self, _path):
+        return self.data
+
+    def put_atomic(self, _path, data):
+        self.data, self.puts = data, self.puts + 1
+
+
+def _paths(p, rows, stored):
+    """{name of the path: call}. `stored`: the bytes of the stored file, or None when there is none."""
+    t, big = table(rows), {"in_memory_max_new_rows": 0, "batch_rows": 97}
+    f, copy = p.parent.parent / "incoming.parquet", p.parent.parent / "copy.parquet"
+    pq.write_table(t, f)
+    out = {"memory": lambda: merge.merge_and_write(str(p), t),
+           "overwrite": lambda: merge.merge_and_write(str(p), t, mode="overwrite"),
+           "sorted on disk, a table": lambda: merge.merge_and_write_bounded(str(p), t, **big),
+           "sorted on disk, a file": lambda: merge.merge_and_write_bounded(str(p), new_path=str(f), **big),
+           "small input of the bounded merge, a table": lambda: merge.merge_and_write_bounded(str(p), t),
+           "small input of the bounded merge, a file": lambda: merge.merge_and_write_bounded(str(p), new_path=str(f))}
+    if stored is not None:
+        copy.write_bytes(stored)
+        out["sorted on disk, a copy of the stored file"] = lambda: merge.merge_and_write_bounded(
+            str(p), new_path=str(f), stored_copy=str(copy), **big)
+    for mode in ("merge", "overwrite"):
+        def injected(mode=mode):
+            s = Injected(stored)
+            try:
+                return merge.merge_and_write(str(p), t, mode=mode, blob=s)
+            finally:
+                assert s.data == stored and not s.puts
+        out[f"an injected store, {mode}"] = injected
+    return out
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_every_write_path_refuses_a_planted_file(store, first):
+    if first:
+        store.unlink()
+    before = None if first else store.read_bytes()
+    paths = _paths(store, change(good(), 1200, None), before)
+    assert len(paths) == (8 if first else 9)
+    for name, call in paths.items():
+        with pytest.raises(mg.ValuesRefused, match="not one value" if first else "would become empty"):
+            pytest.fail(f"{name}: written {call()}")
+        assert [x.name for x in store.parent.iterdir()] == ([] if first else [store.name]), name
+        assert first or store.read_bytes() == before, name
+
+
+def test_no_other_place_in_merge_publishes_a_file():
+    """A new write path must ask the guard and must be in _paths: this list is what those paths cover."""
+    import ast
+    import inspect
+    found = []
+    for f in ast.parse(inspect.getsource(merge)).body:
+        calls = [n for n in ast.walk(f) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+        name = getattr(f, "name", "?")
+        asked = [n.lineno for n in calls if n.func.attr == "check" and getattr(n.func.value, "id", "") == "watch"]
+        for n in calls:
+            by = getattr(n.func.value, "id", "")
+            if n.func.attr in ("write_table_atomic", "put_atomic", "commit_local_file", "publish_file", "upload_file",
+                               "put_object") or by in ("os", "shutil") and n.func.attr in ("replace", "rename", "move", "copyfile"):
+                found.append((name, n.func.attr))
+                assert asked and min(asked) < n.lineno, (name, n.func.attr, "publishes before the guard is asked")
+    assert sorted(found) == [("merge_and_write", "put_atomic"), ("merge_and_write", "write_table_atomic"),
+                             ("merge_and_write_bounded", "commit_local_file")]
