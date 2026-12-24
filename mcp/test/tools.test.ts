@@ -133,6 +133,22 @@ test("search: no result is not presented as proof of absence", async () => {
   const r = await call("search_econ_series", { query: "zzqq" });
   assert.match(r.text, /^0 series match "zzqq"\. No result is not proof/);
 });
+test("search: an answer without a list of results is an error, not 'no series'", async () => {
+  for (const body of [{}, { total: 0 }, { total: 3, results: null }, { results: { a: 1 } }, null, []]) {
+    stub({ "/v1/catalog": () => json(body) });
+    const r = await call("search_econ_series", { query: "prices" });
+    assert.ok(r.isError && /could not be read/.test(r.text) && !/series match/.test(r.text), JSON.stringify(body));
+  }
+});
+test("the 5xx answers that the contract defines are relayed; any other one is not described", async () => {
+  for (const [code, status] of [["not_migrated", 501], ["resolver_empty", 502], ["data_unavailable", 502]] as const) {
+    stub(seriesRoutes("a:b", () => json({ error: code, detail: "why" }, status)));
+    const r = await call("get_econ_series", { series_id: "a:b" }, KEY);
+    assert.ok(r.isError && r.text.includes(`HTTP ${status} (${code} — why)`) && !/Try again later/.test(r.text), r.text);
+  }
+  stub(seriesRoutes("a:b", () => json({ error: "other", detail: "why" }, 502)));
+  assert.doesNotMatch((await call("get_econ_series", { series_id: "a:b" }, KEY)).text, /other|why/);
+});
 test("search: the source list being unreadable does not block a search", async () => {
   stub({ "/v1/sources": () => json({}, 404), "/v1/catalog": () => json({ total: 0, results: [] }) });
   assert.equal((await call("search_econ_series", { query: "prices", source: "istat" })).isError, false);
@@ -879,6 +895,14 @@ test("refusals and failures that name the source carry it too", async () => {
   const failed = await call("search_econ_series", { query: "prices", source: "marked" });
   assert.equal(failed.isError, true);
   assert.ok(failed.text.startsWith(HEAD));
+  // an answer that cannot be read says nothing about the series, but the source is still named
+  for (const body of [{}, { total: 0 }, null]) {
+    stub({ "/v1/sources": () => json(TWO), "/v1/catalog": () => json(body) });
+    const unread = await call("search_econ_series", { query: "prices", source: "marked" });
+    assert.ok(unread.isError && unread.text.startsWith(HEAD) && /could not be read/.test(unread.text), JSON.stringify(body));
+    assert.equal(said(unread.text), 1);
+    assert.doesNotMatch((await call("search_econ_series", { query: "prices", source: "plain" })).text, /DATA WARNING/);
+  }
   stub({ "/v1/sources": () => json(TWO) });
   const near = await call("search_econ_series", { query: "prices", source: "mark" });
   assert.match(near.text, /Close matches: marked/);
