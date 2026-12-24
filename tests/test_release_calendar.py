@@ -361,6 +361,33 @@ def test_a_release_that_is_not_read_and_a_calendar_nobody_looks_at_are_said(monk
     assert RC.calendar_lines(store.db, NOW + dt.timedelta(days=3)) == []
 
 
+def test_a_no_change_after_a_release_that_was_read_is_nothing(monkeypatch, store):
+    """12-24: ok, the release was read. 12-27: a pass by hand finds nothing new. Not due, and no line in the mail."""
+    _serve(monkeypatch, GOOD)
+    later = "2026-12-27T03:00:00+00:00"
+    us, now = _us(later, status="no_change"), dt.datetime(2026, 12, 28, 3, 0, tzinfo=UTC)
+    store.db.execute("INSERT INTO unit_state(source_id, unit_id, last_success_utc, status) VALUES('bea','_all',?,'no_change')", (later,))
+
+    def run(ts, status, sid="bea"):
+        store.db.execute("INSERT INTO runs(ts_utc, source_id, unit_id, status) VALUES(?,?,'_all',?)", (ts, sid, status))
+    run("2026-12-23T15:29:59+00:00", "ok")                       # before the release counts as out
+    run("2026-12-24T05:00:00+00:00", "partial")
+    run("2026-12-24T05:00:00+00:00", "ok", "eia")
+    v = RC.verdict(ENTRY, us, now, store.db)
+    RC.note(store.db, "bea", v, now)
+    assert v["due"] and "nothing new was there" in RC.calendar_lines(store.db, now)[0]
+    run("2026-12-24T05:00:00+00:00", "ok")
+    assert not RC.verdict(ENTRY, us, now, store.db)["due"] and RC.calendar_lines(store.db, now) == []
+
+
+@pytest.mark.parametrize("us", [None, {}, {"last_success_utc": None, "last_attempt_utc": READ_BEFORE, "status": "partial"}])
+def test_a_unit_that_never_succeeded_tells_the_fetcher_too(monkeypatch, store, us):
+    _serve(monkeypatch, GOOD)
+    unit = Unit(source_id="bea", unit_id="_all", strategy="extend_by_date", cadence="monthly", out_paths=["bea"], config={})
+    orchestrate._tell_release(unit, us, store, ENTRY, NOW, True)
+    assert unit.config["release_ready_utc"] == (OUT + RC.GRACE).isoformat()
+
+
 # ---- the registry
 
 def test_the_registry_entry_of_bea_is_valid_and_names_the_releases():

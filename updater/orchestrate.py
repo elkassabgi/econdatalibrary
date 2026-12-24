@@ -1077,7 +1077,7 @@ def _keep_release_note(unit, store, entry, v, now) -> None:
 def _tell_release(unit, us, store, entry, now, dry) -> None:
     """Before a pass: tell the fetcher from when on the newest release counts as out, whatever made the unit due."""
     try:
-        v = release_calendar.verdict(entry, us or {"last_success_utc": "1970-01-01T00:00:00+00:00"}, now)
+        v = release_calendar.verdict(entry, us or {}, now, store.db)
         if v is None or release_calendar.is_daily(entry):
             return
         if v["released"]:
@@ -1093,7 +1093,7 @@ def _release_due(unit, us, store, entry, now, announce, dry) -> bool:
     when the unit's own rule says no. announce: say it, and (not in a dry run) keep it for the mail. An error is said and
     means "no": this too must never end the run."""
     try:
-        v = release_calendar.verdict(entry, us, now)
+        v = release_calendar.verdict(entry, us, now, store.db)
         if v is None:
             return False
         if announce:

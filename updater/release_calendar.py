@@ -191,8 +191,16 @@ def is_daily(entry) -> bool:
     return "daily_at" in ((entry or {}).get("release_calendar") or {})
 
 
-def verdict(entry, us, now) -> "dict | None":
-    """None: the entry names no calendar. Else {"due", "problem", "release", "released"}."""
+def _read_by_an_ok_pass(db, source_id, ready) -> bool:
+    """Did a pass that ended after `ready` end as ok? A later no_change (a pass by hand) then says nothing about the release;
+    unit_state holds only the status of the last pass."""
+    return db.execute("SELECT 1 FROM runs WHERE source_id=? AND status='ok' AND ts_utc>=? LIMIT 1",
+                      (source_id, ready.isoformat())).fetchone() is not None
+
+
+def verdict(entry, us, now, db=None) -> "dict | None":
+    """None: the entry names no calendar. Else {"due", "problem", "release", "released"}. db: the state, for the passes before
+    the last one."""
     block = (entry or {}).get("release_calendar")
     if block is None:
         return None
@@ -207,7 +215,8 @@ def verdict(entry, us, now) -> "dict | None":
     if at is None:
         return out
     ready = at + GRACE
-    if _instant((us or {}).get("last_success_utc")) >= ready and us.get("status") != "no_change":
+    if _instant((us or {}).get("last_success_utc") or "1970-01-01T00:00:00+00:00") >= ready and (
+            us.get("status") != "no_change" or (db is not None and _read_by_an_ok_pass(db, entry["source_id"], ready))):
         return out
     tried = (us or {}).get("last_attempt_utc")
     tried = _instant(tried) if tried else None
@@ -249,6 +258,6 @@ def calendar_lines(db, now) -> list:
                              "FROM unit_state WHERE source_id=?", (sid,)).fetchone()
             if not (row and row[0]) or _instant(row[0]) < _instant(released) + GRACE:
                 out.append(f'  {sid}: the release "{name}" of {str(released)[:10]} is NOT READ YET')
-            elif row[1]:
+            elif row[1] and not _read_by_an_ok_pass(db, sid, _instant(released) + GRACE):
                 out.append(f'  {sid}: we looked after the release "{name}" of {str(released)[:10]}, and nothing new was there')
     return out
