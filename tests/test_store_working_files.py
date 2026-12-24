@@ -637,7 +637,7 @@ def test_an_old_slice_is_removed_and_never_reused(tmp_path, two_slices):
     base = str(tmp_path / "x.stage")
     _put(tmp_path, "x.stage.slice00.parquet", _table([9]))
     with open(base + ".slices.json", "w", encoding="utf-8") as fh:
-        json.dump({"token": "v1", "windows": 2}, fh)
+        json.dump({"token": "v1", "pin": ing.pin_signature(SRC), "windows": 2}, fh)
     ing._pull_sliced("EER", "IMF.STA", SRC, base, 0, resume_token="v1")
     assert len(two_slices) == 2 and not os.path.exists(base + ".slice00.parquet")
 
@@ -698,7 +698,7 @@ def test_a_slice_of_another_version_cannot_be_reused_by_the_second_run_of_this_v
     base = str(tmp_path / "x.stage")
     pq.write_table(_table([9]), base + ".slice01.part")
     with open(base + ".slices.json", "w", encoding="utf-8") as fh:
-        json.dump({"token": "v1", "windows": 2}, fh)
+        json.dump({"token": "v1", "pin": ing.pin_signature(SRC), "windows": 2}, fh)
     real = ing._pull_streamed
     with monkeypatch.context() as m:
         m.setattr(ing, "_pull_streamed", lambda u, f, a, s, part, n: real(u, f, a, s, part, n) if "slice00" in part
