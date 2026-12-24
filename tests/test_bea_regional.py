@@ -245,16 +245,55 @@ def test_the_build(tmp_path, capsys, monkeypatch):
     _old(old, [("3:00000", 2021, 1.0), ("3:00000", 2022, 2.5), ("432:47079", 2021, 0.0), ("432:47079", 2023, 0.0),
                ("432:47079", 2025, 7.0), ("9:47079", 2021, 0.0), ("3:00000", 2023, None), ("432:47079", 2021, None)])
     os.link(os.path.join(old, "CAX1.parquet"), os.path.join(old, "CAX8.parquet"))
-    assert B.main(["--zips", zips, "--out", out, "--old", old]) == 0
+    assert B.main(["--zips", zips, "--out", out, "--old", old, "--old-day", "2026-06-30"]) == 0
     assert "without a new one: ['CAX8']" in capsys.readouterr().out
     b = json.load(open(os.path.join(out, "_build.json"), encoding="utf-8"))["CAX1"]
     assert b["old"] == {"stored": 8, "same": 3, "other_number": 1, "empty_now": 2, "empty_now_was_not_zero": 1, "number_now": 1,
-                        "not_in_new": 1}
+                        "not_in_new": 1, "not_in_new_was_not_zero": 0}
+    assert b["keep_stored"] is False
     assert (b["lines"], b["periods"], b["series"], b["rows"], b["marks"]) == (3, 5, 2, 10, 2)
     assert b["sha256"] == B.sha256(os.path.join(out, "CAX1.parquet"))
     assert pq.read_table(os.path.join(out, "_series", "CAX1.parquet")).num_rows == 2
     with pytest.raises(SystemExit, match="not empty"):
         B.main(["--zips", zips, "--out", out])
+
+
+def test_an_older_edition_never_replaces_a_stored_table(tmp_path, capsys, monkeypatch):
+    """The zip is of 2024, the stored rows are of 2026 and have a newer number (PRGDP and TASUMMARY on 2026-12-24)."""
+    monkeypatch.setattr(R, "EXPECTED", frozenset(["CAX1"]))
+    zips, old, new = str(tmp_path / "z"), str(tmp_path / "old"), str(tmp_path / "new")
+    _zip(zips, GOOD.replace("December  2, 2026-- new statistics for 2025.", "July 31, 2024."))
+    _old(old, [("3:00000", 2021, 1.0), ("3:00000", 2026, 6.0)])
+    run = ["--zips", zips, "--old", old, "--old-day", "2026-06-30"]
+    assert B.main([*run, "--out", new]) == 1
+    assert "STOPPED: older editions that --keep-stored does not name: ['CAX1']" in capsys.readouterr().out
+    assert os.listdir(os.path.join(new, "_series")) == [] and sorted(os.listdir(new)) == ["_older", "_series"]
+    assert B.main([*run, "--out", new + "2", "--keep-stored", "CAX1"]) == 0
+    assert sorted(os.listdir(new + "2")) == ["_build.json", "_older", "_series"]
+    assert sorted(os.listdir(os.path.join(new + "2", "_older"))) == ["CAX1.parquet", "_series"]
+    assert json.load(open(os.path.join(new + "2", "_build.json"), encoding="utf-8"))["CAX1"]["keep_stored"] is True
+    for bad in (["--old", old], ["--old-day", "2026-06-30"], ["--keep-stored", "CAX1"]):
+        with pytest.raises(SystemExit, match="belong together"):
+            B.main(["--zips", zips, "--out", str(tmp_path / "x"), *bad])
+
+
+SAME = {"stored": 9, "same": 9, "other_number": 0, "empty_now": 3, "empty_now_was_not_zero": 0, "number_now": 0, "not_in_new": 4,
+        "not_in_new_was_not_zero": 0}
+
+
+@pytest.mark.parametrize("release, change, want", [
+    ("July 31, 2024.", {}, False),                                      # old, but every number is the same
+    ("July 31, 2024.", {"other_number": 1}, True),
+    ("July 31, 2024.", {"not_in_new_was_not_zero": 1}, True),
+    ("July 31, 2024.", {"empty_now_was_not_zero": 1}, True),
+    ("July 31, 2024.", {"number_now": 1}, True),
+    ("June 30, 2026-- revised.", {"other_number": 1}, False),           # the same day: a revision
+    ("June 29, 2026-- revised.", {"other_number": 1}, True),
+    ("in 2027.", {"other_number": 1}, True),                            # no day that can be read
+    ("July 32, 2027.", {"other_number": 1}, True),
+])
+def test_is_older(release, change, want):
+    assert B.is_older(release, {**SAME, **change}, dt.date(2026, 6, 30)) is want
 
 
 def test_a_refused_table_or_a_part_leaves_no_build_file(tmp_path, capsys, monkeypatch):

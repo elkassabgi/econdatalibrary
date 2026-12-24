@@ -1,6 +1,7 @@
 """Build the BEA Regional tables from BEA's zip files into a NEW, EMPTY folder. It changes no store, catalogue or website.
 
-    python tools/build_bea_regional.py --zips FOLDER --out NEW [--old COPIES] [--only TABLE ...]
+    python tools/build_bea_regional.py --zips FOLDER --out NEW [--old COPIES --old-day YYYY-MM-DD [--keep-stored TABLE ...]]
+                                       [--only TABLE ...]
 
 NEW gets <table>.parquet (series_key, obs_date, value, value_note), _series/<table>.parquet (the names for the titles) and, only
 when every table was built, _build.json: for each table lines, periods, series, rows, release, sha256 of the file.
@@ -8,14 +9,21 @@ when every table was built, _build.json: for each table lines, periods, series, 
 --old COPIES: copies of the stored files, with the older key '<LineCode>:<GeoFips>'. Each stored row is looked up in the new
 table, and the counts are printed and kept in _build.json: same, empty now, a number now, other number, not in the new table.
 A stored table that has no new one is named.
+--old-day: the day on which the stored files were read from BEA. BEA does not make every zip again: on 2026-12-24 the zips of
+the 19 PRGDP tables were of July 2024 and those of TASUMMARY1 and 2 of November 2024, and the stored rows were newer (they
+have 2023). A table whose zip was released before that day AND that would lose or change a stored number other than 0 is an
+OLDER EDITION: it goes to _older/ and never to NEW, and the build fails with its name. --keep-stored names the tables for which
+that is known: the stored table stays, as a whole. Two editions are never mixed in one table.
 
-EXIT CODE: 0 = all tables. 1 = a table was refused, or the tables in the zips are not the EXPECTED ones (nothing is built). 4 = --only: a part, no _build.json."""
+EXIT CODE: 0 = all tables. 1 = a table was refused, or is an older edition and not in --keep-stored, or the tables in the zips are not the EXPECTED ones (nothing is built). 4 = --only: a part, no _build.json."""
 from __future__ import annotations
 
 import argparse
 import hashlib
+import datetime as dt
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -30,6 +38,22 @@ def sha256(path: str) -> str:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def released(text: str) -> "dt.date | None":
+    """The day of a release text ('July 31, 2024.', 'December 2, 2026-- new statistics ...'); None = no day at its start."""
+    m = re.match(r"([A-Z][a-z]+ [0-9]{1,2}, [0-9]{4})(?![0-9])", text)
+    try:
+        return dt.datetime.strptime(m[1], "%B %d, %Y").date() if m else None
+    except ValueError:
+        return None
+
+
+def is_older(release: str, old: dict, old_day: dt.date) -> bool:
+    """An older edition than the stored one? A release without a day counts as an old one."""
+    day = released(release)
+    return (day is None or day < old_day) and any(
+        old[k] for k in ("other_number", "empty_now_was_not_zero", "number_now", "not_in_new_was_not_zero"))
+
+
 def compare(old_path: str, new_path: str, table: str) -> dict:
     """The stored rows of a table against the new ones. A difference of less than 1 in 10 million is the same number."""
     import duckdb                                                        # noqa: PLC0415
@@ -40,14 +64,16 @@ def compare(old_path: str, new_path: str, table: str) -> dict:
             "count(*) FILTER (WHERE n.series_key IS NOT NULL AND n.value IS NULL AND o.value IS NOT NULL), "
             "count(*) FILTER (WHERE n.value IS NULL AND o.value <> 0 AND n.series_key IS NOT NULL), "
             "count(*) FILTER (WHERE n.value IS NOT NULL AND o.value IS NULL), "
-            "count(*) FILTER (WHERE abs(n.value - o.value) > 1e-7 * greatest(abs(n.value), abs(o.value))) "
+            "count(*) FILTER (WHERE abs(n.value - o.value) > 1e-7 * greatest(abs(n.value), abs(o.value))), "
+            "count(*) FILTER (WHERE n.series_key IS NULL AND o.value <> 0) "
             "FROM read_parquet(?) o LEFT JOIN read_parquet(?) n "
             "ON n.series_key = ? || ':' || o.series_key AND n.obs_date = o.obs_date", [old_path, new_path, table]).fetchone()
     finally:
         con.close()
-    stored, absent, empty, empty_nonzero, number, other = map(int, q)
+    stored, absent, empty, empty_nonzero, number, other, absent_nonzero = map(int, q)
     return {"stored": stored, "same": stored - absent - empty - number - other, "other_number": other, "empty_now": empty,
-            "empty_now_was_not_zero": empty_nonzero, "number_now": number, "not_in_new": absent}
+            "empty_now_was_not_zero": empty_nonzero, "number_now": number, "not_in_new": absent,
+            "not_in_new_was_not_zero": absent_nonzero}
 
 
 def main(argv=None) -> int:
@@ -55,8 +81,12 @@ def main(argv=None) -> int:
     ap.add_argument("--zips", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--old")
+    ap.add_argument("--old-day", type=dt.date.fromisoformat)
+    ap.add_argument("--keep-stored", nargs="*", default=[])
     ap.add_argument("--only", nargs="*")
     a = ap.parse_args(argv)
+    if (a.old is None) != (a.old_day is None) or (a.keep_stored and a.old is None):
+        sys.exit("--old and --old-day belong together, and --keep-stored needs them")
     where = R.tables(a.zips)
     if not where:
         sys.exit(f"no table in {a.zips}")
@@ -74,7 +104,7 @@ def main(argv=None) -> int:
     os.makedirs(os.path.join(a.out, "_series"), exist_ok=True)
     if os.listdir(a.out) != ["_series"] or os.listdir(os.path.join(a.out, "_series")):
         sys.exit(f"--out {a.out} is not empty")
-    done, refused = {}, []
+    done, refused, older = {}, [], []
     for t in sorted(where):
         try:
             d = R.read_table(*where[t])
@@ -91,10 +121,21 @@ def main(argv=None) -> int:
         old = os.path.join(a.old, t + ".parquet") if a.old else None
         if old and os.path.exists(old):
             done[t]["old"] = compare(old, path, t)
+            done[t]["keep_stored"] = is_older(d["release"], done[t]["old"], a.old_day)
+            if done[t]["keep_stored"]:
+                older.append(t)
+                for part in ("", "_series"):
+                    os.makedirs(os.path.join(a.out, "_older", part), exist_ok=True)
+                    os.replace(os.path.join(a.out, part, t + ".parquet"), os.path.join(a.out, "_older", part, t + ".parquet"))
         print(t, {k: v for k, v in done[t].items() if k not in ("sha256", "title")}, flush=True)
     print(f"tables {len(where)}, built {len(done)}, refused {refused}; series {sum(x['series'] for x in done.values()):,}, "
           f"rows {sum(x['rows'] for x in done.values()):,}")
-    if refused:
+    if older:
+        print(f"older editions than the stored tables, not to be used ({len(older)}, now in _older/): {older}")
+    unknown = sorted(set(older) - set(a.keep_stored))
+    if unknown:
+        print(f"STOPPED: older editions that --keep-stored does not name: {unknown}")
+    if refused or unknown:
         return 1
     if a.only is not None:
         return 4
