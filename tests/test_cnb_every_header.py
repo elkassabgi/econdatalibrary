@@ -441,7 +441,7 @@ def test_a_failed_upload_after_the_write_is_said(world, capsys):
 def test_the_csv_text_is_the_one_of_the_publisher_of_csvs(world, tmp_path, monkeypatch):
     from core import derive_csv
     from econdl import _resolve
-    monkeypatch.setattr(_resolve, "resolve", lambda sid: argparse.Namespace(tidy_ok=True, parquet_path=""))
+    monkeypatch.setattr(_resolve, "resolve", lambda sid: argparse.Namespace(source="cnb", tidy_ok=True, parquet_path=""))
     monkeypatch.setattr(_resolve, "read_native", lambda res: None)
     sid = "CNB_FX:HUF_CZK"
     rows = sorted((d, v) for (k, d), v in world.new.items() if k == sid)
