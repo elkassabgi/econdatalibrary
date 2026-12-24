@@ -18,9 +18,16 @@
 - The series CSVs are deleted WITHOUT an archive copy, because they can be made again from the archived parquet files. A source
   with CSVs and no parquet file is refused.
 
-If such a source must go because of its licence, its CSVs are the only copy, and the owner must say yes to their loss first. Then:
-`python tools/delist_source_rows.py <source> --purge-csv-prefix ""` (dry run, then `--apply`) deletes the CSVs, and after that
-`retire_source.py` is no longer refused and takes the rest.
+If such a source must go because of its licence, its CSVs are the only copy, and the owner must say yes to their loss first:
+
+1. `python tools/delist_source_rows.py <source> --purge-csv-prefix=` is a dry run. It prints how many CSVs have no other copy.
+   Nothing stands after the `=`: that means every CSV of the source. (PowerShell 5.1 drops a separate `""`.)
+2. The owner says yes to the loss of that number of CSVs.
+3. The same command with `--only-copy-agreed "<who agreed, and when>" --apply` deletes them. Without that text `--apply` is refused.
+   The text goes into the removal log (`agreed`). Before T0 there is no such log: keep the text with the record of the removal.
+4. After that `retire_source.py` is no longer refused and takes the rest.
+
+For a source that has parquet files, `--purge-csv-prefix` does not check that each CSV is in them.
 
 ## The rows are not gone after it
 
