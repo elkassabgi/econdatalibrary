@@ -19,7 +19,7 @@ sys.path.insert(0, ROOT)
 from updater.errors import DefinitiveError  # noqa: E402
 from updater.strategies.fetchers import adb  # noqa: E402
 
-HEAD = "DATAFLOW,FREQ,INDICATOR,ECONOMY_CODE,TIME_PERIOD,OBS_VALUE,UNIT,UNIT_MULT,DECIMALS,FOOTNOTE\n"
+HEAD = "DATAFLOW,FREQ,INDICATOR,ECONOMY_CODE,TIME_PERIOD,OBS_VALUE,UNIT,UNIT_MULT,DECIMALS,BASE_YEAR,FOOTNOTE\n"
 ERROR = '<?xml version="1.0"?>\n<message:Error><common:Text>Invalid indicator</common:Text></message:Error>'
 
 
@@ -33,7 +33,7 @@ class Adb:
 
     def __init__(self):
         self.t = {n: {(f"I_{n}", "PHI"): {2023: 1.0, 2024: 2.0}} for n in adb.TABLES}
-        self.bad, self.asked, self.unit, self.mult = {}, [], {}, {}
+        self.bad, self.asked, self.unit, self.mult, self.base = {}, [], {}, {}, {}
 
     def get(self, url, headers=None, timeout=None):
         assert url.startswith("https://kidb.adb.org/api/v5/") and url.endswith("/A..?format=sdmx-csv"), url
@@ -41,7 +41,7 @@ class Adb:
         self.asked.append(name)
         if name in self.bad:
             return Reply(*self.bad[name])
-        return Reply(200, HEAD + "".join(f'ADB:DF_{name}(1.0),A,{i},{e},{y},{v},{self.unit.get(i, "USD")},{self.mult.get((i, e), 6)},1,"a note, with a comma"\n'
+        return Reply(200, HEAD + "".join(f'ADB:DF_{name}(1.0),A,{i},{e},{y},{v},{self.unit.get(i, "USD")},{self.mult.get((i, e), 6)},1,{self.base.get((i, e, y), "")},"a note, with a comma"\n'
                                          for (i, e), s in self.t[name].items() for y, v in s.items()))
 
 
@@ -279,13 +279,29 @@ def test_a_change_of_the_multiplier_is_listed_and_named(world):
     assert not (world.dir / "_unit_changes.json").exists() and "another unit" not in r.error       # the first time nothing is known
     world.t["NA"][GDP], world.mult = {2003: 1.0}, {GDP: 9}
     r = adb.update(None, None)
-    assert "1 series of ADB have another unit or multiplier" in r.error
+    assert "1 series of ADB have another unit" in r.error
     assert json.load(open(world.dir / "_unit_changes.json"))["NGDP_XDC:PHI"][:2] == ["USD 6", "USD 9"]
     assert json.load(open(world.dir / "_units.json"))["NGDP_XDC:PHI"] == "USD 9"
     del world.t["NA"][GDP]                               # a series without an answer keeps its last unit
     r = adb.update(None, None)
-    assert "another unit" not in (r.error or "") and json.load(open(world.dir / "_units.json"))["NGDP_XDC:PHI"] == "USD 9"
+    assert "1 series of ADB have another unit" in r.error  # named until a person empties the list
+    assert json.load(open(world.dir / "_units.json"))["NGDP_XDC:PHI"] == "USD 9"
     assert len(json.load(open(world.dir / "_unit_changes.json"))) == 1
+    (world.dir / "_unit_changes.json").write_text("{}")
+    assert "another unit" not in (adb.update(None, None).error or "")
+
+
+def test_the_base_years_stand_beside_the_unit(world):
+    world.put("EO_NA", {GDP: {2003: 1.0, 2004: 2.0}})
+    world.t["NA"] = {GDP: {2003: 1.0, 2004: 2.0}}
+    world.base = {(*GDP, 2003): "2015", (*GDP, 2004): "2010"}
+    adb.update(None, None)
+    assert json.load(open(world.dir / "_units.json"))["NGDP_XDC:PHI"] == "USD 6 2010; 2015"
+    world.base = {(*GDP, 2003): "2020", (*GDP, 2004): "2020"}
+    adb.update(None, None)
+    world.base = {(*GDP, 2003): "2021", (*GDP, 2004): "2021"}
+    adb.update(None, None)
+    assert json.load(open(world.dir / "_unit_changes.json"))["NGDP_XDC:PHI"][:2] == ["USD 6 2010; 2015", "USD 6 2021"]     # what is public stays named
 
 
 def test_a_short_answer_is_not_used(world):
