@@ -112,6 +112,52 @@ def test_the_next_pass_then_completes_the_table_WITH_the_aggregate(tmp_path, mon
     assert s["obs"] == 103 and s["spans"] == 1, s
 
 
+class _Ended(BaseException):
+    """The process ends here: no handler of the crawler may run."""
+
+
+def _end_in_the_middle_of_write(monkeypatch, number, wanted):
+    """The write number `number` of a document that `wanted` accepts puts half of its bytes on the disk; then the process ends."""
+    real, seen = json.dump, []
+
+    def dump(doc, fh, **kw):
+        if wanted(doc):
+            seen.append(1)
+            if len(seen) == number:
+                text = json.dumps(doc, **kw)
+                fh.write(text[:len(text) // 2])
+                fh.flush()
+                raise _Ended()
+        return real(doc, fh, **kw)
+    monkeypatch.setattr(mod.json, "dump", dump)
+
+
+def test_a_process_that_ends_inside_a_checkpoint_keeps_the_one_before(tmp_path, monkeypatch):
+    d = str(tmp_path)
+    rows = {p: _rows(p, 30) for p in ("P1", "P2", "P3")}
+    with monkeypatch.context() as m:
+        _install(m, rows, titles_ok=True, parts=list(rows))
+        _end_in_the_middle_of_write(m, 2, lambda doc: "pidx" in doc)
+        with pytest.raises(_Ended):
+            mod.ingest_table("T", "t", d, "2026-09-02T00:00:00")
+    s = _state(d)                                             # a cut checkpoint raises here
+    assert (s["ckpt"]["parts"], s["ckpt"]["written"], s["ckpt"]["part_val"]) == (1, 30, "P2"), s["ckpt"]
+    calls = _install(monkeypatch, rows, titles_ok=True, parts=list(rows))
+    mod.ingest_table("T", "t", d, "2026-09-02T00:00:00")
+    assert _state(d)["obs"] == 90
+    assert not [c for c in calls if c.startswith("P1:")], f"the table started again from zero: {calls}"
+
+
+def test_a_process_that_ends_inside_the_broken_list_keeps_the_one_before(tmp_path, monkeypatch):
+    d = str(tmp_path)
+    mod.mark_broken(d, "A", 500, "x")
+    with monkeypatch.context() as m:
+        _end_in_the_middle_of_write(m, 1, lambda doc: "B" in doc)
+        with pytest.raises(_Ended):
+            mod.mark_broken(d, "B", 500, "y")
+    assert list(mod.load_broken(d)) == ["A"]
+
+
 def test_a_partition_boundary_does_not_checkpoint_rows_that_are_still_in_memory(tmp_path, monkeypatch):
     """R626: parts/written describe DISK. Declaring a partition done while its rows are
     buffered loses them to anything that drops the buffer - the rewind, or a guard kill."""

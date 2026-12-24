@@ -94,8 +94,7 @@ def mark_broken(out_dir: str, table_id: str, status: int, reason: str) -> None:
     entry = reg.get(table_id) or {"first_seen": now}
     entry.update(status=status, reason=reason, last_seen=now)
     reg[table_id] = entry
-    with open(_broken_path(out_dir), "w", encoding="utf-8") as f:
-        json.dump(reg, f, indent=1, sort_keys=True)
+    write_json(_broken_path(out_dir), reg, indent=1, sort_keys=True)
     log(f"  {table_id}: recorded as upstream-broken ({status}); "
         f"will not be retried for {BROKEN_RECHECK_DAYS} days")
 
@@ -177,6 +176,16 @@ def replace_file(tmp: str, dst: str) -> None:
             if not left:
                 raise
             time.sleep(REPLACE_WAIT_S)
+
+
+def write_json(path: str, doc: dict, **kw) -> None:
+    """Whole or not at all: a process that ends in the middle leaves the file of the step before. A cut checkpoint
+    cannot be read, and then the table starts again from zero; a cut list of broken tables reads as empty."""
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(doc, f, **kw)
+        f.flush()
+        os.fsync(f.fileno())
+    replace_file(path + ".tmp", path)
 
 
 def end_of_round(out_dir: str, tables: list, started_utc: str) -> None:
@@ -2021,9 +2030,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         pidx += 1
         skip = 0
         last_ckpt_skip = 0
-        with open(ckpt_path, "w") as f:
-            json.dump({"rule": DATE_RULE, "skip": 0, "parts": parts, "written": written, "pidx": pidx,
-                       "part_val": partitions[pidx] if pidx < len(partitions) else None}, f)
+        write_json(ckpt_path, {"rule": DATE_RULE, "skip": 0, "parts": parts, "written": written, "pidx": pidx,
+                               "part_val": partitions[pidx] if pidx < len(partitions) else None})
     while pidx < len(partitions):
         part_val = partitions[pidx]
         flt = ""
@@ -2177,8 +2185,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             parts += 1
             written += len(all_vals)
             all_keys, all_dates, all_vals = [], [], []
-            with open(ckpt_path, "w") as f:
-                json.dump({"rule": DATE_RULE, "skip": skip, "parts": parts, "written": written, "pidx": pidx}, f)
+            write_json(ckpt_path, {"rule": DATE_RULE, "skip": skip, "parts": parts, "written": written, "pidx": pidx})
             last_ckpt_skip = skip
             log(f"    {table_id}: flushed {written:,} obs (part {parts}, skip={skip:,}), date rule {DATE_RULE}")
         elif rows_since_ckpt >= FLUSH_ROWS:
@@ -2195,8 +2202,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                 f"(period_col={period_col!r}) — check the parser before trusting this run")
             # buffer empty (sparse stretch) but many source rows scanned — persist
             # the skip offset so a reboot doesn't re-scan them (no part to write).
-            with open(ckpt_path, "w") as f:
-                json.dump({"rule": DATE_RULE, "skip": skip, "parts": parts, "written": written, "pidx": pidx}, f)
+            write_json(ckpt_path, {"rule": DATE_RULE, "skip": skip, "parts": parts, "written": written, "pidx": pidx})
             last_ckpt_skip = skip
         if len(rows) < PAGE:
             # short page = end of THIS partition, not necessarily the table
@@ -2230,9 +2236,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         #   * a fetch error mid-table wrote a checkpoint with NO `part_val`, so the very
         #     resume-by-value protection added for R626 was absent on exactly the path that
         #     produces most checkpoints.
-        with open(ckpt_path, "w") as f:
-            json.dump({"rule": DATE_RULE, "skip": skip, "parts": parts, "written": written, "pidx": pidx,
-                       "part_val": partitions[pidx] if pidx < len(partitions) else None}, f)
+        write_json(ckpt_path, {"rule": DATE_RULE, "skip": skip, "parts": parts, "written": written, "pidx": pidx,
+                               "part_val": partitions[pidx] if pidx < len(partitions) else None})
         log(f"  WARNING {table_id}: fetch failed at skip={skip:,}; "
             f"{written:,} obs checkpointed for resume next run")
         return 0
@@ -2386,8 +2391,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         # what a human reads to see what is wrong (R626).
         reg = load_broken(out_dir)
         reg.pop(table_id, None)
-        with open(_broken_path(out_dir), "w", encoding="utf-8") as f:
-            json.dump(reg, f, indent=1, sort_keys=True)
+        write_json(_broken_path(out_dir), reg, indent=1, sort_keys=True)
         log(f"  {table_id}: cleared from {BROKEN_FILE} - it crawled")
     _clear_vintage(out_dir, REFUSED_FILE, table_id)
     if table_id in load_accepts(out_dir):
