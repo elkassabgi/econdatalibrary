@@ -140,6 +140,28 @@ def _mark_due(source_dir, flow_id, vintage, why) -> None:
     blob.write_bytes_atomic(os.path.join(source_dir, DUE_FILE), json.dumps(due, sort_keys=True).encode("utf-8"))
 
 
+def _take_lane(source_dir, catalog: dict) -> dict:
+    """A flow whose present load the lane has read in whole is done: its state row says so before the pass selects."""
+    try:
+        lane = _read_json(source_dir, LANE_FILE)
+    except Exception as e:                                           # noqa: BLE001 - its flows are then asked once more
+        print(f"[oecd] {LANE_FILE} not read ({type(e).__name__})", flush=True)
+        return catalog
+    if not lane:
+        return catalog
+    state = _giant.load_state(source_dir)
+    done = [f for f, w in lane.items() if f in catalog and catalog[f]["vintage"] == w.get("vintage")
+            and ((state.get(f) or {}).get("status") != "ok" or state[f].get("vintage") != w["vintage"])]
+    for f in done:
+        old = {k: v for k, v in (state.get(f) or {}).items() if k in ("last_obs_date", "obs_count")}
+        state[f] = {**old, "status": "ok", "vintage": lane[f]["vintage"],
+                    **{k: lane[f][k] for k in ("last_obs_date", "obs_count") if lane[f].get(k)}}
+    if done:
+        _giant.save_state(source_dir, state)
+        print(f"[oecd] read in whole by the desktop lane, not asked again: {len(done)} {sorted(done)[:10]}", flush=True)
+    return catalog
+
+
 def _settle_due(source_dir, whole: dict) -> dict:
     """Takes out the flows that came whole and were merged, here (whole: {flow: vintage}) or in the lane. Returns what is left."""
     due = _read_json(source_dir, DUE_FILE)
@@ -290,9 +312,9 @@ def _fetch(source_dir, tail_only: list, whole: dict):
         if status in ("ok", "empty"):
             # The newest year is merged. The vintage that run_giant stores is not the one of the catalogue, so a
             # later pass selects the flow again and asks for the whole of it.
+            _mark_due(source_dir, flow_id, meta["vintage"], f"whole flow not received: {why}")
             meta["vintage"] = f"{meta['vintage']} newest year only"
             tail_only.append(f"{flow_id} (whole flow not received: {why})")
-            _mark_due(source_dir, flow_id, meta["vintage"], f"whole flow not received: {why}")
         return table, status
     return fetch
 
@@ -407,7 +429,7 @@ def update(unit, since) -> Result:
 def _run(source_dir, unit, tail_only, whole) -> Result:
     return _giant.run_giant(
         unit, source="oecd",
-        fetch_catalog=fetch_catalog, fetch_flow=_fetch(source_dir, tail_only, whole),
+        fetch_catalog=lambda: _take_lane(source_dir, fetch_catalog()), fetch_flow=_fetch(source_dir, tail_only, whole),
         csv_accept=CSV_ACCEPT, rate=RATE, timeout=TIMEOUT,
         report_changed_flows=True, bounded_merge=True,
         checkpoint_every=CHECKPOINT_EVERY, flow_log=True,

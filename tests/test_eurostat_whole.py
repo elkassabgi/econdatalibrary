@@ -19,6 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from updater import config  # noqa: E402
+from updater.errors import TransientError  # noqa: E402
 from updater.strategies.fetchers import _giant, eurostat  # noqa: E402
 
 HEAD = "DATAFLOW,LAST UPDATE,freq,geo,TIME_PERIOD,OBS_VALUE,OBS_FLAG\n"
@@ -29,7 +30,7 @@ class Eu:
         self.dir, self.asked, self.dead = d, [], set()
         self.rows = {"aa": {2019: 1.0, 2025: 2.0}, "bb": {2019: 1.0, 2025: 2.0}}
         self.day = {"aa": "01.12.2026", "bb": "01.12.2026"}
-        self.size = {}
+        self.size, self.stamp, self.slow = {}, {}, set()      # stamp: LAST UPDATE in the answer, when not the day of the list
 
     def catalog(self):
         return {f: {"vintage": self.day[f], "filename": f.upper() + ".parquet", "end": "2026", "values": self.size.get(f, len(r))} for f, r in self.rows.items()}
@@ -41,8 +42,12 @@ class Eu:
         if (code, self.asked[-1][1]) in self.dead:
             seen["status"] = 413
             return None
+        if self.asked[-1] in self.slow:
+            assert kw.get("retries", 4) <= 2 or start
+            raise TransientError("timed out")
         seen["status"] = 200
-        body = (HEAD + "".join(f"ESTAT:X(1.0),01/12/26 23:00:00,A,FR,{y},{v},\n" for y, v in self.rows[code].items() if y >= start)).encode()
+        d, m, y4 = self.stamp.get(code, self.day[code]).split(".")
+        body = (HEAD + "".join(f"ESTAT:X(1.0),{d}/{m}/{y4[2:]} 23:00:00,A,FR,{y},{v},\n" for y, v in self.rows[code].items() if y >= start)).encode()
         return body if start else gzip.compress(body)
 
     def values(self, code):
@@ -108,6 +113,29 @@ def test_when_the_whole_does_not_come_the_newest_year_is_asked_and_no_record_is_
     eu.run()
     assert eu.asked == [("aa", "whole"), ("aa", "tail")] and eu.values("aa")[2026] == 3.0
     assert eu.file("_whole.json") == {} and "1 ['aa']" in capsys.readouterr().out
+
+
+def test_when_the_whole_times_out_the_newest_year_is_asked(eu, capsys):
+    eu.rows["aa"].update({2019: 1.5, 2026: 3.0})
+    eu.day["aa"], eu.slow = "20.12.2026", {("aa", "whole")}
+    res = eu.run()
+    assert eu.asked == [("aa", "whole"), ("aa", "tail")] and eu.values("aa") == {2019: 1.0, 2025: 2.0, 2026: 3.0}
+    assert res.status == "ok" and eu.file("_whole.json") == {} and "1 ['aa']" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("size, stamp, word", [(3, None, "the list says 3 values"), (None, "19.12.2026", "the release of 2026-12-19"), (None, None, "our file has 3 rows")])
+def test_a_short_or_an_older_answer_is_merged_but_not_booked_as_whole(eu, capsys, size, stamp, word):
+    eu.rows["aa"][2019], eu.day["aa"] = 1.5, "20.12.2026"
+    if size:
+        eu.size["aa"] = size
+    elif stamp:
+        eu.stamp["aa"] = stamp
+    else:
+        pq.write_table(pa.table({"series_key": ["freq=A:geo=FR"] * 3, "obs_date": pa.array([dt.date(y, 12, 31) for y in (2018, 2019, 2025)], pa.date32()), "value": [9.0, 1.0, 2.0]}), eu.dir / "AA.parquet")
+    eu.run()
+    out = capsys.readouterr().out
+    assert eu.values("aa")[2019] == 1.5 and eu.file("_whole.json") == {}
+    assert word in out and "1 ['aa']" in out
 
 
 def test_a_dataset_that_lost_its_newest_years_is_refused_as_before(eu):

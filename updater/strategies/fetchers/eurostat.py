@@ -48,7 +48,7 @@ import pyarrow.compute as pc
 
 from ..base import Result
 from ... import blob, config
-from ...errors import DefinitiveError
+from ...errors import DefinitiveError, TransientError
 from . import _giant
 from ._giant import http_get
 
@@ -80,6 +80,7 @@ CRLF_BYTES = bytes([0x0D, 0x0A])
 MAX_FLOW_ROWS = int(os.environ.get("AQUEDUCT_EUROSTAT_MAX_ROWS") or 20_000_000)
 WHOLE_MAX_VALUES = 2_000_000          # a due flow up to this size is asked in whole
 WHOLE_VALUES_PER_PASS = 30_000_000    # 56 M on the largest day of 2026-12-11..24, 15 M on an average one; the rest gets the tail
+WHOLE_SHARE = 0.80                    # an answer with less of the values in the list, or of our rows, is not booked as whole
 WHOLE_FILE, LANE_FILE = "_whole.json", "_lane_whole.json"     # {code: {"vintage", "utc"}} next to the data
 _WHOLE: dict = {"left": 0, "read": {}, "tail_only": []}       # this pass; reset by _run
 CSV_ACCEPT = "text/html,*/*"   # Eurostat ignores Accept; format is in the query
@@ -373,12 +374,48 @@ def _since_param(since: str | None) -> str:
     return f"&startPeriod={d.year:04d}"  # year granularity is safe across all freqs
 
 
-def _ask(flow_id, params, session):
+def _ask(flow_id, params, session, **kw):
     """(body or None, the HTTP status of the answer)."""
     seen: dict = {}
     content = http_get(DATA_URL.format(code=flow_id) + params, CSV_ACCEPT, TIMEOUT, rate=RATE, session=session,
-                       seen=seen)
+                       seen=seen, **kw)
     return content, seen.get("status")
+
+
+def _release_of(content) -> "_dt.date | None":
+    """The LAST UPDATE of the first data row (10/12/26 23:00:00). None when it cannot be read."""
+    try:
+        if content[:2] == GZIP_MAGIC:
+            with gzip.GzipFile(fileobj=io.BytesIO(content)) as fh:
+                head = fh.read(20_000)
+        else:
+            head = content[:20_000]
+        rows = csv.reader(io.StringIO(head.decode("utf-8-sig", "replace")))
+        at = next(rows).index("LAST UPDATE")
+        return _dt.datetime.strptime(next(rows)[at][:8], "%d/%m/%y").date()
+    except (StopIteration, ValueError, IndexError, OSError, EOFError):
+        return None
+
+
+def _book_whole(flow_id, meta, table, content) -> None:
+    """The flow counts as read in whole only when the answer has the size and the release that Eurostat's list gives. Otherwise it is
+    merged all the same, named, and left to the desktop lane."""
+    values = meta.get("values") or 0
+    ours = blob.row_count(os.path.join(config.source_dir("eurostat"), meta["filename"])) if meta.get("filename") else 0
+    day, why = _release_of(content), ""
+    try:
+        listed = _dt.datetime.strptime(str(meta.get("vintage"))[:10], "%d.%m.%Y").date()
+    except ValueError:
+        listed = None
+    if table.num_rows < WHOLE_SHARE * max(values, ours):
+        why = f"it has {table.num_rows:,} rows, the list says {values:,} values and our file has {ours:,} rows"
+    elif day and listed and day < listed:
+        why = f"it is the release of {day}, the list says {listed}"
+    if why:
+        print(f"[eurostat] {flow_id}: the whole answer is not booked as whole: {why}", flush=True)
+        _WHOLE["tail_only"].append(flow_id)
+    else:
+        _WHOLE["read"][flow_id] = meta.get("vintage")
 
 
 def fetch_flow(flow_id, meta, since, session):
@@ -390,13 +427,18 @@ def fetch_flow(flow_id, meta, since, session):
     values = meta.get("values") or 0
     if tail and 0 < values <= min(WHOLE_MAX_VALUES, _WHOLE["left"]):
         _WHOLE["left"] -= values
-        table, status = _table(flow_id, _ask(flow_id, "&compressed=true", session)[0])
+        content = None
+        try:
+            content = _ask(flow_id, "&compressed=true", session, retries=2)[0]
+            table, status = _table(flow_id, content)
+        except TransientError as e:
+            table, status = None, str(e)[-60:]
         if status == "ok":
             newest = pc.max(table["obs_date"]).as_py()
             if newest.year < int(tail.rsplit("=", 1)[1]):
                 # the same refusal as for HTTP 400 below: Eurostat took the newest periods back
                 return {"why": f"Eurostat's whole dataset ends {newest}, our store holds data to {since}"}, "structural"
-            _WHOLE["read"][flow_id] = meta.get("vintage")
+            _book_whole(flow_id, meta, table, content)
             return table, status
         print(f"[eurostat] {flow_id}: the whole dataset did not come ({status}); asking from the newest year", flush=True)
     if tail:
@@ -426,10 +468,11 @@ def fetch_flow(flow_id, meta, since, session):
         return {"rows": values}, "too_big"
     print(f"[eurostat] {flow_id}: the request from {tail.rsplit('=', 1)[1]} was refused (HTTP 413); asking "
           f"for the whole dataset", flush=True)
-    table, status = _table(flow_id, _ask(flow_id, "&compressed=true", session)[0])
+    content = _ask(flow_id, "&compressed=true", session)[0]
+    table, status = _table(flow_id, content)
     if status == "ok":
-        _WHOLE["read"][flow_id] = meta.get("vintage")
         _WHOLE["tail_only"].remove(flow_id)
+        _book_whole(flow_id, meta, table, content)
     return table, status
 
 

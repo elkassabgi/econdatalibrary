@@ -124,6 +124,7 @@ def test_a_flow_that_does_not_come_whole_gets_its_newest_year_and_stays_due(pub,
     assert pub.asked == [(QNA, None), (QNA, "2026")]
     assert pub.values()["A.USA", 2026] == 3.5 and pub.values()["A.USA", 2019] == 1.0
     assert "newest year only, old years not renewed: 1" in capsys.readouterr().out
+    assert pub.due() == {FLOW: "1.1 2026-12-23T00:00:00"}
     pub.no_whole = set()
     pub.run()
     assert pub.asked == [(QNA, None)] and pub.values()["A.USA", 2019] == 1.5
@@ -204,3 +205,13 @@ def test_the_flows_of_the_public_series_come_first(pub):
 def test_a_colon_in_a_plain_answer_is_not_cut():
     keys, dates, *_ = oecd._parse_csv((HEAD + "x,A,US: A,2025,1,A\n").encode())
     assert keys == ["A.US: A"] and dates == [dt.date(2025, 12, 31)]
+
+
+def test_a_flow_that_did_not_come_whole_is_done_when_the_lane_has_read_it(pub):
+    pub.run()
+    pub.flows["OECD.SDD.NAD", QNA][0] = "2026-12-23T00:00:00"
+    pub.no_whole = {("OECD.SDD.NAD", QNA)}
+    pub.run()
+    (pub.dir / "_lane_whole.json").write_text(json.dumps({FLOW: {"vintage": "1.1 2026-12-23T00:00:00"}}))
+    pub.run()
+    assert pub.asked == [] and pub.due() == {}
