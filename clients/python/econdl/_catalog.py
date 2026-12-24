@@ -68,6 +68,17 @@ def default_db() -> str:
     return _BUILD_DB
 
 
+def is_expected() -> bool:
+    """A local catalogue is there, or it was named, or the checkout's rule names it. One that is named and missing is
+    an error of connect(), and no reason to ask the API."""
+    return bool(os.environ.get("ECONDL_CATALOG")) or _cut_over() or os.path.exists(default_db())
+
+
+def missing_in_checkout() -> str:
+    """The message for a checkout of the library's repository that has no catalogue."""
+    return (f"this checkout has no {default_db()}. Name a local catalogue with db= or $ECONDL_CATALOG to stay local.")
+
+
 def connect(db: str | None = None) -> sqlite3.Connection:
     path = os.path.abspath(db or default_db())
     if not os.path.exists(path):
@@ -88,30 +99,42 @@ def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
-def search(query: str, *, limit: int = 20, db: str | None = None) -> list[dict[str, Any]]:
-    """Full-text search over the series catalog; returns plain dict rows.
+def search(query: str, *, limit: int = 20, db: str | None = None, source: str | None = None,
+           api: str | None = None) -> list[dict[str, Any]]:
+    """Find series in the catalogue; returns plain dict rows, at most ``limit``.
 
-    Mirrors core/catalog.py::search (FTS5 with a LIKE fallback) over the LOCAL
-    catalogue. The served /v1/catalog agrees only when it is given source=;
+    Without a local catalogue (or with ``api=``) the API answers (``$ECONDL_API``,
+    else the public one), and no key is needed. That list also has ``.total``,
+    ``.total_is_lower_bound``, ``.suggested`` (the usual series for a common
+    question) and ``.note``. ``source`` limits the search to one source.
+
+    With a local catalogue this mirrors core/catalog.py::search (FTS5 with a LIKE
+    fallback) over the LOCAL catalogue. The served /v1/catalog agrees only when it is given source=;
     without it the API has no LIKE fallback (it cannot be bounded on the hosted
     catalogue), so a global infix-only query can find rows here and none there
     (api/CONTRACT.md, GET /v1/catalog).
     """
+    from . import _api
+    from ._http import HttpClient
+    address = _api.road(api, db)
+    if address:
+        return _api.search(HttpClient(address), query, source=source, limit=limit)
+    only, its = (" AND s.source_id = ?", (source,)) if source else ("", ())
     conn = connect(db)
     try:
         try:
             rows = conn.execute(
                 "SELECT s.* FROM series_fts f JOIN series s ON s.series_id = f.series_id "
-                "WHERE series_fts MATCH ? LIMIT ?",
-                (query, limit),
+                f"WHERE series_fts MATCH ?{only} LIMIT ?",
+                (query, *its, limit),
             ).fetchall()
             if rows:
                 return [dict(r) for r in rows]
         except sqlite3.OperationalError:
             pass  # no FTS table -> fall back to LIKE
         rows = conn.execute(
-            "SELECT * FROM series WHERE title LIKE ? OR series_id LIKE ? LIMIT ?",
-            (f"%{query}%", f"%{query}%", limit),
+            f"SELECT s.* FROM series s WHERE (s.title LIKE ? OR s.series_id LIKE ?){only} LIMIT ?",
+            (f"%{query}%", f"%{query}%", *its, limit),
         ).fetchall()
         return [dict(r) for r in rows]
     finally:

@@ -27,6 +27,7 @@ import io
 import re
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -52,6 +53,27 @@ class HttpResolveError(ResolveError):
         self.status = status
         self.error = error          # the server's machine reason, e.g. "not_migrated"
         self.payload = payload or {}
+
+    @property
+    def ask_later(self) -> bool:
+        """The answer holds for every request, not for this series: a loop over many series must stop."""
+        return self.status in _ASK_AGAIN
+
+
+MAX_WAIT = 60.0          # a longer Retry-After is told to the caller, not waited for
+_ASK_AGAIN = {429: "too many requests", 503: "the service is busy"}
+
+
+def _retry_after(headers: dict) -> float:
+    """Seconds to wait, from Retry-After (seconds, or a date); 10 when the header is missing or unreadable."""
+    raw = str(headers.get("retry-after") or "").strip()
+    if re.fullmatch(r"\d+", raw):
+        return float(raw)
+    try:
+        from email.utils import parsedate_to_datetime
+        return max(0.0, parsedate_to_datetime(raw).timestamp() - time.time())
+    except (TypeError, ValueError, IndexError):
+        return 10.0
 
 
 def default_api() -> str | None:
@@ -214,6 +236,20 @@ class HttpClient:
         return status, body, ctype
 
     def _get_full(self, path: str, params: dict | None = None) -> tuple[int, bytes, str, dict]:
+        """_get_once, and one more try after Retry-After when the API answers 429 or 503. When that does not help, or the
+        wait is longer than MAX_WAIT, an error says in plain words what happened and when to ask again."""
+        out = self._get_once(path, params)
+        if out[0] in _ASK_AGAIN and _retry_after(out[3]) <= MAX_WAIT:
+            time.sleep(_retry_after(out[3]))
+            out = self._get_once(path, params)
+        if out[0] not in _ASK_AGAIN:
+            return out
+        e = self._decode_error(out[0], out[1], "econdl")
+        raise HttpResolveError(f"econdl: {_ASK_AGAIN[out[0]]}. Wait {max(1, round(_retry_after(out[3])))} seconds and ask "
+                               f"again. Nothing is wrong with your request, and this does not mean that there is no data. ({e})",
+                               status=e.status, error=e.error, payload=e.payload)
+
+    def _get_once(self, path: str, params: dict | None = None) -> tuple[int, bytes, str, dict]:
         """Like _get, plus the response headers (lower-cased keys): the CSV path needs to know
         whether a content-length was declared."""
         url = self._url(path, params)
@@ -341,12 +377,17 @@ class HttpClient:
     # ---- /v1/catalog ------------------------------------------------------
     def search(self, q: str, *, source: str | None = None,
                limit: int = 50, offset: int = 0) -> list[dict]:
+        return self.catalog_page(q, source=source, limit=limit, offset=offset).get("results", [])
+
+    def catalog_page(self, q: str | None, *, source: str | None = None,
+                     limit: int = 50, offset: int = 0) -> dict:
+        """One page of the catalogue as the API gives it: results, total, total_is_lower_bound, suggested, note."""
         status, body, _ = self._get(
             "/v1/catalog",
             {"q": q, "source": source, "limit": limit, "offset": offset})
         if status != 200:
             raise self._decode_error(status, body, "catalog search")
-        return json.loads(body.decode("utf-8")).get("results", [])
+        return json.loads(body.decode("utf-8"))
 
     # ---- /v1/last-updates -------------------------------------------------
     def last_updates(self) -> dict:
