@@ -381,7 +381,7 @@ def test_unhcr(here, monkeypatch, fault, says):
     _store(d / m.PARQUET, ["population:refugees:FRA:DEU"], [dt.date(year - 1, 12, 31)])
     good = {"items": [{"year": year, "coo_iso": "FRA", "coa_iso": "DEU", "refugees": 5}], "maxPages": 1}
     monkeypatch.setattr(m, "_get_json", lambda sess, url: (
-        good if "population" in url and f"year={year}" in url else fault))
+        good if "/population/?" in url and f"year={year}" in url else fault))       # the base address has the word too
     res = m.update(UNIT, None)
     assert res.status == "partial" and f"population {year - 1}: " in res.error and says in res.error
     assert "idmc" not in res.error, "nothing of idmc is stored"
