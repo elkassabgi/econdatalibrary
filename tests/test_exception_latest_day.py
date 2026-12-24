@@ -182,13 +182,19 @@ def test_the_release_watch_gives_the_day_of_a_move_and_nothing_for_one_that_stan
 # ---- the sentence that was false after T0 ----------------------------------------------------------------------------
 def test_after_t0_health_does_not_say_that_no_route_can_finish(tmp_path, monkeypatch):
     store = StateStore(str(tmp_path / "state.db"))
-    store.upsert_unit("usda", "_all", strategy="x", cadence="weekly", status="ok", last_success_utc=now_utc(), last_attempt_utc=now_utc())
+    skip = [e["source_id"] for e in registry.load()["sources"] if health.giant_skip_held(e)]
+    for sid in skip:
+        store.upsert_unit(sid, "_all", strategy="x", cadence="weekly", status="ok", last_success_utc=now_utc(),
+                          last_attempt_utc=now_utc())
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
 
-    def text():
-        return next(r for r in health.assess(store)["sources"] if r["source"] == "usda")["attention"][0]
-    assert "no current route can finish a turn" in text()
+    def texts():
+        got = {r["source"]: r["attention"][0] for r in health.assess(store)["sources"] if r["source"] in skip}
+        assert set(got) == set(skip)
+        return got
+    for sid, before in texts().items():
+        assert "no current route can finish a turn" in before, sid
     (tmp_path / "CUTOVER").write_text("")
-    after = text()
-    assert after.startswith("GIANT SKIP (registry desktop_lane: skip)") and "Exit: Owner" in after
-    assert "no current route" not in after and "clamped" not in after and "giant units section" in after
+    for sid, after in texts().items():                                         # with the source's own exit text
+        assert after.startswith("GIANT SKIP (registry desktop_lane: skip)") and "Exit: Owner" in after, sid
+        assert "no current route" not in after and "clamped" not in after and "giant units section" in after, sid
