@@ -2618,15 +2618,26 @@ _REGION_LOCKS = {"usda": "usda_writer"}
 _BATCH_SERVED = frozenset({"usda"})
 
 
-def _settle_csv_batch(unit, res, store) -> None:
+def _batch_rows(unit, store) -> dict:
+    """{id: its whole csv_retry_queue row} of a source in _BATCH_SERVED, read BEFORE its fetcher starts."""
+    return ({r["series_id"]: r for r in store.csv_retries(unit.source_id)} if unit.source_id in _BATCH_SERVED else {})
+
+
+def _settle_csv_batch(unit, res, store, before: dict) -> None:
     """Book what a fetcher's own CSV batch stored and what it still owes (Result.csv_batch), per id. A stored id leaves
-    csv_retry_queue, unless its row is newer than the batch. An owed id gets a row; a row that is there keeps its age."""
+    csv_retry_queue only when its row is the same as in `before` (_batch_rows): a row that was booked, or booked again,
+    while the batch ran stands (its time alone does not say it: a second booking may keep the first time, only `attempts`
+    moves). An owed id gets a row; a row that is there keeps its age."""
     b = getattr(res, "csv_batch", None)
     if not b:
         return
-    rows = {r["series_id"]: r["enqueued_utc"] or "" for r in store.csv_retries(unit.source_id)}
-    clear = [s for s in b["written"] if s in rows and rows[s] <= b["as_of"]]
+    rows = {r["series_id"]: r for r in store.csv_retries(unit.source_id)}
+    clear = [s for s in b["written"] if s in rows and rows[s] == before.get(s)]
     new = {s: why for s, why in b["owed"].items() if s not in rows}
+    stray = sorted(set(rows) - set(b["written"]) - set(b["owed"]))
+    if stray:                                       # no drain can pay them: said, for a person
+        print(f"[orchestrator] {unit.key}: {len(stray):,} queued id(s) have no table in this dump and stand "
+              f"(first: {stray[0]})", flush=True)
     if new:
         store.enqueue_csv_retry(unit.source_id, list(new), new)
     if clear:
@@ -4736,6 +4747,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             #
             # None means "no usable lower bound", which every fetcher already handles: it is
             # what a first run passes.
+            _queued_before = _batch_rows(unit, store)
             with _unit_deadline(unit.key, _unit_window_min()), _csv_field_size_limit(FETCH_CSV_FIELD_LIMIT):
                 res = strat.run(unit, since=sane_since((us or {}).get("last_obs_date")))
             # NO_STAMP (strategies/base.py): the fetcher asks that THIS pass store no vintage at all (ons_uk's
@@ -4818,7 +4830,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # `finally` below; see _UNIT_TURN_END_TS).
             _begin_unit_turn_end(res)
             if not dry:
-                _settle_csv_batch(unit, res, store)
+                _settle_csv_batch(unit, res, store, _queued_before)
             if _should_derive_csvs(status, getattr(res, "changed_keys", None)) and not dry and not _served_by_lane(unit.source_id):
                 # HARD FENCE around the WHOLE csv phase (2026-08-18): abs's
                 # post-merge phase ran 115 silent minutes past every soft budget

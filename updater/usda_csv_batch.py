@@ -47,12 +47,10 @@ TOOL = os.path.join(ROOT, "tools", "derive_usda_tables.py")
 SOURCE = "usda"
 BUCKET = "econ-data"
 RECEIPT, DONE, GONE = "_csv_build.json", "_csv_build_done.txt", "_csv_build_gone.json"
-# TABLES THAT NASS REMOVED. On 2026-12-01 the store served 71,266 CSVs for 71,244 tables: 22 had none, all that went away
-# between the dumps of 2026-06-03 and 2026-11-28. Which 22 was not recorded, so the first look can only subtract them.
-GONE_BASE = 22
-# More NEW ones than this in one dump make the pass partial: over 4 times what about six months took away, and 0.14 % of
-# the tables. NASS drops tables a few at a time; hundreds at once mean a renamed group, a cut file or a parse fault.
-MAX_NEW_GONE = 100
+# TABLES THAT NASS REMOVED: this many NEW ones in one dump, or more, make the pass partial. 0.14 % of the 71,244 tables,
+# and over 4 times what all dumps up to 2026-11-28 left behind (71,266 served CSVs on 2026-12-01, by arithmetic). NASS
+# drops a few tables at a time; a hundred at once is a renamed group, a cut file or a parse fault.
+MANY_GONE = 100
 
 # TIME. The render alone took 54 min on a busy computer (3,238 s, 2026-12-23) and 18 min with uploads on a quiet one
 # (2026-12-01). A batch that is ended goes on in the next pass.
@@ -81,7 +79,7 @@ class Outcome:
     written: list = field(default_factory=list)       # ids whose stored CSV is the live store's
     failed: dict = field(default_factory=dict)        # {id: why} of PUTs that failed in this call
     note: str = ""                                    # about served CSVs with no table
-    many_gone: bool = False                           # more than MAX_NEW_GONE of them are new: the pass is partial
+    many_gone: bool = False                           # MANY_GONE or more of them are new: the pass is partial
 
 
 # ------------------------------------------------------------------ which store, which parts
@@ -305,9 +303,14 @@ def _dates():
     return coverage_dates if coverage_dates.active() else None
 
 
-def _put_segment(pool, store, tables: list, deadline: float, dates) -> tuple:
-    """Store the CSVs of one segment. ([ids stored], {id: why} failed). An id that the time limit left out is in
-    neither. A PUT that has started is waited for."""
+def step(text: str) -> None:
+    """A step line for the watchdog of a desktop pass (tools/desktop_pass_plan.ps1): this unit goes on."""
+    print(f"[orchestrator] STEP {SOURCE}/_all {text}", flush=True)
+
+
+def _put_segment(pool, store, tables: list, must_end, dates) -> tuple:
+    """Store the CSVs of one segment. ([ids stored], {id: why} failed). must_end() is read each second (the time and
+    memory limits); an id that it left out is in neither. A PUT that has started is waited for."""
     from . import derive                                                  # noqa: PLC0415
     stop = threading.Event()
 
@@ -327,7 +330,7 @@ def _put_segment(pool, store, tables: list, deadline: float, dates) -> tuple:
         while left:
             done, left = wait(left, timeout=1.0)
             failed += sum(1 for f in done if f.exception() is not None or f.result())
-            if time.monotonic() > deadline or failed >= MAX_FAILED:
+            if failed >= MAX_FAILED or must_end():
                 stop.set()
     finally:
         stop.set()                                     # an error here: nothing new starts
@@ -360,12 +363,20 @@ def _run(store_dir: str, store, fp: str, target: str, work: str, limit_min: floa
     proc = subprocess.Popen(_command(store_dir, work, skip), cwd=ROOT, stdin=subprocess.DEVNULL,
                             env={**os.environ, "ECONDL_DUCKDB_TMP": os.path.abspath(work)}, **kw)
     pool = ThreadPoolExecutor(max_workers=WORKERS)
+    undated: list = []                                 # stored, but their dates are not booked yet
+
+    def look() -> bool:
+        """Read the memory of the render; True when a limit is passed (the loop below then says which)."""
+        nonlocal unread, peak
+        rss = _tree_rss_gb(proc.pid) if proc.poll() is None else 0.0
+        unread = unread + 1 if rss is None else 0
+        peak = max(peak, rss or 0.0)
+        return peak > RSS_LIMIT_GB or time.monotonic() > deadline
+    step(f"csv batch starts, {len(done):,} table(s) finished before")
     try:
         while True:
             rc = proc.poll()                           # BEFORE the look for files: what it wrote is then all there
-            rss = _tree_rss_gb(proc.pid) if rc is None else 0.0
-            unread = unread + 1 if rss is None else 0
-            peak = max(peak, rss or 0.0)
+            look()
             if peak > RSS_LIMIT_GB:
                 why = f"ended: its memory reached {peak:.1f} GB, the limit is {RSS_LIMIT_GB:g} GB"
             elif unread >= 30:
@@ -377,17 +388,17 @@ def _run(store_dir: str, store, fp: str, target: str, work: str, limit_min: floa
             path = seg_path(work, n)
             if os.path.exists(path):
                 tables = read_segment(path)
-                ok, bad = _put_segment(pool, store, tables, deadline, dates)
+                ok, bad = _put_segment(pool, store, tables, look, dates)
                 failed.update(bad)
-                if dates is not None and not dates.book():      # the dates first: a killed pass keeps them
-                    print("[usda] CSV batch: the dates of this segment are not booked yet", flush=True)
-                _append_done(store_dir, ok)
-                got, last = got + len(tables), ok[-1] if ok else last
+                undated += ok
+                if dates is None or dates.book():      # the dates first: a table on the list is not rendered again
+                    _append_done(store_dir, undated)
+                    last, undated = undated[-1] if undated else last, []
+                got += len(tables)
                 os.remove(path)
                 n += 1
-                if n % 10 == 0:
-                    print(f"[usda] CSV batch: {len(done) + got - len(failed):,} tables finished, "
-                          f"{(time.monotonic() - t0) / 60.0:.0f} min", flush=True)
+                step(f"csv batch part {n}: {got:,} tables read, {len(failed):,} failed, "
+                     f"{(time.monotonic() - t0) / 60.0:.0f} min")
                 if len(failed) >= MAX_FAILED:
                     why = f"ended: {len(failed):,} PUTs failed"
                     break
@@ -413,6 +424,9 @@ def _run(store_dir: str, store, fp: str, target: str, work: str, limit_min: floa
               f"{got:,} table(s) read, {len(failed):,} PUT(s) failed, last finished table: {last}", flush=True)
     if why is None and failed:
         why = f"{len(failed):,} PUT(s) failed"
+    if undated:                                        # stored, but not on the list: rendered again
+        text = f"the dates of {len(undated):,} stored table(s) could not be booked"
+        why = f"{why}, {text}" if why else text
     return why, failed
 
 
@@ -421,35 +435,67 @@ def _gone(store_dir: str, store, written: list) -> tuple:
     """Find the served usda CSVs that no table of the live store stands behind: a table that NASS removed keeps its
     last CSV (a deletion is the owner's decision). (note or "", whether too many are NEW).
 
-    NEW = not in the known list. The new ones of a dump become known when a LATER dump is looked at, so a killed pass
-    does not lose the message. More than MAX_NEW_GONE stay new until a person accepts them (accept_gone)."""
-    from . import derive                                                  # noqa: PLC0415
+    NEW = not in the known list, which make_gone_baseline starts. The new ones of a dump become known when a LATER dump
+    is looked at, so a killed pass does not lose the message. MANY_GONE or more stay new until accept_gone."""
     from .notes import TABLES_GONE_NOTE                                   # noqa: PLC0415
     path = os.path.join(store_dir, GONE)
     try:
-        fp = fingerprint(store_dir)
-        have = {derive.r2_key(s) for s in written}
-        served = store.list_keys(derive.r2_key(SOURCE + ":")[:-len(".csv")])
-        gone = sorted(urllib.parse.unquote(k.split("/", 1)[1][:-len(".csv")]) for k in served if k not in have)
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as fh:
-                old = json.load(fh)
-            known, base = set(old["known"]), old["base"]
-            if old["fingerprint"] != fp and len(old["new"]) - base <= MAX_NEW_GONE:
-                known, base = known | set(old["new"]), 0
-        else:
-            known, base = set(), GONE_BASE
+        if not written:
+            raise ValueError("no list of the finished tables")
+        fp, have = fingerprint(store_dir), set(written)
+        with open(path, encoding="utf-8") as fh:                          # no baseline, no answer: never "all known"
+            old = json.load(fh)
+        known = set(old["known"])
+        if old["fingerprint"] != fp and len(old["new"]) < MANY_GONE:
+            known |= set(old["new"])
+        gone = [s for s in _served_ids(store()) if s not in have]
         new = [s for s in gone if s not in known]
-        _replace_text(path, json.dumps({"fingerprint": fp, "base": base, "new": new,
-                                        "known": sorted(known & set(gone))}, indent=1))
-    except Exception as e:                                                # noqa: BLE001 - said, never "none"
-        return f"served CSVs with no table in this dump: NOT COUNTED ({type(e).__name__}: {str(e)[:80]})", False
-    n = max(0, len(new) - base)
-    if n:
-        first = f" (first count: {len(new):,}, {base} of them were gone on 2026-12-01)" if base else ""
-        return (f"{TABLES_GONE_NOTE}: {n:,} new{first}, all in {GONE} in the store, some: "
-                + ", ".join(f"'{s}'" for s in new[:5])), n > MAX_NEW_GONE
+        _replace_text(path, json.dumps({"fingerprint": fp, "new": new, "known": sorted(known & set(gone))}, indent=1))
+    except (Exception, SystemExit) as e:                                  # noqa: BLE001 - said in the mail, never "none"
+        why = "no baseline" if isinstance(e, FileNotFoundError) else f"{type(e).__name__}: {str(e)[:80]}"
+        return f"{TABLES_GONE_NOTE}: NOT COUNTED ({why})", False
+    if new:
+        return (f"{TABLES_GONE_NOTE}: {len(new):,} new, all in {GONE} in the store, some: "
+                + ", ".join(f"'{s}'" for s in new[:5])), len(new) >= MANY_GONE
     return (f"{len(gone):,} served CSV(s) have no table in this dump, none is new ({GONE})" if gone else ""), False
+
+
+def _id_of(key: str) -> str:
+    """derive.r2_key's inverse."""
+    return urllib.parse.unquote(key.split("/", 1)[1][:-len(".csv")])
+
+
+def _served_ids(store) -> list:
+    """The ids of every served usda CSV (a listing, no download)."""
+    from . import derive                                                  # noqa: PLC0415
+    return sorted(_id_of(k) for k in store.list_keys(derive.r2_key(SOURCE + ":")[:-len(".csv")]))
+
+
+def make_gone_baseline(store_dir: str, census: str, count: int) -> list:
+    """BY HAND, once, before the first batch: known = the served CSVs with no table in the dump that is served now.
+    `census`: what tools/r2_object_census.py `list --prefix series/usda%3A --ids-file <ids of a full render>` wrote (its
+    last column is 1 for a key of those ids). No request is sent. `count`: how many a person read in that file."""
+    from . import derive, writer_lock                                     # noqa: PLC0415
+    writer_lock.hold("usda_writer", "updater/usda_csv_batch.py --make-gone-baseline")
+    path = os.path.join(store_dir, GONE)
+    if os.path.exists(path):
+        raise SystemExit(f"refused: {path} is there already")
+    with open(census, encoding="utf-8") as fh:
+        lines = [ln.rstrip("\r\n").split("\t") for ln in fh]
+    rows = [r for r in lines if not r[0].startswith("#")]
+    total = {r[0]: dict(x.split("=", 1) for x in r[1:]) for r in lines if r[0] in ("# total", "# ids")}
+    prefix = derive.r2_key(SOURCE + ":")[:-len(".csv")]
+    if (total.get("# total", {}).get("objects") != str(len(rows)) or total.get("# ids", {}).get("absent") != "0"
+            or any(len(r) != 5 or not r[0].startswith(prefix) for r in rows) or not any(r[4] == "1" for r in rows)):
+        raise SystemExit(f"refused: {census} is not a whole usda listing in which every given id has a CSV")
+    known = sorted(_id_of(r[0]) for r in rows if r[4] == "0")
+    for s in known:
+        print(f"  {s}")
+    if len(known) != count:
+        raise SystemExit(f"refused: {len(known):,} served CSV(s) have no table, not {count:,}: look first")
+    _replace_text(path, json.dumps({"fingerprint": None, "new": [], "known": known}, indent=1))
+    print(f"[usda] {len(rows):,} served CSVs, {len(known):,} without a table -> {path}", flush=True)
+    return known
 
 
 def accept_gone(store_dir: str, count: int) -> None:
@@ -461,7 +507,7 @@ def accept_gone(store_dir: str, count: int) -> None:
         d = json.load(fh)
     if len(d["new"]) != count:
         raise SystemExit(f"refused: {path} holds {len(d['new']):,} new id(s), not {count:,}")
-    _replace_text(path, json.dumps({**d, "base": 0, "new": [], "known": sorted({*d["known"], *d["new"]})}, indent=1))
+    _replace_text(path, json.dumps({**d, "new": [], "known": sorted({*d["known"], *d["new"]})}, indent=1))
     print(f"[usda] {count:,} table(s) accepted as gone; their CSVs stay served", flush=True)
 
 
@@ -488,8 +534,7 @@ def _ensure(store_dir: str, target: str, remaining_min, ran: list, failed: dict)
 
     def finished(ran_: bool) -> Outcome:
         written = read_done(store_dir, fingerprint(store_dir), target)
-        note, many = _gone(store_dir, blob.csv_store(BUCKET), written) if written else (
-            "served CSVs with no table in this dump: NOT COUNTED (no list of the finished tables)", False)
+        note, many = _gone(store_dir, lambda: blob.csv_store(BUCKET), written)
         return Outcome(True, ran_, "every table of this dump is stored" + (f"; BUT {note}" if note else ""),
                        written, {}, note, many)
 
@@ -545,6 +590,13 @@ if __name__ == "__main__":
     import argparse
     from updater import config
     ap = argparse.ArgumentParser(prog="python -m updater.usda_csv_batch")
-    ap.add_argument("--accept-gone", type=int, required=True, metavar="COUNT",
-                    help=f"accept the COUNT new ids of {GONE} as gone, after a person looked at them")
-    accept_gone(config.source_dir(SOURCE), ap.parse_args().accept_gone)
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--accept-gone", type=int, metavar="COUNT",
+                   help=f"accept the COUNT new ids of {GONE} as gone, after a person looked at them")
+    g.add_argument("--make-gone-baseline", nargs=2, metavar=("CENSUS_TSV", "COUNT"),
+                   help=f"start {GONE} from a listing of tools/r2_object_census.py, with the COUNT that a person read")
+    a = ap.parse_args()
+    if a.make_gone_baseline:
+        make_gone_baseline(config.source_dir(SOURCE), a.make_gone_baseline[0], int(a.make_gone_baseline[1]))
+    else:
+        accept_gone(config.source_dir(SOURCE), a.accept_gone)

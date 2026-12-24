@@ -21,6 +21,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import types
 
 import psutil
@@ -448,9 +449,73 @@ def _gone_file(batch):
         return json.load(fh)
 
 
+def _baseline(store_dir, known=()):
+    with open(os.path.join(store_dir, B.GONE), "w", encoding="utf-8") as fh:
+        json.dump({"fingerprint": None, "new": [], "known": list(known)}, fh)
+
+
+def _census(path, served, ids, absent=0):
+    """What tools/r2_object_census.py `list --ids-file` writes."""
+    rows = [f"{U.r2_key(s)}\t1\t2026-12-01T00:00:00Z\tetag\t{int(s in ids)}\n" for s in served]
+    path.write_text("".join(rows) + f"# total\tpages=1\tobjects={len(rows)}\tbytes=1\n"
+                    f"# ids\tgiven={len(ids)}\tlisted={len(ids) - absent}\tabsent={absent}\n", encoding="utf-8")
+    return str(path)
+
+
+def test_the_baseline_holds_the_names_and_refuses_what_it_cannot_prove(tmp_path, capsys):
+    store = tmp_path / "store"
+    store.mkdir()
+    whole = _census(tmp_path / "a.tsv", [CORN, HAY, RYE], {CORN, HAY})
+    with pytest.raises(SystemExit, match="look first"):
+        B.make_gone_baseline(str(store), whole, 2)
+    assert RYE in capsys.readouterr().out, "the names are printed also when the count is another one"
+    cut = tmp_path / "cut.tsv"
+    cut.write_text("".join(open(whole, encoding="utf-8").readlines()[1:]), encoding="utf-8")
+    for bad in (str(cut), _census(tmp_path / "b.tsv", [CORN, RYE], {CORN, HAY}, absent=1),
+                _census(tmp_path / "c.tsv", [RYE], set())):
+        with pytest.raises(SystemExit, match="not a whole usda listing"):
+            B.make_gone_baseline(str(store), bad, 1)
+    assert not os.listdir(store)
+    assert B.make_gone_baseline(str(store), whole, 1) == [RYE]
+    with pytest.raises(SystemExit, match="there already"):
+        B.make_gone_baseline(str(store), whole, 1)
+    writer_lock.release("usda_writer")
+
+
+def test_the_census_tool_writes_what_the_baseline_reads(tmp_path):
+    from tools import r2_object_census as C
+
+    class S3:
+        def list_objects_v2(self, **kw):
+            return {"Contents": [{"Key": U.r2_key(s), "Size": 1, "ETag": '"e"', "LastModified": None}
+                                 for s in (CORN, RYE)], "IsTruncated": False}
+    lines, _summary = C.run_list(S3(), "econ-data", "series/usda%3A", max_ops=5, ids=[CORN])
+    (tmp_path / "census.tsv").write_text("".join(lines), encoding="utf-8")
+    assert B.make_gone_baseline(str(tmp_path), str(tmp_path / "census.tsv"), 1) == [RYE]
+    writer_lock.release("usda_writer")
+
+
+@pytest.mark.parametrize("state", ["none", "damaged", "listing fails"])
+def test_a_count_that_failed_reaches_the_mail(batch, monkeypatch, state):
+    from updater import send_digest as sd
+    if state == "damaged":
+        with open(os.path.join(batch.dir, B.GONE), "w", encoding="utf-8") as fh:
+            fh.write("{")
+    elif state == "listing fails":
+        _baseline(batch.dir)
+        monkeypatch.setattr(batch.store, "list_keys", lambda p: 1 / 0)
+    o = batch()
+    assert o.ok and not o.many_gone and "NOT COUNTED" in o.note, o
+    now = dt.datetime(2026, 12, 24, 12, tzinfo=dt.timezone.utc)
+    run = {"source_id": "usda", "unit_id": "_all", "status": "ok", "ts_utc": "2026-12-24T02:00:00+00:00",
+           "note": f"+5 new rows; csv coverage note: {o.note}"}
+    lines = sd.tables_gone_lines([run], {("usda", "_all")}, TABLES_GONE_NOTE, now)
+    assert len(lines) == 3 and "NOT COUNTED" in lines[1], lines
+
+
 def test_a_table_that_left_the_dump_is_new_in_one_dump_and_known_after_it(batch, monkeypatch):
-    monkeypatch.setattr(B, "GONE_BASE", 1)
     old, other = "usda:GONE, 1|B|C", "series/usdaX%3Aother.csv"
+    _baseline(batch.dir, [old])
     batch.store.served = {U.r2_key(old), other}
     o = batch()
     assert o.ok and o.note.startswith("1 served CSV(s) have no table") and "none is new" in o.note, o
@@ -458,7 +523,7 @@ def test_a_table_that_left_the_dump_is_new_in_one_dump_and_known_after_it(batch,
     for _ in range(2):                                    # the same dump again: a killed pass must not lose the news
         o = batch()
         assert o.ok and not o.many_gone and TABLES_GONE_NOTE in o.note and RYE in o.note, o
-        assert ": 1 new (first count: 2, 1 of them were gone on 2026-12-01)" in o.note, o.note
+        assert ": 1 new, all in" in o.note and old not in o.note, o.note
     _part(batch.path / "crops" / "part_001.parquet", [("BARLEY", "k5", "YEAR", D1, 1.0)])      # the next dump
     batch.store.served |= {U.r2_key(OATS)}
     o = batch()
@@ -470,8 +535,8 @@ def test_a_table_that_left_the_dump_is_new_in_one_dump_and_known_after_it(batch,
 
 
 def test_too_many_new_ones_stay_new_until_a_person_accepts_them(batch, monkeypatch):
-    monkeypatch.setattr(B, "GONE_BASE", 0)
-    monkeypatch.setattr(B, "MAX_NEW_GONE", 1)
+    _baseline(batch.dir)
+    monkeypatch.setattr(B, "MANY_GONE", 2)
     batch.store.served = {U.r2_key(RYE), U.r2_key(OATS)}
     assert batch().many_gone
     _part(batch.path / "crops" / "part_001.parquet", [("BARLEY", "k5", "YEAR", D1, 1.0)])
@@ -483,10 +548,6 @@ def test_too_many_new_ones_stay_new_until_a_person_accepts_them(batch, monkeypat
     writer_lock.release("usda_writer")
     o = batch()
     assert not o.many_gone and "none is new" in o.note, o
-
-
-def test_the_limit_is_above_what_nass_took_away_so_far():
-    assert B.GONE_BASE == 71266 - 71244 and B.MAX_NEW_GONE > 4 * B.GONE_BASE
 
 
 def test_the_mail_names_new_gone_tables_for_a_short_time():
@@ -517,6 +578,32 @@ def test_the_dates_of_a_csv_are_kept_before_its_table_counts_as_finished(batch, 
     assert log[-2:] == [("book", threading.current_thread().name), ("done", [CORN, HAY])]
     fake.active = lambda: False
     assert B._dates() is None, "before T0 nothing is kept"
+
+
+@pytest.mark.parametrize("answers, ok", [([False, True], True), ([False, False], False)])
+def test_a_table_whose_dates_are_not_booked_is_not_finished(batch, monkeypatch, answers, ok):
+    """m1. Two segments. The next book() writes the dates of both; without it the tables are rendered again."""
+    left, answers = list(answers), list(answers)
+    fake = types.SimpleNamespace(note=lambda sid, body: None, book=lambda: left.pop(0))
+    monkeypatch.setattr(B, "_dates", lambda: fake)
+    monkeypatch.setattr(B, "_command", _child_with(ONE_BY_ONE))
+    o = batch()
+    assert left == [] and o.ok == ok and sorted(o.written) == ([CORN, HAY] if ok else []), o
+    assert ok or "dates of 2 stored table(s) could not be booked" in o.why
+    assert (B.read_receipt(batch.dir) is not None) == ok
+
+
+def test_the_memory_limit_is_read_while_a_segment_uploads(batch, monkeypatch):
+    """m3. One slow PUT at a time: the limit passes during the first, so the second does not start."""
+    def slow(store, key, body, plain=False):
+        monkeypatch.setattr(B, "RSS_LIMIT_GB", -1.0)
+        time.sleep(3)
+        store.put_atomic(key, body, plain=plain)
+        return True
+    monkeypatch.setattr(U, "_put_with_retry", slow)
+    monkeypatch.setattr(B, "WORKERS", 1)
+    o = batch()
+    assert not o.ok and "memory" in o.why and o.written == [CORN] and batch.store.order == [U.r2_key(CORN)], o
 
 
 # ------------------------------------------------------------------ (e) the fetcher through the real run_once
@@ -614,10 +701,11 @@ def test_one_failed_download_still_renders_what_changed(through):
     assert through.store.order and B.is_current(through.env.out, R2)
 
 
-@pytest.mark.parametrize("limit, want", [(1, "ok"), (0, "partial")])
-def test_a_disappeared_table_is_on_the_unit_and_many_make_it_partial(through, monkeypatch, limit, want):
-    monkeypatch.setattr(B, "GONE_BASE", 0)
-    monkeypatch.setattr(B, "MAX_NEW_GONE", limit)
+@pytest.mark.parametrize("limit, want", [(2, "ok"), (1, "partial")])
+def test_a_disappeared_table_is_on_the_unit_and_many_make_it_partial(through, monkeypatch, capsys, limit, want):
+    os.makedirs(through.env.out, exist_ok=True)
+    _baseline(through.env.out)
+    monkeypatch.setattr(B, "MANY_GONE", limit)
     through.store.served = {U.r2_key(RYE)}
     status, stored, queue, _c = through()
     assert status == want and queue == {}, through.error()
@@ -627,23 +715,51 @@ def test_a_disappeared_table_is_on_the_unit_and_many_make_it_partial(through, mo
     run_note = through.state(lambda st: st.db.execute(
         "SELECT note FROM runs WHERE source_id='usda' ORDER BY id DESC").fetchone()[0])
     assert TABLES_GONE_NOTE in run_note, "the mail reads the runs row"
+    steps = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("[orchestrator] STEP usda/_all ")]
+    for word in ("download crops", "ingest crops", "publish part 1 of", "read the last date", "csv batch starts",
+                 "csv batch part 1:"):
+        assert any(word in s for s in steps), f"no step line for the watchdog: {word}"
 
 
-def test_a_queue_row_newer_than_the_batch_stands(tmp_path):
+@pytest.fixture
+def queue(tmp_path):
+    """CORN, OATS and RYE are queued since August, as _batch_rows sees them before the batch."""
     from updater.state import StateStore
     st = StateStore(str(tmp_path / "state.db"))
-    st.enqueue_csv_retry("usda", [CORN, HAY, OATS], "old")
-    st.db.execute("UPDATE csv_retry_queue SET enqueued_utc='2099-01-01T00:00:00+00:00' WHERE series_id=?", (HAY,))
-    st.db.execute("UPDATE csv_retry_queue SET enqueued_utc='2026-08-23T00:00:00+00:00' WHERE series_id<>?", (HAY,))
+    st.enqueue_csv_retry("usda", [CORN, OATS, RYE], "old")
+    st.db.execute("UPDATE csv_retry_queue SET enqueued_utc='2026-08-23T00:00:00+00:00'")
     st.db.commit()
     unit = types.SimpleNamespace(source_id="usda", key="usda/_all")
-    res = types.SimpleNamespace(csv_batch={"written": [CORN, HAY], "owed": {OATS: "new", RYE: "why"},
-                                           "as_of": "2026-12-24T00:00:00+00:00"})
-    orchestrate._settle_csv_batch(unit, res, st)
-    rows = {r["series_id"]: (r["enqueued_utc"][:10], r["last_error"]) for r in st.csv_retries("usda")}
-    assert set(rows) == {HAY, OATS, RYE}
-    assert rows[OATS] == ("2026-08-23", "old"), "a debt keeps its age"
-    assert rows[RYE][1] == "why"
-    orchestrate._settle_csv_batch(unit, types.SimpleNamespace(csv_batch=None), st)
-    assert len(st.csv_retries("usda")) == 3
+    before = orchestrate._batch_rows(unit, st)
+    assert set(before) == {CORN, OATS, RYE}
+    assert orchestrate._batch_rows(types.SimpleNamespace(source_id="bls", key="bls/_all"), st) == {}
+
+    def settle(written, owed=None):
+        res = types.SimpleNamespace(csv_batch={"written": written, "owed": owed or {}})
+        orchestrate._settle_csv_batch(unit, res, st, before)
+        return {r["series_id"]: (r["enqueued_utc"][:10], r["last_error"]) for r in st.csv_retries("usda")}
+    settle.st = st
+    yield settle
     st.close()
+
+
+def test_the_settlement_pays_and_books_and_names_what_nobody_can_pay(queue, capsys):
+    rows = queue([CORN], {OATS: "new", HAY: "why"})
+    assert set(rows) == {OATS, HAY, RYE} and rows[HAY][1] == "why"
+    assert rows[OATS] == ("2026-08-23", "old"), "a debt keeps its age"
+    assert f"1 queued id(s) have no table in this dump and stand (first: {RYE})" in capsys.readouterr().out
+    unit = types.SimpleNamespace(source_id="usda", key="usda/_all")
+    orchestrate._settle_csv_batch(unit, types.SimpleNamespace(csv_batch=None), queue.st, {})
+    assert len(queue.st.csv_retries("usda")) == 3
+
+
+def test_a_row_booked_during_the_batch_stands(queue):
+    queue.st.enqueue_csv_retry("usda", [HAY], "booked during the batch")
+    assert set(queue([CORN, HAY, OATS, RYE])) == {HAY}
+
+
+def test_a_second_booking_during_the_batch_stands_although_it_keeps_the_first_time(queue):
+    """PR 384: a row that is booked again keeps its first enqueued_utc; only `attempts` moves."""
+    queue.st.db.execute("UPDATE csv_retry_queue SET attempts=attempts+1 WHERE series_id=?", (CORN,))
+    queue.st.db.commit()
+    assert set(queue([CORN, OATS, RYE])) == {CORN}
