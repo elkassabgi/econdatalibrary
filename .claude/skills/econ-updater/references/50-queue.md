@@ -1952,6 +1952,8 @@ first day of the last month or quarter), and the span stands in the series key (
 - A span table that the store does not hold is asked for in each pass until it is held: its cursor had moved when it was skipped.
 - A table that is NOT in the list is as before: `span_time` or `undated_time`, skipped and named. A new table with spans
   needs a line in the list first.
+  On 2026-12-24 each table of the list had values. If CSO empties one that we never stored, it is asked for in each pass and
+  named in the log; take it out of the list then.
 - Stored is not public: a catalogue row comes only after the values of the table were counted.
 
 ### cso ROA41-ROA52: ten road-injury tables NOT HOSTED - a date-convention decision, not a bug (2026-09-23)

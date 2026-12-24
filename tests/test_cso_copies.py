@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 import audit_cso_copies as tool  # noqa: E402
 from test_cso_search import OLD, Pass, quick, row  # noqa: E402,F401
 from updater.strategies.fetchers import _cso_copies as copies  # noqa: E402
+from updater.strategies.fetchers import cso  # noqa: E402
 
 DAY = [dt.date(y, 12, 31) for y in (2022, 2023, 2024)]
 T = "LISTED1"
@@ -226,6 +227,19 @@ def test_another_value_of_the_switch_does_nothing_and_is_named(p, bad):
     nine = p.got("9_S9")
     res = p.go(bad)
     assert res.status == "partial" and copies.SWITCH in res.error and p.got("9_S9") == nine, res.error
+
+
+def test_a_table_with_years_and_spans_has_one_form_and_two_spans_with_one_end_stay(p, capsys):
+    """'2018' and '2018-2021' stand in one table of jobs/cso_span_tables.tsv. Neither is an old copy of the other."""
+    p.mp.setattr(cso, "SPAN_TABLES", frozenset({T}))
+    p.mp.setattr(copies, "_SPAN_END", f"^(CSO:{T}:.*):PERIOD=$")
+    mine = [(NOW, DAY[0], 1.0), (f"{NOW}:PERIOD=2018-2024", DAY[2], 2.0), (f"{NOW}:PERIOD=2020-2024", DAY[2], 3.0)]
+    p.bodies[T] = mine
+    p.put("9_S9", OTHER + [mine[1]])
+    res = p.go("yes")
+    out = capsys.readouterr().out
+    assert res.status == "ok" and p.got("1_S1") == sorted(mine) and p.got("9_S9") == OTHER, (res.error, out)
+    assert out.count("OLD COPY\t") == 1 and "TAKE OUT\tLISTED1\t9_S9.parquet\t1\t0\t0" in out, out
 
 
 # ---- the check for the maintenance ------------------------------------------------------------

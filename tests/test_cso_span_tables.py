@@ -108,11 +108,23 @@ def test_a_single_period_in_a_span_table_has_its_own_date_and_no_span():
 
 @pytest.mark.parametrize("code,label", [("2021-2018", "2021-2018"), ("2018-2018", "2018-2018"), ("December-January 2023", "December-January 2023"),
                                         ("Aprl-May 2022", "Aprl-May 2022"), ("Q32022 - Q32021", "Q32022 - Q32021"), ("2018-2021", "2018-2022"),
+                                        ("2020-2021", "2021-2022"), ("20202021", "2021/2022"), ("2020/2021", "2021-2022"),
                                         ("17001750", "1700-1750"), ("2095-2120", "2095-2120"), ("X", "Wave 3"), ("X-Y", "")])
-def test_what_is_not_a_clear_span_is_not_dated_and_is_named(code, label):
-    m = one("years")
+@pytest.mark.parametrize("kind", ["years", "census", "school year"])
+def test_what_is_not_a_clear_span_is_not_dated_and_is_named(kind, code, label):
+    """Three pairs are consecutive years, which parse_date would read as a school year (reader aacb, 2026-12-24)."""
+    m = one(kind)
     b = body([("2020", "2020"), (code, label)])
     assert len(ING.parse_jsonstat2(b, f"CSO:{m}")) == 2 and ING.undated_codes(b, m) == [code]
+
+
+def test_the_search_for_old_copies_has_the_same_list():
+    from updater.strategies.fetchers import _cso_copies
+    assert set(_cso_copies.SPAN_TABLES) == set(ING.SPAN_TABLES) == cso.SPAN_TABLES
+    m = one("years")
+    assert _cso_copies.form_of(f"CSO:{m}:C1=a:PERIOD=2018-2021") == _cso_copies.form_of(f"CSO:{m}:C1=a") == f"CSO:{m}:C1="
+    assert _cso_copies.form_of("CSO:ZZ99:C1=a:PERIOD=1") == "CSO:ZZ99:C1=:PERIOD=", "a dimension of any other table"
+    assert _cso_copies.form_of(f"CSO:{m}:PERIOD=1:C1=a") == f"CSO:{m}:PERIOD=:C1=", "only at the end"
 
 
 @pytest.mark.parametrize("code", ["2018-2023", "20182021", "April-May 2022"])

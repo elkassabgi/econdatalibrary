@@ -23,7 +23,7 @@ import os
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ... import blob, merge
+from ... import blob, config, merge
 
 SWITCH = "CSO_REPLACE_OLD_COPIES"
 MODES = ("", "list", "yes")
@@ -33,9 +33,19 @@ def switch() -> str:
     return os.environ.get(SWITCH, "").strip().lower()
 
 
+def _span_tables() -> list:
+    with open(os.path.join(config.JOBS_DIR, "cso_span_tables.tsv"), encoding="utf-8") as f:
+        return [ln.split("\t")[0] for ln in f if ln.strip() and not ln.startswith("#")][1:]
+
+
+SPAN_TABLES = _span_tables()                              # their keys can end with a span of time: ':PERIOD=2016-2021'
+_SPAN_END = "^(CSO:(?:" + "|".join(SPAN_TABLES) + "):.*):PERIOD=$"
+
+
 def form(keys):
-    """The keys without their codes: 'CSO:A0207:STATISTIC=:C02199V02655='. Works on an Arrow column."""
-    return pc.replace_substring_regex(keys, "=[^:]*", "=")
+    """The keys without their codes: 'CSO:A0207:STATISTIC=:C02199V02655='. Works on an Arrow column. The span at the end
+    of a key of SPAN_TABLES is time, no dimension: '2018' and '2018-2021' stand in one table, in one form."""
+    return pc.replace_substring_regex(pc.replace_substring_regex(keys, "=[^:]*", "="), _SPAN_END, r"\1")
 
 
 def _by_key(keys, judge):

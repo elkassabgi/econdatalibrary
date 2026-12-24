@@ -241,20 +241,21 @@ def span_ends(text: str) -> "tuple[dt.date, dt.date] | None":
     return (a, b) if a and b and a < b else None
 
 
-def span_period(mtr: str, code: str, label: str) -> "tuple[dt.date, str] | None":
-    """(date, text for the key) of a span of a table in SPAN_TABLES. None: no such table or no span. A code and a label that
-    are two different spans are not dated."""
+def span_period(mtr: str, code: str, label: str) -> "tuple[dt.date | None, str] | None":
+    """(date, text for the key) of a span of a table in SPAN_TABLES. None: no such table or no span, so parse_date is asked.
+    (None, ""): a span that nobody can date for sure, because its code and its label are two different spans, or because a
+    school year has more than one year. It gets NO date: parse_date would read one of the two as a school year."""
     kind = SPAN_TABLES.get(mtr)
     if kind is None:
         return None
     by_label, by_code = span_ends(label), span_ends(code)
     if by_label and by_code and by_label != by_code:
-        return None
+        return None, ""
     got = by_label or by_code
     if got is None:
         return None
     if kind == "school year":
-        return (got[0], "") if got[1].year == got[0].year + 1 else None
+        return (got[0] if got[1].year == got[0].year + 1 else None), ""
     return got[1], " ".join(str(label if by_label else code).split())
 
 
@@ -358,9 +359,9 @@ def parse_jsonstat2(data: dict, prefix: str) -> list[tuple[str, dt.date, float]]
             if t_pos >= len(t_codes):
                 continue
             obs_date, span = spans[t_pos] or (None, "")
-            if obs_date is None:
+            if spans[t_pos] is None:
                 obs_date = parse_date(_on_axis(dim_ids[time_dim_idx], t_codes[t_pos]))
-            if obs_date is None:
+            if obs_date is None and spans[t_pos] is None:
                 # positional-index time codes: the period is in the label (see above)
                 t_labels = dim_labels[time_dim_idx] if time_dim_idx < len(dim_labels) else []
                 if t_pos < len(t_labels):
@@ -442,8 +443,9 @@ def undated_codes(data, mtr: str = "") -> list[str]:
     cat = ((data.get("dimension") or {}).get(tdim) or {}).get("category") or {}
     lab = cat.get("label") if isinstance(cat.get("label"), dict) else {}
     return [str(c) for c in (cat.get("index") or [])
-            if span_period(mtr, str(c), str(lab.get(c, ""))) is None
-            and parse_date(_on_axis(tdim, str(c))) is None and parse_date(str(lab.get(c, ""))) is None
+            if ((span_period(mtr, str(c), str(lab.get(c, ""))) or (None,))[0] is None)
+            and (span_period(mtr, str(c), str(lab.get(c, ""))) is not None
+                 or (parse_date(_on_axis(tdim, str(c))) is None and parse_date(str(lab.get(c, ""))) is None))
             and (mtr in SPAN_TABLES or not _is_window(str(c), str(lab.get(c, ""))))]
 
 
