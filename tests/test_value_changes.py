@@ -288,6 +288,22 @@ def test_the_first_week_is_not_red(tmp_path, world):  # noqa: F811
         assert (f"counted since {first:%Y-%m-%d %H:%M}Z" in lines[-1]) is not red
 
 
+@pytest.mark.parametrize("clock", ["2026-12-24T14:00:00+00:00", "2027-01-04T00:00:00+00:00", "2027-02-28T23:30:00+00:00"])
+def test_the_rules_are_the_same_on_each_day_that_it_starts(tmp_path, world, monkeypatch, clock):  # noqa: F811
+    from updater import state
+    _sd, store = world
+    monkeypatch.setattr(state, "now_utc", lambda: clock)
+    first = dt.datetime.fromisoformat(clock)
+    assert booked(tmp_path, store) == [(clock, (first + dt.timedelta(days=7)).isoformat())]
+    c = run(tmp_path, old(), times(old(), 1000.0))
+    store.db.execute("DELETE FROM value_changes")                       # the booking drops rows that are old by the real clock
+    store.db.execute("INSERT INTO value_changes VALUES('zz_one','_all',?,?,?,?,?,?)",
+                     (clock, c.stored, c.compared, c.changed, 0, c.to_json()))
+    for days, red in ((1, False), (6.99, False), (7, True), (30, True)):
+        got, lines = at(store, first, days)
+        assert got is red and ("RED" in lines[0]) is red and ("LOOK" in lines[0]) is not red
+
+
 @pytest.mark.parametrize("how, word", [("row lost", "it is empty"), ("two rows", "cannot be read"), ("no date", "cannot be read"),
                                        ("no zone", "cannot be read"), ("red moved", "do not fit"), ("both later", "but a count of"),
                                        ("future", "in the future"), ("other columns", "cannot be read")])
