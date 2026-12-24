@@ -140,6 +140,6 @@ def update(unit, since) -> Result:
             f"pwt 10.0 workbook: parsed 0 rows from a real body over {before:,} stored")
         return finalize(tally, before, None, source=SOURCE)
 
-    n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+    n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
     tally.added_unit(max(0, n - before))
     return finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))
