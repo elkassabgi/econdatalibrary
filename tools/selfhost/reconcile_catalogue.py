@@ -66,6 +66,7 @@ import argparse
 import datetime as dt
 import decimal
 import hashlib
+import http.client
 import json
 import math
 import ntpath
@@ -117,12 +118,14 @@ LOCAL_PAGE_ROWS = 50_000
 WRITE_CHUNK = 400
 SEARCH_LOCAL_MAX = 2_000                                # a query with more local matches is refused (cost)
 SMALL_EXPECTED = 5_000                                  # the budget check's guess for one small-table statement
-JS_SAFE_INT = 2 ** 53                                   # the D1 answer is JSON from a JS runtime (review M3)
+JS_SAFE_INT = 2 ** 53 - 1                               # the D1 answer is JSON from a JS runtime (review M3); a
+#                                                         2^53 in it is ambiguous: 2^53 + 1 also arrives as 2^53
 # A D1 error on a page (code-review L1): an answer-size error halves the page; a transient one (HTTP 429/5xx, a
 # network error) retries THE SAME page after these pauses; anything else stops the read. The error's text is
 # matched, never printed (it may echo a key).
 RETRY_SLEEPS = (1.0, 4.0, 15.0)
 _HTTP_STATUS_RX = re.compile(r"\bHTTP (\d{3})\b")
+_D1_CODE_RX = re.compile(r'"code"\s*:\s*(\d{3,6})\b')
 _SIZE_ERROR_RX = re.compile(r"too large|too big|toobig|exceed|response size|payload", re.I)
 # Stored snapshot rows vs D1's own source_counts over the allowed sources (code-review M1): a shortfall above this
 # FAILS classify. source_counts drifts (R489: e.g. 23 rows on sec_edgar, a 1,157-row phantom), so the tolerance is
@@ -623,7 +626,11 @@ def gate_sha() -> str | None:
 
 def load_run_locations() -> tuple[dict, str | None]:
     """{source_id: run_location} through the registry's own loader (the health.py accessor, R276)."""
-    from updater import config, registry                               # noqa: PLC0415
+    try:
+        from updater import config, registry                           # noqa: PLC0415
+    except ImportError as e:
+        raise Refused(f"refused: this Python cannot import '{e.name}', which classify needs (a package in the user "
+                      f"site-packages is not visible to 'python -I')") from None
     reg = registry.load()
     out = {e["source_id"]: e.get("run_location") for e in reg.get("sources", []) if e.get("source_id")}
     return out, file_sha256(config.REGISTRY) if os.path.exists(config.REGISTRY) else None
@@ -825,8 +832,11 @@ class Allow:
         # a gated id not glued to a letter or digit: 'aaa' does not match 'aaabbb', 'aaa_bbb' does not match
         # 'aaa_bbbc' (R112), but 'x_<gated>', '<gated>_v2' and '<gated>:key' all match (R888: when in doubt, the
         # text is withheld), case-insensitive
-        self._rx = re.compile("|".join(r"(?<![a-z0-9])" + re.escape(g) + r"(?![a-z0-9])"
-                                       for g in sorted(self.gate)), re.I) if self.gate else None
+        # The boundary and the first letters are checked ONCE, before the names: with a boundary inside each name the
+        # regex engine tried every name at every character (254 us a text, 6.75 h for 13.96M rows; now 18 us, 0.5 h).
+        first = "".join(sorted({re.escape(g[0]) for g in self.gate}))
+        self._rx = re.compile(r"(?<![a-z0-9])(?=[" + first + r"])(?:" + "|".join(
+            re.escape(g) for g in sorted(self.gate)) + r")(?![a-z0-9])", re.I) if self.gate else None
 
     def digest(self) -> str:
         return hashlib.sha256("\n".join(sorted(self.sources)).encode("utf-8")).hexdigest()
@@ -1101,6 +1111,7 @@ def _allow_from_catalogue(catalogue: str, gate: set, c3n: set) -> Allow:
 
 def cmd_probe(a) -> int:
     refuse_e_checkout()
+    load_run_locations()                                                # classify needs it: refuse BEFORE any D1 cost
     out = guard_out(a.out)
     catalogue = guard_catalogue(a.catalogue)
     budget = Budget(a.budget_rows, os.path.join(out, "budget.sqlite"))
@@ -1195,8 +1206,9 @@ def _check_types(table: str, row: dict, decl: dict) -> None:
 def _d1_error_kind(e: BaseException) -> str:
     """'size' (an answer too large: halve the page), 'transient' (retry the same page) or 'other' (stop). Decided
     from the error's text, which is never printed (code-review L1)."""
-    if isinstance(e, OSError):
-        return "transient"                                              # a network error or a timeout
+    if isinstance(e, (OSError, http.client.HTTPException, json.JSONDecodeError)):
+        return "transient"                                              # a network error, a timeout, or an answer cut
+                                                                        # short (IncompleteRead is not an OSError)
     text = str(e)
     m = _HTTP_STATUS_RX.search(text)
     if m:                                                               # the HTTP status decides first (round 2 L1):
@@ -1207,6 +1219,18 @@ def _d1_error_kind(e: BaseException) -> str:
     if _SIZE_ERROR_RX.search(text):                                     # a 200 answer with success:false
         return "size"
     return "other"
+
+
+def _d1_error_codes(e: BaseException) -> str:
+    """The HTTP status and Cloudflare's numeric error codes of a failed D1 call - DIGITS ONLY, never its text (R888).
+    Without them a refused token and a broken answer looked the same to the operator."""
+    if not isinstance(e, RuntimeError):
+        return ""
+    text = str(e)
+    m = _HTTP_STATUS_RX.search(text)
+    codes = sorted(set(_D1_CODE_RX.findall(text)))
+    out = ([f"HTTP {m.group(1)}"] if m else []) + ([f"D1 code {', '.join(codes)}"] if codes else [])
+    return "; ".join(out)
 
 
 def read_db_main(budget: Budget, db: str, snap_path: str, page_rows: int, allow: Allow, probe_e: int | None,
@@ -1284,7 +1308,7 @@ def read_db_main(budget: Budget, db: str, snap_path: str, page_rows: int, allow:
                 try:
                     rows, rr, secs = d1(budget, db, sql, params, p + max(probe_e or 1, 0) + 1,
                                         f"{db} series page {page_no + 1}")
-                except (RuntimeError, OSError) as e:
+                except (RuntimeError, OSError, http.client.HTTPException, json.JSONDecodeError) as e:
                     kind = _d1_error_kind(e)
                     if kind == "transient" and tries < len(RETRY_SLEEPS):
                         time.sleep(RETRY_SLEEPS[tries])
@@ -1570,6 +1594,7 @@ def redacted_flags(paths: dict) -> dict:
 
 def cmd_read_d1(a) -> int:
     refuse_e_checkout()
+    load_run_locations()                                                # classify needs it: refuse BEFORE any D1 cost
     out = guard_out(a.out)
     catalogue = guard_catalogue(a.catalogue)
     budget = Budget(a.budget_rows, os.path.join(out, "budget.sqlite"))
@@ -3262,8 +3287,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except Exception as e:                                              # noqa: BLE001 - R888: no row content out
         frames = " < ".join(f"{os.path.basename(f.filename)}:{f.lineno}" for f in traceback.extract_tb(e.__traceback__))
+        codes = _d1_error_codes(e)
         say(f"FAILED: unexpected {type(e).__name__} in step {a.step} (its message is withheld: it may hold row "
-            f"content); at {frames}")
+            f"content){'; ' + codes if codes else ''}; at {frames}")
         return 1
 
 
