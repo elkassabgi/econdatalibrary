@@ -519,13 +519,16 @@ def csv_retry_lines(groups, now, backlog_of, days) -> list:
     stamps = [age(v[1]) for v in groups.values()]
     known = [a for a in stamps if a is not None]
     n_back = sum(1 for s, v in groups.items() if backlog_of(v, now))
-    # "OLDEST CURRENT ENQUEUE", not "oldest debt" (review AR-285 F5): enqueue_csv_retry restarts an id's time when it
-    # is queued again, so a source that re-defers its ids every run reads young however long it has owed them.
-    head = (f"  csv retry queue (ids whose served CSV waits for a re-derive; it lags the store): {total:,} ids in "
-            f"{len(groups)} source(s), oldest current enqueue {max(known):.0f} days" if known else
-            f"  csv retry queue (ids whose served CSV waits for a re-derive; it lags the store): {total:,} ids in "
-            f"{len(groups)} source(s), oldest current enqueue unknown")
-    out = [head + f" (an id queued again restarts its time, so a debt can be older than shown); {n_back} past the "
+    # THE AGE COUNTS FROM THE FIRST BOOKING since 2026-12-23 (enqueue_csv_retry keeps it). Before, an id queued again
+    # restarted its time (review AR-285 F5), so a row booked before that date can be older than its stamp: said below.
+    # "MAY lag", not "lags": a row says that nobody has shown the CSV to be current, not that it is old. The
+    # queue holds both kinds: December 2026 found CSVs equal to the store, and imf_gfssoo_direct's 275,760 ids serve
+    # old rows (their store keys changed form, ledger R1725), which a comparison with the store cannot show.
+    head = (f"  csv retry queue (ids whose served CSV waits for a re-derive; it may lag the store): {total:,} ids in "
+            f"{len(groups)} source(s), oldest enqueue {max(known):.0f} days" if known else
+            f"  csv retry queue (ids whose served CSV waits for a re-derive; it may lag the store): {total:,} ids in "
+            f"{len(groups)} source(s), oldest enqueue unknown")
+    out = [head + f" (counted from the first booking; a row booked before 2026-12-23 can be older); {n_back} past the "
            f"health check's {float(days):g}-day BACKLOG mark:"]
     for sid, v in sorted(groups.items(), key=lambda kv: (-(age(kv[1][1]) or 0.0), kv[0])):
         a = age(v[1])
