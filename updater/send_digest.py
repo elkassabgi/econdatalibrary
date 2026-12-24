@@ -961,6 +961,42 @@ def rest_lines(runs, shown, mark) -> list:
     return [REST_HEAD] + out + [""] if out else []
 
 
+NO_CONNECTION_HEAD = ("  no connection to the publisher - every pass of the sources below since the date ended before the "
+                      "publisher's computer took the connection. The stored data stays. If other sources work, the cause is probably at the publisher:")
+_NO_CONNECTION = _re.compile(r"ConnectTimeout|NewConnectionError|NameResolutionError|getaddrinfo failed"
+                             r"|Failed to establish a new connection|Connection refused", _re.I)
+_HTTP_STATUS = _re.compile(r"\bHTTP[ /:]*(?:Error )?[1-5]\d\d\b|\b[45]\d\d (?:Client|Server) Error", _re.I)
+NO_CONNECTION_PASSES = 2         # one such pass is an ordinary bad moment
+
+
+def no_connection_lines(runs, shown) -> list:
+    """The units whose last NO_CONNECTION_PASSES or more passes ALL ended with no connection, or [] for none.
+
+    An answer of any kind breaks the row: an HTTP error, a slow body (ReadTimeout) and a dropped connection say that
+    the publisher's computer is there. The same reading of `runs` and `shown` as fallback_route_lines. Changes no
+    status, no count and no gate."""
+    passes: dict = {}
+    for r in runs:
+        if r.get("status") not in FALLBACK_NOT_A_PASS:
+            passes.setdefault((r["source_id"], r["unit_id"]), []).append(r)
+    out = []
+    for (sid, uid), rows in sorted(passes.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+        n = 0
+        for r in reversed(rows):
+            note = str(r.get("note") or "")
+            if (r.get("status") != "transient_fail" or not _NO_CONNECTION.search(note)
+                    or _HTTP_STATUS.search(note)):              # one of its hosts answered
+                break
+            n += 1
+        if n < NO_CONNECTION_PASSES or (sid, uid) not in shown:
+            continue
+        good = next((r for r in reversed(rows) if r.get("status") in ("ok", "no_change")), None)
+        unit = sid if uid in (None, "", "_all") else f"{sid}/{uid}"
+        out.append(f"     {unit:20} since {str(rows[-n].get('ts_utc'))[:10]} ({n} passes); last clean pass "
+                   + (str(good.get("ts_utc"))[:10] if good else "not in the kept history"))
+    return [NO_CONNECTION_HEAD] + out + [""] if out else []
+
+
 def is_late(cadence: str, ts, now) -> bool:
     """True when `ts` is older than the source's cadence allows.
 
@@ -1196,6 +1232,13 @@ def main() -> None:
     try:
         if _hist_err:
             raise _hist_err
+        _noconn = no_connection_lines(_hist, _shown)
+    except Exception as _nc:                                          # noqa: BLE001
+        _noconn = [f"  no connection to the publisher: could not be read ({type(_nc).__name__}) - unknown this "
+                   f"morning", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
         from updater.notes import FALLBACK_USED_NOTE, TABLES_GONE_NOTE  # noqa: PLC0415
         _fbroute = fallback_route_lines(_hist, _shown, FALLBACK_USED_NOTE)
         _fbroute += tables_gone_lines(_hist, _shown, TABLES_GONE_NOTE, dt.datetime.now(dt.timezone.utc))
@@ -1368,6 +1411,7 @@ def main() -> None:
     lines += _lwatch
     if _fbroute:
         lines += _fbroute
+    lines += _noconn                            # [] when every publisher takes the connection
     lines += _rest                              # [] when nothing rests
     for r in ok:
         # A "data through" frontier far in the future is a legitimate projection
@@ -1470,6 +1514,8 @@ def main() -> None:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _values if l.strip()))
     if _fbroute:                                # the same lines as the text body
         notes_html += _note("<br>".join(esc(l.strip()) for l in _fbroute if l.strip()))
+    if _noconn:
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _noconn if l.strip()))
     if _rest:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _rest if l.strip()))
 
