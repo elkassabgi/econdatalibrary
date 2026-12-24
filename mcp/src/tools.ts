@@ -230,7 +230,7 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       const mr = await upstream(`${ECON}/v1/series/${encodeURIComponent(id)}.metadata.json`, null, false,
         startClock(LIMITS.callMs / 6));   // it only adds the citation: it may not eat the time of the data
       if (mr.ok) meta = await jsonCapped<SeriesMeta>(mr);
-      else if (mr.status === 451) return answer(await relayError(mr, tool));
+      else if (mr.status === 451 || mr.status === 410) return answer(await relayError(mr, tool));   // 410: a retired id, the text has the new ones
       else { unknown = mr.status === 404; await discard(mr); }
     } catch { /* best effort */ }
     if (meta) warn.addRows([{ ...meta, series_id: id, source: src }]);

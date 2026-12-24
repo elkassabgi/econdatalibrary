@@ -174,6 +174,16 @@ test("series: a licence refusal (451) comes before the key message", async () =>
   assert.match(r.text, /HTTP 451 \(not_redistributable — publisher terms\)/);
   assert.doesNotMatch(r.text, /API KEY NEEDED/);
 });
+test("series: a retired id (410) gives its new ids, and comes before the key message", async () => {
+  const gone = () => json({ error: "id_replaced", detail: "This series number is closed: bea:SAINC4:50:01000 = Wages", new_ids: ["bea:SAINC4:50:01000"] }, 410);
+  stub(seriesRoutes("bea:50:01000", () => json({}, 500), gone));
+  for (const tool of ["get_econ_series", "get_econ_series_metadata"]) {
+    const r = await call(tool, { series_id: "bea:50:01000" });
+    assert.equal(r.isError, true);
+    assert.match(r.text, /HTTP 410 \(id_replaced — This series number is closed: bea:SAINC4:50:01000 = Wages\)/, tool);
+    assert.doesNotMatch(r.text, /API KEY NEEDED|does not know/);
+  }
+});
 test("series: a refused key says so and does not show the key", async () => {
   const calls = stub(seriesRoutes("bls:X", () => json({ error: "auth_required", detail: "key" }, 401)));
   const r = await call("get_econ_series", { series_id: "bls:X" }, KEY);

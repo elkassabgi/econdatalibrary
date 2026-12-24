@@ -112,6 +112,9 @@ crons = ["*/30 * * * *"]
 # unset to use the compiled-in list in src/util.ts (kept in sync with
 # econdl._resolve.supported_sources()).
 # SUPPORTED_SOURCES = "abs,bea,bis,bls,..."
+# Sources whose retired series ids answer 410 with the new ids (src/replacedIds.ts). Unset = none, they answer 404.
+# After the switch the same line belongs in wrangler.origin.toml: the origin gives the answer there.
+# REPLACED_IDS = "bea,ksh_stadat"
 
 [observability]
 enabled = true

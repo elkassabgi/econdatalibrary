@@ -47,12 +47,13 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow, SourceRow, LicenseRow } from "./types.ts";
+import { unknownOrReplaced } from "./replacedIds.ts";
 import { headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
 import { sourceCitation } from "./citation.ts";
 import { dataWarning, seriesNote, withDataWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE } from "./sql.ts";
 import {
-  csv, csvStream, csvPassthrough, json, notFound, notMigrated, dataUnavailable, resolverEmpty,
+  csv, csvStream, csvPassthrough, json, notMigrated, dataUnavailable, resolverEmpty,
   unsupportedFilter, badRequest, supportedSources, sourceOf, licenseBlock, dbForSeries,
   isNativeOnly,
 } from "./util.ts";
@@ -223,7 +224,7 @@ async function readSeriesCsv(
         geoFilter = alias.geo; geoRequested = alias.requested;
       }
     }
-    if (!series) return notFound(requestedId);
+    if (!series) return unknownOrReplaced(requestedId, env);
   }
 
   // 2) resolver coverage (501 if the source has no at-rest resolver).
