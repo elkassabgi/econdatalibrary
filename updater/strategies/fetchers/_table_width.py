@@ -350,7 +350,8 @@ class Width:
         """Takes the rows of the new codes out of `rows` and puts the codes on record. No known code left: a failure."""
         known = [r for r in rows if not self._has(r[0], fresh)]
         if not known:
-            raise Narrow(f"{why} - and no known code has a row: nothing stored, a load is needed")
+            raise Narrow(f"{why} - and no known code has a row (the publisher changed the whole list): nothing stored. To do: "
+                         f"load the whole table with the new codes; the series of the old codes stay")
         kept = dict(self._lefts())
         old = kept.get(table, {})
         kept[table] = {c: sorted({*old.get(c, ()), *fresh.get(c, ())}) for c in {*old, *fresh}}

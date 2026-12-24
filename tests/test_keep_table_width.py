@@ -674,9 +674,19 @@ def test_a_number_long_ago_is_found_and_the_code_is_left_out(env, monkeypatch):
 def test_a_list_with_new_codes_only_is_a_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(W.config, "source_dir", lambda s: str(tmp_path))
     w, q, v = _small()
-    with pytest.raises(W.Narrow, match="no known code has a row"):
+    with pytest.raises(W.Narrow, match="no known code has a row.*To do: load the whole table"):
         w.older("t", [("t:A=3:B=x", dt.date(2021, 1, 1), 1.0)], lambda q: None)
     assert not (tmp_path / W.LEFT_FILE).exists()
+
+
+def test_a_refused_query_for_a_held_table_is_never_quiet(env):
+    """Each of the nine offices: the request is in its limits, the office refuses it."""
+    env.store(OLD)
+    pub = Pub(refuse_after=0)
+    dst.ing._LAST_POST.update(status=403)
+    res = env.run(pub, limit=1000)
+    assert pub.asked and env.held() == FULL and res.status == "partial", (res.status, res.error)
+    assert env.name.split(":")[-1] in res.error, res.error
 
 
 def test_a_file_that_can_not_be_read_is_not_written_over(monkeypatch, tmp_path):

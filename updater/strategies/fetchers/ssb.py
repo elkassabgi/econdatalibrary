@@ -522,12 +522,12 @@ def _post_data(sess: requests.Session, table_id: str, body: dict):
                     raise TransientError(f"ssb data {table_id}: {last}")
                 time.sleep(min(2 ** a, 20)); continue
         if r.status_code == 403:
-            # Booked empty, as before - but NOT SILENTLY. SSB documents it: "403 - blocking when
+            # Never silent. SSB documents it: "403 - blocking when
             # querying for large data sets. The API limit is 800,000 cells." (PxWebApi user guide,
-            # 2022), so a 403 may be a table we never fetch rather than a quiet one. It is not made a
-            # failure here: how many tables answer 403 is not measured (454 of 6,022 local catalogue
-            # tables hold zero rows), and a failure on every pass would quarantine their groups. It
-            # is printed and counted in the pass summary so the first real pass measures it.
+            # 2022), so a 403 may be a table we never fetch rather than a quiet one. It is printed and
+            # counted in the pass summary. For a table that we HOLD, update() books it as refused: its newer
+            # periods did not come, and a table that stands still without a word is the worse fault. A
+            # table with no rows is booked empty (454 of 6,022 local catalogue tables had none).
             print(f"[ssb] HTTP 403 on the data POST for {table_id}: SSB blocks queries over "
                   f"800,000 cells - booked empty, not fetched", flush=True)
             if hasattr(sess, "forbidden"):
@@ -1013,10 +1013,10 @@ def update(unit, since) -> Result:
                     no.book(tally)
                     time.sleep(RATE)
                     continue
-                # 400/404 for periods that SSB's own metadata lists. A 403 stays as _post_data
-                # decided: printed and counted there, not a failure.
-                tally.missing_unit(SOURCE, tid, "HTTP 400 or 404 for its newer periods", refused=True,
-                                   held=tid in per_max and tid not in getattr(sess, "forbidden", ()))
+                # 400/404 for periods that SSB's own metadata lists, or 403: too many cells for SSB.
+                blocked = tid in getattr(sess, "forbidden", ())
+                tally.missing_unit(SOURCE, tid, "HTTP 403 (too many cells) for its newer periods" if blocked
+                                   else "HTTP 400 or 404 for its newer periods", refused=True, held=tid in per_max)
                 time.sleep(RATE)
                 continue
 
