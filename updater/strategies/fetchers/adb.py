@@ -17,14 +17,12 @@ NOW. ADB gives each of its 15 top tables whole in one request ("A.." = annual, a
   - INDICATORS and ECONOMIES hold the codes that ADB changed. A changed indicator code is only followed when the numbers agree
     (_agree); if they do not, the stored series stays as it is and is counted.
   - NO ROW EVER LEAVES. A stored year that ADB does not give now stays, and the years that ADB gives get its values.
-  - ONE EXCEPTION, _new_base: ADB moved the series to another base year or multiplier, and we hold years that it does not give on
-    the new base. New and old numbers must not stand side by side, and no program takes rows out. So the series stays whole as
-    it was, _new_base.json lists it with the years and the factor, the note of the pass counts it, and a person decides.
-  - A series that ADB does not give at all stays whole. An indicator that ADB does not have at all is counted as "held, not in
-    the publisher's list".
-  - A series of ADB that we do not hold is counted in the log. It needs a catalogue row first.
+  - ONE EXCEPTION, _new_base: ADB moved the level of a series that has a base year (or its multiplier), and we hold years that it
+    does not give on the new level. Old and new numbers side by side would show a false step, and no program takes rows out. So
+    the series stays whole as it was, _new_base.json lists it with the years and the ratio, the note of the pass counts it, and
+    a person decides.
   - An answer much shorter than the largest one until now (_tables.json) is not used.
-  - The names of the changed series are kept in _changed.json after each file, until the pass is finished: a pass that is stopped
+  - The names of the changed series are kept in _changed.json before each file is written, until the pass is finished: a pass that is stopped
     after 30 of 54 files must not leave 30 files whose CSVs nobody makes.
 """
 from __future__ import annotations
@@ -179,21 +177,21 @@ def _agree(old: dict, new: dict) -> bool:
 
 
 def _new_base(ind: str, unit: str, old: dict, new: dict) -> float | None:
-    """The factor, if ADB PROVABLY moved this series to another base year or multiplier; else None. Proof: at least 5 common
-    years, one factor within 5 % (the years are also revised) for nine of ten of them, and either the factor is 1,000 or more (or 1/1,000 or less) and a power of 10,
-    or the series is one that has a base year: an index, constant dollars, accounts at constant prices. Percentages, shares and
-    counts have no base year: a revised one is a revision."""
-    r = [new[d] / old[d] for d in old if d in new and old[d]]
-    if len(r) < 5:
+    """The ratio new/old, if old years that only we have must not stand beside ADB's numbers of today; else None.
+    A unit with a base year (an index, constant dollars, accounts at constant prices): the common year nearest to such an old
+    year, or the middle of all common years, moved by more than 5 %. Any unit: a new multiplier (5 or more common years, one
+    ratio, a power of 10, 1,000 or more). Percentages, shares and counts have no base year: a revised one is a revision."""
+    r = {d: new[d] / old[d] for d in old if d in new and old[d]}
+    if not r:
         return None
-    m = statistics.median(r)
-    if m <= 0 or abs(m - 1) <= 0.05 or sum(abs(x / m - 1) <= 0.05 for x in r) < 0.9 * len(r):
+    m = statistics.median(r.values())
+    if unit == "INDEX" or unit.startswith("CONST_") or ("_R_" in ind and re.fullmatch("[A-Z]{3}", unit) and unit != "PCT"):
+        seams = [r[min(r, key=lambda d, y=y: abs((d - y).days))] for y in old if y not in new]
+        return next((x for x in (*seams, m) if abs(x - 1) > 0.05), None)
+    if m <= 0 or len(r) < 5 or sum(abs(x / m - 1) <= 0.05 for x in r.values()) < 0.9 * len(r):
         return None
     p = math.log10(m)
-    if abs(p) > 2.9 and abs(p - round(p)) < 0.01:
-        return m
-    based = unit == "INDEX" or unit.startswith("CONST_") or ("_R_" in ind and re.fullmatch("[A-Z]{3}", unit) and unit != "PCT")
-    return m if based else None
+    return m if abs(p) > 2.9 and abs(p - round(p)) < 0.02 else None
 
 
 def _answer(ind: str, eco: str, old: dict, now: dict) -> tuple | None:
@@ -258,8 +256,9 @@ def _pull(out_dir: str, tally: Tally) -> tuple[dict, dict, bool]:
     return now, units, came == len(TABLES)
 
 
-def _renew(path: str, now: dict, units: dict, seen: dict) -> tuple[int, str | None, int, dict]:
-    """One stored file. (rows of the file after it, last date, new rows, {series: (last changed date, last date)})."""
+def _renew(path: str, now: dict, units: dict, seen: dict, book) -> tuple[int, str | None, int, dict]:
+    """One stored file. (rows of the file after it, last date, new rows, {series: (last changed date, last date)}).
+    book() gets the last one before the write: a pass that stops after the write must not lose the names."""
     t = blob.read_table(path, columns=["series_key", "obs_date", "value"])
     old: dict[str, dict] = {}
     for k, d, v in zip(t["series_key"].to_pylist(), t["obs_date"].to_pylist(), t["value"].to_pylist()):
@@ -276,7 +275,7 @@ def _renew(path: str, now: dict, units: dict, seen: dict) -> tuple[int, str | No
         only = [d for d in have if d not in got]
         factor = _new_base(ind, units.get(at, ""), have, got) if only else None
         if factor:
-            seen["waiting"][k] = {"factor": round(factor, 6), "unit": units.get(at, ""), "years_only_here": sorted(d.isoformat() for d in only)}
+            seen["waiting"][k] = {"new_to_old": round(factor, 6), "unit": units.get(at, ""), "years_only_here": sorted(d.isoformat() for d in only)}
             continue
         diff = [d for d, v in got.items() if have.get(d) != v]
         if diff:
@@ -285,6 +284,7 @@ def _renew(path: str, now: dict, units: dict, seen: dict) -> tuple[int, str | No
             changed[k] = (max(diff).isoformat(), max(max(have), max(got)).isoformat())
     if not rows:
         return t.num_rows, None, 0, {}
+    book(changed)
     new = pa.table({"series_key": pa.array([r[0] for r in rows], pa.string()),
                     "obs_date": pa.array([r[1] for r in rows], pa.date32()),
                     "value": pa.array([r[2] for r in rows], pa.float64())})
@@ -308,13 +308,19 @@ def update(unit, since) -> Result:
     total, last, cursors, note = 0, None, {}, ""
     seen = {"held": set(), "still": {}, "waiting": {}}
 
+    def book(moved: dict) -> None:
+        nonlocal left
+        left = True
+        changed.update({k: v[0] for k, v in moved.items()})
+        _write_json(os.path.join(out_dir, CHANGED), changed)
+
     for fn in files:
         path = os.path.join(out_dir, fn)
         if not now:
             total += blob.row_count(path)
             continue
         try:
-            n, md, rows_new, moved = _renew(path, now, units, seen)
+            n, md, rows_new, moved = _renew(path, now, units, seen, book)
         except Exception as e:                           # noqa: BLE001 - one file must not lose the names of the others
             if type(e).__name__ == "UnitTimeout" or merge._interrupted(e) or merge._unit_timeout_fired():
                 raise
@@ -325,10 +331,7 @@ def update(unit, since) -> Result:
         if not moved:
             tally.empty_unit(f"{fn}: nothing changed")
             continue
-        changed.update({k: v[0] for k, v in moved.items()})
         merge_cursor_map(cursors, {k: v[1] for k, v in moved.items()}, cap=CURSOR_CAP)
-        _write_json(os.path.join(out_dir, CHANGED), changed)
-        left = True
         if rows_new:
             tally.added_unit(rows_new, fn)
         else:
@@ -341,11 +344,11 @@ def update(unit, since) -> Result:
         if waiting != _json(os.path.join(out_dir, WAITING)):
             _write_json(os.path.join(out_dir, WAITING), waiting)
         note = "; ".join(filter(None, (
-            waiting and f"{len(waiting)} series are on a new base at ADB, which gives fewer years: kept as they were, a person decides ({WAITING})",
+            waiting and f"{len(waiting)} series are on another level (base year or multiplier) at ADB, which gives fewer years: kept as they were, a person decides ({WAITING})",
             other and f"{len(other)} series have a changed code at ADB whose numbers do not agree: kept as they were")))
         print(f"[adb] {len(changed):,} stored series changed; {sum(map(len, still.values())):,} have no answer and stay as they are; "
               f"{len(set(now) - seen['held']):,} series of ADB have no row here", flush=True)
-        for name, ks in (("a new base", sorted(waiting)), ("a changed code whose numbers do not agree", other)):
+        for name, ks in (("another level, fewer years", sorted(waiting)), ("a changed code whose numbers do not agree", other)):
             if ks:
                 print(f"[adb] {name} ({len(ks)}): " + ", ".join(ks), flush=True)
     # every table read and nothing new is a quiet pass, never "all sub-units empty"

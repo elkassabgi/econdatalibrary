@@ -113,31 +113,44 @@ def test_a_proved_new_base_with_fewer_years_leaves_the_series_as_it_was_and_name
     world.t["PRI"], world.unit = {CPI: {y: v * 0.7 for y, v in FIVE.items()}}, {"PCPI_IX": "INDEX"}
     r = adb.update(None, None)
     assert world.got("MFP_PR") == {CPI: before} and r.changed_keys == {}
-    assert "1 series are on a new base at ADB" in r.error
+    assert "1 series are on another level" in r.error
     assert json.load(open(world.dir / "_new_base.json")) == {
-        "ADB:MFP_PR:PCPI_IX:AUS": {"factor": 0.7, "unit": "INDEX", "years_only_here": ["2000-12-31"]}}
+        "ADB:MFP_PR:PCPI_IX:AUS": {"new_to_old": 0.7, "unit": "INDEX", "years_only_here": ["2000-12-31"]}}
 
 
-def test_the_consumer_prices_of_mongolia_are_a_new_base():
-    # the real ratios of 2026-12-24: the years were also revised, so the factor is not exact
+def _real(old, new):
+    return tuple({dt.date(y, 12, 31): v for y, v in x.items()} for x in (old, new))
+
+
+def test_real_series_of_2026_12_24():
+    # consumer prices of Mongolia: the years were also revised, so there is not one exact ratio
     ratio = {2020: 0.735, 2021: 0.691, 2022: 0.705, 2023: 0.717, 2024: 0.696}
-    old, new = {y: 100.0 for y in ratio}, {y: 100 * r for y, r in ratio.items()}
-    assert adb._new_base("PCPI_IX", "INDEX", old, new) == pytest.approx(0.705)
+    old, new = _real({2019: 98.04, **dict.fromkeys(ratio, 100.0)}, {y: 100 * r for y, r in ratio.items()})
+    assert adb._new_base("PCPI_IX", "INDEX", old, new) == pytest.approx(0.735)
     assert adb._new_base("PCPI_YY", "PCT", old, new) is None
-    assert adb._new_base("NGDP_R_XDC", "MNT", old, new) and adb._new_base("NGDP_XDC", "MNT", old, new) is None
+    assert adb._new_base("NGDP_XDC", "MNT", old, new) is None
+    # gross value added of the Maldives at constant prices: a step of 59 % between 2002 and 2003
+    old, new = _real({2000: 24841.21, 2001: 23776.68, 2002: 25561.75, 2003: 23602.01, 2004: 24648.05, 2021: 72108.68, 2022: 82424.47},
+                     {2003: 37522.49, 2004: 39745.66, 2021: 81257.87, 2022: 92492.66})
+    assert adb._new_base("NGDPVA_R_XDC", "MVR", old, new) == pytest.approx(1.59, abs=0.01)
+    # mining of Vanuatu at constant prices: no step at 2006, but the middle of all years moved by more than 5 %
+    old, new = _real({2005: 0.0, 2006: 10.0, 2007: 125.0, 2014: 16.0, 2015: 12.0, 2016: 19.0, 2017: 24.0, 2018: 26.0},
+                     {2006: 10.0, 2007: 125.0, 2014: 20.0, 2015: 14.0, 2016: 24.0, 2017: 30.0, 2018: 33.0})
+    assert adb._new_base("NGDPVA_R_ISIC4_B_XDC", "VUV", old, new) > 1.05
 
 
 def test_a_new_base_with_all_years_renews_the_whole_series(world):
     world.put("MFP_PR", {CPI: FIVE})
     world.t["PRI"], world.unit = {CPI: {y: v * 0.7 for y, v in FIVE.items()}}, {"PCPI_IX": "INDEX"}
     r = adb.update(None, None)
-    assert world.got("MFP_PR") == {CPI: {y: v * 0.7 for y, v in FIVE.items()}} and "new base" not in (r.error or "")
+    assert world.got("MFP_PR") == {CPI: {y: v * 0.7 for y, v in FIVE.items()}} and "another level" not in (r.error or "")
 
 
 @pytest.mark.parametrize("unit, new, kept", [
     ("PCT", {y: v * 0.7 for y, v in FIVE.items()}, True),                      # a percentage has no base year
-    ("INDEX", {2004: 63.0, 2005: 70.0}, True),                                 # too few common years to prove anything
-    ("INDEX", {2001: 42.0, 2002: 70.0, 2003: 80.0, 2004: 91.0, 2005: 3.0}, True),   # no single factor: revisions
+    ("INDEX", {2001: 60.6, 2002: 70.0, 2003: 80.0, 2004: 91.0, 2005: 3.0}, True),   # the level did not move: revisions
+    ("INDEX", {2001: 42.0, 2002: 70.0, 2003: 80.0, 2004: 91.0, 2005: 3.0}, False),  # a step of 30 % beside the year 2000
+    ("USD", {y: v * 0.7 for y, v in FIVE.items()}, True),                      # current prices have no base year
     ("PCT", {y: v * 1000 for y, v in FIVE.items()}, False)])                   # another multiplier, whatever the unit is
 def test_without_the_proof_old_years_stay_and_the_given_years_are_renewed(world, unit, new, kept):
     before = {1999: 55.0, 2000: 50.0, **FIVE}
@@ -160,7 +173,8 @@ def test_a_file_that_fails_is_named_and_the_names_of_the_others_are_kept(world, 
     monkeypatch.setattr(adb.merge, "merge_and_write", broken)
     r = adb.update(None, None)
     assert r.status == "partial" and "B.parquet: OSError" in r.error
-    assert set(r.changed_keys) == {"ADB:A:NGDP_XDC:PHI", "ADB:C:NGDP_XDC:PHI"}
+    # B too: an error after the upload is possible, and one CSV made again does no harm
+    assert set(r.changed_keys) == {f"ADB:{f}:NGDP_XDC:PHI" for f in "ABC"}
 
 
 def test_a_stopped_pass_leaves_the_names_for_the_next_one(world, monkeypatch):
@@ -176,6 +190,7 @@ def test_a_stopped_pass_leaves_the_names_for_the_next_one(world, monkeypatch):
     monkeypatch.setattr(adb.merge, "merge_and_write", stopped)
     with pytest.raises(stop):
         adb.update(None, None)
+    assert set(json.load(open(world.dir / "_changed.json"))) == {"ADB:A:NGDP_XDC:PHI", "ADB:B:NGDP_XDC:PHI"}
     monkeypatch.setattr(adb.merge, "merge_and_write", write)
     world.t["NA"] = {GDP: {2003: 30.0}}                  # nothing to do for B; A goes back to 30
     r = adb.update(None, None)
