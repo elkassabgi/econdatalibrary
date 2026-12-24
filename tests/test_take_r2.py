@@ -284,7 +284,10 @@ def test_an_istat_flow_that_the_crawler_would_ask_again_is_refused(env):
 
 
 @pytest.mark.parametrize("place", ["_waiting", "_waiting/crawler", "_WAITING"])
-def test_the_folder_of_the_intake_is_the_waiting_place_for_cbs_alone(env, place):
+def test_the_folder_of_the_intake_is_the_waiting_place_for_cbs_alone(env, place, tmp_path):
+    (tmp_path / "probe").touch()
+    if place == "_WAITING" and not (tmp_path / "PROBE").exists():                # asked of the file system, not of the name of the system
+        pytest.skip("this file system tells upper from lower case: _WAITING is another folder than the intake's _waiting")
     env.pair(ISTAT)
     w = os.path.join(env.data, *place.split("/"))
     for keys in ((ISTAT,), (CBS, ISTAT)):
