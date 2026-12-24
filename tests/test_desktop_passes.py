@@ -66,6 +66,23 @@ def test_the_reason_never_names_a_source_that_may_not_be_named():
     assert "(boc, left out" in line(end="failed", good=False, rc=124, stopped=["boc"], why=why.format("boc"))
 
 
+def test_the_problem_of_the_beat_never_names_a_source_that_may_not_be_named():
+    """The text is the one that the beat makes from the record of the launcher."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import guard_heartbeat
+    why = "stopped: a unit made no step ({}, left out for the rest of the day); a new process does the others"
+
+    def problem(source):
+        rec = {**GOOD, "good": False, "end": "failed", "why": why.format(source), "last_ok_ended": None}
+        return guard_heartbeat._one_pass_problem("small", rec, NOW, NOW - dt.timedelta(days=9), 30)
+    assert "hidden_one" in problem("hidden_one"), "the fault is planted"
+    s = line(problem=problem("hidden_one"))
+    assert "ATTENTION" in s and "hidden" not in s and "(not named, left out" in s
+    assert "(boc, left out" in line(problem=problem("boc"))
+    for n in range(60, 161):                              # the cut at 160 comes after the replacement
+        assert "hid" not in line(problem="x" * n + " (hidden_one, left out for the rest of the day)")
+
+
 def test_D4_the_second_turn_is_later_and_not_missing():
     s = line(later=["b", "a"])
     assert "later today: 2 (a, b)" in s and "ATTENTION" not in s

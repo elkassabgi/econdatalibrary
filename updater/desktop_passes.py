@@ -98,11 +98,16 @@ def _starved_text(text, split) -> str:
 STILL_RUNS = "could not be ended and still runs"      # tools/desktop_pass_plan.ps1, Complete-PassRecord, kind 'runs'
 
 
+def _reason_text(text, split) -> str:
+    """A reason of a pass. It names one source at most, "(<id>, left out"; one that may not be named is replaced. Cut the
+    text only after this: a cut one could end inside the name."""
+    return re.sub(r"\(([^\s,()]+), left out",
+                  lambda m: m.group(0) if split([m.group(1)])[0] else "(not named, left out", str(text or ""))
+
+
 def _why(rec, split) -> str:
-    """The record's reason, ": ..." or ''. It names one source at most, "(<id>, left out"; one that may not be named is replaced."""
-    why = str(rec.get("why") or "")
-    why = re.sub(r"\(([^\s,()]+), left out",
-                 lambda m: m.group(0) if split([m.group(1)])[0] else "(not named, left out", why)
+    """The record's reason, ": ..." or ''."""
+    why = _reason_text(rec.get("why"), split)
     return f": {why[:200]}" if why else ""
 
 
@@ -116,7 +121,7 @@ def pass_line(which: str, rec, now, split, problem=None) -> str:
     started, ended, ok = _utc(rec.get("started")), _utc(rec.get("ended")), _utc(rec.get("last_ok_ended"))
     bad = []
     if problem:
-        bad.append(str(problem)[:160])
+        bad.append(_reason_text(problem, split)[:160])       # the beat puts the record's reason in it
     if ok is None:
         bad.append("no good pass on record")
     elif (now - ok).total_seconds() > late_h * 3600:
