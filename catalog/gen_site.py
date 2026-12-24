@@ -3069,8 +3069,11 @@ def render_dataset_page(rec):
         body.append(emb["html"])
 
     # Important notes (Task#5 caveats) — never fabricated, shown only when present.
-    if rec["description_key"]:
-        notes = "".join(f"<li>{esc(b)}</li>" for b in rec["description_key"])
+    # A note that the warning box above already shows word for word (bea) is left out here; the metadata keep it.
+    _n = SOURCE_NOTICES.get(rec["id"])
+    keys = [b for b in rec["description_key"] if not _n or b != f'{_n["text"]} {_n["action"]}']
+    if keys:
+        notes = "".join(f"<li>{esc(b)}</li>" for b in keys)
         body.append("<h2>Important notes</h2>")
         body.append(f'<ul class="notes">{notes}</ul>')
 

@@ -22,12 +22,17 @@ test("the worker, the download page and the file hold the same notices", () => {
 test("the page of each source with a notice shows it, before the coverage; another page shows none", () => {
   for (const [id, n] of Object.entries(FILE) as [string, { title: string; text: string; action: string }][]) {
     const html = read(`site/${id}.html`);
-    const h = (s: string) => s.replaceAll("'", "&#x27;");      // gen_site.py esc()
+    const h = (s: string) => s.replaceAll('"', "&quot;").replaceAll("'", "&#x27;");      // gen_site.py esc()
     const block = `<div class="callout meta" role="alert"><b>${h(n.title)}</b> ${h(n.text)} <b>${h(n.action)}</b></div>`;
     assert.equal(html.split(block).length, 2, id);
     assert.ok(html.indexOf(block) < html.indexOf("<h2>Coverage</h2>"), id);
   }
   assert.ok(!read("site/ecb.html").includes('role="alert"'), "control");
+  // bea has the same words in configs/series_metadata.yaml, for the metadata; the page says them once
+  const words = `${FILE.bea.text} ${FILE.bea.action}`;
+  const yaml = readFileSync(new URL("../../../configs/series_metadata.yaml", import.meta.url), "utf8");
+  assert.equal(yaml.split(words).length, 2);
+  assert.equal(read("site/bea.html").split("withheld to protect confidential information").length, 2);
 });
 
 const row = (id: string) => ({ series_id: id, source_id: id.split(":")[0], title: "T", frequency: null, unit: null, geography: null,

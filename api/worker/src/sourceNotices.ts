@@ -24,6 +24,11 @@ export const SOURCE_NOTICES: Record<string, SourceNotice> = {
     "title": "Data warning: values dated 1 January 2010 or later are very likely wrong in many of the series named Producer Price (LCU/tonne).",
     "text": "For many of these prices in local currency, FAO also gives monthly prices since 2010. Since 28 July 2026 our import program puts the price of the last month that FAO gives for a year, mostly December, on 1 January. It is there in place of the January price or the yearly price. More than half of the local-currency series are affected. For 2023 and later these series very likely have only this 1 January point. The values from February to December, the years before 2010, and the yearly series in US dollars, in standard local currency (SLC) and as an index are not affected by this fault. We found it in our program and in FAO's file. We have not yet compared the download files, so some of them can still hold the correct values.",
     "action": "Do not use a local-currency value dated 1 January 2010 or later. Take it from FAO (fao.org/faostat, Producer Prices). We are working on a repair, and this warning stays until the repair is live."
+  },
+  "bea": {
+    "title": "Data warning: some zeros in the BEA regional tables are not real zeros.",
+    "text": "In the BEA regional tables (for example earnings and GDP by industry), a value of 0 in our file can be a figure that BEA does not show: withheld to protect confidential information, marked \"(D)\". BEA also publishes true zeros, and our file does not tell them apart.",
+    "action": "Check a 0 in BEA's own table before you use it, and do not add up series that contain a 0."
   }
 };
 
