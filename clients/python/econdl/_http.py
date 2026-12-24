@@ -60,7 +60,7 @@ def default_api() -> str | None:
 
 def _read_body(resp, url: str) -> bytes:
     """Read the whole body; a short read against a declared content-length is a TRUNCATED
-    transfer (R613: http.client.IncompleteRead is not a URLError and escaped every caller)."""
+    transfer (http.client.IncompleteRead is not a URLError and escaped every caller)."""
     import http.client
     import socket
     try:
@@ -72,10 +72,10 @@ def _read_body(resp, url: str) -> bytes:
             status=None, error="truncated") from e
     except (TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError,
             http.client.HTTPException) as e:
-        # R614: a STALLED read (the common failure of a 427 MB passthrough on a campus network)
+        # a STALLED read (the common failure of a 427 MB passthrough on a campus network)
         # raises TimeoutError, a reset raises ConnectionResetError, a chunked body cut before
         # its terminator raises an HTTPException - all of them are the transfer ending early.
-        # R615: socket.timeout only BECAME an alias of TimeoutError in 3.10, and this package
+        # socket.timeout only BECAME an alias of TimeoutError in 3.10, and this package
         # declares requires-python >=3.9 - on the declared floor the stalled read escaped raw.
         raise HttpResolveError(
             f"econdl HTTP transport: the transfer from {url!r} stalled or was reset before it completed "
@@ -84,12 +84,12 @@ def _read_body(resp, url: str) -> bytes:
 
 def _decode_body(body: bytes, hdrs: dict) -> bytes:
     """gzip-decode when the body IS gzip (content-encoding header, or the 1f 8b magic) - the
-    unfiltered large-object shape is a gzip passthrough that urllib does not decode (R607)."""
+    unfiltered large-object shape is a gzip passthrough that urllib does not decode."""
     enc = (hdrs.get("content-encoding") or "").lower()
     if "gzip" in enc or (len(body) >= 2 and body[0] == 0x1F and body[1] == 0x8B):
         try:
             return gzip.decompress(body)
-        except EOFError as e:   # a gzip stream cut before its trailer: the transfer was truncated (R613)
+        except EOFError as e:   # a gzip stream cut before its trailer: the transfer was truncated
             raise HttpResolveError("econdl HTTP transport: the gzip stream ended before its trailer - the "
                                    "transfer was cut off; retry", status=None, error="truncated") from e
         except (gzip.BadGzipFile, zlib.error, OSError, ValueError) as e:
@@ -109,7 +109,7 @@ class TruncatedTransfer(Exception):
 
 class UnverifiableTransfer(TruncatedTransfer):
     """A passthrough (x-econdl-citation-omitted) arrived WITHOUT content-length: it carries no
-    completeness line by design, so nothing can prove it whole (R614: a proxy that inflates the
+    completeness line by design, so nothing can prove it whole (a proxy that inflates the
     stored gzip produces exactly this shape, and a cut on a row boundary would pass silently).
     The reference client sends Accept-Encoding: gzip so the edge passes the stored bytes through
     with their length; refuse anything else."""
@@ -124,9 +124,9 @@ def parse_series_csv(body: bytes, *, content_length: str | int | None,
 
     Every .csv carries a '#'-prefixed citation header (since 2026-07-09) and, when the server
     inflated a large object (no content-length), ends with `# econdl-complete rows=<N>`.
-    R601: from 2026-07-09 to 2026-09-02 this client read the body with a bare pd.read_csv and
+    From 2026-07-09 to 2026-09-02 this client read the body with a bare pd.read_csv and
     every fetch raised ParserError ("Expected 1 fields in line 11, saw 3") - the citation
-    header's own text told users to pass comment='#', the client did not. R607: the unfiltered
+    header's own text told users to pass comment='#', the client did not. The unfiltered
     large-object shape (gzip passthrough) was still unreadable, and pandas' comment='#' acts
     mid-line, so '#'-comment lines are stripped only where the LINE starts with '#'.
 
@@ -214,10 +214,10 @@ class HttpClient:
 
     def _get_full(self, path: str, params: dict | None = None) -> tuple[int, bytes, str, dict]:
         """Like _get, plus the response headers (lower-cased keys): the CSV path needs to know
-        whether a content-length was declared (R601)."""
+        whether a content-length was declared."""
         url = self._url(path, params)
         headers = {"Accept": "application/json, text/csv",
-                   # R607: say we take gzip, so the edge passes a stored-gzip object through as
+                   # say we take gzip, so the edge passes a stored-gzip object through as
                    # is (exact content-length) instead of recoding it; decoded below by what the
                    # body IS, never by what a header promises.
                    "Accept-Encoding": "gzip",
@@ -233,7 +233,7 @@ class HttpClient:
                 hdrs = {k.lower(): v for k, v in resp.headers.items()}
                 return resp.status, _decode_body(body, hdrs), ctype, hdrs
         except urllib.error.HTTPError as e:
-            body = _read_body(e, url)   # R614: an error body can be cut short too
+            body = _read_body(e, url)   # an error body can be cut short too
             ctype = e.headers.get("Content-Type", "") if e.headers else ""
             hdrs = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
             return e.code, _decode_body(body, hdrs), ctype, hdrs
@@ -266,12 +266,21 @@ class HttpClient:
         (a ResolveError), so bundle()/pull() treat an HTTP miss exactly like a
         local-resolve miss. Returns a frame guaranteed to have >=1 row (the
         server only emits 200 with rows).
+
+        A row without a date has obs_date NaT. It is in no time window: with
+        date_from or date_to it is left out, without them it is kept.
         """
+        window = bool(date_from or date_to)
+        no_dated = ("no row of this series has a date in the window you asked for; a row without a date is in no "
+                    "window, so ask without date_from and date_to to see the whole series")
         path = f"/v1/series/{urllib.parse.quote(series_id, safe='')}.csv"
         params = {"format": fmt, "from": date_from, "to": date_to}
         status, body, _ctype, hdrs = self._get_full(path, params)
         if status != 200:
-            raise self._decode_error(status, body, f"{series_id}")
+            e = self._decode_error(status, body, f"{series_id}")
+            if window and e.error == "resolver_empty":
+                raise HttpResolveError(f"{e} -- {no_dated}", status=e.status, error=e.error, payload=e.payload)
+            raise e
         try:
             df = parse_series_csv(body, content_length=hdrs.get("content-length"),
                                   citation_omitted="x-econdl-citation-omitted" in hdrs)
@@ -312,6 +321,10 @@ class HttpClient:
             "obs_date": pd.to_datetime(df["obs_date"]).dt.date,
             "value": pd.to_numeric(df["value"], errors="coerce"),
         })
+        if window:
+            out = out[out["obs_date"].notna()]
+            if out.empty:
+                raise HttpResolveError(f"{series_id}: {no_dated}", status=200, error="resolver_empty")
         return out.sort_values(["series_id", "obs_date"]).reset_index(drop=True)
 
     # ---- /v1/series/{id}.metadata.json ------------------------------------

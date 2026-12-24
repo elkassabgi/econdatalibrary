@@ -382,6 +382,8 @@ EXEMPT_FILES = {
     # updater's post-T0 preflight refuses to run unless econdl's default_db() IS the build
     # (updater/run.py _selfhost_preflight).
     "clients/python/econdl/_catalog.py",
+    # the two paths that econdl/_catalog.py reads in a checkout; it opens nothing (premise pinned below)
+    "clients/python/econdl_checkout.py",
 }
 
 
@@ -423,7 +425,11 @@ def test_the_exempt_client_opens_read_only_and_the_preflight_checks_it(tmp_path)
     pre = run_src[run_src.index("def _selfhost_preflight"):]
     body = pre[:pre.index("\ndef ")]
     assert "econdl_db = econdl_catalog.default_db()" in body and "econdl_db, BUILD_PATH" in body
-    assert EXEMPT_FILES == {"clients/python/econdl/_catalog.py"}, "a new exemption needs its own premise test"
+    import ast
+    ws = ast.parse(open(os.path.join(ROOT, "clients", "python", "econdl_checkout.py"), encoding="utf-8").read())
+    assert [type(n).__name__ for n in ws.body] == ["Expr", "Assign", "Assign"], "it only names two paths"
+    assert EXEMPT_FILES == {"clients/python/econdl/_catalog.py", "clients/python/econdl_checkout.py"}, \
+        "a new exemption needs its own premise test"
 
 
 def test_the_exempt_client_answers_only_the_build_after_t0(tmp_path, monkeypatch):
@@ -432,11 +438,14 @@ def test_the_exempt_client_answers_only_the_build_after_t0(tmp_path, monkeypatch
     sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
     from econdl import _catalog
     # the DEFAULTS, from the sources (tests/conftest.py moves the attributes of both, R1230)
-    client = open(_catalog.__file__, encoding="utf-8").read()
+    client = open(os.path.join(ROOT, "clients", "python", "econdl_checkout.py"), encoding="utf-8").read()
     core_src = open(cutover.__file__, encoding="utf-8").read() + open(cp.__file__, encoding="utf-8").read()
-    assert '_CUTOVER_FLAG = r"C:\\ProgramData\\econ\\CUTOVER"' in client and \
+    assert _catalog._checkout_rule() == (r"C:\ProgramData\econ\CUTOVER",
+                                       r"E:\research\econfindatalibrary\data\catalog.db"), \
+        "econdl from this checkout reads that file"
+    assert 'CUTOVER_FLAG = r"C:\\ProgramData\\econ\\CUTOVER"' in client and \
         'FLAG_PATH = r"C:\\ProgramData\\econ\\CUTOVER"' in core_src, "the client's copy of the flag drifted from core"
-    assert '_BUILD_DB = r"E:\\research\\econfindatalibrary\\data\\catalog.db"' in client and \
+    assert 'BUILD_DB = r"E:\\research\\econfindatalibrary\\data\\catalog.db"' in client and \
         'LIVE_STORE_ROOT = r"E:\\research\\econfindatalibrary"' in core_src, \
         "the client's copy of the build drifted from core"
     assert _catalog._CUTOVER_FLAG == cutover.FLAG_PATH and _catalog._BUILD_DB == cp.BUILD_PATH, \

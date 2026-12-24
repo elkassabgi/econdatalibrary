@@ -1,6 +1,6 @@
 """fetch() -- cross-section query by dimension mask ([w12], ARCHITECTURE §9).
 
-the relay aggregator SDMX-mask style: instead of naming every ``series_id`` by hand, give a
+SDMX-mask style: instead of naming every ``series_id`` by hand, give a
 provider plus a few dimensions and let the CATALOG resolve the matching
 ``series_id`` set, then return the SAME tidy frame ``bundle()`` returns.
 
@@ -65,7 +65,7 @@ def resolve_mask(
     """Resolve a dimension mask to the matching catalog ``series_id`` set.
 
     Pure catalog query (no store I/O). ``provider`` is the ``source_id``; the
-    optional ``dataset`` is matched against the id/title (the the relay aggregator DATASET
+    optional ``dataset`` is matched against the id/title (the DATASET
     level lives in the SERIES tail of our ids today, ARCHITECTURE §2); ``freq``/
     ``geo``/``unit``/``category`` are matched against the catalog's
     ``frequency``/``geography``/``unit``/``category`` columns and each accepts a
@@ -126,7 +126,7 @@ def fetch(
 ) -> pd.DataFrame:
     """Cross-section query: resolve a dimension mask -> the tidy frame for it.
 
-    A the relay aggregator SDMX-mask-style convenience ([w12]): name a ``provider`` and a few
+    An SDMX-mask-style convenience ([w12]): name a ``provider`` and a few
     dimensions instead of every ``series_id`` by hand. The catalog resolves the
     matching ``series_id`` set, then the SAME ``_resolve``/``read_native``/
     ``native_to_tidy`` path ``bundle()`` uses projects each id, so the returned
@@ -284,13 +284,31 @@ def to_wide(tidy: pd.DataFrame) -> pd.DataFrame:
     Mixed-frequency honesty: joining e.g. daily FX to annual GDP produces a
     mostly-NaN matrix that silently misleads. We never refuse (the caller may
     want exactly that), but we WARN loudly with the per-bucket breakdown so the
-    shape is a choice, not an accident. attrs are carried over from the tidy
+    shape is a choice, not an accident. A row without a date has no place in the
+    matrix: it is left out with a warning, and its series is listed on
+    attrs['econdl_undated']. attrs are carried over from the tidy
     frame (including econdl_unresolved / econdl_proxied accounting).
     """
     if tidy.empty:
         out = pd.DataFrame()
         out.attrs.update(tidy.attrs)
         return out
+    attrs = dict(tidy.attrs)
+    undated = tidy["obs_date"].isna()
+    if undated.any():
+        ids = sorted(tidy.loc[undated, "series_id"].astype(str).unique())
+        attrs["econdl_undated"] = ids
+        warnings.warn(
+            f"econdl wide=True: {int(undated.sum())} rows of {len(ids)} series have no date and are NOT in the wide "
+            "matrix, whose index is the date. They are in the long frame (wide=False). ids: "
+            f"{', '.join(ids[:6])}{' ...' if len(ids) > 6 else ''} (all: attrs['econdl_undated'])",
+            stacklevel=2,
+        )
+        tidy = tidy[~undated]
+        if tidy.empty:
+            out = pd.DataFrame()
+            out.attrs.update(attrs)
+            return out
     buckets: dict[str, list[str]] = {}
     for sid, grp in tidy.groupby("series_id"):
         buckets.setdefault(_freq_bucket(grp["obs_date"]), []).append(str(sid))
@@ -308,5 +326,5 @@ def to_wide(tidy: pd.DataFrame) -> pd.DataFrame:
                             aggfunc="last")
            .sort_index())
     out.columns.name = None
-    out.attrs.update(tidy.attrs)
+    out.attrs.update(attrs)
     return out

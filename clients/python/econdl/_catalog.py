@@ -10,6 +10,7 @@ SQLite, so the same SQL runs unchanged.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import sqlite3
 from typing import Any
@@ -20,16 +21,30 @@ _THIS = os.path.dirname(os.path.abspath(__file__))
 _DEFAULT_DB = os.path.normpath(os.path.join(_THIS, "..", "..", "..", "data", "catalog.db"))
 
 
-# The econ WORKSTATION after its self-hosting cutover (docs/ECON_SELF_HOSTING_PLAN.md): one catalogue, the
-# build. This published client cannot import the repo's core package, so the two paths are repeated here;
-# tests/test_catalog_path.py pins them equal to core.cutover.FLAG_PATH and core.catalog_path.BUILD_PATH.
-# On any other machine the flag does not exist and nothing below changes behaviour.
-_CUTOVER_FLAG = r"C:\ProgramData\econ\CUTOVER"
-_BUILD_DB = r"E:\research\econfindatalibrary\data\catalog.db"
+def _checkout_rule() -> tuple[str | None, str | None]:
+    """(flag file, catalogue) that a checkout of the library's repository must follow: from econdl_checkout.py BESIDE this
+    package. The installed package does not hold that file, so there both are None and nothing below refuses or
+    redirects. Read by its place, not by its name, so no other module of that name counts. In a checkout a file that is
+    missing or cannot be read is an error, never "no rule"."""
+    path = os.path.join(os.path.dirname(_THIS), "econdl_checkout.py")
+    if not os.path.lexists(path):
+        if os.path.lexists(os.path.join(_THIS, "..", "..", "..", "core", "cutover.py")):
+            raise RuntimeError(f"refused: this is a checkout of the library's repository and {path} is missing, so "
+                               "econdl cannot know which catalogue is the right one. Restore the file.")
+        return None, None
+    spec = importlib.util.spec_from_file_location("econdl_checkout", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.CUTOVER_FLAG, module.BUILD_DB
+
+
+_CUTOVER_FLAG, _BUILD_DB = _checkout_rule()
 
 
 def _cut_over() -> bool:
-    """core.cutover.is_cut_over's rule: the flag exists, OR its state cannot be read (fail closed)."""
+    """The flag exists, OR its state cannot be read (fail closed)."""
+    if _CUTOVER_FLAG is None:            # not a checkout of the repository: there is no cutover
+        return False
     try:
         os.stat(_CUTOVER_FLAG)
     except (FileNotFoundError, NotADirectoryError):
@@ -42,10 +57,8 @@ def _cut_over() -> bool:
 def default_db() -> str:
     """Path to the bundled local registry, overridable via $ECONDL_CATALOG.
 
-    On the econ workstation after its cutover the catalogue is the build and nothing else - the same
-    answer core.catalog_path gives (R1199: the two resolvers disagreed from a worktree): the default is
-    the build, and an $ECONDL_CATALOG override naming any other file is refused (review R1194 - in-repo
-    users such as core/derive_csv.py read through this default)."""
+    In a checkout of the library's repository whose flag file is set, the catalogue is the one that
+    econdl_checkout.py names and nothing else: an $ECONDL_CATALOG that names any other file is refused."""
     override = os.environ.get("ECONDL_CATALOG")
     if not _cut_over():
         return override or _DEFAULT_DB
@@ -60,7 +73,8 @@ def connect(db: str | None = None) -> sqlite3.Connection:
     if not os.path.exists(path):
         raise FileNotFoundError(
             f"catalog registry not found at {path!r}. "
-            "Set $ECONDL_CATALOG or pass db=... to point at catalog.db."
+            "Set $ECONDL_CATALOG or pass db=... to point at catalog.db. Without a local catalog, call "
+            "bundle(series_ids=[...], api=...), which reads from the public API."
         )
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     # Source/series text was ingested as UTF-8; decode loosely so a stray byte

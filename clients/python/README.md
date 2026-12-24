@@ -39,7 +39,7 @@ The bundle's `datapackage.json` is a [Frictionless](https://frictionlessdata.io/
 |---|---|---|
 | `econdl.search(query, limit=20)` | list of catalog rows (dicts) | FTS5 search over the series catalog |
 | `econdl.bundle(series_ids=[...], out=...)` | tidy `DataFrame` `[series_id, source, obs_date, value]` | writes `datapackage.json` lockfile + one native-parquet resource per source + a `.zip` |
-| `econdl.bundle(source="bls", out=...)` | tidy `DataFrame` | bundles every catalog series of one source the client can resolve |
+| `econdl.bundle(source="bls", out=...)` | tidy `DataFrame` | bundles every catalog series of one source the client can resolve. With `api=`, only a source of up to 10,000 series: for a larger one the API refuses, so pass the ids you need as `series_ids=[...]` |
 | `econdl.pull(datapackage)` | tidy `DataFrame` | reproduces the pinned snapshot, verifying `sha256` |
 | `econdl.pull(datapackage, latest=True)` | tidy `DataFrame` | re-projects fresh data; warns on anything it can't satisfy |
 | `econdl.supported_sources()` | list of source ids | sources with an at-rest resolver today |
@@ -66,6 +66,8 @@ The same tree is also emitted as `mystudy.zip`.
 pip install -e clients/python        # editable, from this repo
 ```
 
+The package itself holds no catalogue and no data. Without a local copy, use `bundle(series_ids=[...], api=...)`: it reads from the public API. `search()` and `fetch()` need a local catalogue.
+
 Dependencies are `pandas` + `pyarrow` only.
 
 ## Configuration
@@ -78,6 +80,25 @@ The client reads the local registry and store by default; override with env vars
 ## Note on coverage
 
 The at-rest store is mid-migration (ARCHITECTURE.md §7): not every one of the ~299 sources has been normalised to a uniform physical layout yet, so the client resolves a growing subset (`econdl.supported_sources()`). Sources without a resolver raise a clear error at `bundle()` time — they are **never silently dropped**. Adding a source is a single declarative entry in `econdl/_resolve.py`; the public API does not change.
+
+## Rows without a date
+
+Some tables have no time axis. Such a row has an empty `obs_date` (`NaT` or `None`).
+
+- The long frame keeps it.
+- `fetch(..., wide=True)` leaves it out, because the index is the date. It warns with the number and the series ids, and lists them on `df.attrs["econdl_undated"]`.
+- A request for a time window leaves it out: `econdl._http.HttpClient(api).fetch_series_csv(series_id, date_from=..., date_to=...)` is the one method that has a window. `bundle()`, `pull()` and `fetch()` have none.
+
+## Changes
+
+**0.1.2**
+
+- Rows without a date: `wide=True` now warns when it leaves them out, and `HttpClient.fetch_series_csv` treats them the same way for `date_from` and for `date_to`.
+- The package holds no path of the library's own machine.
+- `bundle(source=..., api=...)`: the API lists a source of up to 10,000 series. For a larger one the error now says what to
+  do: choose the series you need and pass `series_ids=[...]`. Without `api=` nothing changes.
+- The documentation of `search()` says where the local search and the API's search can differ.
+- The list of sources that the client reads from a local store is brought up to date with the library.
 
 ## End-to-end demo
 

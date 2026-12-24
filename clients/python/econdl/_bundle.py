@@ -183,7 +183,8 @@ def bundle(
     ----------
     series_ids : explicit catalog ids to bundle.
     source     : alternatively, bundle every catalog series of one source that the
-                 client can resolve today.
+                 client can resolve today. With ``api``, only a source of up to 10,000
+                 series: the API refuses a larger one, so pass ``series_ids`` there.
     out        : output zip path. The datapackage.json + native parquet are also
                  written (unzipped) next to it in <out_stem>/ for direct use.
     api        : if set (e.g. ``'http://127.0.0.1:8787'`` or ``$ECONDL_API``),
@@ -202,8 +203,16 @@ def bundle(
 
     if source and not series_ids:
         if api:
-            from ._http import HttpClient
-            man = HttpClient(api).bundle_manifest(source=source, snapshot=snapshot_date)
+            from ._http import HttpClient, HttpResolveError
+            try:
+                man = HttpClient(api).bundle_manifest(source=source, snapshot=snapshot_date)
+            except HttpResolveError as e:
+                if e.error != "source_too_large":
+                    raise
+                raise HttpResolveError(
+                    f"econdl.bundle(source={source!r}, api=...): this source has too many series for one bundle. "
+                    "Choose the series you need and call econdl.bundle(series_ids=[...], api=...). "
+                    f"The server said: {e}", status=e.status, error=e.error, payload=e.payload) from e
             series_ids = sorted(
                 sid for r in man.get("resources", []) for sid in r.get("econdl:series_ids", []))
             if not series_ids:
