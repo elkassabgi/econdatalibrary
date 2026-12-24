@@ -196,7 +196,7 @@ def test_a_series_catalogued_after_the_first_run_is_counted_and_read(rig, capsys
     opened.clear()
     run("read")
     assert opened == ["zz:new"] and "1 series {'zz': 1}" in capsys.readouterr().out
-    assert run("plan") == 0 and "zz:new\t\t\t2000-01-01\t2026-12-01\tchange" in (out / "plan.tsv").read_text()
+    assert run("plan") == 0 and "zz:new\t\t\t2000-01-01\t2026-12-01\tchange" in (out / "plan.tsv").read_text(encoding="utf-8")
 
 
 def test_a_file_with_no_known_value_column_is_counted(rig, capsys):
