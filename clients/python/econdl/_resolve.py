@@ -326,6 +326,11 @@ def _resolve_bea(series_id: str, root: str) -> Resolution:
     path = os.path.join(root, "bea")
     if not os.path.isdir(path):
         raise ResolveError(f"{series_id}: expected BEA dir {path!r} not found")
+    # A regional id names its table (bea:SAINC4:7010:01000), so one file has it. Not the whole tree: with the table in the key
+    # no other file may have the series, and a second one would be mixed in without a word.
+    m = re.fullmatch(r"([A-Z][A-Za-z0-9-]*):[0-9]+:[0-9]{5}", native)
+    if m and os.path.isfile(os.path.join(path, "Regional", m[1] + ".parquet")):
+        path = os.path.join(path, "Regional", m[1] + ".parquet")
     return Resolution(
         series_id, "bea", path, "series_key",
         pc.equal(ds.field("series_key"), native),
