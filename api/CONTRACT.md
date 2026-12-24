@@ -186,6 +186,10 @@ route — `/v1/sources`, `/v1/catalog?source=`, `.csv` — refused. The same swe
 `description_key` / `description_processing` / `citation_*` come from the series-tier
 metadata pass (Task #5); fields absent until populated are omitted, never faked.
 
+**`data_warning`** (since 2026-12-23): while the data of a source have a known fault, `metadata.json` and each
+`/v1/catalog` row of that source carry this string, and its `.csv` carries it in the comment header (`WARNING:`) and
+in the response header `x-econdl-data-warning`. Absent for every other source (`api/worker/src/sourceNotices.ts`).
+
 ### `GET /v1/catalog`  (search + browse)
 Params: `q=` (FTS5 over title/geography), `source=`, `limit=` (default 50, max 500),
 `offset=`. Returns `{total, limit, offset, results:[{series_id,source,title,frequency,
