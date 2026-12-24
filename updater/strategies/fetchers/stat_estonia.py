@@ -1323,11 +1323,12 @@ def update(unit, since) -> Result:
                 if not resp or not isinstance(resp, dict):
                     outcome = "rejected"
                     break
-                resps.append(resp)
                 # 4) parse with the ingester's parser (identical keys/dates as bulk ingest).
                 # Thread the AUTHORITATIVE PxWeb `time: true` flag so the shared value-first
                 # resolver locks onto it; None (Estonia omits it on some tables) -> value-first.
                 rows.extend(ing.parse_jsonstat2(resp, prefix, meta_time_code))
+                resps.append(None if rows else resp)     # the answer itself is read again only when nothing was parsed
+                resp = None
                 if qi + 1 < len(plan["queries"]):
                     time.sleep(RATE)
             if is_rev:
@@ -1452,6 +1453,7 @@ def update(unit, since) -> Result:
                                "chunks": len(plan["queries"]),
                                "tail_grain_changed": plan["tail_grain_changed"],
                                "older": {d for _, d in behind}}       # asked on purpose: no growth bound
+            rows = seen_n = behind = None      # large table: not held beside `kept` in the comparison below
             if is_rev:
                 rev_tables.add(prefix)
             time.sleep(RATE)

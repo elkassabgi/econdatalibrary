@@ -23,8 +23,8 @@ Width() answers three questions for one source:
           A table of which NOTHING is stored is asked whole too, all periods in every value: its first request took one
           value of each dimension once, and about 1,300 tables are held that way. All or nothing: a later pass follows
           what is stored, and the oldest periods can hold fewer series than the table. A part that does not come, or a
-          refusal, stores nothing (Narrow). Over NEW_CELLS or NEW_PARTS, or with one period over the limit, it is not
-          asked at all (TooLarge): a load in parts takes it.
+          refusal, stores nothing (Narrow). One period over the limit is asked in blocks, as below. Over NEW_CELLS or
+          NEW_PARTS it is not asked at all (TooLarge): a load in parts takes it.
           A new table whose request the publisher REFUSES (400, 403, 404) is a failure on REFUSED_DAYS different days
           (Refused, counted in REFUSED_FILE beside the store). After that it is asked once a week, and the note of each
           pass has its name, but the source is judged without it. A timeout, 429 or 5xx is not counted and changes no
@@ -36,7 +36,7 @@ Width() answers three questions for one source:
           refuses them, or they are too many cells, the rows of the new codes are LEFT OUT and the known codes are
           stored: the public table goes on. LEFT_FILE beside the store keeps the table and the codes, and the note of
           each pass and the mail name them until the codes are stored (by a load, or by a pass in which their past
-          comes). If no known code has a row, nothing is stored and it is a failure: the table would stand still.
+          comes) or the publisher no longer lists them (said in the log). If no known code has a row, nothing is stored and it is a failure: the table would stand still.
           A timeout, 429 or 5xx stores nothing of the table; it is asked again. Too many cells: up to PROBES older
           periods, spread over the past, the newest one included, are asked first; with no number in them the code
           begins now. When the time of the pass is too short for the requests, the table is deferred (Later).
@@ -44,7 +44,10 @@ Width() answers three questions for one source:
           oldest periods first, as many as fit in PERIOD_CELLS and PERIOD_PARTS. All or nothing: a half period would
           move the last date and leave a hole. The last stored period is not asked again in blocks (it could cost 60
           requests in each pass): with no newer period the fetcher's own small request passes. A correction of that
-          period comes when the whole table is read again.
+          period comes when the whole table is read again; the log names each table that is asked in blocks.
+          MEMORY: the rows of a pass are held until its files are merged. So the blocks and the new tables of one pass
+          have PERIOD_CELLS together; the next such table is deferred to a later pass (Later). Measured with the codes of
+          a real Estonian table: 5 million cells that all have a number, asked in one pass.
   Narrow  raised by plan() when one period in the stored grain is over PERIOD_CELLS or PERIOD_PARTS (for a table that was
           set back: one period over the limit is only booked, the own request goes). The stored rows stay, the last date
           does not move, and the pass is partial and names the table with both counts until a person decides: a load
@@ -74,7 +77,8 @@ MOST_CELLS = 1_000_000       # of ours, for the memory and the time of one answe
 
 NEW_CELLS = 2_000_000        # a table that we never held and that is larger is not taken by a pass (memory: an estimate)
 NEW_PARTS = 40               # and not one that needs more requests
-PERIOD_CELLS = 5_000_000     # the same two limits for the newer periods of a held table, one period alone over the limit
+PERIOD_CELLS = 5_000_000     # the same two limits for the newer periods of a held table, one period alone over the limit;
+#                              and the most cells of one pass in blocks and in new tables together, and of one table's gap
 PERIOD_PARTS = 60
 # Latvia (read 2026-12-24): one of several measures comes back as "EliminatedValue", so this list is never cut; and at most
 # so many codes in one request.
@@ -116,7 +120,7 @@ class Refused(Narrow):
 
 
 class Later(Narrow):
-    """The pass has not the time for these requests. Nothing is stored, the table is asked again."""
+    """The pass has not the time or the memory for these requests. Nothing is stored, the table is asked again."""
 
     def book(self, tally) -> None:
         tally.deferred_unit(str(self))
@@ -162,6 +166,7 @@ class Width:
         self._bad: set = set()                # files that could not be read: they are not written over
         self.began = False                    # read() ran in this process
         self.deadline = None                  # the pass's Deadline, set by the fetcher
+        self._used: tuple = (None, 0)         # (the deadline = the pass, its cells in blocks and new tables)
         WIDTHS[source] = self
 
     def limit(self, ours: int) -> int:
@@ -257,12 +262,17 @@ class Width:
                 return [query]
             if len(times) > fit:
                 self.left[table] = f"{len(times) - fit} newer period(s)"
+            self._room(table, full * len(times[:fit]))
             self.blocks[table] = len(blocks) * len(times[:fit])
+            print(f"[{self.source}] {table}: one period of {full:,} cells is over the limit - {len(times[:fit])} newer period(s) asked "
+                  f"in {self.blocks[table]} blocks; the last stored period is not asked again (a correction needs a whole reading)",
+                  flush=True)
             self._in_time(table, self.blocks[table])
             return [self._query(query, time_code, [c], b) for c in times[:fit] for b in blocks]
         times = sorted(asked[time_code], key=lambda c: parse(c) or dt.date.max)
         own = [c for c in times if newest and (parse(c) or dt.date.min) >= newest]
-        parts, most = [times[i:i + step] for i in range(0, len(times), step)], MAX_PARTS - bool(own)
+        parts = [times[i:i + step] for i in range(0, len(times), step)]
+        most = max(1, min(MAX_PARTS, PERIOD_CELLS // (step * full)) - bool(own))
         if len(parts) > most:
             self.left[table] = f"{sum(len(p) for p in parts[most:])} newer period(s)"
         return [[{"code": c, "selection": {"filter": "item", "values": part if c == time_code else (
@@ -281,6 +291,7 @@ class Width:
             why = f"{NEW_CELLS:,} cells for a new table" if large else f"{NEW_PARTS} requests for a new table"
             raise TooLarge(self.source, table, f"a new table of {whole:,} series and {len(times):,} periods, over the limit "
                                                f"of {why} - nothing stored, a load in parts is needed")
+        self._room(table, whole * len(times))
         self.new[table] = len(parts)
         was = self._refusals().get(table)
         if was and was["days"] >= REFUSED_DAYS and (self._today() - dt.date.fromisoformat(was["last"])).days < 7:
@@ -363,6 +374,13 @@ class Width:
         rows[:] = known
         return []
 
+    def _room(self, table: str, cells: int) -> None:
+        """Counts the cells of this pass; no room left: the table is deferred. The first one always has room."""
+        used = self._used[1] if self._used[0] is self.deadline and self.deadline is not None else 0
+        if used and used + cells > PERIOD_CELLS:
+            raise Later(f"{table}: {cells:,} cells, and this pass has {used:,} of {PERIOD_CELLS:,} for large tables already")
+        self._used = (self.deadline, used + cells)
+
     def _in_time(self, table: str, n: int) -> None:
         budget, t0 = getattr(self.deadline, "budget", None), getattr(self.deadline, "t0", None)
         if isinstance(budget, (int, float)) and isinstance(t0, (int, float)):
@@ -388,6 +406,17 @@ class Width:
     def remember(self, table: str, query: list, variables: list, time_code, parse, ours: int) -> None:
         """For older(). plan() calls it; a fetcher calls it for a request that does not go through plan()."""
         self.asked[table] = (query, variables, time_code, parse, ours)
+        if not (was := self._lefts().get(table)):
+            return
+        listed = {v.get("code"): set(v.get("values") or ()) for v in variables}
+        gone = {c: r for c, codes in was.items() if listed.get(c) and (r := [x for x in codes if x not in listed[c]])}
+        if gone:
+            rest = {c: r for c, codes in was.items() if (r := [x for x in codes if x not in gone.get(c, ())])}
+            kept = {t: v for t, v in {**self._lefts(), table: rest}.items() if v}
+            if self._save(LEFT_FILE, kept):
+                self._left_out = kept
+                print(f"[{self.source}] {table}: the publisher no longer lists {_names(gone, 3)[:200]} - taken off the record of codes "
+                      f"left out", flush=True)
 
     def older(self, table: str, rows: list, ask) -> list:
         """The rows of the older periods for the codes that are in `rows` and in no stored series. [] = no such code, or

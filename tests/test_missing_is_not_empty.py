@@ -263,7 +263,7 @@ def test_ssb_a_403_for_a_table_that_we_hold_is_named(here, monkeypatch, held):
     monkeypatch.setattr(m, "_load_catalog", lambda out_dir: [{"id": "Aa1"}])
     monkeypatch.setattr(m, "_group_of", lambda tid: tid[:2])
     monkeypatch.setattr(m, "_get_meta", lambda sess, tid: {
-        "variables": [{"code": "Tid", "time": True, "values": ["2024", "2025"]}]})
+        "variables": [{"code": "Tid", "time": True, "values": ["2024", "2025"] if tid == "Aa1" else ["1990"]}]})
     posted = []
 
     def _post(sess, tid, body):
@@ -321,10 +321,11 @@ def test_stat_estonia(here, monkeypatch, ended):
     paths = ["subj/GONE.PX", "subj/REFUSED.PX", "subj/NEW.PX"]
     (d / "_catalog.json").write_text(json.dumps([{"path": p} for p in [*paths, "subj/BUSY.PX"]]), encoding="utf-8")
     _store(d / "subj.parquet", [m._table_prefix(p) + ":C=x" for p in paths[:2]])
-    monkeypatch.setattr(m, "_ingester", lambda: types.SimpleNamespace(BASE="https://x", parse_jsonstat2=None))
+    monkeypatch.setattr(m, "_ingester", lambda: types.SimpleNamespace(
+        BASE="https://x", parse_jsonstat2=None, parse_date=lambda c: dt.date(int(c), 12, 31), MAX_CELLS=1000))
     monkeypatch.setattr(m, "_get_meta", _meta_of(m, "REFUSED"))
     monkeypatch.setattr(m, "_plan_table", lambda ing, variables, stored_max, **kw: {
-        "tcode": "Tid", "queries": [[{"q": 1}]], "dates": None, "n_new": 1, "n_boundary": 0, "n_rev": 0,
+        "tcode": "Tid", "queries": [[{"code": "Tid", "selection": {"filter": "item", "values": ["2001"]}}]], "dates": None, "n_new": 1, "n_boundary": 0, "n_rev": 0,
         "grain": "full", "per_period": 1, "d1": False, "tail_grain_changed": False})
     monkeypatch.setattr(m, "_post_data", lambda sess, url, body: None)
     _names(m, ended, d, *paths)

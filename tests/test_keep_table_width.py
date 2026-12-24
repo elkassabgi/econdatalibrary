@@ -236,6 +236,39 @@ def test_the_periods_that_do_not_fit_come_in_later_passes(env, monkeypatch):
     assert len(pub.asked) <= 1, pub.widths()
 
 
+def test_the_large_tables_of_one_pass_have_one_limit_together(monkeypatch, tmp_path):
+    """The rows of a pass are held together until the merge. The first table always has room, whatever its size."""
+    monkeypatch.setattr(W.config, "source_dir", lambda s: str(tmp_path))
+    monkeypatch.setattr(W, "PERIOD_CELLS", 10)
+    w = W.Width("scb")
+    keys = {f"{t}:A={a}": dt.date(2020, 1, 1) for t in "tu" for a in "123456"}
+    dates = {}
+    w.read(keys, lambda k: k[0], dates)
+    v = [{"code": "A", "values": list("123456")}, {"code": "T", "values": ["2020", "2021"]}]
+    q = [{"code": "A", "selection": {"filter": "item", "values": ["1"]}}, {"code": "T", "selection": {"filter": "item", "values": ["2021"]}}]
+    day = lambda c: dt.date(int(c), 1, 1)  # noqa: E731
+    w.deadline = types.SimpleNamespace()
+    assert len(w.plan("t", q, v, "T", day, 4)) == 2
+    with pytest.raises(W.Later, match="has 6 of 10 for large tables"):
+        w.plan("u", q, v, "T", day, 4)
+    with pytest.raises(W.Later):
+        w.plan("new", q, v, "T", day, 4)
+    w.deadline = types.SimpleNamespace()                           # a later pass
+    assert len(w.plan("u", q, v, "T", day, 4)) == 2
+
+
+def test_a_gap_of_many_periods_stays_below_the_same_limit(monkeypatch, tmp_path):
+    monkeypatch.setattr(W.config, "source_dir", lambda s: str(tmp_path))
+    monkeypatch.setattr(W, "PERIOD_CELLS", 40)
+    w = W.Width("scb")
+    w.read({f"t:A={a}": dt.date(2000, 1, 1) for a in "123456"}, lambda k: "t", {})
+    years = [str(y) for y in range(2000, 2020)]
+    v = [{"code": "A", "values": list("123456")}, {"code": "T", "values": years}]
+    q = [{"code": "A", "selection": {"filter": "item", "values": ["1"]}}, {"code": "T", "selection": {"filter": "item", "values": years}}]
+    parts = w.plan("t", q, v, "T", lambda c: dt.date(int(c), 1, 1), 12)
+    assert [len(p[1]["selection"]["values"]) for p in parts] == [2, 2, 2] and "14 newer" in w.left["t"]
+
+
 def test_the_blocks_have_each_cell_once_and_are_as_few_as_they_can():
     w = W.Width("scb")
     lists = {"A": [f"a{i}" for i in range(613)], "B": [f"b{i}" for i in range(97)], "C": list("xyz")}
@@ -702,6 +735,18 @@ def test_a_file_that_can_not_be_read_is_not_written_over(monkeypatch, tmp_path):
     assert w.refused("n").n == 1
     for name in (W.LEFT_FILE, W.REFUSED_FILE):
         assert (tmp_path / name).read_text(encoding="utf-8") == "{ broken"
+
+
+def test_a_left_out_code_that_the_publisher_dropped_goes_off_the_record(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(W.config, "source_dir", lambda s: str(tmp_path))
+    (tmp_path / W.LEFT_FILE).write_text(json.dumps({"t": {"A": ["3", "9"], "Z": ["1"]}, "u": {"A": ["9"]}}), encoding="utf-8")
+    w, q, v = _small()                                   # the list A has 1, 2, 3; there is no list Z in the answer: not judged
+    want = {"t": {"A": ["3"], "Z": ["1"]}, "u": {"A": ["9"]}}
+    assert json.loads((tmp_path / W.LEFT_FILE).read_text(encoding="utf-8")) == want
+    assert "no longer lists A=9" in capsys.readouterr().out and w.left_names() == ["t A=3, Z=1", "u A=9"]
+    v[0]["values"] = ["1", "2"]
+    w.remember("t", q, v, "T", None, 100)
+    assert w.left_names() == ["t Z=1", "u A=9"]
 
 
 def test_no_request_for_the_past_when_the_time_of_the_pass_is_too_short():
