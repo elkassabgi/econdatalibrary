@@ -16,9 +16,42 @@ from __future__ import annotations
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from core import csv_proof  # noqa: E402
 from tools.derive_one import SHRINK_TOLERANCE, _existing_rows, shrink_verdict  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def nothing_missing(monkeypatch):
+    monkeypatch.setattr(csv_proof, "refuse_missing_for", lambda *a, **k: [])        # tests/test_csv_proof.py
+
+
+def test_main_refuses_when_a_store_file_of_the_id_is_only_on_r2(monkeypatch):
+    """Also on a first upload, where shrink_verdict has nothing to compare."""
+    import tools.derive_one as m
+    from core import derive_csv as d
+    from updater import blob as b
+
+    class Empty:
+        def head_meta(self, key):
+            return None
+    asked = []
+
+    def refuse(sid, bucket, permitted):
+        asked.append((sid, bucket, permitted))
+        raise SystemExit(2)
+    monkeypatch.setattr(csv_proof, "refuse_missing_for", refuse)
+    monkeypatch.setattr(b, "csv_store", lambda bucket=None, **k: Empty())
+    monkeypatch.setattr(m, "_row_count", lambda _sid: 10)
+    monkeypatch.setattr(d, "_series_csv_to_file_sorted", lambda _sid, out: 100)
+    monkeypatch.setattr(d, "_put_gzip_file_with_backoff", lambda *a, **k: pytest.fail("it was uploaded"))
+    monkeypatch.setattr(m.sys, "argv", ["derive_one.py", "probe:one", csv_proof.MISSING_OK, "k1", csv_proof.MISSING_OK, "k2"])
+    with pytest.raises(SystemExit) as e:
+        m.main()
+    assert e.value.code == 2 and asked == [("probe:one", "econ-data", ["k1", "k2"])]
 
 
 def head(size=None, rows=None, pre_fix=False):

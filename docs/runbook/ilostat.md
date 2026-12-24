@@ -194,4 +194,5 @@ If the error names sub-units as `deferred (budget N min)` or `budget spent`, **n
 - **Compare (key, date) pairs, not just keys** (R314). A re-key check that compares identifiers verifies the half you changed on purpose; the half you changed by accident is in the values.
 - **A bound over a fixed order is a truncation, not a budget** (R190). If work is capped, check it ROTATES — and specifically that it rotates when the item at the head never completes (R313).
 - **Read the job's ARGV, not its progress** (R323). A `--dry-run` and a real run print the same numbers.
+- **`_csv_pending.json` beside the store names the parts whose new values are stored and whose CSVs are not known to be made.** Each pass reports them, or downloads them again, until `state.db` (table `build_receipt`) holds the receipt of a pass whose CSV step was not lost. Do not empty it by hand. If it is damaged, delete it together with the source's version file, so that everything is pulled again; a source without a version file (efw) needs all its CSVs made again instead.
 

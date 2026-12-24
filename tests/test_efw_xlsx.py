@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import os
+import sqlite3
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -77,6 +78,7 @@ class _Resp:
 def store(tmp_path, monkeypatch):
     monkeypatch.setenv("AQUEDUCT_BACKEND", "local")
     monkeypatch.setattr(efw.config, "source_dir", lambda sid: str(tmp_path / sid))
+    monkeypatch.setattr(efw.config, "STATE_DB", str(tmp_path / "state.db"))
     efw._PROBED.clear()
     return tmp_path / "efw" / "efw.parquet"
 
@@ -356,7 +358,13 @@ def test_withdrawn_points_are_bounded_and_named(store, monkeypatch):
 
 def test_identical_snapshot_is_no_change_and_revision_is_a_change(store, monkeypatch):
     serve(monkeypatch)
-    assert efw.update(None, None).status == "ok"
+    res = efw.update(None, None)
+    assert res.status == "ok"
+    con = sqlite3.connect(efw.config.STATE_DB)        # the CSV step of that pass is recorded
+    con.execute("CREATE TABLE build_receipt(source_id TEXT, unit_id TEXT, receipt TEXT)")
+    con.execute("INSERT INTO build_receipt VALUES('efw', '_all', ?)", (res.build_receipt,))
+    con.commit()
+    con.close()
     res = efw.update(None, None)
     assert res.status == "no_change" and res.merged_rows == 0
     rows = [_row(2024, "AAA", "Aland", 7.0), _row(2024, "BBB", "Borduria", 5.0),

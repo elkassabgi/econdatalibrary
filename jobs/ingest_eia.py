@@ -349,6 +349,11 @@ def main():
     if "--only" in sys.argv:
         only = set(sys.argv[sys.argv.index("--only") + 1].split(","))
     probe = "--probe" in sys.argv
+    if not probe:
+        sys.path.insert(0, ROOT)
+        from updater import writer_lock                              # noqa: PLC0415
+        from updater.strategies.fetchers import eia as fetcher       # noqa: PLC0415 - it imports this module
+        writer_lock.hold("eia_writer", "jobs/ingest_eia.py")
     skip_dl = "--skip-download" in sys.argv
 
     ds = fetch_manifest()
@@ -381,6 +386,8 @@ def main():
         dl_s = time.time() - t0
 
         # 2) parse -> grouped parquet (streamed)
+        if not probe:
+            fetcher.replaced_by_hand(k)       # its next new file is then reported whole, not compared with this one
         try:
             st = write_dataset(k, zip_path, probe=probe)
         except Exception as e:  # noqa: BLE001

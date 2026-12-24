@@ -12,6 +12,7 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+from core import csv_proof  # noqa: E402
 from updater import blob  # noqa: E402
 
 TOOL = os.path.join(ROOT, "tools", "derive_pxweb_flowgrain.py")
@@ -46,6 +47,7 @@ def tool(tmp_path, monkeypatch):
                              "obs_date": pa.array([dt.date(2020, 1, 1), dt.date(2020, 1, 1)], pa.date32()),
                              "value": [1.0, 2.0]}), d / "S1.parquet")
     monkeypatch.setattr(m, "DATA", str(tmp_path / "clean_full"))
+    monkeypatch.setattr(csv_proof, "refuse_missing", lambda *a, **k: [])            # tests/test_csv_proof.py
     monkeypatch.setenv("AQUEDUCT_BACKEND", "x")
     monkeypatch.delenv("AQUEDUCT_BACKEND")
     from core import cutover
@@ -106,6 +108,19 @@ def test_a_refusal_is_not_retried(tool, monkeypatch, kind):
     with pytest.raises((ValueError, cutover.CutoverRefused)):
         tool(Refusing())
     assert len(calls) == 1
+
+
+def test_a_store_file_that_is_only_on_r2_refuses_the_run(tool, monkeypatch):
+    asked = []
+
+    def refuse(names, bucket, root, permitted=(), concerns=None):
+        asked.append((list(names), os.path.basename(root), list(permitted)))
+        raise SystemExit(2)
+    monkeypatch.setattr(csv_proof, "refuse_missing", refuse)
+    store = Store()
+    with pytest.raises(SystemExit) as e:
+        tool(store, csv_proof.MISSING_OK, "k")
+    assert e.value.code == 2 and store.put == {} and asked == [(["ssb"], "clean_full", ["k"])]
 
 
 def test_skip_existing_lists_the_csv_store(tool):

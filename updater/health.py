@@ -23,7 +23,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 
 from . import config, registry
 from .calendars import closed_test, daily_data_clock, holiday_test, weekends_open
-from .state import StateStore
+from .state import CSV_DRAIN_ALL, StateStore
 from .strategies.base import CADENCE_DAYS, NON_FAILURE_NOTES, PROBE_NOTE
 
 # A source is RED once it is this many cadence-periods past its last success / newest obs.
@@ -429,6 +429,20 @@ def _resolver_prefix_grain() -> set | None:
         return set(_resolve._FLOW_GRAIN) | set(_resolve._DOT_TABLE_GRAIN)
     except Exception:                                                    # noqa: BLE001
         return None
+
+
+def csv_drain_crash_text(r, queue) -> str:
+    """The line of one StateStore.csv_drain_crashes() row. `queue`: StateStore.csv_retry_backlog(), or None when it
+    could not be read. The digest uses it too. It gives the day of the last crash, so an old one does not look new."""
+    n, quiet = int(r["crashes"] or 1), int(r["quiet"] or 0)
+    if queue is None:
+        wait = "the number of ids that wait is unknown"
+    else:
+        ids = sum(int(v[0] or 0) for s, v in queue.items() if r["source_id"] in (s, CSV_DRAIN_ALL))
+        wait = f"{ids:,} ids still wait" if ids else "no id waits"
+    return (f"CSV RETRY DRAIN: last crash {str(r['last_utc'])[:16]} UTC, {r['reason']}"
+            + (f" ({n} crashes, the first {str(r['first_utc'])[:16]})" if n > 1 else "")
+            + f"; since then {quiet} drains ended without a crash, {wait}")
 
 
 def csv_retry_backlog_of(entry, now) -> "dict | None":
@@ -1266,6 +1280,7 @@ def assess(store=None) -> dict:
     dowed: dict = {}
     for r in store.csv_desktop_owed():
         dowed.setdefault(r["source_id"], []).append(r)
+    crashed = {r["source_id"]: r for r in store.csv_drain_crashes()}
     # csv_retry_queue per source, ONE GROUP BY: {source_id: (ids, oldest enqueued_utc, ids with no stamp)}
     retry_q = store.csv_retry_backlog()
     reg ={e["source_id"]: e for e in registry.load().get("sources", [])}
@@ -1597,7 +1612,7 @@ def assess(store=None) -> dict:
                            f"--only-catalogued --bucket econ-data` (never --allow-stale-mirror; it prints "
                            f"'NOT clearing' there, which is expected); (4) read the served CSVs back; "
                            f"(5) then, from the checkout with ECONDL_ROOT unset, `tools/derive_csv_bulk.py "
-                           f"--source {sid} --clear-owed-only`")
+                           f"--source {sid} --clear-owed-only --proof <f>/logs/csv_complete_{sid}.json`")
             elif e.get("csv_ids") == "shard_qualified":
                 # fhfa (registry `csv_ids: shard_qualified`): served WIDE, so tools/derive_csv_bulk.py skips every
                 # file and exits 2 - naming it would be a payer that cannot pay (R1844). AHEAD of the csv_misses
@@ -1627,6 +1642,11 @@ def assess(store=None) -> dict:
                            f"R2's parquets, then `tools/derive_csv_bulk.py --source {sid} --clear-owed-only "
                            f"--after-desktop-derive`; a bulk campaign cannot pay it and is refused. "
                            f"Note: {_n[:240]}; keys: {_note.split(' keys=', 1)[1][:300] if ' keys=' in _note else '?'}")
+            elif sid == "eia":
+                # Table ids over series_id files: the bulk tool writes none of them, and derive_eia_tables without
+                # --rewrite skips every CSV that exists.
+                _remedy = (f"sync the eia parquets from R2, then run `tools/derive_eia_tables.py --bucket econ-data "
+                           f"--rewrite`: it writes every CSV again and clears this row only when all were written")
             elif sid == "noaa":
                 # NCEI renamed the Canadian stations CA0 -> CAN: the bulk tool writes a renamed store
                 # key under its CATALOGUED CA0 id, never as an uncatalogued CAN object, and refuses
@@ -1637,6 +1657,11 @@ def assess(store=None) -> dict:
             else:
                 _remedy = (f"run tools/derive_csv_bulk.py --source {sid}; its zero-error "
                            f"campaign stamp clears this row")
+            if "--clear-owed-only" in _remedy:
+                _remedy += (f". The clear asks for the proof file of a run that wrote EVERY catalogued CSV of {sid} and "
+                            f"began after this row was booked. A list of some ids makes none; a whole campaign of that "
+                            f"tool, or `python -m core.derive_csv --bucket econ-data --source {sid} --only all`, does (an "
+                            f"object that the store already holds is compared, not sent)")
             attention = [
                 f"full re-derive OWED since {str(owe.get('noted_utc') or '?')[:10]} "
                 f"(store vintage {owe.get('vintage') or '?'}): served CSVs predate the "
@@ -1714,6 +1739,16 @@ def assess(store=None) -> dict:
                 attention = [backlog["text"]] + list(attention)
             else:
                 attention = list(attention) + [backlog["text"]]
+        # A CRASH OF THE CSV RETRY DRAIN is shown from the first day; the backlog above speaks only after 7 days. Shown,
+        # NOT gated, like the backlog. Never in the digest's calm list, so `rotating_before` is taken back.
+        crash_hold = False
+        if sid in crashed:
+            rotating_before = False
+            if health in ("OK", "ROTATING") or backlog_hold:
+                health, crash_hold = "ATTENTION", True
+                attention = [csv_drain_crash_text(crashed[sid], retry_q)] + list(attention)
+            else:                             # second: the reason of the verdict stays first, and [:10] keeps this
+                attention = [*attention[:1], csv_drain_crash_text(crashed[sid], retry_q), *attention[1:]]
 
         rows.append({
             "source": sid, "strategy": e.get("strategy"), "cadence": cadence,
@@ -1754,6 +1789,11 @@ def assess(store=None) -> dict:
             "csv_retry_backlog_hold": backlog_hold,
             # True when that hold moved a ROTATING row: the digest still lists its rows as in progress (normal)
             "rotating_before_backlog": rotating_before,
+            # {"reason", "first_utc", "last_utc", "crashes", "quiet"} of a crash that is still shown, else None. The
+            # hold: this and the backlog alone keep the row at ATTENTION, so gate_failures does not count it
+            "csv_drain_crash": ({k: crashed[sid][k] for k in ("reason", "first_utc", "last_utc", "crashes", "quiet")}
+                                if sid in crashed else None),
+            "csv_drain_crash_hold": crash_hold,
             # STUCK-RUN ALARM lines of this source ([] = none; None = the runs history could not be read). Shown only:
             # `health` above is computed without it (phase 1).
             "repeat_failure": (stuck_by.get(sid, []) if stuck_by is not None else None),
@@ -1780,6 +1820,20 @@ def assess(store=None) -> dict:
                 f"{sid} is NOT in registry.yaml — the debt survives de-registration; "
                 f"either re-derive and clear it, or clear it deliberately with the "
                 f"retirement"],
+        })
+
+    # The drain after the unit loop crashed outside any one source: a row of its own. (A source that has left the
+    # registry has no drain any more, so its old crash is not shown.)
+    if CSV_DRAIN_ALL in crashed:
+        rows.append({
+            "source": CSV_DRAIN_ALL, "strategy": None, "cadence": "unknown", "live": False,
+            "run_location": "unknown", "health": "ATTENTION",
+            "last_success_age_d": None, "last_attempt_age_d": None,
+            "newest_obs": None, "frontier_obs": None, "newest_obs_age_d": None,
+            "data_clock_age_d": None, "business_calendar": None,
+            "upstream_verified": None, "n_series_tracked": 0, "n_discontinued": 0,
+            "discontinued_series": [],
+            "attention": [csv_drain_crash_text(crashed[CSV_DRAIN_ALL], retry_q)], "csv_drain_crash_hold": True,
         })
 
     order = {"RED-SLA": 0, "RED-DATA": 1, "RED-UNRUN": 2, "ATTENTION": 3, "PENDING": 4,
@@ -1822,10 +1876,11 @@ def gate_failures(report: dict) -> list[str]:
     statement from "this is fine", and only one of them is true."""
     bad = ("RED-SLA", "RED-DATA", "RED-UNRUN", "ATTENTION", "PENDING")
     # NOT YET A GATE: a row held at ATTENTION by the CSV-RETRY BACKLOG alone (csv_retry_backlog_hold) is shown in
-    # the table, the summary, health.json and the digest, but does not fail this gate (CSV_RETRY_BACKLOG_DAYS).
+    # the table, the summary, health.json and the digest, but does not fail this gate (CSV_RETRY_BACKLOG_DAYS). The same
+    # for a crash of the csv retry drain (csv_drain_crash_hold).
     return [f"{r['health']:<10} {r['source']}" for r in report["sources"]
             if r.get("live") and r["health"] in bad and _judged_here(r)
-            and not r.get("csv_retry_backlog_hold")]
+            and not r.get("csv_retry_backlog_hold") and not r.get("csv_drain_crash_hold")]
 
 
 def _judged_here(row: dict) -> bool:
@@ -2022,6 +2077,11 @@ def main():
         silent = route_silence(report)
         for line in silent:
             print(f"\n{line}")
+        drain = [r for r in report["sources"] if r.get("csv_drain_crash_hold")]
+        if drain:
+            print(f"\nCSV RETRY DRAIN, A CRASH ({len(drain)} row(s) held at ATTENTION; shown, NOT gated):")
+            for r in drain:
+                print(f"  {r['source']:<36} {r['attention'][0]}")
         fails = gate_failures(report)
         held = [r for r in report["sources"] if r.get("csv_retry_backlog_hold")]
         if held:
