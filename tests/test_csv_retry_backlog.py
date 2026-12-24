@@ -419,9 +419,12 @@ def test_after_three_later_drains_that_tried_ids_the_crash_is_gone(monkeypatch, 
     assert _row(st)["health"] == "OK"
 
 
-def test_a_crash_that_cannot_be_recorded_does_not_end_the_pass(capsys):
+def test_a_crash_that_cannot_be_recorded_does_not_end_the_drain(monkeypatch, capsys):
+    monkeypatch.setattr(orchestrate, "_DRAIN_UNRECORDED", {})
     orchestrate._note_drain_crash(None, SRC, RuntimeError("planted"))
+    assert orchestrate._DRAIN_UNRECORDED == {SRC: "RuntimeError: planted"}
     orchestrate._drain_ended(None, SRC)
+    assert orchestrate._DRAIN_UNRECORDED == {}, "a later drain ran to its end"
     orchestrate._DRAIN_COUNTED.clear()
     orchestrate._drain_quiet(None, SRC)
     assert "could NOT be recorded" in capsys.readouterr().out

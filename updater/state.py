@@ -439,13 +439,14 @@ class StateStore:
 
     def book_coverage(self, spans: dict, refused: dict):
         """In one transaction: owe {series_id: (start, end)}, and keep {series_id: reason} as refused. The newest CSV
-        of an id decides, so a refused id owes nothing any more."""
+        of an id decides, so a refused id owes nothing any more. noted_utc keeps the FIRST booking: the mail reads how
+        long a date waits, and a daily source books its ids again each day."""
         now = now_utc()
         try:
             self.db.executemany(
                 "INSERT INTO coverage_owed(series_id,start_date,end_date,noted_utc) VALUES(?,?,?,?) "
-                "ON CONFLICT(series_id) DO UPDATE SET start_date=excluded.start_date, end_date=excluded.end_date, "
-                "noted_utc=excluded.noted_utc", [(s, lo, hi, now) for s, (lo, hi) in spans.items()])
+                "ON CONFLICT(series_id) DO UPDATE SET start_date=excluded.start_date, end_date=excluded.end_date",
+                [(s, lo, hi, now) for s, (lo, hi) in spans.items()])
             self._coverage_refuse(refused, now)
             self.db.commit()
         except BaseException:

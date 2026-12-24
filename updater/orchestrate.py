@@ -2738,24 +2738,55 @@ _CSV_RETRY_CAP = 20_000
 _REGION_LOCKS = {"usda": "usda_writer", "eia": "eia_writer"}
 
 
+_DRAIN_UNRECORDED: dict = {}      # {source: reason} of the crashes that the state did not take; run_once empties it
+
+
 def _note_drain_crash(store, source_id: str, e) -> None:
     """Record a crash of the csv retry drain: health shows it at ATTENTION and the mail names it from the first day.
-    A record that cannot be written is printed; it does not end the pass.
+    A record that cannot be written is printed and tried again at the end of the pass (_record_drain_crashes_again).
     CSV_DRAIN_ALL gets the type of the exception only: that drain handles the ids of all sources, and its message could
     name one that the mail must not name. The message is in the log of the pass."""
+    why = type(e).__name__ + ("" if source_id == CSV_DRAIN_ALL else f": {e}")
     try:
-        store.note_csv_drain_crash(source_id, type(e).__name__ + ("" if source_id == CSV_DRAIN_ALL else f": {e}"))
+        store.note_csv_drain_crash(source_id, why)
+        _DRAIN_UNRECORDED.pop(source_id, None)
     except UnitTimeout:
+        _DRAIN_UNRECORDED[source_id] = why
         raise
     except Exception as e2:                                      # noqa: BLE001
+        _DRAIN_UNRECORDED[source_id] = why
         print(f"[orchestrator] csv retry drain: the crash of {source_id} could NOT be recorded ({ascii(e2)[:200]}) - "
-              f"health and the mail do not show it", flush=True)
+              f"tried again at the end of the pass", flush=True)
+
+
+def _record_drain_crashes_again(store) -> list:
+    """At the end of the pass, with a new connection: the old one can be closed or broken. Returns the sources whose
+    crash is still not on record. After T0 run_once then ends with an error, which is the line of the mail."""
+    left = dict(_DRAIN_UNRECORDED)
+    _DRAIN_UNRECORDED.clear()
+    if not left:
+        return []
+    try:
+        again = type(store)(store.path)
+        try:
+            for sid, why in sorted(left.items()):
+                again.note_csv_drain_crash(sid, why)
+        finally:
+            again.close()
+    except Exception as e:                                       # noqa: BLE001 - said here and by the caller
+        print(f"[orchestrator] csv retry drain: the crash of {', '.join(sorted(left))} is NOT ON RECORD "
+              f"({ascii(e)[:200]}) - health does not show it", flush=True)
+        return sorted(left)
+    print(f"[orchestrator] csv retry drain: the crash of {', '.join(sorted(left))} is recorded now, with a new "
+          f"connection", flush=True)
+    return []
 
 
 def _drain_ended(store, source_id: str) -> None:
     """A drain ran to its end: the record of an earlier crash goes away. The end means that the queue was empty, or that
     every id the drain took was tried. A drain that its time or its fence stopped, or that held ids back, is not an end
     (_drain_quiet). A drain that was skipped is neither."""
+    _DRAIN_UNRECORDED.pop(source_id, None)
     try:
         store.clear_csv_drain_crash(source_id)
     except UnitTimeout:
@@ -4583,6 +4614,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     exactly as before. pass_day: the local date the pass started for (default: today)."""
     store = store or StateStore()
     _DRAIN_COUNTED.clear()
+    _DRAIN_UNRECORDED.clear()
     coverage_dates.bind(store)               # derive books the dates of what it PUTs in this state
     # Validate the registry up front — fail loudly rather than silently run a
     # malformed/incomplete registry (the documented coverage gate). The expected
@@ -5565,6 +5597,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
               f"source(s) not executed (AQUEDUCT_LIVE_ONLY=1): "
               f"{', '.join(sorted(set(not_in_rollout))[:12])}"
               f"{' …' if len(set(not_in_rollout)) > 12 else ''}", flush=True)
+    _no_record = _record_drain_crashes_again(store)
     # Explicit PENDING line per no-adapter source — never an aggregate shrug (§5.3).
     live_set = sorted(set(pending_live))
     for sid in sorted(set(pending_other) | set(live_set)):
@@ -5581,6 +5614,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             f"runnable adapter: {', '.join(live_set)} — build the fetcher or remove "
             f"`live: true` from registry.yaml (no silent skips inside the rollout perimeter, §5.3)")
     _end_csv_misses_hold()           # the run's hold decision ends with the run (a later caller HOLDS)
+    if _no_record and coverage_dates.active():       # after T0; before it, the log line above
+        raise SystemExit(f"[orchestrator] RUN FAILURE: the csv retry drain crashed for {len(_no_record)} source(s) and the "
+                         f"state did not take the record, see NOT ON RECORD above")
     return results
 
 

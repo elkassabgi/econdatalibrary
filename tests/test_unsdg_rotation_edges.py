@@ -249,6 +249,35 @@ def test_a_first_sweep_outage_cannot_seal_the_release(world):
     assert out[-1][1] != token, f"24 of 36 codes returned nothing, yet the release was claimed: {out}"
 
 
+@pytest.mark.parametrize("saved", [True, False])
+def test_a_mark_that_cannot_be_saved_never_lets_a_later_pass_claim_the_release(world, monkeypatch, saved):
+    """36 codes in three passes. The second one gets nothing for 12 codes that the store never held, so its cycle must not
+    claim the release. When that mark is not saved, the codes stay owed, and the pass says it."""
+    codes = world.st["codes"] = [f"C{i:02d}" for i in range(36)]
+    world.st["release"] = "2026.Q2"
+    token = U.current_token([{"code": c, "release": "2026.Q2"} for c in codes])
+    assert U.update(_unit(12), None).status == "partial"
+    world.st["missing"] = set(codes[12:24])
+    real = U.blob.write_bytes_atomic
+
+    def write(path, body, *a, **k):
+        if os.path.basename(str(path)) == U.CYCLE_TOKEN_FILE and not saved:
+            raise OSError("planted: disk full")
+        return real(path, body, *a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(U.blob, "write_bytes_atomic", write)
+        r = U.update(_unit(12), None)
+    assert r.status == "partial" and r.new_vintage != token
+    assert ("release mark" in r.error) is (not saved)
+    assert (set(codes[12:24]) <= set(_cyc(world)["visited"])) is saved
+    r = U.update(_unit(12), None)
+    assert (r.status, r.new_vintage != token) == ("ok" if saved else "partial", True), "the release is not claimed"
+    if not saved:
+        world.st["missing"] = set()                                      # the publisher answers again
+        r = U.update(_unit(12), None)
+        assert (r.status, r.new_vintage) == ("ok", token), "every code was asked under this release"
+
+
 def test_a_parser_raise_is_a_failure_of_that_code_not_a_frozen_rotation(world, monkeypatch):
     real = U._fetch_series
 

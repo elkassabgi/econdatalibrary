@@ -108,8 +108,8 @@ def _reason_text(text, split) -> str:
 
 # What a code that is not 0 means, one sentence each. A source that fails gives 0: it has its own line in the mail.
 EXIT_MEANS = {
-    1: "the updater ended with an error (dates of published CSVs are lost, a live source has no adapter that runs, or it broke "
-       "off): look for RUN FAILURE or Traceback in the newest logs/local_heavy_updater_*.err.log",
+    1: "the updater ended with an error (dates of published CSVs are lost, a crash of the csv retry drain is not on record, a live "
+       "source has no adapter that runs, or it broke off): look for RUN FAILURE or Traceback in the newest logs/local_heavy_updater_*.err.log",
     2: "the updater refused its command and asked no source",
     124: "the launcher stopped the updater",
 }

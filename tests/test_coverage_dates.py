@@ -331,6 +331,28 @@ def test_a_refused_id_is_kept_counted_and_released(live, capsys):
     assert live.state.coverage_refused_counts() == {} and _dates(live.db)[a][1] == "2026-06-30"
 
 
+def test_dates_owed_for_more_than_two_nights_are_attention_with_their_age(live):
+    from updater import send_digest as sd
+    now = dt.datetime.now(dt.timezone.utc)
+
+    def first(at):
+        return sd.coverage_lines(live.state.path, at)[0]
+    a, b, _c = _ids(3)
+    assert "ATTENTION" not in first(now + dt.timedelta(days=99)), "nothing is owed"
+    live.state.book_coverage({a: OLD}, {})
+    assert "1 owed" in first(now + dt.timedelta(hours=47)) and "ATTENTION" not in first(now + dt.timedelta(hours=47))
+    late = first(now + dt.timedelta(days=5))
+    assert "(ATTENTION) 1 of the owed wait longer than 2 nights, the oldest 5.0 days" in late
+    live.state.db.execute("UPDATE coverage_owed SET noted_utc=?", ((now - dt.timedelta(days=3)).isoformat(),))
+    live.state.db.commit()
+    live.state.book_coverage({a: ("2000-01-01", "2026-01-01"), b: OLD}, {})       # the next night books it again
+    assert live.state.coverage_owed()[a] == ("2000-01-01", "2026-01-01"), "the newest dates"
+    assert "2 owed" in first(now) and "(ATTENTION) 1 of the owed" in first(now) and "oldest 3.0 days" in first(now)
+    live.state.db.execute("UPDATE coverage_owed SET noted_utc=NULL")
+    live.state.db.commit()
+    assert "(ATTENTION) 2 of the owed" in first(now) and "for an unknown time" in first(now)
+
+
 # ---- what is not written ---------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("old,new,refused", [

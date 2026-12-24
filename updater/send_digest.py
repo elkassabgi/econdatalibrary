@@ -805,21 +805,33 @@ def csv_retry_lines(groups, now, backlog_of, days) -> list:
     return out + ["  " + CSV_RETRY_DRAIN_NOT_RECORDED, ""]
 
 
-def coverage_lines(state_path: str) -> list:
-    """The mail's lines on catalogue dates (core/coverage_dates.py): how many are owed, and for each source how many
-    ids are refused and why. A state file without the tables RAISES, as read_csv_retry_queue does."""
+COVERAGE_OWED_DAYS = 2.0      # each unit of each pass tries to write them, so 2 nights is not a pass that was cut
+
+
+def coverage_lines(state_path: str, now=None) -> list:
+    """The mail's lines on catalogue dates (core/coverage_dates.py): how many are owed, ATTENTION with the age when some
+    wait longer than COVERAGE_OWED_DAYS, and for each source how many ids are refused and why. A state file without the
+    tables RAISES, as read_csv_retry_queue does."""
     from core.coverage_dates import refused_text                          # noqa: PLC0415
     con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
     try:
-        owed = con.execute("SELECT COUNT(*) FROM coverage_owed").fetchone()[0]
+        stamps = con.execute("SELECT noted_utc, COUNT(*) FROM coverage_owed GROUP BY noted_utc").fetchall()
         by: dict = {}
         for sid, why, n in con.execute("SELECT source_id, reason, COUNT(*) FROM coverage_refused "
                                        "GROUP BY source_id, reason"):
             by.setdefault(sid, {})[why] = n
     finally:
         con.close()
-    total = sum(sum(v.values()) for v in by.values())
-    return ([f"  catalogue dates: {owed:,} owed, {total:,} refused in {len(by)} source(s)"]
+    total, owed = sum(sum(v.values()) for v in by.values()), sum(n for _t, n in stamps)
+    now = now or dt.datetime.now(dt.timezone.utc)
+    ages = [(None if _utc(t) is None else (now - _utc(t)).total_seconds() / 86400.0, n) for t, n in stamps]
+    late = sum(n for a, n in ages if a is None or a > COVERAGE_OWED_DAYS)
+    oldest = max((a for a, _n in ages if a is not None), default=None)
+    old = (f"; (ATTENTION) {late:,} of the owed wait longer than {COVERAGE_OWED_DAYS:g} nights, the oldest "
+           + (f"{oldest:.1f} days" if oldest is not None else "for an unknown time")
+           + ": the catalogue shows old dates for them. Look for [coverage] in the newest logs/local_heavy_updater_*.log"
+           if late else "")
+    return ([f"  catalogue dates: {owed:,} owed, {total:,} refused in {len(by)} source(s){old}"]
             + [f"     {sid:38} {refused_text(v)}" for sid, v in sorted(by.items())] + [""])
 
 
