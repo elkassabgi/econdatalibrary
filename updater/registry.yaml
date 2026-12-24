@@ -2852,7 +2852,9 @@ sources:
     signal has to come from the TOC. CORRECTED 2026-07-30 - this entry proposed gating on n.records GROWTH, which is
     strictly weaker than what ILO already publishes. A revision that rewrites values without changing the row count is
     invisible to a count gate, and so is a correction that SHRINKS it. The TOC's own last.update stamp is populated for
-    1,956 of 1,956 indicators, so the fetcher gates on that instead.
+    1,956 of 1,956 indicators, so the fetcher gates on that instead. EXTENDED 2026-12-24 - ILO also changes tables without
+    moving last.update (LAC_XEES_CUR_NB_A, one stamp, 1,634 then 1,014 then 924 rows), so the fetcher gates on last.update
+    AND n.records, and any change of either one fetches the indicator again.
   fetcher_verified: 2026-07-30 - TOC re-downloaded live; last.update present on 1,956/1,956 indicators; vintage token stable
     across two calls; two-run test published 446 rows then reported 2/2 unchanged/no_change. Note the FRESH TOC listed 1,956
     indicators where the on-disk cached copy had 1,947 - reading the cache would have hidden 9 indicators.
@@ -2861,9 +2863,9 @@ sources:
   out_dir: ilostat
   review: true
   adapter:
-    vintage_signal: Re-download TOC data/raw/ilostat/toc_indicator_en.csv (rplumber.ilo.org); per id compare TOC n.records
-      against manifest 'rows'/'expected'; if TOC count exceeds recorded rows, re-pull that id's full parquet and overwrite
-      atomically.
+    vintage_signal: Re-download TOC data/raw/ilostat/toc_indicator_en.csv (rplumber.ilo.org); per id compare its last.update
+      and n.records with those noted at the last pull (_toc_vintages.json); if either one differs, re-pull that id's full
+      parquet and overwrite atomically.
     since_param: n/a
     out_paths_note: 'Multi-file: ~1947 per-indicator-frequency parquets at data/clean_full/ilostat/<id>.parquet, plus run
       state data/raw/ilostat/_manifest.csv and TOC data/raw/ilostat/toc_indicator_en.csv (single output dir).'
@@ -2871,8 +2873,8 @@ sources:
       backoff honoring 429; validates payload begins b'PAR1'.
     key_env: none
     confidence: high
-    open_question: TOC n.records can shrink/restate (not just grow) on revisions; decide whether to also re-pull ids whose
-      count CHANGED (not only increased) to catch upstream restatements.
+    open_question: A value that ILO changes at an equal n.records and an equal last.update stays invisible. How often that
+      happens is not measured.
   matrix:
     refresh_mechanism:
     - skip-if-series-exists

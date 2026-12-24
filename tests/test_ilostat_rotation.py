@@ -79,7 +79,7 @@ class _Rig:
 
     def _toc(self):
         stamp = f"0{self.passes}/10/2026 10:00:00"           # every id re-stamped each pass
-        return [{"id": i, "last.update": stamp, "n.records": 5} for i in self.ids]
+        return [{"id": i, "last.update": stamp, "n.records": 1} for i in self.ids]
 
     def _process(self, ds):
         iid = ds["id"]

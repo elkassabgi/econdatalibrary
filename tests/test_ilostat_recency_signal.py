@@ -33,7 +33,7 @@ def _wire(monkeypatch, tmp_path, toc, broken=()):
     """toc: [(id, last.update, max obs_date)]; `broken` ids parse to 0 rows although records exist."""
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
     monkeypatch.setattr(I.config, "source_dir", lambda s: str(tmp_path))
-    rows = [{"id": i, "last.update": u, "n.records": 5} for i, u, _ in toc]
+    rows = [{"id": i, "last.update": u, "n.records": 1} for i, u, _ in toc]
     mx = {i: m for i, _, m in toc}
     monkeypatch.setattr(I.ig, "download_toc", lambda: None)
     monkeypatch.setattr(I.ig, "read_toc", lambda: rows)

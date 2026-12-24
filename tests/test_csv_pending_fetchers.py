@@ -791,7 +791,7 @@ def test_ilostat_a_quiet_pass_settles_the_stamps(ilo):
     assert ilo.run() == ("ok", list("ABCDE"), _ilo_ids("ABCDE"))
     assert ilo.file("_toc_vintages.json") == {}
     assert ilo.run() == ("no_change", [], [])
-    assert ilo.file("_toc_vintages.json") == {k: "1" for k in "ABCDE"} and ilo.mod.current_vintage(None)
+    assert ilo.file("_toc_vintages.json") == {k: "1 n=2" for k in "ABCDE"} and ilo.mod.current_vintage(None)
 
 
 def test_ilostat_a_new_runner_downloads_the_owed_indicators_first(ilo):
