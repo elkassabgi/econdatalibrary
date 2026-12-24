@@ -2,9 +2,10 @@
 stamp only after a confirmed send.
 
 Static checks run everywhere. The rest runs on Windows PowerShell 5.1 only, against a COPY of the script in a scratch
-root with stand-ins for its five programs, so the checkout's logs/ is never touched and no mail can be sent."""
+root with stand-ins for its six programs, so the checkout's logs/ is never touched and no mail can be sent."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
@@ -75,7 +76,7 @@ def test_every_program_that_the_runner_starts_is_in_this_tree():
         src = fh.read()
     started = [m.replace(".", "/") + ".py" for m in re.findall(r"'-m', '([\w.]+)'", src)]
     started += [p.replace("\\", "/") for p in re.findall(r"'(tools\\[\w\\]+\.py)'", src)]
-    assert len(started) == 5, started
+    assert len(started) == 6, started
     assert [p for p in started if not os.path.isfile(os.path.join(ROOT, p))] == []
     with open(os.path.join(ROOT, "updater", "value_check.py"), encoding="utf-8") as fh:
         assert "AQUEDUCT_GATE_RUN" in fh.read(), "a version that ignores the run number can show an earlier result as today's"
@@ -85,9 +86,60 @@ def test_all_the_limits_together_end_before_the_heartbeat_wants_the_mail():
     with open(PS1, encoding="ascii") as fh:
         src = fh.read()
     limits = [int(n) for n in re.findall(r"min = (\d+); py", src)] + [int(n) for n in re.findall(r"^\$(?:MAIL|PLAIN)_MIN\s*= (\d+)", src, re.M)]
-    assert len(limits) == 6 and sum(limits) < 110, limits
+    assert len(limits) == 7 and sum(limits) < 110, limits
     # due at 14:00, one tick of 5 minutes, and up to 20 s of waiting for each part that had to be killed
     assert 14 * 60 + 5 + sum(limits) + len(limits) * 20 / 60 < 16 * 60
+
+
+# Each step with a command in the job of updater-daily: the program that does its work in the gate after T0 (PART), or the reason
+# why the gate has no part for it (NO_PART). A step that is in neither list fails the test: decide it.
+MAIL = "tools/selfhost/daily_mail.py"
+PART = {
+    "Value check (are the changed files filled with real values?)": "updater.value_check",
+    "Health gate (fail past 2x SLA)": "updater.health",
+    "Served-bytes freshness probe (rotating sample)": "tools/probe_csv_freshness.py",
+    "source_counts drift check (the browse total nothing validated)": "tools/selfhost/check_served_counts.py",
+    "Part notes are still true": "tools/check_part_notes.py",
+    "Daily digest email (morning report, like hfdatalibrary's)": MAIL,
+}
+NO_PART = {
+    "Install Python dependencies": "the runner's own preparation",
+    "Free runner disk for state.db + catalog.db": "the runner's own preparation",
+    "Pull state from R2": "after T0 the state is on this machine",
+    "Pull catalog.db (CSV-derive dependency, plan O-9)": "after T0 the catalogue is on this machine",
+    "Run updater": "the passes of this machine do it",
+    "Disk before push": "the runner's own disk",
+    "Push state to R2 (compare-and-swap + dated backup)": "R2 is frozen after T0; the nightly backup keeps the state",
+    "Sync freshness to D1": "D1 is frozen after T0",
+    "Sync new catalog series to D1": "D1 is frozen after T0",
+    "Workstation watchdog heartbeat": "it must run off this machine: selfhost-watch.yml does it",
+    "Scheduler-stall alarm armed": "it watches the schedule of the workflow that T0 disables",
+    "Heartbeat commit (cron-death guard)": "logs/daily_gate.last.json and the guard beat say that the gate ran",
+}
+
+
+def test_every_step_of_the_daily_workflow_has_a_part_in_the_gate_or_a_reason():
+    """A check that is in the workflow only ends at T0, and nobody sees it (it happened with the part notes)."""
+    import yaml
+    with open(os.path.join(ROOT, ".github", "workflows", "updater-daily.yml"), encoding="utf-8") as fh:
+        steps = {s.get("name", s["run"]): s["run"] for s in yaml.safe_load(fh)["jobs"]["update"]["steps"] if "run" in s}
+    assert not set(PART) & set(NO_PART)
+    assert set(steps) - set(PART) - set(NO_PART) == set(), "a new step: give it a part in run_daily_gate.ps1, or write the reason here"
+    assert (set(PART) | set(NO_PART)) - set(steps) == set(), "a step that is gone, or has a new name"
+    parts = [ln for ln in _source("run_daily_gate.ps1").splitlines() if re.match(r"\s*@\{ name = ", ln)]
+    programs = [a or b.replace("\\", "/") for ln in parts for a, b in re.findall(r"py = @\((?:'-m', '([\w.]+)'|'([\w\\]+\.py)')", ln)]
+    assert sorted(programs) == sorted(set(PART.values()) - {MAIL}), "the parts of the gate"
+    for name, program in PART.items():
+        if program not in (MAIL, "tools/selfhost/check_served_counts.py"):             # these two are other programs after T0
+            assert program in steps[name], name
+
+
+def test_the_result_of_the_part_notes_is_the_file_that_the_mail_reads():
+    import updater.send_digest as sd
+    out = re.findall(r"'tools\\check_part_notes\.py', '--out', '([\w\\.]+)'", _source("run_daily_gate.ps1"))
+    assert len(out) == 1, out
+    assert os.path.normpath(os.path.join(ROOT, *out[0].split("\\"))) == \
+        os.path.normpath(os.path.join(os.path.dirname(sd.STATE), "part_notes.json"))
 
 
 def _source(name):
@@ -127,7 +179,8 @@ def world(tmp_path):
     shutil.copy(PS1, root / "tools" / "selfhost" / "run_daily_gate.ps1")
     (root / "updater" / "__init__.py").write_text("")
     for part, rel in (("values", "updater/value_check.py"), ("gate", "updater/health.py"), ("csv", "tools/probe_csv_freshness.py"),
-                      ("counts", "tools/selfhost/check_served_counts.py"), ("mail", "tools/selfhost/daily_mail.py")):
+                      ("counts", "tools/selfhost/check_served_counts.py"),
+                      ("notes", "tools/check_part_notes.py"), ("mail", "tools/selfhost/daily_mail.py")):
         (root / rel).write_text(FAKE.replace("PART", part))
     (root / "CUTOVER").write_text("")
 
@@ -177,10 +230,10 @@ def test_due_after_the_small_pass_and_one_mail_a_day(world):
     world.run("2027-01-05T11:59:00Z")
     assert world.calls() == [], "05:59 Chicago: the backup window"
     rc, st = world.run("2027-01-05T15:05:00Z")
-    assert rc == 0 and world.calls() == ["values", "gate", "csv", "counts", "mail"]
+    assert rc == 0 and world.calls() == ["values", "gate", "csv", "counts", "notes", "mail"]
     assert st["last_sent_day"] == "2027-01-05" and st["gate"] == "ok" and st["mail"] == "cloudflare"
     world.run("2027-01-06T05:59:00Z")
-    assert len(world.calls()) == 5, "23:59 Chicago is the same day, whatever UTC says"
+    assert len(world.calls()) == 6, "23:59 Chicago is the same day, whatever UTC says"
 
 
 @windows
@@ -205,7 +258,7 @@ def test_a_failed_send_is_not_stamped_and_is_tried_again_after_2_h(world, how):
     rc, st = world.run("2027-01-05T20:00:00Z")
     assert rc == 1 and st["last_sent_day"] == "" and "plain" not in world.calls()
     world.run("2027-01-05T21:59:00Z")
-    assert len(world.calls()) == 5
+    assert len(world.calls()) == 6
     world.plan()
     assert world.run("2027-01-05T22:00:00Z")[1]["last_sent_day"] == "2027-01-05"
 
@@ -214,7 +267,7 @@ def test_a_failed_send_is_not_stamped_and_is_tried_again_after_2_h(world, how):
 def test_a_red_check_a_crash_and_a_check_without_an_answer(world):
     world.plan(gate=1, csv="crash", counts=2)
     _, st = world.run("2027-01-05T20:00:00Z")
-    assert [p["state"] for p in st["parts"]] == ["ok", "red", "unmeasured", "unmeasured"], "a traceback also exits 1"
+    assert [p["state"] for p in st["parts"]] == ["ok", "red", "unmeasured", "unmeasured", "ok"], "a traceback also exits 1"
     assert st["gate"] == "red" and st["last_sent_day"] == "2027-01-05"
 
 
@@ -225,7 +278,7 @@ def test_every_part_gets_the_self_hosted_backend_whatever_the_runner_inherited(w
     world.plan(mail="crash", plain="cloudflare")
     assert world.run("2027-01-05T20:00:00Z", env={"AQUEDUCT_BACKEND": inherited})[1]["last_sent_day"] == "2027-01-05"
     seen = (world.dir / "backend.txt").read_text().split()
-    assert seen == [f"{p}=selfhost" for p in ("values", "gate", "csv", "counts", "mail", "plain")]
+    assert seen == [f"{p}=selfhost" for p in ("values", "gate", "csv", "counts", "notes", "mail", "plain")]
 
 
 @windows
@@ -241,13 +294,30 @@ def test_no_answer_of_the_value_check_stops_the_other_parts(world, how, state):
         world.plan(values=how)
     rc, st = world.run("2027-01-05T20:00:00Z", *(["-LimitMin", "0.25"] if how == "hang" else []))
     assert rc == 0 and st["last_sent_day"] == "2027-01-05"
-    assert [c for c in world.calls() if c != "values"] == ["gate", "csv", "counts", "mail"], "each once, and one mail"
+    assert [c for c in world.calls() if c != "values"] == ["gate", "csv", "counts", "notes", "mail"], "each once, and one mail"
     assert [(p["name"], p["state"]) for p in st["parts"]] == [("value check", state), ("health gate", "ok"),
-                                                              ("csv freshness probe", "ok"), ("source counts", "ok")]
+                                                              ("csv freshness probe", "ok"), ("source counts", "ok"), ("part notes", "ok")]
     assert st["gate"] == "ok", "the state of the health gate, not of the first part"
     doc = json.loads((world.dir / "logs" / "daily_gate.parts.json").read_text())
     line = dp.part_lines(doc["parts"])[0]
     assert "ATTENTION value check" in line and ("values NOT CHECKED" in line) is (state != "red"), line
+
+
+@windows
+@pytest.mark.parametrize("how, state", [(1, "red"), (4, "unmeasured"), (3, "unmeasured"), (2, "unmeasured"), ("crash", "unmeasured")])
+def test_a_false_note_and_a_note_that_was_not_measured_are_both_said(world, monkeypatch, how, state):
+    from core import cutover
+    from tools import guard_heartbeat as gh
+    world.plan(notes=how)
+    rc, st = world.run("2027-01-05T20:00:00Z")
+    assert rc == 0 and world.calls()[-2:] == ["notes", "mail"], "the mail goes after it, whatever it says"
+    part = st["parts"][-1]
+    assert (part["name"], part["state"]) == ("part notes", state)
+    assert dp.part_lines([part])[0].startswith("  ATTENTION part notes: " + ("RED" if state == "red" else "NOT MEASURED"))
+    assert dp.overall(st["parts"]) == ("red checks" if state == "red" else "not fully measured")
+    monkeypatch.setattr(cutover, "is_cut_over", lambda *a, **k: True)
+    problem = gh._daily_gate_problem(st, dt.datetime(2027, 1, 5, 23, tzinfo=dt.timezone.utc))
+    assert (problem is None) if state == "red" else ("no answer from: part notes" in problem), problem
 
 
 @windows
@@ -264,15 +334,15 @@ def test_all_parts_of_a_run_have_one_number_and_the_next_run_has_another(world):
     world.run("2027-01-05T22:00:00Z")
     seen = (world.dir / "runs.txt").read_text().split()
     first, second = "20270105T200000Z", "20270105T220000Z"
-    assert seen == [f"{p}={first}" for p in ("values", "gate", "csv", "counts", "mail", "plain")] + [
-        f"{p}={second}" for p in ("values", "gate", "csv", "counts", "mail")]
+    assert seen == [f"{p}={first}" for p in ("values", "gate", "csv", "counts", "notes", "mail", "plain")] + [
+        f"{p}={second}" for p in ("values", "gate", "csv", "counts", "notes", "mail")]
 
 
 @windows
 def test_a_part_that_hangs_is_named_to_the_mail(world):
     world.plan(csv="hang")
     _, st = world.run("2027-01-05T20:00:00Z", "-LimitMin", "0.25")      # 15 s: a slow start of python is not a hang
-    assert [p["state"] for p in st["parts"]] == ["ok", "ok", "hung", "ok"] and st["last_sent_day"] == "2027-01-05"
+    assert [p["state"] for p in st["parts"]] == ["ok", "ok", "hung", "ok", "ok"] and st["last_sent_day"] == "2027-01-05"
     doc = json.loads((world.dir / "logs" / "daily_gate.parts.json").read_text())
     assert [p["name"] for p in doc["parts"] if p["state"] == "hung"] == ["csv freshness probe"]
 

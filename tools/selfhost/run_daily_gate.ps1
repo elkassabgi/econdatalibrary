@@ -1,11 +1,12 @@
 <#
-    run_daily_gate.ps1 - after T0: the value check, the health gate, two data checks and the daily report mail, on this
+    run_daily_gate.ps1 - after T0: the value check, the health gate, three data checks and the daily report mail, on this
     workstation. The value check is FIRST: the health gate and the mail read its result. No answer of it stops them.
 
     ASCII ONLY (see tools/run_local_heavy.ps1: Windows PowerShell 5.1 reads a BOM-less .ps1 as ANSI).
 
-    WHY. Until T0 the GitHub workflow updater-daily runs the health gate, the CSV freshness probe and the
-    source_counts check, and mails the daily report. T0 disables that workflow (T0 plan B39, conditions C10, C12).
+    WHY. Until T0 the GitHub workflow updater-daily runs these checks and mails the daily report. T0 disables that
+    workflow (T0 plan B39, conditions C10, C12). A new check of it must get a part here, or a written reason:
+    tests/test_daily_gate_runner.py compares the two lists.
 
     WHO STARTS IT. The guard loop, every 5-minute tick, with -IfDue (tools/machine/RELAUNCH_GUARD.ps1 copies).
     Before T0 it does nothing and writes nothing.
@@ -31,7 +32,7 @@
     EACH PART HAS ITS OWN TIME LIMIT. A part that hangs is killed with its process tree, and the mail NAMES it. The
     next parts and the mail still run. If the full report itself hangs or crashes, a short plain mail goes instead,
     and it says so. All the limits together stay under 110 minutes
-    (15 + 25 + 30 + 20 + 12 + 3 = 105): from 14:05 that is before 16:00, when tools/guard_heartbeat.py wants the mail.
+    (15 + 20 + 25 + 20 + 10 + 12 + 3 = 105): from 14:05 that is before 16:00, when tools/guard_heartbeat.py wants the mail.
 
     ONE MAIL A DAY. The day is stamped only after the mail service confirmed the mail. daily_mail.py writes
     logs\daily_gate.result.json directly after the send; the next start reads it too, so a runner that was killed
@@ -73,9 +74,12 @@ $NO_START_END  = 2
 # name, time limit in minutes, arguments of python. The order is the order they run in.
 $PARTS = @(
     @{ name = 'value check';         min = 15; py = @('-m', 'updater.value_check', '--save', '--minutes', '12') },
-    @{ name = 'health gate';         min = 25; py = @('-m', 'updater.health', '--read-only', '--fail-past-2x-sla') },
-    @{ name = 'csv freshness probe'; min = 30; py = @('tools\probe_csv_freshness.py', '--sources', '6', '--sample', '8') },
-    @{ name = 'source counts';       min = 20; py = @('tools\selfhost\check_served_counts.py') }
+    @{ name = 'health gate';         min = 20; py = @('-m', 'updater.health', '--read-only', '--fail-past-2x-sla') },
+    @{ name = 'csv freshness probe'; min = 25; py = @('tools\probe_csv_freshness.py', '--sources', '6', '--sample', '8') },
+    @{ name = 'source counts';       min = 20; py = @('tools\selfhost\check_served_counts.py') },
+    # its result is also its memory (since when a note is false), and send_digest.py reads the same file. Its exit 4, "could not
+    # be measured now", is the state unmeasured here: ATTENTION in the mail, and selfhost-watch is red.
+    @{ name = 'part notes';          min = 10; py = @('tools\check_part_notes.py', '--out', 'data\_aqueduct\part_notes.json') }
 )
 $MAIL_MIN  = 12
 $PLAIN_MIN = 3
