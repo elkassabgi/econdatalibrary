@@ -25,7 +25,8 @@ PASSES = {
 SECOND = ("desktop_pass_second.last.json", "small pass, second turn", float("inf"))
 # the record's fields: day, started, ended, done, end, good, rc, advanced, stopped, not_reached, later, last_ok_ended, and
 # unrecorded = the source whose stop could not be written into the state store: this mail is then the only list of it.
-# `good` is the WRITER's verdict on the ended pass, and the reader does not judge a second time from rc (review round 6):
+# `good` is the WRITER's verdict on the ended pass, and the reader does not judge a second time from rc (review round 6).
+# The reader does say what a code that is not 0 means (_exit_text), beside the verdict.
 # D1, a pass that ended because nothing was due is good; D3, a pass stopped by its clock WITH progress is good.
 # `end` says which: one of END_WORDS. `later` = ids left for the second turn of the same day (D4): not missing.
 END_WORDS = {"done": "finished", "nothing_due": "nothing was due", "clock": "stopped by the clock, the rest waits",
@@ -105,6 +106,25 @@ def _reason_text(text, split) -> str:
                   lambda m: m.group(0) if split([m.group(1)])[0] else "(not named, left out", str(text or ""))
 
 
+# What a code that is not 0 means, one sentence each. A source that fails gives 0: it has its own line in the mail.
+EXIT_MEANS = {
+    1: "the updater ended with an error (dates of published CSVs are lost, a live source has no adapter that runs, or it broke "
+       "off): look for RUN FAILURE or Traceback in the newest logs/local_heavy_updater_*.err.log",
+    2: "the updater refused its command and asked no source",
+    124: "the launcher stopped the updater",
+}
+EXIT_OTHER = "the process of the updater crashed, or another program ended it"
+
+
+def _exit_text(rec) -> str:
+    """"exit 1: <meaning>", or '' for code 0, for no code, and for a pass that its own clock stopped (124), which is no
+    fault. Said also when the pass is good: `good` says that it advanced something, and dates can be lost all the same."""
+    rc = rec.get("rc")
+    if not isinstance(rc, int) or rc == 0 or (rc == 124 and rec.get("end") == "clock"):
+        return ""
+    return f"exit {rc}: {EXIT_MEANS.get(rc, EXIT_OTHER)}"
+
+
 def _why(rec, split) -> str:
     """The record's reason, ": ..." or ''."""
     why = _reason_text(rec.get("why"), split)
@@ -132,6 +152,8 @@ def pass_line(which: str, rec, now, split, problem=None) -> str:
         when = f"ended {ended:%Y-%m-%d %H:%M}Z ({END_WORDS.get(rec.get('end'), 'how it ended is not recorded')})"
         if rec.get("good") is not True:
             bad.append(f"it was not a good pass (exit {rec.get('rc')}){_why(rec, split)}")
+        if _exit_text(rec):
+            bad.append(_exit_text(rec))
         if STILL_RUNS in str(rec.get("why")):
             bad.append("A PERSON MUST END THE UPDATER BY HAND: its process number (pid) is in the newest logs/local_heavy_*.log, "
                        "at STILL RUNNING")

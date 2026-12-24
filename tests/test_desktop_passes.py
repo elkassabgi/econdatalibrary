@@ -40,11 +40,27 @@ def test_D1_a_big_pass_with_nothing_due_is_good():
 
 
 def test_D3_the_writers_verdict_decides_and_not_the_exit_code():
-    assert "ATTENTION" not in line(end="clock", rc=1, good=True), "stopped by the clock WITH progress is good"
+    assert "ATTENTION" not in line(end="clock", rc=124, good=True), "stopped by the clock WITH progress is good"
     s = line(end="clock", rc=0, good=False)
     assert "ATTENTION" in s and "not a good pass" in s, "exit 0 does not make a pass good"
     rec = {k: v for k, v in GOOD.items() if k != "good"}
     assert "ATTENTION" in dp.pass_line("small", rec, NOW, split), "no verdict is not a good verdict"
+
+
+@pytest.mark.parametrize("rc, end, words", [
+    (1, "done", "dates of published CSVs are lost"), (1, "clock", "RUN FAILURE"), (1, "nothing_due", "RUN FAILURE"),
+    (2, "failed", "asked no source"), (124, "failed", "the launcher stopped the updater"),
+    (-1073741819, "failed", dp.EXIT_OTHER)])
+def test_a_code_that_is_not_0_is_said_with_its_meaning_also_on_a_good_pass(rc, end, words):
+    for good in (True, False):
+        s = line(end=end, rc=rc, good=good)
+        assert "ATTENTION" in s and f"exit {rc}: " in s and words in s and "\n" not in s
+        assert ("not a good pass" in s) is (not good), "the verdict stays the writer's"
+
+
+def test_no_code_and_a_pass_that_has_not_ended_get_no_meaning():
+    assert "exit" not in line(rc=None) and "exit" not in line(rc=1, ended=None)
+    assert dp.EXIT_OTHER not in line(rc="unknown", good=False)
 
 
 def test_the_reason_is_printed_and_only_a_running_updater_needs_a_person():

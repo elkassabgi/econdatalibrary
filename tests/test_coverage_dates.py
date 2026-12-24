@@ -22,6 +22,7 @@ from core import catalog_path as cp  # noqa: E402
 from core import coverage_dates as cd  # noqa: E402
 from core import cutover  # noqa: E402
 from updater import derive, orchestrate  # noqa: E402
+from updater.errors import DefinitiveError, TransientError  # noqa: E402
 from updater.state import StateStore  # noqa: E402
 from updater.strategies.base import Result  # noqa: E402
 from test_drain_retry_on_no_change import SRC, _ids, _Strategy, rig  # noqa: E402,F401 - rig is a fixture
@@ -253,6 +254,42 @@ def test_dates_that_no_connection_can_book_fail_the_pass_and_are_named(live, mon
     said = capsys.readouterr().out
     assert f"LOST {_ids(1)[0]}" in said and "disk full" in said and "repair_catalogue_dates.py" in said
     assert cd._store is None and cd._noted == {}
+
+
+@pytest.mark.parametrize("fault, code", [
+    (None, 0), (TransientError("503"), 0), (DefinitiveError("0 rows"), 0), (KeyError("x"), 0), ("dates lost", 1)])
+def test_a_source_that_fails_ends_the_updater_with_0_and_lost_dates_with_1(live, monkeypatch, fault, code):
+    """The daily mail says ATTENTION for a code that is not 0 (updater/desktop_passes.py EXIT_MEANS): a source that fails
+    has its own line and must not make that line red each day. The real updater/run.py main and the real run_once."""
+    from updater import run
+    fails = isinstance(fault, Exception)
+
+    class Planted(_Strategy):
+        def run(self, unit, since=None):
+            if fails:
+                raise fault
+            return super().run(unit, since)
+    monkeypatch.setattr(orchestrate, "get_strategy", lambda name: Planted(
+        "v2", Result(status="ok", obs=3, series_cursors={s.split(":", 1)[1]: "2026-01-01" for s in _ids(3)}), "v2"))
+    if fault == "dates lost":
+        def no(*a):
+            raise sqlite3.OperationalError("disk full")
+        monkeypatch.setattr(StateStore, "book_coverage", no)
+    real, got = orchestrate.run_once, []
+
+    def once(**kw):
+        got.append(real(store=live.state, blob=live.blob, **kw))
+        return got[-1]
+    monkeypatch.setattr(orchestrate, "run_once", once)
+    monkeypatch.setattr(sys, "argv", ["run.py", "--source", SRC])
+    if code:
+        with pytest.raises(SystemExit) as end:
+            run.main()
+        assert "RUN FAILURE" in str(end.value.code), "a text: Python prints it and ends with code 1"
+    else:
+        run.main()
+        [[(_key, status)]] = got
+        assert (status in ("ok", "no_change")) is (not fails), "the control: the source failed"
 
 
 def test_a_real_pass_lets_its_store_go(live):
