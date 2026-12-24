@@ -389,6 +389,11 @@ def _group_of(table_id: str) -> str:
     return tid[:3] if len(tid) >= 3 else tid[:1]
 
 
+def _stem(table_id: str) -> str:
+    """The table number. SURS writes the suffix as '.px' and as '.PX'."""
+    return table_id[:-3] if table_id.lower().endswith(".px") else table_id
+
+
 def _group_path(out_dir: str, grp: str) -> str:
     return os.path.join(out_dir, f"{grp}.parquet")
 
@@ -689,12 +694,13 @@ def update(unit, since) -> Result:
         before = blob.row_count(path)
         total_rows += before
         tbl_max = _table_max_by_group(path)   # one read per group file
-        listed = {tid.replace(".px", "") for tid in by_group[grp]}
-        unlisted = [] if subset else sorted(set(tbl_max) - listed)
+        listed = {_stem(tid) for tid in by_group[grp]}      # AAA01S.PX in the list is the table AAA01S that we hold
+        held = {_stem(t) for t in tbl_max}
+        unlisted = [] if subset else sorted(t for t in tbl_max if _stem(t) not in listed)
         if unlisted:
             print(f"[{SOURCE}] {grp}: {len(unlisted)} table(s) held and not in SURS's list, asked too: "
                   f"{', '.join(unlisted)}", flush=True)
-        group_tables = by_group[grp] + [f"{t}.px" for t in unlisted]
+        group_tables = by_group[grp] + [t if t != _stem(t) else f"{t}.px" for t in unlisted]
         print(f"[{SOURCE}] group {_gi}/{len(_groups)} (offset {_start}) {grp}: "
               f"{len(by_group[grp]):,} table(s), {before:,} row(s) on disk, "
               f"{time.time()-_t0:,.0f}s elapsed", flush=True)
@@ -729,7 +735,7 @@ def update(unit, since) -> Result:
             if meta is None:
                 # 400/404 — table retired / unavailable.
                 tally.missing_unit(SOURCE, tid_clean, "HTTP 400 or 404 for its metadata",
-                                   held=tid_clean in tbl_max)
+                                   held=_stem(tid) in held)
                 continue
             if not isinstance(meta, dict) or "variables" not in meta or not meta.get("variables"):
                 # 200 but the expected PxWeb metadata structure is gone -> structural break.

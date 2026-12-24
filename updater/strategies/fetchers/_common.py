@@ -988,12 +988,11 @@ class RotationCycle:
         except Exception:                                    # noqa: BLE001
             prev = {}
         self._prev = prev if isinstance(prev, dict) else {}
-        self.resting = rest_left(self._prev.get("resting_since"), sweep_days)
-        if self._prev.pop("resting_since", None) and not self.resting:
+        since = self._prev.get("resting_since")
+        self.resting = rest_left(since, sweep_days)
+        if since and not self.resting:
             print(f"[rotation-cycle] {self.path}: the rest is over, every unit is owed again", flush=True)
-            self._prev["visited"] = []
-        elif self.resting:
-            self._prev["resting_since"] = prev["resting_since"]
+            self._prev["resting_since"], self._prev["visited"] = None, []       # _save drops a date of None
         got = self._prev.get("visited")
         self.visited = (set(got) if isinstance(got, list) else set()) & set(self.units)
         fl = self._prev.get("failing")
