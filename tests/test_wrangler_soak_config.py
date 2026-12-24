@@ -25,8 +25,11 @@ def _load(name):
 def test_the_soak_worker_is_another_worker_with_the_production_runtime():
     soak, prod = _load("wrangler.soak.toml"), _load("wrangler.toml")
     assert soak["name"] == "econdl-api-soak" and prod["name"] == "econdl-api"
-    for key in ("main", "compatibility_date", "compatibility_flags", "account_id", "limits", "observability"):
+    for key in ("main", "compatibility_date", "compatibility_flags", "account_id", "limits"):
         assert soak[key] == prod[key], f"{key} must equal the production worker's"
+    assert soak["observability"] == {**prod["observability"], "head_sampling_rate": 1}, \
+        "the logging of production, but for every request: the trial reads the CPU time of single requests"
+    assert prod["observability"]["head_sampling_rate"] == 0.1, "production logs one request in ten"
     assert soak["workers_dev"] is True, "its only address is the workers.dev name"
     assert soak["preview_urls"] is False
     assert set(soak) == {"name", "main", "compatibility_date", "compatibility_flags", "account_id", "workers_dev",

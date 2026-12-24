@@ -5,7 +5,8 @@
 THE OWNER RUNS IT, once or twice, with the key of the SOAK ACCOUNT (an account he registered for the soak, not
 his own), AT A CONSOLE: the script asks for the key without showing it and refuses when its input is not a
 terminal (Python's prompt would then show what is typed). The key lives in memory only: it is sent as the
-`X-API-Key` header and to TWO addresses only - the soak worker and, for the byte comparison, production. It is
+`X-API-Key` header and to ONE address only - the soak worker. Production is never asked: each keyed download there
+writes a row in `econ_download_log`, and that table ranks the public top sources. The key is
 never printed, never written to the result file, never put in a URL. The origin secret is used for the loopback
 control only (soak_keyless.Run).
 
@@ -32,8 +33,8 @@ than --abort-after-bytes, or the edge has sent the whole answer before the clien
 shows an id: they read `<the small id>` and so on. Each id is first asked for its metadata WITHOUT a key: an id
 that is refused (the licence gate, or any other answer than 200) ends the run before any keyed request.
 
-BEFORE THE RUN, a person notes the highest row id of `econ_download_log` for the soak user (design line 243).
-The read-back after the run starts above that id.
+THE SOAK WORKER WRITES NO ROW in production's `econ_download_log` (api/worker/src/auth.ts logDownload; that table ranks
+the public top sources). It writes one line with the byte count in its own log instead.
 
 WHAT SHOWS THAT THE ORIGIN ANSWERED: for every download through the soak address the number of
 `GET ....csv ` lines in the active instance's log rises by exactly one (run with the probe stopped). The run
@@ -43,7 +44,7 @@ A row is PASS, FAIL, SEEN (an observation, or a comparison that was SKIPPED - ne
 Exit code: 0 = no FAIL and no NOTRUN; 1 = a FAIL; 2 = no FAIL, something NOTRUN.
 Result file: <root>/logs/soak_keyed_<UTC>.json.
 
-NOT in this script: the read-back of the download log (the author's own step, by user id, after the run - the
+NOT in this script: the read-back of those lines in the soak worker's log (the author's own step, after the run - the
 last row says what it must find), and the edge's CPU time (read in the dashboard by a person).
 """
 from __future__ import annotations
@@ -64,7 +65,6 @@ import warnings
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import soak_keyless as K  # noqa: E402
 
-PROD = "https://econdl-api.elkassabgi.workers.dev"
 KEY_HEADER = "X-API-Key"
 EDGE_WAIT_S = 30.0                       # the edge waits this long for the origin's headers
 STREAM_MIN_BYTES = 256 * 1024            # csvStream.ts STREAM_MIN_BYTES
@@ -79,15 +79,14 @@ ALLOW_PLAIN_HTTP = False                 # the tests set it: their stand-ins are
 
 
 class KeyedRun(K.Run):
-    """A soak run that can also send the soak account's key - to the soak worker and to production only."""
+    """A soak run that can also send the soak account's key - to the soak worker only."""
 
-    def __init__(self, soak: str, prod: str, root: str, router=K.ROUTER):
-        # THE KEY GOES TO TWO FIXED ADDRESSES. A mistyped address would hand the soak account's key to another
-        # host, so neither can be chosen on the command line; only the tests (loopback stand-ins) give others.
-        if not ALLOW_PLAIN_HTTP and (soak.rstrip("/") != K.SOAK or prod.rstrip("/") != PROD):
-            raise SystemExit("refused: the keyed tests talk to the soak worker and to production only")
+    def __init__(self, soak: str, root: str, router=K.ROUTER):
+        # THE KEY GOES TO ONE FIXED ADDRESS. A mistyped address would hand the soak account's key to another
+        # host, so it cannot be chosen on the command line; only the tests (loopback stand-ins) give another.
+        if not ALLOW_PLAIN_HTTP and soak.rstrip("/") != K.SOAK:
+            raise SystemExit("refused: the keyed tests talk to the soak worker only")
         super().__init__(soak, root, router)
-        self.prod = prod.rstrip("/")
         self._key: str | None = None
 
     def set_key(self, key: str) -> None:
@@ -101,8 +100,8 @@ class KeyedRun(K.Run):
     def fetch(self, base: str, target: str, keyed=True, agent=K.UA, accept="identity", stop_after=None, timeout=120):
         """One streamed GET. Returns a dict: status, headers, ttfb, seconds, bytes, sha256, head, tail, stopped,
         body_error. The body is never held: it is counted and hashed. status 0 = no answer (the error's TYPE)."""
-        if base not in (self.soak, self.prod):
-            raise RuntimeError("refused: this request goes to an address that is neither the soak worker nor production")
+        if base != self.soak:
+            raise RuntimeError("refused: this request goes to an address that is not the soak worker")
         if keyed and self._key is None:
             raise RuntimeError("refused: a keyed request before the key was given")
         for value, what in ((self._key, "the key"), (self._secret, "the origin secret")):
@@ -252,7 +251,7 @@ def run_keyed(run: KeyedRun, ids: dict, abort_after: int) -> None:
         return
     one = "exactly one new `.csv` line in the instance log"
 
-    # ---- the string path, bare: bytes against production when both name the same stored object
+    # ---- the string path, bare
     t = csv_target(ids["small"], raw="1")
     a, lines = through_soak(run, log_path, t)
     ok_a = (a["status"] == 200 and length_ok(a) and bool(a["headers"].get("etag")) and a["head"].startswith(CSV_HEADER)
@@ -260,15 +259,6 @@ def run_keyed(run: KeyedRun, ids: dict, abort_after: int) -> None:
     run.row("small CSV, bare (string path)", f"GET <soak>{t} +key", shown(a) + f" log lines={lines}", "PASS" if ok_a else "FAIL",
             f"expected 200, content-length equal to the bytes read, an ETag, the contract header first, NO citation-omitted mark "
             f"(that mark means the object is not a small one), first byte under 30 s, {one}")
-    p = run.fetch(run.prod, csv_target(ids["small"], raw="1"))
-    same_object = ok_a and p["status"] == 200 and bool(p["headers"].get("etag")) and p["headers"].get("etag") == a["headers"].get("etag")
-    if same_object:
-        eq = p["sha256"] == a["sha256"] and p["bytes"] == a["bytes"] and not p["body_error"]
-        run.row("small CSV, bare: the same bytes as production", "GET <production> the same series +key", shown(p),
-                "PASS" if eq else "FAIL", "the two ETags are equal, so the bodies must be equal byte for byte")
-    else:
-        run.row("small CSV, bare: the same bytes as production", "GET <production> the same series +key", shown(p), "SEEN",
-                "SKIPPED, not passed: the two answers do not name the same stored object (ETags differ or one is absent)")
 
     # ---- the string path with the citation header
     t = csv_target(ids["small"])
@@ -284,14 +274,6 @@ def run_keyed(run: KeyedRun, ids: dict, abort_after: int) -> None:
             and 0 < f["bytes"] <= a["bytes"] and not f["body_error"] and lines == 1)
     run.row("small CSV with a date window", f"GET <soak>{t} +key", shown(f) + f" log lines={lines}", "PASS" if ok_f else "FAIL",
             f"expected 200, content-length equal to the bytes read, NO ETag (it describes the whole object), not more bytes than the whole series, {one}")
-    if same_object:
-        pf = run.fetch(run.prod, csv_target(ids["small"], raw="1", **{"from": ids["from"], "to": ids["to"]}))
-        eq = ok_f and pf["status"] == 200 and pf["sha256"] == f["sha256"] and pf["bytes"] == f["bytes"]
-        run.row("date window: the same bytes as production", "GET <production> the same window +key", shown(pf),
-                "PASS" if eq else "FAIL", "both sides read the same stored object (equal ETags above), so the window must be equal")
-    else:
-        run.row("date window: the same bytes as production", "-", "not asked", "SEEN",
-                "SKIPPED, not passed: the whole-series answers did not name the same stored object")
 
     # ---- a client that is a script
     t = csv_target(ids["small"], raw="1")
@@ -357,19 +339,16 @@ def run_keyed(run: KeyedRun, ids: dict, abort_after: int) -> None:
     K.control(run, "after:")
     ended = dt.datetime.now(dt.timezone.utc)
     run.row("for the read-back of the download log (the author's step, 60 s or more after this run)",
-            "econ_download_log rows of the soak user",
+            "the lines `soak: no econ_download_log row; bytes=N` in the log of the soak worker",
             f"the run: {started.strftime('%Y-%m-%dT%H:%M:%SZ')} to {ended.strftime('%Y-%m-%dT%H:%M:%SZ')}; the length-less pair began "
             f"{pair_started.strftime('%Y-%m-%dT%H:%M:%SZ')}: completed bytes={w['bytes']}, closed after bytes>={abort_after} and <{w['bytes']}",
             "SEEN",
-            "the read-back goes by ROW-ID ORDER, not by time (the two clocks can differ, and the windowed download before the "
-            "pair is length-less too, so its row is written late and its byte count can look like a closed one): above the row "
-            "id noted before the run, find the row of the soak user with exactly the completed byte count; the closed download "
-            "is the NEXT row of that user above it, with at least the closed count and less than the completed count; no other "
-            "row of that user stands above that one. It selects id, bytes and the time only.")
+            "in the soak worker's log: one line with exactly the completed byte count, and after it one line with at least the "
+            "closed count and less than the completed count. In production's econ_download_log: no row of the soak user.")
 
 
-def main(argv=None, key: str | None = None, soak: str = K.SOAK, prod: str = PROD, router=None) -> int:
-    """`key`, `soak`, `prod` and `router` are for the tests. From the command line the addresses are fixed and the
+def main(argv=None, key: str | None = None, soak: str = K.SOAK, router=None) -> int:
+    """`key`, `soak` and `router` are for the tests. From the command line the address is fixed and the
     key is asked for without echo. (A test that left `router` out reached the standing origin's real router -
     ledger R1544.)"""
     ap = argparse.ArgumentParser(description="The keyed soak tests of the self-hosted origin.")
@@ -380,7 +359,7 @@ def main(argv=None, key: str | None = None, soak: str = K.SOAK, prod: str = PROD
     if a.abort_after_bytes < 1:
         raise SystemExit("--abort-after-bytes must be 1 or more")
     ids = read_ids(a.ids_file)
-    run = KeyedRun(soak, prod, a.root, router=router or K.ROUTER)
+    run = KeyedRun(soak, a.root, router=router or K.ROUTER)
     run.set_key(key if key is not None else ask_key())
     run_keyed(run, ids, a.abort_after_bytes)
     return K.finish(run, "keyed")

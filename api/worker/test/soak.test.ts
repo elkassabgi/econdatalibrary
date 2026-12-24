@@ -2,7 +2,8 @@
 //
 // A soak worker is a public test address bound to the production users database. With SOAK = "1" it
 // answers neither page-view route (they would create and fill econ_pageview there) and its scheduled
-// handler does nothing (it would write econ_ops_status). Everything else is as on any forwarding edge.
+// handler does nothing (it would write econ_ops_status). Its keyed downloads leave no econ_download_log row
+// there (they would count in the public ranking of sources). Everything else is as on any forwarding edge.
 // Every "does nothing" below has a control beside it: the same call WITHOUT the switch runs its
 // statements on the same recording database, so a rig that could not see the work would fail.
 import assert from "node:assert/strict";
@@ -11,14 +12,16 @@ import { mock, test } from "node:test";
 
 import worker from "../src/index.ts";
 import { edgeStatus, isSoak } from "../src/edge.ts";
+import { logDownload } from "../src/auth.ts";
 
-function rig(vars: Record<string, string>) {
+function rig(vars: Record<string, string>, user: Record<string, unknown> | null = null) {
   const sql: string[] = [];
+  const args: unknown[][] = [];
   const stmt = (s: string) => ({
-    bind: (..._a: unknown[]) => stmt(s),
+    bind: (...a: unknown[]) => { args.push(a); return stmt(s); },
     run: async () => { sql.push(s); return { success: true, meta: {} }; },
     all: async () => { sql.push(s); return { results: [], meta: {} }; },
-    first: async () => { sql.push(s); return null; },
+    first: async () => { sql.push(s); return s.includes("api_key") ? user : null; },
     raw: async () => { sql.push(s); return []; },
   });
   const users = {
@@ -28,7 +31,7 @@ function rig(vars: Record<string, string>) {
   };
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil: (p: Promise<unknown>) => { pending.push(p); }, passThroughOnException: () => {} };
-  return { env: { ...vars, USERS: users } as never, ctx: ctx as never, sql, pending };
+  return { env: { ...vars, USERS: users } as never, ctx: ctx as never, sql, args, pending };
 }
 
 /** Runs `call` with the network, the edge cache and the timers replaced; returns what it saw. */
@@ -126,6 +129,62 @@ test("/v1/edge-status says whether the worker is a soak worker", async () => {
   const res = (await get(r, "/v1/edge-status")).out;
   assert.equal(res.status, 200);
   assert.equal(((await res.json()) as { soak: boolean }).soak, true);
+});
+
+// Both shapes of a keyed download through the whole worker: with content-length (logged at once) and without
+// (counted while it streams). The key, the origin and the users database are stand-ins.
+async function keyedDownload(vars: Record<string, string>, withLength: boolean) {
+  const r = rig({ ...FORWARDING, ...vars }, { id: 7, email: "a@example.org", is_active: 1, expires_at: null, is_vip: 0 });
+  const text = "series_id,obs_date,value\nx:1,2001-01-01,1\n";
+  const lines: string[] = [];
+  const logMock = mock.method(console, "log", (...a: unknown[]) => { lines.push(a.join(" ")); });
+  const saved = (globalThis as any).caches;
+  (globalThis as any).caches = { default: { match: async () => undefined, put: async () => {} } };
+  const fetchMock = mock.method(globalThis, "fetch", async (q: Request | string | URL) => {
+    if (new URL(q instanceof Request ? q.url : String(q)).pathname !== "/v1/series/x%3A1.csv") {
+      return new Response("{}", { status: 404, headers: { "x-econ-origin": "1" } });      // no withheld list
+    }
+    const body = withLength ? text : new Response(text).body;
+    const headers: Record<string, string> = { "x-econ-origin": "1", "content-type": "text/csv" };
+    if (withLength) headers["content-length"] = String(text.length);
+    return new Response(body, { headers });
+  });
+  try {
+    const res = await worker.fetch(new Request("https://edge.example/v1/series/x%3A1.csv", { headers: { "X-API-Key": "hfd_test" } }), r.env, r.ctx);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), text, "the download itself is the same");
+    await Promise.allSettled(r.pending);
+    return { log: r.sql.filter((s) => s.includes("econ_download_log")), sql: r.sql, args: r.args, lines, bytes: text.length };
+  } finally {
+    logMock.mock.restore();
+    fetchMock.mock.restore();
+    if (saved === undefined) delete (globalThis as any).caches; else (globalThis as any).caches = saved;
+  }
+}
+
+for (const withLength of [true, false]) {
+  const shape = withLength ? "with content-length" : "length-less";
+  test(`production still writes the download-log row (${shape})`, async () => {
+    const d = await keyedDownload({}, withLength);
+    assert.equal(d.log.length, 1);
+    assert.match(d.log[0], /^INSERT INTO econ_download_log/);
+    assert.deepEqual(d.args.find((a) => a.length === 5), [7, "x:1", "", "api", d.bytes]);
+    assert.ok(!d.lines.some((l) => l.startsWith("soak:")));
+  });
+  test(`the soak worker writes NO download-log row; its own log has the byte count (${shape})`, async () => {
+    const d = await keyedDownload({ SOAK: "1" }, withLength);
+    assert.deepEqual(d.log, []);
+    assert.ok(d.sql.some((s) => s.includes("rate_limits")), "control: the rig saw the statements of this download");
+    assert.deepEqual(d.lines.filter((l) => l.startsWith("soak:")), [`soak: no econ_download_log row; bytes=${d.bytes}`]);
+  });
+}
+
+test("only exactly SOAK = '1' turns the download-log row off", async () => {
+  for (const soak of [undefined, "", "0", "true", " 1", "1"]) {
+    const r = rig(soak === undefined ? {} : { SOAK: soak });
+    await logDownload(r.env, 7, "x:1", new Request("https://edge.example/v1/series/x%3A1.csv"), 5);
+    assert.equal(r.sql.length, soak === "1" ? 0 : 1, JSON.stringify(soak));
+  }
 });
 
 test("the other routes of a soak worker are not closed: public-stats answers, a data route is forwarded", async () => {

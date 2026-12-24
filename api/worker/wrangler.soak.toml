@@ -10,8 +10,9 @@
 #               empty list removes it.
 #   FORWARD     "on": every data route is answered by the workstation's origin.
 #   SOAK        "1": no page-view routes and no scheduled handler (src/edge.ts isSoak), so this public test
-#               address cannot create or fill econ_pageview or econ_ops_status in the users database. It
-#               still writes rate_limits and econ_download_log for a download with a valid key.
+#               address cannot create or fill econ_pageview or econ_ops_status in the users database. No
+#               econ_download_log row either (src/auth.ts logDownload): the public ranking counts them.
+#               It still writes rate_limits for a download with a valid key.
 #   bindings    USERS only. With FORWARD on no route reads the catalogue databases or the bucket (read and
 #               measured in review AR-272); without the bindings a route that did would answer 500, not data.
 # ORIGIN_URL, ORIGIN_SECRET, ORIGIN_ACCESS_ID and ORIGIN_ACCESS_SECRET are secrets of THIS worker and are
@@ -41,5 +42,6 @@ SOAK = "1"
 
 [observability]
 enabled = true
-# Log one request in ten (head sampling) to reduce log volume. 1 = every request.
-head_sampling_rate = 0.1
+# Every request is logged HERE (production logs one in ten): the trial reads the CPU time of single requests.
+# This worker gets the trial's own requests, and it is deleted when the trial ends.
+head_sampling_rate = 1
