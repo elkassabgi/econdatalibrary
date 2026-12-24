@@ -186,18 +186,19 @@ def test_the_source_databases_are_not_changed(rig):
     assert [digest(k) for k in ("catalogue", "state")] == before
 
 
-def test_a_writer_can_replace_a_small_file_while_its_copy_is_made(tmp_path):
+def test_a_writer_can_replace_a_file_that_is_read_whole(tmp_path, monkeypatch):
     """On Windows os.replace fails while anyone has the target open, so the source must be closed before the copy is
     written. (On another system this passes always.)"""
     p, new, out = tmp_path / "lane.json", tmp_path / "new.json", tmp_path / "copy"
     p.write_text("old")
     new.write_text("new")
+    monkeypatch.setattr(br, "CHUNK", 1)                  # larger than one step: the size does not matter
     ticks = []
 
     def tick():
         ticks.append(1)
         os.replace(new, p)
-    assert br.copy_hashed(str(p), str(out), tick) == (3, hashlib.sha256(b"old").hexdigest())
+    assert br.copy_hashed(str(p), str(out), tick, whole=True) == (3, hashlib.sha256(b"old").hexdigest())
     assert ticks == [1] and out.read_bytes() == b"old" and p.read_text() == "new"
 
 
@@ -206,8 +207,21 @@ def test_a_file_of_any_size_is_copied_whole(tmp_path, monkeypatch):
     for n in (0, 3, 4, 5, 8, 9):
         data = bytes(range(n))
         (tmp_path / f"in{n}").write_bytes(data)
-        got = br.copy_hashed(str(tmp_path / f"in{n}"), str(tmp_path / f"out{n}"), lambda: None)
-        assert got == (n, hashlib.sha256(data).hexdigest()) and (tmp_path / f"out{n}").read_bytes() == data
+        for whole in (False, True):
+            out = tmp_path / f"out{n}{whole}"
+            got = br.copy_hashed(str(tmp_path / f"in{n}"), str(out), lambda: None, whole)
+            assert got == (n, hashlib.sha256(data).hexdigest()) and out.read_bytes() == data
+
+
+def test_a_backup_reads_each_file_of_the_lane_whole(rig, monkeypatch):
+    real, asked = br.copy_hashed, {}
+
+    def spy(src, dst, tick, whole=False):
+        asked[os.path.basename(src)] = whole
+        return real(src, dst, tick, whole)
+    monkeypatch.setattr(br, "copy_hashed", spy)
+    make(rig, parquets=True)
+    assert asked == {**{n: True for n in br.SIDECARS}, "10100001.parquet": False}
 
 
 def test_the_large_parquets_of_the_live_store_need_a_stopped_lane(live):

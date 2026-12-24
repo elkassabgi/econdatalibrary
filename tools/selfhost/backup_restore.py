@@ -92,7 +92,7 @@ SET_NAME = re.compile(r"^set-(\d{8}T\d{6}Z)-(nightly|pinned|copy)$")
 PARTIAL, EXPIRED = ".partial", ".expired"
 LOG, RESTORED, RESTORING = "backup_log.jsonl", "RESTORED.json", "RESTORE_RUNNING"
 CLEAN = "none since the backup"
-CHUNK = 8 << 20                              # a file below this size is read in one step
+CHUNK = 8 << 20
 TICK_OPS = 100_000                           # SQLite steps between two looks during a count or a quick_check
 MANIFEST = "manifest.json"
 CATALOGUE, STATE, INDEX = "catalogue.sqlite", "state.sqlite", "blob_index.sqlite"
@@ -175,23 +175,24 @@ def backup_root() -> str:
 
 
 # ---- files ------------------------------------------------------------------------------------------------
-def _chunks(path: str):
-    """The bytes of a file. A small one - each file that a running writer replaces is small - is read whole and is
-    CLOSED before anything is done with it: on Windows nobody can replace a file while someone has it open, whatever
-    the share mode, and the statcan lane tries for about 6 s only (updater/blob.py write_bytes_atomic)."""
+def _chunks(path: str, whole: bool):
+    """The bytes of a file. `whole`: read in one step, and the file is CLOSED before anything is done with them."""
     with open(path, "rb") as fh:
-        buf = fh.read(CHUNK)
-        while len(buf) == CHUNK:
-            yield buf
-            buf = fh.read(CHUNK)
+        if not whole:
+            while buf := fh.read(CHUNK):
+                yield buf
+            return
+        buf = fh.read()
     yield buf
 
 
-def copy_hashed(src: str, dst: str, tick) -> tuple[int, str]:
-    """Copy one plain file; (bytes, sha256 of what was read). dst must not exist."""
+def copy_hashed(src: str, dst: str, tick, whole: bool = False) -> tuple[int, str]:
+    """Copy one plain file; (bytes, sha256 of what was read). dst must not exist. Give `whole` for a file that a
+    running writer replaces: on Windows nobody can replace a file while someone has it open, whatever the share mode,
+    and the statcan lane tries for about 6 s only (updater/blob.py write_bytes_atomic)."""
     h, n = hashlib.sha256(), 0
     with open(dst, "xb") as fo:
-        for buf in _chunks(src):
+        for buf in _chunks(src, whole):
             h.update(buf)
             fo.write(buf)
             n += len(buf)
@@ -447,7 +448,8 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
                 made = True
                 os.makedirs(os.path.join(partial, "files"))
                 for name, path in plain:
-                    n, sha = copy_hashed(path, os.path.join(partial, "files", name), tick)
+                    n, sha = copy_hashed(path, os.path.join(partial, "files", name), tick,
+                                         whole=not name.endswith(".parquet"))
                     files.append({"name": f"files/{name}", "bytes": n, "sha256": sha})
                 for role, name, path in dbs:
                     t0 = time.monotonic()
@@ -1025,7 +1027,8 @@ def main(argv: list[str] | None = None) -> int:
     b = sub.add_parser("backup")
     b.add_argument("--kind", choices=("nightly", "pinned"), default="nightly", help="with --live: pinned (S7c) never expires")
     b.add_argument("--live", action="store_true", help="back up this machine's live service, under the writer lock")
-    b.add_argument("--writers-stopped", action="store_true", help="before the cutover only: the old writers are stopped")
+    b.add_argument("--writers-stopped", action="store_true", help="you stopped the old writers (before the cutover) "
+                   "or the statcan lane (after it, for --statcan-parquets)")
     for n in ("catalogue", "state", "index", "statcan", "removal-log"):
         b.add_argument(f"--{n}", help="a COPY (not with --live)")
     b.add_argument("--extra", action="append", default=[], metavar="NAME=PATH", help="one more SQLite database")
