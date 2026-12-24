@@ -275,6 +275,8 @@ def _ask_wide(table_id: str, variables: list, parts: list, suppressed):
     for i, part in enumerate(parts):
         got, why = ing._post_rows(table_id, part, variables, suppressed)
         if why not in ("ok", "all_null"):
+            if ing._LAST_POST["status"] in (400, 403, 404) and (no := _WIDTH.refused(table_id, i + 1)):
+                raise no
             return [], why
         if i and _WIDTH.alone(table_id, got):
             break

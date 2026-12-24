@@ -573,8 +573,8 @@ def _query_table(sess, path, since_date):
     resp = _post_data(sess, path, body)
     time.sleep(RATE)
     if resp is None or resp is _NO_DATA:
-        if why := _WIDTH.refused(table):
-            raise Narrow(why)
+        if no := _WIDTH.refused(table):
+            raise no
         return [], "refused"
 
     def _part(q):

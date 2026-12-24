@@ -1120,8 +1120,8 @@ def _fetch_with_meta(sess, url, meta, path, prefix, since_date):
     resp = _post_data(sess, url, body)
     _pause(sess)
     if resp is None:
-        if why := _WIDTH.refused(prefix):
-            raise Narrow(why)
+        if no := _WIDTH.refused(prefix):
+            raise no
         # PxWeb rejected the query (400/403). On an incremental tail this is benign
         # (treat as quiet); on a full fetch of a table with no history it's empty.
         return [], ("quiet" if since_date is not None else "empty")

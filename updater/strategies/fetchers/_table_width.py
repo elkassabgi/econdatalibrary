@@ -25,6 +25,10 @@ Width() answers three questions for one source:
           what is stored, and the oldest periods can hold fewer series than the table. A part that does not come, or a
           refusal, stores nothing (Narrow). Over NEW_CELLS or NEW_PARTS, or with one period over the limit, it is not
           asked at all (TooLarge): a load in parts takes it.
+          A new table whose request the publisher REFUSES (400, 403, 404) is a failure on REFUSED_DAYS different days
+          (Refused, counted in REFUSED_FILE beside the store). After that it is asked once a week, and the note of each
+          pass has its name, but the source is judged without it. A timeout, 429 or 5xx is not counted and changes no
+          count. The count ends when the table is stored.
           A table held in ONE series stays in one series here; the note of the pass counts it (book), the log names it.
   older() a code that no stored series of the table has (a new list value, or a recoded one) came with the new periods:
           the periods before them are asked for it too, or the hole would stay without a word. All or nothing: when they
@@ -40,10 +44,13 @@ stop of the whole pass comes between two parts, the parts that came are asked ag
 from __future__ import annotations
 
 import datetime as dt
+import json
+import os
 import re
 from collections import Counter
 from math import prod
 
+from ... import blob, config
 from ...errors import TransientError
 
 FULL_MIN = 10
@@ -55,6 +62,8 @@ MOST_CELLS = 1_000_000       # of ours, for the memory and the time of one answe
 
 NEW_CELLS = 2_000_000        # a table that we never held and that is larger is not taken by a pass (memory: an estimate)
 NEW_PARTS = 40               # and not one that needs more requests
+REFUSED_DAYS = 7
+REFUSED_FILE = "_refused_new_tables.json"     # {table: {"days": different days with a refusal, "last": the newest}}
 # Decided BY THE OWNER as too large to hold: the log names them, the mail does not. {(source, table): reason}
 # Empty: the rule is to load every table in full.
 NOT_HELD: dict = {}
@@ -66,6 +75,22 @@ class Narrow(TransientError):
 
     def book(self, tally) -> None:
         tally.transient_unit(str(self))
+
+
+class Refused(Narrow):
+    """The publisher refused a request of a new table. `n`: on how many days, this one included."""
+
+    def __init__(self, table: str, why: str, n: int):
+        super().__init__(f"{table}: {why} (refused on {n} day{'s' * (n != 1)})")
+        self.table, self.n = table, n
+
+    def book(self, tally) -> None:
+        if self.n < REFUSED_DAYS:
+            tally.transient_unit(str(self))
+            return
+        tally.refused_long.append(self.table)
+        tally.empty_unit(str(self))
+        print(f"[new table refused for a long time] {self}", flush=True)
 
 
 class TooLarge(Narrow):
@@ -96,6 +121,7 @@ class Width:
         self.series: dict[str, int] = {}      # table -> series stored, the ended ones too
         self.one: dict[str, int] = {}         # table held in one series -> the series that the publisher lists
         self.new: dict[str, int] = {}         # table of which nothing is stored, asked whole -> its requests
+        self._refused: dict | None = None     # REFUSED_FILE, read when a new table is asked
 
     def limit(self, ours: int) -> int:
         """The publisher's limit less a tenth, never under the fetcher's own."""
@@ -107,6 +133,7 @@ class Width:
         for key, d in last.items():
             ends.setdefault(table_of(key), Counter())[d] += 1
         self.series.update({t: sum(n.values()) for t, n in ends.items()})
+        self._refused = None                  # the file is read again in each pass
         full: dict[str, dt.date] = {}
         for table, n in ends.items():
             self.newest.pop(table, None)
@@ -196,15 +223,42 @@ class Width:
             raise TooLarge(self.source, table, f"a new table of {whole:,} series and {len(times):,} periods, over the limit "
                                                f"of {why} - nothing stored, a load in parts is needed")
         self.new[table] = len(parts)
+        was = self._refusals().get(table)
+        if was and was["days"] >= REFUSED_DAYS and (self._today() - dt.date.fromisoformat(was["last"])).days < 7:
+            raise Refused(table, f"a new table, not asked again before 7 days after {was['last']} - nothing stored", was["days"])
         return [[{"code": q["code"], "selection": {"filter": "item", "values":
                   part if q["code"] == time_code else listed[q["code"]]}} for q in query] for part in parts]
 
-    def refused(self, table: str, part: int = 1) -> str:
-        """The sentence for a new table whose request the publisher refused, or "" for any other table."""
+    @staticmethod
+    def _today() -> dt.date:
+        return dt.datetime.now(dt.timezone.utc).date()
+
+    def _refusals(self) -> dict:
+        if self._refused is None:
+            try:
+                raw = blob.read_bytes(os.path.join(config.source_dir(self.source), REFUSED_FILE))
+                got = json.loads(raw.decode("utf-8")) if raw else {}
+                self._refused = {t: v for t, v in got.items() if t not in self.all}         # stored now: the count ends
+            except Exception as e:                                       # noqa: BLE001 - no count: it stays a failure
+                print(f"[{self.source}] {REFUSED_FILE} could not be read ({type(e).__name__})", flush=True)
+                self._refused = {}
+        return self._refused
+
+    def refused(self, table: str, part: int = 1) -> "Refused | None":
+        """What to book or raise when the publisher REFUSED a request (400, 403, 404) of a new table. None: not new."""
         if table not in self.new:
-            return ""
-        return (f"{table}: a new table, request {part} of {self.new[table]} for all its values did not come - "
-                f"nothing stored")
+            return None
+        day, all_ = self._today().isoformat(), self._refusals()
+        was = all_.get(table, {"days": 0, "last": ""})
+        if was["last"] != day:
+            all_[table] = was = {"days": was["days"] + 1, "last": day}
+            try:
+                blob.write_bytes_atomic(os.path.join(config.source_dir(self.source), REFUSED_FILE),
+                                        json.dumps(all_, indent=1, sort_keys=True).encode("utf-8"))
+            except Exception as e:                                       # noqa: BLE001 - no count: it stays a failure
+                print(f"[{self.source}] {REFUSED_FILE} could not be written ({type(e).__name__})", flush=True)
+        return Refused(table, f"a new table, request {part} of {self.new[table]} for all its values was refused - "
+                              f"nothing stored", was["days"])
 
     def remember(self, table: str, query: list, variables: list, time_code, parse, ours: int) -> None:
         """For older(). plan() calls it; a fetcher calls it for a request that does not go through plan()."""
@@ -296,16 +350,20 @@ class Width:
         not come ends the table for this pass: the parts before it are older, so no gap stands behind them."""
         rows: list = []
         for i, q in enumerate(queries):
+            came = True
             try:
                 got = ask(q)
             except TransientError as e:
                 if type(e) is not TransientError:
                     raise                    # a stop of the whole pass (a long Retry-After, the budget): the fetcher's own
-                got = None
+                got, came = None, False
                 print(f"[{self.source}] {table}: part {i + 2} did not come - {str(e)[:120]}", flush=True)
             if got is None:
+                if table in self.new and came:
+                    raise self.refused(table, i + 2)
                 if table in self.new:
-                    raise Narrow(self.refused(table, i + 2))
+                    raise Narrow(f"{table}: a new table, request {i + 2} of {self.new[table]} for all its values did not "
+                                 f"come - nothing stored")
                 self.left[table] = f"{len(queries) - i} of {len(queries) + 1} parts"
                 break
             if self.alone(table, got):

@@ -367,6 +367,8 @@ class Tally:
         self.one_series: list = []
         # A NEW TABLE OR THE PAST OF A NEW CODE, TOO LARGE for a pass (_table_width.TooLarge). Not a failure; a load is needed.
         self.too_large: list = []
+        # NEW AT THE PUBLISHER AND REFUSED BY IT on 7 days or more (_table_width.Refused). Not a failure any more.
+        self.refused_long: list = []
         # "rest note: N units not asked until DATE" (rest_text), set by the cycle. finalize adds it to a partial.
         self.rest = ""
         # One short text about stored rows that this pass could not renew (_faostat). finalize adds it to a good pass.
@@ -560,9 +562,11 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
         unlisted = f"; {LIST_NOTE} {len(tally.unlisted_ids)} held, not in the publisher's list"
         print(f"[{source}] held, and not in the publisher's list any more ({len(tally.unlisted_ids)}), not asked: "
               + ", ".join(map(str, tally.unlisted_ids)), flush=True)
-    if tally.one_series or tally.too_large:
+    if tally.one_series or tally.too_large or tally.refused_long:
         unlisted += (f"; {LIST_NOTE} {NOT_WHOLE_NOTE}: {len(tally.one_series)} held in one series, "
                      f"{len(tally.too_large)} too large for a pass{_named(tally.too_large, 12, 400)}")
+        if tally.refused_long:
+            unlisted += f", {len(tally.refused_long)} refused by the publisher for days{_named(tally.refused_long, 12, 300)}"
     if tally.one_series:
         print(f"[{source}] held in one series, a load of the whole table is needed ({len(tally.one_series)}): "
               + ", ".join(tally.one_series), flush=True)

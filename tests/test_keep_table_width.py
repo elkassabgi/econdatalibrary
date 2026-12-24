@@ -606,3 +606,71 @@ def test_a_long_list_of_failures_does_not_cut_the_note_of_the_tables_that_are_no
     text = _clip_err(_common.finalize(t, 1, None, source="x").error)
     seg = next(s for s in text.split("; ") if "tables not held whole" in s)
     assert "0 held in one series, 30 too large for a pass [SUBJECT/LONG/NAME/TABLE000" in seg and seg.endswith("]"), text
+
+
+def _refuses_the_new_table():
+    """Only the request for the whole past is refused: a held table that is asked for its last period gets its answer."""
+    pub = Pub()
+    answer = pub.answer
+
+    def said(sel):
+        if any(str(OLD[0]) in v for _, v in sel):
+            dst.ing._LAST_POST.update(status=403)
+            return None
+        return answer(sel)
+    pub.answer = said
+    return pub
+
+
+def _on(monkeypatch, day):
+    monkeypatch.setattr(W.Width, "_today", staticmethod(lambda: day))
+
+
+def test_a_new_table_that_is_refused_for_days_is_named_and_the_source_is_judged_without_it(env, monkeypatch):
+    _another_table(env)
+    d0 = dt.date(2026, 12, 1)
+    for i in range(W.REFUSED_DAYS - 1):
+        _on(monkeypatch, d0 + dt.timedelta(days=i))
+        for _ in range(2):                                         # two passes of one day are one day
+            res = env.run(_refuses_the_new_table())
+        assert res.status == "partial" and f"refused on {i + 1} day" in res.error, (i, res.status, res.error)
+    _on(monkeypatch, d0 + dt.timedelta(days=6))
+    env.run(_refuses_the_new_table())
+    _on(monkeypatch, d0 + dt.timedelta(days=9))                    # named, and not asked before a week is over
+    pub = Pub()
+    res = env.run(pub)
+    assert res.status != "partial" and "1 refused by the publisher for days [" in res.error, (res.status, res.error)
+    assert env.name.split("/")[-1] in res.error and _of_table(env) == {}
+    _on(monkeypatch, d0 + dt.timedelta(days=13))                   # asked again after a week, and it comes: the count ends
+    res = env.run(Pub())
+    assert _of_table(env) == {y: 36 for y in OLD + NEW} and "refused by the publisher" not in (res.error or ""), (res.status, res.error)
+
+
+def test_a_timeout_is_no_refusal(env, monkeypatch):
+    if env.source == "dst":
+        pytest.skip("its loader answers None for both and keeps the HTTP status: the next test")
+    _another_table(env)
+    pub = Pub()
+
+    def down(sel):
+        raise W.TransientError("HTTP 503")
+    pub.answer = down
+    res = env.run(pub)
+    assert res.status == "partial" and "refused on" not in res.error, (res.status, res.error)
+    assert not (env.tmp / W.REFUSED_FILE).exists()
+
+
+@pytest.mark.parametrize("status,counts", [(403, True), (400, True), (503, False), (None, False)])
+def test_dst_counts_only_a_real_refusal(tmp_path, monkeypatch, status, counts):
+    monkeypatch.setattr(dst.config, "source_dir", lambda s: str(tmp_path))
+    w = W.Width("dst")
+    monkeypatch.setattr(dst, "_WIDTH", w)
+    w.new["T"] = 3
+    monkeypatch.setattr(dst.ing, "_post_rows", lambda *a: ([], "failed"))
+    monkeypatch.setitem(dst.ing._LAST_POST, "status", status)
+    if counts:
+        with pytest.raises(W.Refused, match="request 1 of 3"):
+            dst._ask_wide("T", [], [[]], None)
+    else:
+        assert dst._ask_wide("T", [], [[]], None) == ([], "failed")
+    assert (tmp_path / W.REFUSED_FILE).exists() is counts

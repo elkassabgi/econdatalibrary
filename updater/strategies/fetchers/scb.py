@@ -754,8 +754,8 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if http400 or not resp:
-                if why := _WIDTH.refused(tpath):
-                    tally.transient_unit(why)
+                if no := _WIDTH.refused(tpath):
+                    no.book(tally)
                     continue
                 # 400/404 on the POST (oversized or invalid query) for periods that the
                 # table's own metadata lists; existing data untouched.

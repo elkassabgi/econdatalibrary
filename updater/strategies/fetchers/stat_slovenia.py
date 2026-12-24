@@ -836,8 +836,8 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if resp is None:
-                if why := _WIDTH.refused(tid_clean):
-                    tally.transient_unit(why)
+                if no := _WIDTH.refused(tid_clean):
+                    no.book(tally)
                     continue
                 # 400/403 for periods that the table's own metadata lists. For a table that we
                 # hold these are new periods that we did not get, so it is not "current".

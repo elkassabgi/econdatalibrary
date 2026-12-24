@@ -602,8 +602,8 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
             continue
         if resp is _TOO_LARGE or resp is None:
-            if why := _WIDTH.refused(dbid):
-                tally.transient_unit(why)
+            if no := _WIDTH.refused(dbid):
+                no.book(tally)
                 time.sleep(RATE)
                 continue
             # 403 (query too big — should be rare since aggregate branch caps cells) or

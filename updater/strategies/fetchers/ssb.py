@@ -1008,8 +1008,8 @@ def update(unit, since) -> Result:
                 continue
             throttle_streak = 0
             if not resp:
-                if why := _WIDTH.refused(tid):
-                    tally.transient_unit(why)
+                if no := _WIDTH.refused(tid):
+                    no.book(tally)
                     time.sleep(RATE)
                     continue
                 # 400/404 for periods that SSB's own metadata lists. A 403 stays as _post_data

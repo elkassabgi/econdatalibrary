@@ -1358,8 +1358,8 @@ def update(unit, since) -> Result:
                     rev_dirty = True
                 time.sleep(RATE)
                 continue
-            if outcome == "rejected" and (why := _WIDTH.refused(prefix, len(resps) + 1)):
-                tally.transient_unit(why)
+            if outcome == "rejected" and (no := _WIDTH.refused(prefix, len(resps) + 1)):
+                no.book(tally)
                 time.sleep(RATE)
                 continue
             if outcome == "rejected":
