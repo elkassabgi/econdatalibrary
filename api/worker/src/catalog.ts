@@ -11,8 +11,8 @@
 import type { Env, CatalogResultRow, CountRow } from "./types.ts";
 import {
   searchFtsSql, searchIdPrefixSql, searchIdPrefixCountSql, searchBareCodeSql,
-  searchFtsCountCappedSql, searchFtsSourceSql, searchFtsSourceRangeSql, searchSmallSourceSql, searchPartsSourceSql,
-  searchRowsByIdsSql,
+  searchFtsSourceSql, searchFtsSourceRangeSql, searchSmallSourceSql, searchPartsSourceSql,
+  searchRowsByIdsSql, searchEndDatesSql,
   FTS_LAYOUT, LAYOUT_PROBES, FIRST_ID, browseAllIdsSql,
   browseSourceSql, browseSourceVisibleCountSql, hasCarveouts, withheldPresentCountSql,
   BROWSE_SOURCE_COUNT, BROWSE_SOURCE_COUNT_CACHED, browseAllSql, BROWSE_ALL_COUNT_CACHED,
@@ -26,6 +26,8 @@ import {
   Budget, PARTS_MATCH_CAP, PARTS_SLICE, PARTS_SOURCE_MAX, ROWS_PER_MATCH, SCOPED_INDEX_CAP, SMALL_SOURCE_MAX, SOURCE_WALK_CAP,
   matchSmall, partPatterns, refuseQuery, usesFtsSyntax, type SmallRow,
 } from "./scopedSearch.ts";
+import { ftsExpr, otherNamesExpr, parsePlain, rank, relaxPlurals, type MatchRow } from "./searchQuery.ts";
+import { hintIds } from "./searchHints.ts";
 import { NON_REDISTRIBUTABLE, isSeriesCarvedOut, promotesToSourceBrowse } from "./denylist.ts";
 
 // Carries no COUNT, and — the part that matters — it KEEPS THE CAVEAT. The old value,
@@ -252,10 +254,32 @@ async function sourceRuns(db: D1Database, src: string, budget: Budget): Promise<
  *       is a part too); above PARTS_SOURCE_MAX rows instead an id prefix, then the last word as a prefix, and `note`
  *       says that parts of words were not looked for. */
 interface Found { results: CatalogResultRow[]; total: number; lowerBound: boolean; note?: string }
+type Walked = Omit<MatchRow, "series_id"> & { series_id: string | null; walked: number };
+const DATED = 500;
+/** Every row of the lists once, in the order given. */
+function union<T extends MatchRow>(...lists: T[][]): T[] {
+  const seen = new Set<string>();
+  return lists.flat().filter((r) => !seen.has(r.series_id) && seen.add(r.series_id));
+}
+const isRow = (r: Walked): r is Walked & MatchRow => r.series_id !== null;
 async function scopedSearch(db: D1Database, src: string, q: string, whSrc: readonly string[], limit: number,
     offset: number): Promise<Found> {
   const lo = src + ":", hi = src + ";";
   const budget = new Budget();
+  const syntax = usesFtsSyntax(q);
+  const plain = syntax ? null : parsePlain(q);
+  /** Best first. A row from the index carries no last date: those of the best DATED are read, and they are ranked again. */
+  const ranked = async (rows: MatchRow[]): Promise<string[]> => {
+    let best = plain ? rank(rows, plain, hintIds(q)) : rows;
+    if (plain && rows.length > 1 && rows[0].end_date === undefined) {
+      const top = best.slice(0, DATED);
+      const res = await db.prepare(searchEndDatesSql(src, whSrc)).bind(JSON.stringify(top.map((r) => r.series_id)))
+        .all<{ series_id: string; end_date: string | null }>();
+      const end = new Map((res.results ?? []).map((r) => [r.series_id, r.end_date]));
+      best = [...rank(top.map((r) => ({ ...r, end_date: end.get(r.series_id) ?? null })), plain, hintIds(q)), ...best.slice(DATED)];
+    }
+    return best.map((r) => r.series_id);
+  };
   const page = async (ids: string[], complete: boolean): Promise<Found> => {
     if (!complete && !ids.length) throw tooBroad();
     if (!complete && offset >= ids.length) throw pastTheEnd(ids.length);
@@ -266,51 +290,64 @@ async function scopedSearch(db: D1Database, src: string, q: string, whSrc: reado
     return { results: want.map((id) => by.get(id)).filter((r): r is CatalogResultRow => r !== undefined),
              total: ids.length, lowerBound: !complete };
   };
-  const walkSource = async () => {
+  const walkSource = async (found: MatchRow[] = []) => {
     if (!budget.take(SOURCE_WALK_CAP + 1)) throw tooBroad();
     const res = await db.prepare(searchSmallSourceSql(src, whSrc)).bind(lo, hi, SOURCE_WALK_CAP + 1).all<SmallRow>();
     const rows = res.results ?? [];
-    return page(matchSmall(rows.slice(0, SOURCE_WALK_CAP), q), rows.length <= SOURCE_WALK_CAP);
+    return page(await ranked(union(matchSmall(rows.slice(0, SOURCE_WALK_CAP), q), found)), rows.length <= SOURCE_WALK_CAP);
   };
   const index = async (expr: string, run?: Run) => {
-    if (!budget.take(ROWS_PER_MATCH * (SCOPED_INDEX_CAP + 1))) return { ids: [], complete: false };
+    if (!budget.take(ROWS_PER_MATCH * (SCOPED_INDEX_CAP + 1))) return { rows: [], complete: false };
     const st = run
       ? db.prepare(searchFtsSourceRangeSql(src, whSrc)).bind(expr, lo, hi, SCOPED_INDEX_CAP + 1, run[0], run[1])
       : db.prepare(searchFtsSourceSql(src, whSrc)).bind(expr, lo, hi, SCOPED_INDEX_CAP + 1);
-    const rows = (await st.all<{ series_id: string | null; walked: number }>()).results ?? [];
+    const rows = (await st.all<Walked>()).results ?? [];
     const walked = rows.find((r) => r.series_id === null)?.walked ?? SCOPED_INDEX_CAP + 1;
     budget.giveBack(ROWS_PER_MATCH * (SCOPED_INDEX_CAP + 1 - walked));
-    return { ids: rows.flatMap((r) => r.series_id === null ? [] : [r.series_id]), complete: walked <= SCOPED_INDEX_CAP };
+    return { rows: rows.filter(isRow), complete: walked <= SCOPED_INDEX_CAP };
   };
   /** The index over all sources, then - when that was cut short - where this source's rows sit. */
   const whole = async (expr: string) => {
     const f = await index(expr);
     if (f.complete) return f;
-    const ids = new Set(f.ids);
-    for (const run of await sourceRuns(db, src, budget)) for (const id of (await index(expr, run)).ids) ids.add(id);
-    return { ids: [...ids], complete: false };
+    const by = new Map(f.rows.map((r) => [r.series_id, r]));
+    for (const run of await sourceRuns(db, src, budget)) for (const r of (await index(expr, run)).rows) by.set(r.series_id, r);
+    return { rows: [...by.values()], complete: false };
   };
 
   const cached = await db.prepare(BROWSE_SOURCE_COUNT_CACHED).bind(src).first<CountRow>();
   const size = cached && typeof cached.n === "number" && cached.n > 0 ? cached.n : null;   // null: not known
-  const syntax = usesFtsSyntax(q);
   if (size !== null && size <= SMALL_SOURCE_MAX && !syntax) return walkSource();
 
   const walkable = !syntax && (size === null || size <= SOURCE_WALK_CAP);
   const look = walkable ? (expr: string) => index(expr) : whole;
-  let f: { ids: string[]; complete: boolean };
+  let f: { rows: MatchRow[]; complete: boolean };
   try {
     f = await look(q);
   } catch (e) {
     if (!isFtsSyntaxError(e)) throw e; // a busy or lost database is not a malformed expression: no more work for it
     const terms = ftsTermsQuery(q);
-    f = terms ? await look(terms) : { ids: [], complete: true };
+    f = terms ? await look(terms) : { rows: [], complete: true };
   }
-  if (walkable && !(f.complete && f.ids.length)) return walkSource();
-  if (f.ids.length) return page(f.ids, f.complete);
+  if (walkable && !(f.complete && f.rows.length)) return walkSource();
+  /** The country's other names, on top of what the typed words found. */
+  const names = async (typed: string | null) => {
+    const expr = plain && otherNamesExpr(plain, typed);
+    return expr ? look(expr) : { rows: [], complete: true };
+  };
+  if (f.rows.length) {
+    const more = await names(f.complete ? ftsTermsQuery(q) : null);
+    if (walkable && !more.complete) return walkSource(f.rows);
+    return page(await ranked(union(f.rows, more.rows)), f.complete && more.complete);
+  }
 
   const parts = syntax ? null : partPatterns(q);
   if (parts && size !== null && size <= PARTS_SOURCE_MAX) {
+    // The other names first, when the whole source can still be read after them: that read must not be cut for them.
+    const room = ROWS_PER_MATCH * (SCOPED_INDEX_CAP + 1) + size + PARTS_SLICE;
+    const expr = plain ? otherNamesExpr(plain, null) : null;
+    // Without that room they are not looked for, and the answer is not a complete one.
+    const more = expr && budget.fits(room) ? await index(expr) : { rows: [], complete: !expr };
     const ids: string[] = [];
     let from = lo, ended = false;
     while (!ended && ids.length <= PARTS_MATCH_CAP && budget.take(PARTS_SLICE)) {
@@ -320,26 +357,30 @@ async function scopedSearch(db: D1Database, src: string, q: string, whSrc: reado
       ended = !r || r.walked < PARTS_SLICE;
       from = r?.last ?? hi;
     }
-    return page(ids, ended);
+    return page([...new Set([...await ranked(more.rows), ...ids])], ended && more.complete);
   }
 
+  // From here on parts of words are not looked for, so nothing below is a complete answer: "at least", and the note.
+  const note = "Whole words, the beginning of a code and the beginning of the last word were looked for. This source is " +
+    "too large to look for parts of words.";
   const idq = idPrefixQuery(q.toLowerCase().startsWith(lo) ? q : lo + q.trim(), new Set([src]));
   if (idq && budget.take(offset + limit + ID_PREFIX_COUNT_CAP + 1)) {
     const res = await db.prepare(searchIdPrefixSql(src, whSrc)).bind(idq.lo, idq.hi, limit, offset).all<CatalogResultRow>();
     const c = await db.prepare(searchIdPrefixCountSql(src, whSrc)).bind(idq.lo, idq.hi, ID_PREFIX_COUNT_CAP + 1).first<CountRow>();
     const n = c?.n ?? 0;
-    if (n) return { results: res.results ?? [], total: Math.min(n, ID_PREFIX_COUNT_CAP), lowerBound: n > ID_PREFIX_COUNT_CAP };
+    if (n) return { results: res.results ?? [], total: Math.min(n, ID_PREFIX_COUNT_CAP), lowerBound: true, note };
   }
   const prefix = syntax ? null : ftsPrefixQuery(q);
   if (prefix) {
     const p = await whole(prefix);
-    if (p.ids.length) return page(p.ids, p.complete);
-    f = { ids: [], complete: f.complete && p.complete };
+    f = { rows: p.rows, complete: f.complete && p.complete };
+  }
+  const more = await names(null);
+  if (f.rows.length || more.rows.length) {
+    return { ...await page(await ranked(union(f.rows, more.rows)), f.complete && more.complete), lowerBound: true, note };
   }
   if (!f.complete) throw tooBroad();
-  return { results: [], total: 0, lowerBound: false,
-           note: "Whole words, the beginning of a code and the beginning of the last word were looked for. This source " +
-                 "is too large to look for parts of words." };
+  return { results: [], total: 0, lowerBound: false, note };
 }
 
 export async function handleCatalog(url: URL, env: Env, withheld: Withheld): Promise<Response> {
@@ -458,8 +499,10 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
     //      quoted terms (ftsTermsQuery) - still the index;
     //   3. nothing matched: a bare native code (`CUUR0000SA0`, `NY.GDP.MKTP.CD`) is looked up as an exact id in
     //      every served source - PK equality seeks, about one row each (bareCodeIds);
-    //   4. still nothing: the last word as an FTS prefix (`"emplo"*`, at least 3 characters), with a CAPPED
-    //      count - a partial word typed into a search box finds its completions;
+    //   4. still nothing: the last word as an FTS prefix (`"emplo"*`, at least 3 characters), with a CAPPED count - a
+    //      partial word typed into a search box finds its completions - and with it the words in singular and plural
+    //      (`house prices` / "House price index");
+    //   5. on top of 2 and 4: the other names of a named country (searchQuery.ts). It can only add rows;
     //   then total 0. Infix matching inside a source of up to PARTS_SOURCE_MAX rows stays on the scoped path above.
     //   Every statement walks at most FTS_COUNT_CAP + 1 matches in each database.
     //   LOST, by decision: a global infix q (`onfarm` without source=) and a case-mangled bare code that
@@ -473,42 +516,49 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
       } // a gated or closed source's id: nothing, and no statement (the SQL would exclude it anyway)
     } else {
       const budget = new Budget();
-      const runFts = async (expr: string, capped: boolean) => {
-        const ceil = capped ? PREFIX_COUNT_CAP : FTS_COUNT_CAP;
-        if (!budget.take(2 * 2 * ROWS_PER_MATCH * (ceil + 1))) throw tooBroad();   // page and count, in two databases
-        const [p, sh] = await Promise.all([
-          env.CATALOG.prepare(searchFtsSql(whAll)).bind(expr, ceil, window, 0).all<CatalogResultRow>(),
-          env.CATALOG_CLIMATE.prepare(searchFtsSql(whAll)).bind(expr, ceil, window, 0).all<CatalogResultRow>(),
-        ]);
-        const merged = [...(p.results ?? []), ...(sh.results ?? [])];
-        results = merged.slice(offset, offset + limit);
-        // JUDGE FTS ON WHAT THE SQL RETURNED, NOT ON WHAT SURVIVED THE SLICE (R675): `merged` is the FTS
-        // result set; a zero-length PAGE of a successful search is legitimate and still needs its total.
-        // The count also says whether the walk was cut short, so it runs for an empty page too: nothing visible in
-        // the part that was read is not "no match".
-        const [cp, cs] = await Promise.all([
-          env.CATALOG.prepare(searchFtsCountCappedSql(whAll)).bind(expr, ceil + 1).first<CountRow & { walked: number }>(),
-          env.CATALOG_CLIMATE.prepare(searchFtsCountCappedSql(whAll)).bind(expr, ceil + 1).first<CountRow & { walked: number }>(),
-        ]);
-        const cutShort = (cp?.walked ?? 0) > ceil || (cs?.walked ?? 0) > ceil;
-        total = Math.min(cp?.n ?? 0, ceil) + Math.min(cs?.n ?? 0, ceil);
+      const plain = usesFtsSyntax(q) ? null : parsePlain(q);
+      const dbs = [env.CATALOG, env.CATALOG_CLIMATE];
+      // The matches of all steps and both databases, each once: the page and the total come from this one list. JUDGE FTS
+      // ON IT, NOT ON WHAT SURVIVED THE SLICE (R675): an empty page of a successful search is legitimate.
+      const all: MatchRow[] = [], from = new Map<string, number>();
+      let cutShort = false;
+      const runFts = async (expr: string, ceil = FTS_COUNT_CAP) => {
+        if (!budget.take(2 * ROWS_PER_MATCH * (ceil + 1))) { cutShort = true; return; }   // two databases
+        const read = await Promise.all(dbs.map(async (db) =>
+          (await db.prepare(searchFtsSql(whAll)).bind(expr, ceil + 1).all<Walked>()).results ?? []));
+        read.forEach((rows, i) => {
+          if ((rows.find((r) => r.series_id === null)?.walked ?? 0) > ceil) cutShort = true;
+          for (const r of rows.filter(isRow).slice(0, ceil)) if (!from.has(r.series_id)) { from.set(r.series_id, i); all.push(r); }
+        });
+        total = all.length;
+      };
+      const readPage = async () => {
         if (cutShort && total === 0) throw tooBroad();
         if (cutShort && offset >= total) throw pastTheEnd(total);
         lowerBound = cutShort;
+        const want = (plain ? rank(all, plain, hintIds(q)) : all).slice(offset, offset + limit).map((r) => r.series_id);
+        const got = await Promise.all(dbs.map(async (db, i) => {
+          const ids = want.filter((id) => from.get(id) === i);
+          return ids.length ? (await db.prepare(searchBareCodeSql(whAll)).bind(JSON.stringify(ids)).all<CatalogResultRow>()).results ?? [] : [];
+        }));
+        const by = new Map(got.flat().map((r) => [r.series_id, r]));
+        results = want.flatMap((id) => by.get(id) ?? []);
       };
       try {
-        await runFts(q, false);
+        await runFts(q);   // as typed; what this finds is never lost by a later step
       } catch (e) {
         if (!isFtsSyntaxError(e)) throw e; // a busy or lost database is not a malformed expression
         // A malformed MATCH expression. Retry ONCE as plain quoted terms, which FTS5 always parses; if q has
         // no word characters at all there is nothing to search. A second failure is not a syntax problem
         // (the retry's expression cannot be malformed), so it propagates as a 500 - which is not edge-cached
         // - instead of becoming a cached empty 200.
-        results = [];
-        total = 0;
         const terms = ftsTermsQuery(q);
-        if (terms) await runFts(terms, false);
+        if (terms) await runFts(terms);
       }
+      if (total > 0) {
+        const more = plain && otherNamesExpr(plain, cutShort ? null : ftsTermsQuery(q));
+        if (more) await runFts(more);
+      } else if (cutShort) throw tooBroad();
       if (total === 0) {
         const byDb = bareCodeIds(q, supported, withheld);
         if (byDb.primary.length || byDb.shard.length) {
@@ -523,8 +573,11 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
       }
       if (total === 0) {
         const prefix = ftsPrefixQuery(q);
-        if (prefix) await runFts(prefix, true);
+        if (prefix) await runFts(prefix, PREFIX_COUNT_CAP);
+        const more = plain && (relaxPlurals(plain) ?? (plain.countries.length ? plain : null));
+        if (more) await runFts(ftsExpr(more));
       }
+      if (all.length || cutShort) await readPage();
     }
   } else if (src) {
     // PK-range browse: [src+':', src+';') — ';' is ':'+1, closing the prefix
@@ -613,7 +666,7 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
     total = Math.max(0, np - wp) + Math.max(0, ns - ws);
   }
 
-  const mapped = results.map((r) => {
+  const toItem = (r: CatalogResultRow) => {
     // Localize the title from metadata.titles[<lang>] when ?lang= was asked for;
     // English (r.title) otherwise. metadata is selected but NEVER emitted.
     let title: unknown = r.title;
@@ -639,15 +692,29 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
       start_date: r.start_date,
       end_date: r.end_date,
     };
-  });
+  };
+  const mapped = results.map(toItem);
 
   // Redistribution gate: hide sources whose licence forbids re-hosting, and hide
   // individual third-party carve-out series within an otherwise-served source
   // (denylist.ts). Belt-and-suspenders over the SQL exclusion (covers the browse path).
-  const visible = mapped.filter(
-    (m) => !NON_REDISTRIBUTABLE.has(m.source as string) && !isSeriesCarvedOut(m.series_id as string)
-      && !isWithheld(withheld, m.series_id as string),
-  );
+  const mayShow = (m: ReturnType<typeof toItem>) =>
+    !NON_REDISTRIBUTABLE.has(m.source) && !isSeriesCarvedOut(m.series_id) && !isWithheld(withheld, m.series_id);
+  const visible = mapped.filter(mayShow);
+
+  // The usual series for a common question (searchHints.ts): first page of a global search only, at most
+  // MAX_HINTS primary-key reads, through the same gate as every result. `results` and `total` do not change.
+  let suggested: ReturnType<typeof toItem>[] = [];
+  const hinted = q && !src && offset === 0
+    ? hintIds(q).filter((id) => {
+      const s = id.slice(0, id.indexOf(":"));
+      return supportedSources(env).has(s) && !SHARDED_SOURCES.has(s) && !isSourceClosed(withheld, s);
+    }) : [];
+  if (hinted.length) {
+    const r = await env.CATALOG.prepare(searchBareCodeSql(whAll)).bind(JSON.stringify(hinted)).all<CatalogResultRow>();
+    const byId = new Map((r.results ?? []).map((x) => [x.series_id, x]));
+    suggested = hinted.flatMap((id) => byId.get(id) ?? []).map(toItem).filter(mayShow);
+  }
 
   // For lang=en this body is byte-identical to the pre-i18n contract (no `lang`).
   const body: Record<string, unknown> = {
@@ -659,6 +726,7 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
   };
   if (lowerBound) body.total_is_lower_bound = true;
   if (note) body.note = note;
+  if (suggested.length) body.suggested = suggested;
   if (lang !== "en") body.lang = lang;
   return json(body);
 }

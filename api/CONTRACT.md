@@ -170,9 +170,16 @@ unit,geography,license_id,start_date,end_date}]}`. FTS5 first. With `source=`, a
 10,000 catalogue rows is matched on its own rows: whole words first, then parts of words. A larger one is asked through
 the full-text index; when the words are common in the whole catalogue its own rows are read (up to 50,000 rows; exact), or, for
 a larger source, the part of the index where that source sits (total "at least"). When that finds nothing, a source of up to
-400,000 rows is read for parts of words; in a larger one a search that finds nothing answers `total: 0` with a `note`: parts
-of words were not looked for. One search reads at most 500,000 catalogue rows, whatever its form
+400,000 rows is read for parts of words; in a larger one a `note` says that parts of words were not
+looked for, and a total above zero is "at least". One search reads at most 500,000 catalogue rows, whatever its form
 (`SEARCH_ROW_BUDGET`, api/worker/src/scopedSearch.ts).
+A `q` of plain words: every word must be in the title or the geography, case and accents ignored. A country (42 are known, by name, adjective
+or three-letter code) also matches its other names (words side by side) and, in the geography, its ISO codes, so `GDP Germany` finds a series
+whose geography is `DEU`. These rows come on top: every row that holds the words as typed stays in the answer. The best match comes first: the usual series for a known question, then titles that say what was asked and little else, the named country
+as the row's own geography, and current data. When `total_is_lower_bound` is set, the order is that of the rows that were read, not of all matches.
+A `q` with FTS5 syntax (a quoted phrase, `*`, `AND` / `OR` / `NOT`, `NEAR(`, `title:`, `geography:`) keeps FTS5's meaning and the catalogue's order.
+On the first page of a search without `source=`, `suggested` holds up to 5 usual series for a question the API knows (`nonfarm payrolls`); they
+have the form of `results` and are not in `total`. The field is absent when there are none.
 A search can be refused with a 400 that says why, never with an empty 200: `search_too_broad` (the words are too common
 to be looked up completely, and nothing was found in the part that was read), `offset_too_deep` (past the matches
 that one request reads), `prefix_too_short` (`ab*`; at least 3 characters) and `query_too_long` (32 words, 500 characters, 2 prefixes).
@@ -180,7 +187,7 @@ Without `source=` there is NO LIKE fallback (since 2026-11-09; it read the whole
 no-match query). Instead, in order: an id-shaped `q` (`<source>:<id prefix>`) is a primary-key
 range lookup in that source; a malformed FTS expression is retried as plain quoted terms; a bare
 native code (`CUUR0000SA0`) is matched as an exact id in every served source (as typed and
-upper-cased); and a last word of 3+ characters is retried as an FTS prefix (`"emplo"*`). A
+upper-cased); and a last word of 3+ characters is retried as an FTS prefix (`"emplo"*`), together with each word in singular and plural (`house prices`). A
 global infix-only query therefore answers `total: 0`. Where a count is capped (10,000 per database
 for a global search; the prefix retry, the id-prefix lookup, a large source) and the cap is reached, the body adds `"total_is_lower_bound": true` and
 `total` means "at least"; the field is absent otherwise. When the catalogue database is busy the answer is
