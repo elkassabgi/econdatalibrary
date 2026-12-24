@@ -64,8 +64,13 @@ class Fetcher:
 
 made = []
 derive._series_csv_bytes = lambda sid: (made.append(sid), b"series_id,obs_date,value\nx,2026-01-01,1.0\n")[1]
-orchestrate._map_changed = lambda s, ks, merge_measured: (([] if mode == "unmapped" else [f"{s}:{k}" for k in ks]),
-                                                          (list(ks) if mode == "unmapped" else []))
+def mapped(s, ks, merge_measured):
+    if mode == "map crashes":
+        raise RuntimeError("planted")
+    return (([] if mode == "unmapped" else [f"{s}:{k}" for k in ks]), (list(ks) if mode == "unmapped" else []))
+
+
+orchestrate._map_changed = mapped
 orchestrate._catalog_series_count = lambda s: 0 if mode == "no series" else 1
 orchestrate.get_strategy = lambda name: Fetcher()
 store = StateStore(config.STATE_DB)
@@ -484,3 +489,11 @@ def test_the_morning_mail_shows_both(notes, tmp_path, monkeypatch, capsys):
     assert "ATTENTION" in red["subject"]
     for body in (red["body"], red["html"]):
         assert "ITS CSVs ARE NOT BOOKED" in body and "abs/_all: since" in body
+
+
+def test_a_lost_csv_step_leaves_the_note(run, tmp_path):
+    """The mapping crashes: nothing is queued, so only the note knows what is owed."""
+    run(2)
+    got = run(9, mode="map crashes")
+    assert got["made"] == [] and got["queue"] == [] and len(got["notes"]) == 1
+    assert set(run(9)["made"]) == {"cnb:B"}
