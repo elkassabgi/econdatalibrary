@@ -1,0 +1,295 @@
+"""A pass that dies after it stored new values: its CSVs are made by the next pass (updater/unrecorded.py).
+
+The kill tests end a real process (SIGKILL, on Windows TerminateProcess) inside a real run_once pass over a store in
+tmp_path. Replaced are the fetcher, the catalogue lookup and the CSV upload."""
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from updater import blob, config, merge, unrecorded  # noqa: E402
+from updater.errors import TransientError  # noqa: E402
+
+# One pass in a process of its own: argv = root, repository, where to die, the value, what the fetcher does.
+PASS = r'''
+import datetime as dt, json, os, signal, sys
+root, repo, die, value, mode = sys.argv[1:6]
+os.environ.update(AQUEDUCT_BACKEND="local", AQUEDUCT_DATA_ROOT=os.path.join(root, "data", "clean_full"),
+                  AQUEDUCT_STATE_DIR=os.path.join(root, "data", "_aqueduct"))
+sys.path[:0] = [repo, os.path.join(repo, "clients", "python")]
+import pyarrow as pa
+from updater import blob, config, derive, merge, orchestrate, unrecorded
+from updater.state import StateStore
+from updater.strategies.base import Result
+
+SRC = "cnb"
+path = os.path.join(config.DATA_ROOT, SRC, "T.parquet")
+
+
+def dies(*_a, **_k):
+    sys.stdout.flush()
+    os.kill(os.getpid(), signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+
+
+class Fetcher:
+    def is_due(self, *a, **k):
+        return True
+
+    def detect_change(self, unit, us):
+        self._cur = "v1"
+        return None if mode == "quiet" else "v2"
+
+    def run(self, unit, since=None):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        keys = ["A", "B", "C"]
+        vals = [1.0, float(value), 3.0]                            # only the series B moves
+        t = pa.table({"series_key": keys, "obs_date": pa.array([dt.date(2026, 1, 1)] * 3, pa.date32()), "value": vals})
+        merge.merge_and_write(path, t, mode="merge", dedup_keys=["series_key", "obs_date"])
+        if mode == "raises":
+            raise RuntimeError("after the merge")
+        rep = merge.change_report()
+        moved = rep["added"] | rep["revised"]
+        return Result(status="ok" if moved else "no_change", obs=3, new_vintage="v2",
+                      series_cursors=dict.fromkeys(keys, "2026-01-01"), changed_keys=dict.fromkeys(moved, "2026-01-01"))
+
+
+made = []
+derive._series_csv_bytes = lambda sid: (made.append(sid), b"series_id,obs_date,value\nx,2026-01-01,1.0\n")[1]
+orchestrate._map_changed = lambda s, ks, m: (([] if mode == "unmapped" else [f"{s}:{k}" for k in ks]),
+                                             (list(ks) if mode == "unmapped" else []))
+orchestrate.get_strategy = lambda name: Fetcher()
+store = StateStore(config.STATE_DB)
+if die == "before the replace":
+    blob.os.replace = dies
+elif die == "after the replace":
+    merge._commit_changes = dies
+elif die == "after the record":
+    unrecorded.end = dies
+
+
+class Csv:
+    def put_atomic(self, key, data, plain=False):
+        pass
+
+    def get(self, key):
+        return None
+
+
+out = orchestrate.run_once(sources=[SRC], store=store, blob=Csv())
+row = store.get_unit(SRC, "_all")
+print("RESULT " + json.dumps({
+    "made": sorted(made), "status": out[0][1], "error": row["last_error"],
+    "queue": sorted(r["series_id"] for r in store.csv_retries(SRC)),
+    "full": [r["note"] for r in store.full_rederives_owed()],
+    "note": os.path.exists(os.path.join(config.STATE_DIR, "unrecorded", "cnb___all.jsonl"))}))
+'''
+
+
+@pytest.fixture
+def run(tmp_path):
+    script = tmp_path / "one_pass.py"
+    script.write_text(PASS, encoding="utf-8")
+
+    def one(value, die="", mode=""):
+        r = subprocess.run([sys.executable, "-B", str(script), str(tmp_path), ROOT, die, str(value), mode],
+                           capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
+        lines = [x for x in r.stdout.splitlines() if x.startswith("RESULT ")]
+        if die:
+            assert r.returncode != 0 and not lines, r.stdout[-2000:] + r.stderr[-2000:]
+            return None
+        assert lines, r.stdout[-3000:] + r.stderr[-3000:]
+        return json.loads(lines[0][len("RESULT "):])
+    return one
+
+
+def _note(tmp_path):
+    p = tmp_path / "data" / "_aqueduct" / "unrecorded" / "cnb___all.jsonl"
+    return p.read_text(encoding="utf-8") if p.exists() else None
+
+
+# ---- the three points of the coordinator's order
+
+def test_killed_before_the_replace(run, tmp_path):
+    assert run(2)["made"] == ["cnb:A", "cnb:B", "cnb:C"] and _note(tmp_path) is None
+    run(9, die="before the replace")
+    assert json.loads(_note(tmp_path)) == {"file": "clean_full/cnb/T.parquet", "keys": ["B"]}
+    got = run(9)                                        # the merge of this pass finds the change itself
+    assert set(got["made"]) == {"cnb:B"} and got["queue"] == [] and not got["note"]
+
+
+def test_killed_after_the_replace(run, tmp_path):
+    run(2)
+    run(9, die="after the replace")
+    got = run(9)                                        # the store holds the 9 already: this merge changes nothing
+    assert set(got["made"]) == {"cnb:B"}, "the new value of B stays without a CSV"
+    assert got["queue"] == [] and got["full"] == [] and not got["note"]
+    assert run(9)["made"] == [], "the debt is paid once"
+
+
+def test_killed_after_the_record(run, tmp_path):
+    run(2)
+    run(9, die="after the record")
+    assert _note(tmp_path) is not None                  # a note too many: the same CSV is made again
+    got = run(9)
+    assert set(got["made"]) <= {"cnb:B"} and got["queue"] == [] and got["full"] == [] and not got["note"]
+
+
+# ---- the other ways out
+
+def test_an_error_after_a_merge_leaves_the_note_too(run, tmp_path):
+    run(2)
+    got = run(9, mode="raises")
+    assert got["status"] == "error" and got["made"] == [] and got["note"]
+    assert set(run(9)["made"]) == {"cnb:B"}
+
+
+def test_the_unit_gets_its_turn_when_the_publisher_has_nothing_new(run, tmp_path):
+    run(2)
+    assert run(9, mode="quiet")["made"] == []           # detect_change says unchanged: no fetch
+    run(9, die="after the replace")
+    assert set(run(9, mode="quiet")["made"]) == {"cnb:B"}
+
+
+def test_a_store_without_catalogue_names_owes_the_whole_source_and_says_which_file(run, tmp_path):
+    run(2)
+    run(9, die="after the replace")
+    got = run(9, mode="unmapped")
+    assert len(got["full"]) == 1 and "T.parquet" in got["full"][0] and not got["note"]
+
+
+# ---- the note itself
+
+@pytest.fixture
+def notes(tmp_path, monkeypatch):
+    monkeypatch.setenv("AQUEDUCT_BACKEND", "local")
+    monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
+    yield tmp_path / "state" / "unrecorded"
+    unrecorded.end(recorded=False)
+
+
+def _changes(revised=(), added=(), named=True):
+    return {"all_named": named, "revised_rows": len(revised), "revised": set(revised), "added": set(added)}
+
+
+P = "F:/x/data/clean_full/src/T.parquet"
+
+
+def test_nothing_changed_writes_nothing(notes):
+    unrecorded.begin("src", "_all")
+    unrecorded.before_write(P, _changes())
+    assert unrecorded.read("src", "_all") is None
+
+
+def test_the_names_of_more_than_one_file(notes):
+    unrecorded.begin("src", "_all")
+    unrecorded.before_write(P, _changes(["b"], ["a"]))
+    unrecorded.before_write(P.replace("T.", "U."), _changes(["c"]))
+    unrecorded.end(recorded=False)
+    assert unrecorded.read("src", "_all") == {
+        "files": ["clean_full/src/T.parquet", "clean_full/src/U.parquet"], "all_named": True,
+        "keys": {("clean_full/src/T.parquet", "a"), ("clean_full/src/T.parquet", "b"), ("clean_full/src/U.parquet", "c")}}
+    assert unrecorded.read("src", "other") is None and unrecorded.read("sr", "c__all") is None
+    unrecorded.drop("src", "_all")
+    assert unrecorded.read("src", "_all") is None
+
+
+@pytest.mark.parametrize("changes", [None, _changes(["a"], named=False), _changes([str(i) for i in range(6)])])
+def test_names_that_are_not_known_or_too_many(notes, monkeypatch, changes):
+    monkeypatch.setattr(unrecorded, "NAMES_MAX", 5)
+    unrecorded.begin("src", "_all")
+    for _ in range(3):
+        unrecorded.before_write(P, changes)
+    assert len((notes / "src___all.jsonl").read_text().splitlines()) == 1        # one line for a file, not one for a merge
+    got = unrecorded.read("src", "_all")
+    assert got["files"] == ["clean_full/src/T.parquet"] and not got["all_named"]
+
+
+def test_a_cut_last_line_says_nothing_and_a_damaged_one_says_unknown(notes):
+    unrecorded.begin("src", "_all")
+    unrecorded.before_write(P, _changes(["a"]))
+    unrecorded.end(recorded=False)
+    f = notes / "src___all.jsonl"
+    whole = f.read_text()
+    f.write_text(whole + '{"file": "clean_full/src/U.par')
+    assert unrecorded.read("src", "_all") == {"files": ["clean_full/src/T.parquet"], "all_named": True,
+                                              "keys": {("clean_full/src/T.parquet", "a")}}
+    f.write_text(whole + "\x00\x00\n")
+    assert not unrecorded.read("src", "_all")["all_named"]
+
+
+def test_no_note_no_write(notes, tmp_path, monkeypatch):
+    """The note comes first: when it cannot be stored, the store file stays."""
+    import datetime as dt
+
+    import pyarrow as pa
+    p = tmp_path / "data" / "clean_full" / "src" / "T.parquet"
+    p.parent.mkdir(parents=True)
+    t = pa.table({"series_key": ["a"], "obs_date": pa.array([dt.date(2026, 1, 1)], pa.date32()), "value": [1.0]})
+    merge.merge_and_write(str(p), t, mode="merge", dedup_keys=["series_key", "obs_date"])
+    before = p.read_bytes()
+    notes.write_text("a file where the folder should be") if not notes.exists() else None
+    unrecorded.begin("src", "_all")
+    for m in (merge.merge_and_write, lambda *a, mode, **k: merge.merge_and_write_bounded(
+            *a, in_memory_max_bytes=1, in_memory_max_new_rows=0, **k)):
+        with pytest.raises(TransientError):
+            m(str(p), t.set_column(2, "value", pa.array([2.0])), mode="merge", dedup_keys=["series_key", "obs_date"])
+        assert p.read_bytes() == before
+
+
+@pytest.mark.parametrize("source", ["bea", "wid", "statcan", "unctad_gni"])
+def test_a_source_with_a_mark_of_its_own_gets_no_second_one(notes, source):
+    unrecorded.begin(source, "_all")
+    unrecorded.before_write(P, None)
+    assert not notes.exists() and unrecorded.read(source, "_all") is None
+
+
+def test_the_two_shared_marks_turn_the_note_off(notes, tmp_path):
+    from updater.strategies.fetchers import _csv_pending, _owed_mark
+    for opens in (lambda: _owed_mark.OwedMark(str(tmp_path), "bls"), lambda: _csv_pending.CsvPending(str(tmp_path), "eia")):
+        unrecorded.begin("bls", "_all")
+        opens()
+        unrecorded.before_write(P, None)
+        assert not notes.exists()
+
+
+def test_the_list_of_own_marks_is_the_fetchers_that_have_one():
+    """A fetcher that loses its mark must leave the list, or nobody would owe its CSVs."""
+    words = {"bea": "_changed_keys", "census": "_census_owed.json", "fhfa": "build_receipt", "imf_imts_direct": "_owed_path",
+             "insee_melodi": "csv_owed", "oecd": "owed_marks=True", "statcan": "statcan_lane", "usda": "usda_csv_batch",
+             "wid": "|owed"}
+    assert set(words) == unrecorded.OWN_MARK
+    for sid, word in words.items():
+        with open(os.path.join(ROOT, "updater", "strategies", "fetchers", sid + ".py"), encoding="utf-8") as f:
+            assert word in f.read(), sid
+
+
+def test_on_r2_the_note_lives_on_r2(notes, monkeypatch):
+    held, order = {}, []
+
+    class _R2:
+        def put_atomic(self, key, data, **_k):
+            held[key] = data
+            order.append(key)
+
+        def get(self, key):
+            return held.get(key)
+
+        def delete(self, key):
+            held.pop(key, None)
+    r2 = _R2()
+    monkeypatch.setattr(blob, "_r2_routed", lambda: r2)
+    unrecorded.begin("src", "_all")
+    unrecorded.before_write(P, _changes(["a"]))
+    unrecorded.before_write(P.replace("T.", "U."), _changes(["b"]))
+    assert not notes.exists() and list(held) == ["_aqueduct/unrecorded/src___all.jsonl"]
+    unrecorded.end(recorded=False)
+    assert len(unrecorded.read("src", "_all")["keys"]) == 2
+    unrecorded.begin("src", "_all")
+    unrecorded.before_write(P, None)
+    unrecorded.end(recorded=True)
+    assert not held

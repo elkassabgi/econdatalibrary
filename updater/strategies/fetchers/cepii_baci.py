@@ -77,7 +77,7 @@ import threading
 
 import requests
 
-from ... import blob, config
+from ... import blob, config, unrecorded
 from ...errors import DefinitiveError, TransientError
 from ..base import Result
 from ._common import Tally, finalize, merge_cursors
@@ -360,6 +360,7 @@ def update(unit, since) -> Result:
             tally.transient_unit(f"{hs} {ver} download — {type(e).__name__} {str(e)[:80]}")
             continue
         try:
+            unrecorded.before_write(os.path.join(out_dir, hs), None)
             out = J.ingest_zip(hs, zip_path, release=ver, out_dir=out_dir, stage_dir=stage)
         except J.ReleaseRefused as e:
             tally.structural_unit(f"{hs} {ver} refused — {str(e)[:160]}")
