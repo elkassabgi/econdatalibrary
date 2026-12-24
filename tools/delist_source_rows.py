@@ -36,7 +36,7 @@ import urllib.parse
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core.licence_targets import Targets  # noqa: E402
+from core.licence_targets import Targets, known_id  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -48,6 +48,11 @@ def main(argv: list[str] | None = None) -> int:
                          "with this prefix (terminated at the encoded delimiter); catalogue/D1 "
                          "untouched. Empty string = every CSV of the source.")
     a = ap.parse_args(argv)
+    try:
+        known_id(a.source)                          # before anything is listed or logged, for the dry run too
+    except ValueError as e:
+        print(e)
+        return 2
     t = Targets(apply=a.apply)
     if t.selfhosted and a.apply:                    # a dry run only reads, so it takes no lock (AR-153)
         from core.catalog_path import writer_lock                           # noqa: PLC0415
