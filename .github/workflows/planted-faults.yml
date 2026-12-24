@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: planted-faults
+  group: planted-faults-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

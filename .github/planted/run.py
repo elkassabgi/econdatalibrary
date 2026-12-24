@@ -53,7 +53,7 @@ def plant(f: dict) -> tuple:
     try:
         with open(path, "wb") as fh:
             fh.write(raw.replace(old, new))
-        return tests(f["test"])
+        return tests(*f["test"].split())
     finally:
         with open(path, "wb") as fh:
             fh.write(raw)
@@ -65,7 +65,7 @@ def main() -> int:
         every = json.load(fh)
     mine = every[share::shares]
     print(f"share {share} of {shares}: {len(mine)} of {len(every)} faults", flush=True)
-    for t in sorted({f["test"] for f in [CONTROL, *mine]}):
+    for t in sorted({t for f in [CONTROL, *mine] for t in f["test"].split()}):
         verdict, why, s = tests(t)
         print(f"clean run  {'passes' if verdict == 'NOT FOUND' else 'FAILS'}  {t}  {why}  {s:.0f} s", flush=True)
         if verdict != "NOT FOUND":
