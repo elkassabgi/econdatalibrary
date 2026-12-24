@@ -1872,6 +1872,13 @@ STATCAN_REGION_WRITERS = {
                                               "pre-T0 plain F: copy; never statcan's store (pinned by tests/"
                                               "test_reconcile_catalogue.py::test_t19_reconcile_is_elsewhere_in_the_"
                                               "statcan_inventory)"),
+    "tools/selfhost/backup_restore.py": ("elsewhere", "only READS statcan's store (its lane files, and its parquets on "
+                                         "request); a backup folder, a restore target or a proof's work folder in any "
+                                         "live place is refused before a write, and a restore needs an empty folder "
+                                         "(pinned by tests/test_selfhost_backup_restore.py::test_no_write_reaches_"
+                                         "the_live_statcan_store); in a live place it writes its own waiting marker "
+                                         "(<lock>.want) and takes the writer lock, which may roll back a hot "
+                                         "journal of the catalogue"),
     "tools/retire_source.py": ("reserved", "owner-reserved archive-first retirement"),
 }
 _WRITES = re.compile(r"\b(merge_and_write|merge_and_write_bounded|write_table_atomic|commit_local_file|"

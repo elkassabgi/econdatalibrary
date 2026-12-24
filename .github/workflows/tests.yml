@@ -143,6 +143,13 @@ jobs:
       - name: Install worker deps
         run: npm ci --prefix api/worker --no-audit --no-fund
 
+      # The restore proof runs the real worker source, so it needs the install above. In the pytest step
+      # this file skips itself; here a missing package is a failure (B7_REQUIRE_NODE).
+      - name: self-host restore proof (pytest + node)
+        env:
+          B7_REQUIRE_NODE: '1'
+        run: python -m pytest tests/test_selfhost_backup_service.py -q -o faulthandler_timeout=300
+
       - name: worker tests (node:test)
         run: node --test api/worker/test/*.test.ts
 
