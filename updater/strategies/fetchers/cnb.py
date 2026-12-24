@@ -171,7 +171,8 @@ def _fetch_year(session, year, tries=WWW_TRIES) -> str:
 
 
 def _parse_year(text: str) -> list[tuple[str, dt.date, float]]:
-    """Port of jobs/ingest_cnb.py's parser: pipe-delimited, header row like
+    """The one parser of year.txt (jobs/ingest_cnb.py and tools/repair_cnb_history.py use it). A file can hold
+    several header rows: each one is valid for the rows below it. Pipe-delimited, header row like
     'Date|amount CODE|…', data rows 'DD.MM.YYYY|rate|…'; values normalized
     per-1-unit (v_raw / amount)."""
     rows: list[tuple[str, dt.date, float]] = []

@@ -282,7 +282,7 @@ def ingest_hs12_cp(file_id: int, label: str):
         log(f"  HS12_CP {label}: no year col"); return 0
 
     skip = {"year", "country_id", "country", "iso3", "country_name",
-            "hs_product_code", "product_id", "hs", "hs_product_name", ""}
+            "hs_product_code", "product_hs12_code", "product_id", "hs", "hs_product_name", ""}   # a code is no measure
     num_idx = [(h.strip(), i) for i, h in enumerate(headers)
                if h.lower().strip() not in skip and i not in [year_i, ctry_i, product_i]]
 
