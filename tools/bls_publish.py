@@ -12,18 +12,23 @@ STEPS (each one a subcommand). Nothing is written to a store or a catalogue with
              CSV is not in the store: no row without a download. A survey that is not public yet, or that brings many
              new ids, needs two runs: the DRY RUN writes dryrun_<survey>.json and prints 20 titles and a code; a person
              compares the titles with BLS and gives the code back: --apply --checked <survey>:<code>.
-  sync       after a bls pass, after T0 (a person starts it: tools/run_local_heavy.ps1 does not do it yet). The surveys that `catalogue --apply` made public and whose store file changed
-             since - CSVs of units that have no row yet, then their rows, and new start/end dates on the rows that
-             exist. "decided": true alone publishes nothing. The CSVs of CHANGED public series are the updater's part
-             (fetchers/bls.py names them): while one is owed, its row keeps its old dates. Many new ids at once stop
-             the survey (NEW_MAX, NEW_SHARE): a damaged file must not make permanent public ids.
+  sync       after T0 tools/run_local_heavy.ps1 starts it at the end of a scheduled pass (tools/bls_sync_step.ps1; in a pass
+             by hand only with -BlsSync). It reads each survey one time and makes the CSVs of the CHANGED public series, which
+             the updater names on the owed mark (updater/bls_waiting.py), headline series first (tools/bls_headline.json).
+             For the surveys that `catalogue --apply` made public and whose store file changed it also makes the CSVs of
+             units that have no row yet, then their rows, and moves the dates of the rows that exist; the row of a CSV that
+             is still owed keeps its old dates. "decided": true alone publishes nothing. Many new ids at once stop the
+             survey (NEW_MAX, NEW_SHARE): a damaged file must not make permanent public ids. Before T0 the updater makes the
+             changed CSVs itself, and sync leaves the owed mark alone.
+  owed, free one word each for the launcher: is the oldest owed CSV too old, and is the writer lock free.
   remove     the way back: take out the rows and the CSVs that one receipt (added_*.tsv) lists, nothing else.
 
 --staging and --catalogue belong together: a dry run that writes, writes to a folder AND to a copy of the catalogue.
 
 EXIT CODES. 0 done; 1 a survey failed, or a unit that users have got two values on one date (its row and its old CSV
 stay); 3 a person must act: a survey that tools/bls_grain.json does not name, one that is decided and not public, one
-that sync stopped because of its new ids, new series that BLS does not describe yet (untitled_*.tsv). A survey that the file names with "decided": false is only listed.
+that sync stopped because of its new ids, new series that BLS does not describe yet (untitled_*.tsv). A survey that the file names with
+"decided": false is only listed. 5 (sync): the time ended first; the rest stays owed and a later pass goes on.
 
 WHEN USERS SEE THE ROWS. The self-hosted origin serves a COPY of the catalogue. tools/selfhost/swap.py makes it, and
 origin_copies.py counts source_counts and builds the search index again from the rows in that copy. So this tool writes
@@ -855,9 +860,6 @@ def sync_survey(a, duckcon, sv: str, e: dict, path: str, end: float, debt: "Debt
         """A survey that is not public by its rule is read as single series: that says nothing about its tables, so they are
         neither made nor called "without a row"."""
         return set() if public else {u for u in units if u.startswith(ids.TABLE)}
-    if tables(debt.of(sv)):
-        print(f"{sv}: {len(tables(debt.of(sv))):,} owed table(s) wait until a person publishes the survey again", flush=True)
-        codes.append(3)
     with contextlib.closing(open_catalogue(a, False)) as con:
         have = existing(con)
     bad = broken(read[2], have) if public else sorted(debt.of(sv) & read[2])
@@ -955,7 +957,11 @@ def cmd_sync(a) -> int:
             public = e is not None and is_public(state, sv, e)
             if e is not None and not public:
                 unpublished.append(sv)
-            if not owes[sv] and (not public or state[sv] == [fingerprint(files[sv]), rule_of(e)]):
+            tables = set() if public else {u for u in owes[sv] if u.startswith(ids.TABLE)}
+            if tables:
+                print(f"{sv}: {len(tables):,} owed table(s) wait until a person publishes the survey again", flush=True)
+                codes.append(3)
+            if not owes[sv] - tables and (not public or state[sv] == [fingerprint(files[sv]), rule_of(e)]):
                 continue
             if time.monotonic() > end:
                 late.append(sv)
@@ -991,6 +997,19 @@ def cmd_owed(a) -> int:
     return 0
 
 
+def cmd_free(a) -> int:
+    """One word for the launcher (tools/bls_sync_step.ps1), after a pass that was killed: FREE when nobody holds the writer
+    lock. It takes the lock and gives it back, which also rolls back what a killed writer left open."""
+    try:
+        with catalog_path.write_session():
+            pass
+    except catalog_path.CutoverRefused as e:
+        print(f"{e}\nHELD")
+    else:
+        print("FREE")
+    return 0
+
+
 # ---- remove: the way back -----------------------------------------------------------------------------------------
 def cmd_remove(a) -> int:
     with open(a.receipt, encoding="utf-8") as fh:
@@ -1018,7 +1037,7 @@ def cmd_remove(a) -> int:
     return 0
 
 
-COMMANDS = {"meta": cmd_meta, "derive": cmd_derive, "catalogue": cmd_catalogue, "sync": cmd_sync, "owed": cmd_owed,
+COMMANDS = {"meta": cmd_meta, "derive": cmd_derive, "catalogue": cmd_catalogue, "sync": cmd_sync, "owed": cmd_owed, "free": cmd_free,
             "remove": cmd_remove}
 
 

@@ -311,7 +311,7 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
 
 
 # THE LAUNCHER THAT A REVIEWER READ: SHA-256 of each file with CRLF read as LF, because git keeps LF and a Windows
-# checkout has CRLF. The two .ps1 files after the first are the ones it dot-sources.
+# checkout has CRLF. The .ps1 files after the first are the ones it dot-sources.
 # TO RENEW after a change of one of these files, all in the SAME commit as the change:
 #   1. a reviewer who did not write the change reads the whole diff of the file, with the list in launcher()'s
 #      docstring beside it: after the flag, does the updater still start, with the planned sources, and end?
@@ -323,10 +323,13 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
 # Reviewed: 2026-12-24, rv_queue: the 22 new lines of PR 409, all after the lock is released. The updater still starts, with
 # the planned sources, and the script still ends with `exit $rc`; the new start is in a try with a catch.
 # Reviewed: 2026-12-24, round 40 of the T0 switch review (rv_switch/VERDICT.md): one comment changed, and it is true.
+# Reviewed: 2026-12-24, rv_queue/VERDICT.md, rounds 105, 107 and 109: the bls CSV step, after the stamps and before the lock is
+# released. Only after T0 and only with -IfDue or -BlsSync; in a try with a catch, and each program that it starts has a time limit.
 LAUNCHER_REVIEWED = {
-    "run_local_heavy.ps1": "8938b317fbb459d6fe274311135e4443935fd4b8740f877fbba53b98a6c7a955",
+    "run_local_heavy.ps1": "785ad8a1d0e2cf47d9646f3bb0f12caf5637564034f2987ee66d18e04a3801fd",
     "cadence_decision.ps1": "cb067adbf72a07521be356c10d0353953446f9f3ba11fa5c067d8bf1aabbbff2",
     "pass_priority.ps1": "a162790ce7689d73f17f2d0cfb7e9a3372f29ccfc0bcbd7f28df190fc8d5664e",
+    "bls_sync_step.ps1": "8480e82a1837cc825d60726fc366d1a4b31fcf21edec8f811b6c703a2a5882f7",
 }
 
 

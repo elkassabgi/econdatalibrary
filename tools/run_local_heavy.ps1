@@ -45,6 +45,8 @@ param(
     # R35/R50 false-green this repo already documents for the CLOUD dispatch path, which
     # is why updater-daily.yml grew its own force input). Only meaningful with -Only.
     [switch]   $Force,
+    # After T0, and only for a pass by hand (without -IfDue): run the bls CSV sync after it, up to 60 minutes more.
+    [switch]   $BlsSync,
     [int]      $MinHours = 20,
     # How long to keep waiting for a window worth using before taking whatever is free. Swept against 14 days
     # of real history: at 30 h the runner settles for a short pass at a busy hour and its end time re-anchors
@@ -871,17 +873,20 @@ if ($noProg.Stamp) {
 }
 if (Test-Path $progressSnap) { Remove-Item $progressSnap -ErrorAction SilentlyContinue }
 
-# THE bls CSVs, after T0 only (tools/bls_sync_step.ps1 says what and why). Inside the lock, because it writes the owed mark that
-# the bls fetcher writes too; after the stamps, so nothing here can change the result of this pass. Not after a pass that had to
-# be killed at its hard stop. It gets 45 minutes, or less when the next pass can start soon; under 10 it does not start, and the
-# daily mail says so; one exception, for old debt after a pass without a stamp, is in Get-BlsSyncPlan. When its own hard limit ends later than the hard stop of the pass, the hard stop on the disk moves to it,
-# or the WEDGED alarm would name a lock that is in use.
+# THE bls CSVs, after T0 only (tools/bls_sync_step.ps1 says what and why). Only in a pass that the guard starts (-IfDue): a pass
+# by hand has the length that its person counts on, and asks for this step with -BlsSync. Inside the lock, because it writes the
+# owed mark that the bls fetcher writes too; after the stamps, so nothing here can change the result of this pass. It gets 45
+# minutes, or less when the next pass can start soon; under 10 it does not start, and the daily mail says so. Get-BlsSyncPlan has
+# the two special cases: old debt after a pass without a stamp, and a pass that was killed at its hard stop, which must be gone
+# first. When the hard limit of the sync ends later than the hard stop of the pass, the hard stop on the disk moves to it, or
+# the WEDGED alarm would name a lock that is in use.
 if ($selfHosted) {
-    if (-not $hardStopped) {
+    if ($IfDue -or $BlsSync) {
         try {
             . (Join-Path $PSScriptRoot 'bls_sync_step.ps1')
             $syncResult = Join-Path $logDir 'bls_sync.last'
             $syncMin = Get-BlsSyncPlan -NowUtc ([DateTime]::UtcNow) -Stamped $decision.Stamp -MinHours $MinHours `
+                           -HardStopped $hardStopped -UpdaterId $proc.Id -SinceUtc $updaterStart `
                            -Exe $pythonExe -Script (Join-Path $PSScriptRoot 'bls_publish.py') `
                            -OverdueFile (Join-Path $logDir 'bls_sync.overdue') -Say ${function:Say}
             if ($syncMin -gt 0) {

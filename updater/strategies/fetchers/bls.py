@@ -77,6 +77,8 @@ lines above it); 1 failed, what it did not make stays owed. Log: logs/bls_publis
   * "THE CSV SYNC of <time>" in health or the mail: the last one failed, needs a person, was cut off, or started after a pass
     without a stamp because a CSV waited more than 48 hours. "WAS NOT STARTED": a pass wrote no stamp, so the next one is due
     at once; the launcher gives the sync less than 45 minutes, or none, when a pass can start soon (tools/bls_sync_step.ps1).
+    Or a pass was killed and something of it is left: end that process, then the next sync starts. A pass by hand runs the
+    sync only with -BlsSync.
   * To make them by hand: the same command, when no desktop pass runs. A kill loses nothing: the rest stays owed.
   * The series of tools/bls_headline.json are made first.
 """
@@ -631,23 +633,25 @@ def _averages(t):
 
 
 def _newest_of(t, want: set) -> dict:
+    """{public id: newest date in t}. `want` is of one survey, and holds its tables of averages or its other ids, never both:
+    so one text at the start of a series id belongs to one id."""
     import pyarrow.compute as pc                                         # noqa: PLC0415
-    whole, groups = [], {}                   # groups: {number of leading characters, None = the full id: {text: ids}}
+    whole, groups = [], {}                   # groups: {number of leading characters, None = the full id: {text: id}}
     for k in want:
         head = bls_ids.parse_table(k)[1] if k.startswith(bls_ids.TABLE) else None
         if head:
-            groups.setdefault(len(head), {}).setdefault(head, []).append(k)
+            groups.setdefault(len(head), {})[head] = k
         elif k.startswith(bls_ids.TABLE):
             whole.append(k)
         else:
-            groups.setdefault(None, {})[k] = [k]
+            groups.setdefault(None, {})[k] = k
     newest = pc.max(t.column("obs_date")).as_py() if whole and t.num_rows else None
     out = {k: newest.isoformat() for k in whole if newest is not None}
     for n, names in groups.items():
         key = t.column("series_id") if n is None else pc.utf8_slice_codeunits(t.column("series_id"), 0, n)
         g = pa.table({"k": key, "obs_date": t.column("obs_date")})
         g = g.filter(pc.is_in(g.column("k"), value_set=pa.array(sorted(names), key.type)))
-        out.update({i: d for x, d in _max_by_key(g, key_col="k").items() for i in names[x]})
+        out.update({names[x]: d for x, d in _max_by_key(g, key_col="k").items()})
     return out
 
 

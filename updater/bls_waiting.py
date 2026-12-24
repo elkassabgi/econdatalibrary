@@ -93,6 +93,11 @@ def report(store_dir: str, con, now: "dt.datetime | None" = None) -> "dict | Non
 
 
 RESULTS = {"3": "NEEDS A PERSON (code 3)", "124": "WAS KILLED at its hard limit (code 124)"}
+LATE = {"": "another pass could start too soon after this one; a later pass does it",
+        "alive": "the pass was killed at its hard stop, and a process of it still lived or the writer lock was not free - "
+                 "look for it, and read logs/bls_sync.overdue.word.err",
+        "unasked": "tools/bls_publish.py gave no usable answer about the oldest owed CSV - read logs/bls_sync.overdue.word.err",
+        "hung": "a question to tools/bls_publish.py had no answer in 2 minutes and was killed - read the log of that pass"}
 OLD_HOURS = 48
 
 
@@ -142,10 +147,10 @@ def last_sync(now: "dt.datetime | None" = None) -> "str | None":
     if os.path.isfile(p + ".late"):
         try:
             with open(p + ".late", encoding="ascii") as fh:
-                at = fh.readline().strip()[:20]
+                at, _, why = fh.readline().strip().partition(",")
         except (OSError, ValueError):
-            at = "an unknown time"
-        said.append(f"THE CSV SYNC WAS NOT STARTED at {at}: another pass could start too soon after this one; a later pass does it")
+            at, why = "an unknown time", ""
+        said.append(f"THE CSV SYNC WAS NOT STARTED at {at[:20]}: " + LATE.get(why, LATE[""]))
     return "; ".join(said) or None
 
 

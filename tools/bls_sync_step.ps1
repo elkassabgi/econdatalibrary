@@ -13,6 +13,7 @@
 # THE TIME (Get-BlsSyncMinutes). A pass must not wait for this step, because the step holds the lock.
 $script:BlsSyncMaxMinutes  = 45
 $script:BlsSyncMinMinutes  = 10
+$script:BlsWordSeconds     = 120       # for one question to the tool: the lock of the pass is held
 $script:BlsSyncWhy         = ''
 $script:BlsSyncTailMinutes = 15        # from the end of its own time to its hard limit, which is before the next pass
 
@@ -37,9 +38,71 @@ function Get-BlsSyncMinutes {
     return [int][Math]::Min($script:BlsSyncMaxMinutes, $left)
 }
 
+function Stop-BlsTree {
+    param([int] $Id)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'            # 2>&1 under Stop ends PS 5.1 on a stderr line
+    try { & taskkill /PID $Id /T /F 2>&1 | Out-Null } finally { $ErrorActionPreference = $prevEap }
+}
+
+function Get-BlsToolWord {
+    # The last line that a small question to bls_publish.py prints; empty when it could not run. The lock of the pass is held
+    # here, so the question has a time limit: after it the program is killed, the answer is empty and the reason is 'hung'.
+    param([string] $Exe, [string] $Script, [string] $Word, [string] $OutFile, [scriptblock] $Say)
+    try {
+        $proc = Start-Process -FilePath $Exe -ArgumentList @('-u', ('"' + $Script + '"'), $Word) -PassThru -NoNewWindow `
+                    -RedirectStandardOutput $OutFile -RedirectStandardError ($OutFile + '.err')
+        $null = $proc.Handle
+        if (-not $proc.WaitForExit($script:BlsWordSeconds * 1000)) {
+            Stop-BlsTree $proc.Id
+            $script:BlsSyncWhy = 'hung'
+            $null = & $Say ("BLS SYNC: the question '$Word' had no answer in $script:BlsWordSeconds s and was killed")
+            return ''
+        }
+        return "$(Get-Content $OutFile -ErrorAction Stop | Select-Object -Last 1)".Trim()
+    } catch {
+        $null = & $Say ("  bls sync: the question '$Word' could not be asked: " + $_.Exception.Message)
+        return ''
+    }
+}
+
+function Test-BlsPassGone {
+    <#
+      After a pass that was killed at its hard stop: $true only when no process of its updater lives and the writer lock is free
+      ("bls_publish.py free" says FREE: it takes the lock and gives it back). The lock of the pass itself, local_heavy.lock, is
+      held by the launcher during this step and is not asked. What cannot be told counts as not gone.
+
+      The processes are found by their parents, from the updater down, and only those that started after it: a process whose
+      parent died before it is not found, and then only the writer lock can show it.
+    #>
+    param([int] $UpdaterId, [DateTime] $SinceUtc, [string] $Exe, [string] $Script, [string] $OutFile, [scriptblock] $Say)
+    try {
+        $all = @(Get-CimInstance Win32_Process -OperationTimeoutSec 60 -ErrorAction Stop | Where-Object {
+                $null -ne $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $SinceUtc.AddSeconds(-5) })
+        $tree = @($UpdaterId)
+        do {
+            $n = $tree.Count
+            $tree += @($all | Where-Object { $tree -contains $_.ParentProcessId -and $tree -notcontains $_.ProcessId } |
+                       ForEach-Object { [int]$_.ProcessId })
+        } while ($tree.Count -gt $n)
+        $live = @($all | Where-Object { $tree -contains $_.ProcessId } | ForEach-Object { $_.ProcessId })
+    } catch {
+        $null = & $Say ('  bls sync: cannot tell which processes live: ' + $_.Exception.Message)
+        return $false
+    }
+    if ($live.Count) {
+        $null = & $Say ('  bls sync: the killed pass still has process(es) ' + ($live -join ', '))
+        return $false
+    }
+    if ((Get-BlsToolWord -Exe $Exe -Script $Script -Word 'free' -OutFile $OutFile -Say $Say) -eq 'FREE') { return $true }
+    $null = & $Say '  bls sync: the writer lock is not free after the killed pass, or nobody can tell'
+    return $false
+}
+
 function Get-BlsSyncPlan {
     <#
-      The minutes for the sync after this pass, 0 = do not start: Get-BlsSyncMinutes, and one exception, so that passes which
+      The minutes for the sync after this pass, 0 = do not start. After a pass that was killed at its hard stop, 0 while anything
+      of it is left (Test-BlsPassGone). Then Get-BlsSyncMinutes, and one exception, so that passes which
       write no stamp for days cannot hold back data that is here. After a pass without a stamp, when the oldest owed CSV is more
       than 48 hours old ("bls_publish.py owed" says OLD), the sync gets its full time, one time in 24 hours, and the repeated
       pass starts late once. The mark of that is on the disk BEFORE the sync starts, so a sync that crashes is not started again
@@ -52,18 +115,26 @@ function Get-BlsSyncPlan {
         [Parameter(Mandatory = $true)] [string] $Exe,
         [Parameter(Mandatory = $true)] [string] $Script,
         [Parameter(Mandatory = $true)] [string] $OverdueFile,
+        [Parameter(Mandatory = $true)] [bool] $HardStopped,
+        [Parameter(Mandatory = $true)] [int] $UpdaterId,
+        [Parameter(Mandatory = $true)] [DateTime] $SinceUtc,
         [Parameter(Mandatory = $true)] [scriptblock] $Say
     )
     $script:BlsSyncWhy = ''
+    $ask = @{ Exe = $Exe; Script = $Script; OutFile = ($OverdueFile + '.word'); Say = $Say }
+    if ($HardStopped -and -not (Test-BlsPassGone -UpdaterId $UpdaterId -SinceUtc $SinceUtc @ask)) {
+        if (-not $script:BlsSyncWhy) { $script:BlsSyncWhy = 'alive' }
+        return 0
+    }
     $minutes = Get-BlsSyncMinutes -NowUtc $NowUtc -Stamped $Stamped -MinHours $MinHours
     if ($minutes -gt 0 -or $Stamped) { return $minutes }
     $age = Get-StampAgeHours -Path $OverdueFile -Now $NowUtc
     if ($null -ne $age -and $age -lt 24) { return 0 }
-    $said = ''
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'            # a stderr line under Stop ends PS 5.1
-    try { $said = "$(& $Exe $Script owed 2>$null | Select-Object -Last 1)".Trim() } catch { } finally { $ErrorActionPreference = $prevEap }
-    if ($said -ne 'OLD') { return 0 }
+    $word = Get-BlsToolWord -Word 'owed' @ask
+    if ($word -ne 'OLD') {
+        if ($word -ne 'NOT OLD' -and -not $script:BlsSyncWhy) { $script:BlsSyncWhy = 'unasked' }
+        return 0
+    }
     try {
         Set-Content -Path $OverdueFile -Encoding ascii -ErrorAction Stop `
             -Value $NowUtc.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
@@ -85,10 +156,16 @@ function Write-BlsSyncResult {
 }
 
 function Write-BlsSyncLate {
-    param([string] $Path, [scriptblock] $Say)
     # A file of its own: it must not hide the result of the last sync. The next sync that starts removes it.
-    Write-BlsSyncResult -Path ($Path + '.late') -Line (Get-BlsSyncUtc) -Say $Say
-    $null = & $Say 'bls sync: NOT STARTED, too little time is left before the next pass can start - a later pass does it'
+    param([string] $Path, [scriptblock] $Say)
+    Write-BlsSyncResult -Path ($Path + '.late') -Line ((Get-BlsSyncUtc) + ',' + $script:BlsSyncWhy) -Say $Say
+    $text = switch ($script:BlsSyncWhy) {
+        'alive' { 'BLS SYNC NOT STARTED: the pass was killed, and a process of it still lives or the writer lock is not free' }
+        'hung'  { 'BLS SYNC NOT STARTED: a question to its tool hung and was killed' }
+        'unasked' { 'BLS SYNC NOT STARTED: its tool gave no usable answer about the oldest owed CSV - read logs/bls_sync.overdue.word.err' }
+        default { 'bls sync: NOT STARTED, too little time is left before the next pass can start - a later pass does it' }
+    }
+    $null = & $Say $text
 }
 
 function Invoke-BlsSync {
@@ -118,9 +195,7 @@ function Invoke-BlsSync {
             if ($null -ne $proc.ExitCode) { $rc = $proc.ExitCode }
         } else {
             $rc = 124
-            $prevEap = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'    # 2>&1 under Stop ends PS 5.1 on a stderr line
-            try { & taskkill /PID $proc.Id /T /F 2>&1 | Out-Null } finally { $ErrorActionPreference = $prevEap }
+            Stop-BlsTree $proc.Id
         }
         foreach ($ln in @(Get-Content $LogFile, ($LogFile + '.err') -ErrorAction SilentlyContinue)) { $null = & $Say ('  bls_publish: ' + $ln) }
     } catch { $null = & $Say ('  bls_publish: could not run: ' + $_.Exception.Message) }

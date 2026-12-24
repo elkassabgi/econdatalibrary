@@ -1,6 +1,7 @@
 """After T0 tools/bls_publish.py sync makes the bls CSVs that the updater leaves on the owed mark (updater/bls_waiting.py): the
 order, a time that ends, a kill, two releases before one sync, the queues of before T0, and what health, the mail and the
 launcher say. No network and no real store."""
+import contextlib
 import datetime as dt
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -196,7 +198,7 @@ def test_a_headline_survey_that_did_not_finish_loses_the_first_place_once(news, 
     assert order == ["cu", "ch", "cu", "cu", "ch"], "the other one first, one time"
 
 
-def test_the_tables_of_a_survey_that_is_not_public_stay_owed(news):
+def test_the_tables_of_a_survey_that_is_not_public_stay_owed(news, monkeypatch):
     """It is read as single series then, and that must not say that its tables have no row."""
     unit = "table:ch:CHU00"
     p = news.tmp / "out" / "sync_state.staging.json"
@@ -205,8 +207,11 @@ def test_the_tables_of_a_survey_that_is_not_public_stay_owed(news):
     state["ch"][0] = bp.REMOVED
     p.write_text(json.dumps(state), encoding="utf-8")
     news.owe({"source": "bls", "form": "owed", "keys": [unit], "utc": T1})
-    old = news.csv(unit)
-    assert news.run("sync") == 3 and mark(news)["keys"] == [unit] and not mark(news).get("unread") and news.csv(unit) == old
+    old, read = news.csv(unit), []
+    with monkeypatch.context() as m:
+        m.setattr(bp, "read_survey", lambda con, sv, *x, real=bp.read_survey: read.append(sv) or real(con, sv, *x))
+        assert news.run("sync") == 3 and read == ["cu"], "cu has news; a read of ch is for nothing"
+    assert mark(news)["keys"] == [unit] and not mark(news).get("unread") and news.csv(unit) == old
     state["ch"][0] = keep                                                 # published again
     p.write_text(json.dumps(state), encoding="utf-8")
     assert news.run("sync") == 0 and mark(news) == {}
@@ -408,7 +413,7 @@ def test_a_pass_that_ends_late_gets_less_time_or_none(tmp_path):
                        capture_output=True, text=True, timeout=120)
     assert [int(x[2:]) for x in r.stdout.splitlines() if x.startswith("M=")] == [w for *_x, w in cases], r.stdout + r.stderr
     assert "NOT STARTED" in (tmp_path / "said").read_text()
-    assert re.fullmatch(r"20\S+Z", (tmp_path / "last.late").read_text().strip()) and not (tmp_path / "last").exists()
+    assert re.fullmatch(r"20\S+Z,", (tmp_path / "last.late").read_text().strip()) and not (tmp_path / "last").exists()
 
 
 D9 = "2027-02-09T"
@@ -436,9 +441,13 @@ def test_health_and_the_mail_say_a_last_sync_that_needs_a_look(news, state, monk
         assert got == [] and not any("CSV SYNC" in x for x in row["attention"])
     else:
         assert says in got[0] and any(says in x for x in row["attention"]) and row["health"] not in ("OK", "ROTATING")
-    (news.tmp / "logs" / "bls_sync.last.late").write_text("2027-02-09T22:00:00Z\n", encoding="ascii")
+    (news.tmp / "logs" / "bls_sync.last.late").write_text("2027-02-09T22:00:00Z,\n", encoding="ascii")
     got = send_digest.csvs_waiting_lines(config.STATE_DB)[0]
-    assert "WAS NOT STARTED at 2027-02-09T22:00:00Z" in got and (says is None or says in got), "it hides no result"
+    assert "WAS NOT STARTED at 2027-02-09T22:00:00Z: another pass" in got and (says is None or says in got), "it hides no result"
+    for why, text in (("alive", "a process of it still lived"), ("hung", "had no answer in 2 minutes"),
+                      ("unasked", "gave no usable answer")):
+        (news.tmp / "logs" / "bls_sync.last.late").write_text(f"2027-02-09T22:00:00Z,{why}\n", encoding="ascii")
+        assert text in send_digest.csvs_waiting_lines(config.STATE_DB)[0]
     monkeypatch.setattr(bls_waiting, "on", lambda: False)
     assert send_digest.csvs_waiting_lines(config.STATE_DB) == []
 
@@ -479,7 +488,7 @@ def test_old_debt_starts_one_sync_a_day_after_a_pass_without_a_stamp(tmp_path):
           "$u = [Globalization.DateTimeStyles]::RoundtripKind; $say = { param($m) }",
           "function Go($at, $stamped, $says) {", f"    Set-Content '{tmp_path / 'says'}' $says",
           "    $n = Get-BlsSyncPlan -NowUtc ([DateTime]::Parse($at, $c, $u)) -Stamped $stamped -MinHours 20 "
-          f"-Exe '{sys.executable}' -Script '{tool}' -OverdueFile '{over}' -Say $say",
+          f"-Exe '{sys.executable}' -Script '{tool}' -OverdueFile '{over}' -Say $say -HardStopped $false -UpdaterId 0 -SinceUtc $at",
           "    'S=' + $n + ' W=' + $script:BlsSyncWhy",
           f"    if ($n -gt 0) {{ $null = Invoke-BlsSync -Exe '{sys.executable}' -Script '{tool}' -LogFile '{tmp_path / 'sync.log'}' "
           f"-ResultFile '{tmp_path / 'last'}' -Say $say -Minutes $n -HardSeconds 60 }}", "}"]
@@ -493,6 +502,116 @@ def test_old_debt_starts_one_sync_a_day_after_a_pass_without_a_stamp(tmp_path):
     assert (tmp_path / "last").read_text().strip().endswith(",9,"), "the last sync was a usual one"
 
 
+@pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
+def test_no_sync_while_a_killed_pass_still_lives_or_holds_the_writer_lock(tmp_path):
+    """The updater starts a child that holds the lock, and dies without it. The child lives and holds the lock; it lives and holds
+    nothing; another program holds the lock. Then nothing is left, and the usual rule counts."""
+    lock, tool, pid = tmp_path / "lock", tmp_path / "tool.py", tmp_path / "pid"
+    lock.write_text("x")
+    take = f"import msvcrt, os, sys, time\nfh = open(r'{lock}', 'r+b')\n"
+    (tmp_path / "child.py").write_text(take + "if sys.argv[1] == 'hold':\n    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)\n"
+                                       f"with open(r'{pid}.tmp', 'w') as out:\n    out.write(str(os.getpid()))\n"
+                                       f"os.replace(r'{pid}.tmp', r'{pid}')\ntime.sleep(300)\n", encoding="utf-8")
+    (tmp_path / "updater.py").write_text("import subprocess, sys, time\n"
+                                         f"subprocess.Popen([sys.executable, r'{tmp_path / 'child.py'}', sys.argv[1]])\n"
+                                         "time.sleep(300)\n", encoding="utf-8")
+    tool.write_text(take + "try:\n    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)\nexcept OSError:\n    print('HELD')\n"
+                    "else:\n    print('FREE')\n", encoding="utf-8")
+
+    def plan(updater_id, stopped="true"):
+        got = ask(tmp_path, tool, f"-Stamped $true -MinHours 48 -HardStopped ${stopped} -UpdaterId {updater_id}")
+        return got[0]
+
+    def orphan(how):
+        """(the id of the dead updater, its child that lives)"""
+        pid.unlink(missing_ok=True)
+        up = subprocess.Popen([sys.executable, str(tmp_path / "updater.py"), how])
+        try:
+            for _ in range(600):
+                if pid.exists():
+                    break
+                time.sleep(0.1)
+            children.append(int(pid.read_text()))
+        finally:
+            up.kill()                                                     # the updater only, not its child
+            up.wait(30)
+        return up.pid, children[-1]
+
+    def end(child):
+        subprocess.run(["taskkill", "/PID", str(child), "/F"], capture_output=True, timeout=60)
+    children = []
+    try:
+        dead, child = orphan("hold")
+        assert plan(dead) == "S=0 W=alive"
+        assert re.fullmatch(r"20\S+Z,alive", (tmp_path / "last.late").read_text().strip())
+        end(child)
+        dead, child = orphan("no")
+        assert plan(dead) == "S=0 W=alive", "a process that lives is enough"
+        end(child)
+        _other, child = orphan("hold")                                    # it does not belong to the pass that is asked
+        assert plan(dead) == "S=0 W=alive", "a lock that is held is enough"
+        assert plan(dead, "false") == "S=45 W=", "only a killed pass is asked"
+        end(child)
+        assert plan(dead) == "S=45 W=", "nothing is left"
+    finally:
+        for child in children:
+            end(child)
+
+
+def ask(tmp_path, tool, how, seconds=120, now="([DateTime]::UtcNow)"):
+    """Get-BlsSyncPlan with a tool of the test, and the note when it says 0: (the answer, what was said)."""
+    tools = os.path.join(ROOT, "tools")
+    ps = (f". '{tools}\\cadence_decision.ps1'; . '{tools}\\bls_sync_step.ps1'\n$ErrorActionPreference = 'Stop'\n"
+          f"$script:BlsWordSeconds = {seconds}\n$say = {{ param($m) Write-Host ('SAID ' + $m) }}\n"
+          f"$n = Get-BlsSyncPlan -NowUtc {now} -SinceUtc ([DateTime]::UtcNow.AddMinutes(-10)) -Exe '{sys.executable}' "
+          f"-Script '{tool}' -OverdueFile '{tmp_path / 'overdue'}' -Say $say {how}\n'S=' + $n + ' W=' + $script:BlsSyncWhy\n"
+          f"if ($n -eq 0) {{ Write-BlsSyncLate -Path '{tmp_path / 'last'}' -Say $say }}")
+    (tmp_path / "t.ps1").write_text(ps, encoding="ascii")
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(tmp_path / "t.ps1")],
+                       capture_output=True, text=True, timeout=300)
+    return next((x for x in r.stdout.splitlines() if x.startswith("S=")), r.stdout + r.stderr), r.stdout
+
+
+@pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
+@pytest.mark.parametrize("how", ["-Stamped $false -MinHours 0 -HardStopped $false -UpdaterId 0",
+                                 "-Stamped $true -MinHours 48 -HardStopped $true -UpdaterId 999999"])
+def test_a_question_that_hangs_is_killed_and_no_sync_starts(tmp_path, how):
+    """The lock of the pass is held during the question."""
+    tool, pid = tmp_path / "tool.py", tmp_path / "pid"
+    tool.write_text(f"import os, time\nwith open(r'{pid}', 'w') as fh:\n    fh.write(str(os.getpid()))\ntime.sleep(300)\n", encoding="utf-8")
+    began = time.monotonic()
+    got, said = ask(tmp_path, tool, how, 5, "([DateTime]::Parse('2027-01-15T15:00:00Z').ToUniversalTime())")
+    assert got == "S=0 W=hung" and "had no answer in 5 s and was killed" in said and time.monotonic() - began < 200
+    assert "NOT STARTED: a question to its tool hung" in said and not (tmp_path / "overdue").exists()
+    assert re.fullmatch(r"20\S+Z,hung", (tmp_path / "last.late").read_text().strip())
+    left = subprocess.run(["tasklist", "/FI", f"PID eq {pid.read_text()}", "/NH"], capture_output=True, text=True, timeout=60).stdout
+    assert "python" not in left.lower(), "the program that hung is gone"
+
+
+@pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
+@pytest.mark.parametrize("body", ["raise SystemExit('no state')", "print('something else')"])
+def test_a_question_without_a_usable_answer_is_not_called_a_lack_of_time(tmp_path, body):
+    tool = tmp_path / "tool.py"
+    tool.write_text(body + "\n", encoding="utf-8")
+    got, said = ask(tmp_path, tool, "-Stamped $false -MinHours 20 -HardStopped $false -UpdaterId 0",
+                    now="([DateTime]::Parse('2027-01-15T15:00:00Z').ToUniversalTime())")
+    assert got == "S=0 W=unasked" and "gave no usable answer" in said and not (tmp_path / "overdue").exists()
+    assert re.fullmatch(r"20\S+Z,unasked", (tmp_path / "last.late").read_text().strip())
+
+
+@pytest.mark.parametrize("held,word", [(False, "FREE"), (True, "HELD")])
+def test_the_word_about_the_writer_lock(w, monkeypatch, capsys, held, word):  # noqa: F811
+    @contextlib.contextmanager
+    def session():
+        if held:
+            raise bp.catalog_path.CutoverRefused("refused: another process holds the catalogue writer lock")
+        yield
+    monkeypatch.setattr(bp.catalog_path, "write_session", session)
+    capsys.readouterr()
+    assert bp.main(["free", "--store", str(w.store), "--out", str(w.tmp / "out")]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == word
+
+
 def test_the_launcher_runs_the_step_inside_the_lock_and_only_after_t0():
     with open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig") as fh:
         src = fh.read()
@@ -500,8 +619,9 @@ def test_the_launcher_runs_the_step_inside_the_lock_and_only_after_t0():
     assert src.count("Invoke-BlsSync") == 1
     gate = src.rindex("\nif (", 0, i)
     assert "$syncMin = Get-BlsSyncPlan -NowUtc ([DateTime]::UtcNow) -Stamped $decision.Stamp -MinHours $MinHours `\n" in src[gate:i]
+    assert "-HardStopped $hardStopped -UpdaterId $proc.Id -SinceUtc $updaterStart `\n" in src[gate:i]
     assert "-Say ${function:Say}\n            if ($syncMin -gt 0) {\n" in src[gate:i]
     assert "            } else {\n                Write-BlsSyncLate -Path $syncResult " in src[i:]
-    assert src[gate + 1:].startswith("if ($selfHosted) {\n    if (-not $hardStopped) {\n        try {\n")
+    assert src[gate + 1:].startswith("if ($selfHosted) {\n    if ($IfDue -or $BlsSync) {\n        try {\n")
     assert src.index("Set-Content -Path $stampFile", src.index("$decision = ")) < i < src.rindex("\nRelease-LocalHeavyLock\n")
     assert src.count("\n}\nRelease-LocalHeavyLock\n", gate) == 1, "the lock is released right after the step"
