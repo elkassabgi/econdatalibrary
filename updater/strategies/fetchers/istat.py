@@ -316,9 +316,9 @@ def _tcp_reachable(base: str) -> bool:
     _pacer.started(tok, clock=time)
     try:
         socket.create_connection((host, port), timeout=timeout).close()
-        ok, what = True, "tcp-open"
+        ok, what, own_line = True, "tcp-open", False
     except OSError as e:
-        ok, what = False, f"tcp-{type(e).__name__}"
+        ok, what, own_line = False, f"tcp-{type(e).__name__}", _state.own_line_is_down(e)
         if timeout < _TCP_PROBE_TIMEOUT and isinstance(e, (socket.timeout, TimeoutError)):
             _pacer.outcome(tok, "window_end", time.time() - t0)
             raise _WindowEnd(f"TCP probe cut at the margin before the run ceiling after {timeout:.0f} s") from e
@@ -329,7 +329,7 @@ def _tcp_reachable(base: str) -> bool:
             _state.sdmx_seen(False, clock=time)
     elif ok:
         _state.contact(clock=time)
-    elif what != "tcp-gaierror":                 # a name that does not resolve is a fault on our side
+    elif not own_line:                           # a fault on our side of the line is not a closed host
         _state.closed("updater", clock=time)
     return ok
 

@@ -340,11 +340,7 @@ def _is_main_host(host: str) -> bool:
     return _pacer.host_of(host) == "esploradati.istat.it"
 
 
-def _own_line_is_down(e: BaseException) -> bool:
-    """A name that does not resolve or a network that is not reachable is a fault on our side of the line."""
-    text = f"{type(e).__name__} {e}"
-    return isinstance(e, socket.gaierror) or any(w in text for w in (
-        "NameResolutionError", "getaddrinfo failed", "WinError 10051", "WinError 10065", "Network is unreachable"))
+_own_line_is_down = _state.own_line_is_down
 
 
 def _note_reply(host: str = "esploradati.istat.it") -> None:
@@ -1463,12 +1459,14 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
             _FLOW_DEADLINE, _REQ_TIMEOUT = None, TIMEOUT
             dry = 0 if _ANSWERS != answers else dry + 1
 
-        if _BUDGET_HIT and (method == "none" or not store or step == 0):
+        hung = [g for g in _GAPS if g.endswith(": timeout")]      # a refused window is an answer about it; this is none
+        if (_BUDGET_HIT and (method == "none" or not store)) or (step == 0 and (_BUDGET_HIT or hung)):
             # Ran out of budget, not out of options. Recording this as UNRECOVERABLE
             # would be a false verdict that permanently retires a flow whose only sin
             # is being slow, so leave it untouched: no done, no unrec. It comes again after
             # those with fewer tries, with more time. What a SHORT first try got of it is not
-            # written: a file with gaps would then wait a week for its next turn.
+            # written: a file with gaps would then wait a week for its next turn. The windows that hung count
+            # too: when the last one ends just before the time is over, no later request sees the end.
             # Clear any stale UNRECOVERABLE verdict. Before the budget existed, a slow
             # flow that exhausted its retries was recorded as unrecoverable — a false
             # verdict this branch now knows to be wrong. Leaving the old entry would
@@ -1477,7 +1475,8 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
             if unrec.pop(fid, None) is not None:
                 _save_json(UNREC_PATH, unrec)
                 log(f"  cleared stale UNRECOVERABLE verdict on {fid} (it is slow, not broken)")
-            log(f"  BUDGET ({budget // 60} min) exhausted on {fid} — deferred "
+            log(f"  BUDGET ({budget // 60} min) exhausted on {fid} — deferred " if _BUDGET_HIT else
+                f"  {fid}: {len(hung)} window(s) timed out in the short first try — deferred "
                 f"to the next run, NOT marked unrecoverable")
             note_gaps(fid, gaps, None)
             n_deferred += 1

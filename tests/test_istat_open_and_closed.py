@@ -226,6 +226,89 @@ def test_slow_flows_alone_do_not_stop_the_work(rig):
     assert max(rig.clock.slept) < 60 and len([e for e in rig.net() if m.SMALL_PATH in str(e[2])]) == 1 + 2
 
 
+@pytest.mark.parametrize("fault", ["disk", "nothing"])
+def test_a_state_that_cannot_be_written_is_kept_in_memory(rig, fault):
+    rig.server(["1_1_A"], windows=[(40, 99)], end_h=6)
+    if fault == "disk":
+        real = os.replace
+
+        def full(a, b):
+            if str(b).endswith(state.NAME):
+                raise OSError(28, "No space left on device")
+            real(a, b)
+        rig.mp.setattr(os, "replace", full)
+    else:
+        rig.mp.setattr(state, "_save", lambda d: None)
+    assert rig.run() == "cut"
+    n = [e for e in rig.net() if e[1] == "esploradati.istat.it"]
+    assert 2 <= len(n) <= 14, "one look each 30 minutes"
+    assert state.load()["looks"] >= len(n) - 1, "the last one is cut by the end of the test"
+
+
+def test_the_memory_ends_when_the_file_can_be_written_again(rig):
+    save = state._save
+    rig.mp.setattr(state, "_save", lambda d: False)
+    state.closed("x", clock=rig.clock)
+    assert state.load()["looks"] == 1 and state._key() in state._UNSAVED
+    rig.mp.setattr(state, "_save", save)
+    state.closed("x", clock=rig.clock)
+    assert state.load()["looks"] == 2 and state._key() not in state._UNSAVED
+
+
+OWN_LINE = [socket.gaierror(11001, "getaddrinfo failed"), OSError(10051, "unreachable network"),
+            OSError(101, "Network is unreachable"), OSError(113, "No route to host")]
+
+
+@pytest.mark.parametrize("e", OWN_LINE, ids=str)
+def test_one_rule_says_what_is_a_fault_of_our_own_line(e):
+    assert state.own_line_is_down(e) and m._own_line_is_down is state.own_line_is_down
+    for other in (TimeoutError("timed out"), ConnectionRefusedError("refused"), OSError(10060, "timed out")):
+        assert not state.own_line_is_down(other)
+
+
+@pytest.mark.parametrize("e", OWN_LINE, ids=str)
+def test_the_updater_does_not_call_a_fault_of_our_line_a_closed_host(rig, updater, e):
+    rig.server([], windows=[])
+
+    def connect(addr, timeout=None):
+        raise e
+    rig.mp.setattr(socket, "create_connection", connect)
+    updater.update(None, None)
+    assert "closed_until" not in state.load()
+
+
+def test_a_first_try_with_a_hanging_last_window_writes_no_file(rig):
+    """The window ends inside the two minutes, so no later request sees the end of the time."""
+    rig.server(["1_1_A"])
+    tried = []
+
+    def pull(flow, max_size=None):
+        m._GAPS.clear()
+        tried.append(flow["id"])
+        if len(tried) == 1:
+            rig.clock.t += 95
+            m._GAPS.append("2023: timeout")
+            assert not (rig.out / "1_1_A.parquet").exists()
+        return {("k", m.dt.date(2019, 12, 31)): 1.0}, "year", ""
+    rig.mp.setattr(m, "pull_flow", pull)
+    assert rig.run() == "done"
+    assert not (rig.out / "1_1_A.parquet").exists() and rig.tries()["1_1_A"]["n"] == 1
+    assert rig.run() == "done"
+    assert (rig.out / "1_1_A.parquet").exists() and len(tried) == 2
+
+
+def test_a_first_try_with_a_refused_window_writes_its_file(rig):
+    """A refusal is not the fault of the short time, so a longer try has no better chance."""
+    rig.server(["1_1_A"])
+
+    def pull(flow, max_size=None):
+        m._GAPS[:] = ["2003: http403"]
+        return {("k", m.dt.date(2019, 12, 31)): 1.0}, "year", ""
+    rig.mp.setattr(m, "pull_flow", pull)
+    assert rig.run() == "done"
+    assert (rig.out / "1_1_A.parquet").exists() and "1_1_A" in json.loads((rig.out / m.GAPS_FILE).read_text())
+
+
 def test_flows_that_answer_do_not_lead_to_the_question(rig):
     rig.server([f"{i}_1_DF" for i in range(10)])
     assert rig.run() == "done"
