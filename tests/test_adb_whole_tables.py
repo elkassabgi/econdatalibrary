@@ -33,7 +33,7 @@ class Adb:
 
     def __init__(self):
         self.t = {n: {(f"I_{n}", "PHI"): {2023: 1.0, 2024: 2.0}} for n in adb.TABLES}
-        self.bad, self.asked, self.unit = {}, [], {}
+        self.bad, self.asked, self.unit, self.mult = {}, [], {}, {}
 
     def get(self, url, headers=None, timeout=None):
         assert url.startswith("https://kidb.adb.org/api/v5/") and url.endswith("/A..?format=sdmx-csv"), url
@@ -41,7 +41,7 @@ class Adb:
         self.asked.append(name)
         if name in self.bad:
             return Reply(*self.bad[name])
-        return Reply(200, HEAD + "".join(f'ADB:DF_{name}(1.0),A,{i},{e},{y},{v},{self.unit.get(i, "USD")},6,1,"a note, with a comma"\n'
+        return Reply(200, HEAD + "".join(f'ADB:DF_{name}(1.0),A,{i},{e},{y},{v},{self.unit.get(i, "USD")},{self.mult.get((i, e), 6)},1,"a note, with a comma"\n'
                                          for (i, e), s in self.t[name].items() for y, v in s.items()))
 
 
@@ -270,6 +270,24 @@ def test_of_two_new_codes_the_numbers_choose(world):
     assert got[old, "TON"] == have and "1 series fit neither of the two new codes" in r.error
 
 
+def test_a_change_of_the_multiplier_is_listed_and_named(world):
+    world.put("EO_NA", {GDP: {2003: 1000.0}})
+    world.t["NA"] = {GDP: {2003: 1000.0}, ("NGDP_XDC", "HKG"): {2003: 7.0}}
+    r = adb.update(None, None)
+    kept = json.load(open(world.dir / "_units.json"))
+    assert (kept["NGDP_XDC:PHI"], kept["NGDP_XDC:HKG"]) == ("USD 6", "USD 6")            # also a series that is not in our store
+    assert not (world.dir / "_unit_changes.json").exists() and "another unit" not in r.error       # the first time nothing is known
+    world.t["NA"][GDP], world.mult = {2003: 1.0}, {GDP: 9}
+    r = adb.update(None, None)
+    assert "1 series of ADB have another unit or multiplier" in r.error
+    assert json.load(open(world.dir / "_unit_changes.json"))["NGDP_XDC:PHI"][:2] == ["USD 6", "USD 9"]
+    assert json.load(open(world.dir / "_units.json"))["NGDP_XDC:PHI"] == "USD 9"
+    del world.t["NA"][GDP]                               # a series without an answer keeps its last unit
+    r = adb.update(None, None)
+    assert "another unit" not in (r.error or "") and json.load(open(world.dir / "_units.json"))["NGDP_XDC:PHI"] == "USD 9"
+    assert len(json.load(open(world.dir / "_unit_changes.json"))) == 1
+
+
 def test_a_short_answer_is_not_used(world):
     world.put("EO_NA", {GDP: {y: 1.0 for y in range(2000, 2011)}})
     world.t["NA"] = {GDP: {y: 1.0 for y in range(2000, 2011)}}
@@ -289,4 +307,4 @@ def test_of_two_values_for_one_year_the_one_with_more_digits_is_taken():
     row = "x,A,SI_POV_DDAY,ARM,2001,{},PCT,0,1,\n"
     for order in (("24.1", "24.141234"), ("24.141234", "24.1")):
         assert adb._parse(HEAD + "".join(row.format(v) for v in order)) == (
-            {("SI_POV_DDAY", "ARM"): {dt.date(2001, 12, 31): 24.141234}}, {("SI_POV_DDAY", "ARM"): "PCT"})
+            {("SI_POV_DDAY", "ARM"): {dt.date(2001, 12, 31): 24.141234}}, {("SI_POV_DDAY", "ARM"): "PCT 0"})

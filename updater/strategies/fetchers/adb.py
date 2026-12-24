@@ -23,6 +23,10 @@ NOW. ADB gives each of its 15 top tables whole in one request ("A.." = annual, a
     does not give on the new level. Old and new numbers side by side would show a false step, and no program takes rows out. So
     the series stays whole as it was, _new_base.json lists it with the years and the ratio, the note of the pass counts it, and
     a person decides.
+  - THE UNIT IS NOT IN THE NUMBER. ADB sends a unit and a multiplier (a power of 10) for each series, and they differ between
+    economies: 1,000 can be thousands or millions of dollars. _units.json keeps both as ADB sent them; the catalogue takes the
+    public unit from there. A change is listed in _unit_changes.json with its day, because the public unit is then not true any
+    more until a person renews it.
   - An answer much shorter than the largest one until now (_tables.json) is not used.
   - The names of the changed series are kept in _changed.json before each file is written, until the pass is finished: a pass that is stopped
     after 30 of 54 files must not leave 30 files whose CSVs nobody makes.
@@ -60,7 +64,8 @@ TIMEOUT = 180
 BAN_COOLDOWN = 90     # seconds to wait after a 403 "temporarily banned" (a rate limit, not a refusal)
 SHORT = 0.8           # an answer with less than this share of the values of the largest one until now is not used
 SIZES, WAITING, CHANGED = "_tables.json", "_new_base.json", "_changed.json"
-COLUMNS = {"INDICATOR", "ECONOMY_CODE", "TIME_PERIOD", "OBS_VALUE", "UNIT"}
+UNITS, UNIT_CHANGES = "_units.json", "_unit_changes.json"
+COLUMNS = {"INDICATOR", "ECONOMY_CODE", "TIME_PERIOD", "OBS_VALUE", "UNIT", "UNIT_MULT"}
 
 ECONOMIES = {"NAU": "NRO"}      # ADB's code of Nauru (its name in the list is now Naoero)
 # our indicator code: the codes that ADB uses now. The second one is for economies whose accounts follow the older manual.
@@ -119,7 +124,7 @@ def _parse_tp(s: str) -> dt.date | None:
 
 
 def _parse(text: str) -> tuple[dict, dict] | None:
-    """({(indicator, economy): {date: value}}, {(indicator, economy): unit}) of one SDMX-CSV answer; None if it is not that
+    """({(indicator, economy): {date: value}}, {(indicator, economy): "unit multiplier"}) of one SDMX-CSV answer; None if it is not that
     table (ADB sends its error messages as XML with status 200). ADB gives some values twice, once rounded: the one with more
     digits is taken."""
     rdr = csv.DictReader(io.StringIO(text))
@@ -137,7 +142,7 @@ def _parse(text: str) -> tuple[dict, dict] | None:
             continue
         digits[k, d] = len(raw)
         out.setdefault(k, {})[d] = v
-        unit[k] = row["UNIT"] or ""
+        unit[k] = f'{row["UNIT"] or "-"} {row["UNIT_MULT"] or 0}'      # "USD 6" = millions of US dollars
     return out, unit
 
 
@@ -257,6 +262,20 @@ def _pull(out_dir: str, tally: Tally) -> tuple[dict, dict, bool]:
     return now, units, came == len(TABLES)
 
 
+def _keep_units(out_dir: str, units: dict) -> int:
+    """Write the units of this pass and list each one that is not the one of the pass before. (number of changes)."""
+    path = os.path.join(out_dir, UNITS)
+    was = _json(path)
+    now = {**was, **{f"{i}:{e}": u for (i, e), u in units.items()}}
+    moved = {k: [was[k], u, dt.date.today().isoformat()] for k, u in now.items() if k in was and was[k] != u}
+    if moved:                                            # the list first: a stop between the two writes only lists them again
+        _write_json(os.path.join(out_dir, UNIT_CHANGES), {**_json(os.path.join(out_dir, UNIT_CHANGES)), **moved})
+        print(f"[adb] unit or multiplier changed ({len(moved)}): " + ", ".join(f"{k} {a} -> {b}" for k, (a, b, _d) in sorted(moved.items())), flush=True)
+    if now != was:
+        _write_json(path, now)
+    return len(moved)
+
+
 def _renew(path: str, now: dict, units: dict, seen: dict, book) -> tuple[int, str | None, int, dict]:
     """One stored file. (rows of the file after it, last date, new rows, {series: (last changed date, last date)}).
     book() gets the last one before the write: a pass that stops after the write must not lose the names."""
@@ -274,9 +293,10 @@ def _renew(path: str, now: dict, units: dict, seen: dict, book) -> tuple[int, st
         seen["held"].add(at)
         got = now[at]
         only = [d for d in have if d not in got]
-        factor = _new_base(ind, units.get(at, ""), have, got) if only else None
+        name = units.get(at, "").split(" ")[0]
+        factor = _new_base(ind, name, have, got) if only else None
         if factor:
-            seen["waiting"][k] = {"new_to_old": round(factor, 6), "unit": units.get(at, ""), "years_only_here": sorted(d.isoformat() for d in only)}
+            seen["waiting"][k] = {"new_to_old": round(factor, 6), "unit": name, "years_only_here": sorted(d.isoformat() for d in only)}
             continue
         diff = [d for d, v in got.items() if have.get(d) != v]
         if diff:
@@ -306,6 +326,7 @@ def update(unit, since) -> Result:
     changed = _json(os.path.join(out_dir, CHANGED))      # of a pass that was stopped; {} after a finished one
     left = bool(changed)
     now, units, all_came = _pull(out_dir, tally)
+    unit_moved = _keep_units(out_dir, units)
     total, last, cursors, note = 0, None, {}, ""
     seen = {"held": set(), "still": {}, "waiting": {}}
 
@@ -357,6 +378,8 @@ def update(unit, since) -> Result:
     res = finalize(tally, total, last or since, source=SOURCE, series_cursors=cursors,
                    empty_window_floor=len(files) + len(TABLES))
     res.changed_keys = changed
+    if unit_moved:
+        note = "; ".join(filter(None, (f"{unit_moved} series of ADB have another unit or multiplier: renew the public units ({UNIT_CHANGES})", note)))
     if note:
         res.error = f"{res.error}; {note}"
     if changed and res.status == "no_change":            # only the names of the stopped pass: their CSVs are still to be made
