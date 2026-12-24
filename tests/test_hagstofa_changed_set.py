@@ -403,14 +403,12 @@ def test_negative_control_an_unlisted_table_is_derived(tmp_path, monkeypatch):
 
 def test_the_shipped_quarantine_lists_the_measured_tables():
     from updater.strategies.fetchers._hagstofa_quarantine import QUARANTINE
-    assert H.QUARANTINE is QUARANTINE and len(QUARANTINE) == 32
+    assert H.QUARANTINE is QUARANTINE and len(QUARANTINE) == 3
     by_table = {p.split(":")[-1]: (p, ev) for p, ev in QUARANTINE.items()}
-    for t in ("SKO02102.px", "UMH31220.px", "UMH31230.px", "UMH31101.px", "UMH31107.px"):
-        assert t in by_table, t
+    assert set(by_table) == {"SJA01101.px", "SJA01102.px", "UTA06203.px"}
     # equal to the publisher in every cell on 2026-12-24 (whole load beside the store)
     for t in ("THJ05151.px", "THJ05171.px", "THJ05251.px", "THJ05271.px", "UTA04010.px"):
         assert t not in by_table, t
-    assert "OFFSET" in by_table["SKO02102.px"][1] and "RESCALE" in by_table["UMH31230.px"][1]
     for p, ev in QUARANTINE.items():
         assert H._table_of(p) == p and p.startswith("ICE:"), p           # a table prefix, as the fold makes
         assert ev.strip() and "E3 2026-10-24" in ev, (p, ev)              # every entry carries its evidence
