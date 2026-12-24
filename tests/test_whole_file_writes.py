@@ -240,7 +240,8 @@ def noaa(tmp_path, monkeypatch):
                 info = tarfile.TarInfo(sid + ".csv")
                 info.size = len(text)
                 tf.addfile(info, io.BytesIO(text.encode()))
-        body["tar"] = buf.getvalue()[:-40] if short else buf.getvalue()
+        whole = buf.getvalue()                    # cut in the middle: the last bytes can be only the zeros after the data
+        body["tar"] = whole[:len(whole) // 2] if short else whole
         tally = F.Tally()
         return F._stream_dataset("gsom", _S(), {}, tally)
     run.dir, run.F = out, F

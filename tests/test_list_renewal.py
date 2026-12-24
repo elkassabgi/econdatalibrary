@@ -383,10 +383,3 @@ def test_from_the_heartbeat_to_the_mail(scb, monkeypatch, tmp_path):
         f.write("{x")
     assert "unreadable" in guard_heartbeat._list_renewal_beat()
     assert send_digest.list_renewal_lines({"unreadable": "x"}, NOW) == []
-
-
-def test_the_launcher_starts_it_after_the_small_pass_only_and_after_the_lock_is_given_back():
-    src = open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig").read().replace("\r\n", "\n")
-    at = src.index("'updater.list_renewal'")
-    assert src.rindex("\nif ($passName -eq 'small') {", 0, at) > src.index("\nRelease-LocalHeavyLock\n")
-    assert src.count("'updater.list_renewal'") == 1

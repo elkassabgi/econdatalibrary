@@ -7,7 +7,7 @@ again and compares.
     python -m updater.list_renewal            one publisher, the one whose turn it is; at most one try in 20 hours
     python -m updater.list_renewal --source scb       that one, now
 
-WHEN. Once a day, after the small pass (tools/run_local_heavy.ps1). A list is due when it is DUE_DAYS old. A round that is
+WHEN. Once a day, after the small pass (the self-hosting launcher starts it; nothing does before). A list is due when it is DUE_DAYS old. A round that is
 not at its end (ssb goes in slices) goes on the next day, as long as its last try read a folder. Else the publisher that
 waited longest since its last TRY goes first, and one that failed waits RETRY_DAYS, so it does not keep the others back. With
 ssb in up to 6 slices no list gets older than 14 days, if no try fails.
