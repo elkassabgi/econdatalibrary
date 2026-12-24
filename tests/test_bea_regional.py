@@ -250,7 +250,7 @@ def test_the_build(tmp_path, capsys, monkeypatch):
     b = json.load(open(os.path.join(out, "_build.json"), encoding="utf-8"))["CAX1"]
     assert b["old"] == {"stored": 8, "same": 3, "other_number": 1, "empty_now": 2, "empty_now_was_not_zero": 1, "number_now": 1,
                         "not_in_new": 1, "not_in_new_was_not_zero": 0}
-    assert b["keep_stored"] is False
+    assert b["keep_stored"] is False and b["compared"] is True
     assert (b["lines"], b["periods"], b["series"], b["rows"], b["marks"]) == (3, 5, 2, 10, 2)
     assert b["sha256"] == B.sha256(os.path.join(out, "CAX1.parquet"))
     assert pq.read_table(os.path.join(out, "_series", "CAX1.parquet")).num_rows == 2
@@ -271,10 +271,29 @@ def test_an_older_edition_never_replaces_a_stored_table(tmp_path, capsys, monkey
     assert B.main([*run, "--out", new + "2", "--keep-stored", "CAX1"]) == 0
     assert sorted(os.listdir(new + "2")) == ["_build.json", "_older", "_series"]
     assert sorted(os.listdir(os.path.join(new + "2", "_older"))) == ["CAX1.parquet", "_series"]
+    for bad in (["--keep-stored", "CAX11"], ["--not-stored", "CAX11"], ["--not-stored", "CAX1"]):
+        with pytest.raises(SystemExit, match="no such table, or it has a stored copy: .'CAX11?'"):
+            B.main([*run, "--out", new + "3", *bad])
     assert json.load(open(os.path.join(new + "2", "_build.json"), encoding="utf-8"))["CAX1"]["keep_stored"] is True
     for bad in (["--old", old], ["--old-day", "2026-06-30"], ["--keep-stored", "CAX1"]):
         with pytest.raises(SystemExit, match="belong together"):
             B.main(["--zips", zips, "--out", str(tmp_path / "x"), *bad])
+
+
+@pytest.mark.parametrize("with_old", [True, False])
+def test_a_table_that_was_not_compared_fails_the_build(tmp_path, capsys, monkeypatch, with_old):
+    """A wrong folder, a lost copy or no --old must not open the guard (review of 2026-12-24)."""
+    monkeypatch.setattr(R, "EXPECTED", frozenset(["CAX1"]))
+    zips, old = str(tmp_path / "z"), str(tmp_path / "old")
+    _zip(zips, GOOD.replace("December  2, 2026-- new statistics for 2025.", "July 31, 2024."))
+    os.makedirs(old)
+    run = ["--zips", zips, *(["--old", old, "--old-day", "2026-06-30"] if with_old else [])]
+    assert B.main([*run, "--out", str(tmp_path / "a")]) == 1
+    out = capsys.readouterr().out
+    assert "STOPPED: not compared" in out and out.rstrip().endswith(": ['CAX1']")
+    assert not os.path.exists(tmp_path / "a" / "_build.json")
+    assert B.main([*run, "--out", str(tmp_path / "b"), "--not-stored", "CAX1"]) == 0
+    assert json.load(open(tmp_path / "b" / "_build.json", encoding="utf-8"))["CAX1"]["compared"] is False
 
 
 SAME = {"stored": 9, "same": 9, "other_number": 0, "empty_now": 3, "empty_now_was_not_zero": 0, "number_now": 0, "not_in_new": 4,
@@ -302,7 +321,7 @@ def test_a_refused_table_or_a_part_leaves_no_build_file(tmp_path, capsys, monkey
     _zip(zips)
     _zip(zips, GOOD.replace("CAX1", "CAX2").replace(",(NM),(L)", ",(NM),(Q)"), MEMBER.replace("CAX1", "CAX2"), "CAX2.zip")
     assert B.main(["--zips", zips, "--out", str(tmp_path / "a")]) == 1 and "REFUSED CAX2" in capsys.readouterr().out
-    assert B.main(["--zips", zips, "--out", str(tmp_path / "b"), "--only", "CAX1"]) == 4
+    assert B.main(["--zips", zips, "--out", str(tmp_path / "b"), "--only", "CAX1", "--not-stored", "CAX1"]) == 4
     assert not any(os.path.exists(tmp_path / x / "_build.json") for x in "ab")
     for only in (["CAX7"], []):
         with pytest.raises(SystemExit):

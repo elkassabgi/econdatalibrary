@@ -1,7 +1,7 @@
 """Build the BEA Regional tables from BEA's zip files into a NEW, EMPTY folder. It changes no store, catalogue or website.
 
     python tools/build_bea_regional.py --zips FOLDER --out NEW [--old COPIES --old-day YYYY-MM-DD [--keep-stored TABLE ...]]
-                                       [--only TABLE ...]
+                                       [--not-stored TABLE ...] [--only TABLE ...]
 
 NEW gets <table>.parquet (series_key, obs_date, value, value_note), _series/<table>.parquet (the names for the titles) and, only
 when every table was built, _build.json: for each table lines, periods, series, rows, release, sha256 of the file.
@@ -14,8 +14,10 @@ the 19 PRGDP tables were of July 2024 and those of TASUMMARY1 and 2 of November 
 have 2023). A table whose zip was released before that day AND that would lose or change a stored number other than 0 is an
 OLDER EDITION: it goes to _older/ and never to NEW, and the build fails with its name. --keep-stored names the tables for which
 that is known: the stored table stays, as a whole. Two editions are never mixed in one table.
+A table without a stored copy was not compared: nobody knows if its zip is older. The build fails and names it, also when there
+is no --old at all. --not-stored names the tables that the store really does not have; _build.json marks them "compared": false.
 
-EXIT CODE: 0 = all tables. 1 = a table was refused, or is an older edition and not in --keep-stored, or the tables in the zips are not the EXPECTED ones (nothing is built). 4 = --only: a part, no _build.json."""
+EXIT CODE: 0 = all tables. 1 = a table was refused, or is an older edition and not in --keep-stored, or was not compared and is not in --not-stored, or the tables in the zips are not the EXPECTED ones (nothing is built). 4 = --only: a part, no _build.json."""
 from __future__ import annotations
 
 import argparse
@@ -83,6 +85,7 @@ def main(argv=None) -> int:
     ap.add_argument("--old")
     ap.add_argument("--old-day", type=dt.date.fromisoformat)
     ap.add_argument("--keep-stored", nargs="*", default=[])
+    ap.add_argument("--not-stored", nargs="*", default=[])
     ap.add_argument("--only", nargs="*")
     a = ap.parse_args(argv)
     if (a.old is None) != (a.old_day is None) or (a.keep_stored and a.old is None):
@@ -98,13 +101,17 @@ def main(argv=None) -> int:
     elif set(where) != R.EXPECTED:
         print(f"NOTHING BUILT: not in the zips: {sorted(R.EXPECTED - set(where))}; not expected: {sorted(set(where) - R.EXPECTED)}")
         return 1
+    wrong = sorted((set(a.keep_stored) | set(a.not_stored)) - R.EXPECTED)
+    wrong += [t for t in a.not_stored if a.old and os.path.exists(os.path.join(a.old, t + ".parquet"))]
+    if wrong:
+        sys.exit(f"--keep-stored or --not-stored: no such table, or it has a stored copy: {wrong}")
     if a.old:
         gone = sorted(f[:-8] for f in os.listdir(a.old) if f.endswith(".parquet") and f[:-8] not in where)
         print(f"stored tables without a new one: {gone}", flush=True)
     os.makedirs(os.path.join(a.out, "_series"), exist_ok=True)
     if os.listdir(a.out) != ["_series"] or os.listdir(os.path.join(a.out, "_series")):
         sys.exit(f"--out {a.out} is not empty")
-    done, refused, older = {}, [], []
+    done, refused, older, alone = {}, [], [], []
     for t in sorted(where):
         try:
             d = R.read_table(*where[t])
@@ -119,7 +126,10 @@ def main(argv=None) -> int:
                    "no_number": d["no_number"], "marks": d["rows"].column("value").null_count, "title": d["title"],
                    "release": d["release"], "sha256": sha256(path)}
         old = os.path.join(a.old, t + ".parquet") if a.old else None
-        if old and os.path.exists(old):
+        done[t]["compared"] = bool(old and os.path.exists(old))
+        if not done[t]["compared"]:
+            alone.append(t)
+        else:
             done[t]["old"] = compare(old, path, t)
             done[t]["keep_stored"] = is_older(d["release"], done[t]["old"], a.old_day)
             if done[t]["keep_stored"]:
@@ -135,7 +145,10 @@ def main(argv=None) -> int:
     unknown = sorted(set(older) - set(a.keep_stored))
     if unknown:
         print(f"STOPPED: older editions that --keep-stored does not name: {unknown}")
-    if refused or unknown:
+    silent = sorted(set(alone) - set(a.not_stored))
+    if silent:
+        print(f"STOPPED: not compared, no stored copy in {a.old or '(no --old)'}: {silent}")
+    if refused or unknown or silent:
         return 1
     if a.only is not None:
         return 4
