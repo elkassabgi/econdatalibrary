@@ -378,6 +378,9 @@ def finish(source: str, tool: str, started: str, owed, written, skipped=(), whol
         print(f"NOT COMPLETE: {source} keeps its debt. The ids are in {missing_path(source)}, e.g. {missing[:3]}",
               flush=True)
         return 1
+    if whole and none and not owed & written:
+        print(f"NO PROOF: no CSV of {source} was written, and no series has a number. A fault of the reader looks the same: "
+              f"{source} keeps its debt", flush=True)
     if proved:
         tmp = f"{proof_path(source)}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:

@@ -1120,6 +1120,7 @@ def test_the_bulk_csv_tool_refuses_bea_and_health_names_the_right_one(tmp_path, 
         text = " ".join(rows[sid]["attention"])
         assert f"core.derive_csv --bucket econ-data --source {sid} --only all" in text and "--clear-owed-only" in text
         assert f"derive_csv_bulk.py --source {sid};" not in text
+        assert f"let no {sid} pass run beside it" in text
 
 
 def test_the_clear_of_a_full_debt_gives_the_next_pass_each_id_whose_mark_is_not_right(tmp_path, monkeypatch, capsys):

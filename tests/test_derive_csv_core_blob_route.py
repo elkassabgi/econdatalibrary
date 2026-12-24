@@ -147,10 +147,11 @@ def test_a_real_error_beside_it_still_gives_no_proof(core_run, monkeypatch, work
         assert f.read() == "zz:c\n"
 
 
-def test_a_source_that_shows_no_number_at_all_gives_no_proof(core_run, monkeypatch):
+def test_a_source_that_shows_no_number_at_all_gives_no_proof(core_run, monkeypatch, capsys):
     monkeypatch.setattr(dc, "_series_csv_bytes", _no_number)
     core_run(Store(), "--only", "all")
     assert csv_proof.started_of("zz") is None, "nothing was written: a fault of the reader looks the same"
+    assert "NO PROOF" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("part", [(), ("--allow-stale-mirror",), ("--only", "all", "--shard", "0/1"),
