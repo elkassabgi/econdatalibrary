@@ -645,6 +645,28 @@ def test_a_crash_of_the_drain_after_the_unit_loop_is_shown(fed, monkeypatch):
     assert fed.state.csv_drain_crashes() == [] and fed.state.csv_retries("fed_board") == []
 
 
+@pytest.mark.parametrize("where, line", [("_drain_derive_and_book", "csv retry drain FAILED for fed_board - "),
+                                         ("_drain_rotation_day", "csv retry drain after the unit loop FAILED - ")])
+def test_the_leftover_drain_shows_no_request_query(fed, monkeypatch, capsys, where, line):
+    """Both lines go to the public log; the record of the crash goes to health and to the mail."""
+    fed.run()
+    fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+    value = "Planted0" * 40                     # longer than each cut, so the rule must come before the cut
+
+    def crash(*_a, **_k):
+        raise RuntimeError(f"GET https://api.example.org/x?key={value} no answer")
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, where, crash)
+        capsys.readouterr()
+        assert fed.run()[0] == "no_change"
+    out = capsys.readouterr().out
+    assert f"{line}RuntimeError('GET https://api.example.org/x?[query removed] no answer')" in out
+    [row] = fed.state.csv_drain_crashes()
+    assert row["reason"] == ("RuntimeError" if where == "_drain_rotation_day" else
+                             "RuntimeError: GET https://api.example.org/x?[query removed] no answer")
+    assert "Planted0" not in out
+
+
 def test_fed_board_a_broken_release_does_not_take_the_csvs_of_the_others(fed):
     fed.published["B"] = ("h1", [])
     assert fed.run() == ("partial", ["A", "B"], ["fed_board:A:x", "fed_board:A:y"])

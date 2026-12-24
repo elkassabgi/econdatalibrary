@@ -3359,8 +3359,8 @@ def _leftover_turn(units, sid, blob, store, deadline, budget, margin, per_source
     except BaseException as e:                                   # noqa: BLE001 - one source's drain, never the pass
         err = e
         try:
-            print(f"[orchestrator] csv retry drain FAILED for {sid} - {ascii(e)[:300]}; its ids stay queued, "
-                  f"the pass goes on", flush=True)
+            print(f"[orchestrator] csv retry drain FAILED for {sid} - {no_request_query(ascii(e))[:300]}; "
+                  f"its ids stay queued, the pass goes on", flush=True)
         except Exception:                                        # noqa: BLE001
             pass
         _note_drain_crash(store, sid, e)
@@ -5274,8 +5274,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as e:                       # noqa: BLE001 - the drain never ends a pass that ran
-            print(f"[orchestrator] csv retry drain after the unit loop FAILED - {ascii(e)[:300]}; nothing it did "
-                  f"is recorded on any unit, the queued ids stay queued", flush=True)
+            print(f"[orchestrator] csv retry drain after the unit loop FAILED - "
+                  f"{no_request_query(ascii(e))[:300]}; nothing it did is recorded on any unit, "
+                  f"the queued ids stay queued", flush=True)
             _note_drain_crash(store, CSV_DRAIN_ALL, e)
         coverage_dates.flush(store, _catalogue_file, "csv retry drain")
     if not_due:
