@@ -196,20 +196,20 @@ sources:
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
     attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
   fao_ga:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Crop Residues (domain GA)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "FAO. FAOSTAT: Emissions — Agriculture, Crop Residues. Licence: CC BY 4.0."
   fao_gb:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Burning — Crop Residues (domain GB)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "FAO. FAOSTAT: Emissions — Agriculture, Burning — Crop Residues. Licence: CC BY 4.0."
   fao_ge:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Enteric Fermentation (domain GE)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "FAO. FAOSTAT: Emissions — Agriculture, Enteric Fermentation. Licence: CC BY 4.0."
   fao_gf:
     name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
     license: verified-nc
@@ -271,15 +271,15 @@ sources:
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
     attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
   fao_qp:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Production: Livestock processed (domain QP)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "FAO. FAOSTAT: Production, Livestock processed. Licence: CC BY 4.0."
   fao_rp:
-    name: "FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databases"
+    name: "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Pesticides Use (domain RP)"
     license: verified-nc
     terms_url: "https://www.fao.org/contact-us/terms/db-terms-of-use/en/"
-    attribution: "Source: FAO (UN Food and Agriculture Organization) — FAOSTAT corporate statistical databas"
+    attribution: "FAO. FAOSTAT: Land, Inputs and Sustainability, Pesticides Use. Licence: CC BY 4.0."
   fsi_fundforpeace:
     name: "Fund for Peace — Fragile States Index (fsi_fundforpeace)"
     license: cc-by-nc-sa-4.0
@@ -473,8 +473,8 @@ sources:
   maddison:
     name: "Maddison Project Database (Groningen)"
     license: cc-by-4.0
-    terms_url: "https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2023?lang=en"
-    attribution: "Source: Maddison Project Database (Groningen)"
+    terms_url: "https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020"
+    attribution: "Source: Maddison Project Database, version 2020, Bolt and van Zanden, Groningen Growth and Development Centre (CC BY 4.0)"
   nasa_giss:
     name: "NASA GISS (Goddard Institute for Space Studies) — GISTEMP Surface Temperature Analysis (v4"
     license: us-public-domain
