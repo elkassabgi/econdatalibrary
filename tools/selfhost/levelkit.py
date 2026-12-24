@@ -375,5 +375,6 @@ def below_normal() -> str:
         if p.nice() != psutil.BELOW_NORMAL_PRIORITY_CLASS:
             raise Refused("the process priority could not be lowered")
         return "BelowNormal"
-    p.nice(10)
-    return "nice 10"
+    # A process that is lower already stays there: without root, a raise is refused by the system.
+    p.nice(max(10, p.nice()))
+    return f"nice {p.nice()}"
