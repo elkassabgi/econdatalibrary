@@ -185,8 +185,9 @@ route — `/v1/sources`, `/v1/catalog?source=`, `.csv` — refused. The same swe
 `/v1/bundle` enumerating series-level carve-outs into its manifest.
 `description_key` / `description_processing` / `citation_*` come from the series-tier
 metadata pass (Task #5); fields absent until populated are omitted, never faked. One exception since 2026-12-24:
-when a row has no citation, `citation_short` and `citation_long` are made from the name and the homepage of the
-source, in the words of `core/build_series_metadata.py`. The head of the CSV gives the same text in `Cite as`.
+when a row has no citation, `citation_short` and `citation_long` are the source's own texts in
+`configs/series_metadata.yaml`, else they are made from the name and the homepage of the source, both as
+`core/build_series_metadata.py` does it. The head of the CSV gives the same text in `Cite as`.
 
 **`data_warning`** (since 2026-12-23): while the data of a source have a known fault, `metadata.json` and each
 `/v1/catalog` row of that source carry this string, as do its entry in `/v1/sources` and its `econdl:provenance` in a bundle manifest

@@ -8,7 +8,7 @@
 // citation_short / citation_long come from the series-tier metadata pass
 // (Task #5), which has not run for every series. A description that the row does
 // not have is OMITTED, never faked. A citation that the row does not have is made
-// from the name and homepage of the source (citation.ts). We DO surface the per-series
+// from the facts of its source (citation.ts). We DO surface the per-series
 // `description` and producer `citation` strings that some series already carry
 // in metadata JSON, under clearly-named keys, and we never invent obs_count:
 // it requires reading the parquet rows (the R2 path), so it is omitted here and

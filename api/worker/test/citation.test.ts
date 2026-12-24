@@ -1,7 +1,7 @@
 // node --test test/citation.test.ts
 //
-// A series without a citation in its row gets one from the name and the homepage of its source, in the words of
-// core/build_series_metadata.py. citation_cases.json has one real series of each source that had such rows on
+// A series without a citation in its row gets the source's own text (citationsData.ts), else one from the name and the
+// homepage of its source, in the words of core/build_series_metadata.py. citation_cases.json has one real series of each source that had such rows on
 // 2026-12-24. This file asks the two route handlers; tests/test_citation_words.py asks the Python program for the
 // same cases. So the two programs cannot drift apart without a red test.
 import assert from "node:assert/strict";
@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { register } from "node:module";
 import { test } from "node:test";
 import { sourceCitation } from "../src/citation.ts";
+import { OWN_CITATIONS } from "../src/citationsData.ts";
 
 register(new URL("./tsResolveHooks.mjs", import.meta.url));
 const { handleMetadata } = await import("../src/metadata.ts");
@@ -41,6 +42,8 @@ async function ask(id: string, src: { name: string | null; homepage: string | nu
 test("one series of each source without citations: both answers have the words of the Python program", async () => {
   assert.ok(CASES.length >= 100, `${CASES.length} cases`);
   assert.ok(CASES.some((c) => !c.homepage), "a source without a homepage is among the cases");
+  const own = CASES.filter((c) => Object.hasOwn(OWN_CITATIONS, c.id.split(":")[0]));
+  assert.ok(own.length >= 7 && CASES.length - own.length >= 100, "both ways are among the cases");
   for (const c of CASES) {
     for (const metadata of [null, "{}", '{"description":"d"}', '{"citation_long":"","citation":null}', "not json"]) {
       assert.deepEqual(await ask(c.id, c, metadata), { short: c.citation_short, long: c.citation_long, cite: c.citation_long }, c.id);
@@ -58,9 +61,10 @@ test("a citation in the row wins, in each form, and nothing is added to it", asy
 
 test("a part that is not there is left out", async () => {
   const end = "Compiled and redistributed by the Elkassabgi Data Library.";
-  assert.equal(sourceCitation({ name: " P ", homepage: "" })?.citation_long, `P. ${end}`);
+  assert.equal(sourceCitation({ source_id: "zz", name: " P ", homepage: "" })?.citation_long, `P. ${end}`);
   for (const name of [null, "", "  "]) {
-    assert.deepEqual(await ask("bls:A", { name, homepage: "https://p.example" }, null), { short: undefined, long: undefined, cite: undefined });
+    assert.deepEqual(await ask("constructor:A", { name, homepage: "https://p.example" }, null), { short: undefined, long: undefined, cite: undefined });
   }
   assert.equal(sourceCitation(null), null);
+  assert.deepEqual(sourceCitation({ source_id: "eia", name: null, homepage: null }), OWN_CITATIONS.eia);
 });

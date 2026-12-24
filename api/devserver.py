@@ -51,10 +51,23 @@ from econdl._resolve import ResolveError  # noqa: E402
 
 if _REPO not in sys.path:
     sys.path.insert(1, _REPO)
-from core.build_series_metadata import _derive_citation  # noqa: E402  - the words of api/worker/src/citation.ts
+from core import build_series_metadata as _bsm  # noqa: E402  - the citation, as api/worker/src/citation.ts gives it
 from core import freshness_vocab as _fv  # noqa: E402  - the vocabulary rule the worker mirrors
 
 _FV_CLASSES = None
+_OWN = None
+
+
+def _own_citation(source: str) -> dict:
+    """The source's own citation in configs/series_metadata.yaml, {} when it has none. Read once."""
+    global _OWN
+    if _OWN is None:
+        import yaml
+        with open(_bsm.YAML, encoding="utf-8") as f:
+            _OWN = yaml.safe_load(f)["sources"]
+    v = _OWN.get(source) or {}
+    return {k: v[k] for k in ("citation_short", "citation_long") if v.get(k)}
+
 
 
 def _note_cols(conn, prefix: str) -> str:
@@ -532,8 +545,10 @@ class Handler(BaseHTTPRequestHandler):
             # producer citation FIRST (CONTRACT.md), library compiled-by appended.
             meta["citation_short"] = extra["citation"]
             meta["citation_long"] = f"{extra['citation']}. Compiled by Elkassabgi Data Library."
-        elif (src.get("name") or "").strip():    # citation.ts: without a name there is no citation
-            meta["citation_short"], meta["citation_long"] = _derive_citation(src["name"], src.get("homepage"))
+        else:
+            own = _own_citation(source)
+            if own or (src.get("name") or "").strip():    # citation.ts: without both there is no citation
+                meta["citation_short"], meta["citation_long"] = _bsm.citation(own, src.get("name"), src.get("homepage"))
         # i18n: serve the source-official localized title when ?lang= was asked
         # for AND we have it; English otherwise. `title_en` is preserved so the
         # native label is never lost. For lang=en this block is a no-op, keeping
