@@ -19,7 +19,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 
+from updater import health, orchestrate  # noqa: E402
+from updater.state import StateStore  # noqa: E402
+from updater.strategies.base import NON_FAILURE_NOTES  # noqa: E402
 from updater.strategies.fetchers import ilostat as I  # noqa: E402
+
+DAY = I.dt.date.today().isoformat()
 
 
 class _Ilo:
@@ -65,7 +70,7 @@ class _Ilo:
     def run(self):
         """One pass whose CSV step is recorded: (status, downloaded ids, changed ids)."""
         self.down = []
-        res = I.update(None, None)
+        res = self.res = I.update(None, None)
         con = sqlite3.connect(I.config.STATE_DB)
         con.execute("CREATE TABLE IF NOT EXISTS build_receipt(source_id TEXT, unit_id TEXT, receipt TEXT)")
         con.execute("DELETE FROM build_receipt")
@@ -105,7 +110,7 @@ def test_a_table_of_which_the_parser_drops_a_row_is_asked_for_one_more_time_only
     assert ilo.run()[1] == ["A"] and I._ask_again(str(ilo.tmp)), "the probe must not skip the second question"
     assert "['A 4/5']" in capsys.readouterr().out
     assert ilo.run()[1] == ["A"] and not I._ask_again(str(ilo.tmp))
-    assert ilo.run()[1] == [] and ilo.sidecar() == {"A": "s1 n=5"} and I.current_vintage(None)
+    assert ilo.run()[1] == [] and ilo.sidecar() == {"A": f"s1 n=5 accepted=4@{DAY}"} and I.current_vintage(None)
     ilo.toc["A"][1] = "6"
     assert [ilo.run()[1] for _ in range(3)] == [["A"], ["A"], []], "a new count starts it again, once"
 
@@ -122,11 +127,112 @@ def test_a_new_list_beside_an_old_file_is_repaired_by_the_second_question(ilo):
 def test_an_indicator_that_left_the_list_does_not_keep_the_probe_open(ilo):
     ilo.toc, ilo.drops = {"A": ["s1", "5"], "B": ["s1", "3"]}, 1
     ilo.run()
-    del ilo.toc["A"]
+    a = ilo.toc.pop("A")
     ilo.run()
-    assert ilo.sidecar()["A"] == "s1 n=5"
+    assert ilo.sidecar()["A"] == "s1"
+    ilo.run()
+    ilo.drops = 0
     ilo.run()
     assert I.current_vintage(None)
+    ilo.toc["A"], ilo.drops = a, 1
+    assert "A" in ilo.run()[1], "back with the same stamp and number, and our file has a row less"
+
+
+# ---- a table that is accepted with another number of rows stays in sight
+
+@pytest.fixture
+def accepted(ilo):
+    ilo.toc, ilo.drops = {"A": ["s1", "5"]}, 1
+    ilo.run()
+    assert "accepted count note" not in str(ilo.res.error), "asked for once: not accepted yet"
+    ilo.run()
+    return ilo
+
+
+NOTE = (f"accepted count note: 1 table(s) with another number of rows than ILO's list, asked for twice: "
+        f"A (4 rows, ILO states 5, accepted {DAY})")
+
+
+def test_every_later_pass_says_it(accepted):
+    assert accepted.res.error.endswith(NOTE)
+    for _ in range(2):
+        assert accepted.run()[1] == []
+        assert str(accepted.res.error).endswith(NOTE)
+    assert NOTE.startswith(NON_FAILURE_NOTES) and "; " not in NOTE
+
+
+@pytest.mark.parametrize("move", ["ILO's number", "ILO's stamp", "our file"])
+def test_the_acceptance_ends_and_the_table_is_asked_for_again(accepted, move):
+    accepted.run()
+    assert not I._ask_again(str(accepted.tmp))
+    if move == "our file":
+        accepted.write("A", 3)
+        assert I._ask_again(str(accepted.tmp)), "the probe must let the pass start"
+    else:
+        accepted.toc["A"][move == "ILO's number"] = "6"
+    assert "A" in accepted.run()[1]
+
+
+def test_another_number_the_second_time_is_not_accepted(ilo):
+    ilo.toc, ilo.drops = {"A": ["s1", "5"]}, 1
+    ilo.run()
+    ilo.drops = 2
+    ilo.run()
+    assert I._ask_again(str(ilo.tmp)) and "accepted count note" not in str(ilo.res.error)
+    ilo.run()
+    ilo.run()
+    assert ilo.sidecar() == {"A": f"s1 n=5 accepted=3@{DAY}"}
+
+
+def test_the_acceptance_of_a_table_that_left_the_list_ends(accepted):
+    accepted.run()
+    accepted.toc, accepted.drops = {"B": ["s1", "1"]}, 0
+    accepted.run()
+    accepted.write("A", 3)
+    assert accepted.sidecar()["A"] == "s1" and not I._ask_again(str(accepted.tmp))
+    assert "accepted count note" not in str(accepted.res.error)
+    accepted.write("A", 4)
+    accepted.toc["A"], accepted.drops = ["s1", "5"], 1
+    assert "A" in accepted.run()[1], "asked for again when it comes back, with the same stamp and number"
+    accepted.run()
+    assert "accepted count note: 1 table(s)" in accepted.res.error
+
+
+def test_a_table_that_left_the_list_is_not_counted_while_its_csvs_are_owed(accepted):
+    with sqlite3.connect(I.config.STATE_DB) as con:
+        con.execute("DELETE FROM build_receipt")                      # the CSV step of the pass that accepted was lost
+    con.close()
+    accepted.toc, accepted.drops = {"B": ["s1", "1"]}, 0
+    accepted.run()
+    assert "A" in json.loads((accepted.tmp / "_csv_pending.json").read_text(encoding="utf-8"))["datasets"], "still owed"
+    assert "accepted count note" not in str(accepted.res.error)
+
+
+def test_many_accepted_tables_are_counted_and_three_are_named(ilo):
+    ilo.toc, ilo.drops = {k: ["s1", "5"] for k in "ABCDE"}, 1
+    ilo.run()
+    ilo.run()
+    note = ilo.res.error.split("; ")[-1]
+    assert note.startswith("accepted count note: 5 table(s)") and note.endswith(f"and 2 more in {I.SIDECAR}")
+    assert "C (4" in note and "D (4" not in note
+
+
+def test_the_health_report_shows_the_newest_full_pass(tmp_path):
+    store = StateStore(str(tmp_path / "health.db"))
+    try:
+        text = NOTE.partition(": ")[2]
+        store.log_run("ilostat", "_all", "ok", note=f"earlier; {NOTE}")
+        store.log_run("other", "_all", "ok", note="nothing")
+        assert health.accepted_counts(store.db) == {"ilostat": text}
+        store.log_run("ilostat", "_all", "no_change", note="vintage probe matched stored (x)")
+        store.log_run("ilostat", "_all", "transient_fail", note="the list did not come")
+        assert health.accepted_counts(store.db) == {"ilostat": text}, "neither of the two looked at the tables"
+        row = next(r for r in health.assess(store)["sources"] if r["source"] == "ilostat")
+        assert f"ROW COUNTS: {text}" in row["attention"]
+        store.log_run("ilostat", "_all", "ok", note="all equal")
+        assert health.accepted_counts(store.db) == {}
+    finally:
+        store.close()
 
 
 def test_a_table_that_falls_to_no_rows_is_named_and_keeps_its_file(ilo, monkeypatch, capsys):
@@ -148,6 +254,7 @@ def test_an_old_entry_is_compared_with_our_rows_once(ilo, capsys):
     assert "1 indicator(s) had a stamp without a row count" in capsys.readouterr().out
     assert ilo.run()[1] == []
     assert ilo.sidecar() == {"EQUAL": "s1 n=5", "MORE_HERE": "s1 n=5", "GONE": "s1 n=5", "MOVED": "s2 n=5"}
+    assert "accepted count note" not in str(ilo.res.error)
     assert "without a row count" not in capsys.readouterr().out, "once"
 
 

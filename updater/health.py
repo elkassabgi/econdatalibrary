@@ -26,7 +26,7 @@ from . import config, registry
 from .error_text import no_request_query
 from .calendars import closed_test, daily_data_clock, holiday_test, weekends_open
 from .state import CSV_DRAIN_ALL, StateStore
-from .notes import REST_NOTE
+from .notes import ACCEPTED_COUNT_NOTE, REST_NOTE
 from .strategies.base import CADENCE_DAYS, NON_FAILURE_NOTES, PROBE_NOTE
 
 # A source is RED once it is this many cadence-periods past its last success / newest obs.
@@ -1353,6 +1353,22 @@ def csv_ended_lines(rows) -> list:
             f"still booked as owed, and its served CSV keeps its last rows:"] + sorted(out)
 
 
+def accepted_counts(db) -> dict:
+    """{source: text} of notes.ACCEPTED_COUNT_NOTE in the newest full pass of the source. A pass that only asked the
+    publisher's version, and one that failed, did not look at the tables and do not end the text."""
+    out, seen = {}, set()
+    marked = "SELECT DISTINCT source_id FROM runs WHERE note LIKE ?"
+    for sid, note in db.execute(
+            f"SELECT source_id, note FROM runs WHERE source_id IN ({marked}) AND status IN ('ok', 'partial', 'no_change') "
+            f"AND COALESCE(note, '') NOT LIKE 'vintage probe matched%' ORDER BY id DESC", (f"%{ACCEPTED_COUNT_NOTE}%",)):
+        if sid not in seen:
+            seen.add(sid)
+            seg = next((s for s in str(note or "").split("; ") if s.startswith(ACCEPTED_COUNT_NOTE)), None)
+            if seg:
+                out[sid] = seg[len(ACCEPTED_COUNT_NOTE):].strip()
+    return out
+
+
 def assess(store=None) -> dict:
     store = store or StateStore()
     now = datetime.now(timezone.utc)
@@ -1369,6 +1385,7 @@ def assess(store=None) -> dict:
     retry_q = store.csv_retry_backlog()
     # ids whose published CSV has dates that must not go to the catalogue: {source_id: {reason: ids}}. Shown only.
     refused_dates = store.coverage_refused_counts()
+    other_counts = accepted_counts(store.db)     # shown only
     reg ={e["source_id"]: e for e in registry.load().get("sources", [])}
     # STUCK-RUN ALARM: computed ONCE per assess from the runs history. Shown in each row and in the table; it
     # changes NO verdict and NO gate (phase 1). An unreadable history is SAID (repeat_failure None + the error).
@@ -1863,6 +1880,8 @@ def assess(store=None) -> dict:
                 attention = [*attention[:1], csv_drain_crash_text(crashed[sid], retry_q), *attention[1:]]
         if refused_dates.get(sid):               # a note, not a verdict: the data is right, its two dates are old
             attention = list(attention) + ["CATALOGUE DATES: " + coverage_dates.refused_text(refused_dates[sid])]
+        if other_counts.get(sid):                # a note, not a verdict
+            attention = list(attention) + ["ROW COUNTS: " + other_counts[sid]]
 
         # PAUSED ON PURPOSE (2026-12-24): nothing runs this source, so its ages can only grow; RED-SLA for months
         # would say "broken" about a decision. Its own verdict, never OK and never red, with the reason FIRST and the

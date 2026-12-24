@@ -16,8 +16,12 @@ LAC_XEES_CUR_NB_A kept its stamp of 15/05/2026 and had 1,634 rows on 2026-08-07,
 either one fetches it again. A sidecar entry from before that date holds the stamp only: it is checked once,
 ILO's count against the rows of our file. A value that changes at an equal count and an equal stamp stays
 invisible.
-A FILE WITH ANOTHER NUMBER OF ROWS THAN ILO'S LIST is asked for ONE more time in a later pass and then accepted: the
-list can be new while the file that ILO serves is still the old one. Until then its entry carries `rows=` (ASK_AGAIN).
+A FILE WITH ANOTHER NUMBER OF ROWS THAN ILO'S LIST is asked for ONE more time in a later pass: the list can be new while
+the file that ILO serves is still the old one. Until then its entry carries `rows=` (ASK_AGAIN). The same number again is
+accepted. The entry then keeps our rows, ILO's number and the day, e.g. '... n=924 accepted=900@2026-12-26' (ACCEPTED), and
+every full pass says how many such tables there are (notes.ACCEPTED_COUNT_NOTE, in the health report). The acceptance ends,
+and the table is asked for again, when ILO's stamp or number moves or when our file has another number of rows. A table that
+leaves the list keeps its stamp only, so its rows are compared again when it comes back.
 
 THE TOC MUST BE RE-DOWNLOADED, NOT READ FROM CACHE. `ig.read_toc()` uses the file on disk when
 one exists and only downloads if it is missing. On a schedule that is a staleness bomb of the
@@ -70,6 +74,7 @@ import os
 
 from ... import config, blob, whole_file_guard
 from ...errors import DefinitiveError, TransientError
+from ...notes import ACCEPTED_COUNT_NOTE
 from ...whole_file_guard import FileRefused
 from ..base import Result
 from ._common import CURSOR_CAP, Deadline, Tally, load_rotation, merge_cursors, rotate_after, save_rotation
@@ -158,12 +163,38 @@ def _expected(ds) -> int:
 
 
 ASK_AGAIN = " rows="        # in a noted version: the file had this many rows and not ILO's n.records
+ACCEPTED = " accepted="     # the same, and the publisher gave the same number a second time: <rows>@<day>
+
+
+def _accepted(held, version) -> "tuple | None":
+    """(rows, day) when this version of the indicator was accepted with another number of rows than ILO's, else None."""
+    head, mark, rest = str(held or "").partition(ACCEPTED)
+    rows, _at, day = rest.partition("@")
+    return (int(rows), day) if mark and head == version and rows.isdigit() else None
+
+
+def _accepted_note(sidecar, parts, listed) -> str:
+    """The standing line on accepted tables that ILO still lists, or "": the number of tables first, then a few names."""
+    entries = {**sidecar, **{iid: v for iid, (v, _info) in parts.items()}}               # a pending version is the newer one
+    got = []
+    for iid, v in sorted(entries.items()):
+        version = str(v).partition(ACCEPTED)[0]
+        if iid in listed and _accepted(v, version):
+            rows, day = _accepted(v, version)
+            got.append(f"{iid} ({rows} rows, ILO states {version.rpartition(' n=')[2]}, accepted {day})")
+    return (f"{ACCEPTED_COUNT_NOTE} {len(got)} table(s) with another number of rows than ILO's list, asked for twice: "
+            + ", ".join(got[:3]) + (f" and {len(got) - 3} more in {SIDECAR}" if len(got) > 3 else "")) if got else ""
 
 
 def _ask_again(out_dir) -> bool:
-    """Is there an indicator whose file did not have the rows of ILO's list, and that was not asked for again yet?"""
+    """Is there an indicator whose file did not have the rows of ILO's list and that was not asked for again yet, or one
+    whose file no longer has the rows that were accepted?"""
     waiting = {iid: v for iid, (v, _info) in CsvPending(out_dir, SOURCE).load().parts.items()}     # newer than the sidecar
-    return any(ASK_AGAIN in str(v) for v in {**_load(out_dir), **waiting}.values())
+    for iid, v in {**_load(out_dir), **waiting}.items():
+        kept = _accepted(v, str(v).partition(ACCEPTED)[0])
+        if ASK_AGAIN in str(v) or kept and blob.row_count(os.path.join(out_dir, f"{iid}.parquet")) != kept[0]:
+            return True
+    return False
 
 
 def _version(ds) -> str:
@@ -258,8 +289,8 @@ def update(unit, since) -> Result:
     # An indicator that ILO took out of its list cannot be asked for again; its mark would keep the probe open for ever.
     listed = {ds.get("id") for ds in rows}
     for iid, v in list(sidecar.items()):
-        if iid not in listed and ASK_AGAIN in str(v):
-            sidecar[iid] = v.split(ASK_AGAIN)[0]
+        if iid not in listed and (ASK_AGAIN in str(v) or ACCEPTED in str(v)):
+            sidecar[iid] = v.partition(" n=")[0]         # the stamp alone: if it comes back, our rows are compared again
     tally = Tally()
     published = 0
     unchanged = 0
@@ -276,7 +307,7 @@ def update(unit, since) -> Result:
     # unmet: 50000 changed series_keys have no catalog mapping". Complete: <= ~1,961 stems.
     changed: dict = {}
     refused: list = []          # the reason of each file that was not written
-    short: list = []            # written, with fewer rows than ILO's list states: never stamped as done
+    short: list = []            # written, with fewer rows than ILO's list states: asked for one more time
     whole_file_guard.begin()
     dl = Deadline(minutes=BUDGET_MIN)
 
@@ -295,7 +326,8 @@ def update(unit, since) -> Result:
         stamp, version = ds.get("last.update") or "", _version(ds)
         stored = os.path.join(out_dir, f"{iid}.parquet")
         held = pending.held(iid)
-        if version and held == version and blob.exists(stored):
+        kept = _accepted(held, version)
+        if version and blob.exists(stored) and (blob.row_count(stored) == kept[0] if kept else held == version):
             unchanged += 1
             continue
 
@@ -368,14 +400,13 @@ def update(unit, since) -> Result:
         merge_cursors(cursors, stored)
         published += n_rows
         tally.added_unit(n_rows, iid)
-        # Another number of rows than in ILO's list: asked for one more time (ASK_AGAIN). The second time ILO's number is
-        # noted as it is: a table of which the parser drops a row would otherwise be downloaded in every pass.
+        # Another number of rows than in ILO's list: asked for one more time (ASK_AGAIN). The same number again is accepted
+        # (ACCEPTED): a table of which the parser drops a row would otherwise be downloaded in every pass.
         first = False
         if version != stamp and n_rows != _expected(ds):
             other_count.append(f"{iid} {n_rows}/{_expected(ds)}")
-            first = not str(held or "").startswith(version + ASK_AGAIN)
-            if first:
-                version += f"{ASK_AGAIN}{n_rows}"
+            first = held != f"{version}{ASK_AGAIN}{n_rows}"
+            version += f"{ASK_AGAIN}{n_rows}" if first else f"{ACCEPTED}{n_rows}@{dt.date.today().isoformat()}"
         pending.replaced(iid, version, changed[iid])         # ONLY after publishing
         pending.save()                                       # now, or a kill loses what this pass must report
         if status == "short" and first:
@@ -421,5 +452,8 @@ def update(unit, since) -> Result:
     if faults:
         res.status = "partial"
         res.error = faults + (f". {res.error}" if res.error else "")
+    note = _accepted_note(sidecar, pending.parts, listed)
+    if note:
+        res.error = f"{res.error}; {note}" if res.error else note
     res.changed_keys = changed
     return res

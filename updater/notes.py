@@ -41,3 +41,8 @@ STOPPED_NOTE = "stopped note:"
 # sizes (fetchers/_imf_direct.py with_left_files). Written on EVERY run until a person deletes them. It is no failure
 # (base.NON_FAILURE_NOTES); send_digest.left_file_lines prints it in the mail. Keep it free of "; ".
 LEFT_NOTE = "left files note:"
+
+# A segment that starts with this counts tables that we hold with another number of rows than the publisher states, after
+# the publisher gave the same file twice (fetchers/ilostat.py). Written on every full pass while there is one. It is no
+# failure (base.NON_FAILURE_NOTES); health.accepted_counts puts it in the source's row. Keep it free of "; ".
+ACCEPTED_COUNT_NOTE = "accepted count note:"
