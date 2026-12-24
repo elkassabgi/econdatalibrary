@@ -94,7 +94,7 @@ def csv_of(rows):
 
 
 # (a, 2020) twice with other values: cbs_nl's key and date are not unique
-BASE = [("a", D(2020, 1, 1), 1.0), ("a", D(2020, 1, 1), 2.0), ("a", D(2021, 1, 1), 3.5), ("b", D(2020, 1, 1), None)]
+BASE = [("a", D(2020, 1, 1), 1.0), ("a", D(2020, 7, 1), 2.0), ("a", D(2021, 1, 1), 3.5), ("b", D(2020, 1, 1), None)]
 MORE = BASE + [("b", D(2021, 1, 1), 7.25), ("c", D(2021, 1, 1), 0.1)]
 
 
@@ -219,13 +219,13 @@ def test_a_csv_older_than_its_parquet_is_made_again(w):
 # ---------------------------------------------------------------- refusals
 
 @pytest.mark.parametrize("new,reason", [
-    (MORE[1:], "lost_rows"),                                                          # ONE COPY of a repeated pair
+    (MORE[1:], "lost_rows"),
     ([r for r in MORE if r[0] != "b"], "lost_rows"),
     ([("a", D(2020, 1, 1), None)] + MORE[1:], "more_empty"),
     ([("a", D(2020, 1, 1), math.nan)] + MORE[1:], "more_empty"),                      # NaN is an empty cell too
     (MORE + [(None, D(2021, 1, 1), 1.0)], "null_keys_or_dates"),
     (MORE + [("d", D(3004, 1, 1), 1.0)], "impossible_dates"),
-    (MORE + [("e", D(2021, 1, 1 + i % 28), None) for i in range(200)], "mostly_empty"),
+    (MORE + [(f"e{i}", D(2021, 1, 1), None) for i in range(200)], "mostly_empty"),
 ])
 def test_a_worse_table_is_refused_and_a_named_reason_allows_it(w, new, reason, tmp_path):
     w.local("T", new), w.served("T", BASE), w.catalogue("T")
@@ -433,7 +433,7 @@ def test_every_defect_of_cbs_nl_is_one_that_the_date_rule_repairs():
     from jobs import ingest_cbs_nl as m
     named = {s for s in c.named_defects() if s.startswith("cbs_nl:")}
     assert named and {s for s in named if not c.is_repaired(s, m.DATE_RULE)} == set()
-    assert not c.is_repaired(sorted(named)[0], "") and p.load_made_up()["rule"] == m.DATE_RULE
+    assert not c.is_repaired(sorted(named)[0], "") and p.load_made_up()["rule"] <= m.DATE_RULE
 
 
 # ---------------------------------------------------------------- the older table, and too many changes
@@ -774,7 +774,8 @@ def test_a_new_table_that_is_bad_or_without_a_title_is_not_public(rnd):
 def test_tables_without_any_served_file_go_first(rnd):
     rnd.catalogue("A", "B")
     rnd.local("A", MORE), rnd.served("A", BASE)
-    rnd.local("B", MORE * 50), rnd.served("B", MORE * 50, no_parquet=True)
+    many = [(f"{k}{i}", d, v) for i in range(50) for k, d, v in MORE]
+    rnd.local("B", many), rnd.served("B", many, no_parquet=True)
     rnd.crawl_ended("2026-12-23T10:00:00+00:00")
     assert rnd.round("--max-tables", "1") == 3
     assert rnd.last("B")["state"] == "PUBLISHED" and "round_done" not in rnd.status()

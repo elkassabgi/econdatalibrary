@@ -462,7 +462,8 @@ def local_publish_lines(beat, now: dt.datetime) -> list:
                    f"{new.get('refused_n', 0)}" + (f" - ATTENTION {why}" if why else ""))
         if s.get("refused_n"):
             out.append(f"     {src}: ATTENTION {s['refused_n']} table(s) wait for a person: "
-                       + "; ".join(f"{t}: {w}" for t, w in s["refused"].items()))
+                       + "; ".join(f"{t}: {w}" for t, w in s["refused"].items())
+                       + ("; and " + ", ".join(map(str, s["refused_more"])) if s.get("refused_more") else ""))
         if s.get("held_n"):
             out.append(f"     {src}: {s['held_n']} table(s) could not be taken this time: " + ", ".join(s["held"]))
         for key, text in (("failed", "table(s) failed"), ("half_done", "table(s) with an upload that is not proved"),

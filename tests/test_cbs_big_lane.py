@@ -85,7 +85,7 @@ def test_what_the_lane_leaves_alone(d):
 def test_an_interrupted_big_pull_keeps_the_old_copy_and_is_resumed(d, monkeypatch):
     _hold(d, "BIG", 150)
     rows = {"P1": _rows("P1", 80), "P2": _rows("P2", 80, with_agg=True)}
-    _install(monkeypatch, rows, titles_ok=False, parts=["P1", "P2"])
+    _install(monkeypatch, rows, no_page_of="P2", parts=["P1", "P2"])
     mod.ingest_table("BIG", "t", d, REV, big_ok=True)
     s = _state(d, "BIG")
     assert s["obs"] == 150 and s["ckpt"] and s["ckpt"]["written"] == 80

@@ -37,7 +37,8 @@ def _schema():
                       {"Key": "Waarde_1", "Type": "Topic", "Datatype": "Double"}]}
 
 
-def _install(monkeypatch, rows_by_part, titles_ok, page=50, parts=None):
+def _install(monkeypatch, rows_by_part, titles_ok=True, page=50, parts=None, no_page_of=None):
+    """titles_ok=False: CBS does not give the period list. no_page_of: nor the rows of this partition."""
     calls = []
 
     def get_json(url):
@@ -53,6 +54,9 @@ def _install(monkeypatch, rows_by_part, titles_ok, page=50, parts=None):
         part = next((p for p in rows_by_part if p is not None and f"'{p}'" in flt), None)
         if part is None:
             part = next(iter(rows_by_part))
+        if no_page_of is not None and part == no_page_of:
+            mod.LAST_ERROR.clear()
+            return None
         skip = int(q.get("$skip", ["0"])[0])
         top = int(q.get("$top", [str(page)])[0])
         calls.append(f"{part}:{skip}")
@@ -163,7 +167,7 @@ def test_a_partition_boundary_does_not_checkpoint_rows_that_are_still_in_memory(
     buffered loses them to anything that drops the buffer - the rewind, or a guard kill."""
     d = str(tmp_path)
     rows = {"P1": _rows("P1", 30), "P2": _rows("P2", 30), "P3": _rows("P3", 30, with_agg=True)}
-    _install(monkeypatch, rows, titles_ok=False, parts=["P1", "P2", "P3"])
+    _install(monkeypatch, rows, no_page_of="P3", parts=["P1", "P2", "P3"])
     mod.ingest_table("T", "t", d, "2026-09-02T00:00:00")
     s = _state(d)
     assert s["ckpt"]["written"] == 60 and s["ckpt"]["parts"] == 2, s["ckpt"]
@@ -179,7 +183,7 @@ def test_the_checkpointed_partition_VALUE_beats_a_moved_index(tmp_path, monkeypa
     index, skipping a partition or re-reading it."""
     d = str(tmp_path)
     rows = {"P1": _rows("P1", 30), "P2": _rows("P2", 30), "P3": _rows("P3", 30, with_agg=True)}
-    _install(monkeypatch, rows, titles_ok=False, parts=["P1", "P2", "P3"])
+    _install(monkeypatch, rows, no_page_of="P3", parts=["P1", "P2", "P3"])
     mod.ingest_table("T", "t", d, "2026-09-02T00:00:00")
     rows_moved = dict(rows)
     rows_moved["P0"] = []
@@ -195,7 +199,7 @@ def test_a_partition_whose_length_is_an_exact_multiple_of_PAGE_also_flushes(tmp_
     cardinalities, so a table with 500 regions x 20 categories hits this in EVERY partition."""
     d = str(tmp_path)
     rows = {"P1": _rows("P1", 10), "P2": _rows("P2", 5, with_agg=True)}
-    _install(monkeypatch, rows, titles_ok=False, page=10, parts=["P1", "P2"])
+    _install(monkeypatch, rows, no_page_of="P2", page=10, parts=["P1", "P2"])
     mod.ingest_table("T", "t", d, "2026-09-02T00:00:00")
     s = _state(d)
     assert s["ckpt"]["written"] == 10 and s["ckpt"]["parts"] == 1, s["ckpt"]
@@ -375,7 +379,7 @@ def test_a_fetch_error_checkpoint_carries_the_partition_value(tmp_path, monkeypa
     My first version of this test did exactly that and I caught it with a revert check."""
     d = str(tmp_path)
     rows = {"P1": _rows("P1", 30, with_agg=True), "P2": _rows("P2", 30)}
-    _install(monkeypatch, rows, titles_ok=False, parts=["P1", "P2"])
+    _install(monkeypatch, rows, no_page_of="P1", parts=["P1", "P2"])
     mod.ingest_table("T", "t", d, "2026-09-02T00:00:00")
     s = _state(d)
     assert s["ckpt"] is not None, "the fetch_error path wrote no checkpoint at all"

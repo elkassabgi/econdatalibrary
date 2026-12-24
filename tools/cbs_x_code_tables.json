@@ -1,5 +1,5 @@
 {
- "what": "cbs_nl tables whose files hold dates that CBS does not publish, when the crawler made them before 2026-12-23. A file is good again when its own metadata (cbs_date_rule, written by jobs/ingest_cbs_nl.py) names this rule or a later one. Never lower the rule: the publish tool compares it as text. Made from CBS's period lists of all 5,283 tables, read 2026-12-23.",
+ "what": "cbs_nl tables whose files hold dates that CBS does not publish, when the crawler made them before 2026-12-23. A file is good again when its own metadata (cbs_date_rule, written by jobs/ingest_cbs_nl.py) names this rule or a later one. Never lower the rule: the publish tool compares it as text. Made from CBS's period lists of all 5,283 tables, read 2026-12-23. other_dates: more tables with wrong dates in the older files (2026-12-24), for the publish tool only.",
  "rule": "2026-12-23b",
  "tables": {
   "03722GLD": "codes <year>X.. dated by their shape",
@@ -213,5 +213,23 @@
   "86398ENG": "the label names another period: 2017JJ00 = 2017/2018",
   "86398NED": "the label names another period: 2017JJ00 = 2017/2018",
   "CDIENST1": "codes <year>X.. dated by their shape"
+ },
+ "other_dates": {
+  "both half-years on 1 July: the first one belongs on 1 January": [
+   "70127ned", "71062ned", "71338ned", "83262NED", "83263NED", "83264NED", "83265NED", "83266NED", "83267NED",
+   "83268NED", "83432NED", "83454NED", "83563NED", "83619NED", "83620NED", "83782NED", "83817NED", "83818NED",
+   "84134NED", "84135NED", "84136NED", "84316NED", "84420NED", "84421NED", "84615NED", "84662NED", "84664NED",
+   "84751NED", "84752NED", "84753NED", "84839NED", "84847NED", "84848NED", "84849NED", "84850NED", "84851NED",
+   "84852NED", "84853NED", "84854NED", "84855NED", "84856NED", "84906NED", "84907NED", "84908NED", "85043NED",
+   "85044NED", "85045NED", "85046NED", "85047NED", "85075NED", "85096NED", "85097NED", "85098NED", "85099NED",
+   "85100NED", "85101NED", "85335NED", "85361NED", "85375NED", "85376NED", "85377NED", "85637NED", "85638NED",
+   "85639NED", "85666ENG", "85666NED", "85685NED", "85896NED", "85990NED", "85994NED", "85995NED", "85996NED",
+   "86050NED", "86051NED", "86060NED", "86061NED", "86156NED", "86157NED", "86158NED", "86176NED", "86177NED",
+   "86178NED", "86179NED", "86180NED", "86181NED", "86182NED", "86183NED", "86185NED", "86186NED", "86187NED",
+   "86188NED", "86189NED", "86190NED", "86191NED", "86192NED", "86193NED", "86194NED", "86195NED", "86196NED",
+   "86197NED", "86204NED", "86316NED", "86317NED",
+   "86318NED"],
+  "the figure of a year has a quarter code or a month code": [
+   "80904NED"]
  }
 }

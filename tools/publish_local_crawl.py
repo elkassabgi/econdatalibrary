@@ -14,10 +14,12 @@ WHAT ONE TABLE GOES THROUGH. Each step is safe to repeat; a killed run is starte
                (cbs_nl's (series_key, obs_date) is not unique, R573) and NULL equals NULL (R595).
   4 refuse     lost rows, values that became empty, a table with no values, impossible dates, a served object that is
                newer than the local file (and is not this tool's last upload), and more than MAX_CHANGED changed values. A
-               person can allow a named reason for a named table up to a stated number (--reasons). Two refusals cannot
-               be allowed: an empty table, and one with made-up dates (made_up_dates) until the crawler has taken it
-               again. A table of that list, taken again, has other keys and dates: it is judged by a comparison
-               that leaves the period out (re_dated).
+               person can allow a named reason for a named table up to a stated number (--reasons). Four refusals cannot
+               be allowed: an empty table, one with made-up dates (made_up_dates) until the crawler has taken it
+               again, one with two rows for the same key and date, and one whose frequency marks do not fit its dates
+               (wrong_marks). A table of that list, taken again, has other keys and dates: it is judged by a comparison
+               that leaves the period out (re_dated). A table that got its frequency marks (:period_type=) is compared
+               without them, but only while the served object has none.
   5 CSV        made from the snapshot, then compared with the snapshot, before anything is written.
   6 back up    server-side copy of both old objects, only while they hold the version that was compared; proved by HEAD.
   7 upload     ONE conditional PUT each: If-Match the compared version, or If-None-Match for a new object.
@@ -106,7 +108,7 @@ from updater import writer_lock  # noqa: E402
 
 LIVE_DATA = r"E:\research\econfindatalibrary\data\clean_full"
 DEFAULT_WORK = writer_lock.LOCAL_PUBLISH_WORK
-JUDGE = "2026-12-23b"               # change it with judge(), compare() or re_dated(): remembered refusals are then judged again
+JUDGE = "2026-12-24"                # change it with judge(), compare() or re_dated(): remembered refusals are then judged again
 SETTLE_S = 600                      # a file younger than this may still be replaced by the crawler's next step
 SMALL_ROWS = 2_000_000              # up to here the CSV is made in memory, as core.derive_csv makes it
 MAX_OBJECT = 5 * 1024 ** 3          # one conditional PUT
@@ -247,10 +249,48 @@ def describe(con, path: str) -> dict:
     return dict(zip(("rows", "null_keys", "null_dates", "values", "start", "end"), r))
 
 
+def doubled(con, path: str) -> int:
+    """Rows too many: how many rows have a key and date that another row has already. A user cannot tell which value is right."""
+    return int(con.execute(f"SELECT coalesce(sum(c - 1), 0) FROM (SELECT count(*) c FROM ({_relation(path, False)}) "
+                           "GROUP BY k, d)").fetchone()[0])
+
+
+# The dates that a family of CBS periods can have (jobs/ingest_cbs_nl.py PERIOD_TYPES). The four without a rule: any day.
+_FITS = {"MM": "day(d) = 1", "KW": "day(d) = 1 AND month(d) IN (1, 4, 7, 10)", "HJ": "day(d) = 1 AND month(d) IN (1, 7)",
+         "JJ": "month(d) = 12 AND day(d) = 31", "SJ": "month(d) = 7 AND day(d) = 31", "2SJ": "month(d) = 7 AND day(d) = 31",
+         "year-average": "month(d) = 12 AND day(d) >= 30", "DAY": "true", "W1": "true", "W4": "true", "other": "true"}
+_MARK = ":period_type="
+
+
+def wrong_marks(con, path: str) -> int:
+    """How many rows of a file with frequency marks have a date that their frequency cannot have. The comparison with the served
+    file leaves the marks out, so it cannot see a year that is marked as a quarter. The rows without any mark of the period must fit
+    the family that the file names as the one without a mark. A file without marks: 0."""
+    fits = "CASE f " + " ".join(f"WHEN '{f}' THEN {sql}" for f, sql in _FITS.items()) + " ELSE false END"
+    plain = file_word(path, b"cbs_plain_period")
+    if plain not in _FITS:
+        plain = "no family"
+    marked, bad = con.execute(
+        f"SELECT count(*) FILTER (m <> ''), count(*) FILTER (NOT coalesce({fits}, false)) FROM (SELECT d, m, "
+        f"CASE WHEN m <> '' THEN m ELSE '{plain}' END f FROM (SELECT k, d, regexp_extract(k, '{_MARK}([^:]*)', 1) m "
+        f"FROM ({_relation(path, False)})) WHERE m <> '' OR NOT (contains(k, ':period_') OR "
+        "contains(k, ':statistic=standard_error')))").fetchone()
+    return int(bad) if marked else 0
+
+
+def has_marks(con, path: str, is_csv: bool) -> bool:
+    return bool(con.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({_relation(path, is_csv)}) WHERE contains(k, '{_MARK}') "
+                            "LIMIT 1)").fetchone()[0])
+
+
+def file_word(path: str, name: bytes) -> str:
+    import pyarrow.parquet as pq                                      # noqa: PLC0415
+    return ((pq.read_metadata(path).metadata or {}).get(name) or b"").decode("ascii", "replace")
+
+
 def file_rule(path: str) -> str:
     """The date rule that the crawler wrote into the file ('' = a file from before 2026-12-23)."""
-    import pyarrow.parquet as pq                                      # noqa: PLC0415
-    return ((pq.read_metadata(path).metadata or {}).get(b"cbs_date_rule") or b"").decode("ascii", "replace")
+    return file_word(path, b"cbs_date_rule")
 
 
 def made_up_dates(path: str, source: str, tid: str, listed: dict) -> str:
@@ -265,18 +305,22 @@ def made_up_dates(path: str, source: str, tid: str, listed: dict) -> str:
 
 
 def load_made_up(path: str | None = None) -> dict:
-    """{"rule", "tables": {table: why}}. A missing or empty list stops the run: without it such a table would pass unseen."""
+    """{"rule", "tables": {table: why}}. A missing or empty list stops the run: without it such a table would pass unseen.
+    `other_dates` are more tables with wrong dates in the old files; they stand apart because the clients read `tables`."""
     with open(path or MADE_UP_LIST, encoding="utf-8") as fh:
         t = json.load(fh)
     if not t.get("rule") or not t.get("tables") or not all(isinstance(v, str) and v for v in t["tables"].values()):
         raise SystemExit("REFUSING: the list of tables with made-up dates is empty or damaged")
-    return t
+    return {"rule": t["rule"], "tables": {**{tid: why for why, ids in (t.get("other_dates") or {}).items() for tid in ids},
+                                          **t["tables"]}}
 
 
-def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = False) -> dict:
+def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = False, unmark: bool = False) -> dict:
     """What a user of `old` loses, gains or sees changed when `new` replaces it. Every number counts COPIES.
     Rows without a key are left out of both sides when either side is a CSV: the CSV never carried them. year_to_date: the
-    part of lost_rows and changed_values that is in rows of the running year (see counted)."""
+    part of lost_rows and changed_values that is in rows of the running year (see counted). unmark: leave the frequency marks
+    of `new` out."""
+    new_k = f"regexp_replace(k, '{_MARK}[^:]*', '')" if unmark else "k"
     where = " WHERE k IS NOT NULL" if (old_csv or new_csv) else ""
     con.execute("DROP TABLE IF EXISTS pairs")
     con.execute(
@@ -284,7 +328,7 @@ def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = F
         "sum(greatest(n - o, 0)) came, sum(o) FILTER (v IS NULL) oe, sum(n) FILTER (v IS NULL) ne FROM ("
         "SELECT k, d, v, sum(o) o, sum(n) n FROM ("
         f"SELECT k, d, v, 1 o, 0 n FROM ({_relation(old, old_csv)}){where} UNION ALL "
-        f"SELECT k, d, v, 0 o, 1 n FROM ({_relation(new, new_csv)}){where}"
+        f"SELECT {new_k} k, d, v, 0 o, 1 n FROM ({_relation(new, new_csv)}){where}"
         ") GROUP BY k, d, v) GROUP BY k, d")
     r = con.execute(
         "SELECT coalesce(sum(o),0), coalesce(sum(n),0), coalesce(sum(greatest(o-n,0)),0), "
@@ -311,9 +355,11 @@ def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = F
 def counted(c: dict) -> tuple:
     """(lost rows, changed values) of one comparison that a person must judge. A repaired table is judged by its comparison
     without the period (re_dated). In every other one the rows of the running year are left out: their value and their date
-    are others each month, and they end when the year is complete - but a row only ends when its series got another one."""
+    are others each month, and they end when the year is complete - but a row only ends when its series got another one.
+    A table that got its frequency marks is judged without them (unmarked)."""
     if "re_dated" in c:
         return c["re_dated"]["lost_rows"], c["re_dated"]["changed_values"]
+    c = c.get("unmarked", c)
     y = c["year_to_date"]
     return c["lost_rows"] - y["ended"], c["changed_values"] - y["changed_values"]
 
@@ -325,12 +371,12 @@ def change_limit(old_rows: int) -> float:
 
 
 def re_dated(con, old: str, new: str, tid: str, *, old_csv: bool = False) -> dict:
-    """compare() without the period: the date, the marks period_span and period_undated, and the year of a group
+    """compare() without the period: the date, the marks period_span, period_undated and period_type, and the year of a group
     (Startjaar=2008SJ00, Bouwjaar=-1995) that the new key holds are left out. For a table whose dates and keys were
     repaired, where a comparison by key and date finds every old row "lost"."""
     group = ("(^|:)[A-Za-z]*(bouwjaar|yearofconstruction|huwelijksjaar|immigratie|startjaar|geboorte)[A-Za-z]*"
              "=-?[0-9]{4}([A-Z]{2}[0-9]{2})?")
-    bare = f"regexp_replace(regexp_replace(k, ':period_(span|undated)=[^:]*', '', 'g'), '{group}', '', 'gi')"
+    bare = f"regexp_replace(regexp_replace(k, ':period_(span|undated|type)=[^:]*', '', 'g'), '{group}', '', 'gi')"
     bare = f"ltrim(CASE WHEN starts_with({bare}, '{tid}:') THEN substr({bare}, {len(tid) + 2}) ELSE {bare} END, ':')"
     lost, gone = con.execute(
         "SELECT coalesce(sum(greatest(o - n, 0)), 0), coalesce(sum(gone), 0) FROM ("
@@ -347,6 +393,10 @@ def judge(facts: dict, versus: list, allow: dict) -> list:
         return [f"EMPTY: {facts['rows']:,} rows, {facts['values']:,} values - never published"]
     if facts.get("made_up_dates"):
         return [f"MADE_UP_DATES: {facts['made_up_dates']} - not published until the crawler takes the table again (--repull)"]
+    if facts.get("doubled_key_date"):
+        return [f"DOUBLED_KEY_DATE: {facts['doubled_key_date']:,} rows have the key and the date of another row - never published"]
+    if facts.get("wrong_marks"):
+        return [f"WRONG_MARKS: {facts['wrong_marks']:,} rows have a date that their frequency cannot have - never published"]
     found = {"null_keys_or_dates": facts["null_keys"] + facts["null_dates"],
              "mostly_empty": facts["rows"] - facts["values"] if facts["values"] < MOSTLY_EMPTY * facts["rows"] else 0,
              "impossible_dates": sum(1 for x in (facts["start"], facts["end"])
@@ -354,7 +404,7 @@ def judge(facts: dict, versus: list, allow: dict) -> list:
              "lost_rows": max([counted(c)[0] for c in versus], default=0),
              "served_is_newer": 1 if facts.get("served_is_newer") else 0,
              "changed_values": max([counted(c)[1] for c in versus if counted(c)[1] > change_limit(c["old_rows"])], default=0),
-             "more_empty": max([c["became_empty"] for c in versus], default=0)}
+             "more_empty": max([c.get("unmarked", c)["became_empty"] for c in versus], default=0)}
     return [f"{k}: {n:,}" + (f" (allowed up to {allow[k]:,})" if k in allow else "")
             for k, n in found.items() if n > allow.get(k, 0)]
 
@@ -445,11 +495,14 @@ class Publisher:
 
     def versus(self, con, old: str, snap: str, tid: str, *, old_rule: str, old_csv: bool = False) -> dict:
         """compare(), and re_dated() ONLY while the served object still is one of the old date rule: later, a shift of
-        dates in a listed table is a fault like in every other table."""
+        dates in a listed table is a fault like in every other table. And the comparison without the frequency marks ONLY while
+        the served object has none: later, a mark that is lost or another one is a fault too."""
         c = compare(con, old, snap, old_csv=old_csv)
         if self.source == "cbs_nl" and tid in self.made_up["tables"] and old_rule < self.made_up["rule"] \
                 and (c["lost_rows"] or c["changed_values"]):
             c["re_dated"] = re_dated(con, old, snap, tid, old_csv=old_csv)
+        elif c["lost_rows"] and has_marks(con, snap, False) and not has_marks(con, old, old_csv):
+            c["unmarked"] = compare(con, old, snap, old_csv=old_csv, unmark=True)
         return c
 
     def csv_rule(self, tid: str, old_csv: dict, old_pq: dict | None, pq_rule: str) -> str:
@@ -553,7 +606,10 @@ class Publisher:
             facts["made_up_dates"] = made_up_dates(snap, self.source, tid, self.made_up)
             facts["date_rule"] = pq_rule = file_rule(snap)
             out = {"md5": md5, "bytes": os.path.getsize(snap), "facts": facts, "publisher_stamp": stamp}
-            if facts["made_up_dates"]:                                # no permission exists: compare nothing
+            if not facts["made_up_dates"]:
+                facts["doubled_key_date"] = doubled(con, snap)
+                facts["wrong_marks"] = wrong_marks(con, snap) if self.source == "cbs_nl" else 0
+            if any(facts.get(k) for k in ("made_up_dates", "doubled_key_date", "wrong_marks")):  # no permission exists: compare nothing
                 return self.receipt(tid, "REFUSED", why=judge(facts, [], {}), seen=self.fingerprint(tid, md5, served), **out)
             versus = []
             pq_same = self.cut or bool(old_pq and old_pq["etag"] == md5)
