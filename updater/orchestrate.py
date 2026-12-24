@@ -2633,6 +2633,12 @@ _DERIVE_ALL_CAP = 5000
 # budget that fresh changes need; the rest stays queued for later runs.
 _CSV_RETRY_CAP = 20_000
 
+# A TURN ON THE WORKSTATION CHECKS ITS QUEUE TOO. A cloud runner has only the files that its own pass wrote, so a queued id
+# of another file failed there on the missing file. The workstation has every file of the store, and an old one can be
+# behind R2: the CSV was then made from the old file, put over a newer one, and its id taken off the queue. A file that this
+# pass wrote is R2's object and passes. Seconds for the check; an id that it does not reach stays queued.
+_IN_TURN_CHECK_S = 120.0
+
 
 # Sources whose store a separate rebuild job owns while it runs: source_id -> updater/writer_lock name.
 _REGION_LOCKS = {"usda": "usda_writer", "eia": "eia_writer"}
@@ -2647,7 +2653,8 @@ def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, sk
     (review AR-413 F2); nothing is derived when less than 0.01 min is left. None = _capped_derive_budget(), as the
     in-loop drain always had.
     id_gate: ids -> (ids to derive, {id: why not}); an id it holds back is not attempted and stays queued with its
-    attempts unchanged (the leftover drain's mirror check, _r2_mirror_gate).
+    attempts unchanged (the leftover drain's mirror check, _r2_mirror_gate). A call of a unit's own turn passes none; on
+    the workstation it gets the same check here, for at most _IN_TURN_CHECK_S.
     WITH BOTH a gate and a deadline (the leftover drain under r2) the ids are checked and derived IN CHUNKS of
     _gate_chunk() (_drain_gated_chunks): the check's cost follows what the slice can derive, not the 20,000-id cap
     (review AR-285 F3: wid's check of 20,000 ids took ~7.7 min before a derive of a few hundred).
@@ -2717,6 +2724,8 @@ def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, sk
         return _summary
     if _retry_rows:
         _retry_ids = [r["series_id"] for r in _retry_rows][:_cap]
+        if id_gate is None and deadline_ts is None and _here() == "local":
+            id_gate = _r2_mirror_gate(unit.source_id, time.time() + _IN_TURN_CHECK_S)
         if id_gate is not None and deadline_ts is not None:
             return _drain_gated_chunks(unit, blob, store, _retry_rows, _retry_ids, deadline_ts, id_gate, _summary)
         if id_gate is not None:

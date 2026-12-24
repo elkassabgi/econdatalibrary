@@ -762,6 +762,82 @@ def test_a_mirror_equal_to_r2_derives(r2rig):
     assert len(r2rig.blob.keys) == 2 and r2rig.queue() == {}
 
 
+class _OwnTurn:
+    source_id = key = SRC
+
+
+def _own_turn(r2rig):
+    """The drain as run_once calls it inside a unit's own turn: no gate and no deadline."""
+    return orchestrate._drain_csv_retry_queue(_OwnTurn(), r2rig.blob, r2rig.state)
+
+
+def test_a_units_own_turn_on_the_workstation_makes_no_csv_from_a_file_behind_r2(r2rig, capsys):
+    f, md5, holder = r2rig.r2
+    holder["s3"] = _S3("0" * 32, f.stat().st_size)
+    r2rig.seed(SRC, _ids(2))
+    s = _own_turn(r2rig)
+    assert r2rig.blob.keys == [] and r2rig.derived == [], "an old local file must not replace a newer public CSV"
+    q = r2rig.queue()
+    assert set(q) == set(_ids(2)) and all(r["attempts"] == 1 for r in q.values()), "the debt stays on the list"
+    assert (s["held_back"], s["still_queued"], s["cleared_ids"]) == (2, 2, [])
+    assert "HOLDS BACK" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fault", ["no client", "no answer", "no local file", "no such object"])
+def test_a_units_own_turn_that_can_not_compare_keeps_the_debt(r2rig, monkeypatch, fault):
+    """What can not be compared is never "equal": nothing is made, and the id stays on the list as it was."""
+    import core.r2_util as r2_util
+    f, md5, holder = r2rig.r2
+    s3 = holder["s3"] = _S3(md5, f.stat().st_size)
+
+    def refuse(*a, **k):
+        raise RuntimeError("planted: R2 does not answer")
+    if fault == "no client":
+        monkeypatch.setattr(r2_util, "client", refuse)
+    elif fault == "no answer":
+        s3.head_object = refuse
+    elif fault == "no local file":
+        f.unlink()
+    else:
+        def none(**k):
+            e = RuntimeError("planted: 404")
+            e.response = {"Error": {"Code": "404"}, "ResponseMetadata": {"HTTPStatusCode": 404}}
+            raise e
+        s3.head_object = none
+    r2rig.seed(SRC, _ids(2))
+    s = _own_turn(r2rig)
+    assert r2rig.blob.keys == [] and r2rig.derived == [] and s["held_back"] == 2
+    q = r2rig.queue()
+    assert set(q) == set(_ids(2)) and all(r["attempts"] == 1 for r in q.values())
+
+
+def test_a_units_own_turn_on_the_workstation_makes_the_csvs_of_a_file_level_with_r2(r2rig):
+    f, md5, holder = r2rig.r2
+    holder["s3"] = _S3(md5, f.stat().st_size)
+    r2rig.seed(SRC, _ids(2))
+    s = _own_turn(r2rig)
+    assert len(r2rig.blob.keys) == 2 and r2rig.queue() == {} and sorted(s["cleared_ids"]) == _ids(2)
+
+
+def test_the_check_of_a_units_own_turn_has_an_end(r2rig, clock, monkeypatch, capsys):
+    f, md5, holder = r2rig.r2
+    holder["s3"] = _S3(md5, f.stat().st_size, head_s=orchestrate._IN_TURN_CHECK_S + 1)
+    r2rig.seed(SRC, _ids(2))
+    _own_turn(r2rig)
+    q = r2rig.queue()
+    assert set(q) == {_ids(2)[1]} and q[_ids(2)[1]]["attempts"] == 1, "the first is made, the second was not checked"
+    assert "time ran out in the mirror check" in capsys.readouterr().out
+
+
+def test_a_cloud_runner_makes_no_check_in_a_units_own_turn(r2rig, monkeypatch):
+    f, md5, holder = r2rig.r2
+    holder["s3"] = _S3("0" * 32, f.stat().st_size)
+    monkeypatch.setenv("AQUEDUCT_RUN_LOCATION", "cloud")
+    r2rig.seed(SRC, _ids(1))
+    _own_turn(r2rig)
+    assert holder["s3"].heads == [] and len(r2rig.blob.keys) == 1, "a runner has only the files of its own pass"
+
+
 def test_an_unknown_multipart_layout_is_held_back_without_reading_the_object(r2rig, capsys):
     """AR-413 F2: _compare_one GETs a whole object for an unknown multipart layout (biotrademerch: one 18 GB file).
     The drain's check only HEADs: the file reads unproven, its ids stay queued, and the object is never read."""
