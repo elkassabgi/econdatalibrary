@@ -34,6 +34,8 @@ const M = [
   ['C9 the pass never waits for memory', 'Wait = ([double]$FreeGb -lt $min)', 'Wait = $false'],
   ['C9 no memory limit', '[double]$Watch.TreeGb -gt $MaxGb', '$false'],
   ['D1 a pass with nothing due is not good', "$r.good = ($Rc -eq 0 -and $null -ne $Advanced); $r.why", '$r.why'],
+  ['an updater that still runs is named as stopped', "if ($OpenSource -and $Kind -ne 'runs') {", 'if ($OpenSource) {'],
+  ['an unknown exit code is good', "$r.rc = 'unknown'; $r.good = $false;", "$r.rc = 'unknown';"],
   ['D1 nothing due is good with an error too', '$r.good = ($Rc -eq 0 -and', '$r.good = ($true -and'],
   ['nothing due and an unknown progress is good', '$r.good = ($Rc -eq 0 -and $null -ne $Advanced)', '$r.good = ($Rc -eq 0)'],
   ['a refused source does not count', "@($r.not_reached).Count -eq 0 -and", '$true -and'],

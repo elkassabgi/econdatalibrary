@@ -19,6 +19,12 @@ const M = [
   ['the recorder has no limit', 'stuck', L, "-LimitSec 60 -File $pythonExe (Join-Path $PSScriptRoot 'record_killed_unit.py')", "-LimitSec 9999 -File $pythonExe (Join-Path $PSScriptRoot 'record_killed_unit.py')"],
   ['the limit does not end what the program started', 'stuck', P, "if ($File -ne 'taskkill') {", 'if ($false) {'],
   ['an unknown progress counts as good', 'stuck', P, '$r.good = ($null -ne $Advanced -and [int]$Advanced -gt 0)', '$r.good = ($null -eq $Advanced -or [int]$Advanced -gt 0)'],
+  ['nobody looks if the updater has ended', 'kill', L, '$stillThere = Stop-PassProcess -Process $proc', "$stillThere = ''"],
+  ['an updater that still runs is recorded as stopped', 'kill', L, "$passKind = 'runs'\n", ''],
+  ['the handle is read too late', 'code', L, '    $null = $proc.Handle\n', '    Start-Sleep -Milliseconds 1500\n    $null = $proc.Handle\n'],
+  ['a missing exit code is a timeout', 'code', L, 'if ($null -eq $rc) { $rc = 125 }', 'if ($null -eq $rc) { $rc = 124 }'],
+  ['a missing exit code is success', 'code', L, 'if ($null -eq $rc) { $rc = 125 }', 'if ($null -eq $rc) { $rc = 0 }'],
+  ['an unknown exit code stamps the cadence', 'code', L, '($rc -lt 0) -or ($rc -eq 125)', '($rc -lt 0)'],
   ['a stop that was not recorded is lost', 'stuck', L, 'if ($recRc -ne 0) { $passRec.unrecorded', 'if ($false) { $passRec.unrecorded'],
 ];
 let bad = 0, ran = 0;

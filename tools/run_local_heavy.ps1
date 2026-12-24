@@ -58,9 +58,9 @@ param(
     # collisions. The flat part is narrow and the cliff is 30 min away, so do not raise this without re-running
     # `python tools/measure_ci_lag.py sweep`.
     [int]      $WantBlockMin = 150,
-    # CPU priority class for the pass's heavy children: pull-state, the updater with everything it starts,
-    # and the progress diff. Below normal by default, to yield the CPU to other interactive or batch work on
-    # the host. The gate, the progress snapshot, the hard-stop watchdog, the killed-unit recorder and
+    # CPU priority class for the pass's heavy children: pull-state and the updater with everything it starts.
+    # Below normal by default, to yield the CPU to other interactive or batch work on
+    # the host. The gate, the progress snapshot and diff, the hard-stop watchdog, the killed-unit recorder and
     # push-state keep this runner's own class: they are the R5 safety tail. See tools/pass_priority.ps1.
     [ValidateSet('Normal', 'BelowNormal', 'Idle')]
     [string]   $Priority = 'BelowNormal',
@@ -272,8 +272,8 @@ if ($IfDue) {
 Say "local heavy updater starting; log -> $log"
 # The runner's own class at the start, before anything is lowered: the R5 tail is checked against it below.
 $runnerClass = [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass
-Say ("CPU priority: " + $Priority + " for pull-state, the updater with everything it starts and the progress " +
-     "diff; the gate, the progress snapshot, the hard-stop watchdog, the killed-unit recorder and push-state " +
+Say ("CPU priority: " + $Priority + " for pull-state and the updater with everything it starts; " +
+     "the gate, the progress snapshot and diff, the hard-stop watchdog, the killed-unit recorder and push-state " +
      "stay at this runner's own class (" + $runnerClass + ")")
 
 # --- which sources are routed here? read the registry, never a second copy of the list ---
@@ -705,6 +705,8 @@ if ($selfHosted) {
     Say "after T0: no state pull - state.db is local (updater.run refuses a state pull after T0)"
 } else {
     Say "pull-state ..."
+    # NO TIME LIMIT on the state pull, the state push and the questions to the CI gate, on purpose: they do not run after T0
+    # (no cloud writer, state.db is local). A push that is ended in the middle could lose the state of a whole pass.
     # At -Priority: a pull slowed by other work on the host is SAFE - the post-pull recompute below is anchored to
     # the block instant read before the pull, and skips the updater (nothing pushed) when too little is left.
     $prio = Enter-PassPriority $Priority
@@ -859,12 +861,12 @@ try {
     $proc = Start-Process -FilePath $pythonExe -ArgumentList (@('-u','-m','updater.run') + $srcArgs) `
             -PassThru -NoNewWindow `
             -RedirectStandardOutput $updaterLog -RedirectStandardError $updaterErr
+    $null = $proc.Handle
 } finally { Exit-PassPriority $prio }
-# Cache the handle BEFORE any wait, or PS 5.1 leaves ExitCode $null on a clean exit and the
-# `if ($null -eq $rc) { $rc = 124 }` guard below silently relabels every SUCCESSFUL run as a
-# timeout. That is the same null-ExitCode defect that had RELAUNCH_GUARD resurrecting a
-# finished derive_noaa 975 times (e9587cb8f).
-$null = $proc.Handle
+# Cache the handle: that is the line directly after the start, with nothing between them. PS 5.1 gives no ExitCode for a
+# program that ended before its handle was read. Until 2026-12-24 the class of this runner was put back first; on a busy
+# computer an updater that ended early was then reported as 124, a timeout. The same null-ExitCode defect had RELAUNCH_GUARD
+# resurrecting a finished derive_noaa 975 times (e9587cb8f). A code that is missing all the same is 125, "unknown" (below).
 # THE LAST STEP, FOR THE TICK (Test-LockWedged). The updater runs its units one after the other and prints one line when
 # it opens a unit and one when it closes it. Every 10 minutes this loop reads the end of its log; when the last such line
 # is a new one, it writes the time. In this process and from the end of the file, so it cannot hold up the hard stop. A
@@ -876,14 +878,17 @@ try {
         -Value ($lockText + ',' + $updaterStart.ToString('o', [Globalization.CultureInfo]::InvariantCulture))
 } catch { Say ("WARNING: could not write " + $stepFile + " (" + $_.Exception.Message + ")") }
 $passKind = ''
+$stillThere = ''
 $passWatch = New-PassWatch -NowUtc $updaterStart -NoStepMinutes ([double]$passSettings.stop_unit.no_step_minutes)
 while (-not $proc.HasExited) {
     if ($inPass) {
         # C6: a unit without a step for too long, or an updater that takes too much memory, is stopped here; the next guard
-        # tick starts a new updater for the others.
-        Update-PassWatch -Watch $passWatch -Path $updaterLog -NowUtc ([DateTime]::UtcNow)
-        Update-PassMemory -Watch $passWatch -RootPid $proc.Id -NowUtc ([DateTime]::UtcNow)
-        $passVerdict = Get-PassWatchVerdict -Watch $passWatch -NowUtc ([DateTime]::UtcNow) `
+        # tick starts a new updater for the others. ONE time for the whole look, taken before the log is read: the time that
+        # the look itself takes (the memory question) is not time in which the updater made no step.
+        $passNow = [DateTime]::UtcNow
+        Update-PassWatch -Watch $passWatch -Path $updaterLog -NowUtc $passNow
+        Update-PassMemory -Watch $passWatch -RootPid $proc.Id -NowUtc $passNow
+        $passVerdict = Get-PassWatchVerdict -Watch $passWatch -NowUtc $passNow `
                            -MaxGb ([double]$passSettings.memory.max_pass.$passName)
         if ($passVerdict.Kind -ne '') {
             $passKind = $passVerdict.Kind
@@ -902,6 +907,14 @@ while (-not $proc.HasExited) {
         $ErrorActionPreference = 'Continue'
         try { Invoke-PassChild -LimitSec 20 -File taskkill /PID $proc.Id /T /F 2>&1 | Out-Null } finally { $ErrorActionPreference = $prevEap }
         Start-Sleep -Seconds 5
+        # Nobody may say "stopped" about an updater that still runs: look, and end that one process here if taskkill did not.
+        $stillThere = Stop-PassProcess -Process $proc
+        if ($stillThere -eq 'ended') { Say "WARNING: the updater still ran after taskkill; this runner has ended that one process" }
+        if ($stillThere -eq 'runs') {
+            $passKind = 'runs'
+            Say ("STILL RUNNING: the updater (pid " + $proc.Id + ") could NOT be ended, so it is not recorded as stopped. Its " +
+                 "writer lock keeps a second updater out. End it by hand")
+        }
         $hardStopped = $true
         break
     }
@@ -929,11 +942,14 @@ while (-not $proc.HasExited) {
 # true but leaves ExitCode unpopulated, so reading it yields $null - the run would then
 # print "updater exit code: " with nothing after it and hand $null to every downstream
 # comparison. Caught by testing the kill path rather than only the timer.
+# 124 = this runner stopped it, and nothing else. 125 = the updater ended by itself and Windows gave no code: EXIT CODE UNKNOWN.
+# That is never read as success and never as a timeout: no cadence stamp, and a record that is not good.
 if ($hardStopped) { $rc = 124 }
-elseif ($proc.HasExited) { $proc.Refresh(); $rc = $proc.ExitCode }
-else { $rc = 124 }
-if ($null -eq $rc) { $rc = 124 }
-Say ("updater exit code: " + $rc)
+else { $proc.Refresh(); $rc = $proc.ExitCode }
+if ($null -eq $rc) { $rc = 125 }
+if ($stillThere -eq 'runs') { $rc = 125 }      # it has no code yet
+if ($rc -eq 125) { Say "updater exit code: UNKNOWN (125) - Windows gave no code; this pass does not count as good" }
+else { Say ("updater exit code: " + $rc) }
 # CPU TIME AGAINST WALL TIME, so the effect of -Priority can be measured pass by pass: a pass yielding to
 # other work on the host shows a low ratio. The updater process only (its own children are not included; fetch, merge
 # and derive run inside it). Read through the handle cached above; a failure to read never stops the pass.
@@ -972,7 +988,7 @@ if ($tailClass -ne $runnerClass) {
 # core point was that a recorder failing silently in this path re-opens the starvation while
 # everyone believes it fixed. It never aborts the pass - push-state must still run.
 $recRc = 0
-if ($hardStopped) {
+if ($hardStopped -and $stillThere -ne 'runs') {
     $elapsedS = [int]([DateTime]::UtcNow - $updaterStart).TotalSeconds
     Say ("recording externally-killed unit (elapsed " + $elapsedS + "s) ...")
     # Continue for this call only: it runs after the lock is taken and before push-state, and 2>&1
@@ -1005,6 +1021,7 @@ if ($selfHosted) {
     $pushRc = 0
 } else {
     Say "push-state ..."
+    # no time limit, on purpose: see the state pull above
     & $pythonExe -m updater.run --push-state
     $pushRc = $LASTEXITCODE
     if ($pushRc -ne 0) {
@@ -1024,18 +1041,18 @@ if ($selfHosted) {
 # disqualifying, because nothing durable came of the pass - the next tick must redo it.
 # Round-trip format ('o') so it parses back as UTC regardless of locale; a bare local-time
 # string re-parsed as UTC is a 5-hour error and hid a healthy run once already (R198).
-$crashed = ($rc -lt 0) -or ($rc -eq 134) -or ($rc -eq 137) -or ($rc -eq 139)
+# 125 (unknown) is with them: a crash cannot be ruled out.
+$crashed = ($rc -lt 0) -or ($rc -eq 125) -or ($rc -eq 134) -or ($rc -eq 137) -or ($rc -eq 139)
 # A PASS THAT ADVANCED NOTHING IS NOT A PASS, whatever its exit code. On 2026-09-01 a single
 # source consumed 177.6 minutes of a 168-minute budget, was killed, and the clock was stamped
 # anyway; the last ten passes have all ended that way (R625). The question is answered from the
 # state store's own progress fields, not from an exit code and not from a count of attempts.
 $advanced = $null            # $null is UNKNOWN, and unknown is not permission
 if ($snapshotOk) {
-    $prio = Enter-PassPriority $Priority
-    try {
-        $diffRaw = ( Invoke-PassChild -LimitSec 300 -File $pythonExe (Join-Path $PSScriptRoot 'unit_progress_probe.py') --diff $progressSnap 2>$null ) | Select-Object -Last 1
-        $diffRc = $LASTEXITCODE
-    } finally { Exit-PassPriority $prio }
+    # Not at -Priority since 2026-12-24: it is short and it has a limit, and below normal on a full computer the limit could
+    # turn a good pass into one with unknown progress.
+    $diffRaw = ( Invoke-PassChild -LimitSec 300 -File $pythonExe (Join-Path $PSScriptRoot 'unit_progress_probe.py') --diff $progressSnap 2>$null ) | Select-Object -Last 1
+    $diffRc = $LASTEXITCODE
     $advanced = Read-ProbeNumber $diffRaw -AllowNegative
     if ($null -ne $advanced -and $advanced -lt 0) { $advanced = $null }   # the probe's sentinel
     if ($null -eq $advanced) {
