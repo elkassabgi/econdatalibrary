@@ -13,18 +13,24 @@
     NEVER BESIDE A PASS, A SWAP OR A BACKUP THAT A PERSON STARTED. It asks if their lock is HELD; that a lock file is there
     proves nothing. Behind that stands the writer lock, for which the tool waits.
 
+    NOT BESIDE THE DAILY GATE (run_daily_gate.ps1; its value check writes files that the backup copies). While the gate runs,
+    each tick writes SKIPPED gate_runs and the next one looks again, until $GATE_WAIT_UNTIL. From then on the backup is made
+    beside the gate: an old set is worse than one doubtful record. Then a line with ATTENTION is in the log, beside_gate is
+    true in the record, and the mail is red. My mark logs\nightly_backup.run is written before the look, and the gate does
+    the same with its lock. A mark of a process that is gone (id and start time) blocks nothing.
+
     ONE RUN AT A TIME, by a lock of this script (logs\nightly_backup.lock, held open). A second start of the tool would write
     a SKIPPED line, and the swap would read it as "the backup has ended" while the first one still works.
 
-    RECORD: logs\nightly_backup.last.json: night, started, ended, exit, result, last_good_utc, seconds, bytes, reason. Written
-    at the start (without an end) and at the end, also when the tool refused or was ended. result and reason:
+    RECORD: logs\nightly_backup.last.json: night, started, ended, exit, result, last_good_utc, seconds, bytes, reason, beside_gate.
+    Written at the start (without an end) and at the end, also when the tool refused or was ended. result and reason:
       OK       good
-      SKIPPED  busy (a pass, a swap or a backup by hand runs), tool_skipped (exit 3: the lock, the clock or the disk)
+      SKIPPED  busy (a pass, a swap or a backup by hand runs), gate_runs (the daily gate runs), tool_skipped (exit 3: the lock, the clock or the disk)
       REFUSED  folder_not_set (ECON_BACKUP_ROOT is not set), tool_refused (exit 2)
       FAILED   tool_failed (exit 1), old_sets_not_removed (the set is good, exit 1), not_started, tool_crashed (another exit)
       ENDED    time_limit (ended at 02:00), cut (this script stopped without an end: power, a restart)
       by_hand, with OK, SKIPPED or FAILED: a person ran the tool in this night; the tool's line gives the result.
-    busy, folder_not_set and cut do not end the night: until last_start a later tick tries again.
+    busy, gate_runs, folder_not_set and cut do not end the night: until last_start a later tick tries again.
     updater/backup_state.py reads it for the daily mail. No text of the tool and no name of a folder is in it.
 
     THE FOLDER of the sets is private: ECON_BACKUP_ROOT of the USER environment (the guard loop can be older than the setting).
@@ -54,6 +60,11 @@ $logs = Join-Path $root 'logs'
 $recFile = Join-Path $logs 'nightly_backup.last.json'
 $pidFile = Join-Path $logs 'nightly_backup.pid'
 $outFile = Join-Path $logs 'nightly_backup.out.log'
+$runFile = Join-Path $logs 'nightly_backup.run'
+$gateLock = Join-Path $logs 'daily_gate.lock'
+# Chicago, after midnight. A gate that started before 23:00 ends by 00:47 by its own limits, and last_start is 01:20.
+$GATE_WAIT_UNTIL = '00:50'
+$beside = $false
 if (-not (Test-Path $logs)) { New-Item -ItemType Directory -Path $logs | Out-Null }
 if (Test-Path (Join-Path $logs 'nightly_backup.STOP')) { exit 0 }
 
@@ -82,7 +93,7 @@ function Read-Record {
 function Save-Record {
     param([string] $Night, $Started, $Ended, $Exit, $Result, $LastGood, $Seconds, $Bytes, $Reason)
     $r = [ordered]@{ night = $Night; started = $Started; ended = $Ended; exit = $Exit; result = $Result; last_good_utc = $LastGood
-                     seconds = $Seconds; bytes = $Bytes; reason = $Reason }
+                     seconds = $Seconds; bytes = $Bytes; reason = $Reason; beside_gate = [bool]$beside }
     $tmp = $recFile + '.tmp'
     [IO.File]::WriteAllText($tmp, (ConvertTo-Json $r), (New-Object System.Text.ASCIIEncoding))
     if (Test-Path $recFile) { [IO.File]::Replace($tmp, $recFile, [NullString]::Value) } else { [IO.File]::Move($tmp, $recFile) }
@@ -98,6 +109,20 @@ function Test-OwnerAlive {
     $proc = Get-Process -Id ([int]$p[0]) -ErrorAction SilentlyContinue
     if ($null -eq $proc) { return $false }
     try { return ($proc.StartTime.ToUniversalTime().Ticks.ToString() -eq $p[1].Trim()) } catch { return $true }
+}
+function Test-MarkAlive {
+    # the same rule as in run_daily_gate.ps1: exact id and start time; a file without that form is held for one minute only
+    param([string] $Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    try {
+        $x = ([string](Get-Content -LiteralPath $Path -First 1 -ErrorAction Stop)).Trim() -split ','
+        if ($x.Count -eq 2 -and $x[0] -match '^\d+$' -and $x[1] -match '^\d+$') {
+            $proc = Get-Process -Id ([int]$x[0]) -ErrorAction SilentlyContinue
+            return [bool]($proc -and $proc.StartTime.ToUniversalTime().Ticks.ToString() -eq $x[1])
+        }
+    } catch { }
+    try { return (([DateTime]::UtcNow - (Get-Item -LiteralPath $Path -ErrorAction Stop).LastWriteTimeUtc).TotalSeconds -lt 60) }
+    catch { return $false }
 }
 function Test-ByteLocked {
     # tools/selfhost/swap.py swap_lock holds the first byte of the file; the file itself stays after each swap
@@ -140,7 +165,7 @@ function Save-End {
 try {
     $rec = Read-Record
     $good = $null
-    if ($null -ne $rec) { $good = Get-Text $rec.last_good_utc }
+    if ($null -ne $rec) { $good = Get-Text $rec.last_good_utc; $beside = ($rec.beside_gate -eq $true) }     # of the run in the record
 
     # a run whose script is gone (it held the lock that is mine now)
     if ($null -ne $rec -and $null -ne $rec.started -and $null -eq $rec.ended) {
@@ -158,8 +183,9 @@ try {
         $rec = Read-Record
     }
 
+    if ($null -eq $rec -or $rec.night -ne $night) { $beside = $false }
     if ($now -ge $lastStart) { exit 0 }
-    $open = @('busy', 'folder_not_set', 'cut')
+    $open = @('busy', 'gate_runs', 'folder_not_set', 'cut')
     if ($null -ne $rec -and $rec.night -ge $night -and $open -notcontains [string]$rec.reason) { exit 0 }
 
     if (-not $Folder) { $Folder = [Environment]::GetEnvironmentVariable('ECON_BACKUP_ROOT', 'User') }
@@ -181,6 +207,19 @@ try {
         (Test-ByteLocked (Join-Path $Folder 'backup.lock'))) {            # the lock of the tool itself (backup_restore.py)
         Save-Record -Night $night -Ended (ConvertFrom-PassUtc $now) -Result 'SKIPPED' -LastGood $good -Reason 'busy'
         exit 0
+    }
+
+    $me = Get-Process -Id $PID
+    [IO.File]::WriteAllText($runFile, ($PID.ToString() + ',' + $me.StartTime.ToUniversalTime().Ticks.ToString()))     # first my mark, then the look
+    $beside = $false
+    if (Test-MarkAlive $gateLock) {
+        if ($now -lt (Get-PassClock -Day $morning -Clock $GATE_WAIT_UNTIL -Zone $zone)) {
+            Save-Record -Night $night -Ended (ConvertFrom-PassUtc $now) -Result 'SKIPPED' -LastGood $good -Reason 'gate_runs'
+            exit 0
+        }
+        $beside = $true
+        Add-Content -LiteralPath $outFile -Encoding ascii -Value ("ATTENTION: night $night, " + (ConvertFrom-PassUtc $now) + ': the daily gate still ' +
+            "runs at $GATE_WAIT_UNTIL Chicago. The backup does not wait longer: the record of the value check in this set can be of two runs.")
     }
 
     $started = Get-Now
@@ -213,5 +252,8 @@ try {
     $text = @("=== night $night, started $startedText") + @(foreach ($f in $out, $err) { if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f } })
     Add-Content -LiteralPath $outFile -Encoding ascii -Value $text
     Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue
-} finally { $mine.Dispose() }
+} finally {
+    Remove-Item -LiteralPath $runFile -Force -ErrorAction SilentlyContinue          # mine, or of a script that is gone
+    $mine.Dispose()
+}
 exit 0

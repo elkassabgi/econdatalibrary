@@ -19,7 +19,14 @@
         or it is 14:00 Chicago or later. Never before 06:00 (the backup window).
         A machine that was off at 14:00 sends at the first tick after it starts, if it is still the same day;
       * and no attempt started in the last 2 h (a failed day is retried every 2 h, not every 5 minutes);
-      * and no other run holds logs\daily_gate.lock (PID and start time of the runner).
+      * and no other run holds logs\daily_gate.lock (PID and start time of the runner);
+      * and it is before 23:00 Chicago ($NO_START_HOUR), and no backup runs. See NEVER BESIDE THE BACKUP.
+
+    NEVER BESIDE THE BACKUP. The value check writes the three files of its record while the backup copies them, so a set
+    could hold files of two runs. This script writes its lock first and then looks for a backup;
+    run_nightly_backup.ps1 writes its mark first and then looks for this lock. So two starts at the same moment see each
+    other. A mark of a process that is gone (PID and start time) blocks nothing. A day whose mail is missed by this rule
+    has no mail, and the heartbeat and selfhost-watch say so, as when the computer was off.
 
     EACH PART HAS ITS OWN TIME LIMIT. A part that hangs is killed with its process tree, and the mail NAMES it. The
     next parts and the mail still run. If the full report itself hangs or crashes, a short plain mail goes instead,
@@ -42,7 +49,8 @@ param(
     [string] $FlagPath = 'C:\ProgramData\econ\CUTOVER',
     [string] $NowUtc   = '',
     [double] $LimitMin = 0,           # 0 = each part's own limit
-    [double] $KillWaitS = 20
+    [double] $KillWaitS = 20,
+    [string] $BackupFolder = ''       # '' = ECON_BACKUP_ROOT of the user. It is private: never written or said here
 )
 $ErrorActionPreference = 'Continue'
 $root    = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -56,6 +64,10 @@ $small   = Join-Path $logsDir 'desktop_pass_small.last.json'      # updater/desk
 $DUE_HOUR   = 14        # Chicago: the mail goes at the latest now, finished pass or not
 $FIRST_HOUR = 6         # Chicago: the end of the nightly backup window
 $RETRY_H    = 2
+# Chicago: no start from this hour to midnight. NOT MEASURED: it is worked out from the time limits (a start before 23:00
+# ends by 00:47), and the measured length of the gate decides it. tests/test_daily_gate_runner.py holds it to $GATE_WAIT_UNTIL
+# of run_nightly_backup.ps1.
+$NO_START_HOUR = 23
 
 # name, time limit in minutes, arguments of python. The order is the order they run in.
 $PARTS = @(
@@ -84,6 +96,37 @@ function Write-Json([string]$p, $o) {
         catch { Start-Sleep -Milliseconds (100 * $i) }
     }
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+}
+
+function Test-MarkAlive([string]$p) {
+    # "<process id>,<start time in ticks>". The id alone is no identity: Windows uses it again. A mark without this form is
+    # held for one minute only (somebody writes it now): a file cut by a power failure must not block for ever.
+    if (-not (Test-Path -LiteralPath $p)) { return $false }
+    try {
+        $x = ([string](Get-Content -LiteralPath $p -First 1 -ErrorAction Stop)).Trim() -split ','
+        if ($x.Count -eq 2 -and $x[0] -match '^\d+$' -and $x[1] -match '^\d+$') {
+            $proc = Get-Process -Id ([int]$x[0]) -ErrorAction SilentlyContinue
+            return [bool]($proc -and $proc.StartTime.ToUniversalTime().Ticks.ToString() -eq $x[1])
+        }
+    } catch { }
+    try { return (((Get-Date).ToUniversalTime() - (Get-Item -LiteralPath $p -ErrorAction Stop).LastWriteTimeUtc).TotalSeconds -lt 60) }
+    catch { return $false }
+}
+function Test-BackupRuns {
+    # nightly_backup.run = its script, nightly_backup.pid = the tool (it can outlive the script). A backup that a person
+    # started has neither, so the lock of the tool itself is tried too: held only if Windows says so (32, 33). A folder that
+    # cannot be read is no backup that runs, and it must not cost the mail.
+    foreach ($n in 'nightly_backup.run', 'nightly_backup.pid') { if (Test-MarkAlive (Join-Path $logsDir $n)) { return $true } }
+    $folder = $BackupFolder
+    if (-not $folder) { $folder = [Environment]::GetEnvironmentVariable('ECON_BACKUP_ROOT', 'User') }
+    if (-not $folder) { return $false }
+    try {
+        $f = [IO.Path]::Combine($folder, 'backup.lock')
+        if (-not [IO.File]::Exists($f)) { return $false }
+        $fs = [IO.File]::Open($f, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try { $fs.Lock(0, 1); $fs.Unlock(0, 1) } finally { $fs.Dispose() }
+        return $false
+    } catch { return (@(32, 33) -contains ($_.Exception.GetBaseException().HResult -band 0xFFFF)) }
 }
 
 # T0 GATE. Absent = before T0. A flag whose state cannot be read counts as set, as in core/cutover.py.
@@ -131,6 +174,10 @@ if ($IfDue) {
     }
     if ($prevStarted -and $prevStarted -le $now -and ($now - $prevStarted).TotalHours -lt $RETRY_H) { exit 0 }
 }
+if ($local.Hour -ge $NO_START_HOUR) {
+    if (-not $IfDue) { Write-Output "refused: no start from ${NO_START_HOUR}:00 Chicago to midnight, the time of the backup"; exit 3 }
+    exit 0
+}
 
 New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
 if (Test-Path -LiteralPath $lock) {
@@ -156,6 +203,11 @@ if (Test-Path -LiteralPath $lock) {
 }
 $me = Get-Process -Id $PID
 Set-Content -LiteralPath $lock -Encoding ascii -Value ("{0},{1}" -f $PID, $me.StartTime.ToUniversalTime().Ticks)
+if (Test-BackupRuns) {                     # after my own lock is there: see NEVER BESIDE THE BACKUP
+    Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
+    if (-not $IfDue) { Write-Output 'refused: a backup runs'; exit 3 }
+    exit 0
+}
 
 $stamp = $now.ToString('yyyyMMddTHHmmssZ')
 $rec = [ordered]@{ day = $day; started = (Iso $now); ended = $null; pid = $PID; parts = @(); gate = $null; mail = $null

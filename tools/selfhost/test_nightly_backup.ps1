@@ -108,6 +108,41 @@ try {
     Tick $T0050 'ok'
     Check 'it ended without a line, its lock file stays: start' ((Say-Rec) + ' ' + (Starts)) '2026-12-28 OK good exit=0 open=False 1'
 
+    # the daily gate runs: wait, and from 00:50 on make the backup beside it, loudly
+    Clear-All; $gate = Join-Path $logs 'daily_gate.lock'; $runMark = Join-Path $logs 'nightly_backup.run'; $outLog = Join-Path $logs 'nightly_backup.out.log'
+    $alive = '' + $PID + ',' + $me.StartTime.ToUniversalTime().Ticks
+    [IO.File]::WriteAllText($gate, $alive)
+    foreach ($at in $T2330, '2026-12-29T06:49:00Z') {
+        Tick $at 'ok'
+        Check ('the gate runs, at ' + $at + ': it waits')    ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).beside_gate + ' ' + (Test-Path $runMark) + ' ' + (Test-Path $outLog)) '2026-12-28 SKIPPED gate_runs exit= open=False 0 False False False'
+    }
+    Tick $T0050 'ok'
+    Check 'the limit: the backup is made, the record says it' ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).beside_gate) '2026-12-28 OK good exit=0 open=False 1 True'
+    Check 'the limit: one loud line in the log'              (@([IO.File]::ReadAllLines($outLog) | Where-Object { $_ -like 'ATTENTION*gate still runs*' }).Count) '1'
+    Tick '2026-12-30T05:31:00Z' 'ok'
+    Check 'the next night the gate still runs: it waits, the old word is gone' ((Say-Rec) + ' ' + (Rec).beside_gate) '2026-12-29 SKIPPED gate_runs exit= open=False False'
+    Remove-Item $gate
+    Tick '2026-12-30T05:36:00Z' 'ok'
+    Check 'the gate ended: the next tick starts, nothing loud' ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).beside_gate) '2026-12-29 OK good exit=0 open=False 2 False'
+    Clear-All; [IO.File]::WriteAllText($gate, ('' + $PID + ',1'))
+    Tick $T2330 'ok'
+    Check 'the lock of a gate that is gone: start'           ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).beside_gate) '2026-12-28 OK good exit=0 open=False 1 False'
+    Clear-All; [IO.File]::WriteAllText($gate, '')
+    Tick $T2330 'ok'
+    Check 'an empty lock, seconds old: it waits'             (Say-Rec) '2026-12-28 SKIPPED gate_runs exit= open=False'
+    [IO.File]::SetLastWriteTimeUtc($gate, [DateTime]::UtcNow.AddMinutes(-2))
+    Tick '2026-12-29T05:36:00Z' 'ok'
+    Check 'an empty lock, minutes old: start'                ((Say-Rec) + ' ' + (Starts)) '2026-12-28 OK good exit=0 open=False 1'
+    # what the gate reads: the mark of the script and the mark of the tool are there while the backup runs, and gone after it
+    Clear-All; $env:STUB_HOW = 'slow'; $env:STUB_UTC = $T2330
+    $one = Start-Process powershell -ArgumentList (Args-Of $T2330) -PassThru -WindowStyle Hidden
+    $null = $one.Handle; $want = '' + $one.Id + ',' + $one.StartTime.ToUniversalTime().Ticks; $toolMark = Join-Path $logs 'nightly_backup.pid'
+    for ($i = 0; $i -lt 300 -and -not ((Test-Path $calls) -and (Test-Path $toolMark)) -and -not $one.HasExited; $i++) { Start-Sleep -Milliseconds 100 }
+    $seen = 'none'; try { $seen = [IO.File]::ReadAllText($runMark) } catch { }
+    Check 'the mark while it runs: id and start time'        ('' + ($seen -eq $want) + ' ' + (Test-Path $toolMark)) 'True True'
+    $one.WaitForExit()
+    Check 'no mark is left'                                  ('' + (Test-Path $runMark) + ' ' + (Test-Path $toolMark) + ' ' + (Say-Rec)) 'False False 2026-12-28 OK good exit=0 open=False'
+
     # by hand in this night: taken over, not made again; the line of the night before does not count
     Clear-All
     [IO.File]::WriteAllText($logFile, '{"utc": "2026-12-29T05:05:00+00:00", "kind": "nightly", "live": true, "result": "OK", "bytes": 9, "seconds": 1}' + "`n")

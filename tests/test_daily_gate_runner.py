@@ -90,9 +90,38 @@ def test_all_the_limits_together_end_before_the_heartbeat_wants_the_mail():
     assert 14 * 60 + 5 + sum(limits) + len(limits) * 20 / 60 < 16 * 60
 
 
+def _source(name):
+    with open(os.path.join(ROOT, "tools", "selfhost", name), encoding="ascii") as fh:
+        return fh.read()
+
+
+def test_a_gate_that_starts_just_before_its_last_hour_ends_before_the_backup_stops_waiting():
+    gate, backup = _source("run_daily_gate.ps1"), _source("run_nightly_backup.ps1")
+    hour = re.findall(r"^\$NO_START_HOUR\s*= (\d+)", gate, re.M)
+    until = re.findall(r"^\$GATE_WAIT_UNTIL = '(\d\d):(\d\d)'", backup, re.M)
+    assert len(hour) == len(until) == 1, "each is one named value"
+    limits = [int(n) for n in re.findall(r"min = (\d+); py", gate)] + [int(n) for n in re.findall(r"^\$(?:MAIL|PLAIN)_MIN\s*= (\d+)", gate, re.M)]
+    latest_end = int(hour[0]) * 60 + sum(limits) + len(limits) * 20 / 60
+    wait_end = 24 * 60 + int(until[0][0]) * 60 + int(until[0][1])
+    with open(os.path.join(ROOT, "configs", "desktop_passes.json"), encoding="utf-8") as fh:
+        b = json.load(fh)["backup"]
+    minutes = {k: int(b[k][:2]) * 60 + int(b[k][3:]) for k in ("first_start", "last_start")}
+    assert int(hour[0]) * 60 <= minutes["first_start"] and latest_end <= wait_end
+    assert wait_end + 2 * 5 <= 24 * 60 + minutes["last_start"], "two ticks at least are left to make the backup"
+
+
+def test_each_script_writes_its_own_mark_before_it_looks_at_the_other():
+    gate, backup = _source("run_daily_gate.ps1"), _source("run_nightly_backup.ps1")
+    assert gate.index("Set-Content -LiteralPath $lock") < gate.index("if (Test-BackupRuns)") < gate.index("Write-Json $status $rec  ")
+    assert backup.index("WriteAllText($runFile") < backup.index("if (Test-MarkAlive $gateLock)") < backup.index("Start-Process -FilePath $cfg.python")
+    assert "'nightly_backup.run', 'nightly_backup.pid'" in gate and "Join-Path $logs 'daily_gate.lock'" in backup
+    assert "Join-Path $logs 'nightly_backup.run'" in backup and "Join-Path $logs 'nightly_backup.pid'" in backup
+
+
 @pytest.fixture
 def world(tmp_path):
     root = tmp_path / "root"
+    (tmp_path / "sets").mkdir()
     for d in ("tools/selfhost", "updater", "logs"):
         (root / d).mkdir(parents=True)
     shutil.copy(PS1, root / "tools" / "selfhost" / "run_daily_gate.ps1")
@@ -115,6 +144,7 @@ def world(tmp_path):
             cmd = [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                    str(root / "tools" / "selfhost" / "run_daily_gate.ps1"), "-Python", sys.executable,
                    "-FlagPath", str(root / "CUTOVER"), "-NowUtc", now, "-KillWaitS", "5",
+                   "-BackupFolder", str(tmp_path / "sets"),            # never the real one of this computer
                    *(["-IfDue"] if due else []), *args]
             rc = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
                                 env={**os.environ, **(env or {})}).returncode
@@ -265,6 +295,63 @@ def test_a_runner_killed_after_the_send_does_not_mail_twice(world):
         {"day": "2027-01-05", "utc": "2027-01-05T15:09:00Z", "path": "cloudflare", "sent": True}))
     _, st = world.run("2027-01-05T20:00:00Z")
     assert world.calls() == [] and st["last_sent_day"] == "2027-01-05"
+
+
+def _mark_of_this_process():
+    ticks = subprocess.run([POWERSHELL, "-NoProfile", "-Command", f"(Get-Process -Id {os.getpid()}).StartTime.ToUniversalTime().Ticks"],
+                           capture_output=True, text=True, timeout=60).stdout.strip()
+    assert ticks.isdigit()
+    return f"{os.getpid()},{ticks}"
+
+
+@windows
+@pytest.mark.parametrize("before,at", [("2027-01-06T04:59:00Z", "2027-01-06T05:00:00Z"), ("2027-07-06T03:59:00Z", "2027-07-06T04:00:00Z")])
+def test_no_start_from_23_chicago_on_in_both_seasons(world, before, at):
+    assert world.run(at) == (0, None) and world.run(at, due=False) == (3, None)
+    assert world.calls() == [] and not (world.dir / "logs" / "daily_gate.lock").exists()
+    world.run(before)
+    assert world.calls()[-1] == "mail"
+
+
+@windows
+@pytest.mark.parametrize("name", ["nightly_backup.run", "nightly_backup.pid"])
+def test_no_start_while_a_backup_runs_and_the_mark_of_a_dead_one_blocks_nothing(world, name):
+    logs, mark = world.dir / "logs", _mark_of_this_process()
+    (logs / name).write_text(mark)
+    assert world.run("2027-01-05T20:00:00Z") == (0, None) and world.run("2027-01-05T20:00:00Z", due=False) == (3, None)
+    assert world.calls() == [] and not (logs / "daily_gate.lock").exists(), "it leaves nothing that the backup would wait for"
+    (logs / name).write_text(f"{os.getpid()},123")                    # the id lives, the start time is of another process
+    assert world.run("2027-01-05T20:05:00Z")[1]["last_sent_day"] == "2027-01-05"
+
+
+@windows
+def test_a_mark_that_was_cut_blocks_one_minute_only(world):
+    mark = world.dir / "logs" / "nightly_backup.run"
+    mark.write_text("")
+    world.run("2027-01-05T20:00:00Z")
+    assert world.calls() == [], "somebody writes it now"
+    os.utime(mark, (mark.stat().st_mtime - 120,) * 2)
+    assert world.run("2027-01-05T20:05:00Z")[1]["last_sent_day"] == "2027-01-05"
+
+
+@windows
+def test_a_backup_that_a_person_started_holds_the_gate_until_it_ends(world):
+    import msvcrt
+    with open(world.dir.parent / "sets" / "backup.lock", "wb+") as fh:
+        fh.write(b"x")
+        fh.flush()
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)               # as swap.py swap_lock holds it
+        assert world.run("2027-01-05T20:00:00Z") == (0, None) and world.calls() == []
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    assert world.run("2027-01-05T20:05:00Z")[1]["last_sent_day"] == "2027-01-05", "the file stays, nobody holds it"
+
+
+@windows
+def test_a_backup_folder_that_is_not_there_does_not_cost_the_mail(world):
+    (world.dir.parent / "sets").rmdir()
+    assert world.run("2027-01-05T20:00:00Z")[1]["last_sent_day"] == "2027-01-05"
 
 
 @windows

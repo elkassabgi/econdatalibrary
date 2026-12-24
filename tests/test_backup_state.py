@@ -95,6 +95,13 @@ def test_each_alarm_of_the_tool_is_red_and_has_words(look, code, word):
     assert word in red(look(alarm(code, newest_utc=None if code in ("not_configured", "folder_unreadable", "no_set") else SET), record()))
 
 
+def test_a_backup_beside_the_gate_is_red_and_says_no_more_than_that(look):
+    text = red(look(status(), record(beside_gate=True)))
+    assert "ran beside it" in text and "do not agree" not in text and "1 night old" in text
+    for calm in (False, "true", 1, None):
+        assert look(status(), record(beside_gate=calm))[0] == []
+
+
 def test_every_code_of_the_tool_has_words():
     assert set(bs.CODES) == {"no_set", "too_old", "damaged", "future", "last_run_not_ok", "not_removed", "not_configured",
                              "folder_unreadable", "log_unreadable", "value_check_missing"}
@@ -106,7 +113,7 @@ def test_every_reason_of_the_runner_has_words(look, code):
 
 
 def test_the_reasons_are_the_list_of_the_runner():
-    assert set(bs.REASONS) == {"good", "by_hand", "busy", "tool_skipped", "tool_failed", "tool_crashed", "not_started",
+    assert set(bs.REASONS) == {"good", "by_hand", "busy", "gate_runs", "tool_skipped", "tool_failed", "tool_crashed", "not_started",
                                "old_sets_not_removed", "folder_not_set", "tool_refused", "time_limit", "cut"}
 
 
