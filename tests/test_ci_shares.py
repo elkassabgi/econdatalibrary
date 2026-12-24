@@ -53,8 +53,10 @@ GOOD = json.dumps({"collect": {"result": "success"}, "worker": {"result": "succe
 
 def test_the_proof_is_green_only_when_every_test_ran_once(tmp_path, capsys):
     whole = ["t.py::a", "t.py::b", "u.py::c"]
-    f = results(tmp_path / "r", [whole[:2], whole[2:]], whole)
-    assert c.check(f, 2, GOOD) == 0 and "GREEN: every test ran once" in capsys.readouterr().out
+    f = results(tmp_path / "r", [whole[:2], whole[2:]], whole, skipped=["t.py::b"])
+    assert c.check(f, 2, GOOD) == 0
+    out = capsys.readouterr().out
+    assert "GREEN: every test ran once" in out and "skipped 1" in out and "skipped t.py::b" in out, "a skipped test is named"
 
 
 @pytest.mark.parametrize("shares,whole,changes,why", [
@@ -125,6 +127,8 @@ def test_the_last_job_has_the_old_name_and_waits_for_every_other_job():
     assert last["if"] == "${{ always() }}", "without it the job is skipped when a share is red, and a skipped check reads as green"
     steps = json.dumps(last["steps"])
     assert "toJSON(needs)" in steps and "ci_shares.py check" in steps
+    said = [s for s in last["steps"] if s.get("if") == "${{ cancelled() }}"]
+    assert len(said) == 1 and "exit 1" in said[0]["run"] and "CANCELLED, not failed" in said[0]["run"]
     assert not re.search(r"continue-on-error", open(WF, encoding="utf-8").read().split("\njobs:", 1)[1])
 
 

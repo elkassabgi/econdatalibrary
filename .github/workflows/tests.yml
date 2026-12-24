@@ -273,13 +273,20 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      # Red, because this commit has no complete result; but it is not a failure of a test.
+      - name: CANCELLED, not failed
+        if: ${{ cancelled() }}
+        run: |
+          echo "::error title=CANCELLED, not failed::This run was cancelled, most often by a newer push to the same branch. No test failed because of that. Read the run of the newest commit."
+          exit 1
       # A failed download is no reason to stop: the check below names each result that is absent, and is red.
       - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           path: results
           merge-multiple: true
       - name: every test ran once, and every job is green
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: python3 tools/ci_shares.py check --dir results --of 6

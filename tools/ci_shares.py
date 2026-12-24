@@ -93,14 +93,14 @@ def check(folder: str, of: int, needs: "str | None") -> int:
     red = []
     if needs is not None:
         jobs = json.loads(needs)
-        red += [f"the job {k} is {v['result']}" for k, v in sorted(jobs.items()) if v["result"] != "success"]
+        red += [f"the job {k} is {v['result']}" + (" (a time limit, or somebody stopped it)" if v["result"] == "cancelled" else "") for k, v in sorted(jobs.items()) if v["result"] != "success"]
         if not jobs:
             red.append("the workflow names no job")
     whole = load(folder, "all.json")
     if whole is None or whole["exit"] != 0 or not whole["collected"]:
         red.append("there is no full collection to compare with")
         whole = {"collected": []}
-    ran, seen, failed, skipped = collections.Counter(), collections.Counter(), [], 0
+    ran, seen, failed, skipped = collections.Counter(), collections.Counter(), [], []
     for i in range(1, of + 1):
         s = load(folder, f"share_{i}.json")
         if s is None:
@@ -113,14 +113,16 @@ def check(folder: str, of: int, needs: "str | None") -> int:
         seen.update(s["collected"])
         ran.update(set(s["ran"]))
         failed += s["failed"]
-        skipped += len(s["skipped"])
+        skipped += s["skipped"]
     want = collections.Counter(whole["collected"])
     for text, tests in (("test(s) of the full collection were in no share", want - seen),
                         ("test(s) were collected by a share and not by the full collection, or twice", seen - want),
                         ("test(s) were collected and have no result", seen - ran)):
         if tests:
             red.append(f"{sum(tests.values())} {text}: " + ", ".join(sorted(tests)[:10]))
-    print(f"full collection {sum(want.values())}, in the shares {sum(seen.values())}, with a result {sum(ran.values())}, skipped {skipped}")
+    print(f"full collection {sum(want.values())}, in the shares {sum(seen.values())}, with a result {sum(ran.values())}, skipped {len(skipped)}")
+    for t in sorted(skipped):                                         # green, but it proved nothing: compare with an older run
+        print(f"skipped {t}")
     for t in failed:
         print(f"FAILED {t}")
     if failed:
