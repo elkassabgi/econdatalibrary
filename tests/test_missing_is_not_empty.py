@@ -254,15 +254,16 @@ def test_ssb(here, monkeypatch, ended):
     assert "Aa1: " in res.error and "Aa0" not in res.error, "a refused query is never an ended table"
 
 
-def test_ssb_a_403_stays_as_the_fetcher_decided(here, monkeypatch):
-    """SSB answers 403 when a query is too large. _post_data prints and counts it; it is no lost table."""
+@pytest.mark.parametrize("held", [True, False])
+def test_ssb_a_403_for_a_table_that_we_hold_is_named(here, monkeypatch, held):
+    """SSB answers 403 when a query is too large. The held table did not get its newer periods: it must not stand still in silence."""
     from updater.strategies.fetchers import ssb as m
     d = here(m)
-    _store(d / "grp_Aa.parquet", ["SSB:Aa1:x"])
+    _store(d / "grp_Aa.parquet", ["SSB:Aa1:x" if held else "SSB:Aa9:x"])
     monkeypatch.setattr(m, "_load_catalog", lambda out_dir: [{"id": "Aa1"}])
     monkeypatch.setattr(m, "_group_of", lambda tid: tid[:2])
     monkeypatch.setattr(m, "_get_meta", lambda sess, tid: {
-        "variables": [{"code": "Tid", "time": True, "values": ["2024", "2025"]}]})
+        "variables": [{"code": "Tid", "time": True, "values": ["2024", "2025"] if tid == "Aa1" else ["1990"]}]})
     posted = []
 
     def _post(sess, tid, body):
@@ -270,7 +271,8 @@ def test_ssb_a_403_stays_as_the_fetcher_decided(here, monkeypatch):
         sess.forbidden.append(tid)
     monkeypatch.setattr(m, "_post_data", _post)
     res = m.update(UNIT, None)
-    assert posted == ["Aa1"] and res.status == "no_change", res.error
+    assert posted == ["Aa1"] and res.status == ("partial" if held else "no_change"), res.error
+    assert ("Aa1: HTTP 403 (too many cells) for its newer periods, stored rows kept" in res.error) is held, res.error
 
 
 def test_ssb_asks_only_the_group_with_the_lost_table_again(here, monkeypatch):
@@ -319,10 +321,11 @@ def test_stat_estonia(here, monkeypatch, ended):
     paths = ["subj/GONE.PX", "subj/REFUSED.PX", "subj/NEW.PX"]
     (d / "_catalog.json").write_text(json.dumps([{"path": p} for p in [*paths, "subj/BUSY.PX"]]), encoding="utf-8")
     _store(d / "subj.parquet", [m._table_prefix(p) + ":C=x" for p in paths[:2]])
-    monkeypatch.setattr(m, "_ingester", lambda: types.SimpleNamespace(BASE="https://x", parse_jsonstat2=None))
+    monkeypatch.setattr(m, "_ingester", lambda: types.SimpleNamespace(
+        BASE="https://x", parse_jsonstat2=None, parse_date=lambda c: dt.date(int(c), 12, 31), MAX_CELLS=1000))
     monkeypatch.setattr(m, "_get_meta", _meta_of(m, "REFUSED"))
     monkeypatch.setattr(m, "_plan_table", lambda ing, variables, stored_max, **kw: {
-        "tcode": "Tid", "queries": [[{"q": 1}]], "dates": None, "n_new": 1, "n_boundary": 0, "n_rev": 0,
+        "tcode": "Tid", "queries": [[{"code": "Tid", "selection": {"filter": "item", "values": ["2001"]}}]], "dates": None, "n_new": 1, "n_boundary": 0, "n_rev": 0,
         "grain": "full", "per_period": 1, "d1": False, "tail_grain_changed": False})
     monkeypatch.setattr(m, "_post_data", lambda sess, url, body: None)
     _names(m, ended, d, *paths)

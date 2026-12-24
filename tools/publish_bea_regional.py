@@ -376,6 +376,10 @@ def csvs(a, plan: dict, to: Target) -> int:
     from updater.derive import _put_with_retry                                       # noqa: PLC0415
     tables, wrote = chosen(a, plan), 0
     need(a.plan, "store", tables)
+    if to.live:                                              # as every tool that writes CSVs: a store file on R2 and not here ends the run
+        from core import csv_proof                                                   # noqa: PLC0415
+        from updater import blob                                                     # noqa: PLC0415
+        csv_proof.refuse_missing(["bea"], blob.R2_BUCKET, to.data_root)
 
     def one(item) -> bool:
         k, rows = item
@@ -672,7 +676,7 @@ def main(argv=None) -> int:
     where = os.path.join(a.plan, "target.txt")
     name = "live" if a.live else os.path.realpath(a.copy)
     if not os.path.exists(where):
-        with open(where, "w", encoding="utf-8") as f:
+        with open(where, "w", encoding="utf-8", newline="\n") as f:
             f.write(name)
     with open(where, encoding="utf-8") as f:
         if f.read() != name:

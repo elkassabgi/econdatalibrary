@@ -790,7 +790,7 @@ def test_two_losses_of_zeros_only_are_two_losses(store, monkeypatch, second, ref
 
 
 @pytest.mark.parametrize("bad", [
-    {"group": "NIPA/*.parquet"}, {"group": "Regional/CAINC5S.parquet"}, {"cells": 0}, {"cells": True},
+    {"group": "NIPA/*.parquet"}, {"group": "NoDataset/T1.parquet"}, {"cells": 0}, {"cells": True},
     {"cells": "300"}, {"cells_sha256": None}, {"cells_sha256": "abc"}, {"reason_quote": "short"}, {"reason_quote": "<the verbatim text goes here>"},
     {"reason_url": "a mail"}, {"by": ""}, {"by": None}, {"acked_utc": "2999-01-01", "expires_utc": "2999-01-02"},
     {"expires_utc": (dt.date.today() + dt.timedelta(days=8)).isoformat()}, {"expires_utc": "soon"}, {"extra": 1}])

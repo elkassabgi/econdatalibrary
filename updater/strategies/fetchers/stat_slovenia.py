@@ -648,6 +648,7 @@ def update(unit, since) -> Result:
     # finalize: real status, real cursors, and the same offset write that already happens.
     budget_min = float(os.environ.get("STAT_SLOVENIA_BUDGET_MIN", "40"))
     _dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = _dl
     # `ok` = EVERY group worked since the last ok (RotationCycle, 2026-09-23). The budget stop
     # booked nothing, so a pass that stopped part-way (CI 09-12: "stopping cleanly after 75 of 146
     # group(s)", 71 left; 09-19: after 102, 44 left) would read ok and wait its cadence - hidden
@@ -827,7 +828,7 @@ def update(unit, since) -> Result:
                 resp = _post_query(sess, tid, {"query": query_vars, "response": {"format": "json-stat2"}})
                 part_rows = _WIDTH.more(tid_clean, parts, _part) if resp is not None else []
             except Narrow as e:
-                tally.transient_unit(str(e))
+                e.book(tally)
                 continue
             except TransientError as e:
                 tally.transient_unit(f"{tid}: data POST failed — {str(e)[:150]}")
@@ -836,6 +837,9 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if resp is None:
+                if no := _WIDTH.refused(tid_clean):
+                    no.book(tally)
+                    continue
                 # 400/403 for periods that the table's own metadata lists. For a table that we
                 # hold these are new periods that we did not get, so it is not "current".
                 if _stem(tid) in held:
@@ -883,6 +887,12 @@ def update(unit, since) -> Result:
                     tally.structural_unit(f"{tid_clean}: non-empty body parsed 0 rows")
                 else:
                     current += 1
+                continue
+
+            try:
+                rows += _WIDTH.older(tid_clean, rows, _part)
+            except Narrow as e:
+                e.book(tally)
                 continue
 
             n_added = 0

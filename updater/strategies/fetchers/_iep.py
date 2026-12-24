@@ -179,6 +179,6 @@ def run_update(source: str, urls, parse_fn, refuse_older: bool = False) -> Resul
     tbl = pa.table({"series_key": pa.array(keys, pa.string()),
                     "obs_date": pa.array(dates, pa.date32()),
                     "value": pa.array(vals, pa.float64())})
-    n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+    n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
     tally.added_unit(max(0, n - before))
     return finalize(tally, n, md, source=source, series_cursors=_series_maxes(tbl))

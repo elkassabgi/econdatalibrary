@@ -205,7 +205,8 @@ def update(unit, since) -> Result:
         "value":      pa.array(all_vals, pa.float64()),
     })
 
-    n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+    came = not (tally.transient or tally.structural or tally.missing)          # every file, so the rows are the whole
+    n, md = merge.merge_and_write(path, tbl, mode="merge", whole=came, dedup_keys=DEDUP)
 
     # Attribute net-new rows across the parse-successful CSVs: the merge is one
     # combined publish, so the added rows land on the first ok sub-unit and the

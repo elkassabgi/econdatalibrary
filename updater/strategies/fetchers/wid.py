@@ -586,9 +586,22 @@ def update(unit, since) -> Result:
                 tally.transient_unit(f"{country}: pre-merge mark not saved")
                 outcome = "transient (pre-merge mark not saved; not merged)"
                 continue
-            n, md, ch = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP,
-                                              report_changed_keys=True,
-                                              changed_keys_cap=max(tbl.num_rows, 1))
+            try:
+                n, md, ch = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP,
+                                                  report_changed_keys=True,
+                                                  changed_keys_cap=max(tbl.num_rows, 1))
+            except DefinitiveError as e:
+                # Nothing was written for this country (a guard of the merge, or a name that the disk has in other
+                # capitals). Its mark is the old one again, it is named and asked again, and the other countries go on.
+                if _stamp is None:
+                    done.pop(country, None)
+                else:
+                    done[country] = _stamp
+                _save_done(out_dir, done)
+                tally.transient_unit(f"{country}: {str(e)[:200]}")
+                total_rows += before
+                outcome = "refused by the merge, nothing written, old mark kept"
+                continue
             if owes_all:
                 # The stored file holds values no Result has handed over: an earlier pass died
                 # inside this country's merge ("merging|"), or merged it and never settled its owed

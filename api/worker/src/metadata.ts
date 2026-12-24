@@ -20,6 +20,7 @@ import { seriesNote, seriesWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } from "./sql.ts";
 import { notFoundOrTable } from "./blsTables.ts";
 import { noValuesDetail } from "./noValues.ts";
+import { YEAR_MARK, hasYearFiles, yearMetadata } from "./yearFiles.ts";
 import { json, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
 import { datesNote } from "./datesNote.ts";
 import { sourceCitation } from "./citation.ts";
@@ -141,5 +142,10 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en",
   const noValues = noValuesDetail(series);
   if (noValues !== null) Object.assign(out, { start_date: null, end_date: null, csv_url: null, no_published_values: noValues });
 
-  return json(out);
+  else if (hasYearFiles(series)) {
+    Object.assign(out, await yearMetadata(seriesId, env));
+    out.data_mark = out.data_mark ? `${out.data_mark}; ${YEAR_MARK}` : YEAR_MARK;
+  }
+
+  return out.error ? json(out, 502, { "cache-control": "no-store" }) : json(out);
 }
