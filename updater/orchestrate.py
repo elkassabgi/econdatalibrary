@@ -1248,11 +1248,12 @@ def _note_question(unit, store, now, problem, dry) -> None:
         print(f"[orchestrator] RELEASE CHECK {unit.key} - its note was not kept ({type(e).__name__})", flush=True)
 
 
-def _ask_again_plan(units, store, reg_by_id, costs, now, force, dry, current=None) -> dict:
+def _ask_again_plan(units, store, reg_by_id, costs, now, force, dry, current=None, before=()) -> dict:
     """{unit key: why it is quiet} of the NOT DUE units that this pass asks again (updater/ask_again.py).
 
     Computed ONCE, before the loop: the choice needs all candidates, to take the longest wait first. `units`: the units
-    this pass may run; `current`: every unit that is not paused, also those of another pass (default: `units`). A unit that
+    this pass may run; `current`: every unit that is not paused, also those of another pass (default: `units`); `before`: the
+    sources that an earlier process of the same pass asked, which count in the limits. A unit that
     _unit_due calls due is none of ours. It never ends the run and never holds a unit:
     on an error the plan is empty, the log says so, and the regular schedule decides."""
     if force:
@@ -1281,7 +1282,8 @@ def _ask_again_plan(units, store, reg_by_id, costs, now, force, dry, current=Non
                 continue
             if a is not None:
                 looks.append((unit, us.get("last_attempt_utc") or us["last_success_utc"], cost or 0.0, a))
-        chosen = ask_again.choose([(u.key, last, cost, a) for u, last, cost, a in looks])
+        chosen = ask_again.choose([(u.key, last, cost, a) for u, last, cost, a in looks],
+                                  [costs.get(s) or 0.0 for s in before])
         if not dry:
             ask_again.keep(store.db, seen, [((u.source_id, u.unit_id), a) for u, _l, _c, a in looks], now,
                            {(u.source_id, u.unit_id) for u in (units if current is None else current)}, asked)
@@ -5029,7 +5031,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
 
             def _regular():
                 _reg_due.append(_unit_due(get_strategy(unit.strategy), unit, _us, store, entry=_reg_by_id.get(unit.source_id),
-                                          costs=_costs, now=_parse_now(now_utc()), announce=announce))
+                                          costs=_costs, now=_parse_now(now_utc()), announce=announce, dry=dry))
                 return _reg_due[0]
             due = pass_plan.due_by_day(unit.source_id, str(unit.cadence or "").strip().lower() == "daily", _us, desktop_pass,
                                        _pday, _pset, _regular)
@@ -5098,21 +5100,21 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
 
     # QUIET UNITS: which NOT DUE units this pass asks again. The filters are the loop's own; none of them prints or keeps.
     # After T0 only the big pass asks them (it also asks for the sources of the small pass): the small pass has an end at 14:00.
+    # Its limits are those of the pass, also when it goes on in a second process after turn 2: the book has what the first one asked.
+    _ago = dict(_book.rec.get("extra", {})) if _book else {}
     _ask_again = {} if desktop_pass in ("small", "second") else _ask_again_plan(
         [u for u in units if (not sources or u.source_id in sources) and (not strategies or u.strategy in strategies)
          and (not cadences or u.cadence in cadences) and (sources or not live_only or _is_live(u))
          and (sources or not _wrong_location(u)) and not _protected(u) and not _giant_lane_skip(u, sources, scheduled)],
         store, _reg_by_id, _costs, _parse_now(now_utc()), force, dry,
-        current=[u for u in units if not _paused(_reg_by_id.get(u.source_id))])
+        current=[u for u in units if not _paused(_reg_by_id.get(u.source_id))],
+        before=[s for s, why in _ago.items() if why == "asked again"])
     _may_ask = None                          # the units that a pass after T0 may open without being due; None: no such pass
     if desktop_pass:
         _may_ask = set() if desktop_pass != "big" or force else {
             u.key for u in units if u.source_id in sources and _quiet_today(
                 u, store, _ask_again, _book, _pday, _pset, _reg_by_id, _costs, _parse_now(now_utc()))} if sources else set()
-        _ago = list(_book.rec.get("extra", {}).values())         # a second process of the same pass has the same limits
-        _release_started = _ago.count("release")
-        if _ago.count("asked again") >= ask_again.ASKS_PER_PASS:
-            _ask_again = {}
+        _release_started = list(_ago.values()).count("release")
 
     _held = False
     for unit in pass_plan.in_turn(units, _waits, lambda: _parse_now(now_utc())):

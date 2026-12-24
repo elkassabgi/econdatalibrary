@@ -105,6 +105,12 @@ def test_the_sum_of_the_costs_has_a_limit_and_a_cheap_unit_still_passes():
     assert ask_again.choose(row) == {"a", "b", "d"}
 
 
+def test_what_an_earlier_process_of_the_pass_asked_counts_in_both_limits():
+    row = [_c("a", 90, 500.0), _c("b", 80, 100.0), _c("c", 70, 1.0)]
+    assert ask_again.choose(row, [1.0]) == {"a", "b"} and ask_again.choose(row, [1.0, 1.0, 1.0]) == set()
+    assert ask_again.choose(row, [500.0, 300.0]) == {"b"}, "a does not fit in the sum"
+
+
 # ---- a whole pass of the updater, with a clock
 class Fake:
     def __init__(self):
@@ -237,7 +243,7 @@ def test_an_error_in_the_rule_leaves_the_regular_schedule(rig, monkeypatch, caps
     a, b = rig.src[:2]
     rig.seed(a, 400)
     rig.seed(b, 100)
-    monkeypatch.setattr(ask_again, "choose", lambda looks: 1 / 0)
+    monkeypatch.setattr(ask_again, "choose", lambda *a: 1 / 0)
     assert rig.tick() == [a]
     assert "QUIET UNITS: error ZeroDivisionError; the regular schedule decides" in capsys.readouterr().out
 
@@ -290,10 +296,10 @@ def after_t0(rig, tmp_path, monkeypatch):
             rig.store.log_run(sid, "_all", "no_change", obs=0, dur_s=10.0)
 
         @staticmethod
-        def go(name, hhmm, day=DAY, **kw):
+        def go(name, hhmm, day=DAY, dry=False, **kw):
             now[0] = P.clock(day, hhmm, settings)
             rig.f.fetched.clear()
-            orchestrate.run_once(sources=P.ids_of(reg["sources"], name), store=rig.store, blob=None, dry=False, scheduled=True,
+            orchestrate.run_once(sources=P.ids_of(reg["sources"], name), store=rig.store, blob=None, dry=dry, scheduled=True,
                                  desktop_pass=name, pass_day=day, **kw)
             return list(rig.f.fetched)
 
@@ -347,6 +353,32 @@ def test_one_unit_is_not_opened_by_two_passes_on_one_day(after_t0, monkeypatch, 
     assert a.go("big", "14:00") == [free] and a.book()["extra"] == {free: how}
     assert a.go("big", "19:00") == [], "a second process of the same pass does not open it again"
     assert set(a.asked) <= {free}
+
+
+@pytest.mark.parametrize("cost, first, both", [(10.0, 2, 3), (500.0, 1, 2)])
+def test_the_limits_of_the_pass_hold_when_it_runs_in_two_processes(after_t0, monkeypatch, capsys, cost, first, both):
+    """Turn 2 cuts the big pass after one or two asks. The process after it has only what is left: three asks, 1,200 s."""
+    a = after_t0
+    monkeypatch.setattr(a.store, "run_cost_estimate", lambda *x, **k: dict.fromkeys([*a.s, a.b], cost))
+    for i, s in enumerate([*a.s, a.b]):
+        a.seed(s, 90 - i)
+        a.minutes[s] = 40 // first
+    one = a.go("big", "17:25")
+    assert len(one) == first and "HELD FOR TURN 2" in capsys.readouterr().out
+    two = a.go("big", "19:00")
+    assert len(one + two) == len({*one, *two}) == both and list(a.book()["extra"].values()) == ["asked again"] * both
+
+
+def test_a_dry_run_of_a_pass_keeps_no_release_note(after_t0, monkeypatch):
+    a, kept = after_t0, []
+    entry = next(e for e in registry.load()["sources"] if e["source_id"] == a.b)
+    entry["release_calendar"] = {"publisher": "planted"}
+    monkeypatch.setattr(orchestrate.release_calendar, "verdict",
+                        lambda *x: {"due": True, "problem": None, "release": "R", "released": T0})
+    monkeypatch.setattr(orchestrate, "_keep_release_note", lambda *x: kept.append(1))
+    a.seed(a.b, 5)
+    assert a.go("big", "14:00", dry=True) == [] and kept == []
+    assert a.go("big", "15:00") == [a.b] and kept, "control: the real pass keeps it"
 
 
 def test_a_try_of_today_holds_one_unit_and_not_the_others_of_its_source(after_t0, monkeypatch):
