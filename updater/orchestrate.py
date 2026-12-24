@@ -4524,7 +4524,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             print(f"[orchestrator] WINDOW STOP {unit.key}: {_ws_bad} - keeping the standard reserve",
                   flush=True)
         _now = time.time()
-        if start_gate_refuses(_now, _need_min, run_deadline, bool(sources and len(sources) == 1)):
+        # (a desktop pass with one source left is no manual proof: it has an end like every pass)
+        if start_gate_refuses(_now, _need_min, run_deadline, bool(sources and len(sources) == 1 and not desktop_pass)):
             # WORST-CASE LOOKAHEAD, not a point check: a unit owns up to TWO
             # per-unit SIGALRM windows (detect_change probe + update), so the
             # question is "could this unit still be running past the ceiling?",
@@ -5099,11 +5100,11 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                        f" (worst {worst[1]} e.g. {str(worst[0])[:60]})")
             print(f"[orchestrator] <<< {unit.key} took "
                   f"{time.time() - t_unit:,.0f}s{mem}{bad}", flush=True)
-    if _book:
-        _closed(results)
-    if not dry and not _held:                                # held: turn 2 waits for the lock
+    if not dry:
+        if _book:
+            _closed(results)                                 # before the drain: the watchdog must see no open unit
         # AFTER the loop, in leftover time only (D1, review AR-413): see _drain_leftover_retries.
-        for _u in _skipped_for_drain:
+        for _u in [] if _held else _skipped_for_drain:       # held: turn 2 waits for the lock, so no drain
             if _u.source_id in {s for s, _k in _drain_block}:
                 continue
             try:
@@ -5115,13 +5116,15 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 print(f"[orchestrator] csv retry drain: {_u.key} was BUDGET SKIPPED and has no working adapter "
                       f"(PENDING or BROKEN) - {_u.source_id} is not drained this pass", flush=True)
         try:
-            _drain_leftover_retries(drain_candidates(_drain_ok, _drain_block), blob, store, route=_drain_route)
+            if not _held:
+                _drain_leftover_retries(drain_candidates(_drain_ok, _drain_block), blob, store, route=_drain_route)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as e:                       # noqa: BLE001 - the drain never ends a pass that ran
             print(f"[orchestrator] csv retry drain after the unit loop FAILED - {ascii(e)[:300]}; nothing it did "
                   f"is recorded on any unit, the queued ids stay queued", flush=True)
     if _book:
+        _closed(results)
         _book.close(held=_held)
         _left = sorted(set(_book.rec["due"]) - set(_book.rec["attempted"]))
         print(f"[orchestrator] desktop pass {desktop_pass} of {_pday}: {len(_book.rec['due'])} due, "

@@ -857,29 +857,31 @@ def test_every_source_needs_one_scheduler_after_t0(tmp_path, monkeypatch):
     exception covers would stop without a word - and so would the daily mail and the health gate."""
     reg = [{"source_id": "a", "live": True}, {"source_id": "b", "live": True, "served_by": "lane",
                                               "lane_post_t0": "jobs/lane_b.py"},
-           {"source_id": "c", "live": True, "desktop_lane": "last"}, {"source_id": "d"}, {"source_id": "h"}]
+           {"source_id": "c", "live": True, "desktop_lane": "last"}, {"source_id": "d"}, {"source_id": "h"},
+           {"source_id": "l", "live": False, "run_location": "local"}]
     kw = _schedule_tree(tmp_path)
 
     def verdict(passes, heavy=("h",), sources=reg, **over):
         return T.post_t0_schedule(sources, passes=passes, heavy=list(heavy), **{**kw, **over})
-    ok, why = verdict([["a", "h"], ["c"]])
+    ok, why = verdict([["a", "h", "l"], ["c"]])
     assert ok, why
-    ok, why = verdict([["a", "h", "b"], ["c"]])                 # the pass leaves a lane source to its lane
+    ok, why = verdict([["a", "h", "l", "b"], ["c"]])                 # the pass leaves a lane source to its lane
     assert ok, why
-    for passes, name in (([["a", "h"]], "c"), ([["a"], ["c"]], "h"), ([["c", "h"]], "a")):
+    # l: not live, and this computer updates it today (CI of a8f3cf01f: the check did not see such a source)
+    for passes, name in (([["a", "h", "l"]], "c"), ([["a", "l"], ["c"]], "h"), ([["c", "h", "l"]], "a"), ([["a", "h"], ["c"]], "l")):
         ok, why = verdict(passes)
         assert not ok and f"have no scheduler after T0: {name}" in why, why
-    ok, why = verdict([["a", "h", "c"], ["c"]])
+    ok, why = verdict([["a", "h", "l", "c"], ["c"]])
     assert not ok and "more than one scheduler after T0: c" in why, why
     skip = [{**e, "desktop_lane": "skip"} if e["source_id"] == "c" else e for e in reg]
-    ok, why = verdict([["a", "h", "c"]], sources=skip)          # a scheduled pass prints GIANT SKIP for it
+    ok, why = verdict([["a", "h", "l", "c"]], sources=skip)     # a scheduled pass prints GIANT SKIP for it
     assert not ok and "no scheduler after T0: c" in why, why
     monkeypatch.setattr(T, "POST_T0_NO_SCHEDULE", {"c": "a frozen release (owner, 2026-12-24)"})
-    ok, why = verdict([["a", "h", "c"]], sources=skip)
+    ok, why = verdict([["a", "h", "l", "c"]], sources=skip)
     assert ok, why
     for false in ({"c": " "}, {"a": "it has one", "c": "x"}, {"nowhere": "x", "c": "x"}):
         monkeypatch.setattr(T, "POST_T0_NO_SCHEDULE", false)
-        ok, why = verdict([["a", "h", "c"]], sources=skip)
+        ok, why = verdict([["a", "h", "l", "c"]], sources=skip)
         assert not ok and "exceptions that are not true" in why, why
 
 

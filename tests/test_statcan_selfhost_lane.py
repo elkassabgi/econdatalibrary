@@ -1861,6 +1861,9 @@ STATCAN_REGION_WRITERS = {
     "updater/blob.py": ("elsewhere", "the chokepoint itself"),
     "updater/merge.py": ("elsewhere", "the chokepoint itself"),
     "updater/writer_lock.py": ("elsewhere", "writes lock files only"),
+    "core/catalog_path.py": ("elsewhere", "names the lane in a comment; removes only its own waiting marker (<lock>.want)"),
+    "updater/run.py": ("elsewhere", "names the lane in a comment; its own writes are state.db, that file's backup and "
+                                    "logs/catalogue_count.last.json; the store is written by orchestrate only (above)"),
     "updater/strategies/fetchers/statcan.py": ("elsewhere", "the reporter writes nothing to the store"),
     "updater/strategies/fetchers/_giant.py": ("elsewhere", "giant flows of their own sources"),
     "updater/strategies/fetchers/abs.py": ("elsewhere", "abs's store"),

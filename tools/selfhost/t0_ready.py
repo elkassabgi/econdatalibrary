@@ -52,7 +52,7 @@ Each check is mechanical and names what fails:
                     by heartbeat-reader, which requires the route's statcan_lane_ok
   sec-edgar-runner  the live guard (RELAUNCH_GUARD.ps1) starts tools/selfhost/run_sec_edgar_local.ps1 -IfDue in
                     its code, and the runner exists: after T0 that is sec_edgar's only refresh (AR-210)
-  post-t0-schedule  every live source, and every source that updater-heavy updates today, has exactly one scheduler
+  post-t0-schedule  every live source, and every source that updater-heavy or this computer updates today, has exactly one scheduler
                     after T0 (the launcher's pass, or its registry lane) or a written exception, and the daily mail and
                     the health gate have one (T0 item B39). T0 disables the cloud jobs that update most sources
   post-t0-keys      the publisher keys and the mail settings those runs need are present on this machine, by name
@@ -885,7 +885,8 @@ def post_t0_schedule(registry_sources=None, root: str = ROOT, passes=None, heavy
     for s, e in entries.items():
         if e.get("served_by") == "lane" and e.get("lane_post_t0") and _guard_launches(code, e["lane_post_t0"]):
             ways.setdefault(s, []).append(e["lane_post_t0"])
-    need = {s for s, e in entries.items() if e.get("live") is True} | set(heavy)
+    # run_location: local = the launcher updates it today, also when it is not live (a large source is not live for the cloud)
+    need = {s for s, e in entries.items() if e.get("live") is True or e.get("run_location") == "local"} | set(heavy)
     problems = []
     lost = need - set(ways) - set(none)
     if lost:

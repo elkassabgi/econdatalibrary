@@ -578,11 +578,10 @@ def _count_catalogue(pass_id: str) -> None:
     itself never counts it). Called at the end of a desktop pass, inside its writer lock. A failure is said, never fatal."""
     import datetime as dt                                                   # noqa: PLC0415
     import json                                                             # noqa: PLC0415
-    import sqlite3                                                          # noqa: PLC0415
-    from core.catalog_path import catalog_path                              # noqa: PLC0415
+    from core import catalog_path                                           # noqa: PLC0415
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", "catalogue_count.last.json")
     try:
-        con = sqlite3.connect(f"file:{catalog_path()}?mode=ro", uri=True)   # plain-open: read-only, under the writer lock
+        con = catalog_path.connect()                                        # read-only
         try:
             n = con.execute("SELECT COUNT(*) FROM series").fetchone()[0]
         finally:
