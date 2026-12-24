@@ -101,6 +101,11 @@ CREATE TABLE IF NOT EXISTS csv_no_numbers(
 CREATE TABLE IF NOT EXISTS values_withdrawn(
   source_id TEXT, unit_id TEXT, noted_utc TEXT, cells INTEGER, zeros INTEGER, covered INTEGER, allowed_by TEXT, sample TEXT,
   PRIMARY KEY(source_id, unit_id, noted_utc));
+-- How many stored values the merges of one unit's run changed (updater/revisions.py): stored = in the files written,
+-- compared = given again by the publisher, not_counted > 0 = a write of the run was not compared. detail: JSON.
+CREATE TABLE IF NOT EXISTS value_changes(
+  source_id TEXT, unit_id TEXT, noted_utc TEXT, stored INTEGER, compared INTEGER, changed INTEGER, not_counted INTEGER,
+  detail TEXT, PRIMARY KEY(source_id, unit_id, noted_utc));
 -- A fetcher's record that a pass's CSV outcome is in THIS state (Result.build_receipt; review AR-477
 -- F3/F4). run_once writes it after every booking of an ok or partial pass, so it reaches a later run
 -- only together with those bookings: a state that is thrown away loses it too. fhfa compares it with
@@ -626,6 +631,16 @@ class StateStore:
             "VALUES(?,?,?,?,?,?,?,?)",
             [(source_id, x["group"], x["noted_utc"], int(x["cells"]), int(x["zeros"]), int(x["covered"]), x["allowed_by"],
               ", ".join(x.get("sample") or [])[:300]) for x in items])
+        self.db.commit()
+
+    def note_value_changes(self, source_id, unit_id, count, kept_days):
+        """count: revisions.Count of one run. Rows older than kept_days go."""
+        self.db.execute(
+            "INSERT OR REPLACE INTO value_changes(source_id,unit_id,noted_utc,stored,compared,changed,not_counted,detail) "
+            "VALUES(?,?,?,?,?,?,?,?)", (source_id, unit_id, now_utc(), count.stored, count.compared, count.changed,
+                                        count.not_counted, count.to_json()))
+        self.db.execute("DELETE FROM value_changes WHERE noted_utc < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
+                        (f"-{int(kept_days)} days",))
         self.db.commit()
 
     def partial_runs(self, source_id, unit_id, limit=200):

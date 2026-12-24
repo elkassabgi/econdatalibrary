@@ -33,6 +33,7 @@ from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
 from .strategies.fetchers import implemented as fetcher_implemented
 from .strategies.fetchers._common import CURSOR_CAP, begin_cursor_report, cursors_dropped, sane_since
 from .error_text import no_request_query
+from . import revisions
 from .merge import begin_change_report, change_report
 from .errors import TransientError, DefinitiveError
 from core import coverage_dates
@@ -5370,6 +5371,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         finally:
             _end_unit_turn_end()                 # the unit's own turn end ends with its turn, however it ended
             store.release_lease(unit.key, owner=OWNER)
+            if not dry:
+                revisions.record(store, unit, results)   # how many old values changed; for the mail, never raises
             # Per-unit cost, printed even on failure. Peak RSS is what turns "the
             # runner OOMed" into "THIS source needs 15 GB" — the fact that decides
             # whether a source belongs in the shared nightly job or on its own
