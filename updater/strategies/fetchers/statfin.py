@@ -69,6 +69,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
+from ._table_width import Narrow, Width
 from ._common import (SWEEP_DAYS, YOUNG_REST_DAYS, Deadline, Tally, finalize, load_rotation, owed_by_list, publisher_list,
                       rest_left, rest_text, retry_after_seconds, rotate_after, sane_since, save_rotation)
 from ._statfin_archive import ACCEPTED, MOVED
@@ -429,6 +430,9 @@ def _crawl_catalog(sess) -> list[dict]:
     return tables
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
 def _table_frontier(out_dir: str, subject: str) -> dict[str, dt.date]:
     """Per-table max(obs_date) for one subject parquet, keyed by table prefix
     '<subject>:<table_id>'. Parsed from the existing series_key, which the ingester
@@ -442,6 +446,7 @@ def _table_frontier(out_dir: str, subject: str) -> dict[str, dt.date]:
         return out
     keys = t.column("series_key").to_pylist()
     dates = t.column("obs_date").to_pylist()
+    last: dict[str, dt.date] = {}
     for k, d in zip(keys, dates):
         if d is None or not k:
             continue
@@ -454,6 +459,9 @@ def _table_frontier(out_dir: str, subject: str) -> dict[str, dt.date]:
         cur = out.get(pref)
         if cur is None or d > cur:
             out[pref] = d
+        if (k not in last or d > last[k]) and _sane(d):
+            last[k] = d
+    _WIDTH.read(last, lambda k: ":".join(k.split(":")[:2]), out)
     return out
 
 
@@ -555,13 +563,24 @@ def _query_table(sess, path, since_date):
     if body is None:
         return [], "empty"
 
+    meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
+    t_idx = _pxweb.resolve_time_dim([v.get("code", "") for v in variables],
+                                    [[str(c) for c in (v.get("values") or [])] for v in variables],
+                                    meta_time_code=meta_time_code, parse_fn=parse_date)
+    table = path.replace("/", ":")
+    body["query"], *parts = _WIDTH.plan(table, body["query"], variables, variables[t_idx].get("code"), parse_date,
+                                        MAX_CELLS)
     resp = _post_data(sess, path, body)
     time.sleep(RATE)
     if resp is None or resp is _NO_DATA:
         return [], "refused"
 
-    meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
-    rows = parse_jsonstat2(resp, path, meta_time_code)
+    def _part(q):
+        got = _post_data(sess, path, {"query": q, "response": {"format": "json-stat2"}})
+        time.sleep(RATE)
+        return None if got is None or got is _NO_DATA else parse_jsonstat2(got, path, meta_time_code)
+
+    rows = parse_jsonstat2(resp, path, meta_time_code) + _WIDTH.more(table, parts, _part)
     if rows:
         return rows, "data"
 
@@ -851,6 +870,10 @@ def update(unit, since) -> Result:
             since_date = sane_since(frontier.get(pref))
             try:
                 rows, outcome = _query_table(sess, tpath, since_date)
+                _WIDTH.book(tally, pref)
+            except Narrow as e:
+                tally.transient_unit(str(e))
+                continue
             except TransientError:
                 # One flaky table can't strand the subject; record & keep going -> partial.
                 tally.transient_unit(tpath)          # named: an unnamed failure cannot be acted on

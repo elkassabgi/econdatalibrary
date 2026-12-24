@@ -69,6 +69,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
+from ._table_width import Narrow, Width
 from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, _max_by_key, finalize, load_rotation,
                       rotate_after, save_rotation)
 
@@ -420,6 +421,9 @@ def _frontier_ceiling() -> dt.date:
     return dt.date(dt.date.today().year + 2, 12, 31)
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
 def _table_frontiers(path: str) -> dict[str, dt.date]:
     """Per-table max(PLAUSIBLE obs_date) on disk for one subject parquet, keyed by
     table path. Implausible far-future dates (ingester time-dim mis-classification)
@@ -449,6 +453,7 @@ def _table_frontiers(path: str) -> dict[str, dt.date]:
     grouped_map = _max_by_key(t)
     g_keys = list(grouped_map.keys())
     g_max = list(grouped_map.values())
+    last: dict[str, dt.date] = {}
     for k, d in zip(g_keys, g_max):
         if d is None:
             continue
@@ -473,10 +478,12 @@ def _table_frontiers(path: str) -> dict[str, dt.date]:
                 d = dt.date.fromisoformat(d[:10])
             except ValueError:
                 continue
+        last[k] = d
         tp = _table_path_of(k)
         prev = out.get(tp)
         if prev is None or d > prev:
             out[tp] = d
+    _WIDTH.read(last, _table_path_of, out)
     return out
 
 
@@ -734,8 +741,12 @@ def update(unit, since) -> Result:
                 continue
 
             try:
+                query_vars, *parts = _WIDTH.plan(tpath, query_vars, variables, time_code, _parse_date, MAX_CELLS)
                 resp, http400 = _post_data(sess, url, {
                     "query": query_vars, "response": {"format": "json-stat2"}})
+            except Narrow as e:
+                tally.transient_unit(str(e))
+                continue
             except TransientError as e:
                 tally.transient_unit(f"{tpath}: data POST failed — {str(e)[:130]}")
                 time.sleep(RATE)
@@ -751,6 +762,13 @@ def update(unit, since) -> Result:
 
             meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
             rows = _parse_jsonstat2(resp, tpath, meta_time_code)
+            if parts:
+                def _part(q):
+                    got, bad = _post_data(sess, url, {"query": q, "response": {"format": "json-stat2"}})
+                    time.sleep(RATE)
+                    return None if bad or not got else _parse_jsonstat2(got, tpath, meta_time_code)
+                rows += _WIDTH.more(tpath, parts, _part)
+            _WIDTH.book(tally, tpath)
             # keep only rows strictly newer than the stored frontier (guard against an
             # echoed boundary period or a parser that returned the whole slice), and
             # never accept an implausible far-future date (the same ingester time-dim

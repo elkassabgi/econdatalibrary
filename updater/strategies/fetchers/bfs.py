@@ -62,6 +62,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
+from ._table_width import Narrow, Width
 from ._common import (Deadline, Tally, finalize, load_rotation, parse_retry_after_s,
                       rotate_after, sane_since, save_rotation,
                       structural_on_zero_rows)
@@ -415,6 +416,15 @@ def _build_query(variables, since_max: dt.date | None):
     return query_vars, n_time
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
+def _code_date(var):
+    """time code -> date: from the code, else from the label at the same place (as _build_query reads it)."""
+    text = dict(zip(var.get("values") or [], var.get("valueTexts") or []))
+    return lambda c: parse_date(str(c)) or parse_date(str(text.get(c, "")))
+
+
 def _dbid_max(path: str) -> dict[str, dt.date]:
     """Per-dbid max obs_date, parsed from series_key prefix 'BFS:{dbid}:...'."""
     out: dict[str, dt.date] = {}
@@ -425,6 +435,7 @@ def _dbid_max(path: str) -> dict[str, dt.date]:
         return out
     ks = t.column("series_key").to_pylist()
     ds = t.column("obs_date").to_pylist()
+    last: dict[str, dt.date] = {}
     for k, d in zip(ks, ds):
         if d is None or ":" not in k:
             continue
@@ -434,6 +445,9 @@ def _dbid_max(path: str) -> dict[str, dt.date]:
         prev = out.get(db)
         if prev is None or d > prev:
             out[db] = d
+        if (k not in last or d > last[k]) and sane_since(d) is not None:
+            last[k] = d
+    _WIDTH.read(last, lambda k: k.split(":")[1], out)
     return out
 
 
@@ -562,9 +576,23 @@ def update(unit, since) -> Result:
             tally.deferred_unit(f"{dbid}: not attempted, fetch budget spent")
             n_deferred += 1
             continue
-        body = {"query": query_vars, "response": {"format": "json-stat2"}}
+        meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
+        t_idx = _time_var_index(variables)
+        t_var = variables[t_idx] if t_idx is not None else {}
+
+        def _part(q, _url=url, _dbid=dbid, _mtc=meta_time_code):
+            got = _post_json(sess, _url, {"query": q, "response": {"format": "json-stat2"}})
+            time.sleep(RATE)
+            return None if got is _TOO_LARGE or got is None else parse_jsonstat2_bfs(got, f"BFS:{_dbid}", _mtc)
+
         try:
-            resp = _post_json(sess, url, body)
+            query_vars, *parts = _WIDTH.plan(dbid, query_vars, variables, t_var.get("code"), _code_date(t_var), MAX_CELLS)
+            resp = _post_json(sess, url, {"query": query_vars, "response": {"format": "json-stat2"}})
+            part_rows = [] if resp is _TOO_LARGE or resp is None else _WIDTH.more(dbid, parts, _part)
+        except Narrow as e:
+            tally.transient_unit(str(e))
+            time.sleep(RATE)
+            continue
         except RetryAfterStop as e:
             ra_stop = f"{dbid}: data POST stopped — {str(e)[:160]}"
             tally.transient_unit(ra_stop)
@@ -581,8 +609,8 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
             continue
 
-        meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
-        rows = parse_jsonstat2_bfs(resp, f"BFS:{dbid}", meta_time_code)
+        rows = parse_jsonstat2_bfs(resp, f"BFS:{dbid}", meta_time_code) + part_rows
+        _WIDTH.book(tally, dbid)
         if not rows:
             # 200 with a JSON-stat2 envelope but 0 parsed rows. Structural ONLY if we are
             # losing data we ALREADY serve (sane on-disk boundary + a value-bearing envelope

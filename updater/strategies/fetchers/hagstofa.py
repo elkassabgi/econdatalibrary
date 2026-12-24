@@ -59,6 +59,7 @@ import requests
 
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
+from ._table_width import Narrow, Width
 from ._common import (Deadline, Tally, finalize, load_rotation, parse_retry_after_s,
                       retry_after_seconds, rotate_after, sane_since, save_rotation)
 # Imported, not read from a file at run time: an unreadable list must stop the fetcher, never let a
@@ -208,6 +209,9 @@ def _key_scheme(key: str, prefix: str) -> tuple:
     return tuple(seg.split("=", 1)[0] for seg in rest.split(":") if "=" in seg) if rest else ()
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
 def _per_table_profile(path: str, boundary: dict | None = None, all_keys: dict | None = None,
                        codes: dict | None = None) -> tuple[dict[str, dt.date], dict[str, dict]]:
     """For a db parquet, per TABLE prefix: max(obs_date), and the key schemes stored ({scheme: rows}).
@@ -238,6 +242,7 @@ def _per_table_profile(path: str, boundary: dict | None = None, all_keys: dict |
     dates = t.column("obs_date").to_pylist()
     prefs: list = []
     kfirst: dict = {}                # series_key -> (prefix, first obs_date or None); this file only
+    klast: dict = {}                 # series_key -> last sane obs_date; this file only
     for k, o in zip(keys, dates):
         prefs.append(None)
         pref = _table_of(k)          # table prefix = up to and including the '.px' segment
@@ -264,6 +269,12 @@ def _per_table_profile(path: str, boundary: dict | None = None, all_keys: dict |
             prev = sane_out.get(pref)
             if prev is None or o > prev:
                 sane_out[pref] = o
+            if k not in klast or o > klast[k]:
+                klast[k] = o
+    _WIDTH.read(klast, _table_of, sane_out)
+    for pref, o in sane_out.items():
+        if sane_since(out[pref]) is not None:
+            out[pref] = o            # the last FULL period, where read() set it back
     if boundary is not None and "value" in t.column_names:
         for k, o, v, pref in zip(keys, dates, t.column("value").to_pylist(), prefs):
             if pref is None or o is None:
@@ -1103,8 +1114,9 @@ def _fetch_with_meta(sess, url, meta, path, prefix, since_date):
     if not time_codes:
         return [], "empty"          # full fetch but the time dim has no values at all
 
-    body = {"query": _build_query(variables, tvar, time_codes),
-            "response": {"format": "json-stat2"}}
+    query, *parts = _WIDTH.plan(prefix, _build_query(variables, tvar, time_codes), variables, tvar.get("code"),
+                                lambda c: parse_date(str(c)), MAX_CELLS)
+    body = {"query": query, "response": {"format": "json-stat2"}}
     resp = _post_data(sess, url, body)
     _pause(sess)
     if resp is None:
@@ -1114,6 +1126,13 @@ def _fetch_with_meta(sess, url, meta, path, prefix, since_date):
 
     meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
     rows = parse_jsonstat2(resp, prefix, meta_time_code)
+
+    def _part(q):
+        got = _post_data(sess, url, {"query": q, "response": {"format": "json-stat2"}})
+        _pause(sess)
+        return None if got is None else parse_jsonstat2(got, prefix, meta_time_code)
+
+    rows += _WIDTH.more(prefix, parts, _part)
     if not rows:
         # 200 but parse yielded nothing.
         body_has_values = bool(resp.get("value")) if isinstance(resp, dict) else False
@@ -1297,6 +1316,11 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
 
             try:
                 rows, outcome = _fetch_table(sess, db, tpath, prefix, since_date, dl=dl)
+                _WIDTH.book(tally, prefix)
+            except Narrow as e:
+                tally.transient_unit(str(e))
+                last_done, first, streak = _work_key((db, t)), False, 0
+                continue
             except BudgetCut as e:
                 # the budget ran out inside this table's requests: nothing failed (R303)
                 _stat(sess, "budget_cuts")
