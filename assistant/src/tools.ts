@@ -60,10 +60,25 @@ function warningOf(x: Record<string, unknown> | null | undefined): string | null
   return typeof w === "string" && w.trim() ? w.trim() : null;
 }
 
-/** { source: warning } for the rows that carry one: each text once, however many rows a source has. */
+/** { who: warning } for the rows that carry one: each text once, however many rows it is for. `who` is the source, or, when
+ *  the warning is not for the whole source, the series in these rows (of a source list: how many series). */
 function warningsOf(rows: Array<Record<string, any>>): Record<string, string> {
+  const found = new Map<string, { source: string; text: string; ids: string[]; part: number }>();
+  const at = (source: string, text: string) => {
+    const k = source + " " + text, e = found.get(k) ?? { source, text, ids: [], part: 0 };
+    found.set(k, e);
+    return e;
+  };
+  for (const r of rows) {
+    const w = warningOf(r);
+    if (w && r.source) { const e = at(r.source, w); if (r.data_warning_scope) e.ids.push(r.series_id); }
+    for (const p of Array.isArray(r.series_warnings) ? r.series_warnings : []) at(r.source, p.warning).part = Number(p.series) || 0;
+  }
   const out: Record<string, string> = {};
-  for (const r of rows) { const w = warningOf(r); if (w && r.source) out[r.source] = w; }
+  for (const e of found.values()) {
+    const who = e.ids.length ? `only ${e.ids.slice(0, 10).join(", ")}${e.ids.length > 10 ? ` and ${e.ids.length - 10} more in this answer` : ""}` : e.part ? `${e.part} series of ${e.source}, not all` : e.source;
+    out[who] = out[who] ? out[who] + " " + e.text : e.text;     // two warnings for the same series, or for as many
+  }
   return out;
 }
 
@@ -230,8 +245,7 @@ async function toolDetails(args: Record<string, unknown>): Promise<string> {
     delete out.end_date;
     out.no_published_values = `${none}. There is no data to download for this series.`;
   }
-  const warning = warningOf(m);
-  return answerWith(warning ? { [id.split(":")[0]]: warning } : {}, out);
+  return answerWith(warningsOf([{ ...m, series_id: id, source: id.split(":")[0] }]), out);
 }
 
 async function toolFreshness(args: Record<string, unknown>): Promise<string> {

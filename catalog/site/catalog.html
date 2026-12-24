@@ -398,8 +398,14 @@ async function renderApi(){
   const picked=d.suggested||[], ids=new Set(picked.map(s=>s.series_id)), found=d.results||[];
   const rows=picked.concat(found.filter(s=>!ids.has(s.series_id)));
   cnt.textContent=(d.total||found.length).toLocaleString()+' series';
-  const warned=new Map(rows.filter(s=>s.data_warning).map(s=>[s.source,s.data_warning]));
-  const out=[...warned].map(w=>'<div class="callout meta" role="alert"><b>'+esc(w[0])+':</b> '+esc(w[1])+'</div>').join('')+rows.map(s=>{
+  // each different warning once; one that is not for the whole source names the series on this page that it is for
+  const warned=new Map();
+  for(const s of rows.filter(s=>s.data_warning)){
+   const k=s.source+' '+s.data_warning, w=warned.get(k)||{who:s.source,text:s.data_warning,ids:[]};
+   if(s.data_warning_scope) w.ids.push(s.series_id);
+   warned.set(k,w);
+  }
+  const out=[...warned.values()].map(w=>'<div class="callout meta" role="alert"><b>'+esc(w.ids.length?w.ids.join(', '):w.who)+':</b> '+esc(w.text)+'</div>').join('')+rows.map(s=>{
    const src=(s.series_id||'').split(':')[0];
    return '<a class="card" href="'+esc(src)+'.html"><div class="cid">'+esc(s.series_id)+'</div>'+
     '<h3>'+esc(s.title)+'</h3>'+

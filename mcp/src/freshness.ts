@@ -15,6 +15,8 @@ export interface SourceRow {
   name?: string | null;
   /** The API's warning about the data of this source, when there is one (warnings.ts). */
   data_warning?: string | null;
+  /** Those for a part of its series. */
+  series_warnings?: Array<{ series: number; warning: string }>;
   license?: {
     id?: string | null; name?: string | null; url?: string | null;
     commercial_ok?: boolean | null; no_modify?: boolean | null;

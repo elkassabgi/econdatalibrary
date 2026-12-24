@@ -20,7 +20,7 @@ import { SELECT_SOURCE, SELECT_LICENSE, SELECT_SERIES, searchIdPrefixCountSql, s
 import { json, badRequest, licenseBlock, supportedSources, sourceOf, dbFor, dbForSeries } from "./util.ts";
 import { NON_REDISTRIBUTABLE, isSeriesCarvedOut } from "./denylist.ts";
 import { type Withheld, LIST_UNREADABLE_DETAIL, forSource, isSourceClosed, isWithheld, withheldReason } from "./withheld.ts";
-import { dataWarning } from "./sourceNotices.ts";
+import { bundleWarning } from "./sourceNotices.ts";
 
 const PROFILE = "tabular-data-package";
 const SCHEMA_VERSION = "1.0";
@@ -52,10 +52,11 @@ interface ProvenanceBlock {
   license: ReturnType<typeof licenseBlock>;
   citation: string;
   data_warning?: string;
+  series_warnings?: { series: number; warning: string; series_ids: string[] }[];
 }
 
 async function provenance(
-  source: string, snapshot: string, env: Env,
+  source: string, ids: string[], snapshot: string, env: Env,
 ): Promise<ProvenanceBlock> {
   const src = await env.CATALOG.prepare(SELECT_SOURCE).bind(source).first<SourceRow>();
   const licId = src?.license_id ?? null;
@@ -66,7 +67,6 @@ async function provenance(
   const year = snapshot.slice(0, 4);
   let citation = `${name} (${year}). Accessed via Econ Data Library, snapshot ${snapshot}.`;
   if (src?.homepage) citation += ` ${src.homepage}`;
-  const warning = dataWarning(source);
   return {
     source_id: source,
     name: src?.name ?? null,
@@ -75,7 +75,7 @@ async function provenance(
     terms_url: src?.terms_url ?? null,
     license: licenseBlock(lic),
     citation,
-    ...(warning ? { data_warning: warning } : {}),
+    ...bundleWarning(source, ids),
   };
 }
 
@@ -197,7 +197,7 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
       // The client fetches each of these to build data/<source>.csv locally.
       path: memberIds.map((id) => `/v1/series/${encodeURIComponent(id)}.csv`),
       "econdl:series_ids": memberIds,
-      "econdl:provenance": await provenance(src, snapshot, env),
+      "econdl:provenance": await provenance(src, memberIds, snapshot, env),
       // bytes/hash are unknown at manifest time (the Worker never reads the rows);
       // omitted here, never faked. The client records sha256 as it fetches.
     });

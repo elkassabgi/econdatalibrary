@@ -154,3 +154,21 @@ test("prepare_download: the warning is in the answer and on the offer that the p
   assert.doesNotMatch(await executeTool("prepare_download", { series_id: "plain:1" }, control), /warning/i);
   assert.ok(!("warning" in control.offers[0]));
 });
+test("a warning for some series names them, never the whole source; two texts of one source are both kept", async () => {
+  const at = (n: number, more = {}) => ({ series_id: `mixed:${n}`, source: "mixed", title: "T", ...more });
+  const part = (t: string) => ({ data_warning: t, data_warning_scope: "series" });
+  const run = async (tool: string, args: Record<string, unknown>) => JSON.parse(await executeTool(tool, args, ctxFor(false)));
+  api({
+    "/v1/catalog": () => Response.json({ total: 4, results: [at(1, part("One.")), at(2, part("One.")), at(3, part("Two.")), at(4)] }),
+    "/v1/sources": () => Response.json({ sources: [{ source: "mixed", series_warnings: [{ series: 3, warning: "One." }, { series: 3, warning: "Two." }] }] }),
+    "/v1/last-updates": () => Response.json({ generated: "g", datasets: [{ source: "mixed", unit: "_all", status: "ok" }] }),
+    "/v1/series/mixed:1.metadata.json": () => Response.json(at(1, part("One."))),
+    "/v1/series/mixed:4.metadata.json": () => Response.json(at(4)),
+  });
+  assert.deepEqual((await run("search_series", { query: "prices" })).data_warnings, { "only mixed:1, mixed:2": "One.", "only mixed:3": "Two." });
+  assert.deepEqual((await run("series_details", { series_id: "mixed:1" })).data_warnings, { "only mixed:1": "One." });
+  assert.ok(!("data_warnings" in await run("series_details", { series_id: "mixed:4" })));
+  assert.deepEqual((await run("data_freshness", {})).data_warnings, { "3 series of mixed, not all": "One. Two." });
+  api({ "/v1/catalog": () => Response.json({ total: 13, results: Array.from({ length: 13 }, (_, i) => at(i, part("One."))) }) });
+  assert.match(Object.keys((await run("search_series", { query: "prices", limit: 20 })).data_warnings)[0], /mixed:9 and 3 more in this answer$/);
+});

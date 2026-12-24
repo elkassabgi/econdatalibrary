@@ -25,7 +25,6 @@ import { handleSources } from "./sources.ts";
 import { handleLastUpdates } from "./lastUpdates.ts";
 import { handleMetadata } from "./metadata.ts";
 import { handleSeriesCsv } from "./series.ts";
-import { withDataWarning } from "./sourceNotices.ts";
 import { handleBundle } from "./bundle.ts";
 import { cachedGuardHeartbeat } from "./guardHeartbeat.ts";
 import { requireDownloadAuth, logDownload } from "./auth.ts";
@@ -325,8 +324,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, local: b
           if (isWithheld(await wh(), id)) return withheldResponse(id, await wh());
           // The origin serves what the EDGE already authorised and will log: no auth and no
           // download log here (the edge counts length-less answers via x-econ-count).
-          const src = id.slice(0, id.indexOf(":"));
-          if (local) return withDataWarning(await handleSeriesCsv(id, url, env, ctx, async () => {}), src);
+          if (local) return await handleSeriesCsv(id, url, env, ctx, async () => {});
           // Shared-login gate (auth.ts): data downloads need the free family
           // key (hf keys work as-is); catalog/metadata/freshness stay open.
           const auth = await requireDownloadAuth(request, env);
@@ -342,7 +340,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, local: b
           const onDone = async (bytes: number, _ok: boolean) => {
             if (bytes > 0) await logDownload(env, userId, id, request, bytes);
           };
-          const resp = withDataWarning(await handleSeriesCsv(id, url, env, ctx, onDone), src);
+          const resp = await handleSeriesCsv(id, url, env, ctx, onDone);
           // String path and gzip passthrough declare content-length (exact wire bytes); the
           // inflate shape declares none and reports delivered bytes through onDone instead.
           if (resp.status === 200 && resp.headers.has("content-length")) {

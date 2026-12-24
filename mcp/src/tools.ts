@@ -57,7 +57,7 @@ const NO_VALUES_ADVICE = "There is nothing to download for it, and another try g
 interface SeriesMeta {
   title?: string | null; frequency?: string | null; geography?: string | null; unit?: string | null;
   source?: string | null; start_date?: string | null; end_date?: string | null; last_updated?: string | null;
-  attribution?: string | null; no_published_values?: string | null; data_warning?: string | null;
+  attribution?: string | null; no_published_values?: string | null; data_warning?: string | null; data_warning_scope?: string;
   license?: SourceRow["license"];
 }
 interface HfObject {
@@ -232,7 +232,7 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       else if (mr.status === 451) return answer(await relayError(mr, tool));
       else { unknown = mr.status === 404; await discard(mr); }
     } catch { /* best effort */ }
-    warn.add(src, meta?.data_warning);
+    if (meta) warn.addRows([{ ...meta, series_id: id, source: src }]);
     // Before the key: no key gets data here. When the metadata was not read, the data call answers with the same sentence.
     const none = noPublishedValues(meta);
     if (none) return answer(fail(`${id}: NO PUBLISHED VALUES - ${none}.\n${meta?.title ? `Title: ${meta.title}\n` : ""}${NO_VALUES_ADVICE}`));
@@ -253,7 +253,8 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     if (f.geo) du.searchParams.set("geo", f.geo);
     let r: Response;
     try { r = await upstream(du.toString(), key, true, clock); } catch (e) { return answer(unreachable(tool, e)); }
-    warn.add(src, r.headers.get(DATA_WARNING_HEADER));   // also when the metadata was not read
+    // the header has no scope: without the metadata only this series is known to have the warning
+    if (!meta?.data_warning) warn.addSeries([id], r.headers.get(DATA_WARNING_HEADER));
     if (r.status === 401) {
       return answer(fail(`${tool}: the API refused the key that is configured on this MCP server (HTTP 401: ${await errorDetail(r)}). ` +
         `The key may be expired or mistyped. Check it at ${ACCOUNT_URL} and update the server's configuration.`));
@@ -439,10 +440,10 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     if (!r.ok) return relayError(r, "get_econ_series_metadata", r.status === 404 ? "Find the exact id with search_econ_series." : "");
     const all = await jsonCapped<SeriesMeta>(r);
     if (!all) return fail("get_econ_series_metadata: the answer could not be read. Try again.");
-    const { data_warning, ...m } = all;
+    const { data_warning, data_warning_scope, ...m } = all;
     const end = dayOf(m.end_date);
     const none = noPublishedValues(m);
-    return new Warnings().add(series_id.split(":")[0], data_warning).on(text((none ? `NO PUBLISHED VALUES - ${none}. ${NO_VALUES_ADVICE}\n\n` : "") + JSON.stringify(m, null, 1) +
+    return new Warnings().addRows([{ series_id, source: series_id.split(":")[0], data_warning, data_warning_scope }]).on(text((none ? `NO PUBLISHED VALUES - ${none}. ${NO_VALUES_ADVICE}\n\n` : "") + JSON.stringify(m, null, 1) +
       (end && end > todayUtc() ? `\n\nNOTE on end_date ${end}: ${FUTURE_NOTE}` : "") +
       (m.last_updated ? "" : "\n\nNOTE on last_updated: no successful update is recorded for this series, so its freshness is not known.")));
   });
@@ -597,14 +598,19 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       resources?: Array<{
         name: string; path: string[];
         "econdl:provenance"?: { name?: string | null; attribution?: string | null; terms_url?: string | null;
-          license?: SourceRow["license"]; data_warning?: string | null };
+          license?: SourceRow["license"]; data_warning?: string | null;
+          series_warnings?: Array<{ series_ids: string[]; warning: string }> };
       }>;
       "econdl:unresolved"?: Array<{ id: string; reason: string }>;
     };
     let d: Manifest;
     try { d = JSON.parse(body.text) as Manifest; } catch { return warn.on(fail("The manifest arrived but could not be read (it is not valid JSON). Try again.")); }
     const res = d.resources ?? [];
-    for (const x of res) warn.add(x.name, x["econdl:provenance"]?.data_warning);
+    for (const x of res) {
+      const p = x["econdl:provenance"];
+      warn.add(x.name, p?.data_warning);
+      for (const w of p?.series_warnings ?? []) warn.addSeries(w.series_ids, w.warning);
+    }
     const unresolved = d["econdl:unresolved"] ?? [];
     const SHOW = 40;
     let shown = 0;

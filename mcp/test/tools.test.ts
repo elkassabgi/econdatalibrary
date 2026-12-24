@@ -921,9 +921,40 @@ test("when the metadata cannot be read, the header of the CSV answer gives the w
     assert.equal(said(r.text), n);
   }
 });
+test("a warning for some series names them, and is not said of the whole source", async () => {
+  const part = { data_warning: "Made part.", data_warning_scope: "series" }, plain = (id: string) => ({ series_id: id, source: "mixed", title: "T" });
+  const FOR = "DATA WARNING for the series mixed:1, not for all of 'mixed'. Tell the user this before you give or use their values:\nMade part.\n\n";
+  const list = { total: 1, sources: [{ source: "mixed", name: "Mixed", license: { name: "x" }, series_warnings: [{ series: 1200, warning: "Made part." }], freshness: { status: "ok", last_updated: "2026-12-11T06:03:42+00:00", cadence: "weekly" } }] };
+  stub({ "/v1/catalog": () => json({ total: 2, results: [{ ...plain("mixed:1"), ...part }, plain("mixed:2")] }), "/v1/sources": () => json(list), "/v1/last-updates": () => json(LEDGER) });
+  assert.ok((await call("search_econ_series", { query: "prices" })).text.startsWith(FOR));
+  assert.ok((await call("search_econ_series", { query: "prices", source: "mixed" })).text.startsWith(FOR), "the row names the series, so the count of the source list is not needed");
+  assert.match((await call("list_econ_sources", {})).text, /^DATA WARNING for 1,200 series of the source 'mixed', not for all of it/);
+  stub({ "/v1/catalog": () => json({ total: 1, results: [plain("mixed:2")] }) });
+  assert.doesNotMatch((await call("search_econ_series", { query: "prices" })).text, /WARNING/, "control: a series outside");
+  stub({ "/v1/catalog": () => json({ total: 13, results: Array.from({ length: 13 }, (_, i) => ({ ...plain(`mixed:${i}`), ...part })) }) });
+  const many = (await call("search_econ_series", { query: "prices" })).text;
+  assert.match(many, /mixed:9 and 3 more in this answer, not for all/);
+  for (const id of ["mixed:1", "mixed:2"]) {
+    const extra = id === "mixed:1" ? part : {};
+    stub(seriesRoutes(id, () => csv(rows(id, [["2020-01-01", "1"]]), id === "mixed:1" ? { headers: { "x-econdl-data-warning": "Made part." } } : {}), () => json({ ...META, series_id: id, source: "mixed", ...extra })));
+    for (const tool of ["get_econ_series", "get_econ_series_metadata"]) {
+      const t = (await call(tool, { series_id: id }, KEY)).text;
+      if (id === "mixed:1") { assert.ok(t.startsWith(FOR), tool); assert.equal(t.split("Made part.").length, 2, tool); assert.ok(!t.includes("data_warning_scope")); }
+      else assert.doesNotMatch(t, /WARNING/, tool);
+    }
+  }
+  stub({ "/v1/bundle": () => json({ "econdl:resource_url_count": 2, resources: [{ name: "mixed", path: ["/v1/series/mixed%3A1.csv", "/v1/series/mixed%3A2.csv"],
+    "econdl:provenance": { name: "Mixed", series_warnings: [{ series: 1, warning: "Made part.", series_ids: ["mixed:1"] }] } }] }) });
+  assert.ok((await call("get_econ_bundle_manifest", { ids: ["mixed:1", "mixed:2"] })).text.startsWith(FOR));
+});
+test("two warnings of one source are both kept", async () => {
+  stub({ "/v1/catalog": () => json({ total: 2, results: ["One.", "Two."].map((data_warning, i) => ({ series_id: `mixed:${i}`, source: "mixed", title: "T", data_warning, data_warning_scope: "series" })) }) });
+  const t = (await call("search_econ_series", { query: "prices" })).text;
+  assert.match(t, /mixed:0, not[^]*One\.[^]*mixed:1, not[^]*Two\./);
+});
 test("no notice text and no list of marked sources stands in the server's code", async () => {
   const { readFileSync, readdirSync } = await import("node:fs");
-  const texts = Object.values(JSON.parse(readFileSync(new URL("../../catalog/source_notices.json", import.meta.url), "utf8"))) as Array<Record<string, string>>;
+  const texts = (Object.values(JSON.parse(readFileSync(new URL("../../catalog/source_notices.json", import.meta.url), "utf8"))) as any[]).flat() as Array<Record<string, string>>;
   for (const dir of ["../src/", "../../assistant/src/"]) for (const f of readdirSync(new URL(dir, import.meta.url))) {
     const code = readFileSync(new URL(dir + f, import.meta.url), "utf8");
     for (const t of texts) for (const part of [t.title, t.text.slice(0, 60), t.action.slice(0, 60)]) assert.ok(!code.includes(part), f);

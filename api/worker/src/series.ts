@@ -48,7 +48,7 @@
 
 import type { Env, SeriesRow, SourceRow, LicenseRow } from "./types.ts";
 import { headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
-import { dataWarning } from "./sourceNotices.ts";
+import { dataWarning, withDataWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE } from "./sql.ts";
 import {
   csv, csvStream, csvPassthrough, json, notFound, notMigrated, dataUnavailable, resolverEmpty,
@@ -172,7 +172,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
     // nothing in the CSV separates them. Said out loud until the key is repaired, because the
     // alternative is delivering it as if it were clean.
     headerRows("Caveat", source === "idb" ? IDB_CAVEAT : null) +
-    headerRows("WARNING", dataWarning(source)) +
+    headerRows("WARNING", dataWarning(seriesId)) +
     row("Homepage", src?.homepage) +
     row("Terms", src?.terms_url) +
     row("Cite as", citation) +
@@ -182,10 +182,21 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
   );
 }
 
+/** The CSV answer. A data warning goes in its header too, for the series that is SERVED: a country alias is asked for
+ *  under another id (readSeriesCsv, step 1). */
 export async function handleSeriesCsv(
   seriesId: string, url: URL, env: Env, ctx?: ExecutionContext,
   onDone?: (bytes: number, ok: boolean) => Promise<void>,
 ): Promise<Response> {
+  const served = { id: seriesId };
+  return withDataWarning(await readSeriesCsv(served, url, env, ctx, onDone), served.id);
+}
+
+async function readSeriesCsv(
+  served: { id: string }, url: URL, env: Env, ctx?: ExecutionContext,
+  onDone?: (bytes: number, ok: boolean) => Promise<void>,
+): Promise<Response> {
+  let seriesId = served.id;
   const requestedId = seriesId;
   let geoFilter: string | null = null;
   // What the CALLER typed, kept beside the resolved code so every error message quotes
@@ -205,7 +216,7 @@ export async function handleSeriesCsv(
       const canon = await dbForSeries(env, alias.canonical)
         .prepare(SELECT_SERIES).bind(alias.canonical).first<SeriesRow>();
       if (canon) {
-        series = canon; seriesId = alias.canonical;
+        series = canon; seriesId = served.id = alias.canonical;
         geoFilter = alias.geo; geoRequested = alias.requested;
       }
     }

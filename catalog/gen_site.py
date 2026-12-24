@@ -1006,19 +1006,28 @@ def _derive_subtitles(con):
     return subs, measures
 
 
-# A warning about the DATA of a source while its repair is not live. The worker has a copy of the file
-# (api/worker/src/sourceNotices.ts), catalog/site/download.html another; a test keeps them equal.
-# Delete the entry in all three when the repair is live.
+# A warning about the DATA of a source, or of some of its series, while a repair is not live. `node catalog/sync_notices.mjs`
+# checks this file and writes the worker's copy; a test keeps the two equal. Delete the entry here when the repair is live.
 with open(os.path.join(HERE, "source_notices.json"), encoding="utf-8") as _f:
     SOURCE_NOTICES = json.load(_f)
 
 
+def source_notices(sid):
+    """The notices of a source, those for the whole source first (as in api/worker/src/sourceNotices.ts)."""
+    n = SOURCE_NOTICES.get(sid, [])
+    return sorted(n if isinstance(n, list) else [n], key=lambda x: "scope" in x)
+
+
 def source_notice_html(sid):
-    n = SOURCE_NOTICES.get(sid)
-    if not n:
-        return ""
-    return (f'<div class="callout meta" role="alert"><b>{esc(n["title"])}</b> {esc(n["text"])} '
-            f'<b>{esc(n["action"])}</b></div>')
+    out = []
+    for n in source_notices(sid):
+        part = ""
+        if "scope" in n:
+            part = (" This warning is for 1 series of this source. The series shows it in the search and in its file." if n["series"] == 1 else
+                    f" This warning is for {n['series']:,} series of this source. Each of them shows it in the search and in its file.")
+        out.append(f'<div class="callout meta" role="alert"><b>{esc(n["title"])}</b> {esc(n["text"])} '
+                   f'<b>{esc(n["action"])}</b>{part}</div>')
+    return "".join(out)
 
 
 # Hand-curated subtitles wherever the derived stems read poorly (raw codes,
@@ -3070,8 +3079,8 @@ def render_dataset_page(rec):
 
     # Important notes (Task#5 caveats) — never fabricated, shown only when present.
     # A note that the warning box above already shows word for word (bea) is left out here; the metadata keep it.
-    _n = SOURCE_NOTICES.get(rec["id"])
-    keys = [b for b in rec["description_key"] if not _n or b != f'{_n["text"]} {_n["action"]}']
+    _said = {f'{n["text"]} {n["action"]}' for n in source_notices(rec["id"])}
+    keys = [b for b in rec["description_key"] if b not in _said]
     if keys:
         notes = "".join(f"<li>{esc(b)}</li>" for b in keys)
         body.append("<h2>Important notes</h2>")
@@ -4083,8 +4092,14 @@ async function renderApi(){
   const picked=d.suggested||[], ids=new Set(picked.map(s=>s.series_id)), found=d.results||[];
   const rows=picked.concat(found.filter(s=>!ids.has(s.series_id)));
   cnt.textContent=(d.total||found.length).toLocaleString()+' series';
-  const warned=new Map(rows.filter(s=>s.data_warning).map(s=>[s.source,s.data_warning]));
-  const out=[...warned].map(w=>'<div class="callout meta" role="alert"><b>'+esc(w[0])+':</b> '+esc(w[1])+'</div>').join('')+rows.map(s=>{
+  // each different warning once; one that is not for the whole source names the series on this page that it is for
+  const warned=new Map();
+  for(const s of rows.filter(s=>s.data_warning)){
+   const k=s.source+' '+s.data_warning, w=warned.get(k)||{who:s.source,text:s.data_warning,ids:[]};
+   if(s.data_warning_scope) w.ids.push(s.series_id);
+   warned.set(k,w);
+  }
+  const out=[...warned.values()].map(w=>'<div class="callout meta" role="alert"><b>'+esc(w.ids.length?w.ids.join(', '):w.who)+':</b> '+esc(w.text)+'</div>').join('')+rows.map(s=>{
    const src=(s.series_id||'').split(':')[0];
    return '<a class="card" href="'+esc(src)+'.html"><div class="cid">'+esc(s.series_id)+'</div>'+
     '<h3>'+esc(s.title)+'</h3>'+

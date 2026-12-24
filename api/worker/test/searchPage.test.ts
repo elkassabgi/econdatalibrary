@@ -23,15 +23,17 @@ function dom() {
 const row = (id: string, more = {}) => ({ series_id: id, source: id.split(":")[0], title: `Title of ${id}`, frequency: "M", ...more });
 
 const DOWNLOAD = read("site/download.html");
-async function search(body: unknown, state = {}, more?: unknown) {
+let marked: string[] = [];   // the rows of the last search that have the badge of a data warning
+async function search(body: unknown, state = {}, more?: unknown, before = "") {
   const { el, document } = dom();
-  const code = cut(DOWNLOAD, "const SOURCE_NOTICES=", "document.getElementById('more').onclick");
+  const code = cut(DOWNLOAD, "// The API gives a data warning with each series", "document.getElementById('more').onclick");
   const ctx = vm.createContext({ document, URLSearchParams, API: "https://x", PAGE: 50, selected: new Map(),
     state: { q: "nonfarm payrolls", source: "", freq: "", offset: 0, total: 0, loading: false, ...state },
     fetch: async () => ({ ok: true, status: 200, json: async () => body }) });
-  await vm.runInContext(`${code}\nrunSearch(true)`, ctx);
+  await vm.runInContext(`${code}\n${before}\nrunSearch(true)`, ctx);
   if (more) { body = more; await vm.runInContext("state.offset+=PAGE; runSearch(false)", ctx); }
   const rows = el("rows").children.map((r) => ({ id: /<div class="sid">([^<]*)</.exec(r.innerHTML)![1], suggested: r.innerHTML.includes(">Suggested<") }));
+  marked = el("rows").children.filter((r) => r.innerHTML.includes(">Data warning: see above<")).map((r) => /<div class="sid">([^<]*)</.exec(r.innerHTML)![1]);
   return { rows, el };
 }
 
@@ -63,10 +65,22 @@ test("download page: 'load more' does not show a suggested series a second time"
   assert.deepEqual(plain.rows.map((r) => r.id), ["bb:1", "aa:1"], "control");
 });
 
-test("download page: a suggested row of a source with a notice brings the notice", async () => {
-  const id = Object.keys(JSON.parse(read("source_notices.json")))[0];
-  if (id) assert.equal((await search({ total: 0, results: [], suggested: [row(`${id}:1`)] })).el("srcnotice").style.display, "block");
-  assert.equal((await search({ total: 0, results: [], suggested: [row("aa:1")] })).el("srcnotice").style.display, "none", "control");
+test("download page: each different warning stands once above the table, and only the rows that have one are marked", async () => {
+  const all = { data_warning: 'Made <a> "b".' }, part = { data_warning: "Made part.", data_warning_scope: "series" };
+  const box = async (...a: Parameters<typeof search>) => { const { el } = await search(...a); return { html: el("srcnotice").innerHTML, shown: el("srcnotice").style.display }; };
+  const one = await box({ total: 3, results: [row("bb:1", all), row("bb:2", all), row("aa:1")], suggested: [row("cc:1", part)] });
+  assert.equal(one.shown, "block");
+  assert.equal(one.html, '<div><b>cc, the series marked "Data warning" with this text:</b> Made part.</div><div><b>bb:</b> Made &lt;a&gt; &quot;b&quot;.</div>');
+  assert.deepEqual(marked, ["cc:1", "bb:1", "bb:2"]);
+  assert.deepEqual(await box({ total: 1, results: [row("aa:1")] }), { html: "", shown: "none" }, "control");
+  assert.deepEqual(marked, []);
+  const two = await box({ total: 60, results: [row("cc:1", part)] }, {}, { total: 60, results: [row("cc:2", part), row("cc:3", { ...part, data_warning: "Other." })] });
+  assert.equal(two.html.split("Made part.").length, 2, "load more does not say it again");
+  assert.ok(two.html.includes("Other."), "a second text of the same source is not lost");
+  assert.equal((await box({ total: 1, results: [row("aa:1")] }, {}, undefined, "showNotices([{source:'bb',data_warning:'Of the search before.'}],false)")).html, "", "a new search clears the box");
+  const none = "sourceRow.set('bb',{source:'bb',data_warning:'Whole.'})";
+  assert.match((await box({ total: 0, results: [] }, { source: "bb" }, undefined, none)).html, /<b>bb:<\/b> Whole\./, "a chosen source with no rows");
+  assert.equal((await box({ total: 1, results: [row("bb:1")] }, { source: "bb" }, undefined, none)).html, "");
 });
 
 test("catalogue page, other languages: suggested first and once, each data warning once; the generator writes the same script", async () => {
@@ -88,6 +102,8 @@ test("catalogue page, other languages: suggested first and once, each data warni
   assert.equal(html.split("Data warning: made &lt;here>.").length, 2);
   assert.ok(html.indexOf('role="alert"') < html.indexOf('class="cid"'));
   assert.equal(count, "2 series");
+  const some = await run({ total: 4, results: [row("bb:1", w), row("bb:2", { data_warning: "Part.", data_warning_scope: "series" }), row("bb:3", { data_warning: "Part.", data_warning_scope: "series" }), row("bb:4")] });
+  assert.ok(some.html.includes("<b>bb:</b> Data warning: made") && some.html.includes("<b>bb:2, bb:3:</b> Part.</div>"), "two texts of one source, and the series of the second");
   const plain = await run({ total: 1, results: [row("aa:1")] });
   assert.doesNotMatch(plain.html, /Suggested|role="alert"/);
   assert.match((await run({ total: 0, results: [] })).html, /No series match/);
