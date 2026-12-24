@@ -920,6 +920,37 @@ def test_the_mark_is_written_with_the_right_word_and_taken_away_when_a_number_is
     assert [r["series_id"] for r in db.csv_no_numbers("bea")] == ["bea:X:2"]
 
 
+def test_dates_that_an_earlier_flush_still_owes_are_not_written_beside_a_mark(catalogue, monkeypatch):
+    import sqlite3
+    from core import coverage_dates
+    orch, db, meta, _sent, f = catalogue
+
+    def dates():
+        c = sqlite3.connect(f)
+        try:
+            return {r[0]: r[1:] for r in c.execute("SELECT series_id, start_date, end_date FROM series")}
+        finally:
+            c.close()
+    monkeypatch.setattr(coverage_dates, "active", lambda: True)
+    monkeypatch.setattr(coverage_dates, "_noted", {"bea:X:2": ("1998-12-31", "2001-12-31", None)})
+    monkeypatch.setattr(coverage_dates, "_store", None)
+    db.book_coverage({"bea:X:1": ("1998-12-31", "2001-12-31"), "bea:X:9": ("1998-12-31", "2001-12-31")}, {})
+    db.db.execute("INSERT INTO coverage_refused(series_id, source_id, reason) VALUES('bea:X:2', 'bea', 'an older reason')")
+    db.db.commit()
+    before = db.coverage_owed()
+    coverage_dates.flush(db, str(f) + ".absent/no.db", "a flush that fails")
+    assert set(before) < set(db.coverage_owed()), "the dates stay owed, and X:2 was booked too"
+    coverage_dates._noted["bea:X:2"] = ("1998-12-31", "2001-12-31", None)
+    db.db.execute("INSERT OR REPLACE INTO coverage_refused(series_id, source_id, reason) VALUES('bea:X:2', 'bea', 'x')")
+    db.db.commit()
+    none = {"bea:X:1": {"word": "withheld", "periods": 3}, "bea:X:2": {"word": "not_shown", "periods": 1}}
+    orch._book_no_numbers(db, "bea", {"no_numbers": none, "put_ids": []}, "served")
+    assert set(db.coverage_owed()) == {"bea:X:9"} and db.coverage_refused_counts() == {}
+    coverage_dates.flush(db, str(f), "the next flush")
+    assert dates() == {"bea:X:1": (None, None), "bea:X:2": (None, None), "bea:X:9": ("1998-12-31", "2001-12-31")}
+    assert "no_values" in meta()["bea:X:1"] and db.coverage_owed() == {}
+
+
 def test_no_mark_is_written_while_the_setting_is_off(catalogue, monkeypatch):
     from updater import published_values
     orch, db, meta, sent, f = catalogue

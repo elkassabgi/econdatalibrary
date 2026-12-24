@@ -589,14 +589,23 @@ class StateStore:
     # ---- series without a published number, and numbers that the publisher withdrew ----
     def note_csv_no_numbers(self, source_id, items):
         """items: iterable of (series_id, word, periods, first date, last date). One row per id; `told` starts at 0 each time, because the row
-        that the catalogue sync sends may come from a catalogue that never got the mark."""
-        self.db.executemany(
-            "INSERT INTO csv_no_numbers(series_id,source_id,noted_utc,word,periods,first_date,last_date,told) "
-            "VALUES(?,?,?,?,?,?,?,0) "
-            "ON CONFLICT(series_id) DO UPDATE SET source_id=excluded.source_id, noted_utc=excluded.noted_utc, "
-            "word=excluded.word, periods=excluded.periods, first_date=excluded.first_date, last_date=excluded.last_date, told=0",
-            [(str(s), source_id, now_utc(), word, periods, first, last) for s, word, periods, first, last in items])
-        self.db.commit()
+        that the catalogue sync sends may come from a catalogue that never got the mark. An id with a word owes the catalogue
+        no dates any more, in the same transaction: a late flush would write them beside the mark."""
+        items = list(items)
+        try:
+            self.db.executemany(
+                "INSERT INTO csv_no_numbers(series_id,source_id,noted_utc,word,periods,first_date,last_date,told) "
+                "VALUES(?,?,?,?,?,?,?,0) "
+                "ON CONFLICT(series_id) DO UPDATE SET source_id=excluded.source_id, noted_utc=excluded.noted_utc, "
+                "word=excluded.word, periods=excluded.periods, first_date=excluded.first_date, last_date=excluded.last_date, "
+                "told=0",
+                [(str(s), source_id, now_utc(), word, periods, first, last) for s, word, periods, first, last in items])
+            for table in ("coverage_owed", "coverage_refused"):
+                self.db.executemany(f"DELETE FROM {table} WHERE series_id=?", [(str(i[0]),) for i in items if i[1]])
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
 
     def csv_no_numbers(self, source_id, untold=False):
         return [dict(r) for r in self.db.execute(

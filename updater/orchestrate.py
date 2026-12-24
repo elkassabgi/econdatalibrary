@@ -1984,7 +1984,9 @@ def _book_no_numbers(store, source_id: str, out: dict, blob) -> None:
                   f"BOOKED: {sorted(none)[:5]}", flush=True)
         return
     if none:
+        from core import coverage_dates                              # noqa: PLC0415
         store.note_csv_no_numbers(source_id, [(s, v["word"], v["periods"], None, None) for s, v in sorted(none.items())])
+        coverage_dates.forget(none)
         store.clear_csv_desktop_owed(none)                           # an older debt of the id cannot be paid
         print(f"[orchestrator] {source_id}: {len(none):,} id(s) without a published number booked in csv_no_numbers "
               f"(no CSV written, nothing owed; e.g. {sorted(none)[:3]})", flush=True)
