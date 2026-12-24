@@ -126,9 +126,9 @@ def update(unit, since) -> Result:
     })
     try:
         n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
-    except DefinitiveError:
-        # a >3% shrink guard tripped on a revision — keep data, surface partial, don't seal vintage.
-        tally.transient_unit()
+    except DefinitiveError as e:
+        # a guard of the merge refused the file — keep data, surface partial, don't seal vintage.
+        tally.transient_unit(str(e)[:200])
         return finalize(tally, before, since or None, source=SOURCE)
 
     tally.added_unit(max(0, n - before))

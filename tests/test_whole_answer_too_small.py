@@ -38,4 +38,4 @@ def test_the_limit(tmp_path, monkeypatch, held, came, whole, refused):
 
 def test_the_loaders_that_say_whole():
     """A new name here needs a look: does it really ask for the whole file each time? A date tail or a list of parts does not."""
-    assert {f.stem for f in FETCHERS.glob("*.py") if re.search(r"whole=True", f.read_text(encoding="utf-8"))} == WHOLE
+    assert {f.stem for f in FETCHERS.glob("*.py") if re.search(r"whole=(True|came)", f.read_text(encoding="utf-8"))} == WHOLE

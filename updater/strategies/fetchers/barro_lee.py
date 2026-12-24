@@ -191,7 +191,8 @@ def update(unit, since) -> Result:
         "value": pa.array(all_vals, pa.float64()),
     })
 
-    n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
+    came = not (tally.transient or tally.structural or tally.missing)          # every file, so the rows are the whole
+    n, md = merge.merge_and_write(path, tbl, mode="merge", whole=came, dedup_keys=DEDUP)
     # One success sub-unit for the whole-table merge: net_new>0 -> ok, else no_change.
     tally.added_unit(max(0, n - before))
     return finalize(tally, n, md, source=SOURCE,

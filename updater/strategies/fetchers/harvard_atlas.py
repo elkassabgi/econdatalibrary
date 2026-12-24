@@ -391,13 +391,13 @@ def update(unit, since):
         try:
             n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP,
                                           min_ratio=min_ratio)
-        except DefinitiveError:
+        except DefinitiveError as e:
             # A never-shrink / column-drop refusal on ONE file: the existing data is
             # kept untouched (merge publishes nothing). Surface as structural so the
             # whole-source status is honest; do not abort the other sub-units.
             tally.structural_unit(
                 f"{basename}: merge refused over {before:,} stored rows (min_ratio "
-                f"{min_ratio})")
+                f"{min_ratio}): {str(e)[:200]}")
             total_rows += before
             continue
         total_rows += n
