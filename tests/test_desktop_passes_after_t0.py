@@ -269,14 +269,15 @@ def test_the_small_pass_daily_first_and_its_book(tmp_path, monkeypatch, capsys, 
 def test_one_bad_exception_does_not_stop_the_pass_and_an_unreadable_file_does(tmp_path, monkeypatch, capsys, units_file, bad):
     path = tmp_path / "settings.json"
     s = json.loads(open(P.SETTINGS, encoding="ascii").read())
-    s["exceptions"]["usda"] = bad
+    entries = registry.load()["sources"]
+    held = next(e["source_id"] for e in entries if e.get("desktop_lane") == "skip")      # one that is held today, not a name
+    s["exceptions"][held] = bad
     path.write_text(json.dumps(s), encoding="ascii")
     monkeypatch.setattr(P.load_settings, "__defaults__", (str(path),))
     sim = _sim(tmp_path, monkeypatch, "2026-12-28 06:00", {"m_a": BLIND, "m_b": BLIND})
     _go(sim, monkeypatch, 400, desktop_pass="small", pass_day="2026-12-28")
     assert sorted(re.findall(r">>> (\w+)/_all", capsys.readouterr().out)) == ["m_a", "m_b"]
-    entries = registry.load()["sources"]
-    assert not any("usda" in P.ids_of(entries, n) for n in P.PASSES), "its source stays out of every pass"
+    assert not any(held in P.ids_of(entries, n) for n in P.PASSES), "its source stays out of every pass"
     path.write_text("{ not json", encoding="ascii")
     with pytest.raises(ValueError):
         _go(sim, monkeypatch, 400, desktop_pass="small", pass_day="2026-12-29")

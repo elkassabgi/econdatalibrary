@@ -104,7 +104,7 @@ def test_the_real_file_has_a_day_for_each_source_that_no_pass_takes():
                                         ("days_after_new_release", 0)])
 def test_an_entry_that_lacks_something_is_red_alone_and_the_file_still_loads(tmp_path, key, value):
     s = json.loads(open(P.SETTINGS, encoding="ascii").read())
-    s["switch_date"], sid = "2027-01-01", "unctad_biotrademerch"
+    s["switch_date"], s["exceptions"], sid = "2027-01-01", copy.deepcopy(S["exceptions"]), "a"
     bad = copy.deepcopy(s)
     bad["exceptions"][sid][key] = value
     path = tmp_path / "s.json"

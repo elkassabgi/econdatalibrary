@@ -249,7 +249,7 @@ def test_an_exception_past_its_latest_day_is_in_the_first_list_of_both_bodies(fl
 
 def test_a_source_with_a_row_for_its_latest_day_gets_no_second_one_from_the_gate(flag, monkeypatch):
     monkeypatch.setattr(sd, "_split_withheld", lambda ids: (ids, 0))
-    sid = "unctad_biotrademerch"
+    sid = sorted(pass_plan.load_settings()["exceptions"])[0]
     _verdict(flag, {"source": sid, "health": "ATTENTION"})
     text, _html = _first_lists(_report(flag, monkeypatch, _doc("red"), {"utc": "x"}, switched=60))
     assert sum(sid in line for line in text.splitlines()) == 1 and "1 in this list by another row" in text
