@@ -385,8 +385,146 @@ def live(rig, monkeypatch, live_checkout):
     (data / "_aqueduct" / "value_check").mkdir()
     for n, content in RECORD.items():
         (data / "_aqueduct" / "value_check" / n).write_bytes(content)
+    for rel, content in STORE_FILES.items():
+        (data / "clean_full" / rel).parent.mkdir(exist_ok=True)
+        (data / "clean_full" / rel).write_bytes(content)
     rig["data"] = data
     return rig
+
+
+def parquet_of(footer: bytes) -> bytes:
+    return b"PAR1" + b"rows" + footer + len(footer).to_bytes(4, "little") + b"PAR1"
+
+
+LISTS = [*(f"{s}/_catalog.json" for s in ("bfs", "cso", "dst", "ecb", "hagstofa", "ksh_stadat", "scb", "ssb", "stat_estonia",
+                                          "stat_latvia", "stat_slovenia", "statfin")), "treasury/_treasury_catalog_final.json"]
+MAPS = [f"{s}/_split_map.json" for s in ("census", "ilostat", "istat", "statcan")]
+PARENTS = "defillama/tvl_protocol_shard_parents.parquet"
+STORE_FILES = {**{n: json.dumps([{"id": n, "title": "Größe"}]).encode() for n in LISTS},
+               **{n: json.dumps({n: {"dim": "geo"}}).encode() for n in MAPS}, PARENTS: parquet_of(b"footer")}
+KIND = {**dict.fromkeys(LISTS, "publisher_list"), **dict.fromkeys(MAPS, "split_map"), PARENTS: "shard_parents"}
+
+
+def in_set(rel: str) -> str:
+    return f"files/{KIND[rel]}.{rel.split('/')[0]}{os.path.splitext(rel)[1]}"
+
+
+def test_each_single_file_of_the_store_is_in_the_backup_and_comes_back(live):
+    """The table lists, the split maps and the shard parents: some of them exist on this machine only."""
+    said, into = [], live["tmp"] / "restored"
+    s = br.backup(root=live["root"], sources=br.live_sources(), live=True, writers_stopped=True, min_free=FREE,
+                  log=said.append)
+    files = br.read_manifest(s)["files"]
+    held = {f["name"]: f["sha256"] for f in files}
+    assert len(STORE_FILES) == len(br.STORE_FILES) == len(br.STORE_FILE_AT) == 18
+    for rel, content in STORE_FILES.items():
+        assert held[in_set(rel)] == hashlib.sha256(content).hexdigest()
+        assert pathlib.Path(s, *in_set(rel).split("/")).read_bytes() == content
+    names = [f["name"] for f in files]
+    assert names.index(br.CATALOGUE) > max(names.index(in_set(rel)) for rel in STORE_FILES)
+    br.restore(set_dir=s, into=str(into), min_free=FREE, log=said.append)
+    assert tree_of(into / "files" / "clean_full") == STORE_FILES, "each under its own name in the folder of its source"
+    assert not any("ATTENTION" in x for x in said) and "left_out" not in last_line(live["root"])
+    assert br.status(live["root"], 30, lambda *_: None) is True
+
+
+@pytest.mark.parametrize("rel", ["dst/_catalog.json", "treasury/_treasury_catalog_final.json", "istat/_split_map.json", PARENTS])
+@pytest.mark.parametrize("content, why", [
+    (None, "missing"), (b"", "empty"), (b" \n", "empty"), ("cut", "damaged"), ("zeros", "damaged")])
+def test_a_single_file_that_is_missing_damaged_or_empty_is_an_alarm_and_the_set_is_made(live, monkeypatch, capsys, rel,
+                                                                                       content, why):
+    path = live["data"] / "clean_full" / rel
+    good = STORE_FILES[rel]
+    path.unlink()
+    if content is not None:
+        path.write_bytes({"cut": good[:-3], "zeros": b"\0" * len(good)}.get(content, content))
+    said = []
+    s = br.backup(root=live["root"], sources=br.live_sources(), live=True, writers_stopped=True, min_free=FREE,
+                  log=said.append)
+    m, line = json.loads(pathlib.Path(s, br.MANIFEST).read_text()), last_line(live["root"])
+    ((kind, (entry,)),) = m["left_out"].items()
+    assert kind == KIND[rel] and entry["path"] == rel and entry["why"].split(":")[0] == why
+    assert line["result"] == "OK" and line["left_out"] == {kind: 1}
+    assert len([x for x in said if f"ATTENTION: {br.LEFT_OUT}" in x]) == 1
+    assert in_set(rel) not in {f["name"] for f in m["files"]} and not pathlib.Path(s, *in_set(rel).split("/")).exists()
+    said.clear()
+    br.restore(set_dir=s, into=str(live["tmp"] / "restored"), min_free=FREE, log=said.append)
+    assert tree_of(live["tmp"] / "restored" / "files" / "clean_full") == {k: v for k, v in STORE_FILES.items() if k != rel}
+    (loud,) = [x for x in said if f"ATTENTION: {br.LEFT_OUT}" in x]
+    assert json.dumps(rel) in loud, "the restore says which file is missing"
+    monkeypatch.setenv(br.ROOT_SETTING, live["root"])
+    capsys.readouterr()
+    assert br.main(["status", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["alarms"] == ["files_left_out"]
+    path.write_bytes(good)                               # it is back: the next set ends the alarm
+    night(live)
+    assert br.status(live["root"], 30, lambda *_: None) is True
+
+
+@pytest.mark.parametrize("raw, name, why", [
+    (b"[]", "a.json", "empty"), (b"{}", "a.json", "empty"), (b"null", "a.json", "empty"), (b"[1]", "a.json", None),
+    (b"\xef\xbb\xbf[1]", "a.json", None), (b"<html>", "a.json", "damaged: no JSON"), (b"[deep", "a.json", "damaged: no JSON"),
+    (parquet_of(b"f"), "a.parquet", None), (parquet_of(b"f")[:-1], "a.parquet", "damaged: no whole parquet file"),
+    (b"PAR1PAR1", "a.parquet", "damaged: no whole parquet file"), (b"[1]", "a.parquet", "damaged: no whole parquet file"),
+    (b"PAR1" + (99).to_bytes(4, "little") + b"PAR1", "a.parquet", "damaged: no whole parquet file")])
+def test_what_is_a_whole_file_with_something_in_it(tmp_path, raw, name, why):
+    (tmp_path / name).write_bytes(b"[" * 200_000 if raw == b"[deep" else raw)
+    assert br.content_fault(str(tmp_path / name)) == why
+
+
+def test_the_single_files_count_for_the_free_space(live, monkeypatch):
+    (live["data"] / "clean_full" / "ecb" / "_catalog.json").write_bytes(b"[" + b" " * 50_000_000 + b"1]")
+    monkeypatch.setattr(br, "free_bytes", lambda p: 40_000_000)
+    with pytest.raises(br.Skipped, match="Nothing was copied"):
+        night(live)
+
+
+def test_a_single_file_that_changes_in_the_set_is_found(live, monkeypatch):
+    real_copy = br.copy_hashed
+
+    def copy(src, dst, tick, whole=False):
+        got = real_copy(src, dst, tick, whole)
+        if "publisher_list.dst" in str(dst):
+            pathlib.Path(dst).write_bytes(b'["another"]')
+        return got
+    monkeypatch.setattr(br, "copy_hashed", copy)
+    with pytest.raises(br.Failed, match="publisher_list.dst.json: the copy reads back differently"):
+        night(live)
+    monkeypatch.undo()
+
+
+def test_a_damaged_single_file_of_a_set_is_never_restored(live):
+    s = night(live)
+    p = pathlib.Path(s, "files", "split_map.istat.json")
+    p.write_bytes(p.read_bytes().replace(b"geo", b"uom"))
+    with pytest.raises(br.Failed, match="split_map.istat.json is not the file that was backed up"):
+        br.restore(set_dir=s, into=str(live["tmp"] / "restored"), min_free=FREE, log=lambda *_: None)
+    assert not (live["tmp"] / "restored").exists()
+
+
+def test_a_fault_of_the_backup_disk_at_a_single_file_fails_the_run(live, monkeypatch):
+    def opened(p, mode="r", *a, **kw):
+        if mode == "xb" and "publisher_list." in str(p):
+            raise OSError(5, "planted: the target disk")
+        return open(p, mode, *a, **kw)
+    monkeypatch.setattr(br, "open", opened, raising=False)
+    with pytest.raises(OSError, match="the target disk"):
+        night(live)
+    assert last_line(live["root"])["result"] == "FAILED" and br.sets(live["root"]) == []
+
+
+def test_the_single_files_can_be_given_by_hand_and_the_live_ones_need_live(live, capsys, monkeypatch):
+    monkeypatch.setenv(br.ROOT_SETTING, live["root"])
+    args = ["backup", "--min-free-gb", "0", "--catalogue", live["catalogue"], "--state", live["state"],
+            "--index", live["index"]]
+    assert br.main([*args, "--store", str(live["data"] / "clean_full")]) == 2 and "LIVE place" in capsys.readouterr().out
+    given = live["tmp"] / "given"
+    (given / "dst").mkdir(parents=True)
+    (given / "dst" / "_catalog.json").write_bytes(b"[1]")
+    assert br.main([*args, "--store", str(given)]) == 0
+    assert last_line(live["root"])["left_out"] == {"publisher_list": 12, "split_map": 4, "shard_parents": 1}
+    capsys.readouterr()
+    assert br.main(args) == 0 and "ATTENTION" not in capsys.readouterr().out, "no store was given: nothing is said"
 
 
 def held_record(set_dir):

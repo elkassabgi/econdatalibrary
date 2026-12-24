@@ -13,6 +13,12 @@ WHAT A BACKUP SET HOLDS (one folder, <root>/set-<UTC stamp>-<kind>/):
                       the files back under their own names in files/value_check/. When the folder or one of the two
                       files that must be there is missing, the backup is still made; it says so loudly, and status is
                       an alarm until a set has them. (baseline.prev is there only after the second saved check.)
+  files/<kind>.<source>.*  single files of the parquet store that nobody can make again exactly, by fixed name
+                      (STORE_FILES): publisher_list = the publisher's list of tables that a source was read from;
+                      split_map = the recorded choice that cuts a table into its public parts, without which no CSV of a
+                      part can be made; shard_parents = the parents of the parts of a table. restore puts each back as
+                      files/clean_full/<source>/<its own name>. One that is missing, damaged or empty is not in the set;
+                      it is loud like an entry of the next two folders that cannot be saved (left_out, an alarm).
   files/superseded.*  the replaced editions that later builds keep in <data>/_superseded/ (not served), and
   files/unrecorded.*  the notes of passes that died, in unrecorded/ beside state.db (updater/unrecorded.py). A run writes
                       state and notes under the writer lock, so with --live after the cutover both are of one moment.
@@ -25,7 +31,7 @@ WHAT A BACKUP SET HOLDS (one folder, <root>/set-<UTC stamp>-<kind>/):
                       until a set has every file, and restore names what the set lacks.
   manifest.json       size, sha256, row counts and times of each file. Written last: no manifest = no backup.
 It does NOT hold the blob store's content files (objects/, content-addressed, never changed after they are written)
-or the parquet store. The off-machine backup copies those as plain files.
+or the rest of the parquet store. The off-machine backup copies those as plain files.
 
 HOW IT STAYS CONSISTENT WHILE THE SERVICE RUNS
   * SQLite backup API from ONE read transaction per database - never a file copy (R1176, R1306). The rows of
@@ -50,7 +56,8 @@ too_old, damaged, future, value_check_missing, files_left_out, last_run_not_ok, 
 folder_unreadable, log_unreadable. The exit codes are those of status.
 
 PURGES. A source that is removed lives in these places of a set too: the databases, the two folders above
-(files/_superseded/ and files/unrecorded/ of a restore) and the value check's record. The live _superseded/<source>/ and
+(files/_superseded/ and files/unrecorded/ of a restore), files/clean_full/<source>/ and the value check's record. Its
+lines in STORE_FILES go too, or each later set has the alarm. The live _superseded/<source>/ and
 the source's notes in unrecorded/ belong on the list of places that a purge clears. <STATE_DIR>/_superseded (old state
 files of updater/run.py) is another folder and is not in a set.
 
@@ -116,7 +123,17 @@ VALUE_CHECK_IN_SET = "value_check."          # flat in files/, because a set has
 # Folders that are saved with every file in them: role -> the folder's name in a restore. In the set a file is
 # files/<role>.<number>, and the manifest has its path in the folder.
 FOLDERS = {"superseded": "_superseded", "unrecorded": "unrecorded"}
-LEFT_OUT = "THE SET DOES NOT HOLD EVERY FILE OF THE FOLDERS superseded AND unrecorded"
+# THE ONE LIST of the single files of <data>/clean_full/ that a set holds: (kind, source, file name), .json or .parquet.
+# One more file is one more line. A kind is a word of a-z and _ that is no key of FOLDERS.
+STORE_FILES = (
+    *(("publisher_list", s, "_catalog.json") for s in ("bfs", "cso", "dst", "ecb", "hagstofa", "ksh_stadat", "scb", "ssb",
+                                                       "stat_estonia", "stat_latvia", "stat_slovenia", "statfin")),
+    ("publisher_list", "treasury", "_treasury_catalog_final.json"),
+    *(("split_map", s, "_split_map.json") for s in ("census", "ilostat", "istat", "statcan")),
+    ("shard_parents", "defillama", "tvl_protocol_shard_parents.parquet"),
+)
+STORE_FILE_AT = {f"files/{kind}.{s}{os.path.splitext(n)[1]}": (kind, s, n) for kind, s, n in STORE_FILES}
+LEFT_OUT = "THE SET DOES NOT HOLD EVERY FILE THAT IT SHOULD HOLD"
 NUMBERED = re.compile(rf"files/({'|'.join(FOLDERS)})\.\d+")
 SET_NAME = re.compile(r"^set-(\d{8}T\d{6}Z)-(nightly|pinned|copy)$")
 PARTIAL, EXPIRED = ".partial", ".expired"
@@ -359,6 +376,7 @@ def live_sources() -> dict:
     return {"catalogue": catalog_path.BUILD_PATH, "state": os.path.join(catalog_path.LIVE_STATE_DIR, "state.db"),
             "index": os.path.join(blob_store_root(), "index.db"),
             "statcan": os.path.join(os.path.dirname(catalog_path.BUILD_PATH), "clean_full", "statcan"),
+            "store": os.path.join(os.path.dirname(catalog_path.BUILD_PATH), "clean_full"),
             "value_check": os.path.join(catalog_path.LIVE_STATE_DIR, "value_check"),
             "superseded": os.path.join(os.path.dirname(catalog_path.BUILD_PATH), "_superseded"),
             "unrecorded": os.path.join(catalog_path.LIVE_STATE_DIR, "unrecorded"),
@@ -423,8 +441,9 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
            end: dt.datetime | None = None, lock_wait: float = 14_400.0, min_free: int = 50 * GB,
            rate_mb_s: float = DEFAULT_RATE_MB_S, parquets: bool = False, log=print) -> str:
     """Make one backup set; returns its folder. `sources`: catalogue, state, index, and optionally statcan (the
-    folder of the lane's files), value_check (the folder of its record), superseded (the folder of the replaced
-    editions), unrecorded (the folder of the notes of dead passes), removal_log and extra {name: path}."""
+    folder of the lane's files), store (the folder that has a folder for each source: STORE_FILES), value_check (the
+    folder of its record), superseded (the folder of the replaced editions), unrecorded (the folder of the notes of dead
+    passes), removal_log and extra {name: path}."""
     root = not_live(root, "the backup folder")
     if live:
         writers_are_held(writers_stopped)
@@ -432,7 +451,7 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
             raise Refused("the statcan parquets are large, and the statcan lane cannot replace a file while this reads "
                           "it: stop the lane first and then add --writers-stopped")
     else:
-        for role in ("catalogue", "state", "index", "statcan", "value_check", *FOLDERS, "removal_log"):
+        for role in ("catalogue", "state", "index", "statcan", "store", "value_check", *FOLDERS, "removal_log"):
             if sources.get(role):
                 not_live(sources[role], f"{role} (use --live for the live service)")
     extra = sources.get("extra") or {}
@@ -461,6 +480,7 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
             plain = _plain_files(sources, parquets)
             need = sum(_db_bytes(p) for _r, _n, p in dbs) + sum(os.path.getsize(p) for _n, p in plain)
             need += sum(size for role in FOLDERS for _n, _p, size in every_file(sources.get(role))[0])
+            need += sum(os.path.getsize(p) for _n, _k, _r, p in _store_files(sources) if os.path.isfile(p))
             free = free_bytes(root)
             log(f"to copy {need / GB:.2f} GB; free {free / GB:.1f} GB; {min_free / GB:.0f} GB must stay free")
             if free - need < min_free:
@@ -497,6 +517,18 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
                     n, sha = copy_hashed(path, os.path.join(partial, "files", name), tick,
                                          whole=not name.endswith(".parquet"))
                     files.append({"name": f"files/{name}", "bytes": n, "sha256": sha})
+                for name, what, rel, path in _store_files(sources):
+                    copy = os.path.join(partial, *name.split("/"))
+                    try:
+                        n, sha = copy_hashed(path, copy, tick, whole=True)
+                        why = content_fault(copy)        # of the copy: the file itself can change in between
+                    except Unreadable as e:              # as below: only the source, never the backup disk
+                        why = "missing" if isinstance(e.__cause__, FileNotFoundError) else type(e.__cause__).__name__
+                    if why:
+                        _forget(copy)
+                        left_out.setdefault(what, []).append({"path": rel, "why": why})
+                    else:
+                        files.append({"name": name, "bytes": n, "sha256": sha})
                 # Listed again: the wait for the lock can be hours, and each file that is there now belongs in the set.
                 for role in FOLDERS:
                     found, bad = every_file(sources.get(role))
@@ -527,7 +559,7 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
                     log(f"copied {role} in {files[-1]['copy_s']} s")
                 locked = time.monotonic() - locked
             for f in files:                              # the lock is free: only this run's files are read now
-                if "path" in f and sha256_file(os.path.join(partial, *f["name"].split("/")), tick) != f["sha256"]:
+                if ("path" in f or f["name"] in STORE_FILE_AT) and sha256_file(os.path.join(partial, *f["name"].split("/")), tick) != f["sha256"]:
                     raise Failed(f"{f['name']}: the copy reads back differently: check the disk")
                 if "counts" in f:
                     t0 = time.monotonic()
@@ -593,6 +625,28 @@ def _plain_files(sources: dict, parquets: bool) -> list[tuple[str, str]]:
     elif parquets:
         raise Refused("--statcan-parquets needs the statcan folder")
     return out
+
+
+def _store_files(sources: dict) -> list[tuple[str, str, str, str]]:
+    """(name in the set, kind, <source>/<file name>, full path) of each of STORE_FILES. None when no store was given."""
+    store = sources.get("store")
+    return [(name, kind, f"{s}/{n}", os.path.join(store, s, n)) for name, (kind, s, n) in STORE_FILE_AT.items() if store]
+
+
+def content_fault(path: str) -> str | None:
+    """None for a .json or .parquet file that is whole and has something in it. A file that was cut off, or that was only
+    made, is no copy worth having, and in a restore it would take the place of a good one."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    if not raw.strip():
+        return "empty"
+    if path.endswith(".parquet"):                        # both ends, and the footer lies inside the file
+        whole = raw[:4] == raw[-4:] == b"PAR1" and 0 < int.from_bytes(raw[-8:-4], "little") <= len(raw) - 12
+        return None if whole else "damaged: no whole parquet file"
+    try:
+        return None if json.loads(raw) else "empty"
+    except (ValueError, RecursionError):
+        return "damaged: no JSON"
 
 
 def every_file(folder: str | None) -> tuple[list[tuple[str, str, int]], list[dict]]:
@@ -876,9 +930,12 @@ def status_json(max_age_hours: float) -> int:
 # ---- restore ---------------------------------------------------------------------------------------------
 def restored_path(into: str, name: str, path: str | None = None) -> str:
     """Where a file of the set goes: the blob index gets the name and folder a blob store root has, the value check's
-    record the folder and the names that updater/value_check.py reads, and a numbered file its own path in its folder."""
+    record the folder and the names that updater/value_check.py reads, a file of STORE_FILES its source's folder and its
+    own name, and a numbered file its own path in its folder."""
     if path is not None:
         return os.path.join(into, "files", FOLDERS[NUMBERED.fullmatch(name).group(1)], *path.split("/"))
+    if name in STORE_FILE_AT:
+        return os.path.join(into, "files", "clean_full", *STORE_FILE_AT[name][1:])
     record = f"files/{VALUE_CHECK_IN_SET}"
     if name.startswith(record):
         return os.path.join(into, "files", "value_check", name[len(record):])
@@ -1171,7 +1228,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--live", action="store_true", help="back up this machine's live service, under the writer lock")
     b.add_argument("--writers-stopped", action="store_true", help="you stopped the old writers (before the cutover) "
                    "or the statcan lane (after it, for --statcan-parquets)")
-    for n in ("catalogue", "state", "index", "statcan", "value-check", *FOLDERS, "removal-log"):
+    for n in ("catalogue", "state", "index", "statcan", "store", "value-check", *FOLDERS, "removal-log"):
         b.add_argument(f"--{n}", help="a COPY (not with --live)")
     b.add_argument("--extra", action="append", default=[], metavar="NAME=PATH", help="one more SQLite database")
     b.add_argument("--statcan-parquets", action="store_true", help="also copy the statcan parquets (large); with --live the lane "
@@ -1205,8 +1262,8 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         if a.cmd == "backup":
-            given = {k: getattr(a, k) for k in ("catalogue", "state", "index", "statcan", "value_check", *FOLDERS,
-                                                "removal_log") if getattr(a, k)}
+            given = {k: getattr(a, k) for k in ("catalogue", "state", "index", "statcan", "store", "value_check",
+                                                *FOLDERS, "removal_log") if getattr(a, k)}
             if a.live and given:
                 raise Refused("--live uses the live places only: do not give a path with it")
             if not a.live and not {"catalogue", "state", "index"} <= given.keys():
