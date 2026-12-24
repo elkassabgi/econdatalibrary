@@ -111,6 +111,8 @@ def test_1_a_real_change_is_derived_and_nothing_else(imf, name):
     change, want = CHANGES[name]
     change(imf.data)
     assert imf.turn() == ("ok", want)
+    said = imf.rig.state.get_unit(SRC, "_all")["last_error"] or ""
+    assert "owed by an earlier pass" not in said, "the change is of this pass"
     assert {r: imf.store()[r] for r in imf.data} == imf.data, "the store holds what IMF publishes now"
     assert imf.turn() == ("no_change", set()), "and it is reported once"
 
@@ -156,7 +158,10 @@ def test_2_a_value_that_imf_removes_stays_stored_and_is_counted_not_booked(imf, 
 def test_2b_a_moved_key_dimension_is_refused_and_nothing_is_merged(imf, dims):
     before = open(imf.path, "rb").read()
     imf.dims = dims
-    imf.data = {(k.replace(".Q.", ".Q.."), d): v for (k, d), v in imf.data.items()}
+    if len(dims) == len(DIMS):                               # only the name shows it: the keys have as many parts as before
+        imf.data[(A, D3)] = 5.0
+    else:
+        imf.data = {(k.replace(".Q.", ".Q.."), d): v for (k, d), v in imf.data.items()}
     status, derived = imf.turn()
     assert (status, derived) == ("partial", set())
     assert open(imf.path, "rb").read() == before

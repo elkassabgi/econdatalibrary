@@ -250,6 +250,7 @@ def test_the_check_before_the_write_counts_only_what_it_compared(rig, capsys):
     assert "verify: 1/1 byte-identical to the resolver; 2 of the sample" in capsys.readouterr().out
     rig.ids = {"eia:PET.GONE"}
     assert rig.run("--rewrite", "--verify", "9") == 1 and rig.put == {}
+    assert "REFUSING to write" in capsys.readouterr().out, "nothing compared is not a pass; the 1 above comes also from the row"
 
 
 def test_it_stops_when_the_store_does_not_answer(rig, capsys):
