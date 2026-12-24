@@ -14,10 +14,24 @@ Everything that determines a series_key is REUSED from jobs.ingest_ember (enumer
 current_csvs, dataset_id, download_bytes, read_csv_bytes, route) so the fetcher and the first-pass
 ingest agree byte-for-byte. Store I/O via blob (R36); sidecar lives on the STORE, not the runner.
 
+THE PUBLIC SERIES (2026-12-24). All 60 resolve from two stored files, yearly_ and
+monthly_full_release_long_format. On 2026-11-02 Ember replaced those files by a one-row notice with a new
+address; this fetcher called the notice "empty", stored its stamp and said ok, and the series stood still.
+Now the global release files feed the two stored files (ig.RELEASE_FEEDS) under the old series_key values, with a
+stamp of their own in the sidecar ("feed:<dataset id>"). A notice is good only when it names the file that we read
+instead; every other notice, a file without a data row, and a held file that parses to 0 rows are
+named errors, with the new address, on each pass until somebody acts.
+
+What the two stored files hold now: every measure that Ember still gives under the same name follows the new
+edition (61 of 66 yearly, 47 of 51 monthly). "Gas and Other Fossil", demand per capita and the day-ahead price have no
+successor column; their rows stay at the edition of 2026-07-24 and the log counts them. No public series reads them.
+The release files are also stored as wide files of their own: the same data twice, do not count both. The
+europe_ and us_ long-format files stopped on the same day; no public series reads them, nor the India and price files.
+
 HONEST-STATUS: listing failure -> TransientError (partial, retried, data kept). A per-object download/
 parse failure -> transient_unit for that object (others still publish). A changed object that parses
-to ZERO rows -> structural_unit and its vintage is NOT advanced (a parser break re-surfaces instead of
-being sealed in). Cursors are emitted for every merged series (R41).
+to ZERO rows -> the same, and its vintage is NOT advanced (a break re-surfaces instead of
+being sealed in). Not structural_unit: finalize raises on it, and the CSVs of the merged files would not be made. Cursors are emitted for every merged series (R41).
 """
 from __future__ import annotations
 import hashlib
@@ -41,6 +55,16 @@ BUDGET_MIN = 20
 SOURCE = "ember"
 DEDUP = ("series_key", "obs_date")
 SIDECAR = "_bulk_vintages.json"      # {dataset_id: "updated|size"} — blob-routed
+FEED_RULE = "feed1"                  # part of the probe text: a new rule here makes the next check read the files again
+FEED = "feed:"                       # sidecar key of a feed: FEED + dataset id of the release file
+# An object this small is read on each pass, also when its stamp did not move: Ember's notices have 320 to 325
+# bytes, and six of them were stored as "seen" before this fetcher could read a notice.
+NOTICE_BYTES = 1_000
+# Places of the public monthly series (the yearly ones have all places of the resolver).
+_PUBLIC_MONTHLY_GEO = ("WORLD", "EU", "USA")
+# A stored row of a public series that the new edition does not have is an error until a person looked:
+# {(file stem, series_key, "YYYY-MM-DD"): "the proof"}. Empty: 0 such rows on 2026-12-24.
+_ONLY_OURS_PROVEN: dict = {}
 # the dimension columns write_parquet may emit, in its exact order
 _DIM_COLS = ("geography", "area", "state", "category", "subcategory",
              "variable", "unit", "dimension", "series")
@@ -79,7 +103,7 @@ def current_vintage(unit) -> str | None:
     h = hashlib.sha256()
     for o in sorted(csvs, key=lambda x: x.get("name", "")):
         h.update(f"{o.get('name','')}={_vintage(o)};".encode())
-    return f"ember:{h.hexdigest()[:16]}"
+    return f"ember:{FEED_RULE}:{h.hexdigest()[:16]}"
 
 
 def _load_sidecar(out_dir) -> dict:
@@ -119,6 +143,47 @@ def _series_maxes(tbl):
     return {k: v.isoformat() for k, v in out.items()}
 
 
+def public_keys(stem: str) -> set:
+    """The series_key values of the public series that the resolver reads from this file, from ITS tables."""
+    import core.derive_csv  # noqa: F401,PLC0415 - puts clients/python on sys.path
+    from econdl import _resolve as _r                                   # noqa: PLC0415
+    out = set()
+    for freq, fname in _r._EMBER_FILE.items():
+        if fname != stem + ".parquet":
+            continue
+        for geo, native in _r._EMBER_GEO.items():
+            if freq == "M" and geo not in _PUBLIC_MONTHLY_GEO:
+                continue
+            out |= {"|".join((native, *dims)) for dims in _r._EMBER_METRICS[freq].values()}
+    return out
+
+
+def _held(path: str) -> list:
+    """[(series_key, "YYYY-MM-DD")] of the stored file."""
+    if not blob.exists(path):
+        return []
+    old = blob.read_table(path, columns=["series_key", "obs_date"])
+    return [(k, str(d)) for k, d in zip(old.column("series_key").to_pylist(), old.column("obs_date").to_pylist())]
+
+
+def _only_ours(held: list, stem: str, rows: list) -> tuple[list, dict]:
+    """The stored rows that the new edition does not have: (those of public series, without the proven ones;
+    {measure: [number, newest date]} of the others)."""
+    new = {(r["series_key"], str(r["obs_date"])) for r in rows}
+    public = public_keys(stem)
+    lost, other = [], {}
+    for k, d in held:
+        if (k, d) in new:
+            continue
+        if k in public:
+            if (stem, k, d) not in _ONLY_OURS_PROVEN:
+                lost.append((k, d))
+        else:
+            n = other.setdefault(k.split("|", 1)[-1], [0, ""])
+            n[0], n[1] = n[0] + 1, max(n[1], d)
+    return sorted(lost), other
+
+
 def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
@@ -139,16 +204,118 @@ def update(unit, since) -> Result:
     maxd = None
     published = 0
     dl = Deadline(minutes=BUDGET_MIN)
+    objects = {o["name"] for o in csvs if o.get("name")}
+    listed = {ig.dataset_id(n) for n in objects}
+    fed_by = {stem: ds for ds, stem in ig.RELEASE_FEEDS.items()}       # our file -> the release file that feeds it
+    data_again: set = set()                                            # listed old files that are data, not a notice
 
-    for obj in csvs:
+    def _publish(label: str, path: str, rows: list, always=frozenset()) -> bool:
+        """Merge one file and book it. False: refused by a merge guard, stored rows kept. `always`: keys to report as
+        changed whatever the merge found."""
+        nonlocal published, maxd, changed
+        tbl = _rows_to_table(rows)
+        before = blob.row_count(path) if blob.exists(path) else 0
+        try:
+            n, md, ch = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP,
+                                              report_changed_keys=True,
+                                              changed_keys_cap=max(tbl.num_rows, 1))
+        except DefinitiveError as e:
+            # a never-shrink/guard trip on ONE dataset must not abort the whole source —
+            # but say WHICH dataset and WHICH guard, or the survival is untraceable
+            tally.transient_unit(f"{label}: merge guard — {str(e)[-60:]}")
+            return False
+        last = _series_maxes(tbl)
+        ch = {**{k: last[k] for k in always if k in last}, **ch}
+        published += n
+        if n - before > 0:
+            tally.added_unit(n - before)
+        elif ch:
+            # REVISED, NOT EMPTY (review R1125): no row was added, but the merge changed served
+            # values. Booked empty, the pass read `no_change`, the CSV phase never ran, and the
+            # sidecar (advanced by the caller) made the next pass skip the file - the old value stayed served.
+            tally.revised_unit(label)
+        else:
+            tally.added_unit(0)
+        cursors.update(last)
+        if changed is not None:
+            stem = os.path.basename(path)[:-len(".parquet")]
+            changed.update((f"{stem}:{k}", v) for k, v in ch.items())
+            if len(changed) > merge.CHANGED_KEYS_CAP:
+                print(f"[ember] changed keys passed {merge.CHANGED_KEYS_CAP:,} this run (at {label}) - "
+                      f"reporting the changed set as UNKNOWN (cursor_cap_hit); a full re-derive is "
+                      f"owed", flush=True)
+                changed = None
+        if md and (maxd is None or str(md) > str(maxd)):
+            maxd = md
+        return True
+
+    def _feed(ds_id: str, df, cur_v: str) -> None:
+        """Carry on the stored long-format file, and with it the public series, from the new release file."""
+        stem = ig.RELEASE_FEEDS[ds_id]
+        path = os.path.join(out_dir, stem + ".parquet")
+        held = _held(path)
+        try:
+            measures = ig.release_measures(df, {k.split("|", 1)[-1] for k, _d in held})
+            rows = ig.release_to_long(df, measures)
+        except Exception as e:                                   # noqa: BLE001
+            tally.transient_unit(f"{stem} from {ds_id}: {type(e).__name__} {str(e)[:90]}")
+            return
+        have = {r["series_key"] for r in rows}
+        absent = sorted(public_keys(stem) - have)
+        lost, other = _only_ours(held, stem, rows)
+        for m, (n, newest) in sorted(other.items()):
+            print(f"[ember] {stem}: {n} stored row(s) of series that are not public are not in the new edition, "
+                  f"kept: {m}, newest {newest}", flush=True)
+        for k, d in lost:
+            print(f"[ember] {stem}: only ours, kept: {k} {d}", flush=True)
+        # A pass can stop between this merge and the stamps, which are saved at its end. Then the next merge finds
+        # nothing new, and the CSVs would stay old. So a feed without its stamp reports all its public series.
+        ok = bool(rows) and _publish(f"{stem} from {ds_id}", path, rows, always=public_keys(stem))
+        if absent or lost:
+            tally.transient_unit(f"{stem}: the new edition lacks {len(absent)} public series and {len(lost)} stored "
+                                 f"row(s) of public series, stored rows kept; first: "
+                                 f"{(absent + [f'{k} {d}' for k, d in lost])[0]}")
+        elif ok:
+            sidecar[FEED + ds_id] = cur_v      # advance ONLY after a clean publish that lost nothing
+
+    def _notice(ds_id: str, addr: str, cur_v: str) -> None:
+        """Ember replaced this file by a notice. Good only when we read the file that it names."""
+        name = ig.notice_object(addr)
+        new_ds = ig.dataset_id(name) if name in objects else ""
+        want = fed_by.get(ds_id)
+        if new_ds and (want is None or new_ds == want):
+            print(f"[ember] {ds_id}: ended by Ember, we read {new_ds} instead", flush=True)
+            sidecar[ds_id] = cur_v
+            return
+        tally.transient_unit(f"{ds_id}: Ember replaced this file, new address {addr or 'not given'}; "
+                             f"we do not read it, stored rows kept")
+
+    # The files that feed the public series come first, so the budget cannot stop before them.
+    for obj in sorted(csvs, key=lambda o: ig.dataset_id(o.get("name") or "") not in ig.RELEASE_FEEDS):
         key = obj.get("name")
         if not key:
             continue
         ds_id = ig.dataset_id(key)
         path = os.path.join(out_dir, ds_id.replace("/", "__") + ".parquet")
         cur_v = _vintage(obj)
-        # unchanged AND already held -> skip entirely (not counted; it is up to date)
-        if sidecar.get(ds_id) == cur_v and blob.exists(path):
+        unchanged = sidecar.get(ds_id) == cur_v and blob.exists(path)
+        feed_due = ds_id in ig.RELEASE_FEEDS and not (
+            sidecar.get(FEED + ds_id) == cur_v
+            and blob.exists(os.path.join(out_dir, ig.RELEASE_FEEDS[ds_id] + ".parquet")))
+        # unchanged AND already held -> skip entirely (not counted; it is up to date), but look
+        # into a file that is small enough to be a notice
+        if unchanged and not feed_due:
+            if int(obj.get("size") or 0) <= NOTICE_BYTES:
+                try:
+                    addr = ig.notice_address(ig.read_csv_bytes(ig.download_bytes(sess, key)))
+                except Exception as e:                           # noqa: BLE001
+                    tally.transient_unit(f"{ds_id}: {type(e).__name__} {str(e)[:60]}")
+                    continue
+                if addr is not None:
+                    _notice(ds_id, addr, cur_v)
+                    continue
+            if ds_id in fed_by:
+                data_again.add(ds_id)
             continue
 
         # Budget checked AFTER the unchanged-skip: an already-current dataset costs no
@@ -162,6 +329,21 @@ def update(unit, since) -> Result:
         try:
             raw = ig.download_bytes(sess, key)
             df = ig.read_csv_bytes(raw)
+            addr = ig.notice_address(df)
+            if addr is not None:
+                _notice(ds_id, addr, cur_v)
+                continue
+            if feed_due:
+                _feed(ds_id, df, cur_v)
+            if unchanged:
+                continue
+            if ds_id in fed_by:
+                data_again.add(ds_id)
+                if fed_by[ds_id] in listed:
+                    # Two files for the same public series: a merge of both would mix two editions.
+                    tally.transient_unit(f"{ds_id}: is a data file again, while {fed_by[ds_id]} feeds its series; "
+                                         f"not merged, a person must choose")
+                    continue
             family, rows = ig.route(ds_id, df)
         except Exception as e:                                   # noqa: BLE001
             # This catch spans download, CSV parse AND routing, so the exception TYPE is the
@@ -172,7 +354,11 @@ def update(unit, since) -> Result:
             continue
 
         if not rows:
-            if family == "unparsed":
+            no_data = not len(df)
+            if no_data or blob.exists(path):
+                tally.transient_unit(f"{ds_id}: {'no data row in the file' if no_data else 'parsed to 0 rows'}"
+                                     f"{', stored rows kept' if blob.exists(path) else ''}")
+            elif family == "unparsed":
                 # route() matched NO parser family: this object is not one of Ember's data CSVs
                 # (the first-pass ingest skips these too — it produced 58 parquets from 90 CSVs).
                 # That is a legitimate empty, NOT a break. Advance the vintage so we don't
@@ -190,41 +376,14 @@ def update(unit, since) -> Result:
                 tally.empty_unit()
             continue
 
-        tbl = _rows_to_table(rows)
-        before = blob.row_count(path) if blob.exists(path) else 0
-        try:
-            n, md, ch = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP,
-                                              report_changed_keys=True,
-                                              changed_keys_cap=max(tbl.num_rows, 1))
-        except DefinitiveError as e:
-            # a never-shrink/guard trip on ONE dataset must not abort the whole source —
-            # but say WHICH dataset and WHICH guard, or the survival is untraceable
-            tally.transient_unit(f"{ds_id}: merge guard — {str(e)[-60:]}")
-            continue
+        if _publish(ds_id, path, rows):
+            sidecar[ds_id] = cur_v          # advance ONLY after a clean publish
 
-        published += n
-        if n - before > 0:
-            tally.added_unit(n - before)
-        elif ch:
-            # REVISED, NOT EMPTY (review R1125): no row was added, but the merge changed served
-            # values. Booked empty, the pass read `no_change`, the CSV phase never ran, and the
-            # sidecar (advanced below) made the next pass skip the file - the old value stayed served.
-            tally.revised_unit(ds_id)
-        else:
-            tally.added_unit(0)
-        cursors.update(_series_maxes(tbl))
-        if changed is not None:
-            stem = os.path.basename(path)[:-len(".parquet")]
-            changed.update((f"{stem}:{k}", v) for k, v in ch.items())
-            if len(changed) > merge.CHANGED_KEYS_CAP:
-                print(f"[ember] changed keys passed {merge.CHANGED_KEYS_CAP:,} this run (at {ds_id}) - "
-                      f"reporting the changed set as UNKNOWN (cursor_cap_hit); a full re-derive is "
-                      f"owed", flush=True)
-                changed = None
-        del ch
-        if md and (maxd is None or str(md) > str(maxd)):
-            maxd = md
-        sidecar[ds_id] = cur_v          # advance ONLY after a clean publish
+    for ds_id, stem in ig.RELEASE_FEEDS.items():
+        # Nobody writes a file with public series: the release file left the list and the old one is no data file.
+        if ds_id not in listed and stem not in data_again and blob.exists(os.path.join(out_dir, stem + ".parquet")):
+            tally.transient_unit(f"{stem}: {ds_id} is not in Ember's list, nothing feeds its public series, "
+                                 f"stored rows kept")
 
     _save_sidecar(out_dir, sidecar)
 

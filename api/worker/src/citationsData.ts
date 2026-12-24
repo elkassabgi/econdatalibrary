@@ -42,7 +42,7 @@ export const OWN_CITATIONS: Record<string, { citation_short: string; citation_lo
   },
   "ember": {
     "citation_short": "Ember.",
-    "citation_long": "Ember (electricity data). Retrieved from https://ember-energy.org. Compiled and redistributed by the Elkassabgi Data Library."
+    "citation_long": "Ember (electricity data, global release files). Retrieved from https://ember-energy.org. Compiled and redistributed by the Elkassabgi Data Library."
   },
   "etr": {
     "citation_short": "Institute for Economics & Peace (IEP) — Ecological Threat Report.",
