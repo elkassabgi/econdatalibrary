@@ -20,10 +20,11 @@ HEAD = "GeoFIPS,GeoName,Region,TableName,LineCode,IndustryClassification,Descrip
 FOOT = ('"Note: See the included footnote file."\r\n"CAX1: County test table 1."\r\n'
         '"Last updated: December  2, 2026-- new statistics for 2025."\r\n"U.S. Bureau of Economic Analysis"\r\n')
 HENRY = ' "47079","Henry, TN *",5,CAX1,432,36,"  Electronic, other 1/, 2/ ","Thousands of dollars"'
+EMPTY = HENRY.replace("432", "500").replace("Electronic, other", "Paper")
 US = ' "00000","United States", ,CAX1,3,"...","Income ","Dollars"'
 MEMBER = "CAX1__ALL_AREAS_2021_2025.csv"
 YEARS = "2021,2022,2023,2024,2025"
-GOOD = f"{HEAD},{YEARS}\r\n{US},1,2,3,4,5\r\n{HENRY},(D),0,(*),\"1,200.5\",(NA)\r\n{HENRY.replace('432', '9')},(NA),(NA),(D),(NM),(L)\r\n{FOOT}"
+GOOD = f"{HEAD},{YEARS}\r\n{US},1,2,3,4,5\r\n{HENRY},(D),0,(*),\"1,200.5\",(NA)\r\n{EMPTY},(NA),(NA),(D),(NM),(L)\r\n{FOOT}"
 
 
 def _zip(folder, text=GOOD, member=MEMBER, name="CAX1.zip"):
@@ -44,7 +45,8 @@ def _check_good(M, folder):
                        ("CAX1:432:47079", y[4], None, "(NA)")])
     assert d["series"].to_pylist()[1] == {
         "series_key": "CAX1:432:47079", "geo_fips": "47079", "geo_name": "Henry, TN", "line_code": "432",
-        "description": "Electronic, other", "unit": "Thousands of dollars"}
+        "description": "Electronic, other", "unit": "Thousands of dollars", "parents": "Income",
+        "title": "Electronic, other, Henry, TN, Thousands of dollars (County test table, CAX1)"}
     assert (d["lines"], d["periods"], d["no_number"], d["series"].num_rows) == (3, 5, 1, 2)
     assert d["title"] == "County test table" and d["release"] == "December 2, 2026-- new statistics for 2025."
     assert d["rows"].schema.types == [pa.string(), pa.date32(), pa.float64(), pa.string()]
@@ -66,7 +68,7 @@ BAD = {
     "a word": (",1,2,3,4,5", ",1,2,nan,4,5"),
     "a number that is too large": (",1,2,3,4,5", ",1,2,1e999,4,5"),
     "a field too few": (",1,2,3,4,5", ",1,2,3,4"),
-    "a line twice": (HENRY.replace("432", "9"), HENRY),
+    "a line twice": (EMPTY, HENRY),
     "a line of another table": (US, US.replace("CAX1", "CAX2")),
     "a line code that is no number": (US, US.replace(",3,", ",3a,")),
     "an area code that is too short": (US, US.replace("00000", "0000")),
@@ -77,6 +79,17 @@ BAD = {
     "no release line": ("Last updated", "Updated"),
     "no title line": ('"CAX1: County', '"CAX9: County'),
     "the file ends early": (FOOT, ""),
+    "a decimal comma": (",1,2,3,4,5", ',"1,5",2,3,4,5'),
+    "a comma at a wrong place": ("1,200.5", "12,00.5"),
+    "no unit": ('"Dollars"', '""'),
+    "no description": ('"Income "', '" "'),
+    "a line code with a zero before it": (US, US.replace(",3,", ",03,")),
+    "a line break in a name": ("Henry, TN *", "Henry,\r\n TN *"),
+    "a line with two units": (HENRY + ",(D)", US.replace("00000", "01001").replace("Dollars", "Percent") + ",(D)"),
+    "a line with two names": (HENRY + ",(D)", US.replace("00000", "01001").replace("Income", "Outgo") + ",(D)"),
+    "a line with two depths": (HENRY + ",(D)", US.replace("00000", "01001").replace('"Income', '"  Income') + ",(D)"),
+    "the lines of an area not in order": (HENRY + ",(D)", HENRY.replace("432", "600").replace("Electronic", "Tin") + ",1,2,3,4,5\r\n"
+                                          + HENRY + ",(D)"),
     "data after the notes": (FOOT, FOOT + US + ",1,2,3,4,5\r\n"),
 }
 
@@ -87,6 +100,36 @@ def test_a_file_that_is_not_known_is_refused(tmp_path, name):
     assert GOOD.count(old) >= 1, "the text to change must be there"
     with pytest.raises(R.BadTable):
         R.read_table(_zip(str(tmp_path), GOOD.replace(old, new)), MEMBER)
+
+
+def test_names_of_their_own():
+    m = "Millions"
+    lines = {"1": (0, "Exports", m), "2": (1, "Goods", m), "3": (2, "Other", m), "4": (1, "Services", m), "5": (2, "Other", m),
+             "10": (0, "Imports", m), "11": (1, "Goods", m), "12": (2, "Other", m), "13": (0, "Total", m), "14": (0, "Total", "Percent"),
+             "15": (0, "Rest", m), "16": (0, "rest", m)}
+    got = R.line_names("X", lines)
+    assert {c: got[c][1] for c in lines} == {
+        "1": "Exports", "2": "Goods (Exports)", "3": "Other (Goods, Exports)", "4": "Services", "5": "Other (Services)",
+        "10": "Imports", "11": "Goods (Imports)", "12": "Other (Goods, Imports)", "13": "Total", "14": "Total",
+        "15": "Rest [line 15]", "16": "rest [line 16]"}
+    assert got["3"][0] == "Exports > Goods" and got["12"][0] == "Imports > Goods" and got["13"][0] == ""
+
+
+@pytest.mark.parametrize("member", ["CAX9_ALLAREAS_2021_2025.csv", "CAX9_AL_2021_2025.csv", "CAX1.csv"])
+def test_a_file_name_that_is_not_known_is_refused(tmp_path, member):
+    _zip(str(tmp_path))
+    _zip(str(tmp_path), member="CAX1_AL_2021_2025.csv")              # the file of one state: known
+    _zip(str(tmp_path), member="CAX1__definition.xml")
+    assert list(R.tables(str(tmp_path))) == ["CAX1"]
+    _zip(str(tmp_path), member=member)
+    with pytest.raises(R.BadTable, match="not known"):
+        R.tables(str(tmp_path))
+
+
+def test_a_zip_without_a_table_is_refused(tmp_path):
+    _zip(str(tmp_path), member="CAX1__definition.xml")
+    with pytest.raises(R.BadTable, match="no table"):
+        R.tables(str(tmp_path))
 
 
 def test_a_table_without_a_number_is_refused(tmp_path):
@@ -185,14 +228,28 @@ def _old(folder, rows):
                              "value": pa.array([r[2] for r in rows], pa.float64())}), os.path.join(folder, "CAX1.parquet"))
 
 
-def test_the_build(tmp_path, capsys):
+def test_a_lost_or_a_new_table_stops_the_build(tmp_path, capsys, monkeypatch):
+    zips, out = str(tmp_path / "z"), str(tmp_path / "new")
+    _zip(zips)
+    assert len(R.EXPECTED) == 98
+    for want, text in (({"CAX1", "CAX7"}, "not in the zips: ['CAX7']"), (set(), "not expected: ['CAX1']")):
+        monkeypatch.setattr(R, "EXPECTED", frozenset(want))
+        assert B.main(["--zips", zips, "--out", out]) == 1 and text in capsys.readouterr().out
+        assert not os.path.exists(out)
+
+
+def test_the_build(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(R, "EXPECTED", frozenset(["CAX1"]))
     zips, out, old = (str(tmp_path / x) for x in ("z", "new", "old"))
     _zip(zips)
     _old(old, [("3:00000", 2021, 1.0), ("3:00000", 2022, 2.5), ("432:47079", 2021, 0.0), ("432:47079", 2023, 0.0),
-               ("432:47079", 2025, 7.0), ("9:47079", 2021, 0.0)])
+               ("432:47079", 2025, 7.0), ("9:47079", 2021, 0.0), ("3:00000", 2023, None), ("432:47079", 2021, None)])
+    os.link(os.path.join(old, "CAX1.parquet"), os.path.join(old, "CAX8.parquet"))
     assert B.main(["--zips", zips, "--out", out, "--old", old]) == 0
+    assert "without a new one: ['CAX8']" in capsys.readouterr().out
     b = json.load(open(os.path.join(out, "_build.json"), encoding="utf-8"))["CAX1"]
-    assert b["old"] == {"stored": 6, "same": 2, "other_number": 1, "empty_now": 2, "empty_now_was_not_zero": 1, "not_in_new": 1}
+    assert b["old"] == {"stored": 8, "same": 3, "other_number": 1, "empty_now": 2, "empty_now_was_not_zero": 1, "number_now": 1,
+                        "not_in_new": 1}
     assert (b["lines"], b["periods"], b["series"], b["rows"], b["marks"]) == (3, 5, 2, 10, 2)
     assert b["sha256"] == B.sha256(os.path.join(out, "CAX1.parquet"))
     assert pq.read_table(os.path.join(out, "_series", "CAX1.parquet")).num_rows == 2
@@ -200,7 +257,8 @@ def test_the_build(tmp_path, capsys):
         B.main(["--zips", zips, "--out", out])
 
 
-def test_a_refused_table_or_a_part_leaves_no_build_file(tmp_path, capsys):
+def test_a_refused_table_or_a_part_leaves_no_build_file(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(R, "EXPECTED", frozenset(["CAX1", "CAX2"]))
     zips = str(tmp_path / "z")
     _zip(zips)
     _zip(zips, GOOD.replace("CAX1", "CAX2").replace(",(NM),(L)", ",(NM),(Q)"), MEMBER.replace("CAX1", "CAX2"), "CAX2.zip")
