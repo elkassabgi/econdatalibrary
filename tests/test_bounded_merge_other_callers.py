@@ -38,6 +38,10 @@ FORMS = {
     "statcan_lane report": ("path+copy", SK, dict(dedup_keys=SK, report_changed_keys=True, changed_keys_cap=10_000,
                                                   memory_limit="16GB")),
     "statcan_lane plain": ("path+copy", SK, dict(dedup_keys=SK, memory_limit="16GB")),
+    # The one file of the World Bank (part 6b). Looked at for the new options, none is needed: it is ONE file, so its last row
+    # wins as before; one sort of about 9 million rows needs no key_cuts (the whole pass had a peak of 1.8 GB); it folds the
+    # changed series to indicators itself, after the merge. A row that the file does not have stays in the store.
+    "worldbank_wdi": ("path+copy", SK, dict(dedup_keys=SK, report_changed_keys=True, changed_keys_cap=10_000)),
 }
 
 
@@ -58,7 +62,8 @@ def _callers():
 def test_the_callers_are_these_and_only_unctad_uses_the_new_options():
     got = _callers()
     assert sorted(got) == ["jobs/statcan_lane.py", "updater/strategies/fetchers/_giant.py",
-                           "updater/strategies/fetchers/_unctad.py", "updater/strategies/fetchers/insee_melodi.py"]
+                           "updater/strategies/fetchers/_unctad.py", "updater/strategies/fetchers/insee_melodi.py",
+                           "updater/strategies/fetchers/worldbank_wdi.py"]
     assert [f for f, calls in got.items() if any(c & NEW_OPTIONS for c in calls)] == [
         "updater/strategies/fetchers/_unctad.py"]
     using = [os.path.basename(p) for p in ("eurostat.py", "oecd.py") if "bounded_merge=True" in open(
