@@ -407,6 +407,8 @@ def update(unit, since) -> Result:
                 cap_left_s, cap_margin_s = end_ts - now, margin_s
         return capped_by is not None
 
+    # The exact names: WID lists "AL" (Albania) and "Al" (a header only). On a Windows disk blob.exists("Al.parquet") finds AL.parquet.
+    stored = set(blob.list_parquets(out_dir))
     for k, (fn, country, _mod, _size) in enumerate(sorted(rows), 1):
         path = os.path.join(out_dir, f"{country}.parquet")
 
@@ -430,7 +432,7 @@ def update(unit, since) -> Result:
         owes_all = isinstance(_stamp, str) and (_stamp.startswith(_MERGING)
                                                 or _stamp.endswith(_OWED))
         # "|empty" with a stored parquet is a fault of WID's file, so that country is asked again in each pass.
-        if (_stamp == _base + _EMPTY and not blob.exists(path)) or (_stamp in (_base, _base + _OWED) and blob.exists(path)):
+        if (_stamp == _base + _EMPTY and f"{country}.parquet" not in stored) or (_stamp in (_base, _base + _OWED) and blob.exists(path)):
             if _stamp == _base + _OWED:
                 # TWO-PHASE STAMP, phase 2: merged by an earlier pass that never handed its keys
                 # over. Not downloaded again; its keys go into THIS pass's changed set. Reading the
@@ -534,7 +536,7 @@ def update(unit, since) -> Result:
                         outcome = (f"empty (header only), {len(ch_e):,} owed keys carried, "
                                    f"stamped {'empty owed' if ch_e else 'empty'}")
                         continue
-                    if blob.exists(path):
+                    if f"{country}.parquet" in stored:
                         # We hold rows of it and WID now sends the header only: named, no stamp, asked again.
                         tally.missing_unit(SOURCE, country, "a file with a header only", held=True)
                         outcome = "empty upstream, stored rows kept, no stamp"

@@ -610,6 +610,18 @@ def test_an_owed_header_only_republish_with_an_unreadable_parquet_is_partial(env
     assert _marker(env.out)["AA"] == f"{NEW}|{SIZE}|owed"
 
 
+def test_a_header_only_twin_in_small_letters_is_not_the_country(env):
+    """WID lists AL (rows) and Al (a header only). On a Windows disk both names open AL.parquet, so only the exact name counts."""
+    _setup(env.out, ["AL"])
+    wid._save_done(env.out, {"AL": f"{NEW}|{SIZE}"})
+    env.countries, env.bodies["Al"] = ["AL", "Al"], _Resp("country;variable;percentile;year;value;age;pop\n")
+    res = wid.update(None, None)
+    assert env.fetched == ["Al"] and res.status == "no_change", res
+    assert _marker(env.out)["Al"] == f"{NEW}|{SIZE}|empty"
+    env.fetched.clear()
+    assert wid.update(None, None).status == "no_change" and env.fetched == [], "its empty mark counts: not asked again"
+
+
 def test_a_final_country_republished_header_only_is_named_and_keeps_its_stamp(env):
     """A FINAL stamp owes nothing, so no key is reported. We hold rows of the country, so its empty file is a fault: it is
     named, and it is asked again. Until 2026-12-24 it was stamped "|empty" and the pass was no_change."""
