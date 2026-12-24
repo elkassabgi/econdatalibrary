@@ -57,7 +57,7 @@ RATE = 0.15                  # polite pause between indicator GETs
 # (61 answer "Invalid value"). Measured 2026-12-24: 50 codes and three years are 39,900 rows on two pages in 16 and 21 s,
 # and six indicators asked alone gave the same rows and values (4,788 cells, 0 different).
 BATCH = int(os.environ.get("WDI_BATCH", "50"))
-BATCH_MAX_PAGES = 10         # an answer with more pages is not read: the batch is cut in two
+BATCH_MAX_PAGES = 4          # normal is 2; an answer with more pages is not read: the batch is cut in two
 # Deliberately UNDER the orchestrator's 45-minute per-source cap. A hard kill at 45 min
 # destroys the run (the single end-of-run merge never executes), so the fetcher must yield
 # first and merge what it has. Rotation carries the remainder to the next run.
@@ -203,13 +203,15 @@ def _obs(x: dict, iso2to3: dict):
     return code3, dt.date(yr, 12, 31), v
 
 
-def _fetch_batch(codes: list, date_param: str, iso2to3: dict) -> dict | None:
+def _fetch_batch(codes: list, date_param: str, iso2to3: dict, dl=None) -> dict | str | None:
     """{code: [(country code, date, value), ...]} of one request for many indicators, or None when the answer is not
-    whole: a page did not come, the API refused the request (one bad code refuses all of them), the rows are not as
-    many as the answer says, a row belongs to a code that was not asked, or there are more pages than BATCH_MAX_PAGES.
-    A code without any row is not in the result. It says nothing about a single code: the caller asks again."""
+    whole: a page did not come, the API refused the request (one bad code refuses all of them), the different rows are not
+    as many as the answer says, a row belongs to a code that was not asked, or there are more pages than
+    BATCH_MAX_PAGES. A code without any row is not in the result. It says nothing about a single code: the caller asks
+    again. "stop": the time budget `dl` ended between two pages; nothing of the batch counts as asked. A kill at the
+    unit's time limit would lose the whole pass, because the merge comes once, at the end."""
     want, out = set(codes), {}
-    page, pages, total, n = 1, 1, None, 0
+    page, pages, total, seen = 1, 1, None, set()
     while page <= pages:
         j = _get_json(f"{BASE}/country/all/indicator/{';'.join(codes)}",
                       {"format": "json", "source": WDI_SOURCE_ID, "date": date_param, "per_page": PER_PAGE,
@@ -226,15 +228,17 @@ def _fetch_batch(codes: list, date_param: str, iso2to3: dict) -> dict | None:
             code = (x.get("indicator") or {}).get("id")
             if code not in want:
                 return None
-            n += 1
+            seen.add((code, (x.get("country") or {}).get("id"), x.get("date")))    # a row that comes twice counts once
             rows = out.setdefault(code, [])
             o = _obs(x, iso2to3)
             if o:
                 rows.append(o)
         page += 1
         if page <= pages:
+            if dl is not None and dl.spent():
+                return "stop"
             time.sleep(RATE)
-    return out if n == total else None
+    return out if len(seen) == total else None
 
 
 def _fetch_indicator(code: str, date_param: str, iso2to3: dict, tally: Tally,
@@ -401,7 +405,10 @@ def update(unit, since) -> Result:
         codes = work.pop()
         got, asked = {}, asked + 1
         if len(codes) > 1:
-            got = _fetch_batch(codes, date_param, iso2to3)
+            got = _fetch_batch(codes, date_param, iso2to3, dl)
+            if got == "stop":
+                capped = True
+                break
             if got is None:
                 # Not whole. Two halves: one bad code costs about 12 requests and not 50, and a slow answer gets smaller.
                 half = len(codes) // 2

@@ -116,7 +116,12 @@ def _no_total(codes, page, a):
     return [{"pages": a[0]["pages"]}, a[1]] if len(codes) > 5 else a
 
 
-@pytest.mark.parametrize("spoil", [_short, _stranger, _no_page_2, _no_total])
+def _twice(codes, page, a):
+    """One row comes twice, and another one is missing: the number of rows is right."""
+    return [a[0], a[1][:-1] + [a[1][0]]] if len(codes) > 5 and page == 1 else a
+
+
+@pytest.mark.parametrize("spoil", [_short, _stranger, _no_page_2, _no_total, _twice])
 def test_an_answer_that_is_not_whole_is_not_stored_and_asked_again_smaller(wb, monkeypatch, spoil):
     _a, rows = _one_by_one(wb, monkeypatch)
     wb.spoil = spoil
@@ -134,11 +139,11 @@ def test_an_answer_with_too_many_pages_is_cut_in_two(wb, monkeypatch):
 
 
 def test_the_budget_stops_between_batches_and_the_next_pass_asks_the_rest(wb, monkeypatch):
-    left = [1]
+    left, start = [0], [2]                       # looks at the clock: before a batch, and before each further page
 
     class Clock:
         def __init__(self, minutes):
-            left[0] = 1
+            left[0] = start[0]
 
         def spent(self):
             left[0] -= 1
@@ -155,6 +160,25 @@ def test_the_budget_stops_between_batches_and_the_next_pass_asks_the_rest(wb, mo
     assert len(first) == len(second) == 10 and not first & second and "3 deferred by budget" in res.error
     res = wb.run()
     assert res.status == "ok" and len(wb.rows) == 23 * 9
+
+
+def test_the_budget_ends_between_two_pages_and_the_batch_is_not_asked(wb, monkeypatch):
+    looks = [0]
+
+    class Clock:
+        def __init__(self, minutes):
+            looks[0] = 0
+
+        def spent(self):
+            looks[0] += 1
+            return looks[0] >= 4                 # batch 1: two looks; batch 2: one before it, one before its page 2
+
+        def elapsed_min(self):
+            return 1.0
+    monkeypatch.setattr(W, "Deadline", Clock)
+    res = wb.run()
+    assert res.status == "partial" and "13 deferred by budget" in res.error and "none failed" in res.error, res.error
+    assert len(wb.rows) == 10 * 9 and [(len(c), p) for c, p in wb.asked] == [(10, 1), (10, 2), (10, 1)]
 
 
 def test_the_batch_stays_under_the_limit_of_the_api():
