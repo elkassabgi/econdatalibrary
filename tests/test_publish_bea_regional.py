@@ -1,6 +1,5 @@
 """tools/publish_bea_regional.py on a small copy: one id for each BEA table, from the plan to the old rows out."""
 import datetime as dt
-import hashlib
 import json
 import os
 import re
@@ -11,9 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from core import sync_catalog_d1 as S
-from core.catalog_sync_manifest import Manifest
-from core import catalog_path, csv_proof, cutover
+from core import catalog_path, cutover
 from tools import fetch_bea_regional_api as F
 from tools import publish_bea_regional as P
 from tools.build_bea_regional import sha256
@@ -108,15 +105,13 @@ def _db(place):
 
 def _all(place):
     assert _prepare(place) == 0
-    for s in ("store", "csvs", "rows", "d1"):
+    for s in ("store", "csvs", "rows"):
         assert _step(place, s) == 0
     assert _step(place, "old-out", "--expect", "4") == 0
 
 
 def test_the_whole_way(place):
     before = _db(place)
-    d1 = sqlite3.connect(":memory:")
-    before.backup(d1)
     old_rows = before.execute("SELECT * FROM series WHERE series_id GLOB 'bea:[0-9]*:[0-9][0-9]*' AND title LIKE 'old bea:5%' ORDER BY 1").fetchall()
     before.close()
     _all(place)
@@ -137,14 +132,6 @@ def test_the_whole_way(place):
     assert got["bea:SQINC4:50:01000"][3] == "Q"
     fts = db.execute("SELECT series_id, title, geography FROM series_fts ORDER BY 1").fetchall()
     assert fts == db.execute("SELECT series_id, title, geography FROM series ORDER BY 1").fetchall()
-    # the SQL brings a D1 that was equal before to the same state
-    for t in (*sorted(STORED), "_old"):
-        for f in sorted((place / "p" / "d1" / t).glob("*.sql")):
-            for _ in range(2 if t == "_old" else 1):                                 # the files of the old rows can run twice
-                d1.executescript(f.read_text(encoding="utf-8"))
-    for q in ("SELECT * FROM series ORDER BY 1", "SELECT series_id, title, geography FROM series_fts ORDER BY 1"):
-        assert d1.execute(q).fetchall() == db.execute(q).fetchall()
-    assert d1.execute("SELECT n FROM source_counts WHERE source_id = 'bea'").fetchone() == (7,)
     # the way back: the old files and the old rows
     for t in STORED:
         assert sha256(str(place / "p" / "back" / f"{t}.parquet")) == sha256(str(place / "old" / f"{t}.parquet"))
@@ -382,14 +369,10 @@ def test_another_stored_file_is_not_replaced(place):
 
 def test_the_order_and_the_plan(place):
     _prepare(place)
-    for s, want in (("csvs", "store"), ("rows", "csvs"), ("d1", "rows")):
-        with pytest.raises(P.Refused, match=f"the step {want} is not done"):
-            _step(place, s)
-    for s in ("store", "csvs", "rows"):
-        _step(place, s)
-    with pytest.raises(P.Refused, match="the step d1 is not done"):
-        _step(place, "old-out", "--expect", "3")
-    _step(place, "d1")
+    for before, s in (("store", "csvs"), ("csvs", "rows"), ("rows", "old-out")):
+        with pytest.raises(P.Refused, match=f"the step {before} is not done"):
+            _step(place, s, *(("--expect", "4") if s == "old-out" else ()))
+        _step(place, before)
     with pytest.raises(P.Refused, match="the catalogue has 4 old rows, not 3"):
         _step(place, "old-out", "--expect", "3")
     db = _db(place)
@@ -455,161 +438,103 @@ def test_a_run_stops_between_two_blocks_and_goes_on(place, monkeypatch, capsys):
         lock.unlink()
     _step(place, "csvs")
     assert len(seen) == len(set(seen)) == 4
-    for step in ("rows", "d1"):
-        lock.write_text("")
-        with pytest.raises(SystemExit):
-            _step(place, step, "--stop-file", str(lock))
-        assert not P.is_done(str(place / "p"), step, "SAINC4")
-        lock.unlink()
-        _step(place, step, "--stop-file", str(lock))
-
-
-class R2(blob.R2Blob):
-    """The CSV store and the store files of R2, in a dict; the ETag is the md5."""
-
-    def __init__(self, files):
-        self.files, self.puts, self.between = dict(files), [], None
-
-    def etag(self, key):
-        return hashlib.md5(self.files[key]).hexdigest() if key in self.files else None
-
-    def download(self, key, dst_path, if_match=None):
-        assert if_match == self.etag(key)
-        with open(dst_path, "wb") as f:
-            f.write(self.files[key])
-
-    def put_file_if(self, key, src_path, *, if_match=None, if_none_match=False):
-        if self.between:
-            self.files[key] = self.between
-        if self.etag(key) != if_match:
-            return None
-        self.files[key] = open(src_path, "rb").read()
-        self.puts.append(key)
-        return self.etag(key)
-
-    def put_atomic(self, key, data, *, plain=False):
-        self.files[key] = data
-
-
-K = "clean_full/bea/Regional/{}.parquet".format
+    lock.write_text("")
+    with pytest.raises(SystemExit):
+        _step(place, "rows", "--stop-file", str(lock))
+    assert not P.is_done(str(place / "p"), "rows", "SAINC4")
+    lock.unlink()
+    _step(place, "rows", "--stop-file", str(lock))
 
 
 @pytest.fixture
 def live(place, monkeypatch):
-    """--live, with a dict for R2, a list for D1 and the folder copy/ as this computer."""
+    """--live, with the folder copy/ as the computer that serves the data. Its switch mark is there."""
     copy = place / "copy"
     (copy / "data").mkdir()
     os.rename(copy / "clean_full", copy / "data" / "clean_full")
     regional = copy / "data" / "clean_full" / "bea" / "Regional"
-    r2 = R2({K(t): (regional / f"{t}.parquet").read_bytes() for t in STORED})
-    r2.sent, r2.gb, r2.old = [], 7.3, None
+    mark = place / "CUTOVER"
+    mark.write_text("")
     monkeypatch.setattr(P, "TABLES", frozenset(STORED))
     monkeypatch.setattr(P, "ROOT", str(copy))
     monkeypatch.setattr(catalog_path, "LIVE_STORE_ROOT", str(copy))
     monkeypatch.setattr(config, "DATA_ROOT", str(copy / "data" / "clean_full"))
-    monkeypatch.setattr(cutover, "is_cut_over", lambda: False)
-    monkeypatch.setattr(blob, "csv_store", lambda **k: r2)
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(mark))
+    monkeypatch.setattr(blob, "csv_store", lambda: blob.LocalBlob(str(copy)))
     monkeypatch.setattr(catalog_path, "connect", lambda write=False, timeout=0: sqlite3.connect(copy / "catalog.db"))
-    monkeypatch.setattr(S, "execute_plans", lambda plans: r2.sent.extend(f for _, _, files in plans for f in files))
-    monkeypatch.setattr(S, "execute_remote", lambda files, **k: r2.sent.extend(files))
-    monkeypatch.setattr(P, "_tell_manifest", lambda S, what: None)
-    r2.asked = []
-    monkeypatch.setattr(csv_proof, "refuse_missing", lambda names, bucket, root: r2.asked.append((names, bucket, root)))
-
-    def ask(sql):
-        n = r2.old if r2.old is not None else sqlite3.connect(copy / "catalog.db").execute(sql).fetchone()[0]
-        return {"results": [{"n": n}], "meta": {"size_after": r2.gb * 1e9 if r2.gb else None}}
-    monkeypatch.setattr(P, "d1_ask", ask)
     assert P.main(["prepare", "--build", str(place / "build"), "--old", str(place / "old"), "--out", str(place / "p")]) == 0
-    r2.regional, r2.main = regional, lambda name, *more: P.main(
-        [name, str(place / "p"), "--plan-sha", sha256(os.path.join(place, "p", "plan.json")), "--live", *more])
-    r2.done = lambda step, t: P.is_done(str(place / "p"), step, t)
-    return r2
+
+    class Live:
+        def main(self, name, *more):
+            return P.main([name, str(place / "p"), "--plan-sha", sha256(os.path.join(place, "p", "plan.json")), "--live", *more])
+
+        def done(self, step, t):
+            return P.is_done(str(place / "p"), step, t)
+    x = Live()
+    x.regional, x.mark, x.copy = regional, mark, copy
+    return x
 
 
-def test_live_before_the_switch(place, live, capsys):
-    for step in ("store", "csvs", "rows", "d1"):
-        assert live.main(step) == 0
-    assert live.puts == [K(t) for t in sorted(STORED)]
-    assert all(live.files[K(t)] == (live.regional / f"{t}.parquet").read_bytes() for t in STORED)
-    assert csv_key("series", "bea", "SAINC4:50:01000") in live.files and len(live.sent) == 3
-    live.old = 5
-    with pytest.raises(P.Refused, match="D1 has 5 ids that begin with bea and a digit, this computer 2"):
-        live.main("old-out", "--expect", "4")
-    live.old, n = None, len(live.sent)
-    assert live.main("old-out", "--expect", "4") == 0
-    assert len(live.sent) == n, "D1 got the old rows once"
-    assert "ids that begin with bea and a digit: 2, here and in D1" in capsys.readouterr().out
-
-
-def test_a_store_file_that_is_not_here_stops_the_csvs_before_the_first_one(place, live, monkeypatch):
-    assert live.main("store") == 0
-
-    def missing(names, bucket, root):
-        live.asked.append((names, bucket, root))
-        raise SystemExit(2)
-    monkeypatch.setattr(csv_proof, "refuse_missing", missing)
-    with pytest.raises(SystemExit):
-        live.main("csvs")
-    assert live.asked == [(["bea"], "econ-data", config.DATA_ROOT)] and not [k for k in live.files if k.startswith("series/")]
-
-
-def test_another_file_on_r2_is_saved_and_never_written_over(place, live):
-    was = (live.regional / "SAINC4.parquet").read_bytes()
-    live.files[K("SAINC4")] = b"the only copy"
-    with pytest.raises(P.Refused, match="the file on R2 is not the one that prepare read. It is saved"):
-        live.main("store")
-    assert (place / "p" / "back" / "r2_SAINC4.parquet").read_bytes() == b"the only copy"
-    assert live.files[K("SAINC4")] == b"the only copy" and not live.puts
-    assert (live.regional / "SAINC4.parquet").read_bytes() == was, "the local file is not changed either"
-    del live.files[K("SAINC4")]
-    with pytest.raises(P.Refused, match="R2 has no such file"):
-        live.main("store")
-    live.files[K("SAINC4")] = was
-    live.between = b"written by somebody else after the look"
-    with pytest.raises(P.Refused, match="changed while this step ran"):
-        live.main("store")
-    assert live.files[K("SAINC4")] == live.between and not live.done("store", "SAINC4")
-    live.between, live.files[K("SAINC4")] = None, (live.regional / "SAINC4.parquet").read_bytes()     # our own write arrived, its answer was lost
-    assert live.main("store") == 0
-    assert live.puts == [K(t) for t in sorted(STORED) if t != "SAINC4"]
-
-
-def test_after_the_switch_nothing_goes_to_r2_or_d1(place, live, monkeypatch, capsys):
-    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
-    monkeypatch.setattr(P, "d1_ask", lambda sql: pytest.fail("D1 was asked"))
-    r2_files = {k: v for k, v in live.files.items() if k.startswith("clean_full")}
-    for step in ("store", "csvs", "rows", "d1"):
+def test_live_on_the_computer_that_serves_the_data(live):
+    for step in ("store", "csvs", "rows"):
         assert live.main(step) == 0
     assert live.main("old-out", "--expect", "4") == 0
-    assert not live.puts and not live.sent and {k: v for k, v in live.files.items() if k.startswith("clean_full")} == r2_files
-    assert capsys.readouterr().out.count("after the switch: D1 is not used, nothing to send") == 2
-    ids = {r[0] for r in sqlite3.connect(place / "copy" / "catalog.db").execute("SELECT series_id FROM series")}
+    assert pq.read_table(live.regional / "SAINC4.parquet").column("series_key").to_pylist()[0] == "SAINC4:50:01000"
+    assert (live.copy / csv_key("series", "bea", "SAINC4:50:01000")).exists()
+    ids = {r[0] for r in sqlite3.connect(live.copy / "catalog.db").execute("SELECT series_id FROM series")}
     assert "bea:SAINC4:50:01000" in ids and "bea:50:01000" not in ids
 
 
-def test_some_tables_first_and_the_size_of_d1(live, monkeypatch):
+STEPS_LIVE = (("store",), ("csvs",), ("rows",), ("old-out", "--expect", "4"))
+
+
+@pytest.mark.parametrize("state", ["no mark", "a mark that cannot be read", "the flag says yes and there is no mark"])
+def test_no_live_step_while_the_switch_mark_of_this_computer_is_missing(live, monkeypatch, state):
+    if state == "no mark":
+        live.mark.unlink()
+    elif state == "a mark that cannot be read":
+        monkeypatch.setattr(os.path, "isfile", lambda p: False if str(p) == str(live.mark) else os.path.exists(p))
+    else:
+        live.mark.unlink()
+        monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+    monkeypatch.setattr(blob, "csv_store", lambda: pytest.fail("the CSV store was opened"))
+    was = {f.name: f.read_bytes() for f in live.regional.iterdir()}
+    for step in STEPS_LIVE:
+        with pytest.raises(P.Refused, match="the switch mark .* is not on this computer. Nothing is written before the switch"):
+            live.main(*step)
+    assert {f.name: f.read_bytes() for f in live.regional.iterdir()} == was
+
+
+def test_no_live_step_into_the_store_in_the_cloud(live, monkeypatch):
+    cloud = blob.R2Blob.__new__(blob.R2Blob)                  # no client, no key: any use of it would fail
+    monkeypatch.setattr(blob, "csv_store", lambda: cloud)
+    was = {f.name: f.read_bytes() for f in live.regional.iterdir()}
+    for step in STEPS_LIVE:
+        with pytest.raises(P.Refused, match="the CSV store is the one in the cloud. Nothing is written there"):
+            live.main(*step)
+    assert {f.name: f.read_bytes() for f in live.regional.iterdir()} == was
+
+
+def test_the_tool_has_no_way_to_the_cloud():
+    text = open(P.__file__, encoding="utf-8").read()
+    code = text[text.index("from __future__"):]
+    assert not re.findall(r"d1_remote|sync_catalog_d1|sync_state_d1|execute_remote|put_file_if|boto3|wrangler", code)
+    assert set(P.STEPS) == {"store", "csvs", "rows", "old-out"}
+
+
+def test_some_tables_first(live, monkeypatch):
     live.main("store")
     monkeypatch.setattr(P, "CHUNK", 1)
     with pytest.raises(P.Stopped):
         live.main("csvs", "--only", "SAINC4", "--limit", "1")
-    assert sum(k.startswith("series/") for k in live.files) == 1 and not live.done("csvs", "SAINC4")
+    assert len(list((live.copy / "series").rglob("*.csv"))) == 1 and not live.done("csvs", "SAINC4")
     live.main("csvs", "--only", "SAINC4")
     with pytest.raises(P.Refused, match="the step csvs is not done for 1 tables"):
         live.main("rows", "--only", "SAINC4", "SQINC4")
     live.main("rows", "--only", "SAINC4")
     with pytest.raises(P.Refused, match="not in the plan: .'NOPE'"):
-        live.main("d1", "--only", "NOPE")
-    live.gb = 9.4999995                                       # 2 new rows need 0.000002 GB
-    with pytest.raises(P.Refused, match="more than 9.5. Nothing of this table was sent"):
-        live.main("d1", "--only", "SAINC4")
-    live.gb = None
-    with pytest.raises(P.Refused, match="D1 does not say its size"):
-        live.main("d1", "--only", "SAINC4")
-    assert not live.sent and not live.done("d1", "SAINC4")
-    live.gb = 9.4
-    live.main("d1", "--only", "SAINC4")
-    assert live.done("d1", "SAINC4") and not live.done("d1", "SQINC4") and len(live.sent) == 1
+        live.main("rows", "--only", "NOPE")
+    assert live.done("rows", "SAINC4") and not live.done("rows", "SQINC4")
     with pytest.raises(SystemExit):
         live.main("old-out", "--expect", "4", "--only", "SAINC4")
 
@@ -622,41 +547,6 @@ def test_live_only_from_the_checkout_of_the_data(live, monkeypatch, tmp_path):
     monkeypatch.setattr(config, "DATA_ROOT", str(tmp_path))
     with pytest.raises(P.Refused, match="--live: the store is"):
         live.main("store")
-    monkeypatch.setattr(config, "DATA_ROOT", os.path.join(catalog_path.LIVE_STORE_ROOT, "data", "clean_full"))
-    monkeypatch.setattr(blob, "csv_store", lambda **k: blob.LocalBlob(str(tmp_path)))
-    with pytest.raises(P.Refused, match="the CSV store is not R2"):
-        live.main("store")
-
-
-def test_the_old_rows_in_many_blocks(tmp_path, monkeypatch):
-    monkeypatch.setattr(P, "OLD_BLOCK", 3)
-    ids = sorted([f"bea:{n}:01000" for n in range(1, 9)])
-    files = P.old_sql(ids, str(tmp_path / "x"))
-    db = sqlite3.connect(":memory:")
-    db.executescript("CREATE TABLE series (series_id TEXT PRIMARY KEY, source_id TEXT); CREATE VIRTUAL TABLE series_fts USING fts5(series_id UNINDEXED);"
-                     "CREATE TABLE source_counts (source_id TEXT PRIMARY KEY, n INTEGER);")
-    stay = ["bea:22|22", "bea:4:X", "bea:SAINC4:1:01000"]
-    for i in ids + stay:
-        db.execute("INSERT INTO series VALUES (?, 'bea')", (i,))
-        db.execute("INSERT INTO series_fts VALUES (?)", (i,))
-    db.commit()
-    for f in files:
-        db.executescript(open(f, encoding="utf-8").read())
-    for q in ("series", "series_fts"):
-        assert sorted(r[0] for r in db.execute(f"SELECT series_id FROM {q}")) == sorted(stay)
-    text = "".join(open(f, encoding="utf-8").read() for f in files)
-    assert text.count("DELETE FROM series_fts") == 3 and len({m for m in re.findall(r"beaold-[0-9a-f]+-\d+", text)}) == len(files)
-    assert all(open(f, encoding="utf-8").read().count("DELETE FROM series_fts") <= S.FTS_DELETES_PER_FILE for f in files)
-
-
-def test_the_manifest_forgets_what_is_out(tmp_path):
-    m = Manifest(str(tmp_path / "m.db"))
-    rows = [{"series_id": f"bea:{n}:01000", "title": "t", "geography": None} for n in range(1000)]
-    cols = ["series_id", "title", "geography"]
-    m.record(cols, rows)
-    m.forget([r["series_id"] for r in rows[1:]])
-    assert m.split(cols, rows)[1] == 1
-    m.close()
 
 
 def test_the_worker_knows_the_same_tables():

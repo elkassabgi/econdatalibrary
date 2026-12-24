@@ -236,13 +236,6 @@ class Manifest:
             self.db.execute(f"UPDATE sent SET fts_hash=NULL WHERE series_id IN ({','.join('?' * len(part))})", part)
         self.db.commit()
 
-    def forget(self, ids: list[str]) -> None:
-        """These rows were taken out of D1: a later sync that puts one back must send it."""
-        for i in range(0, len(ids), 900):
-            part = ids[i:i + 900]
-            self.db.execute(f"DELETE FROM sent WHERE series_id IN ({','.join('?' * len(part))})", part)
-        self.db.commit()
-
     def record(self, cols: list[str], rows: list[dict], fts_sent: bool = True) -> int:
         """Record rows as sent. fts_sent=True (a real sync that wrote their index rows, or knew them current):
         the index-row hash is recorded too. False (--seed-manifest): the index-row hash is left UNKNOWN,

@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { test } from "node:test";
 
 import { ORIGIN_CONFIG, execSql, newPersist, start, withBindings } from "./_harness.ts";
-import { BEA_REGIONAL_TABLES, replacedBy } from "../src/replacedIds.ts";
+import { BEA_REGIONAL_TABLES, closingNote, replacedBy } from "../src/replacedIds.ts";
 
 const MANY = BEA_REGIONAL_TABLES.filter((t) => !["SAINC4", "SQINC4"].includes(t));       // 103 tables: more than D1 takes as bound values
 const W = (tid: string, week: string, place: string) => `ksh_stadat:KSH:${tid}:${week}:${place}`;
@@ -75,6 +75,21 @@ test("ksh_stadat: the week in the id gives one new id and the Monday", async () 
   ]) assert.equal(await replacedBy(id, catalogue([id])), null, id);
 });
 
+test("a living old id names the ids that take its place, with the same list as the later 410", async () => {
+  const id = "bea:50:01000", others = BEA_REGIONAL_TABLES.filter((t) => !["SAINC4", "SQINC4"].includes(t)).map((t) => `bea:${t}:50:01000`);
+  const now = await closingNote(id, catalogue(others)), later = await replacedBy(id, catalogue([id, ...others]));
+  assert.deepEqual(now.new_ids, ["bea:SAINC4:50:01000", "bea:SQINC4:50:01000"]);
+  assert.deepEqual(later?.new_ids, now.new_ids);
+  assert.match(now.data_note!, /^This series number will close\. .*bea:SAINC4:50:01000; bea:SQINC4:50:01000\./);
+  assert.match(later!.detail, /^This series number is closed\. /);
+  assert.deepEqual(await closingNote(id, catalogue([id, ...others])), {}, "the row is out: this is the 410");
+  assert.deepEqual(await closingNote(id, catalogue(BEA_REGIONAL_TABLES.map((t) => `bea:${t}:50:01000`))), {}, "no new row yet: nothing is said");
+  const nobody = { CATALOG: { prepare: () => assert.fail("the catalogue was asked") } };
+  assert.deepEqual(await closingNote(id, { ...nobody } as never), {}, "the rule is off");
+  for (const x of ["bea:SAINC4:50:01000", "bls:3:05001"])
+    assert.deepEqual(await closingNote(x, { REPLACED_IDS: "bea", ...nobody } as never), {}, "not an old id: no question to the catalogue");
+});
+
 test("an id that lives has no replacement, whoever asks", async () => {
   for (const id of ["bea:50:01000", W("nep0068", "1. 1 January 2018 7 January 2018", "Baranya county")]) {
     assert.ok(await replacedBy(id, catalogue([id])), id);
@@ -140,6 +155,16 @@ test("both routes and the bundle, with the rules on, one on, and off", { timeout
   try {
     for (const id of ["bea:1100:00000", LIVE_WEEK, "bea:SAINC4:50:01000", "ksh_stadat:KSH:nep0068:Baranya county"])
       assert.equal((await on.both(id)).status, 200, `${id} lives`);
+    const says = async (id: string) => {
+      const at = `/v1/series/${encodeURIComponent(id)}`, m = JSON.parse((await on.get(`${at}.metadata.json`)).text);
+      return { ids: m.new_ids, note: m.data_note ?? "", csv: (await on.get(`${at}.csv`)).text };
+    };
+    const old = await says("bea:1100:00000");
+    assert.deepEqual(old.ids, ["bea:SAINC5N:1100:00000", "bea:SQINC5N:1100:00000"], "a living old id names its new ones");
+    assert.match(old.note, /This series number will close\. .*bea:SAINC5N:1100:00000 = Title of/);
+    assert.match(old.csv, /^#  Note: +This series number will close\./m);
+    const next = await says("bea:SAINC4:50:01000");
+    assert.ok(next.ids === undefined && !/will close/.test(next.note + next.csv), "a new id does not");
 
     const three = await on.both("bea:50:01000");
     assert.equal(three.status, 410);
@@ -216,6 +241,7 @@ test("both routes and the bundle, with the rules on, one on, and off", { timeout
   try {
     for (const id of ["bea:50:01000", "bea:4:05001", WEEK]) await unknown(off, id);
     assert.equal((await off.both("bea:1100:00000")).status, 200);
+    assert.ok(!/will close|new_ids/.test((await off.get("/v1/series/bea%3A1100%3A00000.metadata.json")).text), "with the rule off nothing is said");
     const b = JSON.parse((await off.get("/v1/bundle?ids=bea:50:01000,bea:1100:00000")).text);
     assert.equal(b["econdl:unresolved"][0].reason, "not_found: unknown series id");
   } finally { await off.stop(); }

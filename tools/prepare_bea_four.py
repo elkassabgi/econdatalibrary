@@ -2,7 +2,7 @@
 
     python tools/prepare_bea_four.py --read R --old O --out P [--lost FILE=N ...]
 
-R is a complete reading of tools/read_bea_four.py, O the stored clean_full/bea. P is a plan folder for the steps store, csvs, rows, d1 and
+R is a complete reading of tools/read_bea_four.py, O the stored clean_full/bea. P is a plan folder for the steps store, csvs, rows and
 old-out of tools/publish_bea_regional.py. In it:
 
     26 files with series     every id is new; what the key is, stands in core/bea_four.py

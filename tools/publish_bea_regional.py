@@ -9,17 +9,18 @@ THE STEPS, in this order. Each one can be started again; it goes on where it sto
     store      P    the 105 files of clean_full/bea/Regional; the old ones are kept in P/back with their sha256
     csvs       P    one public CSV for each new id
     rows       P    the new catalogue rows
-    d1         P    the same rows as SQL for D1, one file set for each table, replayed before it is sent
-    old-out    P --expect N    the old rows out of the catalogue and D1. They are saved first in P/back/old_rows.parquet.
-                               Only when every table went through the four steps before. From here an old id answers 410
+    old-out    P --expect N    the old rows out of the catalogue. They are saved first in P/back/old_rows.parquet.
+                               Only when every table went through the three steps before. From here an old id can answer 410
+Users see the new rows, and the old ones go, after a swap of the catalogue (tools/selfhost/swap.py).
 
 EVERY STEP AFTER prepare NEEDS --plan-sha (the sha256 that prepare printed) AND ONE OF
-    --copy DIR   everything under DIR: DIR/clean_full, DIR/series, DIR/catalog.db; the SQL is written and never sent
-    --live       the real store, the CSV store (updater/blob.py csv_store), the catalogue and D1. Only from the checkout whose
-                 data these are. After the switch D1 is not used any more: d1 and old-out say so and send nothing
+    --copy DIR   everything under DIR: DIR/clean_full, DIR/series, DIR/catalog.db
+    --live       the real store, the CSV store and the catalogue OF THIS COMPUTER. Refused while the switch mark
+                 (core/cutover.py) of this computer is not there or cannot be read, when the CSV store is one in the cloud,
+                 and from another checkout than the one whose data these are. The tool has no way to write to R2 or D1
 
-csvs, rows and d1 take --only T ... (a part of the tables; old-out always asks for all) and csvs takes --limit N. d1 asks D1
-for its size before each table and refuses above --max-gb. All steps take --until and --stop-file.
+csvs and rows take --only T ... (a part of the tables; old-out always asks for all) and csvs takes --limit N. All steps take
+--until and --stop-file.
 
 WHAT prepare REFUSES, for the whole run: a key with two rows for one date; rows that are not of one kind (quarters or years);
 an empty value without BEA's mark, or a mark with a number; an id without a name or with two; a table that is neither new nor kept.
@@ -38,7 +39,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import datetime as dt
-import hashlib
 import json
 import os
 import re
@@ -67,9 +67,6 @@ OLD_ID = re.compile(r"bea:[0-9]+:[0-9]{5}")
 QUARTERS = {(1, 1), (4, 1), (7, 1), (10, 1)}
 CHUNK = 2000                                             # series between two marks of the csvs step
 WORKERS = 64
-ROW_BYTES = 1000                                          # of one new row in D1, with index and search. Measured: 752 in a fresh database
-FTS_LIST = 80_000                                        # bytes of ids in one statement; D1 takes 100,000 for a statement
-OLD_BLOCK = 20_000                                       # old ids for one FTS delete: each delete reads the whole index
 
 
 class Refused(SystemExit):
@@ -229,35 +226,32 @@ def prepare(a) -> int:
 
 # ---- where the steps write ------------------------------------------------------------------------------------------------
 class Target:
-    """The copy or the real places. `backend` is not chosen by the tool: before the switch the real store is this computer AND R2
-    (this computer is the writer of bea), after it only this computer."""
+    """The copy, or the real places on the computer that serves the data."""
 
     def __init__(self, copy: "str | None"):
         from updater import blob, config                                             # noqa: PLC0415
         self.live = copy is None
         if self.live:
             from core import cutover                                                 # noqa: PLC0415
-            self.data_root, self.csv = config.DATA_ROOT, blob.csv_store(pool=WORKERS + 32)
-            self.after = cutover.is_cut_over()
+            # is_cut_over() says yes also when it cannot read the mark. Here the mark itself must be seen.
+            if not cutover.mark_is_here():
+                raise Refused(f"--live: the switch mark {cutover.FLAG_PATH} is not on this computer. Nothing is written before the switch")
+            self.data_root = config.DATA_ROOT
             for what, here, there in (("the code", ROOT, catalog_path.LIVE_STORE_ROOT),
                                       ("the store", self.data_root, os.path.join(catalog_path.LIVE_STORE_ROOT, "data", "clean_full"))):
                 if os.path.normcase(os.path.realpath(here)) != os.path.normcase(os.path.realpath(there)):
                     raise Refused(f"--live: {what} is {here}, not {there}")
-            if not self.after and not isinstance(self.csv, blob.R2Blob):
-                raise Refused("--live before the switch, but the CSV store is not R2: look at AQUEDUCT_BACKEND")
-            self.r2 = None if self.after else self.csv
+            self.csv = blob.csv_store()
+            if isinstance(self.csv, blob.R2Blob):
+                raise Refused("--live: the CSV store is the one in the cloud. Nothing is written there")
             self.db = None
         else:
-            self.data_root, self.csv, self.r2, self.after = os.path.join(copy, "clean_full"), blob.LocalBlob(copy), None, False
+            self.data_root, self.csv = os.path.join(copy, "clean_full"), blob.LocalBlob(copy)
             self.db = os.path.join(copy, os.path.basename(catalog_path.under(copy)))
-        self.d1 = self.live and not self.after               # D1 is asked and written only before the switch
         self.bea = os.path.join(self.data_root, "bea")
 
     def to_write(self) -> sqlite3.Connection:
         return catalog_path.connect(write=True, timeout=600) if self.live else catalog_path.connect_path(self.db, write=True)
-
-    def to_read(self) -> sqlite3.Connection:
-        return catalog_path.connect(timeout=600) if self.live else catalog_path.connect_path(self.db, write=False)
 
 
 def mark(p: str, step: str, table: str) -> str:
@@ -279,7 +273,7 @@ class Stopped(SystemExit):
 
 
 def pause(a) -> None:
-    """Asked before each table, each block of CSVs and each table of D1."""
+    """Asked before each table and each block of CSVs."""
     why = next((f"{p} is there" for p in a.stop_file or () if os.path.exists(p)), None)
     if a.until and dt.datetime.now(dt.timezone.utc) >= a.until:
         why = f"it is {a.until:%H:%M}Z"
@@ -295,34 +289,6 @@ def need(p: str, step: str, tables) -> None:
 
 
 # ---- the steps ------------------------------------------------------------------------------------------------------------
-def r2_before(to: Target, t: str, x: dict, back: str) -> "str | None":
-    """The ETag of the R2 file that may be written over, "" when there is none, None when it is the new one already. The file is
-    read; one that is neither the old nor the new one is saved and stops the run: R2 can have the only copy of it."""
-    key = "clean_full/bea/" + place_of(t, x)
-    etag = to.r2.etag(key)
-    if etag is None:
-        if x["old_sha256"]:
-            raise Refused(f"{t}: R2 has no such file. Nothing of this table was changed")
-        return ""
-    got = os.path.join(back, f"r2_{t}.parquet")
-    to.r2.download(key, got + ".part", if_match=etag)
-    sha = sha256(got + ".part")
-    if sha in (x["old_sha256"], x["sha256"]):
-        os.remove(got + ".part")
-        return None if sha == x["sha256"] else etag
-    os.replace(got + ".part", got)
-    raise Refused(f"{t}: the file on R2 is not the one that prepare read. It is saved as {got}. Nothing of this table was changed")
-
-
-def r2_put(to: Target, t: str, x: dict, path: str, etag: str) -> None:
-    key = "clean_full/bea/" + place_of(t, x)
-    if to.r2.put_file_if(key, path, **({"if_match": etag} if etag else {"if_none_match": True})) is None:
-        with open(path, "rb") as f:                          # refused; or our own first try arrived and its answer was lost
-            md5 = hashlib.file_digest(f, "md5").hexdigest()
-        if (to.r2.etag(key) or "").strip('"') != md5:
-            raise Refused(f"{t}: the file on R2 changed while this step ran. Start the step again")
-
-
 def chosen(a, plan: dict) -> dict:
     """The tables of this run that have series: --only, or all."""
     only, can = getattr(a, "only", None), with_series(plan)
@@ -343,7 +309,6 @@ def store(a, plan: dict, to: Target) -> int:
         now = sha256(there) if os.path.exists(there) else None
         if now not in (x["old_sha256"], x["sha256"]):
             raise Refused(f"{t}: the stored file is not the one that prepare read. Nothing of this table was changed")
-        etag = r2_before(to, t, x, back) if to.r2 is not None else None
         if now == x["old_sha256"] and now is not None and not os.path.exists(kept):
             shutil.copyfile(there, kept + ".part")
             os.replace(kept + ".part", kept)
@@ -353,8 +318,6 @@ def store(a, plan: dict, to: Target) -> int:
         os.replace(there + ".part", there)
         if sha256(there) != x["sha256"]:
             raise Refused(f"{t}: the file in the store is not the new one")
-        if etag is not None:
-            r2_put(to, t, x, there, etag)
         set_done(a.plan, "store", t, x["sha256"])
         print("store", t, flush=True)
     return 0
@@ -455,112 +418,6 @@ def rows(a, plan: dict, to: Target) -> int:
     return 0
 
 
-def d1_ask(sql: str) -> dict:
-    from core import d1_remote                                                       # noqa: PLC0415
-    from core.sync_state_d1 import D1_DATABASE                                       # noqa: PLC0415
-    return d1_remote.run_json(D1_DATABASE, sql)[0]
-
-
-def room(t: str, rows: int, max_gb: float) -> None:
-    size = (d1_ask("SELECT 1 AS n").get("meta") or {}).get("size_after")
-    if not size:
-        raise Refused(f"{t}: D1 does not say its size")
-    after = size + rows * ROW_BYTES
-    print(f"D1 {size / 1e9:.3f} GB; {t} needs at most {rows * ROW_BYTES / 1e9:.3f}", flush=True)
-    if after > max_gb * 1e9:
-        raise Refused(f"{t}: D1 would have {after / 1e9:.2f} GB, more than {max_gb}. Nothing of this table was sent")
-
-
-def d1(a, plan: dict, to: Target) -> int:
-    from core import sync_catalog_d1 as S                                            # noqa: PLC0415
-    tables = chosen(a, plan)
-    need(a.plan, "rows", tables)
-    if to.after:
-        print("after the switch: D1 is not used, nothing to send")
-        for t in tables:
-            set_done(a.plan, "d1", t, "after the switch")
-        return 0
-    con = to.to_read()
-    try:
-        for t, x in tables.items():
-            if is_done(a.plan, "d1", t):
-                continue
-            pause(a)
-            new = [dict(zip(COLS, r)) for r in _rows_of(a, t, x)]
-            out = os.path.join(a.plan, "d1", t)
-            shutil.rmtree(out, ignore_errors=True)
-            # ONE range delete for the table: an id-list delete reads the whole index for each 1,000 ids
-            files = S.emit_sql(COLS, new, out, con, fts_range_source=prefix_of(t, x))
-            S.verify_replay(COLS, new, files, fts_ids={r["series_id"] for r in new})
-            if to.d1:
-                room(t, len(new), a.max_gb)
-                S.execute_plans([(None, new, files)])
-                _tell_manifest(S, lambda m: m.record(COLS, new))
-            set_done(a.plan, "d1", t, str(len(files)))
-            print(f"d1 {t}: {len(new):,} rows in {len(files)} files{'' if to.live else ' (not sent)'}", flush=True)
-    finally:
-        con.close()
-    return 0
-
-
-def _tell_manifest(S, what) -> None:
-    m = S._Manifest(S._manifest_path(ROOT))
-    try:
-        what(m)
-    finally:
-        m.close()
-
-
-def old_sql(ids: list, folder: str, by_list: bool = False) -> list:
-    """The SQL that takes the old rows out of D1. `series` goes by primary key. An FTS delete reads the whole index whatever its
-    list is, so it is one for each OLD_BLOCK ids, by range, and only for ids that are no longer in `series`. by_list = the old ids
-    stand between living ones (the four sets): one delete for each FTS_LIST bytes of ids, and no look at the living."""
-    from core import sync_catalog_d1 as S                                            # noqa: PLC0415
-    from core.sync_state_d1 import MAX_FILE_BYTES                                    # noqa: PLC0415
-    shutil.rmtree(folder, ignore_errors=True)
-    os.makedirs(folder)
-    files, buf, size = [], [], 0
-
-    def write():
-        nonlocal size
-        path = os.path.join(folder, f"old_{len(files):04d}.sql")
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write("\n".join([*buf, S.receipt_sql(f"beaold-{hashlib.sha256(''.join(buf).encode()).hexdigest()[:16]}-{len(files):04d}")]) + "\n")
-        files.append(path)
-        buf.clear()
-        size = 0
-
-    for i in range(0, len(ids), OLD_BLOCK):
-        block = ids[i:i + OLD_BLOCK]
-        for j in range(0, len(block), 500):
-            s = "DELETE FROM series WHERE series_id IN (" + ",".join(S._lit(x) for x in block[j:j + 500]) + ");"
-            if size + len(s) > MAX_FILE_BYTES - S.RECEIPT_RESERVE:
-                write()
-            buf.append(s)
-            size += len(s) + 1
-        if buf:
-            write()
-        if by_list:
-            lit, at = [S._lit(x) for x in block], 0
-            while at < len(lit):
-                end, n = at, 0
-                while end < len(lit) and n + len(lit[end].encode()) + 1 <= FTS_LIST:
-                    n += len(lit[end].encode()) + 1
-                    end += 1
-                buf.append("DELETE FROM series_fts WHERE series_id IN (" + ",".join(lit[at:end]) + ");")
-                write()
-                at = end
-            continue
-        # no comma list: the ids of the block are the ones between its first and its last that left `series`
-        buf.append(f"DELETE FROM series_fts WHERE series_id >= '{block[0]}' AND series_id <= '{block[-1]}' "
-                   "AND series_id NOT IN (SELECT series_id FROM series WHERE "
-                   f"series_id >= '{block[0]}' AND series_id <= '{block[-1]}');")
-        write()
-    buf.append("INSERT OR REPLACE INTO source_counts(source_id, n) SELECT 'bea', COUNT(*) FROM series WHERE source_id = 'bea';")
-    write()
-    return files
-
-
 def old_rows(con: sqlite3.Connection, stored: list, four: bool) -> tuple:
     """(columns, the rows of the catalogue that go out). The ids of the four sets have no form of their own, so they are looked up
     one by one; a regional id has one, and a row of that form that the store does not know stops the step."""
@@ -583,7 +440,7 @@ def old_out(a, plan: dict, to: Target) -> int:
     if not whole and to.live:
         raise Refused("not all tables are in the plan: an old id would lose the numbers of the others")
     need(a.plan, "store", plan["tables"])
-    for step in ("csvs", "rows", "d1"):
+    for step in ("csvs", "rows"):
         need(a.plan, step, with_series(plan))
     path = os.path.join(a.plan, "old_ids.parquet")
     if sha256(path) != plan["old_ids_sha256"]:
@@ -607,30 +464,12 @@ def old_out(a, plan: dict, to: Target) -> int:
                 con.execute("DELETE FROM series_fts WHERE series_id IN (SELECT series_id FROM gone)")
             set_done(a.plan, "old_out", "local", f"{len(old)} {sha256(kept)}")
             print(f"old rows out of the catalogue: {len(old):,}; saved in {kept}", flush=True)
-        if to.after:
-            print("after the switch: D1 is not used, nothing to send")
-            return 0
-        ids = pq.read_table(kept, columns=["series_id"]).column("series_id").to_pylist()
-        files = old_sql(ids, os.path.join(a.plan, "d1", "_old"), by_list=four)
-        if to.d1 and not is_done(a.plan, "old_out", "d1"):
-            from core import sync_catalog_d1 as S                                    # noqa: PLC0415
-            S.execute_remote(files, database=None, idempotent=True)
-            _tell_manifest(S, lambda m: m.forget(ids))
-            set_done(a.plan, "old_out", "d1", str(len(files)))
-        print(f"D1: {len(files)} files{'' if to.live else ' (not sent)'}", flush=True)
-        if to.d1:                                            # a row that D1 has and this computer does not have is not in the list
-            what, end = ("bea", "bea;") if four else ("bea and a digit", "bea::")
-            q = f"SELECT count(*) AS n FROM series WHERE series_id >= '{'bea:' if four else 'bea:0'}' AND series_id < '{end}'"
-            there, here = d1_ask(q)["results"][0]["n"], con.execute(q).fetchone()[0]
-            if there != here:
-                raise Refused(f"D1 has {there:,} ids that begin with {what}, this computer {here:,}")
-            print(f"ids that begin with {what}: {here:,}, here and in D1", flush=True)
     finally:
         con.close()
     return 0
 
 
-STEPS = {"store": store, "csvs": csvs, "rows": rows, "d1": d1, "old-out": old_out}
+STEPS = {"store": store, "csvs": csvs, "rows": rows, "old-out": old_out}
 
 
 def utc(s: str) -> dt.datetime:
@@ -654,12 +493,10 @@ def main(argv=None) -> int:
         g.add_argument("--live", action="store_true")
         p.add_argument("--until", type=utc, help="stop at this time, 2026-12-26T07:30Z")
         p.add_argument("--stop-file", action="append", help="stop when this file is there (the lock of the desktop pass)")
-        if name in ("csvs", "rows", "d1"):
+        if name in ("csvs", "rows"):
             p.add_argument("--only", nargs="+", metavar="T")
         if name == "csvs":
             p.add_argument("--limit", type=int, help=f"stop after so many CSVs, at the end of a block of {CHUNK}")
-        if name == "d1":
-            p.add_argument("--max-gb", type=float, default=9.5)
         if name == "old-out":
             p.add_argument("--expect", required=True, type=int)
     a = ap.parse_args(argv)

@@ -174,8 +174,6 @@ def _fake(monkeypatch, change):
 
 def test_the_whole_way(place, capsys):
     before = sqlite3.connect(place / "copy" / "catalog.db")
-    d1 = sqlite3.connect(":memory:")
-    before.backup(d1)
     n_old = before.execute("SELECT count(*) FROM series").fetchone()[0] - len(STAY)
     before.close()
     store = place / "copy" / "clean_full" / "bea"
@@ -188,7 +186,7 @@ def test_the_whole_way(place, capsys):
     assert (a["stored"], a["same"], a["zero_is_a_mark_now"], a["number_lost"]) == (2, 1, 1, 0), "the (D) that was stored as 0"
     assert plan["tables"]["InputOutput.T56"]["compared"]["other_number"] == 1
     assert plan["tables"]["GDPbyIndustry.components_freqA"]["compared"]["same"] == 36
-    for s in ("store", "csvs", "rows", "d1"):
+    for s in ("store", "csvs", "rows"):
         assert _step(place, s) == 0
     assert _step(place, "old-out", "--expect", str(n_old)) == 0
     assert _csv(place, "InputOutput:T56:21|21") == ["InputOutput:T56:21|21,2022-12-31,56.0", "InputOutput:T56:21|21,2023-12-31,57.0"]
@@ -217,17 +215,6 @@ def test_the_whole_way(place, capsys):
     assert set(pq.read_table(store / "GDPbyIndustry" / "all_freqA.parquet")["series_key"].to_pylist()) == {"T1:11:A"}
     kept = {sha256(str(x)) for x in (place / "p" / "back").glob("*.parquet")}                    # the way back
     assert {f.name for f, sha in was.items() if sha not in kept} == {"all_freqQ.parquet"}
-    # each table goes in by its own range of ids; the old rows go out by lists, without a look at all ids that stay
-    sql = {t: "".join(f.read_text(encoding="utf-8") for f in (place / "p" / "d1" / t).glob("*.sql")) for t in ("InputOutput.T56", "_old")}
-    assert "'bea:InputOutput:T56:" in sql["InputOutput.T56"] and "'bea:InputOutput.T56" not in sql["InputOutput.T56"]
-    assert "DELETE FROM series_fts WHERE series_id IN ('bea:" in sql["_old"] and "NOT IN" not in sql["_old"]
-    # D1 comes to the same state; the files of the old rows can run twice
-    for t in (*sorted(x for x in plan["tables"] if not plan["tables"][x].get("store_only")), "_old"):
-        for f in sorted((place / "p" / "d1" / t).glob("*.sql")):
-            for _ in range(2 if t == "_old" else 1):
-                d1.executescript(f.read_text(encoding="utf-8"))
-    for q in ("SELECT * FROM series ORDER BY 1", same.format("series_fts")):
-        assert d1.execute(q).fetchall() == db.execute(q).fetchall()
     # the resolver finds each new id in its one file, and the old rule still finds the others
     sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
     from econdl import _resolve
@@ -317,31 +304,12 @@ def test_all_keys_with_another_name_are_written_down(place, monkeypatch):
 
 def test_another_count_of_old_rows_stops_the_last_step(place):
     assert _prepare(place) == 0
-    for s in ("store", "csvs", "rows", "d1"):
+    for s in ("store", "csvs", "rows"):
         assert _step(place, s) == 0
     with pytest.raises(P.Refused, match="old rows, not 1"):
         _step(place, "old-out", "--expect", "1")
     db = sqlite3.connect(place / "copy" / "catalog.db")
     assert db.execute("SELECT count(*) FROM series WHERE series_id = 'bea:21|21'").fetchone() == (1,), "nothing went out"
-
-
-def test_the_lists_of_old_ids_fit_a_statement(tmp_path):
-    ids = [f"bea:Total commodity's output {i:05d}|{'x' * 60}" for i in range(3000)]
-    d1 = sqlite3.connect(":memory:")
-    d1.executescript("CREATE TABLE series (series_id TEXT PRIMARY KEY, source_id TEXT); CREATE VIRTUAL TABLE series_fts USING fts5(series_id UNINDEXED, title);"
-                     "CREATE TABLE source_counts (source_id TEXT PRIMARY KEY, n INTEGER);")
-    alive = "bea:Total commodity's output 00001x"                                        # between the old ones
-    for i in [*ids, alive]:
-        d1.execute("INSERT INTO series VALUES (?, 'bea')", (i,))
-        d1.execute("INSERT INTO series_fts VALUES (?, 't')", (i,))
-    d1.commit()
-    for f in P.old_sql(ids, str(tmp_path / "sql"), by_list=True):
-        text = open(f, encoding="utf-8").read()
-        assert max(len(x.encode()) for x in text.splitlines()) < 100_000, "D1 takes 100,000 bytes for a statement"
-        assert text.count("commodity") == text.count("commodity''s"), "an apostrophe in an id is written twice"
-        d1.executescript(text)
-    for t in ("series", "series_fts"):
-        assert d1.execute(f"SELECT series_id FROM {t}").fetchall() == [(alive,)]
 
 
 def test_a_number_that_is_gone_needs_a_yes(place, monkeypatch):
