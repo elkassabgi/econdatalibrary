@@ -1924,8 +1924,10 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         if verdict is None:
             log(f"  skip {table_id} ({n:,} rows)")
             record_modified(out_dir, table_id, modified)
-            if repull_in_flight(out_dir, table_id) and not (marker_owner_alive(out_dir, table_id) or state_recently_touched(out_dir, table_id)):
+            aim, now = stamp_time(repull_in_flight(out_dir, table_id)), stamp_time(modified)
+            if aim and now and aim <= now and not (marker_owner_alive(out_dir, table_id) or state_recently_touched(out_dir, table_id)):
                 # A process that ended between the stamp and the end of the marker: the publish tool would skip the table for ever.
+                # A marker for a newer version than CBS's list says now (or a list without a time) is unfinished work: it stays.
                 end_repull(out_dir, table_id)
                 clear_partials(out_dir, table_id)
                 log(f"  {table_id}: a re-pull marker of an ended process is taken away - the held version is CBS's version")

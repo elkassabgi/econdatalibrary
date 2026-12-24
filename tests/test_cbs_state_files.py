@@ -155,6 +155,20 @@ def test_a_marker_of_an_ended_process_does_not_stay_for_ever(tmp_path, monkeypat
     assert (tmp_path / "T.repull.json").exists() is not gone and (tmp_path / "T.parquet").read_bytes() == before
 
 
+@pytest.mark.parametrize("said", [STAMP, ""])
+def test_an_unfinished_crawl_of_a_newer_version_stays(tmp_path, monkeypatch, said):
+    """CBS's list has an older time for once, or none: the parts of the newer version are not thrown away."""
+    d = str(tmp_path)
+    _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", YEARS)
+    m.begin_repull(d, "T", "2026-02-01T00:00:00")
+    _half(tmp_path, rule=m.DATE_RULE, plain="JJ")
+    names = ["T.repull.json", "T.ckpt.json", "T.part0.parquet"]
+    for n in names:
+        os.utime(tmp_path / n, (1, 1))
+    m.ingest_table("T", "t", d, said)
+    assert all((tmp_path / n).exists() for n in names)
+
+
 @pytest.mark.parametrize("held", [False, True])
 def test_a_stop_between_the_table_and_its_stamp(tmp_path, monkeypatch, held):
     if held:
@@ -192,6 +206,18 @@ def test_a_held_file_in_use_does_not_change_the_keys_or_open_the_floor(tmp_path,
     with pytest.raises(SystemExit, match="cannot be opened"):
         _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", YEARS)
     assert (tmp_path / "T.parquet").read_bytes() == before
+
+
+def test_an_error_while_the_parts_are_joined_keeps_them(tmp_path, monkeypatch):
+    _half(tmp_path, rule=m.DATE_RULE, plain="JJ")
+    with monkeypatch.context() as mp:
+        def broken(*_a, **_k):
+            raise OSError(5, "no")
+        mp.setattr(m.pq, "read_table", broken)
+        with pytest.raises(OSError):
+            _crawl(tmp_path, mp, "Perioden", "TimeDimension", YEARS)
+    assert (tmp_path / "T.part0.parquet").exists() and (tmp_path / "T.ckpt.json").exists() and not (tmp_path / "T.parquet").exists()
+    assert [r[2] for r in _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", YEARS)] == [9.0, 1.0]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="only Windows refuses a second open")
