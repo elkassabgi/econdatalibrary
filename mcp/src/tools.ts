@@ -43,10 +43,20 @@ const csvUrl = (id: string) => `${ECON}/v1/series/${encodeURIComponent(id)}.csv`
 const directDownload = (id: string) =>
   `curl --compressed -H "X-API-Key: $ELKASSABGIDATA_KEY" -o series.csv "${csvUrl(id)}"`;
 
+/** A range from the catalogue. Many entries have no dates; "?" stands only for the one that is missing. */
+const dateRange = (a: unknown, b: unknown, sep: string): string => a || b ? `${a || "?"}${sep}${b || "?"}` : "no dates in the catalogue";
+
+/** The publisher's sentence, when it shows no number for the series (metadata.json, api/CONTRACT.md); otherwise null. */
+function noPublishedValues(m: SeriesMeta | null): string | null {
+  const s = m?.no_published_values;
+  return typeof s === "string" && s.trim() ? s.trim().replace(/\.$/, "") : null;
+}
+const NO_VALUES_ADVICE = "There is nothing to download for it, and another try gives the same answer. Do not fill in values from memory.";
+
 interface SeriesMeta {
   title?: string | null; frequency?: string | null; geography?: string | null; unit?: string | null;
   source?: string | null; start_date?: string | null; end_date?: string | null; last_updated?: string | null;
-  attribution?: string | null;
+  attribution?: string | null; no_published_values?: string | null;
   license?: SourceRow["license"];
 }
 interface HfObject {
@@ -182,7 +192,7 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       const end = dayOf(x.end_date);
       if (end && end > today) future = true;
       return `${x.series_id}\n   ${x.title ?? "(untitled)"}${what ? ` [${what}]` : ""} ` +
-        `${x.start_date ?? "?"}→${x.end_date ?? "?"}${end && end > today ? " (ends after today)" : ""} · license:${x.license_id ?? "?"}`;
+        `${dateRange(x.start_date, x.end_date, "→")}${end && end > today ? " (ends after today)" : ""} · license:${x.license_id ?? "?"}`;
     });
     const total = `${d.total_is_lower_bound ? "At least " : ""}${num(d.total)}`;
     return text(
@@ -215,11 +225,14 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       else if (mr.status === 451) return answer(await relayError(mr, tool));
       else { unknown = mr.status === 404; await discard(mr); }
     } catch { /* best effort */ }
+    // Before the key: no key gets data here. When the metadata was not read, the data call answers with the same sentence.
+    const none = noPublishedValues(meta);
+    if (none) return answer(fail(`${id}: NO PUBLISHED VALUES - ${none}.\n${meta?.title ? `Title: ${meta.title}\n` : ""}${NO_VALUES_ADVICE}`));
     const key = getKey();
     if (!key) {
       return answer(fail(
         `API KEY NEEDED - no data was read for ${id}.\n` +
-        (meta ? `The series is in the catalogue: ${meta.title ?? id}, ${meta.start_date ?? "?"} to ${meta.end_date ?? "?"}.\n`
+        (meta ? `The series is in the catalogue: ${meta.title ?? id}, ${dateRange(meta.start_date, meta.end_date, " to ")}.\n`
           : unknown ? "The catalogue does not know this exact id: check it with search_econ_series first.\n" : "") +
         `This tool downloads data, which requires ${KEY_HOWTO}\n` +
         "Without a key these work: search_econ_series, get_econ_series_metadata, list_econ_sources, get_data_freshness, " +
@@ -238,6 +251,9 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     }
     if (!r.ok) {
       const d = await jsonCapped<{ error?: string; detail?: string }>(r, 64 * 1024);
+      if (d?.error === "no_published_values" && d.detail) {
+        return answer(fail(`${id}: NO PUBLISHED VALUES - ${d.detail.trim().replace(/\.$/, "")}.\n${NO_VALUES_ADVICE}`));
+      }
       if (d?.error === "resolver_empty" && (f.from || f.to)) {
         // The API uses one word for an empty store object and for a window without rows. With a window it is the window.
         return answer(fail(`${id}: NO ROWS IN THIS WINDOW (${f.from ?? "the start"} to ${f.to ?? "the end"}${f.geo ? `, geo ${f.geo}` : ""}). ` +
@@ -415,7 +431,8 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     const m = await jsonCapped<SeriesMeta>(r);
     if (!m) return fail("get_econ_series_metadata: the answer could not be read. Try again.");
     const end = dayOf(m.end_date);
-    return text(JSON.stringify(m, null, 1) +
+    const none = noPublishedValues(m);
+    return text((none ? `NO PUBLISHED VALUES - ${none}. ${NO_VALUES_ADVICE}\n\n` : "") + JSON.stringify(m, null, 1) +
       (end && end > todayUtc() ? `\n\nNOTE on end_date ${end}: ${FUTURE_NOTE}` : "") +
       (m.last_updated ? "" : "\n\nNOTE on last_updated: no successful update is recorded for this series, so its freshness is not known."));
   });

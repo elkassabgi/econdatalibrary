@@ -522,6 +522,56 @@ test("check values: real, empty and all-zero series are told apart; no key is an
   assert.match((await call("check_econ_series_values", { series_id: "bls:X" })).text, /API KEY NEEDED/);
 });
 
+// ── a series for which the publisher shows no number (no_published_values) ──
+const SENTENCE = "BEA withholds all values of this series";
+const NONE = { ...META, series_id: "bea:X", title: "Income, one county", start_date: null, end_date: null, csv_url: null, no_published_values: SENTENCE };
+test("no published values: the series tools give the sentence, ask for no data and no key", async () => {
+  for (const tool of ["get_econ_series", "check_econ_series_values"]) {
+    for (const key of [null, KEY]) {
+      const calls = stub(seriesRoutes("bea:X", () => { throw new Error("must not be asked"); }, () => json(NONE)));
+      const r = await call(tool, { series_id: "bea:X" }, key);
+      assert.equal(r.isError, true);
+      assert.match(r.text, /^bea:X: NO PUBLISHED VALUES - BEA withholds all values of this series\.\n/);
+      assert.doesNotMatch(r.text, /API KEY NEEDED|\?|curl|\.csv/);
+      assert.ok(calls.every((c) => !c.url.pathname.endsWith(".csv")));
+    }
+  }
+});
+test("no published values: the data call says it when the metadata could not be read", async () => {
+  stub(seriesRoutes("bea:X", () => json({ error: "no_published_values", series_id: "bea:X", detail: SENTENCE }, 404), () => json({}, 404)));
+  const r = await call("get_econ_series", { series_id: "bea:X" }, KEY);
+  assert.equal(r.isError, true);
+  assert.match(r.text, /^bea:X: NO PUBLISHED VALUES - BEA withholds all values of this series\./);
+  // control: another 404 keeps its own words
+  stub(seriesRoutes("bea:Y", () => json({ error: "not_found", detail: "no such id" }, 404), () => json({}, 404)));
+  assert.match((await call("get_econ_series", { series_id: "bea:Y" }, KEY)).text, /HTTP 404 \(not_found — no such id\)/);
+});
+test("no published values: the metadata starts with the sentence; other series do not have it", async () => {
+  stub(seriesRoutes("bea:X", () => json({}, 500), () => json(NONE)));
+  let r = await call("get_econ_series_metadata", { series_id: "bea:X" });
+  assert.equal(r.isError, false);
+  assert.match(r.text, /^NO PUBLISHED VALUES - BEA withholds all values of this series\. There is nothing to download/);
+  for (const v of [undefined, null, ""]) {
+    stub(seriesRoutes("bls:X", () => json({}, 500), () => json({ ...META, no_published_values: v })));
+    r = await call("get_econ_series_metadata", { series_id: "bls:X" });
+    assert.match(r.text, /^\{/);
+  }
+});
+test("dates: an entry without dates says so, one missing date stays a '?', and a full range is unchanged", async () => {
+  const row = { title: "T", license_id: "x" };
+  stub({ "/v1/catalog": () => json({ total: 3, results: [
+    { ...row, series_id: "bea:X", start_date: null, end_date: null },
+    { ...row, series_id: "bea:Y", start_date: "2001-01-01", end_date: null },
+    { ...row, series_id: "bea:Z", start_date: "2001-01-01", end_date: "2020-01-01" }] }) });
+  const r = await call("search_econ_series", { query: "income county" });
+  assert.match(r.text, /bea:X\n   T no dates in the catalogue · license:x/);
+  assert.match(r.text, /bea:Y\n   T 2001-01-01→\? ·/);
+  assert.match(r.text, /bea:Z\n   T 2001-01-01→2020-01-01 ·/);
+  assert.doesNotMatch(r.text, /\?→\?/);
+  stub(seriesRoutes("bls:X", () => json({}, 500), () => json({ ...META, start_date: null, end_date: null })));
+  assert.match((await call("get_econ_series", { series_id: "bls:X" })).text, /in the catalogue: CPI, no dates in the catalogue\./);
+});
+
 // ── get_econ_series_metadata ────────────────────────────────────────────────
 test("metadata: lang is passed on; a future end date and a missing update date are explained; 404 is an error", async () => {
   const p = "/v1/series/cbs_nl%3A1.metadata.json";
