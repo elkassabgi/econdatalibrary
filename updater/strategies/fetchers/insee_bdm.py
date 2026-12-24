@@ -17,9 +17,19 @@ FREQUENCY_WORDS gives the word. This run adds what the tail answers state. A ser
 tail is not in those answers: the complete list comes from
 `python jobs/ingest_insee_bdm.py --frequencies`, one short request for each flow.
 
-Incremental (sdmx_delta / date-tail). Each on-disk dataflow file is a SUB-UNIT:
-  - read the file's max(obs_date) and request ONLY the year-tail from upstream via the
-    SDMX 2.1 query  GET /data/<FLOW_ID>?startPeriod=<year-of-max>
+WHAT A FLOW IS ASKED FOR (2026-12-24). INSEE revises OLD years: compared with INSEE's full history that day, 12,522 of
+the 103,110 public series differed from the store (962,490 values, back to before 1990), because every pass asked only
+for the newest year. So a flow is asked IN FULL (no startPeriod) when its last full answer is FULL_DAYS old or not known;
+the date is kept for each flow in _full_history.json beside the data. The source is monthly, so in practice that is each
+pass, with the same number of requests (203 flows, 1.06 GB, 27 minutes on 2026-12-24). A pass that runs again
+soon asks those flows for the tail only. When the full answer does not come, the tail is asked and merged, the flow is named, and
+the pass is `partial`: the full answer stays due. The same after FULL_BUDGET_MIN minutes, because the cloud stops a source
+at 45: the other flows get the tail and are `deferred`, and the next pass asks them in full (the done ones are skipped).
+
+The tail (sdmx_delta / date-tail). Each on-disk dataflow file is a SUB-UNIT:
+  - read the file's max(obs_date) and request the year-tail from upstream via the
+    SDMX 2.1 query  GET /data/<FLOW_ID>?startPeriod=<year-of-max>, but never a year after the current one: two
+    surveys hold values dated 2027-12-31, and the pass asked them from 2027 while their months of 2026 stayed behind
     startPeriod with a bare year matches January of that year onward and works
     UNIFORMLY for monthly/quarterly/annual series (verified live), so we re-fetch at
     most ~1 year of overlap per flow — cheap — and, because it RE-fetches the boundary
@@ -42,8 +52,8 @@ returned series, for the freshness figures. The changed idbanks stay on an owed 
 orchestrator has recorded the pass. Before each merge the mark takes ALL idbanks that this flow returned, so a kill at
 any point leaves a mark that names at least every changed one. A structural break in one flow no longer loses the
 changes of the others: the pass is `partial` as before and hands them over.
-NOT changed by this: a value revised before the re-fetched years is not seen at all, and a value that INSEE removed
-stays stored (the merge never shrinks), so neither is reported.
+NOT changed by this: a value that INSEE removed stays stored (the merge never shrinks) and is not handed over. A full
+answer shows how many there are, and the pass prints it.
 
 HONEST-STATUS CONTRACT (Tally + finalize):
   Per dataflow sub-unit we record:
@@ -77,7 +87,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import Tally, _named, finalize, TransientStreak
+from ._common import Deadline, Tally, _named, finalize, TransientStreak
 from ._owed_mark import ALL, OWED, OwedMark
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com",
@@ -89,6 +99,9 @@ TIMEOUT = 120
 MAX_ATTEMPTS = 4
 RATE = 0.3  # polite pause between flows
 FREQUENCIES = "_frequencies.json"
+FULL_HISTORY = "_full_history.json"   # {flow: the day of its last full answer that was merged}
+FULL_DAYS = 25                        # below the monthly cadence, so that each regular pass asks in full
+FULL_BUDGET_MIN = 25                  # no new full request after this many minutes of the pass
 # INSEE's code list CL_PERIODICITE, read 2026-12-23.
 FREQUENCY_WORDS = {"A": "annual", "S": "half-yearly", "T": "quarterly", "B": "two-monthly", "M": "monthly"}
 
@@ -144,7 +157,7 @@ def _is_withdrawal_404(body: str) -> bool:
     return any(phrase in low for phrase in _WITHDRAWAL_404)
 
 
-def _get_xml(sess, url):
+def _get_xml(sess, url, attempts=MAX_ATTEMPTS):
     """GET an SDMX document.
 
     Returns:
@@ -164,12 +177,15 @@ def _get_xml(sess, url):
       DefinitiveError -> hard 4xx other than 404/429
     """
     last = None
-    for attempt in range(MAX_ATTEMPTS):
+    for attempt in range(attempts):
         try:
             r = sess.get(url, headers=UA, timeout=TIMEOUT)
-        except (requests.Timeout, requests.ConnectionError) as e:
+        # ChunkedEncodingError: an answer that breaks off (2 of 203 full answers on 2026-12-24). It is not a
+        # ConnectionError in requests, and uncaught it would end the whole pass.
+        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.ContentDecodingError) as e:
             last = str(e)[:120]
-            if attempt == MAX_ATTEMPTS - 1:
+            if attempt == attempts - 1:
                 raise TransientError(f"insee_bdm GET {url[-70:]}: {last}")
             time.sleep(min(5 * (attempt + 1), 30))
             continue
@@ -180,7 +196,7 @@ def _get_xml(sess, url):
                 # 200 but unparseable body — could be a transient gateway HTML page;
                 # retry within budget, then surface as transient (not silent no_change).
                 last = f"unparseable 200 body: {e}"
-                if attempt == MAX_ATTEMPTS - 1:
+                if attempt == attempts - 1:
                     raise TransientError(f"insee_bdm GET {url[-70:]}: {last}")
                 time.sleep(min(5 * (attempt + 1), 30))
                 continue
@@ -190,7 +206,7 @@ def _get_xml(sess, url):
             return ("STRUCTURAL", _local(root.tag))
         if r.status_code in (429, 500, 502, 503, 504):
             last = f"HTTP {r.status_code}"
-            if attempt == MAX_ATTEMPTS - 1:
+            if attempt == attempts - 1:
                 raise TransientError(f"insee_bdm GET {url[-70:]}: {last}")
             time.sleep(min(5 * (attempt + 1), 30))
             continue
@@ -233,6 +249,27 @@ def _parse_obs(root, flow_id):
                         dates.append(d)
                         values.append(v)
     return idbanks, dates, values, n_series
+
+
+def _full_days(out_dir) -> dict:
+    """{flow: ISO day} of _full_history.json. Missing or unreadable: {}, so every flow is asked in full - too much, never
+    too little."""
+    try:
+        raw = blob.read_bytes(os.path.join(out_dir, FULL_HISTORY))
+        got = {} if raw is None else json.loads(raw.decode("utf-8"))
+        return {k: str(v) for k, v in got.items()} if isinstance(got, dict) else {}
+    except Exception as e:                       # noqa: BLE001
+        print(f"[insee_bdm] {FULL_HISTORY} not read ({type(e).__name__}): every flow is asked in full", flush=True)
+        return {}
+
+
+def _full_is_due(day, today) -> bool:
+    """A day that is missing, not a date, or in the future counts as due."""
+    try:
+        age = (today - dt.date.fromisoformat(str(day))).days
+    except ValueError:
+        return True
+    return age < 0 or age >= FULL_DAYS
 
 
 def _all_idbanks(out_dir, pfiles) -> dict:
@@ -344,6 +381,10 @@ def update(unit, since) -> Result:
     streak = TransientStreak()
     stated: dict[str, str] = {}    # IDBANK -> INSEE's FREQ, from every answer of this run
     differ: dict[str, set] = {}    # IDBANK -> the letters, when two flows do not state the same
+    today = dt.date.today()
+    full_days = _full_days(out_dir)
+    n_full = kept_only_here = 0
+    full_time = Deadline(FULL_BUDGET_MIN)
 
     for fn in pfiles:
         flow_id = fn[:-len(".parquet")]
@@ -374,7 +415,7 @@ def update(unit, since) -> Result:
         # Year-tail startPeriod: re-fetch from January of the boundary year forward
         # (uniform across M/Q/A; merge dedups the overlap and captures revisions).
         if existing_max is not None:
-            start_year = existing_max.year
+            start_year = min(existing_max.year, today.year)     # not 2027 for a value dated 2027-12-31
         elif since:
             try:
                 start_year = dt.date.fromisoformat(since).year
@@ -384,11 +425,21 @@ def update(unit, since) -> Result:
             start_year = None  # no anchor -> request whole flow (first-time backfill)
 
         url = f"{BASE}/data/{flow_id}"
-        if start_year is not None:
-            url += f"?startPeriod={start_year}"
-
+        tail = url if start_year is None else f"{url}?startPeriod={start_year}"
+        full = _full_is_due(full_days.get(flow_id), today)
+        if full and tail != url and full_time.spent():
+            full = False
+            tally.deferred_unit(f"{flow_id}: full history, newest year only in this pass")
+        no_full = None                           # why the full answer did not come
         try:
-            root = _get_xml(sess, url)
+            if full and tail != url:
+                try:
+                    root = _get_xml(sess, url, MAX_ATTEMPTS // 2)
+                except TransientError as e:
+                    full, no_full = False, str(e)[-70:]
+                    root = _get_xml(sess, tail, MAX_ATTEMPTS // 2)      # both together: as many tries as before
+            else:
+                root = _get_xml(sess, tail)
         except TransientError as e:
             # Leave this flow's existing data untouched; record & keep going so one flaky
             # flow can't strand the other 200. -> run becomes 'partial'.
@@ -407,6 +458,9 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
             continue
         streak.ok()
+        if no_full:
+            # The newest year is merged below; the old years stay due. transient: the pass is `partial` and names the flow.
+            tally.transient_unit(f"{flow_id}: full history not received, newest year only: {no_full}")
 
         if isinstance(root, tuple) and root[0] == "STRUCTURAL":
             # 200 parsed as XML but the SDMX data envelope is gone (root=<root[1]>).
@@ -472,6 +526,15 @@ def update(unit, since) -> Result:
             if changed.get(ib) is None or (d is not None and d > changed[ib]):
                 changed[ib] = d
         total += n
+        if full:
+            n_full += 1
+            kept_only_here += max(n - new_tbl.num_rows, 0)
+            full_days[flow_id] = today.isoformat()
+            try:                                 # after the merge: a kill before this line only asks once more
+                blob.write_bytes_atomic(os.path.join(out_dir, FULL_HISTORY),
+                                        json.dumps(full_days, sort_keys=True).encode("utf-8"))
+            except Exception as e:               # noqa: BLE001
+                print(f"[insee_bdm] {FULL_HISTORY} not stored after {flow_id}: {type(e).__name__}", flush=True)
         # A flow that returned real Obs from a 200 is a SUCCESSFUL sub-unit (data
         # flowed), even when the year-tail overlaps fully and the merge nets zero new
         # rows. Mark it added_unit(len(rows)) so it does NOT feed the all-empty
@@ -486,6 +549,8 @@ def update(unit, since) -> Result:
                 returned[ib] = md
         time.sleep(RATE)
 
+    print(f"[insee_bdm] {n_full} of {len(pfiles)} flows answered in full; {kept_only_here:,} stored rows are not in those "
+          f"answers any more (kept)", flush=True)
     if maxd is None:
         # Fully-quiet run (no flow merged): report the max on-disk boundary as last_obs.
         maxd = frontier
