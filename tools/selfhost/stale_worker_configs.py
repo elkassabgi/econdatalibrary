@@ -50,7 +50,7 @@ SUFFIX = ".stale-before-T0"
 INSIDE = ("", "repo", "econ", "econdatalibrary", "econfindatalibrary", "clone", "code", "src", "main", "base", "head",
           "wt", "tree", "checkout")
 NAMES = ("wrangler.toml", "wrangler.json", "wrangler.jsonc", "wrangler.soak.toml")
-REDIRECT = os.path.join(".wrangler", "deploy", "config.json")
+REDIRECT = os.path.normpath(".wrangler/deploy/config.json")
 HEAD = ("class", "path", "worker", "forward", "sha256")
 CLASSES = ("RENAME", "ACTIVE", "LEFT", "LIVE", "CURRENT", "OTHER", "LOOK")
 
