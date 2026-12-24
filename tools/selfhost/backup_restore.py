@@ -44,13 +44,15 @@ ECON_BACKUP_ROOT names <root>. It has no default; backup and status stop with a 
   python -I -B tools/selfhost/backup_restore.py backup  --live --kind nightly --end-by HH:MM
   python -I -B tools/selfhost/backup_restore.py status
   python -I -B tools/selfhost/backup_restore.py restore --set <a set> --into <an empty folder>
-  python -I -B tools/selfhost/backup_restore.py prove   --live --objects <the content files> \\
+  python -B    tools/selfhost/backup_restore.py prove   --live --objects <the content files> \\
                                                         --restored <the restored folder> --work <an empty folder>
+The first three need the standard library only. prove builds the service's copies as the swap does and needs PyYAML too.
 Messages never print a series id or a source name (withheld data): a difference is named by its number.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import datetime as dt
 import hashlib
@@ -90,6 +92,7 @@ SET_NAME = re.compile(r"^set-(\d{8}T\d{6}Z)-(nightly|pinned|copy)$")
 PARTIAL, EXPIRED = ".partial", ".expired"
 LOG, RESTORED, RESTORING = "backup_log.jsonl", "RESTORED.json", "RESTORE_RUNNING"
 CLEAN = "none since the backup"
+CHUNK = 8 << 20                              # a file below this size is read in one step
 TICK_OPS = 100_000                           # SQLite steps between two looks during a count or a quick_check
 MANIFEST = "manifest.json"
 CATALOGUE, STATE, INDEX = "catalogue.sqlite", "state.sqlite", "blob_index.sqlite"
@@ -118,10 +121,25 @@ def free_bytes(path: str) -> int:
     return shutil.disk_usage(path).free
 
 
+def blob_store_root() -> str:
+    """updater.blob.SELFHOST_BLOB_ROOT. That module needs pyarrow, and `python -I` (the nightly runner) does not see
+    a package in the user's own package folder. A backup needs no parquet, so the constant is read from the text then."""
+    try:
+        from updater import blob                                                   # noqa: PLC0415
+        return blob.SELFHOST_BLOB_ROOT
+    except ModuleNotFoundError as e:
+        if (e.name or "").split(".")[0] != "pyarrow":
+            raise
+    with open(os.path.join(REPO, "updater", "blob.py"), encoding="utf-8") as fh:
+        body = ast.parse(fh.read()).body
+    (value,) = [ast.literal_eval(n.value) for n in body if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "SELFHOST_BLOB_ROOT" for t in n.targets)]
+    return value
+
+
 def live_roots() -> tuple[str, ...]:
-    from updater import blob                                                       # noqa: PLC0415
     return (os.path.dirname(catalog_path.BUILD_PATH), os.path.dirname(os.path.dirname(catalog_path.LOCK_PATH)),
-            os.path.dirname(blob.SELFHOST_BLOB_ROOT))
+            os.path.dirname(blob_store_root()))
 
 
 def not_live(path: str, what: str) -> str:
@@ -157,29 +175,23 @@ def backup_root() -> str:
 
 
 # ---- files ------------------------------------------------------------------------------------------------
-def open_shared(path: str):
-    """Open for reading so that a writer can still replace or delete the file (Windows refuses that by default, and
-    the statcan lane replaces its files while a backup reads them)."""
-    if os.name != "nt":
-        return open(path, "rb")
-    import ctypes                                                                  # noqa: PLC0415
-    import msvcrt                                                                  # noqa: PLC0415
-    from ctypes import wintypes                                                    # noqa: PLC0415
-    fn = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
-    fn.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
-                   wintypes.HANDLE]
-    fn.restype = wintypes.HANDLE
-    h = fn(os.path.abspath(path), 0x80000000, 0x1 | 0x2 | 0x4, None, 3, 0x08000000, None)   # sequential scan
-    if h == wintypes.HANDLE(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    return os.fdopen(msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY), "rb")
+def _chunks(path: str):
+    """The bytes of a file. A small one - each file that a running writer replaces is small - is read whole and is
+    CLOSED before anything is done with it: on Windows nobody can replace a file while someone has it open, whatever
+    the share mode, and the statcan lane tries for about 6 s only (updater/blob.py write_bytes_atomic)."""
+    with open(path, "rb") as fh:
+        buf = fh.read(CHUNK)
+        while len(buf) == CHUNK:
+            yield buf
+            buf = fh.read(CHUNK)
+    yield buf
 
 
 def copy_hashed(src: str, dst: str, tick) -> tuple[int, str]:
     """Copy one plain file; (bytes, sha256 of what was read). dst must not exist."""
     h, n = hashlib.sha256(), 0
-    with open_shared(src) as fi, open(dst, "xb") as fo:
-        while buf := fi.read(8 << 20):
+    with open(dst, "xb") as fo:
+        for buf in _chunks(src):
             h.update(buf)
             fo.write(buf)
             n += len(buf)
@@ -192,7 +204,7 @@ def copy_hashed(src: str, dst: str, tick) -> tuple[int, str]:
 def sha256_file(path: str, tick=lambda: None) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
-        while buf := fh.read(8 << 20):
+        while buf := fh.read(CHUNK):
             h.update(buf)
             tick()
     return h.hexdigest()
@@ -306,9 +318,8 @@ def _immutable(path: str) -> str:
 # ---- backup -----------------------------------------------------------------------------------------------
 def live_sources() -> dict:
     """The machine's own places, from the constants the service uses."""
-    from updater import blob                                                       # noqa: PLC0415
     return {"catalogue": catalog_path.BUILD_PATH, "state": os.path.join(catalog_path.LIVE_STATE_DIR, "state.db"),
-            "index": os.path.join(blob.SELFHOST_BLOB_ROOT, "index.db"),
+            "index": os.path.join(blob_store_root(), "index.db"),
             "statcan": os.path.join(os.path.dirname(catalog_path.BUILD_PATH), "clean_full", "statcan"),
             "removal_log": os.path.join(catalog_path.LIVE_STATE_DIR, licence_targets.REMOVAL_LOG)}
 
@@ -373,6 +384,9 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
     root = not_live(root, "the backup folder")
     if live:
         writers_are_held(writers_stopped)
+        if parquets and not writers_stopped:
+            raise Refused("the statcan parquets are large, and the statcan lane cannot replace a file while this reads "
+                          "it: stop the lane first and then add --writers-stopped")
     else:
         for role in ("catalogue", "state", "index", "statcan", "removal_log"):
             if sources.get(role):
@@ -809,7 +823,7 @@ def _removals_since(set_dir: str, m: dict, current: str | None) -> str:
     if any(f["name"] == f"files/{licence_targets.REMOVAL_LOG}" for f in m["files"]):
         with open(os.path.join(set_dir, "files", licence_targets.REMOVAL_LOG), "rb") as fh:
             old = fh.read()
-    with open_shared(current) as fh:
+    with open(current, "rb") as fh:
         return CLEAN if fh.read() == old else "PENDING"
 
 
@@ -879,9 +893,11 @@ def service(name: str, *, catalogue: str, state: str, index: str, objects: str, 
             try:
                 c.request("GET", path, headers={swap.SECRET_HEADER: secret})
                 r = c.getresponse()
-                # headers of the hop, not of the answer
-                return r.status, {k.lower(): v for k, v in r.getheaders()
-                                  if k.lower() not in ("date", "connection", "keep-alive")}, r.read()
+                headers: dict[str, tuple] = {}           # a header can come twice: every value counts
+                for k, v in r.getheaders():
+                    if k.lower() not in ("date", "connection", "keep-alive"):      # of the hop, not of the answer
+                        headers[k.lower()] = (*headers.get(k.lower(), ()), v)
+                return r.status, headers, r.read()
             finally:
                 c.close()
         yield ask
@@ -1013,7 +1029,8 @@ def main(argv: list[str] | None = None) -> int:
     for n in ("catalogue", "state", "index", "statcan", "removal-log"):
         b.add_argument(f"--{n}", help="a COPY (not with --live)")
     b.add_argument("--extra", action="append", default=[], metavar="NAME=PATH", help="one more SQLite database")
-    b.add_argument("--statcan-parquets", action="store_true", help="also copy the statcan parquets (large)")
+    b.add_argument("--statcan-parquets", action="store_true", help="also copy the statcan parquets (large); with --live the lane "
+                   "must be stopped")
     b.add_argument("--end-by", help="HH:MM local: the backup must be complete by then")
     b.add_argument("--lock-wait", type=float, default=14_400.0, help="seconds to wait for the writer lock")
     b.add_argument("--rate-mb-s", type=float, default=DEFAULT_RATE_MB_S)

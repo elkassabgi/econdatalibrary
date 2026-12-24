@@ -583,13 +583,21 @@ def test_the_starter_is_ascii():
     assert open(PS1, "rb").read().isascii(), "PS 5.1 reads a .ps1 without a BOM as ANSI"
 
 
+def test_the_starter_lets_python_see_the_packages_of_the_user():
+    """PyYAML is there on the workstation, and the build of the copies stops without it."""
+    with open(PS1, encoding="ascii") as fh:
+        (start,) = [ln for ln in fh if "'--if-due'" in ln]
+    assert "'-B'" in start and not {"'-I'", "'-s'"} & set(start.replace("(", " ").replace(",", " ").split())
+
+
 @pytest.mark.skipif(not POWERSHELL, reason="Windows PowerShell only")
 def test_the_starter(tmp_path):
     root = tmp_path / "root"
     (root / "tools" / "selfhost").mkdir(parents=True)
     shutil.copy(PS1, root / "tools" / "selfhost")
     job = root / "a job.py"
-    job.write_text("import sys, time\nprint(sys.argv[1:])\nif 'x' in open(__file__ + '.do').read(): time.sleep(60)\n"
+    job.write_text("import sys, time\nif sys.flags.isolated or sys.flags.no_user_site: raise SystemExit(9)\n"
+                   "print(sys.argv[1:])\nif 'x' in open(__file__ + '.do').read(): time.sleep(60)\n"
                    "raise SystemExit(int(open(__file__ + '.do').read()))\n")
     do, flag = root / "a job.py.do", tmp_path / "flag"
 

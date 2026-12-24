@@ -11,6 +11,10 @@
     program and its children are ended. The next start then repairs what is left, from the router's word.
 
     An error text of Python (a crash) is added to logs\catalogue_swap.stderr.log.
+
+    NOT WITH THE ISOLATED MODE OF PYTHON. The build of the copies reads updater\discontinued.yaml
+    (core/sync_state_d1.py) and needs PyYAML. On the workstation PyYAML is in the user's own package folder, which the
+    isolated mode hides: each swap would stop with FATAL.
 #>
 param(
     [switch] $IfDue,
@@ -44,7 +48,7 @@ $rc = 98
 $note = $null
 try {
     $p = Start-Process -FilePath $Python -NoNewWindow -PassThru -WorkingDirectory $root `
-        -ArgumentList @('-I', '-B', ('"{0}"' -f $Script), '--if-due') -RedirectStandardError $err -RedirectStandardOutput $out
+        -ArgumentList @('-B', ('"{0}"' -f $Script), '--if-due') -RedirectStandardError $err -RedirectStandardOutput $out
     $null = $p.Handle            # PS 5.1: without a handle read now, ExitCode is $null after WaitForExit
     try { $p.PriorityClass = 'BelowNormal' } catch { }                    # a run that ended at once has no handle
     if ($p.WaitForExit([int]($LimitMin * 60 * 1000))) {
