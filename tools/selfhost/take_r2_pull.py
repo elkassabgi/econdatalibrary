@@ -16,6 +16,8 @@ FOR EACH FILE
         minutes to --next-pass-utc, no running program of the store, and the writer gate (tools/ci_writer_gate.py) CLEAR in
         the last 10 minutes. In the hold of S4 (logs/STOP_DISPATCH and logs/local_heavy.DONE) nobody else writes, and the
         gate is not asked.
+        "Again" is not "at the same moment": the list of processes can be 10 s old and the gate's answer 10 minutes. So the size and the
+        time of our file are compared directly before each replace, and before each step of the way back.
     P3  the old file is kept below --waiting/<store>/, proven by sha256, before the replace. On the same drive it is a second
         name (no copy), on another drive a copy. A file that is there already is never written over.
         The rows that only the old file has are counted with mirror_sync's own comparison and named in the receipt. They are
@@ -185,9 +187,13 @@ class Pull(T.Job):
         self.before = {}                                                  # {(key, etag): the last line of the ledger}
         if os.path.exists(self.ledger):
             with open(self.ledger, encoding="utf-8") as f:
-                for ln in filter(str.strip, f):
-                    x = T.json.loads(ln)
-                    self.before[x["key"], x["etag"]] = x
+                for i, ln in enumerate(f, 1):
+                    try:
+                        x = T.json.loads(ln)
+                        self.before[x["key"], x["etag"]] = x
+                    except (ValueError, KeyError, TypeError):
+                        raise K.Refused(f"line {i} of {self.ledger} is not whole (a cut during the write?). A person looks at the "
+                                        "file of that line, keeps a copy of the ledger and takes the line out") from None
 
     def note(self, r: dict, event: str, **more) -> None:
         x = {"utc": K.utcnow(), "event": event, "key": r["key"], "etag": r["r2_etag"], "list_sha256": self.listed,
@@ -274,6 +280,7 @@ class Pull(T.Job):
             return "done", "this list did not write it"
         r["_old"] = {k: was[k] for k in ("old_size", "old_mtime_ns", "old_md5", "old_sha256", "waiting") if k in was}
         here = os.path.isfile(p)
+        seen = here and (os.stat(p).st_size, os.stat(p).st_mtime_ns)      # before the first hash
         if r["new"]:
             if not here:
                 return "done", "the file is not here"
@@ -286,7 +293,7 @@ class Pull(T.Job):
         sha = T.hashes(p)[1] if r["new"] else was["old_sha256"]
         if not os.path.exists(src) or T.hashes(src)[1] != sha:
             return "kept", "the old file is not at the waiting place"
-        if r["new"] and os.path.exists(dest):
+        if r["new"] and os.path.exists(dest) and T.hashes(dest)[1] != sha:
             return "kept", "a file of this name is at the place for undone files"
         if not apply:
             return "ready", ""
@@ -305,6 +312,8 @@ class Pull(T.Job):
             why = self.watch.closed() or self.watch.busy(r["st"])
             if why:
                 return "kept", why
+            if not os.path.isfile(p) or (os.stat(p).st_size, os.stat(p).st_mtime_ns) != seen:
+                return "kept", "VOID: the file was written again during the work"
             if r["new"]:
                 os.remove(p)                                             # its bytes are proven at dest, and R2 has them
             else:

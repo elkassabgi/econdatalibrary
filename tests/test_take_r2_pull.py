@@ -174,6 +174,49 @@ def test_a_file_that_was_written_after_the_pull_does_not_go_back(env):
     assert "a person looks first" in env.why(A, "undo") and "a person looks first" in env.why(C, "undo")
 
 
+@pytest.mark.parametrize("key", [A, C])
+def test_a_write_during_the_way_back_stays(env, monkeypatch, key):
+    """A program that starts and ends during the copy: nobody sees the process, only the file tells it."""
+    env.list(env.row(key))
+    env.run("--apply")
+    real = P.shutil.copy2
+    with monkeypatch.context() as m:
+        m.setattr(P.shutil, "copy2", lambda *a: (real(*a), env.here(key, table(9), NS + 500)))
+        assert env.run("--undo", "--apply") == 1 and "written again" in env.why(key, "undo")
+    assert env.tree()[key] == (md5(table(9)), NS + 500)
+
+
+def test_a_way_back_that_was_stopped_after_the_copy_goes_on(env, monkeypatch):
+    env.list(env.row(C))
+    env.run("--apply")
+    real = P.shutil.copy2
+    with monkeypatch.context() as m:
+        m.setattr(P.shutil, "copy2", lambda *a: (real(*a), setattr(env, "lines", [(77, "python -m updater.run")])))
+        assert env.run("--undo", "--apply") == 1
+    env.lines = []
+    assert env.run("--undo", "--apply") == 0 and C not in env.tree()
+
+
+def test_the_place_for_undone_files_is_not_written_over(env):
+    env.list(env.row(C))
+    env.run("--apply")
+    q = os.path.join(env.waiting, "_undone", *C.split("/"))
+    os.makedirs(os.path.dirname(q))
+    with open(q, "wb") as f:
+        f.write(b"another")
+    assert env.run("--undo", "--apply") == 1 and env.tree()[C] == LEVEL[C] and open(q, "rb").read() == b"another"
+
+
+@pytest.mark.parametrize("cut", ['{"key": "clean_f', '{"event": "intent"}', "7"])
+def test_a_ledger_line_that_is_not_whole_is_named(env, capsys, cut):
+    env.run("--apply")
+    with open(os.path.join(env.out, "ledger.jsonl"), "a") as f:
+        f.write(cut)
+    before = env.tree()
+    for argv in (("--apply",), ("--undo", "--apply")):
+        assert env.run(*argv) == 2 and "line 7 of" in capsys.readouterr().out and env.tree() == before
+
+
 def test_a_damaged_kept_file_does_not_come_back(env):
     env.run("--apply")
     with open(os.path.join(env.waiting, "cso", "a.parquet"), "ab") as f:
