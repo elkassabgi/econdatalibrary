@@ -1,4 +1,4 @@
-# Off-machine daily check of the self-hosted econ API (docs/ECON_SELF_HOSTING_PLAN.md, code change 6;
+# Off-machine check, two times a day, of the self-hosted econ API (docs/ECON_SELF_HOSTING_PLAN.md, code change 6;
 # tools/selfhost/watch_edge.py). It runs HERE, not on the workstation it watches.
 #
 # Always: the public edge is up and fresh, and the deployed edge's FORWARD / EDGE_STATE match what this
@@ -14,6 +14,10 @@ name: selfhost-watch
 on:
   schedule:
     - cron: '41 6 * * *'        # off-minute: Actions crons on :00 are delayed or dropped
+    # AFTER THE DAILY MAIL OF THE SAME DAY (T0 plan B39, C11). On the workstation the mail goes at 14:00 Chicago at the
+    # latest and is judged from 16:00 (tools/guard_heartbeat.py); 22:17Z is 16:17 in winter and 17:17 in summer: a
+    # second run, after the daily mail is due.
+    - cron: '17 22 * * *'
   workflow_dispatch:
 
 permissions:
@@ -45,6 +49,9 @@ jobs:
       # the public /v1/guard-heartbeat route (timestamp and counts only). Runs once the repository variable
       # GUARD_HEARTBEAT_URL is set, which is after the worker with that route is deployed.
       # always(): an edge check that failed must not hide a dead watchdog (R1226; updater-daily did the same)
+      # FROM T0 ON (SELFHOST_NO_WRITES_SINCE is set) the step also runs with an empty URL, and fails then, and the beat
+      # MUST report the desktop pass, the daily mail and the catalogue swap: a missing field is a failure, not a note
+      # (T0 plan B39 L3, B42)
       - name: Check the workstation watchdog's heartbeat
-        if: ${{ always() && vars.GUARD_HEARTBEAT_URL != '' }}
-        run: python -B tools/guard_heartbeat.py --check --from-url "${{ vars.GUARD_HEARTBEAT_URL }}"
+        if: ${{ always() && (vars.GUARD_HEARTBEAT_URL != '' || vars.SELFHOST_NO_WRITES_SINCE != '') }}
+        run: python -B tools/guard_heartbeat.py --check --from-url "${{ vars.GUARD_HEARTBEAT_URL }}" --after-t0 "${{ vars.SELFHOST_NO_WRITES_SINCE }}"

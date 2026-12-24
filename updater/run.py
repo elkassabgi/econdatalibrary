@@ -625,8 +625,10 @@ def main():
     from . import orchestrate
 
     if selfhosted:
-        from core.catalog_path import writer_lock                           # noqa: PLC0415
-        with writer_lock():
+        # waited for, up to an hour: another writer (the statcan lane, the swap, a tool) holds it for minutes, and a
+        # pass that stops at once has asked no publisher (T0 plan B36, review round 4, M1)
+        from core.catalog_path import waiting_writer_lock                   # noqa: PLC0415
+        with waiting_writer_lock():
             res = orchestrate.run_once(sources=a.source, strategies=a.strategy, cadences=a.cadence,
                                        force=a.force, dry=a.dry, scheduled=a.scheduled)
     else:

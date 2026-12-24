@@ -37,6 +37,8 @@ def t0(tmp_path, monkeypatch):
     monkeypatch.setattr(gh, "_alive_jobs_detail", lambda: [])
     monkeypatch.setattr(gh, "_emptiness_verdict", lambda: {"ran": True, "fetch_without_write": 0, "unreadable": 0})
     monkeypatch.setattr(gh.r2_util, "client", lambda *a, **k: pytest.fail("R2 used after T0"))
+    monkeypatch.setattr(gh, "_catalogue_swap_beat", lambda: None)      # never this machine's real router
+    monkeypatch.setattr(gh, "DAILY_GATE_STATUS_LOCAL", str(tmp_path / "daily_gate.last.json"))
     (tmp_path / "CUTOVER").write_text("")
     yield tmp_path
     if blob._process_session is not None:
@@ -117,7 +119,7 @@ def test_an_unreadable_process_table_is_reported_as_unknown(monkeypatch, capsys)
 def test_main_routes_from_url_and_local(monkeypatch):
     """R1226: a main() that ignored --from-url survived; --local was named in a message and did not exist."""
     seen = []
-    monkeypatch.setattr(gh, "check_url", lambda url, age: seen.append(("url", url)) or 0)
+    monkeypatch.setattr(gh, "check_url", lambda url, age, **kw: seen.append(("url", url)) or 0)
     monkeypatch.setattr(gh, "check", lambda age, local=False: seen.append(("check", local)) or 0)
     for argv in (["--check", "--from-url", "https://x/v1/guard-heartbeat"], ["--check", "--local"], ["--check"]):
         monkeypatch.setattr(sys, "argv", ["guard_heartbeat.py", *argv])
@@ -131,6 +133,11 @@ def test_the_local_check_reads_the_full_beat_from_the_self_hosted_store(t0, caps
     monkeypatch.setattr(gh, "_lane_problem", lambda beat, now: None)
     # nor is the sec_edgar local run's (tests/test_sec_edgar_local_task.py): this checkout never ran it
     monkeypatch.setattr(gh, "_sec_edgar_problem", lambda rec, now: None)
+    # nor is the desktop pass (its own tests are at the end of this file)
+    monkeypatch.setattr(gh, "_desktop_pass_problem", lambda rec, now: None)
+    # nor the daily mail and the catalogue swap (tests/test_selfhost_daily_mail.py)
+    monkeypatch.setattr(gh, "_daily_gate_problem", lambda rec, now: None)
+    monkeypatch.setattr(gh, "_catalogue_swap_problem", lambda rec, now: None)
     assert gh.publish() == 0
     assert gh.check(45, local=True) == 0
     assert "guard heartbeat OK" in capsys.readouterr().out
@@ -189,3 +196,103 @@ def test_the_off_machine_check_fails_what_is_not_a_fresh_clean_beat(monkeypatch,
         body["fetch_without_write"] = 2
     _serve(monkeypatch, body, urllib.error.URLError("503") if case == "unreachable" else None)
     assert gh.check_url("https://edge.example/v1/guard-heartbeat", 45) == 1
+
+
+# --- the desktop pass (T0 plan B36, review round 4, M2) ---
+NOW = dt.datetime(2027, 1, 20, 12, 0, tzinfo=dt.timezone.utc)
+
+
+def _ago(h):
+    return (NOW - dt.timedelta(hours=h)).isoformat()
+
+
+def _rec(**kw):
+    return {"last_ok_utc": _ago(10), "hours_since_ok": 10.0, "empty_passes": 0, "running": False, "lock_utc": None,
+            "step_utc": None, **kw}
+
+
+@pytest.mark.parametrize("rec, word", [
+    (_rec(), None),
+    (_rec(empty_passes=1), None),
+    (_rec(empty_passes=2), "2 passes in a row"),
+    (_rec(last_ok_utc=_ago(29.9)), None),
+    (_rec(last_ok_utc=_ago(30.1)), "ended 30 h ago"),
+    (_rec(last_ok_utc=None), "no record of a pass"),
+    # a long pass is not late: judged up to its start. A chain of passes that stop at once is.
+    (_rec(last_ok_utc=_ago(50), running=True, lock_utc=_ago(26), step_utc=_ago(1)), None),
+    (_rec(last_ok_utc=_ago(50), running=True, lock_utc=_ago(0.2), step_utc=_ago(0.1)), "ended 50 h ago"),
+    (_rec(running=True, lock_utc=_ago(9), step_utc=_ago(7.9)), None),
+    (_rec(running=True, lock_utc=_ago(9), step_utc=_ago(8.1)), "LONG STEP"),
+    (_rec(running=True, lock_utc=_ago(9)), "LONG STEP"),
+    (_rec(running=True, lock_utc=_ago(7)), None),
+    (_rec(running=None, last_ok_utc=_ago(31)), "ended 31 h ago"),
+    ({"unreadable": "PermissionError: x"}, "cannot be read"),
+    (None, "cannot be read"),
+])
+def test_the_desktop_pass_verdict(monkeypatch, rec, word):
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+    got = gh._desktop_pass_problem(rec, NOW)
+    assert (got is None) if word is None else (got and word in got), got
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: False)
+    assert gh._desktop_pass_problem(rec, NOW) is None, "nothing to judge before T0"
+
+
+def test_the_desktop_pass_record_is_read_from_the_pass_s_own_files(monkeypatch, tmp_path):
+    from updater import writer_lock
+    files = {k: str(tmp_path / k) for k in ("ok", "empty", "lock", "step")}
+    monkeypatch.setattr(gh, "DESKTOP_PASS_FILES", files)
+
+    def put(k, text):
+        (tmp_path / k).write_bytes(text.encode("ascii"))
+    got = gh._desktop_pass_beat(NOW)
+    assert got == {"last_ok_utc": None, "hours_since_ok": None, "empty_passes": 0, "running": False, "lock_utc": None,
+                   "step_utc": None}
+    put("ok", "2027-01-20T02:00:00.1234567Z\r\n")              # PowerShell's 'o'
+    put("empty", "2027-01-20T11:00:00.0000000Z\r\n3\r\nempty\r\n")
+    got = gh._desktop_pass_beat(NOW)
+    assert got["hours_since_ok"] == 10.0 and got["empty_passes"] == 3
+    put("empty", "2027-01-20T11:00:00.0000000Z\r\n")
+    assert gh._desktop_pass_beat(NOW)["empty_passes"] == 1, "the first form had no count"
+    start = 1_800_000_000.0
+    ticks = str(int((start + 62_135_596_800) * 10_000_000))
+    put("lock", f"77,{ticks}\r\n")
+    put("step", f"77,{ticks},2027-01-20T11:30:00.0000000Z\r\n")
+    monkeypatch.setattr(writer_lock, "_start_time", lambda pid: start)
+    got = gh._desktop_pass_beat(NOW)
+    assert got["running"] is True and got["step_utc"].startswith("2027-01-20T11:30") and got["lock_utc"]
+    put("step", "77,1,2027-01-20T11:30:00.0000000Z\r\n")
+    assert gh._desktop_pass_beat(NOW)["step_utc"] is None, "another pass's step"
+    monkeypatch.setattr(writer_lock, "_start_time", lambda pid: start + 60)
+    assert gh._desktop_pass_beat(NOW)["running"] is False, "a pid used again"
+    monkeypatch.setattr(writer_lock, "_start_time", lambda pid: None)
+    assert gh._desktop_pass_beat(NOW)["running"] is False
+
+    def denied(pid):
+        raise PermissionError(pid)
+    monkeypatch.setattr(writer_lock, "_start_time", denied)
+    assert gh._desktop_pass_beat(NOW)["running"] is None
+    os.mkdir(tmp_path / "d")
+    monkeypatch.setattr(gh, "DESKTOP_PASS_FILES", {**files, "ok": str(tmp_path / "d")})
+    assert "unreadable" in gh._desktop_pass_beat(NOW)
+
+
+def test_the_beat_and_the_off_machine_reader_carry_the_desktop_pass(t0, monkeypatch, capsys):
+    import urllib.request
+    monkeypatch.setattr(gh, "DESKTOP_PASS_FILES", {k: str(t0 / k) for k in ("ok", "empty", "lock", "step")})
+    assert gh.publish() == 0
+    body = json.loads(blob.SelfhostBlob().get(gh.KEY))
+    assert "no record of a pass" in body["desktop_pass_problem"] and body["desktop_pass"]["empty_passes"] == 0
+    fresh = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    def answer(**extra):
+        b = {"utc": fresh, "table_ok": True, "jobs_alive": 1, "jobs_tracked": 1, "sec_edgar_local_ok": True,
+             "statcan_lane_ok": True, **extra}
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=60: io.BytesIO(json.dumps(b).encode()))
+    url = "https://e.example/v1/guard-heartbeat"
+    answer(desktop_pass_ok=False)
+    assert gh.check_url(url, 45) == 1 and "DESKTOP PASS NOT HEALTHY" in capsys.readouterr().out
+    answer(desktop_pass_ok=True)
+    assert gh.check_url(url, 45, require_desktop_pass=True) == 0
+    answer()
+    assert gh.check_url(url, 45) == 0 and "UNMONITORED" in capsys.readouterr().out
+    assert gh.check_url(url, 45, require_desktop_pass=True) == 1, "t0_ready: red"
