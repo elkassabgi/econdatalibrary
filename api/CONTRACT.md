@@ -62,7 +62,9 @@ starting `no_published_values:`);
 resolver yet (loud, actionable); **502** `{"error":"resolver_empty",...}` if the id
 resolves to a file but zero rows (refuse to emit an empty series silently); **502**
 `{"error":"data_unavailable",...}` if the stored object does not start with the contract
-header (malformed at rest: refused, never served as data). The R2 ETag is attached only to
+header (malformed at rest: refused, never served as data), or if the stored rows of the series cannot be served as they
+are: a bls file without the column `period` (its annual averages cannot be told from its points), or two values of one
+series on one date. The R2 ETag is attached only to
 `?raw=1` downloads of the WHOLE object (no window, no projection).
 
 **Wide sources (fhfa, census, wikidata, treasury).** These are stored with their OWN columns
@@ -236,7 +238,10 @@ Without `source=` there is NO LIKE fallback (since 2026-11-09; it read the whole
 no-match query). Instead, in order: an id-shaped `q` (`<source>:<id prefix>`) is a primary-key
 range lookup in that source; a malformed FTS expression is retried as plain quoted terms; a bare
 native code (`CUUR0000SA0`) is matched as an exact id in every served source (as typed and
-upper-cased); and a last word of 3+ characters is retried as an FTS prefix (`"emplo"*`), together with each word in singular and plural (`house prices`). A
+upper-cased); and a last word of 3+ characters is retried as an FTS prefix (`"emplo"*`), together with each word in singular and plural (`house prices`). A BLS series id that has no
+row of its own (with or without `bls:`, with or without `source=bls`) returns the public table that would hold it, found by at
+most 16 primary-key lookups; the body then adds `inside_table: {series_id, tables, detail}`. The rule names the table, it does
+not prove that BLS publishes the id. The 404 of `/v1/series/{id}` carries the same field. A
 global infix-only query therefore answers `total: 0`. Where a count is capped (10,000 per database
 for a global search; the prefix retry, the id-prefix lookup, a large source) and the cap is reached, the body adds `"total_is_lower_bound": true` and
 `total` means "at least"; the field is absent otherwise. When the catalogue database is busy the answer is
@@ -448,7 +453,8 @@ diverged, these are the pinned canonical shapes (the verify pass enforces them):
 
 - **Status codes (reconciled).** `501 not_migrated` ONLY when the source has no resolver.
   A supported source whose at-rest object/file is **absent** → `502 {"error":"data_unavailable"}`
-  (the source is migrated; the object just isn't published yet). A present file/window
+  (the source is migrated; the object just isn't published yet). The same code answers for a file that is present but
+  **malformed**: its rows of the series cannot be served as they are. A present file/window
   that yields **zero rows** → `502 {"error":"resolver_empty"}`. `404` only when the id is
   not in the catalog, or when the publisher shows no number for it (`no_published_values`). Both implementations return the SAME code for the same condition.
 

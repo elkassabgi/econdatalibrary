@@ -21,7 +21,7 @@ import { WATCH_CRON, cachedWatchStatus, runServiceWatch } from "./serviceWatch.t
 import { handlePageview, handlePageviewReport, reportDays } from "./pageview.ts";
 import { handleCatalog, presentCount } from "./catalog.ts";
 import { type Withheld, WITHHELD_ROUTE, bucketReader, isWithheld, keyWithWithheld, loadWithheld,
-  originWithheldRoute, withheldResponse } from "./withheld.ts";
+  originWithheldRoute, withheldResponse, forSource } from "./withheld.ts";
 import { handleSources } from "./sources.ts";
 import { handleLastUpdates } from "./lastUpdates.ts";
 import { handleMetadata } from "./metadata.ts";
@@ -322,7 +322,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, local: b
           if (isWithheld(await wh(), id)) return withheldResponse(id, await wh());
           const { lang, error } = reqLang(url);
           if (error) return error; // unsupported ?lang= -> honest 400
-          return await handleMetadata(id, env, lang);
+          return await handleMetadata(id, env, lang, forSource(await wh(), "bls"));
         }
         if (tail.endsWith(".csv")) {
           const enc = tail.slice(0, -".csv".length);
@@ -338,7 +338,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, local: b
           if (isWithheld(await wh(), id)) return withheldResponse(id, await wh());
           // The origin serves what the EDGE already authorised and will log: no auth and no
           // download log here (the edge counts length-less answers via x-econ-count).
-          if (local) return await handleSeriesCsv(id, url, env, ctx, async () => {});
+          if (local) return await handleSeriesCsv(id, url, env, ctx, async () => {}, forSource(await wh(), "bls"));
           // Shared-login gate (auth.ts): data downloads need the free family
           // key (hf keys work as-is); catalog/metadata/freshness stay open.
           const auth = await requireDownloadAuth(request, env);
@@ -354,7 +354,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, local: b
           const onDone = async (bytes: number, _ok: boolean) => {
             if (bytes > 0) await logDownload(env, userId, id, request, bytes);
           };
-          const resp = await handleSeriesCsv(id, url, env, ctx, onDone);
+          const resp = await handleSeriesCsv(id, url, env, ctx, onDone, forSource(await wh(), "bls"));
           // String path and gzip passthrough declare content-length (exact wire bytes); the
           // inflate shape declares none and reports delivered bytes through onDone instead.
           if (resp.status === 200 && resp.headers.has("content-length")) {

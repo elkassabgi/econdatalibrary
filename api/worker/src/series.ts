@@ -47,8 +47,7 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow, SourceRow, LicenseRow } from "./types.ts";
-import { unknownOrReplaced } from "./replacedIds.ts";
-import { etrNote, headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
+import { headerRows, idbDatasetUrl, sourceCaveat } from "./seriesHeader.ts";
 import { sourceCitation } from "./citation.ts";
 import { dataWarning, seriesNote, withDataWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE } from "./sql.ts";
@@ -64,6 +63,7 @@ import {
 } from "./csvStream.ts";
 import type { FilterOpts, Primed } from "./csvStream.ts";
 import { isGated } from "./denylist.ts";
+import { notFoundOrTable } from "./blsTables.ts";
 import { noPublishedValues, noValuesDetail } from "./noValues.ts";
 import { GEO_PROJECTION_SOURCES, geoAlias, normalizeGeoParam, filterGeoRows } from "./geoProjection.ts";
 
@@ -174,7 +174,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
     // education, ethnicity and survey. Those rows are different populations, not duplicates, and
     // nothing in the CSV separates them. Said out loud until the key is repaired, because the
     // alternative is delivering it as if it were clean.
-    headerRows("Caveat", source === "idb" ? IDB_CAVEAT : source === "etr" ? etrNote(seriesId) : null) +
+    headerRows("Caveat", sourceCaveat(seriesId)) +
     headerRows("WARNING", dataWarning(seriesId)) +
     headerRows("Note", seriesNote(seriesId).data_note) +
     row("Homepage", src?.homepage) +
@@ -190,15 +190,15 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
  *  under another id (readSeriesCsv, step 1). */
 export async function handleSeriesCsv(
   seriesId: string, url: URL, env: Env, ctx?: ExecutionContext,
-  onDone?: (bytes: number, ok: boolean) => Promise<void>,
+  onDone?: (bytes: number, ok: boolean) => Promise<void>, withheldIds: readonly string[] = [],
 ): Promise<Response> {
   const served = { id: seriesId };
-  return withDataWarning(await readSeriesCsv(served, url, env, ctx, onDone), served.id);
+  return withDataWarning(await readSeriesCsv(served, url, env, ctx, onDone, withheldIds), served.id);
 }
 
 async function readSeriesCsv(
   served: { id: string }, url: URL, env: Env, ctx?: ExecutionContext,
-  onDone?: (bytes: number, ok: boolean) => Promise<void>,
+  onDone?: (bytes: number, ok: boolean) => Promise<void>, withheldIds: readonly string[] = [],
 ): Promise<Response> {
   let seriesId = served.id;
   const requestedId = seriesId;
@@ -224,7 +224,7 @@ async function readSeriesCsv(
         geoFilter = alias.geo; geoRequested = alias.requested;
       }
     }
-    if (!series) return unknownOrReplaced(requestedId, env);
+    if (!series) return notFoundOrTable(env, requestedId, withheldIds);
   }
 
   // 2) resolver coverage (501 if the source has no at-rest resolver).

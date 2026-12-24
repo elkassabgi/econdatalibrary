@@ -23,6 +23,7 @@ import { type Withheld, WITHHELD_ID_RE, forSource, isSourceClosed, isWithheld } 
 import {
   isFtsSyntaxError, json, clampInt, offsetInt, reqLang, localizedTitle, dbFor, supportedSources, SHARDED_SOURCES,
 } from "./util.ts";
+import { blsSeriesId, blsTablesOf, insideTable } from "./blsTables.ts";
 import {
   Budget, PARTS_MATCH_CAP, PARTS_SLICE, PARTS_SOURCE_MAX, ROWS_PER_MATCH, SCOPED_INDEX_CAP, SMALL_SOURCE_MAX, SOURCE_WALK_CAP,
   matchSmall, partPatterns, refuseQuery, usesFtsSyntax, type SmallRow,
@@ -463,6 +464,17 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
   // True only when a CAPPED count reached its cap (the global prefix retry, the id-prefix seek): `total` is then
   // "at least". Emitted as `total_is_lower_bound: true` in exactly that case, so every other body is unchanged.
   let lowerBound = false;
+  // A BLS id that is not a row of its own but would be inside a public table (blsTables.ts). Emitted only then.
+  let inside: ReturnType<typeof insideTable> | null = null;
+  const blsId = q && (!src || src === "bls") ? blsSeriesId(q) : null;
+  const showTables = async (whAll: readonly string[]) => {
+    if (!blsId || NON_REDISTRIBUTABLE.has("bls") || isSourceClosed(withheld, "bls") || !supportedSources(env).has("bls")) return;
+    const rows = await blsTablesOf(dbFor(env, "bls"), blsId, whAll);
+    if (!rows.length) return;
+    results = rows.slice(offset, offset + limit);
+    total = rows.length;
+    inside = insideTable(blsId, rows);
+  };
 
   // Sharding (util.ts, task #45): source-scoped queries route to the shard that
   // holds that source; GLOBAL queries hit BOTH databases and merge, or sharded
@@ -481,7 +493,20 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
     // The whole source is withheld (src/withheld.ts: the list is unreadable and this isolate has no good copy, so
     // the floor applies): a scoped browse or search lists nothing and counts nothing; no statement runs.
   } else if (q && q.trim() && src) {
-    ({ results, total, lowerBound, note } = await scopedSearch(scopedDb, src, q, whSrc, limit, offset));
+    if (blsId) {
+      // A BLS id is looked up by key only: it is never a word of a title, so no index and no row walk can find it.
+      const res = await scopedDb.prepare(searchBareCodeSql(whAll)).bind(JSON.stringify([`bls:${blsId}`])).all<CatalogResultRow>();
+      const own = res.results ?? [];
+      if (own.length) {
+        results = own.slice(offset, offset + limit);
+        total = own.length;
+      } else await showTables(whAll);
+      // an incomplete id: the ids that begin with it, by key range
+      if (total === 0) {
+        const range = idPrefixQuery(`bls:${blsId}`, new Set(["bls"]));
+        if (range) ({ results, total, lowerBound } = await idPrefixSearch(env, range, withheld, limit, offset));
+      }
+    } else ({ results, total, lowerBound, note } = await scopedSearch(scopedDb, src, q, whSrc, limit, offset));
   } else if (q && q.trim()) {
     // GLOBAL search (no source=). EVERY STATEMENT ON THIS PATH IS INDEX-BOUNDED (2026-11-09).
     //
@@ -515,6 +540,7 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
     if (idq) {
       if (!NON_REDISTRIBUTABLE.has(idq.source) && !isSourceClosed(withheld, idq.source)) {
         ({ results, total, lowerBound } = await idPrefixSearch(env, idq, withheld, limit, offset));
+        if (total === 0 && idq.source === "bls") await showTables(whAll);
       } // a gated or closed source's id: nothing, and no statement (the SQL would exclude it anyway)
     } else {
       const budget = new Budget();
@@ -573,6 +599,7 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
           total = merged.length; // every match was read: the candidate list bounds it
         }
       }
+      if (total === 0) await showTables(whAll);
       if (total === 0) {
         const prefix = ftsPrefixQuery(q);
         if (prefix) await runFts(prefix, PREFIX_COUNT_CAP);
@@ -731,6 +758,7 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
     results: visible,
   };
   if (lowerBound) body.total_is_lower_bound = true;
+  if (inside) body.inside_table = inside;
   if (note) body.note = note;
   if (suggested.length) body.suggested = suggested;
   if (lang !== "en") body.lang = lang;
