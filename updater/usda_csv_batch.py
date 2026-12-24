@@ -309,12 +309,13 @@ def _command(store_dir: str, work: str, skip: str) -> list:
 # ------------------------------------------------------------------ the PUTs, in this process
 def _dates():
     """core.coverage_dates (PR 396) when this checkout has it and it is active (after T0), else None. It keeps the
-    first and last date of each CSV that is stored and the pass writes them to the catalogue row."""
+    first and last date of each CSV that is stored and the pass writes them to the catalogue row. Raises before the
+    render when no state store is bound: book() would then refuse every table after it was rendered and stored."""
     try:
         from core import coverage_dates                                   # noqa: PLC0415
     except ImportError:
         return None
-    return coverage_dates if coverage_dates.active() else None
+    return coverage_dates if coverage_dates.keeping() else None
 
 
 def step(text: str) -> None:
