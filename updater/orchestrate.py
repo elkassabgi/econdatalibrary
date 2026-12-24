@@ -1481,13 +1481,35 @@ def _record_build_receipt(store, unit, res, status: str, *, dry: bool, unhomed: 
         return False
     if unhomed:
         print(f"[orchestrator] {unit.key}: build receipt NOT recorded - a changed id or key got no "
-              f"health-read home (its booking or its unmapped-keys record failed), so a later pass "
-              f"books the full debt", flush=True)
+              f"health-read home (its booking or its unmapped-keys record failed, or the csv step was "
+              f"lost), so a later pass books the full debt or reports it again", flush=True)
         return False
     if dry or status not in ("ok", "partial"):
         return False
     store.note_build_receipt(unit.source_id, unit.unit_id, receipt)
     return True
+
+
+def _csv_step_lost(source_id: str, tripped: bool, failed, deferred, note) -> bool:
+    """True when this pass leaves changed series whose CSV nobody pays later, so its build receipt must not be recorded
+    and the fetcher reports them again (fetchers/_csv_pending.py).
+
+    * A `csv_misses: desktop_owed` source books each id, and _unhomed tells when that failed.
+    * A csv phase that its fence ended books nothing for the others.
+    * Failed and deferred ids are in csv_retry_queue. That pays only where the store files stay: a later cloud runner
+      does not have the file.
+    * A crash before the ids were known queues nothing.
+
+    NOT seen here: a pass in which no changed key has a catalogue id. Its note demotes the pass, but the receipt is
+    recorded, so for a source without `desktop_owed` the parts are settled and nobody owes those keys (as before
+    the receipt existed). To hold the receipt back would report the same unmapped keys in each pass."""
+    if _csv_misses(source_id) == "desktop_owed":
+        return False
+    if tripped:
+        return True
+    if failed or deferred:
+        return _here() == "cloud"
+    return str(note or "").startswith("csv_derive crashed")
 
 
 def _note_unmapped_debt(store, source_id: str, keys, why: str) -> bool:
@@ -4891,7 +4913,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # does not advance and no success is set - so the unit is due again at the next run.
             # AR-477 r4 F1 / r5 F1: True when a changed id or key of this pass got no health-read home (set below,
             # read by the build receipt). _UNHOMED_SOURCES is this unit's own: cleared here, read after the phase.
-            _unhomed = False
+            _unhomed = _lost = False
             _UNHOMED_SOURCES.discard(unit.source_id)
             # THE UNIT'S OWN TURN END bounds its CSV phase like the run ceiling (Result.turn_end_ts; cleared in the
             # `finally` below; see _UNIT_TURN_END_TS).
@@ -4980,7 +5002,17 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 # the same exhausted window is exactly the overrun being fenced.
                 _drained = None
                 if not _csv_fence_tripped:
-                    _drained = _drain_csv_retry_queue(unit, blob, store)
+                    try:
+                        _drained = _drain_csv_retry_queue(unit, blob, store)
+                    except UnitTimeout:
+                        raise
+                    except Exception as e:                   # noqa: BLE001 - OLD residue never fails the pass (R359)
+                        # It used to leave this pass: the unit was recorded transient_fail with the drain's error,
+                        # although its data was stored, and this pass's own failed ids were not queued below.
+                        _dn = (f"csv coverage note: the csv retry drain crashed ({type(e).__name__}: "
+                               f"{str(e)[:80].replace(';', ',')}) - what it did not clear stays queued")
+                        print(f"[orchestrator] {unit.key}: {ascii(_dn)}", flush=True)
+                        csv_err = "; ".join(x for x in (csv_err, _dn) if x)
                 # A `csv_misses: desktop_owed` id still in csv_failed or csv_deferred here is one whose
                 # csv_desktop_owed booking FAILED (derive failure, crash, fence trip or budget deferral). It
                 # goes only to csv_retry_queue, which cannot drain on r2 and which health reads only as a backlog
@@ -4992,6 +5024,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 # here - those keys are not even queued (review AR-477 r5 F1).
                 if (csv_failed or csv_deferred) and _csv_misses(unit.source_id) == "desktop_owed":
                     _unhomed = True
+                _lost = _csv_step_lost(unit.source_id, _csv_fence_tripped, csv_failed, csv_deferred, csv_err)
                 if unit.source_id in _UNHOMED_SOURCES:
                     _unhomed = True
                 # NOT the ids the drain above has just derived from this same store (_without_drained).
@@ -5081,7 +5114,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 obs_count=(res.obs if res.obs else (us or {}).get("obs_count")),
                 last_success_utc=(now_utc() if ok else (us or {}).get("last_success_utc")),
                 last_attempt_utc=now_utc(), last_error=err_note)
-            _record_build_receipt(store, unit, res, status, dry=dry, unhomed=_unhomed)
+            _record_build_receipt(store, unit, res, status, dry=dry, unhomed=_unhomed or _lost)
             if res.series_cursors:
                 # per-series freshness stands even on a csv-partial: the parquet
                 # holding these observations DID publish (§5.1 — freshness only

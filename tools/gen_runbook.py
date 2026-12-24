@@ -628,6 +628,12 @@ def render(sid, reg, st, runs, cat, served, with_store=False, findings=None):
       "completes (R313).")
     A("- **Read the job's ARGV, not its progress** (R323). A `--dry-run` and a real run print the "
       "same numbers.")
+    if fp and "_csv_pending" in open(os.path.join(ROOT, fp), encoding="utf-8").read():
+        A("- **`_csv_pending.json` beside the store names the parts whose new values are stored and whose CSVs are "
+          "not known to be made.** Each pass reports them, or downloads them again, until `state.db` (table "
+          "`build_receipt`) holds the receipt of a pass whose CSV step was not lost. Do not empty it by hand. If it "
+          "is damaged, delete it together with the source's version file, so that everything is pulled again; a "
+          "source without a version file (efw) needs all its CSVs made again instead.")
     A("")
     return "\n".join(L) + "\n"
 
