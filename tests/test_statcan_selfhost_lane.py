@@ -802,15 +802,36 @@ def _without_statcan_block(path):
     return lines[:i] + lines[j + 1:], lines[i:j + 1]
 
 
+# The blocks that run only after T0, each by its heading: they are in the post-T0 copy and never in the other one.
+POST_T0_BLOCKS = ("# --- THE NIGHTLY CATALOGUE SWAP, AFTER T0 ",)
+
+
+def _without_post_t0_blocks(lines):
+    """(the lines without those blocks, the blocks). A block starts at the blank line before its heading and ends before
+    the blank line of the next heading, or with the file."""
+    blocks = []
+    for heading in POST_T0_BLOCKS:
+        at = [n for n, l in enumerate(lines) if l.startswith(heading)]
+        assert len(at) == 1 and lines[at[0] - 1] == "", heading
+        end = next((n - 1 for n in range(at[0] + 1, len(lines)) if lines[n].startswith("# --- ")), len(lines))
+        blocks.append(lines[at[0] - 1:end])
+        lines = lines[:at[0] - 1] + lines[end:]
+    return lines, blocks
+
+
 def _jobs(path):
     import t0_ready as T
     code = T._guard_code(open(path, encoding="utf-8-sig").read())
     return re.findall(r"@\{ n = '([^']+)';\s*match = '([^']+)';\s*args = @\(([^)]*)\)", code)
 
 
-def test_T18_the_post_t0_copy_differs_from_the_pre_t0_copy_in_the_statcan_entry_only():
+def test_T18_the_post_t0_copy_differs_from_the_pre_t0_copy_in_the_statcan_entry_and_the_named_blocks_only():
     pre_rest, pre_block = _without_statcan_block(PRE_COPY)
     post_rest, post_block = _without_statcan_block(POST_COPY)
+    post_rest, only_after = _without_post_t0_blocks(post_rest)
+    assert not [l for l in pre_rest if l.startswith(POST_T0_BLOCKS)]
+    for block in only_after:
+        assert any(l.startswith("if ((Test-Path 'C:\\ProgramData\\econ\\CUTOVER') -and ") for l in block), "it tests the flag"
     assert pre_rest == post_rest, "the post-T0 guard must carry every other change of the machine's copy"
     assert pre_block != post_block
     for p in (PRE_COPY, POST_COPY):
@@ -1883,6 +1904,9 @@ STATCAN_REGION_WRITERS = {
                                               "pre-T0 plain F: copy; never statcan's store (pinned by tests/"
                                               "test_reconcile_catalogue.py::test_t19_reconcile_is_elsewhere_in_the_"
                                               "statcan_inventory)"),
+    "tools/selfhost/swap.py": ("elsewhere", "names the lane in a comment and reads the removal log of licence_targets; "
+                               "writes only its --work folder, the router's state file, its own waiting marker "
+                               "(<lock>.want) and the --count-rows file; the catalogue is opened read-only"),
     "tools/retire_source.py": ("reserved", "owner-reserved archive-first retirement"),
 }
 _WRITES = re.compile(r"\b(merge_and_write|merge_and_write_bounded|write_table_atomic|commit_local_file|"

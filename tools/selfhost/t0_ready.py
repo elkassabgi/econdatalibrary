@@ -56,6 +56,10 @@ Each check is mechanical and names what fails:
                     after T0 (the launcher's pass, or its registry lane) or a written exception, and the daily mail and
                     the health gate have one (T0 item B39). T0 disables the cloud jobs that update most sources
   post-t0-keys      the publisher keys and the mail settings those runs need are present on this machine, by name
+  post-t0-swap      the nightly catalogue swap will run after T0: the PREPARED post-T0 guard starts
+                    tools/selfhost/run_catalogue_swap.ps1 -IfDue, that runner starts nightly_swap.py, which swaps the
+                    resolver's catalogue through the origin service (service=True), and the heartbeat, its route and
+                    the daily mail know the record. Without it a new series never reaches a user
   flag              the flag does not exist yet (information: a READY with the flag present is a late check)
 Nothing here writes anything.
 
@@ -957,6 +961,82 @@ def post_t0_keys(get=None) -> tuple[bool, str]:
     return True, f"all {len(POST_T0_KEYS)} names are set on this machine (set, not proved valid: tools/audit_credentials.py)"
 
 
+SWAP_RUNNER = "run_catalogue_swap.ps1"
+# who must know the swap's record: file -> the word that its code needs
+SWAP_READERS = {"tools/guard_heartbeat.py": "catalogue_swap", "updater/desktop_passes.py": "catalogue_swap",
+                "api/worker/src/guardHeartbeat.ts": "catalogue_swap_ok"}
+
+
+def _starts_if_due(code: str, runner: str) -> bool:
+    """A guard's CODE starts `runner` with -IfDue: a variable gets a Join-Path that names it, and a Start-Process passes
+    '-File',$thatVariable,'-IfDue'. The -IfDue of another runner does not count."""
+    return any(re.search(r"Start-Process\b[^#]{0,200}?'-File'\s*,\s*\$" + v + r"\s*,\s*'-IfDue'\s*\)", code)
+               for v in re.findall(r"^\s*\$(\w+)\s*=[^\n]*Join-Path[^\n]*'" + re.escape(runner) + r"'", code, flags=re.M))
+
+
+def _swaps_the_build(src: str) -> bool:
+    """Some call in the program passes service=True together with catalogue=catalog_path.catalog_path()."""
+    for call in (n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)):
+        kw = {k.arg: k.value for k in call.keywords}
+        if isinstance(kw.get("service"), ast.Constant) and kw["service"].value is True and "catalogue" in kw and \
+                ast.unparse(kw["catalogue"]) == "catalog_path.catalog_path()":
+            return True
+    return False
+
+
+def post_t0_swap(root: str = ROOT, guard_copy: str | None = None) -> tuple[bool, str]:
+    guard_copy = guard_copy or os.path.join(root, "tools", "machine", "RELAUNCH_GUARD.ps1.post-t0-copy")
+
+    def text(path):
+        with open(path, encoding="utf-8-sig") as fh:
+            return fh.read()
+    problems = []
+    try:
+        if not _starts_if_due(_guard_code(text(guard_copy)), SWAP_RUNNER):
+            problems.append(f"{guard_copy} does not start {SWAP_RUNNER} -IfDue: no swap would ever run")
+        runner = _guard_code(text(os.path.join(root, "tools", "selfhost", SWAP_RUNNER)))
+        if "'nightly_swap.py'" not in runner or "'--if-due'" not in runner:
+            problems.append(f"{SWAP_RUNNER} does not start nightly_swap.py --if-due")
+        if not _swaps_the_build(text(os.path.join(root, "tools", "selfhost", "nightly_swap.py"))):
+            problems.append("nightly_swap.py does not swap core.catalog_path's catalogue with service=True")
+    except (OSError, SyntaxError) as e:
+        problems.append(f"cannot read a part of the nightly swap ({type(e).__name__}: {e})")
+    for rel, word in SWAP_READERS.items():
+        try:
+            lines = [ln for ln in text(os.path.join(root, *rel.split("/"))).splitlines()
+                     if not ln.lstrip().startswith(("#", "//", "*"))]
+        except OSError:
+            lines = []
+        if not re.search(rf"\b{word}\b", "\n".join(lines)):
+            problems.append(f"{rel} does not know {word}: a swap that stops would be seen by nobody")
+    return not problems, "; ".join(problems) or "the guard loop will start the nightly swap, and the mail will show it"
+
+
+def post_t0_swap_runner(guard_path: str = GUARD, places=None) -> tuple[bool, str]:
+    """THE S13 RECEIPT: the LIVE guard starts the runner, and the places of its program exist (nothing is opened).
+    `places`: {what it is: path}. Only what it is gets printed: a path can be private (a setting that is not in git, the
+    folder of the secret), and this output is copied into receipts."""
+    try:
+        started = _starts_if_due(_guard_code(open(guard_path, encoding="utf-8-sig").read()), SWAP_RUNNER)
+    except OSError as e:
+        return False, f"cannot read the live guard {guard_path} ({type(e).__name__})"
+    if places is None:
+        sys.path.insert(0, os.path.join(ROOT, "tools", "selfhost"))
+        import nightly_swap
+        import swap
+        cfg = nightly_swap.live()
+        status = nightly_swap.read_json(os.path.join(cfg.work, swap.SERVICE_STATUS))
+        setting = 'the setting "backup_log" in logs/catalogue_swap.settings.json'
+        places = {"the work folder of the origin": cfg.work, "the state file of the router": cfg.state,
+                  "node_modules of this checkout's worker": os.path.join(cfg.worker_dir, "node_modules"),
+                  (f"the file that {setting} names" if cfg.backup_log else setting): cfg.backup_log,
+                  "the secret file of the installed origin package": os.path.join(swap.package_worker(status), ".dev.vars")}
+    problems = [f"{what} is not there" for what, path in places.items() if not os.path.exists(path)]
+    if not started:
+        problems.append(f"{guard_path} does not start {SWAP_RUNNER} -IfDue")
+    return not problems, "; ".join(problems) or "the guard loop starts the nightly swap"
+
+
 def flag() -> tuple[bool, str]:
     from core import cutover
     return (not cutover.is_cut_over()), ("not set yet" if not cutover.is_cut_over() else "ALREADY SET")
@@ -971,13 +1051,15 @@ CHECKS = [("legacy-catalogue", legacy_catalogue), ("legacy-remote-d1", legacy_re
           ("heartbeat-reader", heartbeat_reader), ("served-stats", served_stats),
           ("served-withheld", served_withheld), ("statcan-lane", statcan_lane),
           ("post-t0-schedule", post_t0_schedule), ("post-t0-keys", post_t0_keys),
+          ("post-t0-swap", post_t0_swap),
           ("flag", flag)]
 
 
 # THE S13 RECEIPT (T0 plan S13: after the live guard swap, run t0_ready's runner checks again on the swapped guard).
 # Deliberately NOT in CHECKS: statcan-runner can only pass after S13, which is after READY and the flag (R1929).
 S13_CHECKS = [("sec-edgar-runner", sec_edgar_runner), ("statcan-runner", statcan_runner),
-              ("daily-gate-runner", daily_gate_runner)]
+              ("daily-gate-runner", daily_gate_runner),
+              ("swap-runner", post_t0_swap_runner)]
 
 
 def main(argv: list | None = None) -> int:
