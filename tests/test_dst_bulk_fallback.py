@@ -424,12 +424,20 @@ def test_a_stale_500_from_an_earlier_call_cannot_trigger_the_fallback(wire, monk
     assert "BULK" not in wire.fmts("FOLK1A")
 
 
+def _held(tmp_path, *tids):
+    """One stored series for each table, as the store holds them. Without it they are NEW tables of more than 2 million cells,
+    and a pass does not take these (tests/test_keep_table_width.py)."""
+    for tid in tids:
+        _store(tmp_path, tid, [(f"DST:{tid}:X=held before", dt.date(1999, 12, 31), 1.0)])
+
+
 # ---- T3: the two tables that fail today parse, end to end ----
 
 @pytest.mark.parametrize("tid", sorted(FAILING))
 def test_the_failing_tables_come_back_through_the_fallback(wire, monkeypatch, tmp_path, tid):
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
     monkeypatch.setattr(D.config, "source_dir", lambda s: str(tmp_path / s))
+    _held(tmp_path, tid)
     fx = _fx(tid)
     assert fx["jsonstat_http_status"] == 500 and fx["jsonstat_error_code"] == "SYSTEM-100"
     wire.json_answers[tid] = [500]
@@ -447,6 +455,7 @@ def test_the_failing_tables_come_back_through_the_fallback(wire, monkeypatch, tm
 def test_the_fetcher_reads_the_suppressed_value_from_tableinfo(wire, monkeypatch, tmp_path):
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
     monkeypatch.setattr(D.config, "source_dir", lambda s: str(tmp_path / s))
+    _held(tmp_path, "VAN1UGE")
     fx = _fx("VAN1UGE")
     wire.json_answers["VAN1UGE"] = [500]
     wire.full["VAN1UGE"] = fx["bulk"]
@@ -572,6 +581,8 @@ def test_the_note_counts_a_table_once_and_sums_its_chunks(monkeypatch):
 def _run_update(wire, monkeypatch, tmp_path, fallback: bool, cap_after_first_chunk: bool = False):
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
     monkeypatch.setattr(D.config, "source_dir", lambda s: str(tmp_path / s))
+    _held(tmp_path, "VNASFK", "VNKSFK")
+    (tmp_path / "dst" / D.MANIFEST_NAME).write_text(json.dumps({"tables": {t: "2026-08-31T08:00:00" for t in ("VNASFK", "VNKSFK")}}))
     cat = [{"id": "VNASFK", "updated": "2026-09-30T08:00:00"}, {"id": "VNKSFK", "updated": "2026-09-30T08:00:00"}]
     monkeypatch.setattr(D, "_fetch_catalog", lambda *a, **k: [dict(t) for t in cat])
     meta = {t: {"variables": _fx(t)["tableinfo_variables"], "suppressedDataValue": "0"} for t in ("VNASFK", "VNKSFK")}

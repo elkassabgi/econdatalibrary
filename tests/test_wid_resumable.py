@@ -610,6 +610,25 @@ def test_an_owed_header_only_republish_with_an_unreadable_parquet_is_partial(env
     assert _marker(env.out)["AA"] == f"{NEW}|{SIZE}|owed"
 
 
+def test_a_refused_country_is_named_and_the_next_one_is_stored(env, monkeypatch):
+    """A guard of the merge refuses AA. Its old mark stays, nothing of it is written, and all other countries are merged."""
+    _setup(env.out)
+    real = wid.merge.merge_and_write
+
+    def refuse_aa(path, *a, **k):
+        if os.path.basename(path) == "AA.parquet":
+            raise DefinitiveError("NAME REFUSED: AA.parquet and the stored Aa.parquet differ only in capital letters")
+        return real(path, *a, **k)
+    monkeypatch.setattr(wid.merge, "merge_and_write", refuse_aa)
+    old = open(os.path.join(env.out, "AA.parquet"), "rb").read()
+    res = wid.update(None, None)
+    marks = _marker(env.out)
+    assert res.status == "partial" and "AA: NAME REFUSED" in res.error, res
+    assert marks["AA"] == f"{OLD}|{SIZE}" and marks["AB"].startswith(f"{NEW}|{SIZE}"), marks
+    assert open(os.path.join(env.out, "AA.parquet"), "rb").read() == old
+    assert set(res.changed_keys) == {k for c in COUNTRIES if c != "AA" for k in _keys(c)}
+
+
 def test_a_header_only_twin_in_small_letters_is_not_the_country(env):
     """WID lists AL (rows) and Al (a header only). On a Windows disk both names open AL.parquet, so only the exact name counts."""
     _setup(env.out, ["AL"])

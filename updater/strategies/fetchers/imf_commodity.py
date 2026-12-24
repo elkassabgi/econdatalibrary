@@ -198,6 +198,6 @@ def update(unit, since) -> Result:
     print(f"[imf_commodity] {tbl.num_rows:,} obs / {len(set(keys)):,} series "
           f"(empty={n_empty:,})", flush=True)
 
-    n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+    n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
     tally.added_unit(max(0, n - before), FLOW)
     return finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))

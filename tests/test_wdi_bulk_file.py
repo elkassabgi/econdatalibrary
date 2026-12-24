@@ -53,7 +53,8 @@ def bank(tmp_path, monkeypatch):
             yield self.b.body
 
     class Bank:
-        mark, cut, read, api, codes = "Fri, 18 Dec 2026", 0, 0, 0, []
+        mark, cut, read, api, codes = "Fri, 18 Dec 2026 12:20:43 GMT", 0, 0, 0, []
+        release = "WDI:2026-12-16"                          # what the API says, as on 24 December 2026
 
         def lines(self, *lines, member=m.BULK_MEMBER, head=HEAD):
             p = tmp_path / "make.zip"
@@ -70,6 +71,7 @@ def bank(tmp_path, monkeypatch):
             merge.begin_change_report()
             return m.update(None, None)
     b = Bank()
+    monkeypatch.setattr(m, "current_vintage", lambda _unit: b.release)
     b.record = tmp_path / _whole.FILE
     b.dir = tmp_path
     b.lines('"United States, the","USA","a","A.B","1.5","2"', '"France","FRA","a","A.B","","4"', '"France","FRA","e","EMPTY","",""',
@@ -96,6 +98,37 @@ def test_a_value_with_fewer_digits_is_no_change(bank):
     res = bank.run()
     assert bank.values()[("WDI:A.B:USA", 1960)] == 1.0 and bank.values()[("WDI:A.B:USA", 2024)] == 2.00001
     assert merge.change_report()["revised_rows"] == 1 and res.changed_keys == {"A.B": "2024-12-31", "ZERO": "1960-12-31"}, res
+
+
+def _pass(bank, monkeypatch):
+    """What the strategy stores: the probe is read before the pass, and base fills it in."""
+    from updater.strategies import base
+    s = type("S", (base.Strategy,), {"detect_change": lambda *a: None, "run": lambda *a: None})()
+    s._cur = bank.release
+    return s._carry_probe(bank.run(), m).new_vintage
+
+
+def test_a_release_whose_file_has_not_come_yet_is_not_stored(bank, monkeypatch):
+    from updater.strategies import base
+    bank.lines('"US","USA","a","A.B","1.75","2"', '"France","FRA","a","A.B","","4"', '"US","USA","g","GONE","3",""', '"France","FRA","c","A.C","6",""')
+    assert base.stamp_token(_pass(bank, monkeypatch)) == "WDI:2026-12-16" and bank.read == 1        # the file has the release
+    bank.release = "WDI:2027-02-10"                                       # the API moves first
+    assert _pass(bank, monkeypatch) == base.NO_STAMP and bank.read == 0
+    assert _pass(bank, monkeypatch) == base.NO_STAMP and bank.read == 0
+    bank.mark = "Fri, 12 Feb 2027 12:00:00 GMT"                           # then the file
+    assert base.stamp_token(_pass(bank, monkeypatch)) == "WDI:2027-02-10" and bank.read == 1
+    assert base.stamp_token(_pass(bank, monkeypatch)) == "WDI:2027-02-10" and bank.read == 0
+
+
+def test_a_new_file_older_than_the_release_and_an_unknown_date_are_not_stored(bank, monkeypatch):
+    from updater.strategies import base
+    bank.lines('"US","USA","a","A.B","1.75","2"', '"France","FRA","a","A.B","","4"', '"US","USA","g","GONE","3",""', '"France","FRA","c","A.C","6",""')
+    bank.release = "WDI:2026-12-19"
+    assert _pass(bank, monkeypatch) == base.NO_STAMP and bank.read == 1
+    bank.release = None
+    assert _pass(bank, monkeypatch) == base.NO_STAMP
+    bank.release, bank.mark = "WDI:2026-12-16", "no date"
+    assert _pass(bank, monkeypatch) == base.NO_STAMP
 
 
 def test_a_server_fault_is_tried_again_and_a_refusal_is_not(bank):
