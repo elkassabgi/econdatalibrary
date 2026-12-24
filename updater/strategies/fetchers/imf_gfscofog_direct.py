@@ -23,4 +23,4 @@ def current_vintage(unit):
 
 
 def update(unit, us):
-    return _base.run(FLOW, AGENCY, SOURCE)
+    return _base.run(FLOW, AGENCY, SOURCE, measured=True)
