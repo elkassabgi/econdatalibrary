@@ -468,19 +468,55 @@ def test_every_write_path_refuses_a_planted_file(store, first):
 
 
 def test_no_other_place_in_merge_publishes_a_file():
-    """A new write path must ask the guard and must be in _paths: this list is what those paths cover."""
+    """A new write path must ask the guard and must be in _paths. Each call of merge.py to the store, and each call that can
+    write or move a file, is either known here as harmless or is one of the three that publish."""
     import ast
     import inspect
+    harmless = {("fsblob", n) for n in ("row_count", "read_table", "exists", "stored_size", "local_copy")} | {
+        ("blob", "get"), ("shutil", "disk_usage"), ("shutil", "rmtree")}
+    # pq.write_table: into a buffer, and the empty table into the temporary file of the bounded merge
+    files = {("_table_to_bytes", "buf"), ("merge_and_write_bounded", "tmp")}
     found = []
     for f in ast.parse(inspect.getsource(merge)).body:
         calls = [n for n in ast.walk(f) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
         name = getattr(f, "name", "?")
         asked = [n.lineno for n in calls if n.func.attr == "check" and getattr(n.func.value, "id", "") == "watch"]
         for n in calls:
-            by = getattr(n.func.value, "id", "")
-            if n.func.attr in ("write_table_atomic", "put_atomic", "commit_local_file", "publish_file", "upload_file",
-                               "put_object") or by in ("os", "shutil") and n.func.attr in ("replace", "rename", "move", "copyfile"):
-                found.append((name, n.func.attr))
-                assert asked and min(asked) < n.lineno, (name, n.func.attr, "publishes before the guard is asked")
+            by, what = getattr(n.func.value, "id", ""), n.func.attr
+            if by in ("fsblob", "blob", "shutil") and (by, what) not in harmless or by == "os" and what in (
+                    "replace", "rename", "renames", "link", "symlink"):
+                found.append((name, what))
+                assert asked and min(asked) < n.lineno, (name, what, "publishes before the guard is asked")
+            elif what == "write_table" and by == "pq":
+                into = getattr(n.args[1], "id", "?")
+                assert (name, into) in files, (name, into, "a file that this test does not know")
     assert sorted(found) == [("merge_and_write", "put_atomic"), ("merge_and_write", "write_table_atomic"),
                              ("merge_and_write_bounded", "commit_local_file")]
+
+
+def test_the_names_of_the_cells_never_copy_a_whole_text_column(tmp_path, monkeypatch):
+    """One empty cell must not cost a copy of the key column of the whole table: it is looked at in steps, and the names are
+    the same as without steps."""
+    p = tmp_path / "clean_full" / "zz" / "a.parquet"
+    p.parent.mkdir(parents=True)
+    rows = good()
+    write(p, rows, "memory")
+    empty = {3, 350, 351, 1_199}
+    answer = [(k, d, None if i in empty else v) for i, (k, d, v) in enumerate(rows)]
+    seen, held, flat = [], [], mg._flat
+
+    def spy(a):
+        if pa.types.is_string(a.type) or pa.types.is_large_string(a.type):
+            seen.append(len(a))
+        return flat(a)
+    monkeypatch.setattr(mg, "_flat", spy)
+    monkeypatch.setattr(mg, "NAME_STEP_ROWS", 100)
+    monkeypatch.setattr(mg.Watch, "done", lambda self: held.append(self))
+    write(p, answer, "memory")
+    assert sorted(held[0].cells["lost"]) == sorted(f"{rows[i][0]} {rows[i][1]}" for i in empty)
+    assert seen and max(seen) <= 100
+
+
+def test_flat_does_not_copy_a_single_chunk():
+    a = pa.array(["x", "y"])
+    assert mg._flat(pa.chunked_array([a])).buffers()[2].address == a.buffers()[2].address
