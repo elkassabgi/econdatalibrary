@@ -12,9 +12,9 @@ STEPS (each one a subcommand). Nothing is written to a store or a catalogue with
              CSV is not in the store: no row without a download. A survey that is not public yet, or that brings many
              new ids, needs two runs: the DRY RUN writes dryrun_<survey>.json and prints 20 titles and a code; a person
              compares the titles with BLS and gives the code back: --apply --checked <survey>:<code>.
-  sync       after T0 tools/run_local_heavy.ps1 starts it at the end of a scheduled pass (tools/bls_sync_step.ps1; in a pass
-             by hand only with -BlsSync). It reads each survey one time and makes the CSVs of the CHANGED public series, which
-             the updater names on the owed mark (updater/bls_waiting.py), headline series first (tools/bls_headline.json).
+  sync       after T0 tools/run_local_heavy.ps1 starts it at the end of the scheduled small pass (tools/bls_sync_step.ps1; in
+             one by hand only with -BlsSync). It reads each survey one time and makes the CSVs of the CHANGED public series,
+             which the updater names on the owed mark (updater/bls_waiting.py), headline series first (tools/bls_headline.json).
              For the surveys that `catalogue --apply` made public and whose store file changed it also makes the CSVs of
              units that have no row yet, then their rows, and moves the dates of the rows that exist; the row of a CSV that
              is still owed keeps its old dates. "decided": true alone publishes nothing. Many new ids at once stop the

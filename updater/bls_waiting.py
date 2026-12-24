@@ -88,12 +88,12 @@ def report(store_dir: str, con, now: "dt.datetime | None" = None) -> "dict | Non
         days = "age unknown"
     return {"ids": n, "since": old,
             "text": f"PUBLIC CSVS OWED: {'every public CSV' if n is None else f'{n:,}'}, the oldest at least since "
-                    f"{(old or '?')[:10]} ({days}) - tools/bls_publish.py sync makes them after each desktop pass; if the number "
+                    f"{(old or '?')[:10]} ({days}) - tools/bls_publish.py sync makes them after the small pass; if the number "
                     f"does not fall, read logs/bls_publish_*.log"}
 
 
 RESULTS = {"3": "NEEDS A PERSON (code 3)", "124": "WAS KILLED at its hard limit (code 124)"}
-LATE = {"": "another pass could start too soon after this one; a later pass does it",
+LATE = {"": "too little time was left in the small pass, or it had to go on; a later small pass does it",
         "alive": "the pass was killed at its hard stop, and a process of it still lived or the writer lock was not free - "
                  "look for it, and read logs/bls_sync.overdue.word.err",
         "unasked": "tools/bls_publish.py gave no usable answer about the oldest owed CSV - read logs/bls_sync.overdue.word.err",
@@ -106,8 +106,8 @@ def _age(at: str, now: dt.datetime) -> dt.timedelta:
 
 
 def overdue(store_dir: str, con, now: "dt.datetime | None" = None) -> bool:
-    """True when the oldest owed CSV waits longer than OLD_HOURS: the launcher then starts sync also after a pass without a stamp,
-    one time in 24 hours. A debt without a readable age counts as old, or it could wait for ever."""
+    """True when the oldest owed CSV waits longer than OLD_HOURS: the launcher then starts sync also when the small pass has no
+    time left, one time in 24 hours. A debt without a readable age counts as old, or it could wait for ever."""
     got = report(store_dir, con, now)
     if got is None:
         return False
@@ -135,8 +135,8 @@ def last_sync(now: "dt.datetime | None" = None) -> "str | None":
             said.append(f"THE LAST CSV SYNC IS UNKNOWN: logs/bls_sync.last could not be read ({type(e).__name__})")
         else:
             if why == "overdue":
-                said.append(f"THE CSV SYNC of {start} started after a pass without a stamp, because the oldest owed CSV was more "
-                            f"than {OLD_HOURS} hours old; the repeated pass started late once")
+                said.append(f"THE CSV SYNC of {start} started with no time left in the small pass, because the oldest owed CSV was "
+                            f"more than {OLD_HOURS} hours old; the pass after it started late once")
             bad = None
             if not end:
                 bad = "DID NOT END: it was cut off" if age > dt.timedelta(hours=2) else None      # its hard limit is one hour

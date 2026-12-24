@@ -68,15 +68,16 @@ HONEST STATUS (Tally/finalize): each SURVEY is one sub-unit.
   * an UNCHANGED survey (Last-Modified vintage match)         -> NOT counted (up to date)
 
 THE CSVS AFTER T0 (updater/bls_waiting.py). This fetcher then makes no CSV and hands none over: it writes the changed
-public ids on data/clean_full/bls/_owed_keys.json. After each desktop pass the launcher starts
+public ids on data/clean_full/bls/_owed_keys.json. After the small desktop pass the launcher starts
 "tools/bls_publish.py sync --apply --minutes 45", which makes them, many from one read of a survey, and takes each id off
 the mark when its CSV is stored. Its codes: 0 all made; 5 not finished, a later pass goes on; 3 a person must act (read the
 lines above it); 1 failed, what it did not make stays owed. Log: logs/bls_publish_*.log.
   * "PUBLIC CSVS OWED" in health or the daily mail: the number of ids that wait, and since when. It is normal on the day of a
     large release. If it does not fall from pass to pass, read the newest log.
-  * "THE CSV SYNC of <time>" in health or the mail: the last one failed, needs a person, was cut off, or started after a pass
-    without a stamp because a CSV waited more than 48 hours. "WAS NOT STARTED": a pass wrote no stamp, so the next one is due
-    at once; the launcher gives the sync less than 45 minutes, or none, when a pass can start soon (tools/bls_sync_step.ps1).
+  * "THE CSV SYNC of <time>" in health or the mail: the last one failed, needs a person, was cut off, or started with no
+    time left in the small pass because a CSV waited more than 48 hours. The launcher starts the sync only after the small pass,
+    with 45 minutes, or less when that pass has less left (tools/bls_sync_step.ps1); after the big pass and turn 2 never, because
+    the nightly backup needs the lock. "WAS NOT STARTED": the small pass had no time left, or was not done for the day.
     Or a pass was killed and something of it is left: end that process, then the next sync starts. A pass by hand runs the
     sync only with -BlsSync.
   * To make them by hand: the same command, when no desktop pass runs. A kill loses nothing: the rest stays owed.

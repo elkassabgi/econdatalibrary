@@ -10,30 +10,36 @@
 # What stays owed is counted by the health check and the daily mail, from the mark itself. They also read the result file
 # (logs/bls_sync.last, one line "start,end,code,why"): codes 1 and 3 can owe no CSV, and a start without an end was cut off.
 #
-# THE TIME (Get-BlsSyncMinutes). A pass must not wait for this step, because the step holds the lock.
+# THE TIME (Get-BlsSyncPlan). A pass must not wait for this step, because the step holds the lock, and the nightly backup must
+# not either. So the step runs only after the small pass, and its end comes from the plan of the passes (desktop_pass_plan.ps1 and
+# configs/desktop_passes.json). There is no hour in this file. The launcher loads the plan and cadence_decision.ps1 before it.
 $script:BlsSyncMaxMinutes  = 45
 $script:BlsSyncMinMinutes  = 10
 $script:BlsWordSeconds     = 120       # for one question to the tool: the lock of the pass is held
 $script:BlsSyncWhy         = ''
-$script:BlsSyncTailMinutes = 15        # from the end of its own time to its hard limit, which is before the next pass
+$script:BlsSyncTailMinutes = 15        # from the end of its own time to its hard limit, which is not after the end of the small pass
+
+function Get-BlsSyncNotAfter {
+    # Why the sync never starts after this pass, or empty text. Only the small pass has an end that is far from the backup. After
+    # the big pass or turn 2 the sync could hold the lock when the nightly backup wants to start.
+    param([string] $Pass)
+    if ($Pass -ceq 'small') { return '' }
+    if ($Pass -eq '') { return 'bls sync: NOT STARTED, this launcher has no plan of the passes after T0' }
+    return ('bls sync: not after the ' + $Pass + ' pass, only after the small pass: the nightly backup must find the lock free')
+}
 
 function Get-BlsSyncMinutes {
     <#
-      The minutes for the sync: the smaller of 45 and the time to the next pass less 15; 0 = do not start, under 10 are left.
-
-      The next pass is the first that the -IfDue tick can start: $MinHours after the stamp of this pass, or now when this pass
-      wrote no stamp. In the nightly backup window a pass waits until the window ends (Get-BackupWindowHold).
+      The minutes for the sync: the smaller of 45 and the time to the hard end of the small pass less 15; 0 = do not start, under 10
+      are left, or the small pass is not done for the day, so the next guard tick starts it again.
     #>
     param(
         [Parameter(Mandatory = $true)] [DateTime] $NowUtc,
-        [Parameter(Mandatory = $true)] [bool] $Stamped,
-        [Parameter(Mandatory = $true)] [double] $MinHours
+        [Parameter(Mandatory = $true)] [bool] $Done,
+        [Parameter(Mandatory = $true)] [DateTime] $EndUtc
     )
-    $next = $NowUtc
-    if ($Stamped) { $next = $NowUtc.AddHours($MinHours) }
-    $window = Get-BackupWindowHold -NowUtc $next
-    if ($window.Hold) { $next = $window.ResumeUtc }
-    $left = [Math]::Floor(($next - $NowUtc).TotalMinutes) - $script:BlsSyncTailMinutes
+    if (-not $Done) { return 0 }
+    $left = [Math]::Floor(($EndUtc - $NowUtc).TotalMinutes) - $script:BlsSyncTailMinutes
     if ($left -lt $script:BlsSyncMinMinutes) { return 0 }
     return [int][Math]::Min($script:BlsSyncMaxMinutes, $left)
 }
@@ -101,17 +107,21 @@ function Test-BlsPassGone {
 
 function Get-BlsSyncPlan {
     <#
-      The minutes for the sync after this pass, 0 = do not start. After a pass that was killed at its hard stop, 0 while anything
-      of it is left (Test-BlsPassGone). Then Get-BlsSyncMinutes, and one exception, so that passes which
-      write no stamp for days cannot hold back data that is here. After a pass without a stamp, when the oldest owed CSV is more
-      than 48 hours old ("bls_publish.py owed" says OLD), the sync gets its full time, one time in 24 hours, and the repeated
-      pass starts late once. The mark of that is on the disk BEFORE the sync starts, so a sync that crashes is not started again
-      and again. No mark, no start.
+      The minutes for the sync after the small pass, 0 = do not start. After a pass that was killed at its hard stop, 0 while
+      anything of it is left (Test-BlsPassGone). Then Get-BlsSyncMinutes, and one exception, so that small passes which use all of
+      their time for days cannot hold back data that is here. When no time is left and the oldest owed CSV is more than 48 hours old
+      ("bls_publish.py owed" says OLD), the sync gets its full time, one time in 24 hours, and the pass after it starts late once.
+      Also then its hard limit is not after the start of turn 2 (second.start of the plan). The mark of that is on the disk BEFORE
+      the sync starts, so a sync that crashes is not started again and again. No mark, no start.
+
+      $Done and $EndUtc: the record and the hard end of the small pass; $Day, $Settings: its day and configs/desktop_passes.json.
     #>
     param(
         [Parameter(Mandatory = $true)] [DateTime] $NowUtc,
-        [Parameter(Mandatory = $true)] [bool] $Stamped,
-        [Parameter(Mandatory = $true)] [double] $MinHours,
+        [Parameter(Mandatory = $true)] [bool] $Done,
+        [Parameter(Mandatory = $true)] [DateTime] $EndUtc,
+        [Parameter(Mandatory = $true)] [string] $Day,
+        [Parameter(Mandatory = $true)] [object] $Settings,
         [Parameter(Mandatory = $true)] [string] $Exe,
         [Parameter(Mandatory = $true)] [string] $Script,
         [Parameter(Mandatory = $true)] [string] $OverdueFile,
@@ -126,8 +136,10 @@ function Get-BlsSyncPlan {
         if (-not $script:BlsSyncWhy) { $script:BlsSyncWhy = 'alive' }
         return 0
     }
-    $minutes = Get-BlsSyncMinutes -NowUtc $NowUtc -Stamped $Stamped -MinHours $MinHours
-    if ($minutes -gt 0 -or $Stamped) { return $minutes }
+    $minutes = Get-BlsSyncMinutes -NowUtc $NowUtc -Done $Done -EndUtc $EndUtc
+    if ($minutes -gt 0) { return $minutes }
+    $second = Get-PassClock -Day $Day -Clock $Settings.second.start -Zone (Get-PassTimeZone -Name $Settings.timezone)
+    if ($NowUtc.AddMinutes($script:BlsSyncMaxMinutes + $script:BlsSyncTailMinutes) -gt $second) { return 0 }
     $age = Get-StampAgeHours -Path $OverdueFile -Now $NowUtc
     if ($null -ne $age -and $age -lt 24) { return 0 }
     $word = Get-BlsToolWord -Word 'owed' @ask
@@ -143,7 +155,7 @@ function Get-BlsSyncPlan {
         return 0
     }
     $script:BlsSyncWhy = 'overdue'
-    $null = & $Say 'bls sync: STARTS AFTER A PASS WITHOUT A STAMP, because the oldest owed CSV is more than 48 hours old - the repeated pass starts late once'
+    $null = & $Say 'bls sync: STARTS WITHOUT TIME LEFT IN THE SMALL PASS, because the oldest owed CSV is more than 48 hours old - the pass after it starts late once'
     return $script:BlsSyncMaxMinutes
 }
 
@@ -163,7 +175,7 @@ function Write-BlsSyncLate {
         'alive' { 'BLS SYNC NOT STARTED: the pass was killed, and a process of it still lives or the writer lock is not free' }
         'hung'  { 'BLS SYNC NOT STARTED: a question to its tool hung and was killed' }
         'unasked' { 'BLS SYNC NOT STARTED: its tool gave no usable answer about the oldest owed CSV - read logs/bls_sync.overdue.word.err' }
-        default { 'bls sync: NOT STARTED, too little time is left before the next pass can start - a later pass does it' }
+        default { 'bls sync: NOT STARTED, too little time is left in the small pass, or it goes on - a later small pass does it' }
     }
     $null = & $Say $text
 }

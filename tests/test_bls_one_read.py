@@ -503,28 +503,103 @@ def test_the_step_of_the_launcher_says_each_code(tmp_path, code, says):
         assert not alive(re.search(r"PID (\d+)", log).group(1)), "the program that hung is gone"
 
 
-@pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
-def test_a_pass_that_ends_late_gets_less_time_or_none(tmp_path):
-    """The nightly backup window is 02:00 to 06:00 in Chicago; on 2027-01-15 that is 08:00Z to 12:00Z."""
-    cases = [("2027-01-15T15:00:00Z", 1, 20, 45),                         # the usual pass: the next one is 20 hours away
-             ("2027-01-15T15:00:00Z", 1, 1, 45), ("2027-01-15T15:00:00Z", 1, 0.75, 30),              # 60 and 45 minutes
-             ("2027-01-15T15:00:00Z", 1, 0.42, 10), ("2027-01-15T15:00:00Z", 1, 0.4, 0),             # 25 and 24 minutes
-             ("2027-01-15T15:00:00Z", 0, 20, 0),                          # no stamp: the next pass can start now
-             ("2027-01-15T09:00:00Z", 0, 20, 45), ("2027-01-15T11:20:30Z", 0, 20, 24),               # no stamp, in the window
-             ("2027-01-15T11:35:00Z", 0, 20, 10), ("2027-01-15T11:36:00Z", 0, 20, 0),
-             ("2027-07-15T10:20:00Z", 0, 20, 25)]                         # summer time: the window ends at 11:00Z
-    tools = os.path.join(ROOT, "tools")
-    ps = [f". '{tools}\\cadence_decision.ps1'; . '{tools}\\bls_sync_step.ps1'",
-          "$u = [Globalization.DateTimeStyles]::RoundtripKind; $c = [Globalization.CultureInfo]::InvariantCulture"]
-    ps += [f"'M=' + (Get-BlsSyncMinutes -NowUtc ([DateTime]::Parse('{t}', $c, $u)) -Stamped ${'true' if s else 'false'} -MinHours {h})"
-           for t, s, h, _w in cases]
-    ps += [f"Write-BlsSyncLate -Path '{tmp_path / 'last'}' -Say {{ param($m) Set-Content '{tmp_path / 'said'}' $m }}"]
-    (tmp_path / "t.ps1").write_text("\n".join(ps), encoding="ascii")
+PLAN = ("$ErrorActionPreference = 'Stop'; $c = [Globalization.CultureInfo]::InvariantCulture\n"
+        "$u = [Globalization.DateTimeStyles]::RoundtripKind; function T($x) { [DateTime]::Parse($x, $c, $u) }\n" +
+        "".join(f". '{os.path.join(ROOT, 'tools', f)}'\n" for f in ("cadence_decision.ps1", "pass_priority.ps1", "desktop_pass_plan.ps1",
+                                                                  "bls_sync_step.ps1")) +
+        f"$s = Get-PassSettings -Path '{os.path.join(ROOT, 'configs', 'desktop_passes.json')}'\n"
+        "$z = Get-PassTimeZone -Name $s.timezone; function SmallEnd($d) { Get-PassClock -Day $d -Clock $s.small.end -Zone $z }\n")
+
+
+def powershell(tmp_path, text, limit=300):
+    (tmp_path / "t.ps1").write_text(text, encoding="ascii")
     r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(tmp_path / "t.ps1")],
-                       capture_output=True, text=True, timeout=120)
-    assert [int(x[2:]) for x in r.stdout.splitlines() if x.startswith("M=")] == [w for *_x, w in cases], r.stdout + r.stderr
+                       capture_output=True, text=True, timeout=limit)
+    return r.stdout + r.stderr
+
+
+@pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
+def test_the_time_ends_with_the_small_pass_of_the_plan(tmp_path):
+    """small.end is 14:00 in Chicago: 20:00Z in winter, 19:00Z in summer. The two days on which the clock changes are here too."""
+    cases = [("2027-01-15", "T14:00:00Z", 1, 45), ("2027-01-15", "T19:00:00Z", 1, 45), ("2027-01-15", "T19:00:01Z", 1, 44),
+             ("2027-01-15", "T19:30:00Z", 1, 15), ("2027-01-15", "T19:35:00Z", 1, 10), ("2027-01-15", "T19:35:01Z", 1, 0),
+             ("2027-01-15", "T20:00:00Z", 1, 0), ("2027-01-15", "T20:05:00Z", 1, 0),
+             ("2027-01-15", "T14:00:00Z", 0, 0),                          # not done: the next tick goes on with it
+             ("2027-07-15", "T18:00:00Z", 1, 45), ("2027-07-15", "T18:35:00Z", 1, 10), ("2027-07-15", "T18:36:00Z", 1, 0),
+             ("2027-03-13", "T19:35:00Z", 1, 10), ("2027-03-14", "T18:35:00Z", 1, 10), ("2027-03-14", "T19:35:00Z", 1, 0),
+             ("2027-11-06", "T18:35:00Z", 1, 10), ("2027-11-07", "T19:35:00Z", 1, 10)]
+    ps = [f"'M=' + (Get-BlsSyncMinutes -NowUtc (T '{d}{t}') -Done ${'true' if done else 'false'} -EndUtc (SmallEnd '{d}'))"
+          for d, t, done, _w in cases]
+    ps += [f"Write-BlsSyncLate -Path '{tmp_path / 'last'}' -Say {{ param($m) Set-Content '{tmp_path / 'said'}' $m }}"]
+    out = powershell(tmp_path, PLAN + "\n".join(ps))
+    assert [int(x[2:]) for x in out.splitlines() if x.startswith("M=")] == [w for *_x, w in cases], out
     assert "NOT STARTED" in (tmp_path / "said").read_text()
     assert re.fullmatch(r"20\S+Z,", (tmp_path / "last.late").read_text().strip()) and not (tmp_path / "last").exists()
+
+
+@pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
+def test_old_debt_gets_no_time_that_reaches_turn_2(tmp_path):
+    """second.start is 18:00 in Chicago: 24:00Z in winter, 23:00Z in summer; the hard limit of the sync is 60 minutes."""
+    tool = tmp_path / "tool.py"
+    tool.write_text("print('OLD')\n", encoding="utf-8")
+    cases = [("2027-01-15", "T20:05:00Z", 45), ("2027-01-15", "T23:00:00Z", 45), ("2027-01-15", "T23:00:01Z", 0),
+             ("2027-07-15", "T22:00:00Z", 45), ("2027-07-15", "T22:00:01Z", 0)]
+    ps = [f"'S=' + (Get-BlsSyncPlan -NowUtc (T '{d}{t}') -Done $true -EndUtc (SmallEnd '{d}') -Day '{d}' -Settings $s -Say {{ param($m) }} "
+          f"-Exe '{sys.executable}' -Script '{tool}' -OverdueFile '{tmp_path / f'over{i}'}' -HardStopped $false -UpdaterId 0 "
+          f"-SinceUtc (T '{d}{t}'))" for i, (d, t, _w) in enumerate(cases)]
+    out = powershell(tmp_path, PLAN + "\n".join(ps))
+    assert [int(x[2:]) for x in out.splitlines() if x.startswith("S=")] == [w for *_x, w in cases], out
+
+
+def step_of_the_launcher() -> str:
+    """The lines of tools/run_local_heavy.ps1 from the step to the release of the lock, with their own folder written out."""
+    with open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig") as fh:
+        src = fh.read()
+    a = src.rindex("\nif ($selfHosted) {\n    if ($IfDue -or $BlsSync) {\n")
+    return src[a:src.index("\nRelease-LocalHeavyLock\n", a)].replace("$PSScriptRoot", f"'{os.path.join(ROOT, 'tools')}'")
+
+
+@pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
+def test_the_launcher_starts_the_step_after_the_small_pass_only(tmp_path):
+    """The launcher's own lines, with a tool of the test. After the big pass and turn 2: no start, one line that says why, and no
+    note for the mail, because that is every day so."""
+    tool, body = tmp_path / "tool.py", step_of_the_launcher()
+    tool.write_text(f"import sys\nwith open(r'{tmp_path / 'ran'}', 'a') as fh:\n    fh.write(sys.argv[1] + ' ')\n", encoding="utf-8")
+    assert body.count("(Join-Path '" + os.path.join(ROOT, "tools") + "' 'bls_publish.py')") == 2
+    body = body.replace("(Join-Path '" + os.path.join(ROOT, "tools") + "' 'bls_publish.py')", f"'{tool}'")
+    #        pass      T0  IfDue BlsSync done   what is said                                       starts, note
+    cases = [("small", 1, 1, 0, 1, "every owed CSV is made", 1, 0), ("small", 1, 0, 1, 1, "every owed CSV is made", 1, 0),
+             ("small", 1, 0, 0, 1, None, 0, 0), ("small", 0, 1, 1, 1, None, 0, 0),
+             ("big", 1, 1, 0, 1, "not after the big pass, only after the small pass", 0, 0),
+             ("big", 1, 0, 1, 1, "not after the big pass, only after the small pass", 0, 0),
+             ("second", 1, 1, 0, 1, "not after the second pass, only after the small pass", 0, 0),
+             ("manual", 1, 0, 1, 1, "not after the manual pass, only after the small pass", 0, 0),
+             ("", 1, 1, 0, 1, "this launcher has no plan of the passes", 0, 0)]
+    ps = [PLAN, f"function Say($m) {{ Add-Content '{tmp_path / 'said'}' ('SAID ' + $n + ' ' + $m) }}", f"$pythonExe = '{sys.executable}'; $Priority = 'BelowNormal'",
+          "$hardStopped = $false; $updaterStart = [DateTime]::UtcNow; $proc = Get-Process -Id $PID; $lockText = '1,2'",
+          "$hardDeadlineUtc = [DateTime]::UtcNow.AddHours(3); $passEnd = $hardDeadlineUtc; $passSettings = $s; $passDay = '2027-01-15'"]
+    for i, (name, t0, due, sync, done, *_r) in enumerate(cases):
+        log = tmp_path / f"logs{i}"
+        log.mkdir()
+        ps += [f"$n = {i}; $passName = '{name}'; $selfHosted = ${bool(t0)}; $IfDue = ${bool(due)}; $BlsSync = ${bool(sync)}",
+               f"$passRec = [pscustomobject]@{{ done = ${bool(done)} }}; $logDir = '{log}'; $deadlineFile = '{log / 'deadline'}'", body]
+    out = powershell(tmp_path, "\n".join(ps))
+    ran = (tmp_path / "ran").read_text().split() if (tmp_path / "ran").exists() else []
+    assert ran == ["sync"] * sum(c[6] for c in cases), out
+    for i, (*_x, says, starts, note) in enumerate(cases):
+        said = [x for x in (tmp_path / "said").read_text().splitlines() if x.startswith(f"SAID {i} ") and "bls_publish" not in x]
+        log = tmp_path / f"logs{i}"
+        assert (len(said) == 1 and says in said[0]) if says else not said, (cases[i], out)
+        assert (log / "bls_sync.last").exists() is bool(starts) and (log / "bls_sync.last.late").exists() is bool(note), cases[i]
+        assert not (log / "deadline").exists(), "it ends before the hard stop of the pass"
+
+
+def test_the_step_holds_no_hour_of_its_own():
+    """All times of the passes are in configs/desktop_passes.json."""
+    with open(os.path.join(ROOT, "tools", "bls_sync_step.ps1"), encoding="ascii") as fh:
+        src = fh.read()
+    assert not re.search(r"\b[0-2]?\d:[0-5]\d\b", src) and "America/Chicago" not in src
+    assert "$Settings.second.start" in src and "Get-BackupWindowHold" not in src and "MinHours" not in src
 
 
 D9 = "2027-02-09T"
@@ -534,7 +609,7 @@ D9 = "2027-02-09T"
     (f"{D9}20:00:00Z,{D9}20:09:00Z,0,", None), (f"{D9}20:00:00Z,{D9}20:45:00Z,5,", None), (f"{D9}23:00:00Z,,,", None),
     (f"{D9}21:00:00Z,,,", "DID NOT END"), (f"{D9}20:00:00Z,{D9}20:09:00Z,3,", "NEEDS A PERSON"),
     (f"{D9}20:00:00Z,{D9}20:09:00Z,1,", "FAILED (code 1)"), (f"{D9}20:00:00Z,{D9}20:09:00Z,-1,", "FAILED (code -1)"),
-    (f"{D9}20:00:00Z,{D9}21:00:00Z,124,", "WAS KILLED"), (f"{D9}20:00:00Z,{D9}20:09:00Z,0,overdue", "after a pass without a stamp"),
+    (f"{D9}20:00:00Z,{D9}21:00:00Z,124,", "WAS KILLED"), (f"{D9}20:00:00Z,{D9}20:09:00Z,0,overdue", "with no time left in the small pass"),
     (f"{D9}20:00:00Z,{D9}20:09:00Z,1,overdue", "FAILED (code 1)"), ("", "UNKNOWN"), ("x,y,0,", "UNKNOWN")])
 def test_health_and_the_mail_say_a_last_sync_that_needs_a_look(news, state, monkeypatch, line, says):
     """Nothing is owed here: codes 1 and 3 can owe no CSV."""
@@ -554,7 +629,7 @@ def test_health_and_the_mail_say_a_last_sync_that_needs_a_look(news, state, monk
         assert says in got[0] and any(says in x for x in row["attention"]) and row["health"] not in ("OK", "ROTATING")
     (news.tmp / "logs" / "bls_sync.last.late").write_text("2027-02-09T22:00:00Z,\n", encoding="ascii")
     got = send_digest.csvs_waiting_lines(config.STATE_DB)[0]
-    assert "WAS NOT STARTED at 2027-02-09T22:00:00Z: another pass" in got and (says is None or says in got), "it hides no result"
+    assert "WAS NOT STARTED at 2027-02-09T22:00:00Z: too little time" in got and (says is None or says in got), "it hides no result"
     for why, text in (("alive", "a process of it still lived"), ("hung", "had no answer in 2 minutes"),
                       ("unasked", "gave no usable answer")):
         (news.tmp / "logs" / "bls_sync.last.late").write_text(f"2027-02-09T22:00:00Z,{why}\n", encoding="ascii")
@@ -583,27 +658,24 @@ def test_the_launcher_gets_one_word(news, state, capsys, hours, word):
 
 
 @pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
-def test_old_debt_starts_one_sync_a_day_after_a_pass_without_a_stamp(tmp_path):
+def test_old_debt_starts_one_sync_a_day_when_the_small_pass_is_not_done(tmp_path):
     """The tool says OLD or not, and its sync crashes. S = the minutes, W = why."""
     tool, over = tmp_path / "tool.py", tmp_path / "overdue"
     tool.write_text(f"import os, sys\nif sys.argv[1] == 'owed':\n    print(open(r'{tmp_path / 'says'}').read().strip())\nelse:\n"
                     f"    with open(r'{tmp_path / 'syncs'}', 'a') as fh:\n        fh.write('x' if os.path.exists(r'{over}') else '-')\n"
                     "    os._exit(9)\n", encoding="utf-8")
-    tools = os.path.join(ROOT, "tools")
     go = [("2027-01-15T15:00:00Z", "false", "NOT OLD", "S=0 W="), ("2027-01-15T15:05:00Z", "false", "OLD", "S=45 W=overdue"),
           ("2027-01-15T15:10:00Z", "false", "OLD", "S=0 W="), ("2027-01-16T15:00:00Z", "false", "OLD", "S=0 W="),
           ("2027-01-16T15:05:00Z", "false", "OLD", "S=45 W=overdue"), ("2027-01-16T15:06:00Z", "true", "OLD", "S=45 W="),
           ("2027-01-19T15:05:00Z", "false", "OLD", "S=0 W=")]             # the last one: its mark cannot be written
-    ps = [f". '{tools}\\cadence_decision.ps1'; . '{tools}\\pass_priority.ps1'; . '{tools}\\bls_sync_step.ps1'",
-          "$ErrorActionPreference = 'Stop'; $c = [Globalization.CultureInfo]::InvariantCulture",
-          "$u = [Globalization.DateTimeStyles]::RoundtripKind; $say = { param($m) }",
-          "function Go($at, $stamped, $says) {", f"    Set-Content '{tmp_path / 'says'}' $says",
-          "    $n = Get-BlsSyncPlan -NowUtc ([DateTime]::Parse($at, $c, $u)) -Stamped $stamped -MinHours 20 "
+    ps = [PLAN, "$say = { param($m) }",
+          "function Go($at, $done, $says) {", f"    Set-Content '{tmp_path / 'says'}' $says; $d = $at.Substring(0, 10)",
+          "    $n = Get-BlsSyncPlan -NowUtc (T $at) -Done $done -EndUtc (SmallEnd $d) -Day $d -Settings $s "
           f"-Exe '{sys.executable}' -Script '{tool}' -OverdueFile '{over}' -Say $say -HardStopped $false -UpdaterId 0 -SinceUtc $at",
           "    'S=' + $n + ' W=' + $script:BlsSyncWhy",
           f"    if ($n -gt 0) {{ $null = Invoke-BlsSync -Exe '{sys.executable}' -Script '{tool}' -LogFile '{tmp_path / 'sync.log'}' "
           f"-ResultFile '{tmp_path / 'last'}' -Say $say -Minutes $n -HardSeconds 60 }}", "}"]
-    calls = [f"Go '{at}' ${stamped} '{says}'" for at, stamped, says, _w in go]
+    calls = [f"Go '{at}' ${done} '{says}'" for at, done, says, _w in go]
     ps += [*calls[:-1], f"Remove-Item '{over}'; $null = New-Item -ItemType Directory '{over}'", calls[-1]]
     (tmp_path / "t.ps1").write_text("\n".join(ps), encoding="ascii")
     r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(tmp_path / "t.ps1")],
@@ -631,7 +703,7 @@ def test_no_sync_while_a_killed_pass_still_lives_or_holds_the_writer_lock(tmp_pa
                     "else:\n    print('FREE')\n", encoding="utf-8")
 
     def plan(updater_id, stopped="true"):
-        got = ask(tmp_path, tool, f"-Stamped $true -MinHours 48 -HardStopped ${stopped} -UpdaterId {updater_id}")
+        got = ask(tmp_path, tool, f"-Done $true -HardStopped ${stopped} -UpdaterId {updater_id}")
         said.append(got[1])
         return got[0]
 
@@ -682,10 +754,8 @@ def test_no_sync_while_a_killed_pass_still_lives_or_holds_the_writer_lock(tmp_pa
 
 def ask(tmp_path, tool, how, seconds=120, now="([DateTime]::UtcNow)"):
     """Get-BlsSyncPlan with a tool of the test, and the note when it says 0: (the answer, what was said)."""
-    tools = os.path.join(ROOT, "tools")
-    ps = (f". '{tools}\\cadence_decision.ps1'; . '{tools}\\bls_sync_step.ps1'\n$ErrorActionPreference = 'Stop'\n"
-          f"$script:BlsWordSeconds = {seconds}\n$say = {{ param($m) Write-Host ('SAID ' + $m) }}\n"
-          f"$n = Get-BlsSyncPlan -NowUtc {now} -SinceUtc ([DateTime]::UtcNow.AddMinutes(-10)) -Exe '{sys.executable}' "
+    ps = (PLAN + f"$script:BlsWordSeconds = {seconds}\n$say = {{ param($m) Write-Host ('SAID ' + $m) }}\n"
+          f"$n = Get-BlsSyncPlan -NowUtc {now} -EndUtc {now}.AddHours(4) -Day '2027-01-15' -Settings $s -SinceUtc ([DateTime]::UtcNow.AddMinutes(-10)) -Exe '{sys.executable}' "
           f"-Script '{tool}' -OverdueFile '{tmp_path / 'overdue'}' -Say $say {how}\n'S=' + $n + ' W=' + $script:BlsSyncWhy\n"
           f"if ($n -eq 0) {{ Write-BlsSyncLate -Path '{tmp_path / 'last'}' -Say $say }}")
     (tmp_path / "t.ps1").write_text(ps, encoding="ascii")
@@ -695,8 +765,8 @@ def ask(tmp_path, tool, how, seconds=120, now="([DateTime]::UtcNow)"):
 
 
 @pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
-@pytest.mark.parametrize("how", ["-Stamped $false -MinHours 0 -HardStopped $false -UpdaterId 0",
-                                 "-Stamped $true -MinHours 48 -HardStopped $true -UpdaterId 999999"])
+@pytest.mark.parametrize("how", ["-Done $false -HardStopped $false -UpdaterId 0",
+                                 "-Done $true -HardStopped $true -UpdaterId 999999"])
 def test_a_question_that_hangs_is_killed_and_no_sync_starts(tmp_path, how):
     """The lock of the pass is held during the question."""
     tool, pid = tmp_path / "tool.py", tmp_path / "pid"
@@ -714,7 +784,7 @@ def test_a_question_that_hangs_is_killed_and_no_sync_starts(tmp_path, how):
 def test_a_question_without_a_usable_answer_is_not_called_a_lack_of_time(tmp_path, body):
     tool = tmp_path / "tool.py"
     tool.write_text(body + "\n", encoding="utf-8")
-    got, said = ask(tmp_path, tool, "-Stamped $false -MinHours 20 -HardStopped $false -UpdaterId 0",
+    got, said = ask(tmp_path, tool, "-Done $false -HardStopped $false -UpdaterId 0",
                     now="([DateTime]::Parse('2027-01-15T15:00:00Z').ToUniversalTime())")
     assert got == "S=0 W=unasked" and "gave no usable answer" in said and not (tmp_path / "overdue").exists()
     assert re.fullmatch(r"20\S+Z,unasked", (tmp_path / "last.late").read_text().strip())
@@ -739,9 +809,10 @@ def test_the_launcher_runs_the_step_inside_the_lock_and_only_after_t0():
     i = src.index("$null = Invoke-BlsSync")
     assert src.count("Invoke-BlsSync") == 1
     gate = src.rindex("\nif (", 0, i)
-    assert "$syncMin = Get-BlsSyncPlan -NowUtc ([DateTime]::UtcNow) -Stamped $decision.Stamp -MinHours $MinHours `\n" in src[gate:i]
+    assert "$syncMin = Get-BlsSyncPlan -NowUtc ([DateTime]::UtcNow) `\n" in src[gate:i]
+    assert "-Done $passRec.done -EndUtc $passEnd -Day $passDay -Settings $passSettings `\n" in src[gate:i]
     assert "-HardStopped $hardStopped -UpdaterId $proc.Id -SinceUtc $updaterStart `\n" in src[gate:i]
-    assert "-Say ${function:Say}\n            if ($syncMin -gt 0) {\n" in src[gate:i]
+    assert "            } elseif ($syncMin -gt 0) {\n" in src[gate:i]
     assert "            } else {\n                Write-BlsSyncLate -Path $syncResult " in src[i:]
     assert src[gate + 1:].startswith("if ($selfHosted) {\n    if ($IfDue -or $BlsSync) {\n        try {\n")
     assert src.index("Set-Content -Path $stampFile", src.index("$decision = ")) < i < src.rindex("\nRelease-LocalHeavyLock\n")
