@@ -9,7 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from jobs import ingest_cbs_nl as mod
-from tests.test_cbs_crawl_resume import _install, _rows, _state
+from tests.test_cbs_crawl_resume import _install, _rows, _state, cbs_stands_still  # noqa: F401 - the last is a fixture
 
 REV = "2026-12-01T02:00:00"
 LATER = "2026-12-20T02:00:00"

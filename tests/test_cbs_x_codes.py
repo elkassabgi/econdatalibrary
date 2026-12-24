@@ -13,6 +13,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from jobs import ingest_cbs_nl as m  # noqa: E402
+from tests.test_cbs_crawl_resume import cbs_stands_still  # noqa: E402,F401 - a fixture
 
 D = dt.date
 

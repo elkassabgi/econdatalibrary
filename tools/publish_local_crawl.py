@@ -38,8 +38,13 @@ version that was compared; no other program may write these objects (the lock ab
 completed by the next run. A pass, a swap or a backup that waits for the lock gets it after the open table: this run also
 looks for a waiter's marker (<lock>.want) before it takes the lock again.
 
-AFTER T0 the local parquet IS the served store: there is no parquet to upload, steps 6-8 apply to the CSV in the
-self-hosted store, and the run must be started from the live checkout (updater.blob enforces it).
+AFTER T0 the served parquets are the files of data/clean_full on this machine (SERVED_DATA), and the CSVs are in the self-hosted
+store. Two forms, told apart by --data:
+  * --data is another folder, where the crawler's new files wait: the same steps 1-9 as before T0. ServedFolder gives the
+    served files the form of R2's objects: the old file is copied to data/_backup/publish_<source>/, the new one is copied
+    beside it and takes its place in one step, and both are read back. The waiting file stays where it is.
+  * --data is SERVED_DATA itself: the crawler wrote the served file, there is no parquet to put, steps 6-8 are for the CSV.
+The run must be started from the live checkout (updater.blob enforces it).
 
 THE ROUND (--round --apply --source all): what the desktop pass starts after its own work, one source after the other. Off
 until <work>/ENABLED exists. A source is taken when its crawler finished a round since the last complete one (round_stamp).
@@ -107,6 +112,7 @@ from tools.derive_one import MAX_ROWS  # noqa: E402 - the one-CSV ceiling has ON
 from updater import writer_lock  # noqa: E402
 
 LIVE_DATA = r"E:\research\econfindatalibrary\data\clean_full"
+SERVED_DATA = LIVE_DATA             # after T0: the folder of the served parquets
 DEFAULT_WORK = writer_lock.LOCAL_PUBLISH_WORK
 JUDGE = "2026-12-24"                # change it with judge(), compare() or re_dated(): remembered refusals are then judged again
 SETTLE_S = 600                      # a file younger than this may still be replaced by the crawler's next step
@@ -395,6 +401,9 @@ def judge(facts: dict, versus: list, allow: dict) -> list:
         return [f"MADE_UP_DATES: {facts['made_up_dates']} - not published until the crawler takes the table again (--repull)"]
     if facts.get("doubled_key_date"):
         return [f"DOUBLED_KEY_DATE: {facts['doubled_key_date']:,} rows have the key and the date of another row - never published"]
+    if facts.get("before_release"):
+        return [f"BEFORE_RELEASE: written before the publisher had released its version of {facts['before_release']}, so the rows "
+                "can be of two versions - not published until the crawler takes the table again (--repull)"]
     if facts.get("wrong_marks"):
         return [f"WRONG_MARKS: {facts['wrong_marks']:,} rows have a date that their frequency cannot have - never published"]
     found = {"null_keys_or_dates": facts["null_keys"] + facts["null_dates"],
@@ -444,6 +453,7 @@ def snapshot(src: str, dst: str) -> tuple[str, int]:
     b = os.stat(src)
     if (a.st_size, a.st_mtime_ns) != (b.st_size, b.st_mtime_ns) or os.path.getsize(dst) != a.st_size:
         raise Hold("the crawler replaced the file during the copy")
+    os.utime(dst, ns=(a.st_atime_ns, a.st_mtime_ns))
     try:
         md = pq.read_metadata(dst)
     except Exception as e:                                            # noqa: BLE001
@@ -453,9 +463,133 @@ def snapshot(src: str, dst: str) -> tuple[str, int]:
     return file_md5(dst), md.num_rows
 
 
+def same_folder(x: str, y: str) -> bool:
+    return os.path.normcase(os.path.realpath(x)) == os.path.normcase(os.path.realpath(y))
+
+
+class _Listed(dict):
+    """An object of a listing; its etag (the md5 of a file) is read only when somebody asks for it."""
+
+    def __init__(self, etag, **kw):
+        super().__init__(kw)
+        self._etag = etag
+
+    def __missing__(self, k):
+        if k != "etag":
+            raise KeyError(k)
+        self[k] = self._etag()
+        return self[k]
+
+    def get(self, k, default=None):
+        return self[k] if k == "etag" else super().get(k, default)
+
+
+class ServedFolder:
+    """The served store after T0, with the methods of R2Blob that this tool uses: a key with clean_full/ is a file below `root`
+    (the backup of one: below data/_backup), every other key is an object of `csvs`. ETag = md5 of the bytes, as for a
+    single-part object on R2. A write is refused without the writer lock and outside the live checkout, as in updater/blob.py."""
+
+    def __init__(self, csvs, root: str, digests: str):
+        self.csvs, self.root, self.digests = csvs, os.path.abspath(root), digests
+        self.known = read_json(digests)
+
+    def _file(self, key: str) -> str | None:
+        parts = key.split("/")
+        if "clean_full" not in parts:
+            return None
+        if ".." in parts or "\\" in key or ":" in key or parts[0] not in ("clean_full", "_backup"):
+            raise ValueError(f"{key!r} is not a key of the served parquets")
+        return os.path.join(self.root, *parts[1:]) if parts[0] == "clean_full" else os.path.join(os.path.dirname(self.root), *parts)
+
+    def etag(self, key: str) -> str | None:
+        f = self._file(key)
+        if f is None:
+            return self.csvs.etag(key)
+        try:
+            st = os.stat(f)
+        except FileNotFoundError:
+            return None
+        r = self.known.get(key)
+        if not (r and r[:2] == [st.st_size, st.st_mtime_ns]):
+            r = self.known[key] = [st.st_size, st.st_mtime_ns, file_md5(f)]
+            write_json(self.digests, self.known)
+        return r[2]
+
+    def list_meta(self, prefix: str) -> dict:
+        folder = self._file(prefix.rstrip("/"))
+        if folder is None:
+            return self.csvs.list_meta(prefix)
+        out = {}
+        for e in os.scandir(folder) if os.path.isdir(folder) else ():
+            if e.is_file() and e.name.endswith(".parquet") and ".part" not in e.name:
+                key, st = prefix + e.name, e.stat()
+                out[key] = _Listed(lambda k=key: self.etag(k), size=st.st_size,
+                                   modified=dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc))
+        return out
+
+    def head_meta(self, key: str) -> dict | None:
+        f = self._file(key)
+        if f is None:
+            return self.csvs.head_meta(key)
+        tag = self.etag(key)
+        return tag and {"ContentLength": os.path.getsize(f), "ETag": f'"{tag}"', "Metadata": {}, "ContentEncoding": None}
+
+    def download(self, key: str, dst: str, if_match: str | None = None) -> str:
+        f = self._file(key)
+        if f is None:
+            return self.csvs.download(key, dst, if_match)
+        shutil.copyfile(f, dst)
+        md5 = file_md5(dst)
+        if if_match and md5 != if_match.strip('"'):
+            raise Failed(f"{key} changed: its md5 is not the one expected")
+        return md5
+
+    def _place(self, src: str, dst: str, key: str) -> None:
+        """A whole copy beside `dst` takes its place in one step; a reader sees the old file or the new one."""
+        from updater import blob                                      # noqa: PLC0415
+        blob._refuse_store_change_without_the_lock(f"put {key}")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = dst + ".publish.tmp"
+        shutil.copyfile(src, tmp)
+        with open(tmp, "rb+") as fh:
+            os.fsync(fh.fileno())
+        shutil.copystat(src, tmp)                                     # the write time says how old the DATA are
+        if file_md5(tmp) != file_md5(src):
+            raise Failed(f"{key}: the copy is not the file")
+        for left in range(20, -1, -1):
+            try:
+                os.replace(tmp, dst)
+                return
+            except PermissionError:                                   # Windows: somebody reads it now
+                if not left:
+                    raise
+                time.sleep(3)
+
+    def copy_if(self, key: str, dst: str, if_match: str) -> None:
+        src, to = self._file(key), self._file(dst)
+        if src is None and to is None:
+            return self.csvs.copy_if(key, dst, if_match)
+        if src is None or to is None or self.etag(key) != if_match.strip('"'):
+            raise Failed(f"{key} changed: its md5 is not the one expected")
+        self._place(src, to, dst)
+
+    def put_file_if(self, key: str, path: str, *, if_match: str | None = None, if_none_match: bool = False, **kw) -> str | None:
+        f = self._file(key)
+        if f is None:
+            return self.csvs.put_file_if(key, path, if_match=if_match, if_none_match=if_none_match, **kw)
+        if (if_match is not None) == bool(if_none_match):
+            raise ValueError(f"{key}: exactly one of if_match / if_none_match")
+        now = self.etag(key)
+        if now is not None if if_none_match else now != if_match.strip('"'):
+            return None
+        self._place(path, f, key)
+        return self.etag(key)
+
+
 class Publisher:
-    def __init__(self, a, store, folder: str, work: str, reasons: dict, stamp: str, cut: bool):
-        self.a, self.store, self.folder, self.reasons, self.stamp, self.cut = a, store, folder, reasons, stamp, cut
+    def __init__(self, a, store, folder: str, work: str, reasons: dict, stamp: str, in_place: bool):
+        """in_place: the crawler wrote the served parquet itself (after T0, --data = SERVED_DATA)."""
+        self.a, self.store, self.folder, self.reasons, self.stamp, self.in_place = a, store, folder, reasons, stamp, in_place
         self.source = a.source
         self.work = work
         self.tmp = os.path.join(work, "tmp")
@@ -464,7 +598,7 @@ class Publisher:
         self.ours: dict = {}                                          # {key: etag} of this tool's last writes (main)
         self.stamps: dict | None = None
         self.proved: dict = {}                                        # settled() of the receipts (main)
-        self.gate = Gate(cut)                                         # main gives the one with the hours
+        self.gate = Gate(in_place)                                    # main gives the one with the hours
 
     def pq_key(self, tid: str) -> str:
         return f"clean_full/{self.source}/{tid}.parquet"
@@ -486,6 +620,14 @@ class Publisher:
         if self.stamps is None:                                       # read once: the crawler replaces this file often
             self.stamps = read_json(os.path.join(self.folder, "_modified.json"))
         return self.stamps.get(tid)
+
+    def before_release(self, stamp: str | None, written: float) -> str:
+        """cbs_nl: the release time, when the file was written before it. The crawler of before 2026-12-24 took a table in the hours
+        in which CBS was still loading it, and noted the new version."""
+        if self.source != "cbs_nl" or not stamp:
+            return ""
+        from jobs.ingest_cbs_nl import not_released                   # noqa: PLC0415
+        return stamp if not_released(stamp, dt.datetime.fromtimestamp(written, dt.timezone.utc)) else ""
 
     def fingerprint(self, tid: str, md5: str, served: dict) -> list:
         """What a refusal was made from. While it is the same, the answer is the same."""
@@ -531,7 +673,7 @@ class Publisher:
         saved_tmp, tempfile.tempdir = tempfile.tempdir, os.path.join(self.tmp, "derive")
         os.makedirs(tempfile.tempdir, exist_ok=True)
         try:
-            if not self.cut:
+            if not self.in_place:
                 os.environ["ECONDL_DATA"] = snap_root
             os.environ["ECONDL_DUCKDB_TMP"] = os.path.join(self.tmp, "derive")
             if rows <= SMALL_ROWS:
@@ -600,7 +742,7 @@ class Publisher:
             if rows > MAX_ROWS:
                 raise Hold(f"{rows:,} rows is over the {MAX_ROWS:,}-row one-CSV ceiling")
             pk, ck = self.pq_key(tid), self.csv_key(tid)
-            old_pq, old_csv = (None if self.cut else served.get(pk)), served.get(ck)
+            old_pq, old_csv = (None if self.in_place else served.get(pk)), served.get(ck)
             con, spill = _duck(self.tmp, self.a.mem_gb, self.a.threads)
             facts = describe(con, snap)
             facts["made_up_dates"] = made_up_dates(snap, self.source, tid, self.made_up)
@@ -609,10 +751,11 @@ class Publisher:
             if not facts["made_up_dates"]:
                 facts["doubled_key_date"] = doubled(con, snap)
                 facts["wrong_marks"] = wrong_marks(con, snap) if self.source == "cbs_nl" else 0
-            if any(facts.get(k) for k in ("made_up_dates", "doubled_key_date", "wrong_marks")):  # no permission exists: compare nothing
+                facts["before_release"] = self.before_release(stamp, src_mtime)
+            if any(facts.get(k) for k in ("made_up_dates", "doubled_key_date", "wrong_marks", "before_release")):  # no permission exists: compare nothing
                 return self.receipt(tid, "REFUSED", why=judge(facts, [], {}), seen=self.fingerprint(tid, md5, served), **out)
             versus = []
-            pq_same = self.cut or bool(old_pq and old_pq["etag"] == md5)
+            pq_same = self.in_place or bool(old_pq and old_pq["etag"] == md5)
             if old_pq and not pq_same:
                 p = os.path.join(box, "old.parquet")
                 self.store.download(pk, p, old_pq["etag"])
@@ -651,7 +794,7 @@ class Publisher:
             for p in (snap, new_csv):
                 if os.path.exists(p) and os.path.getsize(p) >= MAX_OBJECT:
                     raise Hold(f"{os.path.basename(p)} is over the single-PUT limit")
-            if self.cut and file_md5(src) != md5:
+            if self.in_place and file_md5(src) != md5:
                 raise Hold("the crawler replaced the file during the work")
             if not self.a.apply:
                 return self.receipt(tid, "WOULD_PUBLISH", parquet=not pq_same, csv=not csv_same, **out)
@@ -661,7 +804,7 @@ class Publisher:
             worked = time.time() - t0
             with self.gate.writing(worked):
                 t1 = time.time()
-                if self.cut and file_md5(src) != md5:                 # again: the lock can have been waited for
+                if self.in_place and file_md5(src) != md5:            # again: the lock can have been waited for
                     raise Hold("the crawler replaced the file during the work")
                 out["backup"] = {}
                 if old_pq and not pq_same:
@@ -890,13 +1033,13 @@ def catalogue_rows(source: str) -> dict:
         con.close()
 
 
-def catalogue_step(source: str, dates: str, owed: str | None, not_these: set, new: list, gate, need_s: float) -> float:
+def catalogue_step(source: str, dates: str, owed: str | None, not_these: set, new: list, gate, need_s: float, folder: str) -> float:
     """List every published table that has no catalogue row, and refresh the dates. The new ids are added to `new`, and the
     ids of all changed rows to `owed` (None after T0: the local catalogue is then the public one), also when the step fails
     half way: tools/selfhost/reconcile/writers.tsv names `owed` as the record of this tool's rows. The rows as they were stand
     in a file until `owed` is written: after a kill or a failed second read, the next round compares with that file, so no id
     is lost. `not_these`: tables that a person took out or forbade; a file of them can still be served, and the listing would
-    bring them back. Returns the seconds of the writes, without the wait for the lock."""
+    bring them back. `folder`: the crawler's, where the titles of new tables are. Returns the seconds of the writes, without the wait for the lock."""
     from core import catalog_path                                     # noqa: PLC0415
     from tools import catalog_table_grain as g                        # noqa: PLC0415
     kept = dates + BEFORE
@@ -910,7 +1053,7 @@ def catalogue_step(source: str, dates: str, owed: str | None, not_these: set, ne
     try:
         with gate.writing(need_s), catalog_path.write_session():      # the second is held already after T0, nothing before it
             t0 = time.time()
-            if g.main([source, "--apply", "--exclude-from", skip]) or g.main([source, "--dates-from", dates, "--apply"]):
+            if g.main([source, "--apply", "--exclude-from", skip, "--titles-folder", folder]) or g.main([source, "--dates-from", dates, "--apply"]):
                 raise Failed("the catalogue step refused")
             return round(time.time() - t0, 1)
     finally:
@@ -989,15 +1132,15 @@ class Digests:
         write_json(self.path, {**self.old, **self.new})
 
 
-def classify(tid: str, md5: str, multi: list, pq_obj: dict | None, csv_obj: dict | None, done: dict, cut: bool) -> str:
+def classify(tid: str, md5: str, multi: list, pq_obj: dict | None, csv_obj: dict | None, done: dict, in_place: bool) -> str:
     """Cheap first look: listing + local md5. SAME needs a proof for BOTH objects: the parquet's ETag is the local
     file's (single-part md5, or the multipart form), and the CSV is newer than that parquet or was verified."""
-    if csv_obj is None or (pq_obj is None and not cut):
+    if csv_obj is None or (pq_obj is None and not in_place):
         return "NEW" if csv_obj is None and pq_obj is None else ("NO_CSV" if csv_obj is None else "NO_PARQUET")
     r = done.get(tid)
-    if r and r["md5"] == md5 and r["csv_etag"] == csv_obj["etag"] and (cut or pq_obj["etag"] == r["pq_etag"]):
+    if r and r["md5"] == md5 and r["csv_etag"] == csv_obj["etag"] and (in_place or pq_obj["etag"] == r["pq_etag"]):
         return "SAME"
-    if cut:
+    if in_place:
         return "CHECK_CSV"                                            # only a comparison can tell
     if pq_obj["etag"] != md5 and pq_obj["etag"] not in multi:
         return "DIFFERS"
@@ -1245,6 +1388,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
     work = os.path.join(a.work, a.source)
     os.makedirs(os.path.join(work, "tmp"), exist_ok=True)
     cut = cutover.is_cut_over()
+    in_place = cut and same_folder(a.data, SERVED_DATA)
     status_path, owed = os.path.join(work, "status.json"), os.path.join(work, "catalogue_owed.txt")
     status = read_json(status_path)
     off = switched_off(a, work, cut) if a.apply and not a.rollback else ""
@@ -1261,7 +1405,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             return 0
         if a.apply:
             try:
-                one_catalogue(a.data)                                 # before the first upload
+                one_catalogue(SERVED_DATA if cut else a.data)                                 # before the first upload
             except (Exception, SystemExit) as e:                      # noqa: BLE001
                 status["off"] = str(e) if isinstance(e, SystemExit) else fault(e)      # the mail shows it
                 write_json(status_path, status)
@@ -1281,8 +1425,10 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
     from updater import blob                                          # noqa: PLC0415
     if store is None:
         store = blob.csv_store() if (a.apply or cut) else blob.R2Blob(write=False)
+    if cut and not in_place:
+        store = ServedFolder(store, SERVED_DATA, os.path.join(work, "served_md5.json"))
     stamp = now_utc().strftime("%Y%m%dT%H%M%S%fZ")                    # microseconds: two runs never share a backup name
-    pub = Publisher(a, store, folder, work, load_reasons(a.reasons, a.source), stamp, cut)
+    pub = Publisher(a, store, folder, work, load_reasons(a.reasons, a.source), stamp, in_place)
     hours = Hours(HOURS_FILE) if cut and a.apply and not a.rollback else None
     pub.gate = Gate(cut, hours, until)
     if a.rollback:
@@ -1302,7 +1448,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
             fh.writelines(t + "\n" for t in sorted(listed | was_listed))
         os.replace(seen_path + ".tmp", seen_path)
     taken_out = was_listed - listed
-    served = {} if cut else dict(store.list_meta(f"clean_full/{a.source}/"))
+    served = {} if in_place else dict(store.list_meta(f"clean_full/{a.source}/"))
     served.update(store.list_meta("series/" + urllib.parse.quote(f"{a.source}:", safe="")))
     if not listed or not served:
         raise SystemExit(f"REFUSING: {len(listed)} catalogued ids and {len(served)} served objects - one list is empty")
@@ -1347,7 +1493,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
         if a.round and r and r["state"] == "REFUSED" and r.get("seen") == pub.fingerprint(tid, md5, served):
             kept[tid] = "; ".join(r["why"])
             continue
-        c = classify(tid, md5, multi, served.get(pub.pq_key(tid)), served.get(pub.csv_key(tid)), done, cut)
+        c = classify(tid, md5, multi, served.get(pub.pq_key(tid)), served.get(pub.csv_key(tid)), done, in_place)
         if c == "SAME" and tid in open_:
             c = "NOT_READ_BACK"
         counts[c] = counts.get(c, 0) + 1
@@ -1469,7 +1615,7 @@ def end_round(pub, a, status: dict, status_path: str, crawled: str, result: dict
             # a step that waited, failed or was killed last time is done again, also when nothing new was sent since
             if sent or status.get("catalogue_waits") or status.get("steps_failed") or os.path.exists(dates + BEFORE) or any(t in proved for t in unlisted):
                 need_s, status["catalogue_waits"] = status.get("catalogue_s") or UNMEASURED_CATALOGUE_S, True
-                status["catalogue_s"] = catalogue_step(a.source, dates, owed, not_these, listed_now, pub.gate, need_s)
+                status["catalogue_s"] = catalogue_step(a.source, dates, owed, not_these, listed_now, pub.gate, need_s, pub.folder)
             status["catalogue_waits"] = False
         except NotNow as e:
             ended = "the catalogue step waits for the next round: " + str(e) + (f"; {ended}" if ended else "")

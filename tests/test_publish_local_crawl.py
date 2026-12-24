@@ -80,6 +80,20 @@ def table(rows):
                      "value": pa.array([r[2] for r in rows], pa.float64())})
 
 
+@pytest.mark.parametrize("written,refused", [("2026-12-09T22:59", True), ("2026-12-10T01:29", True), ("2026-12-10T01:30", False)])
+def test_a_file_from_before_the_release_of_its_version_is_not_published(w, written, refused):
+    """CBS's stamp is Dutch time: 02:00 is 01:00Z in winter. The crawler of before 2026-12-24 noted it for a mixed file."""
+    f = w.local("T", MORE)
+    os.utime(f, (dt.datetime.fromisoformat(written + "+00:00").timestamp(),) * 2)
+    (f.parent / "_modified.json").write_text('{"T": "2026-12-10T02:00:00"}')
+    w.served("T", BASE[:1] + BASE[1:])
+    w.store.clock = dt.datetime(2026, 8, 1, tzinfo=dt.timezone.utc)
+    w.catalogue("T")
+    w.run("--apply", "--only", "T")
+    r = w.last("T")
+    assert (r["state"] == "REFUSED" and "BEFORE_RELEASE" in r["why"][0]) is refused, r
+
+
 def blob_of(rows, tmp):
     f = os.path.join(tmp, "seed.parquet")
     pq.write_table(table(rows), f)
@@ -1109,6 +1123,7 @@ def t0(rnd, tmp_path, monkeypatch):
     monkeypatch.setattr(catalog_path, "BUILD_PATH", str(tmp_path / "catalog.db"))
     monkeypatch.setattr(_catalog, "_BUILD_DB", str(tmp_path / "catalog.db"))
     monkeypatch.setenv("ECONDL_DATA", str(rnd.data))
+    monkeypatch.setattr(p, "SERVED_DATA", str(rnd.data))
 
     def seen(name):
         real = getattr(rnd.store, name)
@@ -1134,6 +1149,110 @@ def test_the_writer_lock_is_held_for_each_write_and_free_between_two_tables(t0):
     assert t0.round() == 0 and t0.last("A")["state"] == t0.last("B")["state"] == "PUBLISHED"
     assert t0.held == [("download", False), ("copy_if", True), ("put_file_if", True), ("download", True)] * 2
     assert t0.rows()["cbs_nl:A"][1:] == ("2020-01-01", "2021-01-01") and t0.status()["catalogue_s"] >= 0
+
+
+# ---------------------------------------------------------------- the crawler's files wait in a folder of their own
+
+@pytest.fixture(params=["R2 before T0", "the folder of the store after T0"])
+def place(request, tmp_path, monkeypatch):
+    """One finished crawl round with new files, and the two places where the served parquets can be. `pq`: the bytes that are
+    served for a key or None; `put_pq`: serve these rows; `olds`: the bytes of the parquets that were set aside."""
+    after = "after" in request.param
+    x = request.getfixturevalue("t0" if after else "rnd")
+    served, side = tmp_path / "live" / "clean_full", tmp_path / "live" / "_backup"
+    if after:
+        from tools import catalog_table_grain as g
+        from updater import blob
+        monkeypatch.setattr(p, "SERVED_DATA", str(served))
+        monkeypatch.setattr(g, "STORE", str(served))
+        monkeypatch.setattr(blob, "refuse_unless_live_checkout", lambda _w: None)
+        (served / "cbs_nl").mkdir(parents=True)
+
+        def put_pq(tid, rows):
+            f = served / "cbs_nl" / f"{tid}.parquet"
+            f.write_bytes(blob_of(rows, str(tmp_path)))
+            os.utime(f, (OLD.timestamp(),) * 2)
+        x.put_pq = put_pq
+        x.pq = lambda tid: f.read_bytes() if (f := served / "cbs_nl" / f"{tid}.parquet").exists() else None
+        x.olds = lambda: [f.read_bytes() for f in side.rglob("*.parquet")]
+    else:
+        x.catalogue("A", "B")
+        x.crawl_ended("2027-01-12T10:00:00+00:00")
+        x.put_pq = lambda tid, rows: x.store.seed(x.pk(tid), blob_of(rows, str(tmp_path)))
+        x.pq = lambda tid: x.store.o[x.pk(tid)]["b"] if x.pk(tid) in x.store.o else None
+        x.olds = lambda: [v["b"] for k, v in x.store.o.items() if k.startswith("_backup/") and k.endswith(".parquet")]
+    x.after, x.side = after, side
+    return x
+
+
+def serve(x, tid, rows):
+    x.put_pq(tid, rows), x.store.seed(x.ck(tid), csv_of(rows), enc="gzip")
+
+
+def test_a_waiting_file_takes_the_place_of_the_served_one_and_the_old_one_is_kept(place):
+    serve(place, "A", BASE), serve(place, "B", BASE)
+    old, new, same = place.pq("A"), place.local("A", MORE), place.local("B", BASE)
+    assert place.round() == 0
+    r = place.last("A")
+    assert r["state"] == "PUBLISHED" and r["parquet"] and r["csv"]
+    assert {x["table"] for x in p.read_receipts(str(place.work / "cbs_nl" / "receipts.jsonl"))} == {"A"}, "B is the same"
+    assert place.pq("A") == new.read_bytes() and place.olds() == [old] and place.csv_lines("A")[-1].startswith("c,2021-01-01")
+    assert new.exists() and same.exists(), "the crawler compares with its own files: they stay"
+    if place.after:
+        assert not list(place.side.parent.rglob("*.tmp")) and not [k for k in place.store.o if "clean_full" in k]
+    n = len(p.read_receipts(str(place.work / "cbs_nl" / "receipts.jsonl")))
+    place.crawl_ended("2027-01-13T10:00:00+00:00")
+    assert place.round() == 0 and len(p.read_receipts(str(place.work / "cbs_nl" / "receipts.jsonl"))) == n, "the second time it is SAME"
+
+
+def test_a_table_that_was_never_served_comes_out_with_its_title(place):
+    serve(place, "A", BASE), place.local("A", BASE), place.local("NEW1", MORE)
+    place.crawl_ended("2027-01-12T11:00:00+00:00", NEW1="A new table of CBS")
+    assert place.round() == 0 and place.pq("NEW1") and place.olds() == []
+    assert place.rows()["cbs_nl:NEW1"] == ("A new table of CBS", "2020-01-01", "2021-01-01")
+
+
+@pytest.mark.parametrize("rows,why", [(BASE[:2], "lost_rows"), (BASE + [("a", D(2020, 1, 1), 9.0)], "DOUBLED_KEY_DATE")])
+def test_a_bad_waiting_file_replaces_nothing(place, rows, why):
+    serve(place, "A", BASE)
+    old = place.pq("A"), dict(place.store.o)
+    place.local("A", rows)
+    place.round()
+    assert place.last("A")["state"] == "REFUSED" and why in place.last("A")["why"][0]
+    assert (place.pq("A"), dict(place.store.o)) == old and place.olds() == []
+
+
+def test_a_served_file_that_changed_since_the_comparison_is_not_overwritten(place, monkeypatch):
+    serve(place, "A", BASE), place.local("A", MORE)
+    real, other = p.judge, BASE + [("z", D(2022, 1, 1), 1.0)]
+
+    def comes(*a):
+        place.put_pq("A", other)
+        return real(*a)
+    monkeypatch.setattr(p, "judge", comes)
+    got = place.pq("A")
+    place.round()
+    assert place.last("A")["state"] == "FAILED" and place.pq("A") not in (got, None)
+    assert pq.read_table(pa.BufferReader(place.pq("A"))).num_rows == len(other)
+
+
+def test_the_rollback_puts_the_old_parquet_back(place):
+    serve(place, "A", BASE), place.local("A", MORE)
+    old = place.pq("A"), place.store.o[place.ck("A")]["b"]
+    assert place.round() == 0 and place.pq("A") != old[0]
+    assert place.run("--rollback", "A", "--apply") == 0 and (place.pq("A"), place.store.o[place.ck("A")]["b"]) == old
+
+
+def test_the_served_folder_is_not_written_without_the_writer_lock(t0, tmp_path, monkeypatch):
+    from core import cutover
+    from updater import blob
+    monkeypatch.setattr(blob, "refuse_unless_live_checkout", lambda _w: None)
+    s, f = p.ServedFolder(t0.store, str(tmp_path / "live" / "clean_full"), str(tmp_path / "d.json")), t0.local("A", MORE)
+    with pytest.raises(cutover.CutoverRefused, match="writer lock"):
+        s.put_file_if(t0.pk("A"), str(f), if_none_match=True)
+    for bad in ("clean_full/../x.parquet", "other/clean_full/x.parquet", "clean_full/C:/x"):
+        with pytest.raises(ValueError):
+            s.etag(bad)
 
 
 def test_a_run_before_T0_does_not_ask_for_the_hours_and_takes_no_writer_lock(rnd, monkeypatch, tmp_path):
@@ -1240,10 +1359,10 @@ def test_the_time_of_the_catalogue_step_is_without_the_wait(t0, monkeypatch):
                 yield
         return wait()
 
-    def stepped(source, dates, owed, not_these, new, gate, need_s):
+    def stepped(source, dates, owed, not_these, new, gate, need_s, folder):
         monkeypatch.setattr(p.Publisher, "gate_of_test", gate, raising=False)
         monkeypatch.setattr(gate, "writing", slow_gate, raising=False)
-        return step(source, dates, owed, not_these, new, gate, need_s)
+        return step(source, dates, owed, not_these, new, gate, need_s, folder)
     monkeypatch.setattr(p, "catalogue_step", stepped)
     assert t0.round() == 0 and 0 <= t0.status()["catalogue_s"] < 4000
 

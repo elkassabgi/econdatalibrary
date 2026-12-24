@@ -10,6 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from jobs import ingest_cbs_nl as m
+from tests.test_cbs_crawl_resume import cbs_stands_still  # noqa: F401 - a fixture
 from tests.test_cbs_x_codes import _crawl
 from tests.test_publish_local_crawl import by_rule, w  # noqa: F401 - w is a fixture
 from tools import cbs_period_marks as marks
@@ -17,6 +18,7 @@ from tools import publish_local_crawl as p
 
 D = dt.date
 K = "Peilmoment=A041747"
+CHANGED, CLOCK = m.changed_during, m.dutch_now          # the real ones: the fixture puts others in their place
 MIXED = {"2020MM01": "2020 januari", "2020KW01": "2020 1e kwartaal", "2020HJ01": "2020 1e halfjaar", "2020JJ00": "2020",
          "2020MM12": "2020 december", "2020X000": "2020 - 2022"}
 
@@ -132,6 +134,73 @@ def test_the_list_of_the_repository_names_the_held_tables(monkeypatch):
     assert len(got) > 5100 and got["82242NED"] == "MM" and got["70087ned"] == "JJ" and got["80709ned"] == "KW"
     doc = json.load(open(m.PLAIN_FILE, encoding="utf-8"))["tables"]
     assert sum(len(v) for v in doc.values()) == len(got), "a table stands in the list twice"
+
+
+@pytest.mark.parametrize("utc,dutch", [("2026-12-24T05:30", "2026-12-24T06:30"), ("2026-03-29T00:59", "2026-03-29T01:59"),
+                                       ("2026-03-29T01:00", "2026-03-29T03:00"), ("2026-10-25T00:59", "2026-10-25T02:59"),
+                                       ("2026-10-25T01:00", "2026-10-25T02:00"), ("2027-07-01T12:00", "2027-07-01T14:00")])
+def test_the_clock_of_CBS(monkeypatch, utc, dutch):
+    class At(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return dt.datetime.fromisoformat(utc).replace(tzinfo=tz)
+    monkeypatch.setattr(m.dt, "datetime", At)
+    assert CLOCK() == dt.datetime.fromisoformat(dutch) == CLOCK(dt.datetime.fromisoformat(utc))
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_a_table_that_CBS_changes_during_the_crawl_is_not_kept(tmp_path, monkeypatch, held):
+    if held:
+        assert _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020"})
+        m.record_repull_requests(str(tmp_path), ["T"], "test")
+    before = {f: (tmp_path / f).read_bytes() for f in ("T.parquet", m.MODIFIED_FILE) if held}
+    monkeypatch.setattr(m, "changed_during", lambda _t, _m: True)
+    got = _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020", "2021JJ00": "2021"})
+    assert (got is None) is not held and {f: (tmp_path / f).read_bytes() for f in before} == before
+    assert not [f for f in os.listdir(tmp_path) if "part" in f.replace(".parquet", "") or "ckpt" in f or f.endswith((".tmp", ".repull.json"))]
+    assert not held or "T" in m.load_repull_requests(str(tmp_path)), "the request stays open"
+    monkeypatch.setattr(m, "changed_during", lambda _t, _m: False)
+    assert len(_crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020", "2021JJ00": "2021"})) == 2
+
+
+def test_a_release_time_that_cannot_be_read_concludes_nothing(tmp_path, monkeypatch):
+    def silent(_t, _m):
+        raise m.MetadataFailed("x")
+    monkeypatch.setattr(m, "changed_during", silent)
+    assert _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020"}) is None
+    assert not (tmp_path / m.MODIFIED_FILE).exists()
+
+
+def test_the_question_for_the_release_time(monkeypatch):
+    asked = []
+    monkeypatch.setattr(m, "get_json", lambda url: asked.append(url) or {"value": [{"Identifier": "T", "Modified": "2026-01-01T02:00:00"}]})
+    assert not CHANGED("T", "2026-01-01T02:00:00") and CHANGED("T", "2025-12-31T02:00:00") and "Identifier eq 'T'" in asked[0]
+    for answer in (None, {"value": []}):
+        monkeypatch.setattr(m, "get_json", lambda url, a=answer: a)
+        with pytest.raises(m.MetadataFailed):
+            CHANGED("T", "2026-01-01T02:00:00")
+
+
+def test_a_checkpoint_of_another_version_is_not_continued(tmp_path, monkeypatch):
+    pq.write_table(pa.table({"series_key": ["old:V_1"], "obs_date": [D(2019, 12, 31)], "value": [9.0]}), tmp_path / "T.part0.parquet")
+    (tmp_path / "T.ckpt.json").write_text(json.dumps({"rule": m.DATE_RULE, "modified": "2025-01-01T00:00:00", "plain": "JJ",
+                                                      "skip": 1, "parts": 1, "written": 1, "pidx": 0}))
+    got = _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020", "2021JJ00": "2021"})
+    assert [r[2] for r in got] == [0.0, 1.0], "rows of the older version are in the file"
+
+
+def test_a_version_that_CBS_did_not_release_yet_is_not_taken(tmp_path, monkeypatch):
+    clock = ["2025-12-31T23:00"]
+    monkeypatch.setattr(m, "dutch_now", lambda _at=None: dt.datetime.fromisoformat(clock[0]))
+    assert _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020"}) is None      # Modified: 2026-01-01T00:00
+    assert os.listdir(tmp_path) == [], "no stamp, no marker"
+    (tmp_path / "T.parquet").write_bytes(b""), pq.write_table(pa.table({"series_key": ["old"], "obs_date": [D(2019, 12, 31)], "value": [1.0]}), tmp_path / "T.parquet")
+    m.record_repull_requests(str(tmp_path), ["T"], "a request does not open it either")
+    assert _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020"})[0][0] == "old"
+    clock[0] = "2026-01-01T00:29"
+    assert _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020"})[0][0] == "old"
+    clock[0] = "2026-01-01T00:30"
+    assert _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020"})[0][0] == f"{K}:V_1"
 
 
 # ---------------------------------------------------------------- the publish tool
@@ -358,14 +427,14 @@ def test_a_reader_that_hangs_is_ended_and_the_crawler_goes_on(tmp_path):
     a.write_bytes(b"1"), b.write_bytes(b"2")
     code = (f"import sys, time; sys.path.insert(0, {p.ROOT!r}); from tools import cbs_period_marks as k; k.STOP_FILES = (); "
             f"k.pub.in_backup_window = lambda _n: False; k.watch_stop(); y = k.YieldingFile({str(a)!r}); time.sleep(3); "
-            "print('on', flush=True); time.sleep(60)")
+            "print('on', flush=True); time.sleep(300)")
     with subprocess.Popen([sys.executable, "-B", "-c", code], stdout=subprocess.PIPE, text=True) as pr:
         try:
             assert pr.stdout.readline().strip() == "on", "it ended although nobody waited"
             t = marks.time.monotonic()
             os.replace(b, a)
-            assert marks.time.monotonic() - t < 4 and a.read_bytes() == b"2"
-            assert pr.wait(timeout=2) == marks.STOPPED and "another process waits" in pr.stdout.read()
+            assert marks.time.monotonic() - t < 120 and a.read_bytes() == b"2"     # 2 s, and time for a busy disk (once 24 s); without the end: 300 s
+            assert pr.wait(timeout=60) == marks.STOPPED and "another process waits" in pr.stdout.read()
         finally:
             pr.kill()
 
@@ -435,7 +504,7 @@ def test_a_stop_file_ends_a_run_in_the_middle_of_a_calculation(tmp_path):
             marks.time.sleep(2)
             assert pr.poll() is None, "the calculation ended by itself"
             stop.write_text("")
-            assert pr.wait(timeout=2) == marks.STOPPED
+            assert pr.wait(timeout=60) == marks.STOPPED
         finally:
             pr.kill()
 

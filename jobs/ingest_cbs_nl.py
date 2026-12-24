@@ -635,6 +635,40 @@ def _load_registry(out_dir: str, fname: str) -> dict:
         return {}
 
 
+RELEASE_MARGIN = dt.timedelta(minutes=30)
+
+
+def dutch_now(at: dt.datetime | None = None) -> dt.datetime:
+    """The wall clock of the Netherlands now, or at a time in UTC, without a zone, as CBS writes Modified. Windows has no time zone files for Python, so
+    the rule of the EU stands here: summer time from the last Sunday of March to the last Sunday of October, 01:00 UTC."""
+    now = (at or dt.datetime.now(dt.timezone.utc)).replace(tzinfo=None)
+
+    def last_sunday(month: int) -> dt.datetime:
+        d = dt.datetime(now.year, month, 31, 1)
+        return d - dt.timedelta(days=(d.weekday() + 1) % 7)
+    return now + dt.timedelta(hours=2 if last_sunday(3) <= now < last_sunday(10) else 1)
+
+
+def not_released(modified: str, at: dt.datetime | None = None) -> bool:
+    """CBS lists the new Modified hours before the release and loads the table in that time: rows of the old and of the new
+    version stand side by side (13 of the 159 held files that were finished in the hour before had two values on one key and
+    date, 2026-12-24), or it answers 403. And the stamp of the release would be recorded, so nothing would take the table again."""
+    try:
+        return bool(modified) and dutch_now(at) < dt.datetime.fromisoformat(modified) + RELEASE_MARGIN
+    except ValueError:
+        return False
+
+
+def changed_during(table_id: str, modified: str) -> bool:
+    """Did CBS change its Modified since this pass read it? Then the pages of the crawl can be of two versions. Raises
+    MetadataFailed when CBS does not say."""
+    data = get_json(f"{CAT}?$format=json&$filter=Identifier eq '{table_id}'&$select=Identifier,Modified")
+    now = next((t.get("Modified") for t in (data or {}).get("value", []) if t.get("Identifier") == table_id), None)
+    if not now:
+        raise MetadataFailed("the release time after the crawl")
+    return now != modified
+
+
 def pick_big_repull(out_dir: str, tables: list) -> dict | None:
     """The ONE over-ceiling table this pass re-pulls after the ordinary loop, or None.
 
@@ -647,7 +681,7 @@ def pick_big_repull(out_dir: str, tables: list) -> dict | None:
     for t in tables:
         tid, modified = t.get("Identifier", ""), t.get("Modified") or ""
         out_path = os.path.join(out_dir, f"{tid}.parquet")
-        if not tid or not modified or not os.path.exists(out_path) or broken_recently(out_dir, tid):
+        if not tid or not modified or not os.path.exists(out_path) or broken_recently(out_dir, tid) or not_released(modified):
             continue
         try:
             rows = pq.read_metadata(out_path).num_rows
@@ -1844,6 +1878,9 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     neither does $select (payload halves, time does not).
     """
     out_path = os.path.join(out_dir, f"{table_id}.parquet")
+    if not_released(modified):
+        log(f"  {table_id}: CBS releases this version at {modified} (Dutch time) - left for a later pass")
+        return pq.read_metadata(out_path).num_rows if os.path.exists(out_path) else 0
     if os.path.exists(out_path):
         n = pq.read_metadata(out_path).num_rows
         verdict = repull_verdict(out_dir, table_id, modified, out_path, n)
@@ -2031,6 +2068,9 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                     log(f"  {table_id}: the checkpoint is of date rule {ck.get('rule')!r}, now {DATE_RULE!r} - the table "
                         f"starts again, or one file would hold dates of two rules")
                     raise ValueError("date rule")
+            if ck.get("modified", modified) != modified:
+                log(f"  {table_id}: the checkpoint is of CBS version {ck['modified']}, now {modified} - the table starts again")
+                raise ValueError("version")
             # Validate every part is a READABLE parquet, not just present —
             # a reboot can leave the in-progress part truncated/0-byte.
             for i in range(int(ck.get("parts", 0))):
@@ -2110,7 +2150,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         pidx += 1
         skip = 0
         last_ckpt_skip = 0
-        write_json(ckpt_path, {"rule": DATE_RULE, "plain": plain, "skip": 0, "parts": parts, "written": written, "pidx": pidx,
+        write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "skip": 0, "parts": parts, "written": written, "pidx": pidx,
                                "part_val": partitions[pidx] if pidx < len(partitions) else None})
     while pidx < len(partitions):
         part_val = partitions[pidx]
@@ -2241,7 +2281,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             parts += 1
             written += len(all_vals)
             all_keys, all_dates, all_vals = [], [], []
-            write_json(ckpt_path, {"rule": DATE_RULE, "plain": plain, "skip": skip, "parts": parts, "written": written, "pidx": pidx})
+            write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "skip": skip, "parts": parts, "written": written, "pidx": pidx})
             last_ckpt_skip = skip
             log(f"    {table_id}: flushed {written:,} obs (part {parts}, skip={skip:,}), date rule {DATE_RULE}")
         elif rows_since_ckpt >= FLUSH_ROWS:
@@ -2258,7 +2298,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                 f"(period_col={period_col!r}) — check the parser before trusting this run")
             # buffer empty (sparse stretch) but many source rows scanned — persist
             # the skip offset so a reboot doesn't re-scan them (no part to write).
-            write_json(ckpt_path, {"rule": DATE_RULE, "plain": plain, "skip": skip, "parts": parts, "written": written, "pidx": pidx})
+            write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "skip": skip, "parts": parts, "written": written, "pidx": pidx})
             last_ckpt_skip = skip
         if len(rows) < PAGE:
             # short page = end of THIS partition, not necessarily the table
@@ -2292,7 +2332,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         #   * a fetch error mid-table wrote a checkpoint with NO `part_val`, so the very
         #     resume-by-value protection added for R626 was absent on exactly the path that
         #     produces most checkpoints.
-        write_json(ckpt_path, {"rule": DATE_RULE, "plain": plain, "skip": skip, "parts": parts, "written": written, "pidx": pidx,
+        write_json(ckpt_path, {"rule": DATE_RULE, "modified": modified, "plain": plain, "skip": skip, "parts": parts, "written": written, "pidx": pidx,
                                "part_val": partitions[pidx] if pidx < len(partitions) else None})
         log(f"  WARNING {table_id}: fetch failed at skip={skip:,}; "
             f"{written:,} obs checkpointed for resume next run")
@@ -2315,6 +2355,21 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     # makes the table look in-flight for STALE_STATE_HOURS (R636).
     if fetch_error or broken_now:
         return 0   # nothing is concluded: the checkpoint resumes it / mark_broken registered it
+
+    if modified:
+        try:
+            changed = changed_during(table_id, modified)
+        except MetadataFailed as e:
+            return metadata_failed(e, TITLE_FAIL_FILE)
+        if changed:
+            log(f"  {table_id}: CBS changed the table while it was crawled - these rows can be of two versions, so none is kept; "
+                f"a later pass takes it" + (", the held copy stays" if os.path.exists(out_path) else ""))
+            if os.path.exists(out_path) and repull_in_flight(out_dir, table_id):
+                end_repull(out_dir, table_id)
+            clear_partials(out_dir, table_id)
+            if os.path.exists(ckpt_path):
+                os.remove(ckpt_path)
+            return 0
 
     if all_vals:
         batch = pa.table({

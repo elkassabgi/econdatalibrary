@@ -12,6 +12,7 @@ Three defects, all of them cases where the crawl looked healthy and the data did
 Each test runs the real ingest_table with only the HTTP boundary replaced, then asserts on what
 is on disk afterwards, because every one of these defects was invisible from the outside.
 """
+import datetime as dt
 import json
 import os
 import urllib.parse
@@ -23,6 +24,13 @@ from jobs import ingest_cbs_nl as mod
 
 AGG_CODE = "1989G300"
 AGG_TITLE = "1989/1991"
+
+
+@pytest.fixture(autouse=True)
+def cbs_stands_still(monkeypatch):
+    """Every version of these tests is released, and CBS changes no table during a crawl."""
+    monkeypatch.setattr(mod, "dutch_now", lambda _at=None: dt.datetime(2030, 1, 1))
+    monkeypatch.setattr(mod, "changed_during", lambda _t, _m: False)
 
 
 def _titles_for(rows):
