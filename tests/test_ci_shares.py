@@ -23,7 +23,7 @@ def workflow():
 def test_every_file_is_in_exactly_one_share():
     files = c.test_files()
     of = len(workflow()["jobs"]["pytest-share"]["strategy"]["matrix"]["share"])
-    shares = c.divide(files, c.read_seconds(), of)
+    shares = c.divide(files, c.read_seconds(), of, c.guesses(files, c.read_seconds()))
     assert sorted(f for s in shares for f in s) == files and all(shares)
     assert "tests/test_ci_shares.py" in files and "tests/conftest.py" not in files
 
@@ -35,6 +35,17 @@ def test_a_new_file_gets_a_share_and_moves_no_other():
     after = c.divide(sorted([*seconds, "tests/test_0new.py"]), seconds, 2)
     assert sum("tests/test_0new.py" in s for s in after) == 1
     assert [[f for f in s if f in seconds] for s in after] == before
+
+
+def test_a_file_without_a_time_counts_by_its_size(tmp_path):
+    (tmp_path / "tests").mkdir()
+    for name, size in (("known", 1000), ("big", 50_000), ("small", 10)):
+        (tmp_path / "tests" / f"test_{name}.py").write_bytes(b"#" * size)
+    files = c.test_files(str(tmp_path))
+    guess = c.guesses(files, {"tests/test_known.py": 2.0}, str(tmp_path))
+    assert guess == {"tests/test_big.py": 100.0, "tests/test_small.py": c.NEW_FILE_S}
+    assert c.divide(files, {"tests/test_known.py": 2.0}, 2, guess) == [
+        ["tests/test_known.py", "tests/test_small.py"], ["tests/test_big.py"]]
 
 
 # ---------------------------------------------------------------- the proof

@@ -42,12 +42,14 @@ concurrency:
 permissions:
   contents: read
 
-# SHARES SINCE 2026-12-24. The suite was ONE job of 35 to 55 minutes, and each step after a red pytest was skipped, so one
-# failure hid the others. Now tools/ci_shares.py divides the test files into shares by their measured time, and the
-# other suites are steps of one more job, `other-suites`, that waits for nothing. The last job, `pytest`, has the name of
-# the old one: it is the ONE check to read. It is red if any job is red, cancelled, skipped or absent, or if a test of the full collection did not run exactly
-# once. tests/test_ci_shares.py holds this file to that: a new job must stand in `needs` of the last one.
-# A new small suite is a step of `other-suites`.
+# SHARES SINCE 2026-12-24. The suite was ONE job with a limit of 80 min on pytest, and run 51512071797 needed 73. Each step
+# after a red pytest was skipped, so one failure hid the others. Now tools/ci_shares.py divides the test files into shares
+# by their measured time, and the other suites are steps of one more job, `other-suites`, that waits for nothing. The last
+# job, `pytest`, has the name of the old one: it is the ONE check to read. It is red if any job is red, cancelled, skipped or
+# absent, or if a test of the full collection did not run exactly once. tests/test_ci_shares.py holds this file to that: a
+# new job must stand in `needs` of the last one. A new small suite is a step of `other-suites`.
+#
+# PLACES: one push takes 7 of the 20 places of this repository (6 shares and other-suites), then 1 for the last job.
 #
 # A share is a computer of its own, so tests of two shares cannot meet on a port, a process or a file.
 # To change the number of shares: the matrix list and each `--of`. To measure the files again:

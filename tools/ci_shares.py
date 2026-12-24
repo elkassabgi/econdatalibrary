@@ -9,8 +9,8 @@
 
 THE DIVISION is by file: a file stays in one process, in the same order as before, so tests of one file can use each other's
 module fixtures. The files with a time in tests/ci_seconds.tsv go first, the slowest first, each to the share with the least
-time; then the files without a time, by name. So a new file always has a share, and it moves no other file. The times only
-balance the shares: a wrong one makes a share longer and loses nothing.
+time; then the files without a time, by their size. So a new file always has a share, and it moves no measured file. The
+times only balance the shares: a wrong one makes a share longer and loses nothing.
 
 THE PROOF does not trust the division. `collect` asks pytest for all tests of tests/, on its own computer. `check` is red
 unless each of these tests was collected by exactly one share AND has a result there, each share ended with 0, and every
@@ -30,7 +30,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SECONDS = os.path.join(ROOT, "tests", "ci_seconds.tsv")
-NEW_FILE_S = 3.0                    # for a file without a time
+NEW_FILE_S = 3.0                    # the least time of a file that has no measured one
 
 
 def test_files(root: str = ROOT) -> list:
@@ -51,21 +51,32 @@ def read_seconds(path: str = SECONDS) -> dict:
     return out
 
 
-def divide(files: list, seconds: dict, of: int) -> list:
-    """`of` lists of files. The same input gives the same lists on every computer."""
+def guesses(files: list, seconds: dict, root: str = ROOT) -> dict:
+    """The time of each file without a measured one: its size, at the rate of the measured files."""
+    size = {f: os.path.getsize(os.path.join(root, f)) for f in files}
+    known = [f for f in files if f in seconds and size[f]]
+    rate = sum(seconds[f] for f in known) / sum(size[f] for f in known) if known else 0.0
+    return {f: max(NEW_FILE_S, size[f] * rate) for f in files if f not in seconds}
+
+
+def divide(files: list, seconds: dict, of: int, guess: "dict | None" = None) -> list:
+    """`of` lists of files. The same tree gives the same lists in every job."""
+    guess = guess or {}
     shares, load = [[] for _ in range(of)], [0.0] * of
     known = sorted((f for f in files if f in seconds), key=lambda f: (-seconds[f], f))
-    for f in known + sorted(f for f in files if f not in seconds):
+    for f in known + sorted((f for f in files if f not in seconds), key=lambda f: (-guess.get(f, NEW_FILE_S), f)):
         i = load.index(min(load))
         shares[i].append(f)
-        load[i] += seconds.get(f, NEW_FILE_S)
+        load[i] += seconds.get(f, guess.get(f, NEW_FILE_S))
     return [sorted(s) for s in shares]
 
 
 def run(share: int, of: int, out: str, extra: list) -> int:
-    seconds = read_seconds()
-    files = divide(test_files(), seconds, of)[share - 1]
-    print(f"share {share} of {of}: {len(files)} files, about {sum(seconds.get(f, NEW_FILE_S) for f in files) / 60:.0f} min", flush=True)
+    seconds, every = read_seconds(), test_files()
+    guess = guesses(every, seconds)
+    files = divide(every, seconds, of, guess)[share - 1]
+    print(f"share {share} of {of}: {len(files)} files, about {sum({**guess, **seconds}[f] for f in files) / 60:.0f} min "
+          f"({sum(f in guess for f in files)} of them without a measured time)", flush=True)
     if not files:
         print("this share has no file: there are more shares than test files")
         return 1
