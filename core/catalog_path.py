@@ -23,6 +23,7 @@ import os
 import pathlib
 import sqlite3
 import sys
+import time
 
 from core.cutover import CutoverRefused, is_cut_over
 
@@ -409,6 +410,53 @@ def writer_lock():
             _unlock(fh)
         finally:
             fh.close()
+
+
+@contextlib.contextmanager
+def waiting_writer_lock(max_wait_s: float = 3600.0, step_s: float = 30.0):
+    """writer_lock(), waited for - bounded, and never unseen: one line per 5 minutes, and a WANT marker
+    (<LOCK_PATH>.want, touched at each try) that makes the holders that look for one yield at their next safe point
+    (jobs/statcan_selfhost_lane.py ends its turn for a marker younger than 30 min). For a scheduled caller that would
+    otherwise stop at once and try again later: after T0 the desktop pass met the statcan lane or a tool in the lock,
+    did nothing, and then waited hours. Only "another process holds" is waited for; every other refusal is raised."""
+    want = LOCK_PATH + ".want"
+    end = time.monotonic() + max_wait_s
+    said = None
+    try:
+        while True:
+            try:
+                cm = writer_lock()
+                cm.__enter__()
+                break
+            except CutoverRefused as e:
+                now = time.monotonic()
+                if "another process holds" not in str(e) or now >= end:
+                    raise
+                try:
+                    with open(want, "w", encoding="ascii") as fh:
+                        fh.write(str(os.getpid()))
+                except OSError as err:
+                    if said is None:
+                        print(f"[writer lock] could not write {want} ({type(err).__name__}); waiting without it", flush=True)
+                if said is None or now - said >= 300:
+                    said = now
+                    print(f"[writer lock] another process holds it; waiting, at most {(end - now) / 60:.0f} min more",
+                          flush=True)
+                time.sleep(max(0.0, min(step_s, end - now)))
+    finally:
+        if said is not None:                             # this process waited: its marker goes, held or given up
+            with contextlib.suppress(OSError):
+                os.remove(want)
+    if said is not None:
+        print("[writer lock] taken after the wait", flush=True)
+    failure = (None, None, None)
+    try:
+        yield
+    except BaseException:
+        failure = sys.exc_info()
+        raise
+    finally:
+        cm.__exit__(*failure)
 
 
 def _recover_hot_journal() -> None:

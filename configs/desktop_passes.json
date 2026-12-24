@@ -1,0 +1,81 @@
+{
+  "_about": [
+    "The update passes of the self-hosted computer AFTER T0 (T0 plan section (h), item B39). The ONE file with their hours, limits and paths.",
+    "Read by tools/desktop_pass_plan.ps1 (the launcher) and updater/pass_plan.py (updater, heartbeat, t0_ready).",
+    "On another computer change 'python' and the 'memory' numbers here. No program holds a computer name.",
+    "Hours are wall-clock hours in 'timezone', HH:MM. ASCII only. A missing or impossible value stops the launcher, loudly."
+  ],
+  "timezone": "America/Chicago",
+  "python": "C:\\Users\\aelkassabgi\\AppData\\Local\\Programs\\Python\\Python314\\python.exe",
+  "small": {
+    "start": "06:00",
+    "end": "14:00",
+    "red_hours": 30
+  },
+  "second": {
+    "_about": "Turn 2, daily sources only: those with no success today, and the publishers named here, whose new values come after the morning. A named one is due when it was not attempted since publish_later_since of that day (D4). From second.start the big pass opens no new unit until turn 2 is over.",
+    "start": "18:00",
+    "publish_later_since": "16:00",
+    "publish_later": {
+      "boc": "exchange rates of the day come in the afternoon, Ottawa time",
+      "cnb": "exchange rates of the day come after 14:30 Prague time",
+      "ecb": "reference rates of the day come about 16:00 Frankfurt time",
+      "fed_board": "the daily H.15 rates come in the afternoon, Washington time",
+      "frankfurter": "it repeats the reference rates of the ECB",
+      "nyfed": "the reference rates of the day come in the morning, New York time",
+      "ofr": "it repeats rates that are published in the morning, New York time",
+      "riksbank": "exchange rates of the day come in the afternoon, Stockholm time"
+    },
+    "_hours": "From general knowledge of the publishers, not from a measurement in this project."
+  },
+  "big": {
+    "_about": "It may start when the small pass of the day is done, and at 'start' in every case.",
+    "start": "14:00",
+    "end": "23:30",
+    "red_hours": 54,
+    "report_unfinished_after_nights": 3
+  },
+  "backup": {
+    "_about": "minutes = how long the backup of T0 item B7 takes, measured. null = not measured: the big pass ends at big.end. A number: it ends at starts - minutes - margin_minutes.",
+    "starts": "02:00",
+    "minutes": null,
+    "margin_minutes": 30
+  },
+  "stop_unit": {
+    "_about": "A unit without a step for no_step_minutes, or times_worst_run x its worst recorded run if that is longer, is stopped. A source with no record, or with a worst run of cloud_cut_minutes or more that was not measured on this computer: at least unmeasured_minutes (D2: about 45 min is the stop of the cloud, not a run time).",
+    "no_step_minutes": 90,
+    "times_worst_run": 2,
+    "cloud_cut_minutes": 43,
+    "unmeasured_minutes": 180,
+    "restarts_per_day": 3
+  },
+  "memory": {
+    "_about": "GB. NOT MEASURED (the proof of (h)12 measures them). min_free_to_start: below it a pass waits, so it takes no memory from the hf load. max_pass: the updater with everything it started; above it the open unit is stopped like a hung one.",
+    "min_free_to_start": {"small": 60, "second": 60, "big": 180},
+    "max_pass": {"small": 50, "second": 50, "big": 170}
+  },
+  "starved_days": 2,
+  "stopped_runs": 3,
+  "exceptions": {
+    "unctad_tradefoodprocbycat": {
+      "reason": "desktop_lane: skip in the registry; it needs ONE supervised run (run_local_heavy.ps1 -Only) that finishes, with its time written down, then the big pass",
+      "who": "condition C13 of the T0 review; confirmed by the coordinator until the supervised run gives a measured time",
+      "date": "2026-12-23"
+    },
+    "unctad_tradefoodcatbyproc": {
+      "reason": "desktop_lane: skip in the registry; it needs ONE supervised run (run_local_heavy.ps1 -Only) that finishes, with its time written down, then the big pass",
+      "who": "condition C13 of the T0 review; confirmed by the coordinator until the supervised run gives a measured time",
+      "date": "2026-12-23"
+    },
+    "unctad_biotrademerch": {
+      "reason": "desktop_lane: skip in the registry; it was stopped after 527.8 min; it needs ONE supervised run (run_local_heavy.ps1 -Only) that finishes, with its time written down, then the big pass",
+      "who": "condition C13 of the T0 review; confirmed by the coordinator until the supervised run gives a measured time",
+      "date": "2026-12-23"
+    },
+    "usda": {
+      "reason": "desktop_lane: skip in the registry, a rollout hold (PR 300, PR 303); it needs its first supervised run (run_local_heavy.ps1 -Only), then the big pass",
+      "who": "condition C13 of the T0 review; confirmed by the coordinator until the supervised run gives a measured time",
+      "date": "2026-12-23"
+    }
+  }
+}

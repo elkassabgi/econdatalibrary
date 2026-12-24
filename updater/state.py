@@ -539,6 +539,16 @@ class StateStore:
                 est[sid] = d
         return est
 
+    def worst_finished_run(self, sample=5) -> dict:
+        """{source_id: seconds} - the longest of the last `sample` runs that ended by themselves. The watchdog of a desktop
+        pass takes its limit from it (updater/pass_plan.step_limit_min). A killed run is left out: its time IS the limit of
+        that day, so with it the limit of a unit that hangs would double each day, until it takes the whole pass."""
+        return {sid: d or 0.0 for sid, d in self.db.execute(
+            "SELECT source_id, MAX(dur_s) FROM ("
+            "  SELECT source_id, dur_s, ROW_NUMBER() OVER (PARTITION BY source_id ORDER BY id DESC) AS rn"
+            "  FROM runs WHERE COALESCE(status, '') NOT IN ('window_stopped', 'killed_external')"
+            ") WHERE rn <= ? GROUP BY source_id", (sample,))}
+
     def last_real_duration(self) -> dict:
         """{source_id: dur_s of its newest ok / no_change / partial / killed_external run} - the newest attempt that
         GOT SOMEWHERE (a kill spent at least dur_s on such an attempt). It is run_cost_estimate's floor (the query

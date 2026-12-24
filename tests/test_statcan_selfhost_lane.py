@@ -750,7 +750,8 @@ def test_T14_check_url_fails_a_red_lane_and_t0_ready_requires_the_field(monkeypa
         assert gh.check_url(url, 45, require_statcan=True) == 1, "t0_ready: red"
     import t0_ready as T
     src = open(T.__file__, encoding="utf-8").read()
-    assert "functools.partial(guard_heartbeat.check_url, require_sec_edgar=True, require_statcan=True)" in src
+    assert ("functools.partial(guard_heartbeat.check_url, require_sec_edgar=True, require_statcan=True,\n                                  require_desktop_pass=True)"
+            in src)
 
 
 # --------------------------------------------------------------------------- #
@@ -1860,6 +1861,9 @@ STATCAN_REGION_WRITERS = {
     "updater/blob.py": ("elsewhere", "the chokepoint itself"),
     "updater/merge.py": ("elsewhere", "the chokepoint itself"),
     "updater/writer_lock.py": ("elsewhere", "writes lock files only"),
+    "core/catalog_path.py": ("elsewhere", "names the lane in a comment; removes only its own waiting marker (<lock>.want)"),
+    "updater/run.py": ("elsewhere", "names the lane in a comment; its own writes are state.db, that file's backup and "
+                                    "logs/catalogue_count.last.json; the store is written by orchestrate only (above)"),
     "updater/strategies/fetchers/statcan.py": ("elsewhere", "the reporter writes nothing to the store"),
     "updater/strategies/fetchers/_giant.py": ("elsewhere", "giant flows of their own sources"),
     "updater/strategies/fetchers/abs.py": ("elsewhere", "abs's store"),

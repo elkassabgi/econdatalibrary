@@ -184,7 +184,8 @@ foreach ($c in $cmds) {
     if ($t -match '\$noProgFile' -or $t -match '\$stampFile') {
         "CMD|" + $name + "|" + (Conds $c) + "|" + (Flat $t)
     }
-    if ($name -in @('Test-WindowShouldHold', 'Test-NoProgressShouldStamp', 'Get-StampAgeHours')) {
+    if ($name -in @('Test-WindowShouldHold', 'Test-NoProgressShouldStamp', 'Get-StampAgeHours',
+                    'Get-PassPlan', 'Complete-PassRecord')) {
         $els = $c.CommandElements
         $pairs = @()
         for ($i = 1; $i -lt $els.Count; $i++) {
@@ -211,7 +212,8 @@ foreach ($f in $ifs) {
 $assigns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)
 foreach ($a in $assigns) {
     $l = $a.Left.Extent.Text
-    if ($l -in @('$noProg', '$hold', '$noProgFile', '$stampFile', '$script:NoProgressAgeHours')) {
+    if ($l -in @('$noProg', '$hold', '$noProgFile', '$stampFile', '$script:NoProgressAgeHours',
+                 '$opened')) {
         "ASSIGN|" + $l + "|" + (Conds $a) + "|" + (Flat $a.Right.Extent.Text)
     }
 }
@@ -224,6 +226,12 @@ HOLD_ARGS = {"UntilCronMin": "$untilCron", "WantBlockMin": "$WantBlockMin", "Sin
 NOPROG_ARGS = {"PushRc": "$pushRc", "Crashed": "$crashed", "HardStopped": "($hardStopped -or $rc -eq 124)",
                "Manual": "([bool]$Only -or [bool]$Force)", "PulledState": "(-not $selfHosted)",
                "Advanced": "$advanced"}
+
+PASS_ARGS = {"Record": "$passRec", "Units": "$passUnits", "Settings": "$passSettings", "Kind": "$passKind", "Rc": "$rc",
+             "OpenSource": "$passWatch.Open", "Opened": "$opened", "Advanced": "$advanced", "PeakGb": "$passWatch.PeakGb",
+             "NowUtc": "([DateTime]::UtcNow)"}
+PLAN_ARGS = {"NowUtc": "([DateTime]::UtcNow)", "Settings": "$passSettings", "Small": "$passRecs['small']",
+             "Second": "$passRecs['second']", "Big": "$passRecs['big']", "Manual": "([bool]$Only)"}
 
 
 def _runner_probe(tmp_path, path=RUNNER):
@@ -304,6 +312,14 @@ def _runner_violations(tmp_path, path=RUNNER):
     got = one_call("Test-NoProgressShouldStamp")
     if got != NOPROG_ARGS:
         v.append(f"Test-NoProgressShouldStamp arguments {got} != {NOPROG_ARGS}")
+    # --- after T0 (B39): the plan of the passes and the record of their end take what the runner knows ---
+    for name, want in (("Complete-PassRecord", PASS_ARGS), ("Get-PassPlan", PLAN_ARGS)):
+        got = one_call(name)
+        if got != want:
+            v.append(f"{name} arguments {got} != {want}")
+    a = one("$opened")
+    if a and (a[1] != "$inPass" or a[2] != "Get-OpenedUnitCount -Path $updaterLog"):
+        v.append(f"$opened must be counted from the log, only in a pass: {a}")
     return v
 
 
@@ -333,6 +349,10 @@ MUTANTS = {
     "Q stamp in local time": ("Set-Content -Path $noProgFile -Value ((Get-Date).ToUniversalTime().ToString('o'))",
                               "Set-Content -Path $noProgFile -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))",
                               "UTC round-trip"),
+    "P1 the kind of the end is not handed over": ("-Kind $passKind -Rc $rc", "-Kind '' -Rc $rc", "Complete-PassRecord arguments"),
+    "P2 progress is not handed over": ("-Opened $opened -Advanced $advanced -PeakGb", "-Opened $opened -Advanced 1 -PeakGb",
+                                       "Complete-PassRecord arguments"),
+    "P3 every start is manual": ("-Manual ([bool]$Only)\n", "-Manual $true\n", "Get-PassPlan arguments"),
     "W unconditional write": ("if ($noProg.Stamp) {", "if ($true) {", "directly under"),
 }
 

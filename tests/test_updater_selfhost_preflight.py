@@ -117,6 +117,11 @@ def test_the_state_functions_refuse_on_their_own(live, monkeypatch):
     assert run.push_state() == 2
 
 
+def test_the_run_waits_for_the_writer_lock():
+    src = open(run.__file__, encoding="utf-8").read()
+    assert "with waiting_writer_lock():" in src and "with writer_lock():" not in src
+
+
 def test_the_run_holds_the_writer_lock_throughout(live, monkeypatch):
     seen = {}
 

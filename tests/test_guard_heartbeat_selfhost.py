@@ -131,6 +131,8 @@ def test_the_local_check_reads_the_full_beat_from_the_self_hosted_store(t0, caps
     monkeypatch.setattr(gh, "_lane_problem", lambda beat, now: None)
     # nor is the sec_edgar local run's (tests/test_sec_edgar_local_task.py): this checkout never ran it
     monkeypatch.setattr(gh, "_sec_edgar_problem", lambda rec, now: None)
+    # nor is the desktop pass (its own tests are at the end of this file)
+    monkeypatch.setattr(gh, "_desktop_pass_problem", lambda body, now: None)
     assert gh.publish() == 0
     assert gh.check(45, local=True) == 0
     assert "guard heartbeat OK" in capsys.readouterr().out
@@ -189,3 +191,143 @@ def test_the_off_machine_check_fails_what_is_not_a_fresh_clean_beat(monkeypatch,
         body["fetch_without_write"] = 2
     _serve(monkeypatch, body, urllib.error.URLError("503") if case == "unreachable" else None)
     assert gh.check_url("https://edge.example/v1/guard-heartbeat", 45) == 1
+
+
+# --- the desktop pass (T0 plan B36, review round 4, M2) ---
+NOW = dt.datetime(2027, 1, 20, 12, 0, tzinfo=dt.timezone.utc)
+
+
+def _ago(h):
+    return (NOW - dt.timedelta(hours=h)).isoformat()
+
+
+def _rec(**kw):
+    return {"running": False, "lock_utc": None, "step_utc": None, **kw}
+
+
+@pytest.mark.parametrize("rec, extra, word", [
+    (_rec(), {}, None),
+    (_rec(running=True, lock_utc=_ago(9), step_utc=_ago(7.9)), {}, None),
+    (_rec(running=True, lock_utc=_ago(9), step_utc=_ago(8.1)), {}, "LONG STEP"),
+    (_rec(running=True, lock_utc=_ago(9)), {}, "LONG STEP"),
+    (_rec(running=True, lock_utc=_ago(7)), {}, None),
+    (_rec(), {"desktop_pass_small_problem": "S"}, "S"),
+    (_rec(), {"desktop_pass_big_problem": "B"}, "B"),
+    (_rec(), {"desktop_pass_starved_problem": "D"}, "D"),
+    (_rec(), {"desktop_pass_never_finish": ["x"]}, "1 source(s) stopped before the end"),
+    ({"unreadable": "PermissionError: x"}, {}, "cannot be read"),
+    (None, {}, "cannot be read"),
+])
+def test_the_desktop_pass_verdict(monkeypatch, rec, extra, word):
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+    got = gh._desktop_pass_problem({"desktop_pass": rec, **extra}, NOW)
+    assert (got is None) if word is None else (got and word in got), got
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: False)
+    assert gh._desktop_pass_problem({"desktop_pass": rec, **extra}, NOW) is None, "nothing to judge before T0"
+
+
+# --- T0 plan B39: the small and the big pass have a red limit each, and no daily source may starve (C4, C7, D1, D3, D5) ---
+def _good(h, **kw):
+    return {"day": "2027-01-19", "last_ok_ended": _ago(h), "end": "done", "why": "it went through its list", **kw}
+
+
+OLD = {"since": "2026-12-28", "daily": ["ecb", "eia"], "days": {}}
+
+
+@pytest.mark.parametrize("name, rec, units, word", [
+    ("small", _good(29.9), OLD, None),
+    ("small", _good(30.1), OLD, "the last good small pass ended 30 h ago (allowed: 30 h)"),
+    ("big", _good(53.9), OLD, None),
+    ("big", _good(54.1), OLD, "the last good big pass ended 54 h ago (allowed: 54 h)"),
+    ("small", None, OLD, "no good small pass"),
+    ("small", None, {"daily": [], "days": {}}, "no good small pass"),
+    ("small", None, {"since": "2027-01-20", "daily": [], "days": {}}, None),        # the first day after T0
+    ("big", {"unreadable": "x"}, OLD, "cannot be read"),
+    ("small", _good(31, day="2027-01-20", end="failed", why="WHY"), OLD, "failed, WHY"),
+])
+def test_each_pass_has_its_own_limit(monkeypatch, name, rec, units, word):
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+    records = {"small": _good(1), "second": None, "big": _good(1), name: rec}
+    out = gh._desktop_verdicts(records, NOW, units={**units, "daily": []})
+    got = out[f"desktop_pass_{name}_problem"]
+    assert (got is None) if word is None else (got and word in got), got
+    other = "big" if name == "small" else "small"
+    assert out[f"desktop_pass_{other}_problem"] is None, "the other pass keeps its own count"
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: False)
+    assert not any(gh._desktop_verdicts(records, NOW, units=units).values())
+
+
+def test_a_starved_daily_source_makes_the_beat_red_by_name(monkeypatch):
+    """C4: starve one. eia is due on both days and never opened, ecb is opened and killed on both (D5), bcrp is fine."""
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+    day = {"small": {"due": ["bcrp", "ecb", "eia"], "attempted": ["bcrp", "ecb"], "ended": ["bcrp"], "finished": ["bcrp"]}}
+    units = {"since": "2027-01-10", "daily": ["bcrp", "ecb", "eia"], "days": {"2027-01-18": day, "2027-01-19": day}}
+    records = {"small": _good(1), "second": None, "big": _good(1)}
+    out = gh._desktop_verdicts(records, NOW, units=units)
+    assert out["desktop_pass_starved_problem"] == ("2 daily source(s) without a finished run on 2 days in a row: "
+                                                   "ecb (no finished run), eia (not tried)")
+    assert "eia (not tried)" in gh._desktop_pass_problem({"desktop_pass": _rec(), **out}, NOW)
+    units["days"]["2027-01-19"] = {**day, "second": {"attempted": ["ecb", "eia"], "ended": ["ecb", "eia"]}}
+    assert gh._desktop_verdicts(records, NOW, units=units)["desktop_pass_starved_problem"] is None, "turn 2 took them"
+    out = gh._desktop_verdicts(records, NOW, units={"daily": [], "days": {}, "damaged": True})
+    assert "cannot be read" in out["desktop_pass_starved_problem"]
+
+
+def test_the_desktop_pass_record_is_read_from_the_pass_s_own_files(monkeypatch, tmp_path):
+    from updater import writer_lock
+    files = {k: str(tmp_path / k) for k in ("lock", "step")}
+    monkeypatch.setattr(gh, "DESKTOP_PASS_FILES", files)
+
+    def put(k, text):
+        (tmp_path / k).write_bytes(text.encode("ascii"))
+    assert gh._desktop_pass_beat(NOW) == {"running": False, "lock_utc": None, "step_utc": None}
+    start = 1_800_000_000.0
+    ticks = str(int((start + 62_135_596_800) * 10_000_000))
+    put("lock", f"77,{ticks}\r\n")
+    put("step", f"77,{ticks},2027-01-20T11:30:00.0000000Z\r\n")
+    monkeypatch.setattr(writer_lock, "_start_time", lambda pid: start)
+    got = gh._desktop_pass_beat(NOW)
+    assert got["running"] is True and got["step_utc"].startswith("2027-01-20T11:30") and got["lock_utc"]
+    put("step", "77,1,2027-01-20T11:30:00.0000000Z\r\n")
+    assert gh._desktop_pass_beat(NOW)["step_utc"] is None, "another pass's step"
+    monkeypatch.setattr(writer_lock, "_start_time", lambda pid: start + 60)
+    assert gh._desktop_pass_beat(NOW)["running"] is False, "a pid used again"
+    monkeypatch.setattr(writer_lock, "_start_time", lambda pid: None)
+    assert gh._desktop_pass_beat(NOW)["running"] is False
+
+    def denied(pid):
+        raise PermissionError(pid)
+    monkeypatch.setattr(writer_lock, "_start_time", denied)
+    assert gh._desktop_pass_beat(NOW)["running"] is None
+    os.mkdir(tmp_path / "d")
+    monkeypatch.setattr(gh, "DESKTOP_PASS_FILES", {**files, "lock": str(tmp_path / "d")})
+    assert "unreadable" in gh._desktop_pass_beat(NOW)
+
+
+def test_the_beat_and_the_off_machine_reader_carry_the_desktop_pass(t0, monkeypatch, capsys):
+    import urllib.request
+    monkeypatch.setattr(gh, "DESKTOP_PASS_FILES", {k: str(t0 / k) for k in ("lock", "step")})
+    monkeypatch.setattr(gh, "DESKTOP_PASS_RECORDS", {k: str(t0 / f"{k}.json") for k in ("small", "second", "big")})
+    monkeypatch.setattr(gh, "DESKTOP_PASS_UNITS", str(t0 / "units.json"))
+    (t0 / "big.json").write_text('{"day": "2020-01-01", "last_ok_ended": "2020-01-01T10:00:00Z"}', encoding="ascii")
+    (t0 / "second.json").write_text("{", encoding="ascii")
+    assert gh.publish() == 0
+    body = json.loads(blob.SelfhostBlob().get(gh.KEY))
+    assert "no good small pass" in body["desktop_pass_small_problem"] and "last good big pass" in body["desktop_pass_big_problem"]
+    assert "no good small pass" in body["desktop_pass_problem"] and "last good big pass" in body["desktop_pass_problem"]
+    assert body["desktop_passes"]["small"] is None and body["desktop_passes"]["big"]["day"] == "2020-01-01"
+    assert "unreadable" in body["desktop_passes"]["second"] and body["desktop_pass_big_refused"] == []
+    fresh = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    def answer(**extra):
+        b = {"utc": fresh, "table_ok": True, "jobs_alive": 1, "jobs_tracked": 1, "sec_edgar_local_ok": True,
+             "statcan_lane_ok": True, **extra}
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=60: io.BytesIO(json.dumps(b).encode()))
+    url = "https://e.example/v1/guard-heartbeat"
+    answer(desktop_pass_ok=False)
+    assert gh.check_url(url, 45) == 1 and "DESKTOP PASS NOT HEALTHY" in capsys.readouterr().out
+    answer(desktop_pass_ok=True)
+    assert gh.check_url(url, 45, require_desktop_pass=True) == 0
+    answer()
+    assert gh.check_url(url, 45) == 0 and "UNMONITORED" in capsys.readouterr().out
+    assert gh.check_url(url, 45, require_desktop_pass=True) == 1, "t0_ready: red"

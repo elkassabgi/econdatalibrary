@@ -62,5 +62,7 @@ export async function handleGuardHeartbeat(env: Env): Promise<Response> {
     // the same shape for the statcan lane (T0 item B3): true = the post-T0 lane is healthy (or it is before T0),
     // false = it is not, null = the publisher is older than B3 (tools/guard_heartbeat.py statcan_lane_problem)
     statcan_lane_ok: "statcan_lane_problem" in beat ? beat.statcan_lane_problem === null : null,
+    // the same shape for the workstation's updater pass (T0 item B36, tools/guard_heartbeat.py desktop_pass_problem)
+    desktop_pass_ok: "desktop_pass_problem" in beat ? beat.desktop_pass_problem === null : null,
   }, 200, noStore);
 }

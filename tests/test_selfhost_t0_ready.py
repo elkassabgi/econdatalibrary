@@ -158,7 +158,7 @@ def test_the_real_launcher_is_self_hosted_once_the_flag_is_set():
 def test_the_real_launcher_fails_when_one_switch_is_broken(tmp_path, old, new):
     src = open(T.LAUNCHER, encoding="utf-8-sig").read().replace("\r\n", "\n")
     assert src.count(old) == 1, "precondition: the line this test breaks is there, once"
-    for inc in ("cadence_decision.ps1", "pass_priority.ps1"):
+    for inc in ("cadence_decision.ps1", "pass_priority.ps1", "desktop_pass_plan.ps1"):
         shutil.copy(os.path.join(os.path.dirname(T.LAUNCHER), inc), tmp_path / inc)
     p = tmp_path / "run_local_heavy.ps1"
     p.write_text(src, encoding="utf-8-sig")
@@ -227,7 +227,7 @@ BROKEN = {
 
 
 def _real(tmp_path):
-    for inc in ("cadence_decision.ps1", "pass_priority.ps1"):
+    for inc in ("cadence_decision.ps1", "pass_priority.ps1", "desktop_pass_plan.ps1"):
         shutil.copy(os.path.join(os.path.dirname(T.LAUNCHER), inc), tmp_path / inc)
     return open(T.LAUNCHER, encoding="utf-8-sig").read().replace("\r\n", "\n")
 
@@ -831,3 +831,102 @@ def test_the_withheld_list_must_be_in_the_served_store_and_match_r2():
     ok, detail = T.served_withheld(S(good), S(good))
     assert ok and "1 ids" in detail
     assert ("served-withheld", T.served_withheld) in T.CHECKS
+
+
+_GATE_GUARD = """
+$jobs = @(@{ n = 'lane'; args = @('-u', 'jobs/lane_b.py') })
+$gate = 'tools/selfhost/run_daily_gate.ps1'
+Start-Process 'powershell.exe' -ArgumentList @('-File',$gate,'-IfDue')
+"""
+
+
+def _schedule_tree(tmp_path, guard=_GATE_GUARD, runner=True):
+    (tmp_path / "tools" / "selfhost").mkdir(parents=True, exist_ok=True)
+    r = tmp_path / "tools" / "selfhost" / "run_daily_gate.ps1"
+    if runner:
+        r.write_text("exit 0", encoding="ascii")
+    elif r.exists():
+        r.unlink()
+    g = tmp_path / "guard.ps1"
+    g.write_text(guard, encoding="utf-8")
+    return {"root": str(tmp_path), "guard_copy": str(g)}
+
+
+def test_every_source_needs_one_scheduler_after_t0(tmp_path, monkeypatch):
+    """T0 item B39 (review round 4, N1): T0 disables the cloud jobs, so a live source that no pass, lane or written
+    exception covers would stop without a word - and so would the daily mail and the health gate."""
+    reg = [{"source_id": "a", "live": True}, {"source_id": "b", "live": True, "served_by": "lane",
+                                              "lane_post_t0": "jobs/lane_b.py"},
+           {"source_id": "c", "live": True, "desktop_lane": "last"}, {"source_id": "d"}, {"source_id": "h"},
+           {"source_id": "l", "live": False, "run_location": "local"}]
+    kw = _schedule_tree(tmp_path)
+
+    def verdict(passes, heavy=("h",), sources=reg, **over):
+        return T.post_t0_schedule(sources, passes=passes, heavy=list(heavy), **{**kw, **over})
+    ok, why = verdict([["a", "h", "l"], ["c"]])
+    assert ok, why
+    ok, why = verdict([["a", "h", "l", "b"], ["c"]])                 # the pass leaves a lane source to its lane
+    assert ok, why
+    # l: not live, and this computer updates it today (CI of a8f3cf01f: the check did not see such a source)
+    for passes, name in (([["a", "h", "l"]], "c"), ([["a", "l"], ["c"]], "h"), ([["c", "h", "l"]], "a"), ([["a", "h"], ["c"]], "l")):
+        ok, why = verdict(passes)
+        assert not ok and f"have no scheduler after T0: {name}" in why, why
+    ok, why = verdict([["a", "h", "l", "c"], ["c"]])
+    assert not ok and "more than one scheduler after T0: c" in why, why
+    skip = [{**e, "desktop_lane": "skip"} if e["source_id"] == "c" else e for e in reg]
+    ok, why = verdict([["a", "h", "l", "c"]], sources=skip)     # a scheduled pass prints GIANT SKIP for it
+    assert not ok and "no scheduler after T0: c" in why, why
+    monkeypatch.setattr(T, "POST_T0_NO_SCHEDULE", {"c": "a frozen release (owner, 2026-12-24)"})
+    ok, why = verdict([["a", "h", "l", "c"]], sources=skip)
+    assert ok, why
+    for false in ({"c": " "}, {"a": "it has one", "c": "x"}, {"nowhere": "x", "c": "x"}):
+        monkeypatch.setattr(T, "POST_T0_NO_SCHEDULE", false)
+        ok, why = verdict([["a", "h", "l", "c"]], sources=skip)
+        assert not ok and "exceptions that are not true" in why, why
+
+
+def test_the_daily_mail_and_gate_need_a_scheduler_too(tmp_path):
+    reg = [{"source_id": "a", "live": True}]
+    gone = _GATE_GUARD.replace("$gate =", "# $gate =")
+    for kw in (_schedule_tree(tmp_path / "x", runner=False), _schedule_tree(tmp_path / "y", guard=gone),
+               _schedule_tree(tmp_path / "z", guard=_GATE_GUARD.replace(",'-IfDue'", ""))):
+        ok, why = T.post_t0_schedule(reg, passes=[["a"]], heavy=[], **kw)
+        assert not ok and "run_daily_gate.ps1" in why, why
+    ok, why = T.post_t0_schedule(reg, passes=[["a"]], heavy=[], **_schedule_tree(tmp_path / "ok"))
+    assert ok, why
+
+
+def test_the_schedule_check_asks_what_the_launcher_asks():
+    """Its list is the launcher's own lister, called the same way; a lister that fails is never an empty list."""
+    src = open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig").read()
+    assert "$lister = Join-Path $repo 'tools\\_list_local_sources.py'" in src
+    assert "(& $pythonExe $lister --pass $passName 2>&1 | Out-String)" in src
+    assert T.LAUNCHER_LISTS == (("--pass", "small"), ("--pass", "big"))
+    small, big = T._launcher_sources(ROOT)
+    assert "eia" in small and "ecb" in small and "oecd" in big and not set(small) & set(big)
+    with pytest.raises(RuntimeError, match="exited 1"):
+        T._launcher_sources(ROOT, run=lambda *a, **k: types.SimpleNamespace(returncode=1, stdout="", stderr="boom"))
+    assert "unctad_ictgoods" in T._heavy_matrix(ROOT)
+
+
+def test_on_the_real_registry_every_source_has_one_pass_a_lane_or_a_written_exception(tmp_path):
+    """B39: 245 small, 18 big, the lane, and the 4 exceptions of configs/desktop_passes.json. The control takes one away."""
+    kw = _schedule_tree(tmp_path)
+    kw["guard_copy"] = str(tmp_path / "with_lane.ps1")
+    real = open(os.path.join(ROOT, "tools", "machine", "RELAUNCH_GUARD.ps1.post-t0-copy"), encoding="utf-8-sig").read()
+    (tmp_path / "with_lane.ps1").write_text(real + "\n" + _GATE_GUARD, encoding="utf-8")
+    passes = T._launcher_sources(ROOT)
+    assert [len(p) for p in passes] == [245, 18]
+    ok, why = T.post_t0_schedule(passes=passes, heavy=T._heavy_matrix(ROOT), **kw)
+    assert ok, why
+    ok, why = T.post_t0_schedule(passes=[passes[0], passes[1][1:]], heavy=T._heavy_matrix(ROOT), **kw)
+    assert not ok and f"no scheduler after T0: {passes[1][0]}" in why, why
+    names = [n for n, _ in T.CHECKS]
+    assert "post-t0-schedule" in names and "post-t0-keys" in names
+
+
+def test_the_key_check_names_what_is_missing_and_never_a_value():
+    ok, why = T.post_t0_keys(get=lambda n: "s3cret")
+    assert ok and "s3cret" not in why
+    ok, why = T.post_t0_keys(get=lambda n: None if n in ("FRED_API_KEY", "DIGEST_TO") else "s3cret")
+    assert not ok and "FRED_API_KEY, DIGEST_TO -" in why and "s3cret" not in why
