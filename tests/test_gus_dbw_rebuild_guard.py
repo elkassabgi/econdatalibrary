@@ -177,6 +177,19 @@ def test_tail_loss_just_above_the_floor_is_refused_and_at_the_floor_passes(env, 
     assert len(_owed_lines(env)) == 1
 
 
+def test_a_series_never_gets_a_second_kind_of_date(tmp_path):
+    """Years only stays years only, months only stays months only. The guard compares with the old file: what was so before is no reason."""
+    y, m = lambda k, n: (k, dt.date(n, 12, 31), 1.0), lambda k, n: (k, dt.date(2025, n, 1), 1.0)
+    old = _write(str(tmp_path / "o.parquet"), [y("year", 2024), y("year", 2025), m("month", 1), y("both", 2024), m("both", 2)])
+    def guard(more):
+        return R.row_loss_guard(old, _write(str(tmp_path / "n.parquet"), pq.read_table(old).to_pandas().values.tolist() + more), TAIL)
+    ok = guard([y("year", 2026), m("month", 3), m("both", 3), y("new", 2025)])
+    assert ok["ok"] and ok["newly_mixed"] == 0
+    for more, n in (([m("year", 3)], 1), ([y("month", 2025)], 1), ([m("year", 3), y("month", 2025), y("new", 2025), m("new", 2)], 3)):
+        g = guard(more)
+        assert not g["ok"] and g["newly_mixed"] == n and "would hold both" in g["reasons"][-1]
+
+
 def test_the_floor_is_a_fraction_with_no_absolute_term(tmp_path):
     """R1937: the old max(100, 1%) floor was 100 on 165 of 194 areas. 1% of 300 is 3; of 40 it is 0."""
     a = _write(str(tmp_path / "a.parquet"), HISTORY + OLD_TAIL)

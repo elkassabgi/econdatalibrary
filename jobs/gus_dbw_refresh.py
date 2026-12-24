@@ -33,10 +33,14 @@ import datetime as dt
 import json
 import os
 import re
+import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from core import crawl_out  # noqa: E402 - the store's local folder, or the waiting folder
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "data", "clean_full", "gus_dbw")
@@ -127,12 +131,42 @@ def area_due(area_id, state: dict, now: dt.datetime | None = None,
     return ((now or dt.datetime.now()) - last).days >= days
 
 
+# ----------------------------------------------------------------- which file is the area's file now
+def in_waiting_folder(out_dir: str) -> bool:
+    return os.path.normcase(os.path.abspath(out_dir)) == os.path.normcase(os.path.abspath(crawl_out.waiting_dir("gus_dbw")))
+
+
+def is_held(out_dir: str, area_id) -> bool:
+    """Is there a file of this area, waiting or in the store?"""
+    name = f"area_{area_id}.parquet"
+    return bool(crawl_out.held_files("gus_dbw", name)) if in_waiting_folder(out_dir) else os.path.exists(os.path.join(out_dir, name))
+
+
+def held(out_dir: str, area_id) -> str:
+    """The file that a rebuild begins from. It is read only: the rebuilt file goes into `out_dir`. While the crawler writes into
+    the waiting folder that is the waiting file, else the store's. crawl_out.StoreIsNewer when a person must look."""
+    name = f"area_{area_id}.parquet"
+    return (crawl_out.held_file("gus_dbw", name) if in_waiting_folder(out_dir) else None) or os.path.join(out_dir, name)
+
+
+def marks_of_another_file(out_dir: str) -> set:
+    """Areas that are marked as refreshed while the store holds another file than the one of the mark, and none waits. They
+    are due, whatever the mark says: else the older rows would stay until the next cadence."""
+    if not in_waiting_folder(out_dir):
+        return set()
+    from tools import crawl_waiting
+    return set(crawl_waiting.wrong_base("gus_dbw"))
+
+
 # ----------------------------------------------------------------- the upsert
 def rebuild_with_tail(final_path: str, tail_parts: list[str], tail_start: int,
-                      out_path: str | None = None, starts: dict | None = None, ends: dict | None = None) -> dict:
+                      out_path: str | None = None, starts: dict | None = None, ends: dict | None = None,
+                      silent: set | None = None, only: set | None = None) -> dict:
     """Replace every row from `tail_start` onward with freshly fetched tail rows; for a section named in `starts`
     ({(var, section): year}), every row from that earlier year onward; for one in `ends` ({(var, section): year}), only
     the rows up to the end of that year, because its later years (projections) were not read again.
+    `silent`: {(var, section, year)} that the publisher did not give: their old rows stay. `only`: nothing else than the
+    rows of these section-years is replaced.
 
     Streams: peak memory is one batch, not one area. Writes to a temp file and renames, so a
     crash can never leave a truncated final in place of a good one.
@@ -149,7 +183,18 @@ def rebuild_with_tail(final_path: str, tail_parts: list[str], tail_start: int,
     for (v, s), y in (ends or {}).items():
         late.setdefault(y, []).append(f"{v}:{s}")
 
+    def of_cells(tbl, cells):
+        years = pc.year(tbl.column("obs_date"))
+        near = pc.fill_null(pc.is_in(years, pa.array(sorted({y for _v, _s, y in cells}), pa.int64())), False)
+        if not pc.any(near).as_py():
+            return near
+        sect = pc.replace_substring_regex(tbl.column("series_key"), r"^[^:]*:([^:]*:[^:]*).*$", r"\1")
+        name = pc.binary_join_element_wise(sect, pc.cast(years, sect.type), ":")
+        return pc.and_(near, pc.fill_null(pc.is_in(name, pa.array([f"{v}:{s}:{y}" for v, s, y in cells], sect.type)), False))
+
     def keep(tbl):
+        if only:
+            return pc.invert(of_cells(tbl, only))
         mask = pc.less(tbl.column("obs_date"), pa.scalar(cutoff, pa.date32()))
         for y, keys in late.items():
             after = pc.greater_equal(tbl.column("obs_date"), pa.scalar(dt.date(y + 1, 1, 1), pa.date32()))
@@ -162,6 +207,8 @@ def rebuild_with_tail(final_path: str, tail_parts: list[str], tail_start: int,
                 sect = pc.replace_substring_regex(tbl.column("series_key"), r"^[^:]*:([^:]*:[^:]*).*$", r"\1")
                 go = pc.fill_null(pc.and_(in_years, pc.is_in(sect, pa.array(keys, sect.type))), False)
                 mask = pc.and_(mask, pc.invert(go))
+        if silent:
+            mask = pc.or_(pc.fill_null(mask, False), of_cells(tbl, silent))
         return mask
 
     kept = dropped = added = 0
@@ -219,9 +266,9 @@ def clear_tail_parts(area_id, parts_root: str) -> int:
 # ----------------------------------------------------------------- the sweep identity
 # WHY (ledger R1554 class: a cache completed later holds two vintages). parts/_refresh/area_<id>/
 # outlives the sweep that wrote it. A sweep that ends INCOMPLETE leaves its year parts there and the
-# area is not rebuilt; the next sweep re-fetches every (var, section, year) - refresh_pass starts each
-# area with an empty `ryears`, so refresh sweeps do NOT resume across passes - and overwrites the
-# same-named parts, but only for the keys that still return rows. A year that now returns 0 rows
+# area is not rebuilt; a NEW sweep re-fetches every (var, section, year) and overwrites the
+# same-named parts, but only for the keys that still return rows. (A sweep that did not end goes on under its own
+# id: open_sweep.) A year that now returns 0 rows
 # writes no part (fetch_section: `if rows:`), a section dropped from the metadata or a year that left
 # the window is not fetched at all, and so their OLD parts survived and were merged by every later
 # rebuild: withdrawn data resurrected, and after a year boundary a y<tail_start part duplicated rows
@@ -287,6 +334,157 @@ def replace_retrying(src: str, dst: str) -> None:
             if attempt == SAVE_STATE_TRIES - 1:
                 raise
             time.sleep(SAVE_STATE_WAIT_S)
+
+
+# ----------------------------------------------------------------- a sweep goes on after a run that ended
+# The years that a sweep recorded are used again by the next run, under the same sweep id, when: the sweep is not older than
+# SWEEP_DAYS, the window begins in the same year, its manifest is whole, and Statistics Poland's list of each section is still the one that the sweep
+# began with. RESUME_FILE is written when a sweep begins and removed before its rebuild, so a rebuild never uses a sweep twice.
+RESUME_FILE = "_resume.json"
+SWEEP_DAYS = 14
+OPEN_PREFIX = "_open_"                    # the pages of a year that is not complete (ingest_gus_dbw.OpenYear)
+
+
+def save_plans(area_dir: str, sweep_id: str, tail_start: int, plans: dict) -> None:
+    path = os.path.join(area_dir, RESUME_FILE)
+    with open(path + ".new", "w", encoding="utf-8") as f:
+        json.dump({"sweep": sweep_id, "tail_start": tail_start, "plans": plans}, f)
+    replace_retrying(path + ".new", path)
+
+
+def sweep_is_open(area_dir: str) -> bool:
+    return os.path.exists(os.path.join(area_dir, RESUME_FILE))
+
+
+def close_sweep(area_dir: str) -> None:
+    try:
+        os.remove(os.path.join(area_dir, RESUME_FILE))
+    except FileNotFoundError:
+        pass
+
+
+def open_sweep(area_dir: str, area_id, tail_start: int, now: dt.datetime | None = None) -> tuple:
+    """(sweep id, the year keys that it has recorded, {section: what was planned}): the open sweep, or a new one."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    try:
+        with open(os.path.join(area_dir, RESUME_FILE), encoding="utf-8") as f:
+            was = json.load(f)
+        man = read_sweep_manifest(area_dir)
+        age = now - dt.datetime.fromisoformat(man["started_utc"])
+        if (was["sweep"] == man["sweep"] and was["tail_start"] == tail_start and not man["problems"]
+                and dt.timedelta(0) <= age <= dt.timedelta(days=SWEEP_DAYS)):
+            return man["sweep"], set(man["years"]), dict(was["plans"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    close_sweep(area_dir)
+    sid = begin_sweep(area_dir, area_id, now)
+    for name in os.listdir(area_dir):     # pages of a sweep that nobody goes on with
+        if name.startswith(OPEN_PREFIX):
+            os.remove(os.path.join(area_dir, name))
+    save_plans(area_dir, sid, tail_start, {})
+    return sid, set(), {}
+
+
+# ----------------------------------------------------------------- pages that the publisher did not give
+# A page that did not come is OWED: named here with its first missing row, and its year is recorded nowhere, so no rebuild can take
+# the hole for "no data". It is asked again after OWED_WAIT_H hours (the last number for each later try), without an end. The
+# entry goes when its year is stored, or when its area is rebuilt without it (Statistics Poland no longer lists it).
+# A year with a page that did not come on NO_ANSWER_DAYS different days (UTC) no longer holds its area: the area is rebuilt with
+# the old rows of that year, the year stays named here, and it is asked again alone (ingest_gus_dbw.ask_alone).
+PAGES_OWED_FILE = "_pages_owed.json"
+OWED_WAIT_H = (1, 6, 24)
+NO_ANSWER_DAYS = 3
+STOPPED_FILE = "_stopped.json"
+
+
+def page_name(var, sec, year, period) -> str:
+    return f"{var}:{sec}:{year}:{period}"
+
+
+def pages_owed(out_dir: str) -> dict:
+    """{page: record}. An unreadable file raises: it is the only list of what is missing."""
+    try:
+        with open(os.path.join(out_dir, PAGES_OWED_FILE), encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def _write_owed(out_dir: str, pages: dict) -> None:
+    path = os.path.join(out_dir, PAGES_OWED_FILE)
+    with open(path + ".new", "w", encoding="utf-8") as f:
+        json.dump(pages, f, indent=1, sort_keys=True)
+    replace_retrying(path + ".new", path)
+
+
+def note_page_owed(out_dir: str, name: str, *, area, first_row: int, asked: list, why: str, now: dt.datetime | None = None) -> None:
+    now = now or dt.datetime.now(dt.timezone.utc)
+    pages = pages_owed(out_dir)
+    was = pages.get(name) or {}
+    runs = int(was.get("runs") or 0) + 1
+    pages[name] = {"area": str(area), "first_row": first_row, "asked": asked, "why": why[:200], "runs": runs,
+                   "days": sorted({*(was.get("days") or []), now.astimezone(dt.timezone.utc).date().isoformat()})[-NO_ANSWER_DAYS:],
+                   "first_utc": was.get("first_utc") or now.isoformat(timespec="seconds"), "last_utc": now.isoformat(timespec="seconds"),
+                   "next_utc": (now + dt.timedelta(hours=OWED_WAIT_H[min(runs, len(OWED_WAIT_H)) - 1])).isoformat(timespec="seconds")}
+    _write_owed(out_dir, pages)
+
+
+def page_waits(out_dir: str, name: str, now: dt.datetime | None = None) -> str | None:
+    """The time before which the page is not asked again, or None = ask it now."""
+    until = (pages_owed(out_dir).get(name) or {}).get("next_utc")
+    return until if until and dt.datetime.fromisoformat(until) > (now or dt.datetime.now(dt.timezone.utc)) else None
+
+
+def no_answer_years(out_dir: str) -> dict:
+    """{(var, section, year): [its owed pages]} for the years that the publisher did not give on NO_ANSWER_DAYS different days."""
+    out: dict = {}
+    for name, r in pages_owed(out_dir).items():
+        if len(r.get("days") or []) >= NO_ANSWER_DAYS:
+            out.setdefault(tuple(int(x) for x in name.split(":")[:3]), []).append(name)
+    return out
+
+
+def owe_again(out_dir: str, records: dict) -> None:
+    """The year came and could not be put into the file: it is still owed."""
+    _write_owed(out_dir, {**pages_owed(out_dir), **records})
+
+
+def settle_pages(out_dir: str, prefix: str | None = None, area=None, but=()) -> None:
+    """`but`: the (var, section, year) of the area that stay owed."""
+    pages = pages_owed(out_dir)
+    stay = {f"{v}:{s}:{y}" for v, s, y in but}
+    left = {k: r for k, r in pages.items()
+            if k.rsplit(":", 1)[0] in stay or not (k.startswith(prefix) if prefix else r["area"] == str(area))}
+    if left != pages:
+        _write_owed(out_dir, left)
+
+
+def note_stopped(out_dir: str, state: str, why: str, now: dt.datetime | None = None) -> None:
+    path = os.path.join(out_dir, STOPPED_FILE)
+    with open(path + ".new", "w", encoding="utf-8") as f:
+        json.dump({"state": state, "why": why, "utc": (now or dt.datetime.now(dt.timezone.utc)).isoformat(timespec="seconds")}, f)
+    replace_retrying(path + ".new", path)
+
+
+def stopped(out_dir: str) -> dict | None:
+    """The stop that a person has to take away, or None. A file that cannot be read is a stop too."""
+    path = os.path.join(out_dir, STOPPED_FILE)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            return dict(json.load(f))
+    except (OSError, ValueError, TypeError) as e:
+        return {"state": "a stop that cannot be read", "why": type(e).__name__, "utc": None}
+
+
+def go_on(out_dir: str, why: str) -> str:
+    was = stopped(out_dir)
+    if was is None:
+        return "there was none"
+    _append_line(os.path.join(out_dir, "_stopped_before.jsonl"), {**was, "go_on": why, "go_on_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")})
+    os.remove(os.path.join(out_dir, STOPPED_FILE))
+    return f"{was.get('state')} of {was.get('utc')}"
 
 
 def record_sweep_year(area_dir: str, sweep_id: str, var, sec, year, rows: int,
@@ -566,8 +764,19 @@ def _early_groups(starts: dict | None, tail_start: int) -> dict:
     return out
 
 
-def _tail_sql(tail_start: int, starts: dict | None) -> tuple[str, str]:
+def _cells_sql(cells) -> str:
+    return (f"coalesce(year(obs_date) IN ({', '.join(str(y) for y in sorted({int(c[2]) for c in cells}))}) AND split_part(series_key, ':', 2) || ':' || "
+            f"split_part(series_key, ':', 3) || ':' || year(obs_date) IN ({', '.join(repr(f'{int(v)}:{int(s)}:{int(y)}') for v, s, y in sorted(cells))}), false)")
+
+
+def _tail_sql(tail_start: int, starts: dict | None, silent: set | None = None, only: set | None = None) -> tuple[str, str]:
     """(rows that the sweep replaces, rows that must stay as they are), as SQL conditions on one area file."""
+    if only:
+        return _cells_sql(only), f"NOT {_cells_sql(only)}"
+    if silent:
+        tail, _ = _tail_sql(tail_start, starts)
+        tail = f"(coalesce({tail}, false) AND NOT {_cells_sql(silent)})"
+        return tail, f"NOT {tail}"
     cut = f"DATE '{dt.date(int(tail_start), 1, 1).isoformat()}'"
     early = _early_groups(starts, tail_start)
     if not early:
@@ -587,13 +796,14 @@ def new_areas(var_areas: list, done_areas, out_dir: str = OUT) -> list:
     """Areas that Statistics Poland lists with variables and that have no file here and were never finished."""
     done = {str(a) for a in done_areas}
     return [a["id"] for a in var_areas if str(a.get("id")) not in done
-            and not os.path.exists(os.path.join(out_dir, f"area_{a.get('id')}.parquet"))]
+            and not is_held(out_dir, a.get("id"))]
 
 
 def gone_areas(var_areas: list, out_dir: str = OUT) -> list:
     """Areas with a file here that Statistics Poland no longer lists with variables. The files stay."""
     listed = {f"area_{a.get('id')}.parquet" for a in var_areas}
-    return sorted(int(f[5:-8]) for f in os.listdir(out_dir)
+    folders = {out_dir, crawl_out.store_dir("gus_dbw")} if in_waiting_folder(out_dir) else {out_dir}
+    return sorted(int(f[5:-8]) for f in {f for d in folders if os.path.isdir(d) for f in os.listdir(d)}
                   if f.startswith("area_") and f.endswith(".parquet") and f[5:-8].isdigit() and f not in listed)
 
 
@@ -654,16 +864,18 @@ def sweep_years_with_rows(area_dir: str) -> dict:
 
 
 def row_loss_guard(old_path: str, new_path: str, tail_start: int, spill_dir: str | None = None,
-                   clearance: dict | None = None, starts: dict | None = None) -> dict:
+                   clearance: dict | None = None, starts: dict | None = None,
+                   silent: set | None = None, only: set | None = None) -> dict:
     """Compare a rebuilt candidate (new_path) with the final it would replace (old_path).
 
     Returns a dict with ok (bool), reasons (list of str) and the counts. Never raises for a
     verdict; an error while measuring propagates, and the caller treats that as a refusal.
     `clearance` is a reviewed one-shot clearance (guard_clearance()): it raises the series-drop and
     tail-loss limits for this one rebuild, never the empty-sweep or below-window rules.
-    `starts`: the sections replaced from an earlier year on; for them the tail begins at that year."""
+    `starts`: the sections replaced from an earlier year on; for them the tail begins at that year.
+    `silent`, `only`: as in rebuild_with_tail(); the rows that it keeps must be the same as before."""
     import duckdb                       # lazy: the guard relaunches this script (R664 rule 2)
-    tail_rows, kept_rows = _tail_sql(tail_start, starts)
+    tail_rows, kept_rows = _tail_sql(tail_start, starts, silent, only)
 
     cut = dt.date(tail_start, 1, 1).isoformat()
     o, n = _sql_path(old_path), _sql_path(new_path)
@@ -722,6 +934,15 @@ def row_loss_guard(old_path: str, new_path: str, tail_start: int, spill_dir: str
                          LIMIT {int(GUARD_DROPPED_EXAMPLES)}))""",
             [sorted(GUARD_SERIES_DROP_ALLOW)]).fetchone()
         dropped_n, dropped_eg = int(dropped_n), list(dropped_eg or [])
+        # A row of a year has the date 31 December, a row of a month or quarter the first day of a month (one section uses its last
+        # month). A rebuild must not bring a second kind into a series.
+        both = ("SELECT series_key FROM read_parquet('{}') GROUP BY series_key "
+                "HAVING bool_or(cast(obs_date AS VARCHAR) LIKE '%-12-31') AND bool_or(cast(obs_date AS VARCHAR) LIKE '%-01')")
+        mixed_n, mixed_eg = con.execute(f"""
+            WITH m AS ({both.format(n)}), w AS ({both.format(o)}),
+                 d AS (SELECT m.series_key FROM m ANTI JOIN w ON m.series_key IS NOT DISTINCT FROM w.series_key)
+            SELECT (SELECT count(*) FROM d), (SELECT list(coalesce(series_key, '<NULL series_key>')) FROM
+                        (SELECT series_key FROM d ORDER BY 1 NULLS FIRST LIMIT {int(GUARD_DROPPED_EXAMPLES)}))""").fetchone()
     finally:
         con.close()             # a paused DuckDB cursor blocks os.replace on Windows (R664)
 
@@ -746,7 +967,9 @@ def row_loss_guard(old_path: str, new_path: str, tail_start: int, spill_dir: str
     if tail_lost > floor:
         reasons.append(f"{tail_lost:,} tail pair(s) from {cut} lost, above the floor of {floor:,} "
                        f"(old tail {tail_old:,} rows)")
-    return {"ok": not reasons, "reasons": reasons, "cutoff": cut,
+    if mixed_n:                                  # no clearance: the crawl must keep the two kinds apart
+        reasons.append(f"{mixed_n:,} series had years only or months only and would hold both, e.g. {', '.join(mixed_eg)}")
+    return {"ok": not reasons, "reasons": reasons, "cutoff": cut, "newly_mixed": int(mixed_n),
             "pre_rows_old": pre_old[0], "pre_rows_new": pre_new[0], "pre_lost": pre_lost,
             "tail_rows_old": tail_old, "tail_rows_new": tail_new,
             "tail_lost": tail_lost, "tail_gained": tail_gained, "tail_loss_floor": floor,
@@ -814,6 +1037,7 @@ def replace_final(candidate: str, final: str) -> None:
     race the way updater/blob.py's writers retry it; the last failure propagates (the caller then keeps
     the final it had)."""
     import time
+    crawl_out.still("gus_dbw")
     for attempt in range(6):
         try:
             os.replace(candidate, final)
@@ -1028,7 +1252,17 @@ def publish_summary(out_dir: str = OUT, now: dt.datetime | None = None) -> dict:
             "bad_lines": bad, "refused": len(refused),
             "refused_areas": sorted(refused, key=lambda x: (len(x), x))[:10],
             "newest_refusal_utc": newest_ref.isoformat() if newest_ref else None,
-            "lists": lists_summary(out_dir)}
+            "lists": lists_summary(out_dir), "pages_owed": owed_pages_summary(out_dir), "stopped": stopped(out_dir)}
+
+
+def owed_pages_summary(out_dir: str) -> dict:
+    pages = pages_owed(out_dir)
+    dead = {n for names in no_answer_years(out_dir).values() for n in names}
+    years = sorted({n.rsplit(":", 1)[0] for n in dead})
+    pages = {k: r for k, r in pages.items() if k not in dead}
+    first = sorted(pages, key=lambda k: pages[k]["first_utc"])
+    return {"no_answer": len(years), "no_answer_eg": years[:5], "pages": len(pages), "areas": sorted({r["area"] for r in pages.values()}, key=lambda x: (len(x), x))[:10],
+            "oldest_utc": pages[first[0]]["first_utc"] if first else None, "eg": first[:5]}
 
 
 def owed_areas(out_dir: str = OUT) -> tuple[dict, int]:

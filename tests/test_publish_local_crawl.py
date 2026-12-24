@@ -580,6 +580,24 @@ def test_gus_dbw_candidates_hold_their_area(w):
     assert list(good) == ["area_16"] and [t for t, _ in held] == ["area_2", "other"]
 
 
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("source, code", [("gus_dbw", 1), ("cbs_nl", 0)])
+def test_no_public_series_of_gus_dbw_can_become_empty_whatever_the_reasons_say(w, tmp_path, source, code, empty):
+    """The rows of one series are gone, or are there without a value. cbs_nl is the control: there a named reason allows it."""
+    w.source, t = source, "area_16"
+    old = [("abcdefghij"[i], D(2020, 12, 31), 1.0) for i in range(10)]
+    w.served(t, old), w.catalogue(t)
+    w.local(t, old[:9] + ([(*old[9][:2], None)] if empty else []))
+    f = tmp_path / "why.json"
+    f.write_text(json.dumps({source: {t: {"allow": {"lost_rows": 5, "more_empty": 5, "changed_values": 5}, "why": "somebody allowed everything"}}}))
+    before = dict(w.store.o)
+    assert w.run("--apply", "--reasons", str(f)) == code
+    if source == "gus_dbw":
+        assert w.last(t)["why"][0].startswith("A PUBLIC SERIES WOULD BE EMPTY: 1 series") and w.store.o == before
+    else:
+        assert w.last(t)["state"] == "PUBLISHED"
+
+
 def test_gus_dbw_publish_clears_the_crawlers_owed_record(w):
     from jobs import gus_dbw_refresh as g
     w.source = "gus_dbw"

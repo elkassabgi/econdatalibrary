@@ -106,7 +106,7 @@ from updater import writer_lock  # noqa: E402
 
 LIVE_DATA = r"E:\research\econfindatalibrary\data\clean_full"
 DEFAULT_WORK = writer_lock.LOCAL_PUBLISH_WORK
-JUDGE = "2026-12-23b"               # change it with judge(), compare() or re_dated(): remembered refusals are then judged again
+JUDGE = "2026-12-24"                # change it with judge(), compare() or re_dated(): remembered refusals are then judged again
 SETTLE_S = 600                      # a file younger than this may still be replaced by the crawler's next step
 SMALL_ROWS = 2_000_000              # up to here the CSV is made in memory, as core.derive_csv makes it
 MAX_OBJECT = 5 * 1024 ** 3          # one conditional PUT
@@ -298,12 +298,13 @@ def compare(con, old: str, new: str, *, old_csv: bool = False, new_csv: bool = F
         "SELECT coalesce(sum(least(y, came_in)), 0) FROM (SELECT "
         f"coalesce(sum(greatest(o-n,0)) FILTER (contains(k, '{YEAR_TO_DATE}')), 0) y, sum(greatest(n-o,0)) came_in FROM pairs "
         f"GROUP BY ltrim(replace(replace(k, ':{YEAR_TO_DATE}', ''), '{YEAR_TO_DATE}', ''), ':'))").fetchone()[0]
-    k = con.execute("SELECT count(*) FILTER (n=0), count(*) FILTER (o=0) FROM "
-                    "(SELECT k, sum(o) o, sum(n) n FROM pairs GROUP BY k)").fetchone()
+    k = con.execute("SELECT count(*) FILTER (n=0), count(*) FILTER (o=0), count(*) FILTER (o>oe AND n=ne) FROM "
+                    "(SELECT k, sum(o) o, sum(n) n, coalesce(sum(oe),0) oe, coalesce(sum(ne),0) ne FROM pairs GROUP BY k)").fetchone()
     con.execute("DROP TABLE pairs")
     old_rows, new_rows, lost, added, gone, came, emptied, y_lost, y_gone = (int(x) for x in r)
     return {"old_rows": old_rows, "new_rows": new_rows, "lost_rows": lost, "new_rows_added": added,
             "changed_values": gone - lost, "became_empty": emptied, "keys_gone": int(k[0]), "keys_new": int(k[1]),
+            "keys_without_a_value": int(k[2]),           # had a value, has none now: the rows are gone or are all empty
             "year_to_date": {"lost_rows": y_lost, "ended": int(ended), "changed_values": y_gone - y_lost},
             "same": gone == 0 and came == 0}
 
@@ -347,6 +348,9 @@ def judge(facts: dict, versus: list, allow: dict) -> list:
         return [f"EMPTY: {facts['rows']:,} rows, {facts['values']:,} values - never published"]
     if facts.get("made_up_dates"):
         return [f"MADE_UP_DATES: {facts['made_up_dates']} - not published until the crawler takes the table again (--repull)"]
+    ended = max([c["keys_without_a_value"] for c in versus], default=0)
+    if ended and facts.get("every_series_stays"):
+        return [f"A PUBLIC SERIES WOULD BE EMPTY: {ended:,} series that users have hold no value in this file - never published"]
     found = {"null_keys_or_dates": facts["null_keys"] + facts["null_dates"],
              "mostly_empty": facts["rows"] - facts["values"] if facts["values"] < MOSTLY_EMPTY * facts["rows"] else 0,
              "impossible_dates": sum(1 for x in (facts["start"], facts["end"])
@@ -552,6 +556,7 @@ class Publisher:
             facts = describe(con, snap)
             facts["made_up_dates"] = made_up_dates(snap, self.source, tid, self.made_up)
             facts["date_rule"] = pq_rule = file_rule(snap)
+            facts["every_series_stays"] = self.source == "gus_dbw"    # one id for each series there; no reason of a person lifts it
             out = {"md5": md5, "bytes": os.path.getsize(snap), "facts": facts, "publisher_stamp": stamp}
             if facts["made_up_dates"]:                                # no permission exists: compare nothing
                 return self.receipt(tid, "REFUSED", why=judge(facts, [], {}), seen=self.fingerprint(tid, md5, served), **out)

@@ -150,6 +150,8 @@ def main() -> int:
               f"needs the #part split convention")
         return 0
 
+    from core import crawl_out
+    crawl_out.refuse_if_closed([sid.split(":", 1)[0]], "tools/derive_one.py")
     from updater import writer_lock
     if sid.split(":", 1)[0] in writer_lock.LOCAL_CRAWLS:       # tools/publish_local_crawl.py replaces these objects
         writer_lock.hold_local_crawl([sid.split(":", 1)[0]], "tools/derive_one.py")

@@ -57,7 +57,6 @@ def rig(tmp_path, monkeypatch):
     ingest._DIMS_CACHE.clear()
     ingest._CL_CACHE.clear()
     ingest._conn_streak = 0
-    ingest._blocks_seen = 0
 
     class _Sock:
         def close(self):

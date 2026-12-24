@@ -9,10 +9,11 @@ site, with the sleep recorded instead of slept:
   ingest_oecd             `float(ra)` with no cap on the non-429 retry: "inf" raised OverflowError
                           from time.sleep, "1000000" slept 11.6 days. Cap now 300 s.
   ingest_defillama        `float(ra) if ra.isdigit()` with no cap. Cap now 300 s.
-  ingest_gus_dbw          its own int()/date parser; the call site's 30 s floor and 900 s cap stay.
+  ingest_gus_dbw          its own int()/date parser. Since 2026-12-24 a 429 ends the run and nothing is waited for: the
+                          header is only named in the reason, so that a person sees it.
   ingest_wikidata         `int(ra) if ra.isdigit()`; the 180 s cap stays.
 
-For every site the rule is the same: an ASCII delta-seconds header keeps the wait it had before
+For every site that waits the rule is the same: an ASCII delta-seconds header keeps the wait it had before
 (the base-vs-head pins), a long or absurd one is capped, and a garbage one falls back to the
 site's own backoff. Nothing in the header can raise.
 """
@@ -21,6 +22,7 @@ from __future__ import annotations
 import datetime as dt
 import email.utils
 import os
+import re
 import sys
 
 import pytest
@@ -218,38 +220,41 @@ def test_defillama_http_date_is_honoured_within_the_cap(slept, monkeypatch):
 
 
 # --------------------------------------------------------------------------------- ingest_gus_dbw
-def _gus_wait(header, slept, monkeypatch):
+def _gus_stop(header, slept, monkeypatch):
+    """One 429 ends the run: no wait, no second request. Returns the seconds that the reason names, or None for "not given"."""
     headers = {} if header is None else {"Retry-After": header}
+    sess = _Sess([_Resp(429, headers), _Resp(200, payload={"ok": 1})])
     monkeypatch.setattr(G, "throttle", lambda: None)
-    monkeypatch.setattr(G, "SESSION", _Sess([_Resp(429, headers), _Resp(200, payload={"ok": 1})]))
-    assert G.api_get("/x") == {"ok": 1}
-    assert len(slept) == 1, slept
-    return slept[0]
+    monkeypatch.setattr(G, "SESSION", sess)
+    with pytest.raises(G.CrawlStopped) as stop:
+        G.api_get("/x")
+    assert slept == [] and len(sess._r) == 1
+    assert stop.value.state == G.RATE_LIMITED and "429" in stop.value.why
+    said = re.search(r"\(Retry-After (not given|\d+)\)", stop.value.why).group(1)
+    return None if said == "not given" else int(said)
 
 
 @pytest.mark.parametrize("header,want", [
-    (None, 30), ("0", 30), ("7", 30), ("30", 30), ("100", 100), ("000100", 100), ("900", 900),
-    ("901", 900), ("86400", 900),
+    (None, None), ("0", None), ("7", 7), ("30", 30), ("100", 100), ("000100", 100), ("900", 900),
+    ("901", 901), ("86400", 86400),
 ])
-def test_gus_valid_headers_keep_the_old_wait(header, want, slept, monkeypatch):
-    assert _gus_wait(header, slept, monkeypatch) == want
+def test_gus_a_429_ends_the_run_and_names_the_header(header, want, slept, monkeypatch):
+    assert _gus_stop(header, slept, monkeypatch) == want
 
 
 @pytest.mark.parametrize("header", LONG)
-def test_gus_long_delays_take_the_cap_not_the_floor(header, slept, monkeypatch):
-    # base read 5,000 digits as 0 (int() raised, the date parse failed) and waited the 30 s floor
-    assert _gus_wait(header, slept, monkeypatch) == 900
+def test_gus_long_delays_are_named_as_long(header, slept, monkeypatch):
+    assert _gus_stop(header, slept, monkeypatch) >= 999_999
 
 
 @pytest.mark.parametrize("header", GARBAGE)
-def test_gus_garbage_waits_the_floor_and_never_raises(header, slept, monkeypatch):
-    assert _gus_wait(header, slept, monkeypatch) == 30
+def test_gus_garbage_ends_the_run_too_and_is_not_named_as_a_wait(header, slept, monkeypatch):
+    assert _gus_stop(header, slept, monkeypatch) is None
 
 
-def test_gus_http_date_is_honoured(slept, monkeypatch):
-    assert 595 <= _gus_wait(_http_date(600), slept, monkeypatch) <= 600
-    slept.clear()
-    assert _gus_wait(_http_date(-3600), slept, monkeypatch) == 30
+def test_gus_http_date_is_named_in_seconds(slept, monkeypatch):
+    assert 595 <= _gus_stop(_http_date(600), slept, monkeypatch) <= 600
+    assert _gus_stop(_http_date(-3600), slept, monkeypatch) is None
 
 
 @pytest.mark.parametrize("val,want", [(None, 0), ("", 0), ("45", 45), ("²", 0), ("-5", 0),
