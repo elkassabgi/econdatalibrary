@@ -413,6 +413,18 @@ function New-PassWatch {
         NextLimit = @{}; LastStepUtc = $NowUtc; Opened = 0; Readable = $true; PeakGb = $null; TreeAt = [DateTime]::MinValue; TreeGb = $null; UnitPeaks = @{} }
 }
 
+function Stop-PassProcess {
+    <#
+      .SYNOPSIS
+      Has this process ended? '' = yes; 'ended' = it had not, and it is ended now; 'runs' = it could not be ended within 10 s.
+    #>
+    param([System.Diagnostics.Process] $Process)
+    if ($Process.HasExited) { return '' }
+    try { $Process.Kill() } catch { }
+    if ($Process.WaitForExit(10000)) { return 'ended' }
+    return 'runs'
+}
+
 function Update-PassWatch {
     <#
       .SYNOPSIS
@@ -564,7 +576,8 @@ function Complete-PassRecord {
       .SYNOPSIS
       The record at the end of the updater: is this pass finished for the day, or does the next guard tick start it again?
 
-      $Kind '' = the updater ended by itself; 'end' = its hard end; 'hang' and 'memory' as in Get-PassWatchVerdict.
+      $Kind '' = the updater ended by itself; 'end' = its hard end; 'hang' and 'memory' as in Get-PassWatchVerdict;
+      'runs' = it had to be stopped and could not be: its source is not named as stopped, and the pass is not good.
       - It went through its list, or its time is over: done. A big pass that opened no more units because of turn 2 is not
         done: it goes on after turn 2.
       - Stopped as hung or too large, or it broke off with a unit open: the open source is left out for the rest of the
@@ -573,7 +586,8 @@ function Complete-PassRecord {
         1 h, 2 h, 4 h, until the end of the pass.
       end = done, nothing_due, clock (the hard end, or no new unit because of turn 2) or failed. good = it advanced
       something, also when the clock stopped it (D3), or nothing was due and it ended with code 0 (D1). A pass whose progress
-      is unknown ($Advanced is $null) is never good, whatever else it did. The red limit of the heartbeat reads
+      is unknown ($Advanced is $null) is never good, whatever else it did; the same for an updater whose exit code is
+      unknown (125 from the launcher, 'unknown' in the record). The red limit of the heartbeat reads
       last_ok_ended, the end of the last good pass.
     #>
     param(
@@ -612,7 +626,8 @@ function Complete-PassRecord {
         $what = 'the updater broke off'
         if ($Kind -eq 'hang') { $what = 'stopped: a unit made no step' }
         if ($Kind -eq 'memory') { $what = 'stopped: too much memory' }
-        if ($OpenSource) {
+        if ($Kind -eq 'runs') { $what = 'the updater could not be ended and still runs' }
+        if ($OpenSource -and $Kind -ne 'runs') {
             if (@($r.stopped) -notcontains $OpenSource) { $r.stopped = @(@($r.stopped) + $OpenSource) }
             $what += ' (' + $OpenSource + ', left out for the rest of the day)'
         }
@@ -621,6 +636,7 @@ function Complete-PassRecord {
             $r.why = $what + '; ' + $r.restarts + ' stops today, so no further start'
         } else { $r.why = $what + '; a new process does the others' }
     }
+    if ($Rc -eq 125) { $r.rc = 'unknown'; $r.good = $false; $r.why += '; its end code is unknown' }
     if ($r.good) { $r.last_ok_ended = $r.ended }
     return $r
 }

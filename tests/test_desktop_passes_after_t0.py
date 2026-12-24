@@ -82,7 +82,8 @@ def test_the_lock_is_back_before_the_last_start_of_the_backup():
     waits = [ln.strip() for ln in tail.splitlines() if ln.strip().startswith(("& ", "$recOut = & ", "$diffRaw = ( & "))]
     assert waits == ["& $pythonExe -m updater.run --push-state"], "without a limit only the push, which T0 ends"
     ends = 25 + 2 * 30                                         # ending taskkill itself; ending the two others
-    rest = 15 + 10 + 5 + 4 + 10 + 5 + 10     # one look, the memory look, the pause, two stamps, the record, the lock, the log
+    # one look, the memory look, the pause, the look if the updater has ended, two stamps, the record, the lock, the log
+    rest = 15 + 10 + 5 + 10 + 4 + 10 + 5 + 10
     assert sum(limits) - 20 + ends + rest <= (15 - 5) * 60
 
 

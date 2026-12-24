@@ -92,6 +92,10 @@ function End-Of($u, $kind = '', $rc = 0, $open = '', $opened = 5, $adv = 3, $rec
 function Say-End($x) { return ("" + $x.done + ' ' + $x.end + ' ' + $x.good + ' ' + $x.restarts + ' [' + (@($x.stopped) -join ',') + '] ' + $x.not_before) }
 $r = Start-PassRecord -Before $none -Day $d -NowUtc (Utc "$d 06:01") -EndUtc (Utc "$d 14:00")
 Check 'went through its list' (Say-End (End-Of (Units $true 9))) 'True done True 0 [] '
+$q = End-Of (Units $true 9) '' 125
+Check 'the exit code is unknown: said, not good, no stamp' ((Say-End $q) + '|' + $q.rc + '|' + $q.why + '|' + $q.last_ok_ended) 'True done False 0 [] |unknown|it went through its list; its end code is unknown|'
+$q = End-Of (Units $false 9) 'runs' 125 'boc'
+Check 'an updater that cannot be ended is not named as stopped' ((Say-End $q) + '|' + ($q.why -match 'could not be ended and still runs')) 'False failed False 1 [] |True'
 Check 'some units failed, code 1: still done' (Say-End (End-Of (Units $true 9) '' 1)) 'True done True 0 [] '
 Check 'went through its list and nothing advanced: not good' (Say-End (End-Of (Units $true 9) '' 0 '' 5 0)) 'True done False 0 [] '
 Check 'the progress cannot be read: not good' (Say-End (End-Of (Units $true 9) '' 0 '' 5 $null)) 'True done False 0 [] '

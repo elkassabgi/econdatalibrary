@@ -132,8 +132,8 @@ $assigns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Languag
 "CLASS_ASSIGNS=" + @($assigns).Count
 """
 
-LOWERED = {"--pull-state", "unit_progress_probe.py') --diff", "Start-Process -FilePath $pythonExe"}
-NOT_LOWERED = {"--push-state", "record_killed_unit.py", "unit_progress_probe.py') --snapshot", "$gate 2>&1", "$gate --until-block", "$lister 2>&1",
+LOWERED = {"--pull-state", "Start-Process -FilePath $pythonExe"}
+NOT_LOWERED = {"--push-state", "record_killed_unit.py", "unit_progress_probe.py') --snapshot", "unit_progress_probe.py') --diff", "$gate 2>&1", "$gate --until-block", "$lister 2>&1",
                "taskkill"}
 
 
@@ -372,7 +372,7 @@ def test_the_real_runner_starts_its_heavy_children_at_the_class_asked(tmp_path, 
     # every child ran exactly once and each one says what class it ran at
     assert set(got) == {"lister", "cutover_probe", "probe --snapshot", "updater", "updater child",
                         "probe --diff"}, (rows, r.stdout[-2000:])
-    lowered = {"updater", "updater child", "probe --diff"}
+    lowered = {"updater", "updater child"}
     for who, classes in got.items():
         expect = CLASS[want] if who in lowered else NORMAL
         assert classes == {expect}, f"{who} ran at {classes}, expected {hex(expect)} (rows {rows})"
