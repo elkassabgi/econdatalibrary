@@ -317,13 +317,13 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             #          after every other unit has run or been judged. For a unit still making durable progress.
             # Fail-closed: exactly one of these two strings, only on a run_location: local source, never with
             # window_stop (a fetcher that stops at the run ceiling bounds itself), and ALWAYS with
-            # `desktop_lane_exit`: a sentence naming the owner and the condition that removes the flag - a
+            # `desktop_lane_exit`: a sentence naming the condition that removes the flag - a
             # protection that outlives what it protects becomes the outage (orchestrate.py FIRSTPASS_DIRS note).
             # tests/test_giant_lane.py pins the flagged set and every refusal here.
             dx = e.get("desktop_lane_exit")
             if not isinstance(dx, str) or not dx.strip():
                 problems.append(f"{sid}: desktop_lane needs desktop_lane_exit - a non-empty sentence naming the "
-                                f"owner and the condition that removes the flag, got {dx!r}")
+                                f"condition that removes the flag, got {dx!r}")
             if e.get("desktop_lane") not in DESKTOP_LANES:
                 problems.append(f"{sid}: desktop_lane must be one of {sorted(DESKTOP_LANES)}, "
                                 f"got {e.get('desktop_lane')!r}")
