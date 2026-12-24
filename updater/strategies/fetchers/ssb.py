@@ -174,11 +174,25 @@ def parse_date(s: str):
         if m:
             yr, wk = int(m.group(1)), int(m.group(2))
             return dt.date.fromisocalendar(yr, wk, 1)
+        # "2011T3": a "termin", one of the six two-month periods of a year -> its first day, as for quarters.
+        m = re.match(r"^(\d{4})T([1-6])$", s)
+        if m:
+            return dt.date(int(m.group(1)), 2 * int(m.group(2)) - 1, 1)
         if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
             return dt.date.fromisoformat(s)
     except (ValueError, TypeError):
         pass
     return None
+
+
+# Words that Statistics Norway puts after a period when the period stands twice: provisional, new, old.
+MARKS = ("Forel\u00f8pig", "Ny", "Gml")
+
+
+def time_points(codes):
+    """{code: (date, mark)} of the codes of the time axis: parse_date, a span of years, or a period with one of MARKS.
+    24 tables have only spans ("1986-1987"). Without a date for them Region was read as the date, and Tid stood in the key."""
+    return _pxweb.time_points(codes, parse_date, MARKS)
 
 
 def is_time_dim(code: str, values) -> bool:
@@ -200,11 +214,12 @@ def is_time_dim(code: str, values) -> bool:
     return False
 
 
-def parse_jsonstat2(data: dict, table_id: str, meta_time_code: str | None = None):
+def parse_jsonstat2(data: dict, table_id: str, meta_time_code: str | None = None, time_codes=None):
     """Parse JSON-stat2 -> list[(series_key, date, value)].
 
     Based on jobs/ingest_ssb.py; `meta_time_code` is the AUTHORITATIVE time variable
-    code from the PxWeb metadata (flagged `time: true`), when the table declares one.
+    code from the PxWeb metadata (flagged `time: true`), when the table declares one. `time_codes`: ALL codes of the
+    time axis from the metadata; the answer to a tail query has only some of them, and the mark of a span depends on all.
     """
     results = []
     dim_ids = data.get("id", [])
@@ -244,6 +259,7 @@ def parse_jsonstat2(data: dict, table_id: str, meta_time_code: str | None = None
     if time_dim_idx is None:
         return results
 
+    points = time_points([*(time_codes or []), *dim_codes[time_dim_idx]])
     strides = [1] * len(dim_sizes)
     for i in range(len(dim_sizes) - 2, -1, -1):
         strides[i] = strides[i + 1] * dim_sizes[i + 1]
@@ -268,7 +284,7 @@ def parse_jsonstat2(data: dict, table_id: str, meta_time_code: str | None = None
         t_codes = dim_codes[time_dim_idx]
         if t_pos >= len(t_codes):
             continue
-        obs_date = parse_date(t_codes[t_pos])
+        obs_date, mark = points[t_codes[t_pos]]
         if obs_date is None:
             continue
 
@@ -280,7 +296,7 @@ def parse_jsonstat2(data: dict, table_id: str, meta_time_code: str | None = None
             code_val = codes_for_dim[pos] if pos < len(codes_for_dim) else str(pos)
             key_parts.append(f"{did}={code_val}")
 
-        results.append((":".join(key_parts), obs_date, v))
+        results.append((_pxweb.marked_key(":".join(key_parts), mark), obs_date, v))
     return results
 
 
@@ -563,9 +579,9 @@ def _time_var(variables):
 
 def _newer_codes(time_values, floor_date):
     """Time codes whose parsed date is STRICTLY after floor_date (None -> all)."""
-    out = []
+    out, points = [], time_points(time_values)
     for code in time_values:
-        d = parse_date(str(code))
+        d = points[code][0]
         if d is None:
             continue
         if floor_date is None or d > floor_date:
@@ -963,7 +979,7 @@ def update(unit, since) -> Result:
             # the response's own role.time — so the parsed obs_date axis is exactly the
             # tailed axis (statfin/scb call-site pattern).
             meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
-            rows = parse_jsonstat2(resp, tid, meta_time_code)
+            rows = parse_jsonstat2(resp, tid, meta_time_code, time_vals)
             if not rows:
                 # 200 JSON-stat2 but no usable points in the requested tail. If the
                 # envelope itself is broken (no dims), that's structural; otherwise it's

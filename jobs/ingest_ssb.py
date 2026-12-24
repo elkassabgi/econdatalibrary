@@ -145,6 +145,10 @@ def parse_date(s: str) -> dt.date | None:
         if m:
             yr, wk = int(m.group(1)), int(m.group(2))
             return dt.date.fromisocalendar(yr, wk, 1)
+        # "2011T3": a "termin", one of the six two-month periods of a year -> its first day, as for quarters.
+        m = re.match(r"^(\d{4})T([1-6])$", s)
+        if m:
+            return dt.date(int(m.group(1)), 2 * int(m.group(2)) - 1, 1)
         if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
             return dt.date.fromisoformat(s)
     except (ValueError, TypeError):
@@ -153,6 +157,16 @@ def parse_date(s: str) -> dt.date | None:
 
 
 TIME_CODES = ("tid", "time", "year", "aar", "år", "kvartal", "maaned", "måned", "manad", "period", "uke", "week", "month", "quarter")
+
+
+# Words that Statistics Norway puts after a period when the period stands twice: provisional, new, old.
+MARKS = ("Forel\u00f8pig", "Ny", "Gml")
+
+
+def time_points(codes):
+    """{code: (date, mark)} of the codes of the time axis: parse_date, a span of years, or a period with one of MARKS.
+    24 tables have only spans ("1986-1987"). Without a date for them Region was read as the date, and Tid stood in the key."""
+    return _pxweb.time_points(codes, parse_date, MARKS)
 
 
 def is_time_dim(code: str, values: list[str]) -> bool:
@@ -174,7 +188,7 @@ def is_time_dim(code: str, values: list[str]) -> bool:
     return False
 
 
-def parse_jsonstat2(data: dict, table_id: str, time_code: str | None = None) -> list[tuple[str, dt.date, float]]:
+def parse_jsonstat2(data: dict, table_id: str, time_code: str | None = None, time_codes=None) -> list[tuple[str, dt.date, float]]:
     """Parse JSON-stat2 format → (series_key, date, value).
 
     `time_code` is the AUTHORITATIVE time dimension id from the PxWeb metadata (the
@@ -228,6 +242,7 @@ def parse_jsonstat2(data: dict, table_id: str, time_code: str | None = None) -> 
         if time_dim_idx is None:
             return results
 
+        points = time_points([*(time_codes or []), *dim_codes[time_dim_idx], *dim_labels[time_dim_idx]])
         # Compute strides
         strides = [1] * len(dim_sizes)
         for i in range(len(dim_sizes) - 2, -1, -1):
@@ -253,12 +268,12 @@ def parse_jsonstat2(data: dict, table_id: str, time_code: str | None = None) -> 
             t_codes = dim_codes[time_dim_idx]
             if t_pos >= len(t_codes):
                 continue
-            obs_date = parse_date(t_codes[t_pos])
+            obs_date, mark = points[t_codes[t_pos]]
             if obs_date is None:
                 # positional-index time codes: the period is in the label (see above)
                 t_labels = dim_labels[time_dim_idx] if time_dim_idx < len(dim_labels) else []
                 if t_pos < len(t_labels):
-                    obs_date = parse_date(t_labels[t_pos])
+                    obs_date, mark = points[t_labels[t_pos]]
             if obs_date is None:
                 continue
 
@@ -270,7 +285,7 @@ def parse_jsonstat2(data: dict, table_id: str, time_code: str | None = None) -> 
                 code_val = codes_for_dim[pos] if pos < len(codes_for_dim) else str(pos)
                 key_parts.append(f"{did}={code_val}")
 
-            results.append((":".join(key_parts), obs_date, v))
+            results.append((_pxweb.marked_key(":".join(key_parts), mark), obs_date, v))
 
     except Exception as e:
         log(f"  JSON-stat2 parse error for {table_id}: {e}")
@@ -330,7 +345,7 @@ def query_table(table_id: str) -> list[tuple[str, dt.date, float]]:
     if not resp:
         return []
 
-    return parse_jsonstat2(resp, table_id, time_code)
+    return parse_jsonstat2(resp, table_id, time_code, next((v.get("values") for v in variables if v.get("code") == time_code), None))
 
 
 def main():
