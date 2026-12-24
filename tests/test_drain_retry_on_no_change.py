@@ -154,8 +154,10 @@ def rig(tmp_path, monkeypatch):
 def clock(monkeypatch):
     """A clock that only a planted sleep moves: a full computer cannot spend the drain's few seconds."""
     now = [time.time()]
+    start = now[0]
     fake = types.SimpleNamespace(**vars(time))
-    fake.time = fake.monotonic = lambda: now[0]
+    fake.time = lambda: now[0]
+    fake.monotonic = lambda: now[0] - start
     fake.sleep = lambda seconds: now.__setitem__(0, now[0] + seconds)
     for module in (orchestrate, derive, sys.modules[__name__]):
         monkeypatch.setattr(module, "time", fake)
