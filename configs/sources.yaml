@@ -810,7 +810,7 @@ sources:
   ei_statreview:
     name: "Energy Institute Statistical Review"
     license: audit-restricted
-    attribution: "Source: Energy Institute Statistical Review (not redistributed; obtain from provider)"
+    attribution: "Source: Our World in Data, energy dataset, version of 27 April 2026 (https://ourworldindata.org/energy), built from data of: Energy Institute (2025), Statistical Review of World Energy 2025, Energy Institute, London. Available online at: https://www.energyinst.org/statistical-review/home; Ember, Yearly Electricity Data (2026); U.S. Energy Information Administration, International Energy Data (2025); Etemad and Luciani, and U.S. Energy Information Administration, via The Shift Data Portal, Energy production from fossil fuels (2019), theshiftdataportal.org (CC BY-SA 3.0); Bolt and van Zanden, Maddison Project Database 2023; and population estimates of Our World in Data, based on Gapminder and the United Nations World Population Prospects 2024. Not every series uses every source. The Energy Institute data are for non-commercial use only. Ember, Maddison Project and Our World in Data: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)."
   idb:
     name: "Inter-American Development Bank Open Data"
     # GRANTED 2026-07-15 (opendata@iadb.org; verbatim in permission records (held privately)).
