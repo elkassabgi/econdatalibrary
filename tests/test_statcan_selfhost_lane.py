@@ -133,7 +133,8 @@ def _fresh_module_state():
 # (R2236: a stopped job's process tree is listed and stopped, never assumed gone).
 # The process id keeps two runs apart: with one shared mark, a run killed the children of the run beside it
 # (2026-12-24). A child of a run that was killed ends by itself: its stdin closes, or its sleep of 60 s ends.
-CHILD_MARK = f"b3-selfhost-lane-test-child-of-{os.getpid()}."
+# The old shared mark is no part of this one, because a run of an older checkout still kills every process that has it.
+CHILD_MARK = f"econ-lane-test-of-{os.getpid()}."
 
 
 @pytest.fixture(autouse=True)
@@ -157,8 +158,8 @@ def test_the_reaper_stops_only_the_children_of_this_run():
     """A child of another run (another process id, one of them with ours as its first digits) and a program with the
     name of the real lane live on; our own child is stopped (control)."""
     sleep = [sys.executable, "-c", "import sys; sys.stdin.readline()"]
-    others = [f"b3-selfhost-lane-test-child-of-{os.getpid()}1.", "b3-selfhost-lane-test-child-of-1.",
-              "b3-selfhost-lane-test-child", "jobs/statcan_lane.py"]
+    assert "b3-selfhost-lane-test-child" not in CHILD_MARK, "an older checkout kills every process with this mark"
+    others = [f"econ-lane-test-of-{os.getpid()}1.", "econ-lane-test-of-1.", "jobs/statcan_lane.py"]
     procs = [subprocess.Popen([*sleep, a], stdin=subprocess.PIPE) for a in [CHILD_MARK, *others]]
     try:
         _reap()
