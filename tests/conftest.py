@@ -615,3 +615,15 @@ def _alarm_state_isolation():
         signal.signal(signal.SIGINT, sigint)
     if left:
         pytest.fail("this test left process-wide alarm state changed (restored now): " + "; ".join(left))
+
+
+@pytest.fixture
+def healthy_values(monkeypatch):
+    """The mail is never green without a result of the value check. A test about another part of the mail asks for
+    this healthy result; the absent, old and red results are in tests/test_value_check_wiring.py."""
+    import datetime as dt
+    from updater import value_check
+    at = dt.datetime.now(dt.timezone.utc).isoformat()                     # one time: a test may compare two mails
+    monkeypatch.setattr(value_check, "read_local", lambda _d: {
+        "generated_utc": at, "sources": {}, "red": [], "not_measured": [],
+        "files_changed": 0, "files_listed": 0, "files_not_read": 0, "run_id": value_check.this_run()})

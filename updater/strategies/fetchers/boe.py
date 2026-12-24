@@ -243,6 +243,7 @@ def update(unit, since) -> Result:
     grand_total += sum(blob.row_count(os.path.join(out_dir, pf)) for pf in prefixes if cycle.done(pf))
     ordered = [pf for pf in rotate_after(list(prefixes), load_rotation(out_dir)) if not cycle.done(pf)]
     stopped_early = False
+    asked = 0
     last_pf = ""
     done_pf = 0
     today = dt.date.today()
@@ -274,6 +275,7 @@ def update(unit, since) -> Result:
             for batch in _chunk_by_len(codes):
                 tasks.append((pf, batch, _fmt(start)))
 
+        asked += len(tasks)
         if tasks:
             with cancellable_pool(MAX_WORKERS) as ex:
                 futs = {ex.submit(_fetch_batch_task, b, df, dateto): pf
@@ -330,6 +332,9 @@ def update(unit, since) -> Result:
 
     if last_pf:
         save_rotation(out_dir, last_pf)
+
+    if asked and not tally.added and not tally.transient:      # each window reaches back over stored days
+        tally.answered_empty(f"all {asked} code batches", grand_total)
 
     last_obs = grand_max.isoformat() if grand_max else (since or None)
     # The floor must be measured against the prefixes this tick actually ATTEMPTED; against

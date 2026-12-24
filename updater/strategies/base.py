@@ -377,6 +377,13 @@ def clock_recheck_due(last_success_utc, last_attempt_utc, newest_obs, data_days,
 class Strategy(ABC):
     name: str = "base"
 
+    def __init_subclass__(cls, **kw):
+        """Every strategy's run() ends in the merge guard: a refused write is never a clean unit (merge_guard.guarded)."""
+        super().__init_subclass__(**kw)
+        if "run" in cls.__dict__:
+            from ..merge_guard import guarded                        # noqa: PLC0415
+            cls.run = guarded(cls.__dict__["run"])
+
     def is_due(self, unit: Unit, unit_state: dict | None, now: datetime | None = None) -> bool:
         """Has enough time elapsed to bother checking this unit again?
 

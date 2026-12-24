@@ -44,6 +44,12 @@ failure -> transient_unit for that indicator only, so one bad download cannot st
 with its last.update NOT recorded, so it resurfaces on a later pass; an indicator the TOC itself
 declares empty (n.records = 0) is NOT an error and is counted as unchanged.
 
+A FILE THAT IS NOT USABLE NEVER REPLACES A GOOD ONE (2026-12-24). process_one judges the new file before the replace
+(updater/whole_file_guard.py): no value column, rows without one number, no rows where we hold some, a cut download, or
+fewer rows than both ILO's list and our file = FileRefused, the old file stays and the pass is partial with the reason.
+A file with fewer rows than ILO's list states, but not fewer than ours, is published, makes the pass partial, and is
+asked for one more time (above).
+
 ROTATION (AR-328). The walk resumes just after the bookmark (`_rotation.json`, saved per indicator
 before its work), so a budget-capped pass extends coverage instead of re-walking the alphabetical
 head. See _resume_order.
@@ -62,8 +68,9 @@ import hashlib
 import json
 import os
 
-from ... import config, blob
-from ...errors import TransientError
+from ... import config, blob, whole_file_guard
+from ...errors import DefinitiveError, TransientError
+from ...whole_file_guard import FileRefused
 from ..base import Result
 from ._common import CURSOR_CAP, Deadline, Tally, load_rotation, merge_cursors, rotate_after, save_rotation
 from ._csv_pending import CsvPending, csvs_wait
@@ -130,6 +137,17 @@ def _toc(fresh: bool):
         return ig.read_toc() or []
     except Exception:                                        # noqa: BLE001
         return []
+
+
+def _faults(refused, short) -> str:
+    """The first words of the note, or "". They also keep a pass with a fault from reading as a clean deferral."""
+    def few(items):
+        return "; ".join(items[:5]) + (f"; and {len(items) - 5} more" if len(items) > 5 else "")
+    out = [few(refused)] if refused else []
+    if short:
+        out.append(f"SHORT FILES: {len(short)} indicator(s) with fewer rows than ILO's list states, asked for one more time: "
+                   + few(short))
+    return ". ".join(out)
 
 
 def _expected(ds) -> int:
@@ -257,6 +275,9 @@ def update(unit, since) -> Result:
     # they are store keys, capped at CURSOR_CAP (50,000), and every pass read "csv coherence
     # unmet: 50000 changed series_keys have no catalog mapping". Complete: <= ~1,961 stems.
     changed: dict = {}
+    refused: list = []          # the reason of each file that was not written
+    short: list = []            # written, with fewer rows than ILO's list states: never stamped as done
+    whole_file_guard.begin()
     dl = Deadline(minutes=BUDGET_MIN)
 
     # First: after the list below the budget can be spent in every pass, and these would never get their turn.
@@ -306,9 +327,18 @@ def update(unit, since) -> Result:
         # a second time.
         if iid not in again:
             save_rotation(out_dir, iid)
+        owed = pending.parts.get(iid)
         pending.forget([iid])                                # process_one writes over the file in place
         try:
             _id, n_rows, _nser, _exp, status, _mn, _mx, _b, _s = ig.process_one(ds)
+        except FileRefused as e:
+            refused.append(str(e))                           # no stamp: it is asked again
+            print(f"[ilostat] {iid}: {e}", flush=True)
+            if owed:                                         # the old file stays, and its CSVs are still owed
+                pending.replaced(iid, *owed)
+                pending.owed.add(iid)
+                pending.save()
+            continue
         except Exception:                                    # noqa: BLE001
             tally.transient_unit(iid)
             continue
@@ -338,14 +368,18 @@ def update(unit, since) -> Result:
         merge_cursors(cursors, stored)
         published += n_rows
         tally.added_unit(n_rows, iid)
-        # The second time ILO's number is noted as it is: a table of which the parser drops a row would otherwise be
-        # downloaded in every pass.
+        # Another number of rows than in ILO's list: asked for one more time (ASK_AGAIN). The second time ILO's number is
+        # noted as it is: a table of which the parser drops a row would otherwise be downloaded in every pass.
+        first = False
         if version != stamp and n_rows != _expected(ds):
             other_count.append(f"{iid} {n_rows}/{_expected(ds)}")
-            if not str(held or "").startswith(version + ASK_AGAIN):
+            first = not str(held or "").startswith(version + ASK_AGAIN)
+            if first:
                 version += f"{ASK_AGAIN}{n_rows}"
         pending.replaced(iid, version, changed[iid])         # ONLY after publishing
         pending.save()                                       # now, or a kill loses what this pass must report
+        if status == "short" and first:
+            short.append(f"{iid} ({n_rows:,} of {_exp:,})")
 
     if pending.unmade:
         print(f"[ilostat] {len(pending.unmade)} indicator(s) still wait for a new file, and their CSVs are owed until "
@@ -371,11 +405,21 @@ def update(unit, since) -> Result:
     if deferred:
         print(f"[ilostat] budget {BUDGET_MIN} min spent — {deferred} indicator(s) deferred "
               f"to a later pass", flush=True)
+    whole_file_guard.totals(SOURCE)
+    faults = _faults(refused, short)
     _save(out_dir, sidecar)
     if published == 0:
         published = sum(blob.row_count(os.path.join(out_dir, f))
                         for f in blob.list_parquets(out_dir))
     # With indicators to report, a structural break of another one gives `partial` WITH the changed set (review R1131).
-    res = pending.result(tally, published, _observed_newest(changed) or since or None, series_cursors=cursors or None)
+    try:
+        res = pending.result(tally, published, _observed_newest(changed) or since or None, series_cursors=cursors or None)
+    except DefinitiveError as e:
+        if not faults:
+            raise
+        raise DefinitiveError(f"{faults}. {e}") from e
+    if faults:
+        res.status = "partial"
+        res.error = faults + (f". {res.error}" if res.error else "")
     res.changed_keys = changed
     return res

@@ -36,6 +36,8 @@ from updater import health, notes  # noqa: E402
 
 from test_digest_in_progress import CASES, _gate, _send, _write_state  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("healthy_values")
+
 MARK = notes.FALLBACK_USED_NOTE
 SENTENCE = f"api.cnb.cz {MARK} - www.cnb.cz did not answer"
 USED = f"+30 new rows; {SENTENCE} - year 2026 - 30 row(s) after the stored max taken from the API"
