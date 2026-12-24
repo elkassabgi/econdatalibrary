@@ -173,6 +173,18 @@ test("a source above PARTS_SOURCE_MAX is not read row by row: prefix and code ar
   } finally { PRIMARY.exec(`UPDATE source_counts SET n = ${BIG} WHERE source_id = 'large'`); }
 });
 
+test("a count that is much too small (a source that just grew): the answer is 'at least' or an error, never an exact zero", async () => {
+  PRIMARY.exec("UPDATE source_counts SET n = 9 WHERE source_id = 'large'");
+  try {
+    const some = await ask("source=large&q=zinnia");
+    assert.deepEqual([some.body.total, some.body.total_is_lower_bound], [50, true], "the rows after SOURCE_WALK_CAP are not read");
+    const none = await ask("source=large&q=51900");
+    assert.deepEqual([none.status, none.body.error], [400, "search_too_broad"], "the one match is after the cap");
+  } finally { PRIMARY.exec(`UPDATE source_counts SET n = ${BIG} WHERE source_id = 'large'`); }
+  const right = await ask("source=large&q=51900");
+  assert.deepEqual(ids(right.body), ["large:W051900"], "with the right count it is found");
+});
+
 test("common words with an operator in a source that has none of them: an error, not 'no match'", async () => {
   const r = await ask("source=tiny&q=" + encodeURIComponent("private OR earnings"));
   assert.deepEqual([r.status, r.body.error], [400, "search_too_broad"]);
