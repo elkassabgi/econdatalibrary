@@ -583,8 +583,8 @@ sources:
   scripts:
   - jobs/ingest_boe.py
   strategy: extend_by_date
-  strategy_reason: The IADB CSV endpoint accepts a server-side Datefrom filter, so we can request only obs since last stored
-    date and append+dedup per prefix; the hardcoded DATETO is a vintage date to compute as today, not a real blocker.
+  strategy_reason: Since 2026-12-24 each pass asks each code in whole, because a request for the newest days cost the same and
+    never brought a correction of an older month. The server-side Datefrom filter is used only when the whole does not come.
   cadence: monthly
   refresh_cost: medium
   out_dir: boe
