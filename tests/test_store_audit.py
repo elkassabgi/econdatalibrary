@@ -714,6 +714,26 @@ def test_a_damaged_file_that_is_held_counts_one_time_in_a_look(store, monkeypatc
     assert record(store)["held"][NEW]["looks"] == 2 and list(record(store)["damaged"]) == [NEW]
 
 
+def test_a_held_file_that_is_asked_for_twice_counts_one_time_in_a_look(store, monkeypatch):
+    """It is on two lists, damaged and removed. Between the two a second damaged file is found, and that writes the record."""
+    real, second = pq.ParquetFile, store / "clean_grouped" / "ofr" / "second.parquet"
+    assert _gone(store, deletes=_delete()) == {}
+    for path in (store / GROUPED, second):
+        put(path)
+        spoil(path, footer=True)
+    assert len(S.audit("weekly", at(61))["damaged"]) == 2 and list(record(store)["removed"]) == [GROUPED]
+    asked = []
+
+    def one_held(p, *a, **k):
+        if str(p).replace("\\", "/").endswith(GROUPED):
+            asked.append(p)
+            held()
+        return real(p, *a, **k)
+    monkeypatch.setattr(S.pq, "ParquetFile", one_held)
+    assert S.audit("daily", at(62))["held"] == 1
+    assert len(asked) == 2 and record(store)["held"][GROUPED]["looks"] == 1
+
+
 def test_a_held_file_that_is_gone_is_forgotten(store, monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(S.pq, "ParquetFile", held)
