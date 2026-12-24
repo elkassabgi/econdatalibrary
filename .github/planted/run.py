@@ -38,8 +38,8 @@ def tests(*files) -> tuple:
     failed = re.findall(r"^(?:FAILED|ERROR) (\S+::\S+)", text, re.M)
     last = (text.strip().splitlines() or [""])[-1]
     verdict = "NOT FOUND" if rc == 0 else "FOUND" if rc == 1 and failed else "OTHER"
-    if verdict == "OTHER":
-        print(text[-3000:], flush=True)
+    if verdict == "OTHER" or (rc == 1 and not re.search(r"^FAILED ", text, re.M)):
+        print(text[-3000:], flush=True)                                  # a person reads why the fixture failed
     return verdict, (failed[0].split("::", 1)[-1] if verdict == "FOUND" else last)[:110], time.monotonic() - t0
 
 
@@ -87,6 +87,10 @@ def main() -> int:
     done = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=REPO, capture_output=True, text=True)
     if done.returncode or done.stdout.strip():
         print(f"THE TREE IS NOT CLEAN after the run:\n{done.stdout}{done.stderr}")
+        return 1
+    verdict, why, _s = tests(CONTROL["test"])
+    if verdict != "NOT FOUND":
+        print(f"NOTHING IS SURE: the control file fails without a fault at the end of the share: {why}")
         return 1
     bad = sum(n for (_s, v), n in count.items() if v != "FOUND")
     print(f"TOTAL share {share}: planted {len(mine)}, found {len(mine) - bad}, not found or not clear {bad}, control found")
