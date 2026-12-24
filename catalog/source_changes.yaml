@@ -76,3 +76,16 @@ entries:
       files before, please download it again. The tables: A0207, A0208, A0209, B0207, B0208, B0209, B0212, C0424,
       C0427, C0429, C0438, CD820, E1004, E1018, E1033, E1036, E1037, E1038, E1039, E1042, E1043, E7043, NAA02, NAA03,
       NAA04, NQQ34, NQQ38.
+  - date: 2026-11-02
+    sources: [ember]
+    status: handled
+    change: >-
+      Ember stopped its yearly and monthly long-format electricity files and gives new release files in their place.
+      The new files begin earlier for some countries, and many of their values are not the same as in the old
+      files. Ember now names the emissions as CO2 equivalent (CO2e).
+    effect: >-
+      Our 60 Ember series stood still at the data of July 2026. They now follow the global release files, which Ember
+      names as the replacement. Series ids and download addresses stay the same. The yearly series of China and
+      India now begin in 1985, those of Germany in 1990. Many older values changed, most of all in the monthly series
+      of the World and the EU: please download saved files again.
+    link: https://storage.googleapis.com/emb-prod-bkt-publicdata/public-downloads/monthly_full_release_long_format.csv
