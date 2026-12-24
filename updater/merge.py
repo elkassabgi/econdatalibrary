@@ -29,7 +29,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from . import blob as fsblob
-from . import merge_guard
+from . import merge_guard, revisions
 from .errors import DefinitiveError
 
 DEDUP_KEYS = ("series_key", "obs_date")
@@ -180,7 +180,8 @@ _TLS = threading.local()
 
 
 def _no_changes() -> dict:
-    return {"merges": 0, "revised_rows": 0, "revised": set(), "added": set(), "all_named": True, "seen": set()}
+    return {"merges": 0, "revised_rows": 0, "revised": set(), "added": set(), "all_named": True, "seen": set(),
+            "values": revisions.Count()}
 
 
 _CHANGES = _no_changes()
@@ -198,7 +199,8 @@ def change_report() -> dict:
     revised_rows  stored rows whose value was replaced
     revised       the series of those rows          added   the series that got a new row
     all_named     False: a set is not complete      seen    some series keys of the new data, changed or not
-    merges        number of merges that were written."""
+    merges        number of merges that were written
+    values        revisions.Count: how many stored values were changed, and by how much."""
     with _CHANGES_LOCK:
         return {k: set(v) if isinstance(v, set) else v for k, v in _CHANGES.items()}
 
@@ -208,7 +210,9 @@ def _commit_changes() -> None:
     with _CHANGES_LOCK:
         _CHANGES["merges"] += 1
         if not p:
+            _CHANGES["values"].not_counted += 1           # mode="overwrite": nothing compared the old rows
             return
+        _CHANGES["values"].join(p["values"])
         _CHANGES["revised_rows"] += p["revised_rows"]
         _CHANGES["all_named"] &= p["all_named"]
         _CHANGES["seen"] |= p["seen"]
@@ -297,6 +301,7 @@ def _note_step(t, keys, goes_on, n_existing, p, revised, added, seen, np) -> Non
     """_note_changes for the rows `t`, which hold only whole runs."""
     is_new = np.asarray(pc.greater_equal(t.column("__i").combine_chunks(), pa.scalar(n_existing, pa.int64())))
     if not is_new.any():
+        revisions.note_step(p["values"], t, keys, is_new, (), ())
         return
     series = t.column(keys[0]).combine_chunks()           # a copy of these rows only
     seen.take(series, np.flatnonzero(is_new))
@@ -306,11 +311,13 @@ def _note_step(t, keys, goes_on, n_existing, p, revised, added, seen, np) -> Non
 
     old = np.flatnonzero(goes_on[:-1] & ~is_new[:-1] & is_new[1:])
     if not len(old):
+        revisions.note_step(p["values"], t, keys, is_new, (), ())
         return
     win = old + 1
     if goes_on[win].any():                                # the new data repeats a key: take the end of its run
         ends = np.flatnonzero(~goes_on)
         win = ends[np.searchsorted(ends, win, side="left")]
+    revisions.note_step(p["values"], t, keys, is_new, old, win)
     a_old, a_win = pa.array(old), pa.array(win)
     cols = ["value"] if "value" in t.column_names else [c for c in t.column_names if c != "__i" and c not in keys]
     differs = np.zeros(len(old), dtype=bool)
@@ -634,7 +641,7 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
 
     VALUES (2026-12-24): a write that would take stored values away, or bring rows without values, above a small limit,
     raises merge_guard.ValuesRefused (a DefinitiveError) and writes nothing; see updater/merge_guard.py. own_guard=True:
-    the caller judged the emptied cells itself with a finer rule (bea); only NaN is judged here.
+    the caller judged the emptied cells itself with a finer rule (bea); every other rule of the guard holds.
     """
     if report_changed_keys:
         if mode != "merge":

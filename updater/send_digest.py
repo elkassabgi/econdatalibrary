@@ -1422,6 +1422,17 @@ def main(selfhost=None):
         _vword = mail_word(_vres)                                   # "" only when all is measured and nothing is red
     except Exception as _vce:                                         # noqa: BLE001
         _vword, _vcheck = "values NOT CHECKED", [f"VALUE CHECK: DID NOT RUN ({type(_vce).__name__})."]
+    # DID A RUN CHANGE A LARGE PART OF THE OLD VALUES? (updater/revisions.py) Computed once, in both bodies.
+    try:
+        from updater.revisions import mail_lines                      # noqa: PLC0415
+        _rc = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)
+        try:
+            _changed_red, _changed = mail_lines(_rc, dt.datetime.now(dt.timezone.utc),
+                                                live_source_ids(_entries))      # no registry: said, no name
+        finally:
+            _rc.close()
+    except Exception as _rve:                                         # noqa: BLE001
+        _changed_red, _changed = False, [f"CHANGED OLD VALUES: could not be read ({type(_rve).__name__})."]
     # CSV RETRY QUEUE: computed once, rendered in both bodies. An unreadable queue is SAID, never an empty section.
     try:
         from updater.health import CSV_RETRY_BACKLOG_DAYS, csv_retry_backlog_of  # noqa: PLC0415
@@ -1549,6 +1560,7 @@ def main(selfhost=None):
     # a pass that did not run, or a check that did not answer, is never "OK" (after T0 nothing else would say it)
     own_rows = backup_rows + baci_attention_rows(selfhost) + limit_rows
     healthy = (run_status.lower() == "success" and not bad and state_err is None and not own_rows and not _vword
+               and not _changed_red
                and not any("ATTENTION" in l for l in _machine))
 
     feed = "https://econdl-api.elkassabgi.workers.dev/v1/last-updates"
@@ -1648,7 +1660,7 @@ def main(selfhost=None):
     lines = [f"Run {run_id}: {run_status}"]
     if _stuck:                                  # FIRST, directly after the run line (never empty: see above)
         lines += _stuck + [""]
-    lines += _vcheck + [""]
+    lines += _vcheck + [""] + _changed + [""]
     lines += [f"{len(ok)} ok/no_change · {n_attention} need attention · {len(progress)} in progress · "
               f"{len(bad)} failed", ""]
     if not_saved:
@@ -1942,7 +1954,11 @@ def main(selfhost=None):
     values_html = ("<pre style='margin:0 0 12px;padding:8px 11px;background:"
                    + ("#f0fdf4;border:1px solid #bbf7d0" if not _vword else "#fef2f2;border:1px solid #fecaca")
                    + ";border-radius:8px;font-size:12px;white-space:pre-wrap;'>"
-                   + esc(chr(10).join(_vcheck)) + "</pre>")
+                   + esc(chr(10).join(_vcheck)) + "</pre>"
+                   + "<pre style='margin:0 0 12px;padding:8px 11px;background:"
+                   + ("#fef2f2;border:1px solid #fecaca" if _changed_red else "#f8fafc;border:1px solid #e2e8f0")
+                   + ";border-radius:8px;font-size:12px;white-space:pre-wrap;'>"
+                   + esc(chr(10).join(_changed)) + "</pre>")
 
     banner_color = green if healthy else red
     banner_word = "All systems normal" if healthy else "Needs attention"

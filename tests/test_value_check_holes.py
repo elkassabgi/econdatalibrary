@@ -338,6 +338,7 @@ def test_the_word_of_the_mail_is_empty_only_when_all_is_measured_and_good(w):
 
 
 def test_a_result_of_another_run_is_never_shown_as_this_run(w, monkeypatch):
+    monkeypatch.delenv("AQUEDUCT_GATE_RUN", raising=False)
     monkeypatch.setenv("GITHUB_RUN_ID", "71")
     w.check()
     assert ", run 71" in vc.report_lines(w.res, w.now)[0]
@@ -389,7 +390,13 @@ def test_a_lost_record_is_red_each_day_until_a_person_starts_a_new_one(tmp_path,
     assert (out / "baseline.json.gz").exists() and "LOST" not in capsys.readouterr().out
 
 
-def test_no_list_of_withheld_sources_stops_the_command_and_keeps_the_record(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("number", [None, "71"])
+def test_no_list_of_withheld_sources_stops_the_command_and_keeps_the_record(tmp_path, monkeypatch, capsys, number):
+    """With and without the number of a run: the text must give the real reason, not "the last result is of run None"."""
+    monkeypatch.delenv("AQUEDUCT_GATE_RUN", raising=False)
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    if number:
+        monkeypatch.setenv("GITHUB_RUN_ID", number)
     x = World(tmp_path / "s")
     _main(monkeypatch, tmp_path, x)
     before = (tmp_path / "f" / "baseline.json.gz").read_bytes()

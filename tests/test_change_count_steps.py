@@ -47,15 +47,20 @@ def _same(a, b):
 
 def _expected(rows, n_stored, p, named_cap, rows_cap):
     """The same count in plain Python, one look at all rows."""
-    revised, added, i = [], [], 0
+    revised, added, i, v = [], [], 0, p["values"]
+    v.stored += sum(r[3] < n_stored for r in rows)
     while i < len(rows):
         j = i
         while j + 1 < len(rows) and rows[j + 1][:2] == rows[i][:2]:
             j += 1
         if rows[i][3] >= n_stored:
             added.append(rows[i][0])
-        elif j > i and not _same(rows[i][2], rows[j][2]):
-            revised.append(rows[i][0])
+        elif j > i:
+            real = all(x is not None and x == x for x in (rows[i][2], rows[j][2]))
+            v.compared += real
+            v.changed += real and rows[i][2] != rows[j][2]
+            if not _same(rows[i][2], rows[j][2]):
+                revised.append(rows[i][0])
         i = j + 1
     new = [r[0] for r in rows if r[3] >= n_stored]
     p["revised_rows"] += len(revised)
@@ -83,7 +88,10 @@ def test_the_steps_give_what_one_look_at_all_rows_gives(monkeypatch, typ, named_
                 t, same, n_stored, rows = _table(rnd, typ)
                 merge._note_changes(t, ["series_key", "obs_date"], same if t.num_rows > 1 else None, n_stored)
                 _expected(rows, n_stored, want, named_cap, rows_cap)
-            assert merge._TLS.pending == want
+            got = dict(merge._TLS.pending)
+            a, b = got.pop("values"), want.pop("values")
+            assert got == want
+            assert (a.stored, a.compared, a.changed, a.not_counted) == (b.stored, b.compared, b.changed, 0)
         finally:
             merge._TLS.pending = None
         hit["all" if want["all_named"] else "cut"] += 1
