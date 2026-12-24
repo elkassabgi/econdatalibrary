@@ -25,6 +25,8 @@ sys.path.insert(0, ROOT)
 import updater.health as H  # noqa: E402
 from updater import state as S  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("healthy_values")
+
 # ---- mutant hook: tests/test_stuck_alarm_mutants.py sets this and expects the file to FAIL
 _MUTANT = os.environ.get("STUCK_ALARM_MUTANT")
 if _MUTANT:
