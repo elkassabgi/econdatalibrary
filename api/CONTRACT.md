@@ -188,6 +188,7 @@ citation were served unauthenticated for any row present in the catalogue, while
 route — `/v1/sources`, `/v1/catalog?source=`, `.csv` — refused. The same sweep closed
 `/v1/last-updates`, which listed gated sources with their cadence and freshness, and stopped
 `/v1/bundle` enumerating series-level carve-outs into its manifest.
+For `etr` the worker adds its edition note (`etrNote`, src/seriesHeader.ts) to `description_key`; the dev shim does not.
 `description_key` / `description_processing` / `citation_*` come from the series-tier
 metadata pass (Task #5); fields absent until populated are omitted, never faked. One exception since 2026-12-24:
 when a row has no citation, `citation_short` and `citation_long` are the source's own texts in

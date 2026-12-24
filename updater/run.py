@@ -656,6 +656,12 @@ def main():
         with writer_lock():
             res = orchestrate.run_once(sources=a.source, strategies=a.strategy, cadences=a.cadence,
                                        force=a.force, dry=a.dry, scheduled=a.scheduled)
+            if not a.dry:       # a credit line still owed: after all sources, and no fault here can end the run
+                try:
+                    from .strategies.fetchers.cepii_baci import write_owed_texts    # noqa: PLC0415
+                    write_owed_texts()
+                except Exception as e:                                              # noqa: BLE001
+                    print(f"[run] cepii_baci texts: not tried - {type(e).__name__}: {e}", flush=True)
     else:
         res = orchestrate.run_once(sources=a.source, strategies=a.strategy, cadences=a.cadence,
                                    force=a.force, dry=a.dry, scheduled=a.scheduled)

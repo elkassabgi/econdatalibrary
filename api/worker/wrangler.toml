@@ -99,8 +99,21 @@ bucket_name = "econ-data"
 # Without them the scheduled run writes a `blind` status object and THROWS, because a guard
 # that cannot measure must be louder than one that can -- the Python guard spent months green
 # in CI for exactly that reason, reporting a figure about 25 times too low.
+#
+# --- SERVICE WATCH SCHEDULE --- the second entry, every 10 minutes (src/serviceWatch.ts): one catalogue
+# answer, one CSV with numbers, the date of the newest update; a mail after two failures in a row. Its switch is
+# SERVICE_WATCH in [vars] below. The handler tells the two schedules apart by the exact text of the entry; an entry
+# that it does not know is an error.
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["*/30 * * * *", "*/10 * * * *"]
+
+# --- MAIL of the service watch: Cloudflare Email Service, the way the family's account mail goes. No key. The
+# optional secret ALERT_TO names another mailbox than the default of the status mails:
+#     npx wrangler secret put ALERT_TO --name econdl-api --config wrangler.toml
+# To see both mails arrive: put a secret SERVICE_WATCH_TEST with the value 1 (the "not working" mail comes in 10 to
+# 20 minutes), then delete it (the "working again" mail comes in 20 to 30 minutes).
+[[send_email]]
+name = "EMAIL"
 
 # --- Custom domain route (uncomment + edit; or add a Custom Domain in the UI) ---
 # [[routes]]
@@ -115,6 +128,8 @@ crons = ["*/30 * * * *"]
 # Sources whose retired series ids answer 410 with the new ids (src/replacedIds.ts). Unset = none, they answer 404.
 # After the switch the same line belongs in wrangler.origin.toml: the origin gives the answer there.
 # REPLACED_IDS = "bea,ksh_stadat"
+# The service watch (src/serviceWatch.ts): "on", or no watch. The daily check compares it with the deployed worker.
+SERVICE_WATCH = "on"
 
 [observability]
 enabled = true

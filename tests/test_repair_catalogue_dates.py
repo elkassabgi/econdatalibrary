@@ -82,6 +82,20 @@ def test_apply_writes_the_planned_rows_only_and_the_way_back_restores_them(rig):
     assert _rows(db) == START, "NULL dates come back as NULL"
 
 
+def test_the_rows_that_a_list_left_out_are_counted_and_never_written(rig, capsys):
+    tmp, db, plan = rig
+    rows = ["\t".join([*r[:5], rd.LEFT_OUT] if r[0] == A else r) for r in PLAN]
+    rows.append("\t".join(["yy:1", *START[A], *NEW, rd.LEFT_OUT]))
+    plan.write_text("\n".join([rd.HEADER, *rows, ""]), encoding="utf-8", newline="\n")
+    assert rd.main(["--plan", str(plan)]) == 0
+    assert f"{rd.LEFT_OUT}: 2 series {{'yy': 1, 'zz': 1}}" in capsys.readouterr().out
+    assert _apply(plan, 1, "--source", "zz") == 0
+    assert _rows(db) == {**START, B: NEW}
+    (run,) = os.listdir(tmp / "receipts")
+    got = json.loads((tmp / "receipts" / run / "left_out.json").read_text())
+    assert got == {"count": 1, "sources": {"zz": 1}}, "of the sources of this run"
+
+
 @pytest.mark.parametrize("case", ["count", "sha", "nosha", "pass", "holder", "place", "cut", "twice"])
 def test_apply_refuses(rig, monkeypatch, case):
     tmp, db, plan = rig

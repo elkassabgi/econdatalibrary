@@ -52,6 +52,26 @@ export const OWN_CITATIONS: Record<string, { citation_short: string; citation_lo
     "citation_short": "Eurostat (European Commission).",
     "citation_long": "Eurostat, European Commission. Retrieved from https://ec.europa.eu/eurostat. Compiled and redistributed by the Elkassabgi Data Library."
   },
+  "fao_ga": {
+    "citation_short": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Crop Residues (domain GA).",
+    "citation_long": "FAO. FAOSTAT: Emissions — Agriculture: Crop Residues (domain GA). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library."
+  },
+  "fao_gb": {
+    "citation_short": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Burning — Crop Residues (domain GB).",
+    "citation_long": "FAO. FAOSTAT: Emissions — Agriculture: Burning — Crop Residues (domain GB). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library."
+  },
+  "fao_ge": {
+    "citation_short": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Enteric Fermentation (domain GE).",
+    "citation_long": "FAO. FAOSTAT: Emissions — Agriculture: Enteric Fermentation (domain GE). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library."
+  },
+  "fao_qp": {
+    "citation_short": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Production: Livestock processed (domain QP).",
+    "citation_long": "FAO. FAOSTAT: Production: Livestock processed (domain QP). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library."
+  },
+  "fao_rp": {
+    "citation_short": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Pesticides Use (domain RP).",
+    "citation_long": "FAO. FAOSTAT: Land, Inputs and Sustainability: Pesticides Use (domain RP). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library."
+  },
   "faostat": {
     "citation_short": "Food and Agriculture Organization of the UN (FAOSTAT).",
     "citation_long": "Food and Agriculture Organization of the United Nations, FAOSTAT. Retrieved from https://www.fao.org/faostat. Compiled and redistributed by the Elkassabgi Data Library."
@@ -95,6 +115,10 @@ export const OWN_CITATIONS: Record<string, { citation_short: string; citation_lo
   "imf": {
     "citation_short": "International Monetary Fund (IMF).",
     "citation_long": "International Monetary Fund. Retrieved from https://data.imf.org. Compiled and redistributed by the Elkassabgi Data Library."
+  },
+  "maddison": {
+    "citation_short": "Groningen Growth and Development Centre (GGDC), University of Groningen — Maddison Project Database.",
+    "citation_long": "Maddison Project Database, version 2020. Bolt, Jutta and Jan Luiten van Zanden (2020), \"Maddison style estimates of the evolution of the world economy. A new 2020 update\". Retrieved from https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020. Compiled and redistributed by the Elkassabgi Data Library."
   },
   "noaa": {
     "citation_short": "NOAA National Centers for Environmental Information.",

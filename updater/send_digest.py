@@ -557,6 +557,30 @@ def paused_lines(entries, reason_of) -> list:
     return out + [""]
 
 
+def read_csv_drain_crashes(state_path: str) -> list:
+    """The rows of csv_drain_crash. A state file with no such table RAISES, as in read_csv_retry_queue."""
+    con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
+    try:
+        con.row_factory = sqlite3.Row
+        return [dict(r) for r in con.execute("SELECT * FROM csv_drain_crash ORDER BY source_id")]
+    finally:
+        con.close()
+
+
+def csv_drain_crash_lines(crashes, managed, gated, queue) -> list:
+    """One line for each csv_drain_crash row: at once, not after the BACKLOG's days. `managed`: the registry's ids (None:
+    not readable, so every id is kept). `gated`: _gated_ids(); None = name nothing. `queue`: read_csv_retry_queue(),
+    or None when it could not be read."""
+    from updater.health import csv_drain_crash_text                   # noqa: PLC0415
+    from updater.state import CSV_DRAIN_ALL                           # noqa: PLC0415
+    if crashes and gated is None:
+        return ["CSV RETRY DRAIN: it crashed. The sources are not named, because the withheld list could not be read; "
+                "the health check shows them."]
+    return [f"{r['source_id']}: {csv_drain_crash_text(r, queue)}" for r in crashes
+            if r["source_id"] == CSV_DRAIN_ALL
+            or ((managed is None or r["source_id"] in managed) and r["source_id"].lower() not in gated)]
+
+
 CSV_RETRY_DRAIN_NOT_RECORDED = ("Which sources the last leftover drain did not reach is NOT RECORDED in the state "
                                 "file (only the desktop pass log names them, 'not drained this pass'), so this "
                                 "report cannot say.")
@@ -1134,6 +1158,15 @@ def main() -> None:
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
     bad = [r for r in rows if r[1] not in ("ok", "no_change", "partial", "transient_fail")]
+    try:
+        _queue = read_csv_retry_queue(STATE)
+    except Exception:                                                 # noqa: BLE001 - the queue's own section says it
+        _queue = None
+    try:
+        _dcrash = csv_drain_crash_lines(read_csv_drain_crashes(STATE), managed, _gated_ids(), _queue)
+    except Exception as _de:                                          # noqa: BLE001
+        _dcrash = [f"csv retry drain: the crash records could not be read ({type(_de).__name__}) - whether a drain "
+                   f"crashed is unknown this morning"]
     # FALLBACK ROUTES and RESTING SOURCES: computed once, rendered in both bodies. Empty when no unit's newest run says
     # it. One read-only read of the runs history for both; an unreadable history is SAID, never an empty section. Each
     # section has its own try: a fault of one does not take the other out of the mail.
@@ -1271,6 +1304,8 @@ def main() -> None:
         lines.append(f"  !! {r[0]:20} {kind_of(r[4])[1]:8} {r[1]:15} tried={tried_age(r[5]):>8}{late_mark(r[0], r[5]):<13}{stuck_mark(r[0])}  err={str(r[4] or '')[:72]}")
     if attention or bad:
         lines.append("")
+    if _dcrash:                                 # directly below the attention rows
+        lines += ["  " + s for s in _dcrash] + [""]
     if progress:
         lines.append("  in progress (normal) - too large for one run; in its last run each attempted a part "
                      "of its work, nothing failed, and the health check found nothing else wrong (apart from a "
@@ -1367,12 +1402,17 @@ def main() -> None:
                 f'color:{grey};line-height:1.5;">{text}</div>')
 
     # The same sentences as the text body, at the top of the report: above the counts.
+    def warn_box(said) -> str:
+        return (f'<div style="margin:0 0 14px;padding:10px 12px;background:#fffbeb;'
+                f'border:1px solid #fde68a;border-left:4px solid {amber};border-radius:6px;'
+                f'font-size:13.5px;color:#111827;line-height:1.55;">'
+                + "<br>".join(esc(s) for s in said) + "</div>")
+
     not_saved_html = ""
     if not_saved:
-        not_saved_html = (f'<div style="margin:0 0 14px;padding:10px 12px;background:#fffbeb;'
-                          f'border:1px solid #fde68a;border-left:4px solid {amber};border-radius:6px;'
-                          f'font-size:13.5px;color:#111827;line-height:1.55;">'
-                          + "<br>".join(esc(s) for s in not_saved) + "</div>")
+        not_saved_html = warn_box(not_saved)
+    if _dcrash:                                 # its own box, above the counts too
+        not_saved_html += warn_box(_dcrash)
 
     notes_html = ""
     if orphans:

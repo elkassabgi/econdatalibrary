@@ -38,7 +38,7 @@ export function idbDatasetUrl(seriesId: string): string {
 // silently cutting a URL or an identifier is worse than a long line.
 export function headerRows(label: string, val: string | null | undefined): string {
   if (!val) return "";
-  const width = 65;                         // 78 minus "#  " and the 11-column label gutter
+  const width = 64;                         // 78 minus "#  " and the 11-column label gutter
   const out: string[] = [];
   let line = "";
   for (const word of String(val).replace(/\s+/g, " ").trim().split(" ")) {
@@ -47,6 +47,33 @@ export function headerRows(label: string, val: string | null | undefined): strin
   }
   if (line) out.push(line);
   return out.map((l, i) => `#  ${(i === 0 ? label + ":" : "").padEnd(11)}${l}\n`).join("");
+}
+
+// ETR (Ecological Threat Report). The 2025 edition has 172 countries and re-estimates every score; these 35 of our
+// 207 are not in it and keep the one value of the 2024 edition. Over the 164 countries whose name is the same in both
+// editions, the correlation of old and new 2024 scores is 0.94 overall, 0.73 for food and 0.41 for natural events
+// (compared 2026-12-23). So a ranking for 2024 that mixes the two groups compares two methods, and each series says so.
+// The other side of this list is COUNTRIES in updater/strategies/fetchers/etr.py.
+export const ETR_2024_EDITION_ONLY: ReadonlySet<string> = new Set([
+  "American Samoa", "Andorra", "Antigua and Barbuda", "Barbados", "Bermuda", "British Virgin Islands", "Cabo Verde",
+  "Cayman Islands", "Dominica", "Faroe Islands", "French Polynesia", "Greenland", "Grenada", "Guam", "Isle of Man",
+  "Liechtenstein", "Malta", "Marshall Islands", "Micronesia", "Nauru", "New Caledonia", "Northern Mariana Islands",
+  "Palau", "Puerto Rico", "Saint Kitts and Nevis", "Saint Lucia", "Saint Vincent and the Grenadines", "Samoa",
+  "San Marino", "Seychelles", "São Tomé and Príncipe", "Tonga", "Turks and Caicos Islands", "Tuvalu",
+  "Virgin Islands, U.S.",
+]);
+export const ETR_ENDED_NOTE =
+  "2024 edition, ended. This country is not in IEP's 2025 edition, which re-estimates every score with another " +
+  "method. Do not compare or rank this value with countries that are in the 2025 edition. IEP's 2024 file states no " +
+  "year: the date 2024 comes from its file name";
+export const ETR_NOTE =
+  "IEP re-estimates every score in each edition. 35 small states and territories are not in the 2025 edition and " +
+  "keep their value of the 2024 edition, dated 2024. Do not rank them together with this series; their files say " +
+  "\"2024 edition, ended\"";
+
+// etr ids are shaped etr:ETR:<indicator>:<country name>.
+export function etrNote(seriesId: string): string {
+  return ETR_2024_EDITION_ONLY.has(seriesId.split(":").slice(3).join(":")) ? ETR_ENDED_NOTE : ETR_NOTE;
 }
 
 // The idb caveat itself, so the text the users see and the text the test checks are one string.

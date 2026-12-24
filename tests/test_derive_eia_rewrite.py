@@ -53,6 +53,9 @@ class Rig:
         self.only_on_r2 = []
         mp.setattr(csv_proof, "unseen", lambda paths, bucket, root: list(self.only_on_r2))
         mp.setattr(csv_proof, "refuse_missing", self.refuse)
+        self.arrived = []
+        mp.setattr(csv_proof, "stock", lambda names, bucket, root: None)
+        mp.setattr(csv_proof, "arrived", lambda before, bucket: list(self.arrived))
         self.on_put = lambda key: None
 
         def put(_store, key, body):
@@ -190,6 +193,12 @@ def test_a_receipt_that_does_not_show_a_complete_run_clears_nothing(rig):
 def test_a_file_that_is_not_the_stored_one_is_refused(rig):
     rig.not_stored = ["differs: planted"]
     assert rig.run("--rewrite") == 2 and rig.put == {} and rig.owed()
+
+
+def test_a_store_file_that_comes_during_the_run_keeps_the_debt(rig, capsys):
+    rig.arrived = ["clean_full/eia/NEW.parquet"]
+    assert rig.run("--rewrite") == 1 and rig.owed() and rig.calls == []
+    assert "NEW.parquet" in capsys.readouterr().out
 
 
 def test_a_store_file_that_is_only_on_r2_is_refused(rig, capsys):
