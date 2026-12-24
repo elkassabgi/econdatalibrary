@@ -168,8 +168,10 @@ $env:PYTHONDONTWRITEBYTECODE = '1'
 # out every source of this machine (updater/health.py execution_location). The .env file cannot change a value set here.
 $env:AQUEDUCT_BACKEND = 'selfhost'
 # One number for all parts of this run. The health gate and the mail take a value result with this number only, so a
-# check that never started cannot show the result of an earlier try.
+# check that never started cannot show the result of an earlier try. GITHUB_RUN_ID would go before it (value_check.this_run),
+# and an inherited one would give two tries one number.
 $env:AQUEDUCT_GATE_RUN = $stamp
+Remove-Item Env:GITHUB_RUN_ID -ErrorAction SilentlyContinue
 
 function Invoke-Part([string]$name, [string[]]$pyArgs, [double]$min) {
     # one child with its own limit -> {name, state, rc, minutes, limit_min, log}. state: ok (exit 0), red (exit 1, the
@@ -201,7 +203,7 @@ function Invoke-Part([string]$name, [string[]]$pyArgs, [double]$min) {
     try {
         if ((Test-Path -LiteralPath $err) -and (Get-Item -LiteralPath $err).Length -gt 0) {
             $e = Get-Content -LiteralPath $err -ErrorAction Stop
-            if ($r.state -eq 'red' -and ($e -match '^Traceback \(most recent call last\)|: No module named |: Error while finding module specification|^(Syntax|Indentation|Tab)Error: ')) { $r.state = 'unmeasured' }
+            if ($r.state -eq 'red' -and ($e -match '^Traceback \(most recent call last\)|python[^:]*: (No module named |Error while finding module specification)|^(Syntax|Indentation|Tab)Error: ')) { $r.state = 'unmeasured' }
             Add-Content -LiteralPath $log -Value (@('---- stderr ----') + $e) -ErrorAction Stop
         }
         Remove-Item -LiteralPath $err -Force -ErrorAction SilentlyContinue

@@ -122,6 +122,17 @@ def _gate_verdict(health_path, now, not_before=None):
         return None, None, f"the health check's verdict could not be read ({repr(e)[:120]})"
 
 
+def _values_words(selfhost, rep) -> str:
+    """What the health gate's row says about the value check, which can make the gate red without any failing source. Its
+    own text is not repeated here: it can name sources, and it has its own lines in the mail."""
+    from updater import desktop_passes                                # noqa: PLC0415
+    state = next((p.get("state") for p in selfhost.get("parts") or [] if p.get("name") == desktop_passes.VALUE_PART), "ok")
+    text = str((rep or {}).get("value_check") or "")
+    if state not in ("ok", "red") or "DID NOT RUN" in text:
+        return "values NOT CHECKED (see the value check in this mail)"
+    return "the value check is not clean (see its lines in this mail)" if text else ""
+
+
 def gate_attention_rows(selfhost, health_path, now, listed) -> list:
     """AFTER T0: the rows of the FIRST list ("Needs attention") for the health gate, as (name, verdict, data through,
     detail). [] before T0 and when the gate passed.
@@ -147,16 +158,17 @@ def gate_attention_rows(selfhost, health_path, now, listed) -> list:
             return [(name, "NOT MEASURED", None, f"it gave no answer today ({state or 'no result'}): which sources fail "
                                                  f"it is not known")]
         rep, _made, why = _gate_verdict(health_path, now, _utc(selfhost.get("started")) or now)
+        values = _values_words(selfhost, rep)
         if rep is None:
-            return [(name, "RED", None, f"which sources fail it is not known: {why}")]
+            return [(name, "RED", None, f"{values + '; ' if values else ''}which sources fail it is not known: {why}")]
         from updater.health import gate_failures                      # noqa: PLC0415
         failing = {line.split(None, 1)[1].strip() for line in gate_failures(rep)}
         if not failing:
-            return [(name, "RED", None, "its verdict names no failing source: read its log")]
+            return [(name, "RED", None, values or "its verdict names no failing source: read its log")]
         named, withheld = _split_withheld(sorted(failing))
         own = [r for r in rep["sources"] if r["source"] in named and r["source"] not in listed]
         out = [(name, "RED", None,
-                f"{len(failing)} source(s) fail it: {len(own)} in the next rows, {len(named) - len(own)} in this list by "
+                f"{values + '; ' if values else ''}{len(failing)} source(s) fail it: {len(own)} in the next rows, {len(named) - len(own)} in this list by "
                 f"another row" + (f", {withheld} not named" if withheld else ""))]
         for r in own:
             def days(key):

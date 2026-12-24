@@ -207,6 +207,21 @@ def test_the_gates_rows_in_the_cases_that_are_easy_to_lose(tmp_path, monkeypatch
     assert sd.gate_attention_rows(None, path, now, set()) == [], "before T0 the red workflow says it"
 
 
+@pytest.mark.parametrize("state, text, want", [
+    ("ok", None, "names no failing source"), ("red", "VALUE CHECK: first run", "is not clean"), ("hung", None, "values NOT CHECKED"),
+    ("ok", "VALUE CHECK: DID NOT RUN (no result was found).", "values NOT CHECKED")])
+def test_the_gates_row_says_when_the_value_check_made_it_red(tmp_path, monkeypatch, state, text, want):
+    monkeypatch.setattr(sd, "_split_withheld", lambda ids: (ids, 0))
+    path, doc = tmp_path / "health.json", _doc("red")
+    doc["parts"].insert(0, _part(dp.VALUE_PART, state))
+    for row, first in (({"source": "ecb", "health": "OK"}, want), ({"source": "ecb", "health": "RED-DATA"}, "1 source(s) fail it")):
+        _verdict(tmp_path, row)
+        path.write_text(json.dumps({**json.loads(path.read_text()), "value_check": text}))
+        got = sd.gate_attention_rows(doc, str(path), dt.datetime.now(UTC), set())
+        assert first in got[0][3] and (want in got[0][3] or want == "names no failing source"), got[0]
+        assert "first run" not in got[0][3], "the text of the check is not repeated: it can name sources"
+
+
 @pytest.mark.parametrize("name", [dp.GATE_PART, dp.VALUE_PART])
 def test_the_parts_have_the_runners_names(name):
     with open(os.path.join(ROOT, "tools", "selfhost", "run_daily_gate.ps1"), encoding="utf-8") as fh:

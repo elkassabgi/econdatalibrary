@@ -34,7 +34,7 @@ with open(os.path.join(root, "calls.txt"), "a") as fh:
 with open(os.path.join(root, "backend.txt"), "a") as fh:
     fh.write(part + "=" + os.environ.get("AQUEDUCT_BACKEND", "(none)") + chr(10))
 with open(os.path.join(root, "runs.txt"), "a") as fh:
-    fh.write(part + "=" + os.environ.get("AQUEDUCT_GATE_RUN", "(none)") + chr(10))
+    fh.write(part + "=" + os.environ.get("AQUEDUCT_GATE_RUN", "(none)") + os.environ.get("GITHUB_RUN_ID", "") + chr(10))
 with open(os.path.join(root, "plan.json")) as fh:
     plan = json.load(fh).get(part, 0)
 if plan in ("cloudflare", "resend", "failed", "skipped"):
@@ -46,6 +46,9 @@ if plan in ("cloudflare", "resend", "failed", "skipped"):
     sys.exit(0 if sent else 3)
 if plan == "hang":
     time.sleep(600)
+if plan == "library line":
+    sys.stderr.write("some_library: No module named speedups" + chr(10))
+    sys.exit(1)
 if plan == "crash":
     raise RuntimeError("planted")
 sys.exit(plan)
@@ -74,6 +77,8 @@ def test_every_program_that_the_runner_starts_is_in_this_tree():
     started += [p.replace("\\", "/") for p in re.findall(r"'(tools\\[\w\\]+\.py)'", src)]
     assert len(started) == 5, started
     assert [p for p in started if not os.path.isfile(os.path.join(ROOT, p))] == []
+    with open(os.path.join(ROOT, "updater", "value_check.py"), encoding="utf-8") as fh:
+        assert "AQUEDUCT_GATE_RUN" in fh.read(), "a version that ignores the run number can show an earlier result as today's"
 
 
 def test_all_the_limits_together_end_before_the_heartbeat_wants_the_mail():
@@ -194,7 +199,7 @@ def test_every_part_gets_the_self_hosted_backend_whatever_the_runner_inherited(w
 
 
 @windows
-@pytest.mark.parametrize("how, state", [(1, "red"), (2, "unmeasured"), ("crash", "unmeasured"), ("hang", "hung"),
+@pytest.mark.parametrize("how, state", [(1, "red"), ("library line", "red"), (2, "unmeasured"), ("crash", "unmeasured"), ("hang", "hung"),
                                         ("no file", "unmeasured"), ("bad syntax", "unmeasured")])
 def test_no_answer_of_the_value_check_stops_the_other_parts(world, how, state):
     program = world.dir / "updater" / "value_check.py"
@@ -224,7 +229,7 @@ def test_a_red_health_gate_is_recorded_as_such_beside_a_good_value_check(world):
 @windows
 def test_all_parts_of_a_run_have_one_number_and_the_next_run_has_another(world):
     world.plan(mail="crash", plain="failed")
-    world.run("2027-01-05T20:00:00Z", env={"AQUEDUCT_GATE_RUN": "inherited"})
+    world.run("2027-01-05T20:00:00Z", env={"AQUEDUCT_GATE_RUN": "inherited", "GITHUB_RUN_ID": "77"})
     world.plan()
     world.run("2027-01-05T22:00:00Z")
     seen = (world.dir / "runs.txt").read_text().split()
