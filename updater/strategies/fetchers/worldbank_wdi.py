@@ -79,6 +79,7 @@ BULK_DAYS = 400                      # read it again after this time also withou
 BULK_TRIES = 3
 BULK_MIN_SHARE = 0.9                 # of the rows that we hold; a file with fewer is not merged
 BULK_CHUNK = 500_000
+SAME = 1e-9                          # the file has fewer digits than the API: a value this near keeps its stored form
 
 
 class BulkFault(Exception):
@@ -90,6 +91,8 @@ def _get_bulk(seen: str | None, dest: str) -> str | None:
     for attempt in range(BULK_TRIES):
         try:
             with requests.get(BULK_URL, headers=UA, stream=True, timeout=(30, 300)) as r:
+                if r.status_code >= 500 or r.status_code == 429:
+                    raise requests.HTTPError(f"HTTP {r.status_code}")
                 if r.status_code != 200:
                     raise BulkFault(f"HTTP {r.status_code}")
                 mark = r.headers.get("Last-Modified")
@@ -150,6 +153,21 @@ def _bulk_to_parquet(zip_path: str, out_path: str) -> tuple[int, set]:
     return total, codes
 
 
+def _keep_digits(rows: str, stored: str, out: str, tmp: str) -> None:
+    """The rows of the file into `out`; a value that differs from ours only in the last digits stays as we have it."""
+    import duckdb                                                    # noqa: PLC0415
+    con = duckdb.connect(config={"memory_limit": "4GB", "temp_directory": tmp})
+    try:
+        con.execute(f"""COPY (SELECT series_key, obs_date,
+            CASE WHEN abs(o.value - n.value) <= {SAME} * abs(n.value) THEN o.value ELSE n.value END AS value
+            FROM read_parquet(?) n LEFT JOIN read_parquet(?) o USING (series_key, obs_date)) TO '{out.replace("'", "''")}'
+            (FORMAT parquet, COMPRESSION zstd)""", [rows, stored])
+    except duckdb.Error as e:
+        raise BulkFault(f"compare with the store: {type(e).__name__}: {str(e)[:120]}") from e
+    finally:
+        con.close()
+
+
 def _from_bulk(out_dir: str, path: str, tally: Tally) -> Result:
     """The whole pass from the one file. Raises BulkFault before anything is merged."""
     rec = WholeRecord(out_dir, BULK_DAYS)
@@ -157,7 +175,7 @@ def _from_bulk(out_dir: str, path: str, tally: Tally) -> Result:
         raise BulkFault(rec.fault)
     before = blob.row_count(path)
     seen = None if rec.due(BULK) else rec.items[BULK].get("mark")
-    with tempfile.TemporaryDirectory(dir=out_dir, prefix="_bulk_", ignore_cleanup_errors=True) as tmp:
+    with tempfile.TemporaryDirectory(prefix="wdi_bulk_", ignore_cleanup_errors=True) as tmp:
         mark = _get_bulk(seen, os.path.join(tmp, BULK))
         if mark is None:
             tally.not_listed(SOURCE, rec.items[BULK].get("gone") or [])
@@ -170,8 +188,16 @@ def _from_bulk(out_dir: str, path: str, tally: Tally) -> Result:
             raise BulkFault(f"{n_new:,} rows in the file, {before:,} in the store")
         print(f"[{SOURCE}] {BULK} of {mark}: {n_new:,} values, {len(codes):,} indicators", flush=True)
         held = HeldKeys(path, 2).all()
-        n, last, changed = merge.merge_and_write_bounded(path, new_path=rows, dedup_keys=DEDUP, report_changed_keys=True,
-                                                         changed_keys_cap=n_new)
+        stored, is_tmp = blob.local_copy(path) if before else (None, False)
+        try:
+            if stored:
+                _keep_digits(rows, stored, os.path.join(tmp, "same.parquet"), tmp)
+                rows = os.path.join(tmp, "same.parquet")
+            n, last, changed = merge.merge_and_write_bounded(path, new_path=rows, dedup_keys=DEDUP, report_changed_keys=True,
+                                                             changed_keys_cap=n_new, stored_copy=stored)
+        finally:
+            if stored and is_tmp:
+                os.remove(stored)
     gone = sorted(p.split(":", 1)[1] for p in held if p.startswith("WDI:") and p.split(":", 1)[1] not in codes)
     rec.book([BULK], mark, gone=gone)
     tally.not_listed(SOURCE, gone)

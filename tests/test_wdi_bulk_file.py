@@ -34,11 +34,12 @@ def bank(tmp_path, monkeypatch):
                              "obs_date": pa.array([dt.date(1960, 12, 31), dt.date(2024, 12, 31), dt.date(1960, 12, 31)]),
                              "value": [1.0, 2.0, 3.0]}), path)
 
-    class Answer:
-        status_code = 200
+    monkeypatch.setattr(m.tempfile, "tempdir", str(tmp_path / "work"))
+    (tmp_path / "work").mkdir()
 
+    class Answer:
         def __init__(self, b):
-            self.b = b
+            self.b, self.status_code = b, b.codes.pop(0) if b.codes else 200
             self.headers = {"Last-Modified": b.mark, "Content-Length": str(len(b.body) + b.cut)}
 
         def __enter__(self):
@@ -52,7 +53,7 @@ def bank(tmp_path, monkeypatch):
             yield self.b.body
 
     class Bank:
-        mark, cut, read, api = "Fri, 18 Dec 2026", 0, 0, 0
+        mark, cut, read, api, codes = "Fri, 18 Dec 2026", 0, 0, 0, []
 
         def lines(self, *lines, member=m.BULK_MEMBER, head=HEAD):
             p = tmp_path / "make.zip"
@@ -87,7 +88,21 @@ def test_a_correction_of_1960_arrives_and_its_csv_is_named(bank):
     assert res.status == "ok" and bank.api == 0 and res.changed_keys == {"A.B": "2024-12-31", "A.C": "1960-12-31"}, res
     assert bank.values() == {("WDI:A.B:USA", 1960): 1.5, ("WDI:A.B:USA", 2024): 2.0, ("WDI:A.B:FRA", 2024): 4.0,
                              ("WDI:A.C:FRA", 1960): 6.0, ("WDI:GONE:USA", 1960): 3.0}, "no row leaves"
-    assert "list note: 1 held" in res.error and not [p for p in bank.dir.iterdir() if p.name.startswith("_bulk_")]
+    assert "list note: 1 held" in res.error and not list((bank.dir / "work").iterdir())
+
+
+def test_a_value_with_fewer_digits_is_no_change(bank):
+    bank.lines('"US","USA","a","A.B","1.0000000000001","2.00001"', '"US","USA","a","GONE","3",""', '"US","USA","z","ZERO","0",""')
+    res = bank.run()
+    assert bank.values()[("WDI:A.B:USA", 1960)] == 1.0 and bank.values()[("WDI:A.B:USA", 2024)] == 2.00001
+    assert merge.change_report()["revised_rows"] == 1 and res.changed_keys == {"A.B": "2024-12-31", "ZERO": "1960-12-31"}, res
+
+
+def test_a_server_fault_is_tried_again_and_a_refusal_is_not(bank):
+    bank.codes = [503, 502]
+    assert bank.run().status == "ok" and bank.api == 0
+    bank.codes, bank.mark = [403], "Fri, 25 Dec 2026"
+    assert "HTTP 403" in bank.run().error and bank.api == 1
 
 
 def test_the_same_date_is_not_read_again_and_a_new_date_is(bank):
