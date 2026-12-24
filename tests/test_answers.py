@@ -102,6 +102,30 @@ def test_a_pass_that_wrote_something_is_left_alone(server, res, wrote):
     judge(server, ["/404/a"], res, wrote=wrote)
 
 
+@pytest.mark.parametrize("res", [
+    Result(status="partial", obs=9, new_vintage="v", error="1/3 sub-unit(s) transient-failed; will retry [a]", series_cursors={"k": "2026-01-01"}),
+    Result(status="no_change", obs=9, new_vintage="v", changed_keys={"k": None}),
+    Result(status="partial", obs=9, new_vintage="v", csv_batch={"written": ["x"], "owed": {}}),
+    Result(status="no_change", obs=9, new_vintage="v", build_receipt="b"),
+    Result(status="no_change", obs=9, new_vintage="v", cursor_cap_hit=True)])
+def test_a_result_that_hands_over_owed_work_is_kept_and_named(server, res):
+    before = (res.series_cursors, res.changed_keys, res.csv_batch, res.build_receipt, res.cursor_cap_hit)
+    judge(server, ["/400/a", "/400/b"], res)
+    assert before == (res.series_cursors, res.changed_keys, res.csv_batch, res.build_receipt, res.cursor_cap_hit)
+    assert res.status == "partial" and "2/2 sub-unit(s) REFUSED" in res.error
+    assert health._stuck_class("partial", res.error) == "fail", "the sentence stands after the text of the pass and is still read"
+
+
+def test_cursors_of_a_quiet_pass_are_no_debt(server):
+    with pytest.raises(DefinitiveError, match="the pass itself said: no new rows, 3 kept"):
+        judge(server, ["/404/a"], Result(status="no_change", obs=9, new_vintage="v", error="no new rows; 3 kept", series_cursors={"k": "2026-01-01"}))
+
+
+def test_rule_b_is_printed_when_the_pass_wrote(server, capsys):
+    judge(server, ["/200/series"] + [f"/404/obs/{i}" for i in range(3)], Result(status="ok", obs=1, new_vintage="v"), wrote=True)
+    assert "rule B" in capsys.readouterr().out
+
+
 def test_a_pass_without_a_request_is_left_alone(server):
     judge(server, [])
 
@@ -256,6 +280,21 @@ def test_a_quiet_day_stays_no_change(run, server):
         ask(f"{server}/200/a")
         return Result(status="no_change", obs=100, new_vintage=DATE_TAIL, error="no new rows")
     assert run(update)[0] == "no_change"
+
+
+def test_an_owed_csv_of_an_earlier_pass_reaches_the_csv_step(run, server, monkeypatch):
+    """census: the Result names a table that an earlier pass changed, while every flow of today is refused."""
+    seen = []
+    monkeypatch.setattr(orchestrate, "_derive_changed_csvs", lambda unit, res, blob, store: (seen.append(dict(res.series_cursors)), ([], None, [], {}))[1])
+
+    def update(unit, since):
+        t = _common.Tally()
+        for i in range(3):
+            ask(f"{server}/400/{i}")
+            t.transient_unit(f"flow{i}: HTTP 400")
+        return _common.finalize(t, 100, "2026-01-01", source="who_hwf", series_cursors={"owed_table": "2026-01-01"})
+    status, _row, note = run(update)
+    assert status == "partial" and "3/3 sub-unit(s) REFUSED" in note and seen == [{"owed_table": "2026-01-01"}]
 
 
 # ---- the other sentence of a pass without a row -----------------------------------------------------

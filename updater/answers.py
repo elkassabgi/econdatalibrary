@@ -16,7 +16,8 @@ RULE B, only a printed line (since 2026-12-24, for seven daily passes; then a pe
 path were refused and none there was good. See PATHS.
 
 WHAT IT DOES NOT CATCH. A dead address that sends us to a home page: 200 is good here. A probe before the pass (detect_change) that gives
-the same token for ever. One dead item among good ones: Tally.missing_unit. Jobs that do not run through the orchestrator."""
+the same token for ever. One dead item among good ones: Tally.missing_unit. Jobs that do not run through the orchestrator. A pass that asked
+only a helper host (HELPER_HOSTS), not the publisher."""
 from __future__ import annotations
 
 import collections
@@ -110,28 +111,34 @@ class Watch:
         return [("/".join(p), nodes[p][0]) for p in dead if p[:-1] not in dead]
 
     def judge(self, unit, res, wrote: bool) -> None:
-        """Rule A raises. Rule B and a move to another host print one line each."""
+        """Rule A raises, or marks the Result when that hands over work of an earlier pass. Rule B and a move to another host print one
+        line each, also when the pass is ok."""
         name = unit.key
         good, refused, busy = self.n("good"), self.n("refused"), self.n("busy")
         for a, b in sorted(self.moved.items()):
             print(f"[answers] {name}: {a} sends us to {b}", flush=True)
+        if self.source not in REFUSED_IS_NORMAL:
+            for path, n in self.dead_paths():
+                print(f"[answers] {name}: rule B, print only - would be refused: {n} different addresses below {path}, none good "
+                      f"({self.text()})", flush=True)
         if wrote or res.status not in ("no_change", "partial"):
             return
         bad = [p for p, kinds in self.paths.items() if "refused" in kinds]
         if refused and not good and len(bad) >= (FEW_PATHS if self.source in REFUSED_IS_NORMAL else 1):
-            if busy > refused:
-                raise TransientError(f"{self.source}: no good answer in this pass ({self.text()}); stored data kept")
             what = "the address is dead or moved" if self.codes["refused", 404] + self.codes["refused", 410] > refused / 2 \
                 else "the publisher refuses our requests"
             first = "/".join(min(bad))[:120]
             print(f"[answers] {name}: refused; the pass itself said {res.status}: {res.error}", flush=True)
             # "N/N sub-unit(s) REFUSED" is what health._STUCK_ALL_FAILED reads: such a pass is a failed day, not a good one.
-            raise DefinitiveError(f"{self.source}: {len(bad)}/{len(bad)} sub-unit(s) REFUSED - no good answer in this pass ({self.text()}), "
-                                  f"first {first}: {what}; stored data kept")
-        if self.source not in REFUSED_IS_NORMAL:
-            for path, n in self.dead_paths():
-                print(f"[answers] {name}: rule B, print only - would be refused: {n} different addresses below {path}, none good "
-                      f"({self.text()})", flush=True)
+            says = f"no good answer in this pass ({self.text()}); stored data kept" if busy > refused else (
+                f"{len(bad)}/{len(bad)} sub-unit(s) REFUSED - no good answer in this pass ({self.text()}), first {first}: {what}; stored data kept")
+            said = f"the pass itself said: {str(res.error)[:200].replace('; ', ', ')}" if res.error else ""
+            # census gives CSVs that an EARLIER pass owes in its Result, whatever the publisher answers today, and takes its mark
+            # away. An exception would lose them. A no_change Result with cursors only owes nothing: no CSV was made from it before.
+            if res.changed_keys or res.cursor_cap_hit or res.csv_batch or res.build_receipt or (res.series_cursors and res.status == "partial"):
+                res.status, res.error = "partial", (said + "; " if said else "") + says
+                return
+            raise (TransientError if busy > refused else DefinitiveError)(f"{self.source}: {says}" + (f"; {said}" if said else ""))
 
 
 def _count(seen, *a) -> None:

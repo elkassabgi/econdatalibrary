@@ -689,8 +689,8 @@ def _stuck_ts(s):
 def _stuck_all_failed(note) -> bool:
     if any(seg.startswith(REST_NOTE) for seg in str(note).split("; ")):
         return False
-    m = _STUCK_ALL_FAILED.search(note)
-    return bool(m) and m.group(1) == m.group(2) or bool(_STUCK_ALL_EMPTY.search(note))
+    # each such sentence is read: updater/answers.py puts its own after the text of the pass
+    return any(m.group(1) == m.group(2) for m in _STUCK_ALL_FAILED.finditer(str(note))) or bool(_STUCK_ALL_EMPTY.search(str(note)))
 
 
 def _stuck_class(status, note) -> str:
