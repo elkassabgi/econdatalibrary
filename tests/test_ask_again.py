@@ -77,12 +77,20 @@ def test_a_failed_attempt_also_counts_as_a_look():
 @pytest.mark.parametrize("kw,word", [
     (dict(cost=None), "not known"), (dict(cost=601.0), "10 min"), (dict(n_units=3), "3 units"),
     (dict(statuses=["ok", "partial"]), "did not finish"), (dict(statuses=["killed_external"]), "did not finish"),
-    (dict(config_={"window_stop": True}), "window"), (dict(sid="imf_x"), "regular schedule only")])
+    (dict(config_={"window_stop": True}), "window"), (dict(sid="imf_x"), "regular schedule only"),
+    (dict(sid="adb"), "a person starts"), (dict(sid="ember"), "a person starts")])
 def test_a_unit_that_may_not_be_asked_is_held_with_its_reason_and_its_regular_date(kw, word):
     a = _look(**kw)
     assert a["verdict"] == "held" and word in a["why_not"]
     assert a["next"] == T0 - dt.timedelta(days=100) + dt.timedelta(days=328.5)
     assert _look(status="ok", newest="2026-12-20", **kw) is None, "a unit that is not quiet is not in the list"
+
+
+def test_adb_waits_for_its_step_by_its_cadence_too():
+    """Its last success is of 2026-08-11. With `monthly` it is due at once, and the hold of this module is for units that are not due."""
+    from updater import registry
+    entry = next(e for e in registry.load()["sources"] if e["source_id"] == "adb")
+    assert "adb" not in ask_again.NEEDS_STEP or entry["cadence"] == "annual"
 
 
 def test_the_limit_itself_is_allowed():
