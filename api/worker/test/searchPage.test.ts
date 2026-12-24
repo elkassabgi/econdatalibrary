@@ -30,7 +30,7 @@ async function search(body: unknown, state = {}, more?: unknown, before = "") {
   const ctx = vm.createContext({ document, URLSearchParams, API: "https://x", PAGE: 50, selected: new Map(),
     state: { q: "nonfarm payrolls", source: "", freq: "", offset: 0, total: 0, loading: false, ...state },
     fetch: async () => ({ ok: true, status: 200, json: async () => body }) });
-  await vm.runInContext(`${code}\n${before}\nrunSearch(true)`, ctx);
+  await vm.runInContext(`${code}\nlet ready;\n${before}\nPromise.resolve(ready).then(()=>runSearch(true))`, ctx);
   if (more) { body = more; await vm.runInContext("state.offset+=PAGE; runSearch(false)", ctx); }
   const rows = el("rows").children.map((r) => ({ id: /<div class="sid">([^<]*)</.exec(r.innerHTML)![1], suggested: r.innerHTML.includes(">Suggested<") }));
   marked = el("rows").children.filter((r) => r.innerHTML.includes(">Data warning: see above<")).map((r) => /<div class="sid">([^<]*)</.exec(r.innerHTML)![1]);
@@ -78,8 +78,12 @@ test("download page: each different warning stands once above the table, and onl
   assert.equal(two.html.split("Made part.").length, 2, "load more does not say it again");
   assert.ok(two.html.includes("Other."), "a second text of the same source is not lost");
   assert.equal((await box({ total: 1, results: [row("aa:1")] }, {}, undefined, "showNotices([{source:'bb',data_warning:'Of the search before.'}],false)")).html, "", "a new search clears the box");
-  const none = "sourceRow.set('bb',{source:'bb',data_warning:'Whole.'})";
-  assert.match((await box({ total: 0, results: [] }, { source: "bb" }, undefined, none)).html, /<b>bb:<\/b> Whole\./, "a chosen source with no rows");
+  const none = cut(DOWNLOAD, "async function loadSources(){", "// deep link:") + `const api=fetch;
+    fetch=async()=>({json:async()=>({sources:[{source:'bb',data_warning:'Whole.',series_warnings:[{series:7,warning:'Part.'}]},{source:'dd',series_warnings:[{series:8,warning:'Only part.'}]},{source:'cc'}]})});
+    ready=loadSources().then(()=>{fetch=api});`;
+  assert.match((await box({ total: 0, results: [] }, { source: "bb" }, undefined, none)).html, /<b>bb:<\/b> Whole\.<\/div><div><b>bb, 7 of its series:<\/b> Part\./, "a chosen source with no rows");
+  assert.match((await box({ total: 0, results: [] }, { source: "dd" }, undefined, none)).html, /^<div><b>dd, 8 of its series:<\/b> Only part\./);
+  assert.equal((await box({ total: 0, results: [] }, { source: "cc" }, undefined, none)).html, "", "control");
   assert.equal((await box({ total: 1, results: [row("bb:1")] }, { source: "bb" }, undefined, none)).html, "");
 });
 
@@ -104,6 +108,8 @@ test("catalogue page, other languages: suggested first and once, each data warni
   assert.equal(count, "2 series");
   const some = await run({ total: 4, results: [row("bb:1", w), row("bb:2", { data_warning: "Part.", data_warning_scope: "series" }), row("bb:3", { data_warning: "Part.", data_warning_scope: "series" }), row("bb:4")] });
   assert.ok(some.html.includes("<b>bb:</b> Data warning: made") && some.html.includes("<b>bb:2, bb:3:</b> Part.</div>"), "two texts of one source, and the series of the second");
+  const many = await run({ total: 12, results: Array.from({ length: 12 }, (_, i) => row(`bb:${i}`, { data_warning: "Part.", data_warning_scope: "series" })) });
+  assert.ok(many.html.includes(", bb:9 and 2 more:</b> Part."), "ten names, then the number");
   const plain = await run({ total: 1, results: [row("aa:1")] });
   assert.doesNotMatch(plain.html, /Suggested|role="alert"/);
   assert.match((await run({ total: 0, results: [] })).html, /No series match/);

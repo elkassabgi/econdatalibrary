@@ -4099,7 +4099,7 @@ async function renderApi(){
    if(s.data_warning_scope) w.ids.push(s.series_id);
    warned.set(k,w);
   }
-  const out=[...warned.values()].map(w=>'<div class="callout meta" role="alert"><b>'+esc(w.ids.length?w.ids.join(', '):w.who)+':</b> '+esc(w.text)+'</div>').join('')+rows.map(s=>{
+  const out=[...warned.values()].map(w=>'<div class="callout meta" role="alert"><b>'+esc(w.ids.length?w.ids.slice(0,10).join(', ')+(w.ids.length>10?' and '+(w.ids.length-10)+' more':''):w.who)+':</b> '+esc(w.text)+'</div>').join('')+rows.map(s=>{
    const src=(s.series_id||'').split(':')[0];
    return '<a class="card" href="'+esc(src)+'.html"><div class="cid">'+esc(s.series_id)+'</div>'+
     '<h3>'+esc(s.title)+'</h3>'+

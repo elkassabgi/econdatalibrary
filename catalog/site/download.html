@@ -442,7 +442,7 @@ document.getElementById('fsource').addEventListener('change',e=>{ state.source=e
 document.getElementById('ffreq').addEventListener('change',e=>{ state.freq=e.target.value; state.offset=0; runSearch(true); });
 
 // The API gives a data warning with each series that has one. Each different text stands once above the table; the rows are marked.
-const noted=new Set(), sourceRow=new Map();   // sourceRow: the entry of each source in /v1/sources
+const noted=new Set(), sourceRow=new Map();   // sourceRow: the warnings of each source in /v1/sources
 function showNotices(rows, reset){
   const el=document.getElementById('srcnotice');
   if(reset){ el.innerHTML=''; noted.clear(); }
@@ -474,7 +474,7 @@ async function runSearch(reset){
     if(reset) state.picked=new Set(picked.map(x=>x.series_id));   // kept for "load more": such a row is on the page already
     results=results.filter(x=>!state.picked.has(x.series_id));
     const shown=picked.concat(results);
-    showNotices(shown.length||!sourceRow.has(state.source)?shown:[sourceRow.get(state.source)], reset);   // a chosen source with no rows still says its warning
+    showNotices(shown.length?shown:sourceRow.get(state.source)||[], reset);   // a chosen source with no rows still says its warnings
     renderRows(picked, reset, 'Suggested');
     renderRows(results, reset&&!picked.length);
     meta.textContent = (picked.length?`${picked.length} suggested, listed first. `:'')+(d.total_is_lower_bound?'At least ':'')+state.total.toLocaleString()+' series match'+(state.freq?` (showing ${state.freq}-frequency on this page)`:'')+` · showing ${Math.min(state.offset+PAGE,state.total).toLocaleString()}`;
@@ -669,7 +669,8 @@ async function loadSources(){
     const list=(d.sources||d.results||d||[]); const sel=document.getElementById('fsource');
     const arr=Array.isArray(list)?list:Object.keys(list);
     arr.map(s=>typeof s==='string'?s:(s.source||s.id||s.source_id)).filter(Boolean).sort().forEach(s=>{ const o=document.createElement('option'); o.value=s; o.textContent=s; sel.appendChild(o); });
-    for(const s of arr) if(s&&s.source) sourceRow.set(s.source,{source:s.source,data_warning:s.data_warning});
+    for(const s of arr) if(s&&s.source) sourceRow.set(s.source,[...(s.data_warning?[{source:s.source,data_warning:s.data_warning}]:[]),
+      ...(s.series_warnings||[]).map(w=>({source:`${s.source}, ${w.series} of its series`,data_warning:w.warning}))]);
     if(state.source) sel.value=state.source; // reflect a deep-linked ?source=
   }catch(_){}
 }

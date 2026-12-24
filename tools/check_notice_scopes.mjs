@@ -26,6 +26,7 @@ async function asked(id) {
 async function main() {
   const file = JSON.parse(readFileSync(a.file ?? here("../catalog/source_notices.json"), "utf8"));
   const hidden = await hiddenBy(readFileSync(a.withheld ?? here("../api/worker/withheld.json"), "utf8"));
+  console.log(`list of withheld series: ${a.withheld ?? "api/worker/withheld.json of this checkout (the list in use can be newer: --withheld)"}`);
   for (const f of faults(file, hidden)) say("WRONG", f);
   if (wrong) return;
   if (!a.db) throw new Error("--db is missing");
@@ -34,6 +35,7 @@ async function main() {
   const range = db.prepare("SELECT series_id FROM series WHERE series_id >= ? AND series_id < ?");
   const scoped = Object.entries(file).flatMap(([source, e]) => [e].flat().map((n, i) => ({ source, n, name: `${source}, notice ${i + 1}` }))).filter((x) => x.n.scope);
   for (const { source, n, name } of scoped) {
+    if (!range.get(`${source}:`, `${source};`)) { say("NOT MEASURED", `${name}: this catalogue file has no series of the source`); continue; }
     const ids = n.scope.ids ?? [], lost = ids.filter((id) => !has.get(id));
     const found = new Set(ids.filter((id) => !lost.includes(id)));
     for (const id of lost.slice(0, 20)) say("WRONG", `${name}: ${id} is not in the catalogue`);

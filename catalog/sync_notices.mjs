@@ -5,7 +5,7 @@
 //
 // A source has one notice or a list of them. A notice: { title, text, action } for the whole source, and for a part of it also
 //   "scope": { "ids": [full public ids], "prefixes": [full public ids up to and with a colon] },   one of the two is enough
-//   "series": the number of series that the scope takes (tools/check_notice_scopes.py compares it with the catalogue).
+//   "series": the number of series that the scope takes (tools/check_notice_scopes.mjs compares it with the catalogue).
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,21 +26,22 @@ export async function hiddenBy(list) {
 /** Every fault of the file as a line of text; [] when it is good. `hidden` = hiddenBy(...). */
 export function faults(file, hidden) {
   const out = [];
-  for (const [source, entry] of Object.entries(file)) {
-    const list = Array.isArray(entry) ? entry : [entry];
+  for (const [name, entry] of Object.entries(file)) {
+    const source = name, list = Array.isArray(entry) ? entry : [entry];
     if (!list.length) out.push(`${source}: an empty list`);
     if (list.filter((n) => !n.scope).length > 1) out.push(`${source}: more than one notice for the whole source`);
     list.forEach((n, i) => {
       const bad = (why) => out.push(`${source}, notice ${i + 1}: ${why}`);
       for (const k of ["title", "text", "action"]) if (typeof n[k] !== "string" || !ASCII.test(n[k]) || n[k] !== n[k].trim()) bad(`${k} must be plain ASCII text in one line`);
       for (const k of only(n, ["title", "text", "action", "scope", "series"])) bad(`unknown field '${k}'`);
+      if (hidden(source + ":")) return bad("this source is not public");
       if (!("scope" in n)) { if ("series" in n) bad("'series' without a scope"); return; }
       const s = n.scope;
       if (typeof s !== "object" || s === null || Array.isArray(s)) return bad("scope must be an object");
       for (const k of only(s, ["ids", "prefixes"])) bad(`unknown field '${k}' in scope`);
       for (const k of ["ids", "prefixes"]) if (k in s && !(Array.isArray(s[k]) && s[k].length && s[k].every((x) => typeof x === "string"))) return bad(`scope.${k} must be a list with at least one text`);
       const ids = s.ids ?? [], prefixes = s.prefixes ?? [];
-      if (hidden(source + ":") || [...ids, ...prefixes].some(hidden)) return bad("the scope has a series that is not public; it is not named here");
+      if ([...ids, ...prefixes].some(hidden)) return bad("the scope has a series that is not public; it is not named here");
       if (!ids.length && !prefixes.length) bad("an empty scope");
       for (const x of [...ids, ...prefixes]) if (!x.startsWith(source + ":") || x.length === source.length + 1 || !ASCII.test(x)) bad(`'${x}' is not in this source`);
       for (const x of prefixes) if (!x.endsWith(":")) bad(`the prefix '${x}' must end with a colon; give the ids when there is no such border`);

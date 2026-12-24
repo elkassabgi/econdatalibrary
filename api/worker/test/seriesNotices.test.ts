@@ -129,7 +129,7 @@ test("the CSV: comment and response header for the series that is served, also u
 });
 
 const WITHHELD = JSON.stringify({ version: 1, ids: { "made:SECRET": { until: "operator" } } });
-const hidden = await hiddenBy(WITHHELD);
+const listed = await hiddenBy(WITHHELD), hidden = (id: string) => listed(id) || id.startsWith("closed:");
 
 test("the shipped file has no fault, and no series carries more text than a client's header limit allows", async () => {
   const file = JSON.parse(read("catalog/source_notices.json"));
@@ -161,6 +161,7 @@ test("the check of the file finds each planted fault, and never prints a series 
     ["not ASCII", { made: { ...N("x"), text: "caf\u00e9" } }, /plain ASCII/],
     ["number without a scope", { made: { ...N("x"), series: 3 } }, /without a scope/],
     ["two for the whole source", { made: [N("x"), N("y")] }, /more than one notice/],
+    ["a source that is not public", { closed: N("x") }, /this source is not public/],
     ["withheld series", part({ ids: ["made:A", "made:SECRET"] }, 2), /not public/],
   ];
   for (const [name, file, want] of cases) {
@@ -191,6 +192,11 @@ test("tools/check_notice_scopes.mjs: right, wrong and not measured are three dif
   ends(run({ prefixes: ["made:Q:"] }, 3), 1, /no series begins with made:Q:/);
   ends(run({ prefixes: ["made:H:"] }, 1), 0, /1 withheld series are not counted/);
   ends(run({ ids: ["made:SECRET"] }, 1), 1, /not public/);
+  assert.match(run({ ids: ["made:A"] }, 1)[1], /^list of withheld series: .*w\.json/);
+  const other = new DatabaseSync(at("o.db"));
+  other.exec("CREATE TABLE series (series_id TEXT PRIMARY KEY); INSERT INTO series VALUES ('made2:A')");
+  other.close();
+  ends(run({ ids: ["made:A"] }, 1, "--db", at("o.db")), 2, /NOT MEASURED .*no series of the source/);
   ends(run({ ids: ["made:A"] }, 1, "--db", at("none.db")), 2, /NOT MEASURED/);
   ends(run({ ids: ["made:A"] }, 1, "--withheld", at("none.json")), 2, /NOT MEASURED/);
   writeFileSync(at("bad.json"), "{}");
