@@ -171,7 +171,7 @@ def w(tmp_path, monkeypatch):
     monkeypatch.setattr(p, "in_backup_window", lambda _now: False)
     monkeypatch.setattr(p, "QUIET_FILE", str(tmp_path / "QUIET_PYTHON"))
     monkeypatch.setattr(p, "hang_limit", lambda _s: None)
-    monkeypatch.setattr(p, "LIMIT_MEASURED", "a test")
+    monkeypatch.setattr(p, "LIMIT_MEASURED", {"cbs_nl": "a test", "gus_dbw": "a test"})
     for src in p.SOURCES:
         (tmp_path / "work" / src).mkdir(parents=True)
         (tmp_path / "work" / src / "never_publish.txt").write_text("")
@@ -501,20 +501,23 @@ def test_a_small_table_has_a_limit_too(w, rows, changed, rc):
 
 def test_nothing_is_uploaded_before_the_limit_is_measured_and_the_list_of_a_person_exists(w, monkeypatch):
     w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
-    monkeypatch.setattr(p, "LIMIT_MEASURED", "")
+    monkeypatch.setattr(p, "LIMIT_MEASURED", {"gus_dbw": "a test"})          # the line of another source does not count
     with pytest.raises(SystemExit, match="not measured"):
         w.run("--apply")
     assert w.run() == 0, "a dry run is how it is measured"
-    monkeypatch.setattr(p, "LIMIT_MEASURED", "a test")
+    monkeypatch.setattr(p, "LIMIT_MEASURED", {"cbs_nl": "a test", "gus_dbw": "a test"})
     (w.work / "cbs_nl" / "never_publish.txt").unlink()
     with pytest.raises(SystemExit, match="never_publish"):
         w.run("--apply")
     assert w.store.log == []
 
 
-def test_the_shipped_limit_is_not_measured_yet():
-    """Change this test in the commit that sets the limit: LIMIT_MEASURED names the dry run and its output."""
-    assert p.LIMIT_MEASURED == ""
+def test_the_shipped_limit_is_the_measured_one():
+    """A change of a limit needs a new dry run: LIMIT_MEASURED names it, and this test changes in the same commit. gus_dbw
+    was not measured, so it is not uploaded."""
+    assert list(p.LIMIT_MEASURED) == ["cbs_nl"]
+    assert p.LIMIT_MEASURED["cbs_nl"].startswith("dry run of 2026-12-24")
+    assert (p.MAX_CHANGED, p.MIN_CHANGED, p.SMALL_SHARE) == (0.20, 100, 0.50)
 
 
 def test_the_receipt_holds_the_publishers_stamp(w):
