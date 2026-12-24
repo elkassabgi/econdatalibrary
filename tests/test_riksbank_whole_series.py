@@ -88,12 +88,16 @@ def test_a_series_that_did_not_come_whole_stays_owed(bank):
     bank.dead = {"A"}
     assert bank.run().status == "partial"
     bank.dead = set()
+    assert bank.run().status == "no_change" and bank.asked == [], "the next turn is in 7 days"
+    rec = json.loads(bank.record.read_text())
+    rec["A"]["tried"] = "2026-01-01T00:00:00Z"
+    bank.record.write_text(json.dumps(rec))
     bank.run()
     assert bank.asked == [("A", "2014-10-28")]
     bank.record.unlink()
     bank.obs["A"].pop("2026-12-23")                                      # an answer that ends before our newest day
     bank.run()
-    assert "A" not in json.loads(bank.record.read_text())
+    assert "utc" not in json.loads(bank.record.read_text())["A"]
 
 
 def test_a_damaged_record_is_a_fault_and_is_not_replaced(bank):
@@ -110,7 +114,28 @@ def test_a_refused_merge_leaves_the_series_owed(bank, monkeypatch):
     with monkeypatch.context() as mp, pytest.raises(RuntimeError):
         mp.setattr(riksbank.merge, "merge_and_write", refuse)
         bank.run()
-    assert not bank.record.exists()
+    assert not json.loads(bank.record.read_text())["A"].get("utc"), "tried, not booked"
+
+
+def test_series_that_never_come_whole_do_not_keep_the_places(bank, monkeypatch):
+    """A does not come, B is empty, C ends before our last day. D and E still come round."""
+    monkeypatch.setattr(riksbank, "WHOLE_PER_PASS", 3)
+    path = bank.record.parent / riksbank.PARQUET
+    names = "ABCDE"
+    pq.write_table(pa.table({"series_key": ["RIKSBANK:" + i for i in names], "obs_date": pa.array([dt.date(2026, 12, 23)] * 5),
+                             "value": [1.0] * 5}), path)
+    bank.obs = {i: {"2014-10-29": 0.0, "2026-12-23": 1.0} for i in names}
+    bank.obs["C"].pop("2026-12-23")
+    bank.dead = {"A"}
+    get = bank.get
+    monkeypatch.setattr(riksbank, "_get_json", lambda sess, url, tries=6: [] if "/B/" in url else get(sess, url))
+    res = bank.run()
+    assert res.status == "partial" and all(x in res.error for x in ("[A", "B: the whole", "C: the whole series ends on")), res.error
+    bank.run()
+    assert bank.asked == [("D", "2014-10-29"), ("E", "2014-10-29")]
+    assert bank.run().status == "no_change" and bank.asked == [], "A, B and C wait for their next turn"
+    assert {i for i, r in json.loads(bank.record.read_text()).items() if r.get("utc")} == {"D", "E"}
+    assert bank.values("D")["2014-10-29"] == bank.values("E")["2014-10-29"] == 0.0
 
 
 def test_the_first_load_keeps_a_zero(monkeypatch):

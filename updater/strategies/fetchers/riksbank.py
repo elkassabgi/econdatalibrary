@@ -161,9 +161,11 @@ def update(unit, since) -> Result:
         raise TransientError("riksbank: empty/invalid series catalog")
 
     tally = Tally()
-    whole, whole_left, came_whole = WholeRecord(out_dir, WHOLE_DAYS), WHOLE_PER_PASS, []
+    whole, came_whole = WholeRecord(out_dir, WHOLE_DAYS), []
     if whole.fault:
         tally.transient_unit(whole.fault)
+    now_whole = whole.take([s["seriesId"] for s in catalog if s.get("seriesId") and f"RIKSBANK:{s['seriesId']}" in stored],
+                           WHOLE_PER_PASS)
     cursors: dict[str, str] = {}
     keys, dates, vals = [], [], []
     maxd: dt.date | None = None
@@ -176,10 +178,8 @@ def update(unit, since) -> Result:
         smax = stored.get(sk)
         cat_max = _pdate(s.get("observationMaxDate"))
         # freshness pre-filter: catalog says no new data past our frontier -> skip the request
-        ask_whole = smax is not None and whole_left > 0 and whole.due(sid)
-        if ask_whole:
-            whole_left -= 1
-        elif smax is not None and cat_max is not None and cat_max <= smax:
+        ask_whole = sid in now_whole
+        if not ask_whole and smax is not None and cat_max is not None and cat_max <= smax:
             tally.empty_unit()
             continue
         frm = (revision_since(smax, unit).isoformat() if smax and not ask_whole
@@ -188,10 +188,13 @@ def update(unit, since) -> Result:
         try:
             rows = _fetch_obs(sess, sid, frm, to)
         except TransientError:
-            tally.transient_unit()
+            tally.transient_unit(sid)
             continue
         if not rows:
-            tally.empty_unit()
+            if ask_whole:
+                tally.transient_unit(f"{sid}: the whole series was asked and nothing came")
+            else:
+                tally.empty_unit()
             continue
         smd = None
         for d, v in rows:
@@ -200,7 +203,10 @@ def update(unit, since) -> Result:
                 smd = d
         if smax is None or (ask_whole and smd >= smax):
             came_whole.append(sid)
-        tally.added_unit(len(rows))
+        if ask_whole and smd < smax:
+            tally.transient_unit(f"{sid}: the whole series ends on {smd}, ours on {smax}")
+        else:
+            tally.added_unit(len(rows))
         if smd:
             cursors[sk] = smd.isoformat()
             if maxd is None or smd > maxd:

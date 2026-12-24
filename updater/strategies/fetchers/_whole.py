@@ -40,6 +40,21 @@ class WholeRecord:
             return True
         return mark is not None and mark != have.get("mark")
 
+    def take(self, items, n: int, retry_days: float = 7) -> set:
+        """The `n` items to ask in whole in this pass: those that are due, the ones that were not tried for the longest
+        time first. The try is written BEFORE the requests, and book() takes it away. An item that never comes whole gets
+        its next turn after `retry_days`, so it does not keep its place; the caller names it at each turn."""
+        def tried(i):
+            return str((self.items.get(i) or {}).get("tried") or "")
+        at = dt.datetime.now(dt.timezone.utc)
+        now, old = (t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in (at, at - dt.timedelta(days=retry_days)))
+        got = sorted((i for i in items if self.due(i) and not old < tried(i) <= now), key=tried)[:n]
+        if got:
+            for i in got:
+                self.items[i] = {**(self.items.get(i) or {}), "tried": now}
+            self._save()
+        return set(got)
+
     def book(self, items, mark: str | None = None, **more) -> None:
         """Only after the merge of the whole answer. `items`: names."""
         if self.fault or not items:
@@ -47,4 +62,7 @@ class WholeRecord:
         now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         for i in items:
             self.items[i] = {"utc": now, "mark": mark, **more}
+        self._save()
+
+    def _save(self) -> None:
         blob.write_bytes_atomic(self.path, json.dumps(self.items, sort_keys=True, indent=0).encode("utf-8"))
