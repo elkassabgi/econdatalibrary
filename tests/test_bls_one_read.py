@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -105,7 +106,7 @@ def test_a_kill_loses_nothing(news, monkeypatch):
     real = bp.Paid.flush
     with monkeypatch.context() as m:
         puts(m, 1, KeyboardInterrupt)
-        m.setattr(bp.Paid, "flush", lambda self: real(self) if self.ids else None)
+        m.setattr(bp.Paid, "flush", lambda self: None if sys.exc_info()[0] else real(self))    # a kill runs no clean-up
         with pytest.raises(KeyboardInterrupt):
             news.run("sync")
     assert sorted(mark(news)["keys"]) == ["CUUA0000XX1", "CUUR0000SA0"] and fresh(news, "CUSR0000SA0")
@@ -130,6 +131,29 @@ def test_a_store_file_that_changed_during_the_read_pays_nothing(news, monkeypatc
         m.setattr(bp, "read_survey", read)
         assert news.run("sync") == 1
     assert sorted(mark(news)["keys"]) == OWED
+
+
+def test_a_store_file_that_changed_while_the_csvs_were_made_pays_nothing(news, monkeypatch):
+    real = bp.make_csvs
+
+    def make(*a, **k):
+        real(*a, **k)
+        write_store(news.store, "cu", [*NEWS, ("CUSR0000SA0", "2024-02-01", 1.0, "M02")])
+    with monkeypatch.context() as m:
+        m.setattr(bp, "make_csvs", make)
+        assert news.run("sync") == 1
+    assert sorted(mark(news)["keys"]) == OWED
+
+
+def test_a_new_series_without_its_csv_gets_no_row(news, monkeypatch):
+    write_store(news.store, "cu", NEWS + [("CUUR0000SA1", "2024-01-01", 7.0, "M01")])
+    before = news.rows()
+    with monkeypatch.context() as m:
+        puts(m, 2)                                                        # the two headline series, then the time ends
+        assert news.run("sync") == 5
+    assert [r["series_id"] for r in news.rows()] == [r["series_id"] for r in before]
+    assert news.run("sync") == 3 and fresh(news, "CUUR0000SA1"), "BLS gives no words for it: a person looks"
+    assert mark(news) == {} and len(news.rows()) == len(before) + 1
 
 
 def test_two_values_on_one_date_stay_owed_and_are_a_failure(news):
@@ -217,6 +241,37 @@ def test_the_tables_of_a_survey_that_is_not_public_stay_owed(news, monkeypatch):
     assert news.run("sync") == 0 and mark(news) == {}
 
 
+def test_an_owed_series_beside_an_owed_table_of_a_survey_that_is_not_public(news):
+    """The series is made. The table stays owed, and nobody says that it has no row."""
+    news.decide({"cu": {"decided": True, "grain": "series", "name": "CPI"}, "ch": {"decided": False, "grain": "table", "prefix": 5}})
+    p = news.tmp / "out" / "sync_state.staging.json"
+    state = json.loads(p.read_text(encoding="utf-8"))
+    state["ch"][0] = bp.REMOVED
+    p.write_text(json.dumps(state), encoding="utf-8")
+    with contextlib.closing(sqlite3.connect(news.db)) as con, con:         # a series that is public from before
+        con.execute("INSERT INTO series(series_id,source_id,title) VALUES('bls:CHU00X_A1','bls','by hand')")
+    news.owe({"source": "bls", "form": "owed", "keys": ["table:ch:CHU00", "CHU00X_A1"], "utc": T1})
+    news.run("sync")
+    assert fresh(news, "CHU00X_A1") and mark(news)["keys"] == ["table:ch:CHU00"] and not mark(news).get("unread")
+
+
+def test_the_first_place_comes_back_after_a_sync_that_did_not_reach_it(news, monkeypatch):
+    news.owe({"source": "bls", "form": "owed", "keys": ["table:ch:CHU00", "CUUR0000SA0"], "utc": T1})
+    order, code = [], [5]
+    monkeypatch.setattr(bp, "sync_survey", lambda a, con, sv, *more: order.append(sv) or (code[0] if sv == "cu" else 0))
+    news.run("sync")
+    assert news.run("sync", "--minutes", "0") == 5 and order == ["cu", "ch"], "no time: nothing is read"
+    code[0] = 0
+    news.run("sync")
+    assert order[2:] == ["cu", "ch"], "it lost the first place one time only"
+
+
+@pytest.mark.parametrize("keys", [None, ["CUUR0000SA0"]])
+def test_a_mark_in_the_middle_of_a_merge_owes_every_series(news, keys):
+    news.owe({"source": "bls", "form": "merging", "keys": keys, "utc": T1})
+    assert bls_waiting.owed_now(str(news.store))[0] is None
+
+
 def test_the_live_mark_is_not_touched_by_a_rehearsal(news, monkeypatch):
     monkeypatch.setattr(bp, "same_folder", lambda x, y: str(news.store) == str(x))
     before = mark(news)
@@ -275,6 +330,23 @@ def test_the_queue_moves_to_the_mark_and_a_kill_between_leaves_it_in_both(news, 
     assert queue["CUUR0000SA0"] in got["since"], "the age of the debt is the age in the queue"
 
 
+def test_sync_pays_what_waits_in_the_queue_from_before_t0(news, state, monkeypatch):
+    news.owe({})
+    state.enqueue_csv_retry("bls", ["bls:CUUR0000SA0"], "x")
+    real = bp.Debt.take_queue
+
+    def take(self):                                                       # a staging run leaves the live queue alone: not one here
+        self.a.staging, keep = None, self.a.staging
+        try:
+            real(self)
+        finally:
+            self.a.staging = keep
+    monkeypatch.setattr(bp.Debt, "take_queue", take)
+    assert not fresh(news, "CUUR0000SA0")
+    assert news.run("sync") == 0 and fresh(news, "CUUR0000SA0")
+    assert bls_waiting.queued(state.db) == {} and mark(news) == {}
+
+
 def test_a_mark_that_cannot_be_stored_keeps_the_queue(news, state, monkeypatch):
     state.enqueue_csv_retry("bls", ["bls:CUUR0000SA0"], "x")
     from updater.strategies.fetchers import _owed_mark as om
@@ -313,6 +385,38 @@ def test_two_releases_before_one_sync_are_both_owed(bls, monkeypatch):  # noqa: 
     assert got["since"] == {**first["since"], "2099-01-01T00:00:00Z": ["CES0000000001"]}, "each keeps its own time"
     assert bls.reads == ["ce"], "a debt that waits for sync is no reason to read a survey again"
     assert bls.turn() == ("no_change", set()) and keys_of(bls)["keys"] == got["keys"], "a pass without news keeps it"
+
+
+def test_a_series_that_changes_again_keeps_the_age_of_its_debt(bls, monkeypatch):  # noqa: F811
+    bls.turn()
+    bls.turn()
+    monkeypatch.setattr(bls_waiting, "on", lambda: True)
+    bls.publish("cu", {("CUUR0000SA0", 2026, 11): 111.0})
+    bls.turn()
+    first = keys_of(bls)["since"]
+    monkeypatch.setattr(sys.modules["updater.strategies.fetchers.bls"], "_now", lambda: "2099-01-01T00:00:00Z")
+    bls.publish("cu", {("CUUR0000SA0", 2026, 11): 112.0})
+    assert bls.turn() == ("ok", set()) and keys_of(bls)["keys"] == ["CUUR0000SA0"] and keys_of(bls)["since"] == first
+
+
+def test_a_kill_after_one_survey_keeps_the_debt_of_the_other(bls, monkeypatch):  # noqa: F811
+    """The mark in the middle of a pass holds what waits for sync too."""
+    bls.turn()
+    bls.turn()
+    monkeypatch.setattr(bls_waiting, "on", lambda: True)
+    bls.publish("cu", {("CUUR0000SA0", 2026, 11): 111.0})
+    bls.turn()
+    mod = sys.modules["updater.strategies.fetchers.bls"]
+    real = mod.keep
+
+    def killed(*a):
+        real(*a)
+        raise RuntimeError("planted kill")
+    bls.publish("ce", {("CES0000000001", 2026, 11): 111.0})
+    with monkeypatch.context() as m:
+        m.setattr(mod, "keep", killed)
+        bls.turn()
+    assert (keys_of(bls)["form"], keys_of(bls)["keys"]) == ("owed", ["CES0000000001", "CUUR0000SA0"])
 
 
 def test_a_kill_after_the_merge_owes_every_public_series_after_t0(bls, monkeypatch):  # noqa: F811
@@ -366,6 +470,10 @@ def test_health_and_the_mail_name_what_is_owed(news, state, monkeypatch):
 
 
 # ---- the launcher's step --------------------------------------------------------------------------------------------
+def alive(pid: str) -> bool:
+    return "python" in subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, timeout=60).stdout.lower()
+
+
 @pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
 @pytest.mark.parametrize("code,says", [(0, "every owed CSV is made"), (5, "NOT FINISHED in its time"), (3, "NEEDS A PERSON"),
                                        (1, "BLS SYNC FAILED (code 1)"), ("hang", "WAS KILLED at its hard limit"),
@@ -373,23 +481,26 @@ def test_health_and_the_mail_name_what_is_owed(news, state, monkeypatch):
 def test_the_step_of_the_launcher_says_each_code(tmp_path, code, says):
     tool = tmp_path / "a folder" / "bls_publish.py"
     tool.parent.mkdir()
-    tool.write_text(f"import sys, time\nprint('BEGAN', open(r'{tmp_path / 'last'}').read().strip())\nprint('ARGS', *sys.argv[1:], flush=True)\n" +
-                    ("time.sleep(60)" if code == "hang" else f"sys.exit({code if code != 'none' else 0})"), encoding="utf-8")
+    tool.write_text(f"import os, sys, time\nwith open(r'{tmp_path / 'last'}') as fh:\n    began = fh.read().strip()\n"
+                    "sys.stdout.write('BEGAN ' + began + '\\nARGS ' + ' '.join(sys.argv[1:]) + '\\nPID ' + str(os.getpid()) + '\\n')\nsys.stdout.flush()\n" +
+                    ("time.sleep(300)" if code == "hang" else f"sys.exit({code if code != 'none' else 0})"), encoding="utf-8")
     exe = str(tmp_path / "no_python.exe") if code == "none" else sys.executable
     tools = os.path.join(ROOT, "tools")
     ps = (f". '{tools}\\pass_priority.ps1'; . '{tools}\\bls_sync_step.ps1'\n"
           "function Say($msg) { Write-Output ('SAID ' + $msg); Add-Content -Path '" + str(tmp_path / "log.txt") + "' -Value $msg }\n"
           f"$rc = Invoke-BlsSync -Exe '{exe}' -Script '{tool}' -LogFile '{tmp_path / 'sync.log'}' -Say ${{function:Say}} "
-          f"-Minutes 7 -HardSeconds {5 if code == 'hang' else 60} -ResultFile '{tmp_path / 'last'}'\n'RC=' + $rc + ' n=' + @($rc).Count")
+          f"-Minutes 7 -HardSeconds {20 if code == 'hang' else 100} -ResultFile '{tmp_path / 'last'}'\n'RC=' + $rc + ' n=' + @($rc).Count")
     (tmp_path / "t.ps1").write_text(ps, encoding="ascii")
     out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(tmp_path / "t.ps1")],
-                         capture_output=True, text=True, timeout=120).stdout
+                         capture_output=True, text=True, timeout=240).stdout                 # the tool that hangs lives 300 s
     want = {"hang": 124, "none": -1}.get(code, code)
     assert f"RC={want} n=1" in out, out
     assert re.fullmatch(rf"20\S+Z,20\S+Z,{want},", (tmp_path / "last").read_text(encoding="ascii").strip())
     log = (tmp_path / "log.txt").read_text(encoding="ascii")
     assert code in ("none", "hang") or re.search(r"BEGAN 20\S+Z,,,\n", log), "the start is on the disk before the tool runs"
     assert says in log and (code == "none" or "bls_publish: ARGS sync --apply --minutes 7" in log), log
+    if code == "hang":
+        assert not alive(re.search(r"PID (\d+)", log).group(1)), "the program that hung is gone"
 
 
 @pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
@@ -506,12 +617,13 @@ def test_old_debt_starts_one_sync_a_day_after_a_pass_without_a_stamp(tmp_path):
 def test_no_sync_while_a_killed_pass_still_lives_or_holds_the_writer_lock(tmp_path):
     """The updater starts a child that holds the lock, and dies without it. The child lives and holds the lock; it lives and holds
     nothing; another program holds the lock. Then nothing is left, and the usual rule counts."""
-    lock, tool, pid = tmp_path / "lock", tmp_path / "tool.py", tmp_path / "pid"
+    lock, tool, pid, stop = tmp_path / "lock", tmp_path / "tool.py", tmp_path / "pid", tmp_path / "stop"
     lock.write_text("x")
     take = f"import msvcrt, os, sys, time\nfh = open(r'{lock}', 'r+b')\n"
     (tmp_path / "child.py").write_text(take + "if sys.argv[1] == 'hold':\n    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)\n"
                                        f"with open(r'{pid}.tmp', 'w') as out:\n    out.write(str(os.getpid()))\n"
-                                       f"os.replace(r'{pid}.tmp', r'{pid}')\ntime.sleep(300)\n", encoding="utf-8")
+                                       f"os.replace(r'{pid}.tmp', r'{pid}')\n"
+                                       f"for _ in range(600):\n    if os.path.exists(r'{stop}'):\n        break\n    time.sleep(0.5)\n", encoding="utf-8")
     (tmp_path / "updater.py").write_text("import subprocess, sys, time\n"
                                          f"subprocess.Popen([sys.executable, r'{tmp_path / 'child.py'}', sys.argv[1]])\n"
                                          "time.sleep(300)\n", encoding="utf-8")
@@ -520,26 +632,35 @@ def test_no_sync_while_a_killed_pass_still_lives_or_holds_the_writer_lock(tmp_pa
 
     def plan(updater_id, stopped="true"):
         got = ask(tmp_path, tool, f"-Stamped $true -MinHours 48 -HardStopped ${stopped} -UpdaterId {updater_id}")
+        said.append(got[1])
         return got[0]
 
     def orphan(how):
         """(the id of the dead updater, its child that lives)"""
         pid.unlink(missing_ok=True)
         up = subprocess.Popen([sys.executable, str(tmp_path / "updater.py"), how])
+        held.append(up)          # like the launcher: while its handle is open, no other program can get its number
         try:
-            for _ in range(600):
-                if pid.exists():
+            for _ in range(2400):                                         # a loaded computer starts two programs slowly
+                with contextlib.suppress(OSError):                        # not there yet, or for a moment not readable
+                    children.append(int(pid.read_text()))
                     break
                 time.sleep(0.1)
-            children.append(int(pid.read_text()))
+            else:
+                raise AssertionError("the child did not start")
         finally:
             up.kill()                                                     # the updater only, not its child
             up.wait(30)
         return up.pid, children[-1]
 
     def end(child):
-        subprocess.run(["taskkill", "/PID", str(child), "/F"], capture_output=True, timeout=60)
-    children = []
+        r = subprocess.run(["taskkill", "/PID", str(child), "/F"], capture_output=True, text=True, timeout=60)
+        said.append(f"taskkill {child}: {r.stdout}{r.stderr}")
+        for _ in range(100):
+            if not alive(str(child)):
+                break
+            time.sleep(0.1)
+    children, said, held = [], [], []
     try:
         dead, child = orphan("hold")
         assert plan(dead) == "S=0 W=alive"
@@ -552,8 +673,9 @@ def test_no_sync_while_a_killed_pass_still_lives_or_holds_the_writer_lock(tmp_pa
         assert plan(dead) == "S=0 W=alive", "a lock that is held is enough"
         assert plan(dead, "false") == "S=45 W=", "only a killed pass is asked"
         end(child)
-        assert plan(dead) == "S=45 W=", "nothing is left"
+        assert plan(dead) == "S=45 W=", f"nothing is left of {dead}, {children}: {said[-2:]}"
     finally:
+        stop.write_text("x")                                              # also for a child that came too late to have a name here
         for child in children:
             end(child)
 
@@ -580,12 +702,11 @@ def test_a_question_that_hangs_is_killed_and_no_sync_starts(tmp_path, how):
     tool, pid = tmp_path / "tool.py", tmp_path / "pid"
     tool.write_text(f"import os, time\nwith open(r'{pid}', 'w') as fh:\n    fh.write(str(os.getpid()))\ntime.sleep(300)\n", encoding="utf-8")
     began = time.monotonic()
-    got, said = ask(tmp_path, tool, how, 5, "([DateTime]::Parse('2027-01-15T15:00:00Z').ToUniversalTime())")
-    assert got == "S=0 W=hung" and "had no answer in 5 s and was killed" in said and time.monotonic() - began < 200
+    got, said = ask(tmp_path, tool, how, 20, "([DateTime]::Parse('2027-01-15T15:00:00Z').ToUniversalTime())")
+    assert got == "S=0 W=hung" and "had no answer in 20 s and was killed" in said and time.monotonic() - began < 280
     assert "NOT STARTED: a question to its tool hung" in said and not (tmp_path / "overdue").exists()
     assert re.fullmatch(r"20\S+Z,hung", (tmp_path / "last.late").read_text().strip())
-    left = subprocess.run(["tasklist", "/FI", f"PID eq {pid.read_text()}", "/NH"], capture_output=True, text=True, timeout=60).stdout
-    assert "python" not in left.lower(), "the program that hung is gone"
+    assert not alive(pid.read_text()), "the program that hung is gone"
 
 
 @pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
