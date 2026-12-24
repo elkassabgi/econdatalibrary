@@ -428,6 +428,47 @@ def test_each_single_file_of_the_store_is_in_the_backup_and_comes_back(live):
     assert br.status(live["root"], 30, lambda *_: None) is True
 
 
+def _remove(live, source, *, delete=True, tool="retire_source"):
+    """What tools/retire_source.py does to the store after T0: the line in the log first, then the archive and the delete."""
+    t = object.__new__(licence_targets.Targets)
+    t.selfhosted = True
+    t.record_removal(tool, source, "planted")
+    if delete:
+        keys = [k for k, _ in t.list(licence_targets.store_prefix(source))]
+        t.archive_store_objects(source, keys)
+        assert keys and t.delete(keys, licence_targets.store_prefixes(source)) == len(keys)
+
+
+def test_after_a_source_is_removed_the_next_set_is_green_without_its_file(live, monkeypatch):
+    monkeypatch.setattr(catalog_path, "LIVE_STORE_ROOT", str(live["data"].parent))
+    night(live)
+    _remove(live, "treasury")
+    s, rel = night(live), "treasury/_treasury_catalog_final.json"
+    m = br.read_manifest(s)
+    assert not m.get("left_out") and "left_out" not in last_line(live["root"])
+    held = {f["name"] for f in m["files"]}
+    assert in_set(rel) not in held and {in_set(r) for r in STORE_FILES if r != rel} <= held, "only this one"
+    assert br.status(live["root"], 30, lambda *_: None) is True
+
+
+@pytest.mark.parametrize("case", ["no line in the log", "delisted only", "the folder is there", "the log is torn"])
+def test_a_missing_file_stays_an_alarm_when_the_source_was_not_removed_to_its_end(live, case):
+    folder = live["data"] / "clean_full" / "treasury"
+    if case == "delisted only":
+        _remove(live, "treasury", delete=False, tool="delist_source_rows")
+    elif case != "no line in the log":
+        _remove(live, "treasury", delete=False)
+    if case == "the log is torn":
+        with open(live["data"] / "_aqueduct" / licence_targets.REMOVAL_LOG, "a") as fh:
+            fh.write('{"source": ')
+    (folder / "_treasury_catalog_final.json").unlink()
+    if case != "the folder is there":
+        folder.rmdir()
+    night(live)
+    assert last_line(live["root"])["left_out"] == {"publisher_list": 1}
+    assert br.status(live["root"], 30, lambda *_: None) is False
+
+
 @pytest.mark.parametrize("rel", ["dst/_catalog.json", "treasury/_treasury_catalog_final.json", "istat/_split_map.json", PARENTS])
 @pytest.mark.parametrize("content, why", [
     (None, "missing"), (b"", "empty"), (b" \n", "empty"), ("cut", "damaged"), ("zeros", "damaged")])

@@ -90,7 +90,8 @@ def test_a_folder_that_cannot_be_read_is_not_called_empty(look):
     ("not_removed", "use the disk"), ("not_configured", "is not set"), ("folder_unreadable", "the backup folder cannot be read"),
     ("log_unreadable", "the last run is not known"), ("no_set", "there is no good set"),
     ("value_check_missing", "does not hold the record of the value check"),
-    ("files_left_out", "was made, but some files are not in it: replaced editions or notes of passes that died"),
+    ("files_left_out", "was made, but some files are not in it: table lists, split maps, the parents of the defillama parts, "
+                       "replaced editions or notes of passes that died; the manifest"),
 ])
 def test_each_alarm_of_the_tool_is_red_and_has_words(look, code, word):
     assert word in red(look(alarm(code, newest_utc=None if code in ("not_configured", "folder_unreadable", "no_set") else SET), record()))

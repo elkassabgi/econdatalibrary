@@ -56,8 +56,9 @@ too_old, damaged, future, value_check_missing, files_left_out, last_run_not_ok, 
 folder_unreadable, log_unreadable. The exit codes are those of status.
 
 PURGES. A source that is removed lives in these places of a set too: the databases, the two folders above
-(files/_superseded/ and files/unrecorded/ of a restore), files/clean_full/<source>/ and the value check's record. Its
-lines in STORE_FILES go too, or each later set has the alarm. The live _superseded/<source>/ and
+(files/_superseded/ and files/unrecorded/ of a restore), files/clean_full/<source>/ and the value check's record. A later
+set does not ask for its files of STORE_FILES: the removal log names the source and its folder is gone (_retired). A removal
+before the cutover writes no log: take its lines out of STORE_FILES by hand, or each later set has the alarm. The live _superseded/<source>/ and
 the source's notes in unrecorded/ belong on the list of places that a purge clears. <STATE_DIR>/_superseded (old state
 files of updater/run.py) is another folder and is not in a set.
 
@@ -627,10 +628,24 @@ def _plain_files(sources: dict, parquets: bool) -> list[tuple[str, str]]:
     return out
 
 
+def _retired(sources: dict) -> set[str]:
+    """The sources that a person removed: the removal log says so AND the source has no folder in the store any more. With a
+    folder it was not removed to its end, or it came back; then its files are asked for as always. A log that cannot be read
+    removes nothing from the list, so a missing file stays loud."""
+    try:
+        gone = licence_targets.retired_sources(sources.get("removal_log") or "")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return set()
+    return {s for s in gone if not os.path.lexists(os.path.join(sources["store"], s))}
+
+
 def _store_files(sources: dict) -> list[tuple[str, str, str, str]]:
-    """(name in the set, kind, <source>/<file name>, full path) of each of STORE_FILES. None when no store was given."""
+    """(name in the set, kind, <source>/<file name>, full path) of each of STORE_FILES, without the retired sources. None when
+    no store was given."""
     store = sources.get("store")
-    return [(name, kind, f"{s}/{n}", os.path.join(store, s, n)) for name, (kind, s, n) in STORE_FILE_AT.items() if store]
+    gone = _retired(sources) if store else set()
+    return [(name, kind, f"{s}/{n}", os.path.join(store, s, n)) for name, (kind, s, n) in STORE_FILE_AT.items()
+            if store and s not in gone]
 
 
 def content_fault(path: str) -> str | None:
