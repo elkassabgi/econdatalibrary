@@ -95,6 +95,17 @@ def _starved_text(text, split) -> str:
     return re.sub(r"([A-Za-z0-9_.-]+) \(", lambda m: m.group(0) if m.group(1) in named else "(not named) (", text)[:300]
 
 
+STILL_RUNS = "could not be ended and still runs"      # tools/desktop_pass_plan.ps1, Complete-PassRecord, kind 'runs'
+
+
+def _why(rec, split) -> str:
+    """The record's reason, ": ..." or ''. It names one source at most, "(<id>, left out"; one that may not be named is replaced."""
+    why = str(rec.get("why") or "")
+    why = re.sub(r"\(([^\s,()]+), left out",
+                 lambda m: m.group(0) if split([m.group(1)])[0] else "(not named, left out", why)
+    return f": {why[:200]}" if why else ""
+
+
 def pass_line(which: str, rec, now, split, problem=None) -> str:
     """ONE line for one pass. It starts with ATTENTION when something is wrong."""
     _file, words, late_h = SECOND if which == "second" else PASSES[which]
@@ -115,7 +126,10 @@ def pass_line(which: str, rec, now, split, problem=None) -> str:
     else:
         when = f"ended {ended:%Y-%m-%d %H:%M}Z ({END_WORDS.get(rec.get('end'), 'how it ended is not recorded')})"
         if rec.get("good") is not True:
-            bad.append(f"it was not a good pass (exit {rec.get('rc')})")
+            bad.append(f"it was not a good pass (exit {rec.get('rc')}){_why(rec, split)}")
+        if STILL_RUNS in str(rec.get("why")):
+            bad.append("A PERSON MUST END THE UPDATER BY HAND: its process number (pid) is in the newest logs/local_heavy_*.log, "
+                       "at STILL RUNNING")
     if rec.get("stopped"):
         bad.append("sources were stopped")
     if rec.get("unrecorded"):

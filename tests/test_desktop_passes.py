@@ -47,6 +47,25 @@ def test_D3_the_writers_verdict_decides_and_not_the_exit_code():
     assert "ATTENTION" in dp.pass_line("small", rec, NOW, split), "no verdict is not a good verdict"
 
 
+def test_the_reason_is_printed_and_only_a_running_updater_needs_a_person():
+    runs = "the updater could not be ended and still runs; a new process does the others; its end code is unknown"
+    s = line(end="failed", good=False, rc="unknown", why=runs)
+    assert "not a good pass (exit unknown): " + runs in s and "A PERSON MUST END THE UPDATER BY HAND" in s and "\n" not in s
+    s = line(good=False, rc="unknown", why="it went through its list; its end code is unknown")
+    assert "its end code is unknown" in s and "A PERSON" not in s, "a missing code alone needs nobody"
+    assert "went through" not in line(why="it went through its list"), "a good pass stays calm"
+    assert "not a good pass (exit 1)" in line(good=False, rc=1) and "None" not in line(good=False, rc=1), "a record without a reason"
+    with open(os.path.join(ROOT, "tools", "desktop_pass_plan.ps1"), encoding="utf-8-sig") as fh:
+        assert dp.STILL_RUNS in fh.read(), "the launcher writes these words"
+
+
+def test_the_reason_never_names_a_source_that_may_not_be_named():
+    why = "stopped: a unit made no step ({}, left out for the rest of the day); a new process does the others"
+    s = line(end="failed", good=False, rc=124, stopped=["hidden_one"], why=why.format("hidden_one"))
+    assert "hidden" not in s and "(not named, left out" in s
+    assert "(boc, left out" in line(end="failed", good=False, rc=124, stopped=["boc"], why=why.format("boc"))
+
+
 def test_D4_the_second_turn_is_later_and_not_missing():
     s = line(later=["b", "a"])
     assert "later today: 2 (a, b)" in s and "ATTENTION" not in s
