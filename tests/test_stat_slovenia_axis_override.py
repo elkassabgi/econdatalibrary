@@ -8,7 +8,6 @@ override, never a resolver rule. The variables below are SURS's live metadata of
 from __future__ import annotations
 
 import datetime as dt
-import json
 import os
 import sys
 import types
@@ -82,7 +81,7 @@ def _store(tmp_path, monkeypatch, meta, posted):
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
     monkeypatch.setattr(S, "_out_dir", lambda: str(tmp_path))
     monkeypatch.setattr(S, "RATE", 0)
-    (tmp_path / "_catalog.json").write_text(json.dumps([{"id": "1517309S.px"}]), encoding="utf-8")
+    monkeypatch.setattr(S, "_load_catalog", lambda out_dir: ["1517309S.px"])
     dates = [S._parse_date(q) for q in QUARTERS]
     pq.write_table(pa.table({"series_key": [PIG_KEY] * len(dates), "obs_date": pa.array(dates, pa.date32()),
                              "value": [float(i) for i in range(len(dates))]}), str(tmp_path / "151.parquet"))

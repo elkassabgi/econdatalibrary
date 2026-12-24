@@ -333,7 +333,7 @@ def test_stat_slovenia(here, monkeypatch, ended):
     d = here(m)
     monkeypatch.setattr(m, "_out_dir", lambda: str(d))
     ids = ["AAA01S", "AAA02S", "AAA03S"]
-    (d / "_catalog.json").write_text(json.dumps([{"id": f"{t}.px"} for t in [*ids, "AAABUSY"]]), encoding="utf-8")
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: [f"{t}.px" for t in [*ids, "AAABUSY"]])
     _store(d / "AAA.parquet", [f"SI:{t}:C=x" for t in ids[:2]])
     monkeypatch.setattr(m, "_get_meta", _meta_of(m, "02S"))
     monkeypatch.setattr(m, "_post_query", lambda sess, tid, body: None)
@@ -740,7 +740,7 @@ def _two_groups(m, monkeypatch, d, gone):
     """Two held groups of stat_slovenia. The tables in `gone` have no metadata; the others are current."""
     monkeypatch.setattr(m, "_out_dir", lambda: str(d))
     ids = ["AAA01S", "AAA02S", "BBB01S", "BBB02S", "BBB03S"]
-    (d / "_catalog.json").write_text(json.dumps([{"id": f"{t}.px"} for t in ids]), encoding="utf-8")
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: [f"{t}.px" for t in ids])
     for g in ("AAA", "BBB"):
         _store(d / f"{g}.parquet", [f"SI:{t}:C=x" for t in ids if t[:3] == g], None)
     asked = []

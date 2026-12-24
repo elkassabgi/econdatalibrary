@@ -42,18 +42,35 @@ concurrency:
 permissions:
   contents: read
 
+# SHARES SINCE 2026-12-24. The suite was ONE job with a limit of 80 min on pytest, and run 51512071797 needed 73. Each step
+# after a red pytest was skipped, so one failure hid the others. Now tools/ci_shares.py divides the test files into shares
+# by their measured time, and the other suites are steps of one more job, `other-suites`, that waits for nothing. The last
+# job, `pytest`, has the name of the old one: it is the ONE check to read. It is red if any job is red, cancelled, skipped or
+# absent, or if a test of the full collection did not run exactly once. tests/test_ci_shares.py holds this file to that: a
+# new job must stand in `needs` of the last one. A new small suite is a step of `other-suites`.
+#
+# PLACES: one push takes 7 of the 20 places of this repository (6 shares and other-suites), then 1 for the last job.
+#
+# A share is a computer of its own, so tests of two shares cannot meet on a port, a process or a file.
+# To change the number of shares: the matrix list and each `--of`. To measure the files again:
+#   gh run download <run id> -D results && python tools/ci_shares.py seconds --dir results
+
 jobs:
-  pytest:
+  pytest-share:
+    name: pytest share ${{ matrix.share }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4, 5, 6]
     # A HANG IS STOPPED, AND SHOWS WHERE IT IS. The suite hung with no output and ran to GitHub's 6 h
     # default on 2026-11-17 (run 44005351754) and 2026-11-27 (run 46057146010), both times in the same
     # window: the last tests of test_selfhost_router.py and the first of test_selfhost_swap.py.
-    # Sized from the 40 green runs of 2026-11-23..27: this job took 29m00s to 44m37s (mean 36m09s), the
-    # pytest step 28m14s to 43m33s. 80 min on that step is 1.8x its longest green run; 90 min here (2.0x
-    # the longest job) is the backstop for every other step. The STEP limit is the one that should fire:
-    # a step that times out FAILS the job, while a job that times out is "cancelled" - the word every
-    # superseded run in this workflow also shows, so a hang would look like routine noise.
-    timeout-minutes: 90
+    # A share takes about 8 min of tests by the measured times, and the slowest runs of the suite took 1.6x
+    # the fastest. 30 min on the pytest step is the limit that should fire: a step that times out FAILS the
+    # job, while a job that times out is "cancelled" - the word every superseded run also shows. 40 min here
+    # is the backstop for every other step.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -80,8 +97,46 @@ jobs:
       # longest gap between two progress lines (72 tests a line) bounds every test in that line. So a
       # green run prints no dump, and a hang is named after 5 min.
       - name: pytest
-        timeout-minutes: 80
-        run: python -m pytest tests/ -q -o faulthandler_timeout=300
+        timeout-minutes: 30
+        run: python tools/ci_shares.py run --share ${{ matrix.share }} --of 6 --out share_${{ matrix.share }}.json -- -o faulthandler_timeout=300
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: share-${{ matrix.share }}
+          path: share_${{ matrix.share }}.json
+          overwrite: true
+          retention-days: 7
+
+  # THE SMALL SUITES SHARE ONE RUNNER: each is short, and GitHub gives this repository 20 places at the same time.
+  # EACH STEP HAS ITS OWN RESULT. `!cancelled()` runs a step also after a red one, so no failure hides another; the job
+  # is red at the end if any step was red. Each step has its own time limit, so a hang does not take the time of the
+  # others. tests/test_ci_shares.py refuses a step without these two lines.
+  other-suites:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install
+        run: pip install --quiet -r requirements-updater.txt pytest
+      # What pytest finds when nobody divides anything. The last job compares the shares with it.
+      - name: full collection
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: python tools/ci_shares.py collect --out all.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: all
+          path: all.json
+          overwrite: true
+          retention-days: 7
 
       # THE API CONTRACT SUITE, WHICH NOTHING RAN — the same artefact this file's header
       # describes, one directory over. `pytest tests/` does not collect api/, so the 18 tests
@@ -102,6 +157,8 @@ jobs:
       # a free port for every module, so when it breaks it should be attributable on sight
       # rather than mixed into the 2,667-test summary line.
       - name: pytest (api contract)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: python -m pytest api/test_conformance.py -q -o faulthandler_timeout=300
 
       # THE BILLING GUARD'S OWN FAULT-INJECTION PROOF, WHICH ALSO RAN NOWHERE. Sweeping for
@@ -124,6 +181,8 @@ jobs:
       # a test is least trustworthy: re-opening the truncation guard, replacing the median
       # with yesterday's value, and dropping the round-UP each produce a non-zero exit.
       - name: billing guard fail-closed proof
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: python tools/test_billing_guard_failclosed.py
 
       # THE WORKER'S OWN TESTS, WHICH NOTHING RAN. api/worker/test/csvStream.test.ts holds 12
@@ -141,6 +200,8 @@ jobs:
       # install fails with ERR_MODULE_NOT_FOUND rather than telling you anything about the
       # code. That is what the first version of this step did.
       - name: Install worker deps
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm ci --prefix api/worker --no-audit --no-fund
 
       # The restore proof runs the real worker source, so it needs the install above. In the pytest step
@@ -151,9 +212,13 @@ jobs:
         run: python -m pytest tests/test_selfhost_backup_service.py -q -o faulthandler_timeout=300
 
       - name: worker tests (node:test)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: node --test api/worker/test/*.test.ts
 
       - name: worker typecheck
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm run typecheck --prefix api/worker
 
       # THE ASSISTANT WORKER (assistant/) HAD NO TESTS AND NO TYPECHECK IN CI. Its Claude
@@ -161,21 +226,60 @@ jobs:
       # model call, so the step needs no secret and spends nothing. Same node:test runner as
       # the api worker above, install first for the same reason (the SDK is a runtime import).
       - name: Install assistant deps
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm ci --prefix assistant --no-audit --no-fund
 
       - name: assistant tests (node:test)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm test --prefix assistant
 
       - name: assistant typecheck
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm run typecheck --prefix assistant
 
       # THE MCP SERVER (mcp/) had no tests before 1.2.0. A real MCP client calls every tool in
       # memory against a stubbed fetch: no network, no key, nothing deployed.
       - name: Install MCP server deps
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm ci --prefix mcp --no-audit --no-fund
 
       - name: MCP server tests (node:test)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm test --prefix mcp
 
       - name: MCP server typecheck
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: npm run typecheck --prefix mcp
+
+  # THE ONE CHECK TO READ. `always()`: without it this job is SKIPPED when a share is red, and GitHub shows a skipped check
+  # like a good one. A re-run of the failed jobs replaces their results and runs this job again.
+  pytest:
+    needs: [pytest-share, other-suites]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      # Red, because this commit has no complete result; but it is not a failure of a test.
+      - name: CANCELLED, not failed
+        if: ${{ cancelled() }}
+        run: |
+          echo "::error title=CANCELLED, not failed::This run was cancelled, most often by a newer push to the same branch. No test failed because of that. Read the run of the newest commit."
+          exit 1
+      # A failed download is no reason to stop: the check below names each result that is absent, and is red.
+      - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          path: results
+          merge-multiple: true
+      - name: every test ran once, and every job is green
+        if: ${{ !cancelled() }}
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 tools/ci_shares.py check --dir results --of 6

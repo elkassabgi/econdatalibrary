@@ -951,6 +951,27 @@ def test_dates_that_an_earlier_flush_still_owes_are_not_written_beside_a_mark(ca
     assert "no_values" in meta()["bea:X:1"] and db.coverage_owed() == {}
 
 
+def test_a_number_that_came_back_does_not_take_the_dates_that_are_owed(catalogue, monkeypatch):
+    """The CSV has numbers again, but its dates are not in this answer: what was booked for the catalogue row stays owed."""
+    import sqlite3
+    from core import coverage_dates
+    orch, db, meta, _sent, f = catalogue
+    monkeypatch.setattr(coverage_dates, "active", lambda: True)
+    monkeypatch.setattr(coverage_dates, "_noted", {})
+    monkeypatch.setattr(coverage_dates, "_store", None)
+    orch._book_no_numbers(db, "bea", {"no_numbers": {"bea:X:1": {"word": "withheld", "periods": 3}}, "put_ids": []}, "served")
+    db.book_coverage({"bea:X:1": ("2001-12-31", "2004-12-31")}, {})
+    orch._book_no_numbers(db, "bea", {"put_ids": ["bea:X:1"]}, "served")
+    assert "no_values" not in meta()["bea:X:1"] and set(db.coverage_owed()) == {"bea:X:1"}
+    coverage_dates.flush(db, str(f), "the next flush")
+    c = sqlite3.connect(f)
+    try:
+        assert c.execute("SELECT start_date, end_date FROM series WHERE series_id='bea:X:1'").fetchone() == (
+            "2001-12-31", "2004-12-31")
+    finally:
+        c.close()
+
+
 def test_no_mark_is_written_while_the_setting_is_off(catalogue, monkeypatch):
     from updater import published_values
     orch, db, meta, sent, f = catalogue

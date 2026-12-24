@@ -18,7 +18,7 @@ PxWeb multi-database: GET {BASE}/en      → list databases
 Run: python jobs/ingest_hagstofa.py
 """
 from __future__ import annotations
-import datetime as dt, json, os, re, time
+import datetime as dt, os, re, time
 from collections import deque, defaultdict
 import pyarrow as pa, pyarrow.parquet as pq
 import requests
@@ -34,6 +34,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in _sys.path:
     _sys.path.insert(0, _REPO_ROOT)
 from core import pxweb as _pxweb
+from core.atomic import read_json, write_json
 OUT  = os.path.join(ROOT, "data", "clean_full", "hagstofa")
 BASE = "https://px.hagstofa.is/pxen/api/v1/en"
 UA   = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
@@ -85,9 +86,8 @@ def post_json(url: str, body: dict, retries: int = 3) -> dict | None:
 
 def crawl_catalog() -> list[dict]:
     """Crawl all Iceland databases and return table list."""
-    if os.path.exists(CATALOG_FILE):
-        with open(CATALOG_FILE) as f:
-            tables = json.load(f)
+    tables = read_json(CATALOG_FILE)
+    if tables:
         log(f"Loaded catalog: {len(tables)} tables")
         return tables
 
@@ -126,8 +126,8 @@ def crawl_catalog() -> list[dict]:
 
     log(f"Catalog complete: {len(tables)} tables")
     os.makedirs(OUT, exist_ok=True)
-    with open(CATALOG_FILE, "w") as f:
-        json.dump(tables, f)
+    if tables:                            # an empty answer is no list: kept, it would be read for ever
+        write_json(CATALOG_FILE, tables)
     return tables
 
 

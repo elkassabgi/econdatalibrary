@@ -815,6 +815,16 @@ def _release_watch_beat():
         return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
 
 
+def _list_renewal_beat():
+    """body["list_renewal"] (updater/list_renewal.py beat_value): the tables that the publishers have and we do not, and
+    the date of each list. It reads one small file. Any fault is {"unreadable": ...}: the beat must go out regardless."""
+    try:
+        from updater import list_renewal                     # noqa: PLC0415
+        return list_renewal.beat_value()
+    except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
+        return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
+
+
 LAUNCHER_WATCHDOG_DIR = r"F:\launcher_watchdog"
 LW_MAX_AGE_MIN = 30.0      # the hook starts one look per guard tick (5 min); six missed ticks is not a slow tick
 LW_ATTENTION = ("GAVE-UP", "cannot-tell", "bad-stamp", "no-write", "launch-failed", "disagree", "alive-stale")
@@ -1001,6 +1011,7 @@ def publish(stall_check: bool = False) -> int:
         body["release_watch"] = _release_watch_beat()
     except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
         body["release_watch"] = {"unreadable": f"{type(e).__name__}: {e}"[:200]}
+    body["list_renewal"] = _list_renewal_beat()
     # the launcher watchdog's own state; /v1/guard-heartbeat copies none of it (that route serves whitelisted counts)
     body["launcher_watchdog"] = _launcher_watchdog_beat()
     body["gus_dbw"] = _gus_dbw_beat()

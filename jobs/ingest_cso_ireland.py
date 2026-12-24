@@ -19,12 +19,15 @@ Coverage: ~10,000+ tables across 9 themes:
 Run: python jobs/ingest_cso_ireland.py
 """
 from __future__ import annotations
-import datetime as dt, json, os, re, time
+import datetime as dt, os, re, time
 from collections import defaultdict
 import pyarrow as pa, pyarrow.parquet as pq
 import requests
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
+import sys as _sys
+_sys.path.insert(0, ROOT)
+from core.atomic import read_json, write_json  # noqa: E402
 OUT  = os.path.join(ROOT, "data", "clean_full", "cso")
 JSONRPC_URL = "https://ws.cso.ie/public/api.jsonrpc"
 REST_BASE   = "https://ws.cso.ie/public/api.restful"
@@ -92,9 +95,8 @@ def build_catalog(refresh: bool = False) -> list[dict]:
     converging. The matrices themselves are fine (SIH13 and SIA208 both fetch today); they were
     simply missing from a cache nothing could refresh.
     """
-    if os.path.exists(CATALOG_FILE) and not refresh:
-        with open(CATALOG_FILE) as f:
-            cat = json.load(f)
+    cat = None if refresh else read_json(CATALOG_FILE)
+    if cat:
         log(f"Loaded catalog: {len(cat)} tables")
         return cat
 
@@ -123,8 +125,7 @@ def build_catalog(refresh: bool = False) -> list[dict]:
 
     log(f"Catalog complete: {len(catalog)} tables ({sum(1 for c in catalog if not c['Archived'])} current)")
     os.makedirs(OUT, exist_ok=True)
-    with open(CATALOG_FILE, "w") as f:
-        json.dump(catalog, f)
+    write_json(CATALOG_FILE, catalog)
     return catalog
 
 

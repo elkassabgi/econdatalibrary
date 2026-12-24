@@ -131,7 +131,17 @@ def _fresh_module_state():
 
 # Every child process these tests start carries this argument, so a test that died early cannot leave one behind
 # (R2236: a stopped job's process tree is listed and stopped, never assumed gone).
-CHILD_MARK = "b3-selfhost-lane-test-child"
+# The mark names the test process that started the child. With one mark for all, two copies of this file on one computer
+# stopped each other's children (2026-12-24: exit code 15 in T10, a broken pipe in C2, on an unchanged main too).
+_CHILD = "statcan-lane-test-child-of-"
+CHILD_MARK = f"{_CHILD}{os.getpid()}"
+
+
+def _is_left_over(cmdline) -> bool:
+    """A child of this process, or of a test process that is gone."""
+    import psutil
+    of = [a[len(_CHILD):] for a in cmdline or [] if a.startswith(_CHILD)]
+    return any(pid == str(os.getpid()) or (pid.isdigit() and not psutil.pid_exists(int(pid))) for pid in of)
 
 
 @pytest.fixture(autouse=True)
@@ -140,11 +150,23 @@ def _reap_children():
     import psutil
     for p in psutil.process_iter(["pid", "cmdline"]):
         try:
-            if CHILD_MARK in " ".join(p.info.get("cmdline") or []):
+            if _is_left_over(p.info.get("cmdline")):
                 p.kill()
                 p.wait(timeout=10)
         except (psutil.Error, OSError):
             pass
+
+
+def test_the_children_of_another_running_test_process_are_left_alone(monkeypatch):
+    import psutil
+    gone = max(psutil.pids()) + 4_000_000
+    assert _is_left_over(["python", "-c", "x", CHILD_MARK]) and _is_left_over(["python", f"{_CHILD}{gone}"])
+    assert not _is_left_over(["python", f"{_CHILD}{os.getppid()}"]), "that process runs: the child is its own"
+    assert not _is_left_over(["python", "-m", "jobs.statcan_selfhost_lane"]) and not _is_left_over(None)
+    assert "b3-selfhost-lane-test-child" not in CHILD_MARK, "an older checkout stops every process with this mark"
+    monkeypatch.setattr(psutil, "pid_exists", lambda pid: True)
+    assert not _is_left_over(["python", f"{CHILD_MARK}1"]), "a running process whose id begins with ours"
+    assert _is_left_over(["python", CHILD_MARK])
 
 
 class _NoR2:
@@ -848,7 +870,7 @@ def test_T18_the_post_t0_copy_differs_from_the_pre_t0_copy_in_the_statcan_entry_
     assert NL.GUARD_JOB == "statcan_selfhost"
 
 
-@pytest.mark.parametrize("path", [PRE_COPY, POST_COPY])
+@pytest.mark.parametrize("path", [PRE_COPY, POST_COPY], ids=os.path.basename)
 def test_T18b_no_job_name_or_match_can_be_confused_with_another(path):
     """The guard matches '*<match>*' over command lines, globs guard_<n>_*.log for the stall check and reads
     <n>.PAUSED / <n>.DONE: no entry's match may hit another entry's script, and no name may be another's prefix."""
@@ -1921,6 +1943,14 @@ STATCAN_REGION_WRITERS = {
                                          "the_live_statcan_store); in a live place it writes its own waiting marker "
                                          "(<lock>.want) and takes the writer lock, which may roll back a hot "
                                          "journal of the catalogue"),
+    "tools/selfhost/sidecar_copy.py": ("elsewhere", "T0 B19: compares the three lane files and never copies them; its "
+                                       "copy list refuses every statcan key (pinned by tests/test_sidecar_copy.py)"),
+    "tools/selfhost/ahead_list.py": ("elsewhere", "T0 B20: reads both sides; it writes only its lists in --out, which "
+                                      "must be outside the store"),
+    "tools/selfhost/take_r2.py": ("refuses", "T0 o7: it DOES replace statcan parquets, by a signed list; it refuses while "
+                                  "the lane runs or statcan_writer.lock is there, and after T0"),
+    "tools/selfhost/move_temps.py": ("refuses", "T0 S4/SB3: it DOES move statcan's .tmp and .part files out of the store, "
+                                     "only in the hold with the lane stopped; it refuses after T0"),
     "tools/retire_source.py": ("reserved", "owner-reserved archive-first retirement"),
 }
 _WRITES = re.compile(r"\b(merge_and_write|merge_and_write_bounded|write_table_atomic|commit_local_file|"

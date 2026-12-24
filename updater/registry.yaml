@@ -299,6 +299,12 @@ sources:
     out_paths_note: 'Multi-dir/multi-file: one parquet per table/cube under data/clean_full/bea/<dataset>/<group>.parquet
       (~600 files across 12 dataset dirs - NIPA 252, Regional 105, etc.). State in data/raw/bea/_done_groups.json; manifest
       data/raw/bea/catalog_manifest.json must pre-exist (this script does not build it).'
+    last_editions: 'Regional/PRGDP1-1 to PRGDP4-2-4 (19 tables, Puerto Rico GDP) are the LAST edition of BEA, of its release of
+      September 16, 2025, which says that BEA will no longer produce these statistics. The public zips have the
+      edition of July 31, 2024 (no 2023; older numbers for 2018-2022, and 12 of 2012-2017 in PRGDP2-2). Keep the stored
+      tables; never replace them from the zips. KNOWN FAULT: PRGDP1-3 lines 7, 15, 16, PRGDP2-3 line 15 and PRGDP4-1-3 line 6
+      hold 0 for each year 2013-2023 (55 rows); BEA shows (NA) for 2013-2022. Keep the numbers, not these zeros: they become
+      empty with the id repair.'
     rate_note: REQUIRES BEA_API_KEY (SystemExit if missing). BEA caps 100 req/min, 100MB/min, 30 err/min; in-code limiter
       holds <=85 req/min and <=70MB/min across 6 workers; 429/5xx backoff; error code 8 (volume quota) retried hard.
     key_env: BEA_API_KEY
@@ -1595,6 +1601,9 @@ sources:
   live: true   # promoted 2026-08-09: fetcher present, licence CONFIRMED cleared,
                 # current_vintage('_all') -> 'eia:29:88013ae02e284de2' (29/29 datasets)
   run_location: local
+  # A run takes about an hour (3,716.7 s, state copy of 2026-11-06), and many desktop passes have less than 90 minutes.
+  # Due only when the last success is 21.6 h old, so a pass that starts sooner leaves that hour to the other sources.
+  slot_day: false
   scripts:
   - jobs/ingest_eia.py
   strategy: bulk_snapshot_if_changed
@@ -4409,6 +4418,7 @@ sources:
   cadence: quarterly
   refresh_cost: large
   out_dir: edgar_13f
+  second_dirs: [edgar_insider]   # the same program writes it; the mirror, the footer runs and the level proof read this
   review: true
   adapter:
     note_relational: 'NOTE: this source covers the two clean_full RELATIONAL EDGAR products (edgar_13f + edgar_insider). The

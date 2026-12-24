@@ -298,6 +298,52 @@ def test_a_real_pass_lets_its_store_go(live):
     assert cd._store is None and orchestrate.run_once.__wrapped__
 
 
+# ---- who keeps the dates: one test for each kind of caller -----------------------------------------------------
+
+def test_a_caller_without_a_store_is_refused_before_the_first_put(live):
+    """A tool that calls derive_and_put after T0 and binds nothing: book() said True and every date was lost."""
+    with pytest.raises(RuntimeError, match="no state store is bound"):
+        derive.derive_and_put(_ids(2), live.blob)
+    assert live.blob.keys == [] and cd._noted == {}
+
+
+def test_a_caller_with_a_closed_store_is_refused_before_the_first_put(live, tmp_path):
+    old = StateStore(str(tmp_path / "earlier.db"))
+    cd.bind(old)
+    old.close()
+    with pytest.raises(RuntimeError, match="cannot be used"):
+        derive.derive_and_put(_ids(2), live.blob)
+    assert live.blob.keys == []
+
+
+def test_a_caller_that_says_not_kept_publishes_and_owes_nothing(live):
+    cd.bind(cd.NOT_KEPT)
+    assert derive.derive_and_put(_ids(2), live.blob)["put"] == 2 and len(live.blob.keys) == 2
+    assert cd._noted == {} and cd.book() is True and live.state.coverage_owed() == {}
+    cd._noted["zz:A"] = (*OLD, None)                               # noted before the caller said it
+    assert cd.book() is True and cd._noted == {}
+
+
+def test_before_t0_a_caller_needs_no_store(live, monkeypatch):
+    monkeypatch.setattr(cd, "active", lambda: False)
+    assert derive.derive_and_put(_ids(2), live.blob)["put"] == 2 and cd._noted == {}
+
+
+def test_book_answers_false_and_keeps_the_dates_when_no_store_can_take_them(live, tmp_path, capsys):
+    """A caller that uses note() and book() itself, as the usda batch does: it asks book() before it goes on."""
+    a = _ids(1)[0]
+    assert cd.book() is True, "nothing waits"
+    cd.note(a, b"obs_date\n2026-01-01\n")
+    assert cd.book(2) is True, "fewer than at_least wait: nothing to do yet"
+    assert cd.book() is False and "NOT booked" in capsys.readouterr().out and set(cd._noted) == {a}
+    old = StateStore(str(tmp_path / "earlier.db"))
+    cd.bind(old)
+    old.close()
+    assert cd.book() is False and set(cd._noted) == {a}
+    cd.bind(live.state)
+    assert cd.book() is True and cd._noted == {} and set(live.state.coverage_owed()) == {a}
+
+
 def test_a_newer_csv_wins_over_an_owed_date(live):
     a = _ids(1)[0]
     live.state.book_coverage({a: ("2000-01-01", "2025-06-30")}, {})
