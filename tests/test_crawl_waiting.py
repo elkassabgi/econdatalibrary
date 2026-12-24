@@ -227,7 +227,10 @@ def test_a_lost_mark_is_written_again_and_the_newer_marks_stay(rig, source, caps
     parquet(rig.store(source) / ("1_1_A.parquet" if source == "istat" else "area_1.parquet"))
     note(rig.store(source) / ("_sliced_done.json" if source == "istat" else "_refresh_state.json"), [] if source == "istat" else {})
     rig.run("prepare", source, "--apply")
+    for n in (t.MOVED, co.PREPARED):                                        # prepared on an earlier day
+        os.utime(rig.waiting(source) / n, (1_780_000_000, 1_780_000_000))
     since = co.closed_since(source)
+    assert since == "2026-05-28"
     w = worked(rig, source)
     os.remove(w / co.PREPARED)
     before = listing(w)
@@ -435,14 +438,15 @@ def test_istat_the_moved_flows_are_not_asked_again_and_the_ones_with_a_missing_w
     s = rig.store("istat")
     for f in ("1_1_A", "1_1_B", "1_1_C", "1_1_D"):
         parquet(s / f"{f}.parquet")
-    note(s / "_sliced_done.json", ["9_9_EMPTY"]), note(s / "_sliced_gaps.json", {"1_1_C": {"tries": 1, "last": "2026-12-20T00:00:00"}})
+    note(s / "_sliced_done.json", ["1_1_B", "9_9_EMPTY"])                   # 1_1_B is booked as done although a window is missing
+    note(s / "_sliced_gaps.json", {"1_1_C": {"tries": 1, "last": "2026-12-20T00:00:00"}})
     note(s / "_rotation.json", {"key": "x"}), note(s / "_new_files_source.json", {})
     rig.run("prepare", "istat", "--move", rig.lines("1_1_A.parquet", "1_1_B.parquet", "1_1_C.parquet"),
             "--not-done", _second(rig, "1_1_B"), "--apply")
     w = rig.waiting("istat")
     assert not (w / "_rotation.json").exists() and not (w / "_new_files_source.json").exists(), "these are the updater's"
     assert json.loads((w / "_sliced_done.json").read_text()) == ["1_1_A", "9_9_EMPTY"]
-    assert json.loads((s / "_sliced_done.json").read_text()) == ["9_9_EMPTY"]
+    assert json.loads((s / "_sliced_done.json").read_text()) == ["1_1_B", "9_9_EMPTY"]
     note(s / "_rotation.json", {"key": "y"})
     assert rig.run("check", "istat") == 0
     m.use_folder(co.begin("istat"))
