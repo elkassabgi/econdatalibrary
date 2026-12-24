@@ -206,10 +206,11 @@ def added(old, new) -> dict | None:
         return None
     more = {}
     for (code, a), (_, b) in zip(old, new):
-        if [x for x in b if x in set(a)] != a:
+        had = set(a)
+        if [x for x in b if x in had] != a:
             return None
         if len(b) > len(a):
-            more[code] = [x for x in b if x not in set(a)]
+            more[code] = [x for x in b if x not in had]
     return more if len(more) < 2 else None
 
 
@@ -237,13 +238,16 @@ def ledger(folder: str) -> tuple[dict, int]:
     return got, end
 
 
-def load_table(http, folder: str, table: str, left, stop, only: dict | None = None, again: bool = True) -> str:
+def load_table(http, folder: str, table: str, left, stop, only: dict | None = None, plus_for: str | None = None) -> str:
     """Read `table`. `left`: a list with one number, the pieces that this run may still read.
-    `again`: False for the folder `plus`, whose codes come from metadata that was read just before."""
+    `plus_for`: only for the folder `plus`, whose codes come from metadata that was read just before: the newest version of
+    the table that the main folder has. Older pieces are read again."""
+    again = plus_for is None
     if os.path.exists(os.path.join(folder, "done.json")):
         with open(os.path.join(folder, "done.json"), encoding="utf-8") as f:
-            if "plus" in json.load(f):           # without it: from the first program, which did not read the metadata again
-                return "already done"
+            d = json.load(f)                     # no "plus" in it: from the first program, which did not read the lists again
+        if "plus" in d and (again or d["versions"][0] >= plus_for):
+            return "already done"
     mp = os.path.join(folder, "meta.json")
     if os.path.exists(mp):
         with open(mp, encoding="utf-8") as f:
@@ -297,37 +301,41 @@ def load_table(http, folder: str, table: str, left, stop, only: dict | None = No
         for n in range(total):
             if n not in got:
                 one(n)
-        for _ in range(ROUNDS):                  # the publisher changed the table while it was read
-            new = max((x["updated"] or "" for x in got.values()), default="")
-            old = [n for n, x in sorted(got.items()) if (x["updated"] or "") != new]
-            if not old:
-                break
-            print(f"  {table}: {len(old)} pieces are from an older version, read again", flush=True)
-            for n in old:
-                one(n)
+        def newest():
+            return max((x["updated"] or "" for x in got.values()), default="")
+
+        def refresh(at_least):                   # the publisher changed the table while it was read
+            for _ in range(ROUNDS):
+                new = max(newest(), at_least)
+                old = [n for n, x in sorted(got.items()) if (x["updated"] or "") != new]
+                if not old:
+                    break
+                print(f"  {table}: {len(old)} pieces are from an older version, read again", flush=True)
+                for n in old:
+                    one(n)
+
+        refresh(plus_for or "")
+        plus, n = None, cells
+        if again:
+            meta = read_meta(http, table)
+            more = added(lists, lists_of(meta, only))
+            if more:                             # a new month, for example
+                plus = read_plus(http, folder, table, left, stop, {**(only or {}), **more}, newest())
+                for _ in range(ROUNDS):          # the main folder and `plus` must be of one version too
+                    if plus["versions"] == [newest()]:
+                        break
+                    refresh(plus["versions"][0])
+                    plus = read_plus(http, folder, table, left, stop, {**(only or {}), **more}, newest())
+                n += plus["cells"]
+    if again and more is None:                   # the files are closed here, so the folder can get another name
+        begin_again(folder, table)
+        raise Unfinished("the publisher changed the lists during the reading, the table begins again at the next start")
+    if again and n != prod(len(v) for _, v in lists_of(meta, only)):
+        raise Stop(4, f"{table}: {n} cells read, the publisher's lists have another number")
     s = {k: sum(x[k] for x in got.values()) for k in ("asked", "received", "empty", "zero", "len", "bytes")}
     if sorted(got) != list(range(total)) or not s["asked"] == s["received"] == cells:
         raise Stop(4, f"{table}: {cells} cells in the lists, {s['asked']} asked, {s['received']} received")
-    versions = {x["updated"] or "" for x in got.values()}
-    plus, n = None, cells
-    if again:
-        meta = read_meta(http, table)
-        more = added(lists, lists_of(meta, only))
-        if more is None:
-            begin_again(folder, table)
-            raise Unfinished("the publisher changed the lists during the reading, the table begins again at the next start")
-        if more:                                 # a new month, for example
-            sub = os.path.join(folder, "plus")
-            if os.path.exists(os.path.join(sub, "meta.json")):
-                with open(os.path.join(sub, "meta.json"), encoding="utf-8") as f:
-                    if json.load(f).get("only") != {**(only or {}), **more}:
-                        begin_again(sub, table)
-            load_table(http, sub, table, left, stop, {**(only or {}), **more}, again=False)
-            with open(os.path.join(sub, "done.json"), encoding="utf-8") as f:
-                plus = json.load(f)
-            n, versions = n + plus["cells"], versions | set(plus["versions"])
-        if n != prod(len(v) for _, v in lists_of(meta, only)):
-            raise Stop(4, f"{table}: {n} cells read, the publisher's lists have another number")
+    versions = {x["updated"] or "" for x in got.values()} | set(plus["versions"] if plus else [])
     if len(versions) != 1:
         raise Unfinished(f"the pieces are of {len(versions)} versions, the old ones are read again at the next start")
     durable(os.path.join(folder, "done.json"), json.dumps({
@@ -335,6 +343,17 @@ def load_table(http, folder: str, table: str, left, stop, only: dict | None = No
         "first": min(x["utc"] for x in got.values()), "last": max(x["utc"] for x in got.values())}, ensure_ascii=False).encode())
     return (f"{total} pieces, {cells:,} cells asked and received, {s['empty']:,} empty, {s['zero']:,} zero"
             + (f", and {plus['cells']:,} cells of new codes" if plus else ""))
+
+
+def read_plus(http, folder: str, table: str, left, stop, only: dict, version: str) -> dict:
+    """The new codes, in the folder `plus`; its done.json."""
+    sub = os.path.join(folder, "plus")
+    if os.path.exists(os.path.join(sub, "meta.json")):
+        with open(os.path.join(sub, "meta.json"), encoding="utf-8") as f:
+            if json.load(f).get("only") != only:                             # one more month came
+                begin_again(sub, table)
+    load_table(http, sub, table, left, stop, only, plus_for=version)
+    return done_of(sub)
 
 
 def begin_again(folder: str, table: str) -> None:
@@ -351,6 +370,8 @@ def done_of(folder: str) -> dict:
             d = json.load(f)
     except FileNotFoundError:
         raise ValueError("not finished") from None
+    if "plus" not in d:
+        raise ValueError("from the first program: the lists were not read again")
     if len(d["versions"]) != 1:
         raise ValueError(f"{len(d['versions'])} versions of the table in one reading")
     return d
@@ -432,7 +453,7 @@ def main(argv=None, session=None, sleep=time.sleep) -> int:
             tables = list(dict.fromkeys(x.strip() for x in f if x.strip() and not x.startswith("#")))
     if a.check:
         names = [os.path.basename(folder_of(a.out, a.source, t, only)) for t in tables] or sorted(
-            n for n in os.listdir(root) if os.path.exists(os.path.join(root, n, "done.json")))
+            n for n in os.listdir(root) if ".old_" not in n and os.path.exists(os.path.join(root, n, "done.json")))
         bad = [(n, w) for n in names if (w := check(os.path.join(root, n)))]
         for n, w in bad:
             print("FAULT", n, w)

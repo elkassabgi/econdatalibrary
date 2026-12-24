@@ -249,9 +249,44 @@ def test_a_reading_of_the_first_program_is_looked_at_again(run):
         json.dump(d, f)
     before = o.data
     more_codes("D2", "2.2")(o)
-    o.updated = lambda n: "v1"
+    assert run(o, "--check") == 1                                      # good only when the lists were read again
+    with pytest.raises(ValueError):
+        next(L.answers(run.folder))
     assert run(o) == 0 and done(run.folder)["plus"] and o.data > before
-    assert len(cells(run.folder)) == 7 * 13 * 3
+    assert len(cells(run.folder)) == 7 * 13 * 3 and done(run.folder)["versions"] == ["v2"]
+
+
+def test_a_new_month_and_then_one_more_version(run):
+    o = Office([7, 13, 2])
+    o.get_real = o.get
+
+    def get(url, **kw):                                                # the month comes when the main folder is read whole
+        if o.metas == 1:
+            more_codes("D2", "2.2")(o)
+        return o.get_real(url, **kw)
+    o.get = get
+    o.updated = lambda k: "v1"
+    versions = {"now": "v2"}
+
+    def third(o):
+        versions["now"] = "v3"
+    assert run(o, "--most", "4") in (0, 5)
+    o.before[o.data + 3] = third                                       # a third version while the old pieces are read again
+    o.updated = lambda k: versions["now"]
+    for _ in range(3):
+        if run(o) == 0:
+            break
+    d = done(run.folder)
+    assert d["versions"] == ["v3"] and d["plus"] and L.check(run.folder) is None
+    assert {x["updated"] for f in (run.folder, os.path.join(run.folder, "plus")) for x in L.ledger(f)[0].values()} == {"v3"}
+    assert cells(run.folder) == {k: o.value(k) for k in itertools.product(*(v for _, v in o.lists))}
+
+
+def test_check_leaves_out_old_folders(run, tmp_path):
+    o = Office([3])
+    assert run(o) == 0
+    os.rename(run.folder, run.folder + ".old_1")
+    assert L.main(["--source", "scb", "--out", str(tmp_path), "--check"]) == 1      # no table at all is not good
 
 
 def test_two_versions_are_never_done(run):
