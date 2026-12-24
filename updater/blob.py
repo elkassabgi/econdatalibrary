@@ -93,7 +93,10 @@ def read_table(path: str, columns=None):
         if data is None:
             raise FileNotFoundError(f"R2 object absent for {path!r}")
         return pq.read_table(io.BytesIO(data), columns=columns)
-    return pq.read_table(path, columns=columns)
+    # partitioning=None: the FILE's own columns, as the R2 branch gives. By default Arrow adds a
+    # column for a folder named period=2013q3, and merge then refuses the source's next write to
+    # that file ("new data is missing column(s) ['period']").
+    return pq.read_table(path, columns=columns, partitioning=None)
 
 
 def iter_batches(path: str, columns=None, batch_size: int = 1_000_000):
