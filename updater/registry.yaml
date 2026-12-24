@@ -68,17 +68,16 @@ sources:
   scripts:
   - jobs/ingest_adb_kidb.py
   strategy: sdmx_delta
-  strategy_reason: ADB KIDB is SDMX 3.0 and the matrix confirms startPeriod is accepted on the data URL; annual cadence makes
-    deltas cheap, so fetch only periods after each flow's max(obs_date) and merge per dataflow.
-  cadence: annual
+  strategy_reason: ADB gives each of its 15 top tables whole in one request (15 requests, about 40 seconds), so every pass
+    reads all of them. Before 2026-12-24 only the newest year was asked, from an address that ADB has closed.
+  cadence: monthly
+  data_cadence: annual
   refresh_cost: medium
   out_dir: adb
   review: true
   adapter:
-    vintage_signal: 'Date-tail per flow: append &startPeriod=<last_obs_year+1> to GET /v4/sdmx/data/{agency},{flow}/{freq}.{code}.?format=sdmx-csv.
-      No clean vintage/version feed is exposed, so re-pull at startPeriod=last_year for changed-flow safety; _dataflows.json
-      catalog cache detects newly added flows.'
-    since_param: startPeriod=<last_obs_year+1> on /v4/sdmx/data/{agency},{flow}/{freq}.{code}.
+    vintage_signal: none (ADB gives no edition date); every pass reads all tables
+    since_param: none; GET /api/v5/sdmx/data/ADB,DF_<TABLE>/A..?format=sdmx-csv for the 15 top tables
     out_paths_note: 'Multi-file: one parquet per dataflow at data/clean_full/adb/<FLOW>.parquet (~59) plus sidecars _dataflows.json,
       _economies.json, _empty/<FLOW>.txt. Empty flags can permanently suppress flows that later gain data - clear _empty on
       delta runs.'
