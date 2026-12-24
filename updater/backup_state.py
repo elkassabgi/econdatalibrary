@@ -64,6 +64,7 @@ CODES = {
     "damaged": "a set is damaged",
     "future": "the newest set has a time in the future, so its age is not known",
     "value_check_missing": "the newest set does not hold the record of the value check",
+    "files_left_out": "the newest set was made, but some files are not in it: replaced editions or notes of passes that died",
     "last_run_not_ok": "the last run made no backup",
     "not_removed": "old sets could not be removed and still use the disk",
     "not_configured": "the backup folder is not set on this computer",
