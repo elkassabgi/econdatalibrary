@@ -108,11 +108,11 @@ def test_a_folder_with_only_working_files_has_no_data(tmp_path):
 def test_the_usda_reader_and_the_fed_board_reader_leave_them_out(tmp_path):
     usda = [n for n, r in R._RESOLVERS.items() if n == "usda"]
     assert usda, "the usda resolver is not registered under its name any more"
-    good = _put(tmp_path / "usda", "cube/part_000.parquet", _table([4]))
+    good = [_put(tmp_path / "usda", f"cube/part_00{i}.parquet", _table([4 + i])) for i in range(2)]
     _put(tmp_path / "usda", "parts/x.parquet", _table([4]))
     res = R._RESOLVERS["usda"]("usda:SURVEY|STATE|CORN", str(tmp_path))
     assert [os.path.normpath(p) for p in ([res.parquet_path] if isinstance(res.parquet_path, str)
-                                          else res.parquet_path)] == [os.path.normpath(good)]
+                                          else res.parquet_path)] == [os.path.normpath(p) for p in good]
     good = _put(tmp_path / "fed_board", "H15.parquet", _table([4]))
     _put(tmp_path / "fed_board", "H15.part0.parquet", _table([4], value=-1.0))
     res = R._RESOLVERS["fed_board"]("fed_board:K", str(tmp_path))

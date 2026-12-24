@@ -196,7 +196,7 @@ def test_the_resolvers_that_read_a_folder_are_named():
     from core import derive_csv                                      # noqa: F401 - it puts econdl on the path
     from econdl import _resolve
     many = {src for src, fn in _resolve._RESOLVERS.items()
-            if any(x in inspect.getsource(fn) for x in ("glob.glob(", "os.path.isdir("))}
+            if any(x in inspect.getsource(fn) for x in ("glob.glob(", "os.path.isdir(", "data_files("))}
     # fed_board looks at all its files only for an id without a flow: read_by() names that case
     assert many == set(csv_proof.READS_FOLDER) | {"fed_board"}
 
