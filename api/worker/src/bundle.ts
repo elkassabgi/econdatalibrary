@@ -15,6 +15,7 @@
 // ---------------------------------------------------------------------------
 
 import type { CountRow, Env, SourceRow, LicenseRow, SeriesRow, SeriesIdRow } from "./types.ts";
+import { replacedBy } from "./replacedIds.ts";
 import { noValuesDetail } from "./noValues.ts";
 import { SELECT_SOURCE, SELECT_LICENSE, SELECT_SERIES, searchIdPrefixCountSql, seriesIdsForSourceSql } from "./sql.ts";
 import { json, badRequest, licenseBlock, supportedSources, sourceOf, dbFor, dbForSeries } from "./util.ts";
@@ -155,7 +156,8 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
     // FIRST -> not_found for an unknown id; THEN resolver support -> not_migrated.
     const known = listed || await dbForSeries(env, id).prepare(SELECT_SERIES).bind(id).first<SeriesRow>();
     if (!known) {
-      unresolved.push({ id, reason: "not_found: unknown series id" });
+      const r = await replacedBy(id, env);
+      unresolved.push({ id, reason: r ? `id_replaced: ${r.detail} (HTTP 410 on direct fetch)` : "not_found: unknown series id" });
       continue;
     }
     if (!supported.has(src)) {
