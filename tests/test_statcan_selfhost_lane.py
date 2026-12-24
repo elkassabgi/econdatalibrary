@@ -131,7 +131,8 @@ def _fresh_module_state():
 
 # Every child process these tests start carries this argument, so a test that died early cannot leave one behind
 # (R2236: a stopped job's process tree is listed and stopped, never assumed gone).
-CHILD_MARK = "b3-selfhost-lane-test-child"
+# The process id is in the mark: two runs on one machine must not stop each other's children.
+CHILD_MARK = f"econ-lane-test-{os.getpid()}-child"
 
 
 @pytest.fixture(autouse=True)
