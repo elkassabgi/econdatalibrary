@@ -18,7 +18,8 @@ Run: python jobs/ingest_insee_bdm.py [--dry]
          the keys of the series only (no observations), one request for each flow, and writes no parquet file.
          It writes only after the switch to the own server (core/cutover.py) and from the live checkout: a list that is
          made before goes to a store that is not copied by name. It takes the writer lock for the write at the end only, and
-         waits for it up to 30 minutes. With --dry it writes nothing and runs at any time.
+         waits for it up to 30 minutes; then the answers are lost. An update can hold the lock for hours, so start it
+         when no update runs. With --dry it writes nothing and runs at any time.
 """
 from __future__ import annotations
 import datetime as dt, os, re, sys, time
