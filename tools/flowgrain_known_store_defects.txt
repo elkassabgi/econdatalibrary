@@ -9,3 +9,20 @@ scb:AA:AA0003:AA0003B:MotFlyktAldBAS	938 residual old-grain rows, same axis defe
 scb:AA:AA0003:AA0003B:MotFlyktUtbBAS	795 residual old-grain rows, same axis defect; R724
 scb:BE:BE0101:BE0101K:Adopterade	34,200 residual old-grain rows: a "year of birth" axis read as time (store 1911..2024, publisher Tid 2000..2024); R724
 scb:BE:BE0101:BE0101K:AdopteradeCKM	1,725 residual old-grain rows, same axis defect (publisher Tid 2025); R724
+# cbs_nl (2026-12-23): jobs/ingest_cbs_nl.py dates each period code yyyyX0.. to 31 July of yyyy+2, whatever its CBS title says.
+# Named because no key shape shows it. NOT COMPLETE: the census of all cbs_nl period lists was still running. Remove a line
+# only after the crawler dates these codes from the CBS title and the table is published again.
+cbs_nl:37117	yyyyX0.. codes dated +2 years; whole range: shown 2001 to 2018, CBS 1999 to 2016
+cbs_nl:37129	yyyyX0.. codes dated +2 years; whole range: shown 2002 to 2012, CBS 2000 to 2010
+cbs_nl:37137emi	yyyyX0.. codes dated +2 years; whole range: shown 2003 to 2018, CBS 2001 to 2016
+cbs_nl:37169ewl	yyyyX0.. codes dated +2 years; whole range: shown 1997 to 2007, CBS 1995 to 2005
+cbs_nl:03722GLD	yyyyX0.. codes dated +2 years; whole range: shown 1997 to 2006, CBS 1995 to 2004
+cbs_nl:37282	yyyyX0.. codes dated +2 years; whole range: shown 1991 to 2018, CBS winter 1989/1990 to winter 2015/2016
+cbs_nl:37450	yyyyX0.. codes dated +2 years; whole range: shown 1863 to 2008, CBS 1861-1866 to 2006-2011
+cbs_nl:60046ned	yyyyX0.. codes dated +2 years; whole range: shown 1994 to 2012, CBS 1992 to 2010
+cbs_nl:60046eng	yyyyX0.. codes dated +2 years; whole range: shown 1994 to 2012, CBS 1992 to 2010
+cbs_nl:80004ned	yyyyX0.. codes dated +2 years; whole range: shown 1952 only, CBS 1950-1994 to 1950-2012
+cbs_nl:81976NED	yyyyX0.. codes dated +2 years; whole range: shown 2013 only, CBS 2008/2011
+cbs_nl:37488	yyyyX0.. codes dated +2 years; end: shown 2004, CBS 2002 1st-3rd quarter
+cbs_nl:37488eng	yyyyX0.. codes dated +2 years; end: shown 2004, CBS 2002 1st-3rd quarter
+cbs_nl:37448	yyyyX0.. codes dated +2 years; end: right today (2025-09-01); the next publish would make it 2027-07-31, CBS 2025X000 is January-September 2025

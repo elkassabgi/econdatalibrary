@@ -540,6 +540,24 @@ def csv_retry_lines(groups, now, backlog_of, days) -> list:
     return out + ["  " + CSV_RETRY_DRAIN_NOT_RECORDED, ""]
 
 
+def coverage_lines(state_path: str) -> list:
+    """The mail's lines on catalogue dates (core/coverage_dates.py): how many are owed, and for each source how many
+    ids are refused and why. A state file without the tables RAISES, as read_csv_retry_queue does."""
+    from core.coverage_dates import refused_text                          # noqa: PLC0415
+    con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
+    try:
+        owed = con.execute("SELECT COUNT(*) FROM coverage_owed").fetchone()[0]
+        by: dict = {}
+        for sid, why, n in con.execute("SELECT source_id, reason, COUNT(*) FROM coverage_refused "
+                                       "GROUP BY source_id, reason"):
+            by.setdefault(sid, {})[why] = n
+    finally:
+        con.close()
+    total = sum(sum(v.values()) for v in by.values())
+    return ([f"  catalogue dates: {owed:,} owed, {total:,} refused in {len(by)} source(s)"]
+            + [f"     {sid:38} {refused_text(v)}" for sid, v in sorted(by.items())] + [""])
+
+
 def read_guard_beat(timeout_s: float = GUARD_BEAT_READ_S):
     """The workstation's guard beat from R2 (tools/guard_heartbeat.py --publish), or {"unreadable": why}.
     It carries the publisher-notice summary, which this CI job cannot see any other way. BOUNDED: the read
@@ -916,6 +934,10 @@ def main() -> None:
     except Exception as _qe:                                          # noqa: BLE001
         _csvq = [f"  csv retry queue: could not be read ({type(_qe).__name__}) - its size and age are unknown "
                  f"this morning; " + CSV_RETRY_DRAIN_NOT_RECORDED, ""]
+    try:
+        _csvq = _csvq + coverage_lines(STATE)
+    except Exception as _ce:                                          # noqa: BLE001
+        _csvq = _csvq + [f"  catalogue dates: could not be read ({type(_ce).__name__})", ""]
 
     # PAUSED ON PURPOSE: computed once, rendered in both bodies. Their state rows are frozen at the last run, so an
     # old "ok" must not count as current and an old error asks for nothing. An unreadable rule is SAID.

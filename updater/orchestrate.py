@@ -33,6 +33,7 @@ from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
 from .strategies.fetchers import implemented as fetcher_implemented
 from .strategies.fetchers._common import sane_since
 from .errors import TransientError, DefinitiveError
+from core import coverage_dates
 from core.csv_limit import FETCH_FIELD_LIMIT as _FETCH_FIELD_LIMIT
 from core.csv_limit import field_size_limit as _csv_field_size_limit
 
@@ -4245,6 +4246,7 @@ def _catalog_ids_for(source_id: str, changed_keys):
 def run_once(sources=None, strategies=None, cadences=None, force=False, dry=False,
              store=None, blob=None, scheduled=False):
     store = store or StateStore()
+    coverage_dates.bind(store)               # derive books the dates of what it PUTs in this state
     # Validate the registry up front — fail loudly rather than silently run a
     # malformed/incomplete registry (the documented coverage gate). The expected
     # count is the MEASURED number from updater/REGISTRY_RECONCILIATION.md (§5.6).
@@ -5048,6 +5050,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                        f" (worst {worst[1]} e.g. {str(worst[0])[:60]})")
             print(f"[orchestrator] <<< {unit.key} took "
                   f"{time.time() - t_unit:,.0f}s{mem}{bad}", flush=True)
+            if not dry:
+                coverage_dates.flush(store, _catalogue_file, unit.key)   # start_date and end_date of what was PUT
     if not dry:
         # AFTER the loop, in leftover time only (D1, review AR-413): see _drain_leftover_retries.
         for _u in _skipped_for_drain:
@@ -5068,6 +5072,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         except BaseException as e:                       # noqa: BLE001 - the drain never ends a pass that ran
             print(f"[orchestrator] csv retry drain after the unit loop FAILED - {ascii(e)[:300]}; nothing it did "
                   f"is recorded on any unit, the queued ids stay queued", flush=True)
+        coverage_dates.flush(store, _catalogue_file, "csv retry drain")
     if not_due:
         # Restated in the summary so a reader who sees "0 unit(s) processed" can tell a
         # healthy cadence skip from a source that cannot run at all.

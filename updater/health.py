@@ -21,6 +21,7 @@ import sys
 from collections import Counter
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
+from core import coverage_dates
 from . import config, registry
 from .calendars import closed_test, daily_data_clock, holiday_test, weekends_open
 from .state import StateStore
@@ -1278,6 +1279,8 @@ def assess(store=None) -> dict:
         dowed.setdefault(r["source_id"], []).append(r)
     # csv_retry_queue per source, ONE GROUP BY: {source_id: (ids, oldest enqueued_utc, ids with no stamp)}
     retry_q = store.csv_retry_backlog()
+    # ids whose published CSV has dates that must not go to the catalogue: {source_id: {reason: ids}}. Shown only.
+    refused_dates = store.coverage_refused_counts()
     reg ={e["source_id"]: e for e in registry.load().get("sources", [])}
     # STUCK-RUN ALARM: computed ONCE per assess from the runs history. Shown in each row and in the table; it
     # changes NO verdict and NO gate (phase 1). An unreadable history is SAID (repeat_failure None + the error).
@@ -1724,6 +1727,8 @@ def assess(store=None) -> dict:
                 attention = [backlog["text"]] + list(attention)
             else:
                 attention = list(attention) + [backlog["text"]]
+        if refused_dates.get(sid):               # a note, not a verdict: the data is right, its two dates are old
+            attention = list(attention) + ["CATALOGUE DATES: " + coverage_dates.refused_text(refused_dates[sid])]
 
         # PAUSED ON PURPOSE (2026-12-24): nothing runs this source, so its ages can only grow; RED-SLA for months
         # would say "broken" about a decision. Its own verdict, never OK and never red, with the reason FIRST and the
