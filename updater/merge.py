@@ -29,6 +29,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from . import blob as fsblob
+from . import merge_guard
 from .errors import DefinitiveError
 
 DEDUP_KEYS = ("series_key", "obs_date")
@@ -274,7 +275,7 @@ def _note_changes(t, keys, same_as_next, n_existing) -> None:
         p["all_named"] = False
 
 
-def _dedup(table, keys, _changed_out=None, _n_existing=0):
+def _dedup(table, keys, _changed_out=None, _n_existing=0, _watch=None):
     keys = [k for k in keys if k in table.column_names]
     if not keys or table.num_rows == 0:
         return table
@@ -309,10 +310,10 @@ def _dedup(table, keys, _changed_out=None, _n_existing=0):
     # New data is appended after existing, so last still means "new wins".
     t = table.append_column("__i", pa.array(range(table.num_rows), type=pa.int64()))
     t = _sort(t, tuple(keys) + ("__i",))
-    return _keep_last_sorted(t, keys, _changed_out, _n_existing)
+    return _keep_last_sorted(t, keys, _changed_out, _n_existing, _watch)
 
 
-def _keep_last_sorted(t, keys, _changed_out=None, _n_existing=0):
+def _keep_last_sorted(t, keys, _changed_out=None, _n_existing=0, _watch=None):
     """The half of _dedup that runs AFTER its sort, shared with merge_and_write_bounded.
 
     `t` must already be sorted by (keys..., __i) and carry the int64 `__i` column (existing
@@ -328,6 +329,8 @@ def _keep_last_sorted(t, keys, _changed_out=None, _n_existing=0):
         if _changed_out is not None:
             _collect_changed(t, keys, None, _n_existing, _changed_out)
         _note_changes(t, keys, None, _n_existing)
+        if _watch is not None:
+            _watch.feed(t, None, _n_existing)
         return t.drop_columns(["__i"])
 
     # NULL == NULL MUST MEAN "SAME KEY" HERE. Arrow's equal() returns NULL when either side
@@ -366,6 +369,8 @@ def _keep_last_sorted(t, keys, _changed_out=None, _n_existing=0):
         # possibility of the report and the dedup disagreeing about what a run is.
         _collect_changed(t, keys, same_as_next, _n_existing, _changed_out)
     _note_changes(t, keys, same_as_next, _n_existing)
+    if _watch is not None:                      # the merge guard reads the same sorted table (updater/merge_guard.py)
+        _watch.feed(t, same_as_next, _n_existing)
     return t.filter(keep).drop_columns(["__i"])
 
 
@@ -550,7 +555,7 @@ book the whole source transient_fail (design review of 2026-09-07, change 2)."""
 
 def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
                     min_ratio=0.97, allow_empty=False, blob=None,
-                    report_changed_keys=False, changed_keys_cap=CHANGED_KEYS_CAP):
+                    report_changed_keys=False, changed_keys_cap=CHANGED_KEYS_CAP, own_guard=False):
     """Publish new_table to out_path under the never-shrink invariant.
 
     Returns (rows_written, last_obs_date).
@@ -580,6 +585,10 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
     per-key materialisation is bounded by new_table's size, and a giant merge
     (abs: 376M distinct series) must not discover that limit mid-publish. On any
     refusal the exception propagates and NOTHING escapes — no partial report.
+
+    VALUES (2026-12-24): a write that would take stored values away, or bring rows without values, above a small limit,
+    raises merge_guard.ValuesRefused (a DefinitiveError) and writes nothing; see updater/merge_guard.py. own_guard=True:
+    the caller judged the emptied cells itself with a finer rule (bea); only NaN is judged here.
     """
     if report_changed_keys:
         if mode != "merge":
@@ -615,6 +624,7 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
         prior = _table_from_bytes(raw) if raw is not None else None
         old_rows = prior.num_rows if prior is not None else 0
         existing = prior if mode == "merge" else None
+    watch = merge_guard.watch(out_path, new_table, dedup_keys, own_guard=own_guard)
 
     _TLS.pending = _no_changes() if mode == "merge" else None
     if existing is not None:  # merge mode with a published object to extend
@@ -625,14 +635,22 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
                 f"dedup key(s) {missing_keys} absent from columns {combined.column_names} at "
                 f"{out_path}; refusing to merge (dedup would silently break)")
         final = _dedup(combined, dedup_keys, _changed_out=changed,
-                       _n_existing=existing.num_rows)
+                       _n_existing=existing.num_rows, _watch=watch)
     elif mode == "merge":
         # No published object yet: every surviving key is new, so the report (if
         # asked for) is the whole deduped key set — _n_existing=0 makes every run
         # all-new inside the same code path, no special case.
-        final = _dedup(new_table, dedup_keys, _changed_out=changed, _n_existing=0)
+        final = _dedup(new_table, dedup_keys, _changed_out=changed, _n_existing=0, _watch=watch)
     else:  # overwrite — new_table is the full content; never-shrink still guards it
         final = new_table
+        if watch is not None:                     # no dedup here, so the comparison is made for the guard alone
+            prior = (fsblob.read_table(out_path) if fsblob.exists(out_path) else None) if blob is None else prior
+            cols = [c for c in dict.fromkeys((*dedup_keys, "value")) if c in new_table.column_names]
+            if prior is not None and all(c in prior.column_names for c in cols):
+                _dedup(pa.concat_tables([prior.select(cols), new_table.select(cols)], promote_options="permissive"),
+                       dedup_keys, _n_existing=prior.num_rows, _watch=watch)
+            elif prior is None:
+                _dedup(new_table.select(cols), dedup_keys, _watch=watch)
 
     n = final.num_rows
     if n == 0 and not allow_empty:
@@ -640,6 +658,8 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
     if old_rows and n < old_rows * min_ratio:
         raise DefinitiveError(
             f"refusing shrink {old_rows}->{n} at {out_path} (< {min_ratio:.0%} of existing)")
+    if watch is not None:
+        watch.check()
 
     _report_impossible_dates(final, out_path)
 
@@ -649,6 +669,8 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
     else:
         blob.put_atomic(out_path, _table_to_bytes(final))
     _commit_changes()                                     # only now: the file is written
+    if watch is not None:
+        watch.done()
     last = _max_obs_date(final)
 
     # RETURN THE WORKING SET TO THE OS BEFORE THE NEXT CALL (2026-07-30).
@@ -845,7 +867,7 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
                             min_ratio=0.97, allow_empty=False, report_changed_keys=False,
                             changed_keys_cap=CHANGED_KEYS_CAP, in_memory_max_bytes=None,
                             in_memory_max_new_rows=None, memory_limit=None, batch_rows=None,
-                            stored_copy=None):
+                            stored_copy=None, own_guard=False):
     """merge_and_write(out_path, new_table, mode="merge", ...) with memory independent of the
     stored file's size. Same contract: returns (rows_written, last_obs_date), plus the
     changed-key dict when report_changed_keys=True; raises ValueError from the report's entry
@@ -903,7 +925,7 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
         return merge_and_write(out_path, new_table, mode="merge", dedup_keys=dedup_keys,
                                min_ratio=min_ratio, allow_empty=allow_empty,
                                report_changed_keys=report_changed_keys,
-                               changed_keys_cap=changed_keys_cap)
+                               changed_keys_cap=changed_keys_cap, own_guard=own_guard)
 
     absent = [k for k in keys if k not in new_cols]
     if absent:
@@ -995,6 +1017,8 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
             ).to_arrow_reader(batch_rows or BOUNDED_BATCH_ROWS)
 
             changed = {} if report_changed_keys else None
+            watch = (merge_guard.watch(out_path, new_table, keys, own_guard=own_guard) if new_table is not None
+                     else merge_guard.Watch(out_path, keys, own_guard=own_guard))
             n_out = 0
             last = None
             imp = [0, None, None]              # rows, first sample key, first sample date
@@ -1003,7 +1027,7 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
                 nonlocal writer, n_out, last
                 if chunk.num_rows == 0:
                     return
-                kept = _keep_last_sorted(chunk.combine_chunks(), keys, changed, old_rows)
+                kept = _keep_last_sorted(chunk.combine_chunks(), keys, changed, old_rows, watch)
                 if kept.num_rows == 0:
                     return
                 kept = kept.cast(out_schema)
@@ -1048,6 +1072,8 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
         if old_rows and n_out < old_rows * min_ratio:
             raise DefinitiveError(
                 f"refusing shrink {old_rows}->{n_out} at {out_path} (< {min_ratio:.0%} of existing)")
+        if watch is not None:
+            watch.check()
         if n_out == 0:
             pq.write_table(out_schema.empty_table(), tmp, compression="zstd")
         if imp[0]:
@@ -1055,6 +1081,8 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
         fsblob.commit_local_file(tmp, out_path)
         published = True
         _commit_changes()
+        if watch is not None:
+            watch.done()
         last_s = str(last) if last is not None else None
     except (duckdb.Error, OSError, MemoryError, pa.ArrowMemoryError) as e:
         # A spill directory that runs out of disk, an allocation DuckDB cannot satisfy inside its

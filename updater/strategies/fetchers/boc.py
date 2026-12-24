@@ -177,6 +177,8 @@ def update(unit, since) -> Result:
                     cursors[name] = iso
         if got:
             tally.added_unit(got, f"batch@{i}")
+        else:                              # the window starts AT the oldest stored date: a good answer has a value
+            tally.answered_empty(f"batch@{i}", any(n in stored for n in batch))
 
     total = blob.row_count(path) if blob.exists(path) else 0
     maxd = None
