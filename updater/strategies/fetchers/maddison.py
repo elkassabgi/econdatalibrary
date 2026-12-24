@@ -1,68 +1,89 @@
-"""S1 bulk fetcher — Maddison Project Database (rug.nl, GGDC).
+"""S1 bulk fetcher - Maddison Project Database, edition 2023 (GGDC, University of Groningen).
 
-One workbook (mpd2020.xlsx) holding long-run GDP-per-capita and population estimates:
-36,905 observations across 338 series.
+One workbook (mpd2023_web.xlsx, Dataverse file 421302), sheet "Full data": GDP per capita and
+population, 39,241 observations in 338 series, year 1 to 2022 (counted 2026-12-24 from the file).
 
-WHY A FETCHER AND NOT A WRAPPER OF main(). `jobs/ingest_maddison.py:main()` begins with
+ONE EDITION UNDER ONE ID, REPLACED AND NOT MERGED (2026-12-24). Until then these ids carried the 2020
+edition (newest year 2018) while the terms link named the 2023 edition. The 2023 edition has the SAME
+338 ids, so no id moves. It gives other values for 9,342 of the 36,905 stored observations, adds 2,829,
+and no longer publishes 493 (484 of them gdppc:ITA between 1310 and 1800, now 1451, 1501 ... 1751 only).
+A merge would keep those 493 next to the new values: a series that no edition ever published. So the
+new workbook is written over the old file. The 2020 edition stays available as ggdc:MADDISON:<var>:<ISO>.
 
-    if os.path.exists(out_path):
-        log(f"Already done: {n:,} rows"); return
+WHAT REFUSES A BAD WORKBOOK, since an overwrite has no old rows to fall back on:
+  * the SHA-1 of the download must equal the one Dataverse publishes (when Dataverse gives one);
+  * a workbook that lacks a stored id is refused: an id must never vanish from the public site;
+  * merge.merge_and_write refuses a result under 97 % of the stored rows.
 
-which is right for a one-off load and inert as an updater: scheduled, it would log "Already
-done" forever and report success. Its parse was also inline in main() with no callable to
-reuse, so — rather than copy it and let the two drift — the parse was EXTRACTED into
-`ingest_maddison.parse_xlsx()`, a pure function with no download, no skip rule and no error
-policy. main() now delegates to it too, so there is exactly ONE parser. Verified: main no
-longer mentions openpyxl, and the extracted parser reproduces the published store EXACTLY —
-36,905 rows / 338 series parsed from the live workbook against 36,905 rows on disk.
+CHANGED SET. merge_and_write reports it in merge mode only, so it is measured here: each key whose rows
+differ from the stored rows, a removed observation included (its CSV must lose the row too).
 
-VINTAGE — MEASURED (the R164 rule). rug.nl serves a stable validator on the workbook: two HEADs
-15s apart returned identical ETag (W/"69d3b691-…-33.36;1605281601766"), Last-Modified
-(Fri, 13 Nov 2020 15:33:21 GMT) and Content-Length (1,764,793). Unlike federalreserve.gov
-(Last-Modified regenerated per request) or data.bis.org (ETags flapping across replicas), an
-http_vintage gate genuinely hits here.
+HELD UNTIL AFTER T0, AND TAKEN BY HAND ONCE. The new values and the new titles must reach the user together,
+and the catalogue is free to write only after the switch to self-hosting (T0). So a normal pass never loads an
+edition that the store does not carry yet: while the sidecar names another edition (the 2020 store names none)
+update() asks nothing of the publisher, writes nothing and says "held" (only the strategy's probe reads the SHA-1). One pass by hand takes the edition:
+MADDISON_ADOPT_EDITION=2023 (run jobs/ingest_maddison.py: it loads nothing and prints the whole command); before T0
+even that is refused.
+From then on the sidecar carries the edition and normal passes work.
+A pass that was cut can be repeated: while the variable is set the "unchanged" exit is not taken and ALL keys are
+handed over as changed, whatever the store holds. So a stop after the merge or after the sidecar cannot leave the
+user's files on the old edition: run it again. Unset the variable afterwards.
 
-The dataverse.nl mirror in ig.URLS returns **403** to us and is kept only as the ingest's
-fallback; it is NOT part of the vintage, because hashing a 403 would produce a stable token
-that means nothing. The primary URL is the one gated.
+VINTAGE. The Dataverse file API gives SHA-1 and size (a HEAD on the file answers 403, a GET works;
+fetchers/ggdc.py reads the same file the same way). An edition is a fixed file: `no_change` is the
+honest answer until GGDC ships a new one, and a new edition is a NEW file id - then change
+EDITION and DATAVERSE_FILE in jobs/ingest_maddison.py, the edition in configs/ and the titles.
 
-MADDISON IS A RELEASE DATASET, NOT A TICKING SERIES. mpd2020 has not moved since 2020 and the
-next release will be a new file. So the honest expectation is `no_change` essentially forever,
-with the gate moving when GGDC republishes — that is the source being correctly current, not a
-frozen one, and it is exactly why the vintage must key on the publisher's own validator rather
-than on a clock.
-
-HONEST-STATUS: download failure -> TransientError (retried, data kept). A workbook that
-downloads but parses to ZERO rows -> DefinitiveError via finalize's structural path, with the
-vintage NOT advanced, so a parser break resurfaces instead of being sealed in.
+HONEST-STATUS: download failure -> TransientError (retried, data kept). A workbook that parses to ZERO
+rows -> DefinitiveError via finalize, with the vintage NOT recorded, so a parser break resurfaces.
 """
 from __future__ import annotations
+import hashlib
 import json
 import os
 
 import pyarrow as pa
 import requests
 
+from core import cutover
 from ... import blob, config, merge
-from ...errors import TransientError
+from ...errors import DefinitiveError, TransientError
 from ..base import Result
 from ._common import Tally, cursors_from_parquet, finalize
-from ._vintage import http_vintage
-from jobs import ingest_maddison as ig     # URLS + the EXTRACTED pure parser
+from .ggdc import _dv_vintage
+from jobs import ingest_maddison as ig     # the edition, its URL and the one parser
 
 SOURCE = "maddison"
 SIDECAR = "_workbook_vintage.json"
 DEDUP = ("series_key", "obs_date")
 PRIMARY = ig.URLS[0]
+LABEL = f"edition {ig.EDITION}"
+ADOPT = "MADDISON_ADOPT_EDITION"
 
 
 def current_vintage(unit):
-    """The workbook's own HTTP validator. Moves iff GGDC republishes it."""
-    try:
-        v = http_vintage(PRIMARY)
-    except Exception:                                        # noqa: BLE001
-        return None
+    """'<file id>:<SHA-1>:<size>' from the Dataverse file API. Moves iff GGDC republishes the file."""
+    v = _dv_vintage(ig.DATAVERSE_FILE)
     return f"maddison:{v}" if v else None
+
+
+def _by_key(tbl) -> dict:
+    """{series_key: {obs_date: value}}"""
+    out: dict = {}
+    for k, d, v in zip(*(tbl.column(c).to_pylist() for c in ("series_key", "obs_date", "value"))):
+        out.setdefault(k, {})[d] = v
+    return out
+
+
+def _changed(old: dict, new: dict) -> dict:
+    """{series_key: newest changed obs_date} between two editions; a removed observation is a change."""
+    out = {}
+    for k in old.keys() | new.keys():
+        a, b = old.get(k, {}), new.get(k, {})
+        ds = [d for d in a.keys() | b.keys() if d not in a or d not in b or a[d] != b[d]]
+        if ds:
+            out[k] = max(ds).isoformat()
+    return out
 
 
 def _load(out_dir) -> dict:
@@ -80,24 +101,32 @@ def update(unit, since) -> Result:
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "maddison.parquet")
 
-    sess = requests.Session()
-    try:
-        cur_v = http_vintage(PRIMARY, session=sess) or ""
-    except Exception:                                        # noqa: BLE001
-        cur_v = ""                                           # unknown -> fetch anyway
-
     sidecar = _load(out_dir)
     tally = Tally()
-    if cur_v and sidecar.get("primary") == cur_v and blob.exists(path):
+    adopt = os.environ.get(ADOPT, "").strip() == ig.EDITION
+    if adopt and not cutover.is_cut_over():
+        raise DefinitiveError(f"maddison: {LABEL} may be taken only after T0; nothing written, existing data kept")
+    if not adopt:
+        if sidecar.get("edition") != ig.EDITION:             # the store does not carry this edition yet
+            res = finalize(tally, blob.row_count(path), since or None, source=SOURCE)
+            res.error = (f"{LABEL} is held: the store carries an earlier edition, and the new one is taken once by "
+                         f"hand after T0, together with its titles ({ADOPT}={ig.EDITION}); nothing was written")
+            return res
+
+    cur_v = _dv_vintage(ig.DATAVERSE_FILE) or ""             # unknown -> fetch anyway
+    if not adopt and cur_v and sidecar.get("primary") == cur_v and blob.exists(path):
         print(f"[maddison] workbook unchanged ({cur_v}) — skipped", flush=True)
         return finalize(tally, blob.row_count(path), since or None, source=SOURCE)
 
     try:
-        r = sess.get(PRIMARY, headers=ig.UA, timeout=300)
+        r = requests.get(PRIMARY, headers=ig.UA, timeout=300)
         r.raise_for_status()
         content = r.content
     except Exception as e:                                   # noqa: BLE001
         raise TransientError(f"maddison: workbook download failed: {e!r}") from e
+    if cur_v and hashlib.sha1(content).hexdigest() != cur_v.split(":")[1]:
+        raise TransientError(f"maddison: the download ({len(content):,} bytes) does not have the SHA-1 "
+                             f"that Dataverse gives; nothing written")
 
     try:
         keys, dates, vals = ig.parse_xlsx(content)
@@ -107,7 +136,7 @@ def update(unit, since) -> Result:
     if not vals:
         # Downloaded fine, parsed to nothing — a real break. The vintage is NOT recorded, so
         # this resurfaces next run instead of being sealed in behind a green status.
-        tally.structural_unit("mpd2020.xlsx parsed to 0 observations")
+        tally.structural_unit(f"{LABEL}: the workbook parsed to 0 observations")
         return finalize(tally, blob.row_count(path) if blob.exists(path) else 0,
                         since or None, source=SOURCE)
 
@@ -116,17 +145,34 @@ def update(unit, since) -> Result:
         "obs_date": pa.array(dates, pa.date32()),
         "value": pa.array(vals, pa.float64()),
     })
-    before = blob.row_count(path) if blob.exists(path) else 0
-    total, maxd = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
-    tally.added_unit(max(0, total - before), "mpd2020")
-    print(f"[maddison] parsed {len(keys):,} obs / {len(set(keys)):,} series; "
-          f"store {before:,} -> {total:,}", flush=True)
+    new = _by_key(tbl)
+    if sum(map(len, new.values())) != tbl.num_rows:
+        raise DefinitiveError(f"maddison: {LABEL} gives one key two values for one year; nothing written")
+    old = _by_key(blob.read_table(path)) if blob.exists(path) else {}
+    gone = sorted(old.keys() - new.keys())
+    if gone:
+        raise DefinitiveError(f"maddison: {LABEL} lacks {len(gone)} stored id(s), e.g. {gone[:3]}; "
+                              f"nothing written, existing data kept")
+    before = sum(map(len, old.values()))
+    changed = _changed(old, new)
+    if adopt:                                                # also what an earlier, cut adoption stored but never served
+        changed = {k: max(v).isoformat() for k, v in new.items()}
+    total, maxd = merge.merge_and_write(path, tbl.sort_by([(k, "ascending") for k in DEDUP]),
+                                        mode="overwrite", dedup_keys=DEDUP)
+    if total > before:
+        tally.added_unit(total - before, LABEL)
+    elif changed:
+        tally.revised_unit(LABEL)
+    else:
+        tally.empty_unit(LABEL)
+    print(f"[maddison] {LABEL}: {total:,} obs / {len(new):,} series (store had {before:,}); "
+          f"{len(changed):,} series changed", flush=True)
 
-    if cur_v:
-        blob.write_bytes_atomic(
-            os.path.join(out_dir, SIDECAR),
-            json.dumps({"primary": cur_v, "url": PRIMARY}, indent=1).encode("utf-8"))
-    # §5.7: without cursors the orchestrator cannot re-derive the changed CSVs, demotes the
-    # run to partial and withholds the vintage bump — so it would republish forever.
-    return finalize(tally, total, maxd or (since or None), source=SOURCE,
-                    series_cursors=cursors_from_parquet(path))
+    # The edition is written even when Dataverse gave no vintage: the store carries it now ("" is fetched again).
+    blob.write_bytes_atomic(
+        os.path.join(out_dir, SIDECAR),
+        json.dumps({"primary": cur_v, "url": PRIMARY, "edition": ig.EDITION}, indent=1).encode("utf-8"))
+    res = finalize(tally, total, maxd or (since or None), source=SOURCE,
+                   series_cursors=cursors_from_parquet(path))
+    res.changed_keys = changed                               # the CSV phase derives exactly these
+    return res

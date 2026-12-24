@@ -40,10 +40,40 @@ def _derive_citation(name: str | None, homepage: str | None) -> tuple[str, str]:
     return short, long
 
 
+def managed(cfg: dict, sid: str, src: str, source: dict, meta: dict) -> dict:
+    """The metadata of one series with the four managed keys written; every other key stays as it is.
+
+    A source that holds several data sets under one id space (ggdc) may give `by_prefix`: {"MADDISON:": {...}}.
+    Its fields replace the source's fields for the ids `<source>:<prefix>...`."""
+    y = dict((cfg.get("sources", {}) or {}).get(src) or {})
+    for prefix, own in (y.pop("by_prefix", None) or {}).items():
+        if sid.startswith(f"{src}:{prefix}"):
+            y.update(own)
+    meta = dict(meta)
+
+    # producer-first citation: explicit YAML wins, else derive from registry.
+    cs, cl = y.get("citation_short"), y.get("citation_long")
+    if not (cs and cl):
+        dshort, dlong = _derive_citation(source.get("name"), source.get("homepage"))
+        cs, cl = cs or dshort, cl or dlong
+    meta["citation_short"] = cs
+    meta["citation_long"] = cl
+
+    # caveats: only where the source declares them (never invent).
+    if y.get("description_key"):
+        meta["description_key"] = list(y["description_key"])
+    else:
+        meta.pop("description_key", None)
+
+    proc = y.get("description_processing") or (cfg.get("_defaults", {}) or {}).get("description_processing")
+    if proc:
+        meta["description_processing"] = proc
+    return meta
+
+
 def main() -> None:
     cfg = yaml.safe_load(open(YAML, encoding="utf-8")) or {}
     src_meta = cfg.get("sources", {}) or {}
-    default_proc = (cfg.get("_defaults", {}) or {}).get("description_processing")
 
     conn = catalog_path.connect(write=True)
     conn.row_factory = sqlite3.Row
@@ -59,31 +89,7 @@ def main() -> None:
             meta = json.loads(r["metadata"]) if r["metadata"] else {}
         except (ValueError, TypeError):
             meta = {}
-        y = src_meta.get(src, {})
-
-        # producer-first citation: explicit YAML wins, else derive from registry.
-        if y.get("citation_short") or y.get("citation_long"):
-            cs = y.get("citation_short")
-            cl = y.get("citation_long")
-            if not (cs and cl):
-                dshort, dlong = _derive_citation((sources.get(src) or {}).get("name"),
-                                                 (sources.get(src) or {}).get("homepage"))
-                cs, cl = cs or dshort, cl or dlong
-        else:
-            cs, cl = _derive_citation((sources.get(src) or {}).get("name"),
-                                      (sources.get(src) or {}).get("homepage"))
-        meta["citation_short"] = cs
-        meta["citation_long"] = cl
-
-        # caveats: only where the source declares them (never invent).
-        if y.get("description_key"):
-            meta["description_key"] = list(y["description_key"])
-        else:
-            meta.pop("description_key", None)
-
-        proc = y.get("description_processing") or default_proc
-        if proc:
-            meta["description_processing"] = proc
+        meta = managed(cfg, sid, src, sources.get(src) or {}, meta)
 
         conn.execute("UPDATE series SET metadata=? WHERE series_id=?",
                      (json.dumps(meta, ensure_ascii=False), sid))

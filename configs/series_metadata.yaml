@@ -20,6 +20,64 @@ _defaults:
 
 sources:
 
+  # ---- Long-run history ----
+  maddison:
+    description_key:
+      - "Edition: Maddison Project Database 2023 (data to 2022). The 2020 edition is under ggdc:MADDISON:<variable>:<ISO3>."
+      - >-
+        Earlier, these ids carried the 2020 edition (data to 2018). Each edition revises history, so
+        many values differ; do not join the two editions in one series.
+      - >-
+        493 observations of the 2020 edition are not in the 2023 edition and are no longer here. All are GDP per
+        capita: 484 for Italy from 1310 to 1800 (the 2023 edition has 1, 1451 and then every 50 years to 1751); China,
+        Egypt, Iraq, Japan and Turkey for 1120; Ghana for 1870 and 1913; the United Arab Emirates for 1991 and
+        1992 (both were 0). The 2020 edition keeps them under ggdc:MADDISON:gdppc:<ISO3>.
+      - >-
+        The producer asks that the original papers be cited when the data is shown in a graph, or when a subset
+        of fewer than 12 countries is used. The workbook lists them by country.
+    citation_short: "Maddison Project Database, version 2023 (Bolt and van Zanden, 2024)."
+    citation_long: >-
+      Bolt, Jutta and Jan Luiten van Zanden (2024), "Maddison style estimates of the evolution of the world
+      economy: A new 2023 update", Journal of Economic Surveys, 1-41. Maddison Project Database, version 2023.
+      Compiled and redistributed by the Elkassabgi Data Library.
+
+  ggdc:
+    by_prefix:
+      "MADDISON:":
+        description_key:
+          - "Edition: Maddison Project Database 2020 (data to 2018). Release and licence (CC BY 4.0): https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020?lang=en"
+          - "The newer 2023 edition (data to 2022) is under maddison:<variable>:<ISO3>. Do not join the two editions in one series."
+        citation_short: "Maddison Project Database, version 2020 (Bolt and van Zanden, 2020)."
+        citation_long: >-
+          Maddison Project Database, version 2020, by Jutta Bolt and Jan Luiten van Zanden. Groningen Growth and
+          Development Centre, University of Groningen. Compiled and redistributed by the Elkassabgi Data Library.
+      "MADDISON23:":
+        description_key:
+          - "Edition: Maddison Project Database 2023 (data to 2022). Release and licence (CC BY 4.0): https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2023?lang=en"
+          - "The 2020 edition (data to 2018) is under ggdc:MADDISON:<variable>:<ISO3>. Do not join the two editions in one series."
+        citation_short: "Maddison Project Database, version 2023 (Bolt and van Zanden, 2024)."
+        citation_long: >-
+          Bolt, Jutta and Jan Luiten van Zanden (2024), "Maddison style estimates of the evolution of the world
+          economy: A new 2023 update", Journal of Economic Surveys, 1-41. Maddison Project Database, version 2023.
+          Compiled and redistributed by the Elkassabgi Data Library.
+      "PWT10:":
+        description_key:
+          - "Edition: Penn World Table 10.0. The newer edition 11.0 is under ggdc:PWT11:<variable>:<ISO3>. Do not join the two editions in one series."
+        citation_short: "Penn World Table 10.0 (Feenstra, Inklaar and Timmer, 2015)."
+        citation_long: >-
+          Feenstra, Robert C., Robert Inklaar and Marcel P. Timmer (2015), "The Next Generation of the Penn World
+          Table", American Economic Review, 105(10), 3150-3182. Penn World Table 10.0. Compiled and redistributed by
+          the Elkassabgi Data Library.
+      "PWT11:":
+        description_key:
+          - "Edition: Penn World Table 11.0. Release and licence (CC BY 4.0): https://www.rug.nl/ggdc/productivity/pwt/?lang=en"
+          - "The earlier edition 10.0 is under ggdc:PWT10:<variable>:<ISO3>. Do not join the two editions in one series."
+        citation_short: "Penn World Table 11.0 (Feenstra, Inklaar and Timmer, 2015)."
+        citation_long: >-
+          Feenstra, Robert C., Robert Inklaar and Marcel P. Timmer (2015), "The Next Generation of the Penn World
+          Table", American Economic Review, 105(10), 3150-3182. Penn World Table 11.0. Compiled and redistributed by
+          the Elkassabgi Data Library.
+
   # ---- US macro / official statistics ----
   bls:
     description_key:
