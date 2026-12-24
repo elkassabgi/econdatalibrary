@@ -1899,7 +1899,7 @@ sources:
       Wide endpoints (institutions/summary) are snapshots and would still need full overwrite. Main code change: replace the
       ''if exists: return'' guards with max-date computation + filtered fetch + append.'
     keys_or_blockers:
-    - No API key (banks.data.fdic.gov is public domain). PAGE=10000, 0.3s sleep between pages, 5*(attempt+1)s backoff, 4 retries.
+    - No API key (api.fdic.gov is public domain). PAGE=10000, 0.3s sleep between pages, 5*(attempt+1)s backoff, 4 retries.
       No hard rate limit documented. NOT in the daily_update.py SCHEDULE or BULK_SCRIPTS — has no declared cadence and is
       not orchestrated; must be run manually.
     storage_layout:
