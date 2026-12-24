@@ -399,3 +399,69 @@ def test_the_own_request_comes_first_and_counts_as_a_part():
 def test_the_limits_never_go_under_the_fetchers_own():
     assert W.Width("ssb").limit(80_000) == 720_000 and W.Width("scb").limit(100_000) == 100_000
     assert W.Width("stat_slovenia").limit(100_000) == W.MOST_CELLS
+
+
+def _another_table(env):
+    """The store file holds another table, and nothing of T1."""
+    other = env.prefix
+    for a, b in (("T1", "T9"), ("AaOne", "AaTwo"), ("11a", "12a"), ("FOLK1", "FOLK9"), ("AAA01S", "AAA02S")):
+        other = other.replace(a, b)
+    assert other != env.prefix
+    pq.write_table(pa.table({"series_key": [f"{other}:REG=r1:SEX=1"] * 2,
+                             "obs_date": pa.array([DAY(OLD[0]), DAY(NEW[-1])], pa.date32()),
+                             "value": pa.array([1.0, 2.0], pa.float64())}), env.path)
+
+
+def _mine(pub):
+    """The requests for T1: statfin asks the other table for its last period again."""
+    return [w for w in pub.widths() if w != (1, [str(NEW[-1])])]
+
+
+def _of_table(env):
+    out: dict = {}
+    for r in pq.read_table(env.path).to_pylist():
+        if r["series_key"].startswith(env.prefix + ":"):
+            out.setdefault(r["obs_date"].year, set()).add(r["series_key"])
+    return {y: len(k) for y, k in sorted(out.items())}
+
+
+def test_a_new_table_over_the_limit_comes_whole(env):
+    _another_table(env)
+    pub = Pub()
+    res = env.run(pub)
+    assert _of_table(env) == {y: 36 for y in OLD + NEW}, (res.status, res.error, pub.widths())
+    assert [y for _, ys in _mine(pub) for y in ys] == [str(y) for y in OLD + NEW], "the oldest first, each one time"
+
+
+def test_a_new_table_with_one_period_over_the_limit_is_named_and_not_cut(env):
+    _another_table(env)
+    pub = Pub()
+    res = env.run(pub, limit=30)
+    assert _mine(pub) == [] and _of_table(env) == {}, pub.widths()
+    assert res.status == "partial" and f"{env.name}: a new table of 36 series and 5 periods" in res.error, res.error
+
+
+def test_a_table_held_in_one_series_is_counted_in_the_note(env, capsys):
+    if env.source == "stat_estonia":
+        pytest.skip("it holds back the other series and names the table: not in the note, in the failure")
+    env.store([], one=OLD)
+    res = env.run(Pub())
+    assert "list note: 1 table(s) held in one series, the publisher lists more" in res.error, res.error
+    assert f"{env.name} (1 of 36)" in capsys.readouterr().out
+
+
+def test_a_new_table_of_too_many_cells_or_parts():
+    w = W.Width("scb")
+    v = [{"code": "A", "values": [str(i) for i in range(40)]}, {"code": "T", "values": [str(y) for y in range(1990, 2020)]}]
+    q = [{"code": "A", "selection": {"filter": "item", "values": ["0"]}},
+         {"code": "T", "selection": {"filter": "item", "values": v[1]["values"]}}]
+    day = lambda c: dt.date(int(c), 1, 1)  # noqa: E731
+    parts = w.plan("t", q, v, "T", day, 50)
+    assert [p[1]["selection"]["values"] for p in parts] == [[str(y)] for y in range(1990, 1990 + W.MAX_PARTS)]
+    assert all(p[0]["selection"]["values"] == v[0]["values"] for p in parts) and w.left["t"].startswith("18 newer")
+    old, W.NEW_CELLS = W.NEW_CELLS, 1199
+    try:
+        with pytest.raises(W.Narrow, match="over the limit of 1,199 cells for a new table"):
+            w.plan("t", q, v, "T", day, 50)
+    finally:
+        W.NEW_CELLS = old

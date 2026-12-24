@@ -1276,8 +1276,9 @@ def update(unit, since) -> Result:
                 tally.empty_unit(tpath)    # no time dim, or nothing at/after the stored max
                 time.sleep(RATE)
                 continue
-            if plan["grain"] == "aggregate" and stored_max is not None:
-                # One period is over MAX_CELLS. A table that holds more series than this request takes goes on whole.
+            if plan["grain"] == "aggregate":
+                # This request leaves values out. A table that holds more series than it takes goes on whole, and so does
+                # a table of which nothing is stored.
                 whole = [{"code": q["code"], "selection": {"filter": "item", "values":
                           [c for part in plan["queries"] for x in part if x["code"] == q["code"]
                            for c in x["selection"]["values"]] if q["code"] == plan["tcode"]

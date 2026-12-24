@@ -59,7 +59,7 @@ def _wire(monkeypatch, d, rows_for):
     monkeypatch.setattr(ssb, "_get_meta", lambda sess, tid: meta if tid in rows_for else None)
     monkeypatch.setattr(ssb, "_time_var", lambda variables: ("Tid", ["2026M08"]))
     monkeypatch.setattr(ssb, "_newer_codes", lambda vals, floor: ["2026M08"])
-    monkeypatch.setattr(ssb, "_build_query", lambda variables, tc, newer: [{"code": "Tid"}])
+    monkeypatch.setattr(ssb, "_build_query", lambda variables, tc, newer: [{"code": "Tid", "selection": {"filter": "item", "values": ["2025"]}}])
     monkeypatch.setattr(ssb, "_post_data", lambda sess, tid, body: {"tid": tid})
     monkeypatch.setattr(ssb, "parse_jsonstat2",
                         lambda resp, tid, tc, codes=None: [(f"SSB:{tid}:x=1", dt.date(2026, 8, 1), 2.0)])

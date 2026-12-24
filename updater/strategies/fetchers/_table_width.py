@@ -20,6 +20,10 @@ Width() answers three questions for one source:
           A table that read() set back gets the fetcher's own request from its newest stored date first, always: if
           one series really goes on alone, it is never held up by the others. more() then takes a part that brings
           this series alone as the answer that the others ended, and asks no other part.
+          A table of which NOTHING is stored is asked whole too, all periods in every value, in the same parts: its first
+          request took one value of each dimension once, and about 1,300 tables are held that way. Over NEW_CELLS, or
+          with one period over the limit, it is not asked at all and named (Narrow): a load in parts takes it.
+          A table held in ONE series stays in one series here; the note of the pass counts it (book), the log names it.
   Narrow  raised by plan() when one period in the stored grain is over the limit (for a table that was set back: only
           booked, the own request goes). The stored rows stay, the last date
           does not move, and the pass is partial and names the table with both counts until a person decides: a load
@@ -43,6 +47,8 @@ PUBLISHER_CELLS = {"statfin": 120_000, "stat_slovenia": 50_000_000, "stat_estoni
 _DIM = re.compile(r":(?=[^:=]+=)")
 MOST_CELLS = 1_000_000       # of ours, for the memory and the time of one answer
 
+NEW_CELLS = 5_000_000        # a table that we never held and that is larger is not taken by a pass
+
 
 class Narrow(TransientError):
     """The request would bring fewer series than are held, or the rows have the time axis in the key. The text names the
@@ -56,6 +62,7 @@ class Width:
         self.keys: dict[str, list] = {}       # table -> the keys of these series
         self.newest: dict[str, dt.date] = {}  # table that read() set back -> its newest stored date
         self.left: dict[str, str] = {}        # table -> what this pass did not ask
+        self.one: dict[str, int] = {}         # table held in one series -> the series that the publisher lists
 
     def limit(self, ours: int) -> int:
         """The publisher's limit less a tenth, never under the fetcher's own."""
@@ -97,12 +104,18 @@ class Width:
         """The PxWeb queries to send for `table`, the oldest periods first. `parse`: time code -> date or None."""
         held = self.held.get(table, 0)
         self.left.pop(table, None)
-        if held < 2:
-            return [query]
+        self.one.pop(table, None)
         sizes = {v.get("code"): len(v.get("values") or []) for v in variables if v.get("values")}
         asked = {q["code"]: q["selection"]["values"] for q in query}
         dims = [c for c in asked if c != time_code]
         n = prod(len(asked[c]) for c in dims)
+        if time_code in asked and held < 2:
+            whole = prod(sizes.get(c, 1) for c in dims)
+            if held:
+                if whole > 1:
+                    self.one[table] = whole
+                return [query]
+            return [query] if n >= whole else self._new(table, query, variables, time_code, parse, ours, whole)
         if time_code not in asked or n >= held or all(len(asked[c]) >= sizes.get(c, 0) for c in dims):
             return [query]
         stored, listed = self._stored_values(table), {v.get("code"): list(v.get("values") or []) for v in variables}
@@ -127,6 +140,22 @@ class Width:
             self.left[table] = f"{sum(len(p) for p in parts[most:])} newer period(s)"
         return [[{"code": c, "selection": {"filter": "item", "values": part if c == time_code else (
             asked[c] if part is own else values[c])}} for c in asked] for part in ([own] if own else []) + parts[:most]]
+
+    def _new(self, table: str, query: list, variables: list, time_code, parse, ours: int, whole: int) -> list:
+        """The requests for a table of which nothing is stored and whose own request leaves values out."""
+        listed, limit = {v.get("code"): list(v.get("values") or []) for v in variables}, self.limit(ours)
+        times = sorted(next(q for q in query if q["code"] == time_code)["selection"]["values"],
+                       key=lambda c: parse(c) or dt.date.max)
+        if whole > limit or whole * len(times) > NEW_CELLS:
+            raise Narrow(f"{table}: a new table of {whole:,} series and {len(times):,} periods, over the limit of "
+                         + (f"{limit:,} cells for one period" if whole > limit else f"{NEW_CELLS:,} cells for a new table")
+                         + " - nothing stored, a load in parts is needed")
+        step = limit // whole
+        parts = [times[i:i + step] for i in range(0, len(times), step)]
+        if len(parts) > MAX_PARTS:
+            self.left[table] = f"{sum(len(p) for p in parts[MAX_PARTS:])} newer period(s)"
+        return [[{"code": q["code"], "selection": {"filter": "item", "values":
+                  part if q["code"] == time_code else listed[q["code"]]}} for q in query] for part in parts[:MAX_PARTS]]
 
     def alone(self, table: str, rows: list) -> bool:
         """A part of a table that was set back brought one series or none: the others ended there too, nothing is owed."""
@@ -156,6 +185,8 @@ class Width:
         return rows
 
     def book(self, tally, table: str) -> None:
-        """Say in the tally what plan() or more() left for a later pass."""
+        """Say in the tally what plan() or more() left for a later pass, and that a table is held in one series only."""
+        if table in self.one:
+            tally.one_series.append(f"{table} (1 of {self.one.pop(table):,})")
         if table in self.left:
             tally.deferred_unit(f"{table}: {self.left.pop(table)} not asked yet")

@@ -242,22 +242,21 @@ def _wide_selections(table_id: str, variables: list) -> list:
     own = ing._query_selection(variables)
     tvar = next((s for s in own if s.get("_time")), None)
     path = _subj_path(_subj(table_id))
-    if tvar is None or all(s["_all"] for s in own) or not blob.exists(path):
+    if tvar is None or all(s["_all"] for s in own):
         return []
     try:
-        t = blob.read_table(path, columns=["series_key", "obs_date"])
+        t = blob.read_table(path, columns=["series_key", "obs_date"]) if blob.exists(path) else None
     except OSError as e:
         print(f"[{SOURCE}] {table_id}: store not readable for the width check ({e}); the merge reads the same file and "
               f"refuses then", flush=True)
         return []
-    t = t.filter(pc.starts_with(t.column("series_key"), f"DST:{table_id}:"))
     last: dict[str, dt.date] = {}
-    for k, d in zip(t.column("series_key").to_pylist(), t.column("obs_date").to_pylist()):
-        if d is not None and sane_since(d) is not None and (k not in last or d > last[k]):
-            last[k] = d
-    if not last:
-        return []
-    dates = {table_id: max(last.values())}
+    if t is not None:
+        t = t.filter(pc.starts_with(t.column("series_key"), f"DST:{table_id}:"))
+        for k, d in zip(t.column("series_key").to_pylist(), t.column("obs_date").to_pylist()):
+            if d is not None and sane_since(d) is not None and (k not in last or d > last[k]):
+                last[k] = d
+    dates = {table_id: max(last.values(), default=dt.date.min)}        # nothing stored: every period
     _WIDTH.read(last, lambda k: table_id, dates)
     from_last = [c for c in tvar["values"] if (ing.parse_date(c) or dt.date.min) >= dates[table_id]]
     query = [{"code": s["code"], "selection": {"filter": "item", "values":
@@ -552,8 +551,9 @@ def update(unit, since) -> Result:
                 processed_ok[tid] = str(by_id[tid].get("updated", ""))
                 continue
             by_subject.setdefault(_subj(tid), []).extend(rows)
-            if tid in _WIDTH.left:
-                _WIDTH.book(tally, tid)        # its later periods are still owed
+            owed = tid in _WIDTH.left
+            _WIDTH.book(tally, tid)
+            if owed:                           # its later periods
                 continue
             processed_ok[tid] = str(by_id[tid].get("updated", ""))
 

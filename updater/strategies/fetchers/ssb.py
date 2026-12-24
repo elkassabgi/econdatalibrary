@@ -913,7 +913,7 @@ def update(unit, since) -> Result:
 
         # Tables to attempt for this group: those known on disk (so we extend real data),
         # unioned with any catalog ids that map here (kept for completeness; a brand-new
-        # table gets a trailing-window backfill).
+        # table is asked for every period).
         cat_ids = group_tables.get(subj, [])
         attempt_ids = list(dict.fromkeys(list(per_max.keys()) + cat_ids))
 
@@ -934,8 +934,9 @@ def update(unit, since) -> Result:
                 # corrupt future max -> request a trailing window so real periods flow
                 floor = _trailing_floor(today)
             elif floor is None and stored_max is None:
-                # brand-new table not yet on disk -> trailing-window backfill
-                floor = _trailing_floor(today)
+                # a table of which nothing is stored: every period. A window of TRAIL_YEARS would be its history
+                # for ever, because the older periods are never asked again.
+                floor = dt.date.min
 
             try:
                 meta = _get_meta(sess, tid)
