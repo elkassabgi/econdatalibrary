@@ -539,7 +539,7 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
         const want = (plain ? rank(all, plain, hintIds(q)) : all).slice(offset, offset + limit).map((r) => r.series_id);
         const got = await Promise.all(dbs.map(async (db, i) => {
           const ids = want.filter((id) => from.get(id) === i);
-          return ids.length ? (await db.prepare(searchRowsByIdsSql("", whAll)).bind(JSON.stringify(ids)).all<CatalogResultRow>()).results ?? [] : [];
+          return ids.length ? (await db.prepare(searchBareCodeSql(whAll)).bind(JSON.stringify(ids)).all<CatalogResultRow>()).results ?? [] : [];
         }));
         const by = new Map(got.flat().map((r) => [r.series_id, r]));
         results = want.flatMap((id) => by.get(id) ?? []);
@@ -711,7 +711,7 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
       return supportedSources(env).has(s) && !SHARDED_SOURCES.has(s) && !isSourceClosed(withheld, s);
     }) : [];
   if (hinted.length) {
-    const r = await env.CATALOG.prepare(searchRowsByIdsSql("", whAll)).bind(JSON.stringify(hinted)).all<CatalogResultRow>();
+    const r = await env.CATALOG.prepare(searchBareCodeSql(whAll)).bind(JSON.stringify(hinted)).all<CatalogResultRow>();
     const byId = new Map((r.results ?? []).map((x) => [x.series_id, x]));
     suggested = hinted.flatMap((id) => byId.get(id) ?? []).map(toItem).filter(mayShow);
   }
