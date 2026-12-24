@@ -649,7 +649,8 @@ def test_a_crash_of_the_drain_after_the_unit_loop_is_shown(fed, monkeypatch):
                                          ("_drain_rotation_day", "csv retry drain after the unit loop FAILED - ")])
 def test_the_leftover_drain_shows_no_request_query(fed, monkeypatch, capsys, where, line):
     """Both lines go to the public log; the record of the crash goes to health and to the mail."""
-    fed.run()
+    assert fed.run()[0] == "ok"
+    monkeypatch.setattr(orchestrate, "_r2_mirror_gate", lambda *a, **k: None)
     fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
     value = "Planted0" * 40                     # longer than each cut, so the rule must come before the cut
 
@@ -658,7 +659,7 @@ def test_the_leftover_drain_shows_no_request_query(fed, monkeypatch, capsys, whe
     with monkeypatch.context() as m:
         m.setattr(orchestrate, where, crash)
         capsys.readouterr()
-        assert fed.run()[0] == "no_change"
+        assert orchestrate.run_once(sources=["fed_board"], store=fed.state, blob=object()) == []      # it is not due
     out = capsys.readouterr().out
     assert f"{line}RuntimeError('GET https://api.example.org/x?[query removed] no answer')" in out
     [row] = fed.state.csv_drain_crashes()
