@@ -9,6 +9,10 @@ One constant per marker, imported by both sides (R142's marker rule)."""
 # AR-477 r5 F1/F3); send_digest.kind_of files it as UNHOMED, before SUBSET.
 UNHOMED_NOTE = "csv debt has NO HOME"
 
+# How many files of istat's crawler still wait for the store, and which stored flows are not asked because they have no
+# catalogue row (fetchers/_istat_new_files.py). It starts with strategies/base.ROTATION_NOTE, so it is no failure.
+NEW_FILES_NOTE = "rotation note: new files:"
+
 # A result-message segment that holds these words says: this pass of the unit took rows from a FALLBACK route,
 # not from the primary one. A fallback that answers well ends `ok`, and an ok row of the mail shows no message,
 # so the route was invisible (R344, R419). A fetcher with a fallback route builds its sentence from this
