@@ -29,7 +29,7 @@ import {
 } from "./scopedSearch.ts";
 import { ftsExpr, otherNamesExpr, parsePlain, rank, relaxPlurals, type MatchRow } from "./searchQuery.ts";
 import { hintIds } from "./searchHints.ts";
-import { seriesWarning } from "./sourceNotices.ts";
+import { seriesNote, seriesWarning } from "./sourceNotices.ts";
 import { NON_REDISTRIBUTABLE, isSeriesCarvedOut, promotesToSourceBrowse } from "./denylist.ts";
 
 // Carries no COUNT, and — the part that matters — it KEEPS THE CAVEAT. The old value,
@@ -669,6 +669,7 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
   }
 
   const toItem = (r: CatalogResultRow) => {
+    const { data_mark } = seriesNote(r.series_id);
     // Localize the title from metadata.titles[<lang>] when ?lang= was asked for;
     // English (r.title) otherwise. metadata is selected but NEVER emitted.
     let title: unknown = r.title;
@@ -694,6 +695,7 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
       start_date: r.start_date,
       end_date: r.end_date,
       ...seriesWarning(r.series_id),
+      ...(data_mark ? { data_mark } : {}),
     };
   };
   const mapped = results.map(toItem);

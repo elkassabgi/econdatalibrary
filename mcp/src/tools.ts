@@ -19,7 +19,7 @@ import {
   type Clock, LIMITS, MAX_CHARS, MCP_MAX_JSON_BYTES, type ToolResult, discard, errorDetail, fail, jsonCapped, readCapped, relayDetail, relayError, startClock, text,
   timeLeft, unreachable, upstream,
 } from "./upstream.ts";
-import { DATA_WARNING_HEADER, Warnings } from "./warnings.ts";
+import { DATA_NOTE_HEADER, DATA_WARNING_HEADER, Warnings } from "./warnings.ts";
 
 // A whole-source bundle manifest does one catalogue read per series (api bundle.ts), ~13-16 ms each:
 // 1,035 series took 13.0 s and 3,822 took 59.8 s (AR-186). Above this the tool refuses before
@@ -58,6 +58,7 @@ interface SeriesMeta {
   title?: string | null; frequency?: string | null; geography?: string | null; unit?: string | null;
   source?: string | null; start_date?: string | null; end_date?: string | null; last_updated?: string | null;
   attribution?: string | null; no_published_values?: string | null; data_warning?: string | null; data_warning_scope?: string;
+  data_note?: string | null; data_mark?: string | null;
   license?: SourceRow["license"];
 }
 interface HfObject {
@@ -198,7 +199,7 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       const end = dayOf(x.end_date);
       if (end && end > today) future = true;
       return `${x.series_id}\n   ${x.title ?? "(untitled)"}${what ? ` [${what}]` : ""} ` +
-        `${dateRange(x.start_date, x.end_date, "→")}${end && end > today ? " (ends after today)" : ""} · license:${x.license_id ?? "?"}`;
+        `${dateRange(x.start_date, x.end_date, "→")}${end && end > today ? " (ends after today)" : ""} · license:${x.license_id ?? "?"}${x.data_mark ? `\n   ${x.data_mark}` : ""}`;
     });
     const total = `${d.total_is_lower_bound ? "At least " : ""}${num(d.total)}`;
     return warn.on(text(
@@ -214,7 +215,7 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
   });
 
   /** `stored` = the size of the object in the store, when known. */
-  type Read = { kind: "scan"; scan: Scan; stored: number | null; meta: SeriesMeta | null; warn: Warnings } | { kind: "answer"; answer: ToolResult };
+  type Read = { kind: "scan"; scan: Scan; stored: number | null; meta: SeriesMeta | null; note: string; warn: Warnings } | { kind: "answer"; answer: ToolResult };
 
   /** Metadata, then the CSV as a stream. Every way it can fail is an answer with isError. */
   async function readSeries(tool: string, id: string, keep: number,
@@ -255,6 +256,7 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     try { r = await upstream(du.toString(), key, true, clock); } catch (e) { return answer(unreachable(tool, e)); }
     // the header has no scope: without the metadata only this series is known to have the warning
     if (!meta?.data_warning) warn.addSeries([id], r.headers.get(DATA_WARNING_HEADER));
+    const said = meta?.data_note ?? r.headers.get(DATA_NOTE_HEADER), note = said ? `${said}\n` : "";
     if (r.status === 401) {
       return answer(fail(`${tool}: the API refused the key that is configured on this MCP server (HTTP 401: ${await errorDetail(r)}). ` +
         `The key may be expired or mistyped. Check it at ${ACCOUNT_URL} and update the server's configuration.`));
@@ -312,7 +314,7 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       // An empty 200 is forbidden by the contract (R620).
       return answer(fail(`${id}: the server returned no data rows at all. The contract forbids an empty 200, so this is a fault, not an empty series: retry, and if it persists the series is not being served correctly.`));
     }
-    return { kind: "scan", scan, stored: passthrough && len !== null ? Number(len) : null, meta, warn };
+    return { kind: "scan", scan, stored: passthrough && len !== null ? Number(len) : null, meta, note, warn };
   }
 
   function metaBlock(id: string, m: SeriesMeta | null): string {
@@ -380,13 +382,13 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
   }, async ({ series_id, date_from, date_to, geo, max_rows, rows_from }) => {
     const got = await readSeries("get_econ_series", series_id, max_rows, { from: date_from, to: date_to, geo });
     if (got.kind === "answer") return got.answer;
-    const { scan, stored, meta, warn } = got;
+    const { scan, stored, meta, note, warn } = got;
     const filtered = !!(date_from || date_to || geo);
     const check = describeValues(scan, todayUtc(), scopeOf(scan, filtered));
     const { body, shown } = rowBlock(scan, max_rows, rows_from);
     const series = scan.series > 1 ? ` in ${seriesCount(scan)} (this id is a table: the ${scan.layout === "long" ? "series_id" : "series_key"} column says which row belongs to which)` : "";
     const res = text(
-      `${metaBlock(series_id, meta)}${series_id} — ${rowCount(scan)}${series}; showing ${shown}\n` +
+      `${metaBlock(series_id, meta)}${note}${series_id} — ${rowCount(scan)}${series}; showing ${shown}\n` +
       stoppedNote(series_id, scan, stored, filtered) + orderNote(scan, shown) +
       `${check.lines.join("\n")}\n\n${scan.header}\n${body}\n\n` +
       `Source: Econ Data Library (econdatalibrary.com). Honor the license above; see the data-honesty resource for standing caveats.`);
@@ -405,10 +407,10 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
   }, async ({ series_id }) => {
     const got = await readSeries("check_econ_series_values", series_id, 3, {});
     if (got.kind === "answer") return got.answer;
-    const { scan, stored, meta, warn } = got;
+    const { scan, stored, meta, note, warn } = got;
     const check = describeValues(scan, todayUtc(), scopeOf(scan, false));
     const res = text(
-      `${series_id}: ${scan.notProved ? rowCount(scan) + " - " : ""}${check.head}\n${meta?.title ? meta.title + "\n" : ""}` +
+      `${series_id}: ${scan.notProved ? rowCount(scan) + " - " : ""}${check.head}\n${meta?.title ? meta.title + "\n" : ""}${note}` +
       `Rows: ${rowCount(scan)}${scan.series ? ` in ${seriesCount(scan)}` : ""}.\n` +
       stoppedNote(series_id, scan, stored, false) +
       `${check.lines.join("\n")}\n` +
@@ -599,7 +601,7 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
         name: string; path: string[];
         "econdl:provenance"?: { name?: string | null; attribution?: string | null; terms_url?: string | null;
           license?: SourceRow["license"]; data_warning?: string | null;
-          series_warnings?: Array<{ series_ids: string[]; warning: string }> };
+          series_warnings?: Array<{ series_ids: string[]; warning: string }>; series_notes?: Array<{ series_id: string; mark: string }> };
       }>;
       "econdl:unresolved"?: Array<{ id: string; reason: string }>;
     };
@@ -623,7 +625,8 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
         `   licence: ${lic.name ?? lic.id ?? "see the source's metadata"}${lic.commercial_ok === false ? " - NON-COMMERCIAL" : ""}${lic.no_modify ? " - NO MODIFICATION" : ""}` +
         `${p.terms_url ? ` · terms ${p.terms_url}` : ""}\n` +
         (p.attribution ? `   attribution: ${p.attribution}\n` : "");
-      const urls = x.path.slice(0, take).map((u2) => `   ${ECON}${u2}`);
+      const marks = new Map((p.series_notes ?? []).map((n) => [`/v1/series/${encodeURIComponent(n.series_id)}.csv`, n.mark]));
+      const urls = x.path.slice(0, take).map((u2) => `   ${ECON}${u2}${marks.has(u2) ? ` (${marks.get(u2)})` : ""}`);
       const more = x.path.length - take;
       return head + urls.join("\n") + (more > 0 ? `\n   … ${num(more)} more URL(s) for this source` : "");
     });

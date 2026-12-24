@@ -10,7 +10,7 @@
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
-import { faults, hiddenBy } from "../catalog/sync_notices.mjs";
+import { faults, hiddenBy, scopeIds } from "../catalog/sync_notices.mjs";
 
 const here = (p) => new URL(p, import.meta.url);
 const { values: a } = parseArgs({ options: { db: { type: "string" }, withheld: { type: "string" }, file: { type: "string" }, live: { type: "string" } } });
@@ -20,7 +20,8 @@ const say = (kind, line) => { if (kind === "WRONG") wrong++; if (kind === "NOT M
 async function asked(id) {
   const r = await fetch(`${a.live}/v1/series/${encodeURIComponent(id)}.metadata.json`, { signal: AbortSignal.timeout(30_000) });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  return String((await r.json()).data_warning ?? "");
+  const m = await r.json();
+  return `${m.data_warning ?? ""} ${m.data_note ?? ""}`;
 }
 
 async function main() {
@@ -36,7 +37,7 @@ async function main() {
   const scoped = Object.entries(file).flatMap(([source, e]) => [e].flat().map((n, i) => ({ source, n, name: `${source}, notice ${i + 1}` }))).filter((x) => x.n.scope);
   for (const { source, n, name } of scoped) {
     if (!range.get(`${source}:`, `${source};`)) { say("NOT MEASURED", `${name}: this catalogue file has no series of the source`); continue; }
-    const ids = n.scope.ids ?? [], lost = ids.filter((id) => !has.get(id));
+    const ids = scopeIds(n.scope), lost = ids.filter((id) => !has.get(id));
     const found = new Set(ids.filter((id) => !lost.includes(id)));
     for (const id of lost.slice(0, 20)) say("WRONG", `${name}: ${id} is not in the catalogue`);
     if (lost.length > 20) say("WRONG", `${name}: ${lost.length - 20} more ids are not in the catalogue`);

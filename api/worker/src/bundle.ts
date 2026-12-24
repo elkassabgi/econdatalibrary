@@ -53,6 +53,7 @@ interface ProvenanceBlock {
   citation: string;
   data_warning?: string;
   series_warnings?: { series: number; warning: string; series_ids: string[] }[];
+  series_notes?: { series_id: string; mark: string }[];
 }
 
 async function provenance(

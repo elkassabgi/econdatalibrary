@@ -15,10 +15,13 @@ const { handleSources } = await import("../src/sources.ts");
 const { handleBundle } = await import("../src/bundle.ts");
 
 const read = (p: string) => readFileSync(new URL(`../../../catalog/${p}`, import.meta.url), "utf8").replace(/\r/g, "");
-const FILE = JSON.parse(read("source_notices.json"));
+// A notice with a scope of ids is about some series, not about the source: seriesNotices.test.ts has those.
+const whole = (o: any) => Object.fromEntries(Object.entries(o).filter(([, e]) => ![e].flat().some((n: any) => n.scope)));
+const FILE: Record<string, any> = whole(JSON.parse(read("source_notices.json")));
 
 test("the worker and the file hold the same notices; the download page holds none and takes them from the answers", () => {
-  assert.deepEqual(SOURCE_NOTICES, FILE);
+  assert.deepEqual(whole(SOURCE_NOTICES), FILE);
+  assert.ok(Object.keys(FILE).length > 1, "control");
   for (const n of Object.values(FILE) as { title: string }[]) assert.ok(!read("site/download.html").includes(n.title));
 });
 

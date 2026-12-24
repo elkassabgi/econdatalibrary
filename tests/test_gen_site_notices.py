@@ -32,6 +32,13 @@ def test_one_box_for_each_notice_and_the_number_of_series(G, monkeypatch):
     assert "<b>A whole.</b></div>" in box and box.count("This warning is for") == 2
 
 
+def test_a_note_about_a_part_of_a_table_is_no_alert(G, monkeypatch):
+    monkeypatch.setitem(G.SOURCE_NOTICES, "made", _n("part", own="Only {words}.", scope={"ids": {"made:1": ["men", "Part: men"]}}, series=1200))
+    box = G.source_notice_html("made")
+    assert box.startswith('<div class="callout meta"><b>T part.</b>') and "role=" not in box and "warning" not in box.lower()
+    assert "This note is for 1,200 series of this source." in box
+
+
 def test_the_notices_of_today_do_not_change(G):
     with open(os.path.join(ROOT, "catalog", "source_notices.json"), encoding="utf-8") as f:
         for sid, n in json.load(f).items():

@@ -1021,11 +1021,13 @@ def source_notices(sid):
 def source_notice_html(sid):
     out = []
     for n in source_notices(sid):
-        part = ""
-        if "scope" in n:
+        part, role = "", "" if "own" in n else ' role="alert"'      # a note: we hold a part of the table, no fault
+        if "own" in n:
+            part = f" This note is for {n['series']:,} series of this source. The search and the metadata of each one say which part it is."
+        elif "scope" in n:
             part = (" This warning is for 1 series of this source. The series shows it in the search and in its file." if n["series"] == 1 else
                     f" This warning is for {n['series']:,} series of this source. Each of them shows it in the search and in its file.")
-        out.append(f'<div class="callout meta" role="alert"><b>{esc(n["title"])}</b> {esc(n["text"])} '
+        out.append(f'<div class="callout meta"{role}><b>{esc(n["title"])}</b> {esc(n["text"])} '
                    f'<b>{esc(n["action"])}</b>{part}</div>')
     return "".join(out)
 
@@ -4105,6 +4107,7 @@ async function renderApi(){
     '<h3>'+esc(s.title)+'</h3>'+
     '<div class="row"><span class="badge lic">'+esc(s.source)+'</span>'+
     (ids.has(s.series_id)?'<span class="badge">Suggested</span>':'')+
+    (s.data_mark?'<span class="badge">'+esc(s.data_mark)+'</span>':'')+
     (s.geography?'<span class="badge cat">'+esc(s.geography)+'</span>':'')+
     (s.frequency?'<span class="badge cat">'+esc(s.frequency)+'</span>':'')+'</div></a>';
   }).join('');

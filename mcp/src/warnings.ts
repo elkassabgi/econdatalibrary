@@ -9,6 +9,7 @@
 import type { ToolResult } from "./upstream.ts";
 
 export const DATA_WARNING_HEADER = "x-econdl-data-warning";
+export const DATA_NOTE_HEADER = "x-econdl-data-note";   // a note (we hold a part of the table) is no warning and is not put in front
 const NAMES = 10;   // so many series are named; the others are counted
 
 interface Entry { source: string; text: string; whole: boolean; ids: Set<string>; series: number }

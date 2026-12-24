@@ -212,6 +212,7 @@ async function toolSearch(args: Record<string, unknown>): Promise<string> {
     unit: x.unit,
     geography: x.geography,
     coverage: x.start_date || x.end_date ? `${x.start_date ?? "?"}..${x.end_date ?? "?"}` : null,
+    ...(x.data_mark ? { data_mark: x.data_mark } : {}),
   }));
   return answerWith(warningsOf(d.results ?? []), { total: d.total ?? results.length, showing: results.length, results });
 }
@@ -234,7 +235,7 @@ async function toolDetails(args: Record<string, unknown>): Promise<string> {
   const keep = [
     "series_id", "source", "title", "frequency", "unit", "geography",
     "start_date", "end_date", "last_updated", "license", "attribution",
-    "citation_short", "citation_long", "homepage", "terms_url",
+    "citation_short", "citation_long", "homepage", "terms_url", "data_note",
   ];
   const out: Record<string, unknown> = {};
   for (const k of keep) if (m[k] !== undefined) out[k] = m[k];
@@ -280,7 +281,8 @@ async function toolPrepareDownload(args: Record<string, unknown>, ctx: ToolCtx):
   // A series can be in the catalog while its publisher shows no number for it: nothing to download, nothing to register for.
   const m = (await meta.json()) as Record<string, unknown>;
   const warning = warningOf(m);
-  const warn = warning ? `\n\ndata_warning (tell the user this before the download): ${warning}` : "";
+  const note = typeof m.data_note === "string" && m.data_note ? `\n\ndata_note (tell the user this before the download): ${m.data_note}` : "";
+  const warn = note + (warning ? `\n\ndata_warning (tell the user this before the download): ${warning}` : "");
   const none = noPublishedValues(m);
   if (none) {
     return `no_published_values: ${none}. No download exists for "${id}". Tell the user this in these words; do not offer a download, and do not give any value for it.${warn}`;

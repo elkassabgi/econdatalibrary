@@ -196,6 +196,11 @@ them in one text, the one for the whole source first. The entry in `/v1/sources`
 (`series` = how many), the `econdl:provenance` of a bundle as `series_warnings: [{series, warning, series_ids}]` (for the ids of this
 bundle). A client that reads only `data_warning` of `/v1/sources` does not see a warning for a part of a source.
 
+**`data_note`, `data_mark`**: some ids hold only a part of the publisher's table that the title describes. `metadata.json` then has `data_note`
+(the full text) and `data_mark` (a short one, for example "Part of a table: men"); a `/v1/catalog` row has only `data_mark`. The `.csv` has the text
+in the comment header (`Note:`) and in the response header `x-econdl-data-note`. `/v1/sources` says it as `series_notes: [{series, note}]`, the
+`econdl:provenance` of a bundle as `series_notes: [{series_id, mark}]`. It is no fault of the data and never stands in `data_warning`.
+
 ### `GET /v1/catalog`  (search + browse)
 Params: `q=` (FTS5 over title/geography), `source=`, `limit=` (default 50, max 500),
 `offset=`. Returns `{total, limit, offset, results:[{series_id,source,title,frequency,

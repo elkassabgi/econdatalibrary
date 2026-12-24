@@ -87,6 +87,13 @@ test("download page: each different warning stands once above the table, and onl
   assert.equal((await box({ total: 1, results: [row("bb:1")] }, { source: "bb" }, undefined, none)).html, "");
 });
 
+test("download page: a part of a table has a short mark in its row and no block above the results", async () => {
+  const { el } = await search({ total: 2, results: [row("aa:1", { data_mark: "Part of a table: men <b>" }), row("aa:2")] });
+  assert.deepEqual([el("srcnotice").innerHTML, el("srcnotice").style.display, marked], ["", "none", []]);
+  const html = el("rows").children.map((r) => r.innerHTML);
+  assert.ok(html[0].includes(">Part of a table: men &lt;b&gt;</span>") && !html[1].includes("Part of a table"));
+});
+
 test("catalogue page, other languages: suggested first and once, each data warning once; the generator writes the same script", async () => {
   const fn = (s: string) => cut(s, "async function renderApi(){", "// Deep links:");
   const page = read("site/catalog.html");
@@ -110,6 +117,8 @@ test("catalogue page, other languages: suggested first and once, each data warni
   assert.ok(some.html.includes("<b>bb:</b> Data warning: made") && some.html.includes("<b>bb:2, bb:3:</b> Part.</div>"), "two texts of one source, and the series of the second");
   const many = await run({ total: 12, results: Array.from({ length: 12 }, (_, i) => row(`bb:${i}`, { data_warning: "Part.", data_warning_scope: "series" })) });
   assert.ok(many.html.includes(", bb:9 and 2 more:</b> Part."), "ten names, then the number");
+  const mark = await run({ total: 1, results: [row("aa:1", { data_mark: "Part of a table: men" })] });
+  assert.ok(mark.html.includes('<span class="badge">Part of a table: men</span>') && !mark.html.includes('role="alert"'));
   const plain = await run({ total: 1, results: [row("aa:1")] });
   assert.doesNotMatch(plain.html, /Suggested|role="alert"/);
   assert.match((await run({ total: 0, results: [] })).html, /No series match/);

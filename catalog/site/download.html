@@ -504,7 +504,7 @@ function renderRows(results, reset, label){
     const cs = cy(x.start_date), ce = cy(x.end_date);
     const cov = cs && ce ? cs + '–' + ce : cs ? cs + '–' : ce ? '–' + ce : '—';
     tr.innerHTML=`<td><input type="checkbox" class="chk rowchk" data-id="${esc(x.series_id)}" data-title="${esc(x.title)}" data-source="${esc(x.source)}" ${selected.has(x.series_id)?'checked':''}></td>
-      <td><div class="title">${esc(x.title||x.series_id)}${label?` <span class="badge">${esc(label)}</span>`:''}${x.data_warning?` <span class="badge" style="background:#fffbeb;color:#7c5e10" title="${esc(x.data_warning)}">Data warning: see above</span>`:''}</div><div class="sid">${esc(x.series_id)}</div><div class="dims">${esc(dims)}</div></td>
+      <td><div class="title">${esc(x.title||x.series_id)}${label?` <span class="badge">${esc(label)}</span>`:''}${x.data_mark?` <span class="badge">${esc(x.data_mark)}</span>`:''}${x.data_warning?` <span class="badge" style="background:#fffbeb;color:#7c5e10" title="${esc(x.data_warning)}">Data warning: see above</span>`:''}</div><div class="sid">${esc(x.series_id)}</div><div class="dims">${esc(dims)}</div></td>
       <td>${esc(cov)}</td>
       <td>${x.license_id?`<span class="badge">${esc(x.license_id)}</span>`:''}</td>
       <td><button class="dlbtn" data-id="${esc(x.series_id)}" data-title="${esc(x.title)}">Download</button></td>`;

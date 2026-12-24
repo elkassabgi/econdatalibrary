@@ -411,6 +411,7 @@ async function renderApi(){
     '<h3>'+esc(s.title)+'</h3>'+
     '<div class="row"><span class="badge lic">'+esc(s.source)+'</span>'+
     (ids.has(s.series_id)?'<span class="badge">Suggested</span>':'')+
+    (s.data_mark?'<span class="badge">'+esc(s.data_mark)+'</span>':'')+
     (s.geography?'<span class="badge cat">'+esc(s.geography)+'</span>':'')+
     (s.frequency?'<span class="badge cat">'+esc(s.frequency)+'</span>':'')+'</div></a>';
   }).join('');

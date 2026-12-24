@@ -48,7 +48,7 @@
 
 import type { Env, SeriesRow, SourceRow, LicenseRow } from "./types.ts";
 import { headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
-import { dataWarning, withDataWarning } from "./sourceNotices.ts";
+import { dataWarning, seriesNote, withDataWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE } from "./sql.ts";
 import {
   csv, csvStream, csvPassthrough, json, notFound, notMigrated, dataUnavailable, resolverEmpty,
@@ -173,6 +173,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
     // alternative is delivering it as if it were clean.
     headerRows("Caveat", source === "idb" ? IDB_CAVEAT : null) +
     headerRows("WARNING", dataWarning(seriesId)) +
+    headerRows("Note", seriesNote(seriesId).data_note) +
     row("Homepage", src?.homepage) +
     row("Terms", src?.terms_url) +
     row("Cite as", citation) +

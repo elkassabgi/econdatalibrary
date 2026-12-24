@@ -947,6 +947,25 @@ test("a warning for some series names them, and is not said of the whole source"
     "econdl:provenance": { name: "Mixed", series_warnings: [{ series: 1, warning: "Made part.", series_ids: ["mixed:1"] }] } }] }) });
   assert.ok((await call("get_econ_bundle_manifest", { ids: ["mixed:1", "mixed:2"] })).text.startsWith(FOR));
 });
+test("a note about a part of a table: the mark in a list, the text with the series, never as a warning", async () => {
+  const id = "mixed:1", list = { series_id: id, source: "mixed", title: "T", data_mark: "Part of a table: men" }, NOTE = "Note: we hold men only.";
+  stub({ "/v1/catalog": () => json({ total: 1, results: [list] }) });
+  const s = (await call("search_econ_series", { query: "prices" })).text;
+  assert.ok(s.includes("\n   Part of a table: men") && !/WARNING/.test(s));
+  const body = () => rows(id, [["2020-01-01", "1"]]), head = { headers: { "x-econdl-data-note": NOTE } };
+  for (const meta of [() => json({ ...META, series_id: id, source: "mixed", data_note: NOTE, data_mark: "m" }), () => json({ error: "x" }, 500)]) {
+    stub(seriesRoutes(id, () => csv(body(), head), meta));
+    for (const tool of ["get_econ_series", "check_econ_series_values"]) {
+      const t = (await call(tool, { series_id: id }, KEY)).text;
+      assert.equal(t.split(NOTE).length, 2, tool);
+      assert.doesNotMatch(t, /WARNING/, tool);
+    }
+  }
+  stub({ "/v1/bundle": () => json({ "econdl:resource_url_count": 2, resources: [{ name: "mixed", path: ["/v1/series/mixed%3A1.csv", "/v1/series/mixed%3A2.csv"],
+    "econdl:provenance": { name: "Mixed", series_notes: [{ series_id: id, mark: "Part of a table: men" }] } }] }) });
+  const b = (await call("get_econ_bundle_manifest", { ids: [id, "mixed:2"] })).text;
+  assert.ok(b.includes("mixed%3A1.csv (Part of a table: men)\n") && b.split("Part of a table").length === 2);
+});
 test("two warnings of one source are both kept", async () => {
   stub({ "/v1/catalog": () => json({ total: 2, results: ["One.", "Two."].map((data_warning, i) => ({ series_id: `mixed:${i}`, source: "mixed", title: "T", data_warning, data_warning_scope: "series" })) }) });
   const t = (await call("search_econ_series", { query: "prices" })).text;

@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 register(new URL("./tsResolveHooks.mjs", import.meta.url));
 const { SOURCE_NOTICES, NOTICE_IDS } = await import("../src/sourceNoticesData.ts");
-const { DATA_WARNING_HEADER, bundleWarning, dataWarning, seriesWarning, sourceWarning, withDataWarning } = await import("../src/sourceNotices.ts");
+const { DATA_NOTE_HEADER, DATA_WARNING_HEADER, bundleWarning, dataWarning, seriesNote, seriesWarning, sourceWarning, withDataWarning } = await import("../src/sourceNotices.ts");
 const { handleMetadata } = await import("../src/metadata.ts");
 const { handleCatalog } = await import("../src/catalog.ts");
 const { handleSources } = await import("../src/sources.ts");
@@ -27,6 +27,7 @@ const read = (p: string) => readFileSync(new URL(`../../../${p}`, import.meta.ur
 const N = (t: string, more = {}) => ({ title: `Data warning: ${t}.`, text: `Text ${t}.`, action: `Action ${t}.`, ...more });
 const say = (t: string) => `Data warning: ${t}. Text ${t}. Action ${t}.`;
 
+const EACH = (w: string) => `Data warning: each. Only ${w}. Action each.`;
 // a list in the "wrong" order: the notice for the whole source stands last in the file
 const MADE = {
   made: [
@@ -36,6 +37,8 @@ const MADE = {
     N("empty", { scope: {}, series: 1 }),
   ],
   both: [N("part", { scope: { ids: ["both:1"] }, series: 1 }), N("whole")],
+  each: N("each", { own: "Only {words}.", scope: { ids: { "each:1": ["men", "Part: men"], "each:2": ["women; cost: $& $1", "Part: women"] } }, series: 2 }),
+  mixed: [N("fault"), N("each", { own: "Only {words}.", scope: { ids: { "mixed:1": ["men", "Part: men"] } }, series: 1 })],
   worldbank_wdi: N("grouped", { scope: { ids: ["worldbank_wdi:AA.BB"] }, series: 1 }),
 };
 {
@@ -50,6 +53,26 @@ const IN: [string, string][] = [
 ];
 const OUT = ["made:A1", "made:AA", "made:a", "made:A:", "made:", "made", "made:B.1", "made:B.1#", "made:B.1#99", "made:T:tq", "made:T:tqq:1", "made:T:t:1",
   "made:T:tx:1", "made:T:Tq:1", "made:X:T:tq:1", "other:A", "other:made:A", "worldbank_wdi:AA.BB.CC", "worldbank_wdi:AA"];
+
+test("a note about a part of a table has its own fields and is never a warning", async () => {
+  assert.deepEqual(seriesNote("each:1"), { data_note: EACH("men"), data_mark: "Part: men" });
+  assert.equal(seriesNote("each:2").data_note, EACH("women; cost: $& $1"));
+  for (const id of ["each:3", "each:", "each", "each:11", "made:A", "constructor:A"]) assert.deepEqual(seriesNote(id), {}, id);
+  assert.deepEqual(seriesWarning("each:1"), {});
+  assert.deepEqual([seriesWarning("mixed:1"), seriesNote("mixed:1").data_mark], [{ data_warning: say("fault") }, "Part: men"], "a fault stays a warning");
+  assert.deepEqual(sourceWarning("each"), { series_notes: [{ series: 2, note: say("each") }] });
+  assert.deepEqual(bundleWarning("each", ["each:2", "each:3"]), { series_notes: [{ series_id: "each:2", mark: "Part: women" }] });
+  const m = await (await handleMetadata("each:1", envOf(["each:1"]))).json() as Record<string, unknown>;
+  assert.deepEqual([m.data_note, m.data_mark, "data_warning" in m], [EACH("men"), "Part: men", false]);
+  const c = await (await handleCatalog(new URL("https://x/v1/catalog?source=each"), envOf(["each:1", "each:3"]), W)).json() as { results: Record<string, unknown>[] };
+  assert.deepEqual(c.results.map((r) => [r.data_mark, "data_note" in r, "data_warning" in r]), [["Part: men", false, false], [undefined, false, false]]);
+  const r = await handleSeriesCsv("each:1", new URL("https://x/v1/series/x.csv"), envOf(["each:1"], "series_id,obs_date,value\neach:1,2020-01-01,1\n"));
+  assert.deepEqual([r.headers.get(DATA_NOTE_HEADER), r.headers.get(DATA_WARNING_HEADER), r.headers.get("access-control-expose-headers")], [EACH("men"), null, DATA_NOTE_HEADER]);
+  const t = await r.text();
+  assert.ok(/^#  Note: +Data warning: each\. Only men\./m.test(t) && !t.includes("WARNING:"));
+  const both = withDataWarning(new Response("x"), "mixed:1");
+  assert.equal(both.headers.get("access-control-expose-headers"), `${DATA_WARNING_HEADER}, ${DATA_NOTE_HEADER}`);
+});
 
 test("an id gets each notice that is for it, the one for the whole source first; an id just outside gets none", () => {
   for (const [id, want] of IN) assert.equal(dataWarning(id), want, id);
@@ -86,7 +109,7 @@ function envOf(ids: string[], csv = "") {
       all: async () => ({ results: ids.map(row) }) });
     return { bind: (...a: unknown[]) => st(a), ...st([]) };
   } };
-  return { CATALOG: db, CATALOG_CLIMATE: db, SUPPORTED_SOURCES: "made,both,other,worldbank_wdi",
+  return { CATALOG: db, CATALOG_CLIMATE: db, SUPPORTED_SOURCES: "made,both,other,each,worldbank_wdi",
     SERIES_BUCKET: { get: async () => ({ size: csv.length, httpEtag: '"e"', text: async () => csv }) } } as never;
 }
 
@@ -162,6 +185,14 @@ test("the check of the file finds each planted fault, and never prints a series 
     ["number without a scope", { made: { ...N("x"), series: 3 } }, /without a scope/],
     ["two for the whole source", { made: [N("x"), N("y")] }, /more than one notice/],
     ["a source that is not public", { made: N("x"), closed: [N("x"), { ...N("closed"), more: 1 }] }, /^entry 2 of the file: this source is not public; it is not named here$/],
+    ["words without own", part({ ids: { "made:A": ["men", "m"] } }), /need each other/],
+    ["own without words", part({ ids: ["made:A"] }, 1, { own: "Only {words}." }), /need each other/],
+    ["own without the place", part({ ids: { "made:A": ["men", "m"] } }, 1, { own: "Only." }), /one time/],
+    ["own with prefixes", part({ ids: { "made:A": ["men", "m"] }, prefixes: ["made:T:"] }, 5, { own: "{words}" }), /not prefixes/],
+    ["words without a mark", part({ ids: { "made:A": "men" } }, 1, { own: "{words}" }), /two plain ASCII texts/],
+    ["an empty mark", part({ ids: { "made:A": ["men", ""] } }, 1, { own: "{words}" }), /two plain ASCII texts/],
+    ["words with a tab", part({ ids: { "made:A": ["a\tb", "m"] } }, 1, { own: "{words}" }), /two plain ASCII texts/],
+    ["withheld series with words", part({ ids: { "made:SECRET": ["men", "m"] } }, 1, { own: "{words}" }), /not public/],
     ["withheld series", part({ ids: ["made:A", "made:SECRET"] }, 2), /not public/],
   ];
   for (const [name, file, want] of cases) {

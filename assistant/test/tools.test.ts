@@ -154,6 +154,16 @@ test("prepare_download: the warning is in the answer and on the offer that the p
   assert.doesNotMatch(await executeTool("prepare_download", { series_id: "plain:1" }, control), /warning/i);
   assert.ok(!("warning" in control.offers[0]));
 });
+test("a note about a part of a table is passed on as a note, not as a warning", async () => {
+  const x = { series_id: "mixed:1", source: "mixed", title: "T" };
+  api({ "/v1/catalog": () => Response.json({ total: 1, results: [{ ...x, data_mark: "Part: men" }] }), "/v1/series/mixed:1.metadata.json": () => Response.json({ ...x, data_note: "Note: men only.", data_mark: "Part: men" }) });
+  const s = JSON.parse(await executeTool("search_series", { query: "prices" }, ctxFor(false)));
+  assert.deepEqual([s.results[0].data_mark, "data_warnings" in s], ["Part: men", false]);
+  const d = JSON.parse(await executeTool("series_details", { series_id: "mixed:1" }, ctxFor(false)));
+  assert.deepEqual([d.data_note, "data_warnings" in d], ["Note: men only.", false]);
+  const user = ctxFor(true), p = await executeTool("prepare_download", { series_id: "mixed:1" }, user);
+  assert.ok(p.endsWith("Note: men only.") && !p.includes("data_warning") && !("warning" in user.offers[0]));
+});
 test("a warning for some series names them, never the whole source; two texts of one source are both kept", async () => {
   const at = (n: number, more = {}) => ({ series_id: `mixed:${n}`, source: "mixed", title: "T", ...more });
   const part = (t: string) => ({ data_warning: t, data_warning_scope: "series" });

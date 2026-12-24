@@ -5,6 +5,11 @@
 //
 // A source has one notice or a list of them. A notice: { title, text, action } for the whole source, and for a part of it also
 //   "scope": { "ids": [full public ids], "prefixes": [full public ids up to and with a colon] },   one of the two is enough
+//   "scope": { "ids": { id: [words, mark] } } with "own": the text for ONE series, in which {words} stands for the words of its id. "text" is
+//   then what the source as a whole shows. Such a notice says which part of the publisher's
+//   table we hold. It is no fault of the data: the API gives it as data_note and data_mark (the short text for lists), never as data_warning.
+//   Its words must stay true when new dates come, so they name a date ("Up to <last date with one value> we hold only: ..."). They are made from the store:
+//   make them again on the day of the merge, and take the id out in the same step when its table has been loaded in full.
 //   "series": the number of series that the scope takes (tools/check_notice_scopes.mjs compares it with the catalogue).
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -23,6 +28,9 @@ export async function hiddenBy(list) {
   return (id) => isGated(id) || ids.has(id);
 }
 
+/** The ids of a scope: a list, or the names of { id: [words, mark] }. */
+export const scopeIds = (s) => (Array.isArray(s.ids) ? s.ids : Object.keys(s.ids ?? {}));
+
 /** Every fault of the file as a line of text; [] when it is good. `hidden` = hiddenBy(...). */
 export function faults(file, hidden) {
   const out = [];
@@ -35,13 +43,22 @@ export function faults(file, hidden) {
     list.forEach((n, i) => {
       const bad = (why) => out.push(`${source}, notice ${i + 1}: ${why}`);
       for (const k of ["title", "text", "action"]) if (typeof n[k] !== "string" || !ASCII.test(n[k]) || n[k] !== n[k].trim()) bad(`${k} must be plain ASCII text in one line`);
-      for (const k of only(n, ["title", "text", "action", "scope", "series"])) bad(`unknown field '${k}'`);
-      if (!("scope" in n)) { if ("series" in n) bad("'series' without a scope"); return; }
+      for (const k of only(n, ["title", "text", "action", "scope", "series", "own"])) bad(`unknown field '${k}'`);
+      if (!("scope" in n)) { if ("series" in n || "own" in n) bad("'series' or 'own' without a scope"); return; }
       const s = n.scope;
       if (typeof s !== "object" || s === null || Array.isArray(s)) return bad("scope must be an object");
       for (const k of only(s, ["ids", "prefixes"])) bad(`unknown field '${k}' in scope`);
-      for (const k of ["ids", "prefixes"]) if (k in s && !(Array.isArray(s[k]) && s[k].length && s[k].every((x) => typeof x === "string"))) return bad(`scope.${k} must be a list with at least one text`);
-      const ids = s.ids ?? [], prefixes = s.prefixes ?? [];
+      const words = typeof s.ids === "object" && s.ids !== null && !Array.isArray(s.ids) ? s.ids : null;
+      if (("own" in n) !== (words !== null)) return bad("'own' and { id: [words, mark] } need each other");
+      if (words) {
+        if (typeof n.own !== "string" || !ASCII.test(n.own) || n.own.split("{words}").length !== 2) return bad("own must be plain ASCII text with {words} one time");
+        if (!Object.keys(words).length) return bad("scope.ids has no id");
+        if ("prefixes" in s) return bad("'own' needs ids, not prefixes");
+        if (Object.values(words).some((v) => !Array.isArray(v) || v.length !== 2 || v.some((w, i) => typeof w !== "string" || !ASCII.test(w) || w !== w.trim() || w.length > [600, 200][i])))
+          return bad("each id needs two plain ASCII texts, [words, mark], of 600 and 200 signs at most");
+      }
+      for (const k of words ? ["prefixes"] : ["ids", "prefixes"]) if (k in s && !(Array.isArray(s[k]) && s[k].length && s[k].every((x) => typeof x === "string"))) return bad(`scope.${k} must be a list with at least one text`);
+      const ids = scopeIds(s), prefixes = s.prefixes ?? [];
       if ([...ids, ...prefixes].some(hidden)) return bad("the scope has a series that is not public; it is not named here");
       if (!ids.length && !prefixes.length) bad("an empty scope");
       for (const x of [...ids, ...prefixes]) if (!x.startsWith(source + ":") || x.length === source.length + 1 || !ASCII.test(x)) bad(`'${x}' is not in this source`);
@@ -62,7 +79,7 @@ export function render(file) {
     const one = (n, i) => {
       if (!n.scope?.ids) return n;
       const key = `${source}#${i + 1}`;
-      ids[key] = n.scope.ids.join("\n");
+      ids[key] = Array.isArray(n.scope.ids) ? n.scope.ids.join("\n") : Object.entries(n.scope.ids).map(([id, v]) => [id, ...v].join("\t")).join("\n");
       return { ...n, scope: { ...n.scope, ids: key } };
     };
     return [source, Array.isArray(entry) ? entry.map(one) : one(entry, 0)];
@@ -70,7 +87,7 @@ export function render(file) {
   return "// Written by `node catalog/sync_notices.mjs` from catalog/source_notices.json. Do not change it by hand.\n" +
     'import type { SourceNotice } from "./sourceNotices.ts";\n\n' +
     `export const SOURCE_NOTICES: Record<string, SourceNotice | SourceNotice[]> = ${JSON.stringify(notices, null, 2)};\n\n` +
-    "/** The ids of each notice whose scope has a list: one id in a line. */\n" +
+    "/** The ids of each notice whose scope has a list: one id in a line, and its own words and its mark after a tab each. */\n" +
     `export const NOTICE_IDS: Record<string, string> = ${JSON.stringify(ids, null, 2)};\n`;
 }
 

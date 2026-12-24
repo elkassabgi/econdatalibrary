@@ -15,7 +15,7 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow, SourceRow, LicenseRow, LastUpdateRow } from "./types.ts";
-import { seriesWarning } from "./sourceNotices.ts";
+import { seriesNote, seriesWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } from "./sql.ts";
 import { noValuesDetail } from "./noValues.ts";
 import { json, notFound, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
@@ -83,7 +83,7 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
     last_updated: lastUpdated,
     csv_url: `/v1/series/${encodeURIComponent(seriesId)}.csv`,
   };
-  Object.assign(out, seriesWarning(seriesId)); // while a repair is not live; no field for every other series
+  Object.assign(out, seriesWarning(seriesId), seriesNote(seriesId)); // while a repair is not live; no field for every other series
 
   // Human-context fields (CONTRACT.md v1.1 pin, byte-for-byte with the dev shim).
   // Prefer the series-tier metadata pass (Task #5) keys verbatim when present;
