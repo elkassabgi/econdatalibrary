@@ -89,6 +89,7 @@ def test_a_folder_that_cannot_be_read_is_not_called_empty(look):
     ("too_old", "too old"), ("damaged", "a set is damaged"), ("future", "in the future"), ("last_run_not_ok", "made no backup"),
     ("not_removed", "use the disk"), ("not_configured", "is not set"), ("folder_unreadable", "the backup folder cannot be read"),
     ("log_unreadable", "the last run is not known"), ("no_set", "there is no good set"),
+    ("value_check_missing", "does not hold the record of the value check"),
 ])
 def test_each_alarm_of_the_tool_is_red_and_has_words(look, code, word):
     assert word in red(look(alarm(code, newest_utc=None if code in ("not_configured", "folder_unreadable", "no_set") else SET), record()))
@@ -96,7 +97,7 @@ def test_each_alarm_of_the_tool_is_red_and_has_words(look, code, word):
 
 def test_every_code_of_the_tool_has_words():
     assert set(bs.CODES) == {"no_set", "too_old", "damaged", "future", "last_run_not_ok", "not_removed", "not_configured",
-                             "folder_unreadable", "log_unreadable"}
+                             "folder_unreadable", "log_unreadable", "value_check_missing"}
 
 
 @pytest.mark.parametrize("code", sorted(bs.REASONS))
