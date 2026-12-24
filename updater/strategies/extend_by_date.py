@@ -9,7 +9,7 @@ series get EXTENDED with new dates rather than skipped.
 from __future__ import annotations
 
 from . import register
-from .base import Strategy, Unit, Result
+from .base import Strategy, Unit, Result, checks_releases
 from .fetchers import get as get_fetcher
 
 
@@ -20,5 +20,18 @@ class ExtendByDate(Strategy):
         # itself returns no_change (0 new rows) when upstream hasn't moved.
         return "date-tail"
 
+    def release_check(self, unit: Unit, unit_state: dict | None, now=None) -> tuple:
+        return self._release_check(get_fetcher(unit.source_id), unit, unit_state, now)
+
     def run(self, unit: Unit, since: str | None) -> Result:
-        return get_fetcher(unit.source_id).update(unit, since)
+        f = get_fetcher(unit.source_id)
+        if not checks_releases(f):
+            return f.update(unit, since)
+        # The release is read BEFORE the pull: one that lands during the pull must still read as new next time. A question
+        # that fails costs the stamp, not the pass.
+        try:
+            self._cur = f.current_vintage(unit)
+        except Exception as e:  # noqa: BLE001
+            print(f"[{unit.source_id}] the question for the release failed ({type(e).__name__}); nothing is stamped", flush=True)
+            self._cur = None
+        return self._carry_probe(f.update(unit, since), f)

@@ -40,7 +40,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after,
+from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, load_rotation, rotate_after,
                       save_rotation)
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
@@ -353,8 +353,11 @@ def update(unit, since) -> Result:
     # `kf(it) == bookmark` would never match and the rotation would silently never
     # advance) and they are not unique — 1, 188, 7326 and 13762 each appear twice under
     # different labels. "label:sid" is the identity the store itself uses.
-    order = rotate_after(list(SERIES), load_rotation(out_dir),
-                         key=lambda t: f"{t[1]}:{t[0]}")
+    #
+    # The passes share one cycle: a pass that the budget stopped was booked ok, and the rest waited a month.
+    cycle = RotationCycle(out_dir, [f"{t[1]}:{t[0]}" for t in SERIES], sweep_days=SWEEP_DAYS)
+    order = [t for t in rotate_after(list(SERIES), load_rotation(out_dir), key=lambda t: f"{t[1]}:{t[0]}")
+             if not cycle.done(f"{t[1]}:{t[0]}")]
     stopped_early = False
     last_sid = ""
     done_series = 0
@@ -370,6 +373,7 @@ def update(unit, since) -> Result:
         done_series += 1
         series_key = f"{label}:{sid}"
         last_sid = series_key
+        cycle.step(series_key, tally)
         start = _series_start(sid, last_max, since, today)
         if start > today:
             tally.empty_unit()  # already current through today — nothing to request
@@ -460,6 +464,9 @@ def update(unit, since) -> Result:
             # legitimately empty for this run.
             tally.empty_unit()
 
+    cycle.step(None, tally)
+    if stopped_early:
+        cycle.defer_unvisited(tally, skip_failed=True)
     last_obs = max(cursors.values()).isoformat() if cursors else (since or None)
     series_cursors = {k: v.isoformat() for k, v in cursors.items()}
 
@@ -473,8 +480,10 @@ def update(unit, since) -> Result:
         # Nothing new fetched. finalize() decides honest status: 'partial' if any
         # series transient-failed, DefinitiveError on a large all-empty window
         # (wholesale outage), else 'no_change' reporting the REAL on-disk frontier.
-        return finalize(tally, before, last_obs, source=SOURCE,
-                        series_cursors=series_cursors)
+        res = finalize(tally, before, last_obs, source=SOURCE,
+                       series_cursors=series_cursors, empty_window_floor=cycle.floor(tally))
+        cycle.settle(tally)
+        return res
 
     new_tbl = pa.table({
         "series_key": pa.array(keys, pa.string()),
@@ -486,5 +495,7 @@ def update(unit, since) -> Result:
           f"({'PARTIAL sweep, rest in a later pass' if stopped_early else 'full sweep'})", flush=True)
     n, maxd = merge.merge_and_write(path, new_tbl, mode="merge", dedup_keys=DEDUP)
     # finalize() honors transient -> 'partial' even though rows were merged.
-    return finalize(tally, n, maxd or last_obs, source=SOURCE,
-                    series_cursors=series_cursors)
+    res = finalize(tally, n, maxd or last_obs, source=SOURCE,
+                   series_cursors=series_cursors, empty_window_floor=cycle.floor(tally))
+    cycle.settle(tally)                      # after the merge: a visited series is a stored one
+    return res

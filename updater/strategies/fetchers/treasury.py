@@ -62,7 +62,7 @@ API = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service"
 # FiscalData's own list of its tables, one request: for each the day of its last update and its rhythm.
 META_URL = "https://api.fiscaldata.treasury.gov/services/dtg/metadata/"
 # Most days that a table of this rhythm may stand still before it is called stopped. Wide on purpose: on 2026-12-24 the
-# 180 tables that we hold gave 9 names with these limits, and each of the 9 had been still for ten weeks or more.
+# tables that we hold gave 9 names with these limits, and each of the 9 had been still for ten weeks or more.
 STILL_DAYS = {"daily": 14, "weekly": 28, "monthly": 62, "quarterly": 140, "semi-annually": 280, "annually": 430}
 # A later version ends a table only when it was updated so many days after it: for a time both can live side by side.
 VERSION_DAYS = 28

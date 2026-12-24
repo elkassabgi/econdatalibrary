@@ -50,7 +50,9 @@ def test_every_file_must_be_the_stored_one(two):
 @pytest.mark.parametrize("key,proof", [
     ("clean_full/zz/C.parquet", False), ("clean_full/zz/_live/A.parquet", False), ("clean_grouped/zz/C.parquet", False),
     ("clean_full/zz/_split_map.json", False), ("clean_full/zz/A__series.parquet", True), ("clean_full/zz/log.txt", True),
-    ("clean_full/zz2/C.parquet", True)])
+    ("clean_full/zz2/C.parquet", True), ("clean_full/zz/C.part0.parquet", True), ("clean_full/zz/_staging_zz.parquet", True),
+    ("clean_full/zz/parts/C.parquet", True), ("clean_full/zz/part_001.parquet", False),
+    ("clean_full/zz/_catalog_c.parquet", False)])
 def test_a_store_file_that_is_only_on_r2_makes_no_proof(two, capsys, key, proof):
     """Every local file is equal, and the CSVs still lack the rows of the file that is not here."""
     paths, etags, root = two
@@ -71,6 +73,56 @@ def test_a_named_exclusion_does_not_stop_the_proof(two, name, rel):
     assert csv_proof.checked(here, "b", root)
     etags[f"clean_full/{name}/other.parquet"] = "0" * 32
     assert csv_proof.checked(here, "b", root) is None
+
+
+@pytest.fixture
+def nz(two):
+    """The two new files of stats_nz, here and on R2, and the old single file, which is on R2 only."""
+    paths, etags, root = two
+    d = os.path.join(root, "stats_nz")
+    os.rename(os.path.join(root, "zz"), d)
+    here = [os.path.join(d, n) for n in ("gdp_quarterly.parquet", "retail.parquet")]
+    for p, new, (key, md5) in zip(paths, here, list(etags.items())):
+        os.rename(os.path.join(d, os.path.basename(p)), new)
+        del etags[key]
+        etags[f"clean_full/stats_nz/{os.path.basename(new)}"] = md5
+    etags["clean_full/stats_nz/stats_nz.parquet"] = "0" * 32
+    return here, etags, root
+
+
+def test_the_old_file_of_stats_nz_is_not_needed_while_both_new_files_are_here(nz, monkeypatch):
+    here, etags, root = nz
+    assert csv_proof.refuse_missing(["stats_nz"], "b", root) == []
+    got = csv_proof.checked(here, "b", root)
+    assert got and csv_proof.arrived(got.stock, "b") == []
+    with open(os.path.join(root, "stats_nz", "stats_nz.parquet"), "wb") as f:
+        f.write(b"old")
+    assert csv_proof.checked(here, "b", root), "here too, and not read"
+    assert sorted(csv_proof._here(["stats_nz"], root)) == sorted(here)
+    etags["clean_full/stats_nz/labour.parquet"] = "0" * 32
+    assert csv_proof.checked(here, "b", root) is None, "any other file counts"
+
+
+@pytest.mark.parametrize("gone", [0, 1])
+def test_the_old_file_of_stats_nz_is_needed_while_one_new_file_is_missing(nz, capsys, gone):
+    """The readers open the old file then (econdl._resolve.without_replaced_file). The missing file may be new to R2 too."""
+    here, etags, root = nz
+    os.remove(here[gone])
+    del etags[f"clean_full/stats_nz/{os.path.basename(here[gone])}"]
+    with pytest.raises(SystemExit):
+        csv_proof.refuse_missing(["stats_nz"], "b", root)
+    assert "clean_full/stats_nz/stats_nz.parquet" in capsys.readouterr().out
+    assert csv_proof.checked([here[1 - gone]], "b", root) is None
+
+
+def test_a_file_of_another_source_with_its_own_name_is_needed(two):
+    _paths, etags, root = two
+    for n in ("gdp_quarterly", "retail"):
+        with open(os.path.join(root, "zz", n + ".parquet"), "wb") as f:
+            f.write(b"x")
+    etags["clean_full/zz/stats_nz.parquet"] = "0" * 32
+    with pytest.raises(SystemExit):
+        csv_proof.refuse_missing(["zz"], "b", root)
 
 
 def test_a_local_file_that_was_not_read_must_be_equal_too(two):
@@ -196,13 +248,14 @@ def test_the_resolvers_that_read_a_folder_are_named():
     from core import derive_csv                                      # noqa: F401 - it puts econdl on the path
     from econdl import _resolve
     many = {src for src, fn in _resolve._RESOLVERS.items()
-            if any(x in inspect.getsource(fn) for x in ("glob.glob(", "os.path.isdir("))}
+            if any(x in inspect.getsource(fn) for x in ("glob.glob(", "os.path.isdir(", "data_files("))}
     # fed_board looks at all its files only for an id without a flow: read_by() names that case
     assert many == set(csv_proof.READS_FOLDER) | {"fed_board"}
 
 
 @pytest.mark.parametrize("where", ["R2", "local", "after T0"])
-@pytest.mark.parametrize("name,counts", [("C.parquet", True), ("_live/A.parquet", True), ("log.txt", False)])
+@pytest.mark.parametrize("name,counts", [("C.parquet", True), ("_live/A.parquet", True), ("log.txt", False),
+                                         ("part_001.parquet", True), ("C.part0.parquet", False), ("parts/C.parquet", False)])
 def test_a_store_file_that_comes_during_the_run_is_no_proof(two, tmp_path, where, name, counts):
     paths, etags, root = two
     if where == "after T0":

@@ -34,6 +34,21 @@ import uuid
 BACKOFF_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6)
 
 
+def to_disk(path: str) -> None:
+    """Wait until the bytes of a finished file are on the disk. Call it before the file takes the place of another one:
+    the system can write the new name first, and after a loss of power that name then stands for a file of zeros.
+    Tried again while another program (a virus scanner) holds the new file."""
+    for wait in (*BACKOFF_S, None):
+        try:
+            with open(path, "rb+") as f:
+                os.fsync(f.fileno())
+            return
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
 def atomic_replace(tmp: str, dest: str, retries: "tuple | None" = None,
                    on_retry=None) -> None:
     """`os.replace(tmp, dest)`, retried while a reader holds `dest` open.
@@ -43,6 +58,7 @@ def atomic_replace(tmp: str, dest: str, retries: "tuple | None" = None,
     data as written. Every other OSError is raised immediately - a missing directory or a
     cross-device link is not going to resolve itself in 3.1 seconds.
     """
+    to_disk(tmp)
     waits = BACKOFF_S if retries is None else tuple(retries)
     last = None
     for i, wait in enumerate((*waits, None)):

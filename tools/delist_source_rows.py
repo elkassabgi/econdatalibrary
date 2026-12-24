@@ -20,10 +20,12 @@ build (under the single-writer lock) after T0, with D1 left frozen.
 Usage:
   python tools/delist_source_rows.py hf_equities          # dry run: counts only
   python tools/delist_source_rows.py hf_equities --apply
-  python tools/delist_source_rows.py whr --purge-csv-prefix "WHR:" --apply
+  python tools/delist_source_rows.py whr --purge-csv-prefix=WHR: --apply
       # EXCLUSIVE CSV-only mode: deletes series/<urlenc(source:PREFIX)>* CSV objects and
       # touches NOTHING else (no catalogue, no D1, no store). Built for provenance residue:
       # whr's 178 older-provenance CSVs (R364), Ahmed-authorized.
+      # No archive copy is made. When the source has no parquet file, its CSVs are the only copy, and --apply is
+      # refused without --only-copy-agreed "<who agreed, and when>" (docs/SOURCE_REMOVAL.md).
 """
 from __future__ import annotations
 
@@ -36,7 +38,7 @@ import urllib.parse
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core.licence_targets import Targets  # noqa: E402
+from core.licence_targets import Targets, has_parquet, known_id  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -46,8 +48,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--purge-csv-prefix", default=None, metavar="NATIVE_PREFIX",
                     help="EXCLUSIVE mode: delete only series CSVs whose native key starts "
                          "with this prefix (terminated at the encoded delimiter); catalogue/D1 "
-                         "untouched. Empty string = every CSV of the source.")
+                         "untouched. --purge-csv-prefix= (nothing after the sign) = every CSV of the source.")
+    ap.add_argument("--only-copy-agreed", default=None, metavar="TEXT",
+                    help="with --purge-csv-prefix, for a source with no parquet file: its CSVs are the only copy, and the "
+                         "owner agreed to their loss. TEXT says who agreed and when; it goes into the removal log.")
     a = ap.parse_args(argv)
+    if a.only_copy_agreed is not None and (a.purge_csv_prefix is None or not a.only_copy_agreed.strip()):
+        ap.error("--only-copy-agreed needs --purge-csv-prefix, and a text that says who agreed and when")
+    try:
+        known_id(a.source)                          # before anything is listed or logged, for the dry run too
+    except ValueError as e:
+        print(e)
+        return 2
     t = Targets(apply=a.apply)
     if t.selfhosted and a.apply:                    # a dry run only reads, so it takes no lock (AR-153)
         from core.catalog_path import writer_lock                           # noqa: PLC0415
@@ -56,18 +68,29 @@ def main(argv: list[str] | None = None) -> int:
         lock = contextlib.nullcontext()
     with lock:
         if a.purge_csv_prefix is not None:
-            return _purge_csvs(a.source, a.purge_csv_prefix, a.apply, t)
+            return _purge_csvs(a.source, a.purge_csv_prefix, a.apply, t, a.only_copy_agreed)
         return _delist(a.source, a.apply, t)
 
 
-def _purge_csvs(src: str, native_prefix: str, apply: bool, t: Targets) -> int:
+def _purge_csvs(src: str, native_prefix: str, apply: bool, t: Targets, agreed: str | None = None) -> int:
     pfx = "series/" + urllib.parse.quote(f"{src}:{native_prefix}", safe="")
     keys = [k for k, _ in t.list(pfx)]
-    print(f"{src}: {len(keys):,} CSV object(s) under terminated prefix {pfx}")
+    print(f"{src}: {len(keys):,} CSV object(s) under terminated prefix {pfx} - deleted WITHOUT an archive copy")
+    only_copy = bool(keys) and not has_parquet(t.store_objects(src))
+    if only_copy:
+        print(f"  CSVs that have no other copy: {len(keys):,} ({src} has no parquet file, so nothing could make them again)")
+        print(f"  the owner agreed to their loss: {agreed}" if agreed else
+              "  REFUSED for --apply without --only-copy-agreed \"<who agreed, and when>\"")
+    elif keys:
+        print(f"  CSVs that have no other copy: 0 known ({src} has parquet files; that each CSV is in them is NOT checked)")
     if not apply:
         print("(dry run - pass --apply to purge)")
         return 0
-    t.record_removal("delist_source_rows", src, f"series CSVs under {pfx}")   # before the deletes (R1222)
+    if only_copy and not agreed:
+        return 1
+    t.record_removal("delist_source_rows", src, f"series CSVs under {pfx}", agreed)   # before the deletes (R1222)
+    if agreed and not t.selfhosted:
+        print("  before T0 there is no removal log: keep the text about the agreement with the record of this removal")
     t.delete(keys, (pfx,))
     left = t.list(pfx)
     print(f"  purged; residual objects: {len(left)} (must be 0)")

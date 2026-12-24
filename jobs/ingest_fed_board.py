@@ -58,7 +58,7 @@ from lxml import etree
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 RAW = os.path.join(ROOT, "data", "raw", "fed_board")
 sys.path.insert(0, ROOT)
-from core.atomic import replacing  # noqa: E402
+from core.atomic import replacing, to_disk  # noqa: E402
 OUT = os.path.join(ROOT, "data", "clean_full", "fed_board")
 OUTPUT_URL = "https://www.federalreserve.gov/datadownload/Output.aspx"
 DDP_HOME = "https://www.federalreserve.gov/datadownload/"
@@ -303,6 +303,7 @@ def _rewrite_sorted(obs_path: str) -> None:
     tmp = f"{obs_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         pq.write_table(tbl, tmp, compression="zstd", row_group_size=SORTED_ROW_GROUP)
+        to_disk(tmp)
         os.replace(tmp, obs_path)
     except BaseException:
         try:

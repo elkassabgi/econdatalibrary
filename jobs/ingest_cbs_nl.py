@@ -171,6 +171,8 @@ def replace_file(tmp: str, dst: str) -> None:
     error stands."""
     for left in range(REPLACE_TRIES - 1, -1, -1):
         try:
+            with open(tmp, "rb+") as f:                      # on the disk before it takes the name (core.atomic.to_disk)
+                os.fsync(f.fileno())
             os.replace(tmp, dst)
             return
         except PermissionError:

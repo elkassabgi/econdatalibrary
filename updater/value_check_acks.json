@@ -1,0 +1,53 @@
+{
+ "_how": [
+  "Each entry: source, reason, evidence (a link or a file), by (who), accepted_on, until (at most 90 days after accepted_on; YYYY-MM-DD). When it ends, the fault is red again.",
+  "ONE file: also rule, file, etag, as latest.json has them. It accepts that version.",
+  "A file that the publisher itself gives without a value: rule NO_VALUES, file, etag \"all versions\". It ends with the first value that arrives.",
+  "A fault of the whole source (NOTHING_NEW, NEWEST_VALUE_IS_OLD, NOT_READ, SOURCE_GONE): also rule.",
+  "A planned repair of one source: also rules (a list), written_on (the UTC day of the write) and max_values (the most values that all its files can lose together)."
+ ],
+ "acks": [
+  {
+   "source": "bis",
+   "rule": "NO_VALUES",
+   "file": "WS_CBS_PUB__Q__NO.parquet",
+   "etag": "all versions",
+   "reason": "BIS publishes no value for Norway as the reporting country in this table: each observation has the status Q (missing value; suppressed).",
+   "evidence": "https://data.bis.org/static/bulk/WS_CBS_PUB_csv_flat.zip (file of 2026-12-03), read 2026-12-24: 203,181 of 203,181 observations with status Q",
+   "by": "maintenance session of 2026-12-24",
+   "accepted_on": "2026-12-24",
+   "until": "2027-03-24"
+  },
+  {
+   "source": "statcan",
+   "rule": "NO_VALUES",
+   "file": "18100103.parquet",
+   "etag": "all versions",
+   "reason": "Statistics Canada publishes no value in this archived table: each row has the status x (suppressed to meet the confidentiality requirements of the Statistics Act).",
+   "evidence": "https://www150.statcan.gc.ca/n1/tbl/csv/18100103-eng.zip read 2026-12-24: 79,926 of 79,926 rows with status x",
+   "by": "maintenance session of 2026-12-24",
+   "accepted_on": "2026-12-24",
+   "until": "2027-03-24"
+  },
+  {
+   "source": "statcan",
+   "rule": "NO_VALUES",
+   "file": "34100102.parquet",
+   "etag": "all versions",
+   "reason": "Statistics Canada publishes no value in this archived table: each row has the status x (suppressed to meet the confidentiality requirements of the Statistics Act).",
+   "evidence": "https://www150.statcan.gc.ca/n1/tbl/csv/34100102-eng.zip read 2026-12-24: 131 of 131 rows with status x",
+   "by": "maintenance session of 2026-12-24",
+   "accepted_on": "2026-12-24",
+   "until": "2027-03-24"
+  },
+  {
+   "source": "maddison",
+   "rule": "NEWEST_VALUE_IS_OLD",
+   "reason": "The stored edition is Maddison Project Database 2020, which ends in 2018. The edition of 2023 is a new file and comes in by hand after the move of the store.",
+   "evidence": "docs/runbook/maddison.md and the maddison entry of updater/registry.yaml (one file for each edition, no date filter)",
+   "by": "maintenance session of 2026-12-24",
+   "accepted_on": "2026-12-24",
+   "until": "2027-01-31"
+  }
+ ]
+}

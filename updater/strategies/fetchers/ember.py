@@ -187,7 +187,7 @@ def update(unit, since) -> Result:
                 # such files -> nothing merged at all). Count it empty and deliberately do NOT
                 # advance the vintage, so the file is re-examined every tick until it yields
                 # rows — a persistent break stays visible instead of being silently sealed in.
-                tally.empty_unit()
+                tally.answered_empty(ds_id, blob.exists(path))
             continue
 
         tbl = _rows_to_table(rows)

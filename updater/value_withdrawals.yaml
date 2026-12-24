@@ -1,0 +1,16 @@
+# Losses of stored values that a person accepted as withdrawn by the publisher (updater/merge_guard.py). bea has its own
+# file, bea_withdrawals.yaml, with the same form.
+#
+# The merge refuses a file when more than a few stored values would become empty, NaN or 0, or when new rows come without
+# values. When a person has looked at the publisher's own page and the loss is right, one entry here lets it through. AN
+# ENTRY IS GOOD FOR ONE LOSS: exactly these cells. The run log prints `cells` and `cells_sha256` with the refusal.
+# Each entry is its own reviewed change. Every accepted loss is in the health report and in the daily mail.
+#
+#   group                  "<source>/<file>.parquet"; no wildcards
+#   cells, cells_sha256    from the refusal
+#   reason_quote           VERBATIM text from the publisher (no paraphrase, no placeholder)
+#   reason_url             the http(s) page the quote is from
+#   by                     who looked and accepted
+#   acked_utc, expires_utc YYYY-MM-DD; acked_utc not in the future; expires_utc at most 7 days after acked_utc
+# ONE invalid entry voids the WHOLE file, and the refusal says why.
+withdrawals: []

@@ -75,6 +75,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
+from ._table_width import Narrow, Width
 from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, load_rotation, parse_retry_after_s,
                       retry_after_seconds, rotate_after, save_rotation)
 
@@ -658,6 +659,9 @@ def _build_query(variables, time_code, newer_time_codes):
 # --------------------------------------------------------------------------- #
 # on-disk frontier (per table, from one parquet read of a group file)
 # --------------------------------------------------------------------------- #
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
 def _per_table_max(path: str) -> dict:
     """Read a group parquet ONCE -> {table_id: max(obs_date) as dt.date}. A row with a mark does not count: the final
     "2024" must be asked after "2024 Forel\u00f8pig" is stored. A table with marked rows only: the day before their maximum."""
@@ -670,6 +674,8 @@ def _per_table_max(path: str) -> dict:
         return out
     keys = t.column("series_key").to_pylist()
     ods = t.column("obs_date").to_pylist()
+    last: dict[str, dt.date] = {}
+    sane = dt.date.today() + dt.timedelta(days=MAX_FUTURE_DAYS)
     for sk, d in zip(keys, ods):
         if d is None:
             continue
@@ -683,8 +689,13 @@ def _per_table_max(path: str) -> dict:
         prev = into.get(tid)
         if prev is None or d > prev:
             into[tid] = d
+        if d <= sane and (sk not in last or d > last[sk]):
+            last[sk] = d
+    # the width of a table is that of its plain series: a marked period beside the plain one would count each series twice
+    last = {k: d for k, d in last.items() if ":period_mark=" not in k or k.split(":")[1] not in out}
     for tid, d in marked.items():
         out.setdefault(tid, d - dt.timedelta(days=1))
+    _WIDTH.read(last, lambda k: k.split(":")[1], out)
     return out
 
 
@@ -974,9 +985,22 @@ def update(unit, since) -> Result:
                 time.sleep(RATE)
                 continue
 
-            body = {"query": query, "response": {"format": "json-stat2"}}
+            meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
+
+            def _part(q, _tid=tid, _mtc=meta_time_code, _codes=time_vals):
+                got = _post_data(sess, _tid, {"query": q, "response": {"format": "json-stat2"}})
+                time.sleep(RATE)
+                return parse_jsonstat2(got, _tid, _mtc, _codes) if got else None
+
             try:
-                resp = _post_data(sess, tid, body)
+                _at = time_points(time_vals)
+                query, *parts = _WIDTH.plan(tid, query, variables, time_code, lambda c: _at[c][0], MAX_CELLS)
+                resp = _post_data(sess, tid, {"query": query, "response": {"format": "json-stat2"}})
+                part_rows = _WIDTH.more(tid, parts, _part) if resp else []
+            except Narrow as e:
+                tally.transient_unit(str(e))
+                time.sleep(RATE)
+                continue
             except TransientError as e:
                 _on_request_failure(e, tid, "data POST", fn)
                 time.sleep(RATE)
@@ -994,8 +1018,12 @@ def update(unit, since) -> Result:
             # authoritative `time: true` code (or None), ssb's parse_date grammar, plus
             # the response's own role.time — so the parsed obs_date axis is exactly the
             # tailed axis (statfin/scb call-site pattern).
-            meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
-            rows = parse_jsonstat2(resp, tid, meta_time_code, time_vals)
+            rows = parse_jsonstat2(resp, tid, meta_time_code, time_vals) + part_rows
+            _WIDTH.book(tally, tid)
+            if why := _pxweb.time_in_key(rows, tid, meta_time_code):
+                tally.transient_unit(why)
+                time.sleep(RATE)
+                continue
             if not rows:
                 # 200 JSON-stat2 but no usable points in the requested tail. If the
                 # envelope itself is broken (no dims), that's structural; otherwise it's

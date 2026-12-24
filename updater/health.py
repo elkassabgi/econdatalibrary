@@ -26,7 +26,7 @@ from . import config, registry
 from .error_text import no_request_query
 from .calendars import closed_test, daily_data_clock, holiday_test, weekends_open
 from .state import CSV_DRAIN_ALL, StateStore
-from .notes import REST_NOTE
+from .notes import ACCEPTED_COUNT_NOTE, REST_NOTE
 from .strategies.base import CADENCE_DAYS, NON_FAILURE_NOTES, PROBE_NOTE
 
 # A source is RED once it is this many cadence-periods past its last success / newest obs.
@@ -1353,6 +1353,22 @@ def csv_ended_lines(rows) -> list:
             f"still booked as owed, and its served CSV keeps its last rows:"] + sorted(out)
 
 
+def accepted_counts(db) -> dict:
+    """{source: text} of notes.ACCEPTED_COUNT_NOTE in the newest full pass of the source. A pass that only asked the
+    publisher's version, and one that failed, did not look at the tables and do not end the text."""
+    out, seen = {}, set()
+    marked = "SELECT DISTINCT source_id FROM runs WHERE note LIKE ?"
+    for sid, note in db.execute(
+            f"SELECT source_id, note FROM runs WHERE source_id IN ({marked}) AND status IN ('ok', 'partial', 'no_change') "
+            f"AND COALESCE(note, '') NOT LIKE 'vintage probe matched%' ORDER BY id DESC", (f"%{ACCEPTED_COUNT_NOTE}%",)):
+        if sid not in seen:
+            seen.add(sid)
+            seg = next((s for s in str(note or "").split("; ") if s.startswith(ACCEPTED_COUNT_NOTE)), None)
+            if seg:
+                out[sid] = seg[len(ACCEPTED_COUNT_NOTE):].strip()
+    return out
+
+
 def assess(store=None) -> dict:
     store = store or StateStore()
     now = datetime.now(timezone.utc)
@@ -1369,6 +1385,7 @@ def assess(store=None) -> dict:
     retry_q = store.csv_retry_backlog()
     # ids whose published CSV has dates that must not go to the catalogue: {source_id: {reason: ids}}. Shown only.
     refused_dates = store.coverage_refused_counts()
+    other_counts = accepted_counts(store.db)     # shown only
     reg ={e["source_id"]: e for e in registry.load().get("sources", [])}
     # STUCK-RUN ALARM: computed ONCE per assess from the runs history. Shown in each row and in the table; it
     # changes NO verdict and NO gate (phase 1). An unreadable history is SAID (repeat_failure None + the error).
@@ -1863,6 +1880,8 @@ def assess(store=None) -> dict:
                 attention = [*attention[:1], csv_drain_crash_text(crashed[sid], retry_q), *attention[1:]]
         if refused_dates.get(sid):               # a note, not a verdict: the data is right, its two dates are old
             attention = list(attention) + ["CATALOGUE DATES: " + coverage_dates.refused_text(refused_dates[sid])]
+        if other_counts.get(sid):                # a note, not a verdict
+            attention = list(attention) + ["ROW COUNTS: " + other_counts[sid]]
 
         # PAUSED ON PURPOSE (2026-12-24): nothing runs this source, so its ages can only grow; RED-SLA for months
         # would say "broken" about a decision. Its own verdict, never OK and never red, with the reason FIRST and the
@@ -1965,7 +1984,16 @@ def assess(store=None) -> dict:
             "attention": [csv_drain_crash_text(crashed[CSV_DRAIN_ALL], retry_q)], "csv_drain_crash_hold": True,
         })
 
-    order = {"RED-SLA": 0, "RED-DATA": 1, "RED-UNRUN": 2, "ATTENTION": 3, "PENDING": 4,
+    # ARE THE VALUES REAL? (updater/value_check.py, run just before this in the daily job.) A source whose changed
+    # files have rows without values, lost values, or nothing new for longer than its publisher's rhythm is
+    # RED-VALUE. "Nobody looked" is reported apart and fails the cloud gate: it is not a good answer.
+    try:
+        from .value_check import apply_to_health                         # noqa: PLC0415
+        value_note = apply_to_health(rows, config.STATE_DIR, now)
+    except Exception as _ve:                                             # noqa: BLE001
+        value_note = f"VALUE CHECK: DID NOT RUN ({type(_ve).__name__})."
+
+    order = {"RED-SLA": 0, "RED-VALUE": 0, "RED-DATA": 1, "RED-UNRUN": 2, "ATTENTION": 3, "PENDING": 4,
              "PAUSED": 5, "ROTATING": 6, "OK": 7}
     rows.sort(key=lambda r: (order.get(r["health"], 9), r["source"]))
     summary = {}
@@ -1976,11 +2004,21 @@ def assess(store=None) -> dict:
         values = value_lines(store.db, now)
     except Exception as e:                                               # noqa: BLE001 - said, never an empty section
         values = [f"  published values: could not be read ({type(e).__name__})"]
+    try:
+        from .release_calendar import calendar_lines                     # noqa: PLC0415
+        values += calendar_lines(store.db, now)
+    except Exception as e:                                               # noqa: BLE001 - said, never an empty section
+        values.append(f"  release calendars: could not be read ({type(e).__name__})")
+    try:
+        from .ask_again import ask_again_lines                           # noqa: PLC0415
+        values += ask_again_lines(store.db, now)
+    except Exception as e:                                               # noqa: BLE001 - said, never an empty section
+        values.append(f"  quiet units: could not be read ({type(e).__name__})")
     return {"generated_utc": now.isoformat(timespec="seconds"),
             # stored numbers that became empty, and series without a published number: shown, no verdict changes
             "value_lines": values,
             "sla_tolerance_periods": SLA_TOLERANCE, "summary": summary, "sources": rows,
-            "repeat_failures": stuck_summary}
+            "repeat_failures": stuck_summary, "value_check": value_note}
 
 
 def gate_failures(report: dict) -> list[str]:
@@ -2010,7 +2048,7 @@ def gate_failures(report: dict) -> list[str]:
     This is deliberately NOT silence: main() prints every source it declined to judge
     under a heading saying so, because "we cannot see this from here" is a different
     statement from "this is fine", and only one of them is true."""
-    bad = ("RED-SLA", "RED-DATA", "RED-UNRUN", "ATTENTION", "PENDING")
+    bad = ("RED-SLA", "RED-VALUE", "RED-DATA", "RED-UNRUN", "ATTENTION", "PENDING")
     # NOT YET A GATE: a row held at ATTENTION by the CSV-RETRY BACKLOG alone (csv_retry_backlog_hold) is shown in
     # the table, the summary, health.json and the digest, but does not fail this gate (CSV_RETRY_BACKLOG_DAYS). The same
     # for a crash of the csv retry drain (csv_drain_crash_hold).
@@ -2169,11 +2207,11 @@ def main():
         return
 
     if report.get("value_lines"):
-        print("published values (information; no verdict changes):")
+        print("published values and release calendars (information; no verdict changes):")
         for line in report["value_lines"]:
             print(line)
     red_only = "--red" in sys.argv
-    bad = ("RED-SLA", "RED-DATA", "RED-UNRUN", "ATTENTION")
+    bad = ("RED-SLA", "RED-VALUE", "RED-DATA", "RED-UNRUN", "ATTENTION")
     print(f"=== Aqueduct health  {report['generated_utc']}  ===")
     print("summary:", json.dumps(report["summary"]))
     print(f"{'HEALTH':<13} {'SOURCE':<18} {'CAD':<9} {'succ_age':>8} {'ran':>6} {'obs_age':>8}  newest_obs  notes")
@@ -2236,6 +2274,11 @@ def main():
             print(f"\nCATALOGUED WITHOUT DATA ({len(ndh)} source(s), live or not: ATTENTION until a person decides):")
             for r in ndh:
                 print(f"  {r['source']:<36} {r['no_data_hold']['text']}")
+        if report.get("value_check"):
+            print(f"\n{report['value_check']}")
+            from core import cutover                                 # noqa: PLC0415
+            if here == "cloud" or cutover.is_cut_over():             # after the move there is no cloud run
+                fails.append("NO-VALUES-VERDICT  the value check (line above)")
         held = [r for r in report["sources"] if r.get("csv_retry_backlog_hold")]
         if held:
             print(f"\nCSV-RETRY BACKLOG ({len(held)} source(s) held at ATTENTION by it alone; shown, NOT gated yet):")

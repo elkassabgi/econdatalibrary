@@ -797,7 +797,8 @@ class Handler(BaseHTTPRequestHandler):
                 # never a fabricated freshness date (CONTRACT.md); or late / paused / retired.
                 "status": _fv.unit_status(r["status"], label),
                 "last_updated": last,
-                "source_date_accessed": last,
+                # lastUpdates.ts lastLook(): when we last looked at the publisher and could tell
+                "source_date_accessed": (r["last_attempt_utc"] if r["status"] in ("ok", "no_change") else None) or last,
                 "source_version": r["upstream_vintage"],
                 "last_obs_date": r["last_obs_date"],
                 "next_update_expected": (_next_update_expected(last, r["cadence"])

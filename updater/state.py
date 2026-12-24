@@ -6,6 +6,7 @@ is the architectural fix for the 79 sources that froze existing series on re-run
 """
 from __future__ import annotations
 import json
+import os
 import sqlite3
 import sys
 from datetime import datetime, timezone, timedelta
@@ -101,6 +102,20 @@ CREATE TABLE IF NOT EXISTS csv_no_numbers(
 CREATE TABLE IF NOT EXISTS values_withdrawn(
   source_id TEXT, unit_id TEXT, noted_utc TEXT, cells INTEGER, zeros INTEGER, covered INTEGER, allowed_by TEXT, sample TEXT,
   PRIMARY KEY(source_id, unit_id, noted_utc));
+-- What the last look at a publisher's release calendar said (updater/release_calendar.py). problem: why the calendar cannot be
+-- used, NULL when it can; since: the first check of an unbroken row of problems.
+CREATE TABLE IF NOT EXISTS release_calendar_check(
+  source_id TEXT PRIMARY KEY, checked_utc TEXT, problem TEXT, since TEXT, release TEXT, released_utc TEXT);
+-- What the rule for quiet units said at its last look (updater/ask_again.py). verdict: ask, wait or held; why_not: why a held
+-- unit is not asked again before next_utc. verdict no_answer: its cheap question got none since looked_utc, why_not says why.
+CREATE TABLE IF NOT EXISTS ask_again_check(
+  source_id TEXT, unit_id TEXT, looked_utc TEXT, verdict TEXT, reason TEXT, why_not TEXT, next_utc TEXT,
+  PRIMARY KEY(source_id, unit_id));
+-- How many stored values the merges of one unit's run changed (updater/revisions.py): stored = in the files written,
+-- compared = given again by the publisher, not_counted > 0 = a write of the run was not compared. detail: JSON.
+CREATE TABLE IF NOT EXISTS value_changes(
+  source_id TEXT, unit_id TEXT, noted_utc TEXT, stored INTEGER, compared INTEGER, changed INTEGER, not_counted INTEGER,
+  detail TEXT, PRIMARY KEY(source_id, unit_id, noted_utc));
 -- A fetcher's record that a pass's CSV outcome is in THIS state (Result.build_receipt; review AR-477
 -- F3/F4). run_once writes it after every booking of an ok or partial pass, so it reaches a later run
 -- only together with those bookings: a state that is thrown away loses it too. fhfa compares it with
@@ -152,6 +167,17 @@ def _clean_debt_note(note):
     except ValueError:
         is_list = False
     return no_request_query(words) + _KEYS_MARK + keys if is_list else no_request_query(note)
+
+
+def commits_to_disk(path: str) -> None:
+    """Wait until every commit of this state.db is on the disk. The store runs in WAL mode with synchronous=NORMAL: a
+    commit then survives the end of the process, but after a loss of power the last ones can be gone. They are all in the
+    -wal file; without one the last connection has moved them into state.db and flushed that."""
+    try:
+        with open(path + "-wal", "rb+") as f:
+            os.fsync(f.fileno())
+    except FileNotFoundError:
+        pass
 
 
 class StateStore:
@@ -627,6 +653,35 @@ class StateStore:
             [(source_id, x["group"], x["noted_utc"], int(x["cells"]), int(x["zeros"]), int(x["covered"]), x["allowed_by"],
               ", ".join(x.get("sample") or [])[:300]) for x in items])
         self.db.commit()
+
+    def note_value_changes(self, source_id, unit_id, count, kept_days):
+        """count: revisions.Count of one run. Rows older than kept_days go.
+
+        The FIRST count books its own time too, in value_changes_start, in the same transaction. The table is made here and
+        not in the schema: while it is absent, nobody has started, and the start is the oldest count that is there (now,
+        when there is none). A table that is there and EMPTY has lost its row: it stays empty, and the mail says so."""
+        from .revisions import FIRST_WEEK                                      # noqa: PLC0415
+        now, detail, first = now_utc(), count.to_json(), None                  # a fault in the count starts nothing
+        self.db.commit()                                                       # what waits is not ours: a rollback must not lose it
+        try:
+            self.db.execute("BEGIN IMMEDIATE")                                 # all of it, or nothing
+            if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='value_changes_start'").fetchone():
+                first = self.db.execute("SELECT MIN(noted_utc) FROM value_changes").fetchone()[0] or now
+                red = (datetime.fromisoformat(first) + FIRST_WEEK).isoformat()
+                self.db.execute("CREATE TABLE value_changes_start(first_utc TEXT NOT NULL, red_utc TEXT NOT NULL)")
+                self.db.execute("INSERT INTO value_changes_start VALUES(?,?)", (first, red))
+            self.db.execute(
+                "INSERT OR REPLACE INTO value_changes(source_id,unit_id,noted_utc,stored,compared,changed,not_counted,detail) "
+                "VALUES(?,?,?,?,?,?,?,?)", (source_id, unit_id, now, count.stored, count.compared, count.changed,
+                                            count.not_counted, detail))
+            self.db.execute("DELETE FROM value_changes WHERE noted_utc < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
+                            (f"-{int(kept_days)} days",))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        if first:
+            print(f"[state] the count of the changed values had no record of its first day: written now, {first}", flush=True)
 
     def partial_runs(self, source_id, unit_id, limit=200):
         """[(ts_utc, note)] of this unit's `partial` runs rows, NEWEST FIRST, at most `limit`. Read by

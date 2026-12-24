@@ -34,6 +34,8 @@ from updater.state import StateStore  # noqa: E402
 from updater.strategies import base  # noqa: E402
 from updater.strategies.fetchers._common import Tally, finalize  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("healthy_values")
+
 NOW = dt.datetime(2026, 10, 11, 12, 0, 0, tzinfo=dt.timezone.utc)
 CLOCK = (base.CADENCE_DAYS, base.PARTIAL_RETRY_DAYS)
 

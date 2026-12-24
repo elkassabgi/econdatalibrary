@@ -29,6 +29,13 @@ ONE LOOK (the loop looks once a minute; `--once` is one look):
       6. refresh the marker, `gh workflow run` (60 s timeout), record it, and wait for the run to be listed.
     A failed check after 1 removes the marker (no dispatch was sent).
 
+EXTRAS - ONE SMALL RUN OF ONE SOURCE, NOT A SLOT. A look with no slot to dispatch may send one targeted run
+(`source`, no `slot`) for a source whose publisher is later than the cron that reads it: nyfed at 14:30Z, Monday to
+Friday. It goes through the same steps 1-6. Nothing waits for it and nothing is held for it: the gate does not know
+its time, so a desktop pass that has the lock goes on, and the run is sent when the lock is free, until the end of
+its time (EXTRAS). It is sent at most ONCE for a day, also when it fails or is evicted: the next daily slot reads the
+source, because its registry entry makes it due (release_calendar.daily_at). It never settles a slot.
+
 RULE M - MANUAL DISPATCHES. Every human or agent dispatch of either writer goes through
     python tools/econ_dispatch.py manual --workflow updater-daily.yml [--source S] [--force] [--dry-run]
 which takes the same critical section, waits (up to --wait-min) for no STOP file, an empty group, a free lock, no
@@ -107,6 +114,10 @@ REAL_ROOT = g.ROOT
 REAL_GH = "gh"
 DISPATCH_SPACING = dt.timedelta(minutes=10)
 MAX_DISPATCHES = 2                  # the first dispatch + at most one re-dispatch after an eviction
+# name -> (workflow, source, hour and minute UTC, how long after it the run may still be sent). The end, 02:30Z, leaves
+# 30 min before the 03:00Z slot; a run of one source took 7 to 10 min to the end of its D1 step (runs 48322816995 and
+# 49266722257, 2026-12). The source must be in the EXTRA list of updater-heavy.yml.
+EXTRAS = {"nyfed": ("updater-heavy.yml", "nyfed", (14, 30), dt.timedelta(hours=12))}
 LIST_WAIT_S = 300                   # wait this long for a sent dispatch to be listed
 LIST_POLL_S = 15
 GH_TIMEOUT_S = 60
@@ -810,6 +821,22 @@ class Dispatcher:
                                + " - left to the cron")
         return True, tag
 
+    def open_extra(self, runs: dict, state: dict, now: dt.datetime):
+        """(workflow, inputs, key) of an extra run whose time is now and that was not sent, or None (EXTRAS)."""
+        for name, (wf, source, (h, m), window) in EXTRAS.items():
+            for back in (0, 1):
+                day = (now - dt.timedelta(days=back)).date()
+                at = dt.datetime(day.year, day.month, day.day, h, m, tzinfo=dt.timezone.utc)
+                if not at <= now < at + window or at.weekday() >= 5:
+                    continue
+                key = f"extra-{name}-{at:%H%M}Z-{at:%Y-%m-%d}"
+                # the listing too: a lost state file must not send it again, and a run by hand serves as well
+                listed = any((r.get("displayTitle") or "").startswith(f"manual source={source} ")
+                             and g._parse(r["createdAt"]) >= at for r in runs.get(wf, []))
+                if not listed and self._sent(state, key) == 0:
+                    return wf, {"source": source}, key
+        return None
+
     # -- one look
     def look(self) -> int:
         """0 = nothing wrong (dispatched or nothing to do), 1 = a reading failed."""
@@ -843,6 +870,9 @@ class Dispatcher:
             if self.echo:
                 self.log(why)
         if target is None:
+            extra = self.open_extra(runs, state, now)
+            if extra:
+                return self._dispatch(*extra, state)
             if self.echo:
                 self.log(f"nothing to dispatch ({len(slots)} open slot(s))")
             return 0

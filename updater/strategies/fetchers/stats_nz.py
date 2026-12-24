@@ -1,45 +1,41 @@
 """S1 bulk fetcher — Stats NZ large-dataset CSVs (stats.govt.nz, CC BY 4.0, no key).
 
-Stats NZ publishes one CSV per topic per release period at a predictable path:
+THE ADDRESSES COME FROM THE PUBLISHER'S OWN DOWNLOAD PAGE (PAGE). It lists the newest file of each dataset. Until
+2026-12-24 this fetcher made the addresses itself, for twelve datasets, always with ".csv", and said nothing about one
+that it did not find. Ten of the twelve were never found, and retail trade stood still from the December 2024 quarter,
+because its file is a zip since then: every pass was green (R159 repaired the period in the address, not this).
 
-    {NZ_BASE}/{topic}/{topic}-{period}/Download-data/{stem}-{period.lower()}.csv
+HELD names the two datasets of which we hold rows. One of them without a file on the page is an error with its name;
+the stored rows stay, and the other one goes on. All 1,320 public series are of these two.
 
-WHY THIS FETCHER GENERATES PERIODS INSTEAD OF REUSING THE INGEST'S LIST. The first-pass
-ingest (jobs/ingest_statsnz.py) discovers releases by probing a HARDCODED list of period
-strings — "December-2024-quarter", "March-2025-quarter", "April-2025", … — newest first, and
-taking the first that 200s. That is fine for a one-off backfill and useless for an updater:
-the list ends in early 2025, so however often it ran it would keep re-finding the same newest
-entry and never see a release published after the list was written. A source that refreshes
-on schedule and can never advance is worse than one that is honestly frozen, because the
-green run implies currency.
+NOT HELD (never stored, so not asked; new series need catalogue rows): consumers price index, labour market statistics,
+balance of payments, producers price index, business financial data, international trade, building consents, travel and
+migration, national accounts (income and expenditure), estimated resident population.
 
-So periods are DERIVED from today's date, newest first, in the three shapes Stats NZ actually
-uses (observed in the ingest's own list):
-    quarterly  "December-2024-quarter"      (quarter-end month + year + '-quarter')
-    monthly    "April-2025"                 (month + year)
-    annual     "Year-ended-March-2024" | "2024"
-We probe newest -> older and stop at the first that exists, exactly as the ingest does, but
-over a window that moves with the clock instead of a frozen literal.
+WHAT A FILE MUST PASS before a row of it is merged: one table; its newest date is the quarter of its name; at most
+LOST_IDS_MAX of the ids that we hold are missing in it (names changed, or a part of the table is lost). Measured on
+2026-12-24: retail December 2024 to September 2026, 328 of 328 ids, no unit or title changed, 3,464 of 26,478 values
+revised; gross domestic product March 2026 to September 2026, 992 of 992 public ids, 32,248 of 95,725 values revised.
 
-VINTAGE. Once the newest existing URL per dataset is known, the change signal is that URL's
-own HTTP validator (ETag / Last-Modified / Content-Length) via _vintage.http_vintage, hashed
-across all datasets. It moves when Stats NZ republishes a file OR when a newer period appears
-(a new period changes the URL, which changes the hash). Both are real changes; neither is a
-date-tail guess.
+VINTAGE. The change signal is the address and its HTTP validator (ETag / Last-Modified / Content-Length) for each
+dataset. It moves when Stats NZ republishes a file OR when a newer period appears.
 
 PARSING IS REUSED from jobs.ingest_statsnz (parse_statsnz_date, ingest_csv) so the fetcher and
 the first-pass ingest emit byte-identical series_keys — the duplication invariant.
 
-HONEST-STATUS: a discovery/listing outage -> TransientError (partial, retried, data kept). A
-per-dataset download or parse failure -> transient_unit for that dataset only. A dataset that
-parses to ZERO rows -> empty_unit and its vintage is NOT advanced, so a parser break resurfaces
-on a later pass instead of being sealed in.
+HONEST-STATUS: the page does not come -> TransientError (partial, retried, data kept). A dataset without a file, a file
+that does not come, and a file that does not pass -> the pass is partial and names it, and its vintage is NOT advanced,
+so it comes back on a later pass instead of being sealed in.
 """
 from __future__ import annotations
 import datetime as dt
 import hashlib
+import html
+import io
 import json
 import os
+import re
+import zipfile
 
 import pyarrow as pa
 import requests
@@ -57,107 +53,90 @@ SIDECAR = "_bulk_vintages.json"
 BUDGET_MIN = 12
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 
-_MONTHS = ["January", "February", "March", "April", "May", "June",
-           "July", "August", "September", "October", "November", "December"]
+PAGE = "https://www.stats.govt.nz/large-datasets/csv-files-for-download/"
+HOST = "https://www.stats.govt.nz"
+_QUARTER_MONTH = {"march": 3, "june": 6, "september": 9, "december": 12}
+LOST_IDS_MAX = 0.05
+# The September quarter is dated 09-01 and the next one comes until about 20 March, 200 days later. A file that is older
+# than this is not the newest: the page kept it, and the new one has another name.
+OLD_FILE_DAYS = 240
 
-# (topic, stem, prefix, period_kind) — topics/stems/prefixes copied from the ingest so the
-# series_key prefixes stay identical; only the PERIOD discovery differs.
-DATASETS = [
-    ("Gross-domestic-product", "gross-domestic-product", "gdp_quarterly", "quarter"),
-    ("Consumers-price-index", "consumers-price-index", "cpi", "quarter"),
-    ("Labour-market-statistics", "labour-market-statistics", "labour", "quarter"),
-    ("Balance-of-payments",
-     "balance-of-payments-and-international-investment-position", "bop", "month"),
-    ("Producers-price-index", "producers-price-index", "ppi", "quarter"),
-    ("Retail-trade-survey", "retail-trade-survey", "retail", "quarter"),
-    ("Business-financial-statistics", "business-financial-statistics",
-     "biz_finance", "yearended"),
-    ("Overseas-merchandise-trade", "overseas-merchandise-trade", "trade", "month"),
-    ("Building-consents-issued", "building-consents-issued", "building", "month"),
-    ("International-travel-and-migration", "international-travel-and-migration",
-     "travel", "month"),
-    ("National-accounts-income-and-expenditure",
-     "national-accounts-income-and-expenditure", "gdp_annual", "yearended"),
-    ("Estimated-resident-population-for-New-Zealand",
-     "estimated-resident-population-for-new-zealand", "population", "year"),
-]
+# (folder, file name, series_key prefix)
+HELD = (("Gross-domestic-product", "gross-domestic-product", "gdp_quarterly"),
+        ("Retail-trade-survey", "retail-trade-survey", "retail"))
 
 
-# How far back to probe per period shape. Measured, not guessed: an 8-period window found
-# only 2 of 12 datasets, because a MONTHLY window of 8 reaches back barely eight months and
-# Stats NZ does not republish every topic that often. The window has to span the gap between
-# releases, not the gap since the last one.
-_BACK = {"quarter": 16, "month": 30, "yearended": 5, "year": 5}
+def _discover(sess) -> tuple:
+    """([(address, prefix, first day of the quarter's last month)], [prefix without a file on the page], [what to say of a
+    dataset whose file is not the newest]). The newest quarter for each dataset. The page comes from the network, so a
+    bad answer raises."""
+    r = sess.get(PAGE, headers=UA, timeout=60)
+    if r.status_code != 200:
+        raise TransientError(f"HTTP {r.status_code} at {PAGE}")
+    text = html.unescape(r.text).replace("\\/", "/")            # the list is JSON inside an attribute
+    found, missing, behind = [], [], []
+    today = dt.datetime.now(dt.timezone.utc).date()
+    for folder, name, prefix in HELD:
+        # the whole name, so "...-quarter-visualisation.csv" beside it is not taken
+        pat = re.compile(rf"/assets/Uploads/{folder}/{folder}-[A-Za-z]+-\d{{4}}-quarter/Download-data/"
+                         rf"{name}-([a-z]+)-(\d{{4}})-quarter\.(csv|zip)(?![\w.-])", re.I)
+        files = [(dt.date(int(m[2]), _QUARTER_MONTH[m[1].lower()], 1), m[3].lower() == "csv", m[0])
+                 for m in pat.finditer(text) if m[1].lower() in _QUARTER_MONTH]
+        if files:
+            day, _csv, path = max(files)
+            found.append((HOST + path, prefix, day))
+            # The page can keep an old file while the new one has another name: then every pass would be green again.
+            newest = max(dt.date(int(y), _QUARTER_MONTH[q.lower()], 1) for q, y in
+                         re.findall(rf"{folder}-(March|June|September|December)-(\d{{4}})-quarter", text, re.I))
+            if newest > day:
+                behind.append(f"{prefix}: the page shows {newest}, but the file with the known name is of {day}")
+            elif (today - day).days > OLD_FILE_DAYS:
+                behind.append(f"{prefix}: the newest file on the page is of {day}, {(today - day).days} days old; "
+                              f"has it another name now?")
+        else:
+            missing.append(prefix)
+    return found, missing, behind
 
 
-def _periods(kind: str, today: dt.date, back: int = 0) -> list:
-    """Candidate period strings, NEWEST FIRST, derived from today rather than hardcoded."""
-    back = back or _BACK.get(kind, 12)
-    out = []
-    if kind == "quarter":
-        q_end = [3, 6, 9, 12]
-        y, m = today.year, today.month
-        cur = max([x for x in q_end if x <= m], default=12)
-        if cur == 12 and m < 3:
-            y -= 1
-        for _ in range(back):
-            out.append(f"{_MONTHS[cur - 1]}-{y}-quarter")
-            cur -= 3
-            if cur < 1:
-                cur += 12
-                y -= 1
-    elif kind == "month":
-        y, m = today.year, today.month
-        for _ in range(back):
-            out.append(f"{_MONTHS[m - 1]}-{y}")
-            m -= 1
-            if m < 1:
-                m += 12
-                y -= 1
-    elif kind == "yearended":
-        for i in range(back):
-            out.append(f"Year-ended-March-{today.year - i}")
-    else:                                   # plain year
-        for i in range(back):
-            out.append(str(today.year - i))
-    return out
+def _table(raw: bytes, name: str) -> tuple:
+    """(csv bytes, None) or (None, why not). A zip must hold exactly one table with the dataset's name."""
+    if raw[:4] != b"PK\x03\x04":
+        return raw, None
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            inside = [n for n in z.namelist() if re.fullmatch(rf"(.*/)?{name}[^/]*\.csv", n, re.I)]
+            if len(inside) != 1:
+                return None, f"the zip holds {len(inside)} tables with the name {name}"
+            return z.read(inside[0]), None
+    except (zipfile.BadZipFile, OSError) as e:
+        return None, f"the zip cannot be read ({type(e).__name__})"
 
 
-def _discover(sess, today=None):
-    """[(url, prefix)] — the NEWEST existing release per dataset. HEAD probes, newest first."""
-    today = today or dt.date.today()
-    found = []
-    for topic, stem, prefix, kind in DATASETS:
-        for period in _periods(kind, today):
-            url = (f"{ig.NZ_BASE}/{topic}/{topic}-{period}/Download-data/"
-                   f"{stem}-{period.lower()}.csv")
-            try:
-                r = sess.head(url, headers=UA, timeout=20, allow_redirects=True)
-            except requests.RequestException:
-                continue
-            if r.status_code == 200:
-                found.append((url, prefix))
-                break
-    return found
+def _why_not(rows, day, held: set) -> "str | None":
+    """Why the rows of a file are not merged, or None."""
+    if not rows:
+        return "0 rows"
+    newest = max(r[1] for r in rows)
+    if newest != day:
+        return f"it ends at {newest}, not at {day}"
+    lost = held - {str(r[0]) for r in rows}
+    if len(lost) > LOST_IDS_MAX * len(held):
+        return f"{len(lost)} of {len(held)} stored series are not in it, for example {min(lost)}"
+    return None
 
 
 def current_vintage(unit) -> "str | None":
-    """Hash of every discovered URL + its HTTP validator. Moves on republish OR a new period."""
+    """Hash of every address and its HTTP validator. Moves on a new file OR a new period. None (so the pass asks for
+    everything) when a dataset has no file or an old one, or a validator does not come."""
     sess = requests.Session()
     try:
-        found = _discover(sess)
+        found, missing, behind = _discover(sess)
+        stamps = [(prefix, url, http_vintage(url, session=sess)) for url, prefix, _day in sorted(found)]
     except Exception:                                        # noqa: BLE001
         return None
-    if not found:
+    if missing or behind or not all(v for _p, _u, v in stamps):
         return None
-    h = hashlib.sha256()
-    for url, prefix in sorted(found):
-        try:
-            v = http_vintage(url, session=sess)
-        except Exception:                                    # noqa: BLE001
-            v = ""
-        h.update(f"{prefix}={url}|{v};".encode())
-    return f"stats_nz:{h.hexdigest()[:16]}"
+    return f"stats_nz:{hashlib.sha256(repr(stamps).encode()).hexdigest()[:16]}"
 
 
 def _load(out_dir) -> dict:
@@ -182,19 +161,23 @@ def update(unit, since) -> Result:
     sess = requests.Session()
 
     try:
-        found = _discover(sess)
+        found, missing, behind = _discover(sess)
     except Exception as e:                                   # noqa: BLE001
-        raise TransientError(f"stats_nz: release discovery failed: {e!r}") from e
-    if not found:
-        raise TransientError("stats_nz: discovery found no releases at all")
+        raise TransientError(f"stats_nz: the download page did not come: {e!r}") from e
 
     sidecar = _load(out_dir)
     tally = Tally()
     published = 0
     maxd = None
     dl = Deadline(minutes=BUDGET_MIN)
+    for prefix in missing:
+        tally.missing_unit(SOURCE, prefix, "no file on the publisher's download page",
+                           held=blob.exists(os.path.join(out_dir, f"{prefix}.parquet")))
+    for text in behind:
+        tally.transient_unit(text)
+    not_in_file = []
 
-    for url, prefix in found:
+    for url, prefix, day in found:
         path = os.path.join(out_dir, f"{prefix}.parquet")
         try:
             cur_v = f"{url}|{http_vintage(url, session=sess)}"
@@ -211,15 +194,23 @@ def update(unit, since) -> Result:
         if raw is None:
             tally.transient_unit(prefix)
             continue
-        try:
-            rows = ig.ingest_csv(raw, prefix)
-        except Exception:                                    # noqa: BLE001
-            tally.transient_unit(prefix)
-            continue
-        if not rows:
+        body, why = _table(raw, next(n for _f, n, p in HELD if p == prefix))
+        if body is not None:
+            try:
+                rows = ig.ingest_csv(body, prefix)
+                held = set(blob.read_table(path, columns=["series_key"]).column("series_key").unique().to_pylist()) \
+                    if blob.exists(path) else set()
+                why = _why_not(rows, day, held)
+                lost = sorted(held - {str(r[0]) for r in rows})
+            except Exception as e:                           # noqa: BLE001
+                why = f"it cannot be read ({type(e).__name__})"
+        if why:
             # Do NOT advance the vintage: a parser break must resurface next run.
-            tally.empty_unit()
+            tally.transient_unit(f"{prefix}: {url.rsplit('/', 1)[1]}: {why}; nothing merged")
             continue
+        if lost:
+            not_in_file.append(f"{prefix}: {len(lost)} stored series not in the new file ({', '.join(lost[:20])})")
+            print(f"[stats_nz] {prefix}: stored series that the new file does not hold: {', '.join(lost)}", flush=True)
 
         tbl = pa.table({
             "series_key": pa.array([str(r[0]) for r in rows], pa.string()),
@@ -245,5 +236,8 @@ def update(unit, since) -> Result:
     if published == 0:
         published = sum(blob.row_count(os.path.join(out_dir, f))
                         for f in blob.list_parquets(out_dir))
-    return finalize(tally, published, maxd or (since or None), source=SOURCE,
-                    series_cursors=cursors or None)
+    res = finalize(tally, published, maxd or (since or None), source=SOURCE,
+                   series_cursors=cursors or None)
+    if not_in_file:
+        res.error = "; ".join([res.error or "", *not_in_file]).lstrip("; ")
+    return res
