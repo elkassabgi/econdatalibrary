@@ -7,7 +7,6 @@ fetcher finds no stored max for 'AAA01S.PX', re-pulls the whole table under NEW 
 PREFIX of that key, not an extension of it, so the PK-range check (ids >= key) misses it, the key
 fully matches 'SI:[^:\\s]+', and the zero-mapped demote turns into a coverage note: the served CSV of
 a catalogued table goes stale under a green unit (the R359 class this branch exists for)."""
-import json
 import os
 import sys
 import types
@@ -28,7 +27,7 @@ def test_uppercase_px_drift_of_a_catalogued_table_must_demote(monkeypatch, tmp_p
     st.mkdir()
     unit = T._wire(monkeypatch, st, T._stored(), ["2024", "2025"], {"AAA01S": T._body("2025", 7.0)})
     # the publisher's id for the catalogued table AAA01S now carries '.PX'
-    (st / "_catalog.json").write_text(json.dumps([{"id": "AAA01S.PX"}, {"id": "BBB01S.px"}]))
+    monkeypatch.setattr(S, "_load_catalog", lambda out_dir: ["AAA01S.PX", "BBB01S.px"])
     monkeypatch.setattr(S, "_post_query", lambda sess, tid, body: T._body("2025", 7.0)
                         if tid.upper().startswith("AAA") else None)
     res = S.update(unit, None)
