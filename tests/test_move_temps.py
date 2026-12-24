@@ -22,7 +22,9 @@ TEMPS = {"clean_full/statcan/1.parquet.part": b"a", "clean_full/statcan/_split_m
          "clean_full/cbs_nl/_repull/t.json.tmp": b"e", "clean_full/gus_dbw/_cache/m.json.4711.tmp": b"f",
          "clean_full/gus_dbw/area_7.parquet.refresh.tmp": b"g"}
 KEPT = {"clean_full/statcan/2.part3.parquet": b"h", "clean_full/cbs_nl/t.part1.parquet": b"i",
-        "clean_full/istat/x.parquet.part": b"j", "clean_full/boe/z.parquet.tmp": b"k", "clean_full/istat/tmp": b"l"}
+        "clean_full/istat/x.parquet.part": b"j", "clean_full/boe/z.parquet.tmp": b"k", "clean_full/istat/tmp": b"l",
+        "clean_full/cso/999_Retired_Upstream.parquet.pre_tlist_repair.bak": b"m",
+        "clean_full/istat/y.parquet.pre_x.bak": b"n"}
 
 
 class Env:
