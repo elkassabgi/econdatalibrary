@@ -23,6 +23,7 @@
 // ---------------------------------------------------------------------------
 
 import type { Env } from "./types.ts";
+import { isSoak } from "./edge.ts";
 import { json } from "./util.ts";
 
 const ACCOUNT_URL = "https://hfdatalibrary.com/pages/download";
@@ -163,6 +164,12 @@ export async function requireDownloadAuth(
 export async function logDownload(
   env: Env, userId: number, seriesId: string, request: Request, bytes = 0,
 ): Promise<void> {
+  // The soak worker is bound to PRODUCTION's users database, and publicStats.ts ranks the top sources by the
+  // rows of this table: a trial download must not become one. The line in the worker's log takes its place.
+  if (isSoak(env)) {
+    console.log(`soak: no econ_download_log row; bytes=${bytes}`);
+    return;
+  }
   try {
     const ip = request.headers.get("cf-connecting-ip") || "";
     // Channel attribution (mirrors hf's downloadChannel): mcp relays carry the

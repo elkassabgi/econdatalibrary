@@ -1,6 +1,6 @@
 """tools/selfhost/soak_keyed.py against stand-ins on loopback: an ORIGIN (router + instance with an instance.log
-in wrangler's line shape), a soak EDGE that asks for the key and forwards with the origin secret, and PRODUCTION,
-which serves the same stored objects by key.
+in wrangler's line shape) and a soak EDGE that asks for the key and forwards with the origin secret. Production is
+never asked: a keyed download there would be a row in the table that ranks the public top sources.
 
 THE SOURCE OF THE STAND-IN'S SHAPES is api/worker/test/downloadShapes.test.ts, which measures them on the worker's
 own route handler. `serve_object` below is that table and nothing else:
@@ -16,7 +16,7 @@ green tests and 34 caught hand-breaks, all against the wrong worker (review AR-3
 Nothing goes to the network. The stand-ins are kinder than the real system in known ways: the edge copies the
 origin's answer headers one to one (a real hop can drop content-length), the edge reads the origin's whole answer
 before it sends a byte (so the origin stand-in never sees an early client close), the log line is written before
-the answer, production reads the same bytes as the origin unless a switch says otherwise, and no download log
+the answer, and no log of the soak worker
 exists (the read-back is not this script's).
 
 What is pinned: BROKEN lists one switch per behaviour and the row that must then not PASS. A behaviour that is
@@ -203,24 +203,6 @@ class Edge(Quiet):
         self.send(r.status, raw, headers=heads, chunked=chunked)
 
 
-class Prod(Quiet):
-    """Production: the same stored objects, by key, with no origin behind it."""
-
-    def do_GET(self):                                                          # noqa: N802
-        srv = self.server
-        u = urllib.parse.urlsplit(self.path)
-        srv.keys_seen.append(self.headers.get("X-API-Key"))
-        if self.headers.get("X-API-Key") != KEY:
-            return self.send(401, {"error": "auth_required"})
-        sid = urllib.parse.unquote(u.path[len("/v1/series/"):-len(".csv")])
-        status, heads, body, chunked = serve_object(sid, urllib.parse.parse_qs(u.query), set())
-        if "prod_other_etag" in srv.broken:
-            heads = [(k, '"another"' if k == "ETag" else v) for k, v in heads]
-        if "prod_differs" in srv.broken:
-            body = body[:-2] + b"9\n"
-        self.send(status, body, headers=heads, chunked=chunked)
-
-
 def _serve(handler, **attrs):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     srv.daemon_threads = True
@@ -250,7 +232,7 @@ def never_the_standing_origin(monkeypatch):
 
 def test_the_guard_against_the_standing_origin_can_fail(tmp_path, monkeypatch):
     monkeypatch.setattr(D, "ALLOW_PLAIN_HTTP", True)
-    run = D.KeyedRun("http://127.0.0.1:9", "http://127.0.0.1:9", str(tmp_path))        # no router given: the default
+    run = D.KeyedRun("http://127.0.0.1:9", str(tmp_path))        # no router given: the default
     assert run.router == K.ROUTER and K.ROUTER[1] in ORIGIN_PORTS
     with pytest.raises(AssertionError, match="standing origin's port 8787"):
         run.loop("/__router/status")
@@ -275,7 +257,6 @@ def rig(tmp_path, monkeypatch):
     origin = _serve(Origin, log_path=str(log_path), lock=threading.Lock(), broken=broken)
     port = origin.server_address[1]
     edge = _serve(Edge, origin_port=port, broken=broken, keys_seen=[])
-    prod = _serve(Prod, broken=broken, keys_seen=[])
     ids = tmp_path / "ids.json"
     ids.write_text(json.dumps({"small": SMALL, "large_gzip": LGZ, "large_plain": LPL, "from": "1995-01-01", "to": "1999-12-01"}), encoding="utf-8")
 
@@ -283,18 +264,17 @@ def rig(tmp_path, monkeypatch):
         pass
 
     g = Rig()
-    g.root, g.edge, g.prod, g.origin, g.broken, g.ids, g.tmp = root, edge, prod, origin, broken, ids, tmp_path
+    g.root, g.edge, g.origin, g.broken, g.ids, g.tmp = root, edge, origin, broken, ids, tmp_path
     g.soak_url = f"http://127.0.0.1:{edge.server_address[1]}"
-    g.prod_url = f"http://127.0.0.1:{prod.server_address[1]}"
     g.router = ("127.0.0.1", port)
 
     def new():
-        run = D.KeyedRun(g.soak_url, g.prod_url, str(root), router=g.router)
+        run = D.KeyedRun(g.soak_url, str(root), router=g.router)
         run.set_key(KEY)
         return run
     g.new = new
     yield g
-    for s in (origin, edge, prod):
+    for s in (origin, edge):
         s.shutdown()
         s.server_close()
 
@@ -317,7 +297,7 @@ W = "large plain object, whole: a length-less download read to the end (the pump
 WF = "large plain object with a date window (the pump, bare)"
 X = "length-less download, closed by the client"
 GZ = "large stored-gzip object (passthrough)"
-A, AP = "small CSV, bare (string path)", "small CSV, bare: the same bytes as production"
+A = "small CSV, bare (string path)"
 READBACK = "for the read-back of the download log (the author's step, 60 s or more after this run)"
 
 
@@ -353,8 +333,8 @@ def test_the_keyed_run_passes_on_healthy_stand_ins_and_shows_no_key_and_no_id(ri
     v = _verdicts(run)
     not_pass = {k: x for k, x in v.items() if x != "PASS"}
     assert not_pass == {READBACK: "SEEN"}, not_pass
-    assert len(run.rows) == 24, len(run.rows)
-    assert {W, WF, X, GZ, A, AP} <= set(v)
+    assert len(run.rows) == 22, len(run.rows)
+    assert {W, WF, X, GZ, A} <= set(v)
     assert K.finish(run, "keyed") == 0
     out = capsys.readouterr().out
     files = list((rig.root / "logs").iterdir())
@@ -365,10 +345,13 @@ def test_the_keyed_run_passes_on_healthy_stand_ins_and_shows_no_key_and_no_id(ri
     assert "+key" in text and "<the small id>" in text and "<the large_gzip id>" in text and "<the large_plain id>" in text
 
 
-def test_the_key_goes_to_the_soak_worker_and_to_production_and_nowhere_else(rig):
+def test_the_key_goes_to_the_soak_worker_and_nowhere_else(rig, monkeypatch):
+    asked, real = set(), D.KeyedRun.fetch
+    monkeypatch.setattr(D.KeyedRun, "fetch", lambda self, base, *a, **k: asked.add(base) or real(self, base, *a, **k))
     _go(rig)
-    assert KEY in rig.edge.keys_seen and KEY in rig.prod.keys_seen
-    assert rig.prod.keys_seen == [KEY, KEY], "production is asked twice: the whole small series and its window"
+    assert asked == {rig.soak_url}
+    with pytest.raises(RuntimeError, match="not the soak worker"):
+        rig.new().fetch("https://econdl-api.example.workers.dev", "/v1/series/x.csv")
     assert rig.edge.keys_seen.count(KEY) == 8, "eight keyed downloads through the soak address"
     assert rig.edge.keys_seen.count(None) == 6, "edge-status, two path probes and three id checks carry no key"
 
@@ -379,7 +362,7 @@ def test_the_closed_download_is_closed_before_the_end(rig):
     assert row["verdict"] == "PASS" and "stopped=True" in row["got"]
     last = run.rows[-1]
     assert last["verdict"] == "SEEN" and "closed after bytes>=60000" in last["got"] and "completed bytes=" in last["got"]
-    assert "ROW-ID ORDER, not by time" in last["note"] and "the NEXT row of that user above it" in last["note"]
+    assert "exactly the completed byte count" in last["note"] and "no row of the soak user" in last["note"]
 
 
 def test_a_download_that_ends_before_the_client_closes_it_is_not_a_closed_download(rig):
@@ -397,9 +380,6 @@ BROKEN = [
     ("two_log_lines", A, "FAIL"),
     ("edge_answers_itself", A, "FAIL"),
     ("slow_first_byte", A, "FAIL"),
-    ("prod_differs", AP, "FAIL"),
-    ("prod_other_etag", AP, "SEEN"),
-    ("prod_other_etag", "date window: the same bytes as production", "SEEN"),
     ("citation_missing", "small CSV with its citation header", "FAIL"),
     ("window_has_etag", "small CSV with a date window", "FAIL"),
     ("gzip_not_marked", GZ, "FAIL"),
@@ -439,15 +419,6 @@ def test_a_dropped_length_on_the_gzip_object_is_seen_and_the_object_still_passes
     assert v["large stored-gzip object: the length after the hop"] == "SEEN"
 
 
-def test_a_skipped_comparison_is_not_a_failure_and_not_a_pass(rig):
-    rig.broken.add("prod_other_etag")
-    run = _go(rig)
-    v = _verdicts(run)
-    assert v[AP] == "SEEN" and "SKIPPED" in next(r["note"] for r in run.rows if r["check"] == AP)
-    assert K.finish(run, "keyed") == 0
-    assert rig.prod.keys_seen == [KEY], "the window is not asked of production when the whole series did not match"
-
-
 # ---------------------------------------------------------------- an id that is refused
 @pytest.mark.parametrize("bad", [GATED, "s001:NO.SUCH"], ids=["the licence gate (451)", "not in the catalogue (404)"])
 def test_a_refused_id_stops_the_run_before_any_keyed_request_and_is_not_named(rig, capsys, bad):
@@ -455,7 +426,7 @@ def test_a_refused_id_stops_the_run_before_any_keyed_request_and_is_not_named(ri
     run = _go(rig, ids=ids)
     v = _verdicts(run)
     assert v["the small id is served (no key)"] == "FAIL" and v["the keyed checks"] == "NOTRUN"
-    assert KEY not in rig.edge.keys_seen and rig.prod.keys_seen == []
+    assert KEY not in rig.edge.keys_seen
     assert K.finish(run, "keyed") == 1
     out = capsys.readouterr().out
     text = next((rig.root / "logs").iterdir()).read_text(encoding="utf-8")
@@ -475,9 +446,9 @@ def test_an_id_inside_another_id_is_hidden_whole(rig):
 # ---------------------------------------------------------------- where the key may go
 def test_the_key_is_refused_for_any_other_address(rig):
     run = rig.new()
-    with pytest.raises(RuntimeError, match="neither the soak worker nor production"):
+    with pytest.raises(RuntimeError, match="not the soak worker"):
         run.fetch("http://127.0.0.1:9", "/v1/series/x.csv")
-    with pytest.raises(RuntimeError, match="neither the soak worker nor production"):
+    with pytest.raises(RuntimeError, match="not the soak worker"):
         run.fetch(rig.soak_url + ".example", "/v1/series/x.csv")
     with pytest.raises(RuntimeError, match="the key in a URL"):
         run.fetch(rig.soak_url, "/v1/series/x.csv?api_key=" + KEY)
@@ -491,11 +462,10 @@ def test_plain_http_and_other_addresses_are_refused_outside_the_tests(rig, monke
     monkeypatch.setattr(D, "ALLOW_PLAIN_HTTP", False)
     with pytest.raises(RuntimeError, match="not https"):
         run.fetch(rig.soak_url, "/v1/series/x.csv")
-    with pytest.raises(SystemExit, match="soak worker and to production only"):
-        D.KeyedRun("https://econdl-api-soak.example.workers.dev", D.PROD, str(rig.root))
-    with pytest.raises(SystemExit, match="soak worker and to production only"):
-        D.KeyedRun(K.SOAK, "https://econdl-api.example.workers.dev", str(rig.root))
-    D.KeyedRun(K.SOAK, D.PROD, str(rig.root))            # the two real addresses are accepted (nothing is sent)
+    for other in ("https://econdl-api-soak.example.workers.dev", K.SOAK.replace("-soak", "")):      # the second is production
+        with pytest.raises(SystemExit, match="soak worker only"):
+            D.KeyedRun(other, str(rig.root))
+    D.KeyedRun(K.SOAK, str(rig.root))                    # the real address is accepted (nothing is sent)
 
 
 def test_the_key_is_in_the_hidden_list_so_a_row_can_never_show_it(rig, capsys):
@@ -510,14 +480,14 @@ def test_the_key_is_in_the_hidden_list_so_a_row_can_never_show_it(rig, capsys):
 
 
 def test_a_keyed_request_before_the_key_is_refused(rig):
-    run = D.KeyedRun(rig.soak_url, rig.prod_url, str(rig.root), router=rig.router)
+    run = D.KeyedRun(rig.soak_url, str(rig.root), router=rig.router)
     with pytest.raises(RuntimeError, match="before the key was given"):
         run.fetch(rig.soak_url, "/v1/series/x.csv")
 
 
 @pytest.mark.parametrize("bad", ["", "short", "has a space in the key 123", "k" * 15, "é" * 20, "k" * 20 + "\x16"])
 def test_a_key_that_cannot_be_right_is_refused(rig, bad):
-    run = D.KeyedRun(rig.soak_url, rig.prod_url, str(rig.root), router=rig.router)
+    run = D.KeyedRun(rig.soak_url, str(rig.root), router=rig.router)
     with pytest.raises(SystemExit):
         run.set_key(bad)
 
@@ -594,19 +564,19 @@ def test_a_wide_layout_gzip_id_is_accepted_and_the_list_is_the_workers(tmp_path)
 
 def test_main_runs_the_whole_thing_and_takes_no_address_from_the_command_line(rig, capsys):
     code = D.main(["--ids-file", str(rig.ids), "--root", str(rig.root), "--abort-after-bytes", "80000"], key=KEY,
-                  soak=rig.soak_url, prod=rig.prod_url, router=rig.router)
+                  soak=rig.soak_url, router=rig.router)
     assert code == 0
     assert KEY not in capsys.readouterr().out
-    for flag in ("--soak", "--prod", "--key", "--router"):
+    for flag in ("--soak", "--key", "--router"):
         with pytest.raises(SystemExit):
-            D.main(["--ids-file", str(rig.ids), flag, "x"], key=KEY, soak=rig.soak_url, prod=rig.prod_url, router=rig.router)
+            D.main(["--ids-file", str(rig.ids), flag, "x"], key=KEY, soak=rig.soak_url, router=rig.router)
 
 
 def test_main_asks_for_the_key_through_ask_key_only(rig, monkeypatch, capsys):
     asked = []
     monkeypatch.setattr(D, "ask_key", lambda: asked.append(1) or KEY)
     assert D.main(["--ids-file", str(rig.ids), "--root", str(rig.root), "--abort-after-bytes", "80000"],
-                  soak=rig.soak_url, prod=rig.prod_url, router=rig.router) == 0
+                  soak=rig.soak_url, router=rig.router) == 0
     assert asked == [1] and KEY not in capsys.readouterr().out
     src = open(D.__file__, encoding="utf-8").read()
     assert "input(" not in src and "environ" not in src and src.count("getpass.getpass(") == 1

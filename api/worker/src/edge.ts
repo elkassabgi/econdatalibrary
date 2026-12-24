@@ -56,10 +56,11 @@ export function edgeStateInUsers(env: { FORWARD?: string; EDGE_STATE?: string })
 /** A SOAK worker (api/worker/wrangler.soak.toml sets SOAK = "1"; plan step 4): a second, public workers.dev
  *  name that forwards to the workstation for some days BEFORE the cutover, bound to the production users
  *  database. It never answers the page-view routes and never runs the scheduled handler, so it cannot
- *  create or fill econ_pageview or econ_ops_status there before the plan's own step for them. (It does
- *  write what every edge writes for a download with a valid key: rate_limits and econ_download_log.) Exactly "1",
- *  nothing looser. NEVER on the production worker: its page-view pixel would answer 404 and page views
- *  would stop being counted with no error anywhere (tests/test_wrangler_soak_config.py,
+ *  create or fill econ_pageview or econ_ops_status there before the plan's own step for them. It writes no
+ *  econ_download_log row either (src/auth.ts logDownload): that table ranks the public top sources. (It does
+ *  write rate_limits for a download with a valid key.) Exactly "1", nothing looser. NEVER on the production
+ *  worker: its page-view pixel would answer 404, and page views and downloads would stop being counted with
+ *  no error anywhere (tests/test_wrangler_soak_config.py,
  *  tools/selfhost/deploy_edge.sh and watch_edge.py each guard that). */
 export function isSoak(env: { SOAK?: string }): boolean {
   return env.SOAK === "1";
