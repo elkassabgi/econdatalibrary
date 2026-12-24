@@ -165,6 +165,12 @@ PYTHON_EXE = r"""Equals (["'])(?:[A-Za-z]:\\[^"'$]*\\)?python(?:\.exe)?\1"""
 UPDATER_ARGS = {"Equals @()", "PlusEquals '--source'", "PlusEquals $t", "PlusEquals '--scheduled'",
                 "PlusEquals '--force'"}
 UPDATER_START = "Start-Process -FilePath $pythonExe -ArgumentList (@('-u','-m','updater.run') + $srcArgs)"
+# The second program that it may start, only after the updater: the publish round of the local crawls. Both texts must be
+# exactly these.
+PUBLISH_START = ("Start-Process -FilePath $pythonExe -ArgumentList $pubArgs -WorkingDirectory $repo -WindowStyle Hidden ` "
+                 "-PassThru -RedirectStandardOutput $pubLog -RedirectStandardError ($pubLog + '.err')")
+PUBLISH_ARGS = ("Equals @('-u', '-B', 'tools\\publish_local_crawl.py', '--source', 'all', '--round', '--apply', "
+                "'--max-hours', $pubHours)")
 # The only ways the launcher may start python itself; UPDATER_START is the one that runs the pass.
 PYTHON_CALLS = (r"& \$pythonExe (?:-m updater\.run --pu(?:ll|sh)-state|\$lister|\$gate(?: --until-block)?"
                 r"|\(Join-Path \$(?:PSScriptRoot '|repo 'tools\\)\w+\.py'\)(?: [^;|&()@]*)?)(?: 2>&1| 2>\$null)?")
@@ -275,7 +281,9 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
         if name:
             ok = name.lower() in known | funcs
             if name.lower() == "start-process":
-                ok = text == UPDATER_START or text.startswith(UPDATER_START + " ")
+                ok = (text == UPDATER_START or text.startswith(UPDATER_START + " ")
+                      or text == PUBLISH_START and 0 < start < int(line)
+                      and [t for _, t in assigned.get("pubArgs", [])] == [PUBLISH_ARGS])
             elif name.lower() == "set-location":
                 ok = text == "Set-Location $repo"
         else:
@@ -312,8 +320,10 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
 # Never copy the new value without step 1: then this check says nothing. tests/test_selfhost_t0_ready.py fails in CI
 # while a value differs, so a launcher change cannot merge without this step.
 # Reviewed: 2026-12-23, rv_switch/VERDICT.md ("the present launcher is correct"), the text of main ee2856c6d.
+# Reviewed: 2026-12-24, rv_queue: the 22 new lines of PR 409, all after the lock is released. The updater still starts, with
+# the planned sources, and the script still ends with `exit $rc`; the new start is in a try with a catch.
 LAUNCHER_REVIEWED = {
-    "run_local_heavy.ps1": "ffe57acff5a45e170340e723790e7ee9732108faa88e0a92bc29d8d880457e0b",
+    "run_local_heavy.ps1": "23f4803205fbecd95031608c7d43e96b0536117672f6d1077b4732c7c2cdcabb",
     "cadence_decision.ps1": "cb067adbf72a07521be356c10d0353953446f9f3ba11fa5c067d8bf1aabbbff2",
     "pass_priority.ps1": "a162790ce7689d73f17f2d0cfb7e9a3372f29ccfc0bcbd7f28df190fc8d5664e",
 }
