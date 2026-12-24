@@ -9,29 +9,36 @@ again and compares.
 
 WHEN. Once a day, after the small pass (tools/run_local_heavy.ps1). A list is due when it is DUE_DAYS old. A round that is
 not at its end (ssb goes in slices) goes on the next day, as long as its last try read a folder. Else the publisher that
-waited longest since its last TRY goes first, so one that fails each day does not keep the others back. With ssb in up to 6
-slices no list gets older than 14 days, if no try fails.
+waited longest since its last TRY goes first, and one that failed waits RETRY_DAYS, so it does not keep the others back. With
+ssb in up to 6 slices no list gets older than 14 days, if no try fails.
 WHAT IT ASKS. Folder lists only (PxWeb), or one request (ecb, treasury). No metadata of a table and no data. One request at
 a time. The first HTTP 429 or 403 ends the try; what was read is kept and the round goes on at the next turn.
 WHAT IT WRITES. data/_list_renewal/ only: record.json (counts and dates, for the heartbeat), <source>.json (the names) and
 <source>.round.json (a round that is not at its end). Nothing in the store, the catalogue or the state.
 
-A ROUND IS GOOD only if every folder answered under which our list or the last good round has a table, and if it did not
-come back with less than half of our tables. A round that is not good changes no count and no date.
+A ROUND IS NOT GOOD if our own list is absent or it has less than half of our tables. Then no count and no date changes.
+A ROUND MUST BE CHECKED by a second full round, on another day, if it says something that is more often a fault than news: a
+folder that holds tables of ours did not answer, a folder lost all its tables, or more than LOST_SHARE of all tables are gone.
+Only what the second round says too is taken. A folder that never answers is asked about once, and then its tables are
+"not_known" and the other tables are judged.
 
 THE CLASSES (compare()). A table id is the last part of the address without .px, in small letters.
-  new      an address with an id that we do not have
-  moved    our address is gone, and the id is at one or more other addresses. Our store keys hold the address: taken in, it
-           would be served twice
-  copy     our address is there, and the id is at an address that we do not have too
-  unclear  the id is known, but the title at the other address is a different one (years left out): perhaps an id that
-           was used again. A person decides
-  gone     our address is gone and the id is nowhere. Named, never deleted
+  new        an address with an id that we do not have
+  moved      our address is gone, and the id is at one or more other addresses. Our store keys hold the address: taken in, it
+             would be served twice
+  copy       our address is there, and the id is at an address that we do not have too
+  unclear    a person decides: the id is known, but the title at the other address is a different one (years left out); or a
+             table is gone and a new one has its title (moved and renamed); or the publisher changed a copy later than ours
+  gone       our address is gone and nothing above fits. Named, never deleted
+  not_known  our address is in a folder that did not answer
+  to_check   a list that took more than one day is not one picture: a table that moved in that time is seen twice or not at
+             all. So moved, copy and gone count there only when the list before said that too
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import faulthandler
 import json
 import os
 import re
@@ -41,13 +48,20 @@ import xml.etree.ElementTree as ET
 
 import requests
 
+from core import cutover
+from core.atomic import atomic_replace
+
 from . import blob, config
 
 OUT = os.path.join(config.ROOT, "data", "_list_renewal")
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 DUE_DAYS = 10             # a full round in 14 days: tests/test_list_renewal.py plays the days
 TRY_HOURS = 20            # one try a day, also when the small pass starts more than once
+RETRY_DAYS = 2.5          # after a try that failed, or that must be checked by a second round
+LOST_SHARE = 0.02
+CHECK_SHARE = 0.05
 RED_DAYS = 21
+NEVER_DAYS = 4            # so long after T0 without a first try, the mail is red
 MAX_MIN = 15.0            # one try; the PxWeb lists took 3 to 6 minutes on 2026-12-24
 SOURCES = {
     "hagstofa": {"base": "https://px.hagstofa.is/pxen/api/v1/en", "rate": 0.3, "dbs": None},
@@ -101,7 +115,19 @@ def _save(name, d) -> None:
     tmp = os.path.join(OUT, f"{name}.{os.getpid()}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, os.path.join(OUT, name))
+    atomic_replace(tmp, os.path.join(OUT, name))             # the heartbeat may be reading it
+
+
+def _record() -> dict:
+    """record.json. RAISES when it is there and cannot be read: written new, all dates would be lost."""
+    path = os.path.join(OUT, "record.json")
+    if not os.path.exists(path):
+        return {"sources": {}}
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)
+    if not isinstance(d["sources"], dict):
+        raise ValueError("record.json holds no sources")
+    return d
 
 
 # --------------------------------------------------------------------------------------------- the publisher
@@ -139,7 +165,7 @@ def _walk(spec, rnd, stop_at) -> bool:
             dbs = [x["dbid"] for x in root if isinstance(x, dict) and x.get("dbid")] if isinstance(root, list) else []
             if not dbs:
                 raise Bad("no database in the first answer")
-        rnd.update(queue=[[d, ""] for d in dbs], tables=[], failed={}, folders=0)
+        rnd.update(queue=[[d, ""] for d in dbs], tables=[], failed={}, folders=0, again=[])
     seen = {tuple(q) for q in rnd["queue"]}
     left = spec.get("slice", 10 ** 9)
     while rnd["queue"]:
@@ -153,6 +179,8 @@ def _walk(spec, rnd, stop_at) -> bool:
                 raise Bad("not a list")
         except Bad as e:
             rnd["failed"]["/".join(p for p in (db, path) if p)] = str(e)
+            if rnd["again"] is not None:
+                rnd["again"].append([db, path])
             items = []
         rnd["queue"].pop(0)                                  # after the request: a Stop leaves the folder in the queue
         rnd["folders"] += 1
@@ -161,10 +189,13 @@ def _walk(spec, rnd, stop_at) -> bool:
                 continue
             child = f"{path}/{it['id']}".lstrip("/")
             if it.get("type") == "t":
-                rnd["tables"].append(["/".join(p for p in (db, child) if p), it.get("text") or ""])
+                rnd["tables"].append(["/".join(p for p in (db, child) if p), it.get("text") or "",
+                                      it.get("updated") or ""])
             elif it.get("type", "l") == "l" and (db, child) not in seen:
                 seen.add((db, child))
                 rnd["queue"].append([db, child])
+        if not rnd["queue"] and rnd["again"]:                # at the end the folders that failed are asked once more
+            rnd.update(queue=rnd["again"], again=None, failed={})
         time.sleep(spec["rate"])
     return True
 
@@ -215,16 +246,25 @@ def _title(t) -> str:
     return " ".join(re.sub(r"\b\d{4}\w*|\W+", " ", t.lower()).split())
 
 
-def compare(theirs, mine) -> dict:
-    """The classes of the module text, each a sorted list; moved and unclear are [our address, [their addresses]]."""
-    t_by, m_by = dict(map(tuple, theirs)), dict(map(tuple, mine))
+def _under(address, folders) -> bool:
+    return any(address.startswith(f + "/") for f in folders)
+
+
+def compare(theirs, mine, failed=()) -> dict:
+    """The classes of the module text, each a sorted list; moved and unclear are [our address, [their addresses]].
+    theirs: [address, title, time of the last change or ""]. failed: the folders that did not answer."""
+    t_by, m_by = {t[0]: t[1] for t in theirs}, {m[0]: m[1] for m in mine}
+    changed = {t[0]: t[2] for t in theirs if len(t) > 2}
     where, known = {}, {}
     for a in sorted(t_by):
         where.setdefault(table_id(a), []).append(a)
     for a in sorted(m_by):
         known.setdefault(table_id(a), []).append(a)
-    out = {"new": sorted(a for a in t_by if table_id(a) not in known), "moved": [], "copy": [], "unclear": [], "gone": []}
+    new, moved, copy, unclear, gone = [a for a in sorted(t_by) if table_id(a) not in known], [], [], [], []
+    not_known = sorted(a for a in m_by if a not in t_by and _under(a, failed))
     for i, held in sorted(known.items()):
+        if any(a in not_known for a in held):
+            continue
         there = where.get(i, [])
         other = [a for a in there if a not in m_by]
         titles = {_title(m_by[a]) for a in held if m_by[a]}
@@ -232,30 +272,57 @@ def compare(theirs, mine) -> dict:
         strange = [a for a in other if a not in same]
         lost = [a for a in held if a not in t_by]
         if strange:
-            out["unclear"].append([held[0], strange])
+            unclear.append([held[0], strange])
         for a in lost:
             to = same or [b for b in there if b in m_by]     # the second: at another address that we have already
             if to:
-                out["moved"].append([a, to])
+                moved.append([a, to])
             elif not strange:
-                out["gone"].append(a)
+                gone.append(a)
         if same and not lost:
-            out["copy"].extend(same)
-    out["copy"].sort()
+            last = max(changed.get(a) or "" for a in held)
+            newer = [a for a in same if last and (changed.get(a) or "") > last]
+            if newer:
+                unclear.append([held[0], newer])
+            copy += [a for a in same if a not in newer]
+    renamed = {a: [b for b in new if _title(m_by[a]) and _title(t_by[b]) == _title(m_by[a])] for a in gone}
+    unclear += [[a, to] for a, to in renamed.items() if to]
+    taken = {b for to in renamed.values() for b in to}
+    return {"new": [a for a in new if a not in taken], "moved": sorted(moved), "copy": sorted(copy), "unclear": sorted(unclear),
+            "gone": sorted(a for a in gone if not renamed[a]), "not_known": not_known, "to_check": []}
+
+
+def one_picture(c, before) -> dict:
+    """The classes of a list that took more than one day: moved, copy and gone only when the good list `before` said it too."""
+    out = dict(c, to_check=[])
+    for k in ("moved", "copy", "gone"):
+        said = {json.dumps(x) for old in (k, "to_check") for x in before.get(old) or []}
+        out[k] = [x for x in c[k] if json.dumps(x) in said]
+        out["to_check"] += [x for x in c[k] if json.dumps(x) not in said]
     return out
 
 
-def not_good(rnd, mine, before) -> str:
-    """Why this round is no list to believe, or ''. `before`: the addresses of the last good round."""
-    held = [a for a, _t in mine] + list(before)
-    for folder, why in sorted(rnd["failed"].items()):
-        if any(a.startswith(folder + "/") for a in held):
-            return f"the folder {folder} did not answer ({why})"
+def not_good(rnd, mine) -> str:
+    """Why this round is no list to believe, or ''."""
     if not mine:
         return "our own list is empty or absent"
     if len(rnd["tables"]) < len(mine) / 2:
         return f"it has {len(rnd['tables'])} tables and ours has {len(mine)}"
     return ""
+
+
+def doubts(rnd, mine, before) -> list:
+    """What a second round must say too: "folder/" for a folder of ours that did not answer, and addresses that are gone.
+    before: the addresses of the last good list; without one, ours."""
+    held = {a for a, _t in mine} | set(before)
+    failed = [f for f in rnd["failed"] if any(_under(a, [f]) for a in held)]
+    base = set(before) or {a for a, _t in mine}
+    there = {t[0] for t in rnd["tables"]}
+    lost = {a for a in base - there if not _under(a, rnd["failed"])}
+    if len(lost) <= LOST_SHARE * len(base):
+        alive = {a.rpartition("/")[0] for a in there}
+        lost = {a for a in lost if a.rpartition("/")[0] not in alive}
+    return sorted([f + "/" for f in failed] + list(lost))
 
 
 # --------------------------------------------------------------------------------------------- one try
@@ -264,22 +331,24 @@ def turn(record, now) -> "str | None":
     rows = record.get("sources") or {}
     if any(_age_days(r.get("tried"), now) * 24 < TRY_HOURS for r in rows.values()):
         return None
-    due = [s for s in SOURCES if rows.get(s, {}).get("open_round") or _age_days(rows.get(s, {}).get("good"), now) >= DUE_DAYS]
-    return min(due, key=lambda s: (not (rows.get(s, {}).get("open_round") and rows[s].get("progress")),
-                                   rows.get(s, {}).get("tried") or "", list(SOURCES).index(s)), default=None)
+    goes_on = {s for s, r in rows.items() if r.get("open_round") and r.get("progress")}
+    due = [s for s in SOURCES if s in goes_on or (_age_days(rows.get(s, {}).get("good"), now) >= DUE_DAYS
+                                                  and _age_days(rows.get(s, {}).get("tried"), now) >= RETRY_DAYS)]
+    return min(due, key=lambda s: (s not in goes_on, rows.get(s, {}).get("tried") or "", list(SOURCES).index(s)), default=None)
 
 
 def renew(source, now=None) -> dict:
     """One try for `source`. Returns its row of the record."""
     now = now or _now()
-    record = _load("record.json")
+    record = _record()
     row = record.setdefault("sources", {}).setdefault(source, {})
     row["tried"] = _z(now)
     row.setdefault("first_try", _z(now))
-    row["error"] = "the last try was cut"                    # this stays when the process is stopped
+    row.update(error="the last try was cut", progress=False)  # this stays when the process is stopped: the others go first
     _save("record.json", record)
     spec, rnd = SOURCES[source], _load(f"{source}.round.json")
     had = rnd.get("folders", 0)
+    rnd["tries"] = rnd.get("tries", 0) + 1
     try:
         end = (_walk(spec, rnd, time.monotonic() + MAX_MIN * 60) if "dbs" in spec else _one_request(source, spec, rnd))
         why = "" if end else f"in work: {rnd['folders']} folders read, {len(rnd['queue'])} known to be left"
@@ -289,15 +358,30 @@ def renew(source, now=None) -> dict:
         try:
             mine = ours(source)
             before = _load(f"{source}.json")
-            why = not_good(rnd, mine, before.get("addresses") or [])
+            why = not_good(rnd, mine)
             if not why:
-                c = compare(rnd["tables"], mine)
+                doubt = doubts(rnd, mine, before.get("addresses") or [])
+                first = _load(f"{source}.check.json")        # what the round before this one said
+                sure = set(before.get("doubt") or [])
+                if _age_days(first.get("seen"), now) * 24 >= TRY_HOURS:
+                    sure |= set(first.get("doubt") or [])
+                open_points = [d for d in doubt if d not in sure]
+                if open_points:
+                    _save(f"{source}.check.json", {"seen": _z(now), "doubt": doubt})
+                    why = f"a second round must check {len(open_points)} folders or tables that are missing, as {open_points[0]}"
+            if not why:
+                c = compare(rnd["tables"], mine, rnd["failed"])
+                if rnd["tries"] > 1:
+                    c = one_picture(c, before)
                 row.update(good=_z(now), theirs=len(rnd["tables"]), ours=len(mine), **{k: len(v) for k, v in c.items()},
                            new_ids=len({table_id(a) for a in c["new"]}))
                 seen = before.get("first_seen") or {}
-                _save(f"{source}.json", {"good": row["good"], **c, "failed_folders": rnd["failed"],
+                row["new_30"] = sum(_age_days(seen.get(a, _z(now)), now) <= 30 for a in c["new"])
+                kept = [a for a in before.get("addresses") or [] if _under(a, rnd["failed"])]
+                _save(f"{source}.json", {"good": row["good"], **c, "failed_folders": rnd["failed"], "doubt": doubt,
                                          "first_seen": {a: seen.get(a, row["good"]) for a in c["new"]},
-                                         "addresses": sorted(a for a, _t in rnd["tables"])})
+                                         "addresses": sorted({t[0] for t in rnd["tables"]} | set(kept))})
+                _save(f"{source}.check.json", {})
         except Exception as e:                               # noqa: BLE001 - our own list could not be read: say it
             why = f"our own list could not be read ({type(e).__name__})"
     row["error"] = why
@@ -318,13 +402,12 @@ def renew(source, now=None) -> dict:
 
 # --------------------------------------------------------------------------------------------- the morning mail
 def beat_value() -> dict:
-    """What the heartbeat carries: counts, dates and the last error of the sources in SOURCES. RAISES on a broken record."""
-    path = os.path.join(OUT, "record.json")
-    if not os.path.exists(path):
-        return {"sources": {}}
-    with open(path, encoding="utf-8") as f:
-        rows = json.load(f)["sources"]
-    return {"sources": {s: rows[s] for s in SOURCES if s in rows}}
+    """What the heartbeat carries: counts, dates and the last error of the sources in SOURCES, and since when the small pass
+    has to start this step (T0), or None. RAISES on a broken record."""
+    rows, since = _record()["sources"], None
+    if cutover.is_cut_over():
+        since = _z(dt.datetime.fromtimestamp(os.stat(cutover.FLAG_PATH).st_mtime, dt.timezone.utc))
+    return {"sources": {s: rows[s] for s in SOURCES if s in rows}, "since": since}
 
 
 def mail_lines(value, now) -> list:
@@ -335,7 +418,9 @@ def mail_lines(value, now) -> list:
         return ["  publishers' lists: the record on the workstation cannot be read, new tables are unknown (ATTENTION)", ""]
     rows = (value or {}).get("sources")
     if not rows:
-        return ["  publishers' lists: not read yet, whether a publisher has new tables is unknown", ""]
+        late = bool((value or {}).get("since")) and _age_days(value["since"], now) > NEVER_DAYS
+        return ["  publishers' lists: not read yet, whether a publisher has new tables is unknown"
+                + (f"; the step should run since {value['since'][:10]} and never did (ATTENTION)" if late else ""), ""]
     good = {s: r for s, r in rows.items() if r.get("good")}
     out = [f"  new tables at the publisher that we do not have: {sum(r.get('new_ids', 0) for r in good.values())}"
            f" (last good list of {len(good)} of {len(SOURCES)} publishers)"]
@@ -344,8 +429,13 @@ def mail_lines(value, now) -> list:
         if r is None:
             continue
         old = _age_days(r.get("good") or r.get("first_try"), now)
-        text = (f"     {s}: {r['new_ids']} new, {r['moved']} moved, {r['unclear']} unclear, {r['gone']} gone, "
+        text = (f"     {s}: {r['new_ids']} new ({r.get('new_30', 0)} first seen in 30 days), {r['moved']} moved, {r['unclear']} unclear, {r['gone']} gone, "
                 f"list of {r['good'][:10]}" if r.get("good") else f"     {s}: no good list yet")
+        if r.get("good") and r["moved"] + r["gone"] > CHECK_SHARE * r.get("ours", 0):
+            text += ", many moved or gone: check the list"
+        for k, what in (("not_known", "in folders that do not answer"), ("to_check", "to be checked by the list after this")):
+            if r.get("good") and r.get(k):
+                text += f", {r[k]} {what}"
         if old > RED_DAYS:
             text += f", {'older than' if r.get('good') else 'tried for more than'} {RED_DAYS} days (ATTENTION)"
         if r.get("error"):
@@ -358,7 +448,16 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
     ap.add_argument("--source", choices=sorted(SOURCES))
     a = ap.parse_args(argv)
-    source = a.source or turn(_load("record.json"), _now())
+    # an answer that comes in drops has no end: the process ends itself, and the record says "cut"
+    faulthandler.dump_traceback_later((MAX_MIN + 5) * 60, exit=True)
+    try:
+        return _one(a.source)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+def _one(source) -> int:
+    source = source or turn(_record(), _now())
     if source is None:
         print("[list-renewal] nothing is due", flush=True)
         return 0

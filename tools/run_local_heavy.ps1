@@ -896,13 +896,17 @@ if (-not $Only) {
 
 # THE LISTS OF THE PUBLISHERS (updater/list_renewal.py): one publisher after the small pass, folder lists only. It is its own
 # process and this runner does not wait for it: it writes only data\_list_renewal, so it needs no lock. It decides itself
-# whether a list is due, makes one try in 20 h and stops asking after 15 min. What it found, and how old each list is, is in the
-# heartbeat and the morning mail; there a step that no longer runs turns red.
+# whether a list is due, makes one try in 20 h, stops asking after 15 min and ends itself by force after 20 min. What it found,
+# and how old each list is, is in the heartbeat and the morning mail; there a step that no longer runs turns red.
 if ($passName -eq 'small') {
     $listLog = Join-Path $logDir ('list_renewal_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log')
     try {
-        $lists = Start-Process -FilePath $pythonExe -ArgumentList @('-u', '-B', '-m', 'updater.list_renewal') -WorkingDirectory $repo `
-                     -WindowStyle Hidden -PassThru -RedirectStandardOutput $listLog -RedirectStandardError ($listLog + '.err')
+        $prio = Enter-PassPriority $Priority
+        try {
+            $lists = Start-Process -FilePath $pythonExe -ArgumentList @('-u', '-B', '-m', 'updater.list_renewal') `
+                         -WorkingDirectory $repo -WindowStyle Hidden -PassThru -RedirectStandardOutput $listLog `
+                         -RedirectStandardError ($listLog + '.err')
+        } finally { Exit-PassPriority $prio }
         Say ("lists of the publishers started: pid " + $lists.Id + ", log " + $listLog)
     } catch {
         Say ("LISTS OF THE PUBLISHERS NOT STARTED: " + $_.Exception.Message)
