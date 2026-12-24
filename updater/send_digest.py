@@ -879,13 +879,17 @@ def fallback_route_lines(runs, shown, mark) -> list:
     return [FALLBACK_ROUTE_HEAD] + out + [""] if out else []
 
 
+NEW_FILES_HEAD = ("  new files on their way to the users (from the newest recorded pass that says so; the time is that "
+                  "pass's own, UTC):")
+
+
 REST_HEAD = ("  resting - the sources below owe only things that they cannot get, and their other units are not asked "
              "until the date (from the newest recorded pass of each; the time is that pass's own, UTC):")
 # A pass that failed as a whole says nothing about the rest: the line stays, with the time of the pass that said it.
 REST_SAYS_NOTHING = FALLBACK_NOT_A_PASS + ("transient_fail", "definitive_fail", "killed_external")
 
 
-def rest_lines(runs, shown, mark) -> list:
+def rest_lines(runs, shown, mark, head=REST_HEAD, cut=150) -> list:
     """The units whose newest pass holds a segment that starts with `mark` (notes.REST_NOTE), or [] for none. The row
     under "Needs attention" is cut before that segment, and a rest that nobody sees looks like a source that is well
     except for one table. The same reading of `runs` and `shown` as fallback_route_lines. Changes no status, no
@@ -896,8 +900,8 @@ def rest_lines(runs, shown, mark) -> list:
         seg = next((s for s in str(r.get("note") or "").split("; ") if mark and s.startswith(mark)), None)
         if seg is not None and (sid, uid) in shown:
             unit = sid if uid in (None, "", "_all") else f"{sid}/{uid}"
-            out.append(f"     {unit:20} recorded {r.get('ts_utc')}  {seg[len(mark):].strip()[:150]}")
-    return [REST_HEAD] + out + [""] if out else []
+            out.append(f"     {unit:20} recorded {r.get('ts_utc')}  {seg[len(mark):].strip()[:cut]}")
+    return [head] + out + [""] if out else []
 
 
 def is_late(cadence: str, ts, now) -> bool:
@@ -1108,6 +1112,13 @@ def main() -> None:
     except Exception as _fe:                                          # noqa: BLE001
         _fbroute = [f"  fallback routes: could not be read ({type(_fe).__name__}) - whether a unit ran on a "
                     f"fallback route is unknown this morning", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
+        from updater.notes import NEW_FILES_NOTE                      # noqa: PLC0415
+        _newf = rest_lines(_hist, _shown, NEW_FILES_NOTE, NEW_FILES_HEAD, 400)
+    except Exception as _nf:                                          # noqa: BLE001
+        _newf = [f"  new files: could not be read ({type(_nf).__name__}) - how many wait is unknown this morning", ""]
 
     # NOT IN THE LIVE TIER -> CANNOT IMPROVE. updater-daily.yml sets AQUEDUCT_LIVE_ONLY=1 and
     # orchestrate.py:1536 honours it, so a non-live source is never executed by the daily run and
@@ -1271,6 +1282,7 @@ def main() -> None:
     if _fbroute:
         lines += _fbroute
     lines += _rest                              # [] when nothing rests
+    lines += _newf                              # [] when no new file waits
     for r in ok:
         # A "data through" frontier far in the future is a legitimate projection
         # horizon (e.g. official multi-year forecasts that
@@ -1365,6 +1377,8 @@ def main() -> None:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _fbroute if l.strip()))
     if _rest:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _rest if l.strip()))
+    if _newf:
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _newf if l.strip()))
 
     progress_html = ""
     if progress:

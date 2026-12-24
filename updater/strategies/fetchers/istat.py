@@ -112,6 +112,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import DefinitiveError, TransientError
 from ..base import Result
+from . import _istat_new_files
 from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after,
                       save_rotation)
 
@@ -765,7 +766,7 @@ def _try_host(sess, base, flow_id, start_period, req_end_ts=None):
 
 def _fetch_flow(sess, flow_id, start_period, had_prior: bool, req_end_ts=None):
     """Fetch a flow's date-tail across hosts. Returns (keys, dates, vals, outcome)
-    where outcome in {ok, empty, transient, structural}. Raises _WindowEnd when a GET or a retry's
+    where outcome in {ok, empty, transient, structural, gone}. Raises _WindowEnd when a GET or a retry's
     backoff would cross `req_end_ts` (the run ceiling minus the margin; None = no ceiling).
 
     Strategy (cheap + honest): one first pass over BOTH hosts with NO backoff — a host
@@ -781,9 +782,9 @@ def _fetch_flow(sess, flow_id, start_period, had_prior: bool, req_end_ts=None):
     Outcome precedence (a CONCLUSIVE answer from ANY host beats a transient from
     another host):
       ok         -> a host served real rows
-      structural -> a host returned a 200 real body parsing 0 rows, OR (only for a flow
-                    that HAD prior data) a host reports the flow GONE from its catalog
-                    (withdrawn) and NO host reports a normal empty window — a real break
+      structural -> a host returned a 200 real body parsing 0 rows
+      gone       -> (only for a flow that HAD prior data) a host reports the flow GONE from
+                    its catalog and NO host reports a normal empty window — a real break too
       empty      -> a host conclusively returned no data (404 NoRecordsFound / no slice)
       transient  -> ONLY when no host gave any conclusive answer (all transient)
     """
@@ -883,7 +884,7 @@ def _fetch_flow_counted(sess, flow_id, start_period, had_prior, req_end_ts, fail
     # that PREVIOUSLY had data, is a structural break — not a quiet tail. Requires the
     # 'gone' to be corroborated (no host left transient).
     if gone_conclusive and not saw_empty and had_prior:
-        return [], [], [], "structural"
+        return [], [], [], "gone"
     # A host conclusively said "no data" -> empty wins over a dead secondary host. A
     # corroborated 'gone' (catalog withdrawal with no prior data, or alongside a normal
     # empty from the other host) is likewise a benign empty window.
@@ -989,7 +990,8 @@ def _update(unit, since) -> Result:
     # is stable and sorted, so the budget is paired with the shared rotation bookmark —
     # each run resumes after the last flow it attempted.
     bookmark = load_rotation(out_dir)
-    files = rotate_after(files, bookmark)
+    turn = _istat_new_files.Turn(out_dir, files, rotate_after(files, bookmark), SOURCE, tally)
+    files = turn.files
     dl = Deadline(minutes=BUDGET_MIN)
     last_attempted = None
 
@@ -1069,6 +1071,13 @@ def _update(unit, since) -> Result:
         f0 = time.monotonic()
         path = os.path.join(out_dir, fn)
         flow_id = fn[: -len(".parquet")]
+        if fn in turn.carry:
+            try:
+                turn.put(path)
+            except Exception as e:                           # noqa: BLE001
+                tally.transient_unit(f"{flow_id}: new file not taken into the store: {type(e).__name__}")
+                flows_done += 1
+                continue
         before = blob.row_count(path)
         max_d = _max_obs(path)
         if max_d is not None:
@@ -1182,13 +1191,17 @@ def _update(unit, since) -> Result:
             else:
                 tally.transient_unit(f"{flow_id}: every host failed")
             total += before
-        elif outcome == "structural":
-            # A 200 real body now parsing 0 rows, or the flow withdrawn from BOTH
-            # catalogs while it previously held data -> schema/structural break.
-            # finalize() raises DefinitiveError; existing data is kept by merge.
+        elif outcome in ("structural", "gone"):
+            # finalize() raises DefinitiveError for both; existing data is kept by merge. The two are told apart
+            # because the first is our parser or a new format and the second is the publisher's decision. The hosts
+            # that were NOT asked are named: one host's 404 is not the word of both (until 2026-12-24 the note said
+            # "withdrawn from both catalogs" while sdmx.istat.it was dead in every run).
+            unasked = [lbl for lbl, b in HOSTS if b in _DEAD_HOSTS]
             tally.structural_unit(
-                f"{flow_id}: real body parsed 0 rows, or withdrawn from both catalogs, "
-                f"over {before:,} stored")
+                f"{flow_id}: " + ("real body parsed 0 rows" if outcome == "structural" else
+                                  "ISTAT answers 404 'could not find' this flow"
+                                  + (f" (not asked: {', '.join(unasked)})" if unasked else ""))
+                + f", over {before:,} stored")
             total += before
         elif outcome == "empty":
             # Valid flow, nothing newer in the window (the common quiet-tail case).
@@ -1263,8 +1276,9 @@ def _update(unit, since) -> Result:
         # (R784 (a): advance on attempt).
         if outcome == "transient" and all(b in _DEAD_HOSTS for _l, b in HOSTS):
             continue
-        last_attempted = fn
-        save_rotation(out_dir, last_attempted)
+        if fn not in turn.first:            # a headline flow or a new file is asked out of the order
+            last_attempted = fn
+            save_rotation(out_dir, last_attempted)
         now_m = time.monotonic()
         longest = max(longest, now_m - f0)
         if window_cut is not None:
@@ -1335,4 +1349,7 @@ def _update(unit, since) -> Result:
     # after it - the fresh derive and the retry drain - by the cap's end as by the run ceiling, however the fetch
     # ended (cap, outage, end of the list). With the run ceiling first, None: the ceiling bounds it already.
     res.turn_end_ts = turn_end_ts
+    turn.handed_over(res.series_cursors or ())
+    if turn.note():
+        res.error = f"{res.error}; {turn.note()}" if res.error else turn.note()
     return res
