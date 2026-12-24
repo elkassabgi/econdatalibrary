@@ -235,7 +235,7 @@ def _pull(out_dir: str, tally: Tally) -> tuple[dict, dict, bool]:
     sess, deadline = requests.Session(), Deadline(minutes=BUDGET_MIN)
     for name in rotate_after(list(TABLES), load_rotation(out_dir)):
         if deadline.spent():
-            tally.deferred_unit(f"DF_{name}")                 # 15 requests: the next pass asks all tables again
+            tally.deferred_unit(f"DF_{name}")                 # 15 requests: a later pass asks all tables again
             continue
         try:
             got, unit = _table(sess, name)

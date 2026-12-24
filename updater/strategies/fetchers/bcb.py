@@ -15,7 +15,7 @@ Rules:
   - A 400, a 404 or an error page for a series of which we hold rows is an ERROR with its name (Tally.missing_unit), never "no data".
   - Result.changed_keys names the series whose numbers changed, so only their CSVs are made again. The names also stand in
     _changed.json until the pass has ended: a pass that is stopped after the write does not lose them.
-  - The pass has a time limit. What is left is "deferred", and the next pass asks only that (RotationCycle).
+  - The pass has a time limit. What is left is "deferred", and a later pass asks only that (RotationCycle).
 """
 from __future__ import annotations
 import datetime as dt
@@ -310,7 +310,7 @@ def update(unit, since) -> Result:
         try:
             got, why = _whole(sid, min(have, default=None), today, sess)
         except TransientError as e:
-            if sid in REFUSED and not have:              # a failure here would leave only the next such number for the next pass
+            if sid in REFUSED and not have:              # a failure here would leave only the next such number for a later pass
                 tally.empty_unit(f"{key}: {e}, nothing stored")
             else:
                 tally.transient_unit(f"{key}: {e}")
