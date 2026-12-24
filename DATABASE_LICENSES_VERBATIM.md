@@ -93,7 +93,7 @@ what the order requires be withheld.
 | `defillama` | defillama | permission_required | CONFIRMED | SERVE — written permission 2026-07-16, NC + attribution (was RESTRICTED; see section) |
 | `ecb` | ecb | redistributable_attribution | CONFIRMED | CLEARED - re-host OK (attribution) |
 | `edgar_jrc` | EU JRC EDGAR (Emissions Database f | redistributable_attribution | CONFIRMED | CLEARED - re-host OK (attribution) |
-| `ei_statreview` | Energy Institute Statistical Revie | permission_required | CONFIRMED | SERVE - written permission 2026-07-06 (Energy Institute, Gemma): NC-only, EI-2026 citation, prominent link-back, EXCLUDE S&P Platts/Commodity Insights price series. Was RESTRICTED (keep gated). |
+| `ei_statreview` | Energy Institute Statistical Revie | permission_required | CONFIRMED | SERVE - written permission 2026-07-22 (Energy Institute, Gemma; asked 2026-07-06): NC-only, EI-2026 citation, prominent link-back, EXCLUDE S&P Platts/Commodity Insights price series. Was RESTRICTED (keep gated). |
 | `efw` | Fraser Institute Economic Freedom of the World | written_permission | CONFIRMED | CLEARED by WRITTEN PERMISSION (non-commercial, attribution; grant recorded in the efw verbatim section) |
 | `eia` | eia | redistributable_attribution | CONFIRMED | CLEARED - re-host OK (attribution) |
 | `ember` | ember | redistributable_attribution | CONFIRMED | CLEARED - re-host OK (attribution) |

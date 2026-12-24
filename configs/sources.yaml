@@ -44,6 +44,7 @@ licenses:
   bundesbank-granted: {reservable: true, commercial_ok: false, attribution: required, no_modify: true, url: "https://www.bundesbank.de/en/homepage/user-information/conditions-for-the-general-use-of-the-website-764706"}  # written reply 2026-07-15 (info@bundesbank.de, inquiry 2026/005812): "you may save, distribute or reproduce ... provided that you do so free of charge. The information must not be altered or distorted" + must cite "Copyright: Deutsche Bundesbank, Frankfurt am Main, Germany" and send them a copy
   idb-granted: {reservable: true, commercial_ok: false, attribution: required, no_modify: false, url: "https://data.iadb.org"}  # written grant 2026-07-15 (opendata@iadb.org): "you have our full permission to re-host and redistribute them" (CC-BY 4.0, institutional IDB data). Third-party carve-out pass run 2026-07-15: all 21 ingested datasets institutional, none excluded (data/_idb_carveout_audit.json). Citation format + per-dataset link-back required (CSV header Dataset row).
   defillama-granted: {reservable: true, commercial_ok: false, attribution: required, no_modify: false, url: "https://defillama.com"}  # written grant 2026-07-16 (support@defillama.com, "Rick"): "feel free to use our data ... as long as its non-commercial use and we get properly cited." NC + attribution.
+  custom-terms-kof_globalization: {reservable: true, commercial_ok: false, attribution: required, no_modify: false, url: "https://kof.ethz.ch/en/footer/disclaimer-copyright.html"}  # written grant, non-commercial (KOF, ETH Zurich)
   # --- National statistical offices (PxWeb/SDMX): licences verified verbatim 2026-07-21 (see DATABASE_LICENSES_VERBATIM.md) ---
   surs-open:            {reservable: true,  commercial_ok: true,  attribution: required, url: "https://www.stat.si/StatWeb/en/StaticPages/Index/copyright"}   # SURS open terms (CC BY-equivalent); verified 2026-07-21
   opendata-swiss-by:    {reservable: true,  commercial_ok: true,  attribution: required, url: "https://opendata.swiss/en/terms-of-use"}   # opendata.swiss "terms_by": open use + source credit, commercial OK (BFS); verified 2026-07-21
@@ -461,9 +462,9 @@ sources:
     terms_url: "http://www.ipeadata.gov.br/iframe_direitouso.aspx"
     attribution: "Source: IPEA / Ipeadata (Instituto de Pesquisa Econômica Aplicada, Brazil)"
   kof_globalization:
-    name: "KOF Swiss Economic Institute, ETH Zurich"
-    license: verified-nc
-    terms_url: "https://kof.ethz.ch/en/forecasts-and-indicators/indicators/kof-globalisation-index.html"
+    name: "KOF Swiss Economic Institute, ETH Zurich — KOF Globalisation Index"
+    license: custom-terms-kof_globalization
+    terms_url: "https://kof.ethz.ch/en/footer/disclaimer-copyright.html"
     attribution: "Source: KOF, ETH Zurich (written permission on file; non-commercial)"
   ksh:
     name: "KSH Hungarian Central Statistical Office (Hungarian Central Statistical Office / HCSO)"
