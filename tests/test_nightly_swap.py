@@ -135,6 +135,7 @@ class Night:
         self.r, self.where = r, fake.places(r)
         fake.after_t0(self.where, monkeypatch.setattr)
         self.cfg = fake.config(self.where)
+        os.makedirs(self.cfg.logs, exist_ok=True)                 # on the computer it is there always
         self.sql("DROP TABLE unit_state", "CREATE TABLE unit_state(source_id TEXT, unit_id TEXT, last_success_utc TEXT)",
                  f"INSERT INTO unit_state VALUES ('ecb', 'u1', '{OK_UTC}')")
         self.p = r.service()
@@ -529,7 +530,7 @@ def test_a_swap_by_hand_answers_for_the_night(night):
 
 def test_the_settings_are_not_in_the_code(cfg, monkeypatch):
     assert ns.Cfg().backup_log == ""
-    monkeypatch.setattr(ns.Cfg, "file", lambda self, tail: cfg.file(tail))
+    monkeypatch.setattr(ns.Cfg, "file", lambda self, tail, logs=cfg.logs: os.path.join(logs, "catalogue_swap" + tail))
     assert ns.live().backup_log == ""                    # no file: the swap starts at 02:00
     with open(cfg.file(".settings.json"), "w") as fh:
         json.dump({"backup_log": cfg.backup_log}, fh)

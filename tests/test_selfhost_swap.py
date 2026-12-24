@@ -489,6 +489,15 @@ def test_any_error_after_the_flip_is_reported_as_flipped_never_raised(rig, monke
     assert json.load(open(rig["state"]))["active"] == "green"
 
 
+def test_an_error_after_the_flip_names_no_folder(rig, monkeypatch, capsys):
+    def boom(pid, created):
+        raise FileNotFoundError(2, "No such file or directory", os.path.join("planted-folder", "a.json"))
+    monkeypatch.setattr(swap, "stop", boom)
+    assert swap.main(_main_with_rig(rig, monkeypatch)) == 3
+    said = capsys.readouterr()
+    assert "FileNotFoundError: No such file or directory (a.json)" in said.out and "planted" not in said.out + said.err
+
+
 def test_stop_reports_access_denied_and_never_raises(monkeypatch):
     import psutil
 
@@ -938,9 +947,14 @@ def test_the_removal_log_excuses_a_whole_source_only_and_only_since_the_older_co
         {"at": "2031-01-03T00:00:00+00:00", "source": "gone", "what": "delisted: catalogue rows"})))
     monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
     assert swap.withdrawn_since("20310102T000000Z") == {"gone"}
-    log.write_text('{"at": "2031-')
-    with pytest.raises(ValueError):                      # torn: not "nothing was removed"
-        swap.withdrawn_since("20310102T000000Z")
+    good = log.read_bytes()
+    for bad, kind in ((b'{"at": "2031-', "JSONDecodeError"), (b'{"what": "caf\xe9"}\n', "UnicodeDecodeError"),
+                      (b'{"source": "x"}\n', "KeyError"), (b'["x"]\n', "TypeError"),
+                      (b'{"at": "2031-01-03T00:00:00", "source": "x"}\n', "TypeError")):
+        log.write_bytes(good + bad)                      # not "nothing was removed"
+        with pytest.raises(swap.SwapRefused) as e:
+            swap.withdrawn_since("20310102T000000Z")
+        assert str(e.value) == f"the removal log licence_removals.jsonl is not readable ({kind})"
     monkeypatch.setattr(cutover, "is_cut_over", lambda: False)
     assert swap.withdrawn_since("20310102T000000Z") == set()
 
@@ -971,6 +985,35 @@ def test_a_withheld_id_that_answers_is_not_shown(rig):
         _swap(rig, freeze=leaky)
     assert e.value.check == "withheld" and "ecb:" not in str(e.value) and "noaa" not in str(e.value)
     _refused_cleanly(rig)
+
+
+@pytest.mark.parametrize("listed,hidden,open_to,end,asked", [
+    (["a:0", "a:1"], {"b"}, None, "refused", ["a:1", "b:1"]),            # a:0 has no row: a:1 proves more
+    (["a:0"], set(), None, "refused, but without a row in the copy", ["a:0"]),
+    ([], {"b"}, None, "refused", ["b:1"]), ([], set(), None, "nothing to ask", []),
+    (["a:1"], {"b"}, "a:1.metadata.json", None, None), (["a:1"], {"b"}, "a:1.csv", None, None),
+    (["a:1"], {"b"}, "b:1.metadata.json", None, None), ([], {"b"}, "b:1.csv", None, None)])
+def test_which_withheld_ids_are_asked_and_what_stops_the_flip(tmp_path, monkeypatch, listed, hidden, open_to, end, asked):
+    """The check itself, on both routes and for both kinds of id."""
+    copy, paths = str(tmp_path / "primary.sqlite"), []
+    with contextlib.closing(sqlite3.connect(copy)) as c:
+        c.executescript("CREATE TABLE series(series_id TEXT PRIMARY KEY, source_id TEXT);"
+                        "CREATE TABLE source_counts(source_id TEXT, n INTEGER);"
+                        "INSERT INTO series VALUES ('a:1', 'a'), ('b:1', 'B');"
+                        "INSERT INTO source_counts VALUES ('a', 1), ('B', 1);")
+
+    def get(base, path, secret, timeout=30.0):
+        paths.append(path)
+        status = 200 if path in ("/v1/withheld", f"/v1/series/{open_to}") else 451
+        return status, {"x-econ-origin": "1", "x-econ-instance": "i"}, json.dumps({"ids": dict.fromkeys(listed)}).encode()
+    monkeypatch.setattr(swap, "_get", get)
+    if end is None:
+        with pytest.raises(swap.CheckRed, match="must be hidden got 200") as e:
+            swap.withheld_check("http://127.0.0.1:1", "s", "i", [copy], hidden)
+        assert e.value.check == "withheld" and "a:1" not in str(e.value) and "b:1" not in str(e.value)
+    else:
+        assert swap.withheld_check("http://127.0.0.1:1", "s", "i", [copy], hidden) == end
+        assert paths == ["/v1/withheld"] + [f"/v1/series/{i}{t}" for i in asked for t in (".metadata.json", ".csv")]
 
 
 @pytest.mark.parametrize("status,body", [(404, b'{"error": "absent"}'), (200, b'{"ids": ["a"]}'), (500, b"")])
@@ -1105,6 +1148,6 @@ def test_an_unrecorded_old_instance_that_misses_the_connect_is_still_not_a_clean
     real = swap.port_in_use
     blue = rig["ports"]["blue"]
     monkeypatch.setattr(swap, "port_in_use", lambda p: False if p == blue else real(p))
-    out = _swap(rig)
+    out = _swap(rig, compare=False)                      # without a record there is no older copy to compare with
     assert out["active"] == "green" and out["old_stopped"] is False
     assert "no record" in out["stop_with"]

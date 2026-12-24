@@ -835,6 +835,7 @@ class Supervisor:
         req = self.request()
         if not req or req["id"] == self.answered:
             return
+        import swap
         self.answered, name = req["id"], str(req["target"])
         self.log.info("a swap asks for %s", name)
         try:
@@ -849,7 +850,7 @@ class Supervisor:
             out = {"id": req["id"], "ok": True, "pid": self.kids[name].p.pid, "created": self.kids[name].created}
         except Exception as e:                            # noqa: BLE001 - said to the swap, which refuses
             self.log.error("the asked generation did not start: %s", e)
-            out = {"id": req["id"], "ok": False, "error": f"{type(e).__name__}: {e}"[:500]}
+            out = {"id": req["id"], "ok": False, "error": swap.said(e)[:500]}
         write_json(self.answer_path, out)
 
     def step(self) -> None:

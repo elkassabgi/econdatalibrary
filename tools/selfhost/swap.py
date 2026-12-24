@@ -351,17 +351,19 @@ def _waiting_writer_lock(lock_wait: float):
     <lock>.want marker asks the statcan lane to leave the lock free. All waiters share that one file and each removes it
     at its end, so it is written again at EACH try."""
     from core import catalog_path, cutover
-    want, wrote = catalog_path.LOCK_PATH + ".want", False
+    # a value from catalog_path keeps a name of its own here: tests/test_catalogue_writers_lock.py goes by the name
+    lock_marker = catalog_path.LOCK_PATH + ".want"
+    wrote = False
     deadline = time.monotonic() + lock_wait
     try:
         while True:
-            held = catalog_path.writer_lock()
+            build_lock = catalog_path.writer_lock()
             try:
-                held.__enter__()
+                build_lock.__enter__()
             except cutover.CutoverRefused:
                 if time.monotonic() > deadline:
                     raise SwapRefused(f"the catalogue writer lock stayed held for {lock_wait:.0f} s") from None
-                with contextlib.suppress(OSError), open(want, "w", encoding="utf-8") as fh:
+                with contextlib.suppress(OSError), open(lock_marker, "w", encoding="utf-8", newline="\n") as fh:
                     wrote = True
                     fh.write(f"swap pid {os.getpid()} {_now()}")
                 time.sleep(30)
@@ -370,11 +372,11 @@ def _waiting_writer_lock(lock_wait: float):
     finally:
         if wrote:
             with contextlib.suppress(OSError):
-                os.remove(want)
+                os.remove(lock_marker)
     try:
         yield
     finally:
-        held.__exit__(None, None, None)
+        build_lock.__exit__(None, None, None)
 
 
 def samples(primary: str, climate: str) -> dict:
@@ -662,7 +664,7 @@ def generation_files(gen: str, slots: dict) -> list[str]:
 def open_copy(path: str) -> sqlite3.Connection:
     """A generation's file, read-only. It may be behind a running instance."""
     uri = pathlib.Path(path).resolve().as_uri() + "?mode=ro"
-    return sqlite3.connect(uri, uri=True, timeout=60)  # plain-open: an origin copy, or a count of the build, read-only
+    return sqlite3.connect(uri, uri=True, timeout=60)  # plain-open: an origin copy, read-only
 
 
 def source_rows(files: list[str]) -> dict[str, int]:
@@ -678,18 +680,21 @@ def source_rows(files: list[str]) -> dict[str, int]:
 def withdrawn_since(utc: str) -> set[str]:
     """The sources that the removal log (core.licence_targets) took out as a whole after `utc` (a stamp of _now()). A
     line that names one series/ prefix is a small removal and excuses no loss. After T0 only: before it there is no log.
-    A log that cannot be read raises: it is not "nothing was removed"."""
+    Raises SwapRefused when the log cannot be read: it is not "nothing was removed"."""
     from core import catalog_path, cutover, licence_targets
-    path = os.path.join(catalog_path.LIVE_STATE_DIR, licence_targets.REMOVAL_LOG)
-    if not cutover.is_cut_over() or not os.path.exists(path):
+    removal_log = os.path.join(catalog_path.LIVE_STATE_DIR, licence_targets.REMOVAL_LOG)
+    if not cutover.is_cut_over() or not os.path.exists(removal_log):
         return set()
     since = _dt.datetime.strptime(utc, "%Y%m%dT%H%M%SZ").replace(tzinfo=_dt.timezone.utc)
     out = set()
-    with open(path, encoding="utf-8") as fh:
-        for rec in (json.loads(ln) for ln in fh if ln.strip()):
-            at = _dt.datetime.fromisoformat(str(rec["at"]).replace("Z", "+00:00"))
-            if at >= since and "series/" not in str(rec.get("what", "")):
-                out.add(rec["source"])
+    try:
+        with open(removal_log, encoding="utf-8") as fh:
+            for rec in (json.loads(ln) for ln in fh if ln.strip()):
+                at = _dt.datetime.fromisoformat(str(rec["at"]).replace("Z", "+00:00"))
+                if at >= since and "series/" not in str(rec.get("what", "")):
+                    out.add(rec["source"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise SwapRefused(f"the removal log {licence_targets.REMOVAL_LOG} is not readable ({type(e).__name__})") from None
     return out
 
 
@@ -766,13 +771,13 @@ def withheld_check(base: str, secret: str, instance: str, files: list[str], hidd
                 if blocked is None and src.lower() in hidden:
                     row = con.execute("SELECT series_id FROM series WHERE source_id=? LIMIT 1", (src,)).fetchone()
                     blocked = row and row[0]
-    ask = [i for i in (in_copy or (listed[0] if listed else None), blocked) if i]
-    for sid in ask:
+    to_ask = [i for i in (in_copy or (listed[0] if listed else None), blocked) if i]
+    for sid in to_ask:
         for tail in (".metadata.json", ".csv"):
             status, _ = ask("/v1/series/" + urllib.parse.quote(sid, safe=":") + tail)
             if status not in (404, 451):
                 raise CheckRed("withheld", f"an id that must be hidden got {status} for its {tail} from the new copy")
-    return "refused" if in_copy or blocked else "refused, but without a row in the copy" if ask else "nothing to ask"
+    return "refused" if in_copy or blocked else "refused, but without a row in the copy" if to_ask else "nothing to ask"
 
 
 def _remove_tree(path: str) -> str | None:
@@ -1075,7 +1080,7 @@ def _swap(catalogue, state_path, router_url, work, worker_dir, command, freeze, 
     try:
         _after_flip(result, instances, work, active, idle, st, router_url, drain_timeout, how_to_stop, log)
     except Exception as e:                                # noqa: BLE001 - reported, never raised after the flip
-        result["post_flip_error"] = f"{type(e).__name__}: {e}"
+        result["post_flip_error"] = said(e)
         result["old_stopped"] = False
         result.setdefault("stop_with", how_to_stop)
         log(f"FLIPPED to {idle}, then failed: {result['post_flip_error']}; {active} may still run: {how_to_stop}")
@@ -1183,7 +1188,7 @@ def count_rows(catalogue: str, out: str, lock_wait: float) -> int:
     if cut and not _same(catalogue, catalog_path.catalog_path()):
         raise SwapRefused(f"after T0 only the build is counted: {catalog_path.catalog_path()}")
     with (_waiting_writer_lock(lock_wait) if cut else contextlib.nullcontext()):
-        with contextlib.closing(open_copy(catalogue)) as con:
+        with contextlib.closing(catalog_path.connect_path(catalogue, write=False)) as con:
             rows = dict(con.execute("SELECT source_id, COUNT(*) FROM series GROUP BY source_id").fetchall())
     _write_json(out, rows)
     return sum(rows.values())

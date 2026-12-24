@@ -6,6 +6,7 @@ needs an administrator."""
 import contextlib
 import gzip
 import json
+import logging
 import os
 import re
 import shutil
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 
 import pytest
 
@@ -875,3 +877,15 @@ def test_the_log_on_note(tmp_path, plant, says):
                         "-WaitSeconds", "0"], capture_output=True, text=True)
     assert p.returncode == (1 if says else 0), p.stdout + p.stderr
     assert (says in note.read_text()) if says else not note.exists()
+
+
+def test_the_answer_to_a_swap_names_no_folder(tmp_path):
+    answer = tmp_path / "answer.json"
+
+    def gone(path):
+        raise FileNotFoundError(2, "No such file or directory", os.path.join("planted-folder", "router_state.json"))
+    me = types.SimpleNamespace(request=lambda: {"id": "r1", "target": "green"}, answered=None, state_path="x",
+                               log=logging.getLogger("test"), read_json=gone, answer_path=str(answer))
+    osv.Supervisor.serve_request(me)
+    assert json.loads(answer.read_text()) == {
+        "id": "r1", "ok": False, "error": "FileNotFoundError: No such file or directory (router_state.json)"}
