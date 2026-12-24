@@ -130,6 +130,21 @@ test("a long answer is cut, the warning is not; the ledger is still an answer wh
     assert.ok(!("data_warnings" in f));
   }
 });
+test("data_freshness gives the source list 5 seconds, and the ledger the usual 20", async (t) => {
+  api();
+  const made = globalThis.fetch, stopped: string[] = [];
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.fetch = ((u: string, o: RequestInit) => new Promise((_, no) =>
+    o.signal!.addEventListener("abort", () => { stopped.push(new URL(u).pathname); no(new Error("time")); }))) as typeof fetch;
+  try {
+    const answer = executeTool("data_freshness", {}, ctxFor(false));
+    t.mock.timers.tick(5000);
+    assert.deepEqual(stopped, ["/v1/sources"]);
+    t.mock.timers.tick(15000);
+    assert.deepEqual(stopped, ["/v1/sources", "/v1/last-updates"]);
+    await answer;
+  } finally { globalThis.fetch = made; }
+});
 test("prepare_download: the warning is in the answer and on the offer that the page shows, for signed-in and anonymous users", async () => {
   api();
   const user = ctxFor(true), anon = ctxFor(false), control = ctxFor(true);

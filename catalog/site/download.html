@@ -469,8 +469,8 @@ async function runSearch(reset){
     let results=d.results||[];
     if(state.freq) results=results.filter(x=>(x.frequency||'').toUpperCase()===state.freq);
     const picked=reset?(d.suggested||[]).filter(x=>!state.freq||(x.frequency||'').toUpperCase()===state.freq):[];
-    const pickedIds=new Set(picked.map(x=>x.series_id));
-    results=results.filter(x=>!pickedIds.has(x.series_id));
+    if(reset) state.picked=new Set(picked.map(x=>x.series_id));   // kept for "load more": such a row is on the page already
+    results=results.filter(x=>!state.picked.has(x.series_id));
     showNotices([state.source, ...picked.concat(results).map(x=>x.source)], reset);
     renderRows(picked, reset, 'Suggested');
     renderRows(results, reset&&!picked.length);

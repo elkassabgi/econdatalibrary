@@ -35,9 +35,9 @@ export interface ToolCtx {
   register: { needed: boolean }; // set true when an anon user hit a download gate
 }
 
-async function upstream(u: string): Promise<Response> {
+async function upstream(u: string, ms = UPSTREAM_TIMEOUT_MS): Promise<Response> {
   const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), UPSTREAM_TIMEOUT_MS);
+  const t = setTimeout(() => ctl.abort(), ms);
   try {
     return await fetch(u, {
       headers: { "User-Agent": "elkassabgidata-assistant" },
@@ -235,10 +235,10 @@ async function toolDetails(args: Record<string, unknown>): Promise<string> {
 }
 
 async function toolFreshness(args: Record<string, unknown>): Promise<string> {
-  // The update ledger does not carry the warnings; the source list does. When it cannot be read, the ledger is still an answer.
+  // The update ledger does not carry the warnings; the source list does. When it cannot be read, or is slow, the ledger is still an answer.
   const [r, known] = await Promise.all([
     upstream(ECON + "/v1/last-updates"),
-    upstream(ECON + "/v1/sources")
+    upstream(ECON + "/v1/sources", 5000)
       .then(async (x) => x.ok ? ((await x.json()) as { sources?: any[] }).sources ?? [] : [])
       .catch(() => [] as any[]),
   ]);
