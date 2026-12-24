@@ -43,6 +43,7 @@ SECTIONS = [
     ("_release", "the release watch: publisher releases against the store's token (updater/release_watch.py)"),
     ("_machine", "the workstation after T0: the passes, the shown catalogue and the checks (updater/desktop_passes.py)"),
     ("gate_rows", "after T0, at the top of the first list: a red or silent health gate, the nightly backup, cepii_baci's texts"),
+    ("_ended", "the CSV debts that a registry csv_ended claim excuses (still owed, holding no verdict)"),
     ("_fbroute", "the units, of any status, whose newest pass row of the runs table holds notes.FALLBACK_USED_NOTE"),
 ]
 

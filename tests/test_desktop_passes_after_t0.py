@@ -76,7 +76,9 @@ def test_the_lock_is_back_before_the_last_start_of_the_backup():
     """After the hard end of the big pass every program that the launcher waits for has a limit, and the sum leaves the
     guard one tick (5 min) before backup.last_start, also for the latest end that the settings allow (15 min before it)."""
     src = open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig").read().replace("\r\n", "\n")
-    tail = src[src.index("while (-not $proc.HasExited) {"):]
+    # the publish round starts after the lock is given back, so it is not in the sum
+    tail = src[src.index("while (-not $proc.HasExited) {"):src.index("# PUBLISH WHAT THE LOCAL CRAWLERS FINISHED")]
+    assert "\nRelease-LocalHeavyLock\n" in tail
     limits = [int(x) for x in re.findall(r"Invoke-PassChild -LimitSec (\d+) -File", tail)]
     assert limits == [20, 60, 300], limits                     # taskkill, the recorder, the progress check
     waits = [ln.strip() for ln in tail.splitlines() if ln.strip().startswith(("& ", "$recOut = & ", "$diffRaw = ( & "))]

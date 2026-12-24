@@ -689,45 +689,35 @@ sources:
   scripts:
   - jobs/ingest_cbs_nl.py
   strategy: overwrite_if_changed
-  strategy_reason: CBS OData catalog exposes a per-table 'Modified' field already retrieved by get_catalog (used only as Title
-    today); gate each table re-pull on Modified vs a stored manifest and overwrite the per-table parquet only when it moved.
+  strategy_reason: CBS OData catalog exposes a per-table 'Modified' stamp. The crawler re-pulls a held table when that stamp is
+    newer than the vintage in _modified.json, and replaces the per-table parquet only when the new crawl is complete.
   cadence: irregular
   refresh_cost: large
   out_dir: cbs_nl
   review: true
   adapter:
-    vintage_signal: The 'Modified' timestamp per table from opendata.cbs.nl/ODataCatalog/Tables -- compare to a stored manifest
-      of last-seen Modified per tableId; today the code reads Modified but never uses it for freshness (per-table gate is
-      only os.path.exists).
+    vintage_signal: The 'Modified' timestamp per table from opendata.cbs.nl/ODataCatalog/Tables, compared with _modified.json
+      (jobs/ingest_cbs_nl.py repull_verdict). A held table over 25,000,000 rows is re-pulled by the big lane, at most one per
+      pass, after the ordinary tables.
     since_param: n/a
-    out_paths_note: 'per-table files -- one {tableId}.parquet per CBS table under data/clean_full/cbs_nl/ (~2180 files); huge
-      tables flush {tableId}.part{i}.parquet + {tableId}.ckpt.json then concatenate. WARNING: dir currently has 139 leftover
-      .ckpt.json + 164 .part*.parquet -- a plain re-run RESUMES mid-download tables from saved $skip rather than starting
-      clean.'
+    out_paths_note: 'per-table files -- one {tableId}.parquet per CBS table under data/clean_full/cbs_nl/; large tables flush
+      {tableId}.part{i}.parquet + {tableId}.ckpt.json, then concatenate and replace the final in one step. THE CRAWLER SENDS
+      NOTHING TO USERS: tools/publish_local_crawl.py --source cbs_nl does, as a separate reviewed run.'
     rate_note: No API key (keyless OData). Sleeps 60s on 503/429, 0.5s between pages, 0.3s between tables; UA identifies the
       library.
     key_env: none
     confidence: medium
-    open_question: 'Wiring needed: replace the os.path.exists short-circuit with a Modified-vs-manifest comparison, and clean
-      up the 139 stale .ckpt.json/164 .part files (resume relies on STABLE $skip order -- if upstream reorders between runs
-      the resumed offset can double-count/drop). Note OData v3 supports $filter on Period, so a future S2 date-extend is possible
-      but not wired.'
+    open_question: 'Publishing is not scheduled: who runs tools/publish_local_crawl.py, and how often. Resume relies on a STABLE
+      $skip order.'
   matrix:
     refresh_mechanism:
-    - skip-if-series-exists
+    - per-table Modified stamp vs manifest, then a full re-pull of that table
     force_refresh_procedure:
-    - 'Delete the per-table parquet(s) you want re-pulled (the whole dir for a complete fresh pull) plus any stale checkpoint/part
-      files, then run. Full fresh: rm -rf D:/research/econfindatalibrary/data/clean_full/cbs_nl/* ; python.exe D:/research/econfindatalibrary/jobs/ingest_cbs_nl.py   (single
-      table: del the *.parquet plus *.ckpt.json/*.part*.parquet for that id, then: python.exe jobs/ingest_cbs_nl.py --only=83439NED).
-      NOTE: 139 tables currently have leftover .ckpt.json + 164 .part*.parquet files in the dir; a plain re-run RESUMES those
-      mid-download tables from their saved $skip offset rather than starting clean.'
+    - 'NEVER delete a held parquet. python jobs/ingest_cbs_nl.py --repull=<table id>:<reason> records a request; the guard''s crawler takes
+      it on its next pass and keeps the held copy until the new crawl is complete.'
     incremental_path:
-    - 'Not feasible against the existing parquet layout without code changes: (a) read the per-table ''Modified'' field from
-      the OData catalog into get_catalog and compare to a stored manifest of last-seen Modified per table to decide which
-      tables to re-pull; (b) replace the os.path.exists short-circuit with that comparison; (c) for true since=last_obs delta,
-      CBS OData v3 supports $filter on the Period dimension, so ingest_table could add &$filter=startswith(Perioden,...) or
-      a Period>=cutoff clause and APPEND to the existing parquet (currently it always writes a fresh single file per table).
-      All three are code changes; nothing wired today.'
+    - 'Whole table at each revision. CBS OData v3 supports $filter on the Period dimension, but CBS also revises old periods, so
+      an append of new periods only would keep superseded values.'
     keys_or_blockers:
     - 'No API key. Keyless OData. Rate-limit handling: sleeps 60s on 503/429, 0.5s between pages, 0.3s between tables; UA
       header identifies the library. No env vars required.'
@@ -2837,13 +2827,23 @@ sources:
 - source_id: ilostat
   live: true
   # csv_misses — DECLARED 2026-09-23 (review R1131). ilostat's change signal is its own
-  # _toc_vintages.json, advanced when an indicator is PUBLISHED, before the CSV phase runs. A
+  # _toc_vintages.json, advanced once the CSV step of the pass is recorded (_csv_pending.py). A
   # budget-deferred OR FAILED CSV id (R1137) would never be named again (csv_retry_queue cannot drain on r2: the file
   # is not on a later runner, and health never reads the queue), and a csv-fence trip's "re-derives
   # next run" is false here. All three are booked PER ID in csv_desktop_owed (never full_rederive_owed:
   # its remedy, tools/derive_csv_bulk.py, cannot pay an ilostat debt - R1137). Series grain stays: a
   # csv_grain: flow declaration would stream WHOLE files for '#part' and legacy ids (R1131 finding 1).
   csv_misses: desktop_owed
+  csv_ended:
+  - series_id: 'ilostat:HOW_TEMP_SEX_AGE_JBT_NB_Q#JBT_TIME_X'
+    checked: '2026-12-23'
+    method: >-
+      ILO's own file https://rplumber.ilo.org/data/indicator/?id=HOW_TEMP_SEX_AGE_JBT_NB_Q&format=.parquet, read
+      2026-12-23T19:35Z: 850,797 rows, equal to n.records in ILO's table of contents (last.update 18/12/2026
+      07:03:06), so the file is complete. classif2 holds JBT_TIME_FULL (283,643 rows), JBT_TIME_PART (283,396) and
+      JBT_TIME_TOTAL (283,758) and no JBT_TIME_X. The code itself is still in ILO's classification dictionary, so
+      the part can come back. Cannot see: why ILO dropped it. Not checked: the CSV that is served for this id.
+      Lapses after 2027-06-21: read the file again before a new date is written.
   # catalog_scope — DECLARED 2026-09-23 (review R1137): 39 published stems have no catalogue id, and a
   # pass that published only those read "csv coherence unmet" and ATTENTION with nothing served
   # changed. Sound: stem -> id mapping is exact (3,305 of 3,305 claimed, 0 over-claims), so a
@@ -2906,14 +2906,15 @@ sources:
   # DATABASE_LICENSES_VERBATIM.md, section imf). The library asks the IMF; until it answers, NO run asks an IMF
   # host. All 50 imf_* entries carry this pause. The data that is stored stays served, searchable and
   # downloadable: serving reads neither `live` nor `paused`. Each entry's comment names the run it had BEFORE.
-  # TO END THE PAUSE: revert the commit that added this comment (it changes the registry, the updater-heavy
-  # matrix, the generated freshness classes and the tests together), then deploy the worker and the site. By hand:
-  # per entry remove `paused`, put back the run its comment names, put the matrix members back before
-  # unctad_ictgoods, run tools/gen_freshness_classes.py. If the answer sets a rate or volume limit, build that first.
-  # With the desktop passes in the tree the revert has one conflict, in tools/_list_local_sources.py (keep the pass part), and the
-  # counts of the passes in two test files go back to 245 small, 18 big, 13 in turn 2 (tests/test_selfhost_t0_ready.py and
-  # tests/test_desktop_passes_after_t0.py). imf_gfssoo_direct comes back only after its key-form fold.
-  # Do NOT start an IMF source by hand (`updater.run --source`, a dispatch) while the pause holds.
+  # TO END THE PAUSE, edit; do NOT revert the commit (its PAUSED verdict and report section serve every paused source):
+  # per entry remove `paused` and put back the run its comment names; put the 32 matrix members back before
+  # unctad_ictgoods (`git show 8443d9ba8:.github/workflows/updater-heavy.yml` has the list); run
+  # tools/gen_freshness_classes.py; delete tests/test_imf_pause.py and the IMF lines of the freshness tests; then
+  # deploy the worker and the site. If the answer sets a rate or volume limit, build that first.
+  # A start by hand is refused (updater/run.py); --allow-paused <source_id> is the owner's decision.
+  # With the desktop passes in the tree the counts of the passes in two test files go back to 245 small, 18 big, 13 in turn 2
+  # (tests/test_selfhost_t0_ready.py, tests/test_desktop_passes_after_t0.py). imf_gfssoo_direct comes back only after its
+  # key-form fold.
   # Before the pause: live: true.
   paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:

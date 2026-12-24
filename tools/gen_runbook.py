@@ -39,6 +39,7 @@ sys.path.insert(0, ROOT)
 
 import yaml                                                    # noqa: E402
 from updater import config                                     # noqa: E402
+from updater.error_text import no_request_query                # noqa: E402
 
 OUT_DIR = os.path.join(ROOT, "docs", "runbook")
 LEDGER = r"D:\research\hfdatalibrary\.claude\MISTAKES.md"
@@ -101,13 +102,13 @@ def load_state():
                 "obs_count, last_obs_date, last_error, upstream_vintage FROM unit_state"):
             out.setdefault(r[0], []).append(dict(
                 unit=r[1], status=r[2], last_success=r[3], last_attempt=r[4],
-                obs=r[5], last_obs=r[6], error=r[7], vintage=r[8]))
+                obs=r[5], last_obs=r[6], error=no_request_query(r[7]), vintage=r[8]))
         for r in con.execute(
                 "SELECT source_id, ts_utc, status, obs, dur_s, note FROM runs "
                 "ORDER BY ts_utc DESC"):
             runs.setdefault(r[0], [])
             if len(runs[r[0]]) < 5:
-                runs[r[0]].append(dict(ts=r[1], status=r[2], obs=r[3], dur=r[4], note=r[5]))
+                runs[r[0]].append(dict(ts=r[1], status=r[2], obs=r[3], dur=r[4], note=no_request_query(r[5])))
     except Exception:
         pass
     con.close()
@@ -607,6 +608,10 @@ def render(sid, reg, st, runs, cat, served, with_store=False, findings=None):
     A("- **A key/parser change is a RE-PULL, never a merge** (R22). Changing what `series_key` "
       "means leaves the old and new grains coexisting; dedup cannot collapse them because they no "
       "longer collide. Use `mode=\"replace\"`, or re-pull the table.")
+    A("- **A withdrawn value stays visible.** A merge adds and corrects rows; it never deletes one. "
+      "When the publisher withdraws an observation or a whole series, the store and the served CSV "
+      "keep it, users go on seeing it, and no health check reports it. To remove it is a reviewed "
+      "deletion, not a fetcher change.")
     A("- **Never patch dates — re-pull** (R288). A naive date repair on `cso` would have destroyed "
       "11 of 12 rows; only a negative control caught it. And 41,091 of `stat_slovenia`'s fabricated "
       "dates land in 1900–2200, indistinguishable from real data, so no date test can find them.")
@@ -623,6 +628,12 @@ def render(sid, reg, st, runs, cat, served, with_store=False, findings=None):
       "completes (R313).")
     A("- **Read the job's ARGV, not its progress** (R323). A `--dry-run` and a real run print the "
       "same numbers.")
+    if fp and "_csv_pending" in open(os.path.join(ROOT, fp), encoding="utf-8").read():
+        A("- **`_csv_pending.json` beside the store names the parts whose new values are stored and whose CSVs are "
+          "not known to be made.** Each pass reports them, or downloads them again, until `state.db` (table "
+          "`build_receipt`) holds the receipt of a pass whose CSV step was not lost. Do not empty it by hand. If it "
+          "is damaged, delete it together with the source's version file, so that everything is pulled again; a "
+          "source without a version file (efw) needs all its CSVs made again instead.")
     A("")
     return "\n".join(L) + "\n"
 

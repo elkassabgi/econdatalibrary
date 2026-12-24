@@ -19,9 +19,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "api", "worker", "src")
 
 AWARE = {
-    "searchFtsSql", "searchFtsCountCappedSql", "searchBareCodeSql", "browseAllSql", "browseAllIdsSql",
+    "searchFtsSql", "searchBareCodeSql", "browseAllSql", "browseAllIdsSql",
     "searchIdPrefixSql", "searchIdPrefixCountSql",
     "searchFtsSourceSql", "searchFtsSourceRangeSql", "searchSmallSourceSql", "searchPartsSourceSql", "searchRowsByIdsSql",
+    "searchEndDatesSql",
     "browseSourceSql", "browseSourceVisibleCountSql", "seriesIdsForSourceSql",
 }
 EXEMPT = {
@@ -77,7 +78,7 @@ def test_every_sql_export_is_classified():
         assert "withheldExcl(" in body or delegates, f"{name} is listed as aware but does not apply withheldExcl"
 
 
-GLOBAL = ("searchFtsSql", "searchFtsCountCappedSql", "searchBareCodeSql", "browseAllSql", "browseAllIdsSql")
+GLOBAL = ("searchFtsSql", "searchBareCodeSql", "browseAllSql", "browseAllIdsSql")
 # What a call site must pass (AR-341 finding 6: "non-empty" let `[]` through - mutants M16, M17, M30 survived)
 GLOBAL_ARG = re.compile(r"^whAll$")
 SCOPED_ARG = re.compile(r"^(src|source)\s*,\s*(whSrc|forSource\(withheld,\s*(src|source)\))(\s*,\s*parts\.length)?$")

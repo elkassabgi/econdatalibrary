@@ -84,6 +84,9 @@ def _fv_classes() -> dict:
 # "series-level for every served source" would delete the very warning this field exists to
 # give. Do not infer grain from row count: statcan (20), oecd (28) and bls (9) are small
 # PER-SERIES catalogues, and wid's 2,465,197 rows are series too.
+# api/worker/src/datesNote.ts, the same text (this shim answers as the worker does before T0)
+_DATES_NOTE = "start_date and end_date come from the catalogue. The data file can hold newer data."
+
 _CATALOG_COVERAGE = (
     "mixed grain: some sources are catalogued per series, others per table or flow — "
     "absence from this catalogue does not mean a series is unavailable"
@@ -166,6 +169,19 @@ def _now_iso() -> str:
 
 def _csv_url(series_id: str) -> str:
     return f"/v1/series/{quote(series_id, safe='')}.csv"
+
+
+def _no_values_detail(row: dict) -> str | None:
+    """api/worker/src/noValues.ts::noValuesDetail: the sentence for a catalogue row whose metadata says that the
+    publisher shows no number for any period ({"no_values": "withheld" | "not_shown"}), else None."""
+    try:
+        mark = (json.loads(row.get("metadata") or "{}") or {}).get("no_values")
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if mark is None or mark is False:
+        return None
+    who = {"bea": "BEA"}.get(_series_source(row["series_id"]), "The publisher")
+    return f"{who} withholds all values of this series" if mark == "withheld" else f"{who} shows no number for this series"
 
 
 def _localized_title(extra: dict, en_title, lang: str | None):
@@ -335,6 +351,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(400, "unsupported_filter", parameter=label, value=v,
                                        detail="expected YYYY-MM-DD")
 
+        # the publisher shows no number: said from the catalogue row, before the store is read (series.ts step 3b)
+        no_values = _no_values_detail(row)
+        if no_values is not None:
+            return self._error(404, "no_published_values", series_id=series_id, detail=no_values)
+
         # 3) resolve through the SAME code the client uses.
         #    Status-code contract (CONTRACT.md v1.1 "Status codes (reconciled)"):
         #      * source has NO resolver        -> 501 not_migrated
@@ -466,6 +487,7 @@ class Handler(BaseHTTPRequestHandler):
             "category": row.get("category"),
             "start_date": row.get("start_date"),
             "end_date": row.get("end_date"),
+            "dates_note": _DATES_NOTE,
             # license block present only when the license ROW exists (mirrors the
             # Worker's licenseBlock(licRow)).
             "license": ({
@@ -519,6 +541,9 @@ class Handler(BaseHTTPRequestHandler):
                 meta["title_en"] = meta["title"]
                 meta["title"] = localized
             meta["lang"] = lang
+        no_values = _no_values_detail(row)
+        if no_values is not None:                # metadata.ts: no dates and no download for it
+            meta.update(start_date=None, end_date=None, csv_url=None, no_published_values=no_values)
         self._json(200, meta)
 
     def _source_all_last_success(self, source_id: str) -> str | None:
@@ -619,6 +644,7 @@ class Handler(BaseHTTPRequestHandler):
         out = {
             "total": total, "limit": limit, "offset": offset,
             "catalog_coverage": _CATALOG_COVERAGE,
+            "dates_note": _DATES_NOTE,
             "results": results,
         }
         if lang != "en":
@@ -798,6 +824,10 @@ class Handler(BaseHTTPRequestHandler):
             src = row["source_id"]
             if src not in _resolve.supported_sources():
                 unresolved.append({"id": sid, "reason": f"not_migrated: source '{src}' has no resolver yet"})
+                continue
+            no_values = _no_values_detail(row)
+            if no_values is not None:
+                unresolved.append({"id": sid, "reason": f"no_published_values: {no_values} (HTTP 404 on direct fetch)"})
                 continue
             by_source.setdefault(src, []).append(sid)
 

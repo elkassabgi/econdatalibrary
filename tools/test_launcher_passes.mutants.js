@@ -21,6 +21,8 @@ const M = [
   ['an unknown progress counts as good', 'stuck', P, '$r.good = ($null -ne $Advanced -and [int]$Advanced -gt 0)', '$r.good = ($null -eq $Advanced -or [int]$Advanced -gt 0)'],
   ['nobody looks if the updater has ended', 'kill', L, '$stillThere = Stop-PassProcess -Process $proc', "$stillThere = ''"],
   ['an updater that still runs is recorded as stopped', 'kill', L, "$passKind = 'runs'\n", ''],
+  ['the publish round: an end at once is not read', 'publish', L, '$pubEnd = Get-PassEarlyEnd -Process $pub -Seconds 10', "$pubEnd = 'runs'"],
+  ['the publish round: a missing code is success', 'publish', P, "if ($null -eq $Process.ExitCode) { return 'unknown' }", "if ($null -eq $Process.ExitCode) { return '0' }"],
   ['the handle is read too late', 'code', L, '    $null = $proc.Handle\n', '    Start-Sleep -Milliseconds 1500\n    $null = $proc.Handle\n'],
   ['a missing exit code is a timeout', 'code', L, 'if ($null -eq $rc) { $rc = 125 }', 'if ($null -eq $rc) { $rc = 124 }'],
   ['a missing exit code is success', 'code', L, 'if ($null -eq $rc) { $rc = 125 }', 'if ($null -eq $rc) { $rc = 0 }'],

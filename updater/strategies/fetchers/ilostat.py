@@ -39,12 +39,12 @@ ROTATION (AR-328). The walk resumes just after the bookmark (`_rotation.json`, s
 before its work), so a budget-capped pass extends coverage instead of re-walking the alphabetical
 head. See _resume_order.
 
-THE KILL PATH, stated so nobody assumes otherwise. The sidecar is still saved ONCE, at the end of
-update(), on purpose (one write per pass, not per indicator). An exception that escapes update() - a
-process kill, a unit timeout landing outside the per-indicator try, publish_file raising - loses that pass's sidecar stamps
-AND its changed set: the indicators it published are on the store, but nothing books their CSVs in
-csv_desktop_owed, and with rotation the bookmark has already moved past them, so they are re-fetched
-(and their CSVs re-derived) only when the rotation comes round again - one cycle later.
+A STAMP IS DONE ONLY AFTER THE CSV STEP (_csv_pending.py, 2026-12-23), and a published indicator is written to the
+pending file at once. So a pass that is killed, or that lost its CSV step, leaves the list of the indicators whose CSVs
+nobody made. A cloud runner starts without the store's files, so a later pass downloads exactly those first and leaves
+the bookmark where it is; on a machine that has the stored file the indicator is only reported. One that the budget
+does not reach then has no stamp any more and comes round with the rotation. The stamp of an indicator that the TOC
+declares empty still waits for the end of update(): there is no CSV behind it.
 """
 from __future__ import annotations
 import bisect
@@ -54,10 +54,10 @@ import json
 import os
 
 from ... import config, blob
-from ...errors import DefinitiveError, TransientError
+from ...errors import TransientError
 from ..base import Result
-from ._common import (CURSOR_CAP, Deadline, Tally, finalize, load_rotation, merge_cursors,
-                      rotate_after, save_rotation)
+from ._common import CURSOR_CAP, Deadline, Tally, load_rotation, merge_cursors, rotate_after, save_rotation
+from ._csv_pending import CsvPending, csvs_wait
 from jobs import ingest_ilostat as ig     # TOC + the production downloader/parser
 
 SOURCE = "ilostat"
@@ -135,6 +135,8 @@ def current_vintage(unit):
 
     Moves when ILO republishes ANY indicator or adds one. One CSV download.
     """
+    if csvs_wait(config.source_dir(SOURCE), SOURCE):
+        return None                                          # replaced files still wait for their CSVs
     rows = _toc(fresh=True)
     if not rows:
         return None
@@ -192,6 +194,9 @@ def update(unit, since) -> Result:
     _fetch_split_map(out_dir)
 
     sidecar = _load(out_dir)
+    pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar),
+                         lambda iid: os.path.join(out_dir, f"{iid}.parquet"))
+    again = set(pending.begin())                             # their CSVs are owed, and the files are not here
     tally = Tally()
     published = 0
     unchanged = 0
@@ -206,13 +211,13 @@ def update(unit, since) -> Result:
     changed: dict = {}
     dl = Deadline(minutes=BUDGET_MIN)
 
-    for ds in _resume_order(rows, load_rotation(out_dir)):
+    for ds in sorted(_resume_order(rows, load_rotation(out_dir)), key=lambda r: _rid(r) not in again):
         iid = ds.get("id")
         if not iid:
             continue
         stamp = ds.get("last.update") or ""
         stored = os.path.join(out_dir, f"{iid}.parquet")
-        if stamp and sidecar.get(iid) == stamp and blob.exists(stored):
+        if stamp and pending.held(iid) == stamp and blob.exists(stored):
             unchanged += 1
             continue
 
@@ -226,8 +231,12 @@ def update(unit, since) -> Result:
         # indicator that never completes - the process dies in it, or publish_file raises out of
         # update() - would leave the bookmark just before it, and every later pass would start on it
         # and die there (review AR-329). Saved before, the next pass starts after it; the indicator
-        # keeps no sidecar stamp and is worked again when the rotation comes round.
-        save_rotation(out_dir, iid)
+        # keeps no sidecar stamp and is worked again when the rotation comes round. An `again` indicator is out of
+        # its turn and moves no bookmark; it left the pending file above, so one that never completes is not first
+        # a second time.
+        if iid not in again:
+            save_rotation(out_dir, iid)
+        pending.forget([iid])                                # process_one writes over the file in place
         try:
             _id, n_rows, _nser, _exp, status, _mn, _mx, _b, _s = ig.process_one(ds)
         except Exception:                                    # noqa: BLE001
@@ -253,9 +262,13 @@ def update(unit, since) -> Result:
         merge_cursors(cursors, stored)
         published += n_rows
         tally.added_unit(n_rows, iid)
-        if stamp:
-            sidecar[iid] = stamp                             # record ONLY after publishing
+        pending.replaced(iid, stamp, changed[iid])           # ONLY after publishing
+        pending.save()                                       # now, or a kill loses what this pass must report
 
+    for iid in sorted(pending.owed):
+        changed[iid] = pending.parts[iid][1]
+        merge_cursors(cursors, os.path.join(out_dir, f"{iid}.parquet"))
+        tally.revised_unit(iid)
     if unchanged:
         print(f"[ilostat] {unchanged}/{len(rows)} indicator(s) unchanged — skipped", flush=True)
     if len(cursors) >= CURSOR_CAP:
@@ -268,19 +281,7 @@ def update(unit, since) -> Result:
     if published == 0:
         published = sum(blob.row_count(os.path.join(out_dir, f))
                         for f in blob.list_parquets(out_dir))
-    last_obs = _observed_newest(changed) or since or None
-    try:
-        res = finalize(tally, published, last_obs, source=SOURCE,
-                       series_cursors=cursors or None)
-    except DefinitiveError as e:
-        if not changed:
-            raise
-        # THE CHANGED SET MUST SURVIVE A STRUCTURAL RAISE (review R1131, the _giant precedent): the
-        # indicators published before one broke are already served and their sidecar stamps have
-        # advanced, so the orchestrator's "partial, no derive" would leave their CSVs stale for good.
-        print(f"[ilostat] finalize raised structural with {len(changed):,} indicator(s) published - "
-              f"returning partial WITH the changed set: {str(e)[:120]}", flush=True)
-        res = Result(status="partial", obs=published, last_obs_date=last_obs,
-                     new_vintage="date-tail", series_cursors=cursors or None, error=str(e))
+    # With indicators to report, a structural break of another one gives `partial` WITH the changed set (review R1131).
+    res = pending.result(tally, published, _observed_newest(changed) or since or None, series_cursors=cursors or None)
     res.changed_keys = changed
     return res

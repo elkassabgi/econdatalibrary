@@ -16,6 +16,19 @@ detect_change() cannot either, because finalize() stamps new_vintage "date-tail"
 equals a flow version (tests/test_imf_direct_pulls_on_unchanged_version.py pins both). Whole
 flows are small enough for this: EER is 14.4 MB and ~10 s.
 
+THE CHANGED SET (run(..., measured=True); 2026-12-23). Without it a pass reports EVERY series of the flow, so every
+pass derives every CSV again, and what the derive budget does not reach goes to csv_retry_queue: 360,302 ids of
+imf_bop, gfsbs, gfscofog, irfcl and pip on 2026-12-23, most of them already current. A measured pass reports only the
+keys whose stored value the merge changed (a new series, a new period, another value), keeps them on an owed mark
+until the orchestrator has recorded the pass (_owed_mark.py), and reads a revision with no added row as ok, not as
+no_change - no_change skips the CSV step, so such a revision used to reach the store and never a user.
+What it does NOT report, because the store does not change: a value that IMF removed (the merge never shrinks, so the
+stored value stays; the count is printed) and an attribute in ingest_imf_direct.NON_IDENTITY (never stored).
+A changed unit code is another key, so it is a new series. A dimension that IMF adds or drops moves EVERY key: the
+new keys would stand beside the old ones, and the catalogue ids would go on serving the old rows. That happened to
+imf_gfssoo_direct on 2026-10-28 (ledger R1725). A measured pass refuses it before the merge. imf_gfssoo_direct itself
+is NOT measured until its keys are repaired: its report would name keys whose ids still resolve to the August rows.
+
 WHY THESE ARE NEW SOURCE IDS: see jobs/ingest_imf_direct.py. IMF retired IFS and
 re-keyed these datasets, and our relay-era crosswalk is uneven (FDI 95.3%,
 APDREO 100%, WHDREO 56%, FAS/WORLD/COFER ~0%). Overwriting the existing imf_<flow>
@@ -24,6 +37,8 @@ first-hand auto-updating data alongside them instead.
 """
 from __future__ import annotations
 
+import dataclasses
+import json
 import os
 import urllib.error
 import urllib.request
@@ -32,10 +47,12 @@ import xml.etree.ElementTree as ET
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from ... import blob, config, merge
-from ...errors import TransientError
+from ... import blob, config, key_form, merge
+from ...errors import DefinitiveError, TransientError
 from ..base import Result
 from ._common import Tally, finalize
+from ._key_hold import KeyHold, tag_changes, words
+from ._owed_mark import ALL, MERGING, OWED, OwedMark
 from jobs import ingest_imf_direct as ing
 
 DEDUP = ("series_key", "obs_date")
@@ -53,21 +70,89 @@ def _flow_version(flow: str) -> "str | None":
     return None
 
 
-def vintage(flow: str) -> "str | None":
+def vintage(flow: str, source_id: str) -> "str | None":
     """Never raises: an undeterminable vintage must not fail the run (update() still
-    does the real work and reports honestly)."""
+    does the real work and reports honestly). A source on a key-form hold sends nothing to IMF, not even this
+    probe; None means that the strategy calls run(), which says the hold."""
     try:
+        if KeyHold(config.source_dir(source_id), source_id).active(ing.pin_signature(source_id)):
+            return None
         v = _flow_version(flow)
     except Exception:                                        # noqa: BLE001
         return None
     return f"{flow}:{v}" if v is not None else None
 
 
-def run(flow: str, agency: str, source_id: str) -> Result:
+def _dims(path: str):
+    """The key dimensions recorded beside a parquet, or None when that cannot be told."""
+    try:
+        raw = blob.read_bytes(path + ".dims.json")
+        dims = json.loads(raw.decode("utf-8"))["key_dims"] if raw is not None else None
+        return list(dims) if isinstance(dims, list) and dims else None
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def _refuse_moved_dims(flow: str, source_id: str, fresh, stage: str, path: str) -> None:
+    """Raise when the pull's keys have other dimensions than the store's (see THE CHANGED SET above). Two checks: the
+    recorded names, and the number of parts of EVERY pulled key. The second needs no record of the pull: a pull that
+    fell back to period slices records none, and the record of an earlier pull can still lie beside the stage."""
+    old, new = _dims(path), _dims(stage)
+    if old is None:
+        print(f"[imf_direct] {flow}: key dimensions not compared (no record beside the store)", flush=True)
+        return
+    parts = {n + 1 for n in pc.unique(pc.count_substring(fresh.column("series_key"), ".")).to_pylist()}
+    if (new is None or new == old) and parts == {len(old)}:
+        return
+    raise DefinitiveError(
+        f"{source_id}: IMF changed the key dimensions of {flow} (added {sorted(set(new or []) - set(old))}, dropped "
+        f"{sorted(set(old) - set(new or old))}; pulled keys have {sorted(parts)} part(s), stored keys {len(old)}) - every "
+        f"such key would be new and the catalogued ids would serve the old rows; NOT merged, existing data kept. Needs "
+        f"a key repair (ledger R1725), never a merge")
+
+
+def _measured_merge(path: str, fresh, mark: OwedMark, prior: dict, owed_keys):
+    """Merge and return (rows, changed): changed is {key: last changed date}, or None when it cannot be told.
+    The mark says "merging" before anything is published; if it cannot be stored, nothing is merged."""
+    if not mark.save(MERGING):
+        raise TransientError(f"{mark.source}: the owed mark could not be stored - nothing merged, existing data kept")
+    try:
+        try:
+            n_rows, _, changed = merge.merge_and_write(path, fresh, mode="merge", dedup_keys=DEDUP,
+                                                       report_changed_keys=True,
+                                                       changed_keys_cap=max(fresh.num_rows, 1))
+        except ValueError as e:
+            if not str(e).startswith("report_changed_keys refused"):
+                raise
+            print(f"[imf_direct] {mark.source}: {e} - plain merge, every key handed over", flush=True)
+            n_rows, _ = merge.merge_and_write(path, fresh, mode="merge", dedup_keys=DEDUP)
+            changed = None
+    except DefinitiveError:
+        mark.restore(prior)                                  # merge refuses before it writes: nothing published
+        raise
+    all_keys = changed is None or owed_keys is ALL
+    owed = ALL if all_keys else set(changed) | owed_keys
+    # a failed save leaves "merging", which hands over every key: too much, never too little
+    mark.save(OWED if (all_keys or owed) else None, owed)
+    return n_rows, changed
+
+
+def run(flow: str, agency: str, source_id: str, measured: bool = False) -> Result:
     tally = Tally()
     out_dir = config.source_dir(source_id)
     path = os.path.join(out_dir, f"{source_id}.parquet")
+    hold, pin = KeyHold(out_dir, source_id), ing.pin_signature(source_id)
+    held = hold.active(pin)
+    if held:                              # a key-form fault that waits for a person: no request to IMF
+        return _held_pass(hold, held, path, measured)
+    record = hold.tags()
     before = blob.row_count(path) if blob.exists(path) else 0
+    # A retired key form is a copy (jobs/imf_direct_key_dims.json): the floor below must not count it. With the
+    # copy of GFS_SOO in it, half of the rows would be about as much as one complete pull.
+    copied = _copied_rows(path, source_id) if before else 0
+    if measured:                          # before anything can return: what does an earlier pass still owe?
+        mark = OwedMark(out_dir, source_id)
+        owes, owed_keys, prior = mark.debt(before - copied)
 
     try:
         ver = _flow_version(flow)
@@ -105,8 +190,9 @@ def run(flow: str, agency: str, source_id: str) -> Result:
         # append. That is harmless to the store - every slice is a full-history read and
         # the merge dedups (series_key, obs_date) with the newer value winning - but an
         # older slice may miss the newest month until the next pull.
+        ing.KEY_REPORT.clear()
         n = ing.pull(flow, agency, source_id, out_path=stage,
-                     min_obs=before // 2, resume_token=ver)
+                     min_obs=(before - copied) // 2, resume_token=ver)
     except urllib.error.HTTPError as e:
         if e.code in (400, 404):
             # Flow id or agency moved. STRUCTURAL — existing rows are kept and the
@@ -114,6 +200,10 @@ def run(flow: str, agency: str, source_id: str) -> Result:
             tally.structural_unit(f"{flow} HTTP {e.code}")
             return finalize(tally, before, _max_date(path), source=source_id)
         raise TransientError(f"{flow}: HTTP {e.code}") from e
+    except ing.KeyFormRefused as e:
+        # Not a retry: the same pull gives the same answer until a person decides. Nothing was
+        # written, the stored rows stay, and the next passes do not ask IMF again (_key_hold.py).
+        raise DefinitiveError(f"{source_id}: {hold.note(hold.place(pin, str(e), refused=True))}") from e
     except Exception as e:                                   # noqa: BLE001
         raise TransientError(f"{flow}: {e!r}") from e
 
@@ -128,17 +218,25 @@ def run(flow: str, agency: str, source_id: str) -> Result:
     # and empty. Re-read what the ingester produced and republish it via
     # merge.merge_and_write, which is atomic, dedups, and is never-shrink.
     fresh = pq.read_table(stage)
-    n_rows, _ = merge.merge_and_write(path, fresh, mode="merge", dedup_keys=DEDUP)
+    now, changes = _tags(record, fresh, path, before)            # read BEFORE the merge: it needs the stored keys
+    if measured:
+        if before:
+            try:
+                _refuse_moved_dims(flow, source_id, fresh, stage, path)
+            except DefinitiveError as e:
+                raise DefinitiveError(f"{source_id}: {hold.note(hold.place(pin, str(e), refused=True))}") from e
+        n_rows, changed = _measured_merge(path, fresh, mark, prior, owed_keys)
+    else:
+        n_rows, _ = merge.merge_and_write(path, fresh, mode="merge", dedup_keys=DEDUP)
     tbl = blob.read_table(path)
-    tally.added_unit(max(0, tbl.num_rows - before), flow)
+    added = max(0, tbl.num_rows - before)
+    if measured and not added and (changed is None or changed):
+        tally.revised_unit(flow)          # stored values changed and no row was added: ok, so the CSVs follow
+    else:
+        tally.added_unit(added, flow)
 
-    cursors = {}
-    for k, d in zip(tbl.column("series_key").to_pylist(),
-                    tbl.column("obs_date").to_pylist()):
-        if d:
-            iso = d.isoformat()
-            if k not in cursors or iso > cursors[k]:
-                cursors[k] = iso
+    # a retired key form is a copy: no cursor, no CSV, not in the count
+    cursors, copied, unfolded = _public_cursors(tbl, source_id)
 
     _carry_dims_sidecar(stage, path)
 
@@ -148,7 +246,153 @@ def run(flow: str, agency: str, source_id: str) -> Result:
         pass
 
     mx = pc.max(tbl.column("obs_date")).as_py()
-    return finalize(tally, tbl.num_rows, mx, source=source_id, series_cursors=cursors)
+    res = finalize(tally, tbl.num_rows - copied, mx, source=source_id, series_cursors=cursors)
+    # THE KEY FORM, before any other change to `res`: every later way out of this function carries it, and the token
+    # of mark.hand_over still goes at the START of the error.
+    res = _with_key_form(res, hold, pin, record, now, changes,
+                         _key_form_faults(flow, source_id, cursors, fresh, unfolded, record, changes))
+    if not measured:
+        return res
+    print(f"[imf_direct] {flow}: {'unknown' if changed is None else format(len(changed), ',')} of {len(cursors):,} "
+          f"stored series changed; at least {max(0, tbl.num_rows - fresh.num_rows):,} stored observation(s) are not in "
+          f"this pull (kept: the merge never shrinks)", flush=True)
+    if changed is None or (owes and owed_keys is ALL):
+        res.changed_keys = dict(cursors)
+    else:
+        res.changed_keys = {**{k: cursors.get(k) for k in owed_keys}, **changed}
+    if not res.changed_keys:
+        return res
+    if res.status == "no_change":         # nothing new, but an earlier pass owes keys: the CSV step must run
+        res.status = "ok"
+        res.error = f"{res.error}; {len(res.changed_keys):,} key(s) owed by an earlier pass"
+    return mark.hand_over(res, ALL if changed is None or owed_keys is ALL else set(res.changed_keys))
+
+
+def _held_pass(hold: KeyHold, held: dict, path: str, measured: bool) -> Result:
+    """The same fault again, without a request to IMF. No row was merged, so no CSV can have gone stale - unless the
+    pass that placed the hold died before its CSV step was recorded: then the keys
+    are handed over again. A measured source knows its debt from the owed mark; the others hand over every key."""
+    text = hold.note(held)
+    print(f"[imf_direct] {hold.source}: not pulled: {text}", flush=True)
+    if held.get("refused"):
+        raise DefinitiveError(f"{hold.source}: {text}")
+    if measured:
+        mark = OwedMark(os.path.dirname(path), hold.source)
+        owes, owed_keys, _ = mark.debt(lambda: blob.row_count(path) if blob.exists(path) else 0)
+        if not owes or not blob.exists(path):
+            return Result(status="partial", error=text, changed_keys={}, merged_rows=0)
+        cursors = _public_cursors(blob.read_table(path, columns=["series_key", "obs_date"]), hold.source)[0]
+        changed = cursors if owed_keys is ALL else {k: cursors.get(k) for k in owed_keys}
+        return mark.hand_over(Result(status="partial", error=text, changed_keys=changed, merged_rows=0), owed_keys)
+    changed: dict = {}
+    if not hold.recorded(held) and blob.exists(path):
+        changed = _public_cursors(blob.read_table(path, columns=["series_key", "obs_date"]), hold.source)[0]
+        print(f"[imf_direct] {hold.source}: the CSV step of the held pass is not recorded - {len(changed):,} key(s) "
+              f"handed over again", flush=True)
+    return Result(status="partial", error=text, changed_keys=changed, merged_rows=0)
+
+
+def _copied_rows(path: str, source_id: str) -> int:
+    """Stored rows under a retired key form. 0, without a read, for a source that has none."""
+    retired = ing.retired_key_dims(source_id)
+    if not retired:
+        return 0
+    n = pc.value_counts(blob.read_table(path, columns=["series_key"]).column("series_key").combine_chunks()).to_pylist()
+    _, copies = key_form.split_retired([x["values"] for x in n], ing.pinned_key_dims(source_id), retired)
+    return sum(x["counts"] for x in n if x["values"] in copies)
+
+
+def _public_cursors(tbl, source_id: str) -> tuple:
+    """({public key: last date}, rows of the retired keys, retired keys not folded yet)."""
+    last: dict = {}
+    ks = tbl.column("series_key").to_pylist()
+    for k, d in zip(ks, tbl.column("obs_date").to_pylist()):
+        if d:
+            iso = d.isoformat()
+            if k not in last or iso > last[k]:
+                last[k] = iso
+    retired = ing.retired_key_dims(source_id)
+    if not retired:
+        return last, 0, []
+    public, copies = key_form.split_retired(list(last), ing.pinned_key_dims(source_id), retired)
+    return ({k: last[k] for k in public}, sum(1 for k in ks if k in copies),
+            key_form.unfolded(last, copies))
+
+
+def _tags(record, fresh, path: str, before: int) -> tuple:
+    """(the tags of this pull or None when they are not complete, {present key: tags} that changed)."""
+    rep = ing.KEY_REPORT
+    now = None if rep.get("tags_incomplete") else rep.get("tags")
+    if now is None:
+        print("[imf_direct] methodology tags not compared (no pin, or slices of an earlier run)", flush=True)
+        return None, {}
+    if not now and not record:
+        return now, {}
+    pulled = {k.partition("~")[0] for k in pc.unique(fresh.column("series_key")).to_pylist()}
+    stored = (set(pc.unique(blob.read_table(path, columns=["series_key"]).column("series_key")).to_pylist())
+              if before else set())
+    return now, tag_changes(record, now, pulled, stored)
+
+
+def _key_form_faults(flow: str, source_id: str, stored_keys, fresh, unfolded, record, changes) -> list:
+    """What is wrong with this source's KEYS after the merge, in words; [] when nothing is.
+
+    The run of 2026-10-28 wrote 343,507 keys that no catalogue id reaches and said `ok` (R1725).
+    Row counts and dates cannot show that. So each run compares the keys it pulled with the keys it
+    did not: a stored key that this pull left out, while the pull has the same series under another
+    form, is a series whose readers stopped getting data.
+
+    And it compares the excluded attributes with the last accepted pull: the id stays the same when IMF
+    changes the methodology of a series, so the run is the only place that can say it."""
+    faults = []
+    twins = key_form.stale_twins(stored_keys, pc.unique(fresh.column("series_key")).to_pylist(),
+                                 ing.pinned_key_dims(source_id, flow))
+    if twins:
+        old, new = min(twins.items())
+        faults.append(f"{len(twins):,} stored key(s) stopped getting data because the same series now "
+                      f"arrives under another key form (e.g. {old} -> {new})")
+    if unfolded:
+        faults.append(f"{len(unfolded):,} stored key(s) of the retired form hold data that their public key has not "
+                      f"(e.g. {unfolded[0]}); run tools/fold_imf_key_form.py")
+    split = {k: t for k, t in changes.items() if len(t) > 1}
+    if split:
+        faults.append(f"{len(split):,} key(s) have two or more variants, "
+                      f"{sum('' not in t for t in split.values()):,} of them without one that keeps the present id "
+                      f"(e.g. {min(split)}: {words(split[min(split)])})")
+    one = min((k for k in changes if k not in split), default=None)
+    if one is not None:
+        faults.append(f"{len(changes) - len(split):,} stored series changed an attribute that is not in the key (e.g. "
+                      f"{one}: {words((record or {}).get(one, ['']))} -> {words(changes[one])}); the public id is the "
+                      f"same, the meaning of its numbers may not be")
+    for f in faults:
+        print(f"[imf_direct] KEY FORM FAULT {source_id}: {f}", flush=True)
+    return faults
+
+
+def _excluded_note() -> str:
+    """The attributes that this pull left out of the keys: name, count, values. "" when there are none."""
+    rep, out = ing.KEY_REPORT, []
+    for a, c in (rep.get("excluded") or {}).items():
+        vals = sorted((rep.get("excluded_values") or {}).get(a, {}).items(), key=lambda x: (-x[1], x[0]))
+        out.append(f"{a} on {c:,} of {rep.get('n_series', 0):,} series ("
+                   + ", ".join(f"{v or 'empty'} {n:,}" for v, n in vals[:5])
+                   + (f", and {len(vals) - 5:,} more values" if len(vals) > 5 else "") + ")")
+    return "excluded attribute " + "; ".join(out) if out else ""
+
+
+def _with_key_form(res: Result, hold: KeyHold, pin: str, record, now, changes: dict, faults: list) -> Result:
+    """The pass's Result with what it saw about the key form: the excluded attributes always, and `partial` with the
+    fault first when there is one. The rows and the cursors stand: only the claim `ok` does not. The tags of the
+    series that changed are NOT recorded: they wait in the hold until a person accepts them."""
+    if now is not None:
+        hold.save_tags({**(record or {}), **{k: t for k, t in now.items() if k not in changes}})
+    err = "; ".join(x for x in (res.error, _excluded_note()) if x)
+    if not faults:
+        hold.clear()
+        return dataclasses.replace(res, error=err or None)
+    text = "; ".join(faults)
+    return dataclasses.replace(res, status="partial", error="; ".join(
+        x for x in (hold.note(hold.place(pin, text, pending=changes)), err) if x))
 
 
 def _carry_dims_sidecar(stage: str, path: str) -> bool:

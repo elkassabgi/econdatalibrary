@@ -178,6 +178,12 @@ UPDATER_ARGS = {"Equals @()", "PlusEquals '--source'", "PlusEquals $t", "PlusEqu
                 "PlusEquals '--force'", "PlusEquals '--desktop-pass'", "PlusEquals $passName", "PlusEquals '--pass-day'",
                 "PlusEquals $passDay"}
 UPDATER_START = "Start-Process -FilePath $pythonExe -ArgumentList (@('-u','-m','updater.run') + $srcArgs)"
+# The second program that it may start, only after the updater: the publish round of the local crawls. Both texts must be
+# exactly these.
+PUBLISH_START = ("Start-Process -FilePath $pythonExe -ArgumentList $pubArgs -WorkingDirectory $repo -WindowStyle Hidden ` "
+                 "-PassThru -RedirectStandardOutput $pubLog -RedirectStandardError ($pubLog + '.err')")
+PUBLISH_ARGS = ("Equals @('-u', '-B', 'tools\\publish_local_crawl.py', '--source', 'all', '--round', '--apply', "
+                "'--max-hours', $pubHours)")
 # The only ways the launcher may start python itself; UPDATER_START is the one that runs the pass. Invoke-PassChild
 # (tools/desktop_pass_plan.ps1) starts what it is given, with a time limit, so it is judged by its text like "&".
 PYTHON_CALLS = (r"(?:&|Invoke-PassChild -LimitSec \d+ -File) \$pythonExe (?:-m updater\.run --pu(?:ll|sh)-state|\$lister(?: --pass (?:\$passName|any))?|\$gate(?: --until-block)?"
@@ -290,7 +296,9 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
         if name:
             ok = name.lower() in known | funcs
             if name.lower() == "start-process":
-                ok = text == UPDATER_START or text.startswith(UPDATER_START + " ")
+                ok = (text == UPDATER_START or text.startswith(UPDATER_START + " ")
+                      or text == PUBLISH_START and 0 < start < int(line)
+                      and [t for _, t in assigned.get("pubArgs", [])] == [PUBLISH_ARGS])
             elif name.lower() == "set-location":
                 ok = text == "Set-Location $repo"
             elif name.lower() == "invoke-passchild":
@@ -330,12 +338,13 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
 # while a value differs, so a launcher change cannot merge without this step.
 # Reviewed: 2026-12-23, round 3 of the T0 switch review (all three files, every line), the text of main ee2856c6d.
 # Rounds 1 and 2 were not a full reading.
-# Reviewed: 2026-12-24, round 27 of the T0 switch review: all four files with the passes after T0 (B39, B43).
+# Reviewed: 2026-12-24, rv_queue: the 22 new lines of PR 409, all after the lock is released.
+# Reviewed: 2026-12-24, round 27 of the T0 switch review: all four files with the passes after T0 (B39, B43) and the publish round.
 LAUNCHER_REVIEWED = {
-    "run_local_heavy.ps1": "a7bf9aacb5b156e519afd7425e4f3c9980eb0434737bfc2656031c074892a260",
+    "run_local_heavy.ps1": "a557d7de81674536e6ce90bbb611c148c6d4f3eab47003e8b59ced3fb1440d4b",
     "cadence_decision.ps1": "41a815b8aea1b1c3bfbd65660c74c1d6eaf1813126a2ab1082858f3fb06da3ac",
     "pass_priority.ps1": "a162790ce7689d73f17f2d0cfb7e9a3372f29ccfc0bcbd7f28df190fc8d5664e",
-    "desktop_pass_plan.ps1": "ed230329945306cff9ed050ddab974e74bdfb20197f968f736e63e65d5228641",
+    "desktop_pass_plan.ps1": "8963de56e19852a6e236a7e2607bb071f4e6e2b008e59f0cd0425a982332c696",
 }
 
 

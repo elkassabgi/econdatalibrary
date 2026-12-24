@@ -168,3 +168,14 @@ jobs:
 
       - name: assistant typecheck
         run: npm run typecheck --prefix assistant
+
+      # THE MCP SERVER (mcp/) had no tests before 1.2.0. A real MCP client calls every tool in
+      # memory against a stubbed fetch: no network, no key, nothing deployed.
+      - name: Install MCP server deps
+        run: npm ci --prefix mcp --no-audit --no-fund
+
+      - name: MCP server tests (node:test)
+        run: npm test --prefix mcp
+
+      - name: MCP server typecheck
+        run: npm run typecheck --prefix mcp

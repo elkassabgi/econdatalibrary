@@ -225,6 +225,13 @@ BROKEN = {
     "block run as code": _then("& ([scriptblock]::Create($x))"),
     "command replaced by a function": _then("function Start-Process { Write-Output 'no' }"),
     "pull in the T0 branch": [(SAYS, SAYS + "\n    & $pythonExe -m updater.run --pull-state")],
+    # the start of the publish round
+    "publish: another program": [("-FilePath $pythonExe -ArgumentList $pubArgs", "-FilePath $other -ArgumentList $pubArgs")],
+    "publish: another folder": [("$pubArgs -WorkingDirectory $repo", "$pubArgs -WorkingDirectory 'D:/old'")],
+    "publish: it waits": [("-PassThru -RedirectStandardOutput $pubLog", "-Wait -PassThru -RedirectStandardOutput $pubLog")],
+    "publish: other arguments": [("'tools\\publish_local_crawl.py', '--source'", "'tools\\other.py', '--source'")],
+    "publish: arguments set again": [("$pub = Start-Process", "$pubArgs = @('-m', 'x')\n            $pub = Start-Process")],
+    "publish: before the updater": _then(T.PUBLISH_START.replace("` ", "`\n")),
 }
 
 
@@ -256,6 +263,17 @@ def test_a_harmless_change_of_the_real_launcher_passes(tmp_path, text):
     p.write_text(_real(tmp_path).replace(THEN, THEN + "\n" + text), encoding="utf-8-sig")
     ok, detail = T.launcher(str(p))
     assert ok, detail
+
+
+@needs_ps
+def test_the_publish_round_is_known_only_after_the_updater(tmp_path):
+    line = "$pubArgs = " + T.PUBLISH_ARGS[len("Equals "):] + "\n" + T.PUBLISH_START.replace("` ", "`\n") + "\n"
+    p = tmp_path / "run.ps1"
+    for src, ok in ((GOOD + line, True), (GOOD.replace(RUN, line + RUN), False), (HEAD + ASK + STOP + SET + BACK + line, False)):
+        p.write_text(src)
+        got, detail = T.launcher(str(p))
+        assert got is ok, detail
+        assert ("a command this does not know: Start-Process" in detail) is not ok, detail
 
 
 @pytest.mark.skipif(not os.environ.get("CI"), reason="only CI must have PowerShell")

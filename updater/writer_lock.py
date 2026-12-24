@@ -30,7 +30,28 @@ LOCK_DIR = os.path.join(ROOT, "logs")
 _START_TOLERANCE_S = 2.0
 
 
+# ONE LOCK PER LOCALLY CRAWLED SOURCE FOR THE WHOLE MACHINE (2026-12-23). LOCK_DIR is this checkout's logs/, so two
+# checkouts would each hold "the" lock. The writers of a local crawl's served objects (tools/publish_local_crawl.py,
+# core.derive_csv, core.upload_r2, tools/derive_one.py) run from the live checkout or from an F: snapshot, so
+# names that start with STORE_LOCK_PREFIX live in the LIVE checkout's logs/ when this machine has one.
+STORE_LOCK_PREFIX = "publish_"
+LIVE_LOGS = r"E:\research\econfindatalibrary\logs"           # tests point it at a temporary folder (tests/conftest.py)
+
+
+def hold_local_crawl(sources, what: str) -> None:
+    """Take the lock of every locally crawled source in `sources` (None or empty = all of them)."""
+    for src in LOCAL_CRAWLS:
+        if not sources or src in sources:
+            hold(STORE_LOCK_PREFIX + src, what)
+
+
+LOCAL_CRAWLS = ("cbs_nl", "gus_dbw")       # equal to updater.orchestrate.FIRSTPASS_DIRS (a test pins it)
+LOCAL_PUBLISH_WORK = r"F:\work\publish_local_crawl"           # receipts and status.json of tools/publish_local_crawl.py
+
+
 def lock_path(name: str) -> str:
+    if name.startswith(STORE_LOCK_PREFIX) and os.path.isdir(LIVE_LOGS):
+        return os.path.join(LIVE_LOGS, f"{name}.lock")
     return os.path.join(LOCK_DIR, f"{name}.lock")
 
 

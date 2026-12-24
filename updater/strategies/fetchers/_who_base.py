@@ -41,7 +41,7 @@ publishes under different dimension codes, an open re-key question. who_hwf was 
 here. who_sdg is 18,902/28,160 because `SDGAIRBOD` returns @odata.count 0 at WHO (9,258 keys).
 Rows WHO no longer serves are KEPT — merge never shrinks — and the empty-indicator gap is
 reported every run rather than silently dropped. SDGAIRBODA (which we also publish) does serve,
-so SDGAIRBOD looks superseded; that is a lead to confirm with WHO, not a fact to act on here.
+but it is age-standardized: another measure, not a successor. More: the docstring of who_sdg.py.
 
 TEXT-VALUE SWITCH (per source, opt-in, empty by default). A row is kept when NumericValue is
 non-null (it always wins). When NumericValue is null, the row is kept ONLY if its IndicatorCode
@@ -72,7 +72,8 @@ import pyarrow as pa
 from ... import blob, config, merge
 from ...errors import TransientError
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after, save_rotation)
+from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, load_rotation, rotate_after,
+                      save_rotation)
 
 BASE = "https://ghoapi.azureedge.net/api"
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com",
@@ -211,7 +212,10 @@ def run(source_id: str, prefix: str, budget_env: str = "WHO_BASE_BUDGET_MIN",
     # interruption keeps everything already merged (R243).
     budget_min = float(os.environ.get(budget_env, "30"))
     dl = Deadline(minutes=budget_min)
-    order = rotate_after(list(indicators), load_rotation(out_dir))
+    # Only what is owed: an indicator that WHO emptied keeps the source partial, so it is due on every run.
+    cycle = RotationCycle(out_dir, indicators, sweep_days=SWEEP_DAYS)
+    order = [c for c in rotate_after(list(indicators), load_rotation(out_dir)) if not cycle.done(c)]
+    capped = False
 
     tally = Tally()
     keys: list[str] = []
@@ -228,9 +232,11 @@ def run(source_id: str, prefix: str, budget_env: str = "WHO_BASE_BUDGET_MIN",
                   f"{dl.elapsed_min():.1f} min — {done}/{len(order)} indicators done, "
                   f"{len(order) - done} deferred to a later pass (resuming after "
                   f"{last_code!r})", flush=True)
+            capped = True
             break
         done += 1
         last_code = code
+        cycle.step(code, tally)
         try:
             d = _get(f"{BASE}/{urllib.parse.quote(code)}")
         except TransientError:
@@ -239,11 +245,12 @@ def run(source_id: str, prefix: str, budget_env: str = "WHO_BASE_BUDGET_MIN",
             continue
         rows = (d or {}).get("value") or []
         if not rows:
-            # WHO lists the indicator but serves no rows for it (e.g. SDGAIRBOD). Recorded and
-            # REPORTED, never silently dropped — our existing rows for it stay, because merge
-            # never shrinks.
+            # WHO lists the indicator but serves no rows for it (e.g. SDGAIRBOD), or answers
+            # 400/404. We publish series of every indicator in this loop, so it is never "no
+            # data": named, partial, and our existing rows stay, because merge never shrinks.
             empty_at_who.append(code)
-            tally.empty_unit(code)
+            tally.missing_unit(source_id, code, "HTTP 400 or 404 at WHO" if d is None
+                               else "WHO answers with 0 rows", held=True)
             time.sleep(RATE)
             continue
         n = 0
@@ -270,6 +277,9 @@ def run(source_id: str, prefix: str, budget_env: str = "WHO_BASE_BUDGET_MIN",
         tally.added_unit(n, code)
         time.sleep(RATE)
 
+    cycle.step(None, tally)
+    if capped:
+        cycle.defer_unvisited(tally, skip_failed=True)
     if last_code:
         save_rotation(out_dir, last_code)
     if empty_at_who:
@@ -281,7 +291,9 @@ def run(source_id: str, prefix: str, budget_env: str = "WHO_BASE_BUDGET_MIN",
               + ", ".join(f"{c} {text_taken[c]:,}" for c in sorted(text_taken)), flush=True)
 
     if not keys:
-        return finalize(tally, before, None, source=source_id)
+        res = finalize(tally, before, None, source=source_id, empty_window_floor=cycle.floor(tally))
+        cycle.settle(tally)
+        return res
 
     tbl = pa.table({"series_key": pa.array(keys, pa.string()),
                     "obs_date": pa.array(dates, pa.date32()),
@@ -295,4 +307,6 @@ def run(source_id: str, prefix: str, budget_env: str = "WHO_BASE_BUDGET_MIN",
         iso = dte.isoformat()
         if k not in cursors or iso > cursors[k]:
             cursors[k] = iso
-    return finalize(tally, n, md, source=source_id, series_cursors=cursors)
+    res = finalize(tally, n, md, source=source_id, series_cursors=cursors, empty_window_floor=cycle.floor(tally))
+    cycle.settle(tally)                      # after the merge: a visited indicator is a stored one
+    return res

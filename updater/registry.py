@@ -185,6 +185,18 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             # at all go to one full_rederive_owed row listing them (R1131, R1137, R1149). The only
             # value; a typo must not silently fall back to the retry queue that cannot drain on r2.
             problems.append(f"{sid}: csv_misses must be 'desktop_owed', got {e.get('csv_misses')!r}")
+        if "csv_ended" in e:
+            # csv_ended: catalogued ids whose part the publisher ended, each a measured and dated claim that the
+            # health gate trusts for UPSTREAM_RECHECK_DAYS (health.ended_csv_ids). Exact ids only; a claim with
+            # no date or no measurement must not excuse a debt.
+            claims = e.get("csv_ended")
+            for c in claims if isinstance(claims, list) and claims else [None]:
+                if not (isinstance(c, dict) and set(c) == {"series_id", "checked", "method"}
+                        and str(c["series_id"]).startswith(f"{sid}:")
+                        and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(c["checked"]))
+                        and len(str(c["method"] or "")) >= 80):
+                    problems.append(f"{sid}: csv_ended must be a list of {{series_id: '{sid}:...', checked: "
+                                    f"'YYYY-MM-DD', method: how it was measured}}, got {str(c)[:120]}")
         if "csv_misses_from" in e:
             # csv_misses_from: '<ISO date or UTC stamp>' HOLDS csv_misses routing OFF while csv_retry_queue holds a
             # row of this source enqueued before it (orchestrate._csv_misses_holds, DESIGN_v2 §7). QUOTED: a bare
@@ -226,7 +238,7 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             # refresh_rows). The reason is shown to users, so it must be a sentence, and NO run may still pick a
             # paused source up (AR-345 finding 5): not the cloud daily (live), not the heavy matrix, not
             # sec-edgar-daily; and the workstation update pass leaves paused sources out of its list
-            # (tools/_list_local_sources.py; tests/test_imf_pause.py runs it). So `run_location: local` may stay
+            # (tools/_list_local_sources.py; tests/test_paused_sources.py runs it). So `run_location: local` may stay
             # beside `paused`: it also says which machine holds the store, and the mirror tools and the T0
             # catalogue reconcile must keep reading that while the source is paused (2026-12-24, imf_imts_direct).
             pz = e.get("paused")
@@ -237,6 +249,15 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             for wf, run in _paused_run_members(workflows_root).items():
                 if sid in run:
                     problems.append(f"{sid}: paused, but {wf} still runs it")
+        if "csv_debt_closed" in e:
+            # {survey or public series: reason} (bls): it may leave the CSV debt unpaid (fetchers/bls._closed_debts: a
+            # survey closes only its series without data, a series id closes itself). A person's
+            # decision, so it needs words: without a reason it would be the silent loss that the debt exists to stop.
+            c = e["csv_debt_closed"]
+            if not (isinstance(c, dict) and c and all(isinstance(k, str) and isinstance(v, str) and len(v.strip()) >= 10
+                                                      for k, v in c.items())):
+                problems.append(f"{sid}: csv_debt_closed must be {{survey or series: reason}}, each reason in words, "
+                                f"got {c!r}")
         if "served_by" in e and e.get("served_by") not in SERVED_BY:
             # `served_by: lane` takes the orchestrator's CSV phase and retry drain OFF a source whose
             # own continuous job serves it (statcan, 2026-09-23). A typo must not silently put a

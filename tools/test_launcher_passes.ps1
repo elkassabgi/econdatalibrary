@@ -53,6 +53,11 @@ class Stub {
             }
             File.Delete(a[1] + ".held"); return 0;
         }
+        if (all.Contains("publish_local_crawl")) {
+            File.AppendAllText(E("STUB_LOG"), "PUBLISH " + all + "\r\n");
+            if (E("STUB_PUB") == "runs") { Thread.Sleep(40000); File.AppendAllText(E("STUB_LOG"), "SLEPT TO ITS END\r\n"); return 0; }
+            return int.Parse("0" + E("STUB_PUB"));
+        }
         if (all.Contains("cutover")) { Console.WriteLine(E("STUB_CUT")); return 0; }
         File.AppendAllText(E("STUB_LOG"), Path.GetFileName(all.Contains("updater.run") ? "UPDATER" : a[0]) + " " + all + " |over=" + E("AQUEDUCT_BUDGET_MIN_OVERRIDE") +
             "|run=" + E("AQUEDUCT_RUN_BUDGET_MIN") + "|backend=" + E("AQUEDUCT_BACKEND") + "\r\n");
@@ -247,6 +252,25 @@ if (-not $Case -or $Case -eq 'code') {
     Invoke-Launcher $r 'ok' '2' @()
     Check 'no exit code: 125, unknown and not good, never 124' ('' + $rc + ' ' + (Say-Rec (Rec $r 'small')) + ' rc=' + (Rec $r 'small').rc) ('125 ' + $day + ' done=True end=done good=False stopped= starts=1 rc=unknown')
     Check 'no exit code: said, no stamp, lock given back' ('' + ($out -match 'updater exit code: UNKNOWN') + ' ' + (Test-Path (Join-Path $r 'logs\local_heavy.last_success')) + ' ' + (Test-Path (Join-Path $r 'logs\local_heavy.lock'))) 'True False False'
+}
+if (-not $Case -or $Case -eq 'publish') {
+    # the publish round: started after the lock is given back, not waited for, and an end at once is read
+    foreach ($c in @(@('0', 'False False'), @('3', 'True False'), @('nohandle', 'False True'), @('runs', 'False False'))) {
+        $r = New-Place ('publish_' + $c[0]) 8
+        if ($c[0] -eq 'nohandle') {
+            $f = Join-Path $r 'tools\run_local_heavy.ps1'; $l = [IO.File]::ReadAllText($f); $a = '            $null = $pub.Handle'
+            if (($l -split [regex]::Escape($a)).Count -ne 2) { throw ('not found once: ' + $a) }
+            [IO.File]::WriteAllText($f, $l.Replace($a, 'while (Get-Process -Id $pub.Id -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 50 }'), (New-Object Text.UTF8Encoding($true)))
+        }
+        $env:STUB_PUB = $c[0] -replace 'nohandle', '0'
+        Invoke-Launcher $r 'ok' '2' @()
+        $env:STUB_PUB = ''
+        $at = @([regex]::Matches($out, '(?m)^\[(\d\d:\d\d:\d\d)\] (?:local publish started|done )') | ForEach-Object { [TimeSpan]::Parse($_.Groups[1].Value) })
+        $took = if ($at.Count -eq 2) { ($at[1] - $at[0]).TotalSeconds } else { -999 }; if ($took -lt 0) { $took += 86400 }
+        Check ('publish, ' + $c[0] + ': one start with 2 h, after the updater') ('' + [regex]::Matches($calls, 'PUBLISH .*--source all --round --apply --max-hours 2').Count + ' ' + ($calls.IndexOf('UPDATER') -lt $calls.IndexOf('PUBLISH'))) '1 True'
+        Check ('publish, ' + $c[0] + ': what is said, and the pass keeps its own code') ('' + ($out -match 'LOCAL PUBLISH FAILED AT ONCE, exit code 3') + ' ' + ($out -match 'LOCAL PUBLISH ENDED AT ONCE, exit code UNKNOWN') + ' ' + $rc + ' ' + (Rec $r 'small').good) ($c[1] + ' 0 True')
+        if ($c[0] -eq 'runs') { Check 'publish, runs: the launcher does not wait for it' ('' + ($took -ge 9 -and $took -le 30) + ' ' + (Test-Path (Join-Path $r 'logs\local_heavy.lock'))) 'True False' }
+    }
 }
 if (-not $Case -or $Case -eq 'crash') {
     # a crash in a unit, a power cut, a refused start

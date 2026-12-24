@@ -93,6 +93,12 @@ def main() -> int:
                 cur[0] = iso
             if iso > cur[1]:
                 cur[1] = iso
+    from jobs import ingest_imf_direct as ing
+    from updater import key_form
+    _public, _copies = key_form.split_retired(list(span), *ing.key_forms(a.source))
+    if _copies:
+        print(f"NOT catalogued: {len(_copies):,} key(s) of the retired key form, a copy of the public series")
+        span = {k: span[k] for k in _public}
     print(f"series: {len(span):,}")
 
     # --- titles ------------------------------------------------------------------------

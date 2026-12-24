@@ -316,12 +316,16 @@ def test_a_body_over_the_ceiling_is_booked_too_big_and_not_fetched_again(tmp_pat
     assert res.status == "partial" and "p1" not in (res.changed_keys or {})
     assert "too big for the runner (not fetched, not served): 1 [p1]" in res.error
     capsys.readouterr()
-    for vintage in ("v1", "v2"):                             # not even when the publisher republishes
+    # The booking belongs to ONE release: a new release may fit, so it is judged once, booked again under its own
+    # vintage, and then left alone.
+    for vintage, asked in (("v1", False), ("v2", True), ("v2", False)):
         now.add(days=20)
         seen = []
         res = _run(tmp_path, _cat(["p1", "z1"], vintage=vintage), fetch, fetched=seen)
-        assert "p1" not in seen and res.status == "partial"
+        assert ("p1" in seen) is asked and res.status == "partial", (vintage, seen)
         assert "too big for the runner (not fetched, not served): 1 [p1]" in capsys.readouterr().out
+        row = _state(tmp_path)["p1"]
+        assert row["status"] == "too_big" and row["too_big_vintage"] == vintage and row["vintage"] == "v0"
 
 
 def test_a_too_big_row_is_still_selected_by_the_ordering_without_the_opt_in():

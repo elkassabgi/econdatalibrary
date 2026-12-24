@@ -425,6 +425,18 @@ function Stop-PassProcess {
     return 'runs'
 }
 
+function Get-PassEarlyEnd {
+    <#
+      .SYNOPSIS
+      How did a program that was just started end? 'runs' = it still runs after $Seconds; its code as text; 'unknown' = it
+      ended and Windows gave no code. The caller reads the handle directly after the start.
+    #>
+    param([System.Diagnostics.Process] $Process, [int] $Seconds)
+    if (-not $Process.WaitForExit($Seconds * 1000)) { return 'runs' }
+    if ($null -eq $Process.ExitCode) { return 'unknown' }
+    return ('' + $Process.ExitCode)
+}
+
 function Update-PassWatch {
     <#
       .SYNOPSIS

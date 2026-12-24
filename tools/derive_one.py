@@ -148,6 +148,9 @@ def main() -> int:
               f"needs the #part split convention")
         return 0
 
+    from updater import writer_lock
+    if sid.split(":", 1)[0] in writer_lock.LOCAL_CRAWLS:       # tools/publish_local_crawl.py replaces these objects
+        writer_lock.hold_local_crawl([sid.split(":", 1)[0]], "tools/derive_one.py")
     key = "series/" + urllib.parse.quote(sid, safe="") + ".csv"
     # plan step 1: the CSV store - R2 before T0, the self-hosted blob store after it (it used R2Blob()
     # directly, which after T0 is refused). head_meta is R2's head shape on both stores.
