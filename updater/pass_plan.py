@@ -33,9 +33,33 @@ def load_settings(path: str = SETTINGS) -> dict:
         s = json.load(fh)
     zone(s)
     for part, key in (("small", "start"), ("small", "end"), ("second", "start"), ("second", "publish_later_since"),
-                      ("big", "start"), ("big", "end"), ("backup", "starts")):
+                      ("big", "start"), ("big", "end"), ("backup", "starts"), ("backup", "first_start"),
+                      ("backup", "last_start"), ("backup", "end_by")):
         dt.datetime.strptime(s[part][key], "%H:%M")
+    why = backup_window_fault(s["backup"])
+    if why:
+        raise ValueError(f"configs/desktop_passes.json: {why}")
     return s
+
+
+def backup_window_fault(b: dict) -> str:
+    """Why the measured time of the backup does not fit its hours, or "". The same rule as Get-PassSettings
+    (tools/desktop_pass_plan.ps1): the big pass ends 15 min or more before last_start, and a backup that starts at
+    last_start is ready by end_by. Not measured (null): nothing to compare."""
+    t = b.get("minutes")
+    if t is None:
+        return ""
+
+    def after_midnight(key):
+        h, m = map(int, b[key].split(":"))
+        return h * 60 + m - (1440 if h >= 12 else 0)           # an hour of the evening
+    if after_midnight("starts") - t - b["margin_minutes"] + 15 > after_midnight("last_start"):
+        return (f"backup.minutes = {t}: the big pass would end less than 15 min before backup.last_start "
+                f"({b['last_start']}), so no backup would start")
+    if after_midnight("last_start") + t > after_midnight("end_by"):
+        return (f"backup.minutes = {t}: a backup that starts at backup.last_start ({b['last_start']}) would end after "
+                f"backup.end_by ({b['end_by']})")
+    return ""
 
 
 def zone(settings: dict):

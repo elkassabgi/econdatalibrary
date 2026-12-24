@@ -294,6 +294,21 @@ def test_without_a_pass_nothing_changes(tmp_path, monkeypatch, capsys, units_fil
     assert "STEP LIMIT" not in out and "CLOSED" not in out and "desktop pass" not in out
 
 
+@pytest.mark.parametrize("minutes,fault", [(None, ""), (5, "no backup would start"), (10, "no backup would start"), (25, ""),
+                                           (30, ""), (31, "after backup.end_by"), (40, "after backup.end_by")])
+def test_a_measured_backup_time_leaves_room_for_the_backup(tmp_path, minutes, fault):
+    """The big pass ends at 02:00 - T - 30 min and the runner starts nothing from 01:20 on: a short T would mean no backup."""
+    s = json.loads(open(P.SETTINGS, encoding="ascii").read())
+    s["backup"]["minutes"] = minutes
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps(s), encoding="ascii")
+    if not fault:
+        assert P.load_settings(str(path))["backup"]["minutes"] == minutes
+    else:
+        with pytest.raises(ValueError, match=fault):
+            P.load_settings(str(path))
+
+
 # ---- planted faults: each must change an answer above ----------------------------------------------------------------
 FAULTS = {
     "the UTC day": ('return now.astimezone(zone(settings)).date().isoformat()', 'return now.date().isoformat()',

@@ -36,7 +36,7 @@
     "report_unfinished_after_nights": 3
   },
   "backup": {
-    "_about": "minutes = how long the backup of T0 item B7 takes, measured. null = not measured: the big pass ends at big.end. A number: it ends at starts - minutes - margin_minutes.",
+    "_about": "minutes = how long the backup of T0 item B7 takes, measured. null = not measured: the big pass ends at big.end. A number: it ends at starts - minutes - margin_minutes. That end must be 15 min or more before last_start, and last_start + minutes not later than end_by; if not, no pass starts and the heartbeat says why.",
     "starts": "02:00",
     "minutes": null,
     "margin_minutes": 30,

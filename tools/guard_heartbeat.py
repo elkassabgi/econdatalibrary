@@ -523,7 +523,13 @@ def _desktop_verdicts(records, now, settings=None, units=None) -> dict:
     if not cutover.is_cut_over():
         return out
     from updater import pass_plan                            # noqa: PLC0415
-    settings = settings or pass_plan.load_settings()
+    if settings is None:
+        try:
+            settings = pass_plan.load_settings()
+        except (OSError, ValueError, KeyError) as e:
+            # the launcher refuses the same file, so no pass runs: said now, not after red_hours (the mail prints 160 characters)
+            why = "no pass starts: " + (str(e).replace("configs/", "") or type(e).__name__)
+            return {**out, "desktop_pass_small_problem": why, "desktop_pass_big_problem": why}
     units = pass_plan.read_units(DESKTOP_PASS_UNITS) if units is None else units
     since = pass_plan.clock(units["since"], "00:00", settings) if units.get("since") else None
     for name in ("small", "big"):
@@ -564,7 +570,7 @@ def _desktop_pass_problem(body, now) -> "str | None":
         if step is None or (now - step).total_seconds() > limit:
             why.append(f"LONG STEP: the running pass opened or closed no unit for {DESKTOP_PASS_STEP_MAX_H:.0f} h, or "
                        f"has no record of its steps (last: {rec.get('step_utc')})")
-    return "; ".join(why) or None
+    return "; ".join(dict.fromkeys(why)) or None
 
 
 GUS_DBW_DIR = os.path.join(ROOT, "data", "clean_full", "gus_dbw")

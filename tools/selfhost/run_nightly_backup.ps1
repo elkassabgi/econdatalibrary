@@ -59,9 +59,6 @@ if (Test-Path (Join-Path $logs 'nightly_backup.STOP')) { exit 0 }
 
 . (Join-Path $root 'tools\desktop_pass_plan.ps1')                  # the settings and the Chicago clock
 $cfg = Get-PassSettings -Path (Join-Path $root 'configs\desktop_passes.json')
-foreach ($k in 'first_start', 'last_start', 'end_by') {
-    if ("$($cfg.backup.$k)" -notmatch '^([01]\d|2[0-3]):[0-5]\d$') { throw "configs/desktop_passes.json: backup.$k is not HH:MM" }
-}
 $zone = Get-PassTimeZone -Name $cfg.timezone
 $shift = [TimeSpan]::Zero
 if ($NowUtc) { $shift = (ConvertTo-PassUtc $NowUtc) - [DateTime]::UtcNow }

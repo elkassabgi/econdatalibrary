@@ -273,6 +273,22 @@ def test_a_starved_daily_source_makes_the_beat_red_by_name(monkeypatch):
     assert "cannot be read" in out["desktop_pass_starved_problem"]
 
 
+def test_a_refused_settings_file_is_said_at_once_with_its_reason(monkeypatch, tmp_path):
+    """A measured backup time that leaves no room for the backup: the launcher starts no pass, and the mail prints why."""
+    from updater import pass_plan
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+    s = json.loads(open(pass_plan.SETTINGS, encoding="ascii").read())
+    s["backup"]["minutes"] = 5
+    (tmp_path / "s.json").write_text(json.dumps(s), encoding="ascii")
+    real = pass_plan.load_settings
+    monkeypatch.setattr(pass_plan, "load_settings", lambda: real(str(tmp_path / "s.json")))
+    out = gh._desktop_verdicts({"small": _good(1), "second": None, "big": _good(1)}, NOW, units=OLD)
+    for name in ("small", "big"):
+        why = out[f"desktop_pass_{name}_problem"]
+        assert why.startswith("no pass starts: ") and why.endswith("no backup would start") and len(why) <= 160, why
+    assert gh._desktop_pass_problem({"desktop_pass": _rec(), **out}, NOW).count("no pass starts") == 1
+
+
 def test_the_desktop_pass_record_is_read_from_the_pass_s_own_files(monkeypatch, tmp_path):
     from updater import writer_lock
     files = {k: str(tmp_path / k) for k in ("lock", "step")}
