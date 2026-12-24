@@ -516,7 +516,8 @@ def test_no_replaced_edition_and_no_note_is_normal_and_silent(live, there):
     s = br.backup(root=live["root"], sources=br.live_sources(), live=True, writers_stopped=True, min_free=FREE,
                   log=said.append)
     br.restore(set_dir=s, into=str(live["tmp"] / "restored"), min_free=FREE, log=said.append)
-    assert not any("superseded" in x or "unrecorded" in x or "ATTENTION" in x for x in said)
+    assert not any("superseded" in x or "unrecorded" in x or "ATTENTION" in x for x in said
+                   if not x.startswith("Clear files/")), "that line belongs to DO NOT SERVE, not to the folders"
     assert last_line(live["root"])["result"] == "OK" and br.status(live["root"], 30, lambda *_: None) is True
     assert not {"_superseded", "unrecorded"} & set(os.listdir(live["tmp"] / "restored" / "files"))
 
@@ -532,17 +533,35 @@ def test_a_file_that_comes_during_the_wait_for_the_lock_is_in_the_set(live, monk
     assert {f["path"] for f in br.read_manifest(night(live))["files"] if "path" in f} == {*FOLDERS[role][1], "late"}
 
 
-@pytest.mark.parametrize("fault", ["cannot be listed", "cannot be read", "a link", "the copy is damaged"])
-def test_a_replaced_edition_that_cannot_be_saved_stops_the_backup(live, monkeypatch, fault):
-    folder = plant_editions(live)
+def test_replaced_editions_that_are_gone_give_one_line_and_no_alarm(live):
+    folder, said = plant_editions(live), []
+
+    def run():
+        said.clear()
+        br.backup(root=live["root"], sources=br.live_sources(), live=True, writers_stopped=True, min_free=FREE,
+                  log=said.append)
+        return [x for x in said if "ATTENTION: the last set has replaced editions" in x]
+    assert run() == [] and run() == []
+    os.rename(folder, live["tmp"] / "moved")
+    assert len(run()) == 1 and last_line(live["root"])["result"] == "OK"
+    assert br.status(live["root"], 30, lambda *_: None) is True
+    assert run() == [], "the last set has none now"
+
+
+@pytest.mark.parametrize("fault, path, why", [
+    ("cannot be listed", "planted_b/", "PermissionError"), ("cannot be listed", "/", "PermissionError"),
+    ("cannot be read", "planted_b/other/2025-01.parquet", "PermissionError"), ("a link", "link", "a link")])
+def test_a_replaced_edition_that_cannot_be_saved_is_loud_and_the_set_is_made(live, monkeypatch, capsys, fault, path, why):
+    """The databases of the night are worth more than one entry of a small folder: the set is made without it."""
+    folder, patch, said = plant_editions(live), pytest.MonkeyPatch(), []
     if fault == "cannot be listed":
         real = os.scandir
 
         def scandir(p):
-            if str(p).endswith("planted_b"):
+            if str(p).endswith("_superseded" if path == "/" else "planted_b"):
                 raise PermissionError(13, "planted", str(p))
             return real(p)
-        monkeypatch.setattr(br.os, "scandir", scandir)
+        patch.setattr(br.os, "scandir", scandir)
     elif fault == "a link":
         if os.name == "nt":
             import _winapi  # noqa: PLC0415
@@ -555,19 +574,47 @@ def test_a_replaced_edition_that_cannot_be_saved_stops_the_backup(live, monkeypa
         def copy(src, dst, tick, whole=False):
             if "planted_b" not in str(src):
                 return real_copy(src, dst, tick, whole)
-            if fault == "cannot be read":
-                raise PermissionError(13, "planted", str(src))
-            got = real_copy(src, dst, tick, whole)
+            pathlib.Path(dst).write_bytes(b"half")
+            raise PermissionError(13, "planted", str(src))
+        patch.setattr(br, "copy_hashed", copy)
+    try:
+        s = br.backup(root=live["root"], sources=br.live_sources(), live=True, writers_stopped=True, min_free=FREE,
+                      log=said.append)
+    finally:
+        patch.undo()
+    m, line = json.loads(pathlib.Path(s, br.MANIFEST).read_text()), last_line(live["root"])
+    assert m["left_out"] == {"superseded": [{"path": path, "why": why}]}, "the manifest names what is missing"
+    assert line["result"] == "OK" and line["left_out"] == {"superseded": 1}
+    gone = {"/": set(EDITIONS), "link": set()}.get(path, {n for n in EDITIONS if n.startswith(path)})
+    assert {f["path"] for f in m["files"] if "path" in f} == set(EDITIONS) - gone
+    assert set(os.listdir(os.path.join(s, "files"))) == {f["name"][6:] for f in m["files"] if f["name"][:6] == "files/"}, \
+        "no half copy is left in the set"
+    assert len([x for x in said if f"ATTENTION: {br.LEFT_OUT}" in x]) == 1
+    assert "planted_b" not in "".join(said) + json.dumps(line), "the log of the night names no source"
+    said.clear()
+    br.restore(set_dir=s, into=str(live["tmp"] / "restored"), min_free=FREE, log=said.append)
+    (loud,) = [x for x in said if f"ATTENTION: {br.LEFT_OUT}" in x]
+    assert json.dumps(path) in loud, "the restore says which files are missing"
+    monkeypatch.setenv(br.ROOT_SETTING, live["root"])
+    capsys.readouterr()
+    assert br.main(["status", "--json"]) == 1
+    out = capsys.readouterr().out
+    assert json.loads(out)["alarms"] == ["files_left_out"] and "planted_b" not in out
+
+
+def test_a_copy_of_an_edition_that_reads_back_differently_stops_the_backup(live, monkeypatch):
+    plant_editions(live)
+    real_copy = br.copy_hashed
+
+    def copy(src, dst, tick, whole=False):
+        got = real_copy(src, dst, tick, whole)
+        if "planted_b" in str(src):
             pathlib.Path(dst).write_bytes(b"x" * got[0])
-            return got
-        monkeypatch.setattr(br, "copy_hashed", copy)
-    want = {"cannot be listed": "cannot be read", "cannot be read": "could not be copied", "a link": "a link",
-            "the copy is damaged": "reads back differently"}[fault]
-    with pytest.raises(br.Failed, match=want) as e:
+        return got
+    monkeypatch.setattr(br, "copy_hashed", copy)
+    with pytest.raises(br.Failed, match="reads back differently"):
         night(live)
-    line = last_line(live["root"])
-    assert line["result"] == "FAILED" and folders(live["root"]) == []
-    assert "planted_b" not in str(e.value) + line["why"], "a line of the tool names no source"
+    assert last_line(live["root"])["result"] == "FAILED" and folders(live["root"]) == []
 
 
 def test_the_replaced_editions_count_for_the_free_space(live, monkeypatch):
@@ -810,6 +857,7 @@ def test_a_licence_removal_after_the_backup_is_reported_before_anything_is_serve
     assert br.main([*args, "--into", str(rig["tmp"] / "r2")]) == 4
     out = capsys.readouterr().out
     assert "DO NOT SERVE" in out and "planted_b" not in out, "a removed source is never named"
+    assert "Clear files/_superseded/ and files/unrecorded/ of the same sources too" in out
 
 
 @pytest.mark.parametrize("set_has_log", [True, False])
@@ -964,7 +1012,8 @@ def test_status_is_an_alarm_when_a_night_was_skipped(live, monkeypatch):
     assert any("older than" in s for s in said)
 
 
-CODES = {"no_set", "too_old", "damaged", "future", "value_check_missing", "last_run_not_ok", "not_removed", "not_configured",
+CODES = {"no_set", "too_old", "damaged", "future", "value_check_missing", "files_left_out", "last_run_not_ok",
+         "not_removed", "not_configured",
          "folder_unreadable", "log_unreadable"}
 
 

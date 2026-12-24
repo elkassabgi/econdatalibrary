@@ -18,7 +18,11 @@ WHAT A BACKUP SET HOLDS (one folder, <root>/set-<UTC stamp>-<kind>/):
                       state and notes under the writer lock, so with --live after the cutover both are of one moment.
                       Of these two folders each file is in the set, numbered. The manifest has its sha256 and its path;
                       restore puts it back under that path in files/_superseded/ and files/unrecorded/. No such folder,
-                      or an empty one, is normal: nothing is said.
+                      or an empty one, is normal: nothing is said. (Only when the last set had replaced editions and
+                      now there are none, one line says so: nothing deletes them.) An entry that cannot be saved
+                      (it cannot be read, it is a link) does not cost the night its databases: the set is made
+                      without it, the manifest names it (left_out), the run says so loudly, status is an alarm
+                      until a set has every file, and restore names what the set lacks.
   manifest.json       size, sha256, row counts and times of each file. Written last: no manifest = no backup.
 It does NOT hold the blob store's content files (objects/, content-addressed, never changed after they are written)
 or the parquet store. The off-machine backup copies those as plain files.
@@ -42,8 +46,13 @@ set never takes the place of a good one; status names it.
 
 status --json prints one line for another program: ok, newest_utc, good, damaged, last_run {utc, result} and alarms.
 It never holds a folder, a set name or a path. What was not read is null, not 0. The alarm codes are fixed: no_set,
-too_old, damaged, future, value_check_missing, last_run_not_ok, not_removed, not_configured, folder_unreadable,
-log_unreadable. The exit codes are those of status.
+too_old, damaged, future, value_check_missing, files_left_out, last_run_not_ok, not_removed, not_configured,
+folder_unreadable, log_unreadable. The exit codes are those of status.
+
+PURGES. A source that is removed lives in these places of a set too: the databases, the two folders above
+(files/_superseded/ and files/unrecorded/ of a restore) and the value check's record. The live _superseded/<source>/ and
+the source's notes in unrecorded/ belong on the list of places that a purge clears. <STATE_DIR>/_superseded (old state
+files of updater/run.py) is another folder and is not in a set.
 
 RULE FOR BlobStore.gc(). A set holds the blob index, not the content files. gc() removes a content file that no key names
 any more, after 24 hours by default. Nothing runs gc() today. Before anyone does, its grace must be longer than the age
@@ -107,6 +116,7 @@ VALUE_CHECK_IN_SET = "value_check."          # flat in files/, because a set has
 # Folders that are saved with every file in them: role -> the folder's name in a restore. In the set a file is
 # files/<role>.<number>, and the manifest has its path in the folder.
 FOLDERS = {"superseded": "_superseded", "unrecorded": "unrecorded"}
+LEFT_OUT = "THE SET DOES NOT HOLD EVERY FILE OF THE FOLDERS superseded AND unrecorded"
 NUMBERED = re.compile(rf"files/({'|'.join(FOLDERS)})\.\d+")
 SET_NAME = re.compile(r"^set-(\d{8}T\d{6}Z)-(nightly|pinned|copy)$")
 PARTIAL, EXPIRED = ".partial", ".expired"
@@ -441,7 +451,7 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
             partial = final + PARTIAL
             plain = _plain_files(sources, parquets)
             need = sum(_db_bytes(p) for _r, _n, p in dbs) + sum(os.path.getsize(p) for _n, p in plain)
-            need += sum(size for role in FOLDERS for _n, _p, size in every_file(sources.get(role), role))
+            need += sum(size for role in FOLDERS for _n, _p, size in every_file(sources.get(role))[0])
             free = free_bytes(root)
             log(f"to copy {need / GB:.2f} GB; free {free / GB:.1f} GB; {min_free / GB:.0f} GB must stay free")
             if free - need < min_free:
@@ -461,7 +471,9 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
             until = started + lock_wait
             if stop_at is not None:
                 until = min(until, stop_at - work_s)
-            files = []
+            files, left_out = [], {}
+            last = sets(root)[:1] if live else []
+            had = bool(last) and any(f["name"].startswith("files/superseded.") for f in read_manifest(last[0])["files"])
             with (waiting_writer_lock(until) if live else contextlib.nullcontext()):
                 locked = time.monotonic()
                 for role, _n, path in dbs:
@@ -478,13 +490,22 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
                     files.append({"name": f"files/{name}", "bytes": n, "sha256": sha})
                 # Listed again: the wait for the lock can be hours, and each file that is there now belongs in the set.
                 for role in FOLDERS:
-                    for i, (rel, path, _s) in enumerate(every_file(sources.get(role), role), 1):
+                    found, bad = every_file(sources.get(role))
+                    if role == "superseded" and had and not found and not bad:
+                        log("ATTENTION: the last set has replaced editions (_superseded), and now there are none. Nothing "
+                            "deletes them: look where they are before the older sets expire")
+                    for i, (rel, path, _s) in enumerate(found, 1):
                         name = f"files/{role}.{i:06d}"
+                        copy = os.path.join(partial, *name.split("/"))
                         try:
-                            n, sha = copy_hashed(path, os.path.join(partial, *name.split("/")), tick)
-                        except OSError as e:             # the text of the error would name a source
-                            raise Failed(f"a file of the folder {role} could not be copied ({type(e).__name__})") from None
+                            n, sha = copy_hashed(path, copy, tick)
+                        except OSError as e:
+                            _forget(copy)
+                            bad.append({"path": rel, "why": type(e).__name__})
+                            continue
                         files.append({"name": name, "path": rel, "bytes": n, "sha256": sha})
+                    if bad:
+                        left_out[role] = bad
                 for role, name, path in dbs:
                     t0 = time.monotonic()
                     src = (catalog_path.connect_path(path, write=False, timeout=120)
@@ -510,12 +531,15 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
             total = sum(f["bytes"] for f in files)
             seconds = time.monotonic() - started
             write_json(os.path.join(partial, MANIFEST), {
-                "tool": TOOL, "kind": kind, "started_utc": outcome["utc"], "live": live, "files": files,
+                "tool": TOOL, "kind": kind, "started_utc": outcome["utc"], "live": live, "files": files, "left_out": left_out,
                 "bytes": total, "seconds": round(seconds, 1), "lock_seconds": round(locked, 1)})
             os.rename(partial, final)
             made = False
             outcome.update(result="OK", set=os.path.basename(final), bytes=total, seconds=round(seconds, 1))
             log(f"OK {final}: {total / GB:.2f} GB in {seconds:.0f} s (sources read for {locked:.0f} s)")
+            if left_out:                                 # the counts only: the manifest has the names
+                outcome["left_out"] = {k: len(v) for k, v in left_out.items()}
+                log(f"ATTENTION: {LEFT_OUT}: {outcome['left_out']}. The manifest names each one (left_out)")
             missing = value_check_missing(files) if live or sources.get("value_check") else []
             if missing:
                 outcome["value_check_missing"] = missing
@@ -562,28 +586,30 @@ def _plain_files(sources: dict, parquets: bool) -> list[tuple[str, str]]:
     return out
 
 
-def every_file(folder: str | None, role: str) -> list[tuple[str, str, int]]:
-    """(path in the folder with /, full path, bytes) of EVERY file at any depth, in one fixed order; [] when the folder
-    is not there. What cannot be listed or copied as a plain file stops the backup: it is never left out in silence."""
-    out = []
+def every_file(folder: str | None) -> tuple[list[tuple[str, str, int]], list[dict]]:
+    """((path in the folder with /, full path, bytes) of EVERY file at any depth, in one fixed order; {path, why} of each
+    entry that is not in that list: a path that ends with / is a folder with all that is in it, and "/" is the whole
+    folder). Two empty lists when the folder is not there."""
+    out, bad = [], []
 
     def walk(at: str, rel: str) -> None:
-        for e in sorted(os.scandir(at), key=lambda e: e.name):
-            st = e.stat(follow_symlinks=False)
+        try:
+            entries = [(e, e.stat(follow_symlinks=False)) for e in sorted(os.scandir(at), key=lambda e: e.name)]
+        except OSError as e:
+            bad.append({"path": rel or "/", "why": type(e).__name__})
+            return
+        for e, st in entries:
             if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise Failed(f"there is a link in the folder {role}: a backup does not follow it")
-            if stat.S_ISDIR(st.st_mode):
+                bad.append({"path": rel + e.name, "why": "a link"})
+            elif stat.S_ISDIR(st.st_mode):
                 walk(e.path, f"{rel}{e.name}/")
             elif stat.S_ISREG(st.st_mode) and plain_path(rel + e.name):
                 out.append((rel + e.name, e.path, st.st_size))
             else:
-                raise Failed(f"the folder {role} has an entry that a restore cannot put back")
+                bad.append({"path": rel + e.name, "why": "a name or kind that a restore cannot put back"})
     if folder and os.path.lexists(folder):
-        try:
-            walk(folder, "")
-        except OSError as e:                             # the text of the error would name a source
-            raise Failed(f"the folder {role} cannot be read ({type(e).__name__})") from None
-    return out
+        walk(folder, "")
+    return out, bad
 
 
 def plain_path(path) -> bool:
@@ -781,6 +807,8 @@ def examine(root: str, max_age_hours: float) -> tuple[dict, list[tuple[str, str]
         if missing:
             alarms.append(("value_check_missing", "the newest set does not hold the record of the value check: "
                                                   f"{', '.join(missing)}"))
+        if m.get("left_out"):
+            alarms.append(("files_left_out", f"the newest set: {LEFT_OUT} (left_out in its manifest)"))
         age = (utcnow() - newest).total_seconds() / 3600
         if age < 0:
             alarms.append(("future", "the newest set is from the future: a clock was or is wrong, its age is not known"))
@@ -904,6 +932,8 @@ def restore(*, set_dir: str, into: str, removal_log: str | None = None, min_free
             os.makedirs(into, exist_ok=True)
         raise
     log(f"OK restored {m['bytes'] / GB:.2f} GB into {into} in {time.monotonic() - t0:.0f} s")
+    if m.get("left_out"):
+        log(f"ATTENTION: {LEFT_OUT}. An older set can have them. Missing: {json.dumps(m['left_out'])}")
     missing = value_check_missing(m["files"])
     if missing:
         log(f"ATTENTION: THIS SET DOES NOT HOLD THE RECORD OF THE VALUE CHECK: {', '.join(missing)}. Without it no lost "
@@ -912,6 +942,8 @@ def restore(*, set_dir: str, into: str, removal_log: str | None = None, min_free
     if removals != CLEAN:
         log("DO NOT SERVE this restore before each line that the live licence-removal log has and "
             f"files/{licence_targets.REMOVAL_LOG} does not have is applied again: the backup still holds that data")
+        log("Clear files/_superseded/ and files/unrecorded/ of the same sources too: they can hold rows and series ids of a "
+            "removed source, and the steps for the databases do not reach them")
     if removals == "NOT CHECKED":
         log("The live log was not given or is not there, so nobody knows whether something was removed. A person must "
             "find that out first (the log does not exist before the first removal after the cutover)")
