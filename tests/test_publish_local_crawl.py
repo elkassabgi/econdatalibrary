@@ -1291,6 +1291,9 @@ def test_the_time_model_takes_the_slowest():
     assert f("B", 10 ** 9) == 1200 and f("B", 2 * 10 ** 9) == 2400, "its own time, not the rate of a file of 10 MB"
     assert f("x", 10 ** 9) == pytest.approx(p.UNMEASURED_S + 1200) and f("x", 10 ** 7) == pytest.approx(p.UNMEASURED_S + 120)
     assert p.time_model([big])("x", 10 ** 9) == p.UNMEASURED_S + p.UNMEASURED_S_PER_GB
+    f = p.time_model([], {"A": {"seconds": 21600, "bytes": 1000}, "L": {"seconds": 21600, "bytes": 10 ** 8}})
+    assert f("A", 1000) == f("L", 10 ** 8) == 21600, "a table that stood still"
+    assert f("B", 1000) == p.time_model([])("B", 1000) and f("C", 10 ** 8) == p.time_model([])("C", 10 ** 8), "not the others"
     assert p.margin(60) == 900 and p.margin(7200) == 3600
 
 

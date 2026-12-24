@@ -1007,14 +1007,15 @@ def margin(need_s: float) -> float:
     return max(900.0, need_s / 2)
 
 
-def time_model(receipts: list):
+def time_model(receipts: list, slow: "dict | None" = None):
     """f(table, bytes) = the seconds that the table will take, from the PUBLISHED receipts. A table that was measured: its own
     last time, more if the file grew. Another one: the slowest of the last 200 small files + the slowest seconds per byte of
     the last 200 files that have a tenth of its size or more. (A small file spends its time on other things than bytes: its
-    rate would keep a large table waiting for ever.) No such file: the guess."""
+    rate would keep a large table waiting for ever.) No such file: the guess. `slow`: {table: seconds and bytes} of tables
+    that came too late for their write; it counts for these tables only, because one stall says nothing about the others."""
     runs = [r for r in receipts if r["state"] == "PUBLISHED" and r.get("seconds") and r.get("bytes")]
     small = [r["seconds"] for r in runs if r["bytes"] < SMALL_BYTES][-200:]
-    fixed, own = max(small, default=UNMEASURED_S), {r["table"]: r for r in runs}
+    fixed, own = max(small, default=UNMEASURED_S), {**{r["table"]: r for r in runs}, **(slow or {})}
 
     def need(tid: str, size: int) -> float:
         if tid in own:
@@ -1321,7 +1322,7 @@ def main(argv=None, *, store=None, until: float | None = None) -> int:
     old = (now_utc() - dt.timedelta(days=SLOW_DAYS)).isoformat(timespec="seconds")
     slow = {t: x for t, x in (status.get("slow") or {}).items() if x["utc"] > old} if a.round else {}
     status["slow"] = slow
-    seconds_of, too_long, late, no_gap = time_model(past + [{**x, "table": t, "state": "PUBLISHED"} for t, x in slow.items()]), 0, "", []
+    seconds_of, too_long, late, no_gap = time_model(past, slow), 0, "", []
     if a.round and a.apply and todo:                                  # `status` keeps the old value: only a killed run leaves this one
         write_json(status_path, {**status, "catalogue_waits": True})
     step_s = (status.get("catalogue_s") or UNMEASURED_CATALOGUE_S) if a.round else 0.0       # it comes after the last table
