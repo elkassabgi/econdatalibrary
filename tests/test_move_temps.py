@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import time
 
 import pytest
 
@@ -96,6 +97,67 @@ def test_the_hold_must_stand_and_no_program_may_run(env, monkeypatch):
     monkeypatch.setattr(T, "command_lines", lambda: [])
     os.remove(env.t / "logs" / "STOP_DISPATCH")
     assert env.run("--apply") == 2 and env.here() == {*TEMPS, *KEPT}
+
+
+def sb3(env, age=0):
+    """SB3: the two files of the switch are not there, the four marks are."""
+    logs = env.t / "logs"
+    for n in ("STOP_DISPATCH", "local_heavy.DONE"):
+        os.remove(logs / n)
+    for n in M.PAUSED:
+        (logs / f"{n}.PAUSED").write_text("")
+        t = time.time() - age * 60
+        os.utime(logs / f"{n}.PAUSED", (t, t))
+    return logs
+
+
+def test_sb3_asks_for_the_four_marks_in_place_of_the_two_files(env):
+    sb3(env, M.PAUSE_MAX_MIN - 1)
+    assert env.run("--apply") == 2 and env.here() == {*TEMPS, *KEPT}
+    assert env.run("--pause") == 0 and env.here() == {*TEMPS, *KEPT}
+    assert env.run("--pause", "--apply") == 0 and env.here() == set(KEPT)
+
+
+@pytest.mark.parametrize("name", M.PAUSED)
+@pytest.mark.parametrize("fault", ["missing", "old", "future"])
+def test_one_mark_that_does_not_hold_stops_the_step(env, name, fault):
+    mark = sb3(env) / f"{name}.PAUSED"
+    if fault == "missing":
+        os.remove(mark)
+    else:
+        t = time.time() + (600 if fault == "future" else -60 * M.PAUSE_MAX_MIN)
+        os.utime(mark, (t, t))
+    assert env.run("--pause", "--apply") == 2 and env.here() == {*TEMPS, *KEPT}
+
+
+def test_a_mark_that_goes_during_the_step_stops_the_rest(env, monkeypatch):
+    logs, real = sb3(env), M.move
+
+    def move(*a):
+        r = real(*a)
+        os.remove(logs / "gus_dbw.PAUSED")
+        return r
+    monkeypatch.setattr(M, "move", move)
+    assert env.run("--pause", "--apply") == 1 and len(env.here()) == len(TEMPS) + len(KEPT) - 1
+
+
+@pytest.mark.parametrize("lock", ["local_heavy.lock", "statcan_writer.lock"])
+def test_sb3_still_stops_at_a_lock_and_at_a_program(env, monkeypatch, lock):
+    logs = sb3(env)
+    (logs / lock).write_text("")
+    assert env.run("--pause", "--apply") == 2
+    os.remove(logs / lock)
+    monkeypatch.setattr(T, "command_lines", lambda: [(5, "python jobs/ingest_cbs_nl.py")])
+    assert env.run("--pause", "--apply") == 2 and env.here() == {*TEMPS, *KEPT}
+
+
+def test_the_marks_are_those_of_the_guard():
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "machine",
+                           "RELAUNCH_GUARD.ps1.workstation-copy"),
+              encoding="utf-8", errors="replace") as f:
+        ps1 = f.read()
+    assert set(M.PAUSED) <= set(re.findall(r"(?m)^\s*@\{ n = '(\w+)'", ps1)), "the guard names its jobs in another way"
+    assert int(re.search(r"\$PAUSE_MAX_MIN = (\d+)", ps1).group(1)) == M.PAUSE_MAX_MIN
 
 
 def test_refused_after_the_flag_and_with_a_wrong_place(env, monkeypatch):

@@ -369,6 +369,16 @@ def test_an_ahead_file_of_a_cloud_store_goes_the_same_way(env, monkeypatch):
     env.is_whole(k)
 
 
+@pytest.mark.parametrize("name", ["999_Retired_Upstream", "999_RETIRED_upstream"])
+@pytest.mark.parametrize("known", [False, True])
+def test_a_held_file_is_refused_by_name(env, monkeypatch, capsys, name, known):
+    """Also when a later change puts its store on the list of programs."""
+    if known:
+        monkeypatch.setitem(T.PROGRAMS, "cso", ("ingest_cso_ireland",))
+    env.list(env.row(CBS, store="clean_full/cso", name=name))
+    assert env.run("--apply") == 2 and "held" in capsys.readouterr().out
+
+
 def test_the_store_where_R2_is_wrong_cannot_be_on_the_list(env):
     k = "clean_full/edgar_13f/OTHERMANAGER2/period=2013q3/OTHERMANAGER2.parquet"
     env.pair(k)

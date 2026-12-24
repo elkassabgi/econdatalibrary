@@ -387,9 +387,9 @@ def write_lists(out: str, mode: str, sv: dict, lines: dict) -> None:
                 [{**r, **keep.get(r["key"], {})} for r in rows if r["key"] in need])
 
 
-def holds(data: str) -> list:
+def holds(data: str, need=("STOP_DISPATCH", "local_heavy.DONE")) -> list:
     logs = os.path.join(os.path.dirname(os.path.abspath(data)), "logs")
-    out = [f"logs/{n} is absent (the writers are not held, S1/S4)" for n in ("STOP_DISPATCH", "local_heavy.DONE")
+    out = [f"logs/{n} is absent (the writers are not held, S1/S4)" for n in need
            if not os.path.exists(os.path.join(logs, n))]
     return out + [f"logs/{n} is present (a writer runs)" for n in ("local_heavy.lock", "statcan_writer.lock")
                   if os.path.lexists(os.path.join(logs, n))]

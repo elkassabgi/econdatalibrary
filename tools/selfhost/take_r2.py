@@ -77,6 +77,8 @@ PROGRAMS = {                                             # store -> the programs
     "fed_board": ("ingest_fed_board",),
     "unctad_ciocgeaia": ("restamp_period_end", "ingest_unctad_ds"),
 }
+# Files that no list may take, in lower case, with the reason.
+HELD = {"clean_full/cso/999_retired_upstream": "held: both versions are needed until its own repair is done"}
 EVERY = ("mirror_sync", "updater")                       # they can write each store
 MAY_WAIT = ("cbs_nl", "istat", "statcan")                # their old files may wait below data/; the others are evidence
 IN_PLACE = ("istat",)                                    # its program writes into the file: a link is no second copy
@@ -140,6 +142,9 @@ def load_list(path: str, sha: str) -> list:
     for i, r in enumerate(rows, 2):
         root, _, st = r["store"].partition("/")
         parts = r["name"].split("/")
+        held = HELD.get(f"{r['store']}/{r['name']}".lower())
+        if held:
+            raise K.Refused(f"row {i}: {r['store']}/{r['name']} is {held}")
         if root not in K.ROOTS or st not in PROGRAMS:
             raise K.Refused(f"row {i}: only parquets of {', '.join(PROGRAMS)} can be on this list")
         if any(p in ("", ".", "..") or "\\" in p or ":" in p for p in parts):
