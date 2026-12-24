@@ -20,7 +20,7 @@ Design rules (ARCHITECTURE.md s3, STRATEGY.md):
     the page advertises distribution as "metadata only" and the JSON-LD omits any
     downloadable distribution + sets isAccessibleForFree accordingly -- we never
     imply we redistribute restricted data.
-  - sameAs carries Hugging Face / Zenodo placeholders (spokes); our own domain is
+  - no sameAs is emitted for a mirror that does not exist; our own domain is
     the canonical landing URL.
   - No fabricated metadata. Every field traces to the DB or catalog.json. Fields
     we don't have are simply omitted.
@@ -248,12 +248,6 @@ SITEMAP_EXTRA = [
     ("contact.html", "yearly"),
 ]
 
-# sameAs spokes. Per-source HF/Zenodo handles are not yet minted, so we emit a
-# deterministic *placeholder* slug under the org accounts. Marked as placeholder
-# in the visible page; in JSON-LD they are valid absolute URLs (sameAs hints).
-HF_ORG = "https://huggingface.co/datasets/econdatalibrary"
-ZENODO_COMMUNITY = "https://zenodo.org/communities/econdatalibrary"
-
 # Permanent dataset DOI (Zenodo, mirrors hfdatalibrary's 10.5281/zenodo.19501604
 # pattern). EMPTY until the deposit is published under Ahmed's Zenodo account —
 # while empty, the cite page renders URL-only citations (no placeholder text).
@@ -328,6 +322,22 @@ FREQ_ISO = {
 }
 
 TODAY = date.today().isoformat()
+
+# Sources whose publisher prints a mark in place of a number. The CSV leaves those rows out, so the
+# source page must say it (api/worker/src/valueMarks.ts puts the same text into metadata.json).
+with open(os.path.join(HERE, "value_marks.json"), encoding="utf-8") as _fh:
+    VALUE_MARKS = json.load(_fh)
+
+
+def value_marks_html(sid):
+    """The "Publisher's marks" section of a source page, or "" for a source not in the file."""
+    vm = VALUE_MARKS.get(sid)
+    if not vm:
+        return ""
+    rows = "".join(f"<dt>{esc(m['mark'])}</dt><dd>{esc(m['meaning'])}</dd>" for m in vm["marks"])
+    return (f'<h2>Publisher’s marks</h2>\n<p>{esc(vm["note"])}</p>\n<dl class="kv">{rows}</dl>\n'
+            f'<p>Marks and meanings are the publisher’s own: '
+            f'<a href="{esc(vm["definitions_url"])}">definitions</a>.</p>')
 
 # Dates beyond this are treated as data sentinels (9999-12-31, year 6016, ...) and excluded
 # from temporalCoverage so we never publish corrupt coverage.
@@ -1023,6 +1033,37 @@ SUBTITLE_SUPPRESS = frozenset({
 })
 
 SOURCE_SUBTITLES = {
+    # --- Added 2026-12-23 ------------------------------------------------------------
+    # The derived lead of these large sources was the title of one of their tables or a list of dimension
+    # labels: Statistics Canada was headed "CIMT; Period of immigration by first official language spoken",
+    # Statistics Netherlands "Verzorgingshuizen; per provincie, 1995", the EIA "Texas; California; Louisiana".
+    # That text is the page title, the search-engine title and the catalog card. Each line below names the
+    # producer's own database or releases, and claims no coverage that the page does not show.
+    "statcan": "Statistics Canada data tables, by table number",
+    "cbs_nl": "StatLine tables of Statistics Netherlands, in Dutch and in English — current and historical",
+    "bfs": "STAT-TAB tables of the Swiss Federal Statistical Office (table titles in German)",
+    "dst": "StatBank Denmark tables, one file for each table",
+    "ssb": "StatBank Norway tables, one file for each table",
+    "statfin": "StatFin database tables of Statistics Finland, one file for each table",
+    "hagstofa": "Statistics Iceland database tables, one file for each table",
+    "stat_estonia": "Statistics Estonia database tables, one file for each table",
+    "stat_latvia": "Official statistics of Latvia — database tables, one file for each table",
+    "stat_slovenia": "SiStat database tables of the Statistical Office of Slovenia, one file for each table",
+    "istat": "Istat data warehouse — official statistics of Italy, one file for each data flow",
+    "ksh_stadat": "STADAT summary tables — official statistics of Hungary",
+    "cso": "Official statistics of Ireland — CSO tables",
+    "eia": "U.S. and international energy statistics — petroleum, natural gas, electricity and coal",
+    "fed_board": ("Financial accounts (Z.1), interest rates (H.15), money stock (H.6), industrial production (G.17) "
+                  "and other Federal Reserve releases"),
+    "ecb": "Euro exchange rates, ECB key interest rates, EURIBOR and euro area government bond yields",
+    "boe": "Bank of England statistical database — interest rates, money, lending and exchange rates",
+    "noaa": "Climate summaries of weather stations — monthly and annual",
+    "un_wpp": "World Population Prospects — population estimates and projections by country and variant",
+    "unsdg": "Indicators of the UN Sustainable Development Goals by country",
+    "census": "U.S. Census Bureau economic indicators, international trade and international population data",
+    "norgesbank": "Norges Bank statistics — financial and monetary series of Norway",
+    "epu": "Economic Policy Uncertainty indexes by country, from newspaper coverage",
+    "etr": "Ecological Threat Report — ecological risk indicators by country",
     # --- Added 2026-07-31 ------------------------------------------------------------
     # These 16 sources carry NO human series titles at all: their `title` column holds the
     # raw key, so the derived fallback could only emit code dumps like
@@ -1563,6 +1604,93 @@ REG_META = load_registry_meta()
 PAUSED = {sid: m["paused"] for sid, m in REG_META.items() if m["paused"]}
 
 
+def load_publisher_citations(path=None):
+    """{source_id: entry}: the citation each publisher asks for, with the page it was read on.
+    An entry without that page, or with nothing to say, is refused: a citation is read, never remembered."""
+    path = path or os.path.join(HERE, "publisher_citations.json")
+    with open(path, encoding="utf-8") as f:
+        table = json.load(f)["sources"]
+    for sid, e in table.items():
+        bad = [k for k in ("read_url", "read_on") if not e.get(k)]
+        says = {k for k in e if e[k]} & {"citation", "name", "attribution", "note"}
+        if bad or not says or set(e) - {"citation", "name", "attribution", "terms_url", "note", "read_url", "read_on", "last_update"}:
+            raise ValueError(f"publisher_citations.json: {sid}: missing {bad}, nothing to say, or unknown key")
+        # The date of the last update that the publisher states is in ONE place, `last_update`.
+        for k in ("citation", "attribution"):
+            if "{last_update}" in e.get(k, ""):
+                e[k] = e[k].replace("{last_update}", e["last_update"])
+    return table
+
+
+PUBLISHER_CITATIONS = load_publisher_citations()
+
+LIBRARY_CLAUSE = "Compiled and redistributed by the Elkassabgi Data Library."
+FAO_NOTE = ('FAO asks for two dates in this citation: the year of its last update, after "FAO.", and the day of your '
+            'download, before the address ("Accessed on 5 March 2027").')
+# FAO closed these datasets; the FAO dataset that feeds them now (updater/strategies/fetchers/_faostat_maps/*.json). The
+# notes of ga, gb, ge and qp are in publisher_citations.json; the ended ones are in updater/discontinued.yaml.
+FAO_MOVED = {"fao_ep": "Pesticides Use", "fao_gr": "Emissions from Crops", "fao_gy": "Emissions from Crops",
+             "fao_qa": "Crops and livestock products", "fao_ql": "Crops and livestock products"}
+
+# Words in a stored citation that describe our own work, not the publisher's data. Each is removed or said
+# plainly; the catalogue text itself is a separate, reviewed write.
+_CITATION_CLEANUPS = [
+    (re.compile(r"International Monetary Fund(?:\s+[-—]|,)\s+(?=International Monetary Fund\b)"), ""),
+    (re.compile(r"\s*\((?:IMF, )?direct(?: from api\.imf\.org)?\)"), ""),
+    (re.compile(r";\s*direct from api\.imf\.org(?=\))"), ""),
+    (re.compile(r", one of the four flows the former MFS dataset was split into"), ""),
+    (re.compile(r"Retrieved directly from the IMF SDMX API \(api\.imf\.org\)\."),
+     "Retrieved from https://www.imf.org/en/data."),
+    (re.compile(r"RETRIEVED VIA Our World In Data's republication of the CPI \((https://[^\s)]+)\), not from "
+                r"transparency\.org directly\. TI's CPI datasets are CC BY 4\.0 and OWID's republication is CC BY 4\.0\."),
+     r"Retrieved from the copy of Our World in Data (\1). Licence: CC BY 4.0."),
+    (re.compile(r"Redistributed by the Elkassabgi Data Library under written permission granted \d{4}-\d\d-\d\d; "
+                r"non-commercial use, attribution required\."),
+     "Non-commercial use, attribution required. " + LIBRARY_CLAUSE),
+]
+
+
+def public_citation(text):
+    """A stored citation without the words that describe our own work (_CITATION_CLEANUPS)."""
+    for rx, new in _CITATION_CLEANUPS:
+        text = rx.sub(new, text)
+    return text
+
+
+def fao_dataset(name):
+    """The dataset part of an FAOSTAT source name, "<dataset> (domain XX)", from its three stored forms; else None."""
+    m = re.search(r"\(FAO\)\s+—\s+FAOSTAT, (.+)$", name) or re.match(r"FAOSTAT -- (.+), Food and Agriculture ", name)
+    if m:
+        return m.group(1)
+    m = re.match(r"FAOSTAT \(Food and Agriculture [^)]*\) - domain (\w+)(?: \((.+)\))?$", name)
+    return (f"{m.group(2)} (domain {m.group(1)})" if m.group(2) else f"domain {m.group(1)}") if m else None
+
+
+def source_citation(rec, stored=None):
+    """The citation of a source that has data to download here, producer first:
+    1. FAOSTAT and UNCTADstat: the form those publishers ask for, with the name of the dataset. One credit line
+       is shared by up to 97 UNCTAD sources, so without the dataset a reader cannot tell what was used;
+    2. the stored citation, without the words about our own work;
+    3. the required credit line word for word (or the name of the source), its address, and this library.
+    Until 2026-12-23 a page with no stored citation showed none (129 of 321 pages)."""
+    home = f" Retrieved from {rec['homepage']}." if rec.get("homepage") else ""
+    if rec["id"].startswith("fao_") and fao_dataset(rec["name"]):
+        # FAO's page of dataset OA states another licence version (CC BY 3.0 IGO), so 4.0 is not written there
+        licence = "" if rec["id"] == "fao_oa" else "Licence: CC-BY-4.0. "
+        return (f"FAO. FAOSTAT: {fao_dataset(rec['name'])}. {rec.get('homepage') or 'https://www.fao.org/faostat/en/'} "
+                f"{licence}{LIBRARY_CLAUSE}")
+    if rec["id"].startswith("unctad_") and rec.get("subtitle"):
+        code = re.search(r"/dataviewer/(US\.\w+)$", rec.get("homepage") or "")
+        # a subtitle can run on into its first series ("... annual (2015=100) - All food (Growth rate ...")
+        dataset = re.sub(r"(\(2015=100\)| - Annual) - .*$", r"\1", rec["subtitle"].split("; ")[0]).rstrip("….")
+        dataset += f" ({code.group(1)})" if code else ""
+        return f"United Nations Trade and Development Data Hub (UNCTADstat). {dataset}.{home} {LIBRARY_CLAUSE}"
+    if stored:
+        return public_citation(stored)
+    lead = " ".join((rec.get("attribution") or rec.get("name") or "").split()).rstrip(".")
+    return f"{lead}.{home} {LIBRARY_CLAUSE}" if lead else None
+
+
 def load_discontinued(path=None):
     """{source_id: entry} from updater/discontinued.yaml - archival copies, served frozen (see discontinued_rows).
 
@@ -1952,6 +2080,17 @@ TOPIC_LABELS = {
     # made the Trade topic show one Australian retail series (owner-reported).
     "trade": "Retail Trade",
 }
+# Labels the fallback above made out of unmapped tags, which stood beside the real group in the topic filter
+# ("Agriculture" and "Agriculture & Food"). None = not a topic at all.
+TOPIC_MERGE = {
+    "Agriculture": "Agriculture & Food",
+    "Climate": "Environment & Climate",
+    "Economy": "Macroeconomics",
+    "Housing": "Housing & Real Estate",
+    "Italy": None,
+    "Sdg": "Development Indicators",
+    "Wellbeing": "Society & Well-Being",
+}
 _TOPIC_WARNED = set()
 
 # Source-level topics: most sources carry NO per-series category tags, so a
@@ -2075,7 +2214,8 @@ def topic_labels(cats):
             if c not in _TOPIC_WARNED:
                 _TOPIC_WARNED.add(c)
                 print(f"  WARNING: unmapped topic tag {c!r} -> fallback {label!r} (add to TOPIC_LABELS)")
-        if label not in out:
+        label = TOPIC_MERGE.get(label, label)
+        if label and label not in out:
             out.append(label)
     return sorted(out)
 
@@ -2099,6 +2239,17 @@ def _collapse_repeated_name_suffix(name):
     return name
 
 
+def _public_name(name):
+    """Display-level only: the name without how WE fetch the source ("direct from api.imf.org", "(IMF, direct)"),
+    and without a producer written twice in a row. A dataset code in the same parenthesis stays."""
+    if not name:
+        return name
+    out = re.sub(r"\s*\((?:IMF, direct|direct from [\w.]+)\)", "", name)
+    out = re.sub(r";\s*direct from [\w.]+(?=\))", "", out)
+    out = re.sub(r"^(.+?) — \1 — ", r"\1 — ", out)
+    return out.strip() or name
+
+
 def build_record(sid, src, lic, roll, side, s5=None):
     """Assemble everything we know about one dataset from the registry + sidecar.
     Returns a plain dict; downstream renderers never touch the DB again.
@@ -2106,7 +2257,12 @@ def build_record(sid, src, lic, roll, side, s5=None):
     processing) baked into the series rows."""
     s5 = s5 or {}
     if src.get("name"):
-        src = dict(src, name=_collapse_repeated_name_suffix(src["name"]))
+        src = dict(src, name=_public_name(_collapse_repeated_name_suffix(src["name"])))
+    # What the publisher asks for wins over the stored text (catalog/publisher_citations.json).
+    own = PUBLISHER_CITATIONS.get(sid) or {}
+    src = dict(src, **{k: own[k] for k in ("name", "attribution", "terms_url") if own.get(k)})
+    if src.get("attribution"):
+        src["attribution"] = public_citation(src["attribution"])
     license_id = src.get("license_id")
     lrow = lic.get(license_id, {})
     # TWO independent gates, and the page needs both. `license.reservable` says the LICENCE
@@ -2195,14 +2351,20 @@ def build_record(sid, src, lic, roll, side, s5=None):
         # canonical, og:url, schema.org Dataset.url, the Croissant url, the visible
         # "Canonical landing" row and the sitemap <loc>.
         "page_url": site_url(f"{sid}.html"),
-        "hf_url": f"{HF_ORG}-{sid}",
-        "zenodo_url": ZENODO_COMMUNITY,
         # Task#5 series-tier metadata (producer-first citation + honest caveats).
         "description_key": s5.get("description_key") or [],
         "description_processing": s5.get("description_processing"),
         "citation_short": s5.get("citation_short"),
-        "citation_long": s5.get("citation_long"),
+        "citation_long": own.get("citation") or s5.get("citation_long"),
+        "citation_note": own.get("note"),
     }
+    # A source with nothing to download here gets no composed citation: there is no file of ours to cite.
+    if not own.get("citation") and reservable and not rec["not_yet_served"]:
+        rec["citation_long"] = source_citation(rec, rec["citation_long"] or rec["citation_short"])
+        if sid.startswith("fao_") and not rec["citation_note"]:
+            rec["citation_note"] = FAO_NOTE + (
+                f' FAO has closed this dataset. New values come from its dataset "{FAO_MOVED[sid]}"; a series that FAO no '
+                'longer publishes stops at its last value.' if sid in FAO_MOVED else "")
     return rec
 
 
@@ -2254,7 +2416,7 @@ def jsonld_creator(rec):
     WAS WRONG: `creator = {"name": rec["name"]}` on all 203 pages, but `rec["name"]`
     is the whole producer-plus-dataset string, so fao_ge published a creator
     organisation literally named "Food and Agriculture Organization of the United
-    Nations (FAO) — FAOSTAT, Emissions — Agriculture: Energy Use (domain GE)".
+    Nations (FAO) — FAOSTAT, Emissions — Agriculture: ... (domain GE)".
     WHY IT MATTERED: Dataset Search reads `creator` as the producer and groups /
     attributes datasets by it; a per-dataset "organisation" name groups nothing.
     split_name() already isolates the producer segment for the <title> work, and
@@ -2378,8 +2540,9 @@ def dataset_jsonld(rec, page_desc=None):
     if rec.get("citation_long") or rec.get("citation_short"):
         obj["citation"] = rec.get("citation_long") or rec.get("citation_short")
 
-    # sameAs spokes (our domain is canonical; HF + Zenodo are mirrors/DOIs).
-    obj["sameAs"] = [rec["hf_url"], rec["zenodo_url"]]
+    # No sameAs. Until 2026-12-23 every page gave search engines a Hugging Face dataset and a Zenodo
+    # community as the same dataset; both addresses answered 404 (checked 2026-12-23), so neither exists.
+    # Add one only for a copy that is online.
 
     # distribution: ONLY for reservable sources do we advertise a download.
     # Non-reservable -> metadata-only catalog entry; we never imply re-serve.
@@ -3064,6 +3227,9 @@ def render_dataset_page(rec):
             f'<div class="mval">{v}</div></div>' for k, v in cov_rows)
         body.append(f'<div class="metrics">{cards}</div>')
 
+    if rec["reservable"] and not nys and value_marks_html(rec["id"]):
+        body.append(value_marks_html(rec["id"]))
+
     body.append("<h2>Licensing &amp; provenance</h2>")
     body.append(f'<dl class="kv">{kv(lic_rows)}</dl>')
 
@@ -3072,6 +3238,11 @@ def render_dataset_page(rec):
         cite = rec["citation_long"] or rec["citation_short"]
         body.append("<h2>How to cite</h2>")
         body.append(f'<div class="citation-block"><p>{esc(cite)}</p></div>')
+        if rec.get("citation_note"):
+            body.append(f'<p class="proc">{esc(rec["citation_note"])}</p>')
+        if rec["reservable"] and not nys:
+            body.append('<p class="proc">Cite the publisher and this library. Add the series id and the date of your '
+                        'download. Publishers revise their data, so keep the file that you used.</p>')
         if rec["description_processing"]:
             body.append(f'<p class="proc"><b>Processing:</b> {esc(rec["description_processing"])}</p>')
 
@@ -3397,8 +3568,8 @@ def index_nys_claims(n_nys, nys_note):
          '<h2 class="section-title">Every source licensed for re-hosting</h2>'),
         ("<p>Every dataset here is served from our store",
          "<p>Each of these datasets is served from our store"),
-        ("Licensed for re-hosting, with Python and R clients ready to go.</p>",
-         "Licensed for re-hosting, with Python and R clients ready to go." + esc(nys_note) + "</p>"),
+        ('Licensed for re-hosting, with <a href="api.html#clients">Python and R examples</a>.</p>',
+         'Licensed for re-hosting, with <a href="api.html#clients">Python and R examples</a>.' + esc(nys_note) + "</p>"),
         ("we simply don't list it — no dead-end pages, no teasers. The moment a publisher grants permission, its "
          "data appears here as a full download.</p>",
          "we simply don't list it — no teasers. A listed source that the API does not serve yet is marked “not yet "
@@ -3445,12 +3616,13 @@ def render_index(records, generated):
          "We only list sources whose license permits re-hosting; anything we can't "
          "redistribute isn't catalogued at all — never silently served."),
         ("How do I cite a series?",
-         "Every series and every bundle ships a producer-first citation (the "
-         "original statistical agency first, the library second). Download bundles "
-         "are snapshot-pinned so a citation reproduces the exact data."),
+         "Every series file names its producer and license (the "
+         "original statistical agency first, the library second). Add the date of "
+         "your download, and keep the file: publishers revise their data, and "
+         "the library serves the current version."),
         ("Is there an API?",
-         "Yes — a free REST API for search, metadata, series CSV, and reproducible "
-         "bundles, plus an MCP server that lets AI assistants query the library "
+         "Yes — a free REST API for search, metadata, series CSV, and bundle "
+         "manifests, plus an MCP server that lets AI assistants query the library "
          "directly with licenses and citations attached."),
         ("Which languages are supported?",
          "Six (English, Arabic, Spanish, French, Russian, Chinese) using only the "
@@ -3606,7 +3778,7 @@ a.tile-link .tile-go{display:inline-block;margin-top:.9rem;color:var(--blue);fon
 <section class="hero">
   <div class="container">
     <h1>Economic Data Library: Free <span>Economic &amp; Financial</span> Data</h1>
-    <p class="subtitle">Free, research-grade macro &amp; financial data — one namespace over the world's statistical sources. Every series carries its license, provenance, and producer-first citation. Reproducible, snapshot-pinned, and <strong>continuously updated</strong>.</p>
+    <p class="subtitle">Free, research-grade macro &amp; financial data — one namespace over the world's statistical sources. Every series carries its license, provenance, and producer-first citation. One id for each series, documented sources, <strong>continuously updated</strong>.</p>
 
     <div class="stats-bar">
       <div class="stat-item">
@@ -3644,7 +3816,7 @@ a.tile-link .tile-go{display:inline-block;margin-top:.9rem;color:var(--blue);fon
       <div class="feature-text">
         <h2>What is this?</h2>
         <p>A single, citable library over __N__ economic and financial data sources — national statistical offices, central banks, international organizations, trade, development, energy, and research datasets.</p>
-        <p>Every series lives in one namespace (<code>source:series:geography</code>), resolves over a free REST API, and ships with its license, attribution requirements, and a producer-first citation. Bundles are snapshot-pinned so your results reproduce exactly.</p>
+        <p>Every series lives in one namespace (<code>source:series:geography</code>), resolves over a free REST API, and ships with its license, attribution requirements, and a producer-first citation. Publishers revise their data, so keep the file that you used in a paper.</p>
         <p>Everything in the library is real, downloadable data — if we can’t host a source, we don’t list it.</p>
         <p>No subscription. No paywall. One free key for the whole ElkassabgiData family, including <a href="https://hfdatalibrary.com">HF Data Library</a> and <a href="https://ipdatalibrary.com">IP Data Library</a>.</p>
       </div>
@@ -3655,11 +3827,12 @@ import io, requests, pandas as pd
 API = "https://econdl-api.elkassabgi.workers.dev"
 r = requests.get(
     f"{API}/v1/series/worldbank:NY.GDP.MKTP.CD:USA.csv",
+    params={"raw": 1},
     headers={"X-API-Key": "YOUR_FREE_KEY"})
-df = pd.read_csv(io.StringIO(r.text), comment="#")
+r.raise_for_status()
+df = pd.read_csv(io.StringIO(r.text), parse_dates=["obs_date"])
 
-# -> tidy date,value rows with the license and
-#    producer-first citation in the CSV header</code></pre>
+# -> columns series_id, obs_date, value</code></pre>
       </div>
     </div>
   </div>
@@ -3673,8 +3846,8 @@ df = pd.read_csv(io.StringIO(r.text), comment="#")
       <div class="acard" style="border-left:4px solid var(--green)">
         <span class="badge open" style="margin-bottom:.5rem;display:inline-block">Redistributed</span>
         <h3>__NOPEN__ sources — all real, all downloadable</h3>
-        <p>Every dataset here is served from our store as citation-headed CSV, over the free REST API, and in snapshot-pinned bundles — with license and attribution attached to every series. Licensed for re-hosting, with Python and R clients ready to go.</p>
-        <p style="margin-top:.5rem"><strong>Best for:</strong> direct downloads, reproducible research bundles, API pipelines.</p>
+        <p>Every dataset here is served from our store as citation-headed CSV, over the free REST API, and listed in bundle manifests — with license and attribution attached to every series. Licensed for re-hosting, with <a href="api.html#clients">Python and R examples</a>.</p>
+        <p style="margin-top:.5rem"><strong>Best for:</strong> direct downloads, multi-series research projects, API pipelines.</p>
       </div>
     </div>
     <p style="text-align:center;margin-top:2rem;color:var(--g500);font-size:.9rem;max-width:700px;margin-left:auto;margin-right:auto">If a source's license doesn't permit re-hosting, we simply don't list it — no dead-end pages, no teasers. The moment a publisher grants permission, its data appears here as a full download.</p>
@@ -3712,7 +3885,7 @@ df = pd.read_csv(io.StringIO(r.text), comment="#")
       <div class="acard">
         <div class="card-icon">{&thinsp;}</div>
         <h3>REST API</h3>
-        <p>Programmatic search, metadata, series CSV, and reproducible snapshot-pinned bundles. Free key. Python and R clients available.</p>
+        <p>Programmatic search, metadata, series CSV, and bundle manifests. Free key. Python and R examples.</p>
         <a href="download.html#api" class="btn btn-primary" style="margin-top:1rem;">Get API Access</a>
       </div>
       <div class="acard">
@@ -3766,11 +3939,6 @@ df = pd.read_csv(io.StringIO(r.text), comment="#")
           <tr>
             <td><strong>Producer-first citations</strong></td>
             <td class="comparison-highlight"><span class="comparison-check">Every series</span></td>
-            <td><span class="comparison-x">No</span></td>
-          </tr>
-          <tr>
-            <td><strong>Reproducible bundles</strong></td>
-            <td class="comparison-highlight"><span class="comparison-check">Snapshot-pinned</span></td>
             <td><span class="comparison-x">No</span></td>
           </tr>
           <tr>
@@ -4157,13 +4325,17 @@ def render_docs(records=()):
               f"its data is served (except the {n_nys} marked “not yet served”, whose pages offer no "
               f"download until the API serves them)")
     body = """
-<p class="lead">How the library works: one namespace, honest licensing, reproducible downloads, and a public update pipeline.</p>
+<p class="lead">How the library works: one namespace, what a file contains, licensing, and a public update pipeline.</p>
 <h2>The namespace</h2>
-<p>Every series has a stable id of the form <code>source:series_key[:geography]</code> — for example <code>worldbank:NY.GDP.MKTP.CD:USA</code>. The id is permanent, appears in every download, and resolves over the API.</p>
-<h2>Two catalog tiers</h2>
+<p>Every series has a stable id of the form <code>source:series_key[:geography]</code> — for example <code>worldbank:NY.GDP.MKTP.CD:USA</code>. The id appears in every download and resolves over the API.</p>
+<h2>What a CSV file contains</h2>
+<p>A CSV has three columns: <code>series_id</code>, <code>obs_date</code> and <code>value</code>. Some catalog entries are a whole table of the publisher; then <code>series_id</code> tells the series of the table apart. A few sources keep the publisher's own columns.</p>
+<p><code>obs_date</code> is one date that stands for the whole period. A source can use the first or the last day of the period: an annual value for 2020 can be dated 2020-01-01 or 2020-12-31. Before you merge two sources, convert the dates to years, quarters or months.</p>
+<p>A file has a row only where there is a number. If a date is missing, there is no number for it in our copy: the publisher may have none, may withhold it, or may have published it after our last update. A date after today can be a projection, or a period that has not ended: an annual value for 2026 can have the date 2026-12-31.</p>
+<h2>What is in the catalog</h2>
 <p>Every source in the library has a license that permits re-hosting: __DOCSSERVED__ from our store as citation-headed CSV, over the API, and in bundles, with license and attribution attached to every series. Sources whose licenses forbid re-hosting are not listed at all — we never catalog a dead-end we can't actually serve. Nothing restricted is ever silently redistributed.</p>
 <h2>Reproducibility</h2>
-<p>Bundles are snapshot-pinned: a bundle manifest records the snapshot date and the exact member series, so the same request reproduces the same data. Every CSV carries its license and producer-first citation in a comment header.</p>
+<p>The library serves the current version of each series. Publishers revise their data, so a later download can give different numbers. For a paper, keep the files that you used, with the date of the download, and put them in your replication package. A bundle manifest lists the exact series of a project; it does not store the data. Every CSV carries its license and producer in a comment header.</p>
 <h2>The update pipeline</h2>
 <p>Sources are refreshed by a cadence-aware pipeline (daily, weekly, monthly, annual — matching each publisher's own schedule). Freshness is never fabricated: a series' date advances only when observations were actually fetched, and failures surface on the public <a href="status.html">status board</a> rather than being hidden.</p>
 <p>When a publisher ends, moves, re-codes or re-bases a dataset we carry, the change and what it means for our copy are recorded on the <a href="source_changes.html">Source Changes</a> page.</p>
@@ -4173,7 +4345,7 @@ def render_docs(records=()):
 <p>The free ElkassabgiData key works across the family — this library, <a href="https://hfdatalibrary.com">HF Data Library</a> (1-minute U.S. equity data) and <a href="https://ipdatalibrary.com">IP Data Library</a> (patent &amp; innovation measures). Get a key from the <a href="download.html">Download page</a>.</p>
 """
     body = gate_site_claims(body.replace("__DOCSSERVED__", served), n_nys, DOCS_NYS_CLAIMS)
-    return _info_page("Documentation", "How Econ Data Library works: namespace, licensing tiers, reproducible bundles, update pipeline.", "docs.html", body)
+    return _info_page("Documentation", "How Econ Data Library works: namespace, file format, dates, licensing, versions, update pipeline.", "docs.html", body)
 
 
 def render_api():
@@ -4188,10 +4360,10 @@ def render_api():
 <thead><tr><th>Endpoint</th><th>What it returns</th><th>Key</th></tr></thead>
 <tbody>
 <tr><td><code>GET /v1/catalog</code></td><td>Series search. Params: <code>q</code>, <code>source</code>, <code>limit</code>, <code>offset</code>, <code>lang</code> (en/ar/es/fr/ru/zh).</td><td>No</td></tr>
-<tr><td><code>GET /v1/series/{{id}}.csv</code></td><td>The series as tidy <code>date,value</code> CSV with license + citation header. Params: <code>from</code>, <code>to</code>, <code>raw=1</code> (bare CSV).</td><td>Yes</td></tr>
+<tr><td><code>GET /v1/series/{{id}}.csv</code></td><td>A CSV with the columns <code>series_id,obs_date,value</code>, below a comment header with the license and the source. Params: <code>from</code>, <code>to</code>, <code>raw=1</code> (no comment header).</td><td>Yes</td></tr>
 <tr><td><code>GET /v1/series/{{id}}.metadata.json</code></td><td>Full metadata: title, frequency, geography, unit, license (incl. commercial-use flag), attribution, coverage.</td><td>No</td></tr>
 <tr><td><code>GET /v1/sources</code></td><td>Every source with license and freshness summary.</td><td>No</td></tr>
-<tr><td><code>GET /v1/bundle</code></td><td>Snapshot-pinned bundle manifest (Frictionless datapackage). Params: <code>ids=</code> or <code>source=</code>, <code>snapshot=</code>.</td><td>No</td></tr>
+<tr><td><code>GET /v1/bundle</code></td><td>A manifest of several series (Frictionless data package): their download links, licenses and sources. It does not store the data. Params: <code>ids=</code> or <code>source=</code>, <code>snapshot=</code> (a date label). <code>source=</code> lists a source of up to 10,000 series; for a larger one, find the series with <code>/v1/catalog</code> and name them in <code>ids=</code>.</td><td>No</td></tr>
 <tr><td><code>GET /v1/stats</code></td><td>Live store-measured counts (series, observations, as-of date).</td><td>No</td></tr>
 <tr><td><code>GET /v1/last-updates</code></td><td>Per-source freshness board (the data behind <a href="status.html">Status</a>).</td><td>No</td></tr>
 </tbody>
@@ -4206,22 +4378,35 @@ curl -H "X-API-Key: $KEY" \\
 # Python
 import io, requests, pandas as pd
 r = requests.get("{api}/v1/series/worldbank:NY.GDP.MKTP.CD:USA.csv",
-                 headers={{"X-API-Key": KEY}})
-df = pd.read_csv(io.StringIO(r.text), comment="#")</pre>
+                 params={{"raw": 1}}, headers={{"X-API-Key": KEY}})
+r.raise_for_status()
+df = pd.read_csv(io.StringIO(r.text), parse_dates=["obs_date"])
+
+# R
+library(httr)
+r &lt;- GET("{api}/v1/series/worldbank:NY.GDP.MKTP.CD:USA.csv",
+         query = list(raw = 1), add_headers("X-API-Key" = KEY))
+stop_for_status(r)
+df &lt;- read.csv(text = content(r, "text", encoding = "UTF-8"))
+df$obs_date &lt;- as.Date(df$obs_date)</pre>
+<p>If a series id contains <code>#</code>, <code>|</code> or a space, encode it in the URL (<code>#</code> becomes <code>%23</code>): in Python <code>urllib.parse.quote(id, safe="")</code>, in R <code>URLencode(id, reserved = TRUE)</code>.</p>
+<h2 id="clients">Python and R packages</h2>
+<p>The library also has an <a href="https://github.com/elkassabgi/econdatalibrary/tree/main/clients/r">R package</a> and a <a href="https://github.com/elkassabgi/econdatalibrary/tree/main/clients/python">Python package</a>. They are on GitHub, not on CRAN or PyPI; each page tells you how to install it.</p>
 <p>Get a free key on the <a href="download.html">Download page</a> — one key for the whole ElkassabgiData family.</p>
 """
-    return _info_page("API Reference", "Free REST API for economic & financial time series: search, metadata, CSV, reproducible bundles.", "api.html", body)
+    return _info_page("API Reference", "Free REST API for economic & financial time series: search, metadata, CSV, with Python and R examples.", "api.html", body)
 
 
 def render_cite():
     body = """
-<p class="lead">Citations here are <strong>producer-first</strong>: credit the original statistical agency before the library. Every series and bundle ships its own ready-made citation.</p>
+<p class="lead">Citations here are <strong>producer-first</strong>: credit the original statistical agency before the library. Every series file names its producer and license.</p>
 <h2>Citing a series</h2>
-<p>Each series' citation (original producer, license, retrieval date, series id) is included in its CSV download header and its <code>metadata.json</code>. Use that citation — it names the agency that actually produced the numbers.</p>
+<p>The header of each CSV, and its <code>metadata.json</code>, name the original producer, the license and the series id. Credit the producer first, then the library, and add the date of your download. For example:</p>
+<div class="citation-block"><button class="copy-btn" onclick="copyBlock(this)">Copy</button><p>World Bank ([year of access]). World Development Indicators (CC BY 4.0). GDP (current US$) - USA. Series worldbank:NY.GDP.MKTP.CD:USA, Econ Data Library, https://econdatalibrary.com. Downloaded [date].</p></div>
 <h2>Citing the library</h2>
 __LIB_CITATION__
-<h2>Reproducibility note</h2>
-<p>For exact reproducibility, cite the <em>bundle snapshot date</em> shown in your download's manifest — the same snapshot always resolves to the same data.</p>
+<h2>Versions and replication</h2>
+<p>The library serves the current version of each series, and publishers revise their data. Give the date of your download, and keep the files that you used in your replication package.</p>
 """
     # DOI-aware library citation: URL-only until ZENODO_DOI is minted, then the
     # permanent DOI becomes the canonical citation (same pattern as hf's cite page).

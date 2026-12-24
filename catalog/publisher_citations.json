@@ -1,0 +1,138 @@
+{
+  "_about": "What the publisher asks people to cite, read on the publisher's own page (read_url, read_on). An entry here wins over the text stored in the catalogue. Keys, at least one: citation, name, attribution (the credit line), terms_url, note (one line under the citation). Never write a citation from memory: where the publisher's page gives no form, leave citation out, and the page composes one from the credit line. {last_update} in a text is replaced by the entry's last_update: the only place to change when the publisher states a new date.",
+  "sources": {
+    "adb": {
+      "citation": "Asian Development Bank: Key Indicators Database Online (https://kidb.adb.org). Accessed on [date of access]. Compiled and redistributed by the Elkassabgi Data Library.",
+      "note": "Write the date of your download in place of [date of access].",
+      "read_url": "https://kidb.adb.org/terms",
+      "read_on": "2026-12-23"
+    },
+    "cepii_baci": {
+      "last_update": "last update stated by CEPII: January 30, 2026 (read on December 23, 2026)",
+      "attribution": "Source: CEPII, BACI database, Licence Ouverte / Open Licence 2.0 (Etalab); {last_update}.",
+      "citation": "Gaulier, G. and Zignago, S. (2010) BACI: International Trade Database at the Product-Level. The 1994-2007 Version. CEPII Working Paper, N°2010-23. Data: CEPII, BACI, Licence Ouverte / Open Licence 2.0 (Etalab), {last_update}; summed over the HS6 products to country-pair totals by the Elkassabgi Data Library.",
+      "read_url": "https://www.cepii.fr/CEPII/en/bdd_modele/bdd_modele_item.asp?id=37",
+      "read_on": "2026-12-23"
+    },
+    "cepii_gravity": {
+      "citation": "Conte, M., P. Cotterlaz and T. Mayer (2022), \"The CEPII Gravity database\". CEPII Working Paper N°2022-05, July 2022. Retrieved from https://www.cepii.fr/CEPII/en/bdd_modele/bdd_modele_item.asp?id=8. Compiled and redistributed by the Elkassabgi Data Library.",
+      "read_url": "https://www.cepii.fr/CEPII/en/bdd_modele/bdd_modele_item.asp?id=8",
+      "read_on": "2026-12-23"
+    },
+    "efw": {
+      "citation": "James Gwartney, Robert Lawson, Ryan Murphy, and Matthew Mitchell (2026). Economic Freedom Dataset, published in Economic Freedom of the World: 2026 Annual Report. Fraser Institute. www.fraserinstitute.org/economic-freedom/dataset. Compiled and redistributed by the Elkassabgi Data Library.",
+      "read_url": "https://efotw.org/dataset/",
+      "read_on": "2026-12-23"
+    },
+    "fao_ga": {
+      "name": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Crop Residues (domain GA)",
+      "attribution": "FAO. FAOSTAT: Emissions — Agriculture, Crop Residues. Licence: CC BY 4.0.",
+      "citation": "FAO. FAOSTAT: Emissions — Agriculture: Crop Residues (domain GA). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library.",
+      "note": "FAO asks for two dates in this citation: the year of its last update, after \"FAO.\", and the day of your download, before the address (\"Accessed on 5 March 2027\"). FAO has closed this dataset. It publishes a part of these measures in \"Climate Change: Agrifood systems emissions: Emissions from Crops\"; the others, such as the implied emission factors, it no longer publishes.",
+      "read_url": "https://www.fao.org/contact-us/terms/db-terms-of-use/en/",
+      "read_on": "2026-12-23"
+    },
+    "fao_gb": {
+      "name": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Burning — Crop Residues (domain GB)",
+      "attribution": "FAO. FAOSTAT: Emissions — Agriculture, Burning — Crop Residues. Licence: CC BY 4.0.",
+      "citation": "FAO. FAOSTAT: Emissions — Agriculture: Burning — Crop Residues (domain GB). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library.",
+      "note": "FAO asks for two dates in this citation: the year of its last update, after \"FAO.\", and the day of your download, before the address (\"Accessed on 5 March 2027\"). FAO has closed this dataset. It publishes a part of these measures in \"Climate Change: Agrifood systems emissions: Emissions from Crops\"; the others, such as the implied emission factors, it no longer publishes.",
+      "read_url": "https://www.fao.org/contact-us/terms/db-terms-of-use/en/",
+      "read_on": "2026-12-23"
+    },
+    "fao_ge": {
+      "name": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Emissions — Agriculture: Enteric Fermentation (domain GE)",
+      "attribution": "FAO. FAOSTAT: Emissions — Agriculture, Enteric Fermentation. Licence: CC BY 4.0.",
+      "citation": "FAO. FAOSTAT: Emissions — Agriculture: Enteric Fermentation (domain GE). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library.",
+      "note": "FAO asks for two dates in this citation: the year of its last update, after \"FAO.\", and the day of your download, before the address (\"Accessed on 5 March 2027\"). FAO has closed this dataset. It publishes a part of these measures in \"Climate Change: Agrifood systems emissions: Emissions from Livestock\"; the others, such as the implied emission factors, it no longer publishes.",
+      "read_url": "https://www.fao.org/contact-us/terms/db-terms-of-use/en/",
+      "read_on": "2026-12-23"
+    },
+    "fao_qp": {
+      "name": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Production: Livestock processed (domain QP)",
+      "attribution": "FAO. FAOSTAT: Production, Livestock processed. Licence: CC BY 4.0.",
+      "citation": "FAO. FAOSTAT: Production: Livestock processed (domain QP). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library.",
+      "note": "FAO asks for two dates in this citation: the year of its last update, after \"FAO.\", and the day of your download, before the address (\"Accessed on 5 March 2027\"). FAO has closed this dataset; it now publishes these measures in \"Production: Crops and livestock products\".",
+      "read_url": "https://www.fao.org/contact-us/terms/db-terms-of-use/en/",
+      "read_on": "2026-12-23"
+    },
+    "fao_rp": {
+      "name": "Food and Agriculture Organization of the United Nations (FAO) — FAOSTAT, Pesticides Use (domain RP)",
+      "attribution": "FAO. FAOSTAT: Land, Inputs and Sustainability, Pesticides Use. Licence: CC BY 4.0.",
+      "citation": "FAO. FAOSTAT: Land, Inputs and Sustainability: Pesticides Use (domain RP). https://www.fao.org/faostat/en/ Licence: CC-BY-4.0. Compiled and redistributed by the Elkassabgi Data Library.",
+      "note": "FAO asks for two dates in this citation: the year of its last update, after \"FAO.\", and the day of your download, before the address (\"Accessed on 5 March 2027\").",
+      "read_url": "https://www.fao.org/contact-us/terms/db-terms-of-use/en/",
+      "read_on": "2026-12-23"
+    },
+    "gapminder": {
+      "attribution": "Based on free material from GAPMINDER.ORG, CC-BY LICENSE",
+      "citation": "Based on free material from GAPMINDER.ORG, CC-BY LICENSE. https://www.gapminder.org/data/. Compiled and redistributed by the Elkassabgi Data Library.",
+      "note": "Gapminder asks you to keep three things in your own words too: the word \"free\", a link to Gapminder, and \"CC-BY\".",
+      "read_url": "https://www.gapminder.org/free-material/",
+      "read_on": "2026-12-23"
+    },
+    "ggdc": {
+      "name": "Groningen Growth and Development Centre (GGDC), University of Groningen - Maddison Project Database and Penn World Table",
+      "attribution": "Maddison Project Database (J. Bolt and J.L. van Zanden) and Penn World Table (R.C. Feenstra, R. Inklaar and M.P. Timmer), Groningen Growth and Development Centre",
+      "citation": "Penn World Table: Feenstra, Robert C., Robert Inklaar and Marcel P. Timmer (2015), \"The Next Generation of the Penn World Table\" American Economic Review, 105(10), 3150-3182, available for download at www.ggdc.net/pwt. Maddison Project Database, version 2023: Bolt, Jutta and Jan Luiten van Zanden (2024), \"Maddison style estimates of the evolution of the world economy: A new 2023 update\", Journal of Economic Surveys, 1–41. DOI: 10.1111/joes.12618. Maddison Project Database, version 2020. Bolt, Jutta and Jan Luiten van Zanden (2020), \"Maddison style estimates of the evolution of the world economy. A new 2020 update\". Retrieved from https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020. Compiled and redistributed by the Elkassabgi Data Library.",
+      "note": "This source holds four releases. Cite the one that you use. The first part of the series id names it: PWT10 and PWT11 are the Penn World Table 10.0 and 11.0, MADDISON is the Maddison Project Database 2020, MADDISON23 is its 2023 version.",
+      "read_url": "https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2023",
+      "read_on": "2026-12-23"
+    },
+    "harvard_atlas": {
+      "citation": "Growth Lab at Harvard University. \"The Atlas of Economic Complexity.\" Web application. Harvard Kennedy School, 2024. https://atlas.hks.harvard.edu. Compiled and redistributed by the Elkassabgi Data Library.",
+      "note": "The Growth Lab also asks for the citation of each data file. The files here are doi:10.7910/DVN/XTAQMC (complexity rankings), doi:10.7910/DVN/NDDMSN (services trade) and doi:10.7910/DVN/YAVJDF (goods trade).",
+      "read_url": "https://atlas.hks.harvard.edu/data-downloads",
+      "read_on": "2026-12-23"
+    },
+    "insee_bdm": {
+      "note": "INSEE asks for \"Source : Insee\" and for the date of the last update of the data, where you know it.",
+      "read_url": "https://www.insee.fr/fr/information/2008466",
+      "read_on": "2026-12-23"
+    },
+    "insee_melodi": {
+      "note": "INSEE asks for \"Source : Insee\" and for the date of the last update of the data, where you know it.",
+      "read_url": "https://www.insee.fr/fr/information/2008466",
+      "read_on": "2026-12-23"
+    },
+    "maddison": {
+      "attribution": "Source: Maddison Project Database, version 2020, Bolt and van Zanden, Groningen Growth and Development Centre (CC BY 4.0)",
+      "citation": "Maddison Project Database, version 2020. Bolt, Jutta and Jan Luiten van Zanden (2020), \"Maddison style estimates of the evolution of the world economy. A new 2020 update\". Retrieved from https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020. Compiled and redistributed by the Elkassabgi Data Library.",
+      "note": "This is the 2020 version, with years to 2018; the 2023 version is in this library as ggdc. If you show the data in a graph, or use fewer than 12 countries, the publisher asks you to cite the original papers too. The source sheet of its database lists them.",
+      "read_url": "https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020",
+      "read_on": "2026-12-23",
+      "terms_url": "https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020"
+    },
+    "penn_world_table": {
+      "citation": "Feenstra, Robert C., Robert Inklaar and Marcel P. Timmer (2015), \"The Next Generation of the Penn World Table\" American Economic Review, 105(10), 3150-3182, available for download at www.ggdc.net/pwt. Compiled and redistributed by the Elkassabgi Data Library.",
+      "read_url": "https://www.rug.nl/ggdc/productivity/pwt/",
+      "read_on": "2026-12-23"
+    },
+    "pwt": {
+      "citation": "Feenstra, Robert C., Robert Inklaar and Marcel P. Timmer (2015), \"The Next Generation of the Penn World Table\" American Economic Review, 105(10), 3150-3182, available for download at www.ggdc.net/pwt. Compiled and redistributed by the Elkassabgi Data Library.",
+      "read_url": "https://www.rug.nl/ggdc/productivity/pwt/",
+      "read_on": "2026-12-23"
+    },
+    "scb": {
+      "attribution": "Source: Statistics Sweden",
+      "read_url": "https://www.scb.se/en/services/open-data-api/",
+      "read_on": "2026-12-23"
+    },
+    "ssb": {
+      "attribution": "Source: Statistics Norway (Statistisk sentralbyrå, SSB), licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)",
+      "read_url": "https://www.ssb.no/en/diverse/lisens",
+      "read_on": "2026-12-23"
+    },
+    "vdem": {
+      "citation": "Coppedge, Michael, John Gerring, Carl Henrik Knutsen, Staffan I. Lindberg, Jan Teorell, David Altman, Fabio Angiolillo, Michael Bernhard, Agnes Cornell, M. Steven Fish, Linnea Fox, Lisa Gastaldi, Haakon Gjerløw, Adam Glynn, Ana Good God, Allen Hicken, Katrin Kinzelbach, Joshua Krusell, Kyle L. Marquardt, Kelly McMann, Valeriya Mechkova, Juraj Medzihorsky, Anja Neundorf, Pamela Paxton, Daniel Pemstein, Josefine Pernes, Johannes von Römer, Brigitte Seim, Rachel Sigman, Svend-Erik Skaaning, Jeffrey Staton, Aksel Sundström, Marcus Tannenberg, Eitan Tzelgov, Yi-ting Wang, Tore Wig, Steven Wilson and Daniel Ziblatt. 2026. \"V-Dem Country-Year Dataset v16\" Varieties of Democracy (V-Dem) Project. https://doi.org/10.23696/vdemds26. Compiled and redistributed by the Elkassabgi Data Library.",
+      "read_url": "https://www.v-dem.net/data/the-v-dem-dataset/",
+      "read_on": "2026-12-23"
+    },
+    "wid": {
+      "attribution": "Source: World Inequality Database (WID.world). Licensed CC BY-NC-SA 4.0 — non-commercial use only, attribution required, derivatives must be shared alike.",
+      "note": "We did not find a form of citation on the publisher's pages. Cite the publisher and this library.",
+      "read_url": "https://wid.world/methodology/",
+      "read_on": "2026-12-23"
+    }
+  }
+}

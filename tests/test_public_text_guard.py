@@ -345,9 +345,10 @@ def test_repeated_name_suffix_is_collapsed_for_display(G):
     assert G._collapse_repeated_name_suffix(imf) == want
     assert G._collapse_repeated_name_suffix("Example (direct) (direct)") == "Example (direct)"
     rec = G.build_record("zzn", {"name": imf, "license_id": "x"}, {}, {"n_series": 3}, None)
-    assert rec["name"] == want and rec["desc_short"] == want, rec
+    shown = "International Monetary Fund — IMF Reported SDG Data (SDG)"  # how we fetch it is not part of the name (2026-12-23)
+    assert rec["name"] == shown and rec["desc_short"] == shown, rec
     page = G.render_dataset_page(rec)
-    assert "(direct from api.imf.org) (direct from api.imf.org)" not in page
+    assert "direct from api.imf.org" not in page
     # controls: two DIFFERENT parentheticals, a lone one, and none at all stay exactly as written
     for keep in ("Statistics Sweden (Statistiska centralbyrån, SCB)",
                  "Bank of Example (BOE) (historical series)",
