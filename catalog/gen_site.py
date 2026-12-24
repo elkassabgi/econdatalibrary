@@ -1050,6 +1050,7 @@ SOURCE_SUBTITLES = {
     # keys: ADB:SDG:*, ADB:EO_NA_CONST:NSDGDP_R_XDC (national accounts), ADB:EGELC (energy)
     "cepii_gravity": "Gravity-model variables for every country pair — colonial ties, common language, contiguity, distance and trade-agreement membership",
     # keys: GRAVITY:col_dep:*, col_dep_ever, wto_d, over ordered country pairs (ABW:AFG ...)
+    "ggdc": "Maddison Project Database and Penn World Table — long-run income, population and productivity, by country",
     "fao_ec": "Ammonia (NH3) emissions from agriculture — share of total NH3 emissions, by country",
     "fao_es": "Soil erosion, land degradation and carbon content of the topsoil, by country",
     "fao_ew": "Water withdrawal for agriculture — share of total water withdrawal, by country",

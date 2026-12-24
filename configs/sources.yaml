@@ -291,10 +291,10 @@ sources:
     terms_url: "https://robbieandrew.github.io/GCB2024/"
     attribution: "Global Carbon Project (Global Carbon Budget)"
   ggdc:
-    name: "Groningen Growth and Development Centre"
+    name: "Groningen Growth and Development Centre (GGDC), University of Groningen - Maddison Project Database and Penn World Table"
     license: cc-by-4.0
-    terms_url: "https://www.rug.nl/ggdc/productivity/pld/releases/pld-2023?lang=en"
-    attribution: "Source: Groningen Growth and Development Centre"
+    terms_url: "https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2023?lang=en"
+    attribution: "Maddison Project Database (J. Bolt and J.L. van Zanden) and Penn World Table (R.C. Feenstra, R. Inklaar and M.P. Timmer), Groningen Growth and Development Centre"
   gppd:
     name: "World Resources Institute — Global Power Plant Database"
     license: cc-by-4.0
@@ -473,8 +473,8 @@ sources:
   maddison:
     name: "Groningen Growth and Development Centre (GGDC), University of Groningen — Maddison Project Database"
     license: cc-by-4.0
-    terms_url: "https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2023?lang=en"
-    attribution: "Source: Maddison Project Database 2023, Bolt and van Zanden, Groningen Growth and Development Centre (CC BY 4.0)"
+    terms_url: "https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2020?lang=en"
+    attribution: "Source: Maddison Project Database 2020, Bolt and van Zanden, Groningen Growth and Development Centre (CC BY 4.0)"
   nasa_giss:
     name: "NASA Goddard Institute for Space Studies (GISS) — GISTEMP (GISS Surface Temperature Analysis)"
     license: us-public-domain
@@ -806,6 +806,7 @@ sources:
   damodaran:
     name: "Damodaran Online (Aswath Damodaran, NYU Stern School of Business)"
     license: damodaran-granted
+    terms_url: "https://pages.stern.nyu.edu/~adamodar/New_Home_Page/datahistory.html#rules"
     attribution: "Source: Aswath Damodaran, Damodaran Online (NYU Stern) - hosted with written permission"
   ei_statreview:
     name: "Energy Institute Statistical Review"
