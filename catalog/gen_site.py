@@ -4410,8 +4410,8 @@ def render_source_changes(entries=None):
                  f'<p style="margin:0">{foot}</p>'
                  f'</div>\n')
     html = _info_page("Source Changes",
-                      "Changes publishers have made or announced to the datasets in the Econ Data Library, "
-                      "with what each one means for the data.",
+                      "Changes to the datasets in the Econ Data Library, made or announced by their publishers or made "
+                      "by this library, with what each one means for the data.",
                       "source_changes.html", body)
     if not entries:
         # NOINDEX WHILE EMPTY (review AR-437 A1): a page shell with one "nothing yet" line is a thin page. The
