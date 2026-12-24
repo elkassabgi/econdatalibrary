@@ -108,22 +108,36 @@ try {
     Tick $T0050 'ok'
     Check 'it ended without a line, its lock file stays: start' ((Say-Rec) + ' ' + (Starts)) '2026-12-28 OK good exit=0 open=False 1'
 
-    # the daily gate runs: wait, and from 00:50 on make the backup beside it, loudly
+    # the value check of the daily gate runs: wait, and from 00:00 on make the backup beside it, loudly
     Clear-All; $gate = Join-Path $logs 'daily_gate.lock'; $runMark = Join-Path $logs 'nightly_backup.run'; $outLog = Join-Path $logs 'nightly_backup.out.log'
     $alive = '' + $PID + ',' + $me.StartTime.ToUniversalTime().Ticks
-    [IO.File]::WriteAllText($gate, $alive)
-    foreach ($at in $T2330, '2026-12-29T06:49:00Z') {
+    $gateStatus = Join-Path $logs 'daily_gate.last.json'
+    function Gate-Says([string]$id, [string]$ended, [string]$parts) { [IO.File]::WriteAllText($gateStatus, '{"day": "2026-12-28", "pid": ' + $id + ', "ended": ' + $ended + ', "parts": [' + $parts + ']}') }
+    $over = '{"name": "value check", "state": "ok", "rc": 0}'
+    [IO.File]::WriteAllText($gate, $alive); Gate-Says $PID 'null' ''
+    foreach ($at in $T2330, '2026-12-29T05:59:00Z') {
         Tick $at 'ok'
-        Check ('the gate runs, at ' + $at + ': it waits')    ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).beside_gate + ' ' + (Test-Path $runMark) + ' ' + (Test-Path $outLog)) '2026-12-28 SKIPPED gate_runs exit= open=False 0 False False False'
+        Check ('the value check runs, at ' + $at + ': it waits')    ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).beside_gate + ' ' + (Test-Path $runMark) + ' ' + (Test-Path $outLog)) '2026-12-28 SKIPPED gate_runs exit= open=False 0 False False False'
     }
-    Tick $T0050 'ok'
+    Tick '2026-12-29T06:00:30Z' 'ok'
     Check 'the limit: the backup is made, the record says it' ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).beside_gate) '2026-12-28 OK good exit=0 open=False 1 True'
-    Check 'the limit: one loud line in the log'              (@([IO.File]::ReadAllLines($outLog) | Where-Object { $_ -like 'ATTENTION*gate still runs*' }).Count) '1'
+    Check 'the limit: one loud line in the log'              (@([IO.File]::ReadAllLines($outLog) | Where-Object { $_ -like 'ATTENTION*value check*still runs*' }).Count) '1'
     Tick '2026-12-30T05:31:00Z' 'ok'
     Check 'the next night the gate still runs: it waits, the old word is gone' ((Say-Rec) + ' ' + (Rec).beside_gate) '2026-12-29 SKIPPED gate_runs exit= open=False False'
     Remove-Item $gate
     Tick '2026-12-30T05:36:00Z' 'ok'
     Check 'the gate ended: the next tick starts, nothing loud' ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).beside_gate) '2026-12-29 OK good exit=0 open=False 2 False'
+    # the value check is over and a later part hangs: no wait. What does not prove that it is over: a wait
+    foreach ($c in @(@('a later part of the gate hangs: no wait', $PID, 'null', $over, 'OK good exit=0', 1),
+                     @('the value check was killed and is gone: no wait', $PID, 'null', '{"name": "value check", "state": "hung", "rc": 96}', 'OK good exit=0', 1),
+                     @('the value check lives on after the kill', $PID, 'null', '{"name": "value check", "state": "hung", "rc": 95}', 'SKIPPED gate_runs exit=', 0),
+                     @('the status is of another run', 1, 'null', $over, 'SKIPPED gate_runs exit=', 0),
+                     @('the status is of a run that ended', $PID, '"2026-12-28T20:10:00Z"', $over, 'SKIPPED gate_runs exit=', 0),
+                     @('only another part is over', $PID, 'null', '{"name": "health gate", "state": "ok", "rc": 0}', 'SKIPPED gate_runs exit=', 0))) {
+        Clear-All; [IO.File]::WriteAllText($gate, $alive); Gate-Says $c[1] $c[2] $c[3]
+        Tick $T2330 'ok'
+        Check $c[0]                                          ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).beside_gate) ('2026-12-28 ' + $c[4] + ' open=False ' + $c[5] + ' False')
+    }
     Clear-All; [IO.File]::WriteAllText($gate, ('' + $PID + ',1'))
     Tick $T2330 'ok'
     Check 'the lock of a gate that is gone: start'           ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).beside_gate) '2026-12-28 OK good exit=0 open=False 1 False'

@@ -1028,7 +1028,8 @@ def open_move(events, T, trimmed: bool):
 def digest_view(beat, unit_rows, acks_doc, gated, now: _dt.datetime, beat_old_h: float, run_late_h: float) -> dict:
     """{"lines": [...], "suffix": {(sid, uid): "release: ..."}, "moved": {(sid, uid): "YYYY-MM-DD"}, "held": the same} - the
     whole release section, PURE. `held`: the units whose store holds the newest release that the watch saw, with the day of its
-    last good look (it can be old: the reader judges that). `moved`: the units whose publisher has a release that the store does not hold (also an
+    last good look (it can be old: the reader judges that).
+    `moved`: the units whose publisher has a release that the store does not hold (also an
     acknowledged one), with the day since when the watch has seen it.
 
     beat       the guard beat (dict, or {"unreadable": why})

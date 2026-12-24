@@ -95,25 +95,25 @@ def _source(name):
         return fh.read()
 
 
-def test_a_gate_that_starts_just_before_its_last_hour_ends_before_the_backup_stops_waiting():
+def test_the_value_check_of_the_last_gate_ends_before_the_first_backup():
     gate, backup = _source("run_daily_gate.ps1"), _source("run_nightly_backup.ps1")
-    hour = re.findall(r"^\$NO_START_HOUR\s*= (\d+)", gate, re.M)
+    hour, end = (re.findall(rf"^\${n}\s*= (\d+)", gate, re.M) for n in ("NO_START_HOUR", "NO_START_END"))
     until = re.findall(r"^\$GATE_WAIT_UNTIL = '(\d\d):(\d\d)'", backup, re.M)
-    assert len(hour) == len(until) == 1, "each is one named value"
-    limits = [int(n) for n in re.findall(r"min = (\d+); py", gate)] + [int(n) for n in re.findall(r"^\$(?:MAIL|PLAIN)_MIN\s*= (\d+)", gate, re.M)]
-    latest_end = int(hour[0]) * 60 + sum(limits) + len(limits) * 20 / 60
-    wait_end = 24 * 60 + int(until[0][0]) * 60 + int(until[0][1])
+    assert len(hour) == len(end) == len(until) == 1, "each is one named value"
+    parts = re.findall(r"@\{ name = '([^']+)';\s+min = (\d+); py", gate)
+    assert parts[0][0] == "value check" and "$_.name -eq 'value check'" in backup, "the first part, by the name that the backup reads"
     with open(os.path.join(ROOT, "configs", "desktop_passes.json"), encoding="utf-8") as fh:
         b = json.load(fh)["backup"]
-    minutes = {k: int(b[k][:2]) * 60 + int(b[k][3:]) for k in ("first_start", "last_start")}
-    assert int(hour[0]) * 60 <= minutes["first_start"] and latest_end <= wait_end
-    assert wait_end + 2 * 5 <= 24 * 60 + minutes["last_start"], "two ticks at least are left to make the backup"
+    first, last, starts = (int(b[k][:2]) * 60 + int(b[k][3:]) for k in ("first_start", "last_start", "starts"))
+    assert int(hour[0]) * 60 + int(parts[0][1]) + 5 <= first, "with 5 min for the kill"
+    wait_end = 24 * 60 + int(until[0][0]) * 60 + int(until[0][1])
+    assert first < wait_end <= 24 * 60 + last - 60 and int(end[0]) * 60 >= starts, "an hour of ticks is left to make the backup"
 
 
 def test_each_script_writes_its_own_mark_before_it_looks_at_the_other():
     gate, backup = _source("run_daily_gate.ps1"), _source("run_nightly_backup.ps1")
     assert gate.index("Set-Content -LiteralPath $lock") < gate.index("if (Test-BackupRuns)") < gate.index("Write-Json $status $rec  ")
-    assert backup.index("WriteAllText($runFile") < backup.index("if (Test-MarkAlive $gateLock)") < backup.index("Start-Process -FilePath $cfg.python")
+    assert backup.index("WriteAllText($runFile") < backup.index("if (Test-ValueCheckRuns)") < backup.index("Start-Process -FilePath $cfg.python")
     assert "'nightly_backup.run', 'nightly_backup.pid'" in gate and "Join-Path $logs 'daily_gate.lock'" in backup
     assert "Join-Path $logs 'nightly_backup.run'" in backup and "Join-Path $logs 'nightly_backup.pid'" in backup
 
@@ -308,6 +308,7 @@ def _mark_of_this_process():
 @pytest.mark.parametrize("before,at", [("2027-01-06T04:59:00Z", "2027-01-06T05:00:00Z"), ("2027-07-06T03:59:00Z", "2027-07-06T04:00:00Z")])
 def test_no_start_from_23_chicago_on_in_both_seasons(world, before, at):
     assert world.run(at) == (0, None) and world.run(at, due=False) == (3, None)
+    assert world.run("2027-07-06T06:59:00Z", due=False) == (3, None), "by hand at 01:59"
     assert world.calls() == [] and not (world.dir / "logs" / "daily_gate.lock").exists()
     world.run(before)
     assert world.calls()[-1] == "mail"
@@ -322,6 +323,19 @@ def test_no_start_while_a_backup_runs_and_the_mark_of_a_dead_one_blocks_nothing(
     assert world.calls() == [] and not (logs / "daily_gate.lock").exists(), "it leaves nothing that the backup would wait for"
     (logs / name).write_text(f"{os.getpid()},123")                    # the id lives, the start time is of another process
     assert world.run("2027-01-05T20:05:00Z")[1]["last_sent_day"] == "2027-01-05"
+
+
+@windows
+def test_the_status_file_says_during_a_later_part_that_the_value_check_is_over(world):
+    """What run_nightly_backup.ps1 reads: the id of the lock, no end, and the part by its name."""
+    seen = world.dir / "seen.json"
+    (world.dir / "updater" / "health.py").write_text(
+        "import json\nout = {}\nout['lock'] = open('logs/daily_gate.lock').read()\n"
+        "out['rec'] = json.load(open('logs/daily_gate.last.json'))\njson.dump(out, open('seen.json', 'w'))\n")
+    world.run("2027-01-05T20:00:00Z")
+    doc = json.loads(seen.read_text())
+    assert str(doc["rec"]["pid"]) == doc["lock"].split(",")[0] and doc["rec"]["ended"] is None
+    assert [(p["name"], p["rc"]) for p in doc["rec"]["parts"]] == [("value check", 0)]
 
 
 @windows

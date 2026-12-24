@@ -46,7 +46,7 @@ REASONS = {
     "good": "the set is good",
     "by_hand": "it was started by hand",
     "busy": "an update pass or a swap was running",
-    "gate_runs": "the daily gate was running",
+    "gate_runs": "the value check of the daily gate was running",
     "tool_skipped": "the lock, the clock or the disk did not allow it",
     "tool_failed": "the backup tool failed",
     "tool_crashed": "the backup tool ended in an unknown way",
@@ -194,8 +194,8 @@ def _faults(status: dict, rec, now: dt.datetime) -> tuple:
     if status.get("ok") is True and out:
         out.append("the tool says good, the two do not agree")
     if rec.get("beside_gate") is True and night >= due:               # the set can be good; its value check record is doubtful
-        out.append(f"the backup of the night of {night} did not wait longer for the daily gate and ran beside it: the "
-                   f"record of the value check in that set can be of two runs")
+        out.append(f"the backup of the night of {night} did not wait longer for the value check of the daily gate "
+                   f"and ran beside it: the record of that check in the set can be of two runs")
     return nights, out
 
 

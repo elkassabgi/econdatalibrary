@@ -20,7 +20,7 @@
         A machine that was off at 14:00 sends at the first tick after it starts, if it is still the same day;
       * and no attempt started in the last 2 h (a failed day is retried every 2 h, not every 5 minutes);
       * and no other run holds logs\daily_gate.lock (PID and start time of the runner);
-      * and it is before 23:00 Chicago ($NO_START_HOUR), and no backup runs. See NEVER BESIDE THE BACKUP.
+      * and it is before 23:00 Chicago ($NO_START_HOUR; by hand: not from 23:00 to 02:00), and no backup runs. See NEVER BESIDE THE BACKUP.
 
     NEVER BESIDE THE BACKUP. The value check writes the three files of its record while the backup copies them, so a set
     could hold files of two runs. This script writes its lock first and then looks for a backup;
@@ -64,10 +64,11 @@ $small   = Join-Path $logsDir 'desktop_pass_small.last.json'      # updater/desk
 $DUE_HOUR   = 14        # Chicago: the mail goes at the latest now, finished pass or not
 $FIRST_HOUR = 6         # Chicago: the end of the nightly backup window
 $RETRY_H    = 2
-# Chicago: no start from this hour to midnight. NOT MEASURED: it is worked out from the time limits (a start before 23:00
-# ends by 00:47), and the measured length of the gate decides it. tests/test_daily_gate_runner.py holds it to $GATE_WAIT_UNTIL
-# of run_nightly_backup.ps1.
+# Chicago: no start from 23:00 to 02:00, the hours of the backup (by hand too; -IfDue never starts before 06:00). NOT MEASURED:
+# worked out from the time limit of the value check, which writes what the backup copies. A start before 23:00 has ended it by
+# 23:16, and the backup starts at 23:30 or later. A later part that hangs delays no backup.
 $NO_START_HOUR = 23
+$NO_START_END  = 2
 
 # name, time limit in minutes, arguments of python. The order is the order they run in.
 $PARTS = @(
@@ -174,8 +175,8 @@ if ($IfDue) {
     }
     if ($prevStarted -and $prevStarted -le $now -and ($now - $prevStarted).TotalHours -lt $RETRY_H) { exit 0 }
 }
-if ($local.Hour -ge $NO_START_HOUR) {
-    if (-not $IfDue) { Write-Output "refused: no start from ${NO_START_HOUR}:00 Chicago to midnight, the time of the backup"; exit 3 }
+if ($local.Hour -ge $NO_START_HOUR -or $local.Hour -lt $NO_START_END) {
+    if (-not $IfDue) { Write-Output "refused: no start from ${NO_START_HOUR}:00 to 0${NO_START_END}:00 Chicago, the time of the backup"; exit 3 }
     exit 0
 }
 

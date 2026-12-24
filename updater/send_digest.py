@@ -599,7 +599,8 @@ def ok_run_times(state_path):
 def exception_verdicts(entries, rows, now, held, cut_over, moved=None, ok_runs=None, release_held=None) -> dict:
     """{source: (is it red, text)} for each `desktop_lane: skip` source, by pass_plan.exception_verdict from its written
     exception in configs/desktop_passes.json. `moved`: release_watch.digest_view's {(source, unit): day},
-    `release_held` its "held", `ok_runs` = ok_run_times(). Settings that cannot be read are red after T0 for every such source: nobody knows its latest day then."""
+    `release_held` its "held", `ok_runs` = ok_run_times(). Settings that cannot be read are red after T0 for every such
+    source: nobody knows its latest day then."""
     from updater import pass_plan                                     # noqa: PLC0415
     sids = [e["source_id"] for e in entries or [] if held(e)]
     if not sids:
