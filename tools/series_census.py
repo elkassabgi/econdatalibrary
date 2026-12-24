@@ -23,6 +23,7 @@ EXCLUSIONS (each mirrors the serving layer, not an opinion):
     derive_csv_bulk both exclude it (R384's near-miss corruption); counting it
     would double its rows.
   * *__series.parquet sidecars, *checkpoint*/*ckpt* files — derived/bookkeeping.
+  * a loader's working files (core/store_files.py): they hold series that are counted already.
 
 Writes stats.json locally (logs/stats-<date>.json kept as history), uploads to
 r2://econ-data/_aqueduct/stats.json, then verifies the LIVE endpoint flips its
@@ -79,6 +80,8 @@ sys.path.insert(0, ROOT)
 
 import duckdb                      # noqa: E402
 import pyarrow.parquet as pq       # noqa: E402
+
+from core.store_files import is_working_file  # noqa: E402
 
 
 ROOTS = [os.path.join(ROOT, "data", "clean_full"),
@@ -318,7 +321,7 @@ def source_files() -> dict[str, list[str]]:
                 for f in fns:
                     lf = f.lower()
                     if (not f.endswith(".parquet") or f.endswith("__series.parquet")
-                            or "checkpoint" in lf or "ckpt" in lf):
+                            or "checkpoint" in lf or is_working_file(os.path.join(dp, f), entry.path)):
                         continue
                     files.append(os.path.join(dp, f))
             if entry.name == "wid":

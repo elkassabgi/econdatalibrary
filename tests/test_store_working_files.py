@@ -204,7 +204,7 @@ def test_the_bulk_tools_ask_the_one_rule():
     and no file of the list keeps its own copy of the names."""
     for rel in ("tools/derive_csv_bulk.py", "tools/audit_store_vs_catalog.py", "tools/catalog_table_grain.py",
                 "core/upload_r2.py", "core/derive_csv.py", "core/broaden_catalog.py", "core/backfill_coverage.py",
-                "core/measure_uncataloged.py"):
+                "core/measure_uncataloged.py", "tools/series_census.py"):
         text = open(os.path.join(ROOT, rel), encoding="utf-8").read()
         assert re.search(r"from \S*store_files import", text), rel
         assert len(re.findall(r"\b(?:is_working_file|data_files)\(", text)) >= 1, rel
@@ -316,16 +316,76 @@ def test_old_left_files_beside_the_good_one_are_named_and_set_aside(imf):
     assert all(os.path.exists(p) for p in others + [live]), "a file that is not this source's was taken"
 
 
-def test_the_document_of_a_crashed_download_is_reported_with_its_size(imf):
+def test_the_census_does_not_count_a_working_file(tmp_path, monkeypatch):
+    from tools import series_census
+    root = tmp_path / "data" / "clean_full"
+    good = [_put(root / SRC, f"{SRC}.parquet", _table([4])), _put(root / SRC, "_live/T1.parquet", _table([4]))]
+    for n in LEFT:
+        _put(root / SRC, n, _table([4]))
+    monkeypatch.setattr(series_census, "ROOTS", [str(root)])
+    assert sorted(series_census.source_files()[SRC]) == sorted(map(str, good))
+
+
+def test_three_stopped_runs_do_not_add_three_documents(imf, monkeypatch, capsys):
+    """A document can have several GB. The stopped download of the whole flow and of a slice, three times each."""
+    store, stage = imf
+    for name in (f"{SRC}.stage.sdmx.tmp", f"{SRC}.stage.slice01.part.sdmx.tmp"):
+        def stopped(flow, agency, sid, out_path=None, min_obs=0, resume_token=None):
+            assert not [n for n in os.listdir(stage) if n.endswith(".tmp")], "the document of the run before is there"
+            (stage / name).write_bytes(b"x" * 1234)
+            raise Cut()
+        with monkeypatch.context() as m:
+            m.setattr(M.ing, "pull", stopped)
+            for _ in range(3):
+                with pytest.raises(Cut):
+                    _run()
+        assert os.listdir(stage) == [name] and _aside(stage) == {}
+        assert capsys.readouterr().out.count(f"deleted the cut write of a stopped run: {name} 1,234 bytes") == 2
+        assert LEFT_NOTE not in (_run().error or ""), "nothing waits for a person"
+
+
+def test_a_cut_write_that_cannot_be_deleted_stops_the_run(imf, monkeypatch):
     store, stage = imf
     stage.mkdir(parents=True)
-    for p in (stage / f"{SRC}.stage.sdmx.tmp", store / f"_staging_{SRC}.parquet.sdmx.tmp"):
-        p.write_bytes(b"x" * 1234)
+    held = stage / f"{SRC}.stage.sdmx.tmp"
+    held.write_bytes(b"x")
+
+    def no(*a):
+        raise PermissionError(13, "open")
+    monkeypatch.setattr(M.os, "remove", no)
+    monkeypatch.setattr(M.os, "rename", no)
+    with pytest.raises(M.TransientError, match="cannot be set aside"):
+        _run()
+    assert held.exists() and M.asked == []
+
+
+def test_the_old_document_in_the_store_is_reported_with_its_size(imf):
+    store, stage = imf
+    (store / f"_staging_{SRC}.parquet.sdmx.tmp").write_bytes(b"x" * 1234)
     note = _run().error
-    assert f"{SRC}.stage.sdmx.tmp 1,234 bytes" in note and f"_staging_{SRC}.parquet.sdmx.tmp 1,234 bytes" in note
-    assert "2,468 bytes, wait until a person deletes them" in note
+    assert f"_staging_{SRC}.parquet.sdmx.tmp 1,234 bytes" in note
+    assert "1,234 bytes, wait until a person deletes them" in note
     assert "; " not in note[note.index(LEFT_NOTE):], "health and the mail cut the note there"
-    assert len(_aside(stage)) == 2
+    assert len(_aside(stage)) == 1
+
+
+@pytest.mark.parametrize("end", ["parsed", "empty", "broken"])
+def test_the_document_of_a_slice_goes_when_the_slice_ends(tmp_path, monkeypatch, end):
+    monkeypatch.setattr(ing, "_slice_windows", lambda first=1950: [("2000", "2009"), ("2010", "2019")])
+    xml = {"parsed": b'<r><Series A="1"><Obs TIME_PERIOD="2026-01" OBS_VALUE="1"/></Series></r>', "empty": b"<r></r>", "broken": b"<r><Se"}[end]
+    base, seen = str(tmp_path / "x.stage"), []
+
+    def get(url, p):
+        seen.append([n for n in os.listdir(tmp_path) if n.endswith(".tmp")])
+        return open(p, "wb").write(xml)
+    monkeypatch.setattr(ing, "http_get_to_file", get)
+    if end == "broken":
+        with pytest.raises(ing.ET.ParseError):
+            ing._pull_sliced("EER", "IMF.STA", SRC, base, 0, resume_token="v1")
+    else:
+        ing._pull_sliced("EER", "IMF.STA", SRC, base, 0, resume_token="v1")
+    assert seen == [[]] * (1 if end == "broken" else 2), "the document of the slice before is still there"
+    assert not [n for n in os.listdir(tmp_path) if n.endswith(".tmp")]
 
 
 OLD_RECORD = b'{"flow": "EER", "key_dims": ["OLD", "OTHER"]}'
@@ -530,10 +590,12 @@ def test_finished_slices_and_their_marker_are_not_set_aside(imf):
     stage.mkdir(parents=True)
     ready = [f"{SRC}.stage.slices.json", f"{SRC}.stage.slice00.part", f"{SRC}.stage.slice00.part.dims.json"]
     torn = [f"{SRC}.stage.slice01.part.tmp", f"{SRC}.stage.slice01.part.sdmx.tmp", f"{SRC}.stage.tmp"]
-    for n in ready + torn:
+    whole = [f"{SRC}.stage", f"{SRC}.stage.dims.json", f"{SRC}.stage.slice02.part.old"]
+    for n in ready + torn + whole:
         (stage / n).write_bytes(b"1")
     M._set_aside(SRC)
-    assert sorted(os.listdir(stage)) == sorted(ready) and sorted(_aside(stage)) == sorted(torn)
+    assert sorted(os.listdir(stage)) == sorted(ready), "a cut write stays, or a finished slice is gone"
+    assert sorted(_aside(stage)) == whole, "a complete file is lost, or a cut write was kept"
 
 
 def test_the_sliced_trade_source_names_them_too(imf, monkeypatch):

@@ -71,7 +71,8 @@ def vintage(flow: str) -> "str | None":
 # there (as cepii_baci and usda do). No working file of a pull ends in .parquet any more. The readers also leave out
 # the old working names (econdl/_storefiles.py).
 #
-# A RUN TRUSTS ONLY ITS OWN STAGE. Before the pull, each file that an earlier run left is SET ASIDE, not deleted: moved
+# A RUN TRUSTS ONLY ITS OWN STAGE. A *.tmp in the stage folder is a cut write (a document of up to several GB): it is
+# deleted before the pull, or each stopped run would add one. Each other file that an earlier run left is SET ASIDE: moved
 # to data/_staging_imf/_set_aside/<source>/<time>_<process>/ and named in the result. So a stage, and above all a small
 # <stage>.dims.json, that stands there after the pull is of this run: a pull in period slices writes no record of its
 # key order, and the record of an earlier pull was then taken for its own. The one thing that a run takes over is the
@@ -112,11 +113,26 @@ def _named(size: dict) -> str:
         f" and {len(big) - 6} more" if len(big) > 6 else "")
 
 
+def _drop_cut_writes(source_id: str) -> None:
+    """Delete each *.tmp in this source's own stage folder, with a line in the log. One that cannot be deleted stays in
+    the list of the left files, and that stops the run. Nothing in the store is deleted here."""
+    for p in _files(_stage_dir(source_id)):
+        if p.endswith(".tmp"):
+            size = os.path.getsize(p)
+            try:
+                os.remove(p)
+            except OSError:
+                continue
+            print(f"[imf_direct] {source_id}: deleted the cut write of a stopped run: {os.path.basename(p)} "
+                  f"{size:,} bytes", flush=True)
+
+
 def _set_aside(source_id: str) -> list:
     """Move the left files away and return what the result must say: ALL files that wait in the set-aside folder, also
-    those of runs before, with their sizes, the largest first. The program never deletes them; a person does.
+    those of runs before, with their sizes, the largest first. The program never deletes these; a person does.
     A stage file that cannot be moved stops the run: the pull could take it for its own. A file in the store that
     cannot be moved is only named: no pull reads it."""
+    _drop_cut_writes(source_id)
     stage, store = _left_files(source_id)
     home, told, stuck, moved = os.path.join(_stage_root(), "_set_aside", source_id), [], [], 0
     if stage or store:

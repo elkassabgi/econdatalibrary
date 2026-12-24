@@ -284,12 +284,7 @@ def pull(flow: str, agency: str, source_id: str, out_path: str | None = None,
         # The staged SDMX document is multi-GB for the big flows; leaving one behind per
         # flow would fill the disk in a few runs. Removed on success, failure and exception
         # alike - the early-return paths inside cannot be relied on to cover all three.
-        _tmp = (out_path or os.path.join(OUT, f"{source_id}.parquet")) + ".sdmx.tmp"
-        try:
-            if os.path.exists(_tmp):
-                os.remove(_tmp)
-        except OSError:
-            pass
+        _drop_document(out_path or os.path.join(OUT, f"{source_id}.parquet"))
 
 
 def _is_size_ceiling(e: BaseException) -> bool:
@@ -333,6 +328,14 @@ def _drop_slice(p: str) -> bool:
         except OSError:
             pass
     return was and not os.path.exists(p)
+
+
+def _drop_document(out_path: str) -> None:
+    """Remove the staged SDMX document beside out_path, if there is one."""
+    try:
+        os.remove(out_path + ".sdmx.tmp")
+    except OSError:
+        pass
 
 
 def _pull_sliced(flow: str, agency: str, source_id: str, out_path, min_obs: int,
@@ -408,7 +411,10 @@ def _pull_sliced(flow: str, agency: str, source_id: str, out_path, min_obs: int,
                 total += have
                 continue
         print(f"[imf_direct] slice {i + 1}/{len(windows)} {a}-{b}", flush=True)
-        n = _pull_streamed(url, flow, agency, source_id, part, 0)
+        try:
+            n = _pull_streamed(url, flow, agency, source_id, part, 0)
+        finally:
+            _drop_document(part)               # parsed, empty or failed: at most one document of a slice is on the disk
         if not n:
             empty += 1
             continue
