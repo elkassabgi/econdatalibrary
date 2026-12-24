@@ -448,3 +448,28 @@ def test_the_mail_is_red_only_after_two_turns(notes, tmp_path):
     red, wait = unrecorded.mail_lines(str(tmp_path / "state.db"))
     assert len(red) == 2 and "src/_all" in red[1]
     assert any("paused/_all" in x for x in wait) and not any("paused" in x for x in red)
+
+
+def test_the_morning_mail_shows_both(notes, tmp_path, monkeypatch, capsys):
+    from tests.test_digest_in_progress import NOTE, _gate, _send, _write_state
+    from updater.state import StateStore
+    _write_state(tmp_path, [("bls", "ok", 3, None, 1, None), ("abs", "partial", 10, NOTE, 1, None)])
+    _gate(tmp_path, monkeypatch, capsys)
+    for src in ("abs", "cnb"):
+        unrecorded.begin(src, "_all")
+        unrecorded.before_write(P, _changes(["a"]))
+        unrecorded.end(recorded=False)
+    calm = _send(tmp_path, monkeypatch, capsys, run_status="success")
+    assert "NOT BOOKED" not in calm["body"] + calm["html"] and ": OK" in calm["subject"]
+    assert "cnb/_all: since" in calm["body"] and "cnb/_all: since" in calm["html"]
+    old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).timestamp()
+    for f in notes.iterdir():
+        os.utime(f, (old, old))
+    state = StateStore(str(tmp_path / "state.db"))
+    for _ in range(2):
+        state.log_run("abs", "_all", "transient_fail")
+    state.close()
+    red = _send(tmp_path, monkeypatch, capsys, run_status="success")
+    assert "ATTENTION" in red["subject"]
+    for body in (red["body"], red["html"]):
+        assert "ITS CSVs ARE NOT BOOKED" in body and "abs/_all: since" in body
