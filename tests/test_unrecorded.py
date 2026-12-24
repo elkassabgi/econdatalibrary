@@ -326,6 +326,20 @@ def test_a_state_that_cannot_be_flushed_keeps_the_note(notes, monkeypatch):
     assert unrecorded.read("src", "_all")
 
 
+def test_a_note_that_cannot_be_removed_stays_and_raises_nothing(notes, monkeypatch, capsys):
+    """end() runs after the unit is recorded: an error there would turn a good record into a failed one."""
+    def held(_path):
+        raise PermissionError(13, "a scanner has it")
+    unrecorded.pass_begins()
+    unrecorded.begin("src", "_all")
+    unrecorded.before_write(P, _changes(["a"]))
+    with monkeypatch.context() as m:
+        m.setattr(os, "remove", held)
+        unrecorded.end(recorded=True)
+    assert "stay" in capsys.readouterr().out and "notes removed 0" in unrecorded.summary()
+    assert unrecorded.read("src", "_all")
+
+
 @pytest.mark.parametrize("source", ["bea", "wid", "statcan", "unctad_gni"])
 def test_a_source_with_a_mark_of_its_own_gets_no_second_one(notes, source):
     unrecorded.begin(source, "_all")
@@ -415,6 +429,15 @@ def test_on_r2_a_note_goes_only_after_the_state_is_saved(r2, notes):
     unrecorded.state_saved(r2)
     assert not r2.held
     unrecorded.state_saved(r2)                           # nothing to do
+
+
+def test_on_r2_a_paid_list_that_cannot_be_written_raises_nothing(r2, notes, capsys):
+    notes.mkdir(parents=True)
+    (notes / "paid_on_r2.txt").mkdir()
+    unrecorded.begin("src", "_all")
+    unrecorded.before_write(P, _changes(["a"]))
+    unrecorded.end(recorded=True)
+    assert "stay" in capsys.readouterr().out and len(r2.held) == 1 and "saved 0" in unrecorded.summary()
 
 
 def test_two_runs_on_one_unit_do_not_write_one_object(r2):

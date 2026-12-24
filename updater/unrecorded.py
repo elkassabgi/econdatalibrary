@@ -205,22 +205,22 @@ def end(recorded: bool) -> None:
 
 
 def _settle(notes) -> None:
-    """The debt of these notes [(name, etag)] is in state.db, or paid. On R2 they stay until that state is saved."""
-    if blob._r2_routed() is None:
-        try:
+    """The debt of these notes [(name, etag)] is in state.db, or paid. On R2 they stay until that state is saved. A fault of
+    the disk raises nothing: the unit is recorded already, and a note that stays only makes its CSVs once more."""
+    try:
+        if blob._r2_routed() is None:
             commits_to_disk(config.STATE_DB)
-        except OSError as e:
-            print(f"[unrecorded] {len(notes)} note(s) stay: the state could not be flushed to the disk ({type(e).__name__})",
-                  flush=True)
+            for name, _etag in notes:
+                os.remove(_path(name))
+                _count["removed"] += 1
             return
-        for name, _etag in notes:
-            os.remove(_path(name))
-            _count["removed"] += 1
-        return
-    os.makedirs(_folder(), exist_ok=True)
-    with open(_paid_list(), "a", encoding="utf-8") as f:
-        f.writelines(f"{name}\t{etag}\n" for name, etag in notes)
-    _count["paid"] += len(notes)
+        os.makedirs(_folder(), exist_ok=True)
+        with open(_paid_list(), "a", encoding="utf-8") as f:
+            f.writelines(f"{name}\t{etag}\n" for name, etag in notes)
+        _count["paid"] += len(notes)
+    except OSError as e:
+        print(f"[unrecorded] of {len(notes)} note(s) some or all stay ({type(e).__name__}): the next turn makes these CSVs "
+              f"once more", flush=True)
 
 
 def read(source_id: str, unit_id: str) -> "dict | None":
