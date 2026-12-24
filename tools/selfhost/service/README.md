@@ -62,6 +62,33 @@ Remove: `boot_task.ps1 -Do Remove`, then `grant_access.ps1 -Do Revoke`.
 - **HOLD:** a file in `<root>`. The service made it because a person must look. Read `service.log`, then delete it.
 - **Logs:** `<state_dir>\logs`. `service.log`: 10 files of 5 MB. Each program: 20 MB and one old copy, cut while it runs.
 
+## The nightly swap
+
+After T0 `tools/selfhost/nightly_swap.py` makes one swap for each night, so that new series reach the users. The guard loop
+starts it (`run_catalogue_swap.ps1 -IfDue`). When, and what it checks: the header of the program.
+
+- **State:** `nightly_swap.py --status`, or `logs/catalogue_swap.last.json`. One line for each swap:
+  `logs/catalogue_swap_receipts.jsonl`.
+- **Settings:** `logs/catalogue_swap.settings.json` with `{"backup_log": "<path>"}`: the file in which the nightly backup
+  writes one line for each run. Without it the swap starts at 02:00, whether the backup ended or not.
+- **Pause:** make the file `logs/catalogue_swap.STOP`; delete it to go on.
+- **HOLD:** `logs/catalogue_swap.HOLD` holds the reason. No swap starts while it is there, because a second swap deletes the
+  older good copy. Look first, then delete the file.
+  - `before the flip: ... lost ...`: the old copy still serves. Find out why the source lost series. Repair the catalogue; or,
+    when the loss is right: `nightly_swap.py --now --accept-loss <source>=<number>`.
+  - `before the flip: an id that must be hidden ...`: the old copy still serves. The new one would have shown a hidden table.
+  - `after the flip: ...`: the new copy serves. To go back, see "Back to the last generation"; first compare the withheld
+    list, because the older copy can hold a table that was taken out since.
+  - `in doubt, nothing was deleted`: the state file, the router and `instances.json` do not agree, or the origin did not
+    answer after a swap was ended from outside. Read the three before you delete a folder. Never delete the folder of the
+    generation that the router serves.
+- **Red without HOLD, "the origin answers 403 to the secret":** the instance that serves was started with another secret.
+  See "Change the secret".
+- **By hand:** `nightly_swap.py --now`. It does the same repair and the same checks.
+- **The first copy of a new catalogue:** `swap.py --count-rows <file>` directly after the last write, then
+  `swap.py ... --expect-rows <file>`: the copy must hold exactly these counts for each source. The file can hold names of
+  sources that are not served: keep it in the origin's folder.
+
 ## Limits
 
 - While the service starts a generation for a swap, the check of the running one waits.
