@@ -286,11 +286,15 @@ def owner(tmp_path_factory):
            "-Value ($PID.ToString() + ',' + $p.StartTime.ToUniversalTime().Ticks.ToString()); Start-Sleep 900")
     proc = subprocess.Popen([WINPS, "-NoProfile", "-Command", cmd])
     try:
-        for _ in range(300):
-            if idf.exists() and idf.read_text(encoding="ascii").strip():
+        line = ""
+        for _ in range(300):                      # 30 s at most
+            try:
+                line = idf.read_text(encoding="ascii").strip() if idf.exists() else ""
+            except PermissionError:               # PowerShell still writes it: only this error, and only inside the 30 s
+                line = ""
+            if line:
                 break
             time.sleep(0.1)
-        line = idf.read_text(encoding="ascii").strip()
         assert line.count(",") == 1, line
         yield line
     finally:
