@@ -61,13 +61,14 @@ class World:
         if r2 is not None:
             s["r2"][name] = [r2, etag, T0.timestamp() + r2_dt]
 
-    def listed(self, utc="2026-12-10T02:00:00Z", start="2026-12-10T02:00:00Z", to=None, form=2, bad=()):
+    def listed(self, utc="2026-12-10T02:00:00Z", start="2026-12-10T02:00:00Z", to=None, form=2, bad=(), errors=()):
         """What `scan --relist --md5` leaves behind."""
         d = to or self.scan
         for n in ("list", "md5"):
             os.makedirs(os.path.join(d, n), exist_ok=True)
         self.K.write_json(os.path.join(d, "round.json"), {"start_utc": start})
-        self.K.write_json(os.path.join(d, "summary.json"), {"stores_not_listed": list(bad), "store_errors": []})
+        self.K.write_json(os.path.join(d, "summary.json"), {"stores_not_listed": list(bad),
+                                                              "store_errors": [[e, "503"] for e in errors]})
         for (root, st), s in self.files.items():
             self.K.write_json(os.path.join(d, "list", f"{root}__{st}.json"),
                               {"v": form, "root": root, "store": st, "utc": utc, "error": None, **s})

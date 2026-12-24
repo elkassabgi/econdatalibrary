@@ -421,7 +421,7 @@ def local_version(data: str, root: str, store: str, name: str) -> list:
 def open_scan(folder: str) -> E.Scan:
     try:
         return E.Scan(folder, LISTING)
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, TypeError) as e:
         raise K.Refused(f"the scan folder is not whole ({type(e).__name__})") from None
 
 

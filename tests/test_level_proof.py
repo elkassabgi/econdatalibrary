@@ -281,9 +281,10 @@ def test_the_scan_must_be_new_and_whole(env):
     assert env.proof() == 1
 
 
-def test_a_store_that_the_scan_did_not_list_fails(env):
+@pytest.mark.parametrize("how", ["bad", "errors"])
+def test_a_store_that_the_scan_did_not_list_fails(env, how):
     real = env.listed
-    env.listed = lambda **kw: real(bad=["clean_full/ll"], **kw)
+    env.listed = lambda **kw: real(**{how: ["clean_full/ll"]}, **kw)
     assert env.proof() == 1 and "no good listing" in env.problems("ll")
 
 

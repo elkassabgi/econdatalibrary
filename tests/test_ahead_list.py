@@ -175,6 +175,8 @@ def test_a_store_that_cannot_be_listed_is_not_judged_and_is_asked_again(env):
     env.s3.before = fail
     rc, s = env.scan()
     assert rc == 1 and s["store_errors"] == [["clean_full/aa", "503"]]
+    got = A.open_scan(env.out)                                                   # the scan's own files, not a fake
+    assert "no good listing" in got.problem("aa") and got.problem("gg") is None
     env.s3.before = None
     assert env.scan(relist=False)[0] == 0
 
@@ -327,7 +329,7 @@ def test_a_half_signed_row_is_open(dec, field, value):
     ("other source", "for another store"), ("errors", "in `errors`"), ("no revised", "no key `revised`"),
     ("edited versions", "receipt names"), ("failed", "failed, not done"), ("late write", "written during"),
     ("other code", "comparing code"), ("other sources", "comparing code"), ("local moved", "changed after the listing"),
-    ("local gone", "changed after the listing"), ("listing error", "no good listing"), ("old listing", "no good listing"),
+    ("local gone", "changed after the listing"), ("listing error", "no good listing"), ("not listed", "no good listing"), ("old listing", "no good listing"),
     ("old form", "no good listing"), ("new store", "not in the source list")])
 def test_what_is_not_proven_is_a_row_that_nobody_can_sign(dec, fault, why):
     base = str(dec.t / "footer" / "ll")
@@ -360,6 +362,8 @@ def test_what_is_not_proven_is_a_row_that_nobody_can_sign(dec, fault, why):
     elif fault == "local gone":
         os.remove(os.path.join(dec.data, "clean_full", "ll", "y.parquet"))
     elif fault == "listing error":
+        dec.listed(errors=["clean_full/ll"])
+    elif fault == "not listed":
         dec.listed(bad=["clean_full/ll"])
     elif fault == "old listing":
         dec.listed(utc="2026-12-10T01:59:59Z")

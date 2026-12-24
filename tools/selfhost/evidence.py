@@ -193,7 +193,7 @@ class Scan:
     def __init__(self, folder: str, form: int):
         self.dir, self.form = folder, form
         s = read_json(os.path.join(folder, "summary.json"))
-        self.not_listed = {*s["stores_not_listed"], *s["store_errors"]}
+        self.not_listed = {*s["stores_not_listed"], *(name for name, _error in s["store_errors"])}
         self.start = utc(read_json(os.path.join(folder, "round.json"))["start_utc"])
         self.stores = {}
         for f in sorted(os.listdir(os.path.join(folder, "list"))):
