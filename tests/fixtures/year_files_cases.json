@@ -1,0 +1,1467 @@
+{
+ "about": "Requests about a table in one file for each year, and their answers. Checked by api/worker/test/yearFiles.test.ts and api/test_conformance.py; the first one writes the answers (WRITE_YEAR_CASES=1).",
+ "year_table": "bls:HA:Big (1)",
+ "one_file": "bls:CUUR0000SA0",
+ "objects": {
+  "year_files/bls%3AHA%3ABig%20%281%29/list.json": {
+   "series_id": "bls:HA:Big (1)",
+   "version": "20261225T010203Z",
+   "rows": 10,
+   "start_date": "2023-01-01",
+   "end_date": "2025-02-01",
+   "files": [
+    {
+     "year": "2023",
+     "version": "20261224T010203Z",
+     "rows": 3,
+     "bytes": 10,
+     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "first_date": "2023-01-01",
+     "last_date": "2023-12-01"
+    },
+    {
+     "year": "2024",
+     "version": "20261225T010203Z",
+     "rows": 2,
+     "bytes": 10,
+     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "first_date": "2024-01-01",
+     "last_date": "2024-12-01"
+    },
+    {
+     "year": "2025",
+     "month": "01",
+     "version": "20261225T010203Z",
+     "rows": 2,
+     "bytes": 10,
+     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "first_date": "2025-01-01",
+     "last_date": "2025-01-31"
+    },
+    {
+     "year": "2025",
+     "month": "02",
+     "piece": 1,
+     "version": "20261225T010203Z",
+     "rows": 1,
+     "bytes": 10,
+     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "first_date": "2025-02-01",
+     "last_date": "2025-02-01"
+    },
+    {
+     "year": "2025",
+     "month": "02",
+     "piece": 2,
+     "version": "20261225T010203Z",
+     "rows": 1,
+     "bytes": 10,
+     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "first_date": "2025-02-01",
+     "last_date": "2025-02-01"
+    },
+    {
+     "year": "none",
+     "version": "20261225T010203Z",
+     "rows": 1,
+     "bytes": 10,
+     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "first_date": null,
+     "last_date": null
+    }
+   ]
+  },
+  "year_files/bls%3AHA%3ABig%20%281%29/20261224T010203Z/2023.csv": "series_id,obs_date,value\nk1,2023-01-01,1\nk1,2023-06-01,2.5\nk2,2023-12-01,3\n",
+  "year_files/bls%3AHA%3ABig%20%281%29/20261225T010203Z/2024.csv": "series_id,obs_date,value\nk1,2024-01-01,1\nk1,2024-12-01,2\n",
+  "year_files/bls%3AHA%3ABig%20%281%29/20261225T010203Z/2025-01.csv": "series_id,obs_date,value\nk1,2025-01-01,1\nk1,2025-01-31,2\n",
+  "year_files/bls%3AHA%3ABig%20%281%29/20261225T010203Z/2025-02_p1.csv": "series_id,obs_date,value\nk1,2025-02-01,1\n",
+  "year_files/bls%3AHA%3ABig%20%281%29/20261225T010203Z/2025-02_p2.csv": "series_id,obs_date,value\nk2,2025-02-01,1\n",
+  "year_files/bls%3AHA%3ABig%20%281%29/20261225T010203Z/none.csv": "series_id,obs_date,value\nk1,,7\n",
+  "year_files/bls%3AHA%3ABig%20%281%29/20261201T000000Z/2023.csv": "series_id,obs_date,value\nk1,2023-01-01,9\n"
+ },
+ "cases": [
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?raw=1",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "table_in_years",
+     "series_id": "bls:HA:Big (1)",
+     "detail": "This table has 10 rows. That is too much for one file, so we give it as 6 files, by year from 2023 to 2025; a large year is in more than one file. Together they hold every row that we have of this table. Add ?year=2025 to the address, or see the list of files in the metadata.",
+     "years_url": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2023&raw=1",
+   "answer": {
+    "status": 200,
+    "body": "series_id,obs_date,value\nk1,2023-01-01,1\nk1,2023-06-01,2.5\nk2,2023-12-01,3\n",
+    "part": "only year 2023. This is not the whole table: it is given in several files, by year, and the metadata has their list.",
+    "name": "attachment; filename=\"bls_HA_Big_1__2023.csv\""
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2024&raw=1",
+   "answer": {
+    "status": 200,
+    "body": "series_id,obs_date,value\nk1,2024-01-01,1\nk1,2024-12-01,2\n",
+    "part": "only year 2024. This is not the whole table: it is given in several files, by year, and the metadata has their list.",
+    "name": "attachment; filename=\"bls_HA_Big_1__2024.csv\""
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&raw=1",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "table_in_years",
+     "series_id": "bls:HA:Big (1)",
+     "detail": "The year 2025 is in 3 files. Choose one of them.",
+     "years_url": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+     "files": [
+      {
+       "year": "2025",
+       "month": "01",
+       "version": "20261225T010203Z",
+       "rows": 2,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2025-01-01",
+       "last_date": "2025-01-31",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=01&v=20261225T010203Z"
+      },
+      {
+       "year": "2025",
+       "month": "02",
+       "piece": 1,
+       "version": "20261225T010203Z",
+       "rows": 1,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2025-02-01",
+       "last_date": "2025-02-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=1&v=20261225T010203Z"
+      },
+      {
+       "year": "2025",
+       "month": "02",
+       "piece": 2,
+       "version": "20261225T010203Z",
+       "rows": 1,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2025-02-01",
+       "last_date": "2025-02-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=2&v=20261225T010203Z"
+      }
+     ]
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=01&raw=1",
+   "answer": {
+    "status": 200,
+    "body": "series_id,obs_date,value\nk1,2025-01-01,1\nk1,2025-01-31,2\n",
+    "part": "only year 2025, month 01. This is not the whole table: it is given in several files, by year, and the metadata has their list.",
+    "name": "attachment; filename=\"bls_HA_Big_1__2025-01.csv\""
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&raw=1",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "table_in_years",
+     "series_id": "bls:HA:Big (1)",
+     "detail": "The year 2025 is in 2 files. Choose one of them.",
+     "years_url": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+     "files": [
+      {
+       "year": "2025",
+       "month": "02",
+       "piece": 1,
+       "version": "20261225T010203Z",
+       "rows": 1,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2025-02-01",
+       "last_date": "2025-02-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=1&v=20261225T010203Z"
+      },
+      {
+       "year": "2025",
+       "month": "02",
+       "piece": 2,
+       "version": "20261225T010203Z",
+       "rows": 1,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2025-02-01",
+       "last_date": "2025-02-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=2&v=20261225T010203Z"
+      }
+     ]
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=2&raw=1",
+   "answer": {
+    "status": 200,
+    "body": "series_id,obs_date,value\nk2,2025-02-01,1\n",
+    "part": "only year 2025, month 02, piece 2. This is not the whole table: it is given in several files, by year, and the metadata has their list.",
+    "name": "attachment; filename=\"bls_HA_Big_1__2025-02_p2.csv\""
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=03",
+   "answer": {
+    "status": 404,
+    "body": {
+     "error": "year_not_found",
+     "series_id": "bls:HA:Big (1)",
+     "detail": "The year 2025 has no such file. Its files are in this answer.",
+     "years_url": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+     "files": [
+      {
+       "year": "2025",
+       "month": "01",
+       "version": "20261225T010203Z",
+       "rows": 2,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2025-01-01",
+       "last_date": "2025-01-31",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=01&v=20261225T010203Z"
+      },
+      {
+       "year": "2025",
+       "month": "02",
+       "piece": 1,
+       "version": "20261225T010203Z",
+       "rows": 1,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2025-02-01",
+       "last_date": "2025-02-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=1&v=20261225T010203Z"
+      },
+      {
+       "year": "2025",
+       "month": "02",
+       "piece": 2,
+       "version": "20261225T010203Z",
+       "rows": 1,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2025-02-01",
+       "last_date": "2025-02-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=2&v=20261225T010203Z"
+      }
+     ]
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=none&raw=1",
+   "answer": {
+    "status": 200,
+    "body": "series_id,obs_date,value\nk1,,7\n",
+    "part": "only the rows without a date. This is not the whole table: it is given in several files, by year, and the metadata has their list.",
+    "name": "attachment; filename=\"bls_HA_Big_1__rows_without_a_date.csv\""
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2019",
+   "answer": {
+    "status": 404,
+    "body": {
+     "error": "year_not_found",
+     "series_id": "bls:HA:Big (1)",
+     "detail": "This table has no rows for the year 2019. The list of files in the metadata has its years.",
+     "years_url": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=23",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "bad_request",
+     "detail": "year must be four digits, or none for the rows without a date"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "bad_request",
+     "detail": "year must be four digits, or none for the rows without a date"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2023&month=13",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "bad_request",
+     "detail": "month must be two digits, 01 to 12"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?month=01",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "bad_request",
+     "detail": "month, piece and v need year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?v=20261224T010203Z",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "bad_request",
+     "detail": "month, piece and v need year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2023&piece=0",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "bad_request",
+     "detail": "piece must be a number from 1"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2023&v=..%2Fx",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "bad_request",
+     "detail": "v is not a version of a file"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2023&from=2023-01-01",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "bad_request",
+     "detail": "use year, or from and to, not both"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2023&raw=1&v=20261201T000000Z",
+   "answer": {
+    "status": 200,
+    "body": "series_id,obs_date,value\nk1,2023-01-01,9\n",
+    "part": "only year 2023. This is not the whole table: it is given in several files, by year, and the metadata has their list.",
+    "name": "attachment; filename=\"bls_HA_Big_1__2023.csv\""
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2023&v=20261130T000000Z",
+   "answer": {
+    "status": 410,
+    "body": {
+     "error": "file_replaced",
+     "series_id": "bls:HA:Big (1)",
+     "detail": "This version of the file is not here any more. The list of files in the metadata has the new addresses.",
+     "years_url": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?from=2023-03-01&to=2023-07-31&raw=1",
+   "answer": {
+    "status": 200,
+    "body": "series_id,obs_date,value\nk1,2023-06-01,2.5\n",
+    "part": "only year 2023, and of it only the dates from 2023-03-01 to 2023-07-31. This is not the whole table: it is given in several files, by year, and the metadata has their list.",
+    "name": "attachment; filename=\"bls_HA_Big_1__from_2023-03-01_to_2023-07-31.csv\""
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?to=2023-07-31&raw=1",
+   "answer": {
+    "status": 200,
+    "body": "series_id,obs_date,value\nk1,2023-01-01,1\nk1,2023-06-01,2.5\n",
+    "part": "only year 2023, and of it only the dates to 2023-07-31. This is not the whole table: it is given in several files, by year, and the metadata has their list.",
+    "name": "attachment; filename=\"bls_HA_Big_1__to_2023-07-31.csv\""
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?from=2023-06-02&to=2023-06-03",
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "resolver_empty",
+     "series_id": "bls:HA:Big (1)",
+     "detail": "the series id resolves to a stored object but it has zero observations. Refusing to emit an empty series silently."
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?from=2023-03-01&to=2024-03-01",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "table_in_years",
+     "series_id": "bls:HA:Big (1)",
+     "detail": "The dates that you ask for are in 2 files. We do not join files in one answer. Load them one by one, or ask for dates in one year.",
+     "years_url": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+     "files": [
+      {
+       "year": "2023",
+       "version": "20261224T010203Z",
+       "rows": 3,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2023-01-01",
+       "last_date": "2023-12-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2023&v=20261224T010203Z"
+      },
+      {
+       "year": "2024",
+       "version": "20261225T010203Z",
+       "rows": 2,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2024-01-01",
+       "last_date": "2024-12-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2024&v=20261225T010203Z"
+      }
+     ]
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?from=2010-01-01&to=2010-12-31",
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "resolver_empty",
+     "series_id": "bls:HA:Big (1)",
+     "detail": "This table has no row in the dates that you ask for. The list of files in the metadata has its years.",
+     "years_url": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "answer": {
+    "status": 200,
+    "body": {
+     "csv_url": null,
+     "start_date": "2023-01-01",
+     "end_date": "2025-02-01",
+     "rows": 10,
+     "files_note": "This table has 10 rows. That is too much for one file, so we give it as 6 files, by year from 2023 to 2025; a large year is in more than one file. Together they hold every row that we have of this table. Add ?year=2025 to the address, or see the list of files in the metadata.",
+     "files_version": "20261225T010203Z",
+     "files": [
+      {
+       "year": "2023",
+       "version": "20261224T010203Z",
+       "rows": 3,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2023-01-01",
+       "last_date": "2023-12-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2023&v=20261224T010203Z"
+      },
+      {
+       "year": "2024",
+       "version": "20261225T010203Z",
+       "rows": 2,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2024-01-01",
+       "last_date": "2024-12-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2024&v=20261225T010203Z"
+      },
+      {
+       "year": "2025",
+       "month": "01",
+       "version": "20261225T010203Z",
+       "rows": 2,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2025-01-01",
+       "last_date": "2025-01-31",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=01&v=20261225T010203Z"
+      },
+      {
+       "year": "2025",
+       "month": "02",
+       "piece": 1,
+       "version": "20261225T010203Z",
+       "rows": 1,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2025-02-01",
+       "last_date": "2025-02-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=1&v=20261225T010203Z"
+      },
+      {
+       "year": "2025",
+       "month": "02",
+       "piece": 2,
+       "version": "20261225T010203Z",
+       "rows": 1,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2025-02-01",
+       "last_date": "2025-02-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=2&v=20261225T010203Z"
+      },
+      {
+       "year": "none",
+       "version": "20261225T010203Z",
+       "rows": 1,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": null,
+       "last_date": null,
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=none&v=20261225T010203Z"
+      }
+     ],
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 5,
+    "start_date": "2023-01-01",
+    "end_date": "2024-12-01",
+    "files": [
+     {
+      "year": "2023",
+      "version": "20261224T010203Z",
+      "rows": 3,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2023-01-01",
+      "last_date": "2023-12-01"
+     },
+     {
+      "year": "2024",
+      "version": "20261225T010203Z",
+      "rows": 2,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2024-01-01",
+      "last_date": "2024-12-01"
+     }
+    ],
+    "exception": "Two pairs were not asked."
+   },
+   "answer": {
+    "status": 200,
+    "body": {
+     "csv_url": null,
+     "start_date": "2023-01-01",
+     "end_date": "2024-12-01",
+     "rows": 5,
+     "files_note": "This table has 5 rows. That is too much for one file, so we give it as 2 files, one for each year from 2023 to 2024. Together they hold every row that we have of this table. Two pairs were not asked. Add ?year=2024 to the address, or see the list of files in the metadata.",
+     "files_version": "20261225T010203Z",
+     "files": [
+      {
+       "year": "2023",
+       "version": "20261224T010203Z",
+       "rows": 3,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2023-01-01",
+       "last_date": "2023-12-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2023&v=20261224T010203Z"
+      },
+      {
+       "year": "2024",
+       "version": "20261225T010203Z",
+       "rows": 2,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": "2024-01-01",
+       "last_date": "2024-12-01",
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2024&v=20261225T010203Z"
+      }
+     ],
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 1,
+    "start_date": null,
+    "end_date": null,
+    "files": [
+     {
+      "year": "none",
+      "version": "20261225T010203Z",
+      "rows": 1,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": null,
+      "last_date": null
+     }
+    ]
+   },
+   "answer": {
+    "status": 200,
+    "body": {
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "rows": 1,
+     "files_note": "This table has 1 rows. That is too much for one file, so we give it as 1 files, by year; a large year is in more than one file. Together they hold every row that we have of this table. See the list of files in the metadata.",
+     "files_version": "20261225T010203Z",
+     "files": [
+      {
+       "year": "none",
+       "version": "20261225T010203Z",
+       "rows": 1,
+       "bytes": 10,
+       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "first_date": null,
+       "last_date": null,
+       "csv_url": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=none&v=20261225T010203Z"
+      }
+     ],
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv",
+   "list": null,
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "series_id": "bls:HA:Big (1)",
+     "detail": "This table is given in files by year, and their list can not be read now. Please try again later.",
+     "years_url": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2024",
+   "list": "{",
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "series_id": "bls:HA:Big (1)",
+     "detail": "This table is given in files by year, and their list can not be read now. Please try again later.",
+     "years_url": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": null,
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": "{",
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 9,
+    "start_date": "2023-01-01",
+    "end_date": "2025-02-01",
+    "files": [
+     {
+      "year": "2023",
+      "version": "20261224T010203Z",
+      "rows": 3,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2023-01-01",
+      "last_date": "2023-12-01"
+     },
+     {
+      "year": "2024",
+      "version": "20261225T010203Z",
+      "rows": 2,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2024-01-01",
+      "last_date": "2024-12-01"
+     },
+     {
+      "year": "2025",
+      "month": "01",
+      "version": "20261225T010203Z",
+      "rows": 2,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2025-01-01",
+      "last_date": "2025-01-31"
+     },
+     {
+      "year": "2025",
+      "month": "02",
+      "piece": 1,
+      "version": "20261225T010203Z",
+      "rows": 1,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2025-02-01",
+      "last_date": "2025-02-01"
+     },
+     {
+      "year": "2025",
+      "month": "02",
+      "piece": 2,
+      "version": "20261225T010203Z",
+      "rows": 1,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2025-02-01",
+      "last_date": "2025-02-01"
+     },
+     {
+      "year": "none",
+      "version": "20261225T010203Z",
+      "rows": 1,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": null,
+      "last_date": null
+     }
+    ]
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 3,
+    "start_date": "2025-01-01",
+    "end_date": "2025-02-01",
+    "files": [
+     {
+      "year": "2025",
+      "month": "01",
+      "version": "20261225T010203Z",
+      "rows": 2,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2025-01-01",
+      "last_date": "2025-01-31"
+     },
+     {
+      "year": "2025",
+      "month": "02",
+      "piece": 2,
+      "version": "20261225T010203Z",
+      "rows": 1,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2025-02-01",
+      "last_date": "2025-02-01"
+     }
+    ]
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 5,
+    "start_date": "2023-01-01",
+    "end_date": "2024-12-01",
+    "files": [
+     {
+      "year": "2024",
+      "version": "20261225T010203Z",
+      "rows": 2,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2024-01-01",
+      "last_date": "2024-12-01"
+     },
+     {
+      "year": "2023",
+      "version": "20261224T010203Z",
+      "rows": 3,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2023-01-01",
+      "last_date": "2023-12-01"
+     }
+    ]
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 4,
+    "start_date": "2023-01-01",
+    "end_date": "2023-12-01",
+    "files": [
+     {
+      "year": "none",
+      "version": "20261225T010203Z",
+      "rows": 1,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": null,
+      "last_date": null
+     },
+     {
+      "year": "2023",
+      "version": "20261224T010203Z",
+      "rows": 3,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2023-01-01",
+      "last_date": "2023-12-01"
+     }
+    ]
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 4,
+    "start_date": "2025-01-01",
+    "end_date": "2025-12-01",
+    "files": [
+     {
+      "year": "2025",
+      "version": "20261225T010203Z",
+      "rows": 2,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2025-01-01",
+      "last_date": "2025-12-01"
+     },
+     {
+      "year": "2025",
+      "month": "01",
+      "version": "20261225T010203Z",
+      "rows": 2,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2025-01-01",
+      "last_date": "2025-01-31"
+     }
+    ]
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 6,
+    "start_date": "2023-01-01",
+    "end_date": "2023-12-01",
+    "files": [
+     {
+      "year": "2023",
+      "version": "20261224T010203Z",
+      "rows": 3,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2023-01-01",
+      "last_date": "2023-12-01"
+     },
+     {
+      "year": "2023",
+      "version": "20261224T010203Z",
+      "rows": 3,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2023-01-01",
+      "last_date": "2023-12-01"
+     }
+    ]
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:CUUR0000SA0",
+    "version": "20261225T010203Z",
+    "rows": 5,
+    "start_date": "2023-01-01",
+    "end_date": "2024-12-01",
+    "files": [
+     {
+      "year": "2023",
+      "version": "20261224T010203Z",
+      "rows": 3,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2023-01-01",
+      "last_date": "2023-12-01"
+     },
+     {
+      "year": "2024",
+      "version": "20261225T010203Z",
+      "rows": 2,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2024-01-01",
+      "last_date": "2024-12-01"
+     }
+    ]
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 5,
+    "start_date": "2023-01-01",
+    "end_date": "2030-01-01",
+    "files": [
+     {
+      "year": "2023",
+      "version": "20261224T010203Z",
+      "rows": 3,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2023-01-01",
+      "last_date": "2023-12-01"
+     },
+     {
+      "year": "2024",
+      "version": "20261225T010203Z",
+      "rows": 2,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2024-01-01",
+      "last_date": "2024-12-01"
+     }
+    ]
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 5,
+    "start_date": "2023-01-01",
+    "end_date": "2024-12-01",
+    "files": [
+     {
+      "year": "2023",
+      "version": "20261224T010203Z",
+      "rows": 3,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2023-01-01",
+      "last_date": "2023-12-01"
+     },
+     {
+      "year": "2024",
+      "version": "20261225T010203Z",
+      "rows": 2,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2024-01-01",
+      "last_date": "2024-12-01"
+     }
+    ],
+    "exception": " "
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 3,
+    "start_date": "2023-01-01",
+    "end_date": "2023-12-01",
+    "files": [
+     {
+      "year": "2023",
+      "version": "../x",
+      "rows": 3,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2023-01-01",
+      "last_date": "2023-12-01"
+     }
+    ]
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 3,
+    "start_date": "2023-01-01",
+    "end_date": "2024-01-01",
+    "files": [
+     {
+      "year": "2023",
+      "version": "20261224T010203Z",
+      "rows": 3,
+      "bytes": 10,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "first_date": "2023-01-01",
+      "last_date": "2024-01-01"
+     }
+    ]
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 3,
+    "start_date": "2023-01-01",
+    "end_date": "2023-12-01",
+    "files": [
+     {
+      "year": "2023",
+      "version": "20261224T010203Z",
+      "rows": 3,
+      "bytes": 10,
+      "sha256": "A",
+      "first_date": "2023-01-01",
+      "last_date": "2023-12-01"
+     }
+    ]
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3AHA%3ABig%20(1).metadata.json",
+   "list": {
+    "series_id": "bls:HA:Big (1)",
+    "version": "20261225T010203Z",
+    "rows": 0,
+    "start_date": null,
+    "end_date": null,
+    "files": []
+   },
+   "answer": {
+    "status": 502,
+    "body": {
+     "error": "data_unavailable",
+     "detail": "The list of the files can not be read now. Please try again later.",
+     "csv_url": null,
+     "start_date": null,
+     "end_date": null,
+     "files_note": "The list of the files can not be read now. Please try again later.",
+     "files": null,
+     "data_mark": "In several files, by year"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3ACUUR0000SA0.csv?year=none",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "bad_request",
+     "detail": "year must be four digits"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3ACUUR0000SA0.csv?year=2024&month=01",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "bad_request",
+     "detail": "month is only for a table that is given in files by year; this one is one file"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3ACUUR0000SA0.csv?v=20261224T010203Z",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "bad_request",
+     "detail": "v is only for a table that is given in files by year; this one is one file"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/series/bls%3ACUUR0000SA0.csv?year=2024&to=2024-05-01",
+   "answer": {
+    "status": 400,
+    "body": {
+     "error": "bad_request",
+     "detail": "use year, or from and to, not both"
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/bundle?ids=bls%3AHA%3ABig%20(1),bls%3ACUUR0000SA0",
+   "answer": {
+    "status": 200,
+    "body": {
+     "files": 7,
+     "unresolved": [],
+     "resources": [
+      {
+       "name": "bls",
+       "path": [
+        "/v1/series/bls%3ACUUR0000SA0.csv",
+        "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2023&v=20261224T010203Z",
+        "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2024&v=20261225T010203Z",
+        "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=01&v=20261225T010203Z",
+        "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=1&v=20261225T010203Z",
+        "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=2&v=20261225T010203Z",
+        "/v1/series/bls%3AHA%3ABig%20(1).csv?year=none&v=20261225T010203Z"
+       ],
+       "econdl:series_ids": [
+        "bls:CUUR0000SA0",
+        "bls:HA:Big (1)"
+       ],
+       "econdl:files_by_year": {
+        "bls:HA:Big (1)": [
+         "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2023&v=20261224T010203Z",
+         "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2024&v=20261225T010203Z",
+         "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=01&v=20261225T010203Z",
+         "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=1&v=20261225T010203Z",
+         "/v1/series/bls%3AHA%3ABig%20(1).csv?year=2025&month=02&piece=2&v=20261225T010203Z",
+         "/v1/series/bls%3AHA%3ABig%20(1).csv?year=none&v=20261225T010203Z"
+        ]
+       }
+      }
+     ]
+    },
+    "part": null,
+    "name": null
+   }
+  },
+  {
+   "get": "/v1/bundle?ids=bls%3AHA%3ABig%20(1),bls%3ACUUR0000SA0",
+   "list": "{",
+   "answer": {
+    "status": 200,
+    "body": {
+     "files": 1,
+     "unresolved": [
+      {
+       "id": "bls:HA:Big (1)",
+       "reason": "data_unavailable: this table is given in files by year, and their list can not be read now"
+      }
+     ],
+     "resources": [
+      {
+       "name": "bls",
+       "path": [
+        "/v1/series/bls%3ACUUR0000SA0.csv"
+       ],
+       "econdl:series_ids": [
+        "bls:CUUR0000SA0"
+       ]
+      }
+     ]
+    },
+    "part": null,
+    "name": null
+   }
+  }
+ ]
+}

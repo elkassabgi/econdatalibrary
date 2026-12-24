@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import os
 import threading
 
 import pyarrow as pa
@@ -178,6 +179,7 @@ def _collect_changed(t, keys, same_as_next, n_existing, out):
 # the unit's report, AFTER the file is written. A merge that is refused or fails leaves nothing.
 # NOT counted: a merge in another process, a writer that does not use this module, a change in a column other than
 # `value` (the served CSV holds series_id, obs_date, value).
+WHOLE_MIN_ROWS = 1_000                       # below this many stored rows the rule whole=True does not judge
 CHANGED_NAMED_CAP = 500_000                  # named series for each unit; above it the report says "not all named"
 CHANGED_ROWS_CAP = 5_000_000                 # changed rows of one merge; above it the names are not collected (memory)
 CHANGED_STEP_ROWS = 1_000_000                # rows of the sorted table that the count looks at in one step (memory)
@@ -647,7 +649,7 @@ book the whole source transient_fail (design review of 2026-09-07, change 2)."""
 
 def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
                     min_ratio=0.97, allow_empty=False, blob=None,
-                    report_changed_keys=False, changed_keys_cap=CHANGED_KEYS_CAP, own_guard=False):
+                    report_changed_keys=False, changed_keys_cap=CHANGED_KEYS_CAP, own_guard=False, whole=False):
     """Publish new_table to out_path under the never-shrink invariant.
 
     Returns (rows_written, last_obs_date).
@@ -681,6 +683,10 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
     VALUES (2026-12-24): a write that would take stored values away, or bring rows without values, above a small limit,
     raises merge_guard.ValuesRefused (a DefinitiveError) and writes nothing; see updater/merge_guard.py. own_guard=True:
     the caller judged the emptied cells itself with a finer rule (bea); every other rule of the guard holds.
+
+    whole=True (2026-12-24): the caller asked the publisher for the WHOLE file. An answer with less than 1 % of the rows that
+    we hold is then no update: DefinitiveError, nothing is written, and the caller stores no stamp. Without this the merge
+    kept the old rows, the pass was quiet, and the stamp of the broken file stopped every later question.
     """
     if report_changed_keys:
         if mode != "merge":
@@ -721,6 +727,9 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
         prior = _table_from_bytes(raw) if raw is not None else None
         old_rows = prior.num_rows if prior is not None else 0
         existing = prior if mode == "merge" else None
+    if whole and old_rows >= WHOLE_MIN_ROWS and new_table.num_rows * 100 < old_rows:
+        raise DefinitiveError(f"ANSWER REFUSED: {os.path.basename(str(out_path))}: the publisher's whole file has {new_table.num_rows:,} "
+                              f"rows, we hold {old_rows:,}; nothing was written")
     watch = merge_guard.watch(out_path, new_table, dedup_keys, own_guard=own_guard)
 
     _TLS.pending = _no_changes() if mode == "merge" else None

@@ -214,13 +214,19 @@ edl_metadata <- function(series_id) {
 #'
 #' @param series_id Exact catalogue id.
 #' @param from,to   Optional inclusive date window, "YYYY-MM-DD".
+#' @param year      One year. A very large table is given in one file for each year; without a year
+#'   the API refuses it and says which years there are.
+#' @param month,piece With year: which file, when one year is in more than one.
 #' @return data.frame with series_id (character), obs_date (Date), value (numeric).
 #' @export
-edl_series <- function(series_id, from = NULL, to = NULL) {
+edl_series <- function(series_id, from = NULL, to = NULL, year = NULL, month = NULL, piece = NULL) {
   stopifnot(is.character(series_id), length(series_id) == 1L)
   query <- list()
   if (!is.null(from)) query$from <- from
   if (!is.null(to))   query$to   <- to
+  if (!is.null(year))  query$year  <- as.character(year)
+  if (!is.null(month)) query$month <- sprintf("%02d", as.integer(month))
+  if (!is.null(piece)) query$piece <- as.integer(piece)
   resp <- .edl_request(paste0("/v1/series/",
                               utils::URLencode(series_id, reserved = TRUE), ".csv"),
                        query)

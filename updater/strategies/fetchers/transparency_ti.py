@@ -236,7 +236,7 @@ def update(unit, since) -> Result:
                     "obs_date": pa.array([dt.date(y, 12, 31) for (_c, y), _v in rows], pa.date32()),
                     "value": pa.array([v for _k, v in rows], pa.float64())})
 
-    n, md, changed = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP, report_changed_keys=True)
+    n, md, changed = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP, report_changed_keys=True)
     if n > before:
         tally.added_unit(n - before)
     elif changed:

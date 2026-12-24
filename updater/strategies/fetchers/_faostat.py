@@ -323,10 +323,10 @@ def run(source_id: str) -> Result:
     # compares the values, so ask it. The changed set also limits the CSV phase to the series that changed.
     changed = None
     if tbl.num_rows <= CHANGED_KEYS_CAP:
-        n, md, changed = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP,
+        n, md, changed = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP,
                                                report_changed_keys=True, changed_keys_cap=CHANGED_KEYS_CAP)
     else:
-        n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+        n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
     if changed and n <= before:
         tally.revised_unit(code)
     else:
