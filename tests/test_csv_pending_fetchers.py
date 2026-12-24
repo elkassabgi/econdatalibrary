@@ -856,6 +856,96 @@ def test_ilostat_a_broken_replacement_of_an_owed_indicator_is_not_reported(ilo, 
     assert ilo.run() == ("ok", ["A"], ["ilostat:A"])
 
 
+def _ilo_empties(ilo, *ids):
+    """ILO's list says 0 rows for `ids`, with a new stamp, and its file has none."""
+    real = ilo.mod.ig.process_one
+    ilo.mp.setattr(ilo.mod.ig, "read_toc", lambda: [
+        {"id": k, "last.update": v, "n.records": 0 if k in ids else 2} for k, v in ilo.published.items()])
+
+    def process_one(ds):
+        if ds["id"] not in ids:
+            return real(ds)
+        ilo.down.append(ds["id"])
+        return ds["id"], 0, 0, 0, "empty", None, None, 0, 0.1
+    ilo.mp.setattr(ilo.mod.ig, "process_one", process_one)
+    for k in ids:
+        ilo.published[k] = "9"
+
+
+def _bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def test_ilostat_an_owed_indicator_that_falls_to_no_rows_gets_its_csvs_from_the_stored_file(ilo, capsys):
+    ilo.dies()
+    before = _bytes(ilo.path("A"))
+    _ilo_empties(ilo, "A")
+    assert ilo.run() == ("ok", ["A"], _ilo_ids("ABCDE"))
+    assert _bytes(ilo.path("A")) == before, "the stored file stays"
+    assert "A: ILO's list says 0 rows, and its CSVs are owed - they are made from the stored file" in capsys.readouterr().out
+    assert ilo.run() == ("no_change", [], []) and ilo.file("_toc_vintages.json")["A"] == "9 n=0"
+
+
+def test_ilostat_that_debt_stays_when_the_csv_step_is_lost(ilo):
+    ilo.dies()
+    _ilo_empties(ilo, "A")
+    ilo.dies()
+    assert "A" in ilo.pending() and "A" not in ilo.file("_toc_vintages.json") and ilo.mod.current_vintage(None) is None
+    assert ilo.run() == ("ok", [], _ilo_ids("ABCDE"))
+
+
+@pytest.mark.parametrize("how", ["no rows", "not in the list"])
+def test_ilostat_a_debt_whose_file_is_not_here_is_named_until_it_is(ilo, monkeypatch, how):
+    ilo.run()
+    ilo.published["A"] = "2"
+    ilo.dies()                                                           # A is owed
+    ilo.another_runner()
+    if how == "no rows":
+        _ilo_empties(ilo, "A")
+    else:
+        del ilo.published["A"]
+    for _ in range(2):
+        status, _down, made = ilo.run()
+        assert (status, made) == ("partial", []) and "A" in ilo.state.get_unit("ilostat", "_all")["last_error"]
+        assert list(ilo.file(_csv_pending.FILE)["unmade"]) == ["A"] and ilo.mod.current_vintage(None) is None
+    monkeypatch.setattr(_csv_pending, "not_the_stored_file", lambda p: "")
+    assert ilo.run()[::2] == ("ok", ["ilostat:A"])
+    assert ilo.run()[::2] == ("no_change", []) and "unmade" not in ilo.file(_csv_pending.FILE)
+
+
+def test_ilostat_a_debt_that_left_the_list_gets_its_turn_when_every_pass_spends_its_budget(ilo, monkeypatch):
+    ilo.run()
+    ilo.published["A"] = "2"
+    ilo.dies()                                                           # A is owed
+    ilo.another_runner()
+    del ilo.published["A"]
+    monkeypatch.setattr(_csv_pending, "_bring_here", lambda p: "")
+    ilo.budget, made = 1, []
+    for v in ("3", "4", "5"):
+        ilo.published = {k: v for k in "BCDE"}                           # more work than a pass can do
+        made += ilo.run()[2]
+    assert "ilostat:A" in made and "unmade" not in ilo.file(_csv_pending.FILE)
+    assert len(made) > 1, "the others get their turn too"
+
+
+def test_ilostat_a_failed_download_does_not_lose_the_debt_of_a_later_empty_table(ilo, monkeypatch):
+    ilo.dies()
+    ilo.published["A"] = "2"
+    with monkeypatch.context() as m:
+        m.setattr(ilo.mod.ig, "process_one", lambda ds: (_ for _ in ()).throw(OSError("planted")))
+        assert ilo.run() == ("partial", [], _ilo_ids("BCDE"))
+    _ilo_empties(ilo, "A")
+    assert ilo.run() == ("ok", ["A"], ["ilostat:A"])
+
+
+def test_ilostat_an_empty_table_without_a_debt_makes_no_csv(ilo):
+    ilo.run()
+    ilo.run()
+    _ilo_empties(ilo, "A")
+    assert ilo.run()[1:] == (["A"], []) and ilo.file("_toc_vintages.json")["A"] == "9 n=0"
+
+
 # ---- noaa --------------------------------------------------------------------------------------------------------
 class _Noaa(_Rig):
     """published: {dataset: (validator, observations; 0: the archive melts to nothing)}"""

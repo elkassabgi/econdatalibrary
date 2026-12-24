@@ -214,6 +214,16 @@ def _fetch_split_map(out_dir) -> None:
               flush=True)
 
 
+def _owe_from_store(pending, iid, version, tally, reason) -> None:
+    """The CSVs of an owed indicator without a new file at ILO are made from the file in our store. No row and no CSV is
+    taken away. When that file cannot be read here, the debt stays and the pass is partial and names it."""
+    why = pending.keep(iid, version)
+    print(f"[ilostat] {iid}: {reason}, and its CSVs are owed - "
+          + (f"the debt stays: {why}" if why else "they are made from the stored file, which stays"), flush=True)
+    if why:
+        tally.transient_unit(f"{iid}: {reason}, its CSVs are owed and {why}")
+
+
 def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
@@ -225,7 +235,7 @@ def update(unit, since) -> Result:
 
     sidecar = _load(out_dir)
     pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar),
-                         lambda iid: os.path.join(out_dir, f"{iid}.parquet"))
+                         lambda iid: os.path.join(out_dir, f"{iid}.parquet"), keep_debt=True)
     again = set(pending.begin())                             # their CSVs are owed, and the files are not here
     # An indicator that ILO took out of its list cannot be asked for again; its mark would keep the probe open for ever.
     listed = {ds.get("id") for ds in rows}
@@ -248,6 +258,14 @@ def update(unit, since) -> Result:
     # unmet: 50000 changed series_keys have no catalog mapping". Complete: <= ~1,961 stems.
     changed: dict = {}
     dl = Deadline(minutes=BUDGET_MIN)
+
+    # First: after the list below the budget can be spent in every pass, and these would never get their turn.
+    for iid in sorted(pending.unmade.keys() - listed):
+        if dl.spent():
+            deferred += 1
+            tally.deferred_unit(iid)
+            continue
+        _owe_from_store(pending, iid, "", tally, "ILO's list does not have it any more")
 
     for ds in sorted(_resume_order(rows, load_rotation(out_dir)), key=lambda r: _rid(r) not in again):
         iid = ds.get("id")
@@ -304,7 +322,11 @@ def update(unit, since) -> Result:
                 unchanged += 1        # the TOC itself declares it empty; not an error
                 if blob.exists(stored):
                     now_empty.append(iid)                    # the file stays: nothing is deleted without a decision
-                if version:
+                if iid in pending.unmade:
+                    # Its last file never got its CSVs, and no new file will bring them. The version is not noted here:
+                    # a later pass notes it when the CSV step has ended.
+                    _owe_from_store(pending, iid, version, tally, "ILO's list says 0 rows")
+                elif version:
                     sidecar[iid] = version
             continue
 
@@ -325,6 +347,9 @@ def update(unit, since) -> Result:
         pending.replaced(iid, version, changed[iid])         # ONLY after publishing
         pending.save()                                       # now, or a kill loses what this pass must report
 
+    if pending.unmade:
+        print(f"[ilostat] {len(pending.unmade)} indicator(s) still wait for a new file, and their CSVs are owed until "
+              f"then: {', '.join(sorted(pending.unmade))}", flush=True)
     for iid in sorted(pending.owed):
         changed[iid] = pending.parts[iid][1]
         merge_cursors(cursors, os.path.join(out_dir, f"{iid}.parquet"))
