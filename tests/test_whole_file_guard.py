@@ -142,12 +142,14 @@ def test_one_refused_indicator_does_not_stop_the_others(w):
     assert w.values("B_A") == GOOD
 
 
-def test_a_short_file_is_published_when_it_is_not_smaller_and_asked_for_one_more_time(w):
+def test_a_short_file_is_published_when_it_is_not_smaller_and_asked_for_one_more_time(w, monkeypatch):
     w.publish("A_A", payload([v + 1 for v in GOOD]), "v2", 40)
     r = w.run()
     assert w.values("A_A")[0] == 2.0 and r.changed_keys == {"A_A": "2029-01-01"}
     assert r.status == "partial" and "SHORT FILES: 1 indicator(s)" in r.error and "A_A (30 of 40)" in r.error
     n = len(w.asked)
+    later = I._now() + I.dt.timedelta(hours=I.ASK_AFTER_H, minutes=1)
+    monkeypatch.setattr(I, "_now", lambda: later)
     r = w.run()
     assert len(w.asked) == n + 1 and "SHORT FILES" not in (r.error or ""), "the same number again is accepted"
     r = w.run()

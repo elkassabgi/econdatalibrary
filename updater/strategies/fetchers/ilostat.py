@@ -16,8 +16,9 @@ LAC_XEES_CUR_NB_A kept its stamp of 15/05/2026 and had 1,634 rows on 2026-08-07,
 either one fetches it again. A sidecar entry from before that date holds the stamp only: it is checked once,
 ILO's count against the rows of our file. A value that changes at an equal count and an equal stamp stays
 invisible.
-A FILE WITH ANOTHER NUMBER OF ROWS THAN ILO'S LIST is asked for ONE more time in a later pass: the list can be new while
-the file that ILO serves is still the old one. Until then its entry carries `rows=` (ASK_AGAIN). The same number again is
+A FILE WITH ANOTHER NUMBER OF ROWS THAN ILO'S LIST is asked for ONE more time in a later pass, at least 20 hours after the
+first question (ASK_AFTER_H): the list can be new while the file that ILO serves is still the old one, and two passes can run
+on one day. Until then its entry carries `rows=<our rows>@<time of the question>` (ASK_AGAIN). The same number again is
 accepted. The entry then keeps our rows, ILO's number and the day, e.g. '... n=924 accepted=900@2026-12-26' (ACCEPTED), and
 every full pass says how many such tables there are (notes.ACCEPTED_COUNT_NOTE, in the health report). The acceptance ends,
 and the table is asked for again, when ILO's stamp or number moves or when our file has another number of rows. A table that
@@ -166,6 +167,28 @@ ASK_AGAIN = " rows="        # in a noted version: the file had this many rows an
 ACCEPTED = " accepted="     # the same, and the publisher gave the same number a second time: <rows>@<day>
 
 
+ASK_AFTER_H = 20            # not 24: a daily pass that starts a little earlier still counts
+_TIME = "%Y-%m-%dT%H:%MZ"
+
+
+def _now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _asked(held, version) -> "tuple | None":
+    """(rows, time of the next question) when this version waits for its second question, else None. An entry without a time
+    is from before 2026-12-25: it is asked now."""
+    head, mark, rest = str(held or "").partition(ASK_AGAIN)
+    rows, _at, asked = rest.partition("@")
+    if not mark or head != version or not rows.isdigit():
+        return None
+    try:
+        first = dt.datetime.strptime(asked, _TIME).replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return int(rows), None
+    return int(rows), first + dt.timedelta(hours=ASK_AFTER_H)            # a clock that went back is before it: too early
+
+
 def _accepted(held, version) -> "tuple | None":
     """(rows, day) when this version of the indicator was accepted with another number of rows than ILO's, else None."""
     head, mark, rest = str(held or "").partition(ACCEPTED)
@@ -174,16 +197,24 @@ def _accepted(held, version) -> "tuple | None":
 
 
 def _accepted_note(sidecar, parts, listed) -> str:
-    """The standing line on accepted tables that ILO still lists, or "": the number of tables first, then a few names."""
+    """The standing line on accepted tables that ILO still lists, and on those that wait for their second question, or "":
+    the number of tables first, then a few names."""
     entries = {**sidecar, **{iid: v for iid, (v, _info) in parts.items()}}               # a pending version is the newer one
-    got = []
+    got, waits = [], []
     for iid, v in sorted(entries.items()):
+        version = str(v).partition(ASK_AGAIN)[0]
+        if iid in listed and _asked(v, version):
+            rows, after = _asked(v, version)
+            waits.append(f"{iid} ({rows} rows, ILO states {version.rpartition(' n=')[2]}, asked again "
+                         + (f"after {after.strftime(_TIME)})" if after else "in a later pass)"))
         version = str(v).partition(ACCEPTED)[0]
         if iid in listed and _accepted(v, version):
             rows, day = _accepted(v, version)
             got.append(f"{iid} ({rows} rows, ILO states {version.rpartition(' n=')[2]}, accepted {day})")
-    return (f"{ACCEPTED_COUNT_NOTE} {len(got)} table(s) with another number of rows than ILO's list, asked for twice: "
-            + ", ".join(got[:3]) + (f" and {len(got) - 3} more in {SIDECAR}" if len(got) > 3 else "")) if got else ""
+    lines = [f"{len(names)} table(s) with another number of rows than ILO's list, {what}: " + ", ".join(names[:3])
+             + (f" and {len(names) - 3} more in {SIDECAR}" if len(names) > 3 else "")
+             for names, what in ((got, "asked for twice"), (waits, "asked for once")) if names]
+    return f"{ACCEPTED_COUNT_NOTE} {' - '.join(lines)}" if lines else ""
 
 
 def _ask_again(out_dir) -> bool:
@@ -331,6 +362,13 @@ def update(unit, since) -> Result:
             unchanged += 1
             continue
 
+        asked = _asked(held, version)
+        if asked and asked[1] and _now() < asked[1] and blob.exists(stored) and blob.row_count(stored) == asked[0]:
+            unchanged += 1                                   # too early for the second question
+            if asked[0] < _expected(ds):
+                short.append(f"{iid} ({asked[0]:,} of {_expected(ds):,}, asked again after {asked[1].strftime(_TIME)})")
+            continue
+
         if dl.spent():
             deferred += 1
             tally.deferred_unit(iid)                         # deferral, not a verdict (R303)
@@ -405,8 +443,10 @@ def update(unit, since) -> Result:
         first = False
         if version != stamp and n_rows != _expected(ds):
             other_count.append(f"{iid} {n_rows}/{_expected(ds)}")
-            first = held != f"{version}{ASK_AGAIN}{n_rows}"
-            version += f"{ASK_AGAIN}{n_rows}" if first else f"{ACCEPTED}{n_rows}@{dt.date.today().isoformat()}"
+            early = bool(asked and asked[0] == n_rows and asked[1] and _now() < asked[1])     # our file had changed
+            first = not asked or asked[0] != n_rows or early
+            version = held if early else version + (f"{ASK_AGAIN}{n_rows}@{_now().strftime(_TIME)}" if first else
+                                                    f"{ACCEPTED}{n_rows}@{_now().date().isoformat()}")
         pending.replaced(iid, version, changed[iid])         # ONLY after publishing
         pending.save()                                       # now, or a kill loses what this pass must report
         if status == "short" and first:

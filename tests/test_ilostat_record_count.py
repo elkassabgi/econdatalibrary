@@ -24,7 +24,7 @@ from updater.state import StateStore  # noqa: E402
 from updater.strategies.base import NON_FAILURE_NOTES  # noqa: E402
 from updater.strategies.fetchers import ilostat as I  # noqa: E402
 
-DAY = I.dt.date.today().isoformat()
+DAY = "2030-05-02"                                                    # of a pass that comes one step after the first
 
 
 class _Ilo:
@@ -33,6 +33,8 @@ class _Ilo:
     def __init__(self, tmp_path, monkeypatch):
         self.tmp, self.toc, self.down, self.drops, self.budget = tmp_path, {}, [], 0, 99
         rig = self
+        self.clock, self.step = I.dt.datetime(2030, 5, 1, 12, tzinfo=I.dt.timezone.utc), 20
+        monkeypatch.setattr(I, "_now", lambda: self.clock)
         monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
         monkeypatch.setattr(I.config, "source_dir", lambda s: str(tmp_path))
         monkeypatch.setattr(I.config, "STATE_DB", str(tmp_path / "state.db"))
@@ -71,6 +73,7 @@ class _Ilo:
         """One pass whose CSV step is recorded: (status, downloaded ids, changed ids)."""
         self.down = []
         res = self.res = I.update(None, None)
+        self.clock += I.dt.timedelta(hours=self.step)                 # the next pass
         con = sqlite3.connect(I.config.STATE_DB)
         con.execute("CREATE TABLE IF NOT EXISTS build_receipt(source_id TEXT, unit_id TEXT, receipt TEXT)")
         con.execute("DELETE FROM build_receipt")
@@ -144,7 +147,7 @@ def test_an_indicator_that_left_the_list_does_not_keep_the_probe_open(ilo):
 def accepted(ilo):
     ilo.toc, ilo.drops = {"A": ["s1", "5"]}, 1
     ilo.run()
-    assert "accepted count note" not in str(ilo.res.error), "asked for once: not accepted yet"
+    assert "asked for twice" not in ilo.res.error, "not accepted yet"
     ilo.run()
     return ilo
 
@@ -178,10 +181,10 @@ def test_another_number_the_second_time_is_not_accepted(ilo):
     ilo.run()
     ilo.drops = 2
     ilo.run()
-    assert I._ask_again(str(ilo.tmp)) and "accepted count note" not in str(ilo.res.error)
+    assert I._ask_again(str(ilo.tmp)) and "asked for twice" not in str(ilo.res.error)
     ilo.run()
     ilo.run()
-    assert ilo.sidecar() == {"A": f"s1 n=5 accepted=3@{DAY}"}
+    assert ilo.sidecar() == {"A": f"s1 n=5 accepted=3@2030-05-03"}
 
 
 def test_the_acceptance_of_a_table_that_left_the_list_ends(accepted):
@@ -206,6 +209,44 @@ def test_a_table_that_left_the_list_is_not_counted_while_its_csvs_are_owed(accep
     accepted.run()
     assert "A" in json.loads((accepted.tmp / "_csv_pending.json").read_text(encoding="utf-8"))["datasets"], "still owed"
     assert "accepted count note" not in str(accepted.res.error)
+
+
+@pytest.mark.parametrize("hours", [0.1, 19.9, -30])
+def test_the_second_question_does_not_come_too_early(ilo, hours):
+    """Two passes on one day, a pass a little too early, and a clock that went back: nothing is downloaded, the table stays
+    partial and the health line says when it is asked again."""
+    ilo.toc, ilo.drops, ilo.step = {"A": ["s1", "5"]}, 1, hours
+    ilo.run()
+    entry = "s1 n=5 rows=4@2030-05-01T12:00Z"
+    status, down, _changed = ilo.run()
+    assert (status, down) == ("partial", []) and "SHORT FILES" in ilo.res.error
+    assert ilo.res.error.endswith("accepted count note: 1 table(s) with another number of rows than ILO's list, asked for "
+                                  "once: A (4 rows, ILO states 5, asked again after 2030-05-02T08:00Z)")
+    assert ilo.sidecar() == {"A": entry} and I._ask_again(str(ilo.tmp)), "the first time of the question stays"
+    ilo.clock = I.dt.datetime(2030, 5, 2, 8, tzinfo=I.dt.timezone.utc)
+    assert ilo.run()[1] == ["A"], "20 hours later"
+    ilo.run()
+    assert ilo.sidecar() == {"A": f"s1 n=5 accepted=4@{DAY}"}
+
+
+def test_a_table_that_waits_is_asked_for_at_once_when_something_moved(ilo):
+    ilo.toc, ilo.drops, ilo.step = {"A": ["s1", "5"]}, 1, 1
+    ilo.run()
+    ilo.write("A", 3)
+    assert ilo.run()[1] == ["A"] and "asked for once" in ilo.res.error, "our file; still the first question"
+    ilo.run()
+    ilo.toc["A"][1] = "6"
+    assert ilo.sidecar() == {"A": "s1 n=5 rows=4@2030-05-01T12:00Z"}, "the time of the first question stays"
+    assert ilo.run()[1] == ["A"], "ILO's number"
+
+
+def test_an_entry_without_a_time_is_asked_for_now(ilo):
+    ilo.toc, ilo.drops = {"A": ["s1", "5"]}, 1
+    ilo.write("A", 4)
+    ilo.sidecar({"A": "s1 n=5 rows=4"})
+    assert ilo.run()[1] == ["A"]
+    ilo.run()
+    assert ilo.sidecar()["A"].startswith("s1 n=5 accepted=4@")
 
 
 def test_many_accepted_tables_are_counted_and_three_are_named(ilo):
