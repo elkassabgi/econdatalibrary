@@ -8,13 +8,14 @@
 // over bulk data (see tools.ts) — so a jailbreak cannot exfiltrate data.
 // ---------------------------------------------------------------------------
 
-// From mcp/src/index.ts HONESTY_CHARTER — keep each line word for word. Two stated differences:
-// no IP line (this assistant has no IP tool), and the name of the freshness tool (data_freshness here).
+// From mcp/src/texts.ts HONESTY_CHARTER — keep each line word for word. Two stated differences:
+// no IP line (this assistant has no IP tool), and the freshness line: data_freshness here returns the raw rows of
+// the update ledger, so the line says how to read them and does not promise what only the MCP tool does.
 export const HONESTY_CHARTER = `ElkassabgiData honesty charter (relay these caveats with any analysis):
 • HF data is IEX Exchange HIST only, 2022-03-07 to the present: IEX is ~2-3% of consolidated volume, so volumes and some prices differ from the full tape. The ticker list is not point-in-time: names are not added or removed automatically as companies list or delist. HF data is provided for academic research only - not for trading, not investment advice, no warranty (Terms of Use: https://hfdatalibrary.com/pages/terms).
 • 1-minute bars are NOT tick data: no quotes, no trade-level timestamps, no order book.
 • Econ licensing is PER SOURCE: most are CC-BY-class (attribution required); a substantial share are non-commercial (commercial_ok=false in the metadata), and some forbid modification (no_modify). Data whose licence does not allow redistribution is not served or offered for download. The license ships in every series' metadata — honor it.
-• Freshness is never fabricated: a series' date advances only when observations were actually fetched; failures surface as stale flags, not silent gaps (see data_freshness).
+• Freshness is the date of a source's last successful update (last_updated in data_freshness), not the newest date in its data (last_obs_date): some series hold dates after today (projections, period-end labels). When data_freshness returns no row for a source, its update state is not known: say so.
 • Missing values stay missing: nothing is interpolated, forward-filled, or invented anywhere in the pipeline.`;
 
 // econ's account page creates the family account (one account for every library).
