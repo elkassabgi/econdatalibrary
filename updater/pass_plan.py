@@ -36,6 +36,8 @@ def load_settings(path: str = SETTINGS) -> dict:
                       ("big", "start"), ("big", "end"), ("backup", "starts"), ("backup", "first_start"),
                       ("backup", "last_start"), ("backup", "end_by")):
         dt.datetime.strptime(s[part][key], "%H:%M")
+    for hhmm in (s["small"].get("not_before") or {}).values():
+        dt.datetime.strptime(hhmm, "%H:%M")
     why = backup_window_fault(s["backup"])
     if why:
         raise ValueError(f"configs/desktop_passes.json: {why}")
@@ -177,6 +179,35 @@ def order_for_pass(units, missed=()) -> list:
             return 0
         return 1 if u.source_id in missed else 2
     return sorted(units, key=group)
+
+
+def waits(pass_name: str, day: str, settings: dict) -> dict:
+    """{source: the UTC instant before which this pass does not open it} (small.not_before). Only the small pass has them."""
+    if pass_name != "small":
+        return {}
+    return {s: clock(day, hhmm, settings) for s, hhmm in (settings["small"].get("not_before") or {}).items()}
+
+
+def in_turn(units, waiting: dict, now):
+    """The units in their order. A unit of a source in `waiting` (waits) comes when its hour is there: before the next unit, or
+    after the last one. When its hour is not there at the end, it does not come: it stays due and not attempted, and turn 2
+    opens it. `now()` = the time of the pass, asked only while a source waits."""
+    held = []
+    for u in units:
+        for w in [w for w in held if now() >= waiting[w.source_id]]:
+            held.remove(w)
+            yield w
+        if u.source_id in waiting and now() < waiting[u.source_id]:
+            print(f"[orchestrator] WAITS {u.key}: its values of the day come later; this pass opens it from "
+                  f"{waiting[u.source_id]:%H:%M}Z", flush=True)
+            held.append(u)
+        else:
+            yield u
+    for w in held:
+        if now() >= waiting[w.source_id]:
+            yield w
+        else:
+            print(f"[orchestrator] LEFT FOR TURN 2 {w.key}: the pass is over before {waiting[w.source_id]:%H:%M}Z", flush=True)
 
 
 def opens_until(pass_name: str, started: dt.datetime, day: str, settings: dict) -> "dt.datetime | None":

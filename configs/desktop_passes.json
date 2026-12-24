@@ -10,7 +10,9 @@
   "small": {
     "start": "06:00",
     "end": "14:00",
-    "red_hours": 30
+    "red_hours": 30,
+    "_not_before": "A source whose values of the day come after 'start'. The pass opens it at this hour or later, between two other sources or after the last one. When the pass is over before the hour, it does not open it, and turn 2 does: so each one must be in second.publish_later. nyfed: the last rate of the day came to the place that the fetcher reads at about 08:02 (measured on one day, 2026-12-23).",
+    "not_before": {"nyfed": "08:20"}
   },
   "second": {
     "_about": "Turn 2, daily sources only: those with no success today, and the publishers named here, whose new values come after the morning. A named one is due when it was not attempted since publish_later_since of that day (D4). From second.start the big pass opens no new unit until turn 2 is over.",

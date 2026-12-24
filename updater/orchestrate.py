@@ -4732,11 +4732,13 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
 
     results = []
     _book = _opens_until = None
+    _waits = {}
     if desktop_pass:
         _pset = pass_plan.load_settings()
         _pstart = _parse_now(_pass_start_iso)
         _pday = pass_day or pass_plan.day_of(_pstart, _pset)
         _opens_until = pass_plan.opens_until(desktop_pass, _pstart, _pday, _pset)
+        _waits = {s: t for s, t in pass_plan.waits(desktop_pass, _pday, _pset).items() if not sources or s in sources}
         _release_orphan_leases(store)
         _punits = pass_plan.read_units()
         units = pass_plan.order_for_pass(units, pass_plan.missed_last_time(_punits, desktop_pass, _pday))
@@ -4817,7 +4819,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     _drain_route: set = set()
 
     _held = False
-    for unit in units:
+    for unit in pass_plan.in_turn(units, _waits, lambda: _parse_now(now_utc())):
         if _book:
             _closed(results)
         if sources and unit.source_id not in sources:
