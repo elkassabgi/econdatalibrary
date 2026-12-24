@@ -180,6 +180,12 @@ EXPECTED_WRITERS = {
 LOCK_INSIDE_MAIN = {"tools/refresh_sec_edgar.py", "tools/selfhost/r888_licence_sweep.py",
                     "tools/selfhost/r888_licence_rename.py"}
 
+# A writer that the updater IMPORTS: no __main__ block and no script body, so the two script tests below do not fit it. Its
+# function takes write_session() itself, around its open, its write and its commit. It is no LIBRARY writer: those take no
+# lock, and their importers refuse after T0. {writer: the only files that may import it}. The rules are pinned by the
+# test_the_lock_inside_function_* tests below.
+LOCK_INSIDE_FUNCTION = {"updater/catalogue_marks.py": {"updater/orchestrate.py"}}
+
 
 # LIBRARY writers: a module (no __main__ block, no script body) whose FUNCTION opens the catalogue for write for
 # whoever imports it. It cannot take the lock itself (a library holding the machine-wide lock until the process
@@ -468,7 +474,7 @@ def test_a_script_takes_the_lock_unconditionally_at_top_level():
     """R1199 M1/M2: a lock on a branch never taken, or inside a function never called, passed the order check."""
     bad = []
     for rel, path, block in WRITERS:
-        if block is not None or rel in LIBRARY_WRITERS:
+        if block is not None or rel in LIBRARY_WRITERS or rel in LOCK_INSIDE_FUNCTION:
             continue
         tree = _repo_walk.parse_code(path)
         calls = [s for s in tree.body if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
@@ -623,7 +629,8 @@ def test_statcan_backup_reads_only_the_build_after_t0(t0, tmp_path):
         m.backup_sqlite(str(other), str(tmp_path / "bak.db"))
 
 
-@pytest.mark.parametrize("rel,path,block", [w for w in WRITERS if w[2] is None and w[0] not in LIBRARY_WRITERS], ids=lambda v: v if isinstance(v, str) and "/" in v and not os.path.isabs(v) else "")
+@pytest.mark.parametrize("rel,path,block", [w for w in WRITERS if w[2] is None and w[0] not in LIBRARY_WRITERS
+                                           and w[0] not in LOCK_INSIDE_FUNCTION], ids=lambda v: v if isinstance(v, str) and "/" in v and not os.path.isabs(v) else "")
 def test_a_script_holds_the_lock_at_its_open(t0, monkeypatch, rel, path, block):
     seen = []
 
@@ -732,3 +739,124 @@ def test_the_b35_lock_inside_main_premise(t0, monkeypatch):
     src = _repo_walk.read_code(path)
     assert src.count("lock = catalog_path.writer_lock() if live else contextlib.nullcontext()") == 1, \
         "--apply no longer takes the writer lock around its live write"
+
+
+# ---- LOCK_INSIDE_FUNCTION ------------------------------------------------------------------------------------
+def _only_definitions(tree) -> bool:
+    """At module level only the docstring, imports, constants without a call, and functions whose load does nothing."""
+    return all(isinstance(s, (ast.Import, ast.ImportFrom))
+               or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))
+               or (isinstance(s, ast.Assign) and not any(isinstance(n, ast.Call) for n in ast.walk(s)))
+               or (isinstance(s, ast.FunctionDef) and _quiet_def(s)) for s in tree.body)
+
+
+def _unlocked_write_opens(tree) -> list:
+    """Lines of the write opens that are not in the body of a `with catalog_path.write_session():` of the SAME function."""
+    bad = []
+
+    def walk(n, locked):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            locked = False                                     # its body can run after the lock is let go
+        if isinstance(n, ast.With):
+            for i in n.items:
+                walk(i, locked)
+            inside = locked or any(ast.unparse(i.context_expr) == "catalog_path.write_session()" for i in n.items)
+            for s in n.body:
+                walk(s, inside)
+            return
+        if _is_write_open(n) and not locked:
+            bad.append(n.lineno)
+        for c in ast.iter_child_nodes(n):
+            walk(c, locked)
+    walk(tree, False)
+    return bad
+
+
+def _imports_module(tree, rel) -> bool:
+    """Does the code import the module `rel`, in any static form? (Not an importlib call.)"""
+    stem = rel.rsplit("/", 1)[1][:-len(".py")]
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and ((n.module or "").split(".")[-1] == stem or any(a.name == stem for a in n.names)):
+            return True
+        if isinstance(n, ast.Import) and any(a.name.split(".")[-1] == stem for a in n.names):
+            return True
+        if isinstance(n, ast.Attribute) and n.attr == stem:    # `import updater`, then updater.catalogue_marks
+            return True
+    return False
+
+
+def test_the_lock_inside_function_set_and_its_form():
+    assert set(LOCK_INSIDE_FUNCTION) == {"updater/catalogue_marks.py"}, "a new one needs its own run below"
+    assert not set(LOCK_INSIDE_FUNCTION) & (set(LIBRARY_WRITERS) | LOCK_INSIDE_MAIN | set(ARGS))
+    for rel in LOCK_INSIDE_FUNCTION:
+        _r, path, block = next(w for w in WRITERS if w[0] == rel)
+        tree = _repo_walk.parse_code(path)
+        assert block is None and _only_definitions(tree), f"{rel} does something when it is loaded or run"
+        assert any(_is_write_open(n) for n in ast.walk(tree)), f"{rel}: no write open found"
+        assert _unlocked_write_opens(tree) == [], f"{rel}: a write open outside write_session()"
+
+
+def test_the_lock_inside_function_importers_are_the_permitted_ones():
+    trees = [(rel, _repo_walk.parse_code(p)) for rel, p in _repo_walk.code_files((".py",), ROOT)]
+    for writer, permitted in LOCK_INSIDE_FUNCTION.items():
+        assert {rel for rel, tree in trees if rel != writer and _imports_module(tree, writer)} == permitted
+
+
+def test_the_lock_inside_function_rules_can_fail():
+    lock, op = "    with catalog_path.write_session():\n", "catalog_path.connect_path(p, write=True)\n"
+    good = "def f(p):\n" + lock + "        c = " + op
+    assert _unlocked_write_opens(ast.parse(good)) == []
+    for code, line in ((good + "    d = " + op, 4), (good + "def g(p):\n    d = " + op, 5), ("c = " + op, 1),
+                       ("def f(p):\n" + lock + "        def g():\n            return " + op, 4),
+                       ("def f(p):\n" + lock + "        g = lambda: " + op, 3),
+                       ("def f(p):\n    with other():\n        c = " + op, 3),
+                       ("def f(p):\n    with catalog_path.connect(write=True) as c, catalog_path.write_session():\n        pass\n", 2)):
+        assert _unlocked_write_opens(ast.parse(code)) == [line], code
+    assert _only_definitions(ast.parse('"""doc"""\nimport os\nN = 3\ndef f():\n    os.remove("x")\n'))
+    for code in ("f()\n", "X = open('x')\n", "if __name__ == '__main__':\n    main()\n", "for i in ():\n    pass\n",
+                 "def f(x=open('x')):\n    pass\n"):
+        assert not _only_definitions(ast.parse(code)), code
+    for code in ("from . import catalogue_marks", "from updater import catalogue_marks as c", "import updater.catalogue_marks",
+                 "from updater.catalogue_marks import write_marks", "from .catalogue_marks import write_marks",
+                 "import updater\nupdater.catalogue_marks.write_marks()"):
+        assert _imports_module(ast.parse(code), "updater/catalogue_marks.py"), code
+    assert not _imports_module(ast.parse("from core import catalog_path"), "updater/catalogue_marks.py")
+
+
+def test_the_lock_inside_function_run(t0, monkeypatch):
+    """updater/catalogue_marks.py RUN after T0: the lock is held at its open and free afterwards; a caller that holds it (a
+    pass) keeps it; without it the write is refused and the row stays as it was."""
+    import contextlib
+    from updater import catalogue_marks
+    with cp.writer_lock():
+        con = cp.connect_path(cp.BUILD_PATH, write=True)
+        con.execute("CREATE TABLE series (series_id TEXT PRIMARY KEY, metadata TEXT, start_date TEXT, end_date TEXT)")
+        con.executemany("INSERT INTO series VALUES (?, NULL, '2001-12-31', '2002-12-31')", [("zz:1",), ("zz:2",), ("zz:3",)])
+        con.commit()
+        con.close()
+    seen, real = [], cp.connect_path
+
+    def spy(path, **kw):
+        seen.append((kw.get("write"), cp._held is not None))
+        return real(path, **kw)
+    monkeypatch.setattr(cp, "connect_path", spy)
+
+    def write(sid):
+        return catalogue_marks.write_marks(cp.BUILD_PATH, [
+            {"series_id": sid, "word": "withheld", "first_date": None, "last_date": None}])["changed"]
+    assert write("zz:1") == ["zz:1"]
+    assert seen == [(True, True)] and cp._held is None
+    with cp.writer_lock():
+        assert write("zz:2") == ["zz:2"] and cp._held is not None, "the caller still holds its lock"
+    assert seen == [(True, True)] * 2 and cp._held is None
+    monkeypatch.setattr(cp, "write_session", contextlib.nullcontext)
+    with pytest.raises(cutover.CutoverRefused, match="single-writer lock"):
+        write("zz:3")
+    assert seen[-1] == (True, False), "control: the spy sees a missing lock"
+    con = real(cp.BUILD_PATH, write=False)
+    try:
+        got = con.execute("SELECT * FROM series ORDER BY series_id").fetchall()
+    finally:
+        con.close()
+    mark = '{"no_values": "withheld"}'
+    assert got == [("zz:1", mark, None, None), ("zz:2", mark, None, None), ("zz:3", None, "2001-12-31", "2002-12-31")]

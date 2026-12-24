@@ -3,7 +3,8 @@
 THE MARK is the key `no_values` of the JSON in series.metadata:
     {"no_values": "withheld"}    every period has the mark "(D)": the publisher withholds the value
     {"no_values": "not_shown"}   every period has a mark in place of a number, and not all of them are "(D)"
-Draft PR 435 makes the API read it and answer 404; until that is live, the mark changes no answer.
+Draft PR 435 makes the API read it and answer 404; until that is live, the mark only takes the dates of the
+row away.
 
 A marked row has no start_date and no end_date (NULL): there is no observation. The dates come back with a number.
 

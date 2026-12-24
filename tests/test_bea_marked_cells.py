@@ -900,27 +900,6 @@ def test_the_mark_is_written_under_the_writer_lock_after_t0(catalogue, after_t0,
     assert '"no_values": "withheld"' in meta()["bea:X:1"] and '"no_values": "withheld"' in meta()["bea:X:2"]
 
 
-def test_the_marks_that_wait_can_be_written_by_hand_only_after_t0_and_with_the_setting(catalogue, after_t0, monkeypatch, tmp_path):
-    from updater import catalogue_marks as C
-    orch, db, meta, sent, _ = catalogue
-    cp, flag, seen = after_t0
-    monkeypatch.setattr(C.config, "STATE_DB", str(tmp_path / "state.db"))
-    db.note_csv_no_numbers("bea", [("bea:X:1", "withheld", 3, None, None)])
-    monkeypatch.setattr(C.config, "NO_VALUES_MARKS", False)
-    assert C.main() == 1 and not seen
-    monkeypatch.setattr(C.config, "NO_VALUES_MARKS", True)
-    flag.unlink()
-    assert C.main() == 1 and not seen, "before T0"
-    flag.write_text("")
-    with cp.write_session():
-        assert C.main() == 0
-    assert seen == [True] and len(db.csv_no_numbers("bea", untold=True)) == 1, "state.db is only read"
-    orch._book_no_numbers(db, "bea", {}, "served")
-    assert sent == ["bea:X:1"] and db.csv_no_numbers("bea", untold=True) == [], "a later derive settles it"
-    flag.unlink()
-    assert '"no_values": "withheld"' in meta()["bea:X:1"]
-
-
 def test_other_sources_are_not_touched(catalogue):
     orch, db, meta, sent, _ = catalogue
     before = meta()

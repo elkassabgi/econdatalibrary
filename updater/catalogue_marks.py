@@ -8,12 +8,7 @@ orchestrate._tell_catalogue calls write_marks(). It books the result in state.db
 config.NO_VALUES_MARKS decides if it calls at all."""
 from __future__ import annotations
 
-import pathlib
-import sqlite3
-
 from core import catalog_path, no_values
-from core.cutover import is_cut_over
-from updater import config
 
 
 def write_marks(path: str, rows) -> dict:
@@ -29,27 +24,3 @@ def write_marks(path: str, rows) -> dict:
         finally:
             con.close()
     return got
-
-
-def main() -> int:
-    """By hand, after T0: write the marks that wait in state.db now, not at a later derive of their source. state.db is only
-    read: a later derive finds these rows right, settles them and queues them for the catalogue sync."""
-    if config.NO_VALUES_MARKS is not True or not is_cut_over():
-        print("refused: NO_VALUES_MARKS is off in updater/config.py, or it is before T0")
-        return 1
-    uri = pathlib.Path(config.STATE_DB).resolve().as_uri() + "?mode=ro"
-    con = sqlite3.connect(uri, uri=True, timeout=30.0)  # plain-open: the updater's state.db, read only
-    try:
-        con.row_factory = sqlite3.Row
-        rows = con.execute("SELECT series_id, word, first_date, last_date FROM csv_no_numbers WHERE told=0").fetchall()
-    finally:
-        con.close()
-    got = write_marks(catalog_path.catalog_path(), rows)
-    print(f"{len(rows):,} row(s) waited: " + ", ".join(f"{k} {len(v):,}" for k, v in got.items()))
-    return 0
-
-
-if __name__ == "__main__":
-    with catalog_path.write_session():
-        code = main()
-    raise SystemExit(code)
