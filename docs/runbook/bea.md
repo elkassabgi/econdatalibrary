@@ -54,6 +54,7 @@
 - `vintage_signal`: Date-tail by Year: per group read max(obs_date) and call with Year=<that_year>..<current> instead of ALL. No BEA-wide vintage/last-modified feed; recent-year re-pull-and-merge is the freshness mechanism. (Note: each _ingest_* helper hardcodes Year='ALL' + full pq.write_table overwrite, so this is a non-trivial refactor.)
 - `since_param`: Year=<max_obs_year..current_year> on GetData (per dataset: NIPA/Regional/etc.); MNE already loops Year so plug max_year there
 - `out_paths_note`: Multi-dir/multi-file: one parquet per table/cube under data/clean_full/bea/<dataset>/<group>.parquet (~600 files across 12 dataset dirs - NIPA 252, Regional 105, etc.). State in data/raw/bea/_done_groups.json; manifest data/raw/bea/catalog_manifest.json must pre-exist (this script does not build it).
+- `last_editions`: Regional/PRGDP1-1 to PRGDP4-2-4 (19 tables, Puerto Rico GDP) are the LAST edition of BEA, of its release of September 16, 2025, which says that BEA will no longer produce these statistics. The public zips have the edition of July 31, 2024 (no 2023, older numbers for 2018-2022). Keep the stored tables; never replace them from the zips.
 - `rate_note`: REQUIRES BEA_API_KEY (SystemExit if missing). BEA caps 100 req/min, 100MB/min, 30 err/min; in-code limiter holds <=85 req/min and <=70MB/min across 6 workers; 429/5xx backoff; error code 8 (volume quota) retried hard.
 
 **Fetcher module**: [`updater/strategies/fetchers/bea.py`](../../updater/strategies/fetchers/bea.py)
