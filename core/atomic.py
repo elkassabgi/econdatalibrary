@@ -22,8 +22,11 @@ by accident.
 """
 from __future__ import annotations
 
+import contextlib
+import glob
 import os
 import time
+import uuid
 
 # A footer read holds the file for milliseconds. These waits sum to about 3.1 seconds, which is
 # three orders of magnitude more than the collision needs and still short enough that a real
@@ -54,6 +57,40 @@ def atomic_replace(tmp: str, dest: str, retries: "tuple | None" = None,
                 on_retry(i + 1, wait, e)
             time.sleep(wait)
     raise last
+
+
+TEMP_SUFFIX = ".replacing.tmp"        # never ".parquet": the listings of a store folder must not see it
+LEFTOVER_S = 24 * 3600                # an unfinished file this old is of a run that was killed
+
+
+def temp_beside(dest: str) -> str:
+    """A name in the folder of `dest` for the file that will replace it. Removes what a killed run left for it."""
+    for old in glob.glob(glob.escape(dest) + ".*" + TEMP_SUFFIX):
+        try:
+            if time.time() - os.path.getmtime(old) > LEFTOVER_S:
+                os.remove(old)
+        except OSError:
+            pass
+    return f"{dest}.{os.getpid()}.{uuid.uuid4().hex[:8]}{TEMP_SUFFIX}"
+
+
+@contextlib.contextmanager
+def replacing(dest: str):
+    """`with replacing(dest) as tmp:` - write the whole file to `tmp`; at the end of the block it takes the place of
+    `dest`.
+
+    A run that is cut, or a block that raises, leaves `dest` as it was. A block that leaves no file at `tmp` (nothing
+    to write) leaves `dest` as it was too. Close every writer of `tmp` inside the block: Windows moves no open file."""
+    tmp = temp_beside(dest)
+    try:
+        yield tmp
+        if os.path.exists(tmp):
+            atomic_replace(tmp, dest)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def replaced_after(tmp: str, dest: str) -> int:

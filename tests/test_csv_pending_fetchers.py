@@ -8,6 +8,7 @@ import os
 import sqlite3
 import sys
 import types
+import zipfile
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -109,15 +110,19 @@ class _Eia(_Rig):
             k: {"last_updated": s, "accessURL": k} for k, (s, _v) in self.published.items()})
         self.mp.setattr(ig, "download", lambda url, dest: self.down.append(url) or True)
 
-        def write_dataset(key, _zip, probe=False):
+        self.real_write = ig.write_dataset
+
+        def write_dataset(key, _zip, probe=False, before_replace=None):
             stamp, series = self.published[key]
             series = series if isinstance(series, dict) else dict.fromkeys(series, float(stamp))
             rows = [(k, y, v) for k, vs in series.items()
                     for y, v in (vs if isinstance(vs, list) else [(2020, vs), (2021, vs)])]
             if rows:
-                self.write(self.path(key), rows)
-            elif os.path.exists(self.path(key)):
-                os.remove(self.path(key))
+                new = self.path(key) + ".new"
+                self.write(new, rows)
+                if before_replace:
+                    before_replace(new)
+                os.replace(new, self.path(key))
             return {"n_obs": len(rows), "n_series": len(series), "n_categories": 0, "start": None, "end": None,
                     "bad_date": 0, "bad_val": 0, "freqs": {}}
         self.mp.setattr(ig, "write_dataset", write_dataset)
@@ -192,16 +197,16 @@ def test_eia_a_file_that_is_not_the_stored_one_is_downloaded_again(eia):
     assert eia.run() == ("ok", ["A", "B"], ["eia:A.x", "eia:A.y", "eia:B.x"])
 
 
-def test_eia_a_broken_replacement_of_an_owed_part_is_not_reported(eia, monkeypatch):
-    """write_dataset writes in place: after a break the file is not the stored one, so nothing is read from it."""
+def test_eia_a_broken_replacement_of_an_owed_part_leaves_its_report(eia, monkeypatch):
+    """The stored file is untouched after a break, and its CSVs are still owed."""
     eia.dies()
     eia.published["A"] = ("2", ["A.x", "A.y"])
 
-    def broken(_key, _zip):
+    def broken(_key, _zip, before_replace=None):
         raise OSError("planted")
     with monkeypatch.context() as m:
         m.setattr(eia.mod.ig, "write_dataset", broken)
-        assert eia.run() == ("partial", ["A"], ["eia:B.x"])
+        assert eia.run() == ("partial", ["A"], ["eia:A.x", "eia:A.y", "eia:B.x"])
     assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y"])
 
 
@@ -416,26 +421,6 @@ def test_eia_the_retry_queue_that_does_not_get_the_lock_leaves_the_ids(eia, monk
     assert [r["series_id"] for r in eia.state.csv_retries("eia")] == ["eia:A.x"]
 
 
-@pytest.mark.parametrize("finished", [True, False])
-def test_eia_a_run_by_hand_leaves_no_old_file(eia, monkeypatch, finished):
-    """It drops the marks, so the next pass would take a left .old for the whole file and put it over the new one."""
-    _eia_settled(eia, {"A.x": 1, "A.y": 1})
-    old = eia.path("A") + ".old"
-    with open(eia.path("A"), "rb") as f:
-        whole = f.read()
-    with open(old, "wb") as f:
-        f.write(b"older" if finished else whole)
-    if not finished:
-        with open(eia.path("A"), "wb") as f:
-            f.write(b"half")
-        with open(os.path.join(eia.dir, "_manifest_updated.json"), "w", encoding="utf-8") as f:
-            json.dump({"A": "1", eia.mod.CSV_DONE: {}}, f)
-    eia.mod.replaced_by_hand("A")
-    assert not os.path.exists(old)
-    with open(eia.path("A"), "rb") as f:
-        assert f.read() == whole
-
-
 @pytest.mark.parametrize("fault", ["breaks", "0 rows"])
 def test_eia_a_replacement_that_fails_leaves_the_old_file(eia, monkeypatch, fault):
     _eia_settled(eia, {"A.x": 1, "A.y": 1})
@@ -444,9 +429,7 @@ def test_eia_a_replacement_that_fails_leaves_the_old_file(eia, monkeypatch, faul
     eia.published["A"] = ("2", {})
     with monkeypatch.context() as m:
         if fault == "breaks":
-            def broken(key, _zip):
-                with open(eia.path(key), "wb") as f:
-                    f.write(b"half")
+            def broken(key, _zip, before_replace=None):
                 raise OSError("planted")
             m.setattr(eia.mod.ig, "write_dataset", broken)
             assert eia.run()[0] == "partial"
@@ -456,26 +439,74 @@ def test_eia_a_replacement_that_fails_leaves_the_old_file(eia, monkeypatch, faul
     with open(eia.path("A"), "rb") as f:
         assert f.read() == old
     eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
-    assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y"])
+    assert eia.run() == ("ok", ["A"], ["eia:A.y"]), "the marks of the stored file are still right"
 
 
-def test_eia_after_a_hard_kill_the_whole_file_is_put_back(eia, monkeypatch):
-    """The process ended inside write_dataset: .old is the good file, the data file is a part of the new one."""
+@pytest.mark.parametrize("where, whole, reported", [
+    ("in the parse", "old", ["eia:A.y"]),
+    ("before the comparison", "old", ["eia:A.y"]),
+    ("between the marks and the replace", "old", ["eia:A.x", "eia:A.y"]),
+    ("after the replace", "new", ["eia:A.x", "eia:A.y"])])
+def test_eia_a_cut_at_any_step_leaves_a_whole_file_under_the_final_name(eia, monkeypatch, where, whole, reported):
+    """With the real write_dataset. The next pass reports every change, and never too little."""
+    from core import atomic
+    ig = eia.mod.ig
+
+    def download(url, dest):
+        eia.down.append(url)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with zipfile.ZipFile(dest, "w") as z:
+            z.writestr("A.txt", "\n".join(json.dumps(
+                {"series_id": k, "name": k, "units": "u", "f": "A", "data": [["2020", v], ["2021", v]]})
+                for k, v in eia.published[url][1].items()))
+        return True
+    monkeypatch.setattr(ig, "write_dataset", eia.real_write)
+    monkeypatch.setattr(ig, "download", download)
     _eia_settled(eia, {"A.x": 1, "A.y": 1})
+    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
+
+    def values():
+        t = pq.read_table(eia.path("A")).to_pydict()
+        return sorted(zip(t["series_id"], t["value"]))
+    seen = []
+
+    def stop(*_a, **_k):
+        seen.append(values())                                              # the old file is served until the replace
+        raise KeyboardInterrupt
+    real = atomic.atomic_replace
+
+    def replace(tmp, dest, *a, **k):
+        if dest != eia.path("A"):
+            return real(tmp, dest, *a, **k)
+        if whole == "new":
+            real(tmp, dest, *a, **k)
+        stop()
+    with monkeypatch.context() as m:
+        if where == "in the parse":
+            m.setattr(ig, "parse_obs_date", stop)
+        elif where == "before the comparison":
+            m.setattr(eia.mod, "_compared", stop)
+        else:
+            m.setattr(atomic, "atomic_replace", replace)
+        with pytest.raises(KeyboardInterrupt):
+            eia.mod.update(None, None)
+    want = [("A.x", 1.0)] * 2 + [("A.y", 1.0 if whole == "old" else 2.0)] * 2
+    assert seen == [want] and values() == want
+    assert eia.run() == ("ok", ["A"], reported)
+    assert values() == [("A.x", 1.0)] * 2 + [("A.y", 2.0)] * 2
+
+
+def test_eia_a_new_file_with_missing_rows_does_not_replace_the_stored_one(eia, monkeypatch, tmp_path):
+    ig = eia.mod.ig
+    os.makedirs(ig.META, exist_ok=True)
+    eia.write(eia.path("A"), [("A.x", 2020, 1)])
     with open(eia.path("A"), "rb") as f:
         old = f.read()
-    os.replace(eia.path("A"), eia.path("A") + ".old")
-    with open(eia.path("A"), "wb") as f:
-        f.write(b"half")
-    with open(os.path.join(eia.dir, "_manifest_updated.json"), "w", encoding="utf-8") as f:
-        json.dump({"A": "1", eia.mod.CSV_DONE: {}}, f)
-    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
-    with monkeypatch.context() as m:
-        m.setattr(eia.mod.ig, "write_dataset", lambda key, _zip: (_ for _ in ()).throw(OSError("planted")))
-        assert eia.run()[0] == "partial"
+    monkeypatch.setattr(ig, "_parse_dataset", lambda _z, writer, _m: {"n_obs": 5})         # and nothing was written
+    with pytest.raises(OSError, match="0 rows in the new file, 5 were parsed"):
+        eia.real_write("A", str(tmp_path / "x.zip"))
     with open(eia.path("A"), "rb") as f:
         assert f.read() == old
-    assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y"])
 
 
 @pytest.mark.parametrize("fault", ["comparison", "old file"])
