@@ -1605,8 +1605,8 @@ _DEDUP_ON = {
 
 # Sources that list one series in several data sets of one file. The copies must agree: a date with two different values
 # is an error of that series and is never settled by the order of the rows. (ecb and bea above keep the first row and
-# do not compare.) fed_board, measured over all 18 release files on 2026-12-24: 155 of 2,516 keys in G17 (up to 3
-# copies) and 32 of 137 in H6 (2 copies), no copy with another value; the other 16 files have none.
+# do not compare.) fed_board, measured over 17 of the 18 release files on 2026-12-24 (not Z1): 155 of 2,516 keys in G17 (up to 3
+# copies) and 32 of 137 in H6 (2 copies), no copy with another value; the other 15 have none.
 _ONE_ROW_PER_DATE = {"fed_board"}
 
 # Sources whose identity lives in the FILENAME (no in-file key column): stamp the
