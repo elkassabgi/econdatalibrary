@@ -541,6 +541,9 @@ def update(unit, since) -> Result:
     old_parser = [u for u in units if (gstate.get(u) or {}).get("last_full") and gstate[u].get("parser") != PARSER]
     if any(cycle.done(u) for u in old_parser):
         cycle.forget(old_parser)             # refreshed this cycle, but with the old parser
+    ready = (getattr(unit, "config", None) or {}).get("release_ready_utc")     # updater/release_calendar.py; None: no calendar was read
+    if ready and cycle.forget_if_started_before(dt.datetime.fromisoformat(ready)):
+        print(f"[{SOURCE}] BEA released new data after this cycle began: every group is asked again", flush=True)
     cursors: dict[str, str] = {}
     changed: dict[str, str | None] = {}      # merge-measured: {series_key: newest changed date}
     pass_id = dt.datetime.now(dt.timezone.utc).isoformat()

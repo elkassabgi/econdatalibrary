@@ -101,6 +101,15 @@ CREATE TABLE IF NOT EXISTS csv_no_numbers(
 CREATE TABLE IF NOT EXISTS values_withdrawn(
   source_id TEXT, unit_id TEXT, noted_utc TEXT, cells INTEGER, zeros INTEGER, covered INTEGER, allowed_by TEXT, sample TEXT,
   PRIMARY KEY(source_id, unit_id, noted_utc));
+-- What the last look at a publisher's release calendar said (updater/release_calendar.py). problem: why the calendar cannot be
+-- used, NULL when it can; since: the first check of an unbroken row of problems.
+CREATE TABLE IF NOT EXISTS release_calendar_check(
+  source_id TEXT PRIMARY KEY, checked_utc TEXT, problem TEXT, since TEXT, release TEXT, released_utc TEXT);
+-- What the rule for quiet units said at its last look (updater/ask_again.py). verdict: ask, wait or held; why_not: why a held
+-- unit is not asked again before next_utc.
+CREATE TABLE IF NOT EXISTS ask_again_check(
+  source_id TEXT, unit_id TEXT, looked_utc TEXT, verdict TEXT, reason TEXT, why_not TEXT, next_utc TEXT,
+  PRIMARY KEY(source_id, unit_id));
 -- A fetcher's record that a pass's CSV outcome is in THIS state (Result.build_receipt; review AR-477
 -- F3/F4). run_once writes it after every booking of an ok or partial pass, so it reaches a later run
 -- only together with those bookings: a state that is thrown away loses it too. fhfa compares it with

@@ -48,7 +48,7 @@ from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._table_width import Narrow, Width
-from ._common import Deadline, Tally, finalize, sane_since
+from ._common import UNBOOKED_STOP, Deadline, Tally, finalize, sane_since
 from ._vintage import content_hash
 
 # Reuse the ingester's URLs + parse logic VERBATIM (do not re-implement).
@@ -620,7 +620,7 @@ def update(unit, since) -> Result:
     # 472 tables behind Statistics Denmark while reporting "no new rows". `partial` does
     # not set last_success_utc, which is exactly the honest signal, and it matches the
     # convention Deadline documents for a budgeted fetcher.
-    if capped and res.status in ("ok", "no_change"):
+    if capped and (res.status in ("ok", "no_change") or (res.error or "").startswith(UNBOOKED_STOP)):
         res = Result(status="partial", obs=res.obs, last_obs_date=res.last_obs_date,
                      new_vintage=res.new_vintage, series_cursors=res.series_cursors,
                      merged_rows=res.merged_rows, cursor_cap_hit=res.cursor_cap_hit,

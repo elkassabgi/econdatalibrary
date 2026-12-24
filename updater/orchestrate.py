@@ -24,12 +24,15 @@ import os
 import sys
 import time
 
+from . import ask_again
 from . import config
 from . import merge
 from . import registry
+from . import release_calendar
 from .state import CSV_DRAIN_ALL, StateStore, now_utc
 from .strategies import get as get_strategy
 from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
+from .strategies.fetchers import get as get_fetcher
 from .strategies.fetchers import implemented as fetcher_implemented
 from .strategies.fetchers._common import CURSOR_CAP, begin_cursor_report, cursors_dropped, sane_since
 from .error_text import no_request_query
@@ -1061,8 +1064,60 @@ def _registry_entry(source_id):
     return None
 
 
-def _unit_due(strat, unit, us, store, entry=_UNSET, costs=None, now=None, announce=False) -> DueVerdict:
-    """Is `unit` due? `strat.is_due` - exactly as before - or, only when that says no, the data-clock re-check.
+def _keep_release_note(unit, store, entry, v, now) -> None:
+    """The verdict for the report and the mail, in its own try: a state file that is locked for a moment must not make a
+    due release "not due" (review B5)."""
+    if release_calendar.is_daily(entry):
+        return
+    try:
+        release_calendar.note(store.db, unit.source_id, v, now)
+    except Exception as e:  # noqa: BLE001
+        print(f"[orchestrator] !! {unit.key} - release calendar: the note for the mail was not kept ({type(e).__name__})",
+              flush=True)
+
+
+def _tell_release(unit, us, store, entry, now, dry) -> None:
+    """Before a pass: tell the fetcher from when on the newest release counts as out, whatever made the unit due."""
+    try:
+        v = release_calendar.verdict(entry, us or {}, now, store.db)
+        if v is None or release_calendar.is_daily(entry):
+            return
+        if v["released"]:
+            unit.config["release_ready_utc"] = (v["released"] + release_calendar.GRACE).isoformat()
+        if not dry:
+            _keep_release_note(unit, store, entry, v, now)
+    except Exception as e:  # noqa: BLE001 - never the end of the run
+        print(f"[orchestrator] !! {unit.key} - release calendar: error {type(e).__name__} before the pass", flush=True)
+
+
+def _release_due(unit, us, store, entry, now, announce, dry) -> bool:
+    """Is a release of the publisher's own calendar out that this unit has not read (updater/release_calendar.py)? Asked only
+    when the unit's own rule says no. announce: say it, and (not in a dry run) keep it for the mail. An error is said and
+    means "no": this too must never end the run."""
+    try:
+        v = release_calendar.verdict(entry, us, now, store.db)
+        if v is None:
+            return False
+        if announce:
+            if v["problem"]:
+                print(f"[orchestrator] !! {unit.key} - the release calendar cannot be used: {v['problem']}; the regular "
+                      f"schedule decides", flush=True)
+            elif v["due"]:
+                print(f"[orchestrator] RELEASE {unit.key} - \"{v['release']}\" of {_utc_label(v['released'])}: due by the "
+                      f"publisher's calendar", flush=True)
+            if not dry:
+                _keep_release_note(unit, store, entry, v, now)
+        return v["due"]
+    except Exception as e:  # noqa: BLE001 - a second reason for "due"; without it the regular schedule decides
+        if announce:
+            print(f"[orchestrator] !! {unit.key} - release calendar: error {type(e).__name__}; the regular schedule "
+                  f"decides", flush=True)
+        return False
+
+
+def _unit_due(strat, unit, us, store, entry=_UNSET, costs=None, now=None, announce=False, dry=False) -> DueVerdict:
+    """Is `unit` due? `strat.is_due` - exactly as before - or, only when that says no, a release of the publisher's
+    calendar that is not read yet (_release_due; only for an entry with release_calendar), or the data-clock re-check.
 
     `now` is read ONCE (orchestrate.now_utc, the function the replay harness pins) and the same instant goes to
     both halves. run_once passes entry=, costs= and now= (its by-id registry map, its pass-start cost estimate);
@@ -1077,12 +1132,16 @@ def _unit_due(strat, unit, us, store, entry=_UNSET, costs=None, now=None, announ
     if strat.is_due(unit, us, now=now):
         return DueVerdict(True)
     try:
-        if not (us or {}).get("last_success_utc") or unit.cadence != RECHECK_CADENCE:
+        if not (us or {}).get("last_success_utc"):
+            return DueVerdict(False)
+        if unit.cadence != RECHECK_CADENCE and "release_calendar" not in ((entry if entry is not _UNSET else None) or {}):
             return DueVerdict(False)
         if entry is _UNSET:
             entry = _registry_entry(unit.source_id)
         if entry is None:
             return DueVerdict(False)
+        if _release_due(unit, us, store, entry, now, announce, dry):
+            return DueVerdict(True)
         if costs is None:
             costs = store.run_cost_estimate()
         due, held, fire, regular = recheck_verdict(
@@ -1100,6 +1159,86 @@ def _unit_due(strat, unit, us, store, entry=_UNSET, costs=None, now=None, announ
     elif announce and held:
         print(f"[orchestrator] RE-CHECK HELD {unit.key} - {held}", flush=True)
     return DueVerdict(due, by_rule=due, held=held, fire=fire, regular=regular)
+
+
+# At most this many units may be started by the release check in one pass. On the first passes after a unit is
+# admitted its stored vintage is the placeholder, so every admitted unit reads as moved; without a cap 19 FAO files
+# (fao_qcl's merge alone took 906 s) would take the daily pass from the sources that are due.
+RELEASE_CHECK_MAX_PER_PASS = 3
+
+
+def _release_check(strat, unit, us, store, now, started: int, dry: bool) -> bool:
+    """Is this NOT DUE annual unit due after all, because its publisher released? (strategies/base.py RELEASE_CHECK)
+
+    It never ends the run: every error is caught, printed, and the regular schedule decides. "same" stamps
+    last_attempt_utc and nothing else: that is the time we last looked. It is no success (last_success_utc stays, so
+    the regular annual pass still downloads) and no runs row (no work was done). "unknown" stamps nothing: we did not
+    see the publisher's release, so a later pass looks again."""
+    try:
+        with _unit_deadline(unit.key + " (release check)", _unit_window_min()):
+            verdict, text = strat.release_check(unit, us, now)
+        if verdict == "off":
+            return False
+        if verdict == "same" and not dry:
+            store.upsert_unit(unit.source_id, unit.unit_id, last_attempt_utc=now_utc())
+    except Exception as e:  # noqa: BLE001 - it adds passes; it must never take the run down (UnitTimeout included)
+        print(f"[orchestrator] RELEASE CHECK {unit.key} - error {type(e).__name__}; the regular schedule decides",
+              flush=True)
+        return False
+    if verdict == "moved" and started >= RELEASE_CHECK_MAX_PER_PASS:
+        print(f"[orchestrator] RELEASE CHECK {unit.key} - {ascii(text)}; held: {started} such fetches in this pass "
+              f"already", flush=True)
+        return False
+    print(f"[orchestrator] RELEASE CHECK {unit.key} - {verdict}: {ascii(text)}", flush=True)
+    return verdict == "moved"
+
+
+def _ask_again_plan(units, store, reg_by_id, costs, now, force, dry) -> dict:
+    """{unit key: why it is quiet} of the NOT DUE units that this pass asks again (updater/ask_again.py).
+
+    Computed ONCE, before the loop: the choice needs all candidates, to take the longest wait first. `units`: the units
+    this pass may run. A unit that _unit_due calls due is none of ours. It never ends the run and never holds a unit:
+    on an error the plan is empty, the log says so, and the regular schedule decides."""
+    if force:
+        return {}
+    try:
+        seen, looks = [], []
+        for unit in units:
+            us = store.get_unit(unit.source_id, unit.unit_id)
+            if unit.cadence not in ask_again.WAIT_DAYS or not (us or {}).get("last_success_utc"):
+                continue
+            seen.append((unit.source_id, unit.unit_id))
+            entry = reg_by_id.get(unit.source_id)
+            try:
+                if _unit_due(get_strategy(unit.strategy), unit, us, store, entry=entry, costs=costs, now=now):
+                    continue
+                cost = costs.get(unit.source_id)
+                a = ask_again.look(unit, us, entry, len(registry.to_units(entry)) if entry else 1, cost,
+                                   recent_run_statuses(store.db, unit.source_id, unit.unit_id, ask_again.HISTORY_RUNS),
+                                   _health_newest_observed(store, unit.source_id, entry or {}, now),
+                                   _has_question(unit), now)
+            except Exception as e:  # noqa: BLE001 - one unit's error is not the others' (a fetcher that cannot be imported)
+                print(f"[orchestrator] ASK AGAIN {unit.key} - error {type(e).__name__}; the regular schedule decides",
+                      flush=True)
+                continue
+            if a is not None:
+                looks.append((unit, us.get("last_attempt_utc") or us["last_success_utc"], cost or 0.0, a))
+        chosen = ask_again.choose([(u.key, last, cost, a) for u, last, cost, a in looks])
+        if not dry:
+            ask_again.keep(store.db, seen, [((u.source_id, u.unit_id), a) for u, _l, _c, a in looks], now)
+        n = {v: sum(a["verdict"] == v for _u, _l, _c, a in looks) for v in ("ask", "wait", "held")}
+        print(f"[orchestrator] QUIET UNITS: {n['ask']} to ask again, {len(chosen)} of them in this pass; {n['wait']} asked "
+              f"a short time ago; {n['held']} held (the reasons are in the health report)", flush=True)
+        return {u.key: a["reason"] for u, _l, _c, a in looks if u.key in chosen}
+    except Exception as e:  # noqa: BLE001 - it adds passes; it must never take the run down
+        print(f"[orchestrator] QUIET UNITS: error {type(e).__name__}; the regular schedule decides", flush=True)
+        return {}
+
+
+def _has_question(unit) -> bool:
+    """Does its fetcher answer the cheap question of the release check?"""
+    from .strategies.base import RELEASE_CHECK_DAYS, checks_releases
+    return unit.cadence in RELEASE_CHECK_DAYS and checks_releases(get_fetcher(unit.source_id))
 
 
 def _health_newest_observed(store, source_id, entry, now):
@@ -4717,6 +4856,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     giant_lane_skipped = []
     wrong_location = []
     not_due = []
+    _release_started = 0        # units started by the release check in this pass (RELEASE_CHECK_MAX_PER_PASS)
     # THE LEFTOVER DRAIN'S CANDIDATES (_drain_leftover_retries): units that were NOT DUE, BUDGET SKIPPED (G1), an
     # earned no_change, or a declared unit's window stop before any durable progress (the non-turn: it ran its
     # update but wrote nothing, and its adapter worked, so it needs no _skipped_for_drain check).
@@ -4731,6 +4871,13 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     # a skipped unit costs inside the loop stay exactly as before.
     _skipped_for_drain: list = []
     _drain_route: set = set()
+
+    # QUIET UNITS: which NOT DUE units this pass asks again. The filters are the loop's own; none of them prints or keeps.
+    _ask_again = _ask_again_plan(
+        [u for u in units if (not sources or u.source_id in sources) and (not strategies or u.strategy in strategies)
+         and (not cadences or u.cadence in cadences) and (sources or not live_only or _is_live(u))
+         and (sources or not _wrong_location(u)) and not _protected(u) and not _giant_lane_skip(u, sources, scheduled)],
+        store, _reg_by_id, _costs, _parse_now(now_utc()), force, dry)
 
     for unit in units:
         if sources and unit.source_id not in sources:
@@ -4883,8 +5030,13 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         # THE DUE CHECK: Strategy.is_due, or - only when that says no - the data-clock re-check (_unit_due; it
         # prints its RE-CHECK / RE-CHECK HELD line and can never raise past its own try). One instant for both.
         _due = None if force else _unit_due(strat, unit, us, store, entry=_reg_by_id.get(unit.source_id),
-                                            costs=_costs, now=_parse_now(now_utc()), announce=True)
-        if not force and not _due:
+                                            costs=_costs, now=_parse_now(now_utc()), announce=True, dry=dry)
+        if not force and not _due and _release_check(strat, unit, us, store, _parse_now(now_utc()),
+                                                     _release_started, dry):
+            _release_started += 1
+        elif not force and not _due and unit.key in _ask_again:
+            print(f"[orchestrator] ASK AGAIN {unit.key} - not due by its cadence, but {_ask_again[unit.key]}", flush=True)
+        elif not force and not _due:
             # ANNOUNCED, like every other deliberate skip in this loop. This was the last
             # silent `continue` here, and the codebase's own rule (R101) is that a skip
             # leaving no trace is indistinguishable from a bug. It also became load-bearing
@@ -4911,6 +5063,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         # single-source run was indistinguishable from a hung one.
         print(f"[orchestrator] >>> {unit.key} (strategy={unit.strategy}, "
               f"cadence={unit.cadence})", flush=True)
+        _tell_release(unit, us, store, _reg_by_id.get(unit.source_id), _parse_now(now_utc()), dry)
         _drain_block.add((unit.source_id, unit.key))      # lifted below only by an earned no_change
         t_unit = time.time()
 
