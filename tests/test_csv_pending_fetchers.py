@@ -573,6 +573,23 @@ def test_a_crash_of_the_retry_drain_alone_does_not_demote_the_pass(fed, monkeypa
     assert _csv_pending.csvs_wait(fed.dir, "fed_board") is False
 
 
+def test_the_note_of_a_drain_crash_shows_no_request_query(fed, monkeypatch, capsys):
+    """The log of a cloud run is public. The query goes before the text is cut, so the words after it are kept."""
+    fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+    value = "Planted0" * 6                      # made up; longer than the cut leaves room for
+
+    def crash(*_a, **_k):
+        raise RuntimeError(f"GET https://api.example.org/x?key={value} ; no answer")
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, "_drain_derive_and_book", crash)
+        assert fed.run()[0] == "ok"
+    said = "(RuntimeError: GET https://api.example.org/x?[query removed] , no answer)"
+    out = capsys.readouterr().out
+    note = fed.state.get_unit("fed_board", "_all")["last_error"]
+    assert said in out and said in note
+    assert "Planted0" not in out and "Planted0" not in note
+
+
 def test_fed_board_a_broken_release_does_not_take_the_csvs_of_the_others(fed):
     fed.published["B"] = ("h1", [])
     assert fed.run() == ("partial", ["A", "B"], ["fed_board:A:x", "fed_board:A:y"])

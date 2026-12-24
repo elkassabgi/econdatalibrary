@@ -5017,7 +5017,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                         # It used to leave this pass: the unit was recorded transient_fail with the drain's error,
                         # although its data was stored, and this pass's own failed ids were not queued below.
                         _dn = (f"csv coverage note: the csv retry drain crashed ({type(e).__name__}: "
-                               f"{str(e)[:80].replace(';', ',')}) - what it did not clear stays queued")
+                               f"{no_request_query(e)[:80].replace(';', ',')}) - what it did not clear stays queued")
                         print(f"[orchestrator] {unit.key}: {ascii(_dn)}", flush=True)
                         csv_err = "; ".join(x for x in (csv_err, _dn) if x)
                 # A `csv_misses: desktop_owed` id still in csv_failed or csv_deferred here is one whose
