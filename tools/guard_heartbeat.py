@@ -494,6 +494,18 @@ def _local_publish_beat(work: "str | None" = None) -> dict:
     return out
 
 
+def _year_files_beat(work: "str | None" = None) -> dict:
+    """status.json of tools/year_files.py --round, for the daily mail (updater/send_digest.py year_files_lines). Never raises."""
+    from updater import writer_lock                          # noqa: PLC0415
+    try:
+        with open(os.path.join(work or writer_lock.YEAR_FILES_WORK, "status.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return {"absent": True}
+    except Exception as e:                                   # noqa: BLE001 - the beat must go out regardless
+        return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
+
+
 NOTICES_STATUS_LOCAL = os.path.join(ROOT, "logs", "notices.last.json")
 NOTICES_QUEUE_LOCAL = os.path.join(ROOT, "data", "_maintenance", "queue.jsonl")
 NOTICES_ITEMS_MAX = 10
@@ -739,6 +751,7 @@ def publish(stall_check: bool = False) -> int:
     body["launcher_watchdog"] = _launcher_watchdog_beat()
     body["gus_dbw"] = _gus_dbw_beat()
     body["local_publish"] = _local_publish_beat()
+    body["year_files"] = _year_files_beat()
     body["crawlers_not_prepared"] = _not_prepared_beat()
     body["sending_closed"] = _sending_closed_beat()
     if stall_check:

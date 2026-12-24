@@ -1779,8 +1779,9 @@ sources:
   # csv_grain: one catalogue id (`eurostat:<dataset>`) serves the WHOLE <DATASET>.parquet
   # (`_resolve_eurostat`); the series-grain bulk derive writes 0 objects here (R882).
   csv_grain: flow
-  # Unserved BY DECISION (NUMBERS.md, 2026-09-07: 213,650,346 rows / 16.5 GB plain; Ahmed's
-  # split-or-publish call is open) - never a desktop debt, or the debt is unpayable.
+  # NO SINGLE PUBLIC FILE, BY DECISION: 213,650,346 rows (2026-09-07) are too many for one. Decided 2026-12-24 (large
+  # tables are given in full): users get this table as files by year (configs/year_files.json, tools/year_files.py), which
+  # the own server makes after the switch. The entry stays: no pass may book a debt for a single file that nobody makes.
   csv_desktop_exclude:
   - eurostat:migr_asyrescra
   review: true

@@ -142,8 +142,8 @@ const partText = (f: Name, from: string | null = null, to: string | null = null)
   ". This is not the whole table: it is given in several files, by year, and the metadata has their list.";
 
 /** The name under which a browser saves the file: a large file goes out without a head, and then its name must say the part. */
-const fileName = (id: string, f: Name, from: string | null = null, to: string | null = null): string =>
-  id.replace(/[^A-Za-z0-9_.-]+/g, "_") + "_" + (from || to ? [from && `from_${from}`, to && `to_${to}`].filter(Boolean).join("_")
+export const fileName = (id: string, f: Name, from: string | null = null, to: string | null = null): string =>
+  id.replace(/[^A-Za-z0-9_.-]+/g, "_").slice(0, 150) + "_" + (from || to ? [from && `from_${from}`, to && `to_${to}`].filter(Boolean).join("_")
     : `${f.year === "none" ? "rows_without_a_date" : f.year}${f.month ? `-${f.month}` : ""}${f.piece ? `_p${f.piece}` : ""}`) + ".csv";
 
 const chosen = (id: string, f: Name, from: string | null, to: string | null, gone: Response): Chosen =>

@@ -2,6 +2,16 @@
  "about": "Requests about a table in one file for each year, and their answers. Checked by api/worker/test/yearFiles.test.ts and api/test_conformance.py; the first one writes the answers (WRITE_YEAR_CASES=1).",
  "year_table": "bls:HA:Big (1)",
  "one_file": "bls:CUUR0000SA0",
+ "long_name": {
+  "id": "bls:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "file": {
+   "year": "2020",
+   "month": "03",
+   "piece": 12,
+   "version": "20261224T010203Z"
+  },
+  "name": "bls_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_2020-03_p12.csv"
+ },
  "objects": {
   "year_files/bls%3AHA%3ABig%20%281%29/list.json": {
    "series_id": "bls:HA:Big (1)",

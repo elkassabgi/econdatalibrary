@@ -74,36 +74,10 @@ def _duck_spill_dir() -> str:
     return d.replace("\\", "/").replace("'", "''")
 
 
-def _series_csv_to_file_sorted(series_id: str, out_path: str) -> int:
-    """Write one FILE-GRAIN series to a gzipped CSV, globally sorted, bounded memory.
-
-    DuckDB does the whole job in C++: read the parquet, ORDER BY (spilling to disk), and
-    WRITE THE CSV. Nothing crosses into Python, which matters twice over:
-
-      SPEED  cbs_nl:71892ned (599,257,804 bytes) takes 4s here against 50s when the same
-             sorted rows were pulled through Arrow and formatted row-by-row in Python.
-      SAFETY the Arrow path SEGFAULTED (exit 139) on large sorts - it killed five of six
-             derive processes and a standalone test before this replaced it. COPY never
-             materialises a batch on the Python side, so there is nothing to crash.
-
-    The CSV is then gzipped in a streaming pass with mtime=0 and no filename in the header,
-    so the object matches `core.r2_util.gzip_bytes(csv)` exactly.
-
-    It used to say "matches gzip.compress(csv, mtime=0)", and that was portable only by
-    accident. GzipFile writes the header's OS byte as 255 on every Python; gzip.compress leaves
-    it at zlib's build platform on 3.11 (3 on the Linux runners) and forces 255 on 3.14. So
-    this streaming path and the in-memory path produced DIFFERENT objects for the same CSV
-    whenever CI wrote one of them. `gzip_bytes` normalises that byte, so the two agree again.
-
-    FILE-GRAIN ONLY: res.predicate is a pyarrow Expression that cannot be handed to SQL. For
-    file-grain the whole file is the series set, so "key IS NOT NULL" is the same filter.
-    Anything else keeps the in-memory path rather than have its predicate silently dropped.
-    """
+def whole_file_source(series_id: str) -> tuple:
+    """(resolution, argument of read_parquet, key column, where) of a series that is the WHOLE of its store file. ValueError for
+    every other shape: SQL over the file would give other rows than the resolver. Also used by tools/year_files.py."""
     from econdl import _resolve                                      # noqa: PLC0415
-    import duckdb as _ddb                                            # noqa: PLC0415
-    import gzip as _gzip                                             # noqa: PLC0415
-    import shutil as _shutil                                         # noqa: PLC0415
-    import tempfile as _tf                                           # noqa: PLC0415
     res = _resolve.resolve(series_id)
     if res.dedup_on or res.stamp_id or not res.tidy_ok:
         raise ValueError(f"{series_id}: not eligible for sorted streaming")
@@ -132,6 +106,40 @@ def _series_csv_to_file_sorted(series_id: str, out_path: str) -> int:
     src = _duck_source(res)          # one quoted path, or a DuckDB list of them
     key = res.key_col.replace('"', '""')
     where = f'"{key}" IS NOT NULL' + (f" AND \"flow\" = '{flow_eq}'" if flow_eq else "")
+    return res, src, res.key_col, where
+
+
+def _series_csv_to_file_sorted(series_id: str, out_path: str) -> int:
+    """Write one FILE-GRAIN series to a gzipped CSV, globally sorted, bounded memory.
+
+    DuckDB does the whole job in C++: read the parquet, ORDER BY (spilling to disk), and
+    WRITE THE CSV. Nothing crosses into Python, which matters twice over:
+
+      SPEED  cbs_nl:71892ned (599,257,804 bytes) takes 4s here against 50s when the same
+             sorted rows were pulled through Arrow and formatted row-by-row in Python.
+      SAFETY the Arrow path SEGFAULTED (exit 139) on large sorts - it killed five of six
+             derive processes and a standalone test before this replaced it. COPY never
+             materialises a batch on the Python side, so there is nothing to crash.
+
+    The CSV is then gzipped in a streaming pass with mtime=0 and no filename in the header,
+    so the object matches `core.r2_util.gzip_bytes(csv)` exactly.
+
+    It used to say "matches gzip.compress(csv, mtime=0)", and that was portable only by
+    accident. GzipFile writes the header's OS byte as 255 on every Python; gzip.compress leaves
+    it at zlib's build platform on 3.11 (3 on the Linux runners) and forces 255 on 3.14. So
+    this streaming path and the in-memory path produced DIFFERENT objects for the same CSV
+    whenever CI wrote one of them. `gzip_bytes` normalises that byte, so the two agree again.
+
+    FILE-GRAIN ONLY: res.predicate is a pyarrow Expression that cannot be handed to SQL. For
+    file-grain the whole file is the series set, so "key IS NOT NULL" is the same filter.
+    Anything else keeps the in-memory path rather than have its predicate silently dropped.
+    """
+    import duckdb as _ddb                                            # noqa: PLC0415
+    import gzip as _gzip                                             # noqa: PLC0415
+    import shutil as _shutil                                         # noqa: PLC0415
+    import tempfile as _tf                                           # noqa: PLC0415
+    res, src, key, where = whole_file_source(series_id)
+    key = key.replace('"', '""')
     # AN EMPTY KEY MUST BE WRITTEN AS AN EMPTY FIELD. Python's csv writer (the in-memory path, which
     # verify_source_served compares against) writes '' as nothing between the commas; DuckDB's COPY
     # quotes an empty string ("") to tell it from NULL. Measured on the 139 insee_melodi flows: 3

@@ -139,7 +139,7 @@ def file_name(series_id: str, f: dict, date_from=None, date_to=None) -> str:
         part = "_".join(x for x in (date_from and f"from_{date_from}", date_to and f"to_{date_to}") if x)
     else:
         part += (f"-{f['month']}" if f.get("month") else "") + (f"_p{f['piece']}" if f.get("piece") else "")
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", series_id) + f"_{part}.csv"
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", series_id)[:150] + f"_{part}.csv"
 
 
 def _part(f: dict, date_from=None, date_to=None) -> str:

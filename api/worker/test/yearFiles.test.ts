@@ -14,7 +14,7 @@ register(new URL("./tsResolveHooks.mjs", import.meta.url));
 const { handleSeriesCsv } = await import("../src/series.ts");
 const { handleMetadata } = await import("../src/metadata.ts");
 const { handleBundle } = await import("../src/bundle.ts");
-const { YEAR_MARK, fileKey, hasYearFiles, listKey, readList, yearText } = await import("../src/yearFiles.ts");
+const { YEAR_MARK, fileKey, fileName, hasYearFiles, listKey, readList, yearText } = await import("../src/yearFiles.ts");
 
 const BIG = "scb:HA:Big(1)", ONE = "scb:HA:One", V1 = "20261224a1", V2 = "20261225b2";
 const PATH = `/v1/series/${encodeURIComponent(BIG)}`;
@@ -236,8 +236,9 @@ test("a bundle lists all files of such a table, for a named id and for a whole s
  *  change that is meant: WRITE_YEAR_CASES=1 writes the answers again, and the difference of the file is read before the commit. */
 test("the shared cases: the answers of the local server too", async () => {
   const at = new URL("../../../tests/fixtures/year_files_cases.json", import.meta.url);
-  const doc = JSON.parse(readFileSync(at, "utf8")) as { year_table: string; one_file: string; objects: Record<string, unknown>; cases: { get: string; list?: unknown; answer: unknown }[] };
+  const doc = JSON.parse(readFileSync(at, "utf8")) as { long_name: { id: string; file: never; name: string }; year_table: string; one_file: string; objects: Record<string, unknown>; cases: { get: string; list?: unknown; answer: unknown }[] };
   assert.equal(doc.cases.length > 30, true);
+  assert.equal(fileName(doc.long_name.id, doc.long_name.file), doc.long_name.name);
   const own = { ...(env as object), SUPPORTED_SOURCES: "bls" } as never, none = { ids: new Set<string>(), etag: "t", from: "store", closed: new Set<string>() } as never;
   db.exec("INSERT INTO source VALUES ('bls', 'Bureau of Labor Statistics', NULL, 'cc0', NULL, NULL)");
   const add = db.prepare("INSERT INTO series VALUES (?, 'bls', 't', NULL, NULL, NULL, NULL, 'cc0', NULL, NULL, NULL, ?)");

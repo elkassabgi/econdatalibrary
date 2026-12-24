@@ -33,12 +33,11 @@ import argparse
 import contextlib
 import os
 import sys
-import urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core.licence_targets import Targets, has_parquet, known_id  # noqa: E402
+from core.licence_targets import Targets, has_parquet, known_id, served_prefixes  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -73,8 +72,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _purge_csvs(src: str, native_prefix: str, apply: bool, t: Targets, agreed: str | None = None) -> int:
-    pfx = "series/" + urllib.parse.quote(f"{src}:{native_prefix}", safe="")
-    keys = [k for k, _ in t.list(pfx)]
+    pfxs = served_prefixes(src, native_prefix)      # the CSVs, and the files by year
+    pfx = pfxs[0]
+    keys = [k for p in pfxs for k, _ in t.list(p)]
     print(f"{src}: {len(keys):,} CSV object(s) under terminated prefix {pfx} - deleted WITHOUT an archive copy")
     only_copy = bool(keys) and not has_parquet(t.store_objects(src))
     if only_copy:
@@ -91,8 +91,8 @@ def _purge_csvs(src: str, native_prefix: str, apply: bool, t: Targets, agreed: s
     t.record_removal("delist_source_rows", src, f"series CSVs under {pfx}", agreed)   # before the deletes (R1222)
     if agreed and not t.selfhosted:
         print("  before T0 there is no removal log: keep the text about the agreement with the record of this removal")
-    t.delete(keys, (pfx,))
-    left = t.list(pfx)
+    t.delete(keys, pfxs)
+    left = [k for p in pfxs for k in t.list(p)]
     print(f"  purged; residual objects: {len(left)} (must be 0)")
     return 0 if not left else 1
 
