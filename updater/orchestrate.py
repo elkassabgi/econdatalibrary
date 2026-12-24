@@ -4490,13 +4490,13 @@ def _dead_pass(unit) -> bool:
         return False
 
 
-def _book_dead_pass(unit, store, dead: dict) -> None:
+def _book_dead_pass(unit, store, dead: dict) -> set:
     """The pass before stored new values and ended before their CSVs were made and the unit was recorded. Book what it owes:
-    its series in csv_retry_queue, or a full re-derive when they cannot all be named."""
+    its series in csv_retry_queue, or a full re-derive when they cannot all be named. Returns the ids that it queued."""
     src, why, ids = unit.source_id, "the pass before stored new values and ended before their CSVs", set()
     if _catalog_series_count(src) == 0:                  # e.g. sec_edgar_13f: a source without a series has no CSV
         print(f"[orchestrator] {unit.key}: {why}, but the catalogue holds no series of it - nothing is owed", flush=True)
-        return
+        return set()
     if dead["all_named"]:
         try:
             got, unmapped = _map_changed(src, sorted({k for _f, k in dead["keys"]}), True)
@@ -4514,11 +4514,27 @@ def _book_dead_pass(unit, store, dead: dict) -> None:
         files = [os.path.basename(f) for f in dead["files"]]
         store.note_full_rederive_owed(src, note=f"{why}: {', '.join(files[:10])}"
                                                 + (f" and {len(files) - 10} more" if len(files) > 10 else ""))
-        what = "a full re-derive is owed"
+        what, ids = "a full re-derive is owed", set()
     print(f"[orchestrator] {unit.key}: {why} ({len(dead['files']):,} file(s)) - {what}", flush=True)
     if _store_files._r2_routed() is not None:
         for f in dead["files"]:                          # the CSV step reads this machine's copy, and a new runner has none
             _fetch_store_file(f)
+    return ids
+
+
+def _pay_dead_pass(unit, blob, store, ids: set) -> None:
+    """On a cloud runner, after a turn that stored nothing: make the CSVs that _book_dead_pass queued. The drain after the
+    loop does not run there, because a runner has only the files of its own pass; these files were fetched for this. Other
+    queued ids are not touched. What is not made stays queued, for the unit's next changed pass or the workstation's pass."""
+    if not ids:
+        return
+    try:
+        _drain_csv_retry_queue(unit, blob, store, id_gate=lambda queued: (
+            [s for s in queued if s in ids], {s: "not of the pass that ended early" for s in queued if s not in ids}))
+    except Exception as e:                               # noqa: BLE001 - the unit's own turn ended well
+        print(f"[orchestrator] {unit.key}: the CSVs of the pass that ended early stay queued ({type(e).__name__}: "
+              f"{no_request_query(ascii(e))[:120]})", flush=True)
+        _note_drain_crash(store, unit.source_id, e)
 
 
 def _fetch_store_file(name: str) -> None:
@@ -5115,8 +5131,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # None means "no usable lower bound", which every fetcher already handles: it is
             # what a first run passes.
             _dead = unrecorded.read(unit.source_id, unit.unit_id)
+            _dead_ids = set()
             if _dead:
-                _book_dead_pass(unit, store, _dead)
+                _dead_ids = _book_dead_pass(unit, store, _dead)
                 unrecorded.booked(_dead)                                 # only now: the debt is in the state
             _queued_before = _batch_rows(unit, store)
             with _unit_deadline(unit.key, _unit_window_min()), _csv_field_size_limit(FETCH_CSV_FIELD_LIMIT):
@@ -5435,8 +5452,11 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                           dur_s=round(time.time() - t0, 1), note=_with_probe_note(err_note, strat))
             unrecorded.end(recorded=_csv_step and not (_unhomed or _lost))
             if _dead and status == "no_change":          # it stored nothing, so what the dead pass owes can be made now
-                _drain_block.discard((unit.source_id, unit.key))
-                _drain_ok.setdefault(unit.source_id, []).append(unit)
+                if _here() == "cloud":
+                    _pay_dead_pass(unit, blob, store, _dead_ids)
+                else:
+                    _drain_block.discard((unit.source_id, unit.key))
+                    _drain_ok.setdefault(unit.source_id, []).append(unit)
             results.append((unit.key, status))
         except UnitTimeout as e:
             # Its own branch so the log names the cap rather than reporting a generic

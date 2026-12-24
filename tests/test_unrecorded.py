@@ -9,6 +9,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -103,14 +104,15 @@ print("RESULT " + json.dumps({
 '''
 
 
-@pytest.fixture
-def run(tmp_path):
+@pytest.fixture(params=["local", "cloud"])                         # a runner has no drain after the loop
+def run(tmp_path, request):
+    env = {**os.environ, "AQUEDUCT_RUN_LOCATION": request.param}
     script = tmp_path / "one_pass.py"
     script.write_text(PASS, encoding="utf-8")
 
     def one(value, die="", mode=""):
         r = subprocess.run([sys.executable, "-B", str(script), str(tmp_path), ROOT, die, str(value), mode],
-                           capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
+                           capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace", env=env)
         lines = [x for x in r.stdout.splitlines() if x.startswith("RESULT ")]
         if die:
             assert r.returncode != 0 and not lines, r.stdout[-2000:] + r.stderr[-2000:]
@@ -184,6 +186,71 @@ def test_a_source_without_a_series_owes_nothing(run, tmp_path):
 
 
 # ---- the note itself
+
+@pytest.fixture
+def paying(tmp_path, monkeypatch):
+    """_pay_dead_pass over a real state, and the ids that the derive was asked for."""
+    from updater import derive, orchestrate
+    from updater.state import StateStore
+    asked, store = [], StateStore(str(tmp_path / "state.db"))
+    unit = SimpleNamespace(source_id="cnb", unit_id="_all", key="cnb/_all")
+    store.enqueue_csv_retry("cnb", ["cnb:OLD", "cnb:B", "cnb:C"], "planted")
+    yield SimpleNamespace(
+        store=store, asked=asked, pay=lambda ids: orchestrate._pay_dead_pass(unit, object(), store, ids),
+        derive=lambda f: monkeypatch.setattr(derive, "derive_and_put", lambda ids, *_a, **_k: asked.append(list(ids)) or f(ids)),
+        queue=lambda: {r["series_id"]: r["attempts"] for r in store.csv_retries("cnb")})
+    store.close()
+
+
+def test_a_runner_pays_the_dead_pass_and_leaves_the_other_queued_ids(paying):
+    """Their files are not on the runner: a try there only counts a failure."""
+    before = paying.queue()
+    paying.derive(lambda ids: {"put": 1, "put_ids": ["cnb:B"], "failed": ["cnb:C"], "failed_reasons": {"cnb:C": "planted"}})
+    paying.pay({"cnb:B", "cnb:C"})
+    assert paying.asked == [["cnb:B", "cnb:C"]]
+    assert paying.queue() == {"cnb:OLD": before["cnb:OLD"], "cnb:C": before["cnb:C"] + 1}
+    paying.pay(set())
+    assert len(paying.asked) == 1, "a full re-derive names no id"
+
+
+def test_a_crash_of_that_payment_keeps_the_queue_and_the_turn(paying, capsys):
+    before = paying.queue()
+
+    def crash(_ids):
+        raise RuntimeError("planted")
+    paying.derive(crash)
+    paying.pay({"cnb:B"})
+    assert paying.queue() == before and "stay queued" in capsys.readouterr().out
+    assert [r["source_id"] for r in paying.store.csv_drain_crashes()] == ["cnb"]
+
+
+def test_the_files_of_the_note_are_fetched_when_the_store_is_r2(tmp_path, monkeypatch, capsys):
+    from updater import orchestrate
+    from updater.strategies.fetchers import _csv_pending
+    root = tmp_path / "data"
+    monkeypatch.setattr(config, "DATA_ROOT", str(root / "clean_full"))
+    monkeypatch.setattr(blob, "_r2_routed", lambda: object())
+    monkeypatch.setattr(orchestrate, "_catalog_series_count", lambda s: 1)
+    monkeypatch.setattr(orchestrate, "_map_changed", lambda s, ks, m: ([f"{s}:{k}" for k in ks], []))
+    monkeypatch.setattr(_csv_pending, "not_the_stored_file", lambda p: "" if p.endswith("HERE.parquet") else "absent")
+
+    def copy(path):
+        if path.endswith("BAD.parquet"):
+            raise OSError("planted")
+        assert not path.endswith("HERE.parquet"), "it is here already"
+        got = tmp_path / "copy.src"
+        got.write_bytes(b"stored")
+        return str(got), True
+    monkeypatch.setattr(blob, "local_copy", copy)
+    queued = []
+    store = SimpleNamespace(enqueue_csv_retry=lambda s, ids, why: queued.extend(ids))
+    files = [f"clean_full/cnb/{n}.parquet" for n in ("BAD", "HERE", "T")]
+    dead = {"files": files, "keys": {(files[2], "B")}, "all_named": True, "notes": []}
+    unit = SimpleNamespace(source_id="cnb", unit_id="_all", key="cnb/_all")
+    assert orchestrate._book_dead_pass(unit, store, dead) == {"cnb:B"} and queued == ["cnb:B"]
+    assert (root / "clean_full" / "cnb" / "T.parquet").read_bytes() == b"stored"
+    assert "BAD.parquet could not be fetched" in capsys.readouterr().out
+
 
 @pytest.fixture
 def notes(tmp_path, monkeypatch):
