@@ -471,6 +471,7 @@ async function runSearch(reset){
     showNotices([state.source, ...results.map(x=>x.source)], reset);
     renderRows(results, reset);
     meta.textContent = (d.total_is_lower_bound?'At least ':'')+state.total.toLocaleString()+' series match'+(state.freq?` (showing ${state.freq}-frequency on this page)`:'')+` · showing ${Math.min(state.offset+PAGE,state.total).toLocaleString()}`;
+    if(d.inside_table) meta.textContent = d.inside_table.detail;
     document.getElementById('more').style.display = (state.offset+PAGE < state.total)?'block':'none';
     document.getElementById('empty').style.display = (state.total===0)?'block':'none';
     if(state.total===0) document.getElementById('empty').textContent=d.note?'No match. '+d.note:'No series match. Try a broader term or clear the filters.';

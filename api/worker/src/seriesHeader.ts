@@ -87,3 +87,19 @@ export const IDB_CAVEAT =
   "rows are keyed by indicator and country only; the publisher also breaks these down by " +
   "sex, area, age, quintile, education and survey, so one date may carry several " +
   "different values that this file cannot tell apart";
+
+// The bls note. A bls CSV has no period column. BLS puts averages beside the points of a series and gives them a period
+// code (M13), no date; clients/python/econdl/_bls_ids.py keeps them out of a series that has finer values. A user who
+// had them in an older download must be told. The page says the same (configs/series_metadata.yaml, bls). A table holds
+// the averages under ids of their own, so it does not get this note.
+export const BLS_NOTE =
+  "BLS also publishes averages (period codes M13, Q05 and S01 to S03). They have no date at BLS, so a series with " +
+  "monthly or quarterly values does not hold them here. bls:table:<survey>:other has them when the catalogue lists it.";
+
+export function sourceCaveat(seriesId: string): string | null {
+  const source = seriesId.split(":")[0];
+  if (source === "idb") return IDB_CAVEAT;
+  if (source === "etr") return etrNote(seriesId);
+  if (source !== "bls" || seriesId.startsWith("bls:table:")) return null;
+  return BLS_NOTE.replace("<survey>", seriesId.slice(4, 6).toLowerCase());        // the exact id, for example bls:table:cu:other
+}

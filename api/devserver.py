@@ -47,7 +47,7 @@ _REPO = os.path.dirname(_THIS)
 sys.path.insert(0, os.path.join(_REPO, "clients", "python"))
 
 from econdl import _catalog, _resolve  # noqa: E402
-from econdl._resolve import ResolveError  # noqa: E402
+from econdl._resolve import MalformedStore, ResolveError  # noqa: E402
 
 if _REPO not in sys.path:
     sys.path.insert(1, _REPO)
@@ -378,6 +378,9 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             table = _resolve.read_native(res)
+        except MalformedStore as e:                     # CONTRACT.md: a malformed stored object is 502 data_unavailable
+            return self._error(502, "data_unavailable", source=_catalog.source_of(series_id), series_id=series_id,
+                               detail=str(e))
         except ResolveError as e:
             # resolves to a file but zero rows -> 502 resolver_empty.
             return self._error(502, "resolver_empty", series_id=series_id, detail=str(e))

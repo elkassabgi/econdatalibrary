@@ -82,12 +82,14 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import CURSOR_CAP, Tally, cursors_from_table, finalize, merge_cursor_map, public_keys
+from ._common import CURSOR_CAP, Tally, _max_by_key, cursors_from_table, finalize, merge_cursor_map, public_keys
 from ._owed_mark import ALL, MERGING, OWED, OwedMark
 
 # Reuse the AUTHORITATIVE production parsers so the updater and the first-pass
 # ingest agree byte-for-byte on obs_date mapping, value cleaning, and series_id.
 from jobs import ingest_bls as ig
+import core.derive_csv  # noqa: F401 - puts clients/python on sys.path
+from econdl import _bls_ids as bls_ids  # the id forms that the resolver serves: one place, never retyped
 
 SOURCE = "bls"
 BASE = ig.BASE                       # https://download.bls.gov/pub/time.series
@@ -562,9 +564,78 @@ def _parse_tail(raw_paths: list[str], schema: pa.Schema | None):
 # said it: "50000 changed series_keys have no catalog mapping for bls". So bls now names the changed PUBLIC series
 # itself (Result.changed_keys), by comparing their values, and keeps them on an owed mark (_owed_mark.py) until the
 # orchestrator has recorded a pass that made their CSVs. A changed series without a catalogue row has no CSV.
-def _survey_of(series_id: str) -> str:
-    """BLS ids start with their survey: CUUR0000SA0 is in cu."""
-    return series_id[:2].lower()
+#
+# TABLE IDS. A public id can also be a table (bls_ids: "table:ca:CAU00", "table:nw", "table:cu:other"). A changed
+# stored series makes EVERY public id that serves it stale: PublicKeys.of. In a survey that has a table id, or more
+# than COMPARE_MAX public ids, the merge itself reports the changed series: every stored row counts there, and
+# comparing all of them as Python dicts would not fit in memory.
+TABLE_IDS = True                     # True only together with a resolver that knows table ids: tools/bls_publish.py holds
+#                                      table rows back until then (test_bls_public_series.py asks the resolver)
+COMPARE_MAX = 1_000                  # CHOSEN, not measured
+
+
+def _survey_of(public_id: str) -> str:
+    """BLS ids start with their survey: CUUR0000SA0 is in cu, and so is table:cu:other."""
+    return bls_ids.survey_of(public_id)
+
+
+def _public_index(public: set) -> "bls_ids.PublicKeys":
+    """PublicKeys of the catalogue's ids. An id form that this code does not know stops the source: skipping it would
+    leave its CSV old without a word."""
+    try:
+        odd = sorted(k for k in public if ":" in k and not k.startswith(bls_ids.TABLE))
+        if odd:
+            raise ValueError(f"not a bls id: {odd[0]!r}")
+        return bls_ids.PublicKeys(public)
+    except ValueError as e:
+        raise DefinitiveError(f"{SOURCE}: the catalogue holds an id of an unknown form ({e}); this fetcher cannot say "
+                              f"when it changes - nothing fetched, existing data kept") from e
+
+
+def _newest_dates(path: str, want: set) -> dict:
+    """{public id: newest stored date} of one survey's ids. An id without a stored row is not in it."""
+    import pyarrow.compute as pc                                         # noqa: PLC0415
+    if not want:
+        return {}
+    other = {k for k in want if k.startswith(bls_ids.TABLE) and bls_ids.parse_table(k)[2]}
+    t = blob.read_table(path, columns=["series_id", "obs_date", *(["period"] if other else [])])
+    t = t.set_column(t.column_names.index("obs_date"), "obs_date", t.column("obs_date").cast(pa.date32()))
+    out = _newest_of(t, want - other)
+    if other:                                # these files hold only the averages: a newer month is not in them
+        out.update(_newest_of(_averages(t), other))
+    return out
+
+
+def _averages(t):
+    """The rows that the period rule keeps out of the single series: not of the finest period of their series."""
+    import pyarrow.compute as pc                                         # noqa: PLC0415
+    known = {p: bls_ids.rank(p) for p in pc.unique(t.column("period")).to_pylist() if p is not None}
+    names = sorted(known)
+    at = pc.index_in(t.column("period"), value_set=pa.array(names, t.schema.field("period").type))
+    t = t.append_column("r", pc.take(pa.array([known[p] for p in names], pa.int8()), at))
+    t = t.join(t.group_by("series_id").aggregate([("r", "min")]), "series_id")
+    return t.filter(pc.not_equal(t.column("r"), t.column("r_min")))
+
+
+def _newest_of(t, want: set) -> dict:
+    import pyarrow.compute as pc                                         # noqa: PLC0415
+    whole, groups = [], {}                   # groups: {number of leading characters, None = the full id: {text: ids}}
+    for k in want:
+        head = bls_ids.parse_table(k)[1] if k.startswith(bls_ids.TABLE) else None
+        if head:
+            groups.setdefault(len(head), {}).setdefault(head, []).append(k)
+        elif k.startswith(bls_ids.TABLE):
+            whole.append(k)
+        else:
+            groups.setdefault(None, {})[k] = [k]
+    newest = pc.max(t.column("obs_date")).as_py() if whole and t.num_rows else None
+    out = {k: newest.isoformat() for k in whole if newest is not None}
+    for n, names in groups.items():
+        key = t.column("series_id") if n is None else pc.utf8_slice_codeunits(t.column("series_id"), 0, n)
+        g = pa.table({"k": key, "obs_date": t.column("obs_date")})
+        g = g.filter(pc.is_in(g.column("k"), value_set=pa.array(sorted(names), key.type)))
+        out.update({i: d for x, d in _max_by_key(g, key_col="k").items() for i in names[x]})
+    return out
 
 
 def _public_rows(tbl, public: set) -> dict:
@@ -665,12 +736,10 @@ def update(unit, since) -> Result:
             f"bulk ingest (jobs/ingest_bls.py) before incremental updates")
 
     public = public_keys(SOURCE)
-    tables = sorted(k for k in public if ":" in k)
-    if tables:
-        # An id such as "table:ca#CAU00" covers many series. This code knows ids that are one BLS series; skipping a
-        # table id would leave its CSV old without a word.
-        raise DefinitiveError(f"{SOURCE}: {len(tables)} catalogue id(s) are not a BLS series id (first: {tables[0]}); "
-                              f"this fetcher cannot say when they change - nothing fetched, existing data kept")
+    serving = _public_index(public)
+    by_survey: dict[str, set] = {}
+    for k in public:
+        by_survey.setdefault(_survey_of(k), set()).add(k)
     mark = OwedMark(out_dir, SOURCE)
     # The unit's obs_count is the sum of the surveys the LAST pass touched, never the store's size, so the row count
     # cannot settle an absent mark: 1 only says "a store exists", and a store without a mark owes every public series.
@@ -702,7 +771,8 @@ def update(unit, since) -> Result:
         for sv in surveys:
             path = os.path.join(out_dir, f"{sv}.parquet")
             before = blob.row_count(path)
-            owed_here = {k for k in owed - rowless if _survey_of(k) == sv}
+            here = by_survey.get(sv, set())
+            owed_here = (owed & here) - rowless
 
             # 1) cheap vintage gate (Last-Modified of the chosen tail file[s]).
             try:
@@ -721,9 +791,7 @@ def update(unit, since) -> Result:
                 if owed_here:
                     cannot[sv] = _why_not_from_store(path)
                     if not cannot[sv]:
-                        for k, d, _p in _public_rows(blob.read_table(
-                                path, columns=["series_id", "obs_date", "period", "value"]), owed_here):
-                            public_last[k] = max(d, public_last.get(k, d))
+                        public_last.update(_newest_dates(path, owed_here))
                         rowless |= owed_here - public_last.keys()
                 (tally.revised_unit if owed_here & public_last.keys() else tally.empty_unit)(sv)
                 continue
@@ -810,22 +878,34 @@ def update(unit, since) -> Result:
             # surfacing `partial` with the DATA-OP reason below (do NOT lower
             # min_ratio — that would let a genuinely-truncated upstream silently
             # shrink good data; run tools/dedup_bls_legacy.py on that store instead).
-            here = {k for k in public if _survey_of(k) == sv}
-            stored_public, new_public = {}, {}
+            by_merge = len(here) > COMPARE_MAX or any(k.startswith(bls_ids.TABLE) for k in here)
+            stored_public, new_public, report = {}, {}, []
+            names = tbl.column("series_id").unique().to_pylist()
+            strange = [s for s in names if _survey_of(s) != sv]
+            if strange and by_merge:
+                # The public ids of a series are found by its first two letters. A table of THIS survey would hold the
+                # series, and nobody would say that it changed.
+                tally.transient_unit(f"{sv}: {len(strange):,} series do not begin with {sv} (first: {min(strange)}) - "
+                                     f"not merged")
+                continue
             if here:
-                new_public = _public_rows(tbl, here)
-                stored_public = _public_rows(blob.read_table(
-                    path, columns=["series_id", "obs_date", "period", "value"]), here)
+                if not by_merge:
+                    new_public = _public_rows(tbl, here)
+                    stored_public = _public_rows(blob.read_table(
+                        path, columns=["series_id", "obs_date", "period", "value"]), here)
                 # A row of it is here: it is not "without data" any more. Said BEFORE the save that must succeed, so the
                 # disk knows it too when another survey stops this pass and nobody reaches the end.
-                for k in {k for k, _d, _p in (*stored_public, *new_public)}:
+                for k in ({k for s in names for k in serving.of(s)} if by_merge else
+                          {k for k, _d, _p in (*stored_public, *new_public)}):
                     rowless.discard(k)
                     mark.unread.pop(k, None)
                 if not mark.save(MERGING):
                     tally.transient_unit(f"{sv}: the owed mark could not be stored - not merged")
                     continue
             try:
-                n, last = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+                n, last, *report = merge.merge_and_write(
+                    path, tbl, mode="merge", dedup_keys=DEDUP,
+                    **({"report_changed_keys": True, "changed_keys_cap": tbl.num_rows} if by_merge else {}))
         # Report WHICH series moved, or the orchestrator cannot re-derive their CSVs
             # (contract §5.7) and the published downloads silently drift away from the
             # parquet: right data in the store, stale values in every CSV a user fetches.
@@ -854,14 +934,17 @@ def update(unit, since) -> Result:
                     _record_dataop(out_dir, sv, self_dups, str(e)[:160])
                 continue
 
-            changed_here = _changed_public(stored_public, new_public)
+            changed_here = ({k for s in report[0] for k in serving.of(s)} if by_merge
+                            else _changed_public(stored_public, new_public))
             if here:
                 owed |= changed_here
                 mark.save(OWED if owed else None, owed)      # a failed save leaves "merging": every series is owed
                 for k, d, _p in (*stored_public, *new_public):      # an ended series is in the store, not in the tail
                     public_last[k] = max(d, public_last.get(k, d))
+                if by_merge:
+                    public_last.update(_newest_dates(path, owed & here))
                 rowless |= owed_here - public_last.keys()
-            unnamed += len({s for s in tbl.column("series_id").unique().to_pylist()} - here)
+            unnamed += sum(not serving.of(s) for s in names)
 
             added = max(0, n - before)
             if not added and (changed_here or owed_here):
@@ -910,7 +993,10 @@ def update(unit, since) -> Result:
 
     # THE CHANGED SET. Owed series whose survey was not read in this pass stay on the mark for a later one.
     res.changed_keys = {k: public_last[k] for k in sorted(owed) if k in public_last}
-    res.series_cursors = {**(res.series_cursors or {}), **public_last} or None      # never dropped by the cap
+    # Above CURSOR_CAP the public dates are left out: changed_keys, which has no cap, still decides the CSVs, but such a
+    # pass does not refresh the freshness rows of those series.
+    if len(public_last) <= CURSOR_CAP:
+        res.series_cursors = {**(res.series_cursors or {}), **public_last} or None
     print(f"[{SOURCE}] public series changed or owed: {len(res.changed_keys)} of {len(public)}"
           + (f" ({', '.join(res.changed_keys)})" if 0 < len(res.changed_keys) <= 20 else "")
           + f"; {len(owed) - len(res.changed_keys)} stay owed; {unnamed:,} other series read have no catalogue row, "
