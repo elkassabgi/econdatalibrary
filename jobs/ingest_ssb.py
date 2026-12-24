@@ -242,7 +242,7 @@ def parse_jsonstat2(data: dict, table_id: str, time_code: str | None = None, tim
         if time_dim_idx is None:
             return results
 
-        points = time_points([*(time_codes or []), *dim_codes[time_dim_idx], *dim_labels[time_dim_idx]])
+        points, by_label = time_points([*(time_codes or []), *dim_codes[time_dim_idx]]), time_points(dim_labels[time_dim_idx])
         # Compute strides
         strides = [1] * len(dim_sizes)
         for i in range(len(dim_sizes) - 2, -1, -1):
@@ -273,7 +273,7 @@ def parse_jsonstat2(data: dict, table_id: str, time_code: str | None = None, tim
                 # positional-index time codes: the period is in the label (see above)
                 t_labels = dim_labels[time_dim_idx] if time_dim_idx < len(dim_labels) else []
                 if t_pos < len(t_labels):
-                    obs_date, mark = points[t_labels[t_pos]]
+                    obs_date, mark = by_label[t_labels[t_pos]]
             if obs_date is None:
                 continue
 

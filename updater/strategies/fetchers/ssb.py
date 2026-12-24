@@ -30,6 +30,15 @@ table's stored max(obs_date):
 A table with ZERO newer time codes is an empty (legitimately-quiet) sub-unit and is
 SKIPPED without a POST (an empty time selection 400s on PxWeb).
 
+TIME CODES THAT ARE NOT A PLAIN PERIOD (2026-12-24; core/pxweb.time_points):
+  "1986-1987"        a span of years -> 31 December of the year in which it begins.
+  "2011T3"           a two-month term -> its first day.
+  "2003 Forel\u00f8pig"  a period with a word of the publisher (Forel\u00f8pig = provisional, Ny = new, Gml = old). The
+                     same period can stand there without the word. The row gets the date of the period and a series of
+                     its own: `:period_mark=<word>` at the end of the series_key. Two spans with one first year
+                     ("1987-1988", "1987-1989") get their own code as the mark.
+A provisional period does not close its date: when the final one comes, it is asked too (_newer_codes, _per_table_max).
+
 ROBUSTNESS to a corrupted on-disk max: a few legacy rows carry an absurd parsed year
 (e.g. 5636-12-31 from an old parse artifact). If the stored max is implausibly far in
 the future it would filter out every real new period and freeze the table, so the
@@ -58,7 +67,7 @@ import json
 import os
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import pyarrow as pa
 import requests
@@ -578,13 +587,15 @@ def _time_var(variables):
 
 
 def _newer_codes(time_values, floor_date):
-    """Time codes whose parsed date is STRICTLY after floor_date (None -> all)."""
+    """Time codes whose parsed date is STRICTLY after floor_date (None -> all), and the codes OF that date when one of
+    them has a mark or when there are two: "2011 Ny" can come after "2011"."""
     out, points = [], time_points(time_values)
+    n = Counter(d for d, _ in points.values())
     for code in time_values:
-        d = points[code][0]
+        d, mark = points[code]
         if d is None:
             continue
-        if floor_date is None or d > floor_date:
+        if floor_date is None or d > floor_date or (d == floor_date and (mark or n[d] > 1)):
             out.append(code)
     return out
 
@@ -648,8 +659,10 @@ def _build_query(variables, time_code, newer_time_codes):
 # on-disk frontier (per table, from one parquet read of a group file)
 # --------------------------------------------------------------------------- #
 def _per_table_max(path: str) -> dict:
-    """Read a group parquet ONCE -> {table_id: max(obs_date) as dt.date}."""
+    """Read a group parquet ONCE -> {table_id: max(obs_date) as dt.date}. A row with a mark does not count: the final
+    "2024" must be asked after "2024 Forel\u00f8pig" is stored. A table with marked rows only: the day before their maximum."""
     out: dict[str, dt.date] = {}
+    marked: dict[str, dt.date] = {}
     if not blob.exists(path):
         return out
     t = blob.read_table(path)
@@ -666,9 +679,12 @@ def _per_table_max(path: str) -> dict:
         if len(parts) < 2 or parts[0] != "SSB":
             continue
         tid = parts[1]
-        prev = out.get(tid)
+        into = marked if ":period_mark=" in sk else out
+        prev = into.get(tid)
         if prev is None or d > prev:
-            out[tid] = d
+            into[tid] = d
+    for tid, d in marked.items():
+        out.setdefault(tid, d - dt.timedelta(days=1))
     return out
 
 

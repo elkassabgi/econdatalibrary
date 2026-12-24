@@ -3,6 +3,7 @@ import datetime as dt
 import importlib.util
 import os
 
+import pyarrow as pa
 import pytest
 
 from core import pxweb
@@ -71,3 +72,26 @@ def test_a_span_beside_its_first_year_loses_no_number(m):
 
 def test_the_pass_asks_for_a_new_season_and_a_new_marked_year():
     assert ssb._newer_codes(["2022-2023", "2023-2024", "2024 Ny"], dt.date(2022, 12, 31)) == ["2023-2024", "2024 Ny"]
+
+
+@pytest.mark.parametrize("held, listed, asked", [
+    ([(2023, ""), (2024, "Forel\u00f8pig")], ["2023", "2024"], ["2024"]),                    # provisional stored, then the final alone
+    ([(2023, ""), (2024, "Forel\u00f8pig")], ["2023", "2024", "2024 Ny"], ["2024", "2024 Ny"]),
+    ([(2023, ""), (2024, "")], ["2023", "2024 Ny"], ["2024 Ny"]),                            # the new form after the plain year
+    ([(2023, ""), (2024, "")], ["2023", "2024", "2024 Ny"], ["2024", "2024 Ny"]),
+    ([(2024, "Forel\u00f8pig")], ["2023", "2024"], ["2024"]),                                # marked rows only
+    ([(2023, ""), (2024, "")], ["2023", "2024", "2024-2025"], ["2024", "2024-2025"]),        # a second code with one first year
+    ([(2023, ""), (2024, "")], ["2023", "2024"], []),                                        # a quiet table stays quiet
+])
+def test_a_marked_period_does_not_hide_another_one_of_its_date(monkeypatch, held, listed, asked):
+    rows = [(key("0301", m), dt.date(y, 12, 31)) for y, m in held]
+    stored = pa.table({"series_key": [r[0] for r in rows], "obs_date": [r[1] for r in rows], "value": [1.0] * len(rows)})
+    monkeypatch.setattr(ssb.blob, "exists", lambda p: True)
+    monkeypatch.setattr(ssb.blob, "read_table", lambda p: stored)
+    assert ssb._newer_codes(listed, ssb._per_table_max("x")["T"]) == asked
+
+
+def test_the_job_judges_the_labels_in_their_own_list():
+    j = table(["1986-1987"], [1], ("0301",))
+    j["dimension"]["Tid"]["category"]["label"] = {"1986-1987": "1986/1987"}
+    assert job.parse_jsonstat2(j, "T", "Tid") == [(key("0301"), dt.date(1986, 12, 31), 1.0)]
