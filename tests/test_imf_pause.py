@@ -8,7 +8,8 @@ What must hold while it lasts:
   3. the count of registry entries, the served set and the store's location are untouched;
   4. the pause is SHOWN (health verdict PAUSED, a section of the daily report) and never red.
 
-ENDING THE PAUSE: revert the commit; this file goes with it.
+ENDING THE PAUSE: the registry entry imf_commodity says how; this file is deleted then. The rules for ANY paused
+source are in tests/test_paused_sources.py, which stays.
 """
 from __future__ import annotations
 
