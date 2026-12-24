@@ -175,7 +175,7 @@ def test_a_held_table_without_a_row_is_asked_in_the_next_pass_and_then_named(eu,
     res, state = eu(aa=[HEADER], bb=[CSV])
     row = state["aa"]
     assert res.status == "ok" and row["status"] == _giant.ASK_AGAIN and row["vintage"] == "01.12.2026"
-    assert "aa: an answer without a row, stored rows kept; the next pass asks again" in capsys.readouterr().out
+    assert "aa: an answer without a row, stored rows kept; a later pass asks again" in capsys.readouterr().out
     res, state = eu(rows={"aa": row}, aa=[HEADER], bb=[CSV])
     row = state["aa"]
     assert res.status == "partial" and "aa: an answer without a row, stored rows kept" in res.error

@@ -547,7 +547,7 @@ def _settle_attempt(state: dict, fid: str, tally) -> tuple:
     elif status == ASK_AGAIN:
         for k in _FAILURE_KEYS:
             st.pop(k, None)
-        kind = "queued"
+        kind = "no rows" if st.get("no_rows") else "queued"
     elif status == "too_big":
         kind = st["fail_kind"] = "too_big"
     elif status == "definitive_fail":
@@ -1081,11 +1081,11 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                     and _stored_max(out_path) is not None):
                 # WE HOLD ROWS OF IT AND ASKED FROM A DAY THAT WE HOLD, so the answer must have at least one row. Until
                 # 2026-12-24 this counted as quiet and took the new vintage: a 404 for a table that moved looked like
-                # "no new data". The vintage stays now. The first time the next pass asks again (ASK_AGAIN), the second
+                # "no new data". The vintage stays now. The first time a later pass asks again (ASK_AGAIN), the second
                 # time in a row it is a named failure, unless a person wrote the flow in _ended_tables.
                 said, before = "an answer without a row", tally.missing
                 if not flow_st.pop("no_rows", None):
-                    print(f"[{source}] {fid}: {said}, stored rows kept; the next pass asks again", flush=True)
+                    print(f"[{source}] {fid}: {said}, stored rows kept; a later pass asks again", flush=True)
                     tally.empty_unit()
                     flow_st.update(status=ASK_AGAIN, no_rows=1)
                 else:
