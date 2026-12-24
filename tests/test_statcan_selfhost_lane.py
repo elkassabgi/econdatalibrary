@@ -1875,6 +1875,12 @@ STATCAN_REGION_WRITERS = {
                                               "statcan_inventory)"),
     "tools/selfhost/sidecar_copy.py": ("elsewhere", "T0 B19: compares the three lane files and never copies them; its "
                                        "copy list refuses every statcan key (pinned by tests/test_sidecar_copy.py)"),
+    "tools/selfhost/ahead_list.py": ("elsewhere", "T0 B20: reads both sides; it writes only its lists in --out, which "
+                                      "must be outside the store"),
+    "tools/selfhost/take_r2.py": ("refuses", "T0 o7: it DOES replace statcan parquets, by a signed list; it refuses while "
+                                  "the lane runs or statcan_writer.lock is there, and after T0"),
+    "tools/selfhost/move_temps.py": ("refuses", "T0 S4/SB3: it DOES move statcan's .tmp and .part files out of the store, "
+                                     "only in the hold with the lane stopped; it refuses after T0"),
     "tools/retire_source.py": ("reserved", "owner-reserved archive-first retirement"),
 }
 _WRITES = re.compile(r"\b(merge_and_write|merge_and_write_bounded|write_table_atomic|commit_local_file|"

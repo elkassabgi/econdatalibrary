@@ -1,0 +1,164 @@
+"""T0 plan, S4 and SB3: move the temporary files that a stopped crawler left behind out of the store.
+
+The four programs of this computer (statcan, istat, cbs_nl, gus_dbw) write each file under a temporary name and rename
+it. A program that is stopped in between leaves the temporary file. No signed pattern fits it, so the list of the hold
+would stop for no fault. This step runs AFTER the proof of the stop and BEFORE that list.
+
+    (default)  the dry run: it says what would move. It writes only temps.plan.json.
+    --apply    for each file: an intent line -> a copy in --out/<root>/<store>/... with its sha256 proven -> the file in
+               the store is looked at once more -> the outcome line -> it is taken out of the store. The bytes are never
+               lost: the copy in --out stays. The same command again finishes a run that was cut.
+
+WHAT IS TEMPORARY: a name that ENDS in a suffix of SUFFIXES. The suffixes come from the code of the programs;
+tests/test_move_temps.py reads that code and fails when a program writes another one. `x.part3.parquet` is data.
+IT REFUSES, and moves nothing: after the CUTOVER flag; when --stopped does not name each program with its evidence; when
+the writers' hold does not stand; when a program of a store runs or nobody can say so; when one temporary file was
+written at or after the stop (somebody still writes); a link in the place of a file or a folder.
+IT FAILS (rc 1) when a temporary file is in the stores after the step.
+
+rc 0 no temporary file is left (dry run: all can move); 1 one is left; 2 refused. The time is printed: it is a part of
+the measured length of the hold.
+
+    python tools/selfhost/move_temps.py --data E:/research/econfindatalibrary/data --stopped F:/.../stopped.json \\
+        --out F:/<BL>/crawler/_tmp [--apply]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import levelkit as K  # noqa: E402
+import sidecar_copy as S  # noqa: E402
+import take_r2 as T  # noqa: E402
+
+SUFFIXES = {"statcan": (".tmp", ".part"), "istat": (".tmp",), "cbs_nl": (".tmp",), "gus_dbw": (".tmp",)}
+COPY = ".copying"                                        # the name in --out until the copy is proven
+
+
+def is_link(path: str) -> bool:
+    return os.path.islink(path) or os.path.isjunction(path)
+
+
+def find(data: str) -> list:
+    """[(key, store)] of each temporary file of the four stores. A folder that cannot be read stops the step."""
+    def stop(e):
+        raise K.Refused(f"a folder of the store cannot be read ({type(e).__name__})")
+    out = []
+    for root in K.ROOTS:
+        for st, ends in SUFFIXES.items():
+            top = os.path.join(data, root, st)
+            if not os.path.lexists(top):
+                if root == K.ROOTS[0]:
+                    raise K.Refused(f"{root}/{st} is not in --data")
+                continue
+            for dp, ds, fs in os.walk(top, onerror=stop):
+                if any(is_link(p) for p in (dp, *(os.path.join(dp, d) for d in ds))):
+                    raise K.Refused("a link stands in the place of a folder of the store")
+                rel = os.path.relpath(dp, data).replace(os.sep, "/")
+                out += [(f"{rel}/{f}", st) for f in fs if f.lower().endswith(ends)]
+    return sorted(out)
+
+
+def check_stopped(path: str, data: str) -> int:
+    """The time of the stop in ns, when each program has its evidence, the hold stands and no program runs."""
+    st = K.read_json(path)
+    if set(st["programs"]) != set(SUFFIXES) or not all(isinstance(v, str) and v.strip() for v in st["programs"].values()):
+        raise K.Refused("--stopped must say for each of the four programs how one knows that it stopped")
+    why = S.holds(data) + [w for s in SUFFIXES if (w := T.writer(s, data))]
+    if why:
+        raise K.Refused("; ".join(why))
+    when = K.parse_utc(st["stopped_utc"]).timestamp()
+    if when > time.time():
+        raise K.Refused("the time of the stop is in the future")
+    return int(when) * 10**9
+
+
+def stat_of(path: str) -> tuple:
+    s = os.lstat(path)
+    return s.st_size, s.st_mtime_ns
+
+
+def move(src: str, dst: str, key: str, ledger: str) -> dict:
+    """The proven copy first, then the file goes out of the store. It raises, and leaves the file, on any doubt."""
+    was = stat_of(src)
+    sha = K.sha256_file(src)
+    rec = {"key": key, "bytes": was[0], "mtime_ns": was[1], "sha256": sha, "to": dst}
+    K.append_line(ledger, {"utc": K.utcnow(), "event": "intent", **rec})
+    if os.path.lexists(dst):
+        if K.sha256_file(dst) != sha:
+            raise RuntimeError("another file has its place in --out")
+    else:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst + COPY)
+        with open(dst + COPY, "rb+") as f:
+            os.fsync(f.fileno())
+        if K.sha256_file(dst + COPY) != sha:
+            raise RuntimeError("the copy is not equal to the file")
+        os.rename(dst + COPY, dst)
+    if stat_of(src) != was:
+        raise RuntimeError("the file was written during the step")
+    K.append_line(ledger, {"utc": K.utcnow(), "event": "moved", **rec})
+    os.remove(src)                                                       # its proven copy is in --out
+    return rec
+
+
+def run(a) -> int:
+    from core import cutover                                             # noqa: PLC0415
+    cutover.refuse_if_cut_over("move_temps - it takes files out of the local store, which is the live one after T0")
+    t0, out, data = time.monotonic(), K.out_dir(a.out), os.path.abspath(a.data)
+    if K._within(os.path.normcase(os.path.realpath(out)), os.path.normcase(os.path.realpath(data))):
+        raise K.Refused("--out must be outside the store")
+    stop = check_stopped(a.stopped, data)
+    todo = find(data)
+    for key, _st in todo:
+        p = os.path.join(data, *key.split("/"))
+        if is_link(p):
+            raise K.Refused(f"a link stands in the place of a file: {key}")
+        if stat_of(p)[1] >= stop:
+            raise K.Refused(f"STOP: {key} was written at or after the stop: a program still writes")
+    lock = T.one_at_a_time(out)
+    moved, bad = [], {}
+    try:
+        for key, _st in todo if a.apply else ():
+            try:
+                moved.append(move(os.path.join(data, *key.split("/")), os.path.join(out, *key.split("/")), key,
+                                  os.path.join(out, "temps.jsonl")))
+            except Exception as e:                                        # noqa: BLE001 - counted, the next file goes on
+                bad[key] = f"{type(e).__name__}: {e}" if type(e) is RuntimeError else type(e).__name__
+        left = [k for k, _s in find(data)] if a.apply else []
+        secs = round(time.monotonic() - t0, 1)
+        mode = "apply" if a.apply else "plan"
+        K.write_json(os.path.join(out, f"temps.{mode}.json"), {
+            "utc": K.utcnow(), "mode": mode, "found": [k for k, _s in todo], "moved": moved, "failed": bad, "left": left,
+            "seconds": secs, "stopped_sha256": K.sha256_file(a.stopped)})
+    finally:
+        lock.close()
+    for k, why in bad.items():
+        print(f"  NOT MOVED  {k}: {why}")
+    for k in left:
+        print(f"  STILL THERE  {k}")
+    print(f"{mode}: {len(todo)} temporary file(s) found, {len(moved)} moved ({sum(r['bytes'] for r in moved):,} bytes), "
+          f"{len(left)} in the store after the step; {secs} s")
+    return 1 if bad or left else 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="move the temporary files of the four stopped crawlers out of the store")
+    for x in ("--data", "--stopped", "--out"):
+        ap.add_argument(x, required=True)
+    ap.add_argument("--apply", action="store_true")
+    a = ap.parse_args(argv)
+    try:
+        K.below_normal()
+        return run(a)
+    except K.Refused as e:
+        print(f"REFUSED: {e}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
