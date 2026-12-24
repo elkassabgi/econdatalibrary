@@ -49,6 +49,7 @@ import pyarrow.parquet as pq
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+from core.atomic import to_disk  # noqa: E402
 
 BUCKET = "econ-data"
 
@@ -832,6 +833,7 @@ def sync_source(s3, rec, apply: bool, include_revised: bool = False, revised_rep
                                           f"content fingerprint local {rev[n][0]} vs R2 {rev[n][1]}, "
                                           f"both re-checked on the bytes in hand")
                 try:
+                    to_disk(tmp)                   # first: the ledger's "replaced" is flushed, so the file must be too
                     os.replace(tmp, dest)
                 except OSError as e:
                     check_failed.append((n, f"replace failed: {e!r}"[:80]))
