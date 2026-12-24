@@ -295,7 +295,9 @@ def test_without_a_pass_nothing_changes(tmp_path, monkeypatch, capsys, units_fil
 
 
 @pytest.mark.parametrize("minutes,fault", [(None, ""), (5, "no backup would start"), (10, "no backup would start"), (25, ""),
-                                           (30, ""), (31, "after backup.end_by"), (40, "after backup.end_by")])
+                                           (30, ""), (31, "after backup.end_by"), (40, "after backup.end_by"),
+                                           (26.5, "whole number"), (0, "whole number"), (481, "whole number"),
+                                           ("26", "whole number"), (True, "whole number")])
 def test_a_measured_backup_time_leaves_room_for_the_backup(tmp_path, minutes, fault):
     """The big pass ends at 02:00 - T - 30 min and the runner starts nothing from 01:20 on: a short T would mean no backup."""
     s = json.loads(open(P.SETTINGS, encoding="ascii").read())

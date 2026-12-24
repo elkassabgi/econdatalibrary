@@ -5,6 +5,9 @@
 #
 # Windows PowerShell 5.1 only (the C# compiler of Add-Type). It starts no Python, reads no data and stops only the
 # stand-in that it started. The hour of the day is chosen by the time zone in the copied settings, not by the clock.
+#
+# ONLY A RUN WITH ITS CLOSING LINE ("n of m as wanted") COUNTS. The launcher starts the updater below normal priority, so on a
+# busy computer the stand-in can wait for a processor; a time limit that ends the test then prints a WRONG that is no fault.
 param([string] $Launcher = (Join-Path $PSScriptRoot 'run_local_heavy.ps1'), [string] $Case = '')
 $ErrorActionPreference = 'Stop'
 $script:bad = 0; $script:n = 0

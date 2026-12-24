@@ -64,8 +64,10 @@ M.forEach(([name, a, b, throws], i) => {
   fs.writeFileSync(f, src.split(a).join(b));
   const r = cp.spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
     path.join(__dirname, 'test_desktop_pass_plan.ps1'), '-Functions', f], { encoding: 'utf8', timeout: 120000 });
-  const caught = r.status === 1 && (/WRONG \| /.test(r.stdout) || (throws && /invalid time/.test(r.stderr)));       // by a case, not by a copy that does not load
+  const threw = throws && r.status === 1 && /invalid time/.test(r.stderr), whole = /^\d+ of \d+ as wanted/m.test(r.stdout) || (r.status === 1 && r.stderr.trim() !== '');   // or its own error
+  const caught = threw || (r.status === 1 && whole && /WRONG \| /.test(r.stdout));       // by a case, not by a copy that does not load
   if (!caught) bad++;
+  if (!caught && !whole) { console.log(`NOT MEASURED | ${name} | the test did not end by itself (code ${r.status}, signal ${r.signal}): run it again, with more time`); fs.unlinkSync(f); return; }
   console.log(`${caught ? 'caught' : 'WRONG '} | ${name} | ${(r.stdout.match(/WRONG \| [^|]*/) || [(r.stderr || '').trim().split('\n')[0]])[0]}`);
   fs.unlinkSync(f);
 });
