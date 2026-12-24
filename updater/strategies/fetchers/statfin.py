@@ -41,7 +41,8 @@ HONEST STATUS (Tally + finalize): each TABLE is a sub-unit.
                     if every row is <= the boundary and merge nets 0 new (a healthy
                     idempotent re-run), so a quiet steady state never trips the floor.
   empty_unit()      a table legitimately current/empty (e.g. a tiny non-time cube, or
-                    a 400/404 on an individual table whose subject still has data).
+                    a 400/404 on a table that we do not hold).
+  missing_unit()    a 400/404 or a refused query on a table that we hold -> named, partial
   transient_unit()  timeout / 5xx / 429 / network drop  -> whole run becomes 'partial'.
   structural_unit() a 200 with the EXPECTED PxWeb structure gone (no variables / no
                     time variable / 0 rows parsed from a non-trivial 200 body on a
@@ -65,8 +66,8 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, retry_after_seconds,
-                      rotate_after, sane_since, save_rotation)
+from ._common import (SWEEP_DAYS, YOUNG_REST_DAYS, Deadline, Tally, finalize, load_rotation, rest_left, rest_text,
+                      retry_after_seconds, rotate_after, sane_since, save_rotation)
 
 import sys
 # The shared value-first PxWeb time-axis resolver lives in this repo's core/ package
@@ -549,18 +550,18 @@ def _query_table(sess, path, since_date):
 
     Returns (rows, outcome) where outcome is one of:
       'data'        rows parsed (>=0) from a real 200 json-stat2 body
-      'empty'       table legitimately empty/current (no meta, no time var, 400/404,
-                    or a tiny non-time cube)
+      'empty'       table legitimately empty/current (no time var, or a tiny non-time cube)
+      'missing'     no metadata: 400/404, or a body without variables
+      'refused'     400/403/404 for the query, though the metadata lists the periods
+                    (the caller decides on both by what we hold of the table)
       'structural'  a 200 with a real json-stat2 envelope but 0 parseable rows on a
                     table that previously HAD data (since_date is not None)
     Raises TransientError on timeout/5xx/429/network (caller -> partial)."""
     meta = _get_meta(sess, path)
     time.sleep(RATE)
-    if not meta or not isinstance(meta, dict):
-        return [], "empty"
-    variables = meta.get("variables", [])
+    variables = meta.get("variables", []) if isinstance(meta, dict) else []
     if not variables:
-        return [], "empty"
+        return [], "missing"
 
     body, time_present = _build_query(variables, since_date)
     if not time_present:
@@ -572,8 +573,7 @@ def _query_table(sess, path, since_date):
     resp = _post_data(sess, path, body)
     time.sleep(RATE)
     if resp is None or resp is _NO_DATA:
-        # 400/403/404 on the restricted selection -> nothing for this tail.
-        return [], "empty"
+        return [], "refused"
 
     meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
     rows = parse_jsonstat2(resp, path, meta_time_code)
@@ -614,6 +614,8 @@ def _load_cycle(out_dir) -> dict:
 # on every pass (the source stays partial and names it), but it no longer holds the cycle open.
 # Without it, one subject that breaks for good was never visited, the cycle never closed, and every
 # other subject was skipped for ever (review R1111; the shared RotationCycle has the same rule).
+# After such a close the other subjects REST for SWEEP_DAYS: a partial source is due on every run, and a
+# table that is gone for good must not cost a full sweep each time (RotationCycle, "THE REST").
 QUARANTINE_AFTER = 2
 
 
@@ -649,6 +651,12 @@ def update(unit, since) -> Result:
         if not _safe_segment(subj):
             continue
         by_subject[subj].append(t)
+    # WHAT WE HOLD IS ASKED TOO, not only what StatFin lists (2026-12-23). On a cloud runner there is no
+    # _catalog.json, so the list is StatFin's own of today: a table that left it was never asked and stood still in
+    # silence. Here a subject that left the list with all its tables; in the loop, the single tables.
+    for name in blob.list_parquets(out_dir):
+        if _safe_segment(name[:-len(".parquet")]):
+            by_subject.setdefault(name[:-len(".parquet")], [])
 
     tally = Tally()
     total_rows = 0
@@ -688,7 +696,13 @@ def update(unit, since) -> Result:
     # the cycle - about 5 runs, ~2.5 days. That pass is `ok`, last_success moves, and the next
     # cycle starts 25.2 days later. Worst subject age: ~28 days, not ~125.
     cycle = _load_cycle(out_dir)
+    resting = rest_left(cycle.get("resting_since"), SWEEP_DAYS)
+    if cycle.get("resting_since") and not resting:
+        print(f"[{SOURCE}] the rest is over, every subject is owed again", flush=True)
+        cycle = {k: v for k, v in cycle.items() if k not in ("resting_since", "visited")}
     visited = set(cycle.get("visited") or []) & set(subjects)
+    resumed = bool(visited)                      # this pass leaves these subjects out
+    rested = set(visited) if resting else set()  # not asked since the rest began
     fl = cycle.get("failing")
     failing = ({s: n for s, n in fl.items() if s in set(subjects) and isinstance(n, int)}
                if isinstance(fl, dict) else {})
@@ -724,6 +738,12 @@ def update(unit, since) -> Result:
         path = os.path.join(out_dir, f"{subj}.parquet")
         before = blob.row_count(path)
         frontier = _table_frontier(out_dir, subj)
+        listed = {":".join(t.get("path", "").split("/")[:2]) for t in subj_tables}
+        unlisted = [p.replace(":", "/", 1) for p in sorted(set(frontier) - listed)]
+        if unlisted:
+            print(f"[{SOURCE}] {subj}: {len(unlisted)} table(s) held and not in StatFin's list, asked too: "
+                  f"{', '.join(unlisted)}", flush=True)
+            subj_tables = subj_tables + [{"path": p} for p in unlisted]
 
         # Seed cursors from the on-disk frontier so an untouched table still reports its
         # real freshness (a frozen table can't hide behind the unit-level max). A corrupt
@@ -764,6 +784,11 @@ def update(unit, since) -> Result:
                 continue
             if outcome == "empty":
                 tally.empty_unit()
+                continue
+            if outcome in ("missing", "refused"):
+                tally.missing_unit(SOURCE, tpath, "HTTP 400 or 404, or metadata without variables"
+                                   if outcome == "missing" else "query refused (HTTP 400, 403 or 404)",
+                                   held=pref in frontier, refused=outcome == "refused")
                 continue
 
             # outcome == 'data': rows parsed from a real 200 body (data flowed). All parsed
@@ -822,33 +847,51 @@ def update(unit, since) -> Result:
     quarantined = {s for s, n in failing.items() if n >= QUARANTINE_AFTER}
     # every failure here is booked inside a subject, so a failed non-quarantined subject is
     # unvisited and holds the cycle open by itself
-    if not (set(subjects) - visited - quarantined):
+    if (rested and not (set(subjects) - visited)
+            and not rest_left(cycle["resting_since"], YOUNG_REST_DAYS)):
+        # The last lost subject came back, and this pass asked it only. An `ok` would make every other subject wait
+        # the whole cadence more: this pass is partial, the rest is over, every subject is owed (RotationCycle.wake).
+        for s in subjects:
+            if s in rested:
+                tally.deferred_unit(f"{s} ({len(by_subject[s])} tables)")
+        print(f"[{SOURCE}] nothing is lost any more, but {len(rested)} subject(s) were not asked since "
+              f"{cycle['resting_since']}: this pass is partial and every subject is owed", flush=True)
+        _save_cycle(out_dir, set(), {k: v for k, v in cycle.items()
+                                     if k not in ("resting_since", "closed_over_quarantined")}, failing)
+    elif not (set(subjects) - visited - quarantined):
         # every subject visited since the last complete cycle: this pass may say `ok`. NOT on a
         # pass with a failed table: that pass is `partial`/red anyway, and resetting here would
         # start a fresh ~5-run cycle when one clean pass would have closed this one (review AR-119)
         # - EXCEPT a quarantined subject, which would otherwise freeze the rest for good (R1111).
         # A non-quarantined subject that failed now is unvisited, so it holds the cycle open.
         done = {"completed_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        after = set()
         if quarantined:
+            after = set(subjects) - quarantined
+            # a rest that already runs keeps its first dates, or it would never end
+            done = ({k: cycle[k] for k in ("completed_utc", "resting_since") if k in cycle} if resting
+                    else {**done, "resting_since": done["completed_utc"]})
             done["closed_over_quarantined"] = sorted(quarantined)
             print(f"[{SOURCE}] cycle closed over {len(quarantined)} subject(s) that failed "
                   f"{QUARANTINE_AFTER}+ passes in a row: {sorted(quarantined)[:5]} - still attempted "
-                  f"every pass and keeping the source partial; every other subject is refreshed again",
+                  f"every pass and keeping the source partial; every other subject is refreshed after "
+                  f"{SWEEP_DAYS:g} days from {done.get('resting_since')}",
                   flush=True)
-        _save_cycle(out_dir, set(), done, failing)
+            if after:
+                tally.rest = rest_text(len(after), done["resting_since"], SWEEP_DAYS)
+        _save_cycle(out_dir, after, done, failing)
+    elif resting and visited:
+        tally.rest = rest_text(len(visited), cycle["resting_since"], SWEEP_DAYS)
 
     last_obs = global_max.isoformat() if global_max else (since or None)
     # Sub-units == tables; contract floor is (#subunits - 1). Active-but-quiet tables are
     # counted added_unit (data flowed), so the floor only trips on a true wholesale outage
     # where EVERY table returned empty AND none added.
     #
-    # A budget stop only walked PART of the subject list, so the floor must be scaled to
-    # what was actually visited — otherwise a clean partial pass trips a "wholesale
-    # outage" that did not happen.
-    if stopped_early:
-        visited = set(subjects[:subjects.index(last_subj) + 1])
-        n_subunits = sum(len(by_subject[s]) for s in visited if s in by_subject)
-    else:
-        n_subunits = sum(len(v) for v in by_subject.values())
+    n_subunits = sum(len(v) for v in by_subject.values())
+    # A pass that asks only what an earlier pass left cannot see such an outage at all: its few tables can all be
+    # missing on a day when StatFin is well (as in stat_slovenia). A pass that BEGINS a cycle and that the budget
+    # stopped can: more than 10 tables, all empty, is an outage, and it must stop the pass (finalize's own number).
+    floor = tally.attempted + 1 if resumed else 10 if stopped_early else max(n_subunits - 1, 1)
     return finalize(tally, total_rows, last_obs, source=SOURCE,
-                    series_cursors=cursors, empty_window_floor=max(n_subunits - 1, 1))
+                    series_cursors=cursors, empty_window_floor=floor)

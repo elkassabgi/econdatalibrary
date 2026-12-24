@@ -879,6 +879,27 @@ def fallback_route_lines(runs, shown, mark) -> list:
     return [FALLBACK_ROUTE_HEAD] + out + [""] if out else []
 
 
+REST_HEAD = ("  resting - the sources below owe only things that they cannot get, and their other units are not asked "
+             "until the date (from the newest recorded pass of each; the time is that pass's own, UTC):")
+# A pass that failed as a whole says nothing about the rest: the line stays, with the time of the pass that said it.
+REST_SAYS_NOTHING = FALLBACK_NOT_A_PASS + ("transient_fail", "definitive_fail", "killed_external")
+
+
+def rest_lines(runs, shown, mark) -> list:
+    """The units whose newest pass holds a segment that starts with `mark` (notes.REST_NOTE), or [] for none. The row
+    under "Needs attention" is cut before that segment, and a rest that nobody sees looks like a source that is well
+    except for one table. The same reading of `runs` and `shown` as fallback_route_lines. Changes no status, no
+    count and no gate."""
+    newest = {(r["source_id"], r["unit_id"]): r for r in runs if r.get("status") not in REST_SAYS_NOTHING}
+    out = []
+    for (sid, uid), r in sorted(newest.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+        seg = next((s for s in str(r.get("note") or "").split("; ") if mark and s.startswith(mark)), None)
+        if seg is not None and (sid, uid) in shown:
+            unit = sid if uid in (None, "", "_all") else f"{sid}/{uid}"
+            out.append(f"     {unit:20} recorded {r.get('ts_utc')}  {seg[len(mark):].strip()[:150]}")
+    return [REST_HEAD] + out + [""] if out else []
+
+
 def is_late(cadence: str, ts, now) -> bool:
     """True when `ts` is older than the source's cadence allows.
 
@@ -1056,18 +1077,34 @@ def main() -> None:
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
     bad = [r for r in rows if r[1] not in ("ok", "no_change", "partial", "transient_fail")]
-    # FALLBACK ROUTES: computed once, rendered in both bodies. Empty when no unit's newest run says it. Its own
-    # read-only read of the runs history; an unreadable history is SAID, never an empty section.
+    # FALLBACK ROUTES and RESTING SOURCES: computed once, rendered in both bodies. Empty when no unit's newest run says
+    # it. One read-only read of the runs history for both; an unreadable history is SAID, never an empty section. Each
+    # section has its own try: a fault of one does not take the other out of the mail.
+    _hist, _shown, _hist_err = [], set(), None
     try:
         from updater.health import read_runs_readonly as _read_runs  # noqa: PLC0415
-        from updater.notes import FALLBACK_USED_NOTE                  # noqa: PLC0415
         _fc = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)      # the units unit_state still has
         try:
             _pairs = {(s, u) for s, u in _fc.execute("SELECT source_id, unit_id FROM unit_state")}
         finally:
             _fc.close()
         _ids = {r[0] for r in rows}
-        _fbroute = fallback_route_lines(_read_runs(STATE), {p for p in _pairs if p[0] in _ids}, FALLBACK_USED_NOTE)
+        _shown, _hist = {p for p in _pairs if p[0] in _ids}, _read_runs(STATE)
+    except Exception as _he:                                          # noqa: BLE001
+        _hist_err = _he
+    try:
+        if _hist_err:
+            raise _hist_err
+        from updater.notes import REST_NOTE                           # noqa: PLC0415
+        _rest = rest_lines(_hist, _shown, REST_NOTE)
+    except Exception as _re_:                                         # noqa: BLE001
+        _rest = [f"  resting sources: could not be read ({type(_re_).__name__}) - whether a source rests is "
+                 f"unknown this morning", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
+        from updater.notes import FALLBACK_USED_NOTE                  # noqa: PLC0415
+        _fbroute = fallback_route_lines(_hist, _shown, FALLBACK_USED_NOTE)
     except Exception as _fe:                                          # noqa: BLE001
         _fbroute = [f"  fallback routes: could not be read ({type(_fe).__name__}) - whether a unit ran on a "
                     f"fallback route is unknown this morning", ""]
@@ -1233,6 +1270,7 @@ def main() -> None:
     lines += _lwatch
     if _fbroute:
         lines += _fbroute
+    lines += _rest                              # [] when nothing rests
     for r in ok:
         # A "data through" frontier far in the future is a legitimate projection
         # horizon (e.g. official multi-year forecasts that
@@ -1325,6 +1363,8 @@ def main() -> None:
                                 else esc(l.rstrip()) for l in _csvq if l.strip()) + "</pre>")
     if _fbroute:                                # the same lines as the text body
         notes_html += _note("<br>".join(esc(l.strip()) for l in _fbroute if l.strip()))
+    if _rest:
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _rest if l.strip()))
 
     progress_html = ""
     if progress:

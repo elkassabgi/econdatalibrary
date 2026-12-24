@@ -38,7 +38,8 @@ picked a month axis on month+year cubes — its codes '01'..'12' parse to no dat
 Honest status (Tally + finalize), one sub-unit PER TABLE:
   added_unit(n)    rows merged for the table (n>0 new / n==0 nothing newer)
   empty_unit()     table already current (no TIME codes after the boundary) or a
-                   legitimately-empty 200/404 for the incremental window
+                   legitimately-empty 200 for the incremental window
+  missing_unit()   a 400/403/404 on a table that we hold -> named, partial
   transient_unit() timeout / 5xx / 429 / network / non-JSON 200 -> run is 'partial'
   structural_unit() a FULL re-fetch (table with no stored history, or a metadata
                    probe) that returned a real PxWeb envelope but 0 usable rows /
@@ -61,7 +62,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (Deadline, RotationCycle, Tally, finalize, load_rotation, rotate_after,
+from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, load_rotation, rotate_after,
                       sane_since, save_rotation)
 
 import sys
@@ -95,7 +96,7 @@ POST_TRIES = 4
 # so the run is 'partial', never a silent no_change).
 # --------------------------------------------------------------------------- #
 def _get(sess, url):
-    """GET PxWeb JSON. None on 400/404 (table/metadata not available -> empty).
+    """GET PxWeb JSON. None on 400/404 (table/metadata not available -> missing).
     TransientError on timeout/5xx/429/network/non-JSON-200 after the budget."""
     last = None
     for a in range(GET_TRIES):
@@ -209,7 +210,9 @@ def _query_table_delta(sess, table_info, boundary):
     """Return (rows, status) where rows is list[(series_key, date, value)] and
     status is one of:
        'data'       -> a 200 query returned >=1 usable observation
-       'empty'      -> table current / 200-but-no-newer / 400-403-404 empty window,
+       'missing'    -> 400/404 for the metadata of a table that ALREADY had on-disk history
+       'refused'    -> 400/403 for the query of such a table, though its metadata lists the periods
+       'empty'      -> table current / 200-but-no-newer,
                        OR a never-on-disk table that yields 0 rows (the ingester got
                        the SAME outcome for it — not a break)
        'structural' -> a table that ALREADY had on-disk history (boundary is not None)
@@ -245,8 +248,8 @@ def _query_table_delta(sess, table_info, boundary):
     meta = _get(sess, url)
     time.sleep(RATE)
     if meta is None or not isinstance(meta, dict):
-        # 400/404 on the metadata probe -> table unavailable this run (empty).
-        return [], "empty"
+        # 400/404 on the metadata probe.
+        return [], "missing" if had_history else "empty"
     variables = meta.get("variables", [])
     if not variables:
         # A 200 envelope with no variables: structural ONLY for a previously-landed
@@ -337,8 +340,8 @@ def _query_table_delta(sess, table_info, boundary):
     resp = _post(sess, url, body)
     time.sleep(RATE)
     if resp is None:
-        # 400/403: selection rejected/empty for this window — legitimately empty.
-        return [], "empty"
+        # 400/403: selection rejected.
+        return [], "refused" if had_history else "empty"
 
     prefix = _table_prefix(db, path)
     # Thread the RESOLVED axis code as the parser's authoritative time_code (the same
@@ -432,7 +435,7 @@ def update(unit, since) -> Result:
     # `ok` = EVERY group visited since the last ok (RotationCycle, R303). Measured: the 2026-09-18
     # run stopped after 11 of 17 groups ("6 of 17 group(s) deferred") and reported ok, so those 6
     # waited the monthly cadence (25.2 days) for their turn.
-    cycle = RotationCycle(out_dir, groups)
+    cycle = RotationCycle(out_dir, groups, sweep_days=SWEEP_DAYS)
 
     for fname in groups:
         if cycle.done(fname):
@@ -507,6 +510,10 @@ def update(unit, since) -> Result:
                 continue
             if st == "empty":
                 tally.empty_unit(f"{pref}: no rows past the boundary")
+                continue
+            if st in ("missing", "refused"):
+                tally.missing_unit(SOURCE, pref, "HTTP 400 or 404 for its metadata" if st == "missing"
+                                   else "query refused (HTTP 400 or 403)", held=True, refused=st == "refused")
                 continue
 
             # st == "data": accumulate this table's NEW rows (dedup within the group).

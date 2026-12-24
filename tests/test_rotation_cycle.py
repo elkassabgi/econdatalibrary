@@ -331,9 +331,21 @@ def test_stat_latvia_one_group_failing_for_good_does_not_freeze_the_others(monke
         res = sl.update(None, None)
         asked.append(sorted(set(seen)))
         assert res.status == "partial" and "EMP" in (res.error or ""), "the failure stays loud"
-    # pass 2 retries only the owed EMP (one failure is not quarantine); once quarantined, every
-    # full pass closes the cycle, so every other group is refreshed on every pass again
-    assert asked == [["EMP", "POP", "WAG"], ["EMP"], ["EMP", "POP", "WAG"], ["EMP", "POP", "WAG"]], asked
+    # pass 2 retries only the owed EMP (one failure is not quarantine); once quarantined, the other
+    # groups rest for SWEEP_DAYS, and after that every group is asked again
+    assert asked == [["EMP", "POP", "WAG"], ["EMP"], ["EMP"], ["EMP"]], asked
+    _end_the_rest(tmp_path)
+    seen = _wire(monkeypatch, tmp_path, allow=99, failing={"EMP"})
+    sl.update(None, None)
+    assert sorted(set(seen)) == ["EMP", "POP", "WAG"], seen
+
+
+def _end_the_rest(tmp_path):
+    """Put the start of the rest far back. The file must hold one, or the test proves nothing."""
+    p = tmp_path / C.RotationCycle.FILE
+    d = json.loads(p.read_text())
+    assert d["resting_since"], d
+    p.write_text(json.dumps({**d, "resting_since": "2020-01-01T00:00:00Z"}))
 
 
 # --------------------------------------------------------------------------- #
@@ -401,7 +413,9 @@ def test_stat_latvia_a_group_whose_merge_raises_every_pass_does_not_freeze_the_o
             raise sl.DefinitiveError("pretend never-shrink refused EMP")
         return real(path, tbl, **k)
     asked = []
-    for _ in range(6):
+    for i in range(6):
+        if i == 5:
+            _end_the_rest(tmp_path)
         seen = _wire(monkeypatch, tmp_path, allow=99)
         monkeypatch.setattr(sl.merge, "merge_and_write", _refuse)
         try:
@@ -411,3 +425,198 @@ def test_stat_latvia_a_group_whose_merge_raises_every_pass_does_not_freeze_the_o
         asked.append(sorted(set(seen)))
     later = [a for a in asked[2:] if "POP" in a and "WAG" in a]
     assert later, f"POP and WAG must be refetched once EMP is quarantined: {asked}"
+
+
+# --------------------------------------------------------------------------- #
+# the rest: a partial source is due on every run, and a known fault must not cost a sweep each time
+# --------------------------------------------------------------------------- #
+def _one_pass(tmp_path, bad=("b",), units=("a", "b", "c"), days=25.2):
+    return _pass(tmp_path, bad, units, days)[0]
+
+
+def _pass(tmp_path, bad=("b",), units=("a", "b", "c"), days=25.2):
+    """One pass that merges at its end. Returns the units that it asked, and its result."""
+    cyc, t, asked = C.RotationCycle(str(tmp_path), units, sweep_days=days), C.Tally(), []
+    for u in units:
+        if cyc.done(u):
+            continue
+        cyc.step(u, t)
+        asked.append(u)
+        t.transient_unit(u) if u in bad else t.added_unit(1)
+    cyc.step(None, t)
+    res = C.finalize(t, 1, None, source="src", empty_window_floor=cyc.floor(t))
+    cyc.settle(t)
+    return asked, res
+
+
+def _days_ago(days):
+    return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _the_rest_began(tmp_path, days):
+    p = tmp_path / C.RotationCycle.FILE
+    d = json.loads(p.read_text())
+    assert d["resting_since"], d
+    p.write_text(json.dumps({**d, "resting_since": _days_ago(days)}))
+
+
+def test_after_a_close_over_a_quarantined_unit_only_the_owed_unit_is_asked(tmp_path):
+    assert [_one_pass(tmp_path) for _ in range(4)] == [["a", "b", "c"], ["b"], ["b"], ["b"]]
+    since = json.loads((tmp_path / C.RotationCycle.FILE).read_text())["resting_since"]
+    assert since, "the rest has a date"
+    _end_the_rest(tmp_path)
+    assert _one_pass(tmp_path) == ["a", "b", "c"], "the rest ends"
+    assert _one_pass(tmp_path) == ["b"], "and a new one begins"
+
+
+def test_the_rest_keeps_its_first_date(tmp_path):
+    """A date that moved with each pass would never let the rest end."""
+    for _ in range(2):
+        _one_pass(tmp_path)
+    p = tmp_path / C.RotationCycle.FILE
+    first = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    p.write_text(json.dumps({**json.loads(p.read_text()), "resting_since": first}))
+    assert _one_pass(tmp_path) == ["b"]
+    assert json.loads(p.read_text())["resting_since"] == first
+
+
+def test_a_new_unit_is_asked_during_the_rest(tmp_path):
+    for _ in range(2):
+        _one_pass(tmp_path)
+    assert _one_pass(tmp_path, units=("a", "b", "c", "new")) == ["b", "new"]
+
+
+@pytest.mark.parametrize("days", [0, 6.9])
+def test_a_recovery_ends_a_young_rest_in_ok(tmp_path, days):
+    """a and c were asked less than a week ago: no second sweep."""
+    for _ in range(2):
+        _one_pass(tmp_path)
+    _the_rest_began(tmp_path, days)
+    asked, res = _pass(tmp_path, bad=())
+    assert asked == ["b"] and res.status == "ok", res.error
+    saved = json.loads((tmp_path / C.RotationCycle.FILE).read_text())
+    assert saved["visited"] == [] and "resting_since" not in saved, saved
+    assert _one_pass(tmp_path, bad=()) == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("days", [7.1, 20])
+def test_a_recovery_after_a_week_is_not_ok_before_every_unit_was_asked(tmp_path, days):
+    """An `ok` starts the cadence. For an annual source it hid what a and c published since for most of a year."""
+    from updater.health import _is_clean_deferral_note
+    for _ in range(2):
+        _one_pass(tmp_path)
+    _the_rest_began(tmp_path, days)
+    asked, res = _pass(tmp_path, bad=())
+    assert asked == ["b"] and res.status == "partial", res.error
+    assert "1 sub-unit(s) attempted, none failed; 2 deferred by budget" in res.error and "[a, c]" in res.error
+    assert _is_clean_deferral_note(res.error) and "rest note" not in res.error
+    saved = json.loads((tmp_path / C.RotationCycle.FILE).read_text())
+    assert saved["visited"] == [] and not {"resting_since", "closed_over_quarantined"} & set(saved), saved
+    asked, res = _pass(tmp_path, bad=())
+    assert asked == ["a", "b", "c"] and res.status == "ok", res.error
+
+
+def test_every_annual_source_with_a_cycle_ends_no_rest_in_ok():
+    """An `ok` of an annual source waits most of a year, so its cycle has young_days=0. No other one has it."""
+    import re
+    import yaml
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "updater", "registry.yaml"), encoding="utf-8") as f:
+        doc = yaml.safe_load(f)
+    entries = doc if isinstance(doc, list) else doc["sources"]
+    annual, zero = set(), set()
+    for e in entries:
+        path = os.path.join(root, "updater", "strategies", "fetchers", f"{e['source_id']}.py")
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            calls = re.findall(r"= RotationCycle\([^\n]*(?:\n[^\n]*young_days[^\n]*)?", f.read())
+        if calls and e.get("cadence") == "annual":
+            annual.add(e["source_id"])
+        if any("young_days=0" in c for c in calls):
+            zero.add(e["source_id"])
+    assert annual == zero == {"damodaran", "edgar_jrc", "unhcr"}, (annual, zero)
+
+
+def test_a_lost_unit_that_leaves_the_list_ends_the_rest_in_the_same_way(tmp_path):
+    for _ in range(2):
+        _one_pass(tmp_path)
+    _the_rest_began(tmp_path, 20)
+    asked, res = _pass(tmp_path, units=("a", "c"))
+    assert asked == [] and res.status == "partial" and "[a, c]" in res.error, res.error
+    assert _pass(tmp_path, units=("a", "c"))[1].status == "ok"
+
+
+def test_every_pass_of_a_rest_says_so(tmp_path):
+    until = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=25.2)).date().isoformat()
+    says = f"; rest note: 2 units not asked until {until}"
+    assert "rest note" not in _pass(tmp_path)[1].error, "b failed once: no rest yet"
+    assert _pass(tmp_path)[1].error.endswith(says), "the pass that begins the rest"
+    assert _pass(tmp_path)[1].error.endswith(says)
+    _the_rest_began(tmp_path, 20)
+    until = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=5.2)).date().isoformat()
+    err = _pass(tmp_path)[1].error
+    assert err.endswith(f"; rest note: 2 units not asked until {until}") and "1/1 sub-unit(s)" in err, err
+    assert "rest note" not in _pass(tmp_path, bad=())[1].error
+    assert "rest note" not in (_pass(tmp_path, days=None)[1].error or "")
+
+
+def test_a_rest_that_began_at_the_load_keeps_its_date(tmp_path):
+    """A pass that dies twice inside b: the next load closes the cycle, and a save after that kept no date."""
+    cyc = C.RotationCycle(str(tmp_path), ["a", "b"], sweep_days=25.2)
+    cyc.failing = {"b": 1}
+    cyc.visit("a")
+    cyc.begin("b")
+    cyc = C.RotationCycle(str(tmp_path), ["a", "b"], sweep_days=25.2)
+    cyc.begin("b")
+    cyc.visit("b", failed=True)
+    saved = json.loads((tmp_path / C.RotationCycle.FILE).read_text())
+    assert saved["resting_since"] and saved["visited"] == ["a"], saved
+
+
+def test_stat_latvia_a_recovery_after_a_week_owes_every_group(monkeypatch, tmp_path):
+    """The fetchers that close the cycle themselves (ssb, scb, stat_latvia, stat_slovenia)."""
+    for _ in range(2):
+        _wire(monkeypatch, tmp_path, allow=99, failing={"EMP"})
+        res = sl.update(None, None)
+    assert "rest note: 2 units not asked until" in res.error, res.error
+    _the_rest_began(tmp_path, 20)
+    seen = _wire(monkeypatch, tmp_path, allow=99)
+    res = sl.update(None, None)
+    assert set(seen) == {"EMP"} and res.status == "partial" and "OSP_PUB_POP" in res.error, res.error
+    seen = _wire(monkeypatch, tmp_path, allow=99)
+    assert sl.update(None, None).status == "ok" and set(seen) == {"EMP", "POP", "WAG"}
+
+
+def test_a_rest_with_a_bad_date_is_no_rest():
+    for since in (None, "", "soon", 5, "2999-01-01T00:00:00Z", "2020-01-01T00:00:00Z", "2020-01-01"):
+        assert not C.rest_left(since, 25.2), since
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert C.rest_left(now, 25.2) and not C.rest_left(now, None)
+
+
+def test_without_sweep_days_nothing_rests(tmp_path):
+    """abs, bea and unsdg do not ask for a rest."""
+    assert [_one_pass(tmp_path, days=None) for _ in range(3)] == [["a", "b", "c"], ["b"], ["a", "b", "c"]]
+
+
+def test_a_pass_that_raises_before_settle_records_nothing(tmp_path):
+    cyc, t = C.RotationCycle(str(tmp_path), ["a", "b"], sweep_days=25.2), C.Tally()
+    cyc.step("a", t)
+    t.added_unit(1)
+    cyc.step(None, t)
+    assert cyc.done("a"), "known in this pass"
+    assert not C.RotationCycle(str(tmp_path), ["a", "b"], sweep_days=25.2).done("a"), "the merge never came"
+
+
+def test_the_floor_of_a_pass_that_asks_only_what_is_left(tmp_path):
+    for _ in range(2):
+        _one_pass(tmp_path)
+    t = C.Tally()
+    for i in range(12):
+        t.missing_unit("src", f"T{i}", "HTTP 404", held=True)
+    resumed = C.RotationCycle(str(tmp_path), ["a", "b", "c"], sweep_days=25.2)
+    assert C.finalize(t, 1, None, source="src", empty_window_floor=resumed.floor(t)).status == "partial"
+    fresh = C.RotationCycle(str(tmp_path / "other"), ["a", "b", "c"], sweep_days=25.2)
+    with pytest.raises(sl.DefinitiveError):
+        C.finalize(t, 1, None, source="src", empty_window_floor=fresh.floor(t))
