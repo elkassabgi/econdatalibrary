@@ -1,6 +1,6 @@
 """Read whole PxWeb tables from the publisher into a folder, in pieces: every value of every list.
 
-    python tools/load_pxweb_whole.py --source scb --tables LIST --out FOLDER [--most N]
+    python tools/load_pxweb_whole.py --source scb --tables LIST --out FOLDER [--most N] [--only LIST=CODE,CODE]
     python tools/load_pxweb_whole.py --source scb --out FOLDER --check
 
 The updater asks a table above its cell limit for all periods but ONE value of each other list (scb.py `_build_query`,
@@ -51,7 +51,6 @@ SOURCES = {
 }
 UA = {"User-Agent": "catalogue-list-reader/1.0"}
 WAITS = (30, 120, 300)
-MIN_FREE = 50 * 10**9
 REFRESH_MOST = 2000          # pieces of a table that are read again when the publisher changed it during the reading
 
 
@@ -69,16 +68,24 @@ def now() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def folder_of(out: str, source: str, table: str) -> str:
+def folder_of(out: str, source: str, table: str, only: dict | None = None) -> str:
+    """The folder of a table. A reading of a part (`only`) has its own folder."""
+    name = table + (json.dumps(only, sort_keys=True) if only else "")
     leaf = re.sub(r"[^A-Za-z0-9_.-]", "_", table.rsplit("/", 1)[-1])[:60]
-    return os.path.join(out, source, f"{leaf}_{hashlib.sha256(table.encode()).hexdigest()[:8]}")
+    return os.path.join(out, source, f"{leaf}_{hashlib.sha256(name.encode()).hexdigest()[:8]}")
 
 
-def lists_of(meta: dict) -> list[tuple[str, list[str]]]:
+def lists_of(meta: dict, only: dict | None = None) -> list[tuple[str, list[str]]]:
+    """[(list, its codes)] in the publisher's order; of the lists in `only` just the codes named there."""
     v = meta.get("variables") if isinstance(meta, dict) else None
     if not v or any(not x.get("values") or len(set(x["values"])) != len(x["values"]) for x in v):
         raise Refused("the metadata names no list, an empty list, or a list with one code two times")
-    return [(x["code"], [str(c) for c in x["values"]]) for x in v]
+    lists = [(x["code"], [str(c) for c in x["values"]]) for x in v]
+    for code, want in (only or {}).items():
+        have = dict(lists).get(code, [])
+        if not want or set(want) - set(have):
+            raise Refused(f"the table has no list {code} with {sorted(set(want) - set(have))[:3]}")
+    return [(c, [x for x in vals if x in only[c]] if only and c in only else vals) for c, vals in lists]
 
 
 def plan(sizes: list[int], cells: int, values: int) -> list[int]:
@@ -200,7 +207,7 @@ def ledger(folder: str) -> tuple[dict, int]:
     return got, end
 
 
-def load_table(http, folder: str, table: str, left, stop) -> str:
+def load_table(http, folder: str, table: str, left, stop, only: dict | None = None) -> str:
     """Read `table`. `left`: a list with one number, the pieces that this run may still read."""
     if os.path.exists(os.path.join(folder, "done.json")):
         return "already done"
@@ -209,15 +216,15 @@ def load_table(http, folder: str, table: str, left, stop) -> str:
     if os.path.exists(mp):
         with open(mp, encoding="utf-8") as f:
             m = json.load(f)
-        if m["table"] != table:
+        if (m["table"], m.get("only")) != (table, only):
             raise Stop(4, f"{folder} belongs to {m['table']}")
     else:
         meta = json.loads(http.ask(table).decode("utf-8-sig"))
-        lists = lists_of(meta)
-        m = {"table": table, "read": now(), "limits": [http.s["cells"], http.s["values"]],
+        lists = lists_of(meta, only)
+        m = {"table": table, "only": only, "read": now(), "limits": [http.s["cells"], http.s["values"]],
              "step": plan([len(v) for _, v in lists], http.s["cells"], http.s["values"]), "answer": meta}
         durable(mp, json.dumps(m, ensure_ascii=False).encode())
-    lists, step = lists_of(m["answer"]), m["step"]
+    lists, step = lists_of(m["answer"], only), m["step"]
     total = prod(ceil(len(v) / k) for (_, v), k in zip(lists, step))
     cells = prod(len(v) for _, v in lists)
     got, whole = ledger(folder)
@@ -278,7 +285,7 @@ def answers(folder: str):
     """(asked lists, answer) of each piece of a finished table, proved by its sha256. For the programs that come after."""
     with open(os.path.join(folder, "meta.json"), encoding="utf-8") as f:
         m = json.load(f)
-    lists, (got, _) = lists_of(m["answer"]), ledger(folder)
+    lists, (got, _) = lists_of(m["answer"], m.get("only")), ledger(folder)
     with open(os.path.join(folder, "pieces.bin"), "rb") as b:
         for n, x in sorted(got.items()):
             b.seek(x["at"])
@@ -325,10 +332,14 @@ def main(argv=None, session=None, sleep=time.sleep) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--tables")
     ap.add_argument("--most", type=int, default=10**9, help="pieces that this run may read")
+    ap.add_argument("--only", action="append", default=[], metavar="LIST=CODE,CODE",
+                    help="of this list only these codes (new periods, for example); the reading has its own folder")
+    ap.add_argument("--min-free-gb", type=int, default=50, help="the run ends when the disk of FOLDER has less")
     ap.add_argument("--mark", action="append", default=[], help="a file that ends the run while it exists")
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args(argv)
     root = os.path.join(a.out, a.source)
+    only = {k: sorted(set(v.split(","))) for k, _, v in (x.partition("=") for x in a.only)} or None
     if a.check:
         names = sorted(n for n in os.listdir(root) if os.path.exists(os.path.join(root, n, "done.json")))
         bad = [(n, w) for n in names if (w := check(os.path.join(root, n)))]
@@ -346,8 +357,8 @@ def main(argv=None, session=None, sleep=time.sleep) -> int:
     def stop():
         if os.path.exists(os.path.join(a.out, "STOP")) or any(os.path.exists(m) for m in a.mark):
             raise Stop(5, "STOP or a mark for quiet hours")
-        if shutil.disk_usage(root).free < MIN_FREE:
-            raise Stop(5, "less than 50 GB free")
+        if shutil.disk_usage(root).free < a.min_free_gb * 10**9:
+            raise Stop(5, f"less than {a.min_free_gb} GB free")
 
     try:
         held = lock(os.path.join(root, "one_process.lock"))
@@ -360,7 +371,7 @@ def main(argv=None, session=None, sleep=time.sleep) -> int:
             for i, t in enumerate(tables, 1):
                 stop()
                 try:
-                    said = load_table(http, folder_of(a.out, a.source, t), t, left, stop)
+                    said = load_table(http, folder_of(a.out, a.source, t, only), t, left, stop, only)
                     print(f"{now()} [{i}/{len(tables)}] {t}: {said}", flush=True)
                 except Refused as e:
                     refused.append(t)

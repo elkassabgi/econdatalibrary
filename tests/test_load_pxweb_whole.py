@@ -49,13 +49,12 @@ class Office:
 @pytest.fixture
 def run(tmp_path, monkeypatch):
     monkeypatch.setitem(L.SOURCES, "scb", {"base": "https://office.test", "cells": 60, "values": 40, "gap": 1})
-    monkeypatch.setattr(L, "MIN_FREE", 0)
     lst = tmp_path / "list.txt"
     lst.write_text("A/B/T")
     waits = []
 
     def go(office, *more):
-        return L.main(["--source", "scb", "--tables", str(lst), "--out", str(tmp_path), *more], session=office, sleep=waits.append)
+        return L.main(["--source", "scb", "--tables", str(lst), "--out", str(tmp_path), "--min-free-gb", "0", *more], session=office, sleep=waits.append)
     go.folder, go.waits, go.list = L.folder_of(str(tmp_path), "scb", "A/B/T"), waits, lst
     return go
 
@@ -114,6 +113,17 @@ def test_a_stopped_run_goes_on(run):
     assert len(o.asked) == done(run.folder)["pieces"]                  # nothing asked two times
     before = o.data
     assert run(o) == 0 and o.data == before
+
+
+def test_a_part_of_a_table(run, tmp_path):
+    o = Office([7, 13, 2])
+    assert run(o, "--only", "D1=1.12,1.3") == 0
+    f = L.folder_of(str(tmp_path), "scb", "A/B/T", {"D1": ["1.12", "1.3"]})
+    assert f != run.folder and not os.path.exists(run.folder)
+    assert set(cells(f)) == set(itertools.product(o.lists[0][1], ["1.3", "1.12"], o.lists[2][1]))
+    assert done(f)["cells"] == 28 and L.check(f) is None
+    assert run(Office([7, 13, 2]), "--only", "D1=1.99") == 1           # a code that the publisher does not have
+    assert run(o) == 0 and done(run.folder)["cells"] == 182
 
 
 def drop(n, j):
@@ -199,6 +209,11 @@ def test_stop_file_and_mark(run, tmp_path):
     assert run(o, "--mark", str(tmp_path / "quiet")) == 5 and o.data == 0
     (tmp_path / "STOP").write_text("")
     assert run(o) == 5 and o.data == 0
+
+
+def test_little_disk_ends_the_run(run):
+    o = Office([7, 13, 2])
+    assert run(o, "--min-free-gb", "100000000") == 5 and o.data == 0
 
 
 def test_one_process_for_a_source(run, tmp_path):
