@@ -135,7 +135,7 @@ def test_never_attempted_and_the_other_controls(G, state):
     for sid in ("loc_never", "any_never"):
         r = _r(G, sid, state)
         assert r["Update cadence"] == "weekly <em>(target &mdash; not yet automated)</em>"
-        assert r["Automated refresh"] == "not yet wired &mdash; the data here is the verified initial load." + BOARD
+        assert r["Automated refresh"] == "not yet updated on a schedule." + BOARD
     r = _r(G, "any_ran", state)
     assert r["Automated refresh"] == ("not on the cloud daily run or the workstation update pass &mdash; last fully "
                                       "completed automated run 2026-08-01." + BOARD)
@@ -247,4 +247,4 @@ def test_the_page_renders_through_refresh_rows(G):
     body = src[src.index("def render_dataset_page("):]
     body = body[:body.index("\ndef ")]
     assert "acc_rows.extend(refresh_rows(rec[\"id\"], rec[\"cadence\"]))" in body
-    assert "not yet wired" not in body, "the wording lives in refresh_rows only"
+    assert "not yet wired" not in body and "not yet updated on a schedule" not in body, "the wording lives in refresh_rows only"

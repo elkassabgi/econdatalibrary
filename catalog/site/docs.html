@@ -241,7 +241,7 @@ display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap
 <h2>Reproducibility</h2>
 <p>Bundles are snapshot-pinned: a bundle manifest records the snapshot date and the exact member series, so the same request reproduces the same data. Every CSV carries its license and producer-first citation in a comment header.</p>
 <h2>The update pipeline</h2>
-<p>Sources are refreshed by a cadence-aware pipeline (daily, weekly, monthly, annual — matching each publisher's own schedule). Freshness is never fabricated: a series' date advances only when observations were actually fetched, and failures surface on the public <a href="status.html">status board</a> rather than being hidden.</p>
+<p>Sources are refreshed by a cadence-aware pipeline (daily, weekly, monthly, annual — matching each publisher's own schedule). The <a href="status.html">status board</a> shows the latest state of each database that has a recorded update run.</p>
 <p>When a publisher ends, moves, re-codes or re-bases a dataset we carry, the change and what it means for our copy are recorded on the <a href="source_changes.html">Source Changes</a> page.</p>
 <h2>Multilingual titles</h2>
 <p>Series search is available in six languages (English, Arabic, Spanish, French, Russian, Chinese) using only the sources' official translations — titles are never machine-translated.</p>

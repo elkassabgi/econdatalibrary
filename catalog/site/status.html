@@ -8,7 +8,7 @@
 <meta name="twitter:image" content="https://econdatalibrary.com/assets/og-image.png">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
 <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
-<meta name="description" content="Per-source update status for every database in the Econ Data Library: last successful update, data frontier, and honest staleness flags.">
+<meta name="description" content="Update status of the databases in the Econ Data Library: last successful update, latest period, and late or paused updates.">
 <meta name="robots" content="noindex">
 <style>
 :root{--navy:#1a2332;--navy-light:#243044;--gold:#d4a843;--mono:"JetBrains Mono",monospace;--g200:#e5e7eb;--g500:#6b7280;--g600:#4b5563;--blue:#1d4ed8;--serif:Georgia,serif;--sans:"Inter",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
@@ -20,7 +20,7 @@
 h1{font-family:var(--serif);margin:.6rem 0 .4rem}
 .sub{color:var(--g600);line-height:1.55;max-width:70ch}
 .dot{display:inline-block;width:11px;height:11px;border-radius:50%;margin-right:.5rem;vertical-align:-1px}
-.ok{background:#16a34a}.warn{background:#d97706}.bad{background:#dc2626}.off{background:#9ca3af}.paused{background:#475569}.archival{background:#cbd5e1;box-shadow:inset 0 0 0 1px #94a3b8}
+.ok{background:#16a34a}.warn{background:#d97706}.bad{background:#dc2626}.paused{background:#475569}.archival{background:#cbd5e1;box-shadow:inset 0 0 0 1px #94a3b8}
 table{width:100%;border-collapse:collapse;margin-top:1.2rem;background:#fff;border:1px solid var(--g200);border-radius:10px;overflow:hidden}
 th,td{padding:.55rem .8rem;text-align:left;font-size:.9rem;border-top:1px solid var(--g200)}
 th{background:#f3f4f6;border-top:none;font-size:.8rem;text-transform:uppercase;letter-spacing:.04em;color:var(--g600)}
@@ -92,9 +92,8 @@ white-space:nowrap;margin-left:.65rem;text-decoration:none}
   <div class="container-narrow">
     <h1 style="color:#fff; margin-bottom:0.5rem;">Data Status</h1>
     <p style="color: rgba(255,255,255,0.7); font-size:1.1rem; margin:0;">Live, per-database update status straight from the update system's own ledger — the same
-freshness the API serves at <code>/v1/last-updates</code>. Sources join the automated
-rollout in phases; until a source joins, its data is the verified initial load and it is
-listed here honestly as “initial load” rather than pretended current.</p>
+freshness the API serves at <code>/v1/last-updates</code>. A published database that is
+not listed has no recorded update run; its data can be older than the publisher’s.</p>
   </div>
 </section>
 
@@ -108,10 +107,8 @@ listed here honestly as “initial load” rather than pretended current.</p>
 <span class="dot warn"></span> partial / transient issue — retries automatically next run &nbsp;·&nbsp;
 <span class="dot paused"></span> paused &mdash; updates are on hold by decision; the database&rsquo;s own page gives the reason, and it does not retry by itself &nbsp;&middot;&nbsp;
 <span class="dot archival"></span> archival or retired &mdash; an archival copy; the copy here is final and is not updated, so it is not a failure &nbsp;&middot;&nbsp;
-<span class="dot bad"></span> failed, or late &mdash; past its expected update window — visible here and in the operator's daily report until fixed &nbsp;·&nbsp;
-<span class="dot off"></span> initial load; joins the automated rollout in an upcoming phase.<br>
-Statuses are never fabricated: a source's date only advances when new observations were actually
-fetched and merged, and a silent upstream failure shows up red here rather than being papered over.
+<span class="dot bad"></span> failed, or late &mdash; past its expected update window — visible here and in the operator's daily report until fixed.<br>
+The board lists each published database that has a recorded update run, with its latest state.
 </p>
 </div>
 <script>
@@ -208,7 +205,7 @@ Promise.all([
     '<span class="dot ok"></span>'+ok+' current · <span class="dot warn"></span>'+warn+
     ' retrying · '+(paused?'<span class="dot paused"></span>'+paused+' paused · ':'')+
     (archival?'<span class="dot archival"></span>'+archival+' archival · ':'')+'<span class="dot bad"></span>'+bad+' attention. '+
-    'The wider catalog joins this ledger phase by phase.'+
+    'A published database without a recorded update run is not listed.'+
     (untitled?' <span style="color:#6b7280">('+untitled+' shown by id — awaiting the next '+
       'catalog build)</span>':'')+
     (hidden?' <span style="color:#6b7280">('+hidden+' further pipeline entries are not shown '+

@@ -1583,8 +1583,8 @@ def load_discontinued(path=None):
 
     WHY (2026-10-20, review of unctad_trademerchgr). Every decision in that file cites the owner's rule of
     2026-08-09: archival sources stay listed "labelled so nobody expects fresh data". This generator never read
-    the file, so the label did not exist: a relay-era archival page said "not yet wired - the data here is the
-    verified initial load" (a promise of a fetcher the file says cannot exist), and unctad_trademerchgr, once its
+    the file, so the label did not exist: a relay-era archival page said "not yet wired - the data here is
+    the first load" (a promise of a fetcher the file says cannot exist), and unctad_trademerchgr, once its
     registry entry went, would have said "weekly (not automated at the moment)". refresh_rows now prints an
     archival line for every source listed here, ahead of every other rule.
 
@@ -1703,7 +1703,7 @@ def refresh_rows(sid, cadence, wiring=_DEFAULT, meta=_DEFAULT, state=_DEFAULT, d
                                         run has completed without errors yet" | (state unreadable) no clause
       anything else that has run        "(not automated at the moment)"; "not on the cloud daily run or the
                                         workstation update pass - last fully completed automated run <date>" | ...
-      never attempted (state readable)  "(target - not yet automated)"; "not yet wired - the verified initial load"
+      never attempted (state readable)  "(target - not yet automated)"; "not yet updated on a schedule"
     No WIRING at all (the registry could not be read) says nothing, as before. Every refresh row links the board."""
     wiring = WIRING if wiring is _DEFAULT else wiring
     meta = REG_META if meta is _DEFAULT else meta
@@ -1740,7 +1740,7 @@ def refresh_rows(sid, cadence, wiring=_DEFAULT, meta=_DEFAULT, state=_DEFAULT, d
             " &mdash; no automated run has completed without errors yet" if ran else "")
     if st is not None and not ran and not done:
         cad("target &mdash; not yet automated")
-        rows.append(("Automated refresh", "not yet wired &mdash; the data here is the verified initial load." + BOARD))
+        rows.append(("Automated refresh", "not yet updated on a schedule." + BOARD))
         return rows
     if m.get("run_location") == "local":
         cad("workstation update pass")
@@ -3622,7 +3622,7 @@ a.tile-link .tile-go{display:inline-block;margin-top:.9rem;color:var(--blue);fon
         head
         + """
 <!-- ── Hero (hfdatalibrary.com landing structure) ── -->
-<div role="status" style="background:linear-gradient(90deg,#d4a843,#e8c368);color:#14203a;text-align:center;padding:1rem 1.2rem;font-size:1.08rem;font-weight:600;line-height:1.5;border-bottom:4px solid #14203a;letter-spacing:.01em">&#128679; <strong>Under Construction</strong> &mdash; the Econ Data Library is being finalized. Datasets and their licensing are still being verified and may change. <strong>Automated updates are being wired database by database</strong>: a source joins the daily refresh only once its updater has been built and proven against the publisher. Until then its data is the verified initial load, not pretended current &mdash; the <a href="status.html" style="color:#14203a;text-decoration:underline">Source Status board</a> says which is which, per database, live.</div>
+<div role="status" style="background:linear-gradient(90deg,#d4a843,#e8c368);color:#14203a;text-align:center;padding:1rem 1.2rem;font-size:1.08rem;font-weight:600;line-height:1.5;border-bottom:4px solid #14203a;letter-spacing:.01em">&#128679; <strong>Under Construction</strong> &mdash; the Econ Data Library is being finalized. Datasets and their licensing are still being verified and may change. <strong>Automated updates are being wired database by database</strong>: a source joins the daily refresh only once its updater has been built and tested. Until then its data can be older than the publisher&rsquo;s &mdash; the <a href="status.html" style="color:#14203a;text-decoration:underline">Source Status board</a> shows the latest state of each database that has a recorded update run.</div>
 <section class="hero">
   <div class="container">
     <h1>Economic Data Library: Free <span>Economic &amp; Financial</span> Data</h1>
@@ -4185,7 +4185,7 @@ def render_docs(records=()):
 <h2>Reproducibility</h2>
 <p>Bundles are snapshot-pinned: a bundle manifest records the snapshot date and the exact member series, so the same request reproduces the same data. Every CSV carries its license and producer-first citation in a comment header.</p>
 <h2>The update pipeline</h2>
-<p>Sources are refreshed by a cadence-aware pipeline (daily, weekly, monthly, annual — matching each publisher's own schedule). Freshness is never fabricated: a series' date advances only when observations were actually fetched, and failures surface on the public <a href="status.html">status board</a> rather than being hidden.</p>
+<p>Sources are refreshed by a cadence-aware pipeline (daily, weekly, monthly, annual — matching each publisher's own schedule). The <a href="status.html">status board</a> shows the latest state of each database that has a recorded update run.</p>
 <p>When a publisher ends, moves, re-codes or re-bases a dataset we carry, the change and what it means for our copy are recorded on the <a href="source_changes.html">Source Changes</a> page.</p>
 <h2>Multilingual titles</h2>
 <p>Series search is available in six languages (English, Arabic, Spanish, French, Russian, Chinese) using only the sources' official translations — titles are never machine-translated.</p>
