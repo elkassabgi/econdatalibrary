@@ -214,6 +214,7 @@ def test_before_t0_a_store_file_that_is_only_on_r2_ends_the_run(live, monkeypatc
     """The sync copies <source>.parquet only, so another file of the source can be missing here."""
     (tmp_path / "CUTOVER").unlink()
     monkeypatch.setattr(r2_util, "client", lambda *a, **k: None)
+    monkeypatch.setattr(blob, "R2Blob", lambda *a, **k: None)       # before T0 it is right to open it
     monkeypatch.setattr(M, "sync_parquet", lambda client, src: "multi-file")
     monkeypatch.setattr(M.subprocess, "run", lambda *a, **k: pytest.fail("it went on"))
     asked = []

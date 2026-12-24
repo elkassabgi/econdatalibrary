@@ -497,6 +497,31 @@ def test_both_bodies_of_the_mail_carry_the_crash_on_the_first_day(tmp_path, monk
         assert "since then 0 drains ended without a crash, 1 ids still wait" in body
 
 
+def test_health_reads_a_state_file_that_only_older_code_has_opened(tmp_path):
+    """The gate reads mode=ro, so it cannot add a table. Every other fault of the file still ends it."""
+    import sqlite3
+    path = tmp_path / "old.db"
+    st = StateStore(str(path))
+    _healthy(st, dt.datetime.now(dt.timezone.utc))
+    want = _row(st)
+    for table in ("csv_drain_crash", "coverage_owed", "coverage_refused"):
+        st.db.execute(f"DROP TABLE {table}")
+    st.db.execute("ALTER TABLE full_rederive_owed DROP COLUMN first_noted_utc")
+    st.db.commit()
+    st.close()
+    old = StateStore.__new__(StateStore)
+    old.db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    old.db.row_factory = sqlite3.Row
+    assert (old.csv_drain_crashes(), old.coverage_owed(), old.coverage_refused_counts()) == ([], {}, {})
+    got = _row(old)
+    assert got["health"] == want["health"] in ("OK", "ROTATING") and got["attention"] == want["attention"]
+    with pytest.raises(sqlite3.OperationalError, match="no such column"):
+        old._new_table("runs", "SELECT absent FROM runs")
+    with pytest.raises(sqlite3.OperationalError, match="no such table: other"):
+        old._new_table("runs", "SELECT 1 FROM other")
+    old.close()
+
+
 def test_unreadable_crash_records_are_said(tmp_path, monkeypatch, capsys):
     sent = _digest(tmp_path, monkeypatch, capsys, [])            # a state file with no csv_drain_crash table
     assert "the crash records could not be read (OperationalError)" in sent["body"]

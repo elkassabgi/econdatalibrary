@@ -164,6 +164,22 @@ def test_4c_an_abandoned_csv_step_is_handed_over_again(insee, monkeypatch):
     assert insee.turn() == ("ok", {"C"})
 
 
+def test_4d_killed_in_the_merge_of_the_second_flow_the_first_is_still_owed(insee, monkeypatch):
+    insee.data["F1"]["A"]["2026-08"] = 2.0
+    real = M.merge.merge_and_write
+
+    def die(path, *a, **k):
+        if path == insee.file("F2"):                             # its mark is stored, and it replaced the mark of F1
+            raise KeyboardInterrupt
+        return real(path, *a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(M.merge, "merge_and_write", die)
+        with pytest.raises(KeyboardInterrupt):
+            M.update(None, None)
+    status, derived = insee.turn()
+    assert status == "ok" and "A" in derived
+
+
 def test_5_a_broken_flow_does_not_lose_the_changes_of_the_others(insee):
     insee.data["F1"]["A"]["2026-08"] = 2.0
     insee.broken = {"F2"}

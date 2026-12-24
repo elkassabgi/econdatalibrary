@@ -214,6 +214,15 @@ def test_eia_a_list_cut_at_the_cap_stays_a_debt(eia, monkeypatch):
     assert eia.run()[2] == ["eia:A.x"] and eia.debts() == ["eia"]
 
 
+def test_eia_an_id_that_has_no_row_any_more_is_not_derived(eia, capsys):
+    """There is nothing to make its CSV from, so it would only fail again in each pass."""
+    eia.run()
+    eia.run()
+    eia.published["A"] = ("2", {"A.x": [(2020, 1.0), (2021, 5.0)]})                       # A.y is gone
+    assert eia.run() == ("ok", ["A"], ["eia:A.x"])
+    assert "1 catalogue ids have no row any more" in capsys.readouterr().out
+
+
 def test_eia_the_series_are_matched_with_the_catalogue_before_the_cut(eia, monkeypatch):
     """Seven series, three ids: a cut of the series would lose B.t. A.x.D is an id of its own and is also in table A.x."""
     monkeypatch.setattr(eia.mod, "CURSOR_CAP", 3)
@@ -631,25 +640,31 @@ def test_each_pass_counts_a_drain_that_its_budget_stopped(fed, monkeypatch):
 
 def test_a_crash_of_the_drain_after_the_unit_loop_is_shown(fed, monkeypatch):
     from updater.state import CSV_DRAIN_ALL
-    fed.run()
+    assert fed.run()[0] == "ok"
     fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+    monkeypatch.setattr(orchestrate, "_r2_mirror_gate", lambda *a, **k: None)
+
+    def not_due():                               # the source did nothing in this pass, so the drain after the loop takes it
+        fed.made = []
+        assert orchestrate.run_once(sources=["fed_board"], store=fed.state, blob=object()) == []
+        return [r["source_id"] for r in fed.state.csv_drain_crashes()], fed.made
     with monkeypatch.context() as m:
         m.setattr(orchestrate, "_drain_derive_and_book", lambda *a, **k: 1 / 0)
-        assert fed.run()[0] == "no_change"
-    assert len(_drain_line(fed)) == 1                            # inside the turn of a source
+        assert not_due() == (["fed_board"], [])                  # inside the turn of a source
+    assert len(_drain_line(fed)) == 1
     with monkeypatch.context() as m:
         m.setattr(orchestrate, "_drain_rotation_day", lambda: 1 / 0)
-        assert fed.run()[0] == "no_change"
-    assert [r["source_id"] for r in fed.state.csv_drain_crashes()] == [CSV_DRAIN_ALL, "fed_board"]
-    assert fed.run()[0] == "no_change"
-    assert fed.state.csv_drain_crashes() == [] and fed.state.csv_retries("fed_board") == []
+        assert not_due() == ([CSV_DRAIN_ALL, "fed_board"], [])   # outside any turn
+    assert not_due() == ([], ["fed_board:A:old"])
+    assert fed.state.csv_retries("fed_board") == []
 
 
 @pytest.mark.parametrize("where, line", [("_drain_derive_and_book", "csv retry drain FAILED for fed_board - "),
                                          ("_drain_rotation_day", "csv retry drain after the unit loop FAILED - ")])
 def test_the_leftover_drain_shows_no_request_query(fed, monkeypatch, capsys, where, line):
     """Both lines go to the public log; the record of the crash goes to health and to the mail."""
-    fed.run()
+    assert fed.run()[0] == "ok"
+    monkeypatch.setattr(orchestrate, "_r2_mirror_gate", lambda *a, **k: None)
     fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
     value = "Planted0" * 40                     # longer than each cut, so the rule must come before the cut
 
@@ -658,7 +673,7 @@ def test_the_leftover_drain_shows_no_request_query(fed, monkeypatch, capsys, whe
     with monkeypatch.context() as m:
         m.setattr(orchestrate, where, crash)
         capsys.readouterr()
-        assert fed.run()[0] == "no_change"
+        assert orchestrate.run_once(sources=["fed_board"], store=fed.state, blob=object()) == []      # it is not due
     out = capsys.readouterr().out
     assert f"{line}RuntimeError('GET https://api.example.org/x?[query removed] no answer')" in out
     [row] = fed.state.csv_drain_crashes()
