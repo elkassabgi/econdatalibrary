@@ -40,6 +40,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 from connectors.base import Connector, SeriesMeta, Observation  # noqa: E402
 from core.config import require  # noqa: E402
+from updater.error_text import no_request_query  # noqa: E402
 
 BASE = "https://api.census.gov/data/timeseries/eits"
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
@@ -212,7 +213,7 @@ class CensusConnector(Connector):
                 continue
             # other 4xx: not transient
             raise RuntimeError(f"Census {dataset} HTTP {r.status_code}: {r.text[:300]}")
-        raise RuntimeError(f"Census {dataset} failed after retries: {last}")
+        raise RuntimeError(f"Census {dataset} failed after retries: {no_request_query(last)}")
 
     def fetch(self, since: Optional[dt.date] = None):
         key = require("CENSUS_API_KEY")
@@ -240,7 +241,7 @@ class CensusConnector(Connector):
                 rows = self._get(dataset, params)
             except RuntimeError as e:
                 # One bad dataset shouldn't sink the rest; emit nothing for it.
-                sys.stderr.write(f"[census] {dataset} skipped: {e}\n")
+                sys.stderr.write(f"[census] {dataset} skipped: {no_request_query(e)}\n")
                 continue
             if not rows or len(rows) < 2:
                 continue

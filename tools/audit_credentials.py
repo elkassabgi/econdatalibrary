@@ -23,6 +23,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from updater.error_text import no_request_query  # noqa: E402
 from updater.strategies.fetchers._common import api_key  # noqa: E402
 
 UA = {"User-Agent": "econdl-credential-audit"}
@@ -63,6 +64,11 @@ PROBES = {
 }
 
 
+def _said(text, key: str, limit: int) -> str:
+    """The start of an error or a body, cleaned before it is cut."""
+    return no_request_query(text, key)[:limit]
+
+
 def main() -> int:
     bad = 0
     for name, (url_fn, hdr_fn, ok_fn) in PROBES.items():
@@ -76,14 +82,14 @@ def main() -> int:
                 print(f"{name:20s} VALID (HTTP {s})")
             else:
                 bad += 1
-                print(f"{name:20s} INVALID: HTTP {s}, body starts {b[:80]!r}")
+                print(f"{name:20s} INVALID: HTTP {s}, body starts {_said(b, k, 80)!r}")
         except urllib.error.HTTPError as e:
             body = e.read(150).decode(errors="replace")
             bad += 1
-            print(f"{name:20s} INVALID: HTTP {e.code}, body starts {body[:80]!r}")
+            print(f"{name:20s} INVALID: HTTP {e.code}, body starts {_said(body, k, 80)!r}")
         except Exception as e:                               # noqa: BLE001
             bad += 1
-            print(f"{name:20s} ERROR: {type(e).__name__}: {str(e)[:90]}")
+            print(f"{name:20s} ERROR: {type(e).__name__}: {_said(e, k, 90)}")
     print(f"\ncredential audit: {'ALL PRESENT KEYS VALID' if not bad else f'{bad} PROBLEM(S)'}")
     return 1 if bad else 0
 

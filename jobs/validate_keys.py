@@ -8,6 +8,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from core.config import load_env  # noqa: E402
+from updater.error_text import no_request_query  # noqa: E402
 
 import requests  # noqa: E402
 
@@ -66,6 +67,6 @@ for name, fn in [("BLS", check_bls), ("BEA", check_bea), ("Census", check_census
         print(f"  {'OK  ' if ok else 'FAIL'} {name:7} {msg}")
     except Exception as e:
         results[name] = False
-        print(f"  FAIL {name:7} {type(e).__name__}: {e}")
+        print(f"  FAIL {name:7} {type(e).__name__}: {no_request_query(e)}")
 
 print(f"\nall keys valid: {all(results.values())}")

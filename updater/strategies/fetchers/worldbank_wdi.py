@@ -42,8 +42,8 @@ import requests
 
 from ... import config, blob, merge
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after, save_rotation,
-                      sane_since)
+from ._common import (SWEEP_DAYS, Deadline, HeldKeys, RotationCycle, Tally, finalize, load_rotation,
+                      rotate_after, save_rotation, sane_since)
 from ._vintage import UA
 
 SOURCE = "worldbank_wdi"
@@ -180,24 +180,36 @@ def _window(path: str, since) -> tuple[int, int]:
 
 
 def _fetch_indicator(code: str, date_param: str, iso2to3: dict, tally: Tally,
-                     keys: list, dates: list, vals: list) -> None:
+                     keys: list, dates: list, vals: list, held=()) -> None:
     """Paginate one indicator over the date window; append parsed obs and tally the sub-unit.
 
     series_key = 'WDI:{code}:{code3}', code3 = countryiso3code if present else the 2->3 map.
     A row whose code can't be resolved AND whose value is null is skipped silently (those are
     null-valued aggregate placeholders the API pads windows with). A transient page failure
-    flags the indicator transient; a fully parsed but data-empty window flags it empty.
+    flags the indicator transient; a fully parsed but data-empty window flags it empty. An
+    answer without a data part (400, 404, or the API's own "indicator was not found") is
+    missing when the store holds `WDI:{code}` (`held`).
     """
-    page = 1
+    page = pages = 1
     n_added = 0
     saw_any_row = False
     while True:
         j = _get_json(f"{BASE}/country/all/indicator/{code}",
                       {"format": "json", "date": date_param, "per_page": PER_PAGE, "page": page})
         if j == "transient":
-            tally.transient_unit()
+            tally.transient_unit(f"{code}: page {page} did not come")
             return
-        if not isinstance(j, list) or len(j) < 2 or not j[1]:
+        if not isinstance(j, list) or len(j) < 2:
+            if page > 1:                                  # the first pages came: not "missing"
+                tally.transient_unit(f"{code}: page {page} has no data part")
+            else:
+                tally.missing_unit(SOURCE, code, "HTTP 400 or 404, or an answer without a data part",
+                                   held=f"WDI:{code}" in held)
+            return
+        if not j[1]:
+            if page > 1:                                  # the page before said that this one exists
+                tally.transient_unit(f"{code}: page {page} of {pages} came without rows")
+                return
             break
         rows = j[1]
         for x in rows:
@@ -317,8 +329,16 @@ def update(unit, since) -> Result:
     # re-walked. A bound over a fixed order without rotation is a truncation, not a budget
     # (R190) — and this one was not even a truncation, it was a discard.
     dl = Deadline(minutes=BUDGET_MIN)
-    order = rotate_after(list(indicators), load_rotation(out_dir))
+    # A FULL SWEEP TAKES ABOUT THREE PASSES, SO THE PASSES SHARE ONE CYCLE (2026-12-23). A pass that the budget
+    # stopped read `ok` and waited its cadence, though it had asked two thirds of the list at most. Now it books
+    # the rest as deferred, and a later pass asks only that. An indicator that we hold and that the World Bank
+    # removed keeps the source partial; for SWEEP_DAYS after a full cycle only such indicators are asked.
+    cycle = RotationCycle(out_dir, indicators, sweep_days=SWEEP_DAYS)
+    order = [c for c in rotate_after(list(indicators), load_rotation(out_dir)) if not cycle.done(c)]
     keys, dates, vals = [], [], []
+    held = HeldKeys(path, 2)
+    offered = {f"WDI:{c}" for c in indicators}
+    tally.not_listed(SOURCE, (p.split(":", 1)[1] for p in held.all() if p.startswith("WDI:") and p not in offered))
     t0 = time.monotonic()
     done = 0
     capped = False
@@ -327,7 +347,8 @@ def update(unit, since) -> Result:
         if dl.spent():
             capped = True
             break
-        _fetch_indicator(code, date_param, iso2to3, tally, keys, dates, vals)
+        cycle.step(code, tally)
+        _fetch_indicator(code, date_param, iso2to3, tally, keys, dates, vals, held)
         last_code = code
         # Written per sub-unit, not once at the end. The orchestrator's 45-minute cap
         # KILLS a source rather than breaking its loop, so an end-of-function save is
@@ -342,6 +363,9 @@ def update(unit, since) -> Result:
             el = time.monotonic() - t0
             print(f"[{SOURCE}] {n:,}/{len(order):,} indicators in {el/60:.1f} min "
                   f"({n/max(el, 1):.1f}/s), {len(keys):,} obs so far", flush=True)
+    cycle.step(None, tally)
+    if capped:
+        cycle.defer_unvisited(tally, skip_failed=True)
     if last_code:
         save_rotation(out_dir, last_code)                    # resume past here next run
     el = (time.monotonic() - t0) / 60
@@ -363,10 +387,15 @@ def update(unit, since) -> Result:
         # No new obs anywhere in the trailing window. finalize() decides: a large all-empty
         # window raises DefinitiveError (structural), a small/quiet one returns no_change.
         # Either way existing data is untouched (we never call merge with 0 rows).
-        return finalize(tally, before, None, source=SOURCE)
+        res = finalize(tally, before, None, source=SOURCE, empty_window_floor=cycle.floor(tally))
+        cycle.settle(tally)
+        return res
 
     n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
     # Rebase the added count to ACTUAL new rows in the published file (merge dedups revisions
     # of already-stored cells away); keep transient/empty tallies for honest status.
     tally.added = max(0, n - before)
-    return finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))
+    res = finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl),
+                   empty_window_floor=cycle.floor(tally))
+    cycle.settle(tally)                      # after the merge: a visited indicator is a stored one
+    return res

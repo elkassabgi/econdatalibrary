@@ -13,6 +13,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
+from ..notes import REST_NOTE
+
 # A NON-FAILURE tail a fetcher may join onto its result error ("; not hosted note: ..."): tables
 # the publisher lists but serves no data for, named for the reader. health._deferral_only strips it
 # like a 'csv coverage note:' tail, so it never turns a pure deferral pass into ATTENTION (R1121).
@@ -23,7 +25,10 @@ ROTATION_NOTE = "rotation note:"
 # held rows per table (stat_estonia, R1830's shape). A refusal or a defect is NEVER only in this note:
 # the fetcher also books it transient, which keeps the source in ATTENTION.
 MERGE_NOTE = "merge note:"
-NON_FAILURE_NOTES = ("csv coverage note:", NOT_HOSTED_NOTE, ROTATION_NOTE, MERGE_NOTE,
+# The same kind of tail for things that we hold and that the publisher's list no longer has (Tally.not_listed). No
+# request failed, so it is no failure; the names are in the log of the pass.
+LIST_NOTE = "list note:"
+NON_FAILURE_NOTES = ("csv coverage note:", NOT_HOSTED_NOTE, ROTATION_NOTE, MERGE_NOTE, LIST_NOTE, REST_NOTE,
                      "probe note:")      # = PROBE_NOTE (defined with the probe stamp, below)
 
 # nominal days between upstream updates per cadence (0.9 slack applied in cadence_due)
@@ -211,6 +216,10 @@ class Result:
     # It is not upstream_vintage: a partial does not advance that, although its bookings are in the state.
     # None (default) = nothing is written.
     build_receipt: str | None = None
+    # THE OUTCOME OF A FETCHER'S OWN CSV BATCH (usda, updater/usda_csv_batch.py): {"written": ids whose stored CSV is
+    # the live store's, "owed": {id: why} for every other table}. run_once books it per id in
+    # csv_retry_queue (orchestrate._settle_csv_batch). None (default) = the fetcher renders no CSV itself.
+    csv_batch: dict | None = None
     # A UNIT'S OWN TURN END (2026-11-24, phase B review B1 of the istat window_stop PRs). The epoch time at which
     # the FETCHER's own per-turn cap ends this turn (istat's AQUEDUCT_ISTAT_TURN_MAX_MIN), set only when that is
     # earlier than the run ceiling. run_once bounds this unit's whole CSV phase by it exactly as by the run ceiling

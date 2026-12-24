@@ -29,6 +29,7 @@ import pyarrow.parquet as pq
 
 from . import _catalog, _proxy, _resolve
 from ._resolve import ResolveError
+from ._timestd import date_rules, merge_tags, tag_rows
 
 SCHEMA_VERSION = "1.0"
 _PROFILE = "tabular-data-package"
@@ -140,6 +141,8 @@ def _acquire_via_http(
         try:
             tidy = client.fetch_series_csv(sid)            # raises HttpResolveError on non-200
         except HttpResolveError as e:
+            if e.ask_later:       # it holds for all of them: stop here, do not wait for each series
+                raise
             missing.append((sid, str(e)))
             continue
         src = sid.split(":", 1)[0]
@@ -183,7 +186,8 @@ def bundle(
     ----------
     series_ids : explicit catalog ids to bundle.
     source     : alternatively, bundle every catalog series of one source that the
-                 client can resolve today.
+                 client can resolve today. With ``api``, only a source of up to 10,000
+                 series: the API refuses a larger one, so pass ``series_ids`` there.
     out        : output zip path. The datapackage.json + native parquet are also
                  written (unzipped) next to it in <out_stem>/ for direct use.
     api        : if set (e.g. ``'http://127.0.0.1:8787'`` or ``$ECONDL_API``),
@@ -202,8 +206,16 @@ def bundle(
 
     if source and not series_ids:
         if api:
-            from ._http import HttpClient
-            man = HttpClient(api).bundle_manifest(source=source, snapshot=snapshot_date)
+            from ._http import HttpClient, HttpResolveError
+            try:
+                man = HttpClient(api).bundle_manifest(source=source, snapshot=snapshot_date)
+            except HttpResolveError as e:
+                if e.error != "source_too_large":
+                    raise
+                raise HttpResolveError(
+                    f"econdl.bundle(source={source!r}, api=...): this source has too many series for one bundle. "
+                    "Choose the series you need and call econdl.bundle(series_ids=[...], api=...). "
+                    f"The server said: {e}", status=e.status, error=e.error, payload=e.payload) from e
             series_ids = sorted(
                 sid for r in man.get("resources", []) for sid in r.get("econdl:series_ids", []))
             if not series_ids:
@@ -278,7 +290,7 @@ def bundle(
                 by_source.setdefault(res.source, []).append(table)
                 source_meta[res.source] = {"key_col": res.key_col, "tidy_ok": res.tidy_ok}
                 if res.tidy_ok:
-                    tidy_parts.append(_resolve.native_to_tidy(res, table))
+                    tidy_parts.append(tag_rows(_resolve.native_to_tidy(res, table), sid))
                 else:
                     native_only_ids.append(sid)  # shipped native-verbatim, not in the tidy frame
                 resolved_ids.append(sid)
@@ -294,6 +306,7 @@ def bundle(
         .reset_index(drop=True)
         if tidy_parts else pd.DataFrame(columns=_resolve._CANON)
     )
+    merge_tags(tidy, tidy_parts)
     if native_only_ids:
         tidy.attrs["econdl_native_only"] = sorted(native_only_ids)
         warnings.warn(
@@ -356,6 +369,7 @@ def bundle(
             # handled gracefully by _distinct_licenses / _write_readme (both `or {}`).
             http_provenance = {}
 
+    rules = date_rules(tidy)
     for src, tables in sorted(by_source.items()):
         # Concatenate this source's native projections (unify schema across files).
         combined = pa.concat_tables(tables, promote_options="default")
@@ -378,6 +392,9 @@ def bundle(
             "econdl:provenance": (http_provenance.get(src)
                                   if api else _source_block(src, snapshot_date, db)),
         })
+        told = {sid: rules[sid] for sid in resources[-1]["econdl:series_ids"] if sid in rules}
+        if told:
+            resources[-1]["econdl:date_rules"] = told      # pull() accepts the dates of a repaired table by it
 
     # Proxy / pull-through resources: one per non-redistributable series. These
     # carry NO local path, NO hash, NO bytes -- only an UPSTREAM url + provenance +
@@ -594,10 +611,12 @@ def pull(
             if not r.get("econdl:tidy", True):
                 continue
             table = pq.read_table(path)
-            parts.append(_native_table_to_tidy(r["name"], table, r.get("econdl:key_col")))
+            parts.append(tag_rows(_native_table_to_tidy(r["name"], table, r.get("econdl:key_col")),
+                                  r.get("econdl:series_ids", []), r.get("econdl:date_rules")))
         tidy = (pd.concat(parts, ignore_index=True) if parts
                 else pd.DataFrame(columns=_resolve._CANON))
         tidy = tidy.sort_values(["source", "series_id", "obs_date"]).reset_index(drop=True)
+        merge_tags(tidy, parts)
         _warn_proxied()
         if proxied:
             tidy.attrs["econdl_proxied"] = proxied
@@ -634,11 +653,13 @@ def pull(
                 res = _resolve.resolve(sid, root=data_root)
                 table = _resolve.read_native(res)
                 if res.tidy_ok:
-                    parts.append(_resolve.native_to_tidy(res, table))
+                    parts.append(tag_rows(_resolve.native_to_tidy(res, table), sid))
                 else:
                     native_only.append(sid)  # refreshed + verified, but not tidy-able
             satisfied.append(sid)
         except (ResolveError, FileNotFoundError) as e:
+            if getattr(e, "ask_later", False):       # as in bundle()
+                raise
             missing.append((sid, str(e)))
 
     where = f"the API {api!r}" if api else "the live store"
@@ -662,6 +683,7 @@ def pull(
     tidy = (pd.concat(parts, ignore_index=True) if parts
             else pd.DataFrame(columns=_resolve._CANON))
     tidy = tidy.sort_values(["source", "series_id", "obs_date"]).reset_index(drop=True)
+    merge_tags(tidy, parts)
     tidy.attrs["econdl_satisfied"] = satisfied
     tidy.attrs["econdl_missing"] = [m[0] for m in missing]
     tidy.attrs["econdl_native_only"] = native_only

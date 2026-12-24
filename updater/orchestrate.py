@@ -32,7 +32,9 @@ from .strategies import get as get_strategy
 from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
 from .strategies.fetchers import implemented as fetcher_implemented
 from .strategies.fetchers._common import sane_since
+from .error_text import no_request_query
 from .errors import TransientError, DefinitiveError
+from core import coverage_dates
 from core.csv_limit import FETCH_FIELD_LIMIT as _FETCH_FIELD_LIMIT
 from core.csv_limit import field_size_limit as _csv_field_size_limit
 
@@ -272,7 +274,7 @@ def _repr_of(e) -> str:
     use this. NOT covered (review AR-271): run_once has two more `except Exception` handlers - the
     fetcher-import check and the lock bookkeeping print - that still write a bare repr."""
     try:
-        return repr(e)
+        return no_request_query(repr(e))
     except Exception:  # noqa: BLE001 - the record is still written; a KeyboardInterrupt or SystemExit passes through
         return f"<{type(e).__name__}: its repr raised>"
 
@@ -2612,6 +2614,39 @@ _CSV_RETRY_CAP = 20_000
 # Sources whose store a separate rebuild job owns while it runs: source_id -> updater/writer_lock name.
 _REGION_LOCKS = {"usda": "usda_writer"}
 
+# Sources whose FETCHER renders every served CSV itself, in one batch (updater/usda_csv_batch.py). Neither drain may
+# take their queued ids: per id usda runs ~0.094 ids/s, and it stores gzip over objects that are plain (R1206,
+# R2299). A queued id of theirs is a table that the batch still owes: _settle_csv_batch books it and clears it.
+_BATCH_SERVED = frozenset({"usda"})
+
+
+def _batch_rows(unit, store) -> dict:
+    """{id: its whole csv_retry_queue row} of a source in _BATCH_SERVED, read BEFORE its fetcher starts."""
+    return ({r["series_id"]: r for r in store.csv_retries(unit.source_id)} if unit.source_id in _BATCH_SERVED else {})
+
+
+def _settle_csv_batch(unit, res, store, before: dict) -> None:
+    """Book what a fetcher's own CSV batch stored and what it still owes (Result.csv_batch), per id. A stored id leaves
+    csv_retry_queue only when its row is the same as in `before` (_batch_rows): a row that was booked, or booked again,
+    while the batch ran stands (its time alone does not say it: a second booking may keep the first time, only `attempts`
+    moves). An owed id gets a row; a row that is there keeps its age."""
+    b = getattr(res, "csv_batch", None)
+    if not b:
+        return
+    rows = {r["series_id"]: r for r in store.csv_retries(unit.source_id)}
+    clear = [s for s in b["written"] if s in rows and rows[s] == before.get(s)]
+    new = {s: why for s, why in b["owed"].items() if s not in rows}
+    stray = sorted(set(rows) - set(b["written"]) - set(b["owed"]))
+    if stray:                                       # no drain can pay them: said, for a person
+        print(f"[orchestrator] {unit.key}: {len(stray):,} queued id(s) were not seen in this dump and stand "
+              f"(first: {stray[0]})", flush=True)
+    if new:
+        store.enqueue_csv_retry(unit.source_id, list(new), new)
+    if clear:
+        store.clear_csv_retries(clear)
+    print(f"[orchestrator] {unit.key}: csv batch: {len(b['written']):,} table(s) stored, {len(b['owed']):,} owed; "
+          f"queue {len(rows):,} -> {len(rows) - len(clear) + len(new):,}", flush=True)
+
 
 def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, skip=None, cap=None) -> dict:
     """Drain the csv retry queue for one unit, bounded per run (the rules are at the call site in run_once).
@@ -2632,9 +2667,11 @@ def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, sk
     left of the source's PER-PASS cap after its earlier turns, so its rounds never take more than _CSV_RETRY_CAP
     ids of one source in one pass (tests/test_drain_retry_on_no_change.py::test_the_per_pass_cap_holds).
     Returns {queued, attempted, cleared, still_queued, held_back, tried, untried} for the caller's line: `tried` the
-    ids the derive actually reached, `untried` the ids of this call it did not reach and did not hold back."""
+    ids the derive actually reached, `untried` the ids of this call it did not reach and did not hold back;
+    `cleared_ids` the ids this in-loop call took off the queue (run_once must not queue them again: _without_drained;
+    the chunked leftover drain does not report them, nothing queues after it)."""
     _summary = {"queued": 0, "attempted": 0, "cleared": 0, "still_queued": 0, "held_back": 0, "tried": [],
-                "untried": 0}
+                "untried": 0, "cleared_ids": []}
     # A STORE REGION UNDER REBUILD IS NOT DERIVED FROM (usda, 2026-11-19). jobs/ingest_usda.py holds the
     # `usda_writer` lock while it rebuilds and swaps cubes; a drain in ANOTHER process would derive CSVs from the
     # cube about to be replaced and clear their queued ids. Skipped, the ids stay queued for the next pass. The
@@ -2653,6 +2690,13 @@ def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, sk
             _summary["region_locked"] = {"lock": _REGION_LOCKS[unit.source_id], "pid": _held.get("pid"),
                                          "what": _held.get("what"), "unverified": _held.get("unverified")}
             return _summary
+    if unit.source_id in _BATCH_SERVED:
+        _n = store.csv_retry_sources().get(unit.source_id, (0, None))[0]
+        if _n:
+            print(f"[orchestrator] {unit.source_id}: csv retry queue {_n:,} -> none attempted, its CSVs are rendered "
+                  f"in one batch by the fetcher, which goes on with them in its next pass", flush=True)
+        _summary["queued"] = _summary["still_queued"] = _n
+        return _summary
     _retry_rows = store.csv_retries(unit.source_id)
     # Purge rows that are not catalog ids BEFORE spending budget on them —
     # raw store keys (the old crash path's residue) fail every attempt by
@@ -2718,8 +2762,24 @@ def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, sk
         _summary.update(attempted=len(_retry_ids), cleared=len(_cleared),
                         still_queued=_still,
                         tried=list(_reached),
+                        cleared_ids=[str(s) for s in _cleared],
                         untried=max(0, len(_retry_rows) - len(_reached) - _summary["held_back"]))
     return _summary
+
+
+def _without_drained(ids, summary) -> list:
+    """`ids` minus the ids this pass's in-loop drain already took off the queue (`cleared_ids` of its summary).
+
+    WHY (2026-12-23, run 51341499501). run_once drains the queue AFTER the fresh derive, and queues that derive's
+    budget-deferred ids AFTER the drain. A queued id that the fresh derive also deferred was therefore derived by the
+    drain, cleared, and queued again a moment later: insee_bdm held 31,856 ids, "cleared 20,000", and ended the pass
+    at 38,436 - its whole deferred set. The drain reads the store this pass has just merged, so what it derived is
+    current; queueing it again books a debt that does not exist.
+    An id the drain moved to csv_desktop_owed is in `cleared_ids` too: it has its home there. A drain that did not run
+    (a fence trip in the fresh phase) reports nothing, and one that stopped early reports only what it booked, so
+    every other id is queued as before."""
+    drained = set((summary or {}).get("cleared_ids") or []) if isinstance(summary, dict) else set()
+    return [s for s in ids if str(s) not in drained] if drained else list(ids)
 
 
 def _drain_derive_and_book(unit, blob, store, _retry_ids, _budget) -> tuple:
@@ -3132,9 +3192,10 @@ def _drain_leftover_retries(candidates: dict, blob, store, route=None) -> list:
               f"{sum(n for n, _ in have.values()):,} parked id(s) of {len(have)} no_change/NOT DUE/BUDGET SKIPPED source(s) not "
               f"drained on this pass (a runner holds only the files its own pass wrote)", flush=True)
         return done
-    lane = sorted(s for s in have if _served_by_lane(s))
+    lane = sorted(s for s in have if _served_by_lane(s) or s in _BATCH_SERVED)
     if lane:
-        print(f"[orchestrator] csv retry drain: served_by lane, never drained here: {', '.join(lane)}", flush=True)
+        print(f"[orchestrator] csv retry drain: served by a lane or a batch of their own, never drained here: "
+              f"{', '.join(lane)}", flush=True)
     day = _drain_rotation_day()
     # the candidates (lanes left out) in RING order from the UTC day's pointer (the block comment above); the ring is
     # the sources THIS pass could drain (review AR-285 F2)
@@ -4227,6 +4288,7 @@ def _catalog_ids_for(source_id: str, changed_keys):
 def run_once(sources=None, strategies=None, cadences=None, force=False, dry=False,
              store=None, blob=None, scheduled=False):
     store = store or StateStore()
+    coverage_dates.bind(store)               # derive books the dates of what it PUTs in this state
     # Validate the registry up front — fail loudly rather than silently run a
     # malformed/incomplete registry (the documented coverage gate). The expected
     # count is the MEASURED number from updater/REGISTRY_RECONCILIATION.md (§5.6).
@@ -4510,11 +4572,11 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # skip nor a crash-the-world: one broken fetcher must not sink the other
             # ~129 sources' updates. Loud per-source line + stale-marked state, and a
             # run failure if the source is inside the live tier (§5.3).
-            print(f"[orchestrator] BROKEN {unit.source_id} — adapter import failed: {e!r}",
+            print(f"[orchestrator] BROKEN {unit.source_id} — adapter import failed: {_repr_of(e)}",
                   flush=True)
             if not dry:
                 _record(store, unit, "transient_fail",
-                        err=_clip_err("adapter import broken: " + repr(e)))
+                        err=_clip_err("adapter import broken: " + _repr_of(e)))
             if _is_live(unit):
                 pending_live.append(unit.source_id)  # live + unrunnable => run failure
             results.append((unit.key, "broken_adapter"))
@@ -4615,7 +4677,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                         dur=time.time() - t_unit)
             results.append((unit.key, "error"))
             try:
-                print(f"[orchestrator] PROBE ERROR {unit.key} - {ascii(e)}; "
+                print(f"[orchestrator] PROBE ERROR {unit.key} - {no_request_query(ascii(e))}; "
                       f"{'reported only (dry run)' if dry else 'recorded transient_fail'}, the run goes on",
                       flush=True)
             except Exception:                                # noqa: BLE001 - a log line never ends the run
@@ -4706,6 +4768,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             #
             # None means "no usable lower bound", which every fetcher already handles: it is
             # what a first run passes.
+            _queued_before = _batch_rows(unit, store)
             with _unit_deadline(unit.key, _unit_window_min()), _csv_field_size_limit(FETCH_CSV_FIELD_LIMIT):
                 res = strat.run(unit, since=sane_since((us or {}).get("last_obs_date")))
             # NO_STAMP (strategies/base.py): the fetcher asks that THIS pass store no vintage at all (ons_uk's
@@ -4787,6 +4850,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # THE UNIT'S OWN TURN END bounds its CSV phase like the run ceiling (Result.turn_end_ts; cleared in the
             # `finally` below; see _UNIT_TURN_END_TS).
             _begin_unit_turn_end(res)
+            if not dry:
+                _settle_csv_batch(unit, res, store, _queued_before)
             if _should_derive_csvs(status, getattr(res, "changed_keys", None)) and not dry and not _served_by_lane(unit.source_id):
                 # HARD FENCE around the WHOLE csv phase (2026-08-18): abs's
                 # post-merge phase ran 115 silent minutes past every soft budget
@@ -4869,8 +4934,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 # The drain shares the fence's verdict: if the fresh-path csv
                 # phase already blew its time fence, retrying OLD queued ids in
                 # the same exhausted window is exactly the overrun being fenced.
+                _drained = None
                 if not _csv_fence_tripped:
-                    _drain_csv_retry_queue(unit, blob, store)
+                    _drained = _drain_csv_retry_queue(unit, blob, store)
                 # A `csv_misses: desktop_owed` id still in csv_failed or csv_deferred here is one whose
                 # csv_desktop_owed booking FAILED (derive failure, crash, fence trip or budget deferral). It
                 # goes only to csv_retry_queue, which cannot drain on r2 and which health reads only as a backlog
@@ -4884,8 +4950,14 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                     _unhomed = True
                 if unit.source_id in _UNHOMED_SOURCES:
                     _unhomed = True
-                if csv_deferred:
-                    store.enqueue_csv_retry(unit.source_id, csv_deferred,
+                # NOT the ids the drain above has just derived from this same store (_without_drained).
+                _still_deferred = _without_drained(csv_deferred, _drained)
+                if len(_still_deferred) < len(csv_deferred):
+                    print(f"[orchestrator] {unit.source_id}: {len(csv_deferred) - len(_still_deferred):,} of "
+                          f"{len(csv_deferred):,} budget-deferred id(s) were derived by this pass's retry drain - "
+                          f"not queued again", flush=True)
+                if _still_deferred:
+                    store.enqueue_csv_retry(unit.source_id, _still_deferred,
                                             "derive budget spent — deferred, not failed")
                 if csv_err and csv_err.startswith("csv coverage note:") and not csv_failed:
                     # Coverage, not coherence: every mapped (= served) changed id was
@@ -5023,6 +5095,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                        f" (worst {worst[1]} e.g. {str(worst[0])[:60]})")
             print(f"[orchestrator] <<< {unit.key} took "
                   f"{time.time() - t_unit:,.0f}s{mem}{bad}", flush=True)
+            if not dry:
+                coverage_dates.flush(store, _catalogue_file, unit.key)   # start_date and end_date of what was PUT
     if not dry:
         # AFTER the loop, in leftover time only (D1, review AR-413): see _drain_leftover_retries.
         for _u in _skipped_for_drain:
@@ -5043,6 +5117,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         except BaseException as e:                       # noqa: BLE001 - the drain never ends a pass that ran
             print(f"[orchestrator] csv retry drain after the unit loop FAILED - {ascii(e)[:300]}; nothing it did "
                   f"is recorded on any unit, the queued ids stay queued", flush=True)
+        coverage_dates.flush(store, _catalogue_file, "csv retry drain")
     if not_due:
         # Restated in the summary so a reader who sees "0 unit(s) processed" can tell a
         # healthy cadence skip from a source that cannot run at all.

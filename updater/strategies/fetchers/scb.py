@@ -69,7 +69,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (Deadline, RotationCycle, Tally, _max_by_key, finalize, load_rotation,
+from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, _max_by_key, finalize, load_rotation,
                       rotate_after, save_rotation)
 
 import sys
@@ -327,10 +327,8 @@ def _get_meta(sess: requests.Session, url: str):
     Returns (meta, gone):
       (dict, False) -> usable 200 metadata.
       (None, True)  -> HTTP 400/404: the table endpoint is ABSENT/MOVED (a retired or
-                       relocated table path). Per the bcb/treasury references a 4xx on a
-                       sub-unit endpoint is "legitimately empty for this run", NOT a
-                       schema break of a LIVE endpoint — existing data is preserved on
-                       disk and the table is simply skipped this tick.
+                       relocated table path). NOT a schema break of a LIVE endpoint:
+                       existing data stays, and update() names the table when we hold it.
       (None, False) -> a 200 whose body is not a usable metadata dict (structural).
     Raises TransientError on timeout/5xx/429/network/non-JSON-200 after the budget.
     """
@@ -632,7 +630,7 @@ def update(unit, since) -> Result:
         order = [tbl_subj] + [s for s in order if s != tbl_subj]
     else:
         tbl_subj, tbl_after = "", ""
-    cycle = RotationCycle(out_dir, units)
+    cycle = RotationCycle(out_dir, units, sweep_days=SWEEP_DAYS)
     prev_subj = subj_bookmark          # the subject bookmark to restore if a subject is cut part-way
     stopped = False
 
@@ -699,11 +697,11 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if gone:
-                # HTTP 400/404: this table path is retired or moved upstream. The
-                # endpoint is absent, not a LIVE schema break — treat as legitimately
-                # empty (existing on-disk data preserved), matching bcb/treasury 4xx
-                # handling, so one relocated table can't fail the whole source forever.
-                tally.empty_unit()
+                # HTTP 400/404: this table path is retired or moved upstream. Not structural:
+                # that would fail the whole source for one relocated table. Partial, with its
+                # name; a table that SCB ended for good belongs in _ended_tables.
+                tally.missing_unit(SOURCE, tpath, "HTTP 400 or 404 for its metadata",
+                                   held=stored_max is not None)
                 continue
 
             if not meta or not isinstance(meta, dict) or not meta.get("variables"):
@@ -745,9 +743,10 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if http400 or not resp:
-                # 400/404 on the POST (oversized/invalid query, or empty). Treat as a
-                # legitimately-empty sub-unit for this run; existing data untouched.
-                tally.empty_unit()
+                # 400/404 on the POST (oversized or invalid query) for periods that the
+                # table's own metadata lists; existing data untouched.
+                tally.missing_unit(SOURCE, tpath, "query refused (HTTP 400 or 404) or an empty answer",
+                                   held=stored_max is not None, refused=True)
                 continue
 
             meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)

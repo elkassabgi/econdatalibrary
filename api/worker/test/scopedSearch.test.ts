@@ -161,8 +161,11 @@ test("a large source: complete answers stay exact; a code and a word's beginning
 test("a source above PARTS_SOURCE_MAX is not read row by row: prefix and code are tried, and a note names what was not", async () => {
   PRIMARY.exec(`UPDATE source_counts SET n = ${PARTS_SOURCE_MAX + 1} WHERE source_id = 'large'`);
   try {
-    assert.equal((await ask("source=large&q=W0000")).body.total, 100, "a code's beginning");
-    assert.equal((await ask("source=large&q=" + encodeURIComponent("rural zinn"))).body.total, BIG_HITS);
+    const c = await ask("source=large&q=W0000");
+    assert.deepEqual([c.body.total, c.body.total_is_lower_bound], [100, true], "a code's beginning");
+    const p = await ask("source=large&q=" + encodeURIComponent("rural zinn"));
+    assert.deepEqual([p.body.total, p.body.total_is_lower_bound], [BIG_HITS, true], "a word's beginning, never as complete");
+    assert.match(p.body.note!, /parts of words/);
     const r = await ask("source=large&q=ealth");
     assert.equal(r.body.total, 0);
     assert.match(r.body.note!, /parts of words/);
@@ -259,8 +262,21 @@ test("one budget holds for every form of a search: what the statements may read 
   assert.equal(partPatterns("a b c d e f g h i"), null);
 });
 
+test("a country's other names that were not looked for: never an exact zero", async () => {
+  const q = "source=large&q=" + encodeURIComponent("qqqq britain");
+  const all = await ask(q);
+  assert.deepEqual([all.status, all.body.total, all.body.total_is_lower_bound], [200, 0, undefined], "control: with room for them, zero is exact");
+  PRIMARY.exec(`UPDATE source_counts SET n = ${PARTS_SOURCE_MAX} WHERE source_id = 'large'`);
+  try {
+    const r = await ask(q);
+    assert.deepEqual([r.status, r.body.error], [400, "search_too_broad"]);
+    const plain = await ask("source=large&q=qqqq");
+    assert.deepEqual([plain.status, plain.body.total], [200, 0], "control: no country in the words, nothing was left out");
+  } finally { PRIMARY.exec(`UPDATE source_counts SET n = ${BIG} WHERE source_id = 'large'`); }
+});
+
 test("matchSmall and words", () => {
   assert.deepEqual(words("Québec, CPI-U 16+"), ["quebec", "cpi", "u", "16"]);
   const rows = BLS.map(([series_id, title, geography]) => ({ series_id, title, geography }));
-  assert.deepEqual(matchSmall(rows, "%"), ["tiny:LNS14000000"], "no word characters: the text itself");
+  assert.deepEqual(matchSmall(rows, "%").map((r) => r.series_id), ["tiny:LNS14000000"], "no word characters: the text itself");
 });

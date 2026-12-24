@@ -127,10 +127,13 @@ function mockComplete(messages: ChatMessage[], note: string): LlmResult {
       const results: any[] = JSON.parse(searchMsg?.content ?? "{}").results ?? [];
       lines = results.slice(0, 3).map((x) => `• ${x.title}  —  \`${x.series_id}\``).join("\n");
     } catch { /* ignore */ }
-    const gated = (last.content ?? "").startsWith("gate:");
-    const tail = gated
+    const said = last.content ?? "";
+    const none = /^no_published_values: (.+?)\. No download exists/.exec(said);
+    const tail = said.startsWith("gate:")
       ? "The data is available to download — you'll just need a free account (instant, no cost)."
-      : "I've prepared your download — click the button below.";
+      : said.startsWith("ready:") ? "I've prepared your download — click the button below."
+      : none ? `There is no download for the first one: ${none[1]}.`
+      : "I could not prepare a download just now.";
     return { message: { role: "assistant", content: `Here's what I found in the Econ Data Library:\n\n${lines}\n\n${tail}\n\n${note}` }, usage: {} };
   }
 
