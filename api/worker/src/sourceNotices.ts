@@ -2,7 +2,7 @@
 // src/sourceNotices.ts  --  a warning about the DATA of one source, while a repair is not live.
 //
 // Copy of catalog/source_notices.json (test/sourceNotices.test.ts keeps the two equal). It is shown in
-// metadata.json and each search row (`data_warning`), in the CSV comment header, and in the response header
+// metadata.json, each search row, /v1/sources and the bundle provenance (`data_warning`), in the CSV comment header, and in the response header
 // `x-econdl-data-warning` of a CSV, because the clients remove the comment header.
 //
 // TO REMOVE A NOTICE when its repair is live: delete its entry here and in the JSON file.

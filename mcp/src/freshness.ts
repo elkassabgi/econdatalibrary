@@ -13,6 +13,8 @@
 export interface SourceRow {
   source: string;
   name?: string | null;
+  /** The API's warning about the data of this source, when there is one (warnings.ts). */
+  data_warning?: string | null;
   license?: {
     id?: string | null; name?: string | null; url?: string | null;
     commercial_ok?: boolean | null; no_modify?: boolean | null;
@@ -104,7 +106,7 @@ export function describeSource(s: SourceRow, units: UnitRow[], today: string): s
 
 export interface Board {
   counts: Array<[string, number]>;
-  rows: Array<{ label: string; line: string }>;
+  rows: Array<{ source: string; label: string; line: string }>;
   legend: string[];
   anyFuture: boolean;
 }

@@ -4080,13 +4080,16 @@ async function renderApi(){
   const r=await fetch(u);
   if(!r.ok)throw new Error('http '+r.status);
   const d=await r.json();
-  const rows=d.results||[];
-  cnt.textContent=(d.total||rows.length).toLocaleString()+' series';
-  const out=rows.map(s=>{
+  const picked=d.suggested||[], ids=new Set(picked.map(s=>s.series_id)), found=d.results||[];
+  const rows=picked.concat(found.filter(s=>!ids.has(s.series_id)));
+  cnt.textContent=(d.total||found.length).toLocaleString()+' series';
+  const warned=new Map(rows.filter(s=>s.data_warning).map(s=>[s.source,s.data_warning]));
+  const out=[...warned].map(w=>'<div class="callout meta" role="alert"><b>'+esc(w[0])+':</b> '+esc(w[1])+'</div>').join('')+rows.map(s=>{
    const src=(s.series_id||'').split(':')[0];
    return '<a class="card" href="'+esc(src)+'.html"><div class="cid">'+esc(s.series_id)+'</div>'+
     '<h3>'+esc(s.title)+'</h3>'+
     '<div class="row"><span class="badge lic">'+esc(s.source)+'</span>'+
+    (ids.has(s.series_id)?'<span class="badge">Suggested</span>':'')+
     (s.geography?'<span class="badge cat">'+esc(s.geography)+'</span>':'')+
     (s.frequency?'<span class="badge cat">'+esc(s.frequency)+'</span>':'')+'</div></a>';
   }).join('');

@@ -25,6 +25,7 @@ export interface DownloadOffer {
   url: string;        // the gated URL; widget adds the user's X-API-Key client-side
   series_id?: string;
   ticker?: string;
+  warning?: string;   // the API's warning about this source's data; the widget shows it above the button
 }
 
 // Mutable per-request context threaded into tool execution.
@@ -51,6 +52,26 @@ function clip(s: string): string {
   return s.length > MAX_TOOL_CHARS
     ? s.slice(0, MAX_TOOL_CHARS) + "\n…[truncated]"
     : s;
+}
+
+/** The API's warning about the data of a source (`data_warning`, api/CONTRACT.md), word for word, or null. */
+function warningOf(x: Record<string, unknown> | null | undefined): string | null {
+  const w = x?.data_warning;
+  return typeof w === "string" && w.trim() ? w.trim() : null;
+}
+
+/** { source: warning } for the rows that carry one: each text once, however many rows a source has. */
+function warningsOf(rows: Array<Record<string, any>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const r of rows) { const w = warningOf(r); if (w && r.source) out[r.source] = w; }
+  return out;
+}
+
+/** JSON for the model with the warnings first and outside the size cap, so that they are never cut off. */
+function answerWith(warnings: Record<string, string>, body: Record<string, unknown>): string {
+  if (!Object.keys(warnings).length) return clip(JSON.stringify(body, null, 1));
+  const head = JSON.stringify({ data_warnings: warnings }, null, 1).slice(0, -2);   // without the last "\n}"
+  return head + "," + clip(JSON.stringify(body, null, 1).slice(1));
 }
 
 // --- OpenAI/DeepSeek function schemas --------------------------------------
@@ -177,7 +198,7 @@ async function toolSearch(args: Record<string, unknown>): Promise<string> {
     geography: x.geography,
     coverage: x.start_date || x.end_date ? `${x.start_date ?? "?"}..${x.end_date ?? "?"}` : null,
   }));
-  return clip(JSON.stringify({ total: d.total ?? results.length, showing: results.length, results }, null, 1));
+  return answerWith(warningsOf(d.results ?? []), { total: d.total ?? results.length, showing: results.length, results });
 }
 
 /** The publisher's sentence, when it shows no number for the series (metadata.json, api/CONTRACT.md); otherwise null. */
@@ -209,11 +230,18 @@ async function toolDetails(args: Record<string, unknown>): Promise<string> {
     delete out.end_date;
     out.no_published_values = `${none}. There is no data to download for this series.`;
   }
-  return clip(JSON.stringify(out, null, 1));
+  const warning = warningOf(m);
+  return answerWith(warning ? { [id.split(":")[0]]: warning } : {}, out);
 }
 
 async function toolFreshness(args: Record<string, unknown>): Promise<string> {
-  const r = await upstream(ECON + "/v1/last-updates");
+  // The update ledger does not carry the warnings; the source list does. When it cannot be read, the ledger is still an answer.
+  const [r, known] = await Promise.all([
+    upstream(ECON + "/v1/last-updates"),
+    upstream(ECON + "/v1/sources")
+      .then(async (x) => x.ok ? ((await x.json()) as { sources?: any[] }).sources ?? [] : [])
+      .catch(() => [] as any[]),
+  ]);
   if (!r.ok) return `freshness failed: HTTP ${r.status}`;
   const d = (await r.json()) as { generated?: string; datasets?: any[] };
   let ds = d.datasets ?? [];
@@ -224,7 +252,8 @@ async function toolFreshness(args: Record<string, unknown>): Promise<string> {
     last_updated: x.last_updated, last_obs_date: x.last_obs_date,
     next_update_expected: x.next_update_expected,
   }));
-  return clip(JSON.stringify({ generated: d.generated, showing: ds.length, datasets: ds }, null, 1));
+  const named = new Set(ds.map((x) => x.source));
+  return answerWith(warningsOf(known.filter((x) => named.has(x.source))), { generated: d.generated, showing: ds.length, datasets: ds });
 }
 
 async function toolPrepareDownload(args: Record<string, unknown>, ctx: ToolCtx): Promise<string> {
@@ -235,18 +264,21 @@ async function toolPrepareDownload(args: Record<string, unknown>, ctx: ToolCtx):
   if (meta.status === 404) return `not_found: no series "${id}" — cannot prepare a download.`;
   if (!meta.ok) return `prepare_download failed: HTTP ${meta.status} from the catalog — no download was prepared.`;
   // A series can be in the catalog while its publisher shows no number for it: nothing to download, nothing to register for.
-  const none = noPublishedValues((await meta.json()) as Record<string, unknown>);
+  const m = (await meta.json()) as Record<string, unknown>;
+  const warning = warningOf(m);
+  const warn = warning ? `\n\ndata_warning (tell the user this before the download): ${warning}` : "";
+  const none = noPublishedValues(m);
   if (none) {
-    return `no_published_values: ${none}. No download exists for "${id}". Tell the user this in these words; do not offer a download, and do not give any value for it.`;
+    return `no_published_values: ${none}. No download exists for "${id}". Tell the user this in these words; do not offer a download, and do not give any value for it.${warn}`;
   }
   const csvUrl = `${ECON}/v1/series/${encodeURIComponent(id)}.csv`;
   if (!ctx.visitor.registered) {
     ctx.register.needed = true;
-    return `gate: "${id}" is available to download, but downloading requires a free ElkassabgiData account (instant, no cost): ${REGISTER_URL}. Tell the user to create one, then they can download it here in one click. Do NOT output the data yourself.`;
+    return `gate: "${id}" is available to download, but downloading requires a free ElkassabgiData account (instant, no cost): ${REGISTER_URL}. Tell the user to create one, then they can download it here in one click. Do NOT output the data yourself.${warn}`;
   }
   // Registered: hand the widget a client-side, key-authenticated download button.
-  ctx.offers.push({ kind: "econ", label: `Download ${id} (CSV)`, url: csvUrl, series_id: id });
-  return `ready: prepared a one-click CSV download of "${id}" for the signed-in user (a Download button will appear). Do NOT paste the data rows into the chat.`;
+  ctx.offers.push({ kind: "econ", label: `Download ${id} (CSV)`, url: csvUrl, series_id: id, ...(warning ? { warning } : {}) });
+  return `ready: prepared a one-click CSV download of "${id}" for the signed-in user (a Download button will appear). Do NOT paste the data rows into the chat.${warn}`;
 }
 
 function toolHfDownload(args: Record<string, unknown>, ctx: ToolCtx): string {

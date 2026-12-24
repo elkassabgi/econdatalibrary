@@ -187,7 +187,8 @@ route — `/v1/sources`, `/v1/catalog?source=`, `.csv` — refused. The same swe
 metadata pass (Task #5); fields absent until populated are omitted, never faked.
 
 **`data_warning`** (since 2026-12-23): while the data of a source have a known fault, `metadata.json` and each
-`/v1/catalog` row of that source carry this string, and its `.csv` carries it in the comment header (`WARNING:`) and
+`/v1/catalog` row of that source carry this string, as do its entry in `/v1/sources` and its `econdl:provenance` in a bundle manifest
+(both since 2026-12-24), and its `.csv` carries it in the comment header (`WARNING:`) and
 in the response header `x-econdl-data-warning`. Absent for every other source (`api/worker/src/sourceNotices.ts`).
 
 ### `GET /v1/catalog`  (search + browse)

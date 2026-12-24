@@ -9,6 +9,8 @@ register(new URL("./tsResolveHooks.mjs", import.meta.url));
 const { SOURCE_NOTICES, DATA_WARNING_HEADER, dataWarning, withDataWarning } = await import("../src/sourceNotices.ts");
 const { handleMetadata } = await import("../src/metadata.ts");
 const { handleCatalog } = await import("../src/catalog.ts");
+const { handleSources } = await import("../src/sources.ts");
+const { handleBundle } = await import("../src/bundle.ts");
 
 const read = (p: string) => readFileSync(new URL(`../../../catalog/${p}`, import.meta.url), "utf8").replace(/\r/g, "");
 const FILE = JSON.parse(read("source_notices.json"));
@@ -54,6 +56,26 @@ test("metadata.json and the search rows carry the warning for a source with a no
     assert.equal(c.results[0].data_warning, want, id);
   }
   assert.match(dataWarning("fao_et")!, /Do not use a value dated 1 January/);
+});
+
+test("the source list and a bundle manifest carry it, for a source with a notice only", async () => {
+  const ids = [...Object.keys(FILE).map((s) => `${s}:X:1`), "ecb:EXR"];
+  const all = { results: ids.map((id) => ({ ...row(id), name: "N" })) };
+  const st = { all: async () => all, first: async () => null };
+  const env = { CATALOG: { prepare: () => ({ bind: () => st, ...st }) }, CATALOG_CLIMATE: { prepare: () => ({ bind: () => st, ...st }) } } as never;
+  const list = await (await handleSources(env)).json() as { sources: { source: string; data_warning?: string }[] };
+  assert.equal(list.sources.length, ids.length);
+  for (const s of list.sources) assert.equal(s.data_warning, s.source === "ecb" ? undefined : dataWarning(s.source)!, s.source);
+  const w = { ids: new Set<string>(), etag: "t", from: "store", closed: new Set<string>() } as never;
+  for (const id of ids) {
+    const src = id.split(":")[0];
+    const e = { CATALOG: db(id), CATALOG_CLIMATE: db(id), SUPPORTED_SOURCES: [...Object.keys(FILE), "ecb"].join() } as never;
+    const m = await (await handleBundle(new URL(`https://x/v1/bundle?ids=${id}`), e, w)).json() as { resources: Record<string, any>[] };
+    assert.equal(m.resources.length, 1, id);
+    const p = m.resources[0]["econdl:provenance"];
+    assert.equal(p.data_warning, src === "ecb" ? undefined : dataWarning(src), id);
+    assert.equal("data_warning" in p, src !== "ecb");
+  }
 });
 
 test("a CSV answer carries the warning as a header; an error and another source do not", () => {

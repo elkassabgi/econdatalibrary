@@ -20,6 +20,7 @@ import { SELECT_SOURCE, SELECT_LICENSE, SELECT_SERIES, searchIdPrefixCountSql, s
 import { json, badRequest, licenseBlock, supportedSources, sourceOf, dbFor, dbForSeries } from "./util.ts";
 import { NON_REDISTRIBUTABLE, isSeriesCarvedOut } from "./denylist.ts";
 import { type Withheld, LIST_UNREADABLE_DETAIL, forSource, isSourceClosed, isWithheld, withheldReason } from "./withheld.ts";
+import { dataWarning } from "./sourceNotices.ts";
 
 const PROFILE = "tabular-data-package";
 const SCHEMA_VERSION = "1.0";
@@ -50,6 +51,7 @@ interface ProvenanceBlock {
   terms_url: string | null;
   license: ReturnType<typeof licenseBlock>;
   citation: string;
+  data_warning?: string;
 }
 
 async function provenance(
@@ -64,6 +66,7 @@ async function provenance(
   const year = snapshot.slice(0, 4);
   let citation = `${name} (${year}). Accessed via Econ Data Library, snapshot ${snapshot}.`;
   if (src?.homepage) citation += ` ${src.homepage}`;
+  const warning = dataWarning(source);
   return {
     source_id: source,
     name: src?.name ?? null,
@@ -72,6 +75,7 @@ async function provenance(
     terms_url: src?.terms_url ?? null,
     license: licenseBlock(lic),
     citation,
+    ...(warning ? { data_warning: warning } : {}),
   };
 }
 
