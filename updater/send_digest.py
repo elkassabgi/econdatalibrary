@@ -1144,14 +1144,17 @@ def main() -> None:
                 f'color:{grey};line-height:1.5;">{text}</div>')
 
     # The same sentences as the text body, at the top of the report: above the counts.
+    def warn_box(said) -> str:
+        return (f'<div style="margin:0 0 14px;padding:10px 12px;background:#fffbeb;'
+                f'border:1px solid #fde68a;border-left:4px solid {amber};border-radius:6px;'
+                f'font-size:13.5px;color:#111827;line-height:1.55;">'
+                + "<br>".join(esc(s) for s in said) + "</div>")
+
     not_saved_html = ""
-    for _box in (not_saved, _dcrash):           # a box each, above the counts
-        if not _box:
-            continue
-        not_saved_html += (f'<div style="margin:0 0 14px;padding:10px 12px;background:#fffbeb;'
-                           f'border:1px solid #fde68a;border-left:4px solid {amber};border-radius:6px;'
-                           f'font-size:13.5px;color:#111827;line-height:1.55;">'
-                           + "<br>".join(esc(s) for s in _box) + "</div>")
+    if not_saved:
+        not_saved_html = warn_box(not_saved)
+    if _dcrash:                                 # its own box, above the counts too
+        not_saved_html += warn_box(_dcrash)
 
     notes_html = ""
     if orphans:
