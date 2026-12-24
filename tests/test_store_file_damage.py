@@ -98,6 +98,10 @@ def test_a_file_with_a_locked_part_is_not_damaged(store, part):
         try:
             with pytest.raises(OSError) as e:
                 merge.merge_and_write(store, _table(5), mode="merge", dedup_keys=KEYS)
+            if n > 1:
+                with pytest.raises((OSError, DefinitiveError)) as e2:
+                    merge.merge_and_write_bounded(store, _table(5), dedup_keys=KEYS, in_memory_max_bytes=1, in_memory_max_new_rows=1)
+                assert not isinstance(e2.value, StoreFileUnreadable) and not blob.unreadable_text()
             assert not isinstance(e.value, StoreFileUnreadable) and not blob.unreadable_text()
         finally:
             f.seek(at)

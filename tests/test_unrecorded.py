@@ -590,3 +590,19 @@ def test_a_lost_csv_step_leaves_the_note(run, tmp_path):
     got = run(9, mode="map crashes")
     assert got["made"] == [] and got["queue"] == [] and len(got["notes"]) == 1
     assert set(run(9)["made"]) == {"cnb:B"}
+
+
+def test_the_mail_counts_from_the_oldest_part_of_a_unit(notes, tmp_path):
+    from updater.state import StateStore
+    now = dt.datetime.now(dt.timezone.utc)
+    for hours in (5, 0):
+        old = set(notes.iterdir()) if notes.exists() else set()
+        _dies("a")
+        [new] = set(notes.iterdir()) - old
+        os.utime(new, ((now - dt.timedelta(hours=hours) + dt.timedelta(minutes=5)).timestamp(),) * 2)
+    state = StateStore(str(tmp_path / "state.db"))
+    state.log_run("src", "_all", "ok")
+    state.log_run("src", "_all", "ok")
+    state.close()
+    red, _wait = unrecorded.mail_lines(str(tmp_path / "state.db"))
+    assert len(red) == 2 and "2 turn(s)" in red[1]
