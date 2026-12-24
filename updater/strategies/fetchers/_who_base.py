@@ -274,7 +274,10 @@ def run(source_id: str, prefix: str, budget_env: str = "WHO_BASE_BUDGET_MIN",
             dates.append(dt.date(fy, 1, 1))       # period-START, matching the stored convention
             vals.append(fv)
             n += 1
-        tally.added_unit(n, code)
+        if n:
+            tally.added_unit(n, code)
+        else:                              # rows without one usable value, for an indicator that we publish
+            tally.answered_empty(code, True)
         time.sleep(RATE)
 
     cycle.step(None, tally)

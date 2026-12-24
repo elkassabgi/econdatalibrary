@@ -179,7 +179,7 @@ def test_a_live_source_is_never_silenced_by_paused(entry, want):
     assert health.paused_reason(entry) == want
 
 
-def test_both_report_bodies_name_the_pause_and_no_count_holds_a_paused_source(tmp_path, monkeypatch, capsys):
+def test_both_report_bodies_name_the_pause_and_no_count_holds_a_paused_source(tmp_path, monkeypatch, capsys, healthy_values):
     from updater import send_digest as sd
     import core.status_mail as sm
     db = tmp_path / "state.db"

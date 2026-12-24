@@ -1,0 +1,9 @@
+{
+ "_how": [
+  "Each entry: source, reason, evidence (a link or a file), by (who), accepted_on, until (at most 90 days after accepted_on; YYYY-MM-DD). When it ends, the fault is red again.",
+  "ONE file: also rule, file, etag, as latest.json has them. It accepts that version.",
+  "A fault of the whole source (NOTHING_NEW, NEWEST_VALUE_IS_OLD, NOT_READ, SOURCE_GONE): also rule.",
+  "A planned repair of one source: also rules (a list), written_on (the UTC day of the write) and max_values (the most values that all its files can lose together)."
+ ],
+ "acks": []
+}

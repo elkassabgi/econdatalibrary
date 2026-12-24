@@ -371,6 +371,15 @@ class Tally:
         if label:
             self.empty_ids.append(str(label))
 
+    def answered_empty(self, label, stored_rows) -> None:
+        """A real answer without a usable value. With stored rows it is a fault, counted like missing_unit; without
+        any it is what empty_unit always was: a table that never had a value here."""
+        if not stored_rows:
+            self.empty_unit(label)
+            return
+        self.missing += 1
+        self.transient_unit(f"{label}: an answer without one usable value, stored rows kept")
+
     def revised_unit(self, label=None):
         """A sub-unit whose merge REVISED stored values and added no row (see `revised`)."""
         self.attempted += 1

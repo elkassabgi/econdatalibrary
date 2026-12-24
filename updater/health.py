@@ -1967,7 +1967,16 @@ def assess(store=None) -> dict:
             "attention": [csv_drain_crash_text(crashed[CSV_DRAIN_ALL], retry_q)], "csv_drain_crash_hold": True,
         })
 
-    order = {"RED-SLA": 0, "RED-DATA": 1, "RED-UNRUN": 2, "ATTENTION": 3, "PENDING": 4,
+    # ARE THE VALUES REAL? (updater/value_check.py, run just before this in the daily job.) A source whose changed
+    # files have rows without values, lost values, or nothing new for longer than its publisher's rhythm is
+    # RED-VALUE. "Nobody looked" is reported apart and fails the cloud gate: it is not a good answer.
+    try:
+        from .value_check import apply_to_health                         # noqa: PLC0415
+        value_note = apply_to_health(rows, config.STATE_DIR, now)
+    except Exception as _ve:                                             # noqa: BLE001
+        value_note = f"VALUE CHECK: DID NOT RUN ({type(_ve).__name__})."
+
+    order = {"RED-SLA": 0, "RED-VALUE": 0, "RED-DATA": 1, "RED-UNRUN": 2, "ATTENTION": 3, "PENDING": 4,
              "PAUSED": 5, "ROTATING": 6, "OK": 7}
     rows.sort(key=lambda r: (order.get(r["health"], 9), r["source"]))
     summary = {}
@@ -1982,7 +1991,7 @@ def assess(store=None) -> dict:
             # stored numbers that became empty, and series without a published number: shown, no verdict changes
             "value_lines": values,
             "sla_tolerance_periods": SLA_TOLERANCE, "summary": summary, "sources": rows,
-            "repeat_failures": stuck_summary}
+            "repeat_failures": stuck_summary, "value_check": value_note}
 
 
 def gate_failures(report: dict) -> list[str]:
@@ -2012,7 +2021,7 @@ def gate_failures(report: dict) -> list[str]:
     This is deliberately NOT silence: main() prints every source it declined to judge
     under a heading saying so, because "we cannot see this from here" is a different
     statement from "this is fine", and only one of them is true."""
-    bad = ("RED-SLA", "RED-DATA", "RED-UNRUN", "ATTENTION", "PENDING")
+    bad = ("RED-SLA", "RED-VALUE", "RED-DATA", "RED-UNRUN", "ATTENTION", "PENDING")
     # NOT YET A GATE: a row held at ATTENTION by the CSV-RETRY BACKLOG alone (csv_retry_backlog_hold) is shown in
     # the table, the summary, health.json and the digest, but does not fail this gate (CSV_RETRY_BACKLOG_DAYS). The same
     # for a crash of the csv retry drain (csv_drain_crash_hold).
@@ -2181,7 +2190,7 @@ def main():
         for line in report["value_lines"]:
             print(line)
     red_only = "--red" in sys.argv
-    bad = ("RED-SLA", "RED-DATA", "RED-UNRUN", "ATTENTION")
+    bad = ("RED-SLA", "RED-VALUE", "RED-DATA", "RED-UNRUN", "ATTENTION")
     print(f"=== Aqueduct health  {report['generated_utc']}  ===")
     print("summary:", json.dumps(report["summary"]))
     print(f"{'HEALTH':<13} {'SOURCE':<18} {'CAD':<9} {'succ_age':>8} {'ran':>6} {'obs_age':>8}  newest_obs  notes")
@@ -2244,6 +2253,11 @@ def main():
             print(f"\nCATALOGUED WITHOUT DATA ({len(ndh)} source(s), live or not: ATTENTION until a person decides):")
             for r in ndh:
                 print(f"  {r['source']:<36} {r['no_data_hold']['text']}")
+        if report.get("value_check"):
+            print(f"\n{report['value_check']}")
+            from core import cutover                                 # noqa: PLC0415
+            if here == "cloud" or cutover.is_cut_over():             # after the move there is no cloud run
+                fails.append("NO-VALUES-VERDICT  the value check (line above)")
         held = [r for r in report["sources"] if r.get("csv_retry_backlog_hold")]
         if held:
             print(f"\nCSV-RETRY BACKLOG ({len(held)} source(s) held at ATTENTION by it alone; shown, NOT gated yet):")

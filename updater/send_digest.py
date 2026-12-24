@@ -1307,6 +1307,15 @@ def main(selfhost=None):
                                 {e["source_id"] for e in (_entries or []) if e.get("live")})
     except Exception as _nde:                                         # noqa: BLE001
         _nodata = [f"  catalogued without data: could not be read ({type(_nde).__name__})", ""]
+    # ARE THE VALUES REAL? The value check of this job, computed once and rendered in both bodies, directly after the
+    # stuck section. An absent, old or unreadable result says DID NOT RUN; it is never an empty section.
+    try:
+        from updater.value_check import mail_word, read_local, report_lines      # noqa: PLC0415
+        _vres = read_local(os.path.dirname(STATE))
+        _vcheck = report_lines(_vres)
+        _vword = mail_word(_vres)                                   # "" only when all is measured and nothing is red
+    except Exception as _vce:                                         # noqa: BLE001
+        _vword, _vcheck = "values NOT CHECKED", [f"VALUE CHECK: DID NOT RUN ({type(_vce).__name__})."]
     # CSV RETRY QUEUE: computed once, rendered in both bodies. An unreadable queue is SAID, never an empty section.
     try:
         from updater.health import CSV_RETRY_BACKLOG_DAYS, csv_retry_backlog_of  # noqa: PLC0415
@@ -1415,7 +1424,7 @@ def main(selfhost=None):
 
     # a pass that did not run, or a check that did not answer, is never "OK" (after T0 nothing else would say it)
     own_rows = backup_rows + baci_attention_rows(selfhost) + limit_rows
-    healthy = (run_status.lower() == "success" and not bad and state_err is None and not own_rows
+    healthy = (run_status.lower() == "success" and not bad and state_err is None and not own_rows and not _vword
                and not any("ATTENTION" in l for l in _machine))
 
     feed = "https://econdl-api.elkassabgi.workers.dev/v1/last-updates"
@@ -1496,6 +1505,8 @@ def main(selfhost=None):
                if healthy else
                f"econdatalibrary daily: ATTENTION — run={run_status}, {len(bad)} failed, "
                f"{n_attention} need attention, {len(progress)} in progress")
+    if _vword:
+        subject = f"{_vword} · " + subject
     subject = _stuck_prefix + subject          # "K stuck (N new) · ..." when the stuck alarm has a line
 
     def stuck_mark(source_id) -> str:
@@ -1513,6 +1524,7 @@ def main(selfhost=None):
     lines = [f"Run {run_id}: {run_status}"]
     if _stuck:                                  # FIRST, directly after the run line (never empty: see above)
         lines += _stuck + [""]
+    lines += _vcheck + [""]
     lines += [f"{len(ok)} ok/no_change · {n_attention} need attention · {len(progress)} in progress · "
               f"{len(bad)} failed", ""]
     if not_saved:
@@ -1790,6 +1802,11 @@ def main(selfhost=None):
                       "border-radius:8px;font-size:12px;white-space:pre-wrap;'>"
                       + esc(chr(10).join(l.strip() for l in _stuck[1:] if l.strip())) + "</pre>")
 
+    values_html = ("<pre style='margin:0 0 12px;padding:8px 11px;background:"
+                   + ("#f0fdf4;border:1px solid #bbf7d0" if not _vword else "#fef2f2;border:1px solid #fecaca")
+                   + ";border-radius:8px;font-size:12px;white-space:pre-wrap;'>"
+                   + esc(chr(10).join(_vcheck)) + "</pre>")
+
     banner_color = green if healthy else red
     banner_word = "All systems normal" if healthy else "Needs attention"
     runlog_html = (f'<a href="{runlog}" style="color:#1d4ed8;">Run log</a>' if selfhost is None
@@ -1810,6 +1827,7 @@ def main(selfhost=None):
     </tr></table>
     {machine_html}
     {stuck_html}
+    {values_html}
     {"<h3 style='font-family:Georgia,serif;font-size:15px;margin:14px 0 6px;color:" + red + ";'>Needs attention</h3><table role='presentation' width='100%' style='border-collapse:collapse;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;'><tr><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Source</th><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Status</th><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Data through</th><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Last tried</th><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Detail</th></tr>" + attention_rows + "</table>" if (gate_rows or attention or bad) else ""}
     {progress_html}
     {notes_html}

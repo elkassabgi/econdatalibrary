@@ -147,6 +147,10 @@ def update(unit, since) -> Result:
         r0 = j0.get("result", {})
         total = r0.get("total", 0)
         fields = r0.get("fields", [])
+        path = os.path.join(out_dir, f"{slug}__{rid[:8]}.parquet")
+        if not total and blob.exists(path):
+            tally.answered_empty(f"{slug}/{rid[:8]}: no rows", True)      # vintage not advanced: asked again
+            continue
         if not total or total > ig.MAX_RESOURCE_ROWS:
             # LABELLED, and the reason distinguished: over-cap is a policy exclusion, not an
             # empty resource, and the tally counts both under `empty` with nothing to
@@ -165,8 +169,10 @@ def update(unit, since) -> Result:
 
         keys, dates, vals = ig.rows_to_long(rows, slug, rname, fields)
         if not vals:
-            tally.empty_unit(f"{slug}/{rid[:8]}: no date+value pattern in {len(rows)} rows")
-            sidecar[rid] = lm
+            stored = blob.exists(path)
+            tally.answered_empty(f"{slug}/{rid[:8]}: no date+value pattern in {len(rows)} rows", stored)
+            if not stored:
+                sidecar[rid] = lm
             continue
 
         tbl = pa.table({
