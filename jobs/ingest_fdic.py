@@ -27,6 +27,7 @@ OUT  = os.path.join(ROOT, "data", "clean_full", "fdic")
 BASE = "https://banks.data.fdic.gov/api"
 UA   = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 PAGE = 10000
+FIRST_YEAR = 1984          # the first quarter of the financials endpoint is 1984-03-31 (asked 2026-12-24)
 
 # Key financial metrics from FDIC call reports (most analytically useful).
 # Full list has 200+ fields; we take the core balance sheet + income + ratios.
@@ -75,7 +76,8 @@ def api_get(endpoint: str, params: dict, retries: int = 4) -> dict | None:
 
 def fetch_all_pages(endpoint: str, fields: list[str], filters: str = "",
                     sort_by: str = "", sort_order: str = "ASC") -> list[dict]:
-    """Paginate through all records for an endpoint."""
+    """Paginate through all records for an endpoint. Raises when a page fails or the API gives fewer
+    records than its own total: a short answer must never look like a complete one."""
     rows = []
     offset = 0
     params = {
@@ -92,13 +94,14 @@ def fetch_all_pages(endpoint: str, fields: list[str], filters: str = "",
         params["offset"] = offset
         result = api_get(endpoint, params)
         if not result:
-            break
+            raise RuntimeError(f"{endpoint}: no answer at offset {offset:,}")
         data = result.get("data", [])
+        total = int(result.get("meta", {}).get("total", 0))
         if not data:
+            if offset < total:
+                raise RuntimeError(f"{endpoint}: {offset:,} of {total:,} records, then an empty page")
             break
         rows.extend(data)
-        meta  = result.get("meta", {})
-        total = int(meta.get("total", 0))
         offset += len(data)
         log(f"    {endpoint}: {offset:,}/{total:,} rows")
         if offset >= total:
@@ -134,7 +137,7 @@ def ingest_financials():
     log("financials: fetching all quarterly records...")
     # Chunk by year to avoid single giant request
     all_keys, all_dates, all_vals = [], [], []
-    start_year = 1986
+    start_year = FIRST_YEAR
     end_year   = dt.date.today().year
 
     for yr in range(start_year, end_year + 1):
