@@ -47,7 +47,8 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import Deadline, Tally, finalize
+from ._table_width import Narrow, Width
+from ._common import Deadline, Tally, finalize, sane_since
 from ._vintage import content_hash
 
 # Reuse the ingester's URLs + parse logic VERBATIM (do not re-implement).
@@ -230,6 +231,57 @@ def _global_max_date() -> str | None:
     return best.isoformat() if best else None
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
+def _wide_selections(table_id: str, variables: list) -> list:
+    """[] when the ingester's own selection is right. Otherwise the selections, oldest periods first, that ask a table
+    we hold in more series than that selection takes: every value, the periods from the last full one on.
+    Raises Narrow when one period is over the limit."""
+    own = ing._query_selection(variables)
+    tvar = next((s for s in own if s.get("_time")), None)
+    path = _subj_path(_subj(table_id))
+    if tvar is None or all(s["_all"] for s in own) or not blob.exists(path):
+        return []
+    try:
+        t = blob.read_table(path, columns=["series_key", "obs_date"])
+    except OSError as e:
+        print(f"[{SOURCE}] {table_id}: store not readable for the width check ({e}); the merge reads the same file and "
+              f"refuses then", flush=True)
+        return []
+    t = t.filter(pc.starts_with(t.column("series_key"), f"DST:{table_id}:"))
+    last: dict[str, dt.date] = {}
+    for k, d in zip(t.column("series_key").to_pylist(), t.column("obs_date").to_pylist()):
+        if d is not None and sane_since(d) is not None and (k not in last or d > last[k]):
+            last[k] = d
+    if not last:
+        return []
+    dates = {table_id: max(last.values())}
+    _WIDTH.read(last, lambda k: table_id, dates)
+    from_last = [c for c in tvar["values"] if (ing.parse_date(c) or dt.date.min) >= dates[table_id]]
+    query = [{"code": s["code"], "selection": {"filter": "item", "values":
+              (from_last or tvar["values"][-1:]) if s is tvar else s["values"]}} for s in own]
+    listed = [{"code": v["id"], "values": [x["id"] for x in v.get("values", [])]} for v in variables]
+    parts = _WIDTH.plan(table_id, query, listed, tvar["code"], ing.parse_date, ing.MAX_CELLS)
+    if parts[0] is query:
+        return []
+    return [[{"code": q["code"], "values": q["selection"]["values"], "_time": s["_time"], "_all": s is not tvar}
+             for q, s in zip(part, own)] for part in parts]
+
+
+def _ask_wide(table_id: str, variables: list, parts: list, suppressed):
+    """(rows, outcome) of the selections of _wide_selections: all of them, or "failed"."""
+    rows: list = []
+    for i, part in enumerate(parts):
+        got, why = ing._post_rows(table_id, part, variables, suppressed)
+        if why not in ("ok", "all_null"):
+            return [], why
+        if i and _WIDTH.alone(table_id, got):
+            break
+        rows += got
+    return rows, "ok" if rows else "all_null"
+
+
 def _fetch_table_rows(table_id: str):
     """Re-pull one table's whole history via the ingester's query_table (which itself
     GETs /tableinfo then POSTs /data and parses JSON-stat). Returns
@@ -252,9 +304,13 @@ def _fetch_table_rows(table_id: str):
         return [], False  # genuinely no variables -> legitimately empty table
     n0 = len(ing.BULK_FALLBACKS)
     try:
+        parts = _wide_selections(table_id, variables)
         # the table's own suppressedDataValue: DST's value for a cell its BULK format leaves out (ingest_dst)
-        rows, outcome = ing.query_table_detailed(table_id, variables,
-                                                 suppressed=meta.get("suppressedDataValue"))
+        rows, outcome = (_ask_wide(table_id, variables, parts, meta.get("suppressedDataValue")) if parts else
+                         ing.query_table_detailed(table_id, variables,
+                                                  suppressed=meta.get("suppressedDataValue")))
+    except Narrow:
+        raise
     except Exception as e:                                           # noqa: BLE001
         _reraise_unit_timeout(e)
         return [], True
@@ -480,7 +536,11 @@ def update(unit, since) -> Result:
         processed_ok: dict[str, str] = {}  # table_id -> updated, only for clean fetches
 
         for tid in batch:
-            rows, transient = _fetch_table_rows(tid)
+            try:
+                rows, transient = _fetch_table_rows(tid)
+            except Narrow as e:
+                tally.transient_unit(str(e))   # -> partial; NOT marked processed: it stays owed, by name
+                continue
             if transient:
                 tally.transient_unit(tid)  # -> partial; table NOT marked processed; requeued (named)
                 continue
@@ -489,6 +549,9 @@ def update(unit, since) -> Result:
                 processed_ok[tid] = str(by_id[tid].get("updated", ""))
                 continue
             by_subject.setdefault(_subj(tid), []).extend(rows)
+            if tid in _WIDTH.left:
+                _WIDTH.book(tally, tid)        # its later periods are still owed
+                continue
             processed_ok[tid] = str(by_id[tid].get("updated", ""))
 
         # Merge each affected subject parquet via merge_and_write (atomic/dedup/never-shrink).

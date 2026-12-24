@@ -90,6 +90,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import MERGE_NOTE, Result
+from ._table_width import Narrow, Width
 from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after, sane_since,
                       save_rotation, structural_on_zero_rows)
 
@@ -446,6 +447,15 @@ def _max_by_table(parquet_path: str) -> dict[str, dt.date]:
     return _table_stats(parquet_path)[0]
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
+def _prefix_of(sk: str) -> str:
+    """The table prefix of a series key: everything up to and including the ".PX"/".px" leaf token."""
+    cut = sk.lower().find(".px")
+    return sk[: cut + 3] if cut != -1 else sk.split(":")[0]
+
+
 def _table_stats(parquet_path: str):
     """({table prefix: max obs_date}, {table prefix: stored row count}) in one read of the file.
     The row count sizes the growth bounds (GROWTH_*)."""
@@ -458,19 +468,20 @@ def _table_stats(parquet_path: str):
         return out, rows
     keys = t.column("series_key").to_pylist()
     dates = t.column("obs_date").to_pylist()
+    last: dict[str, dt.date] = {}
     for sk, d in zip(keys, dates):
         if d is None or sk is None:
             continue
         if isinstance(d, dt.datetime):
             d = d.date()
-        # table prefix = everything up to and including the ".PX"/".px" leaf token.
-        low = sk.lower()
-        cut = low.find(".px")
-        pref = sk[: cut + 3] if cut != -1 else sk.split(":")[0]
+        pref = _prefix_of(sk)
         rows[pref] += 1
         prev = out.get(pref)
         if prev is None or d > prev:
             out[pref] = d
+        if (sk not in last or d > last[sk]) and sane_since(d) is not None:
+            last[sk] = d
+    _WIDTH.read(last, _prefix_of, out)
     return out, rows
 
 
@@ -1265,6 +1276,23 @@ def update(unit, since) -> Result:
                 tally.empty_unit(tpath)    # no time dim, or nothing at/after the stored max
                 time.sleep(RATE)
                 continue
+            if plan["grain"] == "aggregate" and stored_max is not None:
+                # One period is over MAX_CELLS. A table that holds more series than this request takes goes on whole.
+                whole = [{"code": q["code"], "selection": {"filter": "item", "values":
+                          [c for part in plan["queries"] for x in part if x["code"] == q["code"]
+                           for c in x["selection"]["values"]] if q["code"] == plan["tcode"]
+                          else q["selection"]["values"]}} for q in plan["queries"][0]]
+                try:
+                    parts = _WIDTH.plan(prefix, whole, meta["variables"], plan["tcode"], ing.parse_date, ing.MAX_CELLS)
+                except Narrow as e:
+                    tally.transient_unit(str(e))
+                    time.sleep(RATE)
+                    continue
+                if parts[0] is not whole:
+                    plan["queries"], plan["grain"] = parts, "full"
+                    plan["dates"] = {ing.parse_date(c) for part in parts for x in part if x["code"] == plan["tcode"]
+                                     for c in x["selection"]["values"]}
+                _WIDTH.book(tally, prefix)
             is_rev = rev_floor is not None and plan["n_rev"] > 0
             req_tables[plan["grain"]] += 1
             req_d1 += int(bool(plan["d1"]))
