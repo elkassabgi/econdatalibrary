@@ -665,6 +665,12 @@ def main():
                 res = orchestrate.run_once(sources=a.source, strategies=a.strategy, cadences=a.cadence,
                                            force=a.force, dry=a.dry, scheduled=a.scheduled,
                                            desktop_pass=a.desktop_pass, pass_day=a.pass_day)
+                if not a.dry:       # a credit line still owed: after all sources, and no fault here can end the run
+                    try:
+                        from .strategies.fetchers.cepii_baci import write_owed_texts    # noqa: PLC0415
+                        write_owed_texts()
+                    except Exception as e:                                              # noqa: BLE001
+                        print(f"[run] cepii_baci texts: not tried - {type(e).__name__}: {e}", flush=True)
             finally:
                 if a.desktop_pass:
                     _count_catalogue(f"{a.desktop_pass} {a.pass_day or ''}".strip())

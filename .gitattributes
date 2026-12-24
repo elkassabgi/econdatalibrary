@@ -8,3 +8,6 @@ tests/fixtures/unctad/*.json -text
 
 # The boot task scripts are pinned by sha256 in the install command: the same bytes in every checkout.
 tools/selfhost/service/*.ps1 text eol=lf
+
+# The texts of tools/repair_source_citations.py: a run names the sha256 of the reviewed file.
+tools/source_citations/* -text
