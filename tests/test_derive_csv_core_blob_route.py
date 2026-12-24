@@ -117,6 +117,47 @@ def test_a_complete_run_leaves_the_proof_and_a_later_one_replaces_it(core_run, m
     assert csv_proof.started_of("zz") is None, "the proof of the earlier run does not speak for this one"
 
 
+def _no_number(sid):
+    from econdl import _resolve
+    raise _resolve.NoNumbers(f"{sid}: no number", periods=2)
+
+
+@pytest.mark.parametrize("workers", ["1", "4"])
+def test_a_series_without_a_number_is_no_error_and_the_proof_names_it(core_run, monkeypatch, capsys, workers):
+    """Its debt could never be cleared: the id counted as an error, so no whole run made a proof."""
+    monkeypatch.setattr(dc, "_series_csv_bytes", lambda sid: BODY if sid == "zz:a" else _no_number(sid))
+    store = Store()
+    core_run(store, "--only", "all", "--workers", workers)
+    assert list(store.put) == ["series/zz%3Aa.csv"], "no CSV without a number"
+    assert csv_proof.started_of("zz") and csv_proof.no_number_of("zz") == ["zz:b"]
+    assert "written 1, left alone as told 0, not written 0, without a published number 1" in capsys.readouterr().out
+    core_run(Store(), "--dry-run")
+    assert "derived 1, unresolvable 0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("workers", ["1", "4"])
+def test_a_real_error_beside_it_still_gives_no_proof(core_run, monkeypatch, workers):
+    monkeypatch.setattr(dc, "_catalog_ids", lambda limit, source: [(f"zz:{k}", "zz") for k in "abc"])
+    monkeypatch.setattr(dc, "_series_csv_bytes", lambda sid: {"zz:a": lambda s: BODY, "zz:b": _no_number}.get(
+        sid, lambda s: 1 / 0)(sid))
+    with pytest.raises(SystemExit, match="NOT COMPLETE"):
+        core_run(Store(), "--only", "all", "--workers", workers)
+    assert csv_proof.started_of("zz") is None
+    with open(csv_proof.missing_path("zz"), encoding="utf-8") as f:
+        assert f.read() == "zz:c\n"
+
+
+def test_a_source_that_shows_no_number_at_all_gives_no_proof(core_run, monkeypatch, capsys):
+    monkeypatch.setattr(dc, "_series_csv_bytes", _no_number)
+    core_run(Store(), "--only", "all")
+    assert csv_proof.started_of("zz") is None, "nothing was written: a fault of the reader looks the same"
+    assert "NO PROOF" in capsys.readouterr().out
+    assert not os.path.exists(csv_proof.proof_path("zz")), "and no file says so"
+    with open(csv_proof.proof_path("zz"), "w", encoding="utf-8") as f:
+        json.dump({"source": "zz", "started": EARLY, "owed": 2, "written": 0, "no_number": ["zz:a", "zz:b"]}, f)
+    assert csv_proof.started_of("zz") is None, "a file that shows no written CSV is no proof either"
+
+
 @pytest.mark.parametrize("part", [(), ("--allow-stale-mirror",), ("--only", "all", "--shard", "0/1"),
                                   ("--only", "all", "--skip-existing")])
 def test_a_part_of_the_source_or_a_sample_of_the_files_leaves_no_proof(core_run, part):

@@ -110,7 +110,7 @@ def test_apply_refuses(rig, monkeypatch, case):
         plan.write_text(plan.read_text(encoding="utf-8")[:-3], encoding="utf-8", newline="\n")
     if case == "twice":
         plan.write_text(plan.read_text(encoding="utf-8") + "\t".join(PLAN[0]) + "\n", encoding="utf-8", newline="\n")
-    with pytest.raises(SystemExit, match="REFUSING"):
+    with pytest.raises(SystemExit, match="names a series twice" if case == "twice" else "REFUSING"):
         if case in ("sha", "nosha"):
             sha = ["--plan-sha256", "0" * 64] if case == "sha" else []
             rd.main(["--plan", str(plan), "--apply", "--expect-rows", n, *sha])

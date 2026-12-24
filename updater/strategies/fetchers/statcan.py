@@ -669,6 +669,7 @@ def _key_overlap(stored_path, new_path):
             f"SELECT count(*) FROM (SELECT DISTINCT series_key FROM read_parquet('{a}') "
             f"INTERSECT SELECT DISTINCT series_key FROM read_parquet('{b}'))").fetchone()[0]
     finally:
+        con.interrupt()
         con.close()
     return int(total), int(both)
 

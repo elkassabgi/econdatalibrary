@@ -348,21 +348,28 @@ def forget(source: str) -> None:
             os.remove(p)
 
 
-def finish(source: str, tool: str, started: str, owed, written, skipped=(), whole: bool = False) -> int:
+def finish(source: str, tool: str, started: str, owed, written, skipped=(), whole: bool = False, no_number=()) -> int:
     """Compare the ids that were owed with the ids that were written. 1: some are missing, and a file names them.
 
     skipped: ids that the operator told the run to leave alone (--skip-existing). They are not missing, but nothing is
     proved about them. whole: `owed` holds every catalogued id of the source, and each file that the run read
     is the stored one. Only a whole run without a missing or skipped id leaves the proof file. Any other run removes an
-    earlier one: it wrote CSVs that the earlier run does not speak for."""
+    earlier one: it wrote CSVs that the earlier run does not speak for.
+
+    no_number: ids whose stored rows all have a mark in place of a number (econdl._resolve.NoNumbers). There is no CSV to
+    write, so they are not missing. The proof names them, and the clear of the debt has the next pass look at them: only
+    a pass can mark the catalogue row, and until then the API can serve an older CSV. A run that wrote nothing at all
+    proves nothing."""
     from updater import state                                          # noqa: PLC0415
     owed, written = set(owed), set(written)
     left = owed - written
-    missing = sorted(left - set(skipped))
+    none = left & set(no_number)
+    missing = sorted(left - none - set(skipped))
     print(f"count {source}: owed {len(owed):,}, written {len(owed) - len(left):,}, left alone as told "
-          f"{len(left) - len(missing):,}, not written {len(missing):,}", flush=True)
+          f"{len(left) - len(none) - len(missing):,}, not written {len(missing):,}"
+          + (f", without a published number {len(none):,} (e.g. {sorted(none)[:3]})" if none else ""), flush=True)
     os.makedirs(PROOF_DIR, exist_ok=True)
-    proved = bool(whole and owed and not left)
+    proved = bool(whole and owed & written and left == none)
     if not proved:
         forget(source)
     if missing or not owed:
@@ -371,15 +378,20 @@ def finish(source: str, tool: str, started: str, owed, written, skipped=(), whol
         print(f"NOT COMPLETE: {source} keeps its debt. The ids are in {missing_path(source)}, e.g. {missing[:3]}",
               flush=True)
         return 1
+    if whole and none and not owed & written:
+        print(f"NO PROOF: no CSV of {source} was written, and no series has a number. A fault of the reader looks the same: "
+              f"{source} keeps its debt", flush=True)
     if proved:
         tmp = f"{proof_path(source)}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"source": source, "tool": tool, "started": started, "finished": state.now_utc(),
-                       "owed": len(owed), "written": len(owed)}, f)
+                       "owed": len(owed), "written": len(owed) - len(none),
+                       **({"no_number": sorted(none)} if none else {})}, f)
         os.replace(tmp, proof_path(source))
         if os.path.exists(missing_path(source)):
             os.remove(missing_path(source))                            # of an earlier run; a list does not remove it
-        print(f"every catalogued CSV of {source} is written from the stored files: {proof_path(source)}", flush=True)
+        print(f"every catalogued CSV of {source} that has a number is written from the stored files: {proof_path(source)}",
+              flush=True)
     return 0
 
 
@@ -388,8 +400,18 @@ def started_of(source: str, path: "str | None" = None) -> "str | None":
     try:
         with open(path or proof_path(source), encoding="utf-8") as f:
             p = json.load(f)
-        if p["source"] == source and p["written"] == p["owed"] > 0 and p["started"]:
+        if (p["source"] == source and p["written"] > 0 and p["written"] + len(p.get("no_number") or ()) == p["owed"]
+                and p["started"]):
             return str(p["started"])
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None
+
+
+def no_number_of(source: str, path: "str | None" = None) -> list:
+    """The ids that the proof file names as without a published number. Ask started_of() first."""
+    try:
+        with open(path or proof_path(source), encoding="utf-8") as f:
+            return list(json.load(f).get("no_number") or ())
+    except FileNotFoundError:
+        return []

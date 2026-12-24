@@ -151,26 +151,29 @@ def _series_csv_to_file_sorted(series_id: str, out_path: str) -> int:
     plain_q = plain.replace("\\", "/").replace("'", "''")
     try:
         con = _ddb.connect()
-        # Deliberately small so many sorts can run at once without their limits summing
-        # past the machine, and so each spills to disk rather than pushing its in-memory
-        # sort as far as it can.
-        con.execute("SET memory_limit='3GB'")
-        con.execute("PRAGMA threads=2")
-        con.execute("SET preserve_insertion_order=false")
-        # Every connection MUST get its OWN spill directory. DuckDB names its external-sort
-        # spill file `duckdb_temp_storage_DEFAULT-<n>.tmp`, and that name is identical in
-        # every process, so pointing them all at one shared temp dir makes concurrent sorts
-        # fight over the same file: the loser raises "Access is denied" on Windows, and the
-        # same collision inside one multi-threaded process is a native crash with no
-        # traceback. That crash is what cost hours of wrong guesses at memory limits, the
-        # S3 client and the table itself - none of which were ever the cause.
-        con.execute("SET temp_directory='%s'" % _duck_spill_dir())
-        copied = con.execute(
-            f'COPY (SELECT {key_expr} AS series_id, obs_date, value '
-            f"FROM read_parquet({src}) WHERE {where} "
-            f"ORDER BY {order_expr}, obs_date) "
-            f"TO '{plain_q}' (FORMAT CSV, HEADER, DELIMITER ',')").fetchone()
-        con.close()
+        try:
+            # Deliberately small so many sorts can run at once without their limits summing
+            # past the machine, and so each spills to disk rather than pushing its in-memory
+            # sort as far as it can.
+            con.execute("SET memory_limit='3GB'")
+            con.execute("PRAGMA threads=2")
+            con.execute("SET preserve_insertion_order=false")
+            # Every connection MUST get its OWN spill directory. DuckDB names its external-sort
+            # spill file `duckdb_temp_storage_DEFAULT-<n>.tmp`, and that name is identical in
+            # every process, so pointing them all at one shared temp dir makes concurrent sorts
+            # fight over the same file: the loser raises "Access is denied" on Windows, and the
+            # same collision inside one multi-threaded process is a native crash with no
+            # traceback. That crash is what cost hours of wrong guesses at memory limits, the
+            # S3 client and the table itself - none of which were ever the cause.
+            con.execute("SET temp_directory='%s'" % _duck_spill_dir())
+            copied = con.execute(
+                f'COPY (SELECT {key_expr} AS series_id, obs_date, value '
+                f"FROM read_parquet({src}) WHERE {where} "
+                f"ORDER BY {order_expr}, obs_date) "
+                f"TO '{plain_q}' (FORMAT CSV, HEADER, DELIMITER ',')").fetchone()
+        finally:
+            con.interrupt()                  # close() waits for the threads of a stopped query
+            con.close()
         # ZERO ROWS IS A REFUSAL, MEASURED FROM THE COPY ITSELF. COPY ... HEADER writes the header
         # even when nothing matched, so the file is never empty and the old `getsize == 0` test
         # could not fire: a mis-named file (flow column naming another flow) or a mis-cased id on a
@@ -388,7 +391,7 @@ def _series_csv_bytes(series_id: str) -> bytes:
             n = n or 0
         if n > _MAX_ROWS:
             raise TooLarge(f"{n:,} rows > {_MAX_ROWS:,}; use the streaming path")
-    table = _resolve.read_native(res)
+    table = _resolve.csv_rows(res, _resolve.read_native(res))
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")   # match the dev shim / Worker byte-for-byte
     if res.tidy_ok:
@@ -1403,6 +1406,7 @@ def main() -> None:
         rows = _apply_only(rows, a.only)
         owed = _only_ids(a.only)
 
+    from econdl._resolve import NoNumbers                              # noqa: PLC0415
     if a.dry_run:
         ok = miss = 0
         diffs = 0
@@ -1443,6 +1447,9 @@ def main() -> None:
                     except OSError:
                         pass
                 continue
+            except NoNumbers as e:
+                print(f"  NO CSV {str(e)[:160]}")
+                continue
             except Exception as e:  # store-coverage gaps error loudly, never silently skipped
                 miss += 1
                 print(f"  SKIP(unresolvable) {sid}: {str(e)[:80]}")
@@ -1478,10 +1485,10 @@ def main() -> None:
                                  os.path.abspath(_resolve.default_data_root()), a.missing_here_ok)
     # PLAN STEP 1: the CSV store - R2 before T0, the self-hosted blob store after it (never LocalBlob,
     # R1200). Its R2 client's pool is sized to the workers: botocore's default of 10 caps any worker count
-    # at ~10 concurrent PUTs (tools/_derive_bea_bulk.py measured it).
+    # at ~10 concurrent PUTs (measured with a bulk upload of bea).
     from updater import blob as _blob                                  # noqa: PLC0415
     store = _blob.csv_store(a.bucket, pool=(a.workers + 4) if a.workers > 8 else None)
-    written, left_alone = set(), set()
+    written, left_alone, no_number = set(), set(), set()
 
     if a.shard:
         try:
@@ -1592,6 +1599,8 @@ def main() -> None:
                 _derive_and_put(store, key, sid)
             except _PutFailed as e:
                 return ("put_failed", sid, str(e)[:160])
+            except NoNumbers:
+                return ("no_number", sid, None)
             except Exception as e:                           # noqa: BLE001
                 return ("miss", sid, str(e)[:80])
             return ("put", sid, None)
@@ -1608,6 +1617,8 @@ def main() -> None:
                         if kind == "put":
                             up += 1
                             written.add(sid)
+                        elif kind == "no_number":
+                            no_number.add(sid)           # nothing to write, and no error: finish() counts it
                         elif kind == "put_failed":
                             put_failed += 1
                             print(f"  PUT FAILED {sid}: {err}", flush=True)
@@ -1630,6 +1641,9 @@ def main() -> None:
             except _PutFailed as e:
                 put_failed += 1
                 print(f"  PUT FAILED {sid}: {str(e)[:160]}")
+                continue
+            except NoNumbers:
+                no_number.add(sid)                           # nothing to write, and no error: finish() counts it
                 continue
             except Exception as e:                           # noqa: BLE001
                 miss += 1
@@ -1666,7 +1680,8 @@ def main() -> None:
     # A proof needs EVERY file compared, and only the --only check does that: a run without --only looks at a sample.
     part = bool(a.limit or a.shard or not a.only or moved or (proof is not None and proof.vouched))
     short = [src for src, ids in sorted(by_src.items()) if csv_proof.finish(
-        src, "core.derive_csv", started, ids, written, left_alone, whole=not part and ids >= all_of.get(src, {None}))]
+        src, "core.derive_csv", started, ids, written, left_alone, whole=not part and ids >= all_of.get(src, {None}),
+        no_number=no_number)]
     if put_failed:
         # an upload failure fails the run: the store did not take what was derived (R1211)
         raise SystemExit(f"{put_failed:,} derived CSV(s) could not be written to the store - re-run them")

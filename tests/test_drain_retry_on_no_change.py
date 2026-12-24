@@ -631,6 +631,22 @@ def test_a_served_by_lane_source_does_not_drain(rig):
     assert rig.derived == [] and set(rig.queue("statcan")) == set(ids)
 
 
+def test_a_batch_served_source_is_never_drained_per_id(rig, capsys):
+    """usda's CSVs are one batch (updater/usda_csv_batch.py): neither drain may take its ids (PR #346, R2299)."""
+    ids = _ids(2, "usda")
+    rig.seed("usda", ids)
+    q0 = rig.queue("usda")
+
+    class Unit:
+        source_id = key = "usda"
+    s = orchestrate._drain_csv_retry_queue(Unit(), None, rig.state)
+    assert (s["queued"], s["attempted"], s["cleared"], s["still_queued"]) == (2, 0, 0, 2)
+    assert "none attempted" in capsys.readouterr().out
+    assert orchestrate._drain_leftover_retries({"usda": [Unit()]}, None, rig.state) == []
+    assert "never drained here: usda" in capsys.readouterr().out
+    assert rig.derived == [] and rig.queue("usda") == q0
+
+
 def test_a_cloud_runner_does_not_drain(rig, monkeypatch, capsys):
     monkeypatch.setenv("AQUEDUCT_RUN_LOCATION", "cloud")
     rig.seed(SRC, _ids(2))
