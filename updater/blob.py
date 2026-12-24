@@ -41,7 +41,7 @@ import pyarrow.parquet as pq
 
 from core.atomic import to_disk
 
-from .errors import StoreFileUnreadable
+from .errors import DefinitiveError, StoreFileUnreadable
 from .notes import STORE_UNREADABLE_NOTE
 
 # ---------------------------------------------------------------------------
@@ -226,7 +226,20 @@ def read_metadata(path: str):
     return pq.read_metadata(path)
 
 
+def refuse_twin_name(path: str) -> None:
+    """Raise when the disk has a file at `path` whose name differs only in capital letters.
+
+    R2 keeps "AL.parquet" and "Al.parquet" as two objects. A Windows disk opens the same file for both, so a write of the
+    second name would replace or extend the data of the first (WID lists the countries AL and Al, 2026-12-24)."""
+    if os.path.exists(path):
+        have, name = os.path.basename(os.path.realpath(path)), os.path.basename(path)
+        if have != name and have.lower() == name.lower():
+            raise DefinitiveError(f"NAME REFUSED: {name} and the stored {have} differ only in capital letters and are one file on "
+                                  "this disk; nothing was written")
+
+
 def write_table_atomic(path: str, table, compression: str = "zstd") -> None:
+    refuse_twin_name(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     # Per-process+per-call unique temp name so two concurrent writers (different
     # runners/threads) can never clobber each other's in-progress temp file.
@@ -335,6 +348,7 @@ def write_bytes_atomic(path: str, data: bytes) -> None:
     """Atomic publish of a non-parquet sidecar, R2-routed (tmp + os.replace locally,
     single PUT on R2; the local file doubles as the scratch-store mirror, same
     contract as write_table_atomic)."""
+    refuse_twin_name(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
@@ -450,6 +464,7 @@ def commit_local_file(tmp_path: str, path: str) -> None:
     it, then under r2 the same single put_atomic of the file's bytes (so the object keeps a
     single-part ETag). Above _SINGLE_PUT_MAX_BYTES it streams a multipart upload instead.
     """
+    refuse_twin_name(path)
     _to_disk(tmp_path)
     for attempt in range(6):
         try:
@@ -634,6 +649,7 @@ class LocalBlob:
 
     def put_atomic(self, key: str, data: bytes, *, plain: bool = False) -> None:   # local files: bytes as given
         p = self._path(key)
+        refuse_twin_name(p)
         d = os.path.dirname(p)
         if d:
             os.makedirs(d, exist_ok=True)
@@ -656,6 +672,7 @@ class LocalBlob:
         p = self._path(key)
         if os.path.abspath(p) == os.path.abspath(src_path):
             return
+        refuse_twin_name(p)
         d = os.path.dirname(p)
         if d:
             os.makedirs(d, exist_ok=True)

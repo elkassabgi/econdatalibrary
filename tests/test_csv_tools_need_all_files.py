@@ -86,6 +86,7 @@ GIVES_NO_FILE_TO_A_CSV = {
     ("tools/derive_csv_bulk.py",
      "if os.path.isdir(cand) and any((f.endswith('.parquet') for _dp, _dn, fs in os.walk(cand) for f in fs)):"):
         "which of the two roots has the source",
+    ("tools/publish_bea_regional.py", "if os.path.exists(a.out) and os.listdir(a.out):"): "prepare asks if its output folder is empty",
 }
 
 

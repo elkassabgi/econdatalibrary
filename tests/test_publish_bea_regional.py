@@ -13,7 +13,7 @@ import pytest
 
 from core import sync_catalog_d1 as S
 from core.catalog_sync_manifest import Manifest
-from core import catalog_path, cutover
+from core import catalog_path, csv_proof, cutover
 from tools import fetch_bea_regional_api as F
 from tools import publish_bea_regional as P
 from tools.build_bea_regional import sha256
@@ -513,6 +513,8 @@ def live(place, monkeypatch):
     monkeypatch.setattr(S, "execute_plans", lambda plans: r2.sent.extend(f for _, _, files in plans for f in files))
     monkeypatch.setattr(S, "execute_remote", lambda files, **k: r2.sent.extend(files))
     monkeypatch.setattr(P, "_tell_manifest", lambda S, what: None)
+    r2.asked = []
+    monkeypatch.setattr(csv_proof, "refuse_missing", lambda names, bucket, root: r2.asked.append((names, bucket, root)))
 
     def ask(sql):
         n = r2.old if r2.old is not None else sqlite3.connect(copy / "catalog.db").execute(sql).fetchone()[0]
@@ -538,6 +540,18 @@ def test_live_before_the_switch(place, live, capsys):
     assert live.main("old-out", "--expect", "4") == 0
     assert len(live.sent) == n, "D1 got the old rows once"
     assert "ids that begin with bea and a digit: 2, here and in D1" in capsys.readouterr().out
+
+
+def test_a_store_file_that_is_not_here_stops_the_csvs_before_the_first_one(place, live, monkeypatch):
+    assert live.main("store") == 0
+
+    def missing(names, bucket, root):
+        live.asked.append((names, bucket, root))
+        raise SystemExit(2)
+    monkeypatch.setattr(csv_proof, "refuse_missing", missing)
+    with pytest.raises(SystemExit):
+        live.main("csvs")
+    assert live.asked == [(["bea"], "econ-data", config.DATA_ROOT)] and not [k for k in live.files if k.startswith("series/")]
 
 
 def test_another_file_on_r2_is_saved_and_never_written_over(place, live):

@@ -137,7 +137,7 @@ def make(ds: str, source: str, window: bool = False, disk: bool = False):
         tbl = pa.table({"series_key": pa.array(rows_k, pa.string()),
                         "obs_date": pa.array(rows_d, pa.date32()),
                         "value": pa.array(rows_v, pa.float64())})
-        merge.merge_and_write(path, tbl, mode="merge", dedup_keys=list(DEDUP))
+        merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=list(DEDUP))
         after = blob.row_count(path)
         tally.added_unit(max(0, after - before))
         cursors = {}

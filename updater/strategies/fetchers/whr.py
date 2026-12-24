@@ -181,7 +181,7 @@ def update(unit, since) -> Result:
     tbl = pa.table({"series_key": pa.array(keys, pa.string()),
                     "obs_date": pa.array(dates, pa.date32()),
                     "value": pa.array(vals, pa.float64())})
-    n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+    n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
     tally.added_unit(max(0, n - before), "fig21")
     print(f"[whr] WHR{ed}: parsed {len(keys):,} obs / {len(set(keys)):,} series from the "
           f"primary workbook ({url}); store now {n:,} rows", flush=True)

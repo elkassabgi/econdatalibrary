@@ -125,14 +125,14 @@ def _measured_merge(path: str, fresh, mark: OwedMark, prior: dict, owed_keys):
         raise TransientError(f"{mark.source}: the owed mark could not be stored - nothing merged, existing data kept")
     try:
         try:
-            n_rows, _, changed = merge.merge_and_write(path, fresh, mode="merge", dedup_keys=DEDUP,
+            n_rows, _, changed = merge.merge_and_write(path, fresh, mode="merge", whole=True, dedup_keys=DEDUP,
                                                        report_changed_keys=True,
                                                        changed_keys_cap=max(fresh.num_rows, 1))
         except ValueError as e:
             if not str(e).startswith("report_changed_keys refused"):
                 raise
             print(f"[imf_direct] {mark.source}: {e} - plain merge, every key handed over", flush=True)
-            n_rows, _ = merge.merge_and_write(path, fresh, mode="merge", dedup_keys=DEDUP)
+            n_rows, _ = merge.merge_and_write(path, fresh, mode="merge", whole=True, dedup_keys=DEDUP)
             changed = None
     except DefinitiveError:
         mark.restore(prior)                                  # merge refuses before it writes: nothing published
@@ -358,7 +358,7 @@ def _run(flow: str, agency: str, source_id: str, measured: bool) -> Result:
                 raise DefinitiveError(f"{source_id}: {hold.note(hold.place(pin, str(e), refused=True))}") from e
         n_rows, changed = _measured_merge(path, fresh, mark, prior, owed_keys)
     else:
-        n_rows, _ = merge.merge_and_write(path, fresh, mode="merge", dedup_keys=DEDUP)
+        n_rows, _ = merge.merge_and_write(path, fresh, mode="merge", whole=True, dedup_keys=DEDUP)
     tbl = blob.read_table(path)
     added = max(0, tbl.num_rows - before)
     if measured and not added and (changed is None or changed):

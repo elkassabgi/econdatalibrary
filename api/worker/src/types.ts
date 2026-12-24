@@ -184,6 +184,7 @@ export interface CountRow {
 
 export interface SeriesIdRow {
   series_id: string;
+  by_year?: number;      // 1 = the row has the mark of src/yearFiles.ts
 }
 
 // --- response-shape helpers ------------------------------------------------
