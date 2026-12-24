@@ -69,6 +69,9 @@ WORKERS = 16
 MAX_FAILED = 50           # a store that refuses this many PUTs refuses the rest too: stop
 POLL_S = 1.0
 _FRAME = struct.Struct(">IQ")
+# Windows answers PermissionError while another program holds a file that was just written (a virus scan is one). Seen
+# 2026-12-24 on a busy computer: the pass could not open a segment that its render had just finished, and the batch ended.
+HELD_WAITS_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.0, 6.0, 12.0)
 
 
 @dataclass
@@ -113,17 +116,28 @@ def _parts(store_dir: str) -> list:
     return glob.glob(os.path.join(store_dir, "**", "*.parquet"), recursive=True)
 
 
+def _when_free(do, *a, **k):
+    """do(*a, **k), tried again while another program holds the file. One that stays held still raises, after ~24 s."""
+    for w in (*HELD_WAITS_S, None):
+        try:
+            return do(*a, **k)
+        except PermissionError:
+            if w is None:
+                raise
+            time.sleep(w)
+
+
 # ------------------------------------------------------------------ the receipt and the list of finished tables
 def _replace_text(path: str, text: str) -> None:
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
-    os.replace(tmp, path)
+    _when_free(os.replace, tmp, path)
 
 
 def read_receipt(store_dir: str) -> dict | None:
     try:
-        with open(os.path.join(store_dir, RECEIPT), encoding="utf-8") as fh:
+        with _when_free(open, os.path.join(store_dir, RECEIPT), encoding="utf-8") as fh:
             r = json.load(fh)
         return r if isinstance(r, dict) else None
     except (OSError, ValueError):
@@ -152,7 +166,7 @@ def read_done(store_dir: str, fp: str | None, target: str) -> list:
     """The finished tables of exactly these parts in exactly this store; [] for a list of anything else. A last line
     that a kill cut short is left out: its table is rendered again."""
     try:
-        with open(os.path.join(store_dir, DONE), encoding="utf-8") as fh:
+        with _when_free(open, os.path.join(store_dir, DONE), encoding="utf-8") as fh:
             lines = fh.read().split("\n")
     except (OSError, UnicodeDecodeError):
         return []
@@ -176,7 +190,7 @@ def write_done(store_dir: str, fp: str, target: str, ids) -> None:
 
 
 def _append_done(store_dir: str, ids: list) -> None:
-    with open(os.path.join(store_dir, DONE), "a", encoding="utf-8", newline="\n") as fh:
+    with _when_free(open, os.path.join(store_dir, DONE), "a", encoding="utf-8", newline="\n") as fh:
         fh.write("".join(json.dumps(s) + "\n" for s in ids))
         fh.flush()
         os.fsync(fh.fileno())
@@ -198,7 +212,7 @@ def write_segments(work: str, tables, stats: dict, keep_going) -> None:
         if fh is None:
             return
         fh.close()
-        os.replace(seg_path(work, n) + ".tmp", seg_path(work, n))
+        _when_free(os.replace, seg_path(work, n) + ".tmp", seg_path(work, n))
         n, count, size, fh = n + 1, 0, 0, None
         while True:
             if not keep_going():
@@ -223,7 +237,7 @@ def write_segments(work: str, tables, stats: dict, keep_going) -> None:
 
 def read_segment(path: str) -> list:
     out = []
-    with open(path, "rb") as fh:
+    with _when_free(open, path, "rb") as fh:
         while head := fh.read(_FRAME.size):
             a, b = _FRAME.unpack(head)
             name, body = fh.read(a), fh.read(b)
@@ -395,7 +409,7 @@ def _run(store_dir: str, store, fp: str, target: str, work: str, limit_min: floa
                     _append_done(store_dir, undated)
                     last, undated = undated[-1] if undated else last, []
                 got += len(tables)
-                os.remove(path)
+                _when_free(os.remove, path)
                 n += 1
                 step(f"csv batch part {n}: {got:,} tables read, {len(failed):,} failed, "
                      f"{(time.monotonic() - t0) / 60.0:.0f} min")
@@ -407,7 +421,7 @@ def _run(store_dir: str, store, fp: str, target: str, work: str, limit_min: floa
                 if rc != 0:
                     why = f"the render ended with exit code {rc}"
                 else:
-                    with open(os.path.join(work, "end.json"), encoding="utf-8") as fh:
+                    with _when_free(open, os.path.join(work, "end.json"), encoding="utf-8") as fh:
                         end = json.load(fh)
                     if (end["segments"], end["tables"]) != (n, got):
                         why = f"the render says {end['tables']:,} tables, {got:,} were read"
