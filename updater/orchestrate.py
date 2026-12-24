@@ -2636,7 +2636,7 @@ def _settle_csv_batch(unit, res, store, before: dict) -> None:
     new = {s: why for s, why in b["owed"].items() if s not in rows}
     stray = sorted(set(rows) - set(b["written"]) - set(b["owed"]))
     if stray:                                       # no drain can pay them: said, for a person
-        print(f"[orchestrator] {unit.key}: {len(stray):,} queued id(s) have no table in this dump and stand "
+        print(f"[orchestrator] {unit.key}: {len(stray):,} queued id(s) were not seen in this dump and stand "
               f"(first: {stray[0]})", flush=True)
     if new:
         store.enqueue_csv_retry(unit.source_id, list(new), new)

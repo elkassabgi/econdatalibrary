@@ -1865,7 +1865,7 @@ def update(unit, since) -> Result:
                          merged_rows=res.merged_rows, cursor_cap_hit=res.cursor_cap_hit,
                          changed_keys=res.changed_keys, window_stop=res.window_stop,
                          build_receipt=res.build_receipt, turn_end_ts=res.turn_end_ts,
-                         error=msg)
+                         csv_batch=res.csv_batch, error=msg)
         elif deferred:
             res = dataclasses.replace(res, error="; ".join(x for x in (res.error, msg) if x))
     if carried and res.status == "no_change":

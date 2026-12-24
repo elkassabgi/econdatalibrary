@@ -747,7 +747,7 @@ def test_the_settlement_pays_and_books_and_names_what_nobody_can_pay(queue, caps
     rows = queue([CORN], {OATS: "new", HAY: "why"})
     assert set(rows) == {OATS, HAY, RYE} and rows[HAY][1] == "why"
     assert rows[OATS] == ("2026-08-23", "old"), "a debt keeps its age"
-    assert f"1 queued id(s) have no table in this dump and stand (first: {RYE})" in capsys.readouterr().out
+    assert f"1 queued id(s) were not seen in this dump and stand (first: {RYE})" in capsys.readouterr().out
     unit = types.SimpleNamespace(source_id="usda", key="usda/_all")
     orchestrate._settle_csv_batch(unit, types.SimpleNamespace(csv_batch=None), queue.st, {})
     assert len(queue.st.csv_retries("usda")) == 3
