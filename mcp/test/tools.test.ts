@@ -557,6 +557,18 @@ test("no published values: the metadata starts with the sentence; other series d
     assert.match(r.text, /^\{/);
   }
 });
+test("no published values: a manifest without a URL offers no download; with one it does", async () => {
+  const unresolved = [{ id: "bea:X", reason: `no_published_values: ${SENTENCE} (HTTP 404 on direct fetch)` }];
+  stub({ "/v1/bundle": () => json({ "econdl:resource_url_count": 0, resources: [], "econdl:unresolved": unresolved }) });
+  let r = await call("get_econ_bundle_manifest", { ids: ["bea:X"] });
+  assert.match(r.text, /- bea:X: no_published_values: BEA withholds all values of this series/);
+  assert.match(r.text, /There is nothing to download in this manifest\.$/);
+  assert.doesNotMatch(r.text, /Fetch each URL|curl|API key/i);
+  stub({ "/v1/bundle": () => json({ "econdl:resource_url_count": 1, resources: [{ name: "bls", path: ["/v1/series/bls%3AX.csv"] }], "econdl:unresolved": unresolved }) });
+  r = await call("get_econ_bundle_manifest", { ids: ["bea:X", "bls:X"] });
+  assert.match(r.text, /Fetch each URL with the key/);
+  assert.doesNotMatch(r.text, /nothing to download/);
+});
 test("dates: an entry without dates says so, one missing date stays a '?', and a full range is unchanged", async () => {
   const row = { title: "T", license_id: "x" };
   stub({ "/v1/catalog": () => json({ total: 3, results: [

@@ -614,7 +614,8 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       blocks.join("\n\n") +
       (unresolved.length ? `\n\nNot resolved (reported, never dropped):\n` +
         unresolved.slice(0, 50).map((x) => `- ${x.id}: ${x.reason}`).join("\n") : "") +
-      `\n\n${keyNote(true)}\nFetch each URL with the key, e.g. curl --compressed -H "X-API-Key: $ELKASSABGIDATA_KEY" -o <file>.csv "<url>".`);
+      (res.some((x) => x.path.length) ? `\n\n${keyNote(true)}\nFetch each URL with the key, e.g. curl --compressed -H "X-API-Key: $ELKASSABGIDATA_KEY" -o <file>.csv "<url>".`
+        : "\n\nThere is nothing to download in this manifest."));
   });
 
   // ═════════════════ HF DATA LIBRARY ═════════════════
