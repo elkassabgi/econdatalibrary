@@ -15,10 +15,11 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow, SourceRow, LicenseRow, LastUpdateRow } from "./types.ts";
+import { unknownOrReplaced } from "./replacedIds.ts";
 import { seriesNote, seriesWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } from "./sql.ts";
 import { noValuesDetail } from "./noValues.ts";
-import { json, notFound, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
+import { json, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
 import { datesNote } from "./datesNote.ts";
 
 interface SeriesMeta {
@@ -33,7 +34,7 @@ interface SeriesMeta {
 
 export async function handleMetadata(seriesId: string, env: Env, lang = "en"): Promise<Response> {
   const series = await dbForSeries(env, seriesId).prepare(SELECT_SERIES).bind(seriesId).first<SeriesRow>();
-  if (!series) return notFound(seriesId);
+  if (!series) return unknownOrReplaced(seriesId, env);
 
   const source = sourceOf(seriesId);
   const srcRow = await env.CATALOG.prepare(SELECT_SOURCE).bind(source).first<SourceRow>();
