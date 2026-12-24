@@ -4,6 +4,7 @@ import importlib.util
 import os
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from core import pxweb
@@ -95,3 +96,47 @@ def test_the_job_judges_the_labels_in_their_own_list():
     j = table(["1986-1987"], [1], ("0301",))
     j["dimension"]["Tid"]["category"]["label"] = {"1986-1987": "1986/1987"}
     assert job.parse_jsonstat2(j, "T", "Tid") == [(key("0301"), dt.date(1986, 12, 31), 1.0)]
+
+
+def test_a_whole_pass_stores_the_final_year_and_a_new_span_in_their_series(monkeypatch, tmp_path):
+    """update() itself, with the publisher's answers made here. Stored: the provisional 2024 and the span 2024-2025 of another table."""
+    lists = {"AaYear": ["2023", "2024"], "AaSpan": ["2023-2024", "2024-2025", "2024-2026"]}
+    old = [("SSB:AaYear:Region=0301:ContentsCode=Felt", 2023), ("SSB:AaYear:Region=0301:ContentsCode=Felt:period_mark=Forel\u00f8pig", 2024),
+           ("SSB:AaSpan:Region=0301:ContentsCode=Felt", 2023), ("SSB:AaSpan:Region=0301:ContentsCode=Felt:period_mark=2024-2025", 2024)]
+    monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
+    monkeypatch.setattr(ssb.config, "source_dir", lambda source: str(tmp_path))
+    monkeypatch.setattr(ssb, "_load_catalog", lambda out_dir: [{"id": t} for t in lists])
+    monkeypatch.setattr(ssb, "_group_of", lambda tid: "Aa")
+    monkeypatch.setattr(ssb, "RATE", 0)
+    pq.write_table(pa.table({"series_key": [k for k, _ in old], "obs_date": [dt.date(y, 12, 31) for _, y in old], "value": [1.0] * 4}), tmp_path / "grp_Aa.parquet")
+    monkeypatch.setattr(ssb, "_get_meta", lambda sess, tid: {"variables": [
+        {"code": "Region", "values": ["0301"]}, {"code": "ContentsCode", "values": ["Felt"]}, {"code": "Tid", "time": True, "values": lists[tid]}]})
+    asked = {}
+
+    def post(sess, tid, body):
+        codes = asked[tid] = next(q for q in body["query"] if q["code"] == "Tid")["selection"]["values"]
+        return table(codes, [100 + lists[tid].index(c) for c in codes], ("0301",))
+    monkeypatch.setattr(ssb, "_post_data", post)
+    ssb.update(None, None)
+    assert asked == {"AaYear": ["2024"], "AaSpan": ["2024-2025", "2024-2026"]}
+    got = {(k, d.year): v for k, d, v in zip(*(pq.read_table(tmp_path / "grp_Aa.parquet").column(c).to_pylist() for c in ("series_key", "obs_date", "value")))}
+    assert got == {("SSB:AaYear:Region=0301:ContentsCode=Felt", 2023): 1.0, ("SSB:AaYear:Region=0301:ContentsCode=Felt:period_mark=Forel\u00f8pig", 2024): 1.0,
+                   ("SSB:AaYear:Region=0301:ContentsCode=Felt", 2024): 101.0, ("SSB:AaSpan:Region=0301:ContentsCode=Felt", 2023): 1.0,
+                   ("SSB:AaSpan:Region=0301:ContentsCode=Felt:period_mark=2024-2025", 2024): 101.0,
+                   ("SSB:AaSpan:Region=0301:ContentsCode=Felt:period_mark=2024-2026", 2024): 102.0}
+
+
+def test_a_tail_answer_with_one_of_two_spans_keeps_its_mark(monkeypatch, tmp_path):
+    """The pass gives the parser the whole list: an answer with "2024-2026" alone must not take the key without a mark."""
+    monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
+    monkeypatch.setattr(ssb.config, "source_dir", lambda source: str(tmp_path))
+    monkeypatch.setattr(ssb, "_load_catalog", lambda out_dir: [{"id": "AaSpan"}])
+    monkeypatch.setattr(ssb, "_group_of", lambda tid: "Aa")
+    monkeypatch.setattr(ssb, "RATE", 0)
+    pq.write_table(pa.table({"series_key": ["SSB:AaSpan:Region=0301:ContentsCode=Felt"], "obs_date": [dt.date(2023, 12, 31)], "value": [1.0]}), tmp_path / "grp_Aa.parquet")
+    monkeypatch.setattr(ssb, "_get_meta", lambda sess, tid: {"variables": [
+        {"code": "Region", "values": ["0301"]}, {"code": "ContentsCode", "values": ["Felt"]},
+        {"code": "Tid", "time": True, "values": ["2023-2024", "2024-2025", "2024-2026"]}]})
+    monkeypatch.setattr(ssb, "_post_data", lambda sess, tid, body: table(["2024-2026"], [7], ("0301",)))
+    ssb.update(None, None)
+    assert "SSB:AaSpan:Region=0301:ContentsCode=Felt:period_mark=2024-2026" in pq.read_table(tmp_path / "grp_Aa.parquet").column("series_key").to_pylist()
