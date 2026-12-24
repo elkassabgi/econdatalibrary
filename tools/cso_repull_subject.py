@@ -164,7 +164,7 @@ def _apply(a, out_dir, cur_path, stored, matrices, parquet, runs_needed) -> int:
     except (RuntimeError, OSError) as e:
         print(f"  ABORT: backup not proved ({e}) — refusing to delete the original.")
         return 1
-    blob.delete_store_object(parquet)
+    blob.delete_store_object(parquet, tool="cso_repull_subject", reason="to be fetched again")
     print(f"  backed up -> {where}, deleted {parquet if cutover.is_cut_over() else 'r2://' + blob._path_to_key(parquet)}")
     print(f"\n  NEXT: let the daily run proceed (~{runs_needed} run(s)), then re-check with\n"
           f"    python tools/audit_impossible_dates.py {'--local' if cutover.is_cut_over() else '--r2'} --source cso")

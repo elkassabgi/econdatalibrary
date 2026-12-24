@@ -153,7 +153,7 @@ def main() -> int:
             print(f"  ABORT: backup not proved ({e}) — refusing to delete the original.")
             return 1
         print(f"  backup verified ({where})")
-        blob.delete_store_object(path)
+        blob.delete_store_object(path, tool="repull_file", reason="to be fetched again")
         still = os.path.exists(path) if cutover.is_cut_over() else blob.exists(path)
         if still:
             print("  ABORT: object still present after delete — investigate before re-running.")

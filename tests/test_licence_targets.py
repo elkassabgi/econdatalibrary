@@ -182,7 +182,7 @@ def test_after_t0_the_removal_is_logged_before_the_first_change(live, monkeypatc
     monkeypatch.setattr(lt.Targets, "archive", archive_fails)
     with pytest.raises(OSError, match="archive disk"):
         retire_source.main(["foo", "--apply"])
-    assert [r["source"] for r in _log(tmp)] == ["foo"]
+    assert [r["source"] for r in _log(tmp)] == ["foo"], "and no line that it ended"
     assert _rows(tmp / "live" / "catalog.db")[0] != ["foo_direct:a"], "precondition: nothing else changed yet"
 
 
@@ -373,7 +373,10 @@ def test_after_t0_the_search_index_and_the_empty_folders_go_and_the_removal_is_l
     assert (store / "data" / "clean_full" / "foo_direct").exists()
     assert (store / "data").exists(), "never above the store's data folder"
     log = _log(tmp)
-    assert [(e["tool"], e["source"]) for e in log] == [("retire_source", "foo")] and log[0]["at"]
+    assert [(e["tool"], e["source"], e["what"]) for e in log] == [
+        ("retire_source", "foo", "retired: catalogue rows, series CSVs and store objects"),
+        ("retire_source", "foo", "retired and ended: store objects deleted")] and log[0]["at"]
+    assert lt.removed_csv_prefixes() == ["series/foo%3A"], "the second line says nothing new to a restore"
     assert delist_source_rows.main(["foo_direct", "--apply"]) == 0
     assert [(e["tool"], e["source"]) for e in _log(tmp)][-1] == ("delist_source_rows", "foo_direct")
 

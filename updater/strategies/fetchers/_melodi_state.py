@@ -326,7 +326,7 @@ def delete_chunk(path: str, *, flow: str, current_attempt: str | None) -> bool:
         return False
     kind = backend_kind()
     if kind == "r2" or kind == "local-post-t0":
-        blob.delete_store_object(path)                                 # R2 before T0; locked local after
+        blob.delete_store_object(path, tool="insee_melodi", reason="a chunk of an earlier attempt")   # R2 before T0; locked local after
     elif os.path.exists(path):
         os.remove(path)                                                # local pre-T0: tests only
     if kind == "r2" and os.path.exists(path):
