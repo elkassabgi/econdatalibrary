@@ -414,12 +414,13 @@ def test_many_single_series_use_the_merge_report_with_the_same_answer(settled, m
 @pytest.mark.parametrize("text", [False, True])
 def test_newest_dates_of_every_id_form(tmp_path, text):
     p = str(tmp_path / "ca.parquet")
-    days = ["2026-01-01", "2026-03-01", "2026-02-01"]
-    pq.write_table(pa.table({"series_id": ["CAA1", "CAA2", "CAB1"], "obs_date": pa.array(
+    days = ["2026-01-01", "2026-03-01", "2026-02-01", "2025-12-31", "2024-12-31"]
+    pq.write_table(pa.table({"series_id": ["CAA1", "CAA2", "CAB1", "CAB1", "CAA2"],
+                             "period": ["M01", "M03", "M02", "M13", "M13"], "obs_date": pa.array(
         days if text else [dt.date.fromisoformat(d) for d in days], pa.string() if text else pa.date32())}), p)
     assert B._newest_dates(p, {"CAA1", "CAZZ", "table:ca", "table:ca:other", "table:ca:CAA", "table:ca:CAB1",
-                               "table:ca:CAX"}) == {
-        "CAA1": days[0], "table:ca": days[1], "table:ca:other": days[1], "table:ca:CAA": days[1],
+                               "table:ca:CAX", "table:ca:other:CAA", "table:ca:other:CAA1"}) == {
+        "CAA1": days[0], "table:ca": days[1], "table:ca:other": days[3], "table:ca:other:CAA": days[4], "table:ca:CAA": days[1],
         "table:ca:CAB1": days[2]}
     assert B._newest_dates(str(tmp_path / "absent.parquet"), set()) == {}, "nothing asked, nothing read"
 

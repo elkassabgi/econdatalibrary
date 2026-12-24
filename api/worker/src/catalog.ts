@@ -300,8 +300,13 @@ export async function handleCatalog(url: URL, env: Env, withheld: Withheld): Pro
         results = own.slice(offset, offset + limit);
         total = own.length;
       } else await showTables(whSrc);
+      // an incomplete id: the ids that begin with it, by key range
+      if (total === 0) {
+        const range = idPrefixQuery(`bls:${blsId}`, new Set(["bls"]));
+        if (range) ({ results, total, lowerBound } = await idPrefixSearch(env, range, withheld, limit, offset));
+      }
     }
-    let ftsOk = total > 0;
+    let ftsOk = blsId !== null;
     if (!ftsOk) try {
       // COUNT FIRST, for the same reason as the global branch below: this SQL carries
       // LIMIT/OFFSET, so an offset past the last page returns zero rows LEGITIMATELY and the

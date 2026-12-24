@@ -60,7 +60,7 @@ BASE = "https://download.bls.gov/pub/time.series"
 # How many NEW ids one sync may add to a survey without a person: the larger of the two. PROVISIONAL: choose them again
 # when tools/bls_count.py has given the size of every survey.
 NEW_MAX, NEW_SHARE = 100, 0.02
-SHEET_ROWS = 1_048_575               # an Excel sheet without its header line: no NEW unit may be larger
+SHEET_ROWS = 1_048_000               # an Excel sheet with room for the citation lines: no NEW unit may be larger
 SAMPLE = 20                          # titles that a person reads before a survey becomes public
 
 GEO_COLS = ("area_code", "state_code", "region_code", "country_code", "msa_code", "fips_code", "division_code",

@@ -76,6 +76,16 @@ test("a series with its own row is found as before, without the note", async () 
   }
 });
 
+test("with source=bls an id is only looked up by key, also when nothing is found", async () => {
+  const w = world(), r = await w.ask("q=CUUR0000SA0XX&source=bls");
+  assert.equal(r.total, 0);
+  assert.ok(w.calls.length >= 3 && w.calls.every((c) => !/LIKE \?|MATCH/.test(c.sql)), JSON.stringify(w.calls));
+  assert.ok(w.calls.some((c) => c.binds.includes("bls:CUUR0000SA0XX") && c.binds.includes("bls:CUUR0000SA0XY")), "a key range");
+  const word = world();
+  await word.ask("q=onfarm&source=bls");
+  assert.ok(word.calls.some((c) => /LIKE \?/.test(c.sql)), "a word still finds a part of a title");
+});
+
 test("nothing is named for a word, an unknown survey, another source, or a table that is not shown", async () => {
   assert.equal("inside_table" in await world().ask("q=unemployment"), false);
   assert.equal("inside_table" in await world().ask("q=ZZUS010000000000000000001"), false);

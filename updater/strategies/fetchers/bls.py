@@ -597,8 +597,28 @@ def _newest_dates(path: str, want: set) -> dict:
     import pyarrow.compute as pc                                         # noqa: PLC0415
     if not want:
         return {}
-    t = blob.read_table(path, columns=["series_id", "obs_date"])
+    other = {k for k in want if k.startswith(bls_ids.TABLE) and bls_ids.parse_table(k)[2]}
+    t = blob.read_table(path, columns=["series_id", "obs_date", *(["period"] if other else [])])
     t = t.set_column(t.column_names.index("obs_date"), "obs_date", t.column("obs_date").cast(pa.date32()))
+    out = _newest_of(t, want - other)
+    if other:                                # these files hold only the averages: a newer month is not in them
+        out.update(_newest_of(_averages(t), other))
+    return out
+
+
+def _averages(t):
+    """The rows that the period rule keeps out of the single series: not of the finest period of their series."""
+    import pyarrow.compute as pc                                         # noqa: PLC0415
+    known = {p: bls_ids.rank(p) for p in pc.unique(t.column("period")).to_pylist() if p is not None}
+    names = sorted(known)
+    at = pc.index_in(t.column("period"), value_set=pa.array(names, t.schema.field("period").type))
+    t = t.append_column("r", pc.take(pa.array([known[p] for p in names], pa.int8()), at))
+    t = t.join(t.group_by("series_id").aggregate([("r", "min")]), "series_id")
+    return t.filter(pc.not_equal(t.column("r"), t.column("r_min")))
+
+
+def _newest_of(t, want: set) -> dict:
+    import pyarrow.compute as pc                                         # noqa: PLC0415
     whole, groups = [], {}                   # groups: {number of leading characters, None = the full id: {text: ids}}
     for k in want:
         head = bls_ids.parse_table(k)[1] if k.startswith(bls_ids.TABLE) else None

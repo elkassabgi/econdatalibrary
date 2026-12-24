@@ -734,7 +734,7 @@ def test_a_new_table_larger_than_an_excel_sheet_is_refused_and_an_old_one_is_nam
     assert w.run("derive") == 0
     with pytest.raises(RuntimeError, match="split it"):
         w.run("catalogue", apply=False)
-    monkeypatch.setattr(bp, "SHEET_ROWS", 1_048_575)
+    monkeypatch.setattr(bp, "SHEET_ROWS", 1_048_000)
     w.publish()
     monkeypatch.setattr(bp, "SHEET_ROWS", 2)
     capsys.readouterr()
