@@ -16,6 +16,8 @@ LAC_XEES_CUR_NB_A kept its stamp of 15/05/2026 and had 1,634 rows on 2026-08-07,
 either one fetches it again. A sidecar entry from before that date holds the stamp only: it is checked once,
 ILO's count against the rows of our file. A value that changes at an equal count and an equal stamp stays
 invisible.
+A FILE WITH ANOTHER NUMBER OF ROWS THAN ILO'S LIST is asked for ONE more time in a later pass and then accepted: the
+list can be new while the file that ILO serves is still the old one. Until then its entry carries `rows=` (ASK_AGAIN).
 
 THE TOC MUST BE RE-DOWNLOADED, NOT READ FROM CACHE. `ig.read_toc()` uses the file on disk when
 one exists and only downloads if it is missing. On a schedule that is a staleness bomb of the
@@ -137,6 +139,15 @@ def _expected(ds) -> int:
         return 0
 
 
+ASK_AGAIN = " rows="        # in a noted version: the file had this many rows and not ILO's n.records
+
+
+def _ask_again(out_dir) -> bool:
+    """Is there an indicator whose file did not have the rows of ILO's list, and that was not asked for again yet?"""
+    waiting = {iid: v for iid, (v, _info) in CsvPending(out_dir, SOURCE).load().parts.items()}     # newer than the sidecar
+    return any(ASK_AGAIN in str(v) for v in {**_load(out_dir), **waiting}.values())
+
+
 def _version(ds) -> str:
     """ILO's last.update and n.records of one TOC row, e.g. '15/05/2026 09:00:00 n=924'. The stamp alone when the TOC
     gives no usable count; '' without a stamp (such an indicator is always fetched)."""
@@ -154,6 +165,8 @@ def current_vintage(unit):
     """
     if csvs_wait(config.source_dir(SOURCE), SOURCE):
         return None                                          # replaced files still wait for their CSVs
+    if _ask_again(config.source_dir(SOURCE)):
+        return None                                          # once for each such indicator, see the module text
     rows = _toc(fresh=True)
     if not rows:
         return None
@@ -214,12 +227,18 @@ def update(unit, since) -> Result:
     pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar),
                          lambda iid: os.path.join(out_dir, f"{iid}.parquet"))
     again = set(pending.begin())                             # their CSVs are owed, and the files are not here
+    # An indicator that ILO took out of its list cannot be asked for again; its mark would keep the probe open for ever.
+    listed = {ds.get("id") for ds in rows}
+    for iid, v in list(sidecar.items()):
+        if iid not in listed and ASK_AGAIN in str(v):
+            sidecar[iid] = v.split(ASK_AGAIN)[0]
     tally = Tally()
     published = 0
     unchanged = 0
     deferred = 0
     counted = 0                 # stamp-only sidecar entries whose stored rows equal ILO's count
     other_count: list = []      # downloaded now, and the rows are not the number in ILO's list
+    now_empty: list = []        # ILO's list says 0 rows, and we hold a file
     cursors: dict = {}          # per-series freshness for health (newest obs, discontinued series)
     # THE CSV PHASE'S CHANGED SET, at the catalogue's grain (review R1131): {indicator stem: max
     # date}. process_one REWRITES the whole <stem>.parquet, so every catalogued id of that stem -
@@ -283,6 +302,8 @@ def update(unit, since) -> Result:
                 tally.structural_unit(f"{iid}: {_expected(ds)} records expected, parsed 0")
             else:
                 unchanged += 1        # the TOC itself declares it empty; not an error
+                if blob.exists(stored):
+                    now_empty.append(iid)                    # the file stays: nothing is deleted without a decision
                 if version:
                     sidecar[iid] = version
             continue
@@ -295,9 +316,12 @@ def update(unit, since) -> Result:
         merge_cursors(cursors, stored)
         published += n_rows
         tally.added_unit(n_rows, iid)
-        if n_rows != _expected(ds):
-            other_count.append(iid)
-        # ILO's number, not n_rows: a table of which the parser drops a row would be downloaded in every pass.
+        # The second time ILO's number is noted as it is: a table of which the parser drops a row would otherwise be
+        # downloaded in every pass.
+        if version != stamp and n_rows != _expected(ds):
+            other_count.append(f"{iid} {n_rows}/{_expected(ds)}")
+            if not str(held or "").startswith(version + ASK_AGAIN):
+                version += f"{ASK_AGAIN}{n_rows}"
         pending.replaced(iid, version, changed[iid])         # ONLY after publishing
         pending.save()                                       # now, or a kill loses what this pass must report
 
@@ -312,7 +336,10 @@ def update(unit, since) -> Result:
               f"n.records", flush=True)
     if other_count:
         print(f"[ilostat] {len(other_count)} downloaded indicator(s) hold another number of rows than ILO's "
-              f"n.records: {other_count[:20]}", flush=True)
+              f"n.records (rows/n.records): {other_count[:20]}. Asked for one more time, then accepted", flush=True)
+    if now_empty:
+        print(f"[ilostat] {len(now_empty)} indicator(s) have 0 rows in ILO's list and a file in our store, which "
+              f"stays: {now_empty[:20]}", flush=True)
     if len(cursors) >= CURSOR_CAP:
         print(f"[ilostat] cursor set hit the {CURSOR_CAP:,} cap — freshness cursors only; the "
               f"CSV phase reads the {len(changed):,} changed indicator(s)", flush=True)

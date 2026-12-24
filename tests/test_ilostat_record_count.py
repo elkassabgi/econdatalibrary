@@ -100,11 +100,43 @@ def test_another_stamp_at_the_same_count_is_still_fetched_again(ilo):
     assert ilo.run()[1] == ["A"] and ilo.run()[1] == []
 
 
-def test_a_table_of_which_the_parser_drops_a_row_is_not_fetched_in_every_pass(ilo, capsys):
+def test_a_table_of_which_the_parser_drops_a_row_is_asked_for_one_more_time_only(ilo, capsys):
     ilo.toc, ilo.drops = {"A": ["s1", "5"]}, 1
-    assert ilo.run()[1] == ["A"]
-    assert "1 downloaded indicator(s) hold another number of rows" in capsys.readouterr().out
-    assert ilo.run()[1] == []
+    assert ilo.run()[1] == ["A"] and I._ask_again(str(ilo.tmp)), "the probe must not skip the second question"
+    assert "['A 4/5']" in capsys.readouterr().out
+    assert ilo.run()[1] == ["A"] and not I._ask_again(str(ilo.tmp))
+    assert ilo.run()[1] == [] and ilo.sidecar() == {"A": "s1 n=5"} and I.current_vintage(None)
+    ilo.toc["A"][1] = "6"
+    assert [ilo.run()[1] for _ in range(3)] == [["A"], ["A"], []], "a new count starts it again, once"
+
+
+def test_a_new_list_beside_an_old_file_is_repaired_by_the_second_question(ilo):
+    ilo.toc, ilo.drops = {"A": ["s1", "5"]}, 2                      # ILO still serves the file with 3 rows
+    ilo.run()
+    ilo.drops = 0
+    assert ilo.run() == ("ok", ["A"], ["A"])
+    assert pq.read_metadata(str(ilo.tmp / "A.parquet")).num_rows == 5
+    assert ilo.run()[1] == [] and ilo.sidecar() == {"A": "s1 n=5"}
+
+
+def test_an_indicator_that_left_the_list_does_not_keep_the_probe_open(ilo):
+    ilo.toc, ilo.drops = {"A": ["s1", "5"], "B": ["s1", "3"]}, 1
+    ilo.run()
+    del ilo.toc["A"]
+    ilo.run()
+    assert ilo.sidecar()["A"] == "s1 n=5"
+    ilo.run()
+    assert I.current_vintage(None)
+
+
+def test_a_table_that_falls_to_no_rows_is_named_and_keeps_its_file(ilo, monkeypatch, capsys):
+    ilo.toc = {"A": ["s1", "5"], "B": ["s1", "5"]}
+    ilo.run()
+    ilo.toc["A"] = ["s1", "0"]
+    monkeypatch.setattr(I.ig, "process_one", lambda ds: (ds["id"], 0, 0, 0, "empty", None, None, 0, 0))
+    ilo.run()
+    assert "1 indicator(s) have 0 rows in ILO's list and a file in our store, which stays: ['A']" in capsys.readouterr().out
+    assert pq.read_metadata(str(ilo.tmp / "A.parquet")).num_rows == 5
 
 
 def test_an_old_entry_is_compared_with_our_rows_once(ilo, capsys):
