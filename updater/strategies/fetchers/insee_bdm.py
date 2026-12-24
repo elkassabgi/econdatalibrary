@@ -9,6 +9,14 @@ clean_full/insee_bdm/<FLOW_ID>.parquet. Each file holds that flow's full long ta
   dataflow : the flow id (constant within a file)
 The natural identity within a flow is (idbank, obs_date) — that is the dedup key.
 
+INSEE states the frequency of each series (attribute FREQ of <Series>), and obs_date alone cannot give it
+back: "2024-01" and "2024-Q1" are both 1 January. The rows keep their four columns; FREQ goes, in INSEE's
+own letters, to the file _frequencies.json beside them ({"<idbank>": "M", ...}). INSEE's letters are not the
+usual ones: B is two-monthly (elsewhere a business day) and T is quarterly. So no reader gets the bare letter:
+FREQUENCY_WORDS gives the word. This run adds what the tail answers state. A series that ended before the
+tail is not in those answers: the complete list comes from
+`python jobs/ingest_insee_bdm.py --frequencies`, one short request for each flow.
+
 Incremental (sdmx_delta / date-tail). Each on-disk dataflow file is a SUB-UNIT:
   - read the file's max(obs_date) and request ONLY the year-tail from upstream via the
     SDMX 2.1 query  GET /data/<FLOW_ID>?startPeriod=<year-of-max>
@@ -24,6 +32,18 @@ Incremental (sdmx_delta / date-tail). Each on-disk dataflow file is a SUB-UNIT:
 
 INSEE BDM does NOT reliably honor ?updatedAfter (it returns the full series), so we do
 not depend on it; the year-tail startPeriod is the cheap delta primitive.
+
+THE CHANGED SET (2026-12-23). merge_and_write returns the rows of the whole FILE, not the rows it added. The loop read
+it as "net-new rows" (`if n > 0`), so every series that INSEE returned was reported as changed on every pass: about
+76,500 ids, of which the pass of 2026-12-23 found 96% of the 38,096 it derived already current, and it booked the
+38,436 that its derive budget did not reach. Now Result.changed_keys holds only the idbanks whose stored value the
+merge changed (a new series, a new period, another value inside the re-fetched years). series_cursors still names every
+returned series, for the freshness figures. The changed idbanks stay on an owed mark (_owed_mark.py) until the
+orchestrator has recorded the pass. Before each merge the mark takes ALL idbanks that this flow returned, so a kill at
+any point leaves a mark that names at least every changed one. A structural break in one flow no longer loses the
+changes of the others: the pass is `partial` as before and hands them over.
+NOT changed by this: a value revised before the re-fetched years is not seen at all, and a value that INSEE removed
+stays stored (the merge never shrinks), so neither is reported.
 
 HONEST-STATUS CONTRACT (Tally + finalize):
   Per dataflow sub-unit we record:
@@ -43,10 +63,12 @@ HONEST-STATUS CONTRACT (Tally + finalize):
 """
 from __future__ import annotations
 import datetime as dt
+import json
 import os
 import re
 import time
 import xml.etree.ElementTree as ET
+from typing import NamedTuple
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -55,7 +77,8 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import Tally, finalize, TransientStreak
+from ._common import Tally, _named, finalize, TransientStreak
+from ._owed_mark import ALL, OWED, OwedMark
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com",
       "Accept": "application/xml"}
@@ -65,6 +88,9 @@ DEDUP = ("idbank", "obs_date")
 TIMEOUT = 120
 MAX_ATTEMPTS = 4
 RATE = 0.3  # polite pause between flows
+FREQUENCIES = "_frequencies.json"
+# INSEE's code list CL_PERIODICITE, read 2026-12-23.
+FREQUENCY_WORDS = {"A": "annual", "S": "half-yearly", "T": "quarterly", "B": "two-monthly", "M": "monthly"}
 
 # SDMX message roots that mean "this is a valid data document" (possibly with 0 Obs).
 _SDMX_DATA_ROOTS = {"StructureSpecificData", "GenericData", "Data", "MessageGroup"}
@@ -209,6 +235,77 @@ def _parse_obs(root, flow_id):
     return idbanks, dates, values, n_series
 
 
+def _all_idbanks(out_dir, pfiles) -> dict:
+    """{idbank: last obs_date} of every stored series: what a pass hands over when it cannot tell which are owed."""
+    out = {}
+    for fn in pfiles:
+        t = blob.read_table(os.path.join(out_dir, fn), columns=["idbank", "obs_date"])
+        g = t.group_by("idbank").aggregate([("obs_date", "max")])
+        for k, d in zip(g.column("idbank").to_pylist(), g.column("obs_date_max").to_pylist()):
+            iso = str(d) if d is not None else None
+            if out.get(k) is None or (iso is not None and iso > out[k]):
+                out[k] = iso
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# the frequency that INSEE states for each series
+# --------------------------------------------------------------------------- #
+def _series_frequencies(root) -> list[tuple[str, str]]:
+    """(idbank, FREQ) of every <Series> with an IDBANK, with or without observations; "" when it is not stated."""
+    return [(e.get("IDBANK"), e.get("FREQ", "")) for e in root.iter() if _local(e.tag) == "Series" and e.get("IDBANK")]
+
+
+def add_stated(stated: dict[str, str], differ: dict[str, set], pairs) -> None:
+    """Add one answer. A series for which two answers state different letters goes to ``differ``."""
+    for idbank, freq in pairs:
+        if freq and stated.setdefault(idbank, freq) != freq:
+            differ.setdefault(idbank, {stated[idbank]}).add(freq)
+
+
+class Kept(NamedTuple):
+    total: int
+    is_new: bool             # there was no list before
+    added: int
+    changed: int
+    two_letters: int         # series in the list for which INSEE states two letters ("A/M")
+    unknown: list            # letters that are not in FREQUENCY_WORDS
+
+    def __str__(self):
+        return (f"{FREQUENCIES}{' (NEW LIST: there was none)' if self.is_new else ''}: {self.total:,} series; "
+                f"{self.added:,} added, {self.changed:,} changed; {self.two_letters:,} with two letters"
+                + (f"; letters that are not in INSEE's code list: {self.unknown}" if self.unknown else ""))
+
+
+def keep_frequencies(out_dir, stated: dict[str, str], differ: dict[str, set] | None = None, *, settle=False) -> Kept:
+    """Add ``stated`` to the list beside the data; a series that is not in it keeps its entry. A series in ``differ``
+    gets no letter but all that were stated ("A/M"), which is not in FREQUENCY_WORDS: nobody can say which is right.
+    Such an entry stays when a later run hears only one of the flows. Only a run that heard all of them (``settle``)
+    may put one letter in its place.
+    A list that cannot be read raises: writing over it would turn a complete list into a short one."""
+    path = os.path.join(out_dir, FREQUENCIES)
+    raw = blob.read_bytes(path)
+    kept = {} if raw is None else json.loads(raw.decode("utf-8"))
+    if not isinstance(kept, dict):
+        raise ValueError(f"{FREQUENCIES} is not a list of series")
+    differ, new = differ or {}, {}
+    for k, v in stated.items():
+        before = set(kept[k].split("/")) if "/" in kept.get(k, "") and not settle else set()
+        new[k] = "/".join(sorted({v} | differ.get(k, set()) | before))
+    added = sum(k not in kept for k in new)
+    changed = sum(k in kept and kept[k] != v for k, v in new.items())
+    if added or changed:
+        kept.update(new)
+        blob.write_bytes_atomic(path, json.dumps(kept, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return Kept(len(kept), raw is None, added, changed, sum("/" in v for v in kept.values()),
+                sorted({v for v in new.values() if "/" not in v} - set(FREQUENCY_WORDS)))
+
+
+def differ_text(differ: dict[str, set]) -> str:
+    return (f"{len(differ):,} series with two different letters, no single one kept:"
+            + _named([f"{k} ({'/'.join(sorted(v))})" for k, v in sorted(differ.items())]))
+
+
 # --------------------------------------------------------------------------- #
 # contract entry point
 # --------------------------------------------------------------------------- #
@@ -223,12 +320,17 @@ def update(unit, since) -> Result:
     if not pfiles:
         raise DefinitiveError(f"no insee_bdm parquet files under {out_dir}")
 
+    # Before anything can return: what does an earlier pass still owe?
+    mark = OwedMark(out_dir, SOURCE)
+    owes, owed_keys, _prior = mark.debt(lambda: sum(blob.row_count(os.path.join(out_dir, f)) for f in pfiles))
+
     sess = requests.Session()
     tally = Tally()
     total = 0
     maxd = None
     frontier = None                # max on-disk boundary across flows (last_obs on a fully-quiet run)
-    changed: dict[str, str] = {}   # IDBANK -> max obs_date, ONLY for flows that gained net-new rows.
+    returned: dict[str, str] = {}  # IDBANK -> the flow's max obs_date, for every series INSEE returned (cursors).
+    changed: dict = {}             # IDBANK -> last changed obs_date, ONLY where the merge changed a stored value.
     # Keyed by idbank, NOT flow_id: the catalog series_id is 'insee_bdm:<idbank>', so a flow-keyed
     # cursor never maps and the CSV-coherence gate demotes every run to partial (101,768 series >
     # the 5,000 derive-all cap, so derive-all can't rescue it). (verified: csv_coherence diag)
@@ -240,6 +342,8 @@ def update(unit, since) -> Result:
     # spending an hour proving it is worst, and where continuing to hammer a rate limit is
     # actively harmful.
     streak = TransientStreak()
+    stated: dict[str, str] = {}    # IDBANK -> INSEE's FREQ, from every answer of this run
+    differ: dict[str, set] = {}    # IDBANK -> the letters, when two flows do not state the same
 
     for fn in pfiles:
         flow_id = fn[:-len(".parquet")]
@@ -330,6 +434,7 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
             continue
 
+        add_stated(stated, differ, _series_frequencies(root))
         idbanks, dates, values, n_series = _parse_obs(root, flow_id)
 
         if not idbanks:
@@ -355,7 +460,17 @@ def update(unit, since) -> Result:
             "dataflow": pa.array([flow_id] * len(idbanks), pa.string()),
         })
 
-        n, md = merge.merge_and_write(path, new_tbl, mode="merge", dedup_keys=DEDUP)
+        # The mark first (see THE CHANGED SET above); if it cannot be stored, this flow is not merged.
+        if not mark.save(OWED, ALL if owed_keys is ALL else owed_keys | set(changed) | set(idbanks)):
+            tally.transient_unit(f"{flow_id}: owed mark not stored - not merged")
+            total += before
+            time.sleep(RATE)
+            continue
+        n, md, chg = merge.merge_and_write(path, new_tbl, mode="merge", dedup_keys=DEDUP,
+                                           report_changed_keys=True, changed_keys_cap=max(new_tbl.num_rows, 1))
+        for ib, d in chg.items():
+            if changed.get(ib) is None or (d is not None and d > changed[ib]):
+                changed[ib] = d
         total += n
         # A flow that returned real Obs from a 200 is a SUCCESSFUL sub-unit (data
         # flowed), even when the year-tail overlaps fully and the merge nets zero new
@@ -367,22 +482,46 @@ def update(unit, since) -> Result:
         if md:
             if maxd is None or md > maxd:
                 maxd = md
-            if n > 0:
-                # Net-new rows landed -> this flow's series changed. Report each returned
-                # series by IDBANK (dict assignment dedups) so the coherence gate maps them
-                # to 'insee_bdm:<idbank>' and re-derives their CSVs. Bounded to the flows that
-                # actually gained data (n>0), not every active flow, so the changed-set stays
-                # small; pure value revisions with no new row are picked up on the next run.
-                for ib in idbanks:
-                    changed[ib] = md
+            for ib in idbanks:
+                returned[ib] = md
         time.sleep(RATE)
 
     if maxd is None:
         # Fully-quiet run (no flow merged): report the max on-disk boundary as last_obs.
         maxd = frontier
 
+    # The rows are safe by now. A failure here loses no data, so it is printed and does not change the status of the
+    # run. The next run (the source is monthly) states the same again.
+    if stated:
+        try:
+            print(f"[insee_bdm] {keep_frequencies(out_dir, stated, differ)}", flush=True)
+            if differ:
+                print(f"[insee_bdm] {differ_text(differ)}", flush=True)
+        except Exception as e:
+            print(f"[insee_bdm] {FREQUENCIES} NOT kept this run: {type(e).__name__}: {str(e)[:120]}", flush=True)
+
     # empty_window_floor = (#sub-units) - 1, per the contract: only a near-total
     # all-empty window trips the wholesale-break floor; precise structural breaks are
     # already caught per-flow via tally.structural_unit().
-    return finalize(tally, total, maxd, source=SOURCE, series_cursors=changed,
-                    empty_window_floor=len(pfiles) - 1)
+    if owes and owed_keys is ALL:
+        hand = {**_all_idbanks(out_dir, pfiles), **changed}
+    else:
+        hand = {**dict.fromkeys(owed_keys), **changed}
+    keys = ALL if owed_keys is ALL else set(hand)
+    mark.save(OWED if hand else None, keys)          # a failed save leaves a wider mark: too much, never too little
+    print(f"[insee_bdm] {len(changed):,} of {len(returned):,} returned series changed; {len(hand):,} handed to the CSV "
+          f"step", flush=True)
+    try:
+        res = finalize(tally, total, maxd, source=SOURCE, series_cursors=returned,
+                       empty_window_floor=len(pfiles) - 1)
+    except DefinitiveError as e:
+        if not hand:
+            raise
+        res = Result(status="partial", obs=total, last_obs_date=maxd, new_vintage="date-tail",
+                     series_cursors=returned, error=str(e))
+    res.changed_keys = hand
+    if not hand:
+        return res
+    if res.status == "no_change":                    # nothing new, but keys are owed: the CSV step must run
+        res.status = "ok"
+    return mark.hand_over(res, keys)

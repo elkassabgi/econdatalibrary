@@ -16,6 +16,14 @@ HONEST-STATUS: a file whose GET fails after retries (timeout/5xx) -> transient_u
 a changed 200 that parses to rows -> added_unit; a changed 200 that parses to ZERO rows -> empty_unit
 and its Last-Modified is NOT advanced (so a parser break re-surfaces rather than being sealed in).
 An index-page fetch failure -> TransientError (whole run partial; nothing silently no_change).
+
+ONE KEY AND DAY MORE THAN ONCE: files can share a Series ID, and a file can have several rows for a day.
+The merge keeps the last one. _two_values counts the days with different values among the files of this
+run; the note has the numbers and the log has the names. The status of the run does not change.
+
+FILES THAT ARE READ TOGETHER (_FIRST, _SECOND): when the first file of a pair changed, the run also reads
+the second one, changed or not, so the order of the merge is the same in each run. When the second one
+cannot be read, the first is held back, named in the note, and asked again in the next run.
 """
 from __future__ import annotations
 import csv
@@ -42,6 +50,7 @@ PARQUET = "rba.parquet"
 SIDECAR = "_lastmod.json"          # {csv_path: Last-Modified} — blob-routed
 DEDUP = ("series_key", "obs_date")
 RATE = 0.4
+_FIRST, _SECOND = "/b13.1.2-", "/b13.2.1-"     # read together, merged in this order
 _TRANSIENT_HTTP = (429, 500, 502, 503, 504)
 
 
@@ -129,7 +138,7 @@ def _parse_csv(content, csv_path):
 
 def _get(sess, url, since_lm, tries=4):
     """Conditional GET. Returns ('not_modified',None,None) | ('ok',bytes,last_modified) |
-    ('gone',None,None). Exhausted retries on a retryable fault -> TransientError."""
+    ('gone',None,'HTTP <status>'). Exhausted retries on a retryable fault -> TransientError."""
     headers = dict(UA)
     if since_lm:
         headers["If-Modified-Since"] = since_lm
@@ -145,12 +154,12 @@ def _get(sess, url, since_lm, tries=4):
         if r.status_code == 200:
             return "ok", r.content, r.headers.get("Last-Modified")
         if r.status_code in (400, 404):
-            return "gone", None, None
+            return "gone", None, f"HTTP {r.status_code}"
         if r.status_code in _TRANSIENT_HTTP:
             if a == tries - 1:
                 raise TransientError(f"rba HTTP {r.status_code}")
             time.sleep(60 if r.status_code == 429 else min(5 * (a + 1), 30)); continue
-        return "gone", None, None
+        return "gone", None, f"HTTP {r.status_code}"
     raise TransientError("rba: retry budget exhausted")
 
 
@@ -160,6 +169,16 @@ def _links(sess):
         raise TransientError("rba: empty index page")
     html = content.decode("utf-8", errors="replace")
     return sorted(set(re.findall(r'href="(/statistics/tables/csv/[^"]+\.csv)"', html)))
+
+
+def _two_values(keys, dates, vals):
+    """{series_key: days} for which the rows hold two or more DIFFERENT values for one day."""
+    seen, days = {}, {}
+    for k, d, v in zip(keys, dates, vals):
+        w = seen.setdefault((k, d), v)
+        if w != v and not (w != w and v != v):       # NaN and NaN are the same
+            days.setdefault(k, set()).add(d)
+    return {k: len(s) for k, s in sorted(days.items())}
 
 
 def update(unit, since) -> Result:
@@ -174,29 +193,46 @@ def update(unit, since) -> Result:
 
     sidecar = _load_sidecar(out_dir)
     tally = Tally()
-    keys, dates, vals = [], [], []
+    # The sidecar has each file that gave rows; the series keys do not name their file.
+    tally.not_listed(SOURCE, set(sidecar) - set(links))
+    parts = {}                            # {link: (keys, dates, values)}, in the order of links
     new_lm = {}
+    again = {}                            # {second file of a pair: the first one, which changed}
 
     for link in links:
         try:
-            status, content, lm = _get(sess, BASE + link, sidecar.get(link))
+            status, content, lm = _get(sess, BASE + link, None if link in again else sidecar.get(link))
         except TransientError:
             tally.transient_unit()
             time.sleep(RATE); continue
         if status == "not_modified":
             time.sleep(RATE); continue    # up to date — skipped, not counted (faostat semantics)
+        # A link in the sidecar has given rows that were merged; the series keys do not name their file.
         if status == "gone":
-            tally.empty_unit()
+            tally.missing_unit(SOURCE, link, f"{lm}, though the index page links it", held=link in sidecar)
             time.sleep(RATE); continue
         k, d, v = _parse_csv(content, link)
         if not k:
-            tally.empty_unit()            # changed file, no parseable rows: do NOT advance Last-Modified
+            # changed file, no parseable rows: do NOT advance Last-Modified
+            tally.missing_unit(SOURCE, link, "a changed file with 0 rows", held=link in sidecar)
             time.sleep(RATE); continue
-        keys.extend(k); dates.extend(d); vals.extend(v)
-        tally.added_unit(len(k))
+        parts[link] = (k, d, v)
         new_lm[link] = lm                 # advance only on a clean parse
+        second = link.replace(_FIRST, _SECOND)
+        if second != link and (second in links or second in sidecar):
+            again[second] = link
         time.sleep(RATE)
 
+    for second, first in again.items():
+        if second not in parts:
+            del parts[first], new_lm[first]
+            tally.transient_unit(f"{os.path.basename(first)} held back, {os.path.basename(second)} not read")
+    keys, dates, vals = [], [], []
+    for k, d, v in parts.values():
+        keys.extend(k); dates.extend(d); vals.extend(v)
+        tally.added_unit(len(k))
+
+    two = _two_values(keys, dates, vals)
     if keys:
         tbl = pa.table({
             "series_key": pa.array(keys, pa.string()),
@@ -222,7 +258,13 @@ def update(unit, since) -> Result:
         cursors = {}
         last_obs = since or None
 
-    return finalize(tally, total, last_obs, source=SOURCE, series_cursors=cursors)
+    res = finalize(tally, total, last_obs, source=SOURCE, series_cursors=cursors)
+    if two:
+        res.error = (f"{res.error or ''}; {sum(two.values())} days of {len(two)} series have two or more "
+                     f"values in the bank's files, the last one is kept").lstrip("; ")
+        print(f"[{SOURCE}] two or more values for one day, the last one is kept (series: days): "
+              + ", ".join(f"{k}: {n}" for k, n in two.items()), flush=True)
+    return res
 
 
 def _series_maxes(tbl):

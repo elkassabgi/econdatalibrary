@@ -285,7 +285,7 @@ def test_metadata_has_category_and_csv_url(base_url):
     # canonical core keys always present (category is the Task #3 addition).
     for k in ("series_id", "source", "title", "frequency", "unit", "geography",
               "category", "start_date", "end_date", "license", "attribution",
-              "homepage", "terms_url", "last_updated", "csv_url"):
+              "homepage", "terms_url", "last_updated", "csv_url", "dates_note"):
         assert k in m, f"metadata missing {k!r}: {sorted(m)}"
     assert m["series_id"] == EX_OECD
     assert m["source"] == "oecd"
@@ -342,6 +342,9 @@ def test_metadata_description_citation_fallback(store):
             ("bls:FALLBACK_TEST", "bls", "synthetic fallback", "M", "macro",
              "us-public-domain", None,
              json.dumps({"description": "raw desc here", "citation": "Producer X (2026)"})))
+        for sid, mark in (("bls:NO_VALUES_1", "withheld"), ("bls:NO_VALUES_2", "not_shown")):
+            conn.execute("INSERT INTO series (series_id, source_id, title, start_date, end_date, metadata) "
+                         "VALUES (?, 'bls', 't', '2001-12-31', '2020-12-31', ?)", (sid, json.dumps({"no_values": mark})))
         conn.commit()
     finally:
         conn.close()
@@ -374,6 +377,19 @@ def test_metadata_description_citation_fallback(store):
         assert m["description"] == "raw desc here"
         assert m["citation_short"] == "Producer X (2026)"
         assert m["citation_long"] == "Producer X (2026). Compiled by Elkassabgi Data Library."
+        # A row that says "the publisher shows no number": the same answers as api/worker/src/noValues.ts.
+        # The publisher is named for bea only. The control is the unmarked row of the same source above.
+        for sid, sentence in (("bls:NO_VALUES_1", "The publisher withholds all values of this series"),
+                              ("bls:NO_VALUES_2", "The publisher shows no number for this series")):
+            code, _, body = _get(base, f"/v1/series/{_enc(sid)}.csv")
+            assert (code, json.loads(body)) == (404, {"error": "no_published_values", "series_id": sid, "detail": sentence})
+            code, m = _get_json(base, f"/v1/series/{_enc(sid)}.metadata.json")
+            assert code == 200 and m["no_published_values"] == sentence
+            assert (m["start_date"], m["end_date"], m["csv_url"]) == (None, None, None)
+        assert "no_published_values" not in _get_json(base, f"/v1/series/{_enc('bls:FALLBACK_TEST')}.metadata.json")[1]
+        code, man = _get_json(base, "/v1/bundle?ids=" + ",".join(_enc(s) for s in ("bls:NO_VALUES_1", "bls:FALLBACK_TEST")))
+        assert [u["id"] for u in man["econdl:unresolved"]] == ["bls:NO_VALUES_1"]
+        assert man["econdl:unresolved"][0]["reason"].startswith("no_published_values: ")
     finally:
         proc.terminate()
         try:
@@ -962,6 +978,7 @@ def test_catalog_limit_is_honoured_and_coverage_reported(base_url):
     # that takes the WHOLE file out of collection - the local-is-newer-than-CI trap (R906).
     assert len(obj["results"]) <= 2, f"limit=2 returned {len(obj['results'])} rows"
     assert "catalog_coverage" in obj, sorted(obj)
+    assert "can hold newer data" in obj["dates_note"] and all("dates_note" not in r for r in obj["results"])
 
     # CONTROL: a larger limit really does return more, or limit=2 would be satisfied by a
     # server that always returns two rows.

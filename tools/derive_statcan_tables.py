@@ -44,7 +44,7 @@ import pyarrow.parquet as pq
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core import r2_util                                        # noqa: E402
+from core import csv_proof, r2_util                                        # noqa: E402
 
 SOURCE = "statcan"
 STORE = os.path.join(ROOT, "data", "clean_full", SOURCE)
@@ -391,6 +391,7 @@ def main() -> int:
                     help="RE-CHOOSE every split from the data, as the first derive did. This renames "
                          "served part ids, so it is a decision and not a refresh; without it a "
                          "writing run keeps every catalogued cube's recorded split")
+    csv_proof.add_missing_ok(ap)
     a = ap.parse_args()
     # --pin-split WRITES NOTHING (round-2 review). The orchestrator already re-derives a refreshed
     # cube's CATALOGUED parts, under the recorded split by construction, byte-identical to this tool
@@ -524,6 +525,8 @@ def main() -> int:
         # (AQUEDUCT_BACKEND=selfhost), the same keys and bytes either way; after T0 an R2 client is refused.
         from updater import blob as _blob, derive as _derive            # noqa: PLC0415
         store = _blob.csv_store(a.bucket)             # R2, or the self-hosted store after T0 - never local files
+        csv_proof.refuse_missing([SOURCE], a.bucket, os.path.dirname(STORE), a.missing_here_ok,
+                                 csv_proof.stems(want) if a.only else None)
         if a.skip_existing:
             pref = f"{a.prefix}/{urllib.parse.quote(SOURCE + ':', safe='')}"
             existing.update(store.list_keys(pref))

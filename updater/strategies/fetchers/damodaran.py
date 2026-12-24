@@ -13,6 +13,7 @@ never-shrink). The cheap vintage is the country-premium workbook's HEAD token
 
 A 200 that parses 0 rows from a real body is structural; a timeout/5xx/429/network
 failure is transient; all datasets 404 (URLs rotated) -> all-empty window -> structural.
+A 404 on a dataset of which we hold rows is named and the pass is partial (Tally.missing_unit).
 """
 from __future__ import annotations
 import datetime as dt
@@ -24,7 +25,7 @@ import requests
 
 from ... import config, blob, merge
 from ..base import Result
-from ._common import Tally, finalize
+from ._common import SWEEP_DAYS, HeldKeys, RotationCycle, Tally, finalize
 from ._vintage import http_vintage, UA
 
 SOURCE = "damodaran"
@@ -57,7 +58,7 @@ def current_vintage(unit):
 
 def _fetch(url):
     """Re-fetch one workbook. Returns (bytes | None, outcome) where outcome is one of
-    'ok', 'transient', 'notfound' so update() can tally honestly."""
+    'ok', 'transient', or what came back in place of a workbook, so update() can tally honestly."""
     try:
         r = requests.get(url, headers=UA, timeout=120, allow_redirects=True)
     except (requests.Timeout, requests.ConnectionError):
@@ -66,8 +67,8 @@ def _fetch(url):
         return None, "transient"
     if r.status_code == 200 and len(r.content) > 500:
         return r.content, "ok"
-    # 403/404/other or a too-small body -> treat as this workbook missing/rotated.
-    return None, "notfound"
+    # 403/404/other or a too-small body: this workbook is missing or has another address.
+    return None, f"HTTP {r.status_code}, {len(r.content)} bytes"
 
 
 def _series_maxes(keys, dates):
@@ -135,11 +136,18 @@ def update(unit, since) -> Result:
     path = os.path.join(out_dir, "damodaran.parquet")
     before = blob.row_count(path)
     tally = Tally()
+    held = HeldKeys(path, 2)
 
     ing = _ingest_mod()
 
+    # One missing workbook keeps the source partial and due on every run: ask that one, not all of them.
+    cycle = RotationCycle(out_dir, [e[0] for e in ing.ANNUAL_DATASETS], sweep_days=SWEEP_DAYS,
+                          young_days=0)      # annual: no `ok` before every unit was asked again
     all_keys, all_dates, all_vals = [], [], []
     for entry in ing.ANNUAL_DATASETS:
+        if cycle.done(entry[0]):
+            continue
+        cycle.step(entry[0], tally)
         if len(entry) == 4:
             dataset, url, _entity_type, specific_sheets = entry
         else:
@@ -150,11 +158,11 @@ def update(unit, since) -> Result:
         if outcome == "transient":
             tally.transient_unit(f"{dataset}: fetch failed (transient)")
             continue
-        if outcome == "notfound" or not data:
-            # A rotated/missing workbook on a normally-multi-file source: count as empty
-            # (genuine 404 for one of ~22 files). If EVERY file 404s, finalize's
-            # all-empty-window guard escalates to a structural break (URLs rotated).
-            tally.empty_unit(f"{dataset}: 404 or empty body — one workbook rotated")
+        if outcome != "ok" or not data:
+            # One of about 20 workbooks is missing or has another address. If EVERY one is,
+            # finalize's guard still stops the source.
+            tally.missing_unit(SOURCE, dataset, f"{outcome}, no workbook at {url}",
+                               held=f"DAMODARAN:{dataset}" in held)
             continue
 
         try:
@@ -171,9 +179,12 @@ def update(unit, since) -> Result:
             # 200 with a real (>500B) body but 0 rows parsed -> structural break.
             tally.structural_unit(f"{dataset}: real body parsed 0 rows")
 
+    cycle.step(None, tally)
     # If nothing parsed (all transient, or guards not yet tripped), don't write.
     if not all_vals:
-        return finalize(tally, before, None, source=SOURCE)
+        res = finalize(tally, before, None, source=SOURCE, empty_window_floor=cycle.floor(tally))
+        cycle.settle(tally)
+        return res
 
     tbl = pa.table({
         "series_key": pa.array(all_keys, pa.string()),
@@ -227,4 +238,7 @@ def update(unit, since) -> Result:
         tally.added += new_rows
     else:
         tally.empty += 1
-    return finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(all_keys, all_dates))
+    res = finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(all_keys, all_dates),
+                   empty_window_floor=cycle.floor(tally))
+    cycle.settle(tally)                      # after the merge: a visited workbook is a stored one
+    return res

@@ -437,6 +437,32 @@ def _gus_dbw_beat(gus_dir: "str | None" = None) -> dict:
                 "unreadable": f"{type(e).__name__}: {e}"[:200]}
 
 
+def _local_publish_beat(work: "str | None" = None) -> dict:
+    """status.json of tools/publish_local_crawl.py --round for each locally crawled source, for the daily mail
+    (updater/send_digest.py local_publish_lines). /v1/guard-heartbeat copies none of it. Never raises; an absent or
+    unreadable file is said, never "nothing waits"."""
+    from updater import writer_lock                          # noqa: PLC0415
+    out = {}
+    for src in writer_lock.LOCAL_CRAWLS:
+        try:
+            with open(os.path.join(work or writer_lock.LOCAL_PUBLISH_WORK, src, "status.json"), encoding="utf-8") as fh:
+                s = json.load(fh)
+            for k in ("refused", "held"):                    # the mail names ten; the file on this machine has them all
+                s[k + "_n"] = len(s.get(k) or {})
+                s[k] = {t: str(w)[:120] for t, w in list((s.get(k) or {}).items())[:10]}
+            for k in ("not_in_search", "names_to_clear"):
+                s[k + "_n"] = len(s.pop(k, None) or [])
+            new = s.get("new") or {}
+            new["refused_n"] = len(new.get("refused") or {})
+            new["refused"] = {t: str(w)[:120] for t, w in list((new.get("refused") or {}).items())[:10]}
+            out[src] = s
+        except FileNotFoundError:
+            out[src] = {"absent": True}
+        except Exception as e:                               # noqa: BLE001 - the beat must go out regardless
+            out[src] = {"unreadable": f"{type(e).__name__}: {e}"[:200]}
+    return out
+
+
 NOTICES_STATUS_LOCAL = os.path.join(ROOT, "logs", "notices.last.json")
 NOTICES_QUEUE_LOCAL = os.path.join(ROOT, "data", "_maintenance", "queue.jsonl")
 NOTICES_ITEMS_MAX = 10
@@ -498,6 +524,16 @@ def _release_watch_beat():
     try:
         from updater import release_watch as rw              # noqa: PLC0415
         return rw.beat_value(RELEASE_WATCH_RECORD_LOCAL, RELEASE_WATCH_STATUS_LOCAL)
+    except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
+        return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
+
+
+def _list_renewal_beat():
+    """body["list_renewal"] (updater/list_renewal.py beat_value): the tables that the publishers have and we do not, and
+    the date of each list. It reads one small file. Any fault is {"unreadable": ...}: the beat must go out regardless."""
+    try:
+        from updater import list_renewal                     # noqa: PLC0415
+        return list_renewal.beat_value()
     except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
         return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
 
@@ -667,9 +703,11 @@ def publish(stall_check: bool = False) -> int:
         body["release_watch"] = _release_watch_beat()
     except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
         body["release_watch"] = {"unreadable": f"{type(e).__name__}: {e}"[:200]}
+    body["list_renewal"] = _list_renewal_beat()
     # the launcher watchdog's own state; /v1/guard-heartbeat copies none of it (that route serves whitelisted counts)
     body["launcher_watchdog"] = _launcher_watchdog_beat()
     body["gus_dbw"] = _gus_dbw_beat()
+    body["local_publish"] = _local_publish_beat()
     if stall_check:
         body["scheduler_stall"] = _stall_summary()
     data = json.dumps(body, indent=2).encode("utf-8")

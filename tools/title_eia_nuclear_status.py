@@ -33,6 +33,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from core import catalog_path  # noqa: E402 - the one catalogue resolver (plan step 1)
+from updater.error_text import clean_request_errors  # noqa: E402
 from core.titles import clean_title  # noqa: E402 - one rule for title line breaks (2026-10-01)
 CACHE = os.path.join(ROOT, "data", "_eia_nuclear_facilities.json")
 API = "https://api.eia.gov/v2/nuclear-outages/generator-nuclear-outages/facet/facility/"
@@ -56,8 +57,10 @@ def facilities() -> dict:
     if os.path.exists(CACHE):
         return json.load(io.open(CACHE, encoding="utf-8"))
     import requests
-    r = requests.get(API, params={"api_key": _key()}, timeout=180)
-    r.raise_for_status()
+    key = _key()
+    with clean_request_errors(key):
+        r = requests.get(API, params={"api_key": key}, timeout=180)
+        r.raise_for_status()
     facets = (r.json().get("response") or {}).get("facets") or []
     out = {str(f.get("id")): str(f.get("name")).strip()
            for f in facets if f.get("id") is not None and f.get("name")}

@@ -36,6 +36,7 @@ import urllib.parse
 # Importing core.derive_csv also puts clients/python on sys.path (it does so at
 # module import), which is what makes `from econdl import ...` work below.
 from core.derive_csv import _series_csv_bytes
+from econdl._resolve import _EMPTY_VALUES_NOT_IN_CSV, NoNumbers
 
 PREFIX = "series"
 PUT_TRIES = 7
@@ -223,6 +224,12 @@ MAX_DECLARED_WORKERS = 64      # the registry validator's ceiling for `csv_deriv
 POOL_HEADROOM = 8              # connections above the worker count for a declared-width store
 
 
+def _csv_span(body: bytes):
+    """[first, last] obs_date of a CSV series_id,obs_date,value, or None without a row."""
+    days = [line.rsplit(",", 2)[1] for line in body.decode("utf-8").splitlines()[1:] if line]
+    return [min(days), max(days)] if days else None
+
+
 def _put_store(blob, workers: int):
     """The store a DECLARED-width derive's threads write to: `blob` itself, or a sibling R2Blob.
 
@@ -231,8 +238,8 @@ def _put_store(blob, workers: int):
     above 10 only queues for a connection. Measured on the cloud runner: 17.0 PUT-heavy ids/s at
     8 workers (2.1 per worker), and bea's 64 threads on a 10-connection pool reached ~22/s. So a
     source that declares more workers (registry `csv_derive_workers`, fed_board 24) needs a client
-    with workers + POOL_HEADROOM connections - the csv_store(pool=) pattern of
-    tools/_derive_bea_bulk.py.
+    with workers + POOL_HEADROOM connections - core/derive_csv.py
+    does the same with csv_store(pool=).
 
     THE SAME STORE, THE SAME GUARD (AR-458 r2 (d), R1204). The sibling is an R2Blob on the SAME
     bucket with the same write flag, so every CSV still goes to the store the caller chose. Its
@@ -390,6 +397,11 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
     deferred_ids: list[str] = []
     # THIRD OUTCOME (flow grain only): too large for the cloud path. {series_id: store rows}.
     large: dict[str, int] = {}
+    # FOURTH OUTCOME: every stored value of the id is empty (econdl._resolve.NoNumbers). No CSV is written, a retry
+    # cannot help, and it is no failure. {series_id: {"word", "periods"}}; the caller books it (csv_no_numbers).
+    no_numbers: dict[str, dict] = {}
+    # {series_id: [first, last date]} of the PUT CSVs of these sources: the catalogue dates when a number comes back.
+    csv_spans: dict[str, list] = {}
     kept: dict[str, int] = {}            # csv_merge_served: {series_id: served dates kept}
     flow_cap = int(flow_max_rows if flow_max_rows is not None
                    else (os.environ.get("AQUEDUCT_FLOW_DERIVE_MAX_ROWS", "")
@@ -405,6 +417,15 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
                    for p in resolved_paths(_resolve.resolve(sid)))
 
     fence = _fence_exc()
+    from core import coverage_dates                                    # noqa: PLC0415
+    _dates_on = coverage_dates.keeping()                               # after T0 only; raises when they would be lost
+
+    def _publish(sid, body) -> bool:
+        """PUT the CSV, then remember its first and last date for the catalogue row (core/coverage_dates.py)."""
+        ok = _put_with_retry(_blob(), r2_key(sid), body)
+        if ok and _dates_on:
+            coverage_dates.note(sid, body)
+        return ok
 
     def _one_flow(sid):
         # FLOW PATH: ceiling first (a footer read), then the SORTED STREAMING derive —
@@ -447,7 +468,7 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
                 os.remove(tmp)
             except OSError:
                 pass
-        return ((sid, "ok", None, n) if _put_with_retry(_blob(), r2_key(sid), body)
+        return ((sid, "ok", None, n) if _publish(sid, body)
                 else (sid, "fail", "PUT exhausted", n))
 
     merge_sources = _merge_served_sources()
@@ -459,9 +480,16 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
             body = _series_csv_bytes(sid)
         except fence:
             raise
+        except NoNumbers as e:
+            return sid, "no_numbers", str(e), {"word": e.word, "periods": e.periods}
         except Exception as e:  # store-coverage gap or resolver error — loud, queued
             _raise_if_fence_in_disguise(fence, e)
             return sid, "fail", f"{type(e).__name__}: {str(e)[:90]}", None
+        if str(sid).split(":", 1)[0] in _EMPTY_VALUES_NOT_IN_CSV:
+            span = _csv_span(body)
+            if span:
+                with lock:
+                    csv_spans[str(sid)] = span
         if str(sid).split(":", 1)[0] in merge_sources:
             try:
                 served = _blob().get(r2_key(sid))
@@ -486,7 +514,7 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
                 if n_kept:
                     with lock:
                         kept[sid] = n_kept
-        return ((sid, "ok", None, None) if _put_with_retry(_blob(), r2_key(sid), body)
+        return ((sid, "ok", None, None) if _publish(sid, body)
                 else (sid, "fail", "PUT exhausted", None))
 
     put_ids: list[str] = []          # WHICH ids were PUT: a fence trip must never book one of these as not derived
@@ -497,6 +525,8 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
             if status == "ok":
                 put += 1
                 put_ids.append(sid)
+                if _dates_on:
+                    coverage_dates.book(coverage_dates.BOOK_EVERY)   # a killed pass keeps them
                 if put % 500 == 0:
                     print(f"  derived+put {put:,} CSVs (failed {len(failed):,})...",
                           flush=True)
@@ -505,6 +535,9 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
                 # to the desktop derive (csv_desktop_owed), where health surfaces it.
                 large[sid] = int(rows or 0)
                 print(f"  CSV derive DEFERRED TO DESKTOP {sid}: {why}", flush=True)
+            elif status == "no_numbers":
+                no_numbers[sid] = dict(rows)
+                print(f"  NO CSV WRITTEN {why}", flush=True)
             else:
                 failed.append(sid)
                 failed_reasons[sid] = str(why)
@@ -583,12 +616,21 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
             ex.shutdown(wait=False, cancel_futures=True)
         with lock:
             trip.derive_partial = {"put_ids": list(put_ids), "failed": list(failed),
-                                   "failed_reasons": dict(failed_reasons), "deferred_large": dict(large)}
+                                   "failed_reasons": dict(failed_reasons), "deferred_large": dict(large),
+                                   "no_numbers": dict(no_numbers), "csv_spans": dict(csv_spans)}
+        if _dates_on:
+            try:
+                coverage_dates.book()
+            except fence:
+                pass                                   # still in memory: the flush after the unit books them
         print(f"  derive stopped by the orchestrator's fence: {len(put_ids):,} of {len(ids):,} id(s) PUT before it; "
               f"the rest are NOT derived (running PUTs finish in the background, unbooked)", flush=True)
         raise
     finally:
         _hb_stop.set()                # the heartbeat must not outlive the phase (R1246 finding 4)
+
+    if _dates_on:
+        coverage_dates.book()          # before the caller clears a retry row of what was PUT
 
     if deferred:
         # Disclosed, never silent: a capped derive that said nothing would read as full
@@ -619,7 +661,8 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
               f"queued for retry", flush=True)
     return {"put": put, "put_ids": put_ids, "failed": failed, "deferred": deferred,
             "deferred_ids": deferred_ids, "failed_reasons": failed_reasons,
-            "skipped_identical": skipped, "deferred_large": large, "served_dates_kept": kept}
+            "skipped_identical": skipped, "deferred_large": large, "served_dates_kept": kept,
+            "no_numbers": no_numbers, "csv_spans": csv_spans}
 
 
 def _check(series_id: str | None) -> int:

@@ -55,6 +55,8 @@ import pyarrow.parquet as pq
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 RAW = os.path.join(ROOT, "data", "raw", "noaa")
+sys.path.insert(0, ROOT)
+from core.atomic import atomic_replace, replacing, temp_beside  # noqa: E402
 OUT = os.path.join(ROOT, "data", "clean_full", "noaa")
 UA = "Econ-Fin Data Library admin@hfdatalibrary.com"
 LICENSE_ID = "us-public-domain"
@@ -316,6 +318,7 @@ class ShardWriter:
         self.total_cap = total_cap
         self._buffered = 0
         self.writers: dict[str, pq.ParquetWriter] = {}
+        self._tmp: dict[str, tuple] = {}         # prefix -> (temporary file, final file); see close() and abort()
         self.buffers: dict[str, dict] = {}
         self.n_obs: dict[str, int] = {}
         # series meta accumulators: key -> dict (per shard, list of rows)
@@ -337,9 +340,21 @@ class ShardWriter:
         if w is None:
             os.makedirs(OUT, exist_ok=True)
             path = os.path.join(OUT, f"{self.ds}__{prefix}.parquet")
-            w = pq.ParquetWriter(path, self.SCHEMA, compression="zstd")
-            self.writers[prefix] = w
+            tmp = temp_beside(path)
+            w = pq.ParquetWriter(tmp, self.SCHEMA, compression="zstd")
+            self.writers[prefix], self._tmp[prefix] = w, (tmp, path)
         return w
+
+    def abort(self):
+        """Drop every shard that is not in place yet: the stored shards stay as they were. After close() there is none."""
+        for w in self.writers.values():
+            w.close()
+        for tmp, _path in self._tmp.values():
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        self._tmp.clear()
 
     def add_obs(self, prefix, station, series_key, obs_date, element, value, attributes):
         b = self._buf(prefix)
@@ -403,6 +418,10 @@ class ShardWriter:
             self._flush(prefix)
         for w in self.writers.values():
             w.close()
+        # All shards are whole now. Until here no stored file has changed.
+        for prefix in list(self._tmp):
+            atomic_replace(*self._tmp[prefix])
+            del self._tmp[prefix]
         # write per-shard series sidecars
         shard_series: dict[str, list] = {}
         for (prefix, station, element), (n, dmin, dmax) in self._series_span.items():
@@ -438,9 +457,8 @@ class ShardWriter:
                 "start": pa.array([r["start"] for r in rows], pa.string()),
                 "end": pa.array([r["end"] for r in rows], pa.string()),
             }
-            pq.write_table(pa.table(cols),
-                           os.path.join(OUT, f"{self.ds}__{prefix}__series.parquet"),
-                           compression="zstd")
+            with replacing(os.path.join(OUT, f"{self.ds}__{prefix}__series.parquet")) as tmp:
+                pq.write_table(pa.table(cols), tmp, compression="zstd")
         return shard_series
 
 

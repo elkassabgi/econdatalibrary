@@ -256,7 +256,7 @@ jobs:
           # merge that does not hold all rows. Do not wait for the kill.
           # THE 32 IMF MEMBERS LEFT 2026-12-24 (owner's decision): the IMF sources are paused until the IMF
           # answers on automatic downloads. updater/registry.yaml, entry imf_commodity, says why and how to end it;
-          # the revert puts the members back. registry.validate refuses a paused source in this list.
+          # put the members back then. registry.validate refuses a paused source in this list.
           ALL='["un_wpp","bundesbank","unctad_ictgoods"]'
           REQ='${{ inputs.source }}'
           if [ -z "$REQ" ]; then

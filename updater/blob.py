@@ -93,7 +93,10 @@ def read_table(path: str, columns=None):
         if data is None:
             raise FileNotFoundError(f"R2 object absent for {path!r}")
         return pq.read_table(io.BytesIO(data), columns=columns)
-    return pq.read_table(path, columns=columns)
+    # partitioning=None: the FILE's own columns, as the R2 branch gives. By default Arrow adds a
+    # column for a folder named period=2013q3, and merge then refuses the source's next write to
+    # that file ("new data is missing column(s) ['period']").
+    return pq.read_table(path, columns=columns, partitioning=None)
 
 
 def iter_batches(path: str, columns=None, batch_size: int = 1_000_000):
@@ -651,6 +654,16 @@ def _count_skip() -> None:
     with _SKIPPED_LOCK:
         SKIPPED_IDENTICAL[0] += 1
 
+
+def _stream_to_file(body, dst_path: str) -> str:
+    h = hashlib.md5()                                                 # noqa: S324 - content id
+    with open(dst_path, "wb") as fh:
+        for chunk in iter(lambda: body.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+            fh.write(chunk)
+    return h.hexdigest()
+
+
 class R2Blob:
     """R2-backed Blob. Keys are object keys inside the ``econ-data`` bucket.
 
@@ -845,6 +858,61 @@ class R2Blob:
             kw["ContentType"] = ct
         self.client.upload_file(src_path, self.bucket, key,
                                 ExtraArgs=kw or None)
+
+    def put_file_if(self, key: str, src_path: str, *, if_match: str | None = None, if_none_match: bool = False,
+                    gzip_csv: bool = False, metadata: dict | None = None) -> str | None:
+        """put_if for a FILE, streamed: ONE conditional PUT (never multipart, so the ETag is the file's md5).
+        gzip_csv=True stores an already-gzipped series CSV with put_gzip_file's markers.
+        Returns the new ETag, or None when R2 refused the condition. A None is NOT proof that nothing was
+        written: a retry after a lost answer is refused by the ETag of our own first PUT (R1584, R1829) - the
+        caller asks etag(key) before it concludes. Refuses a file over R2's 5 GiB single-PUT limit."""
+        if (if_match is not None) == bool(if_none_match):
+            raise ValueError(f"{key}: put_file_if needs exactly one of if_match / if_none_match")
+        if if_match is not None and not if_match.strip('"'):
+            raise ValueError(f"{key}: put_file_if with an empty if_match")
+        size = os.path.getsize(src_path)
+        if size >= 5 * 1024 ** 3:
+            raise ValueError(f"{key}: {size:,} B is over the 5 GiB single-PUT limit")
+        from botocore.exceptions import ClientError
+        kw = {}
+        ct = _CONTENT_TYPES.get(os.path.splitext(key)[1].lower())
+        if ct:
+            kw["ContentType"] = ct
+        if gzip_csv:
+            _refuse_not_gzip_file(key, src_path)
+            kw.update(ContentType="text/csv", ContentEncoding="gzip", Metadata=dict(metadata or {}))
+        if if_match is not None:
+            kw["IfMatch"] = '"' + if_match.strip('"') + '"'
+        else:
+            kw["IfNoneMatch"] = "*"
+        try:
+            with open(src_path, "rb") as fh:
+                resp = self.client.put_object(Bucket=self.bucket, Key=key, Body=fh, **kw)
+        except ClientError as e:
+            if _is_precondition_failed(e):
+                return None
+            raise
+        return ((resp or {}).get("ETag") or "").strip('"')
+
+    def copy_if(self, key: str, dst: str, if_match: str) -> None:
+        """Server-side copy of `key` to `dst`, only while `key` still carries `if_match`. CopySource is a dict on
+        purpose: a CSV key holds a literal %3A, which the string form decodes."""
+        self.client.copy_object(Bucket=self.bucket, Key=dst, CopySource={"Bucket": self.bucket, "Key": key},
+                                CopySourceIfMatch='"' + if_match.strip('"') + '"', MetadataDirective="COPY")
+
+    def list_meta(self, prefix: str) -> dict:
+        """{key: {"etag", "size", "modified"}} under a prefix, from the listing alone."""
+        out = {}
+        for page in self.client.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix):
+            for o in page.get("Contents", []):
+                out[o["Key"]] = {"etag": o["ETag"].strip('"'), "size": o["Size"], "modified": o["LastModified"]}
+        return out
+
+    def download(self, key: str, dst_path: str, if_match: str | None = None) -> str:
+        """Stream the stored bytes (no decoding) to a file; returns their md5."""
+        kw = {"IfMatch": '"' + if_match.strip('"') + '"'} if if_match else {}
+        body = self.client.get_object(Bucket=self.bucket, Key=key, **kw)["Body"]
+        return _stream_to_file(body, dst_path)
 
     def put_gzip_file(self, key: str, src_path: str, metadata: dict | None = None) -> None:
         """Stream an ALREADY-GZIPPED series CSV file as one object marked ContentEncoding gzip - what
@@ -1142,6 +1210,55 @@ class SelfhostBlob:
             raise FileNotFoundError(f"{key} is not in the store {self.root}")
         self.store.put(dst, self.get(key), etag=meta["etag"], content_encoding=meta["content_encoding"],
                        content_type=meta["content_type"], custom_metadata=meta["custom_metadata"])
+
+    def put_file_if(self, key: str, src_path: str, *, if_match: str | None = None, if_none_match: bool = False,
+                    gzip_csv: bool = False, metadata: dict | None = None) -> str | None:
+        """R2Blob.put_file_if's twin; the condition is checked inside the store's write transaction (put_if)."""
+        if (if_match is not None) == bool(if_none_match):
+            raise ValueError(f"{key}: put_file_if needs exactly one of if_match / if_none_match")
+        if if_match is not None and not if_match.strip('"'):
+            raise ValueError(f"{key}: put_file_if with an empty if_match")
+        _refuse_or_own_store_write(f"put {key}", key)
+        if gzip_csv:
+            _refuse_not_gzip_file(key, src_path)
+        with open(src_path, "rb") as f:
+            data = f.read()
+        etag = hashlib.md5(data).hexdigest()                              # noqa: S324
+        try:
+            self.store.put(key, data, etag=etag, content_encoding="gzip" if gzip_csv else None,
+                           content_type="text/csv" if gzip_csv else _CONTENT_TYPES.get(os.path.splitext(key)[1].lower()),
+                           custom_metadata=dict(metadata or {}), if_match=if_match, if_none_match=bool(if_none_match))
+        except _blobstore_module().PreconditionFailed:
+            return None
+        return etag
+
+    def list_meta(self, prefix: str) -> dict:
+        """R2Blob.list_meta's twin (one index read per key)."""
+        from datetime import datetime                                     # noqa: PLC0415
+        out = {}
+        for k, t in self.store.list_stored(prefix):
+            m = self.store.head(k)
+            if m is not None:
+                out[k] = {"etag": m["etag"], "size": m["size"], "modified": datetime.fromisoformat(t)}
+        return out
+
+    def copy_if(self, key: str, dst: str, if_match: str) -> None:
+        """R2Blob.copy_if's twin. The caller holds the writer lock (copy takes it), so the check and the copy
+        cannot be separated by another writer."""
+        _refuse_or_own_store_write(f"copy {key} -> {dst}")
+        if self.etag(key) != if_match.strip('"'):
+            raise RuntimeError(f"{key} changed: its etag is not the one expected")
+        self.copy(key, dst)
+
+    def download(self, key: str, dst_path: str, if_match: str | None = None) -> str:
+        """R2Blob.download's twin."""
+        meta = self.store.head(key)
+        if meta is None:
+            raise FileNotFoundError(key)
+        if if_match and meta["etag"] != if_match.strip('"'):
+            raise RuntimeError(f"{key} changed: its etag is not the one expected")
+        with open(meta["path"], "rb") as body:
+            return _stream_to_file(body, dst_path)
 
     def head_meta(self, key: str) -> dict | None:
         """R2Blob.head_meta's twin, from the store's index (a quoted ETag, as R2 returns it)."""

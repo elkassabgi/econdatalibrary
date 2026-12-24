@@ -47,7 +47,8 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow, SourceRow, LicenseRow } from "./types.ts";
-import { headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
+import { etrNote, headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
+import { dataWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE } from "./sql.ts";
 import {
   csv, csvStream, csvPassthrough, json, notFound, notMigrated, dataUnavailable, resolverEmpty,
@@ -61,9 +62,20 @@ import {
 } from "./csvStream.ts";
 import type { FilterOpts, Primed } from "./csvStream.ts";
 import { isGated } from "./denylist.ts";
+import { noPublishedValues, noValuesDetail } from "./noValues.ts";
 import { GEO_PROJECTION_SOURCES, geoAlias, normalizeGeoParam, filterGeoRows } from "./geoProjection.ts";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** `x-econdl-date-rule`: the version of the rule that made this file's dates, when the stored object names one
+ *  (custom metadata `date-rule`, written with the CSV by the tool that publishes it). The clients use it to
+ *  tell a file made again with a corrected rule from an older one, so it is read from the object whose rows
+ *  are sent and never from the catalogue. A value of another form is not sent: no header means "not known". */
+const DATE_RULE_RE = /^\d{4}-\d{2}-\d{2}[a-z]?$/;
+function dateRuleHeader(obj: { customMetadata?: Record<string, string> }): Record<string, string> {
+  const rule: unknown = obj.customMetadata?.["date-rule"];
+  return typeof rule === "string" && DATE_RULE_RE.test(rule) ? { "x-econdl-date-rule": rule } : {};
+}
 
 // The objects are WRITTEN by Python (tools/derive_csv_bulk.csv_key, core/derive_csv),
 // which uses urllib.parse.quote(id, safe="") — i.e. RFC 3986 percent-encoding of
@@ -159,7 +171,8 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
     // education, ethnicity and survey. Those rows are different populations, not duplicates, and
     // nothing in the CSV separates them. Said out loud until the key is repaired, because the
     // alternative is delivering it as if it were clean.
-    headerRows("Caveat", source === "idb" ? IDB_CAVEAT : null) +
+    headerRows("Caveat", source === "idb" ? IDB_CAVEAT : source === "etr" ? etrNote(seriesId) : null) +
+    headerRows("WARNING", dataWarning(source)) +
     row("Homepage", src?.homepage) +
     row("Terms", src?.terms_url) +
     row("Cite as", citation) +
@@ -265,6 +278,11 @@ export async function handleSeriesCsv(
       `Request the whole series and filter client-side.`);
   }
 
+  // 3b) the publisher shows no number for any period: said from the catalogue row, BEFORE the object is read, so
+  //     what the store holds under this id does not matter (src/noValues.ts).
+  const noValues = noValuesDetail(series);
+  if (noValues !== null) return noPublishedValues(seriesId, noValues);
+
   // 4) fetch the pre-derived CSV object from R2.
   const obj = await env.SERIES_BUCKET.get(objectKey(seriesId));
   if (obj === null) {
@@ -351,12 +369,13 @@ export async function handleSeriesCsv(
   // The R2 ETag describes the FULL stored object: never attach it to a projected OR
   // date-windowed body (R582 F8 — the window case was leaking it).
   const whole = geoFilter === null && from === null && to === null;
-  if (bare) return csv(filtered, whole ? { etag: obj.httpEtag } : undefined);
+  const rule = dateRuleHeader(obj);
+  if (bare) return csv(filtered, whole ? { etag: obj.httpEtag, ...rule } : rule);
   const note = geoFilter !== null
     ? `# Projection: rows for geo=${geoFilter} of grouped series ${seriesId}` +
       (requestedId !== seriesId ? ` (requested as ${requestedId})` : "") + "\n"
     : "";
-  return csv((await citationHeader(seriesId, series, env)) + note + filtered);
+  return csv((await citationHeader(seriesId, series, env)) + note + filtered, rule);
 }
 
 /** Serve a large object without holding it (csvStream.ts; ledger R579/R582/R585).
@@ -463,6 +482,7 @@ export async function streamLarge(
     const omitted: Record<string, string> = {
       "x-econdl-citation-omitted": "large-object",
       "link": `</v1/series/${encodeURIComponent(seriesId)}.metadata.json>; rel="describedby"`,
+      ...dateRuleHeader(fresh),                 // of the object that is sent, not of the primed one
     };
     if (bare) omitted["etag"] = fresh.httpEtag;
     if (!gzipped) {
@@ -588,7 +608,8 @@ export async function streamLarge(
   })();
   settle(run, () => stats.bytesOut);
   // The R2 ETag describes the FULL stored object — only on the bare, unfiltered path.
-  const extra = bare && !filtered ? { etag: obj.httpEtag } : undefined;
+  const rule = dateRuleHeader(obj);
+  const extra = bare && !filtered ? { etag: obj.httpEtag, ...rule } : rule;
   return csvStream(readable, obj.size, extra);
 }
 
@@ -605,6 +626,7 @@ function applyDateWindow(text: string, from: string | null, to: string | null): 
     if (line.trim() === "") continue;
     const cols = line.split(",");
     const obsDate = cols[1] ?? ""; // series_id,obs_date,value
+    if (obsDate === "") continue; // a row without a date is in no date window (csvStream.ts rowPasses: the same)
     if (from !== null && obsDate < from) continue;
     if (to !== null && obsDate > to) continue;
     out.push(line);

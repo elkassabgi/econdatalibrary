@@ -36,6 +36,9 @@ import pyarrow as pa, pyarrow.parquet as pq
 import requests
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
+import sys as _sys
+_sys.path.insert(0, ROOT)
+from core.atomic import read_json, write_json  # noqa: E402
 OUT  = os.path.join(ROOT, "data", "clean_full", "ksh_stadat")
 BASE = "https://www.ksh.hu/stadat_files"
 # F5 WAF rejects minimal clients — full browser headers required for this source.
@@ -630,12 +633,10 @@ def emit_title_year(tid, rows, year, W):
 
 
 # ---------------------------------------------------------------- catalog
-def load_catalog() -> list[dict]:
-    if os.path.exists(CATALOG_FILE):
-        with open(CATALOG_FILE, encoding="utf-8") as f:
-            tables = json.load(f)
-        log(f"Loaded catalog: {len(tables)} tables")
-        return tables
+def fetch_catalog() -> list[dict]:
+    """KSH's toc.json of now. It also carries the date of the last change of each table, so a kept copy would say for ever
+    that nothing changed. Nothing is written: _catalog.json can be the snapshot of an earlier backfill
+    (tools/seed_ksh_backfill_vintages.py reads it as that)."""
     log("Fetching KSH STADAT toc.json ...")
     raw = get_bytes(f"{BASE}/toc.json")
     if raw is None:
@@ -643,10 +644,17 @@ def load_catalog() -> list[dict]:
         return []
     j = json.loads(raw.decode("utf-8-sig"))
     tables = [t for t in j.get("tables", []) if isinstance(t, dict) and t.get("id")]
-    os.makedirs(OUT, exist_ok=True)
-    with open(CATALOG_FILE, "w", encoding="utf-8") as f:
-        json.dump(tables, f, ensure_ascii=False)
     log(f"Catalog: {len(tables)} tables")
+    return tables
+
+
+def load_catalog() -> list[dict]:
+    """fetch_catalog() for a run of this job, which keeps the FIRST list it worked from: the store's one is the snapshot
+    of the June backfill, and there is no other copy."""
+    tables = fetch_catalog()
+    if tables and read_json(CATALOG_FILE) is None:
+        os.makedirs(OUT, exist_ok=True)
+        write_json(CATALOG_FILE, tables, ensure_ascii=False)
     return tables
 
 

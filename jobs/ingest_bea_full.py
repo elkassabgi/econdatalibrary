@@ -20,19 +20,24 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
+import re
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import requests
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 sys.path.insert(0, ROOT)
 from core.config import require  # noqa: E402
+from updater.error_text import no_request_query  # noqa: E402
+from updater.errors import raise_if_unit_timeout  # noqa: E402
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 API = "https://apps.bea.gov/api/data/"
@@ -48,7 +53,8 @@ MAX_WORKERS = 6
 _thread_local = threading.local()
 _done_lock = threading.Lock()
 _stats_lock = threading.Lock()
-STATS = {"groups": 0, "rows": 0, "calls": 0, "errors": 0}
+STATS = {"groups": 0, "rows": 0, "calls": 0, "errors": 0,
+         "marked": 0, "mark_with_number": 0, "unknown_mark": 0}      # cell(): see there
 
 
 def _session():
@@ -155,6 +161,7 @@ def call(method="GetData", strict=False, **params):
     s = _session()
     backoff_extra = 0
     for attempt in range(12):
+        raise_if_unit_timeout()
         _rate_limit_acquire()
         try:
             r = s.get(API, params=p, timeout=240)
@@ -201,11 +208,12 @@ def call(method="GetData", strict=False, **params):
             # question 11 more times with ~4.4 min of sleeps before failing the same way.
             raise
         except Exception as e:  # noqa: BLE001
+            raise_if_unit_timeout(e)             # the updater's hard limit is no network error: do not try again
             if attempt >= 11:
                 with _stats_lock:
                     STATS["errors"] += 1
                 if strict:
-                    raise CallFailed(f"{params}: {type(e).__name__}: {e}") from e
+                    raise CallFailed(no_request_query(f"{params}: {type(e).__name__}: {e}", KEY)) from None
                 return []
             time.sleep(4 * (attempt + 1))
     # exhausted retries (likely persistent quota): record and return empty
@@ -232,6 +240,57 @@ def pval(s):
         return None
 
 
+# BEA PRINTS A MARK WHERE IT SHOWS NO NUMBER. BEA's own beaapi library (response_to_table.py) looks for "(D)" in DataValue
+# and in NoteRef, so both fields are read here, and a mark in one of them is enough whatever the other holds. A "0" with
+# no mark in either field IS a zero for this parser: the answer then has nothing that tells the two apart. Meanings, from
+# BEA's table footnotes: (D) withheld to avoid disclosure of confidential information, (NA) not available, (NM) not
+# meaningful, (L) and (T) too small to show.
+_MARK = re.compile(r"\((?:\*|[A-Z]{1,3})\)")
+_NO_NUMBER = frozenset({"(D)", "(NA)", "(NM)", "(L)", "(T)", "(C)", "(S)", "(X)"})
+_ROUNDS_TO_ZERO = "(*)"                                 # a value that rounds to zero: 0 is right, with its reason
+
+
+def _count(what):
+    with _stats_lock:
+        STATS[what] += 1
+
+
+def cell(row, field="DataValue"):
+    """(value, note) of one BEA row: THE one reading of a cell, for every dataset.
+
+      a number, no mark        -> (number, None)     a printed 0 without a mark stays 0
+      a mark for "no number"   -> (None, mark)       in either place, whatever number stands beside it
+      (*)                      -> (0 or the printed number, "(*)")
+      blank, no mark           -> (None, None)       the caller drops the row, as always
+    A code in brackets that this list does not know: a 0 beside it is not believed, another number is kept; both are
+    counted (STATS). A plain "*" or a table number in NoteRef is a general footnote and says nothing about the value."""
+    raw = row.get(field)
+    text = "" if raw is None else str(raw).replace(",", "").strip()
+    if not text and field != "DataValue":
+        text = str(row.get("DataValue") or "").replace(",", "").strip()
+    num = pval(text)
+    if num is not None and not math.isfinite(num):
+        num = None
+    marks = [t for t in re.split(r"[\s,;]+", str(row.get("NoteRef") or "").upper()) if _MARK.fullmatch(t)]
+    shown = str(row.get("DataValue") or "").strip().upper()
+    if _MARK.fullmatch(shown):
+        marks.insert(0, shown)
+    elif num is None and text:
+        marks.insert(0, text)                           # "...", "n.a.": no number, and this is what BEA printed
+    if not marks:
+        return num, None
+    note = " ".join(dict.fromkeys(marks))
+    if all(m == _ROUNDS_TO_ZERO for m in marks):
+        return (0.0 if num is None else num), note
+    if num and not any(m in _NO_NUMBER for m in marks):
+        _count("unknown_mark")
+        return num, note
+    _count("marked")
+    if num:
+        _count("mark_with_number")
+    return None, note
+
+
 def pdate(tp):
     """BEA TimePeriod -> date. Handles YYYY, YYYYQn, YYYYMmm, YYYY-MM."""
     tp = str(tp).strip()
@@ -256,10 +315,23 @@ def pdate(tp):
 
 
 # ---------------------------------------------------------------- write helper
-def write_group(dataset, group_id, series_keys, dates, values, extra_cols=None):
+def number_before_mark(tbl):
+    """tbl without an empty row whose (series_key, obs_date) has a row with a number too. One answer can hold both; the
+    merge keeps the last row of a pair, so the order of the answer would decide. The number is kept."""
+    if not tbl.column("value").null_count:
+        return tbl
+    keys, dates = tbl.column("series_key").to_pylist(), tbl.column("obs_date").to_pylist()
+    shown = pc.is_valid(tbl.column("value")).to_pylist()
+    has_number = {(k, d) for k, d, v in zip(keys, dates, shown) if v}
+    keep = [v or (k, d) not in has_number for k, d, v in zip(keys, dates, shown)]
+    return tbl if all(keep) else tbl.filter(pa.array(keep, pa.bool_()))
+
+
+def write_group(dataset, group_id, series_keys, dates, values, notes, extra_cols=None):
     """Write one grouped Parquet: many series in one file.
 
-    Columns: series_key, obs_date, value (+ optional extra columns dict of lists).
+    Columns: series_key, obs_date, value, value_note (+ optional extra columns dict of lists). An empty value has
+    BEA's mark in value_note (cell()).
     Returns rows written (0 if nothing)."""
     if not series_keys:
         return 0
@@ -267,19 +339,20 @@ def write_group(dataset, group_id, series_keys, dates, values, extra_cols=None):
         "series_key": pa.array(series_keys, type=pa.string()),
         "obs_date": pa.array(dates, type=pa.date32()),
         "value": pa.array(values, type=pa.float64()),
+        "value_note": pa.array(notes, type=pa.string()),
     }
     if extra_cols:
         for k, v in extra_cols.items():
             cols[k] = pa.array(v)
-    tbl = pa.table(cols)
+    tbl = number_before_mark(pa.table(cols))
     ddir = os.path.join(OUT, dataset)
     os.makedirs(ddir, exist_ok=True)
     safe = group_id.replace("/", "_").replace("\\", "_").replace(" ", "_")
     pq.write_table(tbl, os.path.join(ddir, f"{safe}.parquet"), compression="zstd")
     with _stats_lock:
         STATS["groups"] += 1
-        STATS["rows"] += len(series_keys)
-    return len(series_keys)
+        STATS["rows"] += tbl.num_rows
+    return tbl.num_rows
 
 
 # ---------------------------------------------------------------- done-set
@@ -339,19 +412,20 @@ def _keys(vals):
 def fetch_table_freq(dataset, table, freqs=("A", "Q", "M"), year="ALL", strict=False):
     """(series_keys, dates, values) for one NIPA-family table. THE parse the store was built with;
     the updater calls it with a year window and strict=True (updater/strategies/fetchers/bea.py)."""
-    sk, ds, vs = [], [], []
+    sk, ds, vs, ns = [], [], [], []
     for fr in freqs:
         rows = call(datasetname=dataset, TableName=table, Frequency=fr, Year=year, strict=strict)
         for row in rows:
             code = row.get("SeriesCode")
             od = pdate(row.get("TimePeriod"))
-            val = pval(row.get("DataValue"))
-            if not code or od is None or val is None:
+            val, note = cell(row)
+            if not code or od is None or (val is None and note is None):
                 continue
             sk.append(f"{code}:{fr}")
             ds.append(od)
             vs.append(val)
-    return sk, ds, vs
+            ns.append(note)
+    return sk, ds, vs, ns
 
 
 def _ingest_table_freq_dataset(M, dataset, freqs, done, resume):
@@ -361,8 +435,8 @@ def _ingest_table_freq_dataset(M, dataset, freqs, done, resume):
         gkey = f"{dataset}:{table}"
         if resume and gkey in done:
             return f"skip {gkey}"
-        sk, ds, vs = fetch_table_freq(dataset, table, freqs)
-        n = write_group(dataset, table, sk, ds, vs)
+        sk, ds, vs, ns = fetch_table_freq(dataset, table, freqs)
+        n = write_group(dataset, table, sk, ds, vs, ns)
         mark_done(done, gkey)
         return f"{gkey}: {n} rows"
 
@@ -371,18 +445,19 @@ def _ingest_table_freq_dataset(M, dataset, freqs, done, resume):
 
 # ---- FixedAssets: per table (annual only); key = SeriesCode
 def fetch_fixedassets(table, year="ALL", strict=False):
-    sk, ds, vs = [], [], []
+    sk, ds, vs, ns = [], [], [], []
     rows = call(datasetname="FixedAssets", TableName=table, Year=year, strict=strict)
     for row in rows:
         code = row.get("SeriesCode")
         od = pdate(row.get("TimePeriod"))
-        val = pval(row.get("DataValue"))
-        if not code or od is None or val is None:
+        val, note = cell(row)
+        if not code or od is None or (val is None and note is None):
             continue
         sk.append(str(code))
         ds.append(od)
         vs.append(val)
-    return sk, ds, vs
+        ns.append(note)
+    return sk, ds, vs, ns
 
 
 def _ingest_fixedassets(M, done, resume):
@@ -392,8 +467,8 @@ def _ingest_fixedassets(M, done, resume):
         gkey = f"FixedAssets:{table}"
         if resume and gkey in done:
             return f"skip {gkey}"
-        sk, ds, vs = fetch_fixedassets(table)
-        n = write_group("FixedAssets", table, sk, ds, vs)
+        sk, ds, vs, ns = fetch_fixedassets(table)
+        n = write_group("FixedAssets", table, sk, ds, vs, ns)
         mark_done(done, gkey)
         return f"{gkey}: {n} rows"
 
@@ -408,7 +483,7 @@ def _ingest_gdpbyindustry(M, dataset, freqs, done, resume):
             return f"skip {gkey}"
         rows = call(datasetname=dataset, TableID="ALL", Industry="ALL",
                     Frequency=fr, Year="ALL")
-        sk, ds, vs = [], [], []
+        sk, ds, vs, ns = [], [], [], []
         for row in rows:
             tid = row.get("TableID")
             ind = row.get("Industry")
@@ -416,13 +491,14 @@ def _ingest_gdpbyindustry(M, dataset, freqs, done, resume):
             yr = row.get("Year")
             qtr = row.get("Quarter")
             od = _gdp_date(yr, qtr, fr)
-            val = pval(row.get("DataValue"))
-            if tid is None or ind is None or od is None or val is None:
+            val, note = cell(row)
+            if tid is None or ind is None or od is None or (val is None and note is None):
                 continue
             sk.append(f"T{tid}:{ind}:{fr}")
             ds.append(od)
             vs.append(val)
-        n = write_group(dataset, f"all_freq{fr}", sk, ds, vs)
+            ns.append(note)
+        n = write_group(dataset, f"all_freq{fr}", sk, ds, vs, ns)
         mark_done(done, gkey)
         return f"{gkey}: {n} rows"
 
@@ -452,20 +528,21 @@ def _gdp_date(yr, qtr, fr):
 # ---- UnderlyingGDPbyIndustry: per TableID (Industry=ALL), annual; 1 file/table
 def fetch_under_gdpbyindustry(M, tid, year="ALL", strict=False):
     freqs = _keys(M["param_values"]["UnderlyingGDPbyIndustry"]["Frequency"])
-    sk, ds, vs = [], [], []
+    sk, ds, vs, ns = [], [], [], []
     for fr in freqs:
         rows = call(datasetname="UnderlyingGDPbyIndustry", TableID=tid,
                     Industry="ALL", Frequency=fr, Year=year, strict=strict)
         for row in rows:
             ind = row.get("Industry")
             od = _gdp_date(row.get("Year"), row.get("Quarter"), fr)
-            val = pval(row.get("DataValue"))
-            if ind is None or od is None or val is None:
+            val, note = cell(row)
+            if ind is None or od is None or (val is None and note is None):
                 continue
             sk.append(f"T{tid}:{ind}:{fr}")
             ds.append(od)
             vs.append(val)
-    return sk, ds, vs
+            ns.append(note)
+    return sk, ds, vs, ns
 
 
 def _ingest_under_gdpbyindustry(M, done, resume):
@@ -475,8 +552,8 @@ def _ingest_under_gdpbyindustry(M, done, resume):
         gkey = f"UnderlyingGDPbyIndustry:{tid}"
         if resume and gkey in done:
             return f"skip {gkey}"
-        sk, ds, vs = fetch_under_gdpbyindustry(M, tid)
-        n = write_group("UnderlyingGDPbyIndustry", f"T{tid}", sk, ds, vs)
+        sk, ds, vs, ns = fetch_under_gdpbyindustry(M, tid)
+        n = write_group("UnderlyingGDPbyIndustry", f"T{tid}", sk, ds, vs, ns)
         mark_done(done, gkey)
         return f"{gkey}: {n} rows"
 
@@ -493,18 +570,19 @@ def _ingest_inputoutput(M, done, resume):
         if resume and gkey in done:
             return f"skip {gkey}"
         rows = call(datasetname="InputOutput", TableID=tid, Year="ALL")
-        sk, ds, vs = [], [], []
+        sk, ds, vs, ns = [], [], [], []
         for row in rows:
             rc = row.get("RowCode") or row.get("RowDescr") or ""
             cc = row.get("ColCode") or row.get("ColDescr") or ""
             od = pdate(row.get("Year"))
-            val = pval(row.get("DataValue"))
-            if od is None or val is None:
+            val, note = cell(row)
+            if od is None or (val is None and note is None):
                 continue
             sk.append(f"{rc}|{cc}")
             ds.append(od)
             vs.append(val)
-        n = write_group("InputOutput", f"T{tid}", sk, ds, vs)
+            ns.append(note)
+        n = write_group("InputOutput", f"T{tid}", sk, ds, vs, ns)
         mark_done(done, gkey)
         return f"{gkey}: {n} rows"
 
@@ -522,32 +600,34 @@ def _ingest_ita(M, done, resume):
         if resume and gkey in done:
             print(f"  skip {gkey}", flush=True)
             continue
-        acc = {"sk": [], "ds": [], "vs": [], "tsid": []}
+        acc = {"sk": [], "ds": [], "vs": [], "ns": [], "tsid": []}
         lock = threading.Lock()
 
         def work(ctry, fr=fr, acc=acc, lock=lock):
             rows = call(datasetname="ITA", Indicator="ALL", AreaOrCountry=ctry,
                         Frequency=fr, Year="ALL")
-            loc_sk, loc_ds, loc_vs, loc_id = [], [], [], []
+            loc_sk, loc_ds, loc_vs, loc_ns, loc_id = [], [], [], [], []
             for row in rows:
                 ind = row.get("Indicator")
                 od = pdate(row.get("TimePeriod"))
-                val = pval(row.get("DataValue"))
-                if ind is None or od is None or val is None:
+                val, note = cell(row)
+                if ind is None or od is None or (val is None and note is None):
                     continue
                 loc_sk.append(f"{ind}:{ctry}")
                 loc_ds.append(od)
                 loc_vs.append(val)
+                loc_ns.append(note)
                 loc_id.append(row.get("TimeSeriesId") or "")
             with lock:
                 acc["sk"].extend(loc_sk)
                 acc["ds"].extend(loc_ds)
                 acc["vs"].extend(loc_vs)
+                acc["ns"].extend(loc_ns)
                 acc["tsid"].extend(loc_id)
             return len(loc_sk)
 
         _run(countries, work, f"ITA freq={fr}")
-        write_group("ITA", f"all_freq{fr}", acc["sk"], acc["ds"], acc["vs"],
+        write_group("ITA", f"all_freq{fr}", acc["sk"], acc["ds"], acc["vs"], acc["ns"],
                     extra_cols={"time_series_id": acc["tsid"]})
         mark_done(done, gkey)
 
@@ -574,10 +654,11 @@ def _map_all(items, fn, label, strict):
 
 
 def _accumulate(parts):
-    sk, ds, vs, tsid = [], [], [], []
+    out = ([], [], [], [], [])              # series_key, obs_date, value, note, time_series_id
     for p in parts:
-        sk.extend(p[0]); ds.extend(p[1]); vs.extend(p[2]); tsid.extend(p[3])
-    return sk, ds, vs, tsid
+        for whole, part in zip(out, p, strict=True):
+            whole.extend(part)
+    return out
 
 
 # ---- IIP: per TypeOfInvestment (Component=ALL, Freq=ALL). Group into 1 file;
@@ -588,18 +669,19 @@ def fetch_iip(M, year="ALL", strict=False):
     def one(toi):
         rows = call(datasetname="IIP", TypeOfInvestment=toi, Component="ALL",
                     Frequency="ALL", Year=year, strict=strict)
-        loc = ([], [], [], [])
+        loc = ([], [], [], [], [])
         for row in rows:
             comp = row.get("Component")
             fr = row.get("Frequency")
             od = pdate(row.get("TimePeriod"))
-            val = pval(row.get("DataValue"))
-            if comp is None or od is None or val is None:
+            val, note = cell(row)
+            if comp is None or od is None or (val is None and note is None):
                 continue
             loc[0].append(f"{toi}:{comp}:{fr}")
             loc[1].append(od)
             loc[2].append(val)
-            loc[3].append(row.get("TimeSeriesId") or "")
+            loc[3].append(note)
+            loc[4].append(row.get("TimeSeriesId") or "")
         return loc
     return _accumulate(_map_all(types, one, "IIP", strict))
 
@@ -609,8 +691,8 @@ def _ingest_iip(M, done, resume):
     if resume and gkey in done:
         print(f"  skip {gkey}", flush=True)
         return
-    sk, ds, vs, tsid = fetch_iip(M)
-    write_group("IIP", "all", sk, ds, vs, extra_cols={"time_series_id": tsid})
+    sk, ds, vs, ns, tsid = fetch_iip(M)
+    write_group("IIP", "all", sk, ds, vs, ns, extra_cols={"time_series_id": tsid})
     mark_done(done, gkey)
 
 
@@ -622,19 +704,20 @@ def fetch_intlservtrade(M, year="ALL", strict=False):
         rows = call(datasetname="IntlServTrade", TypeOfService="ALL",
                     TradeDirection="ALL", Affiliation="ALL",
                     AreaOrCountry=ctry, Year=year, strict=strict)
-        loc = ([], [], [], [])
+        loc = ([], [], [], [], [])
         for row in rows:
             tos = row.get("TypeOfService")
             td = row.get("TradeDirection")
             af = row.get("Affiliation")
             od = pdate(row.get("TimePeriod") or row.get("Year"))
-            val = pval(row.get("DataValue"))
-            if tos is None or od is None or val is None:
+            val, note = cell(row)
+            if tos is None or od is None or (val is None and note is None):
                 continue
             loc[0].append(f"{tos}:{td}:{af}:{ctry}")
             loc[1].append(od)
             loc[2].append(val)
-            loc[3].append(row.get("TimeSeriesId") or "")
+            loc[3].append(note)
+            loc[4].append(row.get("TimeSeriesId") or "")
         return loc
     return _accumulate(_map_all(countries, one, "IntlServTrade", strict))
 
@@ -644,8 +727,8 @@ def _ingest_intlservtrade(M, done, resume):
     if resume and gkey in done:
         print(f"  skip {gkey}", flush=True)
         return
-    sk, ds, vs, tsid = fetch_intlservtrade(M)
-    write_group("IntlServTrade", "all", sk, ds, vs, extra_cols={"time_series_id": tsid})
+    sk, ds, vs, ns, tsid = fetch_intlservtrade(M)
+    write_group("IntlServTrade", "all", sk, ds, vs, ns, extra_cols={"time_series_id": tsid})
     mark_done(done, gkey)
 
 
@@ -656,19 +739,20 @@ def fetch_intlservsta(M, year="ALL", strict=False):
     def one(ctry):
         rows = call(datasetname="IntlServSTA", Channel="ALL", Destination="ALL",
                     Industry="ALL", AreaOrCountry=ctry, Year=year, strict=strict)
-        loc = ([], [], [], [])
+        loc = ([], [], [], [], [])
         for row in rows:
             ch = row.get("Channel")
             de = row.get("Destination")
             ind = row.get("Industry")
             od = pdate(row.get("TimePeriod") or row.get("Year"))
-            val = pval(row.get("DataValue"))
-            if ind is None or od is None or val is None:
+            val, note = cell(row)
+            if ind is None or od is None or (val is None and note is None):
                 continue
             loc[0].append(f"{ch}:{de}:{ind}:{ctry}")
             loc[1].append(od)
             loc[2].append(val)
-            loc[3].append(row.get("TimeSeriesId") or "")
+            loc[3].append(note)
+            loc[4].append(row.get("TimeSeriesId") or "")
         return loc
     return _accumulate(_map_all(countries, one, "IntlServSTA", strict))
 
@@ -678,8 +762,8 @@ def _ingest_intlservsta(M, done, resume):
     if resume and gkey in done:
         print(f"  skip {gkey}", flush=True)
         return
-    sk, ds, vs, tsid = fetch_intlservsta(M)
-    write_group("IntlServSTA", "all", sk, ds, vs, extra_cols={"time_series_id": tsid})
+    sk, ds, vs, ns, tsid = fetch_intlservsta(M)
+    write_group("IntlServSTA", "all", sk, ds, vs, ns, extra_cols={"time_series_id": tsid})
     mark_done(done, gkey)
 
 
@@ -701,7 +785,7 @@ def _ingest_regional(M, done, resume):
         if resume and gkey in done:
             return f"skip {gkey}"
         lcs = linecodes.get(table, [])
-        sk, ds, vs = [], [], []
+        sk, ds, vs, ns = [], [], [], []
         good_geos = []
         if lcs:
             # 1) discover supported geo levels with the first linecode (<=7 calls)
@@ -713,12 +797,13 @@ def _ingest_regional(M, done, resume):
                     for row in rows:
                         gf = row.get("GeoFips")
                         od = pdate(row.get("TimePeriod"))
-                        val = pval(row.get("DataValue"))
-                        if gf is None or od is None or val is None:
+                        val, note = cell(row)
+                        if gf is None or od is None or (val is None and note is None):
                             continue
                         sk.append(f"{lcs[0]}:{gf}")
                         ds.append(od)
                         vs.append(val)
+                        ns.append(note)
             # 2) remaining linecodes across the supported geos
             for lc in lcs[1:]:
                 for geo in good_geos:
@@ -727,13 +812,14 @@ def _ingest_regional(M, done, resume):
                     for row in rows:
                         gf = row.get("GeoFips")
                         od = pdate(row.get("TimePeriod"))
-                        val = pval(row.get("DataValue"))
-                        if gf is None or od is None or val is None:
+                        val, note = cell(row)
+                        if gf is None or od is None or (val is None and note is None):
                             continue
                         sk.append(f"{lc}:{gf}")
                         ds.append(od)
                         vs.append(val)
-        n = write_group("Regional", table, sk, ds, vs)
+                        ns.append(note)
+        n = write_group("Regional", table, sk, ds, vs, ns)
         mark_done(done, gkey)
         with _stats_lock:
             print(f"    Regional {table}: {n:,} rows geos={good_geos} lcs={len(lcs)}", flush=True)
@@ -758,7 +844,7 @@ def _ingest_mne(M, done, resume):
         # SeriesID=all uses 1 ALL; Country=all + Industry=all = 3 ALL total (Year fixed loop not needed: Year=all is 4th ALL -> too many).
         # So loop years is required. Pull Year=all via a single call by fixing one of country/industry? No -- keep Country=all, Industry=all, SeriesID=all, and loop Year.
         years = [y for y in _keys(M["param_values"]["MNE"]["Year"]) if str(y).isdigit()]
-        sk, ds, vs = [], [], []
+        sk, ds, vs, ns = [], [], [], []
         any_data = False
         for yr in years:
             rows = call(datasetname="MNE", DirectionOfInvestment=d, Classification=c,
@@ -771,16 +857,17 @@ def _ingest_mne(M, done, resume):
                 rowc = row.get("RowCode") or row.get("Row") or ""
                 colc = row.get("ColumnCode") or row.get("Column") or ""
                 od = pdate(row.get("Year"))
-                val = pval(row.get("DataValueUnformatted") if row.get("DataValueUnformatted") not in (None, "") else row.get("DataValue"))
-                if od is None or val is None:
+                val, note = cell(row, "DataValueUnformatted")
+                if od is None or (val is None and note is None):
                     continue
                 sk.append(f"{ser}:{rowc}:{colc}")
                 ds.append(od)
                 vs.append(val)
+                ns.append(note)
         if not any_data:
             mark_done(done, gkey)
             return f"{gkey}: no data"
-        n = write_group("MNE", f"{d}_{c}", sk, ds, vs)
+        n = write_group("MNE", f"{d}_{c}", sk, ds, vs, ns)
         mark_done(done, gkey)
         return f"{gkey}: {n} rows"
 
@@ -850,6 +937,8 @@ def main():
     dt_s = time.time() - t0
     print(f"\nDONE in {dt_s/60:.1f} min: groups={STATS['groups']:,} rows={STATS['rows']:,} "
           f"calls={STATS['calls']:,} errors={STATS['errors']}", flush=True)
+    print(f"cells without a number at BEA: {STATS['marked']:,} (beside a non-zero number: "
+          f"{STATS['mark_with_number']:,}); numbers kept beside an unknown mark: {STATS['unknown_mark']:,}", flush=True)
 
 
 if __name__ == "__main__":

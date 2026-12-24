@@ -53,6 +53,8 @@ warnings.filterwarnings("ignore")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 RAW = os.path.join(ROOT, "data", "raw", "fhfa")
+sys.path.insert(0, ROOT)
+from core.atomic import replacing  # noqa: E402
 OUT = os.path.join(ROOT, "data", "clean_full", "fhfa")
 UA = "Econ-Fin Data Library admin@hfdatalibrary.com"
 LICENSE_ID = "us-public-domain"
@@ -128,7 +130,8 @@ def _write_cube(cube: str, obs_df: pd.DataFrame, series_df: pd.DataFrame, value_
             continue
         cols[extra] = pa.array(obs_df[extra].astype("string").tolist(), type=pa.string())
     tbl = pa.table(cols)
-    pq.write_table(tbl, os.path.join(OUT, f"{cube}.parquet"), compression="zstd")
+    with replacing(os.path.join(OUT, f"{cube}.parquet")) as tmp:
+        pq.write_table(tbl, tmp, compression="zstd")
 
     # ---- series table ----
     s_cols = {c: pa.array(series_df[c].astype("string").tolist(), type=pa.string())
@@ -136,7 +139,8 @@ def _write_cube(cube: str, obs_df: pd.DataFrame, series_df: pd.DataFrame, value_
     if "n_obs" in series_df.columns:
         s_cols["n_obs"] = pa.array(series_df["n_obs"].tolist(), type=pa.int64())
     s_tbl = pa.table(s_cols)
-    pq.write_table(s_tbl, os.path.join(OUT, f"{cube}__series.parquet"), compression="zstd")
+    with replacing(os.path.join(OUT, f"{cube}__series.parquet")) as tmp:
+        pq.write_table(s_tbl, tmp, compression="zstd")
 
     # ---- verify by re-reading ----
     back = pq.read_table(os.path.join(OUT, f"{cube}.parquet"))
@@ -154,8 +158,9 @@ def _write_cube(cube: str, obs_df: pd.DataFrame, series_df: pd.DataFrame, value_
         "verified_rows": int(n_obs),
         "verify_ok": bool(n_obs == len(obs_df) and s_tbl.num_rows == len(series_df)),
     }
-    with open(os.path.join(OUT, f"{cube}.meta.json"), "w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2)
+    with replacing(os.path.join(OUT, f"{cube}.meta.json")) as tmp:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
     return meta
 
 
@@ -532,8 +537,9 @@ def build():
         "all_verify_ok": all(m["verify_ok"] for m in metas),
         "built_at": dt.datetime.now().isoformat(timespec="seconds"),
     }
-    with open(os.path.join(OUT, "fhfa.meta.json"), "w", encoding="utf-8") as f:
-        json.dump(agg, f, indent=2)
+    with replacing(os.path.join(OUT, "fhfa.meta.json")) as tmp:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(agg, f, indent=2)
     print(f"\nDONE: {len(metas)} cubes  total_obs={total_obs:,}  "
           f"total_series={total_series:,}  all_verify_ok={agg['all_verify_ok']}", flush=True)
     return agg

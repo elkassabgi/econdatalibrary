@@ -7,6 +7,8 @@ the orchestrator stamped last_success and the source looked fresh while actually
 Tally + finalize make the returned status truthful:
   - STRUCTURAL break (a 200 that parsed 0 rows from a non-trivial body)  -> DefinitiveError
   - a large all-empty/404 window (likely a structural break, not a quiet period) -> DefinitiveError
+  - a MISSING answer for something of which we hold rows                 -> status='partial', named
+        (Tally.missing_unit: a 404, a 403, another bad status or an empty body is never "no data")
   - any TRANSIENT sub-failure                                            -> status='partial'
         (the orchestrator does NOT stamp last_success on 'partial'; a later pass selects the
         unit again, when base.Strategy.is_due says so - not always at the next run)
@@ -21,8 +23,33 @@ import os
 import re
 import time
 
-from ..base import Result
-from ...errors import DefinitiveError
+from ...notes import REST_NOTE
+from ..base import LIST_NOTE, Result
+from ...errors import DefinitiveError, TransientError
+from . import _ended_tables
+
+
+class HeldKeys:
+    """`prefix in HeldKeys(path, n)`: does the store hold a series whose first `n` parts (split at ":") are this
+    prefix? The file is read at the first question only, so a pass without a missing answer never pays for it."""
+
+    def __init__(self, path: str, parts: int):
+        self.path, self.parts, self._have = path, parts, None
+
+    def __contains__(self, prefix) -> bool:
+        return prefix in self.all()
+
+    def all(self) -> set:
+        """Every stored prefix."""
+        if self._have is None:
+            import pyarrow.compute as pc                                  # noqa: PLC0415
+            from ... import blob                                          # noqa: PLC0415
+            self._have = set()
+            if blob.exists(self.path):
+                for b in blob.iter_batches(self.path, columns=["series_key"]):
+                    self._have |= {":".join(k.split(":")[:self.parts])
+                                   for k in pc.unique(b.column(0)).to_pylist() if k}
+        return self._have
 
 
 def sane_since(stored_max, *, max_future_days=400):
@@ -278,6 +305,7 @@ class Tally:
         self.empty = 0          # sub-units that succeeded but had no new data
         self.transient = 0      # sub-units that transient-failed (retried by a later pass)
         self.structural = 0     # sub-units that returned 200 but were unparseable/empty-from-real-body
+        self.old_list = False   # publisher_list: this pass works from a kept list, see owed_by_list()
         # WHICH sub-units failed, not just how many. A message that says "1/20 sub-unit(s)
         # returned 200 but parsed 0 rows" names a defect you cannot act on: it takes a
         # bisect to find the one endpoint at fault, so the finding sits unfixed. Callers
@@ -317,6 +345,14 @@ class Tally:
         # fetcher holding a merge-measured change report calls revised_unit(); 0 everywhere else.
         self.revised = 0
         self.revised_ids: list = []
+        # MISSING at the publisher while we hold rows (missing_unit). Each is ALSO counted in `transient`, so every
+        # gate that asks about failures sees it. `ended_ids`: the same, but a person wrote it in _ended_tables.
+        self.missing = 0
+        self.ended_ids: list = []
+        # HELD, AND NOT IN THE PUBLISHER'S LIST (not_listed). Never asked, so never attempted and never a failure.
+        self.unlisted_ids: list = []
+        # "rest note: N units not asked until DATE" (rest_text), set by the cycle. finalize adds it to a partial.
+        self.rest = ""
 
     def added_unit(self, n: int, label=None):
         self.attempted += 1
@@ -348,6 +384,32 @@ class Tally:
         self.transient += 1
         if label:
             self.transient_ids.append(str(label))
+
+    def missing_unit(self, source, name, answer, held, refused=False) -> None:
+        """The publisher did not give `name`: a 404, a 403, another bad status or an empty body (`answer` says which).
+
+        `held`: do we hold rows of it? No: an empty sub-unit, as before. Yes: it is NOT "no data" - the pass is partial
+        and names it, the stored rows stay, and the other sub-units go on. Structural would be wrong: finalize raises on
+        it, and one lost table would stop a whole source. Yes, and a person wrote it in _ended_tables: no error; it is
+        not counted as attempted; the note of the pass counts it and the log names it.
+
+        `refused`: the publisher still lists it (its metadata came) and refused the data query. That is not an ended
+        thing, so _ended_tables does not excuse it."""
+        listed = None if refused else _ended_tables.state(source, name)
+        if not held:
+            self.empty_unit(f"{name}: {answer}, nothing stored")
+        elif listed == "ended":
+            self.ended_ids.append(str(name))
+        else:
+            self.missing += 1
+            self.transient_unit(f"{name}: {answer}, stored rows kept"
+                                + (", its _ended_tables entry is old: look again" if listed else ""))
+
+    def not_listed(self, source, names) -> None:
+        """Things of which we hold rows and which the publisher's list no longer has. The fetcher takes its work from
+        that list, so it never asks for them, and without this count they stand still in silence. The note of the pass
+        gives the number, the log gives the names. What a person wrote in _ended_tables is left out."""
+        self.unlisted_ids += sorted(n for n in set(names) if _ended_tables.state(source, n) != "ended")
 
     def structural_unit(self, label=None):
         self.attempted += 1
@@ -437,6 +499,12 @@ def _named(ids, cap: int = 20, char_budget: int = 1200) -> str:
     return f" [{', '.join(kept)}{extra}]"
 
 
+def transient_text(tally) -> str:
+    """The failure sentence of a partial pass. health.py reads its count and its names."""
+    return (f"{tally.transient}/{tally.attempted} sub-unit(s) transient-failed; will retry"
+            + _named(tally.transient_ids))
+
+
 def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
              empty_window_floor=10, merged_rows=None):
     """Turn a Tally into an honest Result (or raise DefinitiveError). See module docstring.
@@ -454,16 +522,22 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
             f"{source}: {tally.structural}/{tally.attempted} sub-unit(s) returned 200 but parsed 0 "
             f"rows from a non-trivial body (schema/structural break); existing data kept"
             + _named(tally.structural_ids))
-    if (tally.added == 0 and tally.revised == 0 and tally.empty == tally.attempted
+    if (tally.added == 0 and tally.revised == 0 and tally.empty + tally.missing == tally.attempted
             and tally.attempted > empty_window_floor):
         raise DefinitiveError(
             f"{source}: all {tally.attempted} attempted sub-units returned empty/404 over a large "
-            f"window — likely a structural break, not a quiet period; existing data kept")
+            f"window — likely a structural break, not a quiet period; existing data kept"
+            + _named(tally.transient_ids))
+    unlisted = ""
+    if tally.unlisted_ids:
+        unlisted = f"; {LIST_NOTE} {len(tally.unlisted_ids)} held, not in the publisher's list"
+        print(f"[{source}] held, and not in the publisher's list any more ({len(tally.unlisted_ids)}), not asked: "
+              + ", ".join(map(str, tally.unlisted_ids)), flush=True)
+    rest = f"; {tally.rest}" if tally.rest else ""
     if tally.transient:
         return Result(status="partial", obs=total_rows, last_obs_date=last_obs,
                       new_vintage="date-tail", series_cursors=series_cursors, merged_rows=merged_rows,
-                      error=f"{tally.transient}/{tally.attempted} sub-unit(s) transient-failed; will retry"
-                            + _named(tally.transient_ids))
+                      error=transient_text(tally) + unlisted + rest)
     if tally.deferred:
         # NOTHING FAILED — the budget simply stopped the sweep. Still `partial`, because the tick
         # did not cover everything and must not stamp a full-coverage vintage; the change is that
@@ -481,7 +555,7 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
                       new_vintage="date-tail", series_cursors=series_cursors, merged_rows=merged_rows,
                       error=(f"{tally.attempted} sub-unit(s) attempted, none failed; "
                              f"{tally.deferred} deferred by budget, not reached in this pass"
-                             + _named(tally.deferred_ids)))
+                             + _named(tally.deferred_ids) + unlisted + rest))
     status = "ok" if (tally.added > 0 or tally.revised > 0) else "no_change"
     note = f"+{tally.added} new rows" if tally.added else "no new rows"
     if tally.revised:
@@ -493,6 +567,12 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
         # changes. Named so the note stays actionable rather than a bare count.
         note += (f"; {tally.no_time} dataset(s) outside the series model — publisher DSD "
                  f"declares no SDMX TimeDimension" + _named(tally.no_time_ids))
+    if tally.ended_ids:
+        # the number only: the reason of a failed CSV phase is added after this text, and the mail cuts it
+        note += f"; {len(tally.ended_ids)} ended by the publisher"
+        print(f"[{source}] ended by the publisher (_ended_tables), stored rows kept:"
+              f"{_named(tally.ended_ids)}", flush=True)
+    note += unlisted
     return Result(status=status, obs=total_rows, last_obs_date=last_obs, new_vintage="date-tail",
                   series_cursors=series_cursors, merged_rows=merged_rows, error=note)
 
@@ -518,6 +598,53 @@ fhfa rebuild saturates the cap; its fetcher discloses that via Result.cursor_cap
 When the cap bites, the caller LOGS the count it dropped. A truncation nobody is told about
 reads as "we covered everything".
 """
+
+
+# WHAT THE CAP DROPPED IN THIS UNIT'S RUN (2026-12-23). The docstring above asks each CALLER to log the drop, and
+# bls, faostat, stats_nz and worldbank did not; most of the others only printed it. A cursor is a key that was READ,
+# not a key that changed, so a drop alone owes nothing: orchestrate._settle_changed_set compares it with what the
+# merges changed, makes the CSVs of the changed public series, and books full_rederive_owed only when it cannot tell.
+_CURSORS_DROPPED = {"keys": 0}
+
+
+def begin_cursor_report() -> None:
+    """Start of one unit's run: nothing dropped yet (orchestrate.run_once)."""
+    _CURSORS_DROPPED["keys"] = 0
+
+
+def note_cursors_dropped(n: int) -> None:
+    _CURSORS_DROPPED["keys"] += max(0, int(n))
+
+
+def cursors_dropped() -> int:
+    """At least this many changed keys were left out of the report. A key met twice counts twice; a file that was not
+    read at all because the report was full counts as one."""
+    return _CURSORS_DROPPED["keys"]
+
+
+def public_keys(source_id: str) -> set:
+    """The store keys of a source whose catalogue id is exactly '<source>:<store key>': its ids without the prefix.
+    A catalogue that cannot be read RAISES, and so does one without a row of the source: an empty set would read as
+    "nothing is public", so no CSV would be made and a debt of an earlier pass would be cleared."""
+    from core import catalog_path                                         # noqa: PLC0415 - the one resolver
+    from ... import config as _config                                     # noqa: PLC0415
+    from ...errors import TransientError                                  # noqa: PLC0415
+    lo, hi = source_id + ":", source_id + ";"                             # a PK range, never source_id=? (R492)
+    try:
+        con = catalog_path.connect_path(catalog_path.under(_config.ROOT), write=False)
+        try:
+            keys = {r[0][len(lo):] for r in con.execute(
+                "SELECT series_id FROM series WHERE series_id >= ? AND series_id < ?", (lo, hi))}
+        finally:
+            con.close()
+    except catalog_path.CutoverRefused:
+        raise                                                             # a wrong checkout after T0: not transient
+    except Exception as e:                                                # noqa: BLE001
+        raise TransientError(f"{source_id}: catalogue unreadable, the public series are unknown: {e!r}") from e
+    if not keys:
+        raise TransientError(f"{source_id}: the catalogue holds no series of this source, so the public series are "
+                             f"unknown; nothing fetched, existing data and debts kept")
+    return keys
 
 
 def _max_by_key(tbl, key_col="series_key", date_col="obs_date") -> "dict[str, str]":
@@ -602,6 +729,7 @@ def cursors_from_table(tbl, cap: int = CURSOR_CAP, key_col="series_key",
         if cap and len(out) > cap:
             print(f"[cursors] {len(out):,} changed series exceeds the {cap:,} cap - "
                   f"reporting the first {cap:,} (sorted)", flush=True)
+            note_cursors_dropped(len(out) - cap)
             out = {k: out[k] for k in sorted(out)[:cap]}
         return out
     except Exception:                                        # noqa: BLE001
@@ -678,6 +806,7 @@ def cursors_from_parquet(path, key_col="series_key", date_col="obs_date",
             print(f"[cursors] {os.path.basename(path)}: {len(out):,} changed series exceeds the "
                   f"{cap:,} cursor cap — reporting the first {cap:,} (sorted); the orchestrator's "
                   f"derive-all path covers the rest for small catalogs", flush=True)
+            note_cursors_dropped(len(out) - cap)
             out = {k: out[k] for k in sorted(out)[:cap]}
         if key_prefix:
             out = {f"{key_prefix}{k}": v for k, v in out.items()}
@@ -704,11 +833,13 @@ def merge_cursors(dst: dict, path, cap: int = CURSOR_CAP, **kw) -> dict:
     the fact; see the CURSOR_CAP docstring for why silence would be the real bug.
     """
     if len(dst) >= cap:
+        note_cursors_dropped(1)                       # a file that was not read: at least one key
         return dst
     got = cursors_from_parquet(path, cap=cap, **kw)
     for k, v in got.items():
-        if len(dst) >= cap:
-            break
+        if k not in dst and len(dst) >= cap:
+            note_cursors_dropped(1)
+            continue
         dst[k] = v
     return dst
 
@@ -733,6 +864,7 @@ def merge_cursor_map(dst: dict, src, cap: int = CURSOR_CAP) -> bool:
         if prev is None:
             if len(dst) >= cap:
                 capped = True
+                note_cursors_dropped(1)
                 continue
             dst[k] = v
         elif v > prev:
@@ -799,6 +931,106 @@ def rotate_after(items: list, bookmark: str, key=None) -> list:
     return items
 
 
+SWEEP_DAYS = 25.2
+"""How long a source that owes only known failures leaves its other units alone: the monthly clock of
+base.cadence_due (28 days x 0.9). See RotationCycle, "THE REST"."""
+YOUNG_REST_DAYS = 7
+"""A rest younger than this may end in `ok`: its other units were asked this short a time ago. An ANNUAL source gives
+its cycle young_days=0: there no rest ends in `ok` (tests/test_rotation_cycle.py checks it against the registry)."""
+
+
+def rest_left(since, sweep_days) -> bool:
+    """Did the rest that began at `since` (ISO, UTC) not end yet? No `since`, a text that is not a date, a date in
+    the future and no `sweep_days` all mean no: then every unit is asked."""
+    if not since or not sweep_days:
+        return False
+    try:
+        at = _dt.datetime.fromisoformat(str(since).replace("Z", "+00:00"))
+        age = (_dt.datetime.now(_dt.timezone.utc) - at).total_seconds()
+    except (ValueError, TypeError):
+        return False
+    return 0 <= age < sweep_days * 86400
+
+
+def rest_text(n: int, since, sweep_days) -> str:
+    """The rest note (notes.REST_NOTE). `since`: the ISO start of the rest."""
+    end = _dt.datetime.fromisoformat(str(since).replace("Z", "+00:00")) + _dt.timedelta(days=sweep_days)
+    return f"{REST_NOTE} {n} units not asked until {end.date().isoformat()}"
+
+
+def _utc_z() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+KEPT_LIST = "_publisher_list.json"
+
+
+def _is_hard_limit(e) -> bool:
+    """The orchestrator's hard limit arrives as an Exception wherever the fetcher is. It is not a failed read or save
+    (R1114): the caller raises it again."""
+    import sys as _sys
+    orch = _sys.modules.get("updater.orchestrate")
+    return orch is not None and (getattr(orch, "UNIT_TIMEOUT_FIRED", False) or
+                                 isinstance(e, getattr(orch, "UnitTimeout", ())))
+
+
+def publisher_list(out_dir, ask, tally, source):
+    """The publisher's list of tables, asked on EVERY pass: `ask()` returns it, or raises TransientError.
+
+    Three fetchers read a list that lay beside the store and asked the publisher only when there was none. A cloud runner
+    has none, so they worked there; on a disk that stays, the first list would be the last one, a new table would never
+    be seen, and every pass would read as clean (R1101's class).
+
+    When the request fails, the last list that came is used, so the tables that we hold are still asked. That is booked
+    as a failure with the date of the list, so the pass is `partial`. Without a kept list the error stands. The list has
+    its own file: `_catalog.json`, which the catalogue tools read for titles, is neither read nor written here."""
+    from ... import blob as _blob
+    path = os.path.join(out_dir, KEPT_LIST)
+    t0 = time.monotonic()
+    try:
+        raw = _blob.read_bytes(path)
+        kept = json.loads(raw.decode("utf-8")) if raw else {"asked": "none", "list": []}     # no list yet is no fault
+        at, items = str(kept["asked"]), kept["list"]
+        len(items)
+    except Exception as e:                                   # noqa: BLE001 - the publisher's answer does not need it
+        if _is_hard_limit(e):
+            raise
+        at, items = f"none ({type(e).__name__})", []
+    try:
+        got = ask()
+    except TransientError as e:
+        if not items:
+            raise
+        tally.old_list = True
+        tally.transient_unit(f"the publisher's list did not come ({str(e)[:150]}), the list of {at} is used")
+        return items
+    print(f"[{source}] the publisher's list has {len(got or [])} entries, read in {time.monotonic() - t0:.0f} s "
+          f"(the list of {at} had {len(items)})", flush=True)
+    if got:
+        try:
+            _blob.write_bytes_atomic(path, json.dumps({"asked": _utc_z(), "list": got}).encode("utf-8"))
+        except Exception as e:                               # noqa: BLE001
+            if _is_hard_limit(e):
+                raise
+            print(f"[{source}] {KEPT_LIST} was not written ({type(e).__name__}: {e})", flush=True)
+    return got
+
+
+def owed_by_list(units, visited, from_old, quarantined, old_list, resting):
+    """(visited, from_old) for the start of a pass. `from_old`: the units visited in passes that had only a kept list.
+
+    ONE RULE FOR EACH CYCLE: a pass with a kept list never closes a cycle and is never `ok`.
+    - The list came: the units visited from a kept list are owed again. Without this the pass that got the list back asked
+      nothing, closed the cycle and read clean, and the source then waited its cadence with old tables.
+    - The list did not come, and every unit was visited: the cycle begins again. Without this nothing at all was asked
+      for as long as the list was away. During a rest the units keep resting; the rest has its own end."""
+    if not old_list:
+        return set(visited) - set(from_old), set()
+    if not resting and not set(units) - set(visited) - set(quarantined):
+        return set(), set()
+    return set(visited), set(from_old) & set(visited)
+
+
 class RotationCycle:
     """`ok` must mean "every sub-unit was visited since the last ok" - never "the budget stopped
     this pass somewhere" (R303; statfin R1096, 2026-09-23).
@@ -815,6 +1047,24 @@ class RotationCycle:
       - a unit that has NEVER succeeded takes the PARTIAL_RETRY_DAYS path: one pass per ~6.5 days
         (hagstofa ran 09-11 and 09-18, stat_slovenia 09-12 and 09-19). Its FIRST cycle therefore
         takes ~6.5 days per pass; after that first ok it is on the fast branch above.
+
+    THE REST (`sweep_days`, 2026-12-23). A source that is partial is due on every run. When a table that we hold
+    is gone at the publisher, its unit fails on every pass, is quarantined, and the cycle closes over it. Without
+    a rest a full sweep then started on every run, to find the same missing table again. With `sweep_days`, a close
+    over quarantined units leaves the other units visited for that many days: only the owed units are asked. After
+    that every unit is owed again.
+
+    THE END OF A REST BY A RECOVERY. When the last lost unit comes back, the pass asked that unit only. An `ok` would
+    make the source wait its whole cadence, and for an ANNUAL source that hides a new edition of all other units for
+    most of a year. So wake() books the units that rested as deferred: the pass is partial, the rest is over, every
+    unit is owed, and the pass that asks them all may read `ok`. Only a rest younger than `young_days` ends in `ok` at
+    once. So each other unit was asked at most `young_days` before an `ok`, never `sweep_days` before it. An annual
+    source gives 0: a new edition can come out in those days too, and its `ok` waits most of a year.
+    Every pass of a rest says so in its note (rest_text), and the mail prints it.
+
+    A FETCHER THAT MERGES ONCE, AT ITS END, must not record a unit before its rows are stored. It calls step(unit,
+    tally) before each unit, step(None, tally) after the loop, and settle(tally) after finalize. If the merge or
+    finalize raises, nothing is saved and every unit of the pass stays owed.
 
     A UNIT IS VISITED ONLY WHEN ITS WORK FINISHED WITHOUT FAILURE (review R1103, P2): marked at the
     start, a group whose tables all failed transiently counted as done, the source's next pass closed the
@@ -847,8 +1097,11 @@ class RotationCycle:
     # Not 1: a single transient failure must not reset a cycle one clean retry would close (AR-119).
     QUARANTINE_AFTER = 2
 
-    def __init__(self, out_dir, units):
+    def __init__(self, out_dir, units, sweep_days=None, young_days=YOUNG_REST_DAYS, old_list=False):
         from ... import blob as _blob
+        self.old_list = old_list                             # Tally.old_list, see owed_by_list()
+        self.sweep_days, self.young_days = sweep_days, young_days
+        self._open = None                                    # (unit, failures before it), see step()
         self._blob, self.out_dir, self.units = _blob, out_dir, list(units)
         self.path = os.path.join(out_dir, self.FILE)
         prev = {}
@@ -858,11 +1111,19 @@ class RotationCycle:
         except Exception:                                    # noqa: BLE001
             prev = {}
         self._prev = prev if isinstance(prev, dict) else {}
+        since = self._prev.get("resting_since")
+        self.resting = rest_left(since, sweep_days)
+        if since and not self.resting:
+            print(f"[rotation-cycle] {self.path}: the rest is over, every unit is owed again", flush=True)
+            self._prev["resting_since"], self._prev["visited"] = None, []       # _save drops a date of None
         got = self._prev.get("visited")
         self.visited = (set(got) if isinstance(got, list) else set()) & set(self.units)
         fl = self._prev.get("failing")
         self.failing = ({u: int(n) for u, n in fl.items() if u in set(self.units) and isinstance(n, int)}
                         if isinstance(fl, dict) else {})
+        old = self._prev.get("from_old_list")
+        self.visited, self._from_old = owed_by_list(self.units, self.visited, old if isinstance(old, list) else [],
+                                                    self.quarantined(), old_list, self.resting)
         self._failed_now: set = set()
         self.in_flight = None
         # A UNIT STILL IN FLIGHT from an earlier pass never reached visit(): its work raised out of
@@ -881,12 +1142,56 @@ class RotationCycle:
         # already visited, that pass would have closed the cycle - close it now, or a unit that raises
         # on every pass keeps the rest skipped for ever even after quarantine.
         q = self.quarantined()
-        if q and self.visited and not (set(self.unvisited()) - q):
+        if q and self.visited and not self.resting and not old_list and not (set(self.unvisited()) - q):
             print(f"[rotation-cycle] closing the cycle the last pass could not close: every unit but "
                   f"{sorted(q)[:5]} (quarantined) was visited", flush=True)
-            self.visited = set()
-            self._save(set(), completed_utc=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                       closed_over_quarantined=sorted(q))
+            self._close(q)
+        self._rested = set(self.visited) if self.resting else set()      # not asked since the rest began
+        # Units that this pass will not ask: it does not cover the source, so "everything came back
+        # empty" says nothing about the publisher (see floor()).
+        self.resumed = bool(self.visited)
+
+    def _close(self, q) -> None:
+        """Reset the cycle. Over quarantined units, and with `sweep_days`, begin the rest instead."""
+        now = _utc_z()
+        rest = bool(q and self.sweep_days)
+        self.visited = set(self.units) - q if rest else set()
+        self.resting = rest
+        self._prev["resting_since"] = now if rest else None  # a later save of this pass keeps the date
+        self._save(self.visited, completed_utc=now, closed_over_quarantined=sorted(q) or None)
+
+    def _end(self, tally) -> None:
+        """What this pass must SAY about the rest, before finalize: wake(), or the rest note."""
+        if self.wake(tally) or not (self.sweep_days and self.visited):
+            return
+        owed, failed = set(self.unvisited()), self.failures(tally)
+        if self.resting:
+            if owed or failed:
+                tally.rest = rest_text(len(self.visited), self._prev["resting_since"], self.sweep_days)
+        elif (owed and not (owed - self.quarantined()) and (self._failed_now or not failed)
+                and not self.old_list):
+            tally.rest = rest_text(len(self.visited), _utc_z(), self.sweep_days)      # close_if_complete begins it
+
+    def wake(self, tally) -> bool:
+        """A clean, complete pass during a rest of `young_days` or more: book the units that rested as deferred,
+        end the rest, owe every unit. See "THE END OF A REST BY A RECOVERY"."""
+        since = self._prev.get("resting_since")
+        if (not (self.resting and self._rested) or self.unvisited() or self.failures(tally)
+                or rest_left(since, self.young_days)):
+            return False
+        for u in self.units:
+            if u in self._rested:
+                tally.deferred_unit(u)
+        print(f"[rotation-cycle] {self.path}: nothing is lost any more, but {len(self._rested)} unit(s) were not "
+              f"asked since {since}: this pass is partial and every unit is owed", flush=True)
+        self.visited, self._rested, self.resting = set(), set(), False
+        self._prev["resting_since"] = self._prev["closed_over_quarantined"] = None
+        return True
+
+    def floor(self, tally, default: int = 10) -> int:
+        """finalize's empty_window_floor. A pass that asks only what is left can find every one of its units
+        missing on a day when the publisher is healthy, so it never trips the all-empty stop."""
+        return tally.attempted + 1 if self.resumed else default
 
     def begin(self, unit) -> None:
         """Mark `unit` in flight before its work starts (see __init__ for why)."""
@@ -902,10 +1207,13 @@ class RotationCycle:
             self._save(self.visited)
 
     def _save(self, visited, **extra):
-        d = {k: v for k, v in self._prev.items() if k not in ("visited", "failing", "in_flight")}
+        d = {k: v for k, v in self._prev.items() if k not in ("visited", "failing", "in_flight", "from_old_list")}
         d.update(extra)
-        if d.get("closed_over_quarantined") is None:
-            d.pop("closed_over_quarantined", None)       # a clean close clears it (AR-127 P4)
+        if self._from_old & set(visited):
+            d["from_old_list"] = sorted(self._from_old & set(visited))
+        for k in ("closed_over_quarantined", "resting_since"):
+            if d.get(k) is None:
+                d.pop(k, None)                           # a clean close clears it (AR-127 P4)
         d["visited"] = sorted(visited)
         d["failing"] = dict(sorted(self.failing.items()))
         d["in_flight"] = self.in_flight
@@ -935,16 +1243,36 @@ class RotationCycle:
         its run of consecutive failures grows (see QUARANTINE_AFTER)."""
         if unit == self.in_flight:
             self.in_flight = None
+        self._mark(unit, failed)
+        self._save(self.visited)
+
+    def _mark(self, unit, failed) -> None:
         if failed:
             self.visited.discard(unit)
             if unit not in self._failed_now:                 # one count per pass
                 self._failed_now.add(unit)
                 self.failing[unit] = self.failing.get(unit, 0) + 1
+        else:
+            self.failing.pop(unit, None)
+            self.visited.add(unit)
+            if self.old_list:
+                self._from_old.add(unit)
+
+    def step(self, unit, tally) -> None:
+        """For a fetcher that merges once, at its end: the work on `unit` starts, and the unit before it is
+        finished. step(None, tally) finishes the last one, and says what the pass owes (_end). Nothing is saved
+        before settle()."""
+        if self._open is not None:
+            u, before = self._open
+            self._mark(u, self.failures(tally) > before)
+        self._open = None if unit is None else (unit, self.failures(tally))
+        if unit is None:
+            self._end(tally)
+
+    def settle(self, tally) -> None:
+        """The one save of such a fetcher, after its merge and its finalize."""
+        if not self.close_if_complete(tally):
             self._save(self.visited)
-            return
-        self.failing.pop(unit, None)
-        self.visited.add(unit)
-        self._save(self.visited)
 
     def forget(self, units) -> None:
         """Un-visit `units` whose work turned out to be void - a wholesale outage judged only after the
@@ -965,8 +1293,9 @@ class RotationCycle:
         group) then booked deferrals on the pass that completed the cycle, so it never read ok."""
         return unit in self.visited
 
-    def defer_unvisited(self, tally, label=str) -> int:
-        owed = self.unvisited()
+    def defer_unvisited(self, tally, label=str, skip_failed: bool = False) -> int:
+        """`skip_failed`: leave out the units that failed in this pass. They were reached."""
+        owed = [u for u in self.unvisited() if not (skip_failed and u in self._failed_now)]
         for u in owed:
             tally.deferred_unit(label(u))
         return len(owed)
@@ -979,20 +1308,32 @@ class RotationCycle:
         EXCEPT a QUARANTINED unit (failed on QUARANTINE_AFTER consecutive attempts): it neither holds
         the cycle open nor blocks the reset with its own failure - otherwise it freezes every other
         unit for good (R1111). The pass still tallies its failure, so the source stays partial (or
-        red, for a structural failure), and the reset says which units it closed over."""
+        red, for a structural failure), and the reset says which units it closed over.
+
+        Call it BEFORE finalize: it books the deferrals of wake() and sets the rest note."""
+        rested = self.resting
+        self._end(tally)
+        if rested and not self.resting:
+            self._save(self.visited)
+            return True
+        if self.old_list:
+            return False                     # owed_by_list: such a pass never closes a cycle
         q = self.quarantined()
         if set(self.unvisited()) - q:
             return False                     # includes every non-quarantined unit that failed now
         if (tally.transient or tally.structural) and not self._failed_now:
             return False                                     # a failure no unit owned: do not guess
-        extra = {"completed_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                 "closed_over_quarantined": sorted(q) or None}
+        if q and self.resting:
+            # Only the owed units were asked. The rest keeps its first date, or it would never end.
+            self._save(self.visited, closed_over_quarantined=sorted(q))
+            return True
         if q:
+            after = f"after {self.sweep_days:g} days" if self.sweep_days else "again"
             print(f"[rotation-cycle] cycle closed over {len(q)} unit(s) that failed "
                   f"{self.QUARANTINE_AFTER}+ passes in a row: {sorted(q)[:5]} - they are still attempted "
-                  f"every pass and keep the source partial or red; every other unit is refreshed again",
+                  f"every pass and keep the source partial or red; every other unit is refreshed {after}",
                   flush=True)
-        self._save(set(), **extra)
+        self._close(q)
         return True
 
 

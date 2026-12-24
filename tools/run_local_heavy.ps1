@@ -872,5 +872,27 @@ if ($noProg.Stamp) {
 if (Test-Path $progressSnap) { Remove-Item $progressSnap -ErrorAction SilentlyContinue }
 Release-LocalHeavyLock
 
+# PUBLISH WHAT THE LOCAL CRAWLERS FINISHED (tools/publish_local_crawl.py, THE ROUND). Nothing else sends cbs_nl and gus_dbw to
+# the users. AFTER the lock is released: the tool waits before every table while a heavy pass holds local_heavy.lock, so
+# inside this pass it would wait for its own parent. It is its own process with its own lock (logs/publish_<source>.lock), it
+# touches no state store, and it does nothing until F:\work\publish_local_crawl\ENABLED exists. A -Only proof run
+# does not start it.
+if (-not $Only) {
+    $pubHours = '6'
+    if ($selfHosted) { $pubHours = '2' }     # after T0 it takes the single writer lock for one table at a time
+    $pubLog = Join-Path $logDir ('publish_local_crawl_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log')
+    try {
+        $pubArgs = @('-u', '-B', 'tools\publish_local_crawl.py', '--source', 'all', '--round', '--apply', '--max-hours', $pubHours)
+        $prio = Enter-PassPriority $Priority
+        try {
+            $pub = Start-Process -FilePath $pythonExe -ArgumentList $pubArgs -WorkingDirectory $repo -WindowStyle Hidden `
+                   -PassThru -RedirectStandardOutput $pubLog -RedirectStandardError ($pubLog + '.err')
+        } finally { Exit-PassPriority $prio }
+        Say ("local publish started: pid " + $pub.Id + ", log " + $pubLog)
+    } catch {
+        Say ("LOCAL PUBLISH NOT STARTED: " + $_.Exception.Message)
+    }
+}
+
 Say ("done (updater rc=" + $rc + "). Full log: " + $log)
 exit $rc

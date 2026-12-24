@@ -118,12 +118,17 @@ PRODUCTS = {
         "layout": "period_dir",
         # Each table's natural identity. INFOTABLE/SUMMARYPAGE/OTHERMANAGER carry a
         # SEC surrogate *_SK; the per-filing tables key on ACCESSION_NUMBER (one
-        # COVERPAGE/SUBMISSION/SIGNATURE row per filing).
+        # COVERPAGE/SUBMISSION/SIGNATURE row per filing). A key here is only used when
+        # _merge_key finds that it is unique in the rows at hand.
         "dedup": {
             "SUBMISSION": ("ACCESSION_NUMBER",),
             "COVERPAGE": ("ACCESSION_NUMBER",),
             "OTHERMANAGER": ("ACCESSION_NUMBER", "OTHERMANAGER_SK"),
-            "OTHERMANAGER2": ("ACCESSION_NUMBER", "SEQUENCENUMBER"),
+            # SEQUENCENUMBER is the filer's own number, and some filers give one number to
+            # several managers (0000072971-13-000507, number 5). It was the key here until
+            # 2026-12-24, and the merge kept one manager per number: the 7 periods 2013q3 to
+            # 2015q1 lost 135 of 18,709 rows on R2. The FULL row is the key.
+            "OTHERMANAGER2": None,
             "INFOTABLE": ("ACCESSION_NUMBER", "INFOTABLE_SK"),
             "SIGNATURE": ("ACCESSION_NUMBER",),
             "SUMMARYPAGE": ("ACCESSION_NUMBER",),
@@ -166,7 +171,7 @@ PRODUCTS = {
             # owner_signature has NO unique surrogate key and the raw SEC TSV
             # contains a handful of EXACT full-row duplicates per quarter (e.g.
             # 90/71,918 in 2026q1). Dedup on the FULL row (handled by the
-            # all-columns fallback in _fetch_key) so re-ingest is idempotent and no
+            # all-columns fallback in _merge_key) so re-ingest is idempotent and no
             # DISTINCT signature line can ever be dropped — only byte-identical
             # repeats are collapsed. This is the one table whose incremental row
             # count is intentionally <= the legacy raw build (redundant rows
@@ -499,6 +504,45 @@ def _to_table(df: pd.DataFrame, prod_cfg: dict, table: str, key: str) -> pa.Tabl
     return pa.Table.from_pandas(df, preserve_index=False)
 
 
+def _key_drops_rows(tbl: pa.Table, key: tuple) -> bool:
+    """True when `tbl` holds two rows that differ in some column but share `key`."""
+    kept = merge._dedup(tbl, key).num_rows
+    return kept < tbl.num_rows and kept < merge._dedup(tbl, _comparable([tbl])).num_rows
+
+
+def _comparable(tables: list) -> tuple:
+    """The columns of tables[0] that can tell two rows apart. A column that is empty in every row
+    of every table has Arrow type null: it holds no difference, and Arrow cannot compare it."""
+    return tuple(c for c in tables[0].column_names
+                 if not all(c in t.column_names and pa.types.is_null(t.schema.field(c).type) for t in tables))
+
+
+def _merge_key(prod_cfg: dict, table: str, new_tbl: pa.Table, out_path: str, stored_rows: int) -> tuple:
+    """The dedup key for one table of one dataset key: the configured key, or the FULL row.
+
+    The FULL row (only byte-identical repeats collapse) is used when the table has no
+    configured key, when a key column is absent (schema drift), and when the configured key
+    would drop a row that differs in any column, in the new rows or in the stored file. We
+    know of no promise by SEC that a number in these files is unique, and a wrong key loses
+    rows without an error: never-shrink sees only the stored count. With a key that IS unique,
+    a row that SEC revised still replaces its older version."""
+    stored = blob.read_table(out_path) if stored_rows else None
+    full = _comparable([new_tbl] if stored is None else [new_tbl, stored])
+    key = prod_cfg["dedup"].get(table)
+    if key is None or not all(c in new_tbl.column_names for c in key):
+        return full
+    where = None
+    if _key_drops_rows(new_tbl, key):
+        where = "SEC's file"
+    elif stored is not None and _key_drops_rows(stored, key):
+        where = "the stored file"
+    if where is None:
+        return key
+    print(f"[{SOURCE}] {prod_cfg['out_dir']}/{table}: key {key} is NOT unique in {where} "
+          f"({out_path}); the full row is used as the key, so no distinct row is dropped", flush=True)
+    return full
+
+
 def _fetch_key(prod_cfg: dict, key: str, session, tally: Tally,
                cursors: dict | None = None, *, url: str) -> int:
     """Download + parse one dataset key's zip and merge every table into its own
@@ -539,13 +583,7 @@ def _fetch_key(prod_cfg: dict, key: str, session, tally: Tally,
                 blob.write_table_atomic(out_path, new_tbl)
             tally.empty_unit()
             continue
-        dedup = prod_cfg["dedup"].get(table)
-        # dedup is None for tables with no unique surrogate key (owner_signature):
-        # use FULL-row dedup so only byte-identical repeats collapse and no distinct
-        # row is ever lost. Same fallback if a configured key column is unexpectedly
-        # absent (schema drift) — never silently mis-dedup on a partial key.
-        if dedup is None or not all(c in new_tbl.column_names for c in dedup):
-            dedup = tuple(new_tbl.column_names)
+        dedup = _merge_key(prod_cfg, table, new_tbl, out_path, before)
         n, _ = merge.merge_and_write(out_path, new_tbl, mode="merge",
                                      dedup_keys=dedup, allow_empty=True)
         added = max(0, n - before)

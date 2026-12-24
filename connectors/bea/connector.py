@@ -5,6 +5,7 @@ quarterly and annual frequencies are pulled separately. Values are stored as BEA
 reports them (commas stripped); the BEA unit is kept in series metadata.
 """
 from __future__ import annotations
+import re
 import datetime as dt
 import os
 import sys
@@ -17,6 +18,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 from connectors.base import Connector, SeriesMeta, Observation  # noqa: E402
 from core.config import require  # noqa: E402
+from updater.error_text import clean_request_errors  # noqa: E402
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 API = "https://apps.bea.gov/api/data/"
@@ -29,6 +31,10 @@ TABLES = {
     "T20100": "Personal income & its disposition",
 }
 FREQS = ["Q", "A"]
+
+
+# a mark in NoteRef means that BEA shows no number, whatever DataValue holds; "(*)" is a value that rounds to zero
+_MARK = re.compile(r"\((?:D|NA|NM|L|T|C|S|X)\)")
 
 
 def _parse_val(s) -> Optional[float]:
@@ -75,9 +81,10 @@ class BEAConnector(Connector):
         key = require("BEA_API_KEY")
         for table in TABLES:
             for freq in FREQS:
-                r = requests.get(API, headers=UA, timeout=90, params={
-                    "UserID": key, "method": "GetData", "datasetname": "NIPA",
-                    "TableName": table, "Frequency": freq, "Year": "ALL", "ResultFormat": "JSON"})
+                with clean_request_errors(key):
+                    r = requests.get(API, headers=UA, timeout=90, params={
+                        "UserID": key, "method": "GetData", "datasetname": "NIPA",
+                        "TableName": table, "Frequency": freq, "Year": "ALL", "ResultFormat": "JSON"})
                 if r.status_code != 200:
                     continue
                 api = r.json().get("BEAAPI", {})
@@ -91,7 +98,7 @@ class BEAConnector(Connector):
                 for row in rows:
                     code = row.get("SeriesCode")
                     when = _parse_tp(row.get("TimePeriod"))
-                    val = _parse_val(row.get("DataValue"))
+                    val = None if _MARK.search(str(row.get("NoteRef") or "").upper()) else _parse_val(row.get("DataValue"))
                     if not code or when is None or val is None:
                         continue
                     sid = f"bea:{code}:{freq}"

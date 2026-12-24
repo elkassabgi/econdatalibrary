@@ -61,7 +61,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import Deadline, RotationCycle, Tally, finalize, sane_since
+from ._common import SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, publisher_list, sane_since
 
 import sys
 # The shared value-first PxWeb time-axis resolver lives in this repo's core/ package
@@ -347,21 +347,11 @@ def _post_query(sess, table_id: str, body: dict):
 # catalog + per-table on-disk frontier
 # --------------------------------------------------------------------------- #
 def _load_catalog(out_dir: str):
-    """Reuse the ingester's cached catalog (table list). If absent, fetch it from the
-    flat PxWeb listing exactly as the ingester does."""
-    cat_file = os.path.join(out_dir, "_catalog.json")
-    if os.path.exists(cat_file):
-        try:
-            cat = json.load(open(cat_file, encoding="utf-8"))
-            if isinstance(cat, list) and cat:
-                return [t["id"] for t in cat if "id" in t]
-        except (ValueError, OSError):
-            pass
-    # Fallback: re-discover the table list (same call the ingester makes).
+    """The ids of SURS's flat PxWeb listing of now: one request, on every pass (publisher_list)."""
     sess = _session()
     try:
         r = sess.get(f"{BASE}/", timeout=TIMEOUT)
-    except (requests.Timeout, requests.ConnectionError) as e:
+    except requests.RequestException as e:
         raise TransientError(f"{SOURCE} catalog GET: {e}")
     if r.status_code != 200:
         raise TransientError(f"{SOURCE} catalog GET: HTTP {r.status_code}")
@@ -387,6 +377,11 @@ def _table_key(series_key: str) -> str:
 def _group_of(table_id: str) -> str:
     tid = table_id
     return tid[:3] if len(tid) >= 3 else tid[:1]
+
+
+def _stem(table_id: str) -> str:
+    """The table number. SURS writes the suffix as '.px' and as '.PX'."""
+    return table_id[:-3] if table_id.lower().endswith(".px") else table_id
 
 
 def _group_path(out_dir: str, grp: str) -> str:
@@ -548,7 +543,8 @@ def update(unit, since) -> Result:
     out_dir = _out_dir()
     os.makedirs(out_dir, exist_ok=True)
 
-    table_ids = _load_catalog(out_dir)
+    tally = Tally()
+    table_ids = publisher_list(out_dir, lambda: _load_catalog(out_dir), tally, SOURCE)
     if not table_ids:
         raise DefinitiveError(f"{SOURCE}: empty table catalog")
 
@@ -568,9 +564,15 @@ def update(unit, since) -> Result:
     by_group: dict = defaultdict(list)
     for tid in table_ids:
         by_group[_group_of(tid)].append(tid)
+    # WHAT WE HOLD IS ASKED TOO, not only what SURS lists (2026-12-23). The list is
+    # SURS's own of today: a table that left it was never asked and stood still in silence. Here a
+    # group that left the list with all its tables; in the loop, the single tables.
+    subset = bool(only or limit)                 # the live test's small run asks what it was told, no more
+    if not subset:
+        for name in blob.list_parquets(out_dir):
+            by_group.setdefault(name[:-len(".parquet")], [])
 
     sess = _session()
-    tally = Tally()
     cursors: dict = {}        # table_id -> max obs_date written/known (ISO str)
     changed: dict = {}        # 'SI:<table_id>' -> max changed obs_date, MERGE-measured (see the return)
     total_rows = 0
@@ -643,7 +645,7 @@ def update(unit, since) -> Result:
     # group(s)", 71 left; 09-19: after 102, 44 left) would read ok and wait its cadence - hidden
     # until now only because two
     # mis-flagged tables kept the source partial (review AR-125; NUMBERS budget-stop survey).
-    cycle = RotationCycle(out_dir, _groups)
+    cycle = RotationCycle(out_dir, _groups, sweep_days=SWEEP_DAYS, old_list=tally.old_list)
 
     for _gi, grp in enumerate(_groups, 1):
         path = _group_path(out_dir, grp)
@@ -682,13 +684,25 @@ def update(unit, since) -> Result:
         before = blob.row_count(path)
         total_rows += before
         tbl_max = _table_max_by_group(path)   # one read per group file
+        listed = {_stem(tid) for tid in by_group[grp]}      # AAA01S.PX in the list is the table AAA01S that we hold
+        held = {_stem(t) for t in tbl_max}
+        unlisted = [] if subset else sorted(t for t in tbl_max if _stem(t) not in listed)
+        if unlisted:
+            print(f"[{SOURCE}] {grp}: {len(unlisted)} table(s) held and not in SURS's list, asked too: "
+                  f"{', '.join(unlisted)}", flush=True)
+        exact = {tid.replace(".px", "") for tid in by_group[grp]}
+        other = [] if subset else sorted(t for t in tbl_max if _stem(t) in listed and t not in exact)
+        if other:
+            print(f"[{SOURCE}] {grp}: {len(other)} table(s) held under a suffix that SURS's list does not have now, "
+                  f"those rows get no new periods: {', '.join(other)}", flush=True)
+        group_tables = by_group[grp] + [t if t != _stem(t) else f"{t}.px" for t in unlisted]
         print(f"[{SOURCE}] group {_gi}/{len(_groups)} (offset {_start}) {grp}: "
               f"{len(by_group[grp]):,} table(s), {before:,} row(s) on disk, "
               f"{time.time()-_t0:,.0f}s elapsed", flush=True)
 
         # seed cursors from the on-disk frontier so untouched tables still report real
         # freshness (clamped past the projection horizon — see _FRESH_HORIZON).
-        for tid in by_group[grp]:
+        for tid in group_tables:
             tid_clean = tid.replace(".px", "")
             md = tbl_max.get(tid_clean)
             if _sane(md):
@@ -701,7 +715,7 @@ def update(unit, since) -> Result:
         grp_vals: list = []
         seen: set = set()
 
-        for tid in by_group[grp]:
+        for tid in group_tables:
             tid_clean = tid.replace(".px", "")
             try:
                 meta = _get_meta(sess, tid)
@@ -714,8 +728,9 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if meta is None:
-                # 400/404 — table retired / unavailable. Legitimately empty for this run.
-                tally.empty_unit()
+                # 400/404 — table retired / unavailable.
+                tally.missing_unit(SOURCE, tid_clean, "HTTP 400 or 404 for its metadata",
+                                   held=_stem(tid) in held)
                 continue
             if not isinstance(meta, dict) or "variables" not in meta or not meta.get("variables"):
                 # 200 but the expected PxWeb metadata structure is gone -> structural break.
@@ -801,10 +816,13 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if resp is None:
-                # 400/403 — the value selection was rejected / matched nothing. The table
-                # metadata was 200 (alive); this is a legitimately-empty selection window,
-                # not an outage. Confirmed sub-unit, not an outage-feeding empty.
-                current += 1
+                # 400/403 for periods that the table's own metadata lists. For a table that we
+                # hold these are new periods that we did not get, so it is not "current".
+                if _stem(tid) in held:
+                    tally.missing_unit(SOURCE, tid_clean, "HTTP 400 or 403 for its newer periods", held=True,
+                                       refused=True)
+                else:
+                    current += 1
                 continue
 
             prefix = f"SI:{tid_clean}"
@@ -904,9 +922,14 @@ def update(unit, since) -> Result:
     # empty << attempted and correctly returns no_change, while a real outage (catalog
     # vanishes / host moved -> every table 404) still trips the floor. structural breaks are
     # caught precisely per-table via structural_unit().
+    #
+    # A PASS THAT DID NOT COVER EVERY GROUP CANNOT SAY THAT (2026-12-23). When the cycle leaves only the owed
+    # groups, a pass can be two tables, both missing, on a day when SURS is well: 2 of 2 empty read as an
+    # outage and the pass was red. For such a pass the floor is above the count; its missing tables are named.
     total_subunits = tally.attempted + current
+    whole = not cycle.resumed and not tally.deferred
     res = finalize(tally, total_rows, last_obs, source=SOURCE, series_cursors=cursors,
-                   empty_window_floor=max(total_subunits - 1, 1))
+                   empty_window_floor=max(total_subunits - 1, 1) if whole else tally.attempted + 1)
     # THE MERGE-MEASURED CHANGED SET, at catalogue grain. The cursors cannot be the changed set: they are
     # keyed by the bare table id ('0214809S') while the catalogue id is 'stat_slovenia:SI:0214809S', so
     # none of them ever mapped, and every pass booked "csv coherence unmet" (0 of 4,439 stored cursors

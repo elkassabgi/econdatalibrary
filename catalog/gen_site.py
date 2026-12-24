@@ -1006,6 +1006,21 @@ def _derive_subtitles(con):
     return subs, measures
 
 
+# A warning about the DATA of a source while its repair is not live. The worker has a copy of the file
+# (api/worker/src/sourceNotices.ts), catalog/site/download.html another; a test keeps them equal.
+# Delete the entry in all three when the repair is live.
+with open(os.path.join(HERE, "source_notices.json"), encoding="utf-8") as _f:
+    SOURCE_NOTICES = json.load(_f)
+
+
+def source_notice_html(sid):
+    n = SOURCE_NOTICES.get(sid)
+    if not n:
+        return ""
+    return (f'<div class="callout meta" role="alert"><b>{esc(n["title"])}</b> {esc(n["text"])} '
+            f'<b>{esc(n["action"])}</b></div>')
+
+
 # Hand-curated subtitles wherever the derived stems read poorly (raw codes,
 # ids, or measure fragments with no dataset identity). Wording is checked
 # against the store's actual series — never invented coverage. Full-catalog
@@ -3042,6 +3057,8 @@ def render_dataset_page(rec):
         body.append(f'<p class="lead">{esc(rec["desc_short"])}</p>')
     body.append('</section>')  # /dhero -- full-bleed, outside .wrap
     body.append('<div class="wrap">')
+    if source_notice_html(rec["id"]):
+        body.append(source_notice_html(rec["id"]))
     body.append(callout)
 
     # Provider-granted embed (see SOURCE_EMBEDS — written permission required).
@@ -3052,8 +3069,11 @@ def render_dataset_page(rec):
         body.append(emb["html"])
 
     # Important notes (Task#5 caveats) — never fabricated, shown only when present.
-    if rec["description_key"]:
-        notes = "".join(f"<li>{esc(b)}</li>" for b in rec["description_key"])
+    # A note that the warning box above already shows word for word (bea) is left out here; the metadata keep it.
+    _n = SOURCE_NOTICES.get(rec["id"])
+    keys = [b for b in rec["description_key"] if not _n or b != f'{_n["text"]} {_n["action"]}']
+    if keys:
+        notes = "".join(f"<li>{esc(b)}</li>" for b in keys)
         body.append("<h2>Important notes</h2>")
         body.append(f'<ul class="notes">{notes}</ul>')
 
@@ -4191,7 +4211,7 @@ def render_api():
 <tr><td><code>GET /v1/series/{{id}}.csv</code></td><td>The series as tidy <code>date,value</code> CSV with license + citation header. Params: <code>from</code>, <code>to</code>, <code>raw=1</code> (bare CSV).</td><td>Yes</td></tr>
 <tr><td><code>GET /v1/series/{{id}}.metadata.json</code></td><td>Full metadata: title, frequency, geography, unit, license (incl. commercial-use flag), attribution, coverage.</td><td>No</td></tr>
 <tr><td><code>GET /v1/sources</code></td><td>Every source with license and freshness summary.</td><td>No</td></tr>
-<tr><td><code>GET /v1/bundle</code></td><td>Snapshot-pinned bundle manifest (Frictionless datapackage). Params: <code>ids=</code> or <code>source=</code>, <code>snapshot=</code>.</td><td>No</td></tr>
+<tr><td><code>GET /v1/bundle</code></td><td>Snapshot-pinned bundle manifest (Frictionless datapackage). Params: <code>ids=</code> or <code>source=</code>, <code>snapshot=</code>. <code>source=</code> lists a source of up to 10,000 series; for a larger one, find the series with <code>/v1/catalog</code> and name them in <code>ids=</code>.</td><td>No</td></tr>
 <tr><td><code>GET /v1/stats</code></td><td>Live store-measured counts (series, observations, as-of date).</td><td>No</td></tr>
 <tr><td><code>GET /v1/last-updates</code></td><td>Per-source freshness board (the data behind <a href="status.html">Status</a>).</td><td>No</td></tr>
 </tbody>

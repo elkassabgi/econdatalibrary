@@ -376,7 +376,10 @@ def test_t1_column_kinds_and_unsafe_numbers():
     assert rc.column_kind("series", "metadata", "TEXT", "TEXT") == "json"
     assert rc.column_kind("x", "y", "TEXT", "REAL") == "numeric"
     assert rc.affinity("VARCHAR(5)") == "TEXT" and rc.affinity("") == "BLOB" and rc.affinity("DECIMAL") == "NUMERIC"
-    assert rc.unsafe_number(2 ** 53 + 1) and not rc.unsafe_number(2 ** 53) and not rc.unsafe_number(True)
+    # 2^53 itself is NOT safe: a JS runtime sends 2^53 + 1 as exactly 2^53 (Number.MAX_SAFE_INTEGER is 2^53 - 1)
+    assert int(float(2 ** 53 + 1)) == 2 ** 53
+    assert rc.unsafe_number(2 ** 53 + 1) and rc.unsafe_number(2 ** 53) and rc.unsafe_number(-2 ** 53)
+    assert not rc.unsafe_number(2 ** 53 - 1) and not rc.unsafe_number(True)
 
 
 def test_t1_the_json_road_and_a_text_column_anomaly(env, monkeypatch):
@@ -1381,6 +1384,24 @@ def test_t19_the_hagstofa_rekey_tool_is_mapped_none_none():
     w = rows["tools/rekey_hagstofa_tables.py"]
     assert (w["parser"], w["grain"], w["receipt_pattern"]) == ("none", "none", ""), w
     tree = ast.parse(open(os.path.join(ROOT, "tools", "rekey_hagstofa_tables.py"), encoding="utf-8").read())
+    called = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    imported = {a.name for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+    assert "catalog_path.write_session" in called                       # positive control: the one t19 match
+    assert not {c for c in called if re.search(r"connect|sqlite3|writer_lock|write_session_for_process", c)}, called
+    assert not imported & {"sqlite3", "catalog"}, imported
+
+
+def test_t19_the_insee_frequency_job_is_mapped_none_none():
+    """jobs/ingest_insee_bdm.py is in t19's set only through write_session(), which its --frequencies takes after T0 as
+    the store writer lock around _frequencies.json: it writes NO catalogue row. Same pin as the two twins above: a
+    catalogue open added to the job itself fails this."""
+    import ast  # noqa: PLC0415
+    import re  # noqa: PLC0415
+    rows = {w["writer"]: w for w in rc.read_tsv(os.path.join(rc.LISTS_DIR, "writers.tsv"),
+                                                 ("writer", "parser", "grain", "evidence"))}
+    w = rows["jobs/ingest_insee_bdm.py"]
+    assert (w["parser"], w["grain"], w["receipt_pattern"]) == ("none", "none", ""), w
+    tree = ast.parse(open(os.path.join(ROOT, "jobs", "ingest_insee_bdm.py"), encoding="utf-8").read())
     called = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
     imported = {a.name for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
     assert "catalog_path.write_session" in called                       # positive control: the one t19 match

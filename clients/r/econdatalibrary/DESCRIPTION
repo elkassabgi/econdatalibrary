@@ -1,7 +1,7 @@
 Package: econdatalibrary
 Type: Package
 Title: Client for the Econ Data Library
-Version: 0.1.0
+Version: 0.2.0
 Authors@R: person("Ahmed", "Elkassabgi", role = c("aut", "cre"), email = "admin@econdatalibrary.com")
 Description: Access free economic and financial time series from the Econ Data
     Library (econdatalibrary.com): a curated, continuously-growing catalogue drawn

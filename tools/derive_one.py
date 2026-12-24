@@ -24,6 +24,7 @@ import urllib.parse
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
+from core import csv_proof  # noqa: E402
 
 
 # Largest PROVEN-servable table: gus_dbw:area_46, 529,322,150 rows -> a 3.11 GB gzipped
@@ -121,7 +122,7 @@ def _row_count(sid: str):
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: derive_one.py <series_id> [--bucket econ-data] [--force] "
-              "[--allow-shrink]")
+              f"[--allow-shrink] [{csv_proof.MISSING_OK} <R2 key>]...")
         return 2
     sid = sys.argv[1]
     bucket = "econ-data"
@@ -132,6 +133,7 @@ def main() -> int:
     # nine-day-old vintage could not be repaired with it. Default unchanged; --force opts in.
     force = "--force" in sys.argv
     allow_shrink = "--allow-shrink" in sys.argv
+    permitted = [v for o, v in zip(sys.argv, sys.argv[1:]) if o == csv_proof.MISSING_OK]
 
     from core import derive_csv as d
     from updater import blob as _blob
@@ -148,6 +150,9 @@ def main() -> int:
               f"needs the #part split convention")
         return 0
 
+    from updater import writer_lock
+    if sid.split(":", 1)[0] in writer_lock.LOCAL_CRAWLS:       # tools/publish_local_crawl.py replaces these objects
+        writer_lock.hold_local_crawl([sid.split(":", 1)[0]], "tools/derive_one.py")
     key = "series/" + urllib.parse.quote(sid, safe="") + ".csv"
     # plan step 1: the CSV store - R2 before T0, the self-hosted blob store after it (it used R2Blob()
     # directly, which after T0 is refused). head_meta is R2's head shape on both stores.
@@ -171,6 +176,9 @@ def main() -> int:
         # stored it under `metadata={"rows": ...}`. The comparison was right by accident, since
         # both sides were bytes, and wrong in every message. The row count is already in hand
         # from the ceiling check above, so both are now real and both are recorded.
+        # shrink_verdict sees no loss on a first upload, and only a large one where a row count is not known: a store
+        # file of this id that is on R2 and not here ends the run (exit 2).
+        csv_proof.refuse_missing_for(sid, bucket, permitted)
         nbytes = d._series_csv_to_file_sorted(sid, tmp)
         ok, why = shrink_verdict(n_rows, nbytes, head)
         if not ok and not allow_shrink:

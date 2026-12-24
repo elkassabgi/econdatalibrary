@@ -15,6 +15,7 @@
 // ---------------------------------------------------------------------------
 
 import type { CountRow, Env, SourceRow, LicenseRow, SeriesRow, SeriesIdRow } from "./types.ts";
+import { noValuesDetail } from "./noValues.ts";
 import { SELECT_SOURCE, SELECT_LICENSE, SELECT_SERIES, searchIdPrefixCountSql, seriesIdsForSourceSql } from "./sql.ts";
 import { json, badRequest, licenseBlock, supportedSources, sourceOf, dbFor, dbForSeries } from "./util.ts";
 import { NON_REDISTRIBUTABLE, isSeriesCarvedOut } from "./denylist.ts";
@@ -154,6 +155,13 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
     }
     if (!supported.has(src)) {
       unresolved.push({ id, reason: `not_migrated: source '${src}' has no resolver yet` });
+      continue;
+    }
+    // The row says that there is no number to download (src/noValues.ts). An enumeration of a whole source reads ids
+    // only, so there the 404 of the CSV route says it.
+    const noValues = known === true ? null : noValuesDetail(known);
+    if (noValues !== null) {
+      unresolved.push({ id, reason: `no_published_values: ${noValues} (HTTP 404 on direct fetch)` });
       continue;
     }
     const list = bySource.get(src) ?? [];

@@ -3,7 +3,7 @@
 Three defects made (series_key, obs_date) non-unique across 74 of the 374 publish-set cbs_nl
 files: HJ01 and HJ02 both dated to 1 July; 'W127' read as week 12 (CBS week codes are W<k><nn>);
 and 'X000' — 15 meanings across 55 tables — dated as a two-school-year span, two years late
-(kept, counted, R589). Titles from https://opendata.cbs.nl/ODataApi/odata/<table>/Perioden:
+(kept until 2026-12-23, R589; now dated from CBS's Title, tests/test_cbs_x_codes.py). Titles from https://opendata.cbs.nl/ODataApi/odata/<table>/Perioden:
 
     70895ned  1971W101 "1971 week 1" .. 2026W132 "2026 week 32";  1971X000 "1971 week 0 (3 dagen)"
     86156NED  2025HJ01 "1e halfjaar 2025", 2025HJ02 "2e halfjaar 2025", 2025JJ00 "2025"
@@ -65,15 +65,11 @@ def test_week_one_never_collides_with_the_previous_annual_code():
         assert p(f"{y}W101").year == y
 
 
-def test_X000_is_legacy_dated_and_counted():
-    """R588 #4 / R589: X000 means 15 different things across 55 tables and is the ONLY code family of
-    8 served tables; no global date is right, None would empty those tables - the legacy dating
-    is kept and every occurrence counted."""
-    PERIOD_DISCARDS = _mod.PERIOD_DISCARDS
-    before = PERIOD_DISCARDS.get("X000-legacy-dated", 0)
-    assert p("1971X000") == dt.date(1973, 7, 31)
-    assert PERIOD_DISCARDS.get("X000-legacy-dated", 0) == before + 1
-    assert p("2003X001") == dt.date(2005, 7, 31)   # the school-year span keeps its meaning
+def test_X_codes_are_not_dated_by_shape():
+    """R588 #4 / R589: X000 means 15 different things across 55 tables, so no global date is right. resolve_period
+    dates it from CBS's Title, and keeps the row without a date when the Title gives none: no table is emptied."""
+    assert p("1971X000") is None
+    assert p("2003X001") is None
 
 
 def test_annual_month_quarter_conventions_unchanged():
@@ -95,5 +91,5 @@ def test_known_week_collisions_are_pinned_not_hidden():
     """R592: period-start dates cannot separate these codes; a frequency/variant token in the
     key would (Ahmed's decision). Pinned so the class is measured, never narrated."""
     assert p("1973W153") == p("1973JJ00")            # "1973 week 53 (1 dag)" vs the annual code
-    assert p("1993X000") == p("1995W131")            # legacy-dated "1993 week 0" vs 1995 week 31
-    assert p("2021X000") == p("2023W131")
+    # "1993 week 0" against 1995 week 31 was a third one; it is 1 January 1993 now, in its own series
+    assert _mod.resolve_period("1993X000", {"1993X000": "1993 week 0 (3 dagen)"}) == (dt.date(1993, 1, 1), "week-0")

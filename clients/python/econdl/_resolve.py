@@ -265,7 +265,7 @@ def _resolve_worldbank(series_id: str, root: str) -> Resolution:
     # every derive failed ("csv_derive failed 684/684 series") in the same run whose
     # fetcher reported +31,445 new rows. It passed locally only because 692 legacy
     # files still sit on this disk, which is what hid it. The store is what the
-    # RESOLVER opens, not what the fetcher writes (ledger R241).
+    # RESOLVER opens, not what the fetcher writes.
     consolidated = os.path.join(root, "worldbank", "worldbank.parquet")
     if os.path.exists(consolidated):
         return Resolution(
@@ -377,6 +377,24 @@ def _resolve_imf(series_id: str, root: str) -> Resolution:
 
 
 # --- ilostat ---------------------------------------------------------------
+# A code that ILO RENAMED while our public ids keep the old spelling: {code in the id: code ILO publishes now}.
+# Measured 2026-12-23 on ILO's own files: its classification dictionary holds OCU_SKILL_L34 ("Occupation
+# (Skill level): Skill levels 3 and 4 ~ high") and no OCU_SKILL_L3-4, and EES_TEES_ECO_OCU_NB_A and
+# EMP_TEMP_ECO_OCU_NB_A carry only the new code. Five catalogued '#OCU_SKILL_L3-4' ids depend on it. Add an
+# entry only for the same category under a new code, never to join two categories.
+_ILOSTAT_RENAMED_CODES = {"OCU_SKILL_L3-4": "OCU_SKILL_L34"}
+
+
+def _ilostat_code_in_file(path: str, column: str, code: str) -> str:
+    """The spelling of `code` that this file uses. The old one wins when the file still has it, so a file that
+    held both would never be joined into one part; the new one is used only when the old one is absent."""
+    new = _ILOSTAT_RENAMED_CODES.get(code)
+    if new is None:
+        return code
+    held = ds.dataset(path, format="parquet").head(1, columns=[column], filter=ds.field(column) == code)
+    return code if held.num_rows else new
+
+
 def _resolve_ilostat_indicator(series_id: str, root: str) -> Resolution:
     """INDICATOR GRAIN. catalog: `ilostat:<stem>` or `ilostat:<stem>#<part>`.
 
@@ -418,9 +436,10 @@ def _resolve_ilostat_indicator(series_id: str, root: str) -> Resolution:
             # column's values contain '~'.
             d1, d2 = dim.split("+", 1)
             p1, _, p2 = part.partition("~")
+            p1, p2 = _ilostat_code_in_file(path, d1, p1), _ilostat_code_in_file(path, d2, p2)
             pred = pred & (ds.field(d1) == p1) & (ds.field(d2) == p2)
         else:
-            pred = pred & (ds.field(dim) == part)
+            pred = pred & (ds.field(dim) == _ilostat_code_in_file(path, dim, part))
     return Resolution(series_id, "ilostat", path, "series_key", pred)
 
 
@@ -472,8 +491,8 @@ def _resolve_fhfa(series_id: str, root: str) -> Resolution:
     #
     #   fhfa:<dataset>:<series_key>          the general form — one branch per store file
     #   fhfa:<flavor>:<freq>:<place_id>      legacy, hpi_master only. Still PARSED here, but its
-    #                                        61 catalogue rows were retired on 2026-11-16 (review
-    #                                        AR-490), so the API answers 404 for these ids: the
+    #                                        61 catalogue rows were retired on 2026-11-16, so
+    #                                        the API answers 404 for these ids: the
     #                                        series is served under the general form.
     #
     # The general form exists because the legacy one cannot NAME most of the source. It
@@ -664,7 +683,7 @@ def _resolve_ecb(series_id: str, root: str) -> Resolution:
 # substituted to give an exact-match native key. Composite: split id, re-join into the
 # full dotted SDMX key via the indicator's template.
 # MODULE LEVEL (2026-10-29) so the updater's changed-flow mapper (orchestrate._oecd_index) imports
-# this table instead of retyping it (R191/R192): a changed flow file claims exactly the catalogued ids
+# this table instead of retyping it: a changed flow file claims exactly the catalogued ids
 # this resolver serves from it. The content is unchanged.
 _OECD_TEMPLATES = {
     "GDP_GROWTH_QOQ": (
@@ -1603,6 +1622,12 @@ _DEDUP_ON = {
     "bea": ("series_key", "obs_date"),
 }
 
+# Sources that list one series in several data sets of one file. The copies must agree: a date with two different values
+# is an error of that series and is never settled by the order of the rows. (ecb and bea above keep the first row and
+# do not compare.) fed_board, measured over 17 of the 18 release files on 2026-12-24 (not Z1): 155 of 2,516 keys in G17 (up to 3
+# copies) and 32 of 137 in H6 (2 copies), no copy with another value; the other 15 have none.
+_ONE_ROW_PER_DATE = {"fed_board"}
+
 # Sources whose identity lives in the FILENAME (no in-file key column): stamp the
 # canonical catalog series_id onto every projected row, so the bundle is
 # self-describing and pull() can reconstruct exactly.
@@ -1730,9 +1755,9 @@ def _resolve_generic_long(series_id: str, root: str) -> Resolution:
     # emit the same series TWICE with contradictory values — measured on wid:WID:npopulf402:...
     # 2026-08-07: served CSV 75 rows / 75 distinct dates (coherent, built from the shards),
     # resolver 151 rows / 76 distinct dates. That double-count nearly drove a 2.4M-object
-    # "repair" that would have corrupted every served wid CSV (ledger R384), and it makes the
+    # "repair" that would have corrupted every served wid CSV, and it makes the
     # freshness probe cry STALE 8/8 on a source whose served bytes are right. Removing the
-    # monolith object itself is a data deletion and stays with Ahmed; skipping it HERE changes
+    # monolith object itself is a data deletion and a decision of its own; skipping it HERE changes
     # only what this reader reads.
     #
     # DELIBERATELY NOT A GENERIC "<src>/<src>.parquet beside shards" RULE. Measured across the
@@ -1866,7 +1891,7 @@ def resolve(series_id: str, root: str | None = None) -> Resolution:
         r.tidy_ok = False
     # FREEZE AND FORWARD, applied here for the same reason the three lines above are:
     # sixty-odd resolvers each build their own path, and a rule that lives in sixty places
-    # has already begun to drift (R469). A source with no `_live` directory is untouched.
+    # has already begun to drift. A source with no `_live` directory is untouched.
     r.parquet_path = with_live_half(r.parquet_path)
     return r
 
@@ -1876,6 +1901,19 @@ def resolve(series_id: str, root: str | None = None) -> Resolution:
 # --------------------------------------------------------------------------- #
 
 _CANON = ["series_id", "source", "obs_date", "value"]
+
+
+def one_row_per_date(dates, values, what: str) -> list[int]:
+    """Row numbers to keep: the first row of each date. ResolveError when two rows of one date have different values.
+    Used by read_native and by tools/derive_csv_bulk.py, so both write the same CSV."""
+    first: dict = {}
+    for i, d in enumerate(dates):
+        j = first.setdefault(d, i)
+        a, b = values[j], values[i]
+        if not (a == b or (a != a and b != b)):              # NaN equals NaN here
+            raise ResolveError(f"{what}: two rows for {d} have different values ({a!r} and {b!r}), so the id names more "
+                               "than one series. Refusing to choose one.")
+    return list(first.values())
 
 
 def read_native(res: Resolution) -> pa.Table:
@@ -1888,6 +1926,10 @@ def read_native(res: Resolution) -> pa.Table:
     if res.dedup_on:
         df = table.to_pandas().drop_duplicates(subset=list(res.dedup_on))
         table = pa.Table.from_pandas(df, preserve_index=False)
+    if res.source in _ONE_ROW_PER_DATE:
+        keep = one_row_per_date(table.column("obs_date").to_pylist(), table.column("value").to_pylist(), res.series_id)
+        if len(keep) != table.num_rows:
+            table = table.take(pa.array(keep, pa.int64()))
     if table.num_rows == 0:
         where = (os.path.basename(res.parquet_path) if isinstance(res.parquet_path, str)
                  else f"{len(res.parquet_path)} files")
@@ -1939,6 +1981,43 @@ def read_native(res: Resolution) -> pa.Table:
         table = table.append_column(
             "series_id", pa.array([stamped] * table.num_rows, pa.string()))
     return table
+
+
+class NoNumbers(ResolveError):
+    """The series has stored rows, and the publisher shows a number in none of them (each has a mark instead). There is
+    no CSV to make: a header without a row reads as a fault. Not a gap in the store, so a retry changes nothing.
+
+    word: 'withheld' when every period has the mark "(D)", else 'not_shown' (the words of core/no_values.py and,
+    once draft PR 435 is live, of the API). periods: the number of marked periods. sentence: what the API says then."""
+
+    def __init__(self, message: str, word: str = "not_shown", periods: "int | None" = None, publisher: str = "The publisher"):
+        super().__init__(message)
+        self.word = word
+        self.periods = periods
+        self.sentence = (f"{publisher} withholds all values of this series" if word == "withheld"
+                         else f"{publisher} shows no number for this series")
+
+
+# Sources whose store keeps an EMPTY value with the publisher's mark beside it (bea: value_note), and whose CSV leaves
+# those rows out, as the usda, statcan and ilostat CSVs do. With the publisher's name for the sentence of NoNumbers.
+_EMPTY_VALUES_NOT_IN_CSV = {"bea": "BEA"}
+
+
+def csv_rows(res: Resolution, table: pa.Table) -> pa.Table:
+    """The rows of read_native() that the CSV shows. AFTER read_native, never in the predicate: its dedup keeps the first
+    file's row of a (key, date), and an empty row removed before that would let another table's number take its place.
+    Raises NoNumbers when no row has a value."""
+    if res.source not in _EMPTY_VALUES_NOT_IN_CSV or "value" not in table.column_names:
+        return table
+    shown = table.filter(pc.is_valid(table.column("value")))
+    if table.num_rows and not shown.num_rows:
+        # a tree whose first file has no value_note gives a table without the column: then the word that claims less
+        marks = set(table.column("value_note").to_pylist()) if "value_note" in table.column_names else {None}
+        raise NoNumbers(f"{res.series_id}: the publisher shows no number for any period of this series "
+                        f"({table.num_rows:,} period(s), each with a mark in place of a number)",
+                        word="withheld" if marks == {"(D)"} else "not_shown", periods=table.num_rows,
+                        publisher=_EMPTY_VALUES_NOT_IN_CSV[res.source])
+    return shown
 
 
 def native_to_tidy(res: Resolution, table: pa.Table) -> pd.DataFrame:

@@ -845,6 +845,7 @@ def main(keep_old: bool = False):
                       flush=True)
                 continue
             print(f"  CUBE {grp:24} REBUILD from {inp['fname']} ({why})", flush=True)
+            print(f"[orchestrator] STEP usda/_all ingest {grp}", flush=True)     # for a desktop pass's watchdog
             n, bad, mn, mx = _build_cube(grp, path)
             swap_in(grp, keep_old=keep_old)
             print(f"  CUBE {grp:24} rows={n:,} malformed={bad} dates {mn}..{mx} -> swapped live",

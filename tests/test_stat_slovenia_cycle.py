@@ -41,7 +41,7 @@ def _wire(monkeypatch, tmp_path, allow, fail=()):
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
     monkeypatch.setattr(S, "_out_dir", lambda: str(tmp_path))
     monkeypatch.setattr(S, "RATE", 0)
-    (tmp_path / "_catalog.json").write_text(json.dumps([{"id": f"{g}01S.px"} for g in GROUPS]))
+    monkeypatch.setattr(S, "_load_catalog", lambda out_dir: [f"{g}01S.px" for g in GROUPS])
     for g in GROUPS:
         p = tmp_path / f"{g}.parquet"
         if not p.exists():
@@ -111,7 +111,19 @@ def test_one_group_failing_on_every_pass_does_not_freeze_the_others(monkeypatch,
         res = S.update(unit, None)
         asked_per_pass.append(sorted(set(asked)))
         assert res.status == "partial" and "CCC" in (res.error or ""), "the failure stays loud"
-    assert asked_per_pass[2:] == [list(GROUPS), list(GROUPS)], asked_per_pass
+    assert asked_per_pass == [list(GROUPS), ["CCC"], ["CCC"], ["CCC"]], asked_per_pass
+    _end_the_rest(tmp_path)
+    asked, unit = _wire(monkeypatch, tmp_path, allow=99, fail=("CCC",))
+    S.update(unit, None)
+    assert sorted(set(asked)) == list(GROUPS), "after SWEEP_DAYS every group is asked again"
+
+
+def _end_the_rest(tmp_path):
+    """Put the start of the rest far back. The file must hold one, or the test proves nothing."""
+    p = tmp_path / S.RotationCycle.FILE
+    d = json.loads(p.read_text())
+    assert d["resting_since"], d
+    p.write_text(json.dumps({**d, "resting_since": "2020-01-01T00:00:00Z"}))
 
 
 def test_negative_control_one_pass_that_reaches_every_group_is_not_partial(monkeypatch, tmp_path):
@@ -126,7 +138,9 @@ def test_a_group_that_raises_every_pass_does_not_freeze_the_groups_after_it(monk
     class _Boom(Exception):
         pass
     asked_per_pass = []
-    for _ in range(5):
+    for i in range(5):
+        if i == 4:
+            _end_the_rest(tmp_path)
         asked, unit = _wire(monkeypatch, tmp_path, allow=99)
 
         def _meta(sess, tid, _asked=asked):

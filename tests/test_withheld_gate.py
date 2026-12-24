@@ -19,9 +19,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "api", "worker", "src")
 
 AWARE = {
-    "searchFtsSql", "searchFtsCountCappedSql", "searchBareCodeSql", "browseAllSql", "browseAllIdsSql",
+    "searchFtsSql", "searchBareCodeSql", "browseAllSql", "browseAllIdsSql",
     "searchIdPrefixSql", "searchIdPrefixCountSql",
     "searchFtsSourceSql", "searchFtsSourceRangeSql", "searchSmallSourceSql", "searchPartsSourceSql", "searchRowsByIdsSql",
+    "searchEndDatesSql",
     "browseSourceSql", "browseSourceVisibleCountSql", "seriesIdsForSourceSql",
 }
 EXEMPT = {
@@ -77,7 +78,7 @@ def test_every_sql_export_is_classified():
         assert "withheldExcl(" in body or delegates, f"{name} is listed as aware but does not apply withheldExcl"
 
 
-GLOBAL = ("searchFtsSql", "searchFtsCountCappedSql", "searchBareCodeSql", "browseAllSql", "browseAllIdsSql")
+GLOBAL = ("searchFtsSql", "searchBareCodeSql", "browseAllSql", "browseAllIdsSql")
 # What a call site must pass (AR-341 finding 6: "non-empty" let `[]` through - mutants M16, M17, M30 survived)
 GLOBAL_ARG = re.compile(r"^whAll$")
 SCOPED_ARG = re.compile(r"^(src|source)\s*,\s*(whSrc|forSource\(withheld,\s*(src|source)\))(\s*,\s*parts\.length)?$")
@@ -126,7 +127,10 @@ def test_index_gates_series_routes_before_metadata_and_auth_in_both_modes():
     assert meta.index("isWithheld(") < meta.index("handleMetadata("), "metadata is described before the gate"
     csv = _between(route, 'if (tail.endsWith(".csv")) {', "return json(\n")
     assert csv.index("isWithheld(") < csv.index("requireDownloadAuth("), "the csv gate must run BEFORE auth"
-    assert csv.index("isWithheld(") < csv.index("if (local) return await handleSeriesCsv("), "the origin too"
+    # the answer can be wrapped, for example by withDataWarning(...): what counts is that the gate comes first
+    local = re.search(r"if \(local\) return (?:\w+\()?await handleSeriesCsv\(", csv)
+    assert local, "the origin route is not where this test looks"
+    assert csv.index("isWithheld(") < local.start(), "the origin too"
     fwd = idx[idx.index("async function forwardRoute("):]
     fwd = fwd[: fwd.index("\n}")]
     assert "isWithheld(await originWithheld(" in fwd, "the forwarding edge must read the ORIGIN's list"

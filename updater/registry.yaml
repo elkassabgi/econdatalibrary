@@ -299,6 +299,12 @@ sources:
     out_paths_note: 'Multi-dir/multi-file: one parquet per table/cube under data/clean_full/bea/<dataset>/<group>.parquet
       (~600 files across 12 dataset dirs - NIPA 252, Regional 105, etc.). State in data/raw/bea/_done_groups.json; manifest
       data/raw/bea/catalog_manifest.json must pre-exist (this script does not build it).'
+    last_editions: 'Regional/PRGDP1-1 to PRGDP4-2-4 (19 tables, Puerto Rico GDP) are the LAST edition of BEA, of its release of
+      September 16, 2025, which says that BEA will no longer produce these statistics. The public zips have the
+      edition of July 31, 2024 (no 2023; older numbers for 2018-2022, and 12 of 2012-2017 in PRGDP2-2). Keep the stored
+      tables; never replace them from the zips. KNOWN FAULT: PRGDP1-3 lines 7, 15, 16, PRGDP2-3 line 15 and PRGDP4-1-3 line 6
+      hold 0 for each year 2013-2023 (55 rows); BEA shows (NA) for 2013-2022. Keep the numbers, not these zeros: they become
+      empty with the id repair.'
     rate_note: REQUIRES BEA_API_KEY (SystemExit if missing). BEA caps 100 req/min, 100MB/min, 30 err/min; in-code limiter
       holds <=85 req/min and <=70MB/min across 6 workers; 429/5xx backoff; error code 8 (volume quota) retried hard.
     key_env: BEA_API_KEY
@@ -686,45 +692,35 @@ sources:
   scripts:
   - jobs/ingest_cbs_nl.py
   strategy: overwrite_if_changed
-  strategy_reason: CBS OData catalog exposes a per-table 'Modified' field already retrieved by get_catalog (used only as Title
-    today); gate each table re-pull on Modified vs a stored manifest and overwrite the per-table parquet only when it moved.
+  strategy_reason: CBS OData catalog exposes a per-table 'Modified' stamp. The crawler re-pulls a held table when that stamp is
+    newer than the vintage in _modified.json, and replaces the per-table parquet only when the new crawl is complete.
   cadence: irregular
   refresh_cost: large
   out_dir: cbs_nl
   review: true
   adapter:
-    vintage_signal: The 'Modified' timestamp per table from opendata.cbs.nl/ODataCatalog/Tables -- compare to a stored manifest
-      of last-seen Modified per tableId; today the code reads Modified but never uses it for freshness (per-table gate is
-      only os.path.exists).
+    vintage_signal: The 'Modified' timestamp per table from opendata.cbs.nl/ODataCatalog/Tables, compared with _modified.json
+      (jobs/ingest_cbs_nl.py repull_verdict). A held table over 25,000,000 rows is re-pulled by the big lane, at most one per
+      pass, after the ordinary tables.
     since_param: n/a
-    out_paths_note: 'per-table files -- one {tableId}.parquet per CBS table under data/clean_full/cbs_nl/ (~2180 files); huge
-      tables flush {tableId}.part{i}.parquet + {tableId}.ckpt.json then concatenate. WARNING: dir currently has 139 leftover
-      .ckpt.json + 164 .part*.parquet -- a plain re-run RESUMES mid-download tables from saved $skip rather than starting
-      clean.'
+    out_paths_note: 'per-table files -- one {tableId}.parquet per CBS table under data/clean_full/cbs_nl/; large tables flush
+      {tableId}.part{i}.parquet + {tableId}.ckpt.json, then concatenate and replace the final in one step. THE CRAWLER SENDS
+      NOTHING TO USERS: tools/publish_local_crawl.py --source cbs_nl does, as a separate reviewed run.'
     rate_note: No API key (keyless OData). Sleeps 60s on 503/429, 0.5s between pages, 0.3s between tables; UA identifies the
       library.
     key_env: none
     confidence: medium
-    open_question: 'Wiring needed: replace the os.path.exists short-circuit with a Modified-vs-manifest comparison, and clean
-      up the 139 stale .ckpt.json/164 .part files (resume relies on STABLE $skip order -- if upstream reorders between runs
-      the resumed offset can double-count/drop). Note OData v3 supports $filter on Period, so a future S2 date-extend is possible
-      but not wired.'
+    open_question: 'Publishing is not scheduled: who runs tools/publish_local_crawl.py, and how often. Resume relies on a STABLE
+      $skip order.'
   matrix:
     refresh_mechanism:
-    - skip-if-series-exists
+    - per-table Modified stamp vs manifest, then a full re-pull of that table
     force_refresh_procedure:
-    - 'Delete the per-table parquet(s) you want re-pulled (the whole dir for a complete fresh pull) plus any stale checkpoint/part
-      files, then run. Full fresh: rm -rf D:/research/econfindatalibrary/data/clean_full/cbs_nl/* ; python.exe D:/research/econfindatalibrary/jobs/ingest_cbs_nl.py   (single
-      table: del the *.parquet plus *.ckpt.json/*.part*.parquet for that id, then: python.exe jobs/ingest_cbs_nl.py --only=83439NED).
-      NOTE: 139 tables currently have leftover .ckpt.json + 164 .part*.parquet files in the dir; a plain re-run RESUMES those
-      mid-download tables from their saved $skip offset rather than starting clean.'
+    - 'NEVER delete a held parquet. python jobs/ingest_cbs_nl.py --repull=<table id>:<reason> records a request; the guard''s crawler takes
+      it on its next pass and keeps the held copy until the new crawl is complete.'
     incremental_path:
-    - 'Not feasible against the existing parquet layout without code changes: (a) read the per-table ''Modified'' field from
-      the OData catalog into get_catalog and compare to a stored manifest of last-seen Modified per table to decide which
-      tables to re-pull; (b) replace the os.path.exists short-circuit with that comparison; (c) for true since=last_obs delta,
-      CBS OData v3 supports $filter on the Period dimension, so ingest_table could add &$filter=startswith(Perioden,...) or
-      a Period>=cutoff clause and APPEND to the existing parquet (currently it always writes a fresh single file per table).
-      All three are code changes; nothing wired today.'
+    - 'Whole table at each revision. CBS OData v3 supports $filter on the Period dimension, but CBS also revises old periods, so
+      an append of new periods only would keep superseded values.'
     keys_or_blockers:
     - 'No API key. Keyless OData. Rate-limit handling: sleeps 60s on 503/429, 0.5s between pages, 0.3s between tables; UA
       header identifies the library. No env vars required.'
@@ -1601,6 +1597,9 @@ sources:
   live: true   # promoted 2026-08-09: fetcher present, licence CONFIRMED cleared,
                 # current_vintage('_all') -> 'eia:29:88013ae02e284de2' (29/29 datasets)
   run_location: local
+  # A run takes about an hour (3,716.7 s, state copy of 2026-11-06), and many desktop passes have less than 90 minutes.
+  # Due only when the last success is 21.6 h old, so a pass that starts sooner leaves that hour to the other sources.
+  slot_day: false
   scripts:
   - jobs/ingest_eia.py
   strategy: bulk_snapshot_if_changed
@@ -1710,21 +1709,21 @@ sources:
   - jobs/ingest_epu.py
   strategy: overwrite_if_changed
   strategy_reason: Each policyuncertainty.com workbook is republished as a full Year/Month history (no since param) and all
-    ~22 feed a single combined parquet; re-pull all workbooks monthly and atomically overwrite (in-run (series_key,date) dedup
+    of them feed a single combined parquet; re-pull all workbooks monthly and atomically overwrite (in-run (series_key,date) dedup
     already exists).
   cadence: monthly
   refresh_cost: fast
   out_dir: epu
   review: true
   adapter:
-    vintage_signal: HEAD Last-Modified/Content-Length per workbook on the ~22 hard-coded policyuncertainty.com /media/*.xlsx
+    vintage_signal: HEAD Last-Modified/Content-Length per workbook on the 16 hard-coded policyuncertainty.com /media/*.xlsx
       URLs (poll to decide whether to re-pull); since output is a single combined file, simplest robust approach is to re-pull
       all workbooks on the monthly cadence and overwrite.
     since_param: n/a (full Year/Month workbook re-published; no since param)
     out_paths_note: 'Single file: data/clean_full/epu/epu.parquet (series_key EPU:{clean_colname}:{code}; All_Country uses
       EPU:epu:{country}, 1st-of-month). No raw cache, no per-country files. Side logs _epu_log.txt/_err.txt.'
-    rate_note: No API key. fetch = 3 attempts, 3s*attempt backoff, 60s timeout; 403/404 fatal-skip per URL. policyuncertainty.com
-      asset URLs occasionally change/redirect -> a dead URL silently drops that country.
+    rate_note: No API key. fetch = 3 attempts, 3s*attempt backoff, 60s timeout. policyuncertainty.com asset URLs
+      occasionally change; a dead URL makes the unit partial and the note names it.
     key_env: none
     confidence: high
     open_question: 'CRITICAL: main() early-exits when epu.parquet exists, so the monthly cadence adds NO new months without
@@ -1742,9 +1741,9 @@ sources:
       scheduled run re-downloads all workbooks and overwrites epu.parquet, capturing newly appended months. Per-(series_key,date)
       dedup already exists via the `seen` set, so re-pull is safe; only the overwrite needs enabling.'
     keys_or_blockers:
-    - No API key. User-Agent set; fetch does 3 attempts with 3s*attempt backoff, 60s timeout, treats 403/404 as fatal-skip
-      for that URL. policyuncertainty.com asset URLs occasionally change/redirect; a dead URL silently drops that country
-      (logged '-> not found'). License is 'free for academic use' only (NOT a reservable/commercial class) — relevant for
+    - No API key. User-Agent set; the job does 3 attempts with 3s*attempt backoff, 60s timeout. policyuncertainty.com asset
+      URLs occasionally change/redirect; a dead URL stops the job before it writes, and makes the updater's unit partial
+      with the address in its note. License is 'free for academic use' only (NOT a reservable/commercial class) — relevant for
       publishing.
     storage_layout:
     - 'Single Parquet: data/clean_full/epu/epu.parquet, columns series_key (EPU:{clean_colname}:{code}; All_Country file uses
@@ -2524,23 +2523,14 @@ sources:
     storage_layout:
     - 'single parquet data/clean_full/gti/gti.parquet; schema series_key, obs_date, value.'
 - source_id: ppi
-  upstream_verified:
-    latest_obs: '2022-12-31'
-    checked: '2026-07-29'
-    method: >-
-      Downloaded IEP's own PPI-Public-Release-Data-2023.xlsx on 2026-07-29 (1,066,392
-      bytes) and read its sheet list: Overview, 2022, 2021, ... 2010. The newest year
-      IEP publishes is 2022 and our newest observation is 2022-12-31, so we hold the
-      complete public release. The edition is named for its publication year, not its
-      data year, which is why "2023" in the filename sits above a 2022 data tail.
-      CAVEAT worth re-probing at expiry: the fetcher's URL is HARDCODED to this one
-      file, so a future IEP edition would not be discovered — this declaration is the
-      reminder to look, not a claim that looking is unnecessary.
+  # No upstream_verified claim. The claim of 2026-07-29 ("the newest year IEP publishes is 2022, so we hold the
+  # complete public release") became false on 2026-09-22, when IEP published the 2026 edition (years 2009-2024) at
+  # a new URL that the fixed URL could not show. Read 2026-12-23: 3,800,168 bytes, 163 countries, 36 indicators.
   live: true
   scripts:
   - updater/strategies/fetchers/ppi.py
   strategy: overwrite_if_changed
-  strategy_reason: Tiny annual full table; per-year-sheet IEP xlsx re-published each edition; overwrite atomically gated on the xlsx vintage.
+  strategy_reason: Tiny full table; IEP xlsx re-published each edition with a re-estimated history; overwrite atomically gated on the xlsx vintage.
   cadence: annual
   refresh_cost: fast
   out_dir: ppi
@@ -2548,13 +2538,13 @@ sources:
   license: CC-BY-NC-SA-4.0
   attribution: Institute for Economics & Peace (IEP), Positive Peace Index
   adapter:
-    vintage_signal: HEAD ETag/Last-Modified of the IEP PPI public-release xlsx (URLS[0]).
+    vintage_signal: HEAD ETag/Last-Modified of the newest PPI edition in IEP's own upload list (_iep.newest_release).
     since_param: n/a
-    out_paths_note: single file data/clean_full/ppi/ppi.parquet (series_key PPI:<indicator>:<country_name>, no ISO3 in source; ~75.3k obs, 33 indicators x 163 countries x 2009-2022).
-    rate_note: No key; UA header set; URL(s) tried in order, first parsing >0 rows wins.
+    out_paths_note: single file data/clean_full/ppi/ppi.parquet (series_key PPI:<indicator>:<country_name>; 2026 edition = 33 published indicators x 163 countries x 2009-2024 = 86,064 obs, the whole history re-estimated).
+    rate_note: No key; UA header set; one GET of the upload list, then one file. No fallback to an older edition (its values would replace the newer ones). A list that cannot be read = partial and nothing is fetched; if IEP's site blocks the list, do not work around it - look the edition up by hand on economicsandpeace.org.
     key_env: none
     confidence: high
-    open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). Each edition ships a new versioned URL; prepend it to URLS when it appears.'
+    open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). A new edition is found in the upload list; an edition with other names refuses until ppi.py maps them.'
   matrix:
     refresh_mechanism:
     - overwrite-single-file
@@ -2565,7 +2555,7 @@ sources:
   scripts:
   - updater/strategies/fetchers/etr.py
   strategy: overwrite_if_changed
-  strategy_reason: Tiny single-cross-section IEP xlsx re-published each edition; overwrite atomically gated on the xlsx vintage; reporting year read from the release URL.
+  strategy_reason: Small IEP xlsx re-published each edition with a re-estimated history; overwrite atomically gated on the xlsx vintage; the year is read from the file.
   cadence: annual
   refresh_cost: fast
   out_dir: etr
@@ -2573,13 +2563,13 @@ sources:
   license: CC-BY-NC-SA-4.0
   attribution: Institute for Economics & Peace (IEP), Ecological Threat Report
   adapter:
-    vintage_signal: HEAD ETag/Last-Modified of the IEP ETR public-release xlsx (URLS[0]).
+    vintage_signal: HEAD ETag/Last-Modified of the newest ETR edition in IEP's own upload list (_iep.newest_release).
     since_param: n/a
-    out_paths_note: single file data/clean_full/etr/etr.parquet (series_key ETR:<indicator>:<country_name>, no ISO3/year in source; 1,035 obs, 5 indicators x 207 countries, year from URL).
-    rate_note: No key; UA header set; URL(s) tried in order, first parsing >0 rows wins.
+    out_paths_note: single file data/clean_full/etr/etr.parquet (series_key ETR:<indicator>:<country_name>; 2025 edition = 5 indicators x 172 countries x 2019-2024 = 5,160 obs; 35 more countries keep their one value of the 2024 edition, marked "2024 edition, ended" for users by etrNote in api/worker/src/seriesHeader.ts; subnational rows are left out).
+    rate_note: No key; UA header set; one GET of the upload list, then one file. No fallback to an older edition (its values would replace the newer ones). A list that cannot be read = partial and nothing is fetched; if IEP's site blocks the list, do not work around it - look the edition up by hand on economicsandpeace.org.
     key_env: none
     confidence: high
-    open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). Each edition ships a new versioned URL; prepend it to URLS when it appears.'
+    open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). A new edition is found in the upload list; an edition with other names refuses until etr.py maps them.'
   matrix:
     refresh_mechanism:
     - overwrite-single-file
@@ -2832,13 +2822,23 @@ sources:
 - source_id: ilostat
   live: true
   # csv_misses — DECLARED 2026-09-23 (review R1131). ilostat's change signal is its own
-  # _toc_vintages.json, advanced when an indicator is PUBLISHED, before the CSV phase runs. A
+  # _toc_vintages.json, advanced once the CSV step of the pass is recorded (_csv_pending.py). A
   # budget-deferred OR FAILED CSV id (R1137) would never be named again (csv_retry_queue cannot drain on r2: the file
   # is not on a later runner, and health never reads the queue), and a csv-fence trip's "re-derives
   # next run" is false here. All three are booked PER ID in csv_desktop_owed (never full_rederive_owed:
   # its remedy, tools/derive_csv_bulk.py, cannot pay an ilostat debt - R1137). Series grain stays: a
   # csv_grain: flow declaration would stream WHOLE files for '#part' and legacy ids (R1131 finding 1).
   csv_misses: desktop_owed
+  csv_ended:
+  - series_id: 'ilostat:HOW_TEMP_SEX_AGE_JBT_NB_Q#JBT_TIME_X'
+    checked: '2026-12-23'
+    method: >-
+      ILO's own file https://rplumber.ilo.org/data/indicator/?id=HOW_TEMP_SEX_AGE_JBT_NB_Q&format=.parquet, read
+      2026-12-23T19:35Z: 850,797 rows, equal to n.records in ILO's table of contents (last.update 18/12/2026
+      07:03:06), so the file is complete. classif2 holds JBT_TIME_FULL (283,643 rows), JBT_TIME_PART (283,396) and
+      JBT_TIME_TOTAL (283,758) and no JBT_TIME_X. The code itself is still in ILO's classification dictionary, so
+      the part can come back. Cannot see: why ILO dropped it. Not checked: the CSV that is served for this id.
+      Lapses after 2027-06-21: read the file again before a new date is written.
   # catalog_scope — DECLARED 2026-09-23 (review R1137): 39 published stems have no catalogue id, and a
   # pass that published only those read "csv coherence unmet" and ATTENTION with nothing served
   # changed. Sound: stem -> id mapping is exact (3,305 of 3,305 claimed, 0 over-claims), so a
@@ -2901,11 +2901,13 @@ sources:
   # DATABASE_LICENSES_VERBATIM.md, section imf). The library asks the IMF; until it answers, NO run asks an IMF
   # host. All 50 imf_* entries carry this pause. The data that is stored stays served, searchable and
   # downloadable: serving reads neither `live` nor `paused`. Each entry's comment names the run it had BEFORE.
-  # TO END THE PAUSE: revert the commit that added this comment (it changes the registry, the updater-heavy
-  # matrix, the generated freshness classes and the tests together), then deploy the worker and the site. By hand:
-  # per entry remove `paused`, put back the run its comment names, put the matrix members back before
-  # unctad_ictgoods, run tools/gen_freshness_classes.py. If the answer sets a rate or volume limit, build that first.
-  # Do NOT start an IMF source by hand (`updater.run --source`, a dispatch) while the pause holds.
+  # TO END THE PAUSE, edit; do NOT revert the commit (its PAUSED verdict and report section serve every paused source):
+  # per entry remove `paused` and put back the run its comment names; put the 32 matrix members back before
+  # unctad_ictgoods (`git show 8443d9ba8:.github/workflows/updater-heavy.yml` has the list); run
+  # tools/gen_freshness_classes.py; delete tests/test_imf_pause.py and the IMF lines of the freshness tests; then
+  # deploy the worker and the site. If the answer sets a rate or volume limit, build that first.
+  # imf_gfssoo_direct starts again only after its key-form fold (tools/fold_imf_key_form.py refuses after a new pull).
+  # A start by hand is refused (updater/run.py); --allow-paused <source_id> is the owner's decision.
   # Before the pause: live: true.
   paused: updates are on hold until the IMF confirms its terms for automatic downloads
   scripts:

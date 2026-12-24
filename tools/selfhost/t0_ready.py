@@ -12,8 +12,15 @@ Each check is mechanical and names what fails:
                      through core.d1_remote (after T0 the rest would write the retired copy, or fail)
   ratchets           the four repo ratchets pass (no new catalogue opener, remote-D1 caller, raw boto3 client,
                      or cloud_client caller)
-  launcher           tools/run_local_heavy.ps1 runs the updater self-hosted: AQUEDUCT_BACKEND selfhost, no
-                     --pull-state / --push-state (the preflight would refuse every run otherwise)
+  launcher           once the flag is set, tools/run_local_heavy.ps1 runs the updater self-hosted: AQUEDUCT_BACKEND
+                     selfhost, no --pull-state / --push-state (the preflight would refuse every run otherwise).
+                     Read from the script's structure by PowerShell's own parser (launcher_probe.ps1, which runs
+                     none of it): its pre-T0 road may stay, but only in the else of `if ($selfHosted)`, and
+                     $selfHosted must come from core.cutover, once, behind the "not 0 or 1 stops the pass" test
+                     and one start of the updater must stand after it; an unknown command fails. This is a help for
+                     the reader, not a proof: its docstring says what it cannot see
+  launcher-reviewed  run_local_heavy.ps1 and the two files it loads are, byte for byte, the ones a reviewer read
+                     (LAUNCHER_REVIEWED): any later change fails until somebody reads it and records it
   preflight          updater/run.py's own post-T0 preflight passes from THIS checkout, run as if cut over
   ci-writers         updater-daily, updater-heavy and sec-edgar-daily are disabled on GitHub (gh workflow list)
   ci-drained         and none of their runs is still queued, pending, waiting or in progress (gh run list):
@@ -61,6 +68,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -147,17 +155,199 @@ def ratchets(root: str = ROOT) -> tuple[bool, str]:
     return r.returncode == 0, last
 
 
+LAUNCHER_PROBE = os.path.join(ROOT, "tools", "selfhost", "launcher_probe.ps1")
+# What each of these variables may be set to, whole text, in order. A launcher that says it another way is refused
+# until somebody has read it and changed this list.
+LAUNCHER_SETS = {
+    "repo": ["Equals Split-Path -Parent $PSScriptRoot"],
+    "cutOut": ["Equals (& $pythonExe -c \"import sys; sys.path.insert(0, r'$repo'); from core import cutover; "
+               "print(int(cutover.is_cut_over()))\" 2>&1 | Out-String).Trim()"],
+    "cutRc": ["Equals $LASTEXITCODE"],
+    "selfHosted": ["Equals ($cutOut -eq '1')"],
+}
+PYTHON_EXE = r"""Equals (["'])(?:[A-Za-z]:\\[^"'$]*\\)?python(?:\.exe)?\1"""
+UPDATER_ARGS = {"Equals @()", "PlusEquals '--source'", "PlusEquals $t", "PlusEquals '--scheduled'",
+                "PlusEquals '--force'"}
+UPDATER_START = "Start-Process -FilePath $pythonExe -ArgumentList (@('-u','-m','updater.run') + $srcArgs)"
+# The second program that it may start, only after the updater: the publish round of the local crawls. Both texts must be
+# exactly these.
+PUBLISH_START = ("Start-Process -FilePath $pythonExe -ArgumentList $pubArgs -WorkingDirectory $repo -WindowStyle Hidden ` "
+                 "-PassThru -RedirectStandardOutput $pubLog -RedirectStandardError ($pubLog + '.err')")
+PUBLISH_ARGS = ("Equals @('-u', '-B', 'tools\\publish_local_crawl.py', '--source', 'all', '--round', '--apply', "
+                "'--max-hours', $pubHours)")
+# The only ways the launcher may start python itself; UPDATER_START is the one that runs the pass.
+PYTHON_CALLS = (r"& \$pythonExe (?:-m updater\.run --pu(?:ll|sh)-state|\$lister|\$gate(?: --until-block)?"
+                r"|\(Join-Path \$(?:PSScriptRoot '|repo 'tools\\)\w+\.py'\)(?: [^;|&()@]*)?)(?: 2>&1| 2>\$null)?")
+# Commands that cannot change the backend, load other code or start another program, except taskkill (it stops the
+# updater) - and .Name is a method call. Anything else is refused by name.
+KNOWN_COMMANDS = {
+    "add-content", "get-content", "get-date", "get-item", "get-process", "join-path", "new-item", "out-null",
+    "out-string", "remove-item", "select-object", "set-content", "set-location", "split-path", "start-process",
+    "start-sleep", "taskkill", "test-path", "where-object", "write-output",
+    ".addminutes", ".dispose", ".getbytes", ".getcurrentprocess", ".open", ".parse", ".refresh", ".round",
+    ".tostring", ".touniversaltime", ".trim", ".tryparse", ".write"}
+IN_AN_INCLUDE = (r"AQUEDUCT_BACKEND|--pu(?:ll|sh)|selfHosted|cutOut|cutRc|srcArgs|pythonExe|\benv:"
+                 r"|Import-Module|Invoke-Expression|\biex\b|(?<![\w-])exit(?![\w-])|updater\.run")
+
+
 def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
-    src = open(path, encoding="utf-8").read()
-    code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+    """Does the launcher run self-hosted WHEN THE FLAG IS SET? Until 2026-12 this looked for the words 'r2' and
+    --pull-state anywhere in the code, so it failed on a launcher that already switches by core.cutover, before
+    AND after T0 (T0 plan item B1). It now reads the structure and refuses the plain forms of these faults: another
+    backend than selfhost for the T0 case, a state pull or push, no start of the updater or two, an exit in the
+    $selfHosted branch or at script level before that start, a command that is not on the list above, a text that
+    does not parse.
+
+    A PASS IS NOT A PROOF that the updater runs. The review of 2026-12-23 wrote 37 more broken launchers and 30 of
+    them passed. It does NOT see, among others:
+    - an exit in a block that is always reached: finally, a loop over one item, while ($true), switch, if (1 -eq 1);
+    - a command replaced by another road than a plain function: function global:Start-Process, ${function:...},
+      ${alias:...};
+    - --dry, or an empty list, that reaches the updater through a variable ($t, $targets, $srcArgs);
+    - an endless wait, a throw in a called function, a budget of 0, a deadline in the past;
+    - another place or program: $PSScriptRoot, ECONDL_ROOT, PYTHONPATH, -WorkingDirectory, another python.exe;
+    - "using module" and #Requires lines; the inside of the tools that the launcher calls; a listed command whose
+      target is a variable built from pieces ('en' + 'v:...').
+    After the flag updater/run.py refuses a wrong backend and any pull or push (exit 2), so those do no harm to the
+    data. The danger is a pass that does nothing. More rules here would not end that list, so the check
+    'launcher-reviewed' accepts only the text that a reviewer has read, and the receipt of S14 is one real pass."""
+    for shell in ("powershell", "pwsh"):
+        try:
+            r = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                                LAUNCHER_PROBE, "-Path", os.path.abspath(path)],
+                               capture_output=True, text=True, timeout=120)
+            break
+        except FileNotFoundError:
+            continue
+    else:
+        return False, "cannot tell: no PowerShell on this machine to parse the launcher with"
+    rows = [l.split("|") for l in r.stdout.splitlines() if l.strip()]
+    if r.returncode != 0 or not rows or rows[-1] != ["DONE"]:
+        return False, f"cannot tell: the probe stopped (exit {r.returncode}): {r.stderr.strip()[-200:]}"
+    if rows[0] != ["PARSE_ERRORS", "0"]:
+        return False, f"cannot tell: the launcher does not parse ({'|'.join(rows[0])})"
+
+    def of(kind, fields):                   # the last field is free text and may hold "|"
+        return [x[1:fields] + ["|".join(x[fields:])] for x in rows if x[0] == kind]
+
+    backends, flags = of("BACKEND", 4), of("FLAG", 3)
+    calls, exits = of("CALL", 5), of("EXIT", 4)
+    problems = [f"line {line}: not understood: {text[:80]}" for line, text in of("OTHER", 2)]
+    assigned = {}
+    for name, line, text in of("ASSIGN", 3):
+        assigned.setdefault(name, []).append((int(line), text))
+
+    # the one start of the updater, always reached
+    starts = [(int(line), place) for _, place, line, _, text in calls
+              if text == UPDATER_START or text.startswith(UPDATER_START + " ")]
+    if [place for _, place in starts] != ["TOP"]:
+        problems.append(f"the updater is not started exactly once where it is always reached: {starts}")
+    start = min([line for line, _ in starts], default=0)
+    for line, text in assigned.get("srcArgs", []):
+        if text not in UPDATER_ARGS:
+            problems.append(f"line {line}: the updater gets an argument this does not know: {text[:80]}")
+    for branch, place, line, text in exits:
+        if int(line) <= start and (branch == "T0" or place == "TOP") or place == "FUNC" and text.startswith("exit"):
+            problems.append(f"line {line}: '{text}' can end the pass before the updater runs")
+
+    # the backend
+    for branch, _, line, value in backends:
+        if branch != "CLOUD" and value != "selfhost":
+            problems.append(f"line {line}: AQUEDUCT_BACKEND set to {value!r} after T0")
+    if not any((branch, place) in (("T0", "DIRECT"), ("ANY", "TOP")) and value == "selfhost" and int(line) < start
+               for branch, place, line, value in backends):
+        problems.append("AQUEDUCT_BACKEND is not set to 'selfhost' for the T0 case, always, before the updater starts")
+    for branch, line, flag in flags:
+        if branch != "CLOUD":
+            problems.append(f"line {line}: runs {flag} after T0")
+
+    # the commands
+    known = set(KNOWN_COMMANDS)
+    funcs = {name.lower() for _, name in of("FUNC", 2)}
+    for line, text in of("INCLUDE", 2):
+        # a dot-sourced file runs in this script's scope: it may not touch any of these names
+        m = re.fullmatch(r"\. \(Join-Path \$PSScriptRoot '([\w.]+)'\)", text)
+        try:
+            inc = open(os.path.join(os.path.dirname(os.path.abspath(path)), m.group(1)), encoding="utf-8-sig").read()
+        except (AttributeError, OSError):
+            problems.append(f"line {line}: cannot read the dot-sourced file: {text[:80]}")
+            continue
+        code = re.sub(r"<#.*?#>", "", inc, flags=re.S)
+        code = "\n".join(l for l in code.splitlines() if not l.lstrip().startswith("#"))
+        funcs |= {n.lower() for n in re.findall(r"^\s*function\s+([\w-]+)", code, re.M | re.I)}
+        hit = re.search(IN_AN_INCLUDE, code, re.I)
+        if hit:
+            problems.append(f"line {line}: the dot-sourced {m.group(1)} mentions {hit.group(0)}")
+    if funcs & known:
+        problems.append(f"a function takes the name of a command: {sorted(funcs & known)}")
+    question = LAUNCHER_SETS["cutOut"][0][len("Equals ("):-len(" | Out-String).Trim()")]
+    for _, _, line, name, text in calls:
+        if name:
+            ok = name.lower() in known | funcs
+            if name.lower() == "start-process":
+                ok = (text == UPDATER_START or text.startswith(UPDATER_START + " ")
+                      or text == PUBLISH_START and 0 < start < int(line)
+                      and [t for _, t in assigned.get("pubArgs", [])] == [PUBLISH_ARGS])
+            elif name.lower() == "set-location":
+                ok = text == "Set-Location $repo"
+        else:
+            ok = text == question or re.fullmatch(PYTHON_CALLS, text)
+        if not ok:
+            problems.append(f"line {line}: a command this does not know: {text[:80]}")
+    for line, text in assigned.get("pythonExe", []):
+        if not re.fullmatch(PYTHON_EXE, text):
+            problems.append(f"line {line}: $pythonExe is not python: {text[:80]}")
+
+    gated = any(branch != "ANY" for branch, *_ in backends + flags)
+    if gated:                               # the pass rests on $selfHosted, so $selfHosted must be the one rule
+        for name, want in LAUNCHER_SETS.items():
+            got = assigned.get(name, [])
+            if [text for _, text in got] != want:
+                problems.append(f"${name} is not set once, to the text this knows: {got}"[:200])
+        stops = [int(line) for line, good in of("STOP", 2) if good == "True"]
+        first = min(int(x[-2]) for x in backends + flags)
+        order = [assigned.get(n, [(0, "")])[0][0] for n in ("repo", "cutOut", "cutRc")] + stops[:1] + [
+            assigned.get("selfHosted", [(0, "")])[0][0], first]
+        if len(stops) != 1 or any(a >= b for a, b in zip(order, order[1:])):
+            problems.append("an answer that is not 0 or 1 does not stop the pass before the answer is used")
+    return not problems, "; ".join(problems) or (
+        "self-hosted once the flag is set (by core.cutover)" if gated else "self-hosted")
+
+
+# THE LAUNCHER THAT A REVIEWER READ: SHA-256 of each file with CRLF read as LF, because git keeps LF and a Windows
+# checkout has CRLF. The two .ps1 files after the first are the ones it dot-sources.
+# TO RENEW after a change of one of these files, all in the SAME commit as the change:
+#   1. a reviewer who did not write the change reads the whole diff of the file, with the list in launcher()'s
+#      docstring beside it: after the flag, does the updater still start, with the planned sources, and end?
+#   2. the 'launcher' check passes (python tools/selfhost/t0_ready.py prints it, and so does pytest);
+#   3. put the new value here - this check prints it - and the date and the place of the review in the comment.
+# Never copy the new value without step 1: then this check says nothing. tests/test_selfhost_t0_ready.py fails in CI
+# while a value differs, so a launcher change cannot merge without this step.
+# Reviewed: 2026-12-23, rv_switch/VERDICT.md ("the present launcher is correct"), the text of main ee2856c6d.
+# Reviewed: 2026-12-24, rv_queue: the 22 new lines of PR 409, all after the lock is released. The updater still starts, with
+# the planned sources, and the script still ends with `exit $rc`; the new start is in a try with a catch.
+# Reviewed: 2026-12-24, round 40 of the T0 switch review (rv_switch/VERDICT.md): one comment changed, and it is true.
+LAUNCHER_REVIEWED = {
+    "run_local_heavy.ps1": "8938b317fbb459d6fe274311135e4443935fd4b8740f877fbba53b98a6c7a955",
+    "cadence_decision.ps1": "cb067adbf72a07521be356c10d0353953446f9f3ba11fa5c067d8bf1aabbbff2",
+    "pass_priority.ps1": "a162790ce7689d73f17f2d0cfb7e9a3372f29ccfc0bcbd7f28df190fc8d5664e",
+}
+
+
+def launcher_reviewed(folder: str = os.path.dirname(LAUNCHER)) -> tuple[bool, str]:
+    """Is the launcher, with the files it loads, the text that a reviewer read? It refuses every change, also the
+    ones that launcher() cannot see. It says nothing about the tools that the launcher calls."""
     problems = []
-    backends = re.findall(r"\$env:AQUEDUCT_BACKEND\s*=\s*['\"]([^'\"]*)['\"]", code)
-    if not backends or any(b.lower() != "selfhost" for b in backends):
-        problems.append(f"AQUEDUCT_BACKEND set to {backends or 'nothing'}")
-    for flag in ("--pull-state", "--push-state"):
-        if flag in code:
-            problems.append(f"runs {flag}")
-    return not problems, "; ".join(problems) or "self-hosted"
+    for name, want in LAUNCHER_REVIEWED.items():
+        try:
+            with open(os.path.join(folder, name), "rb") as fh:
+                got = hashlib.sha256(fh.read().replace(b"\r\n", b"\n")).hexdigest()
+        except OSError as e:
+            problems.append(f"{name}: cannot read it ({type(e).__name__})")
+            continue
+        if got != want:
+            problems.append(f"{name} is not the reviewed text (now {got}); see LAUNCHER_REVIEWED for the review step")
+    return not problems, "; ".join(problems) or f"{len(LAUNCHER_REVIEWED)} files are the reviewed text"
 
 
 def preflight() -> tuple[bool, str]:
@@ -654,7 +844,8 @@ def flag() -> tuple[bool, str]:
 
 
 CHECKS = [("legacy-catalogue", legacy_catalogue), ("legacy-remote-d1", legacy_remote_d1), ("ratchets", ratchets),
-          ("launcher", launcher), ("preflight", preflight), ("ci-writers", ci_writers),
+          ("launcher", launcher), ("launcher-reviewed", launcher_reviewed),
+          ("preflight", preflight), ("ci-writers", ci_writers),
           ("ci-drained", ci_drained), ("retired-tools", retired_tools), ("thirteen-f", thirteen_f),
           ("edge-state", edge_state), ("state-db", state_db), ("d1-only-sources", d1_only_sources),
           ("sec-edgar-local", sec_edgar_local), ("sec-edgar-runner", sec_edgar_runner),

@@ -10,6 +10,7 @@ core/broaden_catalog.py	none	none		no receipt found in its code
 core/build_series_metadata.py	none	none		no receipt found in its code
 core/catalog.py	none	none		no receipt found in its code
 core/catalog_path.py	none	none		the resolver itself (names write_session); writes nothing
+jobs/ingest_insee_bdm.py	none	none		writes NO catalogue row: --frequencies takes write_session() only as the store writer lock around _frequencies.json (ingest_insee_bdm.py _write_under_the_lock); after T0 the lock itself may open the build read-write once to roll back a hot journal - no row; the job opens no catalogue connection itself
 pipeline/title_bea.py	none	none		no receipt found in its code
 tools/_cat_bea.py	none	none		no receipt found in its code
 tools/_cat_biotrademerch.py	none	none		no receipt found in its code
@@ -55,6 +56,7 @@ tools/flowgrain_insee_melodi.py	none	none		no receipt found in its code
 tools/flowgrain_ons_uk.py	none	none		no receipt found in its code
 tools/make_servable.py	none	none		no receipt found in its code
 tools/prune_series_cursors.py	none	none		no receipt found in its code
+tools/publish_local_crawl.py	ids_file	ids	F:/work/publish_local_crawl/<source>/catalogue_owed.txt (cbs_nl, gus_dbw; copy it before anybody empties it)	catalogue_step: only --round --apply writes catalogue rows, and only through tools/catalog_table_grain.main - INSERT of a new table into series and series_fts, UPDATE of start_date and end_date (--dates-from). The file adds up the ids of all these rows since it was last emptied, also after a step that failed half way. If dates.tsv.before.json stands in the same folder, a step ended before its record was written and the ids are NOT complete: let one more round end first (it compares with that file). After T0 no file is written (the local catalogue is then the public one)
 tools/refresh_flowgrain_dates.py	none	source	logs/refresh_flowgrain_dates_<source>_<UTC>.json	refresh_flowgrain_dates.py:321-330 (names its source; source grain)
 tools/refresh_sec_edgar.py	none	none		no receipt found in its code
 tools/rekey_fao_series.py	none	none		no receipt found in its code
@@ -81,3 +83,9 @@ core/licence_targets.py	none	none		no receipt found in its code
 tools/selfhost/reconcile_catalogue.py	none	none		this tool: writes only at S11 (apply) or a plain copy (rehearse)
 tools/selfhost/r888_licence_sweep.py	none	none		writes NO series or source row: --apply deletes unreferenced licence rows only, each by its primary key (r888_licence_sweep.py:1573 DELETE FROM license), then (or --vacuum) VACUUM (:1367), which rewrites pages and changes no row; its other modes open read-only; its receipts are PASS/FAIL and YES/NO lines on stdout, its --state file holds hashes only and its --backup file holds no-member licence rows (:763-810) - by R888 it never writes an id, so there is nothing a C7 parser could read; licence cells are LIC-HELD in the reconcile anyway (DESIGN R.3)
 tools/selfhost/r888_licence_rename.py	none	none		changes licence data only: per entry INSERT INTO license (r888_licence_rename.py:1117), the source row's license_id by primary key (:1121), series.license_id inside the prefix of the referencing source with license_id = the old id (:1127), then DELETE FROM license (:1137); with --d1 the same on D1 (:1175-1241). Every cell it changes is a license.* column or series/source.license_id, which the reconcile holds as LIC-HELD (B24 DESIGN R.3). Its only list is the PRIVATE file (:873), which holds members and which no C7 parser may read (R888); its console receipts are YES/NO and PASS/FAIL lines
+core/coverage_dates.py	none	none		writes series.start_date and end_date only, and only after the CUTOVER flag (main refuses before it), so no run precedes the reconcile; DEFAULT keeps local dates
+tools/fold_imf_key_form.py	none	none		writes NO catalogue row: --apply and --restore take write_session() only as the store writer lock around one IMF parquet, its .dims.json, _key_tags.json and _key_form_hold.json; the tool opens no catalogue connection itself; its reports hold counts and digests, and --changed-ids lists ids for the derive step, not a catalogue change - a run of it is not a catalogue run
+tools/key_form_hold.py	none	none		writes NO catalogue row: --accept takes write_session() only as the store writer lock around _key_tags.json and _key_form_hold.json beside one IMF store; the tool opens no catalogue connection itself and leaves no receipt
+tools/repair_catalogue_dates.py	none	ids	logs/catalogue_dates/<UTC>_<pid>/written.tsv	writes series.start_date and end_date only, by primary key, from a reviewed plan; the ids are the first column of written.tsv. DEFAULT keeps local dates, so a run that is not booked as C7 is kept too
+tools/repair_source_citations.py	none	none		T0 step S11 g: runs before the last read-d1; its receipt (logs/source_citations/<run>/old_rows.jsonl) lists the rows it changed
+updater/catalogue_marks.py	none	none		writes series.metadata (the key no_values), start_date and end_date by primary key; its caller queues the ids for the catalogue sync and keeps no receipt

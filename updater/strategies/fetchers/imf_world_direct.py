@@ -10,7 +10,7 @@ FLOW, AGENCY, SOURCE = "WORLD", "IMF.FAD", "imf_world_direct"
 
 
 def current_vintage(unit):
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def update(unit, us):
