@@ -400,7 +400,7 @@ def test_a_sweep_that_cannot_begin_skips_only_its_area(env, monkeypatch):
 
 
 def test_startup_sweeps_refresh_tmp_files():
-    src = inspect.getsource(G.main)
+    src = inspect.getsource(G._run)
     assert 'os.path.join(PARTS, "_refresh", "area_*", "*.tmp")' in src
 
 

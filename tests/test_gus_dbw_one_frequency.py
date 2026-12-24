@@ -62,6 +62,10 @@ def gus_dbw(tmp_path, monkeypatch):
 
     def run(sections, stored_years=range(2020, 2025), var=381, sec=102, days=(1231,)):
         rows = [(f"GUSDBW:{var}:{sec}:{33617 + i}:m39", dt.date(y, d // 100, d % 100), 100.0 + i) for y in stored_years for d in days for i in range(3)]
+        for y in stored_years:                        # Statistics Poland still gives what is stored: our last year is read again
+            for d in days:
+                p = 282 if d == 1231 else 246 + d // 100 if len(days) == 12 else {301: 332, 601: 333, 901: 334, 1201: 335}.get(d, 278)
+                answers.setdefault((var, sec, y, p), 100.0)
         rows += me["extra"]
         final = str(out / "area_5.parquet")
         pq.write_table(pa.table({"series_key": pa.array([r[0] for r in rows], pa.string()), "obs_date": pa.array([r[1] for r in rows], pa.date32()),
@@ -121,7 +125,7 @@ def test_the_first_half_alone_on_2_january_2027(gus_dbw, monkeypatch):
     gus_dbw["answers"][381, 102, 2025, 281] = 110.0
     gus_dbw["answers"][381, 102, 2026, 280] = 50.0
     after, before = gus_dbw["run"]([_section(HALF, 2020, 2026)], stored_years=range(2020, 2026))
-    assert (381, 102, 2026, 280) in gus_dbw["asked"] and not [a for a in gus_dbw["asked"] if a[2] < 2026]
+    assert gus_dbw["asked"] and not [a for a in gus_dbw["asked"] if a[2] < 2025], "from our last year on; its total already stops the area"
     assert after == before
     assert R.publish_summary(G.OUT)["refused_areas"] == ["5"]
 
@@ -130,6 +134,7 @@ def test_two_other_periods_on_one_date_stop_the_area_too(gus_dbw):
     """Not only 280 and 281: any two periods that give one key and date."""
     gus_dbw["answers"][381, 102, 2025, 282] = 110.0
     gus_dbw["answers"][381, 102, 2025, 354] = 90.0            # Statistics Poland's "accrued base data" of the year, also dated 31 December
+    gus_dbw["answers"][381, 102, 2024, 354] = 80.0
     after, before = gus_dbw["run"]([_section(YEAR, 2020, 2025)])
     assert after == before
     assert any("both give" in x for x in gus_dbw["log"])
@@ -174,7 +179,7 @@ def test_a_section_whose_history_is_not_the_first_frequency_listed(gus_dbw, var,
     assert new and {int(r[2] // 1000) for r in new} == {holds}, "only values of the stored frequency"
     assert {of[q[3]] for q in gus_dbw["asked"]} == {holds}, "Statistics Poland is not asked for the other one"
     assert [r for r in after if r[1].year < 2025] == before
-    assert R.stored_days(str(gus_dbw["final"]), 2025)[var, sec] == set(days)
+    assert R.history_days(R.section_history(str(gus_dbw["final"]))[var, sec], 2025) == set(days)
 
 
 @pytest.mark.parametrize("sec", [870, 1158, 1159, 1160])
