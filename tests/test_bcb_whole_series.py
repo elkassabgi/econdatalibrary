@@ -144,6 +144,16 @@ def test_one_refused_number_is_asked_in_a_pass_and_only_once(world, monkeypatch)
     assert seen == {433, *bcb.REFUSED}
 
 
+def test_a_refused_number_that_fails_does_not_hold_the_other_series_back(world, monkeypatch):
+    monkeypatch.setattr(bcb, "SERIES", [MONTHLY, *((n, f"R{n}", "") for n in bcb.REFUSED)])
+    world.bad = {n: Answer(500) for n in bcb.REFUSED}
+    world.put({"IPCA_12m:433": {"2004-01-01": 0.75}})
+    for value in (1.0, 2.0, 3.0):
+        world.give(433, {"2004-01-01": value})
+        assert bcb.update(None, None).status == "ok"
+        assert world.got()["IPCA_12m:433"]["2004-01-01"] == value
+
+
 def test_the_names_of_a_stopped_pass_come_with_the_next_one(world, monkeypatch):
     world.put({"IPCA_12m:433": {"2004-01-01": 0.76}})
     world.give(433, {"2004-01-01": 0.75})

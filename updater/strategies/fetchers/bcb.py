@@ -15,7 +15,7 @@ Rules:
   - A 400, a 404 or an error page for a series of which we hold rows is an ERROR with its name (Tally.missing_unit), never "no data".
   - Result.changed_keys names the series whose numbers changed, so only their CSVs are made again. The names also stand in
     _changed.json until the pass has ended: a pass that is stopped after the write does not lose them.
-  - The pass has a time limit and goes on after the last series that it read (_rotation.json).
+  - The pass has a time limit. What is left is "deferred", and the next pass asks only that (RotationCycle).
 """
 from __future__ import annotations
 import datetime as dt
@@ -29,8 +29,8 @@ import requests
 from ... import config, blob, merge
 from ...errors import DefinitiveError, TransientError
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after,
-                      save_rotation)
+from ._common import (Deadline, RotationCycle, Tally, finalize, load_rotation,
+                      rotate_after, save_rotation)
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 BASE = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.{sid}/dados"
@@ -281,24 +281,31 @@ def update(unit, since) -> Result:
     # One write after the loop, so the limit is well below the 45 minutes after which the orchestrator stops a source (R243).
     # The bookmark is "label:sid": sids are ints and would never match it, and "label:sid" is the identity in the store.
     dl = Deadline(minutes=float(os.environ.get("BCB_BUDGET_MIN", "30")))
-    order = rotate_after(list(SERIES), load_rotation(out_dir), key=lambda t: f"{t[1]}:{t[0]}")
+    due = [t for t in SERIES if t[0] not in REFUSED or f"{t[1]}:{t[0]}" in old
+           or REFUSED.index(t[0]) == today.toordinal() % len(REFUSED)]
+    # no sweep_days: in a daily source a lost series must not hold the others back for days
+    cycle = RotationCycle(out_dir, [f"{t[1]}:{t[0]}" for t in due])
+    order = [t for t in rotate_after(due, load_rotation(out_dir), key=lambda t: f"{t[1]}:{t[0]}")
+             if not cycle.done(f"{t[1]}:{t[0]}")]
+    stopped = False
     last_key = ""
     for n, (sid, label, _desc) in enumerate(order):
         if dl.spent():
-            for s, lab, _d in order[n:]:
-                tally.deferred_unit(f"{lab}:{s}")
+            stopped = True
             print(f"[{SOURCE}] {dl.elapsed_min():.0f} minutes spent: {n} of {len(order)} series read; a later pass goes on "
                   f"after {last_key!r}", flush=True)
             break
         last_key = key = f"{label}:{sid}"
+        cycle.step(key, tally)
         have = old.get(key, {})
-        if not have and sid in REFUSED and REFUSED.index(sid) != today.toordinal() % len(REFUSED):
-            continue
         time.sleep(RATE)
         try:
             got, why = _whole(sid, min(have, default=None), today, sess)
         except TransientError as e:
-            tally.transient_unit(f"{key}: {e}")
+            if sid in REFUSED and not have:              # a failure here would leave only the next such number for the next pass
+                tally.empty_unit(f"{key}: {e}, nothing stored")
+            else:
+                tally.transient_unit(f"{key}: {e}")
             continue
         if not got:
             tally.missing_unit(SOURCE, key, why or "no value in the answer", bool(have))
@@ -327,6 +334,9 @@ def update(unit, since) -> Result:
             tally.added_unit(add, key)
         else:
             tally.revised_unit(key)
+    cycle.step(None, tally)
+    if stopped:
+        cycle.defer_unvisited(tally, skip_failed=True)
     if last_key:
         save_rotation(out_dir, last_key)
 
@@ -344,7 +354,8 @@ def update(unit, since) -> Result:
     last = max(cursors.values()).isoformat() if cursors else (since or None)
     # every series read and nothing new is a quiet pass, never "all sub-units empty"; a lost series is counted as missing
     res = finalize(tally, total, last, source=SOURCE, series_cursors={k: v.isoformat() for k, v in cursors.items()},
-                   empty_window_floor=len(SERIES) if not tally.missing else 10)
+                   empty_window_floor=cycle.floor(tally, default=len(SERIES) if not tally.missing else 10))
+    cycle.settle(tally)                                  # after the merge: a visited series is a stored one
     res.changed_keys = changed
     if changed and res.status == "no_change":            # only the names of the stopped pass: their CSVs are still to be made
         res.status = "ok"

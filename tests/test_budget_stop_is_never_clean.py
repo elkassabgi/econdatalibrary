@@ -8,7 +8,8 @@ Three parts:
   1. finalize() is the net under every fetcher, also a new one: a pass whose Deadline answered "spent" cannot end
      clean through it. Each fetcher with a Deadline must end through finalize(), or be read and listed here.
   2. Each fetcher with a Deadline names a way to book what is left.
-  3. The five repaired ones run here against a fake publisher, with a clock that stops them after two units.
+  3. Four of the repaired ones run here against a fake publisher, with a clock that stops them after two units. adb reads all its
+     tables in 40 seconds since 2026-12-24 and has no cycle; test_adb_whole_tables.py stops it.
 """
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from updater.strategies.fetchers import _common as C  # noqa: E402
-from updater.strategies.fetchers import _uis, adb, bcb, boe, worldbank_esg  # noqa: E402
+from updater.strategies.fetchers import _uis, bcb, boe, worldbank_esg  # noqa: E402
 
 FETCHERS = os.path.join(ROOT, "updater", "strategies", "fetchers")
 UNIT = types.SimpleNamespace(source_id="x", unit_id="_all", key="x/_all", config={})
@@ -114,7 +115,7 @@ def test_dst_keeps_its_own_sentence_over_the_net():
         assert "startswith(UNBOOKED_STOP)" in f.read()
 
 
-# ---------------------------------------------------------------- 3. the five, run
+# ---------------------------------------------------------------- 3. the four, run
 
 class Clock:
     """A Deadline that is spent after `n` looks. It does not tell finalize: what is tested is the fetcher's booking."""
@@ -151,27 +152,14 @@ def _esg(w, mp):
     return worldbank_esg, lambda: worldbank_esg.update(UNIT, None)
 
 
-def _adb(w, mp):
-    for u in w.units:
-        _put(str(w.dir / f"{u}.parquet"), series_key=[f"ADB:{u}:I:AUS"], obs_date=[Y], value=[1.0])
-
-    def harvest(sess, flow, freq, ind, start, economies):
-        if w.ask(flow):
-            raise adb.TransientError("down")
-        return [(f"ADB:{flow}:I:AUS", dt.date(2025, 12, 31), 2.0)], True
-    mp.setattr(adb, "_harvest_indicator", harvest)
-    return adb, lambda: adb.update(UNIT, None)
-
-
 def _bcb(w, mp):
     mp.setattr(bcb, "SERIES", [(i, u, "") for i, u in enumerate(w.units, 1)])
     mp.setattr(bcb.time, "sleep", lambda s: None)
-    mp.setattr(bcb, "_series_start", lambda sid, last, since, today: today - dt.timedelta(days=3))
 
-    def get(sid, di, df, sess, *a, **kw):
+    def get(sid, sess, *a, **kw):
         if w.ask(w.units[sid - 1]):
             raise bcb.TransientError("down")
-        return [{"data": di.strftime("%d/%m/%Y"), "valor": "2"}]
+        return [{"data": "31/12/2025", "valor": "2"}], ""
     mp.setattr(bcb, "_get", get)
     return bcb, lambda: bcb.update(UNIT, None)
 
@@ -199,8 +187,8 @@ def _unesco(w, mp):
     return _uis, lambda: _uis.update("x", UNIT, None)
 
 
-FIVE = {"worldbank_esg": _esg, "adb": _adb, "bcb": _bcb, "boe": _boe, "unesco": _unesco}
-CYCLES = sorted(set(FIVE) - {"unesco"})
+FOUR = {"worldbank_esg": _esg, "bcb": _bcb, "boe": _boe, "unesco": _unesco}
+CYCLES = sorted(set(FOUR) - {"unesco"})
 
 
 @pytest.fixture
@@ -216,7 +204,7 @@ def world(tmp_path, monkeypatch):
     w.ask = ask
 
     def start(name, looks=2):
-        mod, run = FIVE[name](w, monkeypatch)
+        mod, run = FOUR[name](w, monkeypatch)
         monkeypatch.setattr(mod.config, "source_dir", lambda s: str(w.dir))
         monkeypatch.setattr(mod, "Deadline", Clock)
         monkeypatch.setattr(Clock, "looks", looks)
@@ -230,7 +218,7 @@ def world(tmp_path, monkeypatch):
     return w
 
 
-@pytest.mark.parametrize("name", sorted(FIVE))
+@pytest.mark.parametrize("name", sorted(FOUR))
 def test_a_stopped_pass_is_partial_and_says_how_many_are_left(world, name):
     r, asked = world.start(name)()
     assert asked == ["AA", "BB"]
@@ -238,7 +226,7 @@ def test_a_stopped_pass_is_partial_and_says_how_many_are_left(world, name):
     assert "3 deferred by budget" in r.error, r.error
 
 
-@pytest.mark.parametrize("name", sorted(FIVE))
+@pytest.mark.parametrize("name", sorted(FOUR))
 def test_a_full_pass_reads_ok(world, name):
     r, asked = world.start(name, looks=99)()
     assert asked == world.units and r.status == "ok", r
@@ -267,7 +255,7 @@ def test_a_failed_unit_stays_owed(world, name):
     assert asked == ["BB"] and r.status in ("ok", "no_change"), (asked, r)
 
 
-@pytest.mark.parametrize("name", ["adb", "boe", "worldbank_esg"])
+@pytest.mark.parametrize("name", ["boe", "worldbank_esg"])
 def test_the_row_total_describes_the_whole_source_in_every_pass(world, name):
     go = world.start(name)
     assert [go()[0].obs for _ in range(3)] == [7, 9, 10]       # five files of one row, one new row for each asked
