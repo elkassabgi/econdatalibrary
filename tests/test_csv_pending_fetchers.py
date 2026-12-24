@@ -322,6 +322,16 @@ def test_eia_a_removed_series_changes_the_table_that_held_it(eia, capsys):
     assert "1 catalogue ids have no row any more" in capsys.readouterr().out
 
 
+def test_eia_an_owed_id_that_has_no_row_in_the_next_file_is_still_reported(eia):
+    """A pass changed A.y and was killed before its CSV step; the next file has no A.y. Its CSV is still owed, with the old
+    date: the derive then fails by name. Nobody would know if the id were left out."""
+    _eia_settled(eia, {"A.x": 1, "A.y": 1}, ["A.x", "A.y"])
+    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
+    assert eia.mod.update(None, None).changed_keys == {"A.y": "2021-01-01"}
+    eia.published["A"] = ("3", {"A.x": 1})
+    assert eia.mod.update(None, None).changed_keys == {"A.y": "2021-01-01"}
+
+
 def test_eia_the_date_of_a_table_is_that_of_its_newest_series(eia):
     _eia_settled(eia, {"A.t.1": 1, "A.t.2": [(2010, 1)]}, ["A.t"])
     eia.published["A"] = ("2", {"A.t.1": 1, "A.t.2": [(2010, 5)]})
