@@ -19,7 +19,7 @@
 .edl$base_url <- Sys.getenv("EDL_BASE_URL", "https://econdl-api.elkassabgi.workers.dev")
 .edl$api_key  <- Sys.getenv("EDL_API_KEY", "")
 
-.EDL_UA <- "econdatalibrary-r/0.1.0"
+.EDL_UA <- "econdatalibrary-r/0.2.0"
 
 #' Set the Econ Data Library API key for this session.
 #'
@@ -256,6 +256,9 @@ edl_series <- function(series_id, from = NULL, to = NULL) {
     stop(sprintf("econdatalibrary: %s: the completeness line says %d rows but %d were parsed - the transfer was cut off; retry", series_id, expected, nrow(df)))
   if ("obs_date" %in% names(df)) df$obs_date <- as.Date(df$obs_date)
   if ("value" %in% names(df))    df$value    <- suppressWarnings(as.numeric(df$value))
+  # Read by edl_time_standard(). The header says by which date rule the file was made; a repaired table is then accepted.
+  told <- paste0(series_id, "@", hdrs[["x-econdl-date-rule"]] %||% "")
+  attr(df, "edl_request") <- list(id = if (grepl(.EDL_WITH_RULE, told)) told else series_id, rows = nrow(df))
   df
 }
 

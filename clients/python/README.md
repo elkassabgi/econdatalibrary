@@ -46,6 +46,65 @@ The bundle's `datapackage.json` is a [Frictionless](https://frictionlessdata.io/
 
 `datapackage` may be a path to `datapackage.json`, a bundle directory, or the `.zip`.
 
+## Match data from different sources by period
+
+`obs_date` is one date for each observation. For the year 2020 some sources give `2020-01-01` and some
+`2020-12-31`, so a join on `obs_date` can find no common row. Two functions use the period instead. They are
+opt-in: no other call changes, and `obs_date` and `value` stay as they are.
+
+```python
+t = econdl.time_standard(df)                  # adds period_start, period_end, frequency and the reason columns
+wide = econdl.join_periods(df)                # one row per period, one column per series (source:series_id)
+```
+
+- `period_start` and `period_end` are the first and the last day of the period, both inside it.
+- A period that is not known stays empty, and `time_reason` says why. It is never guessed.
+- `time_basis` says where the answer comes from:
+  - `declared`: the publisher states the frequency of this series, and the client has a reviewed rule for the place
+    of the date in the period;
+  - `user`: you stated the rule or the frequency;
+  - `inferred`: the frequency was read from the gaps between the dates. It can be wrong. For example, a quarterly
+    series with first quarters only looks annual. The client warns, and `join_periods` refuses these periods unless
+    you pass `basis=("declared", "user", "inferred")`.
+- `declared` is about the frequency and about the place of the date. It does not prove that the publisher's year runs from
+  January to December. Where the client knows that some series of a source have a financial, a school or a farm year, a
+  yearly row gets no period and the reason `year_can_be_a_financial_year`, `..._school_year` or `..._farm_year`. These are:
+  Australia (`abs`), the yearly rows of the direct IMF sources, GDP and GNI of UNCTAD,
+  UNESCO, `istat`, the education and crop tables of `eurostat`, and the livestock tables of FAO. When you know that the
+  year is a calendar year, say it. One rule for a whole source: `rules={"imf_er_direct": TimeRule("annual", "end")}`. It is
+  your statement about all its series, and a quarterly or monthly series of that source in the same frame is then refused.
+  One rule for one series: `rules={"imf_fm_direct:FM:DEU.A.X": TimeRule("annual", "end")}`. When `join_periods` stops for
+  such a series, its error text shows the rule to copy. The client cannot know every special year, so read the
+  publisher's notes.
+- State what you know from the publisher:
+
+```python
+from econdl import TimeRule
+econdl.join_periods(df,
+    frequencies={"CUUR0000SA0": "M"},                         # this series is monthly
+    rules={"un_wpp": TimeRule("annual", "within"),            # stored as 1 July: the calendar year that contains it
+           "rba:FISCAL_SERIES": TimeRule("annual", "end")})   # stored as 30 June: the year that ends on that day
+```
+
+- A rule for a source is used only for the series whose dates fit it. A rule for one series is stronger.
+- A frame from `bundle()`, `pull()` or `fetch()` knows the id you asked for. For a CSV that you read yourself, or
+  after your own `concat`, pass it: `time_standard(df, catalog_id="eurostat:nama_10_gdp")`. The rows of many tables carry
+  only the key inside the table, so the table cannot be seen without it.
+- A reason that starts with `no_valid_period` means that `obs_date` itself is not the time of the observation, or that
+  the row does not say what its time is: the table is known to have wrong dates (the reason shows the version of that
+  list), or the key holds another year, a span of years, a part of a year, or the month, or the table holds averages
+  over twelve months or over several years. No rule turns such a row into a
+  period. Use the publisher's own table for these. A repaired table is accepted when its download says that it was
+  repaired; you need no new client for that. A file or a bundle that you downloaded before the repair stays refused.
+- `future` marks a projection (the period starts after today), and `not_ended` a period that is not complete yet.
+- The join refuses different frequencies, different calendars (a fiscal and a calendar year) and two values for
+  one period. It fills and averages nothing. It names every series that it leaves out, in a warning and in
+  `.attrs["econdl_time_dropped"]`.
+- A row holds the values of a period, not the values that were known in it. Publishers release later and revise, so
+  a test of a trading or forecasting rule on this frame looks ahead.
+
+The R client has the same functions: `edl_time_standard()` and `edl_join_periods()`.
+
 ## Bundle layout (ARCHITECTURE.md §6)
 
 ```
@@ -90,6 +149,12 @@ Some tables have no time axis. Such a row has an empty `obs_date` (`NaT` or `Non
 - A request for a time window leaves it out: `econdl._http.HttpClient(api).fetch_series_csv(series_id, date_from=..., date_to=...)` is the one method that has a window. `bundle()`, `pull()` and `fetch()` have none.
 
 ## Changes
+
+**0.2.0**
+
+- New, opt-in: `time_standard()` adds the first and last day of the period and the frequency, and `join_periods()`
+  joins series by period. See "Match data from different sources by period". `obs_date`, `value` and the results of
+  all other functions stay as they are.
 
 **0.1.2**
 
