@@ -131,12 +131,18 @@ def _fresh_module_state():
 
 # Every child process these tests start carries this argument, so a test that died early cannot leave one behind
 # (R2236: a stopped job's process tree is listed and stopped, never assumed gone).
-CHILD_MARK = "b3-selfhost-lane-test-child"
+# The process id keeps two runs apart: with one shared mark, a run killed the children of the run beside it
+# (2026-12-24). A child of a run that was killed ends by itself: its stdin closes, or its sleep of 60 s ends.
+CHILD_MARK = f"b3-selfhost-lane-test-child-of-{os.getpid()}."
 
 
 @pytest.fixture(autouse=True)
 def _reap_children():
     yield
+    _reap()
+
+
+def _reap():
     import psutil
     for p in psutil.process_iter(["pid", "cmdline"]):
         try:
@@ -145,6 +151,23 @@ def _reap_children():
                 p.wait(timeout=10)
         except (psutil.Error, OSError):
             pass
+
+
+def test_the_reaper_stops_only_the_children_of_this_run():
+    """A child of another run (another process id, one of them with ours as its first digits) and a program with the
+    name of the real lane live on; our own child is stopped (control)."""
+    sleep = [sys.executable, "-c", "import sys; sys.stdin.readline()"]
+    others = [f"b3-selfhost-lane-test-child-of-{os.getpid()}1.", "b3-selfhost-lane-test-child-of-1.",
+              "b3-selfhost-lane-test-child", "jobs/statcan_lane.py"]
+    procs = [subprocess.Popen([*sleep, a], stdin=subprocess.PIPE) for a in [CHILD_MARK, *others]]
+    try:
+        _reap()
+        assert procs[0].wait(timeout=10) is not None
+        assert [p.poll() for p in procs[1:]] == [None] * len(others)
+    finally:
+        for p in procs:
+            p.kill()
+            p.wait()
 
 
 class _NoR2:
