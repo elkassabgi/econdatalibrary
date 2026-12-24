@@ -49,11 +49,11 @@ def _run(tmp_path, monkeypatch, new_for):
     monkeypatch.setattr(S.config, "source_dir", lambda s: str(tmp_path))
     monkeypatch.setattr(S.time, "sleep", lambda s: None)
     monkeypatch.setattr(S, "_ingester", lambda: types.SimpleNamespace(
-        BASE="https://x", parse_jsonstat2=lambda resp, prefix, tcode: resp["rows"]))
+        BASE="https://x", MAX_CELLS=100, parse_date=lambda c: dt.date(int(c), 12, 31), parse_jsonstat2=lambda resp, prefix, tcode: resp["rows"]))
     monkeypatch.setattr(S, "_get_meta", lambda sess, url: {"variables": [{"code": "Aasta"}]})
     # the planning seam (was _build_query): one POST, no date filter (every fetched row is compared)
     monkeypatch.setattr(S, "_plan_table", lambda ing, variables, stored_max, **kw: {
-        "tcode": "Aasta", "queries": [[{"q": 1}]], "dates": None, "n_new": 1, "n_boundary": 0,
+        "tcode": "Aasta", "queries": [[{"code": "Aasta", "selection": {"filter": "item", "values": ["2025"]}}]], "dates": None, "n_new": 1, "n_boundary": 0,
         "n_rev": 0, "grain": "full", "per_period": 1, "d1": False, "tail_grain_changed": False})
 
     def _post(sess, url, body):

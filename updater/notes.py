@@ -26,6 +26,10 @@ FALLBACK_USED_NOTE = "fallback used"
 # A segment that holds these words names served tables that are NEW among those the publisher's file no longer has
 # (usda, updater/usda_csv_batch._gone). An ok row of the mail shows no message, so send_digest looks for the words.
 TABLES_GONE_NOTE = "served tables gone from the publisher's file"
+# A segment with these words counts tables of which we hold one series and the publisher lists more, and names new tables that
+# are too large for a pass (fetchers/_table_width.py). A load of the whole table is needed; no pass does it. No failure; the
+# mail prints it (send_digest) as long as the newest pass says it. Keep it free of "; ".
+NOT_WHOLE_NOTE = "tables not held whole"
 # A segment that starts with this says: the source owes only things that it cannot get, and its other units rest -
 # "rest note: N units not asked until DATE" (fetchers/_common.py RotationCycle, "THE REST"). Written on EVERY pass of
 # the rest, the one that begins it included. It is no failure (base.NON_FAILURE_NOTES); health's rule U does not

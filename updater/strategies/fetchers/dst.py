@@ -242,22 +242,21 @@ def _wide_selections(table_id: str, variables: list) -> list:
     own = ing._query_selection(variables)
     tvar = next((s for s in own if s.get("_time")), None)
     path = _subj_path(_subj(table_id))
-    if tvar is None or all(s["_all"] for s in own) or not blob.exists(path):
+    if tvar is None or all(s["_all"] for s in own):
         return []
     try:
-        t = blob.read_table(path, columns=["series_key", "obs_date"])
+        t = blob.read_table(path, columns=["series_key", "obs_date"]) if blob.exists(path) else None
     except OSError as e:
         print(f"[{SOURCE}] {table_id}: store not readable for the width check ({e}); the merge reads the same file and "
               f"refuses then", flush=True)
         return []
-    t = t.filter(pc.starts_with(t.column("series_key"), f"DST:{table_id}:"))
     last: dict[str, dt.date] = {}
-    for k, d in zip(t.column("series_key").to_pylist(), t.column("obs_date").to_pylist()):
-        if d is not None and sane_since(d) is not None and (k not in last or d > last[k]):
-            last[k] = d
-    if not last:
-        return []
-    dates = {table_id: max(last.values())}
+    if t is not None:
+        t = t.filter(pc.starts_with(t.column("series_key"), f"DST:{table_id}:"))
+        for k, d in zip(t.column("series_key").to_pylist(), t.column("obs_date").to_pylist()):
+            if d is not None and sane_since(d) is not None and (k not in last or d > last[k]):
+                last[k] = d
+    dates = {table_id: max(last.values(), default=dt.date.min)}        # nothing stored: every period
     _WIDTH.read(last, lambda k: table_id, dates)
     from_last = [c for c in tvar["values"] if (ing.parse_date(c) or dt.date.min) >= dates[table_id]]
     query = [{"code": s["code"], "selection": {"filter": "item", "values":
@@ -276,10 +275,21 @@ def _ask_wide(table_id: str, variables: list, parts: list, suppressed):
     for i, part in enumerate(parts):
         got, why = ing._post_rows(table_id, part, variables, suppressed)
         if why not in ("ok", "all_null"):
+            if ing._LAST_POST["status"] in (400, 403, 404) and (no := _WIDTH.refused(table_id, i + 1)):
+                raise no
             return [], why
         if i and _WIDTH.alone(table_id, got):
             break
         rows += got
+    flags = {s["code"]: s for s in parts[0]}
+
+    def _old(q):
+        got, why = ing._post_rows(table_id, [{**flags[x["code"]], "values": x["selection"]["values"]} for x in q],
+                                  variables, suppressed)
+        if why not in ("ok", "all_null") and ing._LAST_POST["status"] not in (400, 403, 404):
+            raise TransientError(f"{table_id}: data POST {why}")
+        return got if why in ("ok", "all_null") else None
+    rows += _WIDTH.older(table_id, rows, _old)
     return rows, "ok" if rows else "all_null"
 
 
@@ -524,6 +534,7 @@ def update(unit, since) -> Result:
     # a bound is a budget and not a truncation. dst satisfies that via the per-table
     # manifest: `due` is recomputed from it every run, so each run starts somewhere new.
     dl = Deadline(minutes=BUDGET_MIN)
+    _WIDTH.deadline = dl
     drained = 0
     capped = False
 
@@ -542,7 +553,7 @@ def update(unit, since) -> Result:
             try:
                 rows, transient = _fetch_table_rows(tid)
             except Narrow as e:
-                tally.transient_unit(str(e))   # -> partial; NOT marked processed: it stays owed, by name
+                e.book(tally)   # -> partial; NOT marked processed: it stays owed, by name
                 continue
             if transient:
                 tally.transient_unit(tid)  # -> partial; table NOT marked processed; requeued (named)
@@ -552,8 +563,9 @@ def update(unit, since) -> Result:
                 processed_ok[tid] = str(by_id[tid].get("updated", ""))
                 continue
             by_subject.setdefault(_subj(tid), []).extend(rows)
-            if tid in _WIDTH.left:
-                _WIDTH.book(tally, tid)        # its later periods are still owed
+            owed = tid in _WIDTH.left
+            _WIDTH.book(tally, tid)
+            if owed:                           # its later periods
                 continue
             processed_ok[tid] = str(by_id[tid].get("updated", ""))
 

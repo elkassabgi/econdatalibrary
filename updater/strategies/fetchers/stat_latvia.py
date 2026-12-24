@@ -351,6 +351,8 @@ def _query_table_delta(sess, table_info, boundary):
     time.sleep(RATE)
     if resp is None:
         # 400/403: selection rejected.
+        if no := _WIDTH.refused(prefix):
+            raise no
         return [], "refused" if had_history else "empty"
 
     # Thread the RESOLVED axis code as the parser's authoritative time_code (the same
@@ -375,7 +377,7 @@ def _query_table_delta(sess, table_info, boundary):
         rows = [r for r in rows if r[1] >= boundary]
 
     if rows:
-        return rows, "data"
+        return rows + _WIDTH.older(prefix, rows, _part), "data"
     # A 200 that parsed 0 DATA rows. Distinguish two cases (mirrors statfin/stat_estonia):
     #   - The 200 envelope itself is genuinely empty (no `value` array): the cell we asked
     #     for (boundary period forward) is now null/revised-away — an honest quiet tail.
@@ -448,6 +450,7 @@ def update(unit, since) -> Result:
     # only 20 of ~106 live cloud sources on 2026-08-02.
     budget_min = float(os.environ.get("STAT_LATVIA_BUDGET_MIN", "30"))
     dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = dl
     groups = rotate_after(sorted(by_group.keys()), load_rotation(out_dir))
     last_group = ""
     # `ok` = EVERY group visited since the last ok (RotationCycle, R303). Measured: the 2026-09-18
@@ -516,7 +519,7 @@ def update(unit, since) -> Result:
                 rows, st = _query_table_delta(sess, t, boundary)
                 _WIDTH.book(tally, pref)
             except Narrow as e:
-                tally.transient_unit(str(e))
+                e.book(tally)
                 continue
             except TransientError as e:
                 # -> run becomes 'partial'; existing data untouched
