@@ -35,6 +35,7 @@ for _p in (ROOT, os.path.join(ROOT, "tools"), os.path.join(ROOT, "tests")):
 
 from core import catalog_path, cutover                                         # noqa: E402
 from updater import blob, derive as U, orchestrate, usda_csv_batch as B, writer_lock   # noqa: E402
+from updater.notes import TABLES_GONE_NOTE                                      # noqa: E402
 from test_usda_atomic_reingest import (                                         # noqa: E402,F401 - env, orch: fixtures
     V2, _entry, _fetcher_rig, env, orch, write_dump)
 
@@ -442,15 +443,63 @@ def test_served_target(monkeypatch):
 
 
 # ------------------------------------------------------------------ (d) what disappeared, and the dates
-def test_a_served_csv_with_no_table_is_counted_and_named(batch, monkeypatch):
-    batch.store.served = {U.r2_key(RYE), U.r2_key("usda:GONE, 1|B|C"), "series/usdaX%3Aother.csv"}
-    for _ in range(2):                                          # after the batch, and in a pass with nothing to do
+def _gone_file(batch):
+    with open(os.path.join(batch.dir, B.GONE), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def test_a_table_that_left_the_dump_is_new_in_one_dump_and_known_after_it(batch, monkeypatch):
+    monkeypatch.setattr(B, "GONE_BASE", 1)
+    old, other = "usda:GONE, 1|B|C", "series/usdaX%3Aother.csv"
+    batch.store.served = {U.r2_key(old), other}
+    o = batch()
+    assert o.ok and o.note.startswith("1 served CSV(s) have no table") and "none is new" in o.note, o
+    batch.store.served |= {U.r2_key(RYE)}
+    for _ in range(2):                                    # the same dump again: a killed pass must not lose the news
         o = batch()
-        assert o.ok and o.note.startswith("2 served CSV(s) have no table") and "BUT 2 served" in o.why, o
-        names = [json.loads(x) for x in open(os.path.join(batch.dir, B.ORPHANS), encoding="utf-8")]
-        assert names == sorted([RYE, "usda:GONE, 1|B|C"])
+        assert o.ok and not o.many_gone and TABLES_GONE_NOTE in o.note and RYE in o.note, o
+        assert ": 1 new (first count: 2, 1 of them were gone on 2026-12-01)" in o.note, o.note
+    _part(batch.path / "crops" / "part_001.parquet", [("BARLEY", "k5", "YEAR", D1, 1.0)])      # the next dump
+    batch.store.served |= {U.r2_key(OATS)}
+    o = batch()
+    assert ": 1 new, all in" in o.note and OATS in o.note and RYE not in o.note, o.note
+    assert _gone_file(batch)["known"] == sorted([old, RYE]) and _gone_file(batch)["new"] == [OATS]
     monkeypatch.setattr(batch.store, "list_keys", lambda p: 1 / 0)
     assert "NOT COUNTED" in batch().note, "a listing that fails is not `none`"
+    assert _gone_file(batch)["new"] == [OATS]
+
+
+def test_too_many_new_ones_stay_new_until_a_person_accepts_them(batch, monkeypatch):
+    monkeypatch.setattr(B, "GONE_BASE", 0)
+    monkeypatch.setattr(B, "MAX_NEW_GONE", 1)
+    batch.store.served = {U.r2_key(RYE), U.r2_key(OATS)}
+    assert batch().many_gone
+    _part(batch.path / "crops" / "part_001.parquet", [("BARLEY", "k5", "YEAR", D1, 1.0)])
+    o = batch()
+    assert o.ok and o.many_gone, "a new dump does not hide them"
+    with pytest.raises(SystemExit, match="refused"):
+        B.accept_gone(batch.dir, 1)
+    B.accept_gone(batch.dir, 2)
+    writer_lock.release("usda_writer")
+    o = batch()
+    assert not o.many_gone and "none is new" in o.note, o
+
+
+def test_the_limit_is_above_what_nass_took_away_so_far():
+    assert B.GONE_BASE == 71266 - 71244 and B.MAX_NEW_GONE > 4 * B.GONE_BASE
+
+
+def test_the_mail_names_new_gone_tables_for_a_short_time():
+    from updater import send_digest as sd
+    now = dt.datetime(2026, 12, 24, 12, tzinfo=dt.timezone.utc)
+    note = f"+5 new rows; csv coverage note: {TABLES_GONE_NOTE}: 1 new, all in x, some: '{RYE}'"
+
+    def lines(ts, text=note):
+        run = {"source_id": "usda", "unit_id": "_all", "status": "ok", "ts_utc": ts, "note": text}
+        return sd.tables_gone_lines([run], {("usda", "_all")}, TABLES_GONE_NOTE, now)
+    out = lines("2026-12-24T02:00:00+00:00")
+    assert out[0] == sd.TABLES_GONE_HEAD and RYE in out[1] and "1 new" in out[1]
+    assert lines("2026-12-22T02:00:00+00:00") == [] and lines("2026-12-24T02:00:00+00:00", "+5 new rows") == []
 
 
 def test_the_dates_of_a_csv_are_kept_before_its_table_counts_as_finished(batch, monkeypatch):
@@ -565,11 +614,19 @@ def test_one_failed_download_still_renders_what_changed(through):
     assert through.store.order and B.is_current(through.env.out, R2)
 
 
-def test_a_disappeared_table_is_on_the_unit_and_does_not_fail_the_pass(through):
+@pytest.mark.parametrize("limit, want", [(1, "ok"), (0, "partial")])
+def test_a_disappeared_table_is_on_the_unit_and_many_make_it_partial(through, monkeypatch, limit, want):
+    monkeypatch.setattr(B, "GONE_BASE", 0)
+    monkeypatch.setattr(B, "MAX_NEW_GONE", limit)
     through.store.served = {U.r2_key(RYE)}
-    status, stored, _q, _c = through()
-    assert status == "ok" and stored == through.F._vintage_of(through.listing)
-    assert "csv coverage note: 1 served CSV(s) have no table" in through.error() and RYE in through.error()
+    status, stored, queue, _c = through()
+    assert status == want and queue == {}, through.error()
+    assert stored == (through.F._vintage_of(through.listing) if want == "ok" else "usda:previous")
+    assert f"csv coverage note: {TABLES_GONE_NOTE}: 1 new" in through.error() and RYE in through.error()
+    assert ("csv_tables_gone" in through.error()) == (want == "partial")
+    run_note = through.state(lambda st: st.db.execute(
+        "SELECT note FROM runs WHERE source_id='usda' ORDER BY id DESC").fetchone()[0])
+    assert TABLES_GONE_NOTE in run_note, "the mail reads the runs row"
 
 
 def test_a_queue_row_newer_than_the_batch_stands(tmp_path):

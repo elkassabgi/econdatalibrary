@@ -18,3 +18,7 @@ UNHOMED_NOTE = "csv debt has NO HOME"
 # matched as a substring of any "; " segment of a run note: a sentence that says a fallback FAILED or was NOT
 # used must not contain them (cnb's failure sentence says "fallback failed").
 FALLBACK_USED_NOTE = "fallback used"
+
+# A segment that holds these words names served tables that are NEW among those the publisher's file no longer has
+# (usda, updater/usda_csv_batch._gone). An ok row of the mail shows no message, so send_digest looks for the words.
+TABLES_GONE_NOTE = "served tables gone from the publisher's file"

@@ -16,7 +16,7 @@ WHAT IS RECORDED, in the store directory:
                         the parquet parts and the object store. A batch that ends early goes on with the tables that
                         are not in it, so a slow computer finishes in several passes (R190).
   _csv_build.json       the RECEIPT: every table of these parts is stored. Written only then.
-  _csv_build_orphans.txt  served CSVs that have no table in these parts: counted and named, never deleted here.
+  _csv_build_gone.json  served CSVs that have no table in these parts, known and new: never deleted here (_gone).
 A table that is not finished is owed: ensure_current() says which tables are written, the fetcher moves a freshness
 cursor only for those, and orchestrate._settle_csv_batch books the others in csv_retry_queue and clears the rows of
 the written ones.
@@ -46,7 +46,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, "tools", "derive_usda_tables.py")
 SOURCE = "usda"
 BUCKET = "econ-data"
-RECEIPT, DONE, ORPHANS = "_csv_build.json", "_csv_build_done.txt", "_csv_build_orphans.txt"
+RECEIPT, DONE, GONE = "_csv_build.json", "_csv_build_done.txt", "_csv_build_gone.json"
+# TABLES THAT NASS REMOVED. On 2026-12-01 the store served 71,266 CSVs for 71,244 tables: 22 had none, all that went away
+# between the dumps of 2026-06-03 and 2026-11-28. Which 22 was not recorded, so the first look can only subtract them.
+GONE_BASE = 22
+# More NEW ones than this in one dump make the pass partial: over 4 times what about six months took away, and 0.14 % of
+# the tables. NASS drops tables a few at a time; hundreds at once mean a renamed group, a cut file or a parse fault.
+MAX_NEW_GONE = 100
 
 # TIME. The render alone took 54 min on a busy computer (3,238 s, 2026-12-23) and 18 min with uploads on a quiet one
 # (2026-12-01). A batch that is ended goes on in the next pass.
@@ -75,6 +81,7 @@ class Outcome:
     written: list = field(default_factory=list)       # ids whose stored CSV is the live store's
     failed: dict = field(default_factory=dict)        # {id: why} of PUTs that failed in this call
     note: str = ""                                    # about served CSVs with no table
+    many_gone: bool = False                           # more than MAX_NEW_GONE of them are new: the pass is partial
 
 
 # ------------------------------------------------------------------ which store, which parts
@@ -410,22 +417,52 @@ def _run(store_dir: str, store, fp: str, target: str, work: str, limit_min: floa
 
 
 # ------------------------------------------------------------------ served CSVs that have no table
-def _orphans(store_dir: str, store, written: list) -> str:
-    """Count and name the served usda CSVs that no table of the live store stands behind: a table that NASS removed
-    keeps its last CSV. Never deleted here - that is the owner's decision. Returns the note, "" for none."""
+def _gone(store_dir: str, store, written: list) -> tuple:
+    """Find the served usda CSVs that no table of the live store stands behind: a table that NASS removed keeps its
+    last CSV (a deletion is the owner's decision). (note or "", whether too many are NEW).
+
+    NEW = not in the known list. The new ones of a dump become known when a LATER dump is looked at, so a killed pass
+    does not lose the message. More than MAX_NEW_GONE stay new until a person accepts them (accept_gone)."""
     from . import derive                                                  # noqa: PLC0415
+    from .notes import TABLES_GONE_NOTE                                   # noqa: PLC0415
+    path = os.path.join(store_dir, GONE)
     try:
+        fp = fingerprint(store_dir)
         have = {derive.r2_key(s) for s in written}
         served = store.list_keys(derive.r2_key(SOURCE + ":")[:-len(".csv")])
         gone = sorted(urllib.parse.unquote(k.split("/", 1)[1][:-len(".csv")]) for k in served if k not in have)
-        path = os.path.join(store_dir, ORPHANS)
-        _replace_text(path, "".join(json.dumps(s) + "\n" for s in gone))
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                old = json.load(fh)
+            known, base = set(old["known"]), old["base"]
+            if old["fingerprint"] != fp and len(old["new"]) - base <= MAX_NEW_GONE:
+                known, base = known | set(old["new"]), 0
+        else:
+            known, base = set(), GONE_BASE
+        new = [s for s in gone if s not in known]
+        _replace_text(path, json.dumps({"fingerprint": fp, "base": base, "new": new,
+                                        "known": sorted(known & set(gone))}, indent=1))
     except Exception as e:                                                # noqa: BLE001 - said, never "none"
-        return f"served CSVs with no table in this dump: NOT COUNTED ({type(e).__name__}: {str(e)[:80]})"
-    if not gone:
-        return ""
-    return (f"{len(gone):,} served CSV(s) have no table in this dump and keep their last content "
-            f"(first: {gone[0]}, all in {ORPHANS} in the store)")
+        return f"served CSVs with no table in this dump: NOT COUNTED ({type(e).__name__}: {str(e)[:80]})", False
+    n = max(0, len(new) - base)
+    if n:
+        first = f" (first count: {len(new):,}, {base} of them were gone on 2026-12-01)" if base else ""
+        return (f"{TABLES_GONE_NOTE}: {n:,} new{first}, all in {GONE} in the store, some: "
+                + ", ".join(f"'{s}'" for s in new[:5])), n > MAX_NEW_GONE
+    return (f"{len(gone):,} served CSV(s) have no table in this dump, none is new ({GONE})" if gone else ""), False
+
+
+def accept_gone(store_dir: str, count: int) -> None:
+    """BY HAND, after a person looked at the list: the `count` new ids become known, and the next pass can be ok."""
+    from . import writer_lock                                             # noqa: PLC0415
+    writer_lock.hold("usda_writer", "updater/usda_csv_batch.py --accept-gone")
+    path = os.path.join(store_dir, GONE)
+    with open(path, encoding="utf-8") as fh:
+        d = json.load(fh)
+    if len(d["new"]) != count:
+        raise SystemExit(f"refused: {path} holds {len(d['new']):,} new id(s), not {count:,}")
+    _replace_text(path, json.dumps({**d, "base": 0, "new": [], "known": sorted({*d["known"], *d["new"]})}, indent=1))
+    print(f"[usda] {count:,} table(s) accepted as gone; their CSVs stay served", flush=True)
 
 
 # ------------------------------------------------------------------ the entry point
@@ -451,10 +488,10 @@ def _ensure(store_dir: str, target: str, remaining_min, ran: list, failed: dict)
 
     def finished(ran_: bool) -> Outcome:
         written = read_done(store_dir, fingerprint(store_dir), target)
-        note = _orphans(store_dir, blob.csv_store(BUCKET), written) if written else (
-            "served CSVs with no table in this dump: NOT COUNTED (no list of the finished tables)")
+        note, many = _gone(store_dir, blob.csv_store(BUCKET), written) if written else (
+            "served CSVs with no table in this dump: NOT COUNTED (no list of the finished tables)", False)
         return Outcome(True, ran_, "every table of this dump is stored" + (f"; BUT {note}" if note else ""),
-                       written, {}, note)
+                       written, {}, note, many)
 
     def owed(why: str, ran_: bool = False) -> Outcome:
         return Outcome(False, ran_, why, read_done(store_dir, fingerprint(store_dir), target), failed)
@@ -502,3 +539,12 @@ def _ensure(store_dir: str, target: str, remaining_min, ran: list, failed: dict)
         writer_lock.release("usda_writer")
         if work is not None:
             shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    import argparse
+    from updater import config
+    ap = argparse.ArgumentParser(prog="python -m updater.usda_csv_batch")
+    ap.add_argument("--accept-gone", type=int, required=True, metavar="COUNT",
+                    help=f"accept the COUNT new ids of {GONE} as gone, after a person looked at them")
+    accept_gone(config.source_dir(SOURCE), ap.parse_args().accept_gone)

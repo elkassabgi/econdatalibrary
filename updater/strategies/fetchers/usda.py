@@ -414,6 +414,8 @@ def update(unit, since) -> Result:
               flush=True)
         if not got_csv.ok:
             tally.transient_unit(f"csv_batch ({len(owed):,} tables owed; {got_csv.why})")
+        elif got_csv.many_gone:                                # until a person accepts them (accept_gone)
+            tally.transient_unit("csv_tables_gone (many tables left the dump at once, a person must look)")
 
     cursors = _cursor_window(out, dates)
     if target is None and len(cursors) >= CURSOR_CAP:
