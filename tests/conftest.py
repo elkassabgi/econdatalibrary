@@ -605,3 +605,35 @@ def _alarm_state_isolation():
         signal.signal(signal.SIGINT, sigint)
     if left:
         pytest.fail("this test left process-wide alarm state changed (restored now): " + "; ".join(left))
+
+
+@pytest.fixture
+def live_checkout(tmp_path, monkeypatch):
+    """Make this process THE LIVE CHECKOUT for the test. After T0, catalog_path.writer_lock() (R1253) and the served
+    store refuse any other checkout - by comparing the code's own root, config.ROOT, config.DATA_ROOT, ECONDL_DATA
+    and ECONDL_CATALOG with core.catalog_path.LIVE_STORE_ROOT / BUILD_PATH - so a test that takes the lock after T0
+    requests this. It does not move BUILD_PATH or LOCK_PATH; the test's own fixture does that."""
+    from core import catalog_path
+    from updater import blob, config
+    root = tmp_path / "live_checkout"
+    (root / "data" / "clean_full").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(catalog_path, "LIVE_STORE_ROOT", str(root))
+    monkeypatch.setattr(blob, "_code_root", lambda: str(root))
+    monkeypatch.setattr(config, "ROOT", str(root))
+    monkeypatch.setattr(config, "DATA_ROOT", str(root / "data" / "clean_full"))
+    monkeypatch.delenv("ECONDL_DATA", raising=False)
+    monkeypatch.delenv("ECONDL_CATALOG", raising=False)
+    blob._live_checkout_ok.clear()
+    return root
+
+
+@pytest.fixture
+def healthy_values(monkeypatch):
+    """The mail is never green without a result of the value check. A test about another part of the mail asks for
+    this healthy result; the absent, old and red results are in tests/test_value_check_wiring.py."""
+    import datetime as dt
+    from updater import value_check
+    at = dt.datetime.now(dt.timezone.utc).isoformat()                     # one time: a test may compare two mails
+    monkeypatch.setattr(value_check, "read_local", lambda _d: {
+        "generated_utc": at, "sources": {}, "red": [], "not_measured": [],
+        "files_changed": 0, "files_listed": 0, "files_not_read": 0, "run_id": value_check.this_run()})

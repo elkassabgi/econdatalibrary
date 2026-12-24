@@ -160,6 +160,7 @@ def update(unit, since) -> Result:
     keys, dates, vals = [], [], []
     maxd: dt.date | None = None
 
+    asked_empty = 0
     for s in catalog:
         sid = s.get("seriesId")
         if not sid:
@@ -180,6 +181,7 @@ def update(unit, since) -> Result:
             continue
         if not rows:
             tally.empty_unit()
+            asked_empty += smax is not None      # the catalogue says newer data, or we look back over stored days
             continue
         smd = None
         for d, v in rows:
@@ -202,6 +204,8 @@ def update(unit, since) -> Result:
         total = n
     else:
         total = blob.row_count(path) if blob.exists(path) else 0
+        if asked_empty and not tally.transient:
+            tally.answered_empty(f"all {asked_empty} stored series asked", total)
 
     last_obs = maxd.isoformat() if maxd else (since or None)
     return finalize(tally, total, last_obs, source=SOURCE, series_cursors=cursors,

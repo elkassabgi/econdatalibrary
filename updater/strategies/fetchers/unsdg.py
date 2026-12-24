@@ -137,14 +137,16 @@ MIXED = "mixed"
 CANARIES = 3                         # known-present codes tried before an outage verdict (see update)
 
 
-def _mark_mixed(out_dir) -> str:
-    """Mark the current cycle's token MIXED: the cycle may close but can never claim a release."""
+def _mark_mixed(out_dir) -> bool:
+    """Mark the current cycle's token MIXED: the cycle may close but can never claim a release. False when the mark could
+    not be saved: a later pass then reads the old token."""
     path = os.path.join(out_dir, CYCLE_TOKEN_FILE)
     try:
         blob.write_bytes_atomic(path, json.dumps({"token": MIXED}).encode("utf-8"))
     except Exception as e:                                           # noqa: BLE001
         print(f"[unsdg] could not save {path} ({type(e).__name__}: {e})", flush=True)
-    return MIXED
+        return False
+    return True
 
 
 def _cycle_token(out_dir, token, first_pass_of_cycle) -> "str | None":
@@ -467,7 +469,12 @@ def update(unit, since) -> Result:
     # claim the release: its token is marked MIXED, the close keeps the placeholder, and the next due
     # tick re-sweeps.
     if tally.attempted > 10 and tally.added == 0 and tally.revised == 0 and cycle_token != MIXED:
-        cycle_token = _mark_mixed(out_dir)
+        cycle_token = MIXED
+        if not _mark_mixed(out_dir):
+            # A later pass would read the old token and could claim the release over these codes. So they stay owed: the
+            # cycle cannot close without asking them again. The failure makes this pass partial, and its line says why.
+            cycle.forget([c for c, _failed in fetched])
+            tally.transient_unit("the release mark of the cycle (it could not be saved)")
     closed = cycle.close_if_complete(tally)
     if not closed:
         failed_now = {c for c, failed in fetched if failed}

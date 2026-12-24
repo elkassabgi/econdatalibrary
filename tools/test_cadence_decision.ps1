@@ -98,6 +98,15 @@ Check 'HARD STOP rc 124, advanced 0 -> no stamp'       (NoProg 0 $false $true  $
 Check 'manual -Only/-Force, advanced 0 -> no stamp'    (NoProg 0 $false $false $true  $true 0)     'False'
 Check 'no state pull (after T0), advanced 0 -> no stamp' (NoProg 0 $false $false $false $false 0) 'False'
 
+# The step lines of the updater log (Test-LockWedged reads their age through local_heavy.step).
+$openL = '[orchestrator] >>> bea/nipa (strategy=full, cadence=daily)'
+$doneL = '[orchestrator] <<< bea/nipa took 24,480s'
+Check 'step: the last of two'                     (Get-LastStepLine @('x', $openL, 'y', $doneL, 'z')) $doneL
+Check 'step: a skip line is not a step'           (Get-LastStepLine @('[orchestrator] NOT DUE bea/nipa', 'x')) ''
+Check 'step: text inside a line is not a step'    (Get-LastStepLine @("note $openL")) ''
+Check 'step: an empty log has none'               (Get-LastStepLine $null) ''
+Check 'step: one line, not a list'                (Get-LastStepLine $openL) $openL
+
 # Reading the stamp. Planted files in a scratch directory; $Now is fixed so the ages are exact.
 $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ('d3_' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmpDir | Out-Null
@@ -106,6 +115,16 @@ try {
                              [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
     $f = Join-Path $tmpDir 'local_heavy.last_noprogress'
     Check 'missing stamp file -> no age'   ($null -eq (Get-StampAgeHours -Path $f -Now $now)) 'True'
+    $u = Join-Path $tmpDir 'updater.log'
+    Check 'no updater log -> opened unknown'           ($null -eq (Get-OpenedUnitCount -Path $u)) 'True'
+    Set-Content -Path $u -Value @('refused: another process holds the catalogue writer lock') -Encoding ascii
+    Check 'one line, no unit'                          (Get-OpenedUnitCount -Path $u) '0'
+    Set-Content -Path $u -Value @($openL, 'x', $doneL, ('note ' + $openL), $openL) -Encoding ascii
+    Check 'two units opened'                           (Get-OpenedUnitCount -Path $u) '2'
+    Set-Content -Path $u -Value @($openL, '[orchestrator] >>> bea/nipa (csv retry drain)', $doneL) -Encoding ascii
+    Check 'L2: the csv retry drain opens no unit'      (Get-OpenedUnitCount -Path $u) '1'
+    Set-Content -Path $u -Value @('[orchestrator] >>> bea/nipa (csv retry drain)') -Encoding ascii
+    Check 'L2: only a drain -> no unit'                (Get-OpenedUnitCount -Path $u) '0'
     Set-Content -Path $f -Value $now.AddHours(-2).ToString('o') -Encoding ascii
     Check 'stamp written 2 h ago -> 2 h'   ([math]::Round((Get-StampAgeHours -Path $f -Now $now), 6)) '2'
     Set-Content -Path $f -Value $now.AddHours(-9).ToString('o') -Encoding ascii

@@ -52,6 +52,32 @@
 
 **Health verdicts** (health.py): `ATTENTION_STATUSES = ("partial","definitive_fail","transient_fail","running")` (health.py:28). Order of judgement: no state at all → RED-UNRUN if adapter built else PENDING; any attention unit → ATTENTION; never succeeded → RED-UNRUN; `succ_age > cadence×2.0` → RED-SLA; newest *observed* (not forward-dated — projections to 2071 masked staleness on 28/93 units) obs older than the data clock → RED-DATA unless a fresh `upstream_verified` dict claim covers it (claims expire after 180 days) (health.py:239-299). Sources with a DAILY data clock (`data_cadence` if declared, else `cadence`) age in business days (Monday false-red fix, health.py:78-115; `calendars.daily_data_clock` since 2026-11-28 — before it the switch read `cadence`, so dst's monthly 84-day clock was aged in business days and fired at ~116-118 calendar days); a declared `business_calendar` decides the closed days (`us_federal_reserve`: weekends + Fed weekday holidays; `every_day`: none — defillama). Irregular publishers get a 365-day lateness clock; `data_cadence` (measured, never guessed) can decouple the lateness clock from the polling cadence (health.py:128-166).
 
+## After T0 (the flag CUTOVER exists): who judges and who tells
+
+No cloud job runs the health gate, the CSV freshness probe, the count check or the daily report. The workstation does:
+the guard loop starts `tools/selfhost/run_daily_gate.ps1 -IfDue` every 5 minutes, and it runs once per Chicago day, after the
+small pass and at 14:00 at the latest, without the writer lock (state.db is opened read-only).
+
+- Parts, each with its own time limit: value check (`updater/value_check.py`), health gate, CSV freshness probe, `tools/selfhost/check_served_counts.py`, report mail.
+  A part ends as ok, red, unmeasured or hung. Only ok is a pass.
+- The mail is `updater/send_digest.py` with `main(selfhost=...)`. A red or silent gate stands at the top of its FIRST list, with
+  each failing source, because `selfhost-watch.yml` prints a red gate only as a note.
+- The day is stamped only after a mail service confirmed the mail. Records: `logs/daily_gate.last.json`, `logs/daily_gate_*.log`.
+- `selfhost-watch.yml` (GitHub) is an off-machine reader of the guard beat.
+- Exit codes of the passes: `logs/desktop_pass_runs.jsonl` has two lines for each run of the updater (start; end with the code).
+  `logs/desktop_pass_*.last.json` holds the last process of a pass only. The mail shows each code that is not 0 since the last
+  full report (`logs/daily_report.last.json`). A run without an end line is not good. Code and words: `updater/pass_runs.py`.
+- The nightly backup: `updater/backup_state.py` asks `backup_restore.py status --json` and reads `logs/nightly_backup.last.json`.
+  That record holds one night. BEFORE A RESTORE read `nightly_runs.jsonl` in the folder of the sets: one line for each run, with
+  `beside_gate`. `yes` = the record of the value check in that set can be of two runs; `unknown` or no line = not known. The mail
+  is red when a line could not be written.
+  A set that is 2 nights old, a fault, or two answers that do not agree is a red row in the first list. No folder name is printed.
+- The value check of the gate and the backup do not run together. The gate does not start from 23:00 to 02:00 Chicago, nor while a
+  backup runs. The backup waits for the value check (not for a later part of the gate) until 00:00; then it is made beside it, and
+  the mail is red. Marks: process id and start time. NOT COVERED: `backup_restore.py backup` by hand does not look at the gate, so
+  look at `logs/daily_gate.lock` first.
+- The CSV freshness probe takes its ids from the catalogue copy that users see, not from the live catalogue.
+
 ## Workflows inventory (`E:/research/econfindatalibrary/.github/workflows/`)
 
 | Workflow | Trigger | What it runs | What it does NOT do |

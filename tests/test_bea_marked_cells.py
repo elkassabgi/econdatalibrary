@@ -1013,7 +1013,7 @@ def test_a_mark_that_could_not_be_written_is_not_lost(catalogue, monkeypatch):
 
 
 @pytest.fixture
-def after_t0(catalogue, tmp_path, monkeypatch):
+def after_t0(catalogue, tmp_path, monkeypatch, live_checkout):
     """The fixture `catalogue` as the build after T0, and a list: was the writer lock held at each write open?"""
     from core import catalog_path as cp
     from core import cutover

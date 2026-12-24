@@ -26,6 +26,7 @@ import time
 
 from . import config
 from . import merge
+from . import pass_plan
 from . import registry
 from .state import CSV_DRAIN_ALL, StateStore, now_utc
 from .strategies import get as get_strategy
@@ -33,6 +34,7 @@ from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
 from .strategies.fetchers import implemented as fetcher_implemented
 from .strategies.fetchers._common import CURSOR_CAP, begin_cursor_report, cursors_dropped, sane_since
 from .error_text import no_request_query
+from . import revisions
 from .merge import begin_change_report, change_report
 from .errors import TransientError, DefinitiveError
 from core import coverage_dates
@@ -253,6 +255,18 @@ def _giant_lane_skip(unit, sources, scheduled) -> bool:
     if (unit.config or {}).get("desktop_lane") != "skip":
         return False
     return bool(scheduled) or not sources
+
+
+def _release_orphan_leases(store) -> list:
+    """Drop the leases of updater processes that are gone, and return their keys. ONLY for a desktop pass after T0: this
+    process holds the machine's one writer lock then, so no other updater can be running, and a lease of another one
+    (`orch-<pid>`) belongs to a process that was stopped or cut. Without this a unit that was open at a power cut stays
+    LOCKED for its whole TTL (2 h to 48 h), also for the new process that T0 plan B39 starts a few minutes later."""
+    gone = [x["key"] for x in store.held_leases() if str(x["owner"]).startswith("orch-") and x["owner"] != OWNER]
+    for key in gone:
+        store.release_lease(key)
+        print(f"[orchestrator] released the lease of {key}: its process is gone (this one holds the writer lock)", flush=True)
+    return gone
 
 
 def _giant_lane_last(unit) -> bool:
@@ -2725,24 +2739,55 @@ _CSV_RETRY_CAP = 20_000
 _REGION_LOCKS = {"usda": "usda_writer", "eia": "eia_writer"}
 
 
+_DRAIN_UNRECORDED: dict = {}      # {source: reason} of the crashes that the state did not take; run_once empties it
+
+
 def _note_drain_crash(store, source_id: str, e) -> None:
     """Record a crash of the csv retry drain: health shows it at ATTENTION and the mail names it from the first day.
-    A record that cannot be written is printed; it does not end the pass.
+    A record that cannot be written is printed and tried again at the end of the pass (_record_drain_crashes_again).
     CSV_DRAIN_ALL gets the type of the exception only: that drain handles the ids of all sources, and its message could
     name one that the mail must not name. The message is in the log of the pass."""
+    why = type(e).__name__ + ("" if source_id == CSV_DRAIN_ALL else f": {e}")
     try:
-        store.note_csv_drain_crash(source_id, type(e).__name__ + ("" if source_id == CSV_DRAIN_ALL else f": {e}"))
+        store.note_csv_drain_crash(source_id, why)
+        _DRAIN_UNRECORDED.pop(source_id, None)
     except UnitTimeout:
+        _DRAIN_UNRECORDED[source_id] = why
         raise
     except Exception as e2:                                      # noqa: BLE001
+        _DRAIN_UNRECORDED[source_id] = why
         print(f"[orchestrator] csv retry drain: the crash of {source_id} could NOT be recorded ({ascii(e2)[:200]}) - "
-              f"health and the mail do not show it", flush=True)
+              f"tried again at the end of the pass", flush=True)
+
+
+def _record_drain_crashes_again(store) -> list:
+    """At the end of the pass, with a new connection: the old one can be closed or broken. Returns the sources whose
+    crash is still not on record. After T0 run_once then ends with an error, which is the line of the mail."""
+    left = dict(_DRAIN_UNRECORDED)
+    _DRAIN_UNRECORDED.clear()
+    if not left:
+        return []
+    try:
+        again = type(store)(store.path)
+        try:
+            for sid, why in sorted(left.items()):
+                again.note_csv_drain_crash(sid, why)
+        finally:
+            again.close()
+    except Exception as e:                                       # noqa: BLE001 - said here and by the caller
+        print(f"[orchestrator] csv retry drain: the crash of {', '.join(sorted(left))} is NOT ON RECORD "
+              f"({ascii(e)[:200]}) - health does not show it", flush=True)
+        return sorted(left)
+    print(f"[orchestrator] csv retry drain: the crash of {', '.join(sorted(left))} is recorded now, with a new "
+          f"connection", flush=True)
+    return []
 
 
 def _drain_ended(store, source_id: str) -> None:
     """A drain ran to its end: the record of an earlier crash goes away. The end means that the queue was empty, or that
     every id the drain took was tried. A drain that its time or its fence stopped, or that held ids back, is not an end
     (_drain_quiet). A drain that was skipped is neither."""
+    _DRAIN_UNRECORDED.pop(source_id, None)
     try:
         store.clear_csv_drain_crash(source_id)
     except UnitTimeout:
@@ -4562,10 +4607,15 @@ def _settle_changed_set(unit, res) -> set:
     return late
 
 
+@coverage_dates.of_a_pass                    # its end books the dates that are still in memory, and unbinds the store
 def run_once(sources=None, strategies=None, cadences=None, force=False, dry=False,
-             store=None, blob=None, scheduled=False):
+             store=None, blob=None, scheduled=False, desktop_pass=None, pass_day=None):
+    """desktop_pass: small, second or big (updater/pass_plan.py) - a pass of the self-hosted computer after T0, with its own
+    order, its own due rule for daily sources and its own record. None: the cloud, every run before T0 and a manual run,
+    exactly as before. pass_day: the local date the pass started for (default: today)."""
     store = store or StateStore()
     _DRAIN_COUNTED.clear()
+    _DRAIN_UNRECORDED.clear()
     coverage_dates.bind(store)               # derive books the dates of what it PUTs in this state
     # Validate the registry up front — fail loudly rather than silently run a
     # malformed/incomplete registry (the documented coverage gate). The expected
@@ -4681,6 +4731,41 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     units = order_units(units, _costs, _staleness)
 
     results = []
+    _book = _opens_until = None
+    if desktop_pass:
+        _pset = pass_plan.load_settings()
+        _pstart = _parse_now(_pass_start_iso)
+        _pday = pass_day or pass_plan.day_of(_pstart, _pset)
+        _opens_until = pass_plan.opens_until(desktop_pass, _pstart, _pday, _pset)
+        _release_orphan_leases(store)
+        _punits = pass_plan.read_units()
+        units = pass_plan.order_for_pass(units, pass_plan.missed_last_time(_punits, desktop_pass, _pday))
+        _here_ids = pass_plan.measured_here(_punits)
+        _worst = store.worst_finished_run()
+        _book = pass_plan.PassBook(desktop_pass, _pday, pass_plan.daily_ids(_reg_by_id.values()))
+
+        def _pass_due(unit, announce=False):
+            _us = store.get_unit(unit.source_id, unit.unit_id)
+            _reg_due = []                    # the verdict of the regular rule, kept for the NOT DUE line
+
+            def _regular():
+                _reg_due.append(_unit_due(get_strategy(unit.strategy), unit, _us, store, entry=_reg_by_id.get(unit.source_id),
+                                          costs=_costs, now=_parse_now(now_utc()), announce=announce))
+                return _reg_due[0]
+            due = pass_plan.due_by_day(unit.source_id, str(unit.cadence or "").strip().lower() == "daily", _us, desktop_pass,
+                                       _pday, _pset, _regular)
+            return _reg_due[0] if _reg_due and bool(_reg_due[0]) == due else DueVerdict(due)
+
+        def _closed(res):
+            # some ways out of a unit print no <<< line (an earned no_change, a failed probe): the watchdog must not take
+            # such a unit for the open one
+            for _k, _s in _book.results(res):
+                print(f"[orchestrator] CLOSED {_k} {_s}", flush=True)
+
+        # what this pass owes, written before the first unit: a pass that is stopped cannot say it afterwards
+        _book.due(sorted({u.source_id for u in units
+                          if (not sources or u.source_id in sources) and not _protected(u)
+                          and not _giant_lane_skip(u, sources, scheduled) and (force or _pass_due(u))}))
     pending_live, pending_other = [], []  # no-adapter sources, split by live tier
     # Rollout perimeter enforced at EXECUTION (learned from CI run 28682266857,
     # SIGTERM'd at 1h47m): `live: true` alone only gated the no-adapter failure
@@ -4731,7 +4816,10 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     _skipped_for_drain: list = []
     _drain_route: set = set()
 
+    _held = False
     for unit in units:
+        if _book:
+            _closed(results)
         if sources and unit.source_id not in sources:
             continue
         if strategies and unit.strategy not in strategies:
@@ -4741,7 +4829,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         if live_only and not _is_live(unit) and not sources:
             not_in_rollout.append(unit.source_id)
             continue
-        if _wrong_location(unit) and sources:
+        if _wrong_location(unit) and sources and not desktop_pass:
             # The explicit --source override is location-BLIND by design (the workstation
             # job depends on it) — but a manual cloud dispatch of a run_location: local
             # source runs KEYLESS there and writes false structural verdicts (census,
@@ -4777,15 +4865,24 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # and no state row, exactly like PROTECTED; health and the digest carry it from the registry.
             giant_lane_skipped.append(unit.source_id)
             print(f"[orchestrator] GIANT SKIP (ATTENTION) {unit.key} — registry desktop_lane: skip; not "
-                  f"attempted in a scheduled pass, so its store does NOT refresh. No current route can finish "
-                  f"it: run_local_heavy.ps1 -Only is clamped to the next CI writer and hard-stopped like this "
-                  f"pass; only -SkipCiCheck or T0 removes that. Exit: "
+                  f"attempted in a scheduled pass, so its store does NOT refresh. "
+                  + ("" if _after_t0() else
+                     "No current route can finish it: run_local_heavy.ps1 -Only is clamped to the next CI writer and "
+                     "hard-stopped like this pass; only -SkipCiCheck or T0 removes that. ") + f"Exit: "
                   f"{(unit.config or {}).get('desktop_lane_exit') or 'NOT DECLARED'}", flush=True)
             if _after_t0():
-                # C2: after T0 the pass is not clamped, so the reason for the flag may be gone.
+                # C2: after T0 the pass is not clamped. That alone does not make a complete walk possible (memory), so
+                # this line sends nobody to start one: the exception has a latest day and says what is needed.
                 print(f"[orchestrator] WARNING GIANT SKIP {unit.key}: this is AFTER T0 - the desktop pass is no "
-                      f"longer clamped to a CI writer, so this flag may now freeze a unit that could finish. "
-                      f"Re-measure and remove desktop_lane per its exit condition.", flush=True)
+                      f"longer clamped to a CI writer. The flag may stand only until the latest day of its exception "
+                      f"(configs/desktop_passes.json; the daily mail shows the day).", flush=True)
+            continue
+        if _opens_until is not None and _parse_now(now_utc()) >= _opens_until:
+            # said once: the launcher starts turn 2 next, and the big pass again after it, when a due unit is left
+            if not _held and (force or _pass_due(unit)):
+                print(f"[orchestrator] HELD FOR TURN 2: no new unit from {_opens_until:%H:%M}Z; the big pass goes on after the "
+                      f"second turn of the daily sources", flush=True)
+                _held = True
             continue
         # THIS PASS'S ROUTE for the leftover drain's rotation ring (review AR-285 F2): only sources this pass
         # could drain. A source routed elsewhere, PROTECTED or GIANT SKIP never gets here.
@@ -4803,7 +4900,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             print(f"[orchestrator] WINDOW STOP {unit.key}: {_ws_bad} - keeping the standard reserve",
                   flush=True)
         _now = time.time()
-        if start_gate_refuses(_now, _need_min, run_deadline, bool(sources and len(sources) == 1)):
+        # (a desktop pass with one source left is no manual proof: it has an end like every pass)
+        if start_gate_refuses(_now, _need_min, run_deadline, bool(sources and len(sources) == 1 and not desktop_pass)):
             # WORST-CASE LOOKAHEAD, not a point check: a unit owns up to TWO
             # per-unit SIGALRM windows (detect_change probe + update), so the
             # question is "could this unit still be running past the ceiling?",
@@ -4816,12 +4914,16 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # pass the skips were invisible, and the last ten local passes all ended that way
             # (R625). One line per skip costs nothing and survives a kill.
             budget_skipped.append(unit.source_id)
+            if _book and (force or _pass_due(unit)):
+                _book.refused(unit.source_id)
             # The numbers printed are the ones that DECIDED: `_now` is the instant the
             # comparison used, not a fresh clock read, and `_need_min` is the RESERVE this
             # gate requires - a worst case, not an estimate of what the unit would take.
             # B3: `due` / `not due` says whether this skip cost the unit a turn it was owed. Label only.
             _label = _budget_skip_due_label(unit, store, force, entry=_reg_by_id.get(unit.source_id),
                                             costs=_costs, now=now_utc())
+            if _book:
+                _label = "due" if unit.source_id in _book.rec["refused"] else "not due"
             print(f"[orchestrator] BUDGET SKIP {unit.source_id}/{unit.unit_id} "
                   f"({_label}): the gate "
                   f"reserves {_need_min:.0f} min ({_basis}) and "
@@ -4881,8 +4983,13 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
 
         # THE DUE CHECK: Strategy.is_due, or - only when that says no - the data-clock re-check (_unit_due; it
         # prints its RE-CHECK / RE-CHECK HELD line and can never raise past its own try). One instant for both.
-        _due = None if force else _unit_due(strat, unit, us, store, entry=_reg_by_id.get(unit.source_id),
-                                            costs=_costs, now=_parse_now(now_utc()), announce=True)
+        if force:
+            _due = None
+        elif desktop_pass:
+            _due = _pass_due(unit, announce=True)
+        else:
+            _due = _unit_due(strat, unit, us, store, entry=_reg_by_id.get(unit.source_id),
+                             costs=_costs, now=_parse_now(now_utc()), announce=True)
         if not force and not _due:
             # ANNOUNCED, like every other deliberate skip in this loop. This was the last
             # silent `continue` here, and the codebase's own rule (R101) is that a skip
@@ -4908,6 +5015,12 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         # every source in the dispatch appeared exactly once, on the input line.
         # The orchestrator only ever printed on skips and at the end, so a long
         # single-source run was indistinguishable from a hung one.
+        if _book:
+            _book.opened(unit.source_id)
+            _is_here = (unit.config or {}).get("run_location") == "local" or unit.source_id in _here_ids
+            # read by the launcher's watchdog (tools/desktop_pass_plan.ps1, Update-PassWatch)
+            print(f"[orchestrator] STEP LIMIT {unit.key} "
+                  f"{pass_plan.step_limit_min(_worst.get(unit.source_id), _is_here, _pset):.0f}", flush=True)
         print(f"[orchestrator] >>> {unit.key} (strategy={unit.strategy}, "
               f"cadence={unit.cadence})", flush=True)
         _drain_block.add((unit.source_id, unit.key))      # lifted below only by an earned no_change
@@ -5370,6 +5483,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         finally:
             _end_unit_turn_end()                 # the unit's own turn end ends with its turn, however it ended
             store.release_lease(unit.key, owner=OWNER)
+            revisions.record(store, unit, results)       # how many old values changed; for the mail, never raises
             # Per-unit cost, printed even on failure. Peak RSS is what turns "the
             # runner OOMed" into "THIS source needs 15 GB" — the fact that decides
             # whether a source belongs in the shared nightly job or on its own
@@ -5400,8 +5514,10 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             if not dry:
                 coverage_dates.flush(store, _catalogue_file, unit.key)   # start_date and end_date of what was PUT
     if not dry:
+        if _book:
+            _closed(results)                                 # before the drain: the watchdog must see no open unit
         # AFTER the loop, in leftover time only (D1, review AR-413): see _drain_leftover_retries.
-        for _u in _skipped_for_drain:
+        for _u in [] if _held else _skipped_for_drain:       # held: turn 2 waits for the lock, so no drain
             if _u.source_id in {s for s, _k in _drain_block}:
                 continue
             try:
@@ -5413,7 +5529,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 print(f"[orchestrator] csv retry drain: {_u.key} was BUDGET SKIPPED and has no working adapter "
                       f"(PENDING or BROKEN) - {_u.source_id} is not drained this pass", flush=True)
         try:
-            _drain_leftover_retries(drain_candidates(_drain_ok, _drain_block), blob, store, route=_drain_route)
+            if not _held:
+                _drain_leftover_retries(drain_candidates(_drain_ok, _drain_block), blob, store, route=_drain_route)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as e:                       # noqa: BLE001 - the drain never ends a pass that ran
@@ -5422,6 +5539,12 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                   f"the queued ids stay queued", flush=True)
             _note_drain_crash(store, CSV_DRAIN_ALL, e)
         coverage_dates.flush(store, _catalogue_file, "csv retry drain")
+    if _book:
+        _closed(results)
+        _book.close(held=_held)
+        _left = sorted(set(_book.rec["due"]) - set(_book.rec["attempted"]))
+        print(f"[orchestrator] desktop pass {desktop_pass} of {_pday}: {len(_book.rec['due'])} due, "
+              f"{len(_book.rec['attempted'])} opened, {len(_left)} not reached: {', '.join(_left)}", flush=True)
     if not_due:
         # Restated in the summary so a reader who sees "0 unit(s) processed" can tell a
         # healthy cadence skip from a source that cannot run at all.
@@ -5451,8 +5574,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         # holds each at ATTENTION or worse (health.assess) and the digest lists them under their own label.
         print(f"[orchestrator] GIANT SKIP (ATTENTION), not attempted in this scheduled pass: "
               f"{', '.join(sorted(set(giant_lane_skipped)))} — registry desktop_lane: skip. Their stores "
-              f"do not refresh, and no current route can finish them (-Only is clamped and hard-stopped "
-              f"like this pass). Expect ATTENTION for these until each flag's exit condition is met.",
+              f"do not refresh"
+              + ("" if _after_t0() else ", and no current route can finish them (-Only is clamped and hard-stopped "
+                                        "like this pass)") + f". Expect ATTENTION for these until each flag's exit condition is met.",
               flush=True)
     if budget_skipped:
         # LOUD, and never mistakable for a clean run: a capped run that reported only
@@ -5475,6 +5599,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
               f"source(s) not executed (AQUEDUCT_LIVE_ONLY=1): "
               f"{', '.join(sorted(set(not_in_rollout))[:12])}"
               f"{' …' if len(set(not_in_rollout)) > 12 else ''}", flush=True)
+    _no_record = _record_drain_crashes_again(store)
     # Explicit PENDING line per no-adapter source — never an aggregate shrug (§5.3).
     live_set = sorted(set(pending_live))
     for sid in sorted(set(pending_other) | set(live_set)):
@@ -5491,6 +5616,11 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             f"runnable adapter: {', '.join(live_set)} — build the fetcher or remove "
             f"`live: true` from registry.yaml (no silent skips inside the rollout perimeter, §5.3)")
     _end_csv_misses_hold()           # the run's hold decision ends with the run (a later caller HOLDS)
+    if _no_record and coverage_dates.active():       # after T0; before it, the log line above
+        for k, s in results:                         # the CLI's list won't get the chance
+            print(f"  {s:16} {k}", flush=True)
+        raise SystemExit(f"[orchestrator] RUN FAILURE: the csv retry drain crashed for {len(_no_record)} source(s) and the "
+                         f"state did not take the record, see NOT ON RECORD above")
     return results
 
 

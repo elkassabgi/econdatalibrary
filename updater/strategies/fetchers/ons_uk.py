@@ -352,9 +352,11 @@ def update(unit, since) -> Result:
                     # retry from starving the rest of the catalog.
                     print(f"[ons_uk] {ds_id}: no rows — {err or 'parsed 0 rows from a real body'}",
                           flush=True)
-                    tally.empty_unit(
-                        f"{ds_id}: {str(err) or 'parsed 0 rows from a real body'} "
-                        f"(empty ON PURPOSE — structural would abort the source)")
+                    if err:                        # nothing was offered to fetch: no answer to judge
+                        tally.empty_unit(f"{ds_id}: {err}")
+                    else:
+                        tally.answered_empty(f"{ds_id}: parsed 0 rows from a real body",
+                                             blob.exists(os.path.join(out_dir, f"{ds_id}.parquet")))
                     continue
                 tbl = pa.table({
                     "series_key": pa.array(keys, pa.string()),

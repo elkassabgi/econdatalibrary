@@ -33,6 +33,19 @@ def test_the_cadence_decision_holds_in_real_powershell():
 
 
 @pytest.mark.skipif(POWERSHELL is None, reason="no PowerShell on this host")
+def test_the_desktop_pass_plan_holds_in_real_powershell():
+    """The passes after T0 (tools/desktop_pass_plan.ps1). tools/test_launcher_passes.ps1, the launcher from start to end,
+    takes some minutes and is run by hand on Windows."""
+    if os.name != "nt":
+        pytest.skip("Windows time zones, process table and mutex")
+    r = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(ROOT, "tools", "test_desktop_pass_plan.ps1")],
+        capture_output=True, text=True, cwd=ROOT)
+    out = (r.stdout or "") + (r.stderr or "")
+    assert r.returncode == 0 and " as wanted" in out and "WRONG" not in out, out[-3000:]
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="no PowerShell on this host")
 def test_the_runner_uses_the_function_that_was_tested():
     """A tested decision that the runner does not call is decoration."""
     runner = os.path.join(ROOT, "tools", "run_local_heavy.ps1")

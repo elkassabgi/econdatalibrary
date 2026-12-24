@@ -11,6 +11,12 @@ from unit_state rows written only after verified publishes; a red overall run
 status is stated in the subject line, never softened. If RESEND_API_KEY is
 absent the step prints a loud notice and exits 0 (email is an add-on, not a
 gate — the health gate step is what turns runs red).
+
+AFTER T0 the workstation sends the same report: tools/selfhost/run_daily_gate.ps1 runs the checks, and
+tools/selfhost/daily_mail.py calls main(selfhost=<the checks' results>). Then the guard beat comes from the
+self-hosted store, the gate's verdict covers every source, one section says how this machine's passes and checks
+ended (updater/desktop_passes.py), and main() RETURNS how the mail went, because the runner may stamp the day only
+after a confirmed send. Without `selfhost` nothing changes.
 """
 from __future__ import annotations
 
@@ -90,14 +96,9 @@ def _utc(ts):
     return t if t.tzinfo is not None else t.replace(tzinfo=_dt.timezone.utc)
 
 
-def gate_rotating(health_path, now):
-    """(the sources the cloud gate judged and calls ROTATING, the verdict's time, None), or
-    (None, None, why the verdict cannot be used).
-
-    WHY 6 HOURS IS ENOUGH: the workflow job has a limit of 355 minutes on a fresh machine, nothing pulls or
-    pushes health.json, and its only writer is health.main(). So a file that is there was written by the
-    gate step of this job, and is younger than the job. On a machine that keeps the folder, a verdict of
-    another process up to 6 hours old would be read as "of this run"; this report runs in the workflow only."""
+def _gate_verdict(health_path, now, not_before=None):
+    """(the gate's report of this run, its time, None), or (None, None, why it cannot be used). The rules are in
+    gate_rotating, below; gate_attention_rows reads the same verdict."""
     try:
         with open(health_path, encoding="utf-8") as f:
             rep = _json.load(f)
@@ -114,6 +115,89 @@ def gate_rotating(health_path, now):
         age_h = (now - made).total_seconds() / 3600.0
         if not 0 <= age_h <= GATE_VERDICT_MAX_AGE_HOURS:
             return None, None, f"the health check's verdict is {age_h:.1f} hours old, so it is not of this run"
+        if not_before is not None and made < not_before:
+            return None, None, "the health check wrote no verdict in this run (the file is of an earlier run)"
+        return rep, made, None
+    except Exception as e:                                            # noqa: BLE001
+        return None, None, f"the health check's verdict could not be read ({repr(e)[:120]})"
+
+
+def _values_words(selfhost, rep) -> str:
+    """What the health gate's row says about the value check, which can make the gate red without any failing source. Its
+    own text is not repeated here: it can name sources, and it has its own lines in the mail."""
+    from updater import desktop_passes                                # noqa: PLC0415
+    state = next((p.get("state") for p in selfhost.get("parts") or [] if p.get("name") == desktop_passes.VALUE_PART), "ok")
+    text = str((rep or {}).get("value_check") or "")
+    if state not in ("ok", "red") or "DID NOT RUN" in text:
+        return "values NOT CHECKED (see the value check in this mail)"
+    return "the value check is not clean (see its lines in this mail)" if text else ""
+
+
+def gate_attention_rows(selfhost, health_path, now, listed) -> list:
+    """AFTER T0: the rows of the FIRST list ("Needs attention") for the health gate, as (name, verdict, data through,
+    detail). [] before T0 and when the gate passed.
+
+    WHY: the list holds the sources whose LAST RUN was not good. The gate also judges the clocks, so a source whose
+    runs all say ok and whose data stands still (RED-SLA, RED-DATA) fails the gate and has no row. Before T0 the red
+    workflow told it. After T0 selfhost-watch prints a red gate as a note only, on the condition that this mail shows
+    it in its first list (coordinator, 2026-12-23).
+
+    One row for the gate, then one for each failing source that is not in `listed` (the ids with a row already). The
+    failing sources are health.gate_failures of the gate's own verdict of this run: one rule, not a second one. A gate
+    that hung, crashed or handed over nothing gets its row too: "not measured" is not "passed". Never raises."""
+    if selfhost is None:
+        return []
+    name = "health gate"
+    try:
+        from updater import desktop_passes                            # noqa: PLC0415
+        name = desktop_passes.GATE_PART
+        state = next((p.get("state") for p in selfhost.get("parts") or [] if p.get("name") == name), None)
+        if state == "ok":
+            return []
+        if state != "red":
+            return [(name, "NOT MEASURED", None, f"it gave no answer today ({state or 'no result'}): which sources fail "
+                                                 f"it is not known")]
+        rep, _made, why = _gate_verdict(health_path, now, _utc(selfhost.get("started")) or now)
+        values = _values_words(selfhost, rep)
+        if rep is None:
+            return [(name, "RED", None, f"{values + '; ' if values else ''}which sources fail it is not known: {why}")]
+        from updater.health import gate_failures                      # noqa: PLC0415
+        failing = {line.split(None, 1)[1].strip() for line in gate_failures(rep)}
+        if not failing:
+            return [(name, "RED", None, values or "its verdict names no failing source: read its log")]
+        named, withheld = _split_withheld(sorted(failing))
+        own = [r for r in rep["sources"] if r["source"] in named and r["source"] not in listed]
+        out = [(name, "RED", None,
+                f"{values + '; ' if values else ''}{len(failing)} source(s) fail it: {len(own)} in the next rows, {len(named) - len(own)} in this list by "
+                f"another row" + (f", {withheld} not named" if withheld else ""))]
+        for r in own:
+            def days(key):
+                return "?" if r.get(key) is None else f"{r[key]:.0f}"
+            first = str((r.get("attention") or [""])[0])
+            out.append((r["source"], r["health"], r.get("newest_obs"),
+                        f"last good run {days('last_success_age_d')} d ago, newest data {days('newest_obs_age_d')} d old"
+                        + (f"; {first}" if first else "")))
+        return out
+    except Exception as e:                                            # noqa: BLE001 - said, never an empty list
+        return [(name, "RED or not read", None, f"its rows could not be built ({type(e).__name__}): read its log")]
+
+
+def gate_rotating(health_path, now, judged_all=False, not_before=None):
+    """(the sources the cloud gate judged and calls ROTATING, the verdict's time, None), or
+    (None, None, why the verdict cannot be used).
+
+    AFTER T0 (judged_all=True) one machine runs and judges every source, so a `run_location` other than the cloud
+    no longer means "not judged". That machine KEEPS its folder, so the reason under WHY 6 HOURS does not hold
+    there: `not_before` is the start of this run, and an older verdict (the gate hung today) is not used.
+
+    WHY 6 HOURS IS ENOUGH: the workflow job has a limit of 355 minutes on a fresh machine, nothing pulls or
+    pushes health.json, and its only writer is health.main(). So a file that is there was written by the
+    gate step of this job, and is younger than the job. On a machine that keeps the folder, a verdict of
+    another process up to 6 hours old would be read as "of this run"; this report runs in the workflow only."""
+    rep, made, why = _gate_verdict(health_path, now, not_before)
+    if rep is None:
+        return None, None, why
+    try:
         # A row held at ATTENTION by the CSV-RETRY BACKLOG alone that was ROTATING without it
         # (health: rotating_before_backlog) stays in the calm list: the backlog has its own section in this report,
         # and moving such a source under "Needs attention" every morning is what the owner's order of 2026-10-11
@@ -122,7 +206,7 @@ def gate_rotating(health_path, now):
                  if (r.get("health") == "ROTATING"
                      or (r.get("health") == "ATTENTION" and r.get("csv_retry_backlog_hold") is True
                          and r.get("rotating_before_backlog") is True))
-                 and (r.get("run_location") or "cloud") == "cloud"},
+                 and (judged_all or (r.get("run_location") or "cloud") == "cloud")},
                 made, None)
     except Exception as e:                                            # noqa: BLE001
         return None, None, f"the health check's verdict could not be read ({repr(e)[:120]})"
@@ -514,13 +598,61 @@ GUARD_BEAT_READ_S = 20.0     # the read runs in the daily job's tail; botocore's
 GUARD_BEAT_OLD_H = 2.0       # the guard publishes every 5 minutes: 2 h old means the loop is down
 
 
-def giant_lane_lines(entries, rows, now, held) -> list:
+def ok_run_times(state_path):
+    """{source: [the UTC time of each run that ended as ok]} of the runs history, or None when it cannot be read. An ok run
+    wrote something; a no_change run did not, and it is not in here."""
+    try:
+        from updater.health import read_runs_readonly                 # noqa: PLC0415
+        out: dict = {}
+        for r in read_runs_readonly(state_path):
+            if r["status"] == "ok":
+                out.setdefault(r["source_id"], []).append(r["ts_utc"])
+        return out
+    except Exception:                                                 # noqa: BLE001 - None is said by exception_verdict
+        return None
+
+
+def exception_verdicts(entries, rows, now, held, cut_over, moved=None, ok_runs=None, release_held=None) -> dict:
+    """{source: (is it red, text)} for each `desktop_lane: skip` source, by pass_plan.exception_verdict from its written
+    exception in configs/desktop_passes.json. `moved`: release_watch.digest_view's {(source, unit): day},
+    `release_held` its "held", `ok_runs` = ok_run_times(). Settings that cannot be read are red after T0 for every such
+    source: nobody knows its latest day then."""
+    from updater import pass_plan                                     # noqa: PLC0415
+    sids = [e["source_id"] for e in entries or [] if held(e)]
+    if not sids:
+        return {}
+    good, seen = {}, {}
+    for r in rows:
+        if r[3] and str(r[3]) > good.get(r[0], ""):
+            good[r[0]] = str(r[3])
+    for (sid, _uid), day in (moved or {}).items():
+        seen[sid] = min(day, seen.get(sid, day))
+    answered = {}
+    for (sid, _uid), day in (release_held or {}).items():
+        answered[sid] = min(day, answered.get(sid, day))
+    try:
+        settings = pass_plan.load_settings()
+        return {s: pass_plan.exception_verdict(settings, s, now, cut_over, good.get(s), seen.get(s),
+                                               None if ok_runs is None else ok_runs.get(s, []), answered.get(s)) for s in sids}
+    except Exception as e:                                            # noqa: BLE001 - said, for each source
+        return {s: (cut_over, f"latest day NOT KNOWN: configs/desktop_passes.json could not be used "
+                              f"({type(e).__name__}: {str(e)[:160]})") for s in sids}
+
+
+def exception_rows(selfhost, verdicts) -> list:
+    """AFTER T0: one row of the FIRST list for each source whose exception is past its latest day, or has none that can be
+    computed, in the shape of gate_attention_rows. [] before T0."""
+    return [] if selfhost is None else [(s, "RED", None, text) for s, (red, text) in sorted(verdicts.items()) if red]
+
+
+def giant_lane_lines(entries, rows, now, held, verdicts=None) -> list:
     """Text lines for the registry `desktop_lane` sources, or [] when none is declared.
 
     Its OWN section, not the first-pass crawlers' (their 6-h write clock measures a crawler, the wrong
     measurement here; review AR-467 C4). A `skip` source is labelled GIANT SKIP (ATTENTION): the scheduled
-    desktop pass never attempts it, so its store does not refresh and no current route can finish a turn. A
-    `last` source is still attempted, after every other unit. `rows` are the unit_state rows main() reads
+    desktop pass never attempts it, so its store does not refresh. After it stands its latest day and the reason
+    (`verdicts`, from exception_verdicts); past that day the label says RED. A `last` source is still
+    attempted, after every other unit. `rows` are the unit_state rows main() reads
     (source_id, status, last_obs_date, last_success_utc, ...); `held` is health.giant_skip_held, so the digest
     and the health gate use one rule."""
     flagged = sorted((e["source_id"], e) for e in (entries or []) if e.get("desktop_lane") in ("skip", "last"))
@@ -543,10 +675,13 @@ def giant_lane_lines(entries, rows, now, held) -> list:
                 age = (now - t).total_seconds() / 86400.0
             except (ValueError, TypeError):
                 age = None
-        label = "GIANT SKIP (ATTENTION)" if held(e) else "ordered LAST"
+        red, limit = (verdicts or {}).get(sid) or (False, None)
+        label = ("GIANT SKIP (RED)" if red else "GIANT SKIP (ATTENTION)") if held(e) else "ordered LAST"
         seen = (f"last success {age:5.1f}d ago" if age is not None
                 else f"last success unreadable ({str(ts)[:25]})" if ts else "never succeeded")
         out.append(f"     {label:22} {sid:30} {seen} (cadence {e.get('cadence') or '?'})")
+        if limit:
+            out.append(f"          {limit}")
     return out + [""]
 
 
@@ -686,21 +821,33 @@ def csv_retry_lines(groups, now, backlog_of, days) -> list:
     return out + ["  " + CSV_RETRY_DRAIN_NOT_RECORDED, ""]
 
 
-def coverage_lines(state_path: str) -> list:
-    """The mail's lines on catalogue dates (core/coverage_dates.py): how many are owed, and for each source how many
-    ids are refused and why. A state file without the tables RAISES, as read_csv_retry_queue does."""
+COVERAGE_OWED_DAYS = 2.0      # each unit of each pass tries to write them, so 2 nights is not a pass that was cut
+
+
+def coverage_lines(state_path: str, now=None) -> list:
+    """The mail's lines on catalogue dates (core/coverage_dates.py): how many are owed, ATTENTION with the age when some
+    wait longer than COVERAGE_OWED_DAYS, and for each source how many ids are refused and why. A state file without the
+    tables RAISES, as read_csv_retry_queue does."""
     from core.coverage_dates import refused_text                          # noqa: PLC0415
     con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
     try:
-        owed = con.execute("SELECT COUNT(*) FROM coverage_owed").fetchone()[0]
+        stamps = con.execute("SELECT noted_utc, COUNT(*) FROM coverage_owed GROUP BY noted_utc").fetchall()
         by: dict = {}
         for sid, why, n in con.execute("SELECT source_id, reason, COUNT(*) FROM coverage_refused "
                                        "GROUP BY source_id, reason"):
             by.setdefault(sid, {})[why] = n
     finally:
         con.close()
-    total = sum(sum(v.values()) for v in by.values())
-    return ([f"  catalogue dates: {owed:,} owed, {total:,} refused in {len(by)} source(s)"]
+    total, owed = sum(sum(v.values()) for v in by.values()), sum(n for _t, n in stamps)
+    now = now or dt.datetime.now(dt.timezone.utc)
+    ages = [(None if _utc(t) is None else (now - _utc(t)).total_seconds() / 86400.0, n) for t, n in stamps]
+    late = sum(n for a, n in ages if a is None or a > COVERAGE_OWED_DAYS)
+    oldest = max((a for a, _n in ages if a is not None), default=None)
+    old = (f"; (ATTENTION) {late:,} of the owed wait longer than {COVERAGE_OWED_DAYS:g} nights, the oldest "
+           + (f"{oldest:.1f} days" if oldest is not None else "for an unknown time")
+           + ": the catalogue shows old dates for them. Look for [coverage] in the newest logs/local_heavy_updater_*.log"
+           if late else "")
+    return ([f"  catalogue dates: {owed:,} owed, {total:,} refused in {len(by)} source(s){old}"]
             + [f"     {sid:38} {refused_text(v)}" for sid, v in sorted(by.items())] + [""])
 
 
@@ -717,7 +864,9 @@ def key_form_lines(rows, now, live=()) -> list:
 
 
 def read_guard_beat(timeout_s: float = GUARD_BEAT_READ_S):
-    """The workstation's guard beat from R2 (tools/guard_heartbeat.py --publish), or {"unreadable": why}.
+    """The workstation's guard beat (tools/guard_heartbeat.py --publish), or {"unreadable": why}. Before T0 from R2;
+    after it from the self-hosted store, where --publish then writes it (the R2 client refuses every call after T0:
+    review round 5, H6).
     It carries the publisher-notice summary, which this CI job cannot see any other way. BOUNDED: the read
     runs on a daemon thread joined for `timeout_s`, so a slow or black-holed R2 costs the mail 20 s, not
     botocore's retries of 60 s connects (review AR-436)."""
@@ -729,8 +878,16 @@ def read_guard_beat(timeout_s: float = GUARD_BEAT_READ_S):
             _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             if _root not in sys.path:
                 sys.path.insert(0, _root)
-            from core import r2_util                                      # noqa: PLC0415
-            raw = r2_util.client().get_object(Bucket="econ-data", Key=GUARD_BEAT_KEY)["Body"].read()
+            from core import cutover                                      # noqa: PLC0415
+            if cutover.is_cut_over():
+                box["from"] = "the self-hosted store"
+                from updater.blob import SelfhostBlob                     # noqa: PLC0415
+                raw = SelfhostBlob().get(GUARD_BEAT_KEY)
+                if raw is None:
+                    raise FileNotFoundError("no beat in the self-hosted store")
+            else:
+                from core import r2_util                                  # noqa: PLC0415
+                raw = r2_util.client().get_object(Bucket="econ-data", Key=GUARD_BEAT_KEY)["Body"].read()
             beat = _json.loads(raw.decode("utf-8"))
             box["v"] = beat if isinstance(beat, dict) else {"unreadable": "not a JSON object"}
         except Exception as e:                                            # noqa: BLE001 - a section, not the run
@@ -738,7 +895,7 @@ def read_guard_beat(timeout_s: float = GUARD_BEAT_READ_S):
     t = threading.Thread(target=_get, daemon=True)
     t.start()
     t.join(timeout_s)
-    return box.get("v") or {"unreadable": f"no answer from R2 in {timeout_s:.0f} s"}
+    return box.get("v") or {"unreadable": f"no answer from {box.get('from', 'R2')} in {timeout_s:.0f} s"}
 
 
 def notices_lines(beat, now) -> list:
@@ -807,8 +964,7 @@ def release_watch_lines(beat, unit_rows, acks, gated, now) -> list:
 
 def release_watch_view(beat, state_path, gated, now) -> dict:
     """{"lines", "suffix"} for main(). Never raises: an unreadable section is SAID, and leaves no suffix.
-    AFTER T0 this section reaches the mail exactly as far as the notices section does: read_guard_beat reads R2
-    only and has no cutover branch (release-watch design, Revision 5, B5); both wait on the T0 digest plan."""
+    After T0 the beat comes from the self-hosted store (read_guard_beat), as for the notices section."""
     try:
         _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if _root not in sys.path:
@@ -1054,9 +1210,66 @@ def is_late(cadence: str, ts, now) -> bool:
         t = t.replace(tzinfo=_dt.timezone.utc)
     return (now - t).total_seconds() / 86400.0 > lim
 
-def main() -> None:
+def baci_attention_rows(selfhost) -> list:
+    """AFTER T0: the row of the FIRST list for cepii_baci's credit line and titles (T0 plan, review round 7, Y4), in the
+    shape of gate_attention_rows; [] before T0 and when there is nothing to say. The verdict is the fetcher's own:
+    texts_problem() gives one line of text or None, and says itself when the store's file is missing. A checkout without
+    that function, and one where it fails, are SAID: "cannot tell" is not "all right"."""
+    if selfhost is None:
+        return []
+    try:
+        from updater.strategies.fetchers import cepii_baci             # noqa: PLC0415
+        cepii_baci_texts_problem = cepii_baci.texts_problem()
+    except AttributeError as e:
+        cepii_baci_texts_problem = f"cannot tell: texts_problem() is missing or broken ({str(e)[:100]})"
+    except Exception as e:                                            # noqa: BLE001
+        cepii_baci_texts_problem = f"cannot tell ({type(e).__name__})"
+    if not cepii_baci_texts_problem:
+        return []
+    return [("cepii_baci", "TEXTS", None, " ".join(str(cepii_baci_texts_problem).split()))]
+
+
+def backup_check(selfhost, now) -> tuple:
+    """AFTER T0: (the row of the FIRST list for the nightly backup or [], its line in the section on the workstation), from
+    updater/backup_state.py (T0 plan B43). ([], None) before T0. Never raises."""
+    if selfhost is None:
+        return [], None
+    try:
+        from updater import backup_state                              # noqa: PLC0415
+        return backup_state.check(now)
+    except Exception as e:                                            # noqa: BLE001
+        return ([("nightly backup", "RED", None, f"its state could not be read ({type(e).__name__})")],
+                "  ATTENTION Nightly backup: red, see the first list")
+
+
+def selfhost_lines(selfhost, beat, now) -> list:
+    """The section on the workstation's passes and checks (updater/desktop_passes.py), or [] before T0. Never raises:
+    a section that cannot be built is SAID."""
+    if selfhost is None:
+        return []
+    try:
+        from updater import desktop_passes                            # noqa: PLC0415
+        return desktop_passes.section(beat, selfhost.get("parts"), now, _split_withheld)
+    except Exception as e:                                            # noqa: BLE001
+        return [f"  ATTENTION passes and checks of this machine: could not be read ({type(e).__name__})", ""]
+
+
+def main(selfhost=None):
+    """Build and send the report. `selfhost` (after T0 only): {"day", "started", "parts"} from run_daily_gate.ps1;
+    then the return value is send_status_mail's word ("cloudflare", "resend", "skipped", "failed"). Without it the
+    return value is None, so the workflow step still exits 0."""
     run_status = os.environ.get("RUN_STATUS", "unknown")   # ${{ job.status }} from the yml
     run_id = os.environ.get("GITHUB_RUN_ID", "local")
+    if selfhost is not None:
+        run_id = f"workstation {selfhost.get('day')}"
+        try:
+            _r = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if _r not in sys.path:
+                sys.path.insert(0, _r)
+            from updater import desktop_passes as _dp                 # noqa: PLC0415
+            run_status = _dp.overall(selfhost.get("parts"))
+        except Exception:                                             # noqa: BLE001 - never read as a success
+            run_status = "not measured"
 
     # A MISSING OR UNREADABLE state.db (the pull_state step failed) used to crash this step before any mail was
     # built. The mail must still go and must SAY it: no source row, the run counted unhealthy, and the stuck
@@ -1137,6 +1350,11 @@ def main() -> None:
             FIRSTPASS_DIRS, _time.time())
     # The workstation's guard beat: read ONCE, used by the gus_dbw lines, the notices and the watchdog.
     _beat = read_guard_beat()
+    # AFTER T0: how this machine's two passes and its checks ended. Computed once, rendered in both bodies.
+    _machine = selfhost_lines(selfhost, _beat, dt.datetime.now(dt.timezone.utc))
+    backup_rows, _backup_line = backup_check(selfhost, dt.datetime.now(dt.timezone.utc))
+    if _backup_line:
+        _machine[-1:-1] = [_backup_line]                              # before the empty line that ends the section
     # gus_dbw's owed publishes + guard refusals: computed once, rendered in both bodies (same reason as fp).
     # The digest is sent from CI, where data/ is absent (R1938): there the lines come from the beat.
     if any(r[0] == "gus_dbw" for r in fp):
@@ -1146,18 +1364,25 @@ def main() -> None:
     else:
         _gpub = gus_dbw_beat_lines(_beat, dt.datetime.now(dt.timezone.utc))
     _gpub = list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
-    # GIANT UNITS: computed once, rendered in both bodies (same reason as fp). An unreadable rule is SAID, never a
-    # silently empty section: a desktop_lane: skip store does not refresh on the scheduled pass.
-    try:
-        from updater.health import giant_skip_held                    # noqa: PLC0415
-        _giant = giant_lane_lines(_entries, rows, dt.datetime.now(dt.timezone.utc), giant_skip_held)
-    except Exception as _ge:                                          # noqa: BLE001
-        _giant = [f"  giant units: could not be listed ({type(_ge).__name__}) - the scheduled desktop pass "
-                  f"skips every registry desktop_lane: skip source (ATTENTION); check them by hand", ""]
     # RELEASE WATCH (updater/release_watch.py, phase 1: the unctad trio): computed ONCE from the beat and this run's
     # state.db (read-only), rendered in both bodies; its per-unit verdict also rides on the stuck alarm's lines.
     _relw = release_watch_view(_beat, STATE, _gated_ids(), dt.datetime.now(dt.timezone.utc))
     _release = _relw["lines"]
+    # GIANT UNITS: computed once, rendered in both bodies (same reason as fp). An unreadable rule is SAID, never a
+    # silently empty section: a desktop_lane: skip store does not refresh on the scheduled pass. After the release watch:
+    # a new release that it saw moves the latest day.
+    try:
+        from updater.health import giant_skip_held                    # noqa: PLC0415
+        _now_g = dt.datetime.now(dt.timezone.utc)
+        _limits = exception_verdicts(_entries, rows, _now_g, giant_skip_held, selfhost is not None, _relw.get("moved"),
+                                     ok_run_times(STATE), _relw.get("held"))
+        _giant = giant_lane_lines(_entries, rows, _now_g, giant_skip_held, _limits)
+        limit_rows = exception_rows(selfhost, _limits)
+    except Exception as _ge:                                          # noqa: BLE001
+        _giant = [f"  giant units: could not be listed ({type(_ge).__name__}) - the scheduled desktop pass "
+                  f"skips every registry desktop_lane: skip source (ATTENTION); check them by hand", ""]
+        limit_rows = [] if selfhost is None else [("giant units", "RED", None, f"their latest days could not be computed "
+                                                                              f"({type(_ge).__name__})")]
     # STUCK-RUN ALARM (updater/health.py repeat_failures): computed ONCE from the runs history over its OWN read-only
     # connection, rendered FIRST in both bodies. Not read from health.json: this step runs `if: always()`, also when
     # health wrote no verdict. An unreadable input (no state.db, no runs table, no registry) is SAID, never an empty
@@ -1188,6 +1413,26 @@ def main() -> None:
                                 {e["source_id"] for e in (_entries or []) if e.get("live")})
     except Exception as _nde:                                         # noqa: BLE001
         _nodata = [f"  catalogued without data: could not be read ({type(_nde).__name__})", ""]
+    # ARE THE VALUES REAL? The value check of this job, computed once and rendered in both bodies, directly after the
+    # stuck section. An absent, old or unreadable result says DID NOT RUN; it is never an empty section.
+    try:
+        from updater.value_check import mail_word, read_local, report_lines      # noqa: PLC0415
+        _vres = read_local(os.path.dirname(STATE))
+        _vcheck = report_lines(_vres)
+        _vword = mail_word(_vres)                                   # "" only when all is measured and nothing is red
+    except Exception as _vce:                                         # noqa: BLE001
+        _vword, _vcheck = "values NOT CHECKED", [f"VALUE CHECK: DID NOT RUN ({type(_vce).__name__})."]
+    # DID A RUN CHANGE A LARGE PART OF THE OLD VALUES? (updater/revisions.py) Computed once, in both bodies.
+    try:
+        from updater.revisions import mail_lines                      # noqa: PLC0415
+        _rc = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)
+        try:
+            _changed_red, _changed = mail_lines(_rc, dt.datetime.now(dt.timezone.utc),
+                                                live_source_ids(_entries))      # no registry: said, no name
+        finally:
+            _rc.close()
+    except Exception as _rve:                                         # noqa: BLE001
+        _changed_red, _changed = False, [f"CHANGED OLD VALUES: could not be read ({type(_rve).__name__})."]
     # CSV RETRY QUEUE: computed once, rendered in both bodies. An unreadable queue is SAID, never an empty section.
     try:
         from updater.health import CSV_RETRY_BACKLOG_DAYS, csv_retry_backlog_of  # noqa: PLC0415
@@ -1274,17 +1519,17 @@ def main() -> None:
     try:
         if _hist_err:
             raise _hist_err
-        from updater.notes import STOPPED_NOTE                        # noqa: PLC0415
-        _rest = _rest + stopped_lines(_hist, _shown, STOPPED_NOTE)
-    except Exception as _se:                                          # noqa: BLE001
-        _rest = _rest + [f"  tables that stopped at the publisher: could not be read ({type(_se).__name__})", ""]
-    try:
-        if _hist_err:
-            raise _hist_err
         _noconn = no_connection_lines(_hist, _shown)
     except Exception as _nc:                                          # noqa: BLE001
         _noconn = [f"  no connection to the publisher: could not be read ({type(_nc).__name__}) - unknown this "
                    f"morning", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
+        from updater.notes import STOPPED_NOTE                        # noqa: PLC0415
+        _rest = _rest + stopped_lines(_hist, _shown, STOPPED_NOTE)
+    except Exception as _se:                                          # noqa: BLE001
+        _rest = _rest + [f"  tables that stopped at the publisher: could not be read ({type(_se).__name__})", ""]
     try:
         if _hist_err:
             raise _hist_err
@@ -1312,10 +1557,19 @@ def main() -> None:
         warn = [r for r in warn if r[0] in _live_ids]
         bad = [r for r in bad if r[0] in _live_ids]
 
-    healthy = run_status.lower() == "success" and not bad and state_err is None
+    # a pass that did not run, or a check that did not answer, is never "OK" (after T0 nothing else would say it)
+    own_rows = backup_rows + baci_attention_rows(selfhost) + limit_rows
+    healthy = (run_status.lower() == "success" and not bad and state_err is None and not own_rows and not _vword
+               and not _changed_red
+               and not any("ATTENTION" in l for l in _machine))
 
     feed = "https://econdl-api.elkassabgi.workers.dev/v1/last-updates"
     runlog = f"https://github.com/elkassabgi/econdatalibrary/actions/runs/{run_id}"
+    # who executes the live tier, in the words of the two bodies
+    never_run = ("the daily run does not execute them (AQUEDUCT_LIVE_ONLY)" if selfhost is None
+                 else "the passes do not execute them")
+    gus_from = ("from the workstation beat; this runner has no first-pass store" if selfhost is None
+                else "from the guard beat; the first-pass store could not be read")
 
     def late_mark(source_id, ts) -> str:
         """' LATE', with the route when it is not the default, else ''.
@@ -1352,7 +1606,12 @@ def main() -> None:
 
     # TWO LISTS, NO ROW DROPPED (is_in_progress above holds the rule). `warn` stays the whole set.
     _now = _dt.datetime.now(_dt.timezone.utc)
-    rotating, verdict_time, calm_off = gate_rotating(os.path.join(os.path.dirname(STATE), "health.json"), _now)
+    if selfhost is None:
+        rotating, verdict_time, calm_off = gate_rotating(os.path.join(os.path.dirname(STATE), "health.json"), _now)
+    else:
+        rotating, verdict_time, calm_off = gate_rotating(
+            os.path.join(os.path.dirname(STATE), "health.json"), _now, judged_all=True,
+            not_before=_utc(selfhost.get("started")) or _now)
     clock = retry_clock()
     if clock is None and not calm_off:
         calm_off = "the scheduler's retry clock could not be loaded"
@@ -1364,6 +1623,14 @@ def main() -> None:
     gate_note = (f"The in-progress list is off: {calm_off}. Every such row stands under Needs attention."
                  ) if calm_off else ""
     attention = [r for r in warn if r not in progress]
+    # COMPUTED ONCE, rendered in BOTH bodies, at the top of the first list: a health gate that is red or gave no answer
+    # (after T0 only). Its sources count as "need attention"; its own row does not.
+    _by_run = {r[0] for r in attention + bad}
+    gate_rows = gate_attention_rows(selfhost, os.path.join(os.path.dirname(STATE), "health.json"), _now,
+                                    _by_run | {r[0] for r in limit_rows})
+    n_attention = (len(attention) + max(0, len(gate_rows) - 1) + len(own_rows)
+                   - sum(r[0] in _by_run for r in limit_rows))                      # a source counts once
+    gate_rows = gate_rows + own_rows           # one block of rows in both bodies: what no source's last run says
     # COMPUTED ONCE, rendered in BOTH bodies (state_not_saved_note above holds the rule).
     not_saved = state_not_saved_note(os.environ.get("PULL_STATE_OUTCOME"), os.environ.get("PUSH_STATE_OUTCOME"),
                                      os.environ.get("PUSH_STATE_REFUSED"))
@@ -1373,7 +1640,9 @@ def main() -> None:
     subject = (f"econdatalibrary daily: OK — {len(ok)} sources current"
                if healthy else
                f"econdatalibrary daily: ATTENTION — run={run_status}, {len(bad)} failed, "
-               f"{len(attention)} need attention, {len(progress)} in progress")
+               f"{n_attention} need attention, {len(progress)} in progress")
+    if _vword:
+        subject = f"{_vword} · " + subject
     subject = _stuck_prefix + subject          # "K stuck (N new) · ..." when the stuck alarm has a line
 
     def stuck_mark(source_id) -> str:
@@ -1391,14 +1660,19 @@ def main() -> None:
     lines = [f"Run {run_id}: {run_status}"]
     if _stuck:                                  # FIRST, directly after the run line (never empty: see above)
         lines += _stuck + [""]
-    lines += [f"{len(ok)} ok/no_change · {len(attention)} need attention · {len(progress)} in progress · "
+    lines += _vcheck + [""] + _changed + [""]
+    lines += [f"{len(ok)} ok/no_change · {n_attention} need attention · {len(progress)} in progress · "
               f"{len(bad)} failed", ""]
     if not_saved:
         lines += ["  " + s for s in not_saved]
         lines.append("")
+    if _machine:
+        lines += ["  passes and checks on the workstation (times in UTC):"] + _machine
+    if gate_rows:
+        lines += [f"  !! {g[0]:20} {'CHECK':8} {g[1]:15} {g[3][:200]}" for g in gate_rows]
     for r in sorted(attention + bad, key=lambda x: (kind_of(x[4])[0], x[0])):
         lines.append(f"  !! {r[0]:20} {kind_of(r[4])[1]:8} {r[1]:15} tried={tried_age(r[5]):>8}{late_mark(r[0], r[5]):<13}{stuck_mark(r[0])}  err={str(r[4] or '')[:72]}")
-    if attention or bad:
+    if gate_rows or attention or bad:
         lines.append("")
     if _dcrash:                                 # directly below the attention rows
         lines += ["  " + s for s in _dcrash] + [""]
@@ -1421,8 +1695,7 @@ def main() -> None:
         lines.append("")
     if dormant:
         lines.append(f"  ({len(dormant)} source(s) not in the live tier, excluded from the "
-                     f"counts above — the daily run does not execute them "
-                     f"(AQUEDUCT_LIVE_ONLY), so their status cannot change: "
+                     f"counts above — {never_run}, so their status cannot change: "
                      f"{', '.join(sorted(r[0] for r in dormant))})")
         lines.append("")
 
@@ -1441,7 +1714,7 @@ def main() -> None:
             lines += _gpub
             lines.append("")
     elif _gpub:
-        lines.append("  gus_dbw and cbs_nl (from the workstation beat; this runner has no first-pass store):")
+        lines.append(f"  gus_dbw and cbs_nl ({gus_from}):")
         lines += _gpub
         lines.append("")
     lines += _paused
@@ -1480,7 +1753,8 @@ def main() -> None:
         except (ValueError, TypeError):
             _proj = ""
         lines.append(f"     {r[0]:20} {r[1]:15} data through {r[2] or '—'}{_proj}")
-    lines += ["", f"Live freshness feed: {feed}", f"Run log: {runlog}"]
+    lines += ["", f"Live freshness feed: {feed}",
+              f"Run log: {runlog}" if selfhost is None else "Run logs: logs/daily_gate_*.log on the workstation"]
     body = chr(10).join(lines)
 
     # ---- HTML (the real email) ----
@@ -1517,6 +1791,15 @@ def main() -> None:
     if _dcrash:                                 # its own box, above the counts too
         not_saved_html += warn_box(_dcrash)
 
+    # the same lines as the text body; it stands above the lists, because a pass that did not run explains them
+    machine_html = ""
+    if _machine:
+        machine_html = ("<h3 style='font-family:Georgia,serif;font-size:15px;margin:6px 0 6px;'>Passes and checks on "
+                        "the workstation (times in UTC)</h3><pre style='margin:0 0 12px;padding:8px 11px;background:"
+                        "#f9fafb;border:1px solid #e5e7eb;border-radius:8px;font-size:12px;white-space:pre-wrap;'>"
+                        + chr(10).join(f"<b style='color:{red};'>{esc(l.strip())}</b>" if "ATTENTION" in l
+                                       else esc(l.strip()) for l in _machine if l.strip()) + "</pre>")
+
     notes_html = ""
     if _never:
         notes_html += _note(f"<b style='color:{amber};'>{esc(_never)}</b>")
@@ -1528,7 +1811,7 @@ def main() -> None:
     if dormant:
         notes_html += _note(
             f"<b>{len(dormant)}</b> source(s) not in the live tier, excluded from the counts "
-            f"above — the daily run does not execute them (AQUEDUCT_LIVE_ONLY), so their status "
+            f"above — {never_run}, so their status "
             f"cannot change: {esc(', '.join(sorted(r[0] for r in dormant)))}")
     if fp:
         _rows = ""
@@ -1547,7 +1830,7 @@ def main() -> None:
                  else f"{esc(l.strip())}<br>") for l in _gpub))
     elif _gpub:
         notes_html += _note(
-            "<b>gus_dbw and cbs_nl</b> — from the workstation beat (this runner has no first-pass store):<br>" + "".join(
+            f"<b>gus_dbw and cbs_nl</b> — {gus_from}:<br>" + "".join(
                 (f"<b style='color:{amber};'>{esc(l.strip())}</b><br>" if "ATTENTION" in l
                  else f"{esc(l.strip())}<br>") for l in _gpub))
     if _paused:
@@ -1555,8 +1838,8 @@ def main() -> None:
             esc(l.strip()) for l in _paused if l.strip()))
     if _giant:
         notes_html += _note("<b>giant units</b><br>" + "<br>".join(
-            f"<b style='color:{amber};'>{esc(l.strip())}</b>" if "ATTENTION" in l else esc(l.strip())
-            for l in _giant if l.strip()))
+            f"<b style='color:{red if '(RED)' in l else amber};'>{esc(l.strip())}</b>"
+            if "(RED)" in l or "ATTENTION" in l else esc(l.strip()) for l in _giant if l.strip()))
     if _ended:                                  # the HTML body
         notes_html += _note("<br>".join(esc(l.strip()) for l in _ended if l.strip()))
     if _nodata:                                 # the same lines as the text body
@@ -1609,6 +1892,13 @@ def main() -> None:
         progress_html = (f"<div style='font-size:12px;color:{red};margin:14px 0 6px;'>"
                          f"{esc(gate_note)}</div>")
     attention_rows = ""
+    if gate_rows:                               # the same rows as the text body, first in the first list
+        for _g in gate_rows:
+            attention_rows += (
+                "<tr>" + "".join(
+                    f'<td style="padding:7px 10px;border-top:1px solid #e5e7eb;font-size:13px;{_st}">{esc(_v)}</td>'
+                    for _v, _st in ((_g[0], "font-weight:700;"), (_g[1], f"color:{red};font-weight:600;"), (_g[2], ""),
+                                    ("check", f"color:{grey};"), (_g[3][:200], f"color:{grey};"))) + "</tr>")
     for r in sorted(attention + bad, key=lambda x: (kind_of(x[4])[0], x[0])):
         color = red if r in bad else amber
         attention_rows += (
@@ -1661,8 +1951,19 @@ def main() -> None:
                       "border-radius:8px;font-size:12px;white-space:pre-wrap;'>"
                       + esc(chr(10).join(l.strip() for l in _stuck[1:] if l.strip())) + "</pre>")
 
+    values_html = ("<pre style='margin:0 0 12px;padding:8px 11px;background:"
+                   + ("#f0fdf4;border:1px solid #bbf7d0" if not _vword else "#fef2f2;border:1px solid #fecaca")
+                   + ";border-radius:8px;font-size:12px;white-space:pre-wrap;'>"
+                   + esc(chr(10).join(_vcheck)) + "</pre>"
+                   + "<pre style='margin:0 0 12px;padding:8px 11px;background:"
+                   + ("#fef2f2;border:1px solid #fecaca" if _changed_red else "#f8fafc;border:1px solid #e2e8f0")
+                   + ";border-radius:8px;font-size:12px;white-space:pre-wrap;'>"
+                   + esc(chr(10).join(_changed)) + "</pre>")
+
     banner_color = green if healthy else red
     banner_word = "All systems normal" if healthy else "Needs attention"
+    runlog_html = (f'<a href="{runlog}" style="color:#1d4ed8;">Run log</a>' if selfhost is None
+                   else "Run logs: logs/daily_gate_*.log on the workstation")
     html_doc = f"""<!doctype html><html><body style="margin:0;padding:0;background:#f4f5f7;">
 <div style="max-width:680px;margin:0 auto;padding:18px;font-family:-apple-system,'Segoe UI',Roboto,Arial,sans-serif;color:#111827;">
   <div style="background:{ink};border-radius:12px 12px 0 0;padding:18px 22px;">
@@ -1675,10 +1976,12 @@ def main() -> None:
   <div style="background:#fff;border:1px solid #e5e7eb;border-top:none;border-radius:0 0 12px 12px;padding:20px 22px;">
     {not_saved_html}
     <table role="presentation" cellspacing="8" style="border-collapse:separate;margin:0 auto 14px;"><tr>
-      {chip(len(ok), "current", green)}{chip(len(progress), "in progress", grey)}{chip(len(attention), "need attention", amber)}{chip(len(bad), "failed", red)}
+      {chip(len(ok), "current", green)}{chip(len(progress), "in progress", grey)}{chip(n_attention, "need attention", amber)}{chip(len(bad), "failed", red)}
     </tr></table>
+    {machine_html}
     {stuck_html}
-    {"<h3 style='font-family:Georgia,serif;font-size:15px;margin:14px 0 6px;color:" + red + ";'>Needs attention</h3><table role='presentation' width='100%' style='border-collapse:collapse;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;'><tr><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Source</th><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Status</th><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Data through</th><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Last tried</th><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Detail</th></tr>" + attention_rows + "</table>" if (attention or bad) else ""}
+    {values_html}
+    {"<h3 style='font-family:Georgia,serif;font-size:15px;margin:14px 0 6px;color:" + red + ";'>Needs attention</h3><table role='presentation' width='100%' style='border-collapse:collapse;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;'><tr><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Source</th><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Status</th><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Data through</th><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Last tried</th><th align='left' style='padding:7px 10px;font-size:11px;color:" + grey + ";text-transform:uppercase;'>Detail</th></tr>" + attention_rows + "</table>" if (gate_rows or attention or bad) else ""}
     {progress_html}
     {notes_html}
     {notices_html}
@@ -1691,7 +1994,7 @@ def main() -> None:
     </table>
     <p style="margin:18px 0 0;font-size:12.5px;color:{grey};line-height:1.6;">
       <a href="{feed}" style="color:#1d4ed8;">Live freshness feed</a> ·
-      <a href="{runlog}" style="color:#1d4ed8;">Run log</a><br>
+      {runlog_html}<br>
       Dates only advance when observations were actually fetched — far-future dates are
       legitimate forecast datasets (e.g. WEO projections). Failures show here until fixed, never hidden.
     </p>
@@ -1722,13 +2025,14 @@ def main() -> None:
         from core.status_mail import send_status_mail
     except Exception as e:  # noqa: BLE001 - a mail fault must not flip the run
         print(f"[digest] email FAILED: cannot load the mail module ({type(e).__name__})", flush=True)
-        return
+        return None if selfhost is None else "failed"
     path = send_status_mail(subject, body, html_doc, sender=FROM, to=TO,
                             user_agent="econdatalibrary-digest/1.0",
                             log=lambda m: print(f"[digest] {m}", flush=True))
     if path in ("skipped", "failed"):
         print(f"[digest] email {path.upper()} (run status is still governed by the health gate, "
               f"not the email)", flush=True)
+    return None if selfhost is None else path          # None: the workflow step's exit code stays 0
 
 
 if __name__ == "__main__":

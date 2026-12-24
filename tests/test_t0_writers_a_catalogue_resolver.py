@@ -79,7 +79,7 @@ def spy(monkeypatch):
 
 
 @pytest.fixture
-def cut(tmp_path, monkeypatch):
+def cut(tmp_path, monkeypatch, live_checkout):
     """After T0, with the build at `build` and the lock file in the temporary folder."""
     def go(build):
         monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))

@@ -21,7 +21,7 @@ import sys
 from collections import Counter
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
-from core import coverage_dates
+from core import coverage_dates, cutover
 from . import config, registry
 from .error_text import no_request_query
 from .calendars import closed_test, daily_data_clock, holiday_test, weekends_open
@@ -412,7 +412,7 @@ def _stuck_succ_age(store, sid, entry, units, succ_age, now):
 
 def giant_skip_held(entry: dict) -> bool:
     """Is this a registry `desktop_lane: skip` source? The scheduled desktop pass never attempts it
-    (orchestrate._giant_lane_skip), so its store does not refresh and no current route can finish a turn: it is
+    (orchestrate._giant_lane_skip), so its store does not refresh: it is
     HELD at ATTENTION or worse, never OK or ROTATING, whatever its state rows say (review AR-467 C4). One rule
     for the health gate and the digest. A `desktop_lane: last` source is still attempted and is not held."""
     return (entry or {}).get("desktop_lane") == "skip"
@@ -1820,10 +1820,12 @@ def assess(store=None) -> dict:
             # HELD, never green (see giant_skip_held): the reason PREPENDED like the owed notes because it
             # changes the verdict; a worse verdict (RED-*) stands.
             _age = "never" if succ_age is None else f"{succ_age:.0f}d ago"
+            # after T0 no cloud writer clamps -Only; the latest day is in the daily mail (send_digest.exception_verdicts)
+            _route = ("its latest day and the reason are in the giant units section of the daily mail" if cutover.is_cut_over()
+                      else "no current route can finish a turn (-Only is clamped and hard-stopped like the nightly pass)")
             attention = [
                 f"GIANT SKIP (registry desktop_lane: skip): the scheduled desktop pass does not attempt {sid}, "
-                f"so its store does not refresh (last success {_age}); no current route can finish a turn "
-                f"(-Only is clamped and hard-stopped like the nightly pass). Exit: "
+                f"so its store does not refresh (last success {_age}); {_route}. Exit: "
                 f"{e.get('desktop_lane_exit') or 'NOT DECLARED'}"] + list(attention)
             if health in ("OK", "ROTATING"):
                 health = "ATTENTION"
@@ -1965,7 +1967,16 @@ def assess(store=None) -> dict:
             "attention": [csv_drain_crash_text(crashed[CSV_DRAIN_ALL], retry_q)], "csv_drain_crash_hold": True,
         })
 
-    order = {"RED-SLA": 0, "RED-DATA": 1, "RED-UNRUN": 2, "ATTENTION": 3, "PENDING": 4,
+    # ARE THE VALUES REAL? (updater/value_check.py, run just before this in the daily job.) A source whose changed
+    # files have rows without values, lost values, or nothing new for longer than its publisher's rhythm is
+    # RED-VALUE. "Nobody looked" is reported apart and fails the cloud gate: it is not a good answer.
+    try:
+        from .value_check import apply_to_health                         # noqa: PLC0415
+        value_note = apply_to_health(rows, config.STATE_DIR, now)
+    except Exception as _ve:                                             # noqa: BLE001
+        value_note = f"VALUE CHECK: DID NOT RUN ({type(_ve).__name__})."
+
+    order = {"RED-SLA": 0, "RED-VALUE": 0, "RED-DATA": 1, "RED-UNRUN": 2, "ATTENTION": 3, "PENDING": 4,
              "PAUSED": 5, "ROTATING": 6, "OK": 7}
     rows.sort(key=lambda r: (order.get(r["health"], 9), r["source"]))
     summary = {}
@@ -1980,7 +1991,7 @@ def assess(store=None) -> dict:
             # stored numbers that became empty, and series without a published number: shown, no verdict changes
             "value_lines": values,
             "sla_tolerance_periods": SLA_TOLERANCE, "summary": summary, "sources": rows,
-            "repeat_failures": stuck_summary}
+            "repeat_failures": stuck_summary, "value_check": value_note}
 
 
 def gate_failures(report: dict) -> list[str]:
@@ -2010,7 +2021,7 @@ def gate_failures(report: dict) -> list[str]:
     This is deliberately NOT silence: main() prints every source it declined to judge
     under a heading saying so, because "we cannot see this from here" is a different
     statement from "this is fine", and only one of them is true."""
-    bad = ("RED-SLA", "RED-DATA", "RED-UNRUN", "ATTENTION", "PENDING")
+    bad = ("RED-SLA", "RED-VALUE", "RED-DATA", "RED-UNRUN", "ATTENTION", "PENDING")
     # NOT YET A GATE: a row held at ATTENTION by the CSV-RETRY BACKLOG alone (csv_retry_backlog_hold) is shown in
     # the table, the summary, health.json and the digest, but does not fail this gate (CSV_RETRY_BACKLOG_DAYS). The same
     # for a crash of the csv retry drain (csv_drain_crash_hold).
@@ -2083,6 +2094,10 @@ def route_silence(report: dict) -> "list[str]":
       * the route must have succeeded at some point. A route where nothing has EVER succeeded
         is unconfigured, not silent, and would otherwise be permanently red from day one.
     """
+    # AFTER T0 THERE IS ONE ROUTE: this machine runs every source and gate_failures judges each one by name, so no
+    # route is left that "runs elsewhere". (An entry without run_location reads as the cloud's, which no longer runs.)
+    if execution_location() == "local" and cutover.is_cut_over():
+        return []
     now = datetime.now(timezone.utc)
     routes: dict = {}
     for r in report["sources"]:
@@ -2128,7 +2143,7 @@ def route_silence(report: dict) -> "list[str]":
     return out
 
 
-_KNOWN_ARGS = {"--json", "--red", "--fail-past-2x-sla", "--stuck"}
+_KNOWN_ARGS = {"--json", "--red", "--fail-past-2x-sla", "--stuck", "--read-only"}
 
 
 def stuck_cli(now=None) -> list:
@@ -2157,7 +2172,9 @@ def main():
         for line in stuck_cli():
             print(line)
         return
-    report = assess()
+    # --read-only (tools/selfhost/run_daily_gate.ps1): state.db is opened mode=ro, so the gate neither needs the writer
+    # lock nor waits for a pass that holds it. health.json, this module's own file, is still written.
+    report = assess(StateStore.read_only()) if "--read-only" in sys.argv else assess()
     config.ensure_dirs()
     out = os.path.join(config.STATE_DIR, "health.json")
     with open(out, "w", encoding="utf-8") as f:
@@ -2173,7 +2190,7 @@ def main():
         for line in report["value_lines"]:
             print(line)
     red_only = "--red" in sys.argv
-    bad = ("RED-SLA", "RED-DATA", "RED-UNRUN", "ATTENTION")
+    bad = ("RED-SLA", "RED-VALUE", "RED-DATA", "RED-UNRUN", "ATTENTION")
     print(f"=== Aqueduct health  {report['generated_utc']}  ===")
     print("summary:", json.dumps(report["summary"]))
     print(f"{'HEALTH':<13} {'SOURCE':<18} {'CAD':<9} {'succ_age':>8} {'ran':>6} {'obs_age':>8}  newest_obs  notes")
@@ -2236,6 +2253,11 @@ def main():
             print(f"\nCATALOGUED WITHOUT DATA ({len(ndh)} source(s), live or not: ATTENTION until a person decides):")
             for r in ndh:
                 print(f"  {r['source']:<36} {r['no_data_hold']['text']}")
+        if report.get("value_check"):
+            print(f"\n{report['value_check']}")
+            from core import cutover                                 # noqa: PLC0415
+            if here == "cloud" or cutover.is_cut_over():             # after the move there is no cloud run
+                fails.append("NO-VALUES-VERDICT  the value check (line above)")
         held = [r for r in report["sources"] if r.get("csv_retry_backlog_hold")]
         if held:
             print(f"\nCSV-RETRY BACKLOG ({len(held)} source(s) held at ATTENTION by it alone; shown, NOT gated yet):")

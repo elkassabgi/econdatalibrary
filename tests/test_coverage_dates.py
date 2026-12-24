@@ -22,6 +22,7 @@ from core import catalog_path as cp  # noqa: E402
 from core import coverage_dates as cd  # noqa: E402
 from core import cutover  # noqa: E402
 from updater import derive, orchestrate  # noqa: E402
+from updater.errors import DefinitiveError, TransientError  # noqa: E402
 from updater.state import StateStore  # noqa: E402
 from updater.strategies.base import Result  # noqa: E402
 from test_drain_retry_on_no_change import SRC, _ids, _Strategy, rig  # noqa: E402,F401 - rig is a fixture
@@ -210,6 +211,93 @@ def test_a_state_that_cannot_be_written_keeps_the_dates_in_memory(live, monkeypa
     assert _dates(live.db)[_ids(1)[0]] == ("2026-01-01", "2026-01-01") and cd._noted == {}
 
 
+def _pass_that_ends_with_a_dead_state(live, how):
+    """The last booking of the pass fails, so the date is only in memory when the pass ends."""
+    @cd.of_a_pass
+    def run():
+        cd.bind(live.state)
+        cd.note(_ids(1)[0], b"obs_date\n2026-01-01\n")
+        live.state.close()                                               # the planted fault
+        cd.flush(live.state, live.db)
+        assert _ids(1)[0] in cd._noted, "the control: it is in memory only"
+        if how == "raises":
+            raise KeyError("of the pass")
+        return "result"
+    return run
+
+
+@pytest.mark.parametrize("how", ["ends", "raises"])
+def test_a_closed_state_at_the_last_booking_loses_no_date(live, capsys, how):
+    run = _pass_that_ends_with_a_dead_state(live, how)
+    if how == "raises":
+        with pytest.raises(KeyError):
+            run()
+    else:
+        assert run() == "result"
+    assert "booked with a new connection" in capsys.readouterr().out and cd._store is None and cd._noted == {}
+    again = StateStore(live.state.path)
+    try:
+        assert again.coverage_owed() == {_ids(1)[0]: ("2026-01-01", "2026-01-01")}
+        cd.flush(again, live.db)                                         # the next pass pays it
+    finally:
+        again.close()
+    assert _dates(live.db)[_ids(1)[0]] == ("2026-01-01", "2026-01-01")
+
+
+@pytest.mark.parametrize("how, end", [("ends", SystemExit), ("raises", KeyError)])
+def test_dates_that_no_connection_can_book_fail_the_pass_and_are_named(live, monkeypatch, capsys, how, end):
+    def no(*a):
+        raise sqlite3.OperationalError("disk full")
+    monkeypatch.setattr(StateStore, "book_coverage", no)
+    with pytest.raises(end):
+        _pass_that_ends_with_a_dead_state(live, how)()
+    said = capsys.readouterr().out
+    assert f"LOST {_ids(1)[0]}" in said and "disk full" in said and "repair_catalogue_dates.py" in said
+    assert cd._store is None and cd._noted == {}
+
+
+@pytest.mark.parametrize("fault, code", [
+    (None, 0), (TransientError("503"), 0), (DefinitiveError("0 rows"), 0), (KeyError("x"), 0), ("dates lost", 1)])
+def test_a_source_that_fails_ends_the_updater_with_0_and_lost_dates_with_1(live, monkeypatch, fault, code):
+    """The daily mail says ATTENTION for a code that is not 0 (updater/desktop_passes.py EXIT_MEANS): a source that fails
+    has its own line and must not make that line red each day. The real updater/run.py main and the real run_once."""
+    from updater import run
+    fails = isinstance(fault, Exception)
+
+    class Planted(_Strategy):
+        def run(self, unit, since=None):
+            if fails:
+                raise fault
+            return super().run(unit, since)
+    monkeypatch.setattr(orchestrate, "get_strategy", lambda name: Planted(
+        "v2", Result(status="ok", obs=3, series_cursors={s.split(":", 1)[1]: "2026-01-01" for s in _ids(3)}), "v2"))
+    if fault == "dates lost":
+        def no(*a):
+            raise sqlite3.OperationalError("disk full")
+        monkeypatch.setattr(StateStore, "book_coverage", no)
+    real, got = orchestrate.run_once, []
+
+    def once(**kw):
+        got.append(real(store=live.state, blob=live.blob, **kw))
+        return got[-1]
+    monkeypatch.setattr(orchestrate, "run_once", once)
+    monkeypatch.setattr(sys, "argv", ["run.py", "--source", SRC])
+    if code:
+        with pytest.raises(SystemExit) as end:
+            run.main()
+        assert "RUN FAILURE" in str(end.value.code), "a text: Python prints it and ends with code 1"
+    else:
+        run.main()
+        [[(_key, status)]] = got
+        assert (status in ("ok", "no_change")) is (not fails), "the control: the source failed"
+
+
+def test_a_real_pass_lets_its_store_go(live):
+    """An earlier test closed the store of its pass; the next booking in this process met it (GitHub, PR 477)."""
+    live.run()
+    assert cd._store is None and orchestrate.run_once.__wrapped__
+
+
 # ---- who keeps the dates: one test for each kind of caller -----------------------------------------------------
 
 def test_a_caller_without_a_store_is_refused_before_the_first_put(live):
@@ -289,6 +377,28 @@ def test_a_refused_id_is_kept_counted_and_released(live, capsys):
     assert live.state.coverage_refused_counts() == {} and _dates(live.db)[a][1] == "2026-06-30"
 
 
+def test_dates_owed_for_more_than_two_nights_are_attention_with_their_age(live):
+    from updater import send_digest as sd
+    now = dt.datetime.now(dt.timezone.utc)
+
+    def first(at):
+        return sd.coverage_lines(live.state.path, at)[0]
+    a, b, _c = _ids(3)
+    assert "ATTENTION" not in first(now + dt.timedelta(days=99)), "nothing is owed"
+    live.state.book_coverage({a: OLD}, {})
+    assert "1 owed" in first(now + dt.timedelta(hours=47)) and "ATTENTION" not in first(now + dt.timedelta(hours=47))
+    late = first(now + dt.timedelta(days=5))
+    assert "(ATTENTION) 1 of the owed wait longer than 2 nights, the oldest 5.0 days" in late
+    live.state.db.execute("UPDATE coverage_owed SET noted_utc=?", ((now - dt.timedelta(days=3)).isoformat(),))
+    live.state.db.commit()
+    live.state.book_coverage({a: ("2000-01-01", "2026-01-01"), b: OLD}, {})       # the next night books it again
+    assert live.state.coverage_owed()[a] == ("2000-01-01", "2026-01-01"), "the newest dates"
+    assert "2 owed" in first(now) and "(ATTENTION) 1 of the owed" in first(now) and "oldest 3.0 days" in first(now)
+    live.state.db.execute("UPDATE coverage_owed SET noted_utc=NULL")
+    live.state.db.commit()
+    assert "(ATTENTION) 2 of the owed" in first(now) and "for an unknown time" in first(now)
+
+
 # ---- what is not written ---------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("old,new,refused", [
@@ -349,7 +459,7 @@ def test_no_list_no_write(tmp_path, monkeypatch):
 # ---- the real T0 -----------------------------------------------------------------------------------------------
 
 @pytest.fixture
-def t0(tmp_path, monkeypatch):
+def t0(tmp_path, monkeypatch, live_checkout):
     db = _catalogue(tmp_path / "catalog.db", {"zz:A": OLD})
     monkeypatch.setattr(cp, "CHECKOUT_PATH", db)
     monkeypatch.setattr(cp, "BUILD_PATH", db)
