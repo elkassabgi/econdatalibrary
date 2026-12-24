@@ -345,8 +345,9 @@ async function scopedSearch(db: D1Database, src: string, q: string, whSrc: reado
   if (parts && size !== null && size <= PARTS_SOURCE_MAX) {
     // The other names first, when the whole source can still be read after them: that read must not be cut for them.
     const room = ROWS_PER_MATCH * (SCOPED_INDEX_CAP + 1) + size + PARTS_SLICE;
-    const expr = plain && budget.fits(room) ? otherNamesExpr(plain, null) : null;
-    const more = expr ? await index(expr) : { rows: [], complete: true };
+    const expr = plain ? otherNamesExpr(plain, null) : null;
+    // Without that room they are not looked for, and the answer is not a complete one.
+    const more = expr && budget.fits(room) ? await index(expr) : { rows: [], complete: !expr };
     const ids: string[] = [];
     let from = lo, ended = false;
     while (!ended && ids.length <= PARTS_MATCH_CAP && budget.take(PARTS_SLICE)) {

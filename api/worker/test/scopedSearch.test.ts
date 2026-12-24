@@ -262,6 +262,19 @@ test("one budget holds for every form of a search: what the statements may read 
   assert.equal(partPatterns("a b c d e f g h i"), null);
 });
 
+test("a country's other names that were not looked for: never an exact zero", async () => {
+  const q = "source=large&q=" + encodeURIComponent("qqqq britain");
+  const all = await ask(q);
+  assert.deepEqual([all.status, all.body.total, all.body.total_is_lower_bound], [200, 0, undefined], "control: with room for them, zero is exact");
+  PRIMARY.exec(`UPDATE source_counts SET n = ${PARTS_SOURCE_MAX} WHERE source_id = 'large'`);
+  try {
+    const r = await ask(q);
+    assert.deepEqual([r.status, r.body.error], [400, "search_too_broad"]);
+    const plain = await ask("source=large&q=qqqq");
+    assert.deepEqual([plain.status, plain.body.total], [200, 0], "control: no country in the words, nothing was left out");
+  } finally { PRIMARY.exec(`UPDATE source_counts SET n = ${BIG} WHERE source_id = 'large'`); }
+});
+
 test("matchSmall and words", () => {
   assert.deepEqual(words("Québec, CPI-U 16+"), ["quebec", "cpi", "u", "16"]);
   const rows = BLS.map(([series_id, title, geography]) => ({ series_id, title, geography }));
