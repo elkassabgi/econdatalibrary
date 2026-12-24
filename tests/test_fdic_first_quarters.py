@@ -41,6 +41,8 @@ def go(tmp_path, monkeypatch):
 
 def _bank(filters):
     if "TO" in filters:
+        if not "19860401" <= filters[-9:-1] <= "19860630":
+            return []
         return [{"CERT": 7, "REPDTE": "19860630", "ASSET": 90, "DEP": None}]
     return [{"CERT": 7, "REPDTE": filters[-8:], "ASSET": int(filters[-8:]), "DEP": None}]
 
@@ -48,13 +50,13 @@ def _bank(filters):
 def test_the_missing_quarters_come_once(go):
     _store(go.path, ("CERT=7:ASSET", dt.date(1986, 3, 31), 80.0))
     r, got = go(_bank)
-    assert [a[-8:] for a in go.asked[1:]] == OLD
+    assert [a[-8:] for a in go.asked if "TO" not in a] == OLD
     assert got == {("CERT=7:ASSET", q): float(q) for q in OLD} | {("CERT=7:ASSET", "19860331"): 80.0,
                                                                  ("CERT=7:ASSET", "19860630"): 90.0}
     assert r.status == "ok" and r.series_cursors == {"CERT=7:ASSET": "1986-06-30"}
     go.asked.clear()
     r, again = go(_bank)
-    assert len(go.asked) == 1 and again == got
+    assert not [a for a in go.asked if "TO" not in a] and again == got
 
 
 def test_one_failed_quarter_merges_none_and_is_asked_again(go):
@@ -81,8 +83,10 @@ def _web(monkeypatch, *answers):
     left, urls = list(answers), []
 
     def get(url, params=None, **kw):
-        urls.append((url, params["offset"]))
+        urls.append((url, params["filters"], params["offset"]))
         a = left.pop(0) if len(left) > 1 else left[0]
+        if callable(a):
+            a = a(params)
         if isinstance(a, Exception):
             raise a
         return types.SimpleNamespace(status_code=a if isinstance(a, int) else 200, json=lambda: a)
@@ -98,7 +102,9 @@ def _page(total, *banks):
 
 @pytest.mark.parametrize("second,say", [
     (503, "none kept"), (404, "none kept"), (requests.ConnectionError("x"), "none kept"),
-    ({"meta": {"total": 3}, "data": []}, "none kept"), ({"data": [{"data": {"CERT": 3}}]}, "no meta.total")])
+    ({"meta": {"total": 3}, "data": []}, "none kept"), (_page(4, 3), "total changed"),
+    (_page(3, 2), "came twice"),                                       # bank 3 is missing, the count is right
+    ({"data": [{"data": {"CERT": 3}}]}, "no meta.total")])
 def test_a_page_set_that_breaks_in_the_middle_keeps_nothing_and_says_so(go, monkeypatch, second, say):
     _store(go.path, ("CERT=1:ASSET", dt.date(1984, 3, 31), 80.0))
     _web(monkeypatch, _page(3, 1, 2), second)
@@ -123,6 +129,16 @@ def test_a_pass_without_an_answer_is_an_error_not_no_change(go, monkeypatch, ans
 def test_a_quiet_pass_stays_no_change_and_asks_the_new_address(go, monkeypatch):
     _store(go.path, ("CERT=1:ASSET", dt.date(1984, 6, 30), 90.0), ("CERT=1:ASSET", dt.date(1984, 3, 31), 80.0),
            ("CERT=2:ASSET", dt.date(1984, 6, 30), 90.0))
-    urls = _web(monkeypatch, 503, _page(2, 1), _page(2, 2))             # one bad try, then two good pages
+
+    def fdic(p):                                                       # two pages in the one quarter that has data
+        return _page(2, 1 + p["offset"]) if "[19840401 TO 19840630]" in p["filters"] else _page(0)
+    urls = _web(monkeypatch, 503, fdic)                                 # one bad try, then good ones
     assert m.update(None, None).status == "no_change"
-    assert urls == [("https://api.fdic.gov/banks/financials", o) for o in (0, 0, 1)]
+    assert {u for u, _, _ in urls} == {"https://api.fdic.gov/banks/financials"}
+    assert [o for _, q, o in urls if "19840630]" in q] == [0, 1]
+
+
+def test_the_window_is_asked_in_whole_quarters_without_a_gap():
+    got = m._quarters_of(dt.date(2025, 11, 12), dt.date(2026, 4, 1))
+    assert got == [(dt.date(2025, 11, 12), dt.date(2025, 12, 31)), (dt.date(2026, 1, 1), dt.date(2026, 3, 31)),
+                   (dt.date(2026, 4, 1), dt.date(2026, 4, 1))]

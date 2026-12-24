@@ -88,6 +88,7 @@ def fetch_all_pages(endpoint: str, fields: list[str], filters: str = "",
     records than its own total: a short answer must never look like a complete one, so no page is kept."""
     rows = []
     offset = 0
+    first_total = None
     params = {
         "fields": ",".join(fields),
         "limit": PAGE,
@@ -111,6 +112,10 @@ def fetch_all_pages(endpoint: str, fields: list[str], filters: str = "",
         if total is None:
             raise RuntimeError(f"{endpoint}: the answer at offset {offset:,} has no meta.total")
         total = int(total)
+        if first_total not in (None, total):
+            raise RuntimeError(f"{endpoint}: the total changed from {first_total:,} to {total:,} between two "
+                               f"pages; none kept")
+        first_total = total
         if not data:
             if offset < total:
                 raise RuntimeError(f"{endpoint}: {offset:,} of {total:,} records, then an empty page; none kept")

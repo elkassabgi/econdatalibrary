@@ -66,11 +66,23 @@ def _quarters_before(first: dt.date) -> list[dt.date]:
     return [q for q in ends if q < first]
 
 
+def _quarters_of(start: dt.date, end: dt.date) -> list[tuple[dt.date, dt.date]]:
+    """(first day, last day) of each calendar quarter from `start` to `end`."""
+    out = []
+    while start <= end:
+        y, m = start.year, (start.month + 2) // 3 * 3 + 1          # the month after this quarter
+        nxt = dt.date(y + (m > 12), (m - 1) % 12 + 1, 1)
+        out.append((start, min(end, nxt - dt.timedelta(days=1))))
+        start = nxt
+    return out
+
+
 def _fetch(filt: str) -> tuple[list, list, list]:
     """(keys, dates, values) of all records of one REPDTE filter."""
     rows = [r.get("data", r)                 # the API wraps each record in {"data": {...}}
             for r in ig.fetch_all_pages("financials", ig.FINANCIAL_FIELDS, filters=filt, sort_by="CERT")]
-    # CERT is not unique over several quarters, so the pages could overlap and leave a record out.
+    # CERT is unique in one quarter only, and the API sorts by no unique field (sort_by=ID: HTTP 400).
+    # Over several quarters two pages can overlap and leave a record out while the count is right.
     if len({(r.get("CERT"), r.get("REPDTE")) for r in rows}) != len(rows):
         raise RuntimeError(f"{filt}: a bank and quarter came twice, so another one can be missing")
     keys, dates, vals = [], [], []
@@ -106,17 +118,19 @@ def update(unit, since) -> Result:
     first, last = _stored_range(path)
     today = dt.date.today()
     start = (last - dt.timedelta(days=LOOKBACK_DAYS)) if last else dt.date(ig.FIRST_YEAR, 1, 1)
-    filt = f"REPDTE:[{start.strftime('%Y%m%d')} TO {today.strftime('%Y%m%d')}]"
 
+    keys, dates, vals = [], [], []
     try:
-        keys, dates, vals = _fetch(filt)
+        for a, b in _quarters_of(start, today):                    # each quarter alone: see _fetch
+            k, d, v = _fetch(f"REPDTE:[{a:%Y%m%d} TO {b:%Y%m%d}]")
+            keys += k; dates += d; vals += v
     except ig.AddressGone as e:
         raise DefinitiveError(f"fdic: the address is dead or moved; stored data kept: {e}")
     except Exception as e:
         raise TransientError(f"fdic: window fetch failed: {e}")
     if not keys:
-        raise DefinitiveError(f"fdic: the answer for {filt} has no values, but the window has quarters that we "
-                              f"hold (last {last}); stored data kept")
+        raise DefinitiveError(f"fdic: the answers for {start} to {today} have no values, but we hold quarters "
+                              f"of that time (last {last}); stored data kept")
 
     old_k, old_d, old_v = [], [], []
     quarters = _quarters_before(first) if first else []
