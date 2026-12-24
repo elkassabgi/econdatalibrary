@@ -292,9 +292,10 @@ def test_a_heavy_pass_an_unknown_id_and_an_empty_list_are_refused(rig):
     assert rig.run("--rewrite") == 2 and rig.put == {} and rig.owed()
 
 
-def test_the_other_clear_tool_refuses_eia_and_health_names_this_one(rig, monkeypatch):
+def test_the_other_clear_tool_refuses_eia_and_health_names_this_one(rig, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", "--source", "eia", "--clear-owed-only"])
     assert derive_csv_bulk.main() == 2 and rig.owed()
+    assert "by tools/derive_eia_tables.py --rewrite" in capsys.readouterr().out, "not a refusal for another reason"
     st = StateStore()
     try:
         row = next(r for r in health.assess(store=st)["sources"] if r["source"] == "eia")

@@ -265,6 +265,18 @@ def test_3f_a_failed_pull_keeps_the_debt(imf, monkeypatch):
     assert imf.turn() == ("ok", {A})
 
 
+def test_3g_killed_between_the_merge_and_the_hand_over(imf, monkeypatch):
+    imf.data[(A, D1)] = 2.0
+
+    def die(*_a):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(M, "_carry_dims_sidecar", die)                 # the first step after the merge
+        with pytest.raises(KeyboardInterrupt):
+            imf.fetch()
+    assert imf.turn() == ("ok", {A}), "the mark names the key as soon as the merge is done"
+
+
 # ---- 4. the switch from the unmeasured code (ledger R1766) ------------------------------------------------------
 
 @pytest.fixture
