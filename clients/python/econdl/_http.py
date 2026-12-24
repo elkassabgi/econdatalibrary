@@ -296,7 +296,10 @@ class HttpClient:
     # ---- /v1/series/{id}.csv ----------------------------------------------
     def fetch_series_csv(self, series_id: str, *, fmt: str = "full",
                          date_from: str | None = None,
-                         date_to: str | None = None) -> pd.DataFrame:
+                         date_to: str | None = None,
+                         year: int | str | None = None,
+                         month: int | str | None = None,
+                         piece: int | None = None) -> pd.DataFrame:
         """Fetch one series as a tidy DataFrame [series_id, source, obs_date, value].
 
         Honest status is preserved: a 404/501/502/400 raises HttpResolveError
@@ -306,12 +309,17 @@ class HttpClient:
 
         A row without a date has obs_date NaT. It is in no time window: with
         date_from or date_to it is left out, without them it is kept.
+
+        ``year``: one year. A very large table is given in one file for each year; without a
+        year the API refuses it (``error == "table_in_years"``) and says which years there are.
+        ``month`` and ``piece`` choose a file when one year is in more than one.
         """
         window = bool(date_from or date_to)
         no_dated = ("no row of this series has a date in the window you asked for; a row without a date is in no "
                     "window, so ask without date_from and date_to to see the whole series")
         path = f"/v1/series/{urllib.parse.quote(series_id, safe='')}.csv"
-        params = {"format": fmt, "from": date_from, "to": date_to}
+        params = {"format": fmt, "from": date_from, "to": date_to, "year": year,
+                  "month": None if month is None else str(month).zfill(2), "piece": piece}
         status, body, _ctype, hdrs = self._get_full(path, params)
         if status != 200:
             e = self._decode_error(status, body, f"{series_id}")
