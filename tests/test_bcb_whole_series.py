@@ -105,8 +105,62 @@ def test_the_windows_of_a_daily_series_leave_no_day_out(world):
     world.give(1, {"2026-12-01": 5.0})
     bcb._whole(1, D("2026-12-01"), D("2026-12-24"), world)
     spans = [(dt.datetime.strptime(a, "%d/%m/%Y").date(), dt.datetime.strptime(b, "%d/%m/%Y").date()) for _s, a, b in world.asked if a]
-    assert spans[0][0] == D("1980-01-01") and spans[-1][1] == D("2026-12-24")
-    assert all(b + dt.timedelta(days=1) == c for (_a, b), (c, _d) in zip(spans, spans[1:]))
+    assert spans[-1][0] == D("1980-01-01") and spans[0][1] == D("2026-12-24")
+    assert all(b + dt.timedelta(days=1) == c for (_a, b), (c, _d) in zip(spans[1:], spans))
+    assert (spans[0][1] - spans[0][0]).days == bcb.WINDOW.days          # the newest window is a whole one
+
+
+@pytest.mark.parametrize("answer", [Answer(404), Answer(200, [])])
+def test_a_newest_window_without_an_answer_is_named(world, answer):
+    world.daily = {1}
+    old = {f"{y}-0{m}-01": 1.0 for y in range(1984, 2017) for m in range(1, 10)}
+    world.put({"USDBRL_sell:1": {**old, "2026-12-01": 5.0}})               # one of 298 days: fewer than 5 %
+    world.give(1, {**old, "2026-12-01": 5.0})
+    world.give(433, {"2004-01-01": 0.75})
+    get, today = world.get, dt.date.today().strftime("%d/%m/%Y")
+    world.get = lambda url, params=None, **k: answer if (params or {}).get("dataFinal") == today and "sgs.1/" in url else get(url, params, **k)
+    r = bcb.update(None, None)
+    assert r.status == "partial" and "USDBRL_sell:1: our newest day 2026-12-01 is not in the answer" in r.error
+    assert world.got()["USDBRL_sell:1"]["2026-12-01"] == 5.0
+
+
+def test_one_refused_number_is_asked_in_a_pass_and_only_once(world, monkeypatch):
+    monkeypatch.setattr(bcb, "SERIES", [MONTHLY, *((n, f"R{n}", "") for n in bcb.REFUSED)])
+    world.bad = {n: Answer(200, text="<html>Requisicao invalida</html>") for n in bcb.REFUSED}
+    world.give(433, {"2004-01-01": 0.75})
+    world.put({"IPCA_12m:433": {"2004-01-01": 0.75}})
+    seen = set()
+    for day in range(7):
+        class Day(dt.date):
+            @classmethod
+            def today(cls):
+                return cls(2026, 12, 1 + day)
+        monkeypatch.setattr(bcb.dt, "date", Day)
+        world.asked.clear()
+        r = bcb.update(None, None)
+        assert r.status == "no_change"
+        assert len(world.asked) == 2
+        seen |= {s for s, _a, _b in world.asked}
+    assert seen == {433, *bcb.REFUSED}
+
+
+def test_the_names_of_a_stopped_pass_come_with_the_next_one(world, monkeypatch):
+    world.put({"IPCA_12m:433": {"2004-01-01": 0.76}})
+    world.give(433, {"2004-01-01": 0.75})
+    world.give(1, {"2026-12-01": 5.0})
+    fin = bcb.finalize
+
+    def stop(*_a, **_k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(bcb, "finalize", stop)
+    with pytest.raises(KeyboardInterrupt):
+        bcb.update(None, None)
+    assert world.got()["IPCA_12m:433"] == {"2004-01-01": 0.75}             # written, but nobody heard the names
+    monkeypatch.setattr(bcb, "finalize", fin)
+    r = bcb.update(None, None)
+    assert r.status == "ok" and set(r.changed_keys) == {"IPCA_12m:433", "USDBRL_sell:1"}
+    r = bcb.update(None, None)
+    assert r.status == "no_change" and r.changed_keys == {}
 
 
 @pytest.mark.parametrize("bad, words", [
@@ -137,7 +191,7 @@ def test_an_error_in_one_window_gives_no_half_series(world):
     world.give(1, {"1994-01-03": 2.0, "2026-12-01": 5.0})
     world.give(433, {"2004-01-01": 0.75})
     get = world.get
-    world.get = lambda url, params=None, **k: (Answer(400) if "sgs.1/" in url and "2025" <= params.get("dataFinal", "")[-4:]
+    world.get = lambda url, params=None, **k: (Answer(400) if "sgs.1/" in url and params.get("dataFinal", "")[-4:] >= "2025"
                                                else get(url, params, **k))
     r = bcb.update(None, None)
     assert r.status == "partial" and "USDBRL_sell:1" in r.error and world.got()["USDBRL_sell:1"] == {"1994-01-03": 1.0}

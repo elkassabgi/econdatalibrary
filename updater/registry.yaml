@@ -171,7 +171,7 @@ sources:
   strategy_reason: every pass reads every series whole (73 in one request each, 9 daily ones in windows of 9 years, about 150
     requests), because the bank also changes old values. Until 2026-12-24 only the last stored day was asked again, and
     2,057 of 104,118 stored values were out of date.
-  cadence: monthly
+  cadence: daily
   refresh_cost: fast
   out_dir: bcb
   review: true

@@ -10,13 +10,16 @@ series also began in 1994, although the bank has six of them from 1984 to 1991 o
 
 Rules:
   - NO ROW EVER LEAVES. A stored day that the bank does not give now stays. An answer that lacks more than 5 % of the stored days
-    is not used, and the series is named.
+    is not used, and the series is named. The same when the newest stored day is not in the answer: else a series whose last
+    years the bank does not send would read "nothing changed".
   - A 400, a 404 or an error page for a series of which we hold rows is an ERROR with its name (Tally.missing_unit), never "no data".
-  - Result.changed_keys names the series whose numbers changed, so only their CSVs are made again.
+  - Result.changed_keys names the series whose numbers changed, so only their CSVs are made again. The names also stand in
+    _changed.json until the pass has ended: a pass that is stopped after the write does not lose them.
   - The pass has a time limit and goes on after the last series that it read (_rotation.json).
 """
 from __future__ import annotations
 import datetime as dt
+import json
 import os
 import time
 
@@ -37,6 +40,10 @@ RATE = 0.3
 WINDOW = dt.timedelta(days=9 * 365)       # a daily series gives at most 10 years in one request
 HISTORY_START = dt.date(1980, 1, 1)      # the first day of the oldest daily series is 1984-11-28 (looked back to 1966 on 2026-12-24)
 LACKS = 0.05
+CHANGED = "_changed.json"
+# The bank answers with an error page for these seven numbers (2026-12-24) and we hold no row of them. The page takes 30 seconds,
+# so each pass asks only one of them: a number that comes back is seen within a week of daily passes.
+REFUSED = (3699, 13008, 20619, 22562, 27792, 27793, 31916)
 
 # ── Curated SGS series catalog — copied from jobs/ingest_bcb.py (series_id, label, desc).
 # Reused verbatim so the fetcher writes the SAME series_key "label:sid" the ingester did.
@@ -213,23 +220,37 @@ def _values(rows: list) -> dict[dt.date, float]:
 
 
 def _whole(sid: int, first: dt.date | None, today: dt.date, sess: requests.Session) -> tuple[dict, str]:
-    """({date: value} of the whole series, ""), or ({}, what the bank answered)."""
-    rows, why = _get(sid, sess)
+    """({date: value} of the whole series, ""), or ({}, what the bank answered). `first` = our oldest day, None if we hold no row:
+    then an error page is believed at once."""
+    rows, why = _get(sid, sess, html_tries=3 if first else 1)
     if rows is not None:
         return _values(rows), ""
     if why != "HTTP 406":
         return {}, why
-    out, cur = {}, min(HISTORY_START, first or HISTORY_START)
-    while cur <= today:
-        end = min(cur + WINDOW, today)
+    out, end, start = {}, today, min(HISTORY_START, first or HISTORY_START)
+    while end >= start:                        # back from today, so that the newest years are always in one whole window
+        cur = max(end - WINDOW, start)
         time.sleep(RATE)
         rows, w = _get(sid, sess, cur, end)
         if rows is not None:
             out.update(_values(rows))
         elif w != "HTTP 404":                  # 404: no value in these years, such as those before the first day
             return {}, f"{w} for {cur}..{end}"
-        cur = end + dt.timedelta(days=1)
+        end = cur - dt.timedelta(days=1)
     return out, "" if out else "HTTP 404"
+
+
+def _changed_before(path: str) -> dict:
+    b = blob.read_bytes(path)
+    if b is None:
+        return {}
+    try:
+        got = json.loads(b)
+    except ValueError as e:
+        raise DefinitiveError(f"bcb: {CHANGED} cannot be read ({e}); nothing was written") from None
+    if not isinstance(got, dict):
+        raise DefinitiveError(f"bcb: {CHANGED} is not a list of names; nothing was written")
+    return got
 
 
 def update(unit, since) -> Result:
@@ -249,7 +270,9 @@ def update(unit, since) -> Result:
     tally = Tally()
     # a frozen series cannot hide behind the last date of the source: every series reports its own
     cursors = {k: max(v) for k, v in old.items()}
-    changed: dict[str, str] = {}
+    names = os.path.join(out_dir, CHANGED)
+    changed: dict[str, str] = _changed_before(names)      # of a pass that was stopped; {} after a finished one
+    left = bool(changed)
     keys: list[str] = []
     dates: list[dt.date] = []
     vals: list[float] = []
@@ -269,6 +292,8 @@ def update(unit, since) -> Result:
             break
         last_key = key = f"{label}:{sid}"
         have = old.get(key, {})
+        if not have and sid in REFUSED and REFUSED.index(sid) != today.toordinal() % len(REFUSED):
+            continue
         time.sleep(RATE)
         try:
             got, why = _whole(sid, min(have, default=None), today, sess)
@@ -281,6 +306,9 @@ def update(unit, since) -> Result:
         lost = [d for d in have if d not in got]
         if len(lost) > LACKS * len(have):
             tally.transient_unit(f"{key}: the answer lacks {len(lost):,} of {len(have):,} stored days - not used")
+            continue
+        if have and max(have) not in got:
+            tally.transient_unit(f"{key}: our newest day {max(have)} is not in the answer - not used")
             continue
         if lost:
             print(f"[{SOURCE}] {key}: {len(lost)} stored day(s) that the bank does not give now stay", flush=True)
@@ -310,10 +338,16 @@ def update(unit, since) -> Result:
                         "value": pa.array(vals, pa.float64())})
         # every stored row and every new one must be there after the merge, or nothing is written
         ratio = (before + rows_new - 0.5) / before if before else 0.97
+        blob.write_bytes_atomic(names, json.dumps(changed, sort_keys=True).encode())
+        left = True
         total, _last = merge.merge_and_write(path, new, mode="merge", dedup_keys=DEDUP, min_ratio=ratio)
     last = max(cursors.values()).isoformat() if cursors else (since or None)
     # every series read and nothing new is a quiet pass, never "all sub-units empty"; a lost series is counted as missing
     res = finalize(tally, total, last, source=SOURCE, series_cursors={k: v.isoformat() for k, v in cursors.items()},
                    empty_window_floor=len(SERIES) if not tally.missing else 10)
     res.changed_keys = changed
+    if changed and res.status == "no_change":            # only the names of the stopped pass: their CSVs are still to be made
+        res.status = "ok"
+    if left:
+        blob.write_bytes_atomic(names, b"{}")
     return res
