@@ -24,7 +24,7 @@ the date is kept for each flow in _full_history.json beside the data. The source
 pass, with the same number of requests (203 flows, 1.06 GB, 27 minutes on 2026-12-24). A pass that runs again
 soon asks those flows for the tail only. When the full answer does not come, the tail is asked and merged, the flow is named, and
 the pass is `partial`: the full answer stays due. The same after FULL_BUDGET_MIN minutes, because the cloud stops a source
-at 45: the other flows get the tail and are `deferred`, and the next pass asks them in full (the done ones are skipped).
+at 45: the other flows get the tail and are `deferred`, and a later pass asks them in full (the done ones are skipped).
 
 The tail (sdmx_delta / date-tail). Each on-disk dataflow file is a SUB-UNIT:
   - read the file's max(obs_date) and request the year-tail from upstream via the
