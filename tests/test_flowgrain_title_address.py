@@ -59,6 +59,7 @@ def test_the_last_part_decides_only_without_a_folder(cat):
     m = cat.titles([{"path": "al/al03/A1Skog", "id": "A1Skog", "text": "Forest"}, {"id": "B2", "text": "No address"},
                     {"path": "x/C3", "id": "C3", "text": "one"}, {"id": "C3", "text": "two"}])
     assert cat.title_for(m, "SSB:A1Skog") == cat.title_for(m, "A1Skog") == "Forest"
+    assert cat.title_for(m, "SSB:other:A1Skog") is None                              # here the key has a folder, and it is another one
     assert cat.title_for(m, "ICE:some:folder:B2") == "No address"
     assert cat.title_for(m, "SSB:C3") is None and cat.title_for(m, "x:C3") == "one"
     assert cat.title_for(m, "y:C3") is None                                          # two titles for one last part
