@@ -491,6 +491,7 @@ sources:
       series_key, obs_date(date32), value(float64), freq. Note this writes WS_*.parquet into the SAME data/clean_full/bis
       dir that ingest_bis_cbs_lbs.py writes CBS.parquet/LBS.parquet to.'
 - source_id: bls
+  desktop_pass: big
   # data_cadence — MEASURED 2026-08-27: ce.parquet (CES, the store's freshest survey)
   # holds 38 distinct obs_date in the trailing 3 years = MONTHLY reference periods,
   # while `cadence: weekly` is only how often we POLL. Judged on the weekly clock the
@@ -631,6 +632,7 @@ sources:
       each) under data/clean_full/boe. Schema: series_key, obs_date(date32), value(float64). Sidecars: <prefix>.titles.json
       (code->description), <prefix>.done (stats), _manifest.jsonl, _errors.log. Input: data/raw/boe/_series_codes.json.'
 - source_id: bundesbank
+  desktop_pass: small
   scripts:
   - jobs/ingest_bundesbank.py
   strategy: overwrite_if_changed
@@ -677,6 +679,7 @@ sources:
       BBFI1, BBFI3, BBBP1). Schema: series_key (format ''BBK:<flow>:<id=val:...>''), obs_date(date32), value(float64). Whole
       flow built in a Python list then pq.write_table (no streaming writer). _bundesbank_log.txt sidecar.'
 - source_id: cbs_nl
+  desktop_pass: big
   # CLOUD-INFEASIBLE - measured 133,914,690 rows in a single file (37713.parquet),
   # about 9.4 GB once decoded into Arrow. merge_and_write materialises the whole
   # existing parquet per call, so that is the peak for ONE merge against a 16 GB runner.
@@ -732,6 +735,7 @@ sources:
     - per-series files — one {tableId}.parquet per CBS table under data/clean_full/cbs_nl/ (~2180 files); huge tables flushed
       via {tableId}.part{i}.parquet + {tableId}.ckpt.json then concatenated into the final parquet and parts/ckpt removed.
 - source_id: census
+  desktop_pass: big
   # UPSTREAM RETIREMENT, 2026-09-24: `timeseries/govs` ("Public Sector: Public Sector Surveys") is being REMOVED by
   # the Census Bureau, which calls it the "old, duplicate API dataset"; next week's release completes its split into
   # seven survey-specific timeseries (publisher email, 2026-09-17; a crosswalk spreadsheet is offered). What that
@@ -2636,6 +2640,7 @@ sources:
     storage_layout:
     - 'single parquet (data/clean_full/gppd/gppd.parquet, ~714 KB). Schema: series_key, obs_date, value.'
 - source_id: gus_dbw
+  desktop_pass: big
   # CLOUD-INFEASIBLE - measured 358,524,120 rows in a single file (area_16.parquet),
   # about 25.1 GB once decoded into Arrow. merge_and_write materialises the whole
   # existing parquet per call, so that is the peak for ONE merge against a 16 GB runner.
@@ -2905,6 +2910,9 @@ sources:
   # matrix, the generated freshness classes and the tests together), then deploy the worker and the site. By hand:
   # per entry remove `paused`, put back the run its comment names, put the matrix members back before
   # unctad_ictgoods, run tools/gen_freshness_classes.py. If the answer sets a rate or volume limit, build that first.
+  # With the desktop passes in the tree the revert has one conflict, in tools/_list_local_sources.py (keep the pass part), and the
+  # counts of the passes in two test files go back to 245 small, 18 big, 13 in turn 2 (tests/test_selfhost_t0_ready.py and
+  # tests/test_desktop_passes_after_t0.py). imf_gfssoo_direct comes back only after its key-form fold.
   # Do NOT start an IMF source by hand (`updater.run --source`, a dispatch) while the pause holds.
   # Before the pause: live: true.
   paused: updates are on hold until the IMF confirms its terms for automatic downloads
@@ -2999,6 +3007,7 @@ sources:
     - single parquet — data/clean_full/imf_weo/imf_weo.parquet (verified, 588,836 rows; schema series_key, obs_date, value).
       Series key is '{indicator}:{country}', annual obs dated Dec 31.
 - source_id: insee_bdm
+  desktop_pass: big
   live: true
   scripts:
   - jobs/ingest_insee_bdm.py
@@ -3220,6 +3229,7 @@ sources:
       a _ipea_log.txt. series_key = 'SERCODIGO' or 'SERCODIGO:TERCODIGO' for regional series. The whole file is rewritten
       on each checkpoint and at the end.
 - source_id: istat
+  desktop_pass: big
   # CLOUD-INFEASIBLE - measured 52,957,388 rows in a single file (183_277.parquet),
   # about 3.7 GB once decoded into Arrow. merge_and_write materialises the whole
   # existing parquet per call, so that is the peak for ONE merge against a 16 GB runner.
@@ -3734,6 +3744,7 @@ sources:
     key_env: none
     confidence: high
 - source_id: oecd
+  desktop_pass: big
   # CLOUD-INFEASIBLE - measured 1,792,000,000 rows in a single file (OECD.STI.PIE__DSD_TIVA_FDVA@DF_FDVA.parquet),
   # about 125.4 GB once decoded into Arrow. merge_and_write materialises the whole
   # existing parquet per call, so that is the peak for ONE merge against a 16 GB runner.
@@ -7252,6 +7263,7 @@ sources:
     key_env: UNCTAD_CLIENT_ID + UNCTAD_API_KEY
     confidence: high
 - source_id: unctad_gstptradematrix
+  desktop_pass: big
   # GIANT #3 (2026-08-08, #70): 76,643,660 obs / 4,378,337 series; depth-2 DOT-prefix
   # table grain (18,714 catalog ids).
   # 2026-08-23 cloud-infeasible by PRECEDENT, not extrapolation. Largest single file
@@ -7281,6 +7293,7 @@ sources:
     key_env: UNCTAD_CLIENT_ID + UNCTAD_API_KEY
     confidence: high
 - source_id: unctad_creativegoodsvalue
+  desktop_pass: big
   # GIANT #4 (2026-08-08, #70): 75,560,775 obs / 5,487,666 series; depth-2 DOT-prefix
   # table grain (4,053 catalog ids).
   # 2026-08-23 cloud-infeasible by PRECEDENT, not extrapolation. Largest single file
@@ -7329,6 +7342,7 @@ sources:
     key_env: UNCTAD_CLIENT_ID + UNCTAD_API_KEY
     confidence: high
 - source_id: unctad_tradeservcatbypartner
+  desktop_pass: big
   # GIANT #9 (2026-08-10, #127): 14,337,747 obs / 1,304,958 series; depth-2 DOT-prefix
   # table grain (9,243 catalog ids). Measured over the FULL store: depth-1 = 208 prefixes
   # with a 581,450-row max (unusable), depth-3 = 18,419 at p50 42 — double the ids for
@@ -7407,6 +7421,7 @@ sources:
     assembly; window_stop needs this flag removed in the same change).
   review: true
 - source_id: unctad_criticalmineralstradebypart
+  desktop_pass: big
   # GIANT #8 (2026-08-09, #70): 109,956,508 obs / 8,589,597 series; depth-2 DOT-prefix
   # table grain (16,103 catalog ids). Measured over the full store: depth-1 = 64 prefixes
   # at p50 1,463,126 rows (unusable), depth-3 = 29,459 at p50 2,187 — nearly double the
@@ -7460,6 +7475,7 @@ sources:
     key_env: UNCTAD_CLIENT_ID + UNCTAD_API_KEY
     confidence: high
 - source_id: unctad_nonplasticsubststradebypartner
+  desktop_pass: big
   # GIANT #7 (2026-08-08, #70): 100,233,168 obs / 9,298,529 series — the family's
   # largest; depth-2 DOT-prefix table grain (22,079 catalog ids).
   # 2026-08-23 cloud-infeasible by PRECEDENT, not extrapolation. Largest single file
@@ -7489,6 +7505,7 @@ sources:
     key_env: UNCTAD_CLIENT_ID + UNCTAD_API_KEY
     confidence: high
 - source_id: unhcr
+  desktop_pass: big
   live: true
   scripts:
   - jobs/ingest_unhcr.py
@@ -8175,6 +8192,7 @@ sources:
       calling the module's own current_vintage(): BOP -> BOP:21.0.0.
     name: Balance of Payments (BOP)
 - source_id: imf_imts_direct
+  desktop_pass: big
   # ADDED 2026-08-05 (cycle 2 of the econ-updater loop). `imf_dot` holds 101,000 relay-era
   # series — catalogued, SERVED, frozen: no fetcher, and until now no registry entry either.
   # IMF RENAMED the dataset: the /dataflow catalogue has no id containing DOT; it carries
@@ -8223,6 +8241,7 @@ sources:
       calling the module's own current_vintage(): IMTS -> IMTS:1.0.0.
     name: International Trade in Goods by partner country (IMTS, formerly DOTS)
 - source_id: imf_dip_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-11) earned no_change — the fetcher requested observations newer than
   # 2024-12-31 from the current DIP release and the API returned none (an earned
@@ -8260,6 +8279,7 @@ sources:
       calling the module's own current_vintage(): DIP -> DIP:12.0.1.
     name: Direct Investment Positions by Counterpart Economy (DIP, formerly CDIS)
 - source_id: imf_mfsdc_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 5 of the econ-updater loop). `imf_mfs` holds 88,271 relay-era
   # series — catalogued, SERVED, frozen. IMF SPLIT the dataset: no MFS flow exists; the
   # successors are the MFS_* family (all IMF.STA), this entry covering MFS_DC
@@ -8287,6 +8307,7 @@ sources:
       calling the module's own current_vintage(): MFS_DC -> MFS_DC:8.0.0.
     name: Monetary and Financial Statistics — Depository Corporations (MFS_DC)
 - source_id: imf_mfsir_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 5 of the econ-updater loop). `imf_mfs` holds 88,271 relay-era
   # series — catalogued, SERVED, frozen. IMF SPLIT the dataset: no MFS flow exists; the
   # successors are the MFS_* family (all IMF.STA), this entry covering MFS_IR
@@ -8314,6 +8335,7 @@ sources:
       calling the module's own current_vintage(): MFS_IR -> MFS_IR:9.0.0.
     name: Monetary and Financial Statistics — Interest Rates (MFS_IR)
 - source_id: imf_mfsma_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 5 of the econ-updater loop). `imf_mfs` holds 88,271 relay-era
   # series — catalogued, SERVED, frozen. IMF SPLIT the dataset: no MFS flow exists; the
   # successors are the MFS_* family (all IMF.STA), this entry covering MFS_MA
@@ -8341,6 +8363,7 @@ sources:
       calling the module's own current_vintage(): MFS_MA -> MFS_MA:10.0.1.
     name: Monetary and Financial Statistics — Monetary Aggregates (MFS_MA)
 - source_id: imf_mfsofc_direct
+  desktop_pass: big
   # ADDED 2026-08-05 (cycle 5 of the econ-updater loop). `imf_mfs` holds 88,271 relay-era
   # series — catalogued, SERVED, frozen. IMF SPLIT the dataset: no MFS flow exists; the
   # successors are the MFS_* family (all IMF.STA), this entry covering MFS_OFC
@@ -8368,6 +8391,7 @@ sources:
       calling the module's own current_vintage(): MFS_OFC -> MFS_OFC:7.0.0.
     name: Monetary and Financial Statistics — Other Financial Corporations (MFS_OFC)
 - source_id: imf_mfsfmp_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 5 of the econ-updater loop). `imf_mfs` holds 88,271 relay-era
   # series — catalogued, SERVED, frozen. IMF SPLIT the dataset: no MFS flow exists; the
   # successors are the MFS_* family (all IMF.STA), this entry covering MFS_FMP
@@ -8395,6 +8419,7 @@ sources:
       calling the module's own current_vintage(): MFS_FMP -> MFS_FMP:3.0.0.
     name: Monetary and Financial Statistics — Financial Markets and Positions (MFS_FMP)
 - source_id: imf_bopagg_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2024-12-31 from the current BOP_AGG release and the API returned none (an earned
@@ -8432,6 +8457,7 @@ sources:
       calling the module's own current_vintage(): BOP_AGG -> BOP_AGG:9.0.1.
     name: BOP and IIP Statistics aggregates (BOP_AGG, formerly BOPAGG)
 - source_id: imf_psbs_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2021-12-31 from the current PSBS release and the API returned none (an earned
@@ -8469,6 +8495,7 @@ sources:
       calling the module's own current_vintage(): PSBS -> PSBS:2.0.0.
     name: Public Sector Balance Sheet (PSBS, formerly PSBSFAD)
 - source_id: imf_ctot_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 9 of the econ-updater loop). `imf_pctot` holds 4,320
   # relay-era series — catalogued, SERVED, frozen. IMF RENAMED the dataset (R74):
   # CTOT at agency IMF.RES (Research — not IMF.STA) is the successor, identical
@@ -8496,6 +8523,7 @@ sources:
       calling the module's own current_vintage(): CTOT -> CTOT:5.0.1.
     name: Commodity Terms of Trade (CTOT, formerly PCTOT)
 - source_id: imf_sdg_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 10 of the econ-updater loop). `imf_unsdg_imf_inputs` holds
   # 2,515 relay-era series — catalogued, SERVED, frozen. IMF RENAMED the dataset: SDG
   # (IMF.STA, 'IMF Reported SDG Data') is the successor, probe-confirmed by name.
@@ -8522,6 +8550,7 @@ sources:
       calling the module's own current_vintage(): SDG -> SDG:2.0.1.
     name: IMF Reported SDG Data (SDG, formerly the UNSDG IMF-inputs dataset)
 - source_id: imf_namain_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 11 of the econ-updater loop). `imf_namain_idc_n` holds 1,926
   # relay-era series — catalogued, SERVED, frozen. IMF RENAMED the dataset: NA_MAIN
   # (IMF.STA, 'National Accounts Main Aggregates (SDMX)') is the successor, probe-
@@ -8548,6 +8577,7 @@ sources:
       calling the module's own current_vintage(): NA_MAIN -> NA_MAIN:1.0.0.
     name: National Accounts Main Aggregates (NA_MAIN, formerly NAMAIN_IDC_N)
 - source_id: imf_icsd_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2019-12-31 from the current ICSD release and the API returned none (an earned
@@ -8585,6 +8615,7 @@ sources:
       calling the module's own current_vintage(): ICSD -> ICSD:1.0.0.
     name: Investment and Capital Stock Dataset (ICSD, successor to PGCS)
 - source_id: imf_fd_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2020-12-31 from the current FD release and the API returned none (an earned
@@ -8621,6 +8652,7 @@ sources:
       calling the module's own current_vintage(): FD -> FD:6.0.0.
     name: Fiscal Decentralization (FD, formerly FISCALDECENTRALIZATION)
 - source_id: imf_hpd_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2015-12-31 from the current HPD release and the API returned none (an earned
@@ -8657,6 +8689,7 @@ sources:
       calling the module's own current_vintage(): HPD -> HPD:1.0.0.
     name: Historical Public Debt (HPD, formerly HPDD)
 - source_id: imf_gslgrghts_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 15 of the econ-updater loop). The relay-era gender stores
   # (imf_gender_equality 295 + imf_gender_budgeting 288, both served-frozen) were
   # restructured into the GS_* family; this entry covers GS_LGRGHTS (legal rights).
@@ -8683,6 +8716,7 @@ sources:
       calling the module's own current_vintage(): GS_LGRGHTS -> GS_LGRGHTS:1.0.1.
     name: Gender Statistics — legal rights (GS_LGRGHTS)
 - source_id: imf_gslepm_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 15 of the econ-updater loop). The relay-era gender stores
   # (imf_gender_equality 295 + imf_gender_budgeting 288, both served-frozen) were
   # restructured into the GS_* family; this entry covers GS_LEPM (labor and employment).
@@ -8709,6 +8743,7 @@ sources:
       calling the module's own current_vintage(): GS_LEPM -> GS_LEPM:2.0.0.
     name: Gender Statistics — labor and employment (GS_LEPM)
 - source_id: imf_gssdo_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 15 of the econ-updater loop). The relay-era gender stores
   # (imf_gender_equality 295 + imf_gender_budgeting 288, both served-frozen) were
   # restructured into the GS_* family; this entry covers GS_SDO (seats and decision-making offices).
@@ -8735,6 +8770,7 @@ sources:
       calling the module's own current_vintage(): GS_SDO -> GS_SDO:1.0.0.
     name: Gender Statistics — seats and decision-making offices (GS_SDO)
 - source_id: imf_gsatf_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 15 of the econ-updater loop). The relay-era gender stores
   # (imf_gender_equality 295 + imf_gender_budgeting 288, both served-frozen) were
   # restructured into the GS_* family; this entry covers GS_ATF (access to finance).
@@ -8761,6 +8797,7 @@ sources:
       calling the module's own current_vintage(): GS_ATF -> GS_ATF:1.0.0.
     name: Gender Statistics — access to finance (GS_ATF)
 - source_id: imf_gsli_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 15 of the econ-updater loop). The relay-era gender stores
   # (imf_gender_equality 295 + imf_gender_budgeting 288, both served-frozen) were
   # restructured into the GS_* family; this entry covers GS_LI (labor and income).
@@ -8787,6 +8824,7 @@ sources:
       calling the module's own current_vintage(): GS_LI -> GS_LI:1.0.0.
     name: Gender Statistics — labor and income (GS_LI)
 - source_id: imf_er_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 16 of the econ-updater loop). NEW COVERAGE: the successor
   # home of dismembered IFS's exchange-rate family (5,918 frozen E* series had no path
   # forward). ER (IMF.STA) found by the IFS-families keyword sweep. current_vintage()
@@ -8813,6 +8851,7 @@ sources:
       calling the module's own current_vintage(): ER -> ER:4.0.1.
     name: Exchange Rates (ER)
 - source_id: imf_eer_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 17 of the econ-updater loop). NEW COVERAGE: effective
   # exchange-rate indices (real + nominal), sibling of imf_er_direct from the
   # IFS-families sweep. current_vintage() CALLED live 2026-08-05: EER -> EER:6.0.0.
@@ -8846,6 +8885,7 @@ sources:
       calling the module's own current_vintage(): EER -> EER:6.0.0.
     name: Effective Exchange Rate (EER)
 - source_id: imf_ls_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 18 of the econ-updater loop). NEW COVERAGE: the successor
   # home of dismembered IFS's labor family (3,049 frozen L* series). LS (IMF.STA)
   # found by the IFS-families sweep. current_vintage() CALLED live 2026-08-05:
@@ -8872,6 +8912,7 @@ sources:
       calling the module's own current_vintage(): LS -> LS:9.0.0.
     name: Labor Statistics (LS)
 - source_id: imf_pi_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2026-04-30 from the current PI release and the API returned none (an earned
@@ -8908,6 +8949,7 @@ sources:
       calling the module's own current_vintage(): PI -> PI:2.0.0.
     name: Production Indexes (PI)
 - source_id: imf_piwca_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2026-04-30 from the current PI_WCA release and the API returned none (an earned
@@ -8943,6 +8985,7 @@ sources:
       calling the module's own current_vintage(): PI_WCA -> PI_WCA:1.0.0.
     name: Production Indexes, World and Country Group Aggregates (PI_WCA)
 - source_id: imf_qgfs_direct
+  desktop_pass: big
   # ADDED 2026-08-05 (cycle 21 of the econ-updater loop — the LAST actionable queue
   # item). NEW COVERAGE: quarterly GFS, found during the gfsr coverage comparison.
   # current_vintage() CALLED live 2026-08-05: QGFS -> QGFS:12.0.0. Ignore the dated
@@ -8969,6 +9012,7 @@ sources:
       calling the module's own current_vintage(): QGFS -> QGFS:12.0.0.
     name: Quarterly Government Finance Statistics (QGFS)
 - source_id: imf_pip_direct
+  desktop_pass: big
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-11) earned no_change — the fetcher requested observations newer than
   # 2025-06-30 from the current PIP release and the API returned none (an earned
@@ -9121,6 +9165,7 @@ sources:
       FSICDM -> FSICDM:7.0.0.
     name: Financial Soundness Indicators — Concentration and Distribution Measures
 - source_id: imf_gfssoo_direct
+  desktop_pass: small
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
   paused: updates are on hold until the IMF confirms its terms for automatic downloads
@@ -9192,6 +9237,7 @@ sources:
       GFS_SOO -> GFS_SOO:12.0.0. LARGEST of the family: 475,049 series over 220 indicators; a serieskeysonly listing alone is ~57 MB. Covers BOTH legacy imf_gfse (its G26* codes) and imf_gfsmab (its G11*/G12* codes).
     name: Government Finance Statistics — Statement of Operations
 - source_id: imf_gfscofog_direct
+  desktop_pass: small
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
   paused: updates are on hold until the IMF confirms its terms for automatic downloads
@@ -9331,6 +9377,7 @@ sources:
       GFS_SSUC -> GFS_SSUC:10.0.0. Corresponds to legacy imf_gfsssuc.
     name: Government Finance Statistics — Statement of Sources and Uses of Cash
 - source_id: imf_gfsbs_direct
+  desktop_pass: small
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
   paused: updates are on hold until the IMF confirms its terms for automatic downloads
@@ -9402,6 +9449,7 @@ sources:
       GFS_BS -> GFS_BS:12.0.0. Corresponds to legacy imf_gfsibs.
     name: Government Finance Statistics — Balance Sheet
 - source_id: imf_gfssfcp_direct
+  desktop_pass: small
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
   paused: updates are on hold until the IMF confirms its terms for automatic downloads
@@ -10506,6 +10554,7 @@ sources:
     confidence: high
     name: World Happiness Report — Figure 2.1 (Gallup/WHR written grant)
 - source_id: wid
+  desktop_pass: big
   # CLOUD-INFEASIBLE - measured 95,888,122 rows in a single file (wid.parquet),
   # about 6.7 GB once decoded into Arrow. merge_and_write materialises the whole
   # existing parquet per call, so that is the peak for ONE merge against a 16 GB runner.

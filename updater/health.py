@@ -1907,6 +1907,11 @@ def route_silence(report: dict) -> "list[str]":
       * the route must have succeeded at some point. A route where nothing has EVER succeeded
         is unconfigured, not silent, and would otherwise be permanently red from day one.
     """
+    # AFTER T0 THERE IS ONE ROUTE: this machine runs every source and gate_failures judges each one by name, so no
+    # route is left that "runs elsewhere". (An entry without run_location reads as the cloud's, which no longer runs.)
+    from core import cutover                                          # noqa: PLC0415
+    if execution_location() == "local" and cutover.is_cut_over():
+        return []
     now = datetime.now(timezone.utc)
     routes: dict = {}
     for r in report["sources"]:
@@ -1952,7 +1957,7 @@ def route_silence(report: dict) -> "list[str]":
     return out
 
 
-_KNOWN_ARGS = {"--json", "--red", "--fail-past-2x-sla", "--stuck"}
+_KNOWN_ARGS = {"--json", "--red", "--fail-past-2x-sla", "--stuck", "--read-only"}
 
 
 def stuck_cli(now=None) -> list:
@@ -1981,7 +1986,9 @@ def main():
         for line in stuck_cli():
             print(line)
         return
-    report = assess()
+    # --read-only (tools/selfhost/run_daily_gate.ps1): state.db is opened mode=ro, so the gate neither needs the writer
+    # lock nor waits for a pass that holds it. health.json, this module's own file, is still written.
+    report = assess(StateStore.read_only()) if "--read-only" in sys.argv else assess()
     config.ensure_dirs()
     out = os.path.join(config.STATE_DIR, "health.json")
     with open(out, "w", encoding="utf-8") as f:

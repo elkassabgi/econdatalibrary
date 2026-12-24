@@ -11,25 +11,31 @@ One path for all three, so they cannot drift apart:
 Settings are read from os.environ only; this module never reads a .env file itself. Note that a
 process which first calls core.config.load_env() (or a connector's require()) has copied the
 checkout's .env into os.environ, and the desktop .env holds both mail settings - so such a
-process WILL send. None of the three jobs' entry points does that today, and tests/conftest.py
-sets both mail settings to "" for every test.
+process WILL send. After T0 tools/selfhost/daily_mail.py does that on purpose; no other job's entry
+point does, and tests/conftest.py sets both mail settings to "" for every test.
 
 `send_status_mail` never raises: in all three jobs the red workflow is the second delivery path,
 and a mail fault must not change a run's result. It returns which path carried the mail -
 "cloudflare", "resend", "skipped" (nothing configured) or "failed". A read that times out after
 Cloudflare accepted a mail makes Resend send it again: a duplicate status mail, never a lost one.
-The token is never printed.
+The token is never printed, and no mail address is: a service's error text can repeat the recipient, so
+every address in it is replaced before it is logged.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 
 CF_FROM = "noreply@mail.hfdatalibrary.com"
 CF_REPLY_TO = "noreply@hfdatalibrary.com"
 TIMEOUT_S = 30
+
+
+def _no_address(text: str) -> str:
+    return re.sub(r"[^\s\"'<>(),;:]+@[^\s\"'<>(),;:]+", "(address)", text)
 
 
 def _post(url: str, payload: dict, token: str, user_agent: str):
@@ -108,6 +114,6 @@ def send_status_mail(subject: str, text: str, html: str | None = None, *, sender
         log(f"mail sent through Resend: HTTP {status}")
         return "resend"
     # Resend's error JSON carries no secrets; its message makes a bad key or domain diagnosable.
-    detail = json.dumps(body)[:300] if body is not None else "(no body)"
+    detail = _no_address(json.dumps(body))[:300] if body is not None else "(no body)"
     log(f"Resend mail failed: HTTP {status} - {detail}")
     return "failed"

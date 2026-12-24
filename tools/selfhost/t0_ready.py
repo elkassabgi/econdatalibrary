@@ -12,8 +12,15 @@ Each check is mechanical and names what fails:
                      through core.d1_remote (after T0 the rest would write the retired copy, or fail)
   ratchets           the four repo ratchets pass (no new catalogue opener, remote-D1 caller, raw boto3 client,
                      or cloud_client caller)
-  launcher           tools/run_local_heavy.ps1 runs the updater self-hosted: AQUEDUCT_BACKEND selfhost, no
-                     --pull-state / --push-state (the preflight would refuse every run otherwise)
+  launcher           once the flag is set, tools/run_local_heavy.ps1 runs the updater self-hosted: AQUEDUCT_BACKEND
+                     selfhost, no --pull-state / --push-state (the preflight would refuse every run otherwise).
+                     Read from the script's structure by PowerShell's own parser (launcher_probe.ps1, which runs
+                     none of it): its pre-T0 road may stay, but only in the else of `if ($selfHosted)`, and
+                     $selfHosted must come from core.cutover, once, behind the "not 0 or 1 stops the pass" test
+                     and one start of the updater must stand after it; an unknown command fails. This is a help for
+                     the reader, not a proof: its docstring says what it cannot see
+  launcher-reviewed  run_local_heavy.ps1 and the two files it loads are, byte for byte, the ones a reviewer read
+                     (LAUNCHER_REVIEWED): any later change fails until somebody reads it and records it
   preflight          updater/run.py's own post-T0 preflight passes from THIS checkout, run as if cut over
   ci-writers         updater-daily, updater-heavy and sec-edgar-daily are disabled on GitHub (gh workflow list)
   ci-drained         and none of their runs is still queued, pending, waiting or in progress (gh run list):
@@ -45,6 +52,17 @@ Each check is mechanical and names what fails:
                     by heartbeat-reader, which requires the route's statcan_lane_ok
   sec-edgar-runner  the live guard (RELAUNCH_GUARD.ps1) starts tools/selfhost/run_sec_edgar_local.ps1 -IfDue in
                     its code, and the runner exists: after T0 that is sec_edgar's only refresh (AR-210)
+  post-t0-schedule  every live source, and every source that updater-heavy or this computer updates today, has exactly one scheduler
+                    after T0 (the launcher's pass, or its registry lane) or a written exception, and the daily mail and
+                    the health gate have one (T0 item B39). T0 disables the cloud jobs that update most sources
+  post-t0-keys      the publisher keys and the mail settings those runs need are present on this machine, by name
+  post-t0-swap      the nightly catalogue swap will run after T0: the PREPARED post-T0 guard starts
+                    tools/selfhost/run_catalogue_swap.ps1 -IfDue, that runner starts nightly_swap.py, which swaps the
+                    resolver's catalogue through the origin service (service=True), and the heartbeat, its route and
+                    the daily mail know the record. Without it a new series never reaches a user
+  post-t0-backup    the nightly backup will run after T0: the PREPARED post-T0 guard starts
+                    tools/selfhost/run_nightly_backup.ps1 -IfDue, that runner starts backup_restore.py as a nightly live
+                    backup with an end time, and the daily mail asks the tool and reads the runner's record
   flag              the flag does not exist yet (information: a READY with the flag present is a late check)
 Nothing here writes anything.
 
@@ -57,6 +75,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -143,17 +162,197 @@ def ratchets(root: str = ROOT) -> tuple[bool, str]:
     return r.returncode == 0, last
 
 
+LAUNCHER_PROBE = os.path.join(ROOT, "tools", "selfhost", "launcher_probe.ps1")
+# What each of these variables may be set to, whole text, in order. A launcher that says it another way is refused
+# until somebody has read it and changed this list.
+LAUNCHER_SETS = {
+    "repo": ["Equals Split-Path -Parent $PSScriptRoot"],
+    "cutOut": ["Equals (Invoke-PassChild -LimitSec 120 -File $pythonExe -c \"import sys; sys.path.insert(0, r'$repo'); from core import cutover; "
+               "print(int(cutover.is_cut_over()))\" 2>&1 | Out-String).Trim()"],
+    "cutRc": ["Equals $LASTEXITCODE"],
+    "selfHosted": ["Equals ($cutOut -eq '1')"],
+}
+# $passSettings.python: configs/desktop_passes.json, which Get-PassSettings refuses when it is not a full path of a python.exe
+PYTHON_EXE = r"""Equals (?:(["'])(?:[A-Za-z]:\\[^"'$]*\\)?python(?:\.exe)?\1|\$passSettings\.python)"""
+UPDATER_ARGS = {"Equals @()", "PlusEquals '--source'", "PlusEquals $t", "PlusEquals '--scheduled'",
+                "PlusEquals '--force'", "PlusEquals '--desktop-pass'", "PlusEquals $passName", "PlusEquals '--pass-day'",
+                "PlusEquals $passDay"}
+UPDATER_START = "Start-Process -FilePath $pythonExe -ArgumentList (@('-u','-m','updater.run') + $srcArgs)"
+# The only ways the launcher may start python itself; UPDATER_START is the one that runs the pass. Invoke-PassChild
+# (tools/desktop_pass_plan.ps1) starts what it is given, with a time limit, so it is judged by its text like "&".
+PYTHON_CALLS = (r"(?:&|Invoke-PassChild -LimitSec \d+ -File) \$pythonExe (?:-m updater\.run --pu(?:ll|sh)-state|\$lister(?: --pass (?:\$passName|any))?|\$gate(?: --until-block)?"
+                r"|\(Join-Path \$(?:PSScriptRoot '|repo 'tools\\)\w+\.py'\)(?: [^;|&()@]*)?)(?: 2>&1| 2>\$null)?")
+TASKKILL = "Invoke-PassChild -LimitSec 20 -File taskkill /PID $proc.Id /T /F 2>&1"          # it stops the updater
+# Commands that cannot change the backend, load other code or start another program, except taskkill (it stops the
+# updater) - and .Name is a method call. Anything else is refused by name.
+KNOWN_COMMANDS = {
+    "add-content", "get-content", "get-date", "get-item", "get-process", "join-path", "new-item", "out-null",
+    "out-string", "remove-item", "select-object", "set-content", "set-location", "split-path", "start-process",
+    "start-sleep", "taskkill", "test-path", "where-object", "write-output",
+    ".addminutes", ".dispose", ".floor", ".getbytes", ".getcurrentprocess", ".max", ".open", ".parse", ".refresh", ".round",
+    ".tostring", ".touniversaltime", ".trim", ".tryparse", ".write"}
+IN_AN_INCLUDE = (r"AQUEDUCT_BACKEND|--pu(?:ll|sh)|selfHosted|cutOut|cutRc|srcArgs|pythonExe|\benv:"
+                 r"|Import-Module|Invoke-Expression|\biex\b|(?<![\w-])exit(?![\w-])|updater\.run")
+
+
 def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
-    src = open(path, encoding="utf-8").read()
-    code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+    """Does the launcher run self-hosted WHEN THE FLAG IS SET? Until 2026-12 this looked for the words 'r2' and
+    --pull-state anywhere in the code, so it failed on a launcher that already switches by core.cutover, before
+    AND after T0 (T0 plan item B1). It now reads the structure and refuses the plain forms of these faults: another
+    backend than selfhost for the T0 case, a state pull or push, no start of the updater or two, an exit in the
+    $selfHosted branch or at script level before that start, a command that is not on the list above, a text that
+    does not parse.
+
+    A PASS IS NOT A PROOF that the updater runs. The review of 2026-12-23 wrote 37 more broken launchers and 30 of
+    them passed. It does NOT see, among others:
+    - an exit in a block that is always reached: finally, a loop over one item, while ($true), switch, if (1 -eq 1);
+    - a command replaced by another road than a plain function: function global:Start-Process, ${function:...},
+      ${alias:...};
+    - --dry, or an empty list, that reaches the updater through a variable ($t, $targets, $srcArgs);
+    - an endless wait, a throw in a called function, a budget of 0, a deadline in the past;
+    - another place or program: $PSScriptRoot, ECONDL_ROOT, PYTHONPATH, -WorkingDirectory, another python.exe;
+    - "using module" and #Requires lines; the inside of the tools that the launcher calls; a listed command whose
+      target is a variable built from pieces ('en' + 'v:...').
+    After the flag updater/run.py refuses a wrong backend and any pull or push (exit 2), so those do no harm to the
+    data. The danger is a pass that does nothing. More rules here would not end that list, so the check
+    'launcher-reviewed' accepts only the text that a reviewer has read, and the receipt of S14 is one real pass."""
+    for shell in ("powershell", "pwsh"):
+        try:
+            r = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                                LAUNCHER_PROBE, "-Path", os.path.abspath(path)],
+                               capture_output=True, text=True, timeout=120)
+            break
+        except FileNotFoundError:
+            continue
+    else:
+        return False, "cannot tell: no PowerShell on this machine to parse the launcher with"
+    rows = [l.split("|") for l in r.stdout.splitlines() if l.strip()]
+    if r.returncode != 0 or not rows or rows[-1] != ["DONE"]:
+        return False, f"cannot tell: the probe stopped (exit {r.returncode}): {r.stderr.strip()[-200:]}"
+    if rows[0] != ["PARSE_ERRORS", "0"]:
+        return False, f"cannot tell: the launcher does not parse ({'|'.join(rows[0])})"
+
+    def of(kind, fields):                   # the last field is free text and may hold "|"
+        return [x[1:fields] + ["|".join(x[fields:])] for x in rows if x[0] == kind]
+
+    backends, flags = of("BACKEND", 4), of("FLAG", 3)
+    calls, exits = of("CALL", 5), of("EXIT", 4)
+    problems = [f"line {line}: not understood: {text[:80]}" for line, text in of("OTHER", 2)]
+    assigned = {}
+    for name, line, text in of("ASSIGN", 3):
+        assigned.setdefault(name, []).append((int(line), text))
+
+    # the one start of the updater, always reached
+    starts = [(int(line), place) for _, place, line, _, text in calls
+              if text == UPDATER_START or text.startswith(UPDATER_START + " ")]
+    if [place for _, place in starts] != ["TOP"]:
+        problems.append(f"the updater is not started exactly once where it is always reached: {starts}")
+    start = min([line for line, _ in starts], default=0)
+    for line, text in assigned.get("srcArgs", []):
+        if text not in UPDATER_ARGS:
+            problems.append(f"line {line}: the updater gets an argument this does not know: {text[:80]}")
+    for branch, place, line, text in exits:
+        if int(line) <= start and (branch == "T0" or place == "TOP") or place == "FUNC" and text.startswith("exit"):
+            problems.append(f"line {line}: '{text}' can end the pass before the updater runs")
+
+    # the backend
+    for branch, _, line, value in backends:
+        if branch != "CLOUD" and value != "selfhost":
+            problems.append(f"line {line}: AQUEDUCT_BACKEND set to {value!r} after T0")
+    if not any((branch, place) in (("T0", "DIRECT"), ("ANY", "TOP")) and value == "selfhost" and int(line) < start
+               for branch, place, line, value in backends):
+        problems.append("AQUEDUCT_BACKEND is not set to 'selfhost' for the T0 case, always, before the updater starts")
+    for branch, line, flag in flags:
+        if branch != "CLOUD":
+            problems.append(f"line {line}: runs {flag} after T0")
+
+    # the commands
+    known = set(KNOWN_COMMANDS)
+    funcs = {name.lower() for _, name in of("FUNC", 2)}
+    for line, text in of("INCLUDE", 2):
+        # a dot-sourced file runs in this script's scope: it may not touch any of these names
+        m = re.fullmatch(r"\. \(Join-Path \$PSScriptRoot '([\w.]+)'\)", text)
+        try:
+            inc = open(os.path.join(os.path.dirname(os.path.abspath(path)), m.group(1)), encoding="utf-8-sig").read()
+        except (AttributeError, OSError):
+            problems.append(f"line {line}: cannot read the dot-sourced file: {text[:80]}")
+            continue
+        code = re.sub(r"<#.*?#>", "", inc, flags=re.S)
+        code = "\n".join(l for l in code.splitlines() if not l.lstrip().startswith("#"))
+        funcs |= {n.lower() for n in re.findall(r"^\s*function\s+([\w-]+)", code, re.M | re.I)}
+        hit = re.search(IN_AN_INCLUDE, code, re.I)
+        if hit:
+            problems.append(f"line {line}: the dot-sourced {m.group(1)} mentions {hit.group(0)}")
+    if funcs & known:
+        problems.append(f"a function takes the name of a command: {sorted(funcs & known)}")
+    question = LAUNCHER_SETS["cutOut"][0][len("Equals ("):-len(" | Out-String).Trim()")]
+    for _, _, line, name, text in calls:
+        if name:
+            ok = name.lower() in known | funcs
+            if name.lower() == "start-process":
+                ok = text == UPDATER_START or text.startswith(UPDATER_START + " ")
+            elif name.lower() == "set-location":
+                ok = text == "Set-Location $repo"
+            elif name.lower() == "invoke-passchild":
+                ok = text in (question, TASKKILL) or re.fullmatch(PYTHON_CALLS, text)
+        else:
+            ok = text == question or re.fullmatch(PYTHON_CALLS, text)
+        if not ok:
+            problems.append(f"line {line}: a command this does not know: {text[:80]}")
+    for line, text in assigned.get("pythonExe", []):
+        if not re.fullmatch(PYTHON_EXE, text):
+            problems.append(f"line {line}: $pythonExe is not python: {text[:80]}")
+
+    gated = any(branch != "ANY" for branch, *_ in backends + flags)
+    if gated:                               # the pass rests on $selfHosted, so $selfHosted must be the one rule
+        for name, want in LAUNCHER_SETS.items():
+            got = assigned.get(name, [])
+            if [text for _, text in got] != want:
+                problems.append(f"${name} is not set once, to the text this knows: {got}"[:200])
+        stops = [int(line) for line, good in of("STOP", 2) if good == "True"]
+        first = min(int(x[-2]) for x in backends + flags)
+        order = [assigned.get(n, [(0, "")])[0][0] for n in ("repo", "cutOut", "cutRc")] + stops[:1] + [
+            assigned.get("selfHosted", [(0, "")])[0][0], first]
+        if len(stops) != 1 or any(a >= b for a, b in zip(order, order[1:])):
+            problems.append("an answer that is not 0 or 1 does not stop the pass before the answer is used")
+    return not problems, "; ".join(problems) or (
+        "self-hosted once the flag is set (by core.cutover)" if gated else "self-hosted")
+
+
+# THE LAUNCHER THAT A REVIEWER READ: SHA-256 of each file with CRLF read as LF, because git keeps LF and a Windows
+# checkout has CRLF. The two .ps1 files after the first are the ones it dot-sources.
+# TO RENEW after a change of one of these files, all in the SAME commit as the change:
+#   1. a reviewer who did not write the change reads the whole diff of the file, with the list in launcher()'s
+#      docstring beside it: after the flag, does the updater still start, with the planned sources, and end?
+#   2. the 'launcher' check passes (python tools/selfhost/t0_ready.py prints it, and so does pytest);
+#   3. put the new value here - this check prints it - and the date and the place of the review in the comment.
+# Never copy the new value without step 1: then this check says nothing. tests/test_selfhost_t0_ready.py fails in CI
+# while a value differs, so a launcher change cannot merge without this step.
+# Reviewed: 2026-12-23, round 3 of the T0 switch review (all three files, every line), the text of main ee2856c6d.
+# Rounds 1 and 2 were not a full reading.
+# Reviewed: 2026-12-24, round 27 of the T0 switch review: all four files with the passes after T0 (B39, B43).
+LAUNCHER_REVIEWED = {
+    "run_local_heavy.ps1": "a7bf9aacb5b156e519afd7425e4f3c9980eb0434737bfc2656031c074892a260",
+    "cadence_decision.ps1": "41a815b8aea1b1c3bfbd65660c74c1d6eaf1813126a2ab1082858f3fb06da3ac",
+    "pass_priority.ps1": "a162790ce7689d73f17f2d0cfb7e9a3372f29ccfc0bcbd7f28df190fc8d5664e",
+    "desktop_pass_plan.ps1": "ed230329945306cff9ed050ddab974e74bdfb20197f968f736e63e65d5228641",
+}
+
+
+def launcher_reviewed(folder: str = os.path.dirname(LAUNCHER)) -> tuple[bool, str]:
+    """Is the launcher, with the files it loads, the text that a reviewer read? It refuses every change, also the
+    ones that launcher() cannot see. It says nothing about the tools that the launcher calls."""
     problems = []
-    backends = re.findall(r"\$env:AQUEDUCT_BACKEND\s*=\s*['\"]([^'\"]*)['\"]", code)
-    if not backends or any(b.lower() != "selfhost" for b in backends):
-        problems.append(f"AQUEDUCT_BACKEND set to {backends or 'nothing'}")
-    for flag in ("--pull-state", "--push-state"):
-        if flag in code:
-            problems.append(f"runs {flag}")
-    return not problems, "; ".join(problems) or "self-hosted"
+    for name, want in LAUNCHER_REVIEWED.items():
+        try:
+            with open(os.path.join(folder, name), "rb") as fh:
+                got = hashlib.sha256(fh.read().replace(b"\r\n", b"\n")).hexdigest()
+        except OSError as e:
+            problems.append(f"{name}: cannot read it ({type(e).__name__})")
+            continue
+        if got != want:
+            problems.append(f"{name} is not the reviewed text (now {got}); see LAUNCHER_REVIEWED for the review step")
+    return not problems, "; ".join(problems) or f"{len(LAUNCHER_REVIEWED)} files are the reviewed text"
 
 
 def preflight() -> tuple[bool, str]:
@@ -375,8 +574,9 @@ def sec_edgar_local(receipt_path: str | None = None, catalogue: str | None = Non
 # continue-on-error, `|| true`, an `if` without always(), an `if` true only when the URL is unset, `${{false}}`
 # without spaces, a job `if` on an event that never fires, `needs` on a disabled job, the command only in a
 # comment of a multi-line run. Any change to the step or its job fails closed until this is updated with it.
-HEARTBEAT_STEP_IF = "${{ always() && vars.GUARD_HEARTBEAT_URL != '' }}"
-HEARTBEAT_STEP_RUN = 'python -B tools/guard_heartbeat.py --check --from-url "${{ vars.GUARD_HEARTBEAT_URL }}"'
+HEARTBEAT_STEP_IF = "${{ always() && (vars.GUARD_HEARTBEAT_URL != '' || vars.SELFHOST_NO_WRITES_SINCE != '') }}"
+HEARTBEAT_STEP_RUN = ('python -B tools/guard_heartbeat.py --check --from-url "${{ vars.GUARD_HEARTBEAT_URL }}" '
+                      '--after-t0 "${{ vars.SELFHOST_NO_WRITES_SINCE }}"')
 
 
 # THE REVIEWED selfhost-watch.yml, PINNED BY ITS BYTES (R1238). Comparing main's file with this checkout's copy
@@ -387,7 +587,9 @@ HEARTBEAT_STEP_RUN = 'python -B tools/guard_heartbeat.py --check --from-url "${{
 # sees; tests/test_selfhost_t0_ready.py fails when the committed file and this constant disagree.
 # 2026-10-03: the watch step gained CLOUDFLARE_EMAIL_TOKEN (status mail through Cloudflare first,
 # core/status_mail.py); env only, the step's `if`, `run` and job are unchanged. Reviewed with that change.
-REVIEWED_WORKFLOW_SHA256 = "155698f8671d83a97eef9008036b8b5d671d840ffc82bd63b25d4d0b6b11ca56"
+# 2026-12-23 (T0 item B39, C11 and L3): a second cron at 22:17Z; the heartbeat step gives the T0 moment to the check, so
+# that from T0 on a beat without the desktop pass or the daily mail fails, and it runs from T0 on without a URL too.
+REVIEWED_WORKFLOW_SHA256 = "bfb040e4c81be75d633d87e0b0dc687421ab5540133fb21d8cd75361d65b923b"
 
 
 def _is_reviewed_workflow(text: str) -> bool:
@@ -471,7 +673,9 @@ def heartbeat_reader(run=subprocess.run, check=None) -> tuple[bool, str]:
         import guard_heartbeat
         # strict: a route that cannot report the sec_edgar local run is not a reader of it (AR-210 round 2), nor one
         # that cannot report the statcan lane (T0 item B3; R1279 rule (c)) - so T0 waits for B3's edge deploy and pull
-        check = functools.partial(guard_heartbeat.check_url, require_sec_edgar=True, require_statcan=True)
+        check = functools.partial(guard_heartbeat.check_url, require_sec_edgar=True, require_statcan=True,
+                                  require_desktop_pass=True, require_daily_gate=True,
+                                  require_catalogue_swap=True)
     return (check(url, 45.0) == 0), f"{url} checked (see the line above)"
 
 
@@ -635,24 +839,314 @@ def sec_edgar_runner(guard_path: str = GUARD, root: str = ROOT) -> tuple[bool, s
     return not problems, "; ".join(problems) or "the guard loop starts the daily sec_edgar run"
 
 
+# EVERY SOURCE KEEPS AN UPDATER AFTER T0 (T0 item B39; review round 4, N1). T0 disables updater-daily and updater-heavy,
+# and the launcher asks tools/_list_local_sources.py for its sources: until B39 that is run_location: local only, so all
+# the others would stop without a word. This check asks the SAME lister the launcher asks, with the same arguments.
+# "second" (turn 2) takes some sources of the small pass again on the same day, so it is not a second scheduler.
+LAUNCHER_LISTS = (("--pass", "small"), ("--pass", "big"))    # the lister's arguments, one tuple per pass after T0
+# A source that needs no scheduler: id -> the reason and who decided it. A decision, never a way to make this pass. With the
+# real registry the written exceptions of configs/desktop_passes.json are added (each with a reason, who and a date).
+POST_T0_NO_SCHEDULE: dict = {}
+# B39's runner of the daily mail (updater/send_digest.py) and the health gate (updater.health), on the guard loop -IfDue
+DAILY_GATE_RUNNER = "tools/selfhost/run_daily_gate.ps1"
+# what that runner must start, as its code writes it: the gate, the two checks, and the mail
+DAILY_GATE_STARTS = ("'updater.health'", "'tools\\probe_csv_freshness.py'", "'tools\\selfhost\\check_served_counts.py'",
+                     "'tools\\selfhost\\daily_mail.py'")
+
+
+def _guard_starts(code: str, runner: str) -> bool:
+    """The guard's CODE starts `runner` with -IfDue: one variable is assigned from a Join-Path that names it, and a
+    Start-Process passes exactly '-File',$thatVariable,'-IfDue'. The -IfDue of another runner does not count."""
+    return any(re.search(r"Start-Process\b[^#]{0,200}?'-File'\s*,\s*\$" + v + r"\s*,\s*'-IfDue'\s*\)", code)
+               for v in re.findall(r"^\s*\$(\w+)\s*=[^\n]*Join-Path[^\n]*'" + re.escape(runner) + r"'", code, flags=re.M))
+
+
+def _daily_gate(root: str, guard_code: str) -> list:
+    """Why the daily mail and the health gate have no scheduler after T0; [] when the runner exists, starts the gate,
+    the checks and the mail, and the guard starts the runner."""
+    name = DAILY_GATE_RUNNER.rsplit("/", 1)[-1]
+    try:
+        with open(os.path.join(root, *DAILY_GATE_RUNNER.split("/")), encoding="utf-8-sig") as fh:
+            runner = _guard_code(fh.read())
+    except OSError:
+        return [f"{DAILY_GATE_RUNNER} (the daily mail and the health gate) does not exist"]
+    out = [f"{name} does not start {s}" for s in DAILY_GATE_STARTS if s not in runner]
+    if not _guard_starts(guard_code, name):
+        out.append(f"the guard does not start {name} -IfDue: no daily mail and no health gate")
+    return out
+
+
+def daily_gate_runner(guard_path: str = GUARD, root: str = ROOT) -> tuple[bool, str]:
+    """THE S13 RECEIPT for the mail and the gate: the LIVE guard starts the runner."""
+    try:
+        code = _guard_code(open(guard_path, encoding="utf-8-sig").read())
+    except OSError as e:
+        return False, f"cannot read the live guard {guard_path} ({type(e).__name__})"
+    problems = _daily_gate(root, code)
+    return not problems, "; ".join(problems) or "the guard loop starts the daily mail and the health gate"
+
+
+def _launcher_sources(root: str, run=subprocess.run) -> list:
+    """The ids the launcher's passes take, one list per pass. Raises when the lister fails (never "no source")."""
+    out = []
+    for extra in LAUNCHER_LISTS:
+        r = run([sys.executable, "-B", os.path.join(root, "tools", "_list_local_sources.py"), *extra],
+                capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            raise RuntimeError(f"_list_local_sources.py {' '.join(extra)} exited {r.returncode}: {(r.stderr or '')[:200]}")
+        out.append([s for s in (r.stdout or "").strip().split(",") if s])
+    return out
+
+
+def _heavy_matrix(root: str) -> list:
+    """The sources updater-heavy updates, live or not: its ALL='[...]' list. Exactly one, or raises."""
+    text = open(os.path.join(root, ".github", "workflows", "updater-heavy.yml"), encoding="utf-8").read()
+    found = re.findall(r"^\s*ALL='(\[.*\])'\s*$", text, flags=re.M)
+    if len(found) != 1:
+        raise RuntimeError(f"updater-heavy.yml has {len(found)} ALL='[...]' lists, not 1")
+    return json.loads(found[0])
+
+
+def _names(ids) -> str:
+    ids = sorted(ids)
+    return ", ".join(ids[:6]) + (f" and {len(ids) - 6} more" if len(ids) > 6 else "")
+
+
+def post_t0_schedule(registry_sources=None, root: str = ROOT, passes=None, heavy=None,
+                     guard_copy: str | None = None) -> tuple[bool, str]:
+    written = {}
+    if registry_sources is None:
+        sys.path.insert(0, ROOT)
+        from updater import pass_plan, registry
+        registry_sources = registry.load().get("sources", [])
+        written = pass_plan.exceptions(pass_plan.load_settings())
+    entries = {e["source_id"]: e for e in registry_sources}
+    passes = _launcher_sources(root) if passes is None else passes
+    heavy = _heavy_matrix(root) if heavy is None else heavy
+    guard_copy = guard_copy or os.path.join(root, "tools", "machine", "RELAUNCH_GUARD.ps1.post-t0-copy")
+    code = _guard_code(open(guard_copy, encoding="utf-8-sig").read())
+    none = {**POST_T0_NO_SCHEDULE, **written}
+    ways: dict = {}
+    for i, ids in enumerate(passes):
+        for s in ids:
+            e = entries.get(s) or {}
+            # a scheduled pass does not attempt these: the orchestrator prints GIANT SKIP, or leaves the unit to its lane
+            if e.get("desktop_lane") != "skip" and e.get("served_by") != "lane":
+                ways.setdefault(s, []).append(f"pass {i + 1}")
+    for s, e in entries.items():
+        if e.get("served_by") == "lane" and e.get("lane_post_t0") and _guard_launches(code, e["lane_post_t0"]):
+            ways.setdefault(s, []).append(e["lane_post_t0"])
+    # run_location: local = the launcher updates it today, also when it is not live (a large source is not live for the cloud)
+    # paused = off every scheduler on purpose; its run_location only says where its store is
+    need = {s for s, e in entries.items() if "paused" not in e and (e.get("live") is True or e.get("run_location") == "local")} | set(heavy)
+    problems = []
+    lost = need - set(ways) - set(none)
+    if lost:
+        problems.append(f"{len(lost)} of {len(need)} source(s) have no scheduler after T0: {_names(lost)}")
+    twice = {s for s, w in ways.items() if len(w) > 1}
+    if twice:
+        problems.append(f"{len(twice)} source(s) have more than one scheduler after T0: {_names(twice)}")
+    bad = {s for s, why in none.items() if s in ways or s not in need or not str(why).strip()}
+    if bad:
+        problems.append(f"written exceptions that are not true, or have no reason: {_names(bad)}")
+    problems += _daily_gate(root, code)
+    return not problems, "; ".join(problems) or (f"{len(need)} source(s), each with one scheduler or a written "
+                                                 f"exception ({len(none)}); the daily mail and gate too")
+
+
+# The names the post-T0 runs read. Until T0 GitHub holds a second copy of some of them as secrets, and a run on this
+# machine that misses one fails for that publisher alone, or sends no mail. Names only: this never prints a value.
+POST_T0_KEYS = ("FRED_API_KEY", "UNCTAD_CLIENT_ID", "UNCTAD_API_KEY", "COMTRADE_API_KEY", "BEA_API_KEY", "BLS_API_KEY",
+                "CENSUS_API_KEY", "EIA_API_KEY", "DIGEST_TO", "CLOUDFLARE_EMAIL_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "RESEND_API_KEY")
+
+
+def post_t0_keys(get=None) -> tuple[bool, str]:
+    if get is None:
+        sys.path.insert(0, ROOT)
+        from updater.strategies.fetchers._common import api_key as get
+    missing = [n for n in POST_T0_KEYS if not get(n)]
+    if missing:
+        return False, f"not set on this machine (.env): {', '.join(missing)} - the owner places them"
+    return True, f"all {len(POST_T0_KEYS)} names are set on this machine (set, not proved valid: tools/audit_credentials.py)"
+
+
+SWAP_RUNNER = "run_catalogue_swap.ps1"
+# who must know the swap's record: file -> the word that its code needs
+SWAP_READERS = {"tools/guard_heartbeat.py": "catalogue_swap", "updater/desktop_passes.py": "catalogue_swap",
+                "api/worker/src/guardHeartbeat.ts": "catalogue_swap_ok"}
+
+
+def _starts_if_due(code: str, runner: str) -> bool:
+    """A guard's CODE starts `runner` with -IfDue: a variable gets a Join-Path that names it, and a Start-Process passes
+    '-File',$thatVariable,'-IfDue'. The -IfDue of another runner does not count."""
+    return any(re.search(r"Start-Process\b[^#]{0,200}?'-File'\s*,\s*\$" + v + r"\s*,\s*'-IfDue'\s*\)", code)
+               for v in re.findall(r"^\s*\$(\w+)\s*=[^\n]*Join-Path[^\n]*'" + re.escape(runner) + r"'", code, flags=re.M))
+
+
+def _swaps_the_build(src: str) -> bool:
+    """Some call in the program passes service=True together with catalogue=catalog_path.catalog_path()."""
+    for call in (n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)):
+        kw = {k.arg: k.value for k in call.keywords}
+        if isinstance(kw.get("service"), ast.Constant) and kw["service"].value is True and "catalogue" in kw and \
+                ast.unparse(kw["catalogue"]) == "catalog_path.catalog_path()":
+            return True
+    return False
+
+
+def post_t0_swap(root: str = ROOT, guard_copy: str | None = None) -> tuple[bool, str]:
+    guard_copy = guard_copy or os.path.join(root, "tools", "machine", "RELAUNCH_GUARD.ps1.post-t0-copy")
+
+    def text(path):
+        with open(path, encoding="utf-8-sig") as fh:
+            return fh.read()
+    problems = []
+    try:
+        if not _starts_if_due(_guard_code(text(guard_copy)), SWAP_RUNNER):
+            problems.append(f"{guard_copy} does not start {SWAP_RUNNER} -IfDue: no swap would ever run")
+        runner = _guard_code(text(os.path.join(root, "tools", "selfhost", SWAP_RUNNER)))
+        if "'nightly_swap.py'" not in runner or "'--if-due'" not in runner:
+            problems.append(f"{SWAP_RUNNER} does not start nightly_swap.py --if-due")
+        if not _swaps_the_build(text(os.path.join(root, "tools", "selfhost", "nightly_swap.py"))):
+            problems.append("nightly_swap.py does not swap core.catalog_path's catalogue with service=True")
+    except (OSError, SyntaxError) as e:
+        problems.append(f"cannot read a part of the nightly swap ({type(e).__name__}: {e})")
+    for rel, word in SWAP_READERS.items():
+        try:
+            lines = [ln for ln in text(os.path.join(root, *rel.split("/"))).splitlines()
+                     if not ln.lstrip().startswith(("#", "//", "*"))]
+        except OSError:
+            lines = []
+        if not re.search(rf"\b{word}\b", "\n".join(lines)):
+            problems.append(f"{rel} does not know {word}: a swap that stops would be seen by nobody")
+    return not problems, "; ".join(problems) or "the guard loop will start the nightly swap, and the mail will show it"
+
+
+def post_t0_swap_runner(guard_path: str = GUARD, places=None) -> tuple[bool, str]:
+    """THE S13 RECEIPT: the LIVE guard starts the runner, and the places of its program exist (nothing is opened).
+    `places`: {what it is: path}. Only what it is gets printed: a path can be private (a setting that is not in git, the
+    folder of the secret), and this output is copied into receipts."""
+    try:
+        started = _starts_if_due(_guard_code(open(guard_path, encoding="utf-8-sig").read()), SWAP_RUNNER)
+    except OSError as e:
+        return False, f"cannot read the live guard {guard_path} ({type(e).__name__})"
+    if places is None:
+        sys.path.insert(0, os.path.join(ROOT, "tools", "selfhost"))
+        import nightly_swap
+        import swap
+        cfg = nightly_swap.live()
+        status = nightly_swap.read_json(os.path.join(cfg.work, swap.SERVICE_STATUS))
+        setting = 'the setting "backup_log" in logs/catalogue_swap.settings.json'
+        places = {"the work folder of the origin": cfg.work, "the state file of the router": cfg.state,
+                  "node_modules of this checkout's worker": os.path.join(cfg.worker_dir, "node_modules"),
+                  (f"the file that {setting} names" if cfg.backup_log else setting): cfg.backup_log,
+                  "the secret file of the installed origin package": os.path.join(swap.package_worker(status), ".dev.vars")}
+    problems = [f"{what} is not there" for what, path in places.items() if not os.path.exists(path)]
+    if not started:
+        problems.append(f"{guard_path} does not start {SWAP_RUNNER} -IfDue")
+    return not problems, "; ".join(problems) or "the guard loop starts the nightly swap"
+
+
+BACKUP_RUNNER = "run_nightly_backup.ps1"
+BACKUP_SETTING = "ECON_BACKUP_ROOT"
+# file -> what its code needs (pattern, what is missing without it)
+BACKUP_PARTS = {
+    "tools/selfhost/run_nightly_backup.ps1": [
+        (r"'backup_restore\.py'[^\n]*'backup',\s*'--live',\s*'--kind',\s*'nightly',\s*'--end-by'",
+         "it does not start backup_restore.py backup --live --kind nightly --end-by"),
+        (r"'nightly_backup\.last\.json'", "it does not write logs/nightly_backup.last.json")],
+    "tools/selfhost/backup_restore.py": [(r"\"--end-by\"", "the tool does not know --end-by"),
+                                         (r"\"--json\"", "the tool does not know status --json")],
+    "updater/backup_state.py": [(r"^RECORD = \"nightly_backup\.last\.json\"", "the mail does not read the runner's record"),
+                                (r"\"status\", \"--json\"", "the mail does not ask the tool")],
+    "updater/send_digest.py": [(r"\bbackup_state\.check\(", "the daily mail does not show the backup")],
+}
+
+
+def post_t0_backup(root: str = ROOT, guard_copy: str | None = None) -> tuple[bool, str]:
+    guard_copy = guard_copy or os.path.join(root, "tools", "machine", "RELAUNCH_GUARD.ps1.post-t0-copy")
+
+    def code(path):
+        with open(path, encoding="utf-8-sig") as fh:
+            return _guard_code(fh.read())
+    problems = []
+    try:
+        if not _starts_if_due(code(guard_copy), BACKUP_RUNNER):
+            problems.append(f"{guard_copy} does not start {BACKUP_RUNNER} -IfDue: no backup would ever run")
+    except OSError as e:
+        problems.append(f"cannot read {guard_copy} ({type(e).__name__})")
+    try:                                                 # also: does a measured time of the backup fit its hours?
+        sys.path.insert(0, ROOT)
+        from updater import pass_plan
+        pass_plan.load_settings(os.path.join(root, "configs", "desktop_passes.json"))
+    except (OSError, ValueError, KeyError) as e:
+        problems.append(f"the hours of the backup: {type(e).__name__}: {e}")
+    for rel, needs in BACKUP_PARTS.items():
+        try:
+            text = code(os.path.join(root, *rel.split("/")))
+        except OSError as e:
+            problems.append(f"cannot read {rel} ({type(e).__name__})")
+            continue
+        problems += [f"{rel}: {why}" for pattern, why in needs if not re.search(pattern, text, flags=re.M)]
+    return not problems, "; ".join(problems) or "the guard loop will start the nightly backup, and the mail will show it"
+
+
+def _backup_setting() -> bool:
+    """Is the folder of the sets set for this USER? Yes or no only: its name is private and is never returned."""
+    if os.name != "nt":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            return bool(winreg.QueryValueEx(key, BACKUP_SETTING)[0])
+    except OSError:
+        return False
+
+
+def post_t0_backup_runner(guard_path: str = GUARD, folder_set=None, swap_settings: str | None = None) -> tuple[bool, str]:
+    """THE S13 RECEIPT: the LIVE guard starts the runner, the folder is set, and the swap knows where the backup's log is.
+    The folder is private: the answer says which part is missing and never what it holds."""
+    problems = []
+    try:
+        with open(guard_path, encoding="utf-8-sig") as fh:
+            if not _starts_if_due(_guard_code(fh.read()), BACKUP_RUNNER):
+                problems.append(f"{guard_path} does not start {BACKUP_RUNNER} -IfDue")
+    except OSError as e:
+        problems.append(f"cannot read the live guard {guard_path} ({type(e).__name__})")
+    if not (_backup_setting if folder_set is None else folder_set)():
+        problems.append(f"{BACKUP_SETTING} is not set for this user")
+    try:
+        with open(swap_settings or os.path.join(ROOT, "logs", "catalogue_swap.settings.json"), encoding="utf-8-sig") as fh:
+            known = bool(json.load(fh).get("backup_log"))
+    except (OSError, ValueError, AttributeError):
+        known = False
+    if not known:
+        problems.append("logs/catalogue_swap.settings.json does not give the backup's log: the swap would not see the backup")
+    return not problems, "; ".join(problems) or "the guard loop starts the nightly backup, and its folder is set"
+
+
 def flag() -> tuple[bool, str]:
     from core import cutover
     return (not cutover.is_cut_over()), ("not set yet" if not cutover.is_cut_over() else "ALREADY SET")
 
 
 CHECKS = [("legacy-catalogue", legacy_catalogue), ("legacy-remote-d1", legacy_remote_d1), ("ratchets", ratchets),
-          ("launcher", launcher), ("preflight", preflight), ("ci-writers", ci_writers),
+          ("launcher", launcher), ("launcher-reviewed", launcher_reviewed),
+          ("preflight", preflight), ("ci-writers", ci_writers),
           ("ci-drained", ci_drained), ("retired-tools", retired_tools), ("thirteen-f", thirteen_f),
           ("edge-state", edge_state), ("state-db", state_db), ("d1-only-sources", d1_only_sources),
           ("sec-edgar-local", sec_edgar_local), ("sec-edgar-runner", sec_edgar_runner),
           ("heartbeat-reader", heartbeat_reader), ("served-stats", served_stats),
           ("served-withheld", served_withheld), ("statcan-lane", statcan_lane),
+          ("post-t0-schedule", post_t0_schedule), ("post-t0-keys", post_t0_keys),
+          ("post-t0-swap", post_t0_swap), ("post-t0-backup", post_t0_backup),
           ("flag", flag)]
 
 
 # THE S13 RECEIPT (T0 plan S13: after the live guard swap, run t0_ready's runner checks again on the swapped guard).
 # Deliberately NOT in CHECKS: statcan-runner can only pass after S13, which is after READY and the flag (R1929).
-S13_CHECKS = [("sec-edgar-runner", sec_edgar_runner), ("statcan-runner", statcan_runner)]
+S13_CHECKS = [("sec-edgar-runner", sec_edgar_runner), ("statcan-runner", statcan_runner),
+              ("daily-gate-runner", daily_gate_runner),
+              ("swap-runner", post_t0_swap_runner), ("backup-runner", post_t0_backup_runner)]
 
 
 def main(argv: list | None = None) -> int:

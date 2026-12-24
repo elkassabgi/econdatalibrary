@@ -124,6 +124,17 @@ class StateStore:
             # stderr: a read-purpose caller (health --json) prints JSON on stdout (R1201 finding 6)
             print(f"[state] migrated {self.path}: {moved}", file=sys.stderr, flush=True)
 
+    @classmethod
+    def read_only(cls, path: str | None = None) -> "StateStore":
+        """The same readers over a connection that CANNOT write (mode=ro): no folder, no file, no DDL, no journal
+        change and no migration, so it needs no writer lock and waits for no pass (T0 plan B39, C10). A missing file
+        raises. A write through it raises sqlite3.OperationalError."""
+        store = cls.__new__(cls)
+        store.path = path or config.STATE_DB
+        store.db = sqlite3.connect("file:" + str(store.path).replace("\\", "/") + "?mode=ro", uri=True, timeout=60)  # plain-open: the updater's state.db, read-only
+        store.db.row_factory = sqlite3.Row
+        return store
+
     def close(self):
         self.db.close()
 
@@ -538,6 +549,16 @@ class StateStore:
             if d is not None and sid in est and d > est[sid]:
                 est[sid] = d
         return est
+
+    def worst_finished_run(self, sample=5) -> dict:
+        """{source_id: seconds} - the longest of the last `sample` runs that ended by themselves. The watchdog of a desktop
+        pass takes its limit from it (updater/pass_plan.step_limit_min). A killed run is left out: its time IS the limit of
+        that day, so with it the limit of a unit that hangs would double each day, until it takes the whole pass."""
+        return {sid: d or 0.0 for sid, d in self.db.execute(
+            "SELECT source_id, MAX(dur_s) FROM ("
+            "  SELECT source_id, dur_s, ROW_NUMBER() OVER (PARTITION BY source_id ORDER BY id DESC) AS rn"
+            "  FROM runs WHERE COALESCE(status, '') NOT IN ('window_stopped', 'killed_external')"
+            ") WHERE rn <= ? GROUP BY source_id", (sample,))}
 
     def last_real_duration(self) -> dict:
         """{source_id: dur_s of its newest ok / no_change / partial / killed_external run} - the newest attempt that

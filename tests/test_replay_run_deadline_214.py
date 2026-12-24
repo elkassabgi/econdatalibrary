@@ -221,7 +221,8 @@ def test_start_gate_refuses_is_run_onces_comparison():
     assert orchestrate.start_gate_refuses(1e12, 10.0, None) is False                # no ceiling
     import inspect
     src = inspect.getsource(orchestrate.run_once)
-    assert "start_gate_refuses(_now, _need_min, run_deadline, bool(sources and len(sources) == 1))" in src
+    # not for a desktop pass after T0: one that has a single source left is no manual proof (T0 plan B39)
+    assert "start_gate_refuses(_now, _need_min, run_deadline, bool(sources and len(sources) == 1 and not desktop_pass))" in src
 
 
 def test_json_metric_counts_the_post_pull_skips(monkeypatch):

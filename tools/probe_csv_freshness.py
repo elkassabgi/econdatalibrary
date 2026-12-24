@@ -28,6 +28,13 @@ alphabet would never be probed while the check reported clean.
     python tools/probe_csv_freshness.py --source wid        # one named source, no rotation
 
 Exit 1 if any sampled object differs from what the resolver produces now.
+After T0:
+  * the ids come from the catalogue copy that users see (tools/selfhost/served_generation.py). The live catalogue is
+    never opened: a reader there without the writer lock can block a writer (review round 7, W5);
+  * a source that a pass has open, or a series whose CSV waits in the pass's queue, is "in work" and not stale: its
+    parquet is new and its CSV is not made yet;
+  * exit 2 if the copy cannot be read or NOTHING could be compared (every sampled object absent, unreadable, in work or
+    unresolvable): the runner tools/selfhost/run_daily_gate.ps1 reads exit 0 as "looked, and clean".
 """
 from __future__ import annotations
 
@@ -219,6 +226,64 @@ def _mirror_matches_store(src: str, sample: int = 4) -> bool:
     return True
 
 
+class _Served:
+    """The ids and rows of the catalogue copy that users see. Each read opens the copy and closes it again."""
+
+    def __init__(self):
+        sys.path.insert(0, os.path.join(ROOT, "tools", "selfhost"))
+        import served_generation                                      # noqa: PLC0415
+        self._dbs = served_generation.databases
+        self.gen = served_generation.active()["gen"]
+
+    def sources(self) -> set:
+        """The sources that hold series, and those without a cached count (check_served_counts.py judges the counts)."""
+        out = set()
+        with self._dbs(self.gen) as dbs:
+            for _path, con in dbs:
+                cached = dict(con.execute("SELECT source_id, n FROM source_counts"))
+                out |= {s for s, n in cached.items() if n}
+                out |= {r[0] for r in con.execute("SELECT source_id FROM source") if r[0] not in cached}
+        return out
+
+    def ids(self, src: str) -> list:
+        with self._dbs(self.gen) as dbs:
+            return [r[0] for _path, con in dbs for r in con.execute(
+                "SELECT series_id FROM series WHERE series_id >= ? AND series_id < ?", (src + ":", src + ";"))]
+
+    def row(self, series_id: str, *, db=None) -> "dict | None":
+        """econdl._catalog.get_series, from the copy: one resolver finds its file through the row's metadata."""
+        with self._dbs(self.gen) as dbs:
+            for _path, con in dbs:
+                cur = con.execute("SELECT * FROM series WHERE series_id = ?", (series_id,))
+                got = cur.fetchone()
+                if got is not None:
+                    return dict(zip([c[0] for c in cur.description], got))
+        return None
+
+
+def _no_live_catalogue(*_a, **_k):
+    raise RuntimeError("the CSV freshness probe does not open the live catalogue after T0")
+
+
+IN_WORK_TRIES = 3        # a CSV that failed this many times in the queue is stale, not in work
+
+
+def _in_work(src: str) -> tuple:
+    """(a pass has the source open, the ids whose CSV waits in the queue), from state.db, read-only. When it cannot be
+    read nothing counts as in work, so a difference stays a fault."""
+    from updater.state import StateStore                              # noqa: PLC0415
+    try:
+        st = StateStore.read_only()
+        try:
+            return (any(h["key"].startswith(src + "/") for h in st.held_leases()),
+                    {r["series_id"] for r in st.csv_retries(src) if (r["attempts"] or 0) < IN_WORK_TRIES})
+        finally:
+            st.close()
+    except Exception as e:                                            # noqa: BLE001
+        print(f"  (the update state cannot be read, {type(e).__name__}: no source counts as in work)", flush=True)
+        return False, set()
+
+
 def _rotate_after(items: list[str], after: str) -> list[str]:
     if not after or after not in items:
         return items
@@ -246,10 +311,22 @@ def main() -> int:
         # what users download, and call the difference stale
         blob.refuse_unless_live_checkout("probe_csv_freshness (it judges served bytes against this store)")
 
-    from core import catalog_path                                    # noqa: PLC0415 - plan step 1
-    cat = catalog_path.connect()                                     # read-only
-    by_src: dict[str, int] = {r[0]: r[1] for r in cat.execute(
-        "SELECT source_id, count(*) FROM series GROUP BY source_id")}
+    if selfhosted:
+        try:
+            copy = _Served()
+            by_src, ids_of = copy.sources(), copy.ids
+        except Exception as e:                                       # noqa: BLE001 - said, exit 2, never a pass
+            print(f"COULD NOT LOOK: the catalogue copy that users see cannot be read ({type(e).__name__}: {str(e)[:200]})")
+            return 2
+        from econdl import _catalog                                  # noqa: PLC0415
+        _catalog.get_series, _catalog.connect = copy.row, _no_live_catalogue
+    else:
+        from core import catalog_path                                # noqa: PLC0415 - plan step 1
+        cat = catalog_path.connect()                                 # read-only
+        by_src = {r[0] for r in cat.execute("SELECT source_id, count(*) FROM series GROUP BY source_id")}
+
+        def ids_of(src: str) -> list:
+            return [r[0] for r in cat.execute("SELECT series_id FROM series WHERE source_id=?", (src,))]
 
     if a.source:
         targets, cursor = [s for s in a.source if s in by_src], None
@@ -278,6 +355,11 @@ def main() -> int:
     total_bad = total_cmp = 0
 
     for src in targets:
+        if selfhosted and not a.source:
+            # BEFORE the source, not after the last one: run_daily_gate.ps1 kills this probe at its time limit. With the
+            # bookmark written only at the end, one slow source would stop every run at the same place, and the
+            # sources after it would never be looked at (the R190 shape again). The line also names the source in the log.
+            _save_cursor(blob, src)
         # THE MIRROR GATE (ledger R383). `_series_csv_bytes` resolves from data/clean_full/,
         # which under AQUEDUCT_BACKEND=r2 is a SCRATCH copy of whatever this machine last ran.
         # If it is behind R2, every comparison below reports the served object as stale when
@@ -289,12 +371,12 @@ def main() -> int:
                   f"from it; sync the source's parquets first")
             skipped.append(src)
             continue
-        ids = [r[0] for r in cat.execute(
-            "SELECT series_id FROM series WHERE source_id=?", (src,))]
+        ids = ids_of(src)
         if not ids:
             continue
         pick = rnd.sample(ids, min(a.sample, len(ids)))
-        bad, n, first = 0, 0, ""
+        n, differs = 0, []
+        is_open, queued = _in_work(src) if selfhosted else (False, set())
         for sid in pick:
             key = "series/" + urllib.parse.quote(sid, safe="") + ".csv"
             try:
@@ -321,8 +403,16 @@ def main() -> int:
                 continue          # unresolvable locally — a mirror gap, not a serving defect
             n += 1
             if served != fresh:
-                bad += 1
-                first = first or sid
+                differs.append(sid)
+        if selfhosted and differs:
+            again, more = _in_work(src)                               # a pass can start, or end, while this looks
+            stale = [] if is_open or again else [s for s in differs if s not in queued | more]
+            if len(stale) < len(differs):
+                print(f"  IN WORK {src:23s} {len(differs) - len(stale)}/{n} differ, and the update pass is not finished "
+                      f"with them: not judged")
+            n -= len(differs) - len(stale)
+            differs = stale
+        bad, first = len(differs), differs[0] if differs else ""
         total_bad += bad
         total_cmp += n
         if bad:
@@ -345,6 +435,9 @@ def main() -> int:
               else "Repair: python tools/repair_stale_csvs.py --source <sid> --apply")
         print("Then ask WHY it went stale: something merged without re-deriving (R380).")
         return 1
+    if selfhosted and total_cmp == 0:
+        print("NOT MEASURED: no object could be compared, so this run says nothing about the served bytes.")
+        return 2
     return 0
 
 

@@ -259,6 +259,12 @@ def _layout(base):
     with open(DECISION, "rb") as f:
         decision = f.read()
     (tools / "cadence_decision.ps1").write_bytes(decision + b"\r\n" + _WRAPPER.encode("ascii"))
+    shutil.copyfile(os.path.join(ROOT, "tools", "desktop_pass_plan.ps1"), tools / "desktop_pass_plan.ps1")
+    (base / "configs").mkdir()
+    shutil.copyfile(os.path.join(ROOT, "configs", "desktop_passes.json"), base / "configs" / "desktop_passes.json")
+    (base / "core").mkdir()                             # before T0
+    (base / "core" / "__init__.py").write_text("", encoding="ascii")
+    (base / "core" / "cutover.py").write_text("def is_cut_over():\n    return False\n", encoding="ascii")
     # A lister that routes nothing: a tick that proceeds reaches "starting", then "nothing to do", exit 0.
     (tools / "_list_local_sources.py").write_text("", encoding="ascii")
     return base

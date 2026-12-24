@@ -37,6 +37,8 @@ FETCHERS = os.path.join(ROOT, "updater", "strategies", "fetchers")
 ALIASES = {"pyyaml": "yaml", "pillow": "PIL", "beautifulsoup4": "bs4"}
 # First-party roots that live in this repo, not on PyPI.
 LOCAL_ROOTS = {"updater", "jobs", "core", "connectors", "clients", "econdl", "api", "tools"}
+# The line with which a tool puts tools/selfhost on its path.
+SELFHOST_ON_PATH = 'sys.path.insert(0, os.path.join(ROOT, "tools", "selfhost"))'
 
 
 def _declared() -> set:
@@ -61,10 +63,17 @@ def _module_path(dotted: str):
 def _imports_of(path: str):
     """(third_party_roots, local_dotted_modules) from one file's top-level import statements."""
     try:
-        tree = ast.parse(io.open(path, encoding="utf-8").read())
+        src = io.open(path, encoding="utf-8").read()
+        tree = ast.parse(src)
     except (SyntaxError, UnicodeDecodeError):
         return set(), set()
     third, local = set(), set()
+    siblings = ["tools", "jobs", "core"]
+    # tools/selfhost is on the path only of a file that puts it there, or that lies in it. For any other file the import
+    # would fail when it runs, so it stays in the list of what is missing.
+    selfhost = os.path.join(ROOT, "tools", "selfhost")
+    if SELFHOST_ON_PATH in src or os.path.dirname(os.path.abspath(path)) == os.path.abspath(selfhost):
+        siblings.append("tools/selfhost")
 
     def classify(dotted: str):
         root = dotted.split(".")[0]
@@ -75,9 +84,9 @@ def _imports_of(path: str):
         # after sys.path juggling (`import imf_direct_titles`); the dotted root then looks
         # third-party and the widened scan flagged 10 first-party modules as undeclared.
         # A name that resolves to a repo file IS first-party — follow it into the graph.
-        for d in ("tools", "jobs", "core"):
+        for d in siblings:
             if os.path.exists(os.path.join(ROOT, d, root + ".py")):
-                local.add(f"{d}.{root}")
+                local.add(f"{d.replace('/', '.')}.{root}")
                 return
         third.add(root)
 
