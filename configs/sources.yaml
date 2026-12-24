@@ -535,7 +535,7 @@ sources:
     name: "Transparency International (Corruption Perceptions Index)"
     license: cc-by-4.0
     terms_url: "https://transparency.org/permissions"
-    attribution: "Source: Transparency International (CPI)"
+    attribution: "Source: Transparency International, Corruption Perceptions Index, through the Humanitarian Data Exchange, licensed under CC BY 4.0"
   ucdp:
     name: "Uppsala Conflict Data Program (UCDP), Uppsala University"
     license: cc-by-4.0

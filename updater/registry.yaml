@@ -5033,12 +5033,12 @@ sources:
   review: true
   adapter:
     vintage_signal: Fetch the mirror CSV ourworldindata.org/grapher/ti-corruption-perception-index.csv (ETag/Last-Modified or max-year
-      compare vs stored parquet); rewrite only if a newer year appears. Generate the TI CDN xlsx fallback URL (CPI20XX) from
-      current year instead of the hardcoded TI_URLS list.
+      compare vs stored parquet), and since 2026-12-24 the change time of the publisher's own table at the Humanitarian Data
+      Exchange (data.humdata.org, global-corruption-perceptions-index, CC BY); the mirror still ended in 2024 ten months after CPI 2025.
     since_param: n/a
     out_paths_note: single file data/clean_full/transparency_ti/transparency_ti.parquet (~4KB, ~180 countries x ~13 years);
       ISO3 falls back to sanitized entity name for aggregates.
-    rate_note: no API key, CC BY; the mirror CSV reliably public; TI CDN xlsx frequently 403 (fallback only, needs openpyxl).
+    rate_note: no API key, CC BY; the mirror CSV reliably public; the table at data.humdata.org too. The web host of TI is not asked.
     key_env: none
     confidence: high
     open_question: none
