@@ -339,7 +339,12 @@ def test_suppressed_source_publishes_no_derived_subtitle_anywhere(G):
 
 def test_repeated_name_suffix_is_collapsed_for_display(G):
     """13 IMF catalogue rows read '... (SDG; direct from api.imf.org) (direct from api.imf.org)'. The page
-    shows the suffix once; the catalogue row is untouched (root fix is a separate catalogue write)."""
+    shows the suffix once, and tools/catalog_imf_direct.py does not write it two times any more."""
+    spec = importlib.util.spec_from_file_location("catalog_imf_direct_names", os.path.join(ROOT, "tools", "catalog_imf_direct.py"))
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    assert tool.source_name("IMF Reported SDG Data (SDG; direct from api.imf.org)") == "International Monetary Fund — IMF Reported SDG Data (SDG; direct from api.imf.org)"
+    assert tool.source_name("Fiscal Monitor (FM)") == "International Monetary Fund — Fiscal Monitor (FM) (direct from api.imf.org)"
     imf = "International Monetary Fund — IMF Reported SDG Data (SDG; direct from api.imf.org) (direct from api.imf.org)"
     want = "International Monetary Fund — IMF Reported SDG Data (SDG; direct from api.imf.org)"
     assert G._collapse_repeated_name_suffix(imf) == want

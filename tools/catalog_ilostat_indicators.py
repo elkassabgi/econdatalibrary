@@ -265,8 +265,8 @@ def main() -> int:
     spill = os.path.join(ROOT, "logs", "_duckspill", f"pid{os.getpid()}")
     os.makedirs(spill, exist_ok=True)
     meta_base = {
-        "citation_short": "ILOSTAT, International Labour Organization.",
-        "citation_long": ("International Labour Organization, ILOSTAT. Licensed CC BY 4.0. "
+        "citation_short": "International Labour Organization (ILOSTAT).",       # both as in configs/series_metadata.yaml
+        "citation_long": ("International Labour Organization, ILOSTAT. Retrieved from https://ilostat.ilo.org. "
                           "Compiled and redistributed by the Elkassabgi Data Library."),
         "description_processing": (
             "Retrieved from ILO's bulk indicator service and stored as zstd Parquet, one file "

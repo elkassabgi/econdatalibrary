@@ -36,6 +36,12 @@ CITATION_SHORT = "International Monetary Fund (IMF)."
 TERMS = "https://www.imf.org/en/about/copyright-and-terms"
 
 
+def source_name(name: str) -> str:
+    """The public name of the source. A --name can say "(SDG; direct from api.imf.org)" already: then the words are not added again."""
+    end = "direct from api.imf.org)"
+    return "International Monetary Fund — " + (name if name.endswith(end) else f"{name} ({end}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True)
@@ -202,7 +208,7 @@ def main() -> int:
     con.execute(
         "INSERT OR REPLACE INTO source(source_id,name,homepage,license_id,attribution,terms_url)"
         " VALUES(?,?,?,?,?,?)",
-        (a.source, f"International Monetary Fund — {a.name} (direct from api.imf.org)",
+        (a.source, source_name(a.name),
          "https://www.imf.org/en/data", "imf-terms",
          f"Source: International Monetary Fund, {a.name}. Retrieved directly from the IMF "
          f"SDMX API (api.imf.org).", TERMS))

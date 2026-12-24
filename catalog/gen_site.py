@@ -1697,14 +1697,15 @@ _DEFAULT = object()
 BOARD = " See the <a href=\"status.html\">Source Status board</a>."
 
 
-def refresh_rows(sid, cadence, wiring=_DEFAULT, meta=_DEFAULT, state=_DEFAULT, disc=_DEFAULT):
+def refresh_rows(sid, cadence, wiring=_DEFAULT, meta=_DEFAULT, state=_DEFAULT, disc=_DEFAULT, end=None):
     """The "Update cadence" and "Automated refresh" rows of a source page: [(label, html), ...]. Every sentence is
     one the registry, updater/discontinued.yaml or the updater state proves (AR-345):
 
       discontinued (discontinued.yaml)  "none - discontinued by the publisher"; "archival - <publisher> has
                                         discontinued this dataset. This is the final copy, and it is not updated."
                                         Checked FIRST: no other rule may promise a refresh for it.
-      paused (registry)                 "(paused)"; "paused - <reason>."
+      paused (registry)                 "(paused)"; "paused - <reason>. The data here goes up to <end>." (`end`: the last
+                                        date of the page's own temporal coverage; no sentence without one)
       wired (WIRING: the cloud daily, the heavy matrix, sec-edgar-daily)
                                         the cadence; "live - this database is on the daily update run"
       served_by: lane                   "(its own update lane)"; "refreshed by its own update lane, not the cloud
@@ -1730,7 +1731,11 @@ def refresh_rows(sid, cadence, wiring=_DEFAULT, meta=_DEFAULT, state=_DEFAULT, d
 
     if m.get("paused"):
         cad("paused")
-        rows.append(("Automated refresh", "<strong>paused</strong> &mdash; " + esc(m["paused"]) + "." + BOARD))
+        upto = ""
+        if end:
+            upto = (f" The data here goes up to {esc(end)}" +
+                    (f", {FORWARD_DEFAULT_LABEL} included." if str(end) > TODAY else "."))
+        rows.append(("Automated refresh", "<strong>paused</strong> &mdash; " + esc(m["paused"]) + "." + upto + BOARD))
         return rows
     wired = bool(wiring.get(sid, False)) if wiring else None
     if wired is None:
@@ -3044,7 +3049,7 @@ def render_dataset_page(rec):
     # Say plainly whether that cadence is running, paused, or still a target (refresh_rows: a bare
     # "Update cadence: monthly" on a database that has no updater yet reads as a promise, and "not yet
     # wired" on one that has run before, or is paused on purpose, is untrue).
-    acc_rows.extend(refresh_rows(rec["id"], rec["cadence"]))
+    acc_rows.extend(refresh_rows(rec["id"], rec["cadence"], end=None if nys else rec["cov_end"]))
     # "Update strategy" and "Storage layout" rows REMOVED 2026-11-18: the first printed an updater
     # enum ("overwrite if changed", "giant changed units") that describes our machinery, not the data;
     # the second printed internal store paths (data/clean_full/<src>/<FLOW>.parquet, checkpoint
