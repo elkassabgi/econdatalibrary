@@ -171,11 +171,14 @@ def test_2b_a_moved_key_dimension_is_refused_and_nothing_is_merged(imf, dims):
 
 @pytest.mark.parametrize("stale_record", [True, False])
 def test_2c_a_moved_key_is_refused_without_a_record_of_this_pull(imf, stale_record):
-    """The sliced pull records no dimensions; the record of an earlier pull can lie beside the stage."""
+    """The sliced pull records no dimensions. The record of an earlier pull can still lie in the stage folder: it is set
+    aside, never taken for the record of this one."""
     before = open(imf.path, "rb").read()
     imf.dims = None
-    if not stale_record:
-        os.remove(os.path.join(imf.dir, f"_staging_{SRC}.parquet.dims.json"))
+    if stale_record:
+        os.makedirs(M._stage_dir(SRC), exist_ok=True)
+        with open(os.path.join(M._stage_dir(SRC), f"{SRC}.stage.dims.json"), "w", encoding="utf-8") as fh:
+            json.dump({"key_dims": ["OLD"]}, fh)
     imf.data[("BOP:AAA.Q.X.USD", D1)] = 5.0                  # ONE key of another form among good ones
     assert imf.turn() == ("partial", set())
     assert open(imf.path, "rb").read() == before

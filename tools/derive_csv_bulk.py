@@ -39,6 +39,7 @@ _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.environ.get("ECONDL_ROOT") or _REPO
 sys.path.insert(0, _REPO)
 sys.path.insert(0, os.path.join(_REPO, "clients", "python"))
+from core.store_files import is_working_file  # noqa: E402
 
 from core import csv_proof  # noqa: E402
 
@@ -711,7 +712,8 @@ def main() -> int:
         local=a.allow_stale_mirror and _ent.get("run_location") == "local")
     paths = sorted(os.path.join(dp, f)
                    for dp, _dn, fs in os.walk(src_dir) for f in fs
-                   if f.endswith(".parquet") and not f.endswith("__series.parquet"))
+                   if f.endswith(".parquet") and not f.endswith("__series.parquet")
+                   and not is_working_file(os.path.join(dp, f), src_dir))     # a stopped loader's file is not data
 
     # LICENCE EXCLUSIONS ARE STRUCTURAL, NOT A FLAG. tools/catalog_complete.py refuses to
     # catalogue files whose licence is not the directory's source licence, and until now this

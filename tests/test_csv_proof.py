@@ -50,7 +50,9 @@ def test_every_file_must_be_the_stored_one(two):
 @pytest.mark.parametrize("key,proof", [
     ("clean_full/zz/C.parquet", False), ("clean_full/zz/_live/A.parquet", False), ("clean_grouped/zz/C.parquet", False),
     ("clean_full/zz/_split_map.json", False), ("clean_full/zz/A__series.parquet", True), ("clean_full/zz/log.txt", True),
-    ("clean_full/zz2/C.parquet", True)])
+    ("clean_full/zz2/C.parquet", True), ("clean_full/zz/C.part0.parquet", True), ("clean_full/zz/_staging_zz.parquet", True),
+    ("clean_full/zz/parts/C.parquet", True), ("clean_full/zz/part_001.parquet", False),
+    ("clean_full/zz/_catalog_c.parquet", False)])
 def test_a_store_file_that_is_only_on_r2_makes_no_proof(two, capsys, key, proof):
     """Every local file is equal, and the CSVs still lack the rows of the file that is not here."""
     paths, etags, root = two
@@ -196,13 +198,14 @@ def test_the_resolvers_that_read_a_folder_are_named():
     from core import derive_csv                                      # noqa: F401 - it puts econdl on the path
     from econdl import _resolve
     many = {src for src, fn in _resolve._RESOLVERS.items()
-            if any(x in inspect.getsource(fn) for x in ("glob.glob(", "os.path.isdir("))}
+            if any(x in inspect.getsource(fn) for x in ("glob.glob(", "os.path.isdir(", "data_files("))}
     # fed_board looks at all its files only for an id without a flow: read_by() names that case
     assert many == set(csv_proof.READS_FOLDER) | {"fed_board"}
 
 
 @pytest.mark.parametrize("where", ["R2", "local", "after T0"])
-@pytest.mark.parametrize("name,counts", [("C.parquet", True), ("_live/A.parquet", True), ("log.txt", False)])
+@pytest.mark.parametrize("name,counts", [("C.parquet", True), ("_live/A.parquet", True), ("log.txt", False),
+                                         ("part_001.parquet", True), ("C.part0.parquet", False), ("parts/C.parquet", False)])
 def test_a_store_file_that_comes_during_the_run_is_no_proof(two, tmp_path, where, name, counts):
     paths, etags, root = two
     if where == "after T0":

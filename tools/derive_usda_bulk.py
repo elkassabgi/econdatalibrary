@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import glob
 import io
 import os
 import random
@@ -43,6 +42,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from core import catalog_path  # noqa: E402 - the one catalogue resolver (plan step 1)
+from core.store_files import data_files  # noqa: E402 - never a loader's working file
 sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 
 SRC = "usda"
@@ -52,9 +52,7 @@ MAX_FAILED_IN_A_ROW = 5
 
 
 def _files():
-    return sorted(f.replace(os.sep, "/")
-                  for f in glob.glob(os.path.join(ROOT, "data", "clean_full", SRC,
-                                                  "**", "*.parquet"), recursive=True))
+    return sorted(f.replace(os.sep, "/") for f in data_files(os.path.join(ROOT, "data", "clean_full", SRC)))
 
 
 def _catalogued() -> set:

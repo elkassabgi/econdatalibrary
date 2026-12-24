@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from . import r2_util  # noqa: E402
 
+from .store_files import data_files  # noqa: E402
 from . import catalog_path  # noqa: E402 - the one catalogue resolver
 from . import csv_proof  # noqa: E402
 
@@ -353,8 +354,7 @@ def resolved_paths(res) -> list:
         return [str(x) for x in p]
     p = str(p)
     if os.path.isdir(p):
-        import glob as _glob                                          # noqa: PLC0415
-        return sorted(_glob.glob(os.path.join(p, "**", "*.parquet"), recursive=True))
+        return data_files(p)                      # never a loader's working file (core/store_files.py)
     return [p]
 
 

@@ -15,23 +15,21 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 
-def test_carry_moves_staged_sidecar(monkeypatch):
+def test_carry_moves_staged_sidecar(monkeypatch, tmp_path):
     from updater.strategies.fetchers import _imf_direct as M
     from updater import blob
-    store = {"/out/_staging_x.parquet.dims.json": b'{"key_dims": ["A"]}'}
+    (tmp_path / "x.stage.dims.json").write_bytes(b'{"key_dims": ["A"]}')
     written = {}
-    monkeypatch.setattr(blob, "read_bytes", lambda p: store.get(p.replace("\\", "/")))
     monkeypatch.setattr(blob, "write_bytes_atomic",
                         lambda p, d: written.__setitem__(p.replace("\\", "/"), d))
-    assert M._carry_dims_sidecar("/out/_staging_x.parquet", "/out/x.parquet") is True
+    assert M._carry_dims_sidecar(str(tmp_path / "x.stage"), "/out/x.parquet") is True
     assert written == {"/out/x.parquet.dims.json": b'{"key_dims": ["A"]}'}
 
 
-def test_carry_absent_sidecar_is_quiet(monkeypatch):
+def test_carry_absent_sidecar_is_quiet(monkeypatch, tmp_path):
     from updater.strategies.fetchers import _imf_direct as M
     from updater import blob
-    monkeypatch.setattr(blob, "read_bytes", lambda p: None)
     called = []
     monkeypatch.setattr(blob, "write_bytes_atomic", lambda p, d: called.append(p))
-    assert M._carry_dims_sidecar("/out/_staging_x.parquet", "/out/x.parquet") is False
+    assert M._carry_dims_sidecar(str(tmp_path / "x.stage"), "/out/x.parquet") is False
     assert not called

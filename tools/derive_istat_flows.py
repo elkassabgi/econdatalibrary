@@ -53,6 +53,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from core import crawl_out  # noqa: E402
 from core import csv_proof  # noqa: E402
+from core.store_files import is_working_file  # noqa: E402 - never a loader's working file
 
 
 SOURCE = "istat"
@@ -288,7 +289,7 @@ def main() -> int:
                  f"local store and the cloud store are proved with each other in that time (tools/crawl_waiting.py)")
 
     files = sorted(f.replace("\\", "/") for f in glob.glob(os.path.join(STORE, "*.parquet"))
-                   if not f.endswith("__series.parquet"))
+                   if not f.endswith("__series.parquet") and not is_working_file(f, STORE))
     n_store = len(files)          # BEFORE --only filters it. NOTE --limit narrows nothing here: it breaks
                                  # the LOOP, which is why `processed` exists below
     n_done = 0                    # what the loop ACTUALLY processed; --limit breaks it

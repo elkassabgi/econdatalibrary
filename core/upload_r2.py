@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 
 from . import crawl_out, r2_util
 
@@ -30,17 +29,13 @@ DEFAULT_PREFIX = "clean_full"
 # 373 flushed .partN.parquet plus __series sidecars (0.21 GB). Uploading those costs money
 # for data nobody can use and, worse, puts objects in clean_full/<source>/ that the
 # resolver and the CSV derive would treat as real tables.
-_PART_RE = re.compile(r"\.part\d*\.parquet$", re.I)
-_EXCL_DIRS = {"parts", "_cache", "_tmp"}
+# The names are in ONE place since 2026-12: clients/python/econdl/_storefiles.py.
 
 
 def _is_intermediate(rel: str) -> bool:
     """rel is the store-relative POSIX path (e.g. 'gus_dbw/parts/area_16/v1.parquet')."""
-    segs = rel.split("/")
-    if _EXCL_DIRS.intersection(segs[:-1]):     # any DIRECTORY segment, not the filename
-        return True
-    fn = segs[-1]
-    return bool(_PART_RE.search(fn)) or fn.endswith("__series.parquet") or "ckpt" in fn.lower()
+    from .store_files import is_working_file      # here: --help and the refusal after T0 need no client library
+    return is_working_file(rel) or rel.endswith("__series.parquet")
 
 
 def _iter_parquet(store: str):
