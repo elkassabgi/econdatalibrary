@@ -86,6 +86,9 @@ WHOLE_FILE, LANE_FILE = "_whole.json", "_lane_whole.json"     # {code: {"vintage
 WHOLE_MINUTES = 15                    # no new request for a whole dataset after this time of the pass; the unit has a hard limit of 45 minutes
 WHOLE_TIMEOUT = 180                   # seconds, one try; then the newest year
 _WHOLE: dict = {"left": 0, "until": 0.0, "read": {}, "tail_only": []}       # this pass; reset by _run
+QUEUE_PAUSES = (5, 10, 20, 40)        # seconds before each new request for a table that Eurostat has queued, see _ask
+QUEUE_SECONDS_PER_PASS = 600          # all these pauses of one pass together
+_QUEUE: dict = {"left": QUEUE_SECONDS_PER_PASS, "tables": []}                                    # this pass; reset by _run
 CSV_ACCEPT = "text/html,*/*"   # Eurostat ignores Accept; format is in the query
 RATE = 1.0
 TIMEOUT = 600
@@ -377,12 +380,32 @@ def _since_param(since: str | None) -> str:
     return f"&startPeriod={d.year:04d}"  # year granularity is safe across all freqs
 
 
+def _is_queued(content) -> bool:
+    """Is this answer a ticket instead of the data? HTTP 200 with a SOAP envelope of about 270 bytes:
+    <queued><id>...</id><status>SUBMITTED</status></queued>."""
+    return bool(content) and content[:64].lstrip().startswith(b"<") and b"<queued>" in content[:2000]
+
+
 def _ask(flow_id, params, session, timeout=None, **kw):
-    """(body or None, the HTTP status of the answer)."""
-    seen: dict = {}
-    content = http_get(DATA_URL.format(code=flow_id) + params, CSV_ACCEPT, timeout or TIMEOUT, rate=RATE, session=session,
-                       seen=seen, **kw)
-    return content, seen.get("status")
+    """(body or None, the HTTP status of the answer).
+
+    A TICKET IS NOT A BROKEN TABLE. For a larger table Eurostat can answer that it has queued the request. The same request
+    a little later gives the data (2026-12-24: sts_intv_m and sts_inppnd_q, a ticket first, the CSV 20 s later). The
+    ticket was booked as structural, one try, then a back-off of up to 16 days: on 2026-12-24 521 tables stood as structural,
+    509 of them public (nobody recorded how many by a ticket). So wait and ask again. When it still does not come, that is a passing failure."""
+    for pause in (*QUEUE_PAUSES, None):
+        seen: dict = {}
+        content = http_get(DATA_URL.format(code=flow_id) + params, CSV_ACCEPT, timeout or TIMEOUT, rate=RATE, session=session,
+                           seen=seen, **kw)
+        if not _is_queued(content):
+            return content, seen.get("status")
+        if flow_id not in _QUEUE["tables"]:
+            _QUEUE["tables"].append(flow_id)
+        if pause is None or pause > _QUEUE["left"]:
+            break
+        _QUEUE["left"] -= pause
+        time.sleep(pause)
+    raise TransientError(f"{flow_id}: Eurostat queued the request and did not give the data in this pass")
 
 
 def _release_of(content) -> "_dt.date | None":
@@ -704,9 +727,13 @@ def _take_lane(catalog: dict) -> dict:
 
 def _run(unit) -> Result:
     _WHOLE.update(left=WHOLE_VALUES_PER_PASS, until=time.monotonic() + WHOLE_MINUTES * 60, read={}, tail_only=[])
+    _QUEUE.update(left=QUEUE_SECONDS_PER_PASS, tables=[])
     try:
         return _run_flows(unit)
     finally:
+        if _QUEUE["tables"]:
+            print(f"[eurostat] queued by Eurostat, asked again: {len(_QUEUE['tables'])} tables, "
+                  f"{QUEUE_SECONDS_PER_PASS - _QUEUE['left']:.0f} s of pauses", flush=True)
         _save_whole()
 
 
