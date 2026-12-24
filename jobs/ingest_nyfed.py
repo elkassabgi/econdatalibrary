@@ -14,6 +14,9 @@ import pyarrow as pa, pyarrow.parquet as pq
 import requests
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from updater.error_text import no_request_query  # noqa: E402
 OUT = os.path.join(ROOT, "data", "clean_full", "nyfed")
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 FRED_BASE = "https://api.stlouisfed.org/fred/series/observations"
@@ -86,7 +89,7 @@ def fetch_series(name, fred_id):
         n = len(dates)
         log(f"  {name} ({fred_id}): {n:,} obs written"); return n
     except Exception as e:
-        log(f"  {name}: ERR {type(e).__name__}: {e}"); return 0
+        log(no_request_query(f"  {name}: ERR {type(e).__name__}: {e}", api_key)); return 0
 
 
 def main():

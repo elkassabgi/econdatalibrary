@@ -109,6 +109,23 @@ def test_a_clean_campaign_clears_its_debt(run):
     assert run.cleared == ["zzsrc"]
 
 
+@pytest.mark.parametrize("cutoff", [(), ("--skip-newer-than", "2026-09-24T00:00:00Z")], ids=["plain", "with-cutoff"])
+def test_no_clear_writes_every_csv_and_never_touches_the_debt(run, capsys, cutoff):
+    """The local state holds no debt row here. That is the case the cutoff check cannot see: a cloud pass booked the
+    debt, the tool finds nothing locally, and the clear then pulls the authoritative row and removes it."""
+    store = Store()
+    assert run(store, "--no-clear", *cutoff) in (0, None)
+    assert len(store.put) == 2 and run.cleared == []
+    out = capsys.readouterr().out
+    assert "NOT cleared (--no-clear" in out and "--source zzsrc --clear-owed-only" in out
+
+
+def test_no_clear_with_clear_owed_only_is_refused(run):
+    with pytest.raises(SystemExit):
+        run(Store(), "--no-clear", "--clear-owed-only")
+    assert run.cleared == []
+
+
 def test_a_failed_upload_fails_the_run_and_clears_nothing(run, monkeypatch):
     """R1213: csv_bulk exiting 0 on errors, or counting a failed PUT as put, survived every test."""
     class Refusing(Store):

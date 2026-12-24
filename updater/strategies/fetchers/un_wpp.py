@@ -68,7 +68,7 @@ def _targets():
 
 def _cond_get(url, stored, tries=4):
     """Conditional GET honouring BOTH validators. Returns
-    ('not_modified',None,None,None) | ('ok',bytes,lm,etag) | ('gone',...)."""
+    ('not_modified',None,None,None) | ('ok',bytes,lm,etag) | ('gone',None,'HTTP <status>',None)."""
     headers = dict(UA)
     if stored.get("lm"):
         headers["If-Modified-Since"] = stored["lm"]
@@ -86,12 +86,12 @@ def _cond_get(url, stored, tries=4):
         if r.status_code == 200:
             return "ok", r.content, r.headers.get("Last-Modified"), r.headers.get("ETag")
         if r.status_code in (400, 404):
-            return "gone", None, None, None
+            return "gone", None, f"HTTP {r.status_code}", None
         if r.status_code in _TRANSIENT_HTTP:
             if a == tries - 1:
                 raise TransientError(f"un_wpp HTTP {r.status_code}")
             continue
-        return "gone", None, None, None
+        return "gone", None, f"HTTP {r.status_code}", None
     raise TransientError("un_wpp: retry budget exhausted")
 
 
@@ -154,8 +154,10 @@ def update(unit, since) -> Result:
             continue
         if status == "not_modified":
             continue                       # current -> skipped, not counted
+        path = os.path.join(out_dir, out_name)
+        before = blob.row_count(path) if blob.exists(path) else 0
         if status == "gone":
-            tally.empty_unit(f"{label}: file gone upstream")
+            tally.missing_unit(SOURCE, label, f"{lm} at {url}", held=before > 0)
             continue
 
         try:
@@ -164,10 +166,10 @@ def update(unit, since) -> Result:
             tally.transient_unit(f"{label}: CSV parse failed — {type(e).__name__}")
             continue
         if not keys:
-            # Real body, zero rows. Empty (not structural): finalize() raises on any structural
-            # unit, which would abort the source and stop the OTHER file from publishing too.
-            # The validator is deliberately NOT advanced, so this file retries next tick.
-            tally.empty_unit(f"{label}: real body, 0 rows (empty on purpose, not structural)")
+            # Real body, zero rows. Named and partial, not structural: finalize() raises on any
+            # structural unit, which would abort the source and stop the OTHER file from
+            # publishing too. The validator is NOT advanced, so a later pass asks again.
+            tally.missing_unit(SOURCE, label, "a real body with 0 rows", held=before > 0)
             continue
 
         tbl = pa.table({
@@ -175,8 +177,6 @@ def update(unit, since) -> Result:
             "obs_date": pa.array(dates, pa.date32()),
             "value": pa.array(vals, pa.float64()),
         })
-        path = os.path.join(out_dir, out_name)
-        before = blob.row_count(path) if blob.exists(path) else 0
         try:
             n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
         except DefinitiveError as e:

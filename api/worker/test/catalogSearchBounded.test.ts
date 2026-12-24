@@ -20,7 +20,7 @@ import { test } from "node:test";
 
 register(new URL("./tsResolveHooks.mjs", import.meta.url));
 const {
-  handleCatalog, ftsTermsQuery, ftsPrefixQuery, idPrefixQuery, bareCodeIds, ID_PREFIX_COUNT_CAP, PREFIX_COUNT_CAP,
+  handleCatalog, ftsTermsQuery, ftsPrefixQuery, idPrefixQuery, bareCodeIds, ID_PREFIX_COUNT_CAP, PREFIX_COUNT_CAP, FTS_COUNT_CAP,
 } = await import("../src/catalog.ts");
 const { NON_REDISTRIBUTABLE } = await import("../src/denylist.ts");
 
@@ -49,17 +49,20 @@ const NO_WITHHELD = { ids: new Set<string>(), etag: "t", from: "store", closed: 
 
 /** A malformed MATCH (an unbalanced paren, `-`, `.`, or FTS5's `col:` filter syntax outside quotes) throws. */
 function ftsThrowsOnSyntax(expr: string) {
-  if (/[():.\-]/.test(expr.replace(/"[^"]*"/g, ""))) throw new Error("fts5: syntax error");
+  const bare = expr.replace(/"[^"]*"/g, "");
+  if (/[:.\-]/.test(bare) || bare.split("(").length !== bare.split(")").length) throw new Error("fts5: syntax error");
 }
+
+/** What a statement on the index answers: the count of the matches walked, then the matches. */
+const walk = (rows: Row[] = [], walked = rows.length): Row[] => [{ series_id: null, walked }, ...rows];
 
 /** Default catalogue: every statement finds nothing. */
 const EMPTY: Answer = (sql, binds) => {
-  if (sql.includes("MATCH")) ftsThrowsOnSyntax(String(binds[0]));
+  if (sql.includes("MATCH")) { ftsThrowsOnSyntax(String(binds[0])); return walk(); }
   return sql.includes("COUNT(") ? { n: 0 } : [];
 };
 
 const isFts = (c: Call) => c.sql.includes("series_fts MATCH ?");
-const isPage = (c: Call) => !c.sql.includes("COUNT(");
 
 async function ask(qs: string, answer: Answer = EMPTY, supported = "bea,bls,noaa") {
   const calls: Call[] = [];
@@ -110,9 +113,10 @@ test("a zero-match global q (a partial word) issues only bounded statements and 
   assert.equal(r.body.total, 0);
   assert.deepEqual(r.body.results, []);
   assertBounded(r.calls, "q=emplo");
-  // FTS page x2, bare-code PK seeks x2 (bea,bls on the primary; noaa on the shard), prefix FTS page x2
-  assert.equal(r.calls.length, 6, r.calls.map((c) => c.sql).join("\n---\n"));
-  assert.deepEqual(r.calls.filter(isFts).map((c) => c.binds[0]), ["emplo", "emplo", '"emplo"*', '"emplo"*']);
+  // the index in both databases, bare-code PK seeks x2 (bea,bls on the primary; noaa on the shard), singular and plural, prefix
+  assert.equal(r.calls.length, 8, r.calls.map((c) => c.sql).join("\n---\n"));
+  assert.deepEqual(r.calls.filter(isFts).map((c) => c.binds[0]),
+    ["emplo", "emplo", '"emplo"*', '"emplo"*', '("emplo" OR "emplos")', '("emplo" OR "emplos")']);
   assert.equal(r.body.total_is_lower_bound, undefined, "the field appears only when a cap was reached");
 });
 
@@ -124,23 +128,27 @@ test("the same zero-match q under lang= (the site's non-English search) is bound
   assert.ok(r.calls.filter(isFts).some((c) => c.binds[0] === '"chôm"*'));
 });
 
-test("a malformed MATCH (covid-19, GDP (nominal) is retried as quoted terms on the index, never as LIKE", async () => {
+test("a malformed FTS5 expression (covid-19, GDP (nominal) is retried once as quoted terms", async () => {
   const hit = { series_id: "bea:GDP", source_id: "bea", title: "GDP nominal", metadata: null };
-  const answer: Answer = (sql, binds) => {
+  const shard = { ...hit, series_id: "noaa:GDP", source_id: "noaa" };
+  const answer: Answer = (sql, binds, db) => {
     if (sql.includes("MATCH")) {
       ftsThrowsOnSyntax(String(binds[0]));
-      if (sql.includes("COUNT(")) return { n: 1 };
-      return binds[0] === '"GDP" "nominal"' ? [hit] : [];
+      return ['"GDP" "nominal"', '"GDP" "OR" "nominal"'].includes(String(binds[0])) ? walk([db === "CATALOG" ? hit : shard]) : walk();
     }
+    if (sql.includes("json_each")) return [hit, shard].filter((x) => (JSON.parse(String(binds[0])) as string[]).includes(x.series_id));
     return sql.includes("COUNT(") ? { n: 0 } : [];
   };
   const r = await ask("q=" + encodeURIComponent("GDP (nominal"), answer);
   assert.equal(r.status, 200);
   assertBounded(r.calls, "q=GDP (nominal");
-  const exprs = r.calls.filter((c) => isFts(c) && isPage(c)).map((c) => c.binds[0]);
-  assert.deepEqual(exprs, ["GDP (nominal", "GDP (nominal", '"GDP" "nominal"', '"GDP" "nominal"']);
-  assert.deepEqual(r.body.results.map((x: Row) => x.series_id), ["bea:GDP", "bea:GDP"]);
-  assert.equal(r.body.total, 2, "the two databases' FTS counts, summed");
+  assert.deepEqual(r.calls.filter(isFts).map((c) => c.binds[0]), ["GDP (nominal", "GDP (nominal", '"GDP" "nominal"', '"GDP" "nominal"']);
+  assert.deepEqual(r.body.results.map((x: Row) => x.series_id), ["bea:GDP", "noaa:GDP"]);
+  assert.equal(r.body.total, 2, "the matches of the two databases, together");
+  assert.ok(r.calls.filter(isFts).every((c) => c.binds[1] === FTS_COUNT_CAP + 1), "capped");
+  const bad = await ask("q=" + encodeURIComponent("GDP OR (nominal"), answer);
+  assert.deepEqual(bad.calls.filter(isFts).map((c) => c.binds[0]).slice(-2), ['"GDP" "OR" "nominal"', '"GDP" "OR" "nominal"']);
+  assert.equal(bad.body.total, 2);
   const c19 = await ask("q=covid-19");
   assertBounded(c19.calls, "q=covid-19");
   assert.ok(c19.calls.some((c) => c.binds[0] === '"covid" "19"'));
@@ -162,8 +170,7 @@ test("a bare native code is an exact PK lookup in every served source, typed and
   const row = { series_id: "bls:CUUR0000SA0", source_id: "bls", title: "CPI-U, all items", metadata: null };
   const answer: Answer = (sql, binds) => {
     if (sql.includes("json_each")) return (JSON.parse(String(binds[0])) as string[]).includes("bls:CUUR0000SA0") ? [row] : [];
-    if (sql.includes("MATCH")) ftsThrowsOnSyntax(String(binds[0]));
-    return sql.includes("COUNT(") ? { n: 0 } : [];
+    return EMPTY(sql, binds, "");
   };
   const r = await ask("q=cuur0000sa0", answer);
   assertBounded(r.calls, "q=cuur0000sa0");
@@ -182,20 +189,22 @@ test("a bare native code is an exact PK lookup in every served source, typed and
 });
 
 test("the prefix retry's count is capped, and a capped total is marked as a lower bound", async () => {
-  const many = Array.from({ length: 3 }, (_, i) => ({ series_id: `bls:E${i}`, source_id: "bls", title: "Employment", metadata: null }));
-  const answer: Answer = (sql, binds) => {
+  const many = (db: string) => Array.from({ length: PREFIX_COUNT_CAP + 1 }, (_, i) =>
+    ({ series_id: `${db === "CATALOG" ? "bls" : "noaa"}:E${i}`, source_id: "bls", title: "Employment", metadata: null }));
+  const answer: Answer = (sql, binds, db) => {
     if (sql.includes("MATCH")) {
-      if (binds[0] !== '"emplo"*') return sql.includes("COUNT(") ? { n: 0 } : [];
-      return sql.includes("COUNT(") ? { n: Number(binds[1]) } : many;   // the database saturates the cap
+      return binds[0] === '"emplo"*' ? walk(many(db), Number(binds[1])) : walk();   // the database saturates the cap
     }
+    if (sql.includes("json_each")) return many(db).filter((x) => (JSON.parse(String(binds[0])) as string[]).includes(x.series_id));
     return sql.includes("COUNT(") ? { n: 0 } : [];
   };
   const r = await ask("q=emplo", answer);
   assertBounded(r.calls, "q=emplo (prefix)");
-  const counts = r.calls.filter((c) => isFts(c) && !isPage(c));
+  const counts = r.calls.filter((c) => isFts(c) && c.binds[0] === '"emplo"*');
   assert.equal(counts.length, 2);
   for (const c of counts) {
-    assert.match(c.sql.replace(/\s+/g, " "), /SELECT COUNT\(\*\) AS n FROM \(SELECT 1 FROM series_fts .* LIMIT \?\)$/);
+    assert.match(c.sql, /AS MATERIALIZED \(SELECT series_id FROM series_fts WHERE series_fts MATCH \?1 LIMIT \?2\)/);
+    //\(\*\) AS n FROM \(SELECT 1 FROM series_fts .* LIMIT \?\)$/);
     assert.equal(c.binds[1], PREFIX_COUNT_CAP + 1);
   }
   assert.equal(r.body.total, 2 * PREFIX_COUNT_CAP);
@@ -243,12 +252,37 @@ test("id-prefix total is capped yet never below the page it returned", async () 
   assert.equal(r.body.total_is_lower_bound, true);
 });
 
-test("CONTROL: the scoped (source=) zero-match search still takes its LIKE fallback", async () => {
-  const r = await ask("source=bls&q=onfarm");
-  const likes = r.calls.filter((c) => /LIKE \?/.test(c.sql));
-  assert.equal(likes.length, 2, "the recorder sees the scoped LIKE page and its count");
-  assert.ok(likes.every((c) => /source_id = \?/.test(c.sql)));
-  assertBounded(r.calls, "source=bls&q=onfarm");
+test("every index statement carries its cost bound INSIDE, and none of a search is a LIKE", async () => {
+  for (const qs of ["q=alpha", "q=alpha&offset=400&limit=500", "q=emplo", "source=bls&q=alpha", "source=bls&q=alpha%20OR%20beta", "source=bls&q=lpha"]) {
+    const r = await ask(qs);
+    assertBounded(r.calls, qs);
+    for (const c of r.calls) {
+      assert.ok(!/LIKE \?/.test(c.sql), qs);
+      if (c.sql.includes("MATCH")) assert.match(c.sql, /\(SELECT series_id(?:, title, geography)? FROM series_fts WHERE series_fts MATCH \?1?( AND rowid BETWEEN [^)]*\)[^)]*\))? LIMIT \?[24]\)/, qs);
+    }
+  }
+});
+
+test("cut short with nothing visible, or paged past what was read: a 400 with the reason, never an empty 200", async () => {
+  const some = (n: number, db: string) => Array.from({ length: n }, (_, i) => ({ series_id: `${db}:${i}`, title: "alpha", metadata: null }));
+  const cut = (n: number): Answer => (sql, _b, db) => sql.includes("MATCH") ? walk(some(n, db), FTS_COUNT_CAP + 1) : [];
+  const none = await ask("q=alpha", cut(0));
+  assert.deepEqual([none.status, none.body.error], [400, "search_too_broad"]);
+  const past = await ask("q=alpha&offset=90000", cut(FTS_COUNT_CAP));
+  assert.deepEqual([past.status, past.body.error], [400, "offset_too_deep"]);
+  const whole = await ask("q=alpha&offset=90000", (sql, _b, db) => sql.includes("MATCH") ? walk(some(7, db)) : []);
+  assert.deepEqual([whole.status, whole.body.total], [200, 14], "control: a complete search answers an empty page with its total");
+});
+
+test("a search that no LIMIT can bound is refused before any statement", async () => {
+  for (const [q, error] of [["ab*", "prefix_too_short"], ["ab *", "prefix_too_short"], ["\"alpha be\"*", "prefix_too_short"],
+    ["alpha ".repeat(40), "query_too_long"], ["abc* OR abd* OR abe*", "query_too_long"]]) {
+    for (const src of ["", "&source=bls"]) {
+      const r = await ask("q=" + encodeURIComponent(q) + src);
+      assert.deepEqual([r.status, r.body.error, r.calls.length], [400, error, 0], q);
+    }
+  }
+  assert.equal((await ask("q=alpha*")).status, 200);
 });
 
 test("ftsTermsQuery, ftsPrefixQuery, idPrefixQuery, bareCodeIds", () => {

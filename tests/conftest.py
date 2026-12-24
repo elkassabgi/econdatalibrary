@@ -233,6 +233,12 @@ def _no_production_paths(tmp_path_factory):
         mp.setattr(catalog_path, "CHECKOUT_PATH", str(own / "checkout" / "data" / "catalog.db"))
         if blob is not None and hasattr(blob, "SELFHOST_BLOB_ROOT"):
             mp.setattr(blob, "SELFHOST_BLOB_ROOT", str(own / "blobs"))
+        # the machine-wide "publish_<source>" locks live in E:'s logs/ (updater/writer_lock.py): core.derive_csv,
+        # core.upload_r2 and derive_one take them for cbs_nl and gus_dbw, and a test must never hold the real one
+        from updater import writer_lock
+        (own / "live" / "logs").mkdir(parents=True, exist_ok=True)
+        if hasattr(writer_lock, "LIVE_LOGS"):
+            mp.setattr(writer_lock, "LIVE_LOGS", str(own / "live" / "logs"))
         if econdl_catalog is not None:
             for name, value in (("_CUTOVER_FLAG", cutover.FLAG_PATH), ("_BUILD_DB", catalog_path.BUILD_PATH),
                                 ("_DEFAULT_DB", catalog_path.CHECKOUT_PATH)):

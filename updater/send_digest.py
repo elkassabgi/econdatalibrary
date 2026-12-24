@@ -416,6 +416,79 @@ def gus_dbw_beat_lines(beat, now: dt.datetime) -> list:
         return [GUS_DBW_UNKNOWN.format(why="the workstation has no gus_dbw store directory")]
     return gus_dbw_summary_lines(g, now)
 
+LOCAL_PUBLISH_OLD_H = 48.0     # the desktop pass is due about once a day
+LOCAL_PUBLISH_RUN_H = 9.0      # longer than its limit (6 h) and the time after which a hanging run is ended (2 h)
+
+
+def local_publish_lines(beat, now: dt.datetime) -> list:
+    """What tools/publish_local_crawl.py --round sent of the locally crawled sources, and what waits for a person. From the
+    workstation's beat only. An unreadable beat is already said by gus_dbw_beat_lines, so it gives no second line."""
+    if not isinstance(beat, dict) or "unreadable" in beat:
+        return []
+    doc, out = beat.get("local_publish"), []
+    if not isinstance(doc, dict):
+        return ["     local publish: ATTENTION UNKNOWN - the workstation beat carries no publish status"]
+    from updater.writer_lock import LOCAL_CRAWLS             # noqa: PLC0415
+    for src in sorted({*LOCAL_CRAWLS, *doc}):
+        s, head = doc.get(src), f"     {src} publish round: "
+        if src not in doc:                                   # a source that the beat leaves out must not leave the mail
+            out.append(head + "ATTENTION the workstation beat does not name it, so its state is UNKNOWN")
+            continue
+        if not isinstance(s, dict) or "unreadable" in s:
+            out.append(head + "ATTENTION the status could not be read: " + str(s)[:120])
+            continue
+        if s.get("absent"):
+            out.append(head + "ATTENTION it never ran on the workstation")
+            continue
+        if s.get("off"):
+            out.append(head + f"ATTENTION switched off: {str(s['off'])[:300]}")
+            continue
+        try:
+            age = _age_h(s["measured_utc"], now)
+        except (KeyError, TypeError, ValueError):
+            out.append(head + "ATTENTION the status has no readable time")
+            continue
+        old = f" ATTENTION not checked for {age:.0f} h;" if age > LOCAL_PUBLISH_OLD_H else ""
+        if s.get("running_since") and age > LOCAL_PUBLISH_RUN_H:       # end_round empties it; a killed run does not
+            old += f" ATTENTION the run of {s['running_since']} did not end;"
+        if not s.get("stamp"):
+            out.append(head + (old or " ").strip() + " no crawl round to publish yet")
+            continue
+        out.append(head.rstrip() + old + f" last run {s['stamp']}: {s.get('published', 0):,} published, "
+                   f"{s.get('current', 0):,} already current" + (f"; not finished: {s['ended_early']}" if s.get("ended_early") else ""))
+        new = s.get("new") or {}
+        why = "; ".join(f"{t}: {w}" for t, w in (new.get("refused") or {}).items())
+        out.append(f"     {src} new tables: stored {new.get('published', 0)}, waiting {new.get('waiting', 0)}, refused "
+                   f"{new.get('refused_n', 0)}" + (f" - ATTENTION {why}" if why else ""))
+        if s.get("refused_n"):
+            out.append(f"     {src}: ATTENTION {s['refused_n']} table(s) wait for a person: "
+                       + "; ".join(f"{t}: {w}" for t, w in s["refused"].items()))
+        if s.get("held_n"):
+            out.append(f"     {src}: {s['held_n']} table(s) could not be taken this time: " + ", ".join(s["held"]))
+        for key, text in (("failed", "table(s) failed"), ("half_done", "table(s) with an upload that is not proved"),
+                          ("steps_failed", "step(s) failed")):
+            if s.get(key):
+                out.append(f"     {src}: ATTENTION {len(s[key])} {text}: " + ", ".join(map(str, s[key][:10])))
+        if s.get("not_in_search_n"):
+            out.append(f"     {src}: {s['not_in_search_n']} new table(s) are stored but NOT visible to users yet: no search, "
+                       f"no download (the D1 catalogue is frozen until T0)")
+        dates_wait = int(s.get("catalogue_owed") or 0) - int(s.get("not_in_search_n") or 0)
+        if dates_wait > 0:
+            out.append(f"     {src}: {dates_wait} table(s) have corrected dates that users do NOT see yet: the public catalogue "
+                       f"still shows the old ones (the D1 catalogue is frozen until T0)")
+        if s.get("cut_over") and new.get("published"):
+            out.append(f"     {src}: users see the new tables and dates after the next nightly swap of the catalogue")
+        if s.get("names_to_clear_n"):
+            out.append(f"     {src}: {s['names_to_clear_n']} repaired table(s) are still named in "
+                       f"tools/flowgrain_known_store_defects.txt: take the names off")
+        if s.get("never"):
+            out.append(f"     {src}: {s['never']} table(s) on the never-publish list")
+        b = s.get("backups")
+        out.append(f"     {src}: " + (f"{b['objects']:,} backup object(s), {b['bytes'] / 1e9:.1f} GB" if isinstance(b, dict)
+                                       else "the backups could not be counted"))
+    return out
+
+
 GUARD_BEAT_KEY = "_aqueduct/guard_heartbeat.json"
 NOTICES_RUN_LATE_H = 30.0     # the runner is due once a day from 09:00 UTC; a day plus retries is late
 
@@ -460,6 +533,28 @@ def giant_lane_lines(entries, rows, now, held) -> list:
     return out + [""]
 
 
+def paused_lines(entries, reason_of) -> list:
+    """Text lines for the registry `paused:` sources, grouped by reason, or [] when none is paused. Shown in EVERY
+    report until the pause ends, so that a pause cannot be forgotten. `reason_of` is health.paused_reason: the
+    digest and the health table use one rule."""
+    by: dict = {}
+    for e in entries or []:
+        why = reason_of(e)
+        if why:
+            by.setdefault(why, []).append(e["source_id"])
+    if not by:
+        return []
+    n = sum(len(v) for v in by.values())
+    out = [f"  paused on purpose ({n} source(s)) - no scheduled run updates them, their stored data stays served, "
+           f"and they are in no count above. Served CSVs of theirs that wait for a re-derive (the csv retry queue, "
+           f"the health table's owed notes) are not rebuilt by a scheduled run during the pause. To end a pause, "
+           f"see the source's entry in updater/registry.yaml:"]
+    for why, sids in sorted(by.items(), key=lambda x: (-len(x[1]), x[0])):
+        out.append(f"     {len(sids)} source(s): {why}")
+        out.append(f"        {', '.join(sorted(sids))}")
+    return out + [""]
+
+
 CSV_RETRY_DRAIN_NOT_RECORDED = ("Which sources the last leftover drain did not reach is NOT RECORDED in the state "
                                 "file (only the desktop pass log names them, 'not drained this pass'), so this "
                                 "report cannot say.")
@@ -478,6 +573,25 @@ def read_csv_retry_queue(state_path: str):
             "FROM csv_retry_queue GROUP BY source_id")}
     finally:
         con.close()
+
+
+def csv_ended_section(health_path, now, entries) -> list:
+    """The CSV debts that a registry csv_ended claim excuses, from the verdict of this run's health check. When
+    that verdict cannot be used and the registry holds such a claim, the section says so."""
+    _judged, _made, why = gate_rotating(health_path, now)
+    if why is None:
+        try:
+            from updater.health import csv_ended_lines                    # noqa: PLC0415
+            with open(health_path, encoding="utf-8") as f:
+                lines = csv_ended_lines(_json.load(f)["sources"])
+            return lines + [""] if lines else []
+        except Exception as e:                                            # noqa: BLE001
+            why = f"the excused rows could not be read ({type(e).__name__})"
+    ids = [str(c.get("series_id")) for e in entries or [] for c in e.get("csv_ended") or [] if isinstance(c, dict)]
+    if not ids:
+        return []
+    return [f"  csv debts excused because the publisher ended the part: UNKNOWN this morning - {why}. "
+            f"Claims in the registry: {', '.join(sorted(ids))}", ""]
 
 
 def csv_retry_lines(groups, now, backlog_of, days) -> list:
@@ -499,13 +613,16 @@ def csv_retry_lines(groups, now, backlog_of, days) -> list:
     stamps = [age(v[1]) for v in groups.values()]
     known = [a for a in stamps if a is not None]
     n_back = sum(1 for s, v in groups.items() if backlog_of(v, now))
-    # "OLDEST CURRENT ENQUEUE", not "oldest debt" (review AR-285 F5): enqueue_csv_retry restarts an id's time when it
-    # is queued again, so a source that re-defers its ids every run reads young however long it has owed them.
-    head = (f"  csv retry queue (ids whose served CSV waits for a re-derive; it lags the store): {total:,} ids in "
-            f"{len(groups)} source(s), oldest current enqueue {max(known):.0f} days" if known else
-            f"  csv retry queue (ids whose served CSV waits for a re-derive; it lags the store): {total:,} ids in "
-            f"{len(groups)} source(s), oldest current enqueue unknown")
-    out = [head + f" (an id queued again restarts its time, so a debt can be older than shown); {n_back} past the "
+    # THE AGE COUNTS FROM THE FIRST BOOKING since 2026-12-23 (enqueue_csv_retry keeps it). Before, an id queued again
+    # restarted its time (review AR-285 F5), so a row booked before that date can be older than its stamp: said below.
+    # "MAY lag", not "lags": a row says that nobody has shown the CSV to be current, not that it is old. The
+    # queue holds both kinds: December 2026 found CSVs equal to the store, and imf_gfssoo_direct's 275,760 ids serve
+    # old rows (their store keys changed form, ledger R1725), which a comparison with the store cannot show.
+    head = (f"  csv retry queue (ids whose served CSV waits for a re-derive; it may lag the store): {total:,} ids in "
+            f"{len(groups)} source(s), oldest enqueue {max(known):.0f} days" if known else
+            f"  csv retry queue (ids whose served CSV waits for a re-derive; it may lag the store): {total:,} ids in "
+            f"{len(groups)} source(s), oldest enqueue unknown")
+    out = [head + f" (counted from the first booking; a row booked before 2026-12-23 can be older); {n_back} past the "
            f"health check's {float(days):g}-day BACKLOG mark:"]
     for sid, v in sorted(groups.items(), key=lambda kv: (-(age(kv[1][1]) or 0.0), kv[0])):
         a = age(v[1])
@@ -515,6 +632,24 @@ def csv_retry_lines(groups, now, backlog_of, days) -> list:
                    + (f"{a:6.1f}d" if a is not None else "     ?")
                    + (f" ({nul:,} unstamped)" if nul else "") + (f"  {mark}" if mark else ""))
     return out + ["  " + CSV_RETRY_DRAIN_NOT_RECORDED, ""]
+
+
+def coverage_lines(state_path: str) -> list:
+    """The mail's lines on catalogue dates (core/coverage_dates.py): how many are owed, and for each source how many
+    ids are refused and why. A state file without the tables RAISES, as read_csv_retry_queue does."""
+    from core.coverage_dates import refused_text                          # noqa: PLC0415
+    con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
+    try:
+        owed = con.execute("SELECT COUNT(*) FROM coverage_owed").fetchone()[0]
+        by: dict = {}
+        for sid, why, n in con.execute("SELECT source_id, reason, COUNT(*) FROM coverage_refused "
+                                       "GROUP BY source_id, reason"):
+            by.setdefault(sid, {})[why] = n
+    finally:
+        con.close()
+    total = sum(sum(v.values()) for v in by.values())
+    return ([f"  catalogue dates: {owed:,} owed, {total:,} refused in {len(by)} source(s)"]
+            + [f"     {sid:38} {refused_text(v)}" for sid, v in sorted(by.items())] + [""])
 
 
 def read_guard_beat(timeout_s: float = GUARD_BEAT_READ_S):
@@ -757,6 +892,27 @@ def fallback_route_lines(runs, shown, mark, head=FALLBACK_ROUTE_HEAD, width=150)
     return [head] + out + [""] if out else []
 
 
+REST_HEAD = ("  resting - the sources below owe only things that they cannot get, and their other units are not asked "
+             "until the date (from the newest recorded pass of each; the time is that pass's own, UTC):")
+# A pass that failed as a whole says nothing about the rest: the line stays, with the time of the pass that said it.
+REST_SAYS_NOTHING = FALLBACK_NOT_A_PASS + ("transient_fail", "definitive_fail", "killed_external")
+
+
+def rest_lines(runs, shown, mark) -> list:
+    """The units whose newest pass holds a segment that starts with `mark` (notes.REST_NOTE), or [] for none. The row
+    under "Needs attention" is cut before that segment, and a rest that nobody sees looks like a source that is well
+    except for one table. The same reading of `runs` and `shown` as fallback_route_lines. Changes no status, no
+    count and no gate."""
+    newest = {(r["source_id"], r["unit_id"]): r for r in runs if r.get("status") not in REST_SAYS_NOTHING}
+    out = []
+    for (sid, uid), r in sorted(newest.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+        seg = next((s for s in str(r.get("note") or "").split("; ") if mark and s.startswith(mark)), None)
+        if seg is not None and (sid, uid) in shown:
+            unit = sid if uid in (None, "", "_all") else f"{sid}/{uid}"
+            out.append(f"     {unit:20} recorded {r.get('ts_utc')}  {seg[len(mark):].strip()[:150]}")
+    return [REST_HEAD] + out + [""] if out else []
+
+
 def is_late(cadence: str, ts, now) -> bool:
     """True when `ts` is older than the source's cadence allows.
 
@@ -785,6 +941,10 @@ def main() -> None:
     # section's own "could not be read" line.
     state_err = None
     try:
+        _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if _root not in sys.path:
+            sys.path.insert(0, _root)        # this module also runs as a script, not only as a package
+        from updater.error_text import no_request_query               # noqa: PLC0415
         if not os.path.isfile(STATE):
             raise FileNotFoundError(STATE)
         con = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)
@@ -794,6 +954,7 @@ def main() -> None:
                 "last_attempt_utc FROM unit_state ORDER BY source_id").fetchall()
         finally:
             con.close()
+        rows = [(*r[:4], no_request_query(r[4]), *r[5:]) for r in rows]     # cleaned on read as well
     except Exception as _se:                                          # noqa: BLE001
         state_err, rows = _se, []
 
@@ -862,6 +1023,7 @@ def main() -> None:
                          "data", "clean_full", "gus_dbw"), dt.datetime.now(dt.timezone.utc))
     else:
         _gpub = gus_dbw_beat_lines(_beat, dt.datetime.now(dt.timezone.utc))
+    _gpub = list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
     # GIANT UNITS: computed once, rendered in both bodies (same reason as fp). An unreadable rule is SAID, never a
     # silently empty section: a desktop_lane: skip store does not refresh on the scheduled pass.
     try:
@@ -906,22 +1068,55 @@ def main() -> None:
     except Exception as _qe:                                          # noqa: BLE001
         _csvq = [f"  csv retry queue: could not be read ({type(_qe).__name__}) - its size and age are unknown "
                  f"this morning; " + CSV_RETRY_DRAIN_NOT_RECORDED, ""]
+    try:
+        _csvq = _csvq + coverage_lines(STATE)
+    except Exception as _ce:                                          # noqa: BLE001
+        _csvq = _csvq + [f"  catalogue dates: could not be read ({type(_ce).__name__})", ""]
+
+    # PAUSED ON PURPOSE: computed once, rendered in both bodies. Their state rows are frozen at the last run, so an
+    # old "ok" must not count as current and an old error asks for nothing. An unreadable rule is SAID.
+    try:
+        from updater.health import paused_reason                      # noqa: PLC0415
+        _paused = paused_lines(_entries, paused_reason)
+        _paused_ids = {e["source_id"] for e in (_entries or []) if paused_reason(e)}
+        rows = [r for r in rows if r[0] not in _paused_ids]
+    except Exception as _pe:                                          # noqa: BLE001
+        _paused = [f"  paused sources: could not be listed ({type(_pe).__name__})", ""]
+
+    # CSV DEBTS THAT A csv_ended CLAIM EXCUSES: computed once, rendered in both bodies.
+    _ended = csv_ended_section(os.path.join(os.path.dirname(STATE), "health.json"),
+                               dt.datetime.now(dt.timezone.utc), _entries)
 
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
     bad = [r for r in rows if r[1] not in ("ok", "no_change", "partial", "transient_fail")]
-    # FALLBACK ROUTES: computed once, rendered in both bodies. Empty when no unit's newest run says it. Its own
-    # read-only read of the runs history; an unreadable history is SAID, never an empty section.
+    # FALLBACK ROUTES and RESTING SOURCES: computed once, rendered in both bodies. Empty when no unit's newest run says
+    # it. One read-only read of the runs history for both; an unreadable history is SAID, never an empty section. Each
+    # section has its own try: a fault of one does not take the other out of the mail.
+    _hist, _shown, _hist_err = [], set(), None
     try:
         from updater.health import read_runs_readonly as _read_runs  # noqa: PLC0415
-        from updater.notes import FALLBACK_USED_NOTE, TABLES_GONE_NOTE  # noqa: PLC0415
         _fc = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)      # the units unit_state still has
         try:
             _pairs = {(s, u) for s, u in _fc.execute("SELECT source_id, unit_id FROM unit_state")}
         finally:
             _fc.close()
         _ids = {r[0] for r in rows}
-        _hist, _shown = _read_runs(STATE), {p for p in _pairs if p[0] in _ids}
+        _shown, _hist = {p for p in _pairs if p[0] in _ids}, _read_runs(STATE)
+    except Exception as _he:                                          # noqa: BLE001
+        _hist_err = _he
+    try:
+        if _hist_err:
+            raise _hist_err
+        from updater.notes import REST_NOTE                           # noqa: PLC0415
+        _rest = rest_lines(_hist, _shown, REST_NOTE)
+    except Exception as _re_:                                         # noqa: BLE001
+        _rest = [f"  resting sources: could not be read ({type(_re_).__name__}) - whether a source rests is "
+                 f"unknown this morning", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
+        from updater.notes import FALLBACK_USED_NOTE, TABLES_GONE_NOTE  # noqa: PLC0415
         _fbroute = fallback_route_lines(_hist, _shown, FALLBACK_USED_NOTE)
         _fbroute += tables_gone_lines(_hist, _shown, TABLES_GONE_NOTE, dt.datetime.now(dt.timezone.utc))
     except Exception as _fe:                                          # noqa: BLE001
@@ -1070,11 +1265,14 @@ def main() -> None:
             lines += _gpub
             lines.append("")
     elif _gpub:
-        lines.append("  gus_dbw (from the workstation beat; this runner has no first-pass store):")
+        lines.append("  gus_dbw and cbs_nl (from the workstation beat; this runner has no first-pass store):")
         lines += _gpub
         lines.append("")
+    lines += _paused
     lines += _giant
     lines += _csvq
+    if _ended:                                  # the text body
+        lines += _ended
     # PUBLISHER NOTICES (2026-11-05): what the workstation's watcher found that is ending or changing.
     _notices = notices_lines(_beat, dt.datetime.now(dt.timezone.utc))
     lines += _notices
@@ -1086,6 +1284,7 @@ def main() -> None:
     lines += _lwatch
     if _fbroute:
         lines += _fbroute
+    lines += _rest                              # [] when nothing rests
     for r in ok:
         # A "data through" frontier far in the future is a legitimate projection
         # horizon (e.g. official multi-year forecasts that
@@ -1159,13 +1358,18 @@ def main() -> None:
                  else f"{esc(l.strip())}<br>") for l in _gpub))
     elif _gpub:
         notes_html += _note(
-            "<b>gus_dbw</b> — from the workstation beat (this runner has no first-pass store):<br>" + "".join(
+            "<b>gus_dbw and cbs_nl</b> — from the workstation beat (this runner has no first-pass store):<br>" + "".join(
                 (f"<b style='color:{amber};'>{esc(l.strip())}</b><br>" if "ATTENTION" in l
                  else f"{esc(l.strip())}<br>") for l in _gpub))
+    if _paused:
+        notes_html += _note("<b>paused on purpose</b><br>" + "<br>".join(
+            esc(l.strip()) for l in _paused if l.strip()))
     if _giant:
         notes_html += _note("<b>giant units</b><br>" + "<br>".join(
             f"<b style='color:{amber};'>{esc(l.strip())}</b>" if "ATTENTION" in l else esc(l.strip())
             for l in _giant if l.strip()))
+    if _ended:                                  # the HTML body
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _ended if l.strip()))
     if _csvq:
         notes_html += _note("<b>csv retry queue</b><pre style='margin:4px 0 0;font-size:11.5px;white-space:pre-wrap;'>"
                             + "\n".join(
@@ -1173,6 +1377,8 @@ def main() -> None:
                                 else esc(l.rstrip()) for l in _csvq if l.strip()) + "</pre>")
     if _fbroute:                                # the same lines as the text body
         notes_html += _note("<br>".join(esc(l.strip()) for l in _fbroute if l.strip()))
+    if _rest:
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _rest if l.strip()))
 
     progress_html = ""
     if progress:

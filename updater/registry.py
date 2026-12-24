@@ -184,6 +184,18 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             # at all go to one full_rederive_owed row listing them (R1131, R1137, R1149). The only
             # value; a typo must not silently fall back to the retry queue that cannot drain on r2.
             problems.append(f"{sid}: csv_misses must be 'desktop_owed', got {e.get('csv_misses')!r}")
+        if "csv_ended" in e:
+            # csv_ended: catalogued ids whose part the publisher ended, each a measured and dated claim that the
+            # health gate trusts for UPSTREAM_RECHECK_DAYS (health.ended_csv_ids). Exact ids only; a claim with
+            # no date or no measurement must not excuse a debt.
+            claims = e.get("csv_ended")
+            for c in claims if isinstance(claims, list) and claims else [None]:
+                if not (isinstance(c, dict) and set(c) == {"series_id", "checked", "method"}
+                        and str(c["series_id"]).startswith(f"{sid}:")
+                        and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(c["checked"]))
+                        and len(str(c["method"] or "")) >= 80):
+                    problems.append(f"{sid}: csv_ended must be a list of {{series_id: '{sid}:...', checked: "
+                                    f"'YYYY-MM-DD', method: how it was measured}}, got {str(c)[:120]}")
         if "csv_misses_from" in e:
             # csv_misses_from: '<ISO date or UTC stamp>' HOLDS csv_misses routing OFF while csv_retry_queue holds a
             # row of this source enqueued before it (orchestrate._csv_misses_holds, DESIGN_v2 §7). QUOTED: a bare
@@ -223,16 +235,16 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             # `paused: "<reason>"` marks a source taken OFF the run on purpose (it was wired and has run): the
             # site says "paused - <reason>" instead of "live" or "not yet wired" (catalog/gen_site.py
             # refresh_rows). The reason is shown to users, so it must be a sentence, and NO run may still pick a
-            # paused source up (AR-345 finding 5): not the cloud daily (live), not the workstation update pass
-            # (run_location: local, tools/_list_local_sources.py), not the heavy matrix, not sec-edgar-daily.
+            # paused source up (AR-345 finding 5): not the cloud daily (live), not the heavy matrix, not
+            # sec-edgar-daily; and the workstation update pass leaves paused sources out of its list
+            # (tools/_list_local_sources.py; tests/test_paused_sources.py runs it). So `run_location: local` may stay
+            # beside `paused`: it also says which machine holds the store, and the mirror tools and the T0
+            # catalogue reconcile must keep reading that while the source is paused (2026-12-24, imf_imts_direct).
             pz = e.get("paused")
             if not isinstance(pz, str) or not pz.strip():
                 problems.append(f"{sid}: paused must be a non-empty reason string, got {pz!r}")
             if e.get("live"):
                 problems.append(f"{sid}: paused and live: true together - a paused source is live: false")
-            if e.get("run_location") == "local":
-                problems.append(f"{sid}: paused and run_location: local together - the workstation update pass "
-                                f"still runs it")
             for wf, run in _paused_run_members(workflows_root).items():
                 if sid in run:
                     problems.append(f"{sid}: paused, but {wf} still runs it")

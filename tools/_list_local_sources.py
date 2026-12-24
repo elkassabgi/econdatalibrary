@@ -1,4 +1,7 @@
-"""Print the comma-separated source_ids routed to the workstation (run_location: local).
+"""Print the comma-separated source_ids routed to the workstation (run_location: local), without the paused ones.
+
+A `paused:` entry keeps its run_location, because that also says which machine holds the store (tools/mirror_sync.py,
+tools/selfhost/reconcile_catalogue.py), but no scheduled pass may run it.
 
 A separate file rather than a here-string inside run_local_heavy.ps1: Windows PowerShell 5.1
 reads a BOM-less .ps1 as ANSI, and embedding another language in a here-string is one more
@@ -21,5 +24,5 @@ except Exception as e:                                       # noqa: BLE001
     sys.exit(1)
 
 ids = sorted({e.get("source_id") for e in (d.get("sources") or [])
-              if e.get("run_location") == "local" and e.get("source_id")})
+              if e.get("run_location") == "local" and e.get("source_id") and "paused" not in e})
 print(",".join(ids))

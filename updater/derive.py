@@ -405,6 +405,15 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
                    for p in resolved_paths(_resolve.resolve(sid)))
 
     fence = _fence_exc()
+    from core import coverage_dates                                    # noqa: PLC0415
+    _dates_on = coverage_dates.active()                                # after T0 only; see that module
+
+    def _publish(sid, body) -> bool:
+        """PUT the CSV, then remember its first and last date for the catalogue row (core/coverage_dates.py)."""
+        ok = _put_with_retry(_blob(), r2_key(sid), body)
+        if ok and _dates_on:
+            coverage_dates.note(sid, body)
+        return ok
 
     def _one_flow(sid):
         # FLOW PATH: ceiling first (a footer read), then the SORTED STREAMING derive —
@@ -447,7 +456,7 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
                 os.remove(tmp)
             except OSError:
                 pass
-        return ((sid, "ok", None, n) if _put_with_retry(_blob(), r2_key(sid), body)
+        return ((sid, "ok", None, n) if _publish(sid, body)
                 else (sid, "fail", "PUT exhausted", n))
 
     merge_sources = _merge_served_sources()
@@ -486,7 +495,7 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
                 if n_kept:
                     with lock:
                         kept[sid] = n_kept
-        return ((sid, "ok", None, None) if _put_with_retry(_blob(), r2_key(sid), body)
+        return ((sid, "ok", None, None) if _publish(sid, body)
                 else (sid, "fail", "PUT exhausted", None))
 
     put_ids: list[str] = []          # WHICH ids were PUT: a fence trip must never book one of these as not derived
@@ -497,6 +506,8 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
             if status == "ok":
                 put += 1
                 put_ids.append(sid)
+                if _dates_on:
+                    coverage_dates.book(coverage_dates.BOOK_EVERY)   # a killed pass keeps them
                 if put % 500 == 0:
                     print(f"  derived+put {put:,} CSVs (failed {len(failed):,})...",
                           flush=True)
@@ -584,11 +595,19 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
         with lock:
             trip.derive_partial = {"put_ids": list(put_ids), "failed": list(failed),
                                    "failed_reasons": dict(failed_reasons), "deferred_large": dict(large)}
+        if _dates_on:
+            try:
+                coverage_dates.book()
+            except fence:
+                pass                                   # still in memory: the flush after the unit books them
         print(f"  derive stopped by the orchestrator's fence: {len(put_ids):,} of {len(ids):,} id(s) PUT before it; "
               f"the rest are NOT derived (running PUTs finish in the background, unbooked)", flush=True)
         raise
     finally:
         _hb_stop.set()                # the heartbeat must not outlive the phase (R1246 finding 4)
+
+    if _dates_on:
+        coverage_dates.book()          # before the caller clears a retry row of what was PUT
 
     if deferred:
         # Disclosed, never silent: a capped derive that said nothing would read as full

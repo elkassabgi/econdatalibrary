@@ -96,6 +96,7 @@ import pyarrow as pa
 import requests
 
 from ... import config, blob, merge
+from ...error_text import no_request_query
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import (CURSOR_CAP, ROTATION_FILE, Deadline, Tally, _named, api_key,
@@ -805,7 +806,7 @@ def _why(e: Exception, limit: int = 120) -> str:
     every failing sub-unit, so a full traceback per flow would push the useful part out of view.
     Never returns an empty string: a note that says nothing is what this exists to stop.
     """
-    msg = " ".join(str(e).split())[:limit]
+    msg = " ".join(no_request_query(str(e)).split())[:limit]
     return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
 
 
@@ -916,11 +917,11 @@ def _fetch(sess: requests.Session, flow: str, get_cols: list[str], time_value: s
         try:
             r = sess.get(url, params=params, timeout=eff)
         except _RETRYABLE as e:
-            last = f"{type(e).__name__}: {e}"
+            last = no_request_query(f"{type(e).__name__}: {e}", key)
             left = _left()
             if left is not None and (left <= 2 ** attempt or (
                     eff < timeout and isinstance(e, requests.Timeout))):
-                raise _WindowStop(f"request abandoned at the window end ({last})") from e
+                raise _WindowStop(f"request abandoned at the window end ({last})") from None
             time.sleep(2 ** attempt)
             continue
         if r.status_code == 200:

@@ -25,12 +25,13 @@ import { handleSources } from "./sources.ts";
 import { handleLastUpdates } from "./lastUpdates.ts";
 import { handleMetadata } from "./metadata.ts";
 import { handleSeriesCsv } from "./series.ts";
+import { withDataWarning } from "./sourceNotices.ts";
 import { handleBundle } from "./bundle.ts";
 import { cachedGuardHeartbeat } from "./guardHeartbeat.ts";
 import { requireDownloadAuth, logDownload } from "./auth.ts";
 import { isGated } from "./denylist.ts";
 import { handlePublicStats } from "./publicStats.ts";
-import { json, reqLang } from "./util.ts";
+import { isD1Overload, json, reqLang, temporarilyBusy } from "./util.ts";
 import { isLocal, originGate, finalizeLocal, isDownloadPath, INSTANCE_HEADER } from "./localMode.ts";
 import { LocalBucket } from "./localBucket.ts";
 import { sourceNamesBackoffMs, sourceNamesMaxAgeMs, edgeStatus, isForward, isForwardable, isSoak, cacheSeconds, cacheKey, originRequest, fetchOrigin, countingBody,
@@ -174,8 +175,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, local: b
       // distinct series keys per source via HyperLogLog (~1% error; a floor,
       // since keys that repeat across datasets dedupe), observations = exact
       // parquet row counts. catalog_entries is SUM(n) over the sync-maintained
-      // source_counts cache — NOT a live count. The live COUNT(*) below is only
-      // the fallback when that SUM is null. Said "counted live" here until
+      // source_counts cache — NOT a live count. Said "counted live" here until
       // 2026-09-04, when noaa's cache row was found 42 high (R709): a cache can
       // drift from `series`, so tools/audit_d1_source_counts.py now checks it.
       if (path === "/v1/stats") {
@@ -190,60 +190,38 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, local: b
         // Same-URL edge cache (2026-08-16, cost incident follow-up): this endpoint
         // ran a full COUNT(*) over 12.3M rows PER HIT — 267M rows read/day, the
         // same billing class as the browse incident, just smaller. The count now
-        // reads source_counts (1 row/source, sync-maintained) with the live
-        // COUNT(*) kept as fallback, and 200s are cached 6h.
+        // reads source_counts (1 row/source, sync-maintained), and 200s are cached 6h.
         const statsCache = local ? null : caches.default;
         const statsW = await wh();
         const statsKey = keyWithWithheld(new Request(url.toString(), { method: "GET" }), statsW);
         const statsHit = statsCache ? await statsCache.match(statsKey) : undefined;
         if (statsHit) return statsHit;
         const SUM_COUNTS = "SELECT SUM(n) AS c FROM source_counts";
-        let catTotal: number | null = null;
-        // Set only when one catalogue database answered and the other did not, so a knowingly
-        // incomplete total is labelled rather than served as if it were the whole fleet.
-        let catPartial = false;
-        try {
-          const [sp, ss] = await Promise.all([
-            env.CATALOG.prepare(SUM_COUNTS).first<{ c: number | null }>(),
-            env.CATALOG_CLIMATE.prepare(SUM_COUNTS).first<{ c: number | null }>(),
-          ]);
-          if (sp?.c != null && ss?.c != null) catTotal = sp.c + ss.c;
-        } catch {
-          catTotal = null; // table missing -> live COUNT fallback below
+        // Settled per database: a partial sum from the one that IS answering is better than failing outright, and
+        // `catalog_entries_partial` says so rather than letting a quietly-low number pass as complete. There is no
+        // COUNT over `series` as a fallback: the likeliest failure is a busy database, and a full count is the one thing
+        // that must not be sent to it.
+        const [sumP, sumS] = await Promise.allSettled([
+          env.CATALOG.prepare(SUM_COUNTS).first<{ c: number | null }>(),
+          env.CATALOG_CLIMATE.prepare(SUM_COUNTS).first<{ c: number | null }>(),
+        ]);
+        const okP = sumP.status === "fulfilled" ? (sumP.value?.c ?? null) : null;
+        const okS = sumS.status === "fulfilled" ? (sumS.value?.c ?? null) : null;
+        if (okP === null && okS === null) {
+          // Neither answered: say so explicitly. A 503 with a detail is honest; a 500 that the client turns into `0`
+          // is not.
+          return json({
+            error: "catalog_unavailable",
+            detail: "Both catalogue databases failed to answer a count. This is a temporary " +
+              "backend condition, NOT a statement that the catalogue is empty.",
+          }, 503);
         }
-        if (catTotal === null) {
-          // THE FALLBACK MUST NOT BE ABLE TO 500 THE WHOLE ENDPOINT. This used to be a bare
-          // Promise.all over BOTH databases: a failure on EITHER threw to the outer handler and
-          // /v1/stats returned 500 — which every site renders as zero, so a D1 incident showed up
-          // to users as an empty library rather than an honest error (R50's silent-zero on the
-          // serving surface, and exactly the R709 shape). It also defeated most of the point of
-          // sharding: an incident confined to one database still took the front-page number down.
-          //
-          // Settled per database instead. A partial count from the database that IS answering is
-          // strictly better than failing outright, and `catalog_partial` says so rather than
-          // letting a quietly-low number pass as complete.
-          const [catP, catS] = await Promise.allSettled([
-            env.CATALOG.prepare("SELECT COUNT(*) AS c FROM series").first<{ c: number }>(),
-            env.CATALOG_CLIMATE.prepare("SELECT COUNT(*) AS c FROM series").first<{ c: number }>(),
-          ]);
-          const okP = catP.status === "fulfilled" ? (catP.value?.c ?? null) : null;
-          const okS = catS.status === "fulfilled" ? (catS.value?.c ?? null) : null;
-          if (okP === null && okS === null) {
-            // Neither answered: say so explicitly. A 503 with a detail is honest; a 500 that the
-            // client turns into `0` is not.
-            return json({
-              error: "catalog_unavailable",
-              detail: "Both catalogue databases failed to answer a count. This is a temporary " +
-                "backend condition, NOT a statement that the catalogue is empty.",
-            }, 503);
-          }
-          catTotal = (okP ?? 0) + (okS ?? 0);
-          if (okP === null || okS === null) catPartial = true;
-        }
+        let catTotal = (okP ?? 0) + (okS ?? 0);
+        const catPartial = okP === null || okS === null;
         // WITHHELD rows are not catalogue entries a user can reach: subtract the ones each database holds (a
         // primary-key count, ~1 row read per id, memoised with the list load - catalog.ts presentCount; the totals
         // above keep their measured form).
-        if (catTotal !== null && statsW.ids.size > 0) {
+        if (statsW.ids.size > 0) {
           const ids = [...statsW.ids].sort();
           const [wp, ws] = await Promise.allSettled([presentCount(env.CATALOG, ids, statsW, "CATALOG"),
                                                      presentCount(env.CATALOG_CLIMATE, ids, statsW, "CATALOG_CLIMATE")]);
@@ -347,7 +325,8 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, local: b
           if (isWithheld(await wh(), id)) return withheldResponse(id, await wh());
           // The origin serves what the EDGE already authorised and will log: no auth and no
           // download log here (the edge counts length-less answers via x-econ-count).
-          if (local) return await handleSeriesCsv(id, url, env, ctx, async () => {});
+          const src = id.slice(0, id.indexOf(":"));
+          if (local) return withDataWarning(await handleSeriesCsv(id, url, env, ctx, async () => {}), src);
           // Shared-login gate (auth.ts): data downloads need the free family
           // key (hf keys work as-is); catalog/metadata/freshness stay open.
           const auth = await requireDownloadAuth(request, env);
@@ -363,7 +342,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, local: b
           const onDone = async (bytes: number, _ok: boolean) => {
             if (bytes > 0) await logDownload(env, userId, id, request, bytes);
           };
-          const resp = await handleSeriesCsv(id, url, env, ctx, onDone);
+          const resp = withDataWarning(await handleSeriesCsv(id, url, env, ctx, onDone), src);
           // String path and gzip passthrough declare content-length (exact wire bytes); the
           // inflate shape declares none and reports delivered bytes through onDone instead.
           if (resp.status === 200 && resp.headers.has("content-length")) {
@@ -393,6 +372,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, local: b
 
       return json({ error: "not_found", detail: `no route for ${path}` }, 404);
     } catch (err) {
+      if (isD1Overload(err)) return temporarilyBusy();
       // Never leak a stack as a 200. Honest 500 with a machine code.
       const detail = err instanceof Error ? err.message : "unknown error";
       return json({ error: "internal_error", detail }, 500);

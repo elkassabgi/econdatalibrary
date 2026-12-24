@@ -37,7 +37,9 @@ from updater.strategies.base import Result, Strategy, Unit
 
 UTC = dt.timezone.utc
 SID, UID, KEY = "imf_commodity", "_all", "IMF_COMMODITY:PALLFNF.IX"
-_REAL_ENTRY = next(e for e in registry.load()["sources"] if e["source_id"] == SID)
+# The real entry AS IT RUNS: imf_commodity is paused since 2026-12-24, and these tests are about a source that runs.
+_REAL_ENTRY = {k: v for k, v in next(e for e in registry.load()["sources"] if e["source_id"] == SID).items()
+               if k != "paused"} | {"live": True}
 START = dt.datetime(2025, 11, 8, 12, 59, tzinfo=UTC)
 END = dt.datetime(2026, 11, 8, 12, 59, tzinfo=UTC)
 FETCH_S = 45.0

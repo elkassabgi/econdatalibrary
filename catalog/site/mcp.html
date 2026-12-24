@@ -338,11 +338,15 @@ white-space:nowrap;margin-left:.65rem;text-decoration:none}
         <thead><tr><th>Tool</th><th>What it does</th><th>Key?</th></tr></thead>
         <tbody>
           <tr><td class="mono">search_econ_series</td><td>Search billions of economic series across the full econ catalog</td><td>&mdash;</td></tr>
-          <tr><td class="mono">get_econ_series</td><td>Fetch a series as rows, with citation + license inline</td><td>required</td></tr>
+          <tr><td class="mono">get_econ_series</td><td>Fetch a series as rows, with citation, license and a value check inline; large series too</td><td>required</td></tr>
+          <tr><td class="mono">check_econ_series_values</td><td>Check that a series holds real values: numbers, empty cells, zeros, newest date</td><td>required</td></tr>
           <tr><td class="mono">get_econ_series_metadata</td><td>Full metadata: license, attribution, coverage</td><td>&mdash;</td></tr>
           <tr><td class="mono">list_econ_sources</td><td>Every source with its license</td><td>&mdash;</td></tr>
-          <tr><td class="mono">get_data_freshness</td><td>Live per-source update board (honest staleness flags)</td><td>&mdash;</td></tr>
-          <tr><td class="mono">get_hf_download_link</td><td>Authenticated links for 1-min bars / 25 academic variables</td><td>for use</td></tr>
+          <tr><td class="mono">get_data_freshness</td><td>When each source was last updated successfully, and the newest date in its data</td><td>&mdash;</td></tr>
+          <tr><td class="mono">get_econ_bundle_manifest</td><td>Download URLs, licenses and citations for several series at once</td><td>&mdash;</td></tr>
+          <tr><td class="mono">list_hf_tickers</td><td>The tickers the HF Data Library has data for</td><td>&mdash;</td></tr>
+          <tr><td class="mono">get_hf_file_manifest</td><td>Every file of one ticker, with size, row count, last day and SHA-256</td><td>&mdash;</td></tr>
+          <tr><td class="mono">get_hf_download_link</td><td>Authenticated links for bars (1-minute to monthly), 25 academic variables, data quality</td><td>for use</td></tr>
           <tr><td class="mono">get_hf_variables_dictionary</td><td>The 25 variables' exact definitions</td><td>&mdash;</td></tr>
           <tr><td class="mono">list_ip_bundles</td><td>Patent &amp; innovation measure bundles (IP Data Library)</td><td>&mdash;</td></tr>
           <tr><td class="mono">get_ip_download_link</td><td>Authenticated link for patent measures / assignee-year panel</td><td>for use</td></tr>

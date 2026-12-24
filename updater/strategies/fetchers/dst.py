@@ -78,6 +78,9 @@ def _subj_path(subj: str) -> str:
     return os.path.join(config.source_dir(SOURCE), f"{subj}.parquet")
 
 
+CATALOG_CONNECT_S = 15      # seconds to wait for a connection; see _fetch_catalog
+
+
 def _fetch_catalog(tries: int = 4):
     """GET /v1/tables (the cheap catalog). Returns list of active table dicts.
     Raises TransientError on timeout/5xx/429/network; DefinitiveError on a 200 that
@@ -85,7 +88,11 @@ def _fetch_catalog(tries: int = 4):
     url = f"{BASE}/tables?lang=en"
     for a in range(tries):
         try:
-            r = requests.get(url, headers=UA, timeout=90)
+            # (connect, read). A host that does not accept the connection is known in seconds: with one 90 s
+            # limit for both, the days when api.statbank.dk was not reachable cost 859 s of each daily run
+            # (2026-12-23), the probe and the update each trying four times. An answer that is slow to come
+            # keeps its 90 s.
+            r = requests.get(url, headers=UA, timeout=(CATALOG_CONNECT_S, 90))
         except (requests.Timeout, requests.ConnectionError) as e:
             if a == tries - 1:
                 raise TransientError(f"DST catalog: {e}")

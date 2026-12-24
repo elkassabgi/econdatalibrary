@@ -254,7 +254,10 @@ jobs:
           # EXIT, MEMORY (added 2026-12-14 after the proof leg): the headroom is thin (14,083 MB of 16 GB), so
           # BEFORE a larger release of this dataset the member leaves this matrix for another route, or for a
           # merge that does not hold all rows. Do not wait for the kill.
-          ALL='["un_wpp","bundesbank","imf_gfsbs_direct","imf_gfscofog_direct","imf_gfssfcp_direct","imf_gfssoef_direct","imf_gfssoo_direct","imf_gfsssuc_direct","imf_pip_direct","imf_dip_direct","imf_mfsdc_direct","imf_mfsma_direct","imf_mfsofc_direct","imf_mfsfmp_direct","imf_mfsir_direct","imf_bopagg_direct","imf_psbs_direct","imf_ctot_direct","imf_sdg_direct","imf_namain_direct","imf_icsd_direct","imf_fd_direct","imf_hpd_direct","imf_gslgrghts_direct","imf_gslepm_direct","imf_gssdo_direct","imf_gsatf_direct","imf_gsli_direct","imf_er_direct","imf_eer_direct","imf_ls_direct","imf_pi_direct","imf_piwca_direct","imf_qgfs_direct","unctad_ictgoods"]'
+          # THE 32 IMF MEMBERS LEFT 2026-12-24 (owner's decision): the IMF sources are paused until the IMF
+          # answers on automatic downloads. updater/registry.yaml, entry imf_commodity, says why and how to end it;
+          # put the members back then. registry.validate refuses a paused source in this list.
+          ALL='["un_wpp","bundesbank","unctad_ictgoods"]'
           REQ='${{ inputs.source }}'
           if [ -z "$REQ" ]; then
             echo "sources=$ALL" >> "$GITHUB_OUTPUT"

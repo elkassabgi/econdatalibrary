@@ -63,7 +63,7 @@ than the ingester's error-swallowing get_json/post_json) so we can tell apart:
                  that DOES contain a time dimension) that nonetheless parsed 0 usable
                  observations on a FULL pull of a table that previously had data
                  -> structural_unit() => finalize raises DefinitiveError.
-  - empty      : 404/400 (table gone from the tree / range empty), a table with no time
+  - empty      : 404/400 on a table that we do not hold (held: missing_unit, partial), a table with no time
                  dimension at all (one-off census snapshots), or a date-tail that
                  legitimately returned nothing newer -> empty_unit().
 A new period merged -> added_unit(n). merge.merge_and_write enforces never-shrink, so
@@ -363,7 +363,7 @@ def _ingester():
 def _get_meta(sess, url):
     """GET a table's PxWeb metadata.
 
-    Returns: dict (the metadata) | None (404/400 -> table gone / empty).
+    Returns: dict (the metadata) | None (404/400 -> missing).
     Raises:  TransientError (timeout/5xx/429/conn/non-JSON-200 after the budget).
     """
     last = None
@@ -384,7 +384,7 @@ def _get_meta(sess, url):
                     raise TransientError(f"{SOURCE} GET {url[-60:]}: {last}")
                 time.sleep(min(2 ** a, 20) + random.uniform(0, 0.8)); continue
         if r.status_code in (400, 404):
-            return None  # table removed from the tree / not available -> empty
+            return None  # table removed from the tree / not available: update() decides by what we hold
         if r.status_code in (429, 500, 502, 503, 504):
             last = f"HTTP {r.status_code}"
             if a == MAX_ATTEMPTS - 1:
@@ -418,7 +418,7 @@ def _post_data(sess, url, body):
                     raise TransientError(f"{SOURCE} POST {url[-60:]}: {last}")
                 time.sleep(min(2 ** a, 20) + random.uniform(0, 0.8)); continue
         if r.status_code in (400, 403):
-            return None  # query rejected (e.g. selection no longer valid) -> empty
+            return None  # query rejected (e.g. selection no longer valid): update() decides
         if r.status_code in (429, 500, 502, 503, 504):
             last = f"HTTP {r.status_code}"
             if a == MAX_ATTEMPTS - 1:
@@ -1244,7 +1244,8 @@ def update(unit, since) -> Result:
                 time.sleep(RATE)
                 continue
             if not meta or not isinstance(meta, dict) or not meta.get("variables"):
-                tally.empty_unit(tpath)    # 404/400 or no variables -> legitimately empty
+                tally.missing_unit(SOURCE, tpath, "HTTP 400 or 404, or metadata without variables",
+                                   held=prefix in stored)
                 time.sleep(RATE)
                 continue
 
@@ -1326,7 +1327,8 @@ def update(unit, since) -> Result:
                 time.sleep(RATE)
                 continue
             if outcome == "rejected":
-                tally.empty_unit(tpath)    # 400/403 query rejected -> empty
+                tally.missing_unit(SOURCE, tpath, "query refused (HTTP 400 or 403)", held=prefix in stored,
+                                   refused=True)
                 print(f"[{SOURCE}] {tpath}: request chunk {len(resps) + 1} of {len(plan['queries'])} "
                       f"rejected (400/403) - nothing of the table merged", flush=True)
                 if is_rev:

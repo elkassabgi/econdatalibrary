@@ -125,6 +125,7 @@ export function rowPasses(line: string, opts: FilterOpts, stats: StreamStats): b
   if (opts.from !== null || opts.to !== null) {
     const c2 = line.indexOf(",", c1 + 1);
     const obsDate = c2 < 0 ? line.slice(c1 + 1) : line.slice(c1 + 1, c2);
+    if (obsDate === "") return false;                 // a row without a date is in no date window
     if (opts.from !== null && obsDate < opts.from) return false;
     if (opts.to !== null && obsDate > opts.to) return false;
   }

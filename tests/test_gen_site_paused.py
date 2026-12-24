@@ -190,8 +190,7 @@ def _wf(root, heavy_ids=(), sec=""):
 
 
 @pytest.mark.parametrize("extra,why", [({"paused": ""}, "non-empty"), ({"paused": 3}, "non-empty"),
-                                       ({"paused": "x", "live": True}, "live: true"),
-                                       ({"paused": "x", "run_location": "local"}, "run_location: local")])
+                                       ({"paused": "x", "live": True}, "live: true")])
 def test_the_registry_refuses_a_paused_source_a_run_still_picks_up(tmp_path, extra, why):
     root = _wf(tmp_path)
     reg = {"sources": [{"source_id": "s", "strategy": "sdmx_delta", "cadence": "monthly", **extra}]}

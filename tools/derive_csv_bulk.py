@@ -68,7 +68,12 @@ def noaa_catalogued_ca(con) -> set:
 
 def target_ids(source: str, store_key: str, noaa_ca) -> list:
     """The catalogue ids one streamed STORE key is written under. `<source>:<store_key>` for every
-    source but one.
+    source but two.
+
+    frankfurter's store key joins the two currencies ('EURUSD') and its catalogue id separates them
+    ('frankfurter:EUR:USD', econdl._resolve._resolve_frankfurter). Without this the campaign that the health
+    gate names for frankfurter's debt could not run: --verify asked the resolver for 'frankfurter:EURUSD',
+    which it refuses, and a write under that id is an object no catalogue row names.
 
     noaa's renamed Canadian stations (econdl._resolve.noaa_store_station_forms): NCEI publishes
     `CA00xxxxxxx` as `CAN0xxxxxxx` now, the store holds the CAN key, and the catalogue keeps the CA0
@@ -77,6 +82,10 @@ def target_ids(source: str, store_key: str, noaa_ca) -> list:
     second public id for a catalogued series, or an uncatalogued station's CSV published by a
     re-derive. Writing `noaa:<CAN key>` left all 354,295 CA0 objects on the old vintage while the
     campaign reported zero errors and paid the debt (review AR-282)."""
+    if source == "frankfurter":
+        if len(store_key) != 6:                          # two ISO 4217 codes; anything else has no safe split
+            raise SystemExit(f"REFUSING: frankfurter store key {store_key!r} is not two 3-letter currency codes")
+        return [f"frankfurter:{store_key[:3]}:{store_key[3:]}"]
     if source != "noaa":
         return [f"{source}:{store_key}"]
     from econdl import _resolve                                       # noqa: PLC0415
@@ -414,10 +423,16 @@ def main() -> int:
                     help="run ONLY the durable full_rederive_owed clear (pull->clear->push) "
                          "for --source and exit - for finishing a campaign whose stamp was "
                          "deferred by a live heavy pass, AFTER verifying the campaign")
+    ap.add_argument("--no-clear", action="store_true",
+                    help="write the CSVs and stop: no state pull, no clear of full_rederive_owed, no push. "
+                         "For several campaigns in one night (each clear is a state-store pull and push, R1932); "
+                         "clear later, one source at a time, with --clear-owed-only")
     ap.add_argument("--after-desktop-derive", action="store_true",
                     help="with --clear-owed-only, for a registry `csv_misses: desktop_owed` source: "
                          "confirm its unmapped keys were re-derived with the source's own desktop tool")
     a = ap.parse_args()
+    if a.no_clear and a.clear_owed_only:
+        ap.error("--no-clear and --clear-owed-only contradict each other")
     # ONE WRITER FOR statcan (2026-09-23): jobs/statcan_lane.py serves its CSVs while it works and
     # holds logs/statcan_writer.lock (lane review item 7: this tool wrote them unasked).
     if a.source == "statcan" and not a.dry_run:
@@ -971,8 +986,10 @@ def main() -> int:
     # debt the run never repaid (verifier's residual). Refuse toward the debt
     # standing; the local noted_utc may be stale, but a wrong refusal only defers
     # the stamp to --clear-owed-only after verification.
+    # --no-clear is the only sure stop: the checks below read the LOCAL state.db, and a debt that a cloud pass
+    # booked can be missing there, while _durable_clear pulls the authoritative state, finds the row and clears it.
     _cutoff_predates_debt = False
-    if not a.dry_run and a.skip_newer_than:
+    if not a.dry_run and a.skip_newer_than and not a.no_clear:
         try:
             from updater.state import StateStore as _SS
             _owe = {r["source_id"]: r for r in _SS().full_rederives_owed()}.get(a.source)
@@ -980,7 +997,7 @@ def main() -> int:
                 _cutoff_predates_debt = True
         except Exception:                                    # noqa: BLE001
             _cutoff_predates_debt = True   # unreadable state: refuse toward standing
-    if (not a.dry_run and counts["err"] == 0 and counts["put"] > 0
+    if (not a.dry_run and not a.no_clear and counts["err"] == 0 and counts["put"] > 0
             and not a.skip_existing and not _cutoff_predates_debt and not _ca_missed):
         try:
             _durable_clear(a.source, **({"refuse_unmapped": True, "streamed_keys": _streamed}
@@ -992,6 +1009,8 @@ def main() -> int:
                   flush=True)
     elif not a.dry_run:
         why = ("errors > 0" if counts["err"] else
+               f"--no-clear; after the campaign is verified: py tools/derive_csv_bulk.py --source {a.source} "
+               f"--clear-owed-only" if a.no_clear and counts["put"] else
                "--skip-existing skips the stale objects a debt names" if a.skip_existing
                else "the --skip-newer-than cutoff predates the debt — the stale "
                     "population was skipped" if _cutoff_predates_debt
