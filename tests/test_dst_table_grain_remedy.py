@@ -51,6 +51,7 @@ def test_the_dst_remedy_never_names_the_bulk_campaign(monkeypatch):
     while (i := note.find("derive_csv_bulk.py --source dst", i)) != -1:
         assert note[i:].startswith("derive_csv_bulk.py --source dst --clear-owed-only"), note
         i, n = i + 1, n + 1
+    assert "asks for the proof file" in note and "asks for the proof file" not in rows["zzseries"]["attention"][0]
     assert n == 1 and "run tools/derive_csv_bulk.py --source dst;" not in note
     assert rows["dst"]["health"] not in ("OK", "ROTATING")
     # negative control: a series-grain source keeps the campaign text
@@ -61,7 +62,8 @@ def _bulk(monkeypatch, *args):
     import derive_csv_bulk as B
     monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", *args])
     cleared = []
-    monkeypatch.setattr(B, "_durable_clear", lambda src: cleared.append(src) or True)
+    monkeypatch.setattr(B.csv_proof, "started_of", lambda *a: "2026-01-01T00:00:00+00:00")
+    monkeypatch.setattr(B, "_durable_clear", lambda src, **kw: cleared.append(src) or True)
     return B.main(), cleared
 
 

@@ -19,7 +19,7 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from core import derive_csv as dc  # noqa: E402
+from core import csv_proof, derive_csv as dc  # noqa: E402
 from core import r2_util  # noqa: E402
 from updater import blob  # noqa: E402
 
@@ -323,12 +323,14 @@ def test_a_whole_source_run_is_unchanged(rig, monkeypatch):
     """No --only: the 64-file sample runs as before and the exact check does not."""
     monkeypatch.setattr(dc, "_only_files_differ_from_r2",
                         lambda *a, **k: pytest.fail("the exact check ran on a whole-source run"))
-    rig.run(only=False)
+    with pytest.raises(SystemExit, match="NOT COMPLETE"):           # zz:c does not resolve
+        rig.run(only=False)
     assert rig.sampled == [["zz"]]
     assert sorted(rig.store.put) == ["series/zz%3Aa.csv", "series/zz%3Ab.csv"], "zz:c does not resolve"
     rig.sampled.clear()
     rig.store.put.clear()
-    rig.run("--allow-stale-mirror", only=False)
+    with pytest.raises(SystemExit, match="NOT COMPLETE"):
+        rig.run("--allow-stale-mirror", only=False)
     assert rig.sampled == [], "--allow-stale-mirror still skips the sample on a whole-source run"
     assert len(rig.store.put) == 2
 
@@ -362,6 +364,74 @@ def test_after_t0_nothing_is_compared_with_r2(rig, monkeypatch, capsys):
     assert "after T0" in capsys.readouterr().out
 
 
+@pytest.fixture(params=["today", "after T0"])
+def whole(rig, monkeypatch, request):
+    """A run over the whole source, in both states: (rig, the CSV store)."""
+    rig.resolved["zz:c"] = str(rig.local)
+    rig.ids = "all"
+    if request.param == "today":
+        rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
+        return rig, rig.store
+    from core import cutover
+    flag = rig.tmp / "CUTOVER"
+    flag.write_text("t0")
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(flag))
+    st = _Selfhost()
+    st.list_modified = lambda prefix: []
+    monkeypatch.setattr(blob, "csv_store", lambda *a, **k: st)
+    monkeypatch.setattr(r2_util, "client", lambda *a, **k: pytest.fail("R2 asked after T0"))
+    return rig, st
+
+
+def test_store_files_that_stay_the_same_make_the_proof(whole):
+    rig, st = whole
+    rig.run()
+    assert len(st.put) == 3 and csv_proof.started_of("zz")
+
+
+@pytest.mark.parametrize("after,written", [(1, 1), (3, 3)], ids=["after the first CSV", "after the last CSV"])
+def test_a_store_file_that_changes_during_the_run_makes_no_proof(whole, capsys, after, written):
+    """The CSVs that were written before the change can be older than the store."""
+    rig, st = whole
+    real = st.put_atomic
+
+    def put(key, data, plain=False):
+        real(key, data)
+        if len(st.put) == after:
+            rig.local.write_bytes(b"A LATER PASS" * 300)
+    st.put_atomic = put
+    with pytest.raises(SystemExit) as e:
+        rig.run()
+    assert e.value.code not in (0, 2, None) and len(st.put) == written
+    assert csv_proof.started_of("zz") is None and "A.parquet changed during the run" in capsys.readouterr().out
+
+
+def test_an_r2_object_that_changes_after_the_last_csv_makes_no_proof(rig, capsys):
+    """Before T0 a cloud pass replaces the R2 object only: the local file stays the same."""
+    rig.resolved["zz:c"] = str(rig.local)
+    rig.ids = "all"
+    s3 = rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
+    real = rig.store.put_atomic
+
+    def put(key, data, plain=False):
+        real(key, data)
+        if len(rig.store.put) == 3:
+            s3.objects[KEY] = _single(b"A LATER PASS")
+    rig.store.put_atomic = put
+    with pytest.raises(SystemExit, match="changed during the run"):
+        rig.run()
+    assert len(rig.store.put) == 3 and csv_proof.started_of("zz") is None
+
+
+def test_a_store_file_younger_than_the_cutoff_makes_no_proof_in_both_states(whole):
+    rig, _st = whole
+    for day, proof in ((3, False), (1, True)):
+        t = dt.datetime(2026, 9, day, tzinfo=UTC).timestamp()
+        os.utime(rig.local, (t, t))
+        rig.run("--skip-newer-than", "2026-09-02T00:00:00Z")
+        assert bool(csv_proof.started_of("zz")) is proof, day
+
+
 def test_a_self_hosted_probe_before_t0_is_still_checked(rig, monkeypatch):
     """AQUEDUCT_BACKEND=selfhost before T0 writes the CSVs to the self-hosted store, but R2 is still the
     parquet authority - the check must run (review finding 8)."""
@@ -378,7 +448,7 @@ def test_ids_sharing_a_file_are_compared_once_and_each_is_named(rig, capsys):
     s3 = rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
     rig.run()
     # the check HEADs the shared file once; each id's PUT then re-checks it once (finding 2)
-    assert s3.asked == [("econ-data", KEY)] * 3, "one check HEAD per file, then one re-check per PUT"
+    assert s3.asked == [("econ-data", KEY)] * 4, "one HEAD per file, one per PUT, one per file after the last PUT"
     assert sorted(rig.store.put) == ["series/zz%3Aa.csv", "series/zz%3Ab.csv"]
     out = capsys.readouterr().out
     assert "[only-check] zz:a:" in out and "[only-check] zz:b:" in out
@@ -395,9 +465,57 @@ def test_an_unresolvable_id_is_dropped_so_a_late_file_is_not_published_unchecked
         rig.resolved["zz:c"] = str(rig.local)                       # the file appears after the check
         return out
     monkeypatch.setattr(dc, "_only_files_differ_from_r2", check_then_appear)
-    rig.run()
+    with pytest.raises(SystemExit, match="NOT COMPLETE"):
+        rig.run()
     assert list(rig.store.put) == ["series/zz%3Aa.csv"]
     assert "zz:c: does not resolve here" in capsys.readouterr().out
+
+
+def test_a_list_is_complete_only_when_each_of_its_ids_is_written(rig):
+    """An id that does not resolve is dropped before the derive, and the run ended with exit 0."""
+    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
+    for ids, missing in (("zz:a\nzz:c\n", "zz:c\n"), ("zz:a\nzz:typo\n", "zz:typo\n")):
+        (rig.tmp / "ids.txt").write_text(ids, encoding="utf-8")
+        with pytest.raises(SystemExit) as e:
+            rig.run()
+        assert e.value.code not in (0, 2, None) and list(rig.store.put) == ["series/zz%3Aa.csv"]
+        with open(csv_proof.missing_path("zz"), encoding="utf-8") as f:
+            assert f.read() == missing
+        assert csv_proof.started_of("zz") is None
+
+
+def test_only_a_list_of_the_whole_source_makes_the_proof(rig):
+    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
+    rig.resolved["zz:c"] = str(rig.local)
+    for ids, proof in (("zz:a\nzz:b\n", False), ("zz:a\nzz:b\nzz:c\n", True)):
+        (rig.tmp / "ids.txt").write_text(ids, encoding="utf-8")
+        rig.run()
+        assert bool(csv_proof.started_of("zz")) is proof, ids
+    os.remove(csv_proof.proof_path("zz"))
+    rig.ids = "all"
+    rig.run()
+    assert csv_proof.started_of("zz") and len(rig.store.put) == 3
+
+
+def test_a_file_that_came_after_the_cutoff_makes_no_proof(rig):
+    """What the campaign wrote before can be from an older file."""
+    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}))
+    rig.resolved["zz:c"] = str(rig.local)
+    rig.ids = "all"
+    for day, proof in ((3, False), (1, True)):
+        t = dt.datetime(2026, 9, day, tzinfo=UTC).timestamp()
+        os.utime(rig.local, (t, t))
+        rig.run("--skip-newer-than", "2026-09-02T00:00:00Z")
+        assert bool(csv_proof.started_of("zz")) is proof, day
+
+
+def test_a_file_that_nobody_compared_makes_no_proof(rig):
+    """The operator can vouch for it to write, not to pay a debt."""
+    rig.set_s3(FakeS3({KEY: _single(rig.local.read_bytes())}, error=ConnectionError("planted")))
+    rig.resolved["zz:c"] = str(rig.local)
+    rig.ids = "all"
+    rig.run(dc.ONLY_PIN_FLAG)
+    assert len(rig.store.put) == 3 and csv_proof.started_of("zz") is None
 
 
 def test_a_selection_where_nothing_resolves_is_refused(rig):
