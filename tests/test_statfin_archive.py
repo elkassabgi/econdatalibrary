@@ -137,5 +137,9 @@ def test_a_subject_without_any_listed_table_is_still_visited(wired, monkeypatch)
 def test_the_list_keeps_folder_and_number():
     from updater.strategies.fetchers import _statfin_archive as a
     assert len(a.MOVED) == len(set(a.MOVED.values())) == 68
+    # The archive has the letter of 152j after the year. The title of that file begins with 152j (seen 2026-12-24).
+    split = {"vtp/152j.px": "vtp/statfinpas_vtp_pxt_152_2025j.px"}
+    assert split.items() <= a.MOVED.items()
     for old, new in a.MOVED.items():
-        assert old.split("/")[0] == new.split("/")[0] and old.split("/")[1].removesuffix(".px") in new, (old, new)
+        assert old.split("/")[0] == new.split("/")[0], (old, new)
+        assert old in split or old.split("/")[1].removesuffix(".px") in new, (old, new)
