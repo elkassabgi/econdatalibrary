@@ -2352,46 +2352,60 @@
     },
     "series": 48
   },
-  "hagstofa": {
-    "title": "Data warning: some dates in this table are wrong.",
-    "text": "A code was read as a year.",
-    "action": "We are loading it again.",
-    "scope": {
-      "ids": [
-        "hagstofa:ICE:Ibuar:Faeddirdanir:faeddir:faedingar:MAN05110.px",
-        "hagstofa:ICE:Ibuar:buferlaflutningar:buferlaflinnanlands:buferlaflinnanlands:MAN01201.px",
-        "hagstofa:ICE:Ibuar:buferlaflutningar:buferlaflinnanlands:buferlaflinnanlandseldra:MAN01301.px",
-        "hagstofa:ICE:Ibuar:fjolsk:Fjolskyldan:MAN07108.px",
-        "hagstofa:ICE:Ibuar:fjolsk:Fjolskyldan:MAN07109.px",
-        "hagstofa:ICE:Ibuar:fjolsk:Fjolskyldan:MAN07300.px",
-        "hagstofa:ICE:Ibuar:mannfjoldi:2_byggdir:Byggdakjarnarhverfi:MAN02007.px",
-        "hagstofa:ICE:Ibuar:mannfjoldi:2_byggdir:sveitarfelog:MAN02005.px",
-        "hagstofa:ICE:Ibuar:mannfjoldi:2_byggdir:sveitarfelog:MAN02008.px",
-        "hagstofa:ICE:Ibuar:mannfjoldi:2_byggdir:x_eldraefni:MAN08211.px",
-        "hagstofa:ICE:Ibuar:mannfjoldi:2_byggdir:x_eldraefni:MAN09000.px",
-        "hagstofa:ICE:Ibuar:mannfjoldi:3_bakgrunnur:Faedingarland:MAN12104.px",
-        "hagstofa:ICE:Ibuar:mannfjoldi:3_bakgrunnur:Rikisfang:MAN04203.px",
-        "hagstofa:ICE:Ibuar:mannfjoldi:3_bakgrunnur:Rikisfang:MAN04208.px",
-        "hagstofa:ICE:Ibuar:mannfjoldi:3_bakgrunnur:Uppruni:MAN43005.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:1_kynogaldur:CEN1102.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:2_bakgrunnur:CEN1202.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:3_menntun:CEN1302.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:3_menntun:CEN1306.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:4_vinnumarkadur:CEN1404.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:5_fjolskyldan:CEN1507.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:5_fjolskyldan:CEN1509.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:5_fjolskyldan:CEN1514.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:6_tekjurheimila:CEN1602.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:6_tekjurheimila:CEN1606.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:6_tekjurheimila:CEN1610.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:6_tekjurheimila:CEN1614.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:7_husnaedi:CEN1701.px",
-        "hagstofa:ICE:Ibuar:manntal:2021:7_husnaedi:CEN1709.px",
-        "hagstofa:ICE:Samfelag:launogtekjur:3_tekjur:1_tekjur_skattframtol:TEK01002.px"
-      ]
+  "hagstofa": [
+    {
+      "title": "Data warning: some dates in this table are wrong.",
+      "text": "A code was read as a year.",
+      "action": "We are loading it again.",
+      "scope": {
+        "ids": [
+          "hagstofa:ICE:Ibuar:Faeddirdanir:faeddir:faedingar:MAN05110.px",
+          "hagstofa:ICE:Ibuar:buferlaflutningar:buferlaflinnanlands:buferlaflinnanlands:MAN01201.px",
+          "hagstofa:ICE:Ibuar:buferlaflutningar:buferlaflinnanlands:buferlaflinnanlandseldra:MAN01301.px",
+          "hagstofa:ICE:Ibuar:fjolsk:Fjolskyldan:MAN07108.px",
+          "hagstofa:ICE:Ibuar:fjolsk:Fjolskyldan:MAN07109.px",
+          "hagstofa:ICE:Ibuar:fjolsk:Fjolskyldan:MAN07300.px",
+          "hagstofa:ICE:Ibuar:mannfjoldi:2_byggdir:Byggdakjarnarhverfi:MAN02007.px",
+          "hagstofa:ICE:Ibuar:mannfjoldi:2_byggdir:sveitarfelog:MAN02005.px",
+          "hagstofa:ICE:Ibuar:mannfjoldi:2_byggdir:sveitarfelog:MAN02008.px",
+          "hagstofa:ICE:Ibuar:mannfjoldi:2_byggdir:x_eldraefni:MAN08211.px",
+          "hagstofa:ICE:Ibuar:mannfjoldi:2_byggdir:x_eldraefni:MAN09000.px",
+          "hagstofa:ICE:Ibuar:mannfjoldi:3_bakgrunnur:Faedingarland:MAN12104.px",
+          "hagstofa:ICE:Ibuar:mannfjoldi:3_bakgrunnur:Rikisfang:MAN04203.px",
+          "hagstofa:ICE:Ibuar:mannfjoldi:3_bakgrunnur:Rikisfang:MAN04208.px",
+          "hagstofa:ICE:Ibuar:mannfjoldi:3_bakgrunnur:Uppruni:MAN43005.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:1_kynogaldur:CEN1102.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:2_bakgrunnur:CEN1202.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:3_menntun:CEN1302.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:3_menntun:CEN1306.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:4_vinnumarkadur:CEN1404.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:5_fjolskyldan:CEN1507.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:5_fjolskyldan:CEN1509.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:5_fjolskyldan:CEN1514.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:6_tekjurheimila:CEN1602.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:6_tekjurheimila:CEN1606.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:6_tekjurheimila:CEN1610.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:6_tekjurheimila:CEN1614.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:7_husnaedi:CEN1701.px",
+          "hagstofa:ICE:Ibuar:manntal:2021:7_husnaedi:CEN1709.px",
+          "hagstofa:ICE:Samfelag:launogtekjur:3_tekjur:1_tekjur_skattframtol:TEK01002.px"
+        ]
+      },
+      "series": 30
     },
-    "series": 30
-  },
+    {
+      "title": "Data warning: some dates in this table are wrong.",
+      "text": "A code was read as a year.",
+      "action": "The publisher does not have this table any more.",
+      "scope": {
+        "ids": [
+          "hagstofa:ICE:Atvinnuvegir:fyrirtaeki:skradfyrirtaeki:2_skraningar:FYR02104.px",
+          "hagstofa:ICE:Samfelag:launogtekjur:3_tekjur:1_tekjur_skattframtol:TEK01003.px"
+        ]
+      },
+      "series": 2
+    }
+  ],
   "stat_estonia": {
     "title": "Data warning: some dates in this table are wrong.",
     "text": "A code was read as a year.",
@@ -2407,15 +2421,28 @@
     },
     "series": 5
   },
-  "statfin": {
-    "title": "Data warning: some dates in this table are wrong.",
-    "text": "A code was read as a year.",
-    "action": "We are loading it again.",
-    "scope": {
-      "ids": [
-        "statfin:tyonv:12tc.px"
-      ]
+  "statfin": [
+    {
+      "title": "Data warning: some dates in this table are wrong.",
+      "text": "A code was read as a year.",
+      "action": "We are loading it again.",
+      "scope": {
+        "ids": [
+          "statfin:tyonv:12tc.px"
+        ]
+      },
+      "series": 1
     },
-    "series": 1
-  }
+    {
+      "title": "Data warning: some dates in this table are wrong.",
+      "text": "A code was read as a year.",
+      "action": "The publisher does not have this table any more.",
+      "scope": {
+        "ids": [
+          "statfin:vtp:152i.px"
+        ]
+      },
+      "series": 1
+    }
+  ]
 }
