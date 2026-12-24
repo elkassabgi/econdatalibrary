@@ -25,9 +25,9 @@ sources:
   bls:
     description_key:
       - >-
-        Vintage rows: some flat-file surveys (e.g. CPI cu) carry multiple rows per
-        (series, date) across release vintages; ~96k (series, date) groups differ in
-        value (genuine revisions). Take the latest vintage unless you need a back-run.
+        BLS also publishes averages (period codes M13, Q05 and S01 to S03). They have no
+        date at BLS, so a series with monthly or quarterly values does not hold them here.
+        bls:table:<survey>:other has them when the catalogue lists it.
       - "Series ids follow the BLS scheme; the survey prefix (first 2 chars) selects the file."
     citation_short: "U.S. Bureau of Labor Statistics (BLS)."
     citation_long: >-

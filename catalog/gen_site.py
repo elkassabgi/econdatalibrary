@@ -4081,7 +4081,7 @@ async function renderApi(){
   if(!r.ok)throw new Error('http '+r.status);
   const d=await r.json();
   const rows=d.results||[];
-  cnt.textContent=(d.total||rows.length).toLocaleString()+' series';
+  cnt.textContent=d.inside_table?d.inside_table.detail:(d.total||rows.length).toLocaleString()+' series';
   const out=rows.map(s=>{
    const src=(s.series_id||'').split(':')[0];
    return '<a class="card" href="'+esc(src)+'.html"><div class="cid">'+esc(s.series_id)+'</div>'+

@@ -546,6 +546,13 @@ def main() -> int:
                   f"id (R498). Re-derive the ids that differ with python -m core.derive_csv --source {a.source} "
                   f"--only <file of those ids>, read them back, then run --clear-owed-only.")
             return 2
+    if a.source == "bls" and not a.clear_owed_only:
+        # The period rule (econdl._bls_ids) keeps BLS's averages out of a single series; this tool writes every stored
+        # row, and its sample of --verify can miss the series that have averages. A table id has no store key at all.
+        print("REFUSING: bls is served through a period rule and table ids that this tool does not know. Make the CSVs "
+              "of a survey with tools/bls_publish.py derive, or named ids with python -m core.derive_csv --source bls "
+              "--only <file of those ids>.")
+        return 2
     if _table_grain and not a.clear_owed_only:
         # A TABLE-GRAIN SOURCE (registry `csv_grain: table`, dst): one catalogue id serves every store key under
         # its table prefix, and this tool writes one object per STORE key - wrong-grain objects that no catalogue
