@@ -372,7 +372,7 @@ class StateStore:
 
     def note_csv_drain_crash(self, source_id, reason):
         """One more crash of this source's drain: the last reason, the first and last time, and how many."""
-        reason = " ".join(str(reason).split())[:200].encode("ascii", "backslashreplace").decode()
+        reason = " ".join(no_request_query(reason).split())[:200].encode("ascii", "backslashreplace").decode()
         now = now_utc()
         self.db.execute(
             "INSERT INTO csv_drain_crash(source_id,reason,first_utc,last_utc,crashes) VALUES(?,?,?,?,1) "
