@@ -140,3 +140,18 @@ test("a bundle names its own BEA series that mix tables; the source says only th
   assert.equal(seriesWarning("bea:70:21227").data_warning_scope, "series");
   assert.equal("data_warning_scope" in seriesWarning("bea:114:00000"), false);
 });
+
+test("13 ONS tables carry the warning of their own fault, the other tables none", () => {
+  const all = [JSON.parse(read("source_notices.json")).ons_uk].flat();
+  assert.deepEqual(all.map((n: any) => n.series), [3, 1, 9]);
+  const named = all.flatMap((n: any) => n.scope.ids);
+  assert.equal(new Set(named).size, 13);
+  for (const n of all) for (const id of n.scope.ids) {
+    assert.equal(dataWarning(id), `${n.title} ${n.text} ${n.action}`, id);
+    assert.equal(seriesWarning(id).data_warning_scope, "series", id);
+  }
+  for (const id of ["ons_uk:retail-sales-index", "ons_uk:cpih01", "ons_uk:weekly-deaths", "ons_uk:weekly-deaths-region-2", "ons_uk:House-prices-local-authority"]) assert.equal(dataWarning(id) ?? "", "", id);
+  const html = read("site/ons_uk.html");
+  for (const n of all) assert.equal(html.split(`<b>${n.title}</b> ${n.text} <b>${n.action}</b> This warning is for ${n.series} series of this source.`).length, 2, n.title);
+  assert.equal(html.split('role="alert"').length, 4);
+});
