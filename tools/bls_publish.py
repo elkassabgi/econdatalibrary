@@ -12,7 +12,7 @@ STEPS (each one a subcommand). Nothing is written to a store or a catalogue with
              CSV is not in the store: no row without a download. A survey that is not public yet, or that brings many
              new ids, needs two runs: the DRY RUN writes dryrun_<survey>.json and prints 20 titles and a code; a person
              compares the titles with BLS and gives the code back: --apply --checked <survey>:<code>.
-  sync       after a bls pass, after T0: the surveys that `catalogue --apply` made public and whose store file changed
+  sync       after a bls pass, after T0 (a person starts it: tools/run_local_heavy.ps1 does not do it yet). The surveys that `catalogue --apply` made public and whose store file changed
              since - CSVs of units that have no row yet, then their rows, and new start/end dates on the rows that
              exist. "decided": true alone publishes nothing. The CSVs of CHANGED public series are the updater's part
              (fetchers/bls.py names them): while one is owed, its row keeps its old dates. Many new ids at once stop
@@ -371,11 +371,12 @@ def open_store(a):
     """The CSV store: --staging DIR (a folder, the dry run), else the self-hosted store after T0. Never R2: before T0
     every CSV would be paid for and no row could show it (the D1 catalogue is frozen)."""
     from updater import blob                                              # noqa: PLC0415
-    from core import cutover                                              # noqa: PLC0415
+    from core import csv_proof, cutover                                   # noqa: PLC0415
     if a.staging:
         return blob.LocalBlob(a.staging)
     if not cutover.is_cut_over():
         raise SystemExit("before T0 this tool writes only to --staging DIR")
+    csv_proof.refuse_missing(["bls"], "econ-data", os.path.dirname(os.path.abspath(a.store)))   # after T0: these files are the store
     return blob.csv_store()
 
 
@@ -825,7 +826,8 @@ def checked(text: str) -> dict:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)      # the lock below looks for the exact word --apply
     ap.add_argument("command", choices=sorted(COMMANDS))
     ap.add_argument("--store", default=os.path.join(ROOT, "data", "clean_full", "bls"))
     ap.add_argument("--meta", default=os.path.join(ROOT, "data", "raw", "bls", "_series"))

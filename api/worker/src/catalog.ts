@@ -495,12 +495,12 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
   } else if (q && q.trim() && src) {
     if (blsId) {
       // A BLS id is looked up by key only: it is never a word of a title, so no index and no row walk can find it.
-      const res = await scopedDb.prepare(searchBareCodeSql(whSrc)).bind(JSON.stringify([`bls:${blsId}`])).all<CatalogResultRow>();
+      const res = await scopedDb.prepare(searchBareCodeSql(whAll)).bind(JSON.stringify([`bls:${blsId}`])).all<CatalogResultRow>();
       const own = res.results ?? [];
       if (own.length) {
         results = own.slice(offset, offset + limit);
         total = own.length;
-      } else await showTables(whSrc);
+      } else await showTables(whAll);
       // an incomplete id: the ids that begin with it, by key range
       if (total === 0) {
         const range = idPrefixQuery(`bls:${blsId}`, new Set(["bls"]));

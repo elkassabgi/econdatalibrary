@@ -800,7 +800,6 @@ if ($hardStopped) {
     }
 }
 
-$crashedPass = [bool]$hardStopped       # no extra work after a pass that had to be killed at its hard stop
 # Push state even on a non-zero exit: the updater is built to fail one source while having
 # honestly refreshed the others, and discarding that is the opposite of the honest-status
 # contract. push_state's compare-and-swap is what makes this safe - it cannot overwrite a
@@ -816,34 +815,6 @@ if ($selfHosted) {
     if ($pushRc -ne 0) {
         Say ("push-state FAILED (" + $pushRc + ") - state NOT committed")
     }
-}
-
-# NEW bls SERIES BECOME PUBLIC HERE (tools/bls_publish.py sync), after T0 only: the updater makes the CSVs of CHANGED
-# public series, but no fetcher adds a row for a NEW one. It reads only PUBLIC surveys whose store file changed, so a pass
-# without bls news costs one stat per file. It stops itself after 30 minutes (--minutes); the 45 minutes here are for one
-# that hangs, and a kill is safe: the rows are one transaction, and a CSV without a row is written again. Its exit code
-# never touches this pass's own result: 1 = failed (tried again at a later pass), 3 = a person must act, 124 = killed.
-if ($selfHosted -and -not $crashedPass) {
-    $blsLog = Join-Path $logDir ("bls_publish_{0}.log" -f $stamp)
-    $blsRc = -1
-    try {                                          # nothing here may skip the cadence stamp and the lock release below
-        $prio = Enter-PassPriority $Priority
-        try {
-            $blsProc = Start-Process -FilePath $pythonExe -ArgumentList @('-u', ('"' + (Join-Path $PSScriptRoot 'bls_publish.py') + '"'), 'sync', '--apply') `
-                       -PassThru -NoNewWindow -RedirectStandardOutput $blsLog -RedirectStandardError ($blsLog + '.err')
-        } finally { Exit-PassPriority $prio }
-        $null = $blsProc.Handle                    # cached before the wait, or PS 5.1 leaves ExitCode $null
-        if ($blsProc.WaitForExit(45 * 60 * 1000)) {
-            if ($null -ne $blsProc.ExitCode) { $blsRc = $blsProc.ExitCode }
-        } else {
-            $blsRc = 124
-            $prevEap = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'    # 2>&1 under Stop ends PS 5.1 on a stderr line
-            try { & taskkill /PID $blsProc.Id /T /F 2>&1 | Out-Null } finally { $ErrorActionPreference = $prevEap }
-        }
-        foreach ($ln in @(Get-Content $blsLog, ($blsLog + '.err') -ErrorAction SilentlyContinue)) { Say ("  bls_publish: " + $ln) }
-    } catch { Say ("  bls_publish: could not run: " + $_.Exception.Message) }
-    if ($blsRc -ne 0) { Say ("BLS PUBLISH NEEDS ATTENTION (exit " + $blsRc + "): new bls series are not all public") }
 }
 
 # Stamp the cadence clock ONLY IF THE RUN'S WORK WAS RECORDED. "Genuinely ran" is not the

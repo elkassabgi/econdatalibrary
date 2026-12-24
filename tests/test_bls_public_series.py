@@ -330,7 +330,9 @@ TABLES = PUBLIC | {HEAD_0, HEAD_9, OTHER_CU}
 def tables(bls, monkeypatch):
     monkeypatch.setattr(B, "public_keys", lambda s: set(TABLES))
     bls.data.update({("CAUR9999001", 2026, m): 7.0 for m in (9, 10)})
+    bls.data[(CPI, 2025, 13)] = 105.0                        # an annual average: the only kind of row that OTHER_CU holds
     bls.ver["ca"] += 1
+    bls.ver["cu"] += 1
     assert bls.turn() == ("ok", TABLES), "every public id once"
     assert bls.turn() == ("no_change", set())
     return bls

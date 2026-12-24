@@ -91,7 +91,7 @@ foreach ($n in @('Normal', 'BelowNormal', 'Idle', 'idle')) { "MAP|" + $n + "|" +
 try { Get-PassPriorityClass 'High' | Out-Null; "HIGH=accepted" } catch { "HIGH=refused" }
 $needles = @('--pull-state', '--push-state', "unit_progress_probe.py') --snapshot",
              "unit_progress_probe.py') --diff", 'Start-Process -FilePath $pythonExe', "record_killed_unit.py",
-             '$gate 2>&1', '$gate --until-block', '$lister 2>&1', 'taskkill', 'bls_publish.py')
+             '$gate 2>&1', '$gate --until-block', '$lister 2>&1', 'taskkill')
 $cmds = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.PipelineAst] }, $true)
 foreach ($c in $cmds) {
     $t = $c.Extent.Text
@@ -132,7 +132,7 @@ $assigns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Languag
 "CLASS_ASSIGNS=" + @($assigns).Count
 """
 
-LOWERED = {"--pull-state", "unit_progress_probe.py') --diff", "Start-Process -FilePath $pythonExe", "bls_publish.py"}
+LOWERED = {"--pull-state", "unit_progress_probe.py') --diff", "Start-Process -FilePath $pythonExe"}
 NOT_LOWERED = {"--push-state", "record_killed_unit.py", "unit_progress_probe.py') --snapshot", "$gate 2>&1", "$gate --until-block", "$lister 2>&1",
                "taskkill"}
 
