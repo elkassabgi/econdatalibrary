@@ -27,6 +27,7 @@ import time
 from . import config
 from . import merge
 from . import registry
+from . import release_calendar
 from .state import CSV_DRAIN_ALL, StateStore, now_utc
 from .strategies import get as get_strategy
 from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
@@ -1061,8 +1062,60 @@ def _registry_entry(source_id):
     return None
 
 
-def _unit_due(strat, unit, us, store, entry=_UNSET, costs=None, now=None, announce=False) -> DueVerdict:
-    """Is `unit` due? `strat.is_due` - exactly as before - or, only when that says no, the data-clock re-check.
+def _keep_release_note(unit, store, entry, v, now) -> None:
+    """The verdict for the report and the mail, in its own try: a state file that is locked for a moment must not make a
+    due release "not due" (review B5)."""
+    if release_calendar.is_daily(entry):
+        return
+    try:
+        release_calendar.note(store.db, unit.source_id, v, now)
+    except Exception as e:  # noqa: BLE001
+        print(f"[orchestrator] !! {unit.key} - release calendar: the note for the mail was not kept ({type(e).__name__})",
+              flush=True)
+
+
+def _tell_release(unit, us, store, entry, now, dry) -> None:
+    """Before a pass: tell the fetcher from when on the newest release counts as out, whatever made the unit due."""
+    try:
+        v = release_calendar.verdict(entry, us or {}, now, store.db)
+        if v is None or release_calendar.is_daily(entry):
+            return
+        if v["released"]:
+            unit.config["release_ready_utc"] = (v["released"] + release_calendar.GRACE).isoformat()
+        if not dry:
+            _keep_release_note(unit, store, entry, v, now)
+    except Exception as e:  # noqa: BLE001 - never the end of the run
+        print(f"[orchestrator] !! {unit.key} - release calendar: error {type(e).__name__} before the pass", flush=True)
+
+
+def _release_due(unit, us, store, entry, now, announce, dry) -> bool:
+    """Is a release of the publisher's own calendar out that this unit has not read (updater/release_calendar.py)? Asked only
+    when the unit's own rule says no. announce: say it, and (not in a dry run) keep it for the mail. An error is said and
+    means "no": this too must never end the run."""
+    try:
+        v = release_calendar.verdict(entry, us, now, store.db)
+        if v is None:
+            return False
+        if announce:
+            if v["problem"]:
+                print(f"[orchestrator] !! {unit.key} - the release calendar cannot be used: {v['problem']}; the regular "
+                      f"schedule decides", flush=True)
+            elif v["due"]:
+                print(f"[orchestrator] RELEASE {unit.key} - \"{v['release']}\" of {_utc_label(v['released'])}: due by the "
+                      f"publisher's calendar", flush=True)
+            if not dry:
+                _keep_release_note(unit, store, entry, v, now)
+        return v["due"]
+    except Exception as e:  # noqa: BLE001 - a second reason for "due"; without it the regular schedule decides
+        if announce:
+            print(f"[orchestrator] !! {unit.key} - release calendar: error {type(e).__name__}; the regular schedule "
+                  f"decides", flush=True)
+        return False
+
+
+def _unit_due(strat, unit, us, store, entry=_UNSET, costs=None, now=None, announce=False, dry=False) -> DueVerdict:
+    """Is `unit` due? `strat.is_due` - exactly as before - or, only when that says no, a release of the publisher's
+    calendar that is not read yet (_release_due; only for an entry with release_calendar), or the data-clock re-check.
 
     `now` is read ONCE (orchestrate.now_utc, the function the replay harness pins) and the same instant goes to
     both halves. run_once passes entry=, costs= and now= (its by-id registry map, its pass-start cost estimate);
@@ -1077,12 +1130,16 @@ def _unit_due(strat, unit, us, store, entry=_UNSET, costs=None, now=None, announ
     if strat.is_due(unit, us, now=now):
         return DueVerdict(True)
     try:
-        if not (us or {}).get("last_success_utc") or unit.cadence != RECHECK_CADENCE:
+        if not (us or {}).get("last_success_utc"):
+            return DueVerdict(False)
+        if unit.cadence != RECHECK_CADENCE and "release_calendar" not in ((entry if entry is not _UNSET else None) or {}):
             return DueVerdict(False)
         if entry is _UNSET:
             entry = _registry_entry(unit.source_id)
         if entry is None:
             return DueVerdict(False)
+        if _release_due(unit, us, store, entry, now, announce, dry):
+            return DueVerdict(True)
         if costs is None:
             costs = store.run_cost_estimate()
         due, held, fire, regular = recheck_verdict(
@@ -4882,7 +4939,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         # THE DUE CHECK: Strategy.is_due, or - only when that says no - the data-clock re-check (_unit_due; it
         # prints its RE-CHECK / RE-CHECK HELD line and can never raise past its own try). One instant for both.
         _due = None if force else _unit_due(strat, unit, us, store, entry=_reg_by_id.get(unit.source_id),
-                                            costs=_costs, now=_parse_now(now_utc()), announce=True)
+                                            costs=_costs, now=_parse_now(now_utc()), announce=True, dry=dry)
         if not force and not _due:
             # ANNOUNCED, like every other deliberate skip in this loop. This was the last
             # silent `continue` here, and the codebase's own rule (R101) is that a skip
@@ -4910,6 +4967,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         # single-source run was indistinguishable from a hung one.
         print(f"[orchestrator] >>> {unit.key} (strategy={unit.strategy}, "
               f"cadence={unit.cadence})", flush=True)
+        _tell_release(unit, us, store, _reg_by_id.get(unit.source_id), _parse_now(now_utc()), dry)
         _drain_block.add((unit.source_id, unit.key))      # lifted below only by an earned no_change
         t_unit = time.time()
 

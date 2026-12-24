@@ -13,8 +13,11 @@ Two defects owed after PR #339 (its review, findings 6 and 7), both in the age t
 
 Pinned here: both cases through assess() at frozen instants, each with a negative control (the code as it was at
 d6b52d0f7, frozen below, gives the old OK); the whole registry compared with that frozen code over a grid of
-instants and ages, where exactly dst and defillama differ (positive controls in the same loop); the registry
+instants and ages, where exactly dst, treasury and defillama differ (positive controls in the same loop); the registry
 rules in both directions; the table mark.
+
+treasury joined on 2026-12-24: `cadence: daily` with `data_cadence: weekly` is the shape of dst. The frozen code would
+count business days for it; today's code counts calendar days, as it did when treasury was `cadence: weekly`.
 """
 from __future__ import annotations
 
@@ -196,6 +199,23 @@ def test_a_calendar_on_a_monthly_clock_is_neither_applied_nor_shown(monkeypatch)
     assert (row["health"], row["business_calendar"], row["data_clock_age_d"]) == ("RED-DATA", None, 85.4)
 
 
+def test_a_daily_look_at_treasury_leaves_its_weekly_data_clock_as_it_was(monkeypatch):
+    """Asking every day must not make late data look on time: the entry of today and the one before (weekly, without
+    data_cadence) have the same clock and the same age at every point of the grid, and 21 calendar days is the limit."""
+    e = _reg()["treasury"]
+    assert (e["cadence"], e["data_cadence"]) == ("daily", "weekly")
+    before = {k: v for k, v in e.items() if k != "data_cadence"} | {"cadence": "weekly"}
+    assert health.data_clock_days(e) == health.data_clock_days(before) == 21.0
+    for now in GRID_NOW:
+        for days in GRID_DAYS:
+            iso = _ago(now, days)
+            assert health.data_clock_age(e, iso, now) == health.data_clock_age(before, iso, now) == health._age_days(iso, now)
+    assert _row(monkeypatch, "treasury", _ago(FRI_1127, 20), FRI_1127)["health"] == "OK"
+    assert _row(monkeypatch, "treasury", _ago(FRI_1127, 21), FRI_1127)["health"] == "RED-DATA"
+    _frozen_clock(monkeypatch)
+    assert _row(monkeypatch, "treasury", _ago(FRI_1127, 21), FRI_1127)["health"] == "OK", "the old code would hide it"
+
+
 # ---- 2. defillama: seven days a week ----
 
 MON_1130 = at("2026-11-30 09:30")
@@ -262,7 +282,7 @@ GRID_NOW = [at("2026-11-27 09:30"), at("2026-11-28 06:00"), at("2026-11-29 09:30
 GRID_DAYS = list(range(0, 11)) + [20, 30, 60, 83, 85, 100, 117, 119, 130, 400]
 
 
-def test_only_dst_and_defillama_change_over_the_whole_registry():
+def test_only_dst_treasury_and_defillama_change_over_the_whole_registry():
     reg = _reg()
     assert len(reg) == config.EXPECTED_SOURCE_COUNT
     changed: dict = {}
@@ -273,9 +293,8 @@ def test_only_dst_and_defillama_change_over_the_whole_registry():
                     if health.data_clock_age(e, iso, now) != _d6b52_data_clock_age(e, iso, now):
                         changed.setdefault(sid, 0)
                         changed[sid] += 1
-    # positive controls IN the same loop: both must differ, and nothing else may
-    assert set(changed) == {"dst", "defillama"}, changed
-    assert changed["dst"] > 0 and changed["defillama"] > 0
+    # positive controls IN the same loop: all three must differ, and nothing else may
+    assert set(changed) == {"dst", "treasury", "defillama"}, changed
 
 
 @pytest.mark.parametrize("now, days, expect", [
@@ -295,7 +314,7 @@ def test_every_verdict_of_the_registry_against_the_frozen_code(monkeypatch, now,
     flipped = {sid for sid in new if new[sid]["health"] != old[sid]["health"]}
     assert flipped == expect, (flipped, {s: (old[s]["health"], new[s]["health"]) for s in flipped})
     aged = {sid for sid in new if new[sid]["data_clock_age_d"] != old[sid]["data_clock_age_d"]}
-    assert aged <= {"dst", "defillama"}, aged
+    assert aged <= {"dst", "treasury", "defillama"}, aged
 
 
 # ---- 4. the registry ----

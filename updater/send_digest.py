@@ -1157,6 +1157,18 @@ def main() -> None:
     except Exception as _ve:                                          # noqa: BLE001
         _values = [f"  published values: could not be read ({type(_ve).__name__}) - whether stored numbers became "
                    f"empty is unknown this morning", ""]
+    # RELEASE CALENDARS: a calendar that cannot be used, a release that is not read. Shown with the lines above, in both bodies.
+    try:
+        from updater.release_calendar import calendar_lines          # noqa: PLC0415
+        _cc = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)
+        try:
+            _cal = calendar_lines(_cc, dt.datetime.now(dt.timezone.utc))
+        finally:
+            _cc.close()
+        _values += ["  release calendars:"] + ["   " + x for x in _cal] + [""] if _cal else []
+    except Exception as _ce:                                          # noqa: BLE001
+        _values += [f"  release calendars: could not be read ({type(_ce).__name__}) - whether a release was missed is "
+                    f"unknown this morning", ""]
 
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]

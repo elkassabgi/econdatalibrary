@@ -287,6 +287,16 @@ sources:
   strategy_reason: BEA GetData currently hardcodes Year=ALL but the API accepts specific Year values, so a date filter (Year=prior..current)
     IS feasible; read each group parquet's max(obs_date) and re-pull only recent years, merging into the group file.
   cadence: monthly
+  # The names in BEA's public calendar for the data sets that the fetcher refreshes (updater/release_calendar.py): due when a
+  # release is out and not read yet. Without it a release was read up to 25 days late (2026-12-23: the November figures).
+  release_calendar:
+    publisher: bea
+    releases:
+      Gross Domestic Product: monthly
+      Personal Income and Outlays: monthly
+      U.S. International Transactions and Investment Position: quarterly
+      U.S. Trade in Services Detailed Tables: yearly
+      Services Supplied Through Affiliates: yearly
   refresh_cost: medium
   out_dir: bea
   review: true
@@ -3657,6 +3667,12 @@ sources:
   # SOFR averages and index series this fetcher also reads. Rule and evidence: updater/calendars.py; pinned
   # by tests/test_health_business_calendar.py.
   business_calendar: us_federal_reserve
+  # The values of a business day come out on the next one: SOFR and TGCR about 08:00 New York time, OBFR about 09:00.
+  # MEASURED on the public pages of the St. Louis Fed, 2026-12-24 03:41Z: updated 12-23 at 13:01-13:02Z, OBFR 14:02Z.
+  # updater/release_calendar.py makes the unit due from 09:15; tools/econ_dispatch.py EXTRAS starts one run at 14:30Z.
+  release_calendar:
+    daily_at: "09:00"
+    timezone: America/New_York
   refresh_cost: fast
   out_dir: nyfed
   review: true
@@ -5045,7 +5061,11 @@ sources:
   strategy: extend_by_date
   strategy_reason: FiscalData API supports server-side date filtering (filter=record_date:gt:); matrix flags adding the since
     filter + append as a straightforward high-value fix to replace the full per-endpoint re-pull.
-  cadence: weekly
+  # daily since 2026-12-24: "Debt to the Penny" has a new value each business day, and with a weekly pass the public value was
+  # 3 business days old (2026-12-17 against 2026-12-22, read on 2026-12-23). One pass took 480 to 674 s (5 passes,
+  # 2026-08-23 to 2026-09-07). data_cadence stays weekly: most of the endpoints are weekly or monthly.
+  cadence: daily
+  data_cadence: weekly
   refresh_cost: medium
   out_dir: treasury
   review: true
