@@ -39,14 +39,14 @@ Run:
 RATE LIMIT. ISTAT, "SDMX web services" (https://www.istat.it/en/classifications-and-tools/sdmx-web-services/,
 read 2026-11-24): "a limit of 5 queries per minute has been set for each IP", and a block of 1 to 2 days when it
 is exceeded (secondary: ondata.github.io/guida-api-istat). EVERY run mode sends requests - `--list` and `--only`
-too, because each runs _preflight() first (one TCP connect and one GET per host; two GETs on a host whose 3xx is
-followed once) and then downloads the whole catalogue (get_dataflows: up to 3 URLs x 5 attempts per host) - and
+too, because each runs _preflight() first (one TCP connect and one small GET; sdmx.istat.it only once a week while it
+serves nothing) and then downloads the whole catalogue (get_dataflows: up to 3 URLs x 5 attempts per host) - and
 every request and connect takes a token of the ONE machine-wide budget in jobs/_istat_pacer.py, shared with the updater's istat fetcher,
 any second crawler and the tools. While the updater's istat turn runs, this crawler starts no new flow or
 preflight (it yields) and takes at most one token per 61 s.
 """
 from __future__ import annotations
-import csv, datetime as dt, io, json, os, sys, time
+import csv, datetime as dt, io, json, os, re, socket, statistics, sys, time
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
 import pyarrow as pa, pyarrow.parquet as pq
@@ -66,6 +66,7 @@ from core.atomic import atomic_replace  # noqa: E402
 # THE SHARED ISTAT PACER (DESIGN 7): every request this crawler sends takes a token of the ONE budget the
 # fetcher, the tools and any second crawler share (jobs/_istat_pacer.py). Imported after the path insert above.
 from jobs import _istat_pacer as _pacer  # noqa: E402
+from jobs import _istat_state as _state  # noqa: E402 - what a restart must not forget: closed until when
 
 # ── ISTAT provider config (mirrors PROVIDERS["istat"] / "istat_esploradati").
 #    Both hosts speak the same SDMX 2.1 REST dialect and the SAME agency (IT1)
@@ -107,7 +108,8 @@ ROWS_FILE   = "_sliced_rows.json"    # in OUT_DIR: {flow id: rows this crawler w
 TMP_SUFFIX  = ".crawl.tmp"           # only this crawler writes names that end so; the updater's end otherwise
 GAPS_FILE   = "_sliced_gaps.json"    # in OUT_DIR: {flow id: the windows that gave no answer when its file was made}
 GAP_WAIT_D  = 7                      # such a flow is asked again after this many days x its tries (at most 28 days)
-TMP_OLD_S   = 3600                   # a temporary file untouched for this long is of a run that was cut
+TRIES_FILE  = "_sliced_tries.json"   # in OUT_DIR: {flow id: {n, last}} of the flows that were tried and gave no file
+TMP_OLD_S   = 3600                  # a temporary file untouched for this long is of a run that was cut
 
 # Decade windows for time slicing. SDMX startPeriod/endPeriod are inclusive and
 # accept bare years; ISTAT clamps to the flow's real range, so over-wide bounds
@@ -206,20 +208,30 @@ def _over_budget() -> bool:
 #   * the crawler had done 275 of 2,483 flows in three days, with 743 timeouts and ZERO
 #     completions in the last 2,000 log lines.
 #
-# THE VICIOUS PART: the block lasts 1-2 days, and every retry we send while blocked renews
-# it. A hot retry loop against a rate-limit block is not merely useless, it is the thing
-# preventing recovery. So this does two jobs -- pace requests below the ceiling, and when a
-# block is detected, STOP POKING and let it expire.
+# THE CLOSED TIMES (measured 2026-12-24, jobs/_istat_state.py). Until then this text said that each retry RENEWS the
+# block. That is not known, and our own log speaks against it: 267 to 306 connects in each of 19 closed times, and each
+# lasted 31.2 to 31.4 h. What starts one is not known either. So: pace below the ceiling, and when the host takes no
+# connection, stop, write that down for the next process too, and look again when it is due.
 # 4 < the documented 5, for margin. READ BY THE PACER (own_gap_s("crawler")): it can only lower the rate.
 ISTAT_QPM = os.environ.get("ISTAT_QPM", "4")
 
-# A streak of connect-level failures with no reply at all is the block signature. HTTP
-# errors do NOT count: a 500 means the server is talking to us.
-BLOCK_STREAK = int(os.environ.get("ISTAT_BLOCK_STREAK", "12"))
-BLOCK_COOLDOWN_S = int(os.environ.get("ISTAT_BLOCK_COOLDOWN_S", "3600"))
-BLOCK_COOLDOWN_MAX_S = 6 * 3600
+# A streak of connect-level failures with no reply at all = the host is closed. HTTP errors do NOT count: a 500 means
+# the server is talking to us. 4 (was 12): in the log of 2026-11-25 to 2026-12-24 no streak inside an open time was
+# longer than 2.
+BLOCK_STREAK = int(os.environ.get("ISTAT_BLOCK_STREAK", "4"))
 _conn_streak = 0
-_blocks_seen = 0
+
+# FIRST TRY SHORT, LATER TRIES LONG (2026-12-24). The updater's 216 answers with data came in at most 67.6 s (half of them
+# in 3.6 s), while the crawler spent 15 minutes on each of the same large flows in every open time. By tries before this
+# one: (seconds for one request, seconds for the flow).
+TRY_LIMITS = ((90, 120), (TIMEOUT, FLOW_BUDGET_S), (TIMEOUT, 3 * FLOW_BUDGET_S))
+_REQ_TIMEOUT = TIMEOUT                 # the current flow's request timeout
+NOT_SERVING_WAIT_S = 600               # the host takes a connection but answers no request: look again after this
+DRY_FLOWS = 4                          # so many flows in a row without one HTTP answer: ask a small request again
+_ANSWERS = 0                           # HTTP answers of this process, of any status
+PROBE_TIMEOUT = 120                    # one small request before any list
+# The small request: the stub of one flow that we hold. Any HTTP answer to it says that the host serves.
+SMALL_PATH = f"dataflow/{AGENCY}/163_1226_DF_DCCN_QNA1_2?detail=allstubs"
 
 
 # Exceptions raised AFTER the server answered. None of them is evidence of a block, and
@@ -315,43 +327,60 @@ def _paced_get(url: str, headers: dict, timeout: float, path_class: str):
         return r, el, None
 
 
-def _note_reply() -> None:
-    """ANY reply -- including a 4xx, a 5xx, a redirect loop or a truncated body -- proves we
-    are not blocked. It also DECAYS the escalation: otherwise the nap ratchets to the 6-hour
-    cap and stays there for the rest of a multi-day process, so one rough hour costs a day."""
-    global _conn_streak, _blocks_seen
+class _HostClosed(Exception):
+    """esploradati takes no connection. The run stops asking, gives no verdict on the flow in work, and waits."""
+
+
+class _NotServing(Exception):
+    """Connections are taken, but DRY_FLOWS flows in a row and a small request after them got no HTTP answer. Without
+    the question each flow would be counted as tried, one after the other, for nothing."""
+
+
+def _is_main_host(host: str) -> bool:
+    return _pacer.host_of(host) == "esploradati.istat.it"
+
+
+def _own_line_is_down(e: BaseException) -> bool:
+    """A name that does not resolve or a network that is not reachable is a fault on our side of the line."""
+    text = f"{type(e).__name__} {e}"
+    return isinstance(e, socket.gaierror) or any(w in text for w in (
+        "NameResolutionError", "getaddrinfo failed", "WinError 10051", "WinError 10065", "Network is unreachable"))
+
+
+def _note_reply(host: str = "esploradati.istat.it") -> None:
+    """ANY reply -- including a 4xx, a 5xx, a redirect loop or a truncated body -- proves that the host is not
+    closed. For esploradati it is also written down for the next process."""
+    global _conn_streak
     _conn_streak = 0
-    _blocks_seen = 0
+    if _is_main_host(host):
+        _state.contact(clock=time)
 
 
 def _note_no_reply() -> bool:
-    """Count a connect-level failure. True once the streak says we are blocked.
-
-    R62's lesson applies here: a message that ANNOUNCES an action must have STATE behind
-    it. This returns a decision the caller acts on, rather than logging an intention and
-    re-dialling anyway."""
+    """Count a connect-level failure. True once the streak says that the host is closed. The caller acts on it (R62)."""
     global _conn_streak
     _conn_streak += 1
     return _conn_streak >= BLOCK_STREAK
 
 
-def _cool_off() -> None:
-    """Back off hard, escalating, because the block outlives any per-request backoff.
+def _stop_asking() -> None:
+    """The host is closed: write it down (for every process) and leave the run's work at once."""
+    global _conn_streak
+    n, _conn_streak = _conn_streak, 0
+    until = _state.closed("crawler", clock=time)
+    raise _HostClosed(f"{n} connects without an answer; next look at {_state.iso(until)}")
 
-    Istat blocks for 1-2 days. Sleeping an hour and probing again costs one request per
-    hour and lets the block expire; continuing at 11/min guarantees it never does."""
-    global _blocks_seen, _conn_streak
-    # DECAY. Without it a single rough patch pins the nap at the 6-hour cap for the life of a
-    # process that runs 68-78 h, so one bad hour costs a day. A reply resets the escalation
-    # (see _note_reply); this only counts CONSECUTIVE blocks.
-    _blocks_seen += 1
-    nap = min(BLOCK_COOLDOWN_MAX_S, BLOCK_COOLDOWN_S * (2 ** (_blocks_seen - 1)))
-    log(f"  RATE-LIMIT BLOCK SUSPECTED: {_conn_streak} consecutive connect failures with no "
-        f"reply. Istat publishes 5 req/min per IP and blocks 1-2 days when exceeded, and "
-        f"every retry we send RENEWS it. Sleeping {nap // 60} min (block #{_blocks_seen}) "
-        f"instead of poking. Pace this run with ISTAT_QPM (currently {ISTAT_QPM}/min).")
-    time.sleep(nap)
-    _conn_streak = 0
+
+def _wait_while_closed() -> None:
+    """Sleep until the time for the next look, with one line at the start and every 30 min: the guard
+    takes a program with a silent log of 3 h for a dead one."""
+    while True:
+        until = _state.closed_until(clock=time)
+        if until is None:
+            return
+        log(f"  {_state.wait_line(until)}: esploradati.istat.it takes no connection; nothing is sent before that. If "
+            f"more requests make a closed time longer is not known")
+        time.sleep(min(until - time.time(), 1800.0) + 0.5)
 
 
 def http_get(url: str, accept: str, timeout: int = TIMEOUT,
@@ -369,6 +398,7 @@ def http_get(url: str, accept: str, timeout: int = TIMEOUT,
     if _over_budget():
         # Budget spent: stop issuing requests so the subdivision unwinds promptly.
         return HttpResult(None, None, "timeout", 0.0)
+    timeout = min(timeout, _REQ_TIMEOUT)           # a first try of a flow is short (TRY_LIMITS)
     host = urlsplit(url).netloc
     if host in _DEAD_HOSTS:
         if _all_hosts_retired():
@@ -395,7 +425,8 @@ def http_get(url: str, accept: str, timeout: int = TIMEOUT,
             except _NoToken as e:
                 log(f"  NO SEND ({e}): ...{url[-72:]}")
                 return HttpResult(None, None, "conn", 0.0)
-            _note_reply()    # the server spoke to us: whatever else is wrong, we are not blocked
+            _note_reply(host)    # the server spoke to us: whatever else is wrong, it is not closed
+            globals()["_ANSWERS"] += 1
             if dead is not None:
                 # V5: a 3xx that is not followed. ONE request, then the host is retired for the run (the token
                 # stays spent); the next HOST is tried, and with none left the run stops.
@@ -433,16 +464,17 @@ def http_get(url: str, accept: str, timeout: int = TIMEOUT,
             # HOURS. A read timeout is a slow response, not a closed door.
             el = time.time() - t
             log(f"  READ TIMEOUT attempt {attempt+1} ({el:.0f}s): ...{url[-72:]}")
-            _note_reply()
+            _note_reply(host)
             last = HttpResult(None, None, "timeout", el)
+            if pclass == "data":
+                return last        # the same heavy request again would hang again: the caller asks for smaller pieces
         except requests.exceptions.Timeout:
             # ConnectTimeout and friends: no reply at all.
             el = time.time() - t
             log(f"  TIMEOUT attempt {attempt+1} ({el:.0f}s): ...{url[-72:]}")
             last = HttpResult(None, None, "timeout", el)
-            if _note_no_reply():
-                _cool_off()
-                return last
+            if _is_main_host(host) and _note_no_reply():
+                _stop_asking()
         except requests.exceptions.SSLError as e:
             # A TLS handshake failure will not heal in 8 seconds — it means this host
             # (or whatever it redirects to) is misconfigured or decommissioned. Give up
@@ -465,15 +497,14 @@ def http_get(url: str, accept: str, timeout: int = TIMEOUT,
             # allow_redirects=False since 2026-11-25 a redirect is a 3xx reply, handled above.)
             el = time.time() - t
             log(f"  REPLIED-BUT-FAILED attempt {attempt+1} ({type(e).__name__}): ...{url[-72:]}")
-            _note_reply()
+            _note_reply(host)
             last = HttpResult(None, None, "conn", el)
         except Exception as e:
             el = time.time() - t
             log(f"  ERR attempt {attempt+1} ({type(e).__name__}): ...{url[-72:]}")
             last = HttpResult(None, None, "conn", el)
-            if _note_no_reply():
-                _cool_off()
-                return last
+            if _is_main_host(host) and not _own_line_is_down(e) and _note_no_reply():
+                _stop_asking()
         time.sleep(8 * (attempt + 1))
     return last
 
@@ -1068,101 +1099,168 @@ def add_stored_rows(flow_id: str, store: dict, rows: dict) -> int:
 
 # ──────────────────────────────── main ─────────────────────────────────────
 
-def _reachable(host: str, port: int = 443, timeout: float = 6.0) -> bool:
-    """TCP-connect probe. Cheap, and it discriminates the two ISTAT failure modes that
-    otherwise look identical in the log (both end as 'host unavailable' after minutes of
-    retries): a host that is DOWN at the network layer vs one that answers and misbehaves.
+_RESIDENT = False                      # a full run waits out a closed time; --only and --list say it and stop
+
+
+def _look(host: str, port: int = 443, timeout: float = 6.0) -> str:
+    """ONE TCP connect: 'open', 'closed', 'own line' (our side has the fault) or 'no send'.
 
     PACED (DESIGN Q2): ISTAT does not say a bare connect is free, so the connect takes a token of the shared
     budget first, like every request."""
-    import socket
     try:
         tok = _take_token(host, "tcp", "tcp")
     except _NoToken as e:
         log(f"  NO SEND ({e}): no TCP probe of {host}")
-        return False
+        return "no send"
     t = time.time()
     _pacer.started(tok, clock=time)
     try:
         socket.create_connection((host, port), timeout=timeout).close()
     except OSError as e:
         _pacer.outcome(tok, f"tcp-{type(e).__name__}", time.time() - t)
-        return False
+        return "own line" if _own_line_is_down(e) else "closed"
     _pacer.outcome(tok, "tcp-open", time.time() - t)
-    return True
+    return "open"
+
+
+def _wait_a_little(why: str) -> None:
+    log(f"  {_state.wait_line(time.time() + NOT_SERVING_WAIT_S)}: {why}")
+    time.sleep(NOT_SERVING_WAIT_S)
+
+
+def _probe(label: str, base: str, host: str, path: str, timeout: float) -> str:
+    """ONE small request: 'serves', 'useless' (a 3xx that is not followed), 'silent' or 'no send'. A 3xx follows the one
+    rule of every ISTAT request (V5): a same-host redirect to another path is followed once with its own token."""
+    try:
+        r, _el, dead = _paced_get(base + path, {**UA, "Accept": STR_ACCEPT}, timeout, "preflight")
+    except _NoToken as e:
+        print(f"  preflight: {label} ({host}) NO SEND ({e}) - skipping", flush=True)
+        return "no send"
+    except requests.RequestException as e:
+        print(f"  preflight: {label} ({host}) probe failed ({type(e).__name__})", flush=True)
+        return "silent"
+    if dead is not None:
+        loc = ((getattr(r, "headers", None) or {}).get("Location") or "").rstrip("/")
+        print(f"  preflight: {label} ({host}) answers {r.status_code} -> {loc or '(no Location)'} ({dead}) - not "
+              f"serving SDMX, skipping", flush=True)
+        return "useless"
+    return "serves"
+
+
+def _main_host_serves(label: str, base: str, host: str) -> bool:
+    """esploradati: look (one connect), then ONE small request, then the lists. In 11 of the 20 open times of
+    2026-11-25 to 2026-12-24 it took connections 0.4 to 2.6 h before it answered a request, so a silent host is asked
+    again after NOT_SERVING_WAIT_S. A full run stays here until the host serves; --only and --list return."""
+    while True:
+        if _state.closed_until(clock=time) is not None:
+            if not _RESIDENT:
+                print(f"  preflight: {label} ({host}) is closed; next look at "
+                      f"{_state.iso(_state.closed_until(clock=time))}. Nothing sent", flush=True)
+                return False
+            _wait_while_closed()
+            _pacer.yield_to_turn(log, clock=time)      # the wait can have taken hours
+        seen = _look(host)
+        if seen == "no send":
+            return False
+        if seen == "closed":
+            until = _state.closed("crawler", clock=time)
+            print(f"  preflight: {label} ({host}) UNREACHABLE at TCP:443; next look at {_state.iso(until)}", flush=True)
+            if not _RESIDENT:
+                return False
+            continue
+        if seen == "open":
+            _state.contact(clock=time)
+            got = _probe(label, base, host, SMALL_PATH, PROBE_TIMEOUT)
+            if got != "silent":
+                return got == "serves"
+            why = f"{host} takes a connection but does not answer a small request"
+        else:
+            why = f"{host} cannot be asked: the fault is on our side of the line (name or network)"
+        if not _RESIDENT:
+            return False
+        _wait_a_little(why)
+
+
+def _second_host_serves(label: str, base: str, host: str) -> bool:
+    """sdmx.istat.it has answered only 302 to its own root since 2026-08-07. It is asked once a week until it serves."""
+    if not _state.sdmx_due(clock=time):
+        print(f"  preflight: {label} ({host}) gave nothing when it was asked last; not asked again within "
+              f"{_state.SDMX_EVERY_S / 86400:.0f} days", flush=True)
+        return False
+    seen = _look(host)
+    if seen in ("no send", "own line"):
+        return False
+    ok = seen == "open" and _probe(label, base, host, f"dataflow/{AGENCY}", 15) == "serves"
+    if seen == "closed":
+        print(f"  preflight: {label} ({host}) UNREACHABLE at TCP:443 - skipping", flush=True)
+    _state.sdmx_seen(ok, clock=time)
+    return ok
 
 
 def _preflight() -> bool:
-    """FAIL FAST when ISTAT itself is down (R62 class: the old behaviour burned 5 x 21 s
-    ladders per path on BOTH hosts — ~10 minutes per launch — and the guard relaunched
-    it forever, so an upstream outage looked like a busy crawler).
+    """Which hosts serve now? True = at least one, and HOSTS holds only those (R62: a line that says "skipping" must
+    have state behind it; without it one log had 2,443 requests to a host that was known to be useless).
 
-    MEASURED 2026-08-07: esploradati.istat.it resolves (193.204.90.13) but TCP:443 times
-    out; sdmx.istat.it connects instantly and 302-redirects EVERY SDMX path to its own
-    root (an infinite self-redirect), so it cannot serve the catalogue either. With both
-    in that state there is nothing to crawl, and saying so in one line beats discovering
-    it again in ten minutes.
-
-    PACED (2026-11-25, DESIGN 7): it first YIELDS to a live istat updater turn (the updater has priority; the
-    guard relaunches this process on a ~5-min median, so a preflight is the crawler's most frequent request),
-    and each TCP connect and each probe GET takes a token of the shared budget. A 3xx follows the one rule of
-    every ISTAT request (V5): a same-host redirect to another path is followed once with its own token; any other
-    3xx means the host does not serve SDMX here (a cross-host one too, which this probe used to count as alive).
-    """
-    import urllib.parse
-    import requests
-    # Declared here, not at the assignment: `global` must precede the first USE, and the loop
-    # below reads HOSTS. Python rejects it otherwise, which is how this was caught.
+    It first YIELDS to a live istat updater turn (the updater has priority), and each connect and request takes a
+    token of the shared budget."""
     global HOSTS
     _pacer.yield_to_turn(log, clock=time)
     alive = []
     for label, base in HOSTS:
-        host = urllib.parse.urlparse(base).hostname
-        if not _reachable(host):
-            print(f"  preflight: {label} ({host}) UNREACHABLE at TCP:443 - skipping", flush=True)
-            continue
-        # TCP-alive is not SERVING. sdmx.istat.it connects in 0.1 s and answers every SDMX
-        # path with 302 -> its own root; following that is an infinite loop and retrying it
-        # is pure waste. One un-followed request tells them apart.
-        try:
-            # The ceiling applies to preflight too. The guard relaunches this process every
-            # ~5 minutes, so an unthrottled probe here is ~12 requests/hour that bypass the
-            # limiter entirely -- small, but it is the one loop that runs while everything
-            # else is stopped, and exempting the watchdog from the rule is how the rule ends.
-            # Since 2026-11-25 that ceiling is the SHARED one: a token per probe GET, and the first
-            # request of a fresh process is paced against every other process too.
-            probe, _el, dead = _paced_get(base + "dataflow/" + AGENCY, {**UA, "Accept": STR_ACCEPT}, 15,
-                                          "preflight")
-        except _NoToken as e:
-            print(f"  preflight: {label} ({host}) NO SEND ({e}) - skipping", flush=True)
-            continue
-        except requests.RequestException as e:
-            print(f"  preflight: {label} ({host}) probe failed ({type(e).__name__}) - skipping",
-                  flush=True)
-            continue
-        if dead is not None:
-            loc = ((getattr(probe, "headers", None) or {}).get("Location") or "").rstrip("/")
-            print(f"  preflight: {label} ({host}) answers {probe.status_code} -> "
-                  f"{loc or '(no Location)'} ({dead}) - not serving SDMX, skipping", flush=True)
-            continue
-        alive.append(label)
+        host = urlsplit(base).hostname
+        serves = _main_host_serves if _is_main_host(host) else _second_host_serves
+        if serves(label, base, host):
+            alive.append(label)
     if not alive:
-        print("  preflight: NO ISTAT HOST REACHABLE - upstream outage, exiting immediately "
-              "(re-probe on the next guard tick; nothing to crawl, nothing lost)", flush=True)
+        print("  preflight: NO ISTAT HOST SERVES - exiting (nothing to crawl, nothing lost)", flush=True)
         return False
-    # CARRY THE VERDICT INTO HOSTS. Computing `alive` and then discarding it meant the
-    # crawler went on trying a host preflight had just PROVEN broken, on every slice, all
-    # run. Measured: 2,443 TooManyRedirects events against sdmx.istat.it in the 0827 log --
-    # each one a wasted request against a publisher whose documented ceiling is 5/min, and
-    # (before the reply/no-reply split) each one feeding the block detector.
-    #
-    # R62's rule is exactly this: a message that ANNOUNCES an action ("skipping") must have
-    # STATE behind it, or it is a log line pretending to be a fix. This is the state.
     dropped = [lbl for lbl, _b in HOSTS if lbl not in alive]
     HOSTS = [(lbl, b) for lbl, b in HOSTS if lbl in alive]
-    print(f"  preflight: reachable host(s): {', '.join(alive)}"
+    print(f"  preflight: serving host(s): {', '.join(alive)}"
           + (f"; DROPPED for this run: {', '.join(dropped)}" if dropped else ""), flush=True)
     return True
+
+
+# ──────────────────────────────── the order ────────────────────────────────
+# WHY (2026-12-24). Each run went down the catalogue from the top, and 18 of 20 open times ended at the 9th to 18th flow
+# of 2,598: the same few large flows every time, and one file written since 2026-12-01. So the number of tries is on disk,
+# a flow that was tried goes behind all that were tried less, and among equals the small ones go first.
+
+def family(flow_id: str) -> str:
+    """164_279_DF_DCIS_X_2 -> 164_279: the parts of one ISTAT dataset. They are alike in size and in faults."""
+    m = re.match(r"\d+_\d+", flow_id)
+    return m.group(0) if m else flow_id
+
+
+def held_sizes() -> dict:
+    """{family: the median size of its files that we hold}, and "" for all files."""
+    got: dict = {}
+    for e in os.scandir(OUT_DIR):
+        if e.name.endswith(".parquet"):
+            for k in (family(e.name[:-8]), ""):
+                got.setdefault(k, []).append(e.stat().st_size)
+    return {k: statistics.median(v) for k, v in got.items()}
+
+
+def tries_of(flow_id: str, tries: dict, gaps: dict) -> int:
+    e = tries.get(flow_id)
+    n = e.get("n") if isinstance(e, dict) else 0
+    return max(n if isinstance(n, int) else 0, 1 if flow_id in gaps else 0)
+
+
+def pick_next(flows: list, tries: dict, gaps: dict, sizes: dict) -> int:
+    """The index of the flow to ask now: fewest tries, then the family with the fewest flows that failed, then the
+    family with the smallest files (not known = the middle), then the catalogue's order."""
+    bad: dict = {}
+    for f in tries:
+        bad[family(f)] = bad.get(family(f), 0) + 1
+    middle = sizes.get("", 0)
+
+    def key(i):
+        fid = flows[i]["id"]
+        fam = family(fid)
+        return tries_of(fid, tries, gaps), bad.get(fam, 0), sizes.get(fam, middle), i
+    return min(range(len(flows)), key=key)
 
 
 def main():
@@ -1218,6 +1316,7 @@ def _parse_args(args):
 
 
 def _main():
+    global HOSTS, _RESIDENT
     args = sys.argv[1:]
     parsed = _parse_args(args)                 # BEFORE any request: a bad argument or --help sends nothing
     if parsed is None:
@@ -1227,14 +1326,38 @@ def _main():
     # request, as the fetcher's update() does. A guard_istat_sliced_*.log that carries it was written by new code.
     print(_pacer.describe(), flush=True)
 
-    if not _preflight():
-        raise SystemExit(3)          # distinct code: upstream down, not a crawler fault
+    _RESIDENT = not (only_ids or list_only)
+    every = list(HOSTS)
+    while True:
+        if not _preflight():
+            raise SystemExit(3)          # distinct code: upstream down, not a crawler fault
+        try:
+            if _work(only_ids, list_only, max_size):
+                return
+            _wait_a_little("ISTAT gave no list of its dataflows")
+        except _HostClosed as e:
+            log(f"  THE HOST IS CLOSED ({e}). No verdict for the flow in work. What was settled is saved")
+            if not _RESIDENT:
+                raise SystemExit(3)
+        except _NotServing:
+            _wait_a_little("the server answers nothing now")
+        # A new open time: every host may be asked again, and "no structure" is not remembered from the last one.
+        HOSTS = list(every)
+        _DEAD_HOSTS.clear()
 
+
+def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
+    """One open time. False = no list came and it is worth waiting; _HostClosed when the host closes."""
+    global _FLOW_DEADLINE, _BUDGET_HIT, _REQ_TIMEOUT
     os.makedirs(OUT_DIR, exist_ok=True)
+    tries_path = os.path.join(OUT_DIR, TRIES_FILE)
     done  = set(_load_json(DONE_PATH, []))
     unrec = _load_json(UNREC_PATH, {})
     rows  = _load_json(os.path.join(OUT_DIR, ROWS_FILE), {})
     gaps  = _load_json(os.path.join(OUT_DIR, GAPS_FILE), {})
+    tries = _load_json(tries_path, {})
+    if not isinstance(tries, dict):
+        tries = {}
 
     log("ISTAT sliced completion pass")
     log(f"Output: {OUT_DIR}")
@@ -1260,22 +1383,22 @@ def _main():
         log(f"Catalog union: {len(catalog_flows)} flows")
         if not catalog_flows:
             log("FATAL: no catalog available from either ISTAT host "
-                "(both down/erroring). Nothing to do; watcher will relaunch.")
-            return
+                "(both down/erroring).")
+            return not _RESIDENT
         flows = [f for f in catalog_flows
                  if is_incomplete(f["id"], done, rows, gaps)]
         log(f"Incomplete (no whole parquet yet, not done; or gaps to ask again): {len(flows)} flows; "
-            f"{len(gaps)} flow(s) have gaps")
+            f"{len(gaps)} flow(s) have gaps; {sum(f['id'] in tries for f in flows)} were tried before")
 
     if list_only:
         for f in flows:
             print(f"  {f['id']:48s}  {f.get('name','')}")
-        return
+        return True
     sweep_temporary_files()
 
     if not flows:
         log("Nothing incomplete. Done.")
-        return
+        return True
 
     total_obs   = 0
     n_written   = 0
@@ -1283,9 +1406,15 @@ def _main():
     n_unrec     = 0
     n_deferred  = 0
     n_gaps      = 0
-    for idx, flow in enumerate(flows, 1):
+    sizes = held_sizes()
+    n_flows = len(flows)
+    waiting = list(flows)
+    dry = 0
+    for idx in range(1, n_flows + 1):
+        flow = waiting.pop(0 if only_ids else pick_next(waiting, tries, gaps, sizes))
         fid = flow["id"]
-        log(f"[{idx}/{len(flows)}] {fid}  [{flow.get('name','')[:54]}]")
+        before = tries_of(fid, tries, gaps)
+        log(f"[{idx}/{n_flows}] {fid}  [{flow.get('name','')[:54]}]" + (f"  (tried {before}x)" if before else ""))
 
         # Resumability for the full run: skip if already present (unless --only).
         if not only_ids and not is_incomplete(fid, done, rows, gaps):
@@ -1297,11 +1426,28 @@ def _main():
         # The updater's turn has priority (DESIGN Q4, C10): no new flow starts while its marker is live. The wait
         # comes BEFORE the flow's budget starts, so it is never "BUDGET exhausted".
         _pacer.yield_to_turn(log, clock=time)
-        globals()["_FLOW_DEADLINE"] = time.time() + FLOW_BUDGET_S
-        globals()["_BUDGET_HIT"] = False
+        if dry >= DRY_FLOWS and _RESIDENT:
+            log(f"  {dry} flows in a row without one HTTP answer: is it these flows or the server? One small request")
+            if not any(_probe(label, base, urlsplit(base).hostname, SMALL_PATH, PROBE_TIMEOUT) == "serves"
+                       for label, base in HOSTS):
+                raise _NotServing()
+            dry = 0
+        if not only_ids:
+            # Counted BEFORE the first request, so a run that is killed or that meets a closed host has moved this
+            # flow back too. If it is this flow that the host does not like, it must not be the first one again.
+            tries[fid] = {"n": before + 1, "last": dt.datetime.fromtimestamp(time.time()).isoformat(timespec="seconds")}
+            _save_json(tries_path, tries)
+        step = 1 if only_ids else min(before, len(TRY_LIMITS) - 1)
+        _REQ_TIMEOUT, budget = TRY_LIMITS[step]
+        _DIMS_CACHE.pop(fid, None)          # an earlier "no structure" can be of a try that was cut
+        for k in [k for k, v in _CL_CACHE.items() if not v]:
+            del _CL_CACHE[k]
+        _FLOW_DEADLINE = time.time() + budget
+        _BUDGET_HIT = False
+        answers = _ANSWERS
         try:
             store, method, detail = pull_flow(flow, max_size=max_size)
-        except _AllHostsRetired:
+        except (_AllHostsRetired, _HostClosed):
             # V5(c): no verdict for this flow (its last host died under it); keep what this run settled.
             _save_json(DONE_PATH, sorted(done))
             raise
@@ -1313,12 +1459,16 @@ def _main():
             note_gaps(fid, gaps, None)
             n_unrec += 1
             continue
+        finally:
+            _FLOW_DEADLINE, _REQ_TIMEOUT = None, TIMEOUT
+            dry = 0 if _ANSWERS != answers else dry + 1
 
-        if _BUDGET_HIT and (method == "none" or not store):
+        if _BUDGET_HIT and (method == "none" or not store or step == 0):
             # Ran out of budget, not out of options. Recording this as UNRECOVERABLE
             # would be a false verdict that permanently retires a flow whose only sin
-            # is being slow, so leave it untouched: no done, no unrec, so the next run
-            # picks it up exactly as it stands now.
+            # is being slow, so leave it untouched: no done, no unrec. It comes again after
+            # those with fewer tries, with more time. What a SHORT first try got of it is not
+            # written: a file with gaps would then wait a week for its next turn.
             # Clear any stale UNRECOVERABLE verdict. Before the budget existed, a slow
             # flow that exhausted its retries was recorded as unrecoverable — a false
             # verdict this branch now knows to be wrong. Leaving the old entry would
@@ -1327,7 +1477,7 @@ def _main():
             if unrec.pop(fid, None) is not None:
                 _save_json(UNREC_PATH, unrec)
                 log(f"  cleared stale UNRECOVERABLE verdict on {fid} (it is slow, not broken)")
-            log(f"  BUDGET ({FLOW_BUDGET_S // 60} min) exhausted on {fid} — deferred "
+            log(f"  BUDGET ({budget // 60} min) exhausted on {fid} — deferred "
                 f"to the next run, NOT marked unrecoverable")
             note_gaps(fid, gaps, None)
             n_deferred += 1
@@ -1342,6 +1492,8 @@ def _main():
             n_unrec += 1
             continue
 
+        if tries.pop(fid, None) is not None:
+            _save_json(tries_path, tries)       # it answered; a file with gaps has its own count (note_gaps)
         if not store:
             # method != none but no obs: the flow is genuinely empty. Record so
             # the watcher doesn't keep retrying, but don't write an empty file.
@@ -1392,6 +1544,7 @@ def _main():
         f"new observations: {total_obs:,}")
     if unrec:
         log(f"Unrecoverable list ({len(unrec)} total) -> {UNREC_PATH}")
+    return True
 
 
 if __name__ == "__main__":

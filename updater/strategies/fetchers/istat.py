@@ -65,7 +65,7 @@ and every process (jobs/_istat_pacer.py: 16 s between token starts, at most 4 in
     as its deadline; a slot past it is a deferral (_WindowEnd), never a failure and never a dead host;
   - allow_redirects=False on every GET: a 3xx is ONE request. A same-host redirect to a different path
     is followed once, with its own token (V5(a)); a self-, cross-host or second redirect marks the host
-    unusable for the run (today's sdmx.istat.it: 3 tokens per run - 1 TCP probe and 2 GETs, because its 302
+    unusable for the run (sdmx.istat.it: 3 tokens, once a week since 2026-12-24 - 1 TCP probe and 2 GETs, because its 302
     to the site root is a same-host redirect and is followed once - instead of ~31 requests; review B 3a);
   - a 429 moves the shared next slot to its Retry-After (60 s to 48 h) for every participant;
   - update() writes the turn marker (begin_turn) before its loop and clears it (end_turn) in a
@@ -74,7 +74,7 @@ and every process (jobs/_istat_pacer.py: 16 s between token starts, at most 4 in
 An ad-hoc HTTP request or TCP probe to any ISTAT host from this workstation spends the shared budget.
 Send it through `jobs/_istat_pacer.acquire`, or from a second egress. A curl or a browser hit is not
 paced. The repo's own request paths all take tokens: this fetcher, jobs/ingest_istat_sliced.py (also
-`--list` and `--only`, which run _preflight() first: one TCP connect and one GET per host),
+`--list` and `--only`, which run _preflight() first: one TCP connect and one small GET),
 tools/catalog_istat_flows.py (`--apply` with `--refresh-names` or a cache miss; a dry run sends nothing)
 and tools/probe_istat_hosts.py. The combined rate is measured only by
 `python tools/check_istat_rate.py --from <utc> --to <utc>`; it counts FAILSAFE-TOKEN and UNLOGGED lines from
@@ -145,6 +145,19 @@ except ImportError:  # pragma: no cover - path fallback
     _pacer = _ilu.module_from_spec(_pspec)
     sys.modules["jobs._istat_pacer"] = _pacer
     _pspec.loader.exec_module(_pacer)  # type: ignore
+
+# What every ISTAT program knows about the two hosts, on disk (2026-12-24): closed until when, and when sdmx was last
+# found useless. The crawler writes and reads the same file.
+try:
+    from jobs import _istat_state as _state  # type: ignore
+except ImportError:  # pragma: no cover - path fallback
+    import importlib.util as _ilu
+
+    _ssrc = os.path.join(config.ROOT, "jobs", "_istat_state.py")
+    _sspec = _ilu.spec_from_file_location("jobs._istat_state", _ssrc)
+    _state = _ilu.module_from_spec(_sspec)
+    sys.modules["jobs._istat_state"] = _state
+    _sspec.loader.exec_module(_state)  # type: ignore
 
 SOURCE = "istat"
 AGENCY = "IT1"
@@ -220,6 +233,25 @@ def _note_success(base: "str | None") -> None:
     """
     if base:
         _TRANSPORT_FAILS[base] = 0
+        if _is_main(base):
+            _state.contact(clock=time)
+
+
+def _is_main(base: str) -> bool:
+    return _pacer.host_of(base) == "esploradati.istat.it"
+
+
+def _skip_hosts_known_dead() -> None:
+    """Before the first request of a run: a host that is known to be closed, or known to be useless and asked less than
+    a week ago, is dead for this run WITHOUT a request. With both the run ends as at any outage (partial, nothing
+    advanced), in seconds, and it does not wait for the shared penalty, which can last 31 h."""
+    until = _state.closed_until(clock=time)
+    for _label, base in HOSTS:
+        if _is_main(base):
+            if until is not None:
+                _mark_dead(base, f"took no connection when it was asked last; it is not asked before {_state.iso(until)}")
+        elif not _state.sdmx_due(clock=time):
+            _mark_dead(base, "gave nothing when it was asked last, and it is asked once a week")
 
 
 # THIS RUN'S REQUEST END (ceiling - margin, or None), for the TCP probe below: update() sets it and clears it
@@ -292,6 +324,13 @@ def _tcp_reachable(base: str) -> bool:
             raise _WindowEnd(f"TCP probe cut at the margin before the run ceiling after {timeout:.0f} s") from e
     _pacer.outcome(tok, what, time.time() - t0)
     _TCP_PROBED[base] = ok
+    if not _is_main(base):
+        if not ok:
+            _state.sdmx_seen(False, clock=time)
+    elif ok:
+        _state.contact(clock=time)
+    elif what != "tcp-gaierror":                 # a name that does not resolve is a fault on our side
+        _state.closed("updater", clock=time)
     return ok
 
 CSV_ACCEPT = "application/vnd.sdmx.data+csv;version=1.0.0"
@@ -691,11 +730,15 @@ def _get(sess, url, accept, timeout=TIMEOUT, req_end_ts=None, flow=None) -> _Res
                 followed, url = 1, detail
                 continue
             if base:
+                if not _is_main(base):
+                    _state.sdmx_seen(False, clock=time)
                 _mark_dead(base, f"answers {status} -> {loc or '(no Location)'} ({detail}; not followed)")
             return _Resp(kind="transient", status=status)
         _pacer.outcome(tok, str(status), el)
         break
     if status == 200:
+        if base and not _is_main(base):
+            _state.sdmx_seen(True, clock=time)
         return _Resp(content=r.content, kind="ok", status=200)
     if status == 429:
         ra = (getattr(r, "headers", None) or {}).get("Retry-After")
@@ -1025,6 +1068,7 @@ def _update(unit, since) -> Result:
     _RUN_REQ_END[0] = req_end_ts
     _pacer.begin_turn(end_ts, clock=time)
     _TURN_BEGUN[0] = True
+    _skip_hosts_known_dead()
     longest = 0.0                  # the longest flow this run, start of its checks to its bookmark
     n_merged = 0                   # flows whose rows went through merge_and_write this run
     stopped_at_ceiling = False     # the run-ceiling check ended the loop (Result.window_stop below)
