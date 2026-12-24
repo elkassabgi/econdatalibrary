@@ -58,7 +58,7 @@ No cloud job runs the health gate, the CSV freshness probe, the count check or t
 the guard loop starts `tools/selfhost/run_daily_gate.ps1 -IfDue` every 5 minutes, and it runs once per Chicago day, after the
 small pass and at 14:00 at the latest, without the writer lock (state.db is opened read-only).
 
-- Parts, each with its own time limit: health gate, CSV freshness probe, `tools/selfhost/check_served_counts.py`, report mail.
+- Parts, each with its own time limit: value check (`updater/value_check.py`), health gate, CSV freshness probe, `tools/selfhost/check_served_counts.py`, report mail.
   A part ends as ok, red, unmeasured or hung. Only ok is a pass.
 - The mail is `updater/send_digest.py` with `main(selfhost=...)`. A red or silent gate stands at the top of its FIRST list, with
   each failing source, because `selfhost-watch.yml` prints a red gate only as a note.

@@ -427,7 +427,7 @@ def _sec_edgar_problem(rec, now) -> "str | None":
 # the mail cannot say so: this verdict crosses to selfhost-watch on GitHub, an off-machine reader.
 # BY CHICAGO DAY, NOT BY HOURS SINCE THE LAST MAIL. The mail goes after the small pass, so two good mails can be 30 h
 # apart (08:00 one day, 14:00 the next); a 26 h limit would be red on a good day. The rule: the mail of today is there
-# from 16:00 on (14:00 at the latest, one tick, and under 100 minutes of time limits), before 16:00 the one of yesterday.
+# from 16:00 on (14:00 at the latest, one tick, and under 110 minutes of time limits), before 16:00 the one of yesterday.
 DAILY_GATE_STATUS_LOCAL = os.path.join(ROOT, "logs", "daily_gate.last.json")
 DAILY_GATE_BY_HOUR = 16
 
@@ -477,12 +477,14 @@ def _daily_gate_problem(rec, now) -> "str | None":
 
 
 def _health_gate_problem(rec) -> "str | None":
-    """The health gate's own RED (a source past its limit). Kept apart from _daily_gate_problem: the mail says it every
+    """The health gate's own RED (a source past its limit, or a fault of the value check).
+    Kept apart from _daily_gate_problem: the mail says it every
     day by name, and one late source must not hide "no mail" behind a watch that is always red (R244)."""
     from core import cutover                                 # noqa: PLC0415
     if not cutover.is_cut_over() or not isinstance(rec, dict) or rec.get("gate") in (None, "ok"):
         return None
-    return f"the health gate ended {rec.get('gate')} on {rec.get('day')} (the daily mail names the sources)"
+    return (f"the health gate ended {rec.get('gate')} on {rec.get('day')}: a source past its limit, a value fault, or values "
+            f"not checked (the daily mail says which)")
 
 
 # THE CATALOGUE THAT USERS SEE (T0 plan B42, section (i)8). After T0 the origin serves a copy; a nightly swap renews it.

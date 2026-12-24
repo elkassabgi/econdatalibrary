@@ -44,6 +44,8 @@ def short_mail(doc: dict, why: str) -> tuple:
                      f"{p.get('limit_min')}, logs/{p.get('log')})")
     if not parts:
         lines.append("  no result of any check was handed over")
+    if not any(p.get("name") == "value check" and p.get("state") in ("ok", "red") for p in parts):
+        lines.append("  values NOT CHECKED: the value check gave no answer")
     lines += [f"  report mail: {why}", "", f"Day {doc.get('day')} (Chicago), started {doc.get('started')}."]
     hung = [str(p.get("name")) for p in parts if p.get("state") == "hung"]
     if why == "hung":

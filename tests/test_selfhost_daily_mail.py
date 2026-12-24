@@ -207,9 +207,34 @@ def test_the_gates_rows_in_the_cases_that_are_easy_to_lose(tmp_path, monkeypatch
     assert sd.gate_attention_rows(None, path, now, set()) == [], "before T0 the red workflow says it"
 
 
-def test_the_gates_part_has_the_runners_name():
+@pytest.mark.parametrize("state, text, want", [
+    ("ok", None, "names no failing source"), ("red", "VALUE CHECK: first run", "is not clean"), ("hung", None, "values NOT CHECKED"),
+    ("ok", "VALUE CHECK: DID NOT RUN (no result was found).", "values NOT CHECKED")])
+def test_the_gates_row_says_when_the_value_check_made_it_red(tmp_path, monkeypatch, state, text, want):
+    monkeypatch.setattr(sd, "_split_withheld", lambda ids: (ids, 0))
+    path, doc = tmp_path / "health.json", _doc("red")
+    doc["parts"].insert(0, _part(dp.VALUE_PART, state))
+    for row, first in (({"source": "ecb", "health": "OK"}, want), ({"source": "ecb", "health": "RED-DATA"}, "1 source(s) fail it")):
+        _verdict(tmp_path, row)
+        path.write_text(json.dumps({**json.loads(path.read_text()), "value_check": text}))
+        got = sd.gate_attention_rows(doc, str(path), dt.datetime.now(UTC), set())
+        assert first in got[0][3] and (want in got[0][3] or want == "names no failing source"), got[0]
+        assert "first run" not in got[0][3], "the text of the check is not repeated: it can name sources"
+
+
+@pytest.mark.parametrize("name", [dp.GATE_PART, dp.VALUE_PART])
+def test_the_parts_have_the_runners_names(name):
     with open(os.path.join(ROOT, "tools", "selfhost", "run_daily_gate.ps1"), encoding="utf-8") as fh:
-        assert f"@{{ name = '{dp.GATE_PART}';" in fh.read()
+        assert f"@{{ name = '{name}';" in fh.read()
+
+
+@pytest.mark.parametrize("state, checked", [("ok", True), ("red", True), ("hung", False), ("unmeasured", False), (None, False)])
+def test_both_mails_say_when_the_values_were_not_checked(state, checked):
+    parts = [_part(dp.VALUE_PART, state)] if state else []
+    _subject, text = daily_mail.short_mail({"day": "2027-01-05", "parts": [*parts, _part("health gate")]}, "crashed")
+    assert ("values NOT CHECKED" in text) is not checked
+    if parts:
+        assert ("values NOT CHECKED" in dp.part_lines(parts)[0]) is not checked
 
 
 def test_the_baci_texts_are_in_the_first_list_of_both_bodies(flag, monkeypatch):
@@ -449,7 +474,7 @@ def test_no_file_an_unreadable_file_and_a_silent_check_are_problems(flag, monkey
 def test_a_red_health_gate_is_kept_apart_from_the_mail(flag):
     rec = _rec("2027-01-05", gate="red", parts=[_part("health gate", "red")])
     assert gh._daily_gate_problem(rec, dt.datetime(2027, 1, 5, 23, 0, tzinfo=UTC)) is None
-    assert "red" in gh._health_gate_problem(rec)
+    assert "ended red" in gh._health_gate_problem(rec) and "value fault" in gh._health_gate_problem(rec)
     assert gh._health_gate_problem(_rec("2027-01-05")) is None
 
 
