@@ -51,7 +51,7 @@ import pyarrow.parquet as pq
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from core import csv_proof  # noqa: E402
+from core import crawl_out, csv_proof  # noqa: E402
 
 
 SOURCE = "istat"
@@ -282,6 +282,9 @@ def main() -> int:
     a = ap.parse_args()
     if not a.dry_run and not a.bucket:
         ap.error("--bucket is required unless --dry-run")
+    if not a.dry_run and not crawl_out.may_send(SOURCE):
+        ap.error(f"nothing of {SOURCE} is sent between its preparation ({crawl_out.closed_since(SOURCE)}) and the switch: the "
+                 f"local store and the cloud store are proved with each other in that time (tools/crawl_waiting.py)")
 
     files = sorted(f.replace("\\", "/") for f in glob.glob(os.path.join(STORE, "*.parquet"))
                    if not f.endswith("__series.parquet"))

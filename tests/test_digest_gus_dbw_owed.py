@@ -115,7 +115,8 @@ def test_the_workstation_beat_carries_the_summary(tmp_path, monkeypatch):
     assert "unreadable" in bad and "measured_utc" in bad
     # and publish() puts it into the body it sends
     put = {}
-    monkeypatch.setattr(GH, "GUS_DBW_DIR", d)
+    from core import crawl_out
+    monkeypatch.setattr(crawl_out, "out_dir", lambda source: {"gus_dbw": d}[source])      # the folder the crawler is in
     monkeypatch.setattr(GH, "_alive_jobs_detail", lambda: [])
     monkeypatch.setattr(GH, "_emptiness_verdict", lambda: {})
     monkeypatch.setattr(GH, "_lane_beat", lambda: None)
