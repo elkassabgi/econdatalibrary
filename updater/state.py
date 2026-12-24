@@ -106,6 +106,9 @@ CREATE TABLE IF NOT EXISTS values_withdrawn(
 CREATE TABLE IF NOT EXISTS editions_refused(
   source_id TEXT, unit_id TEXT, since_utc TEXT, cells INTEGER, covered INTEGER, sample TEXT, edition_id TEXT,
   PRIMARY KEY(source_id, unit_id));
+-- A line of a loader for the daily mail that is no failure (Result.mail_note).
+CREATE TABLE IF NOT EXISTS mail_notes(
+  source_id TEXT, unit_id TEXT, noted_utc TEXT, note TEXT, PRIMARY KEY(source_id, unit_id, noted_utc));
 -- What the last look at a publisher's release calendar said (updater/release_calendar.py). problem: why the calendar cannot be
 -- used, NULL when it can; since: the first check of an unbroken row of problems.
 CREATE TABLE IF NOT EXISTS release_calendar_check(
@@ -665,6 +668,11 @@ class StateStore:
                             "VALUES(?,?,?,?,?,?,?)",
                             [(source_id, x["group"], x["since"], int(x["n"]), int(x["of"]), str(x["sample"])[:300], x["id"])
                              for x in items])
+        self.db.commit()
+
+    def add_mail_note(self, source_id, unit_id, note):
+        self.db.execute("INSERT OR REPLACE INTO mail_notes(source_id,unit_id,noted_utc,note) VALUES(?,?,?,?)",
+                        (source_id, unit_id, now_utc(), str(note)[:2000]))
         self.db.commit()
 
     def note_value_changes(self, source_id, unit_id, count, kept_days):

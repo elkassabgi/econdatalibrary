@@ -30,5 +30,8 @@
  "row_filters": {
   "Source": "FAO TIER 1 (biomass)"
  },
- "source_id": "fao_gf"
+ "source_id": "fao_gf",
+ "successors": [
+  {"from":{"Element Code":"5110","Item Code":"6646"},"to":{"Item Code":"6751"}}
+ ]
 }

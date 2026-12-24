@@ -71,6 +71,20 @@ Behaviour lives in _faostat.py; the map is read from _faostat_maps/fao_gf.json.
 
 **Ingest script(s)**: `updater/strategies/fetchers/fao_gf.py`
 
+## 3b. Series that stand still, and the ones they go on in (2026-12-24)
+
+A series that FAO's file has no numbers for keeps its rows. The loader puts it in the list `_aqueduct/standing/fao_gf.json` in the store of the served
+files (`updater/standing.py`), and `metadata.json` and the CSV say it. The daily mail names the series that are new in the list, with the codes that
+could follow.
+
+A new pair of codes: compare FAO's code lists and the numbers, put the pair in `successors` in `_faostat_maps/fao_gf.json`, then add the missing series:
+
+```bash
+python tools/add_fao_series.py fao_gf --plan <new file>
+python tools/add_fao_series.py fao_gf --plan <the file> --sha256 <printed> --apply
+# then a forced run of fao_gf: it brings the numbers and the CSVs, and proves each pair by the numbers
+```
+
 ## 4. If it stops updating — diagnose in this order
 
 Run everything from `E:\research\econfindatalibrary`.

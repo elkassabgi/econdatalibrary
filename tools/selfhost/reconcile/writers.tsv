@@ -90,3 +90,4 @@ tools/repair_catalogue_dates.py	none	ids	logs/catalogue_dates/<UTC>_<pid>/writte
 tools/repair_source_citations.py	none	none		T0 step S11 g: runs before the last read-d1; its receipt (logs/source_citations/<run>/old_rows.jsonl) lists the rows it changed
 updater/catalogue_marks.py	none	none		writes series.metadata (the key no_values), start_date and end_date by primary key; its caller queues the ids for the catalogue sync and keeps no receipt
 tools/publish_bea_regional.py	none	source		puts the rows of bea:<table>:<line>:<area> in and takes the rows of bea:<line>:<area> out; it writes only on the computer that serves the data, after the switch, and never to D1
+tools/add_fao_series.py	none	none		inserts new rows of one FAO source from a reviewed plan, changes none; it writes the ids to <plan>.ids, and the booking must name that file
