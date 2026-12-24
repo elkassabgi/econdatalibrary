@@ -27,6 +27,7 @@ from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import Tally, _max_by_key, finalize, revision_since
+from ._whole import WholeRecord
 
 SOURCE = "riksbank"
 BASE = "https://api.riksbank.se/swea/v1"
@@ -35,6 +36,10 @@ PARQUET = "riksbank.parquet"
 DEDUP = ("series_key", "obs_date")
 RATE = 3.0          # Riksbank rate-limits aggressively; keep the ingester's proven spacing
 EARLIEST = "1990-01-01"
+# THE WHOLE HISTORY OF A SERIES, AT A FIXED RHYTHM (2026-12-24). The first load read the value 0 as "no value": 660 days of
+# the policy rate were missing, and no request for the newest days brings them. The bank gives no date of a correction.
+WHOLE_DAYS = 180
+WHOLE_PER_PASS = 20     # 117 series = 6 daily passes; more would meet the bank's speed limit
 
 
 def _get_json(sess, url, tries=6):
@@ -156,6 +161,9 @@ def update(unit, since) -> Result:
         raise TransientError("riksbank: empty/invalid series catalog")
 
     tally = Tally()
+    whole, whole_left, came_whole = WholeRecord(out_dir, WHOLE_DAYS), WHOLE_PER_PASS, []
+    if whole.fault:
+        tally.transient_unit(whole.fault)
     cursors: dict[str, str] = {}
     keys, dates, vals = [], [], []
     maxd: dt.date | None = None
@@ -168,10 +176,14 @@ def update(unit, since) -> Result:
         smax = stored.get(sk)
         cat_max = _pdate(s.get("observationMaxDate"))
         # freshness pre-filter: catalog says no new data past our frontier -> skip the request
-        if smax is not None and cat_max is not None and cat_max <= smax:
+        ask_whole = smax is not None and whole_left > 0 and whole.due(sid)
+        if ask_whole:
+            whole_left -= 1
+        elif smax is not None and cat_max is not None and cat_max <= smax:
             tally.empty_unit()
             continue
-        frm = revision_since(smax, unit).isoformat() if smax else (s.get("observationMinDate") or EARLIEST)
+        frm = (revision_since(smax, unit).isoformat() if smax and not ask_whole
+               else (s.get("observationMinDate") or EARLIEST))
         to = s.get("observationMaxDate") or dt.date.today().isoformat()
         try:
             rows = _fetch_obs(sess, sid, frm, to)
@@ -186,6 +198,8 @@ def update(unit, since) -> Result:
             keys.append(sk); dates.append(d); vals.append(v)
             if smd is None or d > smd:
                 smd = d
+        if smax is None or (ask_whole and smd >= smax):
+            came_whole.append(sid)
         tally.added_unit(len(rows))
         if smd:
             cursors[sk] = smd.isoformat()
@@ -198,7 +212,10 @@ def update(unit, since) -> Result:
             "obs_date": pa.array(dates, pa.date32()),
             "value": pa.array(vals, pa.float64()),
         })
+        before = blob.row_count(path)
         n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+        tally.added = max(0, n - before)        # a whole answer holds mostly rows that we have
+        whole.book(came_whole)
         total = n
     else:
         total = blob.row_count(path) if blob.exists(path) else 0

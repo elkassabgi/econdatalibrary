@@ -4268,8 +4268,8 @@ sources:
   scripts:
   - jobs/ingest_riksbank.py
   strategy: extend_by_date
-  strategy_reason: SWEA v1 API accepts a server-side date range so we can fetch only obs after the stored last_obs_date and
-    merge; current skip-if-series-exists logic freezes daily series, so a true since-delta is the right fix.
+  strategy_reason: SWEA v1 API accepts a server-side date range, so a pass asks the newest days of each series. Since 2026-12-24
+    each series is also asked in whole once in 180 days, 20 series in one pass, for the corrections and holes of older days.
   cadence: daily
   refresh_cost: fast
   out_dir: riksbank

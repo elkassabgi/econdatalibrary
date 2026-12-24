@@ -116,7 +116,7 @@ def fetch_series(series_id: str, min_date: str, max_date: str) -> list[tuple[str
 
     for obs in obs_list:
         date_str = obs.get("date") or obs.get("Date") or ""
-        val = obs.get("value") or obs.get("Value") or obs.get("average")
+        val = next((obs[c] for c in ("value", "Value", "average") if obs.get(c) is not None), None)      # 0 is a value
         if val is None:
             continue
         d = parse_date(date_str)
