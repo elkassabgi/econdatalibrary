@@ -78,9 +78,8 @@ KEY_FREQUENCY: dict[str, object] = {
 }
 # The rows of ilostat do not state it, but the id of the indicator does: CPI_NCYR_COI_RT_M.
 ID_FREQUENCY = frozenset(["ilostat"])
-# The rows and the catalogue id do not state it, but the publisher's own key does: OECD's key of the first group starts
-# with "Q.", and the third part of the others is "M" (_OECD_TEMPLATES in _resolve.py). Matched on the whole id: an id
-# that is not here has no stated frequency.
+# The catalogue id does not state it, but the publisher's own key does: OECD's key of the first group starts with "Q.",
+# and the second part of the others is "M". Matched on the whole id: an id that is not here has no stated frequency.
 SERIES_FREQUENCY: dict[str, dict[str, str]] = {
     "oecd": {
         "Q": """
@@ -92,6 +91,14 @@ SERIES_FREQUENCY: dict[str, dict[str, str]] = {
             GDP_GROWTH_YOY:USA
         """,
         "M": "CPI_YOY:GBR CPI_YOY:USA",
+    },
+}
+# The rows hold the publisher's key and not that id. * = the last part of the id (_OECD_TEMPLATES in _resolve.py).
+SERIES_KEYS: dict[str, dict[str, str]] = {
+    "oecd": {
+        "GDP_GROWTH_QOQ": "Q.Y.*.S1.S1.B1GQ._Z._Z._Z.PC.L.G1.T0102",
+        "GDP_GROWTH_YOY": "Q.Y.*.S1.S1.B1GQ._Z._Z._Z.PC.L.GY.T0102",
+        "CPI_YOY": "*.M.N.CPI.PA._T.N.GY",
     },
 }
 

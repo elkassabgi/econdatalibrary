@@ -313,6 +313,42 @@ def test_a_repaired_table_is_accepted_when_the_download_says_so(monkeypatch, tmp
 
 
 @quiet
+def test_the_key_of_the_oecd_in_a_download_and_in_a_bundle(monkeypatch, tmp_path):
+    """The rows hold the key of the OECD and not the id of the request, and a bundle gives every row all its ids."""
+    from econdl import _bundle
+    from econdl._http import HttpClient
+    gdp, cpi = "Q.Y.DEU.S1.S1.B1GQ._Z._Z._Z.PC.L.G1.T0102", "USA.M.N.CPI.PA._T.N.GY"
+    ids = {"oecd:GDP_GROWTH_QOQ:DEU": (gdp, "q"), "oecd:CPI_YOY:USA": (cpi, "m")}
+
+    def answer(self, path, params=None):
+        sid, unit = next(v for k, v in ids.items() if k.split(":")[1] in path)
+        body = "series_id,obs_date,value\n" + "".join(f"{sid},{d},1.5\n" for d in steps(D(2020, 1, 1), 8, unit))
+        return 200, body.encode(), "text/csv", {"content-length": str(len(body))}
+    monkeypatch.setattr(HttpClient, "_get_full", answer)
+    parts = [HttpClient("http://localhost").fetch_series_csv(i) for i in ids]
+
+    def answers(df):
+        t = time_standard(df)
+        return {s: (one(t[t["series_id"] == s], "frequency"), one(t[t["series_id"] == s], "time_basis")) for s in (gdp, cpi)}
+    want = {gdp: ("quarterly", "declared"), cpi: ("monthly", "declared")}
+    both = pd.concat(parts, ignore_index=True)
+    assert answers(both) == want
+    _bundle.pq.write_table(_bundle._tidy_to_native_table(both), tmp_path / "oecd.parquet")
+    res = {"name": "oecd", "path": "oecd.parquet", "econdl:key_col": "series_id", "econdl:series_ids": list(ids)}
+    (tmp_path / "datapackage.json").write_text(json.dumps({"resources": [res]}), encoding="utf-8")
+    assert answers(econdl.pull(str(tmp_path / "datapackage.json"))) == want
+
+
+def test_the_ids_of_a_download_count_only_when_all_are_in_the_list():
+    from econdl._timestd import _listed_codes, _stated
+    q, m, other = "oecd:GDP_GROWTH_QOQ:DEU", "oecd:CPI_YOY:USA", "oecd:GDP_GROWTH_YOY:CHE"
+    assert _listed_codes("oecd", "DEU.X", (q,)) == {"Q"}
+    assert _listed_codes("oecd", "DEU.X", (q, m)) == {"Q", "M"} and _stated("oecd", "DEU.X", (q, m)) == "?"
+    assert _listed_codes("oecd", "DEU.X", (q, other)) == _listed_codes("oecd", "DEU.X", ()) == set()
+    assert _listed_codes("oecd", "USA.M.N.CPI.PA._T.N.GY", (q, m)) == {"M"}
+
+
+@quiet
 def test_one_row_id_in_two_tables_of_different_kind_is_not_certain():
     def reason(ids, sid, source, dates):
         return one(time_standard(tag_rows(frame(sid, dates, source), ids)), "time_reason")
@@ -330,6 +366,19 @@ def test_nothing_changes_for_a_caller_who_does_not_ask():
     assert list(w.columns) == ["EXR.A.USD"] and w.index.name == "obs_date"
 
 
+@quiet
+@pytest.mark.parametrize("said", ["B", "b", "two-monthly", "Two-Monthly", "bimonthly"])
+def test_two_monthly_never_becomes_daily(said):
+    """INSEE writes B for two-monthly; in other code lists B is a business day."""
+    dates = steps(D(2020, 1, 1), 12, "m")[::2]
+    df = frame("001586917", dates, "insee_bdm")
+    with pytest.raises(ValueError, match="two-monthly|unknown frequency"):
+        time_standard(df, frequencies={"001586917": said})
+    with pytest.raises(ValueError, match="two-monthly|unknown frequency"):
+        TimeRule(said, "start")
+    assert one(time_standard(df), "frequency") is None
+
+
 # ---- the rule tables --------------------------------------------------------------------------------------
 
 def test_the_rule_table_is_consistent():
@@ -337,9 +386,10 @@ def test_the_rule_table_is_consistent():
     frequency = (set(rules_py.KEY_FREQUENCY) | set(rules_py.SOURCE_FREQUENCY) | set(rules_py.ID_FREQUENCY)
                  | set(rules_py.SERIES_FREQUENCY))
     assert frequency <= set(rules_py.DECLARED)
-    # Only these known loaders have no stated frequency. Their periods stay "inferred".
+    # Only these known loaders have no stated frequency. Their periods stay "inferred". (A source in PERIOD_NOT_STATED
+    # gives no period at all.)
     shared = {s for s, f in rules_py.DECLARED.items() if f == rules_py.SHARED_YEAR_END}
-    assert set(rules_py.DECLARED) - frequency - shared == {"insee_bdm", "bls"}
+    assert set(rules_py.DECLARED) - frequency - shared - rules_py.PERIOD_NOT_STATED == {"insee_bdm", "bls"}
     imf = {s for s in rules_py.DECLARED if s.startswith("imf_") and s.endswith("_direct")}
     assert imf and imf <= set(rules_py.OTHER_YEARS)
     assert set(rules_py.OTHER_YEARS) | rules_py.PERIOD_NOT_STATED <= set(rules_py.DECLARED)
@@ -354,6 +404,7 @@ def test_the_listed_frequency_is_the_one_in_the_key_of_the_oecd():
         indicator, area = series.split(":")
         parts = _OECD_TEMPLATES[indicator][1].format(geo=area).split(".")
         assert [p for p in parts if p in ("A", "S", "Q", "M")] == [code], series
+    assert rules_py.SERIES_KEYS["oecd"] == {k: v[1].replace("{geo}", "*") for k, v in _OECD_TEMPLATES.items()}
 
 
 def test_the_clients_read_the_list_of_wrong_tables_and_no_copy_of_it():
@@ -394,7 +445,7 @@ def test_the_r_client_has_the_same_rule_table():
     assert {**place, **rest} == {s: str(v) for s, v in rules_py.KEY_FREQUENCY.items()}
 
     freq = {s: "annual" for s in family if re.match("(unctad|fao|unesco)_", s) and s not in rules_py.PERIOD_NOT_STATED}
-    for names, word in re.findall(r'\.EDL_SOURCE_FREQUENCY\[(.*?)\] <-\s+"([\w-]+)"', r, re.S):
+    for names, word in re.findall(r'\.EDL_SOURCE_FREQUENCY\[([^\]]*)\] <-\s+"([\w-]+)"', r):
         freq.update(dict.fromkeys(re.findall(r'"(\w+)"', names), word))
     assert freq == rules_py.SOURCE_FREQUENCY
     assert rules_py.ID_FREQUENCY == {re.search(r'\.EDL_ID_FREQUENCY <- "(\w+)"', r).group(1)}
@@ -402,6 +453,9 @@ def test_the_r_client_has_the_same_rule_table():
     series = {s: {c: v.split() for c, v in re.findall(r'(\w) = "([^"]*)"', body)}
               for s, body in re.findall(r'(\w+) = c\((.*?)\)', block(".EDL_SERIES_FREQUENCY"), re.S)}
     assert series == {s: {c: v.split() for c, v in d.items()} for s, d in rules_py.SERIES_FREQUENCY.items()}
+    keys = {s: dict(re.findall(r'(\w+) = "([^"]*)"', body))
+            for s, body in re.findall(r'(\w+) = c\((.*?)\)', block(".EDL_SERIES_KEYS"), re.S)}
+    assert keys == rules_py.SERIES_KEYS
 
     def names(name):
         return re.findall(r'"(\w+)"', block(name, ")\n"))

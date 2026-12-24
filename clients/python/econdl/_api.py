@@ -29,15 +29,13 @@ def road(api: str | None = None, db: str | None = None, data_root: str | None = 
         return api
     if db or data_root:
         return None
-    # A catalogue that was named, or that the checkout's rule names, must be there: connect() says so when it is not.
-    if os.environ.get("ECONDL_CATALOG") or _catalog._cut_over() or os.path.exists(_catalog.default_db()):
+    if _catalog.is_expected():
         return None
     address = os.environ.get("ECONDL_API") or PUBLIC_API
     global _told
     if _catalog._CUTOVER_FLAG is not None and not _told:     # a checkout of the library: its catalogue was expected
         _told = True
-        warnings.warn(f"econdl: this checkout has no {_catalog.default_db()}, so search() and fetch() ask {address}. "
-                      "Name a local catalogue with db= or $ECONDL_CATALOG to stay local.", stacklevel=4)
+        warnings.warn(f"econdl: search() and fetch() ask {address}: {_catalog.missing_in_checkout()}", stacklevel=4)
     return address
 
 

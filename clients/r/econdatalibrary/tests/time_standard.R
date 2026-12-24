@@ -63,6 +63,15 @@ warns <- function(expr, text) {
 silent <- function(expr) withCallingHandlers(expr, warning = function(e) stop("unexpected warning: ", conditionMessage(e)))
 y <- function(a, b, md = "-12-31") paste0(a:b, md)
 
+# INSEE writes B for two-monthly; in other code lists B is a business day. It never becomes daily.
+b2 <- f("001586917", sprintf("%d-%02d-01", rep(2020:2021, each = 6), rep(seq(1, 11, 2), 2)), source = "insee_bdm")
+for (said in c("B", "b", "two-monthly", "Two-Monthly", "bimonthly")) {
+  text <- if (toupper(said) == "B") "two-monthly" else "unknown frequency"
+  refuses(edl_time_standard(b2, frequencies = c(`001586917` = said), as_of = NOW), text)
+  refuses(edl_time_standard(b2, rules = list(`001586917` = c(said, "start")), as_of = NOW), text)
+}
+stopifnot(all(is.na(suppressWarnings(edl_time_standard(b2, as_of = NOW))$frequency)))
+
 # The case the owner asked for: one year stored on 1 January and on 31 December.
 a <- f("ilostat:X_A:DEU", y(2018, 2020, "-01-01")); b <- f("EXR.A.USD", y(2019, 2021), source = "ecb")
 a$source <- "ilostat"; both <- rbind(a, b[names(a)])

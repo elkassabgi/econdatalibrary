@@ -36,8 +36,9 @@ from typing import Iterable, Mapping
 import pandas as pd
 
 from ._timerules import (DECLARED, END, ID_FREQUENCY, KEY_FREQUENCY, KEY_MONTH, KEY_QUARTER, KEY_YEAR,
-                         OTHER_YEAR_TABLES, OTHER_YEARS, PERIOD_NOT_STATED, SERIES_FREQUENCY, SHARED_YEAR_END,
-                         SOURCE_FREQUENCY, START, SEVERAL_YEAR_TABLES, TWELVE_MONTH_TABLES, YEAR_END_SUB_START)
+                         OTHER_YEAR_TABLES, OTHER_YEARS, PERIOD_NOT_STATED, SERIES_FREQUENCY, SERIES_KEYS,
+                         SHARED_YEAR_END, SOURCE_FREQUENCY, START, SEVERAL_YEAR_TABLES, TWELVE_MONTH_TABLES,
+                         YEAR_END_SUB_START)
 from ._wrongdates import DATE_RULE, WRONG_DATES
 
 TIME_COLUMNS = ["period_start", "period_end", "frequency", "time_stamp", "time_basis", "time_reason", "future",
@@ -55,6 +56,7 @@ _DAY = dt.timedelta(days=1)
 _SOURCES = frozenset(DECLARED) | frozenset(WRONG_DATES)
 _WRONG = {s: frozenset(map(str.lower, names)) for s, names in WRONG_DATES.items()}
 _WRONG_ANY = frozenset().union(*_WRONG.values())
+_LISTED = {s: {i: code for code, ids in d.items() for i in ids.split()} for s, d in SERIES_FREQUENCY.items()}
 _KNOWN_WRONG = f"no_valid_period_known_wrong_date (list of {DATE_RULE})"
 
 
@@ -81,6 +83,10 @@ class TimeRule:
 
 
 def _freq_word(f) -> str:
+    """The word for a frequency that the user states."""
+    if str(f).strip().upper() == "B":
+        raise ValueError("the letter B is a business day for some publishers and two months for others (INSEE); write "
+                         "\"daily\" when the values are daily. There is no word for two-monthly series")
     w = _ALIASES.get(str(f).strip().upper(), str(f).strip().lower())
     if w not in FREQUENCIES:
         raise ValueError(f"unknown frequency {f!r}; use one of {', '.join(FREQUENCIES)}")
@@ -251,6 +257,21 @@ def _key_axes(series_id: str) -> tuple[set[int], str]:
     return years, part
 
 
+def _listed_codes(source: str, series_id: str, catalog_ids: tuple) -> set:
+    """The frequency codes of the list for one row. The row's own id or key decides. Only when it says nothing do the ids
+    of the download count, and then every one must be in the list: the row can be from any of them."""
+    codes, own = _LISTED[source], series_id.removeprefix(f"{source}:")
+    for name, key in SERIES_KEYS.get(source, {}).items():
+        before, after = key.split("*")
+        if own.startswith(before) and own.endswith(after) and len(own) > len(before) + len(after):
+            own = f"{name}:{own[len(before):len(own) - len(after)]}"
+            return {codes[own]} if own in codes else set()
+    if own in codes:
+        return {codes[own]}
+    told = {codes.get(c.removeprefix(f"{source}:")) for c in catalog_ids}
+    return set() if None in told else told
+
+
 def _stated(source: str | None, series_id: str, catalog_ids: tuple) -> str | None:
     """The frequency that the publisher states for this series: a word, "?" when it cannot be used, or None."""
     if source in SOURCE_FREQUENCY:
@@ -259,8 +280,7 @@ def _stated(source: str | None, series_id: str, catalog_ids: tuple) -> str | Non
     if source in ID_FREQUENCY:
         codes = _id_codes(source, (series_id,)) | _id_codes(source, catalog_ids)
     elif source in SERIES_FREQUENCY:
-        ids = {c.removeprefix(f"{source}:") for c in (series_id, *catalog_ids)}
-        codes = {code for code, listed in SERIES_FREQUENCY[source].items() if not ids.isdisjoint(listed.split())}
+        codes = _listed_codes(source, series_id, catalog_ids)
     elif source in KEY_FREQUENCY:
         place = KEY_FREQUENCY[source]
         text = series_id.removeprefix(f"{source}:")

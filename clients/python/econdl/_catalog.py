@@ -68,6 +68,17 @@ def default_db() -> str:
     return _BUILD_DB
 
 
+def is_expected() -> bool:
+    """A local catalogue is there, or it was named, or the checkout's rule names it. One that is named and missing is
+    an error of connect(), and no reason to ask the API."""
+    return bool(os.environ.get("ECONDL_CATALOG")) or _cut_over() or os.path.exists(default_db())
+
+
+def missing_in_checkout() -> str:
+    """The message for a checkout of the library's repository that has no catalogue."""
+    return (f"this checkout has no {default_db()}. Name a local catalogue with db= or $ECONDL_CATALOG to stay local.")
+
+
 def connect(db: str | None = None) -> sqlite3.Connection:
     path = os.path.abspath(db or default_db())
     if not os.path.exists(path):
