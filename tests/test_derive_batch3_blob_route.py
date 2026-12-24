@@ -1,5 +1,5 @@
 """CSV writers batch 3 (plan step 1): derive_unsdg_flows, derive_noaa_missing, flowgrain_insee_melodi,
-flowgrain_ons_uk and _derive_bea_bulk write through the CSV store (R2 before T0, the self-hosted blob store
+and flowgrain_ons_uk write through the CSV store (R2 before T0, the self-hosted blob store
 after it), and the two flow-grain tools READ their parquets through updater.blob.store_reader (R2 before
 T0, the LOCAL store after it - the self-hosted blob store holds only series/ CSVs, so reading parquets
 from it would list nothing and publish zero tables).
@@ -256,35 +256,6 @@ def test_flowgrain_an_empty_store_is_refused(pre_t0, monkeypatch, name):
         m.main()
 
 
-# ---- _derive_bea_bulk ---------------------------------------------------------------------------------------
-def test_bea_writes_through_the_csv_store_with_a_wide_pool(pre_t0, monkeypatch):
-    m = importlib.import_module("_derive_bea_bulk")
-    store_dir = pre_t0 / "clean_full" / "bea" / "Regional"
-    store_dir.mkdir(parents=True)
-    rows = {"712:1": [(dt.date(2020, 1, 1), 1.5), (dt.date(2021, 1, 1), 2.5)], "712:2": [(dt.date(2020, 1, 1), 3.0)]}
-    keys = [k for k, rr in rows.items() for _ in rr]
-    pq.write_table(pa.table({"series_key": keys,
-                             "obs_date": pa.array([d for rr in rows.values() for d, _ in rr], pa.date32()),
-                             "value": [v for rr in rows.values() for _, v in rr]}), store_dir / "T1.parquet")
-    (pre_t0 / "data").mkdir()
-    _catalog(str(pre_t0 / "data" / "catalog.db"), [(f"bea:{k}", "bea") for k in rows])
-    monkeypatch.setattr(m, "STORE", str(pre_t0 / "clean_full" / "bea"))
-    monkeypatch.setattr(m, "ROOT", str(pre_t0))
-    monkeypatch.setattr(_catalog_path(), "CHECKOUT_PATH", str(pre_t0 / "data" / "catalog.db"))
-    monkeypatch.setattr(m, "MUST_VERIFY", [])
-    from core import derive_csv
-    monkeypatch.setattr(derive_csv, "_series_csv_bytes",
-                        lambda sid: m._csv_bytes(sid.split(":", 1)[1], rows[sid.split(":", 1)[1]]))
-    held = m.csv_key(m.PREFIX, m.SRC, "712:2")
-    store, seen = Store({held: b"x"}), []
-    _route(monkeypatch, store, seen)
-    assert m.main() == 0
-    assert seen == [{"pool": 96}], "the store's R2 client keeps the pool wider than the 64 workers"
-    assert list(store.put) == [m.csv_key(m.PREFIX, m.SRC, "712:1")], "the held key is skipped"
-    assert _text(store.put[m.csv_key(m.PREFIX, m.SRC, "712:1")]).count("\n") == 3
-    assert set(store.plain.values()) == {True}, "stored PLAIN, as this tool always did (R1206)"
-
-
 # ---- the pieces -------------------------------------------------------------------------------------------
 def test_the_pool_reaches_the_r2_client_only_when_asked(monkeypatch):
     from core import r2_util
@@ -401,42 +372,6 @@ def test_flowgrain_a_listed_parquet_that_vanished_is_refused(pre_t0, monkeypatch
     with pytest.raises(SystemExit, match="listed but is gone"):
         m.main()
     assert store.put == {}
-
-
-def test_bea_refuses_when_a_store_file_is_only_on_r2(pre_t0, monkeypatch):
-    m = importlib.import_module("_derive_bea_bulk")
-    monkeypatch.setattr(m, "STORE", str(pre_t0 / "clean_full" / "bea"))
-    monkeypatch.setattr(m, "load_deduped_sorted", lambda: pytest.fail("it read the store first"))
-    asked = []
-
-    def refuse(names, bucket, root, permitted=(), concerns=None):
-        asked.append((list(names), os.path.basename(root), list(permitted)))
-        raise SystemExit(2)
-    monkeypatch.setattr(csv_proof, "refuse_missing", refuse)
-    with pytest.raises(SystemExit) as e:
-        m.main()
-    assert e.value.code == 2 and asked == [(["bea"], "clean_full", [])]
-
-
-def test_bea_a_failed_upload_fails_the_run(pre_t0, monkeypatch):
-    m = importlib.import_module("_derive_bea_bulk")
-    store_dir = pre_t0 / "clean_full" / "bea" / "Regional"
-    store_dir.mkdir(parents=True)
-    rows = {"712:1": [(dt.date(2020, 1, 1), 1.5)]}
-    pq.write_table(pa.table({"series_key": ["712:1"], "obs_date": pa.array([dt.date(2020, 1, 1)], pa.date32()),
-                             "value": [1.5]}), store_dir / "T1.parquet")
-    (pre_t0 / "data").mkdir()
-    _catalog(str(pre_t0 / "data" / "catalog.db"), [("bea:712:1", "bea")])
-    monkeypatch.setattr(m, "STORE", str(pre_t0 / "clean_full" / "bea"))
-    monkeypatch.setattr(m, "ROOT", str(pre_t0))
-    monkeypatch.setattr(_catalog_path(), "CHECKOUT_PATH", str(pre_t0 / "data" / "catalog.db"))
-    monkeypatch.setattr(m, "MUST_VERIFY", [])
-    from core import derive_csv
-    monkeypatch.setattr(derive_csv, "_series_csv_bytes",
-                        lambda sid: m._csv_bytes(sid.split(":", 1)[1], rows[sid.split(":", 1)[1]]))
-    _route(monkeypatch, Store())
-    monkeypatch.setattr(m._derive, "_put_with_retry", _never)
-    assert m.main() == 1, "a failed upload must not exit 0 (R1206: counted as a success before)"
 
 
 def test_the_pool_reaches_botocore():

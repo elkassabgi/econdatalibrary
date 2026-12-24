@@ -1479,7 +1479,7 @@ def main() -> None:
                                  os.path.abspath(_resolve.default_data_root()), a.missing_here_ok)
     # PLAN STEP 1: the CSV store - R2 before T0, the self-hosted blob store after it (never LocalBlob,
     # R1200). Its R2 client's pool is sized to the workers: botocore's default of 10 caps any worker count
-    # at ~10 concurrent PUTs (tools/_derive_bea_bulk.py measured it).
+    # at ~10 concurrent PUTs (measured with a bulk upload of bea).
     from updater import blob as _blob                                  # noqa: PLC0415
     store = _blob.csv_store(a.bucket, pool=(a.workers + 4) if a.workers > 8 else None)
     written, left_alone = set(), set()
