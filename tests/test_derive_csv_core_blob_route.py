@@ -152,6 +152,10 @@ def test_a_source_that_shows_no_number_at_all_gives_no_proof(core_run, monkeypat
     core_run(Store(), "--only", "all")
     assert csv_proof.started_of("zz") is None, "nothing was written: a fault of the reader looks the same"
     assert "NO PROOF" in capsys.readouterr().out
+    assert not os.path.exists(csv_proof.proof_path("zz")), "and no file says so"
+    with open(csv_proof.proof_path("zz"), "w", encoding="utf-8") as f:
+        json.dump({"source": "zz", "started": EARLY, "owed": 2, "written": 0, "no_number": ["zz:a", "zz:b"]}, f)
+    assert csv_proof.started_of("zz") is None, "a file that shows no written CSV is no proof either"
 
 
 @pytest.mark.parametrize("part", [(), ("--allow-stale-mirror",), ("--only", "all", "--shard", "0/1"),
