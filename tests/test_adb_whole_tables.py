@@ -33,7 +33,7 @@ class Adb:
 
     def __init__(self):
         self.t = {n: {(f"I_{n}", "PHI"): {2023: 1.0, 2024: 2.0}} for n in adb.TABLES}
-        self.bad, self.asked, self.headers = {}, [], {}
+        self.bad, self.asked, self.unit = {}, [], {}
 
     def get(self, url, headers=None, timeout=None):
         assert url.startswith("https://kidb.adb.org/api/v5/") and url.endswith("/A..?format=sdmx-csv"), url
@@ -41,7 +41,7 @@ class Adb:
         self.asked.append(name)
         if name in self.bad:
             return Reply(*self.bad[name])
-        return Reply(200, HEAD + "".join(f'ADB:DF_{name}(1.0),A,{i},{e},{y},{v},USD,6,1,"a note, with a comma"\n'
+        return Reply(200, HEAD + "".join(f'ADB:DF_{name}(1.0),A,{i},{e},{y},{v},{self.unit.get(i, "USD")},6,1,"a note, with a comma"\n'
                                          for (i, e), s in self.t[name].items() for y, v in s.items()))
 
 
@@ -103,14 +103,102 @@ def test_one_table_that_does_not_come_is_named_and_the_others_are_used(world, an
     assert world.got("EO") == {GDP: {2003: 30.0}, ("CPI", "PHI"): {2003: 101.0}}
 
 
-def test_a_new_base_year_replaces_the_series_and_the_old_years_go_to_the_sidecar(world):
-    cpi = ("PCPI_IX", "AUS")
-    world.put("MFP_PR", {cpi: {2000: 50.0, 2001: 60.0, 2002: 70.0, 2003: 80.0}, ("KEEP", "PHI"): {1999: 1.0, 2001: 2.0, 2002: 2.0, 2003: 3.0}})
-    world.t["PRI"] = {cpi: {2001: 42.0, 2002: 49.0, 2003: 56.0}, ("KEEP", "PHI"): {2001: 2.0, 2002: 2.0, 2003: 3.1}}
+CPI, SLUM = ("PCPI_IX", "AUS"), ("EN_LND_SLUM", "MAL")
+FIVE = {2001: 60.0, 2002: 70.0, 2003: 80.0, 2004: 90.0, 2005: 100.0}
+
+
+def test_a_proved_new_base_with_fewer_years_leaves_the_series_as_it_was_and_names_it(world):
+    before = {2000: 50.0, **FIVE}
+    world.put("MFP_PR", {CPI: before})
+    world.t["PRI"], world.unit = {CPI: {y: v * 0.7 for y, v in FIVE.items()}}, {"PCPI_IX": "INDEX"}
+    r = adb.update(None, None)
+    assert world.got("MFP_PR") == {CPI: before} and r.changed_keys == {}
+    assert "1 series are on a new base at ADB" in r.error
+    assert json.load(open(world.dir / "_new_base.json")) == {
+        "ADB:MFP_PR:PCPI_IX:AUS": {"factor": 0.7, "unit": "INDEX", "years_only_here": ["2000-12-31"]}}
+
+
+def test_the_consumer_prices_of_mongolia_are_a_new_base():
+    # the real ratios of 2026-12-24: the years were also revised, so the factor is not exact
+    ratio = {2020: 0.735, 2021: 0.691, 2022: 0.705, 2023: 0.717, 2024: 0.696}
+    old, new = {y: 100.0 for y in ratio}, {y: 100 * r for y, r in ratio.items()}
+    assert adb._new_base("PCPI_IX", "INDEX", old, new) == pytest.approx(0.705)
+    assert adb._new_base("PCPI_YY", "PCT", old, new) is None
+    assert adb._new_base("NGDP_R_XDC", "MNT", old, new) and adb._new_base("NGDP_XDC", "MNT", old, new) is None
+
+
+def test_a_new_base_with_all_years_renews_the_whole_series(world):
+    world.put("MFP_PR", {CPI: FIVE})
+    world.t["PRI"], world.unit = {CPI: {y: v * 0.7 for y, v in FIVE.items()}}, {"PCPI_IX": "INDEX"}
+    r = adb.update(None, None)
+    assert world.got("MFP_PR") == {CPI: {y: v * 0.7 for y, v in FIVE.items()}} and "new base" not in (r.error or "")
+
+
+@pytest.mark.parametrize("unit, new, kept", [
+    ("PCT", {y: v * 0.7 for y, v in FIVE.items()}, True),                      # a percentage has no base year
+    ("INDEX", {2004: 63.0, 2005: 70.0}, True),                                 # too few common years to prove anything
+    ("INDEX", {2001: 42.0, 2002: 70.0, 2003: 80.0, 2004: 91.0, 2005: 3.0}, True),   # no single factor: revisions
+    ("PCT", {y: v * 1000 for y, v in FIVE.items()}, False)])                   # another multiplier, whatever the unit is
+def test_without_the_proof_old_years_stay_and_the_given_years_are_renewed(world, unit, new, kept):
+    before = {1999: 55.0, 2000: 50.0, **FIVE}
+    world.put("SDG_11", {SLUM: before})
+    world.t["SDG"], world.unit = {SLUM: new}, {"EN_LND_SLUM": unit}
     adb.update(None, None)
-    # another base: 2000 must not stand beside it. The same base (one year revised): 1999 stays
-    assert world.got("MFP_PR") == {cpi: {2001: 42.0, 2002: 49.0, 2003: 56.0}, ("KEEP", "PHI"): {1999: 1.0, 2001: 2.0, 2002: 2.0, 2003: 3.1}}
-    assert json.load(open(world.dir / "_old_edition.json")) == {"ADB:MFP_PR:PCPI_IX:AUS": {"2000-12-31": 50.0}}
+    assert world.got("SDG_11")[SLUM] == ({**before, **new} if kept else before)
+
+
+def test_a_file_that_fails_is_named_and_the_names_of_the_others_are_kept(world, monkeypatch):
+    for f in ("A", "B", "C"):
+        world.put(f, {GDP: {2003: 30.0}})
+    world.t["NA"] = {GDP: {2003: 31.0}}
+    write = adb.merge.merge_and_write
+
+    def broken(path, *a, **k):
+        if path.endswith("B.parquet"):
+            raise OSError("disk")
+        return write(path, *a, **k)
+    monkeypatch.setattr(adb.merge, "merge_and_write", broken)
+    r = adb.update(None, None)
+    assert r.status == "partial" and "B.parquet: OSError" in r.error
+    assert set(r.changed_keys) == {"ADB:A:NGDP_XDC:PHI", "ADB:C:NGDP_XDC:PHI"}
+
+
+def test_a_stopped_pass_leaves_the_names_for_the_next_one(world, monkeypatch):
+    for f in ("A", "B"):
+        world.put(f, {GDP: {2003: 30.0}})
+    world.t["NA"] = {GDP: {2003: 31.0}}
+    write, stop = adb.merge.merge_and_write, type("UnitTimeout", (Exception,), {})
+
+    def stopped(path, *a, **k):
+        if path.endswith("B.parquet"):
+            raise stop()
+        return write(path, *a, **k)
+    monkeypatch.setattr(adb.merge, "merge_and_write", stopped)
+    with pytest.raises(stop):
+        adb.update(None, None)
+    monkeypatch.setattr(adb.merge, "merge_and_write", write)
+    world.t["NA"] = {GDP: {2003: 30.0}}                  # nothing to do for B; A goes back to 30
+    r = adb.update(None, None)
+    assert "ADB:A:NGDP_XDC:PHI" in r.changed_keys and json.load(open(world.dir / "_changed.json")) == {}
+    (world.dir / "_changed.json").write_text(json.dumps({"ADB:A:NGDP_XDC:PHI": "2003-12-31"}))
+    r = adb.update(None, None)
+    assert r.status == "ok" and set(r.changed_keys) == {"ADB:A:NGDP_XDC:PHI"}
+
+
+def test_a_write_that_would_lose_a_row_is_refused_although_new_rows_come(world, monkeypatch):
+    world.put("A", {GDP: {y: 1.0 for y in range(2000, 2010)}})
+    world.t["NA"] = {GDP: {y: 1.0 for y in range(2000, 2015)}}
+    concat = adb.merge._concat
+    monkeypatch.setattr(adb.merge, "_concat", lambda old, new: concat(old.slice(1), new))
+    r = adb.update(None, None)
+    assert "refusing shrink 10->14" in r.error and len(world.got("A")[GDP]) == 10
+
+
+def test_the_cursor_is_the_last_year_and_the_changed_key_the_changed_year(world):
+    world.put("A", {GDP: {2001: 1.0, 2002: 2.0, 2003: 3.0}})
+    world.t["NA"] = {GDP: {2001: 1.5, 2002: 2.0, 2003: 3.0}}
+    r = adb.update(None, None)
+    assert r.changed_keys == {"ADB:A:NGDP_XDC:PHI": "2001-12-31"} and r.series_cursors == {"ADB:A:NGDP_XDC:PHI": "2003-12-31"}
 
 
 def test_a_survey_with_a_new_year_only_keeps_the_old_one(world):
@@ -120,13 +208,13 @@ def test_a_survey_with_a_new_year_only_keeps_the_old_one(world):
     assert world.got("SDG_03") == {("SH_STA_AIRP", "ARM"): {2019: 75.0, 2021: 92.2}}
 
 
-def test_the_old_years_are_not_lost_when_the_sidecar_cannot_be_read(world):
-    world.put("MFP_PR", {("CPI", "AUS"): {2000: 50.0, 2001: 60.0, 2002: 70.0}})
-    world.t["PRI"] = {("CPI", "AUS"): {2001: 42.0, 2002: 49.0}}
-    (world.dir / "_old_edition.json").write_text("{half")
+def test_a_sidecar_that_cannot_be_read_stops_the_pass_before_a_write(world):
+    world.put("A", {GDP: {2003: 30.0}})
+    world.t["NA"] = {GDP: {2003: 31.0}}
+    (world.dir / "_changed.json").write_text("{half")
     with pytest.raises(DefinitiveError, match="cannot be read"):
         adb.update(None, None)
-    assert world.got("MFP_PR")["CPI", "AUS"][2000] == 50.0 and (world.dir / "_old_edition.json").read_text() == "{half"
+    assert world.got("A") == {GDP: {2003: 30.0}} and (world.dir / "_changed.json").read_text() == "{half"
 
 
 def test_another_multiplier_replaces_the_whole_series(world):
@@ -149,6 +237,7 @@ def test_a_changed_code_is_followed_only_when_the_numbers_agree(world):
     assert got[old, other] == {2001: 3.0, 2002: 4.0, 2003: 5.0} and got["GONE", "PHI"] == {2003: 9.0}
     assert got["LP", "NAU"] == {2003: 11.0, 2004: 12.0}
     assert "1 held, not in the publisher's list" in r.error       # GONE; the code of the other one is known
+    assert "1 series have a changed code at ADB whose numbers do not agree" in r.error
 
 
 def test_a_short_answer_is_not_used(world):
@@ -158,9 +247,16 @@ def test_a_short_answer_is_not_used(world):
     world.t["NA"] = {GDP: {2000: 7.0}}
     r = adb.update(None, None)
     assert r.status == "partial" and "not used" in r.error and world.got("EO_NA")[GDP][2000] == 1.0
+    # the size is the largest one until now, so it cannot sink by a fifth in each pass
+    for n in (24, 21):
+        world.t["NA"] = {GDP: {2000 + i: 1.0 for i in range(n)}}
+        r = adb.update(None, None)
+    world.t["NA"] = {GDP: {2000 + i: 1.0 for i in range(18)}}
+    assert adb.update(None, None).status == "partial"
 
 
 def test_of_two_values_for_one_year_the_one_with_more_digits_is_taken():
     row = "x,A,SI_POV_DDAY,ARM,2001,{},PCT,0,1,\n"
     for order in (("24.1", "24.141234"), ("24.141234", "24.1")):
-        assert adb._parse(HEAD + "".join(row.format(v) for v in order)) == {("SI_POV_DDAY", "ARM"): {dt.date(2001, 12, 31): 24.141234}}
+        assert adb._parse(HEAD + "".join(row.format(v) for v in order)) == (
+            {("SI_POV_DDAY", "ARM"): {dt.date(2001, 12, 31): 24.141234}}, {("SI_POV_DDAY", "ARM"): "PCT"})

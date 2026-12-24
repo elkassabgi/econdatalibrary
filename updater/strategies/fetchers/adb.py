@@ -16,13 +16,16 @@ NOW. ADB gives each of its 15 top tables whole in one request ("A.." = annual, a
     today's answer for its indicator and economy.
   - INDICATORS and ECONOMIES hold the codes that ADB changed. A changed indicator code is only followed when the numbers agree
     (_agree); if they do not, the stored series stays as it is and is counted.
-  - ONE SERIES = ONE EDITION. A stored year that ADB does not give now stays only if the series is still on the same base
-    (_same_base). If ADB moved it to another base year, unit or multiplier, those old years would stand beside numbers they
-    cannot be compared with: they go to _old_edition.json first, and then out of the series.
+  - NO ROW EVER LEAVES. A stored year that ADB does not give now stays, and the years that ADB gives get its values.
+  - ONE EXCEPTION, _new_base: ADB moved the series to another base year or multiplier, and we hold years that it does not give on
+    the new base. New and old numbers must not stand side by side, and no program takes rows out. So the series stays whole as
+    it was, _new_base.json lists it with the years and the factor, the note of the pass counts it, and a person decides.
   - A series that ADB does not give at all stays whole. An indicator that ADB does not have at all is counted as "held, not in
     the publisher's list".
   - A series of ADB that we do not hold is counted in the log. It needs a catalogue row first.
-  - An answer much shorter than the last whole one (_tables.json) is not used.
+  - An answer much shorter than the largest one until now (_tables.json) is not used.
+  - The names of the changed series are kept in _changed.json after each file, until the pass is finished: a pass that is stopped
+    after 30 of 54 files must not leave 30 files whose CSVs nobody makes.
 """
 from __future__ import annotations
 
@@ -30,13 +33,13 @@ import csv
 import datetime as dt
 import io
 import json
+import math
 import os
 import re
 import statistics
 import time
 
 import pyarrow as pa
-import pyarrow.compute as pc
 import requests
 
 from ... import blob, config, merge
@@ -55,9 +58,9 @@ RATE = 2.0            # seconds between two requests
 MAX_ATTEMPTS = 3
 TIMEOUT = 180
 BAN_COOLDOWN = 90     # seconds to wait after a 403 "temporarily banned" (a rate limit, not a refusal)
-SHORT = 0.8           # an answer with less than this share of the values of the last whole one is not used
-SIZES, OLD_EDITION = "_tables.json", "_old_edition.json"
-COLUMNS = {"INDICATOR", "ECONOMY_CODE", "TIME_PERIOD", "OBS_VALUE"}
+SHORT = 0.8           # an answer with less than this share of the values of the largest one until now is not used
+SIZES, WAITING, CHANGED = "_tables.json", "_new_base.json", "_changed.json"
+COLUMNS = {"INDICATOR", "ECONOMY_CODE", "TIME_PERIOD", "OBS_VALUE", "UNIT"}
 
 ECONOMIES = {"NAU": "NRO"}      # ADB's code of Nauru (its name in the list is now Naoero)
 # our indicator code: the codes that ADB uses now. The second one is for economies whose accounts follow the older manual.
@@ -115,13 +118,14 @@ def _parse_tp(s: str) -> dt.date | None:
     return None
 
 
-def _parse(text: str) -> dict | None:
-    """{(indicator, economy): {date: value}} of one SDMX-CSV answer; None if it is not that table (ADB sends its error
-    messages as XML with status 200). ADB gives some values twice, once rounded: the one with more digits is taken."""
+def _parse(text: str) -> tuple[dict, dict] | None:
+    """({(indicator, economy): {date: value}}, {(indicator, economy): unit}) of one SDMX-CSV answer; None if it is not that
+    table (ADB sends its error messages as XML with status 200). ADB gives some values twice, once rounded: the one with more
+    digits is taken."""
     rdr = csv.DictReader(io.StringIO(text))
     if not COLUMNS <= set(rdr.fieldnames or ()):
         return None
-    out, digits = {}, {}
+    out, unit, digits = {}, {}, {}
     for row in rdr:
         d, raw = _parse_tp(row["TIME_PERIOD"]), (row["OBS_VALUE"] or "").strip()
         try:
@@ -133,10 +137,11 @@ def _parse(text: str) -> dict | None:
             continue
         digits[k, d] = len(raw)
         out.setdefault(k, {})[d] = v
-    return out
+        unit[k] = row["UNIT"] or ""
+    return out, unit
 
 
-def _table(sess, name: str) -> dict:
+def _table(sess, name: str) -> tuple[dict, dict]:
     """One whole table. Raises TransientError (try in a later pass) or DefinitiveError (the address or the form changed)."""
     for attempt in range(MAX_ATTEMPTS):
         try:
@@ -173,22 +178,30 @@ def _agree(old: dict, new: dict) -> bool:
     return len(com) >= 3 and 2 * sum(_near(new[d], old[d]) for d in com) >= len(com)
 
 
-def _same_base(old: dict, new: dict) -> bool:
-    """Do the years that only we hold still belong to this series? The middle ratio of the common years is 1 within 1 %.
-    Without a common year (surveys: ADB shows only the newest one) nothing says that the base is another one: they stay."""
-    com = [d for d in old if d in new]
-    if not com:
-        return True
-    r = [new[d] / old[d] for d in com if old[d]]
-    return abs(statistics.median(r) - 1) <= 0.01 if r else any(new[d] == old[d] for d in com)
+def _new_base(ind: str, unit: str, old: dict, new: dict) -> float | None:
+    """The factor, if ADB PROVABLY moved this series to another base year or multiplier; else None. Proof: at least 5 common
+    years, one factor within 5 % (the years are also revised) for nine of ten of them, and either the factor is 1,000 or more (or 1/1,000 or less) and a power of 10,
+    or the series is one that has a base year: an index, constant dollars, accounts at constant prices. Percentages, shares and
+    counts have no base year: a revised one is a revision."""
+    r = [new[d] / old[d] for d in old if d in new and old[d]]
+    if len(r) < 5:
+        return None
+    m = statistics.median(r)
+    if m <= 0 or abs(m - 1) <= 0.05 or sum(abs(x / m - 1) <= 0.05 for x in r) < 0.9 * len(r):
+        return None
+    p = math.log10(m)
+    if abs(p) > 2.9 and abs(p - round(p)) < 0.01:
+        return m
+    based = unit == "INDEX" or unit.startswith("CONST_") or ("_R_" in ind and re.fullmatch("[A-Z]{3}", unit) and unit != "PCT")
+    return m if based else None
 
 
-def _answer(ind: str, eco: str, old: dict, now: dict) -> dict | None:
-    """Today's numbers of ADB for a stored series, or None."""
+def _answer(ind: str, eco: str, old: dict, now: dict) -> tuple | None:
+    """The key of ADB's series for a stored one, or None."""
     e = eco if (ind, eco) in now else ECONOMIES.get(eco, eco)
     if (ind, e) in now:
-        return now[ind, e]
-    return next((now[i, e] for i in INDICATORS.get(ind, ()) if (i, e) in now and _agree(old, now[i, e])), None)
+        return ind, e
+    return next(((i, e) for i in INDICATORS.get(ind, ()) if (i, e) in now and _agree(old, now[i, e])), None)
 
 
 def _json(path: str) -> dict:
@@ -209,17 +222,17 @@ def _write_json(path: str, obj: dict) -> None:
     blob.write_bytes_atomic(path, json.dumps(obj, sort_keys=True).encode())
 
 
-def _pull(out_dir: str, tally: Tally) -> tuple[dict, bool]:
-    """(all numbers of today, did every table come). A table that did not come is named in the tally; if none came because
+def _pull(out_dir: str, tally: Tally) -> tuple[dict, dict, bool]:
+    """(all numbers of today, their units, did every table come). A table that did not come is named in the tally; if none came because
     the address or the form changed, that is an error of the source."""
-    now, sizes, came, broken = {}, _json(os.path.join(out_dir, SIZES)), 0, []
+    now, units, sizes, came, broken = {}, {}, _json(os.path.join(out_dir, SIZES)), 0, []
     sess, deadline = requests.Session(), Deadline(minutes=BUDGET_MIN)
     for name in rotate_after(list(TABLES), load_rotation(out_dir)):
         if deadline.spent():
             tally.transient_unit(f"DF_{name}: not asked, {BUDGET_MIN} minutes are over")
             continue
         try:
-            got = _table(sess, name)
+            got, unit = _table(sess, name)
         except TransientError as e:
             tally.transient_unit(str(e))
             continue
@@ -229,10 +242,11 @@ def _pull(out_dir: str, tally: Tally) -> tuple[dict, bool]:
             continue
         n = sum(map(len, got.values()))
         if not n or n < SHORT * sizes.get(name, 0):
-            tally.transient_unit(f"DF_{name}: {n:,} values, {sizes.get(name, 0):,} the last time - not used")
+            tally.transient_unit(f"DF_{name}: {n:,} values, {sizes.get(name, 0):,} before - not used")
             continue
         now.update(got)
-        sizes[name] = n
+        units.update(unit)
+        sizes[name] = max(n, sizes.get(name, 0))
         came += 1
         save_rotation(out_dir, name)
         time.sleep(RATE)
@@ -241,7 +255,44 @@ def _pull(out_dir: str, tally: Tally) -> tuple[dict, bool]:
     if came:
         _write_json(os.path.join(out_dir, SIZES), sizes)
     print(f"[adb] {came} of {len(TABLES)} tables, {sum(map(len, now.values())):,} values, {len(now):,} series", flush=True)
-    return now, came == len(TABLES)
+    return now, units, came == len(TABLES)
+
+
+def _renew(path: str, now: dict, units: dict, seen: dict) -> tuple[int, str | None, int, dict]:
+    """One stored file. (rows of the file after it, last date, new rows, {series: (last changed date, last date)})."""
+    t = blob.read_table(path, columns=["series_key", "obs_date", "value"])
+    old: dict[str, dict] = {}
+    for k, d, v in zip(t["series_key"].to_pylist(), t["obs_date"].to_pylist(), t["value"].to_pylist()):
+        old.setdefault(k, {})[d] = v
+    rows, changed, rows_new = [], {}, 0
+    for k, have in old.items():
+        ind, eco = k.split(":", 3)[2:]
+        at = _answer(ind, eco, have, now)
+        if at is None:
+            seen["still"].setdefault(ind, set()).add(k)
+            continue
+        seen["held"].add(at)
+        got = now[at]
+        only = [d for d in have if d not in got]
+        factor = _new_base(ind, units.get(at, ""), have, got) if only else None
+        if factor:
+            seen["waiting"][k] = {"factor": round(factor, 6), "unit": units.get(at, ""), "years_only_here": sorted(d.isoformat() for d in only)}
+            continue
+        diff = [d for d, v in got.items() if have.get(d) != v]
+        if diff:
+            rows += [(k, d, got[d]) for d in diff]
+            rows_new += sum(d not in have for d in diff)
+            changed[k] = (max(diff).isoformat(), max(max(have), max(got)).isoformat())
+    if not rows:
+        return t.num_rows, None, 0, {}
+    new = pa.table({"series_key": pa.array([r[0] for r in rows], pa.string()),
+                    "obs_date": pa.array([r[1] for r in rows], pa.date32()),
+                    "value": pa.array([r[2] for r in rows], pa.float64())})
+    # The guard counts the new rows apart: every stored row AND every new one must be there, or nothing is written. (A share of
+    # the old size would let new rows hide lost ones.)
+    want = sum(map(len, old.values())) + rows_new
+    n, last = merge.merge_and_write(path, new, mode="merge", dedup_keys=DEDUP, min_ratio=(want - 0.5) / t.num_rows)
+    return n, last, rows_new, changed
 
 
 def update(unit, since) -> Result:
@@ -251,74 +302,60 @@ def update(unit, since) -> Result:
     if not files:
         raise DefinitiveError(f"no adb parquet files under {out_dir}")
     tally = Tally()
-    kept = _json(os.path.join(out_dir, OLD_EDITION))
-    now, all_came = _pull(out_dir, tally)
-    total, last, changed, held, still, moved = 0, None, {}, set(), {}, 0
+    changed = _json(os.path.join(out_dir, CHANGED))      # of a pass that was stopped; {} after a finished one
+    left = bool(changed)
+    now, units, all_came = _pull(out_dir, tally)
+    total, last, cursors, note = 0, None, {}, ""
+    seen = {"held": set(), "still": {}, "waiting": {}}
 
-    for fn in files if now else ():
-        path, flow = os.path.join(out_dir, fn), fn[:-len(".parquet")]
-        t = blob.read_table(path, columns=["series_key", "obs_date", "value"])
-        old: dict[str, dict] = {}
-        for k, d, v in zip(t["series_key"].to_pylist(), t["obs_date"].to_pylist(), t["value"].to_pylist()):
-            old.setdefault(k, {})[d] = v
-        fresh, out, rows_new = {}, {}, 0
-        for k, have in old.items():
-            ind, eco = k.split(":", 3)[2:]
-            held.add((ind, ECONOMIES.get(eco, eco)))
-            got = _answer(ind, eco, have, now)
-            if got is None:
-                still.setdefault(ind, set()).add(eco)
-                continue
-            only = {d: v for d, v in have.items() if d not in got}
-            if only and not _same_base(have, got):
-                out[k] = only
-            diff = [d for d, v in got.items() if have.get(d) != v]
-            rows_new += sum(d not in have for d in diff)
-            if diff or k in out:
-                fresh[k] = got
-                changed[k] = max(diff or got).isoformat()
-        if not fresh:
-            tally.empty_unit(f"{fn}: nothing changed")
-            total += t.num_rows
+    for fn in files:
+        path = os.path.join(out_dir, fn)
+        if not now:
+            total += blob.row_count(path)
             continue
-        rows = [(k, d, v) for k, got in fresh.items() for d, v in got.items()]
-        new = pa.table({"series_key": pa.array([r[0] for r in rows], pa.string()),
-                        "obs_date": pa.array([r[1] for r in rows], pa.date32()),
-                        "value": pa.array([r[2] for r in rows], pa.float64())})
-        if out:                                          # the old years go into the sidecar BEFORE they leave the file
-            for k, only in out.items():
-                kept.setdefault(k, {}).update({d.isoformat(): v for d, v in only.items()})
-                moved += len(only)
-            _write_json(os.path.join(out_dir, OLD_EDITION), kept)
-            stay = t.filter(pc.invert(pc.is_in(t["series_key"], value_set=pa.array(sorted(fresh), pa.string()))))
-            keep = [(k, d, old[k][d]) for k in fresh if k not in out for d in old[k] if d not in fresh[k]]
-            extra = pa.table({"series_key": pa.array([r[0] for r in keep], pa.string()),
-                              "obs_date": pa.array([r[1] for r in keep], pa.date32()),
-                              "value": pa.array([r[2] for r in keep], pa.float64())})
-            whole = pa.concat_tables([stay.cast(new.schema), extra, new])
-            # the file may lose the years that went to the sidecar, and not one row more
-            n, md = merge.merge_and_write(path, whole, mode="overwrite", dedup_keys=DEDUP,
-                                          min_ratio=(t.num_rows - sum(map(len, out.values()))) / t.num_rows)
-        else:
-            n, md = merge.merge_and_write(path, new, mode="merge", dedup_keys=DEDUP)
+        try:
+            n, md, rows_new, moved = _renew(path, now, units, seen)
+        except Exception as e:                           # noqa: BLE001 - one file must not lose the names of the others
+            if type(e).__name__ == "UnitTimeout" or merge._interrupted(e) or merge._unit_timeout_fired():
+                raise
+            tally.transient_unit(f"{fn}: {type(e).__name__}: {str(e)[:120]}")
+            continue
         total += n
         last = max(filter(None, (last, md)), default=None)
+        if not moved:
+            tally.empty_unit(f"{fn}: nothing changed")
+            continue
+        changed.update({k: v[0] for k, v in moved.items()})
+        merge_cursor_map(cursors, {k: v[1] for k, v in moved.items()}, cap=CURSOR_CAP)
+        _write_json(os.path.join(out_dir, CHANGED), changed)
+        left = True
         if rows_new:
-            tally.added_unit(rows_new, flow)
+            tally.added_unit(rows_new, fn)
         else:
-            tally.revised_unit(flow)
+            tally.revised_unit(fn)
 
     if all_came:
-        given = {i for i, _e in now}
+        given, still, waiting = {i for i, _e in now}, seen["still"], seen["waiting"]
         tally.not_listed(SOURCE, [i for i in still if not given & {i, *INDICATORS.get(i, ())}])
-        more = {k for k in now if k not in held}
-        print(f"[adb] {len(changed):,} stored series changed; {moved:,} old years of another base went to {OLD_EDITION}; "
-              f"{len(more):,} series of ADB have no row here (some under a changed code); "
-              f"{sum(map(len, still.values())):,} of ours have no answer and stay as they are", flush=True)
-    cursors: dict[str, str] = {}
-    merge_cursor_map(cursors, changed, cap=CURSOR_CAP)
+        other = sorted(k for i, ks in still.items() if i not in given and given & set(INDICATORS.get(i, ())) for k in ks)
+        if waiting != _json(os.path.join(out_dir, WAITING)):
+            _write_json(os.path.join(out_dir, WAITING), waiting)
+        note = "; ".join(filter(None, (
+            waiting and f"{len(waiting)} series are on a new base at ADB, which gives fewer years: kept as they were, a person decides ({WAITING})",
+            other and f"{len(other)} series have a changed code at ADB whose numbers do not agree: kept as they were")))
+        print(f"[adb] {len(changed):,} stored series changed; {sum(map(len, still.values())):,} have no answer and stay as they are; "
+              f"{len(set(now) - seen['held']):,} series of ADB have no row here", flush=True)
+        for name, ks in (("a new base", sorted(waiting)), ("a changed code whose numbers do not agree", other)):
+            if ks:
+                print(f"[adb] {name} ({len(ks)}): " + ", ".join(ks), flush=True)
     # every table read and nothing new is a quiet pass, never "all sub-units empty"
-    res = finalize(tally, total or sum(blob.row_count(os.path.join(out_dir, f)) for f in files), last or since, source=SOURCE, series_cursors=cursors,
+    res = finalize(tally, total, last or since, source=SOURCE, series_cursors=cursors,
                    empty_window_floor=len(files) + len(TABLES))
     res.changed_keys = changed
+    if note:
+        res.error = f"{res.error}; {note}"
+    if changed and res.status == "no_change":            # only the names of the stopped pass: their CSVs are still to be made
+        res.status = "ok"
+    if left:
+        _write_json(os.path.join(out_dir, CHANGED), {})
     return res
