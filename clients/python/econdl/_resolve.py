@@ -40,7 +40,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
-from . import _catalog
+from . import _bls_ids, _catalog
+from ._storefiles import data_files, is_working_file
 
 _THIS = os.path.dirname(os.path.abspath(__file__))
 _DEFAULT_DATA = os.path.normpath(os.path.join(_THIS, "..", "..", "..", "data", "clean_full"))
@@ -57,6 +58,10 @@ class ResolveError(Exception):
     Never swallowed: bundle()/pull() surface this loudly (goal #4 -- never silently
     skip a series we cannot satisfy).
     """
+
+
+class MalformedStore(ResolveError):
+    """The stored file is there and has rows of the series, but they cannot be served as they are."""
 
 
 @dataclass
@@ -81,6 +86,9 @@ class Resolution:
     # id from key_col, so leaving it on the raw key silently produced the unqualified id and
     # the byte-parity check failed on exactly that.
     row_id_from: tuple = ()
+    # bls only: which rows of the selected WHOLE series are served, and under which id ("main" | "other" | "table",
+    # _bls_ids.apply_period_rule). The CSV has no period column, so the choice is made before the bytes are.
+    period_rule: str = ""
 
 
 # --------------------------------------------------------------------------- #
@@ -88,13 +96,26 @@ class Resolution:
 # --------------------------------------------------------------------------- #
 
 def _resolve_bls(series_id: str, root: str) -> Resolution:
-    # catalog: bls:CUUR0000SA0   native file: cu.parquet   key_col: series_id
-    bls_id = series_id.split(":", 1)[1]
-    stem = bls_id[:2].lower()
+    # catalog: bls:CUUR0000SA0          native file: cu.parquet   one series, its main period only
+    #          bls:table:nw             nw.parquet, every series
+    #          bls:table:ca:CAU         ca.parquet, the series whose id starts with CAU
+    #          bls:table:cu:other       cu.parquet, the averages that the single series leave out
+    # The id grammar and the period rule live in _bls_ids.
+    native = series_id.split(":", 1)[1]
+    col = ds.field("series_id")
+    if native.startswith(_bls_ids.TABLE):
+        try:
+            stem, head, other = _bls_ids.parse_table(native)
+        except ValueError as e:
+            raise ResolveError(f"{series_id}: {e}") from e
+        pred = pc.starts_with(col, head) if head else pc.is_valid(col)
+        rule = "other" if other else "table"
+    else:
+        stem, pred, rule = native[:2].lower(), pc.equal(col, native), "main"
     path = os.path.join(root, "bls", f"{stem}.parquet")
     if not os.path.exists(path):
         raise ResolveError(f"{series_id}: expected BLS file {path!r} not found")
-    return Resolution(series_id, "bls", path, "series_id", pc.equal(ds.field("series_id"), bls_id))
+    return Resolution(series_id, "bls", path, "series_id", pred, period_rule=rule)
 
 
 def _resolve_wdi(series_id: str, root: str) -> Resolution:
@@ -312,6 +333,12 @@ def _resolve_wikidata(series_id: str, root: str) -> Resolution:
 
 
 # --- bea -------------------------------------------------------------------
+_BEA_FILES = [(re.compile(r"(InputOutput):(T[0-9]+):[^:]+"), "{0}/{1}"),
+              (re.compile(r"(ITA):(A|QSA|QNSA):[^:]+:[^:]+"), "{0}/all_freq{1}"),
+              (re.compile(r"(MNE):([a-z]+:[A-Za-z]+):.+"), "{0}/{1}"),
+              (re.compile(r"(GDPbyIndustry):T[0-9]+:[^:]+:[^:]+:A"), "{0}/components_freqA")]
+
+
 def _resolve_bea(series_id: str, root: str) -> Resolution:
     # catalog: bea:A191RC:Q  ->  native series_key 'A191RC:Q'  (code:frequency); exact match.
     # BEA store = one parquet per BEA table/cube under bea/<dataset>/, every file sharing
@@ -325,6 +352,19 @@ def _resolve_bea(series_id: str, root: str) -> Resolution:
     path = os.path.join(root, "bea")
     if not os.path.isdir(path):
         raise ResolveError(f"{series_id}: expected BEA dir {path!r} not found")
+    # A regional id names its table (bea:SAINC4:7010:01000), so one file has it. Not the whole tree: with the table in the key
+    # no other file may have the series, and a second one would be mixed in without a word.
+    m = re.fullmatch(r"([A-Z][A-Za-z0-9-]*):[0-9]+:[0-9]{5}", native)
+    if m and os.path.isfile(os.path.join(path, "Regional", m[1] + ".parquet")):
+        path = os.path.join(path, "Regional", m[1] + ".parquet")
+    # The same for the four sets whose id names its file: core/bea_four.py file_of() is the same rule, and a test compares them.
+    for form, name in _BEA_FILES:
+        m = form.fullmatch(native)
+        if m:
+            path = os.path.join(path, *name.format(*(g.replace(":", "_") for g in m.groups())).split("/")) + ".parquet"
+            if not os.path.isfile(path):
+                raise ResolveError(f"{series_id}: expected BEA file {path!r} not found")
+            break
     return Resolution(
         series_id, "bea", path, "series_key",
         pc.equal(ds.field("series_key"), native),
@@ -794,7 +834,7 @@ def _resolve_fed_board(series_id: str, root: str) -> Resolution:
     src_dir = os.path.join(root, "fed_board")
     flow_files = sorted(
         f for f in glob.glob(os.path.join(src_dir, "*.parquet"))
-        if not f.endswith("__series.parquet")
+        if not f.endswith("__series.parquet") and not is_working_file(f, src_dir)
     )
     rest = series_id.split(":", 1)[1]
     flow, native_key = (rest.split(":", 1) + [None])[:2]
@@ -1167,9 +1207,7 @@ def _resolve_usda(series_id: str, root: str) -> Resolution:
             f"{series_id}: expected usda:<SOURCE_DESC>|<AGG_LEVEL_DESC>|<SHORT_DESC>")
     src_desc, agg, short = parts
     src_dir = os.path.join(root, "usda")
-    files = sorted(f for f in glob.glob(os.path.join(src_dir, "**", "*.parquet"),
-                                        recursive=True)
-                   if not f.endswith(_GENERIC_SKIP))
+    files = [f for f in data_files(src_dir) if not f.endswith(_GENERIC_SKIP)]
     if not files:
         raise ResolveError(f"{series_id}: no parquet under {src_dir!r}")
     # `&` on Expressions, NOT pc.and_ — pyarrow has no compute function by that name for
@@ -1622,6 +1660,12 @@ _DEDUP_ON = {
     "bea": ("series_key", "obs_date"),
 }
 
+# Sources that list one series in several data sets of one file. The copies must agree: a date with two different values
+# is an error of that series and is never settled by the order of the rows. (ecb and bea above keep the first row and
+# do not compare.) fed_board, measured over 17 of the 18 release files on 2026-12-24 (not Z1): 155 of 2,516 keys in G17 (up to 3
+# copies) and 32 of 137 in H6 (2 copies), no copy with another value; the other 15 have none.
+_ONE_ROW_PER_DATE = {"fed_board"}
+
 # Sources whose identity lives in the FILENAME (no in-file key column): stamp the
 # canonical catalog series_id onto every projected row, so the bundle is
 # self-describing and pull() can reconstruct exactly.
@@ -1719,6 +1763,22 @@ _DOT_TABLE_GRAIN = {"unctad_intratrade", "unctad_tradeservcattotal",
                     "unctad_tradefoodprocbycat"}
 
 
+# A first single file that a source's own files have replaced, but that is still in the store folder. Read together, a date
+# has two rows where the publisher revised the value. (file, the files that must all be there before it is left out)
+# stats_nz.parquet: the publisher's December 2024 files, 118,822 rows. gdp_quarterly and retail hold every series and date
+# of them (compared with the publisher's files on 2026-12-24). Only a file named here is left out; each other file is read.
+_REPLACED_FILE = {"stats_nz": ("stats_nz.parquet", ("gdp_quarterly.parquet", "retail.parquet"))}
+
+
+def without_replaced_file(src: str, files) -> list:
+    """`files` (paths of one source folder) without its replaced single file, when all that replace it are in the list."""
+    old, new = _REPLACED_FILE.get(src, (None, ()))
+    names = {os.path.basename(f) for f in files}
+    if old is None or not names.issuperset(new):
+        return list(files)
+    return [f for f in files if os.path.basename(f) != old]
+
+
 def _resolve_generic_long(series_id: str, root: str) -> Resolution:
     """Generic resolver for any UNIFORM-LONG source: catalog id is exactly
     ``<source>:<native_key>`` and the store is parquet with a [series_key|series_id,
@@ -1732,8 +1792,7 @@ def _resolve_generic_long(series_id: str, root: str) -> Resolution:
         raise ResolveError(
             f"{series_id}: source {src!r} has no resolver and no store dir at {src_dir!r}. "
             "Refusing to silently skip it.")
-    files = sorted(f for f in glob.glob(os.path.join(src_dir, "**", "*.parquet"), recursive=True)
-                   if not f.endswith(_GENERIC_SKIP))
+    files = [f for f in data_files(src_dir) if not f.endswith(_GENERIC_SKIP)]
     # fdic ONLY (2026-08-17, owner serve decision): the store holds ONE uniform-long
     # series file (financials.parquet — 19,918,427 rows / 298,869 keys of form
     # CERT=<n>:<METRIC>, measured) BESIDE four relational reference tables
@@ -1763,6 +1822,7 @@ def _resolve_generic_long(series_id: str, root: str) -> Resolution:
         rest = [f for f in files if os.path.abspath(f) != os.path.abspath(mono)]
         if rest and len(rest) != len(files):
             files = rest
+    files = without_replaced_file(src, files)
     if not files:
         raise ResolveError(f"{series_id}: no parquet files under {src_dir!r}")
     cols = set(pq.read_schema(files[0]).names)
@@ -1897,6 +1957,19 @@ def resolve(series_id: str, root: str | None = None) -> Resolution:
 _CANON = ["series_id", "source", "obs_date", "value"]
 
 
+def one_row_per_date(dates, values, what: str) -> list[int]:
+    """Row numbers to keep: the first row of each date. ResolveError when two rows of one date have different values.
+    Used by read_native and by tools/derive_csv_bulk.py, so both write the same CSV."""
+    first: dict = {}
+    for i, d in enumerate(dates):
+        j = first.setdefault(d, i)
+        a, b = values[j], values[i]
+        if not (a == b or (a != a and b != b)):              # NaN equals NaN here
+            raise ResolveError(f"{what}: two rows for {d} have different values ({a!r} and {b!r}), so the id names more "
+                               "than one series. Refusing to choose one.")
+    return list(first.values())
+
+
 def read_native(res: Resolution) -> pa.Table:
     """Native projected rows for one series, as a pyarrow Table.
 
@@ -1907,6 +1980,10 @@ def read_native(res: Resolution) -> pa.Table:
     if res.dedup_on:
         df = table.to_pandas().drop_duplicates(subset=list(res.dedup_on))
         table = pa.Table.from_pandas(df, preserve_index=False)
+    if res.source in _ONE_ROW_PER_DATE:
+        keep = one_row_per_date(table.column("obs_date").to_pylist(), table.column("value").to_pylist(), res.series_id)
+        if len(keep) != table.num_rows:
+            table = table.take(pa.array(keep, pa.int64()))
     if table.num_rows == 0:
         where = (os.path.basename(res.parquet_path) if isinstance(res.parquet_path, str)
                  else f"{len(res.parquet_path)} files")
@@ -1915,6 +1992,13 @@ def read_native(res: Resolution) -> pa.Table:
             "-- the series id resolves to a file but no observations. Refusing to emit "
             "an empty series silently."
         )
+    if res.period_rule:
+        try:
+            table = _bls_ids.apply_period_rule(table, res.period_rule)
+        except ValueError as e:
+            raise MalformedStore(f"{res.series_id}: {e}") from e
+        if table.num_rows == 0:
+            raise ResolveError(f"{res.series_id}: no row left after the period rule {res.period_rule!r}")
     if res.row_id_from:
         # TABLE GRAIN: the catalog id names a table, and each row needs an id of its own.
         # Build `<key_col>|NAME=value` for each named column, matching byte-for-byte what the
@@ -1958,6 +2042,43 @@ def read_native(res: Resolution) -> pa.Table:
         table = table.append_column(
             "series_id", pa.array([stamped] * table.num_rows, pa.string()))
     return table
+
+
+class NoNumbers(ResolveError):
+    """The series has stored rows, and the publisher shows a number in none of them (each has a mark instead). There is
+    no CSV to make: a header without a row reads as a fault. Not a gap in the store, so a retry changes nothing.
+
+    word: 'withheld' when every period has the mark "(D)", else 'not_shown' (the words of core/no_values.py and,
+    once draft PR 435 is live, of the API). periods: the number of marked periods. sentence: what the API says then."""
+
+    def __init__(self, message: str, word: str = "not_shown", periods: "int | None" = None, publisher: str = "The publisher"):
+        super().__init__(message)
+        self.word = word
+        self.periods = periods
+        self.sentence = (f"{publisher} withholds all values of this series" if word == "withheld"
+                         else f"{publisher} shows no number for this series")
+
+
+# Sources whose store keeps an EMPTY value with the publisher's mark beside it (bea: value_note), and whose CSV leaves
+# those rows out, as the usda, statcan and ilostat CSVs do. With the publisher's name for the sentence of NoNumbers.
+_EMPTY_VALUES_NOT_IN_CSV = {"bea": "BEA"}
+
+
+def csv_rows(res: Resolution, table: pa.Table) -> pa.Table:
+    """The rows of read_native() that the CSV shows. AFTER read_native, never in the predicate: its dedup keeps the first
+    file's row of a (key, date), and an empty row removed before that would let another table's number take its place.
+    Raises NoNumbers when no row has a value."""
+    if res.source not in _EMPTY_VALUES_NOT_IN_CSV or "value" not in table.column_names:
+        return table
+    shown = table.filter(pc.is_valid(table.column("value")))
+    if table.num_rows and not shown.num_rows:
+        # a tree whose first file has no value_note gives a table without the column: then the word that claims less
+        marks = set(table.column("value_note").to_pylist()) if "value_note" in table.column_names else {None}
+        raise NoNumbers(f"{res.series_id}: the publisher shows no number for any period of this series "
+                        f"({table.num_rows:,} period(s), each with a mark in place of a number)",
+                        word="withheld" if marks == {"(D)"} else "not_shown", periods=table.num_rows,
+                        publisher=_EMPTY_VALUES_NOT_IN_CSV[res.source])
+    return shown
 
 
 def native_to_tidy(res: Resolution, table: pa.Table) -> pd.DataFrame:

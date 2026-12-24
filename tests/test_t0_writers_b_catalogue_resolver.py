@@ -262,6 +262,7 @@ def test_make_servable_before_t0_reads_the_checkout_s_catalogue_read_only(pre_t0
     monkeypatch.setattr(m, "ROOT", str(root))
     monkeypatch.setattr(m, "_prepare_process", lambda: None)
     monkeypatch.setattr(m.r2_util, "client", lambda *a, **k: object())
+    monkeypatch.setattr(m.csv_proof, "refuse_missing", lambda *a, **k: [])          # tests/test_csv_proof.py
     monkeypatch.setattr(m.bm, "from_env", lambda *a, **k: object())
     monkeypatch.setattr(m, "sync_parquet", lambda client, src: 1)
     monkeypatch.setattr(m, "subprocess", types.SimpleNamespace(

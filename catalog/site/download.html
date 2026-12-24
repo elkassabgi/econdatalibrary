@@ -198,6 +198,13 @@ white-space:nowrap;margin-left:.65rem;text-decoration:none}
   <div class="gate" style="flex-basis:100%">By downloading you agree to cite each series' original source (attribution is included in every file header).</div>
 </div>
 <div class="toast" id="toast"></div>
+<dialog id="yearfiles" aria-labelledby="yf-title" style="max-width:min(640px,92vw);border:1px solid #d5dae1;border-radius:10px;padding:1.2rem 1.4rem">
+  <h2 id="yf-title" style="font-size:1.1rem;margin:0 0 .5rem"></h2>
+  <p id="yf-text" style="margin:0 0 .8rem"></p>
+  <div id="yf-list" style="max-height:50vh;overflow:auto"></div>
+  <p id="yf-msg" role="status" style="margin:.7rem 0 0;min-height:1.4em"></p>
+  <p style="margin:.9rem 0 0;text-align:right"><button type="button" class="dlbtn" id="yf-close">Close</button></p>
+</dialog>
 <div class="foot">Econ Data Library · data served under each source's license with attribution and provenance preserved · <a href="index.html" style="color:var(--blue)">Full catalog</a></div>
 
 <script>
@@ -478,6 +485,7 @@ async function runSearch(reset){
     renderRows(picked, reset, 'Suggested');
     renderRows(results, reset&&!picked.length);
     meta.textContent = (picked.length?`${picked.length} suggested, listed first. `:'')+(d.total_is_lower_bound?'At least ':'')+state.total.toLocaleString()+' series match'+(state.freq?` (showing ${state.freq}-frequency on this page)`:'')+` · showing ${Math.min(state.offset+PAGE,state.total).toLocaleString()}`;
+    if(d.inside_table) meta.textContent = d.inside_table.detail;
     document.getElementById('more').style.display = (state.offset+PAGE < state.total)?'block':'none';
     document.getElementById('empty').style.display = (state.total===0&&!picked.length)?'block':'none';
     if(state.total===0) document.getElementById('empty').textContent=d.note?'No match. '+d.note:'No series match. Try a broader term or clear the filters.';
@@ -524,9 +532,51 @@ async function fetchCsv(id){
   // download into a 401. See the note on authHeaders above.
   const r=await fetch(`${API}/v1/series/${encId(id)}.csv`, {headers: await authHeaders()} );
   if(r.status===401){ throw new Error('AUTH'); }
-  if(!r.ok){ throw new Error('HTTP '+r.status); }
+  if(!r.ok){
+    // a very large table is given in one file for each year: the service refuses the id without a year
+    const d=await r.json().catch(()=>null);
+    if(d&&d.error==='table_in_years'){ const e=new Error('IN FILES BY YEAR'); e.years=true; throw e; }
+    throw new Error('HTTP '+r.status);
+  }
   return await r.text();
 }
+// ---- the files of a table that is given by year ----
+async function showYearFiles(id, title){
+  const dlg=document.getElementById('yearfiles'), list=document.getElementById('yf-list'), text=document.getElementById('yf-text');
+  document.getElementById('yf-title').textContent=title||id;
+  text.textContent='Reading the list of files…'; list.textContent=''; yearMsg('');
+  if(!dlg.open) dlg.showModal();
+  let m=null;
+  try{ const r=await fetch(`${API}/v1/series/${encId(id)}.metadata.json`); if(r.ok) m=await r.json(); }catch(_e){ /* the text below says it */ }
+  if(!m||!Array.isArray(m.files)||!m.files.length){ text.textContent='The list of the files can not be read now. Please try again later.'; return; }
+  const big=n=>Number(n).toLocaleString('en-US');
+  text.textContent=String(m.files_note||'').split(/ (?:Add .year=|See the list)/)[0]+' Choose the files that you need.';   // the words of the service, without its advice for addresses
+  // the newest year first
+  for(const f of [...m.files].reverse()){
+    const name=(f.year==='none'?'Rows without a date':f.year)+(f.month?'-'+f.month:'')+(f.piece?', part '+f.piece:'');
+    const row=document.createElement('div'), label=document.createElement('span'), b=document.createElement('button');
+    row.style.cssText='display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.35rem 0;border-bottom:1px solid #eef0f3';
+    label.textContent=`${name}: ${big(f.rows)} rows`;
+    b.type='button'; b.className='dlbtn'; b.textContent='Download'; b.setAttribute('aria-label','Download '+name);
+    b.onclick=()=>downloadYearFile(id, f, name, b);
+    row.append(label,b); list.append(row);
+  }
+}
+function yearMsg(t){ document.getElementById('yf-msg').textContent=t; }   // a toast is behind the window
+async function downloadYearFile(id, f, name, btn){
+  btn.disabled=true; btn.textContent='…';
+  try{
+    const r=await fetch(API+f.csv_url, {headers: await authHeaders()});
+    if(r.status===401) throw new Error('AUTH');
+    if(r.status===410) throw new Error('this file has a newer version. Close this window and open it again');
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    // blob(), not text(): a browser can keep a large blob on disk, and one text is limited in length
+    saveBlob((id+'_'+name).replace(/[^\w.-]+/g,'_')+'.csv', await r.blob());
+    yearMsg('Downloaded '+name);
+  }catch(e){ yearMsg(e.message==='AUTH'?'Your API key was rejected — check it above':'Download failed: '+e.message); }
+  finally{ btn.disabled=false; btn.textContent='Download'; }
+}
+document.getElementById('yf-close').onclick=()=>document.getElementById('yearfiles').close();
 function saveBlob(name, text){
   const blob=new Blob([text],{type:'text/csv'});
   const url=URL.createObjectURL(blob);
@@ -614,6 +664,7 @@ async function downloadOne(id, title, btn){
     toast('Downloaded '+id);
   }catch(e){
     if(e.message==='AUTH'){ toast('Your API key was rejected — check it above'); }
+    else if(e.years) showYearFiles(id, title);
     else toast('Download failed: '+e.message);
   }finally{ if(btn){btn.disabled=false;btn.textContent=old;} }
 }
@@ -647,15 +698,15 @@ async function downloadSelected(){
   try{
     let zip=null;
     try{ await loadJSZip(); zip=new JSZip(); }catch(_){ zip=null; }
-    let ok=0, fail=0, manifest=['series_id,status'];
+    let ok=0, fail=0, inYears=0, manifest=['series_id,status'];
     for(let i=0;i<ids.length;i++){
       btn.textContent=`Downloading ${i+1}/${ids.length}…`;
       try{ const csv=await fetchCsv(ids[i]); ok++; manifest.push(ids[i]+',ok');
         if(zip) zip.file(ids[i].replace(/[^\w.-]+/g,'_')+'.csv', csv); else saveBlob(ids[i].replace(/[^\w.-]+/g,'_')+'.csv', csv);
-      }catch(e){ fail++; manifest.push(ids[i]+',FAILED:'+e.message); if(e.message==='AUTH'){ toast('API key rejected'); break; } }
+      }catch(e){ if(e.years) inYears++; else fail++; manifest.push(ids[i]+(e.years?',NOT INCLUDED: this table is in files by year; download it on its own':',FAILED:'+e.message)); if(e.message==='AUTH'){ toast('API key rejected'); break; } }
     }
     if(zip){ zip.file('MANIFEST.csv', manifest.join('\n')); btn.textContent='Zipping…'; const blob=await zip.generateAsync({type:'blob'}); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download='econdatalibrary_bundle_'+ok+'series.zip'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url),2000); }
-    toast(`Downloaded ${ok} series${fail?`, ${fail} failed`:''}`+(zip?' as .zip':' as separate files'));
+    toast(`Downloaded ${ok} series${fail?`, ${fail} failed`:''}`+(zip?' as .zip':' as separate files')+(inYears?`. ${inYears} not included: in files by year, download each on its own`:''));
   }finally{ btn.disabled=false; btn.textContent=old; }
 }
 

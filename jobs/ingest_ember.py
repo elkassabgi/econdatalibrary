@@ -292,6 +292,142 @@ def parse_generic_long(df: pd.DataFrame, datecol: str, value_cols: list[str],
     return rows
 
 
+# --------------------------------------------------------------------------- #
+# 4b. THE RELEASE FILES THAT REPLACED THE LONG-FORMAT FILES (2026-11-02)        #
+# --------------------------------------------------------------------------- #
+# On 2026-11-02 Ember stopped its *_full_release_long_format.csv files: each is now a one-row CSV
+# (header notice,new_url) that gives the address of its successor. The successors are wide: one row per area,
+# period and electricity source, one column per measure. RELEASE_FEEDS says which successor carries on
+# which of our two files with public series; the reading keeps the old series_key values, so no id changes.
+# Ember publishes two methods: "global" (all areas, the one that the notice names) and "lower" (38 areas, Europe
+# only). Only global has the World and the USA, so all public series follow it.
+RELEASE_FEEDS = {
+    "generation_release_generation_yearly_global": "yearly_full_release_long_format",
+    "generation_release_generation_monthly_global": "monthly_full_release_long_format",
+}
+
+# (Category, Subcategory, Variable, Unit) of the old files -> (electricity source, column) of the new ones.
+# These are the measures of the public series (econdl._resolve._EMBER_METRICS); each pair was checked with the
+# stored values of all 60 series on 2026-12-24. Ember writes the emission units as CO2e now; the old key
+# keeps its old unit text, because the key is an address and not a label.
+RELEASE_METRICS = {
+    ("Electricity generation", "Total", "Total Generation", "TWh"): ("Total generation", "Generation (TWh)"),
+    ("Electricity generation", "Aggregate fuel", "Clean", "%"): ("Clean", "Share of generation (%)"),
+    ("Electricity generation", "Aggregate fuel", "Fossil", "%"): ("Fossil", "Share of generation (%)"),
+    ("Electricity generation", "Fuel", "Solar", "TWh"): ("Solar", "Generation (TWh)"),
+    ("Electricity generation", "Fuel", "Wind", "TWh"): ("Wind", "Generation (TWh)"),
+    ("Electricity demand", "Demand", "Demand", "TWh"): ("Demand", "Generation (TWh)"),
+    ("Power sector emissions", "Total", "Total emissions", "mtCO2"): ("Total generation", "Emissions (MtCO2e)"),
+    ("Power sector emissions", "CO2 intensity", "CO2 intensity", "gCO2/kWh"):
+        ("Total generation", "Emissions intensity (gCO2e/kWh)"),
+}
+
+
+# The other measures of the old files: (Category, Unit) -> column. The electricity source is the old Variable, and it
+# must have the same name in the new file (capitals aside).
+RELEASE_COLUMNS = {
+    ("Electricity generation", "TWh"): "Generation (TWh)",
+    ("Electricity generation", "%"): "Share of generation (%)",
+    ("Electricity imports", "TWh"): "Generation (TWh)",
+    ("Power sector emissions", "mtCO2"): "Emissions (MtCO2e)",
+    ("Power sector emissions", "%"): "Share of emissions (%)",
+    ("Capacity", "GW"): "Capacity (GW)",
+}
+
+
+# Years that the new yearly file gives with only a part of the sources, so that its total is no total: Germany has
+# only gas for 1985 to 1989 (total 38.58 TWh in 1989, 542.26 TWh in 1990; edition of 2026-12-01). Ember's method
+# paper v1.6 takes German gas and solar from another publisher than the rest. (code, first full
+# year, the source whose absence shows it): such a year is left out while that source has no row. All
+# other places were looked at on 2026-12-24; no other large source begins later than its total.
+RELEASE_INCOMPLETE = (("DEU", 1990, "Coal"),)
+
+
+def _without_incomplete(df: pd.DataFrame) -> pd.DataFrame:
+    if "Year" not in df.columns:
+        return df
+    drop = pd.Series(False, index=df.index)
+    for code, first, need in RELEASE_INCOMPLETE:
+        early = (df["ISO 3 code"] == code) & (df["Year"] < first)
+        full = set(df.loc[early & (df["Electricity source"] == need), "Year"])
+        out = early & ~df["Year"].isin(full)
+        if out.any():
+            print(f"[ember] {code}: years {sorted(int(y) for y in set(df.loc[out, 'Year']))} left out, the new file has no "
+                  f"{need} row for them, so the total is not complete", flush=True)
+        drop |= out
+    return df[~drop]
+
+
+def release_measures(df: pd.DataFrame, held) -> dict:
+    """RELEASE_METRICS and each other measure that our file holds and the new file has under the same name.
+
+    `held`: the measures "Category|Subcategory|Variable|Unit" of the stored file. Without the others, one stored
+    file would carry two editions: a new total beside the old coal. A name that does not match is left out."""
+    out = dict(RELEASE_METRICS)
+    names = {str(s).casefold(): s for s in df["Electricity source"].dropna().unique()}
+    for m in sorted(held):
+        dims = tuple(m.split("|"))
+        if len(dims) != 4 or dims in out:
+            continue
+        src, col = names.get(dims[2].casefold()), RELEASE_COLUMNS.get((dims[0], dims[3]))
+        if src is not None and col in df.columns:
+            out[dims] = (src, col)
+    return out
+
+
+def release_to_long(df: pd.DataFrame, measures: Optional[dict] = None) -> list[dict]:
+    """The rows of a wide release file under the series_key values of the old long-format file.
+
+    All areas, the measures of `measures` (release_measures). The key is made by parse_long_release itself. A missing
+    column or a second row for one (area, source, period) raises: a guess here would change a public series."""
+    datecol = "Year" if "Year" in df.columns else "Date"
+    need = ["Area", "ISO 3 code", datecol, "Electricity source"] + sorted({c for _s2, c in RELEASE_METRICS.values()})
+    missing = [c for c in need if c not in df.columns]
+    if missing:
+        raise ValueError(f"release file without column(s) {missing}")
+    if df.duplicated(["Area", "ISO 3 code", datecol, "Electricity source"]).any():
+        raise ValueError("release file with two rows for one area, source and period")
+    df = _without_incomplete(df)
+    parts = []
+    for (cat, sub, var, unit), (src, col) in (measures or RELEASE_METRICS).items():
+        sel = df[df["Electricity source"] == src]
+        parts.append(pd.DataFrame({
+            "Area": sel["Area"], "ISO 3 code": sel["ISO 3 code"], datecol: sel[datecol], "Category": cat,
+            "Subcategory": sub, "Variable": var, "Unit": unit, "Value": sel[col]}))
+    return parse_long_release(pd.concat(parts, ignore_index=True), ["Area", "ISO 3 code"], datecol,
+                              datecol == "Year")
+
+
+def notice_address(df) -> Optional[str]:
+    """None for a data file. For a file that Ember replaced by a notice: the new address ("" when it gives none)."""
+    cols = [str(c).strip().lower() for c in getattr(df, "columns", ())]
+    if not cols:
+        return None
+    cells = [_s(v) for r in df.head(5).itertuples(index=False, name=None) for v in r] if len(df) <= 5 else []
+    text = " ".join([str(c) for c in df.columns] + cells)
+    if "new_url" not in cols and not re.search(r"no longer (updated|maintained|available)", text, re.I):
+        return None
+    if "new_url" in cols and len(df):
+        addr = _s(df.iloc[0, cols.index("new_url")])
+        if addr:
+            return addr
+    m = re.search(r"(https?://)?[\w.-]+/[^\s\"',]+\.csv", text)
+    return m.group(0) if m else ""
+
+
+# Where Ember serves the objects of the bucket. A notice may name either; we always read from the bucket.
+OBJECT_ROOTS = ("https://files.ember-energy.org/", GCS_OBJ)
+
+
+def notice_object(addr: str) -> str:
+    """The object name that a notice names, or "" when the address is not a CSV of Ember's own two hosts."""
+    for root in OBJECT_ROOTS:
+        if (addr or "").startswith(root):
+            name = addr[len(root):]
+            return name if name.startswith(PREFIX) and name.lower().endswith(".csv") else ""
+    return ""
+
+
 # Column-name fragments that denote IDENTIFIERS / coordinates / codes, never
 # measurements. Used to keep the generic melters honest (a KPLER port id or a
 # latitude is not an observation).

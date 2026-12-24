@@ -90,6 +90,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import MERGE_NOTE, Result
+from ._table_width import Narrow, Width
 from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after, sane_since,
                       save_rotation, structural_on_zero_rows)
 
@@ -446,6 +447,15 @@ def _max_by_table(parquet_path: str) -> dict[str, dt.date]:
     return _table_stats(parquet_path)[0]
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
+def _prefix_of(sk: str) -> str:
+    """The table prefix of a series key: everything up to and including the ".PX"/".px" leaf token."""
+    cut = sk.lower().find(".px")
+    return sk[: cut + 3] if cut != -1 else sk.split(":")[0]
+
+
 def _table_stats(parquet_path: str):
     """({table prefix: max obs_date}, {table prefix: stored row count}) in one read of the file.
     The row count sizes the growth bounds (GROWTH_*)."""
@@ -458,19 +468,20 @@ def _table_stats(parquet_path: str):
         return out, rows
     keys = t.column("series_key").to_pylist()
     dates = t.column("obs_date").to_pylist()
+    last: dict[str, dt.date] = {}
     for sk, d in zip(keys, dates):
         if d is None or sk is None:
             continue
         if isinstance(d, dt.datetime):
             d = d.date()
-        # table prefix = everything up to and including the ".PX"/".px" leaf token.
-        low = sk.lower()
-        cut = low.find(".px")
-        pref = sk[: cut + 3] if cut != -1 else sk.split(":")[0]
+        pref = _prefix_of(sk)
         rows[pref] += 1
         prev = out.get(pref)
         if prev is None or d > prev:
             out[pref] = d
+        if (sk not in last or d > last[sk]) and sane_since(d) is not None:
+            last[sk] = d
+    _WIDTH.read(last, _prefix_of, out)
     return out, rows
 
 
@@ -840,7 +851,8 @@ def _compare_subject(path, fetched, stored_rows):
     at_or_below = []
     for t, d in zip(J.column("tbl").to_pylist(), J.column("obs_date").to_pylist()):
         sm = smax.get(t)
-        at_or_below.append(bool(fetched[t].get("tail_grain_changed")) or (sm is not None and d <= sm))
+        at_or_below.append(d not in fetched[t].get("older", ())
+                           and (bool(fetched[t].get("tail_grain_changed")) or (sm is not None and d <= sm)))
     bounded = pc.and_(pc.and_(added_m, is_new_series), pa.array(at_or_below, pa.bool_()))
     n_added_new = _count_by(bounded)
 
@@ -870,6 +882,10 @@ def _compare_subject(path, fetched, stored_rows):
     if hold_new:
         in_h = pc.is_in(tblcol, value_set=pa.array(sorted(hold_new), pa.string()))
         keep = pc.and_(keep, pc.invert(pc.and_(in_h, bounded)))
+        # ALL periods of these series stay out together (Round 246): a series with its past and without its newest period, or
+        # the other way round, is a hole that no pass finds again. A table held in one series keeps main's rule for a new month.
+        whole = pc.is_in(tblcol, value_set=pa.array(sorted(t for t in hold_new if fetched[t].get("together")), pa.string()))
+        keep = pc.and_(keep, pc.invert(pc.and_(whole, is_new_series)))
     if hold_rev:
         in_h = pc.is_in(tblcol, value_set=pa.array(sorted(hold_rev), pa.string()))
         keep = pc.and_(keep, pc.invert(pc.and_(pc.and_(pc.and_(in_h, added_m),
@@ -1038,6 +1054,7 @@ def update(unit, since) -> Result:
     # is the per-table long-cadence gate (queue #92), and this run is its measurement.
     budget_min = float(os.environ.get("STAT_ESTONIA_BUDGET_MIN", "18"))
     dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = dl
     subjects = rotate_after(sorted(by_subject), load_rotation(out_dir))
     stopped_early = False
     last_subj = ""
@@ -1265,6 +1282,26 @@ def update(unit, since) -> Result:
                 tally.empty_unit(tpath)    # no time dim, or nothing at/after the stored max
                 time.sleep(RATE)
                 continue
+            # the request of all its parts, in one query
+            whole = [{"code": q["code"], "selection": {"filter": "item", "values":
+                      [c for part in plan["queries"] for x in part if x["code"] == q["code"]
+                       for c in x["selection"]["values"]] if q["code"] == plan["tcode"]
+                      else q["selection"]["values"]}} for q in plan["queries"][0]]
+            _WIDTH.remember(prefix, whole, meta["variables"], plan["tcode"], ing.parse_date, ing.MAX_CELLS)
+            if plan["grain"] == "aggregate":
+                # This request leaves values out. A table that holds more series than it takes goes on whole, and so does
+                # a table of which nothing is stored.
+                try:
+                    parts = _WIDTH.plan(prefix, whole, meta["variables"], plan["tcode"], ing.parse_date, ing.MAX_CELLS)
+                except Narrow as e:
+                    e.book(tally)
+                    time.sleep(RATE)
+                    continue
+                if parts[0] is not whole:
+                    plan["queries"], plan["grain"] = parts, "full"
+                    plan["dates"] = {ing.parse_date(c) for part in parts for x in part if x["code"] == plan["tcode"]
+                                     for c in x["selection"]["values"]}
+            _WIDTH.book(tally, prefix)
             is_rev = rev_floor is not None and plan["n_rev"] > 0
             req_tables[plan["grain"]] += 1
             req_d1 += int(bool(plan["d1"]))
@@ -1290,11 +1327,12 @@ def update(unit, since) -> Result:
                 if not resp or not isinstance(resp, dict):
                     outcome = "rejected"
                     break
-                resps.append(resp)
                 # 4) parse with the ingester's parser (identical keys/dates as bulk ingest).
                 # Thread the AUTHORITATIVE PxWeb `time: true` flag so the shared value-first
                 # resolver locks onto it; None (Estonia omits it on some tables) -> value-first.
                 rows.extend(ing.parse_jsonstat2(resp, prefix, meta_time_code))
+                resps.append(None if rows else resp)     # the answer itself is read again only when nothing was parsed
+                resp = None
                 if qi + 1 < len(plan["queries"]):
                     time.sleep(RATE)
             if is_rev:
@@ -1326,6 +1364,10 @@ def update(unit, since) -> Result:
                     rev_dirty = True
                 time.sleep(RATE)
                 continue
+            if outcome == "rejected" and (no := _WIDTH.refused(prefix, len(resps) + 1)):
+                no.book(tally)
+                time.sleep(RATE)
+                continue
             if outcome == "rejected":
                 tally.missing_unit(SOURCE, tpath, "query refused (HTTP 400 or 403)", held=prefix in stored,
                                    refused=True)
@@ -1337,6 +1379,13 @@ def update(unit, since) -> Result:
                 time.sleep(RATE)
                 continue
 
+            if why := _pxweb.time_in_key(rows, tpath, meta_time_code):
+                tally.transient_unit(why)
+                if is_rev:
+                    rev_state[tpath] = {"at": today.isoformat(), "outcome": "refused"}
+                    rev_dirty = True
+                time.sleep(RATE)
+                continue
             if not rows:
                 # 200 with a real body but 0 parsed rows. Classify via the shared PxWeb
                 # rule (identical to statfin/hagstofa; MISTAKES R25): a STRUCTURAL break is
@@ -1380,6 +1429,24 @@ def update(unit, since) -> Result:
                 if seen_n[tok] > 1:
                     continue
                 kept.append((key, d, v))
+
+            def _old(q, _url=url, _prefix=prefix, _mtc=meta_time_code):
+                time.sleep(RATE)
+                got = _post_data(sess, _url, {"query": q, "response": {"format": "json-stat2"}})
+                return ing.parse_jsonstat2(got, _prefix, _mtc) if isinstance(got, dict) else None
+            # More new series than the growth bound allows: _compare_subject withholds them, so their past is not asked.
+            known = set(_WIDTH.all.get(prefix, ()))
+            over = bool(known) and stored_max is not None and sum(
+                1 for k, d, _ in kept if k not in known and (plan["tail_grain_changed"] or d <= stored_max)
+            ) > max(GROWTH_MIN_ROWS, stored_rows.get(prefix, 0) * GROWTH_PCT / 100)
+            try:
+                behind = {(k, d.date() if isinstance(d, dt.datetime) else d): v for k, d, v in
+                          (() if over or _WIDTH.held.get(prefix, 0) == 1 else _WIDTH.older(prefix, kept, _old))}   # one series: withheld below
+            except Narrow as e:
+                e.book(tally)
+                time.sleep(RATE)
+                continue
+            kept += [(k, d, v) for (k, d), v in behind.items() if (k, d) not in seen_n]
             if not kept:
                 tally.empty_unit(tpath)    # parsed rows, none dated in what was asked
                 print(f"[{SOURCE}] {tpath}: {len(rows)} parsed row(s), none dated in what was asked",
@@ -1393,7 +1460,10 @@ def update(unit, since) -> Result:
                                "dup_fetched": sum(c - 1 for c in seen_n.values()),
                                "path": tpath, "n_outside": n_outside, "grain": plan["grain"],
                                "chunks": len(plan["queries"]),
-                               "tail_grain_changed": plan["tail_grain_changed"]}
+                               "tail_grain_changed": plan["tail_grain_changed"],
+                               "together": len(known) > 1,
+                               "older": {d for _, d in behind}}       # asked on purpose: not counted for the growth bound
+            rows = seen_n = behind = None      # large table: not held beside `kept` in the comparison below
             if is_rev:
                 rev_tables.add(prefix)
             time.sleep(RATE)

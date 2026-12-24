@@ -135,9 +135,11 @@ def test_a_unit_that_ran_refreshes_the_dates_in_its_own_turn(live, capsys):
 
 def test_before_t0_a_pass_reads_no_date_and_writes_none(live, monkeypatch):
     monkeypatch.setattr(cd, "active", lambda: False)
-    monkeypatch.setattr(cd, "span", lambda body: pytest.fail("a date was read before T0"))
+    read = []
+    monkeypatch.setattr(cd, "span", lambda *a, **k: read.append(a) or (None, None, cd.NO_VALUE))
     live.seed(SRC, _ids(3))
     live.run()
+    assert not read, "a date was read before T0"
     assert len(live.blob.keys) == 3 and set(_dates(live.db).values()) == {OLD}
 
 
@@ -206,6 +208,103 @@ def test_a_state_that_cannot_be_written_keeps_the_dates_in_memory(live, monkeypa
     monkeypatch.setattr(live.state, "book_coverage", real)
     cd.flush(live.state, live.db)
     assert _dates(live.db)[_ids(1)[0]] == ("2026-01-01", "2026-01-01") and cd._noted == {}
+
+
+# ---- who keeps the dates: one test for each kind of caller -----------------------------------------------------
+
+def test_a_caller_without_a_store_is_refused_before_the_first_put(live):
+    """A tool that calls derive_and_put after T0 and binds nothing: book() said True and every date was lost."""
+    with pytest.raises(RuntimeError, match="no state store is bound"):
+        derive.derive_and_put(_ids(2), live.blob)
+    assert live.blob.keys == [] and cd._noted == {}
+
+
+def test_a_caller_with_a_closed_store_is_refused_before_the_first_put(live, tmp_path):
+    old = StateStore(str(tmp_path / "earlier.db"))
+    cd.bind(old)
+    old.close()
+    with pytest.raises(RuntimeError, match="cannot be used"):
+        derive.derive_and_put(_ids(2), live.blob)
+    assert live.blob.keys == []
+
+
+def test_a_caller_that_says_not_kept_publishes_and_owes_nothing(live):
+    cd.bind(cd.NOT_KEPT)
+    assert derive.derive_and_put(_ids(2), live.blob)["put"] == 2 and len(live.blob.keys) == 2
+    assert cd._noted == {} and cd.book() is True and live.state.coverage_owed() == {}
+    cd._noted["zz:A"] = (*OLD, None)                               # noted before the caller said it
+    assert cd.book() is True and cd._noted == {}
+
+
+def test_before_t0_a_caller_needs_no_store(live, monkeypatch):
+    monkeypatch.setattr(cd, "active", lambda: False)
+    assert derive.derive_and_put(_ids(2), live.blob)["put"] == 2 and cd._noted == {}
+
+
+def test_book_answers_false_and_keeps_the_dates_when_no_store_can_take_them(live, tmp_path, capsys):
+    """A caller that uses note() and book() itself, as the usda batch does: it asks book() before it goes on."""
+    a = _ids(1)[0]
+    assert cd.book() is True, "nothing waits"
+    cd.note(a, b"obs_date\n2026-01-01\n")
+    assert cd.book(2) is True, "fewer than at_least wait: nothing to do yet"
+    assert cd.book() is False and "NOT booked" in capsys.readouterr().out and set(cd._noted) == {a}
+    old = StateStore(str(tmp_path / "earlier.db"))
+    cd.bind(old)
+    old.close()
+    assert cd.book() is False and set(cd._noted) == {a}
+    cd.bind(live.state)
+    assert cd.book() is True and cd._noted == {} and set(live.state.coverage_owed()) == {a}
+
+
+def _pass_that_ends_with_a_dead_state(live, how):
+    """The last booking of the pass fails, so the date is only in memory when the pass ends."""
+    @cd.of_a_pass
+    def run():
+        cd.bind(live.state)
+        cd.note(_ids(1)[0], b"obs_date\n2026-01-01\n")
+        live.state.close()                                               # the planted fault
+        cd.flush(live.state, live.db)
+        assert _ids(1)[0] in cd._noted, "the control: it is in memory only"
+        if how == "raises":
+            raise KeyError("of the pass")
+        return "result"
+    return run
+
+
+@pytest.mark.parametrize("how", ["ends", "raises"])
+def test_a_closed_state_at_the_last_booking_loses_no_date(live, capsys, how):
+    run = _pass_that_ends_with_a_dead_state(live, how)
+    if how == "raises":
+        with pytest.raises(KeyError):
+            run()
+    else:
+        assert run() == "result"
+    assert "booked with a new connection" in capsys.readouterr().out and cd._store is None and cd._noted == {}
+    again = StateStore(live.state.path)
+    try:
+        assert again.coverage_owed() == {_ids(1)[0]: ("2026-01-01", "2026-01-01")}
+        cd.flush(again, live.db)                                         # the next pass pays it
+    finally:
+        again.close()
+    assert _dates(live.db)[_ids(1)[0]] == ("2026-01-01", "2026-01-01")
+
+
+@pytest.mark.parametrize("how, end", [("ends", SystemExit), ("raises", KeyError)])
+def test_dates_that_no_connection_can_book_fail_the_pass_and_are_named(live, monkeypatch, capsys, how, end):
+    def no(*a):
+        raise sqlite3.OperationalError("disk full")
+    monkeypatch.setattr(StateStore, "book_coverage", no)
+    with pytest.raises(end):
+        _pass_that_ends_with_a_dead_state(live, how)()
+    said = capsys.readouterr().out
+    assert f"LOST {_ids(1)[0]}" in said and "disk full" in said and "repair_catalogue_dates.py" in said
+    assert cd._store is None and cd._noted == {}
+
+
+def test_a_real_pass_lets_its_store_go(live):
+    """An earlier test closed the store of its pass; the next booking in this process met it (GitHub, PR 477)."""
+    live.run()
+    assert cd._store is None and orchestrate.run_once.__wrapped__
 
 
 def test_a_newer_csv_wins_over_an_owed_date(live):

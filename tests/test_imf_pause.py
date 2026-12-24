@@ -33,7 +33,7 @@ from updater.state import StateStore  # noqa: E402
 FETCHERS = os.path.join(ROOT, "updater", "strategies", "fetchers")
 SOURCES = registry.load()["sources"]
 BY_ID = {e["source_id"]: e for e in SOURCES}
-REASON = "updates are on hold until the IMF confirms its terms for automatic downloads"
+REASON = "updates are on hold by our decision"
 IMF_IDS = {s for s in BY_ID if s.startswith("imf_")}
 # Modules through which a fetcher reaches an IMF host without naming the host itself.
 IMF_MODULES = re.compile(r"_imf_direct|ingest_imf|catalog_imf|imf_crosswalk")
@@ -145,6 +145,18 @@ def test_the_site_says_paused_with_the_reason():
     assert not REASON.endswith("."), "the site adds the final period"
 
 
+def test_the_committed_pages_say_paused_and_up_to_which_date():
+    """2026-12-24: 49 of the 50 pages still said "live - this database is on the daily update run"."""
+    site = os.path.join(ROOT, "catalog", "site")
+    for sid in sorted(IMF_IDS):
+        with open(os.path.join(site, sid + ".html"), encoding="utf-8") as fh:
+            page = fh.read()
+        end = re.search(r'Temporal coverage</div><div class="mval">[\d-]+ – ([\d-]{10})</div>', page).group(1)
+        row = re.search(r"<dt>Automated refresh</dt><dd>(.*?)</dd>", page).group(1)
+        assert row.startswith(f"<strong>paused</strong> &mdash; {REASON}. The data here goes up to {end}"), (sid, row)
+        assert "daily update run" not in page, sid
+
+
 # ------------------------------------------------------------------ 4. shown, and never red
 
 def _seed(tmp_path):
@@ -179,7 +191,7 @@ def test_a_live_source_is_never_silenced_by_paused(entry, want):
     assert health.paused_reason(entry) == want
 
 
-def test_both_report_bodies_name_the_pause_and_no_count_holds_a_paused_source(tmp_path, monkeypatch, capsys):
+def test_both_report_bodies_name_the_pause_and_no_count_holds_a_paused_source(tmp_path, monkeypatch, capsys, healthy_values):
     from updater import send_digest as sd
     import core.status_mail as sm
     db = tmp_path / "state.db"

@@ -318,7 +318,8 @@ def build_store(root: str) -> None:
     # _resolve_bls: filename is bls_id[:2].lower() -> 'cu', key column `series_id`.
     pq.write_table(pa.table({"series_id": [BLS_NATIVE] * 3,
                             "obs_date": ["2026-01-01", "2026-02-01", "2026-03-01"],
-                            "value": [300.1, 301.2, 302.3]}),
+                            "value": [300.1, 301.2, 302.3],
+                            "period": ["M01", "M02", "M03"]}),       # every stored bls file has this column
                    os.path.join(bls_dir, "cu.parquet"))
     # _resolve_oecd: ONE dataflow file per indicator, key column `series_key`, exact match.
     pq.write_table(pa.table({"series_key": [OECD_NATIVE] * 3,

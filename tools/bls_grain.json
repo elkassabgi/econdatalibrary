@@ -1,0 +1,379 @@
+{
+ "_about": [
+  "The public grain of each bls survey (tools/bls_publish.py). A person changes this file; a tool never does: the grain is part of the public ids.",
+  "decided=false: not public yet. Set it to true after tools/bls_count.py has shown the size. true alone publishes nothing: a dry run and a title check come next (tools/bls_publish.py catalogue). table needs prefix: 0 = one file, n = one file for each first n characters of the id.",
+  "Name EVERY survey of the store here before T0, from the list that tools/bls_count.py writes. After T0 a survey that is not named is an alarm on every pass (exit 3); a named one with decided=false is not.",
+  "single (table surveys only): the series whose id starts with one of these heads are single series too; the tables stay complete. It needs note, which users read in the titles of the tables.",
+  "name_from (table surveys only): the code column of <survey>.series whose text names each table, for example the state. No text, no row. name_also: a second column, for the tables of a place that has more than one (oe: the industries of the national tables).",
+  "Grain and prefix come from the count of 2026-12-24, with two changes: is has prefix 9 (128 tables instead of 24455 small ones), cx is single series (179043). la has 33985 series, so it is single series.",
+  "pd is table: 17149 of its 17439 ids contain \"#\" (PDU1011#), which cannot be in a public id. oe 15 and wm 10: one year of the largest table is 42910 and 7689 rows, so a table fits one Excel sheet for more than ten years. la: its averages are split by the first 7 characters (435 files, at most 70696 rows).",
+  "ca and cb have no prefix yet, so they cannot be decided. The first dry run in a staging folder shows if BLS gives words for characters 4 to 8 of their ids: with words 8 (21894 and 21223 tables, room for more than 30 years), without words 7 (3467 and 2908 tables, room for about 6 years).",
+  "Never change grain or prefix after a survey is public: ids would disappear.",
+  "The 68 two-letter folders of https://download.bls.gov/pub/time.series/ on 2026-12-23, more than the store holds. Names: overview.txt there, https://www.bls.gov/help/hlpforma.htm, or <survey>.txt in the folder. kx and xx: BLS gives no name in the first two. grain null: tools/bls_count.py proposes it."
+ ],
+ "surveys": {
+  "cu": {
+   "decided": false,
+   "grain": "series",
+   "name": "Consumer Price Index - All Urban Consumers"
+  },
+  "cw": {
+   "decided": false,
+   "grain": "series",
+   "name": "Consumer Price Index - Urban Wage Earners and Clerical Workers"
+  },
+  "wp": {
+   "decided": false,
+   "grain": "series",
+   "name": "Producer Price Index - Commodities"
+  },
+  "ce": {
+   "decided": false,
+   "grain": "series",
+   "name": "Employment, Hours, and Earnings - National"
+  },
+  "ln": {
+   "decided": false,
+   "grain": "series",
+   "name": "Labor Force Statistics from the Current Population Survey"
+  },
+  "jt": {
+   "decided": false,
+   "grain": "series",
+   "name": "Job Openings and Labor Turnover Survey"
+  },
+  "pr": {
+   "decided": false,
+   "grain": "series",
+   "name": "Major Sector Productivity and Costs"
+  },
+  "la": {
+   "decided": false,
+   "grain": "series",
+   "name": "Local Area Unemployment Statistics",
+   "other_prefix": 7
+  },
+  "ch": {
+   "decided": false,
+   "grain": "table",
+   "name": "Nonfatal cases involving days away from work: selected characteristics",
+   "prefix": 7
+  },
+  "cb": {
+   "decided": false,
+   "grain": "table",
+   "name": "Biennial Nonfatal Occupational Injuries and Illnesses - characteristics data (cb)",
+   "prefix": null
+  },
+  "ca": {
+   "decided": false,
+   "grain": "table",
+   "name": "Biennial Nonfatal Case and Demographic numbers and rates: selected characteristics (2023-2024 forward)",
+   "prefix": null
+  },
+  "nw": {
+   "decided": false,
+   "grain": "table",
+   "name": "National Compensation Survey (NAICS)",
+   "prefix": 14
+  },
+  "ap": {
+   "decided": false,
+   "grain": "series",
+   "name": "Average Price Data"
+  },
+  "bd": {
+   "decided": false,
+   "grain": "series",
+   "name": "Business Employment Dynamics"
+  },
+  "bg": {
+   "decided": false,
+   "grain": "series",
+   "name": "Collective Bargaining-State and Local Government"
+  },
+  "bp": {
+   "decided": false,
+   "grain": "series",
+   "name": "Collective Bargaining-Private Sector"
+  },
+  "cc": {
+   "decided": false,
+   "grain": "series",
+   "name": "Employer Costs for Employee Compensation (SIC 1986-2003)"
+  },
+  "cd": {
+   "decided": false,
+   "grain": "table",
+   "name": "Occupational Injuries and Illness - Characteristics Data (SIC)",
+   "prefix": 4
+  },
+  "cf": {
+   "decided": false,
+   "grain": "series",
+   "name": "Census of Fatal Occupational Injuries (1992-2002)"
+  },
+  "ci": {
+   "decided": false,
+   "grain": "series",
+   "name": "Employment Cost Index (NAICS)"
+  },
+  "cm": {
+   "decided": false,
+   "grain": "series",
+   "name": "Employer Costs for Employee Compensation (NAICS)"
+  },
+  "cs": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupational Injuries and Illnesses - Characteristics Data"
+  },
+  "cx": {
+   "decided": false,
+   "grain": "series",
+   "name": "Consumer Expenditure Survey"
+  },
+  "eb": {
+   "decided": false,
+   "grain": "table",
+   "name": "Employee Benefits Survey (1979 - 2006)",
+   "prefix": 0
+  },
+  "ec": {
+   "decided": false,
+   "grain": "series",
+   "name": "Employment Cost Index (SIC 1975 - 2005)"
+  },
+  "ee": {
+   "decided": false,
+   "grain": "series",
+   "name": "Employment, Hours, and Earnings-National (SIC)"
+  },
+  "ei": {
+   "decided": false,
+   "grain": "series",
+   "name": "Import/Export Price Indexes"
+  },
+  "ep": {
+   "decided": false,
+   "grain": "table",
+   "name": "Employment Projections",
+   "prefix": 0
+  },
+  "fa": {
+   "decided": false,
+   "grain": "table",
+   "name": "Census of Fatal Occupational Injuries (2023 forward)",
+   "prefix": 4
+  },
+  "fi": {
+   "decided": false,
+   "grain": "table",
+   "name": "Census of Fatal Occupational Injuries (FI)",
+   "prefix": 4
+  },
+  "fm": {
+   "decided": false,
+   "grain": "series",
+   "name": "Marital and Family Labor Force Statistics"
+  },
+  "fw": {
+   "decided": false,
+   "grain": "table",
+   "name": "Census of Fatal Occupational Injuries (FW)",
+   "prefix": 6
+  },
+  "gg": {
+   "decided": false,
+   "grain": "table",
+   "name": "Green Goods and Services",
+   "prefix": 0
+  },
+  "gp": {
+   "decided": false,
+   "grain": "series",
+   "name": "Geographic Profile"
+  },
+  "hc": {
+   "decided": false,
+   "grain": "table",
+   "name": "Occupational Injuries and Illness - Characteristics Data (NAICS)",
+   "prefix": 0
+  },
+  "hs": {
+   "decided": false,
+   "grain": "series",
+   "name": "Occupational Injury and Illness Rates (based on 1972 SIC codes)"
+  },
+  "ii": {
+   "decided": false,
+   "grain": "table",
+   "name": "Occupational Injuries and Illnesses Industry Data",
+   "prefix": 8
+  },
+  "in": {
+   "decided": false,
+   "grain": "series",
+   "name": "International Labor Statistics"
+  },
+  "ip": {
+   "decided": false,
+   "grain": "series",
+   "name": "Industry Productivity"
+  },
+  "is": {
+   "decided": false,
+   "grain": "table",
+   "name": "Occupational Injuries and Illnesses - industry data (2014 forward)",
+   "prefix": 9
+  },
+  "jl": {
+   "decided": false,
+   "grain": "series",
+   "name": "Job Openings and Labor Turnover Survey (SIC)"
+  },
+  "kv": {
+   "decided": false,
+   "grain": "series",
+   "name": "CPS Veterans Supplement"
+  },
+  "kx": {
+   "decided": false,
+   "grain": null,
+   "name": null
+  },
+  "le": {
+   "decided": false,
+   "grain": "series",
+   "name": "Weekly and Hourly Earnings Data from the Current Population Survey"
+  },
+  "li": {
+   "decided": false,
+   "grain": "series",
+   "name": "Department Store Inventory Price Index"
+  },
+  "lu": {
+   "decided": false,
+   "grain": "series",
+   "name": "Union Affiliation Data from the Current Population Survey"
+  },
+  "ml": {
+   "decided": false,
+   "grain": "series",
+   "name": "Mass Layoff Statistics"
+  },
+  "mp": {
+   "decided": false,
+   "grain": "series",
+   "name": "Major Sector Total Factor Productivity"
+  },
+  "mu": {
+   "decided": false,
+   "grain": "series",
+   "name": "Consumer Price Index-All Urban Consumers (Old Series)"
+  },
+  "mw": {
+   "decided": false,
+   "grain": "series",
+   "name": "Consumer Price Index-Urban Wage Earners and Clerical Workers (Old Series)"
+  },
+  "nb": {
+   "decided": false,
+   "grain": "series",
+   "name": "National Compensation Survey"
+  },
+  "nc": {
+   "decided": false,
+   "grain": null,
+   "name": "National Compensation Survey (SIC 1997-2006)"
+  },
+  "nd": {
+   "decided": false,
+   "grain": "series",
+   "name": "Producer Price Index Revision-Discontinued Series (NAICS)"
+  },
+  "oa": {
+   "decided": false,
+   "grain": null,
+   "name": "Occupational Requirements Survey - Second Wave"
+  },
+  "oe": {
+   "decided": false,
+   "grain": "table",
+   "name": "Occupation Employment Statistics",
+   "prefix": 15,
+   "name_from": "area_code",
+   "name_also": "industry_code"
+  },
+  "or": {
+   "decided": false,
+   "grain": "table",
+   "name": "Occupational Requirements Survey",
+   "prefix": 0
+  },
+  "pc": {
+   "decided": false,
+   "grain": "series",
+   "name": "Producer Price Index Revision-Current Series"
+  },
+  "pd": {
+   "decided": false,
+   "grain": "table",
+   "name": "Producer Price Index Revision-Discontinued Series (SIC)",
+   "prefix": 5
+  },
+  "sa": {
+   "decided": false,
+   "grain": "series",
+   "name": "State and Area Employment, Hours, and Earnings (SIC)"
+  },
+  "sh": {
+   "decided": false,
+   "grain": "series",
+   "name": "Occupational Injury and Illness Rates (based on 1987 SIC codes)"
+  },
+  "si": {
+   "decided": false,
+   "grain": "table",
+   "name": "Occupational Injury and Illness Rates (2002 data)",
+   "prefix": 0
+  },
+  "sm": {
+   "decided": false,
+   "grain": "series",
+   "name": "State and Area Employment, Hours, and Earnings (NAICS)"
+  },
+  "su": {
+   "decided": false,
+   "grain": "series",
+   "name": "Chained CPI-All Urban Consumers"
+  },
+  "tu": {
+   "decided": false,
+   "grain": "series",
+   "name": "American Time Use Survey"
+  },
+  "wd": {
+   "decided": false,
+   "grain": "series",
+   "name": "Producer Price Index Commodity - Discontinued Series"
+  },
+  "wm": {
+   "decided": false,
+   "grain": "table",
+   "name": "Modeled Wage Estimates",
+   "prefix": 10,
+   "name_from": "area_code"
+  },
+  "ws": {
+   "decided": false,
+   "grain": "series",
+   "name": "Work Stoppage Data"
+  },
+  "xx": {
+   "decided": false,
+   "grain": null,
+   "name": null
+  }
+ }
+}

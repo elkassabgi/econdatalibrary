@@ -37,7 +37,8 @@ HONEST STATUS (Tally + finalize):
     added_unit(n)     rows merged / a 200 that parsed rows for a new period
     empty_unit()      no time code >= stored max (quiet), or a new-table full fetch
                       that legitimately returned no usable rows / 400 too-large after
-                      backing off, or a 400/404 (table gone from data endpoint)
+                      backing off, or a refused query for a table with no stored rows
+    missing_unit()    a refused query (400/403/404) for a table that we hold -> named, partial
     transient_unit()  timeout / 5xx / 429 / network on the meta GET or data POST
     structural_unit() a 200 whose JSON-stat2 envelope is present but parses 0 rows
                       from a non-trivial selection (schema/structural break)
@@ -62,6 +63,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
+from ._table_width import Narrow, Width
 from ._common import (Deadline, Tally, finalize, load_rotation, parse_retry_after_s,
                       rotate_after, sane_since, save_rotation,
                       structural_on_zero_rows)
@@ -415,6 +417,15 @@ def _build_query(variables, since_max: dt.date | None):
     return query_vars, n_time
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
+def _code_date(var):
+    """time code -> date: from the code, else from the label at the same place (as _build_query reads it)."""
+    text = dict(zip(var.get("values") or [], var.get("valueTexts") or []))
+    return lambda c: parse_date(str(c)) or parse_date(str(text.get(c, "")))
+
+
 def _dbid_max(path: str) -> dict[str, dt.date]:
     """Per-dbid max obs_date, parsed from series_key prefix 'BFS:{dbid}:...'."""
     out: dict[str, dt.date] = {}
@@ -425,6 +436,7 @@ def _dbid_max(path: str) -> dict[str, dt.date]:
         return out
     ks = t.column("series_key").to_pylist()
     ds = t.column("obs_date").to_pylist()
+    last: dict[str, dt.date] = {}
     for k, d in zip(ks, ds):
         if d is None or ":" not in k:
             continue
@@ -434,6 +446,9 @@ def _dbid_max(path: str) -> dict[str, dt.date]:
         prev = out.get(db)
         if prev is None or d > prev:
             out[db] = d
+        if (k not in last or d > last[k]) and sane_since(d) is not None:
+            last[k] = d
+    _WIDTH.read(last, lambda k: k.split(":")[1], out)
     return out
 
 
@@ -455,6 +470,7 @@ def update(unit, since) -> Result:
 
     budget_min = _budget_min()
     dl = Deadline(minutes=budget_min)                   # wall clock for the whole pass
+    _WIDTH.deadline = dl
     sess = requests.Session()
     sess._bfs_ra_left = _retry_after_pass_budget_s()   # per-pass Retry-After sleep budget
 
@@ -562,9 +578,23 @@ def update(unit, since) -> Result:
             tally.deferred_unit(f"{dbid}: not attempted, fetch budget spent")
             n_deferred += 1
             continue
-        body = {"query": query_vars, "response": {"format": "json-stat2"}}
+        meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
+        t_idx = _time_var_index(variables)
+        t_var = variables[t_idx] if t_idx is not None else {}
+
+        def _part(q, _url=url, _dbid=dbid, _mtc=meta_time_code):
+            got = _post_json(sess, _url, {"query": q, "response": {"format": "json-stat2"}})
+            time.sleep(RATE)
+            return None if got is _TOO_LARGE or got is None else parse_jsonstat2_bfs(got, f"BFS:{_dbid}", _mtc)
+
         try:
-            resp = _post_json(sess, url, body)
+            query_vars, *parts = _WIDTH.plan(dbid, query_vars, variables, t_var.get("code"), _code_date(t_var), MAX_CELLS)
+            resp = _post_json(sess, url, {"query": query_vars, "response": {"format": "json-stat2"}})
+            part_rows = [] if resp is _TOO_LARGE or resp is None else _WIDTH.more(dbid, parts, _part)
+        except Narrow as e:
+            e.book(tally)
+            time.sleep(RATE)
+            continue
         except RetryAfterStop as e:
             ra_stop = f"{dbid}: data POST stopped — {str(e)[:160]}"
             tally.transient_unit(ra_stop)
@@ -574,15 +604,24 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
             continue
         if resp is _TOO_LARGE or resp is None:
+            if no := _WIDTH.refused(dbid):
+                no.book(tally)
+                time.sleep(RATE)
+                continue
             # 403 (query too big — should be rare since aggregate branch caps cells) or
-            # 400/404 on the query: treat as legitimately empty for this run, existing
-            # data untouched. Not structural: the table still answers metadata.
-            tally.empty_unit()
+            # 400/404 on the query. Not structural: the table still answers metadata. For a
+            # table that we hold, its periods did not come: named, the pass is partial.
+            tally.missing_unit(SOURCE, dbid, "query refused (HTTP 403, too many cells)" if resp is _TOO_LARGE
+                               else "query refused (HTTP 400 or 404)", held=since_max is not None, refused=True)
             time.sleep(RATE)
             continue
 
-        meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
-        rows = parse_jsonstat2_bfs(resp, f"BFS:{dbid}", meta_time_code)
+        rows = parse_jsonstat2_bfs(resp, f"BFS:{dbid}", meta_time_code) + part_rows
+        _WIDTH.book(tally, dbid)
+        if why := _pxweb.time_in_key(rows, dbid, meta_time_code):
+            tally.transient_unit(why)
+            time.sleep(RATE)
+            continue
         if not rows:
             # 200 with a JSON-stat2 envelope but 0 parsed rows. Structural ONLY if we are
             # losing data we ALREADY serve (sane on-disk boundary + a value-bearing envelope
@@ -596,6 +635,17 @@ def update(unit, since) -> Result:
             else:
                 tally.empty_unit(f"{dbid}: nothing newer")
             time.sleep(RATE)
+            continue
+
+        try:
+            rows += _WIDTH.older(dbid, rows, _part)
+        except Narrow as e:
+            e.book(tally)
+            time.sleep(RATE)
+            continue
+        except RetryAfterStop as e:
+            ra_stop = f"{dbid}: data POST stopped — {str(e)[:160]}"
+            tally.transient_unit(ra_stop)
             continue
 
         n_added_for_dbid = 0

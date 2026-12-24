@@ -254,15 +254,16 @@ def test_ssb(here, monkeypatch, ended):
     assert "Aa1: " in res.error and "Aa0" not in res.error, "a refused query is never an ended table"
 
 
-def test_ssb_a_403_stays_as_the_fetcher_decided(here, monkeypatch):
-    """SSB answers 403 when a query is too large. _post_data prints and counts it; it is no lost table."""
+@pytest.mark.parametrize("held", [True, False])
+def test_ssb_a_403_for_a_table_that_we_hold_is_named(here, monkeypatch, held):
+    """SSB answers 403 when a query is too large. The held table did not get its newer periods: it must not stand still in silence."""
     from updater.strategies.fetchers import ssb as m
     d = here(m)
-    _store(d / "grp_Aa.parquet", ["SSB:Aa1:x"])
+    _store(d / "grp_Aa.parquet", ["SSB:Aa1:x" if held else "SSB:Aa9:x"])
     monkeypatch.setattr(m, "_load_catalog", lambda out_dir: [{"id": "Aa1"}])
     monkeypatch.setattr(m, "_group_of", lambda tid: tid[:2])
     monkeypatch.setattr(m, "_get_meta", lambda sess, tid: {
-        "variables": [{"code": "Tid", "time": True, "values": ["2024", "2025"]}]})
+        "variables": [{"code": "Tid", "time": True, "values": ["2024", "2025"] if tid == "Aa1" else ["1990"]}]})
     posted = []
 
     def _post(sess, tid, body):
@@ -270,7 +271,8 @@ def test_ssb_a_403_stays_as_the_fetcher_decided(here, monkeypatch):
         sess.forbidden.append(tid)
     monkeypatch.setattr(m, "_post_data", _post)
     res = m.update(UNIT, None)
-    assert posted == ["Aa1"] and res.status == "no_change", res.error
+    assert posted == ["Aa1"] and res.status == ("partial" if held else "no_change"), res.error
+    assert ("Aa1: HTTP 403 (too many cells) for its newer periods, stored rows kept" in res.error) is held, res.error
 
 
 def test_ssb_asks_only_the_group_with_the_lost_table_again(here, monkeypatch):
@@ -319,10 +321,11 @@ def test_stat_estonia(here, monkeypatch, ended):
     paths = ["subj/GONE.PX", "subj/REFUSED.PX", "subj/NEW.PX"]
     (d / "_catalog.json").write_text(json.dumps([{"path": p} for p in [*paths, "subj/BUSY.PX"]]), encoding="utf-8")
     _store(d / "subj.parquet", [m._table_prefix(p) + ":C=x" for p in paths[:2]])
-    monkeypatch.setattr(m, "_ingester", lambda: types.SimpleNamespace(BASE="https://x", parse_jsonstat2=None))
+    monkeypatch.setattr(m, "_ingester", lambda: types.SimpleNamespace(
+        BASE="https://x", parse_jsonstat2=None, parse_date=lambda c: dt.date(int(c), 12, 31), MAX_CELLS=1000))
     monkeypatch.setattr(m, "_get_meta", _meta_of(m, "REFUSED"))
     monkeypatch.setattr(m, "_plan_table", lambda ing, variables, stored_max, **kw: {
-        "tcode": "Tid", "queries": [[{"q": 1}]], "dates": None, "n_new": 1, "n_boundary": 0, "n_rev": 0,
+        "tcode": "Tid", "queries": [[{"code": "Tid", "selection": {"filter": "item", "values": ["2001"]}}]], "dates": None, "n_new": 1, "n_boundary": 0, "n_rev": 0,
         "grain": "full", "per_period": 1, "d1": False, "tail_grain_changed": False})
     monkeypatch.setattr(m, "_post_data", lambda sess, url, body: None)
     _names(m, ended, d, *paths)
@@ -333,7 +336,7 @@ def test_stat_slovenia(here, monkeypatch, ended):
     d = here(m)
     monkeypatch.setattr(m, "_out_dir", lambda: str(d))
     ids = ["AAA01S", "AAA02S", "AAA03S"]
-    (d / "_catalog.json").write_text(json.dumps([{"id": f"{t}.px"} for t in [*ids, "AAABUSY"]]), encoding="utf-8")
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: [f"{t}.px" for t in [*ids, "AAABUSY"]])
     _store(d / "AAA.parquet", [f"SI:{t}:C=x" for t in ids[:2]])
     monkeypatch.setattr(m, "_get_meta", _meta_of(m, "02S"))
     monkeypatch.setattr(m, "_post_query", lambda sess, tid, body: None)
@@ -552,11 +555,18 @@ def _deadline(allow):
     return types.SimpleNamespace(spent=spent, elapsed_min=lambda: 30.0, budget_min=30.0)
 
 
+def _wdi_by_api(m, monkeypatch, d):
+    """The way indicator by indicator, that a pass takes when the one file does not come."""
+    monkeypatch.setattr(m, "update", lambda unit, since: m._from_api(str(d), str(d / "worldbank_wdi.parquet"), since))
+
+
 def test_worldbank_wdi_passes_share_one_cycle(here, monkeypatch):
     """A pass that the budget stopped read ok. Now the passes complete one sweep, and then ask only what is gone."""
     from updater.strategies.fetchers import worldbank_wdi as m
     d, asked = here(m), []
+    _wdi_by_api(m, monkeypatch, d)
     _store(d / "worldbank_wdi.parquet", ["WDI:GONE:FRA"])
+    monkeypatch.setattr(m, "BATCH", 1)                       # one by one: what this test is about
     monkeypatch.setattr(m, "_country_map", lambda: {})
     monkeypatch.setattr(m, "_list_indicators", lambda: ["A", "B", "C", "GONE"])
     monkeypatch.setattr(m, "_window", lambda path, since: (2020, 2026))
@@ -577,8 +587,9 @@ def test_worldbank_wdi_passes_share_one_cycle(here, monkeypatch):
 
 def test_worldbank_wdi_a_merge_that_raises_leaves_every_indicator_owed(here, monkeypatch):
     from updater.strategies.fetchers import worldbank_wdi as m
-    here(m)
+    _wdi_by_api(m, monkeypatch, here(m))
     asked = []
+    monkeypatch.setattr(m, "BATCH", 1)                       # one by one: what this test is about
     monkeypatch.setattr(m, "_country_map", lambda: {})
     monkeypatch.setattr(m, "_list_indicators", lambda: ["A", "B"])
     monkeypatch.setattr(m, "_get_json", lambda url, params: asked.append(url.rsplit("/", 1)[1]) or [
@@ -611,8 +622,9 @@ def _after_a_refused_merge(run, m, monkeypatch, asked):
 
 def test_worldbank_wdi_a_refused_merge_of_a_part_of_the_list_marks_nothing(here, monkeypatch):
     from updater.strategies.fetchers import worldbank_wdi as m
-    here(m)
+    _wdi_by_api(m, monkeypatch, here(m))
     asked = []
+    monkeypatch.setattr(m, "BATCH", 1)                       # one by one: what this test is about
     monkeypatch.setattr(m, "_country_map", lambda: {})
     monkeypatch.setattr(m, "_list_indicators", lambda: ["A", "B", "C"])
     monkeypatch.setattr(m, "_get_json", lambda url, params: asked.append(url.rsplit("/", 1)[1]) or [
@@ -661,6 +673,32 @@ def test_damodaran_a_refused_merge_marks_nothing(here, monkeypatch):
         with pytest.raises(DefinitiveError):
             m.update(UNIT, None)
         assert asked == ["a", "b", "c"]
+
+
+def test_damodaran_a_store_with_the_old_keys_marks_nothing(here, monkeypatch):
+    """Nothing is merged then, so no workbook counts as visited: after the store is repaired each one is asked."""
+    from updater.strategies.fetchers import damodaran as m
+    d, asked = here(m), []
+    _store(d / "damodaran.parquet", ["DAMODARAN:a:EV:US"])
+    monkeypatch.setattr(m, "_ingest_mod", lambda: types.SimpleNamespace(
+        ANNUAL_DATASETS=[(n, f"http://x/{n}.xlsx", "country") for n in ("a", "b", "c")],
+        parse_dataset=lambda data, ds, url, sheets: ([f"DAMODARAN:{ds}:EV__All:US"], [dt.date(2026, 1, 1)], [2.0])))
+    monkeypatch.setattr(m.requests, "get", lambda url, **k: asked.append(url[9]) or _answer(200, b"x" * 2000))
+    with pytest.raises(DefinitiveError, match="DOUBLED"):
+        m.update(UNIT, None)
+    asked.clear()
+    _store(d / "damodaran.parquet", ["DAMODARAN:a:EV__All:US"])
+    m.update(UNIT, None)
+    assert asked == ["a", "b", "c"]
+
+
+def test_who_a_whole_pass_where_everything_is_missing_is_still_a_stop(here, monkeypatch):
+    from updater.strategies.fetchers import _who_base as m
+    here(m)
+    monkeypatch.setattr(m, "_published_indicators", lambda source_id, prefix: [f"I{i:02d}" for i in range(12)])
+    monkeypatch.setattr(m, "_get", lambda url: None)
+    with pytest.raises(DefinitiveError, match="all 12 attempted"):
+        m.run("who_sdg", "WHO_SDG")
 
 
 def test_unhcr_passes_share_one_cycle(here, monkeypatch):
@@ -714,7 +752,7 @@ def _two_groups(m, monkeypatch, d, gone):
     """Two held groups of stat_slovenia. The tables in `gone` have no metadata; the others are current."""
     monkeypatch.setattr(m, "_out_dir", lambda: str(d))
     ids = ["AAA01S", "AAA02S", "BBB01S", "BBB02S", "BBB03S"]
-    (d / "_catalog.json").write_text(json.dumps([{"id": f"{t}.px"} for t in ids]), encoding="utf-8")
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: [f"{t}.px" for t in ids])
     for g in ("AAA", "BBB"):
         _store(d / f"{g}.parquet", [f"SI:{t}:C=x" for t in ids if t[:3] == g], None)
     asked = []
@@ -931,6 +969,7 @@ def test_rba_counts_a_file_that_left_the_index(here, monkeypatch, capsys):
 def test_wdi_counts_an_indicator_that_left_the_list(here, monkeypatch, capsys):
     from updater.strategies.fetchers import worldbank_wdi as m
     d = here(m)
+    _wdi_by_api(m, monkeypatch, d)
     _store(d / "worldbank_wdi.parquet", ["WDI:A.B:USA", "WDI:GONE:USA"])
     monkeypatch.setattr(m, "_country_map", lambda: {"US": "USA"})
     monkeypatch.setattr(m, "_list_indicators", lambda: ["A.B"])

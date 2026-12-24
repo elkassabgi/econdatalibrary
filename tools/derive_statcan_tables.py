@@ -44,7 +44,8 @@ import pyarrow.parquet as pq
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core import r2_util                                        # noqa: E402
+from core import csv_proof, r2_util                                        # noqa: E402
+from core.store_files import is_working_file  # noqa: E402 - never a loader's working file
 
 SOURCE = "statcan"
 STORE = os.path.join(ROOT, "data", "clean_full", SOURCE)
@@ -391,6 +392,7 @@ def main() -> int:
                     help="RE-CHOOSE every split from the data, as the first derive did. This renames "
                          "served part ids, so it is a decision and not a refresh; without it a "
                          "writing run keeps every catalogued cube's recorded split")
+    csv_proof.add_missing_ok(ap)
     a = ap.parse_args()
     # --pin-split WRITES NOTHING (round-2 review). The orchestrator already re-derives a refreshed
     # cube's CATALOGUED parts, under the recorded split by construction, byte-identical to this tool
@@ -470,7 +472,7 @@ def main() -> int:
 
     files = sorted(f.replace("\\", "/") for f in
                    glob.glob(os.path.join(STORE, "**", "*.parquet"), recursive=True)
-                   if not f.endswith("__series.parquet"))
+                   if not f.endswith("__series.parquet") and not is_working_file(f, STORE))
     n_store = len(files)          # BEFORE --only filters it. NOTE --limit narrows nothing here: it breaks
                                  # the LOOP, which is why `processed` exists below
     n_done = 0                    # what the loop ACTUALLY processed; --limit breaks it
@@ -524,6 +526,8 @@ def main() -> int:
         # (AQUEDUCT_BACKEND=selfhost), the same keys and bytes either way; after T0 an R2 client is refused.
         from updater import blob as _blob, derive as _derive            # noqa: PLC0415
         store = _blob.csv_store(a.bucket)             # R2, or the self-hosted store after T0 - never local files
+        csv_proof.refuse_missing([SOURCE], a.bucket, os.path.dirname(STORE), a.missing_here_ok,
+                                 csv_proof.stems(want) if a.only else None)
         if a.skip_existing:
             pref = f"{a.prefix}/{urllib.parse.quote(SOURCE + ':', safe='')}"
             existing.update(store.list_keys(pref))

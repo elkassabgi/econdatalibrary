@@ -5,6 +5,9 @@ License: ADB open data terms (attribution)
 Source: https://kidb.adb.org/
 No API key required.
 
+NOT RUNNABLE SINCE ADB MOVED ITS API (2026-12-24): /api/v4 answers 404 for everything. The updater's loader
+(updater/strategies/fetchers/adb.py) reads /api/v5 and keeps the files that this script made.
+
 Coverage: 62 dataflows (EO_* economic outlook / national accounts, PPL_* people,
 MFP_* money-finance-prices, GG_* government, EGELC_* energy, ENV_*, ...),
 annual (plus Q/M where annual is empty), all ADB member economies.

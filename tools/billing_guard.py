@@ -146,7 +146,7 @@ def d1_storage_gb() -> float:
 
 
 def bucket_sizes() -> tuple:
-    """Context lines per bucket + the summed GB: (text, total_gb). Best-effort."""
+    """Context lines per bucket + the summed GB: (text, total_gb; None when a size was not read). Best-effort."""
     lines = []
     total_gb = 0.0
     for b in BUCKETS:
@@ -166,8 +166,13 @@ def bucket_sizes() -> tuple:
         except Exception:  # noqa: BLE001 — context line only, never a gate
             pass
         lines.append(f"{b}: {size} ({count} objects)")
-    lines.append(f"R2 storage ~= ${total_gb * 0.015:,.0f}/mo at $0.015/GB-mo")
-    return "\n".join(lines), total_gb
+    unread = sum(": ? (" in ln for ln in lines)
+    # A size that was not read must not be printed as a price (T0 plan B14): the CI token used after T0 has no R2
+    # permission, so `r2 bucket info` answers nothing here. The billed mean comes from account_analytics().
+    lines.append(f"R2 storage ~= ${total_gb * 0.015:,.0f}/mo at $0.015/GB-mo" if not unread else
+                 f"R2 bucket sizes UNMEASURED for {unread} of {len(BUCKETS)} buckets (the token has no R2 permission, "
+                 "or wrangler failed); the storage mean is in the account analytics below")
+    return "\n".join(lines), (None if unread else total_gb)
 
 
 def send_alert(subject: str, body: str) -> None:
@@ -863,6 +868,10 @@ def main() -> int:
                  / pd_) if pd_ else _MEASURED["r2_gb_avg"]
         st_src = (f"{pe}/{pd_}d measured at {_MEASURED['r2_gb_avg']:,.0f} GB mean, rest at "
                   f"today's {_MEASURED['r2_gb_latest']:,.0f} GB")
+    elif r2_gb is None:
+        # neither the account analytics nor `r2 bucket info` answered: 0 here is a hole, not a level
+        st_gb, st_src = 0.0, "UNMEASURED"
+        _degrade("R2 storage is UNMEASURED and priced at ZERO here")
     else:
         st_gb, st_src = r2_gb, "SNAPSHOT, not the billed mean — expect an UNDERSTATEMENT"
     # GB-MONTHS, not a GB mean. A Cloudflare month is 730 hours, so a 31-day period's mean
@@ -920,7 +929,9 @@ def main() -> int:
     _writes_pos = ("ALLOWANCE POSITION UNMEASURED" if _blind
                    else f"{mo_writes/D1_WRITES_INCLUDED*100:.0f}% of the 50M included")
     month_line = (f"{label} ~= ${projected:,.0f}/mo "
-                  f"(base $5 + R2 storage ${r2_store_cost:,.0f} [{st_gb:,.0f} GB, {st_src}] "
+                  f"(base $5 + R2 storage "
+                  + ("UNMEASURED " if st_src == "UNMEASURED" else
+                     f"${r2_store_cost:,.0f} [{st_gb:,.0f} GB, {st_src}] ") +
                   f"+ Workers {wk_txt} + D1 reads ${d1_read_cost:,.0f} "
                   f"[{_reads_pos}] "
                   f"+ D1 writes ${d1_write_cost:,.0f} "

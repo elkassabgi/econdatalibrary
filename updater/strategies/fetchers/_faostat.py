@@ -34,6 +34,7 @@ import datetime as dt
 import io
 import json
 import os
+import time
 import urllib.request
 import zipfile
 
@@ -41,7 +42,7 @@ import pyarrow as pa
 
 from ... import blob, config, merge
 from ...errors import TransientError
-from ..base import Result
+from ..base import NO_STAMP, Result, stamped
 from ._common import Tally, finalize
 
 DEDUP = ("series_key", "obs_date")
@@ -49,6 +50,10 @@ CONF_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_faostat_ma
 BULK_INDEX = "https://bulks-faostat.fao.org/production/datasets_E.json"
 UA = {"User-Agent": "Econ-Fin Data Library admin@econdatalibrary.com"}
 ID_FLOOR = 0.95
+# Most rows for which the merge reports its changed keys. QCL, the largest FAO file here, holds 4,209,110 rows and FO
+# 2,527,270 (FileRows, index read 2026-12-23), both above merge.CHANGED_KEYS_CAP. Above this cap the pass merges
+# without the report, as before.
+CHANGED_KEYS_CAP = 6_000_000
 
 
 def load(source_id: str) -> dict:
@@ -72,6 +77,22 @@ def _entry(code: str):
     return None
 
 
+def _token(code: str, e: dict | None):
+    """The release an index entry names: "<code>:<DateUpdate>:<FileSize>". None when either field is missing (no
+    release token may be built from a blank)."""
+    e = e or {}
+    if not e.get("DateUpdate") or not e.get("FileSize"):
+        return None
+    return f"{code}:{e['DateUpdate']}:{e['FileSize']}"
+
+
+def _is_the_listed_file(e: dict, n_bytes: int) -> bool:
+    """Is a body of `n_bytes` the file this index entry describes? FileSize is the byte count / 1,024, rounded UP, + "KB":
+    12 of 12 datasets matched their Content-Length on 2026-12-23 (FO 18,696,646 B = "18259KB"; GLE 58,182,659 B =
+    "56820KB"). A false answer costs one more download; a wrong true would hide a release."""
+    return str(e.get("FileSize") or "").strip().upper() == f"{-(-n_bytes // 1024)}KB"
+
+
 def vintage(source_id: str):
     """FAOSTAT's own DateUpdate for this dataset — it moves iff FAO republishes.
 
@@ -80,13 +101,24 @@ def vintage(source_id: str):
     the relay's index rather than FAO's release.
     """
     try:
-        cfg = load(source_id)
-        e = _entry(cfg["code"])
-        if not e:
-            return None
-        return f"{cfg['code']}:{e.get('DateUpdate')}:{e.get('FileSize')}"
+        code = load(source_id)["code"].upper()
+        return _token(load(source_id)["code"], next(
+            (x for x in _probe_index()["Datasets"]["Dataset"] if (x.get("DatasetCode") or "").upper() == code), None))
     except Exception:                                         # noqa: BLE001
         return None
+
+
+_PROBE_INDEX = {"at": None, "index": None}
+PROBE_INDEX_MAX_AGE_S = 900
+
+
+def _probe_index():
+    """The bulk index for the PROBES only, read at most once per 15 minutes in a process: 19 fao_* units ask in one
+    pass. run() never uses it: it reads the index itself, so the token it stores is the one that named its file."""
+    now = time.monotonic()
+    if _PROBE_INDEX["index"] is None or now - _PROBE_INDEX["at"] > PROBE_INDEX_MAX_AGE_S:
+        _PROBE_INDEX.update(index=_index(), at=now)
+    return _PROBE_INDEX["index"]
 
 
 def _catalog_ids(source_id: str) -> set:
@@ -113,6 +145,22 @@ def _catalog_ids(source_id: str) -> set:
         raise                                                 # a wrong checkout after T0: not transient
     except Exception as e:                                    # noqa: BLE001
         raise TransientError(f"{source_id}: catalogue unreadable, the id self-check cannot run: {e!r}") from e
+
+
+def label_faults(seen: dict, labels: dict, cols: list, built: set, known: set) -> list:
+    """What a person must look at before the row filter may be used on this file. Only for what we publish.
+
+    1. An element+item has a label that known_labels does not have: FAO renamed or split a label, or added a method.
+    2. An element is in the file, but the filter kept no row of it: its label is gone.
+    Never use another label in its place: it can be another method (fao_gf 72332, release of 2026-11-06)."""
+    e, i = cols.index("Element Code"), cols.index("Item Code")
+
+    def pairs(ids):
+        return {(p[e], p[i]) for p in (k.split(":", 1)[-1].split(".") for k in ids) if len(p) == len(cols)}
+    public, have = pairs(known) if known else set(seen), {p[0] for p in pairs(built)}
+    out = [f"new label for {p[0]}.{p[1]}: {sorted(new)}" for p in sorted(seen.keys() & public)
+           if (new := seen[p] - set(labels.get(p[0], labels.get("*", ()))))]
+    return out + [f"the filter kept no row of element {x}" for x in sorted({p[0] for p in seen.keys() & public} - have)]
 
 
 def run(source_id: str) -> Result:
@@ -159,7 +207,10 @@ def run(source_id: str) -> Result:
     # (key, year) points between them). Building keys without filtering would let
     # dedup pick between two methodologies non-deterministically, so a map may pin
     # {"column": "required value"} pairs; non-matching rows are skipped.
-    row_filters = cfg.get("row_filters") or {}
+    # known_labels: {element code, or "*" for all others: the labels that a person has seen for it}. FAO can split a label:
+    # in the GF release of 2026-11-06 our series went on as "FAO TIER 1 (biomass)" and the old label "FAO TIER 1" stayed,
+    # with other values. So a label that is not in this list stops the file (label_faults below).
+    row_filters, labels = cfg.get("row_filters") or {}, cfg.get("known_labels") or {}
     for c in row_filters:
         if c not in present:
             tally.structural_unit(f"{code}: row_filters column gone: {c}")
@@ -167,10 +218,15 @@ def run(source_id: str) -> Result:
 
     keys, dates, vals = [], [], []
     n_bad = 0
+    seen: dict = {}                     # (element, item) -> the labels of its rows in FAO's file
+    other: set = set()                  # the series of the rows that the filter leaves out
     for row in rd:
-        if row_filters and any((row.get(c) or "").strip() != w
-                               for c, w in row_filters.items()):
-            continue
+        if row_filters:
+            seen.setdefault(((row.get("Element Code") or "").strip(), (row.get("Item Code") or "").strip()), set()).add(
+                " / ".join((row.get(c) or "").strip() for c in row_filters))
+            if any((row.get(c) or "").strip() != w for c, w in row_filters.items()):
+                other.add(f"{prefix}:" + ".".join((row.get(c) or "").strip() for c in cols))
+                continue
         v = (row.get("Value") or "").strip()
         y = (row.get("Year Code") or row.get("Year") or "").strip()
         if not v or not y[:4].isdigit():
@@ -212,6 +268,21 @@ def run(source_id: str) -> Result:
                   f"{dropped:,} series belonging to the merged superset were NOT "
                   f"republished under this prefix", flush=True)
 
+    if row_filters:
+        faults = label_faults(seen, labels, cols, built, known)
+        if faults:
+            print(f"[faostat] FAIL {source_id}: {'; '.join(faults)}. Compare the values of each label with our stored series, "
+                  f"then change row_filters and known_labels in _faostat_maps/{source_id}.json. Refusing.", flush=True)
+            tally.structural_unit(f"{code}: the labels of the row filter changed at FAO: {'; '.join(faults)}")
+            return finalize(tally, before, None, source=source_id)
+    # A published series that FAO gives under other labels only (fao_gf: 7 areas of 72332) keeps its stored rows and gets
+    # no new ones. The note of the pass says so; it is no reason to stop the others.
+    kept = sorted((other & known) - built)
+    if kept:
+        print(f"[faostat] {source_id}: not renewed, stored rows kept, FAO has only other labels for these {len(kept)} "
+              f"series: {', '.join(kept)}", flush=True)
+        tally.kept = f"{len(kept)} series not renewed: FAO has only other labels for them"
+
     if known:
         # EXPANSION CEILING. The id check below confirms we still cover what we
         # publish; it says nothing about how much we ADD. fao_qa passed that check at
@@ -247,12 +318,39 @@ def run(source_id: str) -> Result:
     tbl = pa.table({"series_key": pa.array(keys, pa.string()),
                     "obs_date": pa.array(dates, pa.date32()),
                     "value": pa.array(vals, pa.float64())})
-    n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
-    tally.added_unit(max(0, n - before), code)
+    # A RELEASE THAT ONLY REVISES OLD VALUES IS A CHANGE. Counting added rows alone booked it `no_change`, and
+    # no_change derives no CSV: the store took FAO's new values and the served files kept the old ones. The merge
+    # compares the values, so ask it. The changed set also limits the CSV phase to the series that changed.
+    changed = None
+    if tbl.num_rows <= CHANGED_KEYS_CAP:
+        n, md, changed = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP,
+                                               report_changed_keys=True, changed_keys_cap=CHANGED_KEYS_CAP)
+    else:
+        n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
+    if changed and n <= before:
+        tally.revised_unit(code)
+    else:
+        tally.added_unit(max(0, n - before), code)
     cursors = {}
     for k, d in zip(tbl.column("series_key").to_pylist(),
                     tbl.column("obs_date").to_pylist()):
         if d is not None and (k not in cursors or d > cursors[k]):
             cursors[k] = d
-    return finalize(tally, n, md, source=source_id,
-                    series_cursors={k: v.isoformat() for k, v in cursors.items()})
+    res = finalize(tally, n, md, source=source_id,
+                   series_cursors={k: v.isoformat() for k, v in cursors.items()})
+    res.changed_keys = changed
+    # THE RELEASE TOKEN, NOT finalize's "date-tail" (the _unctad.py fix, R1154): the weekly release check
+    # (strategies/base.py RELEASE_CHECK) compares it with FAO's index, 107 KB, and downloads only after a release.
+    # It is safe to store (R1960) because it comes from the SAME index read that named the file, read BEFORE the
+    # download (a release that lands during the pull reads as changed at the next check), and only when the body has
+    # the size that entry lists. An index that moves before its file would otherwise seal the old file: NO_STAMP
+    # stores no token at all, where the placeholder would be filled with the pre-run probe (Strategy._carry_probe).
+    tok = _token(code, e)
+    if res.status in ("ok", "no_change") and tok is not None:
+        if _is_the_listed_file(e, len(raw)):
+            res.new_vintage = stamped(tok)
+        else:
+            res.new_vintage = NO_STAMP
+            print(f"[faostat] {source_id}: the file has {len(raw):,} B, the index lists {e.get('FileSize')}; no "
+                  f"release token stored, so the next release check reads the file again", flush=True)
+    return res

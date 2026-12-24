@@ -17,7 +17,9 @@ missing a step, so it lives here as one sequence:
      so deriving without this step fails every new series with "zero rows matched"
      (observed on yale_epi). Never-shrink is asserted before overwriting: a local
      file LARGER than the published one means something is wrong, and the copy is
-     refused rather than losing rows.
+     refused rather than losing rows. It copies <source>.parquet only: if R2 has another store file of the
+     source that is not here, the run ENDS there with exit 2 (core/csv_proof.py), and the sources after it
+     in the command are not done. Run them again without that source.
   2. CATALOGUE the keys that have no row, inheriting the source's existing licence
      (tools/catalog_complete.py refuses outright if it cannot find one).
   3. DERIVE the missing CSVs concurrently.
@@ -30,7 +32,6 @@ Usage:  python tools/make_servable.py fao_fo fao_pp fao_et
 """
 from __future__ import annotations
 
-import glob
 import io
 import os
 import shutil
@@ -42,7 +43,8 @@ import urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from core import catalog_path, cutover                        # noqa: E402
+from core import catalog_path, csv_proof, cutover                        # noqa: E402
+from core.store_files import data_files  # noqa: E402 - never a loader's working file
 
 
 def _prepare_process():
@@ -139,8 +141,7 @@ def sync_parquet(client, source):
     try:
         raw = client.get_object(Bucket=BUCKET, Key=key)["Body"].read()
     except client.exceptions.NoSuchKey:
-        n = len(glob.glob(os.path.join(ROOT, "data", "clean_full", source,
-                                       "**", "*.parquet"), recursive=True))
+        n = len(data_files(os.path.join(ROOT, "data", "clean_full", source)))
         if n == 0:
             print(f"  NO published {key} and NO local parquet — nothing to serve.",
                   flush=True)
@@ -180,35 +181,45 @@ def main_selfhosted(sources):
     cataloguer is called in-process, because a child would be refused the lock this process holds; the
     verify lists the self-hosted store with the same freshness rule (a CSV older than the source's newest
     parquet counts as absent). Refused outside the live checkout. No R2, no D1."""
-    from core import catalog_path                                # noqa: PLC0415
+    from core import catalog_path, coverage_dates                # noqa: PLC0415
     from tools import catalog_complete                           # noqa: PLC0415
+    from updater.state import StateStore                         # noqa: PLC0415
     import datetime as dt                                        # noqa: PLC0415
     bm.refuse_unless_live_checkout("make_servable (it writes the served store and the catalogue)")
     os.environ["AQUEDUCT_BACKEND"] = "selfhost"                  # the cataloguer's store reads: the local store
     store = bm.SelfhostBlob()
     failed_sources = []
     with catalog_path.write_session():
-        for src in sources:
-            print(f"\n=== {src} ===", flush=True)
-            try:
-                if not _serve_one_selfhosted(src, store, catalog_path, catalog_complete, dt):
+        state = StateStore()                         # derive books the dates of what it PUTs here (coverage_owed)
+        coverage_dates.bind(state)
+        try:
+            for src in sources:
+                print(f"\n=== {src} ===", flush=True)
+                try:
+                    if not _serve_one_selfhosted(src, store, catalog_path, catalog_complete, dt, state):
+                        failed_sources.append(src)
+                except cutover.CutoverRefused:
+                    raise                            # a refusal is never one source's problem
+                except Exception as e:               # noqa: BLE001 - one bad source must not stop the batch
+                    # (R1241: in-process, a corrupt parquet in the first source raised and the rest were never served)
+                    print(f"  FAIL {src}: {type(e).__name__}: {e}", flush=True)
                     failed_sources.append(src)
-            except cutover.CutoverRefused:
-                raise                                # a refusal is never one source's problem
-            except Exception as e:                   # noqa: BLE001 - one bad source must not stop the batch
-                # (R1241: in-process, a corrupt parquet in the first source raised and the rest were never served)
-                print(f"  FAIL {src}: {type(e).__name__}: {e}", flush=True)
-                failed_sources.append(src)
+            if not coverage_dates.book():            # still only in memory, which ends with this process
+                failed_sources.append("the catalogue dates of what was derived")
+        finally:
+            coverage_dates.bind(None)
+            state.close()
     if failed_sources:
         print(f"\nNOT SERVED CLEANLY: {failed_sources}", flush=True)
         return 1
     return 0
 
 
-def _serve_one_selfhosted(src, store, catalog_path, catalog_complete, dt) -> bool:
+def _serve_one_selfhosted(src, store, catalog_path, catalog_complete, dt, state) -> bool:
     """One source after T0. True when it verifies with nothing missing."""
-    files = [f for f in glob.glob(os.path.join(ROOT, "data", "clean_full", src, "**", "*.parquet"),
-                                  recursive=True) if not os.path.basename(f).startswith("_")]
+    from core import coverage_dates                              # noqa: PLC0415
+    files = [f for f in data_files(os.path.join(ROOT, "data", "clean_full", src))
+             if not os.path.basename(f).startswith("_")]
     if not files:
         print("  NO parquet in the store - nothing to serve.", flush=True)
         return True
@@ -243,6 +254,7 @@ def _serve_one_selfhosted(src, store, catalog_path, catalog_complete, dt) -> boo
         # derived THIS run and in the store: current, whether written or found identical (R1241: a skipped
         # identical write keeps its old stored_utc, and the time rule alone then called it MISSING)
         derived_now = set(todo) - set(res["failed"])
+        coverage_dates.flush(state, catalog_path.catalog_path(), src)      # their dates go to the catalogue rows
     stamps_after = {urllib.parse.unquote(k[len("series/"):-4]): m
                     for k, m in store.list_modified(prefix) if k.endswith(".csv")}
     missing, orphans = _verify_line(ids, stamps_after, pmt, derived_now)
@@ -268,6 +280,7 @@ def main(sources):
         print(f"\n=== {src} ===", flush=True)
         if sync_parquet(client, src) is None:
             continue
+        csv_proof.refuse_missing([src], BUCKET, os.path.join(ROOT, "data", "clean_full"))   # the sync copies one file
 
         r = subprocess.run([sys.executable, "tools/catalog_complete.py", src],
                            capture_output=True, text=True, encoding="utf-8",

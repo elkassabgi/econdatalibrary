@@ -267,6 +267,10 @@ BACKEND = os.environ.get("AQUEDUCT_BACKEND", "local")  # local | r2
 #   updater/discontinued.yaml.
 EXPECTED_SOURCE_COUNT = 277
 
+# May a pass write into the catalogue that a series has no published number (the no_values mark and empty dates)? While this
+# is False, the ids are only booked in state.db (csv_no_numbers); after it is True, the next derive of the source writes them.
+NO_VALUES_MARKS = False
+
 # Production data root (the ~75B-obs library). On cloud this becomes the R2 bucket prefix.
 DATA_ROOT = os.path.abspath(os.environ.get("AQUEDUCT_DATA_ROOT", os.path.join(ROOT, "data", "clean_full")))
 # Aqueduct's own state lives apart from the data it manages.

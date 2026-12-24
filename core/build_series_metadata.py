@@ -8,7 +8,7 @@ from the registry (source.name + homepage), library credited second.
 
 Re-runnable + authoritative: the four managed keys are overwritten from the YAML/registry
 on every run; all OTHER existing metadata keys (description, citation, product_id, table,
-…) are left untouched. Run:  python core/build_series_metadata.py
+…) are left untouched. A source with `managed_by` is skipped: its own program writes its texts. Run:  python core/build_series_metadata.py
 """
 from __future__ import annotations
 
@@ -40,6 +40,12 @@ def _derive_citation(name: str | None, homepage: str | None) -> tuple[str, str]:
     return short, long
 
 
+def citation(own: dict, name: str | None, homepage: str | None) -> tuple[str, str]:
+    """The citation of a source: its own texts in the YAML win, else derived from the registry."""
+    short, long = _derive_citation(name, homepage)
+    return own.get("citation_short") or short, own.get("citation_long") or long
+
+
 def main() -> None:
     cfg = yaml.safe_load(open(YAML, encoding="utf-8")) or {}
     src_meta = cfg.get("sources", {}) or {}
@@ -55,6 +61,8 @@ def main() -> None:
     per_source = {}
     for r in rows:
         sid, src = r["series_id"], r["source_id"]
+        if src_meta.get(src, {}).get("managed_by"):
+            continue
         try:
             meta = json.loads(r["metadata"]) if r["metadata"] else {}
         except (ValueError, TypeError):
@@ -62,18 +70,8 @@ def main() -> None:
         y = src_meta.get(src, {})
 
         # producer-first citation: explicit YAML wins, else derive from registry.
-        if y.get("citation_short") or y.get("citation_long"):
-            cs = y.get("citation_short")
-            cl = y.get("citation_long")
-            if not (cs and cl):
-                dshort, dlong = _derive_citation((sources.get(src) or {}).get("name"),
-                                                 (sources.get(src) or {}).get("homepage"))
-                cs, cl = cs or dshort, cl or dlong
-        else:
-            cs, cl = _derive_citation((sources.get(src) or {}).get("name"),
-                                      (sources.get(src) or {}).get("homepage"))
-        meta["citation_short"] = cs
-        meta["citation_long"] = cl
+        row = sources.get(src) or {}
+        meta["citation_short"], meta["citation_long"] = citation(y, row.get("name"), row.get("homepage"))
 
         # caveats: only where the source declares them (never invent).
         if y.get("description_key"):

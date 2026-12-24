@@ -49,6 +49,7 @@ export async function handleGuardHeartbeat(env: Env): Promise<Response> {
   const alive = Array.isArray(beat.jobs_alive) ? beat.jobs_alive.length : null;
   const tracked = Array.isArray(beat.tracked) ? beat.tracked.length : null;
   const emp = (beat.emptiness && typeof beat.emptiness === "object") ? beat.emptiness as Record<string, unknown> : {};
+  const stops = beat.crawler_stops as { stopped?: unknown } | null | undefined;
   return json({
     utc: typeof beat.utc === "string" ? beat.utc : null,
     table_ok: beat.table_ok !== false,
@@ -62,5 +63,7 @@ export async function handleGuardHeartbeat(env: Env): Promise<Response> {
     // the same shape for the statcan lane (T0 item B3): true = the post-T0 lane is healthy (or it is before T0),
     // false = it is not, null = the publisher is older than B3 (tools/guard_heartbeat.py statcan_lane_problem)
     statcan_lane_ok: "statcan_lane_problem" in beat ? beat.statcan_lane_problem === null : null,
+    // false = a crawler ends at each start, or its logs could not be read; null = an older publisher (crawler_stops)
+    crawlers_ok: stops === undefined ? null : Array.isArray(stops?.stopped) && stops.stopped.length === 0,
   }, 200, noStore);
 }

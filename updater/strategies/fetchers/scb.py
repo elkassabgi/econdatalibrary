@@ -69,6 +69,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
+from ._table_width import Narrow, Width
 from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, _max_by_key, finalize, load_rotation,
                       rotate_after, save_rotation)
 
@@ -420,6 +421,9 @@ def _frontier_ceiling() -> dt.date:
     return dt.date(dt.date.today().year + 2, 12, 31)
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
 def _table_frontiers(path: str) -> dict[str, dt.date]:
     """Per-table max(PLAUSIBLE obs_date) on disk for one subject parquet, keyed by
     table path. Implausible far-future dates (ingester time-dim mis-classification)
@@ -449,6 +453,7 @@ def _table_frontiers(path: str) -> dict[str, dt.date]:
     grouped_map = _max_by_key(t)
     g_keys = list(grouped_map.keys())
     g_max = list(grouped_map.values())
+    last: dict[str, dt.date] = {}
     for k, d in zip(g_keys, g_max):
         if d is None:
             continue
@@ -473,10 +478,12 @@ def _table_frontiers(path: str) -> dict[str, dt.date]:
                 d = dt.date.fromisoformat(d[:10])
             except ValueError:
                 continue
+        last[k] = d
         tp = _table_path_of(k)
         prev = out.get(tp)
         if prev is None or d > prev:
             out[tp] = d
+    _WIDTH.read(last, _table_path_of, out)
     return out
 
 
@@ -614,6 +621,7 @@ def update(unit, since) -> Result:
     #    not the bookmark's truth: stored_max did not move, so the date tail fetches them again.
     budget_min = float(os.environ.get("SCB_BUDGET_MIN", str(BUDGET_MIN_DEFAULT)))
     dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = dl
     budget_min = getattr(dl, "budget_min", budget_min)           # effective (AQUEDUCT override aware)
     units = [s for s in subj_files if by_subject.get(s)]
     for subj in subj_files:
@@ -734,8 +742,12 @@ def update(unit, since) -> Result:
                 continue
 
             try:
+                query_vars, *parts = _WIDTH.plan(tpath, query_vars, variables, time_code, _parse_date, MAX_CELLS)
                 resp, http400 = _post_data(sess, url, {
                     "query": query_vars, "response": {"format": "json-stat2"}})
+            except Narrow as e:
+                e.book(tally)
+                continue
             except TransientError as e:
                 tally.transient_unit(f"{tpath}: data POST failed — {str(e)[:130]}")
                 time.sleep(RATE)
@@ -743,6 +755,9 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if http400 or not resp:
+                if no := _WIDTH.refused(tpath):
+                    no.book(tally)
+                    continue
                 # 400/404 on the POST (oversized or invalid query) for periods that the
                 # table's own metadata lists; existing data untouched.
                 tally.missing_unit(SOURCE, tpath, "query refused (HTTP 400 or 404) or an empty answer",
@@ -751,6 +766,21 @@ def update(unit, since) -> Result:
 
             meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
             rows = _parse_jsonstat2(resp, tpath, meta_time_code)
+
+            def _part(q, _url=url, _tpath=tpath, _mtc=meta_time_code):
+                got, bad = _post_data(sess, _url, {"query": q, "response": {"format": "json-stat2"}})
+                time.sleep(RATE)
+                return None if bad or not got else _parse_jsonstat2(got, _tpath, _mtc)
+            try:
+                rows += _WIDTH.more(tpath, parts, _part)
+                behind = _WIDTH.older(tpath, rows, _part)
+            except Narrow as e:                      # all or nothing: a new table, or a new code in a list
+                e.book(tally)
+                continue
+            _WIDTH.book(tally, tpath)
+            if why := _pxweb.time_in_key(rows, tpath, meta_time_code):
+                tally.transient_unit(why)
+                continue
             # keep only rows strictly newer than the stored frontier (guard against an
             # echoed boundary period or a parser that returned the whole slice), and
             # never accept an implausible far-future date (the same ingester time-dim
@@ -771,6 +801,12 @@ def update(unit, since) -> Result:
                 kept += 1
                 if tmax is None or d > tmax:
                     tmax = d
+            if kept:                                 # the older periods of a new code stand behind the stored frontier
+                for sk, d, v in behind:
+                    new_keys.append(sk)
+                    new_dates.append(d)
+                    new_vals.append(v)
+                kept += len(behind)
 
             if kept == 0:
                 # 0 newer rows merged. Classify HONESTLY but conservatively:

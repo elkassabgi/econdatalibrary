@@ -820,3 +820,11 @@ def test_the_seed_refuses_a_catalogue_newer_than_the_june_snapshot(tmp_path, mon
     assert tool.main(["--catalog", str(tmp_path / "fresh.json"), "--apply"]) == 2
     assert not (s / K.BACKFILL).exists()
     assert tool.main(["--catalog", str(tmp_path / "cat.json")]) == 0, "negative control: the June-dated one passes"
+
+
+@pytest.mark.parametrize("stored,status,stamp", [("KSH:gdp0049:x", "partial", False), ("KSH:gdp0001:x", "no_change", True)])
+def test_a_table_without_a_row_keeps_its_old_stamp_only_when_we_hold_rows(tmp_path, monkeypatch, stored, status, stamp):
+    monkeypatch.setattr(K, "_fetch_table", lambda tid: (tid, []))
+    res, side, _asked = _run(tmp_path, monkeypatch, stored=(stored,))
+    assert res.status == status and ("gdp0049" in side) is stamp, (res, side)
+    assert ("gdp0049: a table without a row, stored rows kept" in (res.error or "")) is not stamp

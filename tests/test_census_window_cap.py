@@ -732,3 +732,18 @@ def test_no_window_stop_signal_without_a_ceiling(env):
 def _declared_unit():
     from updater import registry
     return next(u for u in registry.all_units() if u.source_id == "census")
+
+
+def test_an_owed_table_survives_a_pass_in_which_every_answer_is_a_refusal(env):
+    """updater/answers.py: census hands the owed table over and takes its mark away before it returns. So the guard may not raise here."""
+    from updater import answers
+    for f in ("eits/fa", "eits/fb"):
+        _write_eits(env.d, f)
+    with open(os.path.join(env.d, cs.OWED_FILE), "w") as fh:
+        json.dump({"eits__fa": "owed"}, fh)
+    seen = answers.Watch("census")
+    env.mp.setattr(env.api, "get", lambda url, params=None, timeout=None: (seen.add("GET", url, 400), _Resp(400, text="error: unknown variable"))[1])
+    res = cs.update(UNIT, None)
+    seen.judge(types.SimpleNamespace(key="census/_all"), res, False)
+    assert res.status == "partial" and "2/2 sub-unit(s) REFUSED" in res.error, res
+    assert list(res.series_cursors) == ["eits__fa"] and env.O._should_derive_csvs(res.status, res.changed_keys)

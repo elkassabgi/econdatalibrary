@@ -28,6 +28,7 @@ import os
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import requests
 
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
@@ -39,6 +40,26 @@ SOURCE = "fdic"
 PARQUET = "financials.parquet"
 DEDUP = ("series_key", "obs_date")
 LOOKBACK_DAYS = 200            # >= two quarters: call reports are amended after publication
+RELEASE_CHECK = True           # one request; a pass takes 42 minutes (2,493 s on 2026-10-16)
+
+
+def current_vintage(unit):
+    """The newest quarter of the FDIC, in one request that counts the banks of the newest quarters. None (no answer) when
+    the request fails, or when that quarter has fewer than 90% of the banks of the one before: then it is not complete, and
+    a pass would store its token and leave the rest to the regular pass (4,284, 4,314 and 4,353 banks on 2026-12-24).
+    A correction of an old quarter does not move it; the regular pass reads those."""
+    r = requests.get(f"{ig.BASE}/financials", timeout=60, headers=ig.UA, params={
+        "agg_by": "REPDTE", "agg_limit": 4, "fields": "REPDTE", "limit": 0, "sort_by": "REPDTE", "sort_order": "DESC"})
+    if r.status_code != 200:
+        return None
+    try:
+        n = {str(x["data"]["REPDTE"]): int(x["data"]["count"]) for x in r.json()["data"]}
+    except (KeyError, TypeError, ValueError):
+        return None
+    q = sorted(n, reverse=True)
+    if len(q) < 2 or any(len(x) != 8 or not x.isdigit() for x in q) or n[q[0]] * 10 < n[q[1]] * 9:
+        return None
+    return f"REPDTE:{q[0]}"
 
 
 def _stored_max(path) -> dt.date | None:

@@ -526,6 +526,8 @@ def parse_zip_to_parquet(zpath, out_path):
                               for name, f in zip(SCHEMA.names, SCHEMA)}, schema=SCHEMA)
             pq.write_table(empty, tmp_out)
 
+    from core.atomic import to_disk  # noqa: PLC0415
+    to_disk(tmp_out)
     # atomic-ish rename
     if os.path.exists(out_path):
         os.remove(out_path)

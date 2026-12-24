@@ -10,7 +10,9 @@ that body, so they are the dates of the file a user downloads, and no store file
 value counts: an empty future period is not data. derive books the dates in the state table coverage_owed every
 BOOK_EVERY CSVs and before it returns, so before any retry row of those CSVs is cleared: a killed pass keeps them.
 After each unit, and after the leftover drain, updater/orchestrate.py calls flush(), which writes what is owed to the
-catalogue and clears it. A write that fails leaves the rows owed, and the next flush pays them.
+catalogue and clears it. A write that fails leaves the rows owed, and the next flush pays them. A booking that fails
+leaves the dates in memory, so the end of the pass (of_a_pass) books what is left with a new connection to the same
+state. When that fails too the pass ends as failed and names the ids: nothing else would write these dates.
 
 AFTER T0 ONLY. Before the switch the catalogue that a pass opens is a copy that is thrown away (CI), or a file whose
 rows reach no user (D1 is the served catalogue and its sync is frozen, R542). So note() keeps nothing before T0 and a
@@ -28,8 +30,13 @@ a later CSV of it is accepted. updater/health.py and the mail show the count for
     X0 period codes of cbs_nl). A name is refused also when the dates agree, so the mail keeps saying that it is open.
 Left alone: the sources of core.sync_state_d1.DATA_THROUGH_FROM_D1 (sec_edgar); their own refresher writes the dates.
 
-NOT COVERED: a CSV written outside a pass (tools/derive_csv_bulk.py, core/derive_csv.py's own main,
-tools/make_servable.py, the lanes), and the last CSVs (fewer than BOOK_EVERY) before a kill inside one derive call.
+WHO KEEPS THEM. A caller of derive.derive_and_put says after T0 where the dates go: bind(a state store), as a pass and
+tools/make_servable.py do, or bind(NOT_KEPT) when it does not want them. With neither, or with a store that is closed,
+keeping() raises before the first PUT, and book() answers False (it answered True and the dates were lost).
+
+NOT COVERED: a CSV that a tool or a lane PUTs itself, without derive_and_put (tools/derive_csv_bulk.py,
+core/derive_csv.py's own main, tools/derive_*_tables.py, the statcan lanes), and the last CSVs (fewer than BOOK_EVERY)
+before a kill inside one derive call.
 
     python core/coverage_dates.py --dry-run      # what is owed and what is refused
     python core/coverage_dates.py --apply        # pay it now (after T0; the lock is taken here)
@@ -39,10 +46,12 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import functools
 import gzip
 import io
 import os
 import re
+import sqlite3
 import sys
 import threading
 
@@ -72,15 +81,38 @@ MEASURES = ("value", "cell_value", "avg_interest_rate_amt")
 _ISO = re.compile(r"\d{4}-\d{2}-\d{2}")
 _lock = threading.Lock()
 _noted: dict = {}                     # series_id -> (start, end, why not or None), not yet in the state
-_store = None                         # the state store of the running pass (bind)
+_store = None                         # the state store of the running pass (bind), or NOT_KEPT
+NOT_KEPT = object()                   # bind(NOT_KEPT): this caller says on purpose that no date is kept
 
 
 def active() -> bool:
     return cutover.is_cut_over()
 
 
+def _unbound() -> "str | None":
+    """Why no date can be booked now, or None."""
+    if _store is None:
+        return "no state store is bound (coverage_dates.bind)"
+    try:
+        _ = getattr(getattr(_store, "db", None), "total_changes", None)  # no SQL: it raises on a closed connection
+    except sqlite3.ProgrammingError as e:
+        return f"the state store that is bound cannot be used ({e})"
+    return None
+
+
+def keeping() -> bool:
+    """Must a derive keep the dates of what it PUTs? Asked before the first PUT: it raises when they would be lost."""
+    if not active() or _store is NOT_KEPT:
+        return False
+    why = _unbound()
+    if why:
+        raise RuntimeError(f"the dates of the CSVs would be lost: {why}. Bind the state store of this run, or "
+                           f"coverage_dates.NOT_KEPT if they are not wanted. Nothing was PUT.")
+    return True
+
+
 def bind(store) -> None:
-    """The state store in which derive books the dates of this pass."""
+    """The state store in which derive books the dates of this pass; NOT_KEPT; or None when the store is closed."""
     global _store
     _store = store
 
@@ -136,6 +168,8 @@ def _is_fence(e) -> bool:
 
 def note(series_id: str, body: bytes) -> None:
     """Remember the dates of a CSV that is now served. Never raises: a date must not fail a good publish."""
+    if _store is NOT_KEPT:
+        return
     sid = str(series_id)
     try:
         s = span(body, TIME_IN_KEY.get(sid.split(":", 1)[0]), sid)
@@ -148,13 +182,28 @@ def note(series_id: str, body: bytes) -> None:
         _noted[sid] = s
 
 
+def forget(series_ids) -> None:
+    """These ids have no published number now (state table csv_no_numbers): dates noted before must not be booked."""
+    with _lock:
+        for sid in series_ids:
+            _noted.pop(str(sid), None)
+
+
 def book(at_least: int = 1) -> bool:
     """Move what was noted to the state, in one transaction, when `at_least` CSVs wait. Call it from the thread that
-    owns the store. False when it failed: then the dates stay in memory and the next call tries again."""
+    owns the store. False when it failed or no store is bound: then the dates stay in memory for the next call."""
     with _lock:
         got = dict(_noted) if len(_noted) >= at_least else {}
-    if not got or _store is None:
+    if not got:
         return True
+    if _store is NOT_KEPT:
+        with _lock:
+            _noted.clear()
+        return True
+    if _store is None:
+        print(f"[coverage] the dates of {len(got):,} series are NOT booked: {_unbound()}; kept in memory only",
+              flush=True)
+        return False
     try:
         _store.book_coverage({s: v[:2] for s, v in got.items() if v[2] is None},
                              {s: v[2] for s, v in got.items() if v[2] is not None})
@@ -255,6 +304,55 @@ def flush(store, db_path, what: str = "") -> None:
           flush=True)
     for sid, old, new, why in r["refused"][:20]:
         print(f"[coverage]   REFUSED {sid}: {old} -> {new}: {why}", flush=True)
+
+
+def _end_of_pass() -> list:
+    """Book what is still in memory, and let the store go: it is closed after the pass, and a later caller in this
+    process must not meet it. Returns the ids whose dates are lost; they are printed."""
+    global _store
+    store, _store = _store, None
+    with _lock:
+        left = dict(_noted) if active() and store is not None else {}
+        _noted.clear()
+    if not left:
+        return []
+    why = ""
+    try:
+        again = type(store)(store.path)                                  # the old connection can be closed or broken
+        try:
+            again.book_coverage({s: v[:2] for s, v in left.items() if v[2] is None},
+                                {s: v[2] for s, v in left.items() if v[2] is not None})
+        finally:
+            again.close()
+    except Exception as e:                                               # noqa: BLE001 - said below, never quiet
+        why = f"{type(e).__name__}: {str(e)[:120]}"
+    if not why:
+        print(f"[coverage] end of the pass: the dates of {len(left):,} series are booked with a new connection; the "
+              f"next pass writes them to the catalogue", flush=True)
+        return []
+    print(f"[coverage] LOST at the end of the pass: the dates of {len(left):,} series are not in the state ({why}). Their "
+          f"CSVs are published, and the catalogue keeps the old dates. Run tools/repair_catalogue_dates.py. The ids:",
+          flush=True)
+    for sid in sorted(left):
+        print(f"[coverage]   LOST {sid}", flush=True)
+    return sorted(left)
+
+
+def of_a_pass(run):
+    """For updater/orchestrate.py run_once, which binds its store. Lost dates make a pass that ended well fail; an
+    exception of the pass itself is never replaced."""
+    @functools.wraps(run)
+    def whole(*a, **k):
+        try:
+            result = run(*a, **k)
+        except BaseException:
+            _end_of_pass()
+            raise
+        lost = _end_of_pass()
+        if lost:
+            raise SystemExit(f"[coverage] RUN FAILURE: the catalogue dates of {len(lost):,} series are lost, see LOST above")
+        return result
+    return whole
 
 
 def refused_text(reasons: dict) -> str:

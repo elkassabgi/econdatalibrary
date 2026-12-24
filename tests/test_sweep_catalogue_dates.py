@@ -87,6 +87,65 @@ def test_read_then_plan(rig, capsys):
     assert "secret" not in said and "closed" not in said
 
 
+def _left(out):
+    s = json.loads((out / "summary.json").read_text(encoding="utf-8"))["left out"]
+    return s["count"], s["sources"], s["in the list but no series of this plan"]
+
+
+def test_the_ids_of_a_list_stay_out_of_the_plan(rig, capsys):
+    run, _store, out, _opened, tmp = rig
+    run("read")
+    listed = tmp / "owed.txt"
+    # the mark that PowerShell writes, both line ends, an id twice, one with no CSV, one that is already right
+    listed.write_bytes("\ufeffzz:late\r\nzz:late\n\nzz:right\nzz:none\nzz:nowhere\ngg:secret\ncc:closed:AGO\n".encode())
+    assert run("plan", "--leave-out", str(listed)) == 0
+    said, text = capsys.readouterr().out, (out / "plan.tsv").read_text(encoding="utf-8")
+    assert [p[0] for p in rd.read_plan(str(out / "plan.tsv"))] == [IDS[0]], "the repair writes no listed row"
+    assert sorted(ln.split("\t")[0] for ln in text.splitlines() if ln.endswith("\t" + sw.LEFT_OUT)) == [
+        "zz:late", "zz:none", "zz:right"]
+    assert _left(out) == (3, {"zz": 3}, ["zz:nowhere"])
+    assert f"{sw.LEFT_OUT}: 3 series {{'zz': 3}}" in said and "1 ids of the list are no series of this plan" in said
+    assert "zz:nowhere" in said
+    raw = (out / "summary.json").read_text(encoding="utf-8")
+    assert hashlib.sha256(listed.read_bytes()).hexdigest() in raw
+    assert "secret" not in said + text + raw and "closed" not in said + text + raw
+    assert rd.left_out((out / "plan.tsv").read_bytes()) == {"zz": 3}, "the receipt of the repair counts the same rows"
+    assert run("plan") == 0 and _left(out) == (0, {}, []), "later, without the list"
+    assert [p[0] for p in rd.read_plan(str(out / "plan.tsv"))] == [IDS[0], "zz:late"]
+
+
+def test_a_listed_id_of_a_source_that_was_not_asked_for_is_reported(rig):
+    run, _store, out, _opened, tmp = rig
+    run("read")
+    (tmp / "owed.txt").write_text("cbs_nl:37448\nzz:late\n")
+    assert run("plan", "--source", "cbs_nl", "--leave-out", str(tmp / "owed.txt")) == 0
+    assert _left(out) == (1, {"cbs_nl": 1}, ["zz:late"])
+
+
+@pytest.mark.parametrize("body, why", [(None, "cannot be read"), (b"", "is empty"), (b"\r\n\n", "is empty"),
+                                       ("zz:late\n".encode("utf-16"), "cannot be read"), (b"zz:late\nlate\n", "line 2"),
+                                       (b"zz:\n", "line 1"), (b":late\n", "line 1")])
+def test_a_list_that_says_nothing_sure_is_refused(rig, body, why):
+    run, _store, out, _opened, tmp = rig
+    run("read")
+    if body is not None:
+        (tmp / "owed.txt").write_bytes(body)
+    with pytest.raises(SystemExit, match=f"REFUSING.*{why}"):
+        run("plan", "--leave-out", str(tmp / "owed.txt"))
+    with pytest.raises(SystemExit, match="REFUSING"):
+        run("plan", "--leave-out", "")
+    assert not (out / "plan.tsv").exists()
+
+
+@pytest.mark.parametrize("what", ["read", "fresh", "sample"])
+def test_only_plan_takes_a_list(rig, what):
+    run, _store, _out, opened, tmp = rig
+    (tmp / "owed.txt").write_text("zz:late\n")
+    with pytest.raises(SystemExit):
+        run(what, "--leave-out", str(tmp / "owed.txt"))
+    assert opened == []
+
+
 def test_the_second_run_opens_only_the_changed_file(rig):
     run, store, out, opened, _tmp = rig
     run("read")
@@ -137,7 +196,7 @@ def test_a_series_catalogued_after_the_first_run_is_counted_and_read(rig, capsys
     opened.clear()
     run("read")
     assert opened == ["zz:new"] and "1 series {'zz': 1}" in capsys.readouterr().out
-    assert run("plan") == 0 and "zz:new\t\t\t2000-01-01\t2026-12-01\tchange" in (out / "plan.tsv").read_text()
+    assert run("plan") == 0 and "zz:new\t\t\t2000-01-01\t2026-12-01\tchange" in (out / "plan.tsv").read_text(encoding="utf-8")
 
 
 def test_a_file_with_no_known_value_column_is_counted(rig, capsys):
@@ -234,7 +293,7 @@ def test_the_bytes_in_memory_are_bounded():
             time.sleep(0.1)
             with lock:
                 now.remove(size)
-    ts = [threading.Thread(target=hold, args=(s,)) for s in [40] * 6 + [500] * 3]
+    ts = [threading.Thread(target=hold, args=(s,), daemon=True) for s in [40] * 6 + [500] * 3]
     for t in ts:
         t.start()
     for t in ts:

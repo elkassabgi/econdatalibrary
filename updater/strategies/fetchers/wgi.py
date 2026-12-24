@@ -20,7 +20,7 @@ import pyarrow as pa
 import requests
 
 from ... import config, blob, merge
-from ..base import Result
+from ..base import NO_STAMP, Result
 from ._common import Tally, finalize
 from ._vintage import http_vintage, UA
 
@@ -29,6 +29,8 @@ from ._vintage import http_vintage, UA
 from jobs.ingest_wgi import WGI_URLS, parse_wgi_xlsx
 
 SOURCE = "wgi"
+# Its probe is read about once a week between the annual passes (strategies/base.py RELEASE_CHECK).
+RELEASE_CHECK = True
 DEDUP = ("series_key", "obs_date")
 # The databank ZIP is the candidate that actually serves a live workbook; probe it
 # first for the cheap vintage signal and try it first on the full fetch.
@@ -91,12 +93,12 @@ def update(unit, since) -> Result:
 
     # Try the live primary first, then the remaining registry candidates.
     urls = [PRIMARY_URL] + [u for u in WGI_URLS if u != PRIMARY_URL]
-    data = None
+    data = got_from = None
     saw_transient = False
     for url in urls:
         d, kind = _fetch(url)
         if kind == "ok" and d:
-            data = d
+            data, got_from = d, url
             break
         if kind == "transient":
             saw_transient = True
@@ -122,6 +124,9 @@ def update(unit, since) -> Result:
         tally.structural_unit()  # 200 + real workbook but parsed nothing -> schema break
         return finalize(tally, before, None, source=SOURCE)
 
-    n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+    n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
     tally.added_unit(max(0, n - before))
-    return finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))
+    res = finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))
+    if got_from != PRIMARY_URL:
+        res.new_vintage = NO_STAMP      # the probe reads PRIMARY_URL: its token does not describe a fallback's file
+    return res

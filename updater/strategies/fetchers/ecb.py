@@ -13,6 +13,22 @@ FILENAME encodes the exact SDMX selection that produced it:
   value (float64), freq (str). The CSV `KEY` (e.g. "EXR.D.USD.EUR.SP00.A") is the
   pre-joined series key = FLOW + the DSD dimension values dot-joined.
 
+OLD YEARS ARE REVISED TOO (2026-12-24). The request of point 3 below names the newest period only, so a revision of an
+older period never came: in one table (MNA, three countries) 2,232 of 4,741 values were not the ECB's, 2,114 of them before
+2025. Now each file is asked in one of three ways:
+  changes   &updatedAfter=<the day of the last complete answer, less OVERLAP_DAYS>: every value that the ECB changed since
+            then, of any period. HTTP 404 = no change. The day is kept for each file in _asked_after.json, with the
+            path key of the request: a day is used only for the same key, because a wrong key gives 404 too. Proved on
+            the publisher 2026-12-24 (MNA, three countries, changes since 2026-05-01): it named all 2,937 values that
+            our copy had wrong or not at all, each with the value of the whole answer, and left 2,487 equal ones out.
+  whole     a file without such a day: no startPeriod. Only in the first WHOLE_BUDGET_MIN of a pass and up to
+            WHOLE_MAX_ROWS stored rows. After it the file has its day.
+  newest    as in point 3: for the other files without a day, and when one of the two requests above does not come. It
+            gives the file no day, so the whole answer stays due. The pass prints how many files, and names some.
+The day moves only after the merge, and never when the answer had no table header or held a row that did not parse. A 404 to
+`changes` counts only when the control request of the pass (one euro rate) gave rows. After OLD_FAILS failures in a row of the first two
+ways the rest of the pass asks for the newest period only.
+
 DELTA STRATEGY (date-tail; the WHOLE source's enumeration is the set of on-disk
 files — each file IS a sub-unit with its own selection + max(obs_date)):
   For every parquet file under clean_full/ecb/:
@@ -65,7 +81,7 @@ import pyarrow.compute as pc
 from ... import blob, config, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after,
+from ._common import (Deadline, Tally, finalize, load_rotation, publisher_list, rotate_after,
                       save_rotation)
 
 # --------------------------------------------------------------------------- #
@@ -106,6 +122,13 @@ FREQ_LETTERS = set("D B M Q A W H S N E".split())
 CONNECT_RETRIES = 4
 DATA_TIMEOUT = 300
 STRUCT_TIMEOUT = 120
+ASKED_AFTER = "_asked_after.json"     # {file stem: UTC time of the request of its last complete answer that was merged}
+OVERLAP_DAYS = 3                       # `changes` asks from this many days before that time
+WHOLE_BUDGET_MIN = 15                  # no new `whole` request after this many minutes of the pass
+WHOLE_MAX_ROWS = 5_000_000             # stored rows; the body and the parsed rows are held in memory (16 GB runner)
+CHANGES_TIMEOUT = 90                   # seconds; an answer to `changes` is small
+OLD_FAILS = 3                          # after so many failed `changes` or `whole` requests in a row: newest only, to the end of the pass
+CONTROL_URL = f"{BASE}/data/ECB,EXR,1.0/D.USD.EUR.SP00.A?format=csvdata&detail=dataonly&lastNObservations=1"
 YEAR_RE = re.compile(r"^(19|20)\d\d$")
 # Min unparseable body rows from a 200 to call a sub-unit a structural break (a real
 # schema break dumps the whole cube's worth of rows; a few suppressed boundary cells
@@ -141,7 +164,7 @@ BUDGET_CUT = "not retried after budget"
 # HTTP
 # --------------------------------------------------------------------------- #
 def _http_get(url: str, accept: str | None = None, timeout: int = DATA_TIMEOUT,
-              stop=None) -> bytes:
+              stop=None, tries: int = CONNECT_RETRIES) -> bytes:
     """GET into memory, decompressing transport gzip/deflate.
 
     Raises urllib.error.HTTPError for 400/404 (so callers can treat as 'no data').
@@ -156,7 +179,7 @@ def _http_get(url: str, accept: str | None = None, timeout: int = DATA_TIMEOUT,
     if accept:
         headers["Accept"] = accept
     last = None
-    for attempt in range(CONNECT_RETRIES):
+    for attempt in range(tries):
         if attempt > 0 and stop is not None and stop.spent():
             raise TransientError(f"ecb GET {url}: {last}; {BUDGET_CUT}")
         try:
@@ -193,7 +216,7 @@ def _http_get(url: str, accept: str | None = None, timeout: int = DATA_TIMEOUT,
         # WAS covered (BadGzipFile is an OSError) while the deflate branch was not, so which
         # encoding the server chose decided whether a truncation retried or crashed.
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError,
-                http.client.HTTPException, zlib.error) as e:
+                http.client.HTTPException, zlib.error, EOFError) as e:      # EOFError: a gzip body cut short
             last = f"{type(e).__name__}: {e}"
         time.sleep(2 * (attempt + 1))
     raise TransientError(f"ecb GET {url}: {last}")
@@ -409,7 +432,8 @@ def _build_path_key(flow: dict, decoded: dict, sample_keys: list[str]) -> str | 
     return ".".join(pos)
 
 
-def _data_url(flow: dict, path_key: str | None, start: str | None, end: str | None) -> str:
+def _data_url(flow: dict, path_key: str | None, start: str | None, end: str | None,
+              after: str | None = None) -> str:
     sel = f"{flow['agency']},{flow['id']},{flow.get('version', '1.0')}"
     u = f"{BASE}/data/{sel}"
     if path_key:
@@ -419,6 +443,8 @@ def _data_url(flow: dict, path_key: str | None, start: str | None, end: str | No
         u += f"&startPeriod={start}"
     if end:
         u += f"&endPeriod={end}"
+    if after:
+        u += f"&updatedAfter={after}"
     return u
 
 
@@ -446,12 +472,16 @@ def _parse_csv(raw: bytes):
     ovi = hdr.index("OBS_VALUE")
     fri = hdr.index("FREQ") if "FREQ" in hdr else (
         hdr.index("FREQUENCY") if "FREQUENCY" in hdr else -1)
+    act = hdr.index("ACTION") if "ACTION" in hdr else -1        # only in an answer to updatedAfter
     keys, dates, vals, freqs = [], [], [], []
     n_body = 0
     n_null_vals = 0
     for row in rd:
         n_body += 1
         if len(row) <= tpi or len(row) <= ovi:
+            continue
+        if 0 <= act < len(row) and row[act] == "Delete":
+            n_null_vals += 1                    # taken back by the ECB: no new value; the stored row is kept, as ever
             continue
         if not row[ovi].strip():
             n_null_vals += 1
@@ -467,6 +497,12 @@ def _parse_csv(raw: bytes):
         vals.append(v)
         freqs.append(row[fri] if (0 <= fri < len(row)) else "")
     return keys, dates, vals, freqs, n_body, n_null_vals
+
+
+def _is_table(raw: bytes) -> bool:
+    """The answer starts with a csvdata header. An empty body and an error page with HTTP 200 do not."""
+    head = raw[:4000].decode("utf-8-sig", "replace").split("\n", 1)[0]
+    return "TIME_PERIOD" in head and "OBS_VALUE" in head
 
 
 # --------------------------------------------------------------------------- #
@@ -495,37 +531,55 @@ def _file_max_and_keys(path: str):
 
 
 # --------------------------------------------------------------------------- #
-# Catalog (reuse the ingester's enumeration output if present; else fetch live)
+# The dataflows, asked on every pass
 # --------------------------------------------------------------------------- #
-def _load_catalog(out_dir: str) -> dict:
-    """{(agency, flow): {agency,id,version,dsd,dsd_agency,dsd_version}}.
-
-    Prefer the on-disk _catalog.json the ingester already wrote (the SAME enumeration
-    — do not re-discover). Fall back to a live /dataflow enumeration only if absent."""
-    cat_path = os.path.join(out_dir, "_catalog.json")
-    flows = None
-    if os.path.exists(cat_path):
-        try:
-            flows = json.load(open(cat_path, encoding="utf-8")).get("flows")
-        except (ValueError, OSError):
-            flows = None
+def _ask_flows() -> list[dict]:
+    """[{agency,id,version,dsd,dsd_agency,dsd_version}] of ECB's /dataflow of now: one request, on every pass
+    (publisher_list). An old list keeps an old structure version, and lacks a flow that is new."""
+    try:
+        root = ET.fromstring(_http_get(f"{BASE}/dataflow", STRUCT_MIME, STRUCT_TIMEOUT))
+    except (urllib.error.HTTPError, ET.ParseError) as e:
+        raise TransientError(f"ecb dataflow list: {e}") from e
+    flows = []
+    for f in root.findall(".//str:Dataflow", NS):
+        ref = f.find("str:Structure/Ref", NS)
+        flows.append({
+            "agency": f.get("agencyID"), "id": f.get("id"),
+            "version": f.get("version") or "1.0",
+            "dsd": ref.get("id") if ref is not None else None,
+            "dsd_agency": ref.get("agencyID") if ref is not None else None,
+            "dsd_version": ref.get("version") if ref is not None else None,
+        })
     if not flows:
-        raw = _http_get(f"{BASE}/dataflow", STRUCT_MIME, STRUCT_TIMEOUT)
-        root = ET.fromstring(raw)
-        flows = []
-        for f in root.findall(".//str:Dataflow", NS):
-            ref = f.find("str:Structure/Ref", NS)
-            flows.append({
-                "agency": f.get("agencyID"), "id": f.get("id"),
-                "version": f.get("version") or "1.0",
-                "dsd": ref.get("id") if ref is not None else None,
-                "dsd_agency": ref.get("agencyID") if ref is not None else None,
-                "dsd_version": ref.get("version") if ref is not None else None,
-            })
-    out = {}
-    for f in flows:
-        out[(f["agency"], f["id"])] = f
-    return out
+        raise TransientError("ecb dataflow list: no dataflow in the answer")
+    return flows
+
+
+def _load_asked(out_dir: str) -> dict | None:
+    """{file stem: {"at": UTC time, "key": path key}}. None when the store could not be read: the pass then neither uses nor
+    replaces the list. A list that is no JSON is lost, and files are asked in whole again."""
+    try:
+        raw = blob.read_bytes(os.path.join(out_dir, ASKED_AFTER))
+    except Exception as e:                                          # noqa: BLE001
+        print(f"[ecb] {ASKED_AFTER} not read ({type(e).__name__}): newest periods only in this pass", flush=True)
+        return None
+    try:
+        got = json.loads(raw.decode("utf-8")) if raw else {}
+        return {k: v for k, v in got.items() if isinstance(v, dict) and _after(v.get("at"))}
+    except (ValueError, AttributeError) as e:
+        print(f"[ecb] {ASKED_AFTER} is damaged ({type(e).__name__}): files are asked in whole again", flush=True)
+        return {}
+
+
+def _after(asked: str) -> str | None:
+    """The updatedAfter text for a kept time; None when it is no time or lies in the future."""
+    try:
+        t = dt.datetime.strptime(asked, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return None
+    if t > dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) + dt.timedelta(hours=1):
+        return None
+    return (t - dt.timedelta(days=OVERLAP_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # --------------------------------------------------------------------------- #
@@ -554,9 +608,37 @@ def update(unit, since) -> Result:
     # insee_melodi, at ~7x the file count (R190 class).
     pfiles = rotate_after(pfiles, load_rotation(out_dir))
 
-    catalog = _load_catalog(out_dir)
+    asked = _load_asked(out_dir)
+    ways = {"changes": 0, "whole": 0, "newest": 0}
+    not_whole: list[str] = []       # files whose old periods did not come in this pass
+    too_large: list[str] = []       # of these, over WHOLE_MAX_ROWS: no pass reads them in whole
+    only_ours: dict[str, int] = {}  # rows that we hold and a whole answer does not; kept
+    count = {"reached": 0, "unchanged": 0, "deleted": 0, "failed": 0, "in_a_row": 0}
+    control: list[bool] = []
+
+    def _service_gives_rows() -> bool:
+        """One request a pass, at the first 404 to `changes` or `whole`: a service that answers 404 to everything proves nothing."""
+        if not control:
+            try:
+                raw = _http_get(CONTROL_URL, timeout=CHANGES_TIMEOUT, stop=dl, tries=2)
+                control.append(_is_table(raw) and bool(_parse_csv(raw)[1]))
+            except (TransientError, urllib.error.HTTPError):
+                control.append(False)
+            if not control[0]:
+                print("[ecb] the control request gave no rows: a 404 does not count as \"nothing changed\" in this pass", flush=True)
+        return control[0]
+
+    def _complete(stem, began, key):
+        """After the merge, or a proved "nothing changed": a kill before this line only asks once more."""
+        asked[stem] = {"at": began, "key": key}
+        try:
+            blob.write_bytes_atomic(os.path.join(out_dir, ASKED_AFTER),
+                                    json.dumps(asked, sort_keys=True).encode("utf-8"))
+        except Exception as e:                                      # noqa: BLE001
+            print(f"[ecb] {ASKED_AFTER} not stored after {stem}: {type(e).__name__}", flush=True)
 
     tally = Tally()
+    catalog = {(f["agency"], f["id"]): f for f in publisher_list(out_dir, _ask_flows, tally, SOURCE)}
     dl = Deadline(minutes=BUDGET_MIN)
     global _RUN_STOP
     _RUN_STOP = dl      # the DSD structure GET in _dim_order also stops retrying after it
@@ -623,9 +705,10 @@ def update(unit, since) -> Result:
 
         flow = catalog.get((decoded["agency"], decoded["flow"]))
         if flow is None:
-            # Not in the enumeration (should not happen) -> leave untouched.
+            # ECB's list has this flow no more: its file stays, and the note of the pass counts it.
             total += before
             tally.empty_unit()
+            tally.not_listed(SOURCE, [stem])
             continue
 
         freq = decoded["freq"] or file_freq or "D"
@@ -645,6 +728,8 @@ def update(unit, since) -> Result:
                 start = ys
             elif start < ys:
                 start = ys
+        count["reached"] += 1
+        began = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         try:
             path_key = _build_path_key(flow, decoded, sample_keys)
@@ -658,15 +743,48 @@ def update(unit, since) -> Result:
             _rewind_if_cut(e, i)
             continue
 
-        url = _data_url(flow, path_key, start, end)
+        day = (asked or {}).get(stem) or {}
+        after = _after(day["at"]) if day and day.get("key") == path_key else None
+        if before > WHOLE_MAX_ROWS and not after:
+            too_large.append(f"{stem} ({before:,})")
+        way = ("newest" if asked is None or count["in_a_row"] >= OLD_FAILS else
+               "changes" if after else
+               "whole" if before <= WHOLE_MAX_ROWS and dl.elapsed_min() < WHOLE_BUDGET_MIN else "newest")
+        url = _data_url(flow, path_key, start, end)          # the newest period only
+        old_too = _data_url(flow, path_key, None if end is None else end[:4] + "-01-01", end, after)
 
         # Fetch the delta window. `stop=dl`: once the budget is spent, a failed attempt is not
         # retried. The file is booked transient, and _rewind_if_cut moves the bookmark back one
         # file so its next pass (whenever ecb is due again) starts with this one.
         t_get = time.monotonic()
         try:
-            raw = _http_get(url, timeout=DATA_TIMEOUT, stop=dl)
+            if way != "newest":
+                try:
+                    raw = _http_get(old_too, timeout=CHANGES_TIMEOUT if way == "changes" else DATA_TIMEOUT, stop=dl, tries=1)
+                    if not _is_table(raw):
+                        raise TransientError(f"HTTP 200 without a table, {len(raw)} bytes")
+                    count["in_a_row"] = 0
+                except (TransientError, urllib.error.HTTPError) as e:
+                    answered = getattr(e, "code", None) == 404 and _service_gives_rows()      # this file has none; the service works
+                    count["in_a_row"] = 0 if answered else count["in_a_row"] + 1
+                    if answered and way == "changes":
+                        raise
+                    count["failed"] += 1
+                    print(f"[ecb] {stem}: {way} did not come ({str(e)[-80:]}); newest period only", flush=True)
+                    if dl.spent():
+                        raise TransientError(f"{way}: {str(e)[-60:]}; {BUDGET_CUT}") from e
+                    way = "newest"
+            if way == "newest":
+                not_whole.append(stem)
+                raw = _http_get(url, timeout=DATA_TIMEOUT, stop=dl)
         except urllib.error.HTTPError as e:
+            if e.code == 404 and way == "changes":
+                ways[way] += 1
+                count["unchanged"] += 1
+                _complete(stem, began, path_key)    # the ECB says that no value changed since then
+                tally.empty_unit()
+                total += before
+                continue
             if e.code in (400, 404):
                 # No data in this newer window — a quiet tail. (An ECB 400/404 on a
                 # startPeriod query past the last obs is the normal 'nothing new'.)
@@ -685,6 +803,12 @@ def update(unit, since) -> Result:
             cur["get_s"] = time.monotonic() - t_get
 
         keys, dates, vals, freqs, n_body, n_null_vals = _parse_csv(raw)
+        unread = n_body - n_null_vals - len(dates)      # rows with a value or a period that did not parse
+        if way == "changes":
+            count["deleted"] += raw.count(b",Delete")
+        if unread and way != "newest":
+            print(f"[ecb] {stem}: {unread:,} of {n_body:,} rows of the answer did not parse; its day does not move", flush=True)
+            not_whole.append(stem)
 
         if not dates:
             # 200 but nothing parseable. finalize() raises DefinitiveError on the FIRST
@@ -706,19 +830,26 @@ def update(unit, since) -> Result:
                     f"({n_null_vals} null-valued)")
             else:
                 tally.empty_unit()
+                if way == "changes" and n_body and not unread:
+                    ways[way] += 1
+                    count["unchanged"] += 1
+                    _complete(stem, began, path_key)          # only periods without a value
+                elif way != "newest" and not unread:
+                    not_whole.append(stem)
             total += before
             continue
 
-        # Restrict to rows at/after the file's stored max (defensive: the API can
-        # round startPeriod down to a coarser granularity for some freqs).
+        # `newest`: restrict to rows at/after the file's stored max (defensive: the API can
+        # round startPeriod down to a coarser granularity for some freqs). The other two ways keep every period.
         new_tbl = pa.table({
             "series_key": pa.array(keys, pa.string()),
             "obs_date":   pa.array(dates, pa.date32()),
             "value":      pa.array(vals, pa.float64()),
             "freq":       pa.array(freqs, pa.string()),
         })
-        new_tbl = new_tbl.filter(pc.greater_equal(new_tbl.column("obs_date"),
-                                                  pa.scalar(max_obs, pa.date32())))
+        if way == "newest":
+            new_tbl = new_tbl.filter(pc.greater_equal(new_tbl.column("obs_date"),
+                                                      pa.scalar(max_obs, pa.date32())))
         if new_tbl.num_rows == 0:
             tally.empty_unit()
             total += before
@@ -746,6 +877,11 @@ def update(unit, since) -> Result:
             total += before
             continue
         total += n
+        ways[way] += 1
+        if way == "whole" and n > new_tbl.num_rows:
+            only_ours[stem] = n - new_tbl.num_rows
+        if way != "newest" and not unread:
+            _complete(stem, began, path_key)
         # NET-DELTA -> ADDED: this file returned and parsed REAL rows this run
         # (new_tbl is non-empty here), so it is a data-bearing (added) sub-unit even
         # when the boundary re-fetch nets 0 new rows after dedup (merge returns the
@@ -761,10 +897,17 @@ def update(unit, since) -> Result:
 
     _close_file()
     _RUN_STOP = None
+    print(f"[ecb] merged or unchanged: {ways['changes']} files by the changes since their last answer, {ways['whole']} in whole, "
+          f"{ways['newest']} by the newest period only; {len(asked or {})} of {len(pfiles)} files have a complete answer. Old periods "
+          f"not read in this pass: {len(not_whole)} {not_whole[:20]}", flush=True)
+    print(f"[ecb] files reached: {count['reached']} of {len(pfiles)} in {dl.elapsed_min():.1f} min; requests for old periods that failed: "
+          f"{count['failed']}; rows taken back by the ECB and kept here: {count['deleted']:,}; rows that only we hold: "
+          f"{sum(only_ours.values()):,} in {len(only_ours)} files {sorted(only_ours.items(), key=lambda x: -x[1])[:10]}; too large to be "
+          f"asked in whole: {len(too_large)} {too_large[:20]}", flush=True)
     # A perfectly healthy run can have nearly every file return "nothing newer", so
     # only a TRULY wholesale all-empty/404 window should trip the structural floor.
     return finalize(tally, total, maxd, source=SOURCE, series_cursors=cursors,
-                    empty_window_floor=len(pfiles) - 1)
+                    empty_window_floor=len(pfiles) - 1 + count["unchanged"])      # a proved "nothing changed" is no empty window
 
 
 def _rewind_bookmark(out_dir: str, pfiles: list, i: int, err) -> None:

@@ -389,7 +389,8 @@ def update(unit, since) -> Result:
             if year < today.year and len((text or "").strip()) > 200:
                 tally.structural_unit(f"{year}")
             else:
-                tally.empty_unit()
+                # the current year in its first days has no row; a year of which we hold rows has some
+                tally.missing_unit(SOURCE, str(year), "a file without a rate", held=last is not None and year <= last.year)
             time.sleep(0.3)
             continue
         added = 0

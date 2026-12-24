@@ -55,6 +55,7 @@ def imf(monkeypatch, tmp_path):
     """IMF serves `box['xml']`; the store is tmp_path."""
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
     monkeypatch.setattr(M.config, "source_dir", lambda sid: str(tmp_path))
+    monkeypatch.setattr(M.config, "DATA_ROOT", str(tmp_path / "data" / "clean_full"))    # the stage goes beside it
     monkeypatch.setattr(M, "_flow_version", lambda flow: "12.0.0")
     monkeypatch.setattr(M.config, "STATE_DB", str(tmp_path / "no_state.db"))
     box = {"xml": doc(ser())}
@@ -142,6 +143,14 @@ def test_a_variant_without_data_does_not_count(imf):
     assert rows(imf["path"])[("GFS_SOO:ALB.A.G1.G1_T.S13.XDC", 2024)] == 9.0
 
 
+@pytest.mark.parametrize("other", [ser(obs=(("2024", "9"),)), ser(METHODOLOGY="GFSM01", obs=(("2024", "9"),))])
+def test_a_tagged_variant_without_data_does_not_count(imf, other):
+    imf["xml"] = doc(*FILL, other, ser(METHODOLOGY="GFSM14", obs=(("2024", "NaN"),)))
+    assert run().status == "ok", "one variant has data, so nothing is split"
+    assert rows(imf["path"])[("GFS_SOO:ALB.A.G1.G1_T.S13.XDC", 2024)] == 9.0
+    assert not [k for k, _ in rows(imf["path"]) if "~" in k]
+
+
 def test_a_real_new_dimension_is_refused_and_the_store_is_untouched(imf):
     run()
     before = imf["path"].read_bytes()
@@ -171,7 +180,7 @@ def test_a_slice_that_splits_a_key_is_refused_and_not_kept_for_resume(imf, monke
     imf["xml"] = doc(*FILL, ser(), ser(METHODOLOGY="GFSM14"))
     with pytest.raises(ing.KeyFormRefused, match="sliced"):
         ing._pull_sliced("GFS_SOO", "IMF.STA", SOO, str(imf["path"]), 0, resume_token="v")
-    assert not glob.glob(str(tmp_path / "*.slice00.parquet"))
+    assert not glob.glob(str(tmp_path / "*.slice00*")), "the slice, its key record or its document is still there"
 
 
 # ---- the hold and the tag record (review of PR 395: A, B) ------------------------------------------------

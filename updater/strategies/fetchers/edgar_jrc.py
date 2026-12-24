@@ -252,7 +252,7 @@ def update(unit, since) -> Result:
     })
 
     try:
-        n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+        n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
     except DefinitiveError as e:
         # The never-shrink guard fired. The EXISTING parquet stores ~3.36M SECTORAL
         # rows all collapsed under country-level series_key (EDGAR:{gas}:{iso3}) — i.e.

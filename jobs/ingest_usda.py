@@ -658,6 +658,9 @@ def _build_cube(grp, path):
         "input": inp, "verified": True, "rows": n, "malformed": bad, "parts": names,
         "min_date": mn, "max_date": mx,
         "built_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    from core.atomic import to_disk  # noqa: PLC0415
+    for part in parts:                          # the mark below must never stand for parts that are not there
+        to_disk(part)
     open(os.path.join(new, DONE_FILE), "w").close()        # committed: the next rename publishes
     return n, bad, mn, mx
 
@@ -845,6 +848,7 @@ def main(keep_old: bool = False):
                       flush=True)
                 continue
             print(f"  CUBE {grp:24} REBUILD from {inp['fname']} ({why})", flush=True)
+            print(f"[orchestrator] STEP usda/_all ingest {grp}", flush=True)     # for a desktop pass's watchdog
             n, bad, mn, mx = _build_cube(grp, path)
             swap_in(grp, keep_old=keep_old)
             print(f"  CUBE {grp:24} rows={n:,} malformed={bad} dates {mn}..{mx} -> swapped live",

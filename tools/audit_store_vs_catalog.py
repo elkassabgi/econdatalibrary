@@ -88,6 +88,7 @@ if ROOT not in sys.path:
 from core.broaden_catalog import KEY_COL_CANDIDATES              # noqa: E402
 import atexit                                                    # noqa: E402
 import shutil                                                    # noqa: E402
+from core.store_files import is_working_file                     # noqa: E402
 from core import duck_spill                                      # noqa: E402
 
 # ONE spill directory for this PROCESS (R612). Built once, not per call: temp_directory is
@@ -525,7 +526,8 @@ def main() -> int:
         files = [os.path.join(root, f)
                  for root, _dirs, fs in os.walk(os.path.join(STORE, d))
                  for f in fs
-                 if f.endswith(".parquet") and not f.endswith("__series.parquet")]
+                 if f.endswith(".parquet") and not f.endswith("__series.parquet")
+                 and not is_working_file(os.path.join(root, f), os.path.join(STORE, d))]
         if not files:
             # NEVER a silent continue. R390: "a guard is the LAST place to tolerate a silent
             # skip, so any branch where it cannot evaluate must print and be read as UNCHECKED,

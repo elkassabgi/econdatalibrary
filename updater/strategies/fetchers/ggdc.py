@@ -33,6 +33,7 @@ import pyarrow as pa
 import requests
 
 from ... import config, blob, merge
+from ...errors import DefinitiveError
 from ..base import Result
 from ._common import RotationCycle, Tally, finalize
 from ._vintage import http_vintage, UA
@@ -242,7 +243,12 @@ def update(unit, since) -> Result:
         })
         # Publish ONLY via merge (atomic, dedup, never-shrink). Honest new-row count is the
         # merge delta (n - before), not parsed rows — an unchanged release merges to 0 new.
-        n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+        try:
+            n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
+        except DefinitiveError as e:                     # this file only: nothing was written, the others go on
+            tally.transient_unit(f"{fname}: {str(e)[:200]}")
+            total_rows += before
+            continue
         tally.added_unit(max(0, n - before))
         total_rows += n
         if md is not None and (last_obs is None or md > last_obs):

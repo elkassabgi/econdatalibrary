@@ -51,6 +51,9 @@ import pyarrow.parquet as pq
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+from core import crawl_out  # noqa: E402
+from core import csv_proof  # noqa: E402
+from core.store_files import is_working_file  # noqa: E402 - never a loader's working file
 
 
 SOURCE = "istat"
@@ -277,12 +280,16 @@ def main() -> int:
     ap.add_argument("--only", default="",
                     help="comma-separated flow stems to derive; the split map is MERGED, not "
                          "replaced, so a targeted re-run cannot orphan the other flows' parts")
+    csv_proof.add_missing_ok(ap)
     a = ap.parse_args()
     if not a.dry_run and not a.bucket:
         ap.error("--bucket is required unless --dry-run")
+    if not a.dry_run and not crawl_out.may_send(SOURCE):
+        ap.error(f"nothing of {SOURCE} is sent between its preparation ({crawl_out.closed_since(SOURCE)}) and the switch: the "
+                 f"local store and the cloud store are proved with each other in that time (tools/crawl_waiting.py)")
 
     files = sorted(f.replace("\\", "/") for f in glob.glob(os.path.join(STORE, "*.parquet"))
-                   if not f.endswith("__series.parquet"))
+                   if not f.endswith("__series.parquet") and not is_working_file(f, STORE))
     n_store = len(files)          # BEFORE --only filters it. NOTE --limit narrows nothing here: it breaks
                                  # the LOOP, which is why `processed` exists below
     n_done = 0                    # what the loop ACTUALLY processed; --limit breaks it
@@ -311,6 +318,8 @@ def main() -> int:
         # THE CSV STORE (plan step 1): R2 before T0, the self-hosted blob store after it - never local files
         from updater import blob as _blob, derive as _derive              # noqa: PLC0415
         store = _blob.csv_store(a.bucket)
+        csv_proof.refuse_missing([SOURCE], a.bucket, os.path.dirname(STORE), a.missing_here_ok,
+                                 csv_proof.stems(want) if a.only else None)
         if a.skip_existing:
             pref = f"{a.prefix}/{urllib.parse.quote(SOURCE + ':', safe='')}"
             existing.update(store.list_keys(pref))

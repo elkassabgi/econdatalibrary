@@ -12,6 +12,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import derive_statcan_tables as D  # noqa: E402
+from core import csv_proof  # noqa: E402
 from updater import blob  # noqa: E402
 
 
@@ -37,6 +38,7 @@ def run(tmp_path, monkeypatch):
                              "value": [1.0, 2.0, 3.0]}), store_dir / "12100001.parquet")
     monkeypatch.setattr(D, "STORE", str(store_dir))
     monkeypatch.setattr(D, "ROOT", str(tmp_path))
+    monkeypatch.setattr(csv_proof, "refuse_missing", lambda *a, **k: [])            # tests/test_csv_proof.py
 
     def go(store, *extra):
         monkeypatch.setenv("AQUEDUCT_BACKEND", "x")                       # then DELETED: the default route (R1200)
@@ -61,6 +63,28 @@ def test_the_csvs_reach_the_blob_store_gzipped(run):
     body = next(iter(store.put.values()))
     assert body[:2] == b"\x1f\x8b", "gzipped at enqueue, handed to put_atomic as-is"
     assert gzip.decompress(body).decode().count("\n") == 4, "header + three rows"
+
+
+def test_a_store_file_that_is_only_on_r2_refuses_the_run(run, monkeypatch):
+    asked = []
+
+    def refuse(names, bucket, root, permitted=(), concerns=None):
+        asked.append((list(names), os.path.basename(root), list(permitted)))
+        raise SystemExit(2)
+    monkeypatch.setattr(csv_proof, "refuse_missing", refuse)
+    store = Store()
+    with pytest.raises(SystemExit) as e:
+        run(store, csv_proof.MISSING_OK, "k")
+    assert e.value.code == 2 and store.put == {} and asked == [(["statcan"], "clean_full", ["k"])]
+
+
+def test_a_run_over_named_cubes_asks_only_for_them(run, monkeypatch):
+    seen = []
+    monkeypatch.setattr(csv_proof, "refuse_missing", lambda *a: seen.append(a[-1]) or [])
+    run(Store())
+    run(Store(), "--only", "12100001")
+    assert seen[0] is None and seen[1]("clean_full/statcan/12100001.parquet")
+    assert not seen[1]("clean_full/statcan/12100002.parquet")
 
 
 def test_skip_existing_lists_the_blob_store(run):

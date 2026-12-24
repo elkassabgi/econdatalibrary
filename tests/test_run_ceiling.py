@@ -220,19 +220,58 @@ def test_run_once_hands_the_drain_over_only_when_the_csv_fence_held():
              and getattr(n.func, "id", None) == "_drain_csv_retry_queue"]
     assert len(calls) == 1 and [ast.unparse(a) for a in calls[0].args] == ["unit", "blob", "store"], \
         [ast.unparse(c) for c in calls]
-    # MODULE-WIDE (review AR-413 O3): a drain call hidden in a helper would pass the run_once-only count above. The
-    # only other caller is the leftover drain after the unit loop, which runs no fresh CSV phase and so has no
-    # fence verdict to share (its gates: tests/test_drain_retry_on_no_change.py).
+    # MODULE-WIDE (review AR-413 O3): a drain call hidden in a helper would pass the run_once-only count above. The two
+    # other callers have no fence verdict to share, for no fresh CSV phase ran before them: the leftover drain stands
+    # after the unit loop and ends by its own deadline, and _pay_dead_pass runs in the loop, only for a turn that ended
+    # "no_change". It gives no deadline and no gate, so its time is what is left of the run (_capped_derive_budget and
+    # _csv_fence_min; run in the next test). Their other gates: tests/test_drain_retry_on_no_change.py.
     tree = ast.parse(inspect.getsource(orchestrate))
     callers = sorted({fn.name for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
                       for n in ast.walk(fn) if isinstance(n, ast.Call)
                       and getattr(n.func, "id", None) == "_drain_csv_retry_queue"})
-    assert callers == ["_leftover_turn", "run_once"], callers
+    assert callers == ["_leftover_turn", "_pay_dead_pass", "run_once"], callers
     every = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_drain_csv_retry_queue"]
-    assert len(every) == 2, [ast.unparse(c) for c in every]
+    assert len(every) == 3, [ast.unparse(c) for c in every]
+    pay = [c for c in ast.walk(_fn_ast("_pay_dead_pass")) if isinstance(c, ast.Call)
+           and getattr(c.func, "id", None) == "_drain_csv_retry_queue"]
+    assert [([ast.unparse(a) for a in c.args], [k.arg for k in c.keywords]) for c in pay] == [(["unit", "blob", "store"], ["skip"])]
+    paid = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_pay_dead_pass"]
+    assert len(paid) == 1
+    only = [n for n in ast.walk(run_once) if isinstance(n, ast.If) and ast.unparse(n.test) == "_dead and status == 'no_change'"
+            and any(ast.unparse(c) == ast.unparse(paid[0]) for s in n.body for c in ast.walk(s))]
+    assert len(only) == 1
     gates = [n for n in ast.walk(run_once) if isinstance(n, ast.If) and ast.unparse(n.test) == "not _csv_fence_tripped"
              and any(c is calls[0] for s in n.body for c in ast.walk(s))]
     assert len(gates) == 1
+
+
+@pytest.mark.parametrize("left_s, budget, fence", [(-60, 0.05, 1.0), (600, 10.0, 12.0)])
+def test_the_payment_of_a_dead_pass_takes_only_what_is_left_of_the_run(tmp_path, monkeypatch, left_s, budget, fence):
+    """Past the run's end it may start 3 seconds of work under a fence of one minute; before it, the remainder."""
+    import contextlib
+    from types import SimpleNamespace
+    from updater import derive
+    from updater.state import StateStore
+    monkeypatch.delenv("AQUEDUCT_DERIVE_BUDGET_MIN", raising=False)
+    seen = {}
+
+    @contextlib.contextmanager
+    def deadline(label, minutes):
+        seen["fence"] = minutes
+        yield
+    monkeypatch.setattr(orchestrate, "_unit_deadline", deadline)
+    monkeypatch.setattr(derive, "derive_and_put", lambda ids, *_a, **k: seen.update(ids=list(ids), budget=k.get("budget_min"))
+                        or {"put": 0, "put_ids": [], "failed": list(ids)})
+    store = StateStore(str(tmp_path / "state.db"))
+    try:
+        store.enqueue_csv_retry("cnb", ["cnb:A"], "planted")
+        orchestrate._RUN_DEADLINE_TS = time.time() + left_s
+        orchestrate._pay_dead_pass(SimpleNamespace(source_id="cnb", unit_id="_all", key="cnb/_all"), object(), store, {"cnb:A"})
+    finally:
+        store.close()
+    assert seen["ids"] == ["cnb:A"]
+    assert seen["budget"] == pytest.approx(budget, abs=0.2 if left_s > 0 else 0)
+    assert seen["fence"] == pytest.approx(fence, abs=0.2 if left_s > 0 else 0)
 
 
 def test_the_drain_arms_its_own_fence_around_derive():

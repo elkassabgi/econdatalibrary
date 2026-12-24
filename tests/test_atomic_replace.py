@@ -120,16 +120,11 @@ def test_the_backoff_is_short_enough_to_report_and_long_enough_to_clear():
     "retry logic itself is tested above on every platform with an injected failure, rather "
     "than skipped into non-existence on the platform that runs CI."))
 def test_a_REAL_open_handle_is_cleared(tmp_path):
-    """The actual Windows collision, with a real handle, released by a timer."""
-    import threading
-
+    """The actual Windows collision, with a real handle. It is closed after the first refusal: a timer could run out while
+    the new file is still being flushed."""
     tmp, dest = _pair(tmp_path)
-    fh = open(dest, "rb")
-    threading.Timer(0.25, fh.close).start()
-    try:
-        n = replaced_after(tmp, dest)
-    finally:
-        if not fh.closed:
-            fh.close()
-    assert n >= 1, "the handle did not actually block the replace; this proved nothing"
+    seen = []
+    with open(dest, "rb") as fh:
+        atomic_replace(tmp, dest, on_retry=lambda i, _wait, _e: (seen.append(i), fh.close()))
+    assert seen == [1], "the handle did not actually block the replace; this proved nothing"
     assert open(dest, "rb").read() == b"new"

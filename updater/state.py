@@ -6,6 +6,7 @@ is the architectural fix for the 79 sources that froze existing series on re-run
 """
 from __future__ import annotations
 import json
+import os
 import sqlite3
 import sys
 from datetime import datetime, timezone, timedelta
@@ -89,6 +90,32 @@ CREATE TABLE IF NOT EXISTS coverage_owed(
   series_id TEXT PRIMARY KEY, start_date TEXT, end_date TEXT, noted_utc TEXT);
 CREATE TABLE IF NOT EXISTS coverage_refused(
   series_id TEXT PRIMARY KEY, source_id TEXT, reason TEXT, noted_utc TEXT);
+-- A series whose publisher shows a mark in place of a number in EVERY period. It gets no CSV, and nobody owes one, so it is
+-- not a row of csv_desktop_owed. word: 'withheld' (every mark is "(D)"), 'not_shown', or '' = a number came back and the
+-- catalogue mark must go. told: 1 when the catalogue row says the same (core/no_values.py); a row with word '' is deleted
+-- when it is told. first_date, last_date: of the CSV with the number that came back, for the catalogue row.
+CREATE TABLE IF NOT EXISTS csv_no_numbers(
+  series_id TEXT PRIMARY KEY, source_id TEXT, noted_utc TEXT, word TEXT, periods INTEGER, told INTEGER DEFAULT 0,
+  first_date TEXT, last_date TEXT);
+-- Stored numbers that a merge made empty because the publisher now prints a mark there (Result.withdrawn_numbers).
+-- cells: numbers other than 0; zeros: stored zeros.
+CREATE TABLE IF NOT EXISTS values_withdrawn(
+  source_id TEXT, unit_id TEXT, noted_utc TEXT, cells INTEGER, zeros INTEGER, covered INTEGER, allowed_by TEXT, sample TEXT,
+  PRIMARY KEY(source_id, unit_id, noted_utc));
+-- What the last look at a publisher's release calendar said (updater/release_calendar.py). problem: why the calendar cannot be
+-- used, NULL when it can; since: the first check of an unbroken row of problems.
+CREATE TABLE IF NOT EXISTS release_calendar_check(
+  source_id TEXT PRIMARY KEY, checked_utc TEXT, problem TEXT, since TEXT, release TEXT, released_utc TEXT);
+-- What the rule for quiet units said at its last look (updater/ask_again.py). verdict: ask, wait or held; why_not: why a held
+-- unit is not asked again before next_utc. verdict no_answer: its cheap question got none since looked_utc, why_not says why.
+CREATE TABLE IF NOT EXISTS ask_again_check(
+  source_id TEXT, unit_id TEXT, looked_utc TEXT, verdict TEXT, reason TEXT, why_not TEXT, next_utc TEXT,
+  PRIMARY KEY(source_id, unit_id));
+-- How many stored values the merges of one unit's run changed (updater/revisions.py): stored = in the files written,
+-- compared = given again by the publisher, not_counted > 0 = a write of the run was not compared. detail: JSON.
+CREATE TABLE IF NOT EXISTS value_changes(
+  source_id TEXT, unit_id TEXT, noted_utc TEXT, stored INTEGER, compared INTEGER, changed INTEGER, not_counted INTEGER,
+  detail TEXT, PRIMARY KEY(source_id, unit_id, noted_utc));
 -- A fetcher's record that a pass's CSV outcome is in THIS state (Result.build_receipt; review AR-477
 -- F3/F4). run_once writes it after every booking of an ok or partial pass, so it reaches a later run
 -- only together with those bookings: a state that is thrown away loses it too. fhfa compares it with
@@ -96,7 +123,17 @@ CREATE TABLE IF NOT EXISTS coverage_refused(
 -- were kept.
 CREATE TABLE IF NOT EXISTS build_receipt(
   source_id TEXT, unit_id TEXT, receipt TEXT, recorded_utc TEXT, PRIMARY KEY(source_id, unit_id));
+-- A crash of the csv retry drain, one row per source (CSV_DRAIN_ALL: the drain after the unit loop, outside any one
+-- source). unit_state.last_error cannot hold it: a later pass writes over it. The row goes away when a drain of
+-- that source runs to its end (orchestrate._drain_ended), or after CSV_DRAIN_QUIET later drains that tried ids without
+-- a crash (`quiet`; orchestrate._drain_quiet): a queue longer than its drain time never sees an end.
+CREATE TABLE IF NOT EXISTS csv_drain_crash(
+  source_id TEXT PRIMARY KEY, reason TEXT, first_utc TEXT, last_utc TEXT, crashes INTEGER DEFAULT 1,
+  quiet INTEGER DEFAULT 0);
 """
+
+CSV_DRAIN_ALL = "(csv retry drain after the unit loop)"
+CSV_DRAIN_QUIET = 3
 
 _SRC_COLS = ["source_id", "strategy", "cadence", "status", "last_success_utc",
              "last_attempt_utc", "owner", "enabled", "note"]
@@ -132,6 +169,17 @@ def _clean_debt_note(note):
     return no_request_query(words) + _KEYS_MARK + keys if is_list else no_request_query(note)
 
 
+def commits_to_disk(path: str) -> None:
+    """Wait until every commit of this state.db is on the disk. The store runs in WAL mode with synchronous=NORMAL: a
+    commit then survives the end of the process, but after a loss of power the last ones can be gone. They are all in the
+    -wal file; without one the last connection has moved them into state.db and flushed that."""
+    try:
+        with open(path + "-wal", "rb+") as f:
+            os.fsync(f.fileno())
+    except FileNotFoundError:
+        pass
+
+
 class StateStore:
     def __init__(self, path: str | None = None):
         config.ensure_dirs()
@@ -157,6 +205,16 @@ class StateStore:
 
     def close(self):
         self.db.close()
+
+    def _new_table(self, table, sql) -> list:
+        """The rows of a table that later code added. A state file that only older code has opened for writing does not
+        have it: 0 rows, so that a read-only reader (the health gate) does not fail. Any other error is raised."""
+        try:
+            return self.db.execute(sql).fetchall()
+        except sqlite3.OperationalError as e:
+            if str(e) == f"no such table: {table}":
+                return []
+            raise
 
     # ---- generic upsert helper ----
     def _upsert(self, table, cols, pk, current, kw):
@@ -360,6 +418,29 @@ class StateStore:
             [(no_request_query(r), str(s)) for s, r in reasons.items()])
         self.db.commit()
 
+    def note_csv_drain_crash(self, source_id, reason):
+        """One more crash of this source's drain: the last reason, the first and last time, and how many."""
+        reason = " ".join(no_request_query(reason).split())[:200].encode("ascii", "backslashreplace").decode()
+        now = now_utc()
+        self.db.execute(
+            "INSERT INTO csv_drain_crash(source_id,reason,first_utc,last_utc,crashes) VALUES(?,?,?,?,1) "
+            "ON CONFLICT(source_id) DO UPDATE SET reason=excluded.reason, last_utc=excluded.last_utc, "
+            "crashes=csv_drain_crash.crashes+1, quiet=0", (source_id, reason, now, now))
+        self.db.commit()
+
+    def note_csv_drain_quiet(self, source_id):
+        """One more drain that tried ids without a crash; after CSV_DRAIN_QUIET of them the crash row goes away."""
+        self.db.execute("UPDATE csv_drain_crash SET quiet=quiet+1 WHERE source_id=?", (source_id,))
+        self.db.execute("DELETE FROM csv_drain_crash WHERE source_id=? AND quiet>=?", (source_id, CSV_DRAIN_QUIET))
+        self.db.commit()
+
+    def clear_csv_drain_crash(self, source_id):
+        self.db.execute("DELETE FROM csv_drain_crash WHERE source_id=?", (source_id,))
+        self.db.commit()
+
+    def csv_drain_crashes(self) -> list:
+        return [dict(r) for r in self._new_table("csv_drain_crash", "SELECT * FROM csv_drain_crash ORDER BY source_id")]
+
     def clear_csv_retries(self, series_ids):
         self.db.executemany("DELETE FROM csv_retry_queue WHERE series_id=?",
                             [(s,) for s in series_ids])
@@ -368,8 +449,8 @@ class StateStore:
     # ---- catalogue dates of published CSVs (core/coverage_dates.py) ----
     def coverage_owed(self) -> dict:
         """{series_id: (start_date, end_date)} still to be written to the catalogue."""
-        return {sid: (lo, hi) for sid, lo, hi in self.db.execute(
-            "SELECT series_id, start_date, end_date FROM coverage_owed")}
+        return {sid: (lo, hi) for sid, lo, hi in self._new_table(
+            "coverage_owed", "SELECT series_id, start_date, end_date FROM coverage_owed")}
 
     def book_coverage(self, spans: dict, refused: dict):
         """In one transaction: owe {series_id: (start, end)}, and keep {series_id: reason} as refused. The newest CSV
@@ -406,7 +487,8 @@ class StateStore:
     def coverage_refused_counts(self) -> dict:
         """{source_id: {reason: ids}}"""
         out: dict = {}
-        for source, why, n in self.db.execute(
+        for source, why, n in self._new_table(
+                "coverage_refused",
                 "SELECT source_id, reason, COUNT(*) FROM coverage_refused GROUP BY source_id, reason"):
             out.setdefault(source, {})[why] = n
         return out
@@ -529,6 +611,77 @@ class StateStore:
         self.db.executemany("DELETE FROM csv_desktop_owed WHERE series_id=?",
                             [(str(s),) for s in series_ids])
         self.db.commit()
+
+    # ---- series without a published number, and numbers that the publisher withdrew ----
+    def note_csv_no_numbers(self, source_id, items):
+        """items: iterable of (series_id, word, periods, first date, last date). One row per id; `told` starts at 0 each time, because the row
+        that the catalogue sync sends may come from a catalogue that never got the mark. An id with a word owes the catalogue
+        no dates any more, in the same transaction: a late flush would write them beside the mark."""
+        items = list(items)
+        try:
+            self.db.executemany(
+                "INSERT INTO csv_no_numbers(series_id,source_id,noted_utc,word,periods,first_date,last_date,told) "
+                "VALUES(?,?,?,?,?,?,?,0) "
+                "ON CONFLICT(series_id) DO UPDATE SET source_id=excluded.source_id, noted_utc=excluded.noted_utc, "
+                "word=excluded.word, periods=excluded.periods, first_date=excluded.first_date, last_date=excluded.last_date, "
+                "told=0",
+                [(str(s), source_id, now_utc(), word, periods, first, last) for s, word, periods, first, last in items])
+            for table in ("coverage_owed", "coverage_refused"):
+                self.db.executemany(f"DELETE FROM {table} WHERE series_id=?", [(str(i[0]),) for i in items if i[1]])
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def csv_no_numbers(self, source_id, untold=False):
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM csv_no_numbers WHERE source_id=?" + (" AND told=0" if untold else "") + " ORDER BY series_id",
+            (source_id,))]
+
+    def told_csv_no_numbers(self, series_ids):
+        """The catalogue rows of these ids say what this table says. A row whose number came back has no more to say."""
+        ids = [(str(s),) for s in series_ids]
+        self.db.executemany("DELETE FROM csv_no_numbers WHERE series_id=? AND word=''", ids)
+        self.db.executemany("UPDATE csv_no_numbers SET told=1 WHERE series_id=?", ids)
+        self.db.commit()
+
+    def note_values_withdrawn(self, source_id, items):
+        """items: Result.withdrawn_numbers. An entry that is there already stays as it is."""
+        self.db.executemany(
+            "INSERT OR IGNORE INTO values_withdrawn(source_id,unit_id,noted_utc,cells,zeros,covered,allowed_by,sample) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            [(source_id, x["group"], x["noted_utc"], int(x["cells"]), int(x["zeros"]), int(x["covered"]), x["allowed_by"],
+              ", ".join(x.get("sample") or [])[:300]) for x in items])
+        self.db.commit()
+
+    def note_value_changes(self, source_id, unit_id, count, kept_days):
+        """count: revisions.Count of one run. Rows older than kept_days go.
+
+        The FIRST count books its own time too, in value_changes_start, in the same transaction. The table is made here and
+        not in the schema: while it is absent, nobody has started, and the start is the oldest count that is there (now,
+        when there is none). A table that is there and EMPTY has lost its row: it stays empty, and the mail says so."""
+        from .revisions import FIRST_WEEK                                      # noqa: PLC0415
+        now, detail, first = now_utc(), count.to_json(), None                  # a fault in the count starts nothing
+        self.db.commit()                                                       # what waits is not ours: a rollback must not lose it
+        try:
+            self.db.execute("BEGIN IMMEDIATE")                                 # all of it, or nothing
+            if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='value_changes_start'").fetchone():
+                first = self.db.execute("SELECT MIN(noted_utc) FROM value_changes").fetchone()[0] or now
+                red = (datetime.fromisoformat(first) + FIRST_WEEK).isoformat()
+                self.db.execute("CREATE TABLE value_changes_start(first_utc TEXT NOT NULL, red_utc TEXT NOT NULL)")
+                self.db.execute("INSERT INTO value_changes_start VALUES(?,?)", (first, red))
+            self.db.execute(
+                "INSERT OR REPLACE INTO value_changes(source_id,unit_id,noted_utc,stored,compared,changed,not_counted,detail) "
+                "VALUES(?,?,?,?,?,?,?,?)", (source_id, unit_id, now, count.stored, count.compared, count.changed,
+                                            count.not_counted, detail))
+            self.db.execute("DELETE FROM value_changes WHERE noted_utc < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
+                            (f"-{int(kept_days)} days",))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        if first:
+            print(f"[state] the count of the changed values had no record of its first day: written now, {first}", flush=True)
 
     def partial_runs(self, source_id, unit_id, limit=200):
         """[(ts_utc, note)] of this unit's `partial` runs rows, NEWEST FIRST, at most `limit`. Read by

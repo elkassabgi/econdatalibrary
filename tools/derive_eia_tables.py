@@ -54,6 +54,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from core import catalog_path  # noqa: E402 - the one catalogue resolver (plan step 1)
+from core.store_files import is_working_file  # noqa: E402 - never a loader's working file
 sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 
 from tools.catalog_eia_tables import DEPTH, SKIP, STORE  # noqa: E402  (one source of truth)
@@ -105,7 +106,7 @@ def _stream(q, path, depth):
 
 
 def _dataset_files():
-    files = sorted(f for f in os.listdir(STORE) if f.endswith(".parquet"))
+    files = sorted(f for f in os.listdir(STORE) if f.endswith(".parquet") and not is_working_file(f))
     out = []
     for fn in files:
         name = fn[:-len(".parquet")]
@@ -203,6 +204,7 @@ def _rewrite(a, store, q, sets, owed) -> int:
     route = {cid: _dataset_of(cid, sets) for cid in owed}
     used = [s for s in sets if s in set(route.values())]
     versions, bad = _stored_versions([p for _n, p, _d in used], a.bucket)
+    stock = csv_proof.stock([SRC], a.bucket, os.path.dirname(STORE))
     bad = bad or csv_proof.unseen(versions, a.bucket, os.path.dirname(STORE))
     if bad:
         print("REFUSING: these files are not shown to be the stored ones; a CSV from them can be older than the store:")
@@ -270,6 +272,7 @@ def _rewrite(a, store, q, sets, owed) -> int:
         print(f"NOT COMPLETE, so no debt is cleared. The ids are in {left}, e.g. {missing[:3]}")
     after = _stored_versions(list(versions), a.bucket)[0]
     changed = sorted(os.path.basename(p) for p in versions if after.get(p) != versions[p])
+    changed += csv_proof.arrived(stock, a.bucket)
     if changed:
         print(f"NOT COMPLETE, so no debt is cleared: {', '.join(changed)} changed during the run. The CSVs that this run "
               f"wrote from the older file can be OLDER THAN THE STORE: write them again with --ids-file or --rewrite.")

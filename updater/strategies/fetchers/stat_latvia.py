@@ -62,6 +62,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
+from ._table_width import Narrow, Width
 from ._common import (SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, load_rotation, rotate_after,
                       sane_since, save_rotation)
 
@@ -181,6 +182,9 @@ def _group_filename(db: str, path: str) -> str:
     return f"{db}_{path.split('/')[0]}.parquet"
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
 def _per_table_max(path: str) -> dict[str, dt.date]:
     """Map table-prefix -> max(obs_date) on disk for one group parquet."""
     out: dict[str, dt.date] = {}
@@ -191,15 +195,19 @@ def _per_table_max(path: str) -> dict[str, dt.date]:
         return out
     keys = t.column("series_key").to_pylist()
     dates = t.column("obs_date").to_pylist()
+    last: dict[str, dt.date] = {}
     for k, d in zip(keys, dates):
         if d is None:
             continue
         if isinstance(d, dt.datetime):
             d = d.date()
+        if (k not in last or d > last[k]) and sane_since(d) is not None:
+            last[k] = d
         pref = _key_table_prefix(k)
         prev = out.get(pref)
         if prev is None or d > prev:
             out[pref] = d
+    _WIDTH.read(last, _key_table_prefix, out)
     return out
 
 
@@ -336,20 +344,32 @@ def _query_table_delta(sess, table_info, boundary):
     if not query_vars:
         return [], zero_status
 
+    prefix = _table_prefix(db, path)
+    query_vars, *parts = _WIDTH.plan(prefix, query_vars, variables, time_code, parse_date, MAX_CELLS)
     body = {"query": query_vars, "response": {"format": "json-stat2"}}
     resp = _post(sess, url, body)
     time.sleep(RATE)
     if resp is None:
         # 400/403: selection rejected.
+        if no := _WIDTH.refused(prefix):
+            raise no
         return [], "refused" if had_history else "empty"
 
-    prefix = _table_prefix(db, path)
     # Thread the RESOLVED axis code as the parser's authoritative time_code (the same
     # pass-1 lock the ingester's own query_table passes). Left unthreaded, the imported
     # parser falls back to its NAME-FIRST scan and can key obs_date on a DIFFERENT axis
     # than the one tailed above (month+year cube: it name-matches the month axis, every
     # obs_date parses to None, 0 rows -> false structural / permanent freeze).
     rows = parse_jsonstat2(resp, prefix, time_code)
+
+    def _part(q):
+        got = _post(sess, url, {"query": q, "response": {"format": "json-stat2"}})
+        time.sleep(RATE)
+        return None if got is None else parse_jsonstat2(got, prefix, time_code)
+
+    rows += _WIDTH.more(prefix, parts, _part)
+    if why := _pxweb.time_in_key(rows, prefix, meta_time_code):
+        raise Narrow(why)
     # Keep only rows strictly relevant to the delta: parse_jsonstat2 already filters
     # to the codes we asked for, but guard the boundary explicitly (re-pulls the
     # boundary day for revision capture; merge dedups it).
@@ -357,7 +377,7 @@ def _query_table_delta(sess, table_info, boundary):
         rows = [r for r in rows if r[1] >= boundary]
 
     if rows:
-        return rows, "data"
+        return rows + _WIDTH.older(prefix, rows, _part), "data"
     # A 200 that parsed 0 DATA rows. Distinguish two cases (mirrors statfin/stat_estonia):
     #   - The 200 envelope itself is genuinely empty (no `value` array): the cell we asked
     #     for (boundary period forward) is now null/revised-away — an honest quiet tail.
@@ -430,6 +450,7 @@ def update(unit, since) -> Result:
     # only 20 of ~106 live cloud sources on 2026-08-02.
     budget_min = float(os.environ.get("STAT_LATVIA_BUDGET_MIN", "30"))
     dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = dl
     groups = rotate_after(sorted(by_group.keys()), load_rotation(out_dir))
     last_group = ""
     # `ok` = EVERY group visited since the last ok (RotationCycle, R303). Measured: the 2026-09-18
@@ -496,6 +517,10 @@ def update(unit, since) -> Result:
             boundary = per_table_max.get(pref)  # None => table not yet on disk (full backfill)
             try:
                 rows, st = _query_table_delta(sess, t, boundary)
+                _WIDTH.book(tally, pref)
+            except Narrow as e:
+                e.book(tally)
+                continue
             except TransientError as e:
                 # -> run becomes 'partial'; existing data untouched
                 tally.transient_unit(f"{pref}: query failed — {str(e)[:110]}")
