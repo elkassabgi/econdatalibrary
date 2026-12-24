@@ -386,13 +386,16 @@ def test_the_version_probe_is_held_too(faulty, monkeypatch):
     assert mod.current_vintage(None) == "GFS_SOO:12.0.0"
 
 
-def test_health_and_the_mail_name_a_hold_of_a_source_that_is_not_live(tmp_path):
+@pytest.mark.parametrize("paused", [False, True])
+def test_health_and_the_mail_name_a_hold_of_a_source_that_is_not_live(tmp_path, monkeypatch, paused):
+    """`paused`: the registry pauses the IMF sources (2026-12-24), so the row reads PAUSED; the hold stays in it."""
     from updater import health, send_digest
     from updater.state import StateStore
     sid, now = "imf_eer_direct", dt.datetime.now(dt.timezone.utc)
     h = key_hold.KeyHold(str(tmp_path), sid)
     first = (now - dt.timedelta(days=10)).isoformat(timespec="seconds")
     err = h.note({**h.place("pin", "1 stored series changed (e.g. EER:A.B)"), "first": first})
+    monkeypatch.setattr(health, "paused_reason", lambda e: "on hold" if paused and e["source_id"] == sid else None)
     st = StateStore(path=str(tmp_path / "s.db"))
     iso = now.isoformat(timespec="seconds")
     st.upsert_source(sid, status="ok", last_success_utc=iso, last_attempt_utc=iso)
@@ -400,8 +403,10 @@ def test_health_and_the_mail_name_a_hold_of_a_source_that_is_not_live(tmp_path):
                    last_error="hand-over ab12: " + err)
     row = next(r for r in health.assess(store=st)["sources"] if r["source"] == sid)
     st.close()
-    assert (row["health"], row["live"], row["key_form_hold"]["since"]) == ("ATTENTION", False, first)
-    said = row["attention"][0]
+    assert (row["health"], row["live"], row["key_form_hold"]["since"]) == ("PAUSED" if paused else "ATTENTION", False, first)
+    if paused:
+        assert row["attention"][:2] == ["paused on purpose (registry paused): on hold", "without the pause this row reads ATTENTION"]
+    said = row["attention"][2 if paused else 0]
     assert said.startswith(f"KEY FORM HOLD since {first[:10]} (10 days): 1 stored series changed (e.g. EER:A.B)"), said
     assert f"--source {sid} --accept " in said
     rows = [(sid, "partial", None, None, err, iso), ("cnb", "ok", None, None, err, iso)]
