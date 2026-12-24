@@ -131,7 +131,17 @@ def _fresh_module_state():
 
 # Every child process these tests start carries this argument, so a test that died early cannot leave one behind
 # (R2236: a stopped job's process tree is listed and stopped, never assumed gone).
-CHILD_MARK = "b3-selfhost-lane-test-child"
+# The mark names the test process that started the child. With one mark for all, two copies of this file on one computer
+# stopped each other's children (2026-12-24: exit code 15 in T10, a broken pipe in C2, on an unchanged main too).
+_CHILD = "statcan-lane-test-child-of-"
+CHILD_MARK = f"{_CHILD}{os.getpid()}"
+
+
+def _is_left_over(cmdline) -> bool:
+    """A child of this process, or of a test process that is gone."""
+    import psutil
+    of = [a[len(_CHILD):] for a in cmdline or [] if a.startswith(_CHILD)]
+    return any(pid == str(os.getpid()) or (pid.isdigit() and not psutil.pid_exists(int(pid))) for pid in of)
 
 
 @pytest.fixture(autouse=True)
@@ -140,11 +150,19 @@ def _reap_children():
     import psutil
     for p in psutil.process_iter(["pid", "cmdline"]):
         try:
-            if CHILD_MARK in " ".join(p.info.get("cmdline") or []):
+            if _is_left_over(p.info.get("cmdline")):
                 p.kill()
                 p.wait(timeout=10)
         except (psutil.Error, OSError):
             pass
+
+
+def test_the_children_of_another_running_test_process_are_left_alone():
+    import psutil
+    gone = max(psutil.pids()) + 4_000_000
+    assert _is_left_over(["python", "-c", "x", CHILD_MARK]) and _is_left_over(["python", f"{_CHILD}{gone}"])
+    assert not _is_left_over(["python", f"{_CHILD}{os.getppid()}"]), "that process runs: the child is its own"
+    assert not _is_left_over(["python", "-m", "jobs.statcan_selfhost_lane"]) and not _is_left_over(None)
 
 
 class _NoR2:
