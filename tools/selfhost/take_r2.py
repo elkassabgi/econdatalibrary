@@ -426,10 +426,14 @@ def run(a, client=None) -> int:
         K.write_json(os.path.join(out, f"{mode}.json"), {
             "utc": K.utcnow(), "mode": mode, "list": os.path.abspath(a.list), "list_sha256": a.list_sha256,
             "waiting": os.path.abspath(waiting), "program_commit": a.program_commit,
-            "refused_versions_sha256": a.refused_versions_sha256, "counts": n, "files": res,
+            "refused_versions_sha256": a.refused_versions_sha256,
+            "refused_versions": sorted(f"{k} {e}" for k, e in refused), "counts": n, "files": res,
             "gus_dbw_areas_that_owe_a_publish": owed})
         print(f"{mode}: {len(rows)} file(s) on the list; " + ", ".join(f"{k} {v}" for k, v in n.items())
               + f"; bytes of R2's copies {sum(r['_rsize'] for r in rows):,}")
+        if refused:
+            print(f"versions of R2 that the signed list refuses: {len(refused)}: "
+                  + ", ".join(sorted(k.split("/", 1)[1].removesuffix(".parquet") for k, _e in refused)))
         if owed:
             print(f"gus_dbw areas that still owe a publish of a file that is not in the store now: {', '.join(owed)}")
         return 1 if n["kept"] or (a.apply and n["ready"]) else 0

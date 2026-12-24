@@ -310,6 +310,33 @@ def test_the_copies_of_istat_need_room_beside_the_store(env, monkeypatch, key, f
     assert env.run("--apply") == rc and env.read(key) == (MINE if rc else CLOUD)
 
 
+def test_a_damaged_copy_at_the_waiting_place_stops_the_file(env, monkeypatch):
+    env.pair(ISTAT)
+    env.list(ISTAT)
+
+    def bad(a, b):
+        with open(b, "wb") as f:
+            f.write(MINE[:-1] + b"?")
+    monkeypatch.setattr(T.shutil, "copy2", bad)
+    assert env.run("--apply") == 1 and "not equal to the old file" in env.why(ISTAT)
+    assert env.read(ISTAT) == MINE and env.old(ISTAT) is None
+
+
+def test_a_file_that_comes_to_the_waiting_place_during_the_work_stays(env, monkeypatch):
+    env.list(CBS)
+    real = T.Job.fetch
+
+    def fetch(self, r, new):
+        p = self.paths(r)[2]
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"another file")
+        return real(self, r, new)
+    monkeypatch.setattr(T.Job, "fetch", fetch)
+    assert env.run("--apply") == 1 and "another file is at the waiting place" in env.why(CBS)
+    assert env.read(CBS) == MINE and env.old(CBS) == b"another file"
+
+
 def test_the_waiting_place_is_never_written_over(env):
     env.list(CBS)
     p = os.path.join(env.waiting, "cbs_nl", "37230ned.parquet")
@@ -413,7 +440,7 @@ def test_the_waiting_place(env, place):
 
 # ---- gus_dbw -------------------------------------------------------------------------------------------------------------
 
-def test_a_part_file_and_a_refused_version_of_R2_are_not_taken(env):
+def test_a_part_file_and_a_refused_version_of_R2_are_not_taken(env, capsys):
     part = "clean_full/gus_dbw/parts/a.parquet"
     env.pair(part)
     env.list(part)
@@ -423,6 +450,9 @@ def test_a_part_file_and_a_refused_version_of_R2_are_not_taken(env):
     env.refuse(("area_900", hashlib.md5(CLOUD).hexdigest()))
     env.list(bad)
     assert env.run("--apply") == 1 and env.read(bad) == MINE and "a signed list refuses" in env.why(bad)
+    assert K.read_json(os.path.join(env.out, "apply.json"))["refused_versions"] == [
+        f"{bad} {hashlib.md5(CLOUD).hexdigest()}"]
+    assert "refuses: 1: gus_dbw/area_900" in capsys.readouterr().out
     env.refuse(("area_900", "0" * 32), ("area_901", hashlib.md5(CLOUD).hexdigest()))         # another version, another file
     assert env.run("--apply") == 0
 
@@ -488,6 +518,19 @@ def test_the_named_program_must_be_in_the_checkout(env, monkeypatch, tmp_path):
     import subprocess
     head = subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     T.program_fixed(os.path.join(ROOT, "data"), head)
+
+
+def test_a_run_for_gus_dbw_asks_for_the_named_program_before_it_writes(env, monkeypatch):
+    asked = []
+
+    def fixed(data, commit):
+        asked.append((data, commit))
+        raise K.Refused("the checkout does not hold --program-commit")
+    monkeypatch.setattr(T, "program_fixed", fixed)
+    env.list(AREA)
+    assert env.run("--apply") == 2 and asked == [(env.data, "abcdef1")] and env.read(AREA) == MINE
+    env.list(CBS)
+    assert env.run("--apply") == 0 and len(asked) == 1
 
 
 # ---- the run ---------------------------------------------------------------------------------------------------------------
