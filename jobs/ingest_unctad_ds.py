@@ -922,6 +922,32 @@ def dataset_time_dim(meta: dict) -> dict:
     raise UnsupportedLayout(f"{meta.get('name')}: no time dim")
 
 
+def iter_rows(texts, layout, mcode: str):
+    """(series_key, obs_date, value) of every observation in `texts` (CSV texts or SpillRef) for one measure. THE one
+    place that turns a CSV line into a row: pull_rows and the parts on disk (write_part) both read through it."""
+    kfields, tfield, is_year, period_axis = layout
+    for item in texts:
+        for rec in csv.DictReader(io.StringIO(read_chunk(item))):     # one chunk in memory at a time
+            vals = [rec.get(f"{f}_Code", "") for f in kfields]
+            tv = rec.get(tfield) or rec.get(f"{tfield}_Code", "")
+            vv = rec.get(f"M{mcode}_Value", "")
+            suffix = None
+            if period_axis:
+                parsed = parse_period_code(tv)
+                if parsed is None:
+                    continue
+                d, suffix = parsed
+            else:
+                d = parse_time(tv, is_year)
+            if d is None or vv in ("", None):
+                continue
+            try:
+                v = float(vv)
+            except ValueError:
+                continue
+            yield ".".join(vals + [f"M{mcode}"]) + (suffix or ""), d, v
+
+
 def pull_rows(ds_name: str, cid: str, key: str, meta: dict, progress=None,
               measures_filter: list[str] | None = None, window: "Window | None" = None,
               spill_token: "str | None" = None, before_assembly=None):
@@ -965,28 +991,9 @@ def pull_rows(ds_name: str, cid: str, key: str, meta: dict, progress=None,
         else:
             texts = dict(walked)[mcode]
         n0 = len(rows_k)
-        recs = ((rec for text in texts for rec in csv.DictReader(io.StringIO(text))) if walked is None
-                # WINDOWED: each chunk is read from its spill HERE, one at a time (the walk only stat'ed it)
-                else (rec for item in texts for rec in csv.DictReader(io.StringIO(read_chunk(item)))))
-        for rec in recs:
-            vals = [rec.get(f"{f}_Code", "") for f in kfields]
-            tv = rec.get(tfield) or rec.get(f"{tfield}_Code", "")
-            vv = rec.get(f"M{mcode}_Value", "")
-            suffix = None
-            if period_axis:
-                parsed = parse_period_code(tv)
-                if parsed is None:
-                    continue
-                d, suffix = parsed
-            else:
-                d = parse_time(tv, is_year)
-            if d is None or vv in ("", None):
-                continue
-            try:
-                v = float(vv)
-            except ValueError:
-                continue
-            rows_k.append(".".join(vals + [f"M{mcode}"]) + (suffix or ""))
+        # WINDOWED: each chunk is read from its spill HERE, one at a time (the walk only stat'ed it)
+        for k, d, v in iter_rows(texts, (kfields, tfield, is_year, period_axis), mcode):
+            rows_k.append(k)
             rows_d.append(d)
             rows_v.append(v)
         if progress:
@@ -1025,6 +1032,255 @@ def pull_rows(ds_name: str, cid: str, key: str, meta: dict, progress=None,
             f"declared fact key in the dataset's $metadata names it. Existing data kept.")
 
     return rows_k, rows_d, rows_v
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# THE ROWS OF A RELEASE IN PARTS ON DISK (2026-12-24). pull_rows holds every row in Python lists; the releases of
+# US.TradeFoodCatByProc, US.TradeFoodProcByCat and US.BiotradeMerch have 394 million, 337 million and 2.3 billion rows. Here
+# the walk is the same (facts_csv_chunked under a Window), and then every ~PART_TEXT_BYTES of chunk text becomes one
+# parquet with the same rows (iter_rows) and one entry beside it: what it was made from, its rows, its sha256, and the
+# rows and last date of each table, and every KEY_STEP-th key (key_cuts makes the merge's key ranges from them). A cut loses the part in work only: the next pass takes every part whose entry names
+# the same chunks. check_parts then compares the folder with the entries, file by file, before anything is merged.
+PART_TEXT_BYTES = 64 * 1024 * 1024          # CHOSEN: about 1.5 million rows, a few hundred MB of Python lists
+PART_GROUP_ROWS = 1 << 16                   # rows of one row group: a key range of the merge reads only the groups it needs
+KEY_STEP = 4096                             # one key in so many of a part is written in its entry
+# CHOSEN: rows, stored AND new, in one key range of the merge's sort. MEASURED 2026-12-24 (DuckDB 1.5.4, keys of 25
+# characters): a sorted row needs about 85 bytes. A sort that needs 1.06 to 1.5 times the memory limit does not spill: it
+# ends with OutOfMemoryException (8 GB: 100 million rows; 4 GB: 50 million; 2 GB: 26 to 34 million). Far above that it
+# spills. So a range must stay well below the limit: 40 million rows need about 3.4 GB of _unctad.DISK_MEMORY.
+CUT_ROWS = 40_000_000
+
+
+class PartsDamaged(RuntimeError):
+    """The parts on disk are not the ones that were written. The bad ones are removed; a later pass makes them again."""
+
+
+def parts_dir(ds_name: str) -> str:
+    return _spill_dir(ds_name) + "_parts"     # beside the chunks, not among them: a new release wipes the chunk folder
+
+
+def table_of(series_key: str) -> str:
+    """The first two codes of a key: the grain at which the three giants are catalogued."""
+    i = series_key.find(".")
+    i = series_key.find(".", i + 1) if i >= 0 else -1
+    return series_key if i < 0 else series_key[:i]
+
+
+def _sha256(path: str) -> str:
+    import hashlib
+    with open(path, "rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _put_json(path: str, obj) -> None:
+    import json as _json
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        _json.dump(obj, fh)
+    os.replace(tmp, path)
+
+
+def _get_json(path: str):
+    import json as _json
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return _json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def write_part(folder: str, spec: dict) -> dict:
+    """One part: <name>.parquet, then <name>.json (its entry). The entry is written last, so a part without one is not
+    used. spec: name, id, mcode, layout, files (chunk paths) or texts."""
+    keys, dates, values, tables, shapes = [], [], [], {}, set()
+    items = [SpillRef(p) for p in spec["files"]] if spec.get("files") is not None else spec["texts"]
+    for k, d, v in iter_rows(items, spec["layout"], spec["mcode"]):
+        keys.append(k)
+        dates.append(d)
+        values.append(v)
+        shapes.add(k.split("|", 1)[0].count(".") + 1)
+        t = tables.setdefault(table_of(k), [0, d])
+        t[0] += 1
+        t[1] = max(t[1], d)
+    tbl = pa.table({"series_key": pa.array(keys, pa.string()), "obs_date": pa.array(dates, pa.date32()),
+                    "value": pa.array(values, pa.float64())}).sort_by([("series_key", "ascending"), ("obs_date", "ascending")])
+    path = os.path.join(folder, spec["name"] + ".parquet")
+    tmp = f"{path}.{os.getpid()}.tmp"
+    pq.write_table(tbl, tmp, compression="zstd", row_group_size=PART_GROUP_ROWS)
+    entry = {"id": spec["id"], "rows": tbl.num_rows, "sha256": _sha256(tmp), "shapes": sorted(shapes),
+             "step": KEY_STEP, "every": tbl.column("series_key")[::KEY_STEP].to_pylist(),
+             "tables": {k: [n, d.isoformat()] for k, (n, d) in tables.items()}}
+    os.replace(tmp, path)
+    _put_json(os.path.join(folder, spec["name"] + ".json"), entry)
+    return entry
+
+
+def key_cuts(points) -> list:
+    """Keys that part the sorted rows into ranges of about CUT_ROWS rows. points: (key, rows that it stands for), of the
+    parts and of the store. A cut is any key, so a table of any size is cut too."""
+    at = {}
+    for k, n in points:
+        at[k] = at.get(k, 0) + n
+    cuts, run = [], 0
+    for k in sorted(at):
+        if run and run + at[k] > CUT_ROWS:
+            cuts.append(k)
+            run = 0
+        run += at[k]
+    return cuts
+
+
+def _part_specs(walked, layout, token: str) -> list:
+    """The parts that these walks make, in order: the same chunks give the same specs."""
+    import hashlib
+    specs = []
+    for mcode, items in walked:
+        group, size, n = [], 0, 0
+
+        def flush():
+            nonlocal group, size, n
+            if not group:
+                return
+            made_of = ["form 2", token, list(layout), mcode, [g[1] for g in group]]
+            spec = {"name": f"M{mcode}_{n:05d}", "id": hashlib.sha256(repr(made_of).encode()).hexdigest(), "mcode": mcode,
+                    "layout": list(layout)}
+            refs = [g[0] for g in group]
+            if all(isinstance(r, SpillRef) for r in refs):
+                spec["files"] = [str(r) for r in refs]
+            else:
+                spec["texts"] = refs
+            specs.append(spec)
+            group, size, n = [], 0, n + 1
+
+        for it in items:
+            if isinstance(it, SpillRef):
+                st = os.stat(str(it))
+                sig, b = [os.path.basename(str(it)), st.st_size, st.st_mtime_ns], st.st_size
+            else:
+                sig, b = hashlib.sha256(it.encode()).hexdigest(), len(it)
+            if group and size + b > PART_TEXT_BYTES:
+                flush()
+            group.append((it, sig))
+            size += b
+        flush()
+    return specs
+
+
+def _made(folder: str, spec: dict) -> bool:
+    e = _get_json(os.path.join(folder, spec["name"] + ".json"))
+    return (isinstance(e, dict) and e.get("id") == spec["id"]
+            and os.path.isfile(os.path.join(folder, spec["name"] + ".parquet")))
+
+
+def check_parts(folder: str, specs: list) -> list:
+    """The entries of all specs, after the folder was compared with them: every part is there once, with the bytes and the
+    rows that were written, and no other parquet is there. Otherwise PartsDamaged, and what is wrong is removed."""
+    entries, bad = [], []
+    want = {s["name"] + ".parquet" for s in specs}
+    for f in sorted(os.listdir(folder)):
+        if f.endswith(".parquet") and f not in want:
+            bad.append((f, "is not a part of this release"))
+    for s in specs:
+        f = s["name"] + ".parquet"
+        p, e = os.path.join(folder, f), _get_json(os.path.join(folder, s["name"] + ".json"))
+        if not (isinstance(e, dict) and e.get("id") == s["id"]) or not os.path.isfile(p):
+            bad.append((f, "is lost"))
+        elif _sha256(p) != e["sha256"] or pq.read_metadata(p).num_rows != e["rows"]:
+            bad.append((f, "is not the file that was written"))
+        else:
+            entries.append(e)
+    if bad:
+        for f, _why in bad:
+            for x in (f, f[:-len(".parquet")] + ".json"):
+                try:
+                    os.remove(os.path.join(folder, x))
+                except OSError:
+                    pass
+        raise PartsDamaged(f"{len(bad):,} part(s) wrong, removed, a later pass makes them again; first: "
+                           + "; ".join(f"{f} {why}" for f, why in bad[:3]))
+    return entries
+
+
+def _make_parts(folder: str, todo: list, workers: int, before_part) -> None:
+    """Every part of `todo`. workers > 1: one short child process for each part (this file, --write-part), so a child that
+    outlives a killed pass ends with its part. before_part() may raise WindowStop; the parts in work are finished."""
+    import subprocess
+    if workers <= 1 or len(todo) < 2:
+        for spec in todo:
+            before_part()
+            write_part(folder, spec)
+        return
+    running, queue, failed = [], list(todo), []
+
+    def reap():
+        name, p = running.pop(0)
+        if p.wait() != 0:
+            failed.append(name)
+
+    try:
+        while queue and not failed:
+            before_part()
+            spec = queue.pop(0)
+            if spec.get("files") is None:
+                write_part(folder, spec)
+                continue
+            sf = os.path.join(folder, spec["name"] + ".spec")
+            _put_json(sf, spec)
+            running.append((spec["name"], subprocess.Popen(
+                [sys.executable, "-B", os.path.abspath(__file__), "--write-part", folder, sf],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))))
+            if len(running) >= workers:
+                reap()
+    finally:
+        while running:
+            reap()
+    if failed:
+        raise RuntimeError(f"the parts {', '.join(failed[:5])} were not written (see the child's error above)")
+
+
+def pull_to_parts(ds_name: str, cid: str, key: str, meta: dict, window: "Window", spill_token: str, may_start,
+                  made: "dict | None" = None, workers: int = 1, progress=None) -> dict:
+    """pull_rows for a release that does not fit in memory: the walk, then the parts, then check_parts. Returns
+    {rows, paths, shapes, cursors {table: last date}, points} - `points` are for key_cuts. may_start(what) is called before each part and before the return; it may raise WindowStop, and
+    `made`["parts"] counts the parts written this pass."""
+    kfields, tfield, is_year, period_axis, measures = dataset_layout(meta)
+    layout, tdim, walked = (kfields, tfield, is_year, period_axis), dataset_time_dim(meta), []
+    made = made if made is not None else {}
+    made["parts"] = 0
+    for mcode in measures:
+        select = ", ".join(f"{f}/Code" for f in kfields) + f", {tfield}, M{mcode}/Value"
+        walked.append((mcode, facts_csv_chunked(ds_name, select, cid, key, meta, tdim, progress=progress, window=window,
+                                                spill_token=spill_token)))
+    t0 = time.time()
+    folder = parts_dir(ds_name)
+    os.makedirs(folder, exist_ok=True)
+    specs = _part_specs(walked, layout, spill_token)
+    keep = {s["name"] + x for s in specs for x in (".parquet", ".json")}
+    for f in os.listdir(folder):                          # another release's parts, and what a cut left
+        if f not in keep:
+            os.remove(os.path.join(folder, f))
+    todo = [s for s in specs if not _made(folder, s)]
+    log(f"  {ds_name}: {len(specs):,} part(s) of this release, {len(specs) - len(todo):,} there from an earlier pass")
+
+    def before_part():
+        may_start(f"part {len(specs) - len(todo) + made['parts'] + 1:,} of {len(specs):,}")
+        made["parts"] += 1
+    _make_parts(folder, todo, workers, before_part)
+    may_start("the merge")
+    entries = check_parts(folder, specs)
+    tables, shapes = {}, set()
+    for e in entries:
+        shapes.update(e["shapes"])
+        for t, (n, d) in e["tables"].items():
+            have = tables.setdefault(t, [0, d])
+            have[0] += n
+            have[1] = max(have[1], d)
+    points = [(k, min(e["step"], e["rows"] - i * e["step"])) for e in entries for i, k in enumerate(e["every"])]
+    rows = sum(e["rows"] for e in entries)
+    log(f"  {ds_name} parts timing: {time.time() - t0:.1f}s for {rows:,} obs in {len(specs):,} part(s), "
+        f"{made['parts']:,} written this pass; {len(tables):,} tables")
+    return {"rows": rows, "paths": [os.path.join(folder, s["name"] + ".parquet") for s in specs], "shapes": sorted(shapes),
+            "cursors": {t: d for t, (_n, d) in tables.items()}, "points": points}
 
 
 def ingest(ds_name: str, dry: bool, measures_only: list[str] | None = None) -> int:
@@ -1069,6 +1325,9 @@ def ingest(ds_name: str, dry: bool, measures_only: list[str] | None = None) -> i
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--write-part"]:
+        write_part(sys.argv[2], _get_json(sys.argv[3]))
+        sys.exit(0)
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if not args:
         raise SystemExit("usage: ingest_unctad_ds.py <US.DatasetName> [--dry]")
