@@ -599,6 +599,28 @@ reads as "we covered everything".
 """
 
 
+# WHAT THE CAP DROPPED IN THIS UNIT'S RUN (2026-12-23). The docstring above asks each CALLER to log the drop, and
+# bls, faostat, stats_nz and worldbank did not; most of the others only printed it. A cursor is a key that was READ,
+# not a key that changed, so a drop alone owes nothing: orchestrate._settle_changed_set compares it with what the
+# merges changed, makes the CSVs of the changed public series, and books full_rederive_owed only when it cannot tell.
+_CURSORS_DROPPED = {"keys": 0}
+
+
+def begin_cursor_report() -> None:
+    """Start of one unit's run: nothing dropped yet (orchestrate.run_once)."""
+    _CURSORS_DROPPED["keys"] = 0
+
+
+def note_cursors_dropped(n: int) -> None:
+    _CURSORS_DROPPED["keys"] += max(0, int(n))
+
+
+def cursors_dropped() -> int:
+    """At least this many changed keys were left out of the report. A key met twice counts twice; a file that was not
+    read at all because the report was full counts as one."""
+    return _CURSORS_DROPPED["keys"]
+
+
 def public_keys(source_id: str) -> set:
     """The store keys of a source whose catalogue id is exactly '<source>:<store key>': its ids without the prefix.
     A catalogue that cannot be read RAISES, and so does one without a row of the source: an empty set would read as
@@ -706,6 +728,7 @@ def cursors_from_table(tbl, cap: int = CURSOR_CAP, key_col="series_key",
         if cap and len(out) > cap:
             print(f"[cursors] {len(out):,} changed series exceeds the {cap:,} cap - "
                   f"reporting the first {cap:,} (sorted)", flush=True)
+            note_cursors_dropped(len(out) - cap)
             out = {k: out[k] for k in sorted(out)[:cap]}
         return out
     except Exception:                                        # noqa: BLE001
@@ -782,6 +805,7 @@ def cursors_from_parquet(path, key_col="series_key", date_col="obs_date",
             print(f"[cursors] {os.path.basename(path)}: {len(out):,} changed series exceeds the "
                   f"{cap:,} cursor cap — reporting the first {cap:,} (sorted); the orchestrator's "
                   f"derive-all path covers the rest for small catalogs", flush=True)
+            note_cursors_dropped(len(out) - cap)
             out = {k: out[k] for k in sorted(out)[:cap]}
         if key_prefix:
             out = {f"{key_prefix}{k}": v for k, v in out.items()}
@@ -808,11 +832,13 @@ def merge_cursors(dst: dict, path, cap: int = CURSOR_CAP, **kw) -> dict:
     the fact; see the CURSOR_CAP docstring for why silence would be the real bug.
     """
     if len(dst) >= cap:
+        note_cursors_dropped(1)                       # a file that was not read: at least one key
         return dst
     got = cursors_from_parquet(path, cap=cap, **kw)
     for k, v in got.items():
-        if len(dst) >= cap:
-            break
+        if k not in dst and len(dst) >= cap:
+            note_cursors_dropped(1)
+            continue
         dst[k] = v
     return dst
 
@@ -837,6 +863,7 @@ def merge_cursor_map(dst: dict, src, cap: int = CURSOR_CAP) -> bool:
         if prev is None:
             if len(dst) >= cap:
                 capped = True
+                note_cursors_dropped(1)
                 continue
             dst[k] = v
         elif v > prev:

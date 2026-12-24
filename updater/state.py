@@ -141,6 +141,12 @@ class StateStore:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(DDL)
+        if "first_noted_utc" not in {r[1] for r in self.db.execute("PRAGMA table_info(full_rederive_owed)")}:
+            # noted_utc is the LAST booking (derive_csv_bulk's --skip-newer-than compares with it, so it must move);
+            # the public last_updated needs the FIRST one (core/sync_state_d1.py _hold_back_owed). For a row that is
+            # older than this column the last booking is the best that is known.
+            self.db.execute("ALTER TABLE full_rederive_owed ADD COLUMN first_noted_utc TEXT")
+            self.db.execute("UPDATE full_rederive_owed SET first_noted_utc=noted_utc")
         self.db.commit()
         # idempotent, order-proof data migrations (updater/state_migrations.py - the 13F rename, R1197)
         from . import state_migrations                                     # noqa: PLC0415
@@ -473,10 +479,13 @@ class StateStore:
     def note_full_rederive_owed(self, source_id, vintage=None, note=None):
         self._guard_old_id(source_id, "full_rederive_owed")
         self.db.execute(
-            "INSERT INTO full_rederive_owed(source_id,vintage,noted_utc,note) "
-            "VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET "
-            "vintage=excluded.vintage, noted_utc=excluded.noted_utc, note=excluded.note",
-            (source_id, vintage, now_utc(), _clean_debt_note(note)))
+            "INSERT INTO full_rederive_owed(source_id,vintage,noted_utc,note,first_noted_utc) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET "
+            "vintage=excluded.vintage, noted_utc=excluded.noted_utc, note=excluded.note, "
+            # the middle term: a row that code older than the column booked
+            "first_noted_utc=COALESCE(full_rederive_owed.first_noted_utc, full_rederive_owed.noted_utc, "
+            "excluded.first_noted_utc)",
+            (source_id, vintage, _t := now_utc(), _clean_debt_note(note), _t))
         self.db.commit()
 
     def clear_full_rederive_owed(self, source_id):
