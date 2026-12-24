@@ -39,6 +39,8 @@ def no_real_stop(tmp_path, monkeypatch):
     monkeypatch.setattr(marks, "watch_stop", lambda: None)
     monkeypatch.setattr(marks, "below_normal", lambda: None)
     monkeypatch.setattr(marks.pub, "in_backup_window", lambda _now: False)
+    if os.name != "nt":                        # no drive letters there: each path would count as the disk of the live store
+        monkeypatch.setattr(marks, "on_live_disk", lambda path: str(path).lower().startswith(p.LIVE_DATA[:2].lower()))
 
 
 def _meta(tmp_path):
