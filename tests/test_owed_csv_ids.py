@@ -58,9 +58,33 @@ def test_the_three_kinds_of_debt_make_one_list(rig):
     assert (r["ids"], r["sha256"]) == (8, hashlib.sha256(body).hexdigest())
     assert r["sources"] == {"byname": 1, "d": 1, "full": 3, "q": 3}
     assert r["rows"] == {"csv_retry_queue": {"full": 1, "q": 3}, "csv_desktop_owed": {"d": 1, "q": 1},
-                         "full_rederive_owed": {"full": 4}}
+                         "csv_no_numbers": {}, "full_rederive_owed": {"full": 4}}
     assert r["sha256"] in said and "--leave-out" in said
     assert tool.sweep._ids(r["list"]) == (set(want), r["sha256"]), "`plan` reads this list"
+
+
+def test_a_series_without_a_published_number_is_in_the_list(rig):
+    owe, run, tmp = rig
+    owe(retry=[("q:1", "q")])
+    con = sqlite3.connect(tmp / "state.db")
+    con.executemany("INSERT INTO csv_no_numbers(series_id, source_id, word, told) VALUES (?, ?, ?, ?)",
+                    [("n:marked", "n", "withheld", 1), ("n:waits", "n", "not_shown", 0), ("n:number is back", "n", "", 0),
+                     ("gg:secret", "gg", "withheld", 1)])
+    con.commit()
+    con.close()
+    body, r, _said = run()
+    assert body == b"n:marked\nn:waits\nq:1\n" and r["rows"]["csv_no_numbers"] == {"n": 2}
+
+
+def test_a_state_from_before_that_table_is_read(rig):
+    owe, run, tmp = rig
+    owe(retry=[("q:1", "q")])
+    con = sqlite3.connect(tmp / "state.db")
+    con.execute("DROP TABLE csv_no_numbers")
+    con.commit()
+    con.close()
+    body, r, _said = run()
+    assert body == b"q:1\n" and r["rows"]["csv_no_numbers"] == {}
 
 
 def test_what_the_sweep_never_reads_leaves_no_word(rig):

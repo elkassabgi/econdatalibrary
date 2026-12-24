@@ -3,6 +3,8 @@
 WHY. The sweep reads the dates of a series from its served CSV. A CSV that is owed is old, so its dates must not go into
 the catalogue. This tool reads which CSVs are owed and writes one full public id (source:series) on each line:
   - each id of csv_retry_queue and of csv_desktop_owed;
+  - each id of csv_no_numbers that has no published number now: the CSV that is served is an older one, and its
+    catalogue row has a mark in place of the dates;
   - ALL catalogued ids of each source with a row in full_rederive_owed (such a row names a source, not an id).
 Ids that the sweep never reads are not in the list, and no output says so.
 
@@ -40,6 +42,7 @@ from updater import config                                   # noqa: E402
 
 SOO = "imf_gfssoo_direct"
 QUEUES = ("csv_retry_queue", "csv_desktop_owed")
+MARKED = "csv_no_numbers"
 
 
 def _state(path: str) -> tuple:
@@ -51,6 +54,9 @@ def _state(path: str) -> tuple:
     try:
         con.execute("BEGIN")
         queues = {t: con.execute(f"SELECT series_id, source_id FROM {t}").fetchall() for t in QUEUES}
+        queues[MARKED] = []
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (MARKED,)).fetchone():
+            queues[MARKED] = con.execute(f"SELECT series_id, source_id FROM {MARKED} WHERE word<>''").fetchall()
         return queues, [r[0] for r in con.execute("SELECT source_id FROM full_rederive_owed ORDER BY source_id")]
     except sqlite3.Error as e:
         raise SystemExit(f"REFUSING: the state {path} cannot be read ({e})") from None
