@@ -293,18 +293,23 @@ test("matchSmall and words", () => {
   assert.deepEqual(matchSmall(rows, "%").map((r) => r.series_id), ["tiny:LNS14000000"], "no word characters: the text itself");
 });
 
-test("a BLS id that is too short for the table lookup finds its own series, with and without the source", async () => {
-  // ws, ec and a few others have ids of 6 to 9 characters; each is a series with its own row (src/blsTables.ts wants 10).
+test("a BLS id that the table lookup leaves alone finds its own series, with and without the source", async () => {
+  // Ids of 6 to 9 characters, or without a digit: each is a series with its own row (src/blsTables.ts).
   const db = build([
     ...Array.from({ length: BIG }, (_, i): [string, string, null] => [`bls:CXU${String(i).padStart(7, "0")}`, `Spending, item ${i}`, null]),
+    ["bls:NDUBBLD--BBLD--", "Construction, building", null], ["bls:NDUBBLD--BBLE--", "Construction, other", null],
+    ["bls:PCUAINFO-AINFO-", "Information", null], ["bls:EIUCDCANMANU", "Canada, manufacturing", null],
     ["bls:WSU001", "Work stoppages in the period", "US"], ["bls:WSU002", "Workers involved", "US"],
   ]);
-  for (const q of ["WSU001", "wsu001", "bls:WSU001"]) {
+  for (const q of ["WSU001", "wsu001", "bls:WSU001", "NDUBBLD--BBLD--", "bls:NDUBBLD--BBLD--", "PCUAINFO-AINFO-", "pcuainfo-ainfo-", "EIUCDCANMANU"]) {
+    const want = "bls:" + q.replace(/^bls:/, "").toUpperCase();
     for (const src of ["", "&source=bls"]) {
       const calls: Call[] = [];
       const env = { CATALOG: d1(db, calls), CATALOG_CLIMATE: d1(SHARD, calls), SUPPORTED_SOURCES: "bls,noaa" };
       const r = await handleCatalog(new URL(`https://x/v1/catalog?q=${q}${src}`), env as never, NO_WITHHELD as never);
-      assert.deepEqual([r.status, ids(await r.json() as never)], [200, ["bls:WSU001"]], q + src);
+      const got = ids(await r.json() as never);
+      // an id with hyphens is searched by its parts, so a neighbour can follow it
+      assert.deepEqual([r.status, got[0], got.length], [200, want, q.includes("NDU") && src ? 2 : 1], q + src);
     }
   }
 });
