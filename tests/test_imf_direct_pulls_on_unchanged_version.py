@@ -36,6 +36,7 @@ def _table(months):
 def store(tmp_path, monkeypatch):
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
     monkeypatch.setattr(M.config, "source_dir", lambda sid: str(tmp_path))
+    monkeypatch.setattr(M.config, "DATA_ROOT", str(tmp_path / "data" / "clean_full"))    # the stage is beside it
     pq.write_table(_table([4, 5, 6]), tmp_path / "imf_eer_direct.parquet")
     # the sidecar the old gate trusted, claiming the version we are about to read
     (tmp_path / "_version.json").write_text(json.dumps({"version": "6.0.0"}))

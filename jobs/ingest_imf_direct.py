@@ -364,12 +364,7 @@ def pull(flow: str, agency: str, source_id: str, out_path: str | None = None,
         # The staged SDMX document is multi-GB for the big flows; leaving one behind per
         # flow would fill the disk in a few runs. Removed on success, failure and exception
         # alike - the early-return paths inside cannot be relied on to cover all three.
-        _tmp = (out_path or os.path.join(OUT, f"{source_id}.parquet")) + ".sdmx.tmp"
-        try:
-            if os.path.exists(_tmp):
-                os.remove(_tmp)
-        except OSError:
-            pass
+        _drop_document(out_path or os.path.join(OUT, f"{source_id}.parquet"))
 
 
 def _is_size_ceiling(e: BaseException) -> bool:
@@ -398,6 +393,31 @@ def _slice_windows(first: int = 1950) -> list:
     return [(str(y), str(min(y + 9, end))) for y in range(first, end + 1, 10)]
 
 
+def _slice_file(base: str, i: int) -> str:
+    """The file of one finished period slice. A parquet file, but NOT named *.parquet: a slice that a stopped run
+    leaves beside a store must not be read as data (the store readers take every *.parquet)."""
+    return f"{base}.slice{i:02d}.part"
+
+
+def _drop_slice(p: str) -> bool:
+    """Remove a slice and the key record beside it. True when the slice was there and is gone."""
+    was = os.path.exists(p)
+    for q in (p, p + ".dims.json"):
+        try:
+            os.remove(q)
+        except OSError:
+            pass
+    return was and not os.path.exists(p)
+
+
+def _drop_document(out_path: str) -> None:
+    """Remove the staged SDMX document beside out_path, if there is one."""
+    try:
+        os.remove(out_path + ".sdmx.tmp")
+    except OSError:
+        pass
+
+
 def _pull_sliced(flow: str, agency: str, source_id: str, out_path, min_obs: int,
                  resume_token: str | None = None) -> int:
     """Pull one flow as period slices and merge them, for documents past the 2 GiB ceiling.
@@ -416,10 +436,13 @@ def _pull_sliced(flow: str, agency: str, source_id: str, out_path, min_obs: int,
     windows = _slice_windows()
     parts, empty, total = [], 0, 0
     base = out_path or os.path.join(OUT, f"{source_id}.parquet")
+    # The marker below is written before the first slice, so its folder must be there: without the marker no later
+    # run can use the slices of this one.
+    os.makedirs(os.path.dirname(os.path.abspath(base)), exist_ok=True)
 
     # RESUME ACROSS THE ORCHESTRATOR'S KILL. The unit deadline is a SIGALRM
     # (orchestrate.py:158) that interrupts mid-pull on CI, and this function has no
-    # try/finally, so a kill leaves the finished .sliceNN.parquet files on disk — and
+    # try/finally, so a kill leaves the finished .sliceNN.part files on disk — and
     # every later run then re-pulled them from slice 0. A flow needing longer than the
     # 45-minute limit could therefore never converge: killed, restarted, killed again.
     # Reusing what is already on disk turns that into forward progress.
@@ -435,19 +458,18 @@ def _pull_sliced(flow: str, agency: str, source_id: str, out_path, min_obs: int,
     except Exception:                                        # noqa: BLE001
         prior = None
     reusable = bool(prior) and prior.get("token") == resume_token and resume_token is not None
-    if not reusable:
-        stale = 0
-        for i in range(len(windows) + 64):                   # +64: window count can shrink
-            p = f"{base}.slice{i:02d}.parquet"
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                    stale += 1
-                except OSError:
-                    pass
-        if stale:
-            print(f"[imf_direct] {flow}: discarded {stale} slice(s) from a different vintage "
-                  f"({(prior or {}).get('token')!r} != {resume_token!r})", flush=True)
+    stale = old_form = 0
+    for i in range(len(windows) + 64):                       # +64: window count can shrink
+        # The .parquet form is from before 2026-12-24. It is never reused, so it always goes.
+        for p in (_slice_file(base, i), f"{base}.slice{i:02d}.parquet"):
+            old = p.endswith(".parquet")
+            if (old or not reusable) and _drop_slice(p):
+                stale, old_form = stale + (not old), old_form + old
+    if stale:
+        print(f"[imf_direct] {flow}: discarded {stale} slice(s) from a different vintage "
+              f"({(prior or {}).get('token')!r} != {resume_token!r})", flush=True)
+    if old_form:
+        print(f"[imf_direct] {flow}: removed {old_form} slice(s) with the old name", flush=True)
     try:
         json.dump({"token": resume_token, "windows": len(windows)},
                   open(marker, "w", encoding="utf-8"))
@@ -456,7 +478,7 @@ def _pull_sliced(flow: str, agency: str, source_id: str, out_path, min_obs: int,
 
     for i, (a, b) in enumerate(windows):
         url = f"{BASE}/data/{agency},{flow}/all?startPeriod={a}&endPeriod={b}"
-        part = f"{base}.slice{i:02d}.parquet"
+        part = _slice_file(base, i)
         if reusable and os.path.exists(part):
             try:
                 have = _pq.read_metadata(part).num_rows
@@ -470,12 +492,14 @@ def _pull_sliced(flow: str, agency: str, source_id: str, out_path, min_obs: int,
                 KEY_REPORT["tags_incomplete"] = True         # the attributes of this slice were read in an earlier run
                 continue
         print(f"[imf_direct] slice {i + 1}/{len(windows)} {a}-{b}", flush=True)
-        n = _pull_streamed(url, flow, agency, source_id, part, 0)
+        try:
+            n = _pull_streamed(url, flow, agency, source_id, part, 0)
+        finally:
+            _drop_document(part)               # parsed, empty or failed: at most one document of a slice is on the disk
         if KEY_REPORT.get("split"):
             # Which variant keeps the present key is decided over the WHOLE flow. A slice sees only
             # its own years, so two slices could decide differently and mix two series.
-            if os.path.exists(part):
-                os.remove(part)                              # a resumed pull must not reuse it
+            _drop_slice(part)                                # a resumed pull must not reuse it
             raise KeyFormRefused(f"{flow}: a period slice holds two or more variants of one key "
                                  f"({', '.join(KEY_REPORT.get('split_examples') or [])}); a sliced "
                                  f"pull cannot decide which one keeps the present key")
@@ -493,20 +517,16 @@ def _pull_sliced(flow: str, agency: str, source_id: str, out_path, min_obs: int,
         print(f"[imf_direct] FAIL {flow}: sliced pull assembled {total:,} rows, under the "
               f"{min_obs:,} floor; refusing to publish a partial as complete", flush=True)
         for p in parts:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+            _drop_slice(p)
         return 0
 
     tbl = pa.concat_tables([_pq.read_table(p) for p in parts], promote_options="default")
     tbl = tbl.combine_chunks()
-    _pq.write_table(tbl, base, compression="zstd")
-    for p in parts:
-        try:
-            os.remove(p)
-        except OSError:
-            pass
+    tmp = base + ".tmp"                    # whole or not there: a stop in the write leaves no torn parquet at base
+    _pq.write_table(tbl, tmp, compression="zstd")
+    os.replace(tmp, base)
+    for i in range(len(windows)):              # the empty ones too: each left its key record
+        _drop_slice(_slice_file(base, i))
     print(f"[imf_direct] {flow}: {len(parts)} slice(s) merged, {empty} empty, "
           f"{tbl.num_rows:,} rows -> {base}", flush=True)
     return tbl.num_rows
@@ -633,9 +653,16 @@ def _pull_streamed(url: str, flow: str, agency: str, source_id: str,
         # ("a plain open(path) sees nothing on a CI runner"). write_bytes_atomic mirrors local
         # AND R2, and makedirs the new subdirectory, which the bare open() would have needed
         # since the sidecar is written before the parquet creates that directory.
-        from updater import blob as _blob
-        _blob.write_bytes_atomic(dims_path, json.dumps(
-            {"flow": flow, "agency": agency, "key_dims": dims}, indent=1).encode("utf-8"))
+        # A STAGE IS NOT A STORE: with out_path the parquet is written locally, and so is its record. It went to R2 too
+        # until 2026-12-24, where it outlived its run, and a later run read it as its own.
+        record = json.dumps({"flow": flow, "agency": agency, "key_dims": dims}, indent=1).encode("utf-8")
+        if out_path:
+            with open(dims_path + ".tmp", "wb") as fh:
+                fh.write(record)
+            os.replace(dims_path + ".tmp", dims_path)
+        else:
+            from updater import blob as _blob
+            _blob.write_bytes_atomic(dims_path, record)
     except Exception as e:                                   # noqa: BLE001
         print(f"[imf_direct] WARNING: could not record key dims ({e!r}); a title "
               f"builder will have to re-derive them", flush=True)

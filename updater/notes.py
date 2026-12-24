@@ -32,3 +32,8 @@ REST_NOTE = "rest note:"
 # A request for new rows then ends well and brings none, so nothing else shows it. No request failed, so it is no failure
 # (base.NON_FAILURE_NOTES); send_digest.stopped_lines prints it in the mail. Keep it free of "; ".
 STOPPED_NOTE = "stopped note:"
+
+# A segment that starts with this names working files that an earlier run left and that a run set aside, with their
+# sizes (fetchers/_imf_direct.py with_left_files). Written on EVERY run until a person deletes them. It is no failure
+# (base.NON_FAILURE_NOTES); send_digest.left_file_lines prints it in the mail. Keep it free of "; ".
+LEFT_NOTE = "left files note:"
