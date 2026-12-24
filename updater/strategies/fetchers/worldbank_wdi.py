@@ -52,6 +52,12 @@ WDI_SOURCE_ID = "2"          # source=2 is the WDI database in the v2 API
 DEDUP = ("series_key", "obs_date")
 PER_PAGE = 20000             # one indicator x small date window fits well within one page
 RATE = 0.15                  # polite pause between indicator GETs
+# ONE REQUEST FOR MANY INDICATORS (2026-12-24). One by one, a full round is 1,498 requests: the pass of 2026-10-26 did
+# 167 in 36 minutes, so a new edition needed nine passes. The API takes up to 60 codes in one request, joined by ";"
+# (61 answer "Invalid value"). Measured 2026-12-24: 50 codes and three years are 39,900 rows on two pages in 16 and 21 s,
+# and six indicators asked alone gave the same rows and values (4,788 cells, 0 different).
+BATCH = int(os.environ.get("WDI_BATCH", "50"))
+BATCH_MAX_PAGES = 4          # normal is 2; an answer with more pages is not read: the batch is cut in two
 # Deliberately UNDER the orchestrator's 45-minute per-source cap. A hard kill at 45 min
 # destroys the run (the single end-of-run merge never executes), so the fetcher must yield
 # first and merge what it has. Rotation carries the remainder to the next run.
@@ -179,6 +185,62 @@ def _window(path: str, since) -> tuple[int, int]:
     return start, end
 
 
+def _obs(x: dict, iso2to3: dict):
+    """(country code, date, value) of one row of an answer, or None: no value, no usable year, or an unknown country."""
+    val = x.get("value")
+    if val is None:
+        return None
+    code3 = x.get("countryiso3code") or iso2to3.get((x.get("country") or {}).get("id"))
+    if not code3:
+        return None
+    try:
+        v = float(val)
+        yr = int(str(x.get("date")).strip())
+    except (TypeError, ValueError):
+        return None
+    if v != v:  # NaN guard
+        return None
+    return code3, dt.date(yr, 12, 31), v
+
+
+def _fetch_batch(codes: list, date_param: str, iso2to3: dict, dl=None) -> dict | str | None:
+    """{code: [(country code, date, value), ...]} of one request for many indicators, or None when the answer is not
+    whole: a page did not come, the API refused the request (one bad code refuses all of them), the different rows are not
+    as many as the answer says, a row belongs to a code that was not asked, or there are more pages than
+    BATCH_MAX_PAGES. A code without any row is not in the result. It says nothing about a single code: the caller asks
+    again. "stop": the time budget `dl` ended between two pages; nothing of the batch counts as asked. A kill at the
+    unit's time limit would lose the whole pass, because the merge comes once, at the end."""
+    want, out = set(codes), {}
+    page, pages, total, seen = 1, 1, None, set()
+    while page <= pages:
+        j = _get_json(f"{BASE}/country/all/indicator/{';'.join(codes)}",
+                      {"format": "json", "source": WDI_SOURCE_ID, "date": date_param, "per_page": PER_PAGE,
+                       "page": page}, retries=2)
+        if j == "transient" or not isinstance(j, list) or len(j) < 2 or not isinstance(j[0], dict) or not j[1]:
+            return None
+        try:
+            pages, total = int(j[0]["pages"]), int(j[0]["total"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if pages > BATCH_MAX_PAGES:
+            return None
+        for x in j[1]:
+            code = (x.get("indicator") or {}).get("id")
+            if code not in want:
+                return None
+            seen.add((code, (x.get("country") or {}).get("id"), x.get("date")))    # a row that comes twice counts once
+            rows = out.setdefault(code, [])
+            o = _obs(x, iso2to3)
+            if o:
+                rows.append(o)
+        page += 1
+        if page <= pages:
+            if dl is not None and dl.spent():
+                return "stop"
+            time.sleep(RATE)
+    return out if len(seen) == total else None
+
+
 def _fetch_indicator(code: str, date_param: str, iso2to3: dict, tally: Tally,
                      keys: list, dates: list, vals: list, held=()) -> None:
     """Paginate one indicator over the date window; append parsed obs and tally the sub-unit.
@@ -214,22 +276,12 @@ def _fetch_indicator(code: str, date_param: str, iso2to3: dict, tally: Tally,
         rows = j[1]
         for x in rows:
             saw_any_row = True
-            val = x.get("value")
-            if val is None:
+            o = _obs(x, iso2to3)
+            if not o:
                 continue
-            code3 = x.get("countryiso3code") or iso2to3.get((x.get("country") or {}).get("id"))
-            if not code3:
-                continue
-            try:
-                v = float(val)
-                yr = int(str(x.get("date")).strip())
-            except (TypeError, ValueError):
-                continue
-            if v != v:  # NaN guard
-                continue
-            keys.append(f"WDI:{code}:{code3}")
-            dates.append(dt.date(yr, 12, 31))
-            vals.append(v)
+            keys.append(f"WDI:{code}:{o[0]}")
+            dates.append(o[1])
+            vals.append(o[2])
             n_added += 1
         meta = j[0] or {}
         try:
@@ -343,23 +395,58 @@ def update(unit, since) -> Result:
     done = 0
     capped = False
     last_code = None
-    for n, code in enumerate(order, 1):
+    size = max(1, BATCH)
+    work = [order[i:i + size] for i in range(0, len(order), size)][::-1]     # a stack: the next batch is the last item
+    n = asked = 0
+    while work:
         if dl.spent():
             capped = True
             break
-        cycle.step(code, tally)
-        _fetch_indicator(code, date_param, iso2to3, tally, keys, dates, vals, held)
-        last_code = code
+        codes = work.pop()
+        got, asked = {}, asked + 1
+        if len(codes) > 1:
+            got = _fetch_batch(codes, date_param, iso2to3, dl)
+            if got == "stop":
+                capped = True
+                break
+            if got is None:
+                # Not whole. Two halves: one bad code costs about 12 requests and not 50, and a slow answer gets smaller.
+                half = len(codes) // 2
+                print(f"[{SOURCE}] {len(codes)} indicators from {codes[0]} did not come in one answer - asked again in "
+                      f"two halves", flush=True)
+                work += [codes[half:], codes[:half]]
+                time.sleep(RATE)
+                continue
+            # no row at all: only an answer for this code alone can say what that means
+            work += [[c] for c in codes if c not in got][::-1]
+            codes = [c for c in codes if c in got]
+            if not codes:
+                continue
+        for code in codes:
+            cycle.step(code, tally)
+            if code in got:
+                for code3, d, v in got[code]:
+                    keys.append(f"WDI:{code}:{code3}")
+                    dates.append(d)
+                    vals.append(v)
+                if got[code]:
+                    tally.added_unit(len(got[code]))
+                else:
+                    tally.empty_unit()                       # rows came, none with a value: a quiet indicator
+            else:
+                _fetch_indicator(code, date_param, iso2to3, tally, keys, dates, vals, held)
+        before_n, n = n, n + len(codes)
+        last_code = codes[-1]
         # Written per sub-unit, not once at the end. The orchestrator's 45-minute cap
         # KILLS a source rather than breaking its loop, so an end-of-function save is
         # exactly what a kill destroys — which is why stat_estonia had never written a
         # _rotation.json at all while worldbank_wdi and hagstofa each wrote their first
         # one the moment they stopped being killed (R273). Relying on not being killed
         # to persist the state whose purpose is surviving a kill is circular.
-        save_rotation(out_dir, code)
+        save_rotation(out_dir, last_code)
         done = n
         time.sleep(RATE)
-        if n % 200 == 0:
+        if n // 200 > before_n // 200:
             el = time.monotonic() - t0
             print(f"[{SOURCE}] {n:,}/{len(order):,} indicators in {el/60:.1f} min "
                   f"({n/max(el, 1):.1f}/s), {len(keys):,} obs so far", flush=True)
@@ -374,7 +461,7 @@ def update(unit, since) -> Result:
               f"{done:,}/{len(order):,} indicators done, {len(order)-done:,} deferred to a "
               f"later pass (rotation bookmark saved); merging what was collected", flush=True)
     else:
-        print(f"[{SOURCE}] pass COMPLETE: {len(order):,} indicators in {el:.1f} min",
+        print(f"[{SOURCE}] pass COMPLETE: {len(order):,} indicators in {el:.1f} min, {asked:,} requests",
               flush=True)
 
     tbl = pa.table({
