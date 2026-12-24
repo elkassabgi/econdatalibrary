@@ -56,6 +56,18 @@ SOURCES = {
 }
 
 
+def titles_of(source: str, folder: str | None = None) -> dict:
+    """{table: the publisher's title}. A crawler's own _titles.json (cbs_nl writes it from CBS's list in every round) is
+    newer than the map under data/, which was made once by hand."""
+    titles = {}
+    for p in (os.path.join(ROOT, (SOURCES[source][1] or "").replace("/", os.sep)),
+              os.path.join(folder or os.path.join(STORE, source), "_titles.json")):
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as fh:
+                titles.update(json.load(fh))
+    return titles
+
+
 def _tables(source: str):
     """(table_id, abs_path) for every REAL table file of this source."""
     root = os.path.join(STORE, source)
@@ -102,15 +114,105 @@ def _date_range(path: str):
         return None, None
 
 
-def main() -> int:
+def _served_tables(source: str):
+    """The tables of a LOCALLY CRAWLED source whose files users can get, or None for any other source (its store is
+    published by the updater). On 2026-09-02 this tool listed 105 cbs_nl tables from the local folder and no step sent
+    their parquets: they stood in the catalogue without a file until 2026-12-23. The listing raises on an error."""
+    from updater.orchestrate import FIRSTPASS_DIRS                   # noqa: PLC0415
+    if source not in FIRSTPASS_DIRS:
+        return None
+    from core import cutover                                          # noqa: PLC0415
+    from updater import blob                                          # noqa: PLC0415
+    pre = f"series/{source}%3A"
+    if cutover.is_cut_over():                                         # the local parquet store is the served one
+        return {k[len(pre):-len(".csv")] for k in blob.csv_store().list_keys(pre) if k.endswith(".csv")}
+    r2 = blob.R2Blob(write=False)
+    csvs = {k[len(pre):-len(".csv")] for k in r2.list_keys(pre) if k.endswith(".csv")}
+    root = f"clean_full/{source}/"
+    return csvs & {k[len(root):-len(".parquet")] for k in r2.list_keys(root) if k.endswith(".parquet")}
+
+
+DEFECTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flowgrain_known_store_defects.txt")
+
+
+MADE_UP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cbs_x_code_tables.json")
+
+
+def named_defects() -> set:
+    """The ids of DEFECTS. A missing file raises: nothing is written unguarded."""
+    with open(DEFECTS, encoding="utf-8") as fh:
+        return {ln.split("\t", 1)[0].strip() for ln in fh if ln.strip() and not ln.startswith("#")}
+
+
+def is_repaired(sid: str, rule: str | None) -> bool:
+    """Was this table of MADE_UP published from a file of the date rule that repairs it? Then the reason why it stands in
+    DEFECTS is gone, and its dates are right before a person takes the name off."""
+    with open(MADE_UP, encoding="utf-8") as fh:
+        doc = json.load(fh)
+    src, _, tid = sid.partition(":")
+    return src == "cbs_nl" and tid in doc["tables"] and (rule or "") >= doc["rule"]
+
+
+def refresh_dates(con, sources, path: str, apply: bool) -> int:
+    """Set start_date/end_date of catalogued tables from the dates.tsv of tools/publish_local_crawl.py, which
+    holds the dates of files it published and read back. Two empty dates mean that no row of the table has a date: both
+    become NULL, so that a wrong old range does not stay public. Rows are INSERT OR IGNORE below, so a table's public dates
+    otherwise stay those of the day it was listed. Prints the ids for `core/sync_catalog_d1.py --ids-file`.
+
+    No date is written for an id of tools/flowgrain_known_store_defects.txt: its stored range is itself wrong - unless the
+    fourth column says that the published file was made by the date rule that repairs it (is_repaired). Take a name off that
+    list only after its table was crawled again and published."""
+    named = named_defects()
+    changed = []
+    with open(path, encoding="utf-8") as fh:
+        for ln in fh:
+            if not ln.strip():
+                continue
+            sid, lo, hi, *rule = ln.rstrip("\n").split("\t")
+            none = lo == hi == ""
+            if sid.split(":", 1)[0] not in sources or lo > hi \
+                    or len(rule) > 1 or not (none or all(re.fullmatch(r"\d{4}-\d\d-\d\d", x) for x in (lo, hi))):
+                raise SystemExit(f"--dates-from: bad line {ln!r}; nothing written")
+            if sid in named and not is_repaired(sid, rule[0] if rule else None):
+                print(f"  {sid}: REFUSED {lo}..{hi}: named in {os.path.basename(DEFECTS)}")
+                continue
+            lo, hi = (None, None) if none else (lo, hi)
+            row = con.execute("SELECT start_date, end_date FROM series WHERE series_id=?", (sid,)).fetchone()
+            if row is None:
+                print(f"  {sid}: not catalogued")
+            elif tuple(row) != (lo, hi):
+                changed.append((lo, hi, sid))
+                print(f"  {sid}: {row[0]}..{row[1]} -> {lo}..{hi}")
+    if apply and changed:
+        con.executemany("UPDATE series SET start_date=?, end_date=? WHERE series_id=?", changed)
+        con.commit()
+        with open(path + ".ids", "w", encoding="utf-8", newline="\n") as fh:
+            fh.writelines(s + "\n" for _lo, _hi, s in changed)
+        print(f"  ids for core/sync_catalog_d1.py --ids-file: {path}.ids")
+    print(f"  dates {'changed' if apply else 'that would change'}: {len(changed):,}")
+    return 0
+
+
+def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("sources", nargs="+", choices=sorted(SOURCES))
     ap.add_argument("--apply", action="store_true")
-    a = ap.parse_args()
+    ap.add_argument("--dates-from", help="only refresh the dates of the tables in this file; no table is added")
+    ap.add_argument("--exclude-from", help="a file with one table id per line that is not listed, although a file is served")
+    a = ap.parse_args(argv)
 
     con = catalog_path.connect(write=True, timeout=180)
     con.execute("PRAGMA busy_timeout=180000")
+    if a.dates_from:
+        try:
+            return refresh_dates(con, set(a.sources), a.dates_from, a.apply)
+        finally:
+            con.close()
     total_new = 0
+    barred = set()
+    if a.exclude_from:                                                # a missing file raises: nothing is listed unguarded
+        with open(a.exclude_from, encoding="utf-8") as fh:
+            barred = {ln.strip() for ln in fh if ln.strip()}
 
     for src in a.sources:
         lic, title_file = SOURCES[src]
@@ -119,22 +221,22 @@ def main() -> int:
             print(f"  {src}: licence {lic!r} has NO row in the license table — record its "
                   f"terms before cataloguing. Refusing.")
             return 2
-        titles = {}
-        if title_file:
-            p = os.path.join(ROOT, title_file.replace("/", os.sep))
-            if os.path.exists(p):
-                titles = json.load(open(p, encoding="utf-8"))
-            else:
-                print(f"  {src}: title map {title_file} missing — ids will be their own titles.")
+        titles = titles_of(src)
+        if title_file and not titles:
+            print(f"  {src}: title map {title_file} missing — ids will be their own titles.")
 
         tables = _tables(src)
         existing = {r[0] for r in con.execute(
             "SELECT series_id FROM series WHERE source_id=?", (src,))}
-        rows, skipped, oversized = [], 0, []
+        rows, skipped, oversized, unserved = [], 0, [], []
+        served = _served_tables(src)
         for tid, path in tables:
             sid = f"{src}:{tid}"
             if sid in existing:
                 skipped += 1
+                continue
+            if tid in barred:
+                print(f"  {sid}: NOT listed: a person took it out or forbade it")
                 continue
             # THE SIZE CEILING IS THE DERIVE'S OWN, IMPORTED (R469, R658). Two cbs_nl
             # tables are deliberately not listed by the worker - 37824 at 1,886,692,500 rows
@@ -146,8 +248,14 @@ def main() -> int:
             if n_rows is not None and n_rows > MAX_ROWS:
                 oversized.append((tid, n_rows))
                 continue
+            if served is not None and tid not in served:
+                unserved.append(tid)
+                continue
             lo, hi = _date_range(path)
             rows.append((sid, src, titles.get(tid, tid), None, None, None, None, lic, lo, hi, None, "{}"))
+        if unserved:
+            print(f"  {src:9} NOT LISTED {len(unserved)} table(s) that are only on this machine - publish them first "
+                  f"(tools/publish_local_crawl.py --new-tables): {unserved[:10]}")
         if oversized:
             print(f"  {src:9} EXCLUDED {len(oversized)} table(s) over the derive's "
                   f"{MAX_ROWS:,}-row ceiling - a CSV that cannot be delivered must not be "

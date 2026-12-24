@@ -605,6 +605,7 @@ function applyDateWindow(text: string, from: string | null, to: string | null): 
     if (line.trim() === "") continue;
     const cols = line.split(",");
     const obsDate = cols[1] ?? ""; // series_id,obs_date,value
+    if (obsDate === "") continue; // a row without a date is in no date window (csvStream.ts rowPasses: the same)
     if (from !== null && obsDate < from) continue;
     if (to !== null && obsDate > to) continue;
     out.push(line);
