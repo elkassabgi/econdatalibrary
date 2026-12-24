@@ -467,6 +467,6 @@ def update(unit, since) -> Result:
         # Nothing parsed across all URLs; Tally already recorded transient/structural.
         return finalize(tally, before, None, source=SOURCE)
 
-    n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+    n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
     tally.added_unit(max(0, n - before))
     return finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))

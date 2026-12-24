@@ -278,6 +278,6 @@ def update(unit, since) -> Result:
                     "obs_date": pa.array(dates, pa.date32()),
                     "value": pa.array(vals, pa.float64())})
 
-    n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+    n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
     tally.added_unit(max(0, n - before))  # the one successful workbook sub-unit
     return finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))

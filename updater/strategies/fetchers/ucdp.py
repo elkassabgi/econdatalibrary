@@ -125,7 +125,7 @@ def update(unit, since) -> Result:
         "value": pa.array(vals, pa.float64()),
     })
     try:
-        n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+        n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
     except DefinitiveError:
         # a >3% shrink guard tripped on a revision — keep data, surface partial, don't seal vintage.
         tally.transient_unit()

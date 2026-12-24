@@ -242,7 +242,7 @@ def update(unit, since) -> Result:
         })
         # Publish ONLY via merge (atomic, dedup, never-shrink). Honest new-row count is the
         # merge delta (n - before), not parsed rows — an unchanged release merges to 0 new.
-        n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+        n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
         tally.added_unit(max(0, n - before))
         total_rows += n
         if md is not None and (last_obs is None or md > last_obs):

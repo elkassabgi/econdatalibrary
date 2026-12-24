@@ -178,7 +178,7 @@ def update(unit, since) -> Result:
             "value": pa.array(vals, pa.float64()),
         })
         try:
-            n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+            n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
         except DefinitiveError as e:
             tally.transient_unit(f"{label}: merge refused over {before:,} stored — "
                                  f"{str(e)[:110]}")

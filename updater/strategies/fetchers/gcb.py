@@ -174,7 +174,7 @@ def _component(tally, cursors, status, content, path, build_fn, min_ratio=0.97):
         # 200 with a real body but parsed nothing -> structural break.
         tally.structural_unit()
         return before
-    n, _ = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP, min_ratio=min_ratio)
+    n, _ = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP, min_ratio=min_ratio)
     tally.added_unit(max(0, n - before))
     _series_maxes(tbl, cursors)
     return n

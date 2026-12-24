@@ -389,7 +389,7 @@ def update(unit, since):
             "value": pa.array(vals, pa.float64()),
         })
         try:
-            n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP,
+            n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP,
                                           min_ratio=min_ratio)
         except DefinitiveError:
             # A never-shrink / column-drop refusal on ONE file: the existing data is
