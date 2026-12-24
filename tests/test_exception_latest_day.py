@@ -1,5 +1,5 @@
-"""Each source that no pass takes has a latest day (T0 plan, step S15): the pass plan refuses an exception without one, and
-the daily mail shows the day and is red after it. The days are counted from `switch_date`; after T0 no date there is red."""
+"""Each source that no pass takes has a latest day (T0 plan, step S15): CI refuses an exception without one, at run time
+only its own source is red, and the daily mail shows the day and is red after it. The days are counted from `switch_date`; after T0 no date there is red."""
 from __future__ import annotations
 
 import copy
@@ -88,6 +88,8 @@ def test_the_real_file_has_a_day_for_each_source_that_no_pass_takes():
     s = P.load_settings()
     skip = {e["source_id"] for e in registry.load()["sources"] if health.giant_skip_held(e)}
     assert set(s["exceptions"]) == skip and "switch_date" in s
+    assert {k: P.exception_fault(x) for k, x in s["exceptions"].items()} == dict.fromkeys(skip, ""), "CI refuses a bad entry"
+    assert s["switch_date"] is None or P._date(s["switch_date"]), "null, or a date"
     accepted = {"unctad_tradefoodprocbycat": 45, "unctad_tradefoodcatbyproc": 45, "unctad_biotrademerch": 45, "usda": 3}
     for k, x in s["exceptions"].items():                                       # a source may leave; a day may not grow
         assert x["latest_days_after_switch"] <= accepted[k], k
@@ -100,25 +102,38 @@ def test_the_real_file_has_a_day_for_each_source_that_no_pass_takes():
                                         ("latest_days_after_switch", 91), ("latest_days_after_switch", "45"),
                                         ("latest_days_after_switch", True), ("good_run_days_after_switch", "x"),
                                         ("days_after_new_release", 0)])
-def test_the_pass_plan_refuses_an_exception_that_lacks_something(tmp_path, key, value):
+def test_an_entry_that_lacks_something_is_red_alone_and_the_file_still_loads(tmp_path, key, value):
     s = json.loads(open(P.SETTINGS, encoding="ascii").read())
-    path = tmp_path / "s.json"
-    path.write_text(json.dumps(s), encoding="ascii")
-    P.load_settings(str(path))                                                                    # control
+    s["switch_date"], sid = "2027-01-01", "unctad_biotrademerch"
     bad = copy.deepcopy(s)
-    bad["exceptions"]["unctad_biotrademerch"][key] = value
+    bad["exceptions"][sid][key] = value
+    path = tmp_path / "s.json"
     path.write_text(json.dumps(bad), encoding="ascii")
-    with pytest.raises(ValueError, match=f"unctad_biotrademerch has no good {key}"):
+    got = P.load_settings(str(path))
+    for other in s["exceptions"]:
+        red, text = _v("2027-01-02", other, settings=got)
+        assert red is (other == sid), text
+    assert f"has no good {key}" in _v("2027-01-02", sid, settings=got)[1]
+    assert _v("2027-01-02", sid, settings=got, cut=False)[0] is False, "before T0 the mail is not red"
+    assert P.exceptions(got)[sid] == "" and P.exceptions(s)[sid], "t0_ready refuses the bad one"
+
+
+@pytest.mark.parametrize("value", ["text", None, ["a"]])
+def test_an_entry_of_another_shape_is_red_with_its_fault(value):
+    red, text = _v("2027-01-02", settings={**S, "exceptions": {"a": value, "u": S["exceptions"]["u"]}})
+    assert red and "is not an object" in text
+
+
+def test_a_file_that_cannot_be_used_at_all_is_refused(tmp_path):
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({**json.loads(open(P.SETTINGS, encoding="ascii").read()), "exceptions": ["a"]}), encoding="ascii")
+    with pytest.raises(ValueError, match="exceptions is not an object"):
         P.load_settings(str(path))
-    assert P.exceptions(bad)["unctad_biotrademerch"] == "" and P.exceptions(s)["unctad_biotrademerch"]
-
-
-@pytest.mark.parametrize("value", [["a"], {"a": "text"}])
-def test_exceptions_of_another_shape_are_refused(tmp_path, value):
-    s = {**json.loads(open(P.SETTINGS, encoding="ascii").read()), "exceptions": value}
-    (tmp_path / "s.json").write_text(json.dumps(s), encoding="ascii")
-    with pytest.raises(ValueError, match="is not an object"):
-        P.load_settings(str(tmp_path / "s.json"))
+    path.write_text("{ not json", encoding="ascii")
+    with pytest.raises(ValueError):
+        P.load_settings(str(path))
+    with pytest.raises(OSError):
+        P.load_settings(str(tmp_path / "absent.json"))
 
 
 # ---- the mail's parts ------------------------------------------------------------------------------------------------
@@ -142,10 +157,10 @@ def test_the_lines_and_the_rows_say_the_same(monkeypatch):
 
 
 def test_settings_that_cannot_be_used_are_red_after_t0(monkeypatch):
-    monkeypatch.setattr(P, "load_settings", lambda: (_ for _ in ()).throw(ValueError("the exception a has no good who")))
+    monkeypatch.setattr(P, "load_settings", lambda: (_ for _ in ()).throw(ValueError("exceptions is not an object")))
     for cut in (True, False):
         got = sd.exception_verdicts(ENTRIES, ROWS, _noon("2027-01-10"), health.giant_skip_held, cut)
-        assert {r for r, _t in got.values()} == {cut} and "no good who" in got["a"][1]
+        assert {r for r, _t in got.values()} == {cut} and "is not an object" in got["a"][1]
 
 
 def test_the_release_watch_gives_the_day_of_a_move_and_nothing_for_one_that_stands_still():

@@ -265,6 +265,27 @@ def test_the_small_pass_daily_first_and_its_book(tmp_path, monkeypatch, capsys, 
     assert P.parse_utc(rec["written"]) is not None, "the launcher compares it with the start of the process (review Q1)"
 
 
+@pytest.mark.parametrize("bad", [None, "text", {"reason": "r", "who": "w", "date": "2026-12-24"}])
+def test_one_bad_exception_does_not_stop_the_pass_and_an_unreadable_file_does(tmp_path, monkeypatch, capsys, units_file, bad):
+    path = tmp_path / "settings.json"
+    s = json.loads(open(P.SETTINGS, encoding="ascii").read())
+    s["exceptions"]["usda"] = bad
+    path.write_text(json.dumps(s), encoding="ascii")
+    monkeypatch.setattr(P.load_settings, "__defaults__", (str(path),))
+    sim = _sim(tmp_path, monkeypatch, "2026-12-28 06:00", {"m_a": BLIND, "m_b": BLIND})
+    _go(sim, monkeypatch, 400, desktop_pass="small", pass_day="2026-12-28")
+    assert sorted(re.findall(r">>> (\w+)/_all", capsys.readouterr().out)) == ["m_a", "m_b"]
+    entries = registry.load()["sources"]
+    assert not any("usda" in P.ids_of(entries, n) for n in P.PASSES), "its source stays out of every pass"
+    path.write_text("{ not json", encoding="ascii")
+    with pytest.raises(ValueError):
+        _go(sim, monkeypatch, 400, desktop_pass="small", pass_day="2026-12-29")
+    path.unlink()
+    with pytest.raises(OSError):
+        _go(sim, monkeypatch, 400, desktop_pass="small", pass_day="2026-12-29")
+    assert ">>>" not in capsys.readouterr().out
+
+
 def test_a_new_process_of_the_same_day_does_not_repeat(tmp_path, monkeypatch, capsys, units_file):
     sim = _sim(tmp_path, monkeypatch, "2026-12-28 06:00", {"a": dict(BLIND, cadence="daily"), "b": dict(BLIND, cadence="daily")})
     _go(sim, monkeypatch, 400, desktop_pass="small", pass_day="2026-12-28")

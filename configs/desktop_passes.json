@@ -63,7 +63,7 @@
   "stopped_runs": 3,
   "_switch_date": "The local date of step S14 of the T0 plan, YYYY-MM-DD, written in a reviewed commit on that day. null = not written: from T0 on the daily mail is then red for every exception.",
   "switch_date": null,
-  "_exceptions": "Sources that no pass takes. Each needs reason, who, date and latest_days_after_switch, or no pass starts. Days are counted from switch_date. good_run_days_after_switch: a good run since date is recorded by then. days_after_new_release: the limit when the release watch saw a new release. After the last day the daily mail is red.",
+  "_exceptions": "Sources that no pass takes. Each needs reason, who, date and latest_days_after_switch: CI refuses an entry without them, and after T0 the daily mail is red for it. Days are counted from switch_date. good_run_days_after_switch: a good run since date is recorded by then. days_after_new_release: the limit when the release watch saw a new release. After the last day the daily mail is red.",
   "exceptions": {
     "unctad_tradefoodprocbycat": {
       "reason": "no run of it has finished, and the update reads the complete release at once. Needed, in this order: the release of the stored data recorded with the store, one good supervised run without a new release, then an update in parts",

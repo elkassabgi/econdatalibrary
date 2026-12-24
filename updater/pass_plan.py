@@ -39,13 +39,11 @@ def load_settings(path: str = SETTINGS) -> dict:
     why = backup_window_fault(s["backup"])
     if why:
         raise ValueError(f"configs/desktop_passes.json: {why}")
-    written = s.get("exceptions") or {}
-    if not isinstance(written, dict):
+    # ONE BAD ENTRY IS NOT REFUSED HERE: it must not stop the updates of all other sources. Its source stays out of every
+    # pass by the registry (class_of), exception_verdict makes it red in the daily mail with the fault, t0_ready
+    # (post-t0-schedule) refuses it, and CI refuses it in the real file (tests/test_exception_latest_day.py).
+    if not isinstance(s.get("exceptions") or {}, dict):
         raise ValueError("configs/desktop_passes.json: exceptions is not an object")
-    for sid, x in written.items():
-        why = exception_fault(x)
-        if why:
-            raise ValueError(f"configs/desktop_passes.json: the exception {sid} {why}")
     return s
 
 
@@ -408,9 +406,13 @@ def exception_verdict(settings: dict, sid: str, now: dt.datetime, cut_over: bool
     `last_success`: the newest good run in the state. `released`: the UTC day (YYYY-MM-DD) since when the release watch has
     seen a release that the store does not hold, or None when it saw none or did not look; only then the text speaks of a
     new release."""
-    x = (settings.get("exceptions") or {}).get(sid)
-    if x is None:
+    written = settings.get("exceptions") or {}
+    if sid not in written:
         return cut_over, "no written exception in configs/desktop_passes.json, so no latest day is decided"
+    x = written[sid]
+    fault = exception_fault(x)
+    if fault:
+        return cut_over, f"latest day NOT KNOWN: its exception in configs/desktop_passes.json {fault}"
     days, why = x["latest_days_after_switch"], "; reason: " + " ".join(x["reason"].split())
     if not cut_over:
         return False, f"latest day: {days} days after the switch (not made yet)" + why
