@@ -4,7 +4,7 @@ WHY (2026-12-24). The merge keeps the LAST row of a key, so a row without a valu
 booked `ok`. updater/value_check.py finds that the next day; this stops it before the write. merge.merge_and_write and
 merge_and_write_bounded feed the guard from the table that their own dedup has sorted, and ask it before they publish.
 A refusal is a DefinitiveError like every other refusal of the merge: the stored file stays, the caller books the unit as
-failed, its vintage does not move, so a later pass tries again. Design and limits: docs/MERGE_GUARD.md.
+failed, its vintage does not move, so a later pass tries again.
 
 NO VALUE means: empty (null), NaN or infinite. The guard refuses ONE file when
   LOST        more than LOST_FREE and more than LOST_SHARE of the stored numbers that the answer covers would become
@@ -25,6 +25,7 @@ import datetime as dt
 import hashlib
 import os
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -33,6 +34,7 @@ from .errors import DefinitiveError
 LOST_FREE, LOST_SHARE = 5, 0.01          # the limits of the bea fetcher (EMPTIED_FREE, EMPTIED_MAX_SHARE)
 ZEROED_FREE, ZEROED_SHARE = 20, 0.10     # wider: a real revision can print a small number as 0
 PERIOD_MIN = 20
+NAME_STEP_ROWS = 1_000_000               # rows whose text columns are looked at in one step for the names (memory)
 CELLS_CAP = 200_000                      # above this many cells of one kind no hash is made, so no entry can be signed
 ACCEPTED_CAP = 2_000                     # a process without a strategy around it never empties the list
 
@@ -58,7 +60,9 @@ def _bad(col):
 
 
 def _flat(a):
-    return a.combine_chunks() if hasattr(a, "combine_chunks") else a
+    if not hasattr(a, "combine_chunks"):
+        return a
+    return a.chunk(0) if a.num_chunks == 1 else a.combine_chunks()       # combine_chunks copies even one chunk
 
 
 def _sum(mask) -> int:
@@ -188,12 +192,18 @@ class Watch:
         if len(into) + len(at) > CELLS_CAP:
             self.capped.add(kind)
             at = at.slice(0, max(0, CELLS_CAP - len(into)))
-        cols = [pc.take(_flat(t.column(k)), at).to_pylist() for k in self.keys if k in t.column_names]
-        names = [" ".join(str(x) for x in r) for r in zip(*cols)]
-        if with_date and "obs_date" in t.column_names:
-            into.extend(zip(pc.take(_flat(t.column("obs_date")), at).to_pylist(), names))
-        else:
-            into.extend(names) if not with_date else into.extend((None, x) for x in names)
+        # In steps: a take from the whole table copies the whole text column for one cell (1,838 MB for 30 million rows).
+        at = np.asarray(at)
+        step_of = at // NAME_STEP_ROWS
+        for i in np.unique(step_of).tolist():
+            part, rows = t.slice(i * NAME_STEP_ROWS, NAME_STEP_ROWS), pa.array(at[step_of == i] - i * NAME_STEP_ROWS)
+            got = {k: pc.take(_flat(part.column(k)), rows).to_pylist()
+                   for k in dict.fromkeys((*self.keys, "obs_date")) if k in t.column_names}
+            names = [" ".join(str(x) for x in r) for r in zip(*[got[k] for k in self.keys if k in got])]
+            if with_date:
+                into.extend(zip(got.get("obs_date") or [None] * len(names), names))
+            else:
+                into.extend(names)
 
     # ------------------------------------------------------------------ asked by the merge, before it publishes
     def _reasons(self) -> tuple:
