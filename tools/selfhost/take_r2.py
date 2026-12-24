@@ -102,6 +102,29 @@ def hashes(path: str) -> tuple:
     return a.hexdigest(), b.hexdigest()
 
 
+STILL_ACTIVE = 259                                       # what GetExitCodeProcess gives for a process that runs
+
+
+def ended(pid: int) -> bool:
+    """Does Windows itself say that this process has ended: its exit code is set? Such a process can stay in the list of
+    processes for hours, with a thread that does not end. It can run no more program code, but a disk request of it may still
+    be open. A process that cannot be asked counts as running, and so does each process on another system."""
+    if os.name != "nt":
+        return False
+    import ctypes                                                        # noqa: PLC0415
+    k, code = ctypes.WinDLL("kernel32"), ctypes.c_ulong()
+    k.OpenProcess.restype, k.OpenProcess.argtypes = ctypes.c_void_p, (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+    k.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong))
+    k.CloseHandle.argtypes = (ctypes.c_void_p,)
+    h = k.OpenProcess(0x1000, 0, pid)                                    # PROCESS_QUERY_LIMITED_INFORMATION: it can only ask
+    if not h:
+        return False
+    try:
+        return bool(k.GetExitCodeProcess(h, ctypes.byref(code))) and code.value != STILL_ACTIVE
+    finally:
+        k.CloseHandle(h)
+
+
 def command_lines() -> list:
     """[(pid, command line or None)] of each python process but this one. None = it cannot be read."""
     import psutil                                                        # noqa: PLC0415
@@ -118,8 +141,9 @@ def command_lines() -> list:
     return out
 
 
-def writer(store: str, data: str) -> str | None:
-    """Why the store may be written now, else None."""
+def writer(store: str, data: str, ended_ok=()) -> str | None:
+    """Why the store may be written now, else None. ended_ok: the numbers of processes that a person has looked at. Such a
+    number passes only while Windows says that the process has ended; one that runs is refused as each other."""
     logs = os.path.join(os.path.dirname(os.path.abspath(data)), "logs")
     for n in LOCKS:
         if os.path.lexists(os.path.join(logs, n)):
@@ -128,7 +152,12 @@ def writer(store: str, data: str) -> str | None:
         if line is None:
             return f"the command line of python process {pid} cannot be read, so nobody can say what it writes"
         if any(re.search(rf"(?<![A-Za-z0-9_]){m}(?![A-Za-z0-9_])", line) for m in PROGRAMS[store] + EVERY):
-            return f"a program of {store} runs (process {pid})"
+            gone = ended(pid)
+            if gone and pid in ended_ok:
+                continue
+            return f"a program of {store} runs (process {pid}): {line[:300]!r}" + (
+                f". Windows says that it has ended, but a disk request of it may still be open. If its command line shows that it "
+                f"does not write this store: --ended-ok {pid}" if gone else "")
     return None
 
 
@@ -232,8 +261,8 @@ def fewer_rows(folder: str, flow: str, new: str) -> str | None:
 # ---- one file -------------------------------------------------------------------------------------------------------
 
 class Job:
-    def __init__(self, s3, data, waiting, out, listed, refused=frozenset()):
-        self.refused = refused
+    def __init__(self, s3, data, waiting, out, listed, refused=frozenset(), ended_ok=()):
+        self.refused, self.ended_ok = refused, ended_ok
         self.s3, self.data, self.waiting, self.out = s3, os.path.abspath(data), os.path.abspath(waiting), out
         self.ledger, self.listed = os.path.join(out, "ledger.jsonl"), listed
 
@@ -328,7 +357,7 @@ class Job:
         if r["st"] == "gus_dbw":
             hit = drop_mark(os.path.dirname(p), r["name"][5:], self.out)
             K.append_line(self.ledger, {"utc": K.utcnow(), "event": "mark", "key": r["key"], "was_there": hit})
-        why = self.set_aside(r, p, old) or self.cloud(r)[1] or writer(r["st"], self.data)
+        why = self.set_aside(r, p, old) or self.cloud(r)[1] or writer(r["st"], self.data, self.ended_ok)
         st = os.stat(p)
         if why or (st.st_size, st.st_mtime_ns) != (r["_size"], r["_mtime"]):
             return why or "VOID: the file was written again during the work"
@@ -421,21 +450,21 @@ def run(a, client=None) -> int:
     refused = refused_versions(a.refused_versions, a.refused_versions_sha256) if "gus_dbw" in stores else frozenset()
     lock = one_at_a_time(out)
     try:
+        busy = [w for s in sorted(stores) if (w := writer(s, a.data, a.ended_ok))]
         if a.apply:
-            busy = [w for s in sorted(stores) if (w := writer(s, a.data))]
             if busy:
                 raise K.Refused("; ".join(busy))
             if "gus_dbw" in stores:
                 program_fixed(a.data, a.program_commit)
             room(rows, a.data, waiting)
         job = Job(client or K.open_client(("HeadObject", "GetObject") if a.apply else ("HeadObject",)), a.data, waiting,
-                  out, a.list_sha256, refused)
+                  out, a.list_sha256, refused, a.ended_ok)
         res = {}
         for r in rows:
             try:
                 state, why = job.look(r)
                 if a.apply and state == "ready":
-                    why = writer(r["st"], a.data) or job.take(r)
+                    why = writer(r["st"], a.data, a.ended_ok) or job.take(r)
                     state = "taken" if why == "taken" else "kept"
             except Exception as e:                                        # noqa: BLE001 - counted, the next file goes on
                 state, why = "kept", f"FAILED: {type(e).__name__} {K.error_code(e)}"
@@ -450,10 +479,12 @@ def run(a, client=None) -> int:
             "waiting": os.path.abspath(waiting), "program_commit": a.program_commit,
             "refused_versions_sha256": a.refused_versions_sha256,
             "refused_versions": sorted(f"{k} {e}" for k, e in refused), "counts": n, "files": res,
-            "unfinished_downloads": unfinished,
+            "unfinished_downloads": unfinished, "ended_ok": sorted(a.ended_ok), "apply_would_be_refused": busy,
             "gus_dbw_areas_that_owe_a_publish": owed})
         print(f"{mode}: {len(rows)} file(s) on the list; " + ", ".join(f"{k} {v}" for k, v in n.items())
               + f"; bytes of R2's copies {sum(r['_rsize'] for r in rows):,}")
+        for w in busy:
+            print(f"NOW --apply WOULD BE REFUSED: {w}")
         if refused:
             print(f"versions of R2 that the signed list refuses: {len(refused)}: "
                   + ", ".join(sorted(k.split("/", 1)[1].removesuffix(".parquet") for k, _e in refused)))
@@ -477,6 +508,8 @@ def main(argv=None) -> int:
     for x in ("--data", "--list", "--list-sha256", "--waiting", "--out"):
         ap.add_argument(x, required=True)
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--ended-ok", metavar="PID", type=int, action="append", default=[], help="a process that Windows calls ended and "
+                    "whose command line a person has read: it cannot write this store. Again for each number")
     ap.add_argument("--program-commit", metavar="COMMIT")
     ap.add_argument("--refused-versions", metavar="TSV")
     ap.add_argument("--refused-versions-sha256", metavar="HEX")

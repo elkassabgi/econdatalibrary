@@ -3,6 +3,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import types
 
@@ -614,3 +615,72 @@ def test_two_runs_at_the_same_time_and_no_room(env, monkeypatch):
     assert env.run() == 0
     monkeypatch.setattr(T, "SPARE", 2**60)
     assert env.run("--apply") == 2 and env.read(CBS) == MINE
+
+
+# --- a process that has ended but is still in the list
+
+@pytest.mark.skipif(os.name != "nt", reason="the exit code of a handle is a Windows matter")
+@pytest.mark.parametrize("code,is_ended", [(None, False), (143, True), (0, True), (259, False)])
+def test_windows_says_if_a_process_has_ended(code, is_ended):
+    """The open handle of Popen keeps the ended process, so that Windows can still be asked about its number."""
+    p = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.exit(int(sys.stdin.read()))"], stdin=subprocess.PIPE, text=True)
+    try:
+        if code is not None:
+            p.communicate(str(code))
+        assert T.ended(p.pid) is is_ended
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_a_process_that_cannot_be_asked_counts_as_running():
+    assert T.ended(3) is False                                            # no process of Windows has this number, on another system: always False
+
+
+LINE = "python -c 'a test' updater.db"
+
+
+@pytest.mark.parametrize("line,gone,ok,why", [
+    (LINE, False, (), "runs (process 700)"), (LINE, True, (), "--ended-ok 700"), (LINE, True, (701,), "--ended-ok 700"), (LINE, True, (700,), None),
+    (LINE, False, (700,), "runs (process 700)"), (None, True, (700,), "cannot be read"), ("python x.py", True, (), None), ("python x.py", False, (), None)])
+def test_an_ended_process_passes_only_when_a_person_names_it(tmp_path, monkeypatch, line, gone, ok, why):
+    monkeypatch.setattr(T, "command_lines", lambda: [(700, line), (701, "python y.py")])
+    monkeypatch.setattr(T, "ended", lambda pid: gone)
+    got = T.writer("unctad_ciocgeaia", str(tmp_path / "data"), ok)
+    assert got is None if why is None else why in got
+    if line == LINE and why:
+        assert repr(LINE) in got and ("may still be open" in got) is gone, "the person sees the command line"
+
+
+def test_a_writer_beside_a_named_process_is_still_seen(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, "command_lines", lambda: [(700, "python -m updater.run"), (701, "python -m updater.run")])
+    monkeypatch.setattr(T, "ended", lambda pid: pid == 700)
+    assert "(process 701)" in T.writer("unctad_ciocgeaia", str(tmp_path / "data"), (700,))
+
+
+def test_the_preview_says_what_the_apply_would_say(env, monkeypatch, capsys):
+    env.list(CBS)
+    monkeypatch.setattr(T, "command_lines", lambda: [(700, LINE)])
+    monkeypatch.setattr(T, "ended", lambda pid: True)
+    assert env.run() == 0
+    r = json.loads(open(os.path.join(env.out, "plan.json"), encoding="utf-8").read())
+    assert r["ended_ok"] == [] and "(process 700)" in r["apply_would_be_refused"][0]
+    assert env.run("--apply") == 2 and env.read(CBS) == MINE
+    a, b = (x for x in capsys.readouterr().out.splitlines() if "REFUSED: " in x)
+    assert a == "NOW --apply WOULD BE " + b and "--ended-ok 700" in a
+    for mode, more in (("plan", ()), ("apply", ("--apply",))):
+        assert env.run("--ended-ok", "700", "--ended-ok", "9", *more) == 0
+        r = json.loads(open(os.path.join(env.out, mode + ".json"), encoding="utf-8").read())
+        assert r["ended_ok"] == [9, 700] and r["apply_would_be_refused"] == []
+    assert env.read(CBS) == CLOUD
+
+
+def test_the_named_process_is_asked_again_before_the_replace(env, monkeypatch):
+    """The number can go to a new process, or another ended process can come, while the files are read."""
+    env.list(CBS)
+    monkeypatch.setattr(T, "command_lines", lambda: [(700, LINE)])
+    state = {"ended": True}
+    monkeypatch.setattr(T, "ended", lambda pid: state["ended"])
+    real = T.Job.fetch
+    monkeypatch.setattr(T.Job, "fetch", lambda self, r, new: state.update(ended=False) or real(self, r, new))
+    assert env.run("--apply", "--ended-ok", "700") == 1 and env.read(CBS) == MINE and "runs (process 700)" in env.why(CBS)
