@@ -1310,6 +1310,13 @@ def main() -> None:
     if not getattr(a, "dry_run", False) and (not a.source or "usda" in a.source):
         from updater import writer_lock                            # noqa: PLC0415
         writer_lock.hold("usda_writer", "core.derive_csv with usda in scope")
+    # ONE WRITER for a locally crawled source (2026-12-23): tools/publish_local_crawl.py holds this lock while it
+    # replaces a table's parquet and its CSV; a derive in that window would write a CSV of the older parquet.
+    # Only a run that NAMES the source takes it: an all-sources run is refused by its own preflight for these.
+    if not getattr(a, "dry_run", False) and a.source:
+        from updater import writer_lock                            # noqa: PLC0415
+        if set(a.source) & set(writer_lock.LOCAL_CRAWLS):
+            writer_lock.hold_local_crawl(a.source, "core.derive_csv")
 
     # PREFLIGHT (ledger R383). This tool WRITES to R2 but READS through the econdl resolver,
     # which reads data/clean_full/ — the LOCAL mirror. Under AQUEDUCT_BACKEND=r2 that is a

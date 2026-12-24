@@ -39,7 +39,10 @@ is the truthful surface because it is exactly what the catalog holds.
 Long CSV `series_id,obs_date,value` (header always present), sorted by `obs_date`.
 Query params:
 - `format=full|filtered` (default `full`).
-- `from=YYYY-MM-DD`, `to=YYYY-MM-DD` — inclusive date window (server-side predicate).
+- `from=YYYY-MM-DD`, `to=YYYY-MM-DD` — inclusive date window (server-side predicate). A row with no
+  date (an empty `obs_date`: the publisher gives no single date for its period) is in no window: `from`
+  or `to` alone leaves it out too, and only a request without a window returns it. A window without any
+  row is **502** `resolver_empty`, also for a series in which no row has a date.
 - `geo=`, `freq=`, `unit=` — dimension filters (no-ops until those become columns; a
   requested filter the store can't honor yet returns **400** with `unsupported_filter`,
   never a silently unfiltered 200).
