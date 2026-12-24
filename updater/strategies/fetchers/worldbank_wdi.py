@@ -337,6 +337,8 @@ def update(unit, since) -> Result:
     order = [c for c in rotate_after(list(indicators), load_rotation(out_dir)) if not cycle.done(c)]
     keys, dates, vals = [], [], []
     held = HeldKeys(path, 2)
+    offered = {f"WDI:{c}" for c in indicators}
+    tally.not_listed(SOURCE, (p.split(":", 1)[1] for p in held.all() if p.startswith("WDI:") and p not in offered))
     t0 = time.monotonic()
     done = 0
     capped = False

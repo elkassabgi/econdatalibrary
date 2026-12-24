@@ -174,6 +174,8 @@ def update(unit, since) -> Result:
 
     sidecar = _load_sidecar(out_dir)
     tally = Tally()
+    # The sidecar has each file that gave rows; the series keys do not name their file.
+    tally.not_listed(SOURCE, set(sidecar) - set(links))
     keys, dates, vals = [], [], []
     new_lm = {}
 
