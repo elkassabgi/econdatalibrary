@@ -4933,36 +4933,29 @@ sources:
   out_dir: stats_nz
   review: true
   adapter:
-    vintage_signal: HEAD-probe the per-dataset CSV download URLs (currently hardcoded period strings like 'March-2025-quarter')
-      and gate on HTTP 200 + Last-Modified/Content-Length; needs a calendar roll-forward so new period strings are probed
-      newest-first instead of the frozen DATASETS_DYNAMIC list.
+    vintage_signal: the addresses of the newest files on the publisher's download page (csv or zip), each with its
+      ETag/Last-Modified (since 2026-12-24; before that the fetcher made the addresses itself).
     since_param: n/a
-    out_paths_note: single file data/clean_full/stats_nz/stats_nz.parquet (~330KB, ~12 curated datasets); partial coverage
-      written silently if some dataset URLs fail to resolve.
+    out_paths_note: data/clean_full/stats_nz/gdp_quarterly.parquet and retail.parquet (1,320 series). A dataset without a file
+      on the page makes the pass partial and is named.
     rate_note: no API key, CC BY 4.0; 10s HEAD-probe timeout per candidate URL; no documented rate limit.
     key_env: none
     confidence: medium
-    open_question: Period strings are hardcoded with no roll-forward — confirm the current stats.govt.nz URL path scheme for
-      the latest quarter so new vintages are actually discovered (otherwise the pipeline 'succeeds' on year-old data).
+    open_question: none
   matrix:
     refresh_mechanism:
     - overwrite-single-file
     force_refresh_procedure:
-    - '`Remove-Item D:\research\econfindatalibrary\data\clean_full\stats_nz\stats_nz.parquet -Force` then `python.exe D:\research\econfindatalibrary\jobs\ingest_statsnz.py`.
-      NOTE: to actually get NEWER data you must first edit DATASETS_DYNAMIC to add current period strings; deletion alone
-      re-pulls the same hardcoded vintages. No CLI flags.'
+    - 'The updater with --source stats_nz --force. Not jobs/ingest_statsnz.py: that is the first load, with its own fixed periods, and it writes the old single file.'
     incremental_path:
-    - 'Two changes: (1) replace the hardcoded `periods` lists with generated period labels computed from today''s date (probe
-      newest-first) so new releases auto-discover; (2) for true delta, read the max obs_date in the existing parquet and append
-      only newer rows instead of write-once-if-absent. Stats NZ bulk CSVs are whole-series-per-file (no server-side since
-      param), so delta must be client-side after download.'
+    - Done 2026-12-24. The fetcher reads the newest addresses from the publisher's download page and merges the whole file
+      (Stats NZ files hold the whole history, with revisions; there is no date parameter).
     keys_or_blockers:
-    - 'No API key. CC BY 4.0. Direct CSV download from stats.govt.nz; build_datasets() HEAD-probes candidate URLs (10s timeout
-      each). Risk: stats.govt.nz URL path scheme changes between releases — if URLs move, datasets silently drop (logs ''No
-      working URL found'').'
+    - No API key. CC BY 4.0. Files (csv or zip) from the download page of stats.govt.nz. A dataset whose file is gone or old
+      makes the pass partial and is named.
     storage_layout:
-    - single parquet (stats_nz.parquet, ~330KB), columns series_key(prefix:series_ref), obs_date(date32), value(float64).
-      ~12 curated datasets (GDP, CPI, labour, BoP, PPI, retail, trade, building consents, migration, population).
+    - one parquet for each dataset (gdp_quarterly, retail), columns series_key(prefix:series_ref), obs_date(date32), value(float64).
+      Two datasets, GDP and retail trade. The first single file (stats_nz.parquet, December 2024) can still be in the folder; readers leave it out.
 - source_id: swiid
   live: true
   scripts:
