@@ -202,7 +202,7 @@ def _no_production_paths(tmp_path_factory):
     wins, since its setattr comes after this one."""
     import uuid
     try:
-        from core import catalog_path, cutover
+        from core import catalog_path, csv_proof, cutover
     except Exception:                                    # noqa: BLE001 - a test tree without core/
         yield
         return
@@ -225,6 +225,7 @@ def _no_production_paths(tmp_path_factory):
             # on this workstation shares. A test that took it would pace production, or be paced by it.
             mp.setattr(_istat_pacer, "STATE_DIR", str(own / "istat_pacer"))
         mp.setattr(catalog_path, "LOCK_PATH", str(own / "state" / "writer.lock"))
+        mp.setattr(csv_proof, "PROOF_DIR", str(own / "logs"))
         # the live state folder (E:'s data/_aqueduct): core/licence_targets.py appends its removal log there, and a
         # tool's pre-T0 refusal compares paths with it - no test may reach the real one (B24 review M7, R1940)
         mp.setattr(catalog_path, "LIVE_STATE_DIR", str(own / "live" / "data" / "_aqueduct"))

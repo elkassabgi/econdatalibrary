@@ -351,7 +351,9 @@ def main():
     probe = "--probe" in sys.argv
     if not probe:
         sys.path.insert(0, ROOT)
+        from updater import writer_lock                              # noqa: PLC0415
         from updater.strategies.fetchers import eia as fetcher       # noqa: PLC0415 - it imports this module
+        writer_lock.hold("eia_writer", "jobs/ingest_eia.py")
     skip_dl = "--skip-download" in sys.argv
 
     ds = fetch_manifest()

@@ -725,7 +725,8 @@ def _bulk(monkeypatch, *args):
     import derive_csv_bulk as B
     monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", *args])
     cleared = []
-    monkeypatch.setattr(B, "_durable_clear", lambda src: cleared.append(src) or True)
+    monkeypatch.setattr(B.csv_proof, "started_of", lambda *a: "2026-01-01T00:00:00+00:00")
+    monkeypatch.setattr(B, "_durable_clear", lambda src, **kw: cleared.append(src) or True)
     return B.main(), cleared
 
 
