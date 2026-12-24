@@ -125,7 +125,9 @@ def live_roots() -> tuple[str, ...]:
 
 
 def not_live(path: str, what: str) -> str:
-    """`path` when it is outside every live folder; refuses otherwise."""
+    """`path` when it is outside every live folder; refuses otherwise. A link that leads INTO a live folder is
+    refused. Not seen: when a live folder, or any folder below it, is itself a link, the path of its target passes.
+    Then a restore could make new files in a new or empty folder there; it still never writes over a file."""
     bad = statcan_lost_cubes.refused(path, live_roots())
     if bad:
         raise Refused(f"{what}: {bad}")
@@ -907,6 +909,16 @@ def check_object(store: ReadOnlyBlobs, key: str, full: bool = True) -> str | Non
     return None
 
 
+def what_differs(x: tuple[int, dict, bytes], y: tuple[int, dict, bytes]) -> str:
+    """Every part of two unequal answers that differs. Longer data changes the content-length header too, so to name
+    only the first part would hide that the data itself differs. Header NAMES only: a value can hold a series id."""
+    if x[0] != y[0]:
+        return f"status differs (original {x[0]}, restored {y[0]})"
+    names = sorted(k for k in x[1].keys() | y[1].keys() if x[1].get(k) != y[1].get(k))
+    parts = [*(["data"] if x[2] != y[2] else []), *([f"headers ({', '.join(names)})"] if names else [])]
+    return f"{' and '.join(parts)} differ (status {x[0]} in both)"
+
+
 def prove(*, original: dict, restored: dict, ids: list[str], work: str, deps: str, object_sample: int = 1000,
           seed: int = 7, min_free: int = 50 * GB, live: bool = False, log=print) -> dict:
     """Ask the original and the restored service the same questions and compare status, headers and bytes. Raises
@@ -950,8 +962,7 @@ def prove(*, original: dict, restored: dict, ids: list[str], work: str, deps: st
                 served.setdefault(route, {}).setdefault(str(x[0]), 0)
                 served[route][str(x[0])] += 1
                 if x != y:
-                    part = "status" if x[0] != y[0] else "headers" if x[1] != y[1] else "bytes"
-                    diffs.append(f"{route} id #{i}: {part} differ (original {x[0]}, restored {y[0]})")
+                    diffs.append(f"{route} {f'id #{i}' if i else '(asked once)'}: {what_differs(x, y)}")
         log(f"answers of the original by route and status: {json.dumps(served)}")
         # Both sides read the same content files, so a damaged one gives the same wrong answer twice. Only the
         # hash in the index can see it.

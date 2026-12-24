@@ -65,8 +65,11 @@ def test_the_ids_are_one_of_each_source_and_random_ones(pair):
     ("catalogue", "UPDATE series SET title = 'another title' WHERE series_id = ?", ("noaa:gsom:A:CLDD",),
      "metadata id #4"),
     ("catalogue", "DELETE FROM series WHERE series_id = ?", ("ecb:EXR.D.USD",), "metadata id #1: status"),
+    # /v1/sources prints source_state's time; /v1/last-updates prints unit_state's (api/worker/src/lastUpdates.ts)
     ("state", "UPDATE source_state SET last_success_utc = '2026-02-01T00:00:00+00:00' WHERE source_id = ?", ("abs",),
-     "last-updates id #0"),
+     "DIFFERENT sources (asked once): data"),
+    ("state", "UPDATE unit_state SET last_success_utc = '2026-02-01T00:00:00+00:00' WHERE source_id = ?", ("abs",),
+     "DIFFERENT last-updates (asked once): data"),
     ("index", "DELETE FROM blobs WHERE key = ?", (br.csv_key("ecb:EXR.D.GBP"),), "csv id #2: status"),
 ])
 def test_a_planted_change_in_the_restored_stores_is_caught(pair, role, sql, args, needle):
@@ -84,7 +87,21 @@ def test_an_index_that_names_another_series_file_is_caught(pair):
     c.close()
     with pytest.raises(br.Failed):
         prove(pair)
-    assert any("csv id #1: bytes" in s for s in pair["said"]), pair["said"]
+    said = [s for s in pair["said"] if s.startswith("DIFFERENT csv")]
+    assert len(said) == 1 and said[0].startswith("DIFFERENT csv id #1: data and headers (") and "content-length" in said[0], \
+        pair["said"]
+    assert not any(i in s for i, _s in IDS for s in pair["said"]), "a series id is never printed"
+
+
+@pytest.mark.parametrize("x,y,text", [
+    ((200, {"etag": "a"}, b"1"), (404, {}, b"2"), "status differs (original 200, restored 404)"),
+    ((200, {"etag": "a"}, b"1"), (200, {"etag": "a"}, b"2"), "data differ (status 200 in both)"),
+    ((200, {"etag": "a", "x-new": "1"}, b"1"), (200, {"etag": "b"}, b"1"),
+     "headers (etag, x-new) differ (status 200 in both)"),
+    ((200, {"etag": "a"}, b"1"), (200, {"etag": "b"}, b"2"), "data and headers (etag) differ (status 200 in both)"),
+])
+def test_the_message_names_every_part_that_differs(x, y, text):
+    assert br.what_differs(x, y) == text
 
 
 @pytest.mark.parametrize("damage", ["same size", "cut", "missing"])
