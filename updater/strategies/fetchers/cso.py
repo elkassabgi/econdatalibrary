@@ -39,6 +39,7 @@ from core import cso_search
 
 from ... import config, blob, merge
 from ..base import NOT_HOSTED_NOTE, Result
+from . import _cso_copies as copies
 from ._common import CURSOR_CAP, Deadline, Tally, finalize
 from ._vintage import content_hash, UA
 
@@ -261,15 +262,8 @@ def _key_dims(key: str) -> frozenset:
 
 
 def _stored_dims(path) -> dict:
-    """{table: {set of dimension names}} for every table of one subject file. Batch by batch: the largest files
-    are read next to a merge, and a runner has 16 GB."""
-    import pyarrow.compute as _pc
-    out: dict = {}
-    for b in blob.iter_batches(path, columns=["series_key"]):
-        for key in _pc.unique(_pc.replace_substring_regex(b.column(0), "=[^:]*", "=")).to_pylist():
-            if key and key.startswith("CSO:"):
-                out.setdefault(key.split(":")[1], set()).add(_key_dims(key))
-    return out
+    """{table: {set of dimension names}} for every table of one subject file."""
+    return {t: {_key_dims(f) for f in fs} for t, fs in copies.forms(path).items()}
 
 
 def _check_stored_dims(out_dir, subjects, found, tally, dl) -> None:
@@ -589,6 +583,11 @@ def update(unit, since) -> Result:
               "unrestricted; fix the value or unset it" % _only_raw, flush=True)
         tally.transient_unit("CSO_ONLY_MATRICES names no table, nothing was asked")   # never `no_change`
         return finalize(tally, _total_rows(out_dir), None, source=SOURCE, series_cursors={})
+    mode = copies.switch()
+    if mode not in copies.MODES:
+        print(f"[cso] {copies.SWITCH}={mode!r} is not `list` or `yes`: no old copy is looked at", flush=True)
+        tally.transient_unit(f"{copies.SWITCH} has a value that is not list or yes, nothing was replaced")
+        mode = ""
     scope = held | want
     got = _read_search(want)
     found = got.rows
@@ -700,6 +699,8 @@ def update(unit, since) -> Result:
     stored_cache: dict = {}             # subject -> matrix codes present, read once per run
     series_cursors: dict[str, str] = {}
     cursors_capped = False
+
+    fresh: dict = {}                    # the switch only: table -> (subject, rows of CSO's whole answer)
 
     dl = Deadline(minutes=BUDGET_MIN)
     for mtr in batch:
@@ -818,6 +819,8 @@ def update(unit, since) -> Result:
         # 49,057,386 store rows folded one cursor per series with no cap.
         cursors_capped |= _report_table(series_cursors, rows)
         pulled_ok.append(mtr)
+        if mode and theirs:              # judged only where CSO's own list says that the shape is right
+            fresh[mtr] = (sbj, rows)
 
     # 4) Merge each affected subject parquet (atomic, dedup, never-shrink). One Tally unit
     #    per subject-publish so the honest status reflects what was actually written.
@@ -837,6 +840,12 @@ def update(unit, since) -> Result:
         tally.added_unit(max(0, n - before))
         if md and (last_obs is None or md > last_obs):
             last_obs = md
+
+    # 4b) The old copies of the tables just stored, only with the switch (_cso_copies says why and in what order).
+    #     Before the cursor: a process that dies here loads the table again and looks again.
+    #     Each loaded table is in series_cursors, so the CSV phase makes its public CSV again.
+    copies.replace(out_dir, fresh, tally, mode)
+    fresh.clear()
 
     _written = [s for s, buf in by_subject.items() if buf["vals"]]
     by_subject.clear()                       # the pulled rows are published; free them before the next read

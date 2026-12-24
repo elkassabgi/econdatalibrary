@@ -2021,6 +2021,13 @@ keyword search is cut at 100 rows, a subject search is not. A subject that was n
 and names itself. Of 7,896 catalogue tables 487 are in Search alone. Check after the merge: the first cloud run
 prints "catalogued matrices are absent from", and no "Search by subject" stands in cso's last_error.
 
+OPEN, NEEDS THE OWNER'S YES (2026-12-24): 168 cso tables stand two times on R2, 98 in two subject files and 70
+with two forms of the key; their public CSVs show each such period two times. `python
+tools/audit_cso_copies.py` is red while one is left. `CSO_REPLACE_OLD_COPIES` (updater/strategies/fetchers/
+_cso_copies.py) takes an old copy out when its table is LOADED, and only if CSO's answer holds each of its cells:
+`list` prints, `yes` writes, not set = nothing. The switch does not select tables: name them with
+CSO_ONLY_MATRICES, and take their entries out of `_collupd.json` first, or the pass finds nothing to load.
+
 ### unctad DOT table grain: the mapping is fixed (PR #172); per-release COVERAGE is not (2026-10-19)
 
 PR #172 makes the CSV mapper derive the UNCTAD DOT sources from the resolver's own set
