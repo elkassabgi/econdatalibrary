@@ -19,8 +19,11 @@ Below data/_aqueduct it lists names only and opens nothing.
 EXPLANATIONS (--why, TSV): marked, made_by, fate, signed_by. `marked` is the path up to and with the part that has the
 mark, so one row answers for a kept folder. A left-over without a signed row is a FAIL; so is a row that nothing uses.
 
+CLOSED (--closed, TSV: key_sha256, fate, signed_by): left-overs that nobody opens and that no list names. `key_sha256` is the
+sha256 of the marked path in lower case. The output has only that hash and the verdict; no size, time, md5 or partner.
+
     python tools/selfhost/leftover_list.py --data E:/research/econfindatalibrary/data --out F:/.../leftover \\
-        [--why F:/.../why.tsv]
+        [--why F:/.../why.tsv] [--closed F:/.../closed.tsv]
 
 It writes leftover.tsv and leftover.json into --out. rc 0 each one is explained and judged; 1 not; 2 refused.
 """
@@ -28,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import os
 import re
 import sys
@@ -42,6 +46,8 @@ DATED = re.compile(r"(?<=_split_map)\.\d{8}$")           # _split_map.20260907.b
 COLS = ("key", "marked", "size", "utc", "md5", "r2", "partner", "partner_size", "partner_utc", "partner_md5", "partner_r2",
         "verdict", "read_as_data", "made_by", "fate", "signed_by")
 WHY = ("marked", "made_by", "fate", "signed_by")
+CLOSED = ("key_sha256", "fate", "signed_by")
+SHUT = "not opened"
 RIGHT, TRIAL, OTHER, NONE, NOT_R2, UNJUDGED = ("partner is R2's", "R2 HOLDS THE KEPT ONE", "partner is not R2's",
                                                "no partner", "not on R2", "UNJUDGED")
 
@@ -55,6 +61,19 @@ def split(rel: str) -> tuple | None:
             base = DATED.sub(".json", p[:m.start()])
             return "/".join(parts[:i + 1]), "/".join([*parts[:i], base, *parts[i + 1:]]) if base else ""
     return None
+
+
+def name_hash(marked: str) -> str:
+    return hashlib.sha256(marked.lower().encode()).hexdigest()
+
+
+def load_closed(path: str | None) -> dict:
+    out = {}
+    for r in K.read_tsv(path, CLOSED) if path else ():
+        if not re.fullmatch(r"[0-9a-f]{64}", r["key_sha256"]) or not r["fate"].strip() or r["key_sha256"] in out:
+            raise K.Refused("a row of --closed has no hash, no fate, or is there two times")
+        out[r["key_sha256"]] = r
+    return out
 
 
 def walk(top: str, data: str):
@@ -127,6 +146,9 @@ def explain(rows: list, path: str | None) -> list:
 def run(a) -> int:
     out, data, start = K.out_dir(a.out), os.path.abspath(a.data), K.utcnow()
     keys = sorted(k for root in K.ROOTS for k in walk(os.path.join(data, root), data) if split(k))
+    closed = load_closed(a.closed)
+    shut = [name_hash(split(k)[0]) for k in keys]
+    keys, shut = [k for k, h in zip(keys, shut) if h not in closed], [h for h in shut if h in closed]
     names = sorted(k for k in walk(os.path.join(data, "_aqueduct"), data) if split(k))
     s3, etags = K.open_client(("ListObjectsV2",)), {}
     both = {k for x in keys for k in (x, split(x)[1]) if k}
@@ -134,21 +156,24 @@ def run(a) -> int:
         etags.update({o["Key"]: o["ETag"] for o in K.list_prefix(s3, p)[0]})
     with ThreadPoolExecutor(4) as ex:
         rows = list(ex.map(lambda k: judge(data, k, etags), keys))
-    unused = explain(rows, a.why)
-    n = {v: sum(r["verdict"] == v for r in rows) for v in (RIGHT, TRIAL, OTHER, NONE, NOT_R2, UNJUDGED)}
+    unused = explain(rows, a.why) + sorted(set(closed) - set(shut))
+    rows += [{**dict.fromkeys(COLS, ""), "key": h, "marked": h, "verdict": SHUT, "fate": closed[h]["fate"],
+              "signed_by": closed[h]["signed_by"]} for h in shut]
+    n = {v: sum(r["verdict"] == v for r in rows) for v in (RIGHT, TRIAL, OTHER, NONE, NOT_R2, UNJUDGED, SHUT)}
     opened = sorted({r["marked"] for r in rows if not r["signed_by"].strip()})
     K.write_tsv(os.path.join(out, "leftover.tsv"), COLS, rows)
     good = not (n[TRIAL] or n[UNJUDGED] or opened or unused)
     K.write_json(os.path.join(out, "leftover.json"), {
         "utc": start, "pass": good, "files": len(rows), "marked": len({r["marked"] for r in rows}), "verdicts": n,
         "not_explained": opened, "unused_rows": unused, "read_as_data": [r["key"] for r in rows if r["read_as_data"]],
-        "aqueduct_names": names, "why_sha256": K.sha256_file(a.why) if a.why else None,
+        "aqueduct_names": names, "closed_sha256": K.sha256_file(a.closed) if a.closed else None,
+        "why_sha256": K.sha256_file(a.why) if a.why else None,
         "tsv_sha256": K.sha256_file(os.path.join(out, "leftover.tsv"))})
     for r in rows:
         if r["verdict"] in (TRIAL, UNJUDGED):
             print(f"  {r['verdict']}  {r['key']}")
     for k in unused:
-        print(f"  NOTHING USES THIS ROW OF --why  {k}")
+        print(f"  NOTHING USES THIS ROW  {k}")
     print(f"{'PASS' if good else 'FAIL'}: {len(rows)} left-over file(s) under {len({r['marked'] for r in rows})} marked "
           f"name(s), {len(opened)} not explained; {', '.join(f'{k}: {v}' for k, v in n.items() if v)}; "
           f"{len(names)} name(s) below _aqueduct; wrote {out}")
@@ -160,6 +185,7 @@ def main(argv=None) -> int:
     ap.add_argument("--data", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--why")
+    ap.add_argument("--closed")
     a = ap.parse_args(argv)
     try:
         K.below_normal()

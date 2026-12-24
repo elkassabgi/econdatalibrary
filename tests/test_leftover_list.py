@@ -29,9 +29,9 @@ class Env:
     def explain(self, *marked, **kw):
         self.why += [{"marked": m, "made_by": "a tool", "fate": "to F:", "signed_by": "me", **kw} for m in marked]
 
-    def run(self):
+    def run(self, *a):
         K.write_tsv(str(self.t / "why.tsv"), L.WHY, self.why)
-        return L.main(["--data", self.data, "--out", self.out, "--why", str(self.t / "why.tsv")])
+        return L.main(["--data", self.data, "--out", self.out, "--why", str(self.t / "why.tsv"), *a])
 
     def rows(self):
         return {r["key"]: r for r in K.read_tsv(os.path.join(self.out, "leftover.tsv"), L.COLS)}
@@ -143,6 +143,23 @@ def test_it_moves_and_changes_nothing(env):
                 for d, _s, fs in os.walk(env.data) for f in fs}
     was = tree()
     assert env.run() == 1 and tree() == was and len(was) == 2
+
+
+def test_a_closed_file_is_not_opened_and_not_named(env, monkeypatch, capsys):
+    env.put("clean_full/quiet/quiet.parquet.stale", b"b")
+    env.put("clean_full/quiet/quiet.parquet", b"a", b"a")
+    monkeypatch.setattr(K, "md5_file", lambda p: pytest.fail("a file was opened"))
+    row = {"key_sha256": L.name_hash("clean_full/quiet/QUIET.parquet.stale"), "fate": "not copied", "signed_by": "me"}
+
+    def run(*rows):
+        K.write_tsv(str(env.t / "closed.tsv"), L.CLOSED, rows)
+        return env.run("--closed", str(env.t / "closed.tsv"))
+    assert run(row) == 0 and env.rec()["verdicts"][L.SHUT] == 1
+    text = capsys.readouterr().out + "".join(open(os.path.join(env.out, n), encoding="utf-8").read() for n in os.listdir(env.out))
+    assert "quiet" not in text and row["key_sha256"] in text
+    assert run({**row, "signed_by": ""}) == 1 and env.rec()["not_explained"] == [row["key_sha256"]]
+    assert run(row, {**row, "key_sha256": "0" * 64}) == 1 and env.rec()["unused_rows"] == ["0" * 64]
+    assert run(row, row) == 2 and run({**row, "fate": " "}) == 2
 
 
 def test_below_aqueduct_only_the_names(env, monkeypatch):
