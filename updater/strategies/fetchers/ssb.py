@@ -30,6 +30,15 @@ table's stored max(obs_date):
 A table with ZERO newer time codes is an empty (legitimately-quiet) sub-unit and is
 SKIPPED without a POST (an empty time selection 400s on PxWeb).
 
+TIME CODES THAT ARE NOT A PLAIN PERIOD (2026-12-24; core/pxweb.time_points):
+  "1986-1987"        a span of years -> 31 December of the year in which it begins.
+  "2011T3"           a two-month term -> its first day.
+  "2003 Forel\u00f8pig"  a period with a word of the publisher (Forel\u00f8pig = provisional, Ny = new, Gml = old). The
+                     same period can stand there without the word. The row gets the date of the period and a series of
+                     its own: `:period_mark=<word>` at the end of the series_key. Two spans with one first year
+                     ("1987-1988", "1987-1989") get their own code as the mark.
+A provisional period does not close its date: when the final one comes, it is asked too (_newer_codes, _per_table_max).
+
 ROBUSTNESS to a corrupted on-disk max: a few legacy rows carry an absurd parsed year
 (e.g. 5636-12-31 from an old parse artifact). If the stored max is implausibly far in
 the future it would filter out every real new period and freeze the table, so the
@@ -58,7 +67,7 @@ import json
 import os
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import pyarrow as pa
 import requests
@@ -175,17 +184,25 @@ def parse_date(s: str):
         if m:
             yr, wk = int(m.group(1)), int(m.group(2))
             return dt.date.fromisocalendar(yr, wk, 1)
-        # A SPAN OF YEARS: "1986-1987" (a hunting season), "2016-2020" (a five-year mean) -> 31 December of the year in
-        # which it begins, as scb's _parse_date (R331) and core/pxweb.parse_period do. Without the rule 24 tables had no
-        # date on Tid, so Region was read as the date and Tid stood in the series key.
-        m = re.match(r"^(\d{4})-(\d{4})$", s)
-        if m and int(m.group(2)) >= int(m.group(1)):
-            return dt.date(int(m.group(1)), 12, 31)
+        # "2011T3": a "termin", one of the six two-month periods of a year -> its first day, as for quarters.
+        m = re.match(r"^(\d{4})T([1-6])$", s)
+        if m:
+            return dt.date(int(m.group(1)), 2 * int(m.group(2)) - 1, 1)
         if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
             return dt.date.fromisoformat(s)
     except (ValueError, TypeError):
         pass
     return None
+
+
+# Words that Statistics Norway puts after a period when the period stands twice: provisional, new, old.
+MARKS = ("Forel\u00f8pig", "Ny", "Gml")
+
+
+def time_points(codes):
+    """{code: (date, mark)} of the codes of the time axis: parse_date, a span of years, or a period with one of MARKS.
+    24 tables have only spans ("1986-1987"). Without a date for them Region was read as the date, and Tid stood in the key."""
+    return _pxweb.time_points(codes, parse_date, MARKS)
 
 
 def is_time_dim(code: str, values) -> bool:
@@ -207,11 +224,12 @@ def is_time_dim(code: str, values) -> bool:
     return False
 
 
-def parse_jsonstat2(data: dict, table_id: str, meta_time_code: str | None = None):
+def parse_jsonstat2(data: dict, table_id: str, meta_time_code: str | None = None, time_codes=None):
     """Parse JSON-stat2 -> list[(series_key, date, value)].
 
     Based on jobs/ingest_ssb.py; `meta_time_code` is the AUTHORITATIVE time variable
-    code from the PxWeb metadata (flagged `time: true`), when the table declares one.
+    code from the PxWeb metadata (flagged `time: true`), when the table declares one. `time_codes`: ALL codes of the
+    time axis from the metadata; the answer to a tail query has only some of them, and the mark of a span depends on all.
     """
     results = []
     dim_ids = data.get("id", [])
@@ -251,6 +269,7 @@ def parse_jsonstat2(data: dict, table_id: str, meta_time_code: str | None = None
     if time_dim_idx is None:
         return results
 
+    points = time_points([*(time_codes or []), *dim_codes[time_dim_idx]])
     strides = [1] * len(dim_sizes)
     for i in range(len(dim_sizes) - 2, -1, -1):
         strides[i] = strides[i + 1] * dim_sizes[i + 1]
@@ -275,7 +294,7 @@ def parse_jsonstat2(data: dict, table_id: str, meta_time_code: str | None = None
         t_codes = dim_codes[time_dim_idx]
         if t_pos >= len(t_codes):
             continue
-        obs_date = parse_date(t_codes[t_pos])
+        obs_date, mark = points[t_codes[t_pos]]
         if obs_date is None:
             continue
 
@@ -287,7 +306,7 @@ def parse_jsonstat2(data: dict, table_id: str, meta_time_code: str | None = None
             code_val = codes_for_dim[pos] if pos < len(codes_for_dim) else str(pos)
             key_parts.append(f"{did}={code_val}")
 
-        results.append((":".join(key_parts), obs_date, v))
+        results.append((_pxweb.marked_key(":".join(key_parts), mark), obs_date, v))
     return results
 
 
@@ -569,13 +588,15 @@ def _time_var(variables):
 
 
 def _newer_codes(time_values, floor_date):
-    """Time codes whose parsed date is STRICTLY after floor_date (None -> all)."""
-    out = []
+    """Time codes whose parsed date is STRICTLY after floor_date (None -> all), and the codes OF that date when one of
+    them has a mark or when there are two: "2011 Ny" can come after "2011"."""
+    out, points = [], time_points(time_values)
+    n = Counter(d for d, _ in points.values())
     for code in time_values:
-        d = parse_date(str(code))
+        d, mark = points[code]
         if d is None:
             continue
-        if floor_date is None or d > floor_date:
+        if floor_date is None or d > floor_date or (d == floor_date and (mark or n[d] > 1)):
             out.append(code)
     return out
 
@@ -642,8 +663,10 @@ _WIDTH = Width(SOURCE)                      # what each table held in its last f
 
 
 def _per_table_max(path: str) -> dict:
-    """Read a group parquet ONCE -> {table_id: max(obs_date) as dt.date}."""
+    """Read a group parquet ONCE -> {table_id: max(obs_date) as dt.date}. A row with a mark does not count: the final
+    "2024" must be asked after "2024 Forel\u00f8pig" is stored. A table with marked rows only: the day before their maximum."""
     out: dict[str, dt.date] = {}
+    marked: dict[str, dt.date] = {}
     if not blob.exists(path):
         return out
     t = blob.read_table(path)
@@ -662,11 +685,14 @@ def _per_table_max(path: str) -> dict:
         if len(parts) < 2 or parts[0] != "SSB":
             continue
         tid = parts[1]
-        prev = out.get(tid)
+        into = marked if ":period_mark=" in sk else out
+        prev = into.get(tid)
         if prev is None or d > prev:
-            out[tid] = d
+            into[tid] = d
         if d <= sane and (sk not in last or d > last[sk]):
             last[sk] = d
+    for tid, d in marked.items():
+        out.setdefault(tid, d - dt.timedelta(days=1))
     _WIDTH.read(last, lambda k: k.split(":")[1], out)
     return out
 
@@ -959,13 +985,14 @@ def update(unit, since) -> Result:
 
             meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
 
-            def _part(q, _tid=tid, _mtc=meta_time_code):
+            def _part(q, _tid=tid, _mtc=meta_time_code, _codes=time_vals):
                 got = _post_data(sess, _tid, {"query": q, "response": {"format": "json-stat2"}})
                 time.sleep(RATE)
-                return parse_jsonstat2(got, _tid, _mtc) if got else None
+                return parse_jsonstat2(got, _tid, _mtc, _codes) if got else None
 
             try:
-                query, *parts = _WIDTH.plan(tid, query, variables, time_code, lambda c: parse_date(str(c)), MAX_CELLS)
+                _at = time_points(time_vals)
+                query, *parts = _WIDTH.plan(tid, query, variables, time_code, lambda c: _at[c][0], MAX_CELLS)
                 resp = _post_data(sess, tid, {"query": query, "response": {"format": "json-stat2"}})
                 part_rows = _WIDTH.more(tid, parts, _part) if resp else []
             except Narrow as e:
@@ -989,7 +1016,7 @@ def update(unit, since) -> Result:
             # authoritative `time: true` code (or None), ssb's parse_date grammar, plus
             # the response's own role.time — so the parsed obs_date axis is exactly the
             # tailed axis (statfin/scb call-site pattern).
-            rows = parse_jsonstat2(resp, tid, meta_time_code) + part_rows
+            rows = parse_jsonstat2(resp, tid, meta_time_code, time_vals) + part_rows
             _WIDTH.book(tally, tid)
             if why := _pxweb.time_in_key(rows, tid, meta_time_code):
                 tally.transient_unit(why)
