@@ -20,7 +20,8 @@ Design rules (ARCHITECTURE.md s3, STRATEGY.md):
     the page advertises distribution as "metadata only" and the JSON-LD omits any
     downloadable distribution + sets isAccessibleForFree accordingly -- we never
     imply we redistribute restricted data.
-  - sameAs carries Hugging Face / Zenodo placeholders (spokes); our own domain is
+  - No page names an address that nobody has opened: sameAs is only for a copy or a
+    record that exists (tests/test_site_same_as.py holds the list). Our own domain is
     the canonical landing URL.
   - No fabricated metadata. Every field traces to the DB or catalog.json. Fields
     we don't have are simply omitted.
@@ -247,12 +248,6 @@ SITEMAP_EXTRA = [
     ("stats.html", "monthly"),
     ("contact.html", "yearly"),
 ]
-
-# sameAs spokes. Per-source HF/Zenodo handles are not yet minted, so we emit a
-# deterministic *placeholder* slug under the org accounts. Marked as placeholder
-# in the visible page; in JSON-LD they are valid absolute URLs (sameAs hints).
-HF_ORG = "https://huggingface.co/datasets/econdatalibrary"
-ZENODO_COMMUNITY = "https://zenodo.org/communities/econdatalibrary"
 
 # Permanent dataset DOI (Zenodo, mirrors hfdatalibrary's 10.5281/zenodo.19501604
 # pattern). EMPTY until the deposit is published under Ahmed's Zenodo account —
@@ -2210,8 +2205,6 @@ def build_record(sid, src, lic, roll, side, s5=None):
         # canonical, og:url, schema.org Dataset.url, the Croissant url, the visible
         # "Canonical landing" row and the sitemap <loc>.
         "page_url": site_url(f"{sid}.html"),
-        "hf_url": f"{HF_ORG}-{sid}",
-        "zenodo_url": ZENODO_COMMUNITY,
         # Task#5 series-tier metadata (producer-first citation + honest caveats).
         "description_key": s5.get("description_key") or [],
         "description_processing": s5.get("description_processing"),
@@ -2325,7 +2318,8 @@ NOT_YET_SERVED_SENTENCE = "Catalogued by the Elkassabgi Data Library; the data i
 def dataset_jsonld(rec, page_desc=None):
     """Build a VALID schema.org/Dataset object. Required-by-Google fields:
     name, description; strongly recommended: license, creator/publisher,
-    distribution, identifier, sameAs, temporalCoverage, isAccessibleForFree."""
+    distribution, identifier, temporalCoverage, isAccessibleForFree. No sameAs: a source
+    has no second address of its own (the library's DOI is on the index page)."""
     obj = {
         "@context": "https://schema.org/",
         "@type": "Dataset",
@@ -2392,9 +2386,6 @@ def dataset_jsonld(rec, page_desc=None):
     # producer-first citation (Task#5); schema.org Dataset.citation is free text.
     if rec.get("citation_long") or rec.get("citation_short"):
         obj["citation"] = rec.get("citation_long") or rec.get("citation_short")
-
-    # sameAs spokes (our domain is canonical; HF + Zenodo are mirrors/DOIs).
-    obj["sameAs"] = [rec["hf_url"], rec["zenodo_url"]]
 
     # distribution: ONLY for reservable sources do we advertise a download.
     # Non-reservable -> metadata-only catalog entry; we never imply re-serve.
@@ -3001,7 +2992,7 @@ def render_dataset_page(rec):
     if rec["terms_url"]:
         lic_rows.append(("Provider terms", f'<a href="{esc(rec["terms_url"])}">{esc(rec["terms_url"])}</a>'))
 
-    # Access / mirrors. Download + API rows ONLY for reservable sources — a gated
+    # Access. Download + API rows ONLY for reservable sources — a gated
     # source's page must never advertise a download of data we don't redistribute
     # (the API 451s it anyway; the page must say the same thing).
     if rec["reservable"] and not nys:
@@ -3095,7 +3086,7 @@ def render_dataset_page(rec):
         if rec["description_processing"]:
             body.append(f'<p class="proc"><b>Processing:</b> {esc(rec["description_processing"])}</p>')
 
-    body.append("<h2>Access &amp; mirrors</h2>")
+    body.append("<h2>Access</h2>")
     body.append(f'<dl class="kv">{kv(acc_rows)}</dl>')
 
     # The "Full description" section is gone (2026-11-18): its only content was the sidecar
