@@ -622,7 +622,8 @@ class Publisher:
     def publisher_stamp(self, tid: str) -> str | None:
         """The publisher's own date of the version that the crawler holds (cbs_nl: Modified in _modified.json)."""
         if self.stamps is None:                                       # read once: the crawler replaces this file often
-            self.stamps = read_json(os.path.join(self.folder, "_modified.json"))
+            from jobs.ingest_cbs_nl import read_state                 # noqa: PLC0415 - unreadable is not empty: before_release would be quiet
+            self.stamps = read_state(os.path.join(self.folder, "_modified.json"))
         return self.stamps.get(tid)
 
     def before_release(self, stamp: str | None, written: float, rows: int, rule: str) -> str:
