@@ -126,7 +126,7 @@ def is_damage(e: BaseException, path: str) -> bool:
     if not (isinstance(e, pa.ArrowInvalid) or isinstance(e, OSError) and e.errno in (None, errno.EIO)):
         return False
     try:
-        with open(path, "rb") as f:
+        with open(path, "rb", buffering=0) as f:
             while f.read(_LOOK_BYTES):
                 pass
     except (PermissionError, FileNotFoundError):
