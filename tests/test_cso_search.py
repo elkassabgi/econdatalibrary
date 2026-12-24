@@ -434,6 +434,70 @@ def test_the_span_in_a_key_is_no_dimension_and_only_in_a_span_table(p):
     assert res.status == "partial" and "ONLY1: other dimensions than CSO lists, not stored" in res.error, res.error
 
 
+# ---- the five half-year tables wait for the repair of their dates --------------------------------
+
+def _half(p, sbj=1, name=None, months=(1, 4), m="ONLY1"):
+    p.mp.setattr(cso, "HALF_YEAR_TABLES", {m: name or f"{sbj}_S{sbj}"})
+    keys = [f"CSO:{m}:STATISTIC={m}S:C1=a"] * len(months) + ["CSO:ONLY11:STATISTIC=S:C1=a", "CSO:LISTED1:STATISTIC=S:C1=a"]
+    days = [dt.date(2020, x, 1) for x in months] + [dt.date(2020, 4, 1)] * 2
+    path = p.dir / f"{name or f'{sbj}_S{sbj}'}.parquet"
+    pq.write_table(pa.table({"series_key": keys, "obs_date": pa.array(days, pa.date32()), "value": [0.5] * len(keys)}), str(path))
+    return path
+
+
+def test_a_half_year_table_with_april_rows_is_not_asked_not_stored_and_named(p, capsys):
+    path = _half(p)
+    before = [r for r in pq.read_table(str(path)).to_pylist() if ":ONLY1:" in r["series_key"]]
+    res = p.run()
+    assert sorted(p.pulled) == ["LISTED1", "LISTED2", "ONLY2"], "no request for it, and the others go on"
+    assert res.status == "partial" and "ONLY1: 1_S1.parquet has second half-years at 1 April" in res.error, res.error
+    assert "ONLY1" not in p.after and "[cso] ONLY1: HELD" in capsys.readouterr().out
+    assert [r for r in pq.read_table(str(path)).to_pylist() if ":ONLY1:" in r["series_key"]] == before
+
+
+def test_after_the_repair_it_loads_with_no_change_of_the_code(p):
+    """The April rows of ONLY11 and LISTED1 are other tables: they hold nothing."""
+    _half(p, months=(1, 7))
+    res = p.run()
+    assert "ONLY1" in p.pulled and res.status == "ok" and p.after == p.current(), res.error
+
+
+def test_a_half_year_table_that_moved_is_held_by_its_old_file(p):
+    _half(p, name="9_Old")
+    res = p.run()
+    assert "ONLY1" not in p.pulled and "9_Old.parquet has" in res.error, res.error
+
+
+def test_a_half_year_table_whose_new_file_has_april_is_held_too(p):
+    _half(p)
+    p.mp.setattr(cso, "HALF_YEAR_TABLES", {"ONLY1": "9_Old"})
+    assert "1_S1.parquet has" in p.run().error and "ONLY1" not in p.pulled
+
+
+def test_a_file_that_cannot_be_read_holds_the_table(p):
+    p.mp.setattr(cso, "HALF_YEAR_TABLES", {"ONLY1": "9_Old"})
+    (p.dir / "9_Old.parquet").write_bytes(b"no parquet")
+    res = p.run()
+    assert "ONLY1" not in p.pulled and "9_Old.parquet not read" in res.error and "ONLY1" not in p.after, res.error
+
+
+def test_the_alarm_of_the_pass_is_not_taken_for_a_bad_file(p):
+    class UnitTimeout(Exception):
+        pass
+
+    def slow(*a, **k):
+        raise UnitTimeout()
+    _half(p)
+    p.mp.setattr(cso.blob, "iter_batches", slow)
+    with pytest.raises(UnitTimeout):
+        cso._held_for_repair(str(p.dir), "1_S1", "ONLY1")
+
+
+def test_the_five_tables_and_no_other():
+    assert cso.HALF_YEAR_TABLES == {**dict.fromkeys(("HMAA01", "HMAA03", "HMAA04", "HMAA05"), "23_Housing_&_Households"),
+                                    "RIH02": "43_Residential_Tenancies_Board"}
+
+
 # ---- the dimensions ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("dims", [(), ("C1", "TLIST(A1)"), ("C2",)])

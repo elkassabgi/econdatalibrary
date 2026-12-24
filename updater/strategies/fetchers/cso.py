@@ -33,6 +33,7 @@ import os
 import time
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import requests
 
 from core import cso_search
@@ -300,6 +301,34 @@ def _check_stored_dims(out_dir, subjects, found, tally, dl) -> None:
                       f"CSO lists {sorted(want)}", flush=True)
     if bad:
         tally.transient_unit(f"{len(bad)} stored tables have keys with other dimensions than CSO lists: {_some(bad)}")
+
+
+# FIVE HALF-YEAR TABLES AND THEIR FILES (2026-12-24). Until then the code '20202' under TLIST(H1) was read as a quarter, so the
+# second half of a year stands at 1 April in the store. It is 1 July. A merge adds the July rows and never removes the April
+# ones, so a load before the repair would show each second half two times, and one of them would never be updated again.
+# The store itself says when the repair is done: no row in April is left. Then these tables load as any other.
+HALF_YEAR_TABLES = {"HMAA01": "23_Housing_&_Households", "HMAA03": "23_Housing_&_Households",
+                    "HMAA04": "23_Housing_&_Households", "HMAA05": "23_Housing_&_Households",
+                    "RIH02": "43_Residential_Tenancies_Board"}
+
+
+def _held_for_repair(out_dir, sbj, mtr) -> str:
+    """Why this half-year table must not be stored yet; "" when it may. A file that cannot be read is a reason (R261).
+    The file of CSO's present subject is read too: a table can move."""
+    for name in sorted({HALF_YEAR_TABLES[mtr], sbj}):
+        path = os.path.join(out_dir, f"{name}.parquet")
+        try:
+            if not blob.exists(path):
+                continue
+            for b in blob.iter_batches(path, columns=["series_key", "obs_date"]):
+                mine = b.filter(pc.starts_with(b.column("series_key"), f"CSO:{mtr}:"))
+                if pc.any(pc.equal(pc.month(mine.column("obs_date")), 4)).as_py():
+                    return f"{name}.parquet has second half-years at 1 April, not loaded before the repair"
+        except Exception as e:                                   # noqa: BLE001
+            if type(e).__name__ == "UnitTimeout":                # the orchestrator's alarm, not a bad file
+                raise
+            return f"{name}.parquet not read ({type(e).__name__}), so the repair of its half-years is not proved"
+    return ""
 
 
 _UNREADABLE = object()   # memo value: the subject file could not be read this run
@@ -747,6 +776,11 @@ def update(unit, since) -> Result:
             print(f"[cso] {mtr}: no subject mapping in catalog — cannot route to a subject "
                   f"parquet; a later pass retries it", flush=True)
             tally.transient_unit(f"{mtr}: no subject mapping in catalog")
+            continue
+        wait = _held_for_repair(out_dir, sbj, mtr) if mtr in HALF_YEAR_TABLES else ""
+        if wait:                         # before the request; the cursor stays, so the table comes again after the repair
+            print(f"[cso] {mtr}: HELD - {wait}", flush=True)
+            tally.transient_unit(f"{mtr}: {wait}")
             continue
         # EVERY FAILURE BELOW NAMES ITSELF. These four branches used to call transient_unit()
         # with no argument and no log line, so a run could report "23/26 sub-unit(s)

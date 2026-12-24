@@ -1940,6 +1940,14 @@ SOUNDNESS RESTS ON THE EXACT MAPPING: the orchestrator's zero-mapped sample cann
 prefix (0 dot-prefix hits over all 4,978 listed tables), so it cannot catch a catalogued table the
 exact mapper misses. Today the exact mapper has 0 case or prefix mismatches against the store.
 
+### cso, five half-year tables HELD until their dates are repaired (2026-12-24)
+
+HMAA01, HMAA03, HMAA04, HMAA05 and RIH02 have the second half of each year at 1 April in the store (104,374 rows on R2's files of
+2026-12-24); it is 1 July. The values are right. None of the five is in the catalogue (local copy of 2026-12-24T13:34Z).
+The loader reads the axis now, and does not ask for these tables while one of their rows stands in April: `HALF_YEAR_TABLES` in
+`updater/strategies/fetchers/cso.py`. A pass names a held table and is `partial`. When the repair is made, they load with no change
+of the code. NEVER load one of them by another way before that: April and July would stand side by side.
+
 ### cso, tables whose time axis holds spans: DECIDED 2026-12-24 (it answers the two entries below)
 
 The owner said yes on 2026-12-24 to 282 tables, by name: the date is the END of the span (31 December of the last year; the
