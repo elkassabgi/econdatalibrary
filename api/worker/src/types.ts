@@ -25,6 +25,9 @@ export interface Env {
   // unset the compiled-in SUPPORTED_SOURCES constant is authoritative.
   SUPPORTED_SOURCES?: string;
 
+  // Sources whose retired ids answer 410 with the new ids (src/replacedIds.ts), comma-separated. Unset = none: 404.
+  REPLACED_IDS?: string;
+
   // COST GUARD (src/costGuard.ts), read by the scheduled handler only — never by a request
   // path. CF_ANALYTICS_TOKEN is a read-only "Account Analytics: Read" token, the same value
   // the repo .env carries for tools/billing_guard.py. Both are optional at the type level
