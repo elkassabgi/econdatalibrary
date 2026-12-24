@@ -157,12 +157,16 @@ def _reap_children():
             pass
 
 
-def test_the_children_of_another_running_test_process_are_left_alone():
+def test_the_children_of_another_running_test_process_are_left_alone(monkeypatch):
     import psutil
     gone = max(psutil.pids()) + 4_000_000
     assert _is_left_over(["python", "-c", "x", CHILD_MARK]) and _is_left_over(["python", f"{_CHILD}{gone}"])
     assert not _is_left_over(["python", f"{_CHILD}{os.getppid()}"]), "that process runs: the child is its own"
     assert not _is_left_over(["python", "-m", "jobs.statcan_selfhost_lane"]) and not _is_left_over(None)
+    assert "b3-selfhost-lane-test-child" not in CHILD_MARK, "an older checkout stops every process with this mark"
+    monkeypatch.setattr(psutil, "pid_exists", lambda pid: True)
+    assert not _is_left_over(["python", f"{CHILD_MARK}1"]), "a running process whose id begins with ours"
+    assert _is_left_over(["python", CHILD_MARK])
 
 
 class _NoR2:
