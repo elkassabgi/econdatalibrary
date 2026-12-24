@@ -7378,9 +7378,12 @@ sources:
   run_location: local
   out_dir: unctad_biotrademerch
   # desktop_lane: skip (2026-11-30; was `last` from 2026-11-10, review AR-467): the SCHEDULED desktop pass does
-  # not attempt this unit and says so. A MITIGATION, not the fix (R683 rule 3). Its fetcher is make(ds, source) -
-  # the windowless whole-release update, no Deadline - and NO turn has ever finished: the updater has never
-  # recorded a success for it. Turns, from the desktop run logs: 2026-08-30 transient_fail after 516 s (R2
+  # not attempt this unit and says so. A MITIGATION, not the fix (R683 rule 3). Its fetcher was then
+  # make(ds, source), the windowless whole-release update with no Deadline, and NO turn had ever finished: the
+  # updater had never recorded a success for it. The code of 2026-12-24 (make(..., disk=True)) stops at its window
+  # and assembles on disk; it has not run on this store. A GOOD first merge (desktop_lane_exit) means: status ok,
+  # the rows read are the stored and the new rows, and values are compared with the publisher (R814).
+  # Turns, from the desktop run logs: 2026-08-30 transient_fail after 516 s (R2
   # ResponseStreamingError, 17.32 of 18.83 GB read); killed 2026-09-10 (6,082 s), 2026-10-08 (11,223 s),
   # 2026-11-09 (12,837 s) and 2026-11-29 (31,665 s = 527.8 min, killed_external at the pass's hard stop, after
   # its 682-min budget). Ordered `last` it still reached a long pass and ran to the hard stop. The 11-09 pass
