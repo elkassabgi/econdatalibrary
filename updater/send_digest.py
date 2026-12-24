@@ -398,6 +398,16 @@ def gus_dbw_summary_lines(summary: dict, now: dt.datetime) -> list:
         names = ", ".join("area_" + str(x) for x in (summary.get("refused_areas") or [])[:10])
         out.append(f"     gus_dbw guard: ATTENTION {refused} area(s) refused and still due, newest refusal "
                    f"{when} ({names})")
+    g = summary.get("lists")
+    if isinstance(g, dict):
+        out.append(f"     gus_dbw lists: {g.get('sections_newer')} section(s) in {g.get('areas_newer')} area(s) have newer years at Statistics Poland "
+                   f"than our file and were NOT refreshed; {g.get('not_reached')} due area(s) not looked at yet; "
+                   f"{g.get('listed_no_rows')} section(s) where Statistics Poland lists a newer year without a value")
+        if g.get("areas_new") or g.get("areas_gone"):
+            out.append(f"     gus_dbw lists: areas new at Statistics Poland without a file here {g.get('areas_new')}; "
+                       f"files whose area Statistics Poland no longer lists {g.get('areas_gone')}")
+        if g.get("not_renewed"):
+            out.append(f"     gus_dbw lists: ATTENTION {g['not_renewed']} list(s) older than 30 days could not be read again")
     return out
 
 

@@ -71,6 +71,8 @@ AQUEDUCT_BACKEND=r2 python -c "import sys,os;sys.path.insert(0,'.');from updater
 
 # 6. Are its dates real? A counter-as-year or a 9999 sentinel is silent (7 sources hit).
 #    NOTE: a FUTURE date is usually a legitimate projection - check the key before repairing.
+#    Statistics Poland publishes projections (population and others) to 2030-2060. They are kept as Statistics Poland gives them. The refresh reads
+#    the years after next year again only when Statistics Poland's list or its date of change for the section moved.
 python tools/audit_impossible_dates.py --r2 --source gus_dbw
 ```
 
