@@ -250,16 +250,26 @@ def test_after_t0_the_pass_holds_the_lock_and_a_real_child_renders(tmp_path, mon
     monkeypatch.setattr(blob, "R2Blob", lambda *a, **k: pytest.fail("R2 used after T0"))
     plant = (f"import core.cutover as c, core.catalog_path as p; c.FLAG_PATH = {str(flag)!r}; p.LOCK_PATH = {lock!r}; "
              f"p.BUILD_PATH = {catalog_path.BUILD_PATH!r}; assert c.is_cut_over()")
-    monkeypatch.setattr(B, "_command", _child_with(plant))
+    # The real start command, in a checkout that is NOT the live one (only the flag and the paths of the lock are planted).
+    # The render writes no store, so it must not ask for the lock or for the live checkout: this pass does both.
+    asks = ("from updater import blob; p.writer_lock = lambda: sys.exit('THE RENDER ASKED FOR THE LOCK'); "
+            "blob.refuse_unless_live_checkout = lambda what: sys.exit('THE RENDER ASKED FOR THE LIVE CHECKOUT')")
+    monkeypatch.setattr(B, "_command", _child_with(f"{plant}; {asks}"))
     assert B.served_target() == "selfhost"
     with catalog_path.writer_lock():
         # the control: the lock is REALLY held, so a second process that wants to write is refused
-        # (it stands for the live checkout too: any other one is refused before it looks at the lock, R1253)
-        live = (f"from updater import blob, config; p.LIVE_STORE_ROOT = config.ROOT = {str(root)!r}; "
-                f"config.DATA_ROOT = {config.DATA_ROOT!r}; blob._code_root = lambda: {str(root)!r}")
-        other = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {ROOT!r}); {plant}; {live}\n"
-                                "with p.writer_lock():\n    print('GOT IT')"], capture_output=True, text=True, timeout=60)
-        assert other.returncode != 0 and "another process holds" in other.stderr and "GOT IT" not in other.stdout
+        # (it stands for the live checkout too: any other one is refused before it looks at the lock, R1253). And the
+        # planted fault: the same process with another store folder is refused for that folder, not for the lock.
+        for folder, why, not_why in ((config.DATA_ROOT, "WriterLockHeld", "NotLiveCheckout"),
+                                     (str(tmp_path / "wrong"), "NotLiveCheckout", "WriterLockHeld")):
+            live = (f"from updater import blob, config; p.LIVE_STORE_ROOT = config.ROOT = {str(root)!r}; "
+                    f"config.DATA_ROOT = {folder!r}; blob._code_root = lambda: {str(root)!r}")
+            other = subprocess.run(
+                [sys.executable, "-c", f"import sys; sys.path.insert(0, {ROOT!r}); {plant}; {live}\n"
+                 "with p.writer_lock():\n    print('GOT IT')"], capture_output=True, text=True, timeout=60)
+            assert other.returncode != 0 and "GOT IT" not in other.stdout
+            assert why in other.stderr and not_why not in other.stderr, other.stderr
+            assert ("config.DATA_ROOT" in other.stderr) is (why == "NotLiveCheckout"), other.stderr
         state = StateStore()
         coverage_dates.bind(state)
         try:
