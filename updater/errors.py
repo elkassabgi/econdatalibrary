@@ -7,6 +7,23 @@ silently froze sources before (and that the relay aggregator TransientError fix 
 """
 
 
+import sys
+
+
+def raise_if_unit_timeout(e: "Exception | None" = None) -> None:
+    """The orchestrator's hard limit must end the pass, never read as the failure of one sub-unit. Its alarm fires once,
+    so code that catches it runs on without a limit. Call this first in an `except Exception` that goes on with the next
+    sub-unit; without `e` it asks only whether the limit fired and was swallowed (by a library's own except)."""
+    orch = sys.modules.get("updater.orchestrate")
+    if orch is None:
+        return
+    kind = getattr(orch, "UnitTimeout", None)
+    if kind is not None and isinstance(e, kind):
+        raise e
+    if kind is not None and getattr(orch, "UNIT_TIMEOUT_FIRED", False):
+        raise kind("the unit's hard limit fired and was swallowed; the pass stops here") from e
+
+
 class UpdaterError(Exception):
     pass
 

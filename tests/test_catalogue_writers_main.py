@@ -159,6 +159,7 @@ EXPECTED_WRITERS = {
     "tools/selfhost/reconcile_catalogue.py",                                       # joined 2026-11-28 (T0 B24)
     "tools/selfhost/r888_licence_sweep.py",                                        # joined 2026-11-28 (B32)
     "tools/selfhost/r888_licence_rename.py",                                       # joined 2026-11-28 (B35)
+    "updater/catalogue_marks.py",                            # joined 2026-12-24: the no_values mark of a derive
 }
 
 # Writers whose entry must NOT hold the lock for the whole run, each with the premise that makes it safe pinned

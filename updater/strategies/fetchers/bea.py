@@ -51,9 +51,10 @@ import json
 import os
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from ... import blob, config, merge
-from ...errors import TransientError
+from ...errors import DefinitiveError, TransientError, raise_if_unit_timeout
 from ..base import Result
 from ._common import (CURSOR_CAP, Deadline, RotationCycle, Tally, api_key, cursors_from_table,
                       finalize, load_rotation, merge_cursor_map, rotate_after, save_rotation)
@@ -73,6 +74,16 @@ SOUND = ("NIPA", "NIUnderlyingDetail", "FixedAssets", "UnderlyingGDPbyIndustry",
          "IntlServTrade", "IntlServSTA")
 # Per-group refresh record (blob-routed): {"<Dataset>/<stem>.parquet": {"last_full": "YYYY-MM-DD"}}.
 GROUP_STATE = "_group_refresh.json"
+# The way the answer is parsed. A group whose last full pull was made with another one gets a full pull again.
+# 2 (2026-12-23): a cell with a mark is stored empty; version 1 (no "parser" on record) stored a 0.
+PARSER = 2
+# THE CHANGED KEYS OF A MERGE THAT NOBODY WAS TOLD ABOUT. A pass reports them when it returns; a pass that is killed or
+# timed out after a merge did not, and the next merge of the same data finds no change: the old CSV would stay and nobody
+# would owe it. So the keys of a group are written beside GROUP_STATE before its merge (every key of the answer; the
+# changed ones after it), and "changed_in" of the group names the pass. The next pass reports them again, until state.db
+# holds the build receipt of a pass that reported them. run_once writes it after that pass has booked its CSVs, and not
+# when the CSV phase crashed before it had an id for the keys, or stopped at the time fence.
+CHANGED_FILE = "_changed_keys.{}.json"
 # Once a year a group is re-pulled with Year=ALL, so revisions older than the lookback are not
 # spliced under a newer vintage for ever (review R1104, condition 4).
 FULL_REPULL_DAYS = 365
@@ -162,24 +173,183 @@ def _fetch(ig, M, rel, year) -> "pa.Table":
     stem = fname[:-len(".parquet")]
     extra = None
     if dataset in ("NIPA", "NIUnderlyingDetail"):
-        sk, ds, vs = ig.fetch_table_freq(dataset, stem, year=year, strict=True)
+        sk, ds, vs, ns = ig.fetch_table_freq(dataset, stem, year=year, strict=True)
     elif dataset == "FixedAssets":
-        sk, ds, vs = ig.fetch_fixedassets(stem, year=year, strict=True)
+        sk, ds, vs, ns = ig.fetch_fixedassets(stem, year=year, strict=True)
     elif dataset == "UnderlyingGDPbyIndustry":
-        sk, ds, vs = ig.fetch_under_gdpbyindustry(M, stem[1:], year=year, strict=True)
+        sk, ds, vs, ns = ig.fetch_under_gdpbyindustry(M, stem[1:], year=year, strict=True)
     elif dataset == "IIP":
-        sk, ds, vs, extra = ig.fetch_iip(M, year=year, strict=True)
+        sk, ds, vs, ns, extra = ig.fetch_iip(M, year=year, strict=True)
     elif dataset == "IntlServTrade":
-        sk, ds, vs, extra = ig.fetch_intlservtrade(M, year=year, strict=True)
+        sk, ds, vs, ns, extra = ig.fetch_intlservtrade(M, year=year, strict=True)
     elif dataset == "IntlServSTA":
-        sk, ds, vs, extra = ig.fetch_intlservsta(M, year=year, strict=True)
+        sk, ds, vs, ns, extra = ig.fetch_intlservsta(M, year=year, strict=True)
     else:
         raise ValueError(f"not a sound dataset: {dataset}")
     cols = {"series_key": pa.array(sk, pa.string()), "obs_date": pa.array(ds, pa.date32()),
-            "value": pa.array(vs, pa.float64())}
+            "value": pa.array(vs, pa.float64()), "value_note": pa.array(ns, pa.string())}
     if extra is not None:
         cols["time_series_id"] = pa.array(extra, pa.string())
-    return pa.table(cols)
+    return ig.number_before_mark(pa.table(cols))
+
+
+def _changed_path(out_dir, rel) -> str:
+    return os.path.join(out_dir, CHANGED_FILE.format(rel.replace("/", ".")[:-len(".parquet")]))
+
+
+def _receipt() -> "str | None":
+    """The pass whose CSV bookings state.db holds (run_once, _record_build_receipt), or None when that cannot be read:
+    then the keys are reported again, which costs a derive and loses nothing."""
+    import sqlite3                                                   # noqa: PLC0415
+    try:
+        con = sqlite3.connect(f"file:{config.STATE_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            r = con.execute("SELECT receipt FROM build_receipt WHERE source_id=? AND unit_id='_all'",
+                            (SOURCE,)).fetchone()
+        finally:
+            con.close()
+        return r[0] if r else None
+    except sqlite3.Error as e:
+        print(f"[{SOURCE}] no build receipt can be read ({type(e).__name__}): the changed keys of the pass before are "
+              f"reported again, if it left any", flush=True)
+        return None
+
+
+def _left_over(out_dir, gstate, pass_id) -> dict:
+    """{group: {key: date or None}} that an earlier pass changed and did not report; the groups then belong to pass_id."""
+    done, out = None, {}
+    waiting = [rel for rel, g in gstate.items() if isinstance(g, dict) and g.get("changed_in")]
+    if waiting:
+        done = _receipt()
+    for rel in waiting:
+        if gstate[rel]["changed_in"] == done:
+            del gstate[rel]["changed_in"]
+            continue
+        try:
+            out[rel] = dict(json.loads(blob.read_bytes(_changed_path(out_dir, rel)).decode("utf-8")))
+        except (AttributeError, TypeError, ValueError):              # no file, or not ours: every key of the group
+            out[rel] = dict.fromkeys(_stored_keys_since(os.path.join(out_dir, rel), 0))
+        gstate[rel]["changed_in"] = pass_id
+    return out
+
+
+def _is_empty(path: str, cell: str) -> bool:
+    """Is this stored cell, "<series key> <date>" as in a loss record, empty? A cell that is not there is not empty."""
+    key, day = cell.rsplit(" ", 1)
+    t = blob.read_table(path, columns=["series_key", "obs_date", "value"])
+    return any(k == key and str(d) == day and v is None for k, d, v in zip(
+        *(t.column(c).to_pylist() for c in ("series_key", "obs_date", "value"))))
+
+
+def _numbers(tbl) -> "pa.Table":
+    """The rows with a number: what a cursor, a newest date or a new series may be read from."""
+    return tbl.filter(pc.is_valid(tbl.column("value")))
+
+
+def _without_new_marked_keys(tbl, stored: set) -> "pa.Table":
+    """tbl without the empty rows of a series that has no number, neither stored nor in this answer. A cell that BEA
+    marks replaces the number that we hold for it; it must not create a series of empty cells that no page lists."""
+    known = stored | set(_numbers(tbl).column("series_key").to_pylist())
+    keep = [v is not None or k in known
+            for k, v in zip(tbl.column("series_key").to_pylist(), tbl.column("value").to_pylist())]
+    return tbl if all(keep) else tbl.filter(pa.array(keep, pa.bool_()))
+
+
+# A LIMIT ON NUMBERS THAT BECOME EMPTY IN ONE PASS. BEA can withdraw a few cells in a release. Many at once mean that the
+# answer or the parser changed: the group is refused, its stored rows stay, and the unit says so.
+# STORED ZEROS ARE JUDGED APART: they have no limit. The old parser stored a 0 where BEA printed a 0 beside a mark, so the
+# first pass with this parser must empty many of them; a limit would refuse exactly the repair. The run log gives their count.
+# A LARGER LOSS THAT A PERSON ACCEPTED AS WITHDRAWN goes through by an entry in updater/bea_withdrawals.yaml, not by a wider
+# limit. The entry names exactly these cells (count and hash) and is good for one loss.
+# EVERY accepted loss, and the count of the stored zeros, goes to state.db (values_withdrawn): health and the daily mail
+# show it.
+EMPTIED_FREE = 5                 # this many numbers other than 0 of a group are always accepted
+EMPTIED_MAX_SHARE = 0.01         # above that: at most this share of the stored numbers other than 0 that the answer covers
+WITHDRAWALS_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                "bea_withdrawals.yaml")
+WITHDRAWAL_MAX_DAYS = 7
+_WITHDRAWAL_KEYS = ("group", "cells", "cells_sha256", "reason_quote", "reason_url", "by", "acked_utc", "expires_utc")
+EMPTIED_KEPT_DAYS = 30           # a group's record of its accepted losses stays in GROUP_STATE this long (longer than
+                                 # WITHDRAWAL_MAX_DAYS: an entry that was used is known while it is valid)
+
+
+def _withdrawals(today, path=None) -> tuple:
+    """({group: entry} valid today, None), or ({}, why). ONE invalid entry voids the whole file (the rule of
+    updater/stuck_acks.yaml), and every group then keeps the plain limit."""
+    import re                                                        # noqa: PLC0415
+    import yaml                                                      # noqa: PLC0415
+    try:
+        with open(path or WITHDRAWALS_FILE, encoding="utf-8") as fh:
+            doc = yaml.safe_load(fh)
+    except Exception as e:                                           # noqa: BLE001 - fail closed: no entry counts
+        return {}, f"could not be read ({type(e).__name__})"
+    if not isinstance(doc, dict) or set(doc) != {"withdrawals"}:
+        return {}, "the top level must be a mapping whose only key is `withdrawals`"
+    if doc["withdrawals"] is not None and not isinstance(doc["withdrawals"], list):
+        return {}, "`withdrawals` must be a list"
+    out: dict = {}
+    for i, a in enumerate(doc["withdrawals"] or [], 1):
+        if not isinstance(a, dict) or set(a) != set(_WITHDRAWAL_KEYS):
+            return {}, f"entry {i} must have exactly the keys {', '.join(_WITHDRAWAL_KEYS)}"
+        group, quote = str(a["group"]), str(a["reason_quote"] or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9]+/[A-Za-z0-9_]+\.parquet", group) or group.split("/")[0] not in SOUND:
+            return {}, f"entry {i}: group is not '<Dataset>/<stem>.parquet' of a refreshed dataset"
+        if type(a["cells"]) is not int or a["cells"] < 1:
+            return {}, f"entry {i}: cells is not a whole number above 0"
+        if not re.fullmatch(r"[0-9a-f]{64}", str(a["cells_sha256"])):
+            return {}, f"entry {i}: cells_sha256 is not a sha256 in small letters"
+        if len(quote) < 20 or (quote.startswith("<") and quote.endswith(">")):
+            return {}, f"entry {i}: reason_quote is not a verbatim quote of at least 20 characters"
+        if not re.fullmatch(r"https?://\S+", str(a["reason_url"] or "").strip()) or not str(a["by"] or "").strip():
+            return {}, f"entry {i}: reason_url is not an http(s) URL, or `by` is empty"
+        try:
+            acked, expires = (dt.date.fromisoformat(str(a[k])[:10]) for k in ("acked_utc", "expires_utc"))
+        except ValueError:
+            return {}, f"entry {i}: acked_utc / expires_utc is not a date"
+        if acked > today or expires < acked or (expires - acked).days > WITHDRAWAL_MAX_DAYS:
+            return {}, (f"entry {i}: acked_utc is in the future, or expires_utc is not within {WITHDRAWAL_MAX_DAYS} days "
+                        f"after it")
+        if group in out:
+            return {}, f"entry {i}: a second entry for {group}"
+        out[group] = {"cells": a["cells"], "sha256": str(a["cells_sha256"]), "by": str(a["by"]).strip(), "acked": acked,
+                      "expires": expires}
+    return {g: e for g, e in out.items() if e["expires"] >= today}, None
+
+
+def _emptied(path, tbl) -> dict:
+    """What a merge of `tbl` does to stored numbers: covered = stored numbers other than 0 at a (key, date) of the answer;
+    zeros and nonzero = the stored zeros and the other numbers that the answer marks as empty; sample = a few of the
+    latter; sha256 = the hash of all of the latter (None without one), see bea_withdrawals.yaml."""
+    import hashlib                                                   # noqa: PLC0415
+    import duckdb                                                    # noqa: PLC0415
+    copy = blob.local_copy(path)
+    if copy is None:
+        raise FileNotFoundError(path)
+    try:
+        con = duckdb.connect()
+        try:
+            f = copy[0].replace("\\", "/").replace("'", "''")
+            con.register("answer", tbl.select(["series_key", "obs_date", "value"]))
+            con.execute(
+                f"CREATE TEMP TABLE hit AS SELECT s.series_key AS k, s.obs_date AS d, any_value(s.value) AS old, "
+                f"bool_and(a.value IS NULL) AS gone FROM read_parquet('{f}') s JOIN answer a "
+                f"ON s.series_key = a.series_key AND s.obs_date = a.obs_date "
+                f"WHERE s.value IS NOT NULL GROUP BY 1, 2")
+            covered, zeros, nonzero = con.execute(
+                "SELECT count(*) FILTER (WHERE old <> 0), count(*) FILTER (WHERE gone AND old = 0), "
+                "count(*) FILTER (WHERE gone AND old <> 0) FROM hit").fetchone()
+            cells = sorted(f"{k} {d}" for k, d in con.execute(
+                "SELECT k, d FROM hit WHERE gone AND old <> 0").fetchall())
+        finally:
+            con.close()
+    finally:
+        if copy[1]:
+            try:
+                os.remove(copy[0])
+            except OSError:
+                pass
+    return {"covered": int(covered), "zeros": int(zeros), "nonzero": int(nonzero), "sample": cells[:5],
+            "sha256": hashlib.sha256("\n".join(cells).encode("utf-8")).hexdigest() if cells else None}
 
 
 def _stored_profile(path) -> dict:
@@ -306,7 +476,8 @@ def _live_tables(ig, dataset: str, cache: dict, stored: "set[str] | None" = None
                 if names is not None and stored:
                     if len(stored & names) < _LIVE_LIST_COVERAGE * len(stored):
                         names = None
-    except Exception:                                        # noqa: BLE001 - cannot tell = None
+    except Exception as e:                                   # noqa: BLE001 - cannot tell = None
+        raise_if_unit_timeout(e)
         names = None
     cache[dataset] = names
     return names
@@ -361,16 +532,49 @@ def update(unit, since) -> Result:
     dl = Deadline(minutes=BUDGET_MIN)
     today = dt.date.today()
     cycle = RotationCycle(out_dir, units)
+    old_parser = [u for u in units if (gstate.get(u) or {}).get("last_full") and gstate[u].get("parser") != PARSER]
+    if any(cycle.done(u) for u in old_parser):
+        cycle.forget(old_parser)             # refreshed this cycle, but with the old parser
     cursors: dict[str, str] = {}
     changed: dict[str, str | None] = {}      # merge-measured: {series_key: newest changed date}
+    pass_id = dt.datetime.now(dt.timezone.utc).isoformat()
+    left = _left_over(out_dir, gstate, pass_id)
+    for ks in left.values():
+        for k, d in ks.items():
+            if k not in changed or (d or "") > (changed[k] or ""):
+                changed[k] = d
+    if left:
+        _save_gstate()
+        print(f"[{SOURCE}] {len(changed):,} changed series of {len(left)} group(s) are reported again: the pass that "
+              f"merged them did not come to its end", flush=True)
+
+    def _note_changed(rel, keys) -> None:
+        """Owe the CSVs of `keys` and of what an earlier pass left of this group."""
+        keys = {**left.get(rel, {}), **keys}
+        if keys:
+            blob.write_bytes_atomic(_changed_path(out_dir, rel), json.dumps(keys).encode("utf-8"))
+            gstate[rel]["changed_in"] = pass_id
+        else:
+            gstate[rel].pop("changed_in", None)
     no_value: list[str] = []                 # 'group:key' BEA sent no value for in an answered call
+    marked_cells = 0                         # cells that BEA prints with a mark and no number, merged as empty
+    emptied: list[str] = []                  # stored numbers other than 0 that BEA now marks, in merged groups
+    emptied_n = 0
+    emptied_zeros = 0                        # stored zeros that BEA marks: not zeros
+    withdrawals, bad_withdrawals = _withdrawals(today)
+    if bad_withdrawals:
+        print(f"[{SOURCE}] updater/bea_withdrawals.yaml is VOID: {bad_withdrawals}; no entry of it counts", flush=True)
+    marks_with_number = ig.STATS["mark_with_number"]
     discontinued = 0
     unlisted: list[str] = []                 # groups whose table BEA's live list no longer names
     live_lists: dict = {}                    # dataset -> live TableName set (or None), per pass
     total = 0
     frontier_by_ds: dict[str, str] = {}
     order = rotate_after(units, load_rotation(out_dir))     # fixed now: save_rotation moves the bookmark
+    # THE HARD LIMIT ENDS THE PASS. Every `except Exception` of this loop asks for it first, before the group is booked as
+    # failed: the merged groups have their keys on record, and the next pass reports them.
     for rel in order:
+        raise_if_unit_timeout()
         if cycle.done(rel):
             # refreshed this cycle: no work owed (R1105 P1); its rows still count (AR-123)
             total += blob.row_count(os.path.join(out_dir, rel))
@@ -391,6 +595,7 @@ def update(unit, since) -> Result:
         try:
             prof = _stored_profile(path)
         except Exception as e:                               # noqa: BLE001
+            raise_if_unit_timeout(e)
             tally.transient_unit(f"{rel}: stored group unreadable - {type(e).__name__}: {e}")
             cycle.visit(rel, failed=True)
             continue
@@ -402,7 +607,7 @@ def update(unit, since) -> Result:
             cycle.visit(rel, failed=True)
             continue
         g = gstate.setdefault(rel, {"last_full": None})
-        full_due = (g.get("last_full") is None or
+        full_due = (g.get("last_full") is None or g.get("parser") != PARSER or
                     (today - dt.date.fromisoformat(g["last_full"])).days >= FULL_REPULL_DAYS)
         mx = prof["max_year"]
         if not full_due and (mx is None or mx < today.year - DISCONTINUED_YEARS):
@@ -422,10 +627,12 @@ def update(unit, since) -> Result:
         try:
             tbl = _fetch(ig, M, rel, year)
         except Exception as e:                               # noqa: BLE001
+            raise_if_unit_timeout(e)
             tally.transient_unit(f"{rel}: fetch failed - {type(e).__name__}: {str(e)[:140]}")
             total += prof["rows"]
             cycle.visit(rel, failed=True)
             continue
+        raise_if_unit_timeout()
         if tbl.num_rows == 0 and _unlisted(ig, rel, live_lists, units):
             # BEA has taken this table off its own list (see _live_tables): not an attempt, not a
             # failure, stored rows kept; asked again in the next rotation cycle.
@@ -445,7 +652,9 @@ def update(unit, since) -> Result:
         since_year = start if start is not None else (mx - LOOKBACK_YEARS if mx else None)
         try:
             owed_keys = _stored_keys_since(path, since_year) if since_year is not None else set()
+            all_stored = _stored_keys_since(path, 0) if tbl.column("value").null_count else set()
         except Exception as e:                               # noqa: BLE001
+            raise_if_unit_timeout(e)
             tally.transient_unit(f"{rel}: coverage check could not read the store - {e!r}")
             total += prof["rows"]
             cycle.visit(rel, failed=True)
@@ -459,30 +668,127 @@ def update(unit, since) -> Result:
             no_value.extend(f"{rel}:{k}" for k in sorted(dropped))
             print(f"[{SOURCE}] {rel}: BEA sent no value for {len(dropped):,} stored series in calls "
                   f"that answered (stored rows kept), e.g. {sorted(dropped)[:3]}", flush=True)
+        if tbl.column("value").null_count:
+            tbl = _without_new_marked_keys(tbl, all_stored)
+        numbers = _numbers(tbl)
+        lost = None
+        if numbers.num_rows < tbl.num_rows:
+            try:
+                lost = _emptied(path, tbl)
+            except Exception as e:                           # noqa: BLE001
+                raise_if_unit_timeout(e)
+                tally.transient_unit(f"{rel}: the check of marked cells could not read the store - {e!r}")
+                total += prof["rows"]
+                cycle.visit(rel, failed=True)
+                continue
+        # A LOSS WITHOUT "merged" is from a pass that was killed. If this pass does not find the same loss again, the store
+        # says what happened: the cell is empty = that merge was done (and its entry is used); else it never happened.
+        now_lost = (lost["sha256"], lost["zeros"]) if lost else (None, 0)
+        if any(not x.get("merged") and (x["sha256"], x["zeros"]) != now_lost for x in g.get("emptied") or []):
+            try:
+                kept = []
+                for x in g["emptied"]:
+                    if x.get("merged") or (x["sha256"], x["zeros"]) == now_lost:
+                        kept.append(x)
+                    elif not x["sample"] or _is_empty(path, x["sample"][0]):
+                        kept.append({**x, "merged": True})
+            except Exception as e:                           # noqa: BLE001
+                raise_if_unit_timeout(e)
+                tally.transient_unit(f"{rel}: the check of an earlier loss could not read the store - {e!r}")
+                total += prof["rows"]
+                cycle.visit(rel, failed=True)
+                continue
+            g["emptied"] = kept
+            _save_gstate()
+        if lost:
+            allowed = withdrawals.get(rel)
+            over = lost["nonzero"] > max(EMPTIED_FREE, EMPTIED_MAX_SHARE * lost["covered"])
+            if not allowed:
+                why = "no valid entry in updater/bea_withdrawals.yaml"
+            elif (allowed["cells"], allowed["sha256"]) != (lost["nonzero"], lost["sha256"]):
+                why = f"the entry in bea_withdrawals.yaml is for {allowed['cells']:,} other cell(s)"
+            elif any(x.get("by_entry") and x.get("merged") and x.get("sha256") == lost["sha256"]
+                     for x in g.get("emptied") or []):
+                why = "the entry in bea_withdrawals.yaml was used already"
+            else:
+                why = None
+            if over and why:
+                print(f"[{SOURCE}] {rel}: refused; for an entry in updater/bea_withdrawals.yaml, after a person has looked: "
+                      f"cells {lost['nonzero']}, cells_sha256 {lost['sha256']}, e.g. {lost['sample']}", flush=True)
+                # partial, not structural: finalize RAISES on a structural unit, and the CSVs of the groups that this
+                # pass did merge would not be written
+                tally.transient_unit(
+                    f"{rel}: refused - {lost['nonzero']:,} of {lost['covered']:,} stored numbers other than 0 would "
+                    f"become empty (limit {EMPTIED_MAX_SHARE:.0%} or {EMPTIED_FREE}; {why}), stored rows kept")
+                total += prof["rows"]
+                cycle.visit(rel, failed=True)
+                continue
+        marked_cells += tbl.num_rows - numbers.num_rows
+        loss = None
+        if lost and (lost["nonzero"] or lost["zeros"]):
+            # ON RECORD BEFORE THE MERGE: a pass that is killed after the merge must not lose it (a later pass finds the
+            # cells empty and counts nothing). Taken back when the merge refuses. "merged" is set and saved directly after
+            # the merge: a record without it, of the same loss, is from a pass that was killed before its merge, and this
+            # one takes its place.
+            loss = {"noted_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "cells": lost["nonzero"],
+                    "zeros": lost["zeros"], "covered": lost["covered"], "sample": lost["sample"], "sha256": lost["sha256"],
+                    "by_entry": over, "merged": False,
+                    "allowed_by": (f"accepted by a person as withdrawn ({allowed['by']}, {allowed['acked']}, "
+                                   f"bea_withdrawals.yaml)" if over else "within the limit, no person looked")}
+            g["emptied"] = [x for x in g.get("emptied") or [] if x.get("merged")
+                            or (x["sha256"], x["zeros"]) != (loss["sha256"], loss["zeros"])] + [loss]
+        _note_changed(rel, dict.fromkeys(tbl.column("series_key").to_pylist()))
+        _save_gstate()                                       # the loss and the keys are on record before the merge
         ratio = ((prof["rows"] - prof["exact_dups"]) / prof["rows"]) if prof["exact_dups"] else 0.97
         try:
             n, md, ch = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP,
                                               min_ratio=min(0.97, ratio), report_changed_keys=True,
                                               changed_keys_cap=max(tbl.num_rows, 1))
         except Exception as e:                               # noqa: BLE001
-            tally.structural_unit(f"{rel}: merge refused - {str(e)[:160]}")
+            raise_if_unit_timeout(e)                         # the keys and the loss stay on record, as after a kill
+            if isinstance(e, (DefinitiveError, ValueError)):
+                tally.structural_unit(f"{rel}: merge refused - {str(e)[:160]}")
+                if loss is not None:
+                    g["emptied"].remove(loss)
+                _note_changed(rel, {})                       # a refusal publishes nothing: only what was left before
+                _save_gstate()
+            else:
+                # It may have published (a PUT that succeeded and answered with an error): the full list of keys and the
+                # loss stay on record, as after a kill.
+                tally.structural_unit(f"{rel}: merge did not end - {type(e).__name__}: {str(e)[:140]}")
             total += prof["rows"]
             cycle.visit(rel, failed=True)
             continue
+        if loss is not None:
+            loss["merged"] = True
+            _save_gstate()                                   # first of all: the entry is used now
+        if lost:
+            emptied_zeros += lost["zeros"]
+        if loss is not None:
+            emptied_n += lost["nonzero"]
+            emptied.extend(f"{rel}:{s}" for s in lost["sample"])
         total += n
+        newest_number = cursors_from_table(numbers, cap=0) if tbl.num_rows > numbers.num_rows else None
+        dates = {}
         for k, d in ch.items():
             ds_ = str(d) if d is not None else None
+            if newest_number is not None and ds_ is not None:
+                # the date that we report for a changed series is one that has a number
+                newest = newest_number.get(k)
+                ds_ = min(ds_, str(newest)) if newest is not None else None
+            dates[k] = ds_
             if k not in changed or (ds_ is not None and ds_ > (changed[k] or "")):
                 changed[k] = ds_
+        _note_changed(rel, dates)
         # the COUNT OF CHANGED SERIES is this group's change, revisions included (R1106, P4)
         tally.added_unit(len(ch), rel)
         if missing:
             # merged what came back (never-shrink keeps the rest), but the group stays OWED
             tally.transient_unit(f"{rel}: coverage - {len(missing):,} stored key(s) with data since "
                                  f"{since_year} did not come back (e.g. {sorted(missing)[:3]})")
-        merge_cursor_map(cursors, cursors_from_table(tbl, cap=CURSOR_CAP), cap=CURSOR_CAP)
+        merge_cursor_map(cursors, cursors_from_table(numbers, cap=CURSOR_CAP), cap=CURSOR_CAP)
         if year == "ALL":
-            g["last_full"] = today.isoformat()
+            g["last_full"], g["parser"] = today.isoformat(), PARSER
         _save_gstate()
         ds_name = rel.split("/")[0]
         if md and str(md) > frontier_by_ds.get(ds_name, ""):
@@ -502,6 +808,18 @@ def update(unit, since) -> Result:
         print(f"[{SOURCE}] {len(unlisted)} group(s) skipped: BEA's live table list no longer names "
               f"them and they answered no data (stored rows kept, asked again next cycle): "
               f"{unlisted[:5]}", flush=True)
+    if marked_cells:
+        print(f"[{SOURCE}] {marked_cells:,} cell(s) of this pass have a mark and no number at BEA: stored empty, the "
+              f"mark in value_note (jobs/ingest_bea_full.cell)", flush=True)
+    if emptied_n:
+        print(f"[{SOURCE}] {emptied_n:,} stored number(s) other than 0 became empty: BEA now prints a mark there "
+              f"(e.g. {emptied[:5]})", flush=True)
+    if emptied_zeros:
+        print(f"[{SOURCE}] {emptied_zeros:,} stored 0 became empty: BEA prints a mark there, so it may not have been a zero", flush=True)
+    marks_with_number = ig.STATS["mark_with_number"] - marks_with_number
+    if marks_with_number:
+        print(f"[{SOURCE}] {marks_with_number:,} cell(s) of BEA's answers hold a mark AND a number other than 0: the mark "
+              f"was believed", flush=True)
     tf = _tree_frontier(out_dir)
     # The all-empty heuristic is OFF (floor above the attempts, as ssb/treasury do): a group that
     # re-fetched identical data is a healthy quiet group, and real breaks are caught per group
@@ -512,6 +830,18 @@ def update(unit, since) -> Result:
     # and never needs the cursor cap's full re-derive (the fetched-key cursors hit 50,000 on every
     # full cycle - 63,238 keys - review R1106).
     res.changed_keys = changed
+    if changed and res.status == "no_change":                # keys of an earlier pass only; run_once derives none then
+        res.status = "ok"
+    res.build_receipt = pass_id                              # recorded only after the CSVs of `changed` are booked
+    # EVERY accepted loss that GROUP_STATE still holds, not this pass's alone: a pass that ends in an exception returns no
+    # result, and the next one then brings its losses. The state table keeps one row for each (group, time).
+    oldest = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=EMPTIED_KEPT_DAYS)).isoformat(timespec="seconds")
+    losses = []
+    for rel, g in gstate.items():
+        if isinstance(g, dict) and g.get("emptied"):
+            g["emptied"] = [x for x in g["emptied"] if x["noted_utc"] >= oldest]
+            losses += [{"group": rel, **x} for x in g["emptied"]]
+    res.withdrawn_numbers = losses or None
     if no_value:
         # ONE summary line in the run log. NOT appended to res.error (review R1116): the digest never
         # prints the error of an ok row, so the claim it would be seen there was false, and an
