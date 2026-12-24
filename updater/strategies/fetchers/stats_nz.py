@@ -218,7 +218,7 @@ def update(unit, since) -> Result:
             continue
         if not rows:
             # Do NOT advance the vintage: a parser break must resurface next run.
-            tally.empty_unit()
+            tally.answered_empty(prefix, blob.exists(path))
             continue
 
         tbl = pa.table({
