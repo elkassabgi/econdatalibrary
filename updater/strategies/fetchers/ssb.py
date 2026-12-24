@@ -175,6 +175,12 @@ def parse_date(s: str):
         if m:
             yr, wk = int(m.group(1)), int(m.group(2))
             return dt.date.fromisocalendar(yr, wk, 1)
+        # A SPAN OF YEARS: "1986-1987" (a hunting season), "2016-2020" (a five-year mean) -> 31 December of the year in
+        # which it begins, as scb's _parse_date (R331) and core/pxweb.parse_period do. Without the rule 24 tables had no
+        # date on Tid, so Region was read as the date and Tid stood in the series key.
+        m = re.match(r"^(\d{4})-(\d{4})$", s)
+        if m and int(m.group(2)) >= int(m.group(1)):
+            return dt.date(int(m.group(1)), 12, 31)
         if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
             return dt.date.fromisoformat(s)
     except (ValueError, TypeError):
