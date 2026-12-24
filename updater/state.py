@@ -634,14 +634,33 @@ class StateStore:
         self.db.commit()
 
     def note_value_changes(self, source_id, unit_id, count, kept_days):
-        """count: revisions.Count of one run. Rows older than kept_days go."""
-        self.db.execute(
-            "INSERT OR REPLACE INTO value_changes(source_id,unit_id,noted_utc,stored,compared,changed,not_counted,detail) "
-            "VALUES(?,?,?,?,?,?,?,?)", (source_id, unit_id, now_utc(), count.stored, count.compared, count.changed,
-                                        count.not_counted, count.to_json()))
-        self.db.execute("DELETE FROM value_changes WHERE noted_utc < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
-                        (f"-{int(kept_days)} days",))
-        self.db.commit()
+        """count: revisions.Count of one run. Rows older than kept_days go.
+
+        The FIRST count books its own time too, in value_changes_start, in the same transaction. The table is made here and
+        not in the schema: while it is absent, nobody has started, and the start is the oldest count that is there (now,
+        when there is none). A table that is there and EMPTY has lost its row: it stays empty, and the mail says so."""
+        from .revisions import FIRST_WEEK                                      # noqa: PLC0415
+        now, detail, first = now_utc(), count.to_json(), None                  # a fault in the count starts nothing
+        self.db.commit()                                                       # what waits is not ours: a rollback must not lose it
+        try:
+            self.db.execute("BEGIN IMMEDIATE")                                 # all of it, or nothing
+            if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='value_changes_start'").fetchone():
+                first = self.db.execute("SELECT MIN(noted_utc) FROM value_changes").fetchone()[0] or now
+                red = (datetime.fromisoformat(first) + FIRST_WEEK).isoformat()
+                self.db.execute("CREATE TABLE value_changes_start(first_utc TEXT NOT NULL, red_utc TEXT NOT NULL)")
+                self.db.execute("INSERT INTO value_changes_start VALUES(?,?)", (first, red))
+            self.db.execute(
+                "INSERT OR REPLACE INTO value_changes(source_id,unit_id,noted_utc,stored,compared,changed,not_counted,detail) "
+                "VALUES(?,?,?,?,?,?,?,?)", (source_id, unit_id, now, count.stored, count.compared, count.changed,
+                                            count.not_counted, detail))
+            self.db.execute("DELETE FROM value_changes WHERE noted_utc < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
+                            (f"-{int(kept_days)} days",))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        if first:
+            print(f"[state] the count of the changed values had no record of its first day: written now, {first}", flush=True)
 
     def partial_runs(self, source_id, unit_id, limit=200):
         """[(ts_utc, note)] of this unit's `partial` runs rows, NEWEST FIRST, at most `limit`. Read by
