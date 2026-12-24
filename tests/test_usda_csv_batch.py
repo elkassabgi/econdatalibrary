@@ -658,7 +658,7 @@ def test_the_dates_of_a_csv_are_kept_before_its_table_counts_as_finished(batch, 
     """PR 396 (core/coverage_dates.py): note() each stored body, book() in this thread before the list grows."""
     import core
     log = []
-    fake = types.SimpleNamespace(active=lambda: True, note=lambda sid, body: log.append(("note", sid, body)),
+    fake = types.SimpleNamespace(keeping=lambda: True, note=lambda sid, body: log.append(("note", sid, body)),
                                  book=lambda: log.append(("book", threading.current_thread().name)) or True)
     monkeypatch.setitem(sys.modules, "core.coverage_dates", fake)
     monkeypatch.setattr(core, "coverage_dates", fake, raising=False)
@@ -667,8 +667,17 @@ def test_the_dates_of_a_csv_are_kept_before_its_table_counts_as_finished(batch, 
     assert batch().ok
     assert sorted(x for x in log if x[0] == "note") == [("note", CORN, CORN_CSV), ("note", HAY, HAY_CSV)]
     assert log[-2:] == [("book", threading.current_thread().name), ("done", [CORN, HAY])]
-    fake.active = lambda: False
+    fake.keeping = lambda: False
     assert B._dates() is None, "before T0 nothing is kept"
+
+
+def test_after_t0_a_batch_without_a_state_store_ends_before_the_render(batch, monkeypatch):
+    from core import coverage_dates
+    monkeypatch.setattr(coverage_dates, "active", lambda: True)
+    monkeypatch.setattr(coverage_dates, "_store", None)
+    monkeypatch.setattr(B, "_command", lambda *a: pytest.fail("a render started"))
+    o = batch()
+    assert not o.ok and "no state store is bound" in o.why and batch.store.put == {}, o
 
 
 @pytest.mark.parametrize("answers, ok", [([False, True], True), ([False, False], False)])
