@@ -1733,6 +1733,10 @@ def assess(store=None) -> dict:
                 # --rewrite skips every CSV that exists.
                 _remedy = (f"sync the eia parquets from R2, then run `tools/derive_eia_tables.py --bucket econ-data "
                            f"--rewrite`: it writes every CSV again and clears this row only when all were written")
+            elif sid == "bea":
+                # The bulk tool refuses it: only the resolver leaves out the cells that BEA shows with a mark.
+                _remedy = (f"run `python -m core.derive_csv --bucket econ-data --source {sid} --only all`, then "
+                           f"`tools/derive_csv_bulk.py --source {sid} --clear-owed-only`")
             elif sid == "noaa":
                 # NCEI renamed the Canadian stations CA0 -> CAN: the bulk tool writes a renamed store
                 # key under its CATALOGUED CA0 id, never as an uncatalogued CAN object, and refuses

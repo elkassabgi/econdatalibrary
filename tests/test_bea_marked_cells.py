@@ -1095,3 +1095,28 @@ def test_the_csv_leaves_the_marked_cell_out(tmp_path, monkeypatch):
     body = derive_csv._series_csv_bytes("bea:432:47079").decode()
     assert body == ("series_id,obs_date,value\n432:47079,2000-12-31,1.0\n432:47079,2002-12-31,0.0\n"), \
         "no 'nan', the true zero stays, and the other table's 9.0 does not take the empty place"
+
+
+def test_the_bulk_csv_tool_refuses_bea_and_health_names_the_right_one(tmp_path, monkeypatch, capsys):
+    """That tool has no rule for a cell without a number: its files would differ from the files of a pass."""
+    from econdl import _resolve
+    from tools import derive_csv_bulk
+    from updater import config, health
+    from updater.state import StateStore
+    for more in ([], ["--dry-run"], ["--allow-stale-mirror"]):
+        monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", "--source", "bea", "--bucket", "econ-data", *more])
+        assert derive_csv_bulk.main() == 2
+        assert "core.derive_csv --bucket econ-data --source bea --only all" in capsys.readouterr().out
+    monkeypatch.setattr(config, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "STATE_DB", str(tmp_path / "state.db"))
+    st = StateStore()
+    try:
+        for sid in _resolve._EMPTY_VALUES_NOT_IN_CSV:
+            st.note_full_rederive_owed(sid, note="planted")
+        rows = {r["source"]: r for r in health.assess(store=st)["sources"]}
+    finally:
+        st.close()
+    for sid in _resolve._EMPTY_VALUES_NOT_IN_CSV:
+        text = " ".join(rows[sid]["attention"])
+        assert f"core.derive_csv --bucket econ-data --source {sid} --only all" in text and "--clear-owed-only" in text
+        assert f"derive_csv_bulk.py --source {sid};" not in text
