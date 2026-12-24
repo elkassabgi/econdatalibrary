@@ -466,7 +466,7 @@ def render(sid, reg, st, runs, cat, served, with_store=False, findings=None):
     if ad:
         A("**Adapter contract** (registry `adapter`):")
         A("")
-        for k in ("vintage_signal", "since_param", "out_paths_note", "rate_note"):
+        for k in ("vintage_signal", "since_param", "out_paths_note", "last_editions", "rate_note"):
             if ad.get(k):
                 A(f"- `{k}`: {ad[k]}")
         A("")
