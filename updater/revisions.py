@@ -14,10 +14,14 @@ values that the new data gave again; a source that reads only its last months ag
 so that share counts only when the median change is MEDIAN_LARGE or more. A factor that most changed values share is always
 said. Fewer than CHANGED_MIN changed values give no line.
 
-THE FIRST WEEK. Nobody has measured how often a normal day gives a large line. From COUNT_FROM the counts are kept in
-state.db and the mail shows them with the word LOOK; the verdict of the mail does not change. From RED_FROM, 7 days later,
-the same line says RED and the mail is not "All systems normal". Set LINE_SHARE and RED_SHARE from the counts of that week
-(table value_changes) before RED_FROM; if this comes into use later than COUNT_FROM, move COUNT_FROM.
+THE FIRST WEEK. Nobody has measured how often a normal day gives a large line. The first count that is booked also books its
+own time, once, in state.db (table value_changes_start, StateStore.note_value_changes). For FIRST_WEEK after it the mail shows
+the lines with the word LOOK, names the first day, and keeps its verdict. Then the same line says RED and the mail is not
+"All systems normal". Set LINE_SHARE and RED_SHARE from the counts of that week (table value_changes) before it ends.
+THE RECORD IS NEVER MADE NEW IN SILENCE. A record that lost its row, or whose dates cannot be right (first_day), makes the mail
+red and says so, and large lines are RED. To repair it, put the two dates back; each mail of the first week names them. Where
+the whole table is absent and counts are there (they are older than the table, or it was dropped), the start is the oldest
+count, and the mail and the log say so. That cannot give a second first week: KEPT_DAYS is longer than FIRST_WEEK.
 
 NOT COUNTED, and the mail says so: a merge with mode="overwrite", a table without a numeric `value` column, a merge in
 another process, a writer that does not use updater/merge.py. A unit that is `ok` without one counted merge is such a unit.
@@ -32,8 +36,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 LINE_SHARE, RED_SHARE = 0.05, 0.20
-COUNT_FROM = datetime(2026, 12, 28, tzinfo=timezone.utc)
-RED_FROM = COUNT_FROM + timedelta(days=7)
+FIRST_WEEK = timedelta(days=7)
 MEDIAN_LARGE = 0.25
 CHANGED_MIN = 20
 ROUNDING = 1e-6                  # relative; a smaller change is another way to print the same number
@@ -258,10 +261,47 @@ def by_source(rows) -> list:
     return [(s, d, c) for (s, d), c in out.items()]
 
 
+def first_day(db, now) -> tuple:
+    """(first count, red from, "") - or (None, None, why the record cannot be right) - or (None, None, "") when nothing was
+    ever counted - or, without the table, (oldest count, red from, "no table"). The two dates are written together and once,
+    so one that was changed alone does not fit the other."""
+    import sqlite3                                                       # noqa: PLC0415
+    oldest = db.execute("SELECT MIN(noted_utc) FROM value_changes").fetchone()[0]
+    try:
+        rows = db.execute("SELECT first_utc, red_utc FROM value_changes_start").fetchall()
+    except sqlite3.OperationalError as e:
+        if "locked" in str(e):
+            raise                                                        # says nothing about the record
+        if "no such table" not in str(e):
+            return None, None, "it cannot be read"
+        if not oldest:
+            return None, None, ""
+        try:
+            first = datetime.fromisoformat(oldest)
+            _ = now - first                                              # a time without a zone is no answer
+        except (ValueError, TypeError):
+            return None, None, f"it is not there, and the oldest count has no date that can be read: {oldest}"
+        return first, first + FIRST_WEEK, "no table"
+    if not rows:
+        return None, None, "it is empty"
+    try:
+        [(a, b)] = rows
+        first, red = datetime.fromisoformat(a), datetime.fromisoformat(b)
+        if red - first != FIRST_WEEK:
+            return None, None, f"its two dates do not fit: {a}, {b}"
+        if first > now + timedelta(hours=1):
+            return None, None, f"it is in the future: {a}"
+        if oldest and first > datetime.fromisoformat(oldest):
+            return None, None, f"it is {a}, but a count of {oldest} is there"
+    except (ValueError, TypeError):
+        return None, None, "it cannot be read"
+    return first, red, ""
+
+
 def mail_lines(db, now, live=None) -> tuple:
-    """(is the mail not normal?, [lines]) for the daily mail, from an open state.db. live: only these sources. Before
-    RED_FROM the first is always False. A state file that no pass has opened since this table came says that nothing is
-    counted yet."""
+    """(is the mail not normal?, [lines]) for the daily mail, from an open state.db. live: only these sources. In the first
+    week the first is always False; with a record of the first day that cannot be right it is always True. A state file that
+    no pass has opened since this table came says that nothing is counted yet."""
     import sqlite3                                                       # noqa: PLC0415
     since = (now - timedelta(days=SHOWN_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
     try:
@@ -274,7 +314,10 @@ def mail_lines(db, now, live=None) -> tuple:
     days = [x for x in by_source([tuple(r) for r in rows]) if live is None or x[0] in live]
     judged = [(judge(c), s, d, c) for s, d, c in days]
     shown = sorted((x for x in judged if x[0]), key=lambda x: (x[0] != "red", -x[3].changed / max(x[3].stored, 1), x[1], x[2]))
-    large, active = any(x[0] == "red" for x in shown), now >= RED_FROM
+    first, red_from, fault = first_day(db, now)
+    no_table = first is not None and bool(fault)
+    fault = "" if no_table else fault
+    large, active = any(x[0] == "red" for x in shown), bool(fault) or (first is not None and now >= red_from)
     word = "RED" if active else "LOOK"
     head = (f"CHANGED OLD VALUES, last {SHOWN_DAYS} days: {len({s for s, _d, _c in days}):,} source(s) looked at, "
             f"{len({x[1] for x in shown}):,} with a large part changed.")
@@ -289,6 +332,12 @@ def mail_lines(db, now, live=None) -> tuple:
     if none:
         lines.append(f"  not counted ({len(none)}; own way to write, or nothing written): {', '.join(none[:15])}"
                      + (f" and {len(none) - 15} more" if len(none) > 15 else ""))
-    if large and not active:
-        lines.append(f"  In the first week this line does not change the verdict of this mail (until {RED_FROM:%Y-%m-%d}).")
-    return large and active, lines
+    if no_table:
+        lines.append(f"  No record of the first day is there. Taken from the oldest count: {first:%Y-%m-%d %H:%M}Z.")
+    if fault:
+        lines.append(f"  RED: THE RECORD OF THE FIRST DAY OF THIS COUNT IS NOT RIGHT: {fault}. Put it back (table value_changes_start in "
+                     f"state.db). Until then a large part is RED.")
+    elif first is not None and not active:
+        lines.append(f"  First week: counted since {first:%Y-%m-%d %H:%M}Z. It does not change the verdict of this mail before "
+                     f"{red_from:%Y-%m-%d %H:%M}Z. If this is not the first week, the record was lost.")
+    return bool(fault) or (large and active), lines
