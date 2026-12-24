@@ -138,6 +138,8 @@ def _report(tmp_path, monkeypatch, selfhost, beat, baci=None, backup=([], "  Nig
     settings["switch_date"] = None if switched is None else pass_plan.add_days(day, -switched)
     monkeypatch.setattr(pass_plan, "load_settings", lambda *a: settings)
     monkeypatch.setattr(bs, "check", lambda now, logs=None: backup)          # tests/test_backup_state.py tests the real one
+    # this state has one source, so the line "never run to an end" would name each other live one
+    monkeypatch.setattr(sd, "never_run_line", lambda *a: "")
     now = dt.datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     store = StateStore(str(tmp_path / "state.db"))
     store.upsert_unit("ecb", "_all", strategy="x", status="ok", last_obs_date=now[:10], last_attempt_utc=now,
