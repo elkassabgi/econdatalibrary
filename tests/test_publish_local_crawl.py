@@ -1091,10 +1091,13 @@ def at(clock, day="2027-01-12"):
 
 
 @pytest.fixture
-def t0(rnd, tmp_path, monkeypatch):
+def t0(rnd, tmp_path, monkeypatch, live_checkout):
     """rnd on the day after T0, at 09:00 in Chicago. `held` = was the writer lock held, for each access of the store."""
     from core import catalog_path, cutover
     from econdl import _catalog
+    from tools import catalog_table_grain as g
+    rnd.data = live_checkout / "data" / "clean_full"                  # after T0 the lock is given for the live store only
+    monkeypatch.setattr(g, "STORE", str(rnd.data))
     rnd.catalogue("A", "B")                                           # before the flag: then it is an ordinary file still
     with open(cutover.FLAG_PATH, "w") as f:
         f.write("x")
@@ -1358,7 +1361,7 @@ def test_a_lock_that_another_program_holds_is_waited_for_and_then_left(t0, monke
 
         @contextlib.contextmanager
         def refused():
-            raise cutover.CutoverRefused("another process")
+            raise cutover.WriterLockHeld("another process")
             yield
         return refused()
     monkeypatch.setattr(catalog_path, "writer_lock", lock)
@@ -1367,6 +1370,17 @@ def test_a_lock_that_another_program_holds_is_waited_for_and_then_left(t0, monke
     else:
         assert t0.round() == 3 and sum(t0.naps) == p.WRITE_WAIT_S and "holds the writer lock" in t0.status()["ended_early"]
         assert not [n for n, _h in t0.held if n != "download"] and len(tries) == p.WRITE_WAIT_S // 30 + 1, "one table, then the end"
+
+
+def test_a_run_from_another_checkout_ends_at_once_with_the_true_reason(t0, monkeypatch):
+    """The real writer_lock() refuses here: no wait, nothing written, and the reason is not "another program"."""
+    from updater import blob
+    two_tables(t0)
+    monkeypatch.setattr(blob, "_code_root", lambda: str(t0.data / "a_worktree"))
+    assert t0.round() == 3 and t0.naps == []
+    why = t0.status()["ended_early"]
+    assert "NotLiveCheckout" in why and "holds the writer lock" not in why
+    assert not [n for n, _h in t0.held if n != "download"]
 
 
 @pytest.mark.parametrize("what", ["want", "local_heavy"])
