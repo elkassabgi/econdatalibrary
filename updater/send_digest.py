@@ -1145,6 +1145,18 @@ def main() -> None:
     # CSV DEBTS THAT A csv_ended CLAIM EXCUSES: computed once, rendered in both bodies.
     _ended = csv_ended_section(os.path.join(os.path.dirname(STATE), "health.json"),
                                dt.datetime.now(dt.timezone.utc), _entries)
+    # PUBLISHED VALUES: stored numbers and zeros that became empty, and series without a number. Computed once, in both bodies.
+    try:
+        from updater.published_values import value_lines              # noqa: PLC0415
+        _vc = sqlite3.connect(f"file:{STATE}?mode=ro", uri=True)
+        try:
+            _values = value_lines(_vc, dt.datetime.now(dt.timezone.utc))
+        finally:
+            _vc.close()
+        _values = ["  published values:"] + ["   " + x for x in _values] + [""] if _values else []
+    except Exception as _ve:                                          # noqa: BLE001
+        _values = [f"  published values: could not be read ({type(_ve).__name__}) - whether stored numbers became "
+                   f"empty is unknown this morning", ""]
 
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
@@ -1344,6 +1356,7 @@ def main() -> None:
     lines += _csvq
     if _ended:                                  # the text body
         lines += _ended
+    lines += _values
     # PUBLISHER NOTICES (2026-11-05): what the workstation's watcher found that is ending or changing.
     _notices = notices_lines(_beat, dt.datetime.now(dt.timezone.utc))
     lines += _notices
@@ -1453,6 +1466,8 @@ def main() -> None:
                             + "\n".join(
                                 f"<b style='color:{amber};'>{esc(l.rstrip())}</b>" if "(ATTENTION)" in l
                                 else esc(l.rstrip()) for l in _csvq if l.strip()) + "</pre>")
+    if _values:
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _values if l.strip()))
     if _fbroute:                                # the same lines as the text body
         notes_html += _note("<br>".join(esc(l.strip()) for l in _fbroute if l.strip()))
     if _rest:

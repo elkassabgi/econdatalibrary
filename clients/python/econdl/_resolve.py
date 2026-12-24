@@ -1983,6 +1983,43 @@ def read_native(res: Resolution) -> pa.Table:
     return table
 
 
+class NoNumbers(ResolveError):
+    """The series has stored rows, and the publisher shows a number in none of them (each has a mark instead). There is
+    no CSV to make: a header without a row reads as a fault. Not a gap in the store, so a retry changes nothing.
+
+    word: 'withheld' when every period has the mark "(D)", else 'not_shown' (the words of core/no_values.py and,
+    once draft PR 435 is live, of the API). periods: the number of marked periods. sentence: what the API says then."""
+
+    def __init__(self, message: str, word: str = "not_shown", periods: "int | None" = None, publisher: str = "The publisher"):
+        super().__init__(message)
+        self.word = word
+        self.periods = periods
+        self.sentence = (f"{publisher} withholds all values of this series" if word == "withheld"
+                         else f"{publisher} shows no number for this series")
+
+
+# Sources whose store keeps an EMPTY value with the publisher's mark beside it (bea: value_note), and whose CSV leaves
+# those rows out, as the usda, statcan and ilostat CSVs do. With the publisher's name for the sentence of NoNumbers.
+_EMPTY_VALUES_NOT_IN_CSV = {"bea": "BEA"}
+
+
+def csv_rows(res: Resolution, table: pa.Table) -> pa.Table:
+    """The rows of read_native() that the CSV shows. AFTER read_native, never in the predicate: its dedup keeps the first
+    file's row of a (key, date), and an empty row removed before that would let another table's number take its place.
+    Raises NoNumbers when no row has a value."""
+    if res.source not in _EMPTY_VALUES_NOT_IN_CSV or "value" not in table.column_names:
+        return table
+    shown = table.filter(pc.is_valid(table.column("value")))
+    if table.num_rows and not shown.num_rows:
+        # a tree whose first file has no value_note gives a table without the column: then the word that claims less
+        marks = set(table.column("value_note").to_pylist()) if "value_note" in table.column_names else {None}
+        raise NoNumbers(f"{res.series_id}: the publisher shows no number for any period of this series "
+                        f"({table.num_rows:,} period(s), each with a mark in place of a number)",
+                        word="withheld" if marks == {"(D)"} else "not_shown", periods=table.num_rows,
+                        publisher=_EMPTY_VALUES_NOT_IN_CSV[res.source])
+    return shown
+
+
 def native_to_tidy(res: Resolution, table: pa.Table) -> pd.DataFrame:
     """Normalise native rows to canonical tidy [series_id, source, obs_date, value].
 

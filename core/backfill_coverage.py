@@ -22,6 +22,8 @@ source's parquet in data/clean_full/<source>/ has an obs_date column keyed by se
 Read-only over the parquet; the ONLY write is an UPDATE of start_date/end_date on rows where
 both are currently NULL. Never touches a series that already has dates.
 
+A row without a value is no observation: it gives no date. A series without any number keeps NULL dates (core/no_values.py).
+
 Usage:  python backfill_coverage.py <source> [--apply]
 Without --apply it reports what it would change and writes nothing.
 """
@@ -63,7 +65,10 @@ def scan(source):
         kc = key_col(f)
         if kc is None:
             continue
-        t = pq.read_table(f, columns=[kc, "obs_date"])
+        has_value = "value" in pq.read_schema(f).names
+        t = pq.read_table(f, columns=[kc, "obs_date"] + ["value"] * has_value)
+        if has_value:
+            t = t.filter(t.column("value").is_valid())
         keys = t.column(kc).to_pylist()
         dates = t.column("obs_date").to_pylist()
         for k, d in zip(keys, dates):

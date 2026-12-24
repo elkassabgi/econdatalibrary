@@ -1481,8 +1481,9 @@ def _record_build_receipt(store, unit, res, status: str, *, dry: bool, unhomed: 
         return False
     if unhomed:
         print(f"[orchestrator] {unit.key}: build receipt NOT recorded - a changed id or key got no "
-              f"health-read home (its booking or its unmapped-keys record failed, or the csv step was "
-              f"lost), so a later pass books the full debt or reports it again", flush=True)
+              f"health-read home (its booking or its unmapped-keys record failed, or the csv step "
+              f"was lost or stopped at the time fence or before the mapping), so a later pass "
+              f"books the full debt or reports it again", flush=True)
         return False
     if dry or status not in ("ok", "partial"):
         return False
@@ -1932,6 +1933,82 @@ def _book_csv_desktop_owed(store, source_id: str, large: dict, reason: str = _DE
           f"the previous vintage until the desktop derive pays the debt", flush=True)
 
 
+def _tell_catalogue(store, source_id: str) -> None:
+    """Have updater/catalogue_marks.py write what csv_no_numbers says, and the catalogue does not say yet, into the
+    catalogue rows (core/no_values.py: the mark and no dates, or no mark and the dates of the CSV when a number came back),
+    and queue these rows for the catalogue sync. A failure is loud and loses nothing: the rows stay `told`=0, health shows their count, and the next
+    derive of the source tries again. The same while config.NO_VALUES_MARKS is False: nothing is written into the catalogue.
+    LIMIT: on a cloud run the catalogue is a snapshot that is not saved back. The sync of the same run sends the marked row,
+    and each later pass that finds the id without a number books it again, so the mark is written again."""
+    from . import catalogue_marks                                    # noqa: PLC0415
+    rows = store.csv_no_numbers(source_id, untold=True)
+    if not rows:
+        return
+    if config.NO_VALUES_MARKS is not True:
+        print(f"[orchestrator] {source_id}: {len(rows):,} catalogue row(s) wait for a no_values mark: "
+              f"NO_VALUES_MARKS is off in updater/config.py", flush=True)
+        return
+    try:
+        got = catalogue_marks.write_marks(_catalogue_file(), rows)
+    except UnitTimeout:
+        raise
+    except Exception as e:                                           # noqa: BLE001 - loud, never fatal
+        if UNIT_TIMEOUT_FIRED:
+            raise UnitTimeout(f"the fence, arriving as {type(e).__name__}: {str(e)[:80]}") from e
+        print(f"[orchestrator] {source_id}: the no_values mark of {len(rows):,} catalogue row(s) could NOT be written "
+              f"({type(e).__name__}: {str(e)[:120]}) - tried again at the next derive", flush=True)
+        return
+    # an id without a catalogue row has no page that needs the mark; unreadable metadata stays owed, by name
+    done = got["changed"] + got["same"] + got["absent"]
+    _record_for_catalog_sync(got["changed"] + got["same"])
+    store.told_csv_no_numbers(done)
+    print(f"[orchestrator] {source_id}: no_values mark - {len(got['changed']):,} catalogue row(s) changed, "
+          f"{len(got['same']):,} right already, {len(got['absent']):,} without a row"
+          + (f", {len(got['unreadable']):,} NOT WRITTEN, metadata is not a JSON object: {got['unreadable'][:3]}"
+             if got["unreadable"] else ""), flush=True)
+
+
+def _book_no_numbers(store, source_id: str, out: dict, blob) -> None:
+    """After a derive, for a source whose CSVs leave marked cells out (econdl._resolve._EMPTY_VALUES_NOT_IN_CSV):
+    an id without a number goes to csv_no_numbers - never to csv_desktop_owed, a debt that nobody could pay - and its
+    catalogue row gets the mark; an id whose CSV with numbers was PUT loses the mark. The mark is taken away only when
+    the CSV went to the SERVED store: else the API would serve an older file. `out` is derive_and_put's answer or, after
+    a fence trip, its derive_partial."""
+    from econdl._resolve import _EMPTY_VALUES_NOT_IN_CSV             # noqa: PLC0415
+    if source_id not in _EMPTY_VALUES_NOT_IN_CSV:
+        return
+    none = {str(s): v for s, v in (out.get("no_numbers") or {}).items()}
+    if store is None:
+        if none:
+            print(f"[orchestrator] {source_id}: {len(none):,} id(s) without a published number and NO state store - NOT "
+                  f"BOOKED: {sorted(none)[:5]}", flush=True)
+        return
+    if none:
+        store.note_csv_no_numbers(source_id, [(s, v["word"], v["periods"], None, None) for s, v in sorted(none.items())])
+        store.clear_csv_desktop_owed(none)                           # an older debt of the id cannot be paid
+        print(f"[orchestrator] {source_id}: {len(none):,} id(s) without a published number booked in csv_no_numbers "
+              f"(no CSV written, nothing owed; e.g. {sorted(none)[:3]})", flush=True)
+    put = sorted({str(s) for s in (out.get("put_ids") or [])})
+    if put and _served_store(blob):
+        known = {r["series_id"] for r in store.csv_no_numbers(source_id)}
+        try:
+            from core import no_values                               # noqa: PLC0415
+            with _catalogue_ro() as con:
+                back = set(no_values.marked(con, put))
+        except UnitTimeout:
+            raise
+        except Exception as e:                                       # noqa: BLE001
+            # CANNOT TELL: every id of this derive is booked as "has a number", and the writer below looks at each row
+            print(f"[orchestrator] {source_id}: the catalogue marks could not be read ({type(e).__name__}: {str(e)[:100]})",
+                  flush=True)
+            back = set(put)
+        back |= known & set(put)
+        if back:
+            spans = out.get("csv_spans") or {}
+            store.note_csv_no_numbers(source_id, [(s, "", None, *(spans.get(s) or (None, None))) for s in sorted(back)])
+    _tell_catalogue(store, source_id)
+
+
 def _derive_changed_csvs(unit, res, blob, store=None):
     """Contract step 5 — CSV/parquet coherence (§5.7): re-derive the CSV of every
     series whose parquet changed this run.
@@ -2282,6 +2359,10 @@ def _derive_changed_csvs(unit, res, blob, store=None):
         # never counted as failed, never queued for retry, never recorded as derived.
         large = {str(k): int(v) for k, v in (out.get("deferred_large") or {}).items()}
         _book_csv_desktop_owed(store, unit.source_id, large)
+        # NO NUMBER IN ANY PERIOD: no CSV was written (a header without a row reads as a fault). Booked in a table of its
+        # own with a mark in the catalogue row, never queued (a retry gives the same answer), never a demotion.
+        no_numbers = dict(out.get("no_numbers") or {})
+        _book_no_numbers(store, unit.source_id, out, blob)
         # BUDGET-DEFERRED FLOW-GRAIN IDS GO THE SAME WAY (final-diff review, condition 2). On the
         # r2 backend the parquet a flow was merged into exists only on the runner that wrote it
         # (blob.write_table_atomic keeps a local copy), so a retry on a later runner raises
@@ -2331,7 +2412,7 @@ def _derive_changed_csvs(unit, res, blob, store=None):
         # the serving catalog while its fetcher had been live for weeks. Record what
         # we derived; the post-run catalog sync step upserts exactly these rows.
         _record_for_catalog_sync([s for s in ids if s not in set(failed) and s not in set(_repay_failed)
-                                  and s not in large])
+                                  and s not in large and s not in no_numbers])
         # Name the failures, bounded. "failed 7/24" alone costs a bisect to act on,
         # which is why such notes sit unfixed for weeks (same reason Tally now carries
         # structural_ids). The count stays authoritative; the elision is explicit.
@@ -2487,6 +2568,10 @@ def _derive_changed_csvs(unit, res, blob, store=None):
                 # the booking failed: QUEUE the ids just mapped (R1148 A4 - the fallback returned the
                 # empty pre-crash list, so they were in neither home)
                 _q = _ids
+        if not _mapped:
+            # NO ID FOR ANY CHANGED KEY: nothing can be queued. A fetcher with a build receipt reports the keys again only
+            # while that receipt is not on record.
+            _UNHOMED_SOURCES.add(unit.source_id)
         return _q, (f"csv_derive crashed ({len(_q)} of {len(changed)} changed series "
                     f"queued): " + repr(e))[:300], [], {s: _crash for s in _q}
 
@@ -2912,11 +2997,12 @@ def _drain_derive_and_book(unit, blob, store, _retry_ids, _budget) -> tuple:
         _big = {str(k): v for k, v in (_part.get("deferred_large") or {}).items()}
         # a too-large id keeps its own booking (reason and row count): listed as not derived too, the
         # flow rule below re-booked it "budget-deferred" with rows None (review R1254 item 5)
-        _out = {"failed": [s for s in _retry_ids if str(s) not in _done and str(s) not in _big],
-                "deferred_large": _big}
+        _none = dict(_part.get("no_numbers") or {})
+        _out = {"failed": [s for s in _retry_ids if str(s) not in _done and str(s) not in _big and str(s) not in _none],
+                "deferred_large": _big, "no_numbers": _none, "csv_spans": dict(_part.get("csv_spans") or {})}
         _tried_failed = set(str(s) for s in (_part.get("failed") or []))
         _reasons = dict(_part.get("failed_reasons") or {})
-        _reached = [s for s in _retry_ids if str(s) in _done or str(s) in _tried_failed or str(s) in _big]
+        _reached = [s for s in _retry_ids if str(s) in _done or str(s) in _tried_failed or str(s) in _big or str(s) in _none]
         print(f"[orchestrator] {unit.key}: csv retry drain exceeded its fence - {len(_done):,} "
               f"id(s) derived and cleared, {len(_out['failed']):,} kept as not derived",
               flush=True)
@@ -2926,6 +3012,9 @@ def _drain_derive_and_book(unit, blob, store, _retry_ids, _budget) -> tuple:
     _large_q = {str(k): int(v) for k, v in
                 (_out.get("deferred_large") or {}).items()}
     _book_csv_desktop_owed(store, unit.source_id, _large_q)
+    _none_q = set(str(s) for s in (_out.get("no_numbers") or {}))      # leaves the queue as a too-large id does
+    _book_no_numbers(store, unit.source_id, _out if not _fence_tripped else {**_out, "put_ids": sorted(_done)},
+                     blob if blob is not None else _resolve_blob())
     if _csv_misses(unit.source_id) == "desktop_owed":
         # (ilostat's R1144, ported into the drain when it moved out of run_once): every id that did not
         # derive - refailed, budget-deferred, or not reached before a fence trip - goes to csv_desktop_owed
@@ -2942,7 +3031,7 @@ def _drain_derive_and_book(unit, blob, store, _retry_ids, _budget) -> tuple:
     _cleared = [s for s in _retry_ids if s not in _refailed]
     if _cleared:
         store.clear_csv_retries(_cleared)
-        _record_for_catalog_sync([s for s in _cleared if s not in _large_q
+        _record_for_catalog_sync([s for s in _cleared if s not in _large_q and s not in _none_q
                                   and s not in set(str(x) for x in (_out.get("failed") or []))])
     # AN ATTEMPT IS COUNTED (review AR-413 O5). A refailure used to stay queued with attempts unchanged, so the
     # counter read 2 after 20 refailing fed_board drains, and csv_retries could not put a permanently failing
@@ -5081,6 +5170,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                     # (derive.py:585). Those ids are current: B3 pays their rows, and they are not booked.
                     _trip_put = {str(s) for s in ((getattr(_trip, "derive_partial", None) or {}).get("put_ids")
                                                   or [])}
+                    if getattr(_trip, "derive_partial", None):
+                        _book_no_numbers(store, unit.source_id, _trip.derive_partial,
+                                         blob if blob is not None else _resolve_blob())
                     if _trip_put and _owed_repay_on(unit.source_id):
                         _pay_owed_by_put(store, unit.source_id, _trip_put,
                                          blob if blob is not None else _resolve_blob())
@@ -5090,6 +5182,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                         csv_err = _fence_note
                         csv_failed = list(_fence_q)      # booking failed: queued, never in no home (R1149)
                         print(f"[orchestrator] {unit.key}: {csv_err}", flush=True)
+                    else:
+                        _unhomed = True                  # nothing is booked or queued: no build receipt
                 else:
                     _csv_fence_tripped = False
                 # THE HOLD IS NEVER SILENT (DESIGN_v2 §7): a source held by csv_misses_from says so on the unit,
@@ -5219,7 +5313,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                     if status == "ok":
                         status, ok = "partial", False
                     err_note = "; ".join(x for x in ((
-                        f"{UNHOMED_NOTE}: a changed id or key could not be booked (the state write failed), "
+                        f"{UNHOMED_NOTE}: a changed id or key is not booked (the state write failed, or the csv "
+                        f"phase stopped at the time fence or before the mapping), "
                         f"so the build is not confirmed and a later pass rebuilds"), err_note) if x)
             # last_obs_date must never regress (a run that wrote only some units can
             # report a lower max than what's already stored).
@@ -5240,6 +5335,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 last_success_utc=(now_utc() if ok else (us or {}).get("last_success_utc")),
                 last_attempt_utc=now_utc(), last_error=err_note)
             _record_build_receipt(store, unit, res, status, dry=dry, unhomed=_unhomed or _lost)
+            if getattr(res, "withdrawn_numbers", None) and not dry:
+                store.note_values_withdrawn(unit.source_id, res.withdrawn_numbers)
             if res.series_cursors:
                 # per-series freshness stands even on a csv-partial: the parquet
                 # holding these observations DID publish (§5.1 — freshness only
