@@ -330,11 +330,12 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
 # while a value differs, so a launcher change cannot merge without this step.
 # Reviewed: 2026-12-23, round 3 of the T0 switch review (all three files, every line), the text of main ee2856c6d.
 # Rounds 1 and 2 were not a full reading.
+# Reviewed: 2026-12-24, round 27 of the T0 switch review: all four files with the passes after T0 (B39, B43).
 LAUNCHER_REVIEWED = {
-    "run_local_heavy.ps1": "ffe57acff5a45e170340e723790e7ee9732108faa88e0a92bc29d8d880457e0b",
-    "cadence_decision.ps1": "cb067adbf72a07521be356c10d0353953446f9f3ba11fa5c067d8bf1aabbbff2",
+    "run_local_heavy.ps1": "a7bf9aacb5b156e519afd7425e4f3c9980eb0434737bfc2656031c074892a260",
+    "cadence_decision.ps1": "41a815b8aea1b1c3bfbd65660c74c1d6eaf1813126a2ab1082858f3fb06da3ac",
     "pass_priority.ps1": "a162790ce7689d73f17f2d0cfb7e9a3372f29ccfc0bcbd7f28df190fc8d5664e",
-    "desktop_pass_plan.ps1": "NOT REVIEWED YET (B39)",
+    "desktop_pass_plan.ps1": "ed230329945306cff9ed050ddab974e74bdfb20197f968f736e63e65d5228641",
 }
 
 
