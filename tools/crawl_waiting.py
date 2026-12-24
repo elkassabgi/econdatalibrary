@@ -59,7 +59,7 @@ CACHES = {"gus_dbw": {"_cache", "_tmp", "parts"}}
 # istat has a second writer in the store's folder, the updater. Its notes stay there and change every day.
 THE_UPDATERS = {"istat": re.compile(r"_rotation\.json|_new_files_\w+\.json|_catalogued_flows\.json")}
 KNOWN = {
-    "istat": r"_sliced_(done|unrecoverable|rows|gaps|tries)\.json",
+    "istat": r"_sliced_(done|unrecoverable|rows|gaps|tries|empty)\.json",
     "cbs_nl": r"_(modified|repull_\w+|accept_shrink|upstream_broken|probe_failures|title_failures|titles|round|schema_failures)"
               r"\.json|.+\.repull\.json|.+\.ckpt\.json|.+\.part\d+\.parquet",
     "gus_dbw": r"_checkpoint\.json|_refresh_state\.json|_publish_owed\.jsonl|_published\.jsonl|_\w*clear\w*\.jsonl?",
@@ -195,6 +195,23 @@ def wrong_base(source: str) -> list:
             if not os.path.exists(os.path.join(waiting, f"area_{a}.parquet"))]
 
 
+def shorter_in_store(source: str) -> list:
+    """istat: flows without a waiting file whose store file has fewer rows than the crawler wrote. Each is asked again whole."""
+    waiting, out = co.waiting_dir(source), []
+    rows = _json(os.path.join(waiting, "_sliced_rows.json"), {}) if source == "istat" else {}
+    if rows:
+        import pyarrow.parquet as pq
+    for flow, n in rows.items():
+        if os.path.exists(os.path.join(waiting, f"{flow}.parquet")):
+            continue
+        try:
+            if pq.read_metadata(os.path.join(co.store_dir(source), f"{flow}.parquet")).num_rows < n:
+                out.append(flow)
+        except Exception:                                        # noqa: BLE001 - not there or not readable: asked again too
+            out.append(flow)
+    return sorted(out)
+
+
 def make_due(waiting: str, areas: list) -> None:
     path = os.path.join(waiting, "_refresh_state.json")
     state = _json(path, {})
@@ -313,9 +330,9 @@ def prepare(source: str, move: list, not_done: set, renew: bool, apply: bool, aw
         path = os.path.join(waiting, "_sliced_done.json")
         gaps = _json(os.path.join(waiting, "_sliced_gaps.json"), {})
         done = set(_json(path, [])) - not_done
-        add = {n[:-8] for n in move} - done - not_done - set(gaps)
+        add = {n[:-8] for n in move} - done - set(gaps)      # mark_gaps has put not_done there
         _write(path, sorted(done | add))
-        print(f"  {len(add)} done mark(s) added; none for {len({n[:-8] for n in move} & (not_done | set(gaps)))} flow(s) with a "
+        print(f"  {len(add)} done mark(s) added; none for {len({n[:-8] for n in move} & set(gaps))} flow(s) with a "
               f"window that did not come")
     if redo:
         make_due(waiting, redo)
@@ -323,15 +340,15 @@ def prepare(source: str, move: list, not_done: set, renew: bool, apply: bool, aw
         os.makedirs(os.path.dirname(receipts()), exist_ok=True)
         with open(receipts(), "a", encoding="utf-8"):            # "a": a line that came in the meantime stays
             pass
-    finish(source, sums, len(moved))
+    finish(source, sums, len(moved), sums_of(waiting, files_below(waiting, marks_of(source, waiting))))
     print(f"PREPARED. The crawler of {source} writes into {waiting} from its next start; nothing is sent from there until "
           f"the switch")
 
 
-def finish(source: str, sums: dict, moved: int) -> None:
+def finish(source: str, sums: dict, moved: int, as_prepared: "dict | None") -> None:
+    """`as_prepared`: the sums of the marks in the waiting folder before a crawler worked there; None = nobody knows."""
     waiting = co.waiting_dir(source)
-    _write(os.path.join(waiting, co.PREPARED), {"utc": _now(), "marks": sums, "moved": moved,
-                                                "waiting": sums_of(waiting, files_below(waiting, marks_of(source, waiting)))})
+    _write(os.path.join(waiting, co.PREPARED), {"utc": _now(), "marks": sums, "moved": moved, "waiting": as_prepared})
     for path in (os.path.join(waiting, co.PREPARING), co.not_prepared_mark(source)):
         try:
             os.remove(path)
@@ -352,7 +369,8 @@ def restore_mark(source: str, apply: bool) -> None:
         print("DRY RUN. Nothing was changed; --apply does it")
         return
     moved = os.path.join(waiting, MOVED)
-    finish(source, sums_of(store, files_below(store, marks_of(source))), len(_json(moved, {})))
+    # None: the crawler has worked here, so newer_marks() must go on comparing with the store
+    finish(source, sums_of(store, files_below(store, marks_of(source))), len(_json(moved, {})), None)
     if os.path.exists(moved):                                    # the day since when sending is closed stays the old one
         when = os.path.getmtime(moved)
         os.utime(os.path.join(waiting, co.PREPARED), (when, when))
@@ -376,6 +394,10 @@ def check(source: str) -> int:
         print("  " + b)
     print(f"{source}: " + (f"STOP, {len(bad)} difference(s) since {rec['utc']}" if bad else
                            f"OK, {len(now)} mark(s) in the store as at {rec['utc']}, {rec['moved']} moved file(s) in place"))
+    again = shorter_in_store(source)
+    if again:
+        print(f"  to know, no fault: {len(again)} flow(s) have fewer rows in the store than the crawler wrote, or no file, and are "
+              f"asked again whole: {', '.join(again[:20])}")
     return 1 if bad else 0
 
 

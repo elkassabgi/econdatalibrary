@@ -135,6 +135,62 @@ def rig(tmp_path, monkeypatch):
     m._DEAD_HOSTS.clear(), m._DIMS_CACHE.clear(), m._CL_CACHE.clear()
 
 
+# ------------------------------------------------------------------ a file that is lost, and an empty answer
+
+def _flow_file(rig, flow, n):
+    m.pq.write_table(m.pa.table({"series_key": ["k"] * n, "obs_date": [m.dt.date(2000 + i, 12, 31) for i in range(n)],
+                                 "value": [1.0] * n}), str(rig.out / f"{flow}.parquet"))
+
+
+@pytest.mark.parametrize("file", ["none", "short", "not readable", "not readable, with gaps"])
+def test_a_lost_file_and_an_empty_answer_are_settled_after_one_try(rig, capsys, file):
+    """A record of 35 rows without its file is asked again. ISTAT has nothing now: that is an answer, not a loss for ever."""
+    rig.server(["A"])
+    (rig.out / "_sliced_rows.json").write_text('{"A": 35}')
+    (rig.out / "_sliced_done.json").write_text('["A"]')
+    if file == "short":
+        _flow_file(rig, "A", 31)
+    elif file != "none":
+        if file.endswith("gaps"):
+            (rig.out / "_sliced_gaps.json").write_text('{"A": {"windows": ["x"], "tries": 1, "last": "2020-01-01T00:00:00"}}')
+        (rig.out / "A.parquet").write_bytes(b"PAR1 cut")
+    before = (rig.out / "A.parquet").read_bytes() if file != "none" else None
+    pulls = []
+    rig.mp.setattr(m, "pull_flow", lambda flow, max_size=0: (pulls.append(flow["id"]), m._GAPS.clear(), ({}, "all", "d"))[2])
+    assert rig.run() == "done" and rig.run() == "done"
+    assert pulls == ["A"], "asked once, not in each run"
+    assert "there WAS a file (35 rows" in capsys.readouterr().out
+    assert json.loads((rig.out / "_sliced_rows.json").read_text()) == {"A": 35}, "it keeps a short file out of the store"
+    assert before is None or (rig.out / "A.parquet").read_bytes() == before
+    rig.mp.setattr(m, "pull_flow", lambda flow, max_size=0: ({("k", m.dt.date(2020, 12, 31)): 1.0}, "all", "d"))
+    rig.run("--only", "A")                                                  # a person asks, and it has data again
+    assert json.loads((rig.out / "_sliced_empty.json").read_text()) == {}
+
+
+def test_an_empty_answer_with_a_window_missing_settles_nothing_for_a_lost_file(rig):
+    rig.server(["A"])
+    (rig.out / "_sliced_rows.json").write_text('{"A": 35}')
+    pulls = []
+
+    def pull(flow, max_size=0):
+        pulls.append(flow["id"])
+        m._GAPS[:] = ["2003: refused"]
+        return {}, "years", "d"
+    rig.mp.setattr(m, "pull_flow", pull)
+    assert rig.run() == "done" and rig.run() == "done"
+    assert pulls == ["A", "A"] and rig.tries()["A"]["n"] == 2 and not (rig.out / "_sliced_empty.json").exists()
+
+
+def test_a_file_with_gaps_that_gets_an_empty_answer_waits_for_its_next_turn(rig):
+    rig.server(["A"])
+    _flow_file(rig, "A", 3)
+    (rig.out / "_sliced_gaps.json").write_text('{"A": {"windows": ["2003: timeout"], "tries": 1, "last": "2020-01-01T00:00:00"}}')
+    pulls = []
+    rig.mp.setattr(m, "pull_flow", lambda flow, max_size=0: (pulls.append(flow["id"]), m._GAPS.clear(), ({}, "all", "d"))[2])
+    assert rig.run() == "done" and rig.run() == "done"
+    assert pulls == ["A"] and json.loads((rig.out / "_sliced_gaps.json").read_text())["A"]["tries"] == 2
+
+
 # ------------------------------------------------------------------ the closed time
 
 def test_a_closed_time_is_waited_out_and_the_work_goes_on_behind_what_was_tried(rig, capsys):

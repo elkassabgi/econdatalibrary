@@ -251,6 +251,10 @@ def test_a_lost_mark_is_written_again_and_the_newer_marks_stay(rig, source, caps
         assert set(R.owed_areas(str(w))[0]) == {"1"}
     with pytest.raises(SystemExit, match="REFUSED"):
         rig.run("restore-mark", source, "--apply")
+    now = listing(w)
+    with pytest.raises(SystemExit, match="REFUSED"):                        # the newer marks are still the newer ones
+        rig.run("prepare", source, "--renew", "--apply")
+    assert listing(w) == now
 
 
 def test_renew_after_the_crawler_worked_names_the_newer_marks_and_wants_a_second_switch(rig, capsys):
@@ -479,6 +483,18 @@ def test_the_record_of_the_crawler_is_not_held_against_the_stores_file(rig):
     os.remove(s / "1_1_A.parquet")
     assert m.is_incomplete("1_1_A", {"1_1_A"}, rows, {}), "a record of rows and no file is a loss, not an empty flow"
     assert not m.is_incomplete("9_9_EMPTY", {"9_9_EMPTY"}, rows, {})
+
+
+def test_check_counts_the_istat_flows_that_are_asked_again_whole(rig, capsys):
+    s = rig.store("istat")
+    note(s / "_sliced_rows.json", {"SHORT": 35, "LIKE": 3, "LONGER": 2, "GONE": 5, "WAITS": 9})
+    for f in ("SHORT", "LIKE", "LONGER", "WAITS"):
+        parquet(s / f"{f}.parquet", n=3)
+    rig.run("prepare", "istat", "--apply")
+    parquet(rig.waiting("istat") / "WAITS.parquet", n=9)
+    capsys.readouterr()
+    assert rig.run("check", "istat") == 0, "it is no fault"
+    assert "2 flow(s) have fewer rows" in (said := capsys.readouterr().out) and "GONE, SHORT" in said
 
 
 def test_no_mark_of_istat_goes_into_the_store_after_a_preparation_in_its_run(rig):

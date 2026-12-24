@@ -110,6 +110,7 @@ ROWS_FILE   = "_sliced_rows.json"    # in OUT_DIR: {flow id: rows this crawler w
 TMP_SUFFIX  = ".crawl.tmp"           # only this crawler writes names that end so; the updater's end otherwise
 GAPS_FILE   = "_sliced_gaps.json"    # in OUT_DIR: {flow id: the windows that gave no answer when its file was made}
 GAP_WAIT_D  = 7                      # such a flow is asked again after this many days x its tries (at most 28 days)
+EMPTY_FILE  = "_sliced_empty.json"   # in OUT_DIR: {flow id: ...}: its file is lost or broken, and ISTAT answered 0 rows
 TRIES_FILE  = "_sliced_tries.json"   # in OUT_DIR: {flow id: {n, last}} of the flows that were tried and gave no file
 TMP_OLD_S   = 3600                  # a temporary file untouched for this long is of a run that was cut
 
@@ -1071,13 +1072,15 @@ def _save_json(path: str, obj):
     os.replace(tmp, path)
 
 
-def is_incomplete(flow_id: str, done: set, rows: dict, gaps: dict) -> bool:
+def is_incomplete(flow_id: str, done: set, rows: dict, gaps: dict, empty: "dict | None" = None) -> bool:
     """A flow is incomplete if it has no parquet and no done mark, or if its parquet is broken: a done mark does not
     count then, because an earlier start could give it to a broken file. (A flow with a done mark and no file is one that
     ISTAT answered with no observations.) A whole file with gaps is asked again when its wait is over."""
     state = file_state(flow_id, rows)
     if state == "whole":
         return flow_id in gaps and gap_due(gaps[flow_id])
+    if flow_id in done and flow_id in (empty or {}):
+        return False                             # it was asked again after the loss, and ISTAT has nothing now
     # A record of rows says that there WAS a file: with it, "no file" is a loss and not an empty flow.
     return state == "broken" or flow_id not in done or flow_id in rows
 
@@ -1375,6 +1378,7 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
     unrec = _load_json(UNREC_PATH, {})
     rows  = _load_json(os.path.join(OUT_DIR, ROWS_FILE), {})
     gaps  = _load_json(os.path.join(OUT_DIR, GAPS_FILE), {})
+    empty = _load_json(os.path.join(OUT_DIR, EMPTY_FILE), {})
     tries = _load_json(tries_path, {})
     if not isinstance(tries, dict):
         tries = {}
@@ -1406,7 +1410,7 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
                 "(both down/erroring).")
             return not _RESIDENT
         flows = [f for f in catalog_flows
-                 if is_incomplete(f["id"], done, rows, gaps)]
+                 if is_incomplete(f["id"], done, rows, gaps, empty)]
         log(f"Incomplete (no whole parquet yet, not done; or gaps to ask again): {len(flows)} flows; "
             f"{len(gaps)} flow(s) have gaps; {sum(f['id'] in tries for f in flows)} were tried before")
 
@@ -1437,7 +1441,7 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
         log(f"[{idx}/{n_flows}] {fid}  [{flow.get('name','')[:54]}]" + (f"  (tried {before}x)" if before else ""))
 
         # Resumability for the full run: skip if already present (unless --only).
-        if not only_ids and not is_incomplete(fid, done, rows, gaps):
+        if not only_ids and not is_incomplete(fid, done, rows, gaps, empty):
             log(f"  already present, skipping")
             if fid not in gaps:
                 done.add(fid)
@@ -1515,13 +1519,29 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
             n_unrec += 1
             continue
 
+        held = "whole" if store else file_state(fid, rows)
+        lost = held == "broken" or (held == "missing" and fid in rows)
+        if lost and _GAPS:
+            log(f"  {fid}: 0 obs, but {len(_GAPS)} window(s) gave no answer and there was a file: NOT done, asked again later")
+            n_deferred += 1
+            continue
         if tries.pop(fid, None) is not None:
             _save_json(tries_path, tries)       # it answered; a file with gaps has its own count (note_gaps)
         if not store:
             # method != none but no obs: the flow is genuinely empty. Record so
             # the watcher doesn't keep retrying, but don't write an empty file.
             log(f"  {fid}: 0 obs (method {method}) -- flow empty, marking done")
-            done.add(fid)
+            crawl_out.still("istat")
+            if lost:
+                # Its own mark. The record of rows stays: it keeps a file that is too short out of the store.
+                log(f"  {fid}: there WAS a file ({rows.get(fid, 'unknown')} rows by the record; now {held}). ISTAT gives nothing "
+                    f"for it now. This is no proof that the data is gone: what is in the store stays, and it is not asked again")
+                empty[fid] = {"rows": rows.get(fid), "file": held, "utc": dt.datetime.fromtimestamp(
+                    time.time(), dt.timezone.utc).isoformat(timespec="seconds")}
+                _save_json(os.path.join(OUT_DIR, EMPTY_FILE), empty)
+            note_gaps(fid, gaps, None)               # a file with gaps waits for its next turn, it is not the next one again
+            if lost or fid not in gaps:
+                done.add(fid)
             unrec.pop(fid, None)
             _save_json(DONE_PATH, sorted(done))
             n_completed += 1
@@ -1537,6 +1557,8 @@ def _work(only_ids: set, list_only: bool, max_size: int) -> bool:
                 + (f"; and {len(missing) - 40} more" if len(missing) > 40 else "")
                 + (f" ({kept:,} rows kept from the older file)" if kept else "") + "; NOT done, asked again later")
         n = write_flow(fid, store)
+        if empty.pop(fid, None) is not None:
+            _save_json(os.path.join(OUT_DIR, EMPTY_FILE), empty)
         if not missing and gaps.pop(fid, None) is not None:
             _save_json(os.path.join(OUT_DIR, GAPS_FILE), gaps)
             log(f"  {fid}: the gaps are closed")
