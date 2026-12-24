@@ -1,7 +1,11 @@
 """eurostat: a ticket ("your request is queued") is not a broken table (2026-12-24).
 
 WHAT WAS WRONG. Eurostat answers some requests with HTTP 200 and a SOAP envelope that says SUBMITTED. The fetcher booked
-the table as structural and waited up to 16 days. 509 public tables stood as structural that day (how many by a ticket: not recorded).
+the table as structural and it waited up to 16 days. 521 tables stood as structural that day, 509 of them public, and no
+row said why.
+
+NOW. run_giant goes on and asks such a table again at the end of the pass; still queued, it waits 12 hours, never longer.
+Each failure keeps its reason, and the failures without one are forgotten once.
 
 Nothing goes to the network: the publisher is a function."""
 import datetime as dt
@@ -19,63 +23,112 @@ TICKET = (b'<?xml version="1.0" encoding="UTF-8" ?>\n<env:Envelope xmlns:env="ht
           b'<processingTime>77</processingTime><queued><id>127c1931-1f54-4c72-af38-5f74ff4685d0</id>'
           b'<status>SUBMITTED</status></queued></ns0:syncResponse></env:Body></env:Envelope>')
 CSV = b"DATAFLOW,LAST UPDATE,freq,geo,TIME_PERIOD,OBS_VALUE,OBS_FLAG\nESTAT:AA(1.0),20/12/26 23:00:00,A,FR,2026,3.0,\n"
+FAULT = b"<?xml version='1.0'?><S:Fault><faultcode>150</faultcode><faultstring>Dataset not found</faultstring></S:Fault>"
+LARGE = eurostat.WHOLE_MAX_VALUES + 1                                  # large: only the newest year is asked
+
+
+class Clock:
+    """time.time and time.sleep of _giant: a sleep moves the clock."""
+    def __init__(self):
+        self.now, self.sleeps = 1000.0, []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, s):
+        self.now += s
+        self.sleeps.append(s)
 
 
 @pytest.fixture
 def eu(tmp_path, monkeypatch):
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
     monkeypatch.setattr(config, "source_dir", lambda s: str(tmp_path))
-    waits = []
-    monkeypatch.setattr(_giant.time, "sleep", waits.append)
-    size = eurostat.WHOLE_MAX_VALUES + 1                               # large: only the newest year is asked
+    clock = Clock()
+    monkeypatch.setattr(_giant, "_clock", clock)
+    monkeypatch.setattr(_giant.time, "sleep", clock.sleep)
     monkeypatch.setattr(eurostat, "fetch_catalog", lambda: {
-        f: {"vintage": "20.12.2026", "filename": f.upper() + ".parquet", "end": "2026", "values": size} for f in run.flows})
+        f: {"vintage": "20.12.2026", "filename": f.upper() + ".parquet", "end": "2026", "values": run.size} for f in run.answers})
+
+    def get(url, accept, timeout, seen=None, **kw):
+        f = url.split("/data/")[1].split("/")[0].split("?")[0].lower()
+        run.asked.append((f, "tail" if "startPeriod=" in url else "whole", clock.now))
+        seen["status"] = 200
+        left = run.answers[f]
+        return left.pop(0) if len(left) > 1 else left[0]
+    monkeypatch.setattr(eurostat, "http_get", get)
 
     class Unit:
         source_id, unit_id, config, out_paths = "eurostat", "_all", {}, [str(tmp_path)]
 
-    def run(*answers, flows=("aa",)):
-        run.flows, run.asked, left = flows, [], list(answers)
-
-        def get(url, accept, timeout, seen=None, **kw):
-            run.asked.append(url)
-            seen["status"] = 200
-            return left.pop(0) if len(left) > 1 else left[0]
-        monkeypatch.setattr(eurostat, "http_get", get)
-        for f in flows:
+    def run(size=LARGE, rows=None, **answers):
+        run.answers, run.asked, run.size = {f: list(a) for f, a in answers.items()}, [], size
+        for f in answers:
             pq.write_table(pa.table({"series_key": ["freq=A:geo=FR"], "obs_date": pa.array([dt.date(2025, 12, 31)], pa.date32()),
                                      "value": [2.0]}), tmp_path / f"{f.upper()}.parquet")
-        _giant.save_state(str(tmp_path), {f: {"status": "ok", "vintage": "01.12.2026", "last_obs_date": "2025-12-31"} for f in flows})
+        old = {"status": "ok", "vintage": "01.12.2026", "last_obs_date": "2025-12-31"}
+        _giant.save_state(str(tmp_path), {f: (rows or {}).get(f, old) for f in answers})
         res = eurostat._run(Unit())
         return res, _giant.load_state(str(tmp_path))
-    run.waits, run.dir = waits, tmp_path
+    run.clock, run.unit = clock, Unit
+    run.values = lambda f: [r["value"] for r in pq.read_table(tmp_path / f"{f.upper()}.parquet").to_pylist()]
     return run
 
 
-def test_the_data_that_comes_after_a_ticket_is_merged(eu, capsys):
-    res, state = eu(TICKET, TICKET, CSV)
-    assert res.status == "ok" and state["aa"]["status"] == "ok" and state["aa"]["vintage"] == "20.12.2026"
-    assert [r["value"] for r in pq.read_table(eu.dir / "AA.parquet").to_pylist()] == [2.0, 3.0]
-    assert len(eu.asked) == 3 and len(set(eu.asked)) == 1              # the same request each time
-    assert [w for w in eu.waits if w >= 5] == [5, 10]
-    assert "queued by Eurostat, asked again: 1 tables, 15 s of pauses" in capsys.readouterr().out
+def test_a_queued_table_comes_at_the_end_of_the_pass(eu, capsys):
+    res, state = eu(aa=[TICKET, CSV], bb=[CSV])
+    assert [f for f, _w, _t in eu.asked] == ["aa", "bb", "aa"]
+    assert eu.asked[2][2] - eu.asked[0][2] >= _giant.QUEUED_WAITS[0]
+    assert res.status == "ok" and eu.values("aa") == [2.0, 3.0]
+    assert state["aa"]["status"] == "ok" and state["aa"]["vintage"] == "20.12.2026"
+    assert not set(state["aa"]) & set(_giant._FAILURE_KEYS)
+    assert sorted(res.changed_keys) == ["aa", "bb"]
+    assert "asked again at the end of the pass: 1 flow(s); 0 still without data" in capsys.readouterr().out
 
 
-def test_a_ticket_that_stays_is_a_passing_failure_with_its_name(eu):
-    res, state = eu(TICKET)
+def test_a_table_that_stays_queued_waits_12_hours_each_time(eu):
+    old = {"status": "transient_fail", "vintage": "01.12.2026", "fail_kind": "queued", "fails": 1, "error": "x",
+           "failed_at": "2026-12-01T00:00:00+00:00"}
+    res, state = eu(rows={"aa": old}, aa=[TICKET], bb=[CSV])
     assert res.status == "partial" and "aa" in res.error and "queued" in res.error
-    assert state["aa"]["status"] == "transient_fail" and state["aa"]["vintage"] == "01.12.2026"
-    assert len(eu.asked) == 1 + len(eurostat.QUEUE_PAUSES)
+    row = state["aa"]
+    assert (row["status"], row["fail_kind"], row["fails"], row["vintage"]) == ("transient_fail", "queued", 1, "01.12.2026")
+    assert "queued" in row["error"] and _giant._backoff(row) == dt.timedelta(hours=12)
+    assert len([a for a in eu.asked if a[0] == "aa"]) == 1 + len(_giant.QUEUED_WAITS)
 
 
-def test_many_tickets_cannot_use_up_the_pass(eu):
-    flows = tuple(f"t{i:02d}" for i in range(20))
-    eu(TICKET, flows=flows)
-    assert 0 < sum(w for w in eu.waits if w >= 5) <= eurostat.QUEUE_SECONDS_PER_PASS
-    assert len(eu.asked) >= len(flows)                                 # each table is still asked
+def test_many_queued_tables_do_not_add_their_waits(eu):
+    eu(**{f"t{i:02d}": [TICKET, CSV] for i in range(30)})
+    assert len(eu.asked) == 60
+    assert sum(s for s in eu.clock.sleeps if s > eurostat.RATE) <= sum(_giant.QUEUED_WAITS)
 
 
-def test_another_xml_answer_is_still_a_break():
-    error = b"<?xml version='1.0'?><Error>Dataset not found</Error>"
-    assert eurostat._table("aa", error) == (None, "structural")
-    assert not any(eurostat._is_queued(x) for x in (error, CSV, None, b""))
+def test_a_queued_whole_dataset_is_asked_whole_again_and_then_the_newest_year(eu):
+    eu(size=2, aa=[TICKET, CSV])
+    assert [w for _f, w, _t in eu.asked] == ["whole", "whole"]
+    _res, state = eu(size=2, aa=[TICKET, TICKET, CSV])
+    assert [w for _f, w, _t in eu.asked] == ["whole", "whole", "tail"] and state["aa"]["status"] == "ok"
+
+
+def test_a_real_break_stays_a_break_and_keeps_its_reason(eu):
+    _res, state = eu(aa=[FAULT], bb=[CSV])
+    assert state["aa"]["status"] == "definitive_fail" and state["aa"]["error"] == "HTTP 200, no table: Dataset not found"
+    assert not any(eurostat._is_queued(x) for x in (FAULT, CSV, None, b""))
+
+
+def test_failures_without_a_reason_are_forgotten_once(eu, capsys):
+    bad = {"status": "definitive_fail", "vintage": "01.12.2026", "fail_kind": "structural", "fails": 4, "failed_at": "2099-01-01T00:00:00+00:00"}
+    tables = {f"t{i:02d}": [CSV] for i in range(30)}                    # more than one retry slice, and all of them backed off
+    rows = {**{f: bad for f in tables}, "known": {**bad, "error": "HTTP 404"}}
+    _res, state = eu(rows=rows, known=[CSV], **tables)
+    assert "ONCE: 30 flow(s) had failed with no reason on record" in capsys.readouterr().out
+    assert {state[f]["status"] for f in tables} == {"ok"}
+    assert state["known"]["error"] == "HTTP 404" and state["known"]["fails"] == 4
+    eurostat._run(eu.unit())
+    assert "ONCE:" not in capsys.readouterr().out
+
+
+def test_a_forgotten_failure_that_fails_again_counts_as_the_first(eu):
+    bad = {"status": "definitive_fail", "vintage": "20.12.2026", "fail_kind": "structural", "fails": 4, "failed_at": "2099-01-01T00:00:00+00:00"}
+    _res, state = eu(rows={"aa": bad}, aa=[FAULT], bb=[CSV])
+    assert state["aa"]["fails"] == 1 and state["aa"]["status"] == "definitive_fail" and state["aa"]["error"]

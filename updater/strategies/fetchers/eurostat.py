@@ -41,6 +41,7 @@ import gzip
 import io
 import json
 import os
+import re
 import sys
 import time
 
@@ -86,9 +87,8 @@ WHOLE_FILE, LANE_FILE = "_whole.json", "_lane_whole.json"     # {code: {"vintage
 WHOLE_MINUTES = 15                    # no new request for a whole dataset after this time of the pass; the unit has a hard limit of 45 minutes
 WHOLE_TIMEOUT = 180                   # seconds, one try; then the newest year
 _WHOLE: dict = {"left": 0, "until": 0.0, "read": {}, "tail_only": []}       # this pass; reset by _run
-QUEUE_PAUSES = (5, 10, 20, 40)        # seconds before each new request for a table that Eurostat has queued, see _ask
-QUEUE_SECONDS_PER_PASS = 600          # all these pauses of one pass together
-_QUEUE: dict = {"left": QUEUE_SECONDS_PER_PASS, "tables": []}                                    # this pass; reset by _run
+QUEUED_WHOLE = 2                      # so many tickets for a whole dataset, then the newest year is asked
+_TICKETS: dict = {}                                                         # this pass: flow -> tickets for its whole dataset; reset by _run
 CSV_ACCEPT = "text/html,*/*"   # Eurostat ignores Accept; format is in the query
 RATE = 1.0
 TIMEOUT = 600
@@ -389,23 +389,25 @@ def _is_queued(content) -> bool:
 def _ask(flow_id, params, session, timeout=None, **kw):
     """(body or None, the HTTP status of the answer).
 
-    A TICKET IS NOT A BROKEN TABLE. For a larger table Eurostat can answer that it has queued the request. The same request
-    a little later gives the data (2026-12-24: sts_intv_m and sts_inppnd_q, a ticket first, the CSV 20 s later). The
-    ticket was booked as structural, one try, then a back-off of up to 16 days: on 2026-12-24 521 tables stood as structural,
-    509 of them public (nobody recorded how many by a ticket). So wait and ask again. When it still does not come, that is a passing failure."""
-    for pause in (*QUEUE_PAUSES, None):
-        seen: dict = {}
-        content = http_get(DATA_URL.format(code=flow_id) + params, CSV_ACCEPT, timeout or TIMEOUT, rate=RATE, session=session,
-                           seen=seen, **kw)
-        if not _is_queued(content):
-            return content, seen.get("status")
-        if flow_id not in _QUEUE["tables"]:
-            _QUEUE["tables"].append(flow_id)
-        if pause is None or pause > _QUEUE["left"]:
-            break
-        _QUEUE["left"] -= pause
-        time.sleep(pause)
-    raise TransientError(f"{flow_id}: Eurostat queued the request and did not give the data in this pass")
+    A TICKET IS NOT A BROKEN TABLE. Eurostat can answer that it has queued the request. The same request a little later gives
+    the data (2026-12-24: sts_intv_m, sts_inppnd_q and ei_isin_m, a ticket first, the CSV about 20 s later). The ticket was
+    booked as structural, and the flow then waited up to 16 days. _giant.Queued: run_giant goes on with the other flows
+    and asks this one again at the end of the pass."""
+    seen: dict = {}
+    content = http_get(DATA_URL.format(code=flow_id) + params, CSV_ACCEPT, timeout or TIMEOUT, rate=RATE, session=session,
+                       seen=seen, **kw)
+    if _is_queued(content):
+        raise _giant.Queued(f"{flow_id}: Eurostat queued the request, no data yet")
+    return content, seen.get("status")
+
+
+def _why(content, code) -> str:
+    """One line for the state row: what Eurostat answered instead of a table."""
+    if content is None:
+        return f"HTTP {code}" if code else "no answer body"
+    text = content[:3000].decode("utf-8", "replace")
+    fault = re.search(r"<faultstring>(.*?)</faultstring>", text, re.S)
+    return f"HTTP {code or 200}, no table: " + " ".join((fault.group(1) if fault else text).split())[:140]
 
 
 def _release_of(content) -> "_dt.date | None":
@@ -451,12 +453,19 @@ def fetch_flow(flow_id, meta, since, session):
     ({"why": text}, "structural") for a refusal that can be explained."""
     tail = _since_param(since)
     values = meta.get("values") or 0
-    if tail and 0 < values <= min(WHOLE_MAX_VALUES, _WHOLE["left"]) and time.monotonic() < _WHOLE["until"]:
-        _WHOLE["left"] -= values
+    asked = _TICKETS.get(flow_id, 0)        # its whole dataset is queued since an earlier ask of this pass: the budget has it already
+    if tail and (0 < asked < QUEUED_WHOLE or not asked and 0 < values <= min(WHOLE_MAX_VALUES, _WHOLE["left"]) and time.monotonic() < _WHOLE["until"]):
+        if not asked:
+            _WHOLE["left"] -= values
         content = None
         try:
             content = _ask(flow_id, "&compressed=true", session, timeout=WHOLE_TIMEOUT, retries=1)[0]
             table, status = _table(flow_id, content)
+        except _giant.Queued:
+            _TICKETS[flow_id] = asked + 1
+            if asked + 1 < QUEUED_WHOLE:
+                raise
+            table, status = None, "queued"
         except TransientError as e:
             table, status = None, str(e)[-60:]
         if status == "ok":
@@ -467,7 +476,7 @@ def fetch_flow(flow_id, meta, since, session):
             _book_whole(flow_id, meta, table, content)
             return table, status
         print(f"[eurostat] {flow_id}: the whole dataset did not come ({status}); asking from the newest year", flush=True)
-    if tail:
+    if tail and flow_id not in _WHOLE["tail_only"]:
         _WHOLE["tail_only"].append(flow_id)
     content, code = _ask(flow_id, tail, session)
     if content is None and code == 400 and tail:
@@ -477,7 +486,7 @@ def fetch_flow(flow_id, meta, since, session):
         return {"why": f"Eurostat refuses the period filter (HTTP 400): its catalogue says the data end "
                        f"{meta.get('end') or 'unknown'}, our store holds data to {since}"}, "structural"
     if content is not None or code != 413 or not tail:
-        return _table(flow_id, content)
+        return _table(flow_id, content, code)
     # 413: THE FILTER IS WHAT EUROSTAT REFUSES, NOT THE DATASET. Its 5,000,000-row limit is judged on the full
     # cube of a FILTERED extraction, and startPeriod does not make that cube smaller. Measured 2026-12-23
     # on ef_mp_soil, ef_lsk_main and ef_mp_mne: with &startPeriod=2020 HTTP 413 "EXTRACTION_TOO_BIG ...
@@ -494,23 +503,23 @@ def fetch_flow(flow_id, meta, since, session):
         return {"rows": values}, "too_big"
     print(f"[eurostat] {flow_id}: the request from {tail.rsplit('=', 1)[1]} was refused (HTTP 413); asking "
           f"for the whole dataset", flush=True)
-    content = _ask(flow_id, "&compressed=true", session)[0]
-    table, status = _table(flow_id, content)
+    content, code = _ask(flow_id, "&compressed=true", session)
+    table, status = _table(flow_id, content, code)
     if status == "ok":
         _WHOLE["tail_only"].remove(flow_id)
         _book_whole(flow_id, meta, table, content)
     return table, status
 
 
-def _table(flow_id, content):
-    """One answer's body as (table, status)."""
+def _table(flow_id, content, code=None):
+    """One answer's body as (table, status), or ({"why": text}, "structural")."""
     if content is None:
         # hard 4xx/404 on the data endpoint for a code the TOC lists = structural
-        return None, "structural"
+        return {"why": _why(content, code)}, "structural"
     head = content[:64].lstrip()
     if head.startswith(b"<"):
         # Eurostat returned an XML error doc instead of CSV -> structural for this flow.
-        return None, "structural"
+        return {"why": _why(content, code)}, "structural"
     try:
         keys, dates, vals = _parse_csv(content)
     except TooBigForRunner as e:
@@ -520,7 +529,7 @@ def _table(flow_id, content):
         return {"rows": e.rows}, "too_big"
     if keys is None:
         # CSV header missing required columns from a non-trivial body
-        return (None, "structural") if len(content) > 200 else (None, "empty")
+        return ({"why": "the CSV header has no column that we need"}, "structural") if len(content) > 200 else (None, "empty")
     if not keys:
         # 200 with a body but no usable rows in the requested tail = quiet flow.
         return None, "empty"
@@ -725,15 +734,21 @@ def _take_lane(catalog: dict) -> dict:
     return catalog
 
 
+def _catalog_for_the_pass() -> dict:
+    """What the lane has read is done; then, once, the failures without a reason (521 on 2026-12-24, the queued ones among
+    them) are asked again."""
+    catalog = _take_lane(fetch_catalog())
+    if catalog:
+        _giant.forget_unexplained(config.source_dir("eurostat"), "eurostat")
+    return catalog
+
+
 def _run(unit) -> Result:
     _WHOLE.update(left=WHOLE_VALUES_PER_PASS, until=time.monotonic() + WHOLE_MINUTES * 60, read={}, tail_only=[])
-    _QUEUE.update(left=QUEUE_SECONDS_PER_PASS, tables=[])
+    _TICKETS.clear()
     try:
         return _run_flows(unit)
     finally:
-        if _QUEUE["tables"]:
-            print(f"[eurostat] queued by Eurostat, asked again: {len(_QUEUE['tables'])} tables, "
-                  f"{QUEUE_SECONDS_PER_PASS - _QUEUE['left']:.0f} s of pauses", flush=True)
         _save_whole()
 
 
@@ -762,7 +777,7 @@ def _run_flows(unit) -> Result:
     # every merging tick booked `full_rederive_owed` for the whole source (R882).
     return _giant.run_giant(
         unit, source="eurostat",
-        fetch_catalog=lambda: _take_lane(fetch_catalog()), fetch_flow=fetch_flow,
+        fetch_catalog=_catalog_for_the_pass, fetch_flow=fetch_flow,
         csv_accept=CSV_ACCEPT, rate=RATE, timeout=TIMEOUT,
         report_changed_flows=True,
         # bounded_merge: a flow's merge must not materialise the flow's whole stored parquet.

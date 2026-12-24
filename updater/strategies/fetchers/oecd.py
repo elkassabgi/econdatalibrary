@@ -323,12 +323,13 @@ def fetch_flow(flow_id, meta, since, session):
     url = (f"{meta['root']}/rest/data/"
            f"{meta['agency']},{meta['id']},{meta['version']}/all"
            f"?dimensionAtObservation=AllDimensions" + _since_param(since))
-    content = http_get(url, CSV_ACCEPT, TIMEOUT, retries=meta.get("retries", 4), rate=RATE, session=session)
+    seen: dict = {}
+    content = http_get(url, CSV_ACCEPT, TIMEOUT, retries=meta.get("retries", 4), rate=RATE, session=session, seen=seen)
     if content is None:
         # Hard failure on /all. The full ingest falls back to REF_AREA/COUNTERPART
         # splitting for giant flows; here we mark transient so the flow is reselected
         # (a split-fetch path can be added without changing the contract).
-        return None, "transient"
+        return {"why": f"HTTP {seen.get('status')} for version {meta['version']}"}, "transient"
     head = content[:64].lstrip()
     if head.startswith(b"<"):
         # XML body where CSV expected -> structural error doc.
