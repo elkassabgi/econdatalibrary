@@ -112,6 +112,9 @@ def apply_period_rule(table, rule: str):
     import pyarrow as pa                                                 # noqa: PLC0415
     if rule not in ("main", "other", "table"):
         raise ValueError(f"bls: unknown period rule {rule!r}")
+    if "period" not in table.column_names:
+        raise ValueError("the stored bls file has no column \"period\", so its annual averages (M13, Q05, S03) cannot be told "
+                         "from its points: nothing is served from it")
     df = table.select(["series_id", "obs_date", "value", "period"]).to_pandas(date_as_object=True)
     df["value"] = pd.to_numeric(df["value"], errors="coerce")
     df = df[df["value"].notna() & df["obs_date"].notna()]

@@ -59,6 +59,10 @@ class ResolveError(Exception):
     """
 
 
+class MalformedStore(ResolveError):
+    """The stored file is there and has rows of the series, but they cannot be served as they are."""
+
+
 @dataclass
 class Resolution:
     series_id: str            # canonical catalog id
@@ -1935,7 +1939,7 @@ def read_native(res: Resolution) -> pa.Table:
         try:
             table = _bls_ids.apply_period_rule(table, res.period_rule)
         except ValueError as e:
-            raise ResolveError(f"{res.series_id}: {e}") from e
+            raise MalformedStore(f"{res.series_id}: {e}") from e
         if table.num_rows == 0:
             raise ResolveError(f"{res.series_id}: no row left after the period rule {res.period_rule!r}")
     if res.row_id_from:
