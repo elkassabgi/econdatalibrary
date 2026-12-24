@@ -103,6 +103,16 @@ def test_a_backup_beside_the_gate_is_red_and_says_no_more_than_that(look):
         assert look(status(), record(beside_gate=calm))[0] == []
 
 
+def test_a_lasting_line_that_is_missing_is_said_also_beside_the_other_word(look):
+    text = red(look(status(), record(runs_line=False)))
+    assert text == "newest good set: 1 night old; the line of the night of 2027-01-04 is missing in nightly_runs.jsonl"
+    both = red(look(status(), record(runs_line=False, beside_gate=True)))[:200]
+    assert "nightly_runs.jsonl" in both and "did not wait longer for the value check" in both
+    assert "nightly_runs" not in red(look(status(), record(runs_line=False, night="2027-01-02"))), "an old night has its own words"
+    for calm in (True, None, "false", 0):                              # null: no run of the tool ended in this night
+        assert look(status(), record(runs_line=calm))[0] == []
+
+
 def test_every_code_of_the_tool_has_words():
     assert set(bs.CODES) == {"no_set", "too_old", "damaged", "future", "last_run_not_ok", "not_removed", "not_configured",
                              "folder_unreadable", "log_unreadable", "value_check_missing", "files_left_out"}

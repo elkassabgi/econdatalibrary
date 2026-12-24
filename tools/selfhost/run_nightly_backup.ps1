@@ -23,7 +23,8 @@
     ONE RUN AT A TIME, by a lock of this script (logs\nightly_backup.lock, held open). A second start of the tool would write
     a SKIPPED line, and the swap would read it as "the backup has ended" while the first one still works.
 
-    RECORD: logs\nightly_backup.last.json: night, started, ended, exit, result, last_good_utc, seconds, bytes, reason, beside_gate.
+    RECORD: logs\nightly_backup.last.json: night, started, ended, exit, result, last_good_utc, seconds, bytes, reason, beside_gate,
+    runs_line (true, or false = a lasting line of this night could not be written; the mail is red).
     Written at the start (without an end) and at the end, also when the tool refused or was ended. result and reason:
       OK       good
       SKIPPED  busy (a pass, a swap or a backup by hand runs), gate_runs (the value check of the gate runs), tool_skipped (exit 3: the lock, the clock or the disk)
@@ -73,7 +74,7 @@ $gateStatus = Join-Path $logs 'daily_gate.last.json'
 # Chicago, after midnight. The value check has ended by 23:16 by its own limit, so one that runs at 23:30 did not end when it
 # was killed, and a longer wait gives nothing. 110 min are left to end_by.
 $GATE_WAIT_UNTIL = '00:00'
-$beside = $false
+$beside = $false; $runsLine = $null
 if (-not (Test-Path $logs)) { New-Item -ItemType Directory -Path $logs | Out-Null }
 if (Test-Path (Join-Path $logs 'nightly_backup.STOP')) { exit 0 }
 
@@ -102,14 +103,16 @@ function Read-Record {
 function Save-Record {
     param([string] $Night, $Started, $Ended, $Exit, $Result, $LastGood, $Seconds, $Bytes, $Reason)
     $r = [ordered]@{ night = $Night; started = $Started; ended = $Ended; exit = $Exit; result = $Result; last_good_utc = $LastGood
-                     seconds = $Seconds; bytes = $Bytes; reason = $Reason; beside_gate = [bool]$beside }
+                     seconds = $Seconds; bytes = $Bytes; reason = $Reason; beside_gate = [bool]$beside; runs_line = $runsLine }
     $tmp = $recFile + '.tmp'
     [IO.File]::WriteAllText($tmp, (ConvertTo-Json $r), (New-Object System.Text.ASCIIEncoding))
     if (Test-Path $recFile) { [IO.File]::Replace($tmp, $recFile, [NullString]::Value) } else { [IO.File]::Move($tmp, $recFile) }
 }
+# the log of this computer. If it cannot be written, the backup and its record go on without the text
+function Add-Log { param($Text) try { Add-Content -LiteralPath $outFile -Encoding ascii -Value $Text } catch { } }
 function Add-RunLine {
     # written BEFORE the record: a cut between the two gives a second line, never a missing one. An error does not spoil the
-    # record of the backup; it is said in the log, and the set then has no line, which counts as "not known".
+    # record of the backup; the log and the mail say it (runs_line), and the set then has no line, which counts as "not known".
     param([string] $Night, $Started, $Ended, $Result, $Reason, $Line, [string] $Beside)
     try {
         $set = $null
@@ -123,8 +126,10 @@ function Add-RunLine {
             $b = [Text.Encoding]::ASCII.GetBytes($(if ($torn) { "`n" } else { '' }) + $j + "`n")
             $fs.Write($b, 0, $b.Length); $fs.Flush($true)
         } finally { $fs.Dispose() }
+        if ($null -eq $runsLine) { $script:runsLine = $true }           # one that is missing stays missing in this night
     } catch {
-        Add-Content -LiteralPath $outFile -Encoding ascii -Value ("ATTENTION: night $Night, the line of this run is not in nightly_runs.jsonl (" + $_.Exception.GetType().Name + "). beside_gate was: $Beside")
+        $script:runsLine = $false
+        Add-Log ("ATTENTION: night $Night, the line of this run is not in nightly_runs.jsonl (" + $_.Exception.GetType().Name + "). beside_gate was: $Beside")
     }
 }
 function Get-Text { param($Time) $t = ConvertTo-PassUtc $Time; if ($null -eq $t) { return $null }; return ConvertFrom-PassUtc $t }
@@ -209,7 +214,7 @@ function Save-End {
 try {
     $rec = Read-Record
     $good = $null
-    if ($null -ne $rec) { $good = Get-Text $rec.last_good_utc; $beside = ($rec.beside_gate -eq $true) }     # of the run in the record
+    if ($null -ne $rec) { $good = Get-Text $rec.last_good_utc; $beside = ($rec.beside_gate -eq $true); $runsLine = $rec.runs_line }     # of the run in the record
 
     if (-not $Folder) { $Folder = [Environment]::GetEnvironmentVariable('ECON_BACKUP_ROOT', 'User') }
 
@@ -233,7 +238,7 @@ try {
         $rec = Read-Record
     }
 
-    if ($null -eq $rec -or $rec.night -ne $night) { $beside = $false }
+    if ($null -eq $rec -or $rec.night -ne $night) { $beside = $false; $runsLine = $null }
     if ($now -ge $lastStart) { exit 0 }
     $open = @('busy', 'gate_runs', 'folder_not_set', 'cut')
     if ($null -ne $rec -and $rec.night -ge $night -and $open -notcontains [string]$rec.reason) { exit 0 }
@@ -267,7 +272,7 @@ try {
             exit 0
         }
         $beside = $true
-        Add-Content -LiteralPath $outFile -Encoding ascii -Value ("ATTENTION: night $night, " + (ConvertFrom-PassUtc $now) + ': the value check of the ' +
+        Add-Log ("ATTENTION: night $night, " + (ConvertFrom-PassUtc $now) + ': the value check of the ' +
             "daily gate still runs at $GATE_WAIT_UNTIL Chicago. The backup does not wait longer: the record of the value check in this set can be of two runs.")
     }
 
@@ -301,7 +306,7 @@ try {
     }
     Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
     $text = @("=== night $night, started $startedText") + @(foreach ($f in $out, $err) { if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f } })
-    Add-Content -LiteralPath $outFile -Encoding ascii -Value $text
+    Add-Log $text
     Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue
 } finally {
     Remove-Item -LiteralPath $runFile -Force -ErrorAction SilentlyContinue          # mine, or of a script that is gone

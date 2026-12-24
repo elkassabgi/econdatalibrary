@@ -31,7 +31,7 @@ from updater.desktop_passes import read_json
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, "tools", "selfhost", "backup_restore.py")
 RECORD = "nightly_backup.last.json"      # tools/selfhost/run_nightly_backup.ps1: night, started, ended, exit, result,
-#                                          last_good_utc, seconds, bytes, reason, beside_gate
+#                                          last_good_utc, seconds, bytes, reason, beside_gate, runs_line
 SETTING = "ECON_BACKUP_ROOT"
 NAME = "nightly backup"
 ASK_S = 120                              # the report mail as a whole has 12 minutes (run_daily_gate.ps1)
@@ -194,6 +194,8 @@ def _faults(status: dict, rec, now: dt.datetime) -> tuple:
         out.append(f"the runner says OK for the night of {night}, and the tool finds no good set of it")
     if status.get("ok") is True and out:
         out.append("the tool says good, the two do not agree")
+    if rec.get("runs_line") is False and night >= due:                # first and short: the mail shows 200 characters
+        out.append(f"the line of the night of {night} is missing in nightly_runs.jsonl")
     if rec.get("beside_gate") is True and night >= due:               # the set can be good; its value check record is doubtful
         out.append(f"the backup of the night of {night} did not wait longer for the value check of the daily gate "
                    f"and ran beside it: the record of that check in the set can be of two runs")

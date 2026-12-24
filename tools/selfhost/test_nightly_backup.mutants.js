@@ -42,7 +42,10 @@ const M = [                                       // name, text, planted text, t
   ['a cut run takes a later set', '-and $at -lt $BeforeUtc', '', 2],
   ['a start time that cannot be read stops the runner', 'if ($null -ne $from) { $line =', 'if ($true) { $line =', 2],
   ['no line at 02:00', "Add-RunLine -Night $night -Started $startedText", "function Skip-Line { }; Skip-Line -Night $night -Started $startedText", 2],
-  ['a held file is silent', 'Add-Content -LiteralPath $outFile -Encoding ascii -Value ("ATTENTION: night $Night, the line', '$null = ("ATTENTION: night $Night, the line', 2],
+  ['a held file is silent', 'Add-Log ("ATTENTION: night $Night, the line', '$null = ("ATTENTION: night $Night, the line', 2],
+  ['a log that is held stops the runner', '-Value $Text } catch { } }', '-Value $Text } finally { } }', 2],
+  ['the record does not say that the line is missing', '$script:runsLine = $false', '', 2],
+  ['a missing line is said for ever', '$beside = $false; $runsLine = $null }', '$beside = $false }', 2],
   ['STOP is not read', "if (Test-Path (Join-Path $logs 'nightly_backup.STOP')) { exit 0 }", '', 2],
 ];
 const run = ([name, a, b, part = 1], i) => new Promise(done => {

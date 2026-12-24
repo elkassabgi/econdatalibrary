@@ -204,7 +204,14 @@ try {
     # the lasting file is held: the backup and its record are good, and the log says it
     Clear-All; $held = [IO.File]::Open($runsFile, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     try { Tick $T2330 'ok' } finally { $held.Dispose() }
-    Check 'the lasting file is held: said, the record is good' ((Say-Rec) + ' ' + @([IO.File]::ReadAllLines($outLog) | Where-Object { $_ -like 'ATTENTION*not in nightly_runs.jsonl*was: no' }).Count) '2026-12-28 OK good exit=0 open=False 1'
+    Check 'the lasting file is held: said, the record is good' ((Say-Rec) + ' ' + @([IO.File]::ReadAllLines($outLog) | Where-Object { $_ -like 'ATTENTION*not in nightly_runs.jsonl*was: no' }).Count + ' ' + (Rec).runs_line) '2026-12-28 OK good exit=0 open=False 1 False'
+    Tick '2026-12-30T05:31:00Z' 'ok'
+    Check 'the next night the line is written: the word is gone' ((Say-Rec) + ' ' + (Rec).runs_line) '2026-12-29 OK good exit=0 open=False True'
+    # the log is held too, and the gate still runs at the limit: the backup is made and its record is closed
+    Clear-All; [IO.File]::WriteAllText((Join-Path $logs 'daily_gate.lock'), ('' + $PID + ',' + (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks))
+    $held = @($runsFile, $outLog | ForEach-Object { [IO.File]::Open($_, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) })
+    try { Tick $T0050 'ok' } finally { $held | ForEach-Object { $_.Dispose() } }
+    Check 'the log is held too: the record is good and closed' ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).beside_gate + ' ' + (Rec).runs_line) '2026-12-28 OK good exit=0 open=False 1 True False'
 
     # two starts at the same minute: one run
     Clear-All; $env:STUB_HOW = 'slow'; $env:STUB_UTC = $T2330

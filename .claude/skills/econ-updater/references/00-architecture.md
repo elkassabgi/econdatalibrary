@@ -65,6 +65,9 @@ small pass and at 14:00 at the latest, without the writer lock (state.db is open
 - The day is stamped only after a mail service confirmed the mail. Records: `logs/daily_gate.last.json`, `logs/daily_gate_*.log`.
 - `selfhost-watch.yml` (GitHub) is an off-machine reader of the guard beat.
 - The nightly backup: `updater/backup_state.py` asks `backup_restore.py status --json` and reads `logs/nightly_backup.last.json`.
+  That record holds one night. BEFORE A RESTORE read `nightly_runs.jsonl` in the folder of the sets: one line for each run, with
+  `beside_gate`. `yes` = the record of the value check in that set can be of two runs; `unknown` or no line = not known. The mail
+  is red when a line could not be written.
   A set that is 2 nights old, a fault, or two answers that do not agree is a red row in the first list. No folder name is printed.
 - The value check of the gate and the backup do not run together. The gate does not start from 23:00 to 02:00 Chicago, nor while a
   backup runs. The backup waits for the value check (not for a later part of the gate) until 00:00; then it is made beside it, and
