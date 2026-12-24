@@ -13,6 +13,13 @@ Per changed flow: incremental SDMX-CSV pull
   .../sdmx/2.1/data/<code>/?format=SDMX-CSV&startPeriod=<last_obs+tail>
 merged into clean_full/eurostat/<CODE>.parquet (series_key, obs_date, value).
 
+OLD YEARS ARE REVISED TOO (2026-12-24). That tail names the newest year only, so a revision of an older year never came:
+in namq_10_gdp 3,990,484 of 8,303,320 stored values were not Eurostat's, in une_rt_m 70,526 of 764,972. So a flow that is
+due is asked in WHOLE when Eurostat's list gives it at most WHOLE_MAX_VALUES values and the pass has not yet asked for
+WHOLE_VALUES_PER_PASS (in the 14 days to 2026-12-24: 1,357 of the 1,522 flows that moved, 217 M values). The larger ones get
+the tail as before, are named in the log, and are read in whole by the desktop lane. _whole.json says which release of each
+flow this fetcher read in whole; _lane_whole.json is the lane's own record of the same form: one writer for each file.
+
 STABLE series_key — the load-bearing fix:
   The SDMX-CSV columns are DATAFLOW, `LAST UPDATE`, <dims...>, TIME_PERIOD,
   OBS_VALUE, OBS_FLAG, CONF_STATUS. The legacy ingest joined ALL non-time/value
@@ -37,6 +44,7 @@ import os
 import sys
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from ..base import Result
 from ... import blob, config
@@ -70,6 +78,10 @@ CRLF_BYTES = bytes([0x0D, 0x0A])
 # The variable is for a desktop campaign only. Not measured: the peak memory of a body over 20,000,000 lines.
 # A flow booked too_big under the lower ceiling is tried again as soon as the ceiling covers its size.
 MAX_FLOW_ROWS = int(os.environ.get("AQUEDUCT_EUROSTAT_MAX_ROWS") or 20_000_000)
+WHOLE_MAX_VALUES = 2_000_000          # a due flow up to this size is asked in whole
+WHOLE_VALUES_PER_PASS = 30_000_000    # 56 M on the largest day of 2026-12-11..24, 15 M on an average one; the rest gets the tail
+WHOLE_FILE, LANE_FILE = "_whole.json", "_lane_whole.json"     # {code: {"vintage", "utc"}} next to the data
+_WHOLE: dict = {"left": 0, "read": {}, "tail_only": []}       # this pass; reset by _run
 CSV_ACCEPT = "text/html,*/*"   # Eurostat ignores Accept; format is in the query
 RATE = 1.0
 TIMEOUT = 600
@@ -375,6 +387,20 @@ def fetch_flow(flow_id, meta, since, session):
     it again until the ceiling, PARSE_VERSION or the publisher's release changes), or
     ({"why": text}, "structural") for a refusal that can be explained."""
     tail = _since_param(since)
+    values = meta.get("values") or 0
+    if tail and 0 < values <= min(WHOLE_MAX_VALUES, _WHOLE["left"]):
+        _WHOLE["left"] -= values
+        table, status = _table(flow_id, _ask(flow_id, "&compressed=true", session)[0])
+        if status == "ok":
+            newest = pc.max(table["obs_date"]).as_py()
+            if newest.year < int(tail.rsplit("=", 1)[1]):
+                # the same refusal as for HTTP 400 below: Eurostat took the newest periods back
+                return {"why": f"Eurostat's whole dataset ends {newest}, our store holds data to {since}"}, "structural"
+            _WHOLE["read"][flow_id] = meta.get("vintage")
+            return table, status
+        print(f"[eurostat] {flow_id}: the whole dataset did not come ({status}); asking from the newest year", flush=True)
+    if tail:
+        _WHOLE["tail_only"].append(flow_id)
     content, code = _ask(flow_id, tail, session)
     if content is None and code == 400 and tail:
         # NEVER ANSWERED WITH THE WHOLE DATASET. 400 is what Eurostat says when the dataset has no period from
@@ -394,14 +420,17 @@ def fetch_flow(flow_id, meta, since, session):
     # ends 2026-11 for 2, 2026-10 for 22, 2026-09 for 6, 2026-07 for Iceland and 2026-06 for France. A request from the newest
     # stored month would never get the late values, and the flow would read `ok`. A flow that is too big whole
     # stays `too_big`, where the retry note names it, until a computer with a higher ceiling takes it.
-    values = meta.get("values") or 0
     if values > MAX_FLOW_ROWS:              # the catalogue says it cannot fit: no download only to count lines
         print(f"[eurostat] {flow_id}: the period filter was refused (HTTP 413) and the whole dataset holds "
               f"{values:,} values, over the {MAX_FLOW_ROWS:,} ceiling", flush=True)
         return {"rows": values}, "too_big"
     print(f"[eurostat] {flow_id}: the request from {tail.rsplit('=', 1)[1]} was refused (HTTP 413); asking "
           f"for the whole dataset", flush=True)
-    return _table(flow_id, _ask(flow_id, "&compressed=true", session)[0])
+    table, status = _table(flow_id, _ask(flow_id, "&compressed=true", session)[0])
+    if status == "ok":
+        _WHOLE["read"][flow_id] = meta.get("vintage")
+        _WHOLE["tail_only"].remove(flow_id)
+    return table, status
 
 
 def _table(flow_id, content):
@@ -593,14 +622,69 @@ def update(unit, since) -> Result:
         _grow_marker(before)
 
 
+def _load_whole(name) -> dict:
+    """{code: {"vintage", "utc"}} of _whole.json or _lane_whole.json. Missing or unreadable: {} - a flow is then read once more."""
+    try:
+        raw = blob.read_bytes(os.path.join(config.source_dir("eurostat"), name))
+        got = json.loads(raw.decode("utf-8")) if raw else {}
+        return {k: v for k, v in got.items() if isinstance(v, dict) and v.get("vintage")}
+    except Exception as e:                       # noqa: BLE001
+        print(f"[eurostat] {name} not read ({type(e).__name__})", flush=True)
+        return {}
+
+
+def _take_lane(catalog: dict) -> dict:
+    """A flow whose present release the lane has read in whole is done: its row in _giant_state.json says so before the
+    pass selects. Never touches a flow whose release at Eurostat is another one than the lane's."""
+    lane = _load_whole(LANE_FILE)
+    out_dir = config.source_dir("eurostat")
+    state = _giant.load_state(out_dir) if lane else {}
+    done = [f for f, w in lane.items() if f in catalog and catalog[f]["vintage"] == w["vintage"]
+            and ((state.get(f) or {}).get("status") != "ok" or state[f].get("vintage") != w["vintage"])]
+    for f in done:
+        old = {k: v for k, v in (state.get(f) or {}).items() if k in ("last_obs_date", "obs_count")}
+        state[f] = {**old, "status": "ok", "vintage": lane[f]["vintage"],
+                    **{k: lane[f][k] for k in ("last_obs_date", "obs_count") if lane[f].get(k)}}
+    if done:
+        _giant.save_state(out_dir, state)
+        print(f"[eurostat] read in whole by the desktop lane, not asked again: {len(done)} {sorted(done)[:10]}", flush=True)
+    return catalog
+
+
 def _run(unit) -> Result:
+    _WHOLE.update(left=WHOLE_VALUES_PER_PASS, read={}, tail_only=[])
+    try:
+        return _run_flows(unit)
+    finally:
+        _save_whole()
+
+
+def _save_whole() -> None:
+    """After the pass: a flow counts as read in whole only when its state row says that this release was merged. A pass that is
+    killed before this line keeps no record: the lane then reads the flow once more. Never raises."""
+    try:
+        out_dir = config.source_dir("eurostat")
+        state, have = _giant.load_state(out_dir), _load_whole(WHOLE_FILE)
+        utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        new = {f: {"vintage": v, "utc": utc} for f, v in _WHOLE["read"].items()
+               if (state.get(f) or {}).get("status") == "ok" and state[f].get("vintage") == v}
+        if new:
+            blob.write_bytes_atomic(os.path.join(out_dir, WHOLE_FILE), json.dumps({**have, **new}, sort_keys=True).encode("utf-8"))
+        t = _WHOLE["tail_only"]
+        print(f"[eurostat] read in whole: {len(new)} of {len(_WHOLE['read'])} asked; newest year only, old years wait for the "
+              f"desktop lane: {len(t)} {sorted(t)[:40]}", flush=True)
+    except Exception as e:                       # noqa: BLE001 - a bookkeeping failure, loud
+        print(f"[eurostat] {WHOLE_FILE} not stored ({type(e).__name__}: {str(e)[:120]})", flush=True)
+
+
+def _run_flows(unit) -> Result:
     # report_changed_flows: eurostat is catalogued per FLOW (`eurostat:<code>`, `grouped`),
     # and its flow ids are the lower-case dataset codes the catalogue spells — so the
     # merge-measured changed-flow set maps 1:1 onto derive ids by primary key. Without it
     # every merging tick booked `full_rederive_owed` for the whole source (R882).
     return _giant.run_giant(
         unit, source="eurostat",
-        fetch_catalog=fetch_catalog, fetch_flow=fetch_flow,
+        fetch_catalog=lambda: _take_lane(fetch_catalog()), fetch_flow=fetch_flow,
         csv_accept=CSV_ACCEPT, rate=RATE, timeout=TIMEOUT,
         report_changed_flows=True,
         # bounded_merge: a flow's merge must not materialise the flow's whole stored parquet.
