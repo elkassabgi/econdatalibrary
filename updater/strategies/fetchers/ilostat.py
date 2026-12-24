@@ -206,7 +206,7 @@ def _accepted_note(sidecar, parts, listed) -> str:
         if iid in listed and _asked(v, version):
             rows, after = _asked(v, version)
             waits.append(f"{iid} ({rows} rows, ILO states {version.rpartition(' n=')[2]}, asked again "
-                         + (f"after {after.strftime(_TIME)})" if after else "in the next pass)"))
+                         + (f"after {after.strftime(_TIME)})" if after else "in a later pass)"))
         version = str(v).partition(ACCEPTED)[0]
         if iid in listed and _accepted(v, version):
             rows, day = _accepted(v, version)
