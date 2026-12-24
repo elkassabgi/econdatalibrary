@@ -94,6 +94,16 @@ def test_a_file_from_before_the_release_of_its_version_is_not_published(w, writt
     assert (r["state"] == "REFUSED" and "BEFORE_RELEASE" in r["why"][0]) is refused, r
 
 
+@pytest.mark.parametrize("minutes_after,rows,rule,refused", [
+    (29, 10, "", True), (31, 10, "", False), (31, 900 * 60 * 40, "", True), (71, 900 * 60 * 40, "", False),
+    (-60, 10, "2026-12-23b", True), (-60, 10, "2026-12-24", False)])
+def test_a_long_crawl_that_can_have_begun_before_the_release(minutes_after, rows, rule, refused):
+    """The time of the file is the end of its crawl. The crawler of rule 2026-12-24 waits by itself."""
+    end = dt.datetime(2026, 12, 10, 1, tzinfo=dt.timezone.utc).timestamp() + 60 * minutes_after
+    pub = type("P", (), {"source": "cbs_nl"})()
+    assert bool(p.Publisher.before_release(pub, "2026-12-10T02:00:00", end, rows, rule)) is refused
+
+
 def blob_of(rows, tmp):
     f = os.path.join(tmp, "seed.parquet")
     pq.write_table(table(rows), f)

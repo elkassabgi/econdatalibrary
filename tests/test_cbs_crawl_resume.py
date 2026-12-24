@@ -30,7 +30,10 @@ AGG_TITLE = "1989/1991"
 def cbs_stands_still(monkeypatch):
     """Every version of these tests is released, and CBS changes no table during a crawl."""
     monkeypatch.setattr(mod, "dutch_now", lambda _at=None: dt.datetime(2030, 1, 1))
-    monkeypatch.setattr(mod, "changed_during", lambda _t, _m: False)
+    last = {}
+    real = mod.not_released
+    monkeypatch.setattr(mod, "not_released", lambda s, at=None: last.update(m=s) or real(s, at))      # ingest_table asks it first
+    monkeypatch.setattr(mod, "modified_now", lambda _t: last["m"])
     monkeypatch.setattr(mod, "pages_changed", lambda _f, _s, _m: False)
 
 

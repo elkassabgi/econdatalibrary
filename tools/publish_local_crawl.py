@@ -402,7 +402,7 @@ def judge(facts: dict, versus: list, allow: dict) -> list:
     if facts.get("doubled_key_date"):
         return [f"DOUBLED_KEY_DATE: {facts['doubled_key_date']:,} rows have the key and the date of another row - never published"]
     if facts.get("before_release"):
-        return [f"BEFORE_RELEASE: written before the publisher had released its version of {facts['before_release']}, so the rows "
+        return [f"BEFORE_RELEASE: its crawl can have begun before the publisher released the version of {facts['before_release']}, so the rows "
                 "can be of two versions - not published until the crawler takes the table again (--repull)"]
     if facts.get("wrong_marks"):
         return [f"WRONG_MARKS: {facts['wrong_marks']:,} rows have a date that their frequency cannot have - never published"]
@@ -621,13 +621,14 @@ class Publisher:
             self.stamps = read_json(os.path.join(self.folder, "_modified.json"))
         return self.stamps.get(tid)
 
-    def before_release(self, stamp: str | None, written: float) -> str:
-        """cbs_nl: the release time, when the file was written before it. The crawler of before 2026-12-24 took a table in the hours
-        in which CBS was still loading it, and noted the new version."""
-        if self.source != "cbs_nl" or not stamp:
+    def before_release(self, stamp: str | None, written: float, rows: int, rule: str) -> str:
+        """cbs_nl: the release time, when the crawl of the file can have begun before it. The crawler of before rule 2026-12-24 took a
+        table in the hours in which CBS was still loading it, and noted the new version. The begin is an estimate on the safe side:
+        900 values a second (a page of 10,000 rows with one figure each took at most 11 s)."""
+        if self.source != "cbs_nl" or not stamp or rule >= "2026-12-24":
             return ""
         from jobs.ingest_cbs_nl import not_released                   # noqa: PLC0415
-        return stamp if not_released(stamp, dt.datetime.fromtimestamp(written, dt.timezone.utc)) else ""
+        return stamp if not_released(stamp, dt.datetime.fromtimestamp(written - max(0, rows / 900 - 1800), dt.timezone.utc)) else ""
 
     def fingerprint(self, tid: str, md5: str, served: dict) -> list:
         """What a refusal was made from. While it is the same, the answer is the same."""
@@ -751,7 +752,7 @@ class Publisher:
             if not facts["made_up_dates"]:
                 facts["doubled_key_date"] = doubled(con, snap)
                 facts["wrong_marks"] = wrong_marks(con, snap) if self.source == "cbs_nl" else 0
-                facts["before_release"] = self.before_release(stamp, src_mtime)
+                facts["before_release"] = self.before_release(stamp, src_mtime, rows, pq_rule)
             if any(facts.get(k) for k in ("made_up_dates", "doubled_key_date", "wrong_marks", "before_release")):  # no permission exists: compare nothing
                 return self.receipt(tid, "REFUSED", why=judge(facts, [], {}), seen=self.fingerprint(tid, md5, served), **out)
             versus = []

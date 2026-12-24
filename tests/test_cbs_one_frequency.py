@@ -18,7 +18,8 @@ from tools import publish_local_crawl as p
 
 D = dt.date
 K = "Peilmoment=A041747"
-CHANGED, PAGES, CLOCK = m.changed_during, m.pages_changed, m.dutch_now          # the real ones: the fixture puts others in their place
+STAMP = "2026-01-01T00:00:00"                  # that _crawl gives
+NOW, PAGES, CLOCK = m.modified_now, m.pages_changed, m.dutch_now          # the real ones: the fixture puts others in their place
 MIXED = {"2020MM01": "2020 januari", "2020KW01": "2020 1e kwartaal", "2020HJ01": "2020 1e halfjaar", "2020JJ00": "2020",
          "2020MM12": "2020 december", "2020X000": "2020 - 2022"}
 
@@ -154,12 +155,13 @@ def test_a_table_that_CBS_changes_during_the_crawl_is_not_kept(tmp_path, monkeyp
         assert _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020"})
         m.record_repull_requests(str(tmp_path), ["T"], "test")
     before = {f: (tmp_path / f).read_bytes() for f in ("T.parquet", m.MODIFIED_FILE) if held}
-    monkeypatch.setattr(m, "changed_during", lambda _t, _m: True)
+    answers = [STAMP, "2026-02-01T00:00:00"]   # as in the list before the first page, another one after the last
+    monkeypatch.setattr(m, "modified_now", lambda _t: answers.pop(0))
     got = _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020", "2021JJ00": "2021"})
     assert (got is None) is not held and {f: (tmp_path / f).read_bytes() for f in before} == before
     assert not [f for f in os.listdir(tmp_path) if "part" in f.replace(".parquet", "") or "ckpt" in f or f.endswith((".tmp", ".repull.json"))]
     assert not held or "T" in m.load_repull_requests(str(tmp_path)), "the request stays open"
-    monkeypatch.setattr(m, "changed_during", lambda _t, _m: False)
+    monkeypatch.setattr(m, "modified_now", lambda _t: STAMP)
     assert len(_crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020", "2021JJ00": "2021"})) == 2
 
 
@@ -225,21 +227,68 @@ def test_a_table_of_one_page_is_read_twice_on_its_first_day(monkeypatch, hours, 
 
 
 def test_a_release_time_that_cannot_be_read_concludes_nothing(tmp_path, monkeypatch):
-    def silent(_t, _m):
-        raise m.MetadataFailed("x")
-    monkeypatch.setattr(m, "changed_during", silent)
+    asked = []
+
+    def silent(_t):
+        asked.append(1)
+        if len(asked) == 2:
+            raise m.MetadataFailed("x")
+        return STAMP
+    monkeypatch.setattr(m, "modified_now", silent)
     assert _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020"}) is None
     assert not (tmp_path / m.MODIFIED_FILE).exists()
+
+
+def test_the_two_times_of_the_crawl_are_compared_and_not_the_list(tmp_path, monkeypatch):
+    """The table changed after the list of the pass was read, and not during its crawl: it is kept, with the time of now."""
+    monkeypatch.setattr(m, "modified_now", lambda _t: "2026-02-01T00:00:00")
+    assert _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020"})
+    assert m.load_modified(str(tmp_path)) == {"T": "2026-02-01T00:00:00"}
+
+
+def test_a_table_is_left_before_the_first_page(tmp_path, monkeypatch):
+    asked = []
+    for old in (True, False):                 # CBS moved the release to a later time; CBS does not answer
+        def answer(_t, old=old):
+            asked.append(1)
+            if old:
+                return "2031-01-01T00:00:00"
+            raise m.MetadataFailed("x")
+        monkeypatch.setattr(m, "modified_now", answer)
+        pages = []
+        assert _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020"}, wrap=lambda f: lambda u: pages.append(u) or f(u)) is None
+        assert pages == [] and os.listdir(tmp_path) == []
+    assert len(asked) == 2
+
+
+@pytest.mark.parametrize("stamp,want", [("2026-07-01T02:00:00", "2026-07-01T02:00"), ("2026-07-01T00:00:00Z", "2026-07-01T02:00"),
+                                        ("2026-01-01T02:00:00+01:00", "2026-01-01T02:00"), ("soon", None), ("", None), (None, None)])
+def test_an_odd_stamp_does_not_stop_the_crawler(tmp_path, monkeypatch, stamp, want):
+    monkeypatch.setattr(m, "dutch_now", CLOCK)
+    assert m.stamp_time(stamp) == (want and dt.datetime.fromisoformat(want))
+    assert m.not_released(stamp) is False and PAGES(None, [], stamp) is False
+    (tmp_path / m.MODIFIED_FILE).write_text(json.dumps({"T": "2020-01-01T02:00:00Z"}))
+    (tmp_path / "x").write_bytes(b"")
+    assert (m.repull_verdict(str(tmp_path), "T", stamp, str(tmp_path / "x"), 1) is None) is (want is None)
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_a_version_time_that_is_no_time_leaves_the_table(tmp_path, monkeypatch, capsys, held):
+    if held:
+        pq.write_table(pa.table({"series_key": ["old"], "obs_date": [D(2019, 12, 31)], "value": [1.0]}), tmp_path / "T.parquet")
+    monkeypatch.setattr(m, "get_json", lambda _u: pytest.fail("it read a page"))
+    assert m.ingest_table("T", "t", str(tmp_path), "soon") == int(held)
+    assert "!! T" in capsys.readouterr().out and os.listdir(tmp_path) == (["T.parquet"] if held else [])
 
 
 def test_the_question_for_the_release_time(monkeypatch):
     asked = []
     monkeypatch.setattr(m, "get_json", lambda url: asked.append(url) or {"value": [{"Identifier": "T", "Modified": "2026-01-01T02:00:00"}]})
-    assert not CHANGED("T", "2026-01-01T02:00:00") and CHANGED("T", "2025-12-31T02:00:00") and "Identifier eq 'T'" in asked[0]
-    for answer in (None, {"value": []}):
+    assert NOW("T") == "2026-01-01T02:00:00" and "Identifier eq 'T'" in asked[0]
+    for answer in (None, {"value": []}, {"value": [{"Identifier": "T", "Modified": "soon"}]}, {"value": [{"Identifier": "T"}]}):
         monkeypatch.setattr(m, "get_json", lambda url, a=answer: a)
         with pytest.raises(m.MetadataFailed):
-            CHANGED("T", "2026-01-01T02:00:00")
+            NOW("T")
 
 
 def test_a_checkpoint_of_another_version_is_not_continued(tmp_path, monkeypatch):

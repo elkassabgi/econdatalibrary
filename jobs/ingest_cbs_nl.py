@@ -595,17 +595,13 @@ def repull_verdict(out_dir: str, table_id: str, modified: str, out_path: str, ro
     """
     if not modified:
         return None
-    try:
-        mdt = dt.datetime.fromisoformat(modified)
-    except ValueError:
+    mdt = stamp_time(modified)
+    if mdt is None:
         return None
     held = load_modified(out_dir).get(table_id)
     hdt = None
     if held:
-        try:
-            hdt = dt.datetime.fromisoformat(held)
-        except ValueError:
-            hdt = None
+        hdt = stamp_time(held)
     if hdt is None:
         hdt = dt.datetime.fromtimestamp(os.path.getmtime(out_path))
         held = hdt.isoformat(timespec="seconds") + " (mtime)"
@@ -650,24 +646,31 @@ def dutch_now(at: dt.datetime | None = None) -> dt.datetime:
     return now + dt.timedelta(hours=2 if last_sunday(3) <= now < last_sunday(10) else 1)
 
 
-def not_released(modified: str, at: dt.datetime | None = None) -> bool:
-    """CBS lists the new Modified hours before the release and loads the table in that time: rows of the old and of the new
-    version stand side by side (13 of the 159 held files that were finished in the hour before had two values on one key and
-    date, 2026-12-24), or it answers 403. And the stamp of the release would be recorded, so nothing would take the table again."""
+def stamp_time(modified: str | None) -> dt.datetime | None:
+    """A Modified of CBS as Dutch time without a zone. None when it cannot be read: one odd stamp must not stop the crawler."""
     try:
-        return bool(modified) and dutch_now(at) < dt.datetime.fromisoformat(modified) + RELEASE_MARGIN
-    except ValueError:
-        return False
+        t = dt.datetime.fromisoformat(modified or "")
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo is None else dutch_now(t.astimezone(dt.timezone.utc))
 
 
-def changed_during(table_id: str, modified: str) -> bool:
-    """Did CBS change its Modified since this pass read it? Then the pages of the crawl can be of two versions. Raises
-    MetadataFailed when CBS does not say."""
+def not_released(modified: str, at: dt.datetime | None = None) -> bool:
+    """CBS lists the new Modified hours before the release and loads the table in that time: some pages have figures beside the
+    names of other rows (13 of the 159 held files that were finished in the hour before had two values on one key and
+    date, 2026-12-24), or it answers 403. And the stamp of the release would be recorded, so nothing would take the table again."""
+    t = stamp_time(modified)
+    return t is not None and dutch_now(at) < t + RELEASE_MARGIN
+
+
+def modified_now(table_id: str) -> str:
+    """CBS's Modified of one table. Asked before the first page (the list of the pass can be hours old) and after the last one: when
+    these two differ, the pages can be of two versions. Raises MetadataFailed when CBS does not say, or says no time."""
     data = get_json(f"{CAT}?$format=json&$filter=Identifier eq '{table_id}'&$select=Identifier,Modified")
     now = next((t.get("Modified") for t in (data or {}).get("value", []) if t.get("Identifier") == table_id), None)
-    if not now:
-        raise MetadataFailed("the release time after the crawl")
-    return now != modified
+    if stamp_time(now) is None:
+        raise MetadataFailed(f"the release time ({str(now)[:40]!r})")
+    return now
 
 
 def page_mark(rows: list) -> str:
@@ -679,7 +682,8 @@ def pages_changed(first: list | None, seen: list, modified: str) -> bool:
     """Read the first page and one in the middle again: does CBS still give the same rows? Its Modified can stand still while a page
     has figures beside the names of other rows (2026-12-24). A table of one page: only in the first 24 hours after its release.
     `first` is [url, mark], also from the pass that began the crawl; `seen` holds the pages of this pass. Raises MetadataFailed."""
-    if len(seen) < 2 and (not seen or seen[0] == first) and dutch_now() - dt.datetime.fromisoformat(modified) > dt.timedelta(hours=24):
+    t = stamp_time(modified)
+    if len(seen) < 2 and (not seen or seen[0] == first) and t is not None and dutch_now() - t > dt.timedelta(hours=24):
         return False
     again = [first] if first else []
     if seen and seen[len(seen) // 2] not in again:
@@ -1902,9 +1906,30 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     neither does $select (payload halves, time does not).
     """
     out_path = os.path.join(out_dir, f"{table_id}.parquet")
+    if modified and stamp_time(modified) is None:
+        log(f"  !! {table_id}: CBS's time of the version is no time: {str(modified)[:40]!r} - the table is left as it is")
+        return pq.read_metadata(out_path).num_rows if os.path.exists(out_path) else 0
     if not_released(modified):
         log(f"  {table_id}: CBS releases this version at {modified} (Dutch time) - left for a later pass")
         return pq.read_metadata(out_path).num_rows if os.path.exists(out_path) else 0
+    def not_now() -> bool:
+        """The list of the pass can be hours old: take CBS's time of this moment. True: leave the table for a later pass."""
+        nonlocal modified
+        if not modified:
+            return False
+        try:
+            now = modified_now(table_id)
+        except MetadataFailed as e:
+            log(f"  {table_id}: {e} could not be read - left for the next pass")
+            return True
+        if now != modified:
+            log(f"  {table_id}: CBS's version is of {now}, no longer of {modified} as in the list of this pass")
+            modified = now
+        if not_released(modified):
+            log(f"  {table_id}: CBS releases this version at {modified} (Dutch time) - left for a later pass")
+            return True
+        return False
+
     if os.path.exists(out_path):
         n = pq.read_metadata(out_path).num_rows
         verdict = repull_verdict(out_dir, table_id, modified, out_path, n)
@@ -1941,6 +1966,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                 f"over the {REPULL_MAX_ROWS:,}-row ordinary re-pull ceiling; recorded in {DEFERRED_FILE}"
                 + ("" if n > BIG_REPULL_MAX_ROWS else " and left for the big lane at the end of a pass"))
             return n
+        if not_now():
+            return n
         if repull_in_flight(out_dir, table_id) == modified:
             if marker_owner_alive(out_dir, table_id) or (marker_pid_alive(out_dir, table_id)
                                                           and state_recently_touched(out_dir, table_id)):
@@ -1959,6 +1986,8 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
                     f"The {n:,}-row copy stays in place until the new crawl completes.")
             clear_partials(out_dir, table_id)
             begin_repull(out_dir, table_id, modified)
+    elif not_now():
+        return 0
 
     # Discover columns from first row
     cols = get_table_columns(table_id)
@@ -2387,7 +2416,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     if modified:
         try:
             pages = pages_changed(first, seen, modified)
-            changed = pages or changed_during(table_id, modified)
+            changed = pages or modified_now(table_id) != modified
         except MetadataFailed as e:
             return metadata_failed(e, TITLE_FAIL_FILE)
         if changed:
