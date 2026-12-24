@@ -758,6 +758,37 @@ def test_a_loss_of_zeros_only_is_settled_by_a_look_at_the_store(store, monkeypat
     assert [(x["zeros"], x["merged"]) for x in got or []] == ([(3, True)] if written else [])
 
 
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.parametrize("second", [4, 5])
+def test_two_losses_of_zeros_only_are_two_losses(store, monkeypatch, second, refused):
+    """The first merge was done, but its pass was killed before the record said so. The next answer marks other zeros too,
+    also just as many as the first: both losses are reported, also when the second merge is refused once."""
+    keys = _many(store, 1000, 0.0)
+    _marks(monkeypatch, keys, 2, 0.0)
+    real = bea.merge.merge_and_write
+
+    def merge_then_die(*a, **k):
+        real(*a, **k)
+        raise KeyboardInterrupt
+
+    def refuse(*a, **k):
+        raise ValueError("planted")
+    with monkeypatch.context() as m:
+        m.setattr(bea.merge, "merge_and_write", merge_then_die)
+        with pytest.raises(KeyboardInterrupt):
+            bea.update(None, None)
+    _marks(monkeypatch, keys, second, 0.0)
+    if refused:
+        from updater.errors import DefinitiveError
+        with monkeypatch.context() as m:
+            m.setattr(bea.merge, "merge_and_write", refuse)
+            with pytest.raises(DefinitiveError, match="planted"):
+                bea.update(None, None)
+    got = bea.update(None, None).withdrawn_numbers
+    assert sum(r[2] is None for r in _rows(store)) == second
+    assert [(x["zeros"], x["merged"]) for x in got] == [(2, True), (second - 2, True)]
+
+
 @pytest.mark.parametrize("bad", [
     {"group": "NIPA/*.parquet"}, {"group": "Regional/CAINC5S.parquet"}, {"cells": 0}, {"cells": True},
     {"cells": "300"}, {"cells_sha256": None}, {"cells_sha256": "abc"}, {"reason_quote": "short"}, {"reason_quote": "<the verbatim text goes here>"},

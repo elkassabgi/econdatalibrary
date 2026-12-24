@@ -686,12 +686,13 @@ def update(unit, since) -> Result:
                 continue
         # A LOSS WITHOUT "merged" is from a pass that was killed. If this pass does not find the same loss again, the store
         # says what happened: the cell is empty = that merge was done (and its entry is used); else it never happened.
-        now_lost = (lost["sha256"], lost["zeros"]) if lost else (None, 0)
-        if any(not x.get("merged") and (x["sha256"], x["zeros"]) != now_lost for x in g.get("emptied") or []):
+        # The zero_cell decides between two losses of zeros only: a cell that a done merge made empty is in no later loss.
+        now_lost = (lost["sha256"], lost["zeros"], lost["zero_cell"]) if lost else (None, 0, None)
+        if any(not x.get("merged") and (x["sha256"], x["zeros"], x["zero_cell"]) != now_lost for x in g.get("emptied") or []):
             try:
                 kept = []
                 for x in g["emptied"]:
-                    if x.get("merged") or (x["sha256"], x["zeros"]) == now_lost:
+                    if x.get("merged") or (x["sha256"], x["zeros"], x["zero_cell"]) == now_lost:
                         kept.append(x)
                     elif _is_empty(path, x["sample"][0] if x["sample"] else x["zero_cell"]):
                         kept.append({**x, "merged": True})
@@ -740,7 +741,7 @@ def update(unit, since) -> Result:
                     "allowed_by": (f"accepted by a person as withdrawn ({allowed['by']}, {allowed['acked']}, "
                                    f"bea_withdrawals.yaml)" if over else "within the limit, no person looked")}
             g["emptied"] = [x for x in g.get("emptied") or [] if x.get("merged")
-                            or (x["sha256"], x["zeros"]) != (loss["sha256"], loss["zeros"])] + [loss]
+                            or (x["sha256"], x["zeros"], x["zero_cell"]) != now_lost] + [loss]
         _note_changed(rel, dict.fromkeys(tbl.column("series_key").to_pylist()))
         _save_gstate()                                       # the loss and the keys are on record before the merge
         ratio = ((prof["rows"] - prof["exact_dups"]) / prof["rows"]) if prof["exact_dups"] else 0.97
