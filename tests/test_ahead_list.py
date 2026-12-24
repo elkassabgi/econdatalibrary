@@ -144,12 +144,6 @@ def test_K3_a_listing_from_before_the_round_is_not_counted_and_is_made_again(env
     assert all(t >= s["round_start_utc"] for _s, t in tsv(env, "stores.tsv", "store", "listing_utc"))
 
 
-def test_K3_build_takes_no_listing_from_before_the_round(dec):
-    K.write_json(os.path.join(dec.scan, "round.json"), {"start_utc": "2026-12-05T02:00:00Z"})
-    dec.build()
-    assert {r["kind"] for r in dec.rows()} == {"unjudged"}
-
-
 @pytest.mark.parametrize("ps", [1, 2, 3, 4, 8])
 def test_each_part_size_is_found_in_at_most_two_reads(tmp_path, ps, monkeypatch):
     body = os.urandom(9 * F.MIB + 7)
@@ -242,66 +236,53 @@ def test_an_empty_store_list_is_refused(env):
 
 # ---- build and check -------------------------------------------------------------------------------------------
 
-def footer(folder, store, **lists):
-    d = {"source": store, "root": "clean_full", "same": 1, "behind": [], "ahead": [], "r2_only": [], "local_only": [],
-         "errors": [], **lists}
-    d = {k: v for k, v in d.items() if v is not None}
-    p = os.path.join(folder, store + ".json")
-    K.write_json(p, d)
-    K.write_json(os.path.join(folder, store + ".receipt.json"),
-                 {"store": store, "state": "done", "start_utc": RUN, "json_sha256": K.sha256_file(p)})
+BEFORE, RUN = "2026-12-09T01:00:00Z", "2026-12-10T01:00:00Z"
+REV = ["r", 3, 3, "fl", "fr", "2026-12-01T00:00:00Z"]
 
 
-RUN, LISTED = "2026-12-05T00:00:00Z", "2026-12-05T01:00:00Z"             # the files are of 2026-12-01 (LM)
-FILES = {"aa": ("t/x", "r"), "ll": ("y",)}
+class Dec(F.World):
+    """aa = in the content set: t/x is ahead, r is revised. ll = run_location local: y is ahead."""
 
-
-class Dec:
     def __init__(self, tmp):
-        self.f, self.c, self.src, self.out = (str(tmp / n) for n in ("footer", "content", "sources.json", "d.tsv"))
-        os.makedirs(self.f)
-        os.makedirs(self.c)
-        self.data, self.scan = str(tmp / "data"), str(tmp / "scan")
-        os.makedirs(os.path.join(self.scan, "list"))
-        for st, names in FILES.items():
-            for n in names:
-                self.touch(st, n)
-            self.listing(st)
-        K.write_json(self.src, {"stores": [{"store": "aa", "content_set": True}, {"store": "ll", "content_set": False}]})
-        footer(self.f, "aa", ahead=[["t/x", 10, 8]])
-        footer(self.f, "ll", ahead=[["y", 5, 4]])
-        footer(self.c, "aa", ahead=[["t/x", 10, 8]], revised=[["r", 3, 3, "fl", "fr", "2026-12-01T00:00:00Z"]])
+        super().__init__(tmp, [{"store": "aa", "content_set": True}, {"store": "ll", "content_set": False}])
+        self.out = str(tmp / "d.tsv")
+        for st, n in (("aa", "t/x"), ("aa", "r"), ("ll", "y")):
+            self.put(st, n)
+        self.listed()
+        self.runs()
 
-    def touch(self, st, n, body=b"local", ns=int(LM) * 10**9):
-        p = os.path.join(self.data, "clean_full", st, *(n + ".parquet").split("/"))
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "wb") as f:
-            f.write(body)
-        os.utime(p, ns=(ns, ns))
+    def runs(self, **kw):
+        self.run("footer", "aa", ahead=[["t/x", 10, 8]], **kw)
+        self.run("footer", "ll", ahead=[["y", 5, 4]], **kw)
+        self.run("content", "aa", content=True, ahead=[["t/x", 10, 8]], revised=[REV], **kw)
 
-    def listing(self, st, etag="e1", lm=LM, utc=LISTED, **kw):
-        """What `scan --relist` would write now."""
-        local = A.local_parquets(os.path.join(self.data, "clean_full", st))
-        K.write_json(A._part(self.scan, "list", "clean_full", st),
-                     {"v": A.LISTING, "root": "clean_full", "store": st, "utc": utc, "error": None, "local": local,
-                      "r2": {n: [9, etag, lm] for n in local}, **kw})
+    def build(self, previous=None, may=lambda *a: False, runs=("footer", "content")):
+        return A.build(argparse.Namespace(sources=self.src, scan=self.scan, econ_repo=self.repo, data=self.data,
+                                          runs=[str(self.t / r) for r in runs], out=self.out, previous=previous),
+                       may_replace=may)
 
-    def build(self, previous=None, may=lambda *a: False):
-        return A.build(argparse.Namespace(sources=self.src, footer=self.f, content=self.c, data=self.data,
-                                          scan=self.scan, out=self.out, previous=previous), may_replace=may)
+    def todo(self, runs=("footer", "content"), after=None):
+        out = str(self.t / "todo.tsv")
+        rc = A.todo(argparse.Namespace(sources=self.src, scan=self.scan, econ_repo=self.repo, out=out,
+                                       runs=[str(self.t / r) for r in runs], footer_after=after))
+        return rc, [(r["store"], r["name"], r["need"]) for r in K.read_tsv(out, ("store", "name", "need", "why"))]
 
     def check(self):
         return A.main(["check", "--decisions", self.out, "--data", self.data])
 
-    def again(self, tmp):
-        """The second build after the hold, with the signed list as --previous."""
-        old = str(tmp / "old.tsv")
+    def again(self, **kw):
+        """The second build, after the hold, with the signed list as --previous: (void, open names)."""
+        old = str(self.t / "old.tsv")
         os.replace(self.out, old)
-        rc = self.build(previous=old)
-        return rc, [r["name"] for r in self.rows() if not A.is_signed(r)]
+        self.build(previous=old, **kw)
+        return (K.read_json(self.out + ".receipt.json")["signatures_void"],
+                [r["name"] for r in self.rows() if not A.is_signed(r)])
 
     def rows(self):
         return K.read_tsv(self.out, A.COLS)
+
+    def answers(self):
+        return {r["name"]: r["answer"] for r in K.read_tsv(self.out + ".answers.tsv", ("store", "name", "answer"))}
 
     def sign(self, **kw):
         rows = self.rows()
@@ -326,8 +307,10 @@ def test_one_open_row_for_each_ahead_and_each_revised_file(dec):
 
 
 def test_a_revised_file_that_mirror_sync_may_take_needs_no_decision(dec):
-    dec.build(may=lambda *a: True)
+    seen = []
+    dec.build(may=lambda *a: seen.append(a) or True)
     assert [r["kind"] for r in dec.rows()] == ["ahead", "ahead"]
+    assert seen == [("aa", "clean_full", "r", REV[5], dec.data)]
 
 
 @pytest.mark.parametrize("field,value", [("decision", ""), ("decision", "yes"), ("reason", ""), ("signed_by", ""),
@@ -339,99 +322,223 @@ def test_a_half_signed_row_is_open(dec, field, value):
     assert dec.check() == 1
 
 
-@pytest.mark.parametrize("fault", ["absent", "not json", "no key", "other source", "errors", "no revised"])
-def test_what_cannot_be_read_is_a_row_that_nobody_can_sign(dec, fault):
-    p = os.path.join(dec.f, "ll.json")
+@pytest.mark.parametrize("fault,why", [
+    ("absent", "no run compared"), ("not json", "receipt names"), ("no key", "no key `ahead`"),
+    ("other source", "for another store"), ("errors", "in `errors`"), ("no revised", "no key `revised`"),
+    ("edited versions", "receipt names"), ("failed", "failed, not done"), ("late write", "written during"),
+    ("other code", "comparing code"), ("other sources", "comparing code"), ("local moved", "changed after the listing"),
+    ("local gone", "changed after the listing"), ("listing error", "no good listing"), ("old listing", "no good listing"),
+    ("old form", "no good listing"), ("new store", "not in the source list")])
+def test_what_is_not_proven_is_a_row_that_nobody_can_sign(dec, fault, why):
+    base = str(dec.t / "footer" / "ll")
+    y = [["y", 5, 4]]
     if fault == "absent":
-        os.remove(p)
-    elif fault == "not json":
-        with open(p, "w") as f:
+        os.remove(base + ".receipt.json")
+    elif fault in ("not json", "edited versions"):
+        with open(base + (".json" if fault == "not json" else ".versions.json"), "w") as f:
             f.write("{")
     elif fault == "no key":
-        footer(dec.f, "ll", ahead=None)
+        dec.run("footer", "ll", drop="ahead")
     elif fault == "other source":
-        footer(dec.f, "ll", source="zz")
+        dec.run("footer", "ll", source="zz", ahead=y)
     elif fault == "errors":
-        footer(dec.f, "ll", errors=[["y", "R2 X"]])
+        dec.run("footer", "ll", errors=[["y", "R2 X"]])
+    elif fault == "no revised":
+        dec.run("content", "aa", content=True, drop="revised")
+    elif fault == "failed":
+        dec.run("footer", "ll", state="failed", ahead=y)
+    elif fault == "late write":
+        dec.run("footer", "ll", versions={}, ahead=y)
+    elif fault == "other code":
+        with open(os.path.join(dec.repo, "core", "derive_csv.py"), "a") as f:
+            f.write("#")
+    elif fault == "other sources":
+        dec.stores.append({"store": "new", "content_set": True})
+        dec.save()
+    elif fault == "local moved":
+        dec.put("ll", "y", local=b"more than before")
+    elif fault == "local gone":
+        os.remove(os.path.join(dec.data, "clean_full", "ll", "y.parquet"))
+    elif fault == "listing error":
+        dec.listed(bad=["clean_full/ll"])
+    elif fault == "old listing":
+        dec.listed(utc="2026-12-10T01:59:59Z")
+    elif fault == "old form":
+        dec.listed(form=1)
     else:
-        footer(dec.c, "aa")
+        dec.put("nobody", "z")
+        dec.listed()
     dec.build()
+    assert [r for r in dec.rows() if r["kind"] == "unjudged" and why in r["detail"]]
     dec.sign()
     assert dec.check() == 1
 
 
-def test_a_signature_goes_with_its_evidence_only(dec, tmp_path):
-    dec.build()
-    dec.sign()
-    footer(dec.f, "ll", ahead=[["y", 6, 4]])                                     # the local file got a row more
-    assert dec.again(tmp_path) == (1, ["y"])
+# ---- rule U: an early answer, for exactly the same version -----------------------------------------------------
+
+def test_U_a_baseline_and_an_unchanged_file_are_enough(dec):
+    dec.runs(start=BEFORE)
+    assert dec.todo() == (0, []) and dec.build() == 1 and {r["kind"] for r in dec.rows()} == {"ahead", "revised"}
 
 
-def test_a_signature_stays_when_nothing_changed(dec, tmp_path):
+@pytest.mark.parametrize("change", ["local size", "local time", "etag", "r2 time", "r2 size"])
+def test_U_a_changed_file_needs_a_new_run_and_only_that_file(dec, change):
+    kw = {"local size": {"local": b"longer than it was"}, "local time": {"ns": int(LM) * 10**9 + 100},
+          "etag": {"etag": "e2"}, "r2 time": {"r2_dt": 1.0}, "r2 size": {"r2": 10}}[change]
+    dec.put("aa", "t/x", **kw)
+    dec.listed()
+    assert dec.todo() == (0, [("clean_full/aa", "t/x", "content")])
+    dec.build()
+    assert [r["name"] for r in dec.rows() if r["kind"] == "unjudged"] == ["t/x"]
+    dec.run("hold", "aa", asked={"t/x": "content"}, behind=[["t/x", 8, 9]])      # the named run answers for it alone
+    assert dec.todo(runs=("hold", "footer", "content")) == (0, [])
+    dec.build(runs=("hold", "footer", "content"))
+    assert [(r["kind"], r["name"]) for r in dec.rows()] == [("revised", "r"), ("ahead", "y")]
+
+
+def test_U_a_named_run_answers_only_for_its_files_and_at_its_depth(dec):
+    dec.put("aa", "s")
+    dec.listed()
+    dec.run("hold", "aa", asked={"s": "footer"})
+    assert dec.todo(runs=("hold", "footer", "content"))[1] == [("clean_full/aa", "s", "content")]
+    dec.run("hold", "aa", asked={"s": "content"})
+    assert dec.todo(runs=("hold", "footer", "content"))[1] == []
+
+
+def test_a_footer_run_that_must_be_new_is_asked_for_each_file(dec):
+    assert dec.todo(after="2026-12-10T00:59:00Z")[1] == []
+    assert len(dec.todo(after="2026-12-10T01:30:00Z")[1]) == 3
+    dec.md5s.clear()
+    dec.put("ll", "eq", local=b"local", r2=5)
+    dec.md5("ll", "eq", True)
+    dec.listed()
+    assert dec.todo()[1] == [] and ("clean_full/ll", "eq", "footer") in dec.todo(after="2026-12-10T00:59:00Z")[1]
+
+
+# ---- K4 and K5: the stores outside the content set, and both roots ----------------------------------------------
+
+def test_K4_a_file_that_is_newer_on_r2_in_a_local_store_needs_a_content_answer(dec):
+    dec.put("ll", "n", r2_dt=60.0)
+    dec.put("ll", "mine")                                                        # other bytes, but written here
+    dec.listed()
+    dec.run("footer", "ll", ahead=[["y", 5, 4]])                                 # rows and dates of n are equal
+    assert dec.todo() == (0, [("clean_full/ll", "n", "content")])
+    dec.build()
+    assert [r["detail"] for r in dec.rows() if r["name"] == "n"] == ["only the footer was compared"]
+    dec.run("named", "ll", asked={"n": "content"}, revised=[["n", *REV[1:]]])
+    dec.build(runs=("footer", "content", "named"))
+    row = [r for r in dec.rows() if r["name"] == "n"][0]
+    assert (row["kind"], row["r2_fp"], row["r2_etag"]) == ("revised", "fr", "e1")
+    dec.run("named", "ll", asked={"n": "content"})
+    dec.build(runs=("footer", "content", "named"))
+    assert "n" not in [r["name"] for r in dec.rows()]
+
+
+@pytest.mark.parametrize("st", ["aa", "ll"])
+def test_K5_a_file_that_md5_cannot_judge_is_named_with_its_answer(dec, st):
+    dec.put(st, "big", local=b"local", r2=5)
+    dec.md5(st, "big", None)
+    dec.listed()
+    dec.runs()
+    asked = {"big": "content"}
+    dec.run("footer", st, ahead=[["t/x", 10, 8]] if st == "aa" else [["y", 5, 4]])
+    if st == "ll":
+        assert dec.todo()[1] == [("clean_full/ll", "big", "content")]
+        dec.build()
+        assert dec.answers() == {"big": "no answer: only the footer was compared"}
+    dec.run("named", st, asked=asked)
+    dec.build(runs=("named", "footer", "content"))
+    assert dec.answers() == {"big": "level"}
+    dec.run("named", st, asked=asked, revised=[["big", *REV[1:]]])
+    dec.build(runs=("named", "footer", "content"))
+    assert dec.answers() == {"big": "revised"} and "big" in [r["name"] for r in dec.rows()]
+
+
+def test_md5_that_proves_equal_needs_no_run(dec):
+    dec.put("aa", "eq", local=b"local", r2=5)
+    dec.md5("aa", "eq", True)
+    dec.listed()
+    assert dec.todo()[1] == []
+    dec.md5s["clean_full", "aa"]["eq"][1] += 1                                   # an answer for another version
+    dec.listed()
+    assert dec.todo()[1] == [("clean_full/aa", "eq", "content")]
+
+
+def test_a_store_in_both_roots_is_judged_in_both(dec):
+    dec.put("aa", "r", root="clean_grouped")
+    dec.listed()
+    assert dec.todo()[1] == [("clean_grouped/aa", "r", "content")]               # the run saw clean_full only
+    dec.run("named", "aa", root="clean_grouped", asked={"r": "content"}, revised=[REV])
+    dec.build(runs=("footer", "content", "named"))
+    assert [(r["root"], r["name"]) for r in dec.rows() if r["kind"] == "revised"] == [
+        ("clean_grouped", "clean_grouped:r"), ("clean_full", "r")]
+    dec.sign()
+    assert dec.check() == 0
+    dec.put("aa", "r", local=b"another one", root="clean_grouped")
+    assert dec.check() == 1
+
+
+# ---- signatures --------------------------------------------------------------------------------------------------
+
+def test_a_signature_goes_with_its_evidence_only(dec):
     dec.build()
     dec.sign()
-    dec.listing("ll", utc="2026-12-05T09:00:00Z")                                # a second scan, the same files
-    assert dec.again(tmp_path) == (0, []) and dec.check() == 0
+    dec.run("footer", "ll", ahead=[["y", 6, 4]])                                 # another count for the same version
+    assert dec.again() == ([["ll", "ahead", "y"]], ["y"])
+
+
+def test_a_signature_stays_when_nothing_changed(dec):
+    dec.build()
+    dec.sign()
+    dec.listed(utc="2026-12-10T09:00:00Z")
+    assert dec.again() == ([], []) and dec.check() == 0
 
 
 @pytest.mark.parametrize("change", ["size", "time", "time by 100 ns", "etag"])
-def test_K1_an_old_take_r2_is_void_when_the_file_changed_and_the_rows_did_not(dec, tmp_path, change, capsys):
+def test_K1_an_old_take_r2_is_void_when_the_file_changed_and_the_rows_did_not(dec, change, capsys):
     dec.build()
     dec.sign(decision="take-r2")
-    if change == "size":
-        dec.touch("ll", "y", b"local, but longer")
-    elif change == "time":
-        dec.touch("ll", "y", ns=int(LM + 60) * 10**9)
-    elif change == "time by 100 ns":
-        dec.touch("ll", "y", ns=int(LM) * 10**9 + 100)
-    dec.listing("ll", etag="e2" if change == "etag" else "e1")
+    dec.put("ll", "y", **{"size": {"local": b"local, but longer"}, "time": {"ns": int(LM + 60) * 10**9},
+                          "time by 100 ns": {"ns": int(LM) * 10**9 + 100}, "etag": {"etag": "e2"}}[change])
+    dec.listed()
+    dec.run("footer", "ll", ahead=[["y", 5, 4]])
     assert dec.check() == (0 if change == "etag" else 1)                          # check sees the local side
-    assert dec.again(tmp_path) == (1, ["y"])
+    assert dec.again() == ([["ll", "ahead", "y"]], ["y"])
     assert "VOID  ll  ahead  y" in capsys.readouterr().out
-    assert K.read_json(dec.out + ".receipt.json")["signatures_void"] == [["ll", "ahead", "y"]]
 
 
-def test_a_signature_of_a_list_without_versions_is_void(dec, tmp_path):
+def test_a_signature_of_a_list_without_versions_is_void(dec):
     dec.build()
     dec.sign(local_size="", local_mtime_ns="", r2_etag="")
-    assert dec.again(tmp_path)[0] == 1
+    assert len(dec.again()[0]) == 3
 
 
-@pytest.mark.parametrize("fault,why", [
-    ("old listing", "older than the footer run"), ("old form", "no good listing"), ("no listing", "no good listing"),
-    ("listing error", "no good listing"), ("local moved", "changed after the listing"), ("local gone", "FileNotFound"),
-    ("local late", "after the footer run began"), ("r2 late", "after the footer run began"),
-    ("r2 gone", "on both sides"), ("no receipt", "FileNotFound"), ("other json", "no good run receipt")])
-def test_a_version_that_cannot_be_shown_gives_a_row_that_nobody_can_sign(dec, fault, why):
-    late = K.parse_utc(RUN).timestamp() + 60
-    if fault == "old listing":
-        dec.listing("ll", utc=RUN)
-    elif fault == "old form":
-        dec.listing("ll", v=1)
-    elif fault == "no listing":
-        os.remove(A._part(dec.scan, "list", "clean_full", "ll"))
-    elif fault == "listing error":
-        dec.listing("ll", error="503")
-    elif fault == "local moved":
-        dec.touch("ll", "y", b"more than before")
-    elif fault == "local gone":
-        os.remove(os.path.join(dec.data, "clean_full", "ll", "y.parquet"))
-    elif fault == "local late":
-        dec.touch("ll", "y", ns=int(late) * 10**9)
-        dec.listing("ll")
-    elif fault == "r2 late":
-        dec.listing("ll", lm=late)
-    elif fault == "r2 gone":
-        dec.listing("ll", r2={})
-    elif fault == "no receipt":
-        os.remove(os.path.join(dec.f, "ll.receipt.json"))
-    else:
-        K.write_json(os.path.join(dec.f, "ll.receipt.json"), {"state": "done", "start_utc": RUN, "json_sha256": "0"})
-    dec.build()
-    row = [r for r in dec.rows() if r["name"] == "y"][0]
-    assert row["kind"] == "unjudged" and why in row["detail"]
-    dec.sign()
-    assert dec.check() == 1
+# ---- two listings ------------------------------------------------------------------------------------------------
+
+def test_o1_each_changed_new_and_missing_file_is_named(dec, capsys):
+    new, out = str(dec.t / "new"), str(dec.t / "changed.tsv")
+    dec.put("ll", "leaves")
+    dec.listed()
+
+    def ask():
+        rc = A.main(["changed", "--old", dec.scan, "--new", new, "--out", out])
+        return rc, {(r["store"], r["name"]): r["what"] for r in K.read_tsv(out, ("store", "name", "what", "bytes"))}
+    dec.listed(to=new)
+    assert ask() == (0, {})
+    dec.put("aa", "r", etag="e2")
+    dec.put("ll", "y", ns=int(LM) * 10**9 + 100)
+    dec.put("ll", "leaves", local=None)
+    dec.put("ll", "comes", r2=None)
+    dec.put("fresh", "f", root="clean_grouped")
+    dec.listed(to=new)
+    assert ask() == (0, {("clean_full/aa", "r"): "r2 changed", ("clean_full/ll", "y"): "local changed",
+                         ("clean_full/ll", "leaves"): "local gone", ("clean_full/ll", "comes"): "local new",
+                         ("clean_grouped/fresh", "f"): "local new, r2 new"})
+    dec.listed(to=new, bad=["clean_full/aa"])
+    rc, rows = ask()
+    assert rc == 1 and ("clean_full/aa", "r") not in rows and "NOT COMPARED" in capsys.readouterr().out
+    os.remove(os.path.join(new, "round.json"))
+    assert A.main(["changed", "--old", dec.scan, "--new", new, "--out", out]) == 2
 
 
 def test_a_second_scan_reads_only_what_changed(env, monkeypatch, capsys):
@@ -481,11 +588,12 @@ def test_a_list_that_was_changed_by_hand_is_refused(dec, fault, capsys):
 
 
 def test_an_empty_list_from_build_is_a_pass_and_an_empty_source_list_is_not(dec):
-    footer(dec.f, "aa")
-    footer(dec.f, "ll")
-    footer(dec.c, "aa", revised=[])
+    dec.run("footer", "aa")
+    dec.run("footer", "ll")
+    dec.run("content", "aa", content=True)
     assert dec.build() == 0 and dec.check() == 0
-    K.write_json(dec.src, {"stores": []})
+    dec.stores.clear()
+    dec.save()
     with pytest.raises(K.Refused):
         dec.build()
 

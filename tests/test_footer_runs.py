@@ -6,11 +6,13 @@ import os
 import shutil
 import sqlite3
 import sys
+import time
 
 import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [os.path.join(ROOT, "tools", "selfhost")]
+import evidence as E  # noqa: E402
 import footer_runs as R  # noqa: E402
 import levelkit as K  # noqa: E402
 
@@ -41,7 +43,13 @@ def _boto3_client(c, pool=None):
             r["Body"] = io.BytesIO(r["Body"].read()[int(a):int(b) + 1])
         return r
     s.get_object = ranged
+    def download(Bucket, Key, Filename):
+        with open(Filename, "wb") as f:
+            f.write(real(Bucket, Key)["Body"].read())
+    s.download_file = download
     return s
+def client():
+    return cloud_client()
 def cloud_client():
     load_env()
     return _boto3_client(None)
@@ -66,11 +74,13 @@ class Env:
     def __init__(self, tmp):
         self.repo, self.out, self.spill = str(tmp / "econ"), str(tmp / "footer"), str(tmp / "spill")
         for d in ("core", "tools", "logs", "data/clean_full/aa", "data/clean_grouped", "data/_aqueduct",
-                  "r2/clean_full/aa"):
+                  "r2/clean_full/aa", "updater"):
             os.makedirs(os.path.join(self.repo, *d.split("/")))
         self.file(".env", "x")
         self.file("data/_aqueduct/state.db", "x")
         self.file("core/__init__.py", "")
+        for p in E.FIXED:
+            self.file(p, "")
         self.file("core/r2_util.py", UTIL.format(tests=os.path.join(ROOT, "tests")))
         self.src = str(tmp / "sources.json")
         K.write_json(self.src, {"stores": [{"store": "aa", "content_set": True}, {"store": "nn", "content_set": False}]})
@@ -86,7 +96,8 @@ class Env:
     def run(self, quiet="", **kw):
         a = argparse.Namespace(**{**dict(sources=self.src, econ_repo=self.repo, out=self.out, spill=self.spill,
                                          next_pass_utc="2099-01-01T00:00:00Z", budget_s=6000.0, timeout_s=1500.0,
-                                         max_age_h=6.0, content=False, only=["aa"]), **kw})
+                                         not_before="2026-01-01T00:00:00Z", files=None, content=False,
+                                         only=[] if kw.get("files") else ["aa"]), **kw})
         real = R.window
         R.window = lambda repo, np, q=None: real(repo, np, quiet or os.path.join(self.repo, "no_quiet"))
         try:
@@ -103,16 +114,22 @@ def env(tmp_path):
     return Env(tmp_path)
 
 
-def parquet(path, n, day="2026-01-02"):
+def parquet(path, n, day="2026-01-02", value=1.0):
     import pyarrow as pa
     import pyarrow.parquet as pq
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    pq.write_table(pa.table({"series_key": ["k"] * n, "obs_date": [day] * n, "value": [1.0] * n}), path)
+    pq.write_table(pa.table({"series_key": ["k"] * n, "obs_date": [day] * n, "value": [value] * n}), path)
+    os.utime(path, (1.76e9, 1.76e9))                                             # well before the run
+
+
+def real_tools(env):
+    for p in ("tools/footer_diff.py", "core/duck_spill.py", "core/derive_csv.py", "core/cutover.py",
+              "core/catalog_path.py"):
+        shutil.copy(os.path.join(ROOT, *p.split("/")), os.path.join(env.repo, *p.split("/")))
 
 
 def test_the_real_footer_diff_runs_under_the_guard(env, capsys):
-    shutil.copy(os.path.join(ROOT, "tools", "footer_diff.py"), os.path.join(env.repo, "tools", "footer_diff.py"))
-    shutil.copy(os.path.join(ROOT, "core", "duck_spill.py"), os.path.join(env.repo, "core", "duck_spill.py"))
+    real_tools(env)
     for name, lo, r2 in (("same", 3, 3), ("behind", 3, 5), ("sub/ahead", 7, 5)):
         parquet(os.path.join(env.repo, "data", "clean_full", "aa", *(name + ".parquet").split("/")), lo)
         parquet(os.path.join(env.repo, "r2", "clean_full", "aa", *(name + ".parquet").split("/")), r2)
@@ -121,6 +138,12 @@ def test_the_real_footer_diff_runs_under_the_guard(env, capsys):
     r, d = env.receipt(), K.read_json(os.path.join(env.out, "aa.json"))
     assert (r["state"], r["exit"], d["same"]) == ("done", 1, 1)
     assert (d["behind"], d["ahead"], d["r2_only"]) == ([["behind", 3, 5]], [["sub/ahead", 7, 5]], ["cloud"])
+    v = K.read_json(os.path.join(env.out, "aa.versions.json"))
+    assert (v["root"], sorted(v["versions"]), v["moved"]) == ("clean_full", ["behind", "same", "sub/ahead"], [])
+    st = os.stat(os.path.join(env.repo, "data", "clean_full", "aa", "same.parquet"))
+    assert v["versions"]["same"][:2] == [st.st_size, st.st_mtime_ns]
+    assert set(E.FIXED) | {"core/r2_util.py"} <= set(r["code"]["files"])
+    assert set(r["code"]["libs"]) == {"python", "duckdb", "pyarrow"}
     assert r["peak_rss"] > 2**20 and r["bytes_received"] > 0 and r["requests"]["ListObjectsV2"] >= 1
     assert env.receipt("nn")["state"] == "unchecked" and env.receipt("nn")["exit"] == 2
     assert [f for f in os.listdir(os.path.join(env.repo, "core")) if f == "__pycache__"] == []
@@ -189,8 +212,99 @@ def test_a_good_receipt_is_not_made_again_and_a_changed_JSON_is(env):
 def test_an_old_result_does_not_stand_beside_a_new_failure(env):
     assert env.run() == 0
     env.stub("raise RuntimeError('x')")
-    assert env.run(max_age_h=0.0) == 1
+    time.sleep(1.1)
+    assert env.run(not_before=K.utcnow()) == 1                                   # the good result is from before
     assert not os.path.exists(os.path.join(env.out, "aa.json"))
+
+
+def named(env, rows):
+    p = os.path.join(os.path.dirname(env.src), "todo.tsv")
+    K.write_tsv(p, ("store", "name", "need"), [dict(zip(("store", "name", "need"), r)) for r in rows])
+    return p
+
+
+def test_named_files_of_any_store_and_either_root_are_compared(env):
+    """K4: nn is outside the content set. The second root of aa is one that footer_diff never looks at."""
+    real_tools(env)
+    for root, st, name, lo, r2, val in (
+            ("clean_full", "aa", "first", 3, 3, 1.0), ("clean_grouped", "aa", "sub/rev", 3, 3, 2.0),
+            ("clean_grouped", "aa", "shape", 3, 3, 2.0), ("clean_grouped", "aa", "level", 3, 3, 1.0),
+            ("clean_full", "nn", "old", 3, 5, 1.0), ("clean_full", "nn", "not asked", 3, 5, 1.0)):
+        rel = (root, st, *(name + ".parquet").split("/"))
+        parquet(os.path.join(env.repo, "data", *rel), lo)
+        parquet(os.path.join(env.repo, "r2", *rel), r2, value=val)
+    lst = named(env, [("clean_grouped/aa", "sub/rev", "content"), ("clean_grouped/aa", "shape", "footer"),
+                      ("clean_grouped/aa", "level", "content"), ("clean_grouped/aa", "gone", "footer"),
+                      ("clean_full/nn", "old", "content")])
+    assert env.run(files=lst) == 0, open(os.path.join(env.out, "clean_grouped__aa.log")).read()
+    d = K.read_json(os.path.join(env.out, "clean_grouped__aa.json"))
+    assert (d["root"], d["same"], [x[0] for x in d["revised"]], [x[0] for x in d["errors"]]) == (
+        "clean_grouped", 2, ["sub/rev"], ["gone"])
+    assert K.read_json(os.path.join(env.out, "clean_full__nn.json"))["behind"] == [["old", 3, 5]]
+    runs = E.Runs([env.out], env.repo, K.read_json(env.src)["stores"])
+    v = K.read_json(os.path.join(env.out, "clean_grouped__aa.versions.json"))["versions"]
+
+    def ask(name, content):
+        return runs.answer("clean_grouped", "aa", name, v.get(name), content)[0]
+    assert [ask("sub/rev", True), ask("shape", False), ask("shape", True), ask("level", True), ask("gone", False)] == [
+        "revised", "same", None, "equal", None]
+
+
+@pytest.mark.parametrize("row", [("clean_full/zz", "a", "footer"), ("other/aa", "a", "footer"), ("aa", "a", "footer"),
+                                 ("clean_full/aa", "a", "all"), ("clean_full/aa", "", "footer")])
+def test_a_wrong_row_in_the_file_list_is_refused(env, row):
+    with pytest.raises(K.Refused):
+        env.run(files=named(env, [row]))
+
+
+def test_an_empty_file_list_is_nothing_to_do_and_files_stands_alone(env):
+    assert env.run(files=named(env, [])) == 0 and not os.path.exists(os.path.join(env.out, "aa.json"))
+    lst = named(env, [("clean_full/aa", "a", "footer")])
+    for kw in ({"content": True}, {"only": ["aa"]}):
+        with pytest.raises(K.Refused):
+            env.run(files=lst, **kw)
+    with pytest.raises(K.Refused):
+        env.run(files=named(env, [("clean_full/aa", "a", "footer"), ("clean_full/aa", "a", "content")]))
+
+
+def test_L1_a_young_result_from_before_the_hold_is_not_used_again(env):
+    assert env.run() == 0
+    first = env.receipt()["start_utc"]
+    time.sleep(1.1)
+    assert env.run(not_before=K.utcnow()) == 0 and env.receipt()["start_utc"] > first
+    assert K.read_json(os.path.join(env.out, "_summary.json"))["oldest_start_utc"] == env.receipt()["start_utc"]
+
+
+@pytest.mark.parametrize("what", ["core/derive_csv.py", "updater/registry.yaml", "core/r2_util.py", "sources"])
+def test_M1_a_result_of_other_code_is_made_again(env, what):
+    assert env.run() == 0
+    first = os.stat(os.path.join(env.out, "aa.receipt.json")).st_mtime_ns
+    if what == "sources":
+        K.write_json(env.src, {"stores": [{"store": "aa", "content_set": False}]})
+    else:
+        with open(os.path.join(env.repo, *what.split("/")), "a") as f:
+            f.write("# another version")
+    assert env.run() == 0 and os.stat(os.path.join(env.out, "aa.receipt.json")).st_mtime_ns != first
+
+
+def test_a_checkout_without_the_fingerprint_code_is_refused(env):
+    os.remove(os.path.join(env.repo, "core", "derive_csv.py"))
+    with pytest.raises(K.Refused):
+        env.run()
+
+
+def test_a_file_that_moves_during_the_comparison_gets_no_version():
+    lo, r2 = {"a": [1, 10**9], "b": [1, 10**9], "c": [1, 9 * 10**9]}, {n: [1, "e", 1.0] for n in "abc"}
+    after = {"local": {**lo, "b": [1, 2 * 10**9]}, "r2": dict(r2)}
+    assert E.steady({"local": lo, "r2": r2}, after, 5.0) == ({"a": [1, 10**9, 1, "e", 1.0]}, ["b", "c"])
+    late = {"local": lo, "r2": {**r2, "a": [1, "e", 6.0]}}
+    assert E.steady(late, late, 20.0)[1] == [] and "a" in E.steady(late, late, 5.0)[1]
+    assert R.BUCKET == K.BUCKET and E.ROOTS == K.ROOTS
+
+
+def test_exit_2_without_its_text_is_a_failure(env):
+    env.stub("sys.exit(2)")
+    assert env.run() == 1 and env.receipt()["state"] == "failed"
 
 
 def test_the_window(env, tmp_path):
@@ -254,6 +368,9 @@ def test_the_two_lists_are_compared_by_store_folder():
     assert (r["only_in_catalogue"], r["only_in_registry"], r["names_withheld"]) == (["catonly"], ["regonly"], True)
     assert [s[k]["content_set"] for k in ("folder", "regonly", "loc", "catonly")] == [True, True, False, False]
     assert s["loc"]["reason"] and not s["catonly"]["reason"]
+    r = R.make_sources(["loc"], reg, K.Withheld({"hid", "hid2"}), {"loc", "nowhere", "hid2"})
+    assert r["only_in_the_scan"] == ["nowhere"]
+    assert [x["store"] for x in r["stores"]] == ["folder", "loc", "nowhere", "regonly"]
 
 
 def test_the_live_catalogue_is_refused(tmp_path):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import io
+import os
 from types import SimpleNamespace
 
 from botocore.hooks import HierarchicalEmitter
@@ -22,6 +23,80 @@ class ClientErr(Exception):
 def multipart(body: bytes, ps: int) -> str:
     parts = [body[i:i + ps] for i in range(0, len(body), ps)]
     return hashlib.md5(b"".join(hashlib.md5(p).digest() for p in parts)).hexdigest() + f"-{len(parts)}"
+
+
+class World:
+    """A scan folder, run folders and a small econ checkout, written as scan and footer_runs.py write them."""
+
+    def __init__(self, tmp, stores):
+        import evidence as E
+        import levelkit as K
+        self.E, self.K, self.t, self.stores, self.files, self.md5s = E, K, tmp, stores, {}, {}
+        self.data, self.scan, self.repo = (str(tmp / n) for n in ("data", "scan", "econ"))
+        self.src, self.withheld = str(tmp / "sources.json"), False
+        for p in E.FIXED:
+            f = os.path.join(self.repo, *p.split("/"))
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            with open(f, "w") as h:
+                h.write(p)
+        self.save()
+
+    def save(self):
+        self.K.write_json(self.src, {"stores": self.stores, "names_withheld": self.withheld})
+
+    def put(self, st, name, root="clean_full", local=b"local", r2=9, etag="e1", r2_dt=0.0,
+            ns=int(T0.timestamp()) * 10**9):
+        """One file; local=None or r2=None leaves that side out. The sizes differ, so md5 has nothing to say."""
+        s = self.files.setdefault((root, st), {"local": {}, "r2": {}})
+        p = os.path.join(self.data, root, st, *(name + ".parquet").split("/"))
+        for side in s.values():
+            side.pop(name, None)
+        if local is not None:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(local)
+            os.utime(p, ns=(ns, ns))
+            x = os.stat(p)
+            s["local"][name] = [x.st_size, x.st_mtime_ns]
+        if r2 is not None:
+            s["r2"][name] = [r2, etag, T0.timestamp() + r2_dt]
+
+    def listed(self, utc="2026-12-10T02:00:00Z", start="2026-12-10T02:00:00Z", to=None, form=2, bad=()):
+        """What `scan --relist --md5` leaves behind."""
+        d = to or self.scan
+        for n in ("list", "md5"):
+            os.makedirs(os.path.join(d, n), exist_ok=True)
+        self.K.write_json(os.path.join(d, "round.json"), {"start_utc": start})
+        self.K.write_json(os.path.join(d, "summary.json"), {"stores_not_listed": list(bad), "store_errors": []})
+        for (root, st), s in self.files.items():
+            self.K.write_json(os.path.join(d, "list", f"{root}__{st}.json"),
+                              {"v": form, "root": root, "store": st, "utc": utc, "error": None, **s})
+            self.K.write_json(os.path.join(d, "md5", f"{root}__{st}.json"), self.md5s.get((root, st), {}))
+
+    def md5(self, st, name, says, root="clean_full"):
+        s = self.files[root, st]
+        self.md5s.setdefault((root, st), {})[name] = [*s["local"][name], s["r2"][name][1], says]
+
+    def run(self, folder, st, content=False, root="clean_full", asked=None, start="2026-12-10T01:00:00Z", drop=None,
+            state="done", versions=None, **lists):
+        """What footer_runs.py leaves behind for the files that `put` made."""
+        d = str(self.t / folder)
+        os.makedirs(d, exist_ok=True)
+        base = os.path.join(d, f"{root}__{st}" if asked else st)
+        s = self.files.get((root, st), {"local": {}, "r2": {}})
+        now = {n: self.E.version(s, n) for n in s["local"] if n in s["r2"]}
+        res = {"source": st, "root": root, "same": 0, "behind": [], "ahead": [], "r2_only": [], "local_only": [],
+               "errors": [], **({"revised": []} if content or asked else {}), **lists}
+        res.pop(drop, None)
+        self.K.write_json(base + ".json", res)
+        self.K.write_json(base + ".versions.json", {"root": root, "versions": now if versions is None else versions,
+                                                    "moved": []})
+        self.K.write_json(base + ".receipt.json", {
+            "store": st, "content": content, "asked": asked, "state": state, "start_utc": start,
+            "json_sha256": self.K.sha256_file(base + ".json"),
+            "versions_sha256": self.K.sha256_file(base + ".versions.json"),
+            "code": self.E.code_now(self.repo, self.stores)})
+        return base
 
 
 class FakeS3:

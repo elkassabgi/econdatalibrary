@@ -21,22 +21,27 @@ a blind sync destroyed such files). Each one needs one signed decision: keep-loc
           stores.tsv gives the time of each listing.
           unjudged.tsv names each unjudged file with its reason. "no part size fits": the multipart ETag comes from
           no whole-MiB part size, or the bytes differ - md5 cannot tell which; a content run must.
-          r2_newer_local.tsv names each r2_newer file of the stores with `run_location: local`. They are outside
-          the content set, so a file with equal rows and newer values on R2 is in no footer list, no content run and
-          no row of `build`. Compare them with `footer_runs.py run --content --only <store>`.
+          r2_newer_local.tsv names each r2_newer file of the stores with `run_location: local` (K4).
           An md5 answer is kept for the same path, size, mtime_ns and ETag, so a second scan (--relist --md5) reads
           only the files that are new or changed. LIMIT: a write that keeps the size AND sets the old time back is
           not seen by this; the footer runs are the second look.
-  build   makes the decision list (TSV) from the footer JSONs and content JSONs of B27: one row for each `ahead`
-          file, one for each `revised` file that mirror_sync may not replace. A source with no JSON, a JSON with
-          `errors`, or a JSON that cannot be read gives an `unjudged` row, which nobody can sign: a new run must
-          remove it.
+  changed compares two scans (--old, --new) and names each file that is changed, new or gone, on which side.
+  todo    lists each file that still needs a comparison, for `footer_runs.py run --files`. A file is done when a run
+          in one of the --runs folders compared EXACTLY its version, with the code of now (rule U, evidence.py). So a
+          baseline and the few files that changed since are enough. In EVERY store: each file on both sides needs a
+          footer answer, or md5 proves the two equal; the content set needs a content answer for the rest; a store
+          outside the content set needs one for each file that is newer on R2 (K4) or that md5 cannot judge (K5).
+          --footer-after wants a footer answer of a run that began at or after that time for EACH file, as S5 (6).
+  build   makes the decision list (TSV) from the runs of B27: one row for each `ahead` file, one for each `revised`
+          file that mirror_sync may not replace, in every store. A file with no answer, or a store with no listing,
+          gives an `unjudged` row, which nobody can sign: a new run must remove it.
+          <out>.answers.tsv names each file that md5 cannot judge, with the answer of the comparison (K5).
           A SIGNATURE IS FOR ONE VERSION OF ONE FILE (plan review K1). Each row holds the local size and mtime_ns and
           the R2 ETag, from the scan's listing (--scan). --previous gives a signature only when these three AND the
           row counts are the same; the signatures that became void are named. Equal row counts alone are no reason:
           an old `take-r2` would write over a newer local file.
-          The order is: footer runs, `scan --relist --md5`, build. A listing older than the footer run, a file
-          written after that run began, or a local file that is not the listed one gives an `unjudged` row.
+          The order is: scan, todo, footer_runs, build. A local file that is not the listed one now gives an
+          `unjudged` row: scan again.
   check   rc 0 only when every row is signed (decision, reason, name, time), no row is unjudged, and each local file
           is still the one that was signed (size and mtime_ns, read now). Run it directly before the step that acts
           on the list. An empty list is accepted only when `build` wrote its receipt beside it: an absent list is not
@@ -44,8 +49,11 @@ a blind sync destroyed such files). Each one needs one signed decision: keep-loc
 
     python tools/selfhost/ahead_list.py scan --data E:/research/econfindatalibrary/data --out F:/.../b20 --budget-s 110
     python tools/selfhost/ahead_list.py scan --data ... --out F:/.../b20 --md5 --head
-    python tools/selfhost/ahead_list.py build --scan F:/.../b20 --sources F:/.../sources.json --footer F:/.../footer \\
-        --content F:/.../content --data ... --out F:/.../decisions.tsv [--previous F:/.../old.tsv]
+    python tools/selfhost/ahead_list.py changed --old F:/.../baseline/b20 --new F:/.../b20 --out F:/.../changed.tsv
+    python tools/selfhost/ahead_list.py todo --scan F:/.../b20 --sources F:/.../sources.json --econ-repo E:/... \\
+        --runs F:/.../hold --runs F:/.../baseline --out F:/.../todo.tsv
+    python tools/selfhost/ahead_list.py build --scan ... --sources ... --econ-repo ... --runs ... --data ... \\
+        --out F:/.../decisions.tsv [--previous F:/.../old.tsv]
     python tools/selfhost/ahead_list.py check --decisions F:/.../decisions.tsv --data E:/research/econfindatalibrary/data
 
 It never writes the store or R2. Names that may not be shown (R888) give one YES/NO line and count as not judged.
@@ -60,6 +68,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import evidence as E  # noqa: E402
 import levelkit as K  # noqa: E402
 
 DECISIONS = ("keep-local", "take-r2", "merge")
@@ -409,39 +418,80 @@ def local_version(data: str, root: str, store: str, name: str) -> list:
     return [st.st_size, st.st_mtime_ns]
 
 
-def file_version(scan: str, data: str, root: str, store: str, name: str, run: str) -> tuple:
-    """(root, size, mtime_ns, ETag) of the version that the footer run in folder `run` compared. ValueError, with a
-    safe text, when that cannot be shown: then nobody can sign the row."""
-    r = K.read_json(os.path.join(run, store + ".receipt.json"))
-    if r.get("state") != "done" or r["json_sha256"] != K.sha256_file(os.path.join(run, store + ".json")):
-        raise ValueError("the footer JSON has no good run receipt")
-    began = K.parse_utc(r["start_utc"]).timestamp()
-    rec = _load(_part(scan, "list", root, store), {})
-    if not rec or not in_round(rec, round_start(scan)) or rec["error"]:
-        raise ValueError("the scan has no good listing of the store")
-    if K.parse_utc(rec["utc"]).timestamp() <= began:
-        raise ValueError("the listing is older than the footer run: scan --relist")
-    lo, r2 = rec["local"].get(name), rec["r2"].get(name)
-    if not lo or not r2 or not r2[1]:
-        raise ValueError("the listing does not hold the file on both sides")
-    if local_version(data, root, store, name) != lo:
-        raise ValueError("the local file changed after the listing: scan --relist")
-    if lo[1] / 1e9 >= began or r2[2] >= began:
-        raise ValueError("a side was written after the footer run began: run the footers again")
-    return root, lo[0], lo[1], r2[1]
+def open_scan(folder: str) -> E.Scan:
+    try:
+        return E.Scan(folder, LISTING)
+    except (OSError, ValueError, KeyError) as e:
+        raise K.Refused(f"the scan folder is not whole ({type(e).__name__})") from None
 
 
-def _record(path: str, store: str, need_revised: bool) -> dict:
-    """A footer_diff JSON, whole or refused. A key that is absent is not an empty list."""
-    d = K.read_json(path)
-    keys = ["source", "root", "same", "behind", "ahead", "r2_only", "local_only", "errors"] + (["revised"] if need_revised
-                                                                                      else [])
-    lack = [k for k in keys if k not in d]
-    if lack:
-        raise ValueError(f"the JSON has no key {', '.join(lack)}")
-    if d["source"] != store:
-        raise ValueError("the JSON is for another source")
-    return d
+def changed(a) -> int:
+    """(o1) Each parquet that is another one, new or gone between two scans."""
+    old, new = open_scan(a.old), open_scan(a.new)
+    rows, bad = [], []
+    for st in sorted({*old.stores, *new.stores, *(x.split("/")[1] for x in old.not_listed | new.not_listed)}):
+        why = [w for s in (old, new) if (w := s.problem(st))]
+        if why:
+            bad.append(st)
+            continue
+        for root in K.ROOTS:
+            o, n = (s.listing(root, st) if root in s.stores.get(st, []) else {"local": {}, "r2": {}}
+                    for s in (old, new))
+            for f in sorted({*o["local"], *o["r2"], *n["local"], *n["r2"]}):
+                what = []
+                for side in ("local", "r2"):
+                    x, y = o[side].get(f), n[side].get(f)
+                    if x != y:
+                        what.append(f"{side} " + ("new" if x is None else "gone" if y is None else "changed"))
+                if what:
+                    size = n["r2"].get(f) or n["local"].get(f) or [0]
+                    rows.append({"store": f"{root}/{st}", "name": f, "what": ", ".join(what), "bytes": size[0]})
+    K.out_dir(os.path.dirname(a.out))
+    K.write_tsv(a.out, ("store", "name", "what", "bytes"), rows)
+    kinds = {}
+    for r in rows:
+        kinds[r["what"]] = kinds.get(r["what"], 0) + 1
+    print(f"{len(rows):,} file(s) in {len({r['store'] for r in rows})} store(s), {sum(r['bytes'] for r in rows):,} "
+          f"bytes: " + (", ".join(f"{k} {n:,}" for k, n in sorted(kinds.items())) or "nothing changed"))
+    if bad:
+        print(f"NOT COMPARED, no good listing on one side: {len(bad)} store(s): {', '.join(bad[:20])}")
+    return 1 if bad else 0
+
+
+def load_sources(path: str) -> list:
+    stores = K.read_json(path)["stores"]
+    names = [s["store"] for s in stores]
+    if not stores or len(set(names)) != len(names):
+        raise K.Refused("the source list is empty or holds a store two times")
+    return stores
+
+
+def todo(a) -> int:
+    scan, stores = open_scan(a.scan), load_sources(a.sources)
+    runs = E.Runs(a.runs, a.econ_repo, stores)
+    after = K.parse_utc(a.footer_after).timestamp() if a.footer_after else None
+    rows, bad, done = [], sorted(set(scan.stores) - {s["store"] for s in stores}), 0
+    for s in stores:
+        if scan.problem(s["store"]):
+            bad.append(s["store"])
+            continue
+        for f in E.files(scan, s, runs, after):
+            if f["kind"] == "open":
+                v = f["version"] or [0] * 5
+                rows.append({"store": f"{f['root']}/{s['store']}", "name": f["name"], "need": f["need"],
+                             "why": f["why"], "local_bytes": v[0], "r2_bytes": v[2]})
+            else:
+                done += 1
+    K.out_dir(os.path.dirname(a.out))
+    K.write_tsv(a.out, ("store", "name", "need", "why", "local_bytes", "r2_bytes"), rows)
+    print(f"{done:,} file(s) have an answer, {len(rows):,} need a run")
+    for need in ("footer", "content"):
+        for why in sorted({r["why"] for r in rows if r["need"] == need}):
+            x = [r for r in rows if r["need"] == need and r["why"] == why]
+            print(f"  {need}: {len(x):,} file(s), {sum(r['r2_bytes'] for r in x):,} bytes on R2: {why}")
+    if bad:
+        print(f"NOT JUDGED: {len(bad)} store(s) with no good listing or not in the source list: {', '.join(bad[:20])}")
+    return 1 if bad else 0
 
 
 def mirror_may_replace(store, root, name, r2_lm, data) -> bool:
@@ -457,47 +507,35 @@ def mirror_may_replace(store, root, name, r2_lm, data) -> bool:
         return False
 
 
-def build_rows(sources: list, footer: str, content: str | None, content_set: set, data: str, scan: str,
-               may_replace=mirror_may_replace) -> tuple[list, int]:
-    """(rows, revised files left to mirror_sync). `sources`: [{"store":, "unchecked": bool}]."""
-    rows, left = [], 0
-
-    def decide(st, kind, root, run, n, *ev):
-        try:
-            rows.append(_row(st, kind, n, *ev, version=file_version(scan, data, root, st, n, run)))
-        except Exception as e:                                            # noqa: BLE001 - not shown = not signable
-            rows.append(_row(st, "unjudged", n, detail=str(e) if type(e) is ValueError else type(e).__name__))
+def build_rows(scan: E.Scan, sources: list, runs: E.Runs, data: str, may_replace=mirror_may_replace) -> tuple:
+    """(rows, revised files left to mirror_sync, the answers for the files that md5 cannot judge)."""
+    rows, left, ans = [], 0, []
+    for st in sorted(set(scan.stores) - {s["store"] for s in sources}):
+        rows.append(_row(st, "unjudged", "*", detail="the store is not in the source list"))
     for s in sources:
-        st = s["store"]
-        if s.get("unchecked"):
-            continue                                      # B25 asks for its reason; there is no file to decide on
-        try:
-            d = _record(os.path.join(footer, st + ".json"), st, False)
-        except Exception as e:                                            # noqa: BLE001
-            rows.append(_row(st, "unjudged", "*", detail=f"no usable footer JSON ({type(e).__name__})"))
+        st, why = s["store"], scan.problem(s["store"])
+        if why:
+            rows.append(_row(st, "unjudged", "*", detail=why))
             continue
-        for n, lr, rr in d["ahead"]:
-            decide(st, "ahead", d["root"], footer, n, lr, rr)
-        for n, _err in d["errors"]:
-            rows.append(_row(st, "unjudged", n, detail="footer_diff could not compare it"))
-        if st not in content_set:
-            continue
-        try:
-            c = _record(os.path.join(content or "", st + ".json"), st, True)
-        except Exception as e:                                            # noqa: BLE001
-            rows.append(_row(st, "unjudged", "*", detail=f"no usable content JSON ({type(e).__name__})"))
-            continue
-        for n, _err in c["errors"]:
-            rows.append(_row(st, "unjudged", n, detail="footer_diff --content could not compare it"))
-        for n, lr, rr, lfp, rfp, lm in c["revised"]:
-            if may_replace(st, c["root"], n, lm, data):
+        for f in E.files(scan, s, runs):
+            v = f["version"]
+            if v and f["bytes"] is None:
+                ans.append({"store": f"{f['root']}/{st}", "name": f["name"],
+                            "answer": f"no answer: {f['why']}" if f["kind"] == "open" else f["kind"]})
+            if f["kind"] == "open":
+                rows.append(_row(st, "unjudged", f["label"], detail=f["why"]))
+            if f["kind"] not in ("ahead", "revised"):
+                continue
+            if f["kind"] == "revised" and may_replace(st, f["root"], f["name"], f["ev"][4], data):
                 left += 1
-            else:
-                decide(st, "revised", c["root"], content, n, lr, rr, lfp, rfp)
-    seen = {}
-    for r in rows:
-        seen.setdefault((r["source"], r["kind"], r["name"]), r)
-    return [seen[k] for k in sorted(seen)], left
+                continue
+            try:
+                same = local_version(data, f["root"], st, f["name"]) == v[:2]
+            except OSError:
+                same = False
+            rows.append(_row(st, f["kind"], f["label"], *f["ev"][:4], version=(f["root"], v[0], v[1], v[3])) if same else
+                        _row(st, "unjudged", f["label"], detail="the local file changed after the listing: scan again"))
+    return sorted(rows, key=lambda r: (r["source"], r["kind"], r["name"])), left, ans
 
 
 def carry(rows: list, previous: list) -> tuple[int, list]:
@@ -548,23 +586,23 @@ def evidence(rows: list) -> str:
 
 def build(a, may_replace=mirror_may_replace) -> int:
     K.out_dir(os.path.dirname(a.out))
-    src = K.read_json(a.sources)
-    sources = src["stores"]
-    if not sources:
-        raise K.Refused("the source list is empty")
-    content_set = {s["store"] for s in sources if s["content_set"] and not s.get("unchecked")}
-    for s in sources:                                     # exit 2 of the footer run = no local store (B27 receipt)
-        rp = os.path.join(a.footer, s["store"] + ".receipt.json")
-        s["unchecked"] = os.path.exists(rp) and K.read_json(rp).get("state") == "unchecked"
-    rows, left = build_rows(sources, a.footer, a.content, content_set, a.data, a.scan, may_replace)
+    sources, scan = load_sources(a.sources), open_scan(a.scan)
+    rows, left, ans = build_rows(scan, sources, E.Runs(a.runs, a.econ_repo, sources), a.data, may_replace)
     kept, void = carry(rows, K.read_tsv(a.previous, COLS)) if a.previous else (0, [])
     K.write_tsv(a.out, COLS, rows)
-    K.write_json(a.out + ".receipt.json", {"utc": K.utcnow(), "evidence": evidence(rows), "rows": len(rows), "signatures_void": void,
-                                           "stores": len(sources), "revised_left_to_mirror_sync": left,
+    K.write_tsv(a.out + ".answers.tsv", ("store", "name", "answer"), ans)
+    K.write_json(a.out + ".receipt.json", {"utc": K.utcnow(), "evidence": evidence(rows), "rows": len(rows),
+                                           "signatures_void": void, "stores": len(sources),
+                                           "revised_left_to_mirror_sync": left,
                                            "sources_sha256": K.sha256_file(a.sources)})
     kinds = {k: sum(r["kind"] == k for r in rows) for k in ("ahead", "revised", "unjudged")}
     print(f"{len(sources)} store(s): ahead {kinds['ahead']}, revised {kinds['revised']}, unjudged "
           f"{kinds['unjudged']}; revised files left to mirror_sync {left}; signatures kept {kept}, void {len(void)}")
+    said = {}
+    for x in ans:
+        w = x["answer"].split(":")[0]
+        said[w] = said.get(w, 0) + 1
+    print(f"files that md5 cannot judge: {len(ans)}" + "".join(f"; {k} {n}" for k, n in sorted(said.items())))
     for v in void[:20]:
         print("  VOID  " + "  ".join(v))
     return report_open(rows)
@@ -576,7 +614,8 @@ def moved_since(rows: list, data: str) -> list:
     for r in rows:
         if is_signed(r):
             try:
-                same = [str(x) for x in local_version(data, r["root"], r["source"], r["name"])] == [
+                same = [str(x) for x in local_version(data, r["root"], r["source"],
+                                                        r["name"].removeprefix(r["root"] + ":"))] == [
                     r["local_size"], r["local_mtime_ns"]] and bool(r["r2_etag"])
             except OSError:
                 same = False
@@ -619,11 +658,20 @@ def main(argv=None) -> int:
     p.add_argument("--relist", action="store_true")
     p.add_argument("--max-age-h", type=float, default=6.0, help="list a store again when its listing is older")
     p.add_argument("--only", action="append", default=[])
-    p = sub.add_parser("build")
-    for x in ("--sources", "--footer", "--scan", "--data", "--out"):
+    p = sub.add_parser("changed")
+    for x in ("--old", "--new", "--out"):
         p.add_argument(x, required=True)
-    p.add_argument("--content")
-    p.add_argument("--previous")
+    for cmd in ("todo", "build"):
+        p = sub.add_parser(cmd)
+        for x in ("--sources", "--scan", "--econ-repo", "--out"):
+            p.add_argument(x, required=True)
+        p.add_argument("--runs", action="append", default=[], metavar="FOLDER",
+                       help="an --out folder of footer_runs.py; the newest first, then the baseline")
+        if cmd == "todo":
+            p.add_argument("--footer-after", help="ISO, with zone")
+        else:
+            p.add_argument("--data", required=True)
+            p.add_argument("--previous")
     p = sub.add_parser("check")
     p.add_argument("--decisions", required=True)
     p.add_argument("--data", required=True)
@@ -632,9 +680,7 @@ def main(argv=None) -> int:
         if a.cmd == "scan":
             print(f"priority: {K.below_normal()}")
             return scan(a)
-        if a.cmd == "build":
-            return build(a)
-        return check(a)
+        return {"changed": changed, "todo": todo, "build": build, "check": check}[a.cmd](a)
     except K.Refused as e:
         print(f"REFUSED: {e}")
         return 2

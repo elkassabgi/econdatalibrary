@@ -1,70 +1,71 @@
-"""B25 (T0 plan, (b3)): tools/selfhost/level_proof.py. The seven planted controls of the plan, then more faults."""
+"""B25 (T0 plan, (b3)): tools/selfhost/level_proof.py. The seven planted controls of the plan, then L2, rule U and more."""
 import os
 import sys
 
 import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path[:0] = [os.path.join(ROOT, "tools", "selfhost")]
+sys.path[:0] = [os.path.join(ROOT, "tests"), os.path.join(ROOT, "tools", "selfhost")]
+import _level_fake as F  # noqa: E402
 import ahead_list as A  # noqa: E402
 import level_proof as P  # noqa: E402
 import levelkit as K  # noqa: E402
 
-AFTER, RUN = "2026-12-10T00:00:00Z", "2026-12-10T01:00:00Z"
+AFTER, RUN, BEFORE = "2026-12-10T00:00:00Z", "2026-12-10T01:00:00Z", "2026-12-09T01:00:00Z"
 REV = ["r", 3, 3, "fl", "fr", "2026-12-01T00:00:00Z"]
+LM = int(F.T0.timestamp()) * 10**9
 
 
-class Env:
-    """cc = in the content set; ll = run_location local."""
+class Env(F.World):
+    """cc = in the content set; ll = run_location local. Each has one file, base."""
+
     def __init__(self, tmp):
-        self.t = tmp
-        self.f, self.c = str(tmp / "footer"), str(tmp / "content")
-        os.makedirs(self.f)
-        os.makedirs(self.c)
-        self.stores = [{"store": "cc", "content_set": True, "reason": ""},
-                       {"store": "ll", "content_set": False, "reason": "run_location: local"}]
-        self.withheld, self.decided, self.why = False, [], []
+        super().__init__(tmp, [{"store": "cc", "content_set": True, "reason": ""},
+                               {"store": "ll", "content_set": False, "reason": "run_location: local"}])
+        self.decided, self.why, self.folders = [], [], ["footer", "content"]
         self.side = {"mode": "verify", "listing_utc": RUN, "differences": [], "copy": {"k": "equal"},
-                     "lane": {"1": "equal", "2": "equal", "3": "equal"}}
-        self.run("cc")
-        self.run("ll")
-        self.run("cc", content=True, revised=[])
+                     "names_withheld": False, "lane": {"1": "equal", "2": "equal", "3": "equal"}}
+        self.put("cc", "base")
+        self.put("ll", "base")
+        self.runs()
 
-    def run(self, store, content=False, state="done", start=RUN, drop=None, **lists):
-        folder = self.c if content else self.f
-        js = os.path.join(folder, store + ".json")
-        r = {"store": store, "content": content, "state": state, "start_utc": start}
-        if state == "done":
-            d = {"source": store, "root": "clean_full", "same": 4, "behind": [], "ahead": [], "r2_only": [],
-                 "local_only": [], "errors": [], **lists}
-            d.pop(drop, None)
-            K.write_json(js, d)
-            r["json_sha256"] = K.sha256_file(js)
-        elif os.path.exists(js):
-            os.remove(js)
-        K.write_json(os.path.join(folder, store + ".receipt.json"), r)
+    def runs(self, store=None, revised=(), names=(), **lists):
+        """New runs of both stores for the files that are there now; the lists are for `store`. The files of `names`
+        and of the lists are made first."""
+        for n in [*names, *(x[0] for k in lists.values() for x in k if not isinstance(x, str)),
+                  *(x[0] for x in revised)]:
+            if n not in self.files["clean_full", store]["local"]:
+                self.put(store, n)
+        for st in ("cc", "ll"):
+            self.run("footer", st, **(lists if st == store else {}))
+        x = store == "cc"
+        self.run("content", "cc", content=True, revised=list(revised) if x else [], **(lists if x else {}))
 
-    def both(self, store, revised=(), **lists):
-        self.run(store, **lists)
-        self.run(store, content=True, revised=list(revised), **lists)
-
-    def decide(self, kind, row, decision="keep-local", store="cc"):
-        self.decided.append({**A._row(store, kind, *row), "decision": decision, "reason": "why", "signed_by": "me",
-                             "signed_utc": AFTER})
+    def decide(self, kind, row, decision="keep-local", store="cc", root="clean_full"):
+        f = self.files.get((root, store), {"local": {}, "r2": {}})
+        n = row[0]
+        v = (root, *f["local"][n], f["r2"][n][1]) if n in f["local"] and n in f["r2"] else (root, 1, 1, "e1")
+        self.decided.append({**A._row(store, kind, *row, version=v), "decision": decision, "reason": "why",
+                             "signed_by": "me", "signed_utc": AFTER})
 
     def reason(self, kind, store, name="*"):
         self.why.append({"kind": kind, "store": store, "name": name, "reason": "why", "signed_by": "me"})
 
-    def proof(self, *extra):
-        p = {n: str(self.t / n) for n in ("sources.json", "decisions.tsv", "reasons.tsv", "verify.json", "proof.json")}
-        K.write_json(p["sources.json"], {"stores": self.stores, "names_withheld": self.withheld})
+    def proof(self, *extra, start="2026-12-10T02:00:00Z"):
+        p = {n: str(self.t / n) for n in ("decisions.tsv", "reasons.tsv", "verify.json", "proof.json")}
+        self.save()
+        self.listed(start=start, utc=start)
         K.write_tsv(p["decisions.tsv"], A.COLS, self.decided)
         K.write_json(p["decisions.tsv"] + ".receipt.json", {"evidence": A.evidence(self.decided)})
         K.write_tsv(p["reasons.tsv"], ("kind", "store", "name", "reason", "signed_by"), self.why)
         K.write_json(p["verify.json"], self.side)
-        return P.main(["--sources", p["sources.json"], "--footer", self.f, "--content", self.c, "--decisions",
+        runs = [x for f in self.folders for x in ("--runs", str(self.t / f))]
+        return P.main(["--sources", self.src, "--scan", self.scan, "--econ-repo", self.repo, *runs, "--decisions",
                        p["decisions.tsv"], "--reasons", p["reasons.tsv"], "--sidecars", p["verify.json"], "--after",
                        AFTER, "--out", p["proof.json"], *extra])
+
+    def problems(self, store):
+        return " | ".join(K.read_json(str(self.t / "proof.json"))["stores"][store]["problems"])
 
 
 @pytest.fixture
@@ -79,51 +80,134 @@ def test_1_a_clean_store_passes(env, capsys):
 
 
 def test_2_a_store_with_exactly_the_signed_rows_passes(env):
-    env.both("cc", ahead=[["a/x", 10, 8]], revised=[REV])
+    env.runs("cc", ahead=[["a/x", 10, 8]], revised=[REV])
     env.decide("ahead", ("a/x", 10, 8))
     env.decide("revised", REV[:5])
     assert env.proof() == 0
 
 
 def test_3_an_unsigned_ahead_row_fails(env):
-    env.both("cc", ahead=[["a/x", 10, 8]])
+    env.runs("cc", ahead=[["a/x", 10, 8]])
     assert env.proof() == 1
 
 
 def test_4_an_unsigned_revised_row_fails(env):
-    env.both("cc", revised=[REV])
+    env.runs("cc", revised=[REV])
     assert env.proof() == 1
 
 
-def test_5_a_content_JSON_with_no_revised_key_fails(env, capsys):
-    env.run("cc", content=True, drop="revised")
-    assert env.proof() == 1 and "no key `revised`" in capsys.readouterr().out
+def test_5_a_content_JSON_with_no_revised_key_fails(env):
+    env.run("content", "cc", content=True, drop="revised")
+    assert env.proof() == 1 and "no key `revised`" in env.problems("cc")
 
 
 def test_6_an_unchecked_store_with_no_reason_fails(env):
-    env.run("ll", state="unchecked")
+    del env.files["clean_full", "ll"]
+    os.remove(os.path.join(env.data, "clean_full", "ll", "base.parquet"))
     assert env.proof() == 1
     env.reason("unchecked", "ll")
     assert env.proof() == 0
+    env.put("ll", "cloud", local=None)
+    assert env.proof() == 0                                                      # on R2 only: the same reason
+    env.decide("ahead", ("a", 1, 0), store="ll")
+    assert env.proof() == 1
 
 
 def test_7_an_unexplained_local_only_row_of_a_content_set_store_fails(env):
-    env.both("cc", local_only=["gone"])
-    env.run("ll", local_only=["mine"])                           # counted only: local is the writer
+    env.put("cc", "gone", r2=None)
+    env.put("ll", "mine", r2=None)                                               # counted only: local is the writer
     assert env.proof() == 1
     env.reason("local_only", "cc", "gone")
     assert env.proof() == 0
     assert K.read_json(str(env.t / "proof.json"))["stores"]["ll"]["local_only"] == 1
 
 
+# ---- L2, K4 and K5: a file of a store outside the content set -----------------------------------------------------
+
+def test_L2_a_newer_file_on_r2_in_a_local_store(env):
+    env.put("ll", "r", r2_dt=60.0)
+    env.runs()
+    assert env.proof() == 1 and "only the footer was compared" in env.problems("ll")
+    env.folders.append("named")
+    env.run("named", "ll", asked={"r": "content"})
+    assert env.proof() == 0                                                      # the content is equal
+    env.run("named", "ll", asked={"r": "content"}, revised=[REV])
+    assert env.proof() == 1 and "no signed decision" in env.problems("ll")
+    env.decide("revised", REV[:5], store="ll")
+    assert env.proof() == 0
+    env.decided.clear()
+    env.decide("revised", REV[:5], "take-r2", store="ll")
+    assert env.proof() == 1
+
+
+def test_K5_a_file_that_md5_cannot_judge(env):
+    env.put("ll", "big", local=b"local", r2=5)
+    env.md5("ll", "big", None)
+    env.runs()
+    assert env.proof() == 1
+    env.folders.append("named")
+    env.run("named", "ll", asked={"big": "content"}, errors=[["big", "content R2 X"]])
+    assert env.proof() == 1
+    env.run("named", "ll", asked={"big": "content"})
+    assert env.proof() == 0
+
+
+def test_the_second_root_of_a_store_is_judged_too(env):
+    env.put("cc", "base", root="clean_grouped")
+    env.runs()
+    assert env.proof() == 1 and "clean_grouped:base: no content answer" in env.problems("cc")
+    env.folders.insert(0, "named")
+    env.run("named", "cc", root="clean_grouped", asked={"base": "content"})
+    assert env.proof() == 0
+
+
+# ---- rule U: baseline + unchanged ---------------------------------------------------------------------------------
+
+def test_U_an_old_content_answer_is_good_and_an_old_footer_answer_is_not(env):
+    env.run("content", "cc", content=True, start=BEFORE)
+    assert env.proof() == 0
+    env.run("footer", "cc", start=BEFORE)
+    assert env.proof() == 1 and "older than --after" in env.problems("cc")
+
+
+@pytest.mark.parametrize("change", ["size", "time", "etag", "code", "during"])
+def test_U_the_baseline_is_not_good_for_another_version_or_other_code(env, change):
+    env.run("content", "cc", content=True, start=BEFORE, versions={} if change == "during" else None)
+    if change == "code":
+        with open(os.path.join(env.repo, "core", "derive_csv.py"), "a") as f:
+            f.write("#")
+    elif change != "during":
+        env.put("cc", "base", **{"size": {"local": b"another size"}, "time": {"ns": LM + 100}, "etag": {"etag": "e2"}}[change])
+    env.run("footer", "cc")
+    env.run("footer", "ll")
+    assert env.proof() == 1
+    why = {"code": "comparing code", "during": "written during"}.get(change, "another version")
+    assert f"base: no content answer: " in env.problems("cc") and why in env.problems("cc")
+    env.run("hold", "cc", asked={"base": "content"})
+    env.folders.insert(0, "hold")
+    assert env.proof() == 0
+
+
+def test_a_file_that_was_pulled_is_level_by_its_md5(env):
+    env.put("cc", "base", local=b"local", r2=5)
+    env.md5("cc", "base", True)
+    env.run("footer", "cc")
+    assert env.proof() == 0
+    env.md5s["clean_full", "cc"]["base"][3] = False
+    assert env.proof() == 1
+
+
 # ---- more faults -----------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("lists", [{"behind": [["x", 1, 2]]}, {"errors": [["x", "R2 E"]]}, {"r2_only": ["x"]}])
+@pytest.mark.parametrize("fault", ["behind", "errors", "r2_only"])
 @pytest.mark.parametrize("store", ["cc", "ll"])
-def test_behind_errors_and_unexplained_r2_only(env, store, lists):
-    env.both(store, **lists) if store == "cc" else env.run(store, **lists)
-    assert env.proof() == 1
-    if "r2_only" in lists:
+def test_behind_errors_and_unexplained_r2_only(env, store, fault):
+    if fault == "r2_only":
+        env.put(store, "x", local=None)
+    else:
+        env.runs(store, **{fault: [["x", 1, 2] if fault == "behind" else ["x", "R2 E"]]})
+    assert env.proof() == 1 and "x" in env.problems(store)
+    if fault == "r2_only":
         env.reason("r2_only", store, "x")
         assert env.proof() == 0
 
@@ -133,13 +217,24 @@ def test_behind_errors_and_unexplained_r2_only(env, store, lists):
     ("merge", ["a", 12, 8], True), ("merge", ["a", 9, 8], False), ("merge", ["a", 12, 9], False),
     ("take-r2", ["a", 10, 8], False), ("keep-local", None, False), ("merge", None, False), ("take-r2", None, True)])
 def test_ahead_must_be_exactly_the_signed_rows(env, decision, found, ok):
-    env.run("ll", ahead=[found] if found else [])
+    env.runs("ll", names=["a"], ahead=[found] if found else [])
     env.decide("ahead", ("a", 10, 8), decision, store="ll")
     assert env.proof() == (0 if ok else 1)
 
 
+@pytest.mark.parametrize("decision,change,ok", [
+    ("keep-local", {"ns": LM + 100}, False), ("keep-local", {"local": b"other"}, True), ("keep-local", {"etag": "e2"}, False),
+    ("merge", {"local": b"merged file"}, True), ("merge", {"etag": "e2"}, False)])
+def test_N3_a_signature_is_for_one_version_also_with_equal_row_counts(env, decision, change, ok):
+    env.runs("ll", ahead=[["a", 10, 8]])
+    env.decide("ahead", ("a", 10, 8), decision, store="ll")
+    env.put("ll", "a", **change)
+    env.run("footer", "ll", ahead=[["a", 10, 8]])
+    assert env.proof() == (0 if ok else 1)          # five other bytes with the old time: the named limit of rule U
+
+
 def test_a_revised_file_with_another_fingerprint_is_not_the_signed_one(env):
-    env.both("cc", revised=[REV])
+    env.runs("cc", revised=[REV])
     env.decide("revised", (*REV[:3], "fl", "another"))
     assert env.proof() == 1
 
@@ -149,42 +244,47 @@ def test_an_unjudged_decision_row_fails(env):
     assert env.proof() == 1
 
 
-@pytest.mark.parametrize("store,content", [("cc", False), ("ll", False), ("cc", True)])
-@pytest.mark.parametrize("fault", ["absent", "old", "failed", "failed with a JSON", "edited", "cut", "other", "unchecked with a JSON"])
-def test_a_run_that_is_not_proven_fails(env, store, content, fault):
-    folder = env.c if content else env.f
-    js, rc = (os.path.join(folder, store + e) for e in (".json", ".receipt.json"))
-    lists = {"revised": []} if content else {}
+@pytest.mark.parametrize("store,folder", [("cc", "footer"), ("ll", "footer"), ("cc", "content")])
+@pytest.mark.parametrize("fault", ["absent", "failed", "edited", "cut", "other", "unchecked", "other root"])
+def test_a_run_that_is_not_proven_fails(env, store, folder, fault):
+    if (store, folder) == ("cc", "footer"):
+        env.run("content", "cc", content=True, start=BEFORE)     # else the new content run is a footer answer too
+    base, kw = str(env.t / folder / store), {"content": folder == "content"}
     if fault == "absent":
-        os.remove(rc)
-    elif fault == "old":
-        env.run(store, content, start="2026-12-09T23:59:59Z", **lists)
-    elif fault == "failed":
-        env.run(store, content, state="failed")
-    elif fault == "failed with a JSON":
-        K.write_json(rc, {**K.read_json(rc), "state": "failed"})
+        os.remove(base + ".receipt.json")
+    elif fault in ("failed", "unchecked"):
+        env.run(folder, store, state=fault, **kw)
     elif fault == "edited":
-        with open(js, "a") as f:
+        with open(base + ".json", "a") as f:
             f.write(" ")
     elif fault == "cut":
-        env.run(store, content, drop="local_only", **lists)
-    elif fault == "other":
-        env.run(store, content, source="zz", **lists)
+        env.run(folder, store, drop="local_only", **kw)
+    elif fault == "other root":
+        env.run(folder, store, **kw)
+        K.write_json(base + ".json", {**K.read_json(base + ".json"), "root": "clean_grouped"})
+        K.write_json(base + ".receipt.json", {**K.read_json(base + ".receipt.json"),
+                                              "json_sha256": K.sha256_file(base + ".json")})
     else:
-        K.write_json(rc, {**K.read_json(rc), "state": "unchecked"})
+        env.run(folder, store, source="zz", **kw)
     assert env.proof() == 1
 
 
-def test_a_content_run_in_the_footer_place_is_not_accepted(env):
-    r = os.path.join(env.c, "cc.receipt.json")
-    K.write_json(r, {**K.read_json(r), "content": False})
+def test_a_footer_run_in_the_content_folder_is_not_a_content_run(env):
+    env.run("content", "cc", content=False)
     assert env.proof() == 1
 
 
-def test_the_two_runs_must_agree(env):
-    env.run("cc", ahead=[["a", 10, 8]])
-    env.decide("ahead", ("a", 10, 8))
+def test_the_scan_must_be_new_and_whole(env):
+    assert env.proof(start="2026-12-09T23:59:59Z") == 1
+    assert env.proof() == 0
+    env.put("nobody", "z")                                                       # a store that the source list lacks
     assert env.proof() == 1
+
+
+def test_a_store_that_the_scan_did_not_list_fails(env):
+    real = env.listed
+    env.listed = lambda **kw: real(bad=["clean_full/ll"], **kw)
+    assert env.proof() == 1 and "no good listing" in env.problems("ll")
 
 
 def test_a_store_outside_the_content_set_needs_a_reason(env):
@@ -199,6 +299,13 @@ def test_a_store_outside_the_content_set_needs_a_reason(env):
     {"lane": {}}, {"lane": {"1": "equal", "2": "equal", "3": "differs"}}, {"listing_utc": None}])
 def test_the_sidecar_receipt(env, change):
     env.side.update(change)
+    assert env.proof() == 1
+
+
+def test_N2_withheld_names_in_the_sidecar_receipt_need_the_review(env):
+    env.side["names_withheld"] = True
+    assert env.proof() == 1 and env.proof("--withheld-reviewed") == 0
+    del env.side["names_withheld"]
     assert env.proof() == 1
 
 
@@ -219,7 +326,7 @@ def test_general_faults(env):
 
 @pytest.mark.parametrize("change", [{"kind": "zz"}, {"reason": ""}, {"signed_by": ""}, {"name": "*"}])
 def test_a_reason_must_be_whole(env, change):
-    env.run("ll", r2_only=["x"])
+    env.put("ll", "x", local=None)
     env.reason("r2_only", "ll", "x")
     env.why[0].update(change)
     assert env.proof() == 2
