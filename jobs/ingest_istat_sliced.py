@@ -62,6 +62,7 @@ from jobs._sdmx_common import (  # noqa: E402
     UA, NS,
     parse_sdmx_period, parse_sdmx_csv, parse_sdmx_xml,
 )
+from core.atomic import atomic_replace  # noqa: E402
 # THE SHARED ISTAT PACER (DESIGN 7): every request this crawler sends takes a token of the ONE budget the
 # fetcher, the tools and any second crawler share (jobs/_istat_pacer.py). Imported after the path insert above.
 from jobs import _istat_pacer as _pacer  # noqa: E402
@@ -102,6 +103,9 @@ STR_ACCEPT  = "application/vnd.sdmx.structure+xml;version=2.1"
 OUT_DIR     = os.path.join(ROOT, "data", "clean_full", "istat")
 DONE_PATH   = os.path.join(OUT_DIR, "_sliced_done.json")
 UNREC_PATH  = os.path.join(OUT_DIR, "_sliced_unrecoverable.json")
+ROWS_FILE   = "_sliced_rows.json"    # in OUT_DIR: {flow id: rows this crawler wrote}
+TMP_SUFFIX  = ".crawl.tmp"           # only this crawler writes names that end so; the updater's end otherwise
+TMP_OLD_S   = 3600                   # a temporary file untouched for this long is of a run that was cut
 
 # Decade windows for time slicing. SDMX startPeriod/endPeriod are inclusive and
 # accept bare years; ISTAT clamps to the flow's real range, so over-wide bounds
@@ -890,7 +894,10 @@ def _dimension_slice_second(flow: dict, store: dict, dims: list,
 # ──────────────────────────────── parquet write ────────────────────────────
 
 def write_flow(flow_id: str, store: dict) -> int:
-    """Write the de-duped obs store to one zstd parquet. Returns row count."""
+    """Write the de-duped obs store to one zstd parquet. Returns row count.
+
+    To a temporary file beside it, read back, then os.replace: a run that is cut here leaves no file under the final
+    name. The next start would take one for a finished flow and mark it done."""
     if not store:
         return 0
     # Deterministic order: by (series_key, obs_date)
@@ -904,8 +911,64 @@ def write_flow(flow_id: str, store: dict) -> int:
         "obs_date":   pa.array(dates, pa.date32()),
         "value":      pa.array(vals,  pa.float64()),
     })
-    pq.write_table(tbl, out_path, compression="zstd")
-    return pq.read_metadata(out_path).num_rows
+    tmp = f"{out_path}.{os.getpid()}{TMP_SUFFIX}"
+    try:
+        pq.write_table(tbl, tmp, compression="zstd")
+        n = pq.read_metadata(tmp).num_rows
+        if n != tbl.num_rows:
+            raise RuntimeError(f"{flow_id}: {n:,} rows read back of {tbl.num_rows:,} written")
+        # The record goes first. A run cut between the two lines leaves a record without a file: the flow is taken
+        # again. For a file that is replaced (--only), the smaller number holds until the new file is there. An old
+        # file without a record gets none here: the new number would make the good old file look broken.
+        rows_path = os.path.join(OUT_DIR, ROWS_FILE)
+        rows = _load_json(rows_path, {})
+        had = rows.get(flow_id)
+        if had is not None or not os.path.exists(out_path):
+            _save_json(rows_path, {**rows, flow_id: n if had is None else min(n, had)})
+        atomic_replace(tmp, out_path)              # retried while a reader has the old file open (Windows)
+        _save_json(rows_path, {**rows, flow_id: n})
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return n
+
+
+def file_state(flow_id: str, rows: dict) -> str:
+    """'missing', 'whole' or 'broken' for the flow's parquet.
+
+    broken: the footer cannot be read, or the file holds fewer rows than this crawler wrote (more is normal: the updater
+    adds the new periods). A file from before the record exists is judged by its footer alone. An error of the system (in use,
+    no permission, no memory) is no proof of a broken file, so it reads as whole and the file stays."""
+    path = os.path.join(OUT_DIR, f"{flow_id}.parquet")
+    try:
+        n = pq.read_metadata(path).num_rows
+    except FileNotFoundError:
+        return "missing"
+    except (pa.ArrowException, OSError) as e:
+        if isinstance(e, MemoryError) or (isinstance(e, OSError) and e.errno is not None):
+            log(f"  WARN {flow_id}: its file could not be opened ({type(e).__name__}); it is left alone")
+            return "whole"
+        log(f"  BROKEN FILE {flow_id}: its footer cannot be read ({type(e).__name__}); the flow is taken again")
+        return "broken"
+    if n < rows.get(flow_id, 0):
+        log(f"  BROKEN FILE {flow_id}: {n:,} rows, but {rows[flow_id]:,} were written; the flow is taken again")
+        return "broken"
+    return "whole"
+
+
+def sweep_temporary_files() -> int:
+    """Remove what a cut run of this crawler left. A young file can belong to a second run (--only) and stays."""
+    n = 0
+    for name in os.listdir(OUT_DIR):
+        path = os.path.join(OUT_DIR, name)
+        try:
+            if name.endswith(TMP_SUFFIX) and time.time() - os.path.getmtime(path) > TMP_OLD_S:
+                os.remove(path)
+                n += 1
+                log(f"  removed {name}, left by a run that was cut")
+        except OSError as e:
+            log(f"  WARN could not remove {name}: {type(e).__name__}")
+    return n
 
 
 # ──────────────────────────────── checkpoint I/O ───────────────────────────
@@ -927,11 +990,12 @@ def _save_json(path: str, obj):
     os.replace(tmp, path)
 
 
-def is_incomplete(flow_id: str, done: set, unrec: dict) -> bool:
-    """A flow is incomplete if no parquet exists for it yet. (A done-marker or
-    a prior unrecoverable entry are handled by the caller's skip logic.)"""
-    out_path = os.path.join(OUT_DIR, f"{flow_id}.parquet")
-    return not os.path.exists(out_path)
+def is_incomplete(flow_id: str, done: set, rows: dict) -> bool:
+    """A flow is incomplete if it has no parquet and no done mark, or if its parquet is broken: a done mark does not
+    count then, because an earlier start could give it to a broken file. (A flow with a done mark and no file is one that
+    ISTAT answered with no observations.)"""
+    state = file_state(flow_id, rows)
+    return state == "broken" or (state == "missing" and flow_id not in done)
 
 
 # ──────────────────────────────── main ─────────────────────────────────────
@@ -1101,6 +1165,7 @@ def _main():
     os.makedirs(OUT_DIR, exist_ok=True)
     done  = set(_load_json(DONE_PATH, []))
     unrec = _load_json(UNREC_PATH, {})
+    rows  = _load_json(os.path.join(OUT_DIR, ROWS_FILE), {})
 
     log("ISTAT sliced completion pass")
     log(f"Output: {OUT_DIR}")
@@ -1129,13 +1194,14 @@ def _main():
                 "(both down/erroring). Nothing to do; watcher will relaunch.")
             return
         flows = [f for f in catalog_flows
-                 if is_incomplete(f["id"], done, unrec) and f["id"] not in done]
-        log(f"Incomplete (no parquet yet, not done): {len(flows)} flows")
+                 if is_incomplete(f["id"], done, rows)]
+        log(f"Incomplete (no whole parquet yet, not done): {len(flows)} flows")
 
     if list_only:
         for f in flows:
             print(f"  {f['id']:48s}  {f.get('name','')}")
         return
+    sweep_temporary_files()
 
     if not flows:
         log("Nothing incomplete. Done.")
@@ -1149,10 +1215,9 @@ def _main():
     for idx, flow in enumerate(flows, 1):
         fid = flow["id"]
         log(f"[{idx}/{len(flows)}] {fid}  [{flow.get('name','')[:54]}]")
-        out_path = os.path.join(OUT_DIR, f"{fid}.parquet")
 
         # Resumability for the full run: skip if already present (unless --only).
-        if not only_ids and os.path.exists(out_path):
+        if not only_ids and file_state(fid, rows) == "whole":
             log(f"  already present, skipping")
             done.add(fid)
             continue
