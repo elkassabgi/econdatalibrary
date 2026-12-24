@@ -1,11 +1,12 @@
-"""istat: which flows a turn asks, and the flow files that only the crawler's folder has.
+"""istat: which flows a turn asks, and the flow files that wait for the store.
 
-The updater walks the files that the STORE lists. jobs/ingest_istat_sliced.py writes into the local folder. While the
-store is R2 nothing carried a new file from that folder to R2, so the updater never asked for such a flow again. On
-2026-12-24 that was 1,775 of 2,530 files, the monthly unemployment rate among them.
+The updater walks the files that the STORE lists. Files that the crawler made and that the store does not have were never
+asked for again. On 2026-12-24 that was 1,775 of 2,530 files, the monthly unemployment rate among them.
 
+WHERE THEY WAIT: core.crawl_out.waiting_dir("istat"), with both stores. While the store is R2 also the crawler's own folder,
+because jobs/ingest_istat_sliced.py writes there; under a local store that folder IS the store.
 A new file goes to the store in the moment when its flow is asked, never before: so no file is there without the new
-periods and without its CSVs. Under a local store the folder IS the store and nothing is carried.
+periods and without its CSVs. It is a copy: the waiting file stays where it is, and a file that the store has is kept.
 """
 from __future__ import annotations
 
@@ -13,10 +14,13 @@ import datetime as dt
 import json
 import os
 import time
+import uuid
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+
+from core import crawl_out, cutover
 
 from ... import blob, config
 from ...notes import NEW_FILES_NOTE
@@ -42,6 +46,7 @@ COUNT_FILE = "_catalogued_flows.json"
 # whole turn, so a turn that is killed leaves them without a CSV. The next turn asks them first.
 CARRIED_FILE = "_new_files_carried.json"
 MIN_AGE_S = 3600
+SOURCE_FILE = "_new_files_source.json"          # {flow: [size, time]} of the waiting file that went to the store
 REFUSED_FILE = "_new_files_refused.json"       # beside the store's files: {flow: why}, for a person to read
 
 # The crawler's logs of 2026-07-19 to 2026-08-03 name a window without an answer for these files; for the other 1,769
@@ -103,29 +108,27 @@ def _crawler_note(folder: str, name: str) -> dict:
     return d
 
 
-def fault(folder: str, flow: str, written: dict, gaps: dict) -> str | None:
+def fault(path: str, flow: str, written: dict, gaps: dict) -> str | None:
     """Why this file must not go to the store, or None. A fault of one file never stops the others."""
     try:
-        return _fault(folder, flow, written, gaps)
+        return _fault(path, flow, written, gaps)
     except Exception as e:                                             # noqa: BLE001
         return f"cannot be checked ({type(e).__name__})"
 
 
-def _fault(folder: str, flow: str, written: dict, gaps: dict) -> str | None:
+def _fault(path: str, flow: str, written: dict, gaps: dict) -> str | None:
     if flow in gaps:
         return "ISTAT gave no answer for some periods of it"
     if flow in WINDOW_MISSING and flow not in written:
         return "a window of time is missing; to be crawled again"
     try:
-        tbl = pq.read_table(os.path.join(folder, flow + ".parquet"), columns=["series_key", "obs_date", "value"])
+        tbl = pq.read_table(path, columns=["series_key", "obs_date", "value"])
     except (pa.ArrowInvalid, KeyError) as e:
         return f"cannot be read ({type(e).__name__})"
     n = tbl.num_rows
     if n < written.get(flow, 0):
         return f"{n:,} rows, but {written[flow]:,} were written"
     values = pc.sum(pc.is_finite(tbl.column("value"))).as_py() or 0
-    if not values:
-        return "no value in it"
     if 2 * values < n:
         return f"only {values:,} of {n:,} rows have a value; a person must look"
     span = pc.min_max(tbl.column("obs_date")).as_py()
@@ -134,19 +137,52 @@ def _fault(folder: str, flow: str, written: dict, gaps: dict) -> str | None:
     return None
 
 
-def new_files(folder: str, stored: list, known: set, tally, room: int) -> tuple[list, list, dict]:
+def waiting_files(folder: str, stored: list, source: str) -> dict:
+    """{name: path} of every flow file that waits and that the store lacks; of two with one name the younger one.
+    RAISES when the switch is made and the waiting folder is not prepared (tools/crawl_waiting.py puts a mark there last,
+    after the crawler's notes): without the folder nothing would come in and nobody would know, and without the notes a file
+    with a hole would go through."""
+    if cutover.is_cut_over() and not crawl_out.prepared(source):
+        raise FileNotFoundError(f"the waiting folder has no {crawl_out.PREPARED}")
+    have, out = set(stored), {}
+    for d in (crawl_out.waiting_dir(source), folder):                  # under a local store `folder` is the store: all in `have`
+        for n in os.listdir(d) if os.path.isdir(d) else ():
+            if n.endswith(".parquet") and n not in have:
+                p = os.path.join(d, n)
+                if n not in out or os.path.getmtime(p) > os.path.getmtime(out[n]):
+                    out[n] = p
+    return out
+
+
+def not_taken(folder: str, stored: list, source: str) -> list:
+    """Flows with a waiting file that is not the one that went to the store, while the store has a file: the crawler took
+    a flow with a gap again. The store's file is never replaced from here, so a person must know."""
+    place, have, out = crawl_out.waiting_dir(source), set(stored), []
+    if not os.path.isdir(place):
+        return []
+    went = json.loads(blob.read_bytes(os.path.join(folder, SOURCE_FILE)) or b"{}")
+    for n in sorted(os.listdir(place)):
+        if n in have and went.get(n[:-8]) != _print(os.path.join(place, n)):
+            out.append(n[:-8])
+    return out
+
+
+def _print(path: str) -> list:
+    st = os.stat(path)
+    return [st.st_size, int(st.st_mtime)]
+
+
+def new_files(folder: str, files: dict, known: set, tally, room: int, source: str) -> tuple[list, list, dict, int]:
     """-> (up to `room` files that go to the store in this turn, headline flows first; every catalogued file that
-    the store lacks; {flow: why} of the refused). A refused file is booked once, in the turn that first sees the
-    reason; after that it stands in REFUSED_FILE, in the log and in the count of the mail."""
-    if blob._r2_routed() is None or not os.path.isdir(folder):
-        return [], [], {}
-    have = set(stored)
-    names = [n for n in os.listdir(folder) if n.endswith(".parquet") and n not in have and n[:-8] in known]
+    waits; {flow: why} of the refused; how many are too young). A refused file is booked once, in the turn that first
+    sees the reason; after that it stands in REFUSED_FILE, in the log and in the count of the mail."""
+    names = [n for n in files if n[:-8] in known]
     if not names:
-        return [], [], {}
+        return [], [], {}, 0
     rank = {f: i for i, f in enumerate(HEADLINE)}
     names.sort(key=lambda n: (rank.get(n[:-8], len(rank)), n))
-    written, gaps = _crawler_note(folder, "_sliced_rows.json"), _crawler_note(folder, "_sliced_gaps.json")
+    notes = crawl_out.out_dir(source)
+    written, gaps = _crawler_note(notes, "_sliced_rows.json"), _crawler_note(notes, "_sliced_gaps.json")
     path = os.path.join(folder, REFUSED_FILE)
     raw = blob.read_bytes(path)
     try:
@@ -154,17 +190,18 @@ def new_files(folder: str, stored: list, known: set, tally, room: int) -> tuple[
     except (ValueError, TypeError):
         before = {}                                                    # then each refused file is booked once more
     refused = {f: why for f, why in before.items() if f + ".parquet" in names}
-    take = []
+    take, young = [], 0
     for n in names:
         if len(take) >= room:
             break
         flow = n[:-8]
         try:
-            if time.time() - os.path.getmtime(os.path.join(folder, n)) < MIN_AGE_S:
+            if time.time() - os.path.getmtime(files[n]) < MIN_AGE_S:
+                young += 1
                 continue
         except OSError:                                                # it went away: the crawler writes it again
             continue
-        why = fault(folder, flow, written, gaps)
+        why = fault(files[n], flow, written, gaps)
         if why is None:
             refused.pop(flow, None)
             take.append(n)
@@ -174,18 +211,44 @@ def new_files(folder: str, stored: list, known: set, tally, room: int) -> tuple[
         refused[flow] = why
     if refused != before:
         blob.write_bytes_atomic(path, json.dumps(refused, indent=1, sort_keys=True).encode("utf-8"))
-    print(f"[istat] {len(names)} catalogued file(s) are only in the crawler's folder: {len(take)} go to the store in "
+    print(f"[istat] {len(names)} catalogued file(s) wait for the store: {len(take)} go to the store in "
           f"this turn, {len(refused)} refused" + (f" ({'; '.join(f'{f}: {w}' for f, w in sorted(refused.items()))})"
                                                   if refused else ""), flush=True)
-    return take, names, refused
+    return take, names, refused, young
 
 
-def put_new(path: str) -> None:
-    """Create the store object from the crawler's file. If the object exists already, the store's own is kept."""
-    with open(path, "rb") as f:
+class ChangedAfterCheck(Exception):
+    """The crawler wrote the waiting file again after fault() had read it."""
+
+
+def put_new(waiting: str, path: str, checked: list) -> bool:
+    """Create the store's file `path` from the waiting file that had the print `checked` when it was checked. False: the
+    store has one already, and that one is kept."""
+    with open(waiting, "rb") as f:
         data = f.read()
-    if blob._r2_routed().put_if(blob._path_to_key(path), data, if_none_match=True) is None:
+        st = os.fstat(f.fileno())
+    if [len(data), int(st.st_mtime)] != checked or _print(waiting) != checked:
+        raise ChangedAfterCheck(waiting)
+    r2 = blob._r2_routed()
+    if r2 is not None:
+        made = r2.put_if(blob._path_to_key(path), data, if_none_match=True) is not None
+    else:
+        tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.link(tmp, path)                                         # fails when there is one; a rename can write over it
+            made = True
+        except FileExistsError:
+            made = False
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    if not made:
         print(f"[istat] {os.path.basename(path)} is in the store already; it is kept as it is", flush=True)
+    return made
 
 
 class Turn:
@@ -199,25 +262,49 @@ class Turn:
         self.refused: dict = {}
         self.left_out: list = []
         self.folder = folder
+        self.source = source
         self.owed: set = set()
+        self.files_waiting: dict = {}
+        self.checked: dict = {}                                        # {name: print} taken BEFORE the check reads the file
+        self.no_row = 0
+        self.not_taken: list = []
+        self.why_none = "the pass ended before it asked one"            # what the mail says when files wait and none went
         room = NEW_PER_TURN
         try:
             self.owed = self._read_owed()
         except Exception as e:                                         # noqa: BLE001
             room = 0                                                   # a list that is not known must not be written over
+            self.why_none = f"{CARRIED_FILE} could not be read"
             tally.transient_unit(f"new files: {CARRIED_FILE} could not be read ({type(e).__name__}), none taken")
+        try:
+            self.files_waiting = waiting_files(folder, stored, source)
+            self.not_taken = not_taken(folder, stored, source)
+        except Exception as e:                                         # noqa: BLE001 - the stored flows are asked anyway
+            tally.transient_unit(f"new files: the look at the waiting files failed ({type(e).__name__}), none taken")
+        if not crawl_out.may_send(source):
+            room, self.why_none = 0, (f"nothing goes to the store between the preparation of the switch "
+                                      f"({crawl_out.closed_since(source)}) and the switch")
         known = whole_catalogue(folder, {n[:-8] for n in stored}, source)
         if isinstance(known, str):
             print(f"[istat] the catalogue {known}: every stored flow is asked and no new file is taken", flush=True)
-            if blob._r2_routed() is not None or not known.startswith("is not readable"):
+            self.waiting, self.why_none = list(self.files_waiting), f"the catalogue {known}"
+            if blob._r2_routed() is not None or self.waiting or not known.startswith("is not readable"):
                 tally.transient_unit(f"the catalogue {known}")
         else:
-            room -= len(self.owed & known & {n[:-8] for n in stored})
+            earlier = len(self.owed & known & {n[:-8] for n in stored})
+            if room and earlier >= room:
+                self.why_none = f"{earlier} of earlier passes come first"
+            room -= earlier
+            self.no_row = sum(n[:-8] not in known for n in self.files_waiting)
             try:
-                new, self.waiting, self.refused = new_files(folder, stored, known, tally, room)
+                self.checked = {n: _print(p) for n, p in self.files_waiting.items()}
+                new, self.waiting, self.refused, young = new_files(folder, self.files_waiting, known, tally, room, source)
                 self.carry = set(new)
+                if room > 0 and not new:
+                    self.why_none = f"{len(self.refused)} are refused and {young} are younger than an hour"
             except Exception as e:                                     # noqa: BLE001 - the stored flows are asked anyway
-                tally.transient_unit(f"new files: the look at the crawler's folder failed ({type(e).__name__}), none taken")
+                self.waiting, self.why_none = list(self.files_waiting), "the look at them failed"
+                tally.transient_unit(f"new files: the look at the waiting files failed ({type(e).__name__}), none taken")
             self.left_out = sorted(n[:-8] for n in rotated if n[:-8] not in known)
             rotated = [n for n in rotated if n[:-8] in known]
         there = set(rotated) | self.carry
@@ -240,9 +327,23 @@ class Turn:
         self.owed = flows
 
     def put(self, path: str) -> None:
+        if not crawl_out.may_send(self.source):                        # it can be closed while a pass runs
+            raise PermissionError("closed")
         self._write_owed(self.owed | {os.path.basename(path)[:-8]})    # FIRST: a kill can come at any time after it
-        put_new(path)
+        self.why_none = "no copy into the store succeeded"
+        name = os.path.basename(path)
+        if not put_new(self.files_waiting[name], path, self.checked[name]):
+            self.not_taken = sorted({*self.not_taken, name[:-8]})
+            self.why_none = "the store got another file for it in the meantime"
+            return
         self.taken.append(path)
+        try:                                                           # AFTER the copy: a kill between the two names a file
+            note = os.path.join(self.folder, SOURCE_FILE)              # that did go in, never hides one that did not
+            went = json.loads(blob.read_bytes(note) or b"{}")
+            went[name[:-8]] = self.checked[name]
+            blob.write_bytes_atomic(note, json.dumps(went).encode("utf-8"))
+        except Exception as e:                                         # noqa: BLE001 - the file is in the store
+            print(f"[istat] {SOURCE_FILE} was not written ({type(e).__name__})", flush=True)
 
     def handed_over(self, flows) -> None:
         """The turn returns its Result with these flows, so the CSV step gets them. The others stay on the list."""
@@ -257,8 +358,14 @@ class Turn:
         parts = []
         if self.waiting:
             parts.append(f"{len(self.waiting) - len(self.taken):,} still wait, {len(self.taken)} went to the store in this "
-                         f"pass" + (f", {len(self.refused)} of the waiting are refused ({', '.join(sorted(self.refused)[:3])})"
-                                    if self.refused else ""))
+                         f"pass" + ("" if self.taken else f" because {self.why_none}")
+                         + (f", {len(self.refused)} of the waiting are refused ({', '.join(sorted(self.refused)[:3])})"
+                            if self.refused else ""))
+        if self.no_row:
+            parts.append(f"{self.no_row:,} files wait for a catalogue row")
+        if self.not_taken:
+            parts.append(f"{len(self.not_taken):,} newer files are not taken because the store has one already "
+                         f"({', '.join(self.not_taken[:3])})")
         if self.left_out:
             parts.append(f"{len(self.left_out):,} stored flows have no catalogue row and are not asked "
                          f"({', '.join(self.left_out[:3])})")

@@ -1,7 +1,8 @@
 """istat: files that only the crawler's folder has reach the store and are asked in the same turn; the headline flows are
 asked in every turn (updater/strategies/fetchers/_istat_new_files.py), through the real istat.update().
 
-The store is R2 here: `store` holds what R2 has, `rig.out` is the crawler's folder."""
+`two`: the store is R2, `store` holds what R2 has, `rig.out` is the crawler's folder. `local`: the store is `rig.out` and the
+files wait in core.crawl_out.waiting_dir."""
 from __future__ import annotations
 
 import datetime as dt
@@ -59,15 +60,24 @@ def two(rig, tmp_path, monkeypatch):  # noqa: F811
         "write_bytes_atomic": staticmethod(istat.blob.write_bytes_atomic)}))
     monkeypatch.setattr(nf.config, "ROOT", str(tmp_path))
     monkeypatch.setattr(nf, "MIN_CATALOGUED", 1)
+    monkeypatch.setattr(nf.cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
+    monkeypatch.setattr(nf.crawl_out, "STORE_ROOT", str(rig.out.parent))
+    monkeypatch.setattr(nf.crawl_out, "WAITING_ROOT", str(tmp_path / "data" / "_waiting"))
     db = tmp_path / "data" / "catalog.db"
 
+    flag = tmp_path / "CUTOVER"
+
     def catalogue(*ids):
-        con = sqlite3.connect(db)
-        con.execute("CREATE TABLE IF NOT EXISTS series(series_id TEXT PRIMARY KEY)")
-        con.execute("DELETE FROM series")
+        switched = flag.exists()                  # after the switch a test may not write a catalogue without the lock
+        flag.unlink(missing_ok=True)
+        con = sqlite3.connect(":memory:")         # and written in one go: a commit on a busy disk took seconds
+        con.execute("CREATE TABLE series(series_id TEXT PRIMARY KEY)")
         con.executemany("INSERT INTO series VALUES(?)", [("istat:" + i,) for i in ids] + [("istata:Z",)])
         con.commit()
+        db.write_bytes(con.serialize())
         con.close()
+        if switched:
+            flag.write_text("")
 
     def stored(*flows):
         for f in flows:
@@ -206,7 +216,8 @@ def test_a_broken_note_of_the_crawler_takes_nothing_and_stops_nothing(two, name,
     (two.out / name).write_text(text)
     res, host, _ = two.go()
     assert two.r2["puts"] == [] and list(host.starts) == ["F01"]
-    assert res.status == "partial" and "new files: the look at the crawler's folder failed" in res.error
+    assert res.status == "partial" and "new files: the look at the waiting files failed" in res.error
+    assert "1 still wait, 0 went to the store in this pass because the look at them failed" in res.error
 
 
 @pytest.mark.parametrize("call", ["read_bytes", "write_bytes_atomic"])
@@ -388,11 +399,250 @@ def test_an_upload_that_fails_is_said_and_the_turn_goes_on(two, monkeypatch):
     two.new("N1")
     two.catalogue("F01", "N1")
 
-    def fail(path):
+    def fail(waiting, path, checked):
         raise OSError("no")
     monkeypatch.setattr(nf, "put_new", fail)
     res, host, _ = two.go()
     assert list(host.starts) == ["F01"] and res.status == "partial" and "N1: new file not taken" in res.error
+    assert "0 went to the store in this pass because no copy into the store succeeded" in res.error
+
+
+@pytest.fixture
+def local(two, tmp_path, monkeypatch):
+    """After the switch: the store is the folder itself, the flag is there, and the files wait beside it."""
+    from core import catalog_path
+    two.r2["on"] = False
+    monkeypatch.setattr(catalog_path, "BUILD_PATH", str(tmp_path / "data" / "catalog.db"))
+    (tmp_path / "CUTOVER").write_text("")
+    two.place = tmp_path / "data" / "_waiting" / "istat"
+    two.place.mkdir(parents=True)
+    (two.place / nf.crawl_out.PREPARED).write_text("{}")
+
+    def stored(*flows):
+        for f in flows:
+            pq.write_table(_table((1.0,)), two.out / f"{f}.parquet")
+
+    def wait(flow, table=None, age_h=5):
+        p = two.place / f"{flow}.parquet"
+        pq.write_table(_table() if table is None else table, p)
+        os.utime(p, (os.path.getmtime(p) - age_h * 3600,) * 2)
+        return p
+    two.stored, two.wait = stored, wait
+    return two
+
+
+def test_with_a_local_store_a_waiting_file_is_copied_and_asked_in_the_same_turn(local):
+    local.stored("F01")
+    p = local.wait("N1")
+    local.wait("X1")                                                       # no catalogue row
+    local.catalogue("F01", "N1")
+    before = p.read_bytes()
+    res, host, _ = local.go()
+    assert list(host.starts) == ["N1", "F01"] and "N1" in res.series_cursors
+    assert pq.read_metadata(local.out / "N1.parquet").num_rows == 3 and p.read_bytes() == before
+    assert local.r2["puts"] == [] and not (local.out / "X1.parquet").exists()
+    assert not [n for n in os.listdir(local.out) if n.endswith(".tmp")]
+    assert "0 still wait, 1 went to the store in this pass, and 1 files wait for a catalogue row" in res.error
+    res, host, _ = local.go()                                              # it is in the store now
+    assert sorted(host.starts) == ["F01", "N1"] and "still wait" not in res.error
+
+
+def test_with_a_local_store_the_headline_flow_leads_and_the_cap_holds(local, monkeypatch):
+    monkeypatch.setattr(nf, "NEW_PER_TURN", 2)
+    local.stored("F01")
+    for f in ("A0", "A1", HEAD):
+        local.wait(f)
+    local.catalogue("F01", "A0", "A1", HEAD)
+    res, host, _ = local.go()
+    assert list(host.starts) == [HEAD, "A0", "F01"] and "1 still wait, 2 went to the store" in res.error
+
+
+@pytest.mark.parametrize("what", ["no value", "gap", "short"])
+def test_with_a_local_store_a_bad_file_stays_out(local, what):
+    local.stored("F01")
+    local.wait("N1", BAD.get(what))
+    local.catalogue("F01", "N1")
+    if what == "gap":
+        (local.place / "_sliced_gaps.json").write_text(json.dumps({"N1": {"windows": ["2003: timeout"]}}))
+    if what == "short":
+        (local.place / "_sliced_rows.json").write_text(json.dumps({"N1": 9}))
+    for status in ("partial", "ok"):
+        res, host, _ = local.go()
+        assert list(host.starts) == ["F01"] and not (local.out / "N1.parquet").exists() and res.status == status
+        assert "0 went to the store in this pass because 1 are refused and 0 are younger than an hour" in res.error
+
+
+def test_with_a_local_store_a_file_that_came_meanwhile_is_kept(local, monkeypatch):
+    local.stored("F01")
+    local.wait("N1")
+    local.catalogue("F01", "N1")
+    real = nf.new_files
+
+    def late(*a):
+        got = real(*a)
+        pq.write_table(_table((7.0,)), local.out / "N1.parquet")
+        return got
+    monkeypatch.setattr(nf, "new_files", late)
+    res, _, _ = local.go()
+    assert 7.0 in pq.read_table(local.out / "N1.parquet").column("value").to_pylist()
+    assert not [n for n in os.listdir(local.out) if n.endswith(".tmp")]
+    assert "0 went to the store in this pass because the store got another file for it in the meantime" in res.error
+    monkeypatch.setattr(nf, "new_files", real)
+    for r in (res, local.go()[0]):
+        assert "1 newer files are not taken because the store has one already (N1)" in r.error
+
+
+@pytest.mark.parametrize("kind", ["two", "local"])
+def test_a_file_that_changed_after_the_check_is_not_taken(kind, request, monkeypatch):
+    t = request.getfixturevalue(kind)
+    t.stored("F01")
+    t.new("N1") if kind == "two" else t.wait("N1")
+    t.catalogue("F01", "N1")
+    real, place = nf.new_files, t.out if kind == "two" else t.place
+
+    def again(*a):
+        got = real(*a)
+        pq.write_table(_table((8.0, 9.0)), place / "N1.parquet")
+        return got
+    monkeypatch.setattr(nf, "new_files", again)
+    res, _, _ = t.go()
+    assert res.status == "partial" and "N1: new file not taken into the store: ChangedAfterCheck" in res.error
+    assert not (t.store / "N1.parquet").exists()
+
+
+def test_a_note_that_cannot_be_written_does_not_undo_the_copy(local, monkeypatch):
+    local.stored("F01")
+    local.wait("N1")
+    local.catalogue("F01", "N1")
+    real = nf.blob.write_bytes_atomic
+
+    def write(path, data):
+        if str(path).endswith(nf.SOURCE_FILE):
+            raise OSError("full")
+        real(path, data)
+    monkeypatch.setattr(nf.blob, "write_bytes_atomic", write)
+    res, _, _ = local.go()
+    assert res.status == "ok" and (local.out / "N1.parquet").exists() and "1 went to the store" in (res.error or "1 went to the store")
+
+
+@pytest.mark.parametrize("why", ["young", "catalogue", "earlier", "ended"])
+def test_a_turn_that_takes_none_says_why(local, monkeypatch, why):
+    monkeypatch.setattr(nf, "NEW_PER_TURN", 1)
+    local.stored("F01")
+    local.wait("N1", age_h=0.1 if why == "young" else 5)
+    local.catalogue("F01", "N1")
+    if why == "catalogue":
+        monkeypatch.setattr(nf, "MIN_CATALOGUED", 5)
+    if why == "earlier":
+        (local.out / nf.CARRIED_FILE).write_text('["F01"]')
+    want = {"young": "0 are refused and 1 are younger than an hour", "catalogue": "the catalogue has rows for 1 of 1",
+            "earlier": "1 of earlier passes come first", "ended": "the pass ended before it asked one"}[why]
+    if why == "ended":
+        t = nf.Turn(str(local.out), ["F01.parquet"], ["F01.parquet"], "istat", istat.Tally())
+        said = t.note()
+    else:
+        said = local.go()[0].error
+    assert f"1 still wait, 0 went to the store in this pass because {want}" in said, said
+
+
+def test_a_waiting_folder_that_is_not_there_is_said_after_the_switch_only(local, tmp_path, monkeypatch):
+    local.stored("F01")
+    local.catalogue("F01")
+    os.remove(local.place / nf.crawl_out.PREPARED)
+    res, host, _ = local.go()
+    assert list(host.starts) == ["F01"] and res.status == "partial" and "waiting files failed (FileNotFoundError)" in res.error
+    os.rmdir(local.place)
+    assert local.go()[0].status == "partial"
+    os.remove(tmp_path / "CUTOVER")
+    assert local.go()[0].status == "ok"
+
+
+def test_old_notes_in_the_store_folder_are_not_read_after_the_switch(local):
+    """The crawler writes its notes where the files wait. An old gap in the store's folder would stand for ever."""
+    local.stored("F01")
+    local.wait("N1")
+    local.catalogue("F01", "N1")
+    (local.out / "_sliced_gaps.json").write_text(json.dumps({"N1": {"windows": ["2003: timeout"]}}))
+    local.go()
+    assert (local.out / "N1.parquet").exists()
+
+
+def test_a_flow_that_the_crawler_took_again_is_named_and_the_store_keeps_its_file(local):
+    local.stored("F01")
+    local.wait("N1")
+    local.catalogue("F01", "N1")
+    local.go()
+    res, _, _ = local.go()
+    assert "not taken" not in (res.error or ""), "the file that went to the store is no news"
+    local.wait("N1", _table((8.0, 9.0, 9.5)), age_h=1.5)
+    local.wait("F01", _table((8.0,)))
+    res, _, _ = local.go()
+    assert "2 newer files are not taken because the store has one already (F01, N1)" in res.error and res.status == "ok"
+    assert 8.0 not in pq.read_table(local.out / "N1.parquet").column("value").to_pylist()
+
+
+def test_with_r2_both_folders_are_read_and_the_younger_file_wins(two, tmp_path):
+    two.stored("F01")
+    place = tmp_path / "data" / "_waiting" / "istat"
+    place.mkdir(parents=True)
+    for i, (flow, here, there) in enumerate((("N1", 5, 9), ("N2", 9, 5))):
+        two.new(flow, _table((5.0,)), age_h=here)
+        pq.write_table(_table((6.0,)), place / f"{flow}.parquet")
+        t = os.path.getmtime(place / f"{flow}.parquet") - there * 3600
+        os.utime(place / f"{flow}.parquet", (t, t))
+    two.catalogue("F01", "N1", "N2")
+    two.go()
+    got = [pq.read_table(two.store / f"{f}.parquet").column("value").to_pylist()[0] for f in ("N1", "N2")]
+    assert got == [5.0, 6.0]
+
+
+def test_between_the_preparation_and_the_switch_nothing_goes_to_r2_and_the_mail_says_so(two, tmp_path, monkeypatch):
+    place = tmp_path / "data" / "_waiting" / "istat"
+    place.mkdir(parents=True)
+    two.stored("F01")
+    two.new("N1")
+    pq.write_table(_table((6.0,)), place / "N2.parquet")
+    os.utime(place / "N2.parquet", (1e9, 1e9))
+    two.catalogue("F01", "N1", "N2")
+    (place / "_prepared.json").write_text("{}")
+    os.utime(place / "_prepared.json", (1.8e9, 1.8e9))
+    res, host, _ = two.go()
+    assert two.r2["puts"] == [] and list(host.starts) == ["F01"] and res.status == "ok"
+    assert ("2 still wait, 0 went to the store in this pass because nothing goes to the store between the preparation of "
+            "the switch (2027-01-15) and the switch") in res.error
+    with monkeypatch.context() as mp:                                      # it is closed while the pass runs
+        real, asked = nf.crawl_out.may_send, []
+        mp.setattr(nf.crawl_out, "may_send", lambda s: asked.append(s) or (len(asked) == 1 or real(s)))
+        res, _, _ = two.go()
+    assert two.r2["puts"] == [] and "N1: new file not taken into the store: PermissionError" in res.error
+    (place / "_send_open.json").write_text("{}")                            # the switch was given up
+    two.go()
+    assert sorted(two.r2["puts"]) == ["N1", "N2"]
+
+
+def test_the_waiting_folder_is_outside_the_store_and_the_mark_or_the_flag_decides(tmp_path, monkeypatch):
+    from core import crawl_out as c
+    from updater import config
+    assert c.store_dir("istat") == config.source_dir("istat")
+    assert os.path.commonpath([c.waiting_dir("istat"), config.DATA_ROOT]) != config.DATA_ROOT
+    monkeypatch.setattr(c.cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
+    assert c.out_dir("istat") == c.store_dir("istat")
+    (tmp_path / "CUTOVER").write_text("")
+    assert c.out_dir("istat") == c.waiting_dir("istat") and c.may_send("istat")
+    os.remove(tmp_path / "CUTOVER")
+    monkeypatch.setattr(c, "WAITING_ROOT", str(tmp_path / "w"))
+    assert c.out_dir("istat") == c.store_dir("istat") and c.may_send("istat")
+    (tmp_path / "w" / "istat").mkdir(parents=True)
+    (tmp_path / "w" / "istat" / c.PREPARED).write_text("{}")
+    assert c.out_dir("istat") == c.waiting_dir("istat") and not c.may_send("istat") and c.may_send("other")
+    real = os.stat
+
+    def stat(p, *a, **k):
+        if str(p).endswith(c.PREPARED):
+            raise PermissionError(13, "in use")
+        return real(p, *a, **k)
+    monkeypatch.setattr(c.os, "stat", stat)
+    assert c.prepared("other"), "a mark that cannot be read counts as there"
 
 
 def test_under_a_local_store_nothing_is_carried_and_only_catalogued_flows_are_asked(two):
