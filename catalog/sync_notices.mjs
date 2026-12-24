@@ -1,16 +1,21 @@
-// node catalog/sync_notices.mjs [--check]
+// node catalog/sync_notices.mjs [--check | --from <result of tools/check_part_notes.py> [--confirm <id>,<id>...]]
 //
 // catalog/source_notices.json is the one place where a data warning is written. This program checks it and writes the
 // worker's copy, api/worker/src/sourceNoticesData.ts. With --check it writes nothing and fails when the copy is old.
+// With --from it first corrects the notes that are false in the result, in source_notices.json itself; what needs a person it names and leaves.
+// The store cannot say whether the series that came are ALL the other groups. So a note goes out, or says now "the other groups begin on ...",
+// only for the ids after --confirm: look at the publisher's table first. When they are not all, write the words again with their number:
+// "Up to <date> we hold only 2 series: ...".
 //
 // A source has one notice or a list of them. A notice: { title, text, action } for the whole source, and for a part of it also
 //   "scope": { "ids": [full public ids], "prefixes": [full public ids up to and with a colon] },   one of the two is enough
 //   "scope": { "ids": { id: [words, mark] } } with "own": the text for ONE series, in which {words} stands for the words of its id. "text" is
 //   then what the source as a whole shows. Such a notice says which part of the publisher's
 //   table we hold. It is no fault of the data: the API gives it as data_note and data_mark (the short text for lists), never as data_warning.
-//   Its words must stay true when new dates come, so they name a date ("Up to <last date with one value> we hold only: ..."). They are made from the store:
-//   make them again on the day of the merge, and take the id out in the same step when its table has been loaded in full.
+//   Its words must stay true when new dates come, so they name a date ("Up to <last date with one value> we hold only: ..."). tools/check_part_notes.py
+//   reads the store and names each one that is not true any more; --from corrects them. Run both on the day of the merge.
 //   "series": the number of series that the scope takes (tools/check_notice_scopes.mjs compares it with the catalogue).
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,6 +77,45 @@ export function faults(file, hidden) {
   return out;
 }
 
+const WORDS = /^(?:Up to|Before) \d{4}-\d\d-\d\d we hold only((?: \d+ series)?: .+?)(?:\. The other groups begin (?:on that date|between that date and \d{4}-\d\d-\d\d))?$/;
+const MARK = /^Part of a table (?:up to|before) \d{4}-\d\d-\d\d: (.+)$/;
+
+/** Corrects the notes in `file` (changed in place) by the facts of a result: a new date, one series -> a late start or back, or no note
+ *  when the table is loaded. Gives the lines to print. The held part and its mark stay as they are; only the dates change. */
+export function correct(file, result, confirmed = []) {
+  const out = [];
+  // which notice is for which kind is read before anything is moved
+  const kinds = Object.values(file).flat().filter((n) => n.own).map((n) => [n, Object.values(n.scope.ids)[0][0].startsWith("Before ")]);
+  const all = [...result.false, ...result.old];
+  for (const id of confirmed) if (!all.some((x) => x.id === id)) throw new Error(`--confirm ${id}: the result has nothing to correct for it`);
+  for (const { id, fact, why, series } of all) {
+    const mine = kinds.filter(([n]) => (file[id.split(":")[0]] ? [file[id.split(":")[0]]].flat() : []).includes(n));
+    const from = mine.map(([n]) => n).find((n) => Object.hasOwn(n.scope.ids, id));
+    if (!from) throw new Error(`${id}: no note in the file`);
+    if (!fact) { out.push(`FOR A PERSON ${id}: ${why}`); continue; }
+    if ((fact.loaded || (fact.before && from.scope.ids[id][0].startsWith("Up to "))) && !confirmed.includes(id)) {
+      out.push(`NOT CONFIRMED ${id}: the last date has ${series} series. Is that the whole table? Then --confirm this id. If not, write its words again`); continue;
+    }
+    const [words, mark] = from.scope.ids[id].map((t, i) => [WORDS, MARK][i].exec(t)?.[1]);
+    if (!words || !mark) throw new Error(`${id}: words of an unknown form`);
+    const late = Boolean(fact.before), to = mine.find(([, l]) => l === late)?.[0];
+    if (!fact.loaded && !to) throw new Error(`${id}: the file has no notice of the kind that it needs now`);
+    if (fact.loaded || to !== from) delete from.scope.ids[id];
+    if (fact.loaded) { out.push(`TAKEN OUT ${id}: the table is loaded`); continue; }
+    to.scope.ids[id] = late
+      ? [`Before ${fact.before} we hold only${words}. The other groups begin ${fact.steps ? `between that date and ${fact.steps}` : "on that date"}`, `Part of a table before ${fact.before}: ${mark}`]
+      : [`Up to ${fact.until} we hold only${words}`, `Part of a table up to ${fact.until}: ${mark}`];
+    out.push(`CORRECTED ${id}: ${to.scope.ids[id][0]}`);
+  }
+  for (const [n] of kinds) n.series = Object.keys(n.scope.ids).length;
+  for (const [source, entry] of Object.entries(file)) {
+    const left = [entry].flat().filter((n) => !n.own || n.series);
+    if (!left.length) delete file[source];
+    else if (Array.isArray(entry)) file[source] = left;
+  }
+  return out;
+}
+
 /** The text of sourceNoticesData.ts. The ids go in as one text for each notice: that costs nothing until a series of the source is asked for. */
 export function render(file) {
   const ids = {};
@@ -95,9 +139,17 @@ const JSON_FILE = new URL("source_notices.json", import.meta.url);
 const TS_FILE = new URL("../api/worker/src/sourceNoticesData.ts", import.meta.url);
 
 if (process.argv[1] && fileURLToPath(import.meta.url).toLowerCase() === resolve(process.argv[1]).toLowerCase()) {
-  const file = JSON.parse(readFileSync(JSON_FILE, "utf8"));
+  const text = readFileSync(JSON_FILE, "utf8").replaceAll("\r\n", "\n"), file = JSON.parse(text);
+  const at = process.argv.indexOf("--from"), yes = process.argv.indexOf("--confirm");
+  if ((at > 0 && process.argv.includes("--check")) || (yes > 0 && at < 0)) { console.error("--from writes: not together with --check; --confirm only with --from"); process.exit(1); }
+  if (at > 0) {
+    const result = JSON.parse(readFileSync(process.argv[at + 1], "utf8"));
+    if (result.file_sha256 !== createHash("sha256").update(text).digest("hex")) { console.error("the result is not of this source_notices.json: run tools/check_part_notes.py again"); process.exit(1); }
+    console.log(correct(file, result, yes > 0 ? process.argv[yes + 1].split(",") : []).join("\n") || "no note is false");
+  }
   const bad = faults(file, await hiddenBy(readFileSync(new URL("../api/worker/withheld.json", import.meta.url), "utf8")));
   if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
+  if (at > 0) writeFileSync(JSON_FILE, JSON.stringify(file, null, 2) + "\n");
   const want = render(file);
   let have = "";
   try { have = readFileSync(TS_FILE, "utf8").replaceAll("\r\n", "\n"); } catch { /* no copy yet */ }
