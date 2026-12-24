@@ -668,6 +668,10 @@ def cmd_catalogue(a) -> int:
                 title_check(a, sv, r) if a.apply else dry_receipt(a, sv, r, new, len(bare))
             rows, hold = rows + r, hold | held_dates(a, head, r)
             bad[sv] = broken(head["twice"], have)
+        from updater.strategies.fetchers import _owed_mark as om          # noqa: PLC0415
+        total = len(set(have) | {x[0] for x in rows})
+        print(f"{total:,} public bls ids with these" + (f": MORE than the {om.MAX_NAMED:,} that the owed mark can name, so one late "
+              "sync makes every CSV again" if total > om.MAX_NAMED else ""), flush=True)
         if a.apply:
             print(APPLIED % apply_rows(con, rows, a.out, hold))
             for sv, e in todo.items():
@@ -846,6 +850,14 @@ def sync_survey(a, duckcon, sv: str, e: dict, path: str, end: float, debt: "Debt
     debt = debt or Debt(a)
     read = read_survey(duckcon, sv, path, e)
     facts, codes = read[1], []
+
+    def tables(units) -> set:
+        """A survey that is not public by its rule is read as single series: that says nothing about its tables, so they are
+        neither made nor called "without a row"."""
+        return set() if public else {u for u in units if u.startswith(ids.TABLE)}
+    if tables(debt.of(sv)):
+        print(f"{sv}: {len(tables(debt.of(sv))):,} owed table(s) wait until a person publishes the survey again", flush=True)
+        codes.append(3)
     with contextlib.closing(open_catalogue(a, False)) as con:
         have = existing(con)
     bad = broken(read[2], have) if public else sorted(debt.of(sv) & read[2])
@@ -868,7 +880,7 @@ def sync_survey(a, duckcon, sv: str, e: dict, path: str, end: float, debt: "Debt
         debt.load()                                       # nobody writes the mark or the store file from here on
         if fingerprint(path) != read[0]:
             raise RuntimeError(f"{sv}: the store file changed after it was read")
-        owed = debt.of(sv) & set(facts)
+        owed = (debt.of(sv) & set(facts)) - tables(debt.of(sv))
         head = {u for u in owed if first(u)}
         paid = Paid(debt, path, read[0])
 
@@ -886,7 +898,7 @@ def sync_survey(a, duckcon, sv: str, e: dict, path: str, end: float, debt: "Debt
             late, rows_too = True, False
         elif not part(owed - head - new):
             late = True
-        for u in debt.of(sv) - set(facts) - set(read[2]):
+        for u in debt.of(sv) - set(facts) - set(read[2]) - tables(debt.of(sv)):
             debt.unread.setdefault(u, {"since": debt.waits[u], "why": "its survey holds no row of it"})
         if debt.of(sv):
             debt.save()
@@ -918,8 +930,8 @@ def cmd_sync(a) -> int:
     """After each desktop pass: the CSVs that the updater left on the owed mark (after T0), and the new ids of the public
     surveys. Only surveys that owe a CSV, and public surveys whose file changed since the last sync, are read, each ONE time.
     After --minutes no new survey starts and no more CSV is written: the rest stays owed and is counted. Surveys that owe a headline
-    series go first, then the one whose last try is the oldest, then the smallest file: one that never gets ready in time, or
-    hangs until the runner kills it, must not keep the others back at each pass."""
+    series go first, but last, one time, after a try that did not finish; then the one whose last try is the oldest, then the smallest
+    file: one that never gets ready in time, or hangs until the runner kills it, must not keep the others back at each pass."""
     end, state = time.monotonic() + 60 * a.minutes, load_state(a)
     todo, undecided = decided(a)
     files, codes, late, unpublished = store_files(a.store), [], [], []
@@ -933,7 +945,11 @@ def cmd_sync(a) -> int:
             debt.take_queue()
     owes = {sv: debt.of(sv) - debt.unread.keys() for sv in files if not a.only or sv in a.only}
     hot = {sv for sv, us in owes.items() if any(first(u) for u in us)}
-    for sv in sorted(owes, key=lambda x: (x not in hot, tries.get(x, 0), os.path.getsize(files[x]))):
+    back = {sv for sv in hot if not tries.get(sv, [0, True])[1]}          # their last try did not finish: last, one time
+    if back and a.apply:
+        tries.update({sv: [tries[sv][0], True] for sv in back})
+        write_json(tries_path, tries)
+    for sv in sorted(owes, key=lambda x: (x in back, x not in hot, tries.get(x, [0])[0], os.path.getsize(files[x]))):
         e = todo.get(sv)
         try:
             public = e is not None and is_public(state, sv, e)
@@ -946,10 +962,13 @@ def cmd_sync(a) -> int:
                 continue
             print(f"sync: {sv}, {len(owes[sv]):,} owed CSV(s)" if owes[sv] else f"sync: {sv} changed", flush=True)
             if a.apply:
-                tries[sv] = time.time_ns()                   # written before the read: a kill must not lose it
+                tries[sv] = [time.time_ns(), False]          # [when, finished], written before the read: a kill must not lose it
                 write_json(tries_path, tries)
             duckcon = duckcon or duck(os.path.join(a.out, "duck"))
             codes.append(sync_survey(a, duckcon, sv, e if public else {"grain": "series"}, files[sv], end, debt, public, first))
+            if a.apply and codes[-1] != 5:
+                tries[sv][1] = True
+                write_json(tries_path, tries)
         except Exception as ex:                                          # noqa: BLE001 - one survey, not the pass
             codes.append(1)
             print(f"{sv}: FAILED, tried again at a later sync: {type(ex).__name__}: {ex}", flush=True)
@@ -961,6 +980,15 @@ def cmd_sync(a) -> int:
         codes.append(5)
     codes.append(tell_undecided(a, undecided))
     return worst(codes)
+
+
+def cmd_owed(a) -> int:
+    """One word for the launcher (tools/bls_sync_step.ps1): OLD when a public CSV waits too long. It reads only."""
+    import sqlite3                                                       # noqa: PLC0415
+    from updater import bls_waiting, config                              # noqa: PLC0415
+    with contextlib.closing(sqlite3.connect(f"file:{config.STATE_DB}?mode=ro", uri=True)) as con:  # plain-open: state.db, read-only
+        print("OLD" if bls_waiting.overdue(a.store, con) else "NOT OLD")
+    return 0
 
 
 # ---- remove: the way back -----------------------------------------------------------------------------------------
@@ -990,7 +1018,7 @@ def cmd_remove(a) -> int:
     return 0
 
 
-COMMANDS = {"meta": cmd_meta, "derive": cmd_derive, "catalogue": cmd_catalogue, "sync": cmd_sync,
+COMMANDS = {"meta": cmd_meta, "derive": cmd_derive, "catalogue": cmd_catalogue, "sync": cmd_sync, "owed": cmd_owed,
             "remove": cmd_remove}
 
 

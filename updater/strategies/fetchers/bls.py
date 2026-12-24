@@ -74,6 +74,9 @@ the mark when its CSV is stored. Its codes: 0 all made; 5 not finished, a later 
 lines above it); 1 failed, what it did not make stays owed. Log: logs/bls_publish_*.log.
   * "PUBLIC CSVS OWED" in health or the daily mail: the number of ids that wait, and since when. It is normal on the day of a
     large release. If it does not fall from pass to pass, read the newest log.
+  * "THE CSV SYNC of <time>" in health or the mail: the last one failed, needs a person, was cut off, or started after a pass
+    without a stamp because a CSV waited more than 48 hours. "WAS NOT STARTED": a pass wrote no stamp, so the next one is due
+    at once; the launcher gives the sync less than 45 minutes, or none, when a pass can start soon (tools/bls_sync_step.ps1).
   * To make them by hand: the same command, when no desktop pass runs. A kill loses nothing: the rest stays owed.
   * The series of tools/bls_headline.json are made first.
 """

@@ -239,16 +239,17 @@ def test_the_pass_writes_its_hard_stop_bound_to_its_lock_before_the_updater_star
     assert take < hard < write < launch
     seg = body[write:launch]
     assert "-Value ($lockText + ',' + $hardDeadlineUtc.ToString('o'" in seg
-    # ONE more write, only after T0 and after the updater: the bls step has its own limit of 60 minutes. It never makes the
-    # bound earlier, and the bound is that limit and no more.
+    # ONE more write, only after T0 and after the updater: the bls step has its own hard limit, its minutes and 15 more (60 at
+    # most). It never makes the bound earlier, and the bound is that limit and no more.
     assert body.count("Set-Content -Path $deadlineFile") == 2
     second = body.index("Set-Content -Path $deadlineFile", write + 1)
     step = body.index("$null = Invoke-BlsSync ")
-    gate = body.rindex("$syncEndUtc = [DateTime]::UtcNow.AddMinutes(60)", 0, second)
+    gate = body.rindex("$syncEndUtc = [DateTime]::UtcNow.AddMinutes($syncMin + 15)", 0, second)
     assert launch < body.rindex("\nif ($selfHosted) {", 0, second) < gate < second < step < body.rindex("Release-LocalHeavyLock")
     assert "if ($syncEndUtc -gt $hardDeadlineUtc) {" in body[gate:second]
     assert "-Value ($lockText + ',' + $syncEndUtc.ToString('o'" in body[second:step]
-    assert body.count("$syncEndUtc = ") == 1 and "-HardSeconds 3600" in body[step:step + 600]
+    assert body.count("$syncEndUtc = ") == 1 and "-Minutes $syncMin -HardSeconds (60 * ($syncMin + 15))" in body[step:step + 600]
+    assert body.count("$syncMin = ") == 1 and "$syncMin = Get-BlsSyncPlan -NowUtc" in body[write:gate]
 
 
 def test_release_removes_the_side_file_after_the_lock_and_only_if_ours():

@@ -873,20 +873,31 @@ if (Test-Path $progressSnap) { Remove-Item $progressSnap -ErrorAction SilentlyCo
 
 # THE bls CSVs, after T0 only (tools/bls_sync_step.ps1 says what and why). Inside the lock, because it writes the owed mark that
 # the bls fetcher writes too; after the stamps, so nothing here can change the result of this pass. Not after a pass that had to
-# be killed at its hard stop. When its own limit of 60 minutes ends later than the hard stop of the pass, the hard stop on the
-# disk moves to it, or the WEDGED alarm would name a lock that is in use.
+# be killed at its hard stop. It gets 45 minutes, or less when the next pass can start soon; under 10 it does not start, and the
+# daily mail says so; one exception, for old debt after a pass without a stamp, is in Get-BlsSyncPlan. When its own hard limit ends later than the hard stop of the pass, the hard stop on the disk moves to it,
+# or the WEDGED alarm would name a lock that is in use.
 if ($selfHosted) {
     if (-not $hardStopped) {
         try {
             . (Join-Path $PSScriptRoot 'bls_sync_step.ps1')
-            $syncEndUtc = [DateTime]::UtcNow.AddMinutes(60)
-            if ($syncEndUtc -gt $hardDeadlineUtc) {
-                Set-Content -Path $deadlineFile -Encoding ascii `
-                    -Value ($lockText + ',' + $syncEndUtc.ToString('o', [Globalization.CultureInfo]::InvariantCulture))
+            $syncResult = Join-Path $logDir 'bls_sync.last'
+            $syncMin = Get-BlsSyncPlan -NowUtc ([DateTime]::UtcNow) -Stamped $decision.Stamp -MinHours $MinHours `
+                           -Exe $pythonExe -Script (Join-Path $PSScriptRoot 'bls_publish.py') `
+                           -OverdueFile (Join-Path $logDir 'bls_sync.overdue') -Say ${function:Say}
+            if ($syncMin -gt 0) {
+                $syncEndUtc = [DateTime]::UtcNow.AddMinutes($syncMin + 15)
+                if ($syncEndUtc -gt $hardDeadlineUtc) {
+                    try {
+                        Set-Content -Path $deadlineFile -Encoding ascii `
+                            -Value ($lockText + ',' + $syncEndUtc.ToString('o', [Globalization.CultureInfo]::InvariantCulture))
+                    } catch { Say ('WARNING: could not write ' + $deadlineFile + ' for the bls sync (' + $_.Exception.Message + ')') }
+                }
+                $null = Invoke-BlsSync -Exe $pythonExe -Script (Join-Path $PSScriptRoot 'bls_publish.py') -Priority $Priority `
+                            -LogFile (Join-Path $logDir ('bls_publish_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log')) -Say ${function:Say} `
+                            -Minutes $syncMin -HardSeconds (60 * ($syncMin + 15)) -ResultFile $syncResult
+            } else {
+                Write-BlsSyncLate -Path $syncResult -Say ${function:Say}
             }
-            $null = Invoke-BlsSync -Exe $pythonExe -Script (Join-Path $PSScriptRoot 'bls_publish.py') -Priority $Priority `
-                        -LogFile (Join-Path $logDir ('bls_publish_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log')) -Say ${function:Say} `
-                        -Minutes 45 -HardSeconds 3600
         } catch { Say ('BLS SYNC COULD NOT RUN: ' + $_.Exception.Message) }
     }
 }

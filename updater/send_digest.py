@@ -630,14 +630,16 @@ def no_data_lines(rows, now, live=()) -> list:
 
 
 def csvs_waiting_lines(state_path) -> list:
-    """The public bls CSVs that wait for tools/bls_publish.py sync (updater/bls_waiting.py); [] when none do."""
+    """The public bls CSVs that wait for tools/bls_publish.py sync, and a last sync that needs a look (updater/bls_waiting.py);
+    [] when there is neither."""
     from updater import bls_waiting, config                               # noqa: PLC0415
     con = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
     try:
         got = bls_waiting.report(config.source_dir(bls_waiting.SOURCE), con)
     finally:
         con.close()
-    return [f"  bls: {got['text']}", ""] if got else []
+    lines = [f"  bls: {t}" for t in (bls_waiting.last_sync(), got and got["text"]) if t]
+    return [*lines, ""] if lines else []
 
 
 def csv_retry_lines(groups, now, backlog_of, days) -> list:

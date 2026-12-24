@@ -10,6 +10,7 @@ that did not run, failed or was killed is seen too."""
 from __future__ import annotations
 
 import datetime as dt
+import os
 
 SOURCE = "bls"
 
@@ -89,6 +90,63 @@ def report(store_dir: str, con, now: "dt.datetime | None" = None) -> "dict | Non
             "text": f"PUBLIC CSVS OWED: {'every public CSV' if n is None else f'{n:,}'}, the oldest at least since "
                     f"{(old or '?')[:10]} ({days}) - tools/bls_publish.py sync makes them after each desktop pass; if the number "
                     f"does not fall, read logs/bls_publish_*.log"}
+
+
+RESULTS = {"3": "NEEDS A PERSON (code 3)", "124": "WAS KILLED at its hard limit (code 124)"}
+OLD_HOURS = 48
+
+
+def _age(at: str, now: dt.datetime) -> dt.timedelta:
+    return now - dt.datetime.fromisoformat(at.replace("Z", "+00:00"))
+
+
+def overdue(store_dir: str, con, now: "dt.datetime | None" = None) -> bool:
+    """True when the oldest owed CSV waits longer than OLD_HOURS: the launcher then starts sync also after a pass without a stamp,
+    one time in 24 hours. A debt without a readable age counts as old, or it could wait for ever."""
+    got = report(store_dir, con, now)
+    if got is None:
+        return False
+    try:
+        return _age(got["since"], now or dt.datetime.now(dt.timezone.utc)) > dt.timedelta(hours=OLD_HOURS)
+    except (AttributeError, TypeError, ValueError):
+        return True
+
+
+def last_sync(now: "dt.datetime | None" = None) -> "str | None":
+    """What a person must know about the last sync, from the files that the desktop launcher writes (tools/bls_sync_step.ps1).
+    logs/bls_sync.last: "start,end,code,why"; logs/bls_sync.last.late: when a pass had no time for it. None: before T0, no sync
+    yet, one that still runs, or code 0 or 5 (what 5 leaves is counted by report)."""
+    from . import config                                                 # noqa: PLC0415
+    if not on():
+        return None
+    p, said = os.path.join(config.ROOT, "logs", "bls_sync.last"), []
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if os.path.isfile(p):
+        try:
+            with open(p, encoding="ascii") as fh:
+                start, end, code, why = fh.read().strip().split(",")
+            age = _age(start, now)
+        except (OSError, ValueError, TypeError) as e:
+            said.append(f"THE LAST CSV SYNC IS UNKNOWN: logs/bls_sync.last could not be read ({type(e).__name__})")
+        else:
+            if why == "overdue":
+                said.append(f"THE CSV SYNC of {start} started after a pass without a stamp, because the oldest owed CSV was more "
+                            f"than {OLD_HOURS} hours old; the repeated pass started late once")
+            bad = None
+            if not end:
+                bad = "DID NOT END: it was cut off" if age > dt.timedelta(hours=2) else None      # its hard limit is one hour
+            elif code not in ("0", "5"):
+                bad = RESULTS.get(code, f"FAILED (code {code})")
+            if bad:
+                said.append(f"THE CSV SYNC of {start} {bad} - read the newest logs/bls_publish_*.log")
+    if os.path.isfile(p + ".late"):
+        try:
+            with open(p + ".late", encoding="ascii") as fh:
+                at = fh.readline().strip()[:20]
+        except (OSError, ValueError):
+            at = "an unknown time"
+        said.append(f"THE CSV SYNC WAS NOT STARTED at {at}: another pass could start too soon after this one; a later pass does it")
+    return "; ".join(said) or None
 
 
 def owed_marks(m: dict, since: dict) -> dict:

@@ -1812,8 +1812,9 @@ def assess(store=None) -> dict:
                 health = "ATTENTION"
         # PUBLIC CSVS OWED (bls after T0): read from the owed mark itself, so a sync that did not run is seen too.
         waiting = bls_waiting.report(config.source_dir(sid), store.db) if sid == bls_waiting.SOURCE else None
-        if waiting:
-            attention = [waiting["text"]] + list(attention)
+        last_sync = bls_waiting.last_sync() if sid == bls_waiting.SOURCE else None      # it can fail and owe nothing
+        if waiting or last_sync:
+            attention = [t for t in (last_sync, waiting and waiting["text"]) if t] + list(attention)
             if health in ("OK", "ROTATING"):
                 health = "ATTENTION"
         if giant_skip_held(e):

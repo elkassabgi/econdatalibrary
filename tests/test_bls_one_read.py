@@ -4,6 +4,7 @@ launcher say. No network and no real store."""
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -166,9 +167,49 @@ def test_the_survey_with_a_headline_series_goes_first(news, monkeypatch):
     news.owe({"source": "bls", "form": "owed", "keys": ["table:ch:CHU00", "CUUR0000SA0"], "utc": T1})
     news.run("sync")
     os.makedirs(news.tmp / "out", exist_ok=True)
-    (news.tmp / "out" / "sync_state.staging.json.tries").write_text(json.dumps({"cu": 9, "ch": 1}), encoding="utf-8")
+    (news.tmp / "out" / "sync_state.staging.json.tries").write_text(json.dumps({"cu": [9, True], "ch": [1, True]}), encoding="utf-8")
     news.run("sync")
     assert order == ["cu", "ch", "cu", "ch"]
+
+
+def test_a_headline_survey_that_did_not_finish_loses_the_first_place_once(news, monkeypatch):
+    news.owe({"source": "bls", "form": "owed", "keys": ["table:ch:CHU00", "CUUR0000SA0"], "utc": T1})
+    order, code = [], [5]
+
+    def survey(a, con, sv, *more):
+        order.append(sv)
+        if code[0] is KeyboardInterrupt and sv == "cu":
+            raise KeyboardInterrupt
+        return code[0] if sv == "cu" else 0
+    monkeypatch.setattr(bp, "sync_survey", survey)
+    assert news.run("sync") == 5 and order == ["cu", "ch"]
+    code[0] = 0
+    news.run("sync")
+    assert order[2:] == ["ch", "cu"]
+    order.clear()
+    code[0] = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):                                # the runner kills it
+        news.run("sync")
+    code[0] = 0
+    news.run("sync")
+    news.run("sync")
+    assert order == ["cu", "ch", "cu", "cu", "ch"], "the other one first, one time"
+
+
+def test_the_tables_of_a_survey_that_is_not_public_stay_owed(news):
+    """It is read as single series then, and that must not say that its tables have no row."""
+    unit = "table:ch:CHU00"
+    p = news.tmp / "out" / "sync_state.staging.json"
+    state = json.loads(p.read_text(encoding="utf-8"))
+    keep = state["ch"][0]
+    state["ch"][0] = bp.REMOVED
+    p.write_text(json.dumps(state), encoding="utf-8")
+    news.owe({"source": "bls", "form": "owed", "keys": [unit], "utc": T1})
+    old = news.csv(unit)
+    assert news.run("sync") == 3 and mark(news)["keys"] == [unit] and not mark(news).get("unread") and news.csv(unit) == old
+    state["ch"][0] = keep                                                 # published again
+    p.write_text(json.dumps(state), encoding="utf-8")
+    assert news.run("sync") == 0 and mark(news) == {}
 
 
 def test_the_live_mark_is_not_touched_by_a_rehearsal(news, monkeypatch):
@@ -181,9 +222,10 @@ def test_the_live_mark_is_not_touched_by_a_rehearsal(news, monkeypatch):
 def test_the_headline_rules_name_real_forms():
     first = bp.headline()
     for u in ("CUUR0000SA0", "CUSR0000SA0L1E", "LNS14000000", "CES0000000001", "CES0500000001", "SMS01000000000000001",
-              "SMU06000000500000001", "LASST010000000000003", "LAUST060000000000003", "JTS000000000000000JOL"):
+              "SMU06000000500000001", "LASST010000000000003", "LAUST060000000000003", "JTS000000000000000JOL",
+              "WPU00000000", "WPUFD4", "WPSFD4"):
         assert first(u), u
-    for u in ("CUUR0100SA0", "LNU04000000", "LAUCN010010000000003", "table:cu:other", "CES0000000002"):
+    for u in ("CUUR0100SA0", "LNU04000000", "LAUCN010010000000003", "table:cu:other", "CES0000000002", "WPU01", "WPS00000000"):
         assert not first(u), u
 
 
@@ -326,21 +368,129 @@ def test_health_and_the_mail_name_what_is_owed(news, state, monkeypatch):
 def test_the_step_of_the_launcher_says_each_code(tmp_path, code, says):
     tool = tmp_path / "a folder" / "bls_publish.py"
     tool.parent.mkdir()
-    tool.write_text("import sys, time\nprint('ARGS', *sys.argv[1:], flush=True)\n" +
+    tool.write_text(f"import sys, time\nprint('BEGAN', open(r'{tmp_path / 'last'}').read().strip())\nprint('ARGS', *sys.argv[1:], flush=True)\n" +
                     ("time.sleep(60)" if code == "hang" else f"sys.exit({code if code != 'none' else 0})"), encoding="utf-8")
     exe = str(tmp_path / "no_python.exe") if code == "none" else sys.executable
     tools = os.path.join(ROOT, "tools")
     ps = (f". '{tools}\\pass_priority.ps1'; . '{tools}\\bls_sync_step.ps1'\n"
           "function Say($msg) { Write-Output ('SAID ' + $msg); Add-Content -Path '" + str(tmp_path / "log.txt") + "' -Value $msg }\n"
           f"$rc = Invoke-BlsSync -Exe '{exe}' -Script '{tool}' -LogFile '{tmp_path / 'sync.log'}' -Say ${{function:Say}} "
-          f"-Minutes 7 -HardSeconds {5 if code == 'hang' else 60}\n'RC=' + $rc + ' n=' + @($rc).Count")
+          f"-Minutes 7 -HardSeconds {5 if code == 'hang' else 60} -ResultFile '{tmp_path / 'last'}'\n'RC=' + $rc + ' n=' + @($rc).Count")
     (tmp_path / "t.ps1").write_text(ps, encoding="ascii")
     out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(tmp_path / "t.ps1")],
                          capture_output=True, text=True, timeout=120).stdout
     want = {"hang": 124, "none": -1}.get(code, code)
     assert f"RC={want} n=1" in out, out
+    assert re.fullmatch(rf"20\S+Z,20\S+Z,{want},", (tmp_path / "last").read_text(encoding="ascii").strip())
     log = (tmp_path / "log.txt").read_text(encoding="ascii")
+    assert code in ("none", "hang") or re.search(r"BEGAN 20\S+Z,,,\n", log), "the start is on the disk before the tool runs"
     assert says in log and (code == "none" or "bls_publish: ARGS sync --apply --minutes 7" in log), log
+
+
+@pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
+def test_a_pass_that_ends_late_gets_less_time_or_none(tmp_path):
+    """The nightly backup window is 02:00 to 06:00 in Chicago; on 2027-01-15 that is 08:00Z to 12:00Z."""
+    cases = [("2027-01-15T15:00:00Z", 1, 20, 45),                         # the usual pass: the next one is 20 hours away
+             ("2027-01-15T15:00:00Z", 1, 1, 45), ("2027-01-15T15:00:00Z", 1, 0.75, 30),              # 60 and 45 minutes
+             ("2027-01-15T15:00:00Z", 1, 0.42, 10), ("2027-01-15T15:00:00Z", 1, 0.4, 0),             # 25 and 24 minutes
+             ("2027-01-15T15:00:00Z", 0, 20, 0),                          # no stamp: the next pass can start now
+             ("2027-01-15T09:00:00Z", 0, 20, 45), ("2027-01-15T11:20:30Z", 0, 20, 24),               # no stamp, in the window
+             ("2027-01-15T11:35:00Z", 0, 20, 10), ("2027-01-15T11:36:00Z", 0, 20, 0),
+             ("2027-07-15T10:20:00Z", 0, 20, 25)]                         # summer time: the window ends at 11:00Z
+    tools = os.path.join(ROOT, "tools")
+    ps = [f". '{tools}\\cadence_decision.ps1'; . '{tools}\\bls_sync_step.ps1'",
+          "$u = [Globalization.DateTimeStyles]::RoundtripKind; $c = [Globalization.CultureInfo]::InvariantCulture"]
+    ps += [f"'M=' + (Get-BlsSyncMinutes -NowUtc ([DateTime]::Parse('{t}', $c, $u)) -Stamped ${'true' if s else 'false'} -MinHours {h})"
+           for t, s, h, _w in cases]
+    ps += [f"Write-BlsSyncLate -Path '{tmp_path / 'last'}' -Say {{ param($m) Set-Content '{tmp_path / 'said'}' $m }}"]
+    (tmp_path / "t.ps1").write_text("\n".join(ps), encoding="ascii")
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(tmp_path / "t.ps1")],
+                       capture_output=True, text=True, timeout=120)
+    assert [int(x[2:]) for x in r.stdout.splitlines() if x.startswith("M=")] == [w for *_x, w in cases], r.stdout + r.stderr
+    assert "NOT STARTED" in (tmp_path / "said").read_text()
+    assert re.fullmatch(r"20\S+Z", (tmp_path / "last.late").read_text().strip()) and not (tmp_path / "last").exists()
+
+
+D9 = "2027-02-09T"
+
+
+@pytest.mark.parametrize("line,says", [
+    (f"{D9}20:00:00Z,{D9}20:09:00Z,0,", None), (f"{D9}20:00:00Z,{D9}20:45:00Z,5,", None), (f"{D9}23:00:00Z,,,", None),
+    (f"{D9}21:00:00Z,,,", "DID NOT END"), (f"{D9}20:00:00Z,{D9}20:09:00Z,3,", "NEEDS A PERSON"),
+    (f"{D9}20:00:00Z,{D9}20:09:00Z,1,", "FAILED (code 1)"), (f"{D9}20:00:00Z,{D9}20:09:00Z,-1,", "FAILED (code -1)"),
+    (f"{D9}20:00:00Z,{D9}21:00:00Z,124,", "WAS KILLED"), (f"{D9}20:00:00Z,{D9}20:09:00Z,0,overdue", "after a pass without a stamp"),
+    (f"{D9}20:00:00Z,{D9}20:09:00Z,1,overdue", "FAILED (code 1)"), ("", "UNKNOWN"), ("x,y,0,", "UNKNOWN")])
+def test_health_and_the_mail_say_a_last_sync_that_needs_a_look(news, state, monkeypatch, line, says):
+    """Nothing is owed here: codes 1 and 3 can owe no CSV."""
+    monkeypatch.setattr(config, "source_dir", lambda sid: str(news.store) if sid == "bls" else str(news.tmp / sid))
+    monkeypatch.setattr(config, "ROOT", str(news.tmp))
+    news.owe({})
+    real = bls_waiting.last_sync
+    monkeypatch.setattr(bls_waiting, "last_sync", lambda: real(NOW))
+    assert send_digest.csvs_waiting_lines(config.STATE_DB) == [], "no file: no sync yet"
+    (news.tmp / "logs").mkdir(exist_ok=True)
+    (news.tmp / "logs" / "bls_sync.last").write_text(line + "\n", encoding="ascii")
+    got = send_digest.csvs_waiting_lines(config.STATE_DB)
+    row = next(r for r in health.assess(state)["sources"] if r["source"] == "bls")
+    if says is None:
+        assert got == [] and not any("CSV SYNC" in x for x in row["attention"])
+    else:
+        assert says in got[0] and any(says in x for x in row["attention"]) and row["health"] not in ("OK", "ROTATING")
+    (news.tmp / "logs" / "bls_sync.last.late").write_text("2027-02-09T22:00:00Z\n", encoding="ascii")
+    got = send_digest.csvs_waiting_lines(config.STATE_DB)[0]
+    assert "WAS NOT STARTED at 2027-02-09T22:00:00Z" in got and (says is None or says in got), "it hides no result"
+    monkeypatch.setattr(bls_waiting, "on", lambda: False)
+    assert send_digest.csvs_waiting_lines(config.STATE_DB) == []
+
+
+@pytest.mark.parametrize("m,old", [
+    ({}, False), ({"keys": ["A"], "utc": "2027-02-08T01:00:00Z"}, False), ({"keys": ["A"], "utc": "2027-02-07T23:00:00Z"}, True),
+    ({"keys": ["A", "B"], "utc": "2027-02-09T00:00:00Z", "since": {"2027-02-01T00:00:00Z": ["A"]}}, True),
+    ({"keys": None, "utc": "2027-02-09T00:00:00Z"}, False), ({"keys": ["A"], "utc": "x"}, True)])
+def test_a_debt_is_old_after_48_hours(news, state, m, old):
+    news.owe({"source": "bls", "form": "owed", **m} if m else {})
+    assert bls_waiting.overdue(str(news.store), state.db, NOW) is old
+
+
+@pytest.mark.parametrize("hours,word", [(1, "NOT OLD"), (49, "OLD")])
+def test_the_launcher_gets_one_word(news, state, capsys, hours, word):
+    at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)
+    news.owe({"source": "bls", "form": "owed", "keys": ["CUUR0000SA0"], "utc": at.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    before = mark(news)
+    capsys.readouterr()
+    assert bp.main(["owed", "--store", str(news.store), "--out", str(news.tmp / "out")]) == 0
+    assert capsys.readouterr().out == word + "\n" and mark(news) == before
+
+
+@pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell")
+def test_old_debt_starts_one_sync_a_day_after_a_pass_without_a_stamp(tmp_path):
+    """The tool says OLD or not, and its sync crashes. S = the minutes, W = why."""
+    tool, over = tmp_path / "tool.py", tmp_path / "overdue"
+    tool.write_text(f"import os, sys\nif sys.argv[1] == 'owed':\n    print(open(r'{tmp_path / 'says'}').read().strip())\nelse:\n"
+                    f"    with open(r'{tmp_path / 'syncs'}', 'a') as fh:\n        fh.write('x' if os.path.exists(r'{over}') else '-')\n"
+                    "    os._exit(9)\n", encoding="utf-8")
+    tools = os.path.join(ROOT, "tools")
+    go = [("2027-01-15T15:00:00Z", "false", "NOT OLD", "S=0 W="), ("2027-01-15T15:05:00Z", "false", "OLD", "S=45 W=overdue"),
+          ("2027-01-15T15:10:00Z", "false", "OLD", "S=0 W="), ("2027-01-16T15:00:00Z", "false", "OLD", "S=0 W="),
+          ("2027-01-16T15:05:00Z", "false", "OLD", "S=45 W=overdue"), ("2027-01-16T15:06:00Z", "true", "OLD", "S=45 W="),
+          ("2027-01-19T15:05:00Z", "false", "OLD", "S=0 W=")]             # the last one: its mark cannot be written
+    ps = [f". '{tools}\\cadence_decision.ps1'; . '{tools}\\pass_priority.ps1'; . '{tools}\\bls_sync_step.ps1'",
+          "$ErrorActionPreference = 'Stop'; $c = [Globalization.CultureInfo]::InvariantCulture",
+          "$u = [Globalization.DateTimeStyles]::RoundtripKind; $say = { param($m) }",
+          "function Go($at, $stamped, $says) {", f"    Set-Content '{tmp_path / 'says'}' $says",
+          "    $n = Get-BlsSyncPlan -NowUtc ([DateTime]::Parse($at, $c, $u)) -Stamped $stamped -MinHours 20 "
+          f"-Exe '{sys.executable}' -Script '{tool}' -OverdueFile '{over}' -Say $say",
+          "    'S=' + $n + ' W=' + $script:BlsSyncWhy",
+          f"    if ($n -gt 0) {{ $null = Invoke-BlsSync -Exe '{sys.executable}' -Script '{tool}' -LogFile '{tmp_path / 'sync.log'}' "
+          f"-ResultFile '{tmp_path / 'last'}' -Say $say -Minutes $n -HardSeconds 60 }}", "}"]
+    calls = [f"Go '{at}' ${stamped} '{says}'" for at, stamped, says, _w in go]
+    ps += [*calls[:-1], f"Remove-Item '{over}'; $null = New-Item -ItemType Directory '{over}'", calls[-1]]
+    (tmp_path / "t.ps1").write_text("\n".join(ps), encoding="ascii")
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(tmp_path / "t.ps1")],
+                       capture_output=True, text=True, timeout=300)
+    assert [x for x in r.stdout.splitlines() if x.startswith("S=")] == [w for *_x, w in go], r.stdout + r.stderr
+    assert (tmp_path / "syncs").read_text() == "xxx", "the mark was there before each start, and a crash gave no second one"
+    assert (tmp_path / "last").read_text().strip().endswith(",9,"), "the last sync was a usual one"
 
 
 def test_the_launcher_runs_the_step_inside_the_lock_and_only_after_t0():
@@ -349,6 +499,9 @@ def test_the_launcher_runs_the_step_inside_the_lock_and_only_after_t0():
     i = src.index("$null = Invoke-BlsSync")
     assert src.count("Invoke-BlsSync") == 1
     gate = src.rindex("\nif (", 0, i)
+    assert "$syncMin = Get-BlsSyncPlan -NowUtc ([DateTime]::UtcNow) -Stamped $decision.Stamp -MinHours $MinHours `\n" in src[gate:i]
+    assert "-Say ${function:Say}\n            if ($syncMin -gt 0) {\n" in src[gate:i]
+    assert "            } else {\n                Write-BlsSyncLate -Path $syncResult " in src[i:]
     assert src[gate + 1:].startswith("if ($selfHosted) {\n    if (-not $hardStopped) {\n        try {\n")
     assert src.index("Set-Content -Path $stampFile", src.index("$decision = ")) < i < src.rindex("\nRelease-LocalHeavyLock\n")
     assert src.count("\n}\nRelease-LocalHeavyLock\n", gate) == 1, "the lock is released right after the step"
