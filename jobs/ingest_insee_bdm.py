@@ -180,7 +180,7 @@ def _write_under_the_lock(write):
         try:
             with catalog_path.write_session():
                 return write()
-        except cutover.CutoverRefused as e:
+        except cutover.WriterLockHeld as e:                   # any other refusal is final: raised at once
             if n == LOCK_TRIES:
                 raise
             log(f"  try {n} of {LOCK_TRIES}: {e}")

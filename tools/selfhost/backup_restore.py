@@ -342,12 +342,14 @@ def waiting_writer_lock(until: float, poll: float = 5.0):
             try:
                 lock.__enter__()
                 held = lock
-            except cutover.CutoverRefused:
+            except cutover.WriterLockHeld:
                 if time.monotonic() >= until:
                     raise Skipped("the writer lock stayed held by another process; nothing was copied") from None
                 with open(want, "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(f"backup_restore pid {os.getpid()} {utcnow().isoformat(timespec='seconds')}")
                 time.sleep(max(0.0, min(poll, until - time.monotonic())))
+            except cutover.CutoverRefused as e:             # not the live checkout, for one: no wait ends that
+                raise Failed(str(e)) from None
         _forget(want)
         yield
     finally:

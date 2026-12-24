@@ -116,22 +116,18 @@ def test_a_missing_db_is_could_not_look_and_never_created(fleet, monkeypatch, tm
     assert not absent.exists()
 
 
-def test_after_t0_a_non_build_db_is_refused(fleet, monkeypatch, capsys):
-    """After T0 connect_path opens only the build: a copy is refused, and the refusal is exit 2 (could not
-    look), never 0 (agree) or 1 (a finding)."""
-    _fake_d1(monkeypatch, cached_n=5)
+@pytest.mark.parametrize("which", ["copy", "build"])
+def test_after_t0_the_tool_is_refused_before_any_d1_read(fleet, monkeypatch, which):
+    """After T0 D1's source_counts are frozen (step 6d), so an agreement or a finding would mean nothing: the tool
+    refuses the copy AND the build. Control: before the flag the same call opens the file and reads D1."""
+    calls = _fake_d1(monkeypatch, cached_n={"copy": 5, "build": 7}[which])
+    assert mod.main(["--db", str(fleet[which])]) == 0 and calls
+    calls.clear()
     fleet["flag"].write_text("")
     assert cutover.is_cut_over()
-    assert mod.main(["--db", str(fleet["copy"])]) == 2
-    err = capsys.readouterr().err
-    assert "COULD NOT LOOK" in err and "refused" in err, err
-
-
-def test_after_t0_the_build_is_accepted_through_db(fleet, monkeypatch):
-    """Control for the refusal: the same call with the build's path is opened (7 rows)."""
-    _fake_d1(monkeypatch, cached_n=7)
-    fleet["flag"].write_text("")
-    assert mod.main(["--db", str(fleet["build"])]) == 0
+    with pytest.raises(cutover.CutoverRefused, match="frozen after T0"):
+        mod.main(["--db", str(fleet[which])])
+    assert calls == []
 
 
 def test_db_adds_no_d1_query(fleet, monkeypatch):

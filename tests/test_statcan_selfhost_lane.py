@@ -1064,10 +1064,15 @@ def test_C2_the_grid_is_the_top_of_the_utc_hour_strictly_after_now():
 # --------------------------------------------------------------------------- #
 # design review C4 - only "held elsewhere" waits; a lock that cannot be judged is BLOCKED
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("case", ["oserror_on_the_lock_file", "refused_recovery"])
+@pytest.mark.parametrize("case", ["oserror_on_the_lock_file", "refused_recovery", "not_the_live_checkout"])
 def test_C4_a_lock_that_cannot_be_judged_is_blocked_red_and_the_process_stays(t0, tmp_path, monkeypatch, case):
     _net(monkeypatch)
-    if case == "oserror_on_the_lock_file":
+    if case == "not_the_live_checkout":                            # a refusal of the lock that no wait can end
+        def refuse_the_lock():
+            raise NL.cutover.NotLiveCheckout("refused: only the live checkout may")
+        monkeypatch.setattr(catalog_path, "writer_lock", refuse_the_lock)
+        want = "only the live checkout may"
+    elif case == "oserror_on_the_lock_file":
         (tmp_path / "a_file").write_text("x")                      # the lock's folder is a FILE: makedirs/open raise
         monkeypatch.setattr(catalog_path, "LOCK_PATH", str(tmp_path / "a_file" / "writer.lock"))
         want = "could not be taken"

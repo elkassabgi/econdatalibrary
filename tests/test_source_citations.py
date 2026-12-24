@@ -10,6 +10,7 @@ import yaml
 
 from core import build_series_metadata, catalog_path as cp, cutover
 from tools import repair_source_citations as R
+from updater import blob, config
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHA, ROWS = R.read_texts(R.TEXTS)
@@ -45,6 +46,11 @@ def live(tmp_path, monkeypatch):
     monkeypatch.setattr(cp, "CHECKOUT_PATH", str(db))
     monkeypatch.setattr(cp, "BUILD_PATH", str(db))
     monkeypatch.setattr(cp, "LIVE_STORE_ROOT", str(tmp_path))
+    monkeypatch.setattr(blob, "_code_root", lambda: str(tmp_path))        # after T0 only the live checkout gets the lock
+    monkeypatch.setattr(config, "ROOT", str(tmp_path))
+    monkeypatch.setattr(config, "DATA_ROOT", str(tmp_path / "data" / "clean_full"))
+    monkeypatch.delenv("ECONDL_DATA", raising=False)
+    monkeypatch.delenv("ECONDL_CATALOG", raising=False)
     monkeypatch.setattr(cp, "LOCK_PATH", str(tmp_path / "state" / "writer.lock"))
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
     monkeypatch.setattr(R, "RECEIPTS", str(tmp_path / "receipts"))

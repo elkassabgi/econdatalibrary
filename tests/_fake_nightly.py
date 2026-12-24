@@ -47,6 +47,7 @@ def config(p: dict, **over) -> nightly_swap.Cfg:
 def after_t0(p: dict, setattr_) -> None:
     live = os.path.join(p["tmp"], "live")
     os.makedirs(live, exist_ok=True)
+    setattr_(catalog_path, "LIVE_STORE_ROOT", ROOT)          # this checkout stands in for the live one: it gets the lock
     setattr_(catalog_path, "BUILD_PATH", p["cat"])
     setattr_(catalog_path, "LIVE_STATE_DIR", live)
     setattr_(catalog_path, "LOCK_PATH", os.path.join(live, "writer.lock"))

@@ -84,7 +84,7 @@ def _apply_argv(tmp, out, reh, sha):
             "--fts-measure", str(reh), "--sample-every", "0.01"]
 
 
-def test_rm3_to_rm7_apply_refuses_each_changed_input_by_its_own_check(env, monkeypatch, capsys):
+def test_rm3_to_rm7_apply_refuses_each_changed_input_by_its_own_check(env, live_checkout, monkeypatch, capsys):
     tmp, fake = env
     extra, reh = _t0_build(tmp, fake, [srow("c1src:1", unit="old"), srow("a:1")],
                            [srow("c1src:1", unit="new"), srow("a:1")])

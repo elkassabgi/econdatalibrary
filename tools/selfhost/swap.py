@@ -360,7 +360,7 @@ def _waiting_writer_lock(lock_wait: float):
             build_lock = catalog_path.writer_lock()
             try:
                 build_lock.__enter__()
-            except cutover.CutoverRefused:
+            except cutover.WriterLockHeld:
                 if time.monotonic() > deadline:
                     raise SwapRefused(f"the catalogue writer lock stayed held for {lock_wait:.0f} s") from None
                 with contextlib.suppress(OSError), open(lock_marker, "w", encoding="utf-8", newline="\n") as fh:
@@ -368,6 +368,8 @@ def _waiting_writer_lock(lock_wait: float):
                     fh.write(f"swap pid {os.getpid()} {_now()}")
                 time.sleep(30)
                 continue
+            except cutover.CutoverRefused as e:         # not the live checkout, for one: no wait ends that
+                raise SwapRefused(str(e)) from None
             break
     finally:
         if wrote:
