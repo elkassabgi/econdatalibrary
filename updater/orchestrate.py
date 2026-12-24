@@ -1213,6 +1213,25 @@ def _release_check(strat, unit, us, store, now, started: int, dry: bool) -> bool
     return verdict == "moved"
 
 
+def _quiet_today(unit, store, asks, book, day, settings, reg_by_id, costs, now) -> bool:
+    """May the big pass open this unit although it is not due? Only when the ask-again rule chose it, or its fetcher has the
+    cheap question; never when it is due (then a pass has it by the schedule), and never when a pass of today opened it.
+
+    The state has the time of the last try for each unit. A run that was killed can be missing there, so a source with ONE unit
+    is also looked up in the book; with more units the book, which knows sources only, would hold back the others."""
+    try:
+        us = store.get_unit(unit.source_id, unit.unit_id)
+        entry = reg_by_id.get(unit.source_id)
+        if pass_plan.tried_today(us, day, settings) or (
+                book.opened_today(unit.source_id) and (not entry or len(registry.to_units(entry)) == 1)):
+            return False
+        return unit.key in asks or (_has_question(unit) and not _unit_due(
+            get_strategy(unit.strategy), unit, us, store, entry=entry, costs=costs, now=now))
+    except Exception as e:  # noqa: BLE001 - one unit's error (a fetcher that cannot be imported) is not the pass's
+        print(f"[orchestrator] QUIET UNITS {unit.key} - error {type(e).__name__}; the regular schedule decides", flush=True)
+        return False
+
+
 def _paused(entry) -> bool:
     """Is the source taken off every run (registry `paused`)? Not the same as `live`: the workstation's units run without it."""
     from .health import paused_reason                        # lazy: no import cycle (health imports no orchestrate)
@@ -4984,6 +5003,10 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     results = []
     _book = _opens_until = None
     _waits = {}
+    _guests = set()                          # sources of the small pass that the big pass may ask; never due in it
+    if desktop_pass == "big" and sources and not force:
+        _guests = pass_plan.quiet_guests(units, _reg_by_id, ask_again.WAIT_DAYS) - set(sources)
+        sources = [*sources, *sorted(_guests)]
     if desktop_pass:
         _pset = pass_plan.load_settings()
         _pstart = _parse_now(_pass_start_iso)
@@ -4993,11 +5016,14 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         _release_orphan_leases(store)
         _punits = pass_plan.read_units()
         units = pass_plan.order_for_pass(units, pass_plan.missed_last_time(_punits, desktop_pass, _pday))
+        units = sorted(units, key=lambda u: u.source_id in _guests)          # after all that is due
         _here_ids = pass_plan.measured_here(_punits)
         _worst = store.worst_finished_run()
         _book = pass_plan.PassBook(desktop_pass, _pday, pass_plan.daily_ids(_reg_by_id.values()))
 
         def _pass_due(unit, announce=False):
+            if unit.source_id in _guests:
+                return DueVerdict(False)
             _us = store.get_unit(unit.source_id, unit.unit_id)
             _reg_due = []                    # the verdict of the regular rule, kept for the NOT DUE line
 
@@ -5071,12 +5097,22 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     _drain_route: set = set()
 
     # QUIET UNITS: which NOT DUE units this pass asks again. The filters are the loop's own; none of them prints or keeps.
-    _ask_again = _ask_again_plan(
+    # After T0 only the big pass asks them (it also asks for the sources of the small pass): the small pass has an end at 14:00.
+    _ask_again = {} if desktop_pass in ("small", "second") else _ask_again_plan(
         [u for u in units if (not sources or u.source_id in sources) and (not strategies or u.strategy in strategies)
          and (not cadences or u.cadence in cadences) and (sources or not live_only or _is_live(u))
          and (sources or not _wrong_location(u)) and not _protected(u) and not _giant_lane_skip(u, sources, scheduled)],
         store, _reg_by_id, _costs, _parse_now(now_utc()), force, dry,
         current=[u for u in units if not _paused(_reg_by_id.get(u.source_id))])
+    _may_ask = None                          # the units that a pass after T0 may open without being due; None: no such pass
+    if desktop_pass:
+        _may_ask = set() if desktop_pass != "big" or force else {
+            u.key for u in units if u.source_id in sources and _quiet_today(
+                u, store, _ask_again, _book, _pday, _pset, _reg_by_id, _costs, _parse_now(now_utc()))} if sources else set()
+        _ago = list(_book.rec.get("extra", {}).values())         # a second process of the same pass has the same limits
+        _release_started = _ago.count("release")
+        if _ago.count("asked again") >= ask_again.ASKS_PER_PASS:
+            _ask_again = {}
 
     _held = False
     for unit in pass_plan.in_turn(units, _waits, lambda: _parse_now(now_utc())):
@@ -5139,16 +5175,19 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                       f"longer clamped to a CI writer. The flag may stand only until the latest day of its exception "
                       f"(configs/desktop_passes.json; the daily mail shows the day).", flush=True)
             continue
+        if unit.source_id in _guests and unit.key not in _may_ask:
+            continue                                     # the small pass has it; counted in the line QUIET UNITS
         if _opens_until is not None and _parse_now(now_utc()) >= _opens_until:
             # said once: the launcher starts turn 2 next, and the big pass again after it, when a due unit is left
-            if not _held and (force or _pass_due(unit)):
+            if not _held and (force or unit.key in _may_ask or _pass_due(unit)):
                 print(f"[orchestrator] HELD FOR TURN 2: no new unit from {_opens_until:%H:%M}Z; the big pass goes on after the "
                       f"second turn of the daily sources", flush=True)
                 _held = True
             continue
         # THIS PASS'S ROUTE for the leftover drain's rotation ring (review AR-285 F2): only sources this pass
         # could drain. A source routed elsewhere, PROTECTED or GIANT SKIP never gets here.
-        _drain_route.add(unit.source_id)
+        if unit.source_id not in _guests:                # the leftover drain of a guest belongs to the small pass
+            _drain_route.add(unit.source_id)
         # AFTER the filters, deliberately: checked first it would count units that were
         # never in scope — a two-source dispatch reported "100 source(s) NOT ATTEMPTED".
         # A skip count is only meaningful over units that would otherwise have RUN.
@@ -5198,8 +5237,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # its own bound (_leftover_drain_min: the remainder minus the margin, capped), runs after the loop,
             # and writes no unit_state, source_state or runs row - so the unit stays owed its next turn.
             # Its adapter is checked AFTER the loop, before the drain (review AR-413 P3): see _skipped_for_drain.
-            _drain_ok.setdefault(unit.source_id, []).append(unit)
-            _skipped_for_drain.append(unit)
+            if unit.source_id not in _guests:
+                _drain_ok.setdefault(unit.source_id, []).append(unit)
+                _skipped_for_drain.append(unit)
             continue
         if _ws_min is not None and run_deadline is not None:
             # Printed at the gate, BEFORE the adapter and due checks: it says the budget let the unit
@@ -5252,10 +5292,13 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         else:
             _due = _unit_due(strat, unit, us, store, entry=_reg_by_id.get(unit.source_id),
                              costs=_costs, now=_parse_now(now_utc()), announce=True, dry=dry)
-        if not force and not _due and _release_check(strat, unit, us, store, _parse_now(now_utc()),
-                                                     _release_started, dry):
+        _extra = None                                    # why a unit that is not due is opened all the same
+        _asks = not force and not _due and (_may_ask is None or unit.key in _may_ask)
+        if _asks and _release_check(strat, unit, us, store, _parse_now(now_utc()), _release_started, dry):
             _release_started += 1
-        elif not force and not _due and unit.key in _ask_again:
+            _extra = "release"
+        elif _asks and unit.key in _ask_again:
+            _extra = "asked again"
             print(f"[orchestrator] ASK AGAIN {unit.key} - not due by its cadence, but {_ask_again[unit.key]}", flush=True)
         elif not force and not _due:
             # ANNOUNCED, like every other deliberate skip in this loop. This was the last
@@ -5267,7 +5310,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # guard would have failed the job for doing exactly the right thing. The heavy
             # cron does not pass --force, so that would have fired on the next quiet night.
             not_due.append(unit.source_id)
-            _drain_ok.setdefault(unit.source_id, []).append(unit)
+            if unit.source_id not in _guests:
+                _drain_ok.setdefault(unit.source_id, []).append(unit)
             _clock = (f"data clock {_utc_label(_due.fire)}, regular check {_utc_label(_due.regular)}; "
                       if _due.fire is not None and _due.regular is not None else "")
             print(f"[orchestrator] NOT DUE {unit.key} — cadence={unit.cadence}, "
@@ -5283,7 +5327,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         # The orchestrator only ever printed on skips and at the end, so a long
         # single-source run was indistinguishable from a hung one.
         if _book:
-            _book.opened(unit.source_id)
+            _book.opened(unit.source_id, _extra)
             _is_here = (unit.config or {}).get("run_location") == "local" or unit.source_id in _here_ids
             # read by the launcher's watchdog (tools/desktop_pass_plan.ps1, Update-PassWatch)
             print(f"[orchestrator] STEP LIMIT {unit.key} "
@@ -5839,7 +5883,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         _book.close(held=_held)
         _left = sorted(set(_book.rec["due"]) - set(_book.rec["attempted"]))
         print(f"[orchestrator] desktop pass {desktop_pass} of {_pday}: {len(_book.rec['due'])} due, "
-              f"{len(_book.rec['attempted'])} opened, {len(_left)} not reached: {', '.join(_left)}", flush=True)
+              f"{len(_book.rec['attempted'])} opened, {len(_left)} not reached: {', '.join(_left)}"
+              + "".join(f"; {s} was not due: {w}" for s, w in sorted(_book.rec.get("extra", {}).items())), flush=True)
     if not_due:
         # Restated in the summary so a reader who sees "0 unit(s) processed" can tell a
         # healthy cadence skip from a source that cannot run at all.

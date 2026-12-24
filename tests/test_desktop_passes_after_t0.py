@@ -341,6 +341,13 @@ def test_a_late_source_is_opened_once_when_its_hour_is_there(tmp_path, monkeypat
     assert "nyfed" in json.loads(units_file.read_text())["days"]["2026-12-28"]["small"]["finished"]
 
 
+def test_a_late_source_leaves_the_queue_when_it_comes():
+    """In a pass the due rule would hide a second turn, so the queue is looked at alone."""
+    unit = lambda s: types.SimpleNamespace(source_id=s, key=s)                                          # noqa: E731
+    hours = iter([at("2026-12-28 06:00")] + [at("2026-12-28 09:00")] * 6)
+    assert [u.key for u in P.in_turn([unit(s) for s in ("late", "a", "b", "c")], {"late": at("2026-12-28 08:20")}, lambda: next(hours))] == ["late", "a", "b", "c"]
+
+
 def test_a_late_source_comes_last_when_its_hour_falls_in_the_last_unit(tmp_path, monkeypatch, capsys, units_file):
     sim = _sim(tmp_path, monkeypatch, "2026-12-28 06:00", {"nyfed": dict(BLIND, cadence="daily"),
                                                            "a": dict(kind="blind", est_s=9000, run_min=150)})
