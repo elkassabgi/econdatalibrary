@@ -114,9 +114,9 @@ def missing_tables(cat, src: str):
     out = {}
     for pref in agg:
         tid = cat._last_seg(pref)
-        if not (tmap.get(tid) or tmap.get(tid.lower())):
+        if not cat.title_for(tmap, pref):
             out[tid] = pref.replace(":", "/")
-    titled = [cat._last_seg(p) for p in agg if tmap.get(cat._last_seg(p))]
+    titled = [cat._last_seg(p) for p in agg if cat.title_for(tmap, p)]
     return sorted(out.items()), titled
 
 
