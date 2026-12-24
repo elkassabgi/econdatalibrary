@@ -4933,17 +4933,15 @@ sources:
   out_dir: stats_nz
   review: true
   adapter:
-    vintage_signal: HEAD-probe the per-dataset CSV download URLs (currently hardcoded period strings like 'March-2025-quarter')
-      and gate on HTTP 200 + Last-Modified/Content-Length; needs a calendar roll-forward so new period strings are probed
-      newest-first instead of the frozen DATASETS_DYNAMIC list.
+    vintage_signal: the addresses of the newest files on the publisher's download page (csv or zip), each with its
+      ETag/Last-Modified (since 2026-12-24; before that the fetcher made the addresses itself).
     since_param: n/a
-    out_paths_note: single file data/clean_full/stats_nz/stats_nz.parquet (~330KB, ~12 curated datasets); partial coverage
-      written silently if some dataset URLs fail to resolve.
+    out_paths_note: data/clean_full/stats_nz/gdp_quarterly.parquet and retail.parquet (1,320 series). A dataset without a file
+      on the page makes the pass partial and is named.
     rate_note: no API key, CC BY 4.0; 10s HEAD-probe timeout per candidate URL; no documented rate limit.
     key_env: none
     confidence: medium
-    open_question: Period strings are hardcoded with no roll-forward — confirm the current stats.govt.nz URL path scheme for
-      the latest quarter so new vintages are actually discovered (otherwise the pipeline 'succeeds' on year-old data).
+    open_question: none
   matrix:
     refresh_mechanism:
     - overwrite-single-file
