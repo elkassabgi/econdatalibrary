@@ -34,6 +34,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from core import catalog_path  # noqa: E402 - the one catalogue resolver (plan step 1)
+from updater.error_text import clean_request_errors  # noqa: E402
 from core.titles import clean_title  # noqa: E402 - one rule for title line breaks (2026-10-01)
 CACHE = os.path.join(ROOT, "data", "_eia_eba_respondents.json")
 API = "https://api.eia.gov/v2/electricity/rto/region-data/facet/respondent/"
@@ -54,8 +55,10 @@ def respondents() -> dict:
     if os.path.exists(CACHE):
         return json.load(io.open(CACHE, encoding="utf-8"))
     import requests
-    r = requests.get(API, params={"api_key": _key()}, timeout=180)
-    r.raise_for_status()
+    key = _key()
+    with clean_request_errors(key):
+        r = requests.get(API, params={"api_key": key}, timeout=180)
+        r.raise_for_status()
     facets = (r.json().get("response") or {}).get("facets") or []
     out = {str(f["id"]): str(f["name"]).strip() for f in facets if f.get("id") and f.get("name")}
     json.dump(out, io.open(CACHE, "w", encoding="utf-8"), indent=0, sort_keys=True,

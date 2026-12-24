@@ -33,6 +33,7 @@ import requests
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 sys.path.insert(0, ROOT)
 from core.config import require  # noqa: E402
+from updater.error_text import no_request_query  # noqa: E402
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 API = "https://apps.bea.gov/api/data/"
@@ -205,7 +206,7 @@ def call(method="GetData", strict=False, **params):
                 with _stats_lock:
                     STATS["errors"] += 1
                 if strict:
-                    raise CallFailed(f"{params}: {type(e).__name__}: {e}") from e
+                    raise CallFailed(no_request_query(f"{params}: {type(e).__name__}: {e}", KEY)) from None
                 return []
             time.sleep(4 * (attempt + 1))
     # exhausted retries (likely persistent quota): record and return empty

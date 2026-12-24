@@ -32,6 +32,7 @@ from .strategies import get as get_strategy
 from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
 from .strategies.fetchers import implemented as fetcher_implemented
 from .strategies.fetchers._common import sane_since
+from .error_text import no_request_query
 from .errors import TransientError, DefinitiveError
 from core import coverage_dates
 from core.csv_limit import FETCH_FIELD_LIMIT as _FETCH_FIELD_LIMIT
@@ -273,7 +274,7 @@ def _repr_of(e) -> str:
     use this. NOT covered (review AR-271): run_once has two more `except Exception` handlers - the
     fetcher-import check and the lock bookkeeping print - that still write a bare repr."""
     try:
-        return repr(e)
+        return no_request_query(repr(e))
     except Exception:  # noqa: BLE001 - the record is still written; a KeyboardInterrupt or SystemExit passes through
         return f"<{type(e).__name__}: its repr raised>"
 
@@ -4530,11 +4531,11 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             # skip nor a crash-the-world: one broken fetcher must not sink the other
             # ~129 sources' updates. Loud per-source line + stale-marked state, and a
             # run failure if the source is inside the live tier (§5.3).
-            print(f"[orchestrator] BROKEN {unit.source_id} — adapter import failed: {e!r}",
+            print(f"[orchestrator] BROKEN {unit.source_id} — adapter import failed: {_repr_of(e)}",
                   flush=True)
             if not dry:
                 _record(store, unit, "transient_fail",
-                        err=_clip_err("adapter import broken: " + repr(e)))
+                        err=_clip_err("adapter import broken: " + _repr_of(e)))
             if _is_live(unit):
                 pending_live.append(unit.source_id)  # live + unrunnable => run failure
             results.append((unit.key, "broken_adapter"))
@@ -4635,7 +4636,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                         dur=time.time() - t_unit)
             results.append((unit.key, "error"))
             try:
-                print(f"[orchestrator] PROBE ERROR {unit.key} - {ascii(e)}; "
+                print(f"[orchestrator] PROBE ERROR {unit.key} - {no_request_query(ascii(e))}; "
                       f"{'reported only (dry run)' if dry else 'recorded transient_fail'}, the run goes on",
                       flush=True)
             except Exception:                                # noqa: BLE001 - a log line never ends the run
