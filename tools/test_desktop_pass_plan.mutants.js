@@ -45,6 +45,8 @@ const M = [
   ['the daily sources left over are lost', "@($j.daily) -contains $_", '$false'],
   ['Q1 the lists of an earlier process count', '$null -ne $since -and $wrote -ge $since)', '$null -ne $since)'],
   ['Q1 the lists of this process do not count', '$wrote -ge $since)', '$wrote -gt $since)'],
+  ['a short backup is accepted', '$s.backup.margin_minutes + 15 -gt $m.last_start', '$s.backup.margin_minutes -gt $m.last_start'],
+  ['a long backup is accepted', '$m.last_start + $s.backup.minutes -gt $m.end_by', '$m.last_start -gt $m.end_by'],
   ['the quiet file holds for ever', '$NowUtc -ge $until -or', '$false -or'],
   ['swap: HOLD is not read', 'if (Test-Path $HoldPath) { return $o }', ''],
   ['swap: an older night counts', '$j.done -eq $true -and [string]', '$j.done -eq $true -or [string]'],

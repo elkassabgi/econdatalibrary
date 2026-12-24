@@ -21,7 +21,8 @@ function Get-PassSettings {
     param([string] $Path)
     $s = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json
     foreach ($p in @(@('small', 'start'), @('small', 'end'), @('second', 'start'), @('second', 'publish_later_since'),
-                     @('big', 'start'), @('big', 'end'), @('backup', 'starts'))) {
+                     @('big', 'start'), @('big', 'end'), @('backup', 'starts'), @('backup', 'first_start'),
+                     @('backup', 'last_start'), @('backup', 'end_by'))) {
         $v = $s.($p[0]).($p[1])
         if ("$v" -notmatch '^([01]\d|2[0-3]):[0-5]\d$') {
             throw ("configs/desktop_passes.json: " + ($p -join '.') + " is not HH:MM: '" + $v + "'")
@@ -49,6 +50,23 @@ function Get-PassSettings {
     if (-not $s.backup.PSObject.Properties['minutes'] -or ($null -ne $s.backup.minutes -and
             (-not ($s.backup.minutes -is [int] -or $s.backup.minutes -is [long]) -or $s.backup.minutes -lt 1 -or $s.backup.minutes -gt 480))) {
         throw "configs/desktop_passes.json: backup.minutes must be null or a whole number from 1 to 480"
+    }
+    if ($null -ne $s.backup.minutes) {
+        # A measured time moves the end of the big pass. The backup starts until last_start only, so a short time left no
+        # start, and a long one no end before end_by. Minutes after the midnight before 'starts'.
+        $m = @{}
+        foreach ($k in 'starts', 'last_start', 'end_by') {
+            $m[$k] = [int]$s.backup.$k.Substring(0, 2) * 60 + [int]$s.backup.$k.Substring(3, 2)
+            if ($m[$k] -ge 720) { $m[$k] -= 1440 }                    # an hour of the evening
+        }
+        if ($m.starts - $s.backup.minutes - $s.backup.margin_minutes + 15 -gt $m.last_start) {
+            throw ('configs/desktop_passes.json: backup.minutes = ' + $s.backup.minutes + ': the big pass would end less than 15 min before ' +
+                   'backup.last_start (' + $s.backup.last_start + '), so no backup would start')
+        }
+        if ($m.last_start + $s.backup.minutes -gt $m.end_by) {
+            throw ('configs/desktop_passes.json: backup.minutes = ' + $s.backup.minutes + ': a backup that starts at backup.last_start (' +
+                   $s.backup.last_start + ') would end after backup.end_by (' + $s.backup.end_by + ')')
+        }
     }
     if ("$($s.python)" -notmatch '^[A-Za-z]:\\[^"''$]*\\python\.exe$') {
         throw "configs/desktop_passes.json: python must be the full path of a python.exe"
