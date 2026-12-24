@@ -623,20 +623,25 @@ def update(unit, since) -> Result:
 
 
 def _load_whole(name) -> dict:
-    """{code: {"vintage", "utc"}} of _whole.json or _lane_whole.json. Missing or unreadable: {} - a flow is then read once more."""
+    """{code: {"vintage", "utc"}} of _whole.json or _lane_whole.json; {} when the file is not there. A damaged file raises."""
+    raw = blob.read_bytes(os.path.join(config.source_dir("eurostat"), name))
+    got = json.loads(raw.decode("utf-8")) if raw else {}
+    return {k: v for k, v in got.items() if isinstance(v, dict) and v.get("vintage")}
+
+
+def _lane() -> dict:
+    """The lane's record. Not readable: {} - its flows are then read once more, nothing worse."""
     try:
-        raw = blob.read_bytes(os.path.join(config.source_dir("eurostat"), name))
-        got = json.loads(raw.decode("utf-8")) if raw else {}
-        return {k: v for k, v in got.items() if isinstance(v, dict) and v.get("vintage")}
+        return _load_whole(LANE_FILE)
     except Exception as e:                       # noqa: BLE001
-        print(f"[eurostat] {name} not read ({type(e).__name__})", flush=True)
+        print(f"[eurostat] {LANE_FILE} not read ({type(e).__name__})", flush=True)
         return {}
 
 
 def _take_lane(catalog: dict) -> dict:
     """A flow whose present release the lane has read in whole is done: its row in _giant_state.json says so before the
     pass selects. Never touches a flow whose release at Eurostat is another one than the lane's."""
-    lane = _load_whole(LANE_FILE)
+    lane = _lane()
     out_dir = config.source_dir("eurostat")
     state = _giant.load_state(out_dir) if lane else {}
     done = [f for f, w in lane.items() if f in catalog and catalog[f]["vintage"] == w["vintage"]
@@ -661,7 +666,7 @@ def _run(unit) -> Result:
 
 def _save_whole() -> None:
     """After the pass: a flow counts as read in whole only when its state row says that this release was merged. A pass that is
-    killed before this line keeps no record: the lane then reads the flow once more. Never raises."""
+    killed before this line keeps no record: the lane then reads the flow once more. Never raises; a damaged file is not replaced."""
     try:
         out_dir = config.source_dir("eurostat")
         state, have = _giant.load_state(out_dir), _load_whole(WHOLE_FILE)

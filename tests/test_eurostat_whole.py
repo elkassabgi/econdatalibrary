@@ -135,3 +135,11 @@ def test_a_damaged_list_of_the_lane_stops_nothing(eu):
     eu.day["aa"] = "20.12.2026"
     eu.run()
     assert eu.asked == [("aa", "whole")]
+
+
+def test_a_damaged_record_of_this_fetcher_is_not_replaced_by_a_short_one(eu, capsys):
+    (eu.dir / "_whole.json").write_text("not json")
+    eu.rows["aa"][2019], eu.day["aa"] = 1.5, "20.12.2026"
+    eu.run()
+    assert eu.values("aa")[2019] == 1.5 and (eu.dir / "_whole.json").read_text() == "not json"
+    assert "_whole.json not stored" in capsys.readouterr().out

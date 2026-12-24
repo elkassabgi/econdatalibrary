@@ -6,6 +6,7 @@ year never came: all 26 public GDP growth series had other values than OECD, mos
 
 Nothing goes to the network; every path is under tmp_path."""
 import datetime as dt
+import json
 import os
 import sys
 
@@ -21,6 +22,7 @@ from updater.strategies.fetchers import oecd  # noqa: E402
 
 STR = "http://www.sdmx.org/resources/sdmxml/schemas/v2_1/structure"
 QNA = "DSD_NAMAIN1@DF_QNA_EXPENDITURE_GROWTH_OECD"
+FLOW = f"OECD.SDD.NAD__{QNA}"
 HEAD = "DATAFLOW,FREQ,REF_AREA,TIME_PERIOD,OBS_VALUE,OBS_STATUS\n"
 LABELS = ("DATAFLOW,FREQ: Frequency of observation,REF_AREA: Reference area,TIME_PERIOD: Time period,OBS_VALUE,"
           "OBS_STATUS: Observation status\n")
@@ -71,6 +73,7 @@ def pub(tmp_path, monkeypatch):
     monkeypatch.setattr(oecd, "http_get", p.get)
     p.dir, p.path = tmp_path, tmp_path / f"OECD.SDD.NAD__{QNA}.parquet"
     p.run = lambda: (p.asked.clear(), oecd.update(Unit(tmp_path), None))[1]
+    p.due = lambda: {f: d["vintage"] for f, d in json.loads((tmp_path / "_old_years_due.json").read_text()).items()}
     p.values = lambda: {(r["series_key"], r["obs_date"].year): r["value"] for r in pq.read_table(p.path).to_pylist()}
     return p
 
@@ -134,8 +137,47 @@ def test_a_flow_with_too_many_rows_is_asked_for_its_newest_year(pub, monkeypatch
     pub.flows["OECD.SDD.NAD", QNA][0] = "2026-12-23T00:00:00"
     pub.run()
     assert pub.asked == [(QNA, "2026")] and "(3 rows)" in capsys.readouterr().out
+    for _ in range(2):                                 # no new load: nothing is asked, but the old years stay on record
+        pub.run()
+        assert pub.asked == [] and pub.due() == {FLOW: "1.1 2026-12-23T00:00:00"}
+    lane = pub.dir / "_lane_whole.json"
+    lane.write_text(json.dumps({FLOW: {"vintage": "1.1 2026-08-01T00:00:00"}}))
     pub.run()
-    assert pub.asked == [], "it is done until the next load"
+    assert FLOW in pub.due(), "the lane read an older load"
+    lane.write_text(json.dumps({FLOW: {"vintage": "1.1 2026-12-23T00:00:00"}}))
+    pub.run()
+    assert pub.due() == {}
+
+
+def test_a_mark_goes_when_a_later_load_comes_whole(pub, monkeypatch):
+    pub.run()
+    monkeypatch.setattr(oecd, "FULL_MAX_ROWS", 2)
+    pub.flows["OECD.SDD.NAD", QNA][0] = "2026-12-23T00:00:00"
+    pub.run()
+    monkeypatch.setattr(oecd, "FULL_MAX_ROWS", 100)
+    pub.flows["OECD.SDD.NAD", QNA][0] = "2026-12-24T00:00:00"
+    pub.run()
+    assert pub.asked == [(QNA, None)] and pub.due() == {}
+
+
+def test_a_whole_answer_that_is_much_shorter_than_our_file_stays_due(pub):
+    pub.run()
+    pub.flows["OECD.SDD.NAD", QNA] = ["2026-12-23T00:00:00", {"2026": 4.0}]
+    pub.run()
+    assert len(pub.values()) == 3 and pub.values()["A.USA", 2026] == 4.0 and list(pub.due()) == [FLOW]
+
+
+def test_a_damaged_list_of_marks_is_not_replaced_by_an_empty_one(pub, monkeypatch, capsys):
+    pub.run()
+    (pub.dir / "_old_years_due.json").write_text("not json")
+    monkeypatch.setattr(oecd, "FULL_MAX_ROWS", 2)
+    pub.flows["OECD.SDD.NAD", QNA][0] = "2026-12-23T00:00:00"
+    try:
+        pub.run()
+    except Exception:                                  # noqa: BLE001 - the flow or the pass may fail; the file must stay
+        pass
+    assert (pub.dir / "_old_years_due.json").read_text() == "not json"
+    assert "not settled" in capsys.readouterr().out
 
 
 def test_nothing_comes_at_all_the_flow_is_a_failure_as_before(pub):
