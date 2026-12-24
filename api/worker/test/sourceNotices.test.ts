@@ -1,22 +1,28 @@
 // node --test test/sourceNotices.test.ts
-// A warning about a source's data is the same text in the four places that hold it, and reaches a user of each surface.
+// A warning about a source's data is the same text in the worker and in its file, and reaches a user of each surface.
+// (Warnings for some series of a source: seriesNotices.test.ts.)
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { register } from "node:module";
 import { test } from "node:test";
 
 register(new URL("./tsResolveHooks.mjs", import.meta.url));
-const { SOURCE_NOTICES, DATA_WARNING_HEADER, dataWarning, withDataWarning } = await import("../src/sourceNotices.ts");
+const { SOURCE_NOTICES } = await import("../src/sourceNoticesData.ts");
+const { DATA_WARNING_HEADER, dataWarning, withDataWarning } = await import("../src/sourceNotices.ts");
 const { handleMetadata } = await import("../src/metadata.ts");
 const { handleCatalog } = await import("../src/catalog.ts");
+const { handleSources } = await import("../src/sources.ts");
+const { handleBundle } = await import("../src/bundle.ts");
 
 const read = (p: string) => readFileSync(new URL(`../../../catalog/${p}`, import.meta.url), "utf8").replace(/\r/g, "");
-const FILE = JSON.parse(read("source_notices.json"));
+// A notice with a scope of ids is about some series, not about the source: seriesNotices.test.ts has those.
+const whole = (o: any) => Object.fromEntries(Object.entries(o).filter(([, e]) => ![e].flat().some((n: any) => n.scope)));
+const FILE: Record<string, any> = whole(JSON.parse(read("source_notices.json")));
 
-test("the worker, the download page and the file hold the same notices", () => {
-  assert.deepEqual(SOURCE_NOTICES, FILE);
-  const inPage = /const SOURCE_NOTICES=(\{.*\});\n/.exec(read("site/download.html"));
-  assert.deepEqual(JSON.parse(inPage![1]), FILE);
+test("the worker and the file hold the same notices; the download page holds none and takes them from the answers", () => {
+  assert.deepEqual(whole(SOURCE_NOTICES), FILE);
+  assert.ok(Object.keys(FILE).length > 1, "control");
+  for (const n of Object.values(FILE) as { title: string }[]) assert.ok(!read("site/download.html").includes(n.title));
 });
 
 test("the page of each source with a notice shows it, before the coverage; another page shows none", () => {
@@ -56,6 +62,26 @@ test("metadata.json and the search rows carry the warning for a source with a no
   assert.match(dataWarning("fao_et")!, /Do not use a value dated 1 January/);
 });
 
+test("the source list and a bundle manifest carry it, for a source with a notice only", async () => {
+  const ids = [...Object.keys(FILE).map((s) => `${s}:X:1`), "ecb:EXR"];
+  const all = { results: ids.map((id) => ({ ...row(id), name: "N" })) };
+  const st = { all: async () => all, first: async () => null };
+  const env = { CATALOG: { prepare: () => ({ bind: () => st, ...st }) }, CATALOG_CLIMATE: { prepare: () => ({ bind: () => st, ...st }) } } as never;
+  const list = await (await handleSources(env)).json() as { sources: { source: string; data_warning?: string }[] };
+  assert.equal(list.sources.length, ids.length);
+  for (const s of list.sources) assert.equal(s.data_warning, s.source === "ecb" ? undefined : dataWarning(s.source)!, s.source);
+  const w = { ids: new Set<string>(), etag: "t", from: "store", closed: new Set<string>() } as never;
+  for (const id of ids) {
+    const src = id.split(":")[0];
+    const e = { CATALOG: db(id), CATALOG_CLIMATE: db(id), SUPPORTED_SOURCES: [...Object.keys(FILE), "ecb"].join() } as never;
+    const m = await (await handleBundle(new URL(`https://x/v1/bundle?ids=${id}`), e, w)).json() as { resources: Record<string, any>[] };
+    assert.equal(m.resources.length, 1, id);
+    const p = m.resources[0]["econdl:provenance"];
+    assert.equal(p.data_warning, src === "ecb" ? undefined : dataWarning(src), id);
+    assert.equal("data_warning" in p, src !== "ecb");
+  }
+});
+
 test("a CSV answer carries the warning as a header; an error and another source do not", () => {
   const h = (status: number, src: string) => withDataWarning(new Response("x", { status }), src).headers.get(DATA_WARNING_HEADER);
   for (const s of Object.keys(FILE)) {
@@ -69,7 +95,8 @@ test("a CSV answer carries the warning as a header; an error and another source 
 
 test("the CSV route and the comment header use it", () => {
   const src = (f: string) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
-  assert.equal(src("index.ts").split("withDataWarning(await handleSeriesCsv(").length, 3, "both CSV answers");
-  assert.ok(!/(?<!withDataWarning\()await handleSeriesCsv\(/.test(src("index.ts")));
-  assert.match(src("series.ts"), /headerRows\("WARNING", dataWarning\(source\)\)/);
+  assert.equal(src("index.ts").split("await handleSeriesCsv(").length, 3, "both CSV answers");
+  assert.ok(!src("index.ts").includes("readSeriesCsv") && !src("series.ts").includes("export async function readSeriesCsv"));
+  assert.match(src("series.ts"), /return withDataWarning\(await readSeriesCsv\(served, /);
+  assert.match(src("series.ts"), /headerRows\("WARNING", dataWarning\(seriesId\)\)/);
 });

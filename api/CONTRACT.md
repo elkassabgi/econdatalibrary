@@ -187,8 +187,19 @@ route — `/v1/sources`, `/v1/catalog?source=`, `.csv` — refused. The same swe
 metadata pass (Task #5); fields absent until populated are omitted, never faked.
 
 **`data_warning`** (since 2026-12-23): while the data of a source have a known fault, `metadata.json` and each
-`/v1/catalog` row of that source carry this string, and its `.csv` carries it in the comment header (`WARNING:`) and
+`/v1/catalog` row of that source carry this string, as do its entry in `/v1/sources` and its `econdl:provenance` in a bundle manifest
+(both since 2026-12-24), and its `.csv` carries it in the comment header (`WARNING:`) and
 in the response header `x-econdl-data-warning`. Absent for every other source (`api/worker/src/sourceNotices.ts`).
+A warning can be for some series of a source only. Then only these series carry it, in `metadata.json`, the catalogue row and the
+`.csv`, with `data_warning_scope: "series"` beside `data_warning` in the first two. A series with more than one warning has
+them in one text, the one for the whole source first. The entry in `/v1/sources` says it as `series_warnings: [{series, warning}]`
+(`series` = how many), the `econdl:provenance` of a bundle as `series_warnings: [{series, warning, series_ids}]` (for the ids of this
+bundle). A client that reads only `data_warning` of `/v1/sources` does not see a warning for a part of a source.
+
+**`data_note`, `data_mark`**: some ids hold only a part of the publisher's table that the title describes. `metadata.json` then has `data_note`
+(the full text) and `data_mark` (a short one, for example "Part of a table: men"); a `/v1/catalog` row has only `data_mark`. The `.csv` has the text
+in the comment header (`Note:`) and in the response header `x-econdl-data-note`. `/v1/sources` says it as `series_notes: [{series, note}]`, the
+`econdl:provenance` of a bundle as `series_notes: [{series_id, mark}]`. It is no fault of the data and never stands in `data_warning`.
 
 ### `GET /v1/catalog`  (search + browse)
 Params: `q=` (FTS5 over title/geography), `source=`, `limit=` (default 50, max 500),

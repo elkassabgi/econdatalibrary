@@ -25,6 +25,7 @@ export interface DownloadOffer {
   url: string;        // the gated URL; widget adds the user's X-API-Key client-side
   series_id?: string;
   ticker?: string;
+  warning?: string;   // the API's warning about this source's data; the widget shows it above the button
 }
 
 // Mutable per-request context threaded into tool execution.
@@ -34,9 +35,9 @@ export interface ToolCtx {
   register: { needed: boolean }; // set true when an anon user hit a download gate
 }
 
-async function upstream(u: string): Promise<Response> {
+async function upstream(u: string, ms = UPSTREAM_TIMEOUT_MS): Promise<Response> {
   const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), UPSTREAM_TIMEOUT_MS);
+  const t = setTimeout(() => ctl.abort(), ms);
   try {
     return await fetch(u, {
       headers: { "User-Agent": "elkassabgidata-assistant" },
@@ -51,6 +52,41 @@ function clip(s: string): string {
   return s.length > MAX_TOOL_CHARS
     ? s.slice(0, MAX_TOOL_CHARS) + "\n…[truncated]"
     : s;
+}
+
+/** The API's warning about the data of a source (`data_warning`, api/CONTRACT.md), word for word, or null. */
+function warningOf(x: Record<string, unknown> | null | undefined): string | null {
+  const w = x?.data_warning;
+  return typeof w === "string" && w.trim() ? w.trim() : null;
+}
+
+/** { who: warning } for the rows that carry one: each text once, however many rows it is for. `who` is the source, or, when
+ *  the warning is not for the whole source, the series in these rows (of a source list: how many series). */
+function warningsOf(rows: Array<Record<string, any>>): Record<string, string> {
+  const found = new Map<string, { source: string; text: string; ids: string[]; part: number }>();
+  const at = (source: string, text: string) => {
+    const k = source + " " + text, e = found.get(k) ?? { source, text, ids: [], part: 0 };
+    found.set(k, e);
+    return e;
+  };
+  for (const r of rows) {
+    const w = warningOf(r);
+    if (w && r.source) { const e = at(r.source, w); if (r.data_warning_scope) e.ids.push(r.series_id); }
+    for (const p of Array.isArray(r.series_warnings) ? r.series_warnings : []) at(r.source, p.warning).part = Number(p.series) || 0;
+  }
+  const out: Record<string, string> = {};
+  for (const e of found.values()) {
+    const who = e.ids.length ? `only ${e.ids.slice(0, 10).join(", ")}${e.ids.length > 10 ? ` and ${e.ids.length - 10} more in this answer` : ""}` : e.part ? `${e.part} series of ${e.source}, not all` : e.source;
+    out[who] = out[who] ? out[who] + " " + e.text : e.text;     // two warnings for the same series, or for as many
+  }
+  return out;
+}
+
+/** JSON for the model with the warnings first and outside the size cap, so that they are never cut off. */
+function answerWith(warnings: Record<string, string>, body: Record<string, unknown>): string {
+  if (!Object.keys(warnings).length) return clip(JSON.stringify(body, null, 1));
+  const head = JSON.stringify({ data_warnings: warnings }, null, 1).slice(0, -2);   // without the last "\n}"
+  return head + "," + clip(JSON.stringify(body, null, 1).slice(1));
 }
 
 // --- OpenAI/DeepSeek function schemas --------------------------------------
@@ -176,8 +212,9 @@ async function toolSearch(args: Record<string, unknown>): Promise<string> {
     unit: x.unit,
     geography: x.geography,
     coverage: x.start_date || x.end_date ? `${x.start_date ?? "?"}..${x.end_date ?? "?"}` : null,
+    ...(x.data_mark ? { data_mark: x.data_mark } : {}),
   }));
-  return clip(JSON.stringify({ total: d.total ?? results.length, showing: results.length, results }, null, 1));
+  return answerWith(warningsOf(d.results ?? []), { total: d.total ?? results.length, showing: results.length, results });
 }
 
 /** The publisher's sentence, when it shows no number for the series (metadata.json, api/CONTRACT.md); otherwise null. */
@@ -198,7 +235,7 @@ async function toolDetails(args: Record<string, unknown>): Promise<string> {
   const keep = [
     "series_id", "source", "title", "frequency", "unit", "geography",
     "start_date", "end_date", "last_updated", "license", "attribution",
-    "citation_short", "citation_long", "homepage", "terms_url",
+    "citation_short", "citation_long", "homepage", "terms_url", "data_note",
   ];
   const out: Record<string, unknown> = {};
   for (const k of keep) if (m[k] !== undefined) out[k] = m[k];
@@ -209,11 +246,17 @@ async function toolDetails(args: Record<string, unknown>): Promise<string> {
     delete out.end_date;
     out.no_published_values = `${none}. There is no data to download for this series.`;
   }
-  return clip(JSON.stringify(out, null, 1));
+  return answerWith(warningsOf([{ ...m, series_id: id, source: id.split(":")[0] }]), out);
 }
 
 async function toolFreshness(args: Record<string, unknown>): Promise<string> {
-  const r = await upstream(ECON + "/v1/last-updates");
+  // The update ledger does not carry the warnings; the source list does. When it cannot be read, or is slow, the ledger is still an answer.
+  const [r, known] = await Promise.all([
+    upstream(ECON + "/v1/last-updates"),
+    upstream(ECON + "/v1/sources", 5000)
+      .then(async (x) => x.ok ? ((await x.json()) as { sources?: any[] }).sources ?? [] : [])
+      .catch(() => [] as any[]),
+  ]);
   if (!r.ok) return `freshness failed: HTTP ${r.status}`;
   const d = (await r.json()) as { generated?: string; datasets?: any[] };
   let ds = d.datasets ?? [];
@@ -224,7 +267,8 @@ async function toolFreshness(args: Record<string, unknown>): Promise<string> {
     last_updated: x.last_updated, last_obs_date: x.last_obs_date,
     next_update_expected: x.next_update_expected,
   }));
-  return clip(JSON.stringify({ generated: d.generated, showing: ds.length, datasets: ds }, null, 1));
+  const named = new Set(ds.map((x) => x.source));
+  return answerWith(warningsOf(known.filter((x) => named.has(x.source))), { generated: d.generated, showing: ds.length, datasets: ds });
 }
 
 async function toolPrepareDownload(args: Record<string, unknown>, ctx: ToolCtx): Promise<string> {
@@ -235,18 +279,22 @@ async function toolPrepareDownload(args: Record<string, unknown>, ctx: ToolCtx):
   if (meta.status === 404) return `not_found: no series "${id}" — cannot prepare a download.`;
   if (!meta.ok) return `prepare_download failed: HTTP ${meta.status} from the catalog — no download was prepared.`;
   // A series can be in the catalog while its publisher shows no number for it: nothing to download, nothing to register for.
-  const none = noPublishedValues((await meta.json()) as Record<string, unknown>);
+  const m = (await meta.json()) as Record<string, unknown>;
+  const warning = warningOf(m);
+  const note = typeof m.data_note === "string" && m.data_note ? `\n\ndata_note (tell the user this before the download): ${m.data_note}` : "";
+  const warn = note + (warning ? `\n\ndata_warning (tell the user this before the download): ${warning}` : "");
+  const none = noPublishedValues(m);
   if (none) {
-    return `no_published_values: ${none}. No download exists for "${id}". Tell the user this in these words; do not offer a download, and do not give any value for it.`;
+    return `no_published_values: ${none}. No download exists for "${id}". Tell the user this in these words; do not offer a download, and do not give any value for it.${warn}`;
   }
   const csvUrl = `${ECON}/v1/series/${encodeURIComponent(id)}.csv`;
   if (!ctx.visitor.registered) {
     ctx.register.needed = true;
-    return `gate: "${id}" is available to download, but downloading requires a free ElkassabgiData account (instant, no cost): ${REGISTER_URL}. Tell the user to create one, then they can download it here in one click. Do NOT output the data yourself.`;
+    return `gate: "${id}" is available to download, but downloading requires a free ElkassabgiData account (instant, no cost): ${REGISTER_URL}. Tell the user to create one, then they can download it here in one click. Do NOT output the data yourself.${warn}`;
   }
   // Registered: hand the widget a client-side, key-authenticated download button.
-  ctx.offers.push({ kind: "econ", label: `Download ${id} (CSV)`, url: csvUrl, series_id: id });
-  return `ready: prepared a one-click CSV download of "${id}" for the signed-in user (a Download button will appear). Do NOT paste the data rows into the chat.`;
+  ctx.offers.push({ kind: "econ", label: `Download ${id} (CSV)`, url: csvUrl, series_id: id, ...(warning ? { warning } : {}) });
+  return `ready: prepared a one-click CSV download of "${id}" for the signed-in user (a Download button will appear). Do NOT paste the data rows into the chat.${warn}`;
 }
 
 function toolHfDownload(args: Record<string, unknown>, ctx: ToolCtx): string {
