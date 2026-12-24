@@ -212,10 +212,13 @@ def batch(tmp_path, monkeypatch, child_limit):
 
 def test_after_t0_the_pass_holds_the_lock_and_a_real_child_renders(tmp_path, monkeypatch, child_limit):
     """B1. A pass after T0 is inside catalog_path.writer_lock() from start to end. The child runs with the same flag and
-    the same lock file as the parent."""
+    the same lock file as the parent. The state is this test's own, opened under the lock and bound as run_once does it:
+    an earlier test can leave its closed store bound, and with no store book() says True and keeps nothing."""
     sys.path.insert(0, os.path.join(ROOT, "tools", "selfhost"))
     from blobstore import BlobStore
+    from core import coverage_dates
     from updater import config
+    from updater.state import StateStore
     root = tmp_path / "live"
     d = root / "data" / "clean_full" / "usda"
     _fill(d)
@@ -226,7 +229,9 @@ def test_after_t0_the_pass_holds_the_lock_and_a_real_child_renders(tmp_path, mon
             (blob, "SELFHOST_BLOB_ROOT", str(tmp_path / "blobs")), (cutover, "FLAG_PATH", str(flag)),
             (catalog_path, "LIVE_STORE_ROOT", str(root)), (catalog_path, "BUILD_PATH", str(root / "data" / "catalog.db")),
             (catalog_path, "LOCK_PATH", lock), (blob, "_code_root", lambda: str(root)), (config, "ROOT", str(root)),
-            (config, "DATA_ROOT", str(root / "data" / "clean_full")), (B, "LIMIT_MIN", 1.0)):
+            (config, "DATA_ROOT", str(root / "data" / "clean_full")), (config, "STATE_DIR", str(tmp_path / "state")),
+            (config, "STATE_DB", str(tmp_path / "state" / "state.db")), (B, "LIMIT_MIN", 1.0),
+            (coverage_dates, "_store", None), (coverage_dates, "_noted", {})):
         monkeypatch.setattr(obj, name, val)
     for k in ("ECONDL_DATA", "ECONDL_CATALOG"):
         monkeypatch.delenv(k, raising=False)
@@ -240,8 +245,15 @@ def test_after_t0_the_pass_holds_the_lock_and_a_real_child_renders(tmp_path, mon
         other = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {ROOT!r}); {plant}\n"
                                 "with p.writer_lock():\n    print('GOT IT')"], capture_output=True, text=True, timeout=60)
         assert other.returncode != 0 and "another process holds" in other.stderr and "GOT IT" not in other.stdout
-        o = B.ensure_current(str(d), "selfhost", None)
+        state = StateStore()
+        coverage_dates.bind(state)
+        try:
+            o = B.ensure_current(str(d), "selfhost", None)
+            owed = state.coverage_owed()
+        finally:
+            state.close()
     assert (o.ok, o.ran, sorted(o.written)) == (True, True, [CORN, HAY]), o
+    assert owed == {CORN: ("2025-12-31", "2026-11-30"), HAY: ("2026-11-30", "2026-11-30")}, "for the catalogue rows"
     s = blob.SelfhostBlob()
     assert s.get(U.r2_key(CORN)) == CORN_CSV and s.get(U.r2_key(HAY)) == HAY_CSV
     assert s.head_meta(U.r2_key(CORN))["ContentEncoding"] is None, "plain at rest (R1206)"
