@@ -618,14 +618,15 @@ def test_a_lost_csv_step_leaves_the_note(run, tmp_path):
 def test_the_mail_counts_from_the_oldest_part_of_a_unit(notes, tmp_path):
     from updater.state import StateStore
     now = dt.datetime.now(dt.timezone.utc)
-    for hours in (5, 0):
-        old = set(notes.iterdir()) if notes.exists() else set()
+    for _ in range(3):
         _dies("a")
-        [new] = set(notes.iterdir()) - old
-        os.utime(new, ((now - dt.timedelta(hours=hours) + dt.timedelta(minutes=5)).timestamp(),) * 2)
+    for hours, f in zip((2, 5, 0), sorted(notes.iterdir())):   # neither the first nor the last of the list is the oldest
+        os.utime(f, ((now - dt.timedelta(hours=hours) + dt.timedelta(minutes=5)).timestamp(),) * 2)
     state = StateStore(str(tmp_path / "state.db"))
     state.log_run("src", "_all", "ok")
     state.log_run("src", "_all", "ok")
+    state.db.execute("UPDATE runs SET ts_utc=?", ((now - dt.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%S+00:00"),))
+    state.db.commit()
     state.close()
     red, _wait = unrecorded.mail_lines(str(tmp_path / "state.db"))
     assert len(red) == 2 and "2 turn(s)" in red[1]
