@@ -4340,7 +4340,9 @@ QUOTE_MAX_WORDS = 15
 def load_source_changes(path=None, source_ids=None, denylisted=None):
     """The reviewed entries of catalog/source_changes.yaml, newest first. RAISES on any entry that breaks the
     file's rules, so a bad entry stops the build instead of publishing (docs/maintenance/SOURCE_NOTICES.md).
-    `source_ids` / `denylisted` default to the registry and the worker's gate."""
+    `source_ids` / `denylisted` default to the registry with updater/discontinued.yaml, and the worker's gate.
+    An entry with `own: true` is a change that THIS LIBRARY made: it has no publisher's notice, so a `link` on it is
+    refused, and the page says that the change is ours. Every other entry needs the publisher's link."""
     import yaml
     with open(path or SOURCE_CHANGES, encoding="utf-8") as fh:
         doc = yaml.safe_load(fh) or {}
@@ -4348,20 +4350,26 @@ def load_source_changes(path=None, source_ids=None, denylisted=None):
     if source_ids is None:
         with open(os.path.join(os.path.dirname(HERE), "updater", "registry.yaml"), encoding="utf-8") as fh:
             source_ids = {e["source_id"] for e in (yaml.safe_load(fh) or {}).get("sources") or []}
+        source_ids |= set(DISCONTINUED)                     # archival sources: served, and in no registry entry
     if denylisted is None:
         denylisted = load_denylisted()
     out = []
     for n, e in enumerate(entries, 1):
         where = f"source_changes.yaml entry {n}"
-        for k in ("date", "sources", "change", "effect", "status", "link"):
+        if "own" in e and e["own"] is not True:
+            raise SystemExit(f"{where}: `own` is `true` or it is left out")
+        own = "own" in e
+        for k in ("date", "sources", "change", "effect", "status", *(() if own else ("link",))):
             if not e.get(k):
                 raise SystemExit(f"{where}: `{k}` is required")
+        if own and "link" in e:
+            raise SystemExit(f"{where}: an entry of our own (`own: true`) has no publisher's `link`")
         for k in ("date", "until"):
             if e.get(k) is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(e[k])):
                 raise SystemExit(f"{where}: `{k}` must be YYYY-MM-DD, got {e[k]!r}")
         if e["status"] not in _CHANGE_STATUS:
             raise SystemExit(f"{where}: status must be one of {sorted(_CHANGE_STATUS)}")
-        if not str(e["link"]).startswith("https://"):
+        if not own and not str(e["link"]).startswith("https://"):
             raise SystemExit(f"{where}: link must be https")
         bad = [s for s in e["sources"] if s not in source_ids]
         if bad:
@@ -4383,20 +4391,23 @@ def load_source_changes(path=None, source_ids=None, denylisted=None):
 def render_source_changes(entries=None):
     entries = load_source_changes() if entries is None else entries
     body = ('\n<p class="lead">Changes that publishers have made or announced to the datasets this library '
-            'carries: a dataset ended, an API moved, series re-coded or re-based. Each entry links to the '
-            'publisher&rsquo;s own notice and says what it means for our copy.</p>\n')
+            'carries: a dataset ended, an API moved, series re-coded or re-based. Each such entry links to the '
+            'publisher&rsquo;s own notice and says what it means for our copy. A change that this library made '
+            'itself is marked as such.</p>\n')
     if not entries:
         body += ("<p>No publisher change is listed yet. Entries appear here after review, when a publisher "
                  "announces that something we carry is ending or changing.</p>\n")
     for e in entries:
         until = f' &middot; takes effect {esc(e["until"])}' if e.get("until") else ""
         srcs = ", ".join(f'<a href="{esc(s)}.html"><code>{esc(s)}</code></a>' for s in e["sources"])
+        foot = ("This library made this change; the publisher did not." if e.get("own") else
+                f'<a href="{esc(e["link"])}" rel="noopener">Publisher&rsquo;s notice</a>')
         body += (f'<div style="border:1px solid var(--g200);border-radius:12px;padding:1rem 1.2rem;margin:0 0 1rem">'
                  f'<p style="margin:0 0 .35rem;color:var(--g500);font-size:.9rem">{esc(e["date"])} &middot; '
                  f'{esc(_CHANGE_STATUS[e["status"]])}{until} &middot; {srcs}</p>'
                  f'<p style="margin:0 0 .35rem">{esc(e["change"])}</p>'
                  f'<p style="margin:0 0 .35rem"><strong>For this library:</strong> {esc(e["effect"])}</p>'
-                 f'<p style="margin:0"><a href="{esc(e["link"])}" rel="noopener">Publisher&rsquo;s notice</a></p>'
+                 f'<p style="margin:0">{foot}</p>'
                  f'</div>\n')
     html = _info_page("Source Changes",
                       "Changes publishers have made or announced to the datasets in the Econ Data Library, "
