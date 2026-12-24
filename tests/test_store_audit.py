@@ -236,6 +236,18 @@ def test_a_good_answer_from_another_place_does_not_end_a_strange_error(store, mo
     assert S.audit("daily", at(2))["error"] == "" and asked == [place] and record(store)["strange"] == {}
 
 
+def test_damage_in_the_first_check_is_not_lost_when_the_next_check_is_good(store, monkeypatch):
+    """A strange file that owes two checks: its chunk is damaged now, its footer is good."""
+    with monkeypatch.context() as m:
+        _strange_place(m, lambda p: True)
+        S.audit("daily", NOW)
+    rec = record(store)
+    rec["strange"][NEW]["checks"].append([None, []])           # two looks at one time leave this, see the test of the two looks
+    (store / "_store_audit" / "record.json").write_text(json.dumps(rec), encoding="utf-8")
+    spoil(store / NEW)
+    assert list(S.audit("daily", at(1))["damaged"]) == [NEW]
+
+
 def test_another_version_of_a_strange_file_is_read_whole(store, monkeypatch):
     with monkeypatch.context() as m:
         _strange_place(m, lambda p: True)
@@ -344,6 +356,7 @@ def test_many_strange_files_one_after_the_other_end_the_look_and_the_next_one_go
         _strange(m, lambda p: True, OSError(errno.EMFILE, "too many open files"))
         row = S.audit("weekly", NOW)
         assert row["error"].startswith("stopped: 5 files one after the other") and len(record(store)["strange"]) == 5
+        assert row["round"]["after"] == max(record(store)["strange"]), "the last file that was asked is done for this round"
         S.audit("weekly", at(1))
         assert len(record(store)["strange"]) == 10, "a look never begins again at the same file"
     row = S.audit("weekly", at(2))
