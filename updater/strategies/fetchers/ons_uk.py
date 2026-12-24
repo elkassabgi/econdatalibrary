@@ -86,6 +86,7 @@ from ..base import NO_STAMP, Result
 from ._common import Tally
 from ._common import cancellable_pool
 from ._csv_pending import CsvPending, csvs_wait
+from ._state_file import load_state
 from jobs import ingest_ons_uk as ig   # reuse catalog walk + THE key builder
 
 SOURCE = "ons_uk"
@@ -149,13 +150,7 @@ def current_vintage(unit) -> str | None:
 
 
 def _load_sidecar(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE)
 
 
 def _save_sidecar(out_dir, data) -> None:

@@ -44,6 +44,7 @@ from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import CURSOR_CAP, Deadline, Tally, cursors_from_table, finalize, merge_cursor_map
+from ._state_file import load_state
 from ._vintage import http_vintage
 from jobs import ingest_statsnz as ig     # reuse the production parser
 
@@ -140,13 +141,7 @@ def current_vintage(unit) -> "str | None":
 
 
 def _load(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE)
 
 
 def _save(out_dir, data) -> None:
@@ -160,12 +155,12 @@ def update(unit, since) -> Result:
     os.makedirs(out_dir, exist_ok=True)
     sess = requests.Session()
 
+    sidecar = _load(out_dir)
     try:
         found, missing, behind = _discover(sess)
     except Exception as e:                                   # noqa: BLE001
         raise TransientError(f"stats_nz: the download page did not come: {e!r}") from e
 
-    sidecar = _load(out_dir)
     tally = Tally()
     published = 0
     maxd = None

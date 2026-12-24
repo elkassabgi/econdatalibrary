@@ -56,6 +56,7 @@ import pyarrow.compute as pc
 from ... import blob, config, merge
 from ...errors import DefinitiveError, TransientError, raise_if_unit_timeout
 from ..base import Result
+from ._state_file import load_state
 from ._common import (CURSOR_CAP, Deadline, RotationCycle, Tally, api_key, cursors_from_table,
                       finalize, load_rotation, merge_cursor_map, rotate_after, save_rotation)
 
@@ -490,11 +491,7 @@ def update(unit, since) -> Result:
     if not units:
         raise TransientError(f"{SOURCE}: no group file of a sound dataset is visible under "
                              f"{out_dir} - the store is unreachable, not current")
-    raw = blob.read_bytes(os.path.join(out_dir, GROUP_STATE))
-    try:
-        gstate = json.loads(raw.decode("utf-8")) if raw else {}
-    except ValueError:
-        gstate = {}
+    gstate = load_state(out_dir, GROUP_STATE, SOURCE)
 
     def _save_gstate():
         blob.write_bytes_atomic(os.path.join(out_dir, GROUP_STATE),

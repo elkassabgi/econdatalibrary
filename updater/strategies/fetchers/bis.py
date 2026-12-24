@@ -101,6 +101,7 @@ from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import CURSOR_CAP, Deadline, Tally, cursors_from_parquet, finalize, merge_cursors
+from ._state_file import load_state
 from ._vintage import http_vintage
 from jobs import ingest_bis_cbs_lbs as ig      # BULK urls + the EXTRACTED pure parser
 from jobs import ingest_bis_full as sdmx       # SDMX base url + the EXTRACTED SDMX-CSV parser
@@ -186,13 +187,7 @@ def current_vintage(unit) -> "str | None":
 
 
 def _load(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE)
 
 
 def _save(out_dir, data) -> None:
@@ -599,13 +594,7 @@ def _save_sdmx(out_dir, vint) -> None:
 
 
 def _load_sdmx(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SDMX_SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SDMX_SIDECAR, SOURCE)
 
 
 def update(unit, since) -> Result:
