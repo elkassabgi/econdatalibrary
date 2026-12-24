@@ -131,6 +131,8 @@ def test_the_local_check_reads_the_full_beat_from_the_self_hosted_store(t0, caps
     # the statcan lane's own judgement is not this test's subject (see the test below and
     # tests/test_statcan_lane.py); a checkout where the lane never ran has no beat to judge
     monkeypatch.setattr(gh, "_lane_problem", lambda beat, now: None)
+    # nor the crawlers (tests/test_crawler_stop_is_red.py): this checkout can be without a logs/ folder, and that is a fault for them
+    monkeypatch.setattr(gh, "_crawler_stops", lambda: [])
     # nor is the sec_edgar local run's (tests/test_sec_edgar_local_task.py): this checkout never ran it
     monkeypatch.setattr(gh, "_sec_edgar_problem", lambda rec, now: None)
     # nor is the desktop pass (its own tests are at the end of this file)
