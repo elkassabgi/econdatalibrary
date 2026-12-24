@@ -186,16 +186,38 @@ def test_the_source_databases_are_not_changed(rig):
     assert [digest(k) for k in ("catalogue", "state")] == before
 
 
-def test_a_writer_can_replace_a_file_that_the_backup_reads(tmp_path):
-    p, new = tmp_path / "lane.json", tmp_path / "new.json"
+def test_a_writer_can_replace_a_small_file_while_its_copy_is_made(tmp_path):
+    """On Windows os.replace fails while anyone has the target open, so the source must be closed before the copy is
+    written. (On another system this passes always.)"""
+    p, new, out = tmp_path / "lane.json", tmp_path / "new.json", tmp_path / "copy"
     p.write_text("old")
     new.write_text("new")
-    with br.open_shared(str(p)) as fh:
+    ticks = []
+
+    def tick():
+        ticks.append(1)
         os.replace(new, p)
-        assert fh.read() == b"old"
-    assert p.read_text() == "new"
-    with pytest.raises(FileNotFoundError):
-        br.open_shared(str(tmp_path / "absent"))
+    assert br.copy_hashed(str(p), str(out), tick) == (3, hashlib.sha256(b"old").hexdigest())
+    assert ticks == [1] and out.read_bytes() == b"old" and p.read_text() == "new"
+
+
+def test_a_file_of_any_size_is_copied_whole(tmp_path, monkeypatch):
+    monkeypatch.setattr(br, "CHUNK", 4)
+    for n in (0, 3, 4, 5, 8, 9):
+        data = bytes(range(n))
+        (tmp_path / f"in{n}").write_bytes(data)
+        got = br.copy_hashed(str(tmp_path / f"in{n}"), str(tmp_path / f"out{n}"), lambda: None)
+        assert got == (n, hashlib.sha256(data).hexdigest()) and (tmp_path / f"out{n}").read_bytes() == data
+
+
+def test_the_large_parquets_of_the_live_store_need_a_stopped_lane(live):
+    pathlib.Path(cutover.FLAG_PATH).parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(cutover.FLAG_PATH).write_text("")
+    with pytest.raises(br.Refused, match="stop the lane first"):
+        make(live, sources=br.live_sources(), live=True, parquets=True)
+    assert not os.path.exists(live["root"])
+    s = make(live, sources=br.live_sources(), live=True, parquets=True, writers_stopped=True)
+    assert "files/10100001.parquet" in [f["name"] for f in br.read_manifest(s)["files"]]
 
 
 # ---- safe stops --------------------------------------------------------------------------------------------
@@ -820,6 +842,32 @@ def test_without_the_setting_nothing_starts(rig, monkeypatch, capsys, value):
         assert br.main(args) == 2
         assert "REFUSED: the setting ECON_BACKUP_ROOT" in capsys.readouterr().out
     assert sorted(os.listdir(rig["tmp"])) == ["service"]
+
+
+def test_backup_status_and_restore_need_the_standard_library_only(rig):
+    """The nightly runner starts `python -I`, which hides the user's own package folder (pyarrow is there on this
+    machine). -S hides every installed package, so this holds on each machine."""
+    tool, env = br.__file__, {**os.environ, br.ROOT_SETTING: rig["root"]}
+
+    def run(*args):
+        r = subprocess.run([sys.executable, "-I", "-S", "-B", *args], env=env, capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+    code, said = run("-c", "import pyarrow")
+    assert code == 1 and "ModuleNotFoundError" in said, "the control: pyarrow is hidden"
+    code, said = run("-c", "import sys; sys.path.insert(0, sys.argv[1]); import backup_restore as b; "
+                           "print(b.live_sources()['index']); print(b.live_roots()[2])", os.path.dirname(tool))
+    with open(os.path.join(ROOT, "updater", "blob.py"), encoding="utf-8") as fh:
+        (line,) = [x for x in fh if x.startswith("SELFHOST_BLOB_ROOT = ")]
+    want = line.split('"')[1]
+    assert code == 0 and said.splitlines() == [os.path.join(want, "index.db"), os.path.dirname(want)], said
+    code, said = run(tool, "backup", "--min-free-gb", "0", "--catalogue", rig["catalogue"], "--state", rig["state"],
+                     "--index", rig["index"], "--statcan", rig["statcan"])
+    assert code == 0 and "OK " in said, said
+    code, said = run(tool, "status", "--json")
+    assert code == 1 and json.loads(said)["alarms"] == ["last_run_not_ok", "no_set"], "a copy is no night"
+    s = os.path.join(rig["root"], folders(rig["root"])[0])
+    code, said = run(tool, "restore", "--min-free-gb", "0", "--set", s, "--into", str(rig["tmp"] / "back"))
+    assert code == 4 and "OK restored" in said, said
 
 
 def test_the_command_line_says_what_happened(live, capsys, monkeypatch):
