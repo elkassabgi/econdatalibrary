@@ -2071,12 +2071,12 @@ def main():
         silent = route_silence(report)
         for line in silent:
             print(f"\n{line}")
-        fails = gate_failures(report)
         drain = [r for r in report["sources"] if r.get("csv_drain_crash_hold")]
         if drain:
             print(f"\nCSV RETRY DRAIN CRASHED ({len(drain)} row(s) held at ATTENTION; shown, NOT gated):")
             for r in drain:
                 print(f"  {r['source']:<36} {r['attention'][0]}")
+        fails = gate_failures(report)
         held = [r for r in report["sources"] if r.get("csv_retry_backlog_hold")]
         if held:
             print(f"\nCSV-RETRY BACKLOG ({len(held)} source(s) held at ATTENTION by it alone; shown, NOT gated yet):")

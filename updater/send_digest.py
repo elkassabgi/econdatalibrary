@@ -909,11 +909,6 @@ def main() -> None:
             _stuck = ["Stuck: the same failure run after run - UNKNOWN",
                       f"  stuck alarm: could not be read ({type(_ste).__name__}) - repeat failures are unknown "
                       f"this morning"]
-    try:
-        _dcrash = csv_drain_crash_lines(read_csv_drain_crashes(STATE), managed, _gated_ids())
-    except Exception as _de:                                          # noqa: BLE001
-        _dcrash = [f"csv retry drain: the crash records could not be read ({type(_de).__name__}) - whether a drain "
-                   f"crashed is unknown this morning"]
     # CSV RETRY QUEUE: computed once, rendered in both bodies. An unreadable queue is SAID, never an empty section.
     try:
         from updater.health import CSV_RETRY_BACKLOG_DAYS, csv_retry_backlog_of  # noqa: PLC0415
@@ -926,6 +921,11 @@ def main() -> None:
     ok = [r for r in rows if r[1] in ("ok", "no_change")]
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
     bad = [r for r in rows if r[1] not in ("ok", "no_change", "partial", "transient_fail")]
+    try:
+        _dcrash = csv_drain_crash_lines(read_csv_drain_crashes(STATE), managed, _gated_ids())
+    except Exception as _de:                                          # noqa: BLE001
+        _dcrash = [f"csv retry drain: the crash records could not be read ({type(_de).__name__}) - whether a drain "
+                   f"crashed is unknown this morning"]
     # FALLBACK ROUTES: computed once, rendered in both bodies. Empty when no unit's newest run says it. Its own
     # read-only read of the runs history; an unreadable history is SAID, never an empty section.
     try:
