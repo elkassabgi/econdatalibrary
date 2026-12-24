@@ -1120,3 +1120,42 @@ def test_the_bulk_csv_tool_refuses_bea_and_health_names_the_right_one(tmp_path, 
         text = " ".join(rows[sid]["attention"])
         assert f"core.derive_csv --bucket econ-data --source {sid} --only all" in text and "--clear-owed-only" in text
         assert f"derive_csv_bulk.py --source {sid};" not in text
+        assert f"let no {sid} pass run beside it" in text
+
+
+def test_the_clear_of_a_full_debt_gives_the_next_pass_each_id_whose_mark_is_not_right(tmp_path, monkeypatch, capsys):
+    """The run wrote every CSV with a number. Only a pass can set the mark of a series without one, or take it away."""
+    import json
+    import subprocess
+    import types
+    from core import csv_proof
+    from tools import derive_csv_bulk as B
+    from updater import config
+    from updater.state import StateStore
+    monkeypatch.setattr(config, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "STATE_DB", str(tmp_path / "state.db"))
+    monkeypatch.setattr(B, "ROOT", str(tmp_path))
+    monkeypatch.setattr(B, "_writers_quiet", lambda manual, window_min=30: True)
+    runs = []
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: runs.append(args[-1]) or types.SimpleNamespace(
+        returncode=0, stdout=""))
+    st = StateStore()
+    st.note_full_rederive_owed("bea", note="planted")
+    st.note_csv_no_numbers("bea", [("bea:SAME:1", "withheld", 2, None, None), ("bea:BACK:1", "not_shown", 2, None, None)])
+    st.close()
+    proof = tmp_path / "proof.json"
+    proof.write_text(json.dumps({"source": "bea", "started": "2999-01-01T00:00:00+00:00", "owed": 9, "written": 7,
+                                 "no_number": ["bea:NEW:1", "bea:SAME:1"]}), encoding="utf-8")
+    assert csv_proof.started_of("bea", str(proof))
+    monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", "--source", "bea", "--clear-owed-only", "--proof", str(proof)])
+    assert B.main() == 0 and runs == ["--pull-state", "--push-state"]
+    st = StateStore()
+    try:
+        assert not st.full_rederives_owed()
+        assert [r["series_id"] for r in st.db.execute("SELECT * FROM csv_retry_queue ORDER BY series_id")] == [
+            "bea:BACK:1", "bea:NEW:1"]
+        assert {r["series_id"]: r["word"] for r in st.csv_no_numbers("bea")} == {
+            "bea:SAME:1": "withheld", "bea:BACK:1": "not_shown"}, "the tool books no mark itself"
+    finally:
+        st.close()
+    assert "2 id(s) of bea go to csv_retry_queue" in capsys.readouterr().out

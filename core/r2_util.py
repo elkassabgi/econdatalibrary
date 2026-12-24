@@ -175,7 +175,7 @@ def _boto3_client(c: dict, pool: int | None = None):
     import boto3
     from botocore.config import Config
     # `pool`: botocore's max_pool_connections (default 10), which caps concurrent requests whatever the
-    # caller's thread count - bea's 64-thread upload measured ~22 PUTs/s on it, an 11-hour run (_derive_bea_bulk)
+    # caller's thread count - bea's 64-thread upload measured ~22 PUTs/s on it, an 11-hour run
     extra = {"max_pool_connections": pool} if pool else {}
     return boto3.client(
         "s3", endpoint_url=c["endpoint"], aws_access_key_id=c["key"],

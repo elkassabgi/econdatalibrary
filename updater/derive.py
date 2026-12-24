@@ -238,8 +238,8 @@ def _put_store(blob, workers: int):
     above 10 only queues for a connection. Measured on the cloud runner: 17.0 PUT-heavy ids/s at
     8 workers (2.1 per worker), and bea's 64 threads on a 10-connection pool reached ~22/s. So a
     source that declares more workers (registry `csv_derive_workers`, fed_board 24) needs a client
-    with workers + POOL_HEADROOM connections - the csv_store(pool=) pattern of
-    tools/_derive_bea_bulk.py.
+    with workers + POOL_HEADROOM connections - core/derive_csv.py
+    does the same with csv_store(pool=).
 
     THE SAME STORE, THE SAME GUARD (AR-458 r2 (d), R1204). The sibling is an R2Blob on the SAME
     bucket with the same write flag, so every CSV still goes to the store the caller chose. Its

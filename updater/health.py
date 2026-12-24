@@ -1736,7 +1736,9 @@ def assess(store=None) -> dict:
             elif sid == "bea":
                 # The bulk tool refuses it: only the resolver leaves out the cells that BEA shows with a mark.
                 _remedy = (f"run `python -m core.derive_csv --bucket econ-data --source {sid} --only all`, then "
-                           f"`tools/derive_csv_bulk.py --source {sid} --clear-owed-only`")
+                           f"`tools/derive_csv_bulk.py --source {sid} --clear-owed-only`. It derives series by series, "
+                           f"for days, and a {sid} pass that changes a store file in that time takes its proof away: let "
+                           f"no {sid} pass run beside it")
             elif sid == "noaa":
                 # NCEI renamed the Canadian stations CA0 -> CAN: the bulk tool writes a renamed store
                 # key under its CATALOGUED CA0 id, never as an uncatalogued CAN object, and refuses

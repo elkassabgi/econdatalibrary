@@ -6,7 +6,7 @@ titles from BEA's own metadata, then only REPLACES titles that still equal the
 native key (the 240 pre-existing real titles are never touched).
 
 PROVENANCE RULE. The store dedups (key, date) keep-first in pyarrow dataset scan
-order (see tools/_derive_bea_bulk.py), so when the same key appears in several
+order (econdl._resolve, _DEDUP_ON), so when the same key appears in several
 datasets/tables the SERVED rows come from the first. Titles follow the same rule:
 datasets are processed in the dataset-directory scan order and the first title
 set for a key wins, so a title always describes the rows the key actually serves.
