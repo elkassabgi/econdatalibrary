@@ -8,6 +8,11 @@ WHAT A BACKUP SET HOLDS (one folder, <root>/set-<UTC stamp>-<kind>/):
                       machine). The self-hosted origin itself holds NO user data: wrangler.origin.toml has no USERS
                       binding; accounts, keys and page views stay in the family's cloud database at the edge.
   files/              the statcan lane's three sidecars, the licence-removal log and, on request, the statcan parquets
+  files/value_check.* the record of the daily value check (updater/value_check.py). After the cutover the folder
+                      value_check beside state.db is its only copy, and without it no lost value is seen. restore puts
+                      the files back under their own names in files/value_check/. When the folder or one of the two
+                      files that must be there is missing, the backup is still made; it says so loudly, and status is
+                      an alarm until a set has them. (baseline.prev is there only after the second saved check.)
   manifest.json       size, sha256, row counts and times of each file. Written last: no manifest = no backup.
 It does NOT hold the blob store's content files (objects/, content-addressed, never changed after they are written)
 or the parquet store. The off-machine backup copies those as plain files.
@@ -31,8 +36,8 @@ set never takes the place of a good one; status names it.
 
 status --json prints one line for another program: ok, newest_utc, good, damaged, last_run {utc, result} and alarms.
 It never holds a folder, a set name or a path. What was not read is null, not 0. The alarm codes are fixed: no_set,
-too_old, damaged, future, last_run_not_ok, not_removed, not_configured, folder_unreadable, log_unreadable. The exit
-codes are those of status.
+too_old, damaged, future, value_check_missing, last_run_not_ok, not_removed, not_configured, folder_unreadable,
+log_unreadable. The exit codes are those of status.
 
 RULE FOR BlobStore.gc(). A set holds the blob index, not the content files. gc() removes a content file that no key names
 any more, after 24 hours by default. Nothing runs gc() today. Before anyone does, its grace must be longer than the age
@@ -88,6 +93,10 @@ GB = 1 << 30
 STEP_PAGES = 16_384                          # 64 MB of 4 KB pages between two looks at the disk and the clock
 KEEP_NIGHTLY, KEEP_WEEKLY = 7, 4
 SIDECARS = ("_lane_state.json", "_lane_progress.json", "_catalogue_debt.json")
+# The value check's record: its file names (updater/value_check.py), and those that every record has.
+VALUE_CHECK = ("baseline.json.gz", "baseline.prev.json.gz", "latest.json")
+VALUE_CHECK_NEEDED = ("baseline.json.gz", "latest.json")
+VALUE_CHECK_IN_SET = "value_check."          # flat in files/, because a set has no deeper folder
 SET_NAME = re.compile(r"^set-(\d{8}T\d{6}Z)-(nightly|pinned|copy)$")
 PARTIAL, EXPIRED = ".partial", ".expired"
 LOG, RESTORED, RESTORING = "backup_log.jsonl", "RESTORED.json", "RESTORE_RUNNING"
@@ -322,6 +331,7 @@ def live_sources() -> dict:
     return {"catalogue": catalog_path.BUILD_PATH, "state": os.path.join(catalog_path.LIVE_STATE_DIR, "state.db"),
             "index": os.path.join(blob_store_root(), "index.db"),
             "statcan": os.path.join(os.path.dirname(catalog_path.BUILD_PATH), "clean_full", "statcan"),
+            "value_check": os.path.join(catalog_path.LIVE_STATE_DIR, "value_check"),
             "removal_log": os.path.join(catalog_path.LIVE_STATE_DIR, licence_targets.REMOVAL_LOG)}
 
 
@@ -381,7 +391,7 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
            end: dt.datetime | None = None, lock_wait: float = 14_400.0, min_free: int = 50 * GB,
            rate_mb_s: float = DEFAULT_RATE_MB_S, parquets: bool = False, log=print) -> str:
     """Make one backup set; returns its folder. `sources`: catalogue, state, index, and optionally statcan (the
-    folder of the lane's files), removal_log and extra {name: path}."""
+    folder of the lane's files), value_check (the folder of its record), removal_log and extra {name: path}."""
     root = not_live(root, "the backup folder")
     if live:
         writers_are_held(writers_stopped)
@@ -389,7 +399,7 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
             raise Refused("the statcan parquets are large, and the statcan lane cannot replace a file while this reads "
                           "it: stop the lane first and then add --writers-stopped")
     else:
-        for role in ("catalogue", "state", "index", "statcan", "removal_log"):
+        for role in ("catalogue", "state", "index", "statcan", "value_check", "removal_log"):
             if sources.get(role):
                 not_live(sources[role], f"{role} (use --live for the live service)")
     extra = sources.get("extra") or {}
@@ -480,6 +490,12 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
             made = False
             outcome.update(result="OK", set=os.path.basename(final), bytes=total, seconds=round(seconds, 1))
             log(f"OK {final}: {total / GB:.2f} GB in {seconds:.0f} s (sources read for {locked:.0f} s)")
+            missing = value_check_missing(files) if live or sources.get("value_check") else []
+            if missing:
+                outcome["value_check_missing"] = missing
+                log(f"ATTENTION: THE RECORD OF THE VALUE CHECK IS NOT IN THIS BACKUP: {', '.join(missing)} is not in "
+                    f"{sources.get('value_check')}. After the cutover that folder is the only copy. Find out why before "
+                    "the older sets that still have it expire")
             not_removed = remove_expired(root, expired(root, keep=final), log)
             if not_removed:
                 outcome["not_removed"] = not_removed
@@ -505,6 +521,10 @@ def _plain_files(sources: dict, parquets: bool) -> list[tuple[str, str]]:
     out = []
     if sources.get("removal_log") and os.path.exists(sources["removal_log"]):
         out.append((licence_targets.REMOVAL_LOG, sources["removal_log"]))
+    record = sources.get("value_check")
+    if record:
+        out += [(VALUE_CHECK_IN_SET + n, os.path.join(record, n)) for n in VALUE_CHECK
+                if os.path.exists(os.path.join(record, n))]
     folder = sources.get("statcan")
     if folder and os.path.isdir(folder):
         out += [(n, os.path.join(folder, n)) for n in SIDECARS if os.path.exists(os.path.join(folder, n))]
@@ -514,6 +534,12 @@ def _plain_files(sources: dict, parquets: bool) -> list[tuple[str, str]]:
     elif parquets:
         raise Refused("--statcan-parquets needs the statcan folder")
     return out
+
+
+def value_check_missing(files: list[dict]) -> list[str]:
+    """The files of the value check's record that every record has and that this set (its manifest's files) lacks."""
+    have = {f["name"] for f in files}
+    return [n for n in VALUE_CHECK_NEEDED if f"files/{VALUE_CHECK_IN_SET}{n}" not in have]
 
 
 def append_log(root: str, line: dict) -> None:
@@ -689,7 +715,12 @@ def examine(root: str, max_age_hours: float) -> tuple[dict, list[tuple[str, str]
     last, newest, name = None, None, ""
     alarms = [("damaged", f"the set {d} is damaged: {why}") for d, why in bad.items()]
     if good:
-        name, newest = os.path.basename(good[0]), utc_time(read_manifest(good[0])["started_utc"])
+        m = read_manifest(good[0])
+        name, newest = os.path.basename(good[0]), utc_time(m["started_utc"])
+        missing = value_check_missing(m["files"])
+        if missing:
+            alarms.append(("value_check_missing", "the newest set does not hold the record of the value check: "
+                                                  f"{', '.join(missing)}"))
         age = (utcnow() - newest).total_seconds() / 3600
         if age < 0:
             alarms.append(("future", "the newest set is from the future: a clock was or is wrong, its age is not known"))
@@ -747,7 +778,11 @@ def status_json(max_age_hours: float) -> int:
 
 # ---- restore ---------------------------------------------------------------------------------------------
 def restored_path(into: str, name: str) -> str:
-    """Where a file of the set goes: the blob index gets the name and folder a blob store root has."""
+    """Where a file of the set goes: the blob index gets the name and folder a blob store root has, and the value
+    check's record the folder and the names that updater/value_check.py reads."""
+    record = f"files/{VALUE_CHECK_IN_SET}"
+    if name.startswith(record):
+        return os.path.join(into, "files", "value_check", name[len(record):])
     return os.path.join(into, "blobs", "index.db") if name == INDEX else os.path.join(into, *name.split("/"))
 
 
@@ -807,6 +842,10 @@ def restore(*, set_dir: str, into: str, removal_log: str | None = None, min_free
             os.makedirs(into, exist_ok=True)
         raise
     log(f"OK restored {m['bytes'] / GB:.2f} GB into {into} in {time.monotonic() - t0:.0f} s")
+    missing = value_check_missing(m["files"])
+    if missing:
+        log(f"ATTENTION: THIS SET DOES NOT HOLD THE RECORD OF THE VALUE CHECK: {', '.join(missing)}. Without it no lost "
+            "value is seen. Take it from an older set, or start a new record on purpose (updater/value_check.py)")
     log(f"licence removals after this backup: {removals}")
     if removals != CLEAN:
         log("DO NOT SERVE this restore before each line that the live licence-removal log has and "
@@ -1029,7 +1068,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--live", action="store_true", help="back up this machine's live service, under the writer lock")
     b.add_argument("--writers-stopped", action="store_true", help="you stopped the old writers (before the cutover) "
                    "or the statcan lane (after it, for --statcan-parquets)")
-    for n in ("catalogue", "state", "index", "statcan", "removal-log"):
+    for n in ("catalogue", "state", "index", "statcan", "value-check", "removal-log"):
         b.add_argument(f"--{n}", help="a COPY (not with --live)")
     b.add_argument("--extra", action="append", default=[], metavar="NAME=PATH", help="one more SQLite database")
     b.add_argument("--statcan-parquets", action="store_true", help="also copy the statcan parquets (large); with --live the lane "
@@ -1063,7 +1102,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         if a.cmd == "backup":
-            given = {k: getattr(a, k) for k in ("catalogue", "state", "index", "statcan", "removal_log")
+            given = {k: getattr(a, k) for k in ("catalogue", "state", "index", "statcan", "value_check", "removal_log")
                      if getattr(a, k)}
             if a.live and given:
                 raise Refused("--live uses the live places only: do not give a path with it")

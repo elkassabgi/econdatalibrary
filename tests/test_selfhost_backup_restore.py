@@ -23,6 +23,9 @@ from core import catalog_path, cutover, licence_targets  # noqa: E402
 from updater import blob, state  # noqa: E402
 
 IDS = [("ecb:EXR.D.USD", "ecb"), ("ecb:EXR.D.GBP", "ecb"), ("abs:CPI:1", "abs"), ("noaa:gsom:A:CLDD", "noaa")]
+# The three files that updater/value_check.py keeps in its folder beside state.db.
+RECORD = {"baseline.json.gz": b"\x1f\x8bplanted now", "baseline.prev.json.gz": b"\x1f\x8bplanted before",
+          "latest.json": b'{"planted": 1}'}
 FREE = 0                                                 # min_free of the tests: planted sets are a few hundred KB
 
 
@@ -379,8 +382,82 @@ def live(rig, monkeypatch):
     os.rename(planted["state"], data / "_aqueduct" / "state.db")
     os.rename(planted["statcan"], data / "clean_full" / "statcan")
     (data / "_aqueduct" / licence_targets.REMOVAL_LOG).write_text('{"source": "planted_a"}\n')
+    (data / "_aqueduct" / "value_check").mkdir()
+    for n, content in RECORD.items():
+        (data / "_aqueduct" / "value_check" / n).write_bytes(content)
     rig["data"] = data
     return rig
+
+
+def held_record(set_dir):
+    return {n[len("files/value_check."):] for n in (f["name"] for f in br.read_manifest(set_dir)["files"])
+            if n.startswith("files/value_check.")}
+
+
+def test_the_record_of_the_value_check_is_in_the_backup_and_comes_back(live):
+    """After the cutover this folder is the only copy of the record (updater/value_check.py)."""
+    s = night(live)
+    assert held_record(s) == set(RECORD)
+    said, into = [], live["tmp"] / "restored"
+    br.restore(set_dir=s, into=str(into), min_free=FREE, log=said.append)
+    back = into / "files" / "value_check"
+    assert {p.name: p.read_bytes() for p in back.iterdir()} == RECORD, "the names that value_check.py reads"
+    assert not any("ATTENTION" in x for x in said) and "value_check_missing" not in last_line(live["root"])
+    assert br.status(live["root"], 30, lambda *_: None) is True
+
+
+@pytest.mark.parametrize("gone, missing", [
+    (list(RECORD), ["baseline.json.gz", "latest.json"]), (["baseline.json.gz"], ["baseline.json.gz"]),
+    (["latest.json"], ["latest.json"]), (["baseline.prev.json.gz"], [])])
+def test_a_missing_record_of_the_value_check_is_loud_and_the_set_is_made(live, monkeypatch, capsys, gone, missing):
+    folder = live["data"] / "_aqueduct" / "value_check"
+    for n in gone:
+        (folder / n).unlink()
+    if len(gone) == len(RECORD):
+        folder.rmdir()                                   # the whole folder is missing
+    said, words = [], ", ".join(missing)
+    s = br.backup(root=live["root"], sources=br.live_sources(), live=True, writers_stopped=True, min_free=FREE,
+                  log=said.append)
+    line = last_line(live["root"])
+    assert line["result"] == "OK" and held_record(s) == set(RECORD) - set(gone)
+    assert line.get("value_check_missing", []) == missing
+    loud = [x for x in said if "ATTENTION: THE RECORD OF THE VALUE CHECK IS NOT IN THIS BACKUP" in x]
+    assert len(loud) == bool(missing) and all(f"{words} is not in" in x for x in loud)
+    said.clear()
+    br.restore(set_dir=s, into=str(live["tmp"] / "restored"), min_free=FREE, log=said.append)
+    loud = [x for x in said if "ATTENTION: THIS SET DOES NOT HOLD THE RECORD OF THE VALUE CHECK" in x]
+    assert len(loud) == bool(missing) and all(words in x for x in loud)
+    monkeypatch.setenv(br.ROOT_SETTING, live["root"])
+    capsys.readouterr()
+    assert br.main(["status", "--json"]) == bool(missing)
+    assert json.loads(capsys.readouterr().out)["alarms"] == ["value_check_missing"] * bool(missing)
+    for n in RECORD:                                     # the record is back: the next set ends the alarm
+        folder.mkdir(exist_ok=True)
+        (folder / n).write_bytes(RECORD[n])
+    night(live)
+    assert br.status(live["root"], 30, lambda *_: None) is True
+
+
+def test_the_record_of_the_value_check_can_be_given_by_hand_and_the_live_one_needs_live(live, capsys, monkeypatch):
+    given = live["tmp"] / "given"
+    given.mkdir()
+    (given / "baseline.json.gz").write_bytes(b"by hand")
+    monkeypatch.setenv(br.ROOT_SETTING, live["root"])
+    args = ["backup", "--min-free-gb", "0", "--catalogue", live["catalogue"], "--state", live["state"],
+            "--index", live["index"], "--value-check"]
+    assert br.main([*args, str(live["data"] / "_aqueduct" / "value_check")]) == 2
+    assert "LIVE place" in capsys.readouterr().out and not os.path.exists(live["root"])
+    assert br.main([*args, str(given)]) == 0
+    assert "NOT IN THIS BACKUP: latest.json is not in" in capsys.readouterr().out
+    (s,) = folders(live["root"])
+    assert held_record(os.path.join(live["root"], s)) == {"baseline.json.gz"}
+
+
+def test_a_damaged_record_of_the_value_check_is_never_restored(live):
+    s = night(live)
+    pathlib.Path(s, "files", "value_check.baseline.json.gz").write_bytes(b"x" * len(RECORD["baseline.json.gz"]))
+    with pytest.raises(br.Failed, match="damaged"):
+        br.restore(set_dir=s, into=str(live["tmp"] / "restored"), min_free=FREE, log=lambda *_: None)
 
 
 def test_live_paths_are_refused_without_live(live):
@@ -597,11 +674,12 @@ def test_two_restores_never_share_or_clean_a_folder(rig, monkeypatch):
 # ---- retention and status ------------------------------------------------------------------------------------
 def planted_set(root, when, kind="nightly", live=True):
     d = pathlib.Path(root) / f"set-{when:%Y%m%dT%H%M%SZ}-{kind}"
-    d.mkdir(parents=True)
-    for n in (br.CATALOGUE, br.STATE, br.INDEX):
+    (d / "files").mkdir(parents=True)
+    names = (br.CATALOGUE, br.STATE, br.INDEX, *(f"files/value_check.{n}" for n in RECORD))
+    for n in names:
         (d / n).write_bytes(b"x" * 100)
     (d / br.MANIFEST).write_text(json.dumps({"tool": br.TOOL, "live": live, "started_utc": when.isoformat(), "files": [
-        {"name": n, "bytes": 100} for n in (br.CATALOGUE, br.STATE, br.INDEX)]}))
+        {"name": n, "bytes": 100} for n in names]}))
     return str(d)
 
 
@@ -713,7 +791,7 @@ def test_status_is_an_alarm_when_a_night_was_skipped(live, monkeypatch):
     assert any("older than" in s for s in said)
 
 
-CODES = {"no_set", "too_old", "damaged", "future", "last_run_not_ok", "not_removed", "not_configured",
+CODES = {"no_set", "too_old", "damaged", "future", "value_check_missing", "last_run_not_ok", "not_removed", "not_configured",
          "folder_unreadable", "log_unreadable"}
 
 
