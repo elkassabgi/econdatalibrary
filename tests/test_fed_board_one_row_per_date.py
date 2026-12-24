@@ -98,14 +98,26 @@ def test_the_whole_bulk_command_writes_one_row_for_each_date(tmp_path, monkeypat
     monkeypatch.setattr(config, "STATE_DIR", str(tmp_path))
     monkeypatch.setattr(config, "STATE_DB", str(tmp_path / "state.db"))
     monkeypatch.setattr(bulk, "ROOT", str(tmp_path))
-    con = sqlite3.connect(":memory:")
+    from core import r2_util
+    from tests.test_derive_csv_bulk_blob_route import R2
+    r2 = R2(tmp_path)                                                          # it lists the files that are here
+    monkeypatch.setattr(r2_util, "client", lambda *a, **k: r2)
+    con = sqlite3.connect(tmp_path / "ids.db")                                 # the tool opens and closes it twice
     con.execute("create table series (series_id, source_id)")
     con.executemany("insert into series values (?, 'fed_board')", [(f"fed_board:G17:{k}",) for k in WANT])
-    monkeypatch.setattr(bulk, "_open_catalogue_ro", lambda: con)
+    con.commit()
+    con.close()
+    monkeypatch.setattr(bulk, "_open_catalogue_ro", lambda: sqlite3.connect(tmp_path / "ids.db"))
     monkeypatch.setattr(bulk, "_durable_clear", lambda *a, **k: True)
     monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", "--source", "fed_board", "--qualify-with-shard", "--only-catalogued",
                                       "--verify", "9", "--bucket", "none", "--workers", "1", "--allow-stale-mirror",
                                       "--failed-keys-file", str(tmp_path / "failed.tsv")])
+    r2.extra = ["clean_full/fed_board/only_on_r2.parquet"]
+    with pytest.raises(SystemExit) as e:
+        bulk.main()
+    assert e.value.code == 2 and put == {}, "a store file that is not here ends the run before the first upload"
+    assert "only_on_r2.parquet" in capsys.readouterr().out
+    r2.extra = []
     code = bulk.main()
     out = capsys.readouterr().out
     assert "verify: 4/4 byte-identical" in out and not code, out
