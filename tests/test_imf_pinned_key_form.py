@@ -142,10 +142,12 @@ def test_a_variant_without_data_does_not_count(imf):
     assert rows(imf["path"])[("GFS_SOO:ALB.A.G1.G1_T.S13.XDC", 2024)] == 9.0
 
 
-def test_a_tagged_variant_without_data_does_not_count(imf):
-    imf["xml"] = doc(*FILL, ser(obs=(("2024", "9"),)), ser(METHODOLOGY="GFSM14", obs=(("2024", "NaN"),)))
+@pytest.mark.parametrize("other", [ser(obs=(("2024", "9"),)), ser(METHODOLOGY="GFSM01", obs=(("2024", "9"),))])
+def test_a_tagged_variant_without_data_does_not_count(imf, other):
+    imf["xml"] = doc(*FILL, other, ser(METHODOLOGY="GFSM14", obs=(("2024", "NaN"),)))
     assert run().status == "ok", "one variant has data, so nothing is split"
-    assert {k for k, _ in rows(imf["path"]) if "ALB" in k} == {"GFS_SOO:ALB.A.G1.G1_T.S13.XDC"}
+    assert rows(imf["path"])[("GFS_SOO:ALB.A.G1.G1_T.S13.XDC", 2024)] == 9.0
+    assert not [k for k, _ in rows(imf["path"]) if "~" in k]
 
 
 def test_a_real_new_dimension_is_refused_and_the_store_is_untouched(imf):
