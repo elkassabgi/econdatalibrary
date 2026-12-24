@@ -447,7 +447,11 @@ def _local_publish_beat(work: "str | None" = None) -> dict:
         try:
             with open(os.path.join(work or writer_lock.LOCAL_PUBLISH_WORK, src, "status.json"), encoding="utf-8") as fh:
                 s = json.load(fh)
-            for k in ("refused", "held"):                    # the mail names ten; the file on this machine has them all
+            # Every refused table by its name, the ten first ones also with the reason: a table that no person can allow
+            # (two rows for one key and date) must not wait unseen.
+            s["refused_more"] = sorted(s.get("refused") or {})[10:]
+            s["refused"] = dict(sorted((s.get("refused") or {}).items()))
+            for k in ("refused", "held"):                    # the mail explains ten; the file on this machine has them all
                 s[k + "_n"] = len(s.get(k) or {})
                 s[k] = {t: str(w)[:120] for t, w in list((s.get(k) or {}).items())[:10]}
             for k in ("not_in_search", "names_to_clear"):

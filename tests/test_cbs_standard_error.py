@@ -27,6 +27,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from jobs import ingest_cbs_nl as mod
+from tests.test_cbs_crawl_resume import cbs_stands_still  # noqa: F401 - a fixture
 
 SE = mod.SE_TAG
 

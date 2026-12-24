@@ -1,5 +1,6 @@
 """tools/publish_local_crawl.py against a fake object store: what it takes, what it refuses, and what is stored after a
 crash at each step. Every guard is tested with the fault planted and without it."""
+import contextlib
 import datetime as dt
 import gzip
 import hashlib
@@ -79,6 +80,30 @@ def table(rows):
                      "value": pa.array([r[2] for r in rows], pa.float64())})
 
 
+@pytest.mark.parametrize("written,refused", [("2026-12-09T22:59", True), ("2026-12-10T01:29", True), ("2026-12-10T01:30", False)])
+def test_a_file_from_before_the_release_of_its_version_is_not_published(w, written, refused):
+    """CBS's stamp is Dutch time: 02:00 is 01:00Z in winter. The crawler of before 2026-12-24 noted it for a mixed file."""
+    f = w.local("T", MORE)
+    os.utime(f, (dt.datetime.fromisoformat(written + "+00:00").timestamp(),) * 2)
+    (f.parent / "_modified.json").write_text('{"T": "2026-12-10T02:00:00"}')
+    w.served("T", BASE[:1] + BASE[1:])
+    w.store.clock = dt.datetime(2026, 8, 1, tzinfo=dt.timezone.utc)
+    w.catalogue("T")
+    w.run("--apply", "--only", "T")
+    r = w.last("T")
+    assert (r["state"] == "REFUSED" and "BEFORE_RELEASE" in r["why"][0]) is refused, r
+
+
+@pytest.mark.parametrize("minutes_after,rows,rule,refused", [
+    (29, 10, "", True), (31, 10, "", False), (31, 900 * 60 * 40, "", True), (71, 900 * 60 * 40, "", False),
+    (-60, 10, "2026-12-23b", True), (-60, 10, "2026-12-24", False)])
+def test_a_long_crawl_that_can_have_begun_before_the_release(minutes_after, rows, rule, refused):
+    """The time of the file is the end of its crawl. The crawler of rule 2026-12-24 waits by itself."""
+    end = dt.datetime(2026, 12, 10, 1, tzinfo=dt.timezone.utc).timestamp() + 60 * minutes_after
+    pub = type("P", (), {"source": "cbs_nl"})()
+    assert bool(p.Publisher.before_release(pub, "2026-12-10T02:00:00", end, rows, rule)) is refused
+
+
 def blob_of(rows, tmp):
     f = os.path.join(tmp, "seed.parquet")
     pq.write_table(table(rows), f)
@@ -93,7 +118,7 @@ def csv_of(rows):
 
 
 # (a, 2020) twice with other values: cbs_nl's key and date are not unique
-BASE = [("a", D(2020, 1, 1), 1.0), ("a", D(2020, 1, 1), 2.0), ("a", D(2021, 1, 1), 3.5), ("b", D(2020, 1, 1), None)]
+BASE = [("a", D(2020, 1, 1), 1.0), ("a", D(2020, 7, 1), 2.0), ("a", D(2021, 1, 1), 3.5), ("b", D(2020, 1, 1), None)]
 MORE = BASE + [("b", D(2021, 1, 1), 7.25), ("c", D(2021, 1, 1), 0.1)]
 
 
@@ -218,13 +243,13 @@ def test_a_csv_older_than_its_parquet_is_made_again(w):
 # ---------------------------------------------------------------- refusals
 
 @pytest.mark.parametrize("new,reason", [
-    (MORE[1:], "lost_rows"),                                                          # ONE COPY of a repeated pair
+    (MORE[1:], "lost_rows"),
     ([r for r in MORE if r[0] != "b"], "lost_rows"),
     ([("a", D(2020, 1, 1), None)] + MORE[1:], "more_empty"),
     ([("a", D(2020, 1, 1), math.nan)] + MORE[1:], "more_empty"),                      # NaN is an empty cell too
     (MORE + [(None, D(2021, 1, 1), 1.0)], "null_keys_or_dates"),
     (MORE + [("d", D(3004, 1, 1), 1.0)], "impossible_dates"),
-    (MORE + [("e", D(2021, 1, 1 + i % 28), None) for i in range(200)], "mostly_empty"),
+    (MORE + [(f"e{i}", D(2021, 1, 1), None) for i in range(200)], "mostly_empty"),
 ])
 def test_a_worse_table_is_refused_and_a_named_reason_allows_it(w, new, reason, tmp_path):
     w.local("T", new), w.served("T", BASE), w.catalogue("T")
@@ -432,7 +457,7 @@ def test_every_defect_of_cbs_nl_is_one_that_the_date_rule_repairs():
     from jobs import ingest_cbs_nl as m
     named = {s for s in c.named_defects() if s.startswith("cbs_nl:")}
     assert named and {s for s in named if not c.is_repaired(s, m.DATE_RULE)} == set()
-    assert not c.is_repaired(sorted(named)[0], "") and p.load_made_up()["rule"] == m.DATE_RULE
+    assert not c.is_repaired(sorted(named)[0], "") and p.load_made_up()["rule"] <= m.DATE_RULE
 
 
 # ---------------------------------------------------------------- the older table, and too many changes
@@ -773,7 +798,8 @@ def test_a_new_table_that_is_bad_or_without_a_title_is_not_public(rnd):
 def test_tables_without_any_served_file_go_first(rnd):
     rnd.catalogue("A", "B")
     rnd.local("A", MORE), rnd.served("A", BASE)
-    rnd.local("B", MORE * 50), rnd.served("B", MORE * 50, no_parquet=True)
+    many = [(f"{k}{i}", d, v) for i in range(50) for k, d, v in MORE]
+    rnd.local("B", many), rnd.served("B", many, no_parquet=True)
     rnd.crawl_ended("2026-12-23T10:00:00+00:00")
     assert rnd.round("--max-tables", "1") == 3
     assert rnd.last("B")["state"] == "PUBLISHED" and "round_done" not in rnd.status()
@@ -1076,6 +1102,449 @@ def test_the_mail_says_what_was_published_and_what_waits(rnd):
     assert all(f"{src} publish round: ATTENTION the workstation beat does not name it" in nothing for src in p.SOURCES)
     assert "not checked for" in "\n".join(sd.local_publish_lines(beat, now + dt.timedelta(days=3)))
     assert "UNKNOWN" in sd.local_publish_lines({"utc": "x"}, now)[0] and sd.local_publish_lines({"unreadable": "x"}, now) == []
+
+
+# ---------------------------------------------------------------- after T0: the hours and the single writer lock
+
+HOURS = {"timezone": "America/Chicago", "small": {"start": "06:00"}, "big": {"start": "14:00"}, "second": {"start": "18:00"},
+         "backup": {"first_start": "23:30"}}
+
+
+def at(clock, day="2027-01-12"):
+    """That wall-clock time in Chicago (winter)."""
+    return dt.datetime.fromisoformat(f"{day}T{clock}:00+00:00") + dt.timedelta(hours=6)
+
+
+@pytest.fixture
+def t0(rnd, tmp_path, monkeypatch):
+    """rnd on the day after T0, at 09:00 in Chicago. `held` = was the writer lock held, for each access of the store."""
+    from core import catalog_path, cutover
+    from econdl import _catalog
+    rnd.catalogue("A", "B")                                           # before the flag: then it is an ordinary file still
+    with open(cutover.FLAG_PATH, "w") as f:
+        f.write("x")
+    rnd.hours = tmp_path / "desktop_passes.json"
+    rnd.hours.write_text(json.dumps(HOURS))
+    rnd.now, rnd.held, rnd.limits, rnd.naps = at("09:00"), [], [], []
+    monkeypatch.setattr(p, "HOURS_FILE", str(rnd.hours))
+    monkeypatch.setattr(p, "now_utc", lambda: rnd.now)
+    monkeypatch.setattr(p, "hang_limit", rnd.limits.append)
+    monkeypatch.setattr(p.time, "sleep", rnd.naps.append)
+    monkeypatch.setattr(catalog_path, "BUILD_PATH", str(tmp_path / "catalog.db"))
+    monkeypatch.setattr(_catalog, "_BUILD_DB", str(tmp_path / "catalog.db"))
+    monkeypatch.setenv("ECONDL_DATA", str(rnd.data))
+    monkeypatch.setattr(p, "SERVED_DATA", str(rnd.data))
+
+    def seen(name):
+        real = getattr(rnd.store, name)
+
+        def call(*a, **k):
+            rnd.held.append((name, catalog_path._held is not None))
+            return real(*a, **k)
+        monkeypatch.setattr(rnd.store, name, call)
+    for name in ("download", "copy_if", "put_file_if"):
+        seen(name)
+    rnd.crawl_ended("2027-01-12T10:00:00+00:00")
+    yield rnd
+    assert catalog_path._held is None, "the lock is still held"
+
+
+def two_tables(t0):
+    for t in "AB":
+        t0.local(t, MORE), t0.store.seed(t0.ck(t), csv_of(BASE), enc="gzip")
+
+
+def test_the_writer_lock_is_held_for_each_write_and_free_between_two_tables(t0):
+    two_tables(t0)
+    assert t0.round() == 0 and t0.last("A")["state"] == t0.last("B")["state"] == "PUBLISHED"
+    assert t0.held == [("download", False), ("copy_if", True), ("put_file_if", True), ("download", True)] * 2
+    assert t0.rows()["cbs_nl:A"][1:] == ("2020-01-01", "2021-01-01") and t0.status()["catalogue_s"] >= 0
+
+
+# ---------------------------------------------------------------- the crawler's files wait in a folder of their own
+
+@pytest.fixture(params=["R2 before T0", "the folder of the store after T0"])
+def place(request, tmp_path, monkeypatch):
+    """One finished crawl round with new files, and the two places where the served parquets can be. `pq`: the bytes that are
+    served for a key or None; `put_pq`: serve these rows; `olds`: the bytes of the parquets that were set aside."""
+    after = "after" in request.param
+    x = request.getfixturevalue("t0" if after else "rnd")
+    served, side = tmp_path / "live" / "clean_full", tmp_path / "live" / "_backup"
+    if after:
+        from tools import catalog_table_grain as g
+        from updater import blob
+        monkeypatch.setattr(p, "SERVED_DATA", str(served))
+        monkeypatch.setattr(g, "STORE", str(served))
+        monkeypatch.setattr(blob, "refuse_unless_live_checkout", lambda _w: None)
+        (served / "cbs_nl").mkdir(parents=True)
+
+        def put_pq(tid, rows):
+            f = served / "cbs_nl" / f"{tid}.parquet"
+            f.write_bytes(blob_of(rows, str(tmp_path)))
+            os.utime(f, (OLD.timestamp(),) * 2)
+        x.put_pq = put_pq
+        x.pq = lambda tid: f.read_bytes() if (f := served / "cbs_nl" / f"{tid}.parquet").exists() else None
+        x.olds = lambda: [f.read_bytes() for f in side.rglob("*.parquet")]
+    else:
+        x.catalogue("A", "B")
+        x.crawl_ended("2027-01-12T10:00:00+00:00")
+        x.put_pq = lambda tid, rows: x.store.seed(x.pk(tid), blob_of(rows, str(tmp_path)))
+        x.pq = lambda tid: x.store.o[x.pk(tid)]["b"] if x.pk(tid) in x.store.o else None
+        x.olds = lambda: [v["b"] for k, v in x.store.o.items() if k.startswith("_backup/") and k.endswith(".parquet")]
+    x.after, x.side = after, side
+    return x
+
+
+def serve(x, tid, rows):
+    x.put_pq(tid, rows), x.store.seed(x.ck(tid), csv_of(rows), enc="gzip")
+
+
+def test_a_waiting_file_takes_the_place_of_the_served_one_and_the_old_one_is_kept(place):
+    serve(place, "A", BASE), serve(place, "B", BASE)
+    old, new, same = place.pq("A"), place.local("A", MORE), place.local("B", BASE)
+    assert place.round() == 0
+    r = place.last("A")
+    assert r["state"] == "PUBLISHED" and r["parquet"] and r["csv"]
+    assert {x["table"] for x in p.read_receipts(str(place.work / "cbs_nl" / "receipts.jsonl"))} == {"A"}, "B is the same"
+    assert place.pq("A") == new.read_bytes() and place.olds() == [old] and place.csv_lines("A")[-1].startswith("c,2021-01-01")
+    assert new.exists() and same.exists(), "the crawler compares with its own files: they stay"
+    if place.after:
+        assert not list(place.side.parent.rglob("*.tmp")) and not [k for k in place.store.o if "clean_full" in k]
+    n = len(p.read_receipts(str(place.work / "cbs_nl" / "receipts.jsonl")))
+    place.crawl_ended("2027-01-13T10:00:00+00:00")
+    assert place.round() == 0 and len(p.read_receipts(str(place.work / "cbs_nl" / "receipts.jsonl"))) == n, "the second time it is SAME"
+
+
+def test_a_table_that_was_never_served_comes_out_with_its_title(place):
+    serve(place, "A", BASE), place.local("A", BASE), place.local("NEW1", MORE)
+    place.crawl_ended("2027-01-12T11:00:00+00:00", NEW1="A new table of CBS")
+    assert place.round() == 0 and place.pq("NEW1") and place.olds() == []
+    assert place.rows()["cbs_nl:NEW1"] == ("A new table of CBS", "2020-01-01", "2021-01-01")
+
+
+@pytest.mark.parametrize("rows,why", [(BASE[:2], "lost_rows"), (BASE + [("a", D(2020, 1, 1), 9.0)], "DOUBLED_KEY_DATE")])
+def test_a_bad_waiting_file_replaces_nothing(place, rows, why):
+    serve(place, "A", BASE)
+    old = place.pq("A"), dict(place.store.o)
+    place.local("A", rows)
+    place.round()
+    assert place.last("A")["state"] == "REFUSED" and why in place.last("A")["why"][0]
+    assert (place.pq("A"), dict(place.store.o)) == old and place.olds() == []
+
+
+def test_a_served_file_that_changed_since_the_comparison_is_not_overwritten(place, monkeypatch):
+    serve(place, "A", BASE), place.local("A", MORE)
+    real, other = p.judge, BASE + [("z", D(2022, 1, 1), 1.0)]
+
+    def comes(*a):
+        place.put_pq("A", other)
+        return real(*a)
+    monkeypatch.setattr(p, "judge", comes)
+    got = place.pq("A")
+    place.round()
+    assert place.last("A")["state"] == "FAILED" and place.pq("A") not in (got, None)
+    assert pq.read_table(pa.BufferReader(place.pq("A"))).num_rows == len(other)
+
+
+def test_the_rollback_puts_the_old_parquet_back(place):
+    serve(place, "A", BASE), place.local("A", MORE)
+    old = place.pq("A"), place.store.o[place.ck("A")]["b"]
+    assert place.round() == 0 and place.pq("A") != old[0]
+    assert place.run("--rollback", "A", "--apply") == 0 and (place.pq("A"), place.store.o[place.ck("A")]["b"]) == old
+
+
+def test_the_served_folder_is_not_written_without_the_writer_lock(t0, tmp_path, monkeypatch):
+    from core import cutover
+    from updater import blob
+    monkeypatch.setattr(blob, "refuse_unless_live_checkout", lambda _w: None)
+    s, f = p.ServedFolder(t0.store, str(tmp_path / "live" / "clean_full"), str(tmp_path / "d.json")), t0.local("A", MORE)
+    with pytest.raises(cutover.CutoverRefused, match="writer lock"):
+        s.put_file_if(t0.pk("A"), str(f), if_none_match=True)
+    for bad in ("clean_full/../x.parquet", "other/clean_full/x.parquet", "clean_full/C:/x"):
+        with pytest.raises(ValueError):
+            s.etag(bad)
+
+
+def test_a_run_before_T0_does_not_ask_for_the_hours_and_takes_no_writer_lock(rnd, monkeypatch, tmp_path):
+    from core import catalog_path
+    monkeypatch.setattr(p, "HOURS_FILE", str(tmp_path / "absent.json"))
+    monkeypatch.setattr(catalog_path, "writer_lock", lambda: pytest.fail("it took the lock"))
+    rnd.catalogue("T")
+    rnd.local("T", MORE), rnd.served("T", BASE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00")
+    assert rnd.round() == 0 and rnd.last("T")["state"] == "PUBLISHED"
+
+
+@pytest.mark.parametrize("bad", [
+    None, "{", "[]", json.dumps({**HOURS, "timezone": "Europe/Paris"}), json.dumps({**HOURS, "big": {}}),
+    json.dumps({**HOURS, "small": {"start": "6:00"}}), json.dumps({**HOURS, "backup": {"first_start": None}}),
+    json.dumps({**HOURS, "backup": {"first_start": "06:00"}})])
+def test_no_round_after_T0_without_good_hours_and_the_mail_says_it(t0, bad):
+    from updater import send_digest as sd
+    two_tables(t0)
+    t0.hours.unlink() if bad is None else t0.hours.write_text(bad)
+    t0.round()
+    assert t0.held == [] and "desktop_passes.json" in t0.status()["off"] and "round_done" not in t0.status()
+    with pytest.raises(SystemExit, match="desktop_passes.json"):
+        t0.run("--apply")
+    line = sd.local_publish_lines({"local_publish": {"cbs_nl": t0.status()}}, t0.now)[0]
+    assert "ATTENTION switched off: no usable hours of the passes" in line
+    t0.hours.write_text(json.dumps(HOURS))
+    assert t0.round() == 0 and t0.held
+
+
+@pytest.mark.parametrize("now,closed,minutes,name", [
+    (at("05:59"), True, 1, "small.start"), (at("06:00"), False, 0, "small.start"), (at("06:01"), False, 479, "big.start"),
+    (at("14:30"), False, 210, "second.start"), (at("23:29"), False, 1, "backup.first_start"), (at("23:30"), True, 0, "backup.first_start"),
+    (at("01:00"), True, 300, "small.start"), (dt.datetime(2026, 7, 2, 4, 29, tzinfo=dt.timezone.utc), False, 1, "backup.first_start")])
+def test_the_hours_of_the_passes(tmp_path, monkeypatch, now, closed, minutes, name):
+    f = tmp_path / "h.json"
+    f.write_text(json.dumps(HOURS))
+    monkeypatch.setattr(p, "now_utc", lambda: now)
+    h = p.Hours(str(f))
+    assert bool(h.closed()) is closed and h.next()[0] == minutes * 60 and h.next()[1].startswith(name)
+
+
+@pytest.mark.parametrize("clock,why", [("23:30", "nightly backup"), ("02:30", "nightly backup"), ("17:40", "second.start 18:00"),
+                                       ("23:10", "backup.first_start 23:30")])
+def test_nothing_begins_that_would_not_end_before_the_next_hour(t0, clock, why):
+    two_tables(t0)
+    t0.now = at(clock)
+    assert t0.round() == 3 and t0.held == [] and why in t0.status()["ended_early"] and "round_done" not in t0.status()
+    t0.now = at("09:00")
+    assert t0.round() == 0 and t0.last("B")["state"] == "PUBLISHED"
+
+
+def test_a_table_that_is_too_long_waits_and_a_smaller_one_goes(t0):
+    two_tables(t0)
+    with open(t0.work / "cbs_nl" / "receipts.jsonl", "w") as f:       # B took 3 hours the last time
+        f.write(json.dumps({"table": "B", "state": "PUBLISHED", "seconds": 10800, "bytes": 5 * 10 ** 7, "md5": "x", "csv_etag": "x"}) + "\n")
+    t0.now = at("14:30")
+    assert t0.round() == 3 and t0.last("A")["state"] == "PUBLISHED" and "WRITING" not in [
+        r["state"] for r in p.read_receipts(str(t0.work / "cbs_nl" / "receipts.jsonl")) if r["table"] == "B"]
+    assert t0.status()["ended_early"].startswith("1 table(s) wait for more time")
+
+
+def test_a_table_that_fits_no_gap_is_named_in_the_mail(t0, tmp_path):
+    from tools import guard_heartbeat as gh
+    from updater import send_digest as sd
+    two_tables(t0)
+    assert p.Hours(str(t0.hours)).longest() == 8 * 3600, "06:00 to 14:00, not the night"
+    with open(t0.work / "cbs_nl" / "receipts.jsonl", "w") as f:       # with the margin 9 h
+        f.write(json.dumps({"table": "B", "state": "PUBLISHED", "seconds": 21600, "bytes": 5 * 10 ** 7, "md5": "x", "csv_etag": "x"}) + "\n")
+    assert t0.round() == 3 and t0.last("A")["state"] == "PUBLISHED" and t0.status()["cannot_fit"] == ["B"]
+    assert t0.status()["ended_early"] == "1 table(s) cannot fit between two passes: B"
+    text = "\n".join(sd.local_publish_lines({"local_publish": gh._local_publish_beat(str(t0.work))}, t0.now))
+    assert "ATTENTION 1 table(s) cannot fit into any gap between the update passes, so they stay old: B" in text
+
+
+def test_a_catalogue_step_without_time_is_a_wait_and_no_fault(t0, monkeypatch):
+    two_tables(t0)
+    real = p.Publisher.run_table
+
+    def late(self, tid, served):
+        r = real(self, tid, served)
+        t0.now = at("13:50") if tid == "B" else t0.now
+        return r
+    monkeypatch.setattr(p.Publisher, "run_table", late)
+    before = t0.rows()
+    assert t0.round() == 3 and t0.rows() == before
+    s = t0.status()
+    assert s["steps_failed"] == [] and "the catalogue step waits for the next round: it needs" in s["ended_early"]
+    t0.now = at("14:30")
+    assert t0.round() == 0 and t0.rows()["cbs_nl:B"][1:] == ("2020-01-01", "2021-01-01"), "nothing new was sent, and it is done"
+
+
+def test_the_time_of_the_catalogue_step_is_without_the_wait(t0, monkeypatch):
+    two_tables(t0)
+    clock, step, writing = time.time, p.catalogue_step, p.Gate.writing
+
+    def slow_gate(*a, **k):
+        g = writing(p.Publisher.gate_of_test, *a, **k)
+
+        @contextlib.contextmanager
+        def wait():
+            monkeypatch.setattr(p.time, "time", lambda: clock() + 5000)
+            with g:
+                yield
+        return wait()
+
+    def stepped(source, dates, owed, not_these, new, gate, need_s, folder):
+        monkeypatch.setattr(p.Publisher, "gate_of_test", gate, raising=False)
+        monkeypatch.setattr(gate, "writing", slow_gate, raising=False)
+        return step(source, dates, owed, not_these, new, gate, need_s, folder)
+    monkeypatch.setattr(p, "catalogue_step", stepped)
+    assert t0.round() == 0 and 0 <= t0.status()["catalogue_s"] < 4000
+
+
+@pytest.mark.parametrize("fault", [PermissionError(13, "denied"), sqlite3.DatabaseError("malformed"), RuntimeError("hot journal")])
+def test_a_lock_that_cannot_be_opened_is_no_failed_table(t0, monkeypatch, fault):
+    from core import catalog_path
+    two_tables(t0)
+
+    def broken():
+        raise fault
+    monkeypatch.setattr(catalog_path, "writer_lock", broken)
+    assert t0.round() == 3
+    s = t0.status()
+    assert s["failed"] == s["half_done"] == [] and f"ATTENTION the writer lock could not be taken: {type(fault).__name__}" in s["ended_early"]
+
+
+def test_a_marker_that_cannot_be_read_counts_as_a_waiter(t0, monkeypatch):
+    assert p.wanted() == ""
+    real = os.stat
+    with monkeypatch.context() as m:
+        def stat(path, *a, **k):
+            if str(path).endswith(".want"):
+                raise PermissionError(13, "denied")
+            return real(path, *a, **k)
+        m.setattr(p.os, "stat", stat)
+        assert "cannot be read" in p.wanted()
+
+
+def test_a_busy_run_does_not_wait_through_the_night(t0, monkeypatch, tmp_path):
+    monkeypatch.setattr(p, "busy", lambda: "local_heavy.lock exists")
+    monkeypatch.setattr(p.time, "sleep", lambda s: pytest.fail("it waits"))
+    t0.now = at("23:40")
+    assert "nightly backup" in p.wait_until_free(time.time() + 3600, str(tmp_path / "STOP"), p.Hours(str(t0.hours)))
+
+
+def test_the_time_model_takes_the_slowest():
+    r = [{"table": t, "state": s, "seconds": sec, "bytes": b} for t, s, sec, b in (
+        ("a", "PUBLISHED", 5, 1000), ("b", "PUBLISHED", 9, 1000), ("c", "PUBLISHED", 100, 10 ** 8), ("d", "PUBLISHED", 100, 10 ** 9),
+        ("e", "REFUSED", 9999, 1000))]
+    f = p.time_model(r)
+    assert f("x", 1000) == pytest.approx(9.001) and f("x", 10 ** 9) == pytest.approx(1009) and f("d", 1000) == 100
+    assert p.time_model([])("x", 10 ** 9) == p.UNMEASURED_S + p.UNMEASURED_S_PER_GB
+    big = {"state": "PUBLISHED", "seconds": 120, "bytes": 10 ** 7, "table": "s"}
+    f = p.time_model([big, {**big, "table": "B", "seconds": 1200, "bytes": 10 ** 9}])
+    assert f("B", 10 ** 9) == 1200 and f("B", 2 * 10 ** 9) == 2400, "its own time, not the rate of a file of 10 MB"
+    assert f("x", 10 ** 9) == pytest.approx(p.UNMEASURED_S + 1200) and f("x", 10 ** 7) == pytest.approx(p.UNMEASURED_S + 120)
+    assert p.time_model([big])("x", 10 ** 9) == p.UNMEASURED_S + p.UNMEASURED_S_PER_GB
+    f = p.time_model([], {"A": {"seconds": 21600, "bytes": 1000}, "L": {"seconds": 21600, "bytes": 10 ** 8}})
+    assert f("A", 1000) == f("L", 10 ** 8) == 21600, "a table that stood still"
+    assert f("B", 1000) == p.time_model([])("B", 1000) and f("C", 10 ** 8) == p.time_model([])("C", 10 ** 8), "not the others"
+    assert p.margin(60) == 900 and p.margin(7200) == 3600
+
+
+def test_the_hour_that_came_during_the_comparison_stops_the_write(t0, monkeypatch):
+    two_tables(t0)
+    real = p.describe
+
+    def slow(*a):
+        t0.now = at("13:50")
+        return real(*a)
+    monkeypatch.setattr(p, "describe", slow)
+    assert t0.round() == 3 and [n for n, _h in t0.held] == ["download"], "compared, not written"
+    assert "A" in t0.status()["slow"] and t0.status()["ended_early"].startswith("2 table(s) wait for more time") and t0.status()["failed"] == []
+
+
+def test_a_table_that_became_slow_does_not_stop_the_ones_after_it(t0, monkeypatch):
+    two_tables(t0)
+    real, clock = p.Gate.writing, []
+
+    def writing(self, need_s, by_a_person=False):                     # the first table was compared for 6 hours
+        clock.append(1)
+        return real(self, 21600 if len(clock) == 1 else need_s, by_a_person)
+    monkeypatch.setattr(p.Gate, "writing", writing)
+    assert t0.round() == 3 and "WRITING" not in [r["state"] for r in p.read_receipts(
+        str(t0.work / "cbs_nl" / "receipts.jsonl")) if r["table"] == "A"] and t0.last("B")["state"] == "PUBLISHED"
+    s = t0.status()
+    assert s["slow"]["A"]["seconds"] == 43200 and "1 table(s) wait for more time, the last: A was compared" in s["ended_early"]
+    assert t0.round() == 3 and t0.status()["cannot_fit"] == ["A"], "the measured time is used the next time"
+    t0.now = at("09:00", "2027-01-20")
+    assert t0.round() == 0 and t0.last("A")["state"] == "PUBLISHED" and t0.status()["slow"] == {}
+
+
+def test_a_round_killed_before_the_catalogue_step_leaves_a_mark(rnd, monkeypatch):
+    rnd.catalogue("T")
+    rnd.local("T", MORE), rnd.served("T", BASE)
+    rnd.crawl_ended("2026-12-23T10:00:00+00:00")
+
+    class Killed(BaseException):
+        pass
+    with monkeypatch.context() as m:
+        def kill(*_a, **_k):
+            raise Killed
+        m.setattr(p, "end_round", kill)
+        with pytest.raises(Killed):
+            rnd.round()
+    before = rnd.rows()
+    assert rnd.last("T")["state"] == "PUBLISHED" and rnd.status()["catalogue_waits"] is True
+    assert rnd.round() == 0 and rnd.rows() != before and rnd.rows()["cbs_nl:T"][1:] == ("2020-01-01", "2021-01-01")
+    assert rnd.status()["published"] == 0 and rnd.status()["catalogue_waits"] is False, "nothing was sent, and the step is done"
+
+
+@pytest.mark.parametrize("free_after", [2, None])
+def test_a_lock_that_another_program_holds_is_waited_for_and_then_left(t0, monkeypatch, free_after):
+    from core import catalog_path, cutover
+    two_tables(t0)
+    real, tries = catalog_path.writer_lock, []
+
+    def lock():
+        tries.append(1)
+        if free_after and len(tries) > free_after:
+            return real()
+
+        @contextlib.contextmanager
+        def refused():
+            raise cutover.CutoverRefused("another process")
+            yield
+        return refused()
+    monkeypatch.setattr(catalog_path, "writer_lock", lock)
+    if free_after:
+        assert t0.round() == 0 and t0.naps == [30, 30]
+    else:
+        assert t0.round() == 3 and sum(t0.naps) == p.WRITE_WAIT_S and "holds the writer lock" in t0.status()["ended_early"]
+        assert not [n for n, _h in t0.held if n != "download"] and len(tries) == p.WRITE_WAIT_S // 30 + 1, "one table, then the end"
+
+
+@pytest.mark.parametrize("what", ["want", "local_heavy"])
+def test_a_waiting_pass_or_backup_goes_first(t0, monkeypatch, tmp_path, what):
+    from core import catalog_path
+    two_tables(t0)
+    os.makedirs(os.path.dirname(catalog_path.LOCK_PATH), exist_ok=True)
+    mark = catalog_path.LOCK_PATH + ".want" if what == "want" else os.path.join(writer_lock.LIVE_LOGS, "local_heavy.lock")
+    real = p.describe
+
+    def comes(*a):                                                    # during the comparison of the first table
+        if not t0.naps:
+            open(mark, "w").close()
+        return real(*a)
+
+    def nap(s):
+        assert catalog_path._held is None
+        t0.naps.append(s)
+        if len(t0.naps) == 3:
+            os.remove(mark)
+    monkeypatch.setattr(p, "describe", comes)
+    monkeypatch.setattr(p.time, "sleep", nap)
+    assert t0.round() == 0 and len(t0.naps) == 3 and t0.last("B")["state"] == "PUBLISHED"
+    open(mark, "w").close()
+    os.utime(mark, (time.time() - 7200,) * 2)
+    assert p.wanted() == "", "the marker of a waiter that is gone"
+
+
+def test_a_write_that_hangs_is_ended_before_the_next_hour(t0):
+    two_tables(t0)
+    t0.now = at("12:00")
+    real, during = t0.store.put_file_if, []
+
+    def put(*a, **k):
+        during.append(t0.limits[-1])
+        return real(*a, **k)
+    t0.store.put_file_if = put
+    assert t0.round("--max-hours", "2") == 0
+    assert during == [7200 - p.KILL_BEFORE_S] * 2, "14:00 comes before the end of the run by force"
+    assert 7200 + p.HANG_GRACE_S - 120 < t0.limits[-1] <= 7200 + p.HANG_GRACE_S, "after the write the limit of the run is back"
+
+
+def test_a_rollback_after_T0_takes_the_lock_and_is_not_stopped_by_the_hour(t0, monkeypatch):
+    two_tables(t0)
+    assert t0.round() == 0
+    t0.now, t0.held[:] = at("02:30"), []
+    monkeypatch.setattr(p, "busy", lambda: "the nightly backup window")
+    assert t0.run("--rollback", "A", "--apply") == 0 and t0.held == [("copy_if", True)]
 
 
 # ---------------------------------------------------------------- the lock and the limits

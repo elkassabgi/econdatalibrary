@@ -12,6 +12,7 @@ Three defects, all of them cases where the crawl looked healthy and the data did
 Each test runs the real ingest_table with only the HTTP boundary replaced, then asserts on what
 is on disk afterwards, because every one of these defects was invisible from the outside.
 """
+import datetime as dt
 import json
 import os
 import urllib.parse
@@ -23,6 +24,17 @@ from jobs import ingest_cbs_nl as mod
 
 AGG_CODE = "1989G300"
 AGG_TITLE = "1989/1991"
+
+
+@pytest.fixture(autouse=True)
+def cbs_stands_still(monkeypatch):
+    """Every version of these tests is released, and CBS changes no table during a crawl."""
+    monkeypatch.setattr(mod, "dutch_now", lambda _at=None: dt.datetime(2030, 1, 1))
+    last = {}
+    real = mod.not_released
+    monkeypatch.setattr(mod, "not_released", lambda s, at=None: last.update(m=s) or real(s, at))      # ingest_table asks it first
+    monkeypatch.setattr(mod, "modified_now", lambda _t: last["m"])
+    monkeypatch.setattr(mod, "pages_changed", lambda _f, _s, _m: False)
 
 
 def _titles_for(rows):
@@ -37,7 +49,8 @@ def _schema():
                       {"Key": "Waarde_1", "Type": "Topic", "Datatype": "Double"}]}
 
 
-def _install(monkeypatch, rows_by_part, titles_ok, page=50, parts=None):
+def _install(monkeypatch, rows_by_part, titles_ok=True, page=50, parts=None, no_page_of=None):
+    """titles_ok=False: CBS does not give the period list. no_page_of: nor the rows of this partition."""
     calls = []
 
     def get_json(url):
@@ -53,6 +66,9 @@ def _install(monkeypatch, rows_by_part, titles_ok, page=50, parts=None):
         part = next((p for p in rows_by_part if p is not None and f"'{p}'" in flt), None)
         if part is None:
             part = next(iter(rows_by_part))
+        if no_page_of is not None and part == no_page_of:
+            mod.LAST_ERROR.clear()
+            return None
         skip = int(q.get("$skip", ["0"])[0])
         top = int(q.get("$top", [str(page)])[0])
         calls.append(f"{part}:{skip}")
@@ -112,12 +128,58 @@ def test_the_next_pass_then_completes_the_table_WITH_the_aggregate(tmp_path, mon
     assert s["obs"] == 103 and s["spans"] == 1, s
 
 
+class _Ended(BaseException):
+    """The process ends here: no handler of the crawler may run."""
+
+
+def _end_in_the_middle_of_write(monkeypatch, number, wanted):
+    """The write number `number` of a document that `wanted` accepts puts half of its bytes on the disk; then the process ends."""
+    real, seen = json.dump, []
+
+    def dump(doc, fh, **kw):
+        if wanted(doc):
+            seen.append(1)
+            if len(seen) == number:
+                text = json.dumps(doc, **kw)
+                fh.write(text[:len(text) // 2])
+                fh.flush()
+                raise _Ended()
+        return real(doc, fh, **kw)
+    monkeypatch.setattr(mod.json, "dump", dump)
+
+
+def test_a_process_that_ends_inside_a_checkpoint_keeps_the_one_before(tmp_path, monkeypatch):
+    d = str(tmp_path)
+    rows = {p: _rows(p, 30) for p in ("P1", "P2", "P3")}
+    with monkeypatch.context() as m:
+        _install(m, rows, titles_ok=True, parts=list(rows))
+        _end_in_the_middle_of_write(m, 2, lambda doc: "pidx" in doc)
+        with pytest.raises(_Ended):
+            mod.ingest_table("T", "t", d, "2026-09-02T00:00:00")
+    s = _state(d)                                             # a cut checkpoint raises here
+    assert (s["ckpt"]["parts"], s["ckpt"]["written"], s["ckpt"]["part_val"]) == (1, 30, "P2"), s["ckpt"]
+    calls = _install(monkeypatch, rows, titles_ok=True, parts=list(rows))
+    mod.ingest_table("T", "t", d, "2026-09-02T00:00:00")
+    assert _state(d)["obs"] == 90
+    assert not [c for c in calls if c.startswith("P1:")], f"the table started again from zero: {calls}"
+
+
+def test_a_process_that_ends_inside_the_broken_list_keeps_the_one_before(tmp_path, monkeypatch):
+    d = str(tmp_path)
+    mod.mark_broken(d, "A", 500, "x")
+    with monkeypatch.context() as m:
+        _end_in_the_middle_of_write(m, 1, lambda doc: "B" in doc)
+        with pytest.raises(_Ended):
+            mod.mark_broken(d, "B", 500, "y")
+    assert list(mod.load_broken(d)) == ["A"]
+
+
 def test_a_partition_boundary_does_not_checkpoint_rows_that_are_still_in_memory(tmp_path, monkeypatch):
     """R626: parts/written describe DISK. Declaring a partition done while its rows are
     buffered loses them to anything that drops the buffer - the rewind, or a guard kill."""
     d = str(tmp_path)
     rows = {"P1": _rows("P1", 30), "P2": _rows("P2", 30), "P3": _rows("P3", 30, with_agg=True)}
-    _install(monkeypatch, rows, titles_ok=False, parts=["P1", "P2", "P3"])
+    _install(monkeypatch, rows, no_page_of="P3", parts=["P1", "P2", "P3"])
     mod.ingest_table("T", "t", d, "2026-09-02T00:00:00")
     s = _state(d)
     assert s["ckpt"]["written"] == 60 and s["ckpt"]["parts"] == 2, s["ckpt"]
@@ -133,7 +195,7 @@ def test_the_checkpointed_partition_VALUE_beats_a_moved_index(tmp_path, monkeypa
     index, skipping a partition or re-reading it."""
     d = str(tmp_path)
     rows = {"P1": _rows("P1", 30), "P2": _rows("P2", 30), "P3": _rows("P3", 30, with_agg=True)}
-    _install(monkeypatch, rows, titles_ok=False, parts=["P1", "P2", "P3"])
+    _install(monkeypatch, rows, no_page_of="P3", parts=["P1", "P2", "P3"])
     mod.ingest_table("T", "t", d, "2026-09-02T00:00:00")
     rows_moved = dict(rows)
     rows_moved["P0"] = []
@@ -149,7 +211,7 @@ def test_a_partition_whose_length_is_an_exact_multiple_of_PAGE_also_flushes(tmp_
     cardinalities, so a table with 500 regions x 20 categories hits this in EVERY partition."""
     d = str(tmp_path)
     rows = {"P1": _rows("P1", 10), "P2": _rows("P2", 5, with_agg=True)}
-    _install(monkeypatch, rows, titles_ok=False, page=10, parts=["P1", "P2"])
+    _install(monkeypatch, rows, no_page_of="P2", page=10, parts=["P1", "P2"])
     mod.ingest_table("T", "t", d, "2026-09-02T00:00:00")
     s = _state(d)
     assert s["ckpt"]["written"] == 10 and s["ckpt"]["parts"] == 1, s["ckpt"]
@@ -329,7 +391,7 @@ def test_a_fetch_error_checkpoint_carries_the_partition_value(tmp_path, monkeypa
     My first version of this test did exactly that and I caught it with a revert check."""
     d = str(tmp_path)
     rows = {"P1": _rows("P1", 30, with_agg=True), "P2": _rows("P2", 30)}
-    _install(monkeypatch, rows, titles_ok=False, parts=["P1", "P2"])
+    _install(monkeypatch, rows, no_page_of="P1", parts=["P1", "P2"])
     mod.ingest_table("T", "t", d, "2026-09-02T00:00:00")
     s = _state(d)
     assert s["ckpt"] is not None, "the fetch_error path wrote no checkpoint at all"
