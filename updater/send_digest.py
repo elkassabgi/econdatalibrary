@@ -470,16 +470,16 @@ def read_csv_drain_crashes(state_path: str) -> list:
         con.close()
 
 
-def csv_drain_crash_lines(crashes, managed, gated) -> list:
-    """One line for each source whose csv retry drain crashed and has not run to its end since: at once, not after the
-    BACKLOG's days. `managed`: the registry's ids (None: not readable, so every id is kept). `gated`: _gated_ids();
-    None = name nothing."""
+def csv_drain_crash_lines(crashes, managed, gated, queue) -> list:
+    """One line for each csv_drain_crash row: at once, not after the BACKLOG's days. `managed`: the registry's ids (None:
+    not readable, so every id is kept). `gated`: _gated_ids(); None = name nothing. `queue`: read_csv_retry_queue(),
+    or None when it could not be read."""
     from updater.health import csv_drain_crash_text                   # noqa: PLC0415
     from updater.state import CSV_DRAIN_ALL                           # noqa: PLC0415
     if crashes and gated is None:
-        return ["CSV RETRY DRAIN CRASHED. The sources are not named, because the withheld list could not be read; the "
-                "health check shows them."]
-    return [f"{r['source_id']}: {csv_drain_crash_text(r)}" for r in crashes
+        return ["CSV RETRY DRAIN: it crashed. The sources are not named, because the withheld list could not be read; "
+                "the health check shows them."]
+    return [f"{r['source_id']}: {csv_drain_crash_text(r, queue)}" for r in crashes
             if r["source_id"] == CSV_DRAIN_ALL
             or ((managed is None or r["source_id"] in managed) and r["source_id"].lower() not in gated)]
 
@@ -922,7 +922,11 @@ def main() -> None:
     warn = [r for r in rows if r[1] in ("partial", "transient_fail")]
     bad = [r for r in rows if r[1] not in ("ok", "no_change", "partial", "transient_fail")]
     try:
-        _dcrash = csv_drain_crash_lines(read_csv_drain_crashes(STATE), managed, _gated_ids())
+        _queue = read_csv_retry_queue(STATE)
+    except Exception:                                                 # noqa: BLE001 - the queue's own section says it
+        _queue = None
+    try:
+        _dcrash = csv_drain_crash_lines(read_csv_drain_crashes(STATE), managed, _gated_ids(), _queue)
     except Exception as _de:                                          # noqa: BLE001
         _dcrash = [f"csv retry drain: the crash records could not be read ({type(_de).__name__}) - whether a drain "
                    f"crashed is unknown this morning"]

@@ -575,7 +575,7 @@ def test_a_crash_of_the_retry_drain_alone_does_not_demote_the_pass(fed, monkeypa
 
 def _drain_line(fed):
     [row] = [r for r in health.assess(store=fed.state)["sources"] if r["source"] == "fed_board"]
-    return [a for a in row["attention"] if a.startswith("CSV RETRY DRAIN CRASHED")]
+    return [a for a in row["attention"] if a.startswith("CSV RETRY DRAIN: last crash")]
 
 
 def test_a_crash_of_the_retry_drain_is_shown_until_a_drain_ran_to_its_end(fed, monkeypatch):
@@ -588,16 +588,28 @@ def test_a_crash_of_the_retry_drain_is_shown_until_a_drain_ran_to_its_end(fed, m
         m.setattr(orchestrate, "_drain_derive_and_book", lambda *a, **k: 1 / 0)
         assert change(1) == "ok"
         [line] = _drain_line(fed)                                # crash today
-        assert "ZeroDivisionError: division by zero" in line and " times" not in line
+        assert "ZeroDivisionError: division by zero; since then 0 drains" in line and "1 ids still wait" in line
         assert change(2) == "ok"
         [line] = _drain_line(fed)                                # crash two days in a row
-        assert "CRASHED 2 times" in line
+        assert "(2 crashes, the first " in line
     with monkeypatch.context() as m:                             # the drain does not run at all
         m.setenv("AQUEDUCT_RUN_LOCATION", "cloud")
         assert fed.run()[0] == "no_change"
         assert _drain_line(fed) == [line]
     assert change(3) == "ok"                                     # recovery
     assert _drain_line(fed) == [] and fed.state.csv_retries("fed_board") == []
+
+
+def test_each_pass_counts_a_drain_that_its_budget_stopped(fed, monkeypatch):
+    fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+    fed.state.note_csv_drain_crash("fed_board", "planted")
+    monkeypatch.setattr(orchestrate, "_drain_derive_and_book", lambda u, b, s, ids, _m: ([], set(ids), True, list(ids)))
+    seen = []
+    for n in (1, 2, 3):
+        fed.published["A"] = (f"h{n}", ["x", "y"])
+        assert fed.run()[0] == "ok"
+        seen.append([r["quiet"] for r in fed.state.csv_drain_crashes()])
+    assert seen == [[1], [2], []]
 
 
 def test_a_crash_of_the_drain_after_the_unit_loop_is_shown(fed, monkeypatch):

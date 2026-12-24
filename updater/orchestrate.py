@@ -2637,9 +2637,11 @@ _REGION_LOCKS = {"usda": "usda_writer", "eia": "eia_writer"}
 
 def _note_drain_crash(store, source_id: str, e) -> None:
     """Record a crash of the csv retry drain: health shows it at ATTENTION and the mail names it from the first day.
-    A record that cannot be written is printed; it does not end the pass."""
+    A record that cannot be written is printed; it does not end the pass.
+    CSV_DRAIN_ALL gets the type of the exception only: that drain handles the ids of all sources, and its message could
+    name one that the mail must not name. The message is in the log of the pass."""
     try:
-        store.note_csv_drain_crash(source_id, f"{type(e).__name__}: {e}")
+        store.note_csv_drain_crash(source_id, type(e).__name__ + ("" if source_id == CSV_DRAIN_ALL else f": {e}"))
     except UnitTimeout:
         raise
     except Exception as e2:                                      # noqa: BLE001
@@ -2649,14 +2651,46 @@ def _note_drain_crash(store, source_id: str, e) -> None:
 
 def _drain_ended(store, source_id: str) -> None:
     """A drain ran to its end: the record of an earlier crash goes away. The end means that the queue was empty, or that
-    every id the drain took was tried. A drain that was skipped, that its time or its fence stopped, or that held ids
-    back, is not an end."""
+    every id the drain took was tried. A drain that its time or its fence stopped, or that held ids back, is not an end
+    (_drain_quiet). A drain that was skipped is neither."""
     try:
         store.clear_csv_drain_crash(source_id)
     except UnitTimeout:
         raise
     except Exception as e:                                       # noqa: BLE001
         print(f"[orchestrator] csv retry drain: the crash record of {source_id} could not be cleared "
+              f"({ascii(e)[:200]})", flush=True)
+
+
+def _forget_crashes_of_empty_queues(store, candidates, queued: dict) -> None:
+    """The leftover drain takes only sources with queued ids. A queue that a tool emptied is an end too."""
+    try:
+        crashed = [r["source_id"] for r in store.csv_drain_crashes()]
+    except UnitTimeout:
+        raise
+    except Exception as e:                                       # noqa: BLE001
+        print(f"[orchestrator] csv retry drain: the crash records could not be read ({ascii(e)[:200]})", flush=True)
+        return
+    for s in crashed:
+        if not queued if s == CSV_DRAIN_ALL else s in candidates and s not in queued:
+            _drain_ended(store, s)
+
+
+_DRAIN_COUNTED: set = set()       # sources whose drain _drain_quiet counted in this pass; run_once empties it
+
+
+def _drain_quiet(store, source_id: str) -> None:
+    """A drain tried ids and had no crash, but did not get to its end. Counted once for each source in a pass: the units
+    of a source and the rounds of the leftover drain are one drain here."""
+    if source_id in _DRAIN_COUNTED:
+        return
+    _DRAIN_COUNTED.add(source_id)
+    try:
+        store.note_csv_drain_quiet(source_id)
+    except UnitTimeout:
+        raise
+    except Exception as e:                                       # noqa: BLE001
+        print(f"[orchestrator] csv retry drain: the crash record of {source_id} could not be updated "
               f"({ascii(e)[:200]})", flush=True)
 
 
@@ -2774,6 +2808,8 @@ def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, sk
                         tried=list(_reached),
                         untried=max(0, len(_retry_rows) - len(_reached) - _summary["held_back"]))
         if _stop or _summary["held_back"]:
+            if _reached:
+                _drain_quiet(store, unit.source_id)
             return _summary
     _drain_ended(store, unit.source_id)
     return _summary
@@ -2914,6 +2950,8 @@ def _drain_gated_chunks(unit, blob, store, rows, cand, deadline_ts, id_gate, sum
                    untried=max(0, len(rows) - len(reached) - held_checked))
     if i >= len(cand) and not stop and not held:
         _drain_ended(store, sid)
+    elif reached:
+        _drain_quiet(store, sid)
     return summary
 
 
@@ -3180,8 +3218,7 @@ def _drain_leftover_retries(candidates: dict, blob, store, route=None) -> list:
         return done
     queued = store.csv_retry_sources()
     have = drain_order(candidates, queued)[0]
-    if not queued:
-        _drain_ended(store, CSV_DRAIN_ALL)
+    _forget_crashes_of_empty_queues(store, candidates, queued)
     if not have:
         # SAID, not silent (review AR-413 P9): a pass with quiet sources and nothing parked is a fact a reader of
         # the log needs, or "no drain line" cannot be told from "the drain never ran".
@@ -4291,6 +4328,7 @@ def _catalog_ids_for(source_id: str, changed_keys):
 def run_once(sources=None, strategies=None, cadences=None, force=False, dry=False,
              store=None, blob=None, scheduled=False):
     store = store or StateStore()
+    _DRAIN_COUNTED.clear()
     # Validate the registry up front — fail loudly rather than silently run a
     # malformed/incomplete registry (the documented coverage gate). The expected
     # count is the MEASURED number from updater/REGISTRY_RECONCILIATION.md (§5.6).

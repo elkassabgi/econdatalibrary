@@ -431,12 +431,18 @@ def _resolver_prefix_grain() -> set | None:
         return None
 
 
-def csv_drain_crash_text(r) -> str:
-    """The line of one StateStore.csv_drain_crashes() row. The digest uses it too."""
-    n, first, last = int(r["crashes"] or 1), str(r["first_utc"])[:16], str(r["last_utc"])[:16]
-    when = f"at {last}" if n == 1 else f"{n} times, first at {first}, last at {last}"
-    return (f"CSV RETRY DRAIN CRASHED {when} UTC: {r['reason']} - no drain has run to its end since; the queued CSVs "
-            f"can lag the store")
+def csv_drain_crash_text(r, queue) -> str:
+    """The line of one StateStore.csv_drain_crashes() row. `queue`: StateStore.csv_retry_backlog(), or None when it
+    could not be read. The digest uses it too. It gives the day of the last crash, so an old one does not look new."""
+    n, quiet = int(r["crashes"] or 1), int(r["quiet"] or 0)
+    if queue is None:
+        wait = "the number of ids that wait is unknown"
+    else:
+        ids = sum(int(v[0] or 0) for s, v in queue.items() if r["source_id"] in (s, CSV_DRAIN_ALL))
+        wait = f"{ids:,} ids still wait" if ids else "no id waits"
+    return (f"CSV RETRY DRAIN: last crash {str(r['last_utc'])[:16]} UTC, {r['reason']}"
+            + (f" ({n} crashes, the first {str(r['first_utc'])[:16]})" if n > 1 else "")
+            + f"; since then {quiet} drains ended without a crash, {wait}")
 
 
 def csv_retry_backlog_of(entry, now) -> "dict | None":
@@ -1740,9 +1746,9 @@ def assess(store=None) -> dict:
             rotating_before = False
             if health in ("OK", "ROTATING") or backlog_hold:
                 health, crash_hold = "ATTENTION", True
-                attention = [csv_drain_crash_text(crashed[sid])] + list(attention)
+                attention = [csv_drain_crash_text(crashed[sid], retry_q)] + list(attention)
             else:                             # second: the reason of the verdict stays first, and [:10] keeps this
-                attention = list(attention[:1]) + [csv_drain_crash_text(crashed[sid])] + list(attention[1:])
+                attention = [*attention[:1], csv_drain_crash_text(crashed[sid], retry_q), *attention[1:]]
 
         rows.append({
             "source": sid, "strategy": e.get("strategy"), "cadence": cadence,
@@ -1783,9 +1789,9 @@ def assess(store=None) -> dict:
             "csv_retry_backlog_hold": backlog_hold,
             # True when that hold moved a ROTATING row: the digest still lists its rows as in progress (normal)
             "rotating_before_backlog": rotating_before,
-            # {"reason", "first_utc", "last_utc", "crashes"} until a drain runs to its end, else None. The hold: this
-            # and the backlog alone keep the row at ATTENTION, so gate_failures does not count it
-            "csv_drain_crash": ({k: crashed[sid][k] for k in ("reason", "first_utc", "last_utc", "crashes")}
+            # {"reason", "first_utc", "last_utc", "crashes", "quiet"} of a crash that is still shown, else None. The
+            # hold: this and the backlog alone keep the row at ATTENTION, so gate_failures does not count it
+            "csv_drain_crash": ({k: crashed[sid][k] for k in ("reason", "first_utc", "last_utc", "crashes", "quiet")}
                                 if sid in crashed else None),
             "csv_drain_crash_hold": crash_hold,
             # STUCK-RUN ALARM lines of this source ([] = none; None = the runs history could not be read). Shown only:
@@ -1827,7 +1833,7 @@ def assess(store=None) -> dict:
             "data_clock_age_d": None, "business_calendar": None,
             "upstream_verified": None, "n_series_tracked": 0, "n_discontinued": 0,
             "discontinued_series": [],
-            "attention": [csv_drain_crash_text(crashed[CSV_DRAIN_ALL])], "csv_drain_crash_hold": True,
+            "attention": [csv_drain_crash_text(crashed[CSV_DRAIN_ALL], retry_q)], "csv_drain_crash_hold": True,
         })
 
     order = {"RED-SLA": 0, "RED-DATA": 1, "RED-UNRUN": 2, "ATTENTION": 3, "PENDING": 4,
@@ -2073,7 +2079,7 @@ def main():
             print(f"\n{line}")
         drain = [r for r in report["sources"] if r.get("csv_drain_crash_hold")]
         if drain:
-            print(f"\nCSV RETRY DRAIN CRASHED ({len(drain)} row(s) held at ATTENTION; shown, NOT gated):")
+            print(f"\nCSV RETRY DRAIN, A CRASH ({len(drain)} row(s) held at ATTENTION; shown, NOT gated):")
             for r in drain:
                 print(f"  {r['source']:<36} {r['attention'][0]}")
         fails = gate_failures(report)
