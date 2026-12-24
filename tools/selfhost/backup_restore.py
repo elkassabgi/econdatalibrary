@@ -197,7 +197,7 @@ def sha256_file(path: str, tick=lambda: None) -> str:
 
 
 def write_json(path: str, value) -> None:
-    with open(path, "x", encoding="utf-8") as fh:
+    with open(path, "x", encoding="utf-8", newline="\n") as fh:
         json.dump(value, fh, indent=1)
         fh.flush()
         os.fsync(fh.fileno())
@@ -331,7 +331,7 @@ def waiting_writer_lock(until: float, poll: float = 5.0):
             except cutover.CutoverRefused:
                 if time.monotonic() >= until:
                     raise Skipped("the writer lock stayed held by another process; nothing was copied") from None
-                with open(want, "w", encoding="utf-8") as fh:
+                with open(want, "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(f"backup_restore pid {os.getpid()} {utcnow().isoformat(timespec='seconds')}")
                 time.sleep(max(0.0, min(poll, until - time.monotonic())))
         _forget(want)
