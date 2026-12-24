@@ -382,6 +382,9 @@ def exception_fault(x) -> str:
             continue
         if type(n) is not int or not 1 <= n <= EXCEPTION_MAX_DAYS:             # type(): True is an int for isinstance
             bad.append(f"{key} (a whole number from 1 to {EXCEPTION_MAX_DAYS})")
+    if "waits_for_release" in x and (x["waits_for_release"] is not True or x.get("good_run_days_after_switch") is None
+                                     or x.get("days_after_new_release") is None):
+        bad.append("waits_for_release (true, with good_run_days_after_switch and days_after_new_release)")
     return "has no good " + ", ".join(bad) if bad else ""
 
 
@@ -398,14 +401,46 @@ def exceptions(settings: dict) -> dict:
             for sid, x in (settings.get("exceptions") or {}).items()}
 
 
-def exception_verdict(settings: dict, sid: str, now: dt.datetime, cut_over: bool, last_success=None, released=None) -> tuple:
+def _waiting(x: dict, last_success, ok_runs, released, held, first_limits: list) -> list:
+    """The limits [(day, text)] of an exception that waits for a NEW release (waits_for_release). The steps:
+      no good run since the decision      its first limits (latest day, good run)
+      a good run, no merge                no latest day while the release watch answers: a publisher can bring no release for a
+                                          year, and nobody here can do anything. An answer older than days_after_new_release is
+                                          no answer: a release could have been missed for that long
+      the first merge since the decision  the skip is removed good_run_days_after_switch later
+    A no_change run is a good run and never a merge, so it starts no clock. first_limits[0] is the latest day."""
+    since = _date(x["date"])
+
+    def day(v):
+        t = parse_utc(v)
+        return t.date() if t and t.date() >= since else None
+    merged = min(filter(None, map(day, ok_runs or [])), default=None)
+    if merged:
+        due = merged + dt.timedelta(days=x["good_run_days_after_switch"])
+        return [(due, f"the first merge was good on {merged}: a reviewed commit removes the skip by {due}")]
+    if not day(last_success):
+        return first_limits
+    if released is not None:
+        return []                                                     # its own limit is added by the caller
+    seen = _date(held)
+    if ok_runs is None or seen is None:
+        what = "the runs in the state could not be read" if ok_runs is None else "the release watch gave no answer for it"
+        return [(first_limits[0][0], f"NOT KNOWN if it only waits for a release: {what}; {first_limits[0][1]}")]
+    due = seen + dt.timedelta(days=x["days_after_new_release"])
+    return [(due, f"it waits for the next release of the publisher, so it has no latest day. The release watch saw none; its last "
+                  f"answer is of {seen}, and the next one is needed by {due}")]
+
+
+def exception_verdict(settings: dict, sid: str, now: dt.datetime, cut_over: bool, last_success=None, released=None,
+                      ok_runs=None, held=None) -> tuple:
     """(is it red, text) of one source that no pass takes, for the daily mail. Before T0 never red.
 
     After T0 the days are counted from settings["switch_date"]. No date there, or one that cannot be right, is RED: a
     limit that nobody can compute is no limit. On the latest day it is not yet red; from the next local day on it is.
     `last_success`: the newest good run in the state. `released`: the UTC day (YYYY-MM-DD) since when the release watch has
     seen a release that the store does not hold, or None when it saw none or did not look; only then the text speaks of a
-    new release."""
+    new release. For waits_for_release only: `ok_runs` = the times of its runs that ended as ok (not no_change), None when they
+    could not be read; `held` = the day of the last answer of the watch that the store holds the newest release."""
     written = settings.get("exceptions") or {}
     if sid not in written:
         return cut_over, "no written exception in configs/desktop_passes.json, so no latest day is decided"
@@ -428,6 +463,8 @@ def exception_verdict(settings: dict, sid: str, now: dt.datetime, cut_over: bool
     n, good = x.get("good_run_days_after_switch"), parse_utc(last_success)
     if n is not None and (good is None or good.date() < _date(x["date"])):
         limits.append((after(n), f"a good run is needed by {after(n)}, none is recorded since {x['date']}"))
+    if x.get("waits_for_release"):
+        limits = _waiting(x, last_success, ok_runs, released, held, limits)
     n = x.get("days_after_new_release")
     if n is not None and released is not None:
         since = _date(released)

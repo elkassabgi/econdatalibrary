@@ -582,10 +582,24 @@ GUARD_BEAT_READ_S = 20.0     # the read runs in the daily job's tail; botocore's
 GUARD_BEAT_OLD_H = 2.0       # the guard publishes every 5 minutes: 2 h old means the loop is down
 
 
-def exception_verdicts(entries, rows, now, held, cut_over, moved=None) -> dict:
+def ok_run_times(state_path):
+    """{source: [the UTC time of each run that ended as ok]} of the runs history, or None when it cannot be read. An ok run
+    wrote something; a no_change run did not, and it is not in here."""
+    try:
+        from updater.health import read_runs_readonly                 # noqa: PLC0415
+        out: dict = {}
+        for r in read_runs_readonly(state_path):
+            if r["status"] == "ok":
+                out.setdefault(r["source_id"], []).append(r["ts_utc"])
+        return out
+    except Exception:                                                 # noqa: BLE001 - None is said by exception_verdict
+        return None
+
+
+def exception_verdicts(entries, rows, now, held, cut_over, moved=None, ok_runs=None, release_held=None) -> dict:
     """{source: (is it red, text)} for each `desktop_lane: skip` source, by pass_plan.exception_verdict from its written
-    exception in configs/desktop_passes.json. `moved`: release_watch.digest_view's {(source, unit): day}. Settings that
-    cannot be read are red after T0 for every such source: nobody knows its latest day then."""
+    exception in configs/desktop_passes.json. `moved`: release_watch.digest_view's {(source, unit): day},
+    `release_held` its "held", `ok_runs` = ok_run_times(). Settings that cannot be read are red after T0 for every such source: nobody knows its latest day then."""
     from updater import pass_plan                                     # noqa: PLC0415
     sids = [e["source_id"] for e in entries or [] if held(e)]
     if not sids:
@@ -596,9 +610,13 @@ def exception_verdicts(entries, rows, now, held, cut_over, moved=None) -> dict:
             good[r[0]] = str(r[3])
     for (sid, _uid), day in (moved or {}).items():
         seen[sid] = min(day, seen.get(sid, day))
+    answered = {}
+    for (sid, _uid), day in (release_held or {}).items():
+        answered[sid] = min(day, answered.get(sid, day))
     try:
         settings = pass_plan.load_settings()
-        return {s: pass_plan.exception_verdict(settings, s, now, cut_over, good.get(s), seen.get(s)) for s in sids}
+        return {s: pass_plan.exception_verdict(settings, s, now, cut_over, good.get(s), seen.get(s),
+                                               None if ok_runs is None else ok_runs.get(s, []), answered.get(s)) for s in sids}
     except Exception as e:                                            # noqa: BLE001 - said, for each source
         return {s: (cut_over, f"latest day NOT KNOWN: configs/desktop_passes.json could not be used "
                               f"({type(e).__name__}: {str(e)[:160]})") for s in sids}
@@ -1315,7 +1333,8 @@ def main(selfhost=None):
     try:
         from updater.health import giant_skip_held                    # noqa: PLC0415
         _now_g = dt.datetime.now(dt.timezone.utc)
-        _limits = exception_verdicts(_entries, rows, _now_g, giant_skip_held, selfhost is not None, _relw.get("moved"))
+        _limits = exception_verdicts(_entries, rows, _now_g, giant_skip_held, selfhost is not None, _relw.get("moved"),
+                                     ok_run_times(STATE), _relw.get("held"))
         _giant = giant_lane_lines(_entries, rows, _now_g, giant_skip_held, _limits)
         limit_rows = exception_rows(selfhost, _limits)
     except Exception as _ge:                                          # noqa: BLE001

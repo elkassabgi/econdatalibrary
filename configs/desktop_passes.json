@@ -63,7 +63,7 @@
   "stopped_runs": 3,
   "_switch_date": "The local date of step S14 of the T0 plan, YYYY-MM-DD, written in a reviewed commit on that day. null = not written: from T0 on the daily mail is then red for every exception.",
   "switch_date": null,
-  "_exceptions": "Sources that no pass takes. Each needs reason, who, date and latest_days_after_switch: CI refuses an entry without them, and after T0 the daily mail is red for it. Days are counted from switch_date. good_run_days_after_switch: a good run since date is recorded by then. days_after_new_release: the limit when the release watch saw a new release. After the last day the daily mail is red.",
+  "_exceptions": "Sources that no pass takes. Each needs reason, who, date and latest_days_after_switch: CI refuses an entry without them, and after T0 the daily mail is red for it. Days are counted from switch_date. good_run_days_after_switch: a good run since date is recorded by then. days_after_new_release: the limit when the release watch saw a new release. waits_for_release: true = the source needs a merge of a NEW release. A good run (no_change is one) ends the first two limits; then it waits without a latest day, as long as the release watch answers. The first merge (a run that ended as ok) starts good_run_days_after_switch again: by then the skip is removed. After the last day the daily mail is red.",
   "exceptions": {
     "unctad_tradefoodprocbycat": {
       "reason": "no run of it has finished, and the update reads the complete release at once. Needed, in this order: the release of the stored data recorded with the store, one good supervised run without a new release, then an update in parts",
@@ -82,9 +82,10 @@
       "days_after_new_release": 7
     },
     "unctad_biotrademerch": {
-      "reason": "no run of it has finished, and the update reads the complete release at once. Needed, in this order: the release of the stored data recorded with the store, one good supervised run without a new release, then an update in parts",
+      "reason": "No run of it has finished. Needed, in this order: (1) the release of the stored data is recorded with the store; (2) one supervised run without a new release ends as no_change; (3) at the next new release, one good supervised merge in parts, and its time is written down. Then a reviewed commit removes the skip. Step 2 alone does not remove it.",
       "who": "T0 plan, condition C13 and step S15; days accepted by the coordinator",
       "date": "2026-12-24",
+      "waits_for_release": true,
       "latest_days_after_switch": 45,
       "good_run_days_after_switch": 14,
       "days_after_new_release": 7

@@ -83,6 +83,73 @@ def test_a_source_that_no_program_asks_the_publisher_for_has_no_word_about_a_rel
     assert "release" not in _v("2027-01-03", "u", released="2026-12-23")[1]
 
 
+# ---- a source that waits for a release --------------------------------------------------------------------------------
+W = {**S, "exceptions": {"a": {**X, "waits_for_release": True}}}
+LATER = "2027-06-01"                                                   # far past the 45 days
+
+
+def _w(day, good=GOOD, released=None, ok_runs=(), held="day", settings=W):
+    held = day if held == "day" else held
+    return P.exception_verdict(settings, "a", _noon(day), True, good, released, None if ok_runs is None else list(ok_runs), held)
+
+
+def test_waiting_for_a_release_alone_is_never_red_and_is_said():
+    red, text = _w(LATER)
+    assert not red and "waits for the next release" in text and "TOO LATE" not in text and "latest day 2027" not in text
+    assert _v(LATER)[0] is True, "without the key the 45 days hold"
+
+
+def test_before_its_first_good_run_the_old_limits_hold():
+    for day, red in (("2027-01-15", False), ("2027-01-16", True)):
+        assert _w(day, good=None)[0] is red
+    assert "a good run is needed by 2027-01-15" in _w("2027-01-16", good=None)[1]
+
+
+def test_a_no_change_run_starts_no_clock_and_the_first_merge_does():
+    assert _w("2027-01-17")[0] is False and "removes the skip" not in _w("2027-01-17")[1], "GOOD is a no_change run, 15 days old"
+    runs = ["2027-03-01T10:00:00+00:00", "2027-03-20T10:00:00+00:00"]
+    for day, red in (("2027-03-15", False), ("2027-03-16", True)):
+        got, text = _w(day, good=runs[1], ok_runs=runs)
+        assert got is red and "first merge was good on 2027-03-01" in text and "by 2027-03-15" in text, text
+    old = _w(LATER, ok_runs=["2026-11-28T00:00:00+00:00"])
+    assert old[0] is False and "waits for the next release" in old[1], "a merge before the decision does not count"
+
+
+@pytest.mark.parametrize("day, red", [("2027-06-08", False), ("2027-06-09", True)])
+def test_a_new_release_ends_the_waiting_with_its_own_limit(day, red):
+    got, text = _w(day, released="2027-06-01", held=None)
+    assert got is red and "new release seen" in text and "waits for the next release" not in text, text
+
+
+def test_a_watch_that_does_not_answer_is_no_proof_that_it_only_waits():
+    for day, red in (("2027-06-08", False), ("2027-06-09", True)):
+        assert _w(day, held="2027-06-01")[0] is red, day
+    for kw in ({"held": None}, {"held": "?"}, {"ok_runs": None}):
+        red, text = _w(LATER, **kw)
+        assert red and "NOT KNOWN if it only waits" in text, kw
+
+
+@pytest.mark.parametrize("change", [{"waits_for_release": False}, {"waits_for_release": 1}, {"good_run_days_after_switch": None},
+                                    {"days_after_new_release": None}])
+def test_waits_for_release_is_true_with_both_numbers_or_it_is_refused(change):
+    x = {**W["exceptions"]["a"], **change}
+    assert "waits_for_release" in P.exception_fault(x) and P.exception_fault(W["exceptions"]["a"]) == ""
+    assert _w("2027-01-02", settings={**W, "exceptions": {"a": x}})[0] is True
+
+
+def test_the_runs_of_the_state_tell_a_merge_from_a_no_change(tmp_path, monkeypatch):
+    path = str(tmp_path / "state.db")
+    store = StateStore(path)
+    store.log_run("a", "_all", "no_change", obs=0)
+    assert sd.ok_run_times(path) == {} and sd.ok_run_times(str(tmp_path / "absent.db")) is None
+    store.log_run("a", "_all", "ok", obs=5)
+    assert list(sd.ok_run_times(path)) == ["a"] and len(sd.ok_run_times(path)["a"]) == 1
+    monkeypatch.setattr(P, "load_settings", lambda: W)
+    now, rows, held = _noon(LATER), [("a", "ok", None, GOOD)], {("a", "_all"): LATER}
+    for runs, word in (({}, "waits for the next release"), ({"a": ["2027-05-30T00:00:00+00:00"]}, "first merge was good"), (None, "NOT KNOWN")):
+        assert word in sd.exception_verdicts(ENTRIES[:1], rows, now, health.giant_skip_held, True, {}, runs, held)["a"][1], runs
+
+
 # ---- the file --------------------------------------------------------------------------------------------------------
 def test_the_real_file_has_a_day_for_each_source_that_no_pass_takes():
     s = P.load_settings()
@@ -95,6 +162,7 @@ def test_the_real_file_has_a_day_for_each_source_that_no_pass_takes():
         assert x["latest_days_after_switch"] <= accepted[k], k
     watched = {sid for sid, _uid in rw.PHASE1_UNITS}
     assert {k for k, x in s["exceptions"].items() if "days_after_new_release" in x} <= watched, "only what a program asks"
+    assert [k for k, x in s["exceptions"].items() if "waits_for_release" in x] == ["unctad_biotrademerch"]
 
 
 @pytest.mark.parametrize("key, value", [("reason", None), ("reason", " "), ("reason", 5), ("who", ""), ("date", "soon"),
@@ -177,6 +245,11 @@ def test_the_release_watch_gives_the_day_of_a_move_and_nothing_for_one_that_stan
     assert rw.digest_view(beat, stamped, None, set(), now, 2.0, 30.0)["moved"] == {(sid, uid): "2027-01-08"}
     assert rw.digest_view(beat, [(sid, uid, p1)], None, set(), now, 2.0, 30.0)["moved"] == {}
     assert rw.digest_view({"unreadable": "x"}, [], None, set(), now, 2.0, 30.0)["moved"] == {}
+    # held: the store has the newest release that the watch saw. No token of the store, or no beat = nothing is said
+    assert rw.digest_view(beat, stamped, None, set(), now, 2.0, 30.0)["held"] == {other: "2027-01-10"}
+    assert rw.digest_view(beat, [(sid, uid, p1)], None, set(), now, 2.0, 30.0)["held"] == {(sid, uid): "2027-01-10"}
+    assert rw.digest_view(beat, OSError("x"), None, set(), now, 2.0, 30.0)["held"] == {}
+    assert rw.digest_view({"unreadable": "x"}, [], None, set(), now, 2.0, 30.0)["held"] == {}
 
 
 # ---- the sentence that was false after T0 ----------------------------------------------------------------------------
