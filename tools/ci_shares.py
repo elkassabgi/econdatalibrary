@@ -179,6 +179,10 @@ class Recorder:
     def pytest_collection_finish(self, session):
         self.collected = [i.nodeid for i in session.items]
 
+    def pytest_collectreport(self, report):
+        if report.skipped:                                            # importorskip at the top: no test of the file has an id
+            self.skipped.append(f"{report.nodeid} (the whole file)")
+
     def pytest_runtest_logreport(self, report):
         self.seconds[report.nodeid.split("::")[0]] += report.duration
         if report.when == "teardown":                                 # the last report of a test

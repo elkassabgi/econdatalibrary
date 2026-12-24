@@ -123,6 +123,16 @@ def test_the_recorder_writes_what_pytest_really_did(pytester):
     assert list(doc["seconds"]) == ["test_x.py"]
 
 
+def test_a_file_that_skips_itself_is_named(pytester):
+    """No test of it has an id, so the count of the collection cannot show it."""
+    pytester.makepyfile(test_ok="def test_ok(): pass",
+                        test_gone="import pytest\npytest.importorskip('no_such_module_here')\ndef test_a(): pass")
+    out = pytester.path / "r.json"
+    pytester.runpytest_subprocess("-p", "tools.ci_shares", "--ci-shares-out", str(out))
+    doc = json.loads(out.read_text())
+    assert doc["collected"] == ["test_ok.py::test_ok"] and doc["skipped"] == ["test_gone.py (the whole file)"]
+
+
 @pytest.fixture(autouse=True)
 def _the_child_finds_tools(monkeypatch):
     monkeypatch.setenv("PYTHONPATH", ROOT)
