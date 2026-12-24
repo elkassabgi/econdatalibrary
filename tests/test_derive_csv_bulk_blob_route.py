@@ -293,6 +293,15 @@ def test_a_store_file_that_is_only_on_r2_refuses_the_campaign(run, capsys, optio
     assert e.value.code == 2 and store.put == {} and LIVE_HALF in capsys.readouterr().out
 
 
+def test_a_store_file_that_lands_on_r2_during_the_campaign_makes_no_proof(run):
+    class Late(Store):
+        def put_atomic(self, key, data):
+            super().put_atomic(key, data)
+            run.r2.extra = [LIVE_HALF]
+    store = Late()
+    assert run(store) == 1 and len(store.put) == 2 and run.cleared == []
+
+
 @pytest.mark.parametrize("option", [(), ("--allow-stale-mirror",)])
 def test_a_named_file_is_permitted_and_makes_no_proof(run, capsys, option):
     run.registry.write_text("- source_id: zzsrc\n  run_location: local\n", encoding="utf-8")

@@ -42,7 +42,7 @@ import urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from core import catalog_path, cutover                        # noqa: E402
+from core import catalog_path, csv_proof, cutover                        # noqa: E402
 
 
 def _prepare_process():
@@ -268,6 +268,7 @@ def main(sources):
         print(f"\n=== {src} ===", flush=True)
         if sync_parquet(client, src) is None:
             continue
+        csv_proof.refuse_missing([src], BUCKET, os.path.join(ROOT, "data", "clean_full"))   # the sync copies one file
 
         r = subprocess.run([sys.executable, "tools/catalog_complete.py", src],
                            capture_output=True, text=True, encoding="utf-8",

@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 
 ROOT = os.environ.get("ECONDL_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROOF_DIR = os.path.join(ROOT, "logs")
@@ -76,47 +77,149 @@ def _never_read(name: str, rel: str) -> bool:
             or (name == "eia" and rel.startswith("_meta/")))
 
 
-def _on_r2(s3, bucket: str, names, data_root: str):
-    """(key, is it a store file that a reader opens, its path on this desktop) for each R2 object of these folders."""
+def _is_read(name: str, rel: str) -> bool:
+    return f"/{rel}".endswith((".parquet", "/_split_map.json")) and not _never_read(name, rel)
+
+
+def _tops(data_root: str):
     root = os.path.abspath(data_root)
+    return ("clean_full", root), ("clean_grouped", os.path.join(os.path.dirname(root), "clean_grouped"))
+
+
+def _on_r2(s3, bucket: str, names, data_root: str):
+    """(key, is it a store file that a reader opens, its path on this desktop, ETag) for each R2 object of these folders."""
     for name in sorted(names):
-        for top, base in (("clean_full", root), ("clean_grouped", os.path.join(os.path.dirname(root), "clean_grouped"))):
+        for top, base in _tops(data_root):
             prefix = f"{top}/{name}/"
             for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-                for key in (o["Key"] for o in page.get("Contents", ())):
-                    rel = key[len(prefix):]
-                    read = key.endswith((".parquet", "/_split_map.json")) and not _never_read(name, rel)
-                    yield key, read, os.path.join(base, name, *rel.split("/"))
+                for o in page.get("Contents", ()):
+                    rel = o["Key"][len(prefix):]
+                    yield o["Key"], _is_read(name, rel), os.path.join(base, name, *rel.split("/")), o.get("ETag")
 
 
-def refuse_missing(names, bucket: str, data_root: str, permitted=()) -> list:
-    """Call it before a run that writes the CSVs of whole sources. A store file that is on R2 and not on this desktop ends
-    the run (exit 2): a CSV without its rows must never go out. A listing that fails ends it too.
+def _here(names, data_root: str):
+    """The same store files, as they are on this desktop."""
+    for name in names:
+        for _top, base in _tops(data_root):
+            for d, _subs, files in os.walk(os.path.join(base, name)):
+                for p in (os.path.join(d, f) for f in files):
+                    if _is_read(name, os.path.relpath(p, os.path.join(base, name)).replace(os.sep, "/")):
+                        yield p
 
+
+def refuse_missing(names, bucket: str, data_root: str, permitted=(), concerns=None) -> list:
+    """THE CHECK OF EVERY TOOL THAT WRITES THE CSVs OF A SOURCE, before its first upload. A store file that is on R2 and
+    not on this desktop ends the run (exit 2): a CSV without its rows must never go out. A listing that fails ends it too,
+    and so does one that shows no file for a folder that has some here.
+
+    names: the store folders (tests/test_csv_tools_need_all_files.py finds a tool that does not call this).
     permitted: the keys that the operator named with --missing-here-ok, one by one. They are returned, and such a run
-    makes no proof. After T0 the local files are the store, R2 is not asked, and nothing can be missing here."""
+    makes no proof. concerns: for a run over a part of the source, says of a key whether that part needs the file.
+    After T0 the local files are the store, R2 is not asked, and nothing can be missing here."""
     from core import cutover, r2_util                                  # noqa: PLC0415
     if cutover.is_cut_over():
         return []
+    count, gone = dict.fromkeys(names, 0), []
     try:
-        gone = [k for k, read, here in _on_r2(r2_util.client(), bucket, names, data_root)
-                if read and not os.path.exists(here)]
+        for key, read, here, _etag in _on_r2(r2_util.client(), bucket, count, data_root):
+            count[key.split("/")[1]] += read
+            if read and not os.path.exists(here) and (concerns is None or concerns(key)):
+                gone.append(key)
     except Exception as e:                                             # noqa: BLE001
         print(f"REFUSING: the store files on R2 could not be listed ({type(e).__name__}: {str(e)[:100]}), so nobody can say "
               f"that this desktop holds them all", flush=True)
         raise SystemExit(2) from e
+    for name, n in sorted(count.items()):
+        print(f"R2 lists {n:,} store file(s) for {name}", flush=True)
+    empty = [n for n, c in sorted(count.items()) if not c and concerns is None and any(_here([n], data_root))]
+    if empty:
+        print(f"REFUSING: R2 lists no store file for {', '.join(empty)}, but this desktop holds some. So the listing does not "
+              f"show what is missing here", flush=True)
+        raise SystemExit(2)
     named = [k for k in gone if k in permitted]
     for k in named:
         print(f"PERMITTED by {MISSING_OK} {k}: it is on R2 and not here. The CSVs can lack its rows, and this run makes no "
               f"proof.", flush=True)
     rest = [k for k in gone if k not in permitted]
     if rest:
-        print(f"REFUSING: {len(rest):,} store file(s) are on R2 and not on this desktop. A CSV would lack their rows. Copy "
-              f"them here first, or name a file that no CSV needs with {MISSING_OK} <key>:", flush=True)
+        print(f"REFUSING: {len(rest):,} store file(s) are on R2 and not on this desktop. If one is a current store file, a "
+              f"CSV would lack its rows: copy only a current store file. A file that was retired must not come back here: "
+              f"its old rows would go into the CSVs. Name such a file with {MISSING_OK} <key>, where the tool has that "
+              f"option. To remove it from R2 is a delete, and the owner decides that:", flush=True)
         for k in rest[:50]:
             print(f"    {k}", flush=True)
         raise SystemExit(2)
     return named
+
+
+def stems(want):
+    """concerns= for a tool whose --only names store files: is the key one of them (its live half too), or the split map,
+    which gives the ids of the parts?"""
+    return lambda key: os.path.splitext(key.rsplit("/", 1)[1])[0] in want or key.endswith("/_split_map.json")
+
+
+# Resolvers of their own that open a whole folder, or each file of it with this start (econdl._resolve).
+READS_FOLDER = {"bea": "", "ecb": "", "usda": "", "defillama": "tvl_protocol_shard"}
+# Resolvers that take another file, or another meaning of the id, when the file that it names is not here.
+_FALLS_BACK = ("census", "eia", "fhfa", "sec_edgar", "worldbank")
+
+
+def read_by(sid: str, keys, gone: str) -> bool:
+    """concerns= for a list of ids: would the CSV of `sid`, which reads the files `keys` here, also need `gone`?
+
+    Any other resolver opens one file by its name, and an id whose file is not here does not resolve: it is not written."""
+    from core import derive_csv                                        # noqa: F401, PLC0415 - it puts econdl on the path
+    from econdl import _resolve                                        # noqa: PLC0415
+    folder, _, fn = gone.rpartition("/")
+    live = folder.endswith(f"/{_resolve.LIVE_DIR}")
+    if live and f"{folder.rpartition('/')[0]}/{fn}" in keys:
+        return True
+    src = sid.split(":", 1)[0]
+    if gone.split("/")[1] != src:
+        return False
+    if fn == "_split_map.json":
+        return "#" in sid
+    if src == "fed_board" and sid.count(":") == 1:          # no flow in the id: a file that has the key too makes it ambiguous
+        return not live
+    if src in READS_FOLDER or src not in _resolve._RESOLVERS:
+        return fn.startswith(READS_FOLDER.get(src, ""))
+    if src in _FALLS_BACK and not live:
+        named = rf"(?<![A-Za-z0-9]){re.escape(os.path.splitext(fn)[0])}(?![A-Za-z0-9])"
+        return any(re.search(named, x) for x in (sid, sid.replace("/", "_").replace(":", "_")))
+    return False
+
+
+def stock(names, bucket: str, data_root: str, local: bool = False) -> tuple:
+    """The store files of these folders at the start of a run, for arrived(): R2's keys and ETags, or the local files
+    where they are the store. The last part is None when they could not be listed."""
+    from core import cutover, r2_util                                  # noqa: PLC0415
+    local, files = local or cutover.is_cut_over(), None
+    try:
+        files = dict.fromkeys(_here(names, data_root)) if local else {
+            k: etag for k, read, _p, etag in _on_r2(r2_util.client(), bucket, names, data_root) if read}
+    except Exception as e:                                             # noqa: BLE001 - arrived() then says no
+        print(f"the store files could not be listed ({type(e).__name__}: {str(e)[:100]})", flush=True)
+    return sorted(names), data_root, local, files
+
+
+def arrived(before: tuple, bucket: str, known=()) -> list:
+    """The store files that are new, or replaced, since stock(), without the `known` ones that moved() looks at. The run did
+    not read them, so it makes no proof."""
+    names, data_root, local, old = before
+    now = None if old is None else stock(names, bucket, data_root, local)[3]
+    if now is None:
+        out = [f"the store files of {', '.join(names)}, which could not be listed"]
+    else:
+        out = sorted(k for k, etag in now.items() if k not in known and (k not in old or old[k] != etag))
+    if out:
+        print(f"NOT COMPLETE: {len(out):,} store file(s) are new or not known since the start of this run, so it makes no "
+              f"proof: {', '.join(out[:20])}", flush=True)
+    return out
+
+
+class Checked(dict):
+    """{path: its version}, and the stock() of the folders before the comparison."""
+    stock: "tuple | None" = None
 
 
 def add_missing_ok(ap) -> None:
@@ -139,7 +242,7 @@ def unseen(paths, bucket: str, data_root: str, sources=()) -> list:
         s3 = r2_util.client()
         have = {derive_csv._store_key_for(p, data_root) for p in paths} - {None}
         listed = set()
-        for key, read, here in _on_r2(s3, bucket, {k.split("/")[1] for k in have} | set(sources), data_root):
+        for key, read, here, _etag in _on_r2(s3, bucket, {k.split("/")[1] for k in have} | set(sources), data_root):
             listed.add(key)
             if key in have or not read:
                 continue
@@ -169,9 +272,11 @@ def checked(paths, bucket: str, data_root: str, local: bool = False) -> "dict | 
     with `local` (the registry says run_location: local, and the operator said --allow-stale-mirror), the local file IS
     the store: its size and time are its version."""
     from core import cutover, derive_csv, r2_util                      # noqa: PLC0415
-    paths, got, bad = list(paths), {}, []
+    paths, got, bad = list(paths), Checked(), []
     try:
         local = local or cutover.is_cut_over()
+        keys = {derive_csv._store_key_for(p, data_root) for p in paths} - {None}
+        got.stock = stock({k.split("/")[1] for k in keys}, bucket, data_root, local)
         s3 = None if local else r2_util.client()
         for p in paths:
             if local:
@@ -198,7 +303,7 @@ def checked(paths, bucket: str, data_root: str, local: bool = False) -> "dict | 
 
 
 def moved(got: "dict | None", bucket: str) -> list:
-    """The files of checked() that a pass replaced during the run, here or on R2."""
+    """The files of checked() that a pass replaced during the run, here or on R2, and the store files that are new."""
     from core import r2_util                                           # noqa: PLC0415
     s3, out = None, []
     for p, (size, mtime, key, etag) in (got or {}).items():
@@ -214,6 +319,8 @@ def moved(got: "dict | None", bucket: str) -> list:
     if out:
         print(f"NOT COMPLETE: {', '.join(os.path.basename(p) for p in out[:20])} changed during the run. The CSVs that "
               f"were written from the older file can be OLDER THAN THE STORE: write them again.", flush=True)
+    if getattr(got, "stock", None):
+        out += arrived(got.stock, bucket, {key for _size, _mtime, key, _etag in got.values()})
     return out
 
 

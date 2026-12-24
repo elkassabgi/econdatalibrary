@@ -100,6 +100,125 @@ def test_a_file_that_is_missing_here_ends_the_run_unless_it_is_named(two, capsys
     assert capsys.readouterr().out.count("PERMITTED") == 2
 
 
+def test_the_refusal_does_not_advise_a_plain_copy(two, capsys):
+    """A retired file that comes back puts its old rows into the CSVs."""
+    _paths, etags, root = two
+    etags[KEY_C] = "0" * 32
+    with pytest.raises(SystemExit):
+        csv_proof.refuse_missing(["zz"], "b", root)
+    out = capsys.readouterr().out
+    assert "copy only a current store file" in out and "retired must not come back here" in out
+    assert "R2 lists 3 store file(s) for zz" in out
+
+
+def test_a_folder_that_r2_does_not_show_ends_the_run(two, capsys):
+    paths, etags, root = two
+    etags.clear()
+    etags["clean_full/zz/log.txt"] = "0" * 32
+    with pytest.raises(SystemExit) as e:
+        csv_proof.refuse_missing(["zz"], "b", root)
+    assert e.value.code == 2 and "R2 lists 0 store file(s) for zz" in capsys.readouterr().out
+    for p in paths:
+        os.remove(p)
+    assert csv_proof.refuse_missing(["zz"], "b", root) == [], "nothing here and nothing there"
+
+
+def test_a_run_over_a_part_needs_only_the_files_of_that_part(two):
+    _paths, etags, root = two
+    etags["clean_full/zz/_live/A.parquet"] = etags[KEY_C] = "0" * 32
+    assert csv_proof.refuse_missing(["zz"], "b", root, concerns=csv_proof.stems({"B"})) == []
+    for want in ("A", "C"):
+        with pytest.raises(SystemExit):
+            csv_proof.refuse_missing(["zz"], "b", root, concerns=csv_proof.stems({want}))
+    etags["clean_full/zz/_split_map.json"] = "0" * 32
+    with pytest.raises(SystemExit):
+        csv_proof.refuse_missing(["zz"], "b", root, concerns=csv_proof.stems({"B"}))
+
+
+@pytest.mark.parametrize("sid,reads,gone,needs", [
+    ("bls:X", "clean_full/bls/A.parquet", "clean_full/bls/_live/A.parquet", True),
+    ("bls:X", "clean_full/bls/A.parquet", "clean_full/bls/_live/B.parquet", False),
+    ("bls:X", "clean_full/bls/A.parquet", "clean_full/bls/B.parquet", False),
+    ("zz:X", "clean_full/zz/A.parquet", "clean_full/zz/B.parquet", True),               # the generic resolver
+    ("zz:X", "clean_full/zz/A.parquet", "clean_full/other/B.parquet", False),
+    ("usda:X", "clean_full/usda/a.parquet", "clean_full/usda/b.parquet", True),
+    ("defillama:protocol_tvl:x", "clean_full/defillama/tvl_protocol_shard0.parquet",
+     "clean_full/defillama/tvl_protocol_shard1.parquet", True),
+    ("defillama:tvl:total", "clean_full/defillama/chains_tvl.parquet", "clean_full/defillama/pools.parquet", False),
+    ("eia:AEO.2025.X", "clean_full/eia/AEO.parquet", "clean_full/eia/AEO.2025.parquet", True),
+    ("eia:AEO.2025.X", "clean_full/eia/AEO.2025.parquet", "clean_full/eia/AEO.202.parquet", False),
+    ("sec_edgar:a:b", "clean_grouped/sec_edgar/a_b.parquet", "clean_full/sec_edgar/a_b.parquet", True),
+    ("fed_board:K.B", "clean_full/fed_board/H15.parquet", "clean_full/fed_board/CP.parquet", True),
+    ("fed_board:H15:K.B", "clean_full/fed_board/H15.parquet", "clean_full/fed_board/CP.parquet", False),
+    ("istat:F#P", "clean_full/istat/F.parquet", "clean_full/istat/_split_map.json", True),
+    ("istat:F", "clean_full/istat/F.parquet", "clean_full/istat/_split_map.json", False)])
+def test_which_ids_read_a_missing_file(sid, reads, gone, needs):
+    assert csv_proof.read_by(sid, {reads}, gone) is needs
+
+
+def test_the_resolvers_that_read_a_folder_are_named():
+    """A new resolver that opens more than one file must be in READS_FOLDER, or a list of its ids is not refused."""
+    import inspect
+
+    from core import derive_csv                                      # noqa: F401 - it puts econdl on the path
+    from econdl import _resolve
+    many = {src for src, fn in _resolve._RESOLVERS.items()
+            if any(x in inspect.getsource(fn) for x in ("glob.glob(", "os.path.isdir("))}
+    # fed_board looks at all its files only for an id without a flow: read_by() names that case
+    assert many == set(csv_proof.READS_FOLDER) | {"fed_board"}
+
+
+@pytest.mark.parametrize("where", ["R2", "local", "after T0"])
+@pytest.mark.parametrize("name,counts", [("C.parquet", True), ("_live/A.parquet", True), ("log.txt", False)])
+def test_a_store_file_that_comes_during_the_run_is_no_proof(two, tmp_path, where, name, counts):
+    paths, etags, root = two
+    if where == "after T0":
+        (tmp_path / "CUTOVER").write_text("t0")
+    got = csv_proof.checked(paths, "b", root, local=where == "local")
+    assert got and csv_proof.moved(got, "b") == []
+    if where == "R2":
+        etags[f"clean_full/zz/{name}"] = "0" * 32
+    else:
+        p = os.path.join(root, "zz", *name.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"new")
+    assert bool(csv_proof.moved(got, "b")) is counts
+
+
+def test_a_file_that_was_not_read_and_is_replaced_during_the_run_is_no_proof(two, monkeypatch):
+    paths, etags, root = two
+    monkeypatch.setattr(type(r2_util.client()), "paginate", lambda self, Bucket, Prefix: [
+        {"Contents": [{"Key": k, "ETag": v} for k, v in etags.items() if k.startswith(Prefix)]}])
+    got = csv_proof.checked(paths[:1], "b", root)
+    assert got and csv_proof.moved(got, "b") == []
+    etags["clean_full/zz/B.parquet"] = "0" * 32
+    assert csv_proof.moved(got, "b") == ["clean_full/zz/B.parquet"]
+
+
+def test_after_t0_the_new_files_are_looked_for_here(two, tmp_path, monkeypatch):
+    paths, _etags, root = two
+    (tmp_path / "CUTOVER").write_text("t0")
+    monkeypatch.setattr(r2_util, "client", lambda *a, **k: pytest.fail("R2 asked after T0"))
+    before = csv_proof.stock(["zz"], "b", root)
+    assert csv_proof.arrived(before, "b") == []
+    new = os.path.join(root, "zz", "C.parquet")
+    os.rename(paths[0], new)
+    assert csv_proof.arrived(before, "b") == [new]
+
+
+@pytest.mark.parametrize("when", ["start", "end"])
+def test_a_listing_that_fails_at_the_start_or_the_end_is_no_proof(two, monkeypatch, when):
+    def none(*a, **k):
+        raise RuntimeError("planted")
+    real = r2_util.client
+    if when == "start":
+        monkeypatch.setattr(r2_util, "client", none)
+    before = csv_proof.stock(["zz"], "b", two[2])
+    monkeypatch.setattr(r2_util, "client", real if when == "start" else none)
+    assert csv_proof.arrived(before, "b")
+
+
 @pytest.mark.parametrize("state", ["today", "after T0"])
 def test_a_missing_file_ends_the_run_only_before_t0(two, tmp_path, monkeypatch, state):
     _paths, etags, root = two
