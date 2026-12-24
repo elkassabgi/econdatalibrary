@@ -5206,9 +5206,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             _begin_unit_turn_end(res)
             if not dry:
                 _settle_csv_batch(unit, res, store, _queued_before)
-            _csv_step = _should_derive_csvs(status, getattr(res, "changed_keys", None)) and not dry \
-                and not _served_by_lane(unit.source_id)
-            if _csv_step:
+            _csv_step = False
+            if _should_derive_csvs(status, getattr(res, "changed_keys", None)) and not dry and not _served_by_lane(unit.source_id):
+                _csv_step = True
                 # HARD FENCE around the WHOLE csv phase (2026-08-18): abs's
                 # post-merge phase ran 115 silent minutes past every soft budget
                 # (run 32054925848) until the 285-min step kill destroyed the
