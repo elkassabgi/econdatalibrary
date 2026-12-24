@@ -186,7 +186,7 @@ def update(unit, since) -> Result:
                 tally.structural_unit(
                     f"{fname}: {len(body):,}-byte body parsed 0 rows")
             else:
-                tally.empty_unit(f"{fname}: empty body")
+                tally.missing_unit(SOURCE, fname, "an empty file", held=before > 0)
             continue
 
         all_keys.extend(k)

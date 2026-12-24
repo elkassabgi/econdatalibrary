@@ -765,11 +765,13 @@ def update(unit, since) -> Result:
                         f"{sv}: {n_body:,}-row body parsed to 0 usable rows")
                 else:
                     # Genuinely empty file body (rare) — honest no-data sub-unit.
-                    tally.empty_unit(f"{sv}: empty file body")
+                    held = blob.exists(path) and blob.row_count(path) > 0
+                    tally.missing_unit(SOURCE, sv, "BLS served an empty file", held)
                     cannot[sv] = "BLS served an empty file"
                 # Do NOT advance vintage on structural; advance on a real empty body
-                # so we don't re-parse the same empty file forever.
-                if n_body == 0 and vintage is not None:
+                # so we don't re-parse the same empty file forever - but never for a survey of
+                # which we hold rows: that is a fault of the file, and it is asked again.
+                if n_body == 0 and vintage is not None and not held:
                     vintages[sv] = vintage
                 continue
 

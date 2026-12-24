@@ -366,8 +366,9 @@ def update(unit, since) -> Result:
             else:
                 tally.empty_unit()
         else:
-            # 200 with the empty-HTML stub / no new periods — legitimately empty.
-            tally.empty_unit()
+            # The empty-HTML stub, or a 404. With a stored value the request began at or before its day, so a healthy
+            # answer has at least that value: then it is a named fault. Without one it is legitimately empty.
+            tally.missing_unit(SOURCE, label, "no value for the days that we asked, and we hold the first of them", held=last is not None)
         time.sleep(0.5)
 
     # Second site of the same defect. last_by_series holds ISO STRINGS (see the cursor loop

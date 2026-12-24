@@ -24,6 +24,7 @@ import os
 import sys
 import time
 
+from . import answers
 from . import ask_again
 from . import blob as _store_files
 from . import config
@@ -5325,7 +5326,11 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 begin_cursor_report()
                 begin_change_report()
                 unrecorded.begin(unit.source_id, unit.unit_id)
-                res = strat.run(unit, since=sane_since((us or {}).get("last_obs_date")))
+                with answers.watch(unit.source_id) as _seen:
+                    res = strat.run(unit, since=sane_since((us or {}).get("last_obs_date")))
+            if not dry and not _window_stop_no_progress(unit, res):
+                _wrote = change_report()
+                _seen.judge(unit, res, bool(_wrote["revised_rows"] or _wrote["added"] or res.merged_rows))
             _late = _settle_changed_set(unit, res)
             # NO_STAMP (strategies/base.py): the fetcher asks that THIS pass store no vintage at all (ons_uk's
             # capped rotation still owes datasets). It never reaches the state, nor the owed-rederive rows

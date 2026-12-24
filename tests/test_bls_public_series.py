@@ -482,3 +482,12 @@ def test_the_owed_mark_takes_a_function_and_calls_it_only_without_a_mark(tmp_pat
             m.debt(lambda w=wrong: w)
     m.save(O.OWED, {"a"})
     assert m.debt(rows(7))[:2] == (True, {"a"}) and calls == [5, 0]
+
+
+def test_an_empty_file_of_a_survey_that_we_hold_is_named_and_asked_again(settled):
+    settled.odd["ca"] = ""
+    settled.ver["ca"] += 1
+    assert settled.turn()[0] == "partial" and "ca: BLS served an empty file, stored rows kept" in _last_error(settled)
+    assert settled.turn()[0] == "partial" and settled.reads == ["ca"], "the stamp was not stored"
+    del settled.odd["ca"]
+    assert settled.turn()[0] == "no_change" and settled.reads == ["ca"]
