@@ -2612,6 +2612,11 @@ _CSV_RETRY_CAP = 20_000
 # Sources whose store a separate rebuild job owns while it runs: source_id -> updater/writer_lock name.
 _REGION_LOCKS = {"usda": "usda_writer"}
 
+# Sources whose FETCHER renders every served CSV itself, in one batch (updater/usda_csv_batch.py). Neither drain may
+# take their queued ids: per id usda runs ~0.094 ids/s, and it stores gzip over objects that are plain (R1206,
+# R2299). A queued id here is an old row; the batch makes its CSV current and tools/clear_usda_retries.py clears it.
+_BATCH_SERVED = frozenset({"usda"})
+
 
 def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, skip=None, cap=None) -> dict:
     """Drain the csv retry queue for one unit, bounded per run (the rules are at the call site in run_once).
@@ -2653,6 +2658,14 @@ def _drain_csv_retry_queue(unit, blob, store, deadline_ts=None, id_gate=None, sk
             _summary["region_locked"] = {"lock": _REGION_LOCKS[unit.source_id], "pid": _held.get("pid"),
                                          "what": _held.get("what"), "unverified": _held.get("unverified")}
             return _summary
+    if unit.source_id in _BATCH_SERVED:
+        _n = store.csv_retry_sources().get(unit.source_id, (0, None))[0]
+        if _n:
+            print(f"[orchestrator] {unit.source_id}: csv retry queue {_n:,} -> none attempted, its CSVs are rendered "
+                  f"in one batch by the fetcher - clear proven rows with tools/clear_{unit.source_id}_retries.py",
+                  flush=True)
+        _summary["queued"] = _summary["still_queued"] = _n
+        return _summary
     _retry_rows = store.csv_retries(unit.source_id)
     # Purge rows that are not catalog ids BEFORE spending budget on them —
     # raw store keys (the old crash path's residue) fail every attempt by
@@ -3132,9 +3145,10 @@ def _drain_leftover_retries(candidates: dict, blob, store, route=None) -> list:
               f"{sum(n for n, _ in have.values()):,} parked id(s) of {len(have)} no_change/NOT DUE/BUDGET SKIPPED source(s) not "
               f"drained on this pass (a runner holds only the files its own pass wrote)", flush=True)
         return done
-    lane = sorted(s for s in have if _served_by_lane(s))
+    lane = sorted(s for s in have if _served_by_lane(s) or s in _BATCH_SERVED)
     if lane:
-        print(f"[orchestrator] csv retry drain: served_by lane, never drained here: {', '.join(lane)}", flush=True)
+        print(f"[orchestrator] csv retry drain: served by a lane or a batch of their own, never drained here: "
+              f"{', '.join(lane)}", flush=True)
     day = _drain_rotation_day()
     # the candidates (lanes left out) in RING order from the UTC day's pointer (the block comment above); the ring is
     # the sources THIS pass could drain (review AR-285 F2)
