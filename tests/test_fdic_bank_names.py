@@ -55,6 +55,7 @@ def test_a_bank_that_is_not_in_the_list_keeps_its_name_in_the_catalogue(run):
 
 def test_the_loader_asks_the_list_for_fields_that_it_has():
     assert {"NAME", "STNAME"} <= set(ingest_fdic.INST_FIELDS) and "INSTNAME" not in ingest_fdic.INST_FIELDS
+    assert {"NAME", "PSTALP"} <= set(ingest_fdic.FAIL_FIELDS) and "INSTNAME" not in ingest_fdic.FAIL_FIELDS
 
 
 def test_an_empty_name_is_no_name(tmp_path):
