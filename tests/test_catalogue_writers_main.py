@@ -755,7 +755,7 @@ def _unlocked_write_opens(tree) -> list:
     bad = []
 
     def walk(n, locked):
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.GeneratorExp)):
             locked = False                                     # its body can run after the lock is let go
         if isinstance(n, ast.With):
             for i in n.items:
@@ -770,6 +770,32 @@ def _unlocked_write_opens(tree) -> list:
             walk(c, locked)
     walk(tree, False)
     return bad
+
+
+PLAIN_IMPORTS = ("from __future__ import annotations", "from core import catalog_path, no_values")
+
+
+def _unplain_catalogue_use(tree) -> list:
+    """Lines where the file could open the catalogue in a form that the rules above do not read: an import other than
+    PLAIN_IMPORTS at module level, a use of the name catalog_path other than a direct call of connect_path or write_session,
+    or a connect_path call without a literal write=True or write=False, or with `**`."""
+    top, called = {id(s) for s in tree.body}, set()
+    bad = []
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Import, ast.ImportFrom)) and not (id(n) in top and ast.unparse(n) in PLAIN_IMPORTS):
+            bad.append(n.lineno)
+        if isinstance(n, ast.arg) and n.arg == "catalog_path":
+            bad.append(n.lineno)
+        if isinstance(n, ast.Call) and ast.unparse(n.func) == "catalog_path.write_session" and not (n.args or n.keywords):
+            called.add(id(n.func.value))
+        if isinstance(n, ast.Call) and ast.unparse(n.func) == "catalog_path.connect_path":
+            called.add(id(n.func.value))
+            write = [k.value for k in n.keywords if k.arg == "write"]
+            if any(k.arg is None for k in n.keywords) or not (
+                    len(write) == 1 and isinstance(write[0], ast.Constant) and isinstance(write[0].value, bool)):
+                bad.append(n.lineno)
+    bad += [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "catalog_path" and id(n) not in called]
+    return sorted(set(bad))
 
 
 def _imports_module(tree, rel) -> bool:
@@ -794,6 +820,7 @@ def test_the_lock_inside_function_set_and_its_form():
         assert block is None and _only_definitions(tree), f"{rel} does something when it is loaded or run"
         assert any(_is_write_open(n) for n in ast.walk(tree)), f"{rel}: no write open found"
         assert _unlocked_write_opens(tree) == [], f"{rel}: a write open outside write_session()"
+        assert _unplain_catalogue_use(tree) == [], f"{rel}: a form of open that these rules do not read"
 
 
 def test_the_lock_inside_function_importers_are_the_permitted_ones():
@@ -809,9 +836,30 @@ def test_the_lock_inside_function_rules_can_fail():
     for code, line in ((good + "    d = " + op, 4), (good + "def g(p):\n    d = " + op, 5), ("c = " + op, 1),
                        ("def f(p):\n" + lock + "        def g():\n            return " + op, 4),
                        ("def f(p):\n" + lock + "        g = lambda: " + op, 3),
+                       ("def f(p):\n" + lock + "        return (catalog_path.connect_path(x, write=True) for x in p)\n", 3),
                        ("def f(p):\n    with other():\n        c = " + op, 3),
                        ("def f(p):\n    with catalog_path.connect(write=True) as c, catalog_path.write_session():\n        pass\n", 2)):
         assert _unlocked_write_opens(ast.parse(code)) == [line], code
+    head = "\n".join(PLAIN_IMPORTS) + "\n"                       # lines 1 and 2; the planted code starts at line 3
+    assert _unplain_catalogue_use(ast.parse(head + good + "        r = catalog_path.connect_path(p, write=False)\n")) == []
+    for code, lines in (("opener = catalog_path.connect_path\nopener(p, write=True)\n", [3]),
+                        ("cp = catalog_path\ncp.connect_path(p, write=True)\n", [3]),
+                        ("import core.catalog_path as cp\ncp.connect_path(p, write=True)\n", [3]),
+                        ("from core import catalog_path as cp\ncp.connect_path(p, write=True)\n", [3]),
+                        ("from core.catalog_path import connect_path\nconnect_path(p, write=True)\n", [3]),
+                        ("run(catalog_path.connect_path, p)\n", [3]),
+                        ("import functools\nfunctools.partial(catalog_path.connect_path, write=True)(p)\n", [3, 4]),
+                        ("catalog_path.connect_path(p, **options)\n", [3]),
+                        ("catalog_path.connect_path(p, write=False, **options)\n", [3]),
+                        ("catalog_path.connect_path(p)\n", [3]),
+                        ("catalog_path.connect_path(p, write=w)\n", [3]),
+                        ("catalog_path.connect(write=True)\n", [3]),
+                        ("import sqlite3\nsqlite3.connect(p)\n", [3]),
+                        ("import sqlite3 as s\ns.connect(p)\n", [3]),
+                        ("from sqlite3 import connect as c\nc(p)\n", [3]),
+                        ("def f(p):\n    from core import catalog_path, no_values\n", [4]),
+                        ("def f(catalog_path):\n    pass\n", [3])):
+        assert _unplain_catalogue_use(ast.parse(head + code)) == lines, code
     assert _only_definitions(ast.parse('"""doc"""\nimport os\nN = 3\ndef f():\n    os.remove("x")\n'))
     for code in ("f()\n", "X = open('x')\n", "if __name__ == '__main__':\n    main()\n", "for i in ():\n    pass\n",
                  "def f(x=open('x')):\n    pass\n"):

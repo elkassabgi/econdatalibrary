@@ -673,17 +673,22 @@ def test_a_loss_that_never_happened_leaves_no_record(store, monkeypatch, allow):
     assert bea.update(None, None).withdrawn_numbers is None, "killed before the merge, and BEA has the numbers again"
 
 
-def test_a_refused_merge_leaves_no_record(store, monkeypatch):
+@pytest.mark.parametrize("error, on_record", [("DefinitiveError", 0), ("ValueError", 0), ("RuntimeError", 1)])
+def test_a_refused_merge_leaves_no_record(store, monkeypatch, error, on_record):
+    """The merge refuses with DefinitiveError or ValueError: nothing was published. After any other error it may have
+    published, so the loss stays on record, without "merged"."""
+    from updater.errors import DefinitiveError
+    kind = {"DefinitiveError": DefinitiveError, "ValueError": ValueError, "RuntimeError": RuntimeError}[error]
     keys = _many(store, 1000, 3.0)
     _marks(monkeypatch, keys, 3, 3.0)
 
     def refuse(*a, **k):
-        raise RuntimeError("shrink guard")
+        raise kind("shrink guard")
     monkeypatch.setattr(bea.merge, "merge_and_write", refuse)
-    with pytest.raises(Exception):
+    with pytest.raises(DefinitiveError, match="shrink guard"):
         bea.update(None, None)
-    import json
-    assert json.loads((store / bea.GROUP_STATE).read_text())["NIPA/T1.parquet"]["emptied"] == []
+    left = json.loads((store / bea.GROUP_STATE).read_text(encoding="utf-8"))["NIPA/T1.parquet"]["emptied"]
+    assert [x["merged"] for x in left] == [False] * on_record
 
 
 @pytest.mark.parametrize("bad", [
