@@ -691,6 +691,73 @@ def test_a_refused_merge_leaves_no_record(store, monkeypatch, error, on_record):
     assert [x["merged"] for x in left] == [False] * on_record
 
 
+@pytest.mark.parametrize("value", [3.0, 0.0])
+@pytest.mark.parametrize("written", [False, True])
+def test_a_loss_is_reported_only_when_the_merge_is_known_to_be_done(store, monkeypatch, tmp_path, written, value):
+    """The merge raises an error that is no refusal, before or after its write. The next pass cannot fetch the group, so it
+    does not know what happened and reports nothing. The pass after it knows, and the loss is reported once."""
+    from updater import state as S
+    from updater.errors import DefinitiveError
+    keys = _many(store, 1000, value)
+    _marks(monkeypatch, keys, 3, value)
+    real = bea.merge.merge_and_write
+
+    def stop(*a, **k):
+        if written:
+            real(*a, **k)
+        raise RuntimeError("planted")
+    with monkeypatch.context() as m:
+        m.setattr(bea.merge, "merge_and_write", stop)
+        with pytest.raises(DefinitiveError, match="planted"):
+            bea.update(None, None)
+    p = store / bea.GROUP_STATE
+    st = json.loads(p.read_text(encoding="utf-8"))
+    kept, = st["NIPA/T1.parquet"]["emptied"]
+    assert kept["merged"] is False
+    first = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).isoformat(timespec="seconds")
+    kept["noted_utc"] = first                                       # the passes of this test run within one second
+    p.write_text(json.dumps(st), encoding="utf-8")
+
+    db = S.StateStore(str(tmp_path / "state.db"))
+    try:
+        with monkeypatch.context() as m:
+            def down(*a, **k):
+                raise ConnectionError("down")
+            m.setattr(ig, "fetch_table_freq", down)
+            res = bea.update(None, None)
+        assert res.status == "partial" and "fetch failed" in res.error
+        assert res.withdrawn_numbers is None, "it is not known if the numbers are gone"
+        for _ in range(2):                                          # the second one changes nothing more
+            loss, = bea.update(None, None).withdrawn_numbers
+            assert loss["merged"] is True and (loss["cells"], loss["zeros"]) == ((3, 0) if value else (0, 3))
+            assert (loss["noted_utc"] == first) == written, "the time of the merge that was done"
+            db.note_values_withdrawn("bea", [loss])
+        assert db.db.execute("SELECT count(*) FROM values_withdrawn").fetchone()[0] == 1
+    finally:
+        db.close()
+    assert sum(r[2] is None for r in _rows(store)) == 3
+
+
+@pytest.mark.parametrize("written", [False, True])
+def test_a_loss_of_zeros_only_is_settled_by_a_look_at_the_store(store, monkeypatch, written):
+    """The next answer has no mark any more: only the stored cell can say if the merge was done."""
+    keys = _many(store, 1000, 0.0)
+    _marks(monkeypatch, keys, 3, 0.0)
+    real = bea.merge.merge_and_write
+
+    def die(*a, **k):
+        if written:
+            real(*a, **k)
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(bea.merge, "merge_and_write", die)
+        with pytest.raises(KeyboardInterrupt):
+            bea.update(None, None)
+    _marks(monkeypatch, keys, 0, 0.0)
+    got = bea.update(None, None).withdrawn_numbers
+    assert [(x["zeros"], x["merged"]) for x in got or []] == ([(3, True)] if written else [])
+
+
 @pytest.mark.parametrize("bad", [
     {"group": "NIPA/*.parquet"}, {"group": "Regional/CAINC5S.parquet"}, {"cells": 0}, {"cells": True},
     {"cells": "300"}, {"cells_sha256": None}, {"cells_sha256": "abc"}, {"reason_quote": "short"}, {"reason_quote": "<the verbatim text goes here>"},

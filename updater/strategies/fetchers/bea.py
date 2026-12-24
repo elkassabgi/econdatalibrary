@@ -319,7 +319,8 @@ def _withdrawals(today, path=None) -> tuple:
 def _emptied(path, tbl) -> dict:
     """What a merge of `tbl` does to stored numbers: covered = stored numbers other than 0 at a (key, date) of the answer;
     zeros and nonzero = the stored zeros and the other numbers that the answer marks as empty; sample = a few of the
-    latter; sha256 = the hash of all of the latter (None without one), see bea_withdrawals.yaml."""
+    latter; sha256 = the hash of all of the latter (None without one), see bea_withdrawals.yaml; zero_cell = one of the
+    zeros (None without one)."""
     import hashlib                                                   # noqa: PLC0415
     import duckdb                                                    # noqa: PLC0415
     copy = blob.local_copy(path)
@@ -335,9 +336,10 @@ def _emptied(path, tbl) -> dict:
                 f"bool_and(a.value IS NULL) AS gone FROM read_parquet('{f}') s JOIN answer a "
                 f"ON s.series_key = a.series_key AND s.obs_date = a.obs_date "
                 f"WHERE s.value IS NOT NULL GROUP BY 1, 2")
-            covered, zeros, nonzero = con.execute(
+            covered, zeros, nonzero, zero_cell = con.execute(
                 "SELECT count(*) FILTER (WHERE old <> 0), count(*) FILTER (WHERE gone AND old = 0), "
-                "count(*) FILTER (WHERE gone AND old <> 0) FROM hit").fetchone()
+                "count(*) FILTER (WHERE gone AND old <> 0), "
+                "min(k || ' ' || CAST(d AS VARCHAR)) FILTER (WHERE gone AND old = 0) FROM hit").fetchone()
             cells = sorted(f"{k} {d}" for k, d in con.execute(
                 "SELECT k, d FROM hit WHERE gone AND old <> 0").fetchall())
         finally:
@@ -349,6 +351,7 @@ def _emptied(path, tbl) -> dict:
             except OSError:
                 pass
     return {"covered": int(covered), "zeros": int(zeros), "nonzero": int(nonzero), "sample": cells[:5],
+            "zero_cell": zero_cell,
             "sha256": hashlib.sha256("\n".join(cells).encode("utf-8")).hexdigest() if cells else None}
 
 
@@ -690,7 +693,7 @@ def update(unit, since) -> Result:
                 for x in g["emptied"]:
                     if x.get("merged") or (x["sha256"], x["zeros"]) == now_lost:
                         kept.append(x)
-                    elif not x["sample"] or _is_empty(path, x["sample"][0]):
+                    elif _is_empty(path, x["sample"][0] if x["sample"] else x["zero_cell"]):
                         kept.append({**x, "merged": True})
             except Exception as e:                           # noqa: BLE001
                 raise_if_unit_timeout(e)
@@ -732,6 +735,7 @@ def update(unit, since) -> Result:
             # one takes its place.
             loss = {"noted_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "cells": lost["nonzero"],
                     "zeros": lost["zeros"], "covered": lost["covered"], "sample": lost["sample"], "sha256": lost["sha256"],
+                    "zero_cell": lost["zero_cell"],
                     "by_entry": over, "merged": False,
                     "allowed_by": (f"accepted by a person as withdrawn ({allowed['by']}, {allowed['acked']}, "
                                    f"bea_withdrawals.yaml)" if over else "within the limit, no person looked")}
@@ -833,14 +837,15 @@ def update(unit, since) -> Result:
     if changed and res.status == "no_change":                # keys of an earlier pass only; run_once derives none then
         res.status = "ok"
     res.build_receipt = pass_id                              # recorded only after the CSVs of `changed` are booked
-    # EVERY accepted loss that GROUP_STATE still holds, not this pass's alone: a pass that ends in an exception returns no
-    # result, and the next one then brings its losses. The state table keeps one row for each (group, time).
+    # EVERY loss that GROUP_STATE still holds and that is known to be MERGED, not this pass's alone: a pass that ends in an
+    # exception returns no result, and the next one then brings its losses. A record without "merged" says nothing yet: the
+    # next pass that gets an answer for the group settles it (above). The state table keeps one row for each (group, time).
     oldest = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=EMPTIED_KEPT_DAYS)).isoformat(timespec="seconds")
     losses = []
     for rel, g in gstate.items():
         if isinstance(g, dict) and g.get("emptied"):
             g["emptied"] = [x for x in g["emptied"] if x["noted_utc"] >= oldest]
-            losses += [{"group": rel, **x} for x in g["emptied"]]
+            losses += [{"group": rel, **x} for x in g["emptied"] if x.get("merged")]
     res.withdrawn_numbers = losses or None
     if no_value:
         # ONE summary line in the run log. NOT appended to res.error (review R1116): the digest never
