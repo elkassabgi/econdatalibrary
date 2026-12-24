@@ -247,8 +247,8 @@ def test_the_check_goes_on_while_something_is_waited_for(rig):
     r.wait("UP")
     _write(os.path.join(r.work, "instances.json"), "broken")
     r.mode("blue", "empty")
-    _until(lambda: not osv.listening(r.ports["router"]))
-    assert "checks in a row failed" in r.log()
+    _until(lambda: "3 checks in a row failed" in r.log())    # written when all programs are stopped, the router first
+    assert not osv.listening(r.ports["router"])
 
 
 def test_waiting_for_long_asks_for_attention(rig):
