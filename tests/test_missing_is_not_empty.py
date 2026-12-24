@@ -248,6 +248,37 @@ def test_ssb(here, monkeypatch, ended):
     assert "Aa1: " in res.error and "Aa0" not in res.error, "a refused query is never an ended table"
 
 
+def test_ssb_a_403_stays_as_the_fetcher_decided(here, monkeypatch):
+    """SSB answers 403 when a query is too large. _post_data prints and counts it; it is no lost table."""
+    from updater.strategies.fetchers import ssb as m
+    d = here(m)
+    _store(d / "grp_Aa.parquet", ["SSB:Aa1:x"])
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: [{"id": "Aa1"}])
+    monkeypatch.setattr(m, "_group_of", lambda tid: tid[:2])
+    monkeypatch.setattr(m, "_get_meta", lambda sess, tid: {
+        "variables": [{"code": "Tid", "time": True, "values": ["2024", "2025"]}]})
+    posted = []
+
+    def _post(sess, tid, body):
+        posted.append(tid)
+        sess.forbidden.append(tid)
+    monkeypatch.setattr(m, "_post_data", _post)
+    res = m.update(UNIT, None)
+    assert posted == ["Aa1"] and res.status == "no_change", res.error
+
+
+def test_ssb_asks_only_the_group_with_the_lost_table_again(here, monkeypatch):
+    from updater.strategies.fetchers import ssb as m
+    d, asked = here(m), []
+    _store(d / "grp_Aa.parquet", ["SSB:Aa0:x"])
+    _store(d / "grp_Bb.parquet", ["SSB:Bb0:x"])
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: [{"id": "Aa0"}, {"id": "Bb0"}])
+    monkeypatch.setattr(m, "_group_of", lambda tid: tid[:2])
+    monkeypatch.setattr(m, "_get_meta", lambda sess, tid: asked.append(tid) or (
+        {"variables": [{"code": "Tid", "time": True, "values": ["1990"]}]} if tid == "Bb0" else None))
+    assert _passes(m, asked) == [["Aa0", "Bb0"], ["Aa0"], ["Aa0"]]
+
+
 # The PxWeb sources. Two tables are held: one has no metadata any more, one refuses the query. A third was never stored.
 # Where the source stops when every table of a whole pass is empty, a fourth (BUSY) times out, so the pass is not that.
 META = {"variables": [{"code": "C", "values": ["x"]}, {"code": "Tid", "values": ["2000", "2001"], "time": True}]}
@@ -557,6 +588,75 @@ def test_worldbank_wdi_a_merge_that_raises_leaves_every_indicator_owed(here, mon
         assert sorted(asked) == ["A", "B"], "nothing was stored, so nothing is done"
 
 
+def _after_a_refused_merge(run, m, monkeypatch, asked):
+    """The budget lets a pass ask two things, and the merge refuses their rows. What does a full pass ask then?"""
+    def _refuse(*a, **k):
+        raise DefinitiveError("pretend the guard refused")
+    monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(2))
+    with monkeypatch.context() as mp, pytest.raises(DefinitiveError):
+        mp.setattr(m.merge, "merge_and_write", _refuse)
+        run()
+    assert len(asked) == 2, asked
+    asked.clear()
+    monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(99))
+    run()
+    return sorted(asked)
+
+
+def test_worldbank_wdi_a_refused_merge_of_a_part_of_the_list_marks_nothing(here, monkeypatch):
+    from updater.strategies.fetchers import worldbank_wdi as m
+    here(m)
+    asked = []
+    monkeypatch.setattr(m, "_country_map", lambda: {})
+    monkeypatch.setattr(m, "_list_indicators", lambda: ["A", "B", "C"])
+    monkeypatch.setattr(m, "_get_json", lambda url, params: asked.append(url.rsplit("/", 1)[1]) or [
+        {"pages": 1}, [{"value": 3.0, "countryiso3code": "FRA", "date": "2024"}]])
+    assert _after_a_refused_merge(lambda: m.update(UNIT, None), m, monkeypatch, asked) == ["A", "B", "C"]
+
+
+def test_who_a_refused_merge_of_a_part_of_the_list_marks_nothing(here, monkeypatch):
+    from updater.strategies.fetchers import _who_base as m
+    here(m)
+    asked = []
+    monkeypatch.setattr(m, "_published_indicators", lambda source_id, prefix: ["A", "B", "C"])
+    monkeypatch.setattr(m, "_get", lambda url: asked.append(url[-1]) or {"value": [
+        {"IndicatorCode": url[-1], "SpatialDim": "FRA", "TimeDim": 2024, "NumericValue": 3.0}]})
+    assert _after_a_refused_merge(lambda: m.run("who_sdg", "WHO_SDG"), m, monkeypatch, asked) == ["A", "B", "C"]
+
+
+def test_unhcr_a_refused_merge_of_a_part_of_the_grid_marks_nothing(here, monkeypatch):
+    from updater.strategies.fetchers import unhcr as m
+    d, asked = here(m), []
+    year = dt.date.today().year
+    monkeypatch.setattr(m, "ENDPOINTS", ("population", "idmc"))
+    monkeypatch.setattr(m, "LOOKBACK_YEARS", 0)
+    _store(d / m.PARQUET, ["population:refugees:FRA:DEU"], [dt.date(year - 1, 12, 31)])
+    monkeypatch.setattr(m, "_get_json", lambda sess, url: asked.append(url) or {"maxPages": 1, "items": [
+        {"year": int(url.rsplit("=", 1)[1]), "coo_iso": "FRA", "coa_iso": "DEU", "refugees": 5}]})
+    assert len(_after_a_refused_merge(lambda: m.update(UNIT, None), m, monkeypatch, asked)) == 4
+
+
+def test_damodaran_a_refused_merge_marks_nothing(here, monkeypatch):
+    """a is lost. After two passes it would be quarantined, and b and c would rest though no row of them is stored."""
+    from updater.strategies.fetchers import damodaran as m
+    d, asked = here(m), []
+    _store(d / "damodaran.parquet", ["DAMODARAN:a:x:US"])
+    monkeypatch.setattr(m, "_ingest_mod", lambda: types.SimpleNamespace(
+        ANNUAL_DATASETS=[(n, f"http://x/{n}.xlsx", "country") for n in ("a", "b", "c")],
+        parse_dataset=lambda data, ds, url, sheets: ([f"DAMODARAN:{ds}:x:US"], [dt.date(2026, 1, 1)], [2.0])))
+    monkeypatch.setattr(m.requests, "get", lambda url, **k: asked.append(url[9]) or (
+        _answer(404) if "/a." in url else _answer(200, b"x" * 2000)))
+
+    def _refuse(*a, **k):
+        raise DefinitiveError("pretend the guard refused")
+    monkeypatch.setattr(m.merge, "merge_and_write", _refuse)
+    for _ in range(3):
+        asked.clear()
+        with pytest.raises(DefinitiveError):
+            m.update(UNIT, None)
+        assert asked == ["a", "b", "c"]
+
+
 def test_unhcr_passes_share_one_cycle(here, monkeypatch):
     from updater.strategies.fetchers import unhcr as m
     d, asked = here(m), []
@@ -574,6 +674,34 @@ def test_unhcr_passes_share_one_cycle(here, monkeypatch):
     gone = f"population {year - 1}"
     assert _passes(m, asked) == [sorted([gone, f"population {year}", f"idmc {year - 1}"]),
                                  sorted([gone, f"idmc {year}"]), [gone]]
+
+
+def test_who_a_pass_that_the_budget_stopped_is_not_ok(here, monkeypatch):
+    from updater.strategies.fetchers import _who_base as m
+    here(m)
+    monkeypatch.setattr(m, "_published_indicators", lambda source_id, prefix: ["A", "B", "C"])
+    monkeypatch.setattr(m, "_get", lambda url: {"value": [
+        {"IndicatorCode": url[-1], "SpatialDim": "FRA", "TimeDim": 2024, "NumericValue": 3.0}]})
+    monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(2))
+    res = m.run("who_sdg", "WHO_SDG")
+    assert res.status == "partial" and "1 deferred by budget" in res.error, res.error
+    assert m.run("who_sdg", "WHO_SDG").status == "ok"
+
+
+def test_unhcr_a_pass_that_the_budget_stopped_is_not_ok(here, monkeypatch):
+    """Nothing fails. The pass reached 2 of 4, and an `ok` would make the other two wait a year."""
+    from updater.strategies.fetchers import unhcr as m
+    d = here(m)
+    year = dt.date.today().year
+    monkeypatch.setattr(m, "ENDPOINTS", ("population", "idmc"))
+    monkeypatch.setattr(m, "LOOKBACK_YEARS", 0)
+    _store(d / m.PARQUET, ["population:refugees:FRA:DEU"], [dt.date(year - 1, 12, 31)])
+    monkeypatch.setattr(m, "_get_json", lambda sess, url: {"maxPages": 1, "items": [
+        {"year": int(url.rsplit("=", 1)[1]), "coo_iso": "FRA", "coa_iso": "DEU", "refugees": 5}]})
+    monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(2))
+    res = m.update(UNIT, None)
+    assert res.status == "partial" and "2 deferred by budget" in res.error, res.error
+    assert m.update(UNIT, None).status == "ok", "the second pass reached the other two"
 
 
 def _two_groups(m, monkeypatch, d, gone):
@@ -648,6 +776,22 @@ def test_statfin_a_first_part_of_a_cycle_where_everything_is_missing(here, monke
             m.update(UNIT, None)
     else:
         assert m.update(UNIT, None).status == "partial"
+
+
+def test_statfin_a_later_part_of_a_cycle_where_everything_is_missing_is_no_outage(here, monkeypatch):
+    """aaa was well in the first pass. The second reaches only bbb, with 11 missing tables, and the budget stops it."""
+    from updater.strategies.fetchers import statfin as m
+    d = here(m)
+    paths = ["aaa/1a.px"] + [f"bbb/{i}b.px" for i in range(11)] + ["ccc/1c.px"]
+    for s in ("aaa", "bbb", "ccc"):
+        _store(d / f"{s}.parquet", [p.replace("/", ":") + ":C=x" for p in paths if p.startswith(s)])
+    monkeypatch.setattr(m, "_session", lambda: None)
+    monkeypatch.setattr(m, "_crawl_catalog", lambda sess: [{"path": p} for p in paths])
+    monkeypatch.setattr(m, "_query_table", lambda sess, path, since: ([], "missing" if "bbb" in path else "empty"))
+    monkeypatch.setattr(m, "Deadline", lambda minutes=None: _deadline(1))
+    assert m.update(UNIT, None).status == "partial"
+    res = m.update(UNIT, None)
+    assert res.status == "partial" and "11/11 sub-unit(s)" in res.error, res.error
 
 
 # ---- a cloud runner has no _catalog.json: a table that left the publisher's list is asked all the same ----------------
