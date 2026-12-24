@@ -471,10 +471,10 @@ sources:
     terms_url: "https://www.ksh.hu/copyright_hungarian_central_statistical_office"
     attribution: "Source: KSH Hungarian Central Statistical Office (Hungarian Central Statistical Office / H"
   maddison:
-    name: "Maddison Project Database (Groningen)"
+    name: "Maddison Project Database 2023 (Groningen)"
     license: cc-by-4.0
     terms_url: "https://www.rug.nl/ggdc/historicaldevelopment/maddison/releases/maddison-project-database-2023?lang=en"
-    attribution: "Source: Maddison Project Database (Groningen)"
+    attribution: "Source: Maddison Project Database, version 2023, by Jutta Bolt and Jan Luiten van Zanden (CC BY 4.0)"
   nasa_giss:
     name: "NASA GISS (Goddard Institute for Space Studies) — GISTEMP Surface Temperature Analysis (v4"
     license: us-public-domain

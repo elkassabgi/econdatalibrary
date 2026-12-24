@@ -3484,47 +3484,45 @@ sources:
   strategy: bulk_snapshot_if_changed
   strategy_reason: Single static historical XLSX behind a hardcoded URL with no date param; correct refresh is re-download+rebuild
     only when a new edition ships, gated on the file's vintage signal. NOTE the honest expectation here is no_change
-    essentially forever - mpd2020 has not moved since 2020 and the next release will be a NEW file - so the gate must key on
-    the publisher's own validator, never on a clock.
-  fetcher_verified: 2026-07-30 - primary URL validator measured STABLE (two HEADs 15s apart, identical ETag
-    W/"69d3b691-...-33.36;1605281601766", Last-Modified Fri 13 Nov 2020 15:33:21 GMT, Content-Length 1,764,793). The
-    dataverse.nl mirror returns 403 to us and is deliberately NOT part of the vintage - hashing a 403 yields a stable token
-    that means nothing. Parse EXTRACTED from main() into ingest_maddison.parse_xlsx so fetcher and ingest share ONE parser;
-    it reproduces the store exactly (36,905 obs / 338 series parsed vs 36,905 rows on disk).
+    until a new edition ships, and that will be a NEW file - so the gate must key on the publisher's own validator, never
+    on a clock. Edition 2023 is HELD in the fetcher until it is taken by hand after T0 (MADDISON_ADOPT_EDITION=2023);
+    until then every pass answers no_change and the store keeps edition 2020.
+  fetcher_verified: 2026-12-24 - edition 2023 (Dataverse file 421302, SHA-1 1480521f602fbd5df64e108867ac971caa00ed1a,
+    4,903,804 bytes) replaces edition 2020 under the same 338 ids; 39,241 obs in sheet "Full data" (counted from the
+    file, no Python), once it is taken by hand after T0. A GET works on dataverse.nl, a HEAD answers 403. One parser, ingest_maddison.parse_xlsx.
   cadence: irregular
   refresh_cost: fast
   out_dir: maddison
   review: true
   adapter:
-    vintage_signal: HEAD Last-Modified / Content-Length on the mpd2020.xlsx primary URL (and the Dataverse datafile/421302
-      2023 fallback); re-download+overwrite only when the header changes.
+    vintage_signal: SHA-1 and size of datafile 421302 (edition 2023) from the dataverse.nl file API; re-download+overwrite
+      only when they change.
     since_param: n/a
-    out_paths_note: 'Single file data/clean_full/maddison/maddison.parquet (~208KB), skip-if-exists. NOTE: a separate ingester
+    out_paths_note: 'Single file data/clean_full/maddison/maddison.parquet (~208KB), overwritten whole. NOTE: a separate ingester
       jobs/ingest_ggdc.py also produces Maddison output to its own path — keep the two from colliding.'
-    rate_note: No API key (CC BY 4.0, direct XLSX), 300s timeout. Writes nothing if both URLs fail.
+    rate_note: No API key (CC BY 4.0, direct XLSX), 300s timeout. Writes nothing if the download fails.
     key_env: none
     confidence: medium
-    open_question: The 2020 primary URL is preferred over the newer 2023 Dataverse edition, so refresh keeps the OLDER edition
-      unless URLS is reordered — should we flip the priority / add the 2023 (or later mpd2025) edition as primary so the vintage
-      check tracks the newest release?
+    open_question: A new edition is a NEW Dataverse file id that this source cannot see by itself; look at the GGDC releases
+      page once a year.
   matrix:
     refresh_mechanism:
     - overwrite-single-file
     force_refresh_procedure:
-    - 'From D:\research\econfindatalibrary: `Remove-Item data\clean_full\maddison\maddison.parquet -Force`, then `python.exe
-      jobs\ingest_maddison.py`. For a newer edition (e.g. mpd2025), first add its URL at the top of URLS (lines 21-24). No
+    - 'Never delete the parquet. After T0: run jobs/ingest_maddison.py; it loads nothing and prints the one command that
+      takes the edition again and derives all 338 CSVs. That command may be repeated. For a newer edition first change EDITION and DATAVERSE_FILE there. No
       API key. (Note: a separate, more elaborate Maddison ingester also exists in jobs/ingest_ggdc.py — ingest_maddison()/ingest_maddison2023()
       — writing to its own output; this standalone script is independent.)'
     incremental_path:
     - 'Not feasible / pointless: a single historical XLSX with no per-obs API and an essentially fixed back-series. Correct
       refresh is full overwrite when a new edition ships. No since=last_obs delta to build.'
     keys_or_blockers:
-    - No API key (CC BY 4.0, direct XLSX). 300s timeout, stream=True but reads r.content fully. Risk that rug.nl mpd2020 URL
-      or the Dataverse datafile id changes; if both fail it writes nothing ('could not download from any URL').
+    - No API key (CC BY 4.0, direct XLSX). 300s timeout, stream=True but reads r.content fully. Risk that the Dataverse
+      datafile id changes; then it writes nothing.
     storage_layout:
     - single parquet data/clean_full/maddison/maddison.parquet (~208KB; schema series_key:string {variable}:{ISO3}, obs_date:date32
-      (Dec-31), value:float64, zstd). Skip-if-exists guard at lines 40-42; one XLSX download (first working URL) then one
-      write (lines 133-138).
+      (Dec-31), value:float64, zstd). One XLSX download, SHA-1 checked, then one overwrite of the file. The sidecar
+      _workbook_vintage.json names the stored edition.
 - source_id: nasa_giss
   live: true
   scripts:

@@ -8,20 +8,16 @@ No API key required (direct XLSX download).
 Variables: gdppc (real GDP per capita, 2011 USD PPP), pop (population, thousands),
            cgdppc (current GDP per capita), rgdpnapc (national-accounts per capita)
 
-Run: python jobs/ingest_maddison.py
+This file loads nothing: it holds the edition, its URL and the parser for updater/strategies/fetchers/maddison.py.
 """
 from __future__ import annotations
-import datetime as dt, io, os, time
-import pyarrow as pa, pyarrow.parquet as pq
-import requests
+import datetime as dt, io, math, time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
-OUT  = os.path.join(ROOT, "data", "clean_full", "maddison")
-# mpd2023 not yet on main site; use 2020 (most complete) + Dataverse 2023 as fallback
-URLS = [
-    "https://www.rug.nl/ggdc/historicaldevelopment/maddison/data/mpd2020.xlsx",
-    "https://dataverse.nl/api/access/datafile/421302",   # Maddison 2023 on Dataverse.nl
-]
+# ONE edition, named. No fallback to another edition: two editions must never mix under one id
+# (until 2026-12-24 the 2020 workbook came first here, and the ids carried the 2020 edition).
+EDITION = "2023"
+DATAVERSE_FILE = "421302"                                # mpd2023_web.xlsx
+URLS = [f"https://dataverse.nl/api/access/datafile/{DATAVERSE_FILE}"]
 UA   = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 
 _enc = "utf-8"
@@ -66,8 +62,9 @@ def parse_xlsx(content, log=log):
         year_col = next((i for i, h in enumerate(headers)
                          if h in ("year", "yr")), None)
 
-        if year_col is None:
-            log(f"  Skipping sheet '{sheet_name}': no year column")
+        # A country code is required too: a sheet without one would file every column under "WLD".
+        if year_col is None or country_col is None:
+            log(f"  Skipping sheet '{sheet_name}': no year or no country code column")
             continue
 
         skip_cols = {country_col, year_col}
@@ -89,8 +86,9 @@ def parse_xlsx(content, log=log):
             except (ValueError, TypeError, OverflowError):
                 continue
 
-            iso = (str(row[country_col]).strip()[:20] if country_col is not None
-                   and row[country_col] is not None else "WLD")
+            if row[country_col] is None:
+                continue
+            iso = str(row[country_col]).strip()[:20]
 
             for col_idx, col_name in val_cols:
                 v_raw = row[col_idx]
@@ -99,6 +97,8 @@ def parse_xlsx(content, log=log):
                 try:
                     v = float(v_raw)
                 except (ValueError, TypeError):
+                    continue
+                if not math.isfinite(v):
                     continue
                 all_keys.append(f"{col_name}:{iso}")
                 all_dates.append(d)
@@ -109,48 +109,25 @@ def parse_xlsx(content, log=log):
     return all_keys, all_dates, all_vals
 
 
-def main():
-    os.makedirs(OUT, exist_ok=True)
-    out_path = os.path.join(OUT, "maddison.parquet")
-    if os.path.exists(out_path):
-        n = pq.read_metadata(out_path).num_rows
-        log(f"Already done: {n:,} rows"); return
+# The one place that holds the whole command. The launcher sets the self-hosted backend, the folder and the Python, takes
+# the pass lock and has a hard stop. Its -Only takes maddison after T0 only (updater/pass_plan.py of the T0 tree).
+ADOPT_COMMAND = (f"$env:MADDISON_ADOPT_EDITION='{EDITION}'; "
+                 r"try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "
+                 r"'E:\research\econfindatalibrary\tools\run_local_heavy.ps1' -Only maddison -Force; "
+                 '"exit code $LASTEXITCODE" } finally { Remove-Item Env:MADDISON_ADOPT_EDITION }')
+REFUSAL = ("REFUSED: jobs/ingest_maddison.py loads nothing any more; nothing was read or written. It would write an edition "
+           "without the SHA-1 check, without the sidecar that names the edition, and around the hold until T0. "
+           "To take the edition, after T0 only, in PowerShell:\n" + ADOPT_COMMAND + "\n"
+           "An exit code 0 is no proof: a failed download and a refused write give 0 too. The proof is in the new "
+           "logs/local_heavy_updater_*.log: '338 series changed', and status ok for maddison in the table at its end. "
+           "With any other status, or without that log, the edition is not taken: run the command again.")
 
-    content = None
-    for url in URLS:
-        log(f"Trying {url}")
-        try:
-            r = requests.get(url, headers=UA, timeout=300, stream=True)
-            if r.status_code == 200:
-                content = r.content
-                log(f"Downloaded {len(content):,} bytes from {url}")
-                break
-            else:
-                log(f"HTTP {r.status_code}: {url}")
-        except Exception as e:
-            log(f"ERR: {e}")
-    if not content:
-        log("ERROR: could not download from any URL"); return
 
-    log(f"Parsing XLSX ({len(content):,} bytes)...")
-
-    try:
-        all_keys, all_dates, all_vals = parse_xlsx(content)
-    except Exception as e:
-        log(f"XLSX parse error: {e}"); return
-
-    if not all_vals:
-        log("0 observations"); return
-
-    tbl = pa.table({
-        "series_key": pa.array(all_keys,  pa.string()),
-        "obs_date":   pa.array(all_dates, pa.date32()),
-        "value":      pa.array(all_vals,  pa.float64()),
-    })
-    pq.write_table(tbl, out_path, compression="zstd")
-    n = pq.read_metadata(out_path).num_rows
-    log(f"DONE: {n:,} Maddison Project observations")
+def main() -> int:
+    """Refuse. This module now gives the edition, its URL and the one parser to updater/strategies/fetchers/maddison.py."""
+    log(REFUSAL)
+    return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
