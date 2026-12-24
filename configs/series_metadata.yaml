@@ -228,7 +228,7 @@ sources:
   ember:
     citation_short: "Ember."
     citation_long: >-
-      Ember (electricity data). Retrieved from https://ember-energy.org. Compiled and
+      Ember (electricity data, global release files). Retrieved from https://ember-energy.org. Compiled and
       redistributed by the Elkassabgi Data Library.
   defillama:
     citation_short: "DefiLlama."

@@ -109,3 +109,16 @@ entries:
       today: code 58 is the added school, the school that had code 58 has code 59, and so on to 251, which is 252 now.
       Codes 0 to 57 are the same. If you kept an older file, do not join it with the new one by school code.
     link: https://px.hagstofa.is/pxen/pxweb/en/Samfelag/Samfelag__skolamal__2_grunnskolastig__0_gsNemendur/SKO02102.px
+  - date: 2026-11-02
+    sources: [ember]
+    status: handled
+    change: >-
+      Ember stopped its yearly and monthly long-format electricity files and gives new release files in their place.
+      The new files begin earlier for some countries, and many of their values are not the same as in the old
+      files. Ember now names the emissions as CO2 equivalent (CO2e).
+    effect: >-
+      Our 60 Ember series stood still at the data of July 2026. They now follow the global release files, which Ember
+      names as the replacement. Series ids and download addresses stay the same. The yearly series of China and
+      India now begin in 1985, those of Germany in 1990. Many older values changed, most of all in the monthly series
+      of the World and the EU: please download saved files again.
+    link: https://storage.googleapis.com/emb-prod-bkt-publicdata/public-downloads/monthly_full_release_long_format.csv
