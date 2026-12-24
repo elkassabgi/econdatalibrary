@@ -236,7 +236,7 @@ def test_the_mail_names_the_file_in_red(tmp_path, monkeypatch, capsys):
     assert "border-left:4px solid #b91c1c" in box
 
 
-def test_the_mail_is_silent_without_damage(tmp_path, monkeypatch, capsys):
+def test_the_mail_is_silent_without_damage(tmp_path, monkeypatch, capsys, healthy_values):
     _write_state(tmp_path, [("bls", "ok", 3, None, 1, None), ("abs", "partial", 10, NOTE, 1, None)])
     _gate(tmp_path, monkeypatch, capsys)
     sent = _send(tmp_path, monkeypatch, capsys, run_status="success")

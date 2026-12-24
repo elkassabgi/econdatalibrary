@@ -666,7 +666,7 @@ def test_the_mail_is_red_only_after_two_turns(notes, tmp_path):
     assert any("paused/_all" in x for x in wait) and not any("paused" in x for x in red)
 
 
-def test_the_morning_mail_shows_both(notes, tmp_path, monkeypatch, capsys):
+def test_the_morning_mail_shows_both(notes, tmp_path, monkeypatch, capsys, healthy_values):
     from tests.test_digest_in_progress import NOTE, _gate, _send, _write_state
     from updater.state import StateStore
     _write_state(tmp_path, [("bls", "ok", 3, None, 1, None), ("abs", "partial", 10, NOTE, 1, None)])
