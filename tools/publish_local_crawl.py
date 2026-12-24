@@ -623,8 +623,9 @@ class Publisher:
 
     def before_release(self, stamp: str | None, written: float, rows: int, rule: str) -> str:
         """cbs_nl: the release time, when the crawl of the file can have begun before it. The crawler of before rule 2026-12-24 took a
-        table in the hours in which CBS was still loading it, and noted the new version. The begin is an estimate on the safe side:
-        900 values a second (a page of 10,000 rows with one figure each took at most 11 s)."""
+        table in the hours in which CBS was still loading it, and noted the new version. The begin is an estimate: 900 values a second
+        (a page of 10,000 rows with one figure each took at most 11 s). A crawl that was stopped and went on from its checkpoint began
+        earlier than that, and is not seen here; the check for doubled keys finds only a part of them."""
         if self.source != "cbs_nl" or not stamp or rule >= "2026-12-24":
             return ""
         from jobs.ingest_cbs_nl import not_released                   # noqa: PLC0415
