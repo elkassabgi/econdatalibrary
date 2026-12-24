@@ -87,11 +87,17 @@ def test_a_code_that_does_not_answer_harms_no_other_one(wb, monkeypatch, what):
     assert len(wb.asked) <= 14, wb.asked
 
 
-def test_a_bad_code_that_we_hold_is_named(wb):
+@pytest.mark.parametrize("what", ["bad", "silent"])
+def test_a_code_that_we_hold_and_that_gives_nothing_is_asked_alone(wb, what):
     wb.run()
-    wb.bad = {"I.004"}
+    setattr(wb, what, {"I.004"})
     res = wb.run()
-    assert res.status == "partial" and "I.004" in res.error and len(wb.rows) == 23 * 9, "the stored rows stay"
+    assert (("I.004",), 1) in wb.asked
+    assert len(wb.rows) == 23 * 9, "the stored rows stay"
+    if what == "bad":
+        assert res.status == "partial" and "I.004" in res.error
+    else:
+        assert res.status == "no_change", "an answer without rows is a quiet indicator, as before the batches"
 
 
 def _short(codes, page, a):
