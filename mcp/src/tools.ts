@@ -241,6 +241,9 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
                             f: { from?: string; to?: string; geo?: string } & FileOf): Promise<Read> {
     const warn = new Warnings(), src = id.split(":")[0];
     const answer = (a: ToolResult): Read => ({ kind: "answer", answer: warn.on(a) });
+    // csvUrl leaves them out without a year: the whole table would come, without a word
+    if (!f.year && (f.month || f.piece)) return answer(fail(`${tool}: month and piece need year. No data was read.`));
+    if (f.year && (f.from || f.to)) return answer(fail(`${tool}: use year, or date_from and date_to, not both. No data was read.`));
     const clock = startClock();
     // metadata first (free): citation, license, coverage. Best effort: the data call decides success.
     let meta: SeriesMeta | null = null;

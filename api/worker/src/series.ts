@@ -65,7 +65,7 @@ import {
 import type { FilterOpts, Primed } from "./csvStream.ts";
 import { isGated } from "./denylist.ts";
 import { noPublishedValues, noValuesDetail } from "./noValues.ts";
-import { YEAR_PARAMS, chooseFile, hasYearFiles, yearWindow } from "./yearFiles.ts";
+import { PART_HEADER, YEAR_PARAMS, chooseFile, hasYearFiles, yearWindow } from "./yearFiles.ts";
 import { GEO_PROJECTION_SOURCES, geoAlias, normalizeGeoParam, filterGeoRows } from "./geoProjection.ts";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -113,7 +113,7 @@ function objectKey(seriesId: string): string {
 // with the bytes" mechanism and it is REQUIRED for the sources we re-host by
 // permission (KOF, UN Comtrade, WHR, IEP). The header is built from the same
 // catalog source/licence rows the metadata endpoint uses — one source of truth.
-async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Promise<string> {
+async function citationHeader(seriesId: string, series: SeriesRow, env: Env, part?: string): Promise<string> {
   const source = sourceOf(seriesId);
   const src = await env.CATALOG.prepare(SELECT_SOURCE).bind(source).first<SourceRow>();
   const licId = series.license_id ?? src?.license_id ?? null;
@@ -164,6 +164,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
     "#  By downloading from the Elkassabgi Data Library you agreed to cite this source.\n" +
     "#\n" +
     row("Series", `${series.title ?? seriesId}  [${seriesId}]`) +
+    row("Part", part) +
     row("Source", src?.attribution?.replace(/^\s*source:\s*/i, "")) +
     licLine +
     // IDB written permission (2026-07-15) requires "a clear, permanent link
@@ -193,12 +194,12 @@ export async function handleSeriesCsv(
   seriesId: string, url: URL, env: Env, ctx?: ExecutionContext,
   onDone?: (bytes: number, ok: boolean) => Promise<void>,
 ): Promise<Response> {
-  const served = { id: seriesId };
-  return withDataWarning(await readSeriesCsv(served, url, env, ctx, onDone), served.id);
+  const served: { id: string; part?: string } = { id: seriesId };
+  return withDataWarning(await readSeriesCsv(served, url, env, ctx, onDone), served.id, served.part ? [[PART_HEADER, served.part]] : []);
 }
 
 async function readSeriesCsv(
-  served: { id: string }, url: URL, env: Env, ctx?: ExecutionContext,
+  served: { id: string; part?: string }, url: URL, env: Env, ctx?: ExecutionContext,
   onDone?: (bytes: number, ok: boolean) => Promise<void>,
 ): Promise<Response> {
   let seriesId = served.id;
@@ -302,11 +303,13 @@ async function readSeriesCsv(
 
   // 3c) a table that is given in one file for each year (src/yearFiles.ts); for each other table `year` is a date window.
   let key = objectKey(seriesId), self = `/v1/series/${encodeURIComponent(seriesId)}.csv`;
+  let part: string | undefined;                      // set when the answer is a part of a table in years
   let gone: Response | null = null;                  // the answer when the chosen year file is not in the store
   if (hasYearFiles(series)) {
     const file = await chooseFile(seriesId, url, from, to, env);
     if (file instanceof Response) return file;
-    ({ key, url: self, from, to, gone } = file);
+    ({ key, url: self, from, to, part, gone } = file);
+    served.part = part;
   } else if (!nativeOnly) {
     const window = yearWindow(url, from, to);
     if (window instanceof Response) return window;
@@ -346,7 +349,7 @@ async function readSeriesCsv(
   //     still 502 / the geo 404 names real alternatives.
   if (obj.size >= STREAM_MIN_BYTES) {
     return streamLarge(obj, gzipped, seriesId, requestedId, series, env,
-                       { from, to, geo: geoFilter, allowAnyHeader: nativeOnly, key, url: self },
+                       { from, to, geo: geoFilter, allowAnyHeader: nativeOnly, key, url: self, part },
                        geoRequested, bare0, ctx, onDone);
   }
 
@@ -406,7 +409,7 @@ async function readSeriesCsv(
     ? `# Projection: rows for geo=${geoFilter} of grouped series ${seriesId}` +
       (requestedId !== seriesId ? ` (requested as ${requestedId})` : "") + "\n"
     : "";
-  return csv((await citationHeader(seriesId, series, env)) + note + filtered, rule);
+  return csv((await citationHeader(seriesId, series, env, part)) + note + filtered, rule);
 }
 
 /** Serve a large object without holding it (csvStream.ts; ledger R579/R582/R585).
@@ -631,7 +634,7 @@ export async function streamLarge(
     ? `# Projection: rows for geo=${opts.geo} of grouped series ${seriesId}` +
       (requestedId !== seriesId ? ` (requested as ${requestedId})` : "") + "\n"
     : "";
-  const prefix = (bare ? "" : (await citationHeader(seriesId, series, env)) + note) + CSV_HEADER + "\n";
+  const prefix = (bare ? "" : (await citationHeader(seriesId, series, env, opts.part)) + note) + CSV_HEADER + "\n";
   const { readable, writable } = identityPipe();
   const writer = writable.getWriter();
   const run = (async () => {

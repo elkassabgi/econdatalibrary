@@ -575,6 +575,15 @@ test("a table in years: the chosen file is asked for, and the answer says that i
     assert.deepEqual([q.get("year"), q.get("month"), q.get("piece"), q.get("raw")], ["2024", "01", "2", "1"]);
   }
 });
+test("month and piece without a year are refused before any request, also with dates beside a year", async () => {
+  const calls = stub(seriesRoutes("scb:T", () => { throw new Error("must not be asked"); }, () => json(IN_YEARS)));
+  for (const a of [{ month: "03" }, { piece: 2 }]) for (const tool of ["get_econ_series", "check_econ_series_values"]) {
+    const r = await call(tool, { series_id: "scb:T", ...a }, KEY);
+    assert.ok(r.isError && /month and piece need year\. No data was read/.test(r.text), r.text);
+  }
+  assert.match((await call("get_econ_series", { series_id: "scb:T", year: "2024", date_from: "2024-02-01" }, KEY)).text, /use year, or date_from and date_to, not both/);
+  assert.equal(calls.length, 0);
+});
 test("a table in years: the refusal of the data call is relayed when the metadata could not be read", async () => {
   stub(seriesRoutes("scb:T", () => json({ error: "table_in_years", detail: YEARS_NOTE, files: YEARS.slice(0, 1) }, 400), () => json({}, 500)));
   const r = await call("get_econ_series", { series_id: "scb:T" }, KEY);

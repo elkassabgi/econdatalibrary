@@ -146,5 +146,5 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
     out.data_mark = out.data_mark ? `${out.data_mark}; ${YEAR_MARK}` : YEAR_MARK;
   }
 
-  return json(out);
+  return out.error ? json(out, 502, { "cache-control": "no-store" }) : json(out);
 }

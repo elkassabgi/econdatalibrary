@@ -109,10 +109,11 @@ export function bundleWarning(source: string, ids: string[]): { data_warning?: s
   return { ...(data_warning ? { data_warning } : {}), ...(part.length ? { series_warnings: part } : {}), ...(notes.length ? { series_notes: notes } : {}) };
 }
 
-/** The same answer; a 200 CSV of a series with a warning or a note also carries it as a response header. */
-export function withDataWarning(resp: Response, id: string): Response {
+/** The same answer; a 200 CSV of a series with a warning or a note also carries it as a response header. `more`: other headers
+ *  that the page of another site must be able to read. */
+export function withDataWarning(resp: Response, id: string, more: [string, string][] = []): Response {
   if (resp.status !== 200) return resp;
-  const said = [[DATA_WARNING_HEADER, dataWarning(id)], [DATA_NOTE_HEADER, seriesNote(id).data_note]].filter((x): x is [string, string] => !!x[1]);
+  const said = [[DATA_WARNING_HEADER, dataWarning(id)], [DATA_NOTE_HEADER, seriesNote(id).data_note], ...more].filter((x): x is [string, string] => !!x[1]);
   for (const [name, w] of said) resp.headers.set(name, w);
   if (said.length) resp.headers.set("access-control-expose-headers", said.map((x) => x[0]).join(", "));
   return resp;

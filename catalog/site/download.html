@@ -702,7 +702,7 @@ async function downloadSelected(){
       btn.textContent=`Downloading ${i+1}/${ids.length}…`;
       try{ const csv=await fetchCsv(ids[i]); ok++; manifest.push(ids[i]+',ok');
         if(zip) zip.file(ids[i].replace(/[^\w.-]+/g,'_')+'.csv', csv); else saveBlob(ids[i].replace(/[^\w.-]+/g,'_')+'.csv', csv);
-      }catch(e){ if(e.years) inYears++; else fail++; manifest.push(ids[i]+(e.years?',NOT INCLUDED: this table is in files by year, download it on its own':',FAILED:'+e.message)); if(e.message==='AUTH'){ toast('API key rejected'); break; } }
+      }catch(e){ if(e.years) inYears++; else fail++; manifest.push(ids[i]+(e.years?',NOT INCLUDED: this table is in files by year; download it on its own':',FAILED:'+e.message)); if(e.message==='AUTH'){ toast('API key rejected'); break; } }
     }
     if(zip){ zip.file('MANIFEST.csv', manifest.join('\n')); btn.textContent='Zipping…'; const blob=await zip.generateAsync({type:'blob'}); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download='econdatalibrary_bundle_'+ok+'series.zip'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url),2000); }
     toast(`Downloaded ${ok} series${fail?`, ${fail} failed`:''}`+(zip?' as .zip':' as separate files')+(inYears?`. ${inYears} not included: in files by year, download each on its own`:''));

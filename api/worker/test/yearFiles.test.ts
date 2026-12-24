@@ -42,7 +42,12 @@ const FILES = [file("2023", V1, 12), file("2024", V2, 30000),
   file("2025", V2, 5, { month: "01", first_date: "2025-01-01", last_date: "2025-01-01" }),
   file("2025", V2, 4, { month: "02", piece: 1, first_date: "2025-02-01", last_date: "2025-02-01", first_key: "a", last_key: "m" }),
   file("2025", V2, 3, { month: "02", piece: 2, first_date: "2025-02-01", last_date: "2025-02-01", first_key: "n", last_key: "z" }), file("none", V2, 2)];
-const LIST = { version: V2, rows: 30026, start_date: "2023-01-01", end_date: "2025-02-01", files: FILES };
+/** A list whose sums and dates are those of its files, so that a test of a fault has that fault only. */
+const listOf = (files: File[], more: Record<string, unknown> = {}) => {
+  const days = files.flatMap((f) => [f.first_date, f.last_date] as string[]).filter(Boolean).sort();
+  return { series_id: BIG, version: V2, rows: files.reduce((n, f) => n + f.rows, 0), start_date: days[0] ?? null, end_date: days.at(-1) ?? null, files, ...more };
+};
+const LIST = listOf(FILES);
 function fill(list: unknown = LIST): void {
   store.clear();
   put(`series/${encodeURIComponent(BIG).replace("(", "%28").replace(")", "%29")}.csv`, body("1999", 12, "THE_OLD_ONE_FILE"));
@@ -103,6 +108,23 @@ test("a year: that file and no other; small ones as text, large ones as the stor
   assert.match((await ask(BIG, "?year=2023")).text, /DATA CITATION[\s\S]*Statistics Sweden/, "the credit stands in the file");
 });
 
+test("each file says that it is a part: in its head, and in a header when the head is left out", async () => {
+  fill();
+  const cases: [string, RegExp][] = [["year=2023", /^only year 2023\. This is not the whole table/], ["year=2024", /^only year 2024\. /],
+    ["year=2025&month=02&piece=2", /^only year 2025, month 02, piece 2\. /], ["year=none", /^only the rows without a date\. /], [`year=2023&v=${V1}`, /^only year 2023\. /],
+    ["from=2023-03-01&to=2023-05-31", /^only year 2023, and of it only the dates from 2023-03-01 to 2023-05-31\. /]];
+  for (const [q, words] of cases) {
+    const bare = await ask(BIG, `?${q}&raw=1`), said = bare.headers.get("x-econdl-part") ?? "";
+    assert.match(said, words, q);
+    assert.match(bare.headers.get("access-control-expose-headers") ?? "", /x-econdl-part/);
+    assert.ok(bare.text.startsWith(CSV_HEADER), "raw stays bare");
+    const r = await ask(BIG, `?${q}`);
+    if (r.headers.get("x-econdl-citation-omitted") === null) assert.ok(r.text.includes(`#  Part:      ${said}\n`), q);
+    else assert.equal(r.headers.get("x-econdl-part"), said, "a large file without a head has the header");
+  }
+  for (const q of ["", "?year=2024", "?raw=1"]) { const r = await ask(ONE, q); assert.deepEqual([r.headers.get("x-econdl-part"), r.text.includes("Part:")], [null, false], "control: one file"); }
+});
+
 test("a year in several files: 400 that names them, then month and piece choose one", async () => {
   fill();
   const r = await ask(BIG, "?year=2025"), j = r.json() as unknown as { error: string; files: { csv_url: string }[] };
@@ -144,13 +166,21 @@ test("from and to: answered inside one file, else 400 with the files; no joined 
 });
 
 test("a list that is absent, broken or does not agree with itself is not used", async () => {
-  const bad: unknown[] = [null, "{", { ...LIST, rows: 30025 }, { ...LIST, files: [] }, { ...LIST, files: [...FILES, FILES[0]], rows: 30038 },
-    { ...LIST, files: [{ ...FILES[0], first_date: "2022-01-01" }], rows: 12 }, { ...LIST, files: [{ ...FILES[0], version: "../x/../y" }], rows: 12 }];
+  const [a, b, jan, p1, p2, none] = FILES, year = file("2025", V2, 12), feb = file("2025", V2, 7, { month: "02", first_date: "2025-02-01", last_date: "2025-02-01" });
+  const good = [[a], [a, year], [a, jan, feb], [jan, p1, p2, none], [{ ...a, piece: 1 }, { ...a, piece: 2 }], [none]];
+  for (const files of good) { fill(listOf(files)); assert.ok(await readList(BIG, env), "control: " + JSON.stringify(files.map((f) => [f.year, f.month, f.piece]))); }
+  const bad: unknown[] = [null, "{", { ...LIST, rows: 30025 }, listOf([]), listOf([a, a]), listOf([{ ...a, first_date: "2022-01-01" }]), listOf([{ ...a, version: "../x/../y" }]),
+    listOf([a, year, jan, feb]), listOf([a, jan, feb, year]), listOf([a, jan, feb, p1, p2]), listOf([a, jan, p1, p2, feb]), listOf([p2]), listOf([p1, { ...p2, piece: 3 }]), listOf([p2, p1]),
+    listOf([b, a]), listOf([none, a]), listOf([feb, jan]), listOf([{ ...a, first_date: "2023-12-01", last_date: "2023-01-01" }]),
+    listOf([{ ...a, last_date: "2023zzz" }]), listOf([{ ...a, last_date: "2023-13-01" }]), listOf([a], { start_date: "2020-01-01" }), listOf([a], { end_date: null }),
+    listOf([a], { exception: 5 }), listOf([a], { exception: " " }), listOf([a], { series_id: ONE }), listOf([a], { series_id: undefined })];
   for (const l of bad) {
     fill(l);
     assert.equal(await readList(BIG, env), null, JSON.stringify(l)?.slice(0, 80));
     assert.equal((await ask(BIG)).status, 502);
-    const m = await (await handleMetadata(BIG, env)).json() as Record<string, unknown>;
+    const answer = await handleMetadata(BIG, env), m = await answer.json() as Record<string, unknown>;
+    // not a 200: an edge in front keeps each metadata answer with that status for an hour
+    assert.deepEqual([answer.status, answer.headers.get("cache-control"), m.error], [502, "no-store", "data_unavailable"]);
     assert.deepEqual([m.csv_url, m.files], [null, null], "no address of the one file is offered");
     assert.match(String(m.files_note), /can not be read now/);
   }
@@ -176,7 +206,10 @@ test("control: a table with one file is served as before, and year is its date w
   assert.equal(rows((await ask(ONE, "?raw=1")).text).length, 24);
   assert.equal(rows((await ask(ONE, "?raw=1&year=2024")).text).length, 12);
   assert.equal((await ask(ONE, "?year=1990")).status, 502);
-  for (const q of ["?year=none", "?year=2024&month=01", "?v=20261224a1", "?year=2024&to=2024-05-01"]) assert.equal((await ask(ONE, q)).status, 400, q);
+  for (const q of ["?year=none", "?year=2024&month=01", "?v=20261224a1", "?year=2024&to=2024-05-01"]) {
+    const r = await ask(ONE, q);
+    assert.deepEqual([r.status, r.headers.get("cache-control")], [400, "no-store"], q);
+  }
 });
 
 test("a bundle lists all files of such a table, for a named id and for a whole source", async () => {
@@ -189,6 +222,10 @@ test("a bundle lists all files of such a table, for a named id and for a whole s
     assert.ok(!paths.includes(`${PATH}.csv`), "never the address that is refused");
     assert.equal((r["econdl:files_by_year"] as Record<string, string[]>)[BIG].length, 6);
   }
+  ins.run("scb:HA:No", '{"year_files": false}');
+  const w = await (await handleBundle(new URL("https://x/v1/bundle?source=scb"), env, none)).json() as { resources: Record<string, never>[] };
+  assert.deepEqual(Object.keys(w.resources[0]["econdl:files_by_year"]), [BIG], "year_files false is no mark");
+  db.exec("DELETE FROM series WHERE series_id = 'scb:HA:No'");
   fill("{");
   const b = await (await handleBundle(new URL("https://x/v1/bundle?ids=" + encodeURIComponent(BIG)), env, none)).json() as Record<string, unknown>;
   assert.match(JSON.stringify(b["econdl:unresolved"]), /data_unavailable/);
