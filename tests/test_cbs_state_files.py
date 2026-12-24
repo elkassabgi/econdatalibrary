@@ -30,19 +30,19 @@ def quick(monkeypatch):
     monkeypatch.setattr(m, "REPLACE_WAIT_S", 0)
 
 
-def _taken(monkeypatch, path, times=10 ** 9):
-    """Another program has this file open, for so many tries."""
+def _taken(monkeypatch, path, times=10 ** 9, error=PermissionError):
+    """Another program has this file open, or the disk gives an error, for so many tries."""
     left, tries = [times], []
-    real_bytes, real_meta = m._bytes_of, pq.read_metadata
+    real_meta = pq.read_metadata
 
     def held(q, real):
         if os.path.basename(str(q)) == os.path.basename(str(path)):
             tries.append(q)
             if left[0]:
                 left[0] -= 1
-                raise PermissionError(13, "used by another process", str(q))
+                raise error(13 if error is PermissionError else 5, "no", str(q))
         return real(q)
-    monkeypatch.setattr(m, "_bytes_of", lambda q: held(q, real_bytes))
+    monkeypatch.setattr(m, "open", lambda q, *a, **k: held(q, lambda _q: open(q, *a, **k)), raising=False)
     monkeypatch.setattr(m.pq, "read_metadata", lambda q: held(q, real_meta))
     return tries
 
@@ -100,15 +100,16 @@ def test_a_pass_stops_before_the_first_request(tmp_path, monkeypatch, name):
     assert asked == [1]
 
 
+@pytest.mark.parametrize("error", [PermissionError, OSError])
 @pytest.mark.parametrize("name", ["T.ckpt.json", "T.part0.parquet", "T.repull.json"])
-def test_a_half_finished_table_is_not_thrown_away_because_a_file_is_in_use(tmp_path, monkeypatch, name):
+def test_a_half_finished_table_is_not_thrown_away_because_a_file_is_in_use(tmp_path, monkeypatch, name, error):
     if name == "T.repull.json":                                      # a held table, half way to its new version
         _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020"})
         m.record_modified(str(tmp_path), "T", "2025-01-01T00:00:00")
         m.begin_repull(str(tmp_path), "T", STAMP)
     _half(tmp_path, rule=m.DATE_RULE, plain="JJ")
     with monkeypatch.context() as mp:
-        _taken(mp, name)
+        _taken(mp, name, error=error)
         with pytest.raises(SystemExit, match="cannot be opened"):
             _crawl(tmp_path, mp, "Perioden", "TimeDimension", YEARS)
     assert (tmp_path / "T.ckpt.json").exists() and (tmp_path / "T.part0.parquet").exists()
@@ -124,24 +125,69 @@ def test_a_damaged_file_of_one_table_costs_only_that_table(tmp_path, monkeypatch
     assert [r[2] for r in got] == ([0.0, 1.0] if name == "T.ckpt.json" else [9.0, 1.0])
 
 
-def test_a_held_file_in_use_does_not_change_the_keys_or_open_the_floor(tmp_path, monkeypatch):
+@pytest.mark.parametrize("raw", [b"", b"PAR1" + b"\0" * 40, b"PAR1" + b"\xff" * 40 + (40).to_bytes(4, "little") + b"PAR1"])
+def test_a_damaged_part_costs_only_that_table(tmp_path, monkeypatch, raw):
+    _half(tmp_path, rule=m.DATE_RULE, plain="JJ")
+    (tmp_path / "T.part0.parquet").write_bytes(raw)
+    with pytest.raises(ValueError):
+        m.parquet_meta(str(tmp_path / "T.part0.parquet"))
+    assert [r[2] for r in _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", YEARS)] == [0.0, 1.0]
+
+
+def test_one_error_of_the_disk_is_not_a_damaged_part(tmp_path, monkeypatch):
+    """The first look fails and the second one is good: pyarrow gives the same class for a damaged file."""
+    _half(tmp_path, rule=m.DATE_RULE, plain="JJ")
+    _taken(monkeypatch, "T.part0.parquet", times=1, error=OSError)
+    assert [r[2] for r in _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", YEARS)] == [9.0, 1.0]
+
+
+@pytest.mark.parametrize("old,alive,gone", [(True, False, True), (False, False, False), (True, True, False)])
+def test_a_marker_of_an_ended_process_does_not_stay_for_ever(tmp_path, monkeypatch, old, alive, gone):
+    """Ended after the stamp and before the end of the marker. A marker that can still be somebody's work stays."""
+    d = str(tmp_path)
+    _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", YEARS)
+    m.begin_repull(d, "T", STAMP)
+    if old:
+        os.utime(tmp_path / "T.repull.json", (1, 1))
+    monkeypatch.setattr(m, "marker_owner_alive", lambda *_a: alive)
+    before = (tmp_path / "T.parquet").read_bytes()
+    _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", YEARS)
+    assert (tmp_path / "T.repull.json").exists() is not gone and (tmp_path / "T.parquet").read_bytes() == before
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_a_stop_between_the_table_and_its_stamp(tmp_path, monkeypatch, held):
+    if held:
+        _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", {"2020JJ00": "2020"})
+    (tmp_path / m.MODIFIED_FILE).write_text(json.dumps({"A": "x", **({"T": "2020-01-01T00:00:00"} if held else {})}))
+    with monkeypatch.context() as mp:
+        real = m.record_modified
+        mp.setattr(m, "record_modified", lambda *a: (_taken(mp, m.MODIFIED_FILE), real(*a)))
+        with pytest.raises(SystemExit, match="cannot be opened"):
+            _crawl(tmp_path, mp, "Perioden", "TimeDimension", YEARS)
+    assert len(_crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", YEARS)) == 2
+    assert m.load_modified(str(tmp_path)) == {"A": "x", "T": STAMP} and not list(tmp_path.glob("T.*.json"))
+
+
+@pytest.mark.parametrize("error", [PermissionError, OSError])
+def test_a_held_file_in_use_does_not_change_the_keys_or_open_the_floor(tmp_path, monkeypatch, error):
     _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", YEARS)
     held = str(tmp_path / "T.parquet")
     with monkeypatch.context() as mp:
-        _taken(mp, held)
+        _taken(mp, held, error=error)
         with pytest.raises(SystemExit, match="cannot be opened"):
             m.held_plain_family(held)
     assert m.held_plain_family(held) == "JJ" and m.held_plain_family(held + "x") == ""
     m.record_repull_requests(str(tmp_path), ["T"], "test")
-    real, seen = pq.read_metadata, []
+    real, seen = m.parquet_meta, []
 
-    def second_time(q):                                              # free for the gate and the keys, in use at the replacement
-        if str(q) == held:
+    def second_time(q):                                              # good for the keys, in use at the replacement
+        if q == held:
             seen.append(q)
-            if len(seen) > 2:
-                raise PermissionError(13, "used by another process", q)
+            if len(seen) == 2:
+                _taken(monkeypatch, held, error=error)
         return real(q)
-    monkeypatch.setattr(m.pq, "read_metadata", second_time)
+    monkeypatch.setattr(m, "parquet_meta", second_time)
     before = (tmp_path / "T.parquet").read_bytes()
     with pytest.raises(SystemExit, match="cannot be opened"):
         _crawl(tmp_path, monkeypatch, "Perioden", "TimeDimension", YEARS)

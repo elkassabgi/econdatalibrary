@@ -175,18 +175,40 @@ def replace_file(tmp: str, dst: str) -> None:
             time.sleep(REPLACE_WAIT_S)
 
 
-def when_free(read, path: str, busy=PermissionError):
-    """read(path), again for up to two minutes while another program has the file; then the crawler stops. A file that cannot
-    be opened is not an absent one, and not a damaged one."""
+def when_free(read, path: str):
+    """read(path), again for up to two minutes while another program has the file or the disk gives an error; then the crawler
+    stops. A file that cannot be read now is not an absent one, and not a damaged one."""
     for left in range(REPLACE_TRIES - 1, -1, -1):
         try:
             return read(path)
         except FileNotFoundError:
             raise
-        except busy as e:
+        except OSError as e:
             if not left:
                 raise SystemExit(f"REFUSING: {path} cannot be opened ({e}) - it is not taken as empty; the next pass tries again") from e
             time.sleep(REPLACE_WAIT_S)
+
+
+def _meta_of(path: str):
+    try:
+        return pq.read_metadata(path)
+    except (FileNotFoundError, PermissionError):
+        raise
+    except OSError:                       # pyarrow says it for some damaged files too, and for an error of the disk
+        with open(path, "rb") as f:
+            while f.read(1 << 24):
+                pass
+    try:
+        return pq.read_metadata(path)     # the disk gave every byte
+    except (FileNotFoundError, PermissionError):
+        raise
+    except OSError as e:
+        raise ValueError(f"{path} is damaged: {e}") from e
+
+
+def parquet_meta(path: str):
+    """The metadata of a parquet file. ValueError: the bytes are there and they are no whole parquet."""
+    return when_free(_meta_of, path)
 
 
 def _bytes_of(path: str) -> bytes:
@@ -204,7 +226,7 @@ def read_state(path: str, damaged_is_empty: bool = False) -> dict:
     damaged_is_empty: for a file whose loss costs one table its unfinished crawl, or a count of failures. Only for damaged
     text: a file that cannot be opened stops the crawler in every case."""
     try:
-        raw = when_free(_bytes_of, path, OSError)
+        raw = when_free(_bytes_of, path)
     except FileNotFoundError:
         return {}
     try:
@@ -1376,7 +1398,7 @@ def _plain_list() -> dict:
 def held_plain_family(path: str) -> str:
     """The family without a mark that a held file names, or ''."""
     try:
-        return ((when_free(pq.read_metadata, path).metadata or {}).get(b"cbs_plain_period") or b"").decode("ascii", "replace")
+        return ((parquet_meta(path).metadata or {}).get(b"cbs_plain_period") or b"").decode("ascii", "replace")
     except Exception:                                             # noqa: BLE001 - no file, or an unreadable one
         return ""
 
@@ -1902,6 +1924,11 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         if verdict is None:
             log(f"  skip {table_id} ({n:,} rows)")
             record_modified(out_dir, table_id, modified)
+            if repull_in_flight(out_dir, table_id) and not (marker_owner_alive(out_dir, table_id) or state_recently_touched(out_dir, table_id)):
+                # A process that ended between the stamp and the end of the marker: the publish tool would skip the table for ever.
+                end_repull(out_dir, table_id)
+                clear_partials(out_dir, table_id)
+                log(f"  {table_id}: a re-pull marker of an ended process is taken away - the held version is CBS's version")
             return n
         if verdict == "TOO_BIG" and big_ok and n <= BIG_REPULL_MAX_ROWS:
             verdict = "an older vintage (big lane)"
@@ -2077,7 +2104,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             # Validate every part is a READABLE parquet, not just present —
             # a reboot can leave the in-progress part truncated/0-byte.
             for i in range(int(ck.get("parts", 0))):
-                when_free(pq.read_metadata, part_path(i))  # raises if missing or corrupt
+                parquet_meta(part_path(i))  # raises if missing or corrupt
             skip, parts, written = int(ck["skip"]), int(ck["parts"]), int(ck["written"])
             pidx = int(ck.get("pidx", 0))
             ckpt_part_val, first = ck.get("part_val"), ck.get("first")
@@ -2438,10 +2465,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     # than REPLACE_FLOOR of the served rows is refused, recorded, and the old file kept - the
     # cause (a parser change, a partial upstream response) is for a person to look at.
     if os.path.exists(out_path) and repull_in_flight(out_dir, table_id):
-        try:
-            old_n = when_free(pq.read_metadata, out_path).num_rows
-        except Exception:                                               # noqa: BLE001
-            old_n = 0
+        old_n = parquet_meta(out_path).num_rows      # an error here ends the pass: as 0 rows it would let any fraction through
         new_n = pq.read_metadata(tmp_path).num_rows
         log(f"  {table_id}: replacing {old_n:,} served rows with {new_n:,} "
             f"({(new_n / old_n if old_n else 0):.1%}; discards={discards_since(discards_before)})")
