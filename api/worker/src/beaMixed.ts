@@ -3,13 +3,13 @@
 //
 // An id bea:<line code>:<area> does not name its table. Whether its numbers come from tables about different things
 // depends only on the line code and on which tables hold the area. So the areas stand here in groups (the same set of
-// tables), each with its line codes. Checked over all 796,716 regional ids: 147,836 are marked, and no other.
-// Not in the table: 474 ids for which BEA's description of a line is missing.
+// tables), each with its line codes. Checked over all 796,716 regional ids: 148,298 are marked, and no other.
+// "quarters" are the lines whose series holds quarters and whole years: 5,701 ids, 4,321 of them mixed too.
 //
 // Made by bea_make_ts.mjs (not in this repository) from the stored files as read on 2026-12-23; do not edit the lists by hand. TO REMOVE: delete this file and its use in
 // sourceNotices.ts when the new ids are live.
 // ---------------------------------------------------------------------------
-interface AreaGroup { countyOrMetro: boolean; lines: string; areas: string }
+interface AreaGroup { countyOrMetro: boolean; lines: string; quarters?: string; areas: string }
 
 export const BEA_MIXED: AreaGroup[] = [
   { countyOrMetro: true,
@@ -154,7 +154,11 @@ export const BEA_MIXED: AreaGroup[] = [
       "56037 56039 56041 56043 56045 " },
   { countyOrMetro: false,
     lines:
-      "1-92 100-103 120-122 130 150 160 180 190 200-202 210 220 230 240 300 400 500 510 530 541-542 600 700 800 805 900 1000 2000 ",
+      "1-92 100-103 111-114 120-122 130 132-134 150 160 180 190 200-202 210 220 230 240 250 260 300 400 500 510 530 541-542 600 700 800 805 900 " +
+      "1000 2000 ",
+    quarters:
+      "1-28 30 34-38 42 45-47 50-51 56 60-62 64-65 69-72 76 79 81-86 90 100 200 300 400 410 450 500 510 530 600 610 620 700 800 900 910 920 930 " +
+      "1000 1100 1200 1300 1400 1500 1600 1700 1800 1900 2000-2002 2010 2110 2210 2221 2410 ",
     areas:
       "01000 02000 04000 05000 06000 08000 09000 10000 11000 12000 13000 15000 16000 17000 18000 19000 20000 21000 22000 23000 24000 25000 26000 " +
       "27000 28000 29000 30000 31000 32000 33000 34000 35000 36000 37000 38000 39000 40000 41000 42000 44000 45000 46000 47000 48000 49000 50000 " +
@@ -167,6 +171,9 @@ export const BEA_MIXED: AreaGroup[] = [
   { countyOrMetro: false,
     lines:
       "1-92 100-103 120-122 130 150 160 180 190 200-202 210 220 230 240 300 400 500 510 530 541-542 600 700 800 805 900 1000 2000 ",
+    quarters:
+      "1-28 30 34-38 42 45-47 50-51 56 60-62 64-65 69-72 76 79 81-86 90 100 200 300 400 410 450 500 510 530 600 610 620 700 800 900 910 920 930 " +
+      "1000 1100 1200 1300 1400 1500 1600 1700 1800 1900 2000-2002 2010 2110 2210 2221 2410 ",
     areas:
       "91000 92000 93000 94000 95000 96000 97000 98000 " },
   { countyOrMetro: true,
@@ -176,32 +183,49 @@ export const BEA_MIXED: AreaGroup[] = [
       "02063 02066 02105 02195 02198 02230 02275 08014 " },
   { countyOrMetro: false,
     lines:
-      "1-92 100 120-122 130 150 160 180 190 200-202 210 220 230 240 300 400 500 510 530 541-542 600 700 800 805 900 1000 2000 ",
+      "1-92 100-103 120-122 130 150 160 180 190 200-202 210 220 230 240 300 400 500 510 530 541-542 600 700 800 805 900 1000 2000 ",
+    quarters:
+      "1-28 30 34-38 42 45-47 50-51 56 60-62 64-65 69-72 76 79 81-86 90 100-101 200 300 400 410 450 500 510 530 600 610 620 700 800 900 910 920 930 " +
+      "1000 1100 1200 1300 1400 1500 1600 1700 1800 1900 2000-2002 2010 2110 2210 2221 2410 ",
     areas:
       "00000 " },
 ];
 
 const words = (s: string) => s.trim().split(" ");
-let table: Map<string, { lines: Set<number>; countyOrMetro: boolean }> | null = null;
+let table: Map<string, { lines: Set<number>; quarters: Set<number>; countyOrMetro: boolean }> | null = null;
 
-function build() {
-  table = new Map();
-  for (const g of BEA_MIXED) {
-    const lines = new Set<number>();
-    for (const r of words(g.lines)) {
-      const [a, b] = r.split("-").map(Number);
-      for (let n = a; n <= (b ?? a); n++) lines.add(n);
-    }
-    for (const area of words(g.areas)) table.set(area, { lines, countyOrMetro: g.countyOrMetro });
+function numbers(runs: string) {
+  const out = new Set<number>();
+  for (const r of words(runs)) {
+    const [a, b] = r.split("-").map(Number);
+    for (let n = a; n <= (b ?? a); n++) out.add(n);
   }
-  return table;
+  return out;
+}
+
+function lookUp(seriesId: string) {
+  if (!table) {
+    table = new Map();
+    for (const g of BEA_MIXED) {
+      const at = { lines: numbers(g.lines), quarters: g.quarters ? numbers(g.quarters) : new Set<number>(), countyOrMetro: g.countyOrMetro };
+      for (const area of words(g.areas)) table.set(area, at);
+    }
+  }
+  const m = /^bea:([1-9]\d*):([0-9A-Z]{5})$/.exec(seriesId);
+  const area = m && table.get(m[2]);
+  return area ? { area, line: Number(m[1]) } : null;
 }
 
 /** "small" = a mixed county or metropolitan series, "large" = a mixed state, regional or national one, null = not mixed. */
 export function beaMixed(seriesId: string): "small" | "large" | null {
-  const m = /^bea:([1-9]\d*):([0-9A-Z]{5})$/.exec(seriesId);
-  const area = m && (table ?? build()).get(m[2]);
-  return area && area.lines.has(Number(m[1])) ? (area.countyOrMetro ? "small" : "large") : null;
+  const at = lookUp(seriesId);
+  return at?.area.lines.has(at.line) ? (at.area.countyOrMetro ? "small" : "large") : null;
+}
+
+/** The series holds rows for quarters and rows for whole years. */
+export function beaQuarters(seriesId: string): boolean {
+  const at = lookUp(seriesId);
+  return Boolean(at?.area.quarters.has(at.line));
 }
 
 const TITLE = "Data warning: this series mixes numbers from different BEA tables under one title.";
@@ -210,9 +234,15 @@ const USE: Record<"small" | "large", string> = {
   large: "We cannot give a simple rule for the years. Take this series from BEA (apps.bea.gov/regional).",
 };
 const END = "For research, check every value against BEA's own table. BEA is not the cause: the fault is in how we combined its tables.";
+const QUARTERS = "This series holds quarters and years together.";
+const DAYS = "Rows of 1 January, 1 April, 1 July and 1 October are quarters";
+// Not mixed: the mean of the four quarters is the year in all these series. In a mixed series that need not be so.
+const QUARTERS_ONLY = `Note: ${QUARTERS} ${DAYS} at a yearly rate; rows of 31 December are whole years. Use one kind only. Do not add the quarters: their mean is the year.`;
+const QUARTERS_TOO = `Note: ${QUARTERS} ${DAYS}; rows of 31 December are whole years.`;
 
-/** The warning of one series, or null. Plain ASCII, because it is also a response header. */
+/** What is known about one series: the warning, the note on quarters and years, both, or null. Plain ASCII, because it is also a response header. */
 export function beaMixedWarning(seriesId: string): string | null {
-  const k = beaMixed(seriesId);
-  return k ? `${TITLE} ${USE[k]} ${END}` : null;
+  const k = beaMixed(seriesId), q = beaQuarters(seriesId);
+  if (k) return `${TITLE} ${USE[k]} ${END}${q ? " " + QUARTERS_TOO : ""}`;
+  return q ? QUARTERS_ONLY : null;
 }
