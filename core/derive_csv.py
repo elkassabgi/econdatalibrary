@@ -1299,6 +1299,9 @@ def main() -> None:
     _ALLOW_STREAM = a.allow_stream
     global _STREAM_MAX
     _STREAM_MAX = a.stream_max_rows
+    if not getattr(a, "dry_run", False):
+        from . import crawl_out                                    # noqa: PLC0415
+        crawl_out.refuse_if_closed(a.source, "core.derive_csv")
     # ONE WRITER FOR statcan (2026-09-23): jobs/statcan_lane.py owns the cubes and the served CSVs
     # while it runs and holds logs/statcan_writer.lock; a second writer raced it (lane design
     # review, finding 3).

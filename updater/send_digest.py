@@ -316,9 +316,12 @@ def firstpass_ages(store_root: str, names, now: float):
     A directory that does not exist is OMITTED, not alarmed: it means no first pass is in flight
     (the banned relay has none, R251).
     """
+    from core import crawl_out                               # noqa: PLC0415
+    own_store = os.path.normcase(os.path.abspath(store_root)) == os.path.normcase(os.path.abspath(crawl_out.STORE_ROOT))
     out = []
     for name in sorted(names):
-        d = os.path.join(store_root, name)
+        # the folder that the crawler writes to now: the store's, or its waiting folder
+        d = crawl_out.out_dir(name) if own_store else os.path.join(store_root, name)
         if not os.path.isdir(d):
             continue
         newest, newest_name = 0.0, ""
@@ -418,6 +421,19 @@ def gus_dbw_beat_lines(beat, now: dt.datetime) -> list:
 
 LOCAL_PUBLISH_OLD_H = 48.0     # the desktop pass is due about once a day
 LOCAL_PUBLISH_RUN_H = 9.0      # longer than its limit (6 h) and the time after which a hanging run is ended (2 h)
+
+
+def not_prepared_lines(beat) -> list:
+    """One line for each crawler that stopped because its waiting folder is not prepared (tools/guard_heartbeat.py
+    _not_prepared_beat). A beat without the field is of an older guard: nothing to say."""
+    doc = beat.get("crawlers_not_prepared") if isinstance(beat, dict) else None
+    out = [f"     {job}: ATTENTION the crawler is stopped. {str(line)[:600]}" for job, line in sorted((doc or {}).items())]
+    closed = beat.get("sending_closed") if isinstance(beat, dict) else None
+    if closed:
+        out.append("     sending to the cloud store is closed until the switch, on purpose: "
+                   + ", ".join(f"{s} since {str(d)[:60]}" for s, d in sorted(closed.items()))
+                   + ". If the switch is given up: python tools/crawl_waiting.py open-sending --source <source> --reason <why> --apply")
+    return out
 
 
 def local_publish_lines(beat, now: dt.datetime) -> list:
@@ -879,13 +895,17 @@ def fallback_route_lines(runs, shown, mark) -> list:
     return [FALLBACK_ROUTE_HEAD] + out + [""] if out else []
 
 
+NEW_FILES_HEAD = ("  new files on their way to the users (from the newest recorded pass that says so; the time is that "
+                  "pass's own, UTC):")
+
+
 REST_HEAD = ("  resting - the sources below owe only things that they cannot get, and their other units are not asked "
              "until the date (from the newest recorded pass of each; the time is that pass's own, UTC):")
 # A pass that failed as a whole says nothing about the rest: the line stays, with the time of the pass that said it.
 REST_SAYS_NOTHING = FALLBACK_NOT_A_PASS + ("transient_fail", "definitive_fail", "killed_external")
 
 
-def rest_lines(runs, shown, mark) -> list:
+def rest_lines(runs, shown, mark, head=REST_HEAD, cut=150) -> list:
     """The units whose newest pass holds a segment that starts with `mark` (notes.REST_NOTE), or [] for none. The row
     under "Needs attention" is cut before that segment, and a rest that nobody sees looks like a source that is well
     except for one table. The same reading of `runs` and `shown` as fallback_route_lines. Changes no status, no
@@ -896,8 +916,8 @@ def rest_lines(runs, shown, mark) -> list:
         seg = next((s for s in str(r.get("note") or "").split("; ") if mark and s.startswith(mark)), None)
         if seg is not None and (sid, uid) in shown:
             unit = sid if uid in (None, "", "_all") else f"{sid}/{uid}"
-            out.append(f"     {unit:20} recorded {r.get('ts_utc')}  {seg[len(mark):].strip()[:150]}")
-    return [REST_HEAD] + out + [""] if out else []
+            out.append(f"     {unit:20} recorded {r.get('ts_utc')}  {seg[len(mark):].strip()[:cut]}")
+    return [head] + out + [""] if out else []
 
 
 def is_late(cadence: str, ts, now) -> bool:
@@ -1005,12 +1025,11 @@ def main() -> None:
     # gus_dbw's owed publishes + guard refusals: computed once, rendered in both bodies (same reason as fp).
     # The digest is sent from CI, where data/ is absent (R1938): there the lines come from the beat.
     if any(r[0] == "gus_dbw" for r in fp):
-        _gpub = gus_dbw_publish_lines(
-            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                         "data", "clean_full", "gus_dbw"), dt.datetime.now(dt.timezone.utc))
+        from core import crawl_out                           # noqa: PLC0415
+        _gpub = gus_dbw_publish_lines(crawl_out.out_dir("gus_dbw"), dt.datetime.now(dt.timezone.utc))
     else:
         _gpub = gus_dbw_beat_lines(_beat, dt.datetime.now(dt.timezone.utc))
-    _gpub = list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
+    _gpub = not_prepared_lines(_beat) + list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
     # GIANT UNITS: computed once, rendered in both bodies (same reason as fp). An unreadable rule is SAID, never a
     # silently empty section: a desktop_lane: skip store does not refresh on the scheduled pass.
     try:
@@ -1108,6 +1127,13 @@ def main() -> None:
     except Exception as _fe:                                          # noqa: BLE001
         _fbroute = [f"  fallback routes: could not be read ({type(_fe).__name__}) - whether a unit ran on a "
                     f"fallback route is unknown this morning", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
+        from updater.notes import NEW_FILES_NOTE                      # noqa: PLC0415
+        _newf = rest_lines(_hist, _shown, NEW_FILES_NOTE, NEW_FILES_HEAD, 400)
+    except Exception as _nf:                                          # noqa: BLE001
+        _newf = [f"  new files: could not be read ({type(_nf).__name__}) - how many wait is unknown this morning", ""]
 
     # NOT IN THE LIVE TIER -> CANNOT IMPROVE. updater-daily.yml sets AQUEDUCT_LIVE_ONLY=1 and
     # orchestrate.py:1536 honours it, so a non-live source is never executed by the daily run and
@@ -1271,6 +1297,7 @@ def main() -> None:
     if _fbroute:
         lines += _fbroute
     lines += _rest                              # [] when nothing rests
+    lines += _newf                              # [] when no new file waits
     for r in ok:
         # A "data through" frontier far in the future is a legitimate projection
         # horizon (e.g. official multi-year forecasts that
@@ -1365,6 +1392,8 @@ def main() -> None:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _fbroute if l.strip()))
     if _rest:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _rest if l.strip()))
+    if _newf:
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _newf if l.strip()))
 
     progress_html = ""
     if progress:

@@ -40,6 +40,7 @@ import yaml
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+from core import crawl_out  # noqa: E402
 from core import catalog_path  # noqa: E402 - the one catalogue resolver (plan step 1)
 UTIL_TS = os.path.join(ROOT, "api", "worker", "src", "util.ts")
 REGISTRY = os.path.join(ROOT, "updater", "registry.yaml")
@@ -86,9 +87,9 @@ FETCHER_BACKED = {"extend_by_date", "overwrite_if_changed", "sdmx_delta",
 # no artifact and stays stranded, which is the honest answer.
 SCRIPT_REFRESH_EVIDENCE = {
     # cbs_nl writes one entry per table as it confirms or replaces that table's vintage.
-    "cbs_nl": os.path.join("data", "clean_full", "cbs_nl", "_modified.json"),
+    "cbs_nl": os.path.relpath(os.path.join(crawl_out.out_dir("cbs_nl"), "_modified.json"), ROOT),
     # gus_dbw writes one entry per area, with the row counts before and after the upsert.
-    "gus_dbw": os.path.join("data", "clean_full", "gus_dbw", "_refresh_state.json"),
+    "gus_dbw": os.path.relpath(os.path.join(crawl_out.out_dir("gus_dbw"), "_refresh_state.json"), ROOT),
 }
 
 
@@ -309,7 +310,7 @@ def discontinued():
 # (_repull_refused.json), an operator's accepted shrink not yet acted on (_accept_shrink.json),
 # and re-pulls in flight (<table>.repull.json). R592/R596: those registries were write-only -
 # the deferred list had sat 9 days with no decision and nothing named it.
-CBS_DIR = os.path.join(ROOT, "data", "clean_full", "cbs_nl")
+CBS_DIR = crawl_out.out_dir("cbs_nl")          # the folder that the crawler keeps its marks in now
 CBS_REGISTRIES = (
     ("_repull_deferred.json", "over the ordinary re-pull ceiling - the big lane takes one per pass"),
     ("_repull_zero.json", "re-pull produced ZERO observations - served copy kept"),
