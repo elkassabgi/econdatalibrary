@@ -301,7 +301,7 @@ def test_no_list_no_write(tmp_path, monkeypatch):
 # ---- the real T0 -----------------------------------------------------------------------------------------------
 
 @pytest.fixture
-def t0(tmp_path, monkeypatch):
+def t0(tmp_path, monkeypatch, live_checkout):
     db = _catalogue(tmp_path / "catalog.db", {"zz:A": OLD})
     monkeypatch.setattr(cp, "CHECKOUT_PATH", db)
     monkeypatch.setattr(cp, "BUILD_PATH", db)
@@ -314,6 +314,15 @@ def test_the_switch_turns_the_step_on(t0):
     assert not cd.active()
     (t0 / "CUTOVER").write_text("")
     assert cd.active()
+
+
+def test_after_t0_a_checkout_that_is_not_the_live_one_writes_no_date(t0, monkeypatch):
+    from updater import config
+    (t0 / "CUTOVER").write_text("")
+    monkeypatch.setattr(config, "DATA_ROOT", str(t0 / "other" / "clean_full"))
+    with pytest.raises(cutover.NotLiveCheckout, match="config.DATA_ROOT"):
+        cd.write({"zz:A": ("2000-01-01", "2026-11-30")}, cp.BUILD_PATH, TODAY)
+    assert cp._held is None and _dates(cp.BUILD_PATH)["zz:A"] == OLD
 
 
 @pytest.mark.parametrize("held", [False, True])
