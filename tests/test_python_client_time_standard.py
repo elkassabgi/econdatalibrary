@@ -386,9 +386,10 @@ def test_the_rule_table_is_consistent():
     frequency = (set(rules_py.KEY_FREQUENCY) | set(rules_py.SOURCE_FREQUENCY) | set(rules_py.ID_FREQUENCY)
                  | set(rules_py.SERIES_FREQUENCY))
     assert frequency <= set(rules_py.DECLARED)
-    # Only these known loaders have no stated frequency. Their periods stay "inferred".
+    # Only these known loaders have no stated frequency. Their periods stay "inferred". (A source in PERIOD_NOT_STATED
+    # gives no period at all.)
     shared = {s for s, f in rules_py.DECLARED.items() if f == rules_py.SHARED_YEAR_END}
-    assert set(rules_py.DECLARED) - frequency - shared == {"insee_bdm", "bls"}
+    assert set(rules_py.DECLARED) - frequency - shared - rules_py.PERIOD_NOT_STATED == {"insee_bdm", "bls"}
     imf = {s for s in rules_py.DECLARED if s.startswith("imf_") and s.endswith("_direct")}
     assert imf and imf <= set(rules_py.OTHER_YEARS)
     assert set(rules_py.OTHER_YEARS) | rules_py.PERIOD_NOT_STATED <= set(rules_py.DECLARED)
@@ -444,7 +445,7 @@ def test_the_r_client_has_the_same_rule_table():
     assert {**place, **rest} == {s: str(v) for s, v in rules_py.KEY_FREQUENCY.items()}
 
     freq = {s: "annual" for s in family if re.match("(unctad|fao|unesco)_", s) and s not in rules_py.PERIOD_NOT_STATED}
-    for names, word in re.findall(r'\.EDL_SOURCE_FREQUENCY\[(.*?)\] <-\s+"([\w-]+)"', r, re.S):
+    for names, word in re.findall(r'\.EDL_SOURCE_FREQUENCY\[([^\]]*)\] <-\s+"([\w-]+)"', r):
         freq.update(dict.fromkeys(re.findall(r'"(\w+)"', names), word))
     assert freq == rules_py.SOURCE_FREQUENCY
     assert rules_py.ID_FREQUENCY == {re.search(r'\.EDL_ID_FREQUENCY <- "(\w+)"', r).group(1)}
