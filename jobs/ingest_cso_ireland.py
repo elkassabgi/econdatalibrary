@@ -106,12 +106,13 @@ def parse_date(s: str) -> dt.date | None:
         m = re.match(r"^(\d{4})A1$", s, re.IGNORECASE)
         if m:
             return dt.date(int(m.group(1)), 12, 31)
-        # Monthly: "2022M01"
-        m = re.match(r"^(\d{4})M(\d{2})$", s, re.IGNORECASE)
+        # Monthly: "2022M01", and "2026M6" (HSPAE26: only its October to December were stored until 2026-12-24).
+        # CSO wrote "2007MO4" once, with the letter O (HSM09).
+        m = re.match(r"^(\d{4})MO?(\d{1,2})$", s, re.IGNORECASE)
         if m:
             return dt.date(int(m.group(1)), int(m.group(2)), 1)
-        # Quarterly: "2022Q1"
-        m = re.match(r"^(\d{4})Q(\d)$", s, re.IGNORECASE)
+        # Quarterly: "2022Q1", and "2021Q03" (PWLB01)
+        m = re.match(r"^(\d{4})Q0?([1-4])$", s, re.IGNORECASE)
         if m:
             q = int(m.group(2))
             return dt.date(int(m.group(1)), (q - 1) * 3 + 1, 1)
@@ -188,6 +189,14 @@ def is_time_dim(dim_id: str, values: list[str]) -> bool:
                 yr_count += 1
         return yr_count >= len(sample) * 0.6
     return False
+
+
+def _on_axis(dim_id: str, code: str) -> str:
+    """The code '20202' is the second QUARTER under TLIST(Q1) and the second HALF under TLIST(H1), so only the axis
+    can tell them apart. Without it five half-year tables had 1 April for 1 July (HMAA01, HMAA03, HMAA04, HMAA05,
+    RIH02; read in the store 2026-12-24)."""
+    m = re.match(r"^(\d{4})([12])$", str(code).strip())
+    return f"{m.group(1)}H{m.group(2)}" if m and dim_id.upper() == "TLIST(H1)" else code
 
 
 def parse_jsonstat2(data: dict, prefix: str) -> list[tuple[str, dt.date, float]]:
@@ -287,7 +296,7 @@ def parse_jsonstat2(data: dict, prefix: str) -> list[tuple[str, dt.date, float]]
             t_codes = dim_codes[time_dim_idx]
             if t_pos >= len(t_codes):
                 continue
-            obs_date = parse_date(t_codes[t_pos])
+            obs_date = parse_date(_on_axis(dim_ids[time_dim_idx], t_codes[t_pos]))
             if obs_date is None:
                 # positional-index time codes: the period is in the label (see above)
                 t_labels = dim_labels[time_dim_idx] if time_dim_idx < len(dim_labels) else []
@@ -311,7 +320,7 @@ def parse_jsonstat2(data: dict, prefix: str) -> list[tuple[str, dt.date, float]]
 
 
 def fetch_table_detailed(mtr_code: str) -> "tuple[list[tuple[str, dt.date, float]], str]":
-    """(rows, outcome) where outcome is 'ok' | 'no_body' | 'unparsed'.
+    """(rows, outcome) where outcome is 'ok' | 'no_body' | 'unparsed' | '<n> period(s) not read: ...' (with rows).
 
     WHY THE OUTCOME EXISTS. fetch_table() returns [] for two opposite conditions and the caller
     could not tell them apart, so cso's fetcher logged one sentence — "network failure after
@@ -334,13 +343,42 @@ def fetch_table_detailed(mtr_code: str) -> "tuple[list[tuple[str, dt.date, float
         return [], "no_body"
     rows = parse_jsonstat2(data, f"CSO:{mtr_code}")
     if rows:
-        return rows, "ok"
+        lost = undated_codes(data)
+        return rows, ("ok" if not lost else f"{len(lost)} period(s) not read: {', '.join(lost[:3])}")
     return [], _why_unparsed(data)
 
 
 # '2019-2023' or its compact code '20192023' (EIIA15, 2026-09-29: the dash-only pattern missed the compact
 # form, so a window table read `unparsed` - OUR bug - instead of span_time, and was retried every run)
 _SPAN = re.compile(r"^(\d{4})-?(\d{4})$")
+
+
+# More than one year or month in one code or label: '2021/2022', '2016 - 2017', 'April-May 2022', 'Q32021 - Q32022'.
+_WINDOW = re.compile(r"\d{4}\s*[-/]\s*\d{2}|[A-Za-z]{3,}\s*-\s*[A-Za-z]{3,}|\d\s*-\s*Q\d")
+# '2021-05' looks like the window '2021/22' and is a month. '2011/12' is a school year: 12 is the next year.
+_MONTH = re.compile(r"^\s*(\d{4})\s*[-/]\s*(0[1-9]|1[0-2])\s*$")
+
+
+def _is_window(code: str, label: str) -> bool:
+    for s in (code, label):
+        m = _MONTH.match(s)
+        if m and int(m.group(2)) != (int(m.group(1)) + 1) % 100:
+            return False
+    return bool(_SPAN.match(code) or _WINDOW.search(f"{code} {label}"))
+
+
+def undated_codes(data) -> list[str]:
+    """The periods of a table that parse_date cannot read, for a table that has rows. Each value of such a period is
+    dropped, and nothing said so: HSPAE26 had 24 of its 58 months. A window is left out on purpose until its date is
+    decided, so it is not named here."""
+    ids = data.get("id") or []
+    role = (data.get("role") or {}).get("time") or []
+    tdim = next((d for d in ids if d in role or str(d).upper().startswith("TLIST")), None)
+    cat = ((data.get("dimension") or {}).get(tdim) or {}).get("category") or {}
+    lab = cat.get("label") if isinstance(cat.get("label"), dict) else {}
+    return [str(c) for c in (cat.get("index") or [])
+            if parse_date(_on_axis(tdim, str(c))) is None and parse_date(str(lab.get(c, ""))) is None
+            and not _is_window(str(c), str(lab.get(c, "")))]
 
 
 def _why_unparsed(data) -> str:

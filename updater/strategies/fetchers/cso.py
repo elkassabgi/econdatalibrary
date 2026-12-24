@@ -412,8 +412,8 @@ def _matrix_subject_map(found: "dict | None" = None) -> dict[str, str]:
         try:
             blob.write_bytes_atomic(_catalog_path(),
                                     json.dumps(cat).encode("utf-8"))
-        except Exception:                                    # noqa: BLE001
-            pass                                             # cache is an optimisation
+        except Exception as e:                               # noqa: BLE001 - a cache: the next pass reads Search again
+            print(f"[cso] the table list was not kept ({type(e).__name__}); a later pass asks again", flush=True)
     return {t["MtrCode"]: _subject_key(t) for t in cat if t.get("MtrCode")}
 
 
@@ -818,6 +818,12 @@ def update(unit, since) -> Result:
         # BOUNDED (2026-07-30) — found by tools/audit_cursor_blowup.py.
         # 49,057,386 store rows folded one cursor per series with no cap.
         cursors_capped |= _report_table(series_cursors, rows)
+        if outcome != "ok":
+            # A table with a part of its periods looks complete to a user, so this pass is partial and names it. What
+            # was read is stored and the cursor moves: a week 53 in a year of 52 (THA25) has no date in any rule, and
+            # to load such a table in each pass would only take the place of another one.
+            print(f"[cso] {mtr}: {outcome} - the other periods are stored", flush=True)
+            tally.transient_unit(f"{mtr}: {outcome}")
         pulled_ok.append(mtr)
         if mode and theirs:              # judged only where CSO's own list says that the shape is right
             fresh[mtr] = (sbj, rows)

@@ -278,7 +278,7 @@ class Pass:
 
         def fetch(m):
             self.pulled.append(m)
-            return self.bodies.get(m, body(m)), "ok"
+            return self.bodies.get(m, body(m)), getattr(self, "outcome", {}).get(m, "ok")
         self.mp.setattr(cso, "_ingester", lambda: types.SimpleNamespace(fetch_table_detailed=fetch))
         res = cso.update(types.SimpleNamespace(config={}, key="cso/_all"), None)
         path = self.dir / "_collupd.json"

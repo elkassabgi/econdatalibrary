@@ -2028,6 +2028,11 @@ _cso_copies.py) takes an old copy out when its table is LOADED, and only if CSO'
 `list` prints, `yes` writes, not set = nothing. The switch does not select tables: name them with
 CSO_ONLY_MATRICES, and take their entries out of `_collupd.json` first, or the pass finds nothing to load.
 
+OPEN AFTER THE DATE REPAIR (2026-12-24): the code reads these periods now, but CSO's release is the same, so no pass
+loads the tables again by itself. Take HSPAE26 (34 of 58 months missing) and PWLB01 out of `_collupd.json`. HMAA01,
+HMAA03, HMAA04, HMAA05 and RIH02 hold each second half-year at 1 April: take those rows out BEFORE the new load, or
+they stay beside the right ones at 1 July (a merge never removes a date).
+
 ### unctad DOT table grain: the mapping is fixed (PR #172); per-release COVERAGE is not (2026-10-19)
 
 PR #172 makes the CSV mapper derive the UNCTAD DOT sources from the resolver's own set
