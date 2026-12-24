@@ -226,6 +226,7 @@ def main() -> int:
             print(f"   {src}  ({sz:,} series)")
         return 1
 
+    failed = []
     for src, bad, n, sz in stale:
         print(f"\n=== re-deriving {src} ({sz:,} series) ===", flush=True)
         env = dict(os.environ, AQUEDUCT_BACKEND="r2", PYTHONIOENCODING="utf-8")
@@ -234,7 +235,12 @@ def main() -> int:
                            cwd=ROOT, env=env, capture_output=True, text=True)
         tail = [ln for ln in (r.stdout or "").splitlines() if ln.strip()][-2:]
         print(_console_safe("\n".join(tail) or (r.stderr or "")[-300:]), flush=True)
-    return 0
+        if r.returncode:                                              # core.derive_csv: not every CSV was written
+            failed.append(src)
+            print(_console_safe(f"{src}: NOT REPAIRED, exit {r.returncode}: {(r.stderr or '')[-300:]}"), flush=True)
+    if failed:
+        print(f"NOT REPAIRED: {', '.join(failed)}")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

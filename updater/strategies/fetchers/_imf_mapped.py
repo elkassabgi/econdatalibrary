@@ -207,6 +207,6 @@ def run(source_id: str) -> Result:
 
 def vintage(source_id: str):
     try:
-        return _base.vintage(load(source_id)["flow"])
+        return _base.vintage(load(source_id)["flow"], source_id)
     except Exception:                                         # noqa: BLE001
         return None

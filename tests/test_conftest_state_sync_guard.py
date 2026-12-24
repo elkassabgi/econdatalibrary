@@ -11,7 +11,7 @@ import pytest
     [sys.executable, "-m", "updater.run", "--pull-state"],
     [sys.executable, "-m", "updater.run", "--push-state", "--force"],
     f'"{sys.executable}" -m updater.run --pull-state',
-])
+], ids=["pull-list", "push-list", "pull-text"])            # an id must not hold the path of this computer's Python
 def test_a_state_sync_started_by_a_test_is_refused(argv):
     with pytest.raises(RuntimeError, match="state sync"):
         subprocess.run(argv, shell=isinstance(argv, str))

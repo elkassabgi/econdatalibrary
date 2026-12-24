@@ -464,6 +464,9 @@ def test_t13_the_queue_cap_still_rotates_with_routing_on(env, monkeypatch):
 
 
 # --------------------------------------------------------------------------------------------- T14
+PROVED = {"booked_before": "2026-01-01T00:00:00+00:00"}
+
+
 def _bulk(monkeypatch, tmp_path, *args, reg=None):
     sys.path.insert(0, os.path.join(ROOT, "tools"))
     import derive_csv_bulk as B
@@ -474,6 +477,7 @@ def _bulk(monkeypatch, tmp_path, *args, reg=None):
     monkeypatch.setattr(B, "ROOT", str(tmp_path / "empty_root"))
     monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", *args])
     cleared = []
+    monkeypatch.setattr(B.csv_proof, "started_of", lambda *a: PROVED["booked_before"])
     monkeypatch.setattr(B, "_durable_clear", lambda src, **kw: cleared.append((src, kw)) or True)
     return B.main(), cleared
 
@@ -503,13 +507,13 @@ def test_t14_healths_step_5_clear_passes_and_refuses_an_unmapped_row(env, capsys
     """AR-461 F3: health's fed_board remedy ends with `--clear-owed-only`; the tool must take it, and pass the
     unmapped-keys refusal to the clear."""
     rc, cleared = _bulk(env.mp, env.tmp, "--source", SRC, "--clear-owed-only")
-    assert rc == 0 and cleared == [(SRC, {"refuse_unmapped": True})], cleared
+    assert rc == 0 and cleared == [(SRC, {"refuse_unmapped": True, **PROVED})], cleared
     rc, cleared = _bulk(env.mp, env.tmp, "--source", SRC, "--clear-owed-only", "--after-desktop-derive")
-    assert rc == 0 and cleared == [(SRC, {"refuse_unmapped": False})], cleared
+    assert rc == 0 and cleared == [(SRC, {"refuse_unmapped": False, **PROVED})], cleared
     rc, cleared = _bulk(env.mp, env.tmp, "--source", "ilostat", "--clear-owed-only")
     assert rc == 2 and cleared == [], "ilostat keeps its rule"
     rc, cleared = _bulk(env.mp, env.tmp, "--source", "abs", "--clear-owed-only")
-    assert cleared == [("abs", {})], "another source's call is exactly what it was"
+    assert cleared == [("abs", PROVED)], "another source gets no exemption"
 
 
 @pytest.fixture
@@ -1014,8 +1018,9 @@ def test_ar462_uncatalogued_streamed_keys_are_kept_as_evidence(tmp_path, monkeyp
     monkeypatch.setattr(dcb, "ROOT", str(root))
     import core.derive_csv as cdc
     monkeypatch.setattr(cdc, "_mirror_behind_store", lambda sources, sample=0: [])
+    monkeypatch.setattr(dcb.csv_proof, "refuse_missing", lambda *a, **k: [])
     reg = tmp_path / "registry.yaml"
-    reg.write_text("- source_id: zzfb\n  csv_misses: desktop_owed\n  csv_bulk: qualify_with_shard\n", encoding="utf-8")
+    reg.write_text("- source_id: zzfb\n  run_location: local\n  csv_misses: desktop_owed\n  csv_bulk: qualify_with_shard\n", encoding="utf-8")
     monkeypatch.setattr(config, "REGISTRY", str(reg))
     monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr(config, "STATE_DB", str(tmp_path / "state" / "state.db"))
@@ -1038,7 +1043,7 @@ def test_ar462_uncatalogued_streamed_keys_are_kept_as_evidence(tmp_path, monkeyp
     store = Store()
     monkeypatch.setattr(blob_mod, "R2Blob", lambda *a, **k: store)
     monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", "--source", "zzfb", "--bucket", "econ-data",
-                                      "--verify", "0", "--qualify-with-shard", "--only-catalogued",
+                                      "--verify", "0", "--qualify-with-shard", "--only-catalogued", "--allow-stale-mirror",
                                       "--failed-keys-file", str(tmp_path / "failed.tsv")])
     assert dcb.main() in (0, None)
     assert len(store.put) == 1, "only the catalogued key is written"

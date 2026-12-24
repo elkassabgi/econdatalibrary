@@ -322,8 +322,9 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
 # Reviewed: 2026-12-23, rv_switch/VERDICT.md ("the present launcher is correct"), the text of main ee2856c6d.
 # Reviewed: 2026-12-24, rv_queue: the 22 new lines of PR 409, all after the lock is released. The updater still starts, with
 # the planned sources, and the script still ends with `exit $rc`; the new start is in a try with a catch.
+# Reviewed: 2026-12-24, round 40 of the T0 switch review (rv_switch/VERDICT.md): one comment changed, and it is true.
 LAUNCHER_REVIEWED = {
-    "run_local_heavy.ps1": "23f4803205fbecd95031608c7d43e96b0536117672f6d1077b4732c7c2cdcabb",
+    "run_local_heavy.ps1": "8938b317fbb459d6fe274311135e4443935fd4b8740f877fbba53b98a6c7a955",
     "cadence_decision.ps1": "cb067adbf72a07521be356c10d0353953446f9f3ba11fa5c067d8bf1aabbbff2",
     "pass_priority.ps1": "a162790ce7689d73f17f2d0cfb7e9a3372f29ccfc0bcbd7f28df190fc8d5664e",
 }

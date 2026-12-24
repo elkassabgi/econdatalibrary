@@ -193,6 +193,7 @@ If the error names sub-units as `deferred (budget N min)` or `budget spent`, **n
 ## 6. Rules that apply to every repair here
 
 - **A key/parser change is a RE-PULL, never a merge** (R22). Changing what `series_key` means leaves the old and new grains coexisting; dedup cannot collapse them because they no longer collide. Use `mode="replace"`, or re-pull the table.
+- **A withdrawn value stays visible.** A merge adds and corrects rows; it never deletes one. When the publisher withdraws an observation or a whole series, the store and the served CSV keep it, users go on seeing it, and no health check reports it. To remove it is a reviewed deletion, not a fetcher change.
 - **Never patch dates — re-pull** (R288). A naive date repair on `cso` would have destroyed 11 of 12 rows; only a negative control caught it. And 41,091 of `stat_slovenia`'s fabricated dates land in 1900–2200, indistinguishable from real data, so no date test can find them.
 - **Verify against the store you are actually serving** (R296/R36). Under `AQUEDUCT_BACKEND=r2` the local directory is a scratch mirror of the last run only; a local check can under-report or give the opposite answer.
 - **When a probe reports ABSENCE, run it against something known PRESENT** (R316). An absence looks identical whether the data is missing or the probe is broken.

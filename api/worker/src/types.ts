@@ -33,6 +33,14 @@ export interface Env {
   CF_ANALYTICS_TOKEN?: string;
   CF_ACCOUNT_ID?: string;
 
+  // SERVICE WATCH (src/serviceWatch.ts). SERVICE_WATCH = "on" is its switch; SERVICE_WATCH_TEST = "1" adds a check
+  // that always fails, to see the mails arrive. EMAIL = the send_email binding (Cloudflare Email Service);
+  // ALERT_TO = an optional secret that names another mailbox for the watch.
+  SERVICE_WATCH?: string;
+  SERVICE_WATCH_TEST?: string;
+  EMAIL?: SendEmail;
+  ALERT_TO?: string;
+
   // SHARED LOGIN (owner directive; PLAN.md §6 "API keys + rate limit (echo
   // your rate limit)"): the hfdatalibrary users database is THE identity provider
   // for the whole Data Library family. This binding points at hfdatalibrary-db

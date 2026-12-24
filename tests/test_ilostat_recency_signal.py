@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import sqlite3
 import sys
 
 import pytest
@@ -75,7 +76,13 @@ def test_a_stored_since_does_not_win_over_the_published_date(tmp_path, monkeypat
 
 def test_nothing_published_passes_since_through(tmp_path, monkeypatch):
     _wire(monkeypatch, tmp_path, [("UNE_M", "u1", PAST)])
-    I.update(None, None)                                          # publishes; stamps the sidecar
+    res = I.update(None, None)                                    # publishes
+    monkeypatch.setattr(I.config, "STATE_DB", str(tmp_path / "state.db"))
+    con = sqlite3.connect(I.config.STATE_DB)                         # the CSV step of that pass is recorded
+    con.execute("CREATE TABLE build_receipt(source_id TEXT, unit_id TEXT, receipt TEXT)")
+    con.execute("INSERT INTO build_receipt VALUES('ilostat', '_all', ?)", (res.build_receipt,))
+    con.commit()
+    con.close()
     res = I.update(None, "2026-01-01")                            # nothing moved upstream
     assert res.changed_keys == {} and res.last_obs_date == "2026-01-01", (res.changed_keys, res.last_obs_date)
 

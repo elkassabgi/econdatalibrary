@@ -248,6 +248,15 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             for wf, run in _paused_run_members(workflows_root).items():
                 if sid in run:
                     problems.append(f"{sid}: paused, but {wf} still runs it")
+        if "csv_debt_closed" in e:
+            # {survey or public series: reason} (bls): it may leave the CSV debt unpaid (fetchers/bls._closed_debts: a
+            # survey closes only its series without data, a series id closes itself). A person's
+            # decision, so it needs words: without a reason it would be the silent loss that the debt exists to stop.
+            c = e["csv_debt_closed"]
+            if not (isinstance(c, dict) and c and all(isinstance(k, str) and isinstance(v, str) and len(v.strip()) >= 10
+                                                      for k, v in c.items())):
+                problems.append(f"{sid}: csv_debt_closed must be {{survey or series: reason}}, each reason in words, "
+                                f"got {c!r}")
         if "served_by" in e and e.get("served_by") not in SERVED_BY:
             # `served_by: lane` takes the orchestrator's CSV phase and retry drain OFF a source whose
             # own continuous job serves it (statcan, 2026-09-23). A typo must not silently put a
@@ -284,6 +293,13 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             # reserve. tests/test_admit_window_stoppable.py pins the declared set against the fetchers.
             if e.get("window_stop") is not True:
                 problems.append(f"{sid}: window_stop must be true (or absent), got {e.get('window_stop')!r}")
+        if "slot_day" in e:
+            # `slot_day: false` keeps a daily unit on the 21.6 h clock alone (strategies/base.cadence_due). For a costly
+            # unit of the desktop pass, which has no 06:00Z slot. False only: absent is the rule for every other unit.
+            if e.get("slot_day") is not False:
+                problems.append(f"{sid}: slot_day must be false (or absent), got {e.get('slot_day')!r}")
+            if e.get("cadence") != "daily":
+                problems.append(f"{sid}: slot_day needs cadence: daily, got {e.get('cadence')!r}")
         if "desktop_lane" in e:
             # A MITIGATION for windowless UNCTAD giants that held the desktop pass to its hard stop (review AR-467):
             #   skip - the SCHEDULED desktop pass does not attempt the unit (orchestrate._giant_lane_skip); an
@@ -347,6 +363,8 @@ def to_units(entry: dict) -> list[Unit]:
                 "run_location": entry.get("run_location") or "any",
                 # The start gate's window-stop declaration (see validate): `is True` only.
                 "window_stop": entry.get("window_stop") is True,
+                # False only when declared (see validate): the unit does not use the slot-day clause of cadence_due.
+                "slot_day": entry.get("slot_day") is not False,
                 # The scheduled pass's skip declaration (see validate): the validated value, else None.
                 "desktop_lane": entry.get("desktop_lane") if entry.get("desktop_lane") in DESKTOP_LANES else None,
                 "desktop_lane_exit": entry.get("desktop_lane_exit") if entry.get("desktop_lane") in DESKTOP_LANES

@@ -12,6 +12,14 @@ vintage without a per-dataset GET and (b) surfaces brand-new datasets. Vintage t
 ones are downloaded, parsed and merged (dedup + never-shrink). The store currently holds only 42
 of the catalog's ~337 datasets, so early runs will also BACKFILL the missing ones.
 
+A NEW VERSION WITHOUT A NEW ROW IS A CHANGE (2026-12-23). ONS publishes versions with the same keys and other values
+(regional-gdp-by-year versions 2 -> 3: 4,416 rows in both, 937 other values). Such a file was counted as an empty
+unit: the pass said "no new rows", made no CSV, and the version was noted as done. Now every replaced file counts, as
+added or as revised.
+
+A VERSION IS DONE ONLY AFTER ITS CSV STEP (_csv_pending.py). A pass that dies before a replaced dataset is in the
+pending file downloads it again, and counts it again.
+
 Store I/O via blob (R36); the vintage sidecar lives on the store, not the runner. Downloads run
 across a small thread pool (R40) since a first run touches hundreds of datasets.
 
@@ -75,8 +83,9 @@ import pyarrow as pa
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import NO_STAMP, Result
-from ._common import Tally, finalize
+from ._common import Tally
 from ._common import cancellable_pool
+from ._csv_pending import CsvPending, csvs_wait
 from jobs import ingest_ons_uk as ig   # reuse catalog walk + THE key builder
 
 SOURCE = "ons_uk"
@@ -128,6 +137,8 @@ def _catalog(raise_transient: bool):
 
 def current_vintage(unit) -> str | None:
     """Cheap probe: hash over every catalog dataset's (id, version|last_updated)."""
+    if csvs_wait(config.source_dir(SOURCE), SOURCE):
+        return None                                 # replaced files still wait for their CSVs: do not skip this unit
     items = _catalog(raise_transient=False)
     if not items:
         return None
@@ -232,8 +243,12 @@ def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
 
-    items = _catalog(raise_transient=True)
     sidecar = _load_sidecar(out_dir)
+    pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save_sidecar(out_dir, sidecar),
+                         lambda ds: os.path.join(out_dir, f"{ds}.parquet"))
+    pending.begin()
+
+    items = _catalog(raise_transient=True)
 
     # Which datasets actually need work: vintage moved, or we don't hold them yet.
     #
@@ -275,7 +290,7 @@ def update(unit, since) -> Result:
             continue
         path = os.path.join(out_dir, f"{ds_id}.parquet")
         cur_v = _vintage(it)
-        if sidecar.get(ds_id) == cur_v and blob.exists(path):
+        if pending.held(ds_id) == cur_v and blob.exists(path):
             continue
         href = ((it.get('links') or {}).get('latest_version') or {}).get('href')
         todo.append((ds_id, cur_v, href))
@@ -369,7 +384,10 @@ def update(unit, since) -> Result:
                         f"{ds_id}: write guard refused over {before:,} stored — {str(e)[:100]}")
                     continue
                 published += n
-                tally.added_unit(max(0, n - before))
+                if n > before:
+                    tally.added_unit(n - before)
+                else:
+                    tally.revised_unit(ds_id)    # the file was replaced: its CSV must be made, new row or not
                 # CURSORS AT THE CATALOGUE'S GRAIN — ONE PER DATASET, not one per series.
                 #
                 # This used to fold a cursor for every distinct store key, and the store key
@@ -402,7 +420,7 @@ def update(unit, since) -> Result:
                         cursors[ds_id] = iso
                 if md and (maxd is None or str(md) > str(maxd)):
                     maxd = md
-                sidecar[ds_id] = cur_v           # advance ONLY after a clean publish
+                pending.replaced(ds_id, cur_v, str(md) if md else None)    # ONLY after a clean publish
                 # Drop this dataset's payload before starting the next one. Without the
                 # explicit del, keys/dates/vals stay bound to the loop variables for the
                 # whole wave while the next dataset is already being parsed.
@@ -418,23 +436,29 @@ def update(unit, since) -> Result:
         # vintage sidecar and the rotation cursor are state that MUST survive an interrupted
         # run: without this, a capped run re-downloads the same datasets next tick and the
         # rotation never moves, which is the starvation this rotation exists to fix.
-        _save_sidecar(out_dir, sidecar)
+        pending.save()
         _save_rotation(out_dir, wave[-1][0])
         print(f"[ons_uk] wave {wave_start // WAVE_SIZE + 1} done "
               f"({min(wave_start + WAVE_SIZE, len(batch))}/{len(batch)} datasets), "
               f"rotation after={wave[-1][0]}, "
               f"arrow pool {pa.total_allocated_bytes() / 1e6:.0f} MB", flush=True)
 
-    # Deliberately NOT re-saving the sidecar or the rotation here. The per-wave saves above
-    # are already the durable record, and a trailing save that recomputed either from
+    # Deliberately NOT re-saving the rotation here. The per-wave save above
+    # is already the durable record, and a trailing save that recomputed it from
     # loop-local state is exactly how R311 undid its own fix 200 lines later.
+
+    # The receipt speaks for every pending dataset, so every one is reported: also those of an earlier pass, and one
+    # without any date.
+    for ds_id, (_v, newest) in pending.parts.items():
+        cursors.setdefault(ds_id, newest)
+    for ds_id in sorted(pending.owed):
+        tally.revised_unit(ds_id)
 
     if published == 0:
         published = sum(blob.row_count(os.path.join(out_dir, f))
                         for f in blob.list_parquets(out_dir))
 
-    res = finalize(tally, published, maxd or (since or None), source=SOURCE,
-                   series_cursors=cursors)
+    res = pending.result(tally, published, maxd or (since or None), series_cursors=cursors)
     if capped:
         # More datasets still owe work — do NOT let the strategy stamp a "fully current"
         # unit vintage, or the remaining backlog would be skipped next tick. NO_STAMP, not None:

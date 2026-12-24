@@ -2,6 +2,7 @@
 hand is refused with its reason, health calls it PAUSED (never red, never OK) and the daily report names it."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -97,3 +98,46 @@ def test_health_and_the_report_show_a_pause():
     assert head.count("wait for a re-derive") == 1 and "not rebuilt by a scheduled run" in head
     assert "p_local" in "\n".join(rest) and "p_cloud" in "\n".join(rest) and "runs" not in "\n".join(rest)
     assert paused_lines(ENTRIES[2:], health.paused_reason) == []
+
+
+# {source_id: the date and the report of its fold}. jobs/imf_direct_key_dims.json keeps `retired_key_dims` AFTER the fold
+# too, because the copy stays in the store, so the pin file cannot say that the fold is done. The person who ends the
+# pause says it here, in the same reviewed change.
+FOLDED: dict = {}
+
+
+def _waits_for_its_fold(entries, key_dims, folded) -> list:
+    """The sources that may run although the store still needs tools/fold_imf_key_form.py: a new pull comes first then, and
+    the tool refuses."""
+    retired = {s for s, e in key_dims.items() if isinstance(e, dict) and e.get("retired_key_dims")}
+    return sorted(e["source_id"] for e in entries
+                  if e["source_id"] in retired and "paused" not in e and not folded.get(e["source_id"]))
+
+
+def test_a_source_with_a_retired_key_form_stays_paused_until_its_fold_is_named():
+    with open(os.path.join(ROOT, "jobs", "imf_direct_key_dims.json"), encoding="utf-8") as fh:
+        dims = json.load(fh)
+    entries = registry.load()["sources"]
+    assert _waits_for_its_fold(entries, dims, FOLDED) == [], "fold the store first, then name the report in FOLDED"
+    ended = [{k: v for k, v in e.items() if k != "paused"} for e in entries]
+    assert "imf_gfssoo_direct" in _waits_for_its_fold(ended, dims, {}), "control: the pause ends without the fold"
+    assert "imf_gfssoo_direct" not in _waits_for_its_fold(ended, dims, {"imf_gfssoo_direct": "2027-01-10, DONE.json"})
+
+
+def test_the_error_of_the_owed_texts_is_printed_without_a_key(monkeypatch, capsys):
+    import contextlib
+
+    from core import catalog_path
+    from updater.strategies.fetchers import cepii_baci
+
+    def fail():
+        raise RuntimeError("GET https://host.example/a?apikey=PLANTED123 failed")
+    monkeypatch.setattr(runmod, "_selfhost_preflight", lambda a: True)
+    monkeypatch.setattr(catalog_path, "writer_lock", contextlib.nullcontext)
+    monkeypatch.setattr(orchestrate, "run_once", lambda **k: [])
+    monkeypatch.setattr(registry, "load", lambda: {"sources": []})
+    monkeypatch.setattr(cepii_baci, "write_owed_texts", fail)
+    monkeypatch.setattr(sys, "argv", ["run"])
+    runmod.main()
+    out = capsys.readouterr().out
+    assert "texts: not tried - RuntimeError: GET https://host.example/a" in out and "PLANTED123" not in out

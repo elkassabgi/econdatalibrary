@@ -83,7 +83,7 @@ def _table_id(entry):
 
 def _catalog(raise_transient: bool):
     try:
-        cat = ig.load_catalog()
+        cat = ig.fetch_catalog()          # KSH's list of now, on every pass
     except Exception as e:
         if raise_transient:
             raise TransientError(f"ksh_stadat: toc.json fetch failed: {e}")
