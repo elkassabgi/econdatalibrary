@@ -164,3 +164,37 @@ def test_after_minute_30_a_queued_whole_dataset_is_not_asked_whole_again(eu, mon
     monkeypatch.setattr(eurostat.time, "monotonic", lambda: next(clock))
     eu(size=2, aa=[TICKET, CSV])
     assert [w for _f, w, _t in eu.asked] == ["whole", "tail"]
+
+
+# ---- a table that we hold and that comes without a row ----------------------------------------------------------------
+
+HEADER = CSV.splitlines(keepends=True)[0]
+
+
+def test_a_held_table_without_a_row_is_asked_in_the_next_pass_and_then_named(eu, capsys):
+    res, state = eu(aa=[HEADER], bb=[CSV])
+    row = state["aa"]
+    assert res.status == "ok" and row["status"] == _giant.ASK_AGAIN and row["vintage"] == "01.12.2026"
+    assert "aa: an answer without a row, stored rows kept; the next pass asks again" in capsys.readouterr().out
+    res, state = eu(rows={"aa": row}, aa=[HEADER], bb=[CSV])
+    row = state["aa"]
+    assert res.status == "partial" and "aa: an answer without a row, stored rows kept" in res.error
+    assert row["status"] == "transient_fail" and row["vintage"] == "01.12.2026" and row["fails"] == 1
+    assert eu.values("aa") == [2.0]
+    res, state = eu(rows={"aa": {**row, "failed_at": "2026-12-01T00:00:00+00:00"}}, aa=[HEADER], bb=[CSV])
+    assert res.status == "partial" and state["aa"]["fails"] == 2, "it stays named, with a longer wait"
+    res, state = eu(rows={"aa": {**row, "failed_at": "2026-12-01T00:00:00+00:00"}}, aa=[CSV])
+    assert res.status == "ok" and state["aa"]["status"] == "ok" and "no_rows" not in state["aa"]
+
+
+def test_a_held_table_that_a_person_closed_is_no_failure(eu, monkeypatch):
+    from updater.strategies.fetchers import _ended_tables
+    monkeypatch.setattr(_ended_tables, "state", lambda source, name: "ended" if name == "aa" else None)
+    res, state = eu(rows={"aa": {"status": _giant.ASK_AGAIN, "vintage": "01.12.2026", "no_rows": 1}}, aa=[HEADER], bb=[CSV])
+    assert res.status == "ok" and state["aa"]["status"] == "empty" and state["aa"]["vintage"] == "20.12.2026"
+
+
+def test_a_table_that_never_had_a_row_keeps_the_stamp(eu, monkeypatch):
+    monkeypatch.setattr(_giant, "_max_obs_date", lambda p: None)
+    res, state = eu(size=2, aa=[HEADER], bb=[CSV])
+    assert state["aa"]["status"] == "empty" and state["aa"]["vintage"] == "20.12.2026"

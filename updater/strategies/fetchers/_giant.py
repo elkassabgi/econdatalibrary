@@ -1077,6 +1077,26 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                 state[fid] = flow_st
                 _pause()
                 continue
+            if (status != "no_change" and (table is None or table.num_rows == 0) and since is not None
+                    and _stored_max(out_path) is not None):
+                # WE HOLD ROWS OF IT AND ASKED FROM A DAY THAT WE HOLD, so the answer must have at least one row. Until
+                # 2026-12-24 this counted as quiet and took the new vintage: a 404 for a table that moved looked like
+                # "no new data". The vintage stays now. The first time the next pass asks again (ASK_AGAIN), the second
+                # time in a row it is a named failure, unless a person wrote the flow in _ended_tables.
+                said, before = "an answer without a row", tally.missing
+                if not flow_st.pop("no_rows", None):
+                    print(f"[{source}] {fid}: {said}, stored rows kept; the next pass asks again", flush=True)
+                    tally.empty_unit()
+                    flow_st.update(status=ASK_AGAIN, no_rows=1)
+                else:
+                    tally.missing_unit(source, fid, said, held=True)
+                    if tally.missing > before:
+                        flow_st.update(status="transient_fail", error=said + ", stored rows kept", no_rows=1)
+                    else:
+                        flow_st.update(status="empty", vintage=meta.get("vintage"))
+                state[fid] = flow_st
+                _pause()
+                continue
             if status in ("empty", "no_change") or table is None or table.num_rows == 0:
                 # 200 with no NEW rows in the tail = genuine quiet flow; SAFE to advance the
                 # change-feed vintage (we proved upstream's catalogue token == fetched data).
@@ -1163,6 +1183,7 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
             total_rows += n
             if last and (max_last is None or str(last) > str(max_last)):
                 max_last = str(last)
+            flow_st.pop("no_rows", None)
             flow_st.update(status="ok", vintage=meta.get("vintage"), last_obs_date=last,
                            obs_count=n)
             state[fid] = flow_st
