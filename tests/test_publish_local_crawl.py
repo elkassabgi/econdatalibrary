@@ -1060,6 +1060,7 @@ def test_the_mail_says_what_was_published_and_what_waits(rnd):
     assert "ATTENTION 2 table(s) wait for a person" in text and "T: lost_rows: 1" in text
     assert "1 new table(s) are stored but NOT visible to users yet: no search, no download" in text
     assert "0 backup object(s), 0.0 GB" in text
+    assert "gus_dbw publish round: ATTENTION it never ran" in text, "its folder is there, without a status.json"
     assert "corrected dates" not in text and "did not end" not in text
     s = beat["local_publish"]["cbs_nl"]
     more = {"local_publish": {"cbs_nl": {**s, "catalogue_owed": 118, "names_to_clear_n": 5, "never": 2, "cut_over": True,
@@ -1070,7 +1071,9 @@ def test_the_mail_says_what_was_published_and_what_waits(rnd):
     assert "after the next nightly swap" in text
     off = {"local_publish": {"cbs_nl": {**s, "off": "no ENABLED file"}}}
     assert "switched off: no ENABLED file" in sd.local_publish_lines(off, now)[0]
-    assert "gus_dbw publish round: ATTENTION it never ran" in text
+    assert "gus_dbw publish round: ATTENTION the workstation beat does not name it" in text, "`more` has cbs_nl only"
+    nothing = "\n".join(sd.local_publish_lines({"local_publish": {}}, now))
+    assert all(f"{src} publish round: ATTENTION the workstation beat does not name it" in nothing for src in p.SOURCES)
     assert "not checked for" in "\n".join(sd.local_publish_lines(beat, now + dt.timedelta(days=3)))
     assert "UNKNOWN" in sd.local_publish_lines({"utc": "x"}, now)[0] and sd.local_publish_lines({"unreadable": "x"}, now) == []
 

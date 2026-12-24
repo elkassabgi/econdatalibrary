@@ -428,8 +428,12 @@ def local_publish_lines(beat, now: dt.datetime) -> list:
     doc, out = beat.get("local_publish"), []
     if not isinstance(doc, dict):
         return ["     local publish: ATTENTION UNKNOWN - the workstation beat carries no publish status"]
-    for src, s in sorted(doc.items()):
-        head = f"     {src} publish round: "
+    from updater.writer_lock import LOCAL_CRAWLS             # noqa: PLC0415
+    for src in sorted({*LOCAL_CRAWLS, *doc}):
+        s, head = doc.get(src), f"     {src} publish round: "
+        if src not in doc:                                   # a source that the beat leaves out must not leave the mail
+            out.append(head + "ATTENTION the workstation beat does not name it, so its state is UNKNOWN")
+            continue
         if not isinstance(s, dict) or "unreadable" in s:
             out.append(head + "ATTENTION the status could not be read: " + str(s)[:120])
             continue
