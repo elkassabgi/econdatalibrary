@@ -40,8 +40,10 @@ FINANCIAL_FIELDS = [
 # deduplicate
 FINANCIAL_FIELDS = list(dict.fromkeys(FINANCIAL_FIELDS))
 
+# NAME, not INSTNAME: the list of institutions has no INSTNAME, and the API does not say so. The column was empty in all
+# 27,835 stored rows, and no public title had the name of its bank (2026-12-24).
 INST_FIELDS = [
-    "CERT","INSTNAME","CITY","STALP","ZIP","REPDTE","ASSET","DEP","NETINC",
+    "CERT","NAME","CITY","STALP","STNAME","ZIP","REPDTE","ASSET","DEP","NETINC",
     "EQ","ESTYMD","ENDEFYMD","ACTIVE","SPECGRP","CHRTAGNT","INSDATE",
     "NAMEHCR","HCTMULT","TRUST","INSURED","RSSDHCR","STCHRTR",
 ]
