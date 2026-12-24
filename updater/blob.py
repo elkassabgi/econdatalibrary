@@ -1051,8 +1051,8 @@ def refuse_unless_live_checkout(what: str) -> None:
     same = lambda x, y: os.path.normcase(os.path.realpath(x)) == os.path.normcase(os.path.realpath(y))  # noqa: E731
     wrong = [f"{name} is {actual}, must be {want}" for name, actual, want in places if not same(actual, want)]
     if wrong:
-        raise cutover.CutoverRefused(f"refused: {what} changes what users are served, and after T0 only the "
-                                     f"live checkout may: " + "; ".join(wrong) + " (R1203)")
+        raise cutover.NotLiveCheckout(f"refused: {what} changes what users are served, and after T0 only the "
+                                      f"live checkout may: " + "; ".join(wrong) + " (R1203)")
     _live_checkout_ok[places] = _time.monotonic()
 
 

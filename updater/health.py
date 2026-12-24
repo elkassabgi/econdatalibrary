@@ -21,11 +21,11 @@ import sys
 from collections import Counter
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
-from core import coverage_dates
+from core import coverage_dates, cutover
 from . import config, registry
 from .error_text import no_request_query
 from .calendars import closed_test, daily_data_clock, holiday_test, weekends_open
-from .state import StateStore
+from .state import CSV_DRAIN_ALL, StateStore
 from .notes import REST_NOTE
 from .strategies.base import CADENCE_DAYS, NON_FAILURE_NOTES, PROBE_NOTE
 
@@ -412,7 +412,7 @@ def _stuck_succ_age(store, sid, entry, units, succ_age, now):
 
 def giant_skip_held(entry: dict) -> bool:
     """Is this a registry `desktop_lane: skip` source? The scheduled desktop pass never attempts it
-    (orchestrate._giant_lane_skip), so its store does not refresh and no current route can finish a turn: it is
+    (orchestrate._giant_lane_skip), so its store does not refresh: it is
     HELD at ATTENTION or worse, never OK or ROTATING, whatever its state rows say (review AR-467 C4). One rule
     for the health gate and the digest. A `desktop_lane: last` source is still attempted and is not held."""
     return (entry or {}).get("desktop_lane") == "skip"
@@ -442,6 +442,20 @@ def _resolver_prefix_grain() -> set | None:
         return set(_resolve._FLOW_GRAIN) | set(_resolve._DOT_TABLE_GRAIN)
     except Exception:                                                    # noqa: BLE001
         return None
+
+
+def csv_drain_crash_text(r, queue) -> str:
+    """The line of one StateStore.csv_drain_crashes() row. `queue`: StateStore.csv_retry_backlog(), or None when it
+    could not be read. The digest uses it too. It gives the day of the last crash, so an old one does not look new."""
+    n, quiet = int(r["crashes"] or 1), int(r["quiet"] or 0)
+    if queue is None:
+        wait = "the number of ids that wait is unknown"
+    else:
+        ids = sum(int(v[0] or 0) for s, v in queue.items() if r["source_id"] in (s, CSV_DRAIN_ALL))
+        wait = f"{ids:,} ids still wait" if ids else "no id waits"
+    return (f"CSV RETRY DRAIN: last crash {str(r['last_utc'])[:16]} UTC, {r['reason']}"
+            + (f" ({n} crashes, the first {str(r['first_utc'])[:16]})" if n > 1 else "")
+            + f"; since then {quiet} drains ended without a crash, {wait}")
 
 
 def csv_retry_backlog_of(entry, now) -> "dict | None":
@@ -480,6 +494,43 @@ def csv_retry_backlog_of(entry, now) -> "dict | None":
         oldest += f" (enqueued time unreadable: {str(lo)[:32]})"
     return {"ids": n, "oldest_days": None if age is None else round(age, 1), "unstamped": nul,
             "text": f"CSV-RETRY BACKLOG: {n:,} ids, {oldest} - served CSVs may lag the store"}
+
+
+# ==================================================================================== CATALOGUED WITHOUT DATA
+_NO_DATA_HOLD = _re.compile(r"CATALOGUED WITHOUT DATA since (\S+) \[([^\]]*)\]")
+
+
+def no_data_hold_of(last_error, now) -> "dict | None":
+    """The public series without any stored row that a unit's last pass named (updater/strategies/fetchers/bls.py), or None.
+
+    Read whatever the status is: the pass keeps the status that its data earned, so that the other series of the source
+    keep a true date, and this line is the only sign that a user can find a series which has nothing to download."""
+    m = _NO_DATA_HOLD.search(last_error or "")
+    if not m:
+        return None
+    age = _age_days(m.group(1), now)
+    return {"since": m.group(1), "age_days": None if age is None else round(age, 1),
+            "text": f"CATALOGUED WITHOUT DATA since {m.group(1)[:10]} "
+                    f"({'age unknown' if age is None else f'{age:.0f} days'}): {m.group(2)[:400]} - take them out of the "
+                    f"catalogue, or close them with a reason (registry.yaml, csv_debt_closed)"}
+
+
+# ============================================================================================== KEY FORM HOLD
+_KEY_FORM_HOLD = _re.compile(r"KEY FORM HOLD since (\S+) \(([^)]*)\): (.*)", _re.S)
+
+
+def key_form_hold_of(last_error, now) -> "dict | None":
+    """The key-form hold that a unit's last pass reported (updater/strategies/fetchers/_key_hold.KeyHold.note), or None.
+
+    Such a source gets no data, or data whose meaning changed, until a person decides. It is read from the error text
+    because that text is the only thing about it that the state store carries to this process."""
+    m = _KEY_FORM_HOLD.search(last_error or "")
+    if not m:
+        return None
+    age = _age_days(m.group(1), now)
+    days = "age unknown" if age is None else f"{age:.0f} days"
+    return {"since": m.group(1), "age_days": None if age is None else round(age, 1),
+            "text": f"KEY FORM HOLD since {m.group(1)[:10]} ({days}): {m.group(3)[:300]} [{m.group(2)}]"}
 
 
 # =============================================================================================== STUCK-RUN ALARM
@@ -1313,6 +1364,7 @@ def assess(store=None) -> dict:
     dowed: dict = {}
     for r in store.csv_desktop_owed():
         dowed.setdefault(r["source_id"], []).append(r)
+    crashed = {r["source_id"]: r for r in store.csv_drain_crashes()}
     # csv_retry_queue per source, ONE GROUP BY: {source_id: (ids, oldest enqueued_utc, ids with no stamp)}
     retry_q = store.csv_retry_backlog()
     # ids whose published CSV has dates that must not go to the catalogue: {source_id: {reason: ids}}. Shown only.
@@ -1646,7 +1698,7 @@ def assess(store=None) -> dict:
                            f"--only-catalogued --bucket econ-data` (never --allow-stale-mirror; it prints "
                            f"'NOT clearing' there, which is expected); (4) read the served CSVs back; "
                            f"(5) then, from the checkout with ECONDL_ROOT unset, `tools/derive_csv_bulk.py "
-                           f"--source {sid} --clear-owed-only`")
+                           f"--source {sid} --clear-owed-only --proof <f>/logs/csv_complete_{sid}.json`")
             elif e.get("csv_ids") == "shard_qualified":
                 # fhfa (registry `csv_ids: shard_qualified`): served WIDE, so tools/derive_csv_bulk.py skips every
                 # file and exits 2 - naming it would be a payer that cannot pay (R1844). AHEAD of the csv_misses
@@ -1676,6 +1728,17 @@ def assess(store=None) -> dict:
                            f"R2's parquets, then `tools/derive_csv_bulk.py --source {sid} --clear-owed-only "
                            f"--after-desktop-derive`; a bulk campaign cannot pay it and is refused. "
                            f"Note: {_n[:240]}; keys: {_note.split(' keys=', 1)[1][:300] if ' keys=' in _note else '?'}")
+            elif sid == "eia":
+                # Table ids over series_id files: the bulk tool writes none of them, and derive_eia_tables without
+                # --rewrite skips every CSV that exists.
+                _remedy = (f"sync the eia parquets from R2, then run `tools/derive_eia_tables.py --bucket econ-data "
+                           f"--rewrite`: it writes every CSV again and clears this row only when all were written")
+            elif sid == "bea":
+                # The bulk tool refuses it: only the resolver leaves out the cells that BEA shows with a mark.
+                _remedy = (f"run `python -m core.derive_csv --bucket econ-data --source {sid} --only all`, then "
+                           f"`tools/derive_csv_bulk.py --source {sid} --clear-owed-only`. It derives series by series, "
+                           f"for days, and a {sid} pass that changes a store file in that time takes its proof away: let "
+                           f"no {sid} pass run beside it")
             elif sid == "noaa":
                 # NCEI renamed the Canadian stations CA0 -> CAN: the bulk tool writes a renamed store
                 # key under its CATALOGUED CA0 id, never as an uncatalogued CAN object, and refuses
@@ -1686,6 +1749,11 @@ def assess(store=None) -> dict:
             else:
                 _remedy = (f"run tools/derive_csv_bulk.py --source {sid}; its zero-error "
                            f"campaign stamp clears this row")
+            if "--clear-owed-only" in _remedy:
+                _remedy += (f". The clear asks for the proof file of a run that wrote EVERY catalogued CSV of {sid} and "
+                            f"began after this row was booked. A list of some ids makes none; a whole campaign of that "
+                            f"tool, or `python -m core.derive_csv --bucket econ-data --source {sid} --only all`, does (an "
+                            f"object that the store already holds is compared, not sent)")
             attention = [
                 f"full re-derive OWED since {str(owe.get('noted_utc') or '?')[:10]} "
                 f"(store vintage {owe.get('vintage') or '?'}): served CSVs predate the "
@@ -1742,15 +1810,31 @@ def assess(store=None) -> dict:
             ] + list(attention)
             if health in ("OK", "ROTATING"):
                 health = "ATTENTION"
+        # CATALOGUED WITHOUT DATA: a person must decide. Said for every source, live or not, and for every status.
+        ndh = next((h for u in units if (h := no_data_hold_of(u.get("last_error"), now))), None)
+        if ndh:
+            attention = [ndh["text"]] + list(attention)
+            if health in ("OK", "ROTATING"):
+                health = "ATTENTION"
         if giant_skip_held(e):
             # HELD, never green (see giant_skip_held): the reason PREPENDED like the owed notes because it
             # changes the verdict; a worse verdict (RED-*) stands.
             _age = "never" if succ_age is None else f"{succ_age:.0f}d ago"
+            # after T0 no cloud writer clamps -Only; the latest day is in the daily mail (send_digest.exception_verdicts)
+            _route = ("its latest day and the reason are in the giant units section of the daily mail" if cutover.is_cut_over()
+                      else "no current route can finish a turn (-Only is clamped and hard-stopped like the nightly pass)")
             attention = [
                 f"GIANT SKIP (registry desktop_lane: skip): the scheduled desktop pass does not attempt {sid}, "
-                f"so its store does not refresh (last success {_age}); no current route can finish a turn "
-                f"(-Only is clamped and hard-stopped like the nightly pass). Exit: "
+                f"so its store does not refresh (last success {_age}); {_route}. Exit: "
                 f"{e.get('desktop_lane_exit') or 'NOT DECLARED'}"] + list(attention)
+            if health in ("OK", "ROTATING"):
+                health = "ATTENTION"
+        # KEY FORM HOLD: a person must decide. Said for every source, live or not (the gate skips one that is not live, and
+        # its status alone reads "partial" without a reason).
+        kfh = next((h for u in units if u.get("status") in ATTENTION_STATUSES
+                    and (h := key_form_hold_of(u.get("last_error"), now))), None)
+        if kfh:
+            attention = [kfh["text"]] + list(attention)
             if health in ("OK", "ROTATING"):
                 health = "ATTENTION"
         # CSV-RETRY BACKLOG (see CSV_RETRY_BACKLOG_DAYS): LAST of the holds, so `backlog_hold` is True only when this
@@ -1769,6 +1853,16 @@ def assess(store=None) -> dict:
                 attention = [backlog["text"]] + list(attention)
             else:
                 attention = list(attention) + [backlog["text"]]
+        # A CRASH OF THE CSV RETRY DRAIN is shown from the first day; the backlog above speaks only after 7 days. Shown,
+        # NOT gated, like the backlog. Never in the digest's calm list, so `rotating_before` is taken back.
+        crash_hold = False
+        if sid in crashed:
+            rotating_before = False
+            if health in ("OK", "ROTATING") or backlog_hold:
+                health, crash_hold = "ATTENTION", True
+                attention = [csv_drain_crash_text(crashed[sid], retry_q)] + list(attention)
+            else:                             # second: the reason of the verdict stays first, and [:10] keeps this
+                attention = [*attention[:1], csv_drain_crash_text(crashed[sid], retry_q), *attention[1:]]
         if refused_dates.get(sid):               # a note, not a verdict: the data is right, its two dates are old
             attention = list(attention) + ["CATALOGUE DATES: " + coverage_dates.refused_text(refused_dates[sid])]
 
@@ -1817,6 +1911,8 @@ def assess(store=None) -> dict:
             "n_discontinued": len(discontinued),
             "discontinued_series": discontinued[:10],
             "attention": attention[:10],
+            "no_data_hold": ndh,                 # {"since", "age_days", "text"} or None
+            "key_form_hold": kfh,                # {"since", "age_days", "text"} or None
             # {"ids", "oldest_days" (None = a row has no stamp), "unstamped"} past CSV_RETRY_BACKLOG_DAYS, else None
             "csv_retry_backlog": ({k: backlog[k] for k in ("ids", "oldest_days", "unstamped")}
                                   if backlog else None),
@@ -1824,6 +1920,11 @@ def assess(store=None) -> dict:
             "csv_retry_backlog_hold": backlog_hold,
             # True when that hold moved a ROTATING row: the digest still lists its rows as in progress (normal)
             "rotating_before_backlog": rotating_before,
+            # {"reason", "first_utc", "last_utc", "crashes", "quiet"} of a crash that is still shown, else None. The
+            # hold: this and the backlog alone keep the row at ATTENTION, so gate_failures does not count it
+            "csv_drain_crash": ({k: crashed[sid][k] for k in ("reason", "first_utc", "last_utc", "crashes", "quiet")}
+                                if sid in crashed else None),
+            "csv_drain_crash_hold": crash_hold,
             # STUCK-RUN ALARM lines of this source ([] = none; None = the runs history could not be read). Shown only:
             # `health` above is computed without it (phase 1).
             "repeat_failure": (stuck_by.get(sid, []) if stuck_by is not None else None),
@@ -1852,13 +1953,34 @@ def assess(store=None) -> dict:
                 f"retirement"],
         })
 
+    # The drain after the unit loop crashed outside any one source: a row of its own. (A source that has left the
+    # registry has no drain any more, so its old crash is not shown.)
+    if CSV_DRAIN_ALL in crashed:
+        rows.append({
+            "source": CSV_DRAIN_ALL, "strategy": None, "cadence": "unknown", "live": False,
+            "run_location": "unknown", "health": "ATTENTION",
+            "last_success_age_d": None, "last_attempt_age_d": None,
+            "newest_obs": None, "frontier_obs": None, "newest_obs_age_d": None,
+            "data_clock_age_d": None, "business_calendar": None,
+            "upstream_verified": None, "n_series_tracked": 0, "n_discontinued": 0,
+            "discontinued_series": [],
+            "attention": [csv_drain_crash_text(crashed[CSV_DRAIN_ALL], retry_q)], "csv_drain_crash_hold": True,
+        })
+
     order = {"RED-SLA": 0, "RED-DATA": 1, "RED-UNRUN": 2, "ATTENTION": 3, "PENDING": 4,
              "PAUSED": 5, "ROTATING": 6, "OK": 7}
     rows.sort(key=lambda r: (order.get(r["health"], 9), r["source"]))
     summary = {}
     for r in rows:
         summary[r["health"]] = summary.get(r["health"], 0) + 1
+    try:
+        from .published_values import value_lines                        # noqa: PLC0415
+        values = value_lines(store.db, now)
+    except Exception as e:                                               # noqa: BLE001 - said, never an empty section
+        values = [f"  published values: could not be read ({type(e).__name__})"]
     return {"generated_utc": now.isoformat(timespec="seconds"),
+            # stored numbers that became empty, and series without a published number: shown, no verdict changes
+            "value_lines": values,
             "sla_tolerance_periods": SLA_TOLERANCE, "summary": summary, "sources": rows,
             "repeat_failures": stuck_summary}
 
@@ -1892,10 +2014,16 @@ def gate_failures(report: dict) -> list[str]:
     statement from "this is fine", and only one of them is true."""
     bad = ("RED-SLA", "RED-DATA", "RED-UNRUN", "ATTENTION", "PENDING")
     # NOT YET A GATE: a row held at ATTENTION by the CSV-RETRY BACKLOG alone (csv_retry_backlog_hold) is shown in
-    # the table, the summary, health.json and the digest, but does not fail this gate (CSV_RETRY_BACKLOG_DAYS).
+    # the table, the summary, health.json and the digest, but does not fail this gate (CSV_RETRY_BACKLOG_DAYS). The same
+    # for a crash of the csv retry drain (csv_drain_crash_hold).
     return [f"{r['health']:<10} {r['source']}" for r in report["sources"]
             if r.get("live") and r["health"] in bad and _judged_here(r)
-            and not r.get("csv_retry_backlog_hold")]
+            and not r.get("csv_retry_backlog_hold") and not r.get("csv_drain_crash_hold")]
+
+
+def _crash_line(row: dict) -> str:
+    """The line of the drain crash. For a paused source it is not the first one."""
+    return next(t for t in row["attention"] if t.startswith("CSV RETRY DRAIN: last crash"))
 
 
 def _judged_here(row: dict) -> bool:
@@ -1957,6 +2085,10 @@ def route_silence(report: dict) -> "list[str]":
       * the route must have succeeded at some point. A route where nothing has EVER succeeded
         is unconfigured, not silent, and would otherwise be permanently red from day one.
     """
+    # AFTER T0 THERE IS ONE ROUTE: this machine runs every source and gate_failures judges each one by name, so no
+    # route is left that "runs elsewhere". (An entry without run_location reads as the cloud's, which no longer runs.)
+    if execution_location() == "local" and cutover.is_cut_over():
+        return []
     now = datetime.now(timezone.utc)
     routes: dict = {}
     for r in report["sources"]:
@@ -2002,7 +2134,7 @@ def route_silence(report: dict) -> "list[str]":
     return out
 
 
-_KNOWN_ARGS = {"--json", "--red", "--fail-past-2x-sla", "--stuck"}
+_KNOWN_ARGS = {"--json", "--red", "--fail-past-2x-sla", "--stuck", "--read-only"}
 
 
 def stuck_cli(now=None) -> list:
@@ -2031,7 +2163,9 @@ def main():
         for line in stuck_cli():
             print(line)
         return
-    report = assess()
+    # --read-only (tools/selfhost/run_daily_gate.ps1): state.db is opened mode=ro, so the gate neither needs the writer
+    # lock nor waits for a pass that holds it. health.json, this module's own file, is still written.
+    report = assess(StateStore.read_only()) if "--read-only" in sys.argv else assess()
     config.ensure_dirs()
     out = os.path.join(config.STATE_DIR, "health.json")
     with open(out, "w", encoding="utf-8") as f:
@@ -2042,6 +2176,10 @@ def main():
         print(f"wrote {out}")
         return
 
+    if report.get("value_lines"):
+        print("published values (information; no verdict changes):")
+        for line in report["value_lines"]:
+            print(line)
     red_only = "--red" in sys.argv
     bad = ("RED-SLA", "RED-DATA", "RED-UNRUN", "ATTENTION")
     print(f"=== Aqueduct health  {report['generated_utc']}  ===")
@@ -2095,12 +2233,27 @@ def main():
         silent = route_silence(report)
         for line in silent:
             print(f"\n{line}")
+        drain = [r for r in report["sources"] if r.get("csv_drain_crash_hold")]
+        if drain:
+            print(f"\nCSV RETRY DRAIN, A CRASH ({len(drain)} row(s) held at ATTENTION; shown, NOT gated):")
+            for r in drain:
+                print(f"  {r['source']:<36} {_crash_line(r)}")
         fails = gate_failures(report)
+        ndh = [r for r in report["sources"] if r.get("no_data_hold")]
+        if ndh:
+            print(f"\nCATALOGUED WITHOUT DATA ({len(ndh)} source(s), live or not: ATTENTION until a person decides):")
+            for r in ndh:
+                print(f"  {r['source']:<36} {r['no_data_hold']['text']}")
         held = [r for r in report["sources"] if r.get("csv_retry_backlog_hold")]
         if held:
             print(f"\nCSV-RETRY BACKLOG ({len(held)} source(s) held at ATTENTION by it alone; shown, NOT gated yet):")
             for r in held:
                 print(f"  {r['source']:<36} {(r.get('attention') or ['?'])[0]}")
+        kfh = [r for r in report["sources"] if r.get("key_form_hold")]
+        if kfh:
+            print(f"\nKEY FORM HOLD ({len(kfh)} source(s), live or not: ATTENTION until a person decides):")
+            for r in kfh:
+                print(f"  {r['source']:<36} {r['key_form_hold']['text']}")
         if fails:
             print(f"\nHEALTH GATE FAILED: {len(fails)} live-tier source(s) "
                   f"unhealthy (§5.3 — red run, GH notification):")

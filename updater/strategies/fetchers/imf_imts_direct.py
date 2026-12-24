@@ -168,7 +168,7 @@ _DEBT_LABEL = "owed keys of an earlier merge (mark kept; a pass that merges hand
 
 
 def current_vintage(unit):
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def update(unit, us):

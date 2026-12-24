@@ -6,17 +6,22 @@ computed from the projection. The product dimension is aggregated away and every
 — a derived total presented as native grain would misrepresent the data.
 
 LICENCE GATE BEFORE ANYTHING (etalab-2.0): the licence requires "the date of the last update of
-the data is mentioned when known". The metadata records the dataset version V-string CEPII
-itself publishes (V202601 = 2026-01) — a publisher-stated marker, month precision, with no
-fabricated day (the same reasoning cepii_gravity's gate closure used to REFUSE inventing
-"2022-11-01" from V202211). --lastmod upgrades it to the exact file Last-Modified when CEPII is
-reachable to observe one.
+the data is mentioned when known". CEPII states that date on its product page, for the release that the page
+shows. The credit line and the citation come from texts(): the release that the STORE proves, and that date with the day
+on which we read it. R136: never drop a known date, never invent one. So only a NEW release without a stated date gets a text
+with the release only; when the catalogue holds a date for the same release, nothing is written.
+After T0 the pass that loads a release calls write_texts(), and later passes try again while it is owed. The TITLES name the
+release too, and this tool writes them: a person runs --vintage after a new release (the daily mail says so).
+
+    python tools/catalog_cepii_baci.py --vintage V202601 [--apply]     # every row: titles, dates, texts
+    python tools/catalog_cepii_baci.py --texts-only [--apply]          # the credit line and the citation only (after T0)
 
 --apply writes; without it, a dry run prints what would happen and changes nothing.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import io
 import json
@@ -46,18 +51,133 @@ def country_names(zip_path: str) -> dict[str, str]:
             for r in rows if r.get("country_iso3")}
 
 
+def texts(facts: dict) -> dict:
+    """The credit line and the metadata keys, from updater.strategies.fetchers.cepii_baci.release_facts()."""
+    ver, stated = facts["release"], facts["stated"]
+    lic = "Licence Ouverte / Open Licence 2.0 (Etalab)"
+    date = f"last update stated by CEPII: {stated} (read on {facts['read_on']})" if stated else None
+    return {
+        "attribution": f"Source: CEPII, BACI database, version {ver}, {lic}" + (f"; {date}." if date else "."),
+        "metadata": {
+            "citation_short": "CEPII, BACI database.",
+            "citation_long": ("Gaulier, G. and Zignago, S. (2010) BACI: International Trade Database at the Product-Level. The "
+                              f"1994-2007 Version. CEPII Working Paper, N°2010-23. Data: CEPII, BACI, version {ver}, {lic}"
+                              + (f", {date}" if date else "") +
+                              "; summed over the HS6 products to country-pair totals by the Elkassabgi Data Library."),
+            "dataset_version": ver,
+            "last_update": stated,                          # None: the key is left out
+        },
+    }
+
+
+class DateKept(RuntimeError):
+    """The page gives no date, and the catalogue holds one (`date`) for the same release: the old text stays, and it is right."""
+    def __init__(self, release: str, date: str):
+        super().__init__(f"CEPII's page gives no usable date, and the catalogue holds one for {release} ({date}): nothing is written")
+        self.date = date
+
+
+def refuse_to_lose_a_date(facts: dict, metadata) -> None:
+    """R136: a date that the catalogue holds for this release stays, when CEPII's page gives none today."""
+    if facts["stated"]:
+        return
+    for text in metadata:
+        meta = json.loads(text) if text else {}
+        if meta.get("dataset_version") == facts["release"] and meta.get("last_update"):
+            raise DateKept(facts["release"], meta["last_update"])
+
+
+def write_texts(facts: dict, *, apply: bool = True) -> dict:
+    """The credit line of the source and the texts in the metadata of every series, in ONE transaction, only where they differ.
+    Returns the counts. Titles are not changed: a title also lives in the search index, so main() writes it."""
+    want = texts(facts)
+    with catalog_path.write_session() if apply else contextlib.nullcontext():
+        con = catalog_path.connect(write=apply, timeout=120.0)
+        con.isolation_level = None                          # the transaction is ours, not the module's
+        try:
+            if apply:
+                con.execute("BEGIN IMMEDIATE")
+            src = con.execute("SELECT attribution FROM source WHERE source_id=?", (SOURCE,)).fetchone()
+            kinds = con.execute("SELECT metadata, COUNT(*) FROM series WHERE source_id=? GROUP BY metadata", (SOURCE,)).fetchall()
+            if src is None or not kinds:
+                raise RuntimeError(f"{SOURCE} has no source row or no series in the catalogue")
+            refuse_to_lose_a_date(facts, [m for m, _n in kinds])
+            n_src, n_series = int(src[0] != want["attribution"]), 0
+            if apply and n_src:
+                con.execute("UPDATE source SET attribution=? WHERE source_id=?", (want["attribution"], SOURCE))
+            for old, n in kinds:
+                meta = json.loads(old)                      # NULL or not JSON: an error, never a silent new object
+                new = {k: v for k, v in {**meta, **want["metadata"]}.items() if k not in want["metadata"] or v is not None}
+                if new == meta:
+                    continue
+                n_series += n
+                if apply:
+                    got = con.execute("UPDATE series SET metadata=? WHERE source_id=? AND metadata=?",
+                                      (json.dumps(new, ensure_ascii=False), SOURCE, old)).rowcount
+                    if got != n:
+                        raise RuntimeError(f"{got:,} rows changed, {n:,} counted")
+            titles = con.execute("SELECT COUNT(*) FROM series WHERE source_id=? AND title NOT LIKE ?",
+                                 (SOURCE, f"%BACI HS96 {facts['release']}")).fetchone()[0]
+            if apply:
+                con.execute("COMMIT")
+        except BaseException:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
+        finally:
+            con.close()
+    total = sum(n for _m, n in kinds)
+    print(f"[{SOURCE}] texts for {facts['release']}: {n_src} source row and {n_series:,} of {total:,} series "
+          f"{'written' if apply else 'would change'}", flush=True)
+    if titles:
+        print(f"[{SOURCE}] WARNING: {titles:,} titles do not name {facts['release']}: run tools/catalog_cepii_baci.py --vintage "
+              f"{facts['release']} --apply", flush=True)
+    return {"source": n_src, "series": n_series, "total": total, "titles_of_another_release": titles}
+
+
+def texts_only(apply: bool) -> int:
+    from updater import config
+    from updater.strategies.fetchers.cepii_baci import record_texts, release_facts
+    if apply and not cutover.is_cut_over():
+        print("refusing --apply: before T0 users see D1, and a local change would be a held cell of the T0 reconcile")
+        return 1
+    facts = release_facts(config.source_dir(SOURCE), record=apply)
+    if facts is None:
+        print("the store does not prove its release (projection and country codes) - refusing; nothing is written")
+        return 1
+    if not facts["stated"]:
+        print(f"CEPII's page gives no usable date for {facts['release']} - refusing; nothing is written")
+        return 1
+    want = texts(facts)
+    print(f"attribution: {want['attribution']}\ncitation: {want['metadata']['citation_long']}")
+    done = write_texts(facts, apply=apply)
+    if apply:
+        record_texts(config.source_dir(SOURCE), ok=True, titles=done["titles_of_another_release"])
+    else:
+        print("(dry run — pass --apply to write)")
+    return 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--vintage", required=True, help="publisher V-string, e.g. V202601")
-    ap.add_argument("--lastmod", default=None,
-                    help="observed Last-Modified of the vintage file (upgrades the month-"
-                         "precision version date; never invent one)")
+    if cutover.is_cut_over():
+        # AFTER T0 it writes the LIVE build from THIS checkout's store, which is the store only in the live
+        # checkout - a worktree's is scratch (R1249: a worktree run replaced live catalogue rows)
+        from updater import blob                                     # noqa: PLC0415
+        blob.refuse_unless_live_checkout("catalog_cepii_baci (after T0 it writes the live catalogue from this checkout's store)")
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--vintage", help="publisher V-string, e.g. V202601")
+    ap.add_argument("--texts-only", action="store_true", help="only the credit line and the citation")
     ap.add_argument("--zip", default=None,
                     help="default: data/raw/cepii_baci/<--vintage>/HS96.zip (release-keyed cache)")
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args()
+    if a.texts_only:
+        return texts_only(a.apply)
+    if not a.vintage:
+        ap.error("--vintage is required")
 
-    os.environ.setdefault("AQUEDUCT_BACKEND", "r2")
+    if not cutover.is_cut_over():            # after T0 the store is this computer's, and the R2 client refuses
+        os.environ.setdefault("AQUEDUCT_BACKEND", "r2")
     from updater import blob, config
     from updater.strategies.fetchers.cepii_baci import PAIRS_BASENAME
 
@@ -77,15 +197,12 @@ def main() -> int:
     print(f"licence {LIC}: reservable=1  ok")
 
     ver = a.vintage
-    upd = a.lastmod or f"{ver[1:5]}-{ver[5:7]} (publisher version string {ver}; " \
-                       f"month precision — no observed file date yet)"
-    print(f"last-update statement: {upd}")
 
     # The store records which release it holds (jobs/ingest_cepii_baci.py, 2026-11-19); a title
     # naming a release the store does not hold would misstate every row.
     # The titles describe the PAIRS projection, so the projection's own sidecar and the country
     # codes it was mapped with must both name --vintage. Absent = unknown = refuse (fail closed).
-    from updater.strategies.fetchers.cepii_baci import CODES_SIDECAR, _pairs_release
+    from updater.strategies.fetchers.cepii_baci import CODES_SIDECAR, _pairs_release, record_texts, release_facts
     sdir = config.source_dir(SOURCE)
     held = _pairs_release(sdir)
     try:
@@ -97,6 +214,13 @@ def main() -> int:
         print(f"the pairs projection is {held!r} and its country codes {codes_rel!r}, not "
               f"--vintage {ver} - refusing (run the fetcher for {ver} first)")
         return 1
+    facts = release_facts(sdir, record=a.apply)
+    if facts is None:
+        print("the store does not prove its release - refusing")
+        return 1
+    refuse_to_lose_a_date(facts, [r[0] for r in con.execute("SELECT DISTINCT metadata FROM series WHERE source_id=?", (SOURCE,))])
+    want = texts(facts)
+    print(f"credit line: {want['attribution']}")
     zip_path = a.zip or os.path.join(ROOT, "data", "raw", "cepii_baci", ver, "HS96.zip")
     names = country_names(zip_path)
     print(f"country names: {len(names)}")
@@ -120,17 +244,11 @@ def main() -> int:
     print(f"series: {len(span):,}")
 
     meta = json.dumps({
-        "citation_short": "CEPII, BACI database.",
-        "citation_long": (f"CEPII — BACI: International Trade Database at the Product-Level, "
-                          f"{ver}. Aggregated to country-pair totals (HS6 product dimension "
-                          f"summed) by the Elkassabgi Data Library. Licence Ouverte / Open "
-                          f"Licence 2.0 (Etalab). Last update: {upd}."),
+        **{k: v for k, v in want["metadata"].items() if v is not None},
         "description_processing": ("Country-pair totals derived from BACI HS96 by summing "
                                    "value (1000 current USD) and quantity (metric tons) over "
                                    "all HS6 products per exporter-importer-year. NOT BACI's "
                                    "native product-level grain."),
-        "dataset_version": ver,
-        "last_update": upd,
     }, ensure_ascii=False)
 
     rows, unnamed = [], 0
@@ -156,18 +274,24 @@ def main() -> int:
         return 0
 
     con.execute(
-        "INSERT OR REPLACE INTO source(source_id,name,homepage,license_id,attribution,"
-        "terms_url) VALUES(?,?,?,?,?,?)",
+        "INSERT INTO source(source_id,name,homepage,license_id,attribution,terms_url) VALUES(?,?,?,?,?,?) "
+        "ON CONFLICT(source_id) DO UPDATE SET name=excluded.name, homepage=excluded.homepage, "
+        "license_id=excluded.license_id, attribution=excluded.attribution, terms_url=excluded.terms_url",
         (SOURCE, "CEPII — BACI: International Trade Database (country-pair totals)",
          "https://www.cepii.fr/CEPII/en/bdd_modele/bdd_modele_item.asp?id=37", LIC,
-         f"Source: CEPII, BACI database {ver}, Licence Ouverte / Open Licence 2.0 (Etalab). "
-         f"Last update: {upd}.",
+         want["attribution"],
          "https://www.cepii.fr/CEPII/en/bdd_modele/bdd_modele_item.asp?id=37"))
     con.executemany(
-        """INSERT OR REPLACE INTO series
+        """INSERT INTO series
            (series_id,source_id,title,frequency,unit,geography,category,license_id,
-            start_date,end_date,metadata) VALUES(?,?,?,?,?,?,?,?,?,?,?)""", rows)
+            start_date,end_date,metadata) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(series_id) DO UPDATE SET title=excluded.title, frequency=excluded.frequency, unit=excluded.unit,
+            geography=excluded.geography, category=excluded.category, license_id=excluded.license_id,
+            start_date=excluded.start_date, end_date=excluded.end_date, metadata=excluded.metadata""", rows)   # keeps last_updated
+    other = con.execute("SELECT COUNT(*) FROM series WHERE source_id=? AND title NOT LIKE ?",
+                        (SOURCE, f"%BACI HS96 {ver}")).fetchone()[0]
     con.commit()
+    record_texts(sdir, ok=True, titles=other)
     n = con.execute("select count(*) from series where source_id=?", (SOURCE,)).fetchone()[0]
     print(f"\nwritten: {n:,} catalogue rows for {SOURCE}")
     try:

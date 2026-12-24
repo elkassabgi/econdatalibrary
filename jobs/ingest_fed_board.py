@@ -275,7 +275,9 @@ def _rewrite_sorted(obs_path: str) -> None:
     WHY THIS CANNOT CHANGE A SERVED BYTE. native_to_tidy re-sorts every series by (series_id,
     obs_date) (econdl/_resolve.py), so the file's row order can only show through the tie order of
     duplicate (key, date) rows. Those exist only as cross-listed copies in G17 and H6 and hold
-    identical values (AR-458 J2), and the sort is stable. Measured on copies of all 18 releases: 0 of
+    identical values (AR-458 J2), and the sort is stable. (Since 2026-12-24 the resolver gives one row for
+    each date and refuses copies with different values. The store keeps every copy: `dataset` says where the
+    Fed lists the series.) Measured on copies of all 18 releases: 0 of
     54,156 resolver CSVs differ (DESIGN_v2 K4, AR-458 r2 L2).
 
     WHY PYARROW AND NEVER DUCKDB (R1845). A DuckDB `COPY ... ORDER BY` of the same files turned -0.0

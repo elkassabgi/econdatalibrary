@@ -21,7 +21,7 @@ FLOW, AGENCY, SOURCE = "PSBS", "IMF.FAD", "imf_psbs_direct"
 
 
 def current_vintage(unit):
-    return _base.vintage(FLOW)
+    return _base.vintage(FLOW, SOURCE)
 
 
 def update(unit, us):

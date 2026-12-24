@@ -697,6 +697,7 @@ def test_T13b_publish_carries_the_lane_verdict_none_before_t0_the_verdict_after(
     monkeypatch.setattr(gh, "_emptiness_verdict", lambda: {"ran": True, "fetch_without_write": 0, "unreadable": 0})
     monkeypatch.setattr(gh, "_sec_edgar_problem", lambda rec, now: None)
     monkeypatch.setattr(gh, "_launcher_watchdog_beat", lambda now=None: {})   # never the machine's real folder
+    monkeypatch.setattr(gh, "_catalogue_swap_beat", lambda: None)             # never this machine's real router
     monkeypatch.setattr(gh, "_lane_expected", lambda: True)
     monkeypatch.setattr(gh, "LANE_PROGRESS_LOCAL", str(tmp_path / "logs" / "statcan_lane.progress.json"))
     sent = {}
@@ -748,9 +749,16 @@ def test_T14_check_url_fails_a_red_lane_and_t0_ready_requires_the_field(monkeypa
         assert gh.check_url(url, 45) == 0, "selfhost-watch: a note, the workflow is unchanged"
         assert "UNMONITORED" in capsys.readouterr().out
         assert gh.check_url(url, 45, require_statcan=True) == 1, "t0_ready: red"
+    # t0_ready asks for the field, and for each other one: the arguments of its one call, not the text of the call
     import t0_ready as T
-    src = open(T.__file__, encoding="utf-8").read()
-    assert "functools.partial(guard_heartbeat.check_url, require_sec_edgar=True, require_statcan=True)" in src
+    fn = next(n for n in ast.parse(open(T.__file__, encoding="utf-8").read()).body
+              if isinstance(n, ast.FunctionDef) and n.name == "heartbeat_reader")
+    calls = [n.value for n in ast.walk(fn) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "check"]
+    assert len(calls) == 1 and ast.unparse(calls[0].func) == "functools.partial"
+    assert [ast.unparse(a) for a in calls[0].args] == ["guard_heartbeat.check_url"]
+    asked = {k.arg: ast.unparse(k.value) for k in calls[0].keywords}
+    for name in ("require_sec_edgar", "require_statcan", "require_desktop_pass", "require_daily_gate", "require_catalogue_swap"):
+        assert asked.get(name) == "True", name
 
 
 # --------------------------------------------------------------------------- #
@@ -794,15 +802,38 @@ def _without_statcan_block(path):
     return lines[:i] + lines[j + 1:], lines[i:j + 1]
 
 
+# The blocks that run only after T0, each by its heading: they are in the post-T0 copy and never in the other one.
+POST_T0_BLOCKS = ("# --- THE NIGHTLY BACKUP, AFTER T0 ", "# --- THE NIGHTLY CATALOGUE SWAP, AFTER T0 ")
+
+
+def _without_post_t0_blocks(lines):
+    """(the lines without those blocks, the blocks). A block starts at the blank line before its heading and ends before
+    the blank line of the next heading, or with the file."""
+    blocks = []
+    for heading in POST_T0_BLOCKS:
+        at = [n for n, l in enumerate(lines) if l.startswith(heading)]
+        assert len(at) == 1 and lines[at[0] - 1] == "", heading
+        end = next((n - 1 for n in range(at[0] + 1, len(lines)) if lines[n].startswith("# --- ")), len(lines))
+        blocks.append(lines[at[0] - 1:end])
+        lines = lines[:at[0] - 1] + lines[end:]
+    return lines, blocks
+
+
 def _jobs(path):
     import t0_ready as T
     code = T._guard_code(open(path, encoding="utf-8-sig").read())
     return re.findall(r"@\{ n = '([^']+)';\s*match = '([^']+)';\s*args = @\(([^)]*)\)", code)
 
 
-def test_T18_the_post_t0_copy_differs_from_the_pre_t0_copy_in_the_statcan_entry_only():
+def test_T18_the_post_t0_copy_differs_from_the_pre_t0_copy_in_the_statcan_entry_and_the_named_blocks_only():
     pre_rest, pre_block = _without_statcan_block(PRE_COPY)
     post_rest, post_block = _without_statcan_block(POST_COPY)
+    post_rest, only_after = _without_post_t0_blocks(post_rest)
+    assert not [l for l in pre_rest if l.startswith(POST_T0_BLOCKS)]
+    for block in only_after:
+        flag = [n for n, l in enumerate(block) if l.startswith("if ((Test-Path 'C:\\ProgramData\\econ\\CUTOVER') -and ")]
+        starts = [n for n, l in enumerate(block) if "Start-Process" in l and not l.lstrip().startswith("#")]
+        assert len(flag) == len(starts) == 1 and starts[0] == flag[0] + 1, "one start, behind the test of the flag"
     assert pre_rest == post_rest, "the post-T0 guard must carry every other change of the machine's copy"
     assert pre_block != post_block
     for p in (PRE_COPY, POST_COPY):
@@ -1033,10 +1064,15 @@ def test_C2_the_grid_is_the_top_of_the_utc_hour_strictly_after_now():
 # --------------------------------------------------------------------------- #
 # design review C4 - only "held elsewhere" waits; a lock that cannot be judged is BLOCKED
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("case", ["oserror_on_the_lock_file", "refused_recovery"])
+@pytest.mark.parametrize("case", ["oserror_on_the_lock_file", "refused_recovery", "not_the_live_checkout"])
 def test_C4_a_lock_that_cannot_be_judged_is_blocked_red_and_the_process_stays(t0, tmp_path, monkeypatch, case):
     _net(monkeypatch)
-    if case == "oserror_on_the_lock_file":
+    if case == "not_the_live_checkout":                            # a refusal of the lock that no wait can end
+        def refuse_the_lock():
+            raise NL.cutover.NotLiveCheckout("refused: only the live checkout may")
+        monkeypatch.setattr(catalog_path, "writer_lock", refuse_the_lock)
+        want = "only the live checkout may"
+    elif case == "oserror_on_the_lock_file":
         (tmp_path / "a_file").write_text("x")                      # the lock's folder is a FILE: makedirs/open raise
         monkeypatch.setattr(catalog_path, "LOCK_PATH", str(tmp_path / "a_file" / "writer.lock"))
         want = "could not be taken"
@@ -1860,6 +1896,9 @@ STATCAN_REGION_WRITERS = {
     "updater/blob.py": ("elsewhere", "the chokepoint itself"),
     "updater/merge.py": ("elsewhere", "the chokepoint itself"),
     "updater/writer_lock.py": ("elsewhere", "writes lock files only"),
+    "core/catalog_path.py": ("elsewhere", "names the lane in a comment; removes only its own waiting marker (<lock>.want)"),
+    "updater/run.py": ("elsewhere", "names the lane in a comment; its own writes are state.db, that file's backup and "
+                                    "logs/catalogue_count.last.json; the store is written by orchestrate only (above)"),
     "updater/strategies/fetchers/statcan.py": ("elsewhere", "the reporter writes nothing to the store"),
     "updater/strategies/fetchers/_giant.py": ("elsewhere", "giant flows of their own sources"),
     "updater/strategies/fetchers/abs.py": ("elsewhere", "abs's store"),
@@ -1872,6 +1911,16 @@ STATCAN_REGION_WRITERS = {
                                               "pre-T0 plain F: copy; never statcan's store (pinned by tests/"
                                               "test_reconcile_catalogue.py::test_t19_reconcile_is_elsewhere_in_the_"
                                               "statcan_inventory)"),
+    "tools/selfhost/swap.py": ("elsewhere", "names the lane in a comment and reads the removal log of licence_targets; "
+                               "writes only its --work folder, the router's state file, its own waiting marker "
+                               "(<lock>.want) and the --count-rows file; the catalogue is opened read-only"),
+    "tools/selfhost/backup_restore.py": ("elsewhere", "only READS statcan's store (its lane files, and its parquets on "
+                                         "request); a backup folder, a restore target or a proof's work folder in any "
+                                         "live place is refused before a write, and a restore needs an empty folder "
+                                         "(pinned by tests/test_selfhost_backup_restore.py::test_no_write_reaches_"
+                                         "the_live_statcan_store); in a live place it writes its own waiting marker "
+                                         "(<lock>.want) and takes the writer lock, which may roll back a hot "
+                                         "journal of the catalogue"),
     "tools/retire_source.py": ("reserved", "owner-reserved archive-first retirement"),
 }
 _WRITES = re.compile(r"\b(merge_and_write|merge_and_write_bounded|write_table_atomic|commit_local_file|"

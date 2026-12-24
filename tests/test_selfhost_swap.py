@@ -114,6 +114,8 @@ def rig(tmp_path):
     worker = tmp_path / "worker"
     worker.mkdir()
     (worker / ".dev.vars").write_text(f'ORIGIN_SECRET="{SECRET}"\nOTHER=1\n')
+    (worker / "src").mkdir()
+    shutil.copy(os.path.join(ROOT, "api", "worker", "src", "denylist.ts"), worker / "src")
     work = tmp_path / "work"
     work.mkdir()
     ports = {"blue": _port(), "green": _port()}
@@ -487,6 +489,15 @@ def test_any_error_after_the_flip_is_reported_as_flipped_never_raised(rig, monke
     assert json.load(open(rig["state"]))["active"] == "green"
 
 
+def test_an_error_after_the_flip_names_no_folder(rig, monkeypatch, capsys):
+    def boom(pid, created):
+        raise FileNotFoundError(2, "No such file or directory", os.path.join("planted-folder", "a.json"))
+    monkeypatch.setattr(swap, "stop", boom)
+    assert swap.main(_main_with_rig(rig, monkeypatch)) == 3
+    said = capsys.readouterr()
+    assert "FileNotFoundError: No such file or directory (a.json)" in said.out and "planted" not in said.out + said.err
+
+
 def test_stop_reports_access_denied_and_never_raises(monkeypatch):
     import psutil
 
@@ -520,7 +531,9 @@ def test_stop_reports_access_denied_and_never_raises(monkeypatch):
 def test_an_unrecorded_old_instance_that_still_answers_is_not_a_clean_swap(rig):
     """R1191 finding 7: with no record for the active target, main() used to exit 0 while it still served."""
     swap.save_instances(rig["work"], {})
-    out = _swap(rig)
+    with pytest.raises(swap.CheckRed, match="nothing to compare"):
+        _swap(rig)
+    out = _swap(rig, compare=False)
     assert out["active"] == "green" and out["old_stopped"] is False
     assert "no record" in out["stop_with"] and _alive(rig["blue"].pid)
 
@@ -845,12 +858,18 @@ def test_after_t0_a_held_lock_is_waited_for_then_refused(tmp_path, monkeypatch):
     @contextlib.contextmanager
     def held():
         tries.append(1)
-        raise cutover.CutoverRefused("held by the updater")
+        raise cutover.WriterLockHeld("held by the updater")
         yield  # noqa: unreachable
     monkeypatch.setattr(catalog_path, "writer_lock", held)
+    monkeypatch.setattr(catalog_path, "LOCK_PATH", str(tmp_path / "writer.lock"))
     monkeypatch.setattr(catalog_path, "catalog_path", lambda: str(build))
     monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
-    monkeypatch.setattr(swap.time, "sleep", lambda s: None)
+    want, seen = tmp_path / "writer.lock.want", []
+
+    def sleep(s):                                       # another waiter ends in this time and removes the shared marker
+        seen.append(want.exists() and s <= 30)
+        want.unlink(missing_ok=True)
+    monkeypatch.setattr(swap.time, "sleep", sleep)
 
     def fake_build(c, o, lock=None, state_db=None):
         with lock():
@@ -861,6 +880,214 @@ def test_after_t0_a_held_lock_is_waited_for_then_refused(tmp_path, monkeypatch):
     with pytest.raises(swap.SwapRefused, match="stayed held"):
         swap.build_copies(str(build), "o", lock_wait=60)
     assert len(tries) > 1, "it waited and tried again before refusing"
+    assert len(seen) > 1 and all(seen), "the marker is written again at each try"
+    assert not want.exists(), "and it is gone at the end"
+
+
+def test_after_t0_a_swap_from_another_checkout_stops_at_once_with_the_true_reason(tmp_path, monkeypatch):
+    """The real writer_lock() refuses here (this is not the live checkout): no wait, no .want marker, no "held"."""
+    from core import catalog_path, cutover
+    monkeypatch.setattr(catalog_path, "LOCK_PATH", str(tmp_path / "writer.lock"))
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
+    (tmp_path / "CUTOVER").write_text("")
+    monkeypatch.setattr(swap.time, "sleep", lambda s: pytest.fail("it waited"))
+    with pytest.raises(swap.SwapRefused, match="only the live checkout may") as e:
+        with swap._waiting_writer_lock(1800):
+            pytest.fail("the lock was given")
+    assert "stayed held" not in str(e.value) and [p.name for p in tmp_path.iterdir()] == ["CUTOVER"]
+
+
+def test_a_swap_that_does_not_wait_leaves_another_waiter_s_marker(tmp_path, monkeypatch):
+    from core import catalog_path
+    monkeypatch.setattr(catalog_path, "LOCK_PATH", str(tmp_path / "writer.lock"))
+    monkeypatch.setattr(catalog_path, "writer_lock", contextlib.nullcontext)
+    (tmp_path / "writer.lock.want").write_text("a backup waits")
+    with swap._waiting_writer_lock(1):
+        pass
+    assert (tmp_path / "writer.lock.want").exists()
+
+
+# ---- the two checks before the flip --------------------------------------------------------------------------
+def _lose(rig, *sids):
+    c = sqlite3.connect(rig["cat"])
+    c.executemany("DELETE FROM series WHERE series_id=?", [(s,) for s in sids])
+    c.commit()
+    c.close()
+
+
+def test_a_source_that_lost_rows_is_not_shown(rig):
+    _lose(rig, "ecb:y")
+    with pytest.raises(swap.CheckRed, match="ecb lost 1 of 2") as e:
+        _swap(rig, accept={"noaa": 5})
+    assert e.value.check == "rows"
+    _refused_cleanly(rig)
+    out = _swap(rig, accept={"ecb": 1})                  # a person accepts it by source and number
+    assert out["small_losses"] == [{"source": "ecb", "lost": 1}] and out["active"] == "green"
+
+
+@pytest.mark.parametrize("new,kind", [
+    ({"a": 100_000 - 1000}, "small"), ({"a": 100_000 - 1001}, "red"), ({"a": 100_000, "b": 5}, "good"), ({}, "red")])
+def test_the_limits_of_a_loss(new, kind):
+    def judge():
+        return swap.compare_rows({"a": 100_000}, new, set(), {}, set())
+    if kind == "red":
+        with pytest.raises(swap.CheckRed):
+            judge()
+    else:
+        assert judge() == ([{"source": "a", "lost": 1000}] if kind == "small" else [])
+    with pytest.raises(swap.CheckRed):                   # 1 % of a small source is less than 1,000
+        swap.compare_rows({"s": 100}, {"s": 98}, set(), {}, set())
+    assert swap.compare_rows({"s": 100}, {"s": 99}, set(), {}, set()) == [{"source": "s", "lost": 1}]
+
+
+def test_a_source_that_is_not_served_is_never_named_or_counted():
+    with pytest.raises(swap.CheckRed) as e:
+        swap.compare_rows({"Zz_Gone": 777, "b": 5}, {"b": 5}, {"zz_gone"}, {}, set())
+    assert "a withheld source differs" in str(e.value) and "777" not in str(e.value) and "gone" not in str(e.value).lower()
+    with pytest.raises(swap.CheckRed) as e:
+        swap.same_rows({"zz_gone": 777, "b": 5}, {"b": 5}, {"zz_gone"})
+    assert "a withheld source differs" in str(e.value) and "777" not in str(e.value) and "gone" not in str(e.value).lower()
+    assert swap.compare_rows({"zz_gone": 100_000}, {"zz_gone": 99_999}, {"zz_gone"}, {}, set()) == []
+
+
+def test_the_removal_log_excuses_a_whole_source_only_and_only_since_the_older_copy(tmp_path, monkeypatch):
+    from core import catalog_path, cutover, licence_targets
+    monkeypatch.setattr(catalog_path, "LIVE_STATE_DIR", str(tmp_path))
+    log = tmp_path / licence_targets.REMOVAL_LOG
+    log.write_text("".join(json.dumps(d) + "\n" for d in (
+        {"at": "2031-01-01T00:00:00+00:00", "source": "early", "what": "delisted: catalogue rows"},
+        {"at": "2031-01-03T00:00:00+00:00", "source": "part", "what": "series CSVs under series/part%3Ax"},
+        {"at": "2031-01-03T00:00:00+00:00", "source": "gone", "what": "delisted: catalogue rows"})))
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+    assert swap.withdrawn_since("20310102T000000Z") == {"gone"}
+    good = log.read_bytes()
+    for bad, kind in ((b'{"at": "2031-', "JSONDecodeError"), (b'{"what": "caf\xe9"}\n', "UnicodeDecodeError"),
+                      (b'{"source": "x"}\n', "KeyError"), (b'["x"]\n', "TypeError"),
+                      (b'{"at": "2031-01-03T00:00:00", "source": "x"}\n', "TypeError")):
+        log.write_bytes(good + bad)                      # not "nothing was removed"
+        with pytest.raises(swap.SwapRefused) as e:
+            swap.withdrawn_since("20310102T000000Z")
+        assert str(e.value) == f"the removal log licence_removals.jsonl is not readable ({kind})"
+    monkeypatch.setattr(cutover, "is_cut_over", lambda: False)
+    assert swap.withdrawn_since("20310102T000000Z") == set()
+
+
+def test_the_first_copy_must_hold_exactly_the_counted_rows(rig, tmp_path, monkeypatch, capsys):
+    counts = str(tmp_path / "counts.json")
+    assert swap.main(["--work", rig["work"], "--state", rig["state"], "--catalogue", rig["cat"], "--count-rows", counts]) == 0
+    expect = json.load(open(counts))
+    assert expect == {"noaa": 2, "noaa_direct": 1, "ecb": 2}
+    with pytest.raises(swap.CheckRed, match="ecb has 2, expected 3"):
+        _swap(rig, expect={**expect, "ecb": 3})
+    _refused_cleanly(rig)
+    _lose(rig, "ecb:y")                                  # far from the older copy, equal to the count: no judgement
+    with open(counts, "w") as f:
+        json.dump({**expect, "ecb": 1}, f)
+    capsys.readouterr()
+    assert swap.main([*_main_with_rig(rig, monkeypatch), "--expect-rows", counts]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["active"] == "green" and out["rows"].startswith("equal to the count file, sha256 ")
+
+
+def test_a_withheld_id_that_answers_is_not_shown(rig):
+    def leaky(worker_dir, dest):
+        with open(os.path.join(os.path.dirname(dest), "mode"), "w") as fh:
+            fh.write("leak")
+        return _copy_freeze(worker_dir, dest)
+    with pytest.raises(swap.CheckRed, match="must be hidden got 200") as e:
+        _swap(rig, freeze=leaky)
+    assert e.value.check == "withheld" and "ecb:" not in str(e.value) and "noaa" not in str(e.value)
+    _refused_cleanly(rig)
+
+
+@pytest.mark.parametrize("listed,hidden,open_to,end,asked", [
+    (["a:0", "a:1"], {"b"}, None, "refused", ["a:1", "b:1"]),            # a:0 has no row: a:1 proves more
+    (["a:0"], set(), None, "refused, but without a row in the copy", ["a:0"]),
+    ([], {"b"}, None, "refused", ["b:1"]), ([], set(), None, "nothing to ask", []),
+    (["a:1"], {"b"}, "a:1.metadata.json", None, None), (["a:1"], {"b"}, "a:1.csv", None, None),
+    (["a:1"], {"b"}, "b:1.metadata.json", None, None), ([], {"b"}, "b:1.csv", None, None)])
+def test_which_withheld_ids_are_asked_and_what_stops_the_flip(tmp_path, monkeypatch, listed, hidden, open_to, end, asked):
+    """The check itself, on both routes and for both kinds of id."""
+    copy, paths = str(tmp_path / "primary.sqlite"), []
+    with contextlib.closing(sqlite3.connect(copy)) as c:
+        c.executescript("CREATE TABLE series(series_id TEXT PRIMARY KEY, source_id TEXT);"
+                        "CREATE TABLE source_counts(source_id TEXT, n INTEGER);"
+                        "INSERT INTO series VALUES ('a:1', 'a'), ('b:1', 'B');"
+                        "INSERT INTO source_counts VALUES ('a', 1), ('B', 1);")
+
+    def get(base, path, secret, timeout=30.0):
+        paths.append(path)
+        status = 200 if path in ("/v1/withheld", f"/v1/series/{open_to}") else 451
+        return status, {"x-econ-origin": "1", "x-econ-instance": "i"}, json.dumps({"ids": dict.fromkeys(listed)}).encode()
+    monkeypatch.setattr(swap, "_get", get)
+    if end is None:
+        with pytest.raises(swap.CheckRed, match="must be hidden got 200") as e:
+            swap.withheld_check("http://127.0.0.1:1", "s", "i", [copy], hidden)
+        assert e.value.check == "withheld" and "a:1" not in str(e.value) and "b:1" not in str(e.value)
+    else:
+        assert swap.withheld_check("http://127.0.0.1:1", "s", "i", [copy], hidden) == end
+        assert paths == ["/v1/withheld"] + [f"/v1/series/{i}{t}" for i in asked for t in (".metadata.json", ".csv")]
+
+
+@pytest.mark.parametrize("status,body", [(404, b'{"error": "absent"}'), (200, b'{"ids": ["a"]}'), (500, b"")])
+def test_a_withheld_list_that_cannot_be_read_is_not_an_empty_one(status, body):
+    with pytest.raises(ValueError):
+        swap.withheld_list(status, body)
+
+
+def test_a_full_disk_leaves_the_old_copy_and_the_first_error(rig, monkeypatch, capsys):
+    argv = _main_with_rig(rig, monkeypatch)
+    real_save, real_place = swap.save_instances, swap.place
+
+    def full(*a):
+        real_place(*a)
+        monkeypatch.setattr(swap, "save_instances", lambda *_: (_ for _ in ()).throw(OSError(28, "No space left")))
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(swap, "place", full)
+    assert swap.main(argv) == 2
+    assert "FAILED before the flip: OSError" in capsys.readouterr().err
+    monkeypatch.setattr(swap, "save_instances", real_save)
+    _refused_cleanly(rig)
+
+
+def test_the_record_of_a_starting_generation_keeps_the_older_one(rig, monkeypatch):
+    _swap(rig)
+    seen = []
+    real = swap.health
+    monkeypatch.setattr(swap, "health", lambda *a, **k: seen.append(swap.load_instances(rig["work"])) or real(*a, **k))
+    _swap(rig)
+    assert seen[0]["blue"]["state"] == "starting" and seen[0]["blue"]["previous"]["gen"] == rig["gen"]
+    after = swap.load_instances(rig["work"])
+    assert "previous" not in after["blue"] and after["blue"]["copied_utc"] and after["blue"]["read_s"] >= 0
+
+
+@pytest.mark.parametrize("answers,end", [
+    ([503, 502, 503], "answers 503"), ([TimeoutError(), 503, 200], None), ([TimeoutError()] * 3, "TimeoutError")])
+def test_a_slow_instance_is_not_a_hidden_id_that_answers(monkeypatch, answers, end):
+    left = list(answers)
+
+    def get(base, path, secret, timeout=30.0):
+        a = left.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a, {"x-econ-origin": "1", "x-econ-instance": "i"}, b'{"version": 1, "ids": {}}'
+    monkeypatch.setattr(swap, "_get", get)
+    monkeypatch.setattr(swap, "AGAIN_S", 0)
+    if end is None:
+        assert swap.withheld_check("http://127.0.0.1:1", "s", "i", [], set()) == "nothing to ask"
+    else:
+        with pytest.raises((swap.SwapRefused, TimeoutError)) as e:
+            swap.withheld_check("http://127.0.0.1:1", "s", "i", [], set())
+        assert not isinstance(e.value, swap.CheckRed) and "hidden" not in str(e.value)
+        assert end in f"{type(e.value).__name__}: {e.value}"
+    assert left == []
+
+
+def test_a_loss_is_accepted_only_by_source_and_number():
+    assert swap.parse_losses(["bea=1200", "x=0"]) == {"bea": 1200, "x": 0}
+    for bad in ("bea", "=5", "bea=all", "bea=-1"):
+        with pytest.raises(swap.SwapRefused):
+            swap.parse_losses([bad])
 
 
 def test_the_slot_dir_is_the_one_wrangler_uses():
@@ -934,6 +1161,6 @@ def test_an_unrecorded_old_instance_that_misses_the_connect_is_still_not_a_clean
     real = swap.port_in_use
     blue = rig["ports"]["blue"]
     monkeypatch.setattr(swap, "port_in_use", lambda p: False if p == blue else real(p))
-    out = _swap(rig)
+    out = _swap(rig, compare=False)                      # without a record there is no older copy to compare with
     assert out["active"] == "green" and out["old_stopped"] is False
     assert "no record" in out["stop_with"]

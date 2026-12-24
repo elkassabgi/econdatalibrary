@@ -170,6 +170,13 @@ def complete(con, source):
                 print(f"  {source}: NO series_key/idbank column ({cols}) — skip"); return 0
         for v in blob.read_table(path, columns=[key_col]).column(key_col).to_pylist():
             keys.add(str(v))
+    from jobs import ingest_imf_direct as ing                         # noqa: PLC0415
+    from updater import key_form                                      # noqa: PLC0415
+    _public, _copies = key_form.split_retired(keys, *ing.key_forms(source))
+    if _copies:
+        print(f"  {source}: NOT catalogued: {len(_copies):,} key(s) of the retired key form, a copy of the "
+              f"public series")
+        keys = set(_public)
 
     missing = sorted(k for k in keys
                      if not any(i in existing for i in catalogue_ids_for(source, k)))
@@ -216,6 +223,12 @@ def complete(con, source):
 
 
 def main(sources):
+    from core import cutover                                         # noqa: PLC0415
+    if cutover.is_cut_over():
+        # AFTER T0 it writes the LIVE build from THIS checkout's store, which is the store only in the live
+        # checkout - a worktree's is scratch (R1249: a worktree run replaced live catalogue rows)
+        from updater import blob                                     # noqa: PLC0415
+        blob.refuse_unless_live_checkout("catalog_complete (after T0 it writes the live catalogue from this checkout's store)")
     os.environ.setdefault("AQUEDUCT_BACKEND", "r2")   # see the note beside the import
     con = catalog_path.connect(write=True)
     total = 0

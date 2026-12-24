@@ -13,7 +13,10 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+from core import csv_proof  # noqa: E402
 from updater import blob, config  # noqa: E402
+
+PIP_ID = "imf_pip_direct:PIP:D.E.F"
 
 
 class Store:
@@ -54,6 +57,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("AQUEDUCT_BACKEND")
     from core import cutover
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "no_flag" / "CUTOVER"))
+    from tools import derive_pip_tables
+    monkeypatch.setattr(derive_pip_tables, "_catalogued", lambda: {PIP_ID})
+    monkeypatch.setattr(csv_proof, "checked", lambda paths, *a, **k: {})        # tests/test_csv_proof.py
+    monkeypatch.setattr(csv_proof, "refuse_missing", lambda *a, **k: [])
     return tmp_path
 
 
@@ -104,3 +111,81 @@ def test_a_wrong_bucket_is_refused(env, monkeypatch, mod, pre, source, key):
     monkeypatch.setattr(sys, "argv", ["x", *pre, "--bucket", "other", "--threads", "1"])
     with pytest.raises(SystemExit, match="not the CSV store's bucket"):
         importlib.import_module(mod).main()
+
+
+def _pip(env, monkeypatch, *args, ids=(PIP_ID,)):
+    from tools import derive_pip_tables as m
+    if not (env / "clean_full" / m.SOURCE).exists():
+        _store_file(env, m.SOURCE, "A.B.C.D.E.F.G")
+    store = Store()
+    monkeypatch.setattr(m, "_catalogued", lambda: set(ids))
+    monkeypatch.setattr(blob, "R2Blob", lambda *a, **k: store)
+    monkeypatch.setattr(sys, "argv", ["x", "--threads", "1", *args])
+    return m.main(), store.put
+
+
+def test_pip_without_a_bucket_is_refused(env, monkeypatch, capsys):
+    """It derived every table, wrote none and ended with exit 0."""
+    assert _pip(env, monkeypatch) == (2, {}) and "REFUSING" in capsys.readouterr().out
+    assert _pip(env, monkeypatch, "--dry-run") == (0, {})
+    assert csv_proof.started_of("imf_pip_direct") is None
+
+
+def test_pip_is_complete_only_when_each_catalogued_table_is_written(env, monkeypatch):
+    rc, put = _pip(env, monkeypatch, "--bucket", "econ-data")
+    assert rc == 0 and len(put) == 1 and csv_proof.started_of("imf_pip_direct")
+    rc, put = _pip(env, monkeypatch, "--bucket", "econ-data", ids=(PIP_ID, "imf_pip_direct:PIP:X.Y.Z"))
+    assert rc == 1 and len(put) == 1 and csv_proof.started_of("imf_pip_direct") is None
+    with open(csv_proof.missing_path("imf_pip_direct"), encoding="utf-8") as f:
+        assert f.read() == "imf_pip_direct:PIP:X.Y.Z\n"
+
+
+@pytest.mark.parametrize("files", ["not stored", "moved"])
+def test_pip_makes_no_proof_from_a_file_that_is_not_the_stored_one(env, monkeypatch, files):
+    monkeypatch.setattr(csv_proof, "checked", lambda *a, **k: None if files == "not stored" else {})
+    monkeypatch.setattr(csv_proof, "moved", lambda *a: ["x.parquet"] if files == "moved" else [])
+    rc, put = _pip(env, monkeypatch, "--bucket", "econ-data")
+    assert rc == (1 if files == "moved" else 0) and len(put) == 1
+    assert csv_proof.started_of("imf_pip_direct") is None
+
+
+@pytest.mark.parametrize("mod,pre,source,key", _cases(), ids=lambda v: v if isinstance(v, str) and v.startswith("tools.") else "")
+def test_a_store_file_that_is_only_on_r2_refuses_the_run(env, monkeypatch, mod, pre, source, key):
+    asked = []
+
+    def refuse(names, bucket, root, permitted=(), concerns=None):
+        asked.append((list(names), os.path.basename(root), list(permitted)))
+        raise SystemExit(2)
+    monkeypatch.setattr(csv_proof, "refuse_missing", refuse)
+    _store_file(env, source, key)
+    store = Store()
+    monkeypatch.setattr(blob, "R2Blob", lambda *a, **k: store)
+    monkeypatch.setattr(sys, "argv", ["x", *pre, "--bucket", "econ-data", "--threads", "1", csv_proof.MISSING_OK, "k"])
+    with pytest.raises(SystemExit) as e:
+        importlib.import_module(mod).main()
+    assert e.value.code == 2 and store.put == {} and asked == [([source], "clean_full", ["k"])]
+
+
+def test_pip_refuses_when_a_store_file_is_only_on_r2(env, monkeypatch):
+    asked, put = [], []
+
+    def refuse(names, bucket, root, permitted):
+        asked.append((names, permitted))
+        raise SystemExit(2)
+    monkeypatch.setattr(csv_proof, "refuse_missing", refuse)
+    monkeypatch.setattr(Store, "put_atomic", lambda self, key, data, plain=False: put.append(key))
+    with pytest.raises(SystemExit):
+        _pip(env, monkeypatch, "--bucket", "econ-data", csv_proof.MISSING_OK, "k")
+    assert put == [] and asked == [(["imf_pip_direct"], ["k"])]
+
+
+def test_pip_a_run_that_is_killed_leaves_no_older_proof(env, monkeypatch):
+    csv_proof.finish("imf_pip_direct", "an earlier run", "2026-01-01T00:00:00+00:00", {"x"}, {"x"}, whole=True)
+    assert csv_proof.started_of("imf_pip_direct")
+
+    def killed(self, key, data, plain=False):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(Store, "put_atomic", killed)
+    with pytest.raises(KeyboardInterrupt):
+        _pip(env, monkeypatch, "--bucket", "econ-data")
+    assert csv_proof.started_of("imf_pip_direct") is None

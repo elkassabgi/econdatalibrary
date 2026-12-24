@@ -16,6 +16,7 @@ import re
 import yaml
 
 from . import config
+from . import pass_plan
 from .calendars import BUSINESS_CALENDARS, daily_data_clock
 from .strategies.base import Unit
 
@@ -248,6 +249,15 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             for wf, run in _paused_run_members(workflows_root).items():
                 if sid in run:
                     problems.append(f"{sid}: paused, but {wf} still runs it")
+        if "csv_debt_closed" in e:
+            # {survey or public series: reason} (bls): it may leave the CSV debt unpaid (fetchers/bls._closed_debts: a
+            # survey closes only its series without data, a series id closes itself). A person's
+            # decision, so it needs words: without a reason it would be the silent loss that the debt exists to stop.
+            c = e["csv_debt_closed"]
+            if not (isinstance(c, dict) and c and all(isinstance(k, str) and isinstance(v, str) and len(v.strip()) >= 10
+                                                      for k, v in c.items())):
+                problems.append(f"{sid}: csv_debt_closed must be {{survey or series: reason}}, each reason in words, "
+                                f"got {c!r}")
         if "served_by" in e and e.get("served_by") not in SERVED_BY:
             # `served_by: lane` takes the orchestrator's CSV phase and retry drain OFF a source whose
             # own continuous job serves it (statcan, 2026-09-23). A typo must not silently put a
@@ -284,6 +294,15 @@ def validate(reg: dict, expected_count: int | None = None, workflows_root: str |
             # reserve. tests/test_admit_window_stoppable.py pins the declared set against the fetchers.
             if e.get("window_stop") is not True:
                 problems.append(f"{sid}: window_stop must be true (or absent), got {e.get('window_stop')!r}")
+        if "desktop_pass" in e and e.get("desktop_pass") not in pass_plan.CLASSES:
+            # Which update pass of the self-hosted computer takes this source after T0 (updater/pass_plan.py, T0 plan B39).
+            # big: its worst recent run is 60 min or more and it is not daily. small: only for a source that is not live,
+            # because every live one is small without the key. A typo would silently put a giant in the small pass.
+            problems.append(f"{sid}: desktop_pass must be one of {sorted(pass_plan.CLASSES)}, got {e.get('desktop_pass')!r}")
+        elif e.get("desktop_pass") == "big" and pass_plan.is_daily(e):
+            problems.append(f"{sid}: desktop_pass: big on a daily source - the big pass gives no turn each day")
+        elif "desktop_pass" in e and "paused" not in e and pass_plan.class_of(e) is None:
+            problems.append(f"{sid}: desktop_pass on a source that no pass takes (served_by: lane, or desktop_lane: skip)")
         if "desktop_lane" in e:
             # A MITIGATION for windowless UNCTAD giants that held the desktop pass to its hard stop (review AR-467):
             #   skip - the SCHEDULED desktop pass does not attempt the unit (orchestrate._giant_lane_skip); an

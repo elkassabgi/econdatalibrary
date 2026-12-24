@@ -30,6 +30,15 @@ class CutoverRefused(RuntimeError):
     """A write to the retired cloud copy was attempted after T0."""
 
 
+class WriterLockHeld(CutoverRefused):
+    """Another process holds the catalogue writer lock: the ONLY refusal that a wait can end. A loop that waits for the
+    lock catches this one; any other CutoverRefused is final and is raised with its own reason."""
+
+
+class NotLiveCheckout(CutoverRefused):
+    """After T0 this code does not run from the live checkout (updater.blob.refuse_unless_live_checkout)."""
+
+
 def is_cut_over() -> bool:
     """True once the flag file exists, and whenever its state cannot be read (fail closed)."""
     try:

@@ -7,7 +7,7 @@ import types
 import pytest
 
 from core import catalog_path, cutover
-from updater import config, run
+from updater import config, registry, run
 
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -117,6 +117,11 @@ def test_the_state_functions_refuse_on_their_own(live, monkeypatch):
     assert run.push_state() == 2
 
 
+def test_the_run_waits_for_the_writer_lock():
+    src = open(run.__file__, encoding="utf-8").read()
+    assert "with waiting_writer_lock():" in src and "with writer_lock():" not in src
+
+
 def test_the_run_holds_the_writer_lock_throughout(live, monkeypatch):
     seen = {}
 
@@ -131,3 +136,35 @@ def test_the_run_holds_the_writer_lock_throughout(live, monkeypatch):
     run.main()
     assert seen == {"held": True}
     assert catalog_path._held is None, "released after the run"
+
+
+@pytest.mark.parametrize("argv, fault, want", [
+    ([], None, ["sources", "texts"]), (["--dry"], None, ["sources"]),
+    ([], "import", ["sources"]), ([], "call", ["sources", "texts"])])
+def test_a_pass_ends_with_the_owed_texts_of_cepii_baci(live, monkeypatch, capsys, argv, fault, want):
+    """Under the writer lock, after all sources, and never in a dry run. No fault in it ends the run."""
+    from updater.strategies.fetchers import cepii_baci
+    seen = []
+
+    def note(what):
+        assert catalog_path._held is not None
+        seen.append(what)
+        return []
+
+    def texts():
+        note("texts")
+        if fault == "call":
+            raise RuntimeError("planted")
+    monkeypatch.setattr(cepii_baci, "write_owed_texts", texts)
+    if fault == "import":
+        monkeypatch.setitem(sys.modules, "updater.strategies.fetchers.cepii_baci", None)
+    fake = types.SimpleNamespace(run_once=lambda **kw: note("sources"))
+    monkeypatch.setitem(sys.modules, "updater.orchestrate", fake)
+    import updater
+    monkeypatch.setattr(updater, "orchestrate", fake, raising=False)
+    # a registry of its own: a run without --source is refused while the real one has a paused source
+    monkeypatch.setattr(registry, "load", lambda *a, **k: {"sources": [{"source_id": "runs", "live": True}]})
+    monkeypatch.setattr(sys, "argv", ["updater.run", *argv])
+    run.main()
+    out = capsys.readouterr().out
+    assert seen == want and "unit(s) processed" in out and ("texts: not tried" in out) == bool(fault)

@@ -202,7 +202,7 @@ def _no_production_paths(tmp_path_factory):
     wins, since its setattr comes after this one."""
     import uuid
     try:
-        from core import catalog_path, cutover
+        from core import catalog_path, csv_proof, cutover
     except Exception:                                    # noqa: BLE001 - a test tree without core/
         yield
         return
@@ -225,6 +225,7 @@ def _no_production_paths(tmp_path_factory):
             # on this workstation shares. A test that took it would pace production, or be paced by it.
             mp.setattr(_istat_pacer, "STATE_DIR", str(own / "istat_pacer"))
         mp.setattr(catalog_path, "LOCK_PATH", str(own / "state" / "writer.lock"))
+        mp.setattr(csv_proof, "PROOF_DIR", str(own / "logs"))
         # the live state folder (E:'s data/_aqueduct): core/licence_targets.py appends its removal log there, and a
         # tool's pre-T0 refusal compares paths with it - no test may reach the real one (B24 review M7, R1940)
         mp.setattr(catalog_path, "LIVE_STATE_DIR", str(own / "live" / "data" / "_aqueduct"))
@@ -604,3 +605,23 @@ def _alarm_state_isolation():
         signal.signal(signal.SIGINT, sigint)
     if left:
         pytest.fail("this test left process-wide alarm state changed (restored now): " + "; ".join(left))
+
+
+@pytest.fixture
+def live_checkout(tmp_path, monkeypatch):
+    """Make this process THE LIVE CHECKOUT for the test. After T0, catalog_path.writer_lock() (R1253) and the served
+    store refuse any other checkout - by comparing the code's own root, config.ROOT, config.DATA_ROOT, ECONDL_DATA
+    and ECONDL_CATALOG with core.catalog_path.LIVE_STORE_ROOT / BUILD_PATH - so a test that takes the lock after T0
+    requests this. It does not move BUILD_PATH or LOCK_PATH; the test's own fixture does that."""
+    from core import catalog_path
+    from updater import blob, config
+    root = tmp_path / "live_checkout"
+    (root / "data" / "clean_full").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(catalog_path, "LIVE_STORE_ROOT", str(root))
+    monkeypatch.setattr(blob, "_code_root", lambda: str(root))
+    monkeypatch.setattr(config, "ROOT", str(root))
+    monkeypatch.setattr(config, "DATA_ROOT", str(root / "data" / "clean_full"))
+    monkeypatch.delenv("ECONDL_DATA", raising=False)
+    monkeypatch.delenv("ECONDL_CATALOG", raising=False)
+    blob._live_checkout_ok.clear()
+    return root

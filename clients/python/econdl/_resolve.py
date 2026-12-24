@@ -1622,6 +1622,12 @@ _DEDUP_ON = {
     "bea": ("series_key", "obs_date"),
 }
 
+# Sources that list one series in several data sets of one file. The copies must agree: a date with two different values
+# is an error of that series and is never settled by the order of the rows. (ecb and bea above keep the first row and
+# do not compare.) fed_board, measured over 17 of the 18 release files on 2026-12-24 (not Z1): 155 of 2,516 keys in G17 (up to 3
+# copies) and 32 of 137 in H6 (2 copies), no copy with another value; the other 15 have none.
+_ONE_ROW_PER_DATE = {"fed_board"}
+
 # Sources whose identity lives in the FILENAME (no in-file key column): stamp the
 # canonical catalog series_id onto every projected row, so the bundle is
 # self-describing and pull() can reconstruct exactly.
@@ -1897,6 +1903,19 @@ def resolve(series_id: str, root: str | None = None) -> Resolution:
 _CANON = ["series_id", "source", "obs_date", "value"]
 
 
+def one_row_per_date(dates, values, what: str) -> list[int]:
+    """Row numbers to keep: the first row of each date. ResolveError when two rows of one date have different values.
+    Used by read_native and by tools/derive_csv_bulk.py, so both write the same CSV."""
+    first: dict = {}
+    for i, d in enumerate(dates):
+        j = first.setdefault(d, i)
+        a, b = values[j], values[i]
+        if not (a == b or (a != a and b != b)):              # NaN equals NaN here
+            raise ResolveError(f"{what}: two rows for {d} have different values ({a!r} and {b!r}), so the id names more "
+                               "than one series. Refusing to choose one.")
+    return list(first.values())
+
+
 def read_native(res: Resolution) -> pa.Table:
     """Native projected rows for one series, as a pyarrow Table.
 
@@ -1907,6 +1926,10 @@ def read_native(res: Resolution) -> pa.Table:
     if res.dedup_on:
         df = table.to_pandas().drop_duplicates(subset=list(res.dedup_on))
         table = pa.Table.from_pandas(df, preserve_index=False)
+    if res.source in _ONE_ROW_PER_DATE:
+        keep = one_row_per_date(table.column("obs_date").to_pylist(), table.column("value").to_pylist(), res.series_id)
+        if len(keep) != table.num_rows:
+            table = table.take(pa.array(keep, pa.int64()))
     if table.num_rows == 0:
         where = (os.path.basename(res.parquet_path) if isinstance(res.parquet_path, str)
                  else f"{len(res.parquet_path)} files")
@@ -1958,6 +1981,43 @@ def read_native(res: Resolution) -> pa.Table:
         table = table.append_column(
             "series_id", pa.array([stamped] * table.num_rows, pa.string()))
     return table
+
+
+class NoNumbers(ResolveError):
+    """The series has stored rows, and the publisher shows a number in none of them (each has a mark instead). There is
+    no CSV to make: a header without a row reads as a fault. Not a gap in the store, so a retry changes nothing.
+
+    word: 'withheld' when every period has the mark "(D)", else 'not_shown' (the words of core/no_values.py and,
+    once draft PR 435 is live, of the API). periods: the number of marked periods. sentence: what the API says then."""
+
+    def __init__(self, message: str, word: str = "not_shown", periods: "int | None" = None, publisher: str = "The publisher"):
+        super().__init__(message)
+        self.word = word
+        self.periods = periods
+        self.sentence = (f"{publisher} withholds all values of this series" if word == "withheld"
+                         else f"{publisher} shows no number for this series")
+
+
+# Sources whose store keeps an EMPTY value with the publisher's mark beside it (bea: value_note), and whose CSV leaves
+# those rows out, as the usda, statcan and ilostat CSVs do. With the publisher's name for the sentence of NoNumbers.
+_EMPTY_VALUES_NOT_IN_CSV = {"bea": "BEA"}
+
+
+def csv_rows(res: Resolution, table: pa.Table) -> pa.Table:
+    """The rows of read_native() that the CSV shows. AFTER read_native, never in the predicate: its dedup keeps the first
+    file's row of a (key, date), and an empty row removed before that would let another table's number take its place.
+    Raises NoNumbers when no row has a value."""
+    if res.source not in _EMPTY_VALUES_NOT_IN_CSV or "value" not in table.column_names:
+        return table
+    shown = table.filter(pc.is_valid(table.column("value")))
+    if table.num_rows and not shown.num_rows:
+        # a tree whose first file has no value_note gives a table without the column: then the word that claims less
+        marks = set(table.column("value_note").to_pylist()) if "value_note" in table.column_names else {None}
+        raise NoNumbers(f"{res.series_id}: the publisher shows no number for any period of this series "
+                        f"({table.num_rows:,} period(s), each with a mark in place of a number)",
+                        word="withheld" if marks == {"(D)"} else "not_shown", periods=table.num_rows,
+                        publisher=_EMPTY_VALUES_NOT_IN_CSV[res.source])
+    return shown
 
 
 def native_to_tidy(res: Resolution, table: pa.Table) -> pd.DataFrame:

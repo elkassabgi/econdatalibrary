@@ -73,10 +73,10 @@ from urllib.parse import urljoin
 import pyarrow as pa
 import requests
 
-from ... import blob, config
+from ... import blob, config, usda_csv_batch
 from ...errors import TransientError
 from ..base import Result
-from ._common import (CURSOR_CAP, Tally, cursors_from_table, finalize, load_rotation,
+from ._common import (CURSOR_CAP, Tally, cursors_from_table, finalize, load_rotation, note_cursors_dropped,
                       merge_cursor_map, rotate_after, save_rotation)
 
 SOURCE = "usda"
@@ -171,7 +171,7 @@ def current_vintage(unit):
     return _vintage_of(got)
 
 
-def _table_cursors(out: str) -> dict:
+def _table_dates(out: str, unread: list | None = None) -> dict:
     """{table-grain key: max obs_date ISO} for the whole store — the §5.7 changed set.
 
     WHY THIS EXISTS. usda merged 57,786,638 observations per run and reported NO cursors, so
@@ -208,7 +208,8 @@ def _table_cursors(out: str) -> dict:
     for rel in blob.list_parquets(out, recursive=True):
         p = os.path.join(out, rel)
         try:
-            t = blob.read_table(p, columns=["series_key", "obs_date"])
+            t = blob.read_table(p, columns=["series_key", "obs_date", "value"])
+            t = t.filter(pc.is_valid(t.column("value")))         # the CSV leaves a withheld value out, so does its date
             if t.num_rows == 0:
                 continue
             k = pc.replace_substring_regex(t.column("series_key"), "^usda:", "")
@@ -228,7 +229,12 @@ def _table_cursors(out: str) -> dict:
             # A cursor problem must never sink a good publish (§5 rule 7) — but it must not
             # be silent either, or the source quietly returns to reporting nothing.
             print(f"[{SOURCE}] cursor build failed on {os.path.basename(p)}: {e!r}", flush=True)
+            if unread is not None:
+                unread.append(rel.replace(os.sep, "/"))
+    return full
 
+
+def _cursor_window(out: str, full: dict) -> dict:
     # ROTATE THE WINDOW — a bound over a fixed order is a truncation, not a budget (R190).
     #
     # usda has ~72,046 tables against a 50,000 CURSOR_CAP, and cursors_from_table caps by
@@ -246,6 +252,8 @@ def _table_cursors(out: str) -> dict:
         print(f"[{SOURCE}] {len(keys):,} tables > {CURSOR_CAP:,} cursor cap — reporting a "
               f"ROTATING window of {len(window):,}; the remaining {len(keys) - len(window):,} "
               f"are covered by later passes, a window at a time, not skipped", flush=True)
+        # "later passes" come only when USDA changes a file again (orchestrate._settle_changed_set judges the rest)
+        note_cursors_dropped(len(keys) - len(window))
     else:
         window = keys
     if window:
@@ -289,6 +297,7 @@ def update(unit, since) -> Result:
             print(f"[{SOURCE}] {sector}: {fname} already downloaded", flush=True)
             present.append(sector)
             continue
+        usda_csv_batch.step(f"download {sector}")
         print(f"[{SOURCE}] {sector}: downloading {url}", flush=True)
         try:
             with sess.get(url, headers=UA, timeout=3600, stream=True) as r:
@@ -359,7 +368,8 @@ def update(unit, since) -> Result:
     published = 0
     import pyarrow.parquet as pq
     parts = J.served_parts()
-    for p in parts:
+    for i, p in enumerate(parts, 1):
+        usda_csv_batch.step(f"publish part {i} of {len(parts)}")
         if blob.publish_file(p):
             published += 1
         total += pq.read_metadata(p).num_rows
@@ -385,14 +395,54 @@ def update(unit, since) -> Result:
               f"verified builds of {', '.join(listed)} (committed: {J.committed_inputs()})",
               flush=True)
 
-    cursors = _table_cursors(out)
-    if len(cursors) >= CURSOR_CAP:
+    # THE CSV PHASE IS HERE, NOT IN THE ORCHESTRATOR (updater/usda_csv_batch.py). One batch renders every table
+    # from the parts published above. When it cannot run or does not finish, the pass books a NAMED transient unit
+    # (partial, vintage not stamped) and the next pass - which finds the cubes already built - runs only what is
+    # left of the batch. A run whose backend serves nobody (local) keeps the old route: per-table cursors, and the
+    # orchestrator decides.
+    target = usda_csv_batch.served_target()
+    usda_csv_batch.step("read the last date of each table")
+    unread: list = []
+    dates = _table_dates(out, unread)
+    if target is not None:
+        from ... import orchestrate                            # noqa: PLC0415 - it imports the fetchers' package
+        got_csv = usda_csv_batch.ensure_current(out, target, orchestrate._remaining_run_min())
+        # A TABLE'S FRESHNESS MOVES ONLY WHEN ITS CSV IS STORED: a cursor for a table that still serves the old
+        # dump would call it fresh. Every other table is owed, by name, in csv_retry_queue
+        # (orchestrate._settle_csv_batch), so nobody has to guess which half of the source is old.
+        written = set(got_csv.written)
+        if got_csv.ok and not written:                         # a receipt with no list beside it: all are stored
+            written = {f"{SOURCE}:{k}" for k in dates}
+        owed = {} if got_csv.ok else {
+            f"{SOURCE}:{k}": f"csv batch: {got_csv.failed.get(f'{SOURCE}:{k}') or got_csv.why}"[:200]
+            for k in dates if f"{SOURCE}:{k}" not in written}
+        dates = {k: v for k, v in dates.items() if f"{SOURCE}:{k}" in written}
+        print(f"[{SOURCE}] served CSVs: {got_csv.why}; {len(written):,} table(s) stored, {len(owed):,} owed",
+              flush=True)
+        if not got_csv.ok:
+            tally.transient_unit(f"csv_batch ({len(owed):,} tables owed; {got_csv.why})")
+            if unread:                                         # their tables have no name here, so no row either
+                tally.transient_unit(f"csv_batch_unnamed (parts not read, their tables are not in the queue: "
+                                     f"{', '.join(unread)[:200]})")
+        elif got_csv.many_gone:                                # until a person accepts them (accept_gone)
+            tally.transient_unit("csv_tables_gone (many tables left the dump at once, a person must look)")
+
+    cursors = _cursor_window(out, dates)
+    if target is None and len(cursors) >= CURSOR_CAP:
         print(f"[{SOURCE}] cursor set hit the {CURSOR_CAP:,} cap — usda has 69,704 catalogued "
               f"tables, so ~{69704 - CURSOR_CAP:,} are not individually reported this run and "
               f"their CSVs wait for a later one (the derive budget drains the rest across "
               f"runs; neither bound is silent)", flush=True)
     res = finalize(tally, total, since or None, source=SOURCE,
                    series_cursors=cursors or None)
+    if target is not None:
+        # {} = "no CSV is left for the orchestrator to derive". With None it would read the cursors as the changed
+        # set and derive them one by one. csv_batch: which tables are stored and which are owed.
+        res.changed_keys = {}
+        res.csv_batch = {"written": sorted(written), "owed": owed}
+        if got_csv.note:                                       # a served CSV with no table: said, never "complete"
+            note = "csv coverage note: " + got_csv.note.replace("; ", ", ")      # "; " separates notes (health.py)
+            res.error = "; ".join(x for x in (res.error, note) if x)
     # finalize() stamps new_vintage="date-tail", which never equals current_vintage(), so the
     # gate could never skip and every cadence re-ingested the whole database. Stamp the hash of
     # the listing THIS run used, on a clean ok/no_change with all five cubes committed. A
