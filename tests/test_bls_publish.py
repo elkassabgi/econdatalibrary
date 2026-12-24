@@ -491,10 +491,11 @@ def test_a_rehearsal_does_not_make_a_survey_public(w):
     assert bp.load_state(a) == {}
 
 
-def test_a_public_grain_cannot_change(w, capsys):
+@pytest.mark.parametrize("sv, change", [("ch", {"prefix": 4}), ("cu", {"other_prefix": 4})])
+def test_a_public_grain_cannot_change(w, capsys, sv, change):
     w.publish()
-    w.decide({"cu": {"decided": True, "grain": "series", "name": "Consumer Price Index"},
-              "ch": {"decided": True, "grain": "table", "prefix": 4, "name": "Injuries"}})
+    named = json.loads(w.grain.read_text(encoding="utf-8"))["surveys"]
+    w.decide({**named, sv: {**named[sv], **change}})
     assert w.run("sync") == 1 and "would disappear" in capsys.readouterr().out
     w.run("derive")
     with pytest.raises(RuntimeError, match="would disappear"):
