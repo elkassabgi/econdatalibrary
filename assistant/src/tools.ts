@@ -180,6 +180,12 @@ async function toolSearch(args: Record<string, unknown>): Promise<string> {
   return clip(JSON.stringify({ total: d.total ?? results.length, showing: results.length, results }, null, 1));
 }
 
+/** The publisher's sentence, when it shows no number for the series (metadata.json, api/CONTRACT.md); otherwise null. */
+function noPublishedValues(m: Record<string, unknown>): string | null {
+  const s = m.no_published_values;
+  return typeof s === "string" && s.trim() ? s.trim().replace(/\.$/, "") : null;
+}
+
 async function toolDetails(args: Record<string, unknown>): Promise<string> {
   const id = String(args.series_id ?? "").trim();
   if (!id) return "error: series_id required.";
@@ -196,6 +202,13 @@ async function toolDetails(args: Record<string, unknown>): Promise<string> {
   ];
   const out: Record<string, unknown> = {};
   for (const k of keep) if (m[k] !== undefined) out[k] = m[k];
+  const none = noPublishedValues(m);
+  if (none) {
+    // The dates are null for such a series: the sentence says more than an empty range.
+    delete out.start_date;
+    delete out.end_date;
+    out.no_published_values = `${none}. There is no data to download for this series.`;
+  }
   return clip(JSON.stringify(out, null, 1));
 }
 
@@ -220,6 +233,12 @@ async function toolPrepareDownload(args: Record<string, unknown>, ctx: ToolCtx):
   // Confirm the series exists (honest — never offer a download for a bad id).
   const meta = await upstream(`${ECON}/v1/series/${encodeURIComponent(id)}.metadata.json`);
   if (meta.status === 404) return `not_found: no series "${id}" — cannot prepare a download.`;
+  if (!meta.ok) return `prepare_download failed: HTTP ${meta.status} from the catalog — no download was prepared.`;
+  // A series can be in the catalog while its publisher shows no number for it: nothing to download, nothing to register for.
+  const none = noPublishedValues((await meta.json()) as Record<string, unknown>);
+  if (none) {
+    return `no_published_values: ${none}. No download exists for "${id}". Tell the user this in these words; do not offer a download, and do not give any value for it.`;
+  }
   const csvUrl = `${ECON}/v1/series/${encodeURIComponent(id)}.csv`;
   if (!ctx.visitor.registered) {
     ctx.register.needed = true;
