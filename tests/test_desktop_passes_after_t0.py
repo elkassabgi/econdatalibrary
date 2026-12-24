@@ -181,7 +181,7 @@ def test_a_source_that_is_stopped_three_times_is_named_daily_or_not():
 def test_every_entry_of_the_registry_is_in_one_pass_or_has_a_reason():
     entries = registry.load()["sources"]
     small, big, second = (set(P.ids_of(entries, n)) for n in ("small", "big", "second"))
-    assert (len(small), len(big), len(second)) == (199, 14, 14) and not small & big and second <= small
+    assert (len(small), len(big), len(second)) == (199, 14, 15) and not small & big and second <= small
     paused = {e["source_id"] for e in entries if "paused" in e}
     assert any("desktop_pass" in e for e in entries if "paused" in e) and "imf_imts_direct" in paused, "controls: a key, and a local store"
     assert not paused & set(P.ids_of(entries, "any")) and not paused & (small | big), "a paused source is in no pass"

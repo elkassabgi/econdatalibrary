@@ -684,3 +684,20 @@ def test_the_named_process_is_asked_again_before_the_replace(env, monkeypatch):
     real = T.Job.fetch
     monkeypatch.setattr(T.Job, "fetch", lambda self, r, new: state.update(ended=False) or real(self, r, new))
     assert env.run("--apply", "--ended-ok", "700") == 1 and env.read(CBS) == MINE and "runs (process 700)" in env.why(CBS)
+
+
+@pytest.mark.parametrize("have, want", [(0, 10), (10, 10), (15, 15)])
+def test_a_process_that_is_lower_already_stays_there(monkeypatch, have, want):
+    """On Linux without root the system refuses to raise a priority: a process at 15 that asked for 10 stopped the tool."""
+    class Proc:
+        now = have
+
+        def nice(self, value=None):
+            if value is None:
+                return Proc.now
+            if value < Proc.now:
+                raise PermissionError(13, "Permission denied")
+            Proc.now = value
+    monkeypatch.setattr(K, "os", types.SimpleNamespace(name="posix"))
+    monkeypatch.setitem(sys.modules, "psutil", types.SimpleNamespace(Process=Proc))
+    assert K.below_normal() == f"nice {want}" and Proc.now == want
