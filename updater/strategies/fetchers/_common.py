@@ -1047,6 +1047,9 @@ class RotationCycle:
             self._prev["resting_since"], self._prev["visited"] = None, []       # _save drops a date of None
         got = self._prev.get("visited")
         self.visited = (set(got) if isinstance(got, list) else set()) & set(self.units)
+        # when the work of the first unit of this cycle began: everything visited was read at or after it
+        self.started = self._prev.get("started_utc") if self.visited else None
+        self._begun = None
         fl = self._prev.get("failing")
         self.failing = ({u: int(n) for u, n in fl.items() if u in set(self.units) and isinstance(n, int)}
                         if isinstance(fl, dict) else {})
@@ -1121,6 +1124,7 @@ class RotationCycle:
     def begin(self, unit) -> None:
         """Mark `unit` in flight before its work starts (see __init__ for why)."""
         self.in_flight = unit
+        self._begun = _dt.datetime.now(_dt.timezone.utc).isoformat()
         self._save(self.visited)
 
     def release(self, unit) -> None:
@@ -1132,8 +1136,10 @@ class RotationCycle:
             self._save(self.visited)
 
     def _save(self, visited, **extra):
-        d = {k: v for k, v in self._prev.items() if k not in ("visited", "failing", "in_flight")}
+        d = {k: v for k, v in self._prev.items() if k not in ("visited", "failing", "in_flight", "started_utc")}
         d.update(extra)
+        if visited and self.started:
+            d["started_utc"] = self.started
         for k in ("closed_over_quarantined", "resting_since"):
             if d.get(k) is None:
                 d.pop(k, None)                           # a clean close clears it (AR-127 P4)
@@ -1177,6 +1183,8 @@ class RotationCycle:
                 self.failing[unit] = self.failing.get(unit, 0) + 1
         else:
             self.failing.pop(unit, None)
+            if not self.visited:
+                self.started = self._begun
             self.visited.add(unit)
 
     def step(self, unit, tally) -> None:
@@ -1187,6 +1195,7 @@ class RotationCycle:
             u, before = self._open
             self._mark(u, self.failures(tally) > before)
         self._open = None if unit is None else (unit, self.failures(tally))
+        self._begun = _dt.datetime.now(_dt.timezone.utc).isoformat()
         if unit is None:
             self._end(tally)
 
@@ -1194,6 +1203,20 @@ class RotationCycle:
         """The one save of such a fetcher, after its merge and its finalize."""
         if not self.close_if_complete(tally):
             self._save(self.visited)
+
+    def forget_if_started_before(self, instant) -> bool:
+        """Un-visit every unit when this cycle began before `instant` (an aware datetime: a release of the publisher), or
+        when nobody wrote down when it began. Else a cycle that ends after the release would read `ok` although most units
+        were asked before it. True: they were forgotten."""
+        if not self.visited:
+            return False
+        try:
+            if _dt.datetime.fromisoformat(self.started) >= instant:
+                return False
+        except (TypeError, ValueError):
+            pass
+        self.forget(self.units)
+        return True
 
     def forget(self, units) -> None:
         """Un-visit `units` whose work turned out to be void - a wholesale outage judged only after the

@@ -3667,6 +3667,12 @@ sources:
   # SOFR averages and index series this fetcher also reads. Rule and evidence: updater/calendars.py; pinned
   # by tests/test_health_business_calendar.py.
   business_calendar: us_federal_reserve
+  # The values of a business day come out on the next one: SOFR and TGCR about 08:00 New York time, OBFR about 09:00.
+  # MEASURED on the public pages of the St. Louis Fed, 2026-12-24 03:41Z: updated 12-23 at 13:01-13:02Z, OBFR 14:02Z.
+  # updater/release_calendar.py makes the unit due from 09:15; tools/econ_dispatch.py EXTRAS starts one run at 14:30Z.
+  release_calendar:
+    daily_at: "09:00"
+    timezone: America/New_York
   refresh_cost: fast
   out_dir: nyfed
   review: true

@@ -1062,6 +1062,32 @@ def _registry_entry(source_id):
     return None
 
 
+def _keep_release_note(unit, store, entry, v, now) -> None:
+    """The verdict for the report and the mail, in its own try: a state file that is locked for a moment must not make a
+    due release "not due" (review B5)."""
+    if release_calendar.is_daily(entry):
+        return
+    try:
+        release_calendar.note(store.db, unit.source_id, v, now)
+    except Exception as e:  # noqa: BLE001
+        print(f"[orchestrator] !! {unit.key} - release calendar: the note for the mail was not kept ({type(e).__name__})",
+              flush=True)
+
+
+def _tell_release(unit, us, store, entry, now, dry) -> None:
+    """Before a pass: tell the fetcher from when on the newest release counts as out, whatever made the unit due."""
+    try:
+        v = release_calendar.verdict(entry, us or {"last_success_utc": "1970-01-01T00:00:00+00:00"}, now)
+        if v is None or release_calendar.is_daily(entry):
+            return
+        if v["released"]:
+            unit.config["release_ready_utc"] = (v["released"] + release_calendar.GRACE).isoformat()
+        if not dry:
+            _keep_release_note(unit, store, entry, v, now)
+    except Exception as e:  # noqa: BLE001 - never the end of the run
+        print(f"[orchestrator] !! {unit.key} - release calendar: error {type(e).__name__} before the pass", flush=True)
+
+
 def _release_due(unit, us, store, entry, now, announce, dry) -> bool:
     """Is a release of the publisher's own calendar out that this unit has not read (updater/release_calendar.py)? Asked only
     when the unit's own rule says no. announce: say it, and (not in a dry run) keep it for the mail. An error is said and
@@ -1075,10 +1101,10 @@ def _release_due(unit, us, store, entry, now, announce, dry) -> bool:
                 print(f"[orchestrator] !! {unit.key} - the release calendar cannot be used: {v['problem']}; the regular "
                       f"schedule decides", flush=True)
             elif v["due"]:
-                print(f"[orchestrator] RELEASE {unit.key} - \"{v['release']}\" of {_utc_label(v['released'])} is not read "
-                      f"yet: due by the publisher's calendar", flush=True)
+                print(f"[orchestrator] RELEASE {unit.key} - \"{v['release']}\" of {_utc_label(v['released'])}: due by the "
+                      f"publisher's calendar", flush=True)
             if not dry:
-                release_calendar.note(store.db, unit.source_id, v, now)
+                _keep_release_note(unit, store, entry, v, now)
         return v["due"]
     except Exception as e:  # noqa: BLE001 - a second reason for "due"; without it the regular schedule decides
         if announce:
@@ -4941,6 +4967,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
         # single-source run was indistinguishable from a hung one.
         print(f"[orchestrator] >>> {unit.key} (strategy={unit.strategy}, "
               f"cadence={unit.cadence})", flush=True)
+        _tell_release(unit, us, store, _reg_by_id.get(unit.source_id), _parse_now(now_utc()), dry)
         _drain_block.add((unit.source_id, unit.key))      # lifted below only by an earned no_change
         t_unit = time.time()
 
