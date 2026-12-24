@@ -552,6 +552,17 @@ def test_T26_a_line_is_void_when_the_file_changed(env, decision, side, capsys):
         assert kept == ("moved-aside" if (decision, side) == ("moved-aside", "here") else "")
 
 
+def test_T26_a_take_r2_line_stays_signed_when_only_R2_changed(env, capsys):
+    env.s3.put(OTHER, b"cloud")
+    env.local(OTHER, b"here!")
+    line = env.sign({OTHER: "take-r2"})
+    env.s3.put(OTHER, b"third")
+    assert env.run("--verify", *line) == 1 and "VOID" not in capsys.readouterr().out
+    assert env.lines("verify")[OTHER]["signed_by"] == "me"
+    env.local(OTHER, b"other")
+    assert env.run("--verify", *line) == 1 and env.lines("verify")[OTHER]["signed_by"] == ""
+
+
 def test_T26_old_lines_are_named_and_stop_nothing(env, capsys):
     env.both(OTHER, b"{}")
     gone = "clean_full/bfs/gone.json"
