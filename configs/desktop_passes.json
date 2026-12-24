@@ -11,7 +11,7 @@
     "start": "06:00",
     "end": "14:00",
     "red_hours": 30,
-    "_not_before": "A source whose values of the day come after 'start'. The pass opens it at this hour or later, between two other sources or after the last one. When the pass is over before the hour, it does not open it, and turn 2 does: so each one must be in second.publish_later. nyfed: the last rate of the day came to the place that the fetcher reads at about 08:02 (measured on one day, 2026-12-23).",
+    "_not_before": "A source whose values of the day come after 'start'. The pass opens it at this hour or later, between two other sources or after the last one. When the pass is over before the hour, it does not open it, and turn 2 does: so each one must be in second.publish_later. nyfed: the last rate of the day came to the place that the fetcher reads at about 08:02 (measured on 2026-12-23 and 2026-12-24).",
     "not_before": {"nyfed": "08:20"}
   },
   "second": {
