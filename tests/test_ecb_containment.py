@@ -254,7 +254,7 @@ def test_an_empty_catalogue_marks_no_file_unreadable(env, monkeypatch):
 
 _HDR = b"series_id,obs_date,value" + bytes([10])
 _BAD_SERVED = [
-    gzip.compress(_HDR)[:-8],                                              # truncated gzip -> EOFError
+    gzip.compress(_HDR, mtime=0)[:-8],                                              # truncated gzip -> EOFError
     _HDR + b"x," + bytes([0xFF, 0xFE]) + b",1" + bytes([10]),              # not UTF-8
     b"",                                                                   # an empty object
     _HDR + b"ecb:EXR:D.USD.EUR.SP00.A,2026-09-21 00:00:00,1.1" + bytes([10]),  # not YYYY-MM-DD
@@ -263,7 +263,7 @@ _BAD_SERVED = [
 ]
 
 
-@pytest.mark.parametrize("served", _BAD_SERVED)
+@pytest.mark.parametrize("served", _BAD_SERVED, ids=["cut-gzip", "not-utf8", "empty", "time-in-date", "unpadded", "other-header"])
 def test_a_served_csv_that_cannot_be_merged_safely_fails_only_that_id(tmp_path, monkeypatch, served):
     out, now = _derive(tmp_path, monkeypatch, served, _csv([("2026-09-21", "1.1")]))
     assert out["put"] == 0 and out["failed"] == [EXR[0]] and now == served, out
