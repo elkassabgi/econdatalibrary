@@ -1035,6 +1035,9 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
             if carry is not None:
                 emit(carry)
         finally:
+            # A unit limit can end the query with an exception while DuckDB's threads still work on it. close() waits
+            # for them, so without this it returns only when the query is done.
+            con.interrupt()
             con.close()
 
         if writer is not None:
