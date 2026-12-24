@@ -1619,7 +1619,8 @@ def main() -> None:
     if ident:
         print(f"      {ident:,} upload(s) avoided - R2 already held those exact bytes "
               "(class-A operations that were not made)")
-    if stock is not None and csv_proof.arrived(stock, a.bucket):
+    late = csv_proof.arrived(stock, a.bucket) if stock is not None else []
+    if late:
         proof.vouched = True
     # THE COUNT, for each source: an id that did not resolve was dropped or printed, and the run ended with exit 0.
     by_src = {}
@@ -1635,6 +1636,8 @@ def main() -> None:
     if put_failed:
         # an upload failure fails the run: the store did not take what was derived (R1211)
         raise SystemExit(f"{put_failed:,} derived CSV(s) could not be written to the store - re-run them")
+    if late:
+        raise SystemExit(f"NOT COMPLETE: {len(late):,} store file(s) came during the run (see above) - run it again")
     if short:
         raise SystemExit(f"NOT COMPLETE: some CSVs of {', '.join(short)} were not written")
 

@@ -458,7 +458,11 @@ def test_a_store_file_that_lands_on_r2_during_the_run_makes_no_proof(rig, lands)
         if lands:
             s3.objects[LIVE_HALF] = _single(b"NEW ROWS")
     rig.store.put_atomic = put
-    rig.run()
+    if lands:
+        with pytest.raises(SystemExit, match="NOT COMPLETE"):
+            rig.run()
+    else:
+        rig.run()
     assert len(rig.store.put) == 3 and (csv_proof.started_of("zz") is None) is lands
 
 

@@ -11,13 +11,13 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WRITES = {"csv_store", "put_series_csv", "_put_with_retry", "_put_with_backoff", "_put_gzip_file_with_backoff",
           "derive_and_put", "put_atomic", "put_object", "put_file", "upload_file", "upload_fileobj"}
+CHECK = {"refuse_missing", "refuse_missing_for"}                       # a source, or one id
 JSON = "it writes a JSON object, no CSV"
 NO_CHECK = {
     "jobs/statcan_lane.py": ("it writes the CSVs of the tables that it just downloaded and merged", "getFullTableDownloadCSV"),
     "jobs/statcan_selfhost_lane.py": ("it runs after T0: the local files are the store", "R2 and D1 are never asked for."),
     "tools/derive_noaa_missing.py": ("it writes only CSVs that do not exist, and names a shard that is not here",
                                      "shard file(s) absent"),
-    "tools/derive_one.py": ("one id, not a source; it refuses fewer rows than the served CSV has", "def shrink_verdict("),
     "tools/flowgrain_insee_melodi.py": ("it lists and reads the parquets in the published store", "reader = _blob.store_reader()"),
     "tools/flowgrain_ons_uk.py": ("it lists and reads the parquets in the published store", "reader = _blob.store_reader()"),
     "tools/refresh_sec_edgar.py": ("it asks the publisher", "https://data.sec.gov/api/xbrl/companyfacts/CIK"),
@@ -38,7 +38,7 @@ def _needs_check(source: str) -> bool:
     """It uploads something, it speaks of CSVs, and it does not call the check."""
     tree = ast.parse(source)
     calls, text = _calls(tree), ast.unparse(tree)
-    return bool(calls & WRITES) and ("series/" in text or ".csv" in text) and "refuse_missing" not in calls
+    return bool(calls & WRITES) and ("series/" in text or ".csv" in text) and not calls & CHECK
 
 
 def _files():
@@ -62,6 +62,7 @@ def test_every_tool_that_writes_csvs_checks_that_no_store_file_is_missing():
 @pytest.mark.parametrize("line,needs", [
     ("store.put_atomic('series/x.csv', b)", True), ("blob.csv_store(b); k = 'series/'", True),
     ("refuse_missing(['x'], b, r); store.put_atomic('series/x.csv', b)", False),
+    ("refuse_missing_for('x:a', b); store.put_atomic('series/x.csv', b)", False),
     ("# refuse_missing()\nstore.put_atomic('series/x.csv', b)", True), ("store.put_atomic('x.parquet', b)", False),
     ("open('series/x.csv')", False)])
 def test_the_search_sees_a_new_tool(line, needs):

@@ -17,7 +17,9 @@ missing a step, so it lives here as one sequence:
      so deriving without this step fails every new series with "zero rows matched"
      (observed on yale_epi). Never-shrink is asserted before overwriting: a local
      file LARGER than the published one means something is wrong, and the copy is
-     refused rather than losing rows.
+     refused rather than losing rows. It copies <source>.parquet only: if R2 has another store file of the
+     source that is not here, the run ENDS there with exit 2 (core/csv_proof.py), and the sources after it
+     in the command are not done. Run them again without that source.
   2. CATALOGUE the keys that have no row, inheriting the source's existing licence
      (tools/catalog_complete.py refuses outright if it cannot find one).
   3. DERIVE the missing CSVs concurrently.

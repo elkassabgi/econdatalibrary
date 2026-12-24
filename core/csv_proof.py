@@ -107,7 +107,7 @@ def _here(names, data_root: str):
                         yield p
 
 
-def refuse_missing(names, bucket: str, data_root: str, permitted=(), concerns=None) -> list:
+def refuse_missing(names, bucket: str, data_root: str, permitted=(), concerns=None, local: bool = False) -> list:
     """THE CHECK OF EVERY TOOL THAT WRITES THE CSVs OF A SOURCE, before its first upload. A store file that is on R2 and
     not on this desktop ends the run (exit 2): a CSV without its rows must never go out. A listing that fails ends it too,
     and so does one that shows no file for a folder that has some here.
@@ -115,6 +115,8 @@ def refuse_missing(names, bucket: str, data_root: str, permitted=(), concerns=No
     names: the store folders (tests/test_csv_tools_need_all_files.py finds a tool that does not call this).
     permitted: the keys that the operator named with --missing-here-ok, one by one. They are returned, and such a run
     makes no proof. concerns: for a run over a part of the source, says of a key whether that part needs the file.
+    local: the registry says run_location: local and the operator said --allow-stale-mirror. The local files are the store
+    then, so a folder that was never put on R2 does not end the run. A file that is only on R2 still does.
     After T0 the local files are the store, R2 is not asked, and nothing can be missing here."""
     from core import cutover, r2_util                                  # noqa: PLC0415
     if cutover.is_cut_over():
@@ -132,7 +134,9 @@ def refuse_missing(names, bucket: str, data_root: str, permitted=(), concerns=No
     for name, n in sorted(count.items()):
         print(f"R2 lists {n:,} store file(s) for {name}", flush=True)
     empty = [n for n, c in sorted(count.items()) if not c and concerns is None and any(_here([n], data_root))]
-    if empty:
+    if empty and local:
+        print(f"R2 lists no store file for {', '.join(empty)}: run_location: local, so the files here are the store", flush=True)
+    elif empty:
         print(f"REFUSING: R2 lists no store file for {', '.join(empty)}, but this desktop holds some. So the listing does not "
               f"show what is missing here", flush=True)
         raise SystemExit(2)
@@ -187,6 +191,18 @@ def read_by(sid: str, keys, gone: str) -> bool:
         named = rf"(?<![A-Za-z0-9]){re.escape(os.path.splitext(fn)[0])}(?![A-Za-z0-9])"
         return any(re.search(named, x) for x in (sid, sid.replace("/", "_").replace(":", "_")))
     return False
+
+
+def refuse_missing_for(sid: str, bucket: str, permitted=()) -> list:
+    """refuse_missing() for a tool that writes the CSV of ONE id: only a file that this id reads ends the run. An id that
+    does not resolve here raises, as the derive itself does."""
+    from core import cutover, derive_csv                               # noqa: PLC0415
+    if cutover.is_cut_over():
+        return []
+    from econdl import _resolve                                        # noqa: PLC0415
+    root = os.path.abspath(_resolve.default_data_root())
+    keys = {derive_csv._store_key_for(f, root) for f in derive_csv._read_set(sid, _resolve.resolve(sid), root)}
+    return refuse_missing([sid.split(":", 1)[0]], bucket, root, permitted, lambda key: read_by(sid, keys, key))
 
 
 def stock(names, bucket: str, data_root: str, local: bool = False) -> tuple:

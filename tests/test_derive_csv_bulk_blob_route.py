@@ -293,6 +293,21 @@ def test_a_store_file_that_is_only_on_r2_refuses_the_campaign(run, capsys, optio
     assert e.value.code == 2 and store.put == {} and LIVE_HALF in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("where,option,written", [
+    ("local", "--allow-stale-mirror", 2), ("cloud", "--allow-stale-mirror", 0), ("local", None, 0)])
+def test_a_source_that_was_never_on_r2_is_written_only_where_its_store_is_here(run, monkeypatch, where, option, written):
+    run.registry.write_text(f"- source_id: zzsrc\n  run_location: {where}\n", encoding="utf-8")
+    monkeypatch.setattr(run.r2, "paginate", lambda Bucket, Prefix: [{}])
+    store = Store()
+    if written:
+        assert run(store, option) == 0
+    else:
+        with pytest.raises(SystemExit) as e:
+            run(store, *([option] if option else []))
+        assert e.value.code == 2
+    assert len(store.put) == written
+
+
 def test_a_store_file_that_lands_on_r2_during_the_campaign_makes_no_proof(run):
     class Late(Store):
         def put_atomic(self, key, data):

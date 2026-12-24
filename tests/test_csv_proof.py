@@ -118,6 +118,12 @@ def test_a_folder_that_r2_does_not_show_ends_the_run(two, capsys):
     with pytest.raises(SystemExit) as e:
         csv_proof.refuse_missing(["zz"], "b", root)
     assert e.value.code == 2 and "R2 lists 0 store file(s) for zz" in capsys.readouterr().out
+    assert csv_proof.refuse_missing(["zz"], "b", root, local=True) == [], "the files here are the store"
+    assert "R2 lists 0 store file(s) for zz" in capsys.readouterr().out
+    etags["clean_full/zz/C.parquet"] = "0" * 32
+    with pytest.raises(SystemExit):
+        csv_proof.refuse_missing(["zz"], "b", root, local=True)
+    del etags["clean_full/zz/C.parquet"]
     for p in paths:
         os.remove(p)
     assert csv_proof.refuse_missing(["zz"], "b", root) == [], "nothing here and nothing there"
@@ -154,6 +160,33 @@ def test_a_run_over_a_part_needs_only_the_files_of_that_part(two):
     ("istat:F", "clean_full/istat/F.parquet", "clean_full/istat/_split_map.json", False)])
 def test_which_ids_read_a_missing_file(sid, reads, gone, needs):
     assert csv_proof.read_by(sid, {reads}, gone) is needs
+
+
+@pytest.mark.parametrize("state", ["today", "after T0"])
+@pytest.mark.parametrize("own_resolver", [False, True])
+def test_one_id_needs_only_the_files_that_it_reads(two, tmp_path, monkeypatch, own_resolver, state):
+    import types
+
+    from core import derive_csv                                      # noqa: F401 - it puts econdl on the path
+    from econdl import _resolve
+    paths, etags, root = two
+    monkeypatch.setattr(_resolve, "default_data_root", lambda: root)
+    monkeypatch.setattr(_resolve, "resolve", lambda sid, root=None: types.SimpleNamespace(parquet_path=paths[0]))
+    if own_resolver:
+        monkeypatch.setitem(_resolve._RESOLVERS, "zz", lambda sid, root: None)
+    if state == "after T0":
+        (tmp_path / "CUTOVER").write_text("t0")
+        monkeypatch.setattr(r2_util, "client", lambda *a, **k: pytest.fail("R2 asked after T0"))
+    assert csv_proof.refuse_missing_for("zz:a", "b") == []
+    for gone, needs in ((KEY_C, not own_resolver), ("clean_full/zz/_live/A.parquet", True)):
+        etags[gone] = "0" * 32
+        if needs and state == "today":
+            with pytest.raises(SystemExit):
+                csv_proof.refuse_missing_for("zz:a", "b")
+            assert csv_proof.refuse_missing_for("zz:a", "b", [gone]) == [gone]
+        else:
+            assert csv_proof.refuse_missing_for("zz:a", "b") == []
+        del etags[gone]
 
 
 def test_the_resolvers_that_read_a_folder_are_named():
