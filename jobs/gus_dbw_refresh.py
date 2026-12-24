@@ -614,7 +614,7 @@ def note_lists(out_dir: str, note: dict, area=None, rec: dict | None = None) -> 
             areas[str(area)] = {**was, "tried": dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds")}
         else:
             areas[str(area)] = {**(rec or {}), "utc": now, **({"tried": was["tried"]} if was.get("tried") else {})}
-    tmp = f + ".new"
+    tmp = f + ".tmp"                      # the one suffix of this crawler: its own sweep and move_temps.py know it
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump({"utc": now, **note, "areas": areas}, fh, indent=0, sort_keys=True)
     replace_retrying(tmp, f)
