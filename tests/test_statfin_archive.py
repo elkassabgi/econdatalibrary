@@ -151,6 +151,28 @@ def test_an_archive_that_does_not_answer_is_named_and_asked_again(wired, monkeyp
     assert res.status == "ok" and len(rows) == 4
 
 
+@pytest.mark.parametrize("fault, says", [("no metadata", "no metadata at"), ("refused", "refused the query"),
+                                         ("no rows", "refused the query")])
+def test_an_archive_without_metadata_or_answer_is_named_and_asked_again(wired, monkeypatch, fault, says):
+    """Marked as read, the table would never be asked again and its new year would be lost without a word."""
+    real = sf._read_moved
+
+    def _fault(*a):
+        with monkeypatch.context() as mp:
+            if fault == "no metadata":
+                mp.setattr(sf, "_get_meta", lambda *a: None)
+            else:
+                mp.setattr(sf, "_post_data", lambda *a: None if fault == "refused" else sf._NO_DATA)
+            return real(*a)
+    with monkeypatch.context() as mp:
+        mp.setattr(sf, "_read_moved", _fault)
+        res, rows = wired([1.0, 1.5, 2.0, 2.5])
+    assert res.status == "partial" and f"{OLD}: archive not written, " in res.error and says in res.error, res.error
+    assert len(rows) == 2
+    res, rows = wired([1.0, 1.5, 2.0, 2.5])
+    assert res.status == "ok" and len(rows) == 4
+
+
 def test_a_refused_merge_does_not_mark_the_file_as_read(wired, monkeypatch):
     def _refuse(*a, **k):
         raise sf.DefinitiveError("pretend the guard refused")

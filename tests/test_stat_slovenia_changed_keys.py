@@ -10,7 +10,6 @@ mapping and the health verdict are asked of the PRODUCTION functions.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import os
 import sqlite3
 import sys
@@ -59,7 +58,7 @@ def _wire(monkeypatch, tmp_path, stored, years, post, allow=99):
     monkeypatch.delenv("AQUEDUCT_BACKEND", raising=False)
     monkeypatch.setattr(S, "_out_dir", lambda: str(tmp_path))
     monkeypatch.setattr(S, "RATE", 0)
-    (tmp_path / "_catalog.json").write_text(json.dumps([{"id": f"{g}01S.px"} for g in GROUPS]))
+    monkeypatch.setattr(S, "_load_catalog", lambda out_dir: [f"{g}01S.px" for g in GROUPS])
     for g, rows in stored.items():
         p = tmp_path / f"{g}.parquet"
         if not p.exists():

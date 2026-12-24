@@ -81,7 +81,7 @@ import pyarrow.compute as pc
 from ... import blob, config, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after,
+from ._common import (Deadline, Tally, finalize, load_rotation, publisher_list, rotate_after,
                       save_rotation)
 
 # --------------------------------------------------------------------------- #
@@ -531,37 +531,28 @@ def _file_max_and_keys(path: str):
 
 
 # --------------------------------------------------------------------------- #
-# Catalog (reuse the ingester's enumeration output if present; else fetch live)
+# The dataflows, asked on every pass
 # --------------------------------------------------------------------------- #
-def _load_catalog(out_dir: str) -> dict:
-    """{(agency, flow): {agency,id,version,dsd,dsd_agency,dsd_version}}.
-
-    Prefer the on-disk _catalog.json the ingester already wrote (the SAME enumeration
-    — do not re-discover). Fall back to a live /dataflow enumeration only if absent."""
-    cat_path = os.path.join(out_dir, "_catalog.json")
-    flows = None
-    if os.path.exists(cat_path):
-        try:
-            flows = json.load(open(cat_path, encoding="utf-8")).get("flows")
-        except (ValueError, OSError):
-            flows = None
+def _ask_flows() -> list[dict]:
+    """[{agency,id,version,dsd,dsd_agency,dsd_version}] of ECB's /dataflow of now: one request, on every pass
+    (publisher_list). An old list keeps an old structure version, and lacks a flow that is new."""
+    try:
+        root = ET.fromstring(_http_get(f"{BASE}/dataflow", STRUCT_MIME, STRUCT_TIMEOUT))
+    except (urllib.error.HTTPError, ET.ParseError) as e:
+        raise TransientError(f"ecb dataflow list: {e}") from e
+    flows = []
+    for f in root.findall(".//str:Dataflow", NS):
+        ref = f.find("str:Structure/Ref", NS)
+        flows.append({
+            "agency": f.get("agencyID"), "id": f.get("id"),
+            "version": f.get("version") or "1.0",
+            "dsd": ref.get("id") if ref is not None else None,
+            "dsd_agency": ref.get("agencyID") if ref is not None else None,
+            "dsd_version": ref.get("version") if ref is not None else None,
+        })
     if not flows:
-        raw = _http_get(f"{BASE}/dataflow", STRUCT_MIME, STRUCT_TIMEOUT)
-        root = ET.fromstring(raw)
-        flows = []
-        for f in root.findall(".//str:Dataflow", NS):
-            ref = f.find("str:Structure/Ref", NS)
-            flows.append({
-                "agency": f.get("agencyID"), "id": f.get("id"),
-                "version": f.get("version") or "1.0",
-                "dsd": ref.get("id") if ref is not None else None,
-                "dsd_agency": ref.get("agencyID") if ref is not None else None,
-                "dsd_version": ref.get("version") if ref is not None else None,
-            })
-    out = {}
-    for f in flows:
-        out[(f["agency"], f["id"])] = f
-    return out
+        raise TransientError("ecb dataflow list: no dataflow in the answer")
+    return flows
 
 
 def _load_asked(out_dir: str) -> dict | None:
@@ -617,7 +608,6 @@ def update(unit, since) -> Result:
     # insee_melodi, at ~7x the file count (R190 class).
     pfiles = rotate_after(pfiles, load_rotation(out_dir))
 
-    catalog = _load_catalog(out_dir)
     asked = _load_asked(out_dir)
     ways = {"changes": 0, "whole": 0, "newest": 0}
     not_whole: list[str] = []       # files whose old periods did not come in this pass
@@ -648,6 +638,7 @@ def update(unit, since) -> Result:
             print(f"[ecb] {ASKED_AFTER} not stored after {stem}: {type(e).__name__}", flush=True)
 
     tally = Tally()
+    catalog = {(f["agency"], f["id"]): f for f in publisher_list(out_dir, _ask_flows, tally, SOURCE)}
     dl = Deadline(minutes=BUDGET_MIN)
     global _RUN_STOP
     _RUN_STOP = dl      # the DSD structure GET in _dim_order also stops retrying after it
@@ -714,9 +705,10 @@ def update(unit, since) -> Result:
 
         flow = catalog.get((decoded["agency"], decoded["flow"]))
         if flow is None:
-            # Not in the enumeration (should not happen) -> leave untouched.
+            # ECB's list has this flow no more: its file stays, and the note of the pass counts it.
             total += before
             tally.empty_unit()
+            tally.not_listed(SOURCE, [stem])
             continue
 
         freq = decoded["freq"] or file_freq or "D"

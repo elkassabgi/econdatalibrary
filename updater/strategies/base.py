@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
-from ..notes import REST_NOTE
+from ..notes import REST_NOTE, STOPPED_NOTE
 
 # A NON-FAILURE tail a fetcher may join onto its result error ("; not hosted note: ..."): tables
 # the publisher lists but serves no data for, named for the reader. health._deferral_only strips it
@@ -29,7 +29,7 @@ MERGE_NOTE = "merge note:"
 # request failed, so it is no failure; the names are in the log of the pass.
 LIST_NOTE = "list note:"
 NON_FAILURE_NOTES = ("csv coverage note:", NOT_HOSTED_NOTE, ROTATION_NOTE, MERGE_NOTE, LIST_NOTE, REST_NOTE,
-                     "probe note:")      # = PROBE_NOTE (defined with the probe stamp, below)
+                     STOPPED_NOTE, "probe note:")      # = PROBE_NOTE (defined with the probe stamp, below)
 
 # nominal days between upstream updates per cadence (0.9 slack applied in cadence_due)
 CADENCE_DAYS = {
@@ -232,7 +232,21 @@ class Result:
     turn_end_ts: float | None = None
 
 
-def cadence_due(cadence: str, last_success_utc: str | None, now: datetime | None = None) -> bool:
+# A DAILY UNIT IS READ IN EVERY DAILY RUN, ALSO WHEN THE RUNS ARE LESS THAN 21.6 h APART. The daily run belongs to the
+# 06:00Z slot (updater-daily.yml), but GitHub started it at 13:38Z on 2026-12-22 and at 13:16Z on 12-23. When the next one
+# starts at 06:01Z again, only about 17 h have passed since the last success: by 0.9 x 24 h alone every daily unit was "not
+# due" and lost a day. So a success of an EARLIER SLOT DAY (06:00Z to 06:00Z) that is at least 12 h old makes it due too.
+# This only adds passes: two successes of a daily unit stay at least 12 h apart, and inside one slot day at least 21.6 h,
+# as before. The clocks of a partial or failed pass do not use it. Nor does a unit with `slot_day: false` in the registry.
+SLOT_DAY_START_HOUR = 6          # = the cron of updater-daily.yml; tests/test_daily_slot_day.py compares them
+DAILY_MIN_AGE = timedelta(hours=12)
+
+
+def _slot_day(t: datetime):
+    return (t.astimezone(timezone.utc) - timedelta(hours=SLOT_DAY_START_HOUR)).date()
+
+
+def cadence_due(cadence: str, last_success_utc: str | None, now: datetime | None = None, slot_day: bool = True) -> bool:
     if not last_success_utc:
         return True
     now = now or datetime.now(timezone.utc)
@@ -241,7 +255,9 @@ def cadence_due(cadence: str, last_success_utc: str | None, now: datetime | None
     except Exception:
         return True
     days = CADENCE_DAYS.get(cadence, 7)
-    return (now - last).total_seconds() >= days * 86400 * 0.9
+    if (now - last).total_seconds() >= days * 86400 * 0.9:
+        return True
+    return slot_day and cadence == "daily" and now - last >= DAILY_MIN_AGE and _slot_day(last) < _slot_day(now)
 
 
 def _due_after(days: float, stamp: str | None, now: datetime | None = None) -> bool:
@@ -373,7 +389,7 @@ class Strategy(ABC):
         st = unit_state or {}
         ls = st.get("last_success_utc")
         if ls:
-            return cadence_due(unit.cadence, ls, now)
+            return cadence_due(unit.cadence, ls, now, slot_day=(unit.config or {}).get("slot_day") is not False)
         if st.get("status") == "partial" and st.get("last_attempt_utc"):
             # CAPPED AT PARTIAL_RETRY_DAYS, not the full cadence. A partial can be caused by
             # PERMANENT sub-unit failures (upstream retired a table -> re-running sooner

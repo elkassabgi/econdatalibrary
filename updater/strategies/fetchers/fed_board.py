@@ -229,7 +229,7 @@ def update(unit, since) -> Result:
                 unchanged += 1        # identical bytes -> no parse, no upload. The whole point.
                 continue
 
-            pending.forget([rel])                            # ingest_release writes over the file in place
+            pending.forget([rel])                            # before the file is replaced
             try:
                 stats = ig.ingest_release(rel, tmp)
             except Exception as e:                           # noqa: BLE001
