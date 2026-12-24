@@ -2839,6 +2839,16 @@ sources:
   # its remedy, tools/derive_csv_bulk.py, cannot pay an ilostat debt - R1137). Series grain stays: a
   # csv_grain: flow declaration would stream WHOLE files for '#part' and legacy ids (R1131 finding 1).
   csv_misses: desktop_owed
+  csv_ended:
+  - series_id: 'ilostat:HOW_TEMP_SEX_AGE_JBT_NB_Q#JBT_TIME_X'
+    checked: '2026-12-23'
+    method: >-
+      ILO's own file https://rplumber.ilo.org/data/indicator/?id=HOW_TEMP_SEX_AGE_JBT_NB_Q&format=.parquet, read
+      2026-12-23T19:35Z: 850,797 rows, equal to n.records in ILO's table of contents (last.update 18/12/2026
+      07:03:06), so the file is complete. classif2 holds JBT_TIME_FULL (283,643 rows), JBT_TIME_PART (283,396) and
+      JBT_TIME_TOTAL (283,758) and no JBT_TIME_X. The code itself is still in ILO's classification dictionary, so
+      the part can come back. Cannot see: why ILO dropped it. Not checked: the CSV that is served for this id.
+      Lapses after 2027-06-21: read the file again before a new date is written.
   # catalog_scope — DECLARED 2026-09-23 (review R1137): 39 published stems have no catalogue id, and a
   # pass that published only those read "csv coherence unmet" and ATTENTION with nothing served
   # changed. Sound: stem -> id mapping is exact (3,305 of 3,305 claimed, 0 over-claims), so a

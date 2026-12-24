@@ -377,6 +377,24 @@ def _resolve_imf(series_id: str, root: str) -> Resolution:
 
 
 # --- ilostat ---------------------------------------------------------------
+# A code that ILO RENAMED while our public ids keep the old spelling: {code in the id: code ILO publishes now}.
+# Measured 2026-12-23 on ILO's own files: its classification dictionary holds OCU_SKILL_L34 ("Occupation
+# (Skill level): Skill levels 3 and 4 ~ high") and no OCU_SKILL_L3-4, and EES_TEES_ECO_OCU_NB_A and
+# EMP_TEMP_ECO_OCU_NB_A carry only the new code. Five catalogued '#OCU_SKILL_L3-4' ids depend on it. Add an
+# entry only for the same category under a new code, never to join two categories.
+_ILOSTAT_RENAMED_CODES = {"OCU_SKILL_L3-4": "OCU_SKILL_L34"}
+
+
+def _ilostat_code_in_file(path: str, column: str, code: str) -> str:
+    """The spelling of `code` that this file uses. The old one wins when the file still has it, so a file that
+    held both would never be joined into one part; the new one is used only when the old one is absent."""
+    new = _ILOSTAT_RENAMED_CODES.get(code)
+    if new is None:
+        return code
+    held = ds.dataset(path, format="parquet").head(1, columns=[column], filter=ds.field(column) == code)
+    return code if held.num_rows else new
+
+
 def _resolve_ilostat_indicator(series_id: str, root: str) -> Resolution:
     """INDICATOR GRAIN. catalog: `ilostat:<stem>` or `ilostat:<stem>#<part>`.
 
@@ -418,9 +436,10 @@ def _resolve_ilostat_indicator(series_id: str, root: str) -> Resolution:
             # column's values contain '~'.
             d1, d2 = dim.split("+", 1)
             p1, _, p2 = part.partition("~")
+            p1, p2 = _ilostat_code_in_file(path, d1, p1), _ilostat_code_in_file(path, d2, p2)
             pred = pred & (ds.field(d1) == p1) & (ds.field(d2) == p2)
         else:
-            pred = pred & (ds.field(dim) == part)
+            pred = pred & (ds.field(dim) == _ilostat_code_in_file(path, dim, part))
     return Resolution(series_id, "ilostat", path, "series_key", pred)
 
 
