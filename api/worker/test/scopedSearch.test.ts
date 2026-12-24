@@ -6,6 +6,7 @@
 // which one source is small and the rest of the catalogue is full of the searched word. The oracle is the
 // result set of the two engines the change replaces, computed here with the old statements.
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import { register } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -137,6 +138,18 @@ test("a large source: the common word is read where the source's rows sit, and t
   assert.ok(!r.calls.some((c) => /ORDER BY series_id LIMIT \?$/.test(c.sql)), "the source itself is not walked");
   const deep = await ask("source=large&q=zinnia&offset=100");
   assert.deepEqual([deep.status, deep.body.error], [400, "offset_too_deep"]);
+});
+
+test("too deep an offset: the answer names only routes that exist", async () => {
+  const r = await ask("source=large&offset=100001");
+  assert.deepEqual([r.status, r.body.error], [400, "offset_too_deep"]);
+  assert.match(r.body.detail, /\/v1\/bundle\?source= .*narrow the list with q=/);
+  // The API serves CSV and JSON. No text that it sends may offer a Parquet file (comments may name the format).
+  const dir = new URL("../src/", import.meta.url);
+  const named = readdirSync(dir).filter((f) => f.endsWith(".ts")).flatMap((f) =>
+    readFileSync(new URL(f, dir), "utf8").split(/\r?\n/).filter((l) => /parquet/i.test(l.replace(/^\s*(\/\/|\*|\/\*).*|\s\/\/\s.*/, "")))
+      .map((l) => `${f}: ${l.trim()}`));
+  assert.deepEqual(named, []);
 });
 
 test("a large source: complete answers stay exact; a code and a word's beginning are found; parts of words are named", async () => {

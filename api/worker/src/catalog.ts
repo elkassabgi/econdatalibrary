@@ -430,13 +430,13 @@ async function answerCatalog(url: URL, env: Env, withheld: Withheld): Promise<Re
   // OFFSET cap (2026-08-15 cost incident): OFFSET N is O(N) rows read no matter
   // the plan, so an unbounded crawl of a multi-million-series source costs real
   // money per page. 100k covers every human browse; whole-source consumers get
-  // the honest pointer to the bulk surface instead of a silent bill.
+  // the honest pointer to what exists instead of a silent bill.
   const MAX_OFFSET = 100_000;
   if (offset > MAX_OFFSET) {
     return json({
       error: "offset_too_deep",
       detail: `offset is capped at ${MAX_OFFSET}; to enumerate a whole source use ` +
-              "/v1/bundle?source= (all series ids of a source of up to 10,000 series) or the bulk parquet downloads",
+              "/v1/bundle?source= (all series ids of a source of up to 10,000 series); in a larger source, narrow the list with q=",
     }, 400);
   }
 
