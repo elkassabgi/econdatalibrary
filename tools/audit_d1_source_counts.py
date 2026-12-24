@@ -36,8 +36,11 @@ correction; the local mode is for routine drift detection.
 
 EXIT CODES.  0 = every cached count agrees.  1 = at least one disagrees.  2 = could not look
 (the distinction R704 exists to preserve: a check that scanned nothing must never read as a pass).
-2 also covers a usage error (argparse), e.g. --db with --remote-truth, and a --db that is missing
-or, after T0, is not the build.
+2 also covers a usage error (argparse), e.g. --db with --remote-truth, and a --db that is missing.
+
+AFTER T0 this tool refuses, with or without --db: D1's source_counts are frozen then, so neither an agreement nor a
+finding would say anything about what users see. tools/selfhost/check_served_counts.py asks the question of the
+self-hosted copy, and the daily gate runs it.
 
 USAGE
     python tools/audit_d1_source_counts.py                  # free, local truth
@@ -183,6 +186,11 @@ def diff_counts(cache: dict, truth: dict, homes: dict, remote: bool) -> list:
 
 
 def main(argv=None) -> int:
+    # STEP 6d: this question has no meaning after T0 - refused first (tests/test_verifiers_6d.py)
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from core import cutover                                          # noqa: PLC0415
+    cutover.refuse_if_cut_over("audit_d1_source_counts - D1's source_counts are frozen after T0; the origin serves the local catalogue's copies")
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--remote-truth", action="store_true",
@@ -190,9 +198,8 @@ def main(argv=None) -> int:
     ap.add_argument("--fix", action="store_true",
                     help="print the repair SQL for each mismatch; writes NOTHING")
     ap.add_argument("--db", default=None,
-                    help="the local-truth catalogue, opened read-only (default: the resolver's - "
-                         "the checkout's before T0, the build after; after T0 any other path is "
-                         "refused, and a missing path is never created). Make a copy with the "
+                    help="the local-truth catalogue, opened read-only (default: the checkout's; a "
+                         "missing path is never created; after T0 the tool itself is refused). Make a copy with the "
                          "sqlite backup API (sqlite3 .backup / Connection.backup) or copy its -wal "
                          "with it: a plain copy of the live file can drop recent commits. A copy's "
                          "age cannot be judged from its mtime, and the tool says so.")

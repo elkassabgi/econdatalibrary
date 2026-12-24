@@ -732,7 +732,13 @@ def test_live_apply_refused_when_the_lock_is_held_elsewhere(env, live):
     assert rc == 2 and rc2 == 2 and licence_ids(live) == before
 
 
-def test_live_after_t0_works_only_with_the_lock(env, live):
+def test_live_after_t0_works_only_with_the_lock(env, live, monkeypatch):
+    from updater import blob, config                                  # after T0 the lock wants the live checkout (R1253)
+    monkeypatch.setattr(blob, "_code_root", lambda: str(env["live"]))
+    monkeypatch.setattr(config, "ROOT", str(env["live"]))
+    monkeypatch.setattr(config, "DATA_ROOT", str(env["live"] / "data" / "clean_full"))
+    monkeypatch.delenv("ECONDL_DATA", raising=False)
+    monkeypatch.delenv("ECONDL_CATALOG", raising=False)
     (env["tmp"] / "CUTOVER").write_text("")
     _rc, _o, st, tok = plan(env, db=live, live=True)
     rc, out = apply(env, st, tok, db=live, live=True)

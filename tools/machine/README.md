@@ -194,6 +194,8 @@ WHICH RELAUNCH_GUARD COPY (T0 item B3). There are two: `RELAUNCH_GUARD.ps1.works
 T0 (its statcan entry launches `jobs/statcan_lane.py`), and `RELAUNCH_GUARD.ps1.post-t0-copy` is the guard AFTER
 T0 (its statcan entry launches `jobs/statcan_selfhost_lane.py`; nothing else differs, and
 tests/test_statcan_selfhost_lane.py fails if anything else does - so a PR that changes the guard changes BOTH).
+The nightly backup and the catalogue swap are in both copies too, although they work only after T0: each block does
+nothing while the CUTOVER file is absent (tests/test_guard_after_t0_blocks.py).
 Restore from the one that matches the machine: no `C:\ProgramData\econ\CUTOVER` file = the workstation copy; the
 file exists = the post-t0 copy. `tools/check_guard_copies.py` follows the same rule. A small PR after T0 makes the
 post-t0 copy the only one.

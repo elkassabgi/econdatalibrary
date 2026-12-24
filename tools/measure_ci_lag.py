@@ -477,6 +477,7 @@ from dataclasses import asdict, dataclass, replace   # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.append(ROOT)          # for the production updater.* functions the unit book calls
+from updater import pass_plan  # noqa: E402 - standard library only
 
 # run_local_heavy.ps1, read at origin/main e2e69cf41 (the values the replay's "today" must reproduce)
 PS1_MARGIN_MIN = 25          # $marginMin
@@ -532,6 +533,7 @@ NOT_WORK = frozenset({"statcan", "cbs_nl", "gus_dbw"})
 #   --due-from-attempt   a partial behind an older success is due on the 7-day partial clock from its attempt.
 WHOLE_FLOW = frozenset({"oecd"})
 ORDERS = ("production", "attempt")
+DESKTOP_ORDER = False                      # replay61 --desktop-order sets it: updater/pass_plan.order_for_pass on top
 
 
 def post_pull_budget(read_at: dt.datetime, until_block_min: float, now: dt.datetime,
@@ -1142,6 +1144,7 @@ class UnitBook:
             raise ValueError(f"order must be one of {ORDERS}")
         # The PR 2 extensions (see WHOLE_FLOW above); the defaults are PR #200's model exactly.
         self.order, self.clocked_extra = order, frozenset(clocked_extra)
+        self.desktop_missed = set() if DESKTOP_ORDER else None
         self.whole_flow = dict(whole_flow or {})
         self.due_from_attempt = due_from_attempt
         for s in self.clocked_extra & WHOLE_FLOW:
@@ -1406,6 +1409,8 @@ class UnitBook:
             return (orch.overdue_key(last, orch.order_cadence(u), now_iso), u.key)
 
         order = orch.order_units(list(self.units.values()), costs, staleness)
+        if self.desktop_missed is not None:                # --desktop-order: the order of a pass after T0 (condition C1)
+            order = pass_plan.order_for_pass(order, self.desktop_missed)
         e, advanced, hard, stopped, ran = 0.0, False, None, None, []
         budget_skipped, not_due = [], []
         # run_once's leftover-drain bookkeeping: _drain_ok {source: [units]} (NOT DUE, BUDGET SKIPPED, an earned
@@ -1503,6 +1508,9 @@ class UnitBook:
             ran.append((sid, limit, "killed"))
             e += limit
             break
+        if self.desktop_missed is not None:                # refused by the gate, or behind the unit that was killed
+            done = {s for s, *_ in ran} | set(not_due) | set(giant_skipped)
+            self.desktop_missed = {u.source_id for u in order} - done
         drained, not_drained = [], []
         if hard is None:                                   # a hard stop kills the updater: no drain follows
             route = {u.source_id for u in order} - set(giant_skipped)     # run_once's _drain_route
@@ -2476,6 +2484,8 @@ def resolve_whole_flow(args) -> list:
 
 
 def cmd_replay61(args):
+    global DESKTOP_ORDER
+    DESKTOP_ORDER = args.desktop_order
     """Plan 6.1. `--baseline` reproduces the plan's measured figures first; the sweep runs only if they match."""
     if args.baseline:
         ext = [f for f, on in (("--order", args.order != ["production"]), ("--clocked-extra", args.clocked_extra),
@@ -2784,6 +2794,8 @@ def main():
                    help="a partial behind an older success is due on the 7-day partial clock from its attempt")
     p.add_argument("--drain-rate", type=float, default=None, metavar="IDS_PER_MIN",
                    help="leftover csv-retry drain speed (default: unknown - a drained source uses all the leftover time)")
+    p.add_argument("--desktop-order", action="store_true",
+                   help="the order of the passes after T0 (B39 C1): daily sources, then those the last pass did not reach")
     p.add_argument("--json")
     p.set_defaults(fn=cmd_replay61)
     sub.add_parser("lag").set_defaults(fn=cmd_lag)

@@ -1143,7 +1143,7 @@ def test_runner_lock_then_reread_behaves(case, tmp_path):
         lp = "@('4242','99')"
     nl = chr(13) + chr(10)
     head = [ "function Say([string]$m) { Write-Output ('SAY: ' + $m) }", f"$lockFile = '{lock}'",
-             "$script:lockFile = $lockFile", f"$lp = {lp}", "$selfHosted = $false", "$SkipCiCheck = $false",
+             "$script:lockFile = $lockFile", f"$lp = {lp}", f". '{ROOT}/tools/desktop_pass_plan.ps1'", "$selfHosted = $false", "$SkipCiCheck = $false",
              f"$pythonExe = '{sys.executable}'", f"$repo = '{tmp_path / 'repo'}'"]
     body = nl.join(head) + nl + _lock_region().replace(chr(10), nl) + nl + "Write-Output 'REACHED-PULL'" + nl + "exit 0" + nl
     h = tmp_path / "h.ps1"
@@ -1618,7 +1618,11 @@ def test_lc_limit_is_at_least_180_min_and_twice_the_bounded_life_before_the_lock
     # the runner still makes exactly two gate calls before its lock, and never sleeps there
     src = open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig").read()
     before_lock = src[:src.index("# >>> LOCK-THEN-REREAD")]
-    assert before_lock.count("& $pythonExe $gate") == 2 and "Start-Sleep" not in before_lock
+    # the one pause there is the log line's own: at most 2 s for a line when another program holds the log open
+    say = before_lock[before_lock.index("function Say($msg) {"):]
+    say = say[:say.index("\n}")]
+    assert "$wait = 2.0" in say and say.count("Start-Sleep -Milliseconds 100") == 1
+    assert before_lock.count("& $pythonExe $gate") == 2 and "Start-Sleep" not in before_lock.replace(say, "")
     assert ed.WAIVER_CHILD_NAMES == frozenset({"conhost.exe"})
 
 

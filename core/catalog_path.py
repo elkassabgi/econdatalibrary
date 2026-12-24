@@ -23,8 +23,9 @@ import os
 import pathlib
 import sqlite3
 import sys
+import time
 
-from core.cutover import CutoverRefused, is_cut_over
+from core.cutover import CutoverRefused, WriterLockHeld, is_cut_over
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHECKOUT_PATH = os.path.join(ROOT, "data", "catalog.db")
@@ -333,6 +334,32 @@ def connect(*, write: bool = False, timeout: float = 60.0) -> sqlite3.Connection
     return sqlite3.connect(uri, uri=True, timeout=timeout)
 
 
+_SERIES_COLUMNS = {"series_id", "source_id", "license_id"}
+
+
+def iter_series(con: sqlite3.Connection, columns: tuple = ("series_id", "source_id"), chunk: int = 200_000):
+    """Every row of `series` exactly once, as tuples of `columns`, in SHORT primary-key chunks (plan step 6d,
+    R1243/R1249). The build keeps a rollback journal, so one statement over all ~14M rows holds a read lock for
+    its whole run and the writer waits behind it; a chunk's read ends (the SELECT is fully fetched) before the
+    next starts, so a writer gets in between. Rows whose series_id is NULL or '' - which `series_id > ?` from ''
+    can never reach - are read first, by the primary-key index."""
+    cols = tuple(columns)
+    if not cols or not set(cols) <= _SERIES_COLUMNS:
+        raise ValueError(f"iter_series reads only {sorted(_SERIES_COLUMNS)}, not {cols}")
+    sel = ", ".join(("series_id",) + cols)
+    for row in con.execute(f"SELECT {sel} FROM series WHERE series_id IS NULL OR series_id = ''").fetchall():
+        yield row[1:]
+    last = ""
+    while True:
+        rows = con.execute(f"SELECT {sel} FROM series WHERE series_id > ? ORDER BY series_id LIMIT ?",
+                           (last, chunk)).fetchall()
+        if not rows:
+            return
+        for row in rows:
+            yield row[1:]
+        last = rows[-1][0]
+
+
 def under(root: str | os.PathLike) -> str:
     """<root>/data/catalog.db: the catalogue of the checkout at `root`, for a tool that keeps its own ROOT (a
     test points it at a temporary folder). Open it with connect_path(), which after T0 accepts only the
@@ -392,13 +419,23 @@ def writer_lock():
     global _held
     if _held is not None:
         raise RuntimeError("writer_lock() is already held by this process")
+    if is_cut_over():
+        # ONLY THE LIVE CHECKOUT WRITES THE BUILD (review R1253). A catalogue writer reads THIS checkout's store to
+        # decide what to write, and outside the live checkout that store is scratch: a worktree run of
+        # tools/_cat_efw.py and of catalog_table_grain.py --apply wrote scratch titles and rows into the build.
+        # Checked HERE, before the lock file is even opened, because every writer - 57 files - takes this lock after
+        # T0, so one check covers the class instead of one tool at a time (R1249 guarded six), and a refused run
+        # never holds the machine-wide lock for a moment (R1253 finding 2). Lazy import: updater.blob imports this.
+        from updater import blob                                            # noqa: PLC0415
+        blob.refuse_unless_live_checkout("the catalogue writer lock (after T0 only the live checkout writes the "
+                                         "build)")
     os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
     fh = open(LOCK_PATH, "a+b")
     try:
         _lock(fh)
     except OSError:
         fh.close()
-        raise CutoverRefused(f"refused: another process holds the catalogue writer lock {LOCK_PATH}") from None
+        raise WriterLockHeld(f"refused: another process holds the catalogue writer lock {LOCK_PATH}") from None
     _held = fh
     try:
         _recover_hot_journal()
@@ -409,6 +446,53 @@ def writer_lock():
             _unlock(fh)
         finally:
             fh.close()
+
+
+@contextlib.contextmanager
+def waiting_writer_lock(max_wait_s: float = 3600.0, step_s: float = 30.0):
+    """writer_lock(), waited for - bounded, and never unseen: one line per 5 minutes, and a WANT marker
+    (<LOCK_PATH>.want, touched at each try) that makes the holders that look for one yield at their next safe point
+    (jobs/statcan_selfhost_lane.py ends its turn for a marker younger than 30 min). For a scheduled caller that would
+    otherwise stop at once and try again later: after T0 the desktop pass met the statcan lane or a tool in the lock,
+    did nothing, and then waited hours. Only "another process holds" is waited for; every other refusal is raised."""
+    want = LOCK_PATH + ".want"
+    end = time.monotonic() + max_wait_s
+    said = None
+    try:
+        while True:
+            try:
+                cm = writer_lock()
+                cm.__enter__()
+                break
+            except CutoverRefused as e:
+                now = time.monotonic()
+                if "another process holds" not in str(e) or now >= end:
+                    raise
+                try:
+                    with open(want, "w", encoding="ascii") as fh:
+                        fh.write(str(os.getpid()))
+                except OSError as err:
+                    if said is None:
+                        print(f"[writer lock] could not write {want} ({type(err).__name__}); waiting without it", flush=True)
+                if said is None or now - said >= 300:
+                    said = now
+                    print(f"[writer lock] another process holds it; waiting, at most {(end - now) / 60:.0f} min more",
+                          flush=True)
+                time.sleep(max(0.0, min(step_s, end - now)))
+    finally:
+        if said is not None:                             # this process waited: its marker goes, held or given up
+            with contextlib.suppress(OSError):
+                os.remove(want)
+    if said is not None:
+        print("[writer lock] taken after the wait", flush=True)
+    failure = (None, None, None)
+    try:
+        yield
+    except BaseException:
+        failure = sys.exc_info()
+        raise
+    finally:
+        cm.__exit__(*failure)
 
 
 def _recover_hot_journal() -> None:

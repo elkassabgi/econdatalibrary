@@ -169,7 +169,7 @@ def main(argv=None) -> int:
     for k in stale:
         path = _store_path(k)
         where = blob.backup_store_object(path, f"_backup/usda_stale_parts/{stamp}/{k}")
-        blob.delete_store_object(path)
+        blob.delete_store_object(path, tool="usda_r2_stale_parts", reason="a part that its live cube does not have")
         print(f"  removed {k} (backup {where})")
 
     local2, r2_after, _ = key_sets()

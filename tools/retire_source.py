@@ -147,6 +147,7 @@ def _retire(src: str, apply: bool, t: Targets) -> int:
     print(f"  {where}: deleted {n:,} series CSV(s)")
     n = t.delete([k for k, _ in store_objs], sps)
     print(f"  {where}: deleted {n:,} store object(s)")
+    t.record_removal("retire_source", src, "retired and ended: store objects deleted")          # updater/store_audit.py reads it
 
     from core import cutover                                           # noqa: PLC0415
     print(f"{src}: RETIRED (data plane). " + cutover.next_steps(

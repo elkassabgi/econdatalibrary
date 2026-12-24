@@ -1200,7 +1200,7 @@ def _dry_summary(tmp):
     return str(p)
 
 
-def test_t15_apply_after_the_flag_with_the_lock_and_a_pinned_plan(env):
+def test_t15_apply_after_the_flag_with_the_lock_and_a_pinned_plan(env, live_checkout):
     tmp, fake = env
     extra, reh = _t0_build(tmp, fake, [srow("c1src:1", unit="old"), srow("a:1")], [srow("c1src:1", unit="new"),
                                                                                   srow("a:1")])
@@ -1222,7 +1222,7 @@ def test_t15_apply_after_the_flag_with_the_lock_and_a_pinned_plan(env):
         assert rc.main(argv) == 2                                # the build changed: the plan no longer fits
 
 
-def test_t15_m6_v7_counts_sec_edgar_even_under_a_source_level_c7(env):
+def test_t15_m6_v7_counts_sec_edgar_even_under_a_source_level_c7(env, live_checkout):
     tmp, fake = env
     extra, reh = _t0_build(tmp, fake, [srow("sec_edgar:1", start_date="2001-01-01"), srow("a:1")],
                            [srow("sec_edgar:1", start_date="2002-01-01"), srow("a:1")])
@@ -1526,7 +1526,7 @@ def test_t19_reconcile_is_elsewhere_in_the_statcan_inventory(env):
             assert ok, ast.unparse(n)
 
 
-def test_t15_apply_refuses_when_the_build_changed_after_the_plan_a_lane_row(env, capsys):
+def test_t15_apply_refuses_when_the_build_changed_after_the_plan_a_lane_row(env, live_checkout, capsys):
     """B24 open question (merge-queue review Q3): after S13 the statcan lane writes catalogue rows inside its serve
     session. An apply of a plan made BEFORE such a write is refused before any write - the build's sha256 is taken
     again under the writer lock - even when the lane's row is not one the plan writes. A NEW classify then applies,

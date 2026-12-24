@@ -124,6 +124,17 @@ def test_a_source_with_a_retired_key_form_stays_paused_until_its_fold_is_named()
     assert "imf_gfssoo_direct" not in _waits_for_its_fold(ended, dims, {"imf_gfssoo_direct": "2027-01-10, DONE.json"})
 
 
+def test_no_pass_after_t0_can_be_refused_for_a_paused_source():
+    """The launcher gives each pass the ids of pass_plan.ids_of as --source. One paused id there would stop the whole pass."""
+    from updater import pass_plan
+    entries = registry.load()["sources"]
+    for name in (*pass_plan.PASSES, "any"):
+        ids = pass_plan.ids_of(entries, name)
+        assert ids and runmod.paused_in_scope(entries, ids, None, None, False) == {}, name
+    paused = next(e["source_id"] for e in ENTRIES if "paused" in e)
+    assert runmod.paused_in_scope(ENTRIES, ["runs", paused], None, None, False), "control: one paused id is refused"
+
+
 def test_the_error_of_the_owed_texts_is_printed_without_a_key(monkeypatch, capsys):
     import contextlib
 

@@ -21,7 +21,7 @@ import sys
 from collections import Counter
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
-from core import coverage_dates
+from core import coverage_dates, cutover
 from . import config, registry
 from .error_text import no_request_query
 from .calendars import closed_test, daily_data_clock, holiday_test, weekends_open
@@ -412,7 +412,7 @@ def _stuck_succ_age(store, sid, entry, units, succ_age, now):
 
 def giant_skip_held(entry: dict) -> bool:
     """Is this a registry `desktop_lane: skip` source? The scheduled desktop pass never attempts it
-    (orchestrate._giant_lane_skip), so its store does not refresh and no current route can finish a turn: it is
+    (orchestrate._giant_lane_skip), so its store does not refresh: it is
     HELD at ATTENTION or worse, never OK or ROTATING, whatever its state rows say (review AR-467 C4). One rule
     for the health gate and the digest. A `desktop_lane: last` source is still attempted and is not held."""
     return (entry or {}).get("desktop_lane") == "skip"
@@ -1840,10 +1840,12 @@ def assess(store=None) -> dict:
             # HELD, never green (see giant_skip_held): the reason PREPENDED like the owed notes because it
             # changes the verdict; a worse verdict (RED-*) stands.
             _age = "never" if succ_age is None else f"{succ_age:.0f}d ago"
+            # after T0 no cloud writer clamps -Only; the latest day is in the daily mail (send_digest.exception_verdicts)
+            _route = ("its latest day and the reason are in the giant units section of the daily mail" if cutover.is_cut_over()
+                      else "no current route can finish a turn (-Only is clamped and hard-stopped like the nightly pass)")
             attention = [
                 f"GIANT SKIP (registry desktop_lane: skip): the scheduled desktop pass does not attempt {sid}, "
-                f"so its store does not refresh (last success {_age}); no current route can finish a turn "
-                f"(-Only is clamped and hard-stopped like the nightly pass). Exit: "
+                f"so its store does not refresh (last success {_age}); {_route}. Exit: "
                 f"{e.get('desktop_lane_exit') or 'NOT DECLARED'}"] + list(attention)
             if health in ("OK", "ROTATING"):
                 health = "ATTENTION"
@@ -2124,6 +2126,10 @@ def route_silence(report: dict) -> "list[str]":
       * the route must have succeeded at some point. A route where nothing has EVER succeeded
         is unconfigured, not silent, and would otherwise be permanently red from day one.
     """
+    # AFTER T0 THERE IS ONE ROUTE: this machine runs every source and gate_failures judges each one by name, so no
+    # route is left that "runs elsewhere". (An entry without run_location reads as the cloud's, which no longer runs.)
+    if execution_location() == "local" and cutover.is_cut_over():
+        return []
     now = datetime.now(timezone.utc)
     routes: dict = {}
     for r in report["sources"]:
@@ -2169,7 +2175,7 @@ def route_silence(report: dict) -> "list[str]":
     return out
 
 
-_KNOWN_ARGS = {"--json", "--red", "--fail-past-2x-sla", "--stuck"}
+_KNOWN_ARGS = {"--json", "--red", "--fail-past-2x-sla", "--stuck", "--read-only"}
 
 
 def stuck_cli(now=None) -> list:
@@ -2198,7 +2204,9 @@ def main():
         for line in stuck_cli():
             print(line)
         return
-    report = assess()
+    # --read-only (tools/selfhost/run_daily_gate.ps1): state.db is opened mode=ro, so the gate neither needs the writer
+    # lock nor waits for a pass that holds it. health.json, this module's own file, is still written.
+    report = assess(StateStore.read_only()) if "--read-only" in sys.argv else assess()
     config.ensure_dirs()
     out = os.path.join(config.STATE_DIR, "health.json")
     with open(out, "w", encoding="utf-8") as f:

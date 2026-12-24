@@ -90,12 +90,13 @@ def look(unit, us, entry, n_units, cost_s, statuses, newest_obs, has_question, n
     return {"verdict": "ask" if now >= due else "wait", "reason": reason, "why_not": None, "next": min(due, regular)}
 
 
-def choose(looks: list) -> set:
+def choose(looks: list, before=()) -> set:
     """The unit keys that this pass asks. looks: [(key, last attempt, cost, answer)] of all units with an answer. The
-    longest wait first; a unit that does not fit in the sum lets a cheaper one through and keeps its place in the row."""
-    asks, total = set(), 0.0
+    longest wait first; a unit that does not fit in the sum lets a cheaper one through and keeps its place in the row.
+    before: the costs of the units that an earlier process of the same pass asked. They count in both limits."""
+    asks, total = set(), sum(before)
     for key, _last, cost, _a in sorted((x for x in looks if x[3]["verdict"] == "ask"), key=lambda x: (str(x[1] or ""), x[0])):
-        if len(asks) < ASKS_PER_PASS and total + cost <= MAX_SUM_S:
+        if len(before) + len(asks) < ASKS_PER_PASS and total + cost <= MAX_SUM_S:
             asks.add(key)
             total += cost
     return asks

@@ -1277,7 +1277,7 @@ class Gate:
                     session = catalog_path.writer_lock()
                     session.__enter__()
                     break
-                except cutover.CutoverRefused:
+                except cutover.WriterLockHeld:                        # any other refusal is final: the next line
                     why, session = "another program holds the writer lock", None
                 except (OSError, RuntimeError, sqlite3.Error) as e:   # nothing is written yet, so no table FAILED
                     raise NotNow(f"ATTENTION the writer lock could not be taken: {type(e).__name__}: {str(e)[:200]}") from None

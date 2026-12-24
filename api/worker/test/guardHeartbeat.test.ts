@@ -34,7 +34,8 @@ test("the beat is served as a timestamp and counts only", async () => {
   const body = await r.json() as Record<string, unknown>;
   assert.deepEqual(body, { utc: BEAT.utc, table_ok: true, jobs_alive: 2, jobs_tracked: 3,
                            emptiness_ran: true, fetch_without_write: 0, sec_edgar_local_ok: null,
-                           statcan_lane_ok: null, crawlers_ok: null });
+                           statcan_lane_ok: null, desktop_pass_ok: null, daily_gate_ok: null,
+                           health_gate_ok: null, catalogue_swap_ok: null, crawlers_ok: null });
   const text = JSON.stringify(body);
   for (const secret of ["WORKSTATION-NAME", "ingest_a", "ingest_c", "some_source"]) {
     assert.equal(text.includes(secret), false, secret);
@@ -46,7 +47,37 @@ test("every field is the beat's own, not a constant (R1226: fixed true/0 mutants
     emptiness: { ran: false, fetch_without_write: 3 } }));
   assert.deepEqual(await r.json(), { utc: BEAT.utc, table_ok: false, jobs_alive: 2, jobs_tracked: 3,
                                      emptiness_ran: false, fetch_without_write: 3, sec_edgar_local_ok: null,
-                                     statcan_lane_ok: null, crawlers_ok: null });
+                                     statcan_lane_ok: null, desktop_pass_ok: null, daily_gate_ok: null,
+                                     health_gate_ok: null, catalogue_swap_ok: null, crawlers_ok: null });
+});
+
+test("the daily mail and the health gate cross as two verdicts only (T0 item B39)", async () => {
+  const get = async (extra: object) =>
+    await (await handleGuardHeartbeat(envWith({ ...BEAT, ...extra }))).json() as Record<string, unknown>;
+  const bad = await get({ daily_gate: { pid: 7171, mail: "failed" }, daily_gate_problem: "no confirmed daily mail for 2027-01-05",
+                          health_gate_problem: null });
+  assert.equal(bad.daily_gate_ok, false);
+  assert.equal(bad.health_gate_ok, true, "the two verdicts are separate");
+  for (const secret of ["7171", "confirmed", "2027-01-05", "failed"]) {
+    assert.equal(JSON.stringify(bad).includes(secret), false, secret);
+  }
+  const red = await get({ daily_gate_problem: null, health_gate_problem: "the health gate ended red" });
+  assert.equal(red.daily_gate_ok, true);
+  assert.equal(red.health_gate_ok, false);
+  const old = await get({});
+  assert.equal(old.daily_gate_ok, null, "a publisher older than B39 is unreported, never ok");
+});
+
+test("the catalogue swap crosses as a verdict only (T0 item B42)", async () => {
+  const get = async (extra: object) =>
+    await (await handleGuardHeartbeat(envWith({ ...BEAT, ...extra }))).json() as Record<string, unknown>;
+  const bad = await get({ catalogue_swap: { generation: "gen-blue-1", series: 8123 }, catalogue_swap_problem: "on HOLD: x lost rows" });
+  assert.equal(bad.catalogue_swap_ok, false);
+  for (const secret of ["gen-blue", "8123", "HOLD", "lost"]) {
+    assert.equal(JSON.stringify(bad).includes(secret), false, secret);
+  }
+  assert.equal((await get({ catalogue_swap_problem: null })).catalogue_swap_ok, true);
+  assert.equal((await get({})).catalogue_swap_ok, null, "a publisher older than B42 is unreported, never ok");
 });
 
 test("the sec_edgar local run crosses as a verdict only: ok, not ok, or an older publisher", async () => {
@@ -83,9 +114,24 @@ test("a stopped crawler crosses as a verdict only", async () => {
   for (const unknown of [{ unreadable: "OSError" }, null, "x"]) assert.equal((await ask(unknown)).crawlers_ok, false);
 });
 
+test("the desktop pass crosses as a verdict only: ok, not ok, or an older publisher (T0 item B36)", async () => {
+  const problem = "3 passes in a row advanced nothing";
+  const bad = await (await handleGuardHeartbeat(envWith({ ...BEAT, desktop_pass: { empty_passes: 3, last_ok_utc: "2026-09-20T01:02:03Z" },
+    desktop_pass_problem: problem }))).json() as Record<string, unknown>;
+  assert.equal(bad.desktop_pass_ok, false);
+  for (const secret of ["in a row", "empty_passes", "01:02:03"]) {
+    assert.equal(JSON.stringify(bad).includes(secret), false, secret);
+  }
+  const good = await (await handleGuardHeartbeat(envWith({ ...BEAT, desktop_pass_problem: null }))).json() as Record<string, unknown>;
+  assert.equal(good.desktop_pass_ok, true);
+  const old = await (await handleGuardHeartbeat(envWith(BEAT))).json() as Record<string, unknown>;
+  assert.equal(old.desktop_pass_ok, null, "a publisher older than B36 is unreported, never ok");
+});
+
 test("a beat carrying the release watch serves the SAME key set and none of its content (release watch B8.12)", async () => {
   const keys = Object.keys(await (await handleGuardHeartbeat(envWith(BEAT))).json() as object).sort();
-  assert.deepEqual(keys, ["crawlers_ok", "emptiness_ran", "fetch_without_write", "jobs_alive", "jobs_tracked", "sec_edgar_local_ok",
+  assert.deepEqual(keys, ["catalogue_swap_ok", "crawlers_ok", "daily_gate_ok", "desktop_pass_ok", "emptiness_ran", "fetch_without_write",
+                          "health_gate_ok", "jobs_alive", "jobs_tracked", "sec_edgar_local_ok",
                           "statcan_lane_ok",
                           "table_ok", "utc"]);
   const withWatch = { ...BEAT, release_watch: {

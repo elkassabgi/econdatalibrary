@@ -581,6 +581,28 @@ def _selfhost_preflight(a) -> bool:
     return True
 
 
+def _count_catalogue(pass_id: str) -> None:
+    """logs/catalogue_count.last.json: how many series the live catalogue holds, for the daily mail (T0 plan (i)8, W5: the mail
+    itself never counts it). Called at the end of a desktop pass, inside its writer lock. A failure is said, never fatal."""
+    import datetime as dt                                                   # noqa: PLC0415
+    import json                                                             # noqa: PLC0415
+    from core import catalog_path                                           # noqa: PLC0415
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", "catalogue_count.last.json")
+    try:
+        con = catalog_path.connect()                                        # read-only
+        try:
+            n = con.execute("SELECT COUNT(*) FROM series").fetchone()[0]
+        finally:
+            con.close()
+        with open(path + ".tmp", "w", encoding="ascii") as fh:
+            json.dump({"utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "series": n,
+                       "pass": pass_id}, fh)
+        os.replace(path + ".tmp", path)
+        print(f"[run] the catalogue holds {n:,} series")
+    except Exception as e:                                                  # noqa: BLE001
+        print(f"[run] WARNING: the series of the catalogue were not counted ({type(e).__name__}: {e})")
+
+
 def paused_in_scope(entries, sources, strategies, cadences, live_only: bool, allowed=()) -> dict:
     """{source_id: reason} of the registry `paused:` sources that this command would run and `allowed` does not name.
     A schedule names none (live: false, off the matrix, off tools/_list_local_sources.py); a start by hand can:
@@ -594,6 +616,19 @@ def paused_in_scope(entries, sources, strategies, cadences, live_only: bool, all
 
 
 def main():
+    """The updater. After T0 each run for a desktop pass keeps its own line with its exit code (updater/pass_runs.py): the
+    launcher's record holds the last process of a pass only."""
+    from . import pass_runs                                                 # noqa: PLC0415
+    line = pass_runs.Run()
+    try:
+        _main(line)
+    except BaseException as e:
+        line.end(pass_runs.exit_code(e) if isinstance(e, SystemExit) else 1)
+        raise
+    line.end(0)
+
+
+def _main(line):
     ap = argparse.ArgumentParser(description="Aqueduct continuous-update runner")
     ap.add_argument("--source", action="append", help="limit to source_id (repeatable)")
     ap.add_argument("--strategy", action="append", help="limit to strategy (repeatable)")
@@ -605,6 +640,10 @@ def main():
                     help="this is the scheduled desktop pass (run_local_heavy.ps1 without -Only): "
                          "registry desktop_lane: skip sources are skipped and announced; "
                          "desktop_lane: last sources are ordered last")
+    ap.add_argument("--desktop-pass", choices=("small", "second", "big"),
+                    help="this is a pass of the self-hosted computer after T0 (updater/pass_plan.py): its own order, due "
+                         "rule and record; refused before T0")
+    ap.add_argument("--pass-day", metavar="YYYY-MM-DD", help="with --desktop-pass: the local date the pass started for")
     ap.add_argument("--allow-paused", action="append", metavar="SOURCE_ID",
                     help="run this registry paused: source all the same (repeatable; read its entry first)")
     ap.add_argument("--pull-state", action="store_true",
@@ -633,6 +672,9 @@ def main():
     except Exception:                                              # noqa: BLE001
         pass          # a version banner must never be the reason a run does not start
 
+    from core import cutover                                                # noqa: PLC0415
+    if a.desktop_pass and not a.dry and cutover.is_cut_over():
+        line.begin(a.desktop_pass, a.pass_day)              # before the preflight, so a refused start has its line too
     selfhosted = _selfhost_preflight(a)
 
     if a.pull_state and a.push_state:
@@ -641,6 +683,12 @@ def main():
         sys.exit(pull_state())
     if a.push_state:
         sys.exit(push_state())
+
+    if a.desktop_pass and not selfhosted:
+        # it drops the leases of other updaters, which is safe only while the writer lock of after T0 keeps them out
+        ap.error("--desktop-pass is for the self-hosted computer after T0")
+    if a.pass_day and not a.desktop_pass:
+        ap.error("--pass-day needs --desktop-pass")
 
     # Imported here, not at module top: the state steps must work (and fail
     # loudly on their own terms) without loading the full strategy stack.
@@ -660,17 +708,24 @@ def main():
         sys.exit(2)
 
     if selfhosted:
-        from core.catalog_path import writer_lock                           # noqa: PLC0415
-        with writer_lock():
-            res = orchestrate.run_once(sources=a.source, strategies=a.strategy, cadences=a.cadence,
-                                       force=a.force, dry=a.dry, scheduled=a.scheduled)
-            if not a.dry:       # a credit line still owed: after all sources, and no fault here can end the run
-                try:
-                    from .strategies.fetchers.cepii_baci import write_owed_texts    # noqa: PLC0415
-                    write_owed_texts()
-                except Exception as e:                                              # noqa: BLE001
-                    why = no_request_query(f"{type(e).__name__}: {e}")
-                    print(f"[run] cepii_baci texts: not tried - {why}", flush=True)
+        # waited for, up to an hour: another writer (the statcan lane, the swap, a tool) holds it for minutes, and a
+        # pass that stops at once has asked no publisher (T0 plan B36, review round 4, M1)
+        from core.catalog_path import waiting_writer_lock                   # noqa: PLC0415
+        with waiting_writer_lock():
+            try:
+                res = orchestrate.run_once(sources=a.source, strategies=a.strategy, cadences=a.cadence,
+                                           force=a.force, dry=a.dry, scheduled=a.scheduled,
+                                           desktop_pass=a.desktop_pass, pass_day=a.pass_day)
+                if not a.dry:       # a credit line still owed: after all sources, and no fault here can end the run
+                    try:
+                        from .strategies.fetchers.cepii_baci import write_owed_texts    # noqa: PLC0415
+                        write_owed_texts()
+                    except Exception as e:                                              # noqa: BLE001
+                        why = no_request_query(f"{type(e).__name__}: {e}")
+                        print(f"[run] cepii_baci texts: not tried - {why}", flush=True)
+            finally:
+                if a.desktop_pass:
+                    _count_catalogue(f"{a.desktop_pass} {a.pass_day or ''}".strip())
     else:
         res = orchestrate.run_once(sources=a.source, strategies=a.strategy, cadences=a.cadence,
                                    force=a.force, dry=a.dry, scheduled=a.scheduled)

@@ -700,6 +700,42 @@ def test_a_crash_of_the_drain_after_the_unit_loop_is_shown(fed, monkeypatch):
     assert fed.state.csv_retries("fed_board") == []
 
 
+@pytest.mark.parametrize("fault, t0", [("once", True), ("always", True), ("always", False)])
+def test_a_crash_that_the_state_does_not_take_is_recorded_at_the_end_or_ends_the_pass_with_an_error(
+        fed, monkeypatch, capsys, fault, t0):
+    from core import coverage_dates
+    from updater.state import StateStore
+    assert fed.run()[0] == "ok"
+    monkeypatch.setattr(orchestrate, "_r2_mirror_gate", lambda *a, **k: None)
+    monkeypatch.setattr(orchestrate, "_catalogue_file", lambda: 1 / 0)       # no date is owed here, so nobody asks for it
+    monkeypatch.setattr(coverage_dates, "active", lambda: t0)
+    monkeypatch.setattr(orchestrate, "_drain_derive_and_book", lambda *a, **k: 1 / 0)
+    fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+
+    def no(*a):
+        raise OSError("planted: the state is locked")
+    monkeypatch.setattr(*((fed.state, "note_csv_drain_crash", no) if fault == "once" else
+                          (StateStore, "note_csv_drain_crash", no)))
+    capsys.readouterr()
+
+    def go():
+        return orchestrate.run_once(sources=["fed_board"], store=fed.state, blob=object())
+    if fault == "always" and t0:
+        real = orchestrate._record_drain_crashes_again
+        # a unit that this pass did: its line must be in the log all the same
+        monkeypatch.setattr(orchestrate, "_record_drain_crashes_again", lambda st: (
+            sys._getframe(1).f_locals["results"].append(("fed_board/planted", "ok")), real(st))[1])
+        with pytest.raises(SystemExit, match="RUN FAILURE: the csv retry drain crashed for 1 source"):
+            go()
+    else:
+        assert go() == []
+    out = capsys.readouterr().out
+    assert "could NOT be recorded" in out and ("NOT ON RECORD" in out) is (fault == "always")
+    assert ("  ok               fed_board/planted" in out) is (fault == "always" and t0)
+    assert [r["source_id"] for r in fed.state.csv_drain_crashes()] == (["fed_board"] if fault == "once" else [])
+    assert orchestrate._DRAIN_UNRECORDED == {}
+
+
 @pytest.mark.parametrize("where, line", [("_drain_derive_and_book", "csv retry drain FAILED for fed_board - "),
                                          ("_drain_rotation_day", "csv retry drain after the unit loop FAILED - ")])
 def test_the_leftover_drain_shows_no_request_query(fed, monkeypatch, capsys, where, line):
