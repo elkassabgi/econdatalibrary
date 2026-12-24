@@ -39,7 +39,7 @@ from core import cso_search
 
 from ... import config, blob, merge
 from ..base import NOT_HOSTED_NOTE, Result
-from ._common import CURSOR_CAP, Deadline, Tally, finalize, merge_cursor_map
+from ._common import CURSOR_CAP, Deadline, Tally, finalize
 from ._vintage import content_hash, UA
 
 # MAX_TABLES bounds how MANY changed matrices a run pulls; this bounds how LONG. CSO's
@@ -349,6 +349,32 @@ def _held_path():
     held matrices while catalogued-but-empty ones waited. Seeded by
     tools/seed_cso_held.py, extended by every successful pull."""
     return os.path.join(_out_dir(), "_held.json")
+
+
+def _report_table(cursors: dict, rows) -> bool:
+    """Put the changed series of one loaded table in `cursors`. True when some did not fit under CURSOR_CAP.
+
+    EVERY LOADED TABLE IS REPORTED, whatever the cap says (2026-12-24). The CSV phase makes the public CSVs of the
+    tables that it finds in this report, and one key is enough: a cso CSV is a whole table. Before, the first tables
+    of a pass could fill the 50,000 places. Each later one got its rows and its release cursor and no word here, so
+    its CSV stayed old until CSO changed the table again. 73 of 151 cloud passes hit the cap. So the newest series
+    of the table goes in first, past the cap if it must (at most MAX_TABLES keys more), and the rest as it fits.
+    """
+    newest: dict = {}
+    for key, d, _v in rows:
+        if d is not None and (key not in newest or d > newest[key]):
+            newest[key] = d
+    if not newest:
+        return False
+    first = max(newest, key=lambda k: (newest[k], k))
+    cursors[first] = max(cursors.get(first) or "", newest.pop(first).isoformat())
+    left_out = False
+    for key, d in newest.items():
+        if key in cursors or len(cursors) < CURSOR_CAP:
+            cursors[key] = max(cursors.get(key) or "", d.isoformat())
+        else:
+            left_out = True
+    return left_out
 
 
 def _subject_key(t) -> str:
@@ -788,11 +814,9 @@ def update(unit, since) -> Result:
             buf["keys"].append(key)
             buf["dates"].append(d)
             buf["vals"].append(v)
-            # BOUNDED (2026-07-30) — found by tools/audit_cursor_blowup.py.
-            # 49,057,386 store rows folded one cursor per series with no cap.
-            if d is not None and merge_cursor_map(series_cursors,
-                                                  ((key, d.isoformat()),)):
-                cursors_capped = True
+        # BOUNDED (2026-07-30) — found by tools/audit_cursor_blowup.py.
+        # 49,057,386 store rows folded one cursor per series with no cap.
+        cursors_capped |= _report_table(series_cursors, rows)
         pulled_ok.append(mtr)
 
     # 4) Merge each affected subject parquet (atomic, dedup, never-shrink). One Tally unit
@@ -843,7 +867,7 @@ def update(unit, since) -> Result:
 
     if cursors_capped:
         print(f"[cso] cursor set hit the {CURSOR_CAP:,} cap — further changed series are "
-              f"not individually reported", flush=True)
+              f"not individually reported; each of the {len(pulled_ok)} loaded tables is, so its CSV is made", flush=True)
     res = finalize(tally, _total_rows(out_dir), last_obs, source=SOURCE,
                    series_cursors=series_cursors)
     # A NON-FAILURE tail (NOT_HOSTED_NOTE prefix): health._deferral_only drops it segment by
