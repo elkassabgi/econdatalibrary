@@ -574,6 +574,35 @@ def test_the_intent_is_on_the_disk_before_the_replace(w, monkeypatch):
     assert seen == [["temp", "intent"]] and done == 0
 
 
+def test_the_new_bytes_are_on_the_disk_before_the_replace_and_the_ledger_comes_last(w, monkeypatch):
+    """After a loss of power the ledger must not say "done" for a file that is not whole. The flush is where the bytes are
+    written: PullS3.download_file for a pull, copy_proved for an undo."""
+    p, order, flushed = w.put(CLOUD, "a", table([1]), table([1, 2])), [], set()
+    fsync, replace, add = os.fsync, os.replace, G.Ledger.add
+
+    def on_disk(fd):
+        fsync(fd)
+        flushed.add((os.fstat(fd).st_ino, os.fstat(fd).st_size))
+
+    def put_there(a, b):
+        whole = (os.stat(a).st_ino, os.stat(a).st_size) in flushed
+        real = replace(a, b)
+        if os.path.abspath(b) == os.path.abspath(p):
+            order.extend(["flush" if whole else "NO FLUSH", "replace"])
+        return real
+
+    def line(self, **kw):
+        if kw["event"] == "outcome":
+            order.append(kw["state"])
+        return add(self, **kw)
+    monkeypatch.setattr(os, "fsync", on_disk)
+    monkeypatch.setattr(os, "replace", put_there)
+    monkeypatch.setattr(G.Ledger, "add", line)
+    assert w.pull() == 0 and order == ["flush", "replace", "done"]
+    order.clear()
+    assert w.undo() == 0 and order == ["flush", "replace", "undone"]
+
+
 def test_a_file_that_does_not_read_back_stops_the_run_and_is_never_called_kept(w, monkeypatch):
     monkeypatch.setattr(G.Gate, "WORKERS", 1)
     p = w.put(CLOUD, "a", table([1]), table([1, 2]))
