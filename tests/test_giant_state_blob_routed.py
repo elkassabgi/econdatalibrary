@@ -85,7 +85,10 @@ def test_all_giant_sidecar_consumers_route_through_the_fix():
                                  "jobs", "statcan_lane.py"), encoding="utf-8").read()
     for mod, marker in (("sec_edgar_13f.py", "_state_path()"), ("jobs/statcan_lane.py", "STATE")):
         m = lane_src if mod.startswith("jobs/") else src(mod)
-        assert f"blob.read_bytes({marker})" in m, (
+        # sec_edgar_13f reads through the shared reader, which reads through blob and stops on a damaged file
+        reads = "load_state(config.DATA_ROOT, os.path.basename(_state_path())," if mod == "sec_edgar_13f.py" \
+            else f"blob.read_bytes({marker})"
+        assert reads in m and "blob.read_bytes(" in src("_state_file.py"), (
             f"{mod} no longer READS its incremental state through blob")
         assert f"blob.write_bytes_atomic({marker}" in m, (
             f"{mod} no longer WRITES its incremental state through blob")
