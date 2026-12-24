@@ -416,6 +416,13 @@ def gus_dbw_beat_lines(beat, now: dt.datetime) -> list:
         return [GUS_DBW_UNKNOWN.format(why="the workstation has no gus_dbw store directory")]
     return gus_dbw_summary_lines(g, now)
 
+
+def crawler_stops_mail_lines(beat) -> list:
+    """A crawler of the workstation that ends at each start. An unreadable beat is already said by the lines after it."""
+    from tools.guard_heartbeat import crawler_stop_lines     # noqa: PLC0415 - one text for the check and the mail
+    return ["     ATTENTION " + x for x in crawler_stop_lines(beat)]
+
+
 LOCAL_PUBLISH_OLD_H = 48.0     # the desktop pass is due about once a day
 LOCAL_PUBLISH_RUN_H = 9.0      # longer than its limit (6 h) and the time after which a hanging run is ended (2 h)
 
@@ -1055,7 +1062,7 @@ def main() -> None:
                          "data", "clean_full", "gus_dbw"), dt.datetime.now(dt.timezone.utc))
     else:
         _gpub = gus_dbw_beat_lines(_beat, dt.datetime.now(dt.timezone.utc))
-    _gpub = list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
+    _gpub = crawler_stops_mail_lines(_beat) + list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
     # GIANT UNITS: computed once, rendered in both bodies (same reason as fp). An unreadable rule is SAID, never a
     # silently empty section: a desktop_lane: skip store does not refresh on the scheduled pass.
     try:
