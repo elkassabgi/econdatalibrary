@@ -429,7 +429,8 @@ def update(unit, since) -> Result:
         # its own merge's diff (see the merge and the empty branch).
         owes_all = isinstance(_stamp, str) and (_stamp.startswith(_MERGING)
                                                 or _stamp.endswith(_OWED))
-        if _stamp == _base + _EMPTY or (_stamp in (_base, _base + _OWED) and blob.exists(path)):
+        # "|empty" with a stored parquet is a fault of WID's file, so that country is asked again in each pass.
+        if (_stamp == _base + _EMPTY and not blob.exists(path)) or (_stamp in (_base, _base + _OWED) and blob.exists(path)):
             if _stamp == _base + _OWED:
                 # TWO-PHASE STAMP, phase 2: merged by an earlier pass that never handed its keys
                 # over. Not downloaded again; its keys go into THIS pass's changed set. Reading the
@@ -521,7 +522,7 @@ def update(unit, since) -> Result:
                             tally.transient_unit(f"{country}: owed keys unreadable")
                             outcome = "empty upstream, owed keys unreadable, mark kept"
                             continue
-                        tally.empty_unit(country)
+                        tally.missing_unit(SOURCE, country, "a file with a header only", held=True)
                         changed_over = _changed_fold(changed, ch_e) or changed_over
                         cursors_capped = (merge_cursor_map(cursors, ch_e, cap=CURSOR_CAP)
                                           or cursors_capped)
@@ -532,6 +533,11 @@ def update(unit, since) -> Result:
                         _save_done(out_dir, done)
                         outcome = (f"empty (header only), {len(ch_e):,} owed keys carried, "
                                    f"stamped {'empty owed' if ch_e else 'empty'}")
+                        continue
+                    if blob.exists(path):
+                        # We hold rows of it and WID now sends the header only: named, no stamp, asked again.
+                        tally.missing_unit(SOURCE, country, "a file with a header only", held=True)
+                        outcome = "empty upstream, stored rows kept, no stamp"
                         continue
                     tally.empty_unit(country)
                     # STAMP THE EMPTY ONES TOO, or they are re-fetched forever AND become the only
