@@ -7393,11 +7393,10 @@ sources:
   # (no --scheduled), and release_watch (PHASE1_UNITS) keeps probing the token.
   desktop_lane: skip
   desktop_lane_exit: >-
-    Owner: the project owner. Remove when BOTH hold: (1) the release token moved from 10003|2026-07-15T11:40:26
-    (the release watch prints PUBLISHER MOVED; a re-issue may keep version 10003), and (2) a route can finish a
-    turn - a supervised manual campaign with clear time for the whole walk and its assembly (-SkipCiCheck or T0
-    removes the pass clamp), or a windowed and streaming fetcher (a Deadline or window_stop plus a streamed
-    assembly; window_stop needs this flag removed in the same change).
+    Remove when BOTH hold: (1) the release token moved from 10003|2026-07-15T11:40:26
+    (the release watch prints PUBLISHER MOVED; a re-issue may keep version 10003), and (2) the first supervised
+    merge was good. The skip is removed by a reviewed commit after a good first supervised merge. A run that finds
+    no new release does not count.
   review: true
 - source_id: unctad_criticalmineralstradebypart
   # GIANT #8 (2026-08-09, #70): 109,956,508 obs / 8,589,597 series; depth-2 DOT-prefix

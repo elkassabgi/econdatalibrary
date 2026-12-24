@@ -241,8 +241,9 @@ def _commit_changes() -> None:
 
 
 class _Names:
-    """The names of one kind (revised, added, seen) of ONE merge, taken in steps. Together the steps do what one step over all
-    rows did: more than CHANGED_ROWS_CAP rows = no name of this merge; of more than CHANGED_NAMED_CAP names the first ones
+    """The names of one kind (revised, added, seen) of ONE call of _note_changes, taken in steps: a whole merge in memory, one
+    batch of the bounded merge. Together the steps do what one step over all rows of the call did: more than
+    CHANGED_ROWS_CAP rows = no name of this call; of more than CHANGED_NAMED_CAP names the first ones
     in order are kept. most: only that many rows, the first ones."""
 
     def __init__(self, p, kind, most=None):

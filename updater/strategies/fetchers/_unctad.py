@@ -560,7 +560,8 @@ def _fold(keys, dates) -> dict:
 # is limited; one part's rows and one batch are held beside it, for each parse worker the rows of one part).
 DISK_MEMORY = "8GB"
 DISK_BATCH_ROWS = 1 << 21
-DISK_ROWS_PER_MIN = 10_000_000        # rows of the store that one minute of the merge reserve stands for (MEASURED above)
+DISK_ROWS_PER_MIN = 10_000_000        # rows of the store that one minute of the merge reserve stands for. MEASURED above
+#                                       in a store that is sorted by key; the first merge of one that is not takes longer
 PARSE_WORKERS = 4                     # CHOSEN; AQUEDUCT_UNCTAD_PARSE_WORKERS
 
 
