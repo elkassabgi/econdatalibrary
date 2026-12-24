@@ -1539,9 +1539,9 @@ def load_registry_meta():
     any, refreshes a source that is NOT on the cloud daily run (WIRING says which ones are).
 
     `paused: "<reason>"` (next to `live: false`) marks a source taken off every run on purpose; updater/registry.py
-    refuses it on a source that any run still picks up (run_location: local, the heavy matrix, sec-edgar-daily).
+    refuses it on a source that a run still picks up (live, the heavy matrix, sec-edgar-daily).
     `run_location: local` sources are run by the workstation update pass (tools/_list_local_sources.py), which is
-    not live-only. `served_by: lane` sources are refreshed by their own continuous lane (statcan)."""
+    not live-only and leaves paused sources out. `served_by: lane` sources are refreshed by their own continuous lane (statcan)."""
     reg_path = os.path.join(os.path.dirname(HERE), "updater", "registry.yaml")
     try:
         import yaml

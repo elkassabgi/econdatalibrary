@@ -189,8 +189,8 @@ def scheduled_sources() -> tuple:
     # scheduled, and counting it would overstate coverage exactly as matrix membership once
     # did.
     for s in reg["sources"]:
-        if (s.get("run_location") or "cloud") != "local":
-            continue
+        if (s.get("run_location") or "cloud") != "local" or "paused" in s:
+            continue                             # _list_local_sources.py leaves a paused source out of the pass
         sid = s["source_id"]
         if _adapter_missing(s):
             _ev = _script_refresh_proven(sid)
