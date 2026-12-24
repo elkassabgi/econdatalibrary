@@ -32,7 +32,6 @@ Usage:  python tools/make_servable.py fao_fo fao_pp fao_et
 """
 from __future__ import annotations
 
-import glob
 import io
 import os
 import shutil
@@ -45,6 +44,7 @@ import urllib.parse
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from core import catalog_path, csv_proof, cutover                        # noqa: E402
+from core.store_files import data_files  # noqa: E402 - never a loader's working file
 
 
 def _prepare_process():
@@ -141,8 +141,7 @@ def sync_parquet(client, source):
     try:
         raw = client.get_object(Bucket=BUCKET, Key=key)["Body"].read()
     except client.exceptions.NoSuchKey:
-        n = len(glob.glob(os.path.join(ROOT, "data", "clean_full", source,
-                                       "**", "*.parquet"), recursive=True))
+        n = len(data_files(os.path.join(ROOT, "data", "clean_full", source)))
         if n == 0:
             print(f"  NO published {key} and NO local parquet — nothing to serve.",
                   flush=True)
@@ -219,8 +218,8 @@ def main_selfhosted(sources):
 def _serve_one_selfhosted(src, store, catalog_path, catalog_complete, dt, state) -> bool:
     """One source after T0. True when it verifies with nothing missing."""
     from core import coverage_dates                              # noqa: PLC0415
-    files = [f for f in glob.glob(os.path.join(ROOT, "data", "clean_full", src, "**", "*.parquet"),
-                                  recursive=True) if not os.path.basename(f).startswith("_")]
+    files = [f for f in data_files(os.path.join(ROOT, "data", "clean_full", src))
+             if not os.path.basename(f).startswith("_")]
     if not files:
         print("  NO parquet in the store - nothing to serve.", flush=True)
         return True
