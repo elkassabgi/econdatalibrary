@@ -964,6 +964,18 @@ def list_renewal_lines(beat, now) -> list:
         return [f"  publishers' lists: could not be rendered ({type(e).__name__}), new tables are unknown (ATTENTION)", ""]
 
 
+def store_audit_lines(beat, now, managed=None, gated=None) -> tuple:
+    """(for the red box, for the list) of updater/store_audit.py. ([], []) without a beat, and for a beat of a machine that
+    does not have the audit yet. managed and gated: see mail_lines. Never raises."""
+    if not isinstance(beat, dict) or "unreadable" in beat or "store_audit" not in beat:
+        return [], []
+    try:
+        from updater.store_audit import mail_lines                        # noqa: PLC0415
+        return mail_lines(beat["store_audit"], now, managed, gated)
+    except Exception as e:                                                # noqa: BLE001 - a section, not the run
+        return [f"Our own store files: the record of the audit could not be rendered ({type(e).__name__}), damage is unknown."], []
+
+
 FALLBACK_ROUTE_HEAD = ("  ran on a fallback route - the NEWEST RECORDED pass of each unit below says so. The time is "
                        "that pass's own (UTC): it is a pass of this mail's run only if that time is inside this run.")
 # runs rows that record no pass of the unit's fetcher: orchestrate writes `locked` when another run holds the
@@ -1451,6 +1463,8 @@ def main() -> None:
         _damage, _csvq = _damage + _unbooked, _unread + _csvq
     except Exception as _ue:                                          # noqa: BLE001
         _csvq = [f"  notes of passes that ended early: could not be read ({type(_ue).__name__})", ""] + _csvq
+    _audit_red, _audit = store_audit_lines(_beat, dt.datetime.now(dt.timezone.utc), managed, _gated_ids())
+    _damage = _damage + _audit_red
     healthy = (run_status.lower() == "success" and not bad and state_err is None and not _damage
                and not _vword and not _changed_red)
 
@@ -1608,7 +1622,7 @@ def main() -> None:
     lines += _lwatch
     # LISTS OF THE PUBLISHERS (2026-12-24): tables that they have and we do not, and how old each list is
     _lists = list_renewal_lines(_beat, dt.datetime.now(dt.timezone.utc))
-    lines += _lists
+    lines += _lists + _audit
     if _fbroute:
         lines += _fbroute
     lines += _noconn                            # [] when every publisher takes the connection
@@ -1725,6 +1739,8 @@ def main() -> None:
     if _lists:                                  # the same lines as the text body
         notes_html += _note("<br>".join(f"<b style='color:{red};'>{esc(l.strip())}</b>" if "(ATTENTION)" in l
                                         else esc(l.strip()) for l in _lists if l.strip()))
+    if _audit:
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _audit if l.strip()))
     if _rest:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _rest if l.strip()))
     if _newf:
