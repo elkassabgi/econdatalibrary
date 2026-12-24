@@ -18,8 +18,8 @@ export const BLS_HEAD_MAX = 15;
 
 /** What a BLS series id looks like: two letters for the survey, then letters, digits, `_` or `-`, with a digit,
  *  10 characters or more (the ids of the table surveys are longer; `or2025` is a word, not an id). The ids of pd are shorter and hold a `#` (PDU1011#, PDUACRD#):
- *  PDU, 8 or more, with a digit or a `#`. */
-const BLS_ID = /^(?:[A-Z]{2}(?=.*[0-9])[A-Z0-9_-]{8,48}|PDU(?=.*[0-9#])[A-Z0-9_]{2}[A-Z0-9_#]{3,44})$/;
+ *  PDU, 8 or more, with a digit, a `#` or a `_` (PDUACRDAF__). */
+const BLS_ID = /^(?:[A-Z]{2}(?=.*[0-9])[A-Z0-9_-]{8,48}|PDU(?=.*[0-9#_])[A-Z0-9_]{2}[A-Z0-9_#]{3,44})$/;
 
 /** `OEUS010000000000000000001` (with or without `bls:`) -> itself, upper case; anything else -> null. */
 export function blsSeriesId(q: string): string | null {
