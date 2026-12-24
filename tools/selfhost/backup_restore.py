@@ -143,6 +143,10 @@ class Failed(RuntimeError):
     """A check did not hold (exit 1)."""
 
 
+class Unreadable(OSError):
+    """The SOURCE of a copy could not be opened or read. An error of the target stays a plain OSError."""
+
+
 def utcnow() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
@@ -207,12 +211,15 @@ def backup_root() -> str:
 # ---- files ------------------------------------------------------------------------------------------------
 def _chunks(path: str, whole: bool):
     """The bytes of a file. `whole`: read in one step, and the file is CLOSED before anything is done with them."""
-    with open(path, "rb") as fh:
-        if not whole:
-            while buf := fh.read(CHUNK):
-                yield buf
-            return
-        buf = fh.read()
+    try:
+        with open(path, "rb") as fh:
+            if not whole:
+                while buf := fh.read(CHUNK):
+                    yield buf
+                return
+            buf = fh.read()
+    except OSError as e:
+        raise Unreadable(f"{type(e).__name__}: {e}") from e
     yield buf
 
 
@@ -499,9 +506,9 @@ def backup(*, root: str, sources: dict, kind: str = "nightly", live: bool = Fals
                         copy = os.path.join(partial, *name.split("/"))
                         try:
                             n, sha = copy_hashed(path, copy, tick)
-                        except OSError as e:
+                        except Unreadable as e:          # only the source: a fault of the backup disk fails the run
                             _forget(copy)
-                            bad.append({"path": rel, "why": type(e).__name__})
+                            bad.append({"path": rel, "why": type(e.__cause__).__name__})
                             continue
                         files.append({"name": name, "path": rel, "bytes": n, "sha256": sha})
                     if bad:

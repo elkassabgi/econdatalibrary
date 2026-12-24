@@ -569,14 +569,26 @@ def test_a_replaced_edition_that_cannot_be_saved_is_loud_and_the_set_is_made(liv
         else:
             os.symlink(live["tmp"] / "service", folder / "link")
     else:
-        real_copy = br.copy_hashed
+        class Half:                                      # the file opens, gives a part, and then the read fails
+            def __init__(self, fh):
+                self.fh, self.n = fh, 0
 
-        def copy(src, dst, tick, whole=False):
-            if "planted_b" not in str(src):
-                return real_copy(src, dst, tick, whole)
-            pathlib.Path(dst).write_bytes(b"half")
-            raise PermissionError(13, "planted", str(src))
-        patch.setattr(br, "copy_hashed", copy)
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                self.fh.close()
+
+            def read(self, _n=-1):
+                self.n += 1
+                if self.n > 1:
+                    raise PermissionError(13, "planted")
+                return self.fh.read(4)
+
+        def opened(p, mode="r", *a, **kw):
+            fh = open(p, mode, *a, **kw)
+            return Half(fh) if mode == "rb" and "planted_b" in str(p) else fh
+        patch.setattr(br, "open", opened, raising=False)
     try:
         s = br.backup(root=live["root"], sources=br.live_sources(), live=True, writers_stopped=True, min_free=FREE,
                       log=said.append)
@@ -600,6 +612,33 @@ def test_a_replaced_edition_that_cannot_be_saved_is_loud_and_the_set_is_made(liv
     assert br.main(["status", "--json"]) == 1
     out = capsys.readouterr().out
     assert json.loads(out)["alarms"] == ["files_left_out"] and "planted_b" not in out
+
+
+def test_a_fault_of_the_backup_disk_is_never_told_as_a_file_that_cannot_be_read(live, monkeypatch):
+    plant_editions(live)
+
+    class Full:
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self.fh.close()
+
+        def write(self, _buf):
+            raise OSError(5, "planted: the target disk")
+
+    def opened(p, mode="r", *a, **kw):
+        fh = open(p, mode, *a, **kw)
+        return Full(fh) if mode == "xb" and "superseded." in str(p) else fh
+    monkeypatch.setattr(br, "open", opened, raising=False)
+    with pytest.raises(OSError, match="the target disk"):
+        night(live)
+    line = last_line(live["root"])
+    assert line["result"] == "FAILED" and "left_out" not in line and folders(live["root"]) == []
+    assert br.sets(live["root"]) == [] and br.status(live["root"], 30, lambda *_: None) is False
 
 
 def test_a_copy_of_an_edition_that_reads_back_differently_stops_the_backup(live, monkeypatch):
