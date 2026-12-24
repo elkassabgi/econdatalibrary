@@ -162,10 +162,11 @@ def test_the_state_file_never_receives_it(tmp_path):
         st.enqueue_csv_retry("zzz", ["zzz:2"], error={"zzz:2": t})
         st.note_csv_retry_refailed({"zzz:1": t, "zzz:2": None})
         st.note_full_rederive_owed("zzz", note=t)
+        st.note_csv_drain_crash("zzz", f"RuntimeError: {t}")
     finally:
         st.close()
     text = _dump(p)
-    assert text.count(REMOVED) >= 6, "the texts are stored"
+    assert text.count(REMOVED) >= 7, "the texts are stored"
     assert PLANTED not in text
 
 

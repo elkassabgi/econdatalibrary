@@ -44,6 +44,7 @@ import pyarrow as pa                   # noqa: E402
 import pyarrow.compute as pc           # noqa: E402
 import pyarrow.dataset as ds           # noqa: E402
 
+from core import csv_proof  # noqa: E402
 from tools.derive_csv_bulk import _csv_bytes, csv_key, csv_key_prefix  # noqa: E402
 from updater import blob as _blob, derive as _derive  # noqa: E402
 
@@ -98,6 +99,7 @@ def series_bytes(key: str, darr, varr, s: int, e: int) -> bytes:
 
 
 def main() -> int:
+    csv_proof.refuse_missing([SRC], BUCKET, os.path.dirname(STORE))
     dictionary, karr, darr, varr, spans = load_deduped_sorted()
     by_key = {dictionary[karr[s]]: (s, e) for s, e in spans}
     if len(by_key) != len(spans):

@@ -143,6 +143,26 @@ def test_the_copy_under_a_retired_key_form_gets_no_csv(run, monkeypatch):
     assert len(store.put) == 1 and next(iter(store.put)).endswith("A.csv"), list(store.put)
 
 
+def test_a_dry_run_says_why_a_catalogued_id_of_a_retired_key_form_keeps_a_debt(run, monkeypatch, capsys):
+    """The store has the rows of zzsrc:B; "no row in the store" would send a person to look for lost data."""
+    from jobs import ingest_imf_direct as ing
+    from updater import key_form
+    con = sqlite3.connect(str(run.catalogue))
+    con.execute("insert into series values ('zzsrc:C', 'zzsrc')")
+    con.commit()
+    con.close()
+    assert run(Store(), "--dry-run") == 0
+    assert "RETIRED FORM" not in capsys.readouterr().out
+    monkeypatch.setattr(ing, "key_forms", lambda s: (["X"], ["X", "Y"]))
+    monkeypatch.setattr(key_form, "public_form", lambda k, pins, old: "A" if k == "B" and old == ["X", "Y"] else None)
+    store = Store()
+    assert run(store, "--dry-run") == 0 and store.put == {}
+    out = capsys.readouterr().out
+    assert "1 catalogued id(s) have no row" in out and "NO ROW zzsrc:C" in out and "NO ROW zzsrc:B" not in out
+    assert "1 catalogued id(s) name a retired key form" in out
+    assert "RETIRED FORM zzsrc:B, the public series is zzsrc:A" in out
+
+
 def test_a_bucket_other_than_the_stores_is_refused(run):
     with pytest.raises(SystemExit, match="not the CSV store's bucket"):
         run(Store(), "--bucket", "other")
@@ -321,6 +341,30 @@ def test_a_store_file_that_is_only_on_r2_refuses_the_campaign(run, capsys, optio
     assert e.value.code == 2 and store.put == {} and LIVE_HALF in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("where,option,written", [
+    ("local", "--allow-stale-mirror", 2), ("cloud", "--allow-stale-mirror", 0), ("local", None, 0)])
+def test_a_source_that_was_never_on_r2_is_written_only_where_its_store_is_here(run, monkeypatch, where, option, written):
+    run.registry.write_text(f"- source_id: zzsrc\n  run_location: {where}\n", encoding="utf-8")
+    monkeypatch.setattr(run.r2, "paginate", lambda Bucket, Prefix: [{}])
+    store = Store()
+    if written:
+        assert run(store, option) == 0
+    else:
+        with pytest.raises(SystemExit) as e:
+            run(store, *([option] if option else []))
+        assert e.value.code == 2
+    assert len(store.put) == written
+
+
+def test_a_store_file_that_lands_on_r2_during_the_campaign_makes_no_proof(run):
+    class Late(Store):
+        def put_atomic(self, key, data):
+            super().put_atomic(key, data)
+            run.r2.extra = [LIVE_HALF]
+    store = Late()
+    assert run(store) == 1 and len(store.put) == 2 and run.cleared == []
+
+
 @pytest.mark.parametrize("option", [(), ("--allow-stale-mirror",)])
 def test_a_named_file_is_permitted_and_makes_no_proof(run, capsys, option):
     run.registry.write_text("- source_id: zzsrc\n  run_location: local\n", encoding="utf-8")
@@ -345,8 +389,10 @@ def test_a_run_that_is_killed_leaves_no_older_proof(run, monkeypatch):
     assert len(store.put) == 2 and csv_proof.started_of("zzsrc") is None
 
 
-def test_a_file_that_a_pass_replaces_during_the_run_makes_no_proof(run, capsys):
-    _catalogue(run, "insert into series values ('zzsrc:C', 'zzsrc')")
+@pytest.mark.parametrize("each_id_written", [False, True])
+def test_a_file_that_a_pass_replaces_during_the_run_makes_no_proof(run, capsys, each_id_written):
+    if not each_id_written:
+        _catalogue(run, "insert into series values ('zzsrc:C', 'zzsrc')")
     csv_proof.finish("zzsrc", "an earlier run", "2026-01-01T00:00:00+00:00", {"x"}, {"x"}, whole=True)
     assert csv_proof.started_of("zzsrc")
 
@@ -355,7 +401,7 @@ def test_a_file_that_a_pass_replaces_during_the_run_makes_no_proof(run, capsys):
             run.r2.planted = "0" * 32
             super().put_atomic(key, data)
     assert run(Late()) == 1 and run.cleared == [] and csv_proof.started_of("zzsrc") is None
-    assert os.path.exists(csv_proof.missing_path("zzsrc")), "the count runs also when a file changed"
+    assert os.path.exists(csv_proof.missing_path("zzsrc")) != each_id_written, "the count runs also when a file changed"
     assert "t.parquet changed during the run" in capsys.readouterr().out
 
 

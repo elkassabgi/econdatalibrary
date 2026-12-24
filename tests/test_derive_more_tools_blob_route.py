@@ -17,6 +17,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
+from core import csv_proof  # noqa: E402
 from updater import blob  # noqa: E402
 
 
@@ -63,6 +64,7 @@ def run(tmp_path, monkeypatch):
     from core import cutover
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "no_flag" / "CUTOVER"))
     (tmp_path / "logs").mkdir()
+    monkeypatch.setattr(csv_proof, "refuse_missing", lambda *a, **k: [])            # tests/test_csv_proof.py
 
     def go(name, store, *extra):
         m = importlib.import_module(name)
@@ -98,6 +100,31 @@ def test_the_csvs_reach_the_csv_store(run, tmp_path, name):
 
 
 PLAIN = {"derive_usda_tables", "derive_census_tables"}
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_a_store_file_that_is_only_on_r2_refuses_the_run(run, tmp_path, monkeypatch, name):
+    asked = []
+
+    def refuse(names, bucket, root, permitted=(), concerns=None):
+        asked.append((list(names), os.path.basename(root), list(permitted)))
+        raise SystemExit(2)
+    monkeypatch.setattr(csv_proof, "refuse_missing", refuse)
+    store = Store()
+    with pytest.raises(SystemExit) as e:
+        run(name, store, csv_proof.MISSING_OK, "k")
+    source = importlib.import_module(name).SOURCE
+    assert e.value.code == 2 and store.put == {} and asked == [([source], "clean_full", ["k"])]
+    assert not (tmp_path / "clean_full" / source / "_split_map.json").exists(), "the map is not written either"
+
+
+@pytest.mark.parametrize("name,stem", [("derive_ilostat_indicators", "IND1"), ("derive_istat_flows", "FLOW1")])
+def test_a_run_over_named_files_asks_only_for_them(run, tmp_path, monkeypatch, name, stem):
+    seen = []
+    monkeypatch.setattr(csv_proof, "refuse_missing", lambda *a: seen.append(a[-1]) or [])
+    run(name, Store())
+    run(name, Store(), "--only", stem)
+    assert seen[0] is None and seen[1](f"clean_full/x/_live/{stem}.parquet") and not seen[1]("clean_full/x/OTHER.parquet")
 
 
 @pytest.mark.parametrize("name", sorted(CASES))

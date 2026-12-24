@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+from core import csv_proof  # noqa: E402
 
 SOURCE = "imf_imts_direct"
 FLOW = "IMTS"
@@ -46,6 +47,7 @@ def main() -> int:
     ap.add_argument("--sample", type=int, default=0,
                     help="write N table CSVs locally to the scratch dir, no R2")
     ap.add_argument("--threads", type=int, default=16)
+    csv_proof.add_missing_ok(ap)
     a = ap.parse_args()
 
     import duckdb
@@ -58,6 +60,8 @@ def main() -> int:
                          f"to derive from nothing (a derive that publishes nothing is "
                          f"indistinguishable from one with nothing to do)")
 
+    if a.bucket and not a.dry_run:
+        csv_proof.refuse_missing([SOURCE], a.bucket, os.path.dirname(config.source_dir(SOURCE)), a.missing_here_ok)
     q = duckdb.connect()
     q.execute("PRAGMA threads=6")
     cur = q.execute(f"""

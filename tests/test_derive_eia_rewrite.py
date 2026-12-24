@@ -53,6 +53,9 @@ class Rig:
         self.only_on_r2 = []
         mp.setattr(csv_proof, "unseen", lambda paths, bucket, root: list(self.only_on_r2))
         mp.setattr(csv_proof, "refuse_missing", self.refuse)
+        self.arrived = []
+        mp.setattr(csv_proof, "stock", lambda names, bucket, root: None)
+        mp.setattr(csv_proof, "arrived", lambda before, bucket: list(self.arrived))
         self.on_put = lambda key: None
 
         def put(_store, key, body):
@@ -192,6 +195,12 @@ def test_a_file_that_is_not_the_stored_one_is_refused(rig):
     assert rig.run("--rewrite") == 2 and rig.put == {} and rig.owed()
 
 
+def test_a_store_file_that_comes_during_the_run_keeps_the_debt(rig, capsys):
+    rig.arrived = ["clean_full/eia/NEW.parquet"]
+    assert rig.run("--rewrite") == 1 and rig.owed() and rig.calls == []
+    assert "NEW.parquet" in capsys.readouterr().out
+
+
 def test_a_store_file_that_is_only_on_r2_is_refused(rig, capsys):
     rig.only_on_r2 = ["only on R2: clean_full/eia/NEW.parquet"]
     assert rig.run("--rewrite") == 2 and rig.put == {} and rig.owed()
@@ -250,6 +259,7 @@ def test_the_check_before_the_write_counts_only_what_it_compared(rig, capsys):
     assert "verify: 1/1 byte-identical to the resolver; 2 of the sample" in capsys.readouterr().out
     rig.ids = {"eia:PET.GONE"}
     assert rig.run("--rewrite", "--verify", "9") == 1 and rig.put == {}
+    assert "REFUSING to write" in capsys.readouterr().out, "nothing compared is not a pass; the 1 above comes also from the row"
 
 
 def test_it_stops_when_the_store_does_not_answer(rig, capsys):
@@ -291,9 +301,10 @@ def test_a_heavy_pass_an_unknown_id_and_an_empty_list_are_refused(rig):
     assert rig.run("--rewrite") == 2 and rig.put == {} and rig.owed()
 
 
-def test_the_other_clear_tool_refuses_eia_and_health_names_this_one(rig, monkeypatch):
+def test_the_other_clear_tool_refuses_eia_and_health_names_this_one(rig, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", "--source", "eia", "--clear-owed-only"])
     assert derive_csv_bulk.main() == 2 and rig.owed()
+    assert "by tools/derive_eia_tables.py --rewrite" in capsys.readouterr().out, "not a refusal for another reason"
     st = StateStore()
     try:
         row = next(r for r in health.assess(store=st)["sources"] if r["source"] == "eia")

@@ -21,6 +21,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
+from core import csv_proof  # noqa: E402
 from updater import blob, config  # noqa: E402
 
 
@@ -77,6 +78,7 @@ def pre_t0(tmp_path, monkeypatch):
     monkeypatch.delenv("AQUEDUCT_BACKEND")
     from core import cutover
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "no_flag" / "CUTOVER"))
+    monkeypatch.setattr(csv_proof, "refuse_missing", lambda *a, **k: [])            # tests/test_csv_proof.py
     return tmp_path
 
 
@@ -112,6 +114,28 @@ def test_unsdg_writes_every_code_to_the_csv_store(pre_t0, monkeypatch):
     assert sorted(store.put) == ["series/unsdg%3AAG_A.csv", "series/unsdg%3AAG_B.csv"]
     assert _text(store.put["series/unsdg%3AAG_A.csv"]).count("\n") == 3
     assert set(store.plain.values()) == {True}, "stored PLAIN, as this tool always did (R1206)"
+
+
+def test_unsdg_refuses_when_a_store_file_is_only_on_r2(pre_t0, monkeypatch):
+    m = importlib.import_module("derive_unsdg_flows")
+    d = pre_t0 / "main" / "data" / "clean_full" / "unsdg"
+    d.mkdir(parents=True)
+    (d / "unsdg.parquet").write_bytes(_parquet_bytes(["AG_A:AFG"]))
+    _catalog(str(pre_t0 / "main" / "data" / "catalog.db"), [("unsdg:AG_A", "unsdg")])
+    monkeypatch.setattr(m, "MAIN", str(pre_t0 / "main"))
+    monkeypatch.setattr(m, "STORE", str(d / "unsdg.parquet"))
+    store = Store()
+    _route(monkeypatch, store)
+    asked = []
+
+    def refuse(names, bucket, root, permitted=(), concerns=None):
+        asked.append((list(names), os.path.basename(root), list(permitted)))
+        raise SystemExit(2)
+    monkeypatch.setattr(csv_proof, "refuse_missing", refuse)
+    monkeypatch.setattr(sys, "argv", ["x", "--bucket", "econ-data", csv_proof.MISSING_OK, "k"])
+    with pytest.raises(SystemExit) as e:
+        m.main()
+    assert e.value.code == 2 and store.put == {} and asked == [(["unsdg"], "clean_full", ["k"])]
 
 
 def test_unsdg_a_failed_put_fails_the_run(pre_t0, monkeypatch):
@@ -377,6 +401,21 @@ def test_flowgrain_a_listed_parquet_that_vanished_is_refused(pre_t0, monkeypatch
     with pytest.raises(SystemExit, match="listed but is gone"):
         m.main()
     assert store.put == {}
+
+
+def test_bea_refuses_when_a_store_file_is_only_on_r2(pre_t0, monkeypatch):
+    m = importlib.import_module("_derive_bea_bulk")
+    monkeypatch.setattr(m, "STORE", str(pre_t0 / "clean_full" / "bea"))
+    monkeypatch.setattr(m, "load_deduped_sorted", lambda: pytest.fail("it read the store first"))
+    asked = []
+
+    def refuse(names, bucket, root, permitted=(), concerns=None):
+        asked.append((list(names), os.path.basename(root), list(permitted)))
+        raise SystemExit(2)
+    monkeypatch.setattr(csv_proof, "refuse_missing", refuse)
+    with pytest.raises(SystemExit) as e:
+        m.main()
+    assert e.value.code == 2 and asked == [(["bea"], "clean_full", [])]
 
 
 def test_bea_a_failed_upload_fails_the_run(pre_t0, monkeypatch):

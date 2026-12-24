@@ -21,6 +21,13 @@ A later `read` also says how many series are NEW to it: those catalogued since t
 complete one. `plan` counts, for each source, how the dates move, and the files with no known value
 column (named in DIR/no_value_column.txt): their dates count rows that can be empty. Run `fresh` just
 before the repair is applied: exit 1 means `read` and `plan` again, because a newer file would get an older date.
+
+AN OWED CSV is older than our data, and so are its dates. `plan --leave-out FILE` takes a list of ids (one full public id
+on a line): their rows stand in the plan as "left out by the list", the repair never writes them, and their count for each
+source is in the output, in summary.json and in the receipt of the repair. An id of the list that is no series of this
+plan is named, because it leaves nothing out (not for the sources that this sweep never reads, see below). When their
+CSVs are made: `read` again, and `plan` without the list.
+
 It stops (exit 3) between two pages while a desktop pass runs (logs/local_heavy.lock); run it again to go on.
 
 READ-ONLY on the store and the catalogue: the index is opened mode=ro, never through BlobStore, whose constructor opens
@@ -53,7 +60,7 @@ if ROOT not in sys.path:
 from core import catalog_path, coverage_dates               # noqa: E402
 from core import gen_denylist                               # noqa: E402
 from core.sync_state_d1 import DATA_THROUGH_FROM_D1         # noqa: E402
-from tools.repair_catalogue_dates import HEADER, move, pass_runs  # noqa: E402
+from tools.repair_catalogue_dates import HEADER, LEFT_OUT, move, pass_runs  # noqa: E402
 
 PAGE, BATCH, THREADS = 20_000, 200, 8
 NO_CSV = "no CSV in the store"
@@ -311,7 +318,26 @@ def fresh(a, cat) -> int:
     return 1 if stale else 0
 
 
+def _ids(path: str) -> tuple:
+    """(set of the series ids in the file, sha256 of the file). A file that names nothing is an error, not an empty list."""
+    try:
+        with open(path, "rb") as fh:
+            body = fh.read()
+        lines = [ln.rstrip("\r") for ln in body.decode("utf-8-sig").split("\n")]
+    except (OSError, UnicodeDecodeError) as e:
+        raise SystemExit(f"REFUSING: the list {path} cannot be read ({type(e).__name__})") from None
+    for n, ln in enumerate(lines, 1):
+        if ln and not all(ln.partition(":")):
+            raise SystemExit(f"REFUSING: line {n} of the list {path} is not a full public id (source:series)")
+    ids = {ln for ln in lines if ln}
+    if not ids:
+        raise SystemExit(f"REFUSING: the list {path} is empty")
+    return ids, hashlib.sha256(body).hexdigest()
+
+
 def plan(a, cat) -> int:
+    out_ids, out_sha = _ids(a.leave_out) if a.leave_out is not None else (set(), None)
+    missing = set(out_ids)
     dates, named = _dates_db(a.out), coverage_dates.named_defects()
     today = dt.datetime.now(dt.timezone.utc).date()
     counts, no_column = collections.defaultdict(collections.Counter), collections.Counter()
@@ -332,6 +358,9 @@ def plan(a, cat) -> int:
                 if not column:
                     no_column[sid.split(":", 1)[0]] += 1
                     names.write(sid + "\n")
+                if sid in out_ids:
+                    why = LEFT_OUT
+                    missing.discard(sid)
                 if not why and sid in named:
                     why = coverage_dates.NAMED
                 if not why and (lo, hi) == old[sid]:
@@ -346,8 +375,13 @@ def plan(a, cat) -> int:
     with open(os.path.join(a.out, "plan.tsv"), "rb") as fh:
         sha = hashlib.file_digest(fh, "sha256").hexdigest()
     all_ = sum(counts.values(), collections.Counter())
+    left = {s: c[LEFT_OUT] for s, c in sorted(counts.items()) if c[LEFT_OUT]}
+    ok = _open_series()
+    missing = sorted(s for s in missing if ok(s))
     with open(os.path.join(a.out, "summary.json"), "w", encoding="utf-8") as fh:
         json.dump({"total": all_, "sources": counts, "moves": moved, "date_code_sha256": _code(), "files with no known value column": no_column, "plan_sha256": sha,
+                   "left out": {"count": sum(left.values()), "sources": left, "list_sha256": out_sha,
+                                "in the list but no series of this plan": missing},
                    "made_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                    "catalogue": a.catalog or catalog_path.catalog_path(), "store": a.store}, fh, indent=1, sort_keys=True)
     print(json.dumps(all_, indent=1))
@@ -355,6 +389,10 @@ def plan(a, cat) -> int:
         print(f"  {source}: {dict(c)}")
     print(f"files with no known value column (their dates count empty rows too): {sum(no_column.values()):,} "
           f"{dict(no_column)}\nplan.tsv sha256 {sha}")
+    print(f"{LEFT_OUT}: {sum(left.values()):,} series {left}")
+    if missing:
+        print(f"LOOK: {len(missing):,} ids of the list are no series of this plan, so they leave nothing out: "
+              f"{missing[:20]}{' ... all are in summary.json' if len(missing) > 20 else ''}")
     dates.close()
     if all_["NOT READ"]:
         print(f"NOT COMPLETE: {all_['NOT READ']:,} series were not read; run `read` to its end first")
@@ -370,11 +408,14 @@ def main(argv=None) -> int:
     ap.add_argument("--store", help="default: the store that the origin serves")
     ap.add_argument("--catalog", help="a copy of the catalogue, before T0 only (default: the one of this process)")
     ap.add_argument("--source", action="append", help="read, plan: only this source (repeat it for more)")
+    ap.add_argument("--leave-out", metavar="FILE", help="plan: a file of series ids whose dates stay as they are")
     ap.add_argument("--procs", type=int, default=6)
     ap.add_argument("--budget-mb", type=int, default=2_000, help="bytes of files held at one time, all processes")
     ap.add_argument("--n", type=int, default=20_000)
     ap.add_argument("--seed", type=int, default=20261223)
     a = ap.parse_args(argv)
+    if a.leave_out is not None and a.what != "plan":
+        ap.error("--leave-out is an option of `plan`")
     if a.store is None:
         from updater.blob import SELFHOST_BLOB_ROOT                      # noqa: PLC0415
         a.store = SELFHOST_BLOB_ROOT

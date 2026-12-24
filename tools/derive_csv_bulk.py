@@ -672,9 +672,11 @@ def main() -> int:
                   f"if local is genuinely authoritative for this source "
                   f"(run_location: local).")
             return 2
-    # Also with --allow-stale-mirror: a file that is not here gives no rows, whoever owns the store.
+    # Also with --allow-stale-mirror: a file that is not here gives no rows, whoever owns the store. Only a source whose
+    # store is here (run_location: local) can have no file on R2 at all.
     _absent = [] if a.dry_run or not a.bucket else csv_proof.refuse_missing(
-        [os.path.basename(src_dir)], a.bucket, os.path.join(ROOT, "data", "clean_full"), a.missing_here_ok)
+        [os.path.basename(src_dir)], a.bucket, os.path.join(ROOT, "data", "clean_full"), a.missing_here_ok,
+        local=a.allow_stale_mirror and _ent.get("run_location") == "local")
     paths = sorted(os.path.join(dp, f)
                    for dp, _dn, fs in os.walk(src_dir) for f in fs
                    if f.endswith(".parquet") and not f.endswith("__series.parquet"))
@@ -973,6 +975,7 @@ def main() -> int:
     seen = 0
     uncat = 0
     retired = 0
+    _copy_of: dict = {}              # a dry run: {id under a retired key form: the id of the public series}
     # EVERY key this campaign streamed (derived, or counted uncatalogued: no served CSV), for an exempt source's
     # stamp: it clears an unmapped-keys row only when the row's keys are all here (AR-461 F4).
     _streamed = set() if _exempt else None
@@ -983,7 +986,9 @@ def main() -> int:
     _ca_source: dict = {}            # catalogued CA id -> the store key it was written from
     _renamed_uncat = 0
     for k, rows in _stream(con, paths, qualify=a.qualify_with_shard):
-        if public_form(k, *_forms):
+        if _public := public_form(k, *_forms):
+            if a.dry_run:
+                _copy_of[f"{a.source}:{k}"] = f"{a.source}:{_public}"
             retired += 1                 # a copy under a retired key form (R1725): never a CSV, catalogued or not
             continue
         seen += 1
@@ -1056,8 +1061,14 @@ def main() -> int:
             _none = sorted({r[0] for r in _con.execute("select series_id from series where source_id=?", (a.source,))}
                            - _in_store)
             _con.close()
+            _old = [i for i in _none if i in _copy_of]       # it HAS rows; the campaign writes only the public form
+            _none = [i for i in _none if i not in _copy_of]
             print(f"{len(_none):,} catalogued id(s) have no row in the store and would keep a debt"
                   + "".join(f"\n   NO ROW {i}" for i in _none[:20]), flush=True)
+            if _old:
+                print(f"{len(_old):,} catalogued id(s) name a retired key form. The store has their rows, but no CSV is "
+                      f"written for them, so they would keep a debt until the catalogue does not name them any more"
+                      + "".join(f"\n   RETIRED FORM {i}, the public series is {_copy_of[i]}" for i in _old[:20]), flush=True)
         except Exception as _e:                              # noqa: BLE001 - a rehearsal; the real run refuses
             print(f"the catalogued ids without a store row are NOT KNOWN: the catalogue could not be read "
                   f"({type(_e).__name__})", flush=True)
