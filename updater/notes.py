@@ -24,3 +24,8 @@ FALLBACK_USED_NOTE = "fallback used"
 # the rest, the one that begins it included. It is no failure (base.NON_FAILURE_NOTES); health's rule U does not
 # read such a pass as all-failed; send_digest.rest_lines prints it in the mail. Keep it free of "; ".
 REST_NOTE = "rest note:"
+
+# A segment that starts with this says: the publisher still answers for these tables and does not update them any more.
+# A request for new rows then ends well and brings none, so nothing else shows it. No request failed, so it is no failure
+# (base.NON_FAILURE_NOTES); send_digest.stopped_lines prints it in the mail. Keep it free of "; ".
+STOPPED_NOTE = "stopped note:"
