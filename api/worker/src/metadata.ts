@@ -6,8 +6,9 @@
 //
 // HONEST FIELD POLICY (CONTRACT.md): description_key / description_processing /
 // citation_short / citation_long come from the series-tier metadata pass
-// (Task #5) and DO NOT EXIST in the catalog yet (verified: 0 series carry them).
-// They are therefore OMITTED, never faked. We DO surface the per-series
+// (Task #5), which has not run for every series. A description that the row does
+// not have is OMITTED, never faked. A citation that the row does not have is made
+// from the facts of its source (citation.ts). We DO surface the per-series
 // `description` and producer `citation` strings that some series already carry
 // in metadata JSON, under clearly-named keys, and we never invent obs_count:
 // it requires reading the parquet rows (the R2 path), so it is omitted here and
@@ -20,6 +21,7 @@ import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } f
 import { noValuesDetail } from "./noValues.ts";
 import { json, notFound, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
 import { datesNote } from "./datesNote.ts";
+import { sourceCitation } from "./citation.ts";
 
 interface SeriesMeta {
   citation?: string;
@@ -111,6 +113,8 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
     // producer citation FIRST (CONTRACT.md), library compiled-by appended.
     out.citation_short = meta.citation;
     out.citation_long = `${meta.citation}. Compiled by Elkassabgi Data Library.`;
+  } else {
+    Object.assign(out, sourceCitation(srcRow));
   }
 
   // i18n: serve the source-official localized title when ?lang= was asked for AND

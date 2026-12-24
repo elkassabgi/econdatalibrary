@@ -342,6 +342,9 @@ def test_metadata_description_citation_fallback(store):
             ("bls:FALLBACK_TEST", "bls", "synthetic fallback", "M", "macro",
              "us-public-domain", None,
              json.dumps({"description": "raw desc here", "citation": "Producer X (2026)"})))
+        for source, name, home in (("cite1", "Producer Y", "https://y.example"), ("cite2", "Producer Z", None), ("cite3", " ", "https://x.example")):
+            conn.execute("INSERT INTO source (source_id, name, homepage) VALUES (?,?,?)", (source, name, home))
+            conn.execute("INSERT INTO series (series_id, source_id, title) VALUES (?,?,'t')", (f"{source}:A", source))
         for sid, mark in (("bls:NO_VALUES_1", "withheld"), ("bls:NO_VALUES_2", "not_shown")):
             conn.execute("INSERT INTO series (series_id, source_id, title, start_date, end_date, metadata) "
                          "VALUES (?, 'bls', 't', '2001-12-31', '2020-12-31', ?)", (sid, json.dumps({"no_values": mark})))
@@ -377,6 +380,12 @@ def test_metadata_description_citation_fallback(store):
         assert m["description"] == "raw desc here"
         assert m["citation_short"] == "Producer X (2026)"
         assert m["citation_long"] == "Producer X (2026). Compiled by Elkassabgi Data Library."
+        # No citation in the row: the words of core/build_series_metadata.py, as api/worker/src/citation.ts makes them.
+        end = "Compiled and redistributed by the Elkassabgi Data Library."
+        for sid, short, long in (("cite1:A", "Producer Y.", f"Producer Y. Retrieved from https://y.example. {end}"),
+                                 ("cite2:A", "Producer Z.", f"Producer Z. {end}"), ("cite3:A", None, None)):
+            code, m = _get_json(base, f"/v1/series/{_enc(sid)}.metadata.json")
+            assert (code, m.get("citation_short"), m.get("citation_long")) == (200, short, long)
         # A row that says "the publisher shows no number": the same answers as api/worker/src/noValues.ts.
         # The publisher is named for bea only. The control is the unmarked row of the same source above.
         for sid, sentence in (("bls:NO_VALUES_1", "The publisher withholds all values of this series"),
