@@ -906,6 +906,18 @@ def launcher_watchdog_lines(beat, now) -> list:
     return out + [""]
 
 
+def list_renewal_lines(beat, now) -> list:
+    """Tables that a publisher has and we do not (updater/list_renewal.py mail_lines holds the text). [] without a beat:
+    the publisher-notice section names an unreadable one. Never raises."""
+    if not isinstance(beat, dict) or "unreadable" in beat:
+        return []
+    try:
+        from updater.list_renewal import mail_lines                       # noqa: PLC0415
+        return mail_lines(beat.get("list_renewal"), now)
+    except Exception as e:                                                # noqa: BLE001 - a section, not the run
+        return [f"  publishers' lists: could not be rendered ({type(e).__name__}), new tables are unknown (ATTENTION)", ""]
+
+
 FALLBACK_ROUTE_HEAD = ("  ran on a fallback route - the NEWEST RECORDED pass of each unit below says so. The time is "
                        "that pass's own (UTC): it is a pass of this mail's run only if that time is inside this run.")
 # runs rows that record no pass of the unit's fetcher: orchestrate writes `locked` when another run holds the
@@ -1448,6 +1460,9 @@ def main() -> None:
     # LAUNCHER WATCHDOG (2026-11-12): the same beat, its GAVE-UP / CANNOT TELL / stale-look / pinned-hash lines
     _lwatch = launcher_watchdog_lines(_beat, dt.datetime.now(dt.timezone.utc))
     lines += _lwatch
+    # LISTS OF THE PUBLISHERS (2026-12-24): tables that they have and we do not, and how old each list is
+    _lists = list_renewal_lines(_beat, dt.datetime.now(dt.timezone.utc))
+    lines += _lists
     if _fbroute:
         lines += _fbroute
     lines += _noconn                            # [] when every publisher takes the connection
@@ -1557,6 +1572,9 @@ def main() -> None:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _fbroute if l.strip()))
     if _noconn:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _noconn if l.strip()))
+    if _lists:                                  # the same lines as the text body
+        notes_html += _note("<br>".join(f"<b style='color:{red};'>{esc(l.strip())}</b>" if "(ATTENTION)" in l
+                                        else esc(l.strip()) for l in _lists if l.strip()))
     if _rest:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _rest if l.strip()))
 
