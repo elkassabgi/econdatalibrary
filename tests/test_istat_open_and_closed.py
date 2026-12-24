@@ -99,6 +99,7 @@ def rig(tmp_path, monkeypatch):
                  ("_conn_streak", 0), ("_RESIDENT", False), ("_REQ_TIMEOUT", m.TIMEOUT)):
         monkeypatch.setattr(m, k, v)
     monkeypatch.setattr(_istat_pacer, "_TEST_OVERRIDE", Recorder(clock, events, 16.0))
+    monkeypatch.setattr(m, "_GAPS", [])             # a test that replaces pull_flow must not see the gaps of another
 
     class Rig:
         pass
@@ -295,6 +296,22 @@ def test_a_first_try_with_a_hanging_last_window_writes_no_file(rig):
     assert not (rig.out / "1_1_A.parquet").exists() and rig.tries()["1_1_A"]["n"] == 1
     assert rig.run() == "done"
     assert (rig.out / "1_1_A.parquet").exists() and len(tried) == 2
+
+
+@pytest.mark.parametrize("status, written", [("timeout", False), ("http500", True)])
+def test_the_open_window_before_1960_says_why_it_gave_nothing(rig, status, written):
+    """It cannot be asked by year. Its gap had a text of its own, so the short first try did not see that it hung."""
+    rig.server(["1_1_A"])
+
+    def slices(fid, key_path="", start=None, end=None, max_size=0):
+        if start is None:
+            return [], [], [], status, "h"
+        return ["K"], [m.dt.date(int(start), 12, 31)], [1.0], "ok", "h"
+    rig.mp.setattr(m, "fetch_slice", slices)
+    assert rig.run() == "done"
+    assert (rig.out / "1_1_A.parquet").exists() is written
+    if written:
+        assert json.loads((rig.out / m.GAPS_FILE).read_text())["1_1_A"]["windows"] == ["pre-1959: http500"]
 
 
 def test_a_first_try_with_a_refused_window_writes_its_file(rig):

@@ -772,7 +772,7 @@ def pull_flow(flow: dict, max_size: int = MAX_SIZE
             if st == "toobig":
                 any_toobig = True
             log(f"      decade {label}: {st} -> per-year fallback")
-            failed_decades.append((s, e))
+            failed_decades.append((s, e, st))
         else:
             log(f"      decade {label}: {st} (skip)")
             _gap(label, st)
@@ -792,11 +792,11 @@ def pull_flow(flow: dict, max_size: int = MAX_SIZE
     #    sometimes succeed where a whole decade 500s, so this is worth trying
     #    even for non-size errors -- but we stop a decade early once it's clear
     #    every year returns the same hard error and no dimension split is possible.
-    for s, e in failed_decades:
+    for s, e, why in failed_decades:
         if s is None:
             # open-ended pre-1960 chunk that 500s -> can't year-slice unboundedly
             decade_hard_fail = "pre-1960 chunk unretrievable"
-            _gap(f"pre-{e}", "no answer")
+            _gap(f"pre-{e}", why)
             continue
         y0, y1 = int(s), int(e)
         decade_year_ok = False
