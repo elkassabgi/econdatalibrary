@@ -653,8 +653,8 @@ def run(store, baseline, entries, withheld, *, now=None, acks=(), sources=None, 
     now = now or datetime.now(timezone.utc)
     stamp, today, t0 = now.isoformat(timespec="seconds"), now.date().isoformat(), time.monotonic()
     if withheld is None:
-        return baseline, {"version": VERSION, "generated_utc": stamp, "sources": {}, "red": [], "not_measured": [],
-                          "stopped": "the list of the sources that must not be named could not be read"}
+        return baseline, {"version": VERSION, "generated_utc": stamp, "run_id": this_run(), "sources": {}, "red": [],
+                          "not_measured": [], "stopped": "the list of the sources that must not be named could not be read"}
     first = not baseline
     base = {"version": VERSION, "files": dict((baseline or {}).get("files", {})),
             "sources": dict((baseline or {}).get("sources", {})), "acks": dict((baseline or {}).get("acks", {}))}
