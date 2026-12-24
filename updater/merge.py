@@ -29,6 +29,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from . import blob as fsblob
+from . import unrecorded
 from .errors import DefinitiveError
 
 DEDUP_KEYS = ("series_key", "obs_date")
@@ -200,6 +201,19 @@ def change_report() -> dict:
     merges        number of merges that were written."""
     with _CHANGES_LOCK:
         return {k: set(v) if isinstance(v, set) else v for k, v in _CHANGES.items()}
+
+
+def _what_changes(final, keys, old_rows) -> "dict | None":
+    """The counted change of the file that is about to be written, for unrecorded.before_write; None = not known. In a new
+    file every series is new."""
+    if old_rows:
+        return getattr(_TLS, "pending", None)
+    if not keys or keys[0] not in final.column_names:
+        return None
+    names = pc.unique(final.column(keys[0]))
+    if len(names) > unrecorded.NAMES_MAX:
+        return None
+    return {"all_named": True, "revised_rows": 0, "revised": set(), "added": {k for k in names.to_pylist() if k is not None}}
 
 
 def _commit_changes() -> None:
@@ -651,9 +665,14 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
     changed: "dict | None" = {} if report_changed_keys else None
     if blob is None:
         # Local filesystem — the original code path, byte-identical behavior.
-        old_rows = fsblob.row_count(out_path)
-        existing = (fsblob.read_table(out_path)
-                    if mode == "merge" and fsblob.exists(out_path) else None)
+        old_rows = fsblob.stored_rows(out_path)               # raises for a file that cannot be read
+        try:
+            existing = (fsblob.read_table(out_path)
+                        if mode == "merge" and fsblob.exists(out_path) else None)
+        except Exception as e:                               # noqa: BLE001
+            if fsblob.is_damage(e, out_path):                # the footer is good and the data is not
+                raise fsblob.note_unreadable(out_path, e) from e
+            raise
     else:
         # Blob handle: one GET serves both the never-shrink baseline and the merge
         # base (an R2 GET is the expensive step — never fetch the object twice).
@@ -690,6 +709,7 @@ def merge_and_write(out_path, new_table, *, mode="merge", dedup_keys=DEDUP_KEYS,
     _report_impossible_dates(final, out_path)
 
     final = _sort(final, dedup_keys)
+    unrecorded.before_write(out_path, _what_changes(final, dedup_keys, old_rows))
     if blob is None:
         fsblob.write_table_atomic(out_path, final)
     else:
@@ -974,8 +994,13 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
     try:
         cols = new_cols
         if local_src is not None:
-            old_rows = pq.read_metadata(local_src).num_rows
-            ex_schema = pq.read_schema(local_src)
+            try:
+                old_rows = pq.read_metadata(local_src).num_rows
+                ex_schema = pq.read_schema(local_src)
+            except Exception as e:                           # noqa: BLE001
+                if fsblob.is_damage(e, local_src):
+                    raise fsblob.note_unreadable(out_path, e) from e
+                raise
             order = list(ex_schema.names)
             missing = [c for c in order if c not in cols]
             if missing:
@@ -1098,6 +1123,7 @@ def merge_and_write_bounded(out_path, new_table=None, *, new_path=None, dedup_ke
             pq.write_table(out_schema.empty_table(), tmp, compression="zstd")
         if imp[0]:
             _announce_impossible(imp[0], n_out, imp[1], imp[2], out_path)
+        unrecorded.before_write(out_path, getattr(_TLS, "pending", None) if old_rows else None)
         fsblob.commit_local_file(tmp, out_path)
         published = True
         _commit_changes()

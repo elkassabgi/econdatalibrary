@@ -856,6 +856,7 @@ def _kinds() -> tuple:
                   flush=True)
             _unhomed = []
         _KINDS_CACHE.extend((
+            ("DAMAGED", 0, _re.compile(_DAMAGE_WORDS)),
             ("SCHEMA", 0, _re.compile(r"returned 200 but parsed 0 rows", _re.I)),
             ("SHRINK", 1, _re.compile(r"refusing shrink", _re.I)),
             ("MIGRATE", 2, _re.compile(r"migration has not completed", _re.I)),
@@ -865,6 +866,25 @@ def _kinds() -> tuple:
             ("BUDGET", 9, _re.compile(r"deferred by budget", _re.I)),
         ))
     return tuple(_KINDS_CACHE)
+
+
+# updater/notes.py STORE_UNREADABLE_NOTE, written out here: this report must name a damaged file also on a morning when
+# notes.py cannot be imported (tests/test_store_file_damage.py holds the two together).
+_DAMAGE_WORDS = "STORE FILE UNREADABLE"
+
+
+def store_damage_lines(rows) -> list:
+    """Sentences for the files of our store that the last pass of a source could not read; [] when there are none. A box of
+    its own, because no later pass repairs such a file and the row in the list shows 72 characters."""
+    out = []
+    for r in rows:
+        text = str(r[4] or "")
+        if _DAMAGE_WORDS in text:
+            out.append(f"{r[0]}: {text[text.index(_DAMAGE_WORDS):].split(';')[0][:400]}")
+    if out:
+        out.insert(0, "OUR OWN STORE HAS A FILE THAT CANNOT BE READ. No pass repairs it: put the file back from the backup "
+                      "copy, then run the source.")
+    return out
 
 
 def kind_of(err) -> tuple:
@@ -1312,7 +1332,14 @@ def main() -> None:
         warn = [r for r in warn if r[0] in _live_ids]
         bad = [r for r in bad if r[0] in _live_ids]
 
-    healthy = run_status.lower() == "success" and not bad and state_err is None
+    _damage = store_damage_lines(warn + bad)
+    try:
+        from updater.unrecorded import mail_lines                     # noqa: PLC0415
+        _unbooked, _unread = mail_lines(STATE)
+        _damage, _csvq = _damage + _unbooked, _unread + _csvq
+    except Exception as _ue:                                          # noqa: BLE001
+        _csvq = [f"  notes of passes that ended early: could not be read ({type(_ue).__name__})", ""] + _csvq
+    healthy = run_status.lower() == "success" and not bad and state_err is None and not _damage
 
     feed = "https://econdl-api.elkassabgi.workers.dev/v1/last-updates"
     runlog = f"https://github.com/elkassabgi/econdatalibrary/actions/runs/{run_id}"
@@ -1357,7 +1384,8 @@ def main() -> None:
     if clock is None and not calm_off:
         calm_off = "the scheduler's retry clock could not be loaded"
     _not_calm = {r[0] for r in warn
-                 if not is_in_progress(r[0], r[1], late_mark(r[0], r[5]), r[5], cadence.get(r[0], ""),
+                 if _DAMAGE_WORDS in str(r[4] or "")
+                 or not is_in_progress(r[0], r[1], late_mark(r[0], r[5]), r[5], cadence.get(r[0], ""),
                                        rotating, verdict_time, clock, _now)}
     progress = [r for r in warn if r[0] not in _not_calm]
     # COMPUTED ONCE, rendered in BOTH bodies: the calm list is off when the gate's verdict cannot be used.
@@ -1400,6 +1428,8 @@ def main() -> None:
         lines.append(f"  !! {r[0]:20} {kind_of(r[4])[1]:8} {r[1]:15} tried={tried_age(r[5]):>8}{late_mark(r[0], r[5]):<13}{stuck_mark(r[0])}  err={str(r[4] or '')[:72]}")
     if attention or bad:
         lines.append("")
+    if _damage:
+        lines += ["  !! " + s for s in _damage] + [""]
     if _dcrash:                                 # directly below the attention rows
         lines += ["  " + s for s in _dcrash] + [""]
     if _never:
@@ -1505,15 +1535,17 @@ def main() -> None:
                 f'color:{grey};line-height:1.5;">{text}</div>')
 
     # The same sentences as the text body, at the top of the report: above the counts.
-    def warn_box(said) -> str:
+    def warn_box(said, edge=None) -> str:
         return (f'<div style="margin:0 0 14px;padding:10px 12px;background:#fffbeb;'
-                f'border:1px solid #fde68a;border-left:4px solid {amber};border-radius:6px;'
+                f'border:1px solid #fde68a;border-left:4px solid {edge or amber};border-radius:6px;'
                 f'font-size:13.5px;color:#111827;line-height:1.55;">'
                 + "<br>".join(esc(s) for s in said) + "</div>")
 
     not_saved_html = ""
     if not_saved:
         not_saved_html = warn_box(not_saved)
+    if _damage:
+        not_saved_html += warn_box(_damage, red)
     if _dcrash:                                 # its own box, above the counts too
         not_saved_html += warn_box(_dcrash)
 

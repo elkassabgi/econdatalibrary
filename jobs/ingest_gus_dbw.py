@@ -903,6 +903,8 @@ def main():
             tmp = final + ".tmp"
             try:
                 pq.write_table(tbl, tmp, compression="zstd")
+                from core.atomic import to_disk  # noqa: PLC0415
+                to_disk(tmp)
                 os.replace(tmp, final)
             finally:
                 if os.path.exists(tmp):

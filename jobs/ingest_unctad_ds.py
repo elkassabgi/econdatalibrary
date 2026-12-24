@@ -772,6 +772,8 @@ def facts_csv_chunked(ds_name: str, select: str, cid: str, key: str, meta: dict,
                         window.record(time.time() - _t)
                 with open(sp + ".tmp", "w", encoding="utf-8") as fh:
                     fh.write(text)
+                from core.atomic import to_disk  # noqa: PLC0415
+                to_disk(sp + ".tmp")
                 os.replace(sp + ".tmp", sp)
                 out.append(text if window is None else SpillRef(sp))
             except (FactsSizeCap, FactsUnreachable) as split_err:

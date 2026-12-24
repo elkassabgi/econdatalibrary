@@ -23,7 +23,7 @@ import os
 import sqlite3
 import uuid
 
-from ... import blob, config
+from ... import blob, config, unrecorded
 from ...errors import DefinitiveError, TransientError
 from ..base import Result
 from ._common import finalize
@@ -49,6 +49,7 @@ class CsvPending:
 
     def __init__(self, out_dir: str, source: str, versions: "dict | None" = None, save_versions=None, path_of=None):
         self.path, self.source = os.path.join(out_dir, FILE), source
+        unrecorded.own_mark()                  # this file holds the debt: no second note of it
         self.versions, self.save_versions, self.path_of = versions, save_versions, path_of
         self.parts: dict = {}                  # {part: (version, info)}: stored, CSV step not known to be finished
         self.owed: set = set()                 # those of an earlier pass, not replaced again in this one

@@ -271,6 +271,8 @@ def process_one(ds, dry=False):
 
     tmp = out_path + ".tmp"
     pq.write_table(tbl, tmp, compression="zstd")
+    from core.atomic import to_disk  # noqa: PLC0415
+    to_disk(tmp)
     os.replace(tmp, out_path)
     status = "full" if rows >= expected else "short"
     append_manifest({"id": iid, "status": status, "rows": rows, "n_series": nser,

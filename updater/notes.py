@@ -28,6 +28,10 @@ TABLES_GONE_NOTE = "served tables gone from the publisher's file"
 # read such a pass as all-failed; send_digest.rest_lines prints it in the mail. Keep it free of "; ".
 REST_NOTE = "rest note:"
 
+# A unit error that holds these words names files of OUR store that cannot be read (blob.note_unreadable). Nothing repairs
+# such a file by itself, so send_digest.store_damage_lines puts them in a box of their own.
+STORE_UNREADABLE_NOTE = "STORE FILE UNREADABLE"
+
 # A segment that starts with this says: the publisher still answers for these tables and does not update them any more.
 # A request for new rows then ends well and brings none, so nothing else shows it. No request failed, so it is no failure
 # (base.NON_FAILURE_NOTES); send_digest.stopped_lines prints it in the mail. Keep it free of "; ".

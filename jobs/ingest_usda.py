@@ -658,6 +658,9 @@ def _build_cube(grp, path):
         "input": inp, "verified": True, "rows": n, "malformed": bad, "parts": names,
         "min_date": mn, "max_date": mx,
         "built_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    from core.atomic import to_disk  # noqa: PLC0415
+    for part in parts:                          # the mark below must never stand for parts that are not there
+        to_disk(part)
     open(os.path.join(new, DONE_FILE), "w").close()        # committed: the next rename publishes
     return n, bad, mn, mx
 
