@@ -2906,6 +2906,7 @@ sources:
   # unctad_ictgoods (`git show 8443d9ba8:.github/workflows/updater-heavy.yml` has the list); run
   # tools/gen_freshness_classes.py; delete tests/test_imf_pause.py and the IMF lines of the freshness tests; then
   # deploy the worker and the site. If the answer sets a rate or volume limit, build that first.
+  # imf_gfssoo_direct starts again only after its key-form fold (tools/fold_imf_key_form.py refuses after a new pull).
   # A start by hand is refused (updater/run.py); --allow-paused <source_id> is the owner's decision.
   # Before the pause: live: true.
   paused: updates are on hold until the IMF confirms its terms for automatic downloads
