@@ -5,7 +5,10 @@ schema (series_key, obs_date, value) where series_key = 'WDI:{IndicatorCode}:{Co
 (e.g. WDI:NY.GDP.MKTP.CD:USA) and obs_date is the Dec-31 annual stamp. This MUST match the
 existing on-disk format so merges EXTEND each series rather than duplicating it.
 
-Why extend_by_date (not the bulk zip): the World Bank v2 JSON API exposes a native
+TWO WAYS (2026-12-24). First the whole database from the one bulk file, when its date moved (see BULK_URL): only this brings
+the corrections of old years. If the file does not come, the newest years by the API, as described here; the pass is partial.
+
+The API way: the World Bank v2 JSON API exposes a native
 server-side `date=YYYY:YYYY` filter on the per-indicator endpoint
 (`/v2/country/all/indicator/{code}?date=2024:2026`). So instead of re-downloading the
 whole WDI_CSV.zip and rebuilding ~8.9M rows, we read max(obs_date) from the existing
@@ -32,12 +35,17 @@ Honest-status contract (Tally + finalize):
     the existing parquet untouched; this module only ever fixes STATUS, never loses data.
 """
 from __future__ import annotations
+import csv
 import datetime as dt
+import io
 import os
+import tempfile
 import time
+import zipfile
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 import requests
 
 from ... import config, blob, merge
@@ -45,6 +53,7 @@ from ..base import Result
 from ._common import (SWEEP_DAYS, Deadline, HeldKeys, RotationCycle, Tally, finalize, load_rotation,
                       rotate_after, save_rotation, sane_since)
 from ._vintage import UA
+from ._whole import WholeRecord
 
 SOURCE = "worldbank_wdi"
 BASE = "https://api.worldbank.org/v2"
@@ -60,6 +69,121 @@ LOOKBACK_YEARS = 2           # re-pull this many stored years to absorb back-rev
 # Floor the window so a fresh/empty parquet still pulls a sensible recent tail rather
 # than the whole 1960- history (which would be the bulk path, not a date-tail).
 DEFAULT_WINDOW_YEARS = 6
+# THE WHOLE DATABASE IN ONE FILE, WHEN ITS DATE MOVES (2026-12-24). The window is the newest years only, so a correction of an
+# older year never came: in 3 indicators 11,762 of 42,401 stored values were not the World Bank's, 3,081 by more than 1 %,
+# back to 1960. The World Bank gives the whole database as one file (about 280 MB). Its Last-Modified is read first; if it is
+# the date of the file that we merged last, nothing is read. If the file does not come, the window is asked as before.
+BULK_URL = "https://databank.worldbank.org/data/download/WDI_CSV.zip"
+BULK, BULK_MEMBER = "WDI_CSV.zip", "WDICSV.csv"
+BULK_DAYS = 400                      # read it again after this time also without a new date
+BULK_TRIES = 3
+BULK_MIN_SHARE = 0.9                 # of the rows that we hold; a file with fewer is not merged
+BULK_CHUNK = 500_000
+
+
+class BulkFault(Exception):
+    """The one file did not come, or it is not what we expect. Nothing was merged."""
+
+
+def _get_bulk(seen: str | None, dest: str) -> str | None:
+    """The file into `dest` -> its Last-Modified; None when that is `seen` (nothing is read then)."""
+    for attempt in range(BULK_TRIES):
+        try:
+            with requests.get(BULK_URL, headers=UA, stream=True, timeout=(30, 300)) as r:
+                if r.status_code != 200:
+                    raise BulkFault(f"HTTP {r.status_code}")
+                mark = r.headers.get("Last-Modified")
+                if not mark:
+                    raise BulkFault("the answer has no Last-Modified")
+                if mark == seen:
+                    return None
+                n = 0
+                with open(dest, "wb") as f:
+                    for part in r.iter_content(1 << 20):
+                        n += f.write(part)
+                size = int(r.headers.get("Content-Length") or n)
+                if n != size:
+                    raise requests.ConnectionError(f"{n:,} of {size:,} bytes came")
+                return mark
+        except requests.RequestException as e:
+            if attempt == BULK_TRIES - 1:
+                raise BulkFault(f"{type(e).__name__}: {str(e)[:120]}") from e
+            time.sleep(10 * (attempt + 1))
+
+
+def _bulk_to_parquet(zip_path: str, out_path: str) -> tuple[int, set]:
+    """The file as rows of our store -> (number of rows, all indicator codes in it, also those without a value)."""
+    schema = pa.schema([("series_key", pa.string()), ("obs_date", pa.date32()), ("value", pa.float64())])
+    total, codes, cols = 0, set(), ([], [], [])
+    try:
+        with zipfile.ZipFile(zip_path) as z, z.open(BULK_MEMBER) as raw, pq.ParquetWriter(out_path, schema) as w:
+            lines = csv.reader(io.TextIOWrapper(raw, "utf-8-sig", newline=""))
+            head = next(lines)
+            area, code = head.index("Country Code"), head.index("Indicator Code")
+            years = [(i, dt.date(int(h), 12, 31)) for i, h in enumerate(head) if len(h) == 4 and h.isdigit()]
+            if not years:
+                raise BulkFault("no year columns")
+
+            def flush():
+                nonlocal total
+                w.write_table(pa.table(list(cols), schema=schema))
+                total += len(cols[0])
+                for c in cols:
+                    c.clear()
+            for row in lines:
+                if not row:
+                    continue
+                if len(row) < len(head):
+                    raise BulkFault(f"a line with {len(row)} of {len(head)} columns")
+                codes.add(row[code])
+                key = f"WDI:{row[code]}:{row[area]}"
+                for i, day in years:
+                    if row[i]:
+                        cols[0].append(key)
+                        cols[1].append(day)
+                        cols[2].append(float(row[i]))
+                if len(cols[0]) >= BULK_CHUNK:
+                    flush()
+            flush()
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, KeyError, ValueError, StopIteration, EOFError, UnicodeDecodeError) as e:
+        raise BulkFault(f"not readable: {type(e).__name__}: {str(e)[:120]}") from e
+    return total, codes
+
+
+def _from_bulk(out_dir: str, path: str, tally: Tally) -> Result:
+    """The whole pass from the one file. Raises BulkFault before anything is merged."""
+    rec = WholeRecord(out_dir, BULK_DAYS)
+    if rec.fault:
+        raise BulkFault(rec.fault)
+    before = blob.row_count(path)
+    seen = None if rec.due(BULK) else rec.items[BULK].get("mark")
+    with tempfile.TemporaryDirectory(dir=out_dir, prefix="_bulk_", ignore_cleanup_errors=True) as tmp:
+        mark = _get_bulk(seen, os.path.join(tmp, BULK))
+        if mark is None:
+            tally.not_listed(SOURCE, rec.items[BULK].get("gone") or [])
+            tally.empty_unit(f"{BULK} is still the file of {seen}")
+            last = _stored_max_year(path)
+            return finalize(tally, before, f"{last}-12-31" if last else None, source=SOURCE, merged_rows=0)
+        rows = os.path.join(tmp, "rows.parquet")
+        n_new, codes = _bulk_to_parquet(os.path.join(tmp, BULK), rows)
+        if n_new < BULK_MIN_SHARE * before or not n_new:
+            raise BulkFault(f"{n_new:,} rows in the file, {before:,} in the store")
+        print(f"[{SOURCE}] {BULK} of {mark}: {n_new:,} values, {len(codes):,} indicators", flush=True)
+        held = HeldKeys(path, 2).all()
+        n, last, changed = merge.merge_and_write_bounded(path, new_path=rows, dedup_keys=DEDUP, report_changed_keys=True,
+                                                         changed_keys_cap=n_new)
+    gone = sorted(p.split(":", 1)[1] for p in held if p.startswith("WDI:") and p.split(":", 1)[1] not in codes)
+    rec.book([BULK], mark, gone=gone)
+    tally.not_listed(SOURCE, gone)
+    if n > before:
+        tally.added_unit(n - before, BULK)
+    elif changed:
+        tally.revised_unit(BULK)                 # else the pass reads no_change and no CSV is made
+    else:
+        tally.empty_unit(BULK)
+    res = finalize(tally, n, last, source=SOURCE)
+    res.changed_keys = _by_indicator(changed.items())
+    return res
 
 
 def _get_json(url, params, retries=4):
@@ -259,20 +383,42 @@ def _series_maxes(tbl):
     out = {}
     if tbl.num_rows == 0:
         return out
-    for k, d in zip(tbl.column("series_key").to_pylist(), tbl.column("obs_date").to_pylist()):
-        if d is None:
+    return _by_indicator((k, d and d.isoformat()) for k, d in
+                         zip(tbl.column("series_key").to_pylist(), tbl.column("obs_date").to_pylist()))
+
+
+def _by_indicator(pairs) -> dict:
+    """{indicator: newest ISO date} of (store key, ISO date)."""
+    out = {}
+    for k, d in pairs:
+        if d is None or k is None:
             continue
         parts = k.split(":")
         ind = parts[1] if len(parts) == 3 and parts[0] == "WDI" else k
         if ind not in out or d > out[ind]:
             out[ind] = d
-    return {k: v.isoformat() for k, v in out.items()}
+    return out
 
 
 def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "worldbank_wdi.parquet")
+    try:
+        return _from_bulk(out_dir, path, Tally())
+    except BulkFault as e:
+        fault = f"{BULK} not merged ({e}): only the newest years were asked"
+    print(f"[{SOURCE}] {fault}", flush=True)
+    res = _from_api(out_dir, path, since)
+    if res.status in ("ok", "no_change"):            # the old years are still owed
+        res.status, res.error = "partial", fault
+    else:
+        res.error = f"{fault}; {res.error}"
+    return res
+
+
+def _from_api(out_dir, path, since) -> Result:
+    """The newest years, indicator by indicator: the way when the one file does not come."""
     before = blob.row_count(path)
     tally = Tally()
 
