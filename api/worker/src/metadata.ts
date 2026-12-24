@@ -18,6 +18,7 @@
 import type { Env, SeriesRow, SourceRow, LicenseRow, LastUpdateRow } from "./types.ts";
 import { closingNote, unknownOrReplaced } from "./replacedIds.ts";
 import { seriesNote, seriesWarning } from "./sourceNotices.ts";
+import { standing } from "./standing.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE, UNIT_STATE_FOR_SOURCE } from "./sql.ts";
 import { noValuesDetail } from "./noValues.ts";
 import { json, licenseBlock, sourceOf, localizedTitle, dbForSeries } from "./util.ts";
@@ -90,6 +91,10 @@ export async function handleMetadata(seriesId: string, env: Env, lang = "en"): P
   Object.assign(out, seriesWarning(seriesId), seriesNote(seriesId)); // while a repair is not live; no field for every other series
   const closing = await closingNote(seriesId, env);                 // an old id beside its new ones; asks nothing for other ids
   if (closing.data_note) Object.assign(out, closing, { data_note: [out.data_note, closing.data_note].filter(Boolean).join(" ") });
+
+  const still = await standing(seriesId, series.end_date, env);     // the publisher's file of today has no numbers for it; {} for the others
+  if (still.data_note) still.data_note = [out.data_note, still.data_note].filter(Boolean).join(" ");
+  Object.assign(out, still);
 
   // Human-context fields (CONTRACT.md v1.1 pin, byte-for-byte with the dev shim).
   // Prefer the series-tier metadata pass (Task #5) keys verbatim when present;

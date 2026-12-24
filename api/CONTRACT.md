@@ -214,6 +214,13 @@ bundle). A client that reads only `data_warning` of `/v1/sources` does not see a
 in the comment header (`Note:`) and in the response header `x-econdl-data-note`. `/v1/sources` says it as `series_notes: [{series, note}]`, the
 `econdl:provenance` of a bundle as `series_notes: [{series_id, mark}]`. It is no fault of the data and never stands in `data_warning`.
 
+**A series that stands still** (since 2026-12-24, the `fao_*` sources): the publisher's file of today has no numbers for it. `metadata.json` then
+says it in `data_note`, with the date of that file and of the last file that had the series, and `last_updated` is that last date, `null`
+when we do not know it (for every other series without a date of its own it is the last good pass of the source). When its numbers go on in
+another series, which the numbers of at least three years must prove, `new_ids` names it. The `.csv` has the same text in the comment header
+(`Note:`), but no response header. The same place says from which year on the numbers are projections by the publisher
+(`api/worker/src/standing.ts`, `updater/standing.py`).
+
 ### `GET /v1/catalog`  (search + browse)
 Params: `q=` (FTS5 over title/geography), `source=`, `limit=` (default 50, max 500),
 `offset=`. Returns `{total, limit, offset, results:[{series_id,source,title,frequency,

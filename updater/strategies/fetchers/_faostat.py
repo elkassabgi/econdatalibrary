@@ -40,8 +40,8 @@ import zipfile
 
 import pyarrow as pa
 
-from ... import blob, config, merge
-from ...errors import TransientError
+from ... import blob, config, merge, standing
+from ...errors import TransientError, raise_if_unit_timeout
 from ..base import NO_STAMP, Result, stamped
 from ._common import Tally, finalize
 
@@ -163,6 +163,81 @@ def label_faults(seen: dict, labels: dict, cols: list, built: set, known: set) -
     return out + [f"the filter kept no row of element {x}" for x in sorted({p[0] for p in seen.keys() & public} - have)]
 
 
+def _by_series(keys, years, vals, wanted) -> dict:
+    """{key: {year: number}} for the wanted keys."""
+    out: dict = {}
+    for k, y, v in zip(keys, years, vals):
+        if k in wanted:
+            out.setdefault(k, {})[y] = v
+    return out
+
+
+def _stored(path: str, keys: set) -> dict:
+    """The same from our store."""
+    import pyarrow.compute as pc                                   # noqa: PLC0415
+    t = blob.read_table(path, columns=["series_key", "obs_date", "value"])
+    t = t.filter(pc.and_(pc.is_in(t.column("series_key"), pa.array(sorted(keys), pa.string())), pc.is_valid(t.column("value"))))
+    return _by_series(t.column("series_key").to_pylist(), pc.year(t.column("obs_date")).to_pylist(), t.column("value").to_pylist(), keys)
+
+
+def _parts(key: str, cols: list) -> dict:
+    return dict(zip(cols, key.split(":", 1)[1].split(".")))
+
+
+def _goes_on(cfg: dict, source_id: str, known: set, path: str, file_rows: tuple):
+    """ids -> {id: (the public id of the series in which its numbers go on, times)}. The pairs of codes stand in the map ("successors",
+    from FAO's own code lists, a person puts them there); the numbers must prove each series (standing.proved), and the new series
+    must be public."""
+    cols, prefix = cfg["key_columns"], cfg["key_prefix"]
+
+    def look(gone) -> dict:
+        want = []                                                   # (old id, the new one as a key of this file, its public id, times)
+        for rule in cfg.get("successors") or []:
+            other = rule.get("source")
+            to, there = (load(other), _catalog_ids(other)) if other else (cfg, known)
+            for k in gone:
+                p = _parts(k, cols)
+                if len(p) == len(cols) and all(p[c] == a for c, a in rule["from"].items()):
+                    p.update(rule["to"])
+                    public = f"{to['key_prefix']}:" + ".".join(p[c] for c in to["key_columns"])
+                    if public in there:
+                        want.append((k, f"{prefix}:" + ".".join(p[c] for c in cols), f"{other or source_id}:{public}", rule.get("times", 1)))
+        if not want:
+            return {}
+        old, new = _stored(path, {w[0] for w in want}), _by_series(*file_rows, {w[1] for w in want})
+        return {k: (public, times) for k, key, public, times in want if standing.proved(old.get(k, {}), new.get(key, {}), times)}
+    return look
+
+
+def _could_follow(cfg: dict, path: str, file_rows: tuple):
+    """ids -> {id: "<codes> -> <codes>"}: another series of the same area in FAO's file with the same numbers, or with our numbers times one
+    constant. A candidate for a person, never a public text."""
+    cols = cfg["key_columns"]
+
+    def look(ids) -> dict:
+        if not ids:
+            return {}
+        areas = {_parts(k, cols).get("Area Code") for k in ids}
+        near = {k for k in set(file_rows[0]) if _parts(k, cols).get("Area Code") in areas}
+        old, new, out = _stored(path, set(ids)), _by_series(*file_rows, near), {}
+        by_area: dict = {}
+        for k, x in new.items():
+            by_area.setdefault(_parts(k, cols)["Area Code"], []).append((k, x))
+        for k in ids:
+            a, best = _parts(k, cols), None
+            for key, x in by_area.get(a.get("Area Code"), ()):
+                r = standing.ratio(old.get(k, {}), x)
+                b = _parts(key, cols)
+                rank = (r != 1, sum(a[c] != b[c] for c in cols))    # the same numbers first, then the fewest other codes
+                if r is not None and (best is None or rank < best[0]):
+                    best = (rank, ", ".join(f"{c.removesuffix(' Code')} {a[c]} -> {b[c]}" for c in cols if a[c] != b[c])
+                            + ("" if r == 1 else f", our number times {r:.4g}"))
+            if best:
+                out[k] = best[1]
+        return out
+    return look
+
+
 def run(source_id: str) -> Result:
     cfg = load(source_id)
     code, cols = cfg["code"], cfg["key_columns"]
@@ -218,6 +293,8 @@ def run(source_id: str) -> Result:
 
     keys, dates, vals = [], [], []
     n_bad = 0
+    edition = str(e.get("DateUpdate") or "")[:10]
+    later: set = set()                  # the flags of the numbers for years after the edition: FAO marks a forecast with "F"
     seen: dict = {}                     # (element, item) -> the labels of its rows in FAO's file
     other: set = set()                  # the series of the rows that the filter leaves out
     for row in rd:
@@ -237,6 +314,8 @@ def run(source_id: str) -> Result:
             n_bad += 1
             continue
         yr = int(y[:4])
+        if edition[:4].isdigit() and yr > int(edition[:4]):
+            later.add((row.get("Flag") or "").strip())
         keys.append(f"{prefix}:" + ".".join((row.get(c) or "").strip() for c in cols))
         dates.append(dt.date(yr, 1, 1) if conv == "start" else dt.date(yr, 12, 31))
         vals.append(fv)
@@ -247,6 +326,7 @@ def run(source_id: str) -> Result:
 
     known = _catalog_ids(source_id)
     built = set(keys)
+    file_rows, in_file = (keys, [d.year for d in dates], vals), built       # all of FAO's file, before the restriction below
 
     # RESTRICT a source that was MERGED INTO the dataset it is now served by.
     # FAOSTAT folded QL, QP and QA into QCL, so reading QCL for fao_qa returns the
@@ -353,4 +433,16 @@ def run(source_id: str) -> Result:
             res.new_vintage = NO_STAMP
             print(f"[faostat] {source_id}: the file has {len(raw):,} B, the index lists {e.get('FileSize')}; no "
                   f"release token stored, so the next release check reads the file again", flush=True)
+    if known and edition and res.status in ("ok", "no_change"):
+        # published series that FAO's file has no numbers for. Those under another label (kept above) are in it.
+        # The numbers are merged. A fault in the list must not make this a failed pass, because then its CSVs wait for the next one.
+        try:
+            res.mail_note = standing.renew(
+                source_id, "FAO", edition, known, in_file | other, int(edition[:4]) if later == {"F"} else None,
+                _goes_on(cfg, source_id, known, path, file_rows), _could_follow(cfg, path, file_rows))
+        except Exception as x:                                      # noqa: BLE001
+            raise_if_unit_timeout(x)
+            res.mail_note = (f"the list of the series that stand still could not be made ({type(x).__name__}: {str(x)[:120]}). The numbers of this "
+                             f"pass are in the store; the list of the last pass stays")
+            print(f"[faostat] {source_id}: {res.mail_note}", flush=True)
     return res

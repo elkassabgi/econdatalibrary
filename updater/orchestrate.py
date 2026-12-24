@@ -5641,6 +5641,8 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                 store.note_values_withdrawn(unit.source_id, res.withdrawn_numbers)
             if getattr(res, "refused_editions", None) is not None and not dry:
                 store.put_editions_refused(unit.source_id, res.refused_editions)
+            if getattr(res, "mail_note", None) and not dry:
+                store.add_mail_note(unit.source_id, unit.unit_id, res.mail_note)
             if res.series_cursors:
                 # per-series freshness stands even on a csv-partial: the parquet
                 # holding these observations DID publish (§5.1 — freshness only

@@ -626,7 +626,7 @@ def update(unit, since) -> Result:
                      merged_rows=res.merged_rows, cursor_cap_hit=res.cursor_cap_hit,
                      changed_keys=res.changed_keys, window_stop=res.window_stop,
                      build_receipt=res.build_receipt, turn_end_ts=res.turn_end_ts,
-                     csv_batch=res.csv_batch, withdrawn_numbers=res.withdrawn_numbers, refused_editions=res.refused_editions,
+                     csv_batch=res.csv_batch, withdrawn_numbers=res.withdrawn_numbers, refused_editions=res.refused_editions, mail_note=res.mail_note,
                      error=f"budget spent with {remaining} of {len(due)} due table(s) "
                            f"still behind upstream; manifest checkpointed, a later pass drains them")
     return _with_catalog_token(_with_note(res, _bulk_fallback_note()), tables)

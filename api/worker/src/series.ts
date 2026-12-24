@@ -50,6 +50,7 @@ import type { Env, SeriesRow, SourceRow, LicenseRow } from "./types.ts";
 import { closingNote, unknownOrReplaced } from "./replacedIds.ts";
 import { etrNote, headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
 import { sourceCitation } from "./citation.ts";
+import { standing } from "./standing.ts";
 import { dataWarning, seriesNote, withDataWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE } from "./sql.ts";
 import {
@@ -178,6 +179,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
     headerRows("WARNING", dataWarning(seriesId)) +
     headerRows("Note", seriesNote(seriesId).data_note) +
     headerRows("Note", (await closingNote(seriesId, env)).data_note) +
+    headerRows("Note", (await standing(seriesId, series.end_date, env)).data_note) +
     row("Homepage", src?.homepage) +
     row("Terms", src?.terms_url) +
     row("Cite as", citation) +

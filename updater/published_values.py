@@ -11,7 +11,7 @@ WITHDRAWN_SHOWN_DAYS = 14
 def value_lines(db, now) -> list:
     """The lines of the health report and of the daily mail about published values, from an open state.db: the stored
     numbers, and the stored zeros, that became empty in the last WITHDRAWN_SHOWN_DAYS days because the publisher prints a
-    mark, the new editions that wait for a person, and the series that have no published number. [] when there is nothing to say. A state
+    mark, the new editions that wait for a person, the notes of the loaders (series that stand still), and the series that have no published number. [] when there is nothing to say. A state
     file without the tables RAISES (StateStore makes them): the caller says that it could not look."""
     why = "a later pass tries again" if config.NO_VALUES_MARKS is True else "NO_VALUES_MARKS is off"
     since = (now - timedelta(days=WITHDRAWN_SHOWN_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
@@ -31,6 +31,9 @@ def value_lines(db, now) -> list:
         out.append(f"  {sid} {unit}: NOT RENEWED since {str(day)[:10]}, a person must decide. The publisher's new edition has no row for "
                    f"{cells:,} of {covered:,} stored numbers, e.g. {sample}. Until then our old numbers stay. After a look at the "
                    f"publisher's table: py tools/accept_edition.py {sid} {unit} {name} --by NAME")
+    for sid, day, note in db.execute("SELECT source_id, substr(noted_utc, 1, 10), note FROM mail_notes WHERE noted_utc >= ? "
+                                     "ORDER BY noted_utc DESC, source_id", (since,)):
+        out.append(f"  {sid}, {day}: {note}")
     # an older CSV: each such id had stored numbers once, and only the mark in the catalogue makes the API refuse the file,
     # once PR 435 is live
     for sid, n, withheld, untold, older in db.execute(

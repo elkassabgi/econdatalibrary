@@ -16,5 +16,13 @@
  "key_prefix": "FAO_QL",
  "note": "Served by QCL, the dataset FAOSTAT merged Livestock Primary into. Restricted to its own published ids so it does not republish the merged superset that fao_qcl already serves. The 3,182 non-reproducing ids (15.7%) are FAOSTAT's QCL-merge restructure - old per-product Yield elements (5420/5410/5422/5314) and (number)-variant egg items (1067/1092) whose successors carry NEW codes and units and are ALREADY SERVED live under fao_qcl; re-keying them here would mint duplicates (R91). They stay frozen-served as historical. Value-verified successor map: fao_ql.crosswalk.json (580 mappings, documentation only - deliberately NOT applied).",
  "restrict_to_published": true,
- "source_id": "fao_ql"
+ "source_id": "fao_ql",
+ "successors": [
+  {"from":{"Item Code":"1067","Element Code":"5513"},"to":{"Item Code":"1062"},"source":"fao_qcl"},
+  {"from":{"Item Code":"1092","Element Code":"5513"},"to":{"Item Code":"1091"},"source":"fao_qcl"},
+  {"from":{"Item Code":"1182","Element Code":"5314"},"to":{"Item Code":"1181","Element Code":"5114"},"source":"fao_qcl"},
+  {"from":{"Item Code":"1183","Element Code":"5314"},"to":{"Item Code":"1181","Element Code":"5114"},"source":"fao_qcl"},
+  {"from":{"Element Code":"5420"},"to":{"Element Code":"5417"},"times":0.1,"source":"fao_qcl"},
+  {"from":{"Element Code":"5410"},"to":{"Element Code":"5424"},"times":0.1,"source":"fao_qcl"}
+ ]
 }

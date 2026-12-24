@@ -258,6 +258,9 @@ class Result:
     # editions_refused); health and the daily mail name each one every day, with the command that accepts it
     # (tools/accept_edition.py). [] = none waits any more. None (default) = nothing to say.
     refused_editions: list | None = None
+    # ONE LINE FOR THE DAILY MAIL that is no failure and that a person must read (updater/standing.py: series that stand still since this
+    # edition). run_once keeps it in state.db's mail_notes; health and the mail show it for some days. None (default) = nothing to say.
+    mail_note: str | None = None
     # A UNIT'S OWN TURN END (2026-11-24, phase B review B1 of the istat window_stop PRs). The epoch time at which
     # the FETCHER's own per-turn cap ends this turn (istat's AQUEDUCT_ISTAT_TURN_MAX_MIN), set only when that is
     # earlier than the run ceiling. run_once bounds this unit's whole CSV phase by it exactly as by the run ceiling
