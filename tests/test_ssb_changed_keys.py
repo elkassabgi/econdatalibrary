@@ -42,7 +42,7 @@ def _wire(monkeypatch, tmp_path, rows_for):
     monkeypatch.setattr(ssb, "_build_query", lambda variables, tc, newer: [{"code": "Tid"}])
     monkeypatch.setattr(ssb, "_post_data", lambda sess, tid, body: {"tid": tid})
     monkeypatch.setattr(ssb, "parse_jsonstat2",
-                        lambda resp, tid, tc: [(f"SSB:{tid}:x=1", dt.date(2026, 8, 1), 2.0)])
+                        lambda resp, tid, tc, codes=None: [(f"SSB:{tid}:x=1", dt.date(2026, 8, 1), 2.0)])
 
 
 def test_only_tables_whose_served_values_changed_are_reported(monkeypatch, tmp_path):
