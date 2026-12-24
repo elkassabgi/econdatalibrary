@@ -53,7 +53,7 @@ RECEIPT, DONE, GONE = "_csv_build.json", "_csv_build_done.txt", "_csv_build_gone
 MANY_GONE = 100
 
 # TIME. The render alone took 54 min on a busy computer (3,238 s, 2026-12-23) and 18 min with uploads on a quiet one
-# (2026-12-01). A batch that is ended goes on in the next pass.
+# (2026-12-01). A batch that is ended goes on in a later pass.
 START_MIN = 70.0          # it does not start with less than this before the run ceiling
 LIMIT_MIN = 150.0         # it is ended after this long
 END_MARGIN_MIN = 5.0      # left for the end of the fetcher and the state writes (one PUT retries for ~2 min)
@@ -499,7 +499,7 @@ def make_gone_baseline(store_dir: str, census: str, count: int) -> list:
 
 
 def accept_gone(store_dir: str, count: int) -> None:
-    """BY HAND, after a person looked at the list: the `count` new ids become known, and the next pass can be ok."""
+    """BY HAND, after a person looked at the list: the `count` new ids become known, and a later pass can be ok."""
     from . import writer_lock                                             # noqa: PLC0415
     writer_lock.hold("usda_writer", "updater/usda_csv_batch.py --accept-gone")
     path = os.path.join(store_dir, GONE)
