@@ -173,10 +173,15 @@ def _get(sid: int, sess: requests.Session, di: dt.date | None = None, df: dt.dat
     """(the rows, "") or (None, what the bank answered: "HTTP 404", "HTTP 406" = needs dates, an error page).
 
     SGS gives its page "Requisicao invalida / Bad request" with status 200 for a number that does not exist AND under load, so
-    it is asked again a few times first. Raises TransientError when the bank cannot be reached or answers 429 / 5xx / nonsense."""
+    it is asked again a few times first. On 2026-12-24 its cache gave an empty 304 for one series for minutes, to a request that
+    names no known copy; the same question with other dates got the series. Raises TransientError when the bank cannot be reached
+    or answers something else: one series is then named, and the others go on."""
     params = {"formato": "json"}
+
+    def dates(a, b):
+        params.update(dataInicial=a.strftime("%d/%m/%Y"), dataFinal=b.strftime("%d/%m/%Y"))
     if di:
-        params.update(dataInicial=di.strftime("%d/%m/%Y"), dataFinal=df.strftime("%d/%m/%Y"))
+        dates(di, df)
     why = "no response"
     for a in range(tries):
         if a:
@@ -199,10 +204,13 @@ def _get(sid: int, sess: requests.Session, di: dt.date | None = None, df: dt.dat
                 return None, "an error page with status 200"
         elif r.status_code in (400, 404, 406):
             return None, f"HTTP {r.status_code}"
-        elif r.status_code in (429, 500, 502, 503, 504):
+        elif r.status_code in (304, 429, 500, 502, 503, 504):
             why = f"HTTP {r.status_code}"
+            if r.status_code == 304:                   # another question with the same answer: all years, or the window a day longer
+                di, df = (di - dt.timedelta(days=1), df) if di else (dt.date(1900, 1, 1), dt.date.today() + dt.timedelta(days=3650))
+                dates(di, df)
         else:
-            raise DefinitiveError(f"BCB sid={sid} HTTP {r.status_code}")
+            raise TransientError(f"BCB sid={sid}: HTTP {r.status_code}")
     raise TransientError(f"BCB sid={sid}: {why} after {tries} attempts")
 
 

@@ -32,7 +32,7 @@ class Bank:
     """{sid: {date: value}}; a sid in `daily` needs dates and at most 10 years; `bad` = {sid: Answer or exception}."""
 
     def __init__(self):
-        self.v, self.daily, self.bad, self.asked = {}, set(), {}, []
+        self.v, self.daily, self.bad, self.asked, self.empty = {}, set(), {}, [], set()      # empty: (sid, first day) with a 304
 
     def get(self, url, params=None, **_):
         sid = int(url.split("sgs.")[1].split("/")[0])
@@ -43,10 +43,13 @@ class Bank:
             if isinstance(bad, Exception):
                 raise bad
             return bad
+        if (sid, p.get("dataInicial")) in self.empty:
+            return Answer(304, text="")
         rows = self.v.get(sid, {})
         if p.get("dataInicial"):
             a, b = (dt.datetime.strptime(p[k], "%d/%m/%Y").date() for k in ("dataInicial", "dataFinal"))
-            assert (b - a).days < 3653, "more than 10 years"
+            if sid in self.daily and (b - a).days >= 3653:
+                return Answer(406)
             rows = {d: v for d, v in rows.items() if a <= d <= b}
         elif sid in self.daily:
             return Answer(406)
@@ -239,6 +242,29 @@ def test_a_pass_without_time_goes_on_after_the_last_series(world, monkeypatch):
     world.asked.clear()
     r = bcb.update(None, None)
     assert world.asked[0][0] == 1 and set(world.got()) == {"IPCA_12m:433", "USDBRL_sell:1"}
+
+
+def test_an_empty_304_of_the_banks_cache_is_asked_in_another_way(world):
+    world.give(433, {"2004-01-01": 0.75, "2026-12-01": 1.0})
+    world.give(1, {"2026-12-01": 5.0})
+    world.daily = {1}
+    bcb.update(None, None)
+    window = next(a for s, a, _b in world.asked if s == 1 and a)
+    world.give(433, {"2004-01-01": 0.5, "2026-12-01": 1.0})
+    world.give(1, {"2026-12-01": 6.0})
+    world.empty = {(433, None), (1, None), (1, window)}
+    r = bcb.update(None, None)
+    assert r.status == "ok" and world.got() == {"IPCA_12m:433": {"2004-01-01": 0.5, "2026-12-01": 1.0}, "USDBRL_sell:1": {"2026-12-01": 6.0}}
+
+
+@pytest.mark.parametrize("code", [304, 403, 418])
+def test_an_answer_that_nobody_knows_is_a_failure_of_one_series_only(world, code):
+    world.put({"IPCA_12m:433": {"2004-01-01": 0.75}, "USDBRL_sell:1": {"2026-12-01": 5.0}})
+    world.bad = {433: Answer(code)}
+    world.give(1, {"2026-12-01": 6.0})
+    r = bcb.update(None, None)
+    assert r.status == "partial" and f"HTTP {code}" in r.error
+    assert world.got() == {"IPCA_12m:433": {"2004-01-01": 0.75}, "USDBRL_sell:1": {"2026-12-01": 6.0}}
 
 
 def test_all_series_gone_is_a_failure(world, monkeypatch):
