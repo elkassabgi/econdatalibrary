@@ -259,6 +259,7 @@ def test_the_check_before_the_write_counts_only_what_it_compared(rig, capsys):
     assert "verify: 1/1 byte-identical to the resolver; 2 of the sample" in capsys.readouterr().out
     rig.ids = {"eia:PET.GONE"}
     assert rig.run("--rewrite", "--verify", "9") == 1 and rig.put == {}
+    assert "REFUSING to write" in capsys.readouterr().out, "nothing compared is not a pass; the 1 above comes also from the row"
 
 
 def test_it_stops_when_the_store_does_not_answer(rig, capsys):
@@ -300,9 +301,10 @@ def test_a_heavy_pass_an_unknown_id_and_an_empty_list_are_refused(rig):
     assert rig.run("--rewrite") == 2 and rig.put == {} and rig.owed()
 
 
-def test_the_other_clear_tool_refuses_eia_and_health_names_this_one(rig, monkeypatch):
+def test_the_other_clear_tool_refuses_eia_and_health_names_this_one(rig, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["derive_csv_bulk.py", "--source", "eia", "--clear-owed-only"])
     assert derive_csv_bulk.main() == 2 and rig.owed()
+    assert "by tools/derive_eia_tables.py --rewrite" in capsys.readouterr().out, "not a refusal for another reason"
     st = StateStore()
     try:
         row = next(r for r in health.assess(store=st)["sources"] if r["source"] == "eia")

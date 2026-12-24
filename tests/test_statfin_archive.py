@@ -53,7 +53,8 @@ def wired(monkeypatch, tmp_path):
                                  "obs_date": pa.array([DAYS[0]] * len(stored), pa.date32()),
                                  "value": [v for _k, v in stored]}), tmp_path / "aaa.parquet")
         monkeypatch.setattr(sf, "_get_meta", meta)
-        monkeypatch.setattr(sf, "_post_data", lambda sess, path, body, base=None: _answer(values))
+        monkeypatch.setattr(sf, "_post_data", lambda sess, path, body, base=None: (
+            _answer(values) if (base, path) == (sf.ARCHIVE_BASE, NEW) else None))
         res = sf.update(None, None)
         t = pq.read_table(tmp_path / "aaa.parquet").to_pylist()
         return res, {(r["series_key"], r["obs_date"]): r["value"] for r in t if ":11a.px:" in r["series_key"]}
@@ -132,6 +133,31 @@ def test_a_subject_without_any_listed_table_is_still_visited(wired, monkeypatch)
     monkeypatch.setattr(sf, "_query_table", lambda *a: ([], "empty"))
     res, rows = wired([1.0, 1.5, 2.0, 2.5])
     assert res.status == "ok" and len(rows) == 4
+
+
+def test_a_moved_table_that_we_never_held_is_not_read(wired):
+    res, rows = wired([1.0, 1.5, 2.0, 2.5], (("aaa:11b.px:x=1", 1.0),))
+    assert wired.asked == [] and res.status == "ok" and rows == {}
+
+
+def test_an_archive_that_does_not_answer_is_named_and_asked_again(wired, monkeypatch):
+    def _down(*a):
+        raise sf.TransientError("pretend it timed out")
+    with monkeypatch.context() as mp:
+        mp.setattr(sf, "_read_moved", _down)
+        res, rows = wired([1.0, 1.5, 2.0, 2.5])
+    assert res.status == "partial" and f"{OLD}: archive file {NEW} did not come" in res.error and len(rows) == 2
+    res, rows = wired([1.0, 1.5, 2.0, 2.5])
+    assert res.status == "ok" and len(rows) == 4
+
+
+def test_a_refused_merge_does_not_mark_the_file_as_read(wired, monkeypatch):
+    def _refuse(*a, **k):
+        raise sf.DefinitiveError("pretend the guard refused")
+    monkeypatch.setattr(sf.merge, "merge_and_write", _refuse)
+    with pytest.raises(sf.DefinitiveError):
+        wired([1.0, 1.5, 2.0, 2.5])
+    assert len(wired.asked) == 1 and not (wired.dir / sf.MOVED_FILE).exists()
 
 
 def test_the_list_keeps_folder_and_number():

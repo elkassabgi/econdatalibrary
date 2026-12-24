@@ -538,6 +538,21 @@ def test_every_annual_source_with_a_cycle_ends_no_rest_in_ok():
     assert annual == zero == {"damodaran", "edgar_jrc", "unhcr"}, (annual, zero)
 
 
+def test_a_failure_that_no_unit_owns_does_not_end_the_rest(tmp_path):
+    """b came back, and the pass has another failure. It is not clean, so it says nothing about the end of the rest."""
+    for _ in range(2):
+        _one_pass(tmp_path)
+    _the_rest_began(tmp_path, 20)
+    cyc, t = C.RotationCycle(str(tmp_path), ("a", "b", "c"), sweep_days=25.2), C.Tally()
+    t.transient_unit("source-level: the list did not come")
+    cyc.step("b", t)
+    t.added_unit(1)
+    cyc.step(None, t)
+    cyc.settle(t)
+    saved = json.loads((tmp_path / C.RotationCycle.FILE).read_text())
+    assert t.deferred == 0 and t.rest.startswith("rest note: 3 units") and saved["resting_since"], (t.rest, saved)
+
+
 def test_a_lost_unit_that_leaves_the_list_ends_the_rest_in_the_same_way(tmp_path):
     for _ in range(2):
         _one_pass(tmp_path)

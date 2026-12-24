@@ -214,6 +214,15 @@ def test_eia_a_list_cut_at_the_cap_stays_a_debt(eia, monkeypatch):
     assert eia.run()[2] == ["eia:A.x"] and eia.debts() == ["eia"]
 
 
+def test_eia_an_id_that_has_no_row_any_more_is_not_derived(eia, capsys):
+    """There is nothing to make its CSV from, so it would only fail again in each pass."""
+    eia.run()
+    eia.run()
+    eia.published["A"] = ("2", {"A.x": [(2020, 1.0), (2021, 5.0)]})                       # A.y is gone
+    assert eia.run() == ("ok", ["A"], ["eia:A.x"])
+    assert "1 catalogue ids have no row any more" in capsys.readouterr().out
+
+
 def test_eia_the_series_are_matched_with_the_catalogue_before_the_cut(eia, monkeypatch):
     """Seven series, three ids: a cut of the series would lose B.t. A.x.D is an id of its own and is also in table A.x."""
     monkeypatch.setattr(eia.mod, "CURSOR_CAP", 3)
