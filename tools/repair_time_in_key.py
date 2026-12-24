@@ -1,11 +1,12 @@
-"""Repair one PxWeb table whose stored rows carry the time in the series key and a wrong date.
+"""Repair PxWeb tables whose stored rows carry the time in the series key and a wrong date.
 
     # look only: the receipt says what would go and what would come
     AQUEDUCT_BACKEND=r2 python tools/repair_time_in_key.py --source ssb --table FysplanKjTegn --load FOLDER --out-dir OUT
+    # more tables of the SAME store file: --table A --table B. One write for all of them.
     # the write (a person starts it, after a review of that receipt)
     ... --apply --expect-receipt-sha256 <sha>
     # the way back of one write
-    ... --source ssb --restore OUT/<stamp>_<table>.json
+    ... --source ssb --restore OUT/<stamp>_<file>.json
 
 The fault: the publisher's time codes were not read, or another list won, so a list of four-digit codes (regions) was
 read as the year. Such a row has the key `...:Tid=2016` without `Region`, and the date 1902-12-31 for region 1902.
@@ -16,16 +17,15 @@ there: its key plus the ONE list that is lacking, with the code that reads as it
   proved    the publisher has the same number at that place. The row goes; the number stands under its right name and date
   changed   the publisher has another number there now. The row stays and is counted
   gone      the publisher has no number there. The row stays and is counted
-  undated   the same number, but its time code has no date in our reader ("2011 Ny"). The row stays and is counted
-What comes in:
-  a table with wrong rows only: every number of the publisher's table that has a date;
-  a table with right rows beside them: only the proved rows in their right form. A right row that is there is never
-  changed or removed; where the publisher has another number for it, it is counted (`right_rows_other_value`).
+  undated   the same number, but its time code has no date in our reader. The row stays and is counted
+A table without one proved row is refused.
+What comes in: every number of the publisher's table that has a date and that our table does not have. A right row that is
+there is never changed or removed; where the publisher has another number for it, it is counted (`right_rows_other_value`).
 While one wrong row stays, the warning on the table stays.
 
 One conditional write of the store file (If-Match on the version that was measured), after a copy to
 _backup/pxweb_dates/<stamp>/, with the CI writer gate asked before it and a read-back after it: the rows outside the
-table must be the same, the rows of the table exactly the planned ones, no (series_key, obs_date) twice. The store
+tables must be the same, the rows of each table exactly the planned ones, no (series_key, obs_date) twice. The store
 classes and the gate are those of tools/rekey_hagstofa_tables.py. Not done here: the served CSV, the catalogue's dates
 and row count, the warning.
 
@@ -69,16 +69,17 @@ class Office:
             raise K.Refused(f"no rule for the source {source}")
         m = importlib.import_module(f"updater.strategies.fetchers.{source}")
         self.source = source
+        self.points = getattr(m, "time_points", None) or (lambda codes: {c: (self.date(c), "") for c in codes})
         if source == "ssb":
             self.prefix, self.file = lambda t: f"SSB:{t}", lambda t: f"grp_{m._group_of(t)}.parquet"
             self.date, self.rows = m.parse_date, m.parse_jsonstat2
         elif source == "scb":
             self.prefix, self.file = lambda t: t.replace("/", ":"), lambda t: t.split("/")[0] + ".parquet"
-            self.date, self.rows = m._parse_date, m._parse_jsonstat2
+            self.date, self.rows = m._parse_date, lambda j, t, code, codes: m._parse_jsonstat2(j, t, code)
         else:
             ing = m._ingester()
             self.prefix, self.file = m._table_prefix, lambda t: t.split("/")[0] + ".parquet"
-            self.date, self.rows = ing.parse_date, lambda j, t, code: ing.parse_jsonstat2(j, m._table_prefix(t), code)
+            self.date, self.rows = ing.parse_date, lambda j, t, code, codes: ing.parse_jsonstat2(j, m._table_prefix(t), code)
 
     def key(self, table: str) -> str:
         return f"clean_full/{self.source}/{self.file(table)}"
@@ -142,8 +143,8 @@ def places(office, lists, time, of_table, wrong):
     return place, fate
 
 
-def measure(office: Office, table: str, folder: str, tbl) -> tuple[dict, dict]:
-    """(receipt, {"final": the new store file, "prefix"}). `tbl`: the store file."""
+def measure(office: Office, table: str, folder: str, tbl) -> tuple[dict, object]:
+    """(receipt of one table, the new store file). `tbl`: the store file."""
     done, meta, lists = reading(folder, table)
     prefix = office.prefix(table)
     flag = next((v["code"] for v in meta["variables"] if v.get("time") is True), None)
@@ -161,25 +162,27 @@ def measure(office: Office, table: str, folder: str, tbl) -> tuple[dict, dict]:
         raise K.Refused("no row of this table has the time in its key")
     if len(right) + len(wrong) != len(held):
         raise K.Refused("a right (series_key, obs_date) stands twice in the store")
-    whole = not right
-
     place, fate = places(office, lists, time, of_table, wrong)
+    points = office.points(lists[t][1])
     release, form, cells = {}, {}, 0
     for asked, body in L.answers(folder):
         j = json.loads(body.decode("utf-8-sig"))
         cells += L.read_answer(body, asked)["received"]
+        if not isinstance(j["value"], list):
+            raise K.Refused("an answer names only its filled cells; our reader needs the full list")
         val, pos = j["value"], [{v: n for n, v in enumerate(vals)} for _, vals in asked]
         for at in [p for p in place if all(x in q for x, q in zip(p, pos))]:
             n = 0
             for x, q in zip(at, pos):
                 n = n * len(q) + q[x]
-            v, day = val.get(str(n)) if isinstance(val, dict) else val[n], office.date(at[t])
+            v, (day, mark) = val[n], points[at[t]]
             for i in place.pop(at):
                 same = v is not None and float(v) == wrong[i][2]
                 fate[i] = "gone" if v is None else "changed" if not same else "undated" if day is None else "proved"
                 if fate[i] == "proved":
-                    form[i] = (prefix + "".join(f":{c}={x}" for (c, _), x in zip(lists, at) if c != time), day, float(v))
-        for k, d, v in office.rows(j, table, time):
+                    key = prefix + "".join(f":{c}={x}" for (c, _), x in zip(lists, at) if c != time)
+                    form[i] = (pxweb.marked_key(key, mark), day, float(v))
+        for k, d, v in office.rows(j, table, time, lists[t][1]):
             if release.setdefault((k, d), v) != v:
                 raise K.Refused(f"the reading gives two numbers for {k} {d}")
     if place or len(fate) != len(wrong):
@@ -189,9 +192,10 @@ def measure(office: Office, table: str, folder: str, tbl) -> tuple[dict, dict]:
             raise K.Refused(f"the right form of a row is not what our reader makes of the publisher's answer: {k} {d}")
 
     n = Counter(fate.values())
+    if not n["proved"]:
+        raise K.Refused("not one wrong row is proved at the publisher")
     stay = [r for i, r in enumerate(wrong) if fate[i] != "proved"]
-    come = release if whole else {(k, d): v for k, d, v in form.values()}
-    new = {p: v for p, v in come.items() if p not in right}
+    new = {p: v for p, v in release.items() if p not in right}
     final = K.release_table([*((*p, v) for p, v in right.items()), *stay, *((*p, v) for p, v in new.items())])
     out = pa.concat_tables([other.select(K.COLUMNS), final.cast(other.select(K.COLUMNS).schema)])
     if K.dup_pairs(out):
@@ -201,29 +205,50 @@ def measure(office: Office, table: str, folder: str, tbl) -> tuple[dict, dict]:
     rec = {
         "source": office.source, "table": table, "store_key": office.key(table), "time": time,
         "reading": {"done": done["done"], "cells": cells, "version": done["versions"][0]},
-        "mode": "whole table" if whole else "only the wrong rows",
         "stored_rows": len(held), "wrong_rows": len(wrong), **{k: n[k] for k in ("proved", "changed", "gone", "undated")},
         "stay_by_time": sorted([*k, c] for k, c in said.items()),
         "right_rows": len(right), "right_rows_other_value": sum(p in release and release[p] != v for p, v in right.items()),
         "right_rows_not_at_publisher": sum(p not in release for p in right),
-        "right_form_was_there_with_other_value": sum(p in right and right[p] != v for p, v in come.items()) if not whole else 0,
+        "right_form_was_there_with_other_value": sum((k, d) in right and right[(k, d)] != v for k, d, v in form.values()),
         "rows_out": n["proved"], "rows_in": len(new), "rows_after": final.num_rows,
         "publisher_rows": len(release), "publisher_series": len({k for k, _ in release}),
         "first": str(min(days)) if days else None, "last": str(max(days)) if days else None,
         "file_rows_before": tbl.num_rows, "file_rows_after": out.num_rows,
-        "digests": {"other": K.rows_digest(other), "before": K.rows_digest(mine), "after": K.rows_digest(final)},
+        "digests": {"before": K.rows_digest(mine), "after": K.rows_digest(final)},
         "examples": [[*map(str, wrong[i]), "->", *map(str, form[i])] for i in sorted(form)[:3]],
     }
+    return rec, out
+
+
+def measure_all(office: Office, tables: list[str], load: str, tbl) -> tuple[dict, object]:
+    """(receipt, the new store file) for some tables of one store file, one after the other."""
+    if len({office.key(t) for t in tables}) != 1 or len(set(tables)) != len(tables):
+        raise K.Refused("the tables are not different tables of one store file")
+    rec = {"source": office.source, "store_key": office.key(tables[0]), "file_rows_before": tbl.num_rows, "tables": []}
+    for t in tables:
+        try:
+            one, tbl = measure(office, t, L.folder_of(load, office.source, t), tbl)
+        except (K.Refused, L.Refused, ValueError, KeyError) as e:
+            raise K.Refused(f"{t}: {type(e).__name__ + ': ' if isinstance(e, KeyError) else ''}{e}") from None
+        rec["tables"].append(one)
+    other = tbl
+    for t in tables:
+        other = split(other, office.prefix(t))[1]
+    rec.update(file_rows_after=tbl.num_rows, other_rows=list(K.rows_digest(other)))
     rec["receipt_sha256"] = hashlib.sha256(json.dumps(rec, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    return rec, {"final": out, "prefix": prefix}
+    return rec, tbl
 
 
-def faults(body: bytes, prefix: str, want: dict) -> list[str]:
-    """What the bytes of the store file have that is not the plan."""
-    tbl = K.read_parquet(body)
-    mine, other = split(tbl, prefix)
-    bad = [f"the {name} rows are not the planned ones" for name, x, w in (("table's", mine, want["after"]), ("other", other, want["other"]))
-           if list(K.rows_digest(x)) != list(w)]
+def faults(body: bytes, office: Office, rec: dict) -> list[str]:
+    """What the bytes of the store file have that is not the plan of the receipt."""
+    tbl = other = K.read_parquet(body)
+    bad = []
+    for one in rec["tables"]:
+        mine, other = split(other, office.prefix(one["table"]))
+        if list(K.rows_digest(mine)) != list(one["digests"]["after"]):
+            bad.append(f"the rows of {one['table']} are not the planned ones")
+    if list(K.rows_digest(other)) != list(rec["other_rows"]):
+        bad.append("the rows of the other tables are not the old ones")
     return bad + (["a (series_key, obs_date) stands twice"] if K.dup_pairs(tbl) else [])
 
 
@@ -231,7 +256,7 @@ def save(path: str, rec: dict) -> None:
     L.durable(path, json.dumps(rec, indent=1, ensure_ascii=False, default=str).encode())
 
 
-def apply(store, rec: dict, work: dict, etag: str, path: str, gate) -> int:
+def apply(store, office: Office, rec: dict, final, etag: str, path: str, gate) -> int:
     key = rec["store_key"]
     rec["etag_before"] = etag
     rec["backup_key"] = f"_backup/pxweb_dates/{os.path.basename(path)[:-5]}/{key.split('/', 1)[1]}"
@@ -240,7 +265,7 @@ def apply(store, rec: dict, work: dict, etag: str, path: str, gate) -> int:
     rec["result"] = "IN FLIGHT: written before the PUT. If this line stays, read the store, then --restore with this receipt"
     save(path, rec)
     try:
-        merge.merge_and_write(key, work["final"], mode="overwrite", dedup_keys=DEDUP,
+        merge.merge_and_write(key, final, mode="overwrite", dedup_keys=DEDUP,
                               min_ratio=min(1.0, (rec["file_rows_after"] - 0.5) / rec["file_rows_before"]), blob=cond)
     except (K.Refused, DefinitiveError) as e:
         rec["result"] = f"refused: {e}"
@@ -251,7 +276,7 @@ def apply(store, rec: dict, work: dict, etag: str, path: str, gate) -> int:
         rec["write_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     try:
         body, rec["etag_after"] = store.read(key)
-        bad = ["the store file is absent"] if body is None else faults(body, work["prefix"], rec["digests"])
+        bad = ["the store file is absent"] if body is None else faults(body, office, rec)
     except Exception as e:                                                   # noqa: BLE001 - not proved is not done
         bad = [f"not read back: {type(e).__name__}: {str(e)[:200]}"]
     rec["result"] = "NOT PROVED: " + "; ".join(bad) if bad else "written and read back"
@@ -265,7 +290,7 @@ def restore(store, path: str, gate) -> int:
         rec = json.load(f)
     key = rec["store_key"]
     body, etag = store.read(key)
-    bad = ["the store file is absent"] if body is None else faults(body, Office(rec["source"]).prefix(rec["table"]), rec["digests"])
+    bad = ["the store file is absent"] if body is None else faults(body, Office(rec["source"]), rec)
     if bad:
         raise K.Refused("the store file is not this run's write: " + "; ".join(bad))
     old, old_etag = store.read(rec["backup_key"])
@@ -285,31 +310,33 @@ def restore(store, path: str, gate) -> int:
     return OK if good else DEFECT
 
 
-def one_table(a, store, gate) -> int:
+def one_file(a, store, gate) -> int:
     office = Office(a.source)
-    key = office.key(a.table)
+    key = office.key(a.table[0])
     body, etag = store.read(key)
     if body is None:
         raise K.Refused(f"{key} is not in the store")
-    rec, work = measure(office, a.table, L.folder_of(a.load, a.source, a.table), K.read_parquet(body))
-    leaf = re.sub(r"[^A-Za-z0-9_.-]", "_", a.table.rsplit("/", 1)[-1])
+    rec, final = measure_all(office, a.table, a.load, K.read_parquet(body))
+    leaf = os.path.splitext(os.path.basename(key))[0]
     path = os.path.join(a.out_dir, f"{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%SZ}_{leaf}.json")
     os.makedirs(a.out_dir, exist_ok=True)
     other = a.apply and rec["receipt_sha256"] != a.expect_receipt_sha256
     rec.update(at=K._utc(), store=store.mode, etag=etag, cut_over=cutover.is_cut_over(),
                result="refused: other numbers than the reviewed receipt" if other else "looked only")
     save(path, rec)
-    print(json.dumps({k: rec[k] for k in ("table", "mode", "wrong_rows", "proved", "changed", "gone", "undated", "right_rows",
-                                          "right_rows_other_value", "rows_out", "rows_in", "rows_after", "receipt_sha256")}), flush=True)
+    for one in rec["tables"]:
+        print(json.dumps({k: one[k] for k in ("table", "wrong_rows", "proved", "changed", "gone", "undated", "right_rows",
+                                              "right_rows_other_value", "rows_out", "rows_in", "rows_after")}), flush=True)
+    print(key, "rows", rec["file_rows_before"], "->", rec["file_rows_after"], "RECEIPT sha256", rec["receipt_sha256"], flush=True)
     if other:
         raise K.Refused(rec["result"])
-    return apply(store, rec, work, etag, path, gate) if a.apply else OK
+    return apply(store, office, rec, final, etag, path, gate) if a.apply else OK
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--source", required=True)
-    ap.add_argument("--table")
+    ap.add_argument("--table", action="append", help="again for each table of the same store file")
     ap.add_argument("--load", help="the folder of tools/load_pxweb_whole.py")
     ap.add_argument("--out-dir")
     ap.add_argument("--store-root", help="a copy of clean_full on the disk in place of the store")
@@ -327,7 +354,7 @@ def main(argv=None) -> int:
         gate = K._gate_entry if write is not None and isinstance(store, K.R2Store) else None
         live = write is not None and isinstance(store, K.FileStore) and store.live
         with catalog_path.write_session() if live else contextlib.nullcontext():
-            return restore(store, a.restore, gate) if a.restore else one_table(a, store, gate)
+            return restore(store, a.restore, gate) if a.restore else one_file(a, store, gate)
     except K.Refused as e:
         print(f"REFUSED: {e}. Nothing was written.", flush=True)
         return REFUSED
