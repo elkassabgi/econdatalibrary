@@ -421,7 +421,7 @@ def test_year_files_give_the_answers_of_the_worker(store, tmp_path):
     with open(os.path.join(_REPO, "tests", "fixtures", "year_files_cases.json"), encoding="utf-8") as fh:
         doc = json.load(fh)
     big, one = doc["year_table"], doc["one_file"]
-    cat = str(tmp_path / "catalog.db")
+    cat = str(tmp_path / "with_year_table.db")
     shutil.copy(store["catalog"], cat)
     con = sqlite3.connect(cat)
     con.execute("INSERT INTO series (series_id, source_id, title, metadata) VALUES (?, 'bls', 'zz year table', ?)", (big, '{"year_files": true}'))
