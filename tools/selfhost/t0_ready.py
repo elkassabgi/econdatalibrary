@@ -36,6 +36,10 @@ Each check is mechanical and names what fails:
                      catalogue-only, 0 forward, 0 unreadable) and still current (the rows and the store listing
                      are fingerprinted again here). A writer NAMED in LOCAL_FRESHNESS_WRITERS proves nothing
                      about the rows it reads (R1195, AR-194). Fails while SEC_EDGAR_OWED lists unbuilt proofs
+  key-records       the key records beside the imf_*_direct stores (`<store>.parquet.dims.json` for each of them in
+                    the registry, `_key_tags.json` for the stores sidecar_copy.TAGS_REQUIRED names) are on this
+                    machine, usable, and the same bytes as R2's (md5 == ETag). Without one, a changed key is not seen
+                    after T0 and a store splits, as imf_gfssoo_direct did. Fix: S5(4), sidecar_copy.py --apply
   statcan-lane      when the registry serves statcan by a lane (served_by: lane), its post-T0 lane - the entry's
                     lane_post_t0 (jobs/statcan_selfhost_lane.py, T0 item B3) - exists and declares one literal
                     POST_T0_READY = True (jobs/statcan_lane.py refuses after T0), and the PREPARED post-T0 guard
@@ -527,6 +531,15 @@ def served_withheld(store=None, r2=None) -> tuple[bool, str]:
     return True, f"present, {n} ids, identical to R2's copy"
 
 
+def key_records(data=None, s3=None) -> tuple[bool, str]:
+    """T0 plan B19: the key records beside the imf_*_direct stores came to this machine whole. R2 is only listed."""
+    sys.path.insert(0, os.path.join(ROOT, "tools", "selfhost"))
+    import levelkit
+    import sidecar_copy
+    return sidecar_copy.ready_check(data or os.path.join(ROOT, "data"),
+                                    s3 or levelkit.open_client(("ListObjectsV2",)))
+
+
 PRE_T0_LANE = "jobs/statcan_lane.py"
 # The PREPARED post-T0 guard (T0 item B3, coordinator ruling G2): the versioned workstation copy keeps describing the
 # machine as it is until S13 (a restore before T0 still has the pre-T0 lane, and no drift test goes red); this copy is
@@ -646,7 +659,8 @@ CHECKS = [("legacy-catalogue", legacy_catalogue), ("legacy-remote-d1", legacy_re
           ("edge-state", edge_state), ("state-db", state_db), ("d1-only-sources", d1_only_sources),
           ("sec-edgar-local", sec_edgar_local), ("sec-edgar-runner", sec_edgar_runner),
           ("heartbeat-reader", heartbeat_reader), ("served-stats", served_stats),
-          ("served-withheld", served_withheld), ("statcan-lane", statcan_lane),
+          ("served-withheld", served_withheld), ("key-records", key_records),
+          ("statcan-lane", statcan_lane),
           ("flag", flag)]
 
 

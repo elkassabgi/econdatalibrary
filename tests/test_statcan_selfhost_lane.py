@@ -1872,6 +1872,8 @@ STATCAN_REGION_WRITERS = {
                                               "pre-T0 plain F: copy; never statcan's store (pinned by tests/"
                                               "test_reconcile_catalogue.py::test_t19_reconcile_is_elsewhere_in_the_"
                                               "statcan_inventory)"),
+    "tools/selfhost/sidecar_copy.py": ("elsewhere", "T0 B19: compares the three lane files and never copies them; its "
+                                       "copy list refuses every statcan key (pinned by tests/test_sidecar_copy.py)"),
     "tools/retire_source.py": ("reserved", "owner-reserved archive-first retirement"),
 }
 _WRITES = re.compile(r"\b(merge_and_write|merge_and_write_bounded|write_table_atomic|commit_local_file|"
