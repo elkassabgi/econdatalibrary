@@ -4946,8 +4946,7 @@ sources:
     refresh_mechanism:
     - overwrite-single-file
     force_refresh_procedure:
-    - '`Remove-Item D:\research\econfindatalibrary\data\clean_full\stats_nz\stats_nz.parquet -Force` then `python.exe D:\research\econfindatalibrary\jobs\ingest_statsnz.py`.
-      NOTE: the job has its own fixed periods (first load only); newer data comes from the updater, not from this job.'
+    - 'The updater with --source stats_nz --force. Not jobs/ingest_statsnz.py: that is the first load, with its own fixed periods, and it writes the old single file.'
     incremental_path:
     - Done 2026-12-24. The fetcher reads the newest addresses from the publisher's download page and merges the whole file
       (Stats NZ files hold the whole history, with revisions; there is no date parameter).
@@ -4956,7 +4955,7 @@ sources:
       makes the pass partial and is named.
     storage_layout:
     - one parquet for each dataset (gdp_quarterly, retail), columns series_key(prefix:series_ref), obs_date(date32), value(float64).
-      ~12 curated datasets (GDP, CPI, labour, BoP, PPI, retail, trade, building consents, migration, population).
+      Two datasets, GDP and retail trade. The first single file (stats_nz.parquet, December 2024) can still be in the folder; readers leave it out.
 - source_id: swiid
   live: true
   scripts:

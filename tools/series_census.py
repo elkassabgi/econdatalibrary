@@ -78,6 +78,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 
 import duckdb                      # noqa: E402
 import pyarrow.parquet as pq       # noqa: E402
@@ -308,6 +309,7 @@ def _keep_served_after_t0(srcs: dict[str, list[str]]) -> tuple[dict[str, list[st
 
 
 def source_files() -> dict[str, list[str]]:
+    from econdl._resolve import without_replaced_file                 # noqa: PLC0415
     out: dict[str, list[str]] = {}
     for root in ROOTS:
         if not os.path.isdir(root):
@@ -328,6 +330,7 @@ def source_files() -> dict[str, list[str]]:
                 rest = [f for f in files if os.path.abspath(f) != os.path.abspath(mono)]
                 if rest and len(rest) != len(files):
                     files = rest
+            files = without_replaced_file(entry.name, files)
             if files:
                 out.setdefault(entry.name, []).extend(files)
     return out

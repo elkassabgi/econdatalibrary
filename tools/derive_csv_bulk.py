@@ -759,6 +759,8 @@ def main() -> int:
         rest = [f for f in paths if os.path.abspath(f) != os.path.abspath(mono)]
         if rest and len(rest) != len(paths):
             paths = rest
+    from econdl._resolve import without_replaced_file                # noqa: PLC0415
+    paths = without_replaced_file(a.source, paths)                   # stats_nz: the same rule as the resolver
     if not paths:
         print(f"no parquet in {src_dir}")
         return 2
