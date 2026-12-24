@@ -168,6 +168,16 @@ class StateStore:
     def close(self):
         self.db.close()
 
+    def _new_table(self, table, sql) -> list:
+        """The rows of a table that later code added. A state file that only older code has opened for writing does not
+        have it: 0 rows, so that a read-only reader (the health gate) does not fail. Any other error is raised."""
+        try:
+            return self.db.execute(sql).fetchall()
+        except sqlite3.OperationalError as e:
+            if str(e) == f"no such table: {table}":
+                return []
+            raise
+
     # ---- generic upsert helper ----
     def _upsert(self, table, cols, pk, current, kw):
         rec = dict(current) if current else {}
@@ -391,7 +401,7 @@ class StateStore:
         self.db.commit()
 
     def csv_drain_crashes(self) -> list:
-        return [dict(r) for r in self.db.execute("SELECT * FROM csv_drain_crash ORDER BY source_id")]
+        return [dict(r) for r in self._new_table("csv_drain_crash", "SELECT * FROM csv_drain_crash ORDER BY source_id")]
 
     def clear_csv_retries(self, series_ids):
         self.db.executemany("DELETE FROM csv_retry_queue WHERE series_id=?",
@@ -401,8 +411,8 @@ class StateStore:
     # ---- catalogue dates of published CSVs (core/coverage_dates.py) ----
     def coverage_owed(self) -> dict:
         """{series_id: (start_date, end_date)} still to be written to the catalogue."""
-        return {sid: (lo, hi) for sid, lo, hi in self.db.execute(
-            "SELECT series_id, start_date, end_date FROM coverage_owed")}
+        return {sid: (lo, hi) for sid, lo, hi in self._new_table(
+            "coverage_owed", "SELECT series_id, start_date, end_date FROM coverage_owed")}
 
     def book_coverage(self, spans: dict, refused: dict):
         """In one transaction: owe {series_id: (start, end)}, and keep {series_id: reason} as refused. The newest CSV
@@ -439,7 +449,8 @@ class StateStore:
     def coverage_refused_counts(self) -> dict:
         """{source_id: {reason: ids}}"""
         out: dict = {}
-        for source, why, n in self.db.execute(
+        for source, why, n in self._new_table(
+                "coverage_refused",
                 "SELECT source_id, reason, COUNT(*) FROM coverage_refused GROUP BY source_id, reason"):
             out.setdefault(source, {})[why] = n
         return out
