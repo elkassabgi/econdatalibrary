@@ -84,6 +84,7 @@ from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import CURSOR_CAP, Tally, cursors_from_table, finalize, merge_cursor_map, public_keys
 from ._owed_mark import ALL, MERGING, OWED, OwedMark
+from ._state_file import load_state
 
 # Reuse the AUTHORITATIVE production parsers so the updater and the first-pass
 # ingest agree byte-for-byte on obs_date mapping, value cleaning, and series_id.
@@ -288,13 +289,7 @@ def _load_vintages(out_dir: str) -> dict:
     # blob-routed: the sidecar lives beside the data, so under AQUEDUCT_BACKEND=r2
     # it is an R2 object — a plain open() would see nothing on a CI runner and
     # every survey's vintage would reset (full re-fetch every tick).
-    data = blob.read_bytes(_sidecar_path(out_dir))
-    if data is None:
-        return {}
-    try:
-        return json.loads(data.decode("utf-8"))
-    except Exception:
-        return {}
+    return load_state(out_dir, VINTAGE_SIDECAR, SOURCE)
 
 
 def _save_vintages(out_dir: str, vintages: dict) -> None:
@@ -316,13 +311,7 @@ def _coverage_path(out_dir: str) -> str:
 
 
 def _load_coverage(out_dir: str) -> dict:
-    data = blob.read_bytes(_coverage_path(out_dir))
-    if data is None:
-        return {}
-    try:
-        return json.loads(data.decode("utf-8"))
-    except Exception:
-        return {}
+    return load_state(out_dir, COVERAGE_SIDECAR, SOURCE, "with {} the coverage of each survey is measured again")
 
 
 def _save_coverage(out_dir: str, cov: dict) -> None:
@@ -413,10 +402,10 @@ def _record_dataop(out_dir: str, survey: str, dups: int, reason: str) -> None:
     update-tick action. We record what needs doing so it is visible to monitoring."""
     p = os.path.join(out_dir, "_dataops_needed.json")
     try:
-        raw = blob.read_bytes(p)
-        cur = json.loads(raw.decode("utf-8")) if raw is not None else {}
-    except Exception:
-        cur = {}
+        cur = load_state(out_dir, "_dataops_needed.json", SOURCE)
+    except Exception as e:                       # a note of one survey must not end the pass, nor write over the others
+        print(f"[{SOURCE}] {survey}: {dups:,} duplicate rows are not noted ({e})", flush=True)
+        return
     cur[survey] = {
         "op": "dedup_existing_parquet",
         "exact_dups": dups,

@@ -49,6 +49,7 @@ from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import Deadline, Tally, finalize
 from ._vintage import content_hash
+from ._state_file import load_state
 
 # Reuse the ingester's URLs + parse logic VERBATIM (do not re-implement).
 from jobs import ingest_dst as ing
@@ -166,16 +167,14 @@ def _load_manifest() -> dict:
     # ever due — the store froze at 2026-04 behind four months of daily green no_change
     # while the #54 fix converged only on the workstation. The manifest is state, and
     # state lives where the store lives.
-    path = os.path.join(config.source_dir(SOURCE), MANIFEST_NAME)
-    data = blob.read_bytes(path)
-    if data is not None:
-        try:
-            d = json.loads(data.decode("utf-8"))
-            d.setdefault("tables", {})
-            return d
-        except Exception:
-            pass
-    return {"tables": {}}
+    #
+    # A DAMAGED manifest is not an absent one: read as absent, the cold start below took the catalogue's present dates
+    # as done, and no table that had moved until then was asked again.
+    d = load_state(config.source_dir(SOURCE), MANIFEST_NAME, SOURCE,
+                   'do NOT write {}: the cold start then takes the present dates as done; put an older copy back, or '
+                   'write {"tables": {"-": ""}}: then every table is asked again')
+    d.setdefault("tables", {})
+    return d
 
 
 def _save_manifest(man: dict) -> None:
@@ -409,10 +408,10 @@ def update(unit, since) -> Result:
 
     # Catalog drives both change-detection and the work set. A transient/definitive
     # here propagates (honest: do not stamp success on a catalog outage).
+    man = _load_manifest()
     tables = _fetch_catalog()
     by_id = {t["id"]: t for t in tables if t.get("id")}
 
-    man = _load_manifest()
     seen = man.get("tables", {})  # {table_id: updated} processed in prior runs
     on_disk = _existing_subjects()
 

@@ -86,6 +86,7 @@ from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import CURSOR_CAP, Tally, cursors_from_table, finalize, merge_cursor_map
+from ._state_file import load_state
 
 SOURCE = "sec_edgar_13f"   # registry id since 2026-09-24 (was sec_edgar, R275)
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com",
@@ -585,13 +586,8 @@ def _load_state() -> dict:
     to R2 BEFORE this shipped — under the r2 backend read_bytes ignores local files, so
     shipping first would have discarded the very history being preserved.
     """
-    raw = blob.read_bytes(_state_path())
-    if raw is None:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except Exception:
-        return {}
+    return load_state(config.DATA_ROOT, os.path.basename(_state_path()), SOURCE,
+                      "with {} a period that failed after a part of its tables was stored is not asked again")
 
 
 def _save_state(state: dict) -> None:
