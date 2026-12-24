@@ -218,7 +218,7 @@ def test_manifest_keys_must_equal_the_keys_the_sweep_attempted(env):
 def _fake_fetch(monkeypatch, data):
     calls = []
 
-    def fetch_year(var, sec, year, cands, pmap, out_rows, seen, stop_two_periods=False):
+    def fetch_year(var, sec, year, cands, pmap, out_rows, seen, stop_two_periods=False, **_):
         calls.append((var, sec, year))
         out_rows.extend(data.get((var, sec, year), []))
         return {cands[0]: len(data.get((var, sec, year), []))}
@@ -268,8 +268,8 @@ def test_the_backfill_path_writes_no_identity(tmp_path, monkeypatch):
 
 def test_every_area_sweep_begins_before_its_first_fetch_and_hands_its_keys_to_finish():
     src = inspect.getsource(G.refresh_pass)
-    assert src.index("R.begin_sweep(area_dir, aid)") < src.index("fetch_section(")
-    assert src.index("R.begin_sweep(area_dir, aid)") > src.index("for a in due:")
+    assert src.index("R.open_sweep(area_dir, aid, tail_start)") < src.index("fetch_section(")
+    assert src.index("R.open_sweep(area_dir, aid, tail_start)") > src.index("for a in due:")
     assert "sweep_id=sweep_id" in src and "expected_keys=ryears" in src
 
 
@@ -359,7 +359,7 @@ def _fake_area(monkeypatch, env, fetched):
     monkeypatch.setattr(G, "save_ckpt", lambda ck: None)
     monkeypatch.setattr(G, "log", lambda m: None)
 
-    def fetch_year(var, sec, year, cands, pmap, out_rows, seen, stop_two_periods=False):
+    def fetch_year(var, sec, year, cands, pmap, out_rows, seen, stop_two_periods=False, **_):
         rows = fetched[0].get(year, [])
         out_rows.extend(rows)
         return {282: len(rows)}

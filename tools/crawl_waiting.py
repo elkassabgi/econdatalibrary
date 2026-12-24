@@ -54,15 +54,15 @@ PAUSE_MAX_S = 120 * 60.0                                         # $PAUSE_MAX_MI
 PROGRAMS = {"istat": ("ingest_istat_sliced.py",), "cbs_nl": ("ingest_cbs_nl.py",),
             "gus_dbw": ("ingest_gus_dbw.py", "gus_dbw_refresh.py")}
 PART = re.compile(r"\.part\d+\.parquet$")                       # cbs_nl's unfinished work, not a finished data file
-TEMPORARY = re.compile(r"\.tmp$|\.tmp\.|\.cand$|^~")
-CACHES = {"gus_dbw": {"_cache", "_tmp", "parts"}}
+TEMPORARY = re.compile(r"\.tmp$|\.tmp\.|\.cand$|\.new$|\.oslock$|^~")
+CACHES = {"gus_dbw": {"_tmp", "parts"}}                        # not _cache: the publisher's lists, and the age of each
 # istat has a second writer in the store's folder, the updater. Its notes stay there and change every day.
 THE_UPDATERS = {"istat": re.compile(r"_rotation\.json|_new_files_\w+\.json|_catalogued_flows\.json")}
 KNOWN = {
     "istat": r"_sliced_(done|unrecoverable|rows|gaps|tries|empty)\.json",
     "cbs_nl": r"_(modified|repull_\w+|accept_shrink|upstream_broken|probe_failures|title_failures|titles|round|schema_failures)"
               r"\.json|.+\.repull\.json|.+\.ckpt\.json|.+\.part\d+\.parquet",
-    "gus_dbw": r"_checkpoint\.json|_refresh_state\.json|_publish_owed\.jsonl|_published\.jsonl|_\w*clear\w*\.jsonl?",
+    "gus_dbw": r"_checkpoint\.json|_cache|_lists\.json|_refresh_state\.json|_publish_owed\.jsonl|_published\.jsonl|_pages_owed\.json|_stopped\.json|_stopped_before\.jsonl|_\w*clear\w*\.jsonl?",
 }
 A_DAY_S = 86400.0
 

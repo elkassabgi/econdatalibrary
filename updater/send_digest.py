@@ -408,6 +408,19 @@ def gus_dbw_summary_lines(summary: dict, now: dt.datetime) -> list:
                        f"files whose area Statistics Poland no longer lists {g.get('areas_gone')}")
         if g.get("not_renewed"):
             out.append(f"     gus_dbw lists: ATTENTION {g['not_renewed']} list(s) older than 30 days could not be read again")
+    if summary.get("stopped"):
+        s = summary["stopped"]
+        out.append(f"     gus_dbw crawler: ATTENTION STOPPED since {s.get('utc')}: {s.get('state')}. It asks nothing until a person "
+                   f"allows it (jobs/ingest_gus_dbw.py --go-on)")
+    p = summary.get("pages_owed") or {}
+    if p.get("pages"):
+        out.append(f"     gus_dbw crawler: ATTENTION {p['pages']} page(s) that Statistics Poland did not give, since {p.get('oldest_utc')}, in area(s) "
+                   f"{', '.join(p.get('areas') or [])} (variable:section:year:period {', '.join(p.get('eg') or [])}); these areas are "
+                   f"not rebuilt until the pages come")
+    if p.get("no_answer"):
+        out.append(f"     gus_dbw crawler: ATTENTION {p['no_answer']} section-year(s) that Statistics Poland did not give on 3 different days "
+                   f"(variable:section:year {', '.join(p.get('no_answer_eg') or [])}); our old rows of these years stay, the rest of the area is "
+                   f"rebuilt, and each one is asked again alone")
     return out
 
 

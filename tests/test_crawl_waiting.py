@@ -577,6 +577,90 @@ def test_gus_an_area_whose_file_is_another_one_is_due_again_and_its_owed_line_is
     assert rig.run("check", "gus_dbw") == 0
 
 
+def test_the_publishers_lists_go_along_with_their_age_and_the_lock_does_not(rig):
+    """The crawler asks for a list again when its file is older than some days. A new time would hide a change for that long."""
+    s = rig.store("gus_dbw")
+    parquet(s / "area_1.parquet")
+    (s / "_cache").mkdir()
+    note(s / "_cache" / "meta_7.json", {"id": 7}, mtime=OLD)
+    note(s / "_lists.json", {"areas": {}})
+    note(s / "_pages_owed.json", {})
+    for name in ("_gus_run.oslock", "area_1.parquet.new"):
+        (s / name).write_bytes(b"")
+    said = rig.run("prepare", "gus_dbw", "--apply")
+    w = rig.waiting("gus_dbw")
+    assert int((w / "_cache" / "meta_7.json").stat().st_mtime) == OLD
+    assert (w / "_lists.json").exists() and (w / "_pages_owed.json").exists()
+    assert not (w / "_gus_run.oslock").exists() and not (w / "area_1.parquet.new").exists()
+    assert "NOT KNOWN" not in str(said)
+
+
+@pytest.fixture
+def office(rig):
+    """The crawler of gus_dbw as its entry starts it, after the source was prepared. One area with the years 2023 to 2025 in the store."""
+    from jobs import ingest_gus_dbw as G
+    for k in ("OUT", "CACHE", "PARTS", "CKPT", "REFRESH_PARTS", "REFUSED_PARTS", "GUARD_SPILL"):
+        rig.mp.setattr(G, k, getattr(G, k))
+    said = []
+    rig.mp.setattr(G, "log", said.append)
+    s = rig.store("gus_dbw")
+    parquet(s / "area_1.parquet", n=3, year=2023)
+    rig.run("prepare", "gus_dbw", "--apply")
+    G.use_folder(co.begin("gus_dbw"))
+    d = os.path.join(G.REFRESH_PARTS, "area_1")
+    os.makedirs(d)
+    key = "GUSDBW:1:1:7:m1"
+    pq.write_table(pa.table({"series_key": [key] * 3, "obs_date": [dt.date(y, 12, 31) for y in (2023, 2024, 2025)], "value": [1.0] * 3}), s / "area_1.parquet")
+
+    def rebuild():
+        sid = R.begin_sweep(d, 1)
+        G.write_part(os.path.join(d, R.part_name(1, 1, 2025)), [(key, dt.date(2025, 12, 31), 2.0)], metadata=R.sweep_metadata(sid))
+        R.record_sweep_year(d, sid, 1, 1, 2025, 1, R.part_name(1, 1, 2025))
+        return G.finish_area(1, os.path.join(G.OUT, "area_1.parquet"), {}, 2025)
+    rig.G, rig.said, rig.rebuild, rig.s, rig.w = G, said, rebuild, s, rig.waiting("gus_dbw")
+    return rig
+
+
+def values(path):
+    return pq.read_table(path)["value"].to_pylist()
+
+
+def test_gus_a_rebuild_reads_the_stores_file_and_writes_into_the_waiting_folder(office):
+    assert office.G.OUT == str(office.w)
+    before = (office.s / "area_1.parquet").read_bytes()
+    assert office.rebuild(), office.said
+    assert values(office.w / "area_1.parquet") == [1.0, 1.0, 2.0] and (office.s / "area_1.parquet").read_bytes() == before
+    assert set(R.owed_areas(str(office.w))[0]) == {"1"} and R.owed_areas(str(office.s))[0] == {}
+
+
+def test_gus_new_and_gone_areas_look_into_both_folders(office):
+    areas = [{"id": 1}, {"id": 2}]
+    assert R.new_areas(areas, [], str(office.w)) == [2] and R.gone_areas([{"id": 2}], str(office.w)) == [1]
+    assert R.is_held(str(office.w), 1) and not R.is_held(str(office.w), 2)
+
+
+def test_gus_a_younger_file_in_the_store_stops_that_area_only(office):
+    assert office.rebuild()
+    waiting = (office.w / "area_1.parquet").read_bytes()
+    os.utime(office.w / "area_1.parquet", (OLD, OLD))
+    assert office.rebuild() is False and "younger" in office.said[-1]
+    assert (office.w / "area_1.parquet").read_bytes() == waiting
+
+
+def test_gus_the_run_ends_when_its_folder_is_no_longer_the_right_one(office):
+    os.remove(office.w / co.PREPARED)
+    with pytest.raises(co.FolderChanged):
+        office.rebuild()
+    assert not (office.w / "area_1.parquet").exists() and not list(office.w.glob("*.cand"))
+
+
+def test_gus_a_refreshed_area_is_due_again_when_the_store_holds_another_file(office):
+    note(office.w / "_refresh_state.json", {"1": {"last_refresh": dt.datetime.now().isoformat(), "rows_after": 99}})
+    assert R.marks_of_another_file(str(office.w)) == {"1"} and R.marks_of_another_file(str(office.s)) == set()
+    assert office.rebuild()
+    assert R.marks_of_another_file(str(office.w)) == set(), "its own file waits now"
+
+
 # ------------------------------------------------------------------ sending
 
 def test_sending_is_closed_from_prepare_to_the_flag_and_one_command_opens_it(rig):
