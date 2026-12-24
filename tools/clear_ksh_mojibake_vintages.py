@@ -117,7 +117,7 @@ def _drain_forecast(sidecar_after: dict) -> dict:
     try:
         from jobs import ingest_ksh_stadat as ig
         from updater.strategies.fetchers import ksh_stadat as fetch
-        cat = ig.load_catalog()
+        cat = ig.fetch_catalog()
     except Exception as e:                                       # noqa: BLE001
         return {"todo_before": None, "todo_after": None,
                 "note": f"catalogue unavailable ({type(e).__name__}) — drain not forecast"}

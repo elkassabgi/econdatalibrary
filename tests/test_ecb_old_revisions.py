@@ -71,7 +71,7 @@ def pub(tmp_path, monkeypatch):
     p = Ecb()
     monkeypatch.setattr(ecb, "_http_get", p.get)
     monkeypatch.setattr(ecb, "_build_path_key", lambda flow, d, keys: p.key)
-    monkeypatch.setattr(ecb, "_load_catalog", lambda d: {("ECB", f): {"agency": "ECB", "id": f, "version": "1.0"} for f in p.data})
+    monkeypatch.setattr(ecb, "_ask_flows", lambda: [{"agency": "ECB", "id": f, "version": "1.0"} for f in p.data])
     p.path = lambda stem: str(tmp_path / f"{stem}.parquet")
     for stem in STEMS:
         flow = stem.split("__")[1]

@@ -12,7 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from core import catalog_path, cutover, r2_util
+from core import catalog_path, coverage_dates, cutover, r2_util
 from updater import blob
 from updater import config as updater_config
 
@@ -58,6 +58,10 @@ def live(tmp_path, monkeypatch):
     monkeypatch.setattr(updater_config, "ROOT", str(root))
     monkeypatch.setattr(updater_config, "DATA_ROOT", str(full))
     monkeypatch.setattr(updater_config, "source_dir", lambda s: str(full / s))
+    monkeypatch.setattr(updater_config, "STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(updater_config, "STATE_DB", str(tmp_path / "state" / "state.db"))
+    monkeypatch.setattr(coverage_dates, "_store", None)
+    monkeypatch.setattr(coverage_dates, "_noted", {})
     monkeypatch.setattr(M, "ROOT", str(root))
     monkeypatch.delenv("ECONDL_DATA", raising=False)
     monkeypatch.delenv("ECONDL_CATALOG", raising=False)
@@ -97,6 +101,33 @@ def test_after_t0_catalogue_derive_and_verify_run_locally_under_the_lock(live, c
     assert not [ln for ln in out.splitlines() if ln.strip().startswith("NEXT: python core/sync_catalog_d1.py")], \
         "no bare pre-T0 step is printed after T0"
     assert os.environ["AQUEDUCT_BACKEND"] == "selfhost"
+
+
+def _dates(build):
+    c = sqlite3.connect(f"file:{build}?mode=ro", uri=True)
+    try:
+        return c.execute("SELECT start_date, end_date FROM series WHERE series_id='zz:a'").fetchone()
+    finally:
+        c.close()
+
+
+def test_after_t0_the_dates_of_what_it_derived_reach_the_catalogue(live):
+    """No pass runs here: this tool binds the state store itself. zz:a had a row without dates before the run."""
+    root, build, full, held = live
+    assert _dates(build) == (None, None)
+    assert M.main(["zz"]) == 0
+    assert _dates(build) == ("2024-01-01", "2024-01-01")
+    assert coverage_dates._store is None and coverage_dates._noted == {}, "a closed store is never left bound"
+
+
+def test_dates_that_cannot_be_booked_make_the_run_fail(live, monkeypatch, capsys):
+    from updater.state import StateStore
+
+    def no(*a):
+        raise sqlite3.OperationalError("locked")
+    monkeypatch.setattr(StateStore, "book_coverage", no)
+    assert M.main(["zz"]) == 1
+    assert "could not be booked" in capsys.readouterr().out and _dates(live[1]) == (None, None)
 
 
 def test_a_csv_older_than_the_parquet_is_derived_again_and_a_sibling_is_not_an_orphan(live, capsys):

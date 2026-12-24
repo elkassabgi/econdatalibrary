@@ -65,6 +65,17 @@ phase below refreshes every flow in SERVED_SDMX_FLOWS from stats.bis.org:
     catalogue id is served from CBS.parquet or LBS.parquet, so a pass that merged only the zips
     changed nothing a user can download. That claim is guarded at run time: a catalogued bis
     flow outside SERVED_SDMX_FLOWS books a named transient, so {} cannot hide it.
+  * WHEN THE API IS DOWN, THE FLOW'S BULK FILE (added 2026-12-24). stats.bis.org answered 503 ("all pods
+    are down") on 2026-12-24 03:14Z while data.bis.org/static/bulk/<flow>_csv_flat.zip, another host, was
+    served and new (2026-12-22). A request that fails or answers 429/5xx takes the slice from that zip.
+    The zip has labels in its cells ('US: United States'); _bulk_slices writes the codes back to the
+    API's shape, so the SAME _check_body and the SAME parser judge both. No second fetch is needed
+    there: the zip carries a length and a CRC. The file's age is judged ONCE for all FREQ: if one ends
+    before the store's newest date of that FREQ the whole file is refused, because an M slice alone
+    looks new for a month (D moves each day). A bulk merge REMOVES the API hash of its FREQ, so the next
+    API answer is always merged: an older bulk value can never stay behind an equal API hash. The
+    bulk hash has its own sidecar label ('<flow>:<FREQ>@bulk'). When the file's newest D date is
+    older than BULK_STALE_DAYS a named transient says so.
   * NOT MONITORED BY THE GATE: bis is `live: false` (workstation route), and the cadence is
     monthly, so served M data can lag upstream by up to about two cadence periods.
   * MEMORY: validating the 'D' slice holds ~710k parsed rows as Python objects (order of 1-2 GB);
@@ -78,8 +89,10 @@ import io
 import json
 import os
 
+import re
 import tempfile
 import time
+import zipfile
 
 import pyarrow as pa
 import requests
@@ -101,6 +114,9 @@ SERVED_SDMX_FLOWS = ("WS_CBPOL",)
 # re-grain (R22), so it refuses as structural until a human checks it.
 SDMX_STRUCTURE = {"WS_CBPOL": "BIS:WS_CBPOL(1.0)"}
 SDMX_SIDECAR = "_sdmx_vintages.json"
+# One zip per flow, all FREQ, codes with labels. Used only when the SDMX API does not answer.
+FLOW_BULK_URL = "https://data.bis.org/static/bulk/{flow}_csv_flat.zip"
+BULK_STALE_DAYS = 14        # the bulk file moves each working day; older than this is said, not hidden
 SDMX_PACE_S = 2.0          # seconds between SDMX requests (public API, no key)
 DEDUP = ("series_key", "obs_date")
 SIDECAR = "_bulk_vintages.json"
@@ -261,6 +277,81 @@ def _sdmx_get(sess, flow, freq) -> "tuple[int, bytes]":
     raise last
 
 
+def _is_down(status) -> bool:
+    """The API is not able to answer now. A 400/404 is an answer (the FREQ is not there) and never
+    goes to the bulk file."""
+    return status == 429 or status >= 500
+
+
+@with_field_size_limit(sdmx.CSV_FIELD_LIMIT)
+def _bulk_slices(sess, flow) -> "dict[str, bytes]":
+    """{FREQ: SDMX-CSV body} of one flow from its bulk file, in the shape of the API ('detail=dataonly').
+
+    The bulk header has labels ('FREQ:Frequency') and so has each dimension cell ('M: Monthly');
+    the code is the part before the first ':'. STRUCTURE_ID keeps its own colon
+    ('BIS:WS_CBPOL(1.0): Central bank policy rates'), so only ': <label>' goes there. A row without
+    a period is no observation (the CBS file has 229,406 of them, WS_CBPOL none). Raises on a cut or damaged zip (length, CRC)."""
+    fd, tmp = tempfile.mkstemp(suffix=".zip", prefix=f"bis_{flow}_")
+    os.close(fd)
+    try:
+        _download(sess, FLOW_BULK_URL.format(flow=flow), tmp)
+        with zipfile.ZipFile(tmp) as z:
+            names = [m for m in z.namelist() if m.endswith(".csv")]
+            if len(names) != 1:
+                raise ValueError(f"{len(names)} csv files in the zip")
+            out, wr = {}, {}
+            with z.open(names[0]) as raw:
+                rd = csv.reader(io.TextIOWrapper(raw, encoding="utf-8-sig", newline=""))
+                hdr = [h.split(":")[0] for h in next(rd)]
+                ti, vi, fi = hdr.index("TIME_PERIOD"), hdr.index("OBS_VALUE"), hdr.index("FREQ")
+                si = hdr.index("STRUCTURE_ID")
+                if vi != ti + 1:
+                    raise ValueError("OBS_VALUE does not follow TIME_PERIOD")
+                for row in rd:
+                    if len(row) != len(hdr):
+                        raise ValueError(f"a row has {len(row)} of {len(hdr)} fields")
+                    if not row[ti]:
+                        continue
+                    code = [c.split(":")[0] for c in row[:ti]]
+                    code[si] = re.sub(r": .*$", "", row[si], flags=re.S)
+                    fr = code[fi]
+                    if fr not in wr:
+                        out[fr] = io.StringIO(newline="")
+                        wr[fr] = csv.writer(out[fr], lineterminator="\n")
+                        wr[fr].writerow(hdr[:vi + 1])
+                    wr[fr].writerow(code + [row[ti], row[vi]])
+        return {fr: o.getvalue().encode("utf-8") for fr, o in out.items()}
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _bulk_for(sess, flow, layout, tally, dl) -> "tuple[dict, str]":
+    """({FREQ: body}, "") of a bulk file that may be used, or ({}, reason). Asked once per flow and pass."""
+    if dl.spent():                                           # the API request failed (the caller says so); this one was not made
+        tally.deferred_unit(f"{flow}: bulk file not asked, budget spent")
+        return {}, "no time left for the bulk file"
+    try:
+        slices = _bulk_slices(sess, flow)
+    except Exception as e:                                   # noqa: BLE001
+        return {}, f"bulk file: {type(e).__name__}: {str(e)[:100]}"
+    newest = {}
+    for fr in layout:
+        if fr not in slices:
+            return {}, f"bulk file: no {fr} slice"
+        dates = (sdmx.parse_period(ln.split(",")[-2])[0]          # <codes>,<period>,<value>
+                 for ln in slices[fr].decode("utf-8").splitlines()[1:])
+        newest[fr] = max((d for d in dates if d), default=dt.date.min).isoformat()
+        stored = max(layout[fr].values())
+        if newest[fr] < stored:
+            return {}, f"bulk file: its {fr} ends {newest[fr]}, before the store's {stored}"
+    if "D" in newest and _older_than(newest["D"], BULK_STALE_DAYS):
+        tally.transient_unit(f"{flow}: the API is down and the bulk file ends {newest['D']}")
+    return slices, ""
+
+
 def _bulk_rows(name, zip_path):
     """ig.iter_rows under the large-field csv limit. Until 2026-11-25 this reader got that limit only
     because importing jobs.ingest_bis_full (above) set it for the whole process; now it is scoped here."""
@@ -386,6 +477,7 @@ def _sdmx_prefetch(out_dir, sess, tally, dl, vint) -> dict:
                                  f"a served flow from nothing")
             continue
         order = sorted(layout, key=lambda fr: (fr != "M", fr))     # the served FREQ first
+        bulk = None                                                # ({FREQ: body}, reason), once per flow
         for fr in order:
             label = f"{flow}:{fr}"
             if dl.spent():
@@ -396,10 +488,35 @@ def _sdmx_prefetch(out_dir, sess, tally, dl, vint) -> dict:
             if requested:
                 time.sleep(SDMX_PACE_S)
             requested += 1
+            down, st = "", 0
             try:
                 st, body = _sdmx_get(sess, flow, fr)
+                if _is_down(st):
+                    down = f"HTTP {st}"
             except Exception as e:                           # noqa: BLE001
-                tally.transient_unit(f"{label}: request failed ({type(e).__name__})")
+                down = f"request failed ({type(e).__name__})"
+            if down:
+                if bulk is None:
+                    bulk = _bulk_for(sess, flow, layout, tally, dl)
+                slices, why = bulk
+                if why:
+                    tally.transient_unit(f"{label}: API {down}; {why}")
+                    continue
+                body = slices[fr]
+                print(f"[bis] {label}: API {down} - slice taken from the bulk file", flush=True)
+                blabel, sha = f"{fr}@bulk", hashlib.sha256(body).hexdigest()
+                if (vint.get(f"{flow}:{blabel}") or {}).get("sha256") == sha:
+                    continue
+                rows, problem, n_new = _check_body(body, flow, fr, layout[fr])
+                if problem:
+                    kind, why = problem
+                    (tally.structural_unit if kind == "structural" else tally.transient_unit)(
+                        f"{label}: bulk file: {why}")
+                    continue
+                if n_new:
+                    print(f"[bis] {label}: {n_new} upstream series not in the store - skipped "
+                          f"(only stored keys are refreshed, R278)", flush=True)
+                ready.setdefault(flow, []).append((blabel, sha, _table(rows)))
                 continue
             if st != 200:
                 tally.transient_unit(f"{label}: HTTP {st} for a FREQ the store holds")
@@ -438,6 +555,11 @@ def _sdmx_merge(out_dir, ready, tally, vint, cursors) -> "tuple[dict, int, objec
     for flow, slices in ready.items():
         path = os.path.join(out_dir, f"{flow}.parquet")
         label = flow + ":" + "+".join(fr for fr, _, _ in slices)
+        # Before a bulk merge the API hash of its FREQ goes away ON DISK: the store will no longer equal the
+        # API's last body, and a stop between the merge and the sidecar must not leave that hash behind.
+        api = [f"{flow}:{fr[:-len('@bulk')]}" for fr, _, _ in slices if fr.endswith("@bulk")]
+        if [vint.pop(k) for k in api if k in vint]:
+            _save_sdmx(out_dir, vint)
         try:
             before = blob.row_count(path)
             new = pa.concat_tables([t for _, _, t in slices])
@@ -467,9 +589,13 @@ def _sdmx_merge(out_dir, ready, tally, vint, cursors) -> "tuple[dict, int, objec
         today = dt.date.today().isoformat()
         for fr, sha, _ in slices:
             vint[f"{flow}:{fr}"] = {"sha256": sha, "pulled": today}
-        blob.write_bytes_atomic(os.path.join(out_dir, SDMX_SIDECAR),
-                                json.dumps(vint, indent=2, sort_keys=True).encode("utf-8"))
+        _save_sdmx(out_dir, vint)
     return changed_cat, total, maxd
+
+
+def _save_sdmx(out_dir, vint) -> None:
+    blob.write_bytes_atomic(os.path.join(out_dir, SDMX_SIDECAR),
+                            json.dumps(vint, indent=2, sort_keys=True).encode("utf-8"))
 
 
 def _load_sdmx(out_dir) -> dict:

@@ -333,7 +333,7 @@ def test_stat_slovenia(here, monkeypatch, ended):
     d = here(m)
     monkeypatch.setattr(m, "_out_dir", lambda: str(d))
     ids = ["AAA01S", "AAA02S", "AAA03S"]
-    (d / "_catalog.json").write_text(json.dumps([{"id": f"{t}.px"} for t in [*ids, "AAABUSY"]]), encoding="utf-8")
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: [f"{t}.px" for t in [*ids, "AAABUSY"]])
     _store(d / "AAA.parquet", [f"SI:{t}:C=x" for t in ids[:2]])
     monkeypatch.setattr(m, "_get_meta", _meta_of(m, "02S"))
     monkeypatch.setattr(m, "_post_query", lambda sess, tid, body: None)
@@ -663,6 +663,32 @@ def test_damodaran_a_refused_merge_marks_nothing(here, monkeypatch):
         assert asked == ["a", "b", "c"]
 
 
+def test_damodaran_a_store_with_the_old_keys_marks_nothing(here, monkeypatch):
+    """Nothing is merged then, so no workbook counts as visited: after the store is repaired each one is asked."""
+    from updater.strategies.fetchers import damodaran as m
+    d, asked = here(m), []
+    _store(d / "damodaran.parquet", ["DAMODARAN:a:EV:US"])
+    monkeypatch.setattr(m, "_ingest_mod", lambda: types.SimpleNamespace(
+        ANNUAL_DATASETS=[(n, f"http://x/{n}.xlsx", "country") for n in ("a", "b", "c")],
+        parse_dataset=lambda data, ds, url, sheets: ([f"DAMODARAN:{ds}:EV__All:US"], [dt.date(2026, 1, 1)], [2.0])))
+    monkeypatch.setattr(m.requests, "get", lambda url, **k: asked.append(url[9]) or _answer(200, b"x" * 2000))
+    with pytest.raises(DefinitiveError, match="DOUBLED"):
+        m.update(UNIT, None)
+    asked.clear()
+    _store(d / "damodaran.parquet", ["DAMODARAN:a:EV__All:US"])
+    m.update(UNIT, None)
+    assert asked == ["a", "b", "c"]
+
+
+def test_who_a_whole_pass_where_everything_is_missing_is_still_a_stop(here, monkeypatch):
+    from updater.strategies.fetchers import _who_base as m
+    here(m)
+    monkeypatch.setattr(m, "_published_indicators", lambda source_id, prefix: [f"I{i:02d}" for i in range(12)])
+    monkeypatch.setattr(m, "_get", lambda url: None)
+    with pytest.raises(DefinitiveError, match="all 12 attempted"):
+        m.run("who_sdg", "WHO_SDG")
+
+
 def test_unhcr_passes_share_one_cycle(here, monkeypatch):
     from updater.strategies.fetchers import unhcr as m
     d, asked = here(m), []
@@ -714,7 +740,7 @@ def _two_groups(m, monkeypatch, d, gone):
     """Two held groups of stat_slovenia. The tables in `gone` have no metadata; the others are current."""
     monkeypatch.setattr(m, "_out_dir", lambda: str(d))
     ids = ["AAA01S", "AAA02S", "BBB01S", "BBB02S", "BBB03S"]
-    (d / "_catalog.json").write_text(json.dumps([{"id": f"{t}.px"} for t in ids]), encoding="utf-8")
+    monkeypatch.setattr(m, "_load_catalog", lambda out_dir: [f"{t}.px" for t in ids])
     for g in ("AAA", "BBB"):
         _store(d / f"{g}.parquet", [f"SI:{t}:C=x" for t in ids if t[:3] == g], None)
     asked = []

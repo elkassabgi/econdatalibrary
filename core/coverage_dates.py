@@ -28,8 +28,13 @@ a later CSV of it is accepted. updater/health.py and the mail show the count for
     X0 period codes of cbs_nl). A name is refused also when the dates agree, so the mail keeps saying that it is open.
 Left alone: the sources of core.sync_state_d1.DATA_THROUGH_FROM_D1 (sec_edgar); their own refresher writes the dates.
 
-NOT COVERED: a CSV written outside a pass (tools/derive_csv_bulk.py, core/derive_csv.py's own main,
-tools/make_servable.py, the lanes), and the last CSVs (fewer than BOOK_EVERY) before a kill inside one derive call.
+WHO KEEPS THEM. A caller of derive.derive_and_put says after T0 where the dates go: bind(a state store), as a pass and
+tools/make_servable.py do, or bind(NOT_KEPT) when it does not want them. With neither, or with a store that is closed,
+keeping() raises before the first PUT, and book() answers False (it answered True and the dates were lost).
+
+NOT COVERED: a CSV that a tool or a lane PUTs itself, without derive_and_put (tools/derive_csv_bulk.py,
+core/derive_csv.py's own main, tools/derive_*_tables.py, the statcan lanes), and the last CSVs (fewer than BOOK_EVERY)
+before a kill inside one derive call.
 
     python core/coverage_dates.py --dry-run      # what is owed and what is refused
     python core/coverage_dates.py --apply        # pay it now (after T0; the lock is taken here)
@@ -43,6 +48,7 @@ import gzip
 import io
 import os
 import re
+import sqlite3
 import sys
 import threading
 
@@ -72,15 +78,38 @@ MEASURES = ("value", "cell_value", "avg_interest_rate_amt")
 _ISO = re.compile(r"\d{4}-\d{2}-\d{2}")
 _lock = threading.Lock()
 _noted: dict = {}                     # series_id -> (start, end, why not or None), not yet in the state
-_store = None                         # the state store of the running pass (bind)
+_store = None                         # the state store of the running pass (bind), or NOT_KEPT
+NOT_KEPT = object()                   # bind(NOT_KEPT): this caller says on purpose that no date is kept
 
 
 def active() -> bool:
     return cutover.is_cut_over()
 
 
+def _unbound() -> "str | None":
+    """Why no date can be booked now, or None."""
+    if _store is None:
+        return "no state store is bound (coverage_dates.bind)"
+    try:
+        _ = getattr(getattr(_store, "db", None), "total_changes", None)  # no SQL: it raises on a closed connection
+    except sqlite3.ProgrammingError as e:
+        return f"the state store that is bound cannot be used ({e})"
+    return None
+
+
+def keeping() -> bool:
+    """Must a derive keep the dates of what it PUTs? Asked before the first PUT: it raises when they would be lost."""
+    if not active() or _store is NOT_KEPT:
+        return False
+    why = _unbound()
+    if why:
+        raise RuntimeError(f"the dates of the CSVs would be lost: {why}. Bind the state store of this run, or "
+                           f"coverage_dates.NOT_KEPT if they are not wanted. Nothing was PUT.")
+    return True
+
+
 def bind(store) -> None:
-    """The state store in which derive books the dates of this pass."""
+    """The state store in which derive books the dates of this pass; NOT_KEPT; or None when the store is closed."""
     global _store
     _store = store
 
@@ -136,6 +165,8 @@ def _is_fence(e) -> bool:
 
 def note(series_id: str, body: bytes) -> None:
     """Remember the dates of a CSV that is now served. Never raises: a date must not fail a good publish."""
+    if _store is NOT_KEPT:
+        return
     sid = str(series_id)
     try:
         s = span(body, TIME_IN_KEY.get(sid.split(":", 1)[0]), sid)
@@ -157,11 +188,19 @@ def forget(series_ids) -> None:
 
 def book(at_least: int = 1) -> bool:
     """Move what was noted to the state, in one transaction, when `at_least` CSVs wait. Call it from the thread that
-    owns the store. False when it failed: then the dates stay in memory and the next call tries again."""
+    owns the store. False when it failed or no store is bound: then the dates stay in memory for the next call."""
     with _lock:
         got = dict(_noted) if len(_noted) >= at_least else {}
-    if not got or _store is None:
+    if not got:
         return True
+    if _store is NOT_KEPT:
+        with _lock:
+            _noted.clear()
+        return True
+    if _store is None:
+        print(f"[coverage] the dates of {len(got):,} series are NOT booked: {_unbound()}; kept in memory only",
+              flush=True)
+        return False
     try:
         _store.book_coverage({s: v[:2] for s, v in got.items() if v[2] is None},
                              {s: v[2] for s, v in got.items() if v[2] is not None})

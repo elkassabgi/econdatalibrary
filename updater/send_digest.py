@@ -297,6 +297,22 @@ def live_source_ids(entries) -> set:
     return {e["source_id"] for e in entries if bool(e.get("live", False))}
 
 
+NEVER_RUN_NAMES = 40
+
+
+def never_run_line(entries, seen, paused_ids=()) -> str:
+    """The live sources without a unit_state row, or "" when every one has a row. The mail is built from those rows, so
+    such a source failed the health gate (RED-UNRUN) and the mail did not name it. `seen` holds the source ids that
+    have a row. A killed first run leaves no row either, so the words are "to an end"."""
+    ids = sorted(live_source_ids(entries or []) - set(seen) - set(paused_ids))
+    if not ids:
+        return ""
+    named, withheld = _split_withheld(ids)
+    more = len(named) - NEVER_RUN_NAMES
+    return (f"live, but never run to an end ({len(ids)} source(s), no state row): "
+            f"{_orphan_text(named[:NEVER_RUN_NAMES], withheld)}" + (f" and {more} more" if more > 0 else ""))
+
+
 # The first-pass crawlers (orchestrate.py FIRSTPASS_DIRS) are excluded from the normal run and
 # have no unit_state row, so nothing reported them at all until 2026-09-03 — the day gus_dbw sat
 # stalled for two hours and was found only by accident. Six hours is deliberately loose: cbs_nl
@@ -911,6 +927,18 @@ def launcher_watchdog_lines(beat, now) -> list:
     return out + [""]
 
 
+def list_renewal_lines(beat, now) -> list:
+    """Tables that a publisher has and we do not (updater/list_renewal.py mail_lines holds the text). [] without a beat:
+    the publisher-notice section names an unreadable one. Never raises."""
+    if not isinstance(beat, dict) or "unreadable" in beat:
+        return []
+    try:
+        from updater.list_renewal import mail_lines                       # noqa: PLC0415
+        return mail_lines(beat.get("list_renewal"), now)
+    except Exception as e:                                                # noqa: BLE001 - a section, not the run
+        return [f"  publishers' lists: could not be rendered ({type(e).__name__}), new tables are unknown (ATTENTION)", ""]
+
+
 FALLBACK_ROUTE_HEAD = ("  ran on a fallback route - the NEWEST RECORDED pass of each unit below says so. The time is "
                        "that pass's own (UTC): it is a pass of this mail's run only if that time is inside this run.")
 # runs rows that record no pass of the unit's fetcher: orchestrate writes `locked` when another run holds the
@@ -967,7 +995,17 @@ REST_HEAD = ("  resting - the sources below owe only things that they cannot get
 REST_SAYS_NOTHING = FALLBACK_NOT_A_PASS + ("transient_fail", "definitive_fail", "killed_external")
 
 
-def rest_lines(runs, shown, mark) -> list:
+STOPPED_HEAD = ("  stopped at the publisher - these tables still answer, but the publisher does not update them any more "
+                "(from the newest recorded pass of each source; the time is that pass's own, UTC):")
+
+
+def stopped_lines(runs, shown, mark) -> list:
+    """rest_lines for notes.STOPPED_NOTE, with its own heading and room for the names."""
+    got = rest_lines(runs, shown, mark, width=900)
+    return [STOPPED_HEAD] + got[1:] if got else []
+
+
+def rest_lines(runs, shown, mark, width=150) -> list:
     """The units whose newest pass holds a segment that starts with `mark` (notes.REST_NOTE), or [] for none. The row
     under "Needs attention" is cut before that segment, and a rest that nobody sees looks like a source that is well
     except for one table. The same reading of `runs` and `shown` as fallback_route_lines. Changes no status, no
@@ -978,8 +1016,44 @@ def rest_lines(runs, shown, mark) -> list:
         seg = next((s for s in str(r.get("note") or "").split("; ") if mark and s.startswith(mark)), None)
         if seg is not None and (sid, uid) in shown:
             unit = sid if uid in (None, "", "_all") else f"{sid}/{uid}"
-            out.append(f"     {unit:20} recorded {r.get('ts_utc')}  {seg[len(mark):].strip()[:150]}")
+            out.append(f"     {unit:20} recorded {r.get('ts_utc')}  {seg[len(mark):].strip()[:width]}")
     return [REST_HEAD] + out + [""] if out else []
+
+
+NO_CONNECTION_HEAD = ("  no connection to the publisher - every pass of the sources below since the date ended before the "
+                      "publisher's computer took the connection. The stored data stays. If other sources work, the cause is probably at the publisher:")
+_NO_CONNECTION = _re.compile(r"ConnectTimeout|NewConnectionError|NameResolutionError|getaddrinfo failed"
+                             r"|Failed to establish a new connection|Connection refused", _re.I)
+_HTTP_STATUS = _re.compile(r"\bHTTP[ /:]*(?:Error )?[1-5]\d\d\b|\b[45]\d\d (?:Client|Server) Error", _re.I)
+NO_CONNECTION_PASSES = 2         # one such pass is an ordinary bad moment
+
+
+def no_connection_lines(runs, shown) -> list:
+    """The units whose last NO_CONNECTION_PASSES or more passes ALL ended with no connection, or [] for none.
+
+    An answer of any kind breaks the row: an HTTP error, a slow body (ReadTimeout) and a dropped connection say that
+    the publisher's computer is there. The same reading of `runs` and `shown` as fallback_route_lines. Changes no
+    status, no count and no gate."""
+    passes: dict = {}
+    for r in runs:
+        if r.get("status") not in FALLBACK_NOT_A_PASS:
+            passes.setdefault((r["source_id"], r["unit_id"]), []).append(r)
+    out = []
+    for (sid, uid), rows in sorted(passes.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+        n = 0
+        for r in reversed(rows):
+            note = str(r.get("note") or "")
+            if (r.get("status") != "transient_fail" or not _NO_CONNECTION.search(note)
+                    or _HTTP_STATUS.search(note)):              # one of its hosts answered
+                break
+            n += 1
+        if n < NO_CONNECTION_PASSES or (sid, uid) not in shown:
+            continue
+        good = next((r for r in reversed(rows) if r.get("status") in ("ok", "no_change")), None)
+        unit = sid if uid in (None, "", "_all") else f"{sid}/{uid}"
+        out.append(f"     {unit:20} since {str(rows[-n].get('ts_utc'))[:10]} ({n} passes); last clean pass "
+                   + (str(good.get("ts_utc"))[:10] if good else "not in the kept history"))
+    return [NO_CONNECTION_HEAD] + out + [""] if out else []
 
 
 def is_late(cadence: str, ts, now) -> bool:
@@ -1154,6 +1228,7 @@ def main() -> None:
         _csvq = [f"  key form holds: could not be read ({type(_ke).__name__})", ""] + _csvq
     _csvq = _csvq + part_notes_lines(os.path.join(os.path.dirname(STATE), "part_notes.json"), dt.datetime.now(dt.timezone.utc))
 
+    _seen, _paused_ids = {r[0] for r in rows}, set()
     # PAUSED ON PURPOSE: computed once, rendered in both bodies. Their state rows are frozen at the last run, so an
     # old "ok" must not count as current and an old error asks for nothing. An unreadable rule is SAID.
     try:
@@ -1163,6 +1238,9 @@ def main() -> None:
         rows = [r for r in rows if r[0] not in _paused_ids]
     except Exception as _pe:                                          # noqa: BLE001
         _paused = [f"  paused sources: could not be listed ({type(_pe).__name__})", ""]
+
+    # An unreadable state file shows no row of any source and has its own sentence at the top.
+    _never = never_run_line(_entries, _seen, _paused_ids) if state_err is None else ""
 
     # CSV DEBTS THAT A csv_ended CLAIM EXCUSES: computed once, rendered in both bodies.
     _ended = csv_ended_section(os.path.join(os.path.dirname(STATE), "health.json"),
@@ -1215,6 +1293,20 @@ def main() -> None:
     except Exception as _re_:                                         # noqa: BLE001
         _rest = [f"  resting sources: could not be read ({type(_re_).__name__}) - whether a source rests is "
                  f"unknown this morning", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
+        from updater.notes import STOPPED_NOTE                        # noqa: PLC0415
+        _rest = _rest + stopped_lines(_hist, _shown, STOPPED_NOTE)
+    except Exception as _se:                                          # noqa: BLE001
+        _rest = _rest + [f"  tables that stopped at the publisher: could not be read ({type(_se).__name__})", ""]
+    try:
+        if _hist_err:
+            raise _hist_err
+        _noconn = no_connection_lines(_hist, _shown)
+    except Exception as _nc:                                          # noqa: BLE001
+        _noconn = [f"  no connection to the publisher: could not be read ({type(_nc).__name__}) - unknown this "
+                   f"morning", ""]
     try:
         if _hist_err:
             raise _hist_err
@@ -1332,6 +1424,8 @@ def main() -> None:
         lines.append("")
     if _dcrash:                                 # directly below the attention rows
         lines += ["  " + s for s in _dcrash] + [""]
+    if _never:
+        lines += ["  !! " + _never, ""]
     if progress:
         lines.append("  in progress (normal) - too large for one run; in its last run each attempted a part "
                      "of its work, nothing failed, and the health check found nothing else wrong (apart from a "
@@ -1388,8 +1482,12 @@ def main() -> None:
     # LAUNCHER WATCHDOG (2026-11-12): the same beat, its GAVE-UP / CANNOT TELL / stale-look / pinned-hash lines
     _lwatch = launcher_watchdog_lines(_beat, dt.datetime.now(dt.timezone.utc))
     lines += _lwatch
+    # LISTS OF THE PUBLISHERS (2026-12-24): tables that they have and we do not, and how old each list is
+    _lists = list_renewal_lines(_beat, dt.datetime.now(dt.timezone.utc))
+    lines += _lists
     if _fbroute:
         lines += _fbroute
+    lines += _noconn                            # [] when every publisher takes the connection
     lines += _rest                              # [] when nothing rests
     for r in ok:
         # A "data through" frontier far in the future is a legitimate projection
@@ -1442,6 +1540,8 @@ def main() -> None:
         not_saved_html += warn_box(_dcrash)
 
     notes_html = ""
+    if _never:
+        notes_html += _note(f"<b style='color:{amber};'>{esc(_never)}</b>")
     if orphans:
         notes_html += _note(
             f"<b>{len(orphans)}</b> unmanaged leftover state row(s), excluded from the counts "
@@ -1492,6 +1592,11 @@ def main() -> None:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _values if l.strip()))
     if _fbroute:                                # the same lines as the text body
         notes_html += _note("<br>".join(esc(l.strip()) for l in _fbroute if l.strip()))
+    if _noconn:
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _noconn if l.strip()))
+    if _lists:                                  # the same lines as the text body
+        notes_html += _note("<br>".join(f"<b style='color:{red};'>{esc(l.strip())}</b>" if "(ATTENTION)" in l
+                                        else esc(l.strip()) for l in _lists if l.strip()))
     if _rest:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _rest if l.strip()))
 
