@@ -28,7 +28,7 @@ import os
 import sqlite3
 import uuid
 
-from ... import blob, config
+from ... import blob, config, unrecorded
 from ...errors import DefinitiveError, TransientError
 from ..base import Result
 from ._common import finalize
@@ -78,6 +78,7 @@ class CsvPending:
         self.keep_debt = keep_debt
         self.unmade: dict = {}                 # {part: info}: its CSVs are owed, and no version of it is known
         self.path, self.source = os.path.join(out_dir, FILE), source
+        unrecorded.own_mark()                  # this file holds the debt: no second note of it
         self.versions, self.save_versions, self.path_of = versions, save_versions, path_of
         self.parts: dict = {}                  # {part: (version, info)}: stored, CSV step not known to be finished
         self.owed: set = set()                 # those of an earlier pass, not replaced again in this one

@@ -41,6 +41,7 @@ import uuid
 
 from . import blob as blobmod
 from . import config
+from . import unrecorded
 from .error_text import no_request_query
 
 # R2 object keys for the state round-trip. The state ALWAYS lives in R2
@@ -308,6 +309,7 @@ def pull_state() -> int:
             except OSError:
                 pass
     _record_etag(etag_after)
+    unrecorded.state_replaced()
     print(f"[pull-state] ok: {len(data):,} B compressed -> {raw_len:,} B at "
           f"{config.STATE_DB} (etag {etag_after})")
     return 0
@@ -488,6 +490,11 @@ def push_state() -> int:
     r2.put_atomic(written, comp)
     print(f"[push-state] ok: r2://{r2.bucket}/{STATE_KEY} (etag {new_etag}) "
           f"+ backup {written}")
+
+    try:
+        unrecorded.state_saved(r2)
+    except Exception as e:                                       # noqa: BLE001 - a note too many only makes CSVs again
+        print(f"[push-state] the notes of paid passes could not be removed ({type(e).__name__})", file=sys.stderr)
 
     # RETENTION (cost plan 2026-08-18): nothing ever deleted the backups and
     # 275 had accumulated. Newest 7 has covered every restore this store has

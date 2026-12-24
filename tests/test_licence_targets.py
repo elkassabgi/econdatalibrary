@@ -831,3 +831,8 @@ def test_before_t0_the_only_copy_on_r2_needs_the_agreement_too(tmp_path, monkeyp
     assert delist_source_rows.main(["foo", "--purge-csv-prefix=", "--only-copy-agreed", YES, "--apply"]) == 0
     assert "before T0 there is no removal log" in capsys.readouterr().out
     assert sorted(s3.objects) == ["clean_full/foo_direct/z.parquet", "series/foo_direct%3Aa.csv"]
+
+
+def test_the_folder_of_the_notes_has_one_name():
+    from updater import unrecorded
+    assert unrecorded.R2_PREFIX == lt.UNRECORDED

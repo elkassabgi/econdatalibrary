@@ -471,7 +471,8 @@ def test_no_other_place_in_merge_publishes_a_file():
     write or move a file, is either known here as harmless or is one of the three that publish."""
     import ast
     import inspect
-    harmless = {("fsblob", n) for n in ("row_count", "read_table", "exists", "stored_size", "local_copy")} | {
+    harmless = {("fsblob", n) for n in ("row_count", "read_table", "exists", "stored_size", "local_copy", "stored_rows",
+                                              "is_damage", "note_unreadable")} | {
         ("blob", "get"), ("shutil", "disk_usage"), ("shutil", "rmtree")}
     # pq.write_table: into a buffer, and the empty table into the temporary file of the bounded merge
     files = {("_table_to_bytes", "buf"), ("merge_and_write_bounded", "tmp")}

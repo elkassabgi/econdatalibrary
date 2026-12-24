@@ -319,6 +319,8 @@ def process_one(ds, dry=False):
     except BaseException:
         os.remove(tmp)
         raise
+    from core.atomic import to_disk  # noqa: PLC0415
+    to_disk(tmp)
     os.replace(tmp, out_path)
     status = "full" if rows >= expected else "short"
     append_manifest({"id": iid, "status": status, "rows": rows, "n_series": nser,

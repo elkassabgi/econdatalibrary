@@ -895,6 +895,8 @@ def run_sliced(flow: str, agency: str, source_id: str):
                 pinned = dims                         # first ingest: the later slices must agree
             sp = _slice_path(sdir, lab)
             pq.write_table(tbl, sp + ".tmp", compression="zstd")
+            from core.atomic import to_disk  # noqa: PLC0415
+            to_disk(sp + ".tmp")
             os.replace(sp + ".tmp", sp)
         else:
             empties.append(lab)

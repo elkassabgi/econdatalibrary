@@ -6,6 +6,7 @@ is the architectural fix for the 79 sources that froze existing series on re-run
 """
 from __future__ import annotations
 import json
+import os
 import sqlite3
 import sys
 from datetime import datetime, timezone, timedelta
@@ -166,6 +167,17 @@ def _clean_debt_note(note):
     except ValueError:
         is_list = False
     return no_request_query(words) + _KEYS_MARK + keys if is_list else no_request_query(note)
+
+
+def commits_to_disk(path: str) -> None:
+    """Wait until every commit of this state.db is on the disk. The store runs in WAL mode with synchronous=NORMAL: a
+    commit then survives the end of the process, but after a loss of power the last ones can be gone. They are all in the
+    -wal file; without one the last connection has moved them into state.db and flushed that."""
+    try:
+        with open(path + "-wal", "rb+") as f:
+            os.fsync(f.fileno())
+    except FileNotFoundError:
+        pass
 
 
 class StateStore:

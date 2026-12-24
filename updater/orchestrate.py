@@ -25,10 +25,12 @@ import sys
 import time
 
 from . import ask_again
+from . import blob as _store_files
 from . import config
 from . import merge
 from . import registry
 from . import release_calendar
+from . import unrecorded
 from .state import CSV_DRAIN_ALL, StateStore, now_utc
 from .strategies import get as get_strategy
 from .strategies.base import DATE_TAIL, NO_STAMP, PROBE_NOTE, stamp_token
@@ -1626,7 +1628,7 @@ _UNMAPPED_KEYS_MARK = " keys="
 _UNHOMED_SOURCES: set = set()
 # Shared with send_digest.kind_of (R142's marker rule): a note segment that starts with it is a real failure.
 # It lives in the stdlib-only updater/notes.py so the digest can read it without importing this module.
-from .notes import UNHOMED_NOTE  # noqa: E402
+from .notes import STORE_UNREADABLE_NOTE, UNHOMED_NOTE  # noqa: E402
 
 
 def _record_build_receipt(store, unit, res, status: str, *, dry: bool, unhomed: bool) -> bool:
@@ -4640,6 +4642,90 @@ def _catalog_ids_for(source_id: str, changed_keys):
         con.close()
 
 
+def _dead_pass(unit) -> bool:
+    """Is there a note of a pass of this unit that died (unrecorded.py)? Then it gets a turn although the publisher has
+    nothing new. A note that cannot be read waits for the unit's next turn, which reads it again and must succeed."""
+    try:
+        return unrecorded.read(unit.source_id, unit.unit_id) is not None
+    except Exception as e:                               # noqa: BLE001
+        print(f"[orchestrator] {unit.key}: the note of an earlier pass cannot be read ({type(e).__name__})", flush=True)
+        return False
+
+
+def _book_dead_pass(unit, store, dead: dict) -> set:
+    """The pass before stored new values and ended before their CSVs were made and the unit was recorded. Book what it owes:
+    its series in csv_retry_queue, or a full re-derive when they cannot all be named. Returns the ids that it queued,
+    or none when a file of them is not here: a CSV made from an older copy would take its id off the queue."""
+    src, why, ids = unit.source_id, "the pass before stored new values and ended before their CSVs", set()
+    if _catalog_series_count(src) == 0:                  # e.g. sec_edgar_13f: a source without a series has no CSV
+        print(f"[orchestrator] {unit.key}: {why}, but the catalogue holds no series of it - nothing is owed", flush=True)
+        return set()
+    if dead["all_named"]:
+        try:
+            got, unmapped = _map_changed(src, sorted({k for _f, k in dead["keys"]}), True)
+            ids, unmapped = set(got), set(unmapped)
+            if unmapped:                                 # some catalogues name the file, alone or before the store key
+                stems = {(os.path.basename(f)[:-len(".parquet")], k) for f, k in dead["keys"] if k in unmapped}
+                ids |= set(_map_changed(src, sorted({s for s, _k in stems} | {f"{s}:{k}" for s, k in stems}), True)[0])
+        except Exception as e:                           # noqa: BLE001 - unknown counts as owed
+            print(f"[orchestrator] {unit.key}: the catalogue could not be asked ({type(e).__name__})", flush=True)
+            ids = set()
+    if ids and len(ids) <= CURSOR_CAP:
+        store.enqueue_csv_retry(src, sorted(ids), why)
+        what = f"{len(ids):,} CSV(s) queued"
+    else:
+        files = [os.path.basename(f) for f in dead["files"]]
+        store.note_full_rederive_owed(src, note=f"{why}: {', '.join(files[:10])}"
+                                                + (f" and {len(files) - 10} more" if len(files) > 10 else ""))
+        what, ids = "a full re-derive is owed", set()
+    print(f"[orchestrator] {unit.key}: {why} ({len(dead['files']):,} file(s)) - {what}", flush=True)
+    if _store_files._r2_routed() is not None:
+        for f in dead["files"]:                          # the CSV step reads this machine's copy, and a new runner has none
+            if not _fetch_store_file(f):
+                ids = set()
+    return ids
+
+
+def _pay_dead_pass(unit, blob, store, ids: set) -> None:
+    """On a cloud runner, after a turn that stored nothing: make the CSVs that _book_dead_pass queued. The drain after the
+    loop does not run there, because a runner has only the files of its own pass; these files were fetched for this. Other
+    queued ids are not touched. What is not made stays queued, for the unit's next changed pass or the workstation's pass."""
+    if not ids or _served_by_lane(unit.source_id):
+        return
+    try:                                                 # skip: these ids can stand behind more others than one drain takes
+        _drain_csv_retry_queue(unit, blob, store,
+                               skip={r["series_id"] for r in store.csv_retries(unit.source_id)} - set(ids))
+    except Exception as e:                               # noqa: BLE001 - the unit's own turn ended well
+        print(f"[orchestrator] {unit.key}: the CSVs of the pass that ended early stay queued ({type(e).__name__}: "
+              f"{no_request_query(ascii(e))[:120]})", flush=True)
+        _note_drain_crash(store, unit.source_id, e)
+
+
+def _fetch_store_file(name: str) -> bool:
+    """Bring the store's file to its place on this machine, if another or no copy is there. Is the stored file here now?"""
+    from .strategies.fetchers._csv_pending import not_the_stored_file                  # noqa: PLC0415
+    path = os.path.join(os.path.dirname(os.path.abspath(config.DATA_ROOT)), *name.split("/"))
+    try:
+        if not not_the_stored_file(path):
+            return True
+        got = _store_files.local_copy(path)
+        if got and got[1]:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.replace(got[0], path)
+        return bool(got)
+    except Exception as e:                               # noqa: BLE001
+        print(f"[orchestrator] {name} could not be fetched ({type(e).__name__}) - its CSVs stay queued", flush=True)
+        return False
+
+
+def _with_unreadable(err) -> str:
+    """The error text of a unit, with the store files that this pass could not read named first."""
+    bad, text = _store_files.unreadable_text(), str(err)
+    if not bad or text.startswith(STORE_UNREADABLE_NOTE):
+        return text
+    return f"{bad}; {text}" if text else bad
+
+
 def _settle_changed_set(unit, res) -> set:
     """Compare what the fetcher REPORTED (series_cursors) with what the merges CHANGED (merge.change_report), before
     the status is judged. Returns the series keys that this function added to series_cursors: they are for the CSV
@@ -4730,6 +4816,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
     store = store or StateStore()
     _DRAIN_COUNTED.clear()
     coverage_dates.bind(store)               # derive books the dates of what it PUTs in this state
+    unrecorded.pass_begins()
     # Validate the registry up front — fail loudly rather than silently run a
     # malformed/incomplete registry (the documented coverage gate). The expected
     # count is the MEASURED number from updater/REGISTRY_RECONCILIATION.md (§5.6).
@@ -5139,7 +5226,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             except Exception:                                # noqa: BLE001 - a log line never ends the run
                 pass
             continue
-        if not force and vintage is None:
+        if not force and vintage is None and not _dead_pass(unit):
             # Upstream unchanged. An EARNED no_change — the probe produced a
             # vintage token equal to the stored one (§5.2) — is RECORDED, so
             # checked_at/last_success advance honestly; otherwise a quiet but
@@ -5205,6 +5292,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             continue
 
         merge.impossible_reset()   # per-unit, so the count below is THIS source's
+        _store_files.unreadable_reset()
         t0 = time.time()
         try:
             # sane_since GUARDS THE CURSOR AT THE HAND-OFF, not in each fetcher. The stored
@@ -5224,10 +5312,16 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             #
             # None means "no usable lower bound", which every fetcher already handles: it is
             # what a first run passes.
+            _dead = unrecorded.read(unit.source_id, unit.unit_id)
+            _dead_ids = set()
+            if _dead:
+                _dead_ids = _book_dead_pass(unit, store, _dead)
+                unrecorded.booked(_dead)                                 # only now: the debt is in the state
             _queued_before = _batch_rows(unit, store)
             with _unit_deadline(unit.key, _unit_window_min()), _csv_field_size_limit(FETCH_CSV_FIELD_LIMIT):
                 begin_cursor_report()
                 begin_change_report()
+                unrecorded.begin(unit.source_id, unit.unit_id)
                 res = strat.run(unit, since=sane_since((us or {}).get("last_obs_date")))
             _late = _settle_changed_set(unit, res)
             # NO_STAMP (strategies/base.py): the fetcher asks that THIS pass store no vintage at all (ons_uk's
@@ -5311,7 +5405,9 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
             _begin_unit_turn_end(res)
             if not dry:
                 _settle_csv_batch(unit, res, store, _queued_before)
+            _csv_step = False
             if _should_derive_csvs(status, getattr(res, "changed_keys", None)) and not dry and not _served_by_lane(unit.source_id):
+                _csv_step = True
                 # HARD FENCE around the WHOLE csv phase (2026-08-18): abs's
                 # post-merge phase ran 115 silent minutes past every soft budget
                 # (run 32054925848) until the 285-min step kill destroyed the
@@ -5496,6 +5592,14 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                         f"{UNHOMED_NOTE}: a changed id or key is not booked (the state write failed, or the csv "
                         f"phase stopped at the time fence or before the mapping), "
                         f"so the build is not confirmed and a later pass rebuilds"), err_note) if x)
+            # A pass that met a store file it could not read is not ok, whatever its fetcher made of it: a count of 0,
+            # or an error that was caught for one table. No vintage and no build receipt, so a later pass comes back.
+            if _store_files.unreadable_text():
+                err_note = _with_unreadable(err_note or "")
+                print(f"[orchestrator] {unit.key}: {ascii(err_note[:300])}", flush=True)
+                ok, _lost = False, True
+                if status in ("ok", "no_change"):
+                    status = "partial"
             # last_obs_date must never regress (a run that wrote only some units can
             # report a lower max than what's already stored).
             old_last = (us or {}).get("last_obs_date")
@@ -5528,25 +5632,34 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                                     status="ok", last_success_utc=now_utc(), last_attempt_utc=now_utc())
             store.log_run(unit.source_id, unit.unit_id, status, obs=(res.obs or 0),
                           dur_s=round(time.time() - t0, 1), note=_with_probe_note(err_note, strat))
+            unrecorded.end(recorded=_csv_step and not (_unhomed or _lost))
+            if _dead and status == "no_change":          # it stored nothing, so what the dead pass owes can be made now
+                if _here() == "cloud":
+                    _pay_dead_pass(unit, blob, store, _dead_ids)
+                else:
+                    _drain_block.discard((unit.source_id, unit.key))
+                    _drain_ok.setdefault(unit.source_id, []).append(unit)
             results.append((unit.key, status))
         except UnitTimeout as e:
             # Its own branch so the log names the cap rather than reporting a generic
             # UNEXPECTED. Transient by design: nothing was corrupted, the source simply did
             # not finish, and it is re-queued.
             print(f"[orchestrator] TIMEOUT {unit.key} — {e}", flush=True)
-            _record(store, unit, "transient_fail", err=_clip_err(e), dur=time.time() - t0)
+            _record(store, unit, "transient_fail", err=_clip_err(_with_unreadable(e)), dur=time.time() - t0)
             results.append((unit.key, "timeout"))
         except TransientError as e:
-            _record(store, unit, "transient_fail", err=_clip_err(e), dur=time.time() - t0)
+            _record(store, unit, "transient_fail", err=_clip_err(_with_unreadable(e)), dur=time.time() - t0)
             results.append((unit.key, "transient_fail"))
         except DefinitiveError as e:
-            _record(store, unit, "partial", err=_clip_err(e), dur=time.time() - t0)
+            _record(store, unit, "partial", err=_clip_err(_with_unreadable(e)), dur=time.time() - t0)
             results.append((unit.key, "partial"))
         except Exception as e:  # noqa: BLE001 — unexpected: treat as transient, surface, retry
-            _record(store, unit, "transient_fail", err=_clip_err("UNEXPECTED:" + _repr_of(e)), dur=time.time() - t0)
+            _record(store, unit, "transient_fail", err=_clip_err(_with_unreadable("UNEXPECTED:" + _repr_of(e))),
+                    dur=time.time() - t0)
             results.append((unit.key, "error"))
         finally:
             _end_unit_turn_end()                 # the unit's own turn end ends with its turn, however it ended
+            unrecorded.end(recorded=False)       # after an error the note stays, for the unit's next turn
             store.release_lease(unit.key, owner=OWNER)
             revisions.record(store, unit, results)       # how many old values changed; for the mail, never raises
             # Per-unit cost, printed even on failure. Peak RSS is what turns "the
@@ -5601,6 +5714,7 @@ def run_once(sources=None, strategies=None, cadences=None, force=False, dry=Fals
                   f"the queued ids stay queued", flush=True)
             _note_drain_crash(store, CSV_DRAIN_ALL, e)
         coverage_dates.flush(store, _catalogue_file, "csv retry drain")
+        print(f"[orchestrator] {unrecorded.summary()}", flush=True)
     if not_due:
         # Restated in the summary so a reader who sees "0 unit(s) processed" can tell a
         # healthy cadence skip from a source that cannot run at all.

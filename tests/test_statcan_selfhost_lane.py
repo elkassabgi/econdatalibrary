@@ -1882,6 +1882,7 @@ STATCAN_REGION_WRITERS = {
     "updater/blob.py": ("elsewhere", "the chokepoint itself"),
     "updater/merge.py": ("elsewhere", "the chokepoint itself"),
     "updater/writer_lock.py": ("elsewhere", "writes lock files only"),
+    "updater/unrecorded.py": ("elsewhere", "writes notes under _aqueduct/unrecorded only, and none for statcan (OWN_MARK)"),
     "updater/strategies/fetchers/statcan.py": ("elsewhere", "the reporter writes nothing to the store"),
     "updater/strategies/fetchers/_giant.py": ("elsewhere", "giant flows of their own sources"),
     "updater/strategies/fetchers/abs.py": ("elsewhere", "abs's store"),

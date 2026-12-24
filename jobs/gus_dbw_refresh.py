@@ -816,6 +816,8 @@ def replace_final(candidate: str, final: str) -> None:
     import time
     for attempt in range(6):
         try:
+            with open(candidate, "rb+") as f:                # on the disk before it takes the name (core.atomic.to_disk)
+                os.fsync(f.fileno())
             os.replace(candidate, final)
             return
         except PermissionError:
