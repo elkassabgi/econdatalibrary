@@ -38,7 +38,7 @@ import os
 import secrets
 import sqlite3
 
-from ... import blob, config
+from ... import blob, config, unrecorded
 from ...errors import DefinitiveError, TransientError
 
 MERGING, OWED, HANDED = "merging", "owed", "handed"
@@ -62,6 +62,7 @@ def _lost(err) -> bool:
 class OwedMark:
     def __init__(self, out_dir: str, source: str, filename: str = "_owed_keys.json"):
         self.path, self.source, self.filename = os.path.join(out_dir, filename), source, filename
+        unrecorded.own_mark()                                    # this mark holds the debt: no second note of it
         self.unread: dict = {}                                   # written into every form that owes something
 
     # ---- the file ------------------------------------------------------------------------------------------

@@ -1922,6 +1922,7 @@ STATCAN_REGION_WRITERS = {
     "core/catalog_path.py": ("elsewhere", "names the lane in a comment; removes only its own waiting marker (<lock>.want)"),
     "updater/run.py": ("elsewhere", "names the lane in a comment; its own writes are state.db, that file's backup and "
                                     "logs/catalogue_count.last.json; the store is written by orchestrate only (above)"),
+    "updater/unrecorded.py": ("elsewhere", "writes notes under _aqueduct/unrecorded only, and none for statcan (OWN_MARK)"),
     "updater/strategies/fetchers/statcan.py": ("elsewhere", "the reporter writes nothing to the store"),
     "updater/strategies/fetchers/_giant.py": ("elsewhere", "giant flows of their own sources"),
     "updater/strategies/fetchers/abs.py": ("elsewhere", "abs's store"),

@@ -574,7 +574,7 @@ def _fetch_key(prod_cfg: dict, key: str, session, tally: Tally,
             df = _coerce_insider(df, table, prod_cfg)
         out_path = _out_path(prod_cfg, table, key)
         new_tbl = _to_table(df, prod_cfg, table, key)
-        before = blob.row_count(out_path)
+        before = blob.stored_rows(out_path)
         if new_tbl.num_rows == 0:
             # Legitimately-empty table inside a real quarter (SEC emits empty
             # OTHERMANAGER2 etc.). Write a 0-row partition so it exists, exactly

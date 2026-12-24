@@ -31,7 +31,7 @@ obs_date:   annual → Dec 31; quarter → quarter start; month/half/week → st
 Run: python jobs/ingest_gus_dbw.py
 """
 from __future__ import annotations
-import datetime as dt, glob, json, os, re, sys, time, types
+import datetime as dt, glob, json, os, re, shutil, sys, time, types
 
 # The guard launches this as `python jobs/ingest_gus_dbw.py` from the repo root, so sys.path[0]
 # is jobs/ and the repo root is NOT importable — `from jobs import ...` raises
@@ -176,21 +176,70 @@ def api_get(path: str, retries: int = 6):
     raise TransientError(f"{retries} failed attempts: {path[:140]}")
 
 
-def cached_get(name: str, path: str):
-    """Disk-cached API call — restarts must not re-spend the request budget on metadata."""
+# Statistics Poland's lists (areas, the variables of an area, the sections and years of a variable) say what there is to fetch.
+# A list older than LIST_DAYS is read again when it is needed. The new one takes its place only when it is whole; the one
+# before stays in _cache/_previous.
+LIST_DAYS = 30
+LISTS_NOT_RENEWED: dict = {}               # name -> why this run still uses an old list; the daily mail gives the number
+
+
+def _items(j) -> list:
+    return (j.get("przekroje") or []) if isinstance(j, dict) else (j if isinstance(j, list) else [])
+
+
+def list_fault(name: str, new, old) -> str | None:
+    """Why `new` may not take the place of the stored list `old`, or None."""
+    want = {"areas": "id", "periods": "id-okres"}.get(name, "id-zmienna" if name.startswith("vars_") else "id-przekroj")
+    got = _items(new)
+    if not got:
+        return "empty" if _items(old) else None
+    if not all(isinstance(x, dict) and x.get(want) is not None for x in got):
+        return f"an entry without {want}"
+    if name.startswith("meta_") and str(new.get("id-zmienna")) != name[5:]:
+        return "the answer is of another variable"
+    if 2 * len(got) < len(_items(old)):
+        return f"{len(got)} entries, {len(_items(old))} before"
+    return None
+
+
+def save_list(name: str, j) -> None:
     f = os.path.join(CACHE, f"{name}.json")
+    tmp = f + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(j, fh, ensure_ascii=False)
     if os.path.exists(f):
-        try:
-            with open(f, encoding="utf-8") as fh:
-                return json.load(fh)
-        except Exception:
-            pass
-    j = api_get(path)
+        os.makedirs(os.path.join(CACHE, "_previous"), exist_ok=True)
+        shutil.copy2(f, os.path.join(CACHE, "_previous", f"{name}.json"))
+    os.replace(tmp, f)
+
+
+def cached_get(name: str, path: str, read=None):
+    """A list of Statistics Poland from the disk, or from Statistics Poland when there is none or it is older than LIST_DAYS (a restart must not ask
+    for all of them again). If Statistics Poland does not give a whole new list, the old one is used and LISTS_NOT_RENEWED says so."""
+    f = os.path.join(CACHE, f"{name}.json")
+    old = None
+    try:
+        with open(f, encoding="utf-8") as fh:
+            old = json.load(fh)
+        if time.time() - os.path.getmtime(f) <= LIST_DAYS * 86400:
+            return old
+    except (OSError, ValueError):
+        pass
+    try:
+        j = read() if read else api_get(path)
+    except TransientError as e:
+        if old is None:
+            raise
+        j, why = None, str(e)
+    else:
+        why = "no answer" if j is None else list_fault(name, j, old)
+    if old is not None and why:
+        LISTS_NOT_RENEWED[name] = why
+        log(f"  list {name}: older than {LIST_DAYS} days and not renewed ({why}); the old one is used")
+        return old
     if j is not None:
-        tmp = f + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(j, fh, ensure_ascii=False)
-        os.replace(tmp, f)
+        save_list(name, j)
+        LISTS_NOT_RENEWED.pop(name, None)
     return j
 
 
@@ -218,27 +267,18 @@ def save_ckpt(ck: dict):
 
 # ---------------------------------------------------------------- periods
 def fetch_periods() -> list[dict]:
-    f = os.path.join(CACHE, "periods.json")
-    if os.path.exists(f):
-        with open(f, encoding="utf-8") as fh:
-            return json.load(fh)
-    entries, page = [], 0
-    while True:
-        j = api_get(f"/dictionaries/periods-dictionary?lang=en&ile-na-stronie=100&numer-strony={page}")
-        if not isinstance(j, dict):
-            break
-        data = j.get("data") or []
-        entries.extend(data)
-        pc = j.get("page-count") or 1
-        page += 1
-        if page >= pc or not data:
-            break
-    if entries:
-        tmp = f + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(entries, fh, ensure_ascii=False)
-        os.replace(tmp, f)
-    return entries
+    def read():
+        entries, page = [], 0
+        while True:
+            j = api_get(f"/dictionaries/periods-dictionary?lang=en&ile-na-stronie=100&numer-strony={page}")
+            if not isinstance(j, dict):
+                raise TransientError(f"periods-dictionary: page {page} is missing")     # half a list is not a list
+            data = j.get("data") or []
+            entries.extend(data)
+            page += 1
+            if page >= (j.get("page-count") or 1) or not data:
+                return entries
+    return cached_get("periods", "", read=read)
 
 
 def build_period_map(entries: list[dict]) -> dict[int, tuple[str, int]]:
@@ -314,6 +354,48 @@ def candidate_periods(freq_id, entries, pmap) -> list[int]:
     return cands
 
 
+# Periods that belong together: the 12 months, the 4 quarters (three ways to name them), the 2 halves of a year.
+PERIOD_FAMILIES = (frozenset(range(247, 259)), frozenset(range(270, 274)), frozenset({332, 389, 333, 334, 335}),
+                   frozenset(range(341, 345)), frozenset({278, 279}), frozenset({390, 391}))
+
+
+def with_family(hit: set[int], cands: list[int]) -> set[int]:
+    """The periods that gave a row, and the others of their families: a year can begin or end in the middle."""
+    return set(hit).union(*(f & set(cands) for f in PERIOD_FAMILIES if f & hit))
+
+
+def periods_each_year(days: set[int], cands: list[int], pmap: dict) -> int:
+    """For the dry run: how many periods fetch_section() asks in each year after the first, when the stored days are `days`."""
+    return min((len(f & set(cands)) for f in PERIOD_FAMILIES if days and days <= frequency_days(sorted(f & set(cands)), pmap)),
+               default=max(1, len(days)))
+
+
+def frequency_days(cands: list[int], pmap: dict) -> set[int]:
+    """The days (month * 100 + day) that a frequency can give. A week has another day each year: no fixed days, empty set."""
+    if any(pmap[p][0] == "W" for p in cands):
+        return set()
+    return {d.month * 100 + d.day for d in (period_date(2001, p, pmap) for p in cands) if d}
+
+
+def choose_frequency(listed: dict[int, set[int]], stored: set[int] | None) -> int | None:
+    """Which of the frequencies that Statistics Poland lists for one section belongs to its key. `listed`: {frequency: its days} in Statistics Poland's
+    order; `stored`: the days of the stored rows.
+    The first crawl took the first frequency listed in most cases, so that is the answer whenever it can give the stored days.
+    The STORED rows decide when it cannot: section 1144 of variable 220 holds months and section 1193 of variable 592
+    half-years, and Statistics Poland lists the years of both first (read 2026-12-24). Then it is the only other one that can.
+    A section without a stored row takes the first one listed. None = no single frequency gives the stored days."""
+    first = next(iter(listed), None)
+    if first is None or not stored or stored <= listed[first]:
+        return first
+    fits = [f for f, days in listed.items() if stored <= days]
+    return fits[0] if len(fits) == 1 else None
+
+
+# Statistics Poland publishes projections, for example the population to 2060. They are kept as the publisher gives them. A list that
+# names a year after this one is wrong, and then the section is read to next year only.
+LAST_YEAR = 2150
+
+
 def year_range(pz: dict) -> tuple[int, int] | None:
     s = str(pz.get("szereg-czasowy") or "")
     m = re.search(r"(\d{4})\s*[-–]\s*(\d{4})", s)
@@ -324,17 +406,36 @@ def year_range(pz: dict) -> tuple[int, int] | None:
         if not m:
             return None
         a = b = int(m.group(1))
-    a, b = max(1900, a), min(max(a, b), THIS_YEAR + 1)
+    a, b = max(1900, a), max(a, b)
+    if b > LAST_YEAR:
+        b = THIS_YEAR + 1
     return (a, b) if a <= b else None
 
 
+def last_year_told(pz: dict) -> bool:
+    """Does the list name a last year that can be right? "2010 - 2060" and "2023" do; "", "2010 - 9999" and "since 2010" do not."""
+    m = re.fullmatch(r"\s*(?:\d{4}\s*[-–]\s*)?(\d{4})\s*", str(pz.get("szereg-czasowy") or ""))
+    return bool(m) and int(m.group(1)) <= LAST_YEAR
+
+
 # ---------------------------------------------------------------- data fetch
+# Statistics Poland's running totals of the frequency "Half-year": 280 = the first half, 281 = both halves, a whole year. This crawler
+# dates both 31 December.
+HALF_YEAR_TOTALS = frozenset({280, 281})
+
+
+class TwoPeriodsOneDate(ValueError):
+    """Two different periods of Statistics Poland want the same date in the same key. Which of them the stored series holds cannot be
+    told here, so the refresh writes nothing and the area keeps its file."""
+
+
 def fetch_year(var: int, sec: int, year: int, cands: list[int], pmap: dict,
-               out_rows: list, seen: set) -> dict[int, int]:
+               out_rows: list, seen: set, stop_two_periods: bool = False) -> dict[int, int]:
     per_period: dict[int, int] = {}
     n_new = 0
     for pid in cands:
         period_start = n_new
+        mine: set = set()                      # what this period gave: a repeat inside it is a page echo
         page, last_sig = 0, None
         while True:
             j = api_get(f"/variable/variable-data-section?id-zmienna={var}&id-przekroj={sec}"
@@ -366,6 +467,10 @@ def fetch_year(var: int, sec: int, year: int, cands: list[int], pmap: dict,
                 d = period_date(yr, okr, pmap)
                 if d is None:
                     continue
+                if stop_two_periods and okr in HALF_YEAR_TOTALS:
+                    # not only when both answer: a year that is not over has the first half alone
+                    raise TwoPeriodsOneDate(f"var={var} sec={sec} y={year}: period {okr} is a half-year total dated {d}; "
+                                            f"the stored series can hold the other one (280 or 281)")
                 poz = []
                 for kk, vv in rec.items():
                     m = re.fullmatch(r"id-pozycja-(\d+)", kk)
@@ -379,8 +484,12 @@ def fetch_year(var: int, sec: int, year: int, cands: list[int], pmap: dict,
                 key = ":".join(parts)
                 tok = (key, d)
                 if tok in seen:
+                    if stop_two_periods and tok not in mine:
+                        raise TwoPeriodsOneDate(f"var={var} sec={sec} y={year}: period {okr} and an earlier "
+                                                f"period both give {key} on {d}")
                     continue
                 seen.add(tok)
+                mine.add(tok)
                 out_rows.append((key, d, float(w)))
                 n_new += 1
             if len(data) < PAGE_SIZE:
@@ -409,8 +518,9 @@ def fetch_section(aid: int, var: int, sec: int, yr: tuple[int, int] | None,
     pages) NEVER discards the years already fetched, and the next run resumes at
     the failing year instead of re-spending the 7-day request cap on megabytes it
     already has. A frequency can map to several period concepts; once any year
-    produced data we restrict later years to the periods that have ever carried
-    data (ever_hit, persisted in the checkpoint) — saving the request budget.
+    produced data we restrict later years to the periods that have carried data
+    (ever_hit) AND the others of their families: when the first year begins in the
+    third quarter, the first and the second quarter are still asked for in each later year.
 
     The unknown-year-range case keeps the original adaptive descent + single
     whole-section part: its 'stop after 4 empty years' heuristic relies on a live
@@ -433,7 +543,7 @@ def fetch_section(aid: int, var: int, sec: int, yr: tuple[int, int] | None,
     ever_hit: set[int] = set()
 
     def plist():
-        return sorted(ever_hit, key=lambda p: (pmap[p][0], pmap[p][1])) if ever_hit else cands
+        return sorted(with_family(ever_hit, cands), key=lambda p: (pmap[p][0], pmap[p][1])) if ever_hit else cands
 
     if yr is not None:
         total = 0
@@ -443,7 +553,7 @@ def fetch_section(aid: int, var: int, sec: int, yr: tuple[int, int] | None,
                 continue                       # attempted on a prior run — skip
             rows: list[tuple] = []
             seen: set = set()                  # per-year: (key,date) carry the year, so this is complete
-            per = fetch_year(var, sec, y, plist(), pmap, rows, seen)
+            per = fetch_year(var, sec, y, plist(), pmap, rows, seen, stop_two_periods=sweep_id is not None)
             for pid, n in per.items():
                 if n > 0:
                     ever_hit.add(pid)
@@ -524,7 +634,7 @@ def _remove_quietly(p: str) -> None:
 
 
 def finish_area(aid, final: str, state: dict, tail_start: int,
-                expected_keys: set | None = None) -> bool:
+                expected_keys: set | None = None, starts: dict | None = None, ends: dict | None = None) -> bool:
     """After a COMPLETE refresh sweep of one area: rebuild a candidate, guard it, replace the final,
     record the owed publish, mark the area refreshed. True only when all of that happened; False
     leaves the area due (the final untouched unless the replace itself succeeded and only the
@@ -538,8 +648,9 @@ def finish_area(aid, final: str, state: dict, tail_start: int,
     manifest recorded; everything else is excluded and logged. A manifest that cannot be trusted
     refuses the rebuild and leaves the area due - nothing is moved or deleted for that (no
     quarantine: it moves parts, and its prune removes old refusal folders). `expected_keys` is the
-    set of year keys refresh_pass attempted in this sweep; the manifest must record exactly those."""
-    sel = R.select_tail_parts(aid, REFRESH_PARTS, tail_start)
+    set of year keys refresh_pass attempted in this sweep; the manifest must record exactly those.
+    `starts`: {(var, section): first year} for the sections that were read from a year before tail_start on."""
+    sel = R.select_tail_parts(aid, REFRESH_PARTS, tail_start, starts=starts)
     if expected_keys is not None and set(sel["keys"]) != set(expected_keys):
         miss = sorted(set(expected_keys) - set(sel["keys"]))
         extra = sorted(set(sel["keys"]) - set(expected_keys))
@@ -594,14 +705,14 @@ def finish_area(aid, final: str, state: dict, tail_start: int,
     # store listing, resolver or upload can ever mistake it for an area.
     cand = final + CANDIDATE_SUFFIX
     try:
-        res = R.rebuild_with_tail(final, parts, tail_start, out_path=cand)
+        res = R.rebuild_with_tail(final, parts, tail_start, out_path=cand, starts=starts, ends=ends)
     except Exception as e:                       # noqa: BLE001
         _remove_quietly(cand)
         log(f"REFRESH area {aid}: rebuild failed ({e}); the served copy is untouched")
         return False
     try:
         guard = R.row_loss_guard(final, cand, tail_start, spill_dir=GUARD_SPILL,
-                                 clearance=R.guard_clearance(OUT, aid, state=state))
+                                 clearance=R.guard_clearance(OUT, aid, state=state), starts=starts)
     except Exception as e:                       # noqa: BLE001 - cannot measure = refuse
         guard = {"ok": False, "reasons": [f"the guard could not run: {type(e).__name__}: {e}"]}
     guard["sweep"] = sweep_note                  # into guard.json (refused) and the owed record (passed)
@@ -643,6 +754,73 @@ def finish_area(aid, final: str, state: dict, tail_start: int,
     return True
 
 
+class NoSingleFrequency(ValueError):
+    """The stored rows of a section belong to no single frequency that Statistics Poland lists for it."""
+
+
+def plan_variable(var: int, meta: dict, hist: dict, known: set, tail_start: int, entries, pmap: dict, far: dict | None = None) -> list[dict]:
+    """What the refresh asks for one variable: [{sec, start, hi, cands, last, newer, left_out}]. The dry run prints the same.
+    An entry with hi < start asks for nothing; it is there because Statistics Poland lists another frequency that is left out.
+
+    ONE FREQUENCY FOR EACH KEY. Statistics Poland lists a section once for each frequency, and the key does not name the frequency.
+    choose_frequency() takes that of the stored rows; the others are left out.
+    THE FIRST YEAR is the last one that OUR file holds in that frequency, if it is before the tail: with the years 2026
+    and 2027 in the tail, a section stored to 2024 also needs 2025.
+    THE YEARS AFTER NEXT YEAR (projections) are read when Statistics Poland changed the section, or when our file does not hold what the
+    last complete reading brought. `far`: {"v1:s2": [Statistics Poland's last year, Statistics Poland's date of the last change, the years after next year that had a row]}.
+    Else the refresh ends at next year ("keep_after"), and the rebuild keeps the stored rows after it.
+    A LIST WITHOUT A USABLE LAST YEAR (last_year_told) does not say that later years are gone: the stored rows after the years read stay.
+    A section that this crawler never finished (`known`) and that has no row is new: it is read from Statistics Poland's first year."""
+    listed: dict = {}                            # section -> {frequency: its days}, in Statistics Poland's order
+    spans: dict = {}
+    for pz in (meta.get('przekroje') or []):
+        sec, freq = pz.get('id-przekroj'), pz.get('id-czestotliwosc')
+        c = candidate_periods(freq, entries, pmap)
+        if sec is None or not c:
+            continue
+        yr = year_range(pz)
+        changed = str(pz.get("aktualizacja-ostatnia") or "")
+        told = last_year_told(pz)
+        if freq in listed.setdefault(sec, {}):
+            was = spans[sec, freq][0]
+            yr = (min(was[0], yr[0]), max(was[1], yr[1])) if was and yr else None
+            changed = max(changed, spans[sec, freq][2])
+            told = told and spans[sec, freq][3]
+        listed[sec][freq] = frequency_days(c, pmap)
+        spans[sec, freq] = (yr, c, changed, told)
+    plan = []
+    for sec, fs in listed.items():
+        years = hist.get((var, sec)) or {}       # {year: {day: rows}}
+        have = R.history_days(years, tail_start)
+        freq = choose_frequency(fs, have)
+        if freq is None:
+            raise NoSingleFrequency(f"var={var} sec={sec}: the stored days {sorted(have)[:6]} belong to no single "
+                                    f"frequency of Statistics Poland's {list(fs)}")
+        yr, cands, changed, told = spans[sec, freq]
+        hi = yr[1] if yr and told else max(THIS_YEAR, yr[1] if yr else 0)
+        last = max((y for y, by in years.items() if fs[freq] & set(by)), default=None)
+        if last is not None:
+            start = min(last, tail_start)
+        elif yr and not years and f"v{var}:s{sec}" not in known:
+            start = yr[0]
+        else:
+            start = tail_start
+        newer = bool(yr) and (last is None or (told and hi > last))
+        left = [f for f in fs if f != freq]
+        if hi < tail_start and not newer:        # Statistics Poland has nothing after our last year: nothing to ask
+            if not left:
+                continue
+            start, hi = 0, -1
+        keep_after = hi if last is not None and last > hi and not told else None
+        if hi > THIS_YEAR + 1 and changed and last is not None:
+            seen = (far or {}).get(f"v{var}:s{sec}")
+            if seen and seen[:2] == [hi, changed] and set(seen[2]) <= {y for y, by in years.items() if fs[freq] & set(by)} and start <= THIS_YEAR + 1:
+                keep_after, newer = THIS_YEAR + 1, False
+        plan.append({"sec": sec, "start": start, "hi": keep_after or hi, "listed": [hi, changed], "keep_after": keep_after, "cands": cands, "last": last, "newer": newer,
+                     "freq": freq, "left_out": left})
+    return plan
+
+
 def refresh_pass(var_areas: list, entries, pmap: dict, ck: dict) -> None:
     """Re-sweep the recent-year tail of every area that is due, and upsert it.
 
@@ -663,10 +841,29 @@ def refresh_pass(var_areas: list, entries, pmap: dict, ck: dict) -> None:
     due = [a for a in var_areas
            if os.path.exists(os.path.join(OUT, f"area_{a.get('id')}.parquet"))
            and R.area_due(a.get('id'), state)]
+    # The areas that GUS_REFRESH_FIRST names, then the area whose last try is the oldest: an area that fails each time waits for all others.
+    first = [x.strip() for x in os.environ.get("GUS_REFRESH_FIRST", "").split(",") if x.strip()]
+    tried = R.last_tried(OUT)
+    due.sort(key=lambda a: (first.index(str(a.get("id"))) if str(a.get("id")) in first else len(first), tried.get(str(a.get("id")), "")))
     log(f"REFRESH: {len(due)} of {len(var_areas)} areas due (tail from {tail_start}, "
         f"cadence {R.REFRESH_DAYS}d, budget {REFRESH_BUDGET_H}h)")
 
+    known = set(ck.get("done_sections") or [])
+    note = {"areas_new": R.new_areas(var_areas, ck.get("done_areas") or [], OUT), "areas_gone": R.gone_areas(var_areas, OUT)}
+    if note["areas_new"] or note["areas_gone"]:
+        log(f"REFRESH: Statistics Poland lists area(s) {note['areas_new']} that have no file here yet, and no longer lists "
+            f"{note['areas_gone']} (their files stay)")
+
+    def tell(area=None, **rec):
+        """The numbers for the daily mail. A note that cannot be written never stops the refresh."""
+        try:
+            R.note_lists(OUT, {**note, "not_renewed": len(LISTS_NOT_RENEWED),
+                               "not_reached": len(due) - refreshed - skipped}, area, rec)
+        except Exception as e:                   # noqa: BLE001
+            log(f"REFRESH: ERROR the note about Statistics Poland's lists was NOT written ({type(e).__name__}: {e})")
+
     refreshed = skipped = 0
+    tell()
     for a in due:
         if time.time() > deadline:
             log(f"REFRESH: budget spent; {len(due) - refreshed - skipped} area(s) left "
@@ -674,6 +871,7 @@ def refresh_pass(var_areas: list, entries, pmap: dict, ck: dict) -> None:
             break
         aid = a.get("id")
         final = os.path.join(OUT, f"area_{aid}.parquet")
+        tell(aid, tried=True)                    # before the first request: a run that is killed here has tried too
         try:
             vlist = cached_get(f"vars_{aid}", f"/area/area-variable?id-obszaru={aid}&lang=en") or []
         except TransientError as e:
@@ -693,9 +891,21 @@ def refresh_pass(var_areas: list, entries, pmap: dict, ck: dict) -> None:
             skipped += 1
             continue
         area_ok = True
+        stopped = None
         ryears: set = set()
         fetched = 0
+        starts: dict = {}                        # (var, section) -> its first year, where that is before the tail
+        newer: dict = {}                         # (var, section) -> our last year; Statistics Poland lists a later one
+        ends: dict = {}                          # (var, section) -> the last year read; the stored rows after it are kept
+        far_read: dict = {}                      # (var, section) -> what Statistics Poland's list said when all its later years were read
+        try:
+            hist = R.section_history(final, spill_dir=GUARD_SPILL)
+        except Exception as e:                   # noqa: BLE001 - cannot tell = do not write
+            hist = {}
+            stopped = f"the stored rows cannot be read: {type(e).__name__}: {e}"
         for var in var_ids:
+            if stopped:
+                break
             try:
                 meta = cached_get(f"meta_{var}", f"/variable/variable-meta?id-zmiennej={var}&lang=en")
             except TransientError as e:
@@ -704,41 +914,164 @@ def refresh_pass(var_areas: list, entries, pmap: dict, ck: dict) -> None:
                 continue
             if not isinstance(meta, dict):
                 continue
-            for pz in (meta.get('przekroje') or []):
-                sec = pz.get('id-przekroj')
-                if sec is None:
+            try:
+                plan = plan_variable(var, meta, hist, known, tail_start, entries, pmap, ck.get("far_years"))
+            except NoSingleFrequency as e:
+                stopped = str(e)
+                break
+            for p in plan:
+                sec = p["sec"]
+                if p["left_out"]:
+                    log(f"  REFRESH var {var} sec {sec}: frequency {', '.join(map(str, p['left_out']))} left out - the key holds frequency {p['freq']}")
+                if p["hi"] < p["start"]:
                     continue
-                cands = candidate_periods(pz.get('id-czestotliwosc'), entries, pmap)
-                if not cands:
-                    continue
-                yr = year_range(pz)
-                hi = yr[1] if yr else THIS_YEAR
-                if hi < tail_start:
-                    continue          # this section has no data in the tail window at all
+                if p["newer"]:
+                    newer[var, sec] = p["last"]
+                if p["keep_after"]:
+                    ends[var, sec] = p["keep_after"]
+                elif p["hi"] > THIS_YEAR + 1:
+                    far_read[var, sec] = p["listed"]
+                if p["start"] < tail_start:
+                    starts[var, sec] = p["start"]
+                    log(f"  REFRESH var {var} sec {sec}: from {p['start']} - our last year is {p['last']}, Statistics Poland's is {p['hi']}")
                 try:
-                    fetched += fetch_section(aid, var, sec, (tail_start, hi), cands, pmap,
+                    fetched += fetch_section(aid, var, sec, (p["start"], p["hi"]), p["cands"], pmap,
                                              ck, ryears, section_dir=area_dir,
                                              ckpt_key='refresh_year_sections',
                                              sweep_id=sweep_id)
+                except TwoPeriodsOneDate as e:       # the area cannot be rebuilt: ask Statistics Poland for nothing more
+                    stopped = str(e)
+                    break
                 except Exception as e:               # noqa: BLE001
                     log(f"  REFRESH var {var} sec {sec} ERR: {e}")
                     area_ok = False
 
+        if stopped:
+            # The whole area waits, because a rebuild replaces the last years of the whole file: without this section
+            # its rows would be gone. Statistics Poland has the half-year totals in section 709 only, and area 356 holds nothing else.
+            log(f"REFRESH area {aid}: STOPPED, NOT rebuilt - {stopped}")
+            skipped += 1
+            tell(aid, refreshed=False, newer=len(newer))
+            try:                                     # the daily mail counts this note as a refused area, with its number
+                R.note_sweep_refused(REFUSED_PARTS, aid, sweep_id, [stopped])
+            except Exception as e:                   # noqa: BLE001
+                log(f"REFRESH area {aid}: ERROR the refusal note was NOT written ({type(e).__name__}: {e})")
+            continue
         if not area_ok:
             log(f"REFRESH area {aid}: INCOMPLETE sweep - NOT rebuilt, retried next run "
                 f"(a partial fetch must never look like an upstream withdrawal)")
             skipped += 1
+            tell(aid, refreshed=False, newer=len(newer))
             continue
-        if finish_area(aid, final, state, tail_start, expected_keys=ryears):
+        came = R.sweep_years_with_rows(area_dir)     # before finish_area clears the parts
+        if finish_area(aid, final, state, tail_start, expected_keys=ryears, starts=starts, ends=ends):
             refreshed += 1
+            for (v, s), listed in far_read.items():
+                if (v, s) in came:
+                    ck.setdefault("far_years", {})[f"v{v}:s{s}"] = [*listed, sorted(y for y in came[v, s] if y > THIS_YEAR + 1)]
+            known |= {k.rsplit(":y", 1)[0] for k in ryears}
+            ck["done_sections"] = sorted(known)
+            save_ckpt(ck)
+            still = [k for k, last in newer.items() if max(came.get(k, {0})) <= (last or 0)]
+            tell(aid, refreshed=True, newer=0, listed_no_rows=len(still))
         else:
             skipped += 1
+            tell(aid, refreshed=False, newer=len(newer))
     log(f"REFRESH: {refreshed} area(s) rebuilt, {skipped} left for the next run")
 
+# ---------------------------------------------------------------- the dry run
+def print_plan(var_areas: list, entries, pmap: dict, ck: dict) -> dict:
+    """What the next refresh would do. It asks Statistics Poland for lists only, those older than LIST_DAYS, and changes no data file."""
+    state, tail_start = R.load_state(OUT), R.tail_start_year()
+    known = set(ck.get("done_sections") or [])
+    new, gone = R.new_areas(var_areas, ck.get("done_areas") or [], OUT), R.gone_areas(var_areas, OUT)
+    tot = {"areas": 0, "sections": 0, "newer": 0, "requests": 0, "likely": 0, "rows": 0, "stopped": [], "new": new, "gone": gone}
+    log(f"PLAN: tail from {tail_start}; areas new at Statistics Poland {new}; files whose area Statistics Poland no longer lists {gone}")
+    for a in var_areas:
+        aid, final = a.get("id"), os.path.join(OUT, f"area_{a.get('id')}.parquet")
+        have = os.path.exists(final)
+        if not (aid in new or (have and R.area_due(aid, state))):
+            continue
+        vlist = cached_get(f"vars_{aid}", f"/area/area-variable?id-obszaru={aid}&lang=en") or []
+        n = {"sections": 0, "newer": 0, "requests": 0, "likely": 0, "rows": 0}
+        stop, more = None, []
+        try:
+            hist = R.section_history(final, spill_dir=GUARD_SPILL) if have else {}
+            for var in sorted({int(e['id-zmienna']) for e in vlist if isinstance(e, dict) and e.get('id-zmienna') is not None}):
+                meta = cached_get(f"meta_{var}", f"/variable/variable-meta?id-zmiennej={var}&lang=en")
+                if not isinstance(meta, dict):
+                    continue
+                for p in plan_variable(var, meta, hist, known if have else set(), tail_start, entries, pmap, ck.get("far_years")):
+                    by = (hist.get((var, p["sec"])) or {}).get(p["last"]) or {}
+                    of_period = max(by.values(), default=0)          # rows of the fullest period of our last year
+                    years = p["hi"] - p["start"] + 1
+                    if years < 1:
+                        continue
+                    n["sections"] += 1
+                    n["newer"] += p["newer"]
+                    pages = of_period // PAGE_SIZE + 1
+                    n["requests"] += years * len(p["cands"]) * pages
+                    # fetch_section() asks for every period in the first year, then for the families of those that gave a row
+                    each = periods_each_year(set(by), p["cands"], pmap)
+                    n["likely"] += len(p["cands"]) - each + years * each * pages
+                    n["rows"] += years * sum(by.values())
+                    if p["newer"]:
+                        more.append(f"{var}:{p['sec']} {p['last']}->{p['hi']}")
+        except (NoSingleFrequency, TransientError) as e:
+            stop = str(e)
+        except Exception as e:                       # noqa: BLE001
+            stop = f"{type(e).__name__}: {e}"
+        log(f"PLAN area {aid}{'' if have else ' (NEW: rows not known)'}: {n['sections']} sections, {n['newer']} with newer years at Statistics Poland, "
+            f"about {n['likely']:,} requests, at most {n['requests']:,}, about {n['rows']:,} rows" + (f"; e.g. {', '.join(more[:5])}" if more else "")
+            + (f"; WILL STOP: {stop}" if stop else ""))
+        tot["areas"] += 1
+        for k in n:
+            tot[k] += n[k]
+        if stop:
+            tot["stopped"].append(aid)
+    log(f"PLAN: {tot['areas']} areas, {tot['sections']} sections, {tot['newer']} with newer years at Statistics Poland, about {tot['likely']:,} "
+        f"requests (at most {tot['requests']:,}) = {tot['likely'] * SLEEP / 3600:.1f} h of waiting between them and the time of the answers, about {tot['rows']:,} "
+        f"rows; areas that will stop {tot['stopped']}; lists not renewed {len(LISTS_NOT_RENEWED)}. No data file was changed.")
+    return tot
+
+
+# ---------------------------------------------------------------- one run at a time
+def take_run_lock():
+    """An open handle while this process is the only one that asks Statistics Poland from this store; None if another one is. Statistics Poland counts
+    all requests of one registration together, so two runs would share its allowance. The system frees the lock at the end."""
+    fh = open(os.path.join(OUT, "_gus_run.oslock"), "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
 # ---------------------------------------------------------------- main
-def main():
+def main(argv: list | None = None):
+    argv = list(argv or [])
+    if set(argv) - {"--plan"}:
+        raise SystemExit(f"unknown argument {argv}; only --plan (a dry run that reads Statistics Poland's lists and prints the plan)")
     for d in (OUT, CACHE, PARTS):
         os.makedirs(d, exist_ok=True)
+    lock = take_run_lock()
+    if lock is None:
+        log("Another run of this program asks Statistics Poland from this store; this one ends (one allowance, one run)")
+        return
+    try:
+        _run("--plan" in argv)
+    finally:
+        lock.close()
+
+
+def _run(plan_only: bool = False):
     # Reclaim any *.tmp orphaned by a hard-killed prior run (write_part, the area
     # merge, save_ckpt and cached_get all write tmp + os.replace; a SIGKILL/OOM
     # between the two can leave a stray tmp). They are never merged (the glob is
@@ -781,6 +1114,9 @@ def main():
     var_areas = sorted([a for a in areas if isinstance(a, dict) and a.get("czy-zmienne")],
                        key=lambda a: a.get("id", 0))
     log(f"Areas with variables: {len(var_areas)}")
+    if plan_only:
+        print_plan(var_areas, entries, pmap, ck)
+        return
 
     total_obs = 0
     all_complete = True
@@ -825,6 +1161,7 @@ def main():
         # sections succeeds. Any transient failure flips this flag and the area
         # is left for the next run, so coverage is never silently partial.
         area_complete = True
+        freq_of: dict = {}                        # one frequency for each key, as in refresh_pass
         for var in var_ids:
             try:
                 meta = cached_get(f"meta_{var}", f"/variable/variable-meta?id-zmiennej={var}&lang=en")
@@ -844,6 +1181,10 @@ def main():
                 if sec is None:
                     continue
                 skey = f"v{var}:s{sec}"
+                freq = pz.get("id-czestotliwosc")
+                cands = candidate_periods(freq, entries, pmap)
+                if cands and freq_of.setdefault(skey, freq) != freq:
+                    continue                      # also when the first frequency failed in this pass
                 if skey in done_sections:
                     continue
                 part = os.path.join(PARTS, f"area_{aid}", f"v{var}_s{sec}.parquet")
@@ -852,11 +1193,12 @@ def main():
                     ck["done_sections"] = sorted(done_sections)
                     save_ckpt(ck)
                     continue
-                freq = pz.get("id-czestotliwosc")
-                cands = candidate_periods(freq, entries, pmap)
                 if not cands:
                     log(f"  var {var} sec {sec}: no calendar periods for freq "
                         f"{freq} ({pz.get('nazwa-czestotliwosc')}), skip")
+                    if any(q.get("id-przekroj") == sec and candidate_periods(q.get("id-czestotliwosc"), entries, pmap)
+                           for q in przekroje):
+                        continue                  # Statistics Poland lists it with another frequency too, and that one has periods
                     done_sections.add(skey)
                     ck["done_sections"] = sorted(done_sections)
                     save_ckpt(ck)
@@ -903,6 +1245,8 @@ def main():
             tmp = final + ".tmp"
             try:
                 pq.write_table(tbl, tmp, compression="zstd")
+                from core.atomic import to_disk  # noqa: PLC0415
+                to_disk(tmp)
                 os.replace(tmp, final)
             finally:
                 if os.path.exists(tmp):
@@ -935,15 +1279,15 @@ def main():
                 fh.write(f"{total_obs} obs at {dt.datetime.now().isoformat()}" + chr(10))
         except OSError:
             pass
-        # The backfill is done, so from here the job's purpose is keeping it current.
-        try:
-            refresh_pass(var_areas, entries, pmap, ck)
-        except Exception as e:                       # noqa: BLE001
-            log(f"REFRESH pass aborted: {type(e).__name__}: {e}")
     else:
         log(f"PASS COMPLETE WITH GAPS: {total_obs:,} obs so far; some areas had "
             f"transient failures and were left for the next run (no .DONE written).")
+    # Also with a gap: Statistics Poland adds areas, and one new area that cannot be read must not stop the refresh of all the others.
+    try:
+        refresh_pass(var_areas, entries, pmap, ck)
+    except Exception as e:                       # noqa: BLE001
+        log(f"REFRESH pass aborted: {type(e).__name__}: {e}")
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from . import r2_util  # noqa: E402
 
+from .store_files import data_files  # noqa: E402
 from . import catalog_path  # noqa: E402 - the one catalogue resolver
 from . import csv_proof  # noqa: E402
 
@@ -353,8 +354,7 @@ def resolved_paths(res) -> list:
         return [str(x) for x in p]
     p = str(p)
     if os.path.isdir(p):
-        import glob as _glob                                          # noqa: PLC0415
-        return sorted(_glob.glob(os.path.join(p, "**", "*.parquet"), recursive=True))
+        return data_files(p)                      # never a loader's working file (core/store_files.py)
     return [p]
 
 
@@ -1338,6 +1338,9 @@ def main() -> None:
     _ALLOW_STREAM = a.allow_stream
     global _STREAM_MAX
     _STREAM_MAX = a.stream_max_rows
+    if not getattr(a, "dry_run", False):
+        from . import crawl_out                                    # noqa: PLC0415
+        crawl_out.refuse_if_closed(a.source, "core.derive_csv")
     # ONE WRITER FOR statcan (2026-09-23): jobs/statcan_lane.py owns the cubes and the served CSVs
     # while it runs and holds logs/statcan_writer.lock; a second writer raced it (lane design
     # review, finding 3).

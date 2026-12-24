@@ -915,9 +915,10 @@ def _module_ast():
 
 
 def test_every_call_of_the_drain_in_the_module_and_its_gates():
-    """_drain_csv_retry_queue is called from exactly two functions: run_once (once, under `not _csv_fence_tripped`,
-    inside the CSV gate) and _leftover_turn (once, after the lease claim; _drain_leftover_retries runs each turn
-    through it).
+    """_drain_csv_retry_queue is called from exactly three functions: run_once (once, under `not _csv_fence_tripped`,
+    inside the CSV gate), _leftover_turn (once, after the lease claim; _drain_leftover_retries runs each turn
+    through it) and _pay_dead_pass (once, with `skip`; called once, on a cloud runner, after the record of a turn that
+    stored nothing and before the unit's lease is given back).
     _drain_leftover_retries is called once, from run_once, under `not dry`, after the unit loop."""
     import ast
     tree = _module_ast()
@@ -927,13 +928,24 @@ def test_every_call_of_the_drain_in_the_module_and_its_gates():
             for n in ast.walk(fn):
                 if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_drain_csv_retry_queue":
                     callers.setdefault(fn.name, []).append(n)
-    assert sorted(callers) == ["_leftover_turn", "run_once"], sorted(callers)
+    assert sorted(callers) == ["_leftover_turn", "_pay_dead_pass", "run_once"], sorted(callers)
     assert all(len(v) == 1 for v in callers.values()), {k: len(v) for k, v in callers.items()}
     fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     run_once = fns["run_once"]
     gates = [n for n in ast.walk(run_once) if isinstance(n, ast.If) and ast.unparse(n.test) == "not _csv_fence_tripped"
              and any(c is callers["run_once"][0] for s in n.body for c in ast.walk(s))]
     assert len(gates) == 1
+    assert [k.arg for k in callers["_pay_dead_pass"][0].keywords] == ["skip"]
+    pays = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_pay_dead_pass"]
+    assert len(pays) == 1
+    around = [n for n in ast.walk(run_once) if isinstance(n, (ast.If, ast.Try))
+              and any(c is pays[0] for s in n.body for c in ast.walk(s))]
+    tests = [ast.unparse(n.test) for n in around if isinstance(n, ast.If)]
+    assert tests[-2:] == ["_dead and status == 'no_change'", "_here() == 'cloud'"], tests
+    held = [n for n in around if isinstance(n, ast.Try) and "store.release_lease(" in ast.unparse(n.finalbody)]
+    assert len(held) == 1, "the unit's lease is still held"
+    src = ast.unparse(held[0])
+    assert src.index("unrecorded.end(") < src.index("_pay_dead_pass(") < src.rindex("store.release_lease(")
     left = [n for n in ast.walk(run_once) if isinstance(n, ast.Call)
             and getattr(n.func, "id", None) == "_drain_leftover_retries"]
     assert len(left) == 1

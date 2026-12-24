@@ -287,6 +287,16 @@ sources:
   strategy_reason: BEA GetData currently hardcodes Year=ALL but the API accepts specific Year values, so a date filter (Year=prior..current)
     IS feasible; read each group parquet's max(obs_date) and re-pull only recent years, merging into the group file.
   cadence: monthly
+  # The names in BEA's public calendar for the data sets that the fetcher refreshes (updater/release_calendar.py): due when a
+  # release is out and not read yet. Without it a release was read up to 25 days late (2026-12-23: the November figures).
+  release_calendar:
+    publisher: bea
+    releases:
+      Gross Domestic Product: monthly
+      Personal Income and Outlays: monthly
+      U.S. International Transactions and Investment Position: quarterly
+      U.S. Trade in Services Detailed Tables: yearly
+      Services Supplied Through Affiliates: yearly
   refresh_cost: medium
   out_dir: bea
   review: true
@@ -2663,7 +2673,8 @@ sources:
     refresh_mechanism:
     - checkpoint-resume
     force_refresh_procedure:
-    - 'Full clean refresh: clear checkpoint, cache, parts, finalized parquets, and the DONE flag, then run (it self-relaunches
+    - 'NOT when data\_waiting\gus_dbw is there: data\clean_full is then the served store and nothing in it is deleted.
+      Full clean refresh: clear checkpoint, cache, parts, finalized parquets, and the DONE flag, then run (it self-relaunches
       under a watchdog). del D:\research\econfindatalibrary\data\clean_full\gus_dbw\_checkpoint.json & rmdir /s /q D:\research\econfindatalibrary\data\clean_full\gus_dbw\_cache
       & rmdir /s /q D:\research\econfindatalibrary\data\clean_full\gus_dbw\parts & del D:\research\econfindatalibrary\data\clean_full\gus_dbw\area_*.parquet
       & del D:\research\econfindatalibrary\logs\gus_dbw.DONE & python.exe D:\research\econfindatalibrary\jobs\ingest_gus_dbw.py
@@ -2857,7 +2868,9 @@ sources:
     signal has to come from the TOC. CORRECTED 2026-07-30 - this entry proposed gating on n.records GROWTH, which is
     strictly weaker than what ILO already publishes. A revision that rewrites values without changing the row count is
     invisible to a count gate, and so is a correction that SHRINKS it. The TOC's own last.update stamp is populated for
-    1,956 of 1,956 indicators, so the fetcher gates on that instead.
+    1,956 of 1,956 indicators, so the fetcher gates on that instead. EXTENDED 2026-12-24 - ILO also changes tables without
+    moving last.update (LAC_XEES_CUR_NB_A, one stamp, 1,634 then 1,014 then 924 rows), so the fetcher gates on last.update
+    AND n.records, and any change of either one fetches the indicator again.
   fetcher_verified: 2026-07-30 - TOC re-downloaded live; last.update present on 1,956/1,956 indicators; vintage token stable
     across two calls; two-run test published 446 rows then reported 2/2 unchanged/no_change. Note the FRESH TOC listed 1,956
     indicators where the on-disk cached copy had 1,947 - reading the cache would have hidden 9 indicators.
@@ -2866,9 +2879,9 @@ sources:
   out_dir: ilostat
   review: true
   adapter:
-    vintage_signal: Re-download TOC data/raw/ilostat/toc_indicator_en.csv (rplumber.ilo.org); per id compare TOC n.records
-      against manifest 'rows'/'expected'; if TOC count exceeds recorded rows, re-pull that id's full parquet and overwrite
-      atomically.
+    vintage_signal: Re-download TOC data/raw/ilostat/toc_indicator_en.csv (rplumber.ilo.org); per id compare its last.update
+      and n.records with those noted at the last pull (_toc_vintages.json); if either one differs, re-pull that id's full
+      parquet and overwrite atomically.
     since_param: n/a
     out_paths_note: 'Multi-file: ~1947 per-indicator-frequency parquets at data/clean_full/ilostat/<id>.parquet, plus run
       state data/raw/ilostat/_manifest.csv and TOC data/raw/ilostat/toc_indicator_en.csv (single output dir).'
@@ -2876,8 +2889,8 @@ sources:
       backoff honoring 429; validates payload begins b'PAR1'.
     key_env: none
     confidence: high
-    open_question: TOC n.records can shrink/restate (not just grow) on revisions; decide whether to also re-pull ids whose
-      count CHANGED (not only increased) to catch upstream restatements.
+    open_question: A value that ILO changes at an equal n.records and an equal last.update stays invisible. How often that
+      happens is not measured.
   matrix:
     refresh_mechanism:
     - skip-if-series-exists
@@ -3294,7 +3307,8 @@ sources:
     force_refresh_procedure:
     - 'From D:\research\econfindatalibrary (script does sys.path.insert(0, ROOT)). ONE flow (overwrites, ignores checkpoints):
       `python.exe jobs\ingest_istat_sliced.py --only <FLOW_ID>` (optionally `--max-size-mb 500`). TRUE full fresh rebuild
-      of every incomplete flow: clear per-flow parquets AND the checkpoints — delete data\clean_full\istat\*.parquet plus
+      of every incomplete flow (NOT when data\_waiting\istat is there: data\clean_full is then the served store and nothing in it
+      is deleted): clear per-flow parquets AND the checkpoints — delete data\clean_full\istat\*.parquet plus
       `Remove-Item data\clean_full\istat\_sliced_done.json, data\clean_full\istat\_sliced_unrecoverable.json -Force`, then
       `python.exe jobs\ingest_istat_sliced.py`. NOTE this also wipes files written by the retired SDMX ingester (its parsers now live in jobs/_sdmx_common.py) (shared dir) — normally
       rerun that first, then this completion pass. (Currently no _sliced_done.json exists on disk, so a full run would attempt
@@ -3676,6 +3690,12 @@ sources:
   # SOFR averages and index series this fetcher also reads. Rule and evidence: updater/calendars.py; pinned
   # by tests/test_health_business_calendar.py.
   business_calendar: us_federal_reserve
+  # The values of a business day come out on the next one: SOFR and TGCR about 08:00 New York time, OBFR about 09:00.
+  # MEASURED on the public pages of the St. Louis Fed, 2026-12-24 03:41Z: updated 12-23 at 13:01-13:02Z, OBFR 14:02Z.
+  # updater/release_calendar.py makes the unit due from 09:15; tools/econ_dispatch.py EXTRAS starts one run at 14:30Z.
+  release_calendar:
+    daily_at: "09:00"
+    timezone: America/New_York
   refresh_cost: fast
   out_dir: nyfed
   review: true
@@ -4945,36 +4965,29 @@ sources:
   out_dir: stats_nz
   review: true
   adapter:
-    vintage_signal: HEAD-probe the per-dataset CSV download URLs (currently hardcoded period strings like 'March-2025-quarter')
-      and gate on HTTP 200 + Last-Modified/Content-Length; needs a calendar roll-forward so new period strings are probed
-      newest-first instead of the frozen DATASETS_DYNAMIC list.
+    vintage_signal: the addresses of the newest files on the publisher's download page (csv or zip), each with its
+      ETag/Last-Modified (since 2026-12-24; before that the fetcher made the addresses itself).
     since_param: n/a
-    out_paths_note: single file data/clean_full/stats_nz/stats_nz.parquet (~330KB, ~12 curated datasets); partial coverage
-      written silently if some dataset URLs fail to resolve.
+    out_paths_note: data/clean_full/stats_nz/gdp_quarterly.parquet and retail.parquet (1,320 series). A dataset without a file
+      on the page makes the pass partial and is named.
     rate_note: no API key, CC BY 4.0; 10s HEAD-probe timeout per candidate URL; no documented rate limit.
     key_env: none
     confidence: medium
-    open_question: Period strings are hardcoded with no roll-forward — confirm the current stats.govt.nz URL path scheme for
-      the latest quarter so new vintages are actually discovered (otherwise the pipeline 'succeeds' on year-old data).
+    open_question: none
   matrix:
     refresh_mechanism:
     - overwrite-single-file
     force_refresh_procedure:
-    - '`Remove-Item D:\research\econfindatalibrary\data\clean_full\stats_nz\stats_nz.parquet -Force` then `python.exe D:\research\econfindatalibrary\jobs\ingest_statsnz.py`.
-      NOTE: to actually get NEWER data you must first edit DATASETS_DYNAMIC to add current period strings; deletion alone
-      re-pulls the same hardcoded vintages. No CLI flags.'
+    - 'The updater with --source stats_nz --force. Not jobs/ingest_statsnz.py: that is the first load, with its own fixed periods, and it writes the old single file.'
     incremental_path:
-    - 'Two changes: (1) replace the hardcoded `periods` lists with generated period labels computed from today''s date (probe
-      newest-first) so new releases auto-discover; (2) for true delta, read the max obs_date in the existing parquet and append
-      only newer rows instead of write-once-if-absent. Stats NZ bulk CSVs are whole-series-per-file (no server-side since
-      param), so delta must be client-side after download.'
+    - Done 2026-12-24. The fetcher reads the newest addresses from the publisher's download page and merges the whole file
+      (Stats NZ files hold the whole history, with revisions; there is no date parameter).
     keys_or_blockers:
-    - 'No API key. CC BY 4.0. Direct CSV download from stats.govt.nz; build_datasets() HEAD-probes candidate URLs (10s timeout
-      each). Risk: stats.govt.nz URL path scheme changes between releases — if URLs move, datasets silently drop (logs ''No
-      working URL found'').'
+    - No API key. CC BY 4.0. Files (csv or zip) from the download page of stats.govt.nz. A dataset whose file is gone or old
+      makes the pass partial and is named.
     storage_layout:
-    - single parquet (stats_nz.parquet, ~330KB), columns series_key(prefix:series_ref), obs_date(date32), value(float64).
-      ~12 curated datasets (GDP, CPI, labour, BoP, PPI, retail, trade, building consents, migration, population).
+    - one parquet for each dataset (gdp_quarterly, retail), columns series_key(prefix:series_ref), obs_date(date32), value(float64).
+      Two datasets, GDP and retail trade. The first single file (stats_nz.parquet, December 2024) can still be in the folder; readers leave it out.
 - source_id: swiid
   live: true
   scripts:
@@ -5066,7 +5079,11 @@ sources:
   strategy: extend_by_date
   strategy_reason: FiscalData API supports server-side date filtering (filter=record_date:gt:); matrix flags adding the since
     filter + append as a straightforward high-value fix to replace the full per-endpoint re-pull.
-  cadence: weekly
+  # daily since 2026-12-24: "Debt to the Penny" has a new value each business day, and with a weekly pass the public value was
+  # 3 business days old (2026-12-17 against 2026-12-22, read on 2026-12-23). One pass took 480 to 674 s (5 passes,
+  # 2026-08-23 to 2026-09-07). data_cadence stays weekly: most of the endpoints are weekly or monthly.
+  cadence: daily
+  data_cadence: weekly
   refresh_cost: medium
   out_dir: treasury
   review: true
@@ -7402,9 +7419,12 @@ sources:
   run_location: local
   out_dir: unctad_biotrademerch
   # desktop_lane: skip (2026-11-30; was `last` from 2026-11-10, review AR-467): the SCHEDULED desktop pass does
-  # not attempt this unit and says so. A MITIGATION, not the fix (R683 rule 3). Its fetcher is make(ds, source) -
-  # the windowless whole-release update, no Deadline - and NO turn has ever finished: the updater has never
-  # recorded a success for it. Turns, from the desktop run logs: 2026-08-30 transient_fail after 516 s (R2
+  # not attempt this unit and says so. A MITIGATION, not the fix (R683 rule 3). Its fetcher was then
+  # make(ds, source), the windowless whole-release update with no Deadline, and NO turn had ever finished: the
+  # updater had never recorded a success for it. The code of 2026-12-24 (make(..., disk=True)) stops at its window
+  # and assembles on disk; it has not run on this store. A GOOD first merge (desktop_lane_exit) means: status ok,
+  # the rows read are the stored and the new rows, and values are compared with the publisher (R814).
+  # Turns, from the desktop run logs: 2026-08-30 transient_fail after 516 s (R2
   # ResponseStreamingError, 17.32 of 18.83 GB read); killed 2026-09-10 (6,082 s), 2026-10-08 (11,223 s),
   # 2026-11-09 (12,837 s) and 2026-11-29 (31,665 s = 527.8 min, killed_external at the pass's hard stop, after
   # its 682-min budget). Ordered `last` it still reached a long pass and ran to the hard stop. The 11-09 pass
@@ -7417,11 +7437,11 @@ sources:
   # (no --scheduled), and release_watch (PHASE1_UNITS) keeps probing the token.
   desktop_lane: skip
   desktop_lane_exit: >-
-    Owner: the project owner. Remove when BOTH hold: (1) the release token moved from 10003|2026-07-15T11:40:26
-    (the release watch prints PUBLISHER MOVED; a re-issue may keep version 10003), and (2) a route can finish a
-    turn - a supervised manual campaign with clear time for the whole walk and its assembly (-SkipCiCheck or T0
-    removes the pass clamp), or a windowed and streaming fetcher (a Deadline or window_stop plus a streamed
-    assembly; window_stop needs this flag removed in the same change).
+    No run of it has finished. Needed, in this order: (1) the release of the stored data is recorded with the
+    store; (2) one supervised run without a new release ends as no_change; (3) at the next new release, one good
+    supervised merge in parts, and its time is written down. Then a reviewed commit removes the skip. Step 2
+    alone does not remove it. The release of the stored data is 10003|2026-07-15T11:40:26; at a new one the
+    release watch prints PUBLISHER MOVED (a re-issue may keep version 10003).
   review: true
 - source_id: unctad_criticalmineralstradebypart
   desktop_pass: big
@@ -9845,11 +9865,10 @@ sources:
       7,764 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GCE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (7,153 of 7,713 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 624 observed cursors, all
       older than 730 d, against 7,764 series). They are excluded from the recency signal, and without this claim
@@ -9905,11 +9924,10 @@ sources:
       6,536 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GLE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GLE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (5,911 of 6,210 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 606 observed cursors, all
       older than 730 d, against 6,536 series). They are excluded from the recency signal, and without this claim
@@ -9963,10 +9981,11 @@ sources:
       Coverage: the reader is restrict_to_published, so this covers our published ids only;
       938 of 5,440 published ids are a frozen tail (dropped items, no successor) that no code
       refreshes (rv_coverage.out, 2026-11-24).
-      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
-      no early re-check, so a new FAO release is NOT fetched by itself. Nothing re-reads the
-      index automatically yet. The coordinator re-reads it on 2026-12-29; when RP's DateUpdate
-      moves, withdraw this claim and force a single-source run (the fetcher follows FileLocation).
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for RP starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
+      When it does, withdraw this claim.
       Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z): that is the re-probe
       date, before the next regular annual tick (about 2027-07-03). RP's next update on last
       year's timing is about 2027-07-30, after the lapse.
@@ -10028,14 +10047,12 @@ sources:
       Coverage: the reader is restrict_to_published, so this covers our published ids only;
       961 of 2,468 published ids are a frozen tail (redenominated and dropped elements) that no
       code refreshes (rv_coverage.out, 2026-11-24).
-      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
-      no early re-check, so a new FAO release is NOT fetched by itself. Nothing re-reads the
-      index automatically yet. The coordinator re-reads it on 2026-12-29.
-      DATED RE-PROBE (the condition of this claim): IC was last updated 2026-04-17, so its next
-      update on last year's timing is about 2027-04-17, inside this claim's life. Re-read the
-      FAO index on or before 2027-04-10. If IC's DateUpdate has moved, withdraw this claim and
-      force a single-source run (the fetcher follows FileLocation). If it has not moved, write
-      that read's time, sha256 and DateUpdate here and move checked to its date.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for IC starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
+      IC was last updated 2026-04-17, so its next update on last year's timing is about 2027-04-17,
+      inside this claim's life: the weekly look should find it. When it does, withdraw this claim.
       Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z), before the next
       regular annual tick (about 2027-07-10).
   live: true
@@ -10098,11 +10115,10 @@ sources:
       2,935 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GCE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (2,608 of 2,900 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 340 observed cursors, all
       older than 730 d, against 2,935 series). They are excluded from the recency signal, and without this claim
@@ -10156,11 +10172,10 @@ sources:
       3,986 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GN moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GN starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       This source has no forward-dated values (0 on the 2026-10-10 state copy), so without this
       claim the data clock fires at the 2026-12-31 gate (2024-01-01 + 1,095 d).
       Lapses to ATTENTION 180 days after checked (after 2027-05-25T00:00Z), and stops applying the
@@ -10194,7 +10209,8 @@ sources:
     raw + 23 re-keyed after value verification: Forest land->Forestland item
     re-code, CO2eq->CO2 net element re-code). The rest are a prior-methodology
     vintage whose values match no current key — frozen rather than spliced.
-    Source='FAO TIER 1' pinned (all UNFCCC rows collide).
+    Source='FAO TIER 1 (biomass)' pinned: since FAO's release of 2026-11-06 our series
+    have this label, and 'FAO TIER 1' has other values.
   cadence: annual
   refresh_cost: small
   out_dir: fao_gf
@@ -10243,11 +10259,10 @@ sources:
       2,955 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GT moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GT starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (2,198 of 2,857 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 767 observed cursors, all
       older than 730 d, against 2,955 series). They are excluded from the recency signal, and without this claim
@@ -10300,10 +10315,11 @@ sources:
       Coverage: the reader is restrict_to_published, so this covers our published ids only;
       7 of 519 published ids are a frozen tail that no code refreshes (rv_coverage.out,
       2026-11-24).
-      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
-      no early re-check, so a new FAO release is NOT fetched by itself. Nothing re-reads the
-      index automatically yet. The coordinator re-reads it on 2026-12-29; when RP's DateUpdate
-      moves, withdraw this claim and force a single-source run (the fetcher follows FileLocation).
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for RP starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
+      When it does, withdraw this claim.
       Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z): that is the re-probe
       date, before the next regular annual tick (about 2027-07-03). RP's next update on last
       year's timing is about 2027-07-30, after the lapse.
@@ -10355,11 +10371,10 @@ sources:
       1,484 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GCE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (1,394 of 1,485 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 91 observed cursors, all
       older than 730 d, against 1,484 series). They are excluded from the recency signal, and without this claim
@@ -10407,11 +10422,10 @@ sources:
       325 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GCE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (311 of 324 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 19 observed cursors, all
       older than 730 d, against 325 series). They are excluded from the recency signal, and without this claim

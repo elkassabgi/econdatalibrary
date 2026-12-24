@@ -16,7 +16,7 @@ either direction (R525): bls has 9 rows and is series grain; wid has 2,465,197 r
 neither a frequency nor a geography attribute and each still names one series.
 """
 from __future__ import annotations
-import argparse, glob, json, os, sys, time
+import argparse, json, os, sys, time
 import pyarrow.dataset as ds
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -30,6 +30,7 @@ OUTDIR = os.path.join(ROOT, "dist", "broaden")
 # "attempted relative import with no known parent package" in both.
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+from core.store_files import data_files                          # noqa: E402
 from core.broaden_catalog import KEY_COL_CANDIDATES               # noqa: E402
 PROTECTED = {"cbs_nl", "gus_dbw"}  # running backfills — never touch
 
@@ -71,7 +72,7 @@ def main():
             # printing it is the difference between "not measured" and "clean".
             skipped_cataloged.append((d, cat_rows[d]))
             continue
-        files = [f for f in glob.glob(os.path.join(p, "**", "*.parquet"), recursive=True)
+        files = [f for f in data_files(p)
                  if not os.path.basename(f).endswith("__series.parquet")]
         if not files:
             no_parquet.append(d)          # third member of the same class: never silent

@@ -129,8 +129,10 @@ def area_due(area_id, state: dict, now: dt.datetime | None = None,
 
 # ----------------------------------------------------------------- the upsert
 def rebuild_with_tail(final_path: str, tail_parts: list[str], tail_start: int,
-                      out_path: str | None = None) -> dict:
-    """Replace every row from `tail_start` onward with freshly fetched tail rows.
+                      out_path: str | None = None, starts: dict | None = None, ends: dict | None = None) -> dict:
+    """Replace every row from `tail_start` onward with freshly fetched tail rows; for a section named in `starts`
+    ({(var, section): year}), every row from that earlier year onward; for one in `ends` ({(var, section): year}), only
+    the rows up to the end of that year, because its later years (projections) were not read again.
 
     Streams: peak memory is one batch, not one area. Writes to a temp file and renames, so a
     crash can never leave a truncated final in place of a good one.
@@ -142,6 +144,25 @@ def rebuild_with_tail(final_path: str, tail_parts: list[str], tail_start: int,
     cutoff = dt.date(tail_start, 1, 1)
     schema = pq.read_schema(final_path)
     tmp = out_path + ".refresh.tmp"
+    early = _early_groups(starts, tail_start)
+    late: dict = {}
+    for (v, s), y in (ends or {}).items():
+        late.setdefault(y, []).append(f"{v}:{s}")
+
+    def keep(tbl):
+        mask = pc.less(tbl.column("obs_date"), pa.scalar(cutoff, pa.date32()))
+        for y, keys in late.items():
+            after = pc.greater_equal(tbl.column("obs_date"), pa.scalar(dt.date(y + 1, 1, 1), pa.date32()))
+            if pc.any(after).as_py():
+                sect = pc.replace_substring_regex(tbl.column("series_key"), r"^[^:]*:([^:]*:[^:]*).*$", r"\1")
+                mask = pc.or_(mask, pc.fill_null(pc.and_(after, pc.is_in(sect, pa.array(keys, sect.type))), False))
+        for y, keys in early.items():
+            in_years = pc.greater_equal(tbl.column("obs_date"), pa.scalar(dt.date(y, 1, 1), pa.date32()))
+            if pc.any(pc.and_(mask, in_years)).as_py():
+                sect = pc.replace_substring_regex(tbl.column("series_key"), r"^[^:]*:([^:]*:[^:]*).*$", r"\1")
+                go = pc.fill_null(pc.and_(in_years, pc.is_in(sect, pa.array(keys, sect.type))), False)
+                mask = pc.and_(mask, pc.invert(go))
+        return mask
 
     kept = dropped = added = 0
     writer = pq.ParquetWriter(tmp, schema, compression="zstd")
@@ -154,8 +175,7 @@ def rebuild_with_tail(final_path: str, tail_parts: list[str], tail_start: int,
             for batch in pf.iter_batches(batch_size=BATCH_ROWS):
                 tbl = pa.Table.from_batches([batch], schema=batch.schema)
                 n_in = tbl.num_rows
-                mask = pc.less(tbl.column("obs_date"), pa.scalar(cutoff, pa.date32()))
-                head = tbl.filter(mask)
+                head = tbl.filter(keep(tbl))
                 kept += head.num_rows
                 dropped += n_in - head.num_rows
                 if head.num_rows:
@@ -334,7 +354,7 @@ def _footer(path: str) -> tuple[str | None, int]:
     return (sid.decode("utf-8") if sid is not None else None), md.num_rows
 
 
-def select_tail_parts(area_id, parts_root: str, tail_start: int | None = None) -> dict:
+def select_tail_parts(area_id, parts_root: str, tail_start: int | None = None, starts: dict | None = None) -> dict:
     """Which refresh parts of one area the rebuild may merge, under the current-sweep rule.
 
     Returns {'sweep', 'included': [path], 'excluded': [{'file', 'reason'}], 'problems': [str]}.
@@ -352,7 +372,7 @@ def select_tail_parts(area_id, parts_root: str, tail_start: int | None = None) -
     held for them: zero_marker_loss). `superseded_parts_on_disk` lists the older parts on disk that
     held rows for such a key - only seen when an earlier sweep left one; in steady state the dir was
     cleared by the last rebuild, which is why the loss is measured against the final. A manifest key
-    below `tail_start` is a problem: the refresh never fetches below the window."""
+    below `tail_start`, or below the section's own year in `starts`, is a problem: the refresh never fetches below the window."""
     d = os.path.join(parts_root, "area_%s" % area_id)
     on_disk = {os.path.basename(p): p for p in tail_parts_for_area(area_id, parts_root)}
     man = read_sweep_manifest(d)
@@ -362,7 +382,8 @@ def select_tail_parts(area_id, parts_root: str, tail_start: int | None = None) -
     claimed: dict = {}                    # file name -> (reason it is NOT merged) or None (merged)
     for k, rec in sorted(man["years"].items()):
         f = rec.get("file")
-        if tail_start is not None and int(_split_key(k)[2]) < int(tail_start):
+        v, s, y = (int(x) for x in _split_key(k))
+        if tail_start is not None and y < min(int(tail_start), int((starts or {}).get((v, s), tail_start))):
             sel["problems"].append(f"{k}: below the refresh window (tail from {tail_start})")
             continue
         if rec["rows"] == 0:
@@ -507,15 +528,142 @@ def _sql_path(p: str) -> str:
     return os.path.abspath(p).replace("\\", "/").replace("'", "''")
 
 
+def section_history(final: str, spill_dir: str | None = None) -> dict:
+    """{(variable, section): {year: {day: rows}}} of one area file, a day as month * 100 + day."""
+    import duckdb                       # lazy, as in row_loss_guard
+    con = duckdb.connect()
+    try:
+        con.execute(f"SET memory_limit='{GUARD_MEMORY_LIMIT}'")
+        con.execute(f"SET threads={GUARD_THREADS}")
+        con.execute("SET preserve_insertion_order=false")
+        if spill_dir:
+            os.makedirs(spill_dir, exist_ok=True)
+            con.execute(f"SET temp_directory='{_sql_path(spill_dir)}'")
+        got = con.execute(
+            "SELECT TRY_CAST(split_part(series_key, ':', 2) AS INTEGER) v, TRY_CAST(split_part(series_key, ':', 3) AS INTEGER) s, "
+            f"obs_date, count(*) FROM read_parquet('{_sql_path(final)}') WHERE obs_date IS NOT NULL GROUP BY v, s, obs_date").fetchall()
+    finally:
+        con.close()                     # an open handle blocks os.replace on Windows (R664)
+    out: dict = {}
+    for v, s, d, n in got:
+        out.setdefault((v, s), {}).setdefault(d.year, {})[d.month * 100 + d.day] = int(n)
+    return out
+
+
+def history_days(years: dict, tail_start: int) -> set | None:
+    """The days that tell the frequency of a section. Only years before tail_start count, because the tail can hold rows that
+    an older version wrote with another frequency; a section with no such year gives its tail days. No row: None."""
+    days = {d for y, by in years.items() if y < tail_start for d in by}
+    return days or {d for by in years.values() for d in by} or None
+
+
+def _early_groups(starts: dict | None, tail_start: int) -> dict:
+    """{first year: ["var:section", ...]} for the sections whose rows are replaced from a year before tail_start on."""
+    out: dict = {}
+    for (v, s), y in sorted((starts or {}).items()):
+        if int(y) < int(tail_start):
+            out.setdefault(int(y), []).append(f"{int(v)}:{int(s)}")
+    return out
+
+
+def _tail_sql(tail_start: int, starts: dict | None) -> tuple[str, str]:
+    """(rows that the sweep replaces, rows that must stay as they are), as SQL conditions on one area file."""
+    cut = f"DATE '{dt.date(int(tail_start), 1, 1).isoformat()}'"
+    early = _early_groups(starts, tail_start)
+    if not early:
+        return f"obs_date >= {cut}", f"(obs_date < {cut} OR obs_date IS NULL)"
+    parts = [f"obs_date >= {cut}"] + [
+        f"(obs_date >= DATE '{y}-01-01' AND split_part(series_key, ':', 2) || ':' || split_part(series_key, ':', 3) IN "
+        f"({', '.join(repr(k) for k in keys)}))" for y, keys in early.items()]
+    tail = f"coalesce({' OR '.join(parts)}, false)"
+    return tail, f"NOT {tail}"
+
+
+# ----------------------------------------------------------------- what Statistics Poland lists and we do not hold (for the daily mail)
+LISTS_FILE = "_lists.json"
+
+
+def new_areas(var_areas: list, done_areas, out_dir: str = OUT) -> list:
+    """Areas that Statistics Poland lists with variables and that have no file here and were never finished."""
+    done = {str(a) for a in done_areas}
+    return [a["id"] for a in var_areas if str(a.get("id")) not in done
+            and not os.path.exists(os.path.join(out_dir, f"area_{a.get('id')}.parquet"))]
+
+
+def gone_areas(var_areas: list, out_dir: str = OUT) -> list:
+    """Areas with a file here that Statistics Poland no longer lists with variables. The files stay."""
+    listed = {f"area_{a.get('id')}.parquet" for a in var_areas}
+    return sorted(int(f[5:-8]) for f in os.listdir(out_dir)
+                  if f.startswith("area_") and f.endswith(".parquet") and f[5:-8].isdigit() and f not in listed)
+
+
+def note_lists(out_dir: str, note: dict, area=None, rec: dict | None = None) -> None:
+    """Write the numbers of this pass, and those of one area when `area` is given. An area that was not refreshed keeps its
+    number of sections with newer years, so a skipped area is never counted as refreshed. rec {"tried": True} = the refresh of the
+    area begins now: its numbers stay, only the time of the last try is new."""
+    f = os.path.join(out_dir, LISTS_FILE)
+    try:
+        with open(f, encoding="utf-8") as fh:
+            areas = json.load(fh).get("areas") or {}
+    except (OSError, ValueError, AttributeError):
+        areas = {}
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    if area is not None:
+        was = areas.get(str(area)) or {}
+        if (rec or {}).get("tried"):
+            areas[str(area)] = {**was, "tried": dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds")}
+        else:
+            areas[str(area)] = {**(rec or {}), "utc": now, **({"tried": was["tried"]} if was.get("tried") else {})}
+    tmp = f + ".new"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"utc": now, **note, "areas": areas}, fh, indent=0, sort_keys=True)
+    replace_retrying(tmp, f)
+
+
+def last_tried(out_dir: str) -> dict:
+    """{area: the time when its last refresh began}. An unreadable note gives none: this only sets the order."""
+    try:
+        with open(os.path.join(out_dir, LISTS_FILE), encoding="utf-8") as fh:
+            return {a: str(r["tried"]) for a, r in json.load(fh)["areas"].items() if r.get("tried")}
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return {}
+
+
+def lists_summary(out_dir: str = OUT) -> dict | None:
+    """The numbers for the mail, or None before the first refresh with this version. An unreadable file raises."""
+    f = os.path.join(out_dir, LISTS_FILE)
+    if not os.path.exists(f):
+        return None
+    with open(f, encoding="utf-8") as fh:
+        d = json.load(fh)
+    behind = {a: r["newer"] for a, r in d["areas"].items() if r.get("newer")}
+    return {"utc": d["utc"], "sections_newer": sum(behind.values()), "areas_newer": len(behind),
+            "listed_no_rows": sum(r.get("listed_no_rows") or 0 for r in d["areas"].values()),
+            "areas_new": d["areas_new"][:10], "areas_gone": d["areas_gone"][:10], "not_renewed": d["not_renewed"],
+            "not_reached": d["not_reached"]}
+
+
+def sweep_years_with_rows(area_dir: str) -> dict:
+    """{(variable, section): the years for which the current sweep of the area got a row}."""
+    out: dict = {}
+    for k, rec in read_sweep_manifest(area_dir)["years"].items():
+        v, s, y = (int(x) for x in _split_key(k))
+        if rec["rows"]:
+            out.setdefault((v, s), set()).add(y)
+    return out
+
+
 def row_loss_guard(old_path: str, new_path: str, tail_start: int, spill_dir: str | None = None,
-                   clearance: dict | None = None) -> dict:
+                   clearance: dict | None = None, starts: dict | None = None) -> dict:
     """Compare a rebuilt candidate (new_path) with the final it would replace (old_path).
 
     Returns a dict with ok (bool), reasons (list of str) and the counts. Never raises for a
     verdict; an error while measuring propagates, and the caller treats that as a refusal.
     `clearance` is a reviewed one-shot clearance (guard_clearance()): it raises the series-drop and
-    tail-loss limits for this one rebuild, never the empty-sweep or below-window rules."""
+    tail-loss limits for this one rebuild, never the empty-sweep or below-window rules.
+    `starts`: the sections replaced from an earlier year on; for them the tail begins at that year."""
     import duckdb                       # lazy: the guard relaunches this script (R664 rule 2)
+    tail_rows, kept_rows = _tail_sql(tail_start, starts)
 
     cut = dt.date(tail_start, 1, 1).isoformat()
     o, n = _sql_path(old_path), _sql_path(new_path)
@@ -531,7 +679,7 @@ def row_loss_guard(old_path: str, new_path: str, tail_start: int, spill_dir: str
         def fp(p):
             r = con.execute(
                 f"SELECT count(*), coalesce(sum(hash(series_key, obs_date, value))::HUGEINT, 0) "
-                f"FROM read_parquet('{p}') WHERE obs_date < DATE '{cut}' OR obs_date IS NULL").fetchone()
+                f"FROM read_parquet('{p}') WHERE {kept_rows}").fetchone()
             return int(r[0]), int(r[1])
 
         pre_old, pre_new = fp(o), fp(n)
@@ -540,18 +688,18 @@ def row_loss_guard(old_path: str, new_path: str, tail_start: int, spill_dir: str
             # only on the failure path: name how many pairs went missing below the window
             pre_lost = int(con.execute(f"""
                 WITH a AS (SELECT series_key, obs_date, count(*) c FROM read_parquet('{o}')
-                           WHERE obs_date < DATE '{cut}' OR obs_date IS NULL GROUP BY ALL),
+                           WHERE {kept_rows} GROUP BY ALL),
                      b AS (SELECT series_key, obs_date, count(*) c FROM read_parquet('{n}')
-                           WHERE obs_date < DATE '{cut}' OR obs_date IS NULL GROUP BY ALL)
+                           WHERE {kept_rows} GROUP BY ALL)
                 SELECT coalesce(sum(greatest(a.c - coalesce(b.c, 0), 0)), 0)
                 FROM a LEFT JOIN b ON a.series_key IS NOT DISTINCT FROM b.series_key
                                   AND a.obs_date IS NOT DISTINCT FROM b.obs_date""").fetchone()[0])
 
         tail_old, tail_new, tail_lost, tail_gained = (int(x) for x in con.execute(f"""
             WITH a AS (SELECT series_key, obs_date, count(*) c FROM read_parquet('{o}')
-                       WHERE obs_date >= DATE '{cut}' GROUP BY ALL),
+                       WHERE {tail_rows} GROUP BY ALL),
                  b AS (SELECT series_key, obs_date, count(*) c FROM read_parquet('{n}')
-                       WHERE obs_date >= DATE '{cut}' GROUP BY ALL)
+                       WHERE {tail_rows} GROUP BY ALL)
             SELECT coalesce(sum(a.c), 0), coalesce(sum(b.c), 0),
                    coalesce(sum(greatest(coalesce(a.c, 0) - coalesce(b.c, 0), 0)), 0),
                    coalesce(sum(greatest(coalesce(b.c, 0) - coalesce(a.c, 0), 0)), 0)
@@ -563,8 +711,8 @@ def row_loss_guard(old_path: str, new_path: str, tail_start: int, spill_dir: str
 
         # series that had tail rows and have none in the new tail, minus the allow list
         dropped_n, dropped_eg = con.execute(f"""
-            WITH a AS (SELECT DISTINCT series_key FROM read_parquet('{o}') WHERE obs_date >= DATE '{cut}'),
-                 b AS (SELECT DISTINCT series_key FROM read_parquet('{n}') WHERE obs_date >= DATE '{cut}'),
+            WITH a AS (SELECT DISTINCT series_key FROM read_parquet('{o}') WHERE {tail_rows}),
+                 b AS (SELECT DISTINCT series_key FROM read_parquet('{n}') WHERE {tail_rows}),
                  d AS (SELECT a.series_key FROM a ANTI JOIN b
                            ON a.series_key IS NOT DISTINCT FROM b.series_key
                        WHERE NOT coalesce(list_contains(?::VARCHAR[], a.series_key), false))
@@ -668,6 +816,8 @@ def replace_final(candidate: str, final: str) -> None:
     import time
     for attempt in range(6):
         try:
+            with open(candidate, "rb+") as f:                # on the disk before it takes the name (core.atomic.to_disk)
+                os.fsync(f.fileno())
             os.replace(candidate, final)
             return
         except PermissionError:
@@ -879,7 +1029,8 @@ def publish_summary(out_dir: str = OUT, now: dt.datetime | None = None) -> dict:
             "oldest_owed_area": oldest_area, "owed_time_unreadable": unreadable_times,
             "bad_lines": bad, "refused": len(refused),
             "refused_areas": sorted(refused, key=lambda x: (len(x), x))[:10],
-            "newest_refusal_utc": newest_ref.isoformat() if newest_ref else None}
+            "newest_refusal_utc": newest_ref.isoformat() if newest_ref else None,
+            "lists": lists_summary(out_dir)}
 
 
 def owed_areas(out_dir: str = OUT) -> tuple[dict, int]:

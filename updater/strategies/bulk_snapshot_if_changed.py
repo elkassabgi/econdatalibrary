@@ -64,6 +64,9 @@ class BulkSnapshotIfChanged(Strategy):
             return None             # upstream bulk unchanged -> skip the re-download entirely
         return cur or "force"       # changed / first run / undeterminable -> fetch (cadence-gated)
 
+    def release_check(self, unit: Unit, unit_state: dict | None, now=None) -> tuple:
+        return self._release_check(get_fetcher(unit.source_id), unit, unit_state, now)
+
     def run(self, unit: Unit, since: str | None) -> Result:
         f = get_fetcher(unit.source_id)
         # Carry the cheaply-probed (PRE-RUN) vintage through so the orchestrator can persist it when the

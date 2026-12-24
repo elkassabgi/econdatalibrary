@@ -2,7 +2,7 @@
 mix slices from two releases.
 
 WHY. The orchestrator's unit deadline is a SIGALRM (orchestrate.py:158) that interrupts
-a pull mid-flight on CI. `_pull_sliced` has no try/finally, so the .sliceNN.parquet
+a pull mid-flight on CI. `_pull_sliced` has no try/finally, so the .sliceNN.part
 files it had already finished survived the kill — and were then ignored, because the
 next run started again at slice 0. A flow that needs longer than the 45-minute limit
 could therefore never converge: killed, restarted from zero, killed again. The five
@@ -64,7 +64,7 @@ def test_finished_slices_are_reused_when_the_vintage_matches(stub, tmp_path):
     # The first run consumed its slices on success. Simulate the kill instead: put one
     # finished slice back and re-run under the SAME token.
     pq.write_table(pa.table({"series_key": ["k"], "obs_date": [None], "value": [1.0]}),
-                   f"{base}.slice00.parquet")
+                   f"{base}.slice00.part")
     stub.clear()
 
     n2 = ing._pull_sliced("GFS_SOO", "IMF.STA", "src", base, 0, resume_token="v1")
@@ -72,7 +72,7 @@ def test_finished_slices_are_reused_when_the_vintage_matches(stub, tmp_path):
     assert len(stub) == 1, (
         f"slice00 was already on disk under a matching token, so only slice01 should have "
         f"been fetched — but {len(stub)} slice(s) were: {stub}")
-    assert stub[0].endswith("slice01.parquet")
+    assert stub[0].endswith("slice01.part")
 
 
 def test_slices_from_a_superseded_release_are_discarded(stub, tmp_path):
@@ -82,7 +82,7 @@ def test_slices_from_a_superseded_release_are_discarded(stub, tmp_path):
 
     # A slice survives from the v1 release; upstream has since published v2.
     pq.write_table(pa.table({"series_key": ["OLD"], "obs_date": [None], "value": [9.9]}),
-                   f"{base}.slice00.parquet")
+                   f"{base}.slice00.part")
     stub.clear()
 
     ing._pull_sliced("GFS_SOO", "IMF.STA", "src", base, 0, resume_token="v2")
@@ -96,7 +96,7 @@ def test_no_token_never_reuses(stub, tmp_path):
     base = str(tmp_path / "src.parquet")
     ing._pull_sliced("GFS_SOO", "IMF.STA", "src", base, 0, resume_token=None)
     pq.write_table(pa.table({"series_key": ["k"], "obs_date": [None], "value": [1.0]}),
-                   f"{base}.slice00.parquet")
+                   f"{base}.slice00.part")
     stub.clear()
     ing._pull_sliced("GFS_SOO", "IMF.STA", "src", base, 0, resume_token=None)
     assert len(stub) == 2, "without a token there is nothing to vouch for; re-fetch everything"
@@ -106,7 +106,7 @@ def test_a_truncated_slice_is_refetched_not_trusted(stub, tmp_path):
     """The kill can land mid-write. A slice that will not open must be pulled again."""
     base = str(tmp_path / "src.parquet")
     ing._pull_sliced("GFS_SOO", "IMF.STA", "src", base, 0, resume_token="v1")
-    with open(f"{base}.slice00.parquet", "wb") as fh:
+    with open(f"{base}.slice00.part", "wb") as fh:
         fh.write(b"PAR1 truncated garbage")          # unreadable by pyarrow
     stub.clear()
     ing._pull_sliced("GFS_SOO", "IMF.STA", "src", base, 0, resume_token="v1")

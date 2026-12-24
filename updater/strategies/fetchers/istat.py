@@ -65,7 +65,7 @@ and every process (jobs/_istat_pacer.py: 16 s between token starts, at most 4 in
     as its deadline; a slot past it is a deferral (_WindowEnd), never a failure and never a dead host;
   - allow_redirects=False on every GET: a 3xx is ONE request. A same-host redirect to a different path
     is followed once, with its own token (V5(a)); a self-, cross-host or second redirect marks the host
-    unusable for the run (today's sdmx.istat.it: 3 tokens per run - 1 TCP probe and 2 GETs, because its 302
+    unusable for the run (sdmx.istat.it: 3 tokens, once a week since 2026-12-24 - 1 TCP probe and 2 GETs, because its 302
     to the site root is a same-host redirect and is followed once - instead of ~31 requests; review B 3a);
   - a 429 moves the shared next slot to its Retry-After (60 s to 48 h) for every participant;
   - update() writes the turn marker (begin_turn) before its loop and clears it (end_turn) in a
@@ -74,7 +74,7 @@ and every process (jobs/_istat_pacer.py: 16 s between token starts, at most 4 in
 An ad-hoc HTTP request or TCP probe to any ISTAT host from this workstation spends the shared budget.
 Send it through `jobs/_istat_pacer.acquire`, or from a second egress. A curl or a browser hit is not
 paced. The repo's own request paths all take tokens: this fetcher, jobs/ingest_istat_sliced.py (also
-`--list` and `--only`, which run _preflight() first: one TCP connect and one GET per host),
+`--list` and `--only`, which run _preflight() first: one TCP connect and one small GET),
 tools/catalog_istat_flows.py (`--apply` with `--refresh-names` or a cache miss; a dry run sends nothing)
 and tools/probe_istat_hosts.py. The combined rate is measured only by
 `python tools/check_istat_rate.py --from <utc> --to <utc>`; it counts FAILSAFE-TOKEN and UNLOGGED lines from
@@ -112,6 +112,7 @@ import requests
 from ... import config, blob, merge
 from ...errors import DefinitiveError, TransientError
 from ..base import Result
+from . import _istat_new_files
 from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after,
                       save_rotation)
 
@@ -145,6 +146,19 @@ except ImportError:  # pragma: no cover - path fallback
     _pacer = _ilu.module_from_spec(_pspec)
     sys.modules["jobs._istat_pacer"] = _pacer
     _pspec.loader.exec_module(_pacer)  # type: ignore
+
+# What every ISTAT program knows about the two hosts, on disk (2026-12-24): closed until when, and when sdmx was last
+# found useless. The crawler writes and reads the same file.
+try:
+    from jobs import _istat_state as _state  # type: ignore
+except ImportError:  # pragma: no cover - path fallback
+    import importlib.util as _ilu
+
+    _ssrc = os.path.join(config.ROOT, "jobs", "_istat_state.py")
+    _sspec = _ilu.spec_from_file_location("jobs._istat_state", _ssrc)
+    _state = _ilu.module_from_spec(_sspec)
+    sys.modules["jobs._istat_state"] = _state
+    _sspec.loader.exec_module(_state)  # type: ignore
 
 SOURCE = "istat"
 AGENCY = "IT1"
@@ -220,6 +234,25 @@ def _note_success(base: "str | None") -> None:
     """
     if base:
         _TRANSPORT_FAILS[base] = 0
+        if _is_main(base):
+            _state.contact(clock=time)
+
+
+def _is_main(base: str) -> bool:
+    return _pacer.host_of(base) == "esploradati.istat.it"
+
+
+def _skip_hosts_known_dead() -> None:
+    """Before the first request of a run: a host that is known to be closed, or known to be useless and asked less than
+    a week ago, is dead for this run WITHOUT a request. With both the run ends as at any outage (partial, nothing
+    advanced), in seconds, and it does not wait for the shared penalty, which can last 31 h."""
+    until = _state.closed_until(clock=time)
+    for _label, base in HOSTS:
+        if _is_main(base):
+            if until is not None:
+                _mark_dead(base, f"took no connection when it was asked last; it is not asked before {_state.iso(until)}")
+        elif not _state.sdmx_due(clock=time):
+            _mark_dead(base, "gave nothing when it was asked last, and it is asked once a week")
 
 
 # THIS RUN'S REQUEST END (ceiling - margin, or None), for the TCP probe below: update() sets it and clears it
@@ -284,14 +317,21 @@ def _tcp_reachable(base: str) -> bool:
     _pacer.started(tok, clock=time)
     try:
         socket.create_connection((host, port), timeout=timeout).close()
-        ok, what = True, "tcp-open"
+        ok, what, own_line = True, "tcp-open", False
     except OSError as e:
-        ok, what = False, f"tcp-{type(e).__name__}"
+        ok, what, own_line = False, f"tcp-{type(e).__name__}", _state.own_line_is_down(e)
         if timeout < _TCP_PROBE_TIMEOUT and isinstance(e, (socket.timeout, TimeoutError)):
             _pacer.outcome(tok, "window_end", time.time() - t0)
             raise _WindowEnd(f"TCP probe cut at the margin before the run ceiling after {timeout:.0f} s") from e
     _pacer.outcome(tok, what, time.time() - t0)
     _TCP_PROBED[base] = ok
+    if not _is_main(base):
+        if not ok:
+            _state.sdmx_seen(False, clock=time)
+    elif ok:
+        _state.contact(clock=time)
+    elif not own_line:                           # a fault on our side of the line is not a closed host
+        _state.closed("updater", clock=time)
     return ok
 
 CSV_ACCEPT = "application/vnd.sdmx.data+csv;version=1.0.0"
@@ -691,11 +731,15 @@ def _get(sess, url, accept, timeout=TIMEOUT, req_end_ts=None, flow=None) -> _Res
                 followed, url = 1, detail
                 continue
             if base:
+                if not _is_main(base):
+                    _state.sdmx_seen(False, clock=time)
                 _mark_dead(base, f"answers {status} -> {loc or '(no Location)'} ({detail}; not followed)")
             return _Resp(kind="transient", status=status)
         _pacer.outcome(tok, str(status), el)
         break
     if status == 200:
+        if base and not _is_main(base):
+            _state.sdmx_seen(True, clock=time)
         return _Resp(content=r.content, kind="ok", status=200)
     if status == 429:
         ra = (getattr(r, "headers", None) or {}).get("Retry-After")
@@ -765,7 +809,7 @@ def _try_host(sess, base, flow_id, start_period, req_end_ts=None):
 
 def _fetch_flow(sess, flow_id, start_period, had_prior: bool, req_end_ts=None):
     """Fetch a flow's date-tail across hosts. Returns (keys, dates, vals, outcome)
-    where outcome in {ok, empty, transient, structural}. Raises _WindowEnd when a GET or a retry's
+    where outcome in {ok, empty, transient, structural, gone}. Raises _WindowEnd when a GET or a retry's
     backoff would cross `req_end_ts` (the run ceiling minus the margin; None = no ceiling).
 
     Strategy (cheap + honest): one first pass over BOTH hosts with NO backoff — a host
@@ -781,9 +825,9 @@ def _fetch_flow(sess, flow_id, start_period, had_prior: bool, req_end_ts=None):
     Outcome precedence (a CONCLUSIVE answer from ANY host beats a transient from
     another host):
       ok         -> a host served real rows
-      structural -> a host returned a 200 real body parsing 0 rows, OR (only for a flow
-                    that HAD prior data) a host reports the flow GONE from its catalog
-                    (withdrawn) and NO host reports a normal empty window — a real break
+      structural -> a host returned a 200 real body parsing 0 rows
+      gone       -> (only for a flow that HAD prior data) a host reports the flow GONE from
+                    its catalog and NO host reports a normal empty window — a real break too
       empty      -> a host conclusively returned no data (404 NoRecordsFound / no slice)
       transient  -> ONLY when no host gave any conclusive answer (all transient)
     """
@@ -883,7 +927,7 @@ def _fetch_flow_counted(sess, flow_id, start_period, had_prior, req_end_ts, fail
     # that PREVIOUSLY had data, is a structural break — not a quiet tail. Requires the
     # 'gone' to be corroborated (no host left transient).
     if gone_conclusive and not saw_empty and had_prior:
-        return [], [], [], "structural"
+        return [], [], [], "gone"
     # A host conclusively said "no data" -> empty wins over a dead secondary host. A
     # corroborated 'gone' (catalog withdrawal with no prior data, or alongside a normal
     # empty from the other host) is likewise a benign empty window.
@@ -989,7 +1033,8 @@ def _update(unit, since) -> Result:
     # is stable and sorted, so the budget is paired with the shared rotation bookmark —
     # each run resumes after the last flow it attempted.
     bookmark = load_rotation(out_dir)
-    files = rotate_after(files, bookmark)
+    turn = _istat_new_files.Turn(out_dir, files, rotate_after(files, bookmark), SOURCE, tally)
+    files = turn.files
     dl = Deadline(minutes=BUDGET_MIN)
     last_attempted = None
 
@@ -1025,6 +1070,7 @@ def _update(unit, since) -> Result:
     _RUN_REQ_END[0] = req_end_ts
     _pacer.begin_turn(end_ts, clock=time)
     _TURN_BEGUN[0] = True
+    _skip_hosts_known_dead()
     longest = 0.0                  # the longest flow this run, start of its checks to its bookmark
     n_merged = 0                   # flows whose rows went through merge_and_write this run
     stopped_at_ceiling = False     # the run-ceiling check ended the loop (Result.window_stop below)
@@ -1069,6 +1115,13 @@ def _update(unit, since) -> Result:
         f0 = time.monotonic()
         path = os.path.join(out_dir, fn)
         flow_id = fn[: -len(".parquet")]
+        if fn in turn.carry:
+            try:
+                turn.put(path)
+            except Exception as e:                           # noqa: BLE001
+                tally.transient_unit(f"{flow_id}: new file not taken into the store: {type(e).__name__}")
+                flows_done += 1
+                continue
         before = blob.row_count(path)
         max_d = _max_obs(path)
         if max_d is not None:
@@ -1182,13 +1235,17 @@ def _update(unit, since) -> Result:
             else:
                 tally.transient_unit(f"{flow_id}: every host failed")
             total += before
-        elif outcome == "structural":
-            # A 200 real body now parsing 0 rows, or the flow withdrawn from BOTH
-            # catalogs while it previously held data -> schema/structural break.
-            # finalize() raises DefinitiveError; existing data is kept by merge.
+        elif outcome in ("structural", "gone"):
+            # finalize() raises DefinitiveError for both; existing data is kept by merge. The two are told apart
+            # because the first is our parser or a new format and the second is the publisher's decision. The hosts
+            # that were NOT asked are named: one host's 404 is not the word of both (until 2026-12-24 the note said
+            # "withdrawn from both catalogs" while sdmx.istat.it was dead in every run).
+            unasked = [lbl for lbl, b in HOSTS if b in _DEAD_HOSTS]
             tally.structural_unit(
-                f"{flow_id}: real body parsed 0 rows, or withdrawn from both catalogs, "
-                f"over {before:,} stored")
+                f"{flow_id}: " + ("real body parsed 0 rows" if outcome == "structural" else
+                                  "ISTAT answers 404 'could not find' this flow"
+                                  + (f" (not asked: {', '.join(unasked)})" if unasked else ""))
+                + f", over {before:,} stored")
             total += before
         elif outcome == "empty":
             # Valid flow, nothing newer in the window (the common quiet-tail case).
@@ -1263,8 +1320,9 @@ def _update(unit, since) -> Result:
         # (R784 (a): advance on attempt).
         if outcome == "transient" and all(b in _DEAD_HOSTS for _l, b in HOSTS):
             continue
-        last_attempted = fn
-        save_rotation(out_dir, last_attempted)
+        if fn not in turn.first:            # a headline flow or a new file is asked out of the order
+            last_attempted = fn
+            save_rotation(out_dir, last_attempted)
         now_m = time.monotonic()
         longest = max(longest, now_m - f0)
         if window_cut is not None:
@@ -1335,4 +1393,7 @@ def _update(unit, since) -> Result:
     # after it - the fresh derive and the retry drain - by the cap's end as by the run ceiling, however the fetch
     # ended (cap, outage, end of the list). With the run ceiling first, None: the ceiling bounds it already.
     res.turn_end_ts = turn_end_ts
+    turn.handed_over(res.series_cursors or ())
+    if turn.note():
+        res.error = f"{res.error}; {turn.note()}" if res.error else turn.note()
     return res

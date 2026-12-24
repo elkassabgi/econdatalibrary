@@ -65,6 +65,17 @@ def replaced_since(times, cutoff: dt.datetime) -> bool:
     return bool(young)
 
 
+def _is_replaced(name: str, rel: str, folder: str) -> bool:
+    """Is it a first single file that the readers leave out, because each file that replaced it is in `folder` here?
+    econdl._resolve has the one rule (stats_nz.parquet). While one of the new files is missing here, the old one is read."""
+    from core import derive_csv                                        # noqa: F401, PLC0415 - it puts econdl on the path
+    from econdl import _resolve                                        # noqa: PLC0415
+    if rel != _resolve._REPLACED_FILE.get(name, (None,))[0]:
+        return False
+    here = [f for f in os.listdir(folder) if f != rel] if os.path.isdir(folder) else []
+    return rel not in _resolve.without_replaced_file(name, [rel, *here])
+
+
 def _never_read(name: str, rel: str) -> bool:
     """Store files of the folder `name` that give no row to a catalogued CSV. Most are never opened (econdl._resolve, the
     derive tools). The generic resolver does open vdem's vparty.parquet when it is here, but no key of it is catalogued."""
@@ -77,8 +88,11 @@ def _never_read(name: str, rel: str) -> bool:
             or (name == "eia" and rel.startswith("_meta/")))
 
 
-def _is_read(name: str, rel: str) -> bool:
-    return f"/{rel}".endswith((".parquet", "/_split_map.json")) and not _never_read(name, rel)
+def _is_read(name: str, rel: str, folder: str) -> bool:
+    """A loader's working file is not read: core.store_files has the one rule, which the readers use too."""
+    from core.store_files import is_working_file                       # noqa: PLC0415
+    return (f"/{rel}".endswith((".parquet", "/_split_map.json")) and not _never_read(name, rel)
+            and not (rel.endswith(".parquet") and is_working_file(rel)) and not _is_replaced(name, rel, folder))
 
 
 def _tops(data_root: str):
@@ -90,20 +104,21 @@ def _on_r2(s3, bucket: str, names, data_root: str):
     """(key, is it a store file that a reader opens, its path on this desktop, ETag) for each R2 object of these folders."""
     for name in sorted(names):
         for top, base in _tops(data_root):
-            prefix = f"{top}/{name}/"
+            prefix, folder = f"{top}/{name}/", os.path.join(base, name)
             for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
                 for o in page.get("Contents", ()):
                     rel = o["Key"][len(prefix):]
-                    yield o["Key"], _is_read(name, rel), os.path.join(base, name, *rel.split("/")), o.get("ETag")
+                    yield o["Key"], _is_read(name, rel, folder), os.path.join(folder, *rel.split("/")), o.get("ETag")
 
 
 def _here(names, data_root: str):
     """The same store files, as they are on this desktop."""
     for name in names:
         for _top, base in _tops(data_root):
-            for d, _subs, files in os.walk(os.path.join(base, name)):
+            folder = os.path.join(base, name)
+            for d, _subs, files in os.walk(folder):
                 for p in (os.path.join(d, f) for f in files):
-                    if _is_read(name, os.path.relpath(p, os.path.join(base, name)).replace(os.sep, "/")):
+                    if _is_read(name, os.path.relpath(p, folder).replace(os.sep, "/"), folder):
                         yield p
 
 

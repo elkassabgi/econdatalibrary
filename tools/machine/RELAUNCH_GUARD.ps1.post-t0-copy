@@ -161,6 +161,11 @@ foreach ($j in $jobs) {
   $doneFlag = Join-Path $logsDir ("{0}.DONE" -f $j.n)
   if (Test-Path $doneFlag) { continue }
 
+  # NOT PREPARED (core/crawl_out.py): the crawler stopped with exit 4 because its waiting folder has no marks. A new start
+  # gives the same answer, so it is not started again until tools/crawl_waiting.py prepare removes this file. The daily
+  # mail names the job with the command (tools/guard_heartbeat.py _not_prepared_beat).
+  if (Test-Path (Join-Path $logsDir ("{0}.NOT_PREPARED" -f $j.n))) { continue }
+
   # A SECOND, SELF-EXPIRING SENTINEL FOR MAINTENANCE. `.DONE` means "this job COMPLETED" and is
   # an interface with four readers - run_guarded_job.ps1 writes it only on exit 0,
   # DATABASE_REFERENCE.md cites its ABSENCE as evidence a job is still guarded, and

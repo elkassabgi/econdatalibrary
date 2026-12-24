@@ -25,6 +25,7 @@ EXCLUSIONS (each mirrors the serving layer, not an opinion):
   * *__series.parquet sidecars, *checkpoint*/*ckpt* files — derived/bookkeeping.
   * the rows of a retired key form that are also stored under the public key (retired_copy; today
     imf_gfssoo_direct) — the same series a second time, which no catalogue id reaches.
+  * a loader's working files (core/store_files.py): they hold series that are counted already.
 
 Writes stats.json locally (logs/stats-<date>.json kept as history), uploads to
 r2://econ-data/_aqueduct/stats.json, then verifies the LIVE endpoint flips its
@@ -78,9 +79,12 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 
 import duckdb                      # noqa: E402
 import pyarrow.parquet as pq       # noqa: E402
+
+from core.store_files import is_working_file  # noqa: E402
 
 
 ROOTS = [os.path.join(ROOT, "data", "clean_full"),
@@ -308,6 +312,7 @@ def _keep_served_after_t0(srcs: dict[str, list[str]]) -> tuple[dict[str, list[st
 
 
 def source_files() -> dict[str, list[str]]:
+    from econdl._resolve import without_replaced_file                 # noqa: PLC0415
     out: dict[str, list[str]] = {}
     for root in ROOTS:
         if not os.path.isdir(root):
@@ -320,7 +325,7 @@ def source_files() -> dict[str, list[str]]:
                 for f in fns:
                     lf = f.lower()
                     if (not f.endswith(".parquet") or f.endswith("__series.parquet")
-                            or "checkpoint" in lf or "ckpt" in lf):
+                            or "checkpoint" in lf or is_working_file(os.path.join(dp, f), entry.path)):
                         continue
                     files.append(os.path.join(dp, f))
             if entry.name == "wid":
@@ -328,6 +333,7 @@ def source_files() -> dict[str, list[str]]:
                 rest = [f for f in files if os.path.abspath(f) != os.path.abspath(mono)]
                 if rest and len(rest) != len(files):
                     files = rest
+            files = without_replaced_file(entry.name, files)
             if files:
                 out.setdefault(entry.name, []).extend(files)
     return out

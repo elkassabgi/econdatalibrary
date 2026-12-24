@@ -141,7 +141,7 @@ and every process (jobs/_istat_pacer.py: 16 s between token starts, at most 4 in
     as its deadline; a slot past it is a deferral (_WindowEnd), never a failure and never a dead host;
   - allow_redirects=False on every GET: a 3xx is ONE request. A same-host redirect to a different path
     is followed once, with its own token (V5(a)); a self-, cross-host or second redirect marks the host
-    unusable for the run (today's sdmx.istat.it: 3 tokens per run - 1 TCP probe and 2 GETs, because its 302
+    unusable for the run (sdmx.istat.it: 3 tokens, once a week since 2026-12-24 - 1 TCP probe and 2 GETs, because its 302
     to the site root is a same-host redirect and is followed once - instead of ~31 requests; review B 3a);
   - a 429 moves the shared next slot to its Retry-After (60 s to 48 h) for every participant;
   - update() writes the turn marker (begin_turn) before its loop and clears it (end_turn) in a
@@ -150,8 +150,7 @@ and every process (jobs/_istat_pacer.py: 16 s between token starts, at most 4 in
 An ad-hoc HTTP request or TCP probe to any ISTAT host from this workstation spends the shared budget.
 Send it through `jobs/_istat_pacer.acquire`, or from a second egress. A curl or a browser hit is not
 paced. The repo's own request paths all take tokens: this fetcher, jobs/ingest_istat_sliced.py (also
-`--list` and `--only`, which run _preflight() first: one TCP connect and one GET per host, two GETs on a host
-whose 3xx is followed once, then the whole catalogue: get_dataflows, up to 3 URLs x 5 attempts per host),
+`--list` and `--only`, which run _preflight() first: one TCP connect and one small GET, then the whole catalogue: get_dataflows, up to 3 URLs x 5 attempts per host),
 tools/catalog_istat_flows.py (`--apply` with `--refresh-names` or a cache miss; a dry run sends nothing)
 and tools/probe_istat_hosts.py. The combined rate is measured only by
 `python tools/check_istat_rate.py --from <utc> --to <utc>`; it counts FAILSAFE-TOKEN and UNLOGGED lines from
@@ -161,6 +160,17 @@ the pacer's trouble lines on the workstation, per pass: `[istat-pacer] FAIL-SAFE
 logs/guard_istat_sliced_<stamp>.log (the crawler, one log per guard launch), and `ERROR outcome not logged` in
 both: the phase-A tests saw a lock busy past its wait in 4 of 20 TB2 runs, cause unknown, so the production rate
 is what says whether the 5-s lock wait is enough.
+OPEN AND CLOSED TIMES (2026-12-24; jobs/_istat_state.py, logs/istat_pacer/hosts.json). esploradati takes our
+connections for 0.8 to 10.2 hours and then none for about 31.3 (20 times between 2026-11-25 and 2026-12-24). What
+starts a closed time is NOT known, and it is not known if it is for our address only (R512). More requests did not
+make one longer. So all ISTAT programs share one file: closed until when, and when sdmx.istat.it was last useless.
+  - A closed host gets a look after 30 min, after 30 min again, and then none until 31.5 h after the last contact.
+    The updater's turn then ends in seconds with `partial`; the crawler stays and prints `I WAIT UNTIL <time>`
+    each 30 min. That is not a hang: do not stop it and do not start it again.
+  - The crawler counts its tries (_sliced_tries.json). Fewest tries first, then small families. First try 2 min,
+    second 15, later 45. Before, each run began at the top of the catalogue and met the same large flows.
+  - To forget the state (the host is known to be open): stop the crawler, rename hosts.json. The pacer's own
+    penalty can still hold the requests back, on purpose.
 LIMITS, stated, not enforced:
   - OLD CODE IS NOT PACED. Any checkout at a commit before this change - E:/research/econ_wt_* worktrees, the
     F: clones, an old crawler process still running at pull time - sends unpaced. Run istat code only from a

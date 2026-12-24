@@ -26,6 +26,7 @@ import pyarrow.parquet as pq
 MAIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, MAIN)
 from core import csv_proof  # noqa: E402
+from core.store_files import is_working_file  # noqa: E402 - never a loader's working file
 
 DATA = os.path.join(MAIN, "data", "clean_full")
 if not os.path.isdir(DATA):                    # fail loudly rather than "derive" nothing
@@ -173,7 +174,8 @@ def main():
     grand_tables = grand_rows = grand_put = 0
     for src in srcs:
         t0 = time.time()
-        files = sorted(glob.glob(os.path.join(DATA, src, "*.parquet")))
+        files = sorted(f for f in glob.glob(os.path.join(DATA, src, "*.parquet"))
+                       if not is_working_file(f, os.path.join(DATA, src)))
         n_tables = n_rows = n_put = 0
         sample_left = a.sample or 0
         if a.sample is not None:
