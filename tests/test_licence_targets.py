@@ -752,3 +752,82 @@ def test_residual_objects_fail_the_csv_purge(live, monkeypatch):
     # still on record - import_from_r2 then refuses to restore under it, and a rollback denies it at the edge.
     # Both readers err toward "removed", which is the safe direction for a licence removal.
     assert [r["what"] for r in _log(live[0])] == ["series CSVs under series/foo%3Aa"]
+
+
+# ---- the CSVs of a source with no parquet file are the only copy -----------------------------------------------------
+YES = "the owner, 2026-12-24: series/foo_direct%3A is not meant"                  # a word that looks like a prefix
+
+
+def _no_parquet(store, left=("_superseded/foo/one/E1.0123456789ab.1.parquet", "clean_full/foo/_catalog.json")):
+    import shutil
+    shutil.rmtree(store / "data" / "clean_full" / "foo")
+    _plant(left)
+
+
+@pytest.mark.parametrize("prefix, n", [("", 2), ("a", 1)])
+def test_csvs_that_are_the_only_copy_are_not_purged_without_the_agreement(live, capsys, prefix, n):
+    tmp, store, sb = live
+    _no_parquet(store)
+    before = _files(store, tmp / "live" / "state")
+    assert delist_source_rows.main(["foo", f"--purge-csv-prefix={prefix}"]) == 0
+    out = capsys.readouterr().out
+    assert f"CSVs that have no other copy: {n} (" in out and "REFUSED for --apply without --only-copy-agreed" in out, out
+    code = delist_source_rows.main(["foo", f"--purge-csv-prefix={prefix}", "--apply"])
+    assert (code, len(sb.list_keys("series/foo%3A"))) == (1, 2)
+    assert _files(store, tmp / "live" / "state") == before, "no line in the removal log either"
+
+
+def test_with_the_agreement_the_only_copy_goes_and_the_text_is_in_the_log(live, capsys):
+    """The whole road of docs/SOURCE_REMOVAL.md: the CSVs, and after them the rest."""
+    tmp, store, sb = live
+    _no_parquet(store)
+    asked = ["foo", "--purge-csv-prefix=", "--only-copy-agreed", YES]
+    assert delist_source_rows.main(asked) == 0
+    assert YES in capsys.readouterr().out and len(sb.list_keys("series/")) == 3, "a dry run deletes nothing"
+    assert delist_source_rows.main([*asked, "--apply"]) == 0
+    assert sb.list_keys("series/") == ["series/foo_direct%3Aa.csv"]
+    assert [(r["what"], r.get("agreed")) for r in _log(tmp)] == [("series CSVs under series/foo%3A", YES)]
+    assert lt.removed_csv_prefixes() == ["series/foo%3A"], "a word of the text is not read as a prefix"
+    assert retire_source.main(["foo", "--apply"]) == 0
+    assert _rows(tmp / "live" / "catalog.db") == (["foo_direct:a"], ["foo_direct"]) and lt.Targets(apply=False).store_objects("foo") == []
+
+
+def test_the_agreement_is_in_the_log_before_the_first_delete(live, monkeypatch):
+    tmp, store, sb = live
+    _no_parquet(store)
+    seen = []
+    monkeypatch.setattr(lt.Targets, "delete", lambda self, keys, allowed: seen.extend(r.get("agreed") for r in _log(tmp)))
+    assert delist_source_rows.main(["foo", "--purge-csv-prefix=", "--only-copy-agreed", YES, "--apply"]) == 1
+    assert seen == [YES]
+
+
+def test_csvs_of_a_source_with_a_parquet_file_need_no_agreement(live, capsys):
+    tmp, store, sb = live
+    assert delist_source_rows.main(["foo", "--purge-csv-prefix=", "--apply"]) == 0
+    out = capsys.readouterr().out
+    assert "no other copy: 0 known" in out and "NOT checked" in out and "WITHOUT an archive copy" in out
+    assert sb.list_keys("series/") == ["series/foo_direct%3Aa.csv"] and "agreed" not in _log(tmp)[0]
+
+
+@pytest.mark.parametrize("args", [["--purge-csv-prefix=", "--only-copy-agreed", ""], ["--purge-csv-prefix=", "--only-copy-agreed", "  "],
+                                  ["--only-copy-agreed", YES]])
+def test_an_agreement_needs_a_text_and_a_purge(live, args):
+    tmp, store, sb = live
+    _no_parquet(store)
+    before = _files(tmp)
+    try:
+        code = delist_source_rows.main(["foo", *args, "--apply"])
+    except SystemExit as e:
+        code = e.code
+    assert code == 2
+    assert _files(tmp) == before and _rows(tmp / "live" / "catalog.db")[1] == ["foo", "foo_direct"]
+
+
+def test_before_t0_the_only_copy_on_r2_needs_the_agreement_too(tmp_path, monkeypatch, capsys):
+    s3 = _before_t0(tmp_path, monkeypatch, ["series/foo%3Aa.csv", "series/foo_direct%3Aa.csv", "clean_full/foo_direct/z.parquet"])
+    monkeypatch.setattr(s3, "delete_objects", lambda Bucket, Delete: [s3.objects.pop(o["Key"]) for o in Delete["Objects"]])
+    code = delist_source_rows.main(["foo", "--purge-csv-prefix=", "--apply"])
+    assert (code, "series/foo%3Aa.csv" in s3.objects) == (1, True)
+    assert delist_source_rows.main(["foo", "--purge-csv-prefix=", "--only-copy-agreed", YES, "--apply"]) == 0
+    assert "before T0 there is no removal log" in capsys.readouterr().out
+    assert sorted(s3.objects) == ["clean_full/foo_direct/z.parquet", "series/foo_direct%3Aa.csv"]
