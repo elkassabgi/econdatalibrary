@@ -48,6 +48,11 @@ Query params:
   never a silently unfiltered 200).
 
 Status contract: **200** with ≥1 row; **404** `{"error":"not_found",...}` if the id is not in the catalog;
+**410** `{"error":"id_replaced","series_id":...,"detail":...,"new_ids":[...]}` on `.csv` and `metadata.json` for a retired id
+of a source with a rule in `api/worker/src/replacedIds.ts` that is switched on, when the id is out of the catalog and its new
+ids are in it. `new_ids` has all of them; `obs_date` is added when the old id was one date of the new series. There is no
+redirect: the new series is not the same set of rows. A bundle that names the id lists it under `econdl:unresolved` with a
+reason starting `id_replaced:`;
 **404** `{"error":"no_published_values","series_id":...,"detail":...}` if the publisher shows no number for any
 period of the series (`"BEA withholds all values of this series"` or `"BEA shows no number for this series"`; a
 retry changes nothing; `metadata.json` still answers 200, with that sentence in `no_published_values` and `null` for
@@ -183,8 +188,12 @@ citation were served unauthenticated for any row present in the catalogue, while
 route — `/v1/sources`, `/v1/catalog?source=`, `.csv` — refused. The same sweep closed
 `/v1/last-updates`, which listed gated sources with their cadence and freshness, and stopped
 `/v1/bundle` enumerating series-level carve-outs into its manifest.
+For `etr` the worker adds its edition note (`etrNote`, src/seriesHeader.ts) to `description_key`; the dev shim does not.
 `description_key` / `description_processing` / `citation_*` come from the series-tier
-metadata pass (Task #5); fields absent until populated are omitted, never faked.
+metadata pass (Task #5); fields absent until populated are omitted, never faked. One exception since 2026-12-24:
+when a row has no citation, `citation_short` and `citation_long` are the source's own texts in
+`configs/series_metadata.yaml`, else they are made from the name and the homepage of the source, both as
+`core/build_series_metadata.py` does it. The head of the CSV gives the same text in `Cite as`.
 
 **`data_warning`** (since 2026-12-23): while the data of a source have a known fault, `metadata.json` and each
 `/v1/catalog` row of that source carry this string, as do its entry in `/v1/sources` and its `econdl:provenance` in a bundle manifest

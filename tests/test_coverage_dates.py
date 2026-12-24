@@ -135,9 +135,11 @@ def test_a_unit_that_ran_refreshes_the_dates_in_its_own_turn(live, capsys):
 
 def test_before_t0_a_pass_reads_no_date_and_writes_none(live, monkeypatch):
     monkeypatch.setattr(cd, "active", lambda: False)
-    monkeypatch.setattr(cd, "span", lambda body: pytest.fail("a date was read before T0"))
+    read = []
+    monkeypatch.setattr(cd, "span", lambda *a, **k: read.append(a) or (None, None, cd.NO_VALUE))
     live.seed(SRC, _ids(3))
     live.run()
+    assert not read, "a date was read before T0"
     assert len(live.blob.keys) == 3 and set(_dates(live.db).values()) == {OLD}
 
 

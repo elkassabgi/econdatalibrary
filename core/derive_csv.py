@@ -151,26 +151,29 @@ def _series_csv_to_file_sorted(series_id: str, out_path: str) -> int:
     plain_q = plain.replace("\\", "/").replace("'", "''")
     try:
         con = _ddb.connect()
-        # Deliberately small so many sorts can run at once without their limits summing
-        # past the machine, and so each spills to disk rather than pushing its in-memory
-        # sort as far as it can.
-        con.execute("SET memory_limit='3GB'")
-        con.execute("PRAGMA threads=2")
-        con.execute("SET preserve_insertion_order=false")
-        # Every connection MUST get its OWN spill directory. DuckDB names its external-sort
-        # spill file `duckdb_temp_storage_DEFAULT-<n>.tmp`, and that name is identical in
-        # every process, so pointing them all at one shared temp dir makes concurrent sorts
-        # fight over the same file: the loser raises "Access is denied" on Windows, and the
-        # same collision inside one multi-threaded process is a native crash with no
-        # traceback. That crash is what cost hours of wrong guesses at memory limits, the
-        # S3 client and the table itself - none of which were ever the cause.
-        con.execute("SET temp_directory='%s'" % _duck_spill_dir())
-        copied = con.execute(
-            f'COPY (SELECT {key_expr} AS series_id, obs_date, value '
-            f"FROM read_parquet({src}) WHERE {where} "
-            f"ORDER BY {order_expr}, obs_date) "
-            f"TO '{plain_q}' (FORMAT CSV, HEADER, DELIMITER ',')").fetchone()
-        con.close()
+        try:
+            # Deliberately small so many sorts can run at once without their limits summing
+            # past the machine, and so each spills to disk rather than pushing its in-memory
+            # sort as far as it can.
+            con.execute("SET memory_limit='3GB'")
+            con.execute("PRAGMA threads=2")
+            con.execute("SET preserve_insertion_order=false")
+            # Every connection MUST get its OWN spill directory. DuckDB names its external-sort
+            # spill file `duckdb_temp_storage_DEFAULT-<n>.tmp`, and that name is identical in
+            # every process, so pointing them all at one shared temp dir makes concurrent sorts
+            # fight over the same file: the loser raises "Access is denied" on Windows, and the
+            # same collision inside one multi-threaded process is a native crash with no
+            # traceback. That crash is what cost hours of wrong guesses at memory limits, the
+            # S3 client and the table itself - none of which were ever the cause.
+            con.execute("SET temp_directory='%s'" % _duck_spill_dir())
+            copied = con.execute(
+                f'COPY (SELECT {key_expr} AS series_id, obs_date, value '
+                f"FROM read_parquet({src}) WHERE {where} "
+                f"ORDER BY {order_expr}, obs_date) "
+                f"TO '{plain_q}' (FORMAT CSV, HEADER, DELIMITER ',')").fetchone()
+        finally:
+            con.interrupt()                  # close() waits for the threads of a stopped query
+            con.close()
         # ZERO ROWS IS A REFUSAL, MEASURED FROM THE COPY ITSELF. COPY ... HEADER writes the header
         # even when nothing matched, so the file is never empty and the old `getsize == 0` test
         # could not fire: a mis-named file (flow column naming another flow) or a mis-cased id on a
@@ -386,7 +389,7 @@ def _series_csv_bytes(series_id: str) -> bytes:
             n = n or 0
         if n > _MAX_ROWS:
             raise TooLarge(f"{n:,} rows > {_MAX_ROWS:,}; use the streaming path")
-    table = _resolve.read_native(res)
+    table = _resolve.csv_rows(res, _resolve.read_native(res))
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")   # match the dev shim / Worker byte-for-byte
     if res.tidy_ok:
@@ -865,7 +868,8 @@ ONLY_ALL = "all"          # --only all: every catalogued id of the named sources
 
 SAFE_ONLY_PROCEDURE = (
     "copy each id's parquet from R2 into a NEW empty folder (clean_full/<src>/<file> -> <folder>/<src>/<file>; "
-    "md5 of the copy == R2's ETag), set ECONDL_DATA to that folder, then run the same --only derive again")
+    "md5 of the copy == R2's ETag; for a source that is read as one folder, every current parquet of it), set ECONDL_DATA "
+    "to that folder, then run the same --only derive again")
 
 # Set by main() for a gated --only run: called with the series id just before its CSV is PUT, and raises
 # _PutFailed when what the id reads changed since the check (see _OnlyProof.recheck). None otherwise.
@@ -1155,12 +1159,34 @@ def _only_files_differ_from_r2(rows, bucket: str, s3=None) -> tuple:
     return problems, kept, proof
 
 
+def _local_versions(rows, bucket: str) -> _OnlyProof:
+    """After T0 the local file IS the store: the size and time of every file that a selected id reads, noted before the
+    first CSV. recheck() then compares them before each PUT, and main() once more after the last one.
+
+    What it can miss, as csv_proof.checked() does after T0: other bytes with the same size and the same time (a copy that
+    keeps the time). Our own writers replace a file by a new one, which has a new time."""
+    from econdl import _resolve                                      # noqa: PLC0415
+    data_root = os.path.abspath(_resolve.default_data_root())
+    proof = _OnlyProof(bucket, None, {}, {})
+    for sid, _src in rows:
+        try:
+            files = _read_set(sid, _resolve.resolve(sid), data_root)
+            for f in files:
+                if f not in proof.recs:
+                    st = os.stat(f)
+                    proof.recs[f] = (None, st.st_size, st.st_mtime_ns, None, None)
+        except Exception:                                            # noqa: BLE001 - the derive names it
+            continue
+        proof.files_by_id[sid] = files
+    return proof
+
+
 def _only_r2_gate(a, rows, store) -> tuple:
     """Refuse an --only run that would publish from a file that is not R2's object (exit 2, nothing PUT).
 
     Runs before any listing or PUT and returns (rows to derive, proof) - the proof re-checks each id just
     before its PUT. After T0 there is no R2 copy to differ from (the self-hosted store is the published
-    store), and the check says so.
+    store), and the check says so; the proof then holds the size and time of each local file.
 
     --pinned-data-root-proven (the operator vouches for ECONDL_DATA) overrides ONLY what could not be
     compared - a HEAD error, no client, no ETag, an unreadable object - and never a DIFFERENCE: a copy that
@@ -1171,7 +1197,7 @@ def _only_r2_gate(a, rows, store) -> tuple:
     if cutover.is_cut_over():
         print("[only-check] after T0 the self-hosted store is the published store: nothing to compare "
               "with R2", flush=True)
-        return rows, None
+        return rows, _local_versions(rows, a.bucket)
     pinned = None
     if a.pinned_data_root_proven:
         from econdl import _resolve                                  # noqa: PLC0415
@@ -1378,6 +1404,7 @@ def main() -> None:
         rows = _apply_only(rows, a.only)
         owed = _only_ids(a.only)
 
+    from econdl._resolve import NoNumbers                              # noqa: PLC0415
     if a.dry_run:
         ok = miss = 0
         diffs = 0
@@ -1418,6 +1445,9 @@ def main() -> None:
                     except OSError:
                         pass
                 continue
+            except NoNumbers as e:
+                print(f"  NO CSV {str(e)[:160]}")
+                continue
             except Exception as e:  # store-coverage gaps error loudly, never silently skipped
                 miss += 1
                 print(f"  SKIP(unresolvable) {sid}: {str(e)[:80]}")
@@ -1446,17 +1476,17 @@ def main() -> None:
         # prefix made every series read "unresolvable" (R1211) - refused here, before any work
         ap.error(f"--prefix must be {DEFAULT_PREFIX!r} for a real run (the CSV store's served key space)")
     if not a.only or a.only == ONLY_ALL:
-        # Whole sources. A list of ids is not refused for a file that perhaps none of them reads: the gate below
-        # compares each file that they do read. The daily pass does not come here (updater/derive.py has its own path).
+        # Whole sources; a list of ids has its own check below. The daily pass does not come here (updater/derive.py has
+        # its own path).
         from econdl import _resolve                                    # noqa: PLC0415
         csv_proof.refuse_missing({src for _sid, src in rows}, a.bucket,
                                  os.path.abspath(_resolve.default_data_root()), a.missing_here_ok)
     # PLAN STEP 1: the CSV store - R2 before T0, the self-hosted blob store after it (never LocalBlob,
     # R1200). Its R2 client's pool is sized to the workers: botocore's default of 10 caps any worker count
-    # at ~10 concurrent PUTs (tools/_derive_bea_bulk.py measured it).
+    # at ~10 concurrent PUTs (measured with a bulk upload of bea).
     from updater import blob as _blob                                  # noqa: PLC0415
     store = _blob.csv_store(a.bucket, pool=(a.workers + 4) if a.workers > 8 else None)
-    written, left_alone = set(), set()
+    written, left_alone, no_number = set(), set(), set()
 
     if a.shard:
         try:
@@ -1473,14 +1503,22 @@ def main() -> None:
         owed = {s for s in owed if zlib.crc32(s.encode()) % _n == _i}
         print(f"shard {_i}/{_n}: {len(rows):,} of {before:,} series", flush=True)
 
-    proof = None
+    proof = stock = None
     if a.only:
         rows, proof = _only_r2_gate(a, rows, store)
         if proof is not None:
             _BEFORE_PUT = proof.recheck
+            if a.only != ONLY_ALL and not proof.vouched:
+                # A list: only a file that one of its ids would read. Each file that they read here is compared above.
+                from econdl import _resolve                                  # noqa: PLC0415
+                have = {sid: {proof.recs[f][0] for f in files} for sid, files in proof.files_by_id.items()}
+                csv_proof.refuse_missing(
+                    {src for _sid, src in rows}, a.bucket, os.path.abspath(_resolve.default_data_root()),
+                    a.missing_here_ok, lambda key: any(csv_proof.read_by(sid, keys, key) for sid, keys in have.items()))
             whole = set(src_of.values()) - {src for sid, src in src_of.items() if sid not in owed}
             if whole and not proof.vouched:                  # only a whole source can make a proof
                 from econdl import _resolve                                  # noqa: PLC0415
+                stock = csv_proof.stock(whole, a.bucket, os.path.abspath(_resolve.default_data_root()))
                 proof.vouched = csv_proof.say_unseen(csv_proof.unseen(
                     proof.recs, a.bucket, os.path.abspath(_resolve.default_data_root()), whole))
 
@@ -1559,6 +1597,8 @@ def main() -> None:
                 _derive_and_put(store, key, sid)
             except _PutFailed as e:
                 return ("put_failed", sid, str(e)[:160])
+            except NoNumbers:
+                return ("no_number", sid, None)
             except Exception as e:                           # noqa: BLE001
                 return ("miss", sid, str(e)[:80])
             return ("put", sid, None)
@@ -1575,6 +1615,8 @@ def main() -> None:
                         if kind == "put":
                             up += 1
                             written.add(sid)
+                        elif kind == "no_number":
+                            no_number.add(sid)           # nothing to write, and no error: finish() counts it
                         elif kind == "put_failed":
                             put_failed += 1
                             print(f"  PUT FAILED {sid}: {err}", flush=True)
@@ -1598,6 +1640,9 @@ def main() -> None:
                 put_failed += 1
                 print(f"  PUT FAILED {sid}: {str(e)[:160]}")
                 continue
+            except NoNumbers:
+                no_number.add(sid)                           # nothing to write, and no error: finish() counts it
+                continue
             except Exception as e:                           # noqa: BLE001
                 miss += 1
                 print(f"  unresolvable {sid}: {str(e)[:80]}")
@@ -1617,6 +1662,9 @@ def main() -> None:
     if ident:
         print(f"      {ident:,} upload(s) avoided - R2 already held those exact bytes "
               "(class-A operations that were not made)")
+    late = csv_proof.arrived(stock, a.bucket) if stock is not None else []
+    if late:
+        proof.vouched = True
     # THE COUNT, for each source: an id that did not resolve was dropped or printed, and the run ended with exit 0.
     by_src = {}
     for sid in owed:
@@ -1624,15 +1672,23 @@ def main() -> None:
     all_of = {}
     for sid, src in src_of.items():
         all_of.setdefault(src, set()).add(sid)
+    # AFTER THE LAST PUT, once for each file: recheck() sees a change before an id's own PUT, not one after it.
+    moved = csv_proof.moved({f: (size, mtime, key if etag else None, etag)
+                             for f, (key, size, mtime, etag, _md5) in proof.recs.items()}, a.bucket) if proof else []
     # A proof needs EVERY file compared, and only the --only check does that: a run without --only looks at a sample.
-    part = bool(a.limit or a.shard or not a.only or (proof is not None and proof.vouched))
+    part = bool(a.limit or a.shard or not a.only or moved or (proof is not None and proof.vouched))
     short = [src for src, ids in sorted(by_src.items()) if csv_proof.finish(
-        src, "core.derive_csv", started, ids, written, left_alone, whole=not part and ids >= all_of.get(src, {None}))]
+        src, "core.derive_csv", started, ids, written, left_alone, whole=not part and ids >= all_of.get(src, {None}),
+        no_number=no_number)]
     if put_failed:
         # an upload failure fails the run: the store did not take what was derived (R1211)
         raise SystemExit(f"{put_failed:,} derived CSV(s) could not be written to the store - re-run them")
+    if late:
+        raise SystemExit(f"NOT COMPLETE: {len(late):,} store file(s) came during the run (see above) - run it again")
     if short:
         raise SystemExit(f"NOT COMPLETE: some CSVs of {', '.join(short)} were not written")
+    if moved:
+        raise SystemExit(f"NOT COMPLETE: {len(moved):,} store file(s) changed during the run - write their CSVs again")
 
 
 if __name__ == "__main__":

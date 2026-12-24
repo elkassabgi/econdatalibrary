@@ -1,6 +1,6 @@
-"""Two tools whose work has no meaning after T0 refuse to run then (plan: RETIRE AT T0), before touching anything:
-rebuild_cso_retired_from_csv (a completed one-shot; its output is in the local store) and sec_edgar_union_repair
-(it reunites the local mirror with R2; after T0 there is one store). Before T0 they run as before."""
+"""A tool whose work has no meaning after T0 refuses to run then (plan: RETIRE AT T0), before touching anything:
+sec_edgar_union_repair (it reunites the local mirror with R2; after T0 there is one store). Before T0 it runs as before.
+rebuild_cso_retired_from_csv refuses always since 2026-12-24: the 27 tables are in the store in full, from CSO."""
 import os
 import sys
 
@@ -14,8 +14,24 @@ import rebuild_cso_retired_from_csv  # noqa: E402
 import sec_edgar_union_repair  # noqa: E402
 
 
-@pytest.mark.parametrize("mod,argv", [(rebuild_cso_retired_from_csv, ["--upload"]),
-                                      (sec_edgar_union_repair, ["--ticker", "XOM", "--apply"])])
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize("argv", [[], ["--upload"], ["--help"]])
+def test_the_cso_rebuild_refuses_always_and_first(tmp_path, monkeypatch, argv, flag):
+    """Before T0 too, and before its local write: after T0 the local folder is the served one."""
+    import builtins
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
+    if flag:
+        (tmp_path / "CUTOVER").write_text("")
+    monkeypatch.setattr(r2_util, "client", lambda *a, **k: pytest.fail("R2 reached"))
+    monkeypatch.setattr(sys, "argv", ["rebuild_cso_retired_from_csv", *argv])
+    with monkeypatch.context() as m:
+        m.setattr(builtins, "open", lambda *a, **k: pytest.fail("a file was opened"))
+        with pytest.raises(SystemExit) as e:
+            rebuild_cso_retired_from_csv.main()
+    assert "does not run any more" in str(e.value) and e.value.code not in (0, None)
+
+
+@pytest.mark.parametrize("mod,argv", [(sec_edgar_union_repair, ["--ticker", "XOM", "--apply"])])
 def test_after_t0_they_refuse_before_anything(tmp_path, monkeypatch, mod, argv):
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
     (tmp_path / "CUTOVER").write_text("")
@@ -83,8 +99,7 @@ def test_as_a_script_the_refusal_imports_resolve(cmd, tmp_path):
     assert ("usage" in out.lower() and r.returncode in (0, 2)) or "self-hosted since T0" in out, out[-800:]
 
 
-@pytest.mark.parametrize("mod,argv", [(rebuild_cso_retired_from_csv, []),
-                                      (sec_edgar_union_repair, ["--ticker", "XOM"])])
+@pytest.mark.parametrize("mod,argv", [(sec_edgar_union_repair, ["--ticker", "XOM"])])
 def test_before_t0_they_run_as_before(tmp_path, monkeypatch, mod, argv):
     """Before T0 the refusal is not reached: they go on to R2 (stubbed to stop them there)."""
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "no_flag"))

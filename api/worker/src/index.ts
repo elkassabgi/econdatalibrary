@@ -17,6 +17,7 @@
 
 import type { Env } from "./types.ts";
 import { runCostGuard, type CostGuardEnv } from "./costGuard.ts";
+import { WATCH_CRON, cachedWatchStatus, runServiceWatch } from "./serviceWatch.ts";
 import { handlePageview, handlePageviewReport, reportDays } from "./pageview.ts";
 import { handleCatalog, presentCount } from "./catalog.ts";
 import { type Withheld, WITHHELD_ROUTE, bucketReader, isWithheld, keyWithWithheld, loadWithheld,
@@ -43,6 +44,9 @@ const CORS_PREFLIGHT: Record<string, string> = {
   "access-control-max-age": "86400",
 };
 
+/** The cost guard's entry in wrangler.toml [triggers], character for character. */
+const COST_GUARD_CRON = "*/30 * * * *";
+
 export default {
   // COST GUARD, on a schedule Cloudflare honours. GitHub's scheduled workflows are
   // best-effort: measured on billing-guard.yml, 15 runs against a daily cron came in a
@@ -51,7 +55,9 @@ export default {
   // reached him through his invoice. Cron Triggers run on Cloudflare's own infrastructure,
   // independent of any workstation. See src/costGuard.ts for what it measures and why a
   // blind run is treated as a failure.
-  async scheduled(_c: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+  // The second schedule, every 10 minutes, is the service watch (src/serviceWatch.ts). The exact text of the
+  // entry in wrangler.toml says which one this is; a text that is not known here is an error, never a guess.
+  async scheduled(c: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     // NOT ON THE SELF-HOSTED ORIGIN (review AR-268). The origin has no cron, and miniflare's entry worker
     // answers /cdn-cgi/mf/scheduled BEFORE fetch() and its secret gate - so there a caller, not a schedule,
     // could start this handler (read in miniflare's code; not run on the real `wrangler dev` chain). The
@@ -60,6 +66,11 @@ export default {
     // NOT ON A SOAK WORKER either (src/edge.ts isSoak): its config has no cron, and a cron added by hand
     // must still not write the cost-guard status into the users database from a test address.
     if (isSoak(env)) return;
+    if (c.cron === WATCH_CRON) {
+      ctx.waitUntil(runServiceWatch(env, ctx, c.scheduledTime));
+      return;
+    }
+    if (c.cron !== COST_GUARD_CRON) throw new Error(`no work is known for the schedule ${JSON.stringify(c.cron)}`);
     ctx.waitUntil(runCostGuard(env satisfies CostGuardEnv));
   },
 
@@ -116,6 +127,9 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, local: b
       // cache and reach the users db). The origin never answers it (edge-only, src/localMode.ts).
       if (path === "/v1/pv/report") return await cachedPageviewReport(url, env, ctx);
       if (path === "/v1/edge-status") return edgeStatus(env);
+      // When the service watch last ran (src/serviceWatch.ts). The production edge only: the origin and a soak
+      // worker have no watch, so they give the 404 of an unknown route.
+      if (path === "/v1/watch-status" && !local && !isSoak(env)) return await cachedWatchStatus(url, env, ctx);
       // The withheld list for the EDGE (src/withheld.ts): answered by the self-hosted origin only, behind its
       // secret gate like every origin route. The cloud worker and the forwarding edge answer a client 404.
       if (path === WITHHELD_ROUTE) {

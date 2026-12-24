@@ -188,6 +188,7 @@ def _differs(old_path, new_path) -> set:
             f"SELECT coalesce(a.series_id, b.series_id) FROM ({one}) a FULL JOIN ({one}) b ON a.series_id = b.series_id "
             "WHERE a.n IS DISTINCT FROM b.n OR a.h IS DISTINCT FROM b.h", [old_path, new_path]).fetchall()}
     finally:
+        con.interrupt()
         con.close()
 
 

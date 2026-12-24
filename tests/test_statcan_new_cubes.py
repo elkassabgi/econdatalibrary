@@ -278,6 +278,7 @@ def test_its_objects_are_byte_identical_to_the_derive_tools(world, monkeypatch, 
     monkeypatch.setattr(blob.R2Blob, "client", property(lambda self: r2))
     monkeypatch.setattr(t, "STORE", str(store))
     monkeypatch.setattr(t, "ROOT", str(other))
+    monkeypatch.setattr(t.csv_proof, "refuse_missing", lambda *a, **k: [])
     monkeypatch.setattr(sys, "argv", ["x", "--bucket", blob.R2_BUCKET, "--only", NEW_PID,
                                       "--max-rows", "4", "--catalog-db", str(other / "catalog.db")])
     assert t.main() == 0

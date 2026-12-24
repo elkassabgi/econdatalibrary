@@ -5,8 +5,9 @@ WHY (F7, 2026-12-23). Nothing refreshed these two columns after a series was cat
 them once before. The D1 copy stays as it is: its sync is frozen and T0 replaces it (R1602).
 
 THE PLAN is a TSV: series_id, old_start, old_end, new_start, new_end, result. Only `change` rows are used; an empty old
-date means NULL. The new dates come from the SERVED CSVs, and core.coverage_dates.refusal and named_defects judge each
-row again here, so an old or edited plan cannot write a refused date.
+date means NULL. The rows that a list left out are counted, here and in left_out.json of the receipt. The new
+dates come from the SERVED CSVs, and core.coverage_dates.refusal and named_defects judge each row again here, so an old
+or edited plan cannot write a refused date.
 
     python tools/repair_catalogue_dates.py --plan DIR/plan.tsv      # DRY: counts and the plan's sha256, no write
     python tools/repair_catalogue_dates.py --plan DIR/plan.tsv --plan-sha256 S --apply --expect-rows N
@@ -50,6 +51,7 @@ sys.path.insert(0, ROOT)
 from core import catalog_path                              # noqa: E402
 from core.coverage_dates import named_defects, refusal     # noqa: E402
 
+LEFT_OUT = "left out by the list"          # the result of a row that `plan --leave-out` of the sweep took out
 HEADER = "series_id\told_start\told_end\tnew_start\tnew_end\tresult"
 RECEIPTS = os.path.join(ROOT, "logs", "catalogue_dates")
 BATCH = 5_000
@@ -83,6 +85,12 @@ def read_plan(path: str, body: "bytes | None" = None) -> list:
     if len({s for s, _o, _n in out}) != len(out):
         raise Refused("REFUSING: the plan names a series twice")
     return out
+
+
+def left_out(body: bytes, sources=None) -> dict:
+    """{source: count} of the rows that the sweep left out because a list names them."""
+    ids = [ln.split(":", 1)[0] for ln in body.decode("utf-8").split("\n") if ln.endswith("\t" + LEFT_OUT)]
+    return dict(sorted(collections.Counter(s for s in ids if not sources or s in sources).items()))
 
 
 def judge(con, plan: list, rollback: bool, today: dt.date) -> tuple:
@@ -147,12 +155,15 @@ def refuse_to_write(db: str) -> None:
     quiet(db)
 
 
-def apply(con, todo: list, out: str, db: str, body: bytes) -> int:
+def apply(con, todo: list, out: str, db: str, body: bytes, sources=None) -> int:
     os.makedirs(out)                                                     # one run, one folder
     with open(os.path.join(out, "plan.tsv"), "xb") as fh:
         fh.write(body)
     with open(os.path.join(out, "moves.json"), "x", encoding="utf-8") as fh:
         json.dump(moves(todo), fh, indent=1)
+    by = left_out(body, sources)
+    with open(os.path.join(out, "left_out.json"), "x", encoding="utf-8") as fh:
+        json.dump({"count": sum(by.values()), "sources": by}, fh, indent=1)
     with open(os.path.join(out, "written.tsv"), "x", encoding="utf-8", newline="\n") as fh:
         fh.write(HEADER + "\n")
         fh.writelines("\t".join([s, *(d or "" for d in (*old, *new)), "change"]) + "\n" for s, old, new in todo)
@@ -207,6 +218,8 @@ def main(argv=None) -> int:
     try:
         todo, left = judge(con, plan, a.rollback, dt.datetime.now(dt.timezone.utc).date())
         print(f"{db}: {len(plan):,} planned, {len(todo):,} to write; left alone: {left or 'none'}")
+        by = left_out(body, a.source)
+        print(f"{LEFT_OUT}: {sum(by.values()):,} series {by}")
         for source, c in moves(todo).items():
             print(f"  {source}: {c}")
         if not a.apply:
@@ -217,7 +230,7 @@ def main(argv=None) -> int:
         if not todo:
             return 0
         out = os.path.join(RECEIPTS, dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ") + f"_{os.getpid()}")
-        wrong = apply(con, todo, out, db, body)
+        wrong = apply(con, todo, out, db, body, a.source)
         print(f"{'FAILED' if wrong else 'OK'}: {len(todo):,} rows written, {wrong:,} read back wrong; {out}")
         return 1 if wrong else 0
     finally:

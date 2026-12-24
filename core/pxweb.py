@@ -158,6 +158,46 @@ def parse_period(s: str) -> "_dt.date | None":
     return None
 
 
+_SPAN = _re.compile(r"^(\d{4})\s*[-/\u2013]\s*(\d{4})$")
+
+
+def time_point(code, parse_fn=parse_period, marks=()):
+    """(date, mark) of one code of the axis that IS the time axis; (None, "") when it has no date.
+
+    First the caller's own grammar. Then two forms that the grammar must not have, because it is also the detector of
+    the time axis and a cohort or an age group can have the same form:
+      a span of years, "1986-1987" or "2016/2020": 31 December of the year in which it begins, as scb does (R331);
+      a period with a word of the publisher after it, one of `marks`: "2003 Forel\u00f8pig" is the date of 2003 and the mark.
+    A mark goes into the series key (marked_key), because the period without the mark can stand beside it."""
+    s = str(code or "").strip()
+    d = parse_fn(s)
+    if d is not None:
+        return d, ""
+    m = _SPAN.match(s)
+    if m:
+        y1, y2 = int(m.group(1)), int(m.group(2))
+        return (_dt.date(y1, 12, 31), "") if 1500 <= y1 <= y2 <= 2100 else (None, "")
+    period, _, mark = s.rpartition(" ")
+    if mark in marks and (d := parse_fn(period)) is not None:
+        return d, mark
+    return None, ""
+
+
+def time_points(codes, parse_fn=parse_period, marks=()):
+    """{code: (date, mark)} of a WHOLE time axis. A span that has the date of another code ("2016-2020" beside "2016" or
+    beside "2016-2018") gets its own code as the mark, so that no value takes the place of another one."""
+    out = {c: time_point(c, parse_fn, marks) for c in codes}
+    n = {}
+    for p in out.values():
+        n[p] = n.get(p, 0) + 1
+    return {c: (p[0], str(c).strip()) if p[0] and n[p] > 1 and _SPAN.match(str(c).strip()) else p for c, p in out.items()}
+
+
+def marked_key(key: str, mark: str) -> str:
+    """The series key of a value whose period has a mark: a series of its own."""
+    return f"{key}:period_mark={mark}" if mark else key
+
+
 def date_parse_rate(codes, parse_fn=parse_period, *, sane_lo=1500, sane_hi=2100):
     """Fraction of `codes` that parse to a sane-range date via `parse_fn`.
     A month axis ('0'..'11') scores 0.0; a year axis ('1949','1950',…) scores 1.0.

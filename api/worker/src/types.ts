@@ -25,6 +25,9 @@ export interface Env {
   // unset the compiled-in SUPPORTED_SOURCES constant is authoritative.
   SUPPORTED_SOURCES?: string;
 
+  // Sources whose retired ids answer 410 with the new ids (src/replacedIds.ts), comma-separated. Unset = none: 404.
+  REPLACED_IDS?: string;
+
   // COST GUARD (src/costGuard.ts), read by the scheduled handler only — never by a request
   // path. CF_ANALYTICS_TOKEN is a read-only "Account Analytics: Read" token, the same value
   // the repo .env carries for tools/billing_guard.py. Both are optional at the type level
@@ -32,6 +35,14 @@ export interface Env {
   // and throws, because a meter that cannot measure has to be louder than one that can.
   CF_ANALYTICS_TOKEN?: string;
   CF_ACCOUNT_ID?: string;
+
+  // SERVICE WATCH (src/serviceWatch.ts). SERVICE_WATCH = "on" is its switch; SERVICE_WATCH_TEST = "1" adds a check
+  // that always fails, to see the mails arrive. EMAIL = the send_email binding (Cloudflare Email Service);
+  // ALERT_TO = an optional secret that names another mailbox for the watch.
+  SERVICE_WATCH?: string;
+  SERVICE_WATCH_TEST?: string;
+  EMAIL?: SendEmail;
+  ALERT_TO?: string;
 
   // SHARED LOGIN (owner directive; PLAN.md §6 "API keys + rate limit (echo
   // your rate limit)"): the hfdatalibrary users database is THE identity provider

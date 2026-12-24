@@ -47,11 +47,13 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow, SourceRow, LicenseRow } from "./types.ts";
-import { headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
+import { unknownOrReplaced } from "./replacedIds.ts";
+import { etrNote, headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
+import { sourceCitation } from "./citation.ts";
 import { dataWarning, seriesNote, withDataWarning } from "./sourceNotices.ts";
 import { SELECT_SERIES, SELECT_SOURCE, SELECT_LICENSE } from "./sql.ts";
 import {
-  csv, csvStream, csvPassthrough, json, notFound, notMigrated, dataUnavailable, resolverEmpty,
+  csv, csvStream, csvPassthrough, json, notMigrated, dataUnavailable, resolverEmpty,
   unsupportedFilter, badRequest, supportedSources, sourceOf, licenseBlock, dbForSeries,
   isNativeOnly,
 } from "./util.ts";
@@ -124,6 +126,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
       citation = m.citation_long || m.citation || m.citation_short || "";
     } catch { /* best-effort */ }
   }
+  citation ||= sourceCitation(src)?.citation_long ?? "";
 
   const row = (label: string, val: string | null | undefined): string =>
     val ? `#  ${(label + ":").padEnd(11)}${String(val).replace(/\s+/g, " ").trim()}\n` : "";
@@ -171,7 +174,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
     // education, ethnicity and survey. Those rows are different populations, not duplicates, and
     // nothing in the CSV separates them. Said out loud until the key is repaired, because the
     // alternative is delivering it as if it were clean.
-    headerRows("Caveat", source === "idb" ? IDB_CAVEAT : null) +
+    headerRows("Caveat", source === "idb" ? IDB_CAVEAT : source === "etr" ? etrNote(seriesId) : null) +
     headerRows("WARNING", dataWarning(seriesId)) +
     headerRows("Note", seriesNote(seriesId).data_note) +
     row("Homepage", src?.homepage) +
@@ -221,7 +224,7 @@ async function readSeriesCsv(
         geoFilter = alias.geo; geoRequested = alias.requested;
       }
     }
-    if (!series) return notFound(requestedId);
+    if (!series) return unknownOrReplaced(requestedId, env);
   }
 
   // 2) resolver coverage (501 if the source has no at-rest resolver).

@@ -1,0 +1,18 @@
+# Losses of stored BEA numbers that a person accepted as withdrawn (updater/strategies/fetchers/bea.py).
+#
+# The updater refuses a group when BEA now prints a mark in place of more than 5 stored numbers other than 0, and of
+# more than 1 % of the stored numbers other than 0 that the answer covers: such an answer mostly means that the answer
+# or the parser changed. When a person has looked at BEA's own table and accepts the loss as withdrawn, one entry here lets
+# it through. AN ENTRY IS GOOD FOR ONE LOSS: exactly these cells, once. One cell more or less, or a second time, is refused.
+# Each entry is its own reviewed change. Every loss is in the health report and in the daily mail.
+#
+# Every entry needs:
+#   group                  the exact group file, "<Dataset>/<stem>.parquet"; no wildcards
+#   cells                  how many stored numbers other than 0 become empty, exactly (the refusal names it)
+#   cells_sha256           the hash of these cells, "<series key> <date>", sorted, one in a line (the refusal names it)
+#   reason_quote           VERBATIM text from BEA (no paraphrase, no placeholder)
+#   reason_url             the http(s) page the quote is from
+#   by                     who looked and accepted
+#   acked_utc, expires_utc YYYY-MM-DD; acked_utc not in the future; expires_utc at most 7 days after acked_utc
+# ONE invalid entry voids the WHOLE file: the group stays refused and the message says why.
+withdrawals: []
