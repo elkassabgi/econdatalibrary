@@ -366,6 +366,8 @@ def _query_table_delta(sess, table_info, boundary):
         return None if got is None else parse_jsonstat2(got, prefix, time_code)
 
     rows += _WIDTH.more(prefix, parts, _part)
+    if why := _pxweb.time_in_key(rows, prefix, meta_time_code):
+        raise Narrow(why)
     # Keep only rows strictly relevant to the delta: parse_jsonstat2 already filters
     # to the codes we asked for, but guard the boundary explicitly (re-pulls the
     # boundary day for revision capture; merge dedups it).

@@ -769,6 +769,9 @@ def update(unit, since) -> Result:
                     return None if bad or not got else _parse_jsonstat2(got, tpath, meta_time_code)
                 rows += _WIDTH.more(tpath, parts, _part)
             _WIDTH.book(tally, tpath)
+            if why := _pxweb.time_in_key(rows, tpath, meta_time_code):
+                tally.transient_unit(why)
+                continue
             # keep only rows strictly newer than the stored frontier (guard against an
             # echoed boundary period or a parser that returned the whole slice), and
             # never accept an implausible far-future date (the same ingester time-dim

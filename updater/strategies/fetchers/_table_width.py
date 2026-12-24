@@ -45,7 +45,8 @@ MOST_CELLS = 1_000_000       # of ours, for the memory and the time of one answe
 
 
 class Narrow(TransientError):
-    """The request would bring fewer series than are held. Its text names the table and both counts."""
+    """The request would bring fewer series than are held, or the rows have the time axis in the key. The text names the
+    table; the callers book it."""
 
 
 class Width:

@@ -611,6 +611,10 @@ def update(unit, since) -> Result:
 
         rows = parse_jsonstat2_bfs(resp, f"BFS:{dbid}", meta_time_code) + part_rows
         _WIDTH.book(tally, dbid)
+        if why := _pxweb.time_in_key(rows, dbid, meta_time_code):
+            tally.transient_unit(why)
+            time.sleep(RATE)
+            continue
         if not rows:
             # 200 with a JSON-stat2 envelope but 0 parsed rows. Structural ONLY if we are
             # losing data we ALREADY serve (sane on-disk boundary + a value-bearing envelope

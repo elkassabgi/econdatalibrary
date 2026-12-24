@@ -850,6 +850,9 @@ def update(unit, since) -> Result:
             # resolver locks onto the same axis the query tailed; None -> value-first.
             rows = _parse_jsonstat2(resp, prefix, meta_time_code) + part_rows
             _WIDTH.book(tally, tid_clean)
+            if why := _pxweb.time_in_key(rows, tid_clean, meta_time_code):
+                tally.transient_unit(why)
+                continue
 
             if not rows:
                 # FIRST: is this even a time series? SURS publishes census CROSS-TABULATIONS

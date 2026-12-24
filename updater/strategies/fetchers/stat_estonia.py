@@ -1365,6 +1365,13 @@ def update(unit, since) -> Result:
                 time.sleep(RATE)
                 continue
 
+            if why := _pxweb.time_in_key(rows, tpath, meta_time_code):
+                tally.transient_unit(why)
+                if is_rev:
+                    rev_state[tpath] = {"at": today.isoformat(), "outcome": "refused"}
+                    rev_dirty = True
+                time.sleep(RATE)
+                continue
             if not rows:
                 # 200 with a real body but 0 parsed rows. Classify via the shared PxWeb
                 # rule (identical to statfin/hagstofa; MISTAKES R25): a STRUCTURAL break is

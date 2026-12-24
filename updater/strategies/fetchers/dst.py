@@ -52,6 +52,7 @@ from ._common import Deadline, Tally, finalize, sane_since
 from ._vintage import content_hash
 
 # Reuse the ingester's URLs + parse logic VERBATIM (do not re-implement).
+from core import pxweb as _pxweb
 from jobs import ingest_dst as ing
 
 SOURCE = "dst"
@@ -336,6 +337,8 @@ def _fetch_table_rows(table_id: str):
         # span_time) - nothing is stored, and the table counts as processed so it is not re-pulled every run
         print(f"[{SOURCE}] {table_id}: every period is a multi-year or part-year window - not dated, nothing "
               f"stored", flush=True)
+    if why := _pxweb.time_in_key(rows, table_id, next((v.get("id") for v in variables if v.get("time")), None)):
+        raise Narrow(why)
     return rows, False
 
 

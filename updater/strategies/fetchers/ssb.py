@@ -985,6 +985,10 @@ def update(unit, since) -> Result:
             # tailed axis (statfin/scb call-site pattern).
             rows = parse_jsonstat2(resp, tid, meta_time_code) + part_rows
             _WIDTH.book(tally, tid)
+            if why := _pxweb.time_in_key(rows, tid, meta_time_code):
+                tally.transient_unit(why)
+                time.sleep(RATE)
+                continue
             if not rows:
                 # 200 JSON-stat2 but no usable points in the requested tail. If the
                 # envelope itself is broken (no dims), that's structural; otherwise it's

@@ -1133,6 +1133,8 @@ def _fetch_with_meta(sess, url, meta, path, prefix, since_date):
         return None if got is None else parse_jsonstat2(got, prefix, meta_time_code)
 
     rows += _WIDTH.more(prefix, parts, _part)
+    if why := _pxweb.time_in_key(rows, prefix, meta_time_code):
+        raise Narrow(why)
     if not rows:
         # 200 but parse yielded nothing.
         body_has_values = bool(resp.get("value")) if isinstance(resp, dict) else False

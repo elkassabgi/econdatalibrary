@@ -581,6 +581,8 @@ def _query_table(sess, path, since_date):
         return None if got is None or got is _NO_DATA else parse_jsonstat2(got, path, meta_time_code)
 
     rows = parse_jsonstat2(resp, path, meta_time_code) + _WIDTH.more(table, parts, _part)
+    if why := _pxweb.time_in_key(rows, table, meta_time_code):
+        raise Narrow(why)
     if rows:
         return rows, "data"
 
