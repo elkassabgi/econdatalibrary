@@ -13,8 +13,18 @@ and one series goes on as two: that split imf_gfssoo_direct. Each imf_*_direct s
 dims file, and the stores in TAGS_REQUIRED their tag file, on both sides, equal and readable: a missing one is a
 failure here and in t0_ready.py (check key-records), also when both sides lack it. The receipt holds, for each key
 record, size and hash on both sides, and the counts.
-EVERY OTHER non-parquet object below the store roots is NAMED and compared, never copied. One that differs is a
-failure until a reviewed list (--others-reviewed, TSV: key, reason, signed_by) says why it is right.
+EVERY OTHER non-parquet object below the two roots is NAMED and compared, from the names on both sides (plan, T26). Each
+one that is not equal is a failure until a person signs ONE LINE for it: --lines, TSV with the columns key, decision,
+reason, r2_etag, local_md5, signed_by. Each run writes <mode>.lines.tsv, the lines to fill in, with size, time and hash
+of both sides, and <mode>.table.tsv, every object. No store is excepted, also not one that this computer updates.
+    take-r2       --apply copies R2's file, with the same protection as the copy list. Not for statcan (ruling t).
+    keep-local    the local file is right.
+    leave-on-r2   nobody reads it after T0; it is not here and need not come.
+    moved-aside   a person moved the local file away; the line is a pass only when the file is gone.
+A line is VOID when the file is another one than the signed one (r2_etag, local_md5): sign again. take-r2 is not void
+when only R2's file changed: with the writers held R2 is right. A line for an object that is equal or gone is named as
+OLD. A line with no decision, reason or name counts as no line. Nothing can be signed for a key record (above), nor for
+an object that cannot be judged, but its copy from R2.
 
 THE STATCAN LANE FILES (ruling t) are compared FIRST and never copied. Local is the writer. Unless all three are
 proven equal, --apply stops before it copies anything.
@@ -72,9 +82,11 @@ MAY_LACK_DIMS = ("imf_fdi_direct", "imf_world_direct")
 # bytes show that the fold was done.
 PINNED = {"clean_full/imf_gfssoo_direct/imf_gfssoo_direct.parquet.dims.json": (158, "9e88e2f3c6a74799e9ca23343993c1e4")}
 _UNCTAD = re.compile(r"^clean_full/(unctad_[a-z0-9_]+)/([^/]+)\.parquet$")
+# a state file that is in no store folder -> the stores that it describes (updater/strategies/fetchers/sec_edgar_13f.py)
+ROOT_FILES = {"clean_full/_sec_edgar_incr_state.json": ("edgar_13f", "edgar_insider")}
 # in place first ... in place last
-_ORDER = (re.compile(r"_owed\.json$|_key_form_hold\.json$"),
-          re.compile(r"\.(dims|keyshape)\.json$|_split_map\.json$|_key_tags\.json$"),
+_ORDER = (re.compile(r"_owed\.json$|_key_form_hold\.json$|_pending\.json$"),
+          re.compile(r"\.(dims|keyshape)\.json$|_split_map\.json$|_key_tags\.json$|/_repull/"),
           re.compile(r"_rotation\.json$"))
 MAX_AGE_H = 6.0
 MAX_BYTES = 256 * K.MIB
@@ -82,6 +94,9 @@ EQUAL, DIFFERS, ABSENT_BOTH = "equal", "differs", "absent on both sides"
 R2_ONLY, LOCAL_ONLY, UNJUDGED = "absent locally", "absent on R2, present locally", "unjudged"
 MISSING, DAMAGED = "MISSING on both sides", "equal, but not a usable record"
 ACCEPTED, NOT_PINNED = "absent on both sides, accepted while paused", "equal, but not the record after the key fold"
+TAKE, KEEP, LEAVE, MOVED = DECISIONS = ("take-r2", "keep-local", "leave-on-r2", "moved-aside")
+LINE = ("key", "decision", "reason", "r2_etag", "local_md5", "signed_by")
+TABLE = ("key", "state", "route", "r2_size", "r2_utc", "r2_etag", "local_size", "local_utc", "local_md5")
 
 
 def order(key: str) -> int:
@@ -133,7 +148,8 @@ def copy_list(r2_keys, folders=()) -> list:
 
 def local_path(data: str, key: str) -> str:
     parts = key.split("/")
-    if (parts[0] not in K.ROOTS or len(parts) < 3 or key.endswith(".parquet")
+    if (parts[0] not in K.ROOTS or len(parts) < 2 or (len(parts) == 2 and "." not in parts[1])
+            or key.endswith(".parquet")
             or any(p in ("", ".", "..") or "\\" in p or ":" in p for p in parts)):
         raise K.Refused("a key that is not a sidecar below a store root")
     return os.path.join(data, *parts)
@@ -168,6 +184,41 @@ def local_objects(data: str) -> set:
     return out
 
 
+def stores_of(key: str) -> tuple:
+    """The store folders whose state this object holds; () = nobody knows, so R2's copy is never taken."""
+    parts = key.split("/")
+    return (parts[1],) if len(parts) > 2 else ROOT_FILES.get(key, ())
+
+
+def side(data: str, key: str, obj, read=True) -> dict:
+    """Size, time and hash of both sides. read=False: the local file is not opened."""
+    r = {"r2_size": "", "r2_etag": "", "r2_utc": "", "local_size": "", "local_md5": "", "local_utc": ""}
+
+    def iso(t):
+        return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if obj is not None:
+        r.update(r2_size=obj["Size"], r2_etag=K.norm_etag(obj.get("ETag")) or "",
+                 r2_utc=iso(obj["LastModified"].timestamp()))
+    try:
+        p = local_path(data, key)
+        st = os.stat(p)
+        r.update(local_size=st.st_size, local_utc=iso(st.st_mtime), local_md5=_md5(p) if read else "")
+    except FileNotFoundError:
+        pass
+    except (OSError, K.Refused):
+        r["local_md5"] = "not read"
+    return r
+
+
+def route(key: str, reg: dict) -> str:
+    out = []
+    for d in stores_of(key):
+        r = reg.get(d) if d in reg else {}
+        out.append("not in the registry" if d not in reg else ("local" if (r or {}).get("local") else "cloud")
+                   + (", paused" if (r or {}).get("paused") else ""))
+    return "; ".join(sorted(set(out))) or "no store"
+
+
 def survey(s3, data: str, hide: K.Withheld, no_read=()) -> dict:
     """The fresh listing of both roots, and the compare state of each sidecar, from the names on BOTH sides: a key
     record that is only here is a difference (after T0 a fetcher would obey an old hold). The other objects of a store
@@ -190,18 +241,20 @@ def survey(s3, data: str, hide: K.Withheld, no_read=()) -> dict:
         if k.endswith((".parquet", "/")) or k in names or k in LANE_KEYS:
             continue
         parts = k.split("/")
-        if len(parts) > 2 and hide.source(parts[1]):
+        if hide.source(parts[1]) if len(parts) > 2 else (k not in ROOT_FILES and hide.text(k)):
             continue
         others.append(k)
     res = {"utc": K.utcnow(), "r2": objs, "lane": {k: compare(data, k, objs.get(k)) for k in LANE_KEYS},
-           "copy": {k: compare(data, k, objs.get(k)) for k in names}, "others": {},
-           "own": sorted(d for d, r in reg.items() if r and r.get("local") and d in folders)}
+           "copy": {k: compare(data, k, objs.get(k)) for k in names}, "others": {}}
     for k in sorted(others):
         try:
             res["others"][k] = UNJUDGED if k in objs and k.split("/")[1] in no_read else compare(data, k, objs.get(k))
-        except K.Refused:                                 # an object directly below a root, or a strange name
+        except K.Refused:                                 # a name that is no file name here
             res["others"][k] = UNJUDGED
     res["records"], res["record_counts"] = prove_records(data, res["copy"], objs, must, paused(reg))
+    res["sides"] = {k: {"state": v, "route": route(k, reg),
+                        **side(data, k, objs.get(k), not set(stores_of(k)) & set(no_read))}
+                    for part in ("lane", "copy", "others") for k, v in res[part].items()}
     return res
 
 
@@ -259,11 +312,79 @@ def lane_ok(sv: dict) -> bool:
     return bool(sv["lane"]) and all(v == EQUAL for v in sv["lane"].values())
 
 
-def problems(sv: dict, reviewed: dict) -> list:
-    """A file that is only here needs no reason in a store with run_location local: this computer writes it."""
-    bad = [(k, v) for k, v in sv["copy"].items() if v not in (EQUAL, ABSENT_BOTH, ACCEPTED)]
-    return bad + [(k, v) for k, v in sv["others"].items() if v != EQUAL and k not in reviewed
-                  and not (v == LOCAL_ONLY and k.split("/")[1] in sv["own"])]
+def load_lines(path: str | None) -> tuple[dict, list]:
+    """({key: line}, keys whose line is not signed)."""
+    lines, blank = {}, []
+    for r in K.read_tsv(path, LINE) if path else []:
+        k = r["key"]
+        if k in lines or k in blank:
+            raise K.Refused("a key stands in --lines two times")
+        if r["decision"] and r["decision"] not in DECISIONS:
+            raise K.Refused(f"a decision in --lines is none of {', '.join(DECISIONS)}")
+        if r["decision"] == TAKE and k.startswith("clean_full/statcan/"):
+            raise K.Refused("take-r2 for a statcan key: this computer is the writer (ruling t)")
+        if r["decision"] and r["reason"] and r["signed_by"]:
+            lines[k] = r
+        else:
+            blank.append(k)
+    return lines, blank
+
+
+def void(line: dict, now: dict) -> bool:
+    """Is the file another one than the signed one?"""
+    old = {"local_md5": line["local_md5"], "r2_etag": line["r2_etag"]}
+    keys = {TAKE: ("local_md5",), MOVED: ("r2_etag",)}.get(line["decision"], ("local_md5", "r2_etag"))
+    return any(old[k] != now[k] for k in keys)
+
+
+def why_open(key: str, state: str, sv: dict, lines: dict) -> str | None:
+    """None when the signed line answers for this difference, else why it does not."""
+    ln, now = lines.get(key), sv["sides"][key]
+    if ln is None:
+        return "no signed line"
+    d = ln["decision"]
+    if void(ln, now):
+        return f"VOID {d}: the file changed after the signature"
+    if d == TAKE:
+        return f"take-r2 is signed, but {'the copy is not done' if now['r2_etag'] else 'R2 has no such object'}"
+    if key in sv["records"]:
+        return f"{d} is not possible for a key record"
+    if state == UNJUDGED:
+        return f"{d} is not possible for an object that is not judged"
+    if d == KEEP:
+        return None if state in (DIFFERS, LOCAL_ONLY) else "keep-local is signed, but the file is not here"
+    return None if state == R2_ONLY else f"{d} is signed, but the file is still here"
+
+
+def is_level(part: str, state: str) -> bool:
+    return state == EQUAL or (part == "copy" and state in (ABSENT_BOTH, ACCEPTED))
+
+
+def problems(sv: dict, lines: dict) -> list:
+    """(key, state, why) for each object that is not equal and has no good signed line."""
+    return [(k, v, w) for part in ("copy", "others") for k, v in sv[part].items() if not is_level(part, v)
+            and (w := why_open(k, v, sv, lines)) is not None]
+
+
+def old_lines(sv: dict, lines: dict, hide: K.Withheld) -> list:
+    """Lines for an object that is equal or gone: the list gets old. They stop nothing."""
+    out = []
+    for k in lines:
+        part = next((p for p in ("copy", "others") if k in sv[p]), None)
+        if part is None or is_level(part, sv[part][k]):
+            hidden = len(k.split("/")) > 2 and hide.source(k.split("/")[1])
+            out.append("(a withheld name)" if hidden else k)
+    return sorted(out)
+
+
+def write_lists(out: str, mode: str, sv: dict, lines: dict) -> None:
+    rows = [{"key": k, **s} for k, s in sorted(sv["sides"].items())]
+    K.write_tsv(os.path.join(out, f"{mode}.table.tsv"), TABLE, rows)
+    need = {k for part in ("copy", "others") for k, v in sv[part].items() if not is_level(part, v)}
+    keep = {k: {c: lines[k][c] for c in ("decision", "reason", "signed_by")}
+            for k in need if k in lines and not void(lines[k], sv["sides"][k])}
+    K.write_tsv(os.path.join(out, f"{mode}.lines.tsv"), ("key", "decision", "reason", "signed_by", *TABLE[1:]),
+                [{**r, **keep.get(r["key"], {})} for r in rows if r["key"] in need])
 
 
 def holds(data: str) -> list:
@@ -307,23 +428,26 @@ def _md5(path: str) -> str:
     return h.hexdigest()
 
 
-def copy_one(s3, data: str, out: str, key: str, obj: dict, take_r2) -> str:
-    """'copied', or why the local file was left alone."""
+def copy_one(s3, data: str, out: str, key: str, obj: dict, take_r2, signed_md5=None) -> str:
+    """'copied', or why the local file was left alone. signed_md5: the local file that the person saw ("" = none)."""
     from core.atomic import atomic_replace                               # noqa: PLC0415
     dest, ledger = local_path(data, key), os.path.join(out, "ledger.jsonl")
     before = None
     if os.path.exists(dest):
         before = _md5(dest)
-        if os.path.getmtime(dest) >= obj["LastModified"].timestamp() and key not in take_r2:
+        if os.path.getmtime(dest) >= obj["LastModified"].timestamp() and key not in take_r2 and signed_md5 is None:
             return "KEPT: the local file was written at or after R2's object - a decision (--take-r2)"
+    if signed_md5 is not None and (before or "") != signed_md5:
+        return "KEPT: VOID, the local file is not the signed one"
     if obj["Size"] > MAX_BYTES:
         return "KEPT: the object is too large for a sidecar"
     r = s3.get_object(Bucket=K.BUCKET, Key=key)
     body, etag = r["Body"].read(), K.norm_etag(r["ETag"])
     if etag != K.norm_etag(obj["ETag"]):
         return "KEPT: the object changed on R2 after the listing"
-    if not os.path.isdir(os.path.dirname(dest)):
+    if not os.path.isdir(os.path.join(data, *key.split("/")[:2 if key.count("/") > 1 else 1])):
         return "KEPT: the local store folder is absent"
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
     tmp = f"{dest}.b19-{os.getpid()}.tmp"
     K.append_line(ledger, {"utc": K.utcnow(), "event": "temp", "key": key, "tmp": tmp})
     try:
@@ -378,7 +502,7 @@ def clear_temps(data: str, out: str) -> int:
     return n
 
 
-def show(sv: dict, reviewed: dict, hide: K.Withheld) -> None:
+def show(sv: dict, lines: dict, hide: K.Withheld) -> None:
     print("STATCAN LANE (compared only):")
     for k, v in sv["lane"].items():
         print(f"  {v:32s} {k}")
@@ -391,9 +515,11 @@ def show(sv: dict, reviewed: dict, hide: K.Withheld) -> None:
     c = sv["record_counts"]
     print(f"KEY RECORDS (.dims.json, _key_tags.json, _key_form_hold.json): on R2 {c['on_r2']}, local {c['local']}, "
           f"equal by hash {c['equal']}; required {c['required']}, of them equal {c['required_equal']}")
-    print("OTHER NON-PARQUET OBJECTS (named, never copied):")
+    print("OTHER NON-PARQUET OBJECTS (each one that is not equal needs a signed line):")
     for k, v in sv["others"].items():
-        print(f"  {v:32s} {k}{'   reviewed: ' + reviewed[k] if k in reviewed else ''}")
+        s = sv["sides"][k]
+        print(f"  {v:32s} R2 {s['r2_size'] or '-':>12} local {s['local_size'] if s['local_size'] != '' else '-':>12} {k}"
+              + (f"   signed: {lines[k]['decision']}" if k in lines else ""))
     print(f"names withheld (R888; not judged): {'YES' if hide.hit else 'NO'}")
 
 
@@ -414,12 +540,7 @@ def run(a, client=None, gate=None) -> int:
         if h:
             raise K.Refused("; ".join(h))
         print(f"temporary files of a stopped run removed: {clear_temps(data, out)}")
-    reviewed = {}
-    if a.others_reviewed:
-        for r in K.read_tsv(a.others_reviewed, ("key", "reason", "signed_by")):
-            if not r["reason"] or not r["signed_by"]:
-                raise K.Refused("a row of --others-reviewed has no reason or no name")
-            reviewed[r["key"]] = r["reason"]
+    lines, blank = load_lines(a.lines)
     s3 = client or K.open_client(("ListObjectsV2", "GetObject") if a.apply else ("ListObjectsV2",))
     hide = K.Withheld(gate)
     if a.no_read and (a.apply or a.verify):
@@ -428,7 +549,7 @@ def run(a, client=None, gate=None) -> int:
     unknown = [k for k in a.take_r2 if k not in sv["copy"]]
     if unknown:
         raise K.Refused("--take-r2 names a key that is not in the copy list")
-    show(sv, reviewed, hide)
+    show(sv, lines, hide)
     failed = {}
     if a.apply and not lane_ok(sv):
         print("STOP (ruling t): the statcan lane files are not proven equal. Nothing was copied.")
@@ -436,37 +557,47 @@ def run(a, client=None, gate=None) -> int:
         return 3
     if a.apply:
         level = {}
-        for key, v in sv["copy"].items():
-            if v not in (R2_ONLY, DIFFERS):
-                continue
-            src = key.split("/")[1]
-            if src not in level:
-                level[src] = store_level(a.footer, src, a.allow_ahead, a.max_age_h)
-            why = level[src]
+        todo = [k for k, v in sv["copy"].items() if v in (R2_ONLY, DIFFERS)
+                and lines.get(k, {"decision": TAKE})["decision"] == TAKE]
+        todo += [k for k, v in sv["others"].items() if v in (R2_ONLY, DIFFERS, UNJUDGED) and k in sv["r2"]
+                 and k in lines and lines[k]["decision"] == TAKE]
+        for key in sorted(todo, key=lambda k: (order(k), k)):
+            why = None if stores_of(key) else "KEPT: nobody knows which store this file describes"
+            for src in stores_of(key):
+                if src not in level:
+                    level[src] = store_level(a.footer, src, a.allow_ahead, a.max_age_h)
+                why = why or (level[src] and f"{src}: {level[src]}")
             if why is None:
                 if holds(data):
                     raise K.Refused("a writer started during the copy: " + "; ".join(holds(data)))
                 try:
-                    why = copy_one(s3, data, out, key, sv["r2"][key], a.take_r2)
+                    why = copy_one(s3, data, out, key, sv["r2"][key], a.take_r2,
+                                   lines[key]["local_md5"] if key in lines else None)
                 except Exception as e:                                    # noqa: BLE001 - counted, the next key goes on
                     why = f"FAILED: {K.error_code(e)}"
-            else:
+            elif not why.startswith("KEPT"):
                 why = "KEPT: " + why
             print(f"  {why:32s} {key}")
             if why != "copied":
                 failed[key] = why
         print("PROOF on a fresh listing:")
         sv = survey(s3, data, hide)
-    bad = problems(sv, reviewed)
+    bad, old = problems(sv, lines), old_lines(sv, lines, hide)
     mode = "apply" if a.apply else "verify" if a.verify else "plan"
     res = {"utc": K.utcnow(), "mode": mode, "listing_utc": sv["utc"], "lane": sv["lane"], "copy": sv["copy"],
            "others": sv["others"], "records": sv["records"], "record_counts": sv["record_counts"],
            "not_copied": failed, "names_withheld": hide.hit, "hold": hold,
+           "sides": sv["sides"], "lines": lines, "lines_not_signed": len(blank), "old_lines": old,
+           "lines_sha256": K.sha256_file(a.lines) if a.lines else None,
            "differences": [list(b) for b in bad], "requests": dict(s3.counts)}
     path = os.path.join(out, f"{mode}.json")
     K.write_json(path, res)
-    for k, v in bad:
-        print(f"  NOT EQUAL  {v:32s} {k}")
+    write_lists(out, mode, sv, lines)
+    for k, v, w in bad:
+        print(f"  NOT EQUAL  {v:32s} {k}   ({w})")
+    for k in old:
+        print(f"  OLD LINE  {k}")
+    print(f"signed lines {len(lines)}, not signed {len(blank)}, old {len(old)}")
     good = not bad and lane_ok(sv) and not failed and not (hide.hit and not a.withheld_reviewed)
     print(f"{mode}: {len(bad)} difference(s), {len(failed)} not copied, lane equal: "
           f"{'YES' if lane_ok(sv) else 'NO'}; requests {s3.counts}; wrote {path}")
@@ -488,7 +619,7 @@ def main(argv=None) -> int:
     ap.add_argument("--take-r2", action="append", default=[])
     ap.add_argument("--no-read", action="append", default=[], metavar="STORE",
                     help="dry run only: do not open the other objects of this store, a program writes to it now")
-    ap.add_argument("--others-reviewed")
+    ap.add_argument("--lines", help="the signed lines (see above), made from <mode>.lines.tsv of a dry run")
     ap.add_argument("--withheld-reviewed", action="store_true",
                     help="the coordinator looked at the withheld names (R888) outside this tool")
     a = ap.parse_args(argv)

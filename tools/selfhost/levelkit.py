@@ -331,6 +331,13 @@ class Withheld:
             return True
         return False
 
+    def text(self, s: str) -> bool:
+        """True = a withheld name stands somewhere in this text (for a file that is in no store folder)."""
+        if any(g in s.lower() for g in self._gate):
+            self.hit = True
+            return True
+        return False
+
 
 def registry_sources(path: str | None = None) -> dict:
     """{store folder: {"sources": [ids], "local": bool, "paused": bool}} from updater/registry.yaml. The folder is out_dir, else

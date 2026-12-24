@@ -78,7 +78,9 @@ class Env:
         ap = ["--data", self.data, "--out", self.out, *argv] + (["--footer", self.foot] if footer else [])
         real = K.open_client
         try:
-            S.K.open_client = lambda ops, pool=24: K.ReadOnlyS3(self.s3, ops)
+            fresh = F.FakeS3(page=self.s3.page)       # one client for one run, as in use: a lock stays on its client
+            fresh.o, fresh.log, fresh.before = self.s3.o, self.s3.log, self.s3.before
+            S.K.open_client = lambda ops, pool=24: K.ReadOnlyS3(fresh, ops)
             return S.main(ap)
         finally:
             S.K.open_client = real
@@ -88,6 +90,34 @@ class Env:
         mine = F.FakeS3(page=self.s3.page)        # its own client, as open_client makes: the lock stays on a client
         mine.o = self.s3.o
         return t0_ready.key_records(self.data, K.ReadOnlyS3(mine, ("ListObjectsV2",)))
+
+    def rows(self, mode, kind):
+        return {r["key"]: r for r in K.read_tsv(os.path.join(self.out, f"{mode}.{kind}.tsv"), ("key",))}
+
+    def table(self, mode):
+        return self.rows(mode, "table")
+
+    def lines(self, mode):
+        return self.rows(mode, "lines")
+
+    def sign(self, what, **kw):
+        """--lines for {key: decision}, signed for the files that are there now."""
+        p, rows = os.path.join(self.out, "signed.tsv"), []
+        for k, d in what.items():
+            s = S.side(self.data, k, self.s3.o.get(k) and self.head(k))
+            rows.append({"key": k, "decision": d, "reason": "why", "signed_by": "me", "r2_etag": s["r2_etag"],
+                         "local_md5": s["local_md5"], **kw})
+        K.write_tsv(p, S.LINE, rows)
+        return ["--lines", p]
+
+    def head(self, key):
+        o = K.list_prefix(K.ReadOnlyS3(self.fresh(), ("ListObjectsV2",)), key)[0]
+        return next(x for x in o if x["Key"] == key)
+
+    def fresh(self):
+        f = F.FakeS3(page=self.s3.page)
+        f.o = self.s3.o
+        return f
 
     def ledger(self):
         with open(os.path.join(self.out, "ledger.jsonl"), encoding="utf-8") as f:
@@ -337,14 +367,16 @@ def test_N1_a_file_that_is_only_here_is_seen(env, key, capsys):
     assert env.run("--verify") == 1 and key in capsys.readouterr().out
 
 
-def test_N1_a_store_that_this_computer_writes_may_have_its_own_files(env, monkeypatch):
+def test_T26_no_free_pass_for_a_store_that_this_computer_writes(env, monkeypatch):
     reg = {**dict.fromkeys(REG), "bfs": {"sources": ["bfs"], "local": True, "paused": False}}
     monkeypatch.setattr(K, "registry_sources", lambda path=None: reg)
-    env.local("clean_full/bfs/_progress.json", b"{}")
-    assert env.run("--verify") == 0
-    assert "clean_full/bfs/_progress.json" in K.read_json(os.path.join(env.out, "verify.json"))["others"]
-    env.local("clean_full/bfs/_key_form_hold.json", b"{}")                       # a key record: never without a word
-    assert env.run("--verify") == 1
+    key = "clean_full/bfs/_progress.json"
+    env.local(key, b"{}")
+    assert env.run("--verify") == 1 and env.table("verify")[key]["route"] == "local"
+    assert env.run("--verify", *env.sign({key: "keep-local"})) == 0
+    hold = "clean_full/bfs/_key_form_hold.json"
+    env.local(hold, b"{}")                                                       # a key record cannot be signed away
+    assert env.run("--verify", *env.sign({key: "keep-local", hold: "keep-local"})) == 1
 
 
 def test_the_soo_record_must_be_the_one_after_the_key_fold(env):
@@ -454,14 +486,134 @@ def test_the_READY_check_on_the_real_registry_and_its_place():
 
 # ---- the other objects, absent files, names --------------------------------------------------------------------
 
-def test_another_sidecar_is_named_never_copied_and_needs_a_reason(env, tmp_path, capsys):
+def test_T26_another_object_is_never_copied_without_a_signed_line(env, capsys):
     env.s3.put(OTHER, b"{}")
+    env.level("bfs")
     assert env.run("--apply") == 1 and env.read(OTHER) is None and OTHER in capsys.readouterr().out
-    lst = str(tmp_path / "r.tsv")
-    K.write_tsv(lst, ("key", "reason", "signed_by"), [{"key": OTHER, "reason": "a bookmark", "signed_by": "x"}])
-    assert env.run("--verify", "--others-reviewed", lst) == 0
-    K.write_tsv(lst, ("key", "reason", "signed_by"), [{"key": OTHER, "reason": "", "signed_by": "x"}])
-    assert env.run("--verify", "--others-reviewed", lst) == 2
+    for blank in ("decision", "reason", "signed_by"):
+        assert env.run("--apply", *env.sign({OTHER: "take-r2"}, **{blank: ""})) == 1 and env.read(OTHER) is None
+    assert env.run("--verify", *env.sign({OTHER: "take-r2"})) == 1               # signed is not done
+    assert env.run("--apply", *env.sign({OTHER: "take-r2"})) == 0 and env.read(OTHER) == b"{}"
+
+
+def test_T26_take_r2_replaces_an_older_and_a_newer_file_with_a_backup(env):
+    env.level("bfs")
+    for when in (OLD, F.T0.timestamp() + 999):
+        env.s3.put(OTHER, b"cloud")
+        env.local(OTHER, b"here!", when)
+        line = env.sign({OTHER: "take-r2"})
+        env.s3.put(OTHER, b"later")                                              # R2 went on: the line stays good
+        assert env.run("--apply", *line) == 0 and env.read(OTHER) == b"later"
+        assert env.ledger()[-1]["proven"] is True
+        with open([e for e in env.ledger() if e["event"] == "intent"][-1]["backup"], "rb") as f:
+            assert f.read() == b"here!"
+        assert K.read_json(os.path.join(env.out, "apply.json"))["old_lines"] == [OTHER]
+
+
+def test_T26_take_r2_needs_a_level_store_and_makes_the_folder_below_it(env):
+    key = "clean_full/bfs/_repull/a/00000.chunk"
+    env.s3.put(key, b"part")
+    assert env.run("--apply", *env.sign({key: "take-r2"})) == 1 and env.read(key) is None    # no footer result
+    env.level("bfs", behind=[["x", 1, 2]])
+    assert env.run("--apply", *env.sign({key: "take-r2"})) == 1 and env.read(key) is None
+    env.level("bfs")
+    assert env.run("--apply", *env.sign({key: "take-r2"})) == 0 and env.read(key) == b"part"
+
+
+@pytest.mark.parametrize("decision,here,cloud,ok", [
+    ("keep-local", b"a", b"b", True), ("keep-local", b"a", None, True), ("keep-local", None, b"b", False),
+    ("leave-on-r2", None, b"b", True), ("leave-on-r2", b"a", b"b", False), ("leave-on-r2", b"a", None, False),
+    ("moved-aside", b"a", b"b", False), ("moved-aside", b"a", None, False), ("moved-aside", None, b"b", True),
+    ("take-r2", b"a", None, False)])
+def test_T26_each_decision_fits_its_state_only(env, decision, here, cloud, ok):
+    if here:
+        env.local(OTHER, here)
+    if cloud:
+        env.s3.put(OTHER, cloud)
+    assert env.run("--verify", *env.sign({OTHER: decision})) == (0 if ok else 1)
+
+
+@pytest.mark.parametrize("decision", ["keep-local", "leave-on-r2", "moved-aside", "take-r2"])
+@pytest.mark.parametrize("side", ["here", "cloud"])
+def test_T26_a_line_is_void_when_the_file_changed(env, decision, side, capsys):
+    env.level("bfs")
+    env.s3.put(OTHER, b"cloud")
+    if decision in ("keep-local", "take-r2"):
+        env.local(OTHER, b"here!")
+    line = env.sign({OTHER: decision})
+    env.local(OTHER, b"other") if side == "here" else env.s3.put(OTHER, b"third")
+    rc = env.run("--apply", *line)
+    if (decision, side) == ("take-r2", "cloud"):
+        assert rc == 0 and env.read(OTHER) == b"third"
+    else:
+        assert rc == 1 and env.gets() == []
+        assert decision == "moved-aside" and side == "here" or "VOID" in capsys.readouterr().out
+        kept = env.lines("apply")[OTHER]["decision"]                             # a void line is not offered again
+        assert kept == ("moved-aside" if (decision, side) == ("moved-aside", "here") else "")
+
+
+def test_T26_old_lines_are_named_and_stop_nothing(env, capsys):
+    env.both(OTHER, b"{}")
+    gone = "clean_full/bfs/gone.json"
+    assert env.run("--verify", *env.sign({OTHER: "keep-local", gone: "keep-local"})) == 0
+    text = capsys.readouterr().out
+    assert f"OLD LINE  {OTHER}" in text and f"OLD LINE  {gone}" in text
+    assert env.run("--verify", *env.sign({"clean_full/hiddensrc/a.json": "keep-local"})) == 1
+    assert "OLD LINE  (a withheld name)" in capsys.readouterr().out
+
+
+def test_T26_a_wrong_list_is_refused(env):
+    env.s3.put(OTHER, b"{}")
+    assert env.run("--verify", *env.sign({OTHER: "yes"})) == 2
+    assert env.run("--verify", *env.sign({"clean_full/statcan/_incr_state.json": "take-r2"})) == 2
+    line = env.sign({OTHER: "leave-on-r2"})
+    with open(line[1]) as f:
+        rows = f.readlines()
+    with open(line[1], "w") as f:
+        f.writelines([*rows, rows[-1]])
+    assert env.run("--verify", *line) == 2
+
+
+def test_T26_the_lines_of_a_dry_run_can_be_signed_and_every_object_has_its_size(env):
+    env.s3.put(OTHER, b"four")
+    env.local("clean_full/bfs/mine.sdmx.tmp", b"12345")
+    assert env.run() == 1
+    t, n = env.table("plan"), env.lines("plan")
+    assert set(n) == {OTHER, "clean_full/bfs/mine.sdmx.tmp"} and set(n) < set(t) and set(S.LANE_KEYS) < set(t)
+    assert (t[OTHER]["r2_size"], t[OTHER]["local_size"], t[OTHER]["route"]) == ("4", "", "cloud")
+    r = t["clean_full/bfs/mine.sdmx.tmp"]
+    assert (r["r2_size"], r["local_size"], r["local_md5"], r["local_utc"]) == (
+        "", "5", hashlib.md5(b"12345").hexdigest(), "2026-11-01T00:00:00Z")
+    p = os.path.join(env.out, "plan.lines.tsv")
+    rows = K.read_tsv(p, S.LINE)
+    for r in rows:
+        r.update(decision="leave-on-r2" if r["key"] == OTHER else "keep-local", reason="why", signed_by="me")
+    K.write_tsv(p, list(rows[0]), rows)
+    assert env.run("--verify", "--lines", p) == 0
+
+
+ROOT_FILE = "clean_full/_sec_edgar_incr_state.json"
+
+
+def test_T26_a_state_file_that_lies_directly_below_the_root(env):
+    env.s3.put(ROOT_FILE, b"{}")
+    assert env.run() == 1 and env.table("plan")[ROOT_FILE]["state"] == S.R2_ONLY
+    line = env.sign({ROOT_FILE: "take-r2"})
+    env.level("edgar_13f")
+    assert env.run("--apply", *line) == 1 and env.read(ROOT_FILE) is None         # it describes two stores
+    env.level("edgar_insider")
+    assert env.run("--apply", *line) == 0 and env.read(ROOT_FILE) == b"{}"
+    other = "clean_full/_unknown.json"
+    env.s3.put(other, b"{}")
+    assert env.run("--apply", *env.sign({other: "take-r2"})) == 1 and env.read(other) is None
+    assert env.run("--verify", *env.sign({other: "leave-on-r2"})) == 0
+
+
+def test_T26_a_withheld_name_in_a_root_level_file_is_not_shown(env, capsys):
+    env.s3.put("clean_full/_hiddensrc_state.json", b"{}")
+    assert env.run() == 1
+    text = capsys.readouterr().out + open(os.path.join(env.out, "plan.table.tsv"), encoding="utf-8").read()
+    assert "hiddensrc" not in text and "not judged): YES" in text
 
 
 def test_absent_on_R2_is_listed_and_a_file_that_is_only_local_is_a_difference(env):
@@ -518,8 +670,8 @@ def test_an_empty_listing_is_not_a_level_store(env, root):
 
 
 def test_a_listing_that_is_cut_raises(env, monkeypatch):
-    real = env.s3.list_objects_v2
-    env.s3.list_objects_v2 = lambda **k: {**real(**k), "NextContinuationToken": None}
+    real = F.FakeS3.list_objects_v2
+    monkeypatch.setattr(F.FakeS3, "list_objects_v2", lambda *a, **k: {**real(*a, **k), "NextContinuationToken": None})
     with pytest.raises(RuntimeError, match="continuation"):
         env.run()
 
