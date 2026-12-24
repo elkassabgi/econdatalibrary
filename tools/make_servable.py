@@ -182,33 +182,43 @@ def main_selfhosted(sources):
     cataloguer is called in-process, because a child would be refused the lock this process holds; the
     verify lists the self-hosted store with the same freshness rule (a CSV older than the source's newest
     parquet counts as absent). Refused outside the live checkout. No R2, no D1."""
-    from core import catalog_path                                # noqa: PLC0415
+    from core import catalog_path, coverage_dates                # noqa: PLC0415
     from tools import catalog_complete                           # noqa: PLC0415
+    from updater.state import StateStore                         # noqa: PLC0415
     import datetime as dt                                        # noqa: PLC0415
     bm.refuse_unless_live_checkout("make_servable (it writes the served store and the catalogue)")
     os.environ["AQUEDUCT_BACKEND"] = "selfhost"                  # the cataloguer's store reads: the local store
     store = bm.SelfhostBlob()
     failed_sources = []
     with catalog_path.write_session():
-        for src in sources:
-            print(f"\n=== {src} ===", flush=True)
-            try:
-                if not _serve_one_selfhosted(src, store, catalog_path, catalog_complete, dt):
+        state = StateStore()                         # derive books the dates of what it PUTs here (coverage_owed)
+        coverage_dates.bind(state)
+        try:
+            for src in sources:
+                print(f"\n=== {src} ===", flush=True)
+                try:
+                    if not _serve_one_selfhosted(src, store, catalog_path, catalog_complete, dt, state):
+                        failed_sources.append(src)
+                except cutover.CutoverRefused:
+                    raise                            # a refusal is never one source's problem
+                except Exception as e:               # noqa: BLE001 - one bad source must not stop the batch
+                    # (R1241: in-process, a corrupt parquet in the first source raised and the rest were never served)
+                    print(f"  FAIL {src}: {type(e).__name__}: {e}", flush=True)
                     failed_sources.append(src)
-            except cutover.CutoverRefused:
-                raise                                # a refusal is never one source's problem
-            except Exception as e:                   # noqa: BLE001 - one bad source must not stop the batch
-                # (R1241: in-process, a corrupt parquet in the first source raised and the rest were never served)
-                print(f"  FAIL {src}: {type(e).__name__}: {e}", flush=True)
-                failed_sources.append(src)
+            if not coverage_dates.book():            # still only in memory, which ends with this process
+                failed_sources.append("the catalogue dates of what was derived")
+        finally:
+            coverage_dates.bind(None)
+            state.close()
     if failed_sources:
         print(f"\nNOT SERVED CLEANLY: {failed_sources}", flush=True)
         return 1
     return 0
 
 
-def _serve_one_selfhosted(src, store, catalog_path, catalog_complete, dt) -> bool:
+def _serve_one_selfhosted(src, store, catalog_path, catalog_complete, dt, state) -> bool:
     """One source after T0. True when it verifies with nothing missing."""
+    from core import coverage_dates                              # noqa: PLC0415
     files = [f for f in glob.glob(os.path.join(ROOT, "data", "clean_full", src, "**", "*.parquet"),
                                   recursive=True) if not os.path.basename(f).startswith("_")]
     if not files:
@@ -245,6 +255,7 @@ def _serve_one_selfhosted(src, store, catalog_path, catalog_complete, dt) -> boo
         # derived THIS run and in the store: current, whether written or found identical (R1241: a skipped
         # identical write keeps its old stored_utc, and the time rule alone then called it MISSING)
         derived_now = set(todo) - set(res["failed"])
+        coverage_dates.flush(state, catalog_path.catalog_path(), src)      # their dates go to the catalogue rows
     stamps_after = {urllib.parse.unquote(k[len("series/"):-4]): m
                     for k, m in store.list_modified(prefix) if k.endswith(".csv")}
     missing, orphans = _verify_line(ids, stamps_after, pmt, derived_now)

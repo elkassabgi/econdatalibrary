@@ -418,7 +418,7 @@ def derive_and_put(series_ids: list[str], blob, budget_min: float | None = None,
 
     fence = _fence_exc()
     from core import coverage_dates                                    # noqa: PLC0415
-    _dates_on = coverage_dates.active()                                # after T0 only; see that module
+    _dates_on = coverage_dates.keeping()                               # after T0 only; raises when they would be lost
 
     def _publish(sid, body) -> bool:
         """PUT the CSV, then remember its first and last date for the catalogue row (core/coverage_dates.py)."""
