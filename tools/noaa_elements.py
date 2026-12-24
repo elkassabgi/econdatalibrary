@@ -147,6 +147,37 @@ def label_for(code: str) -> tuple[str, bool]:
     return code, False
 
 
+# --- units ----------------------------------------------------------------------------------
+# [D2] gives most columns as "metric or standard depending on user specification". The bulk archive that this
+# library loads is the METRIC version: checked on 2026-12-24 against served files, one US station per code (New
+# York Central Park TMAX 2025 = 17.01, PRCP 2025 = 1,006.1, AWND 2025 = 2.4). WDMV is in km in [D3].
+# DYXP, DYSN, DYSD, DYXT and DYNT hold a full date (20261011), not a day number.
+_UNIT_CODES = {
+    "degrees Celsius": "TMAX TMIN TAVG EMXT EMNT ADPT AWBT MXPN MNPN",
+    "Celsius degree days": "HTDD CLDD HDSD CDSD",
+    "millimeters": "PRCP EMXP SNOW EMSN EMSD EVAP",
+    "days": "DP01 DP05 DP10 DP1X DSNW DSND DX32 DX70 DX90 DT00 DT32 DYFG DYHF DYTS",
+    "date (YYYYMMDD)": "DYXP DYSN DYSD DYXT DYNT",
+    "meters per second": "AWND WSF1 WSF2 WSF5 WSFG WSFM WSFI",
+    "degrees (compass direction)": "WDF1 WDF2 WDF5 WDFG WDFM WDFI",
+    "hectopascals": "ASLP ASTP",
+    "percent": "PSUN RHAV RHMN RHMX",
+    "minutes": "TSUN",
+    "kilometers": "WDMV",
+}
+UNITS = {c: u for u, codes in _UNIT_CODES.items() for c in codes.split()}
+
+
+def unit_for(code: str) -> str | None:
+    """The unit of our stored values for an element code, or None when it is not documented (never a guess)."""
+    if code in UNITS:
+        return UNITS[code]
+    if len(code or "") == 4 and ((code.startswith("FZF") and code[3] in _FZF)     # the temperature of that day
+                                 or (code[:2] in _SOIL_STAT and code[2:].isdigit())):
+        return "degrees Celsius"
+    return None
+
+
 def summary() -> str:
     return (f"{len(ELEMENTS)} literal codes + FZF0-9 + six soil-temperature families "
             f"(MX/MN/HX/HN/LX/LN)")
