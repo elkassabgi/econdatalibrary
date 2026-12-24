@@ -449,7 +449,7 @@ def test_a_new_table_with_one_period_over_the_limit_is_named_and_not_cut(env, ca
     assert _mine(pub) == [] and _of_table(env) == {}, pub.widths()
     assert res.status != "partial", res.error
     held = 1 if env.source == "statfin" else 0            # it asks the other table for its last period again
-    assert f"tables not held whole: {held} held in one series, 1 new and too large for a pass [" in res.error, res.error
+    assert f"tables not held whole: {held} held in one series, 1 too large for a pass [" in res.error, res.error
     assert "a new table of 36 series and 5 periods" in capsys.readouterr().out
 
 
@@ -488,7 +488,7 @@ def test_a_table_held_in_one_series_is_counted_in_the_note(env, capsys):
         pytest.skip("it holds back the other series and names the table: not in the note, in the failure")
     env.store([], one=OLD)
     res = env.run(Pub())
-    assert "list note: tables not held whole: 1 held in one series, 0 new and too large for a pass" in res.error, res.error
+    assert "list note: tables not held whole: 1 held in one series, 0 too large for a pass" in res.error, res.error
     assert f"{env.name} (1 of 36)" in capsys.readouterr().out
 
 
@@ -523,6 +523,86 @@ def test_the_mail_prints_the_tables_that_are_not_whole():
     from updater import send_digest as sd
     from updater.notes import NOT_WHOLE_NOTE
     run = {"source_id": "scb", "unit_id": "_all", "status": "ok", "ts_utc": "2026-12-25T03:00:00+00:00",
-           "note": f"+5 new rows; list note: {NOT_WHOLE_NOTE}: 3 held in one series, 1 new and too large for a pass [AM/T1]"}
+           "note": f"+5 new rows; list note: {NOT_WHOLE_NOTE}: 3 held in one series, 1 too large for a pass [AM/T1]"}
     out = sd.fallback_route_lines([run], {("scb", "_all")}, NOT_WHOLE_NOTE, head=sd.NOT_WHOLE_HEAD, width=600)
     assert out[0] == sd.NOT_WHOLE_HEAD and "AM/T1" in out[1]
+
+
+def _with_new_code(first=None, **kw):
+    return Pub(reg=REG + ["99"], first=first, **kw)
+
+
+def _years(env, reg):
+    return sorted({r["obs_date"].year for r in pq.read_table(env.path).to_pylist() if f":REG={reg}:" in r["series_key"]})
+
+
+def _only_new(asked):
+    return [a for a in asked if set(a["REG"]) == {"99"}]
+
+
+def test_a_new_code_in_a_list_brings_its_older_periods(env):
+    env.store(OLD)
+    pub = _with_new_code()
+    res = env.run(pub, limit=50)
+    assert env.held() == {y: 36 + 3 * (y in _years(env, "99")) for y in OLD + NEW} and res.status != "partial", (res.status, res.error)
+    assert _years(env, "99") == OLD + NEW, (res.status, res.error, pub.asked)
+    assert _only_new(pub.asked), pub.asked                         # the older periods are asked for the new code only
+    n = len(pub.asked)
+    env.run(pub, limit=50)
+    assert not _only_new(pub.asked[n:])                            # and once only
+
+
+def test_the_older_periods_that_do_not_come_store_nothing_and_name_the_table(env):
+    env.store(OLD)
+    pub = _with_new_code()
+    answer = pub.answer
+    pub.answer = lambda sel: None if set(dict(sel)["REG"]) == {"99"} else answer(sel)
+    res = env.run(pub, limit=50)
+    assert env.held() == FULL and res.status == "partial" and "older period(s) of new code(s) REG=99" in res.error, (res.status, res.error)
+
+
+def test_a_code_that_begins_now_costs_one_request_when_its_past_is_too_large(env, monkeypatch, capsys):
+    env.store(OLD)
+    monkeypatch.setattr(W, "NEW_CELLS", 2)
+    pub = _with_new_code(first={y: 36 for y in OLD})
+    res = env.run(pub, limit=50)
+    assert _years(env, "99") == NEW and res.status != "partial" and len(_only_new(pub.asked)) == 1, (res.status, res.error)
+    assert "so the code(s) begin now" in capsys.readouterr().out
+
+
+def test_a_past_that_is_too_large_is_named_and_nothing_is_stored(env, monkeypatch):
+    env.store(OLD)
+    monkeypatch.setattr(W, "NEW_CELLS", 2)
+    res = env.run(_with_new_code(), limit=50)
+    assert env.held() == FULL and res.status != "partial" and "1 too large for a pass [" in res.error, (res.status, res.error)
+
+
+def test_two_new_codes_are_asked_without_a_cell_twice():
+    w = W.Width("scb")
+    last = {f"t:A={a}:B={b}": dt.date(2020, 1, 1) for a in "12" for b in "xy"}
+    w.read(last, lambda k: "t", {"t": dt.date(2020, 1, 1)})
+    v = [{"code": "A", "values": list("123")}, {"code": "B", "values": list("xyz")}, {"code": "T", "values": ["2019", "2020", "2021"]}]
+    q = [{"code": x["code"], "selection": {"filter": "item", "values": x["values"] if x["code"] != "T" else ["2021"]}} for x in v]
+    w.plan("t", q, v, "T", lambda c: dt.date(int(c), 1, 1), 4)
+    seen = []
+
+    def ask(query):
+        s = [x["selection"]["values"] for x in query]
+        assert len(s[0]) * len(s[1]) * len(s[2]) <= 4
+        seen.extend((a, b, t) for a in s[0] for b in s[1] for t in s[2])
+        return []
+    assert w.older("t", [(f"t:A={a}:B={b}", dt.date(2021, 1, 1), 1.0) for a in "123" for b in "xyz"], ask) == []
+    assert sorted(seen) == sorted((a, b, t) for a in "123" for b in "xyz" for t in ("2019", "2020") if a == "3" or b == "z")
+    assert w.older("t", [("t:A=1:B=x", dt.date(2021, 1, 1), 1.0)], ask) == [] and len(seen) == 10
+
+
+def test_a_long_list_of_failures_does_not_cut_the_note_of_the_tables_that_are_not_whole():
+    from updater.orchestrate import _clip_err
+    from updater.strategies.fetchers import _common
+    t = _common.Tally()
+    for i in range(60):
+        t.transient_unit(f"a/very/long/path/of/a/table/number{i:03d}/that/failed/in/this/pass.px")
+    t.too_large += [f"SUBJECT/LONG/NAME/TABLE{i:03d}" for i in range(30)]
+    text = _clip_err(_common.finalize(t, 1, None, source="x").error)
+    seg = next(s for s in text.split("; ") if "tables not held whole" in s)
+    assert "0 held in one series, 30 too large for a pass [SUBJECT/LONG/NAME/TABLE000" in seg and seg.endswith("]"), text

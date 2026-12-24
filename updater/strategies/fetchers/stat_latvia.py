@@ -377,7 +377,7 @@ def _query_table_delta(sess, table_info, boundary):
         rows = [r for r in rows if r[1] >= boundary]
 
     if rows:
-        return rows, "data"
+        return rows + _WIDTH.older(prefix, rows, _part), "data"
     # A 200 that parsed 0 DATA rows. Distinguish two cases (mirrors statfin/stat_estonia):
     #   - The 200 envelope itself is genuinely empty (no `value` array): the cell we asked
     #     for (boundary period forward) is now null/revised-away — an honest quiet tail.

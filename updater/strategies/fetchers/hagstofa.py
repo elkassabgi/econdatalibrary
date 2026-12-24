@@ -1147,7 +1147,7 @@ def _fetch_with_meta(sess, url, meta, path, prefix, since_date):
         # Incremental tail with no usable rows in the window (quiet), or a never-stored
         # table whose body we can't parse (not in the dataset) -> empty.
         return [], ("quiet" if since_date is not None else "empty")
-    return rows, "data"
+    return rows + _WIDTH.older(prefix, rows, _part), "data"
 
 
 # --------------------------------------------------------------------------- #

@@ -586,7 +586,7 @@ def _query_table(sess, path, since_date):
     if why := _pxweb.time_in_key(rows, table, meta_time_code):
         raise Narrow(why)
     if rows:
-        return rows, "data"
+        return rows + _WIDTH.older(table, rows, _part), "data"
 
     # 0 rows from a 200 json-stat2 body. Distinguish structural break from quiet tail:
     # a real envelope is one that declared dimensions + a value array. For an INCREMENTAL

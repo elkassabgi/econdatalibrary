@@ -365,7 +365,7 @@ class Tally:
         self.unlisted_ids: list = []
         # HELD IN ONE SERIES, and the publisher lists more (_table_width.book). Not a failure of this pass.
         self.one_series: list = []
-        # NEW AT THE PUBLISHER AND TOO LARGE for a pass (_table_width.TooLarge). Not a failure; a load is needed.
+        # A NEW TABLE OR THE PAST OF A NEW CODE, TOO LARGE for a pass (_table_width.TooLarge). Not a failure; a load is needed.
         self.too_large: list = []
         # "rest note: N units not asked until DATE" (rest_text), set by the cycle. finalize adds it to a partial.
         self.rest = ""
@@ -526,10 +526,10 @@ def _named(ids, cap: int = 20, char_budget: int = 1200) -> str:
     return f" [{', '.join(kept)}{extra}]"
 
 
-def transient_text(tally) -> str:
+def transient_text(tally, room: int = 1200) -> str:
     """The failure sentence of a partial pass. health.py reads its count and its names."""
     return (f"{tally.transient}/{tally.attempted} sub-unit(s) transient-failed; will retry"
-            + _named(tally.transient_ids))
+            + _named(tally.transient_ids, char_budget=room))
 
 
 def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
@@ -562,15 +562,16 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
               + ", ".join(map(str, tally.unlisted_ids)), flush=True)
     if tally.one_series or tally.too_large:
         unlisted += (f"; {LIST_NOTE} {NOT_WHOLE_NOTE}: {len(tally.one_series)} held in one series, "
-                     f"{len(tally.too_large)} new and too large for a pass{_named(tally.too_large, 12, 400)}")
+                     f"{len(tally.too_large)} too large for a pass{_named(tally.too_large, 12, 400)}")
     if tally.one_series:
         print(f"[{source}] held in one series, a load of the whole table is needed ({len(tally.one_series)}): "
               + ", ".join(tally.one_series), flush=True)
     rest = f"; {tally.rest}" if tally.rest else ""
+    room = max(300, 1200 - len(unlisted) - len(rest))     # a run row holds 1,400 signs: the names give way, not the notes
     if tally.transient:
         return Result(status="partial", obs=total_rows, last_obs_date=last_obs,
                       new_vintage="date-tail", series_cursors=series_cursors, merged_rows=merged_rows,
-                      error=transient_text(tally) + unlisted + rest)
+                      error=transient_text(tally, room) + unlisted + rest)
     if tally.deferred:
         # NOTHING FAILED — the budget simply stopped the sweep. Still `partial`, because the tick
         # did not cover everything and must not stamp a full-coverage vintage; the change is that
@@ -588,7 +589,7 @@ def finalize(tally: Tally, total_rows, last_obs, *, source, series_cursors=None,
                       new_vintage="date-tail", series_cursors=series_cursors, merged_rows=merged_rows,
                       error=(f"{tally.attempted} sub-unit(s) attempted, none failed; "
                              f"{tally.deferred} deferred by budget, not reached in this pass"
-                             + _named(tally.deferred_ids) + unlisted + rest))
+                             + _named(tally.deferred_ids, char_budget=room) + unlisted + rest))
     if _BUDGET_STOP["seen"]:
         # The budget stopped this pass, and the fetcher booked nothing as left. That is a fault of the fetcher, so the
         # sentence is not the deferral sentence: health lists it for attention, not as a normal rotation.

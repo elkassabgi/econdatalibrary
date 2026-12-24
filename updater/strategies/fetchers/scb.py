@@ -765,16 +765,17 @@ def update(unit, since) -> Result:
 
             meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
             rows = _parse_jsonstat2(resp, tpath, meta_time_code)
-            if parts:
-                def _part(q):
-                    got, bad = _post_data(sess, url, {"query": q, "response": {"format": "json-stat2"}})
-                    time.sleep(RATE)
-                    return None if bad or not got else _parse_jsonstat2(got, tpath, meta_time_code)
-                try:
-                    rows += _WIDTH.more(tpath, parts, _part)
-                except Narrow as e:                      # a new table, all or nothing
-                    e.book(tally)
-                    continue
+
+            def _part(q, _url=url, _tpath=tpath, _mtc=meta_time_code):
+                got, bad = _post_data(sess, _url, {"query": q, "response": {"format": "json-stat2"}})
+                time.sleep(RATE)
+                return None if bad or not got else _parse_jsonstat2(got, _tpath, _mtc)
+            try:
+                rows += _WIDTH.more(tpath, parts, _part)
+                behind = _WIDTH.older(tpath, rows, _part)
+            except Narrow as e:                      # all or nothing: a new table, or a new code in a list
+                e.book(tally)
+                continue
             _WIDTH.book(tally, tpath)
             if why := _pxweb.time_in_key(rows, tpath, meta_time_code):
                 tally.transient_unit(why)
@@ -799,6 +800,12 @@ def update(unit, since) -> Result:
                 kept += 1
                 if tmax is None or d > tmax:
                     tmax = d
+            if kept:                                 # the older periods of a new code stand behind the stored frontier
+                for sk, d, v in behind:
+                    new_keys.append(sk)
+                    new_dates.append(d)
+                    new_vals.append(v)
+                kept += len(behind)
 
             if kept == 0:
                 # 0 newer rows merged. Classify HONESTLY but conservatively:

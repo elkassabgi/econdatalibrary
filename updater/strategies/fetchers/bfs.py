@@ -634,6 +634,17 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
             continue
 
+        try:
+            rows += _WIDTH.older(dbid, rows, _part)
+        except Narrow as e:
+            e.book(tally)
+            time.sleep(RATE)
+            continue
+        except RetryAfterStop as e:
+            ra_stop = f"{dbid}: data POST stopped — {str(e)[:160]}"
+            tally.transient_unit(ra_stop)
+            continue
+
         n_added_for_dbid = 0
         dbmax = since_max
         for k, d, v in rows:

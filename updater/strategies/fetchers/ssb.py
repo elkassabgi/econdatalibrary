@@ -1040,6 +1040,15 @@ def update(unit, since) -> Result:
                     tally.empty_unit()
                 time.sleep(RATE)
                 continue
+            try:
+                rows += _WIDTH.older(tid, rows, _part)
+            except Narrow as e:
+                e.book(tally)
+                continue
+            except TransientError as e:
+                _on_request_failure(e, tid, "data POST", fn)
+                time.sleep(RATE)
+                continue
 
             # Seed the table frontier from the SANE stored max only (a corrupt future
             # stored_max would otherwise dominate every real fetched date and freeze the

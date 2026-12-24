@@ -279,6 +279,13 @@ def _ask_wide(table_id: str, variables: list, parts: list, suppressed):
         if i and _WIDTH.alone(table_id, got):
             break
         rows += got
+    flags = {s["code"]: s for s in parts[0]}
+
+    def _old(q):
+        got, why = ing._post_rows(table_id, [{**flags[x["code"]], "values": x["selection"]["values"]} for x in q],
+                                  variables, suppressed)
+        return got if why in ("ok", "all_null") else None
+    rows += _WIDTH.older(table_id, rows, _old)
     return rows, "ok" if rows else "all_null"
 
 

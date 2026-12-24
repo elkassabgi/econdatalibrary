@@ -888,6 +888,12 @@ def update(unit, since) -> Result:
                     current += 1
                 continue
 
+            try:
+                rows += _WIDTH.older(tid_clean, rows, _part)
+            except Narrow as e:
+                e.book(tally)
+                continue
+
             n_added = 0
             tmax = None      # sane max for the reported cursor (data on disk keeps ALL rows)
             for key, d, v in rows:

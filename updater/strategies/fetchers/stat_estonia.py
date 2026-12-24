@@ -851,7 +851,8 @@ def _compare_subject(path, fetched, stored_rows):
     at_or_below = []
     for t, d in zip(J.column("tbl").to_pylist(), J.column("obs_date").to_pylist()):
         sm = smax.get(t)
-        at_or_below.append(bool(fetched[t].get("tail_grain_changed")) or (sm is not None and d <= sm))
+        at_or_below.append(d not in fetched[t].get("older", ())
+                           and (bool(fetched[t].get("tail_grain_changed")) or (sm is not None and d <= sm)))
     bounded = pc.and_(pc.and_(added_m, is_new_series), pa.array(at_or_below, pa.bool_()))
     n_added_new = _count_by(bounded)
 
@@ -1276,13 +1277,15 @@ def update(unit, since) -> Result:
                 tally.empty_unit(tpath)    # no time dim, or nothing at/after the stored max
                 time.sleep(RATE)
                 continue
+            # the request of all its parts, in one query
+            whole = [{"code": q["code"], "selection": {"filter": "item", "values":
+                      [c for part in plan["queries"] for x in part if x["code"] == q["code"]
+                       for c in x["selection"]["values"]] if q["code"] == plan["tcode"]
+                      else q["selection"]["values"]}} for q in plan["queries"][0]]
+            _WIDTH.remember(prefix, whole, meta["variables"], plan["tcode"], ing.parse_date, ing.MAX_CELLS)
             if plan["grain"] == "aggregate":
                 # This request leaves values out. A table that holds more series than it takes goes on whole, and so does
                 # a table of which nothing is stored.
-                whole = [{"code": q["code"], "selection": {"filter": "item", "values":
-                          [c for part in plan["queries"] for x in part if x["code"] == q["code"]
-                           for c in x["selection"]["values"]] if q["code"] == plan["tcode"]
-                          else q["selection"]["values"]}} for q in plan["queries"][0]]
                 try:
                     parts = _WIDTH.plan(prefix, whole, meta["variables"], plan["tcode"], ing.parse_date, ing.MAX_CELLS)
                 except Narrow as e:
@@ -1420,6 +1423,19 @@ def update(unit, since) -> Result:
                 if seen_n[tok] > 1:
                     continue
                 kept.append((key, d, v))
+
+            def _old(q, _url=url, _prefix=prefix, _mtc=meta_time_code):
+                time.sleep(RATE)
+                got = _post_data(sess, _url, {"query": q, "response": {"format": "json-stat2"}})
+                return ing.parse_jsonstat2(got, _prefix, _mtc) if isinstance(got, dict) else None
+            try:
+                behind = {(k, d.date() if isinstance(d, dt.datetime) else d): v for k, d, v in
+                          (() if _WIDTH.held.get(prefix, 0) < 2 else _WIDTH.older(prefix, kept, _old))}   # one series: withheld below
+            except Narrow as e:
+                e.book(tally)
+                time.sleep(RATE)
+                continue
+            kept += [(k, d, v) for (k, d), v in behind.items() if (k, d) not in seen_n]
             if not kept:
                 tally.empty_unit(tpath)    # parsed rows, none dated in what was asked
                 print(f"[{SOURCE}] {tpath}: {len(rows)} parsed row(s), none dated in what was asked",
@@ -1433,7 +1449,8 @@ def update(unit, since) -> Result:
                                "dup_fetched": sum(c - 1 for c in seen_n.values()),
                                "path": tpath, "n_outside": n_outside, "grain": plan["grain"],
                                "chunks": len(plan["queries"]),
-                               "tail_grain_changed": plan["tail_grain_changed"]}
+                               "tail_grain_changed": plan["tail_grain_changed"],
+                               "older": {d for _, d in behind}}       # asked on purpose: no growth bound
             if is_rev:
                 rev_tables.add(prefix)
             time.sleep(RATE)

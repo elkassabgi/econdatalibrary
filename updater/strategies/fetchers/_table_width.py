@@ -26,6 +26,10 @@ Width() answers three questions for one source:
           refusal, stores nothing (Narrow). Over NEW_CELLS or NEW_PARTS, or with one period over the limit, it is not
           asked at all (TooLarge): a load in parts takes it.
           A table held in ONE series stays in one series here; the note of the pass counts it (book), the log names it.
+  older() a code that no stored series of the table has (a new list value, or a recoded one) came with the new periods:
+          the periods before them are asked for it too, or the hole would stay without a word. All or nothing: when they
+          do not come, nothing of the table is stored and the table is named. Too many cells: the newest of these
+          periods is asked alone; with no number there the code begins now, else TooLarge names the table for a load.
   Narrow  raised by plan() when one period in the stored grain is over the limit (for a table that was set back: only
           booked, the own request goes). The stored rows stay, the last date
           does not move, and the pass is partial and names the table with both counts until a person decides: a load
@@ -65,7 +69,7 @@ class Narrow(TransientError):
 
 
 class TooLarge(Narrow):
-    """A new table that a pass can not take. No failure: a failure in each pass would hide the next real one. The note of
+    """A new table, or the past of a new code, that a pass can not take. No failure: a failure in each pass would hide the next real one. The note of
     the pass and the daily mail have its name until a load in parts has brought it, or until it stands in NOT_HELD."""
 
     def __init__(self, source: str, table: str, why: str):
@@ -77,7 +81,7 @@ class TooLarge(Narrow):
         if not listed:
             tally.too_large.append(self.table)
         tally.empty_unit(str(self))
-        print(f"[{self.source}] new table not taken{' (NOT_HELD)' if listed else ''}: {self}", flush=True)
+        print(f"[{self.source}] table not taken{' (NOT_HELD)' if listed else ''}: {self}", flush=True)
 
 
 class Width:
@@ -87,6 +91,8 @@ class Width:
         self.keys: dict[str, list] = {}       # table -> the keys of these series
         self.newest: dict[str, dt.date] = {}  # table that read() set back -> its newest stored date
         self.left: dict[str, str] = {}        # table -> what this pass did not ask
+        self.all: dict[str, list] = {}        # table -> the keys of all its stored series
+        self.asked: dict[str, tuple] = {}     # table -> what plan() was given (older() reads it)
         self.series: dict[str, int] = {}      # table -> series stored, the ended ones too
         self.one: dict[str, int] = {}         # table held in one series -> the series that the publisher lists
         self.new: dict[str, int] = {}         # table of which nothing is stored, asked whole -> its requests
@@ -115,14 +121,20 @@ class Width:
                 full[table] = max(days[:2], key=n.get)
             self.held[table] = n[full[table]]
         self.keys.update({t: [] for t in full})
+        self.all.update({t: [] for t in full})
         for key, d in last.items():
+            self.all[table_of(key)].append(key)
             if full[t := table_of(key)] == d:
                 self.keys[t].append(key)
 
     def _stored_values(self, table: str) -> dict:
-        """{dimension: its values in the stored keys `<table>:<code>=<value>:<code>=<value>`}"""
+        return self._values(self.keys.get(table, ()))
+
+    @staticmethod
+    def _values(keys) -> dict:
+        """{dimension: its values in the keys `<table>:<code>=<value>:<code>=<value>`}"""
         out: dict[str, set] = {}
-        for key in self.keys.get(table, ()):
+        for key in keys:
             for part in _DIM.split(key)[1:]:
                 code, _, value = part.partition("=")
                 out.setdefault(code, set()).add(value)
@@ -131,6 +143,7 @@ class Width:
     def plan(self, table: str, query: list, variables: list, time_code, parse, ours: int) -> list:
         """The PxWeb queries to send for `table`, the oldest periods first. `parse`: time code -> date or None."""
         held = self.held.get(table, 0)
+        self.remember(table, query, variables, time_code, parse, ours)
         self.left.pop(table, None)
         self.one.pop(table, None)
         self.new.pop(table, None)
@@ -192,6 +205,84 @@ class Width:
             return ""
         return (f"{table}: a new table, request {part} of {self.new[table]} for all its values did not come - "
                 f"nothing stored")
+
+    def remember(self, table: str, query: list, variables: list, time_code, parse, ours: int) -> None:
+        """For older(). plan() calls it; a fetcher calls it for a request that does not go through plan()."""
+        self.asked[table] = (query, variables, time_code, parse, ours)
+
+    def older(self, table: str, rows: list, ask) -> list:
+        """The rows of the older periods for the codes that are in `rows` and in no stored series. [] = no such code."""
+        stored, asked = self._values(self.all.get(table, ())), self.asked.get(table)
+        if not stored or not rows or asked is None:
+            return []
+        query, variables, time_code, parse, ours = asked
+        listed, came = {v.get("code"): list(v.get("values") or []) for v in variables}, self._values({r[0] for r in rows})
+        have, fresh = {}, {}
+        for q in query:
+            c = q["code"]
+            if c == time_code:
+                continue
+            if c not in stored and c in came:
+                print(f"[{self.source}] {table}: the stored keys have no dimension {c!r} - older periods not asked", flush=True)
+                return []
+            have[c] = [x for x in listed.get(c, ()) if x in stored.get(c, ()) or x in came.get(c, ())] or q["selection"]["values"]
+            if c in stored and (new := [x for x in have[c] if x not in stored[c]]):
+                fresh[c] = new
+        dated = sorted(((d, c) for c in listed.get(time_code, ()) if (d := parse(c)) is not None), key=lambda x: x[0])
+        first = min((d for c in next((q["selection"]["values"] for q in query if q["code"] == time_code), ())
+                     if (d := parse(c)) is not None), default=None)
+        times = [c for d, c in dated if first is not None and d < first]
+        if not fresh or not times or time_code in stored:
+            return []
+        limit, blocks, done = self.limit(ours), [], set()
+        for c, new in fresh.items():                      # disjoint: a pair of two new codes is in the first block only
+            block = {k: new if k == c else [x for x in v if x not in fresh.get(k, ())] if k in done else v for k, v in have.items()}
+            done.add(c)
+            if all(block.values()):
+                blocks += self._cut(block, limit)
+        cells = sum(prod(map(len, b.values())) for b in blocks) * len(times)
+        asks = []
+        for b in blocks if cells <= NEW_CELLS else ():
+            step = limit // prod(map(len, b.values()))
+            asks += [(b, times[i:i + step]) for i in range(0, len(times), step)]
+        names = ", ".join(f"{c}={'/'.join(map(str, v[:3]))}{f' and {len(v) - 3} more' if len(v) > 3 else ''}" for c, v in fresh.items())
+        what = f"{table}: {len(times):,} older period(s) of new code(s) {names[:200]}"
+        if not asks or len(asks) > NEW_PARTS:
+            if len(blocks) > NEW_PARTS or any(self._part(b, times[-1:], query, time_code, ask, what) for b in blocks):
+                raise TooLarge(self.source, table, f"{what[len(table) + 2:]}: {cells:,} cells, too many for a pass - "
+                                                   f"nothing stored, a load in parts is needed")
+            print(f"[{self.source}] {what}: no number in {times[-1]}, so the code(s) begin now", flush=True)
+            return []
+        got = [r for b, part in asks for r in self._part(b, part, query, time_code, ask, what)]
+        print(f"[{self.source}] {what}: asked in {len(asks)} request(s), {len(got):,} row(s)", flush=True)
+        return got
+
+    @staticmethod
+    def _cut(block: dict, limit: int) -> list:
+        """The block in blocks of at most `limit` cells for one period: its longest lists are cut in halves."""
+        todo, out = [block], []
+        while todo:
+            b = todo.pop()
+            if prod(map(len, b.values())) <= limit:
+                out.append(b)
+                continue
+            c = max(b, key=lambda k: len(b[k]))
+            half = len(b[c]) // 2
+            todo += [{**b, c: b[c][half:]}, {**b, c: b[c][:half]}]
+        return out
+
+    def _part(self, block: dict, times: list, query: list, time_code, ask, what: str) -> list:
+        try:
+            got = ask([{"code": q["code"], "selection": {"filter": "item", "values":
+                        times if q["code"] == time_code else block[q["code"]]}} for q in query])
+        except TransientError as e:
+            if type(e) is not TransientError:
+                raise                        # a stop of the whole pass: the fetcher's own
+            print(f"[{self.source}] {what}: {str(e)[:120]}", flush=True)
+            got = None
+        if got is None:
+            raise Narrow(f"{what} did not come - nothing stored")
+        return got
 
     def alone(self, table: str, rows: list) -> bool:
         """A part of a table that was set back brought one series or none: the others ended there too, nothing is owed."""
