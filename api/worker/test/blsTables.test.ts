@@ -49,8 +49,8 @@ test("what a BLS id looks like, and the tables that could hold it", () => {
   for (const q of ["unemployment", "covid-2019", "or2025", "OEUS01 000000", "bls:table:oe", "12345678901", ""]) {
     assert.equal(blsSeriesId(q), q === "covid-2019" ? "COVID-2019" : null, q);
   }
-  for (const q of ["PDU1011#", "pdu1011#1", "bls:PDU2011#101"]) assert.equal(blsSeriesId(q), q.replace(/^bls:/, "").toUpperCase());
-  for (const q of ["PDU#1011", "PDU1011", "CUUR0000SA0#", "pdu-files", "PDUCTION2", "PDU1011#'x"]) assert.equal(blsSeriesId(q), null, q);
+  for (const q of ["PDUACRD#", "PDU1011#", "pdu1011#1", "bls:PDU2011#101"]) assert.equal(blsSeriesId(q), q.replace(/^bls:/, "").toUpperCase());
+  for (const q of ["PDU#1011", "PDU1011", "CUUR0000SA0#", "pdu-files", "PDUCTION", "PDU1011#'x"]) assert.equal(blsSeriesId(q), null, q);
   assert.ok(blsTableIds("PDU1011#").includes("bls:table:pd:PDU10"));
   const ids = blsTableIds(OE);
   assert.equal(ids.length, 1 + BLS_HEAD_MAX);
